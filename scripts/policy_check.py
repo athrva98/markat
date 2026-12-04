@@ -1,0 +1,199 @@
+#!/usr/bin/env python3
+"""Enforce the repository merge policy described in AGENTS.md.
+
+The check runs in CI and locally. It uses only the Python standard library.
+
+Checks:
+1. Branch coverage is enabled and ``fail_under`` is at least 95 and not lower
+   than the base commit's floor.
+2. No skip or xfail marker is added to tests or source files.
+3. No workflow gains ``continue-on-error: true`` or an ``if: false`` guard.
+4. Executable changes under ``src/markat`` include a test-file change.
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    import tomli as tomllib
+
+ROOT = Path(__file__).resolve().parents[1]
+MIN_TOTAL_COVERAGE = 95.0
+
+SKIP_PATTERNS = (
+    r"pytest\.mark\.skip\b",
+    r"pytest\.mark\.skipif\b",
+    r"pytest\.mark\.xfail\b",
+    r"pytest\.skip\(",
+    r"pytest\.xfail\(",
+    r"pytest\.importorskip\(",
+    r"unittest\.skip",
+    r"@skip\(",
+    r"@skipIf\(",
+)
+
+WORKFLOW_BYPASS_PATTERNS = (
+    r"continue-on-error\s*:\s*true",
+    r"if\s*:\s*false\b",
+    r"--runxfail",
+    r"--deselect\b",
+    r"--ignore\b",
+)
+
+
+def _git(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", *args],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=check,
+    )
+
+
+def resolve_base(ref: str, head: str = "HEAD") -> str | None:
+    """Resolve the merge base, falling back to the ref's commit."""
+    for args in (("merge-base", ref, head), ("rev-parse", f"{ref}^{{commit}}"), ("rev-parse", ref)):
+        result = _git(*args, check=False)
+        if result.returncode == 0 and result.stdout.strip():
+            return result.stdout.strip()
+    return None
+
+
+def parse_coverage_settings(text: str) -> tuple[float | None, bool]:
+    data = tomllib.loads(text)
+    coverage = data.get("tool", {}).get("coverage", {})
+    floor = coverage.get("report", {}).get("fail_under")
+    branch = bool(coverage.get("run", {}).get("branch", False))
+    return (float(floor) if floor is not None else None, branch)
+
+
+def parse_fail_under(text: str) -> float | None:
+    return parse_coverage_settings(text)[0]
+
+
+def branch_coverage_enabled(text: str) -> bool:
+    return parse_coverage_settings(text)[1]
+
+
+def added_lines(diff_text: str):
+    for raw in diff_text.splitlines():
+        if raw.startswith(("+++ ", "--- ")):
+            continue
+        if raw.startswith("+"):
+            yield raw[1:]
+
+
+def changed_lines(diff_text: str):
+    for raw in diff_text.splitlines():
+        if raw.startswith(("+++ ", "--- ")):
+            continue
+        if raw.startswith(("+", "-")):
+            yield raw[1:]
+
+
+def is_ignorable(line: str) -> bool:
+    """True for blank/comment/docstring-delimiter lines that carry no behaviour."""
+    stripped = line.strip()
+    if not stripped:
+        return True
+    if stripped.startswith("#"):
+        return True
+    if re.match(r"^[rRbBuU]{0,2}(\"\"\"|''')", stripped):
+        return True
+    return False
+
+
+def matches_skip(line: str) -> bool:
+    return any(re.search(pattern, line) for pattern in SKIP_PATTERNS)
+
+
+def _diff(base: str, head: str, paths: list[str]) -> str:
+    return _git("diff", "--unified=0", base, head, "--", *paths).stdout
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Enforce the repository merge policy.")
+    parser.add_argument("--base-ref", default="origin/main", help="Base ref to compare against")
+    parser.add_argument("--head-ref", default="HEAD", help="Head ref to check")
+    args = parser.parse_args(argv)
+
+    errors: list[str] = []
+    head = args.head_ref
+    base = resolve_base(args.base_ref, head)
+
+    current_text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    floor, branch = parse_coverage_settings(current_text)
+    if floor is None:
+        errors.append("pyproject.toml does not set [tool.coverage.report] fail_under")
+    elif floor < MIN_TOTAL_COVERAGE:
+        errors.append(f"coverage floor {floor:.1f} is below the required {MIN_TOTAL_COVERAGE:.1f}")
+    if not branch:
+        errors.append("branch coverage is disabled in [tool.coverage.run]")
+
+    if base is not None:
+        base_pyproject = _git("show", f"{base}:pyproject.toml", check=False)
+        if base_pyproject.returncode == 0:
+            base_floor = parse_fail_under(base_pyproject.stdout)
+            if base_floor is not None and floor is not None and floor < base_floor:
+                errors.append(
+                    f"coverage floor was lowered from {base_floor:.1f} to {floor:.1f}"
+                )
+
+        skip_diff = _diff(base, head, ["tests", "src"])
+        for line in added_lines(skip_diff):
+            if not is_ignorable(line) and matches_skip(line):
+                errors.append(f"skip/xfail marker added: {line.strip()}")
+
+        workflow_diff = _diff(base, head, [".github/workflows"])
+        for line in added_lines(workflow_diff):
+            if is_ignorable(line):
+                continue
+            for pattern in WORKFLOW_BYPASS_PATTERNS:
+                if re.search(pattern, line, re.IGNORECASE):
+                    errors.append(f"workflow bypass added: {line.strip()}")
+                    break
+
+        changed = [
+            path
+            for path in _git("diff", "--name-only", base, head).stdout.splitlines()
+            if path
+        ]
+        source_paths = [
+            path
+            for path in changed
+            if path.startswith("src/markat/") and path.endswith(".py")
+        ]
+        executable_sources: list[str] = []
+        for path in source_paths:
+            path_diff = _diff(base, head, [path])
+            if any(not is_ignorable(line) for line in changed_lines(path_diff)):
+                executable_sources.append(path)
+
+        if executable_sources:
+            tests_changed = any(
+                path.startswith("tests/") and path.endswith(".py") for path in changed
+            )
+            if not tests_changed:
+                joined = ", ".join(executable_sources)
+                errors.append(f"executable source changes without a test change: {joined}")
+
+    print(f"policy: base={base or 'none'} head={head}")
+    print(f"policy: floor={floor if floor is not None else 'missing'} branch={branch}")
+    if errors:
+        for error in errors:
+            print(f"FAIL: {error}")
+        return 1
+    print("policy: OK")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

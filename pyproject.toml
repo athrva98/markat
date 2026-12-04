@@ -50,6 +50,8 @@ Issues = "https://github.com/athrva98/markat/issues"
 dev = [
     "pytest>=8.0.0",
     "pytest-cov>=5.0.0",
+    "diff-cover>=9.0.0",
+    "tomli>=2.0.0; python_version < '3.11'",
 ]
 
 [project.scripts]
