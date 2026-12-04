@@ -17,6 +17,10 @@ Deliberate slice-1 limits:
   slices (graph canonicalization, cost-model wiring). The lifting gate
   consults only target membership, so its boolean behaviour is identical to
   the pre-registry implementation.
+- Layout ops (``t``, ``transpose``, ``permute``, ``reshape``, ``view``)
+  intentionally have no ``mem_bytes_fn`` in this slice: they are strided
+  views that move no data; ``contiguous`` is the only layout op that
+  materializes and models its copy.
 """
 
 from __future__ import annotations
@@ -25,7 +29,7 @@ import operator
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Final
 
 import torch
 import torch.fx as fx
@@ -128,6 +132,31 @@ def _copy_mem_bytes(shapes: Sequence[ShapeArg], dtype_bytes: int) -> float:
     """``contiguous()`` materializes a dense copy: read + write every element."""
     numel = _numel(shapes[0]) if shapes else 0
     return 2.0 * numel * dtype_bytes
+
+
+def _assert_unique_call_targets(descriptors: tuple[OpDescriptor, ...]) -> None:
+    """Raise if any call target is claimed by more than one descriptor.
+
+    Single-source-of-truth build-time check over the descriptor tuple: every
+    ``call_function`` target and ``call_method`` name must resolve to exactly
+    one canonical op.
+    """
+    seen: dict[Any, str] = {}
+    for descriptor in descriptors:
+        for target in descriptor.function_targets:
+            if target in seen:
+                raise ValueError(
+                    f"call_function target {target!r} is claimed by both "
+                    f"{seen[target]!r} and {descriptor.name!r}"
+                )
+            seen[target] = descriptor.name
+        for name in descriptor.method_names:
+            if name in seen:
+                raise ValueError(
+                    f"call_method name {name!r} is claimed by both "
+                    f"{seen[name]!r} and {descriptor.name!r}"
+                )
+            seen[name] = descriptor.name
 
 
 @dataclass(frozen=True)
@@ -305,6 +334,9 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
     ),
 )
 
+# Build-time single-source-of-truth check: no call target is claimed twice.
+_assert_unique_call_targets(_OP_DESCRIPTORS)
+
 #: Canonical name -> descriptor. Immutable.
 OP_REGISTRY: Final[Mapping[str, OpDescriptor]] = MappingProxyType(
     {descriptor.name: descriptor for descriptor in _OP_DESCRIPTORS}
@@ -349,7 +381,12 @@ def lookup_op(node: object) -> OpDescriptor | None:
             # treated any that appeared as unknown ops; keep that behaviour.
             return None
     if node.op == "call_method":
-        # fx.Node validates call_method targets to be str on every supported
-        # torch version, so the mapping get is total here.
-        return _METHOD_NAMES.get(node.target)
+        # fx.Node.__init__ validates call_method targets to be str on current
+        # torch; mirror the function branch's guard so a node violating the
+        # contract (or an unhashable one) falls through to unknown instead of
+        # crashing, matching the previous tuple-membership gate.
+        try:
+            return _METHOD_NAMES.get(node.target)
+        except TypeError:
+            return None
     return None

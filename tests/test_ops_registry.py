@@ -11,9 +11,10 @@ verbatim copy of the pre-registry implementation.
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import operator
-from typing import Any
+from typing import Any, get_type_hints
 
 import pytest
 import torch
@@ -24,7 +25,11 @@ import torch.nn.functional as F
 from markat.cost_model import RooflineCostModel
 from markat.egraph.pass_runner import _is_algebraic_node
 from markat.ir import OP_REGISTRY, OpDescriptor, lookup_op
+from markat.ir import ops_registry as ops_registry_module
 from markat.ir.ops_registry import (
+    _FUNCTION_TARGETS,
+    _METHOD_NAMES,
+    _assert_unique_call_targets,
     _copy_mem_bytes,
     _elementwise_flops,
     _elementwise_mem_bytes,
@@ -203,6 +208,16 @@ def _call_nodes(
     return function_nodes, method_nodes
 
 
+def test_module_type_annotations_resolve() -> None:
+    # Regression guard for the blocking review item: module-level annotations
+    # referencing typing.Final must evaluate without NameError.
+    hints = get_type_hints(ops_registry_module)
+    for name in ("_OP_DESCRIPTORS", "OP_REGISTRY", "_FUNCTION_TARGETS", "_METHOD_NAMES"):
+        assert name in hints
+    assert get_type_hints(OpDescriptor)["name"] is str
+    assert get_type_hints(lookup_op)["node"] is object
+
+
 def test_registry_covers_exactly_the_legacy_gate_targets() -> None:
     expected_functions = {
         operator.add,
@@ -246,6 +261,29 @@ def test_registry_covers_exactly_the_legacy_gate_targets() -> None:
     }
     assert registered_functions == expected_functions
     assert registered_methods == expected_methods
+
+
+def test_call_targets_are_unique_across_descriptors() -> None:
+    # Happy path: the registry tuple itself passes the build-time check.
+    assert _assert_unique_call_targets(tuple(OP_REGISTRY.values())) is None
+    # A call_function target claimed twice is rejected, naming both owners.
+    first = OpDescriptor(name="first", function_targets=(torch.add,), arity=(2, 2))
+    second = OpDescriptor(name="second", function_targets=(torch.add,), arity=(2, 2))
+    with pytest.raises(ValueError, match="claimed by both 'first' and 'second'"):
+        _assert_unique_call_targets((first, second))
+    # Same for a call_method name claimed twice.
+    third = OpDescriptor(name="third", method_names=("view",), arity=(2, None))
+    fourth = OpDescriptor(name="fourth", method_names=("view",), arity=(2, None))
+    with pytest.raises(ValueError, match="claimed by both 'third' and 'fourth'"):
+        _assert_unique_call_targets((third, fourth))
+
+
+def test_every_registered_target_maps_back_to_its_descriptor() -> None:
+    for descriptor in OP_REGISTRY.values():
+        for target in descriptor.function_targets:
+            assert _FUNCTION_TARGETS[target] is descriptor
+        for name in descriptor.method_names:
+            assert _METHOD_NAMES[name] is descriptor
 
 
 def test_lookup_op_resolves_known_function_and_method_targets() -> None:
@@ -338,6 +376,29 @@ def test_unhashable_function_targets_are_treated_as_unknown() -> None:
     assert lookup_op(node) is None
     assert _is_algebraic_node(node, {}) is False
     assert _legacy_is_algebraic_node(node, {}) is False
+
+
+def test_malformed_method_targets_are_treated_as_unknown() -> None:
+    # call_method targets must be str per the FX contract; nodes violating it
+    # are built here by shallow-copying a real call_method node and swapping
+    # the target. They must fall through to unknown, not crash.
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    real = graph.call_method("reshape", (x,))
+
+    unhashable = copy.copy(real)
+    unhashable.target = [1, 2]
+    with pytest.raises(TypeError):
+        hash(unhashable.target)
+    assert lookup_op(unhashable) is None
+
+    non_str_hashable = copy.copy(real)
+    non_str_hashable.target = 42
+    assert lookup_op(non_str_hashable) is None
+
+    for node in (unhashable, non_str_hashable):
+        assert _is_algebraic_node(node, {}) is False
+        assert _legacy_is_algebraic_node(node, {}) is False
 
 
 def test_keyword_bearing_nodes_are_gated_by_the_pass_not_the_registry() -> None:
