@@ -1,3 +1,6 @@
+# Copyright 2026 Athrva Pandhare
+# SPDX-License-Identifier: Apache-2.0
+
 """Export simplified PyTorch/FX models and multi-rate Robotics/AV bundles to validated ONNX + QDQ."""
 
 from __future__ import annotations

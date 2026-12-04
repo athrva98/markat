@@ -1,3 +1,6 @@
+# Copyright 2026 Athrva Pandhare
+# SPDX-License-Identifier: Apache-2.0
+
 """Propagate concrete or symbolic shapes, dtypes, and constant provenance across FX graphs."""
 
 from __future__ import annotations

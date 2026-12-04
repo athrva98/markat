@@ -1,3 +1,6 @@
+# Copyright 2026 Athrva Pandhare
+# SPDX-License-Identifier: Apache-2.0
+
 """Compile-time constant folding and Conv/Linear + BatchNorm / LayerNorm affine folding."""
 
 from __future__ import annotations

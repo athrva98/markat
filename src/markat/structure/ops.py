@@ -1,3 +1,6 @@
+# Copyright 2026 Athrva Pandhare
+# SPDX-License-Identifier: Apache-2.0
+
 """Specialized inference operators exploiting block sparsity, causal fast-paths, and structured weights."""
 
 from __future__ import annotations

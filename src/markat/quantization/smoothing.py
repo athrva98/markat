@@ -1,3 +1,6 @@
+# Copyright 2026 Athrva Pandhare
+# SPDX-License-Identifier: Apache-2.0
+
 """Exact algebraic outlier smoothing: SmoothQuant channel migration and Walsh-Hadamard rotations."""
 
 from __future__ import annotations

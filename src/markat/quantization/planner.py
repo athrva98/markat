@@ -1,3 +1,6 @@
+# Copyright 2026 Athrva Pandhare
+# SPDX-License-Identifier: Apache-2.0
+
 """Sensitivity-aware mixed-precision planner with SmoothQuant, Conv2d QDQ, and kinematic head safety."""
 
 from __future__ import annotations

@@ -1,3 +1,6 @@
+# Copyright 2026 Athrva Pandhare
+# SPDX-License-Identifier: Apache-2.0
+
 """Frontend ingestion and symbolic metadata propagation."""
 
 from markat.frontend.ingest import ingest_model

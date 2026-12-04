@@ -1,3 +1,6 @@
+# Copyright 2026 Athrva Pandhare
+# SPDX-License-Identifier: Apache-2.0
+
 """Lift FX algebraic islands into an E-Graph, saturate, extract optimal DAG, and splice back."""
 
 from __future__ import annotations

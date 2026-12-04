@@ -1,3 +1,6 @@
+# Copyright 2026 Athrva Pandhare
+# SPDX-License-Identifier: Apache-2.0
+
 """Roofline FLOP, memory-bandwidth, and parameter-footprint cost model."""
 
 from __future__ import annotations

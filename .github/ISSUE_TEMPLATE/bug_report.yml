@@ -1,0 +1,52 @@
+name: Bug report
+description: Report a compiler, numerical, or export problem
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not report security issues here. See SECURITY.md for private reporting.
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: What went wrong, and what did you expect instead?
+    validations:
+      required: true
+  - type: textarea
+    id: reproducer
+    attributes:
+      label: Minimal reproducer
+      description: A small model, graph, or command that triggers the problem.
+      render: python
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: Markat commit, Python, PyTorch, ONNX, ONNX Runtime, and platform.
+      placeholder: "markat 0.2.0, Python 3.12, PyTorch 2.13, ONNX 1.22, ORT 1.28, Windows 11"
+    validations:
+      required: true
+  - type: dropdown
+    id: backend
+    attributes:
+      label: Target backend
+      options:
+        - generic ONNX
+        - tensorrt_orin
+        - tensorrt_thor
+        - qnn_htp
+        - openvino_cpu
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs and metrics
+      description: Traceback, SQNR, relative L2, ONNX graph, or exported report.
+      render: text
+    validations:
+      required: false

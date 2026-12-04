@@ -1,3 +1,6 @@
+# Copyright 2026 Athrva Pandhare
+# SPDX-License-Identifier: Apache-2.0
+
 """Main orchestration pipeline for Markat algebraic, structural, and quantization simplification."""
 
 from __future__ import annotations

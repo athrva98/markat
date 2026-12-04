@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68.0"]
+requires = ["setuptools>=77.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,6 +8,29 @@ version = "0.2.0"
 description = "Algebraic, symbolic, structural, and target-aware PyTorch-to-ONNX/QDQ model simplifier for Robotics & AV"
 readme = "README.md"
 requires-python = ">=3.10"
+authors = [{ name = "Athrva Pandhare" }]
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+keywords = [
+    "pytorch",
+    "onnx",
+    "quantization",
+    "model-compiler",
+    "robotics",
+    "autonomous-driving",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Software Development :: Compilers",
+    "Topic :: Scientific/Engineering :: Mathematics",
+]
 dependencies = [
     "torch>=2.2.0",
     "sympy>=1.12",
@@ -17,6 +40,11 @@ dependencies = [
     "onnxscript>=0.1.0",
     "onnxruntime>=1.18.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/athrva98/markat"
+Repository = "https://github.com/athrva98/markat"
+Issues = "https://github.com/athrva98/markat/issues"
 
 [project.optional-dependencies]
 dev = [

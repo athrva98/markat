@@ -1,3 +1,6 @@
+# Copyright 2026 Athrva Pandhare
+# SPDX-License-Identifier: Apache-2.0
+
 """Robotics, Autonomous Vehicle, and Diffusion/Flow-Matching graph optimization passes."""
 
 from markat.robotics.loop_hoister import (

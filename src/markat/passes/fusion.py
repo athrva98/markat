@@ -1,3 +1,6 @@
+# Copyright 2026 Athrva Pandhare
+# SPDX-License-Identifier: Apache-2.0
+
 """Horizontal sibling Linear fusion (e.g., QKV / SwiGLU) and graph-level CSE / identity cleanup."""
 
 from __future__ import annotations

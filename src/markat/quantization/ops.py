@@ -1,3 +1,6 @@
+# Copyright 2026 Athrva Pandhare
+# SPDX-License-Identifier: Apache-2.0
+
 """Quantized Linear & Conv2d inference modules supporting packed buffers and ONNX QDQ lowering."""
 
 from __future__ import annotations

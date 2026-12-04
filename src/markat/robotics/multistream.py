@@ -1,3 +1,6 @@
+# Copyright 2026 Athrva Pandhare
+# SPDX-License-Identifier: Apache-2.0
+
 """Zipper-vectorize N isomorphic sensor/camera streams into a single batched execution."""
 
 from __future__ import annotations
