@@ -1,0 +1,590 @@
+# Copyright 2026 Athrva Pandhare
+# SPDX-License-Identifier: Apache-2.0
+
+"""Tests for the canonical operator registry (MKT-101 slice 1).
+
+Covers registry lookups (known function/method forms, unknown-op fallback,
+non-node inputs), descriptor invariants and immutability, the FLOP/memory
+metadata callables, and boolean parity of ``_is_algebraic_node`` against a
+verbatim copy of the pre-registry implementation.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import operator
+from typing import Any
+
+import pytest
+import torch
+import torch.fx as fx
+import torch.nn as nn
+import torch.nn.functional as F
+
+from markat.cost_model import RooflineCostModel
+from markat.egraph.pass_runner import _is_algebraic_node
+from markat.ir import OP_REGISTRY, OpDescriptor, lookup_op
+from markat.ir.ops_registry import (
+    _copy_mem_bytes,
+    _elementwise_flops,
+    _elementwise_mem_bytes,
+    _matmul_flops,
+    _matmul_mem_bytes,
+    _matmul_out_numel,
+    _numel,
+    _safe_dim,
+    _zero_flops,
+)
+
+
+@torch.fx.wrap
+def matmul(a: Any, b: Any) -> Any:
+    """Free helper kept as a ``call_function`` target by ``torch.fx.wrap``.
+
+    Its ``__name__`` deliberately collides with a registered method name: the
+    gate must match call_function targets by identity, never by name.
+    """
+    return a @ b
+
+
+@torch.fx.wrap
+def view(x: Any, shape: Any) -> Any:
+    """Same as :func:`matmul`, colliding with the ``view`` method name."""
+    return x.reshape(shape)
+
+
+class _RegistryOps(nn.Module):
+    """Traces one node for every registered call form plus unknown/kwargs/module ops."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.lin = nn.Linear(8, 16)
+        self.act = nn.ReLU()
+        self.register_buffer("w", torch.randn(16, 8))
+        self.register_buffer("b", torch.randn(16))
+
+    def forward(
+        self, x: torch.Tensor, y: torch.Tensor, z: torch.Tensor
+    ) -> tuple[torch.Tensor, ...]:
+        x3 = x.reshape(2, 2, 8)
+        return (
+            # Registered call_function forms (operator.*, torch.*, F.linear).
+            x + y,
+            x - y,
+            x * y,
+            x / y,
+            -x,
+            x @ z,
+            torch.add(x, y),
+            torch.sub(x, y),
+            torch.mul(x, y),
+            torch.div(x, y),
+            torch.neg(x),
+            torch.matmul(x, z),
+            torch.mm(x, z),
+            torch.bmm(x3, x3.transpose(1, 2)),
+            torch.transpose(x, 0, 1),
+            torch.t(x),
+            torch.permute(x, (1, 0)),
+            torch.reshape(x, (2, 16)),
+            F.linear(x, self.w),
+            F.linear(x, self.w, self.b),
+            # Registered call_method forms.
+            x.matmul(z),
+            x.mm(z),
+            x3.bmm(x3.transpose(1, 2)),
+            x.transpose(0, 1),
+            x.t(),
+            x.permute(1, 0),
+            x.reshape(2, 16),
+            x.view(2, 16),
+            x.contiguous(),
+            # Registered targets carrying kwargs: the registry resolves them,
+            # the lifting gate rejects kwargs.
+            torch.add(x, y, alpha=1.0),
+            x.transpose(dim0=0, dim1=1),
+            # Unknown ops: unknown function/method targets, and method
+            # spellings of elementwise ops that were never registered.
+            torch.relu(x),
+            x.sigmoid(),
+            x.add(y),
+            x.sub(y),
+            x.mul(y),
+            x.div(y),
+            x.neg(),
+            matmul(x, z),
+            view(x, (2, 16)),
+            # Module calls: only exact nn.Linear is algebraic.
+            self.lin(x),
+            self.act(x),
+        )
+
+
+class _SoftmaxHead(nn.Module):
+    """call_function with kwargs, an unknown method, and an exact nn.Linear module."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.head = nn.Linear(8, 4)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        logits = self.head(x)
+        flat = torch.reshape(logits, (logits.size(0), -1))
+        return torch.softmax(flat, dim=-1)
+
+
+def _legacy_is_algebraic_node(node: fx.Node, modules: dict[str, nn.Module]) -> bool:
+    """Verbatim copy of the pre-registry gate from ``pass_runner.py``.
+
+    Parity oracle: the registry-wired gate must return the identical boolean
+    for every FX node.
+    """
+    if node.op == "call_module":
+        mod = modules.get(str(node.target))
+        return type(mod) is nn.Linear
+    if node.op not in ("call_function", "call_method"):
+        return False
+    if node.kwargs:
+        return False
+    t = node.target
+    tname = getattr(t, "__name__", str(t))
+    if t in (
+        operator.add,
+        operator.sub,
+        operator.mul,
+        operator.truediv,
+        operator.neg,
+        operator.matmul,
+        torch.add,
+        torch.sub,
+        torch.mul,
+        torch.div,
+        torch.neg,
+        torch.matmul,
+        torch.mm,
+        torch.bmm,
+        torch.transpose,
+        torch.t,
+        torch.permute,
+        torch.reshape,
+        F.linear,
+    ):
+        return True
+    if node.op == "call_method" and tname in (
+        "matmul",
+        "bmm",
+        "mm",
+        "transpose",
+        "t",
+        "permute",
+        "reshape",
+        "view",
+        "contiguous",
+    ):
+        return True
+    return False
+
+
+def _traced(module: nn.Module) -> fx.GraphModule:
+    return fx.symbolic_trace(module)
+
+
+def _call_nodes(
+    gm: fx.GraphModule,
+) -> tuple[dict[Any, fx.Node], dict[str, fx.Node]]:
+    """First ``call_function`` node per target and first ``call_method`` node per name."""
+    function_nodes: dict[Any, fx.Node] = {}
+    method_nodes: dict[str, fx.Node] = {}
+    for node in gm.graph.nodes:
+        if node.op == "call_function":
+            function_nodes.setdefault(node.target, node)
+        elif node.op == "call_method" and isinstance(node.target, str):
+            method_nodes.setdefault(node.target, node)
+    return function_nodes, method_nodes
+
+
+def test_registry_covers_exactly_the_legacy_gate_targets() -> None:
+    expected_functions = {
+        operator.add,
+        operator.sub,
+        operator.mul,
+        operator.truediv,
+        operator.neg,
+        operator.matmul,
+        torch.add,
+        torch.sub,
+        torch.mul,
+        torch.div,
+        torch.neg,
+        torch.matmul,
+        torch.mm,
+        torch.bmm,
+        torch.transpose,
+        torch.t,
+        torch.permute,
+        torch.reshape,
+        F.linear,
+    }
+    expected_methods = {
+        "matmul",
+        "bmm",
+        "mm",
+        "transpose",
+        "t",
+        "permute",
+        "reshape",
+        "view",
+        "contiguous",
+    }
+    registered_functions = {
+        target
+        for descriptor in OP_REGISTRY.values()
+        for target in descriptor.function_targets
+    }
+    registered_methods = {
+        name for descriptor in OP_REGISTRY.values() for name in descriptor.method_names
+    }
+    assert registered_functions == expected_functions
+    assert registered_methods == expected_methods
+
+
+def test_lookup_op_resolves_known_function_and_method_targets() -> None:
+    gm = _traced(_RegistryOps())
+    function_nodes, method_nodes = _call_nodes(gm)
+    for descriptor in OP_REGISTRY.values():
+        for target in descriptor.function_targets:
+            assert lookup_op(function_nodes[target]) is descriptor
+        for name in descriptor.method_names:
+            assert lookup_op(method_nodes[name]) is descriptor
+
+
+def test_equivalent_spellings_map_to_one_descriptor() -> None:
+    gm = _traced(_RegistryOps())
+    function_nodes, method_nodes = _call_nodes(gm)
+    assert lookup_op(function_nodes[operator.matmul]) is lookup_op(
+        function_nodes[torch.matmul]
+    )
+    assert lookup_op(function_nodes[operator.matmul]) is lookup_op(
+        method_nodes["matmul"]
+    )
+    assert lookup_op(function_nodes[operator.add]) is lookup_op(
+        function_nodes[torch.add]
+    )
+    assert lookup_op(function_nodes[operator.truediv]) is lookup_op(
+        function_nodes[torch.div]
+    )
+    assert lookup_op(function_nodes[torch.mm]) is lookup_op(method_nodes["mm"])
+    assert lookup_op(function_nodes[torch.bmm]) is lookup_op(method_nodes["bmm"])
+    assert lookup_op(function_nodes[torch.transpose]) is lookup_op(
+        method_nodes["transpose"]
+    )
+    assert lookup_op(function_nodes[torch.t]) is lookup_op(method_nodes["t"])
+    assert lookup_op(function_nodes[torch.permute]) is lookup_op(
+        method_nodes["permute"]
+    )
+    assert lookup_op(function_nodes[torch.reshape]) is lookup_op(
+        method_nodes["reshape"]
+    )
+
+
+def test_lookup_op_unknown_targets_return_none() -> None:
+    gm = _traced(_RegistryOps())
+    function_nodes, method_nodes = _call_nodes(gm)
+    # Unknown functions...
+    assert lookup_op(function_nodes[torch.relu]) is None
+    # ...and functions whose __name__ collides with registered method names:
+    # identity matching must keep them unknown.
+    assert lookup_op(function_nodes[matmul]) is None
+    assert lookup_op(function_nodes[view]) is None
+    # Unknown methods, including elementwise method spellings that were never
+    # registered (x.add(y) was not algebraic before the registry either).
+    for name in ("sigmoid", "add", "sub", "mul", "div", "neg"):
+        assert lookup_op(method_nodes[name]) is None
+    assert lookup_op(method_nodes["transpose"]) is not None  # method space works
+    # Every non-call node kind resolves to None (placeholder, get_attr,
+    # call_module, output).
+    for node in gm.graph.nodes:
+        if node.op not in ("call_function", "call_method"):
+            assert lookup_op(node) is None
+
+
+def test_lookup_op_rejects_non_node_inputs() -> None:
+    for bad_input in (
+        None,
+        "add",
+        42,
+        3.14,
+        ("call_function", torch.add),
+        operator.add,
+        torch.add,
+        OP_REGISTRY["add"],
+    ):
+        assert lookup_op(bad_input) is None
+
+
+def test_unhashable_function_targets_are_treated_as_unknown() -> None:
+    class _UnhashableCallable:
+        __hash__ = None  # type: ignore[assignment]
+        __name__ = "weird"
+
+        def __call__(self, *args: Any) -> Any:
+            return args[0] if args else None
+
+    graph = fx.Graph()
+    graph.placeholder("x")
+    node = fx.Node(graph, "weird", "call_function", _UnhashableCallable(), (), {})
+    with pytest.raises(TypeError):
+        hash(node.target)
+    assert lookup_op(node) is None
+    assert _is_algebraic_node(node, {}) is False
+    assert _legacy_is_algebraic_node(node, {}) is False
+
+
+def test_keyword_bearing_nodes_are_gated_by_the_pass_not_the_registry() -> None:
+    gm = _traced(_RegistryOps())
+    modules = dict(gm.named_modules())
+    kwarg_nodes = [
+        node
+        for node in gm.graph.nodes
+        if node.op in ("call_function", "call_method") and node.kwargs
+    ]
+    kinds = {
+        (node.op, getattr(node.target, "__name__", node.target))
+        for node in kwarg_nodes
+    }
+    assert kinds == {("call_function", "add"), ("call_method", "transpose")}
+    for node in kwarg_nodes:
+        # The registry still resolves the target...
+        assert lookup_op(node) is not None
+        # ...but the lifting gate rejects kwargs, exactly as before.
+        assert _is_algebraic_node(node, modules) is False
+        assert _legacy_is_algebraic_node(node, modules) is False
+
+
+def test_registry_descriptor_invariants() -> None:
+    assert set(OP_REGISTRY) == {
+        "add",
+        "sub",
+        "mul",
+        "div",
+        "neg",
+        "matmul",
+        "mm",
+        "bmm",
+        "transpose",
+        "t",
+        "permute",
+        "reshape",
+        "view",
+        "contiguous",
+        "linear",
+    }
+    for name, descriptor in OP_REGISTRY.items():
+        assert descriptor.name == name
+        assert isinstance(descriptor.name, str) and descriptor.name.strip() != ""
+        assert descriptor.function_targets or descriptor.method_names
+        low, high = descriptor.arity
+        assert low >= 1
+        assert high is None or high >= low
+        assert isinstance(descriptor.commutative, bool)
+        assert isinstance(descriptor.batch_equivariant, bool)
+        assert isinstance(descriptor.layout_only, bool)
+        assert isinstance(descriptor.pure, bool)
+        assert descriptor.pure is True  # every registered op is side-effect free
+
+
+def test_registry_semantic_flags() -> None:
+    commutative = {name for name, d in OP_REGISTRY.items() if d.commutative}
+    assert commutative == {"add", "mul"}
+    layout_only = {name for name, d in OP_REGISTRY.items() if d.layout_only}
+    assert layout_only == {"transpose", "t", "permute", "reshape", "view", "contiguous"}
+    batch_equivariant = {name for name, d in OP_REGISTRY.items() if d.batch_equivariant}
+    assert batch_equivariant == {
+        "add",
+        "sub",
+        "mul",
+        "div",
+        "neg",
+        "matmul",
+        "contiguous",
+        "linear",
+    }
+    # Exact-rank contractions and dim-indexed layout ops are not equivariant
+    # under a prepended batch dimension.
+    for name in ("mm", "bmm", "transpose", "t", "permute", "reshape", "view"):
+        assert OP_REGISTRY[name].batch_equivariant is False
+    # Metadata modelling boundaries: layout ops cost no arithmetic,
+    # contiguous() models its dense copy, linear defers to matmul+add.
+    for name in ("transpose", "t", "permute", "reshape", "view", "contiguous"):
+        assert OP_REGISTRY[name].flops_fn is not None
+    assert OP_REGISTRY["view"].mem_bytes_fn is None
+    assert OP_REGISTRY["contiguous"].mem_bytes_fn is not None
+    assert OP_REGISTRY["linear"].flops_fn is None
+    assert OP_REGISTRY["linear"].mem_bytes_fn is None
+    assert OP_REGISTRY["matmul"].flops_fn is not None
+
+
+def test_registry_and_descriptors_are_immutable() -> None:
+    descriptor = OP_REGISTRY["add"]
+    with pytest.raises(TypeError):
+        OP_REGISTRY["add"] = descriptor  # type: ignore[index]
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        descriptor.name = "renamed"  # type: ignore[misc]
+    with pytest.raises(AttributeError):
+        descriptor.function_targets.append(operator.sub)  # type: ignore[attr-defined]
+    assert isinstance(hash(descriptor), int)
+    assert OP_REGISTRY["add"] is descriptor
+
+
+def test_descriptor_validation_rejects_invalid_definitions() -> None:
+    with pytest.raises(ValueError, match="non-empty"):
+        OpDescriptor(name="", function_targets=(operator.add,))
+    with pytest.raises(ValueError, match="call form"):
+        OpDescriptor(name="orphan")
+    with pytest.raises(ValueError, match="call form"):
+        OpDescriptor(name="orphan", function_targets=(), method_names=())
+    with pytest.raises(ValueError, match="arity"):
+        OpDescriptor(name="zero_min", method_names=("f",), arity=(0, 2))
+    with pytest.raises(ValueError, match="arity"):
+        OpDescriptor(name="inverted", method_names=("f",), arity=(3, 2))
+    # Valid boundaries.
+    variadic = OpDescriptor(name="variadic", method_names=("f",), arity=(2, None))
+    assert variadic.arity == (2, None)
+    exact = OpDescriptor(name="exact", function_targets=(operator.add,), arity=(2, 2))
+    assert exact.arity == (2, 2)
+
+
+def test_metadata_callables_match_cost_model_conventions() -> None:
+    # Elementwise: one flop per output element (largest input), read every
+    # input once and write the output once.
+    assert _elementwise_flops([(4, 8), (4, 8)]) == 32.0
+    assert _elementwise_flops([(2, 4, 8), (8,)]) == 64.0
+    assert _elementwise_flops([None, (4, 8)]) == 32.0
+    assert _elementwise_flops([]) == 0.0
+    assert _elementwise_mem_bytes([(4, 8), (4, 8)], 4) == (32 + 32 + 32) * 4
+    # Matmul: 2 * out_numel * k, identical to RooflineCostModel.matmul_flops.
+    cost_model = RooflineCostModel()
+    shape_cases = (
+        ((4, 8), (8, 16)),
+        ((4, 8), (8,)),  # matrix-vector
+        ((8,), (8,)),  # dot product
+        ((8,), (8, 16)),  # vector-matrix
+        ((2, 4, 8), (2, 8, 16)),  # batched
+        ((2, 4, 8), (1, 8, 16)),  # broadcast batch
+        ((3, 2, 4, 8), (8, 16)),  # extra leading batch dims on the left
+        ((4, 8), (2, 8, 16)),  # extra leading batch dims on the right
+    )
+    for shape_a, shape_b in shape_cases:
+        assert _matmul_flops([shape_a, shape_b]) == cost_model.matmul_flops(
+            shape_a, shape_b
+        )
+    assert _matmul_flops([None, (8, 16)]) == 0.0
+    assert _matmul_flops([(4, 8), None]) == 0.0
+    assert _matmul_flops([(), (8, 16)]) == 0.0
+    assert _matmul_flops([(4, 8)]) == 0.0
+    # The output-size helper carries its own guards for direct callers.
+    assert _matmul_out_numel([None, (8, 16)]) == 0
+    assert _matmul_out_numel([(4, 8)]) == 0
+    assert _matmul_out_numel([(), (8, 16)]) == 0
+    assert _matmul_out_numel([(4, 8), (8, 16)]) == 64
+    assert _matmul_mem_bytes([(4, 8), (8, 16)], 4) == (32 + 128 + 64) * 4
+    assert _matmul_mem_bytes([None, (8, 16)], 4) == 0.0
+    assert _matmul_mem_bytes([(4, 8)], 4) == 0.0
+    # Layout ops: no arithmetic; contiguous() models its read + write copy.
+    assert _zero_flops([(4, 8)]) == 0.0
+    assert _copy_mem_bytes([(4, 8)], 4) == 2 * 32 * 4
+    assert _copy_mem_bytes([], 4) == 0.0
+
+
+def test_symbolic_dims_fall_back_to_nominal_size() -> None:
+    class _SymDim:
+        def __int__(self) -> int:
+            raise ValueError("symbolic")
+
+    assert _safe_dim(_SymDim()) == 64
+    assert _safe_dim(None) == 64
+    assert _safe_dim(0) == 1
+    assert _numel(None) == 0
+    assert _numel((4, _SymDim())) == 256
+    assert _elementwise_flops([(4, _SymDim())]) == 256.0
+    # Batch dims that cannot be coerced follow the same nominal-size rule,
+    # whether the symbol sits in an M dim...
+    sym = _SymDim()
+    assert _matmul_flops([(2, sym, 8), (2, 8, 16)]) == 2.0 * 2 * 64 * 16 * 8
+    # ...or in a broadcast batch dim.
+    assert _matmul_flops([(2, sym, 4, 8), (2, 3, 8, 16)]) == 2.0 * 128 * 4 * 16 * 8
+
+
+def test_is_algebraic_node_matches_pre_registry_gate_for_every_node() -> None:
+    for model in (_RegistryOps(), _SoftmaxHead()):
+        gm = _traced(model)
+        modules = dict(gm.named_modules())
+        for node in gm.graph.nodes:
+            assert _is_algebraic_node(node, modules) is _legacy_is_algebraic_node(
+                node, modules
+            )
+
+
+def test_is_algebraic_node_expected_results() -> None:
+    gm = _traced(_RegistryOps())
+    modules = dict(gm.named_modules())
+    function_nodes, method_nodes = _call_nodes(gm)
+    for target in (
+        operator.add,
+        operator.sub,
+        operator.mul,
+        operator.truediv,
+        operator.neg,
+        operator.matmul,
+        torch.add,
+        torch.sub,
+        torch.mul,
+        torch.div,
+        torch.neg,
+        torch.matmul,
+        torch.mm,
+        torch.bmm,
+        torch.transpose,
+        torch.t,
+        torch.permute,
+        torch.reshape,
+        F.linear,
+    ):
+        assert _is_algebraic_node(function_nodes[target], modules) is True
+    for name in (
+        "matmul",
+        "bmm",
+        "mm",
+        "transpose",
+        "t",
+        "permute",
+        "reshape",
+        "view",
+        "contiguous",
+    ):
+        assert _is_algebraic_node(method_nodes[name], modules) is True
+    # Method spellings of elementwise ops were never algebraic and stay so.
+    for name in ("add", "sub", "mul", "div", "neg", "sigmoid"):
+        assert _is_algebraic_node(method_nodes[name], modules) is False
+    # Unknown functions stay unknown even when their __name__ collides.
+    assert _is_algebraic_node(function_nodes[torch.relu], modules) is False
+    assert _is_algebraic_node(function_nodes[matmul], modules) is False
+    assert _is_algebraic_node(function_nodes[view], modules) is False
+    # Module calls: exact nn.Linear only.
+    module_nodes = {n.target: n for n in gm.graph.nodes if n.op == "call_module"}
+    assert _is_algebraic_node(module_nodes["lin"], modules) is True
+    assert _is_algebraic_node(module_nodes["act"], modules) is False
+    # Non-call nodes stay opaque.
+    for node in gm.graph.nodes:
+        if node.op in ("placeholder", "get_attr", "output"):
+            assert _is_algebraic_node(node, modules) is False
+
+
+def test_is_algebraic_node_on_mixed_module_graph() -> None:
+    gm = _traced(_SoftmaxHead())
+    modules = dict(gm.named_modules())
+    nodes = {node.name: node for node in gm.graph.nodes}
+    assert _is_algebraic_node(nodes["head"], modules) is True  # nn.Linear module
+    assert _is_algebraic_node(nodes["size"], modules) is False  # unknown method
+    assert _is_algebraic_node(nodes["reshape"], modules) is True  # registered form
+    assert _is_algebraic_node(nodes["softmax"], modules) is False  # kwargs + unknown
