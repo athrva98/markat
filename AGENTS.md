@@ -12,6 +12,7 @@ An automated agent may merge a pull request without a separate human approval wh
    - `test (ubuntu-latest, Python 3.10)`
    - `test (ubuntu-latest, Python 3.12)`
    - `test (windows-latest, Python 3.12)`
+   - `policy`
 
    A skipped, cancelled, unavailable, or still-running check is not a pass. Do not merge a red PR.
 
@@ -26,7 +27,13 @@ An automated agent may merge a pull request without a separate human approval wh
    - PRs that change executable code must add tests that exercise the new or changed lines.
    - Documentation-, comment-, or configuration-only PRs may keep total coverage unchanged, but must not lower it.
 
-4. **Patch coverage.** At least 95% of the changed executable lines are covered. If a line is genuinely unreachable, mark it with `pragma: no cover` and explain why in the PR.
+4. **Patch coverage.** At least 95% of the changed executable lines are covered. Run:
+
+   ```shell
+   diff-cover coverage.xml --compare-branch origin/main --fail-under=95
+   ```
+
+   If a line is genuinely unreachable, mark it with `pragma: no cover` and explain why in the PR.
 
 5. **No known regressions.** A PR may not:
    - lower `fail_under`;
@@ -43,6 +50,13 @@ An automated agent may merge a pull request without a separate human approval wh
 
 If any condition fails, the PR stays open for a human decision.
 
+## How this policy is enforced
+
+- The `policy` job runs `scripts/policy_check.py`. It fails when the coverage floor is missing, below 95.0, or lowered; when branch coverage is disabled; when a skip/xfail marker is added under `tests/` or `src/`; when a workflow gains `continue-on-error: true`, an `if: false` guard, or a test-deselection flag; or when executable changes under `src/markat` come without a test-file change.
+- The Linux / Python 3.12 test job runs `diff-cover` against the base commit and fails below 95% patch coverage.
+- The `main` branch is protected: changes require a pull request, all four checks, an up-to-date branch, and linear history. Force-pushes and branch deletion are disabled, and the rules apply to administrators too.
+- There are no label, command-line, or local overrides. If a rule is wrong, change this file and `scripts/policy_check.py` in a dedicated pull request; do not bypass the gate.
+
 ## Delivery rules
 
 - Every change lands through a pull request. Do not commit directly to `main`.
@@ -56,10 +70,11 @@ If any condition fails, the PR stays open for a human decision.
 Before opening or merging a PR:
 
 ```shell
-python -m pytest -q --cov=markat --cov-branch --cov-report=term-missing
+python -m pytest -q --cov=markat --cov-branch --cov-report=term-missing --cov-report=xml
+diff-cover coverage.xml --compare-branch origin/main --fail-under=95
 ```
 
-The suite must pass locally on at least one platform. CI remains the authority for the full matrix.
+The suite must pass locally on at least one platform. CI remains the authority for the full matrix and for the policy job.
 
 ## Review expectations
 

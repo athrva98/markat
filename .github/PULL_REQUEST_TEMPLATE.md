@@ -18,8 +18,10 @@ Patch coverage: <!-- percentage of changed executable lines covered -->
 
 - [ ] Tests cover the success path, fallback path, and invalid or boundary inputs
 - [ ] A regression test was added for the bug being fixed (if applicable)
-- [ ] `python -m pytest -q --cov=markat --cov-branch --cov-report=term-missing` passes
+- [ ] `python -m pytest -q --cov=markat --cov-branch --cov-report=term-missing --cov-report=xml` passes
+- [ ] `diff-cover coverage.xml --compare-branch origin/main --fail-under=95` passes
 - [ ] Total coverage is at or above the base branch and the configured floor
+- [ ] The `policy` job passes
 - [ ] No test was skipped or xfailed to make CI pass
 - [ ] No numerical threshold was loosened
 - [ ] No target operator support was removed

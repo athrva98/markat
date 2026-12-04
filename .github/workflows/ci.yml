@@ -28,6 +28,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-python@v5
         with:
@@ -51,6 +53,12 @@ jobs:
           --cov-report=term-missing
           --cov-report=xml
 
+      - name: Enforce patch coverage
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
+        env:
+          BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || 'HEAD^' }}
+        run: diff-cover coverage.xml --compare-branch "$BASE_REF" --fail-under=95
+
       - name: Publish coverage summary
         if: always()
         shell: bash
@@ -70,3 +78,21 @@ jobs:
           path: coverage.xml
           if-no-files-found: warn
           retention-days: 30
+
+  policy:
+    name: policy
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check repository policy
+        env:
+          BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || 'HEAD^' }}
+        run: python scripts/policy_check.py --base-ref "$BASE_REF"

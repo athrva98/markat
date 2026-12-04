@@ -43,7 +43,15 @@ Python 3.10+ and PyTorch 2.2+ are required. ONNX Runtime is used by the export p
 ## Coverage and CI
 
 - Total branch coverage must stay at or above the `fail_under` floor in `pyproject.toml` (currently 95.0) and must not fall below the base branch.
-- Every required CI job must pass: Linux Python 3.10, Linux Python 3.12, and Windows Python 3.12.
+- Patch coverage of changed executable lines must be at least 95%; CI enforces it with `diff-cover`:
+
+  ```shell
+  python -m pytest -q --cov=markat --cov-branch --cov-report=xml
+  diff-cover coverage.xml --compare-branch origin/main --fail-under=95
+  ```
+
+- Every required CI job must pass: Linux Python 3.10, Linux Python 3.12, Windows Python 3.12, and `policy`.
+- The `policy` job checks the coverage floor, new skip/xfail markers, workflow bypasses, and that executable source changes include tests.
 - Do not skip or xfail a test, lower the coverage floor, loosen numerical tolerances, or remove operators from a target audit to make CI pass.
 
 The repository merge policy in [AGENTS.md](AGENTS.md) describes the exact conditions under which a pull request can be merged.
