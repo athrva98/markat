@@ -1,0 +1,392 @@
+# Copyright 2026 Athrva Pandhare
+# SPDX-License-Identifier: Apache-2.0
+
+"""Canonical operator registry for Markat's algebraic IR (ticket MKT-101, slice 1).
+
+Single source of truth mapping the FX ``call_function`` and ``call_method``
+targets handled by the algebraic lifting gate
+(``markat.egraph.pass_runner._is_algebraic_node``) to immutable canonical
+:class:`OpDescriptor` entries, replacing ``getattr(target, "__name__", ...)``
+string heuristics with typed lookups.
+
+Deliberate slice-1 limits:
+
+- Only function and method call forms are registered. ``call_module`` targets
+  (``nn.Linear``) are resolved by the lifting pass against its module table.
+- ``arity`` and the FLOP/memory callables are descriptive metadata for later
+  slices (graph canonicalization, cost-model wiring). The lifting gate
+  consults only target membership, so its boolean behaviour is identical to
+  the pre-registry implementation.
+- Layout ops (``t``, ``transpose``, ``permute``, ``reshape``, ``view``)
+  intentionally have no ``mem_bytes_fn`` in this slice: they are strided
+  views that move no data; ``contiguous`` is the only layout op that
+  materializes and models its copy.
+"""
+
+from __future__ import annotations
+
+import operator
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from types import MappingProxyType
+from typing import Any, Final
+
+import torch
+import torch.fx as fx
+import torch.nn.functional as F
+
+__all__ = ["OP_REGISTRY", "OpDescriptor", "lookup_op"]
+
+#: Shape handed to the metadata callables; ``None`` marks an unknown shape.
+ShapeArg = tuple[int, ...] | None
+#: ``(input_shapes) -> estimated floating-point operations``.
+FlopsFn = Callable[[Sequence[ShapeArg]], float]
+#: ``(input_shapes, dtype_bytes) -> estimated bytes read + written``.
+MemBytesFn = Callable[[Sequence[ShapeArg], int], float]
+
+
+def _safe_dim(dim: Any) -> int:
+    """Coerce one shape entry to a positive int (symbolic dims count as 64)."""
+    try:
+        return max(int(dim), 1)
+    except (TypeError, ValueError):
+        return 64
+
+
+def _numel(shape: ShapeArg) -> int:
+    """Number of elements in ``shape``; unknown shapes contribute 0."""
+    if shape is None:
+        return 0
+    total = 1
+    for dim in shape:
+        total *= _safe_dim(dim)
+    return total
+
+
+def _elementwise_flops(shapes: Sequence[ShapeArg]) -> float:
+    """One flop per output element (largest input, per the cost-model convention)."""
+    counts = [_numel(shape) for shape in shapes]
+    return float(max(counts, default=0))
+
+
+def _elementwise_mem_bytes(shapes: Sequence[ShapeArg], dtype_bytes: int) -> float:
+    """Elementwise traffic: read every input once, write the output once."""
+    counts = [_numel(shape) for shape in shapes]
+    return float(sum(counts) + max(counts, default=0)) * dtype_bytes
+
+
+def _matmul_out_numel(shapes: Sequence[ShapeArg]) -> int:
+    """Element count of the matmul/bmm result, broadcast batch included."""
+    if len(shapes) < 2 or shapes[0] is None or shapes[1] is None:
+        return 0
+    a, b = shapes[0], shapes[1]
+    if not a or not b:
+        return 0
+    if len(b) == 1:
+        # (..., m, k) @ (k,): dot product / matrix-vector.
+        return _numel(a[:-1])
+    batch = 1
+    batch_a, batch_b = a[:-2], b[:-2]
+    for dim_a, dim_b in zip(reversed(batch_a), reversed(batch_b)):
+        batch *= max(_safe_dim(dim_a), _safe_dim(dim_b), 1)
+    if len(batch_a) > len(batch_b):
+        batch *= _numel(batch_a[: len(batch_a) - len(batch_b)])
+    elif len(batch_b) > len(batch_a):
+        batch *= _numel(batch_b[: len(batch_b) - len(batch_a)])
+    m = _safe_dim(a[-2]) if len(a) >= 2 else 1
+    return batch * m * _safe_dim(b[-1])
+
+
+def _matmul_flops(shapes: Sequence[ShapeArg]) -> float:
+    """Canonical ``2 * out_numel * k`` contraction FLOPs.
+
+    Mirrors ``RooflineCostModel.matmul_flops`` for concrete shapes; the cost
+    model remains the latency authority until it consumes this registry
+    (later MKT-101 slices).
+    """
+    if len(shapes) < 2:
+        return 0.0
+    a, b = shapes[0], shapes[1]
+    if a is None or b is None or not a or not b:
+        return 0.0
+    k = b[0] if len(b) == 1 else a[-1]
+    return 2.0 * _matmul_out_numel(shapes) * _safe_dim(k)
+
+
+def _matmul_mem_bytes(shapes: Sequence[ShapeArg], dtype_bytes: int) -> float:
+    """Contraction traffic: read both operands once, write the result once."""
+    if len(shapes) < 2 or shapes[0] is None or shapes[1] is None:
+        return 0.0
+    return (
+        float(_numel(shapes[0]) + _numel(shapes[1]) + _matmul_out_numel(shapes))
+        * dtype_bytes
+    )
+
+
+def _zero_flops(shapes: Sequence[ShapeArg]) -> float:
+    """Layout ops execute no arithmetic."""
+    return 0.0
+
+
+def _copy_mem_bytes(shapes: Sequence[ShapeArg], dtype_bytes: int) -> float:
+    """``contiguous()`` materializes a dense copy: read + write every element."""
+    numel = _numel(shapes[0]) if shapes else 0
+    return 2.0 * numel * dtype_bytes
+
+
+def _assert_unique_call_targets(descriptors: tuple[OpDescriptor, ...]) -> None:
+    """Raise if any call target is claimed by more than one descriptor.
+
+    Single-source-of-truth build-time check over the descriptor tuple: every
+    ``call_function`` target and ``call_method`` name must resolve to exactly
+    one canonical op.
+    """
+    seen: dict[Any, str] = {}
+    for descriptor in descriptors:
+        for target in descriptor.function_targets:
+            if target in seen:
+                raise ValueError(
+                    f"call_function target {target!r} is claimed by both "
+                    f"{seen[target]!r} and {descriptor.name!r}"
+                )
+            seen[target] = descriptor.name
+        for name in descriptor.method_names:
+            if name in seen:
+                raise ValueError(
+                    f"call_method name {name!r} is claimed by both "
+                    f"{seen[name]!r} and {descriptor.name!r}"
+                )
+            seen[name] = descriptor.name
+
+
+@dataclass(frozen=True)
+class OpDescriptor:
+    """Immutable canonical description of one operator.
+
+    Attributes:
+        name: Canonical op name, following the ATen core op the accepted
+            forms lower to (``div`` for ``operator.truediv``/``torch.div``,
+            ``t``, ``mm``, ``bmm``, ``view``).
+        function_targets: Exact ``call_function`` targets accepted, matched by
+            identity like the previous ``target in (...)`` gate.
+        method_names: Exact ``call_method`` target strings accepted.
+        arity: ``(min, max)`` accepted positional argument counts across the
+            listed call forms; ``max=None`` marks a variadic upper bound.
+            Descriptive metadata only in this slice.
+        commutative: ``f(a, b) == f(b, a)`` elementwise.
+        batch_equivariant: Prepending one batch dimension to every tensor
+            input yields the batched result. ``False`` for exact-rank ops
+            (``mm``, ``bmm``, ``t``) and ops whose dim indices shift under
+            batching (``transpose``, ``permute``, ``reshape``, ``view``).
+        pure: No side effects, no in-place mutation, deterministic.
+        layout_only: Changes layout/shape/strides but never element values.
+        flops_fn: Op-intrinsic FLOP estimate from input shapes; ``None`` when
+            not modelled in this slice (``linear`` is canonically matmul+add).
+        mem_bytes_fn: Op-intrinsic bytes-moved estimate from input shapes and
+            dtype width; ``None`` when not modelled in this slice.
+    """
+
+    name: str
+    function_targets: tuple[Callable[..., Any], ...] = ()
+    method_names: tuple[str, ...] = ()
+    arity: tuple[int, int | None] = (1, 1)
+    commutative: bool = False
+    batch_equivariant: bool = False
+    pure: bool = True
+    layout_only: bool = False
+    flops_fn: FlopsFn | None = None
+    mem_bytes_fn: MemBytesFn | None = None
+
+    def __post_init__(self) -> None:
+        if not self.name:
+            raise ValueError("OpDescriptor.name must be a non-empty string")
+        if not self.function_targets and not self.method_names:
+            raise ValueError(f"OpDescriptor {self.name!r} must accept at least one call form")
+        low, high = self.arity
+        if low < 1 or (high is not None and high < low):
+            raise ValueError(
+                f"OpDescriptor {self.name!r} has invalid arity {self.arity!r}: "
+                "expected (min, max) with 1 <= min <= max, or max=None"
+            )
+
+
+_OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
+    OpDescriptor(
+        name="add",
+        function_targets=(operator.add, torch.add),
+        arity=(2, 2),
+        commutative=True,
+        batch_equivariant=True,
+        flops_fn=_elementwise_flops,
+        mem_bytes_fn=_elementwise_mem_bytes,
+    ),
+    OpDescriptor(
+        name="sub",
+        function_targets=(operator.sub, torch.sub),
+        arity=(2, 2),
+        batch_equivariant=True,
+        flops_fn=_elementwise_flops,
+        mem_bytes_fn=_elementwise_mem_bytes,
+    ),
+    OpDescriptor(
+        name="mul",
+        function_targets=(operator.mul, torch.mul),
+        arity=(2, 2),
+        commutative=True,
+        batch_equivariant=True,
+        flops_fn=_elementwise_flops,
+        mem_bytes_fn=_elementwise_mem_bytes,
+    ),
+    OpDescriptor(
+        name="div",
+        function_targets=(operator.truediv, torch.div),
+        arity=(2, 2),
+        batch_equivariant=True,
+        flops_fn=_elementwise_flops,
+        mem_bytes_fn=_elementwise_mem_bytes,
+    ),
+    OpDescriptor(
+        name="neg",
+        function_targets=(operator.neg, torch.neg),
+        arity=(1, 1),
+        batch_equivariant=True,
+        flops_fn=_elementwise_flops,
+        mem_bytes_fn=_elementwise_mem_bytes,
+    ),
+    OpDescriptor(
+        name="matmul",
+        function_targets=(operator.matmul, torch.matmul),
+        method_names=("matmul",),
+        arity=(2, 2),
+        batch_equivariant=True,
+        flops_fn=_matmul_flops,
+        mem_bytes_fn=_matmul_mem_bytes,
+    ),
+    OpDescriptor(
+        name="mm",
+        function_targets=(torch.mm,),
+        method_names=("mm",),
+        arity=(2, 2),
+        flops_fn=_matmul_flops,
+        mem_bytes_fn=_matmul_mem_bytes,
+    ),
+    OpDescriptor(
+        name="bmm",
+        function_targets=(torch.bmm,),
+        method_names=("bmm",),
+        arity=(2, 2),
+        flops_fn=_matmul_flops,
+        mem_bytes_fn=_matmul_mem_bytes,
+    ),
+    OpDescriptor(
+        name="transpose",
+        function_targets=(torch.transpose,),
+        method_names=("transpose",),
+        arity=(3, 3),
+        layout_only=True,
+        flops_fn=_zero_flops,
+    ),
+    OpDescriptor(
+        name="t",
+        function_targets=(torch.t,),
+        method_names=("t",),
+        arity=(1, 1),
+        layout_only=True,
+        flops_fn=_zero_flops,
+    ),
+    OpDescriptor(
+        name="permute",
+        function_targets=(torch.permute,),
+        method_names=("permute",),
+        arity=(2, None),
+        layout_only=True,
+        flops_fn=_zero_flops,
+    ),
+    OpDescriptor(
+        name="reshape",
+        function_targets=(torch.reshape,),
+        method_names=("reshape",),
+        arity=(2, None),
+        layout_only=True,
+        flops_fn=_zero_flops,
+    ),
+    OpDescriptor(
+        name="view",
+        method_names=("view",),
+        arity=(2, None),
+        layout_only=True,
+        flops_fn=_zero_flops,
+    ),
+    OpDescriptor(
+        name="contiguous",
+        method_names=("contiguous",),
+        arity=(1, 1),
+        batch_equivariant=True,
+        layout_only=True,
+        flops_fn=_zero_flops,
+        mem_bytes_fn=_copy_mem_bytes,
+    ),
+    OpDescriptor(
+        name="linear",
+        function_targets=(F.linear,),
+        arity=(2, 3),
+        batch_equivariant=True,
+    ),
+)
+
+# Build-time single-source-of-truth check: no call target is claimed twice.
+_assert_unique_call_targets(_OP_DESCRIPTORS)
+
+#: Canonical name -> descriptor. Immutable.
+OP_REGISTRY: Final[Mapping[str, OpDescriptor]] = MappingProxyType(
+    {descriptor.name: descriptor for descriptor in _OP_DESCRIPTORS}
+)
+
+#: ``call_function`` target -> descriptor (identity-keyed).
+_FUNCTION_TARGETS: Final[Mapping[Any, OpDescriptor]] = MappingProxyType(
+    {
+        target: descriptor
+        for descriptor in _OP_DESCRIPTORS
+        for target in descriptor.function_targets
+    }
+)
+
+#: ``call_method`` name -> descriptor.
+_METHOD_NAMES: Final[Mapping[str, OpDescriptor]] = MappingProxyType(
+    {
+        name: descriptor
+        for descriptor in _OP_DESCRIPTORS
+        for name in descriptor.method_names
+    }
+)
+
+
+def lookup_op(node: object) -> OpDescriptor | None:
+    """Return the canonical descriptor for an FX node's call target, or ``None``.
+
+    Pure registry lookup: ``call_function`` targets are matched by identity
+    (exactly like the previous ``target in (...)`` gate) and ``call_method``
+    targets by name. Keyword-bearing nodes and ``arity`` are deliberately NOT
+    consulted here -- rejecting exotic kwargs is lifting-pass policy and stays
+    in ``_is_algebraic_node``.
+    """
+    if not isinstance(node, fx.Node):
+        return None
+    if node.op == "call_function":
+        try:
+            return _FUNCTION_TARGETS.get(node.target)
+        except TypeError:
+            # Unhashable call targets cannot be created through the FX Graph
+            # API on current torch, but the previous tuple-membership gate
+            # treated any that appeared as unknown ops; keep that behaviour.
+            return None
+    if node.op == "call_method":
+        # fx.Node.__init__ validates call_method targets to be str on current
+        # torch; mirror the function branch's guard so a node violating the
+        # contract (or an unhashable one) falls through to unknown instead of
+        # crashing, matching the previous tuple-membership gate.
+        try:
+            return _METHOD_NAMES.get(node.target)
+        except TypeError:
+            return None
+    return None

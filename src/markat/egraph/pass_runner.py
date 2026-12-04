@@ -19,10 +19,17 @@ from markat.cost_model import RooflineCostModel, _dtype_bytes, _numel_from_shape
 from markat.egraph.core import ClassMeta, EGraph, ENode
 from markat.egraph.rules import build_standard_rules
 from markat.frontend.metadata import propagate_metadata, resolve_attr
+from markat.ir.ops_registry import lookup_op
 from markat.report import RewriteEvent
 
 
 def _is_algebraic_node(node: fx.Node, modules: dict[str, nn.Module]) -> bool:
+    """Return True when `node` lifts into a canonical algebraic e-graph op.
+
+    Function/method targets are resolved through the canonical operator
+    registry (``markat.ir.ops_registry``); keyword-bearing calls and non-
+    Linear modules stay opaque, exactly as before the registry existed.
+    """
     if node.op == "call_module":
         mod = modules.get(str(node.target))
         return type(mod) is nn.Linear
@@ -31,43 +38,7 @@ def _is_algebraic_node(node: fx.Node, modules: dict[str, nn.Module]) -> bool:
     if node.kwargs:
         # Avoid lifting calls with exotic kwargs
         return False
-    t = node.target
-    tname = getattr(t, "__name__", str(t))
-    if t in (
-        operator.add,
-        operator.sub,
-        operator.mul,
-        operator.truediv,
-        operator.neg,
-        operator.matmul,
-        torch.add,
-        torch.sub,
-        torch.mul,
-        torch.div,
-        torch.neg,
-        torch.matmul,
-        torch.mm,
-        torch.bmm,
-        torch.transpose,
-        torch.t,
-        torch.permute,
-        torch.reshape,
-        F.linear,
-    ):
-        return True
-    if node.op == "call_method" and tname in (
-        "matmul",
-        "bmm",
-        "mm",
-        "transpose",
-        "t",
-        "permute",
-        "reshape",
-        "view",
-        "contiguous",
-    ):
-        return True
-    return False
+    return lookup_op(node) is not None
 
 
 def _make_enode_cost_fn(cost_model: RooflineCostModel):
