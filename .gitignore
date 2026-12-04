@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Virtual environments
+.venv/
+venv/
+
+# Test / coverage artifacts
+.pytest_cache/
+.coverage
+.coverage.*
+coverage.json
+coverage.xml
+htmlcov/
+
+# Tool caches
+.ruff_cache/
+.mypy_cache/
+.benchmarks/
+
+# Exported model artifacts
+*.onnx
+*.engine
+*.plan
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

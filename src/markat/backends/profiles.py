@@ -1,0 +1,240 @@
+"""Target backend profiles governing QDQ schemas, tile alignment, FMHA guards, and EP legality."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from enum import Enum
+
+from markat.config import HardwareProfile, QuantScheme
+
+
+class QDQDialect(str, Enum):
+    """ONNX QuantizeLinear / DequantizeLinear schema expected by downstream EPs."""
+
+    ORT_DYNAMIC_AND_STATIC = "ort_dynamic_and_static"
+    TRT_STATIC_SYMMETRIC_INT8 = "trt_static_symmetric_int8"
+    TRT_FP8_AND_INT8 = "trt_fp8_and_int8"
+    QNN_STATIC_ASYMMETRIC = "qnn_static_asymmetric"
+
+
+# Core ONNX ops universally accelerated on GPU/NPU Execution Providers without CPU fallback
+_STANDARD_ACCELERATOR_ONNX_OPS: frozenset[str] = frozenset(
+    {
+        "Add",
+        "Sub",
+        "Mul",
+        "Div",
+        "Neg",
+        "Sqrt",
+        "Pow",
+        "Exp",
+        "Log",
+        "Erf",
+        "Sin",
+        "Cos",
+        "Abs",
+        "Clip",
+        "Relu",
+        "Sigmoid",
+        "Tanh",
+        "Gelu",
+        "LeakyRelu",
+        "Softmax",
+        "MatMul",
+        "Gemm",
+        "Conv",
+        "ConvTranspose",
+        "BatchNormalization",
+        "LayerNormalization",
+        "SimplifiedLayerNormalization",
+        "InstanceNormalization",
+        "GroupNormalization",
+        "ReduceMean",
+        "ReduceSum",
+        "ReduceMax",
+        "Reshape",
+        "Transpose",
+        "Flatten",
+        "Squeeze",
+        "Unsqueeze",
+        "Concat",
+        "Split",
+        "Slice",
+        "Gather",
+        "Expand",
+        "Pad",
+        "Cast",
+        "Constant",
+        "ConstantOfShape",
+        "Shape",
+        "Where",
+        "Equal",
+        "Greater",
+        "Less",
+        "MaxPool",
+        "AveragePool",
+        "GlobalAveragePool",
+        "Resize",
+        "QuantizeLinear",
+        "DequantizeLinear",
+        "Attention",
+    }
+)
+
+# Strict NVDLA (Orin Deep Learning Accelerator) legal vision-stem subset
+_NVDLA_LEGAL_ONNX_OPS: frozenset[str] = frozenset(
+    {
+        "Conv",
+        "ConvTranspose",
+        "BatchNormalization",
+        "Relu",
+        "Sigmoid",
+        "Tanh",
+        "LeakyRelu",
+        "Add",
+        "Mul",
+        "Sub",
+        "Div",
+        "Clip",
+        "MaxPool",
+        "AveragePool",
+        "GlobalAveragePool",
+        "Concat",
+        "Split",
+        "Reshape",
+        "Transpose",
+        "Flatten",
+        "Pad",
+        "QuantizeLinear",
+        "DequantizeLinear",
+        "Constant",
+    }
+)
+
+
+@dataclass
+class TargetBackendProfile:
+    """Backend-specific compilation rules ensuring ONNX/EP lowering stays optimal and single-partition."""
+
+    name: str
+    ep_name: str
+    qdq_dialect: QDQDialect
+    tile_alignment: int = 1
+    fmha_min_block_sparsity: float = 0.25
+    allow_dynamic_quant: bool = True
+    prefer_custom_sparse_plugin: bool = False
+    enable_nvdla_stem_checks: bool = False
+    opset_version: int = 19
+    hardware: HardwareProfile = field(default_factory=HardwareProfile)
+    allowed_schemes: list[QuantScheme] = field(
+        default_factory=lambda: [
+            QuantScheme.FP32,
+            QuantScheme.BF16,
+            QuantScheme.INT8_STATIC_QDQ,
+            QuantScheme.INT8_DYNAMIC,
+            QuantScheme.INT8_WEIGHT_ONLY,
+            QuantScheme.INT4_GROUPWISE,
+        ]
+    )
+    supported_onnx_ops: frozenset[str] = _STANDARD_ACCELERATOR_ONNX_OPS
+    nvdla_legal_ops: frozenset[str] = _NVDLA_LEGAL_ONNX_OPS
+
+    @classmethod
+    def tensorrt_orin(cls, enable_nvdla_stems: bool = False) -> TargetBackendProfile:
+        """NVIDIA Jetson AGX Orin / DRIVE Orin (SM87 Ampere + optional 2x NVDLA)."""
+        return cls(
+            name="tensorrt_orin_sm87",
+            ep_name="TensorrtExecutionProvider",
+            qdq_dialect=QDQDialect.TRT_STATIC_SYMMETRIC_INT8,
+            tile_alignment=32,
+            # TensorRT fuses dense/causal FMHA in SRAM; only decompose if >=65% block sparse!
+            fmha_min_block_sparsity=0.65,
+            allow_dynamic_quant=False,
+            prefer_custom_sparse_plugin=True,
+            enable_nvdla_stem_checks=enable_nvdla_stems,
+            opset_version=19,
+            hardware=HardwareProfile(
+                name="nvidia_orin_sm87",
+                peak_tflops_fp32=10.6,
+                memory_bandwidth_gbps=204.8,
+                kernel_launch_overhead_us=3.0,
+            ),
+            allowed_schemes=[
+                QuantScheme.FP32,
+                QuantScheme.FP16,
+                QuantScheme.INT8_STATIC_QDQ,
+            ],
+        )
+
+    @classmethod
+    def tensorrt_thor(cls) -> TargetBackendProfile:
+        """NVIDIA Jetson Thor / DRIVE Thor (SM100 Blackwell with native FP8 & INT8 TensorCores)."""
+        return cls(
+            name="tensorrt_thor_sm100",
+            ep_name="TensorrtExecutionProvider",
+            qdq_dialect=QDQDialect.TRT_FP8_AND_INT8,
+            tile_alignment=64,
+            fmha_min_block_sparsity=0.65,
+            allow_dynamic_quant=False,
+            prefer_custom_sparse_plugin=True,
+            opset_version=19,
+            hardware=HardwareProfile(
+                name="nvidia_thor_sm100",
+                peak_tflops_fp32=45.0,
+                memory_bandwidth_gbps=512.0,
+                kernel_launch_overhead_us=2.5,
+            ),
+            allowed_schemes=[
+                QuantScheme.FP32,
+                QuantScheme.BF16,
+                QuantScheme.FP8_E4M3_QDQ,
+                QuantScheme.INT8_STATIC_QDQ,
+            ],
+        )
+
+    @classmethod
+    def qnn_htp(cls) -> TargetBackendProfile:
+        """Qualcomm Hexagon Tensor Processor (Snapdragon Ride / Robotics RB5/RB6 via QNN EP)."""
+        return cls(
+            name="qualcomm_qnn_htp",
+            ep_name="QnnExecutionProvider",
+            qdq_dialect=QDQDialect.QNN_STATIC_ASYMMETRIC,
+            tile_alignment=32,
+            fmha_min_block_sparsity=0.50,
+            # DynamicQuantizeLinear forces catastrophic CPU fallback on Hexagon HTP!
+            allow_dynamic_quant=False,
+            prefer_custom_sparse_plugin=False,
+            opset_version=19,
+            hardware=HardwareProfile(
+                name="qualcomm_htp",
+                peak_tflops_fp32=6.0,
+                memory_bandwidth_gbps=136.0,
+                kernel_launch_overhead_us=2.0,
+            ),
+            allowed_schemes=[
+                QuantScheme.FP32,
+                QuantScheme.FP16,
+                QuantScheme.INT8_STATIC_QDQ,
+            ],
+        )
+
+    @classmethod
+    def openvino_cpu(cls) -> TargetBackendProfile:
+        """x86 AVX-512 / AMX or ARM Neoverse robotics IPC via OpenVINO / ORT CPU EP."""
+        return cls(
+            name="openvino_or_ort_cpu",
+            ep_name="CPUExecutionProvider",
+            qdq_dialect=QDQDialect.ORT_DYNAMIC_AND_STATIC,
+            tile_alignment=8,
+            fmha_min_block_sparsity=0.25,
+            allow_dynamic_quant=True,
+            prefer_custom_sparse_plugin=False,
+            opset_version=19,
+            hardware=HardwareProfile.cpu_avx512(),
+            allowed_schemes=[
+                QuantScheme.FP32,
+                QuantScheme.BF16,
+                QuantScheme.INT8_STATIC_QDQ,
+                QuantScheme.INT8_DYNAMIC,
+            ],
+        )

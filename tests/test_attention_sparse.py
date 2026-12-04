@@ -1,0 +1,172 @@
+"""Tests for structural specialization of `nn.MultiheadAttention` and `F.scaled_dot_product_attention`."""
+
+from __future__ import annotations
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+import markat
+from markat.config import AlgebraicConfig, QuantizationConfig, SimplificationConfig, StructuralConfig
+from markat.structure.ops import BlockSparseAttention, DecomposedFastAttention
+
+
+def _struct_only_config() -> SimplificationConfig:
+    return SimplificationConfig(
+        algebraic=AlgebraicConfig(enabled=False),
+        structural=StructuralConfig(enabled=True, block_size_q=32, block_size_kv=32, min_block_sparsity=0.25),
+        quantization=QuantizationConfig(enabled=False),
+    )
+
+
+def test_mha_block_diagonal_mask_specializes_to_block_sparse() -> None:
+    torch.manual_seed(10)
+    seq_len = 256
+    block = 32
+    n_blocks = seq_len // block
+
+    # Boolean MHA mask: True = masked out, False = attend!
+    mask = torch.ones((seq_len, seq_len), dtype=torch.bool)
+    for b in range(n_blocks):
+        mask[b * block : (b + 1) * block, b * block : (b + 1) * block] = False
+
+    class BlockDiagMHAModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.mha = nn.MultiheadAttention(embed_dim=128, num_heads=4, batch_first=True)
+            self.register_buffer("mask", mask)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            # Deliberately omit `need_weights=False` to verify dead-weight-tuple elimination too!
+            out, _ = self.mha(x, x, x, attn_mask=self.mask)
+            return out
+
+    m = BlockDiagMHAModel().eval()
+    x = torch.randn(2, seq_len, 128)
+    gm, report = markat.simplify(m, example_inputs=x, config=_struct_only_config())
+
+    with torch.no_grad():
+        ref = m(x)
+        out = gm(x)
+
+    assert torch.allclose(ref, out, atol=1e-5)
+    bs_mods = [mod for mod in gm.modules() if isinstance(mod, BlockSparseAttention)]
+    assert len(bs_mods) == 1
+    assert bs_mods[0].is_pure_full_blocks is True
+    assert bs_mods[0].k_max == 1
+    assert not any(isinstance(mod, nn.MultiheadAttention) for mod in gm.modules())
+    assert report.after.estimated_flops < report.before.estimated_flops
+
+
+def test_mha_sliding_window_additive_float_mask() -> None:
+    torch.manual_seed(11)
+    seq_len = 192
+    # Additive float mask with partial-tile sliding window (window radius = 20)
+    idx = torch.arange(seq_len)
+    dist = (idx.unsqueeze(1) - idx.unsqueeze(0)).abs()
+    float_mask = torch.where(dist <= 20, torch.zeros(seq_len, seq_len), torch.full((seq_len, seq_len), float("-inf")))
+
+    class SlidingWindowMHA(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.mha = nn.MultiheadAttention(embed_dim=64, num_heads=4, batch_first=True)
+            self.register_buffer("mask", float_mask)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            out, _ = self.mha(x, x, x, attn_mask=self.mask, need_weights=False)
+            return out
+
+    m = SlidingWindowMHA().eval()
+    x = torch.randn(2, seq_len, 64)
+    gm, _ = markat.simplify(m, example_inputs=x, config=_struct_only_config())
+
+    with torch.no_grad():
+        assert torch.allclose(m(x), gm(x), atol=1e-5)
+    assert any(isinstance(mod, BlockSparseAttention) for mod in gm.modules())
+
+
+def test_mha_causal_mask_specializes_to_causal_sdpa() -> None:
+    torch.manual_seed(12)
+    seq_len = 128
+    causal_float = torch.triu(torch.full((seq_len, seq_len), float("-inf")), diagonal=1)
+
+    class CausalMHAModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.mha = nn.MultiheadAttention(embed_dim=64, num_heads=4, batch_first=True)
+            self.register_buffer("causal_mask", causal_float)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            out, _ = self.mha(x, x, x, attn_mask=self.causal_mask)
+            return out
+
+    m = CausalMHAModel().eval()
+    x = torch.randn(2, seq_len, 64)
+    gm, _ = markat.simplify(m, example_inputs=x, config=_struct_only_config())
+
+    with torch.no_grad():
+        assert torch.allclose(m(x), gm(x), atol=1e-5)
+
+    fast_mods = [mod for mod in gm.modules() if isinstance(mod, DecomposedFastAttention)]
+    assert len(fast_mods) == 1 and fast_mods[0].is_causal is True
+    # Explicit SxS causal_mask buffer should be eliminated as dead code!
+    assert "causal_mask" not in dict(gm.named_buffers())
+
+
+def test_runtime_calibrated_mask_discovery_and_dynamic_seq_fallback() -> None:
+    torch.manual_seed(13)
+
+    class RuntimeConstructedMaskMHA(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.mha = nn.MultiheadAttention(embed_dim=64, num_heads=4, batch_first=True)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            s = x.shape[1]
+            # Dynamically built block-2x2 diagonal mask depending on x.shape[1]
+            idx = torch.arange(s, device=x.device)
+            blk = idx // 32
+            mask = blk.unsqueeze(1) != blk.unsqueeze(0)  # True = masked out
+            out, _ = self.mha(x, x, x, attn_mask=mask)
+            return out
+
+    m = RuntimeConstructedMaskMHA().eval()
+    cal = [torch.randn(2, 128, 64) for _ in range(3)]
+    gm, _ = markat.simplify(
+        m,
+        example_inputs=cal[0],
+        calibration_data=cal,
+        config=SimplificationConfig(
+            frontend="export",
+            algebraic=AlgebraicConfig(enabled=False),
+            quantization=QuantizationConfig(enabled=False),
+        ),
+    )
+
+    with torch.no_grad():
+        assert torch.allclose(m(cal[0]), gm(cal[0]), atol=1e-5)
+
+    # Also test functional SDPA with block-sparse boolean mask (True = keep in SDPA!)
+    s = 128
+    idx = torch.arange(s)
+    sdpa_keep_mask = (idx // 32).unsqueeze(1) == (idx // 32).unsqueeze(0)
+
+    class FunctionalSDPAModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.register_buffer("mask", sdpa_keep_mask)
+
+        def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+            return F.scaled_dot_product_attention(q, k, v, attn_mask=self.mask)
+
+    fm = FunctionalSDPAModel().eval()
+    q = torch.randn(2, 4, s, 16)
+    k = torch.randn(2, 4, s, 16)
+    v = torch.randn(2, 4, s, 16)
+    fgm, _ = markat.simplify(fm, example_inputs=(q, k, v), config=_struct_only_config())
+    with torch.no_grad():
+        assert torch.allclose(fm(q, k, v), fgm(q, k, v), atol=1e-5)
+        # Verify dynamic sequence length fallback does not crash when S != 128
+        q2 = torch.randn(2, 4, 64, 16)
+        out_fallback = fgm(q2, q2, q2)
+        assert out_fallback.shape == (2, 4, 64, 16)

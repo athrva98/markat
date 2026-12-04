@@ -1,0 +1,99 @@
+"""Markat v0.2: Algebraic, structural, Robotics/AV, and target-aware PyTorch-to-ONNX/QDQ compiler."""
+
+from markat.backends.profiles import QDQDialect, TargetBackendProfile
+from markat.config import (
+    AlgebraicConfig,
+    HardwareProfile,
+    QuantScheme,
+    QuantizationConfig,
+    RoboticsConfig,
+    SimplificationConfig,
+    StructuralConfig,
+)
+from markat.cost_model import RooflineCostModel
+from markat.exporter.onnx_export import (
+    MultiRateBundleReport,
+    ONNXExportReport,
+    export_hoisted_bundle,
+    export_onnx,
+)
+from markat.quantization.ops import (
+    FP8E4M3QDQLinear,
+    HalfPrecisionConv2d,
+    HalfPrecisionLinear,
+    INT4GroupwiseLinear,
+    INT8DynamicLinear,
+    INT8WeightOnlyLinear,
+    StaticINT8QDQConv2d,
+    StaticINT8QDQLinear,
+)
+from markat.quantization.smoothing import (
+    apply_hadamard_lowrank_smoothing,
+    apply_smoothquant_migration,
+    build_block_hadamard,
+)
+from markat.report import (
+    FidelityMetrics,
+    GraphStats,
+    LayerQuantDecision,
+    RewriteEvent,
+    SimplificationReport,
+)
+from markat.robotics.loop_hoister import (
+    HoistedDiffusionRollout,
+    LoopHoistReport,
+    hoist_loop_invariant_conditioning,
+)
+from markat.robotics.multistream import vectorize_isomorphic_streams
+from markat.simplifier import MarkatSimplifier, simplify
+from markat.structure.ops import (
+    BlockDiagonalLinear,
+    BlockSparseAttention,
+    DecomposedFastAttention,
+    LowRankLinear,
+)
+
+__version__ = "0.2.0"
+
+__all__ = [
+    "AlgebraicConfig",
+    "BlockDiagonalLinear",
+    "BlockSparseAttention",
+    "DecomposedFastAttention",
+    "FP8E4M3QDQLinear",
+    "FidelityMetrics",
+    "GraphStats",
+    "HalfPrecisionConv2d",
+    "HalfPrecisionLinear",
+    "HardwareProfile",
+    "HoistedDiffusionRollout",
+    "INT4GroupwiseLinear",
+    "INT8DynamicLinear",
+    "INT8WeightOnlyLinear",
+    "LayerQuantDecision",
+    "LoopHoistReport",
+    "LowRankLinear",
+    "MarkatSimplifier",
+    "MultiRateBundleReport",
+    "ONNXExportReport",
+    "QDQDialect",
+    "QuantScheme",
+    "QuantizationConfig",
+    "RewriteEvent",
+    "RoboticsConfig",
+    "RooflineCostModel",
+    "SimplificationConfig",
+    "SimplificationReport",
+    "StaticINT8QDQConv2d",
+    "StaticINT8QDQLinear",
+    "StructuralConfig",
+    "TargetBackendProfile",
+    "apply_hadamard_lowrank_smoothing",
+    "apply_smoothquant_migration",
+    "build_block_hadamard",
+    "export_hoisted_bundle",
+    "export_onnx",
+    "hoist_loop_invariant_conditioning",
+    "simplify",
+    "vectorize_isomorphic_streams",
+]

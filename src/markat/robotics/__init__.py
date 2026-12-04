@@ -1,0 +1,15 @@
+"""Robotics, Autonomous Vehicle, and Diffusion/Flow-Matching graph optimization passes."""
+
+from markat.robotics.loop_hoister import (
+    HoistedDiffusionRollout,
+    LoopHoistReport,
+    hoist_loop_invariant_conditioning,
+)
+from markat.robotics.multistream import vectorize_isomorphic_streams
+
+__all__ = [
+    "HoistedDiffusionRollout",
+    "LoopHoistReport",
+    "hoist_loop_invariant_conditioning",
+    "vectorize_isomorphic_streams",
+]

@@ -1,0 +1,62 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "markat"
+version = "0.2.0"
+description = "Algebraic, symbolic, structural, and target-aware PyTorch-to-ONNX/QDQ model simplifier for Robotics & AV"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.2.0",
+    "sympy>=1.12",
+    "numpy>=1.26.0",
+    "rich>=13.0.0",
+    "onnx>=1.16.0",
+    "onnxscript>=0.1.0",
+    "onnxruntime>=1.18.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-cov>=5.0.0",
+]
+
+[project.scripts]
+markat = "markat.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.coverage.run]
+source = ["markat"]
+branch = true
+relative_files = true
+# `cli.py` is the interactive demo shell; its demo models are exercised from
+# tests/test_end_to_end.py and tests/test_v02_robotics_onnx.py. Add CLI smoke
+# tests and drop this omit entry once the entry point itself is covered.
+omit = ["*/markat/cli.py"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = false
+precision = 1
+# Ratchet floor: raise this whenever the suite grows. CI fails below it.
+fail_under = 79.0
+exclude_lines = [
+    "pragma: no cover",
+    "if TYPE_CHECKING:",
+    "raise NotImplementedError",
+]
+
+[tool.coverage.html]
+directory = "htmlcov"
+
+[tool.coverage.xml]
+output = "coverage.xml"

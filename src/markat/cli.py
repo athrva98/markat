@@ -1,0 +1,317 @@
+"""Command-line showcase for Markat v0.2 (Transformer + Multi-Camera DiT/VLA Robotics & ONNX/QDQ)."""
+
+from __future__ import annotations
+
+import argparse
+import tempfile
+import time
+
+from rich.console import Console
+from rich.table import Table
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from markat.backends.profiles import TargetBackendProfile
+from markat.config import QuantizationConfig, SimplificationConfig
+from markat.exporter.onnx_export import export_hoisted_bundle
+from markat.robotics.loop_hoister import hoist_loop_invariant_conditioning
+from markat.simplifier import simplify
+
+
+def _build_demo_block_sparse_mask(seq_len: int, block_size: int = 32) -> torch.Tensor:
+    """Create a local sliding-block + global-first-block attention mask (bool True = masked out for MHA)."""
+    n_blocks = seq_len // block_size
+    mask = torch.ones((seq_len, seq_len), dtype=torch.bool)
+    for bi in range(n_blocks):
+        for bj in range(n_blocks):
+            if bj == 0 or abs(bi - bj) <= 1:
+                mask[
+                    bi * block_size : (bi + 1) * block_size,
+                    bj * block_size : (bj + 1) * block_size,
+                ] = False
+    return mask
+
+
+class _DemoUnoptimizedBlock(nn.Module):
+    """Representative unoptimized Transformer block containing algebraic, structural & quant opportunities."""
+
+    def __init__(self, seq_len: int = 512, d_model: int = 256, n_heads: int = 8) -> None:
+        super().__init__()
+        self.ln1 = nn.LayerNorm(d_model)
+        self.attn = nn.MultiheadAttention(d_model, n_heads, batch_first=True)
+        self.register_buffer("attn_mask", _build_demo_block_sparse_mask(seq_len, block_size=32))
+
+        self.ln2 = nn.LayerNorm(d_model)
+        self.ffn_base = nn.Linear(d_model, d_model * 2)
+        self.lora_a = nn.Linear(d_model, 16, bias=False)
+        self.lora_b = nn.Linear(16, d_model * 2, bias=False)
+        self.act = nn.GELU()
+
+        self.ffn_out = nn.Linear(d_model * 2, d_model)
+        with torch.no_grad():
+            u = torch.randn(d_model, 16) * 0.1
+            v = torch.randn(16, d_model * 2) * 0.1
+            self.ffn_out.weight.copy_(u @ v)
+
+        self.drop = nn.Dropout(0.1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x_clean = x.transpose(1, 2).transpose(1, 2) * 1.0 + 0.0
+        h = self.ln1(x_clean)
+        attn_out, _ = self.attn(h, h, h, attn_mask=self.attn_mask)
+        x = x_clean + self.drop(attn_out)
+
+        h2 = self.ln2(x)
+        ffn_hidden = self.ffn_base(h2) + self.lora_b(self.lora_a(h2))
+        return x + self.ffn_out(self.act(ffn_hidden))
+
+
+class _DemoMultiCamDiTPolicy(nn.Module):
+    """Representative 4-Camera Vision + Flow-Matching DiT Action Policy (Batch=1 real-time robotics)."""
+
+    def __init__(self, d_model: int = 128, action_horizon: int = 16, action_dim: int = 7) -> None:
+        super().__init__()
+        # Shared camera Conv+BN stem invoked across 4 surround/wrist cameras
+        self.cam_conv1 = nn.Conv2d(3, 32, kernel_size=3, stride=2, padding=1)
+        self.cam_bn1 = nn.BatchNorm2d(32)
+        self.cam_conv2 = nn.Conv2d(32, d_model, kernel_size=3, stride=2, padding=1)
+        self.cam_bn2 = nn.BatchNorm2d(d_model)
+        self.scene_proj = nn.Linear(d_model, d_model)
+
+        # Step-varying DiT action conditioning + cross-attention onto 4-camera scene tokens
+        self.action_in = nn.Linear(action_dim, d_model)
+        self.time_mlp = nn.Linear(1, d_model)
+        self.adaln_1 = nn.Linear(d_model, d_model * 2)
+        self.adaln_2 = nn.Linear(d_model, d_model * 2)
+        self.cross_attn = nn.MultiheadAttention(d_model, num_heads=4, batch_first=True)
+        self.ffn1 = nn.Linear(d_model, d_model * 2)
+        self.ffn2 = nn.Linear(d_model * 2, d_model)
+        # Safety-critical 7-DoF robot joint/gripper velocity head!
+        self.action_head = nn.Linear(d_model, action_dim)
+
+    def _encode_single_cam(self, img: torch.Tensor) -> torch.Tensor:
+        h = F.relu(self.cam_bn1(self.cam_conv1(img)))
+        h = F.relu(self.cam_bn2(self.cam_conv2(h)))
+        # [B, D, H', W'] -> [B, H'*W', D]
+        return self.scene_proj(h.flatten(2).transpose(1, 2))
+
+    def forward(
+        self,
+        noisy_action: torch.Tensor,
+        timestep: torch.Tensor,
+        cam0: torch.Tensor,
+        cam1: torch.Tensor,
+        cam2: torch.Tensor,
+        cam3: torch.Tensor,
+    ) -> torch.Tensor:
+        # Unoptimized: encodes 4 cameras separately AND recomputes scene tokens on EVERY denoising step!
+        t0 = self._encode_single_cam(cam0)
+        t1 = self._encode_single_cam(cam1)
+        t2 = self._encode_single_cam(cam2)
+        t3 = self._encode_single_cam(cam3)
+        scene_tokens = torch.cat([t0, t1, t2, t3], dim=1)
+
+        t_emb = F.silu(self.time_mlp(timestep.unsqueeze(-1)))
+        s1, b1 = self.adaln_1(t_emb).unsqueeze(1).chunk(2, dim=-1)
+        s2, b2 = self.adaln_2(t_emb).unsqueeze(1).chunk(2, dim=-1)
+
+        a = self.action_in(noisy_action)
+        a_mod = a * (1.0 + s1) + b1
+        ca, _ = self.cross_attn(a_mod, scene_tokens, scene_tokens)
+        a = a + ca
+        a_mod2 = a * (1.0 + s2) + b2
+        a = a + self.ffn2(F.gelu(self.ffn1(a_mod2)))
+        return self.action_head(a)
+
+
+def run_demo(seq_len: int = 512, min_sqnr_db: float = 28.0) -> None:
+    console = Console()
+    torch.manual_seed(0)
+
+    model = _DemoUnoptimizedBlock(seq_len=seq_len, d_model=256, n_heads=8).eval()
+    cal_batches = [torch.randn(2, seq_len, 256) for _ in range(4)]
+
+    cfg = SimplificationConfig(
+        quantization=QuantizationConfig(min_sqnr_db=min_sqnr_db),
+    )
+    simplified_gm, report = simplify(
+        model,
+        example_inputs=cal_batches[0],
+        calibration_data=cal_batches,
+        config=cfg,
+    )
+
+    x_bench = cal_batches[0]
+    with torch.no_grad():
+        for _ in range(3):
+            _ = model(x_bench)
+            _ = simplified_gm(x_bench)
+
+        iters = 20
+        t0 = time.perf_counter()
+        for _ in range(iters):
+            _ = model(x_bench)
+        orig_ms = (time.perf_counter() - t0) * 1000.0 / iters
+
+        t1 = time.perf_counter()
+        for _ in range(iters):
+            _ = simplified_gm(x_bench)
+        simp_ms = (time.perf_counter() - t1) * 1000.0 / iters
+
+    table = Table(title=f"Markat Simplification Benchmark (seq_len={seq_len})")
+    table.add_column("Metric", style="cyan")
+    table.add_column("Original Model", justify="right")
+    table.add_column("Simplified Model", justify="right", style="green")
+    table.add_column("Improvement", justify="right", style="bold yellow")
+
+    table.add_row(
+        "FX Call Ops",
+        str(report.before.num_call_ops),
+        str(report.after.num_call_ops),
+        f"{report.before.num_call_ops - report.after.num_call_ops} fewer ops",
+    )
+    table.add_row(
+        "Estimated FLOPs",
+        f"{report.before.estimated_flops:,.0f}",
+        f"{report.after.estimated_flops:,.0f}",
+        f"{report.flop_reduction_ratio * 100:.1f}% reduction",
+    )
+    table.add_row(
+        "Parameter Footprint",
+        f"{report.before.parameter_bytes / 1024:.1f} KB",
+        f"{report.after.parameter_bytes / 1024:.1f} KB",
+        f"{report.memory_compression_ratio:.2f}x smaller",
+    )
+    table.add_row(
+        "Measured Wall-Clock",
+        f"{orig_ms:.2f} ms",
+        f"{simp_ms:.2f} ms",
+        f"{orig_ms / max(simp_ms, 1e-6):.2f}x faster",
+    )
+    if report.fidelity is not None:
+        table.add_row(
+            "Output SQNR / CosSim",
+            "Reference (FP32)",
+            f"{report.fidelity.sqnr_db:.2f} dB / {report.fidelity.cosine_similarity:.6f}",
+            f"RelL2={report.fidelity.relative_l2_error:.4f}",
+        )
+
+    console.print(table)
+
+
+def run_robotics_demo(num_steps: int = 10) -> None:
+    console = Console()
+    torch.manual_seed(7)
+
+    policy = _DemoMultiCamDiTPolicy(d_model=128, action_horizon=16, action_dim=7).eval()
+    act0 = torch.randn(1, 16, 7)
+    t0 = torch.zeros(1)
+    cams = [torch.randn(1, 3, 64, 64) for _ in range(4)]
+
+    cfg = SimplificationConfig(
+        target_backend=TargetBackendProfile.tensorrt_orin(),
+        quantization=QuantizationConfig(min_sqnr_db=28.0),
+    )
+    rollout_mod, hoist_rep = hoist_loop_invariant_conditioning(
+        policy,
+        example_step_inputs=(act0, t0, *cams),
+        varying_inputs=(0, 1),
+        num_steps=num_steps,
+        config=cfg,
+    )
+
+    # Benchmark 10-step Batch=1 control tick latency: original unhoisted vs Markat hoisted + vectorized!
+    with torch.no_grad():
+        dt = 1.0 / num_steps
+        for _ in range(3):
+            x = act0.clone()
+            for k in range(num_steps):
+                x = x + dt * policy(x, torch.full((1,), k * dt), *cams)
+            _ = rollout_mod.rollout_euler(act0.clone(), *cams, num_steps=num_steps)
+
+        iters = 15
+        s0 = time.perf_counter()
+        for _ in range(iters):
+            x = act0.clone()
+            for k in range(num_steps):
+                x = x + dt * policy(x, torch.full((1,), k * dt), *cams)
+        orig_tick_ms = (time.perf_counter() - s0) * 1000.0 / iters
+
+        s1 = time.perf_counter()
+        for _ in range(iters):
+            _ = rollout_mod.rollout_euler(act0.clone(), *cams, num_steps=num_steps)
+        opt_tick_ms = (time.perf_counter() - s1) * 1000.0 / iters
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        bundle = export_hoisted_bundle(
+            rollout_mod,
+            init_action=act0,
+            invariant_scene_inputs=cams,
+            output_dir=tmpdir,
+            target_backend=cfg.target_backend,
+        )
+
+    table = Table(title=f"Markat v0.2 Robotics 4-Camera DiT Policy (Batch=1, K={num_steps} Denoising Steps, Orin Target)")
+    table.add_column("Metric", style="cyan")
+    table.add_column("Baseline PyTorch", justify="right")
+    table.add_column("Markat v0.2 + ONNX/QDQ", justify="right", style="green")
+    table.add_column("Gain", justify="right", style="bold yellow")
+
+    table.add_row(
+        f"{num_steps}-Step Tick FLOPs",
+        f"{hoist_rep.unhoisted_rollout_flops:,.0f}",
+        f"{hoist_rep.hoisted_rollout_flops:,.0f}",
+        f"{hoist_rep.rollout_flop_reduction_ratio * 100:.1f}% reduction",
+    )
+    table.add_row(
+        "Batch=1 Control Tick Latency",
+        f"{orig_tick_ms:.2f} ms",
+        f"{opt_tick_ms:.2f} ms",
+        f"{orig_tick_ms / max(opt_tick_ms, 1e-6):.2f}x faster",
+    )
+    table.add_row(
+        "ONNX Scene + Step EP Partitions",
+        "N/A",
+        f"Scene={bundle.scene_export_report.estimated_ep_partitions}, Step={bundle.step_export_report.estimated_ep_partitions}",
+        "Zero CPU Fallbacks"
+        if (
+            bundle.scene_export_report.is_zero_fallback_single_partition
+            and bundle.step_export_report.is_zero_fallback_single_partition
+        )
+        else "Partitioned",
+    )
+    if bundle.ort_rollout_fidelity is not None:
+        table.add_row(
+            "ONNX Runtime K-Step Parity",
+            "PyTorch Rollout",
+            f"SQNR={bundle.ort_rollout_fidelity.sqnr_db:.2f} dB",
+            f"MaxAbs={bundle.ort_rollout_fidelity.max_abs_error:.2e}",
+        )
+    if hoist_rep.rollout_fidelity is not None:
+        table.add_row(
+            "7-DoF Action Trajectory Fidelity",
+            "FP32 Reference",
+            f"SQNR={hoist_rep.rollout_fidelity.sqnr_db:.2f} dB",
+            f"CosSim={hoist_rep.rollout_fidelity.cosine_similarity:.6f}",
+        )
+    console.print(table)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Markat v0.2: Robotics/AV PyTorch-to-ONNX/QDQ Simplifier")
+    parser.add_argument("--demo", action="store_true", help="Run Transformer simplification benchmark")
+    parser.add_argument("--demo-robotics", action="store_true", help="Run 4-camera DiT Robotics policy + ONNX bundle benchmark")
+    parser.add_argument("--seq-len", type=int, default=512, help="Sequence length for Transformer benchmark")
+    parser.add_argument("--steps", type=int, default=10, help="Number of denoising steps for Robotics demo")
+    parser.add_argument("--min-sqnr", type=float, default=28.0, help="Minimum target SQNR in dB")
+    args = parser.parse_args()
+
+    if args.demo_robotics:
+        run_robotics_demo(num_steps=args.steps)
+    else:
+        run_demo(seq_len=args.seq_len, min_sqnr_db=args.min_sqnr)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,221 @@
+"""Main orchestration pipeline for Markat algebraic, structural, and quantization simplification."""
+
+from __future__ import annotations
+
+from typing import Any, Sequence
+
+import torch
+import torch.fx as fx
+import torch.nn as nn
+
+from markat.calibration.profiler import CalibrationProfiler, _extract_primary_tensor
+from markat.config import SimplificationConfig
+from markat.cost_model import RooflineCostModel
+from markat.egraph.pass_runner import _cleanup_unused_submodules_and_buffers, run_egraph_simplification
+from markat.frontend.ingest import ingest_model
+from markat.frontend.metadata import propagate_metadata
+from markat.passes.folding import fold_affine_norms, fold_constants
+from markat.passes.fusion import eliminate_identities_and_cse, fuse_horizontal_linears
+from markat.quantization.planner import run_mixed_precision_quantization
+from markat.report import FidelityMetrics, SimplificationReport
+from markat.robotics.multistream import vectorize_isomorphic_streams
+from markat.structure.specializer import (
+    _try_specialize_functional_sdpa,
+    _try_specialize_mha,
+    _try_specialize_structured_weights,
+)
+
+
+def _normalize_input_tuple(inp: Any) -> tuple[Any, ...] | None:
+    if inp is None:
+        return None
+    if isinstance(inp, torch.Tensor):
+        return (inp,)
+    if isinstance(inp, tuple):
+        return inp
+    if isinstance(inp, list):
+        return tuple(inp)
+    return (inp,)
+
+
+def _normalize_calibration_batches(
+    calibration_data: Sequence[Any] | None,
+    example_inputs: tuple[Any, ...] | None,
+) -> list[tuple[Any, ...]]:
+    batches: list[tuple[Any, ...]] = []
+    if calibration_data is not None:
+        for item in calibration_data:
+            norm = _normalize_input_tuple(item)
+            if norm is not None:
+                batches.append(norm)
+    elif example_inputs is not None:
+        batches.append(example_inputs)
+    return batches
+
+
+class MarkatSimplifier:
+    """Multi-phase PyTorch graph simplifier combining e-graphs, structure exploitation, and quantization."""
+
+    def __init__(self, config: SimplificationConfig | None = None) -> None:
+        self.config = config or SimplificationConfig()
+        self.cost_model = RooflineCostModel(self.config.hardware)
+        self.profiler = CalibrationProfiler()
+
+    def simplify(
+        self,
+        model: nn.Module | fx.GraphModule | torch.export.ExportedProgram | torch.jit.ScriptModule,
+        example_inputs: Any = None,
+        calibration_data: Sequence[Any] | None = None,
+    ) -> tuple[fx.GraphModule, SimplificationReport]:
+        """Simplify `model` and return `(optimized_fx_module, SimplificationReport)`."""
+        norm_example = _normalize_input_tuple(example_inputs)
+        cal_batches = _normalize_calibration_batches(calibration_data, norm_example)
+        if norm_example is None and cal_batches:
+            norm_example = cal_batches[0]
+
+        report = SimplificationReport()
+
+        # 1. Frontend ingestion & baseline telemetry
+        gm = ingest_model(model, example_inputs=norm_example, frontend=self.config.frontend)
+        propagate_metadata(gm, norm_example)
+        report.before = self.cost_model.evaluate_graph(gm)
+
+        # Capture ground-truth FP32 reference outputs before any transformation
+        baseline_outputs: list[torch.Tensor] = []
+        if cal_batches and (self.config.verify_numerics or self.config.quantization.enabled):
+            with torch.no_grad():
+                for batch in cal_batches:
+                    raw = gm(*batch)
+                    t = _extract_primary_tensor(raw)
+                    if t is not None:
+                        baseline_outputs.append(t.detach().clone())
+
+        # 2. Phase 0: Multi-Camera / Multi-Stream Batch Vectorization (zippers N sensor stems into 1 batched stream!)
+        if self.config.robotics.enabled and self.config.robotics.enable_multistream_batching:
+            ms_events = vectorize_isomorphic_streams(gm)
+            if ms_events:
+                report.rewrites.extend(ms_events)
+                propagate_metadata(gm, norm_example)
+
+        # 3. Pre-pass runtime mask observation (catches dynamically constructed block-sparse masks)
+        observed_masks: dict[str, torch.Tensor] = {}
+        if self.config.structural.enabled and self.config.structural.specialize_attention and cal_batches:
+            observed_masks = self.profiler.collect_masks(gm, cal_batches)
+
+        # 3. Phase 1A: Attention structural specialization (MHA & SDPA -> BlockSparse / Causal / FastSDPA)
+        if self.config.structural.enabled and self.config.structural.specialize_attention:
+            report.rewrites.extend(fold_constants(gm))
+            report.rewrites.extend(
+                _try_specialize_mha(gm, self.config.structural, observed_masks, report.structural_discoveries)
+            )
+            report.rewrites.extend(
+                _try_specialize_functional_sdpa(
+                    gm, self.config.structural, observed_masks, report.structural_discoveries
+                )
+            )
+            from markat.structure.specializer import _try_specialize_decomposed_baddbmm_attention
+
+            report.rewrites.extend(
+                _try_specialize_decomposed_baddbmm_attention(
+                    gm, self.config.structural, observed_masks, report.structural_discoveries
+                )
+            )
+            gm.graph.eliminate_dead_code()
+            _cleanup_unused_submodules_and_buffers(gm)
+            gm.recompile()
+            propagate_metadata(gm, norm_example)
+
+        # 4. Phase 2: Algebraic & Symbolic Simplification (Folding + E-Graph + Sibling Fusion + CSE)
+        if self.config.algebraic.enabled:
+            report.rewrites.extend(
+                eliminate_identities_and_cse(gm, enable_cse=self.config.algebraic.enable_cse)
+            )
+            if self.config.algebraic.enable_constant_folding:
+                report.rewrites.extend(fold_constants(gm))
+            if self.config.algebraic.enable_affine_folding:
+                report.rewrites.extend(fold_affine_norms(gm))
+            if self.config.algebraic.enable_egraph:
+                report.rewrites.extend(
+                    run_egraph_simplification(
+                        gm,
+                        config=self.config.algebraic,
+                        hardware=self.config.hardware,
+                        example_inputs=norm_example,
+                    )
+                )
+            if self.config.algebraic.enable_horizontal_fusion:
+                report.rewrites.extend(fuse_horizontal_linears(gm))
+            report.rewrites.extend(
+                eliminate_identities_and_cse(gm, enable_cse=self.config.algebraic.enable_cse)
+            )
+            propagate_metadata(gm, norm_example)
+
+        # 5. Phase 1B: Structured Weight Specialization (Block-Diagonal & Low-Rank SVD on consolidated Linears)
+        if self.config.structural.enabled and (
+            self.config.structural.enable_block_diagonal_linear
+            or self.config.structural.enable_low_rank_svd
+        ):
+            report.rewrites.extend(
+                _try_specialize_structured_weights(gm, self.config.structural, report.structural_discoveries)
+            )
+            gm.graph.eliminate_dead_code()
+            _cleanup_unused_submodules_and_buffers(gm)
+            gm.recompile()
+            propagate_metadata(gm, norm_example)
+
+        # 6. Phase 3: Sensitivity-Aware Mixed-Precision Quantization (+ SmoothQuant/Hadamard & Kinematic Head Safety)
+        if self.config.quantization.enabled:
+            profile = self.profiler.collect_layer_activations_and_sensitivity(
+                gm,
+                cal_batches,
+                output_channel_weights=self.config.quantization.output_channel_weights,
+            )
+            if baseline_outputs:
+                profile.reference_outputs = baseline_outputs
+            report.rewrites.extend(
+                run_mixed_precision_quantization(
+                    gm,
+                    config=self.config.quantization,
+                    profile=profile if cal_batches else None,
+                    verification_batches=cal_batches if cal_batches else None,
+                    quantization_map=report.quantization_map,
+                    target_backend=self.config.target_backend,
+                )
+            )
+
+        # 7. Final verification, graph lint, and post-simplification telemetry
+        gm.graph.eliminate_dead_code()
+        _cleanup_unused_submodules_and_buffers(gm)
+        gm.graph.lint()
+        gm.recompile()
+        propagate_metadata(gm, norm_example)
+        report.after = self.cost_model.evaluate_graph(gm)
+
+        if self.config.verify_numerics and cal_batches and baseline_outputs:
+            ref_vecs: list[torch.Tensor] = []
+            sim_vecs: list[torch.Tensor] = []
+            with torch.no_grad():
+                for batch, ref_t in zip(cal_batches, baseline_outputs):
+                    sim_raw = gm(*batch)
+                    sim_t = _extract_primary_tensor(sim_raw)
+                    if sim_t is not None:
+                        ref_vecs.append(ref_t.float().reshape(-1).cpu())
+                        sim_vecs.append(sim_t.float().reshape(-1).cpu())
+            if ref_vecs:
+                report.fidelity = FidelityMetrics.compute(torch.cat(ref_vecs), torch.cat(sim_vecs))
+
+        return gm, report
+
+
+def simplify(
+    model: nn.Module | fx.GraphModule | torch.export.ExportedProgram | torch.jit.ScriptModule,
+    example_inputs: Any = None,
+    calibration_data: Sequence[Any] | None = None,
+    config: SimplificationConfig | None = None,
+) -> tuple[fx.GraphModule, SimplificationReport]:
+    """Simplify a PyTorch model algebraically, structurally, and with mixed-precision quantization."""
+    return MarkatSimplifier(config=config).simplify(
+        model,
+        example_inputs=example_inputs,
+        calibration_data=calibration_data,
+    )

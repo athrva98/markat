@@ -1,0 +1,425 @@
+"""Hoist tick-invariant scene conditioning & cross-attention K,V out of K-step denoising loops."""
+
+from __future__ import annotations
+
+import copy
+from dataclasses import dataclass, field
+import operator
+from typing import Any, Sequence
+
+import torch
+import torch.fx as fx
+import torch.nn as nn
+import torch.nn.functional as F
+
+from markat.config import SimplificationConfig
+from markat.cost_model import RooflineCostModel
+from markat.frontend.ingest import ingest_model
+from markat.frontend.metadata import propagate_metadata
+from markat.passes.folding import _set_submodule
+from markat.report import FidelityMetrics, SimplificationReport
+from markat.structure.specializer import _extract_qkv_linears_from_mha
+
+
+@dataclass
+class LoopHoistReport:
+    """Telemetry for splitting a K-step Diffusion / Flow-Matching policy into Scene + Step graphs."""
+
+    num_steps: int
+    hoisted_call_ops: int
+    step_call_ops: int
+    unhoisted_rollout_flops: float
+    hoisted_rollout_flops: float
+    scene_encoder_report: SimplificationReport = field(default_factory=SimplificationReport)
+    denoise_step_report: SimplificationReport = field(default_factory=SimplificationReport)
+    rollout_fidelity: FidelityMetrics | None = None
+
+    @property
+    def rollout_flop_reduction_ratio(self) -> float:
+        if self.unhoisted_rollout_flops <= 0:
+            return 0.0
+        return 1.0 - (self.hoisted_rollout_flops / self.unhoisted_rollout_flops)
+
+    def summary(self) -> str:
+        lines = [
+            f"=== Markat Multi-Rate Denoising Hoist Report (K={self.num_steps} steps) ===",
+            f"Hoisted Scene Ops (1x/tick): {self.hoisted_call_ops}",
+            f"Active Step Ops ({self.num_steps}x/tick):  {self.step_call_ops}",
+            f"Total K-Step Rollout FLOPs:  {self.unhoisted_rollout_flops:,.0f} -> "
+            f"{self.hoisted_rollout_flops:,.0f} ({self.rollout_flop_reduction_ratio * 100:.1f}% reduction)",
+        ]
+        if self.rollout_fidelity is not None:
+            lines.append(
+                f"Rollout Fidelity:            SQNR={self.rollout_fidelity.sqnr_db:.2f} dB, "
+                f"MaxAbs={self.rollout_fidelity.max_abs_error:.6f}"
+            )
+        return "\n".join(lines)
+
+
+class HoistedDiffusionRollout(nn.Module):
+    """Dual-rate Robotics/AV policy executing `scene_encoder` once per tick and `denoise_step` K times."""
+
+    def __init__(
+        self,
+        scene_encoder: fx.GraphModule,
+        denoise_step: fx.GraphModule,
+        varying_indices: tuple[int, ...],
+        invariant_indices: tuple[int, ...],
+        num_steps: int = 10,
+    ) -> None:
+        super().__init__()
+        self.scene_encoder = scene_encoder
+        self.denoise_step = denoise_step
+        self.varying_indices = varying_indices
+        self.invariant_indices = invariant_indices
+        self.num_steps = num_steps
+
+    def encode_scene(self, *invariant_inputs: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        cached = self.scene_encoder(*invariant_inputs)
+        return cached if isinstance(cached, tuple) else (cached,)
+
+    def step_with_cache(
+        self,
+        *varying_inputs: torch.Tensor,
+        scene_cache: tuple[torch.Tensor, ...],
+    ) -> torch.Tensor:
+        return self.denoise_step(*varying_inputs, *scene_cache)
+
+    def forward_single_step(self, *all_inputs: torch.Tensor) -> torch.Tensor:
+        """Drop-in single-step replacement matching the original unsplit `step_fn(*all_inputs)` signature."""
+        inv_args = tuple(all_inputs[i] for i in self.invariant_indices)
+        var_args = tuple(all_inputs[i] for i in self.varying_indices)
+        cache = self.encode_scene(*inv_args)
+        return self.denoise_step(*var_args, *cache)
+
+    def rollout_euler(
+        self,
+        init_action: torch.Tensor,
+        *invariant_scene_inputs: torch.Tensor,
+        num_steps: int | None = None,
+    ) -> torch.Tensor:
+        """Execute a complete K-step Flow-Matching Euler ODE integration `x_{k+1} = x_k + dt * v_theta(x_k, t_k, C)`."""
+        steps = num_steps if num_steps is not None else self.num_steps
+        dt = 1.0 / max(steps, 1)
+        scene_cache = self.encode_scene(*invariant_scene_inputs)
+
+        x = init_action
+        bsz = x.shape[0]
+        for k in range(steps):
+            t_val = float(k) * dt
+            t_tensor = torch.full((bsz,), t_val, dtype=x.dtype, device=x.device)
+            vel = self.denoise_step(x, t_tensor, *scene_cache)
+            x = x + dt * vel
+        return x
+
+    def forward(
+        self,
+        init_action: torch.Tensor,
+        *invariant_scene_inputs: torch.Tensor,
+    ) -> torch.Tensor:
+        return self.rollout_euler(init_action, *invariant_scene_inputs)
+
+
+def _expand_cross_attention_for_hoisting(
+    gm: fx.GraphModule, varying_set: set[fx.Node]
+) -> None:
+    """Expand cross-attention `MultiheadAttention(q_varying, k_invariant, v_invariant)` inline so K, V projections hoist!"""
+    modules = dict(gm.named_modules())
+    existing_names = {name for name, _ in gm.named_modules()}
+    idx = 0
+
+    for node in list(gm.graph.nodes):
+        if node.op != "call_module":
+            continue
+        mod = modules.get(str(node.target))
+        if not isinstance(mod, nn.MultiheadAttention) or not mod.batch_first:
+            continue
+        if mod.add_zero_attn or mod.bias_k is not None or mod.bias_v is not None:
+            continue
+
+        q_arg = node.args[0] if len(node.args) >= 1 else node.kwargs.get("query")
+        k_arg = node.args[1] if len(node.args) >= 2 else node.kwargs.get("key", q_arg)
+        v_arg = node.args[2] if len(node.args) >= 3 else node.kwargs.get("value", k_arg)
+        attn_mask = node.args[5] if len(node.args) >= 6 else node.kwargs.get("attn_mask")
+        kp_mask = node.args[3] if len(node.args) >= 4 else node.kwargs.get("key_padding_mask")
+
+        if kp_mask is not None or attn_mask is not None:
+            continue
+        if not (isinstance(q_arg, fx.Node) and isinstance(k_arg, fx.Node) and isinstance(v_arg, fx.Node)):
+            continue
+
+        # Trigger cross-attention split iff query is step-varying AND key/value are tick-invariant!
+        if not (q_arg in varying_set and k_arg not in varying_set and v_arg not in varying_set):
+            continue
+
+        # Ensure attention weights (index 1) are unused
+        if any(
+            not (u.op == "call_function" and u.target is operator.getitem and u.args[1] == 0)
+            and len(u.users) > 0
+            for u in node.users
+        ):
+            continue
+
+        q_proj, k_proj, v_proj, out_proj = _extract_qkv_linears_from_mha(mod)
+        while f"_cross_q_{idx}" in existing_names:
+            idx += 1
+        qn, kn, vn, on = f"_cross_q_{idx}", f"_cross_k_{idx}", f"_cross_v_{idx}", f"_cross_out_{idx}"
+        idx += 1
+        existing_names.update({qn, kn, vn, on})
+        gm.add_submodule(qn, q_proj)
+        gm.add_submodule(kn, k_proj)
+        gm.add_submodule(vn, v_proj)
+        gm.add_submodule(on, out_proj)
+
+        heads = mod.num_heads
+        head_dim = mod.embed_dim // heads
+
+        with gm.graph.inserting_before(node):
+            # Tick-invariant scene K and V projections + head reshape!
+            k_lin = gm.graph.call_module(kn, (k_arg,))
+            k_unf = gm.graph.call_function(torch.unflatten, (k_lin, -1, (heads, head_dim)))
+            kh = gm.graph.call_function(torch.transpose, (k_unf, 1, 2))
+
+            v_lin = gm.graph.call_module(vn, (v_arg,))
+            v_unf = gm.graph.call_function(torch.unflatten, (v_lin, -1, (heads, head_dim)))
+            vh = gm.graph.call_function(torch.transpose, (v_unf, 1, 2))
+
+            # Step-varying action Q projection + SDPA + output projection!
+            q_lin = gm.graph.call_module(qn, (q_arg,))
+            q_unf = gm.graph.call_function(torch.unflatten, (q_lin, -1, (heads, head_dim)))
+            qh = gm.graph.call_function(torch.transpose, (q_unf, 1, 2))
+
+            sdpa = gm.graph.call_function(F.scaled_dot_product_attention, (qh, kh, vh))
+            sdpa_t = gm.graph.call_function(torch.transpose, (sdpa, 1, 2))
+            sdpa_flat = gm.graph.call_function(torch.flatten, (sdpa_t, 2, 3))
+            out_call = gm.graph.call_module(on, (sdpa_flat,))
+
+            varying_set.update({q_lin, q_unf, qh, sdpa, sdpa_t, sdpa_flat, out_call})
+
+        for u in list(node.users.keys()):
+            if u.op == "call_function" and u.target is operator.getitem and u.args[1] == 0:
+                u.replace_all_uses_with(out_call)
+
+    gm.graph.eliminate_dead_code()
+    gm.recompile()
+
+
+def _clone_referenced_state_into_module(
+    src_gm: fx.GraphModule, sub_graph: fx.Graph
+) -> fx.GraphModule:
+    """Create a standalone `fx.GraphModule` holding copies of only the submodules/params/buffers used by `sub_graph`."""
+    root = nn.Module()
+    src_modules = dict(src_gm.named_modules())
+
+    def _ensure_parent(path: str) -> tuple[nn.Module, str]:
+        parts = path.split(".")
+        curr = root
+        for p in parts[:-1]:
+            if not hasattr(curr, p):
+                setattr(curr, p, nn.Module())
+            curr = getattr(curr, p)
+        return curr, parts[-1]
+
+    for node in sub_graph.nodes:
+        if node.op == "call_module":
+            target = str(node.target)
+            parent, leaf = _ensure_parent(target)
+            if not hasattr(parent, leaf):
+                setattr(parent, leaf, copy.deepcopy(src_modules[target]))
+        elif node.op == "get_attr":
+            target = str(node.target)
+            parent, leaf = _ensure_parent(target)
+            if not hasattr(parent, leaf):
+                # Traverse src_gm to grab parameter or buffer
+                obj: Any = src_gm
+                for atom in target.split("."):
+                    obj = getattr(obj, atom)
+                if isinstance(obj, nn.Parameter):
+                    parent.register_parameter(leaf, nn.Parameter(obj.detach().clone(), requires_grad=False))
+                elif isinstance(obj, torch.Tensor):
+                    parent.register_buffer(leaf, obj.detach().clone())
+
+    out_gm = fx.GraphModule(root, sub_graph)
+    out_gm.eval()
+    return out_gm
+
+
+def hoist_loop_invariant_conditioning(
+    step_model: nn.Module,
+    example_step_inputs: Sequence[torch.Tensor],
+    varying_inputs: Sequence[int | str] = (0, 1),
+    num_steps: int = 10,
+    config: SimplificationConfig | None = None,
+) -> tuple[HoistedDiffusionRollout, LoopHoistReport]:
+    """Partition a K-step Diffusion / Flow-Matching / VLA step model into `scene_encoder` (1x) + `denoise_step` (Kx).
+
+    Args:
+        step_model: PyTorch module computing single-step velocity/noise `v_theta(noisy_action, timestep, *scene_obs)`.
+        example_step_inputs: Tuple/list of example inputs matching `step_model.forward`.
+        varying_inputs: Indices or parameter names of inputs that change across ODE steps (default `(0, 1)` for `action, t`).
+        num_steps: Number of ODE denoising steps $K$ per control tick.
+        config: SimplificationConfig applied to optimize both resulting subgraphs.
+    """
+    from markat.simplifier import MarkatSimplifier
+
+    cfg = config or SimplificationConfig()
+    ex_tuple = tuple(example_step_inputs)
+    gm = ingest_model(step_model, example_inputs=ex_tuple, frontend=cfg.frontend)
+    propagate_metadata(gm, ex_tuple)
+
+    cost_model = RooflineCostModel(cfg.hardware)
+    raw_step_stats = cost_model.evaluate_graph(gm)
+    unhoisted_rollout_flops = raw_step_stats.estimated_flops * num_steps
+
+    placeholders = [n for n in gm.graph.nodes if n.op == "placeholder"]
+    varying_indices_list: list[int] = []
+    invariant_indices_list: list[int] = []
+    varying_set: set[fx.Node] = set()
+
+    varying_spec_set = set(varying_inputs)
+    for idx, p in enumerate(placeholders):
+        if idx in varying_spec_set or p.name in varying_spec_set or p.target in varying_spec_set:
+            varying_indices_list.append(idx)
+            varying_set.add(p)
+        else:
+            invariant_indices_list.append(idx)
+
+    # First pass of taint propagation to identify cross-attention nodes
+    for node in gm.graph.nodes:
+        if node.op in ("call_function", "call_method", "call_module"):
+            if any(inp in varying_set for inp in node.all_input_nodes):
+                varying_set.add(node)
+
+    # Decompose cross-attention MHA(q_varying, k_scene, v_scene) so scene K, V projections become invariant!
+    _expand_cross_attention_for_hoisting(gm, varying_set)
+    propagate_metadata(gm, ex_tuple)
+
+    # Recompute exact taint set cleanly after cross-attention expansion
+    varying_set = {placeholders[i] for i in varying_indices_list}
+    for node in gm.graph.nodes:
+        if node.op in ("call_function", "call_method", "call_module"):
+            if any(inp in varying_set for inp in node.all_input_nodes):
+                varying_set.add(node)
+
+    # Cut-set: every non-varying value (excluding `get_attr` weights) directly consumed by a varying node or output!
+    cut_nodes: list[fx.Node] = []
+    cut_seen: set[fx.Node] = set()
+    for node in gm.graph.nodes:
+        if node in varying_set or node.op == "output":
+            for inp in node.all_input_nodes:
+                if inp not in varying_set and inp.op != "get_attr" and inp not in cut_seen:
+                    cut_seen.add(inp)
+                    cut_nodes.append(inp)
+
+    # 1. Build `scene_encoder` FX graph
+    scene_graph = fx.Graph()
+    scene_map: dict[fx.Node, fx.Node] = {}
+    for idx in invariant_indices_list:
+        orig_p = placeholders[idx]
+        scene_map[orig_p] = scene_graph.placeholder(orig_p.name)
+
+    for node in gm.graph.nodes:
+        if node.op in ("placeholder", "output") or node in varying_set:
+            continue
+        # Only include get_attr or invariant ops if they contribute to invariant graph
+        if node.op == "get_attr":
+            if any(u not in varying_set and u.op != "output" for u in node.users):
+                scene_map[node] = scene_graph.node_copy(node, lambda n: scene_map[n])
+        else:
+            scene_map[node] = scene_graph.node_copy(node, lambda n: scene_map[n])
+
+    scene_graph.output(tuple(scene_map[c] for c in cut_nodes))
+    raw_scene_gm = _clone_referenced_state_into_module(gm, scene_graph)
+    raw_scene_gm.graph.eliminate_dead_code()
+    raw_scene_gm.recompile()
+
+    # 2. Build `denoise_step` FX graph
+    step_graph = fx.Graph()
+    step_map: dict[fx.Node, fx.Node] = {}
+    for idx in varying_indices_list:
+        orig_p = placeholders[idx]
+        step_map[orig_p] = step_graph.placeholder(orig_p.name)
+
+    for c_idx, c_node in enumerate(cut_nodes):
+        step_map[c_node] = step_graph.placeholder(f"cached_scene_{c_idx}")
+
+    for node in gm.graph.nodes:
+        if node.op == "placeholder" or node in cut_seen:
+            continue
+        if node.op == "get_attr":
+            if any(u in varying_set or u.op == "output" for u in node.users):
+                step_map[node] = step_graph.node_copy(node, lambda n: step_map[n])
+        elif node in varying_set or node.op == "output":
+            step_map[node] = step_graph.node_copy(node, lambda n: step_map[n])
+
+    raw_step_gm = _clone_referenced_state_into_module(gm, step_graph)
+    raw_step_gm.graph.eliminate_dead_code()
+    raw_step_gm.recompile()
+
+    # 3. Compute example cache tensors and run full Markat simplification on BOTH graphs!
+    inv_example = tuple(ex_tuple[i] for i in invariant_indices_list)
+    var_example = tuple(ex_tuple[i] for i in varying_indices_list)
+
+    with torch.no_grad():
+        example_cache = raw_scene_gm(*inv_example)
+        if not isinstance(example_cache, tuple):
+            example_cache = (example_cache,)
+
+    simplifier = MarkatSimplifier(config=cfg)
+    opt_scene_gm, scene_rep = simplifier.simplify(raw_scene_gm, example_inputs=inv_example)
+
+    with torch.no_grad():
+        opt_cache = opt_scene_gm(*inv_example)
+        if not isinstance(opt_cache, tuple):
+            opt_cache = (opt_cache,)
+
+    opt_step_gm, step_rep = simplifier.simplify(
+        raw_step_gm, example_inputs=(*var_example, *opt_cache)
+    )
+
+    rollout_mod = HoistedDiffusionRollout(
+        scene_encoder=opt_scene_gm,
+        denoise_step=opt_step_gm,
+        varying_indices=tuple(varying_indices_list),
+        invariant_indices=tuple(invariant_indices_list),
+        num_steps=num_steps,
+    ).eval()
+
+    # Verify full K-step Euler rollout numerical parity against original `step_model`!
+    rollout_fid: FidelityMetrics | None = None
+    if cfg.verify_numerics and len(varying_indices_list) == 2:
+        orig_eval = copy.deepcopy(step_model).eval()
+        init_act = ex_tuple[varying_indices_list[0]]
+        with torch.no_grad():
+            # Ground-truth K-step Euler integration
+            dt = 1.0 / max(num_steps, 1)
+            x_ref = init_act.clone()
+            bsz = x_ref.shape[0]
+            for k in range(num_steps):
+                t_k = torch.full((bsz,), float(k) * dt, dtype=x_ref.dtype, device=x_ref.device)
+                # Reassemble full argument list in original placeholder order
+                full_args: list[Any] = [None] * len(ex_tuple)
+                full_args[varying_indices_list[0]] = x_ref
+                full_args[varying_indices_list[1]] = t_k
+                for i_pos, orig_i in enumerate(invariant_indices_list):
+                    full_args[orig_i] = inv_example[i_pos]
+                v_ref = orig_eval(*full_args)
+                x_ref = x_ref + dt * v_ref
+
+            x_opt = rollout_mod.rollout_euler(init_act.clone(), *inv_example, num_steps=num_steps)
+            rollout_fid = FidelityMetrics.compute(x_ref, x_opt)
+
+    hoisted_rollout_flops = (
+        scene_rep.after.estimated_flops + num_steps * step_rep.after.estimated_flops
+    )
+    hoist_report = LoopHoistReport(
+        num_steps=num_steps,
+        hoisted_call_ops=scene_rep.after.num_call_ops,
+        step_call_ops=step_rep.after.num_call_ops,
+        unhoisted_rollout_flops=unhoisted_rollout_flops,
+        hoisted_rollout_flops=hoisted_rollout_flops,
+        scene_encoder_report=scene_rep,
+        denoise_step_report=step_rep,
+        rollout_fidelity=rollout_fid,
+    )
+    return rollout_mod, hoist_report
