@@ -1,11 +1,39 @@
-# Markat
+<p align="center">
+  <img src="docs/assets/markat-mark.png" alt="Markat" width="132" />
+</p>
 
-[![CI](https://github.com/athrva98/markat/actions/workflows/ci.yml/badge.svg)](https://github.com/athrva98/markat/actions/workflows/ci.yml)
-[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+<h1 align="center">Markat</h1>
 
-Markat is a target-aware PyTorch-to-ONNX compiler for latency-critical robotics and automotive inference. It rewrites a model at three levels — algebraic, structural, and numeric — then exports ONNX with calibrated QDQ and, for diffusion/flow-matching policies, a multi-rate scene/step bundle.
+<p align="center"><strong>Target-aware PyTorch-to-ONNX compilation for latency-critical robotics and automotive inference.</strong></p>
 
-The library is Python, runs on CPU for development, and treats hardware targets as explicit compiler inputs rather than deployment-time surprises.
+<p align="center">
+  <a href="https://github.com/athrva98/markat/actions/workflows/ci.yml"><img src="https://github.com/athrva98/markat/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License"></a>
+  <img src="https://img.shields.io/badge/python-3.10%2B-blue.svg" alt="Python 3.10+">
+</p>
+
+<p align="center">
+  <a href="#installation">Install</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#pipeline">Pipeline</a> ·
+  <a href="#precision-schemes">Precision</a> ·
+  <a href="#targets">Targets</a> ·
+  <a href="#testing">Testing</a> ·
+  <a href="#contributing">Contributing</a>
+</p>
+
+Markat compiles a PyTorch model for a specific inference target. It rewrites the graph at three levels — algebraic, structural, and numeric — then exports ONNX with calibrated QDQ. For diffusion and flow-matching policies it also emits a multi-rate scene/step bundle.
+
+The library runs on CPU for development and treats hardware targets as explicit compiler inputs rather than deployment-time surprises.
+
+| | |
+|---|---|
+| **Frontends** | `nn.Module`, `torch.fx.GraphModule`, TorchScript `ScriptModule`, `torch.export.ExportedProgram` |
+| **Outputs** | ONNX + QDQ, optional block-sparse plugin nodes, JSON schedule, C++20 runner header |
+| **Targets** | TensorRT Orin / Thor, QNN HTP, OpenVINO / ORT CPU |
+| **Evidence** | SQNR and relative-L2 reports, ONNX Runtime parity, 95% patch-coverage gate |
+
+**Status:** v0.2 (beta). Interfaces may change before 1.0.
 
 ## What it does
 
@@ -17,6 +45,12 @@ The library is Python, runs on CPU for development, and treats hardware targets 
 - **Protects safety-critical heads**: module-name patterns such as `action_head`, `pose_head`, `steer`, `bbox_head`, and `depth_head` are restricted to FP32/FP16/BF16 by default.
 - **Handles multi-sensor and diffusion graphs**: `vectorize_isomorphic_streams` zips N identical camera/sensor stems into one batched execution, and `hoist_loop_invariant_conditioning` splits a K-step denoising loop into a 1× scene encoder plus a K× step graph.
 - **Exports and validates**: ONNX QDQ dialects for TensorRT and QNN, optional `markat::BlockSparseAttention` custom nodes, an EP-partition audit, ONNX Runtime numerical parity, and a C++20 static-arena runner header for the multi-rate bundle.
+
+## Design principles
+
+- **The target is a compiler input.** Tile alignment, allowed quantization schemes, QDQ dialect, and FMHA break-even are declared in `TargetBackendProfile` and applied during compilation.
+- **Rewrites are cost-guarded.** E-graph extraction keeps an equivalence only when the roofline model says the graph gets cheaper.
+- **Numbers travel with the model.** Simplification and export reports carry SQNR, relative L2, cosine similarity, and ONNX Runtime parity where applicable.
 
 ## Installation
 
@@ -173,7 +207,7 @@ The demos build representative Transformer and four-camera DiT policies, run the
 python -m pytest -q --cov=markat --cov-branch --cov-report=term-missing
 ```
 
-The suite contains **176 tests** and reports **95.6% branch coverage** locally (95.56–95.70% across CI platforms). CI runs it on Linux with Python 3.10 and 3.12 and on Windows with Python 3.12, publishes the per-module table to the job summary, and uploads `coverage.xml`. `[tool.coverage.report] fail_under` is the ratchet floor; raise it as the suite grows. A `policy` job enforces the floor, rejects new skip/xfail markers and workflow bypasses, and requires tests for executable source changes; the Linux Python 3.12 job enforces 95% patch coverage with `diff-cover`.
+The suite contains **181 tests** and reports **95.6% branch coverage** locally (95.56–95.70% across CI platforms). CI runs it on Linux with Python 3.10 and 3.12 and on Windows with Python 3.12, publishes the per-module table to the job summary, and uploads `coverage.xml`. `[tool.coverage.report] fail_under` is the ratchet floor; raise it as the suite grows. A `policy` job enforces the floor, rejects new skip/xfail markers and workflow bypasses, and requires tests for executable source changes; the Linux Python 3.12 job enforces 95% patch coverage with `diff-cover`.
 
 What the tests cover:
 
