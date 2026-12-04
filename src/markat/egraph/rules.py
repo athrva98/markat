@@ -1,3 +1,6 @@
+# Copyright 2026 Athrva Pandhare
+# SPDX-License-Identifier: Apache-2.0
+
 """Algebraic, associative, distributive, and layout rewrite rules for tensor E-Graphs."""
 
 from __future__ import annotations

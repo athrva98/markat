@@ -1,5 +1,8 @@
 # Markat
 
+[![CI](https://github.com/athrva98/markat/actions/workflows/ci.yml/badge.svg)](https://github.com/athrva98/markat/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+
 Markat is a target-aware PyTorch-to-ONNX compiler for latency-critical robotics and automotive inference. It rewrites a model at three levels — algebraic, structural, and numeric — then exports ONNX with calibrated QDQ and, for diffusion/flow-matching policies, a multi-rate scene/step bundle.
 
 The library is Python, runs on CPU for development, and treats hardware targets as explicit compiler inputs rather than deployment-time surprises.
@@ -170,7 +173,7 @@ The demos build representative Transformer and four-camera DiT policies, run the
 python -m pytest -q --cov=markat --cov-branch --cov-report=term-missing
 ```
 
-The suite contains **176 tests** and reports **95.7% branch coverage** locally. CI runs it on Linux with Python 3.10 and 3.12 and on Windows with Python 3.12, publishes the per-module table to the job summary, and uploads `coverage.xml`. `[tool.coverage.report] fail_under` is the ratchet floor; raise it as the suite grows.
+The suite contains **176 tests** and reports **95.6% branch coverage** locally (95.56–95.70% across CI platforms). CI runs it on Linux with Python 3.10 and 3.12 and on Windows with Python 3.12, publishes the per-module table to the job summary, and uploads `coverage.xml`. `[tool.coverage.report] fail_under` is the ratchet floor; raise it as the suite grows.
 
 What the tests cover:
 
@@ -209,6 +212,8 @@ tests/            unit, integration, numerical parity, and CLI tests
 
 ## Contributing
 
+Contributions are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) for setup and review expectations, [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) for community standards, and [SECURITY.md](SECURITY.md) for private vulnerability reporting.
+
 Create a branch, keep the change focused, and add tests for both the successful path and the fallback/error path. Before opening a pull request:
 
 ```shell
@@ -216,3 +221,13 @@ python -m pytest -q --cov=markat --cov-branch --cov-report=term-missing
 ```
 
 The change should keep branch coverage above the configured floor and should not lower it. Include the before/after coverage totals in the pull request description.
+
+## Citation
+
+If you use Markat in academic work, citation metadata is available in [CITATION.cff](CITATION.cff).
+
+## License
+
+Markat is licensed under the [Apache License, Version 2.0](LICENSE). Attribution notices are in [NOTICE](NOTICE).
+
+Copyright 2026 Athrva Pandhare.

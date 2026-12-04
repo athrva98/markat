@@ -1,3 +1,6 @@
+# Copyright 2026 Athrva Pandhare
+# SPDX-License-Identifier: Apache-2.0
+
 """Self-contained Equality Saturation (E-Graph) engine for tensor algebra."""
 
 from __future__ import annotations

@@ -1,0 +1,26 @@
+## What changed
+
+<!-- Describe the change and the graph pattern or code path it affects. -->
+
+## Why
+
+<!-- Explain the problem, the expected behaviour, and any relevant target constraints. -->
+
+## Coverage
+
+Before (base commit): <!-- tests, total branch coverage, statements/branches -->
+
+After: <!-- tests, total branch coverage, statements/branches -->
+
+Patch coverage: <!-- percentage of changed executable lines covered -->
+
+## Checklist
+
+- [ ] Tests cover the success path, fallback path, and invalid or boundary inputs
+- [ ] A regression test was added for the bug being fixed (if applicable)
+- [ ] `python -m pytest -q --cov=markat --cov-branch --cov-report=term-missing` passes
+- [ ] Total coverage is at or above the base branch and the configured floor
+- [ ] No test was skipped or xfailed to make CI pass
+- [ ] No numerical threshold was loosened
+- [ ] No target operator support was removed
+- [ ] Documentation was updated if behaviour, commands, or policy changed

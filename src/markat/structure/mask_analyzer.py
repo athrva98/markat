@@ -1,3 +1,6 @@
+# Copyright 2026 Athrva Pandhare
+# SPDX-License-Identifier: Apache-2.0
+
 """Analyze static or runtime attention masks for causal and block-sparse structure."""
 
 from __future__ import annotations

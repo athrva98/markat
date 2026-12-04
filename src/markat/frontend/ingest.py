@@ -1,3 +1,6 @@
+# Copyright 2026 Athrva Pandhare
+# SPDX-License-Identifier: Apache-2.0
+
 """Ingest nn.Module, FX GraphModule, ExportedProgram, or ScriptModule into canonical FX."""
 
 from __future__ import annotations

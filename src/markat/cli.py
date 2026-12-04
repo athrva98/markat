@@ -1,3 +1,6 @@
+# Copyright 2026 Athrva Pandhare
+# SPDX-License-Identifier: Apache-2.0
+
 """Command-line showcase for Markat v0.2 (Transformer + Multi-Camera DiT/VLA Robotics & ONNX/QDQ)."""
 
 from __future__ import annotations

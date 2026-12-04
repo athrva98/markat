@@ -1,3 +1,6 @@
+# Copyright 2026 Athrva Pandhare
+# SPDX-License-Identifier: Apache-2.0
+
 """Markat v0.2: Algebraic, structural, Robotics/AV, and target-aware PyTorch-to-ONNX/QDQ compiler."""
 
 from markat.backends.profiles import QDQDialect, TargetBackendProfile

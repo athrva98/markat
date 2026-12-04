@@ -1,0 +1,67 @@
+# Contributing to Markat
+
+Thanks for considering a contribution. Markat is a compiler, so correctness and numerical parity matter more than surface area.
+
+## Before you start
+
+- Read the [Code of Conduct](CODE_OF_CONDUCT.md).
+- Report security issues privately as described in [SECURITY.md](SECURITY.md). Do not open a public issue for a vulnerability.
+- For non-trivial changes, open an issue or a draft pull request first so the approach can be discussed.
+
+## Development setup
+
+```shell
+git clone https://github.com/athrva98/markat.git
+cd markat
+python -m venv .venv
+
+# Windows
+.\.venv\Scripts\activate
+# Linux / macOS
+source .venv/bin/activate
+
+pip install -e ".[dev]"
+```
+
+Python 3.10+ and PyTorch 2.2+ are required. ONNX Runtime is used by the export parity tests.
+
+## Making a change
+
+1. Branch from `main`.
+2. Keep the change focused. Do not mix refactors, dependency upgrades, or reformatting into an unrelated fix.
+3. Add tests for the success path, the fallback path, and invalid or boundary inputs.
+4. Add a regression test for every bug fix.
+5. Update `README.md` when behaviour, commands, or coverage policy change.
+6. Run the suite before opening a pull request:
+
+   ```shell
+   python -m pytest -q --cov=markat --cov-branch --cov-report=term-missing
+   ```
+
+7. Open a pull request and fill in the template, including before/after coverage numbers.
+
+## Coverage and CI
+
+- Total branch coverage must stay at or above the `fail_under` floor in `pyproject.toml` (currently 95.0) and must not fall below the base branch.
+- Every required CI job must pass: Linux Python 3.10, Linux Python 3.12, and Windows Python 3.12.
+- Do not skip or xfail a test, lower the coverage floor, loosen numerical tolerances, or remove operators from a target audit to make CI pass.
+
+The repository merge policy in [AGENTS.md](AGENTS.md) describes the exact conditions under which a pull request can be merged.
+
+## Licensing of contributions
+
+Markat is licensed under the Apache License, Version 2.0. By submitting a contribution, you agree that it is provided under the terms of that license, consistent with Section 5 of the license. No separate contributor license agreement is required.
+
+## Reporting bugs
+
+Include:
+
+- the Markat version and commit;
+- Python, PyTorch, ONNX, and ONNX Runtime versions;
+- the platform and target backend;
+- a minimal model or graph that reproduces the problem;
+- the expected and observed output, including SQNR or relative L2 if relevant.
+
+## Suggesting features
+
+Describe the graph pattern or target constraint the feature addresses, and include a small example if possible. Features that change exported models should state the expected numerical effect and the target hardware assumptions.

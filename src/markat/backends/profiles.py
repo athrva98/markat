@@ -1,3 +1,6 @@
+# Copyright 2026 Athrva Pandhare
+# SPDX-License-Identifier: Apache-2.0
+
 """Target backend profiles governing QDQ schemas, tile alignment, FMHA guards, and EP legality."""
 
 from __future__ import annotations

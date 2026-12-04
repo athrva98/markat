@@ -1,0 +1,34 @@
+name: Feature request
+description: Propose a compiler pass, target, or export capability
+title: "[feature] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: Which graph pattern, target constraint, or workflow is not handled?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: Describe the rewrite, API, or export behaviour you want.
+    validations:
+      required: true
+  - type: textarea
+    id: example
+    attributes:
+      label: Example
+      description: A small model or exported graph that demonstrates the opportunity.
+      render: python
+    validations:
+      required: false
+  - type: textarea
+    id: impact
+    attributes:
+      label: Expected impact
+      description: Accuracy, memory, FLOPs, export legality, or target support.
+    validations:
+      required: false

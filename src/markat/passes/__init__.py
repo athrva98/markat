@@ -1,3 +1,6 @@
+# Copyright 2026 Athrva Pandhare
+# SPDX-License-Identifier: Apache-2.0
+
 """Algebraic folding, constant evaluation, and horizontal fusion passes."""
 
 from markat.passes.folding import fold_affine_norms, fold_constants

@@ -1,3 +1,6 @@
+# Copyright 2026 Athrva Pandhare
+# SPDX-License-Identifier: Apache-2.0
+
 """Quantized inference operators, SmoothQuant/Hadamard smoothing, and mixed-precision planner."""
 
 from markat.quantization.ops import (

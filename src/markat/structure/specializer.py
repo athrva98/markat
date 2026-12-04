@@ -1,3 +1,6 @@
+# Copyright 2026 Athrva Pandhare
+# SPDX-License-Identifier: Apache-2.0
+
 """Pattern recognizer and graph specializer for MHA/SDPA attention and structured Linear weights."""
 
 from __future__ import annotations

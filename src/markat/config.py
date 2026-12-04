@@ -1,3 +1,6 @@
+# Copyright 2026 Athrva Pandhare
+# SPDX-License-Identifier: Apache-2.0
+
 """Configuration models for the Markat PyTorch-to-ONNX/QDQ simplifier."""
 
 from __future__ import annotations

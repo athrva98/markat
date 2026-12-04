@@ -1,3 +1,6 @@
+# Copyright 2026 Athrva Pandhare
+# SPDX-License-Identifier: Apache-2.0
+
 """Local equality saturation (e-graph) engine and FX algebraic pass runner."""
 
 from markat.egraph.core import ClassMeta, EGraph, ENode, PatOp, PatVar, RewriteRule

@@ -1,0 +1,20 @@
+cff-version: 1.2.0
+message: "If you use Markat in academic work, please cite this repository."
+title: "Markat"
+abstract: "Target-aware algebraic, structural, and mixed-precision PyTorch-to-ONNX compiler for robotics and automotive inference."
+authors:
+  - family-names: "Pandhare"
+    given-names: "Athrva"
+type: software
+license: "Apache-2.0"
+version: "0.2.0"
+date-released: "2026-12-04"
+repository-code: "https://github.com/athrva98/markat"
+url: "https://github.com/athrva98/markat"
+keywords:
+  - "pytorch"
+  - "onnx"
+  - "quantization"
+  - "model-compiler"
+  - "robotics"
+  - "autonomous-driving"
