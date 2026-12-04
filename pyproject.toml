@@ -38,17 +38,13 @@ pythonpath = ["src"]
 source = ["markat"]
 branch = true
 relative_files = true
-# `cli.py` is the interactive demo shell; its demo models are exercised from
-# tests/test_end_to_end.py and tests/test_v02_robotics_onnx.py. Add CLI smoke
-# tests and drop this omit entry once the entry point itself is covered.
-omit = ["*/markat/cli.py"]
 
 [tool.coverage.report]
 show_missing = true
 skip_covered = false
 precision = 1
 # Ratchet floor: raise this whenever the suite grows. CI fails below it.
-fail_under = 79.0
+fail_under = 95.0
 exclude_lines = [
     "pragma: no cover",
     "if TYPE_CHECKING:",

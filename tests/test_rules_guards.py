@@ -1,0 +1,204 @@
+"""Negative-path tests proving rewrite rules reject malformed or unprovable patterns."""
+
+from __future__ import annotations
+
+import torch
+
+from markat.egraph.core import ClassMeta, EGraph, ENode
+from markat.egraph.rules import build_standard_rules
+
+
+def _rules() -> dict[str, object]:
+    return {r.name: r for r in build_standard_rules()}
+
+
+def _apply(eg: EGraph, name: str) -> list[str]:
+    return eg.saturate([_rules()[name]], max_iterations=3)  # type: ignore[list-item]
+
+
+def _leaf(eg: EGraph, name: str, shape: tuple[int, ...] | None, const: bool = False) -> int:
+    return eg.add(ENode("leaf", (), (name,)), ClassMeta(shape=shape, dtype=torch.float32, is_const=const))
+
+
+def _scalar(eg: EGraph, value: float) -> int:
+    return eg.add(ENode("scalar", (), (value,)), ClassMeta(shape=(), is_const=True, scalar_val=value))
+
+
+def test_div_by_zero_is_rejected() -> None:
+    eg = EGraph()
+    x = _leaf(eg, "x", (4, 8))
+    zero = _scalar(eg, 0.0)
+    eg.add(ENode("div", (x, zero)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+    assert _apply(eg, "div_const_to_mul_recip") == []
+
+
+def test_scale_absorption_rejects_non_constant_and_bad_channel_shapes() -> None:
+    eg = EGraph()
+    x = _leaf(eg, "x", (4, 8))
+    scale = _scalar(eg, 2.0)
+    dynamic_weight = _leaf(eg, "w", (8, 16), const=False)
+    scaled = eg.add(ENode("mul", (x, scale)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+    eg.add(ENode("matmul", (scaled, dynamic_weight)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+    assert _apply(eg, "absorb_scale_into_matmul") == []
+
+    eg2 = EGraph()
+    x2 = _leaf(eg2, "x", (4, 8))
+    channel7 = _leaf(eg2, "s", (7,), const=True)
+    weight = _leaf(eg2, "w", (8, 16), const=True)
+    scaled2 = eg2.add(ENode("mul", (x2, channel7)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+    eg2.add(ENode("matmul", (scaled2, weight)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+    assert _apply(eg2, "absorb_scale_into_matmul") == []
+
+
+def test_matmul_associativity_rejects_unknown_or_mismatched_shapes() -> None:
+    eg = EGraph()
+    x = _leaf(eg, "x", (4, 8))
+    y = _leaf(eg, "y", None, const=True)
+    z = _leaf(eg, "z", (16, 32), const=True)
+    inner = eg.add(ENode("matmul", (x, y)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+    eg.add(ENode("matmul", (inner, z)), ClassMeta(shape=(4, 32), dtype=torch.float32))
+    assert _apply(eg, "matmul_assoc_right") == []
+
+    eg2 = EGraph()
+    x2 = _leaf(eg2, "x", (4, 8))
+    y2 = _leaf(eg2, "y", (8, 16), const=True)
+    z2 = _leaf(eg2, "z", (18, 32), const=True)
+    inner2 = eg2.add(ENode("matmul", (x2, y2)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+    eg2.add(ENode("matmul", (inner2, z2)), ClassMeta(shape=(4, 32), dtype=torch.float32))
+    assert _apply(eg2, "matmul_assoc_right") == []
+
+    eg3 = EGraph()
+    x3 = _leaf(eg3, "x", None)
+    y3 = _leaf(eg3, "y", (8, 16), const=True)
+    z3 = _leaf(eg3, "z", (16, 32), const=True)
+    inner3 = eg3.add(ENode("matmul", (y3, z3)), ClassMeta(shape=(8, 32), dtype=torch.float32))
+    eg3.add(ENode("matmul", (x3, inner3)), ClassMeta(shape=(4, 32), dtype=torch.float32))
+    assert _apply(eg3, "matmul_assoc_left") == []
+
+
+def test_affine_collapse_rejects_missing_or_mismatched_bias() -> None:
+    eg = EGraph()
+    x = _leaf(eg, "x", (4, 8))
+    a = _leaf(eg, "a", (8, 16), const=True)
+    bias = _leaf(eg, "bias", None, const=True)
+    b = _leaf(eg, "b", (16, 32), const=True)
+    inner = eg.add(ENode("matmul", (x, a)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+    affine = eg.add(ENode("add", (inner, bias)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+    eg.add(ENode("matmul", (affine, b)), ClassMeta(shape=(4, 32), dtype=torch.float32))
+    assert _apply(eg, "affine_matmul_collapse") == []
+
+    eg2 = EGraph()
+    x2 = _leaf(eg2, "x", (4, 8))
+    a2 = _leaf(eg2, "a", (8, 16), const=True)
+    bad_bias = _leaf(eg2, "bias", (5,), const=True)
+    b2 = _leaf(eg2, "b", (16, 32), const=True)
+    inner2 = eg2.add(ENode("matmul", (x2, a2)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+    aff2 = eg2.add(ENode("add", (inner2, bad_bias)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+    eg2.add(ENode("matmul", (aff2, b2)), ClassMeta(shape=(4, 32), dtype=torch.float32))
+    assert _apply(eg2, "affine_matmul_collapse") == []
+
+
+def test_branch_merge_rules_reject_shape_mismatch() -> None:
+    def _branches(a_shape: tuple[int, ...], b_shape: tuple[int, ...]) -> EGraph:
+        eg = EGraph()
+        x = _leaf(eg, "x", (4, 8))
+        a = _leaf(eg, "a", a_shape, const=True)
+        b = _leaf(eg, "b", b_shape, const=True)
+        bias = _leaf(eg, "bias", (16,), const=True)
+        m1 = eg.add(ENode("matmul", (x, a)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+        m2 = eg.add(ENode("matmul", (x, b)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+        aff = eg.add(ENode("add", (m1, bias)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+        eg.add(ENode("add", (aff, m2)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+        return eg
+
+    assert _apply(_branches((8, 16), (8, 17)), "affine_branch_lora_merge") == []
+
+    eg = EGraph()
+    x = _leaf(eg, "x", (4, 8))
+    a = _leaf(eg, "a", (8, 16), const=True)
+    b = _leaf(eg, "b", (8, 17), const=True)
+    m1 = eg.add(ENode("matmul", (x, a)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+    m2 = eg.add(ENode("matmul", (x, b)), ClassMeta(shape=(4, 17), dtype=torch.float32))
+    eg.add(ENode("add", (m1, m2)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+    assert _apply(eg, "matmul_branch_merge") == []
+
+    eg2 = EGraph()
+    x2 = _leaf(eg2, "x", (4, 8))
+    a2 = _leaf(eg2, "a", (8, 16), const=True)
+    b2 = _leaf(eg2, "b", (8, 17), const=True)
+    bias1 = _leaf(eg2, "bias1", (16,), const=True)
+    bias2 = _leaf(eg2, "bias2", (17,), const=True)
+    m1 = eg2.add(ENode("matmul", (x2, a2)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+    m2 = eg2.add(ENode("matmul", (x2, b2)), ClassMeta(shape=(4, 17), dtype=torch.float32))
+    br1 = eg2.add(ENode("add", (m1, bias1)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+    br2 = eg2.add(ENode("add", (m2, bias2)), ClassMeta(shape=(4, 17), dtype=torch.float32))
+    eg2.add(ENode("add", (br1, br2)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+    assert _apply(eg2, "double_affine_branch_merge") == []
+
+
+def test_transpose_involution_handles_unknown_base_shape_and_non_transpose_inner() -> None:
+    eg = EGraph()
+    base = _leaf(eg, "base", None)
+    t1 = eg.add(ENode("transpose", (base,), (0, 1)), ClassMeta(shape=None))
+    t2 = eg.add(ENode("transpose", (t1,), (0, 1)), ClassMeta(shape=None))
+    assert _apply(eg, "transpose_involution") == ["transpose_involution"]
+    assert eg.find(t2) == eg.find(base)
+
+    eg2 = EGraph()
+    x = _leaf(eg2, "x", (2, 3))
+    add = eg2.add(ENode("add", (x, x)), ClassMeta(shape=(2, 3), dtype=torch.float32))
+    outer = eg2.add(ENode("transpose", (add,), (0, 1)), ClassMeta(shape=(3, 2), dtype=torch.float32))
+    assert _apply(eg2, "transpose_involution") == []
+    assert eg2.find(outer) != eg2.find(add)
+
+
+def test_permute_composition_rejects_length_mismatch_and_non_permute_inner() -> None:
+    eg = EGraph()
+    base = _leaf(eg, "base", (2, 3, 4))
+    inner = eg.add(ENode("permute", (base,), ((1, 0),)), ClassMeta(shape=(3, 2, 4)))
+    eg.add(ENode("permute", (inner,), ((2, 1, 0),)), ClassMeta(shape=(4, 2, 3)))
+    assert _apply(eg, "permute_composition") == []
+
+    eg2 = EGraph()
+    x = _leaf(eg2, "x", (2, 3))
+    add = eg2.add(ENode("add", (x, x)), ClassMeta(shape=(2, 3), dtype=torch.float32))
+    eg2.add(ENode("permute", (add,), ((1, 0),)), ClassMeta(shape=(3, 2), dtype=torch.float32))
+    assert _apply(eg2, "permute_composition") == []
+
+
+def test_reshape_rules_reject_non_reshape_inner_and_unknown_identity() -> None:
+    eg = EGraph()
+    x = _leaf(eg, "x", (4, 8))
+    add = eg.add(ENode("add", (x, x)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+    eg.add(ENode("reshape", (add,), ((2, 16),)), ClassMeta(shape=(2, 16), dtype=torch.float32))
+    assert _apply(eg, "reshape_collapse") == []
+
+    eg2 = EGraph()
+    y = _leaf(eg2, "y", None)
+    eg2.add(ENode("reshape", (y,), ((4, 8),)), ClassMeta(shape=None))
+    assert _apply(eg2, "reshape_identity") == []
+
+
+def test_transpose_matmul_duality_rejects_non_matrix_shapes() -> None:
+    eg = EGraph()
+    x = _leaf(eg, "x", (2, 4, 8))
+    y = _leaf(eg, "y", (2, 8, 16))
+    mm = eg.add(ENode("matmul", (x, y)), ClassMeta(shape=(2, 4, 16), dtype=torch.float32))
+    eg.add(ENode("transpose", (mm,), (0, 1)), ClassMeta(shape=(4, 2, 16), dtype=torch.float32))
+    assert _apply(eg, "transpose_matmul_duality") == []
+
+    eg2 = EGraph()
+    x2 = _leaf(eg2, "x", (4, 8))
+    add = eg2.add(ENode("add", (x2, x2)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+    eg2.add(ENode("transpose", (add,), (0, 1)), ClassMeta(shape=(8, 4), dtype=torch.float32))
+    assert _apply(eg2, "transpose_matmul_duality") == []
+
+
+def test_mul_const_assoc_requires_broadcastable_constants() -> None:
+    eg = EGraph()
+    x = _leaf(eg, "x", (4, 8))
+    c1 = _leaf(eg, "c1", (4, 1), const=True)
+    c2 = _leaf(eg, "c2", (3, 1), const=True)
+    inner = eg.add(ENode("mul", (x, c1)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+    eg.add(ENode("mul", (inner, c2)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+    assert _apply(eg, "mul_const_assoc") == []

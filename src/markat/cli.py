@@ -21,16 +21,12 @@ from markat.simplifier import simplify
 
 def _build_demo_block_sparse_mask(seq_len: int, block_size: int = 32) -> torch.Tensor:
     """Create a local sliding-block + global-first-block attention mask (bool True = masked out for MHA)."""
-    n_blocks = seq_len // block_size
-    mask = torch.ones((seq_len, seq_len), dtype=torch.bool)
-    for bi in range(n_blocks):
-        for bj in range(n_blocks):
-            if bj == 0 or abs(bi - bj) <= 1:
-                mask[
-                    bi * block_size : (bi + 1) * block_size,
-                    bj * block_size : (bj + 1) * block_size,
-                ] = False
-    return mask
+    block_ids = torch.arange(seq_len) // block_size
+    row_block = block_ids.unsqueeze(1)
+    col_block = block_ids.unsqueeze(0)
+    # Global + adjacent-block window; handles a final partial block without all-masked rows.
+    attend = (col_block == 0) | ((row_block - col_block).abs() <= 1)
+    return ~attend
 
 
 class _DemoUnoptimizedBlock(nn.Module):
