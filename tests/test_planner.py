@@ -1,0 +1,140 @@
+"""Tests for candidate evaluation, the precision knapsack, and end-to-end guardrails."""
+
+from __future__ import annotations
+
+import torch
+import torch.fx as fx
+import torch.nn as nn
+
+from markat.calibration.profiler import CalibrationProfile, LayerActivationStats
+from markat.config import QuantizationConfig, QuantScheme
+from markat.quantization.planner import (
+    _CandidateEval,
+    _evaluate_layer_candidates,
+    _measure_end_to_end_fidelity,
+    _solve_multiple_choice_knapsack,
+    run_mixed_precision_quantization,
+)
+
+
+def _stats(sample: torch.Tensor) -> LayerActivationStats:
+    return LayerActivationStats(
+        sample_inputs=sample,
+        output_energy=1.0,
+        amplification_factor=1.0,
+        max_abs_activation=float(sample.abs().max()),
+        percentile_999_abs=float(sample.abs().flatten()[:65536].quantile(0.999)),
+        min_activation=float(sample.min()),
+        max_activation=float(sample.max()),
+        outlier_ratio=1.0,
+    )
+
+
+def test_evaluate_conv2d_candidates_without_stats() -> None:
+    conv = nn.Conv2d(4, 8, 3, padding=1)
+    config = QuantizationConfig(
+        candidate_schemes=[QuantScheme.FP32, QuantScheme.INT8_STATIC_QDQ, QuantScheme.FP8_E4M3_QDQ],
+        min_weight_elements=0,
+        protected_module_patterns=[],
+    )
+    orig, candidates = _evaluate_layer_candidates("conv", conv, config, profile=None)
+    assert orig == conv.weight.numel() * 4 + conv.bias.numel() * 4
+    # INT8 static QDQ is skipped without calibration stats; FP8 is unsupported on Conv2d.
+    assert [c.scheme for c in candidates] == [QuantScheme.FP32]
+
+
+def test_evaluate_linear_candidates_zero_error_and_protected() -> None:
+    lin = nn.Linear(16, 8, bias=False)
+    with torch.no_grad():
+        lin.weight.zero_()
+    config = QuantizationConfig(
+        candidate_schemes=[QuantScheme.FP32, QuantScheme.INT8_WEIGHT_ONLY],
+        protected_module_patterns=["action_head"],
+        protected_allowed_schemes=[QuantScheme.FP32],
+    )
+    orig, candidates = _evaluate_layer_candidates(
+        "policy.action_head.proj", lin, config, profile=None
+    )
+    assert len(candidates) == 1 and candidates[0].scheme == QuantScheme.FP32
+    assert candidates[0].quantized_bytes == orig
+
+    _, unprotected = _evaluate_layer_candidates("trunk.proj", lin, config, profile=None)
+    quantized = next(c for c in unprotected if c.scheme == QuantScheme.INT8_WEIGHT_ONLY)
+    assert quantized.sqnr_db == 120.0  # zero error path
+
+
+def test_knapsack_zero_budget_and_infeasible() -> None:
+    cheap = _CandidateEval(QuantScheme.FP32, 100, 0.0, 0.0, 120.0)
+    expensive = _CandidateEval(QuantScheme.INT8_DYNAMIC, 50, 50.0, 100.0, 10.0)
+    candidates = {"a": [cheap, expensive]}
+
+    assert _solve_multiple_choice_knapsack(["a"], candidates, 0.0) == {"a": cheap}
+    assert _solve_multiple_choice_knapsack([], candidates, 1.0) == {}
+
+    # A single tiny bucket cannot fit the candidate's distortion -> infeasible fallback.
+    chosen = _solve_multiple_choice_knapsack(["a"], candidates, 1e-6, num_buckets=1)
+    assert chosen["a"] is cheap
+
+
+def test_knapsack_selects_best_feasible_candidate() -> None:
+    fp32 = _CandidateEval(QuantScheme.FP32, 100, 0.0, 0.0, 120.0)
+    small = _CandidateEval(QuantScheme.INT8_WEIGHT_ONLY, 40, 60.0, 0.1, 30.0)
+    large = _CandidateEval(QuantScheme.INT8_DYNAMIC, 20, 80.0, 5.0, 20.0)
+    chosen = _solve_multiple_choice_knapsack(
+        ["a"], {"a": [fp32, small, large]}, distortion_budget=1.0
+    )
+    assert chosen["a"] is small
+
+
+def test_measure_end_to_end_fidelity_returns_none() -> None:
+    gm = fx.symbolic_trace(nn.Linear(4, 2))
+    x = torch.randn(2, 4)
+    with torch.no_grad():
+        ref = gm(x)
+    assert _measure_end_to_end_fidelity(gm, [], [ref]) is None
+    assert _measure_end_to_end_fidelity(gm, [(x,)], []) is None
+
+    # Non-tensor output yields no comparable tensors.
+    root = nn.Module()
+    graph = fx.Graph()
+    graph.placeholder("x")
+    graph.output(42)
+    scalar_gm = fx.GraphModule(root, graph)
+    assert _measure_end_to_end_fidelity(scalar_gm, [(x,)], [ref]) is None
+
+
+def test_quantization_guardrail_upgrades_until_fp32() -> None:
+    torch.manual_seed(140)
+    gm = fx.symbolic_trace(nn.Sequential(nn.Linear(16, 8)))
+    x = torch.randn(8, 16)
+    with torch.no_grad():
+        ref = gm(x)
+
+    profile = CalibrationProfile(
+        layer_stats={"0": _stats(x)},
+        reference_outputs=[ref],
+    )
+    config = QuantizationConfig(
+        candidate_schemes=[QuantScheme.FP32, QuantScheme.INT8_DYNAMIC],
+        min_sqnr_db=0.0,
+        max_relative_l2_error=10.0,
+        verify_end_to_end=True,
+        enable_smoothquant=False,
+        protected_module_patterns=[],
+        min_weight_elements=0,
+    )
+    events = run_mixed_precision_quantization(
+        gm,
+        config,
+        profile=profile,
+        # Mismatched verification input keeps failing until the guardrail reaches FP32.
+        verification_batches=[(x * 100.0,)],
+    )
+    assert isinstance(events, list)
+    # The guardrail must have walked back to full precision for the only layer.
+    assert type(gm.get_submodule("0")) is nn.Linear
+
+
+def test_quantization_disabled_is_a_noop() -> None:
+    gm = fx.symbolic_trace(nn.Linear(4, 4))
+    assert run_mixed_precision_quantization(gm, QuantizationConfig(enabled=False)) == []

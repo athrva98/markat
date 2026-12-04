@@ -1,64 +1,218 @@
-# Markat (`v0.2`)
+# Markat
 
-**Markat** is a target-aware algebraic, symbolic, structural, and mixed-precision PyTorch-to-ONNX/QDQ model simplifier designed for latency-critical **Robotics (VLAs, Diffusion/Flow-Matching Policies)** and **Autonomous Vehicles (Multi-Camera ViTs, BEV, DiT Planners)**.
+Markat is a target-aware PyTorch-to-ONNX compiler for latency-critical robotics and automotive inference. It rewrites a model at three levels — algebraic, structural, and numeric — then exports ONNX with calibrated QDQ and, for diffusion/flow-matching policies, a multi-rate scene/step bundle.
 
-## Core Capabilities
+The library is Python, runs on CPU for development, and treats hardware targets as explicit compiler inputs rather than deployment-time surprises.
 
-1. **Robotics, Multi-Camera & Diffusion/Flow-Matching Graph Passes (`v0.2`)**
-   - **Denoising Loop-Invariant Hoisting (`hoist_loop_invariant_conditioning`)**: Automatically decomposes cross-attention (`MultiheadAttention(q_action, k_scene, v_scene)`) and slices a $K$-step Flow-Matching / Diffusion Policy into a $1\times$/tick `scene_encoder` and a $K\times$/tick `denoise_step`—cutting redundant multi-camera/BEV & cross-attention $K, V$ compute by up to $K\times$.
-   - **Isomorphic Multi-Camera Stream Vectorization (`vectorize_isomorphic_streams`)**: Zippers $N$ parallel camera/sensor invocations (`[stem(cam_0), ..., stem(cam_{N-1})]`) into a single `[N*B, ...]` batched execution across `Conv2d`/`BatchNorm`/`ReLU`/`Linear` stages, enabling downstream `Conv+BN` fusion and single-kernel execution.
-   - **Global AdaLN Conditioning Fusion**: Merges sibling `AdaLN-Zero` / `FiLM` projections across DiT blocks into a single batched GEMM per denoising step.
+## What it does
 
-2. **Local Equality Saturation (E-Graph) & Target-Guarded Structure Exploitation**
-   - Roofline cost-guided e-graph exploring `matmul` associativity, multi-branch / LoRA compile-time merging, scale absorption, and `transpose`/`permute`/`reshape` cancellations.
-   - Specializes `nn.MultiheadAttention` and decomposed ATen attention into `BlockSparseAttention` or fast-path `DecomposedFastAttention`—guarded by `TargetBackendProfile` FlashAttention (`FMHA`) break-even thresholds (e.g., $\ge 65\%$ sparsity on Orin/Thor) and TensorCore tile-aligned SVD ranks (`32`/`64`).
+- **Ingests every common PyTorch representation**: `nn.Module`, `torch.fx.GraphModule`, TorchScript `ScriptModule`, and `torch.export.ExportedProgram`. TorchScript control flow falls back to `make_fx` when example inputs are available.
+- **Rewrites algebraically**: constant folding, Conv/Linear + BatchNorm fusion, LayerNorm affine absorption, horizontal Linear fusion, CSE, identity and layout elision, and local e-graph saturation over matmul/add/layout expressions. Extraction is guarded by a roofline cost model, so a rewrite is kept only when it strictly reduces estimated cost.
+- **Exploits attention structure**: `nn.MultiheadAttention`, functional SDPA, and decomposed ATen `baddbmm → softmax → bmm` patterns are recognized and lowered to block-sparse gather kernels, `is_causal=True` SDPA, or an unmasked fast path. Masks are resolved statically or from calibration observations; non-invariant masks are rejected.
+- **Specializes weights**: exact block-diagonal Linears become batched block GEMMs, and low-rank Linears are factorized with SVD when the tail Frobenius energy and FLOP saving both clear configured thresholds.
+- **Selects precision per layer**: FP32, BF16, FP16, FP8 E4M3, static INT8 QDQ, dynamic INT8, weight-only INT8, and group-wise INT4. A multiple-choice knapsack maximizes byte savings while staying inside an SQNR / relative-L2 distortion budget. An end-to-end guardrail upgrades layers until the full model meets the target.
+- **Protects safety-critical heads**: module-name patterns such as `action_head`, `pose_head`, `steer`, `bbox_head`, and `depth_head` are restricted to FP32/FP16/BF16 by default.
+- **Handles multi-sensor and diffusion graphs**: `vectorize_isomorphic_streams` zips N identical camera/sensor stems into one batched execution, and `hoist_loop_invariant_conditioning` splits a K-step denoising loop into a 1× scene encoder plus a K× step graph.
+- **Exports and validates**: ONNX QDQ dialects for TensorRT and QNN, optional `markat::BlockSparseAttention` custom nodes, an EP-partition audit, ONNX Runtime numerical parity, and a C++20 static-arena runner header for the multi-rate bundle.
 
-3. **Outlier Algebra (`SmoothQuant` + `Walsh-Hadamard`) & Kinematic-Safe QDQ**
-   - Zero-overhead per-channel **SmoothQuant** migration across `LayerNorm`/`ReLU` $\to$ `Linear` and orthonormal **Walsh-Hadamard** bottleneck rotations.
-   - Calibrated `StaticINT8QDQLinear`, `StaticINT8QDQConv2d`, and `FP8E4M3QDQLinear` alongside `BF16`/`FP16`/`INT8_DYNAMIC`/`INT4_GROUPWISE`, with safety-critical head protection (`action_head`, `steer`, `pose_head`, `depth_head` locked to `FP16`/`FP32`).
+## Installation
 
-4. **Target-Aware ONNX + QDQ Export, Surgical Plugins & EP Validator (`v0.2`)**
-   - Exports standard ONNX + target-specific QDQ (`tensorrt_orin`, `tensorrt_thor`, `qnn_htp`, `openvino_cpu`), optional `markat::BlockSparseAttention` custom plugin nodes, zero-fallback single-EP partition verification, ONNX Runtime numerical parity checks, and multi-rate C++20 static-arena runner headers (`markat_runner.hpp`).
+Python 3.10+ and a PyTorch 2.2+ installation are required. ONNX Runtime is used for export parity checks.
 
-## Quick Start
+```shell
+git clone https://github.com/athrva98/markat.git
+cd markat
+python -m venv .venv
+
+# Windows
+.\.venv\Scripts\activate
+# Linux / macOS
+source .venv/bin/activate
+
+pip install -e ".[dev]"
+```
+
+## Quick start
+
+Simplification is driven by `SimplificationConfig`. Every phase can be enabled or disabled independently.
+
+```python
+import torch
+import torch.nn as nn
+
+import markat
+
+torch.manual_seed(0)
+
+model = nn.Sequential(
+    nn.Linear(256, 256),
+    nn.ReLU(),
+    nn.Linear(256, 256),
+).eval()
+calibration = [torch.randn(8, 256) for _ in range(4)]
+
+config = markat.SimplificationConfig(
+    quantization=markat.QuantizationConfig(min_sqnr_db=30.0),
+)
+graph, report = markat.simplify(
+    model,
+    example_inputs=calibration[0],
+    calibration_data=calibration,
+    config=config,
+)
+print(report.summary())
+
+proto, export_report = markat.export_onnx(graph, calibration[0])
+print(export_report.summary())
+```
+
+`report` contains before/after graph statistics, the chosen scheme for every quantized layer, structural discoveries, rewrite events, and fidelity measured against the original model. `export_report` contains the ONNX node histogram, QDQ counts, custom-plugin nodes, unsupported-EP ops, partition count, and ONNX Runtime parity.
+
+To inspect the batch statistics for a single layer:
+
+```python
+decision = report.quantization_map["0"]
+print(decision.scheme, decision.original_bytes, decision.quantized_bytes, decision.estimated_sqnr_db)
+```
+
+## Multi-rate diffusion and flow policies
+
+For a policy whose denoising step is `v_theta(noisy_action, t, *scene)`, pass the step model and mark which inputs vary across ODE steps. Cross-attention is decomposed so the scene K/V projections move into the once-per-tick encoder.
 
 ```python
 import markat
 
-cfg = markat.SimplificationConfig(
+config = markat.SimplificationConfig(
     target_backend=markat.TargetBackendProfile.tensorrt_orin(),
 )
-rollout, hoist_rep = markat.hoist_loop_invariant_conditioning(
+
+rollout, hoist_report = markat.hoist_loop_invariant_conditioning(
     policy,
     example_step_inputs=(noisy_action, t, cam0, cam1, cam2, cam3),
-    varying_inputs=(0, 1),
+    varying_inputs=(0, 1),          # noisy_action and t
     num_steps=10,
-    config=cfg,
+    config=config,
 )
+print(hoist_report.summary())
+
 bundle = markat.export_hoisted_bundle(
-    rollout, act0, [cam0, cam1, cam2, cam3], output_dir="./orin_bundle", target_backend=cfg.target_backend
+    rollout,
+    init_action=noisy_action,
+    invariant_scene_inputs=[cam0, cam1, cam2, cam3],
+    output_dir="orin_bundle",
+    target_backend=config.target_backend,
 )
 ```
 
-## CLI Benchmarks
+The bundle contains `scene_encoder.onnx`, `denoise_step.onnx`, `markat_schedule.json`, and `markat_runner.hpp`. The runner header emits a `ControlLoopSchedule` and a `MultiRateDiffusionRunner` that calls the scene engine once per tick and the step engine K times.
 
-```powershell
-.\.venv\Scripts\python.exe -m markat.cli --demo-robotics --steps 10
-.\.venv\Scripts\python.exe -m markat.cli --demo --seq-len 512
+## Pipeline
+
+```mermaid
+flowchart LR
+    A[Ingest] --> B[Metadata]
+    B --> C[Stream batching]
+    C --> D[Attention specialization]
+    D --> E[Algebraic e-graph]
+    E --> F[Structured weights]
+    F --> G[Mixed precision]
+    G --> H[ONNX / QDQ export]
 ```
 
-## Testing & Coverage
+| Stage | Entry point | What changes |
+|---|---|---|
+| Ingest | `ingest_model` | Normalizes FX, TorchScript, and `torch.export` programs into an eval-mode `GraphModule` with cloned state. |
+| Metadata | `propagate_metadata` | Concrete `ShapeProp` when inputs exist; symbolic shape and constant-provenance propagation otherwise. |
+| Stream batching | `vectorize_isomorphic_streams` | Packs independent identical sensor stems into one batched op and re-splits the result. |
+| Attention | `_try_specialize_mha`, `_try_specialize_functional_sdpa`, `_try_specialize_decomposed_baddbmm_attention` | Block-sparse, causal, or unmasked SDPA with static mask schedules. |
+| Algebra | `run_egraph_simplification` | Saturates matmul associativity, distributivity, scale absorption, and layout algebra; extracts the lowest-cost equivalent DAG. |
+| Cleanup | `fold_constants`, `fold_affine_norms`, `fuse_horizontal_linears`, `eliminate_identities_and_cse` | Compile-time constants, fused norms, sibling GEMMs, and dead/duplicate nodes. |
+| Weights | `_try_specialize_structured_weights` | `BlockDiagonalLinear` and `LowRankLinear` replacements. |
+| Precision | `run_mixed_precision_quantization` | SmoothQuant channel migration, optional Hadamard rotations, per-layer scheme selection, and an end-to-end upgrade guardrail. |
+| Export | `export_onnx`, `export_hoisted_bundle` | ONNX QDQ, custom plugin lowering, EP audit, ORT parity, schedule, and C++ header. |
 
-The suite runs on CPU-only PyTorch (no GPU required) and exercises TorchScript, `torch.fx`, and `torch.export` ingestion; E-graph rewrites; structural specialization; mixed-precision quantization; multi-camera vectorization; DiT loop hoisting; and ONNX/QDQ export with ONNX Runtime numerical parity.
+## Precision schemes
 
-```powershell
-.\.venv\Scripts\python.exe -m pytest -q --cov=markat --cov-branch --cov-report=term-missing
+| Scheme | Weights | Activations | Notes |
+|---|---|---|---|
+| `FP32` | 4 B | 4 B | Reference path. |
+| `BF16` / `FP16` | 2 B | Boundary dtype preserved | Half-precision compute modules. |
+| `FP8_E4M3_QDQ` | 1 B | 1 B | Calibrated E4M3 weights and activations. |
+| `INT8_STATIC_QDQ` | 1 B | 1 B | Per-channel weight scales, calibrated static activation scale. TensorRT symmetric or QNN asymmetric. |
+| `INT8_DYNAMIC` | 1 B | Per-token dynamic | Rejected when activation outliers crush dynamic SQNR. |
+| `INT8_WEIGHT_ONLY` | 1 B | FP | Per-channel weight-only compression. |
+| `INT4_GROUPWISE` | 0.5 B | FP | Nibble-packed weights with group-wise scales. |
+
+## Targets
+
+| Profile | Runtime | QDQ dialect | Constraints applied |
+|---|---|---|---|
+| `tensorrt_orin()` | TensorRT EP | Symmetric INT8 | 32-element tile alignment, FMHA break-even at 65% block sparsity, no dynamic quantization. |
+| `tensorrt_thor()` | TensorRT EP | INT8 + FP8 | 64-element tile alignment, FP8 E4M3 admitted, no dynamic quantization. |
+| `qnn_htp()` | QNN EP | Asymmetric UINT8 | 32-element tile alignment, static QDQ only; dynamic quantization would fall back to CPU. |
+| `openvino_cpu()` | OpenVINO / ORT CPU EP | Dynamic + static | 8-element tile alignment, dynamic INT8 admitted. |
+
+Each profile also carries roofline parameters used by the cost model and by the attention guard. Single-partition checks are an audit against the profile's operator support set; they do not execute the model on the target runtime.
+
+## Command line
+
+```shell
+python -m markat.cli --demo --seq-len 512
+python -m markat.cli --demo-robotics --steps 10
+python -m markat.cli --demo --seq-len 256 --min-sqnr 30
 ```
 
-Coverage is branch coverage, configured in `pyproject.toml`:
+The demos build representative Transformer and four-camera DiT policies, run the full pipeline, and print graph statistics, quantization decisions, parity, and per-tick timings. Timings are single-machine measurements, not hardware benchmarks.
 
-- `[tool.coverage.report] fail_under` is the ratchet floor. Raise it as tests are added; CI fails below it.
-- CI (`.github/workflows/ci.yml`) runs the suite on Linux (Python 3.10 and 3.12) and Windows (Python 3.12), writes the per-module table to the job summary, and uploads `coverage.xml` as a build artifact.
-- `markat.cli` is excluded from measurement because it is the interactive demo shell; its demo models are imported by the tests.
+## Testing
 
-Test scope note: the suite uses small synthetically constructed modules that reproduce the relevant graph patterns (Transformer/LoRA/FFN, 4-camera conv stems, DiT cross-attention, ViT outlier channels, block-sparse and causal attention). It does not yet run full pretrained VLA/DiT/BEV checkpoints, and it runs on CPU only.
+```shell
+python -m pytest -q --cov=markat --cov-branch --cov-report=term-missing
+```
+
+The suite contains **176 tests** and reports **95.7% branch coverage** locally. CI runs it on Linux with Python 3.10 and 3.12 and on Windows with Python 3.12, publishes the per-module table to the job summary, and uploads `coverage.xml`. `[tool.coverage.report] fail_under` is the ratchet floor; raise it as the suite grows.
+
+What the tests cover:
+
+- all four frontends, including static TorchScript translation and `torch.export` unwrapping;
+- every rewrite rule, including negative cases and cost-model rejection;
+- mask analysis, all attention specializations, and dynamic-sequence fallbacks;
+- every quantization module, packing format, planner path, and guardrail upgrade;
+- multi-stream vectorization, loop hoisting, and the dual-rate runner;
+- ONNX export, QDQ lowering, custom-plugin export, EP audits, and ONNX Runtime parity;
+- the CLI entry points.
+
+## Limitations
+
+- The test suite uses synthetic modules that reproduce the relevant graph patterns; it does not run pretrained VLA, DiT, or BEV checkpoints.
+- CI is CPU-only. TensorRT, QNN, and OpenVINO support is validated by operator audits and ONNX structure, not by executing on those devices.
+- Equivalence is checked by SQNR and relative L2 on sampled inputs, not by formal verification.
+- The e-graph is local to each algebraic island; it is not a whole-program superoptimizer.
+- Static TorchScript translation handles a fixed ATen op set. Unsupported control flow requires `example_inputs` so the exporter can trace the model.
+
+## Repository layout
+
+```text
+src/markat/
+  backends/       target profiles and QDQ dialects
+  calibration/    activation, mask, and sensitivity profiling
+  egraph/         e-graph core, rewrite rules, lifting/extraction
+  exporter/       ONNX/QDQ export, EP audit, bundle and C++ header
+  frontend/       FX, TorchScript, torch.export ingestion and metadata
+  passes/         constant folding, affine folding, fusion, CSE
+  quantization/   quantized ops, planner, SmoothQuant/Hadamard
+  robotics/       multi-stream vectorization and loop hoisting
+  structure/      attention and weight specialization
+  cli.py          demos
+tests/            unit, integration, numerical parity, and CLI tests
+```
+
+## Contributing
+
+Create a branch, keep the change focused, and add tests for both the successful path and the fallback/error path. Before opening a pull request:
+
+```shell
+python -m pytest -q --cov=markat --cov-branch --cov-report=term-missing
+```
+
+The change should keep branch coverage above the configured floor and should not lower it. Include the before/after coverage totals in the pull request description.

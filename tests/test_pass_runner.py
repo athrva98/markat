@@ -1,0 +1,223 @@
+"""Tests for E-graph lifting, cost estimation, extraction, and Linear resynthesis."""
+
+from __future__ import annotations
+
+import operator
+
+import torch
+import torch.fx as fx
+import torch.nn as nn
+import torch.nn.functional as F
+
+from markat.config import AlgebraicConfig, HardwareProfile
+from markat.cost_model import RooflineCostModel
+from markat.egraph.core import ClassMeta, EGraph, ENode
+from markat.egraph.pass_runner import (
+    _make_enode_cost_fn,
+    resynthesize_linear_modules,
+    run_egraph_simplification,
+)
+from markat.frontend.metadata import propagate_metadata
+
+
+class _AlgebraicOps(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.w = nn.Parameter(torch.randn(8, 16))
+        self.register_buffer("wt", torch.randn(16, 8))
+        self.bias = nn.Parameter(torch.randn(16))
+
+    def forward(
+        self, x: torch.Tensor, y: torch.Tensor
+    ) -> tuple[torch.Tensor, ...]:
+        a = x + y
+        s = x - y
+        m = x * 2.0
+        d = x / 4.0
+        n = -x
+        mm = torch.matmul(x, self.w)
+        mm3 = torch.mm(x, self.w)
+        lin2 = F.linear(x, self.wt)
+        lin3 = F.linear(x, self.wt, self.bias)
+        t1 = x.t()
+        t2 = x.transpose(0, 1)
+        p = x.permute(1, 0)
+        r = x.reshape(8, 4)
+        c = x.contiguous()
+        b3 = torch.bmm(x.reshape(1, 2, 16), x.reshape(1, 2, 16).transpose(1, 2))
+        # Dynamic shape argument cannot be lifted and must become an opaque leaf.
+        v = torch.reshape(x, (x.size(0), -1))
+        return a, s, m, d, n, mm, mm3, lin2, lin3, t1, t2, p, r, c, b3, v
+
+
+def test_egraph_lifting_covers_all_algebraic_ops() -> None:
+    torch.manual_seed(90)
+    model = _AlgebraicOps().eval()
+    x = torch.randn(4, 8)
+    y = torch.randn(4, 8)
+    gm = fx.symbolic_trace(model)
+    with torch.no_grad():
+        ref = gm(x, y)
+
+    events = run_egraph_simplification(
+        gm,
+        config=AlgebraicConfig(enabled=True),
+        hardware=HardwareProfile(),
+        example_inputs=(x, y),
+    )
+    assert isinstance(events, list)
+    with torch.no_grad():
+        out = gm(x, y)
+    assert isinstance(out, tuple) and len(out) == len(ref)
+    for ref_t, out_t in zip(ref, out):
+        assert torch.allclose(ref_t, out_t, atol=1e-5)
+
+
+def test_egraph_disabled_is_a_noop() -> None:
+    model = nn.Linear(8, 8).eval()
+    gm = fx.symbolic_trace(model)
+    assert (
+        run_egraph_simplification(
+            gm,
+            config=AlgebraicConfig(enabled=False),
+            hardware=HardwareProfile(),
+        )
+        == []
+    )
+
+
+def test_enode_cost_function_branches() -> None:
+    cost_fn = _make_enode_cost_fn(RooflineCostModel())
+    eg = EGraph()
+
+    def leaf(shape: tuple[int, ...], const: bool = False) -> int:
+        return eg.add(
+            ENode("leaf", (), (f"l{len(eg.classes)}",)),
+            ClassMeta(shape=shape, dtype=torch.float32, is_const=const),
+        )
+
+    x = leaf((4, 8))
+    w = leaf((8, 16), const=True)
+    bias = leaf((16,), const=True)
+
+    assert cost_fn(ENode("leaf", (), ("x",)), eg) == 0.0
+    assert cost_fn(ENode("scalar", (), (1.0,)), eg) == 0.0
+    # Constant-only ops are folded at compile time.
+    const_mm = ENode("matmul", (w, w))
+    assert cost_fn(const_mm, eg) == 1e-7
+
+    assert cost_fn(ENode("matmul", (x, w)), eg) > 0.0
+    assert cost_fn(ENode("add", (x, bias)), eg) > 0.0  # bias-add gets a launch discount
+    assert cost_fn(ENode("add", (x, x)), eg) > 0.0
+    assert cost_fn(ENode("sub", (x, x)), eg) > 0.0
+    assert cost_fn(ENode("neg", (x,)), eg) > 0.0
+    assert cost_fn(ENode("transpose", (x,), (0, 1)), eg) > 0.0
+    assert cost_fn(ENode("contiguous", (x,)), eg) > 0.0
+    assert cost_fn(ENode("unknown", (x,)), eg) > 0.0
+
+
+class _Root(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.register_buffer("w", torch.randn(8, 16))
+        self.register_buffer("w2", torch.randn(8, 16))
+        self.register_buffer("b", torch.randn(16))
+        self.register_buffer("bad_b", torch.randn(3))
+        self.register_buffer("w3d", torch.randn(2, 8, 16))
+
+
+def _matmul_graph(
+    bias: bool = True,
+    user: str = "add",
+    w_key: str = "w",
+    const_x: bool = False,
+    extra_arg: bool = False,
+    orig_name: str | None = None,
+) -> fx.GraphModule:
+    root = _Root()
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    x.meta["is_static_const"] = const_x
+    w = graph.get_attr(w_key)
+    args = (x, w, 1) if extra_arg else (x, w)
+    mm = graph.call_function(torch.matmul, args)
+    if orig_name is not None:
+        mm.meta["orig_module_name"] = orig_name
+    if user == "add":
+        b = graph.get_attr("b" if bias else "bad_b")
+        out = graph.call_function(operator.add, (mm, b))
+    elif user == "relu":
+        out = graph.call_function(torch.relu, (mm,))
+    else:
+        out = mm
+    graph.output(out)
+    return fx.GraphModule(root, graph)
+
+
+def test_resynthesize_linear_with_bias() -> None:
+    torch.manual_seed(91)
+    gm = _matmul_graph(bias=True)
+    propagate_metadata(gm, (torch.randn(4, 8),))
+    x = torch.randn(4, 8)
+    with torch.no_grad():
+        ref = gm(x)
+    assert resynthesize_linear_modules(gm) == 1
+    linears = [mod for mod in gm.modules() if type(mod) is nn.Linear]
+    assert len(linears) == 1 and linears[0].bias is not None
+    with torch.no_grad():
+        assert torch.allclose(ref, gm(x), atol=1e-6)
+    # Calling again is a no-op because the pattern is now a call_module.
+    assert resynthesize_linear_modules(gm) == 0
+
+
+def test_resynthesize_linear_rejects_non_bias_adds_and_shapes() -> None:
+    torch.manual_seed(92)
+    x = torch.randn(4, 8)
+
+    # Add whose other operand is not a matching 1-D bias.
+    gm = _matmul_graph(bias=False)
+    propagate_metadata(gm, (x,))
+    assert resynthesize_linear_modules(gm) == 1
+    linear = next(mod for mod in gm.modules() if type(mod) is nn.Linear)
+    assert linear.bias is None
+
+    # Non-add consumer.
+    gm = _matmul_graph(user="relu")
+    propagate_metadata(gm, (x,))
+    assert resynthesize_linear_modules(gm) == 1
+
+    # Non-2D weight.
+    gm = _matmul_graph(w_key="w3d")
+    propagate_metadata(gm, (x,))
+    assert resynthesize_linear_modules(gm) == 0
+
+    # Extra matmul argument.
+    gm = _matmul_graph(extra_arg=True)
+    propagate_metadata(gm, (x,))
+    assert resynthesize_linear_modules(gm) == 0
+
+    # Constant left operand is not a data-dependent matmul.
+    gm = _matmul_graph(const_x=True)
+    propagate_metadata(gm, (x,))
+    for node in gm.graph.nodes:
+        if node.op == "placeholder":
+            node.meta["is_static_const"] = True
+    assert resynthesize_linear_modules(gm) == 0
+
+
+def test_resynthesize_linear_uses_fresh_name_on_collision() -> None:
+    torch.manual_seed(93)
+    root = _Root()
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    mm1 = graph.call_function(torch.matmul, (x, graph.get_attr("w")))
+    mm1.meta["orig_module_name"] = "dup"
+    mm2 = graph.call_function(torch.matmul, (x, graph.get_attr("w2")))
+    mm2.meta["orig_module_name"] = "dup"
+    graph.output((mm1, mm2))
+    gm = fx.GraphModule(root, graph)
+    propagate_metadata(gm, (torch.randn(4, 8),))
+
+    assert resynthesize_linear_modules(gm) == 2
+    assert hasattr(gm, "dup")
+    assert hasattr(gm, "dup_0")

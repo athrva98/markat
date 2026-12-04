@@ -212,6 +212,7 @@ def export_onnx(
         external_data=False,
         optimize=not use_plugin,
         custom_translation_table=custom_table,
+        verbose=False,
     )
     assert onnx_prog is not None
     proto = onnx_prog.model_proto
