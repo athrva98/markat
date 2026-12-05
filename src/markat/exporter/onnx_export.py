@@ -184,8 +184,14 @@ def export_onnx(
     sparse_attention_mode: Literal["auto", "standard_onnx", "custom_plugin"] = "auto",
     verify_ort: bool = True,
     strict_single_partition: bool = False,
+    dynamic_shapes: Any | None = None,
 ) -> tuple[onnx.ModelProto, ONNXExportReport]:
-    """Export a simplified Markat model to ONNX (+ QDQ / surgical plugin ops) and audit EP legality."""
+    """Export a simplified Markat model to ONNX (+ QDQ / surgical plugin ops) and audit EP legality.
+
+    `dynamic_shapes` (a `torch.export.Dim` specification keyed by input name)
+    is forwarded to the dynamo ONNX exporter so declared axes are serialized as
+    named symbolic dimensions instead of baked static shapes.
+    """
     ex_tuple = (example_inputs,) if isinstance(example_inputs, torch.Tensor) else tuple(example_inputs)
     export_mod = copy.deepcopy(model).eval()
 
@@ -215,6 +221,7 @@ def export_onnx(
         external_data=False,
         optimize=not use_plugin,
         custom_translation_table=custom_table,
+        dynamic_shapes=dynamic_shapes,
         verbose=False,
     )
     assert onnx_prog is not None

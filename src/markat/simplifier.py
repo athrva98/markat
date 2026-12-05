@@ -70,8 +70,14 @@ class MarkatSimplifier:
         model: nn.Module | fx.GraphModule | torch.export.ExportedProgram | torch.jit.ScriptModule,
         example_inputs: Any = None,
         calibration_data: Sequence[Any] | None = None,
+        dynamic_shapes: Any | None = None,
     ) -> tuple[fx.GraphModule, SimplificationReport]:
-        """Simplify `model` and return `(optimized_fx_module, SimplificationReport)`."""
+        """Simplify `model` and return `(optimized_fx_module, SimplificationReport)`.
+
+        `dynamic_shapes` is forwarded to `torch.export.export` when the export
+        frontend (or its trace fallback) is used. It is re-applied by
+        `export_onnx` so the serialized graph keeps named symbolic axes.
+        """
         norm_example = _normalize_input_tuple(example_inputs)
         cal_batches = _normalize_calibration_batches(calibration_data, norm_example)
         if norm_example is None and cal_batches:
@@ -80,7 +86,12 @@ class MarkatSimplifier:
         report = SimplificationReport()
 
         # 1. Frontend ingestion & baseline telemetry
-        gm = ingest_model(model, example_inputs=norm_example, frontend=self.config.frontend)
+        gm = ingest_model(
+            model,
+            example_inputs=norm_example,
+            frontend=self.config.frontend,
+            dynamic_shapes=dynamic_shapes,
+        )
         propagate_metadata(gm, norm_example)
         canonical_events = canonicalize_graph(gm)
         if canonical_events:
@@ -220,10 +231,12 @@ def simplify(
     example_inputs: Any = None,
     calibration_data: Sequence[Any] | None = None,
     config: SimplificationConfig | None = None,
+    dynamic_shapes: Any | None = None,
 ) -> tuple[fx.GraphModule, SimplificationReport]:
     """Simplify a PyTorch model algebraically, structurally, and with mixed-precision quantization."""
     return MarkatSimplifier(config=config).simplify(
         model,
         example_inputs=example_inputs,
         calibration_data=calibration_data,
+        dynamic_shapes=dynamic_shapes,
     )
