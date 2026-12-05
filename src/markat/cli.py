@@ -16,8 +16,11 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from markat.backends.profiles import TargetBackendProfile
+from markat.calibration.profiler import _extract_primary_tensor
 from markat.config import QuantizationConfig, SimplificationConfig
+from markat.diagnostics.bisect import bisect_regression
 from markat.exporter.onnx_export import export_hoisted_bundle
+from markat.report import FidelityMetrics
 from markat.robotics.loop_hoister import hoist_loop_invariant_conditioning
 from markat.simplifier import simplify
 
@@ -297,16 +300,128 @@ def run_robotics_demo(num_steps: int = 10) -> None:
     console.print(table)
 
 
+def _parse_example_inputs(specs: list[str] | None) -> tuple[torch.Tensor, ...]:
+    """Parse ``--example-inputs 2,8 4,8`` into random tensors."""
+    tensors: list[torch.Tensor] = []
+    for spec in specs or []:
+        try:
+            dims = [int(part) for part in spec.split(",") if part.strip()]
+        except ValueError as exc:
+            raise ValueError(f"Invalid example-input shape {spec!r}; use comma-separated integers") from exc
+        if not dims or any(dim <= 0 for dim in dims):
+            raise ValueError(f"Invalid example-input shape {spec!r}; dimensions must be positive")
+        tensors.append(torch.randn(*dims))
+    return tuple(tensors)
+
+
+def _load_bisect_model(path: str) -> nn.Module:
+    """Load a torch-saved full ``nn.Module`` checkpoint."""
+    try:
+        loaded = torch.load(path, map_location="cpu", weights_only=False)
+    except FileNotFoundError as exc:
+        raise ValueError(f"model checkpoint not found: {path}") from exc
+    if isinstance(loaded, nn.Module):
+        model = loaded
+    elif isinstance(loaded, dict) and isinstance(loaded.get("model"), nn.Module):
+        model = loaded["model"]
+    else:
+        raise ValueError(
+            "bisect expects a full nn.Module checkpoint (torch.save(model, path)); "
+            "a bare state_dict has no architecture to re-run"
+        )
+    model.eval()
+    return model
+
+
+def run_bisect(
+    model_path: str,
+    threshold: float,
+    example_inputs: tuple[torch.Tensor, ...],
+    max_evaluations: int | None = None,
+) -> None:
+    """Run the built-in SQNR-vs-reference fault isolator and print the culprit."""
+    console = Console()
+    model = _load_bisect_model(model_path)
+    if not example_inputs:
+        raise ValueError("bisect requires at least one --example-inputs shape")
+
+    with torch.no_grad():
+        reference_raw = model(*example_inputs)
+    reference = _extract_primary_tensor(reference_raw)
+    if reference is None:
+        raise ValueError("the reference model did not return a tensor")
+    reference = reference.detach().float().reshape(-1).cpu()
+
+    def _sqnr(gm: torch.nn.Module) -> float:
+        with torch.no_grad():
+            raw = gm(*example_inputs)
+        candidate = _extract_primary_tensor(raw)
+        if candidate is None:
+            return 0.0
+        return FidelityMetrics.compute(
+            reference, candidate.detach().float().reshape(-1).cpu()
+        ).sqnr_db
+
+    result = bisect_regression(
+        model,
+        _sqnr,
+        threshold,
+        example_inputs=example_inputs,
+        calibration_data=[example_inputs],
+        max_evaluations=max_evaluations,
+    )
+    table = Table(title="Markat Fault Bisect")
+    table.add_column("Field", style="cyan")
+    table.add_column("Value", style="green")
+    table.add_row("Items", str(result.items_total))
+    table.add_row("Evaluations", str(result.evaluations_used))
+    table.add_row("Culprit", result.culprit or "none")
+    table.add_row("Message", result.message)
+    console.print(table)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Markat v0.2: Robotics/AV PyTorch-to-ONNX/QDQ Simplifier")
+    parser.add_argument("command", nargs="?", choices=("bisect",), help="Optional subcommand")
+    parser.add_argument("model_path", nargs="?", help="Torch-saved nn.Module checkpoint for bisect")
     parser.add_argument("--demo", action="store_true", help="Run Transformer simplification benchmark")
     parser.add_argument("--demo-robotics", action="store_true", help="Run 4-camera DiT Robotics policy + ONNX bundle benchmark")
     parser.add_argument("--seq-len", type=int, default=512, help="Sequence length for Transformer benchmark")
     parser.add_argument("--steps", type=int, default=10, help="Number of denoising steps for Robotics demo")
     parser.add_argument("--min-sqnr", type=float, default=28.0, help="Minimum target SQNR in dB")
+    parser.add_argument("--threshold", type=float, default=26.0, help="Fault-bisect SQNR threshold in dB")
+    parser.add_argument(
+        "--example-inputs",
+        nargs="*",
+        metavar="SHAPE",
+        help="Bisect input shapes as comma-separated integers, e.g. 2,8",
+    )
+    parser.add_argument(
+        "--max-evaluations",
+        type=int,
+        default=None,
+        help="Optional cap on fault-bisect pipeline evaluations",
+    )
     args = parser.parse_args()
 
-    if args.demo_robotics:
+    if args.command == "bisect":
+        if not args.model_path:
+            parser.error("bisect requires a model checkpoint path")
+        torch.manual_seed(0)
+        try:
+            example_inputs = _parse_example_inputs(args.example_inputs)
+        except ValueError as exc:
+            parser.error(str(exc))
+        try:
+            run_bisect(
+                args.model_path,
+                args.threshold,
+                example_inputs,
+                max_evaluations=args.max_evaluations,
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
+    elif args.demo_robotics:
         run_robotics_demo(num_steps=args.steps)
     else:
         run_demo(seq_len=args.seq_len, min_sqnr_db=args.min_sqnr)

@@ -13,11 +13,14 @@ import torch
 import torch.fx as fx
 import torch.nn as nn
 
+from markat.diagnostics.provenance import next_rewrite_key
 from markat.egraph.pass_runner import _cleanup_unused_submodules_and_buffers
 from markat.report import RewriteEvent
 
 
-def fuse_horizontal_linears(gm: fx.GraphModule) -> list[RewriteEvent]:
+def fuse_horizontal_linears(
+    gm: fx.GraphModule, skip_rewrites: set[str] | None = None
+) -> list[RewriteEvent]:
     """Fuse 2+ sibling `nn.Linear` ops sharing the same input tensor into one GEMM + `torch.split`."""
     events: list[RewriteEvent] = []
     modules = dict(gm.named_modules())
@@ -44,6 +47,14 @@ def fuse_horizontal_linears(gm: fx.GraphModule) -> list[RewriteEvent]:
         device = lin_mods[0].weight.device
         if not all(m.in_features == in_f and m.weight.dtype == dtype and m.weight.device == device for m in lin_mods):
             continue
+        key = next_rewrite_key(gm, "horizontal_fusion", "sibling_linear_fusion")
+        if skip_rewrites and key in skip_rewrites:
+            continue
+        carried = tuple(
+            lineage
+            for lineage in (s.meta.get("markat_lineage") for s in siblings)
+            if lineage is not None
+        )
 
         split_sizes = [m.out_features for m in lin_mods]
         total_out = sum(split_sizes)
@@ -90,6 +101,9 @@ def fuse_horizontal_linears(gm: fx.GraphModule) -> list[RewriteEvent]:
                     f"Fused {len(siblings)} parallel Linear projections "
                     f"({[str(s.target) for s in siblings]}) -> {fused_name} ({in_f} -> {total_out})"
                 ),
+                rewrite_id=key,
+                target_nodes=(fused_call.name,),
+                carried_lineage=carried,
             )
         )
 
@@ -100,34 +114,58 @@ def fuse_horizontal_linears(gm: fx.GraphModule) -> list[RewriteEvent]:
     return events
 
 
-def eliminate_identities_and_cse(gm: fx.GraphModule, enable_cse: bool = True) -> list[RewriteEvent]:
+def eliminate_identities_and_cse(
+    gm: fx.GraphModule,
+    enable_cse: bool = True,
+    skip_rewrites: set[str] | None = None,
+) -> list[RewriteEvent]:
     """Remove identity slices/casts/dropouts and deduplicate common pure subexpressions."""
     events: list[RewriteEvent] = []
     modules = dict(gm.named_modules())
     removed_identities = 0
+    key = next_rewrite_key(gm, "cleanup", "identity_and_cse")
+    # A bisect selection disables only the identity-elision half of this pass;
+    # common-subexpression elimination is always kept because it is required by
+    # later phases and is not a separately addressable transformation.
+    skip_identities = bool(skip_rewrites and key in skip_rewrites)
+    target_names: list[str] = []
+    carried: list[Any] = []
+
+    def _replaced(node: fx.Node, survivor: Any) -> None:
+        if not isinstance(survivor, fx.Node):
+            return
+        lineage_raw = node.meta.get("markat_lineage")
+        if lineage_raw is not None:
+            carried.append(lineage_raw)
+        target_names.append(survivor.name)
 
     # 1. Remove eval-time no-op modules (nn.Identity, nn.Dropout) and full-range slices
-    for node in list(gm.graph.nodes):
+    identity_nodes = [] if skip_identities else list(gm.graph.nodes)
+    for node in identity_nodes:
         if node.op == "call_module":
             mod = modules.get(str(node.target))
             if isinstance(mod, (nn.Identity, nn.Dropout, nn.Dropout1d, nn.Dropout2d, nn.Dropout3d)):
                 if node.args:
+                    _replaced(node, node.args[0])
                     node.replace_all_uses_with(node.args[0])
                     removed_identities += 1
         elif node.op == "call_function" and node.target is operator.getitem and len(node.args) == 2:
             idx_spec = node.args[1]
             # Detect x[:] or x[:, :, :] where all slice bounds are None
             if isinstance(idx_spec, slice) and idx_spec == slice(None, None, None):
+                _replaced(node, node.args[0])
                 node.replace_all_uses_with(node.args[0])
                 removed_identities += 1
             elif isinstance(idx_spec, tuple) and all(
                 isinstance(s, slice) and s == slice(None, None, None) for s in idx_spec
             ):
+                _replaced(node, node.args[0])
                 node.replace_all_uses_with(node.args[0])
                 removed_identities += 1
         elif node.op == "call_method" and str(node.target) in ("to", "type") and len(node.args) == 2:
             src = node.args[0]
             if isinstance(src, fx.Node) and src.meta.get("markat_dtype") == node.args[1]:
+                _replaced(node, src)
                 node.replace_all_uses_with(src)
                 removed_identities += 1
 
@@ -143,31 +181,39 @@ def eliminate_identities_and_cse(gm: fx.GraphModule, enable_cse: bool = True) ->
             if tname in impure_names or tname.endswith("_"):
                 continue
             try:
-                key = (
+                expr_key = (
                     node.op,
                     node.target,
                     node.args,
                     tuple(sorted(node.kwargs.items())),
                 )
-                hash(key)
+                hash(expr_key)
             except TypeError:
                 continue
-            existing = seen_exprs.get(key)
+            existing = seen_exprs.get(expr_key)
             if existing is not None and existing is not node:
+                _replaced(node, existing)
                 node.replace_all_uses_with(existing)
                 cse_count += 1
             else:
-                seen_exprs[key] = node
+                seen_exprs[expr_key] = node
 
     if removed_identities > 0 or cse_count > 0:
         gm.graph.eliminate_dead_code()
         _cleanup_unused_submodules_and_buffers(gm)
         gm.recompile()
+        # When bisect disabled the identity half, a CSE-only event must not
+        # claim the skipped key in the applied-items list; the addressable
+        # transformation did not run.
+        applied_key = "" if skip_identities and removed_identities == 0 else key
         events.append(
             RewriteEvent(
                 phase="cleanup",
                 rule_name="identity_and_cse",
                 description=f"Removed {removed_identities} no-op/identity node(s) and merged {cse_count} duplicate subexpression(s)",
+                rewrite_id=applied_key,
+                target_nodes=tuple(dict.fromkeys(target_names)),
+                carried_lineage=tuple(carried),
             )
         )
     return events

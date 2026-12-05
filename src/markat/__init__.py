@@ -14,6 +14,8 @@ from markat.config import (
     StructuralConfig,
 )
 from markat.cost_model import RooflineCostModel
+from markat.diagnostics.bisect import BisectResult, BisectSelection, bisect_regression
+from markat.diagnostics.provenance import NodeLineage, RewriteRecord
 from markat.exporter.onnx_export import (
     MultiRateBundleReport,
     ONNXExportReport,
@@ -60,6 +62,8 @@ __version__ = "0.2.0"
 
 __all__ = [
     "AlgebraicConfig",
+    "BisectResult",
+    "BisectSelection",
     "BlockDiagonalLinear",
     "BlockSparseAttention",
     "DecomposedFastAttention",
@@ -77,12 +81,14 @@ __all__ = [
     "LoopHoistReport",
     "LowRankLinear",
     "MarkatSimplifier",
+    "NodeLineage",
     "MultiRateBundleReport",
     "ONNXExportReport",
     "QDQDialect",
     "QuantScheme",
     "QuantizationConfig",
     "RewriteEvent",
+    "RewriteRecord",
     "RoboticsConfig",
     "RooflineCostModel",
     "SimplificationConfig",
@@ -93,6 +99,7 @@ __all__ = [
     "TargetBackendProfile",
     "apply_hadamard_lowrank_smoothing",
     "apply_smoothquant_migration",
+    "bisect_regression",
     "build_block_hadamard",
     "export_hoisted_bundle",
     "export_onnx",

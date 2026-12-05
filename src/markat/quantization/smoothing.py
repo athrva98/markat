@@ -17,6 +17,7 @@ import torch.nn.functional as F
 
 from markat.calibration.profiler import CalibrationProfile
 from markat.config import QuantizationConfig
+from markat.diagnostics.provenance import next_rewrite_key
 from markat.ir.weight_store import own_module
 from markat.passes.folding import _set_submodule
 from markat.report import RewriteEvent
@@ -59,10 +60,16 @@ def build_block_hadamard(dim: int, device: torch.device, dtype: torch.dtype = to
     return torch.kron(eye, h).to(dtype=dtype)
 
 
-def apply_hadamard_lowrank_smoothing(gm: fx.GraphModule) -> list[RewriteEvent]:
+def apply_hadamard_lowrank_smoothing(
+    gm: fx.GraphModule, skip_rewrites: set[str] | None = None
+) -> list[RewriteEvent]:
     """Apply zero-cost orthogonal Walsh-Hadamard rotation inside `LowRankLinear` bottlenecks (`W_up @ H`, `H^T @ W_down`)."""
     events: list[RewriteEvent] = []
+    key = next_rewrite_key(gm, "outlier_smoothing", "hadamard_bottleneck_rotation")
+    if skip_rewrites and key in skip_rewrites:
+        return events
     rotated = 0
+    rotated_names: list[str] = []
     for name, mod in list(gm.named_modules()):
         if not isinstance(mod, LowRankLinear):
             continue
@@ -87,13 +94,22 @@ def apply_hadamard_lowrank_smoothing(gm: fx.GraphModule) -> list[RewriteEvent]:
             target.proj_down.weight.copy_(w_down_rot)
             target.proj_up.weight.copy_(w_up_rot)
             rotated += 1
+            rotated_names.append(name)
 
     if rotated > 0:
+        graph = getattr(gm, "graph", None)
+        targets = tuple(
+            node.name
+            for node in getattr(graph, "nodes", ())
+            if node.op == "call_module" and str(node.target) in rotated_names
+        )
         events.append(
             RewriteEvent(
                 phase="outlier_smoothing",
                 rule_name="hadamard_bottleneck_rotation",
                 description=f"Fused exact orthonormal Walsh-Hadamard rotations into {rotated} LowRankLinear bottleneck(s) (0 runtime overhead)",
+                rewrite_id=key,
+                target_nodes=targets,
             )
         )
     return events
@@ -103,13 +119,18 @@ def apply_smoothquant_migration(
     gm: fx.GraphModule,
     profile: CalibrationProfile | None,
     config: QuantizationConfig,
+    skip_rewrites: set[str] | None = None,
 ) -> list[RewriteEvent]:
     """Migrate per-channel activation outlier scales from Linear consumers into upstream LayerNorm/Linear."""
     if not config.enable_smoothquant or profile is None:
         return []
 
+    key = next_rewrite_key(gm, "outlier_smoothing", "smoothquant_channel_migration")
+    if skip_rewrites and key in skip_rewrites:
+        return []
     events: list[RewriteEvent] = []
     modules = dict(gm.named_modules())
+    migrated_targets: set[str] = set()
 
     # Group Linear call_module consumers by their shared producer FX node
     consumers_by_src: dict[fx.Node, list[fx.Node]] = defaultdict(list)
@@ -204,6 +225,8 @@ def apply_smoothquant_migration(
                         st.outlier_ratio = st.max_abs_activation / max(float(abs_s.median().item()), 1e-6)
 
             migrated_groups += 1
+            migrated_targets.add(src_node.name)
+            migrated_targets.update(node.name for node in lin_nodes)
 
         # Case 2: Upstream `src_node` is `ReLU(Linear_or_Conv)` or direct `Linear` with extreme outliers
         elif (
@@ -248,6 +271,9 @@ def apply_smoothquant_migration(
                                 st.max_abs_activation = float(abs_s.max().item())
                                 st.outlier_ratio = st.max_abs_activation / max(float(abs_s.median().item()), 1e-6)
                     migrated_groups += 1
+                    migrated_targets.add(src_node.name)
+                    migrated_targets.add(prev_node.name)
+                    migrated_targets.update(node.name for node in lin_nodes)
 
     if migrated_groups > 0:
         gm.recompile()
@@ -259,6 +285,8 @@ def apply_smoothquant_migration(
                     f"Migrated per-channel activation outlier scales (alpha={alpha}) across "
                     f"{migrated_groups} LayerNorm/ReLU->Linear boundary group(s) with 0 extra runtime ops"
                 ),
+                rewrite_id=key,
+                target_nodes=tuple(sorted(migrated_targets)),
             )
         )
     return events

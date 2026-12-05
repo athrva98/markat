@@ -20,6 +20,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from markat.cost_model import extract_node_shape_dtype
+from markat.diagnostics.provenance import next_rewrite_key
 from markat.egraph.pass_runner import _cleanup_unused_submodules_and_buffers
 from markat.report import RewriteEvent
 
@@ -174,16 +175,16 @@ def _try_merge_grid_sample_group(
     gm: fx.GraphModule,
     group: list[fx.Node],
     ancestry: dict[fx.Node, set[fx.Node]],
-) -> bool:
+) -> tuple[str, ...] | None:
     """Pack a group of isomorphic ``F.grid_sample`` calls into one batched call."""
     in_nodes = [n.args[0] for n in group]
     grid_nodes = [n.args[1] for n in group]
     if len(set(in_nodes)) != len(in_nodes) or len(set(grid_nodes)) != len(grid_nodes):
-        return False
+        return None
     if set(in_nodes) & set(grid_nodes):
-        return False
+        return None
     if not _are_independent_nodes(group, ancestry):
-        return False
+        return None
 
     ref_in_shape, ref_in_dtype = extract_node_shape_dtype(in_nodes[0])
     ref_grid_shape, ref_grid_dtype = extract_node_shape_dtype(grid_nodes[0])
@@ -196,7 +197,7 @@ def _try_merge_grid_sample_group(
     latest_dep_idx = idx_map[latest_dep]
     use_indices = [idx_map[user] for node in group for user in node.users]
     if not use_indices or latest_dep_idx >= min(use_indices):
-        return False
+        return None
 
     num_streams = len(group)
     b_each = int(in_shape[0])
@@ -233,20 +234,31 @@ def _try_merge_grid_sample_group(
         split_node.meta["markat_shape"] = batched_out_shape
         split_node.meta["markat_dtype"] = in_dtype
 
+        created = [
+            batched_in.name,
+            batched_grid.name,
+            batched_out.name,
+            split_node.name,
+        ]
         for stream_idx, original in enumerate(group):
             item_node = gm.graph.call_function(operator.getitem, (split_node, stream_idx))
             item_node.meta["markat_shape"] = out_shape
             item_node.meta["markat_dtype"] = in_dtype
             original.replace_all_uses_with(item_node)
+            created.append(item_node.name)
 
-    return True
+    return tuple(created)
 
 
-def _vectorize_grid_sample_streams(gm: fx.GraphModule) -> tuple[int, set[int]]:
+def _vectorize_grid_sample_streams(
+    gm: fx.GraphModule,
+) -> tuple[int, set[int], tuple[str, ...], tuple[Any, ...]]:
     """Merge isomorphic ``F.grid_sample`` groups, returning stage and stream counts."""
     total_stages = 0
     stream_widths: set[int] = set()
     refused: set[tuple[Any, ...]] = set()
+    created_names: list[str] = []
+    carried_lineages: list[Any] = []
 
     while True:
         ancestry = _build_ancestor_sets(gm)
@@ -262,9 +274,16 @@ def _vectorize_grid_sample_streams(gm: fx.GraphModule) -> tuple[int, set[int]]:
             group = candidates[key]
             if len(group) < 2:
                 continue
-            if _try_merge_grid_sample_group(gm, group, ancestry):
+            merged_targets = _try_merge_grid_sample_group(gm, group, ancestry)
+            if merged_targets is not None:
                 total_stages += 1
                 stream_widths.add(len(group))
+                created_names.extend(merged_targets)
+                carried_lineages.extend(
+                    lineage
+                    for lineage in (node.meta.get("markat_lineage") for node in group)
+                    if lineage is not None
+                )
                 merged = True
                 gm.graph.eliminate_dead_code()
                 break
@@ -273,19 +292,41 @@ def _vectorize_grid_sample_streams(gm: fx.GraphModule) -> tuple[int, set[int]]:
         if not merged:
             break
 
-    return total_stages, stream_widths
+    return total_stages, stream_widths, tuple(created_names), tuple(carried_lineages)
 
 
-def vectorize_isomorphic_streams(gm: fx.GraphModule) -> list[RewriteEvent]:
+def vectorize_isomorphic_streams(
+    gm: fx.GraphModule, skip_rewrites: set[str] | None = None
+) -> list[RewriteEvent]:
     """Pack N>=2 parallel calls to the same batch-equivariant op/module (e.g., multi-camera stems) into one batched op."""
-    grid_sample_stages, grid_sample_widths = _vectorize_grid_sample_streams(gm)
+    grid_key = next_rewrite_key(
+        gm, "robotics_multistream", "isomorphic_grid_sample_vectorization"
+    )
+    batch_key = next_rewrite_key(
+        gm, "robotics_multistream", "isomorphic_stream_batch_vectorization"
+    )
+    if skip_rewrites and grid_key in skip_rewrites:
+        grid_sample_stages = 0
+        grid_sample_widths: set[int] = set()
+        grid_targets: tuple[str, ...] = ()
+        grid_carried: tuple[Any, ...] = ()
+    else:
+        (
+            grid_sample_stages,
+            grid_sample_widths,
+            grid_targets,
+            grid_carried,
+        ) = _vectorize_grid_sample_streams(gm)
 
     modules = dict(gm.named_modules())
     total_zippered_stages = 0
     stream_widths: set[int] = set()
+    batch_targets: list[str] = []
+    batch_carried: list[Any] = []
+    skip_batch = bool(skip_rewrites and batch_key in skip_rewrites)
 
     # Iterate layer-by-layer so `cat(split(batched))` cancels across entire multi-layer sensor stems!
-    for _ in range(32):
+    for _ in range(32 if not skip_batch else 0):
         anc = _build_ancestor_sets(gm)
         candidates: dict[tuple[Any, ...], list[fx.Node]] = defaultdict(list)
 
@@ -381,12 +422,19 @@ def vectorize_isomorphic_streams(gm: fx.GraphModule) -> list[RewriteEvent]:
                 split_node = gm.graph.call_function(
                     torch.split, (batched_out, split_sizes), {"dim": 0}
                 )
+                batch_targets.extend([batched_out.name, split_node.name])
                 for s_idx, orig_node in enumerate(group):
                     item_node = gm.graph.call_function(operator.getitem, (split_node, s_idx))
                     item_node.meta["markat_shape"] = out_shape_each
                     item_node.meta["markat_dtype"] = out_dtype
                     orig_node.replace_all_uses_with(item_node)
+                    batch_targets.append(item_node.name)
 
+            batch_carried.extend(
+                lineage
+                for lineage in (node.meta.get("markat_lineage") for node in group)
+                if lineage is not None
+            )
             gm.graph.eliminate_dead_code()
             total_zippered_stages += 1
             stream_widths.add(num_streams)
@@ -412,6 +460,9 @@ def vectorize_isomorphic_streams(gm: fx.GraphModule) -> list[RewriteEvent]:
                     f"(streams={sorted(grid_sample_widths)}) by packing both input and grid "
                     "tensors into one batched sampling call"
                 ),
+                rewrite_id=grid_key,
+                target_nodes=grid_targets,
+                carried_lineage=grid_carried,
             )
         )
     if total_zippered_stages > 0:
@@ -423,6 +474,9 @@ def vectorize_isomorphic_streams(gm: fx.GraphModule) -> list[RewriteEvent]:
                     f"Vectorized {total_zippered_stages} parallel sensor/camera stage(s) "
                     f"(streams={sorted(stream_widths)}) into single batched execution"
                 ),
+                rewrite_id=batch_key,
+                target_nodes=tuple(dict.fromkeys(batch_targets)),
+                carried_lineage=tuple(batch_carried),
             )
         )
     return events
