@@ -38,7 +38,7 @@ The library runs on CPU for development and treats hardware targets as explicit 
 ## What it does
 
 - **Ingests every common PyTorch representation**: `nn.Module`, `torch.fx.GraphModule`, TorchScript `ScriptModule`, and `torch.export.ExportedProgram`. TorchScript control flow falls back to `make_fx` when example inputs are available.
-- **Rewrites algebraically**: constant folding, Conv/Linear + BatchNorm fusion, LayerNorm affine absorption, horizontal Linear fusion, CSE, identity and layout elision, and local e-graph saturation over matmul/add/layout expressions. Extraction is guarded by a roofline cost model, so a rewrite is kept only when it strictly reduces estimated cost.
+- **Rewrites algebraically**: constant folding, Conv/ConvTranspose + BatchNorm fusion, LayerNorm/RMSNorm affine absorption, static per-channel `Mul`/`Add` folding into Conv/Linear weights, horizontal Linear fusion, CSE, identity and layout elision, and local e-graph saturation over matmul/add/layout expressions. Extraction is guarded by a roofline cost model, so a rewrite is kept only when it strictly reduces estimated cost.
 - **Exploits attention structure**: `nn.MultiheadAttention`, functional SDPA, and decomposed ATen `baddbmm → softmax → bmm` patterns are recognized and lowered to block-sparse gather kernels, `is_causal=True` SDPA, or an unmasked fast path. Masks are resolved statically or from calibration observations; non-invariant masks are rejected.
 - **Specializes weights**: exact block-diagonal Linears become batched block GEMMs, and low-rank Linears are factorized with SVD when the tail Frobenius energy and FLOP saving both clear configured thresholds.
 - **Selects precision per layer**: FP32, BF16, FP16, FP8 E4M3, static INT8 QDQ, dynamic INT8, weight-only INT8, and group-wise INT4. A multiple-choice knapsack maximizes byte savings while staying inside an SQNR / relative-L2 distortion budget. An end-to-end guardrail upgrades layers until the full model meets the target.
@@ -193,7 +193,7 @@ flowchart LR
 | Stream batching | `vectorize_isomorphic_streams` | Packs independent identical sensor stems into one batched op and re-splits the result. Covers ConvTranspose2d, GroupNorm, InstanceNorm2d, RMSNorm, and `interpolate`; `grid_sample` is excluded because both its input and grid must be batched together. |
 | Attention | `_try_specialize_mha`, `_try_specialize_functional_sdpa`, `_try_specialize_decomposed_baddbmm_attention` | Block-sparse, causal, or unmasked SDPA with static mask schedules. |
 | Algebra | `run_egraph_simplification` | Saturates matmul associativity, distributivity, scale absorption, and layout algebra; extracts the lowest-cost equivalent DAG. |
-| Cleanup | `fold_constants`, `fold_affine_norms`, `fuse_horizontal_linears`, `eliminate_identities_and_cse` | Compile-time constants, fused norms, sibling GEMMs, and dead/duplicate nodes. |
+| Cleanup | `fold_constants`, `fold_affine_norms`, `fuse_horizontal_linears`, `eliminate_identities_and_cse` | Compile-time constants, fused Conv/ConvTranspose + BatchNorm and norm affines, per-channel affine chains, sibling GEMMs, and dead/duplicate nodes. |
 | Weights | `_try_specialize_structured_weights` | `BlockDiagonalLinear` and `LowRankLinear` replacements. |
 | Precision | `run_mixed_precision_quantization` | SmoothQuant channel migration, optional Hadamard rotations, per-layer scheme selection, and an end-to-end upgrade guardrail. |
 | Export | `export_onnx`, `export_hoisted_bundle` | ONNX QDQ, named dynamic axes (`dynamic_shapes`), custom plugin lowering, EP audit, ORT parity, schedule, and C++ header. |
@@ -237,7 +237,7 @@ The demos build representative Transformer and four-camera DiT policies, run the
 python -m pytest -q --cov=markat --cov-branch --cov-report=term-missing
 ```
 
-The suite contains **345 tests** and reports **96.7% branch coverage** locally. CI runs it on Linux with Python 3.10 and 3.12 and on Windows with Python 3.12, publishes the per-module table to the job summary, and uploads `coverage.xml`. `[tool.coverage.report] fail_under` is the ratchet floor; raise it as the suite grows. A `policy` job enforces the floor, rejects new skip/xfail markers and workflow bypasses, and requires tests for executable source changes; the Linux Python 3.12 job enforces 95% patch coverage with `diff-cover`.
+The suite contains **386 tests** and reports **96.9% branch coverage** locally. CI runs it on Linux with Python 3.10 and 3.12 and on Windows with Python 3.12, publishes the per-module table to the job summary, and uploads `coverage.xml`. `[tool.coverage.report] fail_under` is the ratchet floor; raise it as the suite grows. A `policy` job enforces the floor, rejects new skip/xfail markers and workflow bypasses, and requires tests for executable source changes; the Linux Python 3.12 job enforces 95% patch coverage with `diff-cover`.
 
 What the tests cover:
 
@@ -246,6 +246,7 @@ What the tests cover:
 - every rewrite rule, including negative cases and cost-model rejection;
 - mask analysis, all attention specializations, and dynamic-sequence fallbacks;
 - every quantization module, packing format, planner path, and guardrail upgrade;
+- exact numerical acceptance for ResNet bottleneck, ConvNeXt, UNet `ConvTranspose2d + BatchNorm`, LLaMA/VLA `RMSNorm -> QKV`, and per-channel Conv/Linear affine chains, including rejection of ambiguous broadcasts, runtime constants, multi-consumer producers, shared module call sites, and `get_attr` observers;
 - multi-stream vectorization (including ConvTranspose2d + GroupNorm and `interpolate` stems), loop hoisting, and the dual-rate runner;
 - exact metadata and Roofline cost coverage for Conv1d/2d/3d, ConvTranspose2d, grouped/depthwise convolution, GroupNorm, InstanceNorm2d, RMSNorm, `interpolate`, and `grid_sample`, including declared dynamic dimensions;
 - ONNX export, QDQ lowering, custom-plugin export, EP audits, and ONNX Runtime parity;
