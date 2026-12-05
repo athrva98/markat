@@ -54,6 +54,16 @@ def _method_nodes(gm: fx.GraphModule) -> list[fx.Node]:
     return [node for node in gm.graph.nodes if node.op == "call_method"]
 
 
+class _GraphOnly:
+    """Raw-graph stand-in used where FX cannot compile a malformed node."""
+
+    def __init__(self, graph: fx.Graph) -> None:
+        self.graph = graph
+
+    def recompile(self) -> None:
+        raise AssertionError("recompile must not run when no node changed")
+
+
 def _run(gm: fx.GraphModule, x: torch.Tensor) -> Any:
     with torch.no_grad():
         return gm(x)
@@ -367,9 +377,11 @@ def test_detach_copies_metadata_to_its_input() -> None:
 def test_malformed_calls_leave_nodes_untouched() -> None:
     def build(graph: fx.Graph, x: fx.Node) -> Any:
         return (
-            # view/reshape without a shape argument.
+            # view/reshape without a shape argument or with unexpected kwargs.
             graph.call_method("view", (x,)),
             graph.call_method("reshape", (x,)),
+            graph.call_method("view", (x, 2, 8), {"foo": 1}),
+            graph.call_method("reshape", (x, 2, 8), {"bar": 2}),
             # transpose: missing dims, too many dims, duplicate, unknown kwarg,
             # and non-integer dims.
             graph.call_method("transpose", (x,)),
@@ -397,28 +409,57 @@ def test_malformed_calls_leave_nodes_untouched() -> None:
     events = canonicalize_graph(gm)
 
     assert events == []
-    assert len(_method_nodes(gm)) == 18
+    assert len(_method_nodes(gm)) == 20
+
+    # A graph whose malformed-kwargs nodes are dead must still run once the
+    # dead nodes are removed.
+    def build_runnable(graph: fx.Graph, x: fx.Node) -> fx.Node:
+        graph.call_method("view", (x, 4, 2), {"foo": 1})
+        graph.call_method("reshape", (x, 4, 2), {"bar": 2})
+        return x
+
+    runnable = _manual_graph(build_runnable)
+    assert canonicalize_graph(runnable) == []
+    assert [str(node.target) for node in _method_nodes(runnable)] == ["view", "reshape"]
+    runnable.graph.eliminate_dead_code()
+    runnable.recompile()
+    sample = torch.randn(4, 8)
+    torch.testing.assert_close(_run(runnable, sample), sample)
+
+    # Zero-argument call_methods cannot be compiled by FX; exercise the raw
+    # graph so the guard is verified without code generation.
+    raw = fx.Graph()
+    x = raw.placeholder("x")
+    transpose = raw.call_method("transpose", ())
+    transpose_with_kwargs = raw.call_method("transpose", (), {"dim0": 0, "dim1": 1})
+    flatten = raw.call_method("flatten", ())
+    raw.output(x)
+    holder = _GraphOnly(raw)
+    assert canonicalize_graph(holder) == []  # type: ignore[arg-type]
+    raw_nodes = _method_nodes(holder)  # type: ignore[arg-type]
+    assert [str(node.target) for node in raw_nodes] == ["transpose", "transpose", "flatten"]
+    assert raw_nodes == [transpose, transpose_with_kwargs, flatten]
+    assert transpose.args == () and transpose.kwargs == {}
+    assert transpose_with_kwargs.kwargs == {"dim0": 0, "dim1": 1}
+    assert flatten.args == () and flatten.kwargs == {}
+
+    # Removing the malformed dead nodes leaves a runnable graph.
+    for node in raw_nodes:
+        raw.erase_node(node)
+    runnable_raw = fx.GraphModule({}, raw)
+    torch.testing.assert_close(_run(runnable_raw, sample), sample)
 
 
 def test_detach_with_constant_input_is_untouched() -> None:
-    class GraphOnly:
-        """Minimal stand-in: canonicalization must not recompile when nothing changed."""
-
-        def __init__(self, graph: fx.Graph) -> None:
-            self.graph = graph
-
-        def recompile(self) -> None:
-            raise AssertionError("recompile must not run when no node changed")
-
     graph = fx.Graph()
     graph.placeholder("x")
     detach = graph.call_method("detach", (0,))
     graph.output(detach)
 
-    events = canonicalize_graph(GraphOnly(graph))  # type: ignore[arg-type]
+    events = canonicalize_graph(_GraphOnly(graph))  # type: ignore[arg-type]
 
     assert events == []
-    assert [str(node.target) for node in _method_nodes(GraphOnly(graph))] == ["detach"]
+    assert [str(node.target) for node in _method_nodes(_GraphOnly(graph))] == ["detach"]
 
 
 def test_recompile_only_when_something_changed() -> None:

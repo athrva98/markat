@@ -79,6 +79,10 @@ def _normalize_dim(dim: Any, rank: int | None) -> int | None:
 
 def _reshape_plan(node: fx.Node) -> tuple[Any, Any] | None:
     """``(input, shape)`` for a ``view``/``reshape`` node, or ``None``."""
+    if node.kwargs:
+        # ``view``/``reshape`` take no keywords; dropping them would change
+        # the call's meaning, so leave such a node untouched.
+        return None
     args = node.args
     if len(args) < 2:
         return None
@@ -99,6 +103,9 @@ def _reshape_plan(node: fx.Node) -> tuple[Any, Any] | None:
 
 def _transpose_plan(node: fx.Node) -> tuple[Any, int, int] | None:
     """``(input, dim0, dim1)`` for a ``transpose`` node, or ``None``."""
+    if not node.args:
+        # A malformed call_method without a receiver has no input to read.
+        return None
     if set(node.kwargs) - _TRANSPOSE_KWARGS:
         return None
     positional = list(node.args[1:])
@@ -144,6 +151,9 @@ def _permute_plan(node: fx.Node) -> tuple[Any, tuple[int, ...]] | None:
 
 def _flatten_plan(node: fx.Node) -> tuple[Any, int, int] | None:
     """``(input, start_dim, end_dim)`` for a ``flatten`` node, or ``None``."""
+    if not node.args:
+        # A malformed call_method without a receiver has no input to read.
+        return None
     if set(node.kwargs) - _FLATTEN_KWARGS:
         return None
     positional = list(node.args[1:])
