@@ -131,7 +131,7 @@ seq = Dim("seq", min=4, max=64)
 dynamic_shapes = {"x": {0: batch}, "y": {0: batch, 1: seq}}
 ```
 
-A single exported file then accepts any shape inside the declared intervals in ONNX Runtime without re-export. This is checked end-to-end for an MLP, for `torchvision` ViT-B/32 at B=1, B=4, and B=8 from one artifact, and for a two-input model carrying `batch` and `seq` symbolic axes. During simplification the declared axes stay symbolic: the cost model evaluates them at the example dimension (or the midpoint of the declared interval), and the e-graph accepts a rewrite only when it improves at that typical point and does not regress at any sampled `min`/`max` endpoint. Bounds are priced on the artifact that is actually spliced; unbounded endpoints are not sampled, and more than three bounded symbols switch to one-symbol-at-a-time endpoint deviations.
+A single exported file then accepts any shape inside the declared intervals in ONNX Runtime without re-export. This is checked end-to-end for an MLP, for `torchvision` ViT-B/32 at B=1, B=4, and B=8 from one artifact, and for a two-input model carrying `batch` and `seq` symbolic axes. Declared axes and their intervals are recorded in the graph metadata; the cost model evaluates declared symbols at the example dimension (or the midpoint of the declared interval), and the e-graph accepts a rewrite only when it improves at that typical point and does not regress at any sampled `min`/`max` endpoint. Bounds are priced on the artifact that is actually spliced; unbounded endpoints are not sampled, and more than three bounded symbols switch to one-symbol-at-a-time endpoint deviations.
 
 To inspect the batch statistics for a single layer:
 

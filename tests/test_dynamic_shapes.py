@@ -239,6 +239,7 @@ def test_multiple_named_dynamic_axes_preserved_across_two_inputs(tmp_path) -> No
             expected = model(x, y).numpy()
         actual = session.run(None, {x_name: x.numpy(), y_name: y.numpy()})[0]
         assert actual.shape == (batch_size, seq_len, 8)
+        assert actual.dtype == np.float32
         # Observed FP32 error is ~5e-7; assert a tighter bound than the ViT
         # parity test because this graph is a single matmul plus broadcast add.
         np.testing.assert_allclose(actual, expected, rtol=0.0, atol=1e-5)
