@@ -38,24 +38,14 @@ class QuantScheme(str, Enum):
             QuantScheme.INT4_GROUPWISE: 4.5,
         }[self]
 
-    @property
-    def compute_speedup_factor(self) -> float:
-        """Nominal throughput multiplier relative to FP32 GEMM/Conv."""
-        return {
-            QuantScheme.FP32: 1.0,
-            QuantScheme.FP16: 1.85,
-            QuantScheme.BF16: 1.85,
-            QuantScheme.INT8_STATIC_QDQ: 3.1,
-            QuantScheme.FP8_E4M3_QDQ: 3.6,
-            QuantScheme.INT8_DYNAMIC: 2.6,
-            QuantScheme.INT8_WEIGHT_ONLY: 1.6,
-            QuantScheme.INT4_GROUPWISE: 2.1,
-        }[self]
-
 
 @dataclass
 class HardwareProfile:
-    """Roofline hardware parameters used by the cost model."""
+    """Declared target hardware parameters retained for profiles and benchmarks.
+
+    These figures do not enter any cost estimate: Markat reports deterministic
+    work units (FLOPs and bytes) and measures runtime performance separately.
+    """
 
     name: str = "generic_accelerator"
     peak_tflops_fp32: float = 20.0
@@ -124,7 +114,12 @@ class StructuralConfig:
 
 @dataclass
 class QuantizationConfig:
-    """Settings for SmoothQuant/Hadamard outlier algebra and kinematic-safe quantization."""
+    """Settings for SmoothQuant/Hadamard outlier algebra and kinematic-safe quantization.
+
+    ``candidate_schemes`` lists the schemes a user is willing to consider. It is
+    filtered by the resolved target profile in ``SimplificationConfig``: a
+    scheme the target cannot legally export is dropped rather than planned.
+    """
 
     enabled: bool = True
     candidate_schemes: list[QuantScheme] = field(
@@ -185,4 +180,15 @@ class SimplificationConfig:
             self.structural.min_block_sparsity = max(
                 self.structural.min_block_sparsity, tb.fmha_min_block_sparsity
             )
+            # An explicit target fully defines the legal scheme set.
             self.quantization.candidate_schemes = list(tb.allowed_schemes)
+            return
+        # With no explicit target the pipeline resolves to generic ONNX Runtime
+        # CPU. Intersect rather than replace so the default pipeline can never
+        # plan a scheme (for example BF16) that the same default export refuses.
+        from markat.backends.profiles import resolve_profile
+
+        allowed = set(resolve_profile(None).allowed_schemes)
+        self.quantization.candidate_schemes = [
+            scheme for scheme in self.quantization.candidate_schemes if scheme in allowed
+        ]

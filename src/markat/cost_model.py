@@ -1,7 +1,12 @@
 # Copyright 2026 Athrva Pandhare
 # SPDX-License-Identifier: Apache-2.0
 
-"""Roofline FLOP, memory-bandwidth, and parameter-footprint cost model."""
+"""Deterministic FLOP, memory-traffic, and parameter-footprint cost model.
+
+Every number this module produces is a work unit: FLOPs, bytes, or parameter
+bytes. No latency or speedup is estimated here; runtime performance is a
+property of the target and must be measured on it.
+"""
 
 from __future__ import annotations
 
@@ -259,7 +264,14 @@ def _grid_sample_flops(
 
 
 class RooflineCostModel:
-    """Estimates FLOPs, memory traffic, parameter bytes, and roofline latency."""
+    """Counts deterministic work units: FLOPs, memory traffic, and parameter bytes.
+
+    The name is retained for API compatibility. ``hardware`` is accepted and
+    stored but deliberately does not enter any estimate: a cost that depends on
+    a declared peak-FLOPs or bandwidth figure is a latency/speedup model, not a
+    deterministic work count. Measured runtime data belongs to the benchmark
+    harness, not here.
+    """
 
     def __init__(self, hardware: HardwareProfile | None = None) -> None:
         self.hw = hardware or HardwareProfile()
@@ -309,8 +321,8 @@ class RooflineCostModel:
         node: fx.Node,
         modules: dict[str, nn.Module],
         bindings: DimBindings | None = None,
-    ) -> tuple[float, float, float]:
-        """Return (flops, mem_bytes, latency_ms) for a single FX node.
+    ) -> tuple[float, float]:
+        """Return ``(flops, mem_bytes)`` deterministic work units for one FX node.
 
         Symbolic dimensions resolve through ``bindings`` first. When bindings
         are omitted, declared symbols use their ``typical`` values from
@@ -318,7 +330,7 @@ class RooflineCostModel:
         conservative 64-element fallback.
         """
         if node.op in ("placeholder", "get_attr", "output"):
-            return 0.0, 0.0, 0.0
+            return 0.0, 0.0
 
         resolved = _merge_bindings(bindings, _owning_graph_module(node))
         out_shape, out_dtype = extract_node_shape_dtype(node)
@@ -334,7 +346,6 @@ class RooflineCostModel:
                 in_bytes += _numel_from_shape(norm_s, bindings=resolved) * _dtype_bytes(dt)
 
         flops = 0.0
-        speedup_mult = 1.0
         mem_bytes = float(in_bytes + out_bytes)
 
         if node.op == "call_module":
@@ -344,7 +355,6 @@ class RooflineCostModel:
                 mem_bytes += param_bytes
                 if hasattr(submod, "estimate_flops"):
                     flops = float(submod.estimate_flops(in_shapes))
-                    speedup_mult = float(getattr(submod, "compute_speedup_factor", 1.0))
                 elif isinstance(submod, nn.Linear):
                     batch_tokens = math.prod(in_shapes[0][:-1]) if in_shapes else 1
                     flops = 2.0 * batch_tokens * submod.in_features * submod.out_features
@@ -422,11 +432,7 @@ class RooflineCostModel:
             else:
                 flops = float(_numel_from_shape(out_shape, bindings=resolved))
 
-        compute_ms = (flops / max(speedup_mult, 1e-3)) / (self.hw.peak_tflops_fp32 * 1e9)
-        mem_ms = mem_bytes / (self.hw.memory_bandwidth_gbps * 1e6)
-        launch_ms = self.hw.kernel_launch_overhead_us * 1e-3
-        latency_ms = max(compute_ms, mem_ms) + launch_ms
-        return flops, mem_bytes, latency_ms
+        return flops, mem_bytes
 
     def evaluate_graph(
         self, gm: fx.GraphModule, bindings: DimBindings | None = None
@@ -436,16 +442,14 @@ class RooflineCostModel:
         resolved = _merge_bindings(bindings, gm)
         total_flops = 0.0
         total_mem = 0.0
-        total_lat = 0.0
         call_ops = 0
 
         for node in gm.graph.nodes:
             if node.op in ("call_function", "call_method", "call_module"):
                 call_ops += 1
-                f, m, l = self.estimate_node_cost(node, modules, bindings=resolved)
+                f, m = self.estimate_node_cost(node, modules, bindings=resolved)
                 total_flops += f
                 total_mem += m
-                total_lat += l
 
         param_bytes = self.module_parameter_bytes(gm)
         return GraphStats(
@@ -454,5 +458,4 @@ class RooflineCostModel:
             estimated_flops=total_flops,
             estimated_mem_bytes=total_mem,
             parameter_bytes=param_bytes,
-            estimated_latency_ms=total_lat,
         )

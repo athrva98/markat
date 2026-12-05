@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pytest
 import torch
 import torch.fx as fx
 import torch.nn as nn
@@ -10,7 +11,20 @@ from markat.calibration.profiler import (
     CalibrationProfiler,
     _extract_primary_tensor,
     _MaskObservingInterpreter,
+    _sample_activation_stats,
 )
+
+
+def test_sample_activation_stats_empty_and_bounded() -> None:
+    assert _sample_activation_stats([]) == (None, 0.0, 0.0, 0.0, 0.0)
+
+    sample = torch.tensor([[-3.0, 1.0], [2.0, -4.0]])
+    merged, max_abs, p999, min_v, max_v = _sample_activation_stats([sample])
+    assert merged is not None and torch.equal(merged, sample)
+    assert max_abs == 4.0
+    assert 3.99 < p999 <= 4.0
+    assert min_v == -4.0
+    assert max_v == 2.0
 
 
 def test_extract_primary_tensor_variants() -> None:
@@ -100,6 +114,35 @@ def test_collect_activations_linear_and_conv() -> None:
 
     empty = profiler.collect_layer_activations_and_sensitivity(gm, [])
     assert empty.layer_stats == {} and empty.reference_outputs == []
+
+
+def test_collect_activations_captures_bounded_output_statistics() -> None:
+    torch.manual_seed(152)
+    gm = fx.symbolic_trace(_Encoder().eval())
+    batches = [(torch.randn(2, 3, 8, 8),) for _ in range(2)]
+    profile = CalibrationProfiler(
+        max_tokens_per_layer=5, max_conv_samples=2
+    ).collect_layer_activations_and_sensitivity(gm, batches)
+
+    conv = profile.layer_stats["conv"]
+    assert conv.out_sample_inputs is not None
+    # Bounded by max_conv_samples.
+    assert conv.out_sample_inputs.shape == (2, 8, 6, 6)
+    assert conv.out_max_abs_activation > 0.0
+    assert conv.out_max_abs_activation == pytest.approx(
+        float(conv.out_sample_inputs.abs().max())
+    )
+    assert conv.out_min_activation <= conv.out_max_activation
+    assert 0.0 < conv.out_percentile_999_abs <= conv.out_max_abs_activation
+
+    fc = profile.layer_stats["fc"]
+    assert fc.out_sample_inputs is not None
+    # Bounded by max_tokens_per_layer, flattened like the input samples.
+    assert fc.out_sample_inputs.shape == (4, 4)
+    assert fc.out_max_abs_activation == pytest.approx(
+        float(fc.out_sample_inputs.abs().max())
+    )
+    assert fc.out_min_activation <= fc.out_max_activation
 
 
 def test_collect_activations_without_tensor_output() -> None:

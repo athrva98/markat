@@ -35,6 +35,26 @@ def _stats(sample: torch.Tensor, amax: float) -> LayerActivationStats:
     )
 
 
+def _stats_with_output(
+    sample: torch.Tensor, in_amax: float, out_amax: float
+) -> LayerActivationStats:
+    """Stats carrying observed output activations, so the output grid is calibrated."""
+    return LayerActivationStats(
+        sample_inputs=sample,
+        output_energy=1.0,
+        max_abs_activation=in_amax,
+        percentile_999_abs=in_amax,
+        min_activation=-in_amax,
+        max_activation=in_amax,
+        outlier_ratio=8.0,
+        out_sample_inputs=torch.full((1, 1), float(out_amax)),
+        out_max_abs_activation=out_amax,
+        out_min_activation=-out_amax,
+        out_max_activation=out_amax,
+        out_percentile_999_abs=out_amax,
+    )
+
+
 def _assert_close(ref: torch.Tensor, out: torch.Tensor, min_cosine: float = 0.99) -> None:
     assert out.shape == ref.shape
     cos = torch.nn.functional.cosine_similarity(
@@ -155,6 +175,81 @@ def test_static_int8_output_qdq_mirrors_and_clips_to_activation_range() -> None:
     # exact multiple of the step.
     ratio = out.detach() / step
     assert torch.allclose(ratio, ratio.round(), atol=1e-4)
+
+
+def test_static_int8_linear_output_grid_uses_observed_output_range() -> None:
+    torch.manual_seed(61)
+    lin = nn.Linear(8, 512, bias=False)
+    with torch.no_grad():
+        lin.weight.mul_(50.0)
+    cal = torch.randn(16, 8)
+    stats = _stats_with_output(cal, 4.0, 200.0)
+
+    module = StaticINT8QDQLinear(lin, stats=stats)
+    # The symmetric output grid follows the same rule as the input grid but is
+    # sized from the observed output: max(p999, max_abs * 0.98) / 127.
+    assert module.out_scale == pytest.approx(200.0 / 127.0)
+    assert module.out_scale != module.act_scale
+    assert module.out_zp == 0
+    assert (module.act_qmin, module.act_qmax) == (-128, 127)
+
+    asym = StaticINT8QDQLinear(lin, stats=stats, asymmetric_activation=True)
+    assert asym.out_scale == pytest.approx(400.0 / 255.0)
+    assert asym.out_zp == 128
+
+    # Without output statistics the boundary keeps the legacy mirror-of-input
+    # grid so hand-built stats keep their previous exported shape.
+    fallback = StaticINT8QDQLinear(lin, stats=_stats(cal, 4.0))
+    assert fallback.out_scale == fallback.act_scale
+    assert fallback.out_zp == fallback.act_zp
+
+    no_stats = StaticINT8QDQLinear(lin)
+    assert no_stats.out_scale == no_stats.act_scale
+
+
+def test_static_int8_conv_output_grid_uses_observed_output_range() -> None:
+    torch.manual_seed(62)
+    conv = nn.Conv2d(4, 6, 3, padding=1, bias=False)
+    with torch.no_grad():
+        conv.weight.mul_(20.0)
+    cal = torch.randn(2, 4, 8, 8)
+    stats = _stats_with_output(cal, 4.0, 150.0)
+
+    module = StaticINT8QDQConv2d(conv, stats=stats)
+    assert module.out_scale == pytest.approx(150.0 / 127.0)
+    assert module.out_scale != module.act_scale
+    assert module.out_zp == 0
+
+    fallback = StaticINT8QDQConv2d(conv, stats=_stats(cal, 4.0))
+    assert fallback.out_scale == fallback.act_scale
+    assert fallback.out_zp == fallback.act_zp
+
+
+def test_static_int8_output_grid_does_not_clip_amplified_output() -> None:
+    torch.manual_seed(63)
+    # Identity weights scaled by 10: real output range is 10x the input range.
+    lin = nn.Linear(16, 16, bias=False)
+    with torch.no_grad():
+        lin.weight.copy_(torch.eye(16) * 10.0)
+    # 0.4 input amax -> 4.0 true output amax. The old mirrored output grid had
+    # a step of 0.4/127, so anything beyond ~0.4 was clipped.
+    cal = torch.randn(8, 16) * 0.4
+    stats = _stats_with_output(cal, 0.4, 4.0)
+    input_scale = 0.4 / 127.0
+    # Integer input grid points map exactly to integer output grid points, so
+    # any nonzero error is clipping rather than quantization noise.
+    grid = torch.arange(-127, 128, 2, dtype=torch.float32).reshape(8, 16)
+    x = grid * input_scale
+
+    module = StaticINT8QDQLinear(lin, stats=stats).eval()
+    out = module(x)
+    ref = lin(x)
+
+    assert float(out.abs().max()) == pytest.approx(4.0, rel=1e-5)
+    assert torch.allclose(out, ref, atol=1e-5)
+    # The old mirrored grid would clamp the peak at the input-range edge.
+    mirrored_step = float(module.act_scale)
+    assert float(out.abs().max()) > 127.0 * mirrored_step
 
 
 def test_fp8_linear_forward_and_metadata() -> None:
