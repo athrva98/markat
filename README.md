@@ -179,7 +179,8 @@ flowchart LR
     B --> C[Canonicalize]
     C --> D[Stream batching]
     D --> E[Attention specialization]
-    E --> F[Algebraic e-graph]
+    E --> R[Higher-order regions]
+    R --> F[Algebraic e-graph]
     F --> G[Structured weights]
     G --> H[Mixed precision]
     H --> I[ONNX / QDQ export]
@@ -192,6 +193,7 @@ flowchart LR
 | Canonicalize | `canonicalize_graph` | Rewrites layout, selection, and copy `call_method` nodes and `torch.ops.aten.*` overloads (`view`, `reshape`, `transpose`, `permute`, `flatten`, `split`, `chunk`, `contiguous`, `clone`) onto one canonical `call_function` sequence with positive axis indices where the rank is known, and elides inference `detach` and no-op `contiguous` nodes. |
 | Stream batching | `vectorize_isomorphic_streams` | Packs independent identical sensor stems into one batched op and re-splits the result. Covers ConvTranspose2d, GroupNorm, InstanceNorm2d, RMSNorm, `interpolate`, and `grid_sample` (a dedicated path batches both its input and grid tensors). |
 | Attention | `_try_specialize_mha`, `_try_specialize_functional_sdpa`, `_try_specialize_decomposed_baddbmm_attention` | Block-sparse, causal, or unmasked SDPA with static mask schedules. |
+| Regions | `discover_regions`, `transform_regions` | Recursively canonicalizes and simplifies the nested `GraphModule` programs behind `torch.cond`, `scan`, and `while_loop`. Outer operands, including captured tensor arguments, are left untouched; unrolling and backend region lowering are later slices. |
 | Algebra | `run_egraph_simplification` | Saturates matmul associativity, distributivity, scale absorption, and layout algebra; extracts the lowest-cost equivalent DAG. |
 | Cleanup | `fold_constants`, `fold_affine_norms`, `fuse_horizontal_linears`, `eliminate_identities_and_cse` | Compile-time constants, fused Conv/ConvTranspose + BatchNorm and norm affines, per-channel affine chains, sibling GEMMs, and dead/duplicate nodes. |
 | Weights | `_try_specialize_structured_weights` | `BlockDiagonalLinear` and `LowRankLinear` replacements. |
@@ -237,7 +239,7 @@ The demos build representative Transformer and four-camera DiT policies, run the
 python -m pytest -q --cov=markat --cov-branch --cov-report=term-missing
 ```
 
-The suite contains **406 tests** and reports **96.9% branch coverage** locally. CI runs it on Linux with Python 3.10 and 3.12 and on Windows with Python 3.12, publishes the per-module table to the job summary, and uploads `coverage.xml`. `[tool.coverage.report] fail_under` is the ratchet floor; raise it as the suite grows. A `policy` job enforces the floor, rejects new skip/xfail markers and workflow bypasses, and requires tests for executable source changes; the Linux Python 3.12 job enforces 95% patch coverage with `diff-cover`.
+The suite contains **416 tests** and reports **96.9% branch coverage** locally. CI runs it on Linux with Python 3.10 and 3.12 and on Windows with Python 3.12, publishes the per-module table to the job summary, and uploads `coverage.xml`. `[tool.coverage.report] fail_under` is the ratchet floor; raise it as the suite grows. A `policy` job enforces the floor, rejects new skip/xfail markers and workflow bypasses, and requires tests for executable source changes; the Linux Python 3.12 job enforces 95% patch coverage with `diff-cover`.
 
 What the tests cover:
 
@@ -245,6 +247,7 @@ What the tests cover:
 - cross-frontend canonical-sequence equality: equivalent models ingested through `symbolic_trace`, `torch.export`, and ScriptModule produce the same canonical node sequence with numerical parity;
 - every rewrite rule, including negative cases and cost-model rejection;
 - mask analysis, all attention specializations, and dynamic-sequence fallbacks;
+- higher-order control-flow regions: `torch.cond` branch and `scan` combine-body simplification with numerical parity, captured tensor operands preserved as outer arguments, recursive nested-region traversal, idempotence, and defensive skipping of unresolved or non-graph subgraph attributes;
 - every quantization module, packing format, planner path, and guardrail upgrade;
 - exact numerical acceptance for ResNet bottleneck, ConvNeXt, UNet `ConvTranspose2d + BatchNorm`, LLaMA/VLA `RMSNorm -> QKV`, and per-channel Conv/Linear affine chains, including rejection of ambiguous broadcasts, runtime constants, multi-consumer producers, shared module call sites, and `get_attr` observers;
 - multi-stream vectorization (including ConvTranspose2d + GroupNorm, `interpolate`, and `grid_sample` stems), loop hoisting, and the dual-rate runner;
@@ -271,6 +274,7 @@ src/markat/
   egraph/         e-graph core, rewrite rules, lifting/extraction
   exporter/       ONNX/QDQ export, EP audit, bundle and C++ header
   frontend/       FX, TorchScript, torch.export ingestion and metadata
+  ir/             canonicalization, operator registry, higher-order region discovery
   passes/         constant folding, affine folding, fusion, CSE
   quantization/   quantized ops, planner, SmoothQuant/Hadamard
   robotics/       multi-stream vectorization and loop hoisting

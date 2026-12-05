@@ -18,10 +18,11 @@ from markat.egraph.pass_runner import _cleanup_unused_submodules_and_buffers, ru
 from markat.frontend.ingest import ingest_model
 from markat.frontend.metadata import propagate_metadata
 from markat.ir import canonicalize_graph
+from markat.ir.regions import transform_regions
 from markat.passes.folding import fold_affine_norms, fold_constants
 from markat.passes.fusion import eliminate_identities_and_cse, fuse_horizontal_linears
 from markat.quantization.planner import run_mixed_precision_quantization
-from markat.report import FidelityMetrics, SimplificationReport
+from markat.report import FidelityMetrics, RewriteEvent, SimplificationReport
 from markat.robotics.multistream import vectorize_isomorphic_streams
 from markat.structure.specializer import (
     _try_specialize_functional_sdpa,
@@ -64,6 +65,29 @@ class MarkatSimplifier:
         self.config = config or SimplificationConfig()
         self.cost_model = RooflineCostModel(self.config.hardware)
         self.profiler = CalibrationProfiler()
+
+    def _simplify_region(self, sub_gm: fx.GraphModule) -> list[RewriteEvent]:
+        """Run the safe algebraic subset on a nested ``cond``/``scan``/``loop`` program.
+
+        Regions receive symbolic metadata only: the outer example inputs belong
+        to the outer graph and cannot be passed to a branch whose arguments are
+        a different invariant signature. E-graph saturation, quantization,
+        multi-stream batching, and horizontal fusion stay at the top level in
+        this slice; only local, argument-preserving rewrites run here.
+        """
+        events: list[RewriteEvent] = []
+        propagate_metadata(sub_gm)
+        events.extend(canonicalize_graph(sub_gm))
+        events.extend(
+            eliminate_identities_and_cse(sub_gm, enable_cse=self.config.algebraic.enable_cse)
+        )
+        if self.config.algebraic.enable_constant_folding:
+            events.extend(fold_constants(sub_gm))
+        if self.config.algebraic.enable_affine_folding:
+            events.extend(fold_affine_norms(sub_gm))
+        if events:
+            sub_gm.recompile()
+        return events
 
     def simplify(
         self,
@@ -146,6 +170,10 @@ class MarkatSimplifier:
 
         # 4. Phase 2: Algebraic & Symbolic Simplification (Folding + E-Graph + Sibling Fusion + CSE)
         if self.config.algebraic.enabled:
+            # Nested higher-order programs are simplified before the top-level
+            # algebraic passes. The region transform never rewrites the outer
+            # op's operands, so captured tensors remain explicit arguments.
+            report.rewrites.extend(transform_regions(gm, self._simplify_region, recursive=True))
             report.rewrites.extend(
                 eliminate_identities_and_cse(gm, enable_cse=self.config.algebraic.enable_cse)
             )
