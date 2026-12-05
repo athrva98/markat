@@ -91,11 +91,16 @@ _ATEN_DETACH = _aten_overload("detach", "default")
 
 
 def _node_rank(node: fx.Node) -> int | None:
-    """Rank of ``node`` from its propagated ``markat_shape``, or ``None``."""
-    shape = node.meta.get("markat_shape")
-    if isinstance(shape, (tuple, list)):
-        return len(shape)
-    return None
+    """Concrete rank of ``node`` from its propagated ``markat_shape``, or ``None``.
+
+    Rank-dependent normalization (negative dimensions, default ``flatten()``
+    bounds, ``split``/``chunk`` dims, ``permute``) requires every shape entry to
+    be a concrete integer. A symbolic shape has a known length but its layout
+    rewrites are left untouched rather than normalized against a rank that may
+    not match the eventual tensor.
+    """
+    shape = _concrete_shape(node) if isinstance(node, fx.Node) else None
+    return len(shape) if shape is not None else None
 
 
 def _concrete_shape(node: fx.Node) -> tuple[int, ...] | None:

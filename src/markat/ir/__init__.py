@@ -5,5 +5,15 @@
 
 from markat.ir.canonicalize import canonicalize_graph
 from markat.ir.ops_registry import OP_REGISTRY, OpDescriptor, lookup_op
+from markat.ir.regions import Region, describe_regions, discover_regions, transform_regions
 
-__all__ = ["OP_REGISTRY", "OpDescriptor", "canonicalize_graph", "lookup_op"]
+__all__ = [
+    "OP_REGISTRY",
+    "OpDescriptor",
+    "Region",
+    "canonicalize_graph",
+    "describe_regions",
+    "discover_regions",
+    "lookup_op",
+    "transform_regions",
+]

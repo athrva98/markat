@@ -284,8 +284,14 @@ def _propagate_shapes_from_seeds(
     seed_shapes: dict[fx.Node, tuple[Any, ...]],
     *,
     placeholder_dtype_default: bool,
+    preserve: frozenset[fx.Node] = frozenset(),
 ) -> None:
-    """Propagate explicit placeholder seed shapes through the FX graph."""
+    """Propagate explicit placeholder seed shapes through the FX graph.
+
+    Nodes in ``preserve`` already carry authoritative metadata (for example the
+    exact ``tensor_meta``/``val`` recorded by ``torch.export``) and keep their
+    shape and dtype; only their constant provenance is (re)computed.
+    """
     modules = dict(gm.named_modules())
     reserved = {
         dim.name
@@ -296,24 +302,27 @@ def _propagate_shapes_from_seeds(
     sym_counter = [0]
 
     for node in gm.graph.nodes:
+        keep = node in preserve
         if node.op == "placeholder":
-            seed = seed_shapes.get(node)
-            if seed is not None:
-                node.meta["markat_shape"] = tuple(seed)
-            elif "markat_shape" not in node.meta:
-                node.meta["markat_shape"] = (
-                    _fresh_symbol(sym_counter, reserved),
-                    _fresh_symbol(sym_counter, reserved),
-                )
-            if placeholder_dtype_default or "markat_dtype" not in node.meta:
-                node.meta["markat_dtype"] = torch.float32
+            if not keep:
+                seed = seed_shapes.get(node)
+                if seed is not None:
+                    node.meta["markat_shape"] = tuple(seed)
+                elif "markat_shape" not in node.meta:
+                    node.meta["markat_shape"] = (
+                        _fresh_symbol(sym_counter, reserved),
+                        _fresh_symbol(sym_counter, reserved),
+                    )
+                if placeholder_dtype_default or "markat_dtype" not in node.meta:
+                    node.meta["markat_dtype"] = torch.float32
             node.meta["is_static_const"] = False
 
         elif node.op == "get_attr":
-            val = resolve_attr(gm, str(node.target))
-            if isinstance(val, torch.Tensor):
-                node.meta["markat_shape"] = tuple(val.shape)
-                node.meta["markat_dtype"] = val.dtype
+            if not keep:
+                val = resolve_attr(gm, str(node.target))
+                if isinstance(val, torch.Tensor):
+                    node.meta["markat_shape"] = tuple(val.shape)
+                    node.meta["markat_dtype"] = val.dtype
             node.meta["is_static_const"] = True
 
         elif node.op == "call_module":
@@ -324,6 +333,8 @@ def _propagate_shapes_from_seeds(
             node.meta["is_static_const"] = bool(in_nodes) and all(
                 n.meta.get("is_static_const", False) for n in in_nodes
             )
+            if keep:
+                continue
 
             if isinstance(mod, nn.Linear) and in_shape is not None:
                 node.meta["markat_shape"] = tuple(in_shape[:-1]) + (mod.out_features,)
@@ -352,6 +363,8 @@ def _propagate_shapes_from_seeds(
             node.meta["is_static_const"] = bool(in_nodes) and all(
                 n.meta.get("is_static_const", False) for n in in_nodes
             )
+            if keep:
+                continue
             tname = getattr(node.target, "__name__", str(node.target))
             s0 = in_nodes[0].meta.get("markat_shape") if len(in_nodes) >= 1 else None
             s1 = in_nodes[1].meta.get("markat_shape") if len(in_nodes) >= 2 else None
@@ -408,6 +421,51 @@ def _propagate_shapes_from_seeds(
             else:
                 node.meta["markat_shape"] = s0
                 node.meta["markat_dtype"] = dt0
+
+
+def _exact_tensor_metadata(
+    node: fx.Node,
+) -> tuple[tuple[Any, ...], torch.dtype] | None:
+    """Exact ``(shape, dtype)`` recorded by ``torch.export`` for ``node``, or ``None``."""
+    tensor_meta = node.meta.get("tensor_meta")
+    if tensor_meta is not None and hasattr(tensor_meta, "shape"):
+        return tuple(tensor_meta.shape), tensor_meta.dtype
+    val = node.meta.get("val")
+    if isinstance(val, torch.Tensor):
+        return tuple(val.shape), val.dtype
+    return None
+
+
+def _seed_exact_metadata(gm: fx.GraphModule) -> frozenset[fx.Node]:
+    """Mirror exact export metadata onto ``markat_shape``/``markat_dtype``."""
+    seeded: set[fx.Node] = set()
+    for node in gm.graph.nodes:
+        exact = _exact_tensor_metadata(node)
+        if exact is None:
+            continue
+        shape, dtype = exact
+        node.meta["markat_shape"] = shape
+        node.meta["markat_dtype"] = dtype
+        seeded.add(node)
+    return frozenset(seeded)
+
+
+def propagate_region_metadata(gm: fx.GraphModule) -> fx.GraphModule:
+    """Annotate a nested higher-order region while keeping exact export shapes.
+
+    ``torch.export`` records a concrete ``tensor_meta`` (or ``val``) on every
+    node of a branch/body program. That rank is authoritative and must not be
+    replaced by the symbolic rank-2 fallback, which would make downstream
+    negative-dimension and layout canonicalization operate on the wrong rank.
+    Symbolic propagation therefore only fills nodes without exact metadata and
+    reads the exact shapes already seeded on their producers.
+    """
+    preserve = _seed_exact_metadata(gm)
+    hints = _infer_placeholder_hints(gm)
+    _propagate_shapes_from_seeds(
+        gm, hints, placeholder_dtype_default=True, preserve=preserve
+    )
+    return gm
 
 
 def propagate_symbolic_shapes(gm: fx.GraphModule) -> None:
