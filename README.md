@@ -44,7 +44,7 @@ The library runs on CPU for development and treats hardware targets as explicit 
 - **Selects precision per layer**: FP32, BF16, FP16, FP8 E4M3, static INT8 QDQ, dynamic INT8, weight-only INT8, and group-wise INT4. A multiple-choice knapsack maximizes byte savings while staying inside an SQNR / relative-L2 distortion budget. An end-to-end guardrail upgrades layers until the full model meets the target.
 - **Protects safety-critical heads**: module-name patterns such as `action_head`, `pose_head`, `steer`, `bbox_head`, and `depth_head` are restricted to FP32/FP16/BF16 by default.
 - **Handles multi-sensor and diffusion graphs**: `vectorize_isomorphic_streams` zips N identical camera/sensor stems into one batched execution, including `F.grid_sample` stems whose per-stream input and grid tensors are packed together, and `hoist_loop_invariant_conditioning` splits a K-step denoising loop into a 1× scene encoder plus a K× step graph.
-- **Exports and validates**: ONNX QDQ dialects for TensorRT and QNN, optional `markat::BlockSparseAttention` custom nodes, an EP-partition audit, ONNX Runtime numerical parity, and a C++20 static-arena runner header for the multi-rate bundle.
+- **Exports and validates**: ONNX QDQ dialects for TensorRT and QNN, optional `markat::BlockSparseAttention` custom nodes, an EP-partition audit, ONNX Runtime numerical parity, and a C++20 static-arena runner header for the multi-rate bundle. Models whose materialized `ModelProto` reaches 1.8 GiB are written as `<artifact>.onnx.data` external weights instead of failing at the 2 GiB Protobuf ceiling.
 
 ## Design principles
 
@@ -151,6 +151,8 @@ graph = markat.ingest_from_safetensors(
 ```
 
 `materialize_from_safetensors` fills a meta or placeholder-sized module in place, opening each shard with `safetensors.safe_open` and copying into the destination in bounded blocks. Tied parameters are filled once from their canonical key and any other stored copy is verified against the mmap bytes. `strict=True` (the default) rejects missing or unexpected keys, and shape/dtype mismatches raise before any slot is modified.
+
+Initializers are inlined into the `.onnx` file by default. When the materialized `ModelProto` reaches `EXTERNAL_DATA_THRESHOLD_BYTES` (1.8 GiB, below the 2 GiB Protobuf ceiling), `markat.export_onnx` switches to external data automatically and writes `<artifact>.onnx.data` next to the model. `export_report.external_data_path` names the sidecar and `model_size_bytes` counts the `.onnx` plus the sidecar; ONNX Runtime verifies the artifact from disk, so the parity check exercises the external-data path. Pass `external_data=True` to force a sidecar for a smaller model, or `external_data=False` to keep one file: an artifact above 2 GiB then fails with the native Protobuf error instead of being silently truncated. External data requires `output_path` because the sidecar must live on disk, and custom-plugin (`markat` domain) exports stay self-contained. The returned `ModelProto` mirrors what was written: after an external write its initializers carry `data_location=EXTERNAL` references rather than a second in-memory copy of the weights.
 
 To inspect the batch statistics for a single layer:
 
@@ -296,7 +298,7 @@ The demos build representative Transformer and four-camera DiT policies, run the
 python -m pytest -q --cov=markat --cov-branch --cov-report=term-missing
 ```
 
-The suite contains **595 tests** and reports **97.4% branch coverage** locally. CI runs it on Linux with Python 3.10 and 3.12 and on Windows with Python 3.12, publishes the per-module table to the job summary, and uploads `coverage.xml`. `[tool.coverage.report] fail_under` is the ratchet floor; raise it as the suite grows. A `policy` job enforces the floor, rejects new skip/xfail markers and workflow bypasses, and requires tests for executable source changes; the Linux Python 3.12 job enforces 95% patch coverage with `diff-cover`.
+The suite contains **604 tests** and reports **97.4% branch coverage** locally. CI runs it on Linux with Python 3.10 and 3.12 and on Windows with Python 3.12, publishes the per-module table to the job summary, and uploads `coverage.xml`. `[tool.coverage.report] fail_under` is the ratchet floor; raise it as the suite grows. A `policy` job enforces the floor, rejects new skip/xfail markers and workflow bypasses, and requires tests for executable source changes; the Linux Python 3.12 job enforces 95% patch coverage with `diff-cover`.
 
 What the tests cover:
 
@@ -310,6 +312,7 @@ What the tests cover:
 - multi-stream vectorization (including ConvTranspose2d + GroupNorm, `interpolate`, and `grid_sample` stems), loop hoisting, and the dual-rate runner;
 - exact metadata and Roofline cost coverage for Conv1d/2d/3d, ConvTranspose2d, grouped/depthwise convolution, GroupNorm, InstanceNorm2d, RMSNorm, `interpolate`, and `grid_sample`, including declared dynamic dimensions;
 - ONNX export, QDQ lowering, custom-plugin export, EP audits, and ONNX Runtime parity;
+- external-data export: the automatic switch at the materialized-size boundary, explicit force and disable, exact weight round-trip through the `.onnx.data` sidecar, rejection without an output path and for custom-plugin exports, and a subprocess probe that exports a real 2.05 GiB fp32 Linear to `.onnx` + `.onnx.data` and asserts the ONNX checker, external initializer locations, ONNX Runtime parity, peak RSS, and elapsed time;
 - copy-on-write ingestion, export, and planning: parameter/buffer storage sharing, caller-model immutability when SmoothQuant/Hadamard passes materialize ownership, tied and non-persistent state, zero-size and meta tensors, and a subprocess peak-RSS check below `1.25x` parameter bytes;
 - safetensors mmap materialization: meta and placeholder modules, multi-shard unions, tied-key aliasing and conflict detection, strict/non-strict key handling, non-persistent buffers, dtype/shape errors, zero-size and scalar state, and a subprocess peak-RSS check below `1.25x` shard bytes;
 - dynamic-shape declaration through `markat.simplify` and `markat.export_onnx`, including named symbolic ONNX axes across multiple inputs and axes, single-file ORT parity for a ViT-B/32 and an MLP across batch sizes, and interval-aware e-graph rewrite monotonicity;
@@ -327,7 +330,8 @@ What the tests cover:
 - The e-graph is local to each algebraic island; it is not a whole-program superoptimizer.
 - Bounded static scan unrolling covers a single init leaf, a single xs leaf, no additional inputs, no reverse flag, and `1 <= K <= 20`; larger, symbolic, or multi-leaf scans stay as ONNX `Scan` and fail strict single-partition export on TensorRT/QNN profiles. Unrolling is top-level only: a `scan` nested inside a `cond`/`while_loop` body is left as ONNX `Scan`.
 - Static TorchScript translation handles a fixed ATen op set. Unsupported control flow requires `example_inputs` so the exporter can trace the model.
-- Copy-on-write sharing covers registered parameters and buffers (including tied and non-persistent state); plain tensor attributes that are not registered are deep-copied. Shared storage is read-only, so a pass that mutates weights or buffers in place must materialize the owning module first. Safetensors `mmap` streaming is available through `markat.ingest_from_safetensors`; automatic `external_data` export above the 1.8 GB Protobuf limit is still deferred.
+- Copy-on-write sharing covers registered parameters and buffers (including tied and non-persistent state); plain tensor attributes that are not registered are deep-copied. Shared storage is read-only, so a pass that mutates weights or buffers in place must materialize the owning module first.
+- External data externalizes initializer tensors only; tensors stored as node attributes stay inline. An external-data write needs `output_path` and enough free space for the sidecar, and custom-plugin (`markat` domain) exports remain single-file. The automatic threshold is evaluated on the materialized protobuf, so the source model still has to fit in memory while it is exported.
 
 ## Repository layout
 
