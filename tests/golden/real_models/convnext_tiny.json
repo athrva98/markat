@@ -1,0 +1,3930 @@
+{
+  "after": {
+    "estimated_flops": 2920531200.0,
+    "estimated_memory_bytes": 200248563.2,
+    "num_call_ops": 192,
+    "num_nodes": 212,
+    "parameter_bytes": 114303520.0
+  },
+  "before": {
+    "estimated_flops": 2920531200.0,
+    "estimated_memory_bytes": 200301555.2,
+    "num_call_ops": 192,
+    "num_nodes": 212,
+    "parameter_bytes": 114356512.0
+  },
+  "config": {
+    "enable_block_diagonal_linear": false,
+    "enable_low_rank_svd": false,
+    "quantization_enabled": false,
+    "structural_enabled": true
+  },
+  "model": "convnext_tiny",
+  "modules": [
+    {
+      "config": {
+        "output_size": 1
+      },
+      "count": 1,
+      "type": "AdaptiveAvgPool2d"
+    },
+    {
+      "config": {
+        "bias": true,
+        "dilation": [
+          1,
+          1
+        ],
+        "groups": 1,
+        "in_channels": 192,
+        "kernel_size": [
+          2,
+          2
+        ],
+        "out_channels": 384,
+        "padding": [
+          0,
+          0
+        ],
+        "stride": [
+          2,
+          2
+        ]
+      },
+      "count": 1,
+      "type": "Conv2d"
+    },
+    {
+      "config": {
+        "bias": true,
+        "dilation": [
+          1,
+          1
+        ],
+        "groups": 1,
+        "in_channels": 3,
+        "kernel_size": [
+          4,
+          4
+        ],
+        "out_channels": 96,
+        "padding": [
+          0,
+          0
+        ],
+        "stride": [
+          4,
+          4
+        ]
+      },
+      "count": 1,
+      "type": "Conv2d"
+    },
+    {
+      "config": {
+        "bias": true,
+        "dilation": [
+          1,
+          1
+        ],
+        "groups": 1,
+        "in_channels": 384,
+        "kernel_size": [
+          2,
+          2
+        ],
+        "out_channels": 768,
+        "padding": [
+          0,
+          0
+        ],
+        "stride": [
+          2,
+          2
+        ]
+      },
+      "count": 1,
+      "type": "Conv2d"
+    },
+    {
+      "config": {
+        "bias": true,
+        "dilation": [
+          1,
+          1
+        ],
+        "groups": 1,
+        "in_channels": 96,
+        "kernel_size": [
+          2,
+          2
+        ],
+        "out_channels": 192,
+        "padding": [
+          0,
+          0
+        ],
+        "stride": [
+          2,
+          2
+        ]
+      },
+      "count": 1,
+      "type": "Conv2d"
+    },
+    {
+      "config": {
+        "bias": true,
+        "dilation": [
+          1,
+          1
+        ],
+        "groups": 192,
+        "in_channels": 192,
+        "kernel_size": [
+          7,
+          7
+        ],
+        "out_channels": 192,
+        "padding": [
+          3,
+          3
+        ],
+        "stride": [
+          1,
+          1
+        ]
+      },
+      "count": 3,
+      "type": "Conv2d"
+    },
+    {
+      "config": {
+        "bias": true,
+        "dilation": [
+          1,
+          1
+        ],
+        "groups": 384,
+        "in_channels": 384,
+        "kernel_size": [
+          7,
+          7
+        ],
+        "out_channels": 384,
+        "padding": [
+          3,
+          3
+        ],
+        "stride": [
+          1,
+          1
+        ]
+      },
+      "count": 9,
+      "type": "Conv2d"
+    },
+    {
+      "config": {
+        "bias": true,
+        "dilation": [
+          1,
+          1
+        ],
+        "groups": 768,
+        "in_channels": 768,
+        "kernel_size": [
+          7,
+          7
+        ],
+        "out_channels": 768,
+        "padding": [
+          3,
+          3
+        ],
+        "stride": [
+          1,
+          1
+        ]
+      },
+      "count": 3,
+      "type": "Conv2d"
+    },
+    {
+      "config": {
+        "bias": true,
+        "dilation": [
+          1,
+          1
+        ],
+        "groups": 96,
+        "in_channels": 96,
+        "kernel_size": [
+          7,
+          7
+        ],
+        "out_channels": 96,
+        "padding": [
+          3,
+          3
+        ],
+        "stride": [
+          1,
+          1
+        ]
+      },
+      "count": 3,
+      "type": "Conv2d"
+    },
+    {
+      "config": {
+        "end_dim": -1,
+        "start_dim": 1
+      },
+      "count": 1,
+      "type": "Flatten"
+    },
+    {
+      "config": {
+        "approximate": "none"
+      },
+      "count": 18,
+      "type": "GELU"
+    },
+    {
+      "config": {
+        "elementwise_affine": false,
+        "eps": 1e-06,
+        "normalized_shape": [
+          192
+        ]
+      },
+      "count": 3,
+      "type": "LayerNorm"
+    },
+    {
+      "config": {
+        "elementwise_affine": false,
+        "eps": 1e-06,
+        "normalized_shape": [
+          384
+        ]
+      },
+      "count": 9,
+      "type": "LayerNorm"
+    },
+    {
+      "config": {
+        "elementwise_affine": false,
+        "eps": 1e-06,
+        "normalized_shape": [
+          768
+        ]
+      },
+      "count": 3,
+      "type": "LayerNorm"
+    },
+    {
+      "config": {
+        "elementwise_affine": false,
+        "eps": 1e-06,
+        "normalized_shape": [
+          96
+        ]
+      },
+      "count": 3,
+      "type": "LayerNorm"
+    },
+    {
+      "config": {
+        "elementwise_affine": true,
+        "eps": 1e-06,
+        "normalized_shape": [
+          192
+        ]
+      },
+      "count": 1,
+      "type": "LayerNorm2d"
+    },
+    {
+      "config": {
+        "elementwise_affine": true,
+        "eps": 1e-06,
+        "normalized_shape": [
+          384
+        ]
+      },
+      "count": 1,
+      "type": "LayerNorm2d"
+    },
+    {
+      "config": {
+        "elementwise_affine": true,
+        "eps": 1e-06,
+        "normalized_shape": [
+          768
+        ]
+      },
+      "count": 1,
+      "type": "LayerNorm2d"
+    },
+    {
+      "config": {
+        "elementwise_affine": true,
+        "eps": 1e-06,
+        "normalized_shape": [
+          96
+        ]
+      },
+      "count": 2,
+      "type": "LayerNorm2d"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 1536,
+        "out_features": 384
+      },
+      "count": 9,
+      "type": "Linear"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 192,
+        "out_features": 768
+      },
+      "count": 3,
+      "type": "Linear"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 3072,
+        "out_features": 768
+      },
+      "count": 3,
+      "type": "Linear"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 384,
+        "out_features": 1536
+      },
+      "count": 9,
+      "type": "Linear"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 384,
+        "out_features": 96
+      },
+      "count": 3,
+      "type": "Linear"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 768,
+        "out_features": 1000
+      },
+      "count": 1,
+      "type": "Linear"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 768,
+        "out_features": 192
+      },
+      "count": 3,
+      "type": "Linear"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 768,
+        "out_features": 3072
+      },
+      "count": 3,
+      "type": "Linear"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 96,
+        "out_features": 384
+      },
+      "count": 3,
+      "type": "Linear"
+    }
+  ],
+  "nodes": [
+    {
+      "config": {
+        "bias": true,
+        "dilation": [
+          1,
+          1
+        ],
+        "groups": 1,
+        "in_channels": 3,
+        "kernel_size": [
+          4,
+          4
+        ],
+        "out_channels": 96,
+        "padding": [
+          0,
+          0
+        ],
+        "stride": [
+          4,
+          4
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        96,
+        32,
+        32
+      ],
+      "static_const": false,
+      "target": "Conv2d"
+    },
+    {
+      "config": {
+        "elementwise_affine": true,
+        "eps": 1e-06,
+        "normalized_shape": [
+          96
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        96,
+        32,
+        32
+      ],
+      "static_const": false,
+      "target": "LayerNorm2d"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "get_attr",
+      "shape": [
+        96,
+        1,
+        1
+      ],
+      "static_const": true,
+      "target": null
+    },
+    {
+      "config": {
+        "bias": true,
+        "dilation": [
+          1,
+          1
+        ],
+        "groups": 96,
+        "in_channels": 96,
+        "kernel_size": [
+          7,
+          7
+        ],
+        "out_channels": 96,
+        "padding": [
+          3,
+          3
+        ],
+        "stride": [
+          1,
+          1
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        96,
+        32,
+        32
+      ],
+      "static_const": false,
+      "target": "Conv2d"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        32,
+        32,
+        96
+      ],
+      "static_const": false,
+      "target": "permute"
+    },
+    {
+      "config": {
+        "elementwise_affine": false,
+        "eps": 1e-06,
+        "normalized_shape": [
+          96
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        32,
+        32,
+        96
+      ],
+      "static_const": false,
+      "target": "LayerNorm"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 96,
+        "out_features": 384
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        32,
+        32,
+        384
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": {
+        "approximate": "none"
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        32,
+        32,
+        384
+      ],
+      "static_const": false,
+      "target": "GELU"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 384,
+        "out_features": 96
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        32,
+        32,
+        96
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        96,
+        32,
+        32
+      ],
+      "static_const": false,
+      "target": "permute"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        96,
+        32,
+        32
+      ],
+      "static_const": false,
+      "target": "mul"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        96,
+        32,
+        32
+      ],
+      "static_const": false,
+      "target": "torchvision.ops.stochastic_depth.stochastic_depth"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        96,
+        32,
+        32
+      ],
+      "static_const": false,
+      "target": "add"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "get_attr",
+      "shape": [
+        96,
+        1,
+        1
+      ],
+      "static_const": true,
+      "target": null
+    },
+    {
+      "config": {
+        "bias": true,
+        "dilation": [
+          1,
+          1
+        ],
+        "groups": 96,
+        "in_channels": 96,
+        "kernel_size": [
+          7,
+          7
+        ],
+        "out_channels": 96,
+        "padding": [
+          3,
+          3
+        ],
+        "stride": [
+          1,
+          1
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        96,
+        32,
+        32
+      ],
+      "static_const": false,
+      "target": "Conv2d"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        32,
+        32,
+        96
+      ],
+      "static_const": false,
+      "target": "permute"
+    },
+    {
+      "config": {
+        "elementwise_affine": false,
+        "eps": 1e-06,
+        "normalized_shape": [
+          96
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        32,
+        32,
+        96
+      ],
+      "static_const": false,
+      "target": "LayerNorm"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 96,
+        "out_features": 384
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        32,
+        32,
+        384
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": {
+        "approximate": "none"
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        32,
+        32,
+        384
+      ],
+      "static_const": false,
+      "target": "GELU"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 384,
+        "out_features": 96
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        32,
+        32,
+        96
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        96,
+        32,
+        32
+      ],
+      "static_const": false,
+      "target": "permute"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        96,
+        32,
+        32
+      ],
+      "static_const": false,
+      "target": "mul"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        96,
+        32,
+        32
+      ],
+      "static_const": false,
+      "target": "torchvision.ops.stochastic_depth.stochastic_depth"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        96,
+        32,
+        32
+      ],
+      "static_const": false,
+      "target": "add"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "get_attr",
+      "shape": [
+        96,
+        1,
+        1
+      ],
+      "static_const": true,
+      "target": null
+    },
+    {
+      "config": {
+        "bias": true,
+        "dilation": [
+          1,
+          1
+        ],
+        "groups": 96,
+        "in_channels": 96,
+        "kernel_size": [
+          7,
+          7
+        ],
+        "out_channels": 96,
+        "padding": [
+          3,
+          3
+        ],
+        "stride": [
+          1,
+          1
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        96,
+        32,
+        32
+      ],
+      "static_const": false,
+      "target": "Conv2d"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        32,
+        32,
+        96
+      ],
+      "static_const": false,
+      "target": "permute"
+    },
+    {
+      "config": {
+        "elementwise_affine": false,
+        "eps": 1e-06,
+        "normalized_shape": [
+          96
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        32,
+        32,
+        96
+      ],
+      "static_const": false,
+      "target": "LayerNorm"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 96,
+        "out_features": 384
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        32,
+        32,
+        384
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": {
+        "approximate": "none"
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        32,
+        32,
+        384
+      ],
+      "static_const": false,
+      "target": "GELU"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 384,
+        "out_features": 96
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        32,
+        32,
+        96
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        96,
+        32,
+        32
+      ],
+      "static_const": false,
+      "target": "permute"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        96,
+        32,
+        32
+      ],
+      "static_const": false,
+      "target": "mul"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        96,
+        32,
+        32
+      ],
+      "static_const": false,
+      "target": "torchvision.ops.stochastic_depth.stochastic_depth"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        96,
+        32,
+        32
+      ],
+      "static_const": false,
+      "target": "add"
+    },
+    {
+      "config": {
+        "elementwise_affine": true,
+        "eps": 1e-06,
+        "normalized_shape": [
+          96
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        96,
+        32,
+        32
+      ],
+      "static_const": false,
+      "target": "LayerNorm2d"
+    },
+    {
+      "config": {
+        "bias": true,
+        "dilation": [
+          1,
+          1
+        ],
+        "groups": 1,
+        "in_channels": 96,
+        "kernel_size": [
+          2,
+          2
+        ],
+        "out_channels": 192,
+        "padding": [
+          0,
+          0
+        ],
+        "stride": [
+          2,
+          2
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        192,
+        16,
+        16
+      ],
+      "static_const": false,
+      "target": "Conv2d"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "get_attr",
+      "shape": [
+        192,
+        1,
+        1
+      ],
+      "static_const": true,
+      "target": null
+    },
+    {
+      "config": {
+        "bias": true,
+        "dilation": [
+          1,
+          1
+        ],
+        "groups": 192,
+        "in_channels": 192,
+        "kernel_size": [
+          7,
+          7
+        ],
+        "out_channels": 192,
+        "padding": [
+          3,
+          3
+        ],
+        "stride": [
+          1,
+          1
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        192,
+        16,
+        16
+      ],
+      "static_const": false,
+      "target": "Conv2d"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        16,
+        16,
+        192
+      ],
+      "static_const": false,
+      "target": "permute"
+    },
+    {
+      "config": {
+        "elementwise_affine": false,
+        "eps": 1e-06,
+        "normalized_shape": [
+          192
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        16,
+        16,
+        192
+      ],
+      "static_const": false,
+      "target": "LayerNorm"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 192,
+        "out_features": 768
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        16,
+        16,
+        768
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": {
+        "approximate": "none"
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        16,
+        16,
+        768
+      ],
+      "static_const": false,
+      "target": "GELU"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 768,
+        "out_features": 192
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        16,
+        16,
+        192
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        192,
+        16,
+        16
+      ],
+      "static_const": false,
+      "target": "permute"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        192,
+        16,
+        16
+      ],
+      "static_const": false,
+      "target": "mul"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        192,
+        16,
+        16
+      ],
+      "static_const": false,
+      "target": "torchvision.ops.stochastic_depth.stochastic_depth"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        192,
+        16,
+        16
+      ],
+      "static_const": false,
+      "target": "add"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "get_attr",
+      "shape": [
+        192,
+        1,
+        1
+      ],
+      "static_const": true,
+      "target": null
+    },
+    {
+      "config": {
+        "bias": true,
+        "dilation": [
+          1,
+          1
+        ],
+        "groups": 192,
+        "in_channels": 192,
+        "kernel_size": [
+          7,
+          7
+        ],
+        "out_channels": 192,
+        "padding": [
+          3,
+          3
+        ],
+        "stride": [
+          1,
+          1
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        192,
+        16,
+        16
+      ],
+      "static_const": false,
+      "target": "Conv2d"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        16,
+        16,
+        192
+      ],
+      "static_const": false,
+      "target": "permute"
+    },
+    {
+      "config": {
+        "elementwise_affine": false,
+        "eps": 1e-06,
+        "normalized_shape": [
+          192
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        16,
+        16,
+        192
+      ],
+      "static_const": false,
+      "target": "LayerNorm"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 192,
+        "out_features": 768
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        16,
+        16,
+        768
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": {
+        "approximate": "none"
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        16,
+        16,
+        768
+      ],
+      "static_const": false,
+      "target": "GELU"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 768,
+        "out_features": 192
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        16,
+        16,
+        192
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        192,
+        16,
+        16
+      ],
+      "static_const": false,
+      "target": "permute"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        192,
+        16,
+        16
+      ],
+      "static_const": false,
+      "target": "mul"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        192,
+        16,
+        16
+      ],
+      "static_const": false,
+      "target": "torchvision.ops.stochastic_depth.stochastic_depth"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        192,
+        16,
+        16
+      ],
+      "static_const": false,
+      "target": "add"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "get_attr",
+      "shape": [
+        192,
+        1,
+        1
+      ],
+      "static_const": true,
+      "target": null
+    },
+    {
+      "config": {
+        "bias": true,
+        "dilation": [
+          1,
+          1
+        ],
+        "groups": 192,
+        "in_channels": 192,
+        "kernel_size": [
+          7,
+          7
+        ],
+        "out_channels": 192,
+        "padding": [
+          3,
+          3
+        ],
+        "stride": [
+          1,
+          1
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        192,
+        16,
+        16
+      ],
+      "static_const": false,
+      "target": "Conv2d"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        16,
+        16,
+        192
+      ],
+      "static_const": false,
+      "target": "permute"
+    },
+    {
+      "config": {
+        "elementwise_affine": false,
+        "eps": 1e-06,
+        "normalized_shape": [
+          192
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        16,
+        16,
+        192
+      ],
+      "static_const": false,
+      "target": "LayerNorm"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 192,
+        "out_features": 768
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        16,
+        16,
+        768
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": {
+        "approximate": "none"
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        16,
+        16,
+        768
+      ],
+      "static_const": false,
+      "target": "GELU"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 768,
+        "out_features": 192
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        16,
+        16,
+        192
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        192,
+        16,
+        16
+      ],
+      "static_const": false,
+      "target": "permute"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        192,
+        16,
+        16
+      ],
+      "static_const": false,
+      "target": "mul"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        192,
+        16,
+        16
+      ],
+      "static_const": false,
+      "target": "torchvision.ops.stochastic_depth.stochastic_depth"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        192,
+        16,
+        16
+      ],
+      "static_const": false,
+      "target": "add"
+    },
+    {
+      "config": {
+        "elementwise_affine": true,
+        "eps": 1e-06,
+        "normalized_shape": [
+          192
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        192,
+        16,
+        16
+      ],
+      "static_const": false,
+      "target": "LayerNorm2d"
+    },
+    {
+      "config": {
+        "bias": true,
+        "dilation": [
+          1,
+          1
+        ],
+        "groups": 1,
+        "in_channels": 192,
+        "kernel_size": [
+          2,
+          2
+        ],
+        "out_channels": 384,
+        "padding": [
+          0,
+          0
+        ],
+        "stride": [
+          2,
+          2
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "static_const": false,
+      "target": "Conv2d"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "get_attr",
+      "shape": [
+        384,
+        1,
+        1
+      ],
+      "static_const": true,
+      "target": null
+    },
+    {
+      "config": {
+        "bias": true,
+        "dilation": [
+          1,
+          1
+        ],
+        "groups": 384,
+        "in_channels": 384,
+        "kernel_size": [
+          7,
+          7
+        ],
+        "out_channels": 384,
+        "padding": [
+          3,
+          3
+        ],
+        "stride": [
+          1,
+          1
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "static_const": false,
+      "target": "Conv2d"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        8,
+        8,
+        384
+      ],
+      "static_const": false,
+      "target": "permute"
+    },
+    {
+      "config": {
+        "elementwise_affine": false,
+        "eps": 1e-06,
+        "normalized_shape": [
+          384
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        8,
+        8,
+        384
+      ],
+      "static_const": false,
+      "target": "LayerNorm"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 384,
+        "out_features": 1536
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        8,
+        8,
+        1536
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": {
+        "approximate": "none"
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        8,
+        8,
+        1536
+      ],
+      "static_const": false,
+      "target": "GELU"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 1536,
+        "out_features": 384
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        8,
+        8,
+        384
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "static_const": false,
+      "target": "permute"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "static_const": false,
+      "target": "mul"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "static_const": false,
+      "target": "torchvision.ops.stochastic_depth.stochastic_depth"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "static_const": false,
+      "target": "add"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "get_attr",
+      "shape": [
+        384,
+        1,
+        1
+      ],
+      "static_const": true,
+      "target": null
+    },
+    {
+      "config": {
+        "bias": true,
+        "dilation": [
+          1,
+          1
+        ],
+        "groups": 384,
+        "in_channels": 384,
+        "kernel_size": [
+          7,
+          7
+        ],
+        "out_channels": 384,
+        "padding": [
+          3,
+          3
+        ],
+        "stride": [
+          1,
+          1
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "static_const": false,
+      "target": "Conv2d"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        8,
+        8,
+        384
+      ],
+      "static_const": false,
+      "target": "permute"
+    },
+    {
+      "config": {
+        "elementwise_affine": false,
+        "eps": 1e-06,
+        "normalized_shape": [
+          384
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        8,
+        8,
+        384
+      ],
+      "static_const": false,
+      "target": "LayerNorm"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 384,
+        "out_features": 1536
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        8,
+        8,
+        1536
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": {
+        "approximate": "none"
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        8,
+        8,
+        1536
+      ],
+      "static_const": false,
+      "target": "GELU"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 1536,
+        "out_features": 384
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        8,
+        8,
+        384
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "static_const": false,
+      "target": "permute"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "static_const": false,
+      "target": "mul"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "static_const": false,
+      "target": "torchvision.ops.stochastic_depth.stochastic_depth"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "static_const": false,
+      "target": "add"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "get_attr",
+      "shape": [
+        384,
+        1,
+        1
+      ],
+      "static_const": true,
+      "target": null
+    },
+    {
+      "config": {
+        "bias": true,
+        "dilation": [
+          1,
+          1
+        ],
+        "groups": 384,
+        "in_channels": 384,
+        "kernel_size": [
+          7,
+          7
+        ],
+        "out_channels": 384,
+        "padding": [
+          3,
+          3
+        ],
+        "stride": [
+          1,
+          1
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "static_const": false,
+      "target": "Conv2d"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        8,
+        8,
+        384
+      ],
+      "static_const": false,
+      "target": "permute"
+    },
+    {
+      "config": {
+        "elementwise_affine": false,
+        "eps": 1e-06,
+        "normalized_shape": [
+          384
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        8,
+        8,
+        384
+      ],
+      "static_const": false,
+      "target": "LayerNorm"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 384,
+        "out_features": 1536
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        8,
+        8,
+        1536
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": {
+        "approximate": "none"
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        8,
+        8,
+        1536
+      ],
+      "static_const": false,
+      "target": "GELU"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 1536,
+        "out_features": 384
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        8,
+        8,
+        384
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "static_const": false,
+      "target": "permute"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "static_const": false,
+      "target": "mul"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "static_const": false,
+      "target": "torchvision.ops.stochastic_depth.stochastic_depth"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "static_const": false,
+      "target": "add"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "get_attr",
+      "shape": [
+        384,
+        1,
+        1
+      ],
+      "static_const": true,
+      "target": null
+    },
+    {
+      "config": {
+        "bias": true,
+        "dilation": [
+          1,
+          1
+        ],
+        "groups": 384,
+        "in_channels": 384,
+        "kernel_size": [
+          7,
+          7
+        ],
+        "out_channels": 384,
+        "padding": [
+          3,
+          3
+        ],
+        "stride": [
+          1,
+          1
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "static_const": false,
+      "target": "Conv2d"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        8,
+        8,
+        384
+      ],
+      "static_const": false,
+      "target": "permute"
+    },
+    {
+      "config": {
+        "elementwise_affine": false,
+        "eps": 1e-06,
+        "normalized_shape": [
+          384
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        8,
+        8,
+        384
+      ],
+      "static_const": false,
+      "target": "LayerNorm"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 384,
+        "out_features": 1536
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        8,
+        8,
+        1536
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": {
+        "approximate": "none"
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        8,
+        8,
+        1536
+      ],
+      "static_const": false,
+      "target": "GELU"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 1536,
+        "out_features": 384
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        8,
+        8,
+        384
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "static_const": false,
+      "target": "permute"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "static_const": false,
+      "target": "mul"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "static_const": false,
+      "target": "torchvision.ops.stochastic_depth.stochastic_depth"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "static_const": false,
+      "target": "add"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "get_attr",
+      "shape": [
+        384,
+        1,
+        1
+      ],
+      "static_const": true,
+      "target": null
+    },
+    {
+      "config": {
+        "bias": true,
+        "dilation": [
+          1,
+          1
+        ],
+        "groups": 384,
+        "in_channels": 384,
+        "kernel_size": [
+          7,
+          7
+        ],
+        "out_channels": 384,
+        "padding": [
+          3,
+          3
+        ],
+        "stride": [
+          1,
+          1
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "static_const": false,
+      "target": "Conv2d"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        8,
+        8,
+        384
+      ],
+      "static_const": false,
+      "target": "permute"
+    },
+    {
+      "config": {
+        "elementwise_affine": false,
+        "eps": 1e-06,
+        "normalized_shape": [
+          384
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        8,
+        8,
+        384
+      ],
+      "static_const": false,
+      "target": "LayerNorm"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 384,
+        "out_features": 1536
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        8,
+        8,
+        1536
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": {
+        "approximate": "none"
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        8,
+        8,
+        1536
+      ],
+      "static_const": false,
+      "target": "GELU"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 1536,
+        "out_features": 384
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        8,
+        8,
+        384
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "static_const": false,
+      "target": "permute"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "static_const": false,
+      "target": "mul"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "static_const": false,
+      "target": "torchvision.ops.stochastic_depth.stochastic_depth"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "static_const": false,
+      "target": "add"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "get_attr",
+      "shape": [
+        384,
+        1,
+        1
+      ],
+      "static_const": true,
+      "target": null
+    },
+    {
+      "config": {
+        "bias": true,
+        "dilation": [
+          1,
+          1
+        ],
+        "groups": 384,
+        "in_channels": 384,
+        "kernel_size": [
+          7,
+          7
+        ],
+        "out_channels": 384,
+        "padding": [
+          3,
+          3
+        ],
+        "stride": [
+          1,
+          1
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "static_const": false,
+      "target": "Conv2d"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        8,
+        8,
+        384
+      ],
+      "static_const": false,
+      "target": "permute"
+    },
+    {
+      "config": {
+        "elementwise_affine": false,
+        "eps": 1e-06,
+        "normalized_shape": [
+          384
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        8,
+        8,
+        384
+      ],
+      "static_const": false,
+      "target": "LayerNorm"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 384,
+        "out_features": 1536
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        8,
+        8,
+        1536
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": {
+        "approximate": "none"
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        8,
+        8,
+        1536
+      ],
+      "static_const": false,
+      "target": "GELU"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 1536,
+        "out_features": 384
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        8,
+        8,
+        384
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "static_const": false,
+      "target": "permute"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "static_const": false,
+      "target": "mul"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "static_const": false,
+      "target": "torchvision.ops.stochastic_depth.stochastic_depth"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "static_const": false,
+      "target": "add"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "get_attr",
+      "shape": [
+        384,
+        1,
+        1
+      ],
+      "static_const": true,
+      "target": null
+    },
+    {
+      "config": {
+        "bias": true,
+        "dilation": [
+          1,
+          1
+        ],
+        "groups": 384,
+        "in_channels": 384,
+        "kernel_size": [
+          7,
+          7
+        ],
+        "out_channels": 384,
+        "padding": [
+          3,
+          3
+        ],
+        "stride": [
+          1,
+          1
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "static_const": false,
+      "target": "Conv2d"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        8,
+        8,
+        384
+      ],
+      "static_const": false,
+      "target": "permute"
+    },
+    {
+      "config": {
+        "elementwise_affine": false,
+        "eps": 1e-06,
+        "normalized_shape": [
+          384
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        8,
+        8,
+        384
+      ],
+      "static_const": false,
+      "target": "LayerNorm"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 384,
+        "out_features": 1536
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        8,
+        8,
+        1536
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": {
+        "approximate": "none"
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        8,
+        8,
+        1536
+      ],
+      "static_const": false,
+      "target": "GELU"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 1536,
+        "out_features": 384
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        8,
+        8,
+        384
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "static_const": false,
+      "target": "permute"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "static_const": false,
+      "target": "mul"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "static_const": false,
+      "target": "torchvision.ops.stochastic_depth.stochastic_depth"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "static_const": false,
+      "target": "add"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "get_attr",
+      "shape": [
+        384,
+        1,
+        1
+      ],
+      "static_const": true,
+      "target": null
+    },
+    {
+      "config": {
+        "bias": true,
+        "dilation": [
+          1,
+          1
+        ],
+        "groups": 384,
+        "in_channels": 384,
+        "kernel_size": [
+          7,
+          7
+        ],
+        "out_channels": 384,
+        "padding": [
+          3,
+          3
+        ],
+        "stride": [
+          1,
+          1
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "static_const": false,
+      "target": "Conv2d"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        8,
+        8,
+        384
+      ],
+      "static_const": false,
+      "target": "permute"
+    },
+    {
+      "config": {
+        "elementwise_affine": false,
+        "eps": 1e-06,
+        "normalized_shape": [
+          384
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        8,
+        8,
+        384
+      ],
+      "static_const": false,
+      "target": "LayerNorm"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 384,
+        "out_features": 1536
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        8,
+        8,
+        1536
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": {
+        "approximate": "none"
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        8,
+        8,
+        1536
+      ],
+      "static_const": false,
+      "target": "GELU"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 1536,
+        "out_features": 384
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        8,
+        8,
+        384
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "static_const": false,
+      "target": "permute"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "static_const": false,
+      "target": "mul"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "static_const": false,
+      "target": "torchvision.ops.stochastic_depth.stochastic_depth"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "static_const": false,
+      "target": "add"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "get_attr",
+      "shape": [
+        384,
+        1,
+        1
+      ],
+      "static_const": true,
+      "target": null
+    },
+    {
+      "config": {
+        "bias": true,
+        "dilation": [
+          1,
+          1
+        ],
+        "groups": 384,
+        "in_channels": 384,
+        "kernel_size": [
+          7,
+          7
+        ],
+        "out_channels": 384,
+        "padding": [
+          3,
+          3
+        ],
+        "stride": [
+          1,
+          1
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "static_const": false,
+      "target": "Conv2d"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        8,
+        8,
+        384
+      ],
+      "static_const": false,
+      "target": "permute"
+    },
+    {
+      "config": {
+        "elementwise_affine": false,
+        "eps": 1e-06,
+        "normalized_shape": [
+          384
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        8,
+        8,
+        384
+      ],
+      "static_const": false,
+      "target": "LayerNorm"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 384,
+        "out_features": 1536
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        8,
+        8,
+        1536
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": {
+        "approximate": "none"
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        8,
+        8,
+        1536
+      ],
+      "static_const": false,
+      "target": "GELU"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 1536,
+        "out_features": 384
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        8,
+        8,
+        384
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "static_const": false,
+      "target": "permute"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "static_const": false,
+      "target": "mul"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "static_const": false,
+      "target": "torchvision.ops.stochastic_depth.stochastic_depth"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "static_const": false,
+      "target": "add"
+    },
+    {
+      "config": {
+        "elementwise_affine": true,
+        "eps": 1e-06,
+        "normalized_shape": [
+          384
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "static_const": false,
+      "target": "LayerNorm2d"
+    },
+    {
+      "config": {
+        "bias": true,
+        "dilation": [
+          1,
+          1
+        ],
+        "groups": 1,
+        "in_channels": 384,
+        "kernel_size": [
+          2,
+          2
+        ],
+        "out_channels": 768,
+        "padding": [
+          0,
+          0
+        ],
+        "stride": [
+          2,
+          2
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        768,
+        4,
+        4
+      ],
+      "static_const": false,
+      "target": "Conv2d"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "get_attr",
+      "shape": [
+        768,
+        1,
+        1
+      ],
+      "static_const": true,
+      "target": null
+    },
+    {
+      "config": {
+        "bias": true,
+        "dilation": [
+          1,
+          1
+        ],
+        "groups": 768,
+        "in_channels": 768,
+        "kernel_size": [
+          7,
+          7
+        ],
+        "out_channels": 768,
+        "padding": [
+          3,
+          3
+        ],
+        "stride": [
+          1,
+          1
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        768,
+        4,
+        4
+      ],
+      "static_const": false,
+      "target": "Conv2d"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        4,
+        4,
+        768
+      ],
+      "static_const": false,
+      "target": "permute"
+    },
+    {
+      "config": {
+        "elementwise_affine": false,
+        "eps": 1e-06,
+        "normalized_shape": [
+          768
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        4,
+        4,
+        768
+      ],
+      "static_const": false,
+      "target": "LayerNorm"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 768,
+        "out_features": 3072
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        4,
+        4,
+        3072
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": {
+        "approximate": "none"
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        4,
+        4,
+        3072
+      ],
+      "static_const": false,
+      "target": "GELU"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 3072,
+        "out_features": 768
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        4,
+        4,
+        768
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        768,
+        4,
+        4
+      ],
+      "static_const": false,
+      "target": "permute"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        768,
+        4,
+        4
+      ],
+      "static_const": false,
+      "target": "mul"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        768,
+        4,
+        4
+      ],
+      "static_const": false,
+      "target": "torchvision.ops.stochastic_depth.stochastic_depth"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        768,
+        4,
+        4
+      ],
+      "static_const": false,
+      "target": "add"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "get_attr",
+      "shape": [
+        768,
+        1,
+        1
+      ],
+      "static_const": true,
+      "target": null
+    },
+    {
+      "config": {
+        "bias": true,
+        "dilation": [
+          1,
+          1
+        ],
+        "groups": 768,
+        "in_channels": 768,
+        "kernel_size": [
+          7,
+          7
+        ],
+        "out_channels": 768,
+        "padding": [
+          3,
+          3
+        ],
+        "stride": [
+          1,
+          1
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        768,
+        4,
+        4
+      ],
+      "static_const": false,
+      "target": "Conv2d"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        4,
+        4,
+        768
+      ],
+      "static_const": false,
+      "target": "permute"
+    },
+    {
+      "config": {
+        "elementwise_affine": false,
+        "eps": 1e-06,
+        "normalized_shape": [
+          768
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        4,
+        4,
+        768
+      ],
+      "static_const": false,
+      "target": "LayerNorm"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 768,
+        "out_features": 3072
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        4,
+        4,
+        3072
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": {
+        "approximate": "none"
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        4,
+        4,
+        3072
+      ],
+      "static_const": false,
+      "target": "GELU"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 3072,
+        "out_features": 768
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        4,
+        4,
+        768
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        768,
+        4,
+        4
+      ],
+      "static_const": false,
+      "target": "permute"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        768,
+        4,
+        4
+      ],
+      "static_const": false,
+      "target": "mul"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        768,
+        4,
+        4
+      ],
+      "static_const": false,
+      "target": "torchvision.ops.stochastic_depth.stochastic_depth"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        768,
+        4,
+        4
+      ],
+      "static_const": false,
+      "target": "add"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "get_attr",
+      "shape": [
+        768,
+        1,
+        1
+      ],
+      "static_const": true,
+      "target": null
+    },
+    {
+      "config": {
+        "bias": true,
+        "dilation": [
+          1,
+          1
+        ],
+        "groups": 768,
+        "in_channels": 768,
+        "kernel_size": [
+          7,
+          7
+        ],
+        "out_channels": 768,
+        "padding": [
+          3,
+          3
+        ],
+        "stride": [
+          1,
+          1
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        768,
+        4,
+        4
+      ],
+      "static_const": false,
+      "target": "Conv2d"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        4,
+        4,
+        768
+      ],
+      "static_const": false,
+      "target": "permute"
+    },
+    {
+      "config": {
+        "elementwise_affine": false,
+        "eps": 1e-06,
+        "normalized_shape": [
+          768
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        4,
+        4,
+        768
+      ],
+      "static_const": false,
+      "target": "LayerNorm"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 768,
+        "out_features": 3072
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        4,
+        4,
+        3072
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": {
+        "approximate": "none"
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        4,
+        4,
+        3072
+      ],
+      "static_const": false,
+      "target": "GELU"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 3072,
+        "out_features": 768
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        4,
+        4,
+        768
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        768,
+        4,
+        4
+      ],
+      "static_const": false,
+      "target": "permute"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        768,
+        4,
+        4
+      ],
+      "static_const": false,
+      "target": "mul"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        768,
+        4,
+        4
+      ],
+      "static_const": false,
+      "target": "torchvision.ops.stochastic_depth.stochastic_depth"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        768,
+        4,
+        4
+      ],
+      "static_const": false,
+      "target": "add"
+    },
+    {
+      "config": {
+        "output_size": 1
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        768,
+        1,
+        1
+      ],
+      "static_const": false,
+      "target": "AdaptiveAvgPool2d"
+    },
+    {
+      "config": {
+        "elementwise_affine": true,
+        "eps": 1e-06,
+        "normalized_shape": [
+          768
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        768,
+        1,
+        1
+      ],
+      "static_const": false,
+      "target": "LayerNorm2d"
+    },
+    {
+      "config": {
+        "end_dim": -1,
+        "start_dim": 1
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        768
+      ],
+      "static_const": false,
+      "target": "Flatten"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 768,
+        "out_features": 1000
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        1000
+      ],
+      "static_const": false,
+      "target": "Linear"
+    }
+  ],
+  "rewrites": [
+    {
+      "count": 18,
+      "phase": "affine_folding",
+      "rule": "layernorm_affine_absorption"
+    }
+  ]
+}

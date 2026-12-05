@@ -6,6 +6,10 @@ on:
   pull_request:
   workflow_dispatch:
 
+env:
+  # Deterministic hash ordering keeps e-graph rewrite iteration stable.
+  PYTHONHASHSEED: "0"
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -40,7 +44,7 @@ jobs:
       - name: Install CPU-only PyTorch
         run: |
           python -m pip install --upgrade pip
-          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install torch==2.13.0 torchvision==0.28.0 --index-url https://download.pytorch.org/whl/cpu
 
       - name: Install package
         run: python -m pip install -e ".[dev]"

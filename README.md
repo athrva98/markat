@@ -207,7 +207,7 @@ The demos build representative Transformer and four-camera DiT policies, run the
 python -m pytest -q --cov=markat --cov-branch --cov-report=term-missing
 ```
 
-The suite contains **181 tests** and reports **95.6% branch coverage** locally (95.56–95.70% across CI platforms). CI runs it on Linux with Python 3.10 and 3.12 and on Windows with Python 3.12, publishes the per-module table to the job summary, and uploads `coverage.xml`. `[tool.coverage.report] fail_under` is the ratchet floor; raise it as the suite grows. A `policy` job enforces the floor, rejects new skip/xfail markers and workflow bypasses, and requires tests for executable source changes; the Linux Python 3.12 job enforces 95% patch coverage with `diff-cover`.
+The suite contains **214 tests** and reports **95.9% branch coverage** locally. CI runs it on Linux with Python 3.10 and 3.12 and on Windows with Python 3.12, publishes the per-module table to the job summary, and uploads `coverage.xml`. `[tool.coverage.report] fail_under` is the ratchet floor; raise it as the suite grows. A `policy` job enforces the floor, rejects new skip/xfail markers and workflow bypasses, and requires tests for executable source changes; the Linux Python 3.12 job enforces 95% patch coverage with `diff-cover`.
 
 What the tests cover:
 
@@ -217,11 +217,12 @@ What the tests cover:
 - every quantization module, packing format, planner path, and guardrail upgrade;
 - multi-stream vectorization, loop hoisting, and the dual-rate runner;
 - ONNX export, QDQ lowering, custom-plugin export, EP audits, and ONNX Runtime parity;
+- real torchvision architectures (ResNet-18, ConvNeXt-Tiny, ViT-B/32, random weights) locked in as checked-in optimized-graph goldens with numerical parity checks;
 - the CLI entry points.
 
 ## Limitations
 
-- The test suite uses synthetic modules that reproduce the relevant graph patterns; it does not run pretrained VLA, DiT, or BEV checkpoints.
+- The test suite uses synthetic modules that reproduce the relevant graph patterns, plus real torchvision architectures (ResNet-18, ConvNeXt-Tiny, ViT-B/32) with random initialization; it does not run pretrained checkpoints, including pretrained VLA, DiT, or BEV models.
 - CI is CPU-only. TensorRT, QNN, and OpenVINO support is validated by operator audits and ONNX structure, not by executing on those devices.
 - Equivalence is checked by SQNR and relative L2 on sampled inputs, not by formal verification.
 - The e-graph is local to each algebraic island; it is not a whole-program superoptimizer.
