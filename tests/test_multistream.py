@@ -5,13 +5,18 @@ from __future__ import annotations
 import operator
 
 import pytest
+import sympy
 import torch
 import torch.fx as fx
 import torch.nn as nn
 import torch.nn.functional as F
 
 from markat.frontend.metadata import propagate_metadata
-from markat.robotics.multistream import _try_unwrap_split_sequence, vectorize_isomorphic_streams
+from markat.robotics.multistream import (
+    _grid_sample_options,
+    _try_unwrap_split_sequence,
+    vectorize_isomorphic_streams,
+)
 
 
 def _split_graph(dim: int = 0, sizes: list[int] | None = None) -> tuple[fx.GraphModule, list[fx.Node]]:
@@ -234,34 +239,362 @@ def test_non_batch_equivariant_softmax_streams_are_not_vectorized() -> None:
     assert len(softmax_calls) == 2
 
 
-def test_grid_sample_streams_are_not_vectorized() -> None:
-    # grid_sample needs both `input` and `grid` batched together. The zipper
-    # only batches one tensor input per group, so it must leave these alone
-    # rather than pair one stream's input with another stream's grid.
-    class GridStreams(nn.Module):
+def _grid_sample_calls(gm: fx.GraphModule) -> list[fx.Node]:
+    return [
+        n for n in gm.graph.nodes if n.op == "call_function" and n.target is F.grid_sample
+    ]
+
+
+def _camera_inputs(num_streams: int) -> list[torch.Tensor]:
+    inputs: list[torch.Tensor] = []
+    for _ in range(num_streams):
+        inputs.append(torch.randn(2, 3, 8, 8))
+        inputs.append(torch.rand(2, 5, 6, 2) * 2 - 1)
+    return inputs
+
+
+class _TwoCameraStreams(nn.Module):
+    def forward(
+        self, a: torch.Tensor, ga: torch.Tensor, b: torch.Tensor, gb: torch.Tensor
+    ) -> torch.Tensor:
+        return F.grid_sample(a, ga, align_corners=False) + F.grid_sample(
+            b, gb, align_corners=False
+        )
+
+
+class _ThreeCameraStreams(nn.Module):
+    def forward(
+        self,
+        a: torch.Tensor,
+        ga: torch.Tensor,
+        b: torch.Tensor,
+        gb: torch.Tensor,
+        c: torch.Tensor,
+        gc: torch.Tensor,
+    ) -> torch.Tensor:
+        return (
+            F.grid_sample(a, ga, align_corners=False)
+            + F.grid_sample(b, gb, align_corners=False)
+            + F.grid_sample(c, gc, align_corners=False)
+        )
+
+
+@pytest.mark.parametrize(
+    ("model", "num_streams"),
+    [(_TwoCameraStreams(), 2), (_ThreeCameraStreams(), 3)],
+)
+def test_vectorize_grid_sample_camera_streams(model: nn.Module, num_streams: int) -> None:
+    torch.manual_seed(3)
+    gm = fx.symbolic_trace(model.eval())
+    inputs = _camera_inputs(num_streams)
+    propagate_metadata(gm, tuple(inputs))
+    with torch.no_grad():
+        ref = gm(*inputs)
+
+    events = vectorize_isomorphic_streams(gm)
+    assert [event.rule_name for event in events] == [
+        "isomorphic_grid_sample_vectorization"
+    ]
+    assert events[0].phase == "robotics_multistream"
+    assert f"streams=[{num_streams}]" in events[0].description
+    assert len(_grid_sample_calls(gm)) == 1
+    batched_batch = 2 * num_streams
+    cats = [n for n in gm.graph.nodes if n.op == "call_function" and n.target is torch.cat]
+    assert [cat.meta["markat_shape"] for cat in cats] == [
+        (batched_batch, 3, 8, 8),
+        (batched_batch, 5, 6, 2),
+    ]
+    assert [cat.meta["markat_dtype"] for cat in cats] == [torch.float32, torch.float32]
+    batched_call = _grid_sample_calls(gm)[0]
+    assert batched_call.meta["markat_shape"] == (batched_batch, 3, 5, 6)
+    split_node = next(
+        n for n in gm.graph.nodes if n.op == "call_function" and n.target is torch.split
+    )
+    assert split_node.meta["markat_shape"] == (batched_batch, 3, 5, 6)
+    items = [
+        n
+        for n in gm.graph.nodes
+        if n.op == "call_function" and n.target is operator.getitem
+    ]
+    assert [item.meta["markat_shape"] for item in items] == [(2, 3, 5, 6)] * num_streams
+    assert [item.meta["markat_dtype"] for item in items] == [torch.float32] * num_streams
+    with torch.no_grad():
+        torch.testing.assert_close(ref, gm(*inputs), atol=1e-5, rtol=1e-5)
+
+
+def test_vectorize_grid_sample_volumetric_streams() -> None:
+    torch.manual_seed(5)
+
+    class VolumetricStreams(nn.Module):
         def forward(
-            self,
-            a: torch.Tensor,
-            ga: torch.Tensor,
-            b: torch.Tensor,
-            gb: torch.Tensor,
+            self, a: torch.Tensor, ga: torch.Tensor, b: torch.Tensor, gb: torch.Tensor
+        ) -> torch.Tensor:
+            return F.grid_sample(a, ga, align_corners=True) + F.grid_sample(
+                b, gb, align_corners=True
+            )
+
+    gm = fx.symbolic_trace(VolumetricStreams().eval())
+    inputs = [
+        torch.randn(2, 3, 4, 8, 8),
+        torch.rand(2, 4, 5, 6, 3) * 2 - 1,
+        torch.randn(2, 3, 4, 8, 8),
+        torch.rand(2, 4, 5, 6, 3) * 2 - 1,
+    ]
+    propagate_metadata(gm, tuple(inputs))
+    with torch.no_grad():
+        ref = gm(*inputs)
+
+    events = vectorize_isomorphic_streams(gm)
+    assert [event.rule_name for event in events] == [
+        "isomorphic_grid_sample_vectorization"
+    ]
+    assert "streams=[2]" in events[0].description
+    assert len(_grid_sample_calls(gm)) == 1
+    with torch.no_grad():
+        torch.testing.assert_close(ref, gm(*inputs), atol=1e-5, rtol=1e-5)
+
+
+def test_grid_sample_refuses_non_isomorphic_grid_shapes() -> None:
+    torch.manual_seed(6)
+
+    class DifferentGrids(nn.Module):
+        def forward(
+            self, a: torch.Tensor, ga: torch.Tensor, b: torch.Tensor, gb: torch.Tensor
         ) -> torch.Tensor:
             return F.grid_sample(a, ga, align_corners=False) + F.grid_sample(
                 b, gb, align_corners=False
             )
 
-    gm = fx.symbolic_trace(GridStreams().eval())
-    propagate_metadata(
-        gm,
-        (
-            torch.randn(2, 3, 8, 8),
-            torch.rand(2, 5, 6, 2) * 2 - 1,
-            torch.randn(2, 3, 8, 8),
-            torch.rand(2, 5, 6, 2) * 2 - 1,
-        ),
-    )
-    assert vectorize_isomorphic_streams(gm) == []
-    grid_calls = [
-        n for n in gm.graph.nodes if n.op == "call_function" and n.target is F.grid_sample
+    gm = fx.symbolic_trace(DifferentGrids().eval())
+    inputs = [
+        torch.randn(2, 3, 8, 8),
+        torch.rand(2, 5, 6, 2) * 2 - 1,
+        torch.randn(2, 3, 8, 8),
+        torch.rand(2, 6, 5, 2) * 2 - 1,
     ]
-    assert len(grid_calls) == 2
+    propagate_metadata(gm, tuple(inputs))
+    assert vectorize_isomorphic_streams(gm) == []
+    assert len(_grid_sample_calls(gm)) == 2
+
+
+def test_grid_sample_refuses_shared_grid() -> None:
+    torch.manual_seed(7)
+
+    class SharedGrid(nn.Module):
+        def forward(self, a: torch.Tensor, b: torch.Tensor, grid: torch.Tensor) -> torch.Tensor:
+            return F.grid_sample(a, grid, align_corners=False) + F.grid_sample(
+                b, grid, align_corners=False
+            )
+
+    gm = fx.symbolic_trace(SharedGrid().eval())
+    inputs = [
+        torch.randn(2, 3, 8, 8),
+        torch.randn(2, 3, 8, 8),
+        torch.rand(2, 5, 6, 2) * 2 - 1,
+    ]
+    propagate_metadata(gm, tuple(inputs))
+    assert vectorize_isomorphic_streams(gm) == []
+    assert len(_grid_sample_calls(gm)) == 2
+
+
+@pytest.mark.parametrize(
+    ("options_a", "options_b"),
+    [
+        (
+            {"mode": "bilinear", "align_corners": False},
+            {"mode": "nearest", "align_corners": False},
+        ),
+        (
+            {"padding_mode": "zeros", "align_corners": False},
+            {"padding_mode": "border", "align_corners": False},
+        ),
+        ({"align_corners": False}, {"align_corners": True}),
+    ],
+)
+def test_grid_sample_refuses_different_sampling_options(
+    options_a: dict[str, object], options_b: dict[str, object]
+) -> None:
+    torch.manual_seed(8)
+
+    class DifferentOptions(nn.Module):
+        def forward(
+            self, a: torch.Tensor, ga: torch.Tensor, b: torch.Tensor, gb: torch.Tensor
+        ) -> torch.Tensor:
+            return F.grid_sample(a, ga, **options_a) + F.grid_sample(b, gb, **options_b)
+
+    gm = fx.symbolic_trace(DifferentOptions().eval())
+    inputs = _camera_inputs(2)
+    propagate_metadata(gm, tuple(inputs))
+    assert vectorize_isomorphic_streams(gm) == []
+    assert len(_grid_sample_calls(gm)) == 2
+
+
+def test_grid_sample_refuses_non_concrete_batch_dims() -> None:
+    torch.manual_seed(9)
+    gm = fx.symbolic_trace(_TwoCameraStreams().eval())
+    inputs = _camera_inputs(2)
+    propagate_metadata(gm, tuple(inputs))
+
+    batch = sympy.Symbol("batch", integer=True, positive=True)
+    for node in gm.graph.nodes:
+        if node.op != "placeholder":
+            continue
+        shape = node.meta.get("markat_shape")
+        assert shape is not None
+        node.meta["markat_shape"] = (batch,) + tuple(shape)[1:]
+        node.meta.pop("tensor_meta", None)
+        node.meta.pop("val", None)
+    assert gm.meta.get("markat_dim_bounds") is None
+
+    assert vectorize_isomorphic_streams(gm) == []
+    assert len(_grid_sample_calls(gm)) == 2
+
+
+def test_grid_sample_then_generic_stream_vectorization() -> None:
+    torch.manual_seed(10)
+
+    class SampledThenRelu(nn.Module):
+        def forward(
+            self, a: torch.Tensor, ga: torch.Tensor, b: torch.Tensor, gb: torch.Tensor
+        ) -> torch.Tensor:
+            return F.relu(F.grid_sample(a, ga, align_corners=False)) + F.relu(
+                F.grid_sample(b, gb, align_corners=False)
+            )
+
+    gm = fx.symbolic_trace(SampledThenRelu().eval())
+    inputs = _camera_inputs(2)
+    propagate_metadata(gm, tuple(inputs))
+    with torch.no_grad():
+        ref = gm(*inputs)
+
+    events = vectorize_isomorphic_streams(gm)
+    assert [event.rule_name for event in events] == [
+        "isomorphic_grid_sample_vectorization",
+        "isomorphic_stream_batch_vectorization",
+    ]
+    assert len(_grid_sample_calls(gm)) == 1
+    relu_calls = [n for n in gm.graph.nodes if n.op == "call_function" and n.target is F.relu]
+    assert len(relu_calls) == 1
+    with torch.no_grad():
+        torch.testing.assert_close(ref, gm(*inputs), atol=1e-5, rtol=1e-5)
+
+
+def test_vectorize_grid_sample_positional_options() -> None:
+    torch.manual_seed(11)
+
+    class PositionalOptions(nn.Module):
+        def forward(
+            self, a: torch.Tensor, ga: torch.Tensor, b: torch.Tensor, gb: torch.Tensor
+        ) -> torch.Tensor:
+            return F.grid_sample(a, ga, "bilinear", "zeros", False) + F.grid_sample(
+                b, gb, "bilinear", "zeros", False
+            )
+
+    gm = fx.symbolic_trace(PositionalOptions().eval())
+    inputs = _camera_inputs(2)
+    propagate_metadata(gm, tuple(inputs))
+    with torch.no_grad():
+        ref = gm(*inputs)
+
+    events = vectorize_isomorphic_streams(gm)
+    assert [event.rule_name for event in events] == [
+        "isomorphic_grid_sample_vectorization"
+    ]
+    assert len(_grid_sample_calls(gm)) == 1
+    with torch.no_grad():
+        torch.testing.assert_close(ref, gm(*inputs), atol=1e-5, rtol=1e-5)
+
+
+def test_grid_sample_options_accepts_raw_positional_arguments() -> None:
+    # `symbolic_trace` folds grid_sample options into kwargs, but a raw FX graph
+    # can keep them positional. Normalization must handle both spellings.
+    root = nn.Module()
+    graph = fx.Graph()
+    a = graph.placeholder("a")
+    ga = graph.placeholder("ga")
+    node = graph.call_function(F.grid_sample, (a, ga, "nearest", "border", True))
+    assert _grid_sample_options(node) == ("nearest", "border", True)
+
+
+def test_grid_sample_refuses_malformed_rank_or_coordinates() -> None:
+    gm = fx.symbolic_trace(_TwoCameraStreams().eval())
+    shapes = [(2, 3, 8, 8), (2, 5, 6, 3), (2, 3, 8, 8), (2, 5, 6, 3)]
+    placeholders = [node for node in gm.graph.nodes if node.op == "placeholder"]
+    for node, shape in zip(placeholders, shapes):
+        node.meta["markat_shape"] = shape
+        node.meta["markat_dtype"] = torch.float32
+
+    assert vectorize_isomorphic_streams(gm) == []
+    assert len(_grid_sample_calls(gm)) == 2
+
+
+def test_grid_sample_refuses_missing_shape_metadata() -> None:
+    gm = fx.symbolic_trace(_TwoCameraStreams().eval())
+    assert vectorize_isomorphic_streams(gm) == []
+    assert len(_grid_sample_calls(gm)) == 2
+
+
+def test_grid_sample_refuses_tensor_used_as_both_input_and_grid() -> None:
+    torch.manual_seed(12)
+
+    class SelfGrid(nn.Module):
+        def forward(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            return F.grid_sample(a, a, align_corners=False) + F.grid_sample(
+                b, b, align_corners=False
+            )
+
+    gm = fx.symbolic_trace(SelfGrid().eval())
+    inputs = [torch.randn(2, 2, 6, 2), torch.randn(2, 2, 6, 2)]
+    propagate_metadata(gm, tuple(inputs))
+    assert vectorize_isomorphic_streams(gm) == []
+    assert len(_grid_sample_calls(gm)) == 2
+
+
+def test_grid_sample_refuses_dependent_streams() -> None:
+    torch.manual_seed(13)
+
+    class NestedSampling(nn.Module):
+        def forward(
+            self, a: torch.Tensor, ga: torch.Tensor, gb: torch.Tensor
+        ) -> torch.Tensor:
+            first = F.grid_sample(a, ga, align_corners=False)
+            second = F.grid_sample(first, gb, align_corners=False)
+            return first + second
+
+    gm = fx.symbolic_trace(NestedSampling().eval())
+    inputs = [
+        torch.randn(2, 3, 5, 6),
+        torch.rand(2, 5, 6, 2) * 2 - 1,
+        torch.rand(2, 5, 6, 2) * 2 - 1,
+    ]
+    propagate_metadata(gm, tuple(inputs))
+    assert vectorize_isomorphic_streams(gm) == []
+    assert len(_grid_sample_calls(gm)) == 2
+
+
+def test_grid_sample_refuses_when_insertion_would_cross_a_consumer() -> None:
+    torch.manual_seed(14)
+
+    class LateGridBranch(nn.Module):
+        def forward(
+            self,
+            a: torch.Tensor,
+            ga: torch.Tensor,
+            b: torch.Tensor,
+            gb_in: torch.Tensor,
+        ) -> torch.Tensor:
+            early = torch.relu(F.grid_sample(a, ga, align_corners=False))
+            late_grid = gb_in * 0.5
+            late = F.grid_sample(b, late_grid, align_corners=False)
+            return early + late
+
+    gm = fx.symbolic_trace(LateGridBranch().eval())
+    inputs = [
+        torch.randn(2, 3, 5, 6),
+        torch.rand(2, 5, 6, 2) * 2 - 1,
+        torch.randn(2, 3, 5, 6),
+        torch.rand(2, 5, 6, 2) * 2 - 1,
+    ]
+    propagate_metadata(gm, tuple(inputs))
+    assert vectorize_isomorphic_streams(gm) == []
+    assert len(_grid_sample_calls(gm)) == 2

@@ -1,7 +1,12 @@
 # Copyright 2026 Athrva Pandhare
 # SPDX-License-Identifier: Apache-2.0
 
-"""Zipper-vectorize N isomorphic sensor/camera streams into a single batched execution."""
+"""Zipper-vectorize N isomorphic sensor/camera streams into a single batched execution.
+
+Single-input ops are packed by the generic zipper. ``F.grid_sample`` has two
+per-stream tensor inputs (``input`` and ``grid``), so it uses a dedicated path
+that packs both tensors along the batch axis before one batched sampling call.
+"""
 
 from __future__ import annotations
 
@@ -43,10 +48,9 @@ _BATCH_EQUIVARIANT_MODULES = (
     nn.Flatten,
 )
 
-# `F.grid_sample` is deliberately absent: the zipper batches a single tensor
-# input per group, but grid_sample needs both `input` and `grid` zippered
-# along the batch axis. Batching only `input` while reusing one grid would
-# silently compute the wrong streams, so it stays unvectorized.
+# `F.grid_sample` is handled by `_vectorize_grid_sample_streams`, which packs
+# both its `input` and `grid` tensors together. Adding it here would batch only
+# `input` and silently pair one stream's samples with another stream's grid.
 _BATCH_EQUIVARIANT_FUNCTIONS = {
     torch.relu,
     F.relu,
@@ -111,8 +115,167 @@ def _try_unwrap_split_sequence(inputs: list[fx.Node]) -> fx.Node | None:
     return src if isinstance(src, fx.Node) else None
 
 
+_GRID_SAMPLE_OPTION_NAMES = ("mode", "padding_mode", "align_corners")
+
+
+def _grid_sample_options(node: fx.Node) -> tuple[Any, Any, Any]:
+    """Normalize positional and keyword sampling options used for grouping."""
+    values: list[Any] = ["bilinear", "zeros", None]
+    for idx, value in enumerate(node.args[2:]):
+        values[idx] = value
+    for idx, name in enumerate(_GRID_SAMPLE_OPTION_NAMES):
+        if name in node.kwargs:
+            values[idx] = node.kwargs[name]
+    return values[0], values[1], values[2]
+
+
+def _valid_grid_sample_shapes(
+    in_shape: tuple[Any, ...], grid_shape: tuple[Any, ...]
+) -> bool:
+    """True for a concrete 4-D camera pair or 5-D volumetric pair with equal batch."""
+    if len(in_shape) == 4 and len(grid_shape) == 4 and grid_shape[-1] == 2:
+        pass
+    elif len(in_shape) == 5 and len(grid_shape) == 5 and grid_shape[-1] == 3:
+        pass
+    else:
+        return False
+    batch = in_shape[0]
+    return isinstance(batch, int) and batch > 0 and grid_shape[0] == batch
+
+
+def _grid_sample_group_key(node: fx.Node) -> tuple[Any, ...] | None:
+    """Group key for isomorphic ``F.grid_sample`` calls, or None when not batchable."""
+    if node.op != "call_function" or node.target is not F.grid_sample:
+        return None
+    inp, grid = node.args[0], node.args[1]
+    in_shape, in_dtype = extract_node_shape_dtype(inp)
+    grid_shape, grid_dtype = extract_node_shape_dtype(grid)
+    if in_shape is None or grid_shape is None:
+        return None
+    in_shape = tuple(in_shape)
+    grid_shape = tuple(grid_shape)
+    if not _valid_grid_sample_shapes(in_shape, grid_shape):
+        return None
+    return (
+        "grid_sample",
+        _grid_sample_options(node),
+        in_shape,
+        in_dtype,
+        grid_shape,
+        grid_dtype,
+    )
+
+
+def _try_merge_grid_sample_group(
+    gm: fx.GraphModule,
+    group: list[fx.Node],
+    ancestry: dict[fx.Node, set[fx.Node]],
+) -> bool:
+    """Pack a group of isomorphic ``F.grid_sample`` calls into one batched call."""
+    in_nodes = [n.args[0] for n in group]
+    grid_nodes = [n.args[1] for n in group]
+    if len(set(in_nodes)) != len(in_nodes) or len(set(grid_nodes)) != len(grid_nodes):
+        return False
+    if set(in_nodes) & set(grid_nodes):
+        return False
+    if not _are_independent_nodes(group, ancestry):
+        return False
+
+    ref_in_shape, ref_in_dtype = extract_node_shape_dtype(in_nodes[0])
+    ref_grid_shape, ref_grid_dtype = extract_node_shape_dtype(grid_nodes[0])
+    assert ref_in_shape is not None and ref_grid_shape is not None
+    in_shape = tuple(ref_in_shape)
+    grid_shape = tuple(ref_grid_shape)
+
+    idx_map = {n: i for i, n in enumerate(gm.graph.nodes)}
+    latest_dep = max(in_nodes + grid_nodes, key=lambda n: idx_map[n])
+    latest_dep_idx = idx_map[latest_dep]
+    use_indices = [idx_map[user] for node in group for user in node.users]
+    if not use_indices or latest_dep_idx >= min(use_indices):
+        return False
+
+    num_streams = len(group)
+    b_each = int(in_shape[0])
+    in_dtype = ref_in_dtype or torch.float32
+    grid_dtype = ref_grid_dtype or in_dtype
+    out_shape = (b_each,) + in_shape[1:2] + grid_shape[1:-1]
+    batched_shape = (b_each * num_streams,) + in_shape[1:]
+    batched_grid_shape = (b_each * num_streams,) + grid_shape[1:]
+    batched_out_shape = (b_each * num_streams,) + out_shape[1:]
+    rep = group[0]
+
+    with gm.graph.inserting_before(latest_dep.next):
+        batched_in = gm.graph.call_function(torch.cat, (tuple(in_nodes),), {"dim": 0})
+        batched_in.meta["markat_shape"] = batched_shape
+        batched_in.meta["markat_dtype"] = in_dtype
+
+        batched_grid = gm.graph.call_function(torch.cat, (tuple(grid_nodes),), {"dim": 0})
+        batched_grid.meta["markat_shape"] = batched_grid_shape
+        batched_grid.meta["markat_dtype"] = grid_dtype
+
+        batched_out = gm.graph.call_function(
+            F.grid_sample,
+            (batched_in, batched_grid, *rep.args[2:]),
+            dict(rep.kwargs),
+        )
+        batched_out.meta["markat_shape"] = batched_out_shape
+        batched_out.meta["markat_dtype"] = in_dtype
+
+        split_node = gm.graph.call_function(
+            torch.split,
+            (batched_out, [b_each] * num_streams),
+            {"dim": 0},
+        )
+        split_node.meta["markat_shape"] = batched_out_shape
+        split_node.meta["markat_dtype"] = in_dtype
+
+        for stream_idx, original in enumerate(group):
+            item_node = gm.graph.call_function(operator.getitem, (split_node, stream_idx))
+            item_node.meta["markat_shape"] = out_shape
+            item_node.meta["markat_dtype"] = in_dtype
+            original.replace_all_uses_with(item_node)
+
+    return True
+
+
+def _vectorize_grid_sample_streams(gm: fx.GraphModule) -> tuple[int, set[int]]:
+    """Merge isomorphic ``F.grid_sample`` groups, returning stage and stream counts."""
+    total_stages = 0
+    stream_widths: set[int] = set()
+    refused: set[tuple[Any, ...]] = set()
+
+    while True:
+        ancestry = _build_ancestor_sets(gm)
+        candidates: dict[tuple[Any, ...], list[fx.Node]] = defaultdict(list)
+        for node in gm.graph.nodes:
+            key = _grid_sample_group_key(node)
+            if key is None or key in refused:
+                continue
+            candidates[key].append(node)
+
+        merged = False
+        for key in sorted(candidates, key=repr):
+            group = candidates[key]
+            if len(group) < 2:
+                continue
+            if _try_merge_grid_sample_group(gm, group, ancestry):
+                total_stages += 1
+                stream_widths.add(len(group))
+                merged = True
+                gm.graph.eliminate_dead_code()
+                break
+            refused.add(key)
+
+        if not merged:
+            break
+
+    return total_stages, stream_widths
+
+
 def vectorize_isomorphic_streams(gm: fx.GraphModule) -> list[RewriteEvent]:
     """Pack N>=2 parallel calls to the same batch-equivariant op/module (e.g., multi-camera stems) into one batched op."""
+    grid_sample_stages, grid_sample_widths = _vectorize_grid_sample_streams(gm)
+
     modules = dict(gm.named_modules())
     total_zippered_stages = 0
     stream_widths: set[int] = set()
@@ -229,11 +392,26 @@ def vectorize_isomorphic_streams(gm: fx.GraphModule) -> list[RewriteEvent]:
         if not merged_this_round:
             break
 
-    if total_zippered_stages > 0:
+    if total_zippered_stages > 0 or grid_sample_stages > 0:
         _cleanup_unused_submodules_and_buffers(gm)
         gm.graph.lint()
         gm.recompile()
-        return [
+
+    events: list[RewriteEvent] = []
+    if grid_sample_stages > 0:
+        events.append(
+            RewriteEvent(
+                phase="robotics_multistream",
+                rule_name="isomorphic_grid_sample_vectorization",
+                description=(
+                    f"Vectorized {grid_sample_stages} isomorphic F.grid_sample stage(s) "
+                    f"(streams={sorted(grid_sample_widths)}) by packing both input and grid "
+                    "tensors into one batched sampling call"
+                ),
+            )
+        )
+    if total_zippered_stages > 0:
+        events.append(
             RewriteEvent(
                 phase="robotics_multistream",
                 rule_name="isomorphic_stream_batch_vectorization",
@@ -242,5 +420,5 @@ def vectorize_isomorphic_streams(gm: fx.GraphModule) -> list[RewriteEvent]:
                     f"(streams={sorted(stream_widths)}) into single batched execution"
                 ),
             )
-        ]
-    return []
+        )
+    return events
