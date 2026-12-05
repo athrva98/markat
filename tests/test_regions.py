@@ -778,6 +778,7 @@ def test_scalar_identity_targets_are_elided(target, scalar, const_first) -> None
         _scalar_identity_gm(torch.ops.aten.div.Tensor, 1, kwargs={"rounding_mode": "floor"}),
         _scalar_identity_gm(torch.ops.aten.mul.Tensor, 1.0, x_dtype=torch.int64, out_dtype=torch.float32),
         _scalar_identity_gm(torch.ops.aten.div.Tensor, 1, x_dtype=torch.int64, out_dtype=torch.float32),
+        _scalar_identity_gm(torch.ops.aten.div.Tensor, 1, x_dtype=torch.int64, out_dtype=torch.int64),
         _scalar_identity_gm(torch.ops.aten.div.Tensor, 1, x_dtype=None),
         _scalar_identity_gm(torch.ops.aten.add.Tensor, True),
         _scalar_identity_gm(torch.ops.aten.add.Tensor, 1 + 0j),
@@ -788,6 +789,46 @@ def test_scalar_identity_non_identities_are_kept(gm) -> None:
 
     assert eliminate_aten_scalar_identities(gm) == []
     assert tuple(gm.graph.nodes) == before
+
+
+def _metadata_free_scalar_gm(target, scalar):
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    node = graph.call_function(target, (x, scalar))
+    graph.output(node)
+    return fx.GraphModule(nn.Module(), graph)
+
+
+@pytest.mark.parametrize(
+    "dtype,out_dtype,expected_events",
+    [
+        (torch.int64, torch.int64, 1),
+        (torch.float32, torch.float32, 1),
+        # bool + 0 and bool * 1 promote to int64 in PyTorch; correct metadata
+        # therefore keeps the node.
+        (torch.bool, torch.int64, 0),
+    ],
+)
+@pytest.mark.parametrize(
+    "target,scalar",
+    [
+        (torch.ops.aten.add.Tensor, 0),
+        (torch.ops.aten.mul.Tensor, 1),
+    ],
+)
+def test_scalar_identity_requires_input_dtype_metadata(
+    dtype, out_dtype, expected_events, target, scalar
+) -> None:
+    without_metadata = _metadata_free_scalar_gm(target, scalar)
+    before = tuple(without_metadata.graph.nodes)
+    assert eliminate_aten_scalar_identities(without_metadata) == []
+    assert tuple(without_metadata.graph.nodes) == before
+
+    # With metadata the pass elides only when the input and output dtypes agree.
+    with_metadata = _scalar_identity_gm(
+        target, scalar, x_dtype=dtype, out_dtype=out_dtype
+    )
+    assert len(eliminate_aten_scalar_identities(with_metadata)) == expected_events
 
 
 def test_tensor_identity_elision_and_commutativity() -> None:

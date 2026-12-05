@@ -60,15 +60,49 @@ def test_backend_profiles_declare_if_and_scan_policy() -> None:
     for factory in (
         TargetBackendProfile.tensorrt_orin,
         TargetBackendProfile.tensorrt_thor,
-        TargetBackendProfile.qnn_htp,
     ):
         profile = factory()
         assert "If" in profile.supported_onnx_ops
+        assert "Identity" in profile.supported_onnx_ops
         assert profile.unroll_fixed_scan is True
+
+    qnn = TargetBackendProfile.qnn_htp()
+    assert "If" not in qnn.supported_onnx_ops
+    assert "Identity" in qnn.supported_onnx_ops
+    assert qnn.unroll_fixed_scan is True
 
     openvino = TargetBackendProfile.openvino_cpu()
     assert "If" in openvino.supported_onnx_ops
+    assert "Identity" in openvino.supported_onnx_ops
     assert openvino.unroll_fixed_scan is False
+
+
+class _CondOnlyModel(nn.Module):
+    """A ``cond`` whose branches simplify to an alias-breaking clone."""
+
+    def forward(self, pred: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+        return torch.cond(pred, lambda t: t + 0, lambda t: t * 1, (x,))
+
+
+def test_qnn_cond_export_strict_partition_refuses_if() -> None:
+    torch.manual_seed(109)
+    model = _CondOnlyModel().eval()
+    x = torch.randn(3, 4)
+    pred = torch.tensor(True)
+    inputs = (pred, x)
+
+    gm, _report = _simplify(model, inputs, None)
+
+    with pytest.raises(RuntimeError, match="single-EP partition") as excinfo:
+        markat.export_onnx(
+            gm,
+            inputs,
+            target_backend=TargetBackendProfile.qnn_htp(),
+            strict_single_partition=True,
+        )
+    message = str(excinfo.value)
+    assert "If" in message
+    assert "Identity" not in message
 
 
 def test_cond_and_bounded_scan_simplify_and_export_single_partition() -> None:

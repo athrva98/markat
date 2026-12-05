@@ -19,7 +19,16 @@ only identities that are proven from the node itself:
 Anything that could change semantics is refused and left untouched: calls with
 any keyword argument (``alpha=``/``rounding_mode=``/``out=``), non-literal
 Python operands, symbolic or missing shapes, broadcast expansion, dtype
-promotion, and integer true division (which returns a float tensor).
+promotion, missing input dtype metadata, and integer true division (which
+returns a float tensor).
+
+``torch.cond`` forbids a branch whose output aliases one of its inputs. When a
+removed identity is the branch's direct output and its surviving input is a
+branch placeholder, the pass inserts an alias-breaking ``clone`` so the branch
+still returns a fresh tensor and can be re-exported. Only that direct case is
+protected: a deeper view chain that still returns an alias of an input is left
+alone, so ``torch.export`` rejects it loudly at re-export rather than Markat
+silently miscompiling it.
 """
 
 from __future__ import annotations
@@ -180,28 +189,27 @@ def _tensor_identity(
 
 
 def _scalar_identity(node: fx.Node, surviving: fx.Node, kind: str, value: Any) -> bool:
-    """Whether a literal scalar identity is provably dtype preserving."""
+    """Whether a literal scalar identity is provably dtype preserving.
+
+    Metadata is required: without an input dtype, ``bool + 0``, integer
+    ``x + 0.0`` and integer true division can all change the result dtype, so an
+    unknown input dtype is refused rather than assumed to be a float.
+    """
     input_dtype = _dtype(surviving)
+    if input_dtype is None:
+        return False
     output_dtype = _dtype(node)
-    if (
-        isinstance(value, float)
-        and input_dtype is not None
-        and not (input_dtype.is_floating_point or input_dtype.is_complex)
+    if isinstance(value, float) and not (
+        input_dtype.is_floating_point or input_dtype.is_complex
     ):
         # A Python float literal promotes an integral tensor to a float dtype.
         return False
-    if (
-        input_dtype is not None
-        and output_dtype is not None
-        and output_dtype != input_dtype
-    ):
+    if output_dtype is not None and output_dtype != input_dtype:
         return False
     if kind == "div":
         # Integer true division returns a floating tensor, so ``x / 1`` is only
         # an identity for a real or complex input of the same output dtype.
-        if input_dtype is None or not (
-            input_dtype.is_floating_point or input_dtype.is_complex
-        ):
+        if not (input_dtype.is_floating_point or input_dtype.is_complex):
             return False
     return True
 

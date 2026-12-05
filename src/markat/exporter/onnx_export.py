@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import copy
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
@@ -99,6 +100,8 @@ class ONNXExportReport:
     onnx_path: Path | None
     model_size_bytes: int
     total_nodes: int
+    #: Top-level node counts only. Ops inside ``If``/``Loop``/``Scan`` subgraphs
+    #: are inspected recursively by the EP audit but are not merged here.
     op_histogram: dict[str, int] = field(default_factory=dict)
     num_quantize_nodes: int = 0
     num_dequantize_nodes: int = 0
@@ -143,28 +146,48 @@ class MultiRateBundleReport:
     ort_rollout_fidelity: FidelityMetrics | None = None
 
 
-def _audit_ep_partitions(
-    model_proto: onnx.ModelProto,
-    target_backend: TargetBackendProfile | None,
-) -> tuple[list[str], list[str], int]:
-    """Simulate ORT's greedy EP partitioner to detect hidden Accelerator<->CPU ping-pong splits."""
-    if target_backend is None:
-        return [], [], 1
+def _graph_attributes(node: onnx.NodeProto) -> Iterator[onnx.GraphProto]:
+    """Yield the graph-valued attributes (``If``/``Loop``/``Scan`` bodies) of ``node``."""
+    for attribute in node.attribute:
+        if attribute.type == onnx.AttributeProto.GRAPH:
+            yield attribute.g
+        elif attribute.type == onnx.AttributeProto.GRAPHS:
+            yield from attribute.graphs
 
-    unsupported: list[str] = []
-    nvdla_illegal: list[str] = []
+
+def _audit_graph(
+    graph: onnx.GraphProto,
+    target_backend: TargetBackendProfile,
+    unsupported: list[str],
+    nvdla_illegal: list[str],
+) -> tuple[int, bool, bool]:
+    """Audit one graph and recurse into its subgraphs.
+
+    Returns ``(partitions, local_unsupported, nested_unsupported)``:
+    ``partitions`` counts provider transitions among this graph's own nodes,
+    ``local_unsupported`` is true when one of those nodes is not on the EP, and
+    ``nested_unsupported`` is true when any recursively visited subgraph
+    contains an op the provider cannot run. Nested graphs are inspected for
+    unsupported/NVDLA-illegal op types but do not contribute their own node
+    transitions to the parent, because the parent control-flow node executes
+    them as a unit.
+    """
     partitions = 0
     current_on_ep: bool | None = None
+    local_unsupported = False
+    nested_unsupported = False
 
-    for node in model_proto.graph.node:
+    for node in graph.node:
         is_custom_markat = node.domain == "markat"
         if is_custom_markat:
             on_ep = target_backend.prefer_custom_sparse_plugin
         else:
             on_ep = node.op_type in target_backend.supported_onnx_ops
 
-        if not on_ep and node.op_type not in unsupported:
-            unsupported.append(node.op_type)
+        if not on_ep:
+            local_unsupported = True
+            if node.op_type not in unsupported:
+                unsupported.append(node.op_type)
 
         if target_backend.enable_nvdla_stem_checks and not is_custom_markat:
             if node.op_type not in target_backend.nvdla_legal_ops and node.op_type not in nvdla_illegal:
@@ -173,6 +196,40 @@ def _audit_ep_partitions(
         if current_on_ep is None or current_on_ep != on_ep:
             partitions += 1
             current_on_ep = on_ep
+
+        for subgraph in _graph_attributes(node):
+            _, sub_local, sub_nested = _audit_graph(
+                subgraph, target_backend, unsupported, nvdla_illegal
+            )
+            if sub_local or sub_nested:
+                nested_unsupported = True
+
+    return max(partitions, 1), local_unsupported, nested_unsupported
+
+
+def _audit_ep_partitions(
+    model_proto: onnx.ModelProto,
+    target_backend: TargetBackendProfile | None,
+) -> tuple[list[str], list[str], int]:
+    """Simulate ORT's greedy EP partitioner, including control-flow subgraphs.
+
+    Top-level provider transitions are counted exactly as before. When a
+    control-flow node (``If``/``Loop``/``Scan``) carries branch/body graphs, the
+    nodes inside those graphs are audited recursively: any op the provider
+    cannot execute is reported in ``unsupported_ep_ops`` and makes the audit
+    non-single-partition. A nested fallback adds one partition to the
+    top-level count.
+    """
+    if target_backend is None:
+        return [], [], 1
+
+    unsupported: list[str] = []
+    nvdla_illegal: list[str] = []
+    partitions, _local_unsupported, nested_unsupported = _audit_graph(
+        model_proto.graph, target_backend, unsupported, nvdla_illegal
+    )
+    if nested_unsupported:
+        partitions += 1
 
     return unsupported, nvdla_illegal, max(partitions, 1)
 
