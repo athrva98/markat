@@ -612,3 +612,260 @@ def test_dynamic_min_typical_max_is_non_decreasing() -> None:
         for mode in ("min", "typical", "max")
     ]
     assert flops == sorted(flops)
+
+
+def _module_cost(
+    module: nn.Module, input_shape: tuple[int, ...]
+) -> tuple[float, float, float]:
+    from markat.frontend.metadata import propagate_metadata
+
+    gm = fx.symbolic_trace(nn.Sequential(module).eval())
+    propagate_metadata(gm, (torch.randn(*input_shape),))
+    node = next(n for n in gm.graph.nodes if n.op == "call_module")
+    return RooflineCostModel().estimate_node_cost(node, dict(gm.named_modules()))
+
+
+@pytest.mark.parametrize(
+    ("module", "input_shape", "expected_flops"),
+    [
+        (nn.Conv1d(3, 8, 3, stride=2, padding=1, dilation=2), (2, 3, 16), 2 * 2 * 8 * 7 * 3 * 3),
+        (
+            nn.Conv3d(3, 8, 3, stride=2, padding=1),
+            (2, 3, 8, 10, 12),
+            2 * 2 * 8 * 4 * 5 * 6 * 3 * 27,
+        ),
+        (
+            nn.ConvTranspose2d(4, 6, 3, stride=2, padding=1, output_padding=1),
+            (2, 4, 8, 8),
+            2 * 2 * 4 * 8 * 8 * 6 * 9,
+        ),
+        (nn.Conv2d(4, 4, 3, padding=1, groups=4), (2, 4, 8, 8), 2 * 2 * 4 * 8 * 8 * 1 * 9),
+        (nn.Conv2d(4, 6, 3, padding=1, groups=2), (2, 4, 8, 8), 2 * 2 * 6 * 8 * 8 * 2 * 9),
+    ],
+)
+def test_conv_module_flops_are_exact(
+    module: nn.Module, input_shape: tuple[int, ...], expected_flops: float
+) -> None:
+    flops, mem, latency = _module_cost(module, input_shape)
+    assert flops == expected_flops
+    assert mem > 0
+    assert latency > 0
+
+
+@pytest.mark.parametrize(
+    ("module", "input_shape"),
+    [
+        (nn.GroupNorm(2, 4), (2, 4, 8, 8)),
+        (nn.InstanceNorm2d(4), (2, 4, 8, 8)),
+        (nn.RMSNorm(8), (2, 4, 8)),
+    ],
+)
+def test_new_norm_modules_use_norm_flop_constant(
+    module: nn.Module, input_shape: tuple[int, ...]
+) -> None:
+    flops, mem, _ = _module_cost(module, input_shape)
+    assert flops == 5.0 * math.prod(input_shape)
+    assert mem > 0
+
+
+def _function_cost(
+    module: nn.Module, example_inputs: tuple[torch.Tensor, ...], target: object
+) -> tuple[float, float, float]:
+    from markat.frontend.metadata import propagate_metadata
+
+    gm = fx.symbolic_trace(module.eval())
+    propagate_metadata(gm, example_inputs)
+    node = next(
+        n
+        for n in gm.graph.nodes
+        if n.op == "call_function" and n.target is target
+    )
+    return RooflineCostModel().estimate_node_cost(node, {})
+
+
+def test_interpolate_and_grid_sample_costs_are_work_proportional() -> None:
+    class Nearest(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return F.interpolate(x, size=(16, 16), mode="nearest")
+
+    class Bilinear(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return F.interpolate(x, size=(16, 16), mode="bilinear", align_corners=False)
+
+    class GridSample(nn.Module):
+        def forward(self, x: torch.Tensor, grid: torch.Tensor) -> torch.Tensor:
+            return F.grid_sample(x, grid, align_corners=False)
+
+    out_numel = 2 * 3 * 16 * 16
+    nearest_flops, nearest_mem, nearest_latency = _function_cost(
+        Nearest(), (torch.randn(2, 3, 8, 8),), F.interpolate
+    )
+    bilinear_flops, bilinear_mem, bilinear_latency = _function_cost(
+        Bilinear(), (torch.randn(2, 3, 8, 8),), F.interpolate
+    )
+    assert nearest_flops == 1.0 * out_numel
+    assert bilinear_flops == 4.0 * out_numel
+    assert bilinear_flops == 4.0 * nearest_flops
+    assert nearest_mem == bilinear_mem == (2 * 3 * 8 * 8 + out_numel) * 4
+    assert nearest_latency > 0 and bilinear_latency > 0
+
+    grid_numel = 2 * 3 * 5 * 6
+    grid_flops, grid_mem, grid_latency = _function_cost(
+        GridSample(),
+        (torch.randn(2, 3, 8, 8), torch.rand(2, 5, 6, 2) * 2 - 1),
+        F.grid_sample,
+    )
+    assert grid_flops == 8.0 * grid_numel
+    # Not the unknown-op one-flop-per-output fallback.
+    assert grid_flops != 1.0 * grid_numel
+    assert grid_mem > 0
+    assert grid_latency > 0
+
+
+def test_interpolate_positional_mode_and_missing_shape() -> None:
+    model = RooflineCostModel()
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    x.meta["markat_shape"] = (2, 3, 8, 8)
+    x.meta["markat_dtype"] = torch.float32
+    # size=None, scale_factor=2.0, mode passed positionally.
+    node = graph.call_function(F.interpolate, (x, None, 2.0, "nearest"))
+    node.meta["markat_shape"] = (2, 3, 16, 16)
+    node.meta["markat_dtype"] = torch.float32
+    graph.output(node)
+    fx.GraphModule(nn.Module(), graph)
+
+    assert model.estimate_node_cost(node, {})[0] == 1.0 * 2 * 3 * 16 * 16
+
+    # No output metadata: nothing to size the work from.
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    bare = graph.call_function(F.interpolate, (x, (16, 16)))
+    graph.output(bare)
+    fx.GraphModule(nn.Module(), graph)
+    assert model.estimate_node_cost(bare, {})[0] == 0.0
+
+
+def test_conv_cost_guards_without_metadata() -> None:
+    model = RooflineCostModel()
+
+    # Forward conv without output metadata models no FLOPs.
+    root = nn.Module()
+    root.conv = nn.Conv2d(3, 4, 3)  # type: ignore[attr-defined]
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    call = graph.call_module("conv", (x,))
+    graph.output(call)
+    gm = fx.GraphModule(root, graph)
+    assert model.estimate_node_cost(call, dict(gm.named_modules()))[0] == 0.0
+
+    # Transposed conv without input metadata models no FLOPs.
+    root = nn.Module()
+    root.conv = nn.ConvTranspose2d(4, 6, 3)  # type: ignore[attr-defined]
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    call = graph.call_module("conv", (x,))
+    graph.output(call)
+    gm = fx.GraphModule(root, graph)
+    assert model.estimate_node_cost(call, dict(gm.named_modules()))[0] == 0.0
+
+    # Transposed conv on an unsupported rank models no FLOPs.
+    root = nn.Module()
+    root.conv = nn.ConvTranspose2d(4, 6, 3)  # type: ignore[attr-defined]
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    x.meta["markat_shape"] = (2, 4, 8, 8, 8)
+    x.meta["markat_dtype"] = torch.float32
+    call = graph.call_module("conv", (x,))
+    call.meta["markat_shape"] = (2, 6, 16, 16, 16)
+    call.meta["markat_dtype"] = torch.float32
+    graph.output(call)
+    gm = fx.GraphModule(root, graph)
+    assert model.estimate_node_cost(call, dict(gm.named_modules()))[0] == 0.0
+
+
+def test_dynamic_conv_and_interpolate_flops_scale_with_bindings() -> None:
+    from markat.frontend.metadata import propagate_metadata
+
+    class Conv(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.conv = nn.Conv2d(3, 8, 3, padding=1)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.conv(x)
+
+    class Interp(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return F.interpolate(x, scale_factor=2, mode="nearest")
+
+    model = RooflineCostModel()
+    conv_gm = fx.symbolic_trace(Conv().eval())
+    propagate_metadata(
+        conv_gm,
+        (torch.randn(4, 3, 8, 8),),
+        dynamic_shapes={"x": {0: Dim("batch", min=1, max=8)}},
+    )
+    per_batch = 2 * 1 * 8 * 8 * 8 * 3 * 9
+    assert model.evaluate_graph(conv_gm, bindings={"batch": 1}).estimated_flops == per_batch
+    assert model.evaluate_graph(conv_gm, bindings={"batch": 8}).estimated_flops == 8 * per_batch
+
+    interp_gm = fx.symbolic_trace(Interp().eval())
+    propagate_metadata(
+        interp_gm,
+        (torch.randn(4, 3, 8, 8),),
+        dynamic_shapes={"x": {0: Dim("batch", min=1, max=8)}},
+    )
+    assert (
+        model.evaluate_graph(interp_gm, bindings={"batch": 2}).estimated_flops
+        == 1.0 * 2 * 3 * 16 * 16
+    )
+
+
+def test_interpolate_int_size_graph_flops() -> None:
+    from markat.frontend.metadata import propagate_metadata
+
+    class IntSize(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return F.interpolate(x, size=12, mode="nearest")
+
+    model = RooflineCostModel()
+    expected = 1.0 * 2 * 3 * 12 * 12
+
+    # Concrete ShapeProp path.
+    concrete_gm = fx.symbolic_trace(IntSize().eval())
+    propagate_metadata(concrete_gm, (torch.randn(2, 3, 8, 8),))
+    assert model.evaluate_graph(concrete_gm).estimated_flops == expected
+
+    # Dynamic path resolves the batch symbol at a concrete binding.
+    dynamic_gm = fx.symbolic_trace(IntSize().eval())
+    propagate_metadata(
+        dynamic_gm,
+        (torch.randn(2, 3, 8, 8),),
+        dynamic_shapes={"x": {0: Dim("batch", min=1, max=8)}},
+    )
+    assert (
+        model.evaluate_graph(dynamic_gm, bindings={"batch": 2}).estimated_flops
+        == expected
+    )
+
+
+def test_grid_sample_five_dimensional_cost_uses_output_shape() -> None:
+    from markat.frontend.metadata import _propagate_shapes_from_seeds
+
+    class GridSample5D(nn.Module):
+        def forward(self, x: torch.Tensor, grid: torch.Tensor) -> torch.Tensor:
+            return F.grid_sample(x, grid, align_corners=False)
+
+    gm = fx.symbolic_trace(GridSample5D().eval())
+    placeholders = [n for n in gm.graph.nodes if n.op == "placeholder"]
+    _propagate_shapes_from_seeds(
+        gm,
+        {placeholders[0]: (2, 3, 4, 8, 8), placeholders[1]: (2, 4, 5, 6, 3)},
+        placeholder_dtype_default=True,
+    )
+    node = next(
+        n for n in gm.graph.nodes if n.op == "call_function" and n.target is F.grid_sample
+    )
+    assert node.meta["markat_shape"] == (2, 3, 4, 5, 6)
+    assert RooflineCostModel().estimate_node_cost(node, {})[0] == 8.0 * 2 * 3 * 4 * 5 * 6

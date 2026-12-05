@@ -13,6 +13,7 @@ import sympy
 import torch
 import torch.fx as fx
 import torch.nn as nn
+import torch.nn.functional as F
 
 from markat.config import HardwareProfile
 from markat.ir.ops_registry import lookup_op
@@ -169,6 +170,94 @@ def extract_node_shape_dtype(node: fx.Node) -> tuple[tuple[Any, ...] | None, tor
     return None, None
 
 
+def _conv_module_flops(
+    mod: nn.Module,
+    in_shapes: list[tuple[int, ...]],
+    out_shape: tuple[Any, ...] | None,
+    bindings: DimBindings,
+) -> float:
+    """Exact multiply-accumulate FLOPs for convolution modules.
+
+    A forward convolution emits one contraction per output element, so its
+    count is indexed by the output spatial extent. A transposed convolution
+    instead emits one contraction per ``(input element, out-channel, tap)``,
+    so its count is indexed by the *input* spatial extent; indexing it by the
+    output would overcount by ``prod(stride)``. That input-extent count
+    includes taps that scatter outside the padded border and are discarded,
+    so it over-counts by up to those discarded border taps (this matches
+    PyTorch's own transposed-conv counter). ``groups`` divides the contracted
+    channel count, which makes a depthwise conv fall out naturally as
+    ``in_channels // groups == 1``.
+    """
+    if isinstance(mod, nn.ConvTranspose2d):
+        if not in_shapes:
+            return 0.0
+        in_shape = in_shapes[0]
+        if len(in_shape) != 4:
+            return 0.0
+        batch, c_in, h_in, w_in = in_shape
+        k_h, k_w = mod.kernel_size
+        return (
+            2.0
+            * batch
+            * c_in
+            * h_in
+            * w_in
+            * (mod.out_channels // mod.groups)
+            * k_h
+            * k_w
+        )
+    # Forward convolution: the caller has already selected one of Conv1d/2d/3d.
+    rank = len(mod.kernel_size)
+    if out_shape is None or len(out_shape) != rank + 2:
+        return 0.0
+    resolved = tuple(_resolve_dim_value(dim, bindings) for dim in out_shape)
+    batch, c_out = resolved[0], resolved[1]
+    spatial = resolved[2:]
+    return (
+        2.0
+        * batch
+        * c_out
+        * math.prod(spatial)
+        * (mod.in_channels // mod.groups)
+        * math.prod(mod.kernel_size)
+    )
+
+
+def _interpolate_flops(
+    node: fx.Node, out_shape: tuple[Any, ...] | None, bindings: DimBindings
+) -> float:
+    """Work-proportional FLOPs for ``F.interpolate``.
+
+    Nearest-neighbour (and area) resampling copies one source element per
+    output element. Every other mode blends a small neighbourhood; bilinear's
+    four-tap footprint is used as the documented per-element factor. The 4x
+    constant is a nearest/bilinear-scope approximation: bicubic and trilinear
+    have larger footprints and are underestimated. Memory traffic keeps the
+    default input-read + output-write accounting.
+    """
+    out_numel = _numel_from_shape(out_shape, bindings=bindings)
+    mode = node.kwargs.get("mode")
+    if mode is None and len(node.args) >= 4:
+        mode = node.args[3]
+    taps = 1.0 if str(mode or "nearest") in ("nearest", "nearest-exact", "area") else 4.0
+    return taps * float(out_numel)
+
+
+def _grid_sample_flops(
+    out_shape: tuple[Any, ...] | None, bindings: DimBindings
+) -> float:
+    """Work-proportional FLOPs for ``F.grid_sample``.
+
+    Bilinear sampling gathers four neighbours and blends them, which is
+    modelled as eight flops per output element including the interpolation
+    weights. The 8x constant is a bilinear-scope approximation: bicubic
+    sampling uses more taps and is underestimated. Memory traffic keeps the
+    default input + grid read + output write accounting.
+    """
+    return 8.0 * float(_numel_from_shape(out_shape, bindings=bindings))
+
+
 class RooflineCostModel:
     """Estimates FLOPs, memory traffic, parameter bytes, and roofline latency."""
 
@@ -259,22 +348,8 @@ class RooflineCostModel:
                 elif isinstance(submod, nn.Linear):
                     batch_tokens = math.prod(in_shapes[0][:-1]) if in_shapes else 1
                     flops = 2.0 * batch_tokens * submod.in_features * submod.out_features
-                elif isinstance(submod, nn.Conv2d):
-                    if out_shape is not None and len(out_shape) == 4:
-                        b, c_out, h_out, w_out = (
-                            _resolve_dim_value(x, resolved) for x in out_shape
-                        )
-                        k_h, k_w = submod.kernel_size
-                        flops = (
-                            2.0
-                            * b
-                            * c_out
-                            * h_out
-                            * w_out
-                            * (submod.in_channels // submod.groups)
-                            * k_h
-                            * k_w
-                        )
+                elif isinstance(submod, (nn.Conv1d, nn.Conv2d, nn.Conv3d, nn.ConvTranspose2d)):
+                    flops = _conv_module_flops(submod, in_shapes, out_shape, resolved)
                 elif isinstance(submod, nn.MultiheadAttention):
                     # Q, K, V, Out projections + dense QK^T and Score*V
                     if in_shapes:
@@ -290,7 +365,17 @@ class RooflineCostModel:
                         attn_flops = 4.0 * bsz * seq_q * seq_k * d
                         # Add explicit mask traffic if 4th/attn_mask arg is passed
                         flops = proj_flops + attn_flops
-                elif isinstance(submod, (nn.LayerNorm, nn.BatchNorm1d, nn.BatchNorm2d)):
+                elif isinstance(
+                    submod,
+                    (
+                        nn.LayerNorm,
+                        nn.BatchNorm1d,
+                        nn.BatchNorm2d,
+                        nn.GroupNorm,
+                        nn.InstanceNorm2d,
+                        nn.RMSNorm,
+                    ),
+                ):
                     flops = 5.0 * _numel_from_shape(out_shape, bindings=resolved)
                 else:
                     flops = float(_numel_from_shape(out_shape, bindings=resolved))
@@ -304,7 +389,12 @@ class RooflineCostModel:
             # name-string classification this replaces.
             descriptor = lookup_op(node)
             op_name = descriptor.name if descriptor is not None else None
-            if op_name in ("matmul", "mm", "bmm", "addmm"):
+            target_name = getattr(node.target, "__name__", str(node.target))
+            if node.target is F.interpolate or target_name == "interpolate":
+                flops = _interpolate_flops(node, out_shape, resolved)
+            elif node.target is F.grid_sample or target_name == "grid_sample":
+                flops = _grid_sample_flops(out_shape, resolved)
+            elif op_name in ("matmul", "mm", "bmm", "addmm"):
                 if op_name == "addmm" and len(in_shapes) >= 3:
                     flops = self.matmul_flops(in_shapes[1], in_shapes[2])
                 elif len(in_shapes) >= 2:

@@ -50,6 +50,148 @@ def _broadcast_shapes(
     return tuple(longer[:diff]) + tuple(reversed(out))
 
 
+def _spatial_tuple(value: Any, rank: int) -> tuple[Any, ...]:
+    """Normalise an int or a length-``rank`` sequence to a ``rank``-tuple."""
+    if isinstance(value, (tuple, list)):
+        return tuple(value)
+    return (value,) * rank
+
+
+def _conv_out_dim(size: Any, kernel: Any, stride: Any, padding: Any, dilation: Any) -> Any:
+    """Single spatial dimension of a forward convolution.
+
+    Uses exact floor division, which sympy applies to symbolic dimensions as
+    ``floor(...)`` so a declared dynamic axis stays symbolic instead of being
+    forced to an int.
+    """
+    if isinstance(padding, str):
+        if padding == "same":
+            if isinstance(size, int) and isinstance(stride, int):
+                return -(-size // stride)
+            return sympy.ceiling(sympy.sympify(size) / int(stride))
+        # "valid" (the only other accepted spelling) means no padding.
+        padding = 0
+    return (size + 2 * padding - dilation * (kernel - 1) - 1) // stride + 1
+
+
+def _conv_transpose_out_dim(
+    size: Any,
+    kernel: Any,
+    stride: Any,
+    padding: Any,
+    dilation: Any,
+    output_padding: Any,
+) -> Any:
+    """Single spatial dimension of a transposed convolution."""
+    return (size - 1) * stride - 2 * padding + dilation * (kernel - 1) + output_padding + 1
+
+
+def _conv_output_shape(
+    mod: nn.Module, in_shape: tuple[Any, ...]
+) -> tuple[Any, ...] | None:
+    """Exact output shape for the supported convolution modules, or ``None``.
+
+    ``None`` means the input rank does not match the module, so the caller
+    keeps the input shape rather than fabricating one.
+    """
+    if isinstance(mod, nn.ConvTranspose2d):
+        if len(in_shape) != 4:
+            return None
+        out_spatial = tuple(
+            _conv_transpose_out_dim(size, kernel, stride, padding, dilation, output_padding)
+            for size, kernel, stride, padding, dilation, output_padding in zip(
+                in_shape[2:],
+                mod.kernel_size,
+                mod.stride,
+                mod.padding,
+                mod.dilation,
+                mod.output_padding,
+            )
+        )
+        return (in_shape[0], mod.out_channels) + out_spatial
+    # Forward convolution: the caller has already selected one of Conv1d/2d/3d.
+    rank = len(mod.kernel_size)
+    if len(in_shape) != rank + 2:
+        return None
+    kernel = _spatial_tuple(mod.kernel_size, rank)
+    stride = _spatial_tuple(mod.stride, rank)
+    dilation = _spatial_tuple(mod.dilation, rank)
+    padding = _spatial_tuple(mod.padding, rank)
+    out_spatial = tuple(
+        _conv_out_dim(size, k, s, p, d)
+        for size, k, s, p, d in zip(in_shape[2:], kernel, stride, padding, dilation)
+    )
+    return (in_shape[0], mod.out_channels) + out_spatial
+
+
+def _scale_dim(dim: Any, scale: Any) -> Any:
+    """Resolve ``floor(dim * scale)`` for a concrete or symbolic dimension."""
+    ratio = sympy.Rational(scale)
+    if isinstance(dim, int):
+        return int(sympy.floor(dim * ratio))
+    return sympy.floor(sympy.sympify(dim) * ratio)
+
+
+def _interpolate_output_shape(
+    in_shape: tuple[Any, ...], size: Any, scale_factor: Any
+) -> tuple[Any, ...]:
+    """Exact spatial output shape for ``F.interpolate``.
+
+    ``size`` wins over ``scale_factor`` exactly as in PyTorch. When neither is
+    provided, or the rank is unsupported, the input shape is left unchanged so
+    metadata propagation never invents a shape for an invalid call.
+    """
+    if len(in_shape) < 3:
+        return tuple(in_shape)
+    spatial = in_shape[2:]
+    if size is not None:
+        if isinstance(size, int):
+            # PyTorch expands a scalar ``size`` to every spatial dimension.
+            size = (size,) * len(spatial)
+        try:
+            new_spatial = tuple(size)
+        except TypeError:
+            return tuple(in_shape)
+        if len(new_spatial) != len(spatial):
+            return tuple(in_shape)
+        return tuple(in_shape[:2]) + new_spatial
+    if scale_factor is not None:
+        if isinstance(scale_factor, (tuple, list)):
+            scales = tuple(scale_factor)
+            if len(scales) != len(spatial):
+                return tuple(in_shape)
+        else:
+            scales = (scale_factor,) * len(spatial)
+        return tuple(in_shape[:2]) + tuple(
+            _scale_dim(dim, scale) for dim, scale in zip(spatial, scales)
+        )
+    return tuple(in_shape)
+
+
+def _grid_sample_output_shape(
+    in_shape: tuple[Any, ...], grid_shape: tuple[Any, ...] | None
+) -> tuple[Any, ...]:
+    """Output shape of ``F.grid_sample``, or the input shape when malformed.
+
+    A 4-D input pairs with a 4-D grid ending in 2 coordinates and yields
+    ``(N, C, H_out, W_out)``; a 5-D input pairs with a 5-D grid ending in 3
+    coordinates and yields ``(N, C, D_out, H_out, W_out)``. Any other rank or
+    trailing-coordinate count is left untouched rather than guessed at.
+    """
+    if grid_shape is not None:
+        if len(in_shape) == 4 and len(grid_shape) == 4 and grid_shape[-1] == 2:
+            return (in_shape[0], in_shape[1], grid_shape[1], grid_shape[2])
+        if len(in_shape) == 5 and len(grid_shape) == 5 and grid_shape[-1] == 3:
+            return (
+                in_shape[0],
+                in_shape[1],
+                grid_shape[1],
+                grid_shape[2],
+                grid_shape[3],
+            )
+    return tuple(in_shape)
+
+
 def _fresh_symbol(counter: list[int], reserved: set[str]) -> sympy.Symbol:
     """Return a fresh positive integer symbol not present in `reserved`."""
     while True:
@@ -186,16 +328,18 @@ def _propagate_shapes_from_seeds(
             if isinstance(mod, nn.Linear) and in_shape is not None:
                 node.meta["markat_shape"] = tuple(in_shape[:-1]) + (mod.out_features,)
                 node.meta["markat_dtype"] = mod.weight.dtype
-            elif isinstance(mod, nn.Conv2d) and in_shape is not None and len(in_shape) == 4:
-                b, _, h, w = in_shape
-                kh, kw = mod.kernel_size
-                sh, sw = mod.stride
-                ph, pw = mod.padding if isinstance(mod.padding, tuple) else (mod.padding, mod.padding)
-                dh, dw = mod.dilation
-                hout = (h + 2 * ph - dh * (kh - 1) - 1) // sh + 1
-                wout = (w + 2 * pw - dw * (kw - 1) - 1) // sw + 1
-                node.meta["markat_shape"] = (b, mod.out_channels, hout, wout)
-                node.meta["markat_dtype"] = mod.weight.dtype
+            elif isinstance(mod, (nn.Conv1d, nn.Conv2d, nn.Conv3d, nn.ConvTranspose2d)) and in_shape is not None:
+                conv_shape = _conv_output_shape(mod, in_shape)
+                if conv_shape is not None:
+                    node.meta["markat_shape"] = conv_shape
+                    node.meta["markat_dtype"] = mod.weight.dtype
+                else:
+                    node.meta["markat_shape"] = in_shape
+                    node.meta["markat_dtype"] = in_dtype
+            elif isinstance(mod, (nn.GroupNorm, nn.InstanceNorm2d, nn.RMSNorm)) and in_shape is not None:
+                node.meta["markat_shape"] = tuple(in_shape)
+                weight = getattr(mod, "weight", None)
+                node.meta["markat_dtype"] = weight.dtype if weight is not None else in_dtype
             elif isinstance(mod, nn.MultiheadAttention) and in_shape is not None:
                 node.meta["markat_shape"] = in_shape
                 node.meta["markat_dtype"] = in_dtype
@@ -242,6 +386,24 @@ def _propagate_shapes_from_seeds(
             elif tname == "permute" and s0 is not None:
                 dims = node.args[1] if isinstance(node.args[1], (tuple, list)) else node.args[1:]
                 node.meta["markat_shape"] = tuple(s0[int(d)] for d in dims)
+                node.meta["markat_dtype"] = dt0
+            elif node.target is F.interpolate or tname == "interpolate":
+                size = node.kwargs.get("size")
+                if size is None and len(node.args) >= 2:
+                    size = node.args[1]
+                scale_factor = node.kwargs.get("scale_factor")
+                if scale_factor is None and len(node.args) >= 3:
+                    scale_factor = node.args[2]
+                node.meta["markat_shape"] = (
+                    _interpolate_output_shape(s0, size, scale_factor)
+                    if s0 is not None
+                    else None
+                )
+                node.meta["markat_dtype"] = dt0
+            elif node.target is F.grid_sample or tname == "grid_sample":
+                node.meta["markat_shape"] = (
+                    _grid_sample_output_shape(s0, s1) if s0 is not None else None
+                )
                 node.meta["markat_dtype"] = dt0
             else:
                 node.meta["markat_shape"] = s0

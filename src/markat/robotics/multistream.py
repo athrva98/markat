@@ -23,10 +23,14 @@ _BATCH_EQUIVARIANT_MODULES = (
     nn.Conv1d,
     nn.Conv2d,
     nn.Conv3d,
+    nn.ConvTranspose2d,
     nn.BatchNorm1d,
     nn.BatchNorm2d,
     nn.BatchNorm3d,
+    nn.GroupNorm,
+    nn.InstanceNorm2d,
     nn.LayerNorm,
+    nn.RMSNorm,
     nn.Linear,
     nn.ReLU,
     nn.GELU,
@@ -39,6 +43,10 @@ _BATCH_EQUIVARIANT_MODULES = (
     nn.Flatten,
 )
 
+# `F.grid_sample` is deliberately absent: the zipper batches a single tensor
+# input per group, but grid_sample needs both `input` and `grid` zippered
+# along the batch axis. Batching only `input` while reusing one grid would
+# silently compute the wrong streams, so it stays unvectorized.
 _BATCH_EQUIVARIANT_FUNCTIONS = {
     torch.relu,
     F.relu,
@@ -47,6 +55,7 @@ _BATCH_EQUIVARIANT_FUNCTIONS = {
     torch.sigmoid,
     torch.tanh,
     torch.flatten,
+    F.interpolate,
 }
 
 
