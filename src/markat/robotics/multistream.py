@@ -121,7 +121,7 @@ _GRID_SAMPLE_OPTION_NAMES = ("mode", "padding_mode", "align_corners")
 def _grid_sample_options(node: fx.Node) -> tuple[Any, Any, Any]:
     """Normalize positional and keyword sampling options used for grouping."""
     values: list[Any] = ["bilinear", "zeros", None]
-    for idx, value in enumerate(node.args[2:]):
+    for idx, value in enumerate(node.args[2:5]):
         values[idx] = value
     for idx, name in enumerate(_GRID_SAMPLE_OPTION_NAMES):
         if name in node.kwargs:
@@ -147,7 +147,11 @@ def _grid_sample_group_key(node: fx.Node) -> tuple[Any, ...] | None:
     """Group key for isomorphic ``F.grid_sample`` calls, or None when not batchable."""
     if node.op != "call_function" or node.target is not F.grid_sample:
         return None
+    if len(node.args) < 2:
+        return None
     inp, grid = node.args[0], node.args[1]
+    if not isinstance(inp, fx.Node) or not isinstance(grid, fx.Node):
+        return None
     in_shape, in_dtype = extract_node_shape_dtype(inp)
     grid_shape, grid_dtype = extract_node_shape_dtype(grid)
     if in_shape is None or grid_shape is None:

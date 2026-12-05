@@ -13,6 +13,7 @@ import torch.nn.functional as F
 
 from markat.frontend.metadata import propagate_metadata
 from markat.robotics.multistream import (
+    _grid_sample_group_key,
     _grid_sample_options,
     _try_unwrap_split_sequence,
     vectorize_isomorphic_streams,
@@ -514,6 +515,67 @@ def test_grid_sample_options_accepts_raw_positional_arguments() -> None:
     ga = graph.placeholder("ga")
     node = graph.call_function(F.grid_sample, (a, ga, "nearest", "border", True))
     assert _grid_sample_options(node) == ("nearest", "border", True)
+
+
+def test_grid_sample_options_ignores_extra_trailing_positional_arguments() -> None:
+    root = nn.Module()
+    graph = fx.Graph()
+    a = graph.placeholder("a")
+    ga = graph.placeholder("ga")
+    node = graph.call_function(
+        F.grid_sample, (a, ga, "bilinear", "zeros", False, "extra")
+    )
+    assert _grid_sample_options(node) == ("bilinear", "zeros", False)
+
+
+def test_grid_sample_refuses_grid_supplied_as_keyword() -> None:
+    root = nn.Module()
+    graph = fx.Graph()
+    a = graph.placeholder("a")
+    ga = graph.placeholder("ga")
+    calls = [graph.call_function(F.grid_sample, (a,), {"grid": ga}) for _ in range(2)]
+    graph.output(tuple(calls))
+    gm = fx.GraphModule(root, graph)
+    for call in calls:
+        assert _grid_sample_group_key(call) is None
+    assert vectorize_isomorphic_streams(gm) == []
+    assert len(_grid_sample_calls(gm)) == 2
+
+
+def test_grid_sample_refuses_raw_tensor_operand() -> None:
+    root = nn.Module()
+    graph = fx.Graph()
+    a = graph.placeholder("a")
+    grid = torch.rand(2, 5, 6, 2) * 2 - 1
+    calls = [graph.call_function(F.grid_sample, (a, grid)) for _ in range(2)]
+    graph.output(tuple(calls))
+    gm = fx.GraphModule(root, graph)
+    for call in calls:
+        assert _grid_sample_group_key(call) is None
+    assert vectorize_isomorphic_streams(gm) == []
+    assert len(_grid_sample_calls(gm)) == 2
+
+
+def test_grid_sample_refuses_shared_input() -> None:
+    torch.manual_seed(15)
+
+    class SharedInput(nn.Module):
+        def forward(
+            self, a: torch.Tensor, ga: torch.Tensor, gb: torch.Tensor
+        ) -> torch.Tensor:
+            return F.grid_sample(a, ga, align_corners=False) + F.grid_sample(
+                a, gb, align_corners=False
+            )
+
+    gm = fx.symbolic_trace(SharedInput().eval())
+    inputs = [
+        torch.randn(2, 3, 8, 8),
+        torch.rand(2, 5, 6, 2) * 2 - 1,
+        torch.rand(2, 5, 6, 2) * 2 - 1,
+    ]
+    propagate_metadata(gm, tuple(inputs))
+    assert vectorize_isomorphic_streams(gm) == []
+    assert len(_grid_sample_calls(gm)) == 2
 
 
 def test_grid_sample_refuses_malformed_rank_or_coordinates() -> None:
