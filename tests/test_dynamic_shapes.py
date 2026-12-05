@@ -8,11 +8,12 @@ import onnxruntime as ort
 import pytest
 import torch
 import torch.nn as nn
+import torchvision
 from torch.export import Dim
 
 import markat
 import markat.frontend.ingest as ingest_mod
-from markat.config import QuantizationConfig, SimplificationConfig
+from markat.config import QuantizationConfig, SimplificationConfig, StructuralConfig
 from markat.exporter.onnx_export import export_onnx
 from markat.frontend.ingest import ingest_model
 
@@ -28,10 +29,39 @@ class _MLP(nn.Module):
         return self.fc2(self.act(self.fc1(x)))
 
 
+class _TwoInputSeqModel(nn.Module):
+    """Per-token features plus a per-time-step sequence, both batched."""
+
+    def __init__(self, dim: int = 8) -> None:
+        super().__init__()
+        self.proj = nn.Linear(dim, dim)
+
+    def forward(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        # x: (batch, dim), y: (batch, seq, dim) -> (batch, seq, dim)
+        return x.unsqueeze(1) + self.proj(y)
+
+
 def _quantization_off_config(frontend: str = "auto") -> SimplificationConfig:
     return SimplificationConfig(
         frontend=frontend,  # type: ignore[arg-type]
         quantization=QuantizationConfig(enabled=False),
+    )
+
+
+def _real_model_config() -> SimplificationConfig:
+    """Quantization off; weight-value-dependent structure passes off.
+
+    This mirrors the golden real-model suite: block-diagonal and low-rank SVD
+    detection depend on weight *values*, so leaving them on would make the
+    random-weight graph depend on sampled weights rather than on architecture.
+    """
+    return SimplificationConfig(
+        quantization=QuantizationConfig(enabled=False),
+        structural=StructuralConfig(
+            enabled=True,
+            enable_block_diagonal_linear=False,
+            enable_low_rank_svd=False,
+        ),
     )
 
 
@@ -75,6 +105,142 @@ def test_dynamic_batch_axis_survives_serialization_and_ort_parity(tmp_path) -> N
         with torch.no_grad():
             expected = model(x).numpy()
         actual = session.run(None, {input_name: x.numpy()})[0]
+        np.testing.assert_allclose(actual, expected, rtol=0.0, atol=1e-5)
+
+
+def test_vit_dynamic_batch_single_export_runs_at_1_4_8(tmp_path) -> None:
+    """A ViT exports once with a ``batch`` axis and serves B=1/4/8 from that file.
+
+    ``torchvision`` zero-initializes the classifier head, which would make an
+    output-parity check vacuous (everything is zero regardless of the weights).
+    Re-initialize only the head so the numerical comparison exercises the
+    patch embedding, transformer blocks and classification head.
+    """
+    torch.manual_seed(530)
+    model = torchvision.models.vit_b_32(weights=None, image_size=128).eval()
+    with torch.no_grad():
+        torch.nn.init.normal_(model.heads.head.weight, std=0.02)
+        torch.nn.init.zeros_(model.heads.head.bias)
+
+    example = torch.randn(1, 3, 128, 128)
+    batch = Dim("batch", min=1, max=8)
+    config = _real_model_config()
+
+    gm, report = markat.simplify(
+        model,
+        example_inputs=example,
+        config=config,
+        dynamic_shapes={"x": {0: batch}},
+    )
+
+    # Before/after cost telemetry is populated and simplification did not
+    # increase the operation count for the typical (example) batch.
+    assert report.before.num_call_ops > 0
+    assert report.after.num_call_ops > 0
+    assert report.before.estimated_flops > 0
+    assert report.after.estimated_flops > 0
+    assert report.after.num_call_ops <= report.before.num_call_ops
+    assert report.rewrites
+
+    lo, typical, hi = gm.meta["markat_dim_bounds"]["batch"]
+    assert (lo, hi) == (1, 8)
+    # The example batch (1) lies inside [1, 8], so it is the typical value.
+    assert typical == 1
+
+    onnx_path = tmp_path / "vit_dynamic_batch.onnx"
+    proto, export_report = export_onnx(
+        gm,
+        example,
+        output_path=onnx_path,
+        dynamic_shapes={"x": {0: batch}},
+    )
+
+    loaded = onnx.load(str(onnx_path))
+    input_dims = loaded.graph.input[0].type.tensor_type.shape.dim
+    assert input_dims[0].dim_param == "batch"
+    assert not input_dims[0].dim_value
+    assert [dim.dim_value for dim in input_dims[1:]] == [3, 128, 128]
+    assert _dim0(proto).dim_param == "batch"
+    assert export_report.onnx_checker_passed
+    assert export_report.ort_fidelity is not None
+
+    # One session, created from the file: no re-export per batch size.
+    session = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+    assert session.get_inputs()[0].shape[0] == "batch"
+    input_name = session.get_inputs()[0].name
+    for batch_size in (1, 4, 8):
+        x = torch.randn(batch_size, 3, 128, 128)
+        with torch.no_grad():
+            expected = model(x).numpy()
+        actual = session.run(None, {input_name: x.numpy()})[0]
+        assert actual.shape == expected.shape
+        assert actual.dtype == np.float32
+        # FP32 ViT: cross-runtime drift is far below this bound (observed
+        # max abs error ~6e-6), so 1e-4 keeps a real numerical guarantee.
+        np.testing.assert_allclose(actual, expected, rtol=1e-4, atol=1e-4)
+
+
+def test_multiple_named_dynamic_axes_preserved_across_two_inputs(tmp_path) -> None:
+    torch.manual_seed(531)
+    model = _TwoInputSeqModel().eval()
+    example = (torch.randn(4, 8), torch.randn(4, 16, 8))
+    batch = Dim("batch", min=1, max=8)
+    seq = Dim("seq", min=4, max=64)
+    dynamic_shapes = {"x": {0: batch}, "y": {0: batch, 1: seq}}
+
+    gm, report = markat.simplify(
+        model,
+        example_inputs=example,
+        config=_real_model_config(),
+        dynamic_shapes=dynamic_shapes,
+    )
+
+    bounds = gm.meta["markat_dim_bounds"]
+    assert bounds["batch"] == (1, 4, 8)
+    assert bounds["seq"] == (4, 16, 64)
+    assert report.before.num_call_ops > 0
+    assert report.after.num_call_ops > 0
+
+    onnx_path = tmp_path / "multi_axis.onnx"
+    proto, export_report = export_onnx(
+        gm,
+        example,
+        output_path=onnx_path,
+        dynamic_shapes=dynamic_shapes,
+    )
+    assert export_report.onnx_checker_passed
+
+    loaded = onnx.load(str(onnx_path))
+    shapes = {
+        inp.name: inp.type.tensor_type.shape.dim for inp in loaded.graph.input
+    }
+    assert shapes["x"][0].dim_param == "batch"
+    assert not shapes["x"][0].dim_value
+    assert shapes["x"][1].dim_value == 8
+    assert shapes["y"][0].dim_param == "batch"
+    assert not shapes["y"][0].dim_value
+    assert shapes["y"][1].dim_param == "seq"
+    assert not shapes["y"][1].dim_value
+    assert shapes["y"][2].dim_value == 8
+
+    session = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+    ort_inputs = {meta.name: meta for meta in session.get_inputs()}
+    x_name = next(name for name, meta in ort_inputs.items() if len(meta.shape) == 2)
+    y_name = next(name for name, meta in ort_inputs.items() if len(meta.shape) == 3)
+    assert ort_inputs[x_name].shape == ["batch", 8]
+    assert ort_inputs[y_name].shape == ["batch", "seq", 8]
+
+    # Interrogate both declared intervals and combinations in between from the
+    # same artifact; the example shapes (4, 16) are inside both ranges.
+    for batch_size, seq_len in ((1, 4), (1, 64), (8, 4), (8, 64), (4, 16)):
+        x = torch.randn(batch_size, 8)
+        y = torch.randn(batch_size, seq_len, 8)
+        with torch.no_grad():
+            expected = model(x, y).numpy()
+        actual = session.run(None, {x_name: x.numpy(), y_name: y.numpy()})[0]
+        assert actual.shape == (batch_size, seq_len, 8)
+        # Observed FP32 error is ~5e-7; assert a tighter bound than the ViT
+        # parity test because this graph is a single matmul plus broadcast add.
         np.testing.assert_allclose(actual, expected, rtol=0.0, atol=1e-5)
 
 
