@@ -14,6 +14,7 @@ from torch.export import Dim
 
 from markat.frontend.metadata import (
     _broadcast_shapes,
+    _conv_out_dim,
     _example_shapes,
     _max_optional,
     _min_optional,
@@ -405,3 +406,308 @@ def test_metadata_private_helpers_cover_edge_bounds() -> None:
     assert _min_optional(None, 5) is None
     assert _max_optional(None, 5) is None
     assert _parse_dynamic_shapes(fx.GraphModule(nn.Module(), fx.Graph()), {}) == {}
+
+
+def _conv_node(gm: fx.GraphModule) -> fx.Node:
+    return next(node for node in gm.graph.nodes if node.op == "call_module")
+
+
+def _single_module_graph(module: nn.Module) -> tuple[fx.GraphModule, fx.Node, fx.Node]:
+    root = nn.Module()
+    root.op = module  # type: ignore[attr-defined]
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    call = graph.call_module("op", (x,))
+    graph.output(call)
+    return fx.GraphModule(root, graph), x, call
+
+
+def _seeded_module_shape(
+    module: nn.Module, input_shape: tuple[int, ...]
+) -> tuple[tuple[int, ...], torch.dtype]:
+    """Run the symbolic (example-free) path so the shape formulas execute."""
+    gm, x, call = _single_module_graph(module)
+    _propagate_shapes_from_seeds(gm, {x: input_shape}, placeholder_dtype_default=True)
+    shape = call.meta["markat_shape"]
+    assert shape is not None
+    return tuple(shape), call.meta["markat_dtype"]
+
+
+def _seeded_function_shape(
+    module: nn.Module,
+    input_shapes: tuple[tuple[int, ...], ...],
+    target: object,
+) -> tuple[tuple[int, ...], torch.dtype]:
+    """Trace, then re-run symbolic propagation so the op formula executes."""
+    gm = fx.symbolic_trace(module.eval())
+    placeholders = [n for n in gm.graph.nodes if n.op == "placeholder"]
+    _propagate_shapes_from_seeds(
+        gm, dict(zip(placeholders, input_shapes)), placeholder_dtype_default=True
+    )
+    node = next(
+        n for n in gm.graph.nodes if n.op == "call_function" and n.target is target
+    )
+    shape = node.meta["markat_shape"]
+    assert shape is not None
+    return tuple(shape), node.meta["markat_dtype"]
+
+
+@pytest.mark.parametrize(
+    ("module", "input_shape", "expected"),
+    [
+        (nn.Conv1d(3, 8, 3, stride=2, padding=1, dilation=2), (2, 3, 16), (2, 8, 7)),
+        (nn.Conv3d(3, 8, 3, stride=2, padding=1), (2, 3, 8, 10, 12), (2, 8, 4, 5, 6)),
+        (
+            nn.ConvTranspose2d(4, 6, 3, stride=2, padding=1, output_padding=1),
+            (2, 4, 8, 8),
+            (2, 6, 16, 16),
+        ),
+        (nn.Conv2d(4, 4, 3, padding=1, groups=4), (2, 4, 8, 8), (2, 4, 8, 8)),
+        (nn.Conv2d(3, 4, 3, padding=1), (2, 3, 8, 8), (2, 4, 8, 8)),
+    ],
+)
+def test_conv_module_output_shapes(
+    module: nn.Module, input_shape: tuple[int, ...], expected: tuple[int, ...]
+) -> None:
+    shape, dtype = _seeded_module_shape(module, input_shape)
+    assert shape == expected
+    assert dtype is module.weight.dtype
+
+
+def test_conv_string_padding_and_rank_mismatch() -> None:
+    shape, _ = _seeded_module_shape(nn.Conv2d(3, 4, 3, padding="same"), (2, 3, 8, 8))
+    assert shape == (2, 4, 8, 8)
+
+    shape, _ = _seeded_module_shape(nn.Conv2d(3, 4, 3, padding="valid"), (2, 3, 8, 8))
+    assert shape == (2, 4, 6, 6)
+
+    # A rank the module cannot consume keeps the input shape instead of
+    # fabricating a convolution output.
+    gm, x, call = _single_module_graph(nn.Conv2d(3, 4, 3))
+    _propagate_shapes_from_seeds(gm, {x: (2, 3, 8)}, placeholder_dtype_default=True)
+    assert call.meta["markat_shape"] == (2, 3, 8)
+
+    gm, x, call = _single_module_graph(nn.ConvTranspose2d(4, 6, 3))
+    _propagate_shapes_from_seeds(gm, {x: (2, 4, 8)}, placeholder_dtype_default=True)
+    assert call.meta["markat_shape"] == (2, 4, 8)
+
+
+def test_conv_out_dim_padding_modes_are_exact() -> None:
+    height = sympy.Symbol("height", integer=True, positive=True)
+    assert _conv_out_dim(8, 3, 1, "same", 1) == 8
+    assert _conv_out_dim(8, 3, 2, "same", 1) == 4
+    assert _conv_out_dim(height, 3, 1, "same", 1) == sympy.ceiling(height)
+    assert _conv_out_dim(8, 3, 1, "valid", 1) == 6
+
+
+@pytest.mark.parametrize(
+    ("module", "input_shape"),
+    [
+        (nn.GroupNorm(2, 4), (2, 4, 8, 8)),
+        (nn.InstanceNorm2d(4), (2, 4, 8, 8)),
+        (nn.RMSNorm(8), (2, 4, 8)),
+    ],
+)
+def test_norm_modules_preserve_shape(
+    module: nn.Module, input_shape: tuple[int, ...]
+) -> None:
+    shape, dtype = _seeded_module_shape(module, input_shape)
+    assert shape == input_shape
+    weight = getattr(module, "weight", None)
+    assert dtype is (weight.dtype if weight is not None else torch.float32)
+
+
+def test_norm_module_dtype_follows_weight_then_input() -> None:
+    gm, x, call = _single_module_graph(nn.GroupNorm(2, 4).to(torch.float16))
+    _propagate_shapes_from_seeds(gm, {x: (2, 4, 8, 8)}, placeholder_dtype_default=True)
+    assert call.meta["markat_shape"] == (2, 4, 8, 8)
+    assert call.meta["markat_dtype"] is torch.float16
+
+    # InstanceNorm2d defaults to affine=False, so its dtype falls back to the
+    # input dtype rather than a parameter that does not exist.
+    gm, x, call = _single_module_graph(nn.InstanceNorm2d(4))
+    _propagate_shapes_from_seeds(gm, {x: (2, 4, 8, 8)}, placeholder_dtype_default=True)
+    assert call.meta["markat_shape"] == (2, 4, 8, 8)
+    assert call.meta["markat_dtype"] is torch.float32
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected"),
+    [
+        ({"size": (16, 12), "mode": "nearest"}, (2, 3, 16, 12)),
+        (
+            {"size": (16, 12), "mode": "bilinear", "align_corners": False},
+            (2, 3, 16, 12),
+        ),
+        ({"scale_factor": 2.0, "mode": "nearest"}, (2, 3, 16, 16)),
+        (
+            {"scale_factor": 1.5, "mode": "bilinear", "align_corners": False},
+            (2, 3, 12, 12),
+        ),
+        ({"scale_factor": (2, 3), "mode": "nearest"}, (2, 3, 16, 24)),
+    ],
+)
+def test_interpolate_output_shapes(
+    kwargs: dict[str, object], expected: tuple[int, ...]
+) -> None:
+    class Interp(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return F.interpolate(x, **kwargs)  # type: ignore[arg-type]
+
+    shape, dtype = _seeded_function_shape(Interp(), ((2, 3, 8, 8),), F.interpolate)
+    assert shape == expected
+    assert dtype is torch.float32
+
+
+def test_interpolate_one_and_three_spatial_dims() -> None:
+    class OneDim(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return F.interpolate(x, size=32, mode="nearest")
+
+    shape, _ = _seeded_function_shape(OneDim(), ((2, 3, 16),), F.interpolate)
+    assert shape == (2, 3, 32)
+
+    class ThreeDim(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return F.interpolate(x, scale_factor=2, mode="trilinear", align_corners=False)
+
+    shape, _ = _seeded_function_shape(ThreeDim(), ((2, 3, 4, 8, 8),), F.interpolate)
+    assert shape == (2, 3, 8, 16, 16)
+
+
+def test_interpolate_invalid_arguments_leave_shape_unchanged() -> None:
+    # Neither size nor scale_factor: PyTorch rejects the call, so metadata
+    # propagation must not invent a shape for it.
+    graph = fx.Graph()
+    seed = graph.placeholder("x")
+    no_args = graph.call_function(F.interpolate, (seed,))
+    graph.output(no_args)
+    gm = fx.GraphModule(nn.Module(), graph)
+    _propagate_shapes_from_seeds(gm, {seed: (2, 3, 8, 8)}, placeholder_dtype_default=True)
+    assert no_args.meta["markat_shape"] == (2, 3, 8, 8)
+
+    # A size of the wrong rank is rejected by PyTorch as well.
+    graph = fx.Graph()
+    seed = graph.placeholder("x")
+    bad_rank = graph.call_function(F.interpolate, (seed, (16,)))
+    graph.output(bad_rank)
+    gm = fx.GraphModule(nn.Module(), graph)
+    _propagate_shapes_from_seeds(gm, {seed: (2, 3, 8, 8)}, placeholder_dtype_default=True)
+    assert bad_rank.meta["markat_shape"] == (2, 3, 8, 8)
+
+    # A dynamic size node cannot be read as a concrete tuple.
+    graph = fx.Graph()
+    seed = graph.placeholder("x")
+    dim = graph.placeholder("size")
+    dynamic = graph.call_function(F.interpolate, (seed, dim))
+    graph.output(dynamic)
+    gm = fx.GraphModule(nn.Module(), graph)
+    _propagate_shapes_from_seeds(
+        gm, {seed: (2, 3, 8, 8), dim: (16,)}, placeholder_dtype_default=True
+    )
+    assert dynamic.meta["markat_shape"] == (2, 3, 8, 8)
+
+    # A scale_factor with the wrong rank is left untouched too.
+    graph = fx.Graph()
+    seed = graph.placeholder("x")
+    bad_scale = graph.call_function(F.interpolate, (seed, None, (2,)))
+    graph.output(bad_scale)
+    gm = fx.GraphModule(nn.Module(), graph)
+    _propagate_shapes_from_seeds(gm, {seed: (2, 3, 8, 8)}, placeholder_dtype_default=True)
+    assert bad_scale.meta["markat_shape"] == (2, 3, 8, 8)
+
+
+def test_interpolate_rank_below_three_leaves_shape() -> None:
+    graph = fx.Graph()
+    seed = graph.placeholder("x")
+    call = graph.call_function(F.interpolate, (seed, (16, 16)))
+    graph.output(call)
+    gm = fx.GraphModule(nn.Module(), graph)
+    _propagate_shapes_from_seeds(gm, {seed: (8, 8)}, placeholder_dtype_default=True)
+    assert call.meta["markat_shape"] == (8, 8)
+
+
+def test_grid_sample_output_shape_and_dtype() -> None:
+    class GridSample(nn.Module):
+        def forward(self, x: torch.Tensor, grid: torch.Tensor) -> torch.Tensor:
+            return F.grid_sample(x, grid, align_corners=False)
+
+    shape, dtype = _seeded_function_shape(
+        GridSample(), ((2, 3, 8, 8), (2, 5, 6, 2)), F.grid_sample
+    )
+    assert shape == (2, 3, 5, 6)
+    assert dtype is torch.float32
+
+    # Output dtype follows the first (input) tensor, not the grid.
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    grid_ph = graph.placeholder("grid")
+    call = graph.call_function(F.grid_sample, (x, grid_ph))
+    graph.output(call)
+    gm = fx.GraphModule(nn.Module(), graph)
+    x.meta["markat_dtype"] = torch.float64
+    _propagate_shapes_from_seeds(
+        gm, {x: (2, 3, 8, 8), grid_ph: (2, 5, 6, 2)}, placeholder_dtype_default=False
+    )
+    assert call.meta["markat_shape"] == (2, 3, 5, 6)
+    assert call.meta["markat_dtype"] is torch.float64
+
+
+def test_grid_sample_five_dimensional_grid_is_left_untouched() -> None:
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    grid = graph.placeholder("grid")
+    call = graph.call_function(F.grid_sample, (x, grid))
+    graph.output(call)
+    gm = fx.GraphModule(nn.Module(), graph)
+    _propagate_shapes_from_seeds(
+        gm,
+        {x: (2, 3, 4, 8, 8), grid: (2, 3, 4, 5, 6, 3)},
+        placeholder_dtype_default=True,
+    )
+    assert call.meta["markat_shape"] == (2, 3, 4, 8, 8)
+
+
+def test_dynamic_conv_keeps_batch_symbol() -> None:
+    class Conv(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.conv = nn.Conv2d(3, 8, 3, padding=1)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.conv(x)
+
+    gm = fx.symbolic_trace(Conv().eval())
+    propagate_metadata(
+        gm,
+        (torch.randn(4, 3, 8, 8),),
+        dynamic_shapes={"x": {0: Dim("batch", min=1, max=8)}},
+    )
+    batch = sympy.Symbol("batch", integer=True, positive=True)
+    assert _conv_node(gm).meta["markat_shape"] == (batch, 8, 8, 8)
+
+
+def test_dynamic_interpolate_keeps_batch_and_scaled_symbol() -> None:
+    class Interp(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return F.interpolate(x, scale_factor=2, mode="bilinear", align_corners=False)
+
+    gm = fx.symbolic_trace(Interp().eval())
+    propagate_metadata(
+        gm,
+        (torch.randn(4, 3, 8, 8),),
+        dynamic_shapes={
+            "x": {
+                0: Dim("batch", min=1, max=8),
+                2: Dim("height", min=4, max=16),
+            }
+        },
+    )
+    node = next(
+        n for n in gm.graph.nodes if n.op == "call_function" and n.target is F.interpolate
+    )
+    batch = sympy.Symbol("batch", integer=True, positive=True)
+    height = sympy.Symbol("height", integer=True, positive=True)
+    assert node.meta["markat_shape"][0] == batch
+    assert node.meta["markat_shape"][2] == 2 * height
+    assert node.meta["markat_shape"][3] == 16

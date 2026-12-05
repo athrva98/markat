@@ -111,3 +111,105 @@ def test_vectorize_reuses_unsplit_source() -> None:
     assert relu_calls[0].args[0].op == "placeholder"
     with torch.no_grad():
         assert torch.allclose(ref, gm(x), atol=1e-6)
+
+
+def test_vectorize_conv_transpose_and_group_norm_streams() -> None:
+    torch.manual_seed(7)
+
+    class DeconvStreams(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.deconv = nn.ConvTranspose2d(4, 4, 3, stride=2, padding=1, output_padding=1)
+            self.norm = nn.GroupNorm(2, 4)
+
+        def forward(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            return self.norm(self.deconv(a)) + self.norm(self.deconv(b))
+
+    gm = fx.symbolic_trace(DeconvStreams().eval())
+    propagate_metadata(gm, (torch.randn(2, 4, 8, 8), torch.randn(2, 4, 8, 8)))
+    a = torch.randn(2, 4, 8, 8)
+    b = torch.randn(2, 4, 8, 8)
+    with torch.no_grad():
+        ref = gm(a, b)
+
+    events = vectorize_isomorphic_streams(gm)
+    assert [event.rule_name for event in events] == ["isomorphic_stream_batch_vectorization"]
+    deconv_calls = [
+        n for n in gm.graph.nodes if n.op == "call_module" and n.target == "deconv"
+    ]
+    norm_calls = [n for n in gm.graph.nodes if n.op == "call_module" and n.target == "norm"]
+    assert len(deconv_calls) == 1
+    assert len(norm_calls) == 1
+    with torch.no_grad():
+        torch.testing.assert_close(ref, gm(a, b), atol=1e-5, rtol=1e-5)
+
+
+def test_vectorize_interpolate_streams() -> None:
+    class InterpStreams(nn.Module):
+        def forward(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            return F.interpolate(
+                a, scale_factor=2, mode="bilinear", align_corners=False
+            ) + F.interpolate(b, scale_factor=2, mode="bilinear", align_corners=False)
+
+    gm = fx.symbolic_trace(InterpStreams().eval())
+    propagate_metadata(gm, (torch.randn(2, 3, 8, 8), torch.randn(2, 3, 8, 8)))
+    a = torch.randn(2, 3, 8, 8)
+    b = torch.randn(2, 3, 8, 8)
+    with torch.no_grad():
+        ref = gm(a, b)
+    events = vectorize_isomorphic_streams(gm)
+    assert [event.rule_name for event in events] == ["isomorphic_stream_batch_vectorization"]
+    interp_calls = [
+        n for n in gm.graph.nodes if n.op == "call_function" and n.target is F.interpolate
+    ]
+    assert len(interp_calls) == 1
+    with torch.no_grad():
+        torch.testing.assert_close(ref, gm(a, b), atol=1e-5, rtol=1e-5)
+
+
+def test_non_batch_equivariant_softmax_streams_are_not_vectorized() -> None:
+    # Softmax along dim 0 normalizes across the batch axis, so packing two
+    # streams into one batch would change the result.
+    class SoftmaxStreams(nn.Module):
+        def forward(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            return torch.softmax(a, dim=0) + torch.softmax(b, dim=0)
+
+    gm = fx.symbolic_trace(SoftmaxStreams().eval())
+    propagate_metadata(gm, (torch.randn(2, 3, 8, 8), torch.randn(2, 3, 8, 8)))
+    events = vectorize_isomorphic_streams(gm)
+    assert events == []
+    softmax_calls = [n for n in gm.graph.nodes if n.target is torch.softmax]
+    assert len(softmax_calls) == 2
+
+
+def test_grid_sample_streams_are_not_vectorized() -> None:
+    # grid_sample needs both `input` and `grid` batched together. The zipper
+    # only batches one tensor input per group, so it must leave these alone
+    # rather than pair one stream's input with another stream's grid.
+    class GridStreams(nn.Module):
+        def forward(
+            self,
+            a: torch.Tensor,
+            ga: torch.Tensor,
+            b: torch.Tensor,
+            gb: torch.Tensor,
+        ) -> torch.Tensor:
+            return F.grid_sample(a, ga, align_corners=False) + F.grid_sample(
+                b, gb, align_corners=False
+            )
+
+    gm = fx.symbolic_trace(GridStreams().eval())
+    propagate_metadata(
+        gm,
+        (
+            torch.randn(2, 3, 8, 8),
+            torch.rand(2, 5, 6, 2) * 2 - 1,
+            torch.randn(2, 3, 8, 8),
+            torch.rand(2, 5, 6, 2) * 2 - 1,
+        ),
+    )
+    assert vectorize_isomorphic_streams(gm) == []
+    grid_calls = [
+        n for n in gm.graph.nodes if n.op == "call_function" and n.target is F.grid_sample
+    ]
+    assert len(grid_calls) == 2
