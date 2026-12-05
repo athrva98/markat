@@ -202,12 +202,16 @@ def eliminate_identities_and_cse(
         gm.graph.eliminate_dead_code()
         _cleanup_unused_submodules_and_buffers(gm)
         gm.recompile()
+        # When bisect disabled the identity half, a CSE-only event must not
+        # claim the skipped key in the applied-items list; the addressable
+        # transformation did not run.
+        applied_key = "" if skip_identities and removed_identities == 0 else key
         events.append(
             RewriteEvent(
                 phase="cleanup",
                 rule_name="identity_and_cse",
                 description=f"Removed {removed_identities} no-op/identity node(s) and merged {cse_count} duplicate subexpression(s)",
-                rewrite_id=key,
+                rewrite_id=applied_key,
                 target_nodes=tuple(dict.fromkeys(target_names)),
                 carried_lineage=tuple(carried),
             )

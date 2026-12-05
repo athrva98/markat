@@ -316,7 +316,10 @@ def _parse_example_inputs(specs: list[str] | None) -> tuple[torch.Tensor, ...]:
 
 def _load_bisect_model(path: str) -> nn.Module:
     """Load a torch-saved full ``nn.Module`` checkpoint."""
-    loaded = torch.load(path, map_location="cpu", weights_only=False)
+    try:
+        loaded = torch.load(path, map_location="cpu", weights_only=False)
+    except FileNotFoundError as exc:
+        raise ValueError(f"model checkpoint not found: {path}") from exc
     if isinstance(loaded, nn.Module):
         model = loaded
     elif isinstance(loaded, dict) and isinstance(loaded.get("model"), nn.Module):

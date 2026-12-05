@@ -15,11 +15,7 @@ from markat.config import (
 )
 from markat.cost_model import RooflineCostModel
 from markat.diagnostics.bisect import BisectResult, BisectSelection, bisect_regression
-from markat.diagnostics.provenance import (
-    LayerQuantDecision,
-    NodeLineage,
-    RewriteRecord,
-)
+from markat.diagnostics.provenance import NodeLineage, RewriteRecord
 from markat.exporter.onnx_export import (
     MultiRateBundleReport,
     ONNXExportReport,

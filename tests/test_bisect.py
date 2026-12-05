@@ -999,3 +999,57 @@ def test_cli_reports_loader_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     )
     with pytest.raises(SystemExit):
         main()
+
+
+def _cse_identity_graph() -> fx.GraphModule:
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    cast = graph.call_method("to", (x, torch.float32))
+    r1 = graph.call_function(torch.relu, (cast,))
+    r2 = graph.call_function(torch.relu, (cast,))
+    out = graph.call_function(torch.add, (r1, r2))
+    graph.output(out)
+    gm = fx.GraphModule(nn.Module(), graph)
+    x.meta["markat_dtype"] = torch.float32
+    return gm
+
+
+def _count(gm: fx.GraphModule, pred) -> int:
+    return sum(1 for node in gm.graph.nodes if pred(node))
+
+
+def test_skipped_identity_key_emits_cse_only_event_without_key() -> None:
+    from markat.passes.fusion import eliminate_identities_and_cse
+
+    gm_full = _cse_identity_graph()
+    events_full = eliminate_identities_and_cse(gm_full, enable_cse=True, skip_rewrites=set())
+    assert len(events_full) == 1
+    key = events_full[0].rewrite_id
+    assert key
+    assert _count(gm_full, lambda n: n.op == "call_method" and n.target == "to") == 0
+    assert _count(gm_full, lambda n: n.target is torch.relu) == 1
+    record_rewrites_from_events(gm_full, events_full)
+    assert key in gm_full.meta["markat_applied_items"]
+
+    gm_skipped = _cse_identity_graph()
+    events_skipped = eliminate_identities_and_cse(
+        gm_skipped, enable_cse=True, skip_rewrites={key}
+    )
+    assert len(events_skipped) == 1
+    # Same stable key is allocated before the skip check...
+    # ...but the CSE-only event must not claim it.
+    assert events_skipped[0].rewrite_id == ""
+    assert _count(gm_skipped, lambda n: n.op == "call_method" and n.target == "to") == 1
+    assert _count(gm_skipped, lambda n: n.target is torch.relu) == 1
+    record_rewrites_from_events(gm_skipped, events_skipped)
+    assert key not in gm_skipped.meta.get("markat_applied_items", [])
+
+
+def test_cli_reports_missing_checkpoint(monkeypatch: pytest.MonkeyPatch) -> None:
+    from markat.cli import main
+
+    monkeypatch.setattr(
+        sys, "argv", ["markat", "bisect", "no_such_checkpoint.pt", "--example-inputs", "2,4"]
+    )
+    with pytest.raises(SystemExit):
+        main()
