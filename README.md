@@ -124,7 +124,7 @@ proto, export_report = markat.export_onnx(
 )
 ```
 
-A single exported file then accepts any batch in `[1, 8]` in ONNX Runtime without re-export.
+A single exported file then accepts any batch in `[1, 8]` in ONNX Runtime without re-export. During simplification the declared axes stay symbolic: the cost model evaluates them at the example dimension (or the midpoint of the declared interval), and the e-graph accepts a rewrite only when it improves at that typical point and does not regress at any sampled `min`/`max` endpoint. Bounds are priced on the artifact that is actually spliced; unbounded endpoints are not sampled, and more than three bounded symbols switch to one-symbol-at-a-time endpoint deviations.
 
 To inspect the batch statistics for a single layer:
 
@@ -230,7 +230,7 @@ The demos build representative Transformer and four-camera DiT policies, run the
 python -m pytest -q --cov=markat --cov-branch --cov-report=term-missing
 ```
 
-The suite contains **257 tests** and reports **96.4% branch coverage** locally. CI runs it on Linux with Python 3.10 and 3.12 and on Windows with Python 3.12, publishes the per-module table to the job summary, and uploads `coverage.xml`. `[tool.coverage.report] fail_under` is the ratchet floor; raise it as the suite grows. A `policy` job enforces the floor, rejects new skip/xfail markers and workflow bypasses, and requires tests for executable source changes; the Linux Python 3.12 job enforces 95% patch coverage with `diff-cover`.
+The suite contains **293 tests** and reports **96.6% branch coverage** locally. CI runs it on Linux with Python 3.10 and 3.12 and on Windows with Python 3.12, publishes the per-module table to the job summary, and uploads `coverage.xml`. `[tool.coverage.report] fail_under` is the ratchet floor; raise it as the suite grows. A `policy` job enforces the floor, rejects new skip/xfail markers and workflow bypasses, and requires tests for executable source changes; the Linux Python 3.12 job enforces 95% patch coverage with `diff-cover`.
 
 What the tests cover:
 
@@ -241,7 +241,7 @@ What the tests cover:
 - every quantization module, packing format, planner path, and guardrail upgrade;
 - multi-stream vectorization, loop hoisting, and the dual-rate runner;
 - ONNX export, QDQ lowering, custom-plugin export, EP audits, and ONNX Runtime parity;
-- dynamic-shape declaration through `markat.simplify` and `markat.export_onnx`, including named symbolic ONNX axes and multi-batch ORT parity from one file;
+- dynamic-shape declaration through `markat.simplify` and `markat.export_onnx`, including named symbolic ONNX axes, multi-batch ORT parity from one file, and interval-aware e-graph rewrite monotonicity;
 - real torchvision architectures (ResNet-18, ConvNeXt-Tiny, ViT-B/32, random weights) locked in as checked-in optimized-graph goldens with numerical parity checks;
 - the CLI entry points.
 

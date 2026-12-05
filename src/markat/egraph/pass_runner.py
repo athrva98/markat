@@ -5,8 +5,10 @@
 
 from __future__ import annotations
 
+import itertools
 import math
 import operator
+from collections.abc import Callable, Iterable
 from typing import Any
 
 import torch
@@ -14,7 +16,16 @@ import torch.fx as fx
 import torch.nn as nn
 
 from markat.config import AlgebraicConfig, HardwareProfile
-from markat.cost_model import RooflineCostModel, _dtype_bytes, _numel_from_shape, extract_node_shape_dtype
+from markat.cost_model import (
+    DimBindings,
+    DimBounds,
+    RooflineCostModel,
+    _dtype_bytes,
+    _numel_from_shape,
+    _resolve_dim_value,
+    bindings_from_bounds,
+    extract_node_shape_dtype,
+)
 from markat.egraph.core import ClassMeta, EGraph, ENode
 from markat.egraph.rules import build_standard_rules
 from markat.frontend.metadata import propagate_metadata, resolve_attr
@@ -44,8 +55,151 @@ def _is_algebraic_node(node: fx.Node, modules: dict[str, nn.Module]) -> bool:
     return descriptor is not None and descriptor.liftable
 
 
-def _make_enode_cost_fn(cost_model: RooflineCostModel):
+BindingKey = tuple[tuple[str, int], ...]
+
+
+def _binding_key(bindings: dict[str, int]) -> BindingKey:
+    return tuple(sorted((str(name), int(value)) for name, value in bindings.items()))
+
+
+def _collect_dim_bounds(gm: fx.GraphModule) -> dict[str, tuple[int | None, int, int | None]]:
+    """Merge symbol intervals from graph-level and node-level metadata."""
+    merged: dict[str, tuple[int | None, int, int | None]] = {}
+
+    def _absorb(source: Any) -> None:
+        if not isinstance(source, dict):
+            return
+        bounds = source.get("markat_dim_bounds")
+        if not bounds:
+            return
+        for name, (lo, typical, hi) in bounds.items():
+            previous = merged.get(name)
+            if previous is None:
+                merged[name] = (lo, typical, hi)
+                continue
+            merged[name] = (
+                None if previous[0] is None or lo is None else min(previous[0], lo),
+                previous[1],
+                None if previous[2] is None or hi is None else max(previous[2], hi),
+            )
+
+    _absorb(getattr(gm, "meta", None))
+    for node in gm.graph.nodes:
+        _absorb(node.meta)
+    return merged
+
+
+def _sample_bindings(
+    bounds: DimBounds, cap: int = 64
+) -> list[tuple[BindingKey, dict[str, int]]]:
+    """Enumerate evaluation points: typical plus min/max corners within a cap.
+
+    Unbounded endpoints are not sampled. When the full Cartesian product exceeds
+    ``cap`` (for example with more than three bounded symbols), the fallback is
+    the all-typical baseline plus one-symbol-at-a-time endpoint deviations.
+    """
+    names = list(bounds)
+    if not names:
+        return [((), {})]
+
+    values: dict[str, list[int]] = {}
+    for name, (lo, typical, hi) in bounds.items():
+        options = [max(int(typical), 1)]
+        for edge in (lo, hi):
+            if edge is None:
+                continue
+            candidate = max(int(edge), 1)
+            if candidate not in options:
+                options.append(candidate)
+        values[name] = options
+
+    product = 1
+    for options in values.values():
+        product *= len(options)
+
+    samples: list[tuple[BindingKey, dict[str, int]]] = []
+    if product <= cap:
+        for combo in itertools.product(*(values[name] for name in names)):
+            sample = dict(zip(names, combo))
+            samples.append((_binding_key(sample), sample))
+    else:
+        typical = {name: values[name][0] for name in names}
+        samples.append((_binding_key(typical), dict(typical)))
+        for name in names:
+            for value in values[name][1:]:
+                sample = dict(typical)
+                sample[name] = value
+                samples.append((_binding_key(sample), sample))
+
+    seen: set[BindingKey] = set()
+    unique: list[tuple[BindingKey, dict[str, int]]] = []
+    for key, sample in samples:
+        if key not in seen:
+            seen.add(key)
+            unique.append((key, sample))
+    return unique
+
+
+def _sample_binding_keys(bounds: DimBounds, cap: int = 64) -> list[BindingKey]:
+    return [key for key, _ in _sample_bindings(bounds, cap)]
+
+
+def _fixed_selection_cost(
+    selection: dict[int, tuple[float, ENode]],
+    sink_classes: Iterable[int],
+    cost_fn: Callable[[ENode, EGraph], float],
+    eg: EGraph,
+) -> float:
+    """Price a fixed `extract_best` selection under an arbitrary binding.
+
+    The selection is never re-extracted: each selected e-node is evaluated with
+    ``cost_fn`` and every reachable e-class is counted once. This is the cost of
+    the artifact that would actually be spliced, not the endpoint-optimal
+    alternative that happens to be equivalent.
+    """
+    memo: dict[int, float] = {}
+
+    def visit(cid: int) -> float:
+        root = eg.find(cid)
+        if root in memo:
+            return memo[root]
+        entry = selection.get(root)
+        if entry is None:
+            memo[root] = 0.0
+            return 0.0
+        _, enode = entry
+        total = float(cost_fn(enode, eg))
+        for arg in enode.args:
+            total += visit(arg)
+        memo[root] = total
+        return total
+
+    roots = {eg.find(cid) for cid in sink_classes}
+    return sum(visit(root) for root in roots)
+
+
+def _rewrite_is_cost_monotone(
+    pre_cost: dict[BindingKey, float],
+    post_cost: dict[BindingKey, float],
+    bounds: DimBounds,
+) -> bool:
+    """Accept only a strict typical improvement with no sampled endpoint regression."""
+    typical_key = _binding_key(bindings_from_bounds(bounds, "typical"))
+    if typical_key not in pre_cost or typical_key not in post_cost:
+        return False
+    if post_cost[typical_key] >= pre_cost[typical_key] - 1e-9:
+        return False
+    for key in _sample_binding_keys(bounds):
+        if key in pre_cost and key in post_cost and post_cost[key] > pre_cost[key] + 1e-9:
+            return False
+    return True
+
+
+def _make_enode_cost_fn(
+    cost_model: RooflineCostModel, bindings: DimBindings | None = None
+):
     hw = cost_model.hw
+    resolved = {str(name): int(value) for name, value in (bindings or {}).items()}
 
     def cost_fn(enode: ENode, eg: EGraph) -> float:
         if enode.op in ("leaf", "scalar"):
@@ -58,7 +212,7 @@ def _make_enode_cost_fn(cost_model: RooflineCostModel):
 
         arg_metas = [eg.classes[eg.find(a)].meta for a in enode.args]
         arg_shapes = [
-            tuple(int(d) if isinstance(d, int) else 64 for d in m.shape)
+            tuple(_resolve_dim_value(d, resolved) for d in m.shape)
             if m.shape is not None
             else (64, 64)
             for m in arg_metas
@@ -73,16 +227,29 @@ def _make_enode_cost_fn(cost_model: RooflineCostModel):
             s0, s1 = arg_shapes[0], arg_shapes[1]
             flops = cost_model.matmul_flops(s0, s1)
             out_s = s0[:-1] + (s1[-1],)
-            mem_bytes = float(_numel_from_shape(s0) + _numel_from_shape(s1) + _numel_from_shape(out_s)) * dt_bytes
+            mem_bytes = (
+                float(
+                    _numel_from_shape(s0, bindings=resolved)
+                    + _numel_from_shape(s1, bindings=resolved)
+                    + _numel_from_shape(out_s, bindings=resolved)
+                )
+                * dt_bytes
+            )
         elif enode.op in ("add", "sub", "mul", "div", "neg"):
-            out_n = max((_numel_from_shape(s) for s in arg_shapes), default=64)
+            out_n = max((_numel_from_shape(s, bindings=resolved) for s in arg_shapes), default=64)
             flops = float(out_n)
-            mem_bytes = float(sum(_numel_from_shape(s) for s in arg_shapes) + out_n) * dt_bytes
+            mem_bytes = (
+                float(
+                    sum(_numel_from_shape(s, bindings=resolved) for s in arg_shapes)
+                    + out_n
+                )
+                * dt_bytes
+            )
             # Slight discount for bias-add after matmul so fused Linear (matmul + bias) is favored
             if enode.op == "add" and len(arg_shapes) == 2 and len(arg_shapes[1]) == 1:
                 launch_us *= 0.25
         elif enode.op in ("transpose", "permute", "reshape", "contiguous"):
-            out_n = _numel_from_shape(arg_shapes[0])
+            out_n = _numel_from_shape(arg_shapes[0], bindings=resolved)
             flops = 0.0
             mem_bytes = float(out_n) * dt_bytes * (0.5 if enode.op == "contiguous" else 0.2)
             launch_us *= 0.5
@@ -185,12 +352,13 @@ def run_egraph_simplification(
     config: AlgebraicConfig,
     hardware: HardwareProfile,
     example_inputs: tuple[Any, ...] | None = None,
+    dynamic_shapes: Any | None = None,
 ) -> list[RewriteEvent]:
     """Run local equality saturation over algebraic tensor subgraphs in `gm`."""
     if not config.enable_egraph:
         return []
 
-    propagate_metadata(gm, example_inputs)
+    propagate_metadata(gm, example_inputs, dynamic_shapes=dynamic_shapes)
     modules = dict(gm.named_modules())
     eg = EGraph()
     fx_to_cid: dict[fx.Node, int] = {}
@@ -404,13 +572,27 @@ def run_egraph_simplification(
             if any(user not in algebraic_nodes for user in node.users):
                 sink_nodes.append(node)
 
-    # 3. Run Equality Saturation
+    # 3. Run Equality Saturation with interval-aware cost acceptance
     rules = build_standard_rules()
     cost_model = RooflineCostModel(hardware)
-    cost_fn = _make_enode_cost_fn(cost_model)
+    bounds = _collect_dim_bounds(gm)
+    samples = _sample_bindings(bounds)
+    typical_bindings = bindings_from_bounds(bounds, "typical")
+    typical_key = _binding_key(typical_bindings)
 
-    pre_best = eg.extract_best(cost_fn)
-    pre_sink_cost = sum(pre_best[eg.find(fx_to_cid[s])][0] for s in sink_nodes)
+    # Extract the pre artifact once at the typical binding, then price that
+    # fixed selection (not a re-extracted endpoint optimum) at every sample.
+    pre_best = eg.extract_best(_make_enode_cost_fn(cost_model, typical_bindings))
+    pre_sink_classes = [eg.find(fx_to_cid[sink]) for sink in sink_nodes]
+    pre_costs: dict[BindingKey, float] = {
+        key: _fixed_selection_cost(
+            pre_best,
+            pre_sink_classes,
+            _make_enode_cost_fn(cost_model, sample),
+            eg,
+        )
+        for key, sample in samples
+    }
 
     triggered_rules = eg.saturate(
         rules,
@@ -424,15 +606,30 @@ def run_egraph_simplification(
         gm.recompile()
         return []
 
-    post_best = eg.extract_best(cost_fn)
-    post_sink_cost = sum(post_best[eg.find(fx_to_cid[s])][0] for s in sink_nodes)
+    # The post artifact is the single typical-optimal extraction that will be
+    # spliced; price exactly that selection at every sampled binding.
+    post_best = eg.extract_best(_make_enode_cost_fn(cost_model, typical_bindings))
+    post_sink_classes = [eg.find(fx_to_cid[sink]) for sink in sink_nodes]
+    post_costs: dict[BindingKey, float] = {
+        key: _fixed_selection_cost(
+            post_best,
+            post_sink_classes,
+            _make_enode_cost_fn(cost_model, sample),
+            eg,
+        )
+        for key, sample in samples
+    }
 
-    # Only splice if equality saturation strictly improved cost or simplified an equivalence to a leaf/shorter chain
-    if post_sink_cost >= pre_sink_cost - 1e-9:
+    # Splice only when the rewrite strictly improves at the typical point and
+    # never regresses at a sampled declared-interval endpoint.
+    if not _rewrite_is_cost_monotone(pre_costs, post_costs, bounds):
         gm.graph.eliminate_dead_code()
         _cleanup_unused_submodules_and_buffers(gm)
         gm.recompile()
         return []
+
+    pre_sink_cost = pre_costs[typical_key]
+    post_sink_cost = post_costs[typical_key]
 
     # 4. Emit extracted optimal DAG back into FX graph in guaranteed topological order
     nodes_before = len([n for n in gm.graph.nodes if n.op in ("call_function", "call_method", "call_module")])
@@ -535,7 +732,7 @@ def run_egraph_simplification(
     _cleanup_unused_submodules_and_buffers(gm)
     gm.graph.lint()
     gm.recompile()
-    propagate_metadata(gm, example_inputs)
+    propagate_metadata(gm, example_inputs, dynamic_shapes=dynamic_shapes)
 
     nodes_after = len([n for n in gm.graph.nodes if n.op in ("call_function", "call_method", "call_module")])
     return [

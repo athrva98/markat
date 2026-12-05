@@ -92,11 +92,11 @@ class MarkatSimplifier:
             frontend=self.config.frontend,
             dynamic_shapes=dynamic_shapes,
         )
-        propagate_metadata(gm, norm_example)
+        propagate_metadata(gm, norm_example, dynamic_shapes=dynamic_shapes)
         canonical_events = canonicalize_graph(gm)
         if canonical_events:
             report.rewrites.extend(canonical_events)
-            propagate_metadata(gm, norm_example)
+            propagate_metadata(gm, norm_example, dynamic_shapes=dynamic_shapes)
         report.before = self.cost_model.evaluate_graph(gm)
 
         # Capture ground-truth FP32 reference outputs before any transformation
@@ -114,7 +114,7 @@ class MarkatSimplifier:
             ms_events = vectorize_isomorphic_streams(gm)
             if ms_events:
                 report.rewrites.extend(ms_events)
-                propagate_metadata(gm, norm_example)
+                propagate_metadata(gm, norm_example, dynamic_shapes=dynamic_shapes)
 
         # 3. Pre-pass runtime mask observation (catches dynamically constructed block-sparse masks)
         observed_masks: dict[str, torch.Tensor] = {}
@@ -142,7 +142,7 @@ class MarkatSimplifier:
             gm.graph.eliminate_dead_code()
             _cleanup_unused_submodules_and_buffers(gm)
             gm.recompile()
-            propagate_metadata(gm, norm_example)
+            propagate_metadata(gm, norm_example, dynamic_shapes=dynamic_shapes)
 
         # 4. Phase 2: Algebraic & Symbolic Simplification (Folding + E-Graph + Sibling Fusion + CSE)
         if self.config.algebraic.enabled:
@@ -160,6 +160,7 @@ class MarkatSimplifier:
                         config=self.config.algebraic,
                         hardware=self.config.hardware,
                         example_inputs=norm_example,
+                        dynamic_shapes=dynamic_shapes,
                     )
                 )
             if self.config.algebraic.enable_horizontal_fusion:
@@ -167,7 +168,7 @@ class MarkatSimplifier:
             report.rewrites.extend(
                 eliminate_identities_and_cse(gm, enable_cse=self.config.algebraic.enable_cse)
             )
-            propagate_metadata(gm, norm_example)
+            propagate_metadata(gm, norm_example, dynamic_shapes=dynamic_shapes)
 
         # 5. Phase 1B: Structured Weight Specialization (Block-Diagonal & Low-Rank SVD on consolidated Linears)
         if self.config.structural.enabled and (
@@ -180,7 +181,7 @@ class MarkatSimplifier:
             gm.graph.eliminate_dead_code()
             _cleanup_unused_submodules_and_buffers(gm)
             gm.recompile()
-            propagate_metadata(gm, norm_example)
+            propagate_metadata(gm, norm_example, dynamic_shapes=dynamic_shapes)
 
         # 6. Phase 3: Sensitivity-Aware Mixed-Precision Quantization (+ SmoothQuant/Hadamard & Kinematic Head Safety)
         if self.config.quantization.enabled:
@@ -207,7 +208,7 @@ class MarkatSimplifier:
         _cleanup_unused_submodules_and_buffers(gm)
         gm.graph.lint()
         gm.recompile()
-        propagate_metadata(gm, norm_example)
+        propagate_metadata(gm, norm_example, dynamic_shapes=dynamic_shapes)
         report.after = self.cost_model.evaluate_graph(gm)
 
         if self.config.verify_numerics and cal_batches and baseline_outputs:
