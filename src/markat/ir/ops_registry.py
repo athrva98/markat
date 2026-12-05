@@ -12,11 +12,13 @@ immutable canonical :class:`OpDescriptor` entries, replacing
 
 Deliberate slice limits:
 
-- Only function and method call forms are registered. ``call_module`` targets
-  (``nn.Linear``) are resolved by the lifting pass against its module table.
-  ATen overloads (``torch.ops.aten.*``) are out of scope except the SDPA
-  default overload below, which ``torch.export`` graphs carry as the
-  ``call_function`` target.
+- ``call_module`` targets (``nn.Linear``) are resolved by the lifting pass
+  against its module table; module descriptors are not unified here.
+- ``torch.export`` graphs carry ``torch.ops.aten.*`` overloads as their
+  ``call_function`` targets. The layout, selection, copy, and SDPA overloads
+  below are registered alongside their function/method spellings so every
+  frontend resolves to one descriptor. They are resolved defensively: a torch
+  build that lacks an overload simply registers the remaining spellings.
 - ``arity`` and the FLOP/memory callables are descriptive metadata. The
   lifting gate consults only target membership and ``liftable``, and the
   cost model dispatches on the canonical name while keeping its own
@@ -158,18 +160,34 @@ def _copy_mem_bytes(shapes: Sequence[ShapeArg], dtype_bytes: int) -> float:
     return 2.0 * numel * dtype_bytes
 
 
-def _aten_default_overload(name: str) -> Any | None:
-    """Resolve ``torch.ops.aten.<name>.default`` defensively.
+def _aten_overload(name: str, overload: str) -> Any | None:
+    """Resolve ``torch.ops.aten.<name>.<overload>`` defensively.
 
-    ``torch.export`` graphs carry ATen overloads as ``call_function`` targets.
-    Returns ``None`` when the operator packet or its default overload is not
+    Returns ``None`` when the operator packet or its requested overload is not
     available in the running torch build, so callers can filter it out of
     target tuples instead of failing at import time.
     """
     packet = getattr(torch.ops.aten, name, None)
     if packet is None:
         return None
-    return getattr(packet, "default", None)
+    return getattr(packet, overload, None)
+
+
+def _aten_default_overload(name: str) -> Any | None:
+    """Resolve ``torch.ops.aten.<name>.default`` defensively."""
+    return _aten_overload(name, "default")
+
+
+def _resolved_targets(
+    *targets: Any, aten: tuple[tuple[str, str], ...] = ()
+) -> tuple[Callable[..., Any], ...]:
+    """Return the non-``None`` function/method targets plus defensive ATen overloads."""
+    resolved: list[Callable[..., Any]] = [target for target in targets if target is not None]
+    for name, overload in aten:
+        candidate = _aten_overload(name, overload)
+        if candidate is not None:
+            resolved.append(candidate)
+    return tuple(resolved)
 
 
 def _assert_unique_call_targets(descriptors: tuple[OpDescriptor, ...]) -> None:
@@ -323,7 +341,9 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
     ),
     OpDescriptor(
         name="transpose",
-        function_targets=(torch.transpose,),
+        function_targets=_resolved_targets(
+            torch.transpose, aten=(("transpose", "int"),)
+        ),
         method_names=("transpose",),
         arity=(3, 3),
         layout_only=True,
@@ -339,7 +359,9 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
     ),
     OpDescriptor(
         name="permute",
-        function_targets=(torch.permute,),
+        function_targets=_resolved_targets(
+            torch.permute, aten=(("permute", "default"),)
+        ),
         method_names=("permute",),
         arity=(2, None),
         layout_only=True,
@@ -347,7 +369,9 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
     ),
     OpDescriptor(
         name="reshape",
-        function_targets=(torch.reshape,),
+        function_targets=_resolved_targets(
+            torch.reshape, aten=(("view", "default"), ("reshape", "default"))
+        ),
         method_names=("reshape",),
         arity=(2, None),
         layout_only=True,
@@ -362,6 +386,9 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
     ),
     OpDescriptor(
         name="contiguous",
+        function_targets=_resolved_targets(
+            aten=(("contiguous", "default"),)
+        ),
         method_names=("contiguous",),
         arity=(1, 1),
         batch_equivariant=True,
@@ -403,13 +430,9 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
         # resolved defensively so builds without it register the F.* form
         # alone.
         name="scaled_dot_product_attention",
-        function_targets=tuple(
-            target
-            for target in (
-                F.scaled_dot_product_attention,
-                _aten_default_overload("scaled_dot_product_attention"),
-            )
-            if target is not None
+        function_targets=_resolved_targets(
+            F.scaled_dot_product_attention,
+            aten=(("scaled_dot_product_attention", "default"),),
         ),
         arity=(3, None),
         liftable=False,
@@ -425,7 +448,10 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
     ),
     OpDescriptor(
         name="split",
-        function_targets=(torch.split,),
+        function_targets=_resolved_targets(
+            torch.split,
+            aten=(("split", "Tensor"), ("split_with_sizes", "default")),
+        ),
         method_names=("split",),
         arity=(2, None),
         liftable=False,
@@ -433,7 +459,9 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
     ),
     OpDescriptor(
         name="chunk",
-        function_targets=(torch.chunk,),
+        function_targets=_resolved_targets(
+            torch.chunk, aten=(("chunk", "default"),)
+        ),
         method_names=("chunk",),
         arity=(2, None),
         liftable=False,
@@ -443,7 +471,9 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
         # A clone copies every element without changing values: the same
         # read + write traffic contiguous() models.
         name="clone",
-        function_targets=(torch.clone,),
+        function_targets=_resolved_targets(
+            torch.clone, aten=(("clone", "default"),)
+        ),
         method_names=("clone",),
         arity=(1, 1),
         batch_equivariant=True,
