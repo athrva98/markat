@@ -16,6 +16,7 @@ import torch.fx as fx
 import torch.nn as nn
 
 from markat.config import AlgebraicConfig, HardwareProfile
+from markat.diagnostics.provenance import next_rewrite_key
 from markat.cost_model import (
     DimBindings,
     DimBounds,
@@ -353,9 +354,16 @@ def run_egraph_simplification(
     hardware: HardwareProfile,
     example_inputs: tuple[Any, ...] | None = None,
     dynamic_shapes: Any | None = None,
+    skip_rewrites: set[str] | None = None,
 ) -> list[RewriteEvent]:
     """Run local equality saturation over algebraic tensor subgraphs in `gm`."""
     if not config.enable_egraph:
+        return []
+
+    # The reported rule list is data-dependent, so the bisect key uses a stable
+    # synthetic rule name instead of the joined triggered-rule names.
+    egraph_key = next_rewrite_key(gm, "algebraic_egraph", "egraph_saturation")
+    if skip_rewrites and egraph_key in skip_rewrites:
         return []
 
     propagate_metadata(gm, example_inputs, dynamic_shapes=dynamic_shapes)
@@ -635,6 +643,7 @@ def run_egraph_simplification(
     nodes_before = len([n for n in gm.graph.nodes if n.op in ("call_function", "call_method", "call_module")])
     name_to_leaf: dict[str, fx.Node] = {n.name: n for n in gm.graph.nodes}
     emitted: dict[int, Any] = {}
+    target_names: set[str] = set()
 
     def _topo_index_map() -> dict[fx.Node, int]:
         return {n: idx for idx, n in enumerate(gm.graph.nodes)}
@@ -699,6 +708,7 @@ def run_egraph_simplification(
             fx_n.meta["markat_dtype"] = ec_meta.dtype
             fx_n.meta["is_static_const"] = ec_meta.is_const
 
+        target_names.add(fx_n.name)
         emitted[rcid] = fx_n
         return fx_n
 
@@ -714,6 +724,8 @@ def run_egraph_simplification(
             gm.register_buffer(buf_name, torch.full(s_shape, float(replacement), dtype=s_dtype))
             with gm.graph.inserting_before(sink):
                 replacement = gm.graph.get_attr(buf_name)
+        if isinstance(replacement, fx.Node):
+            target_names.add(replacement.name)
 
         for user in list(sink.users.keys()):
             if user not in algebraic_nodes:
@@ -721,6 +733,11 @@ def run_egraph_simplification(
                     replacement.meta["orig_module_name"] = str(sink.target)
                 user.replace_input_with(sink, replacement)
 
+    carried_lineage = tuple(
+        lineage
+        for lineage in (node.meta.get("markat_lineage") for node in algebraic_nodes)
+        if lineage is not None
+    )
     gm.graph.eliminate_dead_code()
     gm.recompile()
 
@@ -746,6 +763,9 @@ def run_egraph_simplification(
             ),
             nodes_before=nodes_before,
             nodes_after=nodes_after,
+            rewrite_id=egraph_key,
+            target_nodes=tuple(sorted(target_names)),
+            carried_lineage=carried_lineage,
         )
     ]
 

@@ -237,6 +237,9 @@ def run_mixed_precision_quantization(
     verification_batches: list[tuple[Any, ...]] | None = None,
     quantization_map: dict[str, LayerQuantDecision] | None = None,
     target_backend: TargetBackendProfile | None = None,
+    skip_rewrites: set[str] | None = None,
+    force_fp32_layers: set[str] | None = None,
+    applied_items: set[str] | None = None,
 ) -> list[RewriteEvent]:
     """Run SmoothQuant/Hadamard outlier smoothing and assign optimal per-op precision across Linear & Conv2d."""
     if not config.enabled:
@@ -247,16 +250,23 @@ def run_mixed_precision_quantization(
 
     # 1. Exact algebraic outlier smoothing prior to quantization!
     if config.enable_hadamard_rotation:
-        events.extend(apply_hadamard_lowrank_smoothing(gm))
+        events.extend(apply_hadamard_lowrank_smoothing(gm, skip_rewrites=skip_rewrites))
     if config.enable_smoothquant and profile is not None:
-        events.extend(apply_smoothquant_migration(gm, profile, config))
+        events.extend(
+            apply_smoothquant_migration(gm, profile, config, skip_rewrites=skip_rewrites)
+        )
 
     asymmetric_act = bool(
         target_backend is not None and target_backend.qdq_dialect == QDQDialect.QNN_STATIC_ASYMMETRIC
     )
 
+    forced_fp32 = set(force_fp32_layers or ())
     eligible_mods: dict[str, nn.Module] = {}
     for name, mod in gm.named_modules():
+        if name in forced_fp32 or (
+            skip_rewrites is not None and f"quant:{name}" in skip_rewrites
+        ):
+            continue
         if type(mod) is nn.Linear and mod.weight.numel() >= config.min_weight_elements:
             # Reference the graph's module, not a copy. Candidate evaluation and
             # quantized-module construction only read exact Linear/Conv2d state,
@@ -392,6 +402,8 @@ def run_mixed_precision_quantization(
             estimated_error=cand.distortion,
             estimated_sqnr_db=cand.sqnr_db,
         )
+        if applied_items is not None and cand.scheme != QuantScheme.FP32:
+            applied_items.add(f"quant:{name}")
 
     if any(c.scheme != QuantScheme.FP32 for c in selected.values()) or protected_count > 0:
         prot_note = f", {protected_count} safety-protected head(s)" if protected_count else ""

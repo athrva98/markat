@@ -57,6 +57,7 @@ from typing import Any
 import torch
 import torch.fx as fx
 
+from markat.diagnostics.provenance import next_rewrite_key
 from markat.report import RewriteEvent
 
 __all__ = ["canonicalize_graph"]
@@ -470,14 +471,26 @@ def _tensor_is_contiguous(node: fx.Node) -> bool:
     )
 
 
+def _lineage_of(node: fx.Node) -> tuple[Any, ...]:
+    """Lineage objects carried by ``node`` (empty when it was never seeded)."""
+    lineage = node.meta.get("markat_lineage")
+    return (lineage,) if lineage is not None else ()
+
+
 def _replace_with_call(
+    gm: fx.GraphModule,
     graph: fx.Graph,
     node: fx.Node,
     target: Any,
     args: Sequence[Any],
     rule_name: str,
-) -> RewriteEvent:
+    skip_rewrites: set[str] | None,
+) -> RewriteEvent | None:
     """Insert ``target(*args)`` before ``node``, rewire uses, and erase ``node``."""
+    key = next_rewrite_key(gm, "canonicalize", rule_name)
+    if skip_rewrites and key in skip_rewrites:
+        return None
+    lineage = _lineage_of(node)
     with graph.inserting_before(node):
         replacement = graph.call_function(target, tuple(args))
     replacement.meta.update(node.meta)
@@ -491,23 +504,32 @@ def _replace_with_call(
         description=description,
         nodes_before=1,
         nodes_after=1,
+        rewrite_id=key,
+        target_nodes=(replacement.name,),
+        carried_lineage=lineage,
     )
 
 
 def _elide(
+    gm: fx.GraphModule,
     graph: fx.Graph,
     node: fx.Node,
     src: fx.Node,
     rule_name: str,
     label: str,
-) -> RewriteEvent:
+    skip_rewrites: set[str] | None,
+) -> RewriteEvent | None:
     """Rewire all uses of ``node`` to ``src`` and erase it."""
+    key = next_rewrite_key(gm, "canonicalize", rule_name)
+    if skip_rewrites and key in skip_rewrites:
+        return None
+    lineage = _lineage_of(node)
     node.replace_all_uses_with(src)
     # These are shape-preserving no-ops, so any metadata only they carry (for
     # example when propagation annotated them after their input) stays visible
     # on the surviving producer without overwriting metadata already there.
-    for key, value in node.meta.items():
-        src.meta.setdefault(key, value)
+    for key_name, value in node.meta.items():
+        src.meta.setdefault(key_name, value)
     graph.erase_node(node)
     return RewriteEvent(
         phase="canonicalize",
@@ -515,11 +537,19 @@ def _elide(
         description=f"{label} removed at node {node.name}; uses rewired to {src.name}",
         nodes_before=1,
         nodes_after=0,
+        rewrite_id=key,
+        target_nodes=(src.name,),
+        carried_lineage=lineage,
     )
 
 
 def _elide_single_input(
-    graph: fx.Graph, node: fx.Node, rule_name: str, label: str
+    gm: fx.GraphModule,
+    graph: fx.Graph,
+    node: fx.Node,
+    rule_name: str,
+    label: str,
+    skip_rewrites: set[str] | None,
 ) -> RewriteEvent | None:
     """Elide an inference no-op that takes exactly one FX-node argument."""
     if len(node.args) != 1 or node.kwargs:
@@ -527,35 +557,52 @@ def _elide_single_input(
     src = node.args[0]
     if not isinstance(src, fx.Node):
         return None
-    return _elide(graph, node, src, rule_name, label)
+    return _elide(gm, graph, node, src, rule_name, label, skip_rewrites)
 
 
 def _replace_shape_op(
+    gm: fx.GraphModule,
     graph: fx.Graph,
     node: fx.Node,
     inp: Any,
     shape: Any,
     reshape_rule: str,
     flatten_rule: str,
-) -> RewriteEvent:
+    skip_rewrites: set[str] | None,
+) -> RewriteEvent | None:
     """Emit ``torch.reshape`` or, when the shape only collapses dims, ``torch.flatten``."""
     input_shape = _concrete_shape(inp) if isinstance(inp, fx.Node) else None
     target_shape = _int_tuple(shape)
     dims = _flatten_equivalence(input_shape, target_shape)
     if dims is not None:
         start, end = dims
-        return _replace_with_call(graph, node, torch.flatten, (inp, start, end), flatten_rule)
+        return _replace_with_call(
+            gm, graph, node, torch.flatten, (inp, start, end), flatten_rule, skip_rewrites
+        )
     if isinstance(shape, fx.Node):
         # A traced shape container (e.g. ``x.view(dynamic_shape)``) is reused
         # as-is instead of being wrapped or unpacked.
-        return _replace_with_call(graph, node, torch.reshape, (inp, shape), reshape_rule)
-    return _replace_with_call(graph, node, torch.reshape, (inp, tuple(shape)), reshape_rule)
+        return _replace_with_call(
+            gm, graph, node, torch.reshape, (inp, shape), reshape_rule, skip_rewrites
+        )
+    return _replace_with_call(
+        gm, graph, node, torch.reshape, (inp, tuple(shape)), reshape_rule, skip_rewrites
+    )
 
 
-def _canonicalize_method(graph: fx.Graph, node: fx.Node) -> list[RewriteEvent]:
+def _canonicalize_method(
+    gm: fx.GraphModule,
+    graph: fx.Graph,
+    node: fx.Node,
+    skip_rewrites: set[str] | None,
+) -> list[RewriteEvent]:
     """Rewrite one ``call_method`` node onto its canonical target."""
     events: list[RewriteEvent] = []
     method = str(node.target)
+
+    def _append(event: RewriteEvent | None) -> None:
+        if event is not None:
+            events.append(event)
 
     if method in ("view", "reshape"):
         plan = _reshape_plan(node)
@@ -564,46 +611,70 @@ def _canonicalize_method(graph: fx.Graph, node: fx.Node) -> list[RewriteEvent]:
         inp, shape = plan
         reshape_rule = "view_to_reshape" if method == "view" else "reshape_to_function"
         flatten_rule = f"{method}_to_flatten"
-        events.append(
+        _append(
             _replace_shape_op(
+                gm,
                 graph,
                 node,
                 inp,
                 shape,
                 reshape_rule=reshape_rule,
                 flatten_rule=flatten_rule,
+                skip_rewrites=skip_rewrites,
             )
         )
     elif method == "transpose":
         plan = _transpose_plan(node)
         if plan is not None:
             inp, dim0, dim1 = plan
-            events.append(
+            _append(
                 _replace_with_call(
-                    graph, node, torch.transpose, (inp, dim0, dim1), "transpose_to_function"
+                    gm,
+                    graph,
+                    node,
+                    torch.transpose,
+                    (inp, dim0, dim1),
+                    "transpose_to_function",
+                    skip_rewrites,
                 )
             )
     elif method == "permute":
         plan = _permute_plan(node)
         if plan is not None:
             inp, dims = plan
-            events.append(
-                _replace_with_call(graph, node, torch.permute, (inp, dims), "permute_to_function")
+            _append(
+                _replace_with_call(
+                    gm, graph, node, torch.permute, (inp, dims), "permute_to_function", skip_rewrites
+                )
             )
     elif method == "flatten":
         plan = _flatten_plan(node)
         if plan is not None:
             inp, start, end = plan
-            events.append(
-                _replace_with_call(graph, node, torch.flatten, (inp, start, end), "flatten_to_function")
+            _append(
+                _replace_with_call(
+                    gm,
+                    graph,
+                    node,
+                    torch.flatten,
+                    (inp, start, end),
+                    "flatten_to_function",
+                    skip_rewrites,
+                )
             )
     elif method == "split":
         plan = _split_plan(node)
         if plan is not None:
             inp, sections, dim = plan
-            events.append(
+            _append(
                 _replace_with_call(
-                    graph, node, torch.split, (inp, sections, dim), "split_to_function"
+                    gm,
+                    graph,
+                    node,
+                    torch.split,
+                    (inp, sections, dim),
+                    "split_to_function",
+                    skip_rewrites,
                 )
             )
     elif method == "chunk":
@@ -613,15 +684,27 @@ def _canonicalize_method(graph: fx.Graph, node: fx.Node) -> list[RewriteEvent]:
             split_plan = _chunk_split_plan(node, chunks, dim)
             if split_plan is not None:
                 split_inp, sizes, split_dim = split_plan
-                events.append(
+                _append(
                     _replace_with_call(
-                        graph, node, torch.split, (split_inp, sizes, split_dim), "chunk_to_split"
+                        gm,
+                        graph,
+                        node,
+                        torch.split,
+                        (split_inp, sizes, split_dim),
+                        "chunk_to_split",
+                        skip_rewrites,
                     )
                 )
             else:
-                events.append(
+                _append(
                     _replace_with_call(
-                        graph, node, torch.chunk, (inp, chunks, dim), "chunk_to_function"
+                        gm,
+                        graph,
+                        node,
+                        torch.chunk,
+                        (inp, chunks, dim),
+                        "chunk_to_function",
+                        skip_rewrites,
                     )
                 )
     elif method == "contiguous":
@@ -630,13 +713,27 @@ def _canonicalize_method(graph: fx.Graph, node: fx.Node) -> list[RewriteEvent]:
             if not isinstance(src, fx.Node):
                 return events
             if _tensor_is_contiguous(src):
-                events.append(
-                    _elide(graph, node, src, "contiguous_noop_elision", "contiguous")
+                _append(
+                    _elide(
+                        gm,
+                        graph,
+                        node,
+                        src,
+                        "contiguous_noop_elision",
+                        "contiguous",
+                        skip_rewrites,
+                    )
                 )
             elif _ATEN_CONTIGUOUS is not None:
-                events.append(
+                _append(
                     _replace_with_call(
-                        graph, node, _ATEN_CONTIGUOUS, (src,), "contiguous_to_function"
+                        gm,
+                        graph,
+                        node,
+                        _ATEN_CONTIGUOUS,
+                        (src,),
+                        "contiguous_to_function",
+                        skip_rewrites,
                     )
                 )
     elif method == "clone":
@@ -645,67 +742,114 @@ def _canonicalize_method(graph: fx.Graph, node: fx.Node) -> list[RewriteEvent]:
             and len(node.args) == 1
             and isinstance(node.args[0], fx.Node)
         ):
-            events.append(
+            _append(
                 _replace_with_call(
-                    graph, node, torch.clone, (node.args[0],), "clone_to_function"
+                    gm,
+                    graph,
+                    node,
+                    torch.clone,
+                    (node.args[0],),
+                    "clone_to_function",
+                    skip_rewrites,
                 )
             )
     elif method == "detach":
-        event = _elide_single_input(graph, node, "detach_elision", "detach")
-        if event is not None:
-            events.append(event)
+        _append(
+            _elide_single_input(gm, graph, node, "detach_elision", "detach", skip_rewrites)
+        )
 
     return events
 
 
-def _canonicalize_function(graph: fx.Graph, node: fx.Node) -> list[RewriteEvent]:
+def _canonicalize_function(
+    gm: fx.GraphModule,
+    graph: fx.Graph,
+    node: fx.Node,
+    skip_rewrites: set[str] | None,
+) -> list[RewriteEvent]:
     """Rewrite one recognized ATen ``call_function`` node onto its canonical target."""
     events: list[RewriteEvent] = []
     target = node.target
+
+    def _append(event: RewriteEvent | None) -> None:
+        if event is not None:
+            events.append(event)
 
     if _ATEN_VIEW is not None and target is _ATEN_VIEW:
         plan = _aten_shape_plan(node)
         if plan is not None:
             inp, shape = plan
-            events.append(
+            _append(
                 _replace_shape_op(
-                    graph, node, inp, shape, "aten_view_to_reshape", "aten_view_to_flatten"
+                    gm,
+                    graph,
+                    node,
+                    inp,
+                    shape,
+                    "aten_view_to_reshape",
+                    "aten_view_to_flatten",
+                    skip_rewrites,
                 )
             )
     elif _ATEN_RESHAPE is not None and target is _ATEN_RESHAPE:
         plan = _aten_shape_plan(node)
         if plan is not None:
             inp, shape = plan
-            events.append(
+            _append(
                 _replace_shape_op(
-                    graph, node, inp, shape, "aten_reshape_to_reshape", "aten_reshape_to_flatten"
+                    gm,
+                    graph,
+                    node,
+                    inp,
+                    shape,
+                    "aten_reshape_to_reshape",
+                    "aten_reshape_to_flatten",
+                    skip_rewrites,
                 )
             )
     elif _ATEN_TRANSPOSE_INT is not None and target is _ATEN_TRANSPOSE_INT:
         plan = _aten_transpose_plan(node)
         if plan is not None:
             inp, dim0, dim1 = plan
-            events.append(
+            _append(
                 _replace_with_call(
-                    graph, node, torch.transpose, (inp, dim0, dim1), "aten_transpose_to_function"
+                    gm,
+                    graph,
+                    node,
+                    torch.transpose,
+                    (inp, dim0, dim1),
+                    "aten_transpose_to_function",
+                    skip_rewrites,
                 )
             )
     elif _ATEN_PERMUTE is not None and target is _ATEN_PERMUTE:
         plan = _aten_permute_plan(node)
         if plan is not None:
             inp, dims = plan
-            events.append(
+            _append(
                 _replace_with_call(
-                    graph, node, torch.permute, (inp, dims), "aten_permute_to_function"
+                    gm,
+                    graph,
+                    node,
+                    torch.permute,
+                    (inp, dims),
+                    "aten_permute_to_function",
+                    skip_rewrites,
                 )
             )
     elif _ATEN_FLATTEN is not None and target is _ATEN_FLATTEN:
         plan = _aten_flatten_plan(node)
         if plan is not None:
             inp, start, end = plan
-            events.append(
+            _append(
                 _replace_with_call(
-                    graph, node, torch.flatten, (inp, start, end), "aten_flatten_to_function"
+                    gm,
+                    graph,
+                    node,
+                    torch.flatten,
+                    (inp, start, end),
+                    "aten_flatten_to_function",
+                    skip_rewrites,
                 )
             )
     elif (_ATEN_SPLIT is not None and target is _ATEN_SPLIT) or (
@@ -714,9 +858,15 @@ def _canonicalize_function(graph: fx.Graph, node: fx.Node) -> list[RewriteEvent]
         plan = _aten_split_plan(node)
         if plan is not None:
             inp, sections, dim = plan
-            events.append(
+            _append(
                 _replace_with_call(
-                    graph, node, torch.split, (inp, sections, dim), "aten_split_to_function"
+                    gm,
+                    graph,
+                    node,
+                    torch.split,
+                    (inp, sections, dim),
+                    "aten_split_to_function",
+                    skip_rewrites,
                 )
             )
     elif _ATEN_CHUNK is not None and target is _ATEN_CHUNK:
@@ -726,53 +876,85 @@ def _canonicalize_function(graph: fx.Graph, node: fx.Node) -> list[RewriteEvent]
             split_plan = _chunk_split_plan(node, chunks, dim)
             if split_plan is not None:
                 split_inp, sizes, split_dim = split_plan
-                events.append(
+                _append(
                     _replace_with_call(
-                        graph, node, torch.split, (split_inp, sizes, split_dim), "aten_chunk_to_split"
+                        gm,
+                        graph,
+                        node,
+                        torch.split,
+                        (split_inp, sizes, split_dim),
+                        "aten_chunk_to_split",
+                        skip_rewrites,
                     )
                 )
             else:
-                events.append(
+                _append(
                     _replace_with_call(
-                        graph, node, torch.chunk, (inp, chunks, dim), "aten_chunk_to_function"
+                        gm,
+                        graph,
+                        node,
+                        torch.chunk,
+                        (inp, chunks, dim),
+                        "aten_chunk_to_function",
+                        skip_rewrites,
                     )
                 )
     elif _ATEN_CONTIGUOUS is not None and target is _ATEN_CONTIGUOUS:
         if not node.kwargs and len(node.args) == 1:
             src = node.args[0]
             if isinstance(src, fx.Node) and _tensor_is_contiguous(src):
-                events.append(
-                    _elide(graph, node, src, "aten_contiguous_noop_elision", "contiguous")
+                _append(
+                    _elide(
+                        gm,
+                        graph,
+                        node,
+                        src,
+                        "aten_contiguous_noop_elision",
+                        "contiguous",
+                        skip_rewrites,
+                    )
                 )
     elif _ATEN_CLONE is not None and target is _ATEN_CLONE:
         if len(node.args) == 1 and isinstance(node.args[0], fx.Node):
             memory_format = node.kwargs.get("memory_format")
             if not node.kwargs:
-                events.append(
+                _append(
                     _replace_with_call(
-                        graph, node, torch.clone, (node.args[0],), "aten_clone_to_function"
+                        gm,
+                        graph,
+                        node,
+                        torch.clone,
+                        (node.args[0],),
+                        "aten_clone_to_function",
+                        skip_rewrites,
                     )
                 )
             elif set(node.kwargs) == {"memory_format"} and memory_format is torch.contiguous_format:
                 if _ATEN_CONTIGUOUS is not None:
-                    events.append(
+                    _append(
                         _replace_with_call(
+                            gm,
                             graph,
                             node,
                             _ATEN_CONTIGUOUS,
                             (node.args[0],),
                             "aten_clone_to_contiguous",
+                            skip_rewrites,
                         )
                     )
     elif _ATEN_DETACH is not None and target is _ATEN_DETACH:
-        event = _elide_single_input(graph, node, "aten_detach_elision", "detach")
-        if event is not None:
-            events.append(event)
+        _append(
+            _elide_single_input(
+                gm, graph, node, "aten_detach_elision", "detach", skip_rewrites
+            )
+        )
 
     return events
 
 
-def canonicalize_graph(gm: fx.GraphModule) -> list[RewriteEvent]:
+def canonicalize_graph(
+    gm: fx.GraphModule, skip_rewrites: set[str] | None = None
+) -> list[RewriteEvent]:
     """Normalize method/ATen layout, selection, and copy ops onto ``call_function``.
 
     Returns one :class:`RewriteEvent` per rewritten or elided node, and
@@ -785,9 +967,9 @@ def canonicalize_graph(gm: fx.GraphModule) -> list[RewriteEvent]:
 
     for node in list(graph.nodes):
         if node.op == "call_method":
-            events.extend(_canonicalize_method(graph, node))
+            events.extend(_canonicalize_method(gm, graph, node, skip_rewrites))
         elif node.op == "call_function":
-            events.extend(_canonicalize_function(graph, node))
+            events.extend(_canonicalize_function(gm, graph, node, skip_rewrites))
 
     if events:
         gm.recompile()

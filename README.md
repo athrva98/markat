@@ -140,6 +140,42 @@ decision = report.quantization_map["0"]
 print(decision.scheme, decision.original_bytes, decision.quantized_bytes, decision.estimated_sqnr_db)
 ```
 
+## Provenance lineage and fault bisection
+
+Every node in a simplified graph carries `node.meta["markat_lineage"]` — a `NodeLineage` with the original module or operator identity, the source file/line recorded by `fx` / `torch.export` when available, and an ordered log of the rewrites that reached it. Quantization decisions are recorded as `LayerQuantDecision` entries alongside graph rewrites, and a fusion or e-graph splice carries the erased nodes' history into the surviving node.
+
+```python
+from markat.diagnostics.provenance import NodeLineage
+
+graph, report = markat.simplify(model, calibration_data=calibration, config=config)
+for node in graph.graph.nodes:
+    lineage = node.meta.get("markat_lineage")
+    if isinstance(lineage, NodeLineage):
+        print(node.name, lineage.origin_module, lineage.source, len(lineage.rewrites))
+```
+
+`markat.bisect_regression` isolates the single rewrite or quantized layer responsible for a metric regression. It replays the full pipeline once, records the ordered transformation items, then binary-searches subsets by disabling the graph rewrites outside the subset and forcing the quantization layers outside it back to FP32. The full run counts as one evaluation, and the default budget is `ceil(log2(N)) + 2`; a 64-item pipeline is isolated in at most 8 evaluations.
+
+```python
+result = markat.bisect_regression(
+    model,
+    eval_fn=lambda compiled: sqnr_db(compiled, reference),
+    threshold=30.0,
+    example_inputs=example,
+    calibration_data=calibration,
+    config=config,
+)
+print(result.culprit, result.evaluations_used, result.message)
+```
+
+`eval_fn(compiled_graph) -> float` returns a higher-is-better score (for example SQNR in dB); a value below `threshold` is a violation. The compiled graph also exposes `gm.meta["markat_applied_items"]`, the exact subset that ran.
+
+The CLI loads a torch-saved `nn.Module` checkpoint and uses SQNR against the unmodified model as the built-in metric:
+
+```shell
+python -m markat.cli bisect policy.pt --threshold 30 --example-inputs 1,16,7
+```
+
 ## Multi-rate diffusion and flow policies
 
 For a policy whose denoising step is `v_theta(noisy_action, t, *scene)`, pass the step model and mark which inputs vary across ODE steps. Cross-attention is decomposed so the scene K/V projections move into the once-per-tick encoder.
@@ -198,6 +234,7 @@ flowchart LR
 | Cleanup | `fold_constants`, `fold_affine_norms`, `fuse_horizontal_linears`, `eliminate_identities_and_cse`, `eliminate_aten_scalar_identities` | Compile-time constants, fused Conv/ConvTranspose + BatchNorm and norm affines, per-channel affine chains, sibling GEMMs, dead/duplicate nodes, and provable scalar/tensor identity arithmetic. |
 | Weights | `_try_specialize_structured_weights` | `BlockDiagonalLinear` and `LowRankLinear` replacements. |
 | Precision | `run_mixed_precision_quantization` | SmoothQuant channel migration, optional Hadamard rotations, per-layer scheme selection, and an end-to-end upgrade guardrail. |
+| Diagnostics | `seed_lineage`, `record_rewrites_from_events`, `bisect_regression` | Per-node provenance lineage plus a binary-search fault isolator over graph rewrites and quantization assignments. |
 | Export | `export_onnx`, `export_hoisted_bundle` | ONNX QDQ, named dynamic axes (`dynamic_shapes`), custom plugin lowering, EP audit, ORT parity, schedule, and C++ header. |
 
 ## Precision schemes
@@ -229,9 +266,10 @@ Each profile also carries roofline parameters used by the cost model and by the 
 python -m markat.cli --demo --seq-len 512
 python -m markat.cli --demo-robotics --steps 10
 python -m markat.cli --demo --seq-len 256 --min-sqnr 30
+python -m markat.cli bisect policy.pt --threshold 30 --example-inputs 1,16,7
 ```
 
-The demos build representative Transformer and four-camera DiT policies, run the full pipeline, and print graph statistics, quantization decisions, parity, and per-tick timings. Timings are single-machine measurements, not hardware benchmarks.
+The demos build representative Transformer and four-camera DiT policies, run the full pipeline, and print graph statistics, quantization decisions, parity, and per-tick timings. Timings are single-machine measurements, not hardware benchmarks. The `bisect` subcommand loads a full `torch.save(model, path)` checkpoint and reports the isolated rewrite or layer, the evaluation count, and the search history.
 
 ## Testing
 
@@ -239,7 +277,7 @@ The demos build representative Transformer and four-camera DiT policies, run the
 python -m pytest -q --cov=markat --cov-branch --cov-report=term-missing
 ```
 
-The suite contains **514 tests** and reports **97.3% branch coverage** locally. CI runs it on Linux with Python 3.10 and 3.12 and on Windows with Python 3.12, publishes the per-module table to the job summary, and uploads `coverage.xml`. `[tool.coverage.report] fail_under` is the ratchet floor; raise it as the suite grows. A `policy` job enforces the floor, rejects new skip/xfail markers and workflow bypasses, and requires tests for executable source changes; the Linux Python 3.12 job enforces 95% patch coverage with `diff-cover`.
+The suite contains **559 tests** and reports **97.4% branch coverage** locally. CI runs it on Linux with Python 3.10 and 3.12 and on Windows with Python 3.12, publishes the per-module table to the job summary, and uploads `coverage.xml`. `[tool.coverage.report] fail_under` is the ratchet floor; raise it as the suite grows. A `policy` job enforces the floor, rejects new skip/xfail markers and workflow bypasses, and requires tests for executable source changes; the Linux Python 3.12 job enforces 95% patch coverage with `diff-cover`.
 
 What the tests cover:
 
@@ -256,6 +294,8 @@ What the tests cover:
 - copy-on-write ingestion, export, and planning: parameter/buffer storage sharing, caller-model immutability when SmoothQuant/Hadamard passes materialize ownership, tied and non-persistent state, zero-size and meta tensors, and a subprocess peak-RSS check below `1.25x` parameter bytes;
 - dynamic-shape declaration through `markat.simplify` and `markat.export_onnx`, including named symbolic ONNX axes across multiple inputs and axes, single-file ORT parity for a ViT-B/32 and an MLP across batch sizes, and interval-aware e-graph rewrite monotonicity;
 - real torchvision architectures (ResNet-18, ConvNeXt-Tiny, ViT-B/32, random weights) locked in as checked-in optimized-graph goldens with numerical parity checks;
+- node provenance lineage across canonicalization, identity cleanup, folding, fusion, e-graph splicing, and quantization, including stack-trace parsing and erased-node history propagation;
+- fault bisection over a 64-item pipeline with one synthetic fault (8-evaluation acceptance bound), no-violation and no-item fallbacks, monotonic and non-monotonic metrics, budget exhaustion, selective replay, and the `markat bisect` CLI;
 - the CLI entry points.
 
 ## Limitations
@@ -275,6 +315,7 @@ What the tests cover:
 src/markat/
   backends/       target profiles and QDQ dialects
   calibration/    activation, mask, and sensitivity profiling
+  diagnostics/    node provenance lineage and automatic fault bisection
   egraph/         e-graph core, rewrite rules, lifting/extraction
   exporter/       ONNX/QDQ export, EP audit, bundle and C++ header
   frontend/       FX, TorchScript, torch.export ingestion and metadata

@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import math
+from typing import Any
+
 import torch
 
 from markat.config import QuantScheme
@@ -35,6 +37,13 @@ class RewriteEvent:
     nodes_after: int = 0
     flops_delta: float = 0.0
     bytes_delta: float = 0.0
+    #: Stable ``phase:rule:index`` key used by selective replay / bisection.
+    rewrite_id: str = ""
+    #: Names of the surviving node(s) that should receive this rewrite's lineage.
+    target_nodes: tuple[str, ...] = ()
+    #: Lineage objects from nodes this rewrite erased; their history is carried
+    #: forward into every ``target_nodes`` entry.
+    carried_lineage: tuple[Any, ...] = ()
 
 
 @dataclass

@@ -39,6 +39,7 @@ from typing import Any
 import torch
 import torch.fx as fx
 
+from markat.diagnostics.provenance import next_rewrite_key
 from markat.frontend.metadata import resolve_attr
 from markat.report import RewriteEvent
 
@@ -251,7 +252,9 @@ def _identity_plan(
     return None
 
 
-def eliminate_aten_scalar_identities(gm: fx.GraphModule) -> list[RewriteEvent]:
+def eliminate_aten_scalar_identities(
+    gm: fx.GraphModule, skip_rewrites: set[str] | None = None
+) -> list[RewriteEvent]:
     """Remove provable ``+0``/``-0``/``*1``/``/1`` arithmetic from ``gm``.
 
     Returns one :class:`RewriteEvent` per removed node and recompiles the graph
@@ -271,6 +274,12 @@ def eliminate_aten_scalar_identities(gm: fx.GraphModule) -> list[RewriteEvent]:
         if plan is None:
             continue
         surviving, kind, operand = plan
+        rule_name = f"{kind}_identity_elision"
+        key = next_rewrite_key(gm, "identity_folding", rule_name)
+        if skip_rewrites and key in skip_rewrites:
+            continue
+        lineage_raw = node.meta.get("markat_lineage")
+        lineage = (lineage_raw,) if lineage_raw is not None else ()
         aliases_output = (
             surviving.op == "placeholder"
             and output_node is not None
@@ -285,18 +294,21 @@ def eliminate_aten_scalar_identities(gm: fx.GraphModule) -> list[RewriteEvent]:
             replacement = surviving
             detail = f"uses rewired to {surviving.name}"
         node.replace_all_uses_with(replacement)
-        for key, value in node.meta.items():
-            surviving.meta.setdefault(key, value)
+        for meta_key, value in node.meta.items():
+            surviving.meta.setdefault(meta_key, value)
         events.append(
             RewriteEvent(
                 phase="identity_folding",
-                rule_name=f"{kind}_identity_elision",
+                rule_name=rule_name,
                 description=(
                     f"Removed {node.target} identity ({operand} operand) at "
                     f"{node.name}; {detail}"
                 ),
                 nodes_before=1,
                 nodes_after=0,
+                rewrite_id=key,
+                target_nodes=(replacement.name,),
+                carried_lineage=lineage,
             )
         )
         graph.erase_node(node)

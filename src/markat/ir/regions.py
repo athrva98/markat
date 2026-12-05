@@ -184,6 +184,9 @@ def _qualify(event: RewriteEvent, region: Region, name: str) -> RewriteEvent:
         nodes_after=event.nodes_after,
         flops_delta=event.flops_delta,
         bytes_delta=event.bytes_delta,
+        rewrite_id=event.rewrite_id,
+        target_nodes=event.target_nodes,
+        carried_lineage=event.carried_lineage,
     )
 
 

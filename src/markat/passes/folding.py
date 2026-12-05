@@ -15,6 +15,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.nn.utils.fusion import fuse_conv_bn_eval, fuse_linear_bn_eval
 
+from markat.diagnostics.provenance import next_rewrite_key
 from markat.egraph.pass_runner import _cleanup_unused_submodules_and_buffers
 from markat.frontend.metadata import resolve_attr
 from markat.report import RewriteEvent
@@ -30,7 +31,9 @@ _CONV_OR_LINEAR_TYPES = (
 )
 
 
-def fold_constants(gm: fx.GraphModule) -> list[RewriteEvent]:
+def fold_constants(
+    gm: fx.GraphModule, skip_rewrites: set[str] | None = None
+) -> list[RewriteEvent]:
     """Evaluate all pure static subgraphs (depending only on parameters/buffers/literals) at compile time."""
     events: list[RewriteEvent] = []
     modules = dict(gm.named_modules())
@@ -90,13 +93,22 @@ def fold_constants(gm: fx.GraphModule) -> list[RewriteEvent]:
     if not folded_nodes:
         return events
 
+    key = next_rewrite_key(gm, "constant_folding", "compile_time_const_eval")
+    if skip_rewrites and key in skip_rewrites:
+        return events
+
     # Replace maximal folded nodes (those consumed by non-folded nodes) with registered buffers
     folded_set = set(folded_nodes)
     buf_idx = 0
     replaced_count = 0
+    target_names: list[str] = []
+    carried: list[Any] = []
     for node in folded_nodes:
         if not any(u not in folded_set for u in node.users):
             continue
+        lineage_raw = node.meta.get("markat_lineage")
+        if lineage_raw is not None:
+            carried.append(lineage_raw)
         val = env[node]
         if isinstance(val, torch.Tensor):
             while hasattr(gm, f"_folded_const_{buf_idx}"):
@@ -109,6 +121,7 @@ def fold_constants(gm: fx.GraphModule) -> list[RewriteEvent]:
                 attr_node.meta["markat_shape"] = tuple(val.shape)
                 attr_node.meta["markat_dtype"] = val.dtype
                 attr_node.meta["is_static_const"] = True
+            target_names.append(attr_node.name)
             for user in list(node.users.keys()):
                 if user not in folded_set:
                     user.replace_input_with(node, attr_node)
@@ -128,6 +141,9 @@ def fold_constants(gm: fx.GraphModule) -> list[RewriteEvent]:
                 phase="constant_folding",
                 rule_name="compile_time_const_eval",
                 description=f"Folded {len(folded_nodes)} static op(s) into {replaced_count} precomputed buffer(s)",
+                rewrite_id=key,
+                target_nodes=tuple(target_names),
+                carried_lineage=tuple(carried),
             )
         )
     return events
@@ -280,6 +296,7 @@ def _fold_transposed_conv_bn(
     bn_node: fx.Node,
     conv: nn.ConvTranspose2d,
     bn: nn.BatchNorm2d,
+    skip_rewrites: set[str] | None = None,
 ) -> RewriteEvent | None:
     """Fold ``BatchNorm2d`` into a ``ConvTranspose2d`` weight/bias analytically.
 
@@ -295,6 +312,11 @@ def _fold_transposed_conv_bn(
         return None
     if bn.num_features != conv.out_channels:
         return None
+    key = next_rewrite_key(gm, "affine_folding", "conv_transpose_bn_fusion")
+    if skip_rewrites and key in skip_rewrites:
+        return None
+    lineage_raw = bn_node.meta.get("markat_lineage")
+    carried = (lineage_raw,) if lineage_raw is not None else ()
 
     weight = conv.weight.detach()
     if bn.affine:
@@ -347,6 +369,9 @@ def _fold_transposed_conv_bn(
             f"Folded {bn_node.target} ({type(bn).__name__}) into "
             f"{conv_node.target} ({type(conv).__name__})"
         ),
+        rewrite_id=key,
+        target_nodes=(conv_node.name,),
+        carried_lineage=carried,
     )
 
 
@@ -359,6 +384,7 @@ def _fold_per_channel_affine(
     order: str,
     scale_node: fx.Node,
     shift_node: fx.Node,
+    skip_rewrites: set[str] | None = None,
 ) -> RewriteEvent | None:
     """Fold ``scale * x + shift`` (or ``(x + shift) * scale``) into a Conv/Linear weight and bias.
 
@@ -387,6 +413,14 @@ def _fold_per_channel_affine(
         or shift_flat.device != weight.device
     ):
         return None
+    key = next_rewrite_key(gm, "affine_folding", "per_channel_affine_fold")
+    if skip_rewrites and key in skip_rewrites:
+        return None
+    carried = tuple(
+        lineage
+        for lineage in (first.meta.get("markat_lineage"), second.meta.get("markat_lineage"))
+        if lineage is not None
+    )
 
     base_bias = (
         mod.bias.detach()
@@ -418,10 +452,15 @@ def _fold_per_channel_affine(
             f"Folded static per-channel affine ({order}) into "
             f"{producer.target} ({type(mod).__name__})"
         ),
+        rewrite_id=key,
+        target_nodes=(producer.name,),
+        carried_lineage=carried,
     )
 
 
-def fold_affine_norms(gm: fx.GraphModule) -> list[RewriteEvent]:
+def fold_affine_norms(
+    gm: fx.GraphModule, skip_rewrites: set[str] | None = None
+) -> list[RewriteEvent]:
     """Fold Conv/ConvTranspose+BatchNorm, norm affine absorption, and per-channel affine chains."""
     events: list[RewriteEvent] = []
     modules = dict(gm.named_modules())
@@ -443,6 +482,11 @@ def fold_affine_norms(gm: fx.GraphModule) -> list[RewriteEvent]:
         if isinstance(prev_mod, (nn.Conv1d, nn.Conv2d, nn.Conv3d)):
             if not _can_mutate_module(gm, str(prev.target)):
                 continue
+            key = next_rewrite_key(gm, "affine_folding", "conv_bn_fusion")
+            if skip_rewrites and key in skip_rewrites:
+                continue
+            lineage_raw = node.meta.get("markat_lineage")
+            carried = (lineage_raw,) if lineage_raw is not None else ()
             fused_conv = fuse_conv_bn_eval(copy.deepcopy(prev_mod).eval(), copy.deepcopy(bn_mod).eval())
             _set_submodule(gm, str(prev.target), fused_conv)
             modules[str(prev.target)] = fused_conv
@@ -452,6 +496,9 @@ def fold_affine_norms(gm: fx.GraphModule) -> list[RewriteEvent]:
                     phase="affine_folding",
                     rule_name="conv_bn_fusion",
                     description=f"Folded {node.target} ({type(bn_mod).__name__}) into {prev.target} ({type(prev_mod).__name__})",
+                    rewrite_id=key,
+                    target_nodes=(prev.name,),
+                    carried_lineage=carried,
                 )
             )
         elif isinstance(prev_mod, nn.Linear) and isinstance(bn_mod, nn.BatchNorm1d):
@@ -460,6 +507,11 @@ def fold_affine_norms(gm: fx.GraphModule) -> list[RewriteEvent]:
                 continue
             in_shape = prev.meta.get("markat_shape")
             if in_shape is None or len(in_shape) == 2:
+                key = next_rewrite_key(gm, "affine_folding", "linear_bn_fusion")
+                if skip_rewrites and key in skip_rewrites:
+                    continue
+                lineage_raw = node.meta.get("markat_lineage")
+                carried = (lineage_raw,) if lineage_raw is not None else ()
                 fused_lin = fuse_linear_bn_eval(copy.deepcopy(prev_mod).eval(), copy.deepcopy(bn_mod).eval())
                 _set_submodule(gm, str(prev.target), fused_lin)
                 modules[str(prev.target)] = fused_lin
@@ -469,10 +521,15 @@ def fold_affine_norms(gm: fx.GraphModule) -> list[RewriteEvent]:
                         phase="affine_folding",
                         rule_name="linear_bn_fusion",
                         description=f"Folded {node.target} (BatchNorm1d) into {prev.target} (Linear)",
+                        rewrite_id=key,
+                        target_nodes=(prev.name,),
+                        carried_lineage=carried,
                     )
                 )
         elif isinstance(prev_mod, nn.ConvTranspose2d) and isinstance(bn_mod, nn.BatchNorm2d):
-            event = _fold_transposed_conv_bn(gm, modules, prev, node, prev_mod, bn_mod)
+            event = _fold_transposed_conv_bn(
+                gm, modules, prev, node, prev_mod, bn_mod, skip_rewrites
+            )
             if event is not None:
                 events.append(event)
 
@@ -501,6 +558,9 @@ def fold_affine_norms(gm: fx.GraphModule) -> list[RewriteEvent]:
             and _can_mutate_module(gm, str(u.target))
             for u in users
         ):
+            continue
+        key = next_rewrite_key(gm, "affine_folding", "layernorm_affine_absorption")
+        if skip_rewrites and key in skip_rewrites:
             continue
 
         gamma = ln_mod.weight.detach() if ln_mod.weight is not None else torch.ones(d_norm)
@@ -549,6 +609,8 @@ def fold_affine_norms(gm: fx.GraphModule) -> list[RewriteEvent]:
                     f"Absorbed affine scale/shift of {node.target} (LayerNorm) into "
                     f"{len(users)} downstream Linear layer(s)"
                 ),
+                rewrite_id=key,
+                target_nodes=(node.name, *(u.name for u in users)),
             )
         )
 
@@ -588,6 +650,9 @@ def fold_affine_norms(gm: fx.GraphModule) -> list[RewriteEvent]:
             consumer_linears.append((u, lin_mod))
         if not eligible or not consumer_linears:
             continue
+        key = next_rewrite_key(gm, "affine_folding", "rmsnorm_affine_absorption")
+        if skip_rewrites and key in skip_rewrites:
+            continue
 
         with torch.no_grad():
             for u, lin_mod in consumer_linears:
@@ -611,6 +676,11 @@ def fold_affine_norms(gm: fx.GraphModule) -> list[RewriteEvent]:
                 description=(
                     f"Absorbed affine scale of {node.target} (RMSNorm) into "
                     f"{len(consumer_linears)} downstream Linear layer(s)"
+                ),
+                rewrite_id=key,
+                target_nodes=(
+                    node.name,
+                    *(consumer.name for consumer, _ in consumer_linears),
                 ),
             )
         )
@@ -653,7 +723,7 @@ def fold_affine_norms(gm: fx.GraphModule) -> list[RewriteEvent]:
         if scale_node is None or shift_node is None:
             continue
         event = _fold_per_channel_affine(
-            gm, modules, producer, first, second, order, scale_node, shift_node
+            gm, modules, producer, first, second, order, scale_node, shift_node, skip_rewrites
         )
         if event is not None:
             events.append(event)
