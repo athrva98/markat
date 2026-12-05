@@ -44,7 +44,7 @@ The library runs on CPU for development and treats hardware targets as explicit 
 - **Selects precision per layer**: FP32, BF16, FP16, FP8 E4M3, static INT8 QDQ, dynamic INT8, weight-only INT8, and group-wise INT4. A multiple-choice knapsack maximizes byte savings while staying inside an SQNR / relative-L2 distortion budget. An end-to-end guardrail upgrades layers until the full model meets the target.
 - **Protects safety-critical heads**: module-name patterns such as `action_head`, `pose_head`, `steer`, `bbox_head`, and `depth_head` are restricted to FP32/FP16/BF16 by default.
 - **Handles multi-sensor and diffusion graphs**: `vectorize_isomorphic_streams` zips N identical camera/sensor stems into one batched execution, including `F.grid_sample` stems whose per-stream input and grid tensors are packed together, and `hoist_loop_invariant_conditioning` splits a K-step denoising loop into a 1× scene encoder plus a K× step graph.
-- **Exports and validates**: ONNX QDQ dialects for TensorRT and QNN, optional `markat::BlockSparseAttention` custom nodes, an EP-partition audit, ONNX Runtime numerical parity, and a C++20 static-arena runner header for the multi-rate bundle. Models whose materialized `ModelProto` reaches 1.8 GiB are written as `<artifact>.onnx.data` external weights instead of failing at the 2 GiB Protobuf ceiling.
+- **Exports and validates**: ONNX QDQ dialects for TensorRT and QNN, optional `markat::BlockSparseAttention` custom nodes, an EP-partition audit, a provider-fusion audit (`QLinearConv`/`QLinearMatMul`/`QGemm` counts and remaining Q/DQ-wrapped float ops), legal-dtype gating against the target capability matrix, ONNX Runtime numerical parity, and a C++20 static-arena runner header for the multi-rate bundle. Models whose materialized `ModelProto` reaches 1.8 GiB are written as `<artifact>.onnx.data` external weights instead of failing at the 2 GiB Protobuf ceiling.
 
 ## Design principles
 
@@ -265,7 +265,7 @@ flowchart LR
 | `FP32` | 4 B | 4 B | Reference path. |
 | `BF16` / `FP16` | 2 B | Boundary dtype preserved | Half-precision compute modules. |
 | `FP8_E4M3_QDQ` | 1 B | 1 B | Calibrated E4M3 weights and activations. |
-| `INT8_STATIC_QDQ` | 1 B | 1 B | Per-channel weight scales, calibrated static activation scale. TensorRT symmetric or QNN asymmetric. |
+| `INT8_STATIC_QDQ` | 1 B | 1 B | Per-channel weight scales, calibrated activation scale, and a calibrated **output** Q/DQ that lets the provider fuse the op into `QLinearConv`/`QLinearMatMul`/`QGemm`. TensorRT/OpenVINO use symmetric signed INT8 (`[-128, 127]`, `zp=0`), QNN uses calibrated asymmetric UINT8; shared activations get one Q/DQ pair per consumer edge. |
 | `INT8_DYNAMIC` | 1 B | Per-token dynamic | Rejected when activation outliers crush dynamic SQNR. |
 | `INT8_WEIGHT_ONLY` | 1 B | FP | Per-channel weight-only compression. |
 | `INT4_GROUPWISE` | 0.5 B | FP | Nibble-packed weights with group-wise scales. |
@@ -277,9 +277,27 @@ flowchart LR
 | `tensorrt_orin()` | TensorRT EP | Symmetric INT8 | 32-element tile alignment, FMHA break-even at 65% block sparsity, no dynamic quantization, ONNX `If` admitted, bounded static `scan` unrolled (no ONNX `Scan`/`Loop`). |
 | `tensorrt_thor()` | TensorRT EP | INT8 + FP8 | 64-element tile alignment, FP8 E4M3 admitted, no dynamic quantization, ONNX `If` admitted, bounded static `scan` unrolled. |
 | `qnn_htp()` | QNN EP | Asymmetric UINT8 | 32-element tile alignment, static QDQ only; ONNX `If` is not admitted (a conditional graph fails strict single-partition), dynamic quantization would fall back to CPU, bounded static `scan` unrolled. |
-| `openvino_cpu()` | OpenVINO / ORT CPU EP | Dynamic + static | 8-element tile alignment, dynamic INT8 admitted, ONNX `If` admitted, ONNX `Scan` preserved. |
+| `openvino_cpu()` | OpenVINO / ORT CPU EP | Dynamic + static | 8-element tile alignment, dynamic INT8 admitted, ONNX `If` admitted, ONNX `Scan` preserved, FP32/FP16 compute only (BF16 GEMM needs a future AVX512_BF16/AMX profile). |
 
 Each profile also carries roofline parameters used by the cost model and by the attention guard. Single-partition checks are an audit against the profile's operator support set; they do not execute the model on the target runtime.
+
+### Capability matrix
+
+`target_backend=None` is **generic ONNX Runtime CPU**, not "anything goes": it resolves through `resolve_profile(None)` to an explicit profile. Export gating runs before `torch.onnx.export` and refuses a combination the target cannot represent or execute, naming the module path and execution provider.
+
+| Profile | `conv_dtypes` | `matmul_dtypes` | `quant_format` | `int8_kernels` |
+|---|---|---|---|---|
+| `tensorrt_orin()` / `tensorrt_thor()` | FP32, FP16 | FP32, FP16, BF16 | QDQ | yes |
+| `qnn_htp()` | FP32, FP16 | FP32, FP16 | QDQ | yes |
+| `openvino_cpu()` | FP32, FP16 | FP32, FP16 | QDQ | yes |
+| `resolve_profile(None)` (generic ORT CPU) | FP32, FP16 | FP32, FP16 | QDQ | no (fusion is host-ISA dependent and reported, not assumed) |
+
+- **ONNX `Conv` never carries BF16.** The ONNX schema admits only float16/float/double, so a BF16 `HalfPrecisionConv2d` (or a raw `nn.Conv2d` with BF16 weights) is refused for every profile.
+- **BF16 Linear/MatMul is gated per provider.** It is accepted only where the profile declares BF16 matmul (TensorRT Orin/Thor). ONNX Runtime's CPU EP has no BF16 `Gemm` kernel, so the generic and `openvino_cpu()` profiles refuse it; an AVX512_BF16/AMX profile would be a separate future descriptor.
+- **Graph-level audit closes the raw-module bypass.** The module walk only knows Markat wrapper classes, so after export the produced proto is audited again: BF16 `Conv`/`ConvTranspose` weight initializers and BF16 `Gemm`/`MatMul` weight dtypes are rejected before serialization, including inside control-flow subgraphs.
+- **Static INT8 stays portable.** Every profile consumes QDQ; `int8_kernels` records whether the provider documents INT8 kernels. `export_onnx(..., require_fused_int8=True)` raises when such a provider leaves a quantized Conv/MatMul unfused, while generic ORT CPU exports the portable QDQ graph and reports the audit without failing.
+- **One Q/DQ pair per consumer edge.** A tensor consumed by two quantized ops (a ResNet block input feeding the main and downsampling convolutions, for example) gets a separate Q/DQ pair on each edge, with the scale and zero point copied verbatim. Runtimes require a single-consumer dequantizer before they fuse an op, and their common-subexpression pass otherwise merges equal quantizers. The quantization grid and numerics are unchanged.
+- **Fusion audit.** After export the model is optimized with `ORT_ENABLE_ALL` and the optimized graph is counted: `qlinear_conv`, `qlinear_matmul`, `qlinear_gemm`, `qlinear_add`, `quantized_conv`, `quantized_matmul`, and `unfused_qdq_around_quantized`. External-data artifacts report an empty audit instead of materializing a second multi-gigabyte copy.
 
 ## Command line
 
@@ -298,7 +316,7 @@ The demos build representative Transformer and four-camera DiT policies, run the
 python -m pytest -q --cov=markat --cov-branch --cov-report=term-missing
 ```
 
-The suite contains **604 tests** and reports **97.4% branch coverage** locally. CI runs it on Linux with Python 3.10 and 3.12 and on Windows with Python 3.12, publishes the per-module table to the job summary, and uploads `coverage.xml`. `[tool.coverage.report] fail_under` is the ratchet floor; raise it as the suite grows. A `policy` job enforces the floor, rejects new skip/xfail markers and workflow bypasses, and requires tests for executable source changes; the Linux Python 3.12 job enforces 95% patch coverage with `diff-cover`.
+The suite contains **649 tests** and reports **97.6% branch coverage** locally. CI runs it on Linux with Python 3.10 and 3.12 and on Windows with Python 3.12, publishes the per-module table to the job summary, and uploads `coverage.xml`. `[tool.coverage.report] fail_under` is the ratchet floor; raise it as the suite grows. A `policy` job enforces the floor, rejects new skip/xfail markers and workflow bypasses, and requires tests for executable source changes; the Linux Python 3.12 job enforces 95% patch coverage with `diff-cover`.
 
 What the tests cover:
 
@@ -312,6 +330,7 @@ What the tests cover:
 - multi-stream vectorization (including ConvTranspose2d + GroupNorm, `interpolate`, and `grid_sample` stems), loop hoisting, and the dual-rate runner;
 - exact metadata and Roofline cost coverage for Conv1d/2d/3d, ConvTranspose2d, grouped/depthwise convolution, GroupNorm, InstanceNorm2d, RMSNorm, `interpolate`, and `grid_sample`, including declared dynamic dimensions;
 - ONNX export, QDQ lowering, custom-plugin export, EP audits, and ONNX Runtime parity;
+- capability-gated export: BF16 Conv refusal on every profile, BF16 Linear accepted only on a profile that declares BF16 matmul (and rejected on generic ORT CPU / `openvino_cpu()` before `torch.onnx.export`), raw `nn.Conv2d`/`nn.Linear` BF16 parameters rejected by the post-export graph audit before any artifact is written (including constant weights and control-flow subgraphs), FP16 Conv/Linear refusal on profiles without that dtype, QOperator-only refusal of QDQ graphs, output Q/DQ emission, `require_fused_int8` warnings when fusion cannot be enforced, and a ResNet-18 static-INT8 fusion audit (`QLinearConv` coverage, zero unfused Q/DQ, ORT parity) plus the portable generic-profile path and `require_fused_int8` refusal/tolerance branches;
 - external-data export: the automatic switch at the materialized-size boundary, explicit force and disable, exact weight round-trip through the `.onnx.data` sidecar, rejection without an output path and for custom-plugin exports, and a subprocess probe that exports a real 2.05 GiB fp32 Linear to `.onnx` + `.onnx.data` and asserts the ONNX checker, external initializer locations, ONNX Runtime parity, peak RSS, and elapsed time;
 - copy-on-write ingestion, export, and planning: parameter/buffer storage sharing, caller-model immutability when SmoothQuant/Hadamard passes materialize ownership, tied and non-persistent state, zero-size and meta tensors, and a subprocess peak-RSS check below `1.25x` parameter bytes;
 - safetensors mmap materialization: meta and placeholder modules, multi-shard unions, tied-key aliasing and conflict detection, strict/non-strict key handling, non-persistent buffers, dtype/shape errors, zero-size and scalar state, and a subprocess peak-RSS check below `1.25x` shard bytes;

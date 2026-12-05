@@ -108,6 +108,7 @@ def _chunked_linear(
     out_features: int,
     dequant_rows,
     bias: torch.Tensor | None,
+    post=None,
 ) -> torch.Tensor:
     """Apply a Linear one output-row block at a time and concatenate on the last axis."""
     rows = _chunk_rows(out_features, x.shape[-1], 4)
@@ -115,7 +116,8 @@ def _chunked_linear(
     for start in range(0, out_features, rows):
         end = min(start + rows, out_features)
         block_bias = None if bias is None else bias[start:end]
-        outputs.append(F.linear(x, dequant_rows(start, end), block_bias))
+        block = F.linear(x, dequant_rows(start, end), block_bias)
+        outputs.append(block if post is None else post(block))
     if len(outputs) == 1:
         return outputs[0]
     return torch.cat(outputs, dim=-1)
@@ -131,6 +133,7 @@ def _chunked_conv2d(
     dilation,
     groups: int,
     kernel_elems: int,
+    post=None,
 ) -> torch.Tensor:
     """Apply a Conv2d one output-channel block (or group) at a time, concatenating on dim 1."""
     in_per_group = x.shape[1] // groups
@@ -141,33 +144,31 @@ def _chunked_conv2d(
             start = group * out_per_group
             end = start + out_per_group
             block_bias = None if bias is None else bias[start:end]
-            outputs.append(
-                F.conv2d(
-                    x[:, group * in_per_group : (group + 1) * in_per_group],
-                    dequant_channels(start, end),
-                    block_bias,
-                    stride,
-                    padding,
-                    dilation,
-                    groups=1,
-                )
+            block = F.conv2d(
+                x[:, group * in_per_group : (group + 1) * in_per_group],
+                dequant_channels(start, end),
+                block_bias,
+                stride,
+                padding,
+                dilation,
+                groups=1,
             )
+            outputs.append(block if post is None else post(block))
     else:
         rows = _chunk_rows(out_channels, in_per_group * kernel_elems, 4)
         for start in range(0, out_channels, rows):
             end = min(start + rows, out_channels)
             block_bias = None if bias is None else bias[start:end]
-            outputs.append(
-                F.conv2d(
-                    x,
-                    dequant_channels(start, end),
-                    block_bias,
-                    stride,
-                    padding,
-                    dilation,
-                    groups=groups,
-                )
+            block = F.conv2d(
+                x,
+                dequant_channels(start, end),
+                block_bias,
+                stride,
+                padding,
+                dilation,
+                groups=groups,
             )
+            outputs.append(block if post is None else post(block))
     if len(outputs) == 1:
         return outputs[0]
     return torch.cat(outputs, dim=1)
@@ -302,7 +303,9 @@ class HalfPrecisionConv2d(nn.Module):
 class StaticINT8QDQLinear(nn.Module):
     """Calibrated Static INT8 QDQ Linear lowering directly to ONNX `QuantizeLinear`/`DequantizeLinear`!
 
-    Supports both TensorRT symmetric INT8 (`[-128, 127]`, `zp=0`) and Qualcomm QNN asymmetric UINT8 (`[0, 255]`).
+    Supports TensorRT symmetric INT8 (``[-128, 127]``, ``zp=0``) and Qualcomm QNN
+    asymmetric UINT8 (``[0, 255]``). Each layer also emits a calibrated *output*
+    Q/DQ so the provider can fuse the whole boundary into one quantized kernel.
     """
 
     _markat_is_leaf = True
@@ -338,6 +341,8 @@ class StaticINT8QDQLinear(nn.Module):
             self.act_zp = int(max(0, min(255, round(-vmin / self.act_scale))))
             self.act_qmin, self.act_qmax = 0, 255
         else:
+            # TensorRT INT8 is signed 2's complement with an implicit zero point:
+            # the activation grid stays [-128, 127]/zp=0.
             self.act_scale = float(amax / 127.0)
             self.act_zp = 0
             self.act_qmin, self.act_qmax = -128, 127
@@ -346,6 +351,16 @@ class StaticINT8QDQLinear(nn.Module):
         self.register_buffer("qweight", qw.to(dev).contiguous())
         self.register_buffer("w_scales", w_scales.to(dtype=torch.float32, device=dev))
         self.register_buffer("w_zero_points", torch.zeros(self.out_features, dtype=torch.int32, device=dev))
+        # Output Q/DQ boundary: the layer output feeds the next layer's input
+        # Q/DQ, so it mirrors the calibrated input range (act_scale/act_zp).
+        # Emitting it lets ONNX Runtime/TensorRT fuse Conv/Linear into a single
+        # QLinearConv/QLinearMatMul instead of leaving a float op between QDQ.
+        self.register_buffer(
+            "out_scale", torch.tensor(float(self.act_scale), dtype=torch.float32, device=dev)
+        )
+        self.register_buffer(
+            "out_zp", torch.tensor(int(self.act_zp), dtype=torch.int64, device=dev)
+        )
         if linear.bias is not None:
             self.register_buffer("bias", linear.bias.detach().clone().contiguous())
         else:
@@ -372,7 +387,11 @@ class StaticINT8QDQLinear(nn.Module):
             w_float, self.w_scales, self.w_zero_points, 0, -128, 127
         )
         bias = self.bias.float() if self.bias is not None else None
-        return F.linear(xq, wq, bias).to(orig_dtype)
+        out = F.linear(xq, wq, bias)
+        out = torch.fake_quantize_per_tensor_affine(
+            out, self.out_scale, self.out_zp, self.act_qmin, self.act_qmax
+        )
+        return out.to(orig_dtype)
 
     def forward_chunked(self, x: torch.Tensor) -> torch.Tensor:
         """Memory-bounded evaluation; identical math to :meth:`forward`."""
@@ -394,11 +413,24 @@ class StaticINT8QDQLinear(nn.Module):
                 127,
             )
 
-        return _chunked_linear(xq, self.out_features, _dequant_rows, bias).to(orig_dtype)
+        def _quantize_out(block: torch.Tensor) -> torch.Tensor:
+            return torch.fake_quantize_per_tensor_affine(
+                block, self.out_scale, self.out_zp, self.act_qmin, self.act_qmax
+            )
+
+        return _chunked_linear(
+            xq, self.out_features, _dequant_rows, bias, post=_quantize_out
+        ).to(orig_dtype)
 
 
 class StaticINT8QDQConv2d(nn.Module):
-    """Calibrated Static INT8 QDQ Conv2d lowering directly to ONNX `QuantizeLinear`/`DequantizeLinear` + `Conv`!"""
+    """Calibrated Static INT8 QDQ Conv2d lowering directly to ONNX `QuantizeLinear`/`DequantizeLinear` + `Conv`!
+
+    Supports TensorRT symmetric INT8 (``[-128, 127]``, ``zp=0``) and QNN
+    asymmetric activation quantization. Once ONNX Runtime sees a calibrated
+    *output* Q/DQ around this Conv it can lower the whole boundary to one
+    ``QLinearConv``.
+    """
 
     _markat_is_leaf = True
     scheme = QuantScheme.INT8_STATIC_QDQ
@@ -437,6 +469,8 @@ class StaticINT8QDQConv2d(nn.Module):
             self.act_zp = int(max(0, min(255, round(-vmin / self.act_scale))))
             self.act_qmin, self.act_qmax = 0, 255
         else:
+            # TensorRT INT8 is signed 2's complement with an implicit zero point:
+            # the activation grid stays [-128, 127]/zp=0.
             self.act_scale = float(amax / 127.0)
             self.act_zp = 0
             self.act_qmin, self.act_qmax = -128, 127
@@ -445,6 +479,14 @@ class StaticINT8QDQConv2d(nn.Module):
         self.register_buffer("qweight", qw.to(dev).contiguous())
         self.register_buffer("w_scales", w_scales.to(dtype=torch.float32, device=dev))
         self.register_buffer("w_zero_points", torch.zeros(self.out_channels, dtype=torch.int32, device=dev))
+        # Output Q/DQ boundary (see StaticINT8QDQLinear): mirrors the calibrated
+        # input range so a following QDQ boundary is the same quantization grid.
+        self.register_buffer(
+            "out_scale", torch.tensor(float(self.act_scale), dtype=torch.float32, device=dev)
+        )
+        self.register_buffer(
+            "out_zp", torch.tensor(int(self.act_zp), dtype=torch.int64, device=dev)
+        )
         if conv.bias is not None:
             self.register_buffer("bias", conv.bias.detach().clone().contiguous())
         else:
@@ -487,6 +529,9 @@ class StaticINT8QDQConv2d(nn.Module):
             dilation=self.dilation,
             groups=self.groups,
         )
+        out = torch.fake_quantize_per_tensor_affine(
+            out, self.out_scale, self.out_zp, self.act_qmin, self.act_qmax
+        )
         return out.to(orig_dtype)
 
     def forward_chunked(self, x: torch.Tensor) -> torch.Tensor:
@@ -509,6 +554,11 @@ class StaticINT8QDQConv2d(nn.Module):
                 127,
             )
 
+        def _quantize_out(block: torch.Tensor) -> torch.Tensor:
+            return torch.fake_quantize_per_tensor_affine(
+                block, self.out_scale, self.out_zp, self.act_qmin, self.act_qmax
+            )
+
         out = _chunked_conv2d(
             xq,
             self.out_channels,
@@ -519,6 +569,7 @@ class StaticINT8QDQConv2d(nn.Module):
             self.dilation,
             self.groups,
             self.kernel_size[0] * self.kernel_size[1],
+            post=_quantize_out,
         )
         return out.to(orig_dtype)
 
