@@ -22,6 +22,10 @@ from markat.exporter.onnx_export import (
     export_hoisted_bundle,
     export_onnx,
 )
+from markat.frontend.safetensors_store import (
+    ingest_from_safetensors,
+    materialize_from_safetensors,
+)
 from markat.quantization.ops import (
     FP8E4M3QDQLinear,
     HalfPrecisionConv2d,
@@ -104,6 +108,8 @@ __all__ = [
     "export_hoisted_bundle",
     "export_onnx",
     "hoist_loop_invariant_conditioning",
+    "ingest_from_safetensors",
+    "materialize_from_safetensors",
     "simplify",
     "vectorize_isomorphic_streams",
 ]
