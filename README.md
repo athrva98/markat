@@ -28,7 +28,7 @@ The library runs on CPU for development and treats hardware targets as explicit 
 
 | | |
 |---|---|
-| **Frontends** | `nn.Module`, `torch.fx.GraphModule`, TorchScript `ScriptModule`, `torch.export.ExportedProgram` |
+| **Frontends** | `nn.Module`, `torch.fx.GraphModule`, TorchScript `ScriptModule`, `torch.export.ExportedProgram`, and `meta`-device modules hydrated from safetensors shards |
 | **Outputs** | ONNX + QDQ, optional block-sparse plugin nodes, JSON schedule, C++20 runner header |
 | **Targets** | TensorRT Orin / Thor, QNN HTP, OpenVINO / ORT CPU |
 | **Evidence** | SQNR and relative-L2 reports, ONNX Runtime parity, 95% patch-coverage gate |
@@ -37,7 +37,7 @@ The library runs on CPU for development and treats hardware targets as explicit 
 
 ## What it does
 
-- **Ingests every common PyTorch representation**: `nn.Module`, `torch.fx.GraphModule`, TorchScript `ScriptModule`, and `torch.export.ExportedProgram`. TorchScript control flow falls back to `make_fx` when example inputs are available.
+- **Ingests every common PyTorch representation**: `nn.Module`, `torch.fx.GraphModule`, TorchScript `ScriptModule`, and `torch.export.ExportedProgram`. TorchScript control flow falls back to `make_fx` when example inputs are available. `ingest_from_safetensors` builds the module on the `meta` device and streams checkpoint shards through `safetensors` memory mapping instead of materializing a second full state dict.
 - **Rewrites algebraically**: constant folding, Conv/ConvTranspose + BatchNorm fusion, LayerNorm/RMSNorm affine absorption, static per-channel `Mul`/`Add` folding into Conv/Linear weights, horizontal Linear fusion, CSE, identity and layout elision, and local e-graph saturation over matmul/add/layout expressions. Extraction is guarded by a roofline cost model, so a rewrite is kept only when it strictly reduces estimated cost.
 - **Exploits attention structure**: `nn.MultiheadAttention`, functional SDPA, and decomposed ATen `baddbmm → softmax → bmm` patterns are recognized and lowered to block-sparse gather kernels, `is_causal=True` SDPA, or an unmasked fast path. Masks are resolved statically or from calibration observations; non-invariant masks are rejected.
 - **Specializes weights**: exact block-diagonal Linears become batched block GEMMs, and low-rank Linears are factorized with SVD when the tail Frobenius energy and FLOP saving both clear configured thresholds.
@@ -133,6 +133,25 @@ dynamic_shapes = {"x": {0: batch}, "y": {0: batch, 1: seq}}
 
 A single exported file then accepts any shape inside the declared intervals in ONNX Runtime without re-export. This is checked end-to-end for an MLP, for `torchvision` ViT-B/32 at B=1, B=4, and B=8 from one artifact, and for a two-input model carrying `batch` and `seq` symbolic axes. Declared axes and their intervals are recorded in the graph metadata; the cost model evaluates declared symbols at the example dimension (or the midpoint of the declared interval), and the e-graph accepts a rewrite only when it improves at that typical point and does not regress at any sampled `min`/`max` endpoint. Bounds are priced on the artifact that is actually spliced; unbounded endpoints are not sampled, and more than three bounded symbols switch to one-symbol-at-a-time endpoint deviations.
 
+A model may be built on the `meta` device and hydrated from safetensors shards without holding a second full copy of the checkpoint:
+
+```python
+from safetensors.torch import save_file
+
+save_file(model.state_dict(), "model.safetensors")
+
+meta_model = nn.Sequential(
+    nn.Linear(256, 256, device="meta"),
+    nn.ReLU(),
+    nn.Linear(256, 256, device="meta"),
+).eval()
+graph = markat.ingest_from_safetensors(
+    meta_model, "model.safetensors", example_inputs=calibration[0]
+)
+```
+
+`materialize_from_safetensors` fills a meta or placeholder-sized module in place, opening each shard with `safetensors.safe_open` and copying into the destination in bounded blocks. Tied parameters are filled once from their canonical key and any other stored copy is verified against the mmap bytes. `strict=True` (the default) rejects missing or unexpected keys, and shape/dtype mismatches raise before any slot is modified.
+
 To inspect the batch statistics for a single layer:
 
 ```python
@@ -224,7 +243,7 @@ flowchart LR
 
 | Stage | Entry point | What changes |
 |---|---|---|
-| Ingest | `ingest_model` | Normalizes FX, TorchScript, and `torch.export` programs into an eval-mode `GraphModule` with cloned state. |
+| Ingest | `ingest_model`, `ingest_from_safetensors` | Normalizes FX, TorchScript, and `torch.export` programs into an eval-mode `GraphModule` with cloned state; optionally hydrates a `meta`-device module by streaming safetensors shards before ingestion. |
 | Metadata | `propagate_metadata` | Concrete `ShapeProp` when inputs exist; symbolic shape and constant-provenance propagation otherwise, including exact Conv1d/2d/3d, ConvTranspose2d, grouped/depthwise convolution, GroupNorm/InstanceNorm2d/RMSNorm, `interpolate`, and `grid_sample` shapes. |
 | Canonicalize | `canonicalize_graph` | Rewrites layout, selection, and copy `call_method` nodes and `torch.ops.aten.*` overloads (`view`, `reshape`, `transpose`, `permute`, `flatten`, `split`, `chunk`, `contiguous`, `clone`) onto one canonical `call_function` sequence with positive axis indices where the rank is known, and elides inference `detach` and no-op `contiguous` nodes. Rank-dependent normalization requires an all-integer concrete rank; symbolic shapes are left untouched. |
 | Stream batching | `vectorize_isomorphic_streams` | Packs independent identical sensor stems into one batched op and re-splits the result. Covers ConvTranspose2d, GroupNorm, InstanceNorm2d, RMSNorm, `interpolate`, and `grid_sample` (a dedicated path batches both its input and grid tensors). |
@@ -277,7 +296,7 @@ The demos build representative Transformer and four-camera DiT policies, run the
 python -m pytest -q --cov=markat --cov-branch --cov-report=term-missing
 ```
 
-The suite contains **559 tests** and reports **97.4% branch coverage** locally. CI runs it on Linux with Python 3.10 and 3.12 and on Windows with Python 3.12, publishes the per-module table to the job summary, and uploads `coverage.xml`. `[tool.coverage.report] fail_under` is the ratchet floor; raise it as the suite grows. A `policy` job enforces the floor, rejects new skip/xfail markers and workflow bypasses, and requires tests for executable source changes; the Linux Python 3.12 job enforces 95% patch coverage with `diff-cover`.
+The suite contains **574 tests** and reports **97.4% branch coverage** locally. CI runs it on Linux with Python 3.10 and 3.12 and on Windows with Python 3.12, publishes the per-module table to the job summary, and uploads `coverage.xml`. `[tool.coverage.report] fail_under` is the ratchet floor; raise it as the suite grows. A `policy` job enforces the floor, rejects new skip/xfail markers and workflow bypasses, and requires tests for executable source changes; the Linux Python 3.12 job enforces 95% patch coverage with `diff-cover`.
 
 What the tests cover:
 
@@ -292,6 +311,7 @@ What the tests cover:
 - exact metadata and Roofline cost coverage for Conv1d/2d/3d, ConvTranspose2d, grouped/depthwise convolution, GroupNorm, InstanceNorm2d, RMSNorm, `interpolate`, and `grid_sample`, including declared dynamic dimensions;
 - ONNX export, QDQ lowering, custom-plugin export, EP audits, and ONNX Runtime parity;
 - copy-on-write ingestion, export, and planning: parameter/buffer storage sharing, caller-model immutability when SmoothQuant/Hadamard passes materialize ownership, tied and non-persistent state, zero-size and meta tensors, and a subprocess peak-RSS check below `1.25x` parameter bytes;
+- safetensors mmap materialization: meta and placeholder modules, multi-shard unions, tied-key aliasing and conflict detection, strict/non-strict key handling, non-persistent buffers, dtype/shape errors, zero-size and scalar state, and a subprocess peak-RSS check below `1.25x` shard bytes;
 - dynamic-shape declaration through `markat.simplify` and `markat.export_onnx`, including named symbolic ONNX axes across multiple inputs and axes, single-file ORT parity for a ViT-B/32 and an MLP across batch sizes, and interval-aware e-graph rewrite monotonicity;
 - real torchvision architectures (ResNet-18, ConvNeXt-Tiny, ViT-B/32, random weights) locked in as checked-in optimized-graph goldens with numerical parity checks;
 - node provenance lineage across canonicalization, identity cleanup, folding, fusion, e-graph splicing, and quantization, including stack-trace parsing and erased-node history propagation;
@@ -307,7 +327,7 @@ What the tests cover:
 - The e-graph is local to each algebraic island; it is not a whole-program superoptimizer.
 - Bounded static scan unrolling covers a single init leaf, a single xs leaf, no additional inputs, no reverse flag, and `1 <= K <= 20`; larger, symbolic, or multi-leaf scans stay as ONNX `Scan` and fail strict single-partition export on TensorRT/QNN profiles. Unrolling is top-level only: a `scan` nested inside a `cond`/`while_loop` body is left as ONNX `Scan`.
 - Static TorchScript translation handles a fixed ATen op set. Unsupported control flow requires `example_inputs` so the exporter can trace the model.
-- Copy-on-write sharing covers registered parameters and buffers (including tied and non-persistent state); plain tensor attributes that are not registered are deep-copied. Shared storage is read-only, so a pass that mutates weights or buffers in place must materialize the owning module first. Safetensors `mmap` streaming during ingestion and automatic `external_data` export above the 1.8 GB Protobuf limit are not implemented yet.
+- Copy-on-write sharing covers registered parameters and buffers (including tied and non-persistent state); plain tensor attributes that are not registered are deep-copied. Shared storage is read-only, so a pass that mutates weights or buffers in place must materialize the owning module first. Safetensors `mmap` streaming is available through `markat.ingest_from_safetensors`; automatic `external_data` export above the 1.8 GB Protobuf limit is still deferred.
 
 ## Repository layout
 
