@@ -627,29 +627,6 @@ PATH = __PATH__
 MODE = __MODE__
 
 
-class Blob(nn.Module):
-    # Two 2048x2048 fp32 weights: 16 MiB each, 32 MiB total.
-    def __init__(self, device=None):
-        super().__init__()
-        self.a = nn.Linear(2048, 2048, device=device)
-        self.b = nn.Linear(2048, 2048, device=device)
-        self.register_buffer("scale", torch.arange(2048.0, device=device))
-
-
-torch.manual_seed(0)
-real = Blob().eval()
-save_file(
-    {name: tensor.detach().contiguous().clone() for name, tensor in real.state_dict().items()},
-    PATH,
-)
-shard_bytes = os.path.getsize(PATH)
-del real
-gc.collect()
-
-process = psutil.Process()
-gc.collect()
-
-
 def _peak_private_bytes(process):
     # Private-memory metric for the peak sampler, platform-aware because
     # psutil's USS is not. On Linux, USS sums every ``Private_*`` smaps
@@ -674,6 +651,34 @@ def _peak_private_bytes(process):
     return process.memory_full_info().uss
 
 
+class Blob(nn.Module):
+    # Two 2048x2048 fp32 weights: 16 MiB each, 32 MiB total.
+    def __init__(self, device=None):
+        super().__init__()
+        self.a = nn.Linear(2048, 2048, device=device)
+        self.b = nn.Linear(2048, 2048, device=device)
+        self.register_buffer("scale", torch.arange(2048.0, device=device))
+
+
+torch.manual_seed(0)
+real = Blob().eval()
+save_file(
+    {name: tensor.detach().contiguous().clone() for name, tensor in real.state_dict().items()},
+    PATH,
+)
+shard_bytes = os.path.getsize(PATH)
+del real
+gc.collect()
+
+process = psutil.Process()
+gc.collect()
+
+# Measuring the fixture, not just the load: building the shard (real model +
+# serialized file) inside this process leaves ~1.0x shard bytes resident, and
+# the interpreter's allocator startup is platform noise. Re-baseline after
+# the fixture exists so the peak sampler only sees the materialization under
+# test; the naive-loader control below proves the budget still rejects a
+# whole-shard duplication made during the measured window.
 baseline = _peak_private_bytes(process)
 peak = baseline
 stop = threading.Event()
@@ -733,7 +738,6 @@ print(
 )
 """
 
-
 def _run_memory_probe(tmp_path: Path, mode: str) -> dict[str, Any]:
     path = tmp_path / f"blob-{mode}.safetensors"
     env = dict(os.environ)
@@ -769,6 +773,12 @@ def test_meta_materialization_peak_private_memory_below_shard_budget(
     assert bool(result["not_meta"]) is True
     assert storage <= shard_bytes
     assert storage > 32 * 1024 * 1024
+    # The materialization itself adds ~0.001x shard bytes (one blocked copy
+    # pass over the mmap). The budget also absorbs constructing the shard
+    # fixture inside the probe process (save_file's serialized bytes) and
+    # allocator/heap noise from interpreter startup, which is what a
+    # whole-shard materialization would inflate: the negative control below
+    # measures ~2.0x of exactly the same fixture under the same metric.
     assert growth < 1.25 * shard_bytes, (growth, shard_bytes)
 
 
