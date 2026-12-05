@@ -18,9 +18,10 @@ from markat.egraph.pass_runner import _cleanup_unused_submodules_and_buffers, ru
 from markat.frontend.ingest import ingest_model
 from markat.frontend.metadata import propagate_metadata, propagate_region_metadata
 from markat.ir import canonicalize_graph
-from markat.ir.regions import transform_regions
+from markat.ir.regions import transform_regions, unroll_scan_regions
 from markat.passes.folding import fold_affine_norms, fold_constants
 from markat.passes.fusion import eliminate_identities_and_cse, fuse_horizontal_linears
+from markat.passes.identities import eliminate_aten_scalar_identities
 from markat.quantization.planner import run_mixed_precision_quantization
 from markat.report import FidelityMetrics, RewriteEvent, SimplificationReport
 from markat.robotics.multistream import vectorize_isomorphic_streams
@@ -84,6 +85,7 @@ class MarkatSimplifier:
         events.extend(
             eliminate_identities_and_cse(sub_gm, enable_cse=self.config.algebraic.enable_cse)
         )
+        events.extend(eliminate_aten_scalar_identities(sub_gm))
         if self.config.algebraic.enable_constant_folding:
             events.extend(fold_constants(sub_gm))
         if self.config.algebraic.enable_affine_folding:
@@ -200,6 +202,18 @@ class MarkatSimplifier:
                 eliminate_identities_and_cse(gm, enable_cse=self.config.algebraic.enable_cse)
             )
             propagate_metadata(gm, norm_example, dynamic_shapes=dynamic_shapes)
+
+        # 4b. Backend-mandated static scan unrolling: TensorRT and NPU profiles
+        # forbid ONNX ``Scan``/``Loop``, so a bounded fixed-trip scan is expanded
+        # into its combine body. Profiles that support ONNX control flow keep it.
+        if (
+            self.config.target_backend is not None
+            and self.config.target_backend.unroll_fixed_scan
+        ):
+            unroll_events = unroll_scan_regions(gm)
+            if unroll_events:
+                report.rewrites.extend(unroll_events)
+                propagate_metadata(gm, norm_example, dynamic_shapes=dynamic_shapes)
 
         # 5. Phase 1B: Structured Weight Specialization (Block-Diagonal & Low-Rank SVD on consolidated Linears)
         if self.config.structural.enabled and (

@@ -193,9 +193,9 @@ flowchart LR
 | Canonicalize | `canonicalize_graph` | Rewrites layout, selection, and copy `call_method` nodes and `torch.ops.aten.*` overloads (`view`, `reshape`, `transpose`, `permute`, `flatten`, `split`, `chunk`, `contiguous`, `clone`) onto one canonical `call_function` sequence with positive axis indices where the rank is known, and elides inference `detach` and no-op `contiguous` nodes. Rank-dependent normalization requires an all-integer concrete rank; symbolic shapes are left untouched. |
 | Stream batching | `vectorize_isomorphic_streams` | Packs independent identical sensor stems into one batched op and re-splits the result. Covers ConvTranspose2d, GroupNorm, InstanceNorm2d, RMSNorm, `interpolate`, and `grid_sample` (a dedicated path batches both its input and grid tensors). |
 | Attention | `_try_specialize_mha`, `_try_specialize_functional_sdpa`, `_try_specialize_decomposed_baddbmm_attention` | Block-sparse, causal, or unmasked SDPA with static mask schedules. |
-| Regions | `discover_regions`, `transform_regions` | Recursively canonicalizes and simplifies the nested `GraphModule` programs behind `torch.cond`, `scan`, and `while_loop`, preserving the exact `tensor_meta` ranks recorded by `torch.export`. Outer operands, including captured tensor arguments, are left untouched; unrolling and backend region lowering are later slices. |
+| Regions | `discover_regions`, `transform_regions`, `unroll_scan_regions` | Recursively canonicalizes and simplifies the nested `GraphModule` programs behind `torch.cond`, `scan`, and `while_loop`, preserving the exact `tensor_meta` ranks recorded by `torch.export`. Removes provable ATen scalar/tensor identities (`x + 0`, `x * 1`, ...) inside regions, with an alias-breaking clone when a `cond` branch would otherwise return its input. On profiles that forbid ONNX `Loop`/`Scan` (TensorRT, QNN), a bounded top-level single-leaf scan with `1 <= K <= 20` is expanded into `select` + `call_module` + `stack`. Outer operands, including captured tensor arguments, are left untouched. |
 | Algebra | `run_egraph_simplification` | Saturates matmul associativity, distributivity, scale absorption, and layout algebra; extracts the lowest-cost equivalent DAG. |
-| Cleanup | `fold_constants`, `fold_affine_norms`, `fuse_horizontal_linears`, `eliminate_identities_and_cse` | Compile-time constants, fused Conv/ConvTranspose + BatchNorm and norm affines, per-channel affine chains, sibling GEMMs, and dead/duplicate nodes. |
+| Cleanup | `fold_constants`, `fold_affine_norms`, `fuse_horizontal_linears`, `eliminate_identities_and_cse`, `eliminate_aten_scalar_identities` | Compile-time constants, fused Conv/ConvTranspose + BatchNorm and norm affines, per-channel affine chains, sibling GEMMs, dead/duplicate nodes, and provable scalar/tensor identity arithmetic. |
 | Weights | `_try_specialize_structured_weights` | `BlockDiagonalLinear` and `LowRankLinear` replacements. |
 | Precision | `run_mixed_precision_quantization` | SmoothQuant channel migration, optional Hadamard rotations, per-layer scheme selection, and an end-to-end upgrade guardrail. |
 | Export | `export_onnx`, `export_hoisted_bundle` | ONNX QDQ, named dynamic axes (`dynamic_shapes`), custom plugin lowering, EP audit, ORT parity, schedule, and C++ header. |
@@ -216,10 +216,10 @@ flowchart LR
 
 | Profile | Runtime | QDQ dialect | Constraints applied |
 |---|---|---|---|
-| `tensorrt_orin()` | TensorRT EP | Symmetric INT8 | 32-element tile alignment, FMHA break-even at 65% block sparsity, no dynamic quantization. |
-| `tensorrt_thor()` | TensorRT EP | INT8 + FP8 | 64-element tile alignment, FP8 E4M3 admitted, no dynamic quantization. |
-| `qnn_htp()` | QNN EP | Asymmetric UINT8 | 32-element tile alignment, static QDQ only; dynamic quantization would fall back to CPU. |
-| `openvino_cpu()` | OpenVINO / ORT CPU EP | Dynamic + static | 8-element tile alignment, dynamic INT8 admitted. |
+| `tensorrt_orin()` | TensorRT EP | Symmetric INT8 | 32-element tile alignment, FMHA break-even at 65% block sparsity, no dynamic quantization, ONNX `If` admitted, bounded static `scan` unrolled (no ONNX `Scan`/`Loop`). |
+| `tensorrt_thor()` | TensorRT EP | INT8 + FP8 | 64-element tile alignment, FP8 E4M3 admitted, no dynamic quantization, ONNX `If` admitted, bounded static `scan` unrolled. |
+| `qnn_htp()` | QNN EP | Asymmetric UINT8 | 32-element tile alignment, static QDQ only; ONNX `If` is not admitted (a conditional graph fails strict single-partition), dynamic quantization would fall back to CPU, bounded static `scan` unrolled. |
+| `openvino_cpu()` | OpenVINO / ORT CPU EP | Dynamic + static | 8-element tile alignment, dynamic INT8 admitted, ONNX `If` admitted, ONNX `Scan` preserved. |
 
 Each profile also carries roofline parameters used by the cost model and by the attention guard. Single-partition checks are an audit against the profile's operator support set; they do not execute the model on the target runtime.
 
@@ -239,7 +239,7 @@ The demos build representative Transformer and four-camera DiT policies, run the
 python -m pytest -q --cov=markat --cov-branch --cov-report=term-missing
 ```
 
-The suite contains **422 tests** and reports **96.9% branch coverage** locally. CI runs it on Linux with Python 3.10 and 3.12 and on Windows with Python 3.12, publishes the per-module table to the job summary, and uploads `coverage.xml`. `[tool.coverage.report] fail_under` is the ratchet floor; raise it as the suite grows. A `policy` job enforces the floor, rejects new skip/xfail markers and workflow bypasses, and requires tests for executable source changes; the Linux Python 3.12 job enforces 95% patch coverage with `diff-cover`.
+The suite contains **491 tests** and reports **97.2% branch coverage** locally. CI runs it on Linux with Python 3.10 and 3.12 and on Windows with Python 3.12, publishes the per-module table to the job summary, and uploads `coverage.xml`. `[tool.coverage.report] fail_under` is the ratchet floor; raise it as the suite grows. A `policy` job enforces the floor, rejects new skip/xfail markers and workflow bypasses, and requires tests for executable source changes; the Linux Python 3.12 job enforces 95% patch coverage with `diff-cover`.
 
 What the tests cover:
 
@@ -247,7 +247,7 @@ What the tests cover:
 - cross-frontend canonical-sequence equality: equivalent models ingested through `symbolic_trace`, `torch.export`, and ScriptModule produce the same canonical node sequence with numerical parity;
 - every rewrite rule, including negative cases and cost-model rejection;
 - mask analysis, all attention specializations, and dynamic-sequence fallbacks;
-- higher-order control-flow regions: `torch.cond` branch, `scan` combine-body, and `while_loop` cond/body simplification with numerical parity, exact rank preservation for rank>2 `transpose`/`flatten`/`permute`/`split`/`chunk` (and symbolic-rank refusal), captured tensor operands preserved as outer arguments, recursive nested-region traversal, idempotence, and defensive skipping of unresolved or non-graph subgraph attributes;
+- higher-order control-flow regions: `torch.cond` branch, `scan` combine-body, and `while_loop` cond/body simplification with numerical parity, exact rank preservation for rank>2 `transpose`/`flatten`/`permute`/`split`/`chunk` (and symbolic-rank refusal), captured tensor operands preserved as outer arguments, recursive nested-region traversal, idempotence, defensive skipping of unresolved or non-graph subgraph attributes, proven scalar/tensor identity elimination inside branches (including dtype-metadata refusals and the alias-breaking clone), bounded fixed-trip top-level `scan` unrolling on TensorRT/QNN profiles (with refusal of oversized, symbolic, multi-leaf, additional-input, reverse, and non-`getitem` scans), ONNX `If`/`Scan` structure, recursive EP audit of `If` branch nodes, QNN refusal of ONNX `If`, single-partition strict export, and ONNX Runtime parity for the combined `cond` + 10-step `scan` model;
 - every quantization module, packing format, planner path, and guardrail upgrade;
 - exact numerical acceptance for ResNet bottleneck, ConvNeXt, UNet `ConvTranspose2d + BatchNorm`, LLaMA/VLA `RMSNorm -> QKV`, and per-channel Conv/Linear affine chains, including rejection of ambiguous broadcasts, runtime constants, multi-consumer producers, shared module call sites, and `get_attr` observers;
 - multi-stream vectorization (including ConvTranspose2d + GroupNorm, `interpolate`, and `grid_sample` stems), loop hoisting, and the dual-rate runner;
@@ -263,6 +263,7 @@ What the tests cover:
 - CI is CPU-only. TensorRT, QNN, and OpenVINO support is validated by operator audits and ONNX structure, not by executing on those devices.
 - Equivalence is checked by SQNR and relative L2 on sampled inputs, not by formal verification.
 - The e-graph is local to each algebraic island; it is not a whole-program superoptimizer.
+- Bounded static scan unrolling covers a single init leaf, a single xs leaf, no additional inputs, no reverse flag, and `1 <= K <= 20`; larger, symbolic, or multi-leaf scans stay as ONNX `Scan` and fail strict single-partition export on TensorRT/QNN profiles. Unrolling is top-level only: a `scan` nested inside a `cond`/`while_loop` body is left as ONNX `Scan`.
 - Static TorchScript translation handles a fixed ATen op set. Unsupported control flow requires `example_inputs` so the exporter can trace the model.
 
 ## Repository layout
@@ -274,8 +275,8 @@ src/markat/
   egraph/         e-graph core, rewrite rules, lifting/extraction
   exporter/       ONNX/QDQ export, EP audit, bundle and C++ header
   frontend/       FX, TorchScript, torch.export ingestion and metadata
-  ir/             canonicalization, operator registry, higher-order region discovery
-  passes/         constant folding, affine folding, fusion, CSE
+  ir/             canonicalization, operator registry, higher-order region discovery/unrolling
+  passes/         constant folding, affine folding, fusion, identity cleanup, CSE
   quantization/   quantized ops, planner, SmoothQuant/Hadamard
   robotics/       multi-stream vectorization and loop hoisting
   structure/      attention and weight specialization

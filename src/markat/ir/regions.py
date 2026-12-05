@@ -28,6 +28,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
+import operator
 from typing import Any
 
 import torch
@@ -42,6 +43,7 @@ __all__ = [
     "describe_regions",
     "discover_regions",
     "transform_regions",
+    "unroll_scan_regions",
 ]
 
 #: Higher-order op names understood by the region layer.
@@ -224,4 +226,247 @@ def transform_regions(
                 events.extend(
                     transform_regions(subgraph, transform, recursive=True, _seen=seen)
                 )
+    return events
+
+
+def _concrete_shape(node: Any) -> tuple[int, ...] | None:
+    """All-integer shape of ``node``, from ``markat_shape`` or export metadata."""
+    if not isinstance(node, fx.Node):
+        return None
+    shape = node.meta.get("markat_shape")
+    if not isinstance(shape, (tuple, list)) or not shape:
+        tensor_meta = node.meta.get("tensor_meta")
+        shape = getattr(tensor_meta, "shape", None) if tensor_meta is not None else None
+        if not isinstance(shape, (tuple, list)) or not shape:
+            value = node.meta.get("val")
+            shape = value.shape if isinstance(value, torch.Tensor) else None
+    if not isinstance(shape, (tuple, list)) or not shape:
+        return None
+    concrete: list[int] = []
+    for dim in shape:
+        if not isinstance(dim, int) or isinstance(dim, bool):
+            return None
+        concrete.append(dim)
+    return tuple(concrete)
+
+
+def _dtype(node: Any) -> torch.dtype | None:
+    """Dtype of ``node``, from ``markat_dtype`` or export metadata."""
+    if not isinstance(node, fx.Node):
+        return None
+    dtype = node.meta.get("markat_dtype")
+    if isinstance(dtype, torch.dtype):
+        return dtype
+    tensor_meta = node.meta.get("tensor_meta")
+    dtype = getattr(tensor_meta, "dtype", None) if tensor_meta is not None else None
+    if isinstance(dtype, torch.dtype):
+        return dtype
+    value = node.meta.get("val")
+    return value.dtype if isinstance(value, torch.Tensor) else None
+
+
+def _leaf_list(value: Any) -> tuple[fx.Node, ...] | None:
+    """A scan leaf pytree as a tuple of FX nodes, or ``None``."""
+    if not isinstance(value, (tuple, list)):
+        return None
+    if not all(isinstance(item, fx.Node) for item in value):
+        return None
+    return tuple(value)
+
+
+@dataclass(frozen=True)
+class _ScanUnrollPlan:
+    """A validated fixed-trip ``scan`` ready to be expanded into its body."""
+
+    combine_name: str
+    carry: fx.Node
+    xs: fx.Node
+    carry_shape: tuple[int, ...]
+    carry_dtype: torch.dtype | None
+    output_shape: tuple[int, ...]
+    output_dtype: torch.dtype | None
+    trip_count: int
+
+
+def _plan_scan_unroll(
+    gm: fx.GraphModule, node: fx.Node, max_trip: int
+) -> _ScanUnrollPlan | None:
+    """Validate every precondition for unrolling one ``scan`` node, or refuse."""
+    if node.op != "call_function" or len(node.args) != 4:
+        return None
+    if node.kwargs:
+        # ``scan`` normalizes ``dim``/``reverse`` before the op; a stray keyword
+        # means the graph does not have the shape this pass understands.
+        if set(node.kwargs) != {"reverse"} or node.kwargs["reverse"]:
+            return None
+
+    combine_operand = node.args[0]
+    if not isinstance(combine_operand, fx.Node) or combine_operand.op != "get_attr":
+        return None
+    combine_name = str(combine_operand.target)
+    try:
+        combine = resolve_attr(gm, combine_name)
+    except (AttributeError, KeyError, TypeError):
+        return None
+    combine_graph = getattr(combine, "graph", None)
+    if not isinstance(combine_graph, fx.Graph):
+        return None
+    placeholders = [item for item in combine_graph.nodes if item.op == "placeholder"]
+    if len(placeholders) != 2:
+        # Free captured tensors would arrive as extra placeholders and their
+        # scope cannot be reproduced by a plain ``call_module`` expansion.
+        return None
+    outputs = combine_graph.output_node().args[0]
+    if not isinstance(outputs, (tuple, list)) or len(outputs) != 2:
+        return None
+    carry_out, output_out = outputs
+    if not isinstance(carry_out, fx.Node) or not isinstance(output_out, fx.Node):
+        return None
+
+    init_leaves = _leaf_list(node.args[1])
+    xs_leaves = _leaf_list(node.args[2])
+    try:
+        additional_count = len(node.args[3])
+    except TypeError:
+        return None
+    if init_leaves is None or xs_leaves is None:
+        return None
+    if len(init_leaves) != 1 or len(xs_leaves) != 1 or additional_count != 0:
+        return None
+    carry, xs = init_leaves[0], xs_leaves[0]
+
+    xs_shape = _concrete_shape(xs)
+    if xs_shape is None:
+        return None
+    # ``torch.scan`` moves the scan axis to dim 0 before recording the op, so
+    # the trip count is always the leading dimension of the lifted xs leaf.
+    trip_count = xs_shape[0]
+    if trip_count < 1 or trip_count > max_trip:
+        return None
+
+    carry_shape = _concrete_shape(carry_out)
+    output_shape = _concrete_shape(output_out)
+    if carry_shape is None or output_shape is None:
+        return None
+
+    for user in node.users:
+        if (
+            user.op != "call_function"
+            or user.target is not operator.getitem
+            or len(user.args) != 2
+            or user.args[0] is not node
+            or user.kwargs
+            or not isinstance(user.args[1], int)
+            or isinstance(user.args[1], bool)
+            or user.args[1] not in (0, 1)
+        ):
+            return None
+    if not node.users:
+        return None
+
+    return _ScanUnrollPlan(
+        combine_name=combine_name,
+        carry=carry,
+        xs=xs,
+        carry_shape=carry_shape,
+        carry_dtype=_dtype(carry_out),
+        output_shape=output_shape,
+        output_dtype=_dtype(output_out),
+        trip_count=trip_count,
+    )
+
+
+def _unroll_one_scan(gm: fx.GraphModule, node: fx.Node, plan: _ScanUnrollPlan) -> RewriteEvent:
+    """Expand ``node`` into selects, ``call_module`` steps, and one stack."""
+    graph = gm.graph
+    users: dict[int, list[fx.Node]] = {0: [], 1: []}
+    for user in node.users:
+        users[int(user.args[1])].append(user)
+
+    xs_shape = _concrete_shape(plan.xs)
+    assert xs_shape is not None  # validated by _plan_scan_unroll
+    xs_dtype = _dtype(plan.xs)
+
+    with graph.inserting_before(node):
+        carry = plan.carry
+        stacked_outputs: list[fx.Node] = []
+        for step in range(plan.trip_count):
+            slice_node = graph.call_function(torch.select, (plan.xs, 0, step))
+            slice_node.meta["markat_shape"] = xs_shape[1:]
+            if xs_dtype is not None:
+                slice_node.meta["markat_dtype"] = xs_dtype
+            slice_node.meta["is_static_const"] = False
+
+            step_call = graph.call_module(plan.combine_name, (carry, slice_node))
+            step_call.meta["is_static_const"] = False
+
+            next_carry = graph.call_function(operator.getitem, (step_call, 0))
+            next_carry.meta["markat_shape"] = plan.carry_shape
+            if plan.carry_dtype is not None:
+                next_carry.meta["markat_dtype"] = plan.carry_dtype
+            next_carry.meta["is_static_const"] = False
+
+            step_output = graph.call_function(operator.getitem, (step_call, 1))
+            step_output.meta["markat_shape"] = plan.output_shape
+            if plan.output_dtype is not None:
+                step_output.meta["markat_dtype"] = plan.output_dtype
+            step_output.meta["is_static_const"] = False
+
+            carry = next_carry
+            stacked_outputs.append(step_output)
+
+        stacked = graph.call_function(torch.stack, (stacked_outputs, 0))
+        stacked.meta["markat_shape"] = (plan.trip_count,) + plan.output_shape
+        if plan.output_dtype is not None:
+            stacked.meta["markat_dtype"] = plan.output_dtype
+        stacked.meta["is_static_const"] = False
+
+    for index, replacement in ((0, carry), (1, stacked)):
+        for user in users[index]:
+            user.replace_all_uses_with(replacement)
+            graph.erase_node(user)
+    graph.erase_node(node)
+
+    graph.eliminate_dead_code()
+    graph.lint()
+    gm.recompile()
+    return RewriteEvent(
+        phase="scan_unrolling",
+        rule_name="fixed_trip_scan_unroll",
+        description=(
+            f"Unrolled scan at {node.name}: {plan.trip_count} step(s) of "
+            f"{plan.combine_name} along xs dim 0"
+        ),
+        nodes_before=1,
+        nodes_after=plan.trip_count,
+    )
+
+
+def unroll_scan_regions(
+    gm: fx.GraphModule, *, max_trip: int = 20
+) -> list[RewriteEvent]:
+    """Statically unroll bounded top-level ``scan`` regions on ``gm``.
+
+    Each unrolled scan is replaced by one ``torch.select`` per step, a call to
+    its combine ``GraphModule``, a split of the two outputs, and a
+    ``torch.stack`` of the per-step outputs along dim 0. Only the scan node's
+    ``getitem(..., 0)``/``getitem(..., 1)`` users are rewired (to the final
+    carry and the stacked output); any other use pattern makes that scan refuse
+    to unroll. Refused scans, including symbolic or missing shapes, multiple
+    init/xs leaves, additional inputs, a reverse flag, or a trip count outside
+    ``1 <= K <= max_trip``, are left untouched.
+    """
+    events: list[RewriteEvent] = []
+    graph = getattr(gm, "graph", None)
+    if not isinstance(graph, fx.Graph):
+        # ``export_onnx`` also accepts plain ``nn.Module`` objects; they have no
+        # FX graph to expand before ``torch.onnx.export`` traces them.
+        return events
+    for node in list(graph.nodes):
+        if _region_kind(node) != "scan":
+            continue
+        plan = _plan_scan_unroll(gm, node, max_trip)
+        if plan is None:
+            continue
+        events.append(_unroll_one_scan(gm, node, plan))
     return events

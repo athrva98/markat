@@ -20,7 +20,10 @@ class QDQDialect(str, Enum):
     QNN_STATIC_ASYMMETRIC = "qnn_static_asymmetric"
 
 
-# Core ONNX ops universally accelerated on GPU/NPU Execution Providers without CPU fallback
+# Core ONNX ops universally accelerated on GPU/NPU Execution Providers without CPU fallback.
+# ``If`` is deliberately absent: QNN HTP does not support ONNX ``If`` and a
+# shared default would let a conditional graph pass the strict single-partition
+# audit while silently falling back to the CPU.
 _STANDARD_ACCELERATOR_ONNX_OPS: frozenset[str] = frozenset(
     {
         "Add",
@@ -81,7 +84,13 @@ _STANDARD_ACCELERATOR_ONNX_OPS: frozenset[str] = frozenset(
         "QuantizeLinear",
         "DequantizeLinear",
         "Attention",
+        "Identity",
     }
+)
+
+# TensorRT and OpenVINO admit ONNX ``If``; QNN HTP keeps the base set above.
+_STANDARD_ACCELERATOR_ONNX_OPS_WITH_IF: frozenset[str] = (
+    _STANDARD_ACCELERATOR_ONNX_OPS | {"If"}
 )
 
 # Strict NVDLA (Orin Deep Learning Accelerator) legal vision-stem subset
@@ -127,6 +136,9 @@ class TargetBackendProfile:
     allow_dynamic_quant: bool = True
     prefer_custom_sparse_plugin: bool = False
     enable_nvdla_stem_checks: bool = False
+    #: Expand bounded static ``scan`` regions instead of emitting ONNX ``Scan``.
+    #: Required by execution providers that forbid ``Loop``/``Scan``.
+    unroll_fixed_scan: bool = False
     opset_version: int = 19
     hardware: HardwareProfile = field(default_factory=HardwareProfile)
     allowed_schemes: list[QuantScheme] = field(
@@ -155,7 +167,9 @@ class TargetBackendProfile:
             allow_dynamic_quant=False,
             prefer_custom_sparse_plugin=True,
             enable_nvdla_stem_checks=enable_nvdla_stems,
+            unroll_fixed_scan=True,
             opset_version=19,
+            supported_onnx_ops=_STANDARD_ACCELERATOR_ONNX_OPS_WITH_IF,
             hardware=HardwareProfile(
                 name="nvidia_orin_sm87",
                 peak_tflops_fp32=10.6,
@@ -180,7 +194,9 @@ class TargetBackendProfile:
             fmha_min_block_sparsity=0.65,
             allow_dynamic_quant=False,
             prefer_custom_sparse_plugin=True,
+            unroll_fixed_scan=True,
             opset_version=19,
+            supported_onnx_ops=_STANDARD_ACCELERATOR_ONNX_OPS_WITH_IF,
             hardware=HardwareProfile(
                 name="nvidia_thor_sm100",
                 peak_tflops_fp32=45.0,
@@ -207,6 +223,7 @@ class TargetBackendProfile:
             # DynamicQuantizeLinear forces catastrophic CPU fallback on Hexagon HTP!
             allow_dynamic_quant=False,
             prefer_custom_sparse_plugin=False,
+            unroll_fixed_scan=True,
             opset_version=19,
             hardware=HardwareProfile(
                 name="qualcomm_htp",
@@ -233,6 +250,7 @@ class TargetBackendProfile:
             allow_dynamic_quant=True,
             prefer_custom_sparse_plugin=False,
             opset_version=19,
+            supported_onnx_ops=_STANDARD_ACCELERATOR_ONNX_OPS_WITH_IF,
             hardware=HardwareProfile.cpu_avx512(),
             allowed_schemes=[
                 QuantScheme.FP32,
