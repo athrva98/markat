@@ -294,6 +294,85 @@ def test_estimate_node_cost_for_cost_only_registered_ops() -> None:
     assert mem == (4 * 16 + 4 * 16) * 4
 
 
+def test_estimate_node_cost_for_aten_sdpa_overload() -> None:
+    """``torch.ops.aten.scaled_dot_product_attention.default`` costs like F.sdpa.
+
+    ``torch.export`` graphs carry the ATen overload as the ``call_function``
+    target; the pre-registry cost model classified it through the substring
+    heuristic, so the registry must resolve it to the same cost-only
+    descriptor and keep the exact formula.
+    """
+    model = RooflineCostModel()
+    from markat.egraph.pass_runner import _is_algebraic_node
+    from markat.ir.ops_registry import lookup_op
+
+    packet = getattr(torch.ops.aten, "scaled_dot_product_attention", None)
+    aten_sdpa = getattr(packet, "default", None) if packet is not None else None
+    assert aten_sdpa is not None, (
+        "torch build lacks aten::scaled_dot_product_attention.default"
+    )
+
+    graph = fx.Graph()
+    q = graph.placeholder("q")
+    q.meta["markat_shape"] = (1, 2, 4, 8)
+    q.meta["markat_dtype"] = torch.float32
+    k = graph.placeholder("k")
+    k.meta["markat_shape"] = (1, 2, 4, 8)
+    k.meta["markat_dtype"] = torch.float32
+    v = graph.placeholder("v")
+    v.meta["markat_shape"] = (1, 2, 4, 8)
+    v.meta["markat_dtype"] = torch.float32
+    dense = graph.call_function(aten_sdpa, (q, k, v))
+    dense.meta["markat_shape"] = (1, 2, 4, 8)
+    dense.meta["markat_dtype"] = torch.float32
+    causal = graph.call_function(aten_sdpa, (q, k, v), {"is_causal": True})
+    causal.meta["markat_shape"] = (1, 2, 4, 8)
+    causal.meta["markat_dtype"] = torch.float32
+    # Rank guard: 3-D inputs model no FLOPs, same as the F.* spelling.
+    q3 = graph.placeholder("q3")
+    q3.meta["markat_shape"] = (2, 8, 16)
+    q3.meta["markat_dtype"] = torch.float32
+    k3 = graph.placeholder("k3")
+    k3.meta["markat_shape"] = (2, 8, 16)
+    k3.meta["markat_dtype"] = torch.float32
+    v3 = graph.placeholder("v3")
+    v3.meta["markat_shape"] = (2, 8, 16)
+    v3.meta["markat_dtype"] = torch.float32
+    ranked = graph.call_function(aten_sdpa, (q3, k3, v3))
+    ranked.meta["markat_shape"] = (2, 8, 16)
+    ranked.meta["markat_dtype"] = torch.float32
+    fn_dense = graph.call_function(F.scaled_dot_product_attention, (q, k, v))
+    fn_dense.meta["markat_shape"] = (1, 2, 4, 8)
+    fn_dense.meta["markat_dtype"] = torch.float32
+    fn_causal = graph.call_function(
+        F.scaled_dot_product_attention, (q, k, v), {"is_causal": True}
+    )
+    fn_causal.meta["markat_shape"] = (1, 2, 4, 8)
+    fn_causal.meta["markat_dtype"] = torch.float32
+    graph.output((dense, causal, ranked, fn_dense, fn_causal))
+    fx.GraphModule(nn.Module(), graph)
+
+    # Identical FLOPs formula to the F.* spelling, causal 0.5 included.
+    assert model.estimate_node_cost(dense, {}) == model.estimate_node_cost(fn_dense, {})
+    assert model.estimate_node_cost(causal, {}) == model.estimate_node_cost(fn_causal, {})
+    assert model.estimate_node_cost(dense, {})[0] == 4.0 * 1 * 2 * 4 * 4 * 8
+    assert model.estimate_node_cost(causal, {})[0] == 0.5 * 4.0 * 1 * 2 * 4 * 4 * 8
+    assert model.estimate_node_cost(ranked, {})[0] == 0.0
+    # Default read-inputs + write-output memory for the dense spelling.
+    assert model.estimate_node_cost(dense, {})[1] == (3 * 64 + 64) * 4
+
+    # The overload resolves to the same cost-only descriptor as the F.*
+    # spelling: classified by the cost model, opaque to the e-graph gate.
+    descriptor = lookup_op(dense)
+    assert descriptor is lookup_op(causal) is lookup_op(fn_dense)
+    assert descriptor is not None
+    assert descriptor.name == "scaled_dot_product_attention"
+    assert descriptor.liftable is False
+    assert _is_algebraic_node(dense, {}) is False
+    assert _is_algebraic_node(causal, {}) is False
+    assert _is_algebraic_node(ranked, {}) is False
+
+
 def test_estimate_node_cost_sdpa_guards() -> None:
     """SDPA cost only applies to 4-D inputs; the causal factor needs seq_q == seq_k."""
     model = RooflineCostModel()

@@ -13,8 +13,10 @@ immutable canonical :class:`OpDescriptor` entries, replacing
 Deliberate slice limits:
 
 - Only function and method call forms are registered. ``call_module`` targets
-  (``nn.Linear``) are resolved by the lifting pass against its module table,
-  and ATen overloads (``torch.ops.aten.*``) are left for a later slice.
+  (``nn.Linear``) are resolved by the lifting pass against its module table.
+  ATen overloads (``torch.ops.aten.*``) are out of scope except the SDPA
+  default overload below, which ``torch.export`` graphs carry as the
+  ``call_function`` target.
 - ``arity`` and the FLOP/memory callables are descriptive metadata. The
   lifting gate consults only target membership and ``liftable``, and the
   cost model dispatches on the canonical name while keeping its own
@@ -154,6 +156,20 @@ def _copy_mem_bytes(shapes: Sequence[ShapeArg], dtype_bytes: int) -> float:
     """``contiguous()``/``clone`` materialize a dense copy: read + write every element."""
     numel = _numel(shapes[0]) if shapes else 0
     return 2.0 * numel * dtype_bytes
+
+
+def _aten_default_overload(name: str) -> Any | None:
+    """Resolve ``torch.ops.aten.<name>.default`` defensively.
+
+    ``torch.export`` graphs carry ATen overloads as ``call_function`` targets.
+    Returns ``None`` when the operator packet or its default overload is not
+    available in the running torch build, so callers can filter it out of
+    target tuples instead of failing at import time.
+    """
+    packet = getattr(torch.ops.aten, name, None)
+    if packet is None:
+        return None
+    return getattr(packet, "default", None)
 
 
 def _assert_unique_call_targets(descriptors: tuple[OpDescriptor, ...]) -> None:
@@ -381,9 +397,20 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
     OpDescriptor(
         # The causal factor depends on call kwargs, which the shape-only
         # FLOP signature cannot see, and fused kernels avoid materializing
-        # the score matrix: the cost model keeps both decisions.
+        # the score matrix: the cost model keeps both decisions. The ATen
+        # default overload is registered alongside the F.* form because
+        # torch.export graphs carry it as the call_function target; it is
+        # resolved defensively so builds without it register the F.* form
+        # alone.
         name="scaled_dot_product_attention",
-        function_targets=(F.scaled_dot_product_attention,),
+        function_targets=tuple(
+            target
+            for target in (
+                F.scaled_dot_product_attention,
+                _aten_default_overload("scaled_dot_product_attention"),
+            )
+            if target is not None
+        ),
         arity=(3, None),
         liftable=False,
     ),

@@ -33,6 +33,7 @@ from markat.ir.ops_registry import (
     _METHOD_NAMES,
     _addmm_flops,
     _assert_unique_call_targets,
+    _aten_default_overload,
     _copy_mem_bytes,
     _elementwise_flops,
     _elementwise_mem_bytes,
@@ -59,6 +60,12 @@ def matmul(a: Any, b: Any) -> Any:
 def view(x: Any, shape: Any) -> Any:
     """Same as :func:`matmul`, colliding with the ``view`` method name."""
     return x.reshape(shape)
+
+
+#: The ATen SDPA default overload as a ``call_function`` target. Every
+#: supported torch build (torch>=2.2) provides it; the registry resolves it
+#: defensively so builds without it register the F.* form alone.
+_ATEN_SDPA = torch.ops.aten.scaled_dot_product_attention.default
 
 
 class _RegistryOps(nn.Module):
@@ -120,6 +127,7 @@ class _RegistryOps(nn.Module):
             torch.addmm(self.b, x, self.wt),
             proj.addmm(x, self.wt),
             F.scaled_dot_product_attention(q, k, v),
+            _ATEN_SDPA(q, k, v),
             (x @ self.wt)[0],
             torch.split(x3, 2),
             x3.split(2, 1),
@@ -304,7 +312,7 @@ def test_cost_only_descriptors_cover_the_cost_model_targets() -> None:
     registered_methods = {
         name for descriptor in cost_only for name in descriptor.method_names
     }
-    assert registered_functions == {
+    expected_functions = {
         torch.addmm,
         F.scaled_dot_product_attention,
         operator.getitem,
@@ -312,6 +320,15 @@ def test_cost_only_descriptors_cover_the_cost_model_targets() -> None:
         torch.chunk,
         torch.clone,
     }
+    # The ATen SDPA default overload joins the set when the running torch
+    # build provides it: torch.export graphs carry it as the call_function
+    # target, and the registry resolves it defensively.
+    aten_sdpa_packet = getattr(torch.ops.aten, "scaled_dot_product_attention", None)
+    if aten_sdpa_packet is not None:
+        aten_sdpa = getattr(aten_sdpa_packet, "default", None)
+        if aten_sdpa is not None:
+            expected_functions.add(aten_sdpa)
+    assert registered_functions == expected_functions
     # The Tensor.addmm method spelling was classified by the pre-registry
     # "addmm" name match, so it stays classified; torch.split always reaches
     # the cost model with a tracer-carried dim kwarg.
@@ -390,6 +407,11 @@ def test_equivalent_spellings_map_to_one_descriptor() -> None:
     assert lookup_op(function_nodes[torch.clone]) is lookup_op(
         method_nodes["clone"]
     )
+    # The ATen default overload resolves to the same descriptor as the F.*
+    # spelling: torch.export and eager graphs cost identically.
+    assert lookup_op(function_nodes[F.scaled_dot_product_attention]) is lookup_op(
+        function_nodes[_ATEN_SDPA]
+    )
 
 
 def test_lookup_op_unknown_targets_return_none() -> None:
@@ -425,6 +447,17 @@ def test_lookup_op_rejects_non_node_inputs() -> None:
         OP_REGISTRY["add"],
     ):
         assert lookup_op(bad_input) is None
+
+
+def test_aten_default_overload_resolution(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The defensive ATen overload resolver never raises at import time."""
+    # A real ATen op resolves to its default overload.
+    assert _aten_default_overload("scaled_dot_product_attention") is _ATEN_SDPA
+    # An operator the build does not provide resolves to None...
+    assert _aten_default_overload("no_such_markat_operator") is None
+    # ...and so does a packet without the requested overload.
+    monkeypatch.setattr(torch.ops.aten, "fake_packet", object(), raising=False)
+    assert _aten_default_overload("fake_packet") is None
 
 
 def test_unhashable_function_targets_are_treated_as_unknown() -> None:
@@ -770,6 +803,7 @@ def test_is_algebraic_node_expected_results() -> None:
         torch.split,
         torch.chunk,
         torch.clone,
+        _ATEN_SDPA,
     ):
         assert lookup_op(function_nodes[target]) is not None
         assert _is_algebraic_node(function_nodes[target], modules) is False
