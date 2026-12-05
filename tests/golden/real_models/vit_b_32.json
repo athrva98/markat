@@ -1,0 +1,2208 @@
+{
+  "after": {
+    "estimated_flops": 2978064384.0,
+    "estimated_memory_bytes": 373031590.4,
+    "num_call_ops": 157,
+    "num_nodes": 161,
+    "parameter_bytes": 352721824.0
+  },
+  "before": {
+    "estimated_flops": 2979017472.0,
+    "estimated_memory_bytes": 381502937.6,
+    "num_call_ops": 232,
+    "num_nodes": 236,
+    "parameter_bytes": 352795552.0
+  },
+  "config": {
+    "enable_block_diagonal_linear": false,
+    "enable_low_rank_svd": false,
+    "quantization_enabled": false,
+    "structural_enabled": true
+  },
+  "fidelity": {
+    "cosine": 1.0,
+    "relative_l2": 0.0,
+    "sqnr_db": 120.0
+  },
+  "model": "vit_b_32",
+  "modules": [
+    {
+      "config": {
+        "bias": true,
+        "dilation": [
+          1,
+          1
+        ],
+        "groups": 1,
+        "in_channels": 3,
+        "kernel_size": [
+          32,
+          32
+        ],
+        "out_channels": 768,
+        "padding": [
+          0,
+          0
+        ],
+        "stride": [
+          32,
+          32
+        ]
+      },
+      "count": 1,
+      "type": "Conv2d"
+    },
+    {
+      "config": {
+        "batch_first": true,
+        "embed_dim": 768,
+        "is_causal": false,
+        "num_heads": 12,
+        "return_tuple": false
+      },
+      "count": 12,
+      "type": "DecomposedFastAttention"
+    },
+    {
+      "config": {
+        "approximate": "none"
+      },
+      "count": 12,
+      "type": "GELU"
+    },
+    {
+      "config": {
+        "elementwise_affine": false,
+        "eps": 1e-06,
+        "normalized_shape": [
+          768
+        ]
+      },
+      "count": 12,
+      "type": "LayerNorm"
+    },
+    {
+      "config": {
+        "elementwise_affine": true,
+        "eps": 1e-06,
+        "normalized_shape": [
+          768
+        ]
+      },
+      "count": 13,
+      "type": "LayerNorm"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 3072,
+        "out_features": 768
+      },
+      "count": 12,
+      "type": "Linear"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 768,
+        "out_features": 1000
+      },
+      "count": 1,
+      "type": "Linear"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 768,
+        "out_features": 3072
+      },
+      "count": 12,
+      "type": "Linear"
+    }
+  ],
+  "nodes": [
+    {
+      "config": null,
+      "dtype": null,
+      "op": "call_function",
+      "shape": null,
+      "static_const": false,
+      "target": "builtins.getattr"
+    },
+    {
+      "config": null,
+      "dtype": null,
+      "op": "call_function",
+      "shape": null,
+      "static_const": false,
+      "target": "getitem"
+    },
+    {
+      "config": null,
+      "dtype": null,
+      "op": "call_function",
+      "shape": null,
+      "static_const": false,
+      "target": "getitem"
+    },
+    {
+      "config": null,
+      "dtype": null,
+      "op": "call_function",
+      "shape": null,
+      "static_const": false,
+      "target": "getitem"
+    },
+    {
+      "config": null,
+      "dtype": null,
+      "op": "call_function",
+      "shape": null,
+      "static_const": false,
+      "target": "_operator.eq"
+    },
+    {
+      "config": null,
+      "dtype": null,
+      "op": "call_function",
+      "shape": null,
+      "static_const": false,
+      "target": "torch._assert"
+    },
+    {
+      "config": null,
+      "dtype": null,
+      "op": "call_function",
+      "shape": null,
+      "static_const": false,
+      "target": "_operator.eq"
+    },
+    {
+      "config": null,
+      "dtype": null,
+      "op": "call_function",
+      "shape": null,
+      "static_const": false,
+      "target": "torch._assert"
+    },
+    {
+      "config": null,
+      "dtype": null,
+      "op": "call_function",
+      "shape": null,
+      "static_const": false,
+      "target": "_operator.floordiv"
+    },
+    {
+      "config": null,
+      "dtype": null,
+      "op": "call_function",
+      "shape": null,
+      "static_const": false,
+      "target": "_operator.floordiv"
+    },
+    {
+      "config": {
+        "bias": true,
+        "dilation": [
+          1,
+          1
+        ],
+        "groups": 1,
+        "in_channels": 3,
+        "kernel_size": [
+          32,
+          32
+        ],
+        "out_channels": 768,
+        "padding": [
+          0,
+          0
+        ],
+        "stride": [
+          32,
+          32
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        768,
+        4,
+        4
+      ],
+      "static_const": false,
+      "target": "Conv2d"
+    },
+    {
+      "config": null,
+      "dtype": null,
+      "op": "call_function",
+      "shape": null,
+      "static_const": false,
+      "target": "mul"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_method",
+      "shape": [
+        1,
+        768,
+        16
+      ],
+      "static_const": false,
+      "target": "reshape"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_method",
+      "shape": [
+        1,
+        16,
+        768
+      ],
+      "static_const": false,
+      "target": "permute"
+    },
+    {
+      "config": null,
+      "dtype": null,
+      "op": "call_function",
+      "shape": null,
+      "static_const": false,
+      "target": "builtins.getattr"
+    },
+    {
+      "config": null,
+      "dtype": null,
+      "op": "call_function",
+      "shape": null,
+      "static_const": false,
+      "target": "getitem"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "get_attr",
+      "shape": [
+        1,
+        1,
+        768
+      ],
+      "static_const": true,
+      "target": null
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_method",
+      "shape": [
+        1,
+        1,
+        768
+      ],
+      "static_const": false,
+      "target": "expand"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "torch._VariableFunctionsClass.cat"
+    },
+    {
+      "config": null,
+      "dtype": null,
+      "op": "call_method",
+      "shape": null,
+      "static_const": false,
+      "target": "dim"
+    },
+    {
+      "config": null,
+      "dtype": null,
+      "op": "call_function",
+      "shape": null,
+      "static_const": false,
+      "target": "_operator.eq"
+    },
+    {
+      "config": null,
+      "dtype": null,
+      "op": "call_function",
+      "shape": null,
+      "static_const": false,
+      "target": "torch._assert"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "get_attr",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": true,
+      "target": null
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "add"
+    },
+    {
+      "config": null,
+      "dtype": null,
+      "op": "call_method",
+      "shape": null,
+      "static_const": false,
+      "target": "dim"
+    },
+    {
+      "config": null,
+      "dtype": null,
+      "op": "call_function",
+      "shape": null,
+      "static_const": false,
+      "target": "_operator.eq"
+    },
+    {
+      "config": null,
+      "dtype": null,
+      "op": "call_function",
+      "shape": null,
+      "static_const": false,
+      "target": "torch._assert"
+    },
+    {
+      "config": {
+        "elementwise_affine": true,
+        "eps": 1e-06,
+        "normalized_shape": [
+          768
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "LayerNorm"
+    },
+    {
+      "config": {
+        "batch_first": true,
+        "embed_dim": 768,
+        "is_causal": false,
+        "num_heads": 12,
+        "return_tuple": false
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "DecomposedFastAttention"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "add"
+    },
+    {
+      "config": {
+        "elementwise_affine": false,
+        "eps": 1e-06,
+        "normalized_shape": [
+          768
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "LayerNorm"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 768,
+        "out_features": 3072
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        3072
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": {
+        "approximate": "none"
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        3072
+      ],
+      "static_const": false,
+      "target": "GELU"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 3072,
+        "out_features": 768
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "add"
+    },
+    {
+      "config": null,
+      "dtype": null,
+      "op": "call_method",
+      "shape": null,
+      "static_const": false,
+      "target": "dim"
+    },
+    {
+      "config": null,
+      "dtype": null,
+      "op": "call_function",
+      "shape": null,
+      "static_const": false,
+      "target": "_operator.eq"
+    },
+    {
+      "config": null,
+      "dtype": null,
+      "op": "call_function",
+      "shape": null,
+      "static_const": false,
+      "target": "torch._assert"
+    },
+    {
+      "config": {
+        "elementwise_affine": true,
+        "eps": 1e-06,
+        "normalized_shape": [
+          768
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "LayerNorm"
+    },
+    {
+      "config": {
+        "batch_first": true,
+        "embed_dim": 768,
+        "is_causal": false,
+        "num_heads": 12,
+        "return_tuple": false
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "DecomposedFastAttention"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "add"
+    },
+    {
+      "config": {
+        "elementwise_affine": false,
+        "eps": 1e-06,
+        "normalized_shape": [
+          768
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "LayerNorm"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 768,
+        "out_features": 3072
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        3072
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": {
+        "approximate": "none"
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        3072
+      ],
+      "static_const": false,
+      "target": "GELU"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 3072,
+        "out_features": 768
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "add"
+    },
+    {
+      "config": null,
+      "dtype": null,
+      "op": "call_method",
+      "shape": null,
+      "static_const": false,
+      "target": "dim"
+    },
+    {
+      "config": null,
+      "dtype": null,
+      "op": "call_function",
+      "shape": null,
+      "static_const": false,
+      "target": "_operator.eq"
+    },
+    {
+      "config": null,
+      "dtype": null,
+      "op": "call_function",
+      "shape": null,
+      "static_const": false,
+      "target": "torch._assert"
+    },
+    {
+      "config": {
+        "elementwise_affine": true,
+        "eps": 1e-06,
+        "normalized_shape": [
+          768
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "LayerNorm"
+    },
+    {
+      "config": {
+        "batch_first": true,
+        "embed_dim": 768,
+        "is_causal": false,
+        "num_heads": 12,
+        "return_tuple": false
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "DecomposedFastAttention"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "add"
+    },
+    {
+      "config": {
+        "elementwise_affine": false,
+        "eps": 1e-06,
+        "normalized_shape": [
+          768
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "LayerNorm"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 768,
+        "out_features": 3072
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        3072
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": {
+        "approximate": "none"
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        3072
+      ],
+      "static_const": false,
+      "target": "GELU"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 3072,
+        "out_features": 768
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "add"
+    },
+    {
+      "config": null,
+      "dtype": null,
+      "op": "call_method",
+      "shape": null,
+      "static_const": false,
+      "target": "dim"
+    },
+    {
+      "config": null,
+      "dtype": null,
+      "op": "call_function",
+      "shape": null,
+      "static_const": false,
+      "target": "_operator.eq"
+    },
+    {
+      "config": null,
+      "dtype": null,
+      "op": "call_function",
+      "shape": null,
+      "static_const": false,
+      "target": "torch._assert"
+    },
+    {
+      "config": {
+        "elementwise_affine": true,
+        "eps": 1e-06,
+        "normalized_shape": [
+          768
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "LayerNorm"
+    },
+    {
+      "config": {
+        "batch_first": true,
+        "embed_dim": 768,
+        "is_causal": false,
+        "num_heads": 12,
+        "return_tuple": false
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "DecomposedFastAttention"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "add"
+    },
+    {
+      "config": {
+        "elementwise_affine": false,
+        "eps": 1e-06,
+        "normalized_shape": [
+          768
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "LayerNorm"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 768,
+        "out_features": 3072
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        3072
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": {
+        "approximate": "none"
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        3072
+      ],
+      "static_const": false,
+      "target": "GELU"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 3072,
+        "out_features": 768
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "add"
+    },
+    {
+      "config": null,
+      "dtype": null,
+      "op": "call_method",
+      "shape": null,
+      "static_const": false,
+      "target": "dim"
+    },
+    {
+      "config": null,
+      "dtype": null,
+      "op": "call_function",
+      "shape": null,
+      "static_const": false,
+      "target": "_operator.eq"
+    },
+    {
+      "config": null,
+      "dtype": null,
+      "op": "call_function",
+      "shape": null,
+      "static_const": false,
+      "target": "torch._assert"
+    },
+    {
+      "config": {
+        "elementwise_affine": true,
+        "eps": 1e-06,
+        "normalized_shape": [
+          768
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "LayerNorm"
+    },
+    {
+      "config": {
+        "batch_first": true,
+        "embed_dim": 768,
+        "is_causal": false,
+        "num_heads": 12,
+        "return_tuple": false
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "DecomposedFastAttention"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "add"
+    },
+    {
+      "config": {
+        "elementwise_affine": false,
+        "eps": 1e-06,
+        "normalized_shape": [
+          768
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "LayerNorm"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 768,
+        "out_features": 3072
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        3072
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": {
+        "approximate": "none"
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        3072
+      ],
+      "static_const": false,
+      "target": "GELU"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 3072,
+        "out_features": 768
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "add"
+    },
+    {
+      "config": null,
+      "dtype": null,
+      "op": "call_method",
+      "shape": null,
+      "static_const": false,
+      "target": "dim"
+    },
+    {
+      "config": null,
+      "dtype": null,
+      "op": "call_function",
+      "shape": null,
+      "static_const": false,
+      "target": "_operator.eq"
+    },
+    {
+      "config": null,
+      "dtype": null,
+      "op": "call_function",
+      "shape": null,
+      "static_const": false,
+      "target": "torch._assert"
+    },
+    {
+      "config": {
+        "elementwise_affine": true,
+        "eps": 1e-06,
+        "normalized_shape": [
+          768
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "LayerNorm"
+    },
+    {
+      "config": {
+        "batch_first": true,
+        "embed_dim": 768,
+        "is_causal": false,
+        "num_heads": 12,
+        "return_tuple": false
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "DecomposedFastAttention"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "add"
+    },
+    {
+      "config": {
+        "elementwise_affine": false,
+        "eps": 1e-06,
+        "normalized_shape": [
+          768
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "LayerNorm"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 768,
+        "out_features": 3072
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        3072
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": {
+        "approximate": "none"
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        3072
+      ],
+      "static_const": false,
+      "target": "GELU"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 3072,
+        "out_features": 768
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "add"
+    },
+    {
+      "config": null,
+      "dtype": null,
+      "op": "call_method",
+      "shape": null,
+      "static_const": false,
+      "target": "dim"
+    },
+    {
+      "config": null,
+      "dtype": null,
+      "op": "call_function",
+      "shape": null,
+      "static_const": false,
+      "target": "_operator.eq"
+    },
+    {
+      "config": null,
+      "dtype": null,
+      "op": "call_function",
+      "shape": null,
+      "static_const": false,
+      "target": "torch._assert"
+    },
+    {
+      "config": {
+        "elementwise_affine": true,
+        "eps": 1e-06,
+        "normalized_shape": [
+          768
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "LayerNorm"
+    },
+    {
+      "config": {
+        "batch_first": true,
+        "embed_dim": 768,
+        "is_causal": false,
+        "num_heads": 12,
+        "return_tuple": false
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "DecomposedFastAttention"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "add"
+    },
+    {
+      "config": {
+        "elementwise_affine": false,
+        "eps": 1e-06,
+        "normalized_shape": [
+          768
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "LayerNorm"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 768,
+        "out_features": 3072
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        3072
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": {
+        "approximate": "none"
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        3072
+      ],
+      "static_const": false,
+      "target": "GELU"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 3072,
+        "out_features": 768
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "add"
+    },
+    {
+      "config": null,
+      "dtype": null,
+      "op": "call_method",
+      "shape": null,
+      "static_const": false,
+      "target": "dim"
+    },
+    {
+      "config": null,
+      "dtype": null,
+      "op": "call_function",
+      "shape": null,
+      "static_const": false,
+      "target": "_operator.eq"
+    },
+    {
+      "config": null,
+      "dtype": null,
+      "op": "call_function",
+      "shape": null,
+      "static_const": false,
+      "target": "torch._assert"
+    },
+    {
+      "config": {
+        "elementwise_affine": true,
+        "eps": 1e-06,
+        "normalized_shape": [
+          768
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "LayerNorm"
+    },
+    {
+      "config": {
+        "batch_first": true,
+        "embed_dim": 768,
+        "is_causal": false,
+        "num_heads": 12,
+        "return_tuple": false
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "DecomposedFastAttention"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "add"
+    },
+    {
+      "config": {
+        "elementwise_affine": false,
+        "eps": 1e-06,
+        "normalized_shape": [
+          768
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "LayerNorm"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 768,
+        "out_features": 3072
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        3072
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": {
+        "approximate": "none"
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        3072
+      ],
+      "static_const": false,
+      "target": "GELU"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 3072,
+        "out_features": 768
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "add"
+    },
+    {
+      "config": null,
+      "dtype": null,
+      "op": "call_method",
+      "shape": null,
+      "static_const": false,
+      "target": "dim"
+    },
+    {
+      "config": null,
+      "dtype": null,
+      "op": "call_function",
+      "shape": null,
+      "static_const": false,
+      "target": "_operator.eq"
+    },
+    {
+      "config": null,
+      "dtype": null,
+      "op": "call_function",
+      "shape": null,
+      "static_const": false,
+      "target": "torch._assert"
+    },
+    {
+      "config": {
+        "elementwise_affine": true,
+        "eps": 1e-06,
+        "normalized_shape": [
+          768
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "LayerNorm"
+    },
+    {
+      "config": {
+        "batch_first": true,
+        "embed_dim": 768,
+        "is_causal": false,
+        "num_heads": 12,
+        "return_tuple": false
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "DecomposedFastAttention"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "add"
+    },
+    {
+      "config": {
+        "elementwise_affine": false,
+        "eps": 1e-06,
+        "normalized_shape": [
+          768
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "LayerNorm"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 768,
+        "out_features": 3072
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        3072
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": {
+        "approximate": "none"
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        3072
+      ],
+      "static_const": false,
+      "target": "GELU"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 3072,
+        "out_features": 768
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "add"
+    },
+    {
+      "config": null,
+      "dtype": null,
+      "op": "call_method",
+      "shape": null,
+      "static_const": false,
+      "target": "dim"
+    },
+    {
+      "config": null,
+      "dtype": null,
+      "op": "call_function",
+      "shape": null,
+      "static_const": false,
+      "target": "_operator.eq"
+    },
+    {
+      "config": null,
+      "dtype": null,
+      "op": "call_function",
+      "shape": null,
+      "static_const": false,
+      "target": "torch._assert"
+    },
+    {
+      "config": {
+        "elementwise_affine": true,
+        "eps": 1e-06,
+        "normalized_shape": [
+          768
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "LayerNorm"
+    },
+    {
+      "config": {
+        "batch_first": true,
+        "embed_dim": 768,
+        "is_causal": false,
+        "num_heads": 12,
+        "return_tuple": false
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "DecomposedFastAttention"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "add"
+    },
+    {
+      "config": {
+        "elementwise_affine": false,
+        "eps": 1e-06,
+        "normalized_shape": [
+          768
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "LayerNorm"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 768,
+        "out_features": 3072
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        3072
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": {
+        "approximate": "none"
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        3072
+      ],
+      "static_const": false,
+      "target": "GELU"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 3072,
+        "out_features": 768
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "add"
+    },
+    {
+      "config": null,
+      "dtype": null,
+      "op": "call_method",
+      "shape": null,
+      "static_const": false,
+      "target": "dim"
+    },
+    {
+      "config": null,
+      "dtype": null,
+      "op": "call_function",
+      "shape": null,
+      "static_const": false,
+      "target": "_operator.eq"
+    },
+    {
+      "config": null,
+      "dtype": null,
+      "op": "call_function",
+      "shape": null,
+      "static_const": false,
+      "target": "torch._assert"
+    },
+    {
+      "config": {
+        "elementwise_affine": true,
+        "eps": 1e-06,
+        "normalized_shape": [
+          768
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "LayerNorm"
+    },
+    {
+      "config": {
+        "batch_first": true,
+        "embed_dim": 768,
+        "is_causal": false,
+        "num_heads": 12,
+        "return_tuple": false
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "DecomposedFastAttention"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "add"
+    },
+    {
+      "config": {
+        "elementwise_affine": false,
+        "eps": 1e-06,
+        "normalized_shape": [
+          768
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "LayerNorm"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 768,
+        "out_features": 3072
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        3072
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": {
+        "approximate": "none"
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        3072
+      ],
+      "static_const": false,
+      "target": "GELU"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 3072,
+        "out_features": 768
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "add"
+    },
+    {
+      "config": null,
+      "dtype": null,
+      "op": "call_method",
+      "shape": null,
+      "static_const": false,
+      "target": "dim"
+    },
+    {
+      "config": null,
+      "dtype": null,
+      "op": "call_function",
+      "shape": null,
+      "static_const": false,
+      "target": "_operator.eq"
+    },
+    {
+      "config": null,
+      "dtype": null,
+      "op": "call_function",
+      "shape": null,
+      "static_const": false,
+      "target": "torch._assert"
+    },
+    {
+      "config": {
+        "elementwise_affine": true,
+        "eps": 1e-06,
+        "normalized_shape": [
+          768
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "LayerNorm"
+    },
+    {
+      "config": {
+        "batch_first": true,
+        "embed_dim": 768,
+        "is_causal": false,
+        "num_heads": 12,
+        "return_tuple": false
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "DecomposedFastAttention"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "add"
+    },
+    {
+      "config": {
+        "elementwise_affine": false,
+        "eps": 1e-06,
+        "normalized_shape": [
+          768
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "LayerNorm"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 768,
+        "out_features": 3072
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        3072
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": {
+        "approximate": "none"
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        3072
+      ],
+      "static_const": false,
+      "target": "GELU"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 3072,
+        "out_features": 768
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "Linear"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "add"
+    },
+    {
+      "config": {
+        "elementwise_affine": true,
+        "eps": 1e-06,
+        "normalized_shape": [
+          768
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        17,
+        768
+      ],
+      "static_const": false,
+      "target": "LayerNorm"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        768
+      ],
+      "static_const": false,
+      "target": "getitem"
+    },
+    {
+      "config": {
+        "bias": true,
+        "in_features": 768,
+        "out_features": 1000
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        1000
+      ],
+      "static_const": false,
+      "target": "Linear"
+    }
+  ],
+  "rewrites": [
+    {
+      "count": 12,
+      "phase": "affine_folding",
+      "rule": "layernorm_affine_absorption"
+    },
+    {
+      "count": 1,
+      "phase": "cleanup",
+      "rule": "identity_and_cse"
+    },
+    {
+      "count": 12,
+      "phase": "structural_attention",
+      "rule": "mha_to_fast_sdpa"
+    }
+  ]
+}
