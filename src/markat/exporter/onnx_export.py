@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 import tempfile
 from typing import Any, Literal, Sequence
+import warnings
 
 from google.protobuf.message import EncodeError
 import numpy as np
@@ -178,6 +179,96 @@ def _graph_attributes(node: onnx.NodeProto) -> Iterator[onnx.GraphProto]:
             yield attribute.g
         elif attribute.type == onnx.AttributeProto.GRAPHS:
             yield from attribute.graphs
+
+
+_CONV_OPS = frozenset({"Conv", "ConvTranspose"})
+_MATMUL_OPS = frozenset({"Gemm", "MatMul"})
+
+
+def _constant_tensor(node: onnx.NodeProto) -> onnx.TensorProto | None:
+    """Return the tensor value carried by a ``Constant`` node, if any."""
+    for attribute in node.attribute:
+        if attribute.name == "value":
+            return attribute.t
+    return None
+
+
+def _resolve_weight_dtype(
+    node: onnx.NodeProto,
+    initializers: dict[str, onnx.TensorProto],
+    constants: dict[str, onnx.TensorProto],
+) -> int | None:
+    """Return the ONNX element type of the node's weight constant.
+
+    ``Conv``/``ConvTranspose``/``Gemm`` carry the weight as ``input[1]``.
+    ``MatMul`` is normally ``x @ W`` but a graph may place the constant weight
+    first, so either constant input is accepted.
+    """
+    if node.op_type in _CONV_OPS or node.op_type == "Gemm":
+        candidates = node.input[1:2]
+    else:
+        candidates = [
+            name for name in node.input if name in initializers or name in constants
+        ]
+    for name in candidates:
+        tensor = initializers.get(name)
+        if tensor is not None:
+            return tensor.data_type
+        value = constants.get(name)
+        if value is not None:
+            return value.data_type
+    return None
+
+
+def _audit_graph_dtypes(
+    graph: onnx.GraphProto,
+    target_backend: TargetBackendProfile,
+) -> None:
+    """Reject bfloat16 weights that the module-level gate cannot see.
+
+    The module gate recognizes Markat wrapper classes; a raw ``nn.Conv2d`` or
+    ``nn.Linear`` whose parameters are bfloat16 (constructed directly or
+    restored from a checkpoint) exports a graph whose weight initializers are
+    bfloat16. ONNX ``Conv``/``ConvTranspose`` admit only float16/float/double,
+    so bfloat16 there is always refused. A bfloat16 ``Gemm``/``MatMul`` weight
+    is refused unless the resolved profile declares bfloat16 matmul support.
+    Control-flow subgraphs are audited recursively.
+    """
+    initializers = {tensor.name: tensor for tensor in graph.initializer}
+    constants: dict[str, onnx.TensorProto] = {}
+    for node in graph.node:
+        if node.op_type == "Constant":
+            value = _constant_tensor(node)
+            if value is not None:
+                for output_name in node.output:
+                    constants[output_name] = value
+
+    for node in graph.node:
+        if node.op_type in _CONV_OPS:
+            if (
+                _resolve_weight_dtype(node, initializers, constants)
+                == onnx.TensorProto.BFLOAT16
+            ):
+                raise ValueError(
+                    f"BF16 {node.op_type} is not representable in ONNX: "
+                    f"Conv/ConvTranspose only allow float16/float/double, and "
+                    f"{target_backend.ep_name} cannot accept it (node "
+                    f"'{node.name or '<unnamed>'}')"
+                )
+        elif (
+            node.op_type in _MATMUL_OPS
+            and torch.bfloat16 not in target_backend.matmul_dtypes
+            and _resolve_weight_dtype(node, initializers, constants)
+            == onnx.TensorProto.BFLOAT16
+        ):
+            raise ValueError(
+                f"BF16 {node.op_type} is not supported by {target_backend.ep_name} "
+                f"(node '{node.name or '<unnamed>'}): the resolved profile does "
+                "not declare bfloat16 in matmul_dtypes, and a provider without a "
+                "BF16 GEMM kernel cannot execute it"
+            )
+        for subgraph in _graph_attributes(node):
+            _audit_graph_dtypes(subgraph, target_backend)
 
 
 def _audit_graph(
@@ -505,16 +596,20 @@ def export_onnx(
     before ``torch.onnx.export`` runs: a bfloat16 Conv is always refused (ONNX
     admits only float16/float/double for ``Conv``), a bfloat16 Linear is refused
     on an EP without a BF16 GEMM kernel, and integer-quantized modules are
-    refused on a provider that cannot consume QDQ. Unsupported combinations
-    fail here with the module path instead of inside ONNX/ORT.
+    refused on a provider that cannot consume QDQ. After export the produced
+    proto is audited again at graph level, so raw ``nn.Conv2d``/``nn.Linear``
+    parameters that bypass the module classes are caught before serialization.
+    Unsupported combinations fail here, before the artifact is written, instead
+    of inside ONNX/ORT.
 
     After export the provider-optimized graph is audited for fused quantized
     kernels. ``require_fused_int8=True`` turns a non-zero
     ``unfused_qdq_around_quantized`` count into a ``RuntimeError`` only when the
     resolved profile declares INT8 kernels; generic ORT CPU exports stay
-    portable QDQ and report the audit without failing. Shared activations get
-    one Q/DQ pair per consumer edge so a provider can fuse each quantized op
-    independently.
+    portable QDQ, report the audit without failing, and warn that fusion could
+    not be enforced. A request with no quantized ops also warns. Shared
+    activations get one Q/DQ pair per consumer edge so a provider can fuse each
+    quantized op independently.
     """
     ex_tuple = (example_inputs,) if isinstance(example_inputs, torch.Tensor) else tuple(example_inputs)
     # Share untouched weights with the caller; scan unrolling and plugin flags
@@ -568,6 +663,12 @@ def export_onnx(
         imp = proto.opset_import.add()
         imp.domain = "markat"
         imp.version = 1
+
+    # Graph-level dtype audit: the module gate above only recognises Markat
+    # wrapper classes, so a raw nn.Conv2d/nn.Linear with bfloat16 parameters
+    # (created directly or restored from a checkpoint) would otherwise reach
+    # ORT and fail at load. Run on the produced proto before anything is written.
+    _audit_graph_dtypes(proto.graph, profile)
 
     # Give every consumer of a shared activation its own Q/DQ pair before the
     # artifact is written: runtimes require a single-consumer dequantizer to
@@ -659,6 +760,21 @@ def export_onnx(
     if not has_markat_domain and not write_external and has_quantize_nodes:
         assert serialized is not None
         fusion_audit = _audit_quantized_fusion(serialized)
+    if require_fused_int8 and not profile.int8_kernels:
+        warnings.warn(
+            f"require_fused_int8 was requested on {profile.ep_name}, but the profile "
+            "declares no INT8 kernels; the portable QDQ graph is exported and fusion "
+            "is reported without being enforced.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+    if require_fused_int8 and profile.int8_kernels and not has_quantize_nodes:
+        warnings.warn(
+            f"require_fused_int8 was requested on {profile.ep_name}, but the exported "
+            "graph has no QuantizeLinear nodes, so there is no quantized op to fuse.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
     if require_fused_int8 and profile.int8_kernels and has_quantize_nodes:
         if not fusion_audit:
             raise RuntimeError(

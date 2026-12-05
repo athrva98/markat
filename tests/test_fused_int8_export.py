@@ -442,7 +442,8 @@ class _Bf16ConvModel(nn.Module):
 
 def test_resolve_profile_none_is_explicit_generic_ort_cpu() -> None:
     generic = resolve_profile(None)
-    assert generic is profile_module._GENERIC_ORT_CPU_PROFILE
+    assert generic == profile_module._GENERIC_ORT_CPU_PROFILE
+    assert generic is not profile_module._GENERIC_ORT_CPU_PROFILE
     assert generic.ep_name == "CPUExecutionProvider"
     assert torch.bfloat16 not in generic.matmul_dtypes
     assert torch.bfloat16 not in generic.conv_dtypes
@@ -451,6 +452,21 @@ def test_resolve_profile_none_is_explicit_generic_ort_cpu() -> None:
 
     profile = TargetBackendProfile.tensorrt_orin()
     assert resolve_profile(profile) is profile
+
+
+def test_resolve_profile_none_returns_an_independent_copy() -> None:
+    first = resolve_profile(None)
+    second = resolve_profile(None)
+    assert first is not second
+
+    first.ep_name = "MutatedExecutionProvider"
+    first.matmul_dtypes = frozenset({torch.bfloat16})
+    first.allowed_schemes.append(QuantScheme.BF16)
+    assert resolve_profile(None).ep_name == "CPUExecutionProvider"
+    assert torch.bfloat16 not in resolve_profile(None).matmul_dtypes
+    assert QuantScheme.BF16 not in resolve_profile(None).allowed_schemes
+    assert profile_module._GENERIC_ORT_CPU_PROFILE.ep_name == "CPUExecutionProvider"
+    assert QuantScheme.BF16 not in profile_module._GENERIC_ORT_CPU_PROFILE.allowed_schemes
 
 
 def test_bf16_linear_refused_on_generic_ort_cpu_before_export(
@@ -510,6 +526,241 @@ def test_bf16_conv_is_refused_for_every_profile(
 ) -> None:
     with pytest.raises(ValueError, match="BF16 Conv is not representable in ONNX"):
         assert_exportable_dtypes(_Bf16ConvModel(), profile)
+
+
+class _RawConvModel(nn.Module):
+    """A plain conv with no Markat wrapper, so only the graph audit can see it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.conv = nn.Conv2d(4, 4, 3, padding=1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.conv(x)
+
+
+class _RawLinearModel(nn.Module):
+    """A plain linear with no Markat wrapper, so only the graph audit can see it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.fc = nn.Linear(8, 4)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.fc(x)
+
+
+@pytest.mark.parametrize(
+    "profile",
+    [
+        None,
+        TargetBackendProfile.tensorrt_orin(),
+        TargetBackendProfile.tensorrt_thor(),
+        TargetBackendProfile.qnn_htp(),
+        TargetBackendProfile.openvino_cpu(),
+    ],
+    ids=["generic", "orin", "thor", "qnn", "openvino"],
+)
+def test_raw_bf16_conv_refused_after_export_for_every_profile(
+    profile: TargetBackendProfile | None, tmp_path: Path
+) -> None:
+    model = _RawConvModel().eval().to(torch.bfloat16)
+    example = torch.randn(1, 4, 8, 8, dtype=torch.bfloat16)
+    artifact = tmp_path / "raw_conv.onnx"
+
+    with pytest.raises(
+        ValueError, match="BF16 Conv is not representable in ONNX"
+    ) as excinfo:
+        export_onnx(
+            model,
+            example,
+            output_path=artifact,
+            target_backend=profile,
+            verify_ort=False,
+        )
+
+    message = str(excinfo.value)
+    assert "Conv/ConvTranspose only allow float16/float/double" in message
+    assert "conv2d" in message
+    # The audit runs before serialization, so no artifact (or sidecar) exists.
+    assert not artifact.exists()
+    assert not (tmp_path / "raw_conv.onnx.data").exists()
+
+
+@pytest.mark.parametrize(
+    "profile",
+    [
+        None,
+        TargetBackendProfile.qnn_htp(),
+        TargetBackendProfile.openvino_cpu(),
+    ],
+    ids=["generic", "qnn", "openvino"],
+)
+def test_raw_bf16_linear_refused_after_export_without_bf16_matmul(
+    profile: TargetBackendProfile | None,
+) -> None:
+    model = _RawLinearModel().eval().to(torch.bfloat16)
+    example = torch.randn(2, 8, dtype=torch.bfloat16)
+
+    with pytest.raises(ValueError, match="BF16 (Gemm|MatMul)") as excinfo:
+        export_onnx(model, example, target_backend=profile, verify_ort=False)
+
+    message = str(excinfo.value)
+    expected_ep = profile.ep_name if profile is not None else "CPUExecutionProvider"
+    assert expected_ep in message
+    assert "matmul_dtypes" in message
+
+
+def test_raw_bf16_linear_exports_on_profile_declaring_bf16_matmul() -> None:
+    model = _RawLinearModel().eval().to(torch.bfloat16)
+    thor = TargetBackendProfile.tensorrt_thor()
+    assert torch.bfloat16 in thor.matmul_dtypes
+
+    proto, report = export_onnx(
+        model,
+        torch.randn(2, 8, dtype=torch.bfloat16),
+        target_backend=thor,
+        # ORT CPU has no BF16 Gemm kernel, so execution is out of scope here;
+        # the graph-level gate is what this test pins.
+        verify_ort=False,
+    )
+    assert any(node.op_type in ("Gemm", "MatMul") for node in proto.graph.node)
+    assert report.onnx_checker_passed is True
+    assert any(
+        tensor.data_type == onnx.TensorProto.BFLOAT16
+        for tensor in proto.graph.initializer
+    )
+
+
+def test_fp32_raw_conv_and_linear_still_export() -> None:
+    class _Mixed(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.conv = nn.Conv2d(4, 8, 3, padding=1)
+            self.fc = nn.Linear(8, 5)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            pooled = self.conv(x).mean(dim=(2, 3))
+            return self.fc(pooled)
+
+    model = _Mixed().eval()
+    proto, report = export_onnx(
+        model, torch.randn(2, 4, 8, 8), target_backend=None, verify_ort=True
+    )
+
+    assert report.onnx_checker_passed is True
+    assert any(node.op_type == "Conv" for node in proto.graph.node)
+    assert any(node.op_type in ("Gemm", "MatMul") for node in proto.graph.node)
+    assert all(
+        tensor.data_type != onnx.TensorProto.BFLOAT16
+        for tensor in proto.graph.initializer
+    )
+    assert report.ort_fidelity is not None
+    assert report.ort_fidelity.cosine_similarity > 0.99
+
+
+def _bf16_tensor(name: str, dims: list[int]) -> onnx.TensorProto:
+    count = 1
+    for dim in dims:
+        count *= dim
+    return helper.make_tensor(
+        name, TensorProto.BFLOAT16, dims, raw=True, vals=b"\x00" * (count * 2)
+    )
+
+
+def test_graph_dtype_audit_reads_matmul_initializer_weight() -> None:
+    graph = helper.make_graph(
+        [helper.make_node("MatMul", ["x", "w"], ["y"])],
+        "bf16_matmul",
+        [helper.make_tensor_value_info("x", TensorProto.BFLOAT16, [2, 4])],
+        [helper.make_tensor_value_info("y", TensorProto.BFLOAT16, [2, 8])],
+        initializer=[_bf16_tensor("w", [4, 8])],
+    )
+
+    with pytest.raises(ValueError, match="BF16 MatMul") as excinfo:
+        onnx_export_module._audit_graph_dtypes(graph, resolve_profile(None))
+    assert "CPUExecutionProvider" in str(excinfo.value)
+
+
+def test_graph_dtype_audit_reads_constant_weight() -> None:
+    constant = helper.make_node(
+        "Constant", [], ["w"], value=_bf16_tensor("w_value", [4, 8])
+    )
+    graph = helper.make_graph(
+        [constant, helper.make_node("MatMul", ["x", "w"], ["y"])],
+        "bf16_constant_matmul",
+        [helper.make_tensor_value_info("x", TensorProto.BFLOAT16, [2, 4])],
+        [helper.make_tensor_value_info("y", TensorProto.BFLOAT16, [2, 8])],
+    )
+
+    with pytest.raises(ValueError, match="BF16 MatMul"):
+        onnx_export_module._audit_graph_dtypes(graph, resolve_profile(None))
+
+
+def test_graph_dtype_audit_ignores_non_tensor_constants() -> None:
+    constant = helper.make_node("Constant", [], ["w"], value_ints=[0])
+    graph = helper.make_graph(
+        [constant, helper.make_node("MatMul", ["x", "w"], ["y"])],
+        "non_tensor_constant",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 4])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [2, 4])],
+    )
+
+    # No tensor payload means no resolvable weight dtype; the audit must not
+    # raise on an unrelated constant.
+    onnx_export_module._audit_graph_dtypes(graph, resolve_profile(None))
+
+
+def test_graph_dtype_audit_recurses_into_control_flow_subgraphs() -> None:
+    then_branch = helper.make_graph(
+        [helper.make_node("Conv", ["sx", "sw"], ["sy"])],
+        "then",
+        [],
+        [],
+        initializer=[_bf16_tensor("sw", [4, 4, 3, 3])],
+    )
+    else_branch = helper.make_graph([], "else", [], [])
+    top = helper.make_graph(
+        [
+            helper.make_node(
+                "If",
+                ["cond"],
+                ["y"],
+                then_branch=then_branch,
+                else_branch=else_branch,
+            )
+        ],
+        "top",
+        [],
+        [],
+    )
+
+    with pytest.raises(ValueError, match="BF16 Conv is not representable"):
+        onnx_export_module._audit_graph_dtypes(top, resolve_profile(None))
+
+
+def test_openvino_cpu_does_not_claim_bf16_matmul() -> None:
+    profile = resolve_profile(TargetBackendProfile.openvino_cpu())
+    assert torch.bfloat16 not in profile.matmul_dtypes
+    assert QuantScheme.BF16 not in profile.allowed_schemes
+    assert torch.float16 in profile.matmul_dtypes
+    assert QuantScheme.FP16 in profile.allowed_schemes
+
+
+def test_bf16_linear_refused_on_openvino_cpu() -> None:
+    model = _Bf16LinearModel().eval()
+    openvino = TargetBackendProfile.openvino_cpu()
+
+    with pytest.raises(ValueError, match="CPUExecutionProvider"):
+        assert_exportable_dtypes(model, openvino)
+
+    with pytest.raises(ValueError, match="CPUExecutionProvider"):
+        export_onnx(
+            model,
+            torch.randn(2, 8),
+            target_backend=openvino,
+            verify_ort=False,
+        )
 
 
 def test_fp16_conv_refused_on_profile_without_fp16_conv() -> None:
@@ -597,3 +848,34 @@ def test_require_fused_int8_refuses_unverifiable_external_data(tmp_path: Path) -
             require_fused_int8=True,
             verify_ort=False,
         )
+
+
+def test_require_fused_int8_warns_without_int8_kernels() -> None:
+    torch.manual_seed(7)
+    model = _LegacyQuantLinear().eval()
+
+    with pytest.warns(RuntimeWarning, match="declares no INT8 kernels"):
+        _proto, report = export_onnx(
+            model,
+            torch.randn(2, 8),
+            target_backend=None,
+            require_fused_int8=True,
+            verify_ort=False,
+        )
+
+    assert report.fusion_audit["unfused_qdq_around_quantized"] == 1
+
+
+def test_require_fused_int8_warns_when_graph_has_no_quantize_nodes() -> None:
+    model = nn.Sequential(nn.Linear(8, 4)).eval()
+
+    with pytest.warns(RuntimeWarning, match="no QuantizeLinear nodes"):
+        _proto, report = export_onnx(
+            model,
+            torch.randn(2, 8),
+            target_backend=TargetBackendProfile.tensorrt_orin(),
+            require_fused_int8=True,
+            verify_ort=False,
+        )
+
+    assert report.fusion_audit == {}

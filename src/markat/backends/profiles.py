@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Literal
@@ -288,14 +289,17 @@ class TargetBackendProfile:
             hardware=HardwareProfile.cpu_avx512(),
             allowed_schemes=[
                 QuantScheme.FP32,
-                QuantScheme.BF16,
+                QuantScheme.FP16,
                 QuantScheme.INT8_STATIC_QDQ,
                 QuantScheme.INT8_DYNAMIC,
             ],
-            # OpenVINO / ORT CPU: FP32/FP16, BF16 GEMM where the CPU ISA exposes
-            # it, FP32/FP16 Conv. INT8 kernels are documented (VNNI/AMX on x86).
+            # OpenVINO / ORT CPU over plain AVX-512: FP32/FP16 GEMM and Conv.
+            # BF16 GEMM needs AVX512_BF16/AMX, which this base CPU EP does not
+            # declare (ORT CPU rejects a BF16 Gemm as NOT_IMPLEMENTED), so BF16
+            # is deliberately absent. A future ``openvino_amx``/BF16 profile can
+            # add it once it also declares the matching ISA.
             conv_dtypes=frozenset({torch.float32, torch.float16}),
-            matmul_dtypes=frozenset({torch.float32, torch.float16, torch.bfloat16}),
+            matmul_dtypes=frozenset({torch.float32, torch.float16}),
             quant_format="qdq",
             int8_kernels=True,
         )
@@ -307,7 +311,8 @@ class TargetBackendProfile:
 #: implements FP32 and FP16 ``Conv``/``Gemm``/``MatMul``, has no BF16 ``Gemm``
 #: kernel, and consumes QDQ graphs. INT8 fusion is host-ISA dependent
 #: (VNNI/AMX), so it is not assumed: the fusion audit reports the real result
-#: and ``require_fused_int8`` stays a no-op unless an EP declares the kernels.
+#: and ``require_fused_int8`` warns instead of enforcing fusion unless an EP
+#: declares the kernels.
 _GENERIC_ORT_CPU_PROFILE = TargetBackendProfile(
     name="generic_ort_cpu",
     ep_name="CPUExecutionProvider",
@@ -335,5 +340,11 @@ def resolve_profile(
 
     Every legality gate goes through this helper so ``target_backend=None`` is
     one code path with an explicit capability set instead of "no constraints".
+    The generic descriptor is copied so a caller cannot mutate the shared
+    module-level singleton.
     """
-    return _GENERIC_ORT_CPU_PROFILE if target_backend is None else target_backend
+    if target_backend is None:
+        # Deep copy (not just a shallow copy) so a caller mutating the mutable
+        # ``allowed_schemes`` list cannot corrupt the shared singleton either.
+        return copy.deepcopy(_GENERIC_ORT_CPU_PROFILE)
+    return target_backend

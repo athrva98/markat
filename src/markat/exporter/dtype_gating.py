@@ -6,10 +6,21 @@
 ONNX's ``Conv``/``ConvTranspose`` type constraint admits only float16/float/
 double, so a bfloat16 Conv can never be serialized. A bfloat16 ``Linear``
 (``Gemm``/``MatMul``) is serializable but only executable where the execution
-provider has a BF16 kernel; ONNX Runtime's CPU EP has none. The gates below
-run on the module tree before ``torch.onnx.export`` so a bad combination fails
-with the offending module path and execution provider instead of a schema or
-kernel error from ONNX/ORT.
+provider has a BF16 kernel; ONNX Runtime's CPU EP has none.
+
+Two complementary checks enforce the capability matrix:
+
+1. Module-level (:func:`assert_exportable_dtypes`) walks the module tree before
+   ``torch.onnx.export`` and validates Markat's ``HalfPrecision*`` and integer
+   quantized wrapper classes.
+2. Graph-level (:func:`markat.exporter.onnx_export._audit_graph_dtypes`) runs on
+   the produced ``ModelProto`` after export and before serialization, resolving
+   ``Conv``/``ConvTranspose`` weight-initializer dtypes and ``Gemm``/``MatMul``
+   weight dtypes. This catches raw ``nn.Conv2d``/``nn.Linear`` parameters that
+   the module walk cannot recognise.
+
+Either check fails with the offending module or node and execution provider
+instead of a schema or kernel error from ONNX/ORT.
 """
 
 from __future__ import annotations
