@@ -241,7 +241,7 @@
     {
       "config": null,
       "dtype": "torch.float32",
-      "op": "call_method",
+      "op": "call_function",
       "shape": [
         1,
         768,
@@ -253,7 +253,7 @@
     {
       "config": null,
       "dtype": "torch.float32",
-      "op": "call_method",
+      "op": "call_function",
       "shape": [
         1,
         16,
@@ -2188,6 +2188,16 @@
       "count": 12,
       "phase": "affine_folding",
       "rule": "layernorm_affine_absorption"
+    },
+    {
+      "count": 1,
+      "phase": "canonicalize",
+      "rule": "permute_to_function"
+    },
+    {
+      "count": 1,
+      "phase": "canonicalize",
+      "rule": "reshape_to_function"
     },
     {
       "count": 1,

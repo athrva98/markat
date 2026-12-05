@@ -17,6 +17,7 @@ from markat.cost_model import RooflineCostModel
 from markat.egraph.pass_runner import _cleanup_unused_submodules_and_buffers, run_egraph_simplification
 from markat.frontend.ingest import ingest_model
 from markat.frontend.metadata import propagate_metadata
+from markat.ir import canonicalize_graph
 from markat.passes.folding import fold_affine_norms, fold_constants
 from markat.passes.fusion import eliminate_identities_and_cse, fuse_horizontal_linears
 from markat.quantization.planner import run_mixed_precision_quantization
@@ -81,6 +82,10 @@ class MarkatSimplifier:
         # 1. Frontend ingestion & baseline telemetry
         gm = ingest_model(model, example_inputs=norm_example, frontend=self.config.frontend)
         propagate_metadata(gm, norm_example)
+        canonical_events = canonicalize_graph(gm)
+        if canonical_events:
+            report.rewrites.extend(canonical_events)
+            propagate_metadata(gm, norm_example)
         report.before = self.cost_model.evaluate_graph(gm)
 
         # Capture ground-truth FP32 reference outputs before any transformation

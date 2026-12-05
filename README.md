@@ -148,18 +148,20 @@ The bundle contains `scene_encoder.onnx`, `denoise_step.onnx`, `markat_schedule.
 ```mermaid
 flowchart LR
     A[Ingest] --> B[Metadata]
-    B --> C[Stream batching]
-    C --> D[Attention specialization]
-    D --> E[Algebraic e-graph]
-    E --> F[Structured weights]
-    F --> G[Mixed precision]
-    G --> H[ONNX / QDQ export]
+    B --> C[Canonicalize]
+    C --> D[Stream batching]
+    D --> E[Attention specialization]
+    E --> F[Algebraic e-graph]
+    F --> G[Structured weights]
+    G --> H[Mixed precision]
+    H --> I[ONNX / QDQ export]
 ```
 
 | Stage | Entry point | What changes |
 |---|---|---|
 | Ingest | `ingest_model` | Normalizes FX, TorchScript, and `torch.export` programs into an eval-mode `GraphModule` with cloned state. |
 | Metadata | `propagate_metadata` | Concrete `ShapeProp` when inputs exist; symbolic shape and constant-provenance propagation otherwise. |
+| Canonicalize | `canonicalize_graph` | Rewrites layout `call_method` nodes (`view`, `reshape`, `transpose`, `permute`, `flatten`) onto canonical `call_function` targets with positive axis indices where the rank is known, and elides inference `detach` nodes. |
 | Stream batching | `vectorize_isomorphic_streams` | Packs independent identical sensor stems into one batched op and re-splits the result. |
 | Attention | `_try_specialize_mha`, `_try_specialize_functional_sdpa`, `_try_specialize_decomposed_baddbmm_attention` | Block-sparse, causal, or unmasked SDPA with static mask schedules. |
 | Algebra | `run_egraph_simplification` | Saturates matmul associativity, distributivity, scale absorption, and layout algebra; extracts the lowest-cost equivalent DAG. |
@@ -207,7 +209,7 @@ The demos build representative Transformer and four-camera DiT policies, run the
 python -m pytest -q --cov=markat --cov-branch --cov-report=term-missing
 ```
 
-The suite contains **214 tests** and reports **95.9% branch coverage** locally. CI runs it on Linux with Python 3.10 and 3.12 and on Windows with Python 3.12, publishes the per-module table to the job summary, and uploads `coverage.xml`. `[tool.coverage.report] fail_under` is the ratchet floor; raise it as the suite grows. A `policy` job enforces the floor, rejects new skip/xfail markers and workflow bypasses, and requires tests for executable source changes; the Linux Python 3.12 job enforces 95% patch coverage with `diff-cover`.
+The suite contains **229 tests** and reports **96.1% branch coverage** locally. CI runs it on Linux with Python 3.10 and 3.12 and on Windows with Python 3.12, publishes the per-module table to the job summary, and uploads `coverage.xml`. `[tool.coverage.report] fail_under` is the ratchet floor; raise it as the suite grows. A `policy` job enforces the floor, rejects new skip/xfail markers and workflow bypasses, and requires tests for executable source changes; the Linux Python 3.12 job enforces 95% patch coverage with `diff-cover`.
 
 What the tests cover:
 
