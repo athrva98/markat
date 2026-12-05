@@ -6,8 +6,10 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from typing import Any
 
+import sympy
 import torch
 import torch.fx as fx
 import torch.nn as nn
@@ -35,24 +37,120 @@ def _dtype_bytes(dtype: torch.dtype | None) -> int:
     return mapping.get(dtype, 4)
 
 
-def _numel_from_shape(shape: tuple[Any, ...] | torch.Size | None, default_sym: int = 64) -> int:
+DimBounds = Mapping[str, tuple[int | None, int, int | None]]
+DimBindings = Mapping[str, int]
+
+
+def bindings_from_bounds(bounds: DimBounds, mode: str = "typical") -> dict[str, int]:
+    """Turn declared symbol intervals into concrete integer bindings.
+
+    ``mode`` selects the lower endpoint (``"min"``), the nominal value
+    (``"typical"``), or the upper endpoint (``"max"``). An unbounded endpoint
+    falls back to the typical value. Dimensions are clamped to at least 1.
+    """
+    if mode not in ("min", "typical", "max"):
+        raise ValueError("mode must be one of 'min', 'typical', or 'max'")
+    resolved: dict[str, int] = {}
+    for name, (lo, typical, hi) in bounds.items():
+        if mode == "min":
+            value = lo if lo is not None else typical
+        elif mode == "max":
+            value = hi if hi is not None else typical
+        else:
+            value = typical
+        resolved[str(name)] = max(int(value), 1)
+    return resolved
+
+
+def _resolve_dim_value(
+    dim: Any, bindings: DimBindings | None = None, default_sym: int = 64
+) -> int:
+    """Resolve a shape dimension to an int using symbol bindings."""
+    if isinstance(dim, int):
+        return max(dim, 1)
+    if bindings:
+        if isinstance(dim, sympy.Symbol):
+            value = bindings.get(dim.name)
+            if value is not None:
+                return max(int(value), 1)
+        elif isinstance(dim, sympy.Expr):
+            free = dim.free_symbols
+            if free and all(symbol.name in bindings for symbol in free):
+                substitution = {symbol: bindings[symbol.name] for symbol in free}
+                try:
+                    return max(int(sympy.simplify(dim.subs(substitution))), 1)
+                except (TypeError, ValueError):
+                    pass
+    try:
+        return max(int(dim), 1)
+    except (TypeError, ValueError):
+        return default_sym
+
+
+def _numel_from_shape(
+    shape: tuple[Any, ...] | torch.Size | None,
+    default_sym: int = 64,
+    bindings: DimBindings | None = None,
+) -> int:
+    """Return the element count, resolving symbols through ``bindings``.
+
+    Symbols absent from ``bindings`` keep the conservative ``default_sym``
+    fallback; declared symbols are always resolved by the caller.
+    """
     if shape is None:
         return 0
     total = 1
     for dim in shape:
-        if isinstance(dim, int):
-            total *= max(dim, 1)
-        else:
-            # Symbolic dimension (SymInt / sympy.Expr): evaluate with nominal size
-            try:
-                total *= max(int(dim), 1)
-            except Exception:
-                total *= default_sym
+        total *= _resolve_dim_value(dim, bindings, default_sym)
     return total
 
 
+def _owning_graph_module(node: fx.Node) -> fx.GraphModule | None:
+    graph = getattr(node, "graph", None)
+    return getattr(graph, "owning_module", None)
+
+
+def _typical_bindings(gm: fx.GraphModule | None) -> dict[str, int]:
+    if gm is None:
+        return {}
+    meta = getattr(gm, "meta", None)
+    bounds = meta.get("markat_dim_bounds") if isinstance(meta, dict) else None
+    if not bounds:
+        return {}
+    return bindings_from_bounds(bounds, "typical")
+
+
+def _merge_bindings(
+    bindings: DimBindings | None, gm: fx.GraphModule | None
+) -> dict[str, int]:
+    """Explicit bindings win; declared symbols missing from them use ``typical``."""
+    merged = _typical_bindings(gm)
+    if bindings is not None:
+        merged.update({str(name): int(value) for name, value in bindings.items()})
+    return merged
+
+
 def extract_node_shape_dtype(node: fx.Node) -> tuple[tuple[Any, ...] | None, torch.dtype | None]:
-    """Extract shape and dtype from FX `tensor_meta` or `val` metadata."""
+    """Extract shape and dtype, preferring symbolic `markat_shape` when declared.
+
+    A graph with declared dynamic bounds must use the symbolic Markat shape so
+    cost evaluation can resolve it through the bindings. Outside that case a
+    symbolic fallback shape may be only a best-effort guess, so the concrete
+    ``tensor_meta``/``val`` populated by a partially successful ShapeProp wins.
+    """
+    markat_shape = node.meta.get("markat_shape")
+    markat_dtype = node.meta.get("markat_dtype", torch.float32)
+    gm = _owning_graph_module(node)
+    gm_meta = getattr(gm, "meta", None)
+    declares_dynamics = isinstance(gm_meta, dict) and bool(
+        gm_meta.get("markat_dim_bounds")
+    )
+    has_symbols = markat_shape is not None and any(
+        isinstance(dim, sympy.Expr) for dim in markat_shape
+    )
+    if markat_shape is not None and (declares_dynamics or not has_symbols):
+        return tuple(markat_shape), markat_dtype
+
     meta = node.meta.get("tensor_meta")
     if meta is not None:
         if hasattr(meta, "shape") and hasattr(meta, "dtype"):
@@ -66,8 +164,6 @@ def extract_node_shape_dtype(node: fx.Node) -> tuple[tuple[Any, ...] | None, tor
     if isinstance(val, (tuple, list)) and len(val) > 0 and isinstance(val[0], torch.Tensor):
         return tuple(val[0].shape), val[0].dtype
 
-    markat_shape = node.meta.get("markat_shape")
-    markat_dtype = node.meta.get("markat_dtype", torch.float32)
     if markat_shape is not None:
         return tuple(markat_shape), markat_dtype
     return None, None
@@ -120,23 +216,33 @@ class RooflineCostModel:
         return float(total)
 
     def estimate_node_cost(
-        self, node: fx.Node, modules: dict[str, nn.Module]
+        self,
+        node: fx.Node,
+        modules: dict[str, nn.Module],
+        bindings: DimBindings | None = None,
     ) -> tuple[float, float, float]:
-        """Return (flops, mem_bytes, latency_ms) for a single FX node."""
+        """Return (flops, mem_bytes, latency_ms) for a single FX node.
+
+        Symbolic dimensions resolve through ``bindings`` first. When bindings
+        are omitted, declared symbols use their ``typical`` values from
+        ``gm.meta['markat_dim_bounds']`` and undeclared symbols keep the
+        conservative 64-element fallback.
+        """
         if node.op in ("placeholder", "get_attr", "output"):
             return 0.0, 0.0, 0.0
 
+        resolved = _merge_bindings(bindings, _owning_graph_module(node))
         out_shape, out_dtype = extract_node_shape_dtype(node)
-        out_bytes = _numel_from_shape(out_shape) * _dtype_bytes(out_dtype)
+        out_bytes = _numel_from_shape(out_shape, bindings=resolved) * _dtype_bytes(out_dtype)
 
         in_bytes = 0
         in_shapes: list[tuple[int, ...]] = []
         for arg in node.all_input_nodes:
             s, dt = extract_node_shape_dtype(arg)
             if s is not None:
-                norm_s = tuple(int(d) if isinstance(d, int) else 64 for d in s)
+                norm_s = tuple(_resolve_dim_value(d, resolved) for d in s)
                 in_shapes.append(norm_s)
-                in_bytes += _numel_from_shape(norm_s) * _dtype_bytes(dt)
+                in_bytes += _numel_from_shape(norm_s, bindings=resolved) * _dtype_bytes(dt)
 
         flops = 0.0
         speedup_mult = 1.0
@@ -155,7 +261,9 @@ class RooflineCostModel:
                     flops = 2.0 * batch_tokens * submod.in_features * submod.out_features
                 elif isinstance(submod, nn.Conv2d):
                     if out_shape is not None and len(out_shape) == 4:
-                        b, c_out, h_out, w_out = (int(x) if isinstance(x, int) else 32 for x in out_shape)
+                        b, c_out, h_out, w_out = (
+                            _resolve_dim_value(x, resolved) for x in out_shape
+                        )
                         k_h, k_w = submod.kernel_size
                         flops = (
                             2.0
@@ -183,9 +291,9 @@ class RooflineCostModel:
                         # Add explicit mask traffic if 4th/attn_mask arg is passed
                         flops = proj_flops + attn_flops
                 elif isinstance(submod, (nn.LayerNorm, nn.BatchNorm1d, nn.BatchNorm2d)):
-                    flops = 5.0 * _numel_from_shape(out_shape)
+                    flops = 5.0 * _numel_from_shape(out_shape, bindings=resolved)
                 else:
-                    flops = float(_numel_from_shape(out_shape))
+                    flops = float(_numel_from_shape(out_shape, bindings=resolved))
 
         elif node.op in ("call_function", "call_method"):
             # Registry-driven classification: resolve the target through the
@@ -222,7 +330,7 @@ class RooflineCostModel:
                 flops = 0.0
                 mem_bytes = float(in_bytes + out_bytes)
             else:
-                flops = float(_numel_from_shape(out_shape))
+                flops = float(_numel_from_shape(out_shape, bindings=resolved))
 
         compute_ms = (flops / max(speedup_mult, 1e-3)) / (self.hw.peak_tflops_fp32 * 1e9)
         mem_ms = mem_bytes / (self.hw.memory_bandwidth_gbps * 1e6)
@@ -230,8 +338,12 @@ class RooflineCostModel:
         latency_ms = max(compute_ms, mem_ms) + launch_ms
         return flops, mem_bytes, latency_ms
 
-    def evaluate_graph(self, gm: fx.GraphModule) -> GraphStats:
+    def evaluate_graph(
+        self, gm: fx.GraphModule, bindings: DimBindings | None = None
+    ) -> GraphStats:
+        """Aggregate graph costs at explicit ``bindings`` or declared typicals."""
         modules = dict(gm.named_modules())
+        resolved = _merge_bindings(bindings, gm)
         total_flops = 0.0
         total_mem = 0.0
         total_lat = 0.0
@@ -240,7 +352,7 @@ class RooflineCostModel:
         for node in gm.graph.nodes:
             if node.op in ("call_function", "call_method", "call_module"):
                 call_ops += 1
-                f, m, l = self.estimate_node_cost(node, modules)
+                f, m, l = self.estimate_node_cost(node, modules, bindings=resolved)
                 total_flops += f
                 total_mem += m
                 total_lat += l

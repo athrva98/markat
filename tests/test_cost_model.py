@@ -5,16 +5,20 @@ from __future__ import annotations
 import math
 import operator
 
+import pytest
+import sympy
 import torch
 import torch.fx as fx
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.export import Dim
 
 from markat.config import HardwareProfile
 from markat.cost_model import (
     RooflineCostModel,
     _dtype_bytes,
     _numel_from_shape,
+    bindings_from_bounds,
     extract_node_shape_dtype,
 )
 
@@ -498,3 +502,113 @@ def test_evaluate_graph_aggregates() -> None:
     assert stats.parameter_bytes > 0
     assert stats.estimated_latency_ms > 0
     assert math.isfinite(stats.estimated_flops)
+
+
+class _DynamicLinear(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.fc = nn.Linear(16, 32)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.fc(x)
+
+
+def _dynamic_linear_gm() -> fx.GraphModule:
+    from markat.frontend.metadata import propagate_metadata
+
+    gm = fx.symbolic_trace(_DynamicLinear().eval())
+    propagate_metadata(
+        gm,
+        (torch.randn(4, 16),),
+        dynamic_shapes={"x": {0: Dim("batch", min=1, max=8)}},
+    )
+    return gm
+
+
+def test_numel_from_shape_resolves_bindings_and_expression() -> None:
+    batch = sympy.Symbol("batch", integer=True, positive=True)
+    assert _numel_from_shape((batch, 16), bindings={"batch": 1}) == 16
+    assert _numel_from_shape((batch, 16), bindings={"batch": 4}) == 64
+    assert _numel_from_shape((batch, 16), bindings={"batch": 8}) == 128
+    # Undeclared symbol keeps the conservative fallback.
+    assert _numel_from_shape((sympy.Symbol("s0"), 16)) == 64 * 16
+    # Derived symbolic expressions resolve when every free symbol is bound.
+    assert _numel_from_shape((2 * batch, 8), bindings={"batch": 4}) == 64
+
+
+def test_resolve_dim_value_falls_back_for_non_numeric_expression() -> None:
+    batch = sympy.Symbol("batch", integer=True, positive=True)
+    expression = sympy.sqrt(-batch)  # non-real when bound to a positive batch
+    assert _numel_from_shape((expression, 3), bindings={"batch": 2}) == 64 * 3
+
+
+def test_estimate_node_cost_on_detached_graph_uses_default_bindings() -> None:
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    x.meta["markat_shape"] = (4, 8)
+    x.meta["markat_dtype"] = torch.float32
+    node = graph.call_function(torch.relu, (x,))
+    node.meta["markat_shape"] = (4, 8)
+    node.meta["markat_dtype"] = torch.float32
+    graph.output(node)
+
+    flops, mem, latency = RooflineCostModel().estimate_node_cost(node, {})
+    assert flops == 32.0
+    assert mem == (32 + 32) * 4
+    assert latency > 0
+
+
+def test_bindings_from_bounds_modes_and_invalid_mode() -> None:
+    bounds = {"batch": (1, 4, 8)}
+    assert bindings_from_bounds(bounds, "min") == {"batch": 1}
+    assert bindings_from_bounds(bounds, "typical") == {"batch": 4}
+    assert bindings_from_bounds(bounds, "max") == {"batch": 8}
+    # Unbounded endpoints fall back to the typical value.
+    assert bindings_from_bounds({"seq": (4, 6, None)}, "max") == {"seq": 6}
+    assert bindings_from_bounds({"seq": (None, 6, None)}, "min") == {"seq": 6}
+    with pytest.raises(ValueError, match="mode"):
+        bindings_from_bounds(bounds, "median")
+
+
+def test_dynamic_bindings_scale_flops_and_typical_is_not_64() -> None:
+    gm = _dynamic_linear_gm()
+    model = RooflineCostModel()
+
+    one = model.evaluate_graph(gm, bindings={"batch": 1})
+    typical = model.evaluate_graph(gm, bindings={"batch": 4})
+    eight = model.evaluate_graph(gm, bindings={"batch": 8})
+
+    assert one.estimated_flops == 2 * 1 * 16 * 32
+    assert typical.estimated_flops == 2 * 4 * 16 * 32
+    assert eight.estimated_flops == 2 * 8 * 16 * 32
+    assert one.estimated_flops < typical.estimated_flops < eight.estimated_flops
+    assert one.estimated_mem_bytes < typical.estimated_mem_bytes < eight.estimated_mem_bytes
+
+
+def test_evaluate_graph_uses_declared_typical_automatically() -> None:
+    gm = _dynamic_linear_gm()
+    model = RooflineCostModel()
+
+    stats = model.evaluate_graph(gm)
+    assert stats.estimated_flops == 2 * 4 * 16 * 32
+    assert stats.estimated_flops != 2 * 64 * 16 * 32
+
+
+def test_undeclared_symbolic_shape_still_falls_back_to_64() -> None:
+    from markat.frontend.metadata import propagate_metadata
+
+    gm = fx.symbolic_trace(_DynamicLinear().eval())
+    propagate_metadata(gm)
+    stats = RooflineCostModel().evaluate_graph(gm)
+    assert stats.estimated_flops == 2 * 64 * 16 * 32
+
+
+def test_dynamic_min_typical_max_is_non_decreasing() -> None:
+    gm = _dynamic_linear_gm()
+    model = RooflineCostModel()
+    bounds = gm.meta["markat_dim_bounds"]
+    flops = [
+        model.evaluate_graph(gm, bindings=bindings_from_bounds(bounds, mode)).estimated_flops
+        for mode in ("min", "typical", "max")
+    ]
+    assert flops == sorted(flops)

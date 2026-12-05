@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import operator
+from collections.abc import Mapping
 from typing import Any
 
 import sympy
@@ -49,8 +50,21 @@ def _broadcast_shapes(
     return tuple(longer[:diff]) + tuple(reversed(out))
 
 
-def propagate_symbolic_shapes(gm: fx.GraphModule) -> None:
-    """Static symbolic shape and constant-provenance propagation when example_inputs are absent."""
+def _fresh_symbol(counter: list[int], reserved: set[str]) -> sympy.Symbol:
+    """Return a fresh positive integer symbol not present in `reserved`."""
+    while True:
+        name = f"s{counter[0]}"
+        counter[0] += 1
+        if name not in reserved:
+            return sympy.Symbol(name, integer=True, positive=True)
+
+
+def _infer_placeholder_hints(
+    gm: fx.GraphModule, reserved_names: set[str] | None = None
+) -> dict[fx.Node, tuple[Any, ...]]:
+    """Infer best-effort symbolic placeholder shapes from graph structure."""
+    reserved = set(reserved_names or ())
+    sym_counter = [0]
     modules = dict(gm.named_modules())
 
     # Infer minimum rank and trailing feature dimension for each placeholder across multi-hop uses
@@ -102,12 +116,10 @@ def propagate_symbolic_shapes(gm: fx.GraphModule) -> None:
                     min_rank[root_p] = max(min_rank[root_p], len(dims))
 
     placeholder_hints: dict[fx.Node, tuple[Any, ...]] = {}
-    sym_idx = 0
     for p in placeholders:
         hint = last_dim_hint.get(p)
         if isinstance(hint, tuple) and hint[0] == "conv2d":
-            b_sym = sympy.Symbol(f"s{sym_idx}", integer=True, positive=True)
-            sym_idx += 1
+            b_sym = _fresh_symbol(sym_counter, reserved)
             placeholder_hints[p] = (b_sym, hint[1], 64, 64)
         else:
             rk = max(min_rank[p], 3 if p in seq_dim_hint else 2)
@@ -116,25 +128,43 @@ def propagate_symbolic_shapes(gm: fx.GraphModule) -> None:
                 if axis == 1 and p in seq_dim_hint:
                     dims_list.append(seq_dim_hint[p])
                 else:
-                    dims_list.append(sympy.Symbol(f"s{sym_idx}", integer=True, positive=True))
-                    sym_idx += 1
+                    dims_list.append(_fresh_symbol(sym_counter, reserved))
             if hint is not None:
                 dims_list.append(hint)
             else:
-                dims_list.append(sympy.Symbol(f"s{sym_idx}", integer=True, positive=True))
-                sym_idx += 1
+                dims_list.append(_fresh_symbol(sym_counter, reserved))
             placeholder_hints[p] = tuple(dims_list)
+    return placeholder_hints
+
+
+def _propagate_shapes_from_seeds(
+    gm: fx.GraphModule,
+    seed_shapes: dict[fx.Node, tuple[Any, ...]],
+    *,
+    placeholder_dtype_default: bool,
+) -> None:
+    """Propagate explicit placeholder seed shapes through the FX graph."""
+    modules = dict(gm.named_modules())
+    reserved = {
+        dim.name
+        for shape in seed_shapes.values()
+        for dim in shape
+        if isinstance(dim, sympy.Symbol)
+    }
+    sym_counter = [0]
 
     for node in gm.graph.nodes:
         if node.op == "placeholder":
-            if node in placeholder_hints:
-                node.meta["markat_shape"] = placeholder_hints[node]
+            seed = seed_shapes.get(node)
+            if seed is not None:
+                node.meta["markat_shape"] = tuple(seed)
             elif "markat_shape" not in node.meta:
-                s0 = sympy.Symbol(f"s{sym_idx}", integer=True, positive=True)
-                s1 = sympy.Symbol(f"s{sym_idx + 1}", integer=True, positive=True)
-                sym_idx += 2
-                node.meta["markat_shape"] = (s0, s1)
-            node.meta["markat_dtype"] = torch.float32
+                node.meta["markat_shape"] = (
+                    _fresh_symbol(sym_counter, reserved),
+                    _fresh_symbol(sym_counter, reserved),
+                )
+            if placeholder_dtype_default or "markat_dtype" not in node.meta:
+                node.meta["markat_dtype"] = torch.float32
             node.meta["is_static_const"] = False
 
         elif node.op == "get_attr":
@@ -218,40 +248,321 @@ def propagate_symbolic_shapes(gm: fx.GraphModule) -> None:
                 node.meta["markat_dtype"] = dt0
 
 
-def propagate_metadata(
-    gm: fx.GraphModule, example_inputs: tuple[Any, ...] | None = None
-) -> fx.GraphModule:
-    """Run concrete ShapeProp (if example_inputs provided) and symbolic provenance annotation."""
-    if example_inputs is not None:
-        try:
-            with torch.no_grad():
-                ShapeProp(gm).propagate(*example_inputs)
-            for node in gm.graph.nodes:
-                tmeta = node.meta.get("tensor_meta")
-                if tmeta is not None and hasattr(tmeta, "shape"):
-                    node.meta["markat_shape"] = tuple(tmeta.shape)
-                    node.meta["markat_dtype"] = tmeta.dtype
-                elif (
-                    isinstance(tmeta, (tuple, list))
-                    and len(tmeta) > 0
-                    and hasattr(tmeta[0], "shape")
-                ):
-                    node.meta["markat_shape"] = tuple(tmeta[0].shape)
-                    node.meta["markat_dtype"] = tmeta[0].dtype
+def propagate_symbolic_shapes(gm: fx.GraphModule) -> None:
+    """Static symbolic shape and constant-provenance propagation when example_inputs are absent."""
+    hints = _infer_placeholder_hints(gm)
+    _propagate_shapes_from_seeds(gm, hints, placeholder_dtype_default=True)
 
-                if node.op == "placeholder":
-                    node.meta["is_static_const"] = False
-                elif node.op == "get_attr":
-                    node.meta["is_static_const"] = True
-                elif node.op in ("call_function", "call_method", "call_module"):
-                    in_nodes = node.all_input_nodes
-                    # A call_module with parameters is const only if all its inputs are const (or zero inputs)
-                    node.meta["is_static_const"] = bool(in_nodes) and all(
-                        n.meta.get("is_static_const", False) for n in in_nodes
+
+def _dim_bound(value: Any) -> int | None:
+    """Return a finite integer bound, or None for an unbounded ``Dim`` endpoint."""
+    return int(value) if isinstance(value, int) else None
+
+
+def _parse_dynamic_shapes(
+    gm: fx.GraphModule, dynamic_shapes: Any
+) -> dict[fx.Node, dict[int, tuple[str | None, int | None, int | None]]]:
+    """Validate and normalise a dict-of-dicts ``dynamic_shapes`` declaration.
+
+    Each declaration is ``(symbol_name, min_bound, max_bound)``; ``symbol_name``
+    is None for a statically pinned axis (its value is carried in ``min_bound``).
+    """
+    if not isinstance(dynamic_shapes, Mapping):
+        raise ValueError(
+            "dynamic_shapes must be a dict keyed by forward-argument name, "
+            "for example {'x': {0: Dim('batch', min=1, max=8)}}."
+        )
+
+    placeholders = {node.name: node for node in gm.graph.nodes if node.op == "placeholder"}
+    parsed: dict[fx.Node, dict[int, tuple[str | None, int | None, int | None]]] = {}
+    for arg_name, axis_spec in dynamic_shapes.items():
+        if not isinstance(arg_name, str):
+            raise ValueError(
+                f"dynamic_shapes keys must be forward-argument names (str), got {arg_name!r}."
+            )
+        if arg_name not in placeholders:
+            available = sorted(placeholders)
+            raise ValueError(
+                f"dynamic_shapes declares {arg_name!r}, but the graph has no matching "
+                f"placeholder (available: {available})."
+            )
+        if not isinstance(axis_spec, Mapping):
+            raise ValueError(
+                f"dynamic_shapes[{arg_name!r}] must be a dict mapping axes to "
+                f"torch.export.Dim or int, got {type(axis_spec).__name__}."
+            )
+
+        node = placeholders[arg_name]
+        axis_map: dict[int, tuple[str | None, int | None, int | None]] = {}
+        for axis, spec in axis_spec.items():
+            if not isinstance(axis, int) or isinstance(axis, bool) or axis < 0:
+                raise ValueError(
+                    f"dynamic_shapes[{arg_name!r}] axis must be a non-negative int, got {axis!r}."
+                )
+            if isinstance(spec, int) and not isinstance(spec, bool):
+                axis_map[axis] = (None, int(spec), None)
+            elif isinstance(spec, torch.export.Dim):
+                name = str(spec.__name__)
+                lo = _dim_bound(spec.min)
+                hi = _dim_bound(spec.max)
+                if lo is not None and hi is not None and lo > hi:
+                    raise ValueError(
+                        f"dynamic_shapes[{arg_name!r}][{axis}] has min {lo} > max {hi}."
                     )
-            return gm
-        except Exception:
-            pass
+                axis_map[axis] = (name, lo, hi)
+            else:
+                raise ValueError(
+                    f"dynamic_shapes[{arg_name!r}][{axis}] must be a torch.export.Dim "
+                    f"or a statically pinned int, got {spec!r}."
+                )
+        parsed[node] = axis_map
+    return parsed
 
+
+def _tensor_shape(value: Any) -> tuple[int, ...] | None:
+    if isinstance(value, torch.Tensor):
+        return tuple(value.shape)
+    return None
+
+
+def _example_shapes(
+    placeholders: list[fx.Node], example_inputs: tuple[Any, ...] | None
+) -> dict[fx.Node, tuple[int, ...]]:
+    if example_inputs is None:
+        return {}
+    if isinstance(example_inputs, torch.Tensor):
+        values: tuple[Any, ...] = (example_inputs,)
+    else:
+        try:
+            values = tuple(example_inputs)
+        except TypeError:
+            return {}
+    return {
+        node: shape
+        for node, value in zip(placeholders, values)
+        if (shape := _tensor_shape(value)) is not None
+    }
+
+
+def _normalize_seed_dim(dim: Any) -> Any:
+    """Resolve SymInt-like seeds to concrete ints while leaving symbols intact."""
+    if isinstance(dim, int):
+        return dim
+    try:
+        return int(dim)
+    except (TypeError, ValueError):
+        return dim
+
+
+def _typical_value(lo: int | None, hi: int | None, example: int | None) -> int:
+    """Choose the nominal value for a declared dynamic axis.
+
+    The example-input dimension wins when it lies inside the declared interval.
+    Otherwise, both finite bounds yield their integer midpoint; a single finite
+    bound is used directly. Unbounded declarations fall back to 1.
+    """
+    if example is not None and (lo is None or example >= lo) and (hi is None or example <= hi):
+        return int(example)
+    if lo is not None and hi is not None:
+        return (lo + hi) // 2
+    if hi is not None:
+        return hi
+    if lo is not None:
+        return lo
+    return 1
+
+
+def _min_optional(a: int | None, b: int | None) -> int | None:
+    if a is None or b is None:
+        return None
+    return min(a, b)
+
+
+def _max_optional(a: int | None, b: int | None) -> int | None:
+    if a is None or b is None:
+        return None
+    return max(a, b)
+
+
+def _merge_bounds(
+    previous: tuple[int | None, int, int | None] | None,
+    current: tuple[int | None, int, int | None],
+) -> tuple[int | None, int, int | None]:
+    if previous is None:
+        return current
+    return (
+        _min_optional(previous[0], current[0]),
+        previous[1],
+        _max_optional(previous[2], current[2]),
+    )
+
+
+def _shape_prop_annotate(gm: fx.GraphModule, example_inputs: tuple[Any, ...]) -> bool:
+    """Run concrete ShapeProp and mirror its results into ``markat_*`` metadata."""
+    try:
+        with torch.no_grad():
+            ShapeProp(gm).propagate(*example_inputs)
+        for node in gm.graph.nodes:
+            tmeta = node.meta.get("tensor_meta")
+            if tmeta is not None and hasattr(tmeta, "shape"):
+                node.meta["markat_shape"] = tuple(tmeta.shape)
+                node.meta["markat_dtype"] = tmeta.dtype
+            elif (
+                isinstance(tmeta, (tuple, list))
+                and len(tmeta) > 0
+                and hasattr(tmeta[0], "shape")
+            ):
+                node.meta["markat_shape"] = tuple(tmeta[0].shape)
+                node.meta["markat_dtype"] = tmeta[0].dtype
+
+            if node.op == "placeholder":
+                node.meta["is_static_const"] = False
+            elif node.op == "get_attr":
+                node.meta["is_static_const"] = True
+            elif node.op in ("call_function", "call_method", "call_module"):
+                in_nodes = node.all_input_nodes
+                # A call_module with parameters is const only if all its inputs are const (or zero inputs)
+                node.meta["is_static_const"] = bool(in_nodes) and all(
+                    n.meta.get("is_static_const", False) for n in in_nodes
+                )
+        return True
+    except Exception:
+        return False
+
+
+def _propagate_metadata_static(
+    gm: fx.GraphModule, example_inputs: tuple[Any, ...] | None
+) -> fx.GraphModule:
+    if example_inputs is not None and _shape_prop_annotate(gm, example_inputs):
+        return gm
     propagate_symbolic_shapes(gm)
     return gm
+
+
+def _propagate_metadata_dynamic(
+    gm: fx.GraphModule,
+    example_inputs: tuple[Any, ...] | None,
+    dynamic_shapes: Any,
+) -> fx.GraphModule:
+    """Symbolic propagation for a validated ``dynamic_shapes`` declaration.
+
+    Declared axes become ``sympy.Symbol`` values and their intervals are stored
+    on the placeholder and on ``gm.meta['markat_dim_bounds']``. Undeclared axes
+    keep their concrete example shape (when available) or a best-effort symbol.
+    """
+    spec = _parse_dynamic_shapes(gm, dynamic_shapes)
+    placeholders = [node for node in gm.graph.nodes if node.op == "placeholder"]
+    example_shapes = _example_shapes(placeholders, example_inputs)
+    concrete_ok = (
+        example_inputs is not None and _shape_prop_annotate(gm, example_inputs)
+    )
+
+    declared_names = {
+        decl[0]
+        for axis_map in spec.values()
+        for decl in axis_map.values()
+        if decl[0] is not None
+    }
+    hints = _infer_placeholder_hints(gm, declared_names)
+    reserved = declared_names | {
+        dim.name
+        for shape in hints.values()
+        for dim in shape
+        if isinstance(dim, sympy.Symbol)
+    }
+    symbol_counter = [0]
+
+    seed_shapes: dict[fx.Node, tuple[Any, ...]] = {}
+    pending_dynamic_dims: dict[fx.Node, dict[int, str]] = {}
+    pending_bounds: dict[fx.Node, dict[str, tuple[int | None, int, int | None]]] = {}
+    all_bounds: dict[str, tuple[int | None, int, int | None]] = {}
+
+    for node in placeholders:
+        axis_map = spec.get(node, {})
+        example_shape = example_shapes.get(node)
+        if example_shape is not None:
+            for axis in axis_map:
+                if axis >= len(example_shape):
+                    raise ValueError(
+                        f"dynamic_shapes declares axis {axis} for {node.name!r}, but the "
+                        f"example input has rank {len(example_shape)}."
+                    )
+
+        base = node.meta.get("markat_shape") if concrete_ok else None
+        base = hints.get(node) if base is None else base
+        dims = [_normalize_seed_dim(dim) for dim in (base or ())]
+        if axis_map:
+            while len(dims) <= max(axis_map):
+                dims.append(_fresh_symbol(symbol_counter, reserved))
+
+        dynamic_dims: dict[int, str] = {}
+        placeholder_bounds: dict[str, tuple[int | None, int, int | None]] = {}
+        for axis, (name, lo, hi) in sorted(axis_map.items()):
+            if name is None:
+                # A statically pinned int axis: keep the declaration's value.
+                dims[axis] = int(lo)
+                continue
+            dims[axis] = sympy.Symbol(name, integer=True, positive=True)
+            example_value = (
+                example_shape[axis]
+                if example_shape is not None and axis < len(example_shape)
+                else None
+            )
+            merged = _merge_bounds(
+                all_bounds.get(name),
+                (lo, _typical_value(lo, hi, example_value), hi),
+            )
+            all_bounds[name] = merged
+            placeholder_bounds[name] = merged
+            dynamic_dims[axis] = name
+
+        seed_shapes[node] = tuple(dims)
+        pending_dynamic_dims[node] = dynamic_dims
+        pending_bounds[node] = placeholder_bounds
+
+    _propagate_shapes_from_seeds(
+        gm, seed_shapes, placeholder_dtype_default=False
+    )
+
+    for node in placeholders:
+        dynamic_dims = pending_dynamic_dims.get(node, {})
+        bounds = pending_bounds.get(node, {})
+        if dynamic_dims:
+            node.meta["markat_dynamic_dims"] = dynamic_dims
+        else:
+            node.meta.pop("markat_dynamic_dims", None)
+        if bounds:
+            node.meta["markat_dim_bounds"] = bounds
+        else:
+            node.meta.pop("markat_dim_bounds", None)
+
+    if all_bounds:
+        gm.meta["markat_dim_bounds"] = dict(all_bounds)
+    else:
+        gm.meta.pop("markat_dim_bounds", None)
+    return gm
+
+
+def propagate_metadata(
+    gm: fx.GraphModule,
+    example_inputs: tuple[Any, ...] | None = None,
+    dynamic_shapes: Any | None = None,
+) -> fx.GraphModule:
+    """Annotate shapes, dtypes, and constant provenance on an FX graph.
+
+    With ``dynamic_shapes=None`` this keeps the historical behaviour: concrete
+    ``ShapeProp`` metadata when ``example_inputs`` run successfully, otherwise
+    the static symbolic-shape fallback.
+
+    With a dict-of-dicts ``dynamic_shapes`` declaration (keys are forward
+    argument names, values map axes to ``torch.export.Dim`` or statically pinned
+    ints), declared axes are replaced by ``sympy.Symbol`` values and propagated
+    through the graph. Each placeholder receives ``markat_dynamic_dims`` and
+    ``markat_dim_bounds``; the union of all symbol bounds is mirrored on
+    ``gm.meta['markat_dim_bounds']``. The nominal (``typical``) value is the
+    example-input dimension when it lies inside ``[min, max]``, else the integer
+    midpoint of two finite bounds, else the single finite bound, else 1.
+    """
+    if dynamic_shapes is None:
+        return _propagate_metadata_static(gm, example_inputs)
+    return _propagate_metadata_dynamic(gm, example_inputs, dynamic_shapes)
