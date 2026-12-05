@@ -591,15 +591,20 @@ def test_missing_safetensors_package_raises_importerror(
 # ---------------------------------------------------------------------------
 # Peak-private-memory high-water proof, measured in a clean subprocess
 #
-# The gate measures USS (unique set size: pages private to this process), not
-# RSS. ``safe_open`` memory-maps the whole shard; the streaming loop faults in
-# every mapped page, and clean file-backed pages stay RSS-resident until the
-# handle closes, so RSS grows by the destination tensors plus a full mapped
-# copy of the shard (~2x shard bytes on Linux) even when nothing is
-# duplicated in private memory -- an RSS gate fails a correct streaming
-# implementation. USS excludes shared file-backed pages (including the
-# copy-on-write mappings ``safetensors.torch.load_file`` hands out on
-# Windows) and counts the anonymous destination tensors, so it tracks what
+# The gate measures private memory, not RSS. ``safe_open`` memory-maps the
+# whole shard; the streaming loop faults in every mapped page, and clean
+# file-backed pages stay RSS-resident until the handle closes, so RSS grows
+# by the destination tensors plus a full mapped copy of the shard (~2x shard
+# bytes) even when nothing is duplicated in private memory -- an RSS gate
+# fails a correct streaming implementation. The private-memory metric is
+# platform-specific because USS is not: on Windows, ``psutil`` USS excludes
+# mapped-file pages (including the copy-on-write mappings
+# ``safetensors.torch.load_file`` hands out), so it tracks the destination
+# tensors alone; on Linux, USS sums every ``Private_*`` smaps line, and the
+# faulted-in read-only mapping counts there as Private_Clean, which would
+# wrongly add ~1.0x shard bytes for the streaming load. Linux therefore
+# samples ``VmData`` from /proc/self/status, which counts private writable
+# mappings only and excludes file-backed pages. Either metric tracks what
 # the implementation actually allocates: ~1.0-1.2x shard bytes for the
 # streaming load and ~2.0x for a naive whole-shard materialization.
 # ---------------------------------------------------------------------------
@@ -645,11 +650,31 @@ process = psutil.Process()
 gc.collect()
 
 
-def _uss():
+def _peak_private_bytes(process):
+    # Private-memory metric for the peak sampler, platform-aware because
+    # psutil's USS is not. On Linux, USS sums every ``Private_*`` smaps
+    # line, including Private_Clean: the streaming loop faults in every page
+    # of the read-only ``safe_open`` mmap, so file-backed shard pages count
+    # toward USS there and it would grow by ~1.0x shard bytes on top of the
+    # destination tensors -- the gate would reject a correct streaming
+    # implementation. ``VmData`` from /proc/self/status counts private
+    # writable mappings only (torch's destination tensors here, the
+    # negative control's raw bytes plus its deserialized dict) and excludes
+    # read-only file-backed pages, so it is the private-memory proxy on
+    # Linux. Windows and macOS have no /proc; there USS itself excludes
+    # mapped-file pages, so it is used directly.
+    try:
+        with open("/proc/self/status", "rb") as handle:
+            for line in handle:
+                if line.startswith(b"VmData:"):
+                    # The status file reports VmData in kB.
+                    return int(line.split()[1]) * 1024
+    except OSError:
+        pass
     return process.memory_full_info().uss
 
 
-baseline = _uss()
+baseline = _peak_private_bytes(process)
 peak = baseline
 stop = threading.Event()
 
@@ -657,7 +682,7 @@ stop = threading.Event()
 def _sample():
     global peak
     while not stop.wait(0.001):
-        peak = max(peak, _uss())
+        peak = max(peak, _peak_private_bytes(process))
 
 
 sampler = threading.Thread(target=_sample, daemon=True)
@@ -685,11 +710,15 @@ try:
         storage = sum(
             tensor.numel() * tensor.element_size() for tensor in state.values()
         )
-        del state
+        # Keep ``state`` alive through the final peak sample: the sampler can
+        # miss the short load-time window, and freeing it here drops the
+        # reading before the last sample sees it. A naive loader holds the
+        # deserialized dict beside the raw bytes, so this is the behavior the
+        # gate must reject.
 finally:
     stop.set()
     sampler.join()
-peak = max(peak, _uss())
+peak = max(peak, _peak_private_bytes(process))
 
 print(
     json.dumps(
