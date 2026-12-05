@@ -141,6 +141,28 @@ def _set_submodule(gm: fx.GraphModule, target: str, new_mod: nn.Module) -> None:
     setattr(parent, parts[-1], new_mod)
 
 
+def _module_call_count(gm: fx.GraphModule, target: str) -> int:
+    """Number of ``call_module`` nodes that invoke ``target``."""
+    return sum(
+        1 for node in gm.graph.nodes if node.op == "call_module" and str(node.target) == target
+    )
+
+
+def _module_is_observed(gm: fx.GraphModule, target: str) -> bool:
+    """Whether any ``get_attr`` reads ``target`` itself or one of its parameters/buffers."""
+    prefix = f"{target}."
+    return any(
+        node.op == "get_attr"
+        and (str(node.target) == target or str(node.target).startswith(prefix))
+        for node in gm.graph.nodes
+    )
+
+
+def _can_mutate_module(gm: fx.GraphModule, target: str) -> bool:
+    """A module may be folded in place only with one call site and no ``get_attr`` readers."""
+    return _module_call_count(gm, target) == 1 and not _module_is_observed(gm, target)
+
+
 def _install_folded_module(
     gm: fx.GraphModule, modules: dict[str, nn.Module], target: str, new_mod: nn.Module
 ) -> None:
@@ -207,6 +229,8 @@ def _normalize_per_channel(tensor: torch.Tensor, mod: nn.Module) -> torch.Tensor
     per-channel constant must be ``(out_channels, 1, ...)``. A plain ``(out_channels,)``
     tensor is *not* accepted for a convolution: PyTorch would broadcast it over the trailing
     spatial axis, which is not a per-channel affine and cannot be folded into the weights.
+    Leading-singleton forms such as ``(1, C, 1, 1)`` and ``(1, 1, O)`` broadcast correctly
+    but are intentionally refused for now; they are valid, just not folded.
     """
     out_channels = _out_channels(mod)
     if isinstance(mod, nn.Linear):
@@ -263,6 +287,8 @@ def _fold_transposed_conv_bn(
     ``scale = gamma / sqrt(running_var + eps)``. Since ``ConvTranspose2d`` stores
     weights as ``[in, out // groups, kH, kW]``, the scale broadcasts on axis 1.
     """
+    if not _can_mutate_module(gm, str(conv_node.target)):
+        return None
     if conv.training or bn.training:
         return None
     if bn.running_mean is None or bn.running_var is None:
@@ -341,6 +367,8 @@ def _fold_per_channel_affine(
     ``shift * scale``, so ``b' = (b + shift) * scale``. All operands must be
     static tensors that broadcast exactly per output channel.
     """
+    if not _can_mutate_module(gm, str(producer.target)):
+        return None
     mod = modules[str(producer.target)]
     scale = _static_tensor(gm, scale_node)
     shift = _static_tensor(gm, shift_node)
@@ -413,6 +441,8 @@ def fold_affine_norms(gm: fx.GraphModule) -> list[RewriteEvent]:
         prev_mod = modules.get(str(prev.target))
 
         if isinstance(prev_mod, (nn.Conv1d, nn.Conv2d, nn.Conv3d)):
+            if not _can_mutate_module(gm, str(prev.target)):
+                continue
             fused_conv = fuse_conv_bn_eval(copy.deepcopy(prev_mod).eval(), copy.deepcopy(bn_mod).eval())
             _set_submodule(gm, str(prev.target), fused_conv)
             modules[str(prev.target)] = fused_conv
@@ -426,6 +456,8 @@ def fold_affine_norms(gm: fx.GraphModule) -> list[RewriteEvent]:
             )
         elif isinstance(prev_mod, nn.Linear) and isinstance(bn_mod, nn.BatchNorm1d):
             # Valid when input is 2D [B, C]
+            if not _can_mutate_module(gm, str(prev.target)):
+                continue
             in_shape = prev.meta.get("markat_shape")
             if in_shape is None or len(in_shape) == 2:
                 fused_lin = fuse_linear_bn_eval(copy.deepcopy(prev_mod).eval(), copy.deepcopy(bn_mod).eval())
@@ -456,6 +488,8 @@ def fold_affine_norms(gm: fx.GraphModule) -> list[RewriteEvent]:
         if len(ln_mod.normalized_shape) != 1:
             continue
         d_norm = ln_mod.normalized_shape[0]
+        if not _can_mutate_module(gm, str(node.target)):
+            continue
 
         # Check that ALL consumers of this LayerNorm are nn.Linear modules with in_features == d_norm
         users = list(node.users.keys())
@@ -463,8 +497,8 @@ def fold_affine_norms(gm: fx.GraphModule) -> list[RewriteEvent]:
             u.op == "call_module"
             and isinstance(modules.get(str(u.target)), nn.Linear)
             and modules[str(u.target)].in_features == d_norm
-            # Ensure each consumer Linear is only called once in the graph
-            and sum(1 for n in gm.graph.nodes if n.op == "call_module" and n.target == u.target) == 1
+            # Each consumer Linear must have one call site and no get_attr readers.
+            and _can_mutate_module(gm, str(u.target))
             for u in users
         ):
             continue
@@ -533,6 +567,8 @@ def fold_affine_norms(gm: fx.GraphModule) -> list[RewriteEvent]:
         gamma = rms_mod.weight.detach()
         if gamma.shape != (d_norm,):
             continue
+        if not _can_mutate_module(gm, str(node.target)):
+            continue
 
         users = list(node.users.keys())
         consumer_linears: list[tuple[fx.Node, nn.Linear]] = []
@@ -542,8 +578,8 @@ def fold_affine_norms(gm: fx.GraphModule) -> list[RewriteEvent]:
             if not isinstance(lin_mod, nn.Linear) or lin_mod.in_features != d_norm:
                 eligible = False
                 break
-            # Each consumer Linear must be called exactly once in the graph.
-            if sum(1 for n in gm.graph.nodes if n.op == "call_module" and n.target == u.target) != 1:
+            # Each consumer Linear must have one call site and no get_attr readers.
+            if not _can_mutate_module(gm, str(u.target)):
                 eligible = False
                 break
             if lin_mod.weight.dtype != gamma.dtype or lin_mod.weight.device != gamma.device:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import operator
 from typing import Any
 
 import pytest
@@ -63,6 +64,29 @@ def _rule_names(report: Any) -> list[str]:
     return [getattr(event, "rule_name", event) for event in report.rewrites]
 
 
+def _randomize_bn(bn: nn.BatchNorm2d) -> None:
+    """Give a BN non-unit affine and non-trivial running statistics."""
+    with torch.no_grad():
+        sign = torch.where(torch.rand_like(bn.weight) < 0.5, -1.0, 1.0)
+        bn.weight.copy_(sign * torch.empty_like(bn.weight).uniform_(0.5, 1.5))
+        bn.bias.uniform_(-1.0, 1.0)
+        bn.running_mean.normal_()
+        bn.running_var.uniform_(0.25, 4.0)
+
+
+def _randomize_batch_norms(model: nn.Module) -> None:
+    for module in model.modules():
+        if isinstance(module, nn.BatchNorm2d):
+            _randomize_bn(module)
+
+
+def _randomize_norm(norm: nn.Module) -> None:
+    with torch.no_grad():
+        norm.weight.normal_()
+        if getattr(norm, "bias", None) is not None:
+            norm.bias.normal_()
+
+
 class _Bottleneck(nn.Module):
     def __init__(self) -> None:
         super().__init__()
@@ -82,13 +106,19 @@ class _Bottleneck(nn.Module):
 def test_resnet_bottleneck_folds_all_conv_bn_pairs() -> None:
     torch.manual_seed(301)
     model = _Bottleneck()
+    _randomize_batch_norms(model)
+    originals = {
+        name: getattr(model, name).weight.detach().clone() for name in ("conv1", "conv2", "conv3")
+    }
     x = torch.randn(2, 16, 8, 8)
     simplified, report = _simplify_and_check(model, x)
 
     assert _rule_names(report).count("conv_bn_fusion") == 3
     assert not any(isinstance(module, nn.BatchNorm2d) for module in simplified.modules())
     for name in ("conv1", "conv2", "conv3"):
-        assert getattr(simplified, name).bias is not None
+        folded = getattr(simplified, name)
+        assert folded.bias is not None
+        assert not torch.equal(folded.weight, originals[name])
 
 
 class _ConvNeXtBlock(nn.Module):
@@ -107,6 +137,11 @@ class _ConvNeXtBlock(nn.Module):
 def test_convnext_block_absorbs_layernorm_into_linear() -> None:
     torch.manual_seed(302)
     model = _ConvNeXtBlock()
+    _randomize_norm(model.norm)
+    gamma = model.norm.weight.detach().clone()
+    beta = model.norm.bias.detach().clone()
+    original_weight = model.pointwise.weight.detach().clone()
+    original_bias = model.pointwise.bias.detach().clone()
     x = torch.randn(2, 8, 8, 8)
     simplified, report = _simplify_and_check(model, x)
 
@@ -114,6 +149,11 @@ def test_convnext_block_absorbs_layernorm_into_linear() -> None:
     assert simplified.norm.elementwise_affine is False
     assert simplified.norm.weight is None
     assert simplified.pointwise.weight.shape == (32, 8)
+    expected_weight = original_weight * gamma.unsqueeze(0)
+    expected_bias = original_bias + torch.matmul(original_weight, beta)
+    torch.testing.assert_close(simplified.pointwise.weight, expected_weight, atol=1e-5, rtol=0.0)
+    torch.testing.assert_close(simplified.pointwise.bias, expected_bias, atol=1e-5, rtol=0.0)
+    assert not torch.equal(simplified.pointwise.weight, original_weight)
 
 
 class _UNetUpsample(nn.Module):
@@ -135,10 +175,33 @@ class _UNetUpsample(nn.Module):
         return torch.relu(self.bn(self.up(x)))
 
 
+def _expected_transposed_bn(
+    weight: torch.Tensor, bias: torch.Tensor | None, bn: nn.BatchNorm2d, groups: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    gamma = bn.weight.detach() if bn.affine else torch.ones(bn.num_features)
+    beta = bn.bias.detach() if bn.affine else torch.zeros(bn.num_features)
+    scale = gamma / torch.sqrt(bn.running_var.detach() + bn.eps)
+    if groups == 1:
+        new_weight = weight * scale.reshape(1, weight.shape[1], 1, 1)
+    else:
+        per_group = weight.shape[1]
+        in_per_group = weight.shape[0] // groups
+        grouped = weight.reshape(groups, in_per_group, per_group, *weight.shape[2:])
+        new_weight = (grouped * scale.reshape(groups, 1, per_group, 1, 1)).reshape_as(weight)
+    base_bias = (
+        bias if bias is not None else torch.zeros(bn.num_features, dtype=weight.dtype)
+    )
+    new_bias = (base_bias - bn.running_mean.detach()) * scale + beta
+    return new_weight, new_bias
+
+
 @pytest.mark.parametrize(("bias", "groups"), [(True, 1), (False, 1), (True, 2), (False, 2)])
 def test_unet_convtranspose_bn_fold_and_parity(bias: bool, groups: int) -> None:
     torch.manual_seed(303)
     model = _UNetUpsample(bias, groups)
+    _randomize_bn(model.bn)
+    original_weight = model.up.weight.detach().clone()
+    original_bias = None if model.up.bias is None else model.up.bias.detach().clone()
     x = torch.randn(2, 4, 8, 8)
 
     gm, events = _fold_and_check(model, x)
@@ -146,6 +209,12 @@ def test_unet_convtranspose_bn_fold_and_parity(bias: bool, groups: int) -> None:
     assert not any(isinstance(module, nn.BatchNorm2d) for module in gm.modules())
     assert gm.up.bias is not None
     assert gm.up.groups == groups
+    expected_weight, expected_bias = _expected_transposed_bn(
+        original_weight, original_bias, model.bn, groups
+    )
+    torch.testing.assert_close(gm.up.weight, expected_weight, atol=1e-5, rtol=0.0)
+    torch.testing.assert_close(gm.up.bias, expected_bias, atol=1e-5, rtol=0.0)
+    assert not torch.equal(gm.up.weight, original_weight)
 
 
 class _QKVAttention(nn.Module):
@@ -164,8 +233,10 @@ class _QKVAttention(nn.Module):
 def test_llama_rmsnorm_affine_absorbed_into_qkv_linears() -> None:
     torch.manual_seed(304)
     model = _QKVAttention(eps=1e-6)
+    _randomize_norm(model.norm)
     x = torch.randn(4, 8)
     gamma = model.norm.weight.detach().clone()
+    assert not torch.allclose(gamma, torch.ones_like(gamma))
 
     gm, events = _fold_and_check(model, x)
     assert [event.rule_name for event in events] == ["rmsnorm_affine_absorption"]
@@ -177,7 +248,10 @@ def test_llama_rmsnorm_affine_absorbed_into_qkv_linears() -> None:
         folded = getattr(gm, name)
         original = getattr(model, name)
         assert torch.allclose(folded.weight, original.weight * gamma.unsqueeze(0))
+        assert not torch.equal(folded.weight, original.weight)
         assert (folded.bias is None) == (original.bias is None)
+        if original.bias is not None:
+            assert torch.equal(folded.bias, original.bias)
 
 
 class _RMSNormNonLinearConsumer(nn.Module):
@@ -546,6 +620,63 @@ def test_per_channel_scalar_constant_refused() -> None:
     assert events == []
 
 
+@pytest.mark.parametrize("order", ["mul_add", "add_mul"])
+def test_per_channel_method_form_chains_fold(order: str) -> None:
+    class Model(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.proj = nn.Linear(6, 8)
+            self.register_buffer("scale", torch.randn(8))
+            self.register_buffer("shift", torch.randn(8))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            y = self.proj(x)
+            if order == "mul_add":
+                return y.mul(self.scale).add(self.shift)
+            return y.add(self.shift).mul(self.scale)
+
+    torch.manual_seed(314)
+    gm, events = _fold_and_check(Model(), torch.randn(4, 6))
+    assert [event.rule_name for event in events] == ["per_channel_affine_fold"]
+
+
+def test_per_channel_affine_with_kwargs_refused() -> None:
+    class Model(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.proj = nn.Linear(6, 8)
+            self.register_buffer("scale", torch.randn(8))
+            self.register_buffer("shift", torch.randn(8))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return torch.add(self.proj(x) * self.scale, self.shift, alpha=2.0)
+
+    gm, events = _fold_and_check(Model(), torch.randn(4, 6))
+    assert events == []
+    assert any(
+        node.op == "call_function" and node.target is torch.add for node in gm.graph.nodes
+    )
+
+
+def test_per_channel_non_tensor_get_attr_refused() -> None:
+    root = nn.Module()
+    root.add_module("proj", nn.Linear(6, 8))
+    root.register_buffer("shift", torch.randn(8))
+    root.not_a_tensor = 5
+
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    proj = graph.call_module("proj", (x,))
+    scale = graph.get_attr("not_a_tensor")
+    scaled = graph.call_function(operator.mul, (proj, scale))
+    shift = graph.get_attr("shift")
+    added = graph.call_function(operator.add, (scaled, shift))
+    graph.output(added)
+    gm = fx.GraphModule(root, graph)
+
+    assert fold_affine_norms(gm) == []
+
+
 class _ConvTransposeBN(nn.Module):
     def __init__(self, bn: nn.Module) -> None:
         super().__init__()
@@ -595,3 +726,168 @@ def test_convtranspose_bn_refuses_training_stats_and_mismatches() -> None:
     meta_bn = _ConvTransposeBN(nn.BatchNorm2d(8).to("meta")).eval()
     gm = fx.symbolic_trace(meta_bn)
     assert fold_affine_norms(gm) == []
+
+
+def test_shared_conv_with_two_affine_chains_refused() -> None:
+    class Model(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.conv = nn.Conv2d(4, 8, 3, padding=1)
+            self.register_buffer("scale1", torch.randn(8, 1, 1))
+            self.register_buffer("shift1", torch.randn(8, 1, 1))
+            self.register_buffer("scale2", torch.randn(8, 1, 1))
+            self.register_buffer("shift2", torch.randn(8, 1, 1))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            first = _chain(self.conv(x), "mul_add", self.scale1, self.shift1)
+            second = _chain(self.conv(x), "add_mul", self.scale2, self.shift2)
+            return first + second
+
+    torch.manual_seed(315)
+    gm, events = _fold_and_check(Model(), torch.randn(2, 4, 8, 8))
+    assert events == []
+    assert sum(
+        1 for node in gm.graph.nodes if node.op == "call_module" and node.target == "conv"
+    ) == 2
+
+
+def test_shared_rmsnorm_with_two_linear_call_sites_refused() -> None:
+    class Model(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.norm = nn.RMSNorm(8)
+            self.q_proj = nn.Linear(8, 8)
+            self.k_proj = nn.Linear(8, 8)
+
+        def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            return self.q_proj(self.norm(x)), self.k_proj(self.norm(x))
+
+    torch.manual_seed(316)
+    gm, events = _fold_and_check(Model(), torch.randn(4, 8))
+    assert events == []
+    assert gm.norm.elementwise_affine is True
+    assert sum(
+        1 for node in gm.graph.nodes if node.op == "call_module" and node.target == "norm"
+    ) == 2
+
+
+def test_shared_convtranspose_across_two_batch_norms_refused() -> None:
+    class Model(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.up = nn.ConvTranspose2d(
+                4, 8, 3, stride=2, padding=1, output_padding=1, bias=False
+            )
+            self.bn1 = nn.BatchNorm2d(8)
+            self.bn2 = nn.BatchNorm2d(8)
+
+        def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            return self.bn1(self.up(x)), self.bn2(self.up(x))
+
+    torch.manual_seed(317)
+    gm, events = _fold_and_check(Model(), torch.randn(2, 4, 8, 8))
+    assert events == []
+    assert any(isinstance(module, nn.BatchNorm2d) for module in gm.modules())
+    assert sum(
+        1 for node in gm.graph.nodes if node.op == "call_module" and node.target == "up"
+    ) == 2
+
+
+def test_shared_conv_across_two_batch_norms_refused() -> None:
+    class Model(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.conv = nn.Conv2d(4, 8, 3, padding=1, bias=False)
+            self.bn1 = nn.BatchNorm2d(8)
+            self.bn2 = nn.BatchNorm2d(8)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.bn1(self.conv(x)) + self.bn2(self.conv(x))
+
+    torch.manual_seed(321)
+    gm, events = _fold_and_check(Model(), torch.randn(2, 4, 8, 8))
+    assert events == []
+    assert any(isinstance(module, nn.BatchNorm2d) for module in gm.modules())
+    assert sum(
+        1 for node in gm.graph.nodes if node.op == "call_module" and node.target == "conv"
+    ) == 2
+
+
+def test_shared_linear_across_two_batch_norms_refused() -> None:
+    class Model(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fc = nn.Linear(8, 8, bias=False)
+            self.bn1 = nn.BatchNorm1d(8)
+            self.bn2 = nn.BatchNorm1d(8)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.bn1(self.fc(x)) + self.bn2(self.fc(x))
+
+    torch.manual_seed(322)
+    gm, events = _fold_and_check(Model(), torch.randn(4, 8))
+    assert events == []
+    assert any(isinstance(module, nn.BatchNorm1d) for module in gm.modules())
+    assert sum(
+        1 for node in gm.graph.nodes if node.op == "call_module" and node.target == "fc"
+    ) == 2
+
+
+def test_observed_linear_weight_blocks_rmsnorm_absorption() -> None:
+    class Model(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.norm = nn.RMSNorm(8)
+            self.q_proj = nn.Linear(8, 8)
+
+        def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            h = self.norm(x)
+            return self.q_proj(h), self.q_proj.weight
+
+    torch.manual_seed(318)
+    gm, events = _fold_and_check(Model(), torch.randn(4, 8))
+    assert events == []
+    assert gm.norm.elementwise_affine is True
+    assert any(
+        node.op == "get_attr" and node.target == "q_proj.weight" for node in gm.graph.nodes
+    )
+
+
+def test_observed_rmsnorm_weight_does_not_raise_or_fold() -> None:
+    class Model(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.norm = nn.RMSNorm(8)
+            self.q_proj = nn.Linear(8, 8)
+
+        def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            h = self.norm(x)
+            return self.q_proj(h), self.norm.weight
+
+    torch.manual_seed(319)
+    gm, events = _fold_and_check(Model(), torch.randn(4, 8))
+    assert events == []
+    assert gm.norm.elementwise_affine is True
+    assert any(
+        node.op == "get_attr" and node.target == "norm.weight" for node in gm.graph.nodes
+    )
+
+
+def test_observed_layernorm_weight_does_not_raise_or_fold() -> None:
+    class Model(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.norm = nn.LayerNorm(8)
+            self.proj = nn.Linear(8, 8)
+
+        def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            h = self.norm(x)
+            return self.proj(h), self.norm.weight
+
+    torch.manual_seed(320)
+    gm, events = _fold_and_check(Model(), torch.randn(4, 8))
+    assert events == []
+    assert gm.norm.elementwise_affine is True
+    assert any(
+        node.op == "get_attr" and node.target == "norm.weight" for node in gm.graph.nodes
+    )
