@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import operator
 
+import pytest
 import torch
 import torch.fx as fx
 import torch.nn as nn
@@ -139,6 +140,57 @@ def test_vectorize_conv_transpose_and_group_norm_streams() -> None:
     ]
     norm_calls = [n for n in gm.graph.nodes if n.op == "call_module" and n.target == "norm"]
     assert len(deconv_calls) == 1
+    assert len(norm_calls) == 1
+    with torch.no_grad():
+        torch.testing.assert_close(ref, gm(a, b), atol=1e-5, rtol=1e-5)
+
+
+def test_vectorize_rms_norm_streams() -> None:
+    torch.manual_seed(11)
+
+    class RmsStreams(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.norm = nn.RMSNorm(8)
+
+        def forward(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            return self.norm(a) + self.norm(b)
+
+    gm = fx.symbolic_trace(RmsStreams().eval())
+    propagate_metadata(gm, (torch.randn(2, 4, 8), torch.randn(2, 4, 8)))
+    a = torch.randn(2, 4, 8)
+    b = torch.randn(2, 4, 8)
+    with torch.no_grad():
+        ref = gm(a, b)
+    events = vectorize_isomorphic_streams(gm)
+    assert [event.rule_name for event in events] == ["isomorphic_stream_batch_vectorization"]
+    norm_calls = [n for n in gm.graph.nodes if n.op == "call_module" and n.target == "norm"]
+    assert len(norm_calls) == 1
+    with torch.no_grad():
+        torch.testing.assert_close(ref, gm(a, b), atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("track_running_stats", [False, True])
+def test_vectorize_instance_norm_streams(track_running_stats: bool) -> None:
+    torch.manual_seed(12)
+
+    class InstanceStreams(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.norm = nn.InstanceNorm2d(4, track_running_stats=track_running_stats)
+
+        def forward(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            return self.norm(a) + self.norm(b)
+
+    gm = fx.symbolic_trace(InstanceStreams().eval())
+    propagate_metadata(gm, (torch.randn(2, 4, 8, 8), torch.randn(2, 4, 8, 8)))
+    a = torch.randn(2, 4, 8, 8)
+    b = torch.randn(2, 4, 8, 8)
+    with torch.no_grad():
+        ref = gm(a, b)
+    events = vectorize_isomorphic_streams(gm)
+    assert [event.rule_name for event in events] == ["isomorphic_stream_batch_vectorization"]
+    norm_calls = [n for n in gm.graph.nodes if n.op == "call_module" and n.target == "norm"]
     assert len(norm_calls) == 1
     with torch.no_grad():
         torch.testing.assert_close(ref, gm(a, b), atol=1e-5, rtol=1e-5)

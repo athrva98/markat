@@ -575,6 +575,42 @@ def test_interpolate_one_and_three_spatial_dims() -> None:
     assert shape == (2, 3, 8, 16, 16)
 
 
+def test_interpolate_int_size_expands_to_all_spatial_dims() -> None:
+    class IntSize(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return F.interpolate(x, size=12, mode="nearest")
+
+    # Concrete ShapeProp path.
+    gm = fx.symbolic_trace(IntSize().eval())
+    propagate_metadata(gm, (torch.randn(2, 3, 8, 8),))
+    node = next(
+        n for n in gm.graph.nodes if n.op == "call_function" and n.target is F.interpolate
+    )
+    assert node.meta["markat_shape"] == (2, 3, 12, 12)
+
+    # Symbolic dynamic path: the scalar size still expands across both
+    # spatial axes while the declared batch symbol survives.
+    gm = fx.symbolic_trace(IntSize().eval())
+    propagate_metadata(
+        gm,
+        (torch.randn(2, 3, 8, 8),),
+        dynamic_shapes={"x": {0: Dim("batch", min=1, max=8)}},
+    )
+    node = next(
+        n for n in gm.graph.nodes if n.op == "call_function" and n.target is F.interpolate
+    )
+    batch = sympy.Symbol("batch", integer=True, positive=True)
+    assert node.meta["markat_shape"] == (batch, 3, 12, 12)
+
+    # Rank-3 input keeps its single spatial dimension.
+    class OneDim(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return F.interpolate(x, size=12, mode="nearest")
+
+    shape, _ = _seeded_function_shape(OneDim(), ((2, 3, 16),), F.interpolate)
+    assert shape == (2, 3, 12)
+
+
 def test_interpolate_invalid_arguments_leave_shape_unchanged() -> None:
     # Neither size nor scale_factor: PyTorch rejects the call, so metadata
     # propagation must not invent a shape for it.
@@ -653,7 +689,7 @@ def test_grid_sample_output_shape_and_dtype() -> None:
     assert call.meta["markat_dtype"] is torch.float64
 
 
-def test_grid_sample_five_dimensional_grid_is_left_untouched() -> None:
+def test_grid_sample_five_dimensional_grid_output_shape() -> None:
     graph = fx.Graph()
     x = graph.placeholder("x")
     grid = graph.placeholder("grid")
@@ -662,10 +698,61 @@ def test_grid_sample_five_dimensional_grid_is_left_untouched() -> None:
     gm = fx.GraphModule(nn.Module(), graph)
     _propagate_shapes_from_seeds(
         gm,
-        {x: (2, 3, 4, 8, 8), grid: (2, 3, 4, 5, 6, 3)},
+        {x: (2, 3, 4, 8, 8), grid: (2, 4, 5, 6, 3)},
         placeholder_dtype_default=True,
     )
-    assert call.meta["markat_shape"] == (2, 3, 4, 8, 8)
+    assert call.meta["markat_shape"] == (2, 3, 4, 5, 6)
+
+
+@pytest.mark.parametrize(
+    "grid_shape",
+    [
+        (2, 3, 4, 5, 6, 3),  # rank 6, not a 4-D or 5-D grid
+        (2, 5, 6, 3),  # 4-D input rejects a 3-coordinate grid
+        (2, 4, 5, 6, 2),  # 5-D input rejects a 2-coordinate grid
+    ],
+)
+def test_grid_sample_malformed_grids_are_left_untouched(
+    grid_shape: tuple[int, ...],
+) -> None:
+    in_shape = (2, 3, 4, 8, 8) if len(grid_shape) == 5 else (2, 3, 8, 8)
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    grid = graph.placeholder("grid")
+    call = graph.call_function(F.grid_sample, (x, grid))
+    graph.output(call)
+    gm = fx.GraphModule(nn.Module(), graph)
+    _propagate_shapes_from_seeds(
+        gm, {x: in_shape, grid: grid_shape}, placeholder_dtype_default=True
+    )
+    assert call.meta["markat_shape"] == in_shape
+
+
+def test_grid_sample_without_grid_shape_leaves_input_shape() -> None:
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    call = graph.call_function(F.grid_sample, (x,))
+    graph.output(call)
+    gm = fx.GraphModule(nn.Module(), graph)
+    _propagate_shapes_from_seeds(gm, {x: (2, 3, 8, 8)}, placeholder_dtype_default=True)
+    assert call.meta["markat_shape"] == (2, 3, 8, 8)
+
+
+def test_interpolate_and_grid_sample_with_unknown_input_shape_stay_none() -> None:
+    root = nn.Module()
+    root.flag = 7  # type: ignore[attr-defined]
+    graph = fx.Graph()
+    flag = graph.get_attr("flag")
+    interpolated = graph.call_function(F.interpolate, (flag, (8, 8)))
+    grid = graph.placeholder("grid")
+    sampled = graph.call_function(F.grid_sample, (flag, grid))
+    graph.output((interpolated, sampled))
+    gm = fx.GraphModule(root, graph)
+    _propagate_shapes_from_seeds(
+        gm, {grid: (2, 8, 8, 2)}, placeholder_dtype_default=True
+    )
+    assert interpolated.meta["markat_shape"] is None
+    assert sampled.meta["markat_shape"] is None
 
 
 def test_dynamic_conv_keeps_batch_symbol() -> None:

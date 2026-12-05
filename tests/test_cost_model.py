@@ -820,3 +820,52 @@ def test_dynamic_conv_and_interpolate_flops_scale_with_bindings() -> None:
         model.evaluate_graph(interp_gm, bindings={"batch": 2}).estimated_flops
         == 1.0 * 2 * 3 * 16 * 16
     )
+
+
+def test_interpolate_int_size_graph_flops() -> None:
+    from markat.frontend.metadata import propagate_metadata
+
+    class IntSize(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return F.interpolate(x, size=12, mode="nearest")
+
+    model = RooflineCostModel()
+    expected = 1.0 * 2 * 3 * 12 * 12
+
+    # Concrete ShapeProp path.
+    concrete_gm = fx.symbolic_trace(IntSize().eval())
+    propagate_metadata(concrete_gm, (torch.randn(2, 3, 8, 8),))
+    assert model.evaluate_graph(concrete_gm).estimated_flops == expected
+
+    # Dynamic path resolves the batch symbol at a concrete binding.
+    dynamic_gm = fx.symbolic_trace(IntSize().eval())
+    propagate_metadata(
+        dynamic_gm,
+        (torch.randn(2, 3, 8, 8),),
+        dynamic_shapes={"x": {0: Dim("batch", min=1, max=8)}},
+    )
+    assert (
+        model.evaluate_graph(dynamic_gm, bindings={"batch": 2}).estimated_flops
+        == expected
+    )
+
+
+def test_grid_sample_five_dimensional_cost_uses_output_shape() -> None:
+    from markat.frontend.metadata import _propagate_shapes_from_seeds
+
+    class GridSample5D(nn.Module):
+        def forward(self, x: torch.Tensor, grid: torch.Tensor) -> torch.Tensor:
+            return F.grid_sample(x, grid, align_corners=False)
+
+    gm = fx.symbolic_trace(GridSample5D().eval())
+    placeholders = [n for n in gm.graph.nodes if n.op == "placeholder"]
+    _propagate_shapes_from_seeds(
+        gm,
+        {placeholders[0]: (2, 3, 4, 8, 8), placeholders[1]: (2, 4, 5, 6, 3)},
+        placeholder_dtype_default=True,
+    )
+    node = next(
+        n for n in gm.graph.nodes if n.op == "call_function" and n.target is F.grid_sample
+    )
+    assert node.meta["markat_shape"] == (2, 3, 4, 5, 6)
+    assert RooflineCostModel().estimate_node_cost(node, {})[0] == 8.0 * 2 * 3 * 4 * 5 * 6

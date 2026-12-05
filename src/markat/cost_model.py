@@ -181,10 +181,13 @@ def _conv_module_flops(
     A forward convolution emits one contraction per output element, so its
     count is indexed by the output spatial extent. A transposed convolution
     instead emits one contraction per ``(input element, out-channel, tap)``,
-    so its exact count is indexed by the *input* spatial extent; indexing it
-    by the output would overcount by ``prod(stride)``. ``groups`` divides the
-    contracted channel count, which makes a depthwise conv fall out naturally
-    as ``in_channels // groups == 1``.
+    so its count is indexed by the *input* spatial extent; indexing it by the
+    output would overcount by ``prod(stride)``. That input-extent count
+    includes taps that scatter outside the padded border and are discarded,
+    so it over-counts by up to those discarded border taps (this matches
+    PyTorch's own transposed-conv counter). ``groups`` divides the contracted
+    channel count, which makes a depthwise conv fall out naturally as
+    ``in_channels // groups == 1``.
     """
     if isinstance(mod, nn.ConvTranspose2d):
         if not in_shapes:
@@ -228,8 +231,10 @@ def _interpolate_flops(
 
     Nearest-neighbour (and area) resampling copies one source element per
     output element. Every other mode blends a small neighbourhood; bilinear's
-    four-tap footprint is used as the documented per-element factor. Memory
-    traffic keeps the default input-read + output-write accounting.
+    four-tap footprint is used as the documented per-element factor. The 4x
+    constant is a nearest/bilinear-scope approximation: bicubic and trilinear
+    have larger footprints and are underestimated. Memory traffic keeps the
+    default input-read + output-write accounting.
     """
     out_numel = _numel_from_shape(out_shape, bindings=bindings)
     mode = node.kwargs.get("mode")
@@ -246,8 +251,9 @@ def _grid_sample_flops(
 
     Bilinear sampling gathers four neighbours and blends them, which is
     modelled as eight flops per output element including the interpolation
-    weights. Memory traffic keeps the default input + grid read + output write
-    accounting.
+    weights. The 8x constant is a bilinear-scope approximation: bicubic
+    sampling uses more taps and is underestimated. Memory traffic keeps the
+    default input + grid read + output write accounting.
     """
     return 8.0 * float(_numel_from_shape(out_shape, bindings=bindings))
 

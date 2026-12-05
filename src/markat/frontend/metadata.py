@@ -146,7 +146,8 @@ def _interpolate_output_shape(
     spatial = in_shape[2:]
     if size is not None:
         if isinstance(size, int):
-            size = (size,)
+            # PyTorch expands a scalar ``size`` to every spatial dimension.
+            size = (size,) * len(spatial)
         try:
             new_spatial = tuple(size)
         except TypeError:
@@ -164,6 +165,30 @@ def _interpolate_output_shape(
         return tuple(in_shape[:2]) + tuple(
             _scale_dim(dim, scale) for dim, scale in zip(spatial, scales)
         )
+    return tuple(in_shape)
+
+
+def _grid_sample_output_shape(
+    in_shape: tuple[Any, ...], grid_shape: tuple[Any, ...] | None
+) -> tuple[Any, ...]:
+    """Output shape of ``F.grid_sample``, or the input shape when malformed.
+
+    A 4-D input pairs with a 4-D grid ending in 2 coordinates and yields
+    ``(N, C, H_out, W_out)``; a 5-D input pairs with a 5-D grid ending in 3
+    coordinates and yields ``(N, C, D_out, H_out, W_out)``. Any other rank or
+    trailing-coordinate count is left untouched rather than guessed at.
+    """
+    if grid_shape is not None:
+        if len(in_shape) == 4 and len(grid_shape) == 4 and grid_shape[-1] == 2:
+            return (in_shape[0], in_shape[1], grid_shape[1], grid_shape[2])
+        if len(in_shape) == 5 and len(grid_shape) == 5 and grid_shape[-1] == 3:
+            return (
+                in_shape[0],
+                in_shape[1],
+                grid_shape[1],
+                grid_shape[2],
+                grid_shape[3],
+            )
     return tuple(in_shape)
 
 
@@ -376,10 +401,9 @@ def _propagate_shapes_from_seeds(
                 )
                 node.meta["markat_dtype"] = dt0
             elif node.target is F.grid_sample or tname == "grid_sample":
-                if s0 is not None and s1 is not None and len(s0) == 4 and len(s1) == 4:
-                    node.meta["markat_shape"] = (s0[0], s0[1], s1[1], s1[2])
-                else:
-                    node.meta["markat_shape"] = s0
+                node.meta["markat_shape"] = (
+                    _grid_sample_output_shape(s0, s1) if s0 is not None else None
+                )
                 node.meta["markat_dtype"] = dt0
             else:
                 node.meta["markat_shape"] = s0
