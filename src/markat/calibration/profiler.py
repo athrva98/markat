@@ -16,7 +16,7 @@ import torch.nn.functional as F
 
 @dataclass
 class LayerActivationStats:
-    """Subsampled input activations and downstream sensitivity weight for a Linear or Conv2d layer."""
+    """Subsampled input/output activations and downstream sensitivity weight for a Linear or Conv2d layer."""
 
     sample_inputs: torch.Tensor
     output_energy: float
@@ -26,6 +26,16 @@ class LayerActivationStats:
     min_activation: float = 0.0
     max_activation: float = 0.0
     outlier_ratio: float = 0.0
+    # Observed output activations. ``out_sample_inputs`` holds the bounded
+    # output sample tensor; the scalar fields record the same summary
+    # statistics as the inputs so a static output Q/DQ grid can be calibrated
+    # without clipping amplified layers. All default to "absent" so hand-built
+    # stats objects keep the legacy mirror-of-input behaviour.
+    out_sample_inputs: torch.Tensor | None = None
+    out_max_abs_activation: float = 0.0
+    out_min_activation: float = 0.0
+    out_max_activation: float = 0.0
+    out_percentile_999_abs: float = 0.0
 
 
 @dataclass
@@ -79,6 +89,31 @@ def _extract_primary_tensor(out: Any) -> torch.Tensor | None:
     return None
 
 
+def _sample_activation_stats(
+    chunks: list[torch.Tensor],
+) -> tuple[torch.Tensor | None, float, float, float, float]:
+    """Concatenate captured samples and summarize their activation range.
+
+    Returns ``(sample, max_abs, percentile_999_abs, min, max)``. An empty list
+    yields ``(None, 0.0, 0.0, 0.0, 0.0)`` so a missing capture leaves the
+    "no statistics" sentinel that callers fall back on.
+    """
+    if not chunks:
+        return None, 0.0, 0.0, 0.0, 0.0
+    sample = torch.cat(chunks, dim=0)
+    xf = sample.float()
+    abs_x = xf.abs()
+    max_abs = float(abs_x.max().item()) if abs_x.numel() > 0 else 0.0
+    p999 = (
+        float(torch.quantile(abs_x.reshape(-1)[:65536], 0.9995).item())
+        if abs_x.numel() > 0
+        else max_abs
+    )
+    min_v = float(xf.min().item()) if xf.numel() > 0 else 0.0
+    max_v = float(xf.max().item()) if xf.numel() > 0 else 0.0
+    return sample, max_abs, p999, min_v, max_v
+
+
 class CalibrationProfiler:
     """Collects runtime mask invariants and per-layer Linear/Conv2d activation sensitivity data."""
 
@@ -130,6 +165,7 @@ class CalibrationProfiler:
             return profile
 
         captured_inputs: dict[str, list[torch.Tensor]] = {}
+        captured_outputs: dict[str, list[torch.Tensor]] = {}
         captured_out_energy: dict[str, list[float]] = {}
         hooks: list[Any] = []
 
@@ -159,6 +195,22 @@ class CalibrationProfiler:
                 if isinstance(out, torch.Tensor):
                     e = float(out.detach().float().pow(2).mean().item())
                     captured_out_energy.setdefault(lname, []).append(e)
+
+                    # Bound the observed output samples exactly like the inputs
+                    # so the output activation grid is calibrated on the same
+                    # representative subset at no extra memory cost.
+                    y = out.detach()
+                    curr_out = captured_outputs.setdefault(lname, [])
+                    already_out = sum(t.shape[0] for t in curr_out)
+                    if is_conv:
+                        if already_out < self.max_conv_samples:
+                            take = min(y.shape[0], self.max_conv_samples - already_out)
+                            curr_out.append(y[:take].cpu())
+                    else:
+                        flat_y = y.reshape(-1, y.shape[-1])
+                        if already_out < self.max_tokens_per_layer:
+                            take = min(flat_y.shape[0], self.max_tokens_per_layer - already_out)
+                            curr_out.append(flat_y[:take].cpu())
 
             return _hook
 
@@ -195,18 +247,14 @@ class CalibrationProfiler:
             chunks = captured_inputs.get(name, [])
             if not chunks:
                 continue
-            sample_x = torch.cat(chunks, dim=0)
+            sample_x, max_abs, p999, min_v, max_v = _sample_activation_stats(chunks)
+            assert sample_x is not None
             xf = sample_x.float()
-            abs_x = xf.abs()
-            max_abs = float(abs_x.max().item()) if abs_x.numel() > 0 else 0.0
-            med_abs = float(abs_x.median().item()) if abs_x.numel() > 0 else 1.0
-            p999 = (
-                float(torch.quantile(abs_x.reshape(-1)[:65536], 0.9995).item())
-                if abs_x.numel() > 0
-                else max_abs
+            med_abs = float(xf.abs().median().item()) if xf.numel() > 0 else 1.0
+
+            out_sample, out_max_abs, out_p999, out_min_v, out_max_v = _sample_activation_stats(
+                captured_outputs.get(name, [])
             )
-            min_v = float(xf.min().item()) if xf.numel() > 0 else 0.0
-            max_v = float(xf.max().item()) if xf.numel() > 0 else 0.0
 
             # Channel-wise outlier ratio for Linear [N, C], or overall max/median for Conv2d
             if isinstance(mod, nn.Linear) and xf.ndim == 2 and xf.shape[1] > 1:
@@ -259,6 +307,11 @@ class CalibrationProfiler:
                 min_activation=min_v,
                 max_activation=max_v,
                 outlier_ratio=outlier_ratio,
+                out_sample_inputs=out_sample,
+                out_max_abs_activation=out_max_abs,
+                out_min_activation=out_min_v,
+                out_max_activation=out_max_v,
+                out_percentile_999_abs=out_p999,
             )
 
         return profile

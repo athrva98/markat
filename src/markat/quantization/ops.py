@@ -298,6 +298,30 @@ class HalfPrecisionConv2d(nn.Module):
         return out.to(orig_dtype)
 
 
+def _calibrated_activation_grid(
+    percentile_abs: float,
+    max_abs: float,
+    min_activation: float,
+    max_activation: float,
+    asymmetric: bool,
+) -> tuple[float, int, int, int]:
+    """Return ``(scale, zero_point, qmin, qmax)`` for an observed activation range.
+
+    The same rule calibrates the layer input grid and the layer output grid, so
+    an amplifying layer gets an output grid sized for its own activations
+    instead of clipping them to the input range.
+    """
+    amax = max(percentile_abs, max_abs * 0.98, 1e-6)
+    if asymmetric:
+        span = max(max_activation - min_activation, 1e-6)
+        scale = float(span / 255.0)
+        zp = int(max(0, min(255, round(-min_activation / scale))))
+        return scale, zp, 0, 255
+    # TensorRT INT8 is signed 2's complement with an implicit zero point:
+    # the activation grid stays [-128, 127]/zp=0.
+    return float(amax / 127.0), 0, -128, 127
+
+
 class StaticINT8QDQLinear(nn.Module):
     """Calibrated Static INT8 QDQ Linear lowering directly to ONNX `QuantizeLinear`/`DequantizeLinear`!
 
@@ -324,39 +348,46 @@ class StaticINT8QDQLinear(nn.Module):
         w_scales = (w_max / 127.0).contiguous()
         qw = _quantize_per_out_channel(linear.weight, w_scales, -128, 127)
 
-        # Calibrate static activation scale & zero-point
+        # Calibrate static activation scale & zero-point from the observed
+        # inputs; fall back to the documented default range when no stats exist.
         if stats is not None and stats.max_abs_activation > 0:
-            amax = max(stats.percentile_999_abs, stats.max_abs_activation * 0.98, 1e-6)
-            vmin, vmax = stats.min_activation, stats.max_activation
+            self.act_scale, self.act_zp, self.act_qmin, self.act_qmax = _calibrated_activation_grid(
+                stats.percentile_999_abs,
+                stats.max_abs_activation,
+                stats.min_activation,
+                stats.max_activation,
+                asymmetric_activation,
+            )
         else:
-            amax = 4.0
-            vmin, vmax = -4.0, 4.0
-
-        if asymmetric_activation:
-            span = max(vmax - vmin, 1e-6)
-            self.act_scale = float(span / 255.0)
-            self.act_zp = int(max(0, min(255, round(-vmin / self.act_scale))))
-            self.act_qmin, self.act_qmax = 0, 255
-        else:
-            # TensorRT INT8 is signed 2's complement with an implicit zero point:
-            # the activation grid stays [-128, 127]/zp=0.
-            self.act_scale = float(amax / 127.0)
-            self.act_zp = 0
-            self.act_qmin, self.act_qmax = -128, 127
+            self.act_scale, self.act_zp, self.act_qmin, self.act_qmax = _calibrated_activation_grid(
+                4.0, 4.0, -4.0, 4.0, asymmetric_activation
+            )
 
         dev = linear.weight.device
         self.register_buffer("qweight", qw.to(dev).contiguous())
         self.register_buffer("w_scales", w_scales.to(dtype=torch.float32, device=dev))
         self.register_buffer("w_zero_points", torch.zeros(self.out_features, dtype=torch.int32, device=dev))
-        # Output Q/DQ boundary: the layer output feeds the next layer's input
-        # Q/DQ, so it mirrors the calibrated input range (act_scale/act_zp).
-        # Emitting it lets ONNX Runtime/TensorRT fuse Conv/Linear into a single
-        # QLinearConv/QLinearMatMul instead of leaving a float op between QDQ.
+        # Output Q/DQ boundary. The output grid is calibrated on the layer's
+        # observed output activations (same rule as the input grid) so layers
+        # that amplify their input are not clipped. Only when output statistics
+        # are absent does it mirror the calibrated input range, which keeps the
+        # legacy boundary shape for hand-built stats. Emitting the boundary
+        # lets ONNX Runtime/TensorRT fuse Linear into a single QLinearMatMul.
+        if stats is not None and stats.out_max_abs_activation > 0:
+            out_scale, out_zp, _, _ = _calibrated_activation_grid(
+                stats.out_percentile_999_abs,
+                stats.out_max_abs_activation,
+                stats.out_min_activation,
+                stats.out_max_activation,
+                asymmetric_activation,
+            )
+        else:
+            out_scale, out_zp = float(self.act_scale), int(self.act_zp)
         self.register_buffer(
-            "out_scale", torch.tensor(float(self.act_scale), dtype=torch.float32, device=dev)
+            "out_scale", torch.tensor(float(out_scale), dtype=torch.float32, device=dev)
         )
         self.register_buffer(
-            "out_zp", torch.tensor(int(self.act_zp), dtype=torch.int64, device=dev)
+            "out_zp", torch.tensor(int(out_zp), dtype=torch.int64, device=dev)
         )
         if linear.bias is not None:
             self.register_buffer("bias", linear.bias.detach().clone().contiguous())
@@ -452,36 +483,43 @@ class StaticINT8QDQConv2d(nn.Module):
         w_scales = (w_max / 127.0).contiguous()
         qw = _quantize_per_out_channel(conv.weight, w_scales, -128, 127)
 
+        # Calibrate static activation scale & zero-point from the observed
+        # inputs; fall back to the documented default range when no stats exist.
         if stats is not None and stats.max_abs_activation > 0:
-            amax = max(stats.percentile_999_abs, stats.max_abs_activation * 0.98, 1e-6)
-            vmin, vmax = stats.min_activation, stats.max_activation
+            self.act_scale, self.act_zp, self.act_qmin, self.act_qmax = _calibrated_activation_grid(
+                stats.percentile_999_abs,
+                stats.max_abs_activation,
+                stats.min_activation,
+                stats.max_activation,
+                asymmetric_activation,
+            )
         else:
-            amax = 4.0
-            vmin, vmax = -4.0, 4.0
-
-        if asymmetric_activation:
-            span = max(vmax - vmin, 1e-6)
-            self.act_scale = float(span / 255.0)
-            self.act_zp = int(max(0, min(255, round(-vmin / self.act_scale))))
-            self.act_qmin, self.act_qmax = 0, 255
-        else:
-            # TensorRT INT8 is signed 2's complement with an implicit zero point:
-            # the activation grid stays [-128, 127]/zp=0.
-            self.act_scale = float(amax / 127.0)
-            self.act_zp = 0
-            self.act_qmin, self.act_qmax = -128, 127
+            self.act_scale, self.act_zp, self.act_qmin, self.act_qmax = _calibrated_activation_grid(
+                4.0, 4.0, -4.0, 4.0, asymmetric_activation
+            )
 
         dev = conv.weight.device
         self.register_buffer("qweight", qw.to(dev).contiguous())
         self.register_buffer("w_scales", w_scales.to(dtype=torch.float32, device=dev))
         self.register_buffer("w_zero_points", torch.zeros(self.out_channels, dtype=torch.int32, device=dev))
-        # Output Q/DQ boundary (see StaticINT8QDQLinear): mirrors the calibrated
-        # input range so a following QDQ boundary is the same quantization grid.
+        # Output Q/DQ boundary (see StaticINT8QDQLinear): calibrated on the
+        # observed output activations, falling back to the input grid only when
+        # no output statistics were captured.
+        if stats is not None and stats.out_max_abs_activation > 0:
+            out_scale, out_zp, _, _ = _calibrated_activation_grid(
+                stats.out_percentile_999_abs,
+                stats.out_max_abs_activation,
+                stats.out_min_activation,
+                stats.out_max_activation,
+                asymmetric_activation,
+            )
+        else:
+            out_scale, out_zp = float(self.act_scale), int(self.act_zp)
         self.register_buffer(
-            "out_scale", torch.tensor(float(self.act_scale), dtype=torch.float32, device=dev)
+            "out_scale", torch.tensor(float(out_scale), dtype=torch.float32, device=dev)
         )
         self.register_buffer(
-            "out_zp", torch.tensor(int(self.act_zp), dtype=torch.int64, device=dev)
+            "out_zp", torch.tensor(int(out_zp), dtype=torch.int64, device=dev)
         )
         if conv.bias is not None:
             self.register_buffer("bias", conv.bias.detach().clone().contiguous())
