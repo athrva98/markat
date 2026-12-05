@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 from typing import Any, Literal, Sequence
 
+from google.protobuf.message import EncodeError
 import numpy as np
 import onnx
 import onnxruntime as ort
@@ -98,6 +99,10 @@ class ONNXExportReport:
     """Validation, QDQ count, EP single-partition legality, and ORT parity telemetry."""
 
     onnx_path: Path | None
+    #: Serialized artifact bytes: the on-disk ``.onnx`` plus its ``.onnx.data``
+    #: sidecar when external data was written, the file size when a single-file
+    #: artifact was written, or the in-memory protobuf size when no path was
+    #: requested.
     model_size_bytes: int
     total_nodes: int
     #: Top-level node counts only. Ops inside ``If``/``Loop``/``Scan`` subgraphs
@@ -110,6 +115,9 @@ class ONNXExportReport:
     nvdla_illegal_ops: list[str] = field(default_factory=list)
     estimated_ep_partitions: int = 1
     onnx_checker_passed: bool = False
+    #: Sidecar written next to the artifact (``<artifact>.data``) when weights
+    #: were externalized, otherwise ``None``.
+    external_data_path: Path | None = None
     ort_fidelity: FidelityMetrics | None = None
 
     @property
@@ -124,6 +132,8 @@ class ONNXExportReport:
             f"Custom Plugin Nodes: {self.custom_plugin_nodes if self.custom_plugin_nodes else 'None (100% standard ONNX)'}",
             f"Single-EP Partition: {'YES (0 CPU fallbacks)' if self.is_zero_fallback_single_partition else f'NO ({self.estimated_ep_partitions} partitions, unsupported={self.unsupported_ep_ops})'}",
         ]
+        if self.external_data_path is not None:
+            lines.insert(2, f"External Weights:    {self.external_data_path.name}")
         if self.ort_fidelity is not None:
             lines.append(
                 f"ORT Parity vs Torch: SQNR={self.ort_fidelity.sqnr_db:.2f} dB, "
@@ -234,6 +244,28 @@ def _audit_ep_partitions(
     return unsupported, nvdla_illegal, max(partitions, 1)
 
 
+#: Protobuf cannot encode a ``ModelProto`` above 2 GiB. Switch to external
+#: weight data with headroom for graph metadata so an artifact never has to be
+#: serialized as one oversized message.
+EXTERNAL_DATA_THRESHOLD_BYTES = int(1.8 * 1024**3)
+_PROTOBUF_LIMIT_BYTES = 2 * 1024**3
+
+
+def _proto_byte_size(proto: onnx.ModelProto) -> int:
+    """Return the materialized protobuf size without serializing a copy.
+
+    ONNX's protobuf backend refuses to encode any message above 2 GiB, and
+    ``ByteSize()`` encodes internally, so a model that is already over the
+    limit raises ``EncodeError`` from the size probe itself. Any such model is
+    necessarily above the external-data threshold, so report the protobuf
+    ceiling instead of failing the probe.
+    """
+    try:
+        return proto.ByteSize()
+    except EncodeError:
+        return _PROTOBUF_LIMIT_BYTES
+
+
 def export_onnx(
     model: nn.Module,
     example_inputs: tuple[Any, ...] | torch.Tensor,
@@ -243,12 +275,32 @@ def export_onnx(
     verify_ort: bool = True,
     strict_single_partition: bool = False,
     dynamic_shapes: Any | None = None,
+    external_data: bool | None = None,
 ) -> tuple[onnx.ModelProto, ONNXExportReport]:
     """Export a simplified Markat model to ONNX (+ QDQ / surgical plugin ops) and audit EP legality.
 
     `dynamic_shapes` (a `torch.export.Dim` specification keyed by input name)
     is forwarded to the dynamo ONNX exporter so declared axes are serialized as
     named symbolic dimensions instead of baked static shapes.
+
+    `external_data` controls how initializer bytes are written when
+    `output_path` is given:
+
+    - `None` (default): write ``<artifact>.data`` automatically once the
+      materialized protobuf would reach `EXTERNAL_DATA_THRESHOLD_BYTES`
+      (1.8 GiB, below the 2 GiB protobuf ceiling). Smaller models stay in a
+      single ``.onnx`` file.
+    - `True`: always write initializers to the ``<artifact>.data`` sidecar.
+    - `False`: always inline initializers; an artifact above 2 GiB then fails
+      with the native protobuf ``EncodeError`` instead of being truncated.
+
+    External data is only available together with `output_path`, because the
+    sidecar must live next to the model. The returned `ModelProto` matches the
+    written artifact: after an external-data write its initializers carry
+    ``data_location=EXTERNAL`` references (and no ``raw_data``) instead of
+    holding a second in-memory copy of the weights. Custom-plugin exports
+    (``markat`` domain ops) do not support external data and raise
+    `ValueError` when it would be used.
     """
     ex_tuple = (example_inputs,) if isinstance(example_inputs, torch.Tensor) else tuple(example_inputs)
     # Share untouched weights with the caller; scan unrolling and plugin flags
@@ -302,16 +354,61 @@ def export_onnx(
         imp.domain = "markat"
         imp.version = 1
 
-    serialized = proto.SerializeToString()
-    out_path_obj: Path | None = None
-    if output_path is not None:
-        out_path_obj = Path(output_path)
+    proto_bytes = _proto_byte_size(proto)
+    out_path_obj: Path | None = Path(output_path) if output_path is not None else None
+    write_external = (
+        proto_bytes >= EXTERNAL_DATA_THRESHOLD_BYTES if external_data is None else external_data
+    )
+    if write_external and has_markat_domain:
+        raise ValueError(
+            "ONNX external data is not supported for custom-plugin exports: the markat "
+            f"domain must stay in one self-contained artifact (model proto is {proto_bytes} bytes)"
+        )
+    if write_external and out_path_obj is None:
+        raise ValueError(
+            f"ONNX model proto is {proto_bytes} bytes, above the {EXTERNAL_DATA_THRESHOLD_BYTES}-byte "
+            "in-memory protobuf budget; pass output_path so weights can be written to an "
+            "external .data sidecar"
+        )
+
+    serialized: bytes | None = None
+    external_path: Path | None = None
+    if out_path_obj is not None:
         out_path_obj.parent.mkdir(parents=True, exist_ok=True)
-        out_path_obj.write_bytes(serialized)
+
+    if write_external:
+        assert out_path_obj is not None
+        external_path = out_path_obj.with_name(f"{out_path_obj.name}.data")
+        # onnx.save appends to the sidecar and clears ``raw_data`` on the proto
+        # in place, which is what keeps a >2 GiB model from ever being encoded
+        # as a single protobuf message.
+        external_path.unlink(missing_ok=True)
+        onnx.save(
+            proto,
+            out_path_obj,
+            save_as_external_data=True,
+            all_tensors_to_one_file=True,
+            location=external_path.name,
+            size_threshold=0,
+        )
+        model_size_bytes = out_path_obj.stat().st_size
+        if external_path.exists():
+            model_size_bytes += external_path.stat().st_size
+        else:  # Nothing qualified for externalization (e.g. no raw initializers).
+            external_path = None
+    else:
+        serialized = proto.SerializeToString()
+        if out_path_obj is not None:
+            out_path_obj.write_bytes(serialized)
+        model_size_bytes = len(serialized)
 
     checker_ok = False
     if not has_markat_domain:
-        onnx.checker.check_model(proto)
+        # The checker serializes its argument internally, so a >2 GiB model is
+        # checked through its artifact path, which is ONNX's documented route.
+        onnx.checker.check_model(
+            str(out_path_obj) if write_external and out_path_obj is not None else proto
+        )
         checker_ok = True
     else:
         # Structural graph validation Passes when custom plugin opset is present
@@ -334,7 +431,13 @@ def export_onnx(
 
     ort_fid: FidelityMetrics | None = None
     if verify_ort and not has_markat_domain:
-        sess = ort.InferenceSession(serialized, providers=["CPUExecutionProvider"])
+        # Verify the artifact that was written: ORT resolves the ``.onnx.data``
+        # sidecar relative to the model path, not from an in-memory copy.
+        session_source = (
+            str(out_path_obj) if write_external and out_path_obj is not None else serialized
+        )
+        assert session_source is not None
+        sess = ort.InferenceSession(session_source, providers=["CPUExecutionProvider"])
         ort_inputs = {
             inp_meta.name: t.detach().cpu().numpy()
             for inp_meta, t in zip(sess.get_inputs(), ex_tuple)
@@ -349,7 +452,7 @@ def export_onnx(
 
     report = ONNXExportReport(
         onnx_path=out_path_obj,
-        model_size_bytes=len(serialized),
+        model_size_bytes=model_size_bytes,
         total_nodes=len(proto.graph.node),
         op_histogram=op_hist,
         num_quantize_nodes=op_hist.get("QuantizeLinear", 0),
@@ -359,6 +462,7 @@ def export_onnx(
         nvdla_illegal_ops=nvdla_illegal,
         estimated_ep_partitions=partitions,
         onnx_checker_passed=checker_ok,
+        external_data_path=external_path,
         ort_fidelity=ort_fid,
     )
     return proto, report
