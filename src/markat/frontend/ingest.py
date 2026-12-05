@@ -14,6 +14,8 @@ import torch.fx as fx
 import torch.nn as nn
 import torch.nn.functional as F
 
+from markat.ir.weight_store import cow_clone
+
 
 class MarkatTracer(fx.Tracer):
     """FX Tracer that keeps structural leaf modules intact for high-level pattern analysis."""
@@ -192,7 +194,7 @@ def _unwrap_exported_program(ep: torch.export.ExportedProgram) -> fx.GraphModule
             if not hasattr(curr, p):
                 setattr(curr, p, nn.Module())
             curr = getattr(curr, p)
-        curr.register_parameter(parts[-1], nn.Parameter(param.detach().clone(), requires_grad=False))
+        curr.register_parameter(parts[-1], nn.Parameter(param.detach(), requires_grad=False))
 
     for name, buf in ep_gm.named_buffers():
         parts = name.split(".")
@@ -201,7 +203,10 @@ def _unwrap_exported_program(ep: torch.export.ExportedProgram) -> fx.GraphModule
             if not hasattr(curr, p):
                 setattr(curr, p, nn.Module())
             curr = getattr(curr, p)
-        curr.register_buffer(parts[-1], buf.detach().clone())
+        # Share the exported program's storage instead of duplicating state; the
+        # exported program is a temporary built inside this function, so the
+        # returned graph is the only owner of the cloned module tree.
+        curr.register_buffer(parts[-1], buf.detach())
 
     for name, submod in ep_gm.named_modules():
         if not name or name == "_guards_fn":
@@ -276,8 +281,10 @@ def ingest_model(
                 pass
         return _translate_torchscript_static(model)
 
-    # 3. Clone regular nn.Module / fx.GraphModule so caller's model is untouched
-    cloned = copy.deepcopy(model)
+    # 3. Clone regular nn.Module / fx.GraphModule so caller's model is untouched.
+    #    The clone shares untouched parameter/buffer storage; passes that mutate
+    #    weights in place materialize their own copy first (copy-on-write).
+    cloned = cow_clone(model)
     cloned.eval()
     for p in cloned.parameters():
         p.requires_grad_(False)

@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import copy
 from dataclasses import dataclass
 import math
 from typing import Any
@@ -18,6 +17,7 @@ from markat.backends.profiles import QDQDialect, TargetBackendProfile
 from markat.calibration.profiler import CalibrationProfile, _extract_primary_tensor
 from markat.config import QuantScheme, QuantizationConfig
 from markat.cost_model import _dtype_bytes
+from markat.ir.weight_store import own_module
 from markat.passes.folding import _set_submodule
 from markat.quantization.ops import build_quantized_module
 from markat.quantization.smoothing import (
@@ -252,13 +252,15 @@ def run_mixed_precision_quantization(
     eligible_mods: dict[str, nn.Module] = {}
     for name, mod in gm.named_modules():
         if type(mod) is nn.Linear and mod.weight.numel() >= config.min_weight_elements:
-            eligible_mods[name] = copy.deepcopy(mod)
+            # Own a private copy of the candidate: planning mutates nothing yet,
+            # but a later quantization pass must not alias the caller's storage.
+            eligible_mods[name] = own_module(mod)
         elif (
             config.quantize_conv2d
             and type(mod) is nn.Conv2d
             and mod.weight.numel() >= config.min_weight_elements
         ):
-            eligible_mods[name] = copy.deepcopy(mod)
+            eligible_mods[name] = own_module(mod)
 
     if not eligible_mods:
         return events
