@@ -248,8 +248,14 @@ def ingest_model(
     model: nn.Module | fx.GraphModule | torch.export.ExportedProgram | torch.jit.ScriptModule,
     example_inputs: tuple[Any, ...] | None = None,
     frontend: str = "auto",
+    dynamic_shapes: Any | None = None,
 ) -> fx.GraphModule:
-    """Ingest a PyTorch model or exported program into an isolated eval-mode FX GraphModule."""
+    """Ingest a PyTorch model or exported program into an isolated eval-mode FX GraphModule.
+
+    `dynamic_shapes` (a `torch.export.Dim` specification) is forwarded to
+    `torch.export.export` on the export and trace-fallback paths. Symbolic FX
+    tracing ignores it; the declaration is re-applied at ONNX export instead.
+    """
     # 1. Handle torch.export.ExportedProgram directly
     if isinstance(model, torch.export.ExportedProgram):
         return _unwrap_exported_program(model)
@@ -281,7 +287,9 @@ def ingest_model(
     if frontend == "export":
         if example_inputs is None:
             raise ValueError("frontend='export' requires `example_inputs`.")
-        ep = torch.export.export(cloned, example_inputs, strict=False)
+        ep = torch.export.export(
+            cloned, example_inputs, strict=False, dynamic_shapes=dynamic_shapes
+        )
         return _unwrap_exported_program(ep)
 
     # 5. Default ("auto" or "fx"): try module-preserving MarkatTracer first, fall back to torch.export
@@ -293,7 +301,9 @@ def ingest_model(
         return gm
     except Exception as trace_err:
         if example_inputs is not None:
-            ep = torch.export.export(cloned, example_inputs, strict=False)
+            ep = torch.export.export(
+                cloned, example_inputs, strict=False, dynamic_shapes=dynamic_shapes
+            )
             return _unwrap_exported_program(ep)
         raise RuntimeError(
             f"Symbolic tracing failed ({trace_err}) and no `example_inputs` were provided for torch.export fallback."

@@ -105,6 +105,27 @@ print(export_report.summary())
 
 `report` contains before/after graph statistics, the chosen scheme for every quantized layer, structural discoveries, rewrite events, and fidelity measured against the original model. `export_report` contains the ONNX node histogram, QDQ counts, custom-plugin nodes, unsupported-EP ops, partition count, and ONNX Runtime parity.
 
+Pass a `torch.export.Dim` specification as `dynamic_shapes` to `markat.simplify` and `markat.export_onnx` to retain named symbolic axes instead of baking the example batch size. The declaration is forwarded to `torch.export.export` on the `export` frontend and re-applied by the dynamo ONNX exporter:
+
+```python
+from torch.export import Dim
+
+batch = Dim("batch", min=1, max=8)
+graph, report = markat.simplify(
+    model,
+    example_inputs=calibration[0],
+    dynamic_shapes={"input": {0: batch}},
+    config=config,
+)
+proto, export_report = markat.export_onnx(
+    graph,
+    calibration[0],
+    dynamic_shapes={"input": {0: batch}},
+)
+```
+
+A single exported file then accepts any batch in `[1, 8]` in ONNX Runtime without re-export.
+
 To inspect the batch statistics for a single layer:
 
 ```python
@@ -168,7 +189,7 @@ flowchart LR
 | Cleanup | `fold_constants`, `fold_affine_norms`, `fuse_horizontal_linears`, `eliminate_identities_and_cse` | Compile-time constants, fused norms, sibling GEMMs, and dead/duplicate nodes. |
 | Weights | `_try_specialize_structured_weights` | `BlockDiagonalLinear` and `LowRankLinear` replacements. |
 | Precision | `run_mixed_precision_quantization` | SmoothQuant channel migration, optional Hadamard rotations, per-layer scheme selection, and an end-to-end upgrade guardrail. |
-| Export | `export_onnx`, `export_hoisted_bundle` | ONNX QDQ, custom plugin lowering, EP audit, ORT parity, schedule, and C++ header. |
+| Export | `export_onnx`, `export_hoisted_bundle` | ONNX QDQ, named dynamic axes (`dynamic_shapes`), custom plugin lowering, EP audit, ORT parity, schedule, and C++ header. |
 
 ## Precision schemes
 
@@ -209,7 +230,7 @@ The demos build representative Transformer and four-camera DiT policies, run the
 python -m pytest -q --cov=markat --cov-branch --cov-report=term-missing
 ```
 
-The suite contains **250 tests** and reports **96.4% branch coverage** locally. CI runs it on Linux with Python 3.10 and 3.12 and on Windows with Python 3.12, publishes the per-module table to the job summary, and uploads `coverage.xml`. `[tool.coverage.report] fail_under` is the ratchet floor; raise it as the suite grows. A `policy` job enforces the floor, rejects new skip/xfail markers and workflow bypasses, and requires tests for executable source changes; the Linux Python 3.12 job enforces 95% patch coverage with `diff-cover`.
+The suite contains **257 tests** and reports **96.4% branch coverage** locally. CI runs it on Linux with Python 3.10 and 3.12 and on Windows with Python 3.12, publishes the per-module table to the job summary, and uploads `coverage.xml`. `[tool.coverage.report] fail_under` is the ratchet floor; raise it as the suite grows. A `policy` job enforces the floor, rejects new skip/xfail markers and workflow bypasses, and requires tests for executable source changes; the Linux Python 3.12 job enforces 95% patch coverage with `diff-cover`.
 
 What the tests cover:
 
@@ -220,6 +241,7 @@ What the tests cover:
 - every quantization module, packing format, planner path, and guardrail upgrade;
 - multi-stream vectorization, loop hoisting, and the dual-rate runner;
 - ONNX export, QDQ lowering, custom-plugin export, EP audits, and ONNX Runtime parity;
+- dynamic-shape declaration through `markat.simplify` and `markat.export_onnx`, including named symbolic ONNX axes and multi-batch ORT parity from one file;
 - real torchvision architectures (ResNet-18, ConvNeXt-Tiny, ViT-B/32, random weights) locked in as checked-in optimized-graph goldens with numerical parity checks;
 - the CLI entry points.
 
