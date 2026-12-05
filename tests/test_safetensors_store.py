@@ -597,16 +597,20 @@ def test_missing_safetensors_package_raises_importerror(
 # by the destination tensors plus a full mapped copy of the shard (~2x shard
 # bytes) even when nothing is duplicated in private memory -- an RSS gate
 # fails a correct streaming implementation. The private-memory metric is
-# platform-specific because USS is not: on Windows, ``psutil`` USS excludes
-# mapped-file pages (including the copy-on-write mappings
+# platform-specific because USS is not. Windows/macOS: ``psutil`` USS
+# excludes mapped-file pages (including the copy-on-write mappings
 # ``safetensors.torch.load_file`` hands out), so it tracks the destination
-# tensors alone; on Linux, USS sums every ``Private_*`` smaps line, and the
-# faulted-in read-only mapping counts there as Private_Clean, which would
-# wrongly add ~1.0x shard bytes for the streaming load. Linux therefore
-# samples ``VmData`` from /proc/self/status, which counts private writable
-# mappings only and excludes file-backed pages. Either metric tracks what
-# the implementation actually allocates: ~1.0-1.2x shard bytes for the
-# streaming load and ~2.0x for a naive whole-shard materialization.
+# tensors alone. Linux: USS sums every ``Private_*`` smaps line, and
+# safetensors 0.8's ``safe_open`` maps the shard MAP_PRIVATE read-write
+# (copy-on-write), so its faulted pages are private-clean file pages that
+# USS charges (+1.0x shard for a correct streaming load); ``VmData`` counts
+# private-writable VMAs at full virtual size, which charges the COW mapping
+# the moment the handle exists (+1.0x); ``Private_Dirty`` charges the
+# probe's own just-written shard through the page cache (+2.0x). Linux
+# therefore samples ``RssAnon`` from /proc/self/status -- resident private
+# anonymous pages only, which tracks what the implementation allocates:
+# ~1.0x shard bytes for the streaming load and ~2.0x for a naive
+# whole-shard materialization.
 # ---------------------------------------------------------------------------
 
 _MEMORY_PROBE = r"""
@@ -629,22 +633,27 @@ MODE = __MODE__
 
 def _peak_private_bytes(process):
     # Private-memory metric for the peak sampler, platform-aware because
-    # psutil's USS is not. On Linux, USS sums every ``Private_*`` smaps
-    # line, including Private_Clean: the streaming loop faults in every page
-    # of the read-only ``safe_open`` mmap, so file-backed shard pages count
-    # toward USS there and it would grow by ~1.0x shard bytes on top of the
-    # destination tensors -- the gate would reject a correct streaming
-    # implementation. ``VmData`` from /proc/self/status counts private
-    # writable mappings only (torch's destination tensors here, the
-    # negative control's raw bytes plus its deserialized dict) and excludes
-    # read-only file-backed pages, so it is the private-memory proxy on
-    # Linux. Windows and macOS have no /proc; there USS itself excludes
-    # mapped-file pages, so it is used directly.
+    # no single portable metric isolates "what this process allocated".
+    #
+    # Linux: sample ``RssAnon`` from /proc/self/status -- resident private
+    # anonymous pages only. The alternatives all fail here: USS sums every
+    # ``Private_*`` smaps line, and the COW ``safe_open`` mapping's faulted
+    # pages are private-clean file pages (+1.0x shard for a correct
+    # streaming load); ``VmData`` counts private-*writable* VMAs at full
+    # virtual size, and safetensors 0.8 opens the shard MAP_PRIVATE read-
+    # write (+1.0x the moment the handle exists); ``Private_Dirty`` charges
+    # the probe's own just-written shard through the page cache (+2.0x).
+    # ``RssAnon`` tracks the destination tensors (~1.0x streaming) and the
+    # negative control's raw bytes + deserialized dict (~2.0x).
+    #
+    # Windows/macOS: no /proc, so use psutil USS, which excludes mapped-file
+    # pages there (safetensors hands out copy-on-write mappings, so a
+    # read-only load adds ~0 private bytes).
     try:
         with open("/proc/self/status", "rb") as handle:
             for line in handle:
-                if line.startswith(b"VmData:"):
-                    # The status file reports VmData in kB.
+                if line.startswith(b"RssAnon:"):
+                    # The status file reports RssAnon in kB.
                     return int(line.split()[1]) * 1024
     except OSError:
         pass
@@ -661,6 +670,12 @@ class Blob(nn.Module):
 
 
 torch.manual_seed(0)
+# The fixture is built OUTSIDE the measured window: `real` (1.0x shard) and
+# the serialized file exist before the sampler starts, so the peak the gate
+# sees is the materialization under test, not fixture setup or interpreter
+# startup. The naive-loader control runs the same window shape (baseline ->
+# measured load -> final sample) with a loader that deliberately duplicates
+# the shard, proving the budget discriminates on every platform.
 real = Blob().eval()
 save_file(
     {name: tensor.detach().contiguous().clone() for name, tensor in real.state_dict().items()},
@@ -672,13 +687,6 @@ gc.collect()
 
 process = psutil.Process()
 gc.collect()
-
-# Measuring the fixture, not just the load: building the shard (real model +
-# serialized file) inside this process leaves ~1.0x shard bytes resident, and
-# the interpreter's allocator startup is platform noise. Re-baseline after
-# the fixture exists so the peak sampler only sees the materialization under
-# test; the naive-loader control below proves the budget still rejects a
-# whole-shard duplication made during the measured window.
 baseline = _peak_private_bytes(process)
 peak = baseline
 stop = threading.Event()
@@ -773,12 +781,10 @@ def test_meta_materialization_peak_private_memory_below_shard_budget(
     assert bool(result["not_meta"]) is True
     assert storage <= shard_bytes
     assert storage > 32 * 1024 * 1024
-    # The materialization itself adds ~0.001x shard bytes (one blocked copy
-    # pass over the mmap). The budget also absorbs constructing the shard
-    # fixture inside the probe process (save_file's serialized bytes) and
-    # allocator/heap noise from interpreter startup, which is what a
-    # whole-shard materialization would inflate: the negative control below
-    # measures ~2.0x of exactly the same fixture under the same metric.
+    # The measured window is the materialization alone (fixture built before
+    # the sampler starts): destinations are ~1.0x shard bytes, so the budget
+    # bounds the pipeline's own allocations. A whole-shard duplication is
+    # what the negative control below rejects at ~2.0x under the same metric.
     assert growth < 1.25 * shard_bytes, (growth, shard_bytes)
 
 
