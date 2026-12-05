@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import operator
+from typing import Any
 
 import torch
 import torch.fx as fx
@@ -18,6 +19,22 @@ from markat.egraph.pass_runner import (
     run_egraph_simplification,
 )
 from markat.frontend.metadata import propagate_metadata
+
+
+@torch.fx.wrap
+def matmul(a: Any, b: Any) -> Any:
+    """Free helper kept as a ``call_function`` target by ``torch.fx.wrap``.
+
+    Its name deliberately collides with the registered ``matmul`` method: the
+    lift path must match call_function targets by identity, never by name.
+    """
+    return a @ b
+
+
+@torch.fx.wrap
+def view(x: Any, shape: Any) -> Any:
+    """Same as :func:`matmul`, colliding with the registered ``view`` method."""
+    return x.reshape(shape)
 
 
 class _AlgebraicOps(nn.Module):
@@ -84,6 +101,165 @@ def test_egraph_disabled_is_a_noop() -> None:
         )
         == []
     )
+
+
+class _MethodSpellings(nn.Module):
+    """One lifted island per registered ``call_method`` spelling under test."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.register_buffer("w1", torch.randn(8, 16))
+        self.register_buffer("w2", torch.randn(8, 16))
+        self.register_buffer("wb", torch.randn(2, 8, 16))
+
+    def forward(
+        self, x: torch.Tensor, x3: torch.Tensor
+    ) -> tuple[torch.Tensor, ...]:
+        # x.matmul/x.mm lift as "matmul" e-classes and merge into x @ (w1 + w2).
+        merged = x.matmul(self.w1) + x.mm(self.w2)
+        # x.bmm lifts as "matmul" too and must be re-emitted as torch.matmul.
+        batched = x3.bmm(self.wb)
+        # x.view lifts as "reshape" in both spellings; the chain collapses to x.
+        view_chain = x.view((2, 16)).view(4, 8)
+        # A non-collapsing view survives as a canonical torch.reshape node.
+        flattened = x3.view(4, 16)
+        return merged, batched, view_chain, flattened
+
+
+def test_method_spellings_lift_and_rewrite() -> None:
+    torch.manual_seed(94)
+    model = _MethodSpellings().eval()
+    x = torch.randn(4, 8)
+    x3 = torch.randn(2, 4, 8)
+    gm = fx.symbolic_trace(model)
+    with torch.no_grad():
+        ref = gm(x, x3)
+
+    events = run_egraph_simplification(
+        gm,
+        config=AlgebraicConfig(enabled=True),
+        hardware=HardwareProfile(),
+        example_inputs=(x, x3),
+    )
+    # The rewrite only happens because every method node was lifted.
+    assert isinstance(events, list) and events
+    method_targets = {"matmul", "mm", "bmm", "view"}
+    assert not any(
+        n.op == "call_method" and n.target in method_targets for n in gm.graph.nodes
+    )
+    # The lifted x.bmm came back in canonical torch.matmul call_function form...
+    canonical_mm = [
+        n for n in gm.graph.nodes if n.op == "call_function" and n.target is torch.matmul
+    ]
+    assert len(canonical_mm) == 1
+    # ...and the lifted x.view in canonical torch.reshape form.
+    canonical_reshape = [
+        n
+        for n in gm.graph.nodes
+        if n.op == "call_function" and n.target is torch.reshape
+    ]
+    assert len(canonical_reshape) == 1
+    # The merged x.matmul + x.mm pair resynthesized into one nn.Linear.
+    assert sum(1 for mod in gm.modules() if type(mod) is nn.Linear) == 1
+
+    with torch.no_grad():
+        out = gm(x, x3)
+    assert isinstance(out, tuple) and len(out) == len(ref)
+    for ref_t, out_t in zip(ref, out):
+        assert torch.allclose(ref_t, out_t, atol=1e-5)
+
+
+class _CollisionIsland(nn.Module):
+    """A liftable island that splices, next to name-colliding free functions."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.register_buffer("w1", torch.randn(8, 16))
+        self.register_buffer("w2", torch.randn(8, 16))
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        merged = x.matmul(self.w1) + x.mm(self.w2)
+        return merged, matmul(x, self.w1), view(x, (2, 16))
+
+
+def test_wrapped_free_function_collisions_stay_opaque() -> None:
+    torch.manual_seed(95)
+    model = _CollisionIsland().eval()
+    x = torch.randn(4, 8)
+    gm = fx.symbolic_trace(model)
+    with torch.no_grad():
+        ref = gm(x)
+
+    events = run_egraph_simplification(
+        gm,
+        config=AlgebraicConfig(enabled=True),
+        hardware=HardwareProfile(),
+        example_inputs=(x,),
+    )
+    # The island (x.matmul + x.mm) was lifted and rewritten...
+    assert isinstance(events, list) and events
+    assert not any(
+        n.op == "call_method" and n.target in ("matmul", "mm") for n in gm.graph.nodes
+    )
+    # ...while the fx-wrapped free functions stayed untouched call_function
+    # nodes bound to their original targets: the registry matches call_function
+    # targets by identity, so a colliding __name__ must never lift them.
+    function_targets = [n.target for n in gm.graph.nodes if n.op == "call_function"]
+    assert any(t is matmul for t in function_targets)
+    assert any(t is view for t in function_targets)
+
+    with torch.no_grad():
+        out = gm(x)
+    assert isinstance(out, tuple) and len(out) == len(ref)
+    for ref_t, out_t in zip(ref, out):
+        assert torch.allclose(ref_t, out_t, atol=1e-5)
+
+
+class _BoundaryOps(nn.Module):
+    """Registered method spellings that must stay opaque at the guard boundaries."""
+
+    def forward(
+        self, x: torch.Tensor, y: torch.Tensor, sq: torch.Tensor
+    ) -> tuple[torch.Tensor, ...]:
+        trigger = -(-x)  # lifts and splices, so opacity is tested under rewriting
+        dyn = y.view(y.size(0), -1)  # symbolic dim argument: not an int
+        tdim = sq.transpose(0, sq.size(0))  # symbolic dim argument: not an int
+        return trigger, dyn, tdim
+
+
+def test_boundary_method_calls_stay_opaque_under_splicing() -> None:
+    torch.manual_seed(96)
+    x = torch.randn(4, 8)
+    y = torch.randn(2, 16)
+    sq = torch.randn(1, 1)
+    gm = fx.symbolic_trace(_BoundaryOps())
+    with torch.no_grad():
+        ref = gm(x, y, sq)
+
+    events = run_egraph_simplification(
+        gm,
+        config=AlgebraicConfig(enabled=True),
+        hardware=HardwareProfile(),
+        example_inputs=(x, y, sq),
+    )
+    # double_neg rewrote the island, so the lift path definitely ran...
+    assert isinstance(events, list) and events
+    # ...yet the boundary calls stayed opaque in their original traced form.
+    boundary = [
+        n
+        for n in gm.graph.nodes
+        if n.op == "call_method" and n.target in ("view", "transpose")
+    ]
+    assert sorted((n.target, len(n.args)) for n in boundary) == [
+        ("transpose", 3),
+        ("view", 3),
+    ]
+
+    with torch.no_grad():
+        out = gm(x, y, sq)
+    assert isinstance(out, tuple) and len(out) == len(ref)
+    for ref_t, out_t in zip(ref, out):
+        assert torch.allclose(ref_t, out_t, atol=1e-5)
 
 
 def test_enode_cost_function_branches() -> None:

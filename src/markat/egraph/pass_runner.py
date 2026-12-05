@@ -12,7 +12,6 @@ from typing import Any
 import torch
 import torch.fx as fx
 import torch.nn as nn
-import torch.nn.functional as F
 
 from markat.config import AlgebraicConfig, HardwareProfile
 from markat.cost_model import RooflineCostModel, _dtype_bytes, _numel_from_shape, extract_node_shape_dtype
@@ -276,36 +275,41 @@ def run_egraph_simplification(
                     lifted_cid = mm_cid
 
         else:
-            t = node.target
-            tname = getattr(t, "__name__", str(t))
-            if t in (operator.add, torch.add) and len(node.args) == 2:
+            # Registry-driven dispatch: the lifting gate already resolved this
+            # target through ``lookup_op`` (identity-keyed for call_function
+            # targets, so fx-wrapped helpers whose name collides with a
+            # registered method, like a free ``matmul``, stay ``None`` here and
+            # opaque). Lowering keys on the canonical descriptor name; every
+            # arity and argument-type guard is kept from the pre-registry
+            # dispatch, so any non-matching call falls through to the opaque
+            # leaf fallback below.
+            descriptor = lookup_op(node)
+            op_name = descriptor.name if descriptor is not None else None
+            if op_name == "add" and len(node.args) == 2:
                 c0, c1 = _lift_arg(node.args[0]), _lift_arg(node.args[1])
                 if c0 is not None and c1 is not None:
                     lifted_cid = eg.add(ENode("add", (c0, c1)), ClassMeta(shape=shape, dtype=dtype, is_const=is_const))
-            elif t in (operator.sub, torch.sub) and len(node.args) == 2:
+            elif op_name == "sub" and len(node.args) == 2:
                 c0, c1 = _lift_arg(node.args[0]), _lift_arg(node.args[1])
                 if c0 is not None and c1 is not None:
                     lifted_cid = eg.add(ENode("sub", (c0, c1)), ClassMeta(shape=shape, dtype=dtype, is_const=is_const))
-            elif t in (operator.mul, torch.mul) and len(node.args) == 2:
+            elif op_name == "mul" and len(node.args) == 2:
                 c0, c1 = _lift_arg(node.args[0]), _lift_arg(node.args[1])
                 if c0 is not None and c1 is not None:
                     lifted_cid = eg.add(ENode("mul", (c0, c1)), ClassMeta(shape=shape, dtype=dtype, is_const=is_const))
-            elif t in (operator.truediv, torch.div) and len(node.args) == 2:
+            elif op_name == "div" and len(node.args) == 2:
                 c0, c1 = _lift_arg(node.args[0]), _lift_arg(node.args[1])
                 if c0 is not None and c1 is not None:
                     lifted_cid = eg.add(ENode("div", (c0, c1)), ClassMeta(shape=shape, dtype=dtype, is_const=is_const))
-            elif t in (operator.neg, torch.neg) and len(node.args) == 1:
+            elif op_name == "neg" and len(node.args) == 1:
                 c0 = _lift_arg(node.args[0])
                 if c0 is not None:
                     lifted_cid = eg.add(ENode("neg", (c0,)), ClassMeta(shape=shape, dtype=dtype, is_const=is_const))
-            elif (
-                t in (operator.matmul, torch.matmul, torch.mm, torch.bmm)
-                or tname in ("matmul", "mm", "bmm")
-            ) and len(node.args) == 2:
+            elif op_name in ("matmul", "mm", "bmm") and len(node.args) == 2:
                 c0, c1 = _lift_arg(node.args[0]), _lift_arg(node.args[1])
                 if c0 is not None and c1 is not None:
                     lifted_cid = eg.add(ENode("matmul", (c0, c1)), ClassMeta(shape=shape, dtype=dtype, is_const=is_const))
-            elif t is F.linear and len(node.args) in (2, 3):
+            elif op_name == "linear" and len(node.args) in (2, 3):
                 c_x = _lift_arg(node.args[0])
                 c_w = _lift_arg(node.args[1])
                 if c_x is not None and c_w is not None:
@@ -332,21 +336,21 @@ def run_egraph_simplification(
                             )
                     else:
                         lifted_cid = mm_cid
-            elif (t is torch.transpose or tname == "transpose") and len(node.args) == 3:
+            elif op_name == "transpose" and len(node.args) == 3:
                 c0 = _lift_arg(node.args[0])
                 if c0 is not None and isinstance(node.args[1], int) and isinstance(node.args[2], int):
                     lifted_cid = eg.add(
                         ENode("transpose", (c0,), (int(node.args[1]), int(node.args[2]))),
                         ClassMeta(shape=shape, dtype=dtype, is_const=is_const),
                     )
-            elif (t is torch.t or tname == "t") and len(node.args) == 1:
+            elif op_name == "t" and len(node.args) == 1:
                 c0 = _lift_arg(node.args[0])
                 if c0 is not None:
                     lifted_cid = eg.add(
                         ENode("transpose", (c0,), (0, 1)),
                         ClassMeta(shape=shape, dtype=dtype, is_const=is_const),
                     )
-            elif (t is torch.permute or tname == "permute") and len(node.args) >= 2:
+            elif op_name == "permute" and len(node.args) >= 2:
                 c0 = _lift_arg(node.args[0])
                 raw_dims = node.args[1] if isinstance(node.args[1], (tuple, list)) else node.args[1:]
                 if c0 is not None and all(isinstance(d, int) for d in raw_dims):
@@ -354,7 +358,7 @@ def run_egraph_simplification(
                         ENode("permute", (c0,), (tuple(int(d) for d in raw_dims),)),
                         ClassMeta(shape=shape, dtype=dtype, is_const=is_const),
                     )
-            elif (t is torch.reshape or tname in ("reshape", "view")) and len(node.args) >= 2:
+            elif op_name in ("reshape", "view") and len(node.args) >= 2:
                 c0 = _lift_arg(node.args[0])
                 raw_dims = node.args[1] if isinstance(node.args[1], (tuple, list)) else node.args[1:]
                 if c0 is not None and all(isinstance(d, int) for d in raw_dims):
@@ -362,7 +366,7 @@ def run_egraph_simplification(
                         ENode("reshape", (c0,), (tuple(int(d) for d in raw_dims),)),
                         ClassMeta(shape=shape, dtype=dtype, is_const=is_const),
                     )
-            elif tname == "contiguous" and len(node.args) == 1:
+            elif op_name == "contiguous" and len(node.args) == 1:
                 c0 = _lift_arg(node.args[0])
                 if c0 is not None:
                     lifted_cid = eg.add(
