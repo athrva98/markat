@@ -81,6 +81,7 @@ _STANDARD_ACCELERATOR_ONNX_OPS: frozenset[str] = frozenset(
         "QuantizeLinear",
         "DequantizeLinear",
         "Attention",
+        "If",
     }
 )
 
@@ -127,6 +128,9 @@ class TargetBackendProfile:
     allow_dynamic_quant: bool = True
     prefer_custom_sparse_plugin: bool = False
     enable_nvdla_stem_checks: bool = False
+    #: Expand bounded static ``scan`` regions instead of emitting ONNX ``Scan``.
+    #: Required by execution providers that forbid ``Loop``/``Scan``.
+    unroll_fixed_scan: bool = False
     opset_version: int = 19
     hardware: HardwareProfile = field(default_factory=HardwareProfile)
     allowed_schemes: list[QuantScheme] = field(
@@ -155,6 +159,7 @@ class TargetBackendProfile:
             allow_dynamic_quant=False,
             prefer_custom_sparse_plugin=True,
             enable_nvdla_stem_checks=enable_nvdla_stems,
+            unroll_fixed_scan=True,
             opset_version=19,
             hardware=HardwareProfile(
                 name="nvidia_orin_sm87",
@@ -180,6 +185,7 @@ class TargetBackendProfile:
             fmha_min_block_sparsity=0.65,
             allow_dynamic_quant=False,
             prefer_custom_sparse_plugin=True,
+            unroll_fixed_scan=True,
             opset_version=19,
             hardware=HardwareProfile(
                 name="nvidia_thor_sm100",
@@ -207,6 +213,7 @@ class TargetBackendProfile:
             # DynamicQuantizeLinear forces catastrophic CPU fallback on Hexagon HTP!
             allow_dynamic_quant=False,
             prefer_custom_sparse_plugin=False,
+            unroll_fixed_scan=True,
             opset_version=19,
             hardware=HardwareProfile(
                 name="qualcomm_htp",

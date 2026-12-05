@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import operator
 import warnings
 
+import pytest
 import torch
 import torch.fx as fx
 import torch.nn as nn
@@ -17,12 +19,24 @@ from markat.frontend.ingest import ingest_model
 from markat.frontend.metadata import propagate_region_metadata
 from markat.ir import canonicalize_graph
 from markat.ir.regions import (
+    _concrete_shape as _region_concrete_shape,
+    _dtype as _region_dtype,
+    _leaf_list,
+    _plan_scan_unroll,
     _region_kind,
     _resolve_subgraph,
     _walk_operands,
     describe_regions,
     discover_regions,
     transform_regions,
+    unroll_scan_regions,
+)
+from markat.passes.identities import (
+    _all_equal,
+    _arithmetic_kind,
+    _concrete_shape as _identity_concrete_shape,
+    _dtype as _identity_dtype,
+    eliminate_aten_scalar_identities,
 )
 from markat.simplifier import MarkatSimplifier
 
@@ -655,3 +669,645 @@ def test_transform_regions_noop_on_plain_graph_and_seen_guard() -> None:
 
     # A graph already present in the traversal set is not transformed again.
     assert transform_regions(plain, _must_not_run, _seen={id(plain)}) == []
+
+
+# ---------------------------------------------------------------------------
+# ATen scalar/tensor identity elimination
+# ---------------------------------------------------------------------------
+
+
+def _scalar_identity_gm(
+    target,
+    scalar,
+    *,
+    const_first: bool = False,
+    x_shape: tuple[object, ...] = (2, 3),
+    x_dtype: torch.dtype = torch.float32,
+    out_shape: tuple[object, ...] | None = None,
+    out_dtype: torch.dtype | None = None,
+    kwargs: dict[str, object] | None = None,
+):
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    x.meta["markat_shape"] = x_shape
+    x.meta["markat_dtype"] = x_dtype
+    args = (scalar, x) if const_first else (x, scalar)
+    node = graph.call_function(target, args, kwargs or {})
+    node.meta["markat_shape"] = x_shape if out_shape is None else out_shape
+    node.meta["markat_dtype"] = x_dtype if out_dtype is None else out_dtype
+    graph.output(node)
+    return fx.GraphModule(nn.Module(), graph)
+
+
+def _tensor_identity_gm(
+    target,
+    constant: object,
+    *,
+    const_first: bool = False,
+    x_shape: tuple[object, ...] = (2, 3),
+    x_dtype: torch.dtype = torch.float32,
+    out_shape: tuple[object, ...] | None = None,
+    out_dtype: torch.dtype | None = None,
+    const_attr: str = "c",
+):
+    root = nn.Module()
+    if isinstance(constant, torch.Tensor):
+        root.register_buffer(const_attr, constant)
+    else:
+        setattr(root, const_attr, constant)
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    x.meta["markat_shape"] = x_shape
+    x.meta["markat_dtype"] = x_dtype
+    c = graph.get_attr(const_attr)
+    args = (c, x) if const_first else (x, c)
+    node = graph.call_function(target, args)
+    node.meta["markat_shape"] = x_shape if out_shape is None else out_shape
+    node.meta["markat_dtype"] = x_dtype if out_dtype is None else out_dtype
+    graph.output(node)
+    return fx.GraphModule(root, graph)
+
+
+@pytest.mark.parametrize(
+    "target,scalar,const_first",
+    [
+        (torch.ops.aten.add.Tensor, 0, False),
+        (torch.ops.aten.add.Tensor, 0, True),
+        (torch.ops.aten.add.Scalar, 0, False),
+        (torch.ops.aten.sub.Tensor, 0, False),
+        (torch.ops.aten.sub.Scalar, 0, False),
+        (torch.ops.aten.mul.Tensor, 1, False),
+        (torch.ops.aten.mul.Tensor, 1, True),
+        (torch.ops.aten.mul.Scalar, 1, False),
+        (torch.ops.aten.div.Tensor, 1, False),
+        (torch.ops.aten.div.Scalar, 1, False),
+        (operator.add, 0, False),
+        (operator.sub, 0, False),
+        (operator.mul, 1, False),
+        (operator.truediv, 1, False),
+        (torch.add, 0, True),
+        (torch.sub, 0, False),
+        (torch.mul, 1, False),
+        (torch.div, 1, False),
+        (torch.true_divide, 1, False),
+    ],
+)
+def test_scalar_identity_targets_are_elided(target, scalar, const_first) -> None:
+    gm = _scalar_identity_gm(target, scalar, const_first=const_first)
+
+    events = eliminate_aten_scalar_identities(gm)
+
+    assert len(events) == 1
+    assert events[0].phase == "identity_folding"
+    assert events[0].rule_name in {"add_identity_elision", "sub_identity_elision", "mul_identity_elision", "div_identity_elision"}
+    assert all(node.target is not target for node in gm.graph.nodes)
+    # The identity fed the graph output and its surviving input is a
+    # placeholder, so an alias-breaking clone replaces it.
+    assert any(node.target is torch.clone for node in gm.graph.nodes)
+    gm.graph.lint()
+
+
+@pytest.mark.parametrize(
+    "gm",
+    [
+        _scalar_identity_gm(torch.ops.aten.add.Tensor, 1),
+        _scalar_identity_gm(torch.ops.aten.mul.Tensor, 2),
+        _scalar_identity_gm(torch.ops.aten.sub.Tensor, 0, const_first=True),
+        _scalar_identity_gm(torch.ops.aten.div.Tensor, 1, const_first=True),
+        _scalar_identity_gm(torch.ops.aten.add.Tensor, 0, kwargs={"alpha": 2}),
+        _scalar_identity_gm(torch.ops.aten.div.Tensor, 1, kwargs={"rounding_mode": "floor"}),
+        _scalar_identity_gm(torch.ops.aten.mul.Tensor, 1.0, x_dtype=torch.int64, out_dtype=torch.float32),
+        _scalar_identity_gm(torch.ops.aten.div.Tensor, 1, x_dtype=torch.int64, out_dtype=torch.float32),
+        _scalar_identity_gm(torch.ops.aten.div.Tensor, 1, x_dtype=None),
+        _scalar_identity_gm(torch.ops.aten.add.Tensor, True),
+        _scalar_identity_gm(torch.ops.aten.add.Tensor, 1 + 0j),
+    ],
+)
+def test_scalar_identity_non_identities_are_kept(gm) -> None:
+    before = tuple(gm.graph.nodes)
+
+    assert eliminate_aten_scalar_identities(gm) == []
+    assert tuple(gm.graph.nodes) == before
+
+
+def test_tensor_identity_elision_and_commutativity() -> None:
+    zero = torch.zeros(2, 3)
+    one = torch.ones(2, 3)
+    cases = [
+        (torch.ops.aten.add.Tensor, zero, False),
+        (torch.ops.aten.add.Tensor, zero, True),
+        (torch.ops.aten.sub.Tensor, zero, False),
+        (torch.ops.aten.mul.Tensor, one, False),
+        (torch.ops.aten.mul.Tensor, one, True),
+        (torch.ops.aten.div.Tensor, one, False),
+        (torch.add, zero, False),
+        (operator.mul, one, True),
+    ]
+    for target, constant, const_first in cases:
+        gm = _tensor_identity_gm(target, constant, const_first=const_first)
+        events = eliminate_aten_scalar_identities(gm)
+        assert len(events) == 1, (target, const_first)
+        assert "tensor operand" in events[0].description
+        gm.graph.lint()
+
+
+@pytest.mark.parametrize(
+    "gm",
+    [
+        # 0 - x and 1 / x are not identities.
+        _tensor_identity_gm(torch.ops.aten.sub.Tensor, torch.zeros(2, 3), const_first=True),
+        _tensor_identity_gm(torch.ops.aten.div.Tensor, torch.ones(2, 3), const_first=True),
+        # Broadcasting a ``(3, 4)`` constant against a ``(1, 4)`` input expands
+        # the output and cannot be replaced by the input.
+        _tensor_identity_gm(
+            torch.ops.aten.add.Tensor,
+            torch.zeros(3, 4),
+            x_shape=(1, 4),
+            out_shape=(3, 4),
+        ),
+        # A dtype-promoting constant is not an identity.
+        _tensor_identity_gm(
+            torch.ops.aten.add.Tensor,
+            torch.zeros(2, 3, dtype=torch.float64),
+            out_dtype=torch.float64,
+        ),
+        # A matching constant whose declared output dtype differs is refused.
+        _tensor_identity_gm(
+            torch.ops.aten.add.Tensor,
+            torch.zeros(2, 3),
+            out_dtype=torch.float64,
+        ),
+        # Integer true division is not an identity even with integer ones.
+        _tensor_identity_gm(
+            torch.ops.aten.div.Tensor,
+            torch.ones(2, 3, dtype=torch.int64),
+            x_dtype=torch.int64,
+            out_dtype=torch.int64,
+        ),
+        # All bits set but not zero.
+        _tensor_identity_gm(torch.ops.aten.add.Tensor, torch.ones(2, 3)),
+        # No output shape to compare.
+        _tensor_identity_gm(
+            torch.ops.aten.add.Tensor,
+            torch.zeros(2, 3),
+            out_shape=(),
+        ),
+        # A plain attribute is not a tensor constant.
+        _tensor_identity_gm(torch.ops.aten.add.Tensor, 3),
+    ],
+)
+def test_tensor_identity_non_identities_are_kept(gm) -> None:
+    before = tuple(gm.graph.nodes)
+
+    assert eliminate_aten_scalar_identities(gm) == []
+    assert tuple(gm.graph.nodes) == before
+
+
+def test_tensor_identity_requires_concrete_shapes_and_dtype() -> None:
+    symbolic = _tensor_identity_gm(
+        torch.ops.aten.add.Tensor,
+        torch.zeros(2, 3),
+        x_shape=(sympy.Symbol("s0", integer=True, positive=True), 3),
+        out_shape=(sympy.Symbol("s0", integer=True, positive=True), 3),
+    )
+    no_shape = _tensor_identity_gm(torch.ops.aten.add.Tensor, torch.zeros(2, 3))
+    for node in no_shape.graph.nodes:
+        if node.op == "placeholder":
+            node.meta.pop("markat_shape", None)
+    no_input_dtype = _tensor_identity_gm(torch.ops.aten.add.Tensor, torch.zeros(2, 3))
+    for node in no_input_dtype.graph.nodes:
+        if node.op == "placeholder":
+            node.meta.pop("markat_dtype", None)
+    empty = _tensor_identity_gm(
+        torch.ops.aten.add.Tensor,
+        torch.zeros(0),
+        x_shape=(0,),
+        out_shape=(0,),
+    )
+
+    for gm in (symbolic, no_shape, no_input_dtype, empty):
+        assert eliminate_aten_scalar_identities(gm) == []
+
+
+def test_identity_elimination_reports_plain_rewire_when_no_alias() -> None:
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    x.meta["markat_shape"] = (2, 3)
+    x.meta["markat_dtype"] = torch.float32
+    add = graph.call_function(torch.ops.aten.add.Tensor, (x, 0))
+    add.meta["markat_shape"] = (2, 3)
+    add.meta["markat_dtype"] = torch.float32
+    relu = graph.call_function(torch.relu, (add,))
+    graph.output(relu)
+    gm = fx.GraphModule(nn.Module(), graph)
+
+    events = eliminate_aten_scalar_identities(gm)
+
+    assert len(events) == 1
+    assert "uses rewired to x" in events[0].description
+    assert all(node.target is not torch.clone for node in gm.graph.nodes)
+    assert relu.args[0] is x
+
+
+def test_identity_helpers_defensive_paths() -> None:
+    class _RaisesOnCompare:
+        def numel(self) -> int:
+            return 1
+
+        def __eq__(self, other: object) -> bool:
+            raise RuntimeError("comparison failed")
+
+    assert _arithmetic_kind([]) is None
+    assert _identity_concrete_shape(3) is None
+    assert _identity_dtype(3) is None
+    assert _all_equal(_RaisesOnCompare(), 0) is False
+
+    graph = fx.Graph()
+    tensor_meta_only = graph.placeholder("tensor_meta_only")
+    tensor_meta_only.meta["tensor_meta"] = torch.zeros(2, dtype=torch.float64)
+    val_only = graph.placeholder("val_only")
+    val_only.meta["val"] = torch.zeros(3, dtype=torch.float16)
+    opaque_meta = graph.placeholder("opaque_meta")
+    opaque_meta.meta["tensor_meta"] = object()
+    opaque_meta.meta["val"] = torch.zeros(4)
+    graph.output(val_only)
+
+    assert _identity_concrete_shape(tensor_meta_only) == (2,)
+    assert _identity_dtype(tensor_meta_only) is torch.float64
+    assert _identity_concrete_shape(val_only) == (3,)
+    assert _identity_dtype(val_only) is torch.float16
+    assert _identity_concrete_shape(opaque_meta) == (4,)
+    assert _identity_dtype(opaque_meta) is torch.float32
+    assert _identity_concrete_shape(opaque_meta) is not None
+
+    missing = fx.Graph()
+    missing_node = missing.placeholder("x")
+    constant = missing.get_attr("c")
+    add = missing.call_function(torch.ops.aten.add.Tensor, (missing_node, constant))
+    missing.output(add)
+    missing_root = nn.Module()
+    missing_root.register_buffer("c", torch.zeros(2))
+    missing_gm = fx.GraphModule(missing_root, missing)
+    delattr(missing_gm, "c")
+    assert eliminate_aten_scalar_identities(missing_gm) == []
+
+
+class _CondScalarIdentity(nn.Module):
+    """``cond`` whose branches are exact scalar identities."""
+
+    def forward(self, pred: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+        return torch.cond(pred, lambda t: t + 0, lambda t: t * 1, (x,))
+
+
+def test_cond_scalar_identity_branches_removed_with_parity() -> None:
+    torch.manual_seed(11)
+    model = _CondScalarIdentity().eval()
+    x = torch.randn(3, 4)
+    pred = torch.tensor(True)
+    ep = torch.export.export(model, (pred, x), strict=False)
+
+    assert _DETACH_NAME not in _node_targets(ep.module().true_graph_0)
+    gm, report = _simplify_ep(ep, (pred, x))
+
+    identity_targets = {str(torch.ops.aten.add.Tensor), str(torch.ops.aten.mul.Tensor)}
+    for branch in (gm.true_graph_0, gm.false_graph_0):
+        compute = [
+            node
+            for node in branch.graph.nodes
+            if node.op not in ("placeholder", "output")
+        ]
+        assert all(str(node.target) not in identity_targets for node in compute)
+        assert len(compute) == 1
+
+    identity_events = [
+        event for event in _region_events(report, "cond")
+        if event.phase == "identity_folding"
+    ]
+    assert len(identity_events) == 2
+    assert {event.rule_name for event in identity_events} == {
+        "add_identity_elision",
+        "mul_identity_elision",
+    }
+
+    with torch.no_grad():
+        for value in (True, False):
+            expected = model(torch.tensor(value), x)
+            actual = gm(torch.tensor(value), x)
+            assert torch.allclose(expected, actual, atol=1e-5)
+
+
+class _CondScalarNonIdentity(nn.Module):
+    """``cond`` branches that are deliberately not identities."""
+
+    def forward(self, pred: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+        return torch.cond(pred, lambda t: t + 1, lambda t: t * 2, (x,))
+
+
+def test_cond_scalar_non_identity_branches_kept() -> None:
+    torch.manual_seed(12)
+    model = _CondScalarNonIdentity().eval()
+    x = torch.randn(3, 4)
+    pred = torch.tensor(True)
+    ep = torch.export.export(model, (pred, x), strict=False)
+
+    gm, report = _simplify_ep(ep, (pred, x))
+
+    assert any(
+        node.target is torch.ops.aten.add.Tensor for node in gm.true_graph_0.graph.nodes
+    )
+    assert any(
+        node.target is torch.ops.aten.mul.Tensor for node in gm.false_graph_0.graph.nodes
+    )
+    assert not any(
+        event.phase == "identity_folding" for event in _region_events(report, "cond")
+    )
+
+    with torch.no_grad():
+        for value in (True, False):
+            expected = model(torch.tensor(value), x)
+            actual = gm(torch.tensor(value), x)
+            assert torch.allclose(expected, actual, atol=1e-5)
+
+
+# ---------------------------------------------------------------------------
+# Bounded static scan unrolling
+# ---------------------------------------------------------------------------
+
+
+class _ScanCombine(nn.Module):
+    def forward(self, carry: torch.Tensor, x: torch.Tensor):
+        updated = carry + x
+        return updated, updated.clone()
+
+
+def _traced_combine(*, with_meta: bool = True) -> fx.GraphModule:
+    combine = fx.symbolic_trace(_ScanCombine())
+    if with_meta:
+        for node in combine.graph.nodes:
+            if node.op == "placeholder":
+                node.meta["markat_shape"] = (3,)
+                node.meta["markat_dtype"] = torch.float32
+        outputs = combine.graph.output_node().args[0]
+        for node in outputs:
+            node.meta["markat_shape"] = (3,)
+            node.meta["markat_dtype"] = torch.float32
+    return combine
+
+
+def _scan_gm(
+    *,
+    combine: fx.GraphModule | nn.Module | None = None,
+    xs_shape: tuple[object, ...] | None = (5, 3),
+    init_shape: tuple[object, ...] | None = (3,),
+    include_users: bool = True,
+    extra_user: bool = False,
+    dead_scan: bool = False,
+    additional: tuple[object, ...] = (),
+):
+    graph = fx.Graph()
+    init = graph.placeholder("init")
+    if init_shape is not None:
+        init.meta["markat_shape"] = init_shape
+        init.meta["markat_dtype"] = torch.float32
+    xs = graph.placeholder("xs")
+    if xs_shape is not None:
+        xs.meta["markat_shape"] = xs_shape
+        xs.meta["markat_dtype"] = torch.float32
+    combine_attr = graph.get_attr("combine")
+    scan_node = graph.call_function(
+        torch.ops.higher_order.scan,
+        (combine_attr, [init], [xs], additional),
+    )
+    outputs: list[fx.Node] = []
+    if include_users:
+        outputs = [
+            graph.call_function(operator.getitem, (scan_node, 0)),
+            graph.call_function(operator.getitem, (scan_node, 1)),
+        ]
+    if extra_user:
+        outputs.append(graph.call_function(torch.relu, (scan_node,)))
+    if dead_scan:
+        graph.output(init)
+    else:
+        graph.output(tuple(outputs) if outputs else scan_node)
+    root = nn.Module()
+    root.add_module("combine", _traced_combine() if combine is None else combine)
+    return fx.GraphModule(root, graph), scan_node
+
+
+def test_unroll_scan_regions_success_parity_and_idempotence() -> None:
+    gm, scan_node = _scan_gm()
+    assert _region_kind(scan_node) == "scan"
+
+    events = unroll_scan_regions(gm)
+
+    assert len(events) == 1
+    assert events[0].phase == "scan_unrolling"
+    assert events[0].rule_name == "fixed_trip_scan_unroll"
+    assert "5 step(s)" in events[0].description
+    assert all(str(node.target) != str(torch.ops.higher_order.scan) for node in gm.graph.nodes)
+    assert sum(node.target is torch.select for node in gm.graph.nodes) == 5
+    assert sum(node.target is torch.stack for node in gm.graph.nodes) == 1
+    gm.graph.lint()
+
+    torch.manual_seed(13)
+    xs = torch.randn(5, 3)
+    init = torch.zeros(3)
+    expected_carry = init
+    expected_outputs = []
+    for step in range(5):
+        expected_carry = expected_carry + xs[step]
+        expected_outputs.append(expected_carry.clone())
+    expected_stack = torch.stack(expected_outputs)
+
+    with torch.no_grad():
+        actual_carry, actual_stack = gm(init, xs)
+    assert torch.allclose(expected_carry, actual_carry, atol=1e-5)
+    assert torch.allclose(expected_stack, actual_stack, atol=1e-5)
+
+    # A second pass is a no-op.
+    assert unroll_scan_regions(gm) == []
+
+
+def test_unroll_scan_refuses_unknown_or_invalid_arguments() -> None:
+    # Wrong arity.
+    gm, scan_node = _scan_gm()
+    scan_node.args = scan_node.args[:3]
+    assert _plan_scan_unroll(gm, scan_node, 20) is None
+
+    # A reverse flag or an unknown keyword.
+    gm, scan_node = _scan_gm()
+    scan_node.kwargs = {"reverse": True}
+    assert _plan_scan_unroll(gm, scan_node, 20) is None
+    scan_node.kwargs = {"dim": 0}
+    assert _plan_scan_unroll(gm, scan_node, 20) is None
+    scan_node.kwargs = {"reverse": False}
+    assert _plan_scan_unroll(gm, scan_node, 20) is not None
+
+    # The combine operand is not a resolvable graph attribute.
+    gm, scan_node = _scan_gm()
+    scan_node.args = (3, *scan_node.args[1:])
+    assert _plan_scan_unroll(gm, scan_node, 20) is None
+
+    gm, scan_node = _scan_gm(combine=nn.Linear(3, 3))
+    assert _plan_scan_unroll(gm, scan_node, 20) is None
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        graph = fx.Graph()
+        init = graph.placeholder("init")
+        init.meta["markat_shape"] = (3,)
+        xs = graph.placeholder("xs")
+        xs.meta["markat_shape"] = (5, 3)
+        missing = graph.get_attr("missing")
+        scan_node = graph.call_function(
+            torch.ops.higher_order.scan, (missing, [init], [xs], ())
+        )
+        first = graph.call_function(operator.getitem, (scan_node, 0))
+        second = graph.call_function(operator.getitem, (scan_node, 1))
+        graph.output((first, second))
+        root = nn.Module()
+        root.missing = torch.zeros(1)
+        gm_missing = fx.GraphModule(root, graph)
+    delattr(gm_missing, "missing")
+    assert _plan_scan_unroll(gm_missing, scan_node, 20) is None
+
+
+def test_unroll_scan_refuses_bad_combine_signature() -> None:
+    # One placeholder and one output.
+    gm, scan_node = _scan_gm(combine=fx.symbolic_trace(nn.ReLU()))
+    assert _plan_scan_unroll(gm, scan_node, 20) is None
+
+    class _SingleOutput(nn.Module):
+        def forward(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            return a + b
+
+    # Two placeholders but a single output.
+    gm, scan_node = _scan_gm(combine=fx.symbolic_trace(_SingleOutput()))
+    assert _plan_scan_unroll(gm, scan_node, 20) is None
+
+    # Two outputs that are not FX nodes.
+    graph = fx.Graph()
+    arg0 = graph.placeholder("arg0")
+    arg1 = graph.placeholder("arg1")
+    graph.output(([arg0, arg1], 3))
+    gm, scan_node = _scan_gm(combine=fx.GraphModule(nn.Module(), graph))
+    assert _plan_scan_unroll(gm, scan_node, 20) is None
+
+
+def test_unroll_scan_refuses_leaf_and_shape_variants() -> None:
+    # init/xs must be leaf lists.
+    gm, scan_node = _scan_gm()
+    scan_node.args = (scan_node.args[0], scan_node.args[1][0], scan_node.args[2][0], scan_node.args[3])
+    assert _plan_scan_unroll(gm, scan_node, 20) is None
+
+    gm, scan_node = _scan_gm()
+    scan_node.args = (scan_node.args[0], [3], scan_node.args[2], scan_node.args[3])
+    assert _plan_scan_unroll(gm, scan_node, 20) is None
+
+    # Multiple init or xs leaves.
+    gm, scan_node = _scan_gm()
+    scan_node.args = (scan_node.args[0], [scan_node.args[1][0]] * 2, scan_node.args[2], ())
+    assert _plan_scan_unroll(gm, scan_node, 20) is None
+
+    gm, scan_node = _scan_gm()
+    scan_node.args = (scan_node.args[0], scan_node.args[1], [scan_node.args[2][0]] * 2, ())
+    assert _plan_scan_unroll(gm, scan_node, 20) is None
+
+    # Additional inputs are unsupported.
+    gm, scan_node = _scan_gm(additional=(torch.zeros(3),))
+    assert _plan_scan_unroll(gm, scan_node, 20) is None
+
+    # Missing, symbolic, too short, or too long xs shapes.
+    gm, scan_node = _scan_gm(xs_shape=None)
+    assert _plan_scan_unroll(gm, scan_node, 20) is None
+
+    gm, scan_node = _scan_gm(
+        xs_shape=(sympy.Symbol("s0", integer=True, positive=True), 3)
+    )
+    assert _plan_scan_unroll(gm, scan_node, 20) is None
+
+    gm, scan_node = _scan_gm(xs_shape=(0, 3))
+    assert _plan_scan_unroll(gm, scan_node, 20) is None
+
+    gm, scan_node = _scan_gm(xs_shape=(21, 3))
+    assert _plan_scan_unroll(gm, scan_node, 20) is None
+
+    # Missing combine output metadata.
+    gm, scan_node = _scan_gm(combine=_traced_combine(with_meta=False))
+    assert _plan_scan_unroll(gm, scan_node, 20) is None
+
+    # combine output shapes come from tensor_meta when markat_shape is absent.
+    combine = _traced_combine(with_meta=False)
+    outputs = combine.graph.output_node().args[0]
+    for node in outputs:
+        node.meta["tensor_meta"] = torch.zeros(3)
+    gm, scan_node = _scan_gm(combine=combine)
+    assert _plan_scan_unroll(gm, scan_node, 20) is not None
+
+
+def test_unroll_scan_refuses_unknown_user_patterns() -> None:
+    gm, _ = _scan_gm(extra_user=True)
+    assert unroll_scan_regions(gm) == []
+    assert any(
+        str(node.target) == str(torch.ops.higher_order.scan) for node in gm.graph.nodes
+    )
+
+    gm, _ = _scan_gm(include_users=False)
+    assert unroll_scan_regions(gm) == []
+    assert any(
+        str(node.target) == str(torch.ops.higher_order.scan) for node in gm.graph.nodes
+    )
+
+    gm, _ = _scan_gm(include_users=False, dead_scan=True)
+    assert unroll_scan_regions(gm) == []
+    assert any(
+        str(node.target) == str(torch.ops.higher_order.scan) for node in gm.graph.nodes
+    )
+
+
+def test_unroll_scan_allows_missing_dtype_metadata() -> None:
+    gm, _ = _scan_gm()
+    xs = next(node for node in gm.graph.nodes if node.op == "placeholder" and node.name == "xs")
+    xs.meta.pop("markat_dtype")
+    combine_outputs = gm.combine.graph.output_node().args[0]
+    for node in combine_outputs:
+        node.meta.pop("markat_dtype")
+
+    events = unroll_scan_regions(gm)
+
+    assert len(events) == 1
+    assert all(
+        "markat_dtype" not in node.meta
+        for node in gm.graph.nodes
+        if node.op == "call_function" and node.target is torch.select
+    )
+
+
+def test_scan_helper_defensive_paths() -> None:
+    assert _region_concrete_shape(3) is None
+    assert _region_dtype(3) is None
+    assert _leaf_list(3) is None
+    assert _leaf_list([3]) is None
+
+    graph = fx.Graph()
+    tensor_meta_only = graph.placeholder("tensor_meta_only")
+    tensor_meta_only.meta["tensor_meta"] = torch.zeros(2, dtype=torch.float64)
+    val_only = graph.placeholder("val_only")
+    val_only.meta["val"] = torch.zeros(3, dtype=torch.float16)
+    graph.output(val_only)
+
+    assert _region_concrete_shape(tensor_meta_only) == (2,)
+    assert _region_dtype(tensor_meta_only) is torch.float64
+    assert _region_concrete_shape(val_only) == (3,)
+    assert _region_dtype(val_only) is torch.float16
+
+    gm, scan_node = _scan_gm(additional=3)
+    assert _plan_scan_unroll(gm, scan_node, 20) is None
+
+
+def test_unroll_scan_skips_non_scan_graphs() -> None:
+    gm = fx.symbolic_trace(nn.Linear(3, 3).eval())
+    assert unroll_scan_regions(gm) == []
+    # ``export_onnx`` also accepts plain modules before tracing.
+    assert unroll_scan_regions(nn.Linear(3, 3).eval()) == []
