@@ -262,6 +262,46 @@ def test_boundary_method_calls_stay_opaque_under_splicing() -> None:
         assert torch.allclose(ref_t, out_t, atol=1e-5)
 
 
+class _CostOnlyIsland(nn.Module):
+    """Cost-only registered ops (clone/getitem) next to a liftable island."""
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        trigger = -(-x)  # lifts and splices, so opacity is tested under rewriting
+        cloned = x.clone()  # cost-only descriptor: must stay opaque
+        item = cloned[0]  # operator.getitem: cost-only descriptor
+        return trigger, cloned, item
+
+
+def test_cost_only_registered_ops_stay_opaque_under_splicing() -> None:
+    torch.manual_seed(97)
+    x = torch.randn(4, 8)
+    gm = fx.symbolic_trace(_CostOnlyIsland())
+    with torch.no_grad():
+        ref = gm(x)
+
+    events = run_egraph_simplification(
+        gm,
+        config=AlgebraicConfig(enabled=True),
+        hardware=HardwareProfile(),
+        example_inputs=(x,),
+    )
+    # The -(-x) island lifted and spliced, so the lift path definitely ran...
+    assert isinstance(events, list) and events
+    # ...yet the cost-only registered ops kept their original call forms:
+    # liftable=False descriptors must never enter the e-graph.
+    assert any(n.op == "call_method" and n.target == "clone" for n in gm.graph.nodes)
+    assert any(
+        n.op == "call_function" and n.target is operator.getitem
+        for n in gm.graph.nodes
+    )
+
+    with torch.no_grad():
+        out = gm(x)
+    assert isinstance(out, tuple) and len(out) == len(ref)
+    for ref_t, out_t in zip(ref, out):
+        assert torch.allclose(ref_t, out_t, atol=1e-5)
+
+
 def test_enode_cost_function_branches() -> None:
     cost_fn = _make_enode_cost_fn(RooflineCostModel())
     eg = EGraph()

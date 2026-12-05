@@ -26,8 +26,9 @@ def _is_algebraic_node(node: fx.Node, modules: dict[str, nn.Module]) -> bool:
     """Return True when `node` lifts into a canonical algebraic e-graph op.
 
     Function/method targets are resolved through the canonical operator
-    registry (``markat.ir.ops_registry``); keyword-bearing calls and non-
-    Linear modules stay opaque, exactly as before the registry existed.
+    registry (``markat.ir.ops_registry``); keyword-bearing calls, non-
+    Linear modules, and cost-only descriptors (``liftable=False``) stay
+    opaque, exactly as before the registry existed.
     """
     if node.op == "call_module":
         mod = modules.get(str(node.target))
@@ -37,7 +38,10 @@ def _is_algebraic_node(node: fx.Node, modules: dict[str, nn.Module]) -> bool:
     if node.kwargs:
         # Avoid lifting calls with exotic kwargs
         return False
-    return lookup_op(node) is not None
+    descriptor = lookup_op(node)
+    # Cost-only descriptors exist so the cost model can classify their
+    # targets; the gate keeps them opaque so its accepted set is unchanged.
+    return descriptor is not None and descriptor.liftable
 
 
 def _make_enode_cost_fn(cost_model: RooflineCostModel):
@@ -279,7 +283,9 @@ def run_egraph_simplification(
             # target through ``lookup_op`` (identity-keyed for call_function
             # targets, so fx-wrapped helpers whose name collides with a
             # registered method, like a free ``matmul``, stay ``None`` here and
-            # opaque). Lowering keys on the canonical descriptor name; every
+            # opaque) and confirmed it is ``liftable``; cost-only descriptors
+            # are rejected by the gate and never reach this dispatch. Lowering
+            # keys on the canonical descriptor name; every
             # arity and argument-type guard is kept from the pre-registry
             # dispatch, so any non-matching call falls through to the opaque
             # leaf fallback below.

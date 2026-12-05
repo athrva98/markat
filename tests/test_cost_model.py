@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import operator
 
 import torch
 import torch.fx as fx
@@ -205,6 +206,284 @@ def test_estimate_node_cost_for_functions() -> None:
     assert model.estimate_node_cost(by_target["reshape"], modules)[0] == 0.0
     assert model.estimate_node_cost(by_target["contiguous"], modules)[0] == 0.0
     assert model.estimate_node_cost(by_target["relu"], modules)[0] > 0
+
+
+def test_estimate_node_cost_for_cost_only_registered_ops() -> None:
+    """Registered cost-only ops keep their exact pre-registry formulas."""
+    model = RooflineCostModel()
+
+    class CostOnlyOps(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.register_buffer("w", torch.randn(8, 16))
+            self.register_buffer("b", torch.randn(16))
+
+        def forward(
+            self,
+            x: torch.Tensor,
+            q: torch.Tensor,
+            k: torch.Tensor,
+            v: torch.Tensor,
+        ) -> tuple[torch.Tensor | tuple[torch.Tensor, ...], ...]:
+            am = torch.addmm(self.b, x, self.w)  # (4, 16)
+            attn_causal = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+            attn_full = F.scaled_dot_product_attention(q, k, v)
+            item = am[0]  # (16,)
+            first, _ = torch.split(item, 8, dim=0)
+            chunks = item.chunk(2)
+            cloned = am.clone()
+            return am, attn_causal, attn_full, item, first, chunks, cloned
+
+    gm = fx.symbolic_trace(CostOnlyOps().eval())
+    from markat.frontend.metadata import propagate_metadata
+
+    propagate_metadata(
+        gm,
+        (
+            torch.randn(4, 8),
+            torch.randn(1, 2, 4, 8),
+            torch.randn(1, 2, 4, 8),
+            torch.randn(1, 2, 4, 8),
+        ),
+    )
+    modules = dict(gm.named_modules())
+
+    def _first(predicate):
+        return next(n for n in gm.graph.nodes if predicate(n))
+
+    addmm_node = _first(lambda n: n.op == "call_function" and n.target is torch.addmm)
+    sdpa_causal = _first(
+        lambda n: n.op == "call_function"
+        and n.target is F.scaled_dot_product_attention
+        and n.kwargs.get("is_causal", False)
+    )
+    sdpa_full = _first(
+        lambda n: n.op == "call_function"
+        and n.target is F.scaled_dot_product_attention
+        and not n.kwargs.get("is_causal", False)
+    )
+    getitem_node = _first(
+        lambda n: n.op == "call_function" and n.target is operator.getitem
+    )
+    split_node = _first(lambda n: n.op == "call_function" and n.target is torch.split)
+    chunk_node = _first(lambda n: n.op == "call_method" and n.target == "chunk")
+    clone_node = _first(lambda n: n.op == "call_method" and n.target == "clone")
+
+    # addmm: matmul FLOPs of the last two operands (bias first), and the
+    # default read-inputs + write-output memory.
+    flops, mem, _ = model.estimate_node_cost(addmm_node, modules)
+    assert flops == model.matmul_flops((4, 8), (8, 16)) == 2.0 * 4 * 16 * 8
+    assert mem == (16 + 32 + 128 + 64) * 4
+
+    # SDPA: dense attention, discounted by 0.5 only for causal q/k of equal
+    # length; memory stays the default read + write traffic.
+    assert model.estimate_node_cost(sdpa_causal, modules)[0] == 0.5 * 4.0 * 1 * 2 * 4 * 4 * 8
+    assert model.estimate_node_cost(sdpa_full, modules)[0] == 4.0 * 1 * 2 * 4 * 4 * 8
+    assert model.estimate_node_cost(sdpa_causal, modules)[1] == (3 * 64 + 64) * 4
+
+    # Metadata-only selection/view ops: zero FLOPs, 15% of the output bytes
+    # (split/chunk output = first chunk of the (16,) input).
+    for node, out_numel in ((getitem_node, 16), (split_node, 8), (chunk_node, 8)):
+        flops, mem, _ = model.estimate_node_cost(node, modules)
+        assert flops == 0.0
+        assert mem == out_numel * 4 * 0.15
+
+    # clone: full read + write copy, no arithmetic.
+    flops, mem, _ = model.estimate_node_cost(clone_node, modules)
+    assert flops == 0.0
+    assert mem == (4 * 16 + 4 * 16) * 4
+
+
+def test_estimate_node_cost_for_aten_sdpa_overload() -> None:
+    """``torch.ops.aten.scaled_dot_product_attention.default`` costs like F.sdpa.
+
+    ``torch.export`` graphs carry the ATen overload as the ``call_function``
+    target; the pre-registry cost model classified it through the substring
+    heuristic, so the registry must resolve it to the same cost-only
+    descriptor and keep the exact formula.
+    """
+    model = RooflineCostModel()
+    from markat.egraph.pass_runner import _is_algebraic_node
+    from markat.ir.ops_registry import lookup_op
+
+    packet = getattr(torch.ops.aten, "scaled_dot_product_attention", None)
+    aten_sdpa = getattr(packet, "default", None) if packet is not None else None
+    assert aten_sdpa is not None, (
+        "torch build lacks aten::scaled_dot_product_attention.default"
+    )
+
+    graph = fx.Graph()
+    q = graph.placeholder("q")
+    q.meta["markat_shape"] = (1, 2, 4, 8)
+    q.meta["markat_dtype"] = torch.float32
+    k = graph.placeholder("k")
+    k.meta["markat_shape"] = (1, 2, 4, 8)
+    k.meta["markat_dtype"] = torch.float32
+    v = graph.placeholder("v")
+    v.meta["markat_shape"] = (1, 2, 4, 8)
+    v.meta["markat_dtype"] = torch.float32
+    dense = graph.call_function(aten_sdpa, (q, k, v))
+    dense.meta["markat_shape"] = (1, 2, 4, 8)
+    dense.meta["markat_dtype"] = torch.float32
+    causal = graph.call_function(aten_sdpa, (q, k, v), {"is_causal": True})
+    causal.meta["markat_shape"] = (1, 2, 4, 8)
+    causal.meta["markat_dtype"] = torch.float32
+    # Rank guard: 3-D inputs model no FLOPs, same as the F.* spelling.
+    q3 = graph.placeholder("q3")
+    q3.meta["markat_shape"] = (2, 8, 16)
+    q3.meta["markat_dtype"] = torch.float32
+    k3 = graph.placeholder("k3")
+    k3.meta["markat_shape"] = (2, 8, 16)
+    k3.meta["markat_dtype"] = torch.float32
+    v3 = graph.placeholder("v3")
+    v3.meta["markat_shape"] = (2, 8, 16)
+    v3.meta["markat_dtype"] = torch.float32
+    ranked = graph.call_function(aten_sdpa, (q3, k3, v3))
+    ranked.meta["markat_shape"] = (2, 8, 16)
+    ranked.meta["markat_dtype"] = torch.float32
+    fn_dense = graph.call_function(F.scaled_dot_product_attention, (q, k, v))
+    fn_dense.meta["markat_shape"] = (1, 2, 4, 8)
+    fn_dense.meta["markat_dtype"] = torch.float32
+    fn_causal = graph.call_function(
+        F.scaled_dot_product_attention, (q, k, v), {"is_causal": True}
+    )
+    fn_causal.meta["markat_shape"] = (1, 2, 4, 8)
+    fn_causal.meta["markat_dtype"] = torch.float32
+    graph.output((dense, causal, ranked, fn_dense, fn_causal))
+    fx.GraphModule(nn.Module(), graph)
+
+    # Identical FLOPs formula to the F.* spelling, causal 0.5 included.
+    assert model.estimate_node_cost(dense, {}) == model.estimate_node_cost(fn_dense, {})
+    assert model.estimate_node_cost(causal, {}) == model.estimate_node_cost(fn_causal, {})
+    assert model.estimate_node_cost(dense, {})[0] == 4.0 * 1 * 2 * 4 * 4 * 8
+    assert model.estimate_node_cost(causal, {})[0] == 0.5 * 4.0 * 1 * 2 * 4 * 4 * 8
+    assert model.estimate_node_cost(ranked, {})[0] == 0.0
+    # Default read-inputs + write-output memory for the dense spelling.
+    assert model.estimate_node_cost(dense, {})[1] == (3 * 64 + 64) * 4
+
+    # The overload resolves to the same cost-only descriptor as the F.*
+    # spelling: classified by the cost model, opaque to the e-graph gate.
+    descriptor = lookup_op(dense)
+    assert descriptor is lookup_op(causal) is lookup_op(fn_dense)
+    assert descriptor is not None
+    assert descriptor.name == "scaled_dot_product_attention"
+    assert descriptor.liftable is False
+    assert _is_algebraic_node(dense, {}) is False
+    assert _is_algebraic_node(causal, {}) is False
+    assert _is_algebraic_node(ranked, {}) is False
+
+
+def test_estimate_node_cost_sdpa_guards() -> None:
+    """SDPA cost only applies to 4-D inputs; the causal factor needs seq_q == seq_k."""
+    model = RooflineCostModel()
+    from markat.frontend.metadata import propagate_metadata
+
+    # 3-D q/k/v: the 4-D formula does not apply and FLOPs stay zero.
+    class Ranks3(nn.Module):
+        def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+            return F.scaled_dot_product_attention(q, k, v)
+
+    gm = fx.symbolic_trace(Ranks3())
+    propagate_metadata(gm, (torch.randn(2, 8, 16), torch.randn(2, 8, 16), torch.randn(2, 8, 16)))
+    node = next(
+        n
+        for n in gm.graph.nodes
+        if n.op == "call_function" and n.target is F.scaled_dot_product_attention
+    )
+    assert model.estimate_node_cost(node, dict(gm.named_modules()))[0] == 0.0
+
+    # Boundary: is_causal with seq_q != seq_k keeps the factor at 1.0. Built
+    # by hand because causal cross-attention is not executed here.
+    graph = fx.Graph()
+    q = graph.placeholder("q")
+    q.meta["markat_shape"] = (1, 2, 4, 8)
+    q.meta["markat_dtype"] = torch.float32
+    k = graph.placeholder("k")
+    k.meta["markat_shape"] = (1, 2, 6, 8)
+    k.meta["markat_dtype"] = torch.float32
+    v = graph.placeholder("v")
+    v.meta["markat_shape"] = (1, 2, 6, 8)
+    v.meta["markat_dtype"] = torch.float32
+    sdpa = graph.call_function(
+        F.scaled_dot_product_attention, (q, k, v), {"is_causal": True}
+    )
+    sdpa.meta["markat_shape"] = (1, 2, 4, 8)
+    sdpa.meta["markat_dtype"] = torch.float32
+    graph.output(sdpa)
+    fx.GraphModule(nn.Module(), graph)
+    assert model.estimate_node_cost(sdpa, {})[0] == 4.0 * 1 * 2 * 4 * 6 * 8
+
+
+def test_estimate_node_cost_registry_fallbacks_and_degenerate_calls() -> None:
+    """Unregistered targets and degenerate registered calls behave as before."""
+    model = RooflineCostModel()
+    from markat.frontend.metadata import propagate_metadata
+
+    # Negative path: unregistered function and method targets take the
+    # generic fallback (one flop per output element, in + out memory).
+    class Unknown(nn.Module):
+        def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            return torch.relu(x), x.sigmoid()
+
+    gm = fx.symbolic_trace(Unknown())
+    propagate_metadata(gm, (torch.randn(4, 16),))
+    by_name: dict[str, fx.Node] = {}
+    for node in gm.graph.nodes:
+        if node.op in ("call_function", "call_method"):
+            by_name.setdefault(getattr(node.target, "__name__", node.target), node)
+    for name in ("relu", "sigmoid"):
+        flops, mem, _ = model.estimate_node_cost(by_name[name], {})
+        assert flops == 64.0
+        assert mem == (64 + 64) * 4
+
+    # Invalid/boundary: registered contractions with missing inputs model
+    # no FLOPs but keep the default memory traffic.
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    x.meta["markat_shape"] = (4, 8)
+    x.meta["markat_dtype"] = torch.float32
+    mm = graph.call_function(torch.mm, (x,))
+    mm.meta["markat_shape"] = (4, 16)
+    mm.meta["markat_dtype"] = torch.float32
+    lin = graph.call_function(F.linear, (mm,))
+    lin.meta["markat_shape"] = (4, 16)
+    lin.meta["markat_dtype"] = torch.float32
+    addmm = graph.call_function(torch.addmm, (lin,))
+    addmm.meta["markat_shape"] = (4, 16)
+    addmm.meta["markat_dtype"] = torch.float32
+    graph.output((mm, lin, addmm))
+    fx.GraphModule(nn.Module(), graph)
+    for node in (mm, lin, addmm):
+        flops, mem, _ = model.estimate_node_cost(node, {})
+        assert flops == 0.0
+        assert mem > 0.0
+
+    # Boundary: addmm with only two tensor inputs charges the matmul of the
+    # first two, exactly as the pre-registry classification did.
+    graph2 = fx.Graph()
+    a = graph2.placeholder("a")
+    a.meta["markat_shape"] = (4, 8)
+    a.meta["markat_dtype"] = torch.float32
+    b = graph2.placeholder("b")
+    b.meta["markat_shape"] = (8, 16)
+    b.meta["markat_dtype"] = torch.float32
+    am2 = graph2.call_function(torch.addmm, (a, b))
+    am2.meta["markat_shape"] = (4, 16)
+    am2.meta["markat_dtype"] = torch.float32
+    graph2.output(am2)
+    fx.GraphModule(nn.Module(), graph2)
+    flops, _, _ = model.estimate_node_cost(am2, {})
+    assert flops == 2.0 * 4 * 16 * 8
+
+    # Boundary: a node with no metadata at all estimates zero bytes.
+    graph3 = fx.Graph()
+    bare_in = graph3.placeholder("bare")
+    bare = graph3.call_function(operator.getitem, (bare_in, 0))
+    graph3.output(bare)
+    fx.GraphModule(nn.Module(), graph3)
+    flops, mem, _ = model.estimate_node_cost(bare, {})
+    assert flops == 0.0
+    assert mem == 0.0
 
 
 def test_evaluate_graph_aggregates() -> None:
