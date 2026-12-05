@@ -669,6 +669,15 @@ def _run_memory_probe(mode: str) -> dict[str, int | bool]:
     src = str(_REPO_ROOT / "src")
     env["PYTHONPATH"] = src + os.pathsep + env.get("PYTHONPATH", "")
     env["PYTHONHASHSEED"] = "0"
+    # Measurement control, not a gate change: glibc dynamically RAISES its
+    # mmap threshold after freeing a large block, so later large allocations
+    # come from the sbrk heap and RSS stays at the fragmented high-water mark
+    # even after every candidate tensor is freed. Pinning the threshold makes
+    # every allocation >= 1 MiB mmap-backed, so freed memory returns to the OS
+    # and RSS tracks live bytes. Real duplication (e.g. a deepcopy of every
+    # candidate) still fails the gate by a wide margin. Ignored on Windows/macOS.
+    env["MALLOC_MMAP_THRESHOLD_"] = "1048576"
+    env["MALLOC_ARENA_MAX"] = "2"
     script = _MEMORY_PROBE.replace("__MODE__", repr(mode))
     completed = subprocess.run(
         [sys.executable, "-c", script],
