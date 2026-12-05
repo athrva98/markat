@@ -5,9 +5,11 @@ from __future__ import annotations
 import pytest
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from markat.calibration.profiler import LayerActivationStats
 from markat.config import QuantScheme
+from markat.quantization import ops as quant_ops
 from markat.quantization.ops import (
     FP8E4M3QDQLinear,
     HalfPrecisionConv2d,
@@ -232,3 +234,106 @@ def test_build_quantized_module_dispatch() -> None:
     assert build_quantized_module(conv, QuantScheme.FP8_E4M3_QDQ) is None
     assert build_quantized_module(nn.Conv1d(4, 4, 1), QuantScheme.INT8_STATIC_QDQ) is None
     assert build_quantized_module(nn.ReLU(), QuantScheme.BF16) is None
+
+
+def test_chunked_linear_forward_matches_forward(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A tiny budget forces one-row dequantization chunks.
+    monkeypatch.setattr(quant_ops, "_DEQUANT_CHUNK_BYTES", 32)
+    torch.manual_seed(77)
+    lin = nn.Linear(16, 12)
+    x = torch.randn(5, 16)
+    stats = _stats(x, 3.0)
+
+    for scheme in (
+        QuantScheme.INT8_STATIC_QDQ,
+        QuantScheme.FP8_E4M3_QDQ,
+        QuantScheme.INT8_WEIGHT_ONLY,
+        QuantScheme.INT8_DYNAMIC,
+        QuantScheme.INT4_GROUPWISE,
+    ):
+        module = build_quantized_module(lin, scheme, int4_group_size=8, stats=stats)
+        assert module is not None
+        reference = module(x)
+        chunked = module.forward_chunked(x)  # type: ignore[attr-defined]
+        assert chunked.dtype == reference.dtype
+        assert chunked.shape == reference.shape
+        assert torch.allclose(reference, chunked, atol=1e-6, rtol=1e-5), scheme
+
+
+def test_chunked_conv2d_forward_matches_forward(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(quant_ops, "_DEQUANT_CHUNK_BYTES", 32)
+    torch.manual_seed(78)
+    x = torch.randn(2, 8, 8, 8)
+    stats = _stats(x, 3.0)
+
+    for conv in (
+        nn.Conv2d(8, 12, 3, padding=1),
+        nn.Conv2d(8, 12, 3, padding=1, groups=4),
+    ):
+        module = build_quantized_module(conv, QuantScheme.INT8_STATIC_QDQ, stats=stats)
+        assert isinstance(module, StaticINT8QDQConv2d)
+        reference = module(x)
+        chunked = module.forward_chunked(x)
+        assert chunked.dtype == reference.dtype
+        assert chunked.shape == reference.shape
+        assert torch.allclose(reference, chunked, atol=1e-6, rtol=1e-5)
+
+
+def test_chunked_int8_construction_matches_full_quantization(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(quant_ops, "_DEQUANT_CHUNK_BYTES", 32)
+    torch.manual_seed(79)
+    lin = nn.Linear(16, 12)
+    weight = lin.weight.detach().float()
+
+    scales = (weight.abs().amax(dim=1, keepdim=True).clamp(min=1e-8) / 127.0).squeeze(1)
+    signed = torch.clamp(torch.round(weight / scales.unsqueeze(1)), -127, 127).to(torch.int8)
+    asymmetric = torch.clamp(torch.round(weight / scales.unsqueeze(1)), -128, 127).to(torch.int8)
+
+    dynamic = INT8DynamicLinear(lin)
+    assert torch.equal(dynamic.qweight, signed)
+    assert torch.equal(dynamic.scales, scales)
+
+    weight_only = INT8WeightOnlyLinear(lin)
+    assert torch.equal(weight_only.qweight, signed)
+    assert torch.equal(weight_only.scales, scales.unsqueeze(1))
+
+    static = StaticINT8QDQLinear(lin, stats=_stats(torch.randn(4, 16), 3.0))
+    assert torch.equal(static.qweight, asymmetric)
+    assert torch.equal(static.w_scales, scales)
+
+    conv = nn.Conv2d(4, 8, 2, bias=False)
+    conv_weight = conv.weight.detach().float()
+    conv_scales = (conv_weight.reshape(8, -1).abs().amax(dim=1).clamp(min=1e-8) / 127).contiguous()
+    conv_qw = (
+        torch.clamp(torch.round(conv_weight / conv_scales.view(-1, 1, 1, 1)), -128, 127)
+        .to(torch.int8)
+        .contiguous()
+    )
+    conv_static = StaticINT8QDQConv2d(conv, stats=_stats(torch.randn(2, 4, 8, 8), 3.0))
+    assert torch.equal(conv_static.qweight, conv_qw)
+    assert torch.equal(conv_static.w_scales, conv_scales)
+
+    int4_lin = nn.Linear(7, 4, bias=False)
+    int4 = INT4GroupwiseLinear(int4_lin, group_size=3)
+    int4_weight = F.pad(int4_lin.weight.detach().float(), (0, int4.padded_in - 7))
+    int4_groups = int4_weight[:, : int4.num_groups * int4.group_size].view(
+        4, int4.num_groups, int4.group_size
+    )
+    int4_scales = int4_groups.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8) / 7.0
+    int4_q = torch.clamp(torch.round(int4_groups / int4_scales), -8, 7).to(torch.int8)
+    int4_flat = F.pad(
+        int4_q.reshape(4, -1), (0, int4.padded_in - int4.num_groups * int4.group_size)
+    )
+    int4_u8 = (int4_flat + 8).to(torch.uint8)
+    int4_packed = ((int4_u8[:, 0::2] & 0x0F) | ((int4_u8[:, 1::2] & 0x0F) << 4)).contiguous()
+    assert torch.equal(int4.packed_weight, int4_packed)
+    assert torch.equal(int4.scales, int4_scales.squeeze(-1).to(torch.float16))
+
+
+def test_chunk_helpers_handle_zero_output_channels() -> None:
+    empty = torch.empty(0, 4)
+    assert quant_ops._chunk_rows(0, 4) == 1
+    assert quant_ops._per_out_channel_absmax(empty).numel() == 0
+    assert quant_ops._quantize_per_out_channel(empty, torch.empty(0), -127, 127).shape == (0, 4)
+    assert quant_ops._global_absmax(empty) == 0.0
+    assert quant_ops._quantize_to_fp8(empty, 1.0).shape == (0, 4)

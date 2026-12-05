@@ -239,7 +239,7 @@ The demos build representative Transformer and four-camera DiT policies, run the
 python -m pytest -q --cov=markat --cov-branch --cov-report=term-missing
 ```
 
-The suite contains **508 tests** and reports **97.2% branch coverage** locally. CI runs it on Linux with Python 3.10 and 3.12 and on Windows with Python 3.12, publishes the per-module table to the job summary, and uploads `coverage.xml`. `[tool.coverage.report] fail_under` is the ratchet floor; raise it as the suite grows. A `policy` job enforces the floor, rejects new skip/xfail markers and workflow bypasses, and requires tests for executable source changes; the Linux Python 3.12 job enforces 95% patch coverage with `diff-cover`.
+The suite contains **514 tests** and reports **97.3% branch coverage** locally. CI runs it on Linux with Python 3.10 and 3.12 and on Windows with Python 3.12, publishes the per-module table to the job summary, and uploads `coverage.xml`. `[tool.coverage.report] fail_under` is the ratchet floor; raise it as the suite grows. A `policy` job enforces the floor, rejects new skip/xfail markers and workflow bypasses, and requires tests for executable source changes; the Linux Python 3.12 job enforces 95% patch coverage with `diff-cover`.
 
 What the tests cover:
 
@@ -261,6 +261,7 @@ What the tests cover:
 ## Limitations
 
 - The test suite uses synthetic modules that reproduce the relevant graph patterns, plus real torchvision architectures (ResNet-18, ConvNeXt-Tiny, ViT-B/32) with random initialization; it does not run pretrained checkpoints, including pretrained VLA, DiT, or BEV models.
+- Ingestion, export, and quantization planning share registered parameter/buffer storage copy-on-write rather than cloning weights. Treat a model as read-only while its compiled graph is alive; mutating the caller's weights after ingestion is visible through the graph. Passes that rewrite a weight materialize a private copy first.
 - CI is CPU-only. TensorRT, QNN, and OpenVINO support is validated by operator audits and ONNX structure, not by executing on those devices.
 - Equivalence is checked by SQNR and relative L2 on sampled inputs, not by formal verification.
 - The e-graph is local to each algebraic island; it is not a whole-program superoptimizer.

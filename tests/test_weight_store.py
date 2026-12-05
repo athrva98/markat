@@ -341,6 +341,27 @@ def test_ingest_shares_storage_for_graphmodule_input() -> None:
         assert tensor.data_ptr() == pointers[name], name
 
 
+def test_ingest_exported_program_aliases_caller_storage() -> None:
+    torch.manual_seed(31)
+
+    class EpNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fc = nn.Linear(6, 4)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.fc(x)
+
+    model = EpNet().eval()
+    exported = torch.export.export(model, (torch.randn(2, 6),))
+    graph = ingest_model(exported)
+    assert share_storage(graph.fc.weight, model.fc.weight)
+    with torch.no_grad():
+        model.fc.weight.add_(3.0)
+    # Zero-copy contract: caller mutations after ingestion are visible.
+    assert torch.equal(graph.fc.weight, model.fc.weight)
+
+
 def test_export_onnx_keeps_caller_weights_bit_identical() -> None:
     torch.manual_seed(4)
 
@@ -432,21 +453,21 @@ def test_hadamard_materializes_ownership_for_submodule_on_cow_clone() -> None:
         assert torch.allclose(reference, clone.block(x), atol=1e-5)
 
 
-def test_planner_clones_eligible_modules_without_duplicating_storage(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_planner_reuses_graph_modules_without_duplicating_storage(monkeypatch: pytest.MonkeyPatch) -> None:
     torch.manual_seed(7)
     model = nn.Sequential(nn.Linear(16, 16), nn.ReLU(), nn.Linear(16, 8)).eval()
     graph = ingest_model(model)
     graph.recompile()
-    original_bytes = {
-        name: parameter_storage_bytes(module)
+    graph_modules = {
+        name: module
         for name, module in graph.named_modules()
         if isinstance(module, nn.Linear)
     }
-    observed: dict[str, int] = {}
+    observed: dict[str, nn.Module] = {}
     real_evaluate = planner._evaluate_layer_candidates
 
     def _spy(name: str, module: nn.Module, *args, **kwargs):
-        observed[name] = parameter_storage_bytes(module)
+        observed[name] = module
         return real_evaluate(name, module, *args, **kwargs)
 
     monkeypatch.setattr(planner, "_evaluate_layer_candidates", _spy)
@@ -458,9 +479,14 @@ def test_planner_clones_eligible_modules_without_duplicating_storage(monkeypatch
     )
     run_mixed_precision_quantization(graph, config)
 
-    assert observed == original_bytes
-    assert observed  # at least one eligible Linear was evaluated
-    assert all(value > 0 for value in observed.values())
+    assert observed
+    for name, evaluated in observed.items():
+        graph_module = graph_modules[name]
+        # The planner must evaluate the graph's module, not a deep copy. Identity
+        # is the strongest assertion; storage sharing covers a future CoW clone.
+        assert evaluated is graph_module or share_storage(
+            evaluated.weight, graph_module.weight  # type: ignore[attr-defined]
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -563,6 +589,17 @@ if MODE == "smoothquant":
         ),
     )
     calibration_data = [(calibration,)]
+elif MODE == "quantization":
+    # Exercise the planner and the dequantizing candidate forwards with the
+    # default scheme set. Algebraic/structural weight rewrites are disabled so
+    # the probe isolates ingestion + planning storage.
+    calibration = torch.randn(8, 64)
+    config = SimplificationConfig(
+        algebraic=AlgebraicConfig(enabled=False),
+        structural=StructuralConfig(enabled=False),
+        quantization=QuantizationConfig(min_weight_elements=0),
+    )
+    calibration_data = [(calibration,)]
 else:
     # Algebraic/structural passes that deliberately rewrite weights (affine
     # absorption, e-graph resynthesis) allocate their own copies by design and
@@ -611,6 +648,7 @@ unchanged = all(
 smoothed = any(
     event.rule_name == "smoothquant_channel_migration" for event in report.rewrites
 )
+quantized = bool(report.quantization_map)
 print(
     json.dumps(
         {
@@ -619,6 +657,7 @@ print(
             "parameters": parameters,
             "unchanged": unchanged,
             "smoothed": smoothed,
+            "quantized": quantized,
         }
     )
 )
@@ -642,16 +681,18 @@ def _run_memory_probe(mode: str) -> dict[str, int | bool]:
     return json.loads(completed.stdout.strip().splitlines()[-1])
 
 
-@pytest.mark.parametrize("mode", ["no_quant", "smoothquant"])
+@pytest.mark.parametrize("mode", ["no_quant", "smoothquant", "quantization"])
 def test_simplify_peak_rss_stays_below_parameter_budget(mode: str) -> None:
     result = _run_memory_probe(mode)
     parameters = int(result["parameters"])
     baseline = int(result["baseline"])
     peak = int(result["peak"])
-    # ~67 MB of fp32 weights: two 2048x4096 Linears plus biases and LayerNorm.
+    # ~67 MB of fp32 weights: one 4096x4096 Linear, a small head, and LayerNorm.
     assert parameters > 60_000_000
     assert bool(result["unchanged"]) is True
     if mode == "smoothquant":
         assert bool(result["smoothed"]) is True
+    if mode == "quantization":
+        assert bool(result["quantized"]) is True
     growth = max(peak - baseline, 0)
     assert growth < 1.25 * parameters, (mode, growth, parameters)

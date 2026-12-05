@@ -203,9 +203,9 @@ def _unwrap_exported_program(ep: torch.export.ExportedProgram) -> fx.GraphModule
             if not hasattr(curr, p):
                 setattr(curr, p, nn.Module())
             curr = getattr(curr, p)
-        # Share the exported program's storage instead of duplicating state; the
-        # exported program is a temporary built inside this function, so the
-        # returned graph is the only owner of the cloned module tree.
+        # Share the exported program's storage instead of duplicating state.
+        # The caller still owns that storage; the returned graph is a module-tree
+        # clone, not a storage clone, and must treat it as read-only.
         curr.register_buffer(parts[-1], buf.detach())
 
     for name, submod in ep_gm.named_modules():
@@ -255,7 +255,13 @@ def ingest_model(
     frontend: str = "auto",
     dynamic_shapes: Any | None = None,
 ) -> fx.GraphModule:
-    """Ingest a PyTorch model or exported program into an isolated eval-mode FX GraphModule.
+    """Ingest a PyTorch model or exported program into an eval-mode FX GraphModule.
+
+    The module tree is cloned (the caller's modules are not modified), but
+    registered parameter and buffer storage is shared copy-on-write: the returned
+    graph aliases the caller's tensors until a pass materializes a replacement.
+    Treat the caller model as read-only for the lifetime of the returned graph;
+    mutating its weights after ingestion is visible through the graph.
 
     `dynamic_shapes` (a `torch.export.Dim` specification) is forwarded to
     `torch.export.export` on the export and trace-fallback paths. The other

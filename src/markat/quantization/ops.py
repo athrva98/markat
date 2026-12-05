@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import math
 
 import torch
@@ -13,6 +14,187 @@ import torch.nn.functional as F
 
 from markat.calibration.profiler import LayerActivationStats
 from markat.config import QuantScheme
+
+
+# Internal dequantization/quantization block size. Chunked paths keep at most a
+# few of these alive at once so evaluating a multi-gigabyte weight does not
+# materialize two full float copies.
+_DEQUANT_CHUNK_BYTES = 8 * 1024 * 1024
+
+
+def _quant_budget() -> int:
+    """Construction blocks are smaller because quantization keeps several temporaries alive."""
+    return max(_DEQUANT_CHUNK_BYTES // 4, 1)
+
+
+def _chunk_rows(
+    out_features: int, row_elems: int, element_size: int = 4, budget: int | None = None
+) -> int:
+    """Number of output rows whose dequantized block stays within the budget."""
+    if out_features <= 0:
+        return 1
+    limit = _DEQUANT_CHUNK_BYTES if budget is None else budget
+    row_bytes = max(int(row_elems) * int(element_size), 1)
+    return max(1, min(int(out_features), int(limit) // row_bytes))
+
+
+def _per_out_channel_absmax(weight: torch.Tensor) -> torch.Tensor:
+    """Per-output-channel ``max |w|`` computed one row block at a time."""
+    out_features = weight.shape[0]
+    row_elems = weight.numel() // out_features if out_features else 0
+    rows = _chunk_rows(out_features, row_elems, budget=_quant_budget())
+    maxima: list[torch.Tensor] = []
+    for start in range(0, out_features, rows):
+        end = min(start + rows, out_features)
+        block = weight[start:end].detach().float()
+        maxima.append(block.abs().amax(dim=tuple(range(1, block.dim()))))
+    if not maxima:
+        return torch.empty(0, device=weight.device, dtype=torch.float32)
+    return torch.cat(maxima)
+
+
+def _quantize_per_out_channel(
+    weight: torch.Tensor, scales: torch.Tensor, qmin: int, qmax: int
+) -> torch.Tensor:
+    """Quantize ``weight`` per output channel, one row block at a time, into int8."""
+    out_features = weight.shape[0]
+    row_elems = weight.numel() // out_features if out_features else 0
+    rows = _chunk_rows(out_features, row_elems, budget=_quant_budget())
+    quantized = torch.empty(weight.shape, dtype=torch.int8, device=weight.device)
+    for start in range(0, out_features, rows):
+        end = min(start + rows, out_features)
+        block = weight[start:end].detach().float()
+        scale = scales[start:end].reshape((-1,) + (1,) * (block.dim() - 1))
+        quantized[start:end] = torch.clamp(torch.round(block / scale), qmin, qmax).to(torch.int8)
+    return quantized
+
+
+def _global_absmax(weight: torch.Tensor) -> float:
+    """Scalar ``max |w|`` computed one row block at a time."""
+    out_features = weight.shape[0]
+    row_elems = weight.numel() // out_features if out_features else 0
+    rows = _chunk_rows(out_features, row_elems, budget=_quant_budget())
+    peak = 0.0
+    for start in range(0, out_features, rows):
+        end = min(start + rows, out_features)
+        block = weight[start:end].detach().float()
+        peak = max(peak, float(block.abs().max().item()))
+    return peak
+
+
+def _quantize_to_fp8(weight: torch.Tensor, scale: float) -> torch.Tensor:
+    """Quantize ``weight`` to E4M3 one row block at a time."""
+    out_features = weight.shape[0]
+    row_elems = weight.numel() // out_features if out_features else 0
+    rows = _chunk_rows(out_features, row_elems, budget=_quant_budget())
+    quantized = torch.empty(weight.shape, dtype=torch.float8_e4m3fn, device=weight.device)
+    for start in range(0, out_features, rows):
+        end = min(start + rows, out_features)
+        block = weight[start:end].detach().float()
+        quantized[start:end] = (block / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    return quantized
+
+
+def _chunked_linear(
+    x: torch.Tensor,
+    out_features: int,
+    dequant_rows,
+    bias: torch.Tensor | None,
+) -> torch.Tensor:
+    """Apply a Linear one output-row block at a time and concatenate on the last axis."""
+    rows = _chunk_rows(out_features, x.shape[-1], 4)
+    outputs: list[torch.Tensor] = []
+    for start in range(0, out_features, rows):
+        end = min(start + rows, out_features)
+        block_bias = None if bias is None else bias[start:end]
+        outputs.append(F.linear(x, dequant_rows(start, end), block_bias))
+    if len(outputs) == 1:
+        return outputs[0]
+    return torch.cat(outputs, dim=-1)
+
+
+def _chunked_conv2d(
+    x: torch.Tensor,
+    out_channels: int,
+    dequant_channels,
+    bias: torch.Tensor | None,
+    stride,
+    padding,
+    dilation,
+    groups: int,
+    kernel_elems: int,
+) -> torch.Tensor:
+    """Apply a Conv2d one output-channel block (or group) at a time, concatenating on dim 1."""
+    in_per_group = x.shape[1] // groups
+    outputs: list[torch.Tensor] = []
+    if groups > 1:
+        out_per_group = out_channels // groups
+        for group in range(groups):
+            start = group * out_per_group
+            end = start + out_per_group
+            block_bias = None if bias is None else bias[start:end]
+            outputs.append(
+                F.conv2d(
+                    x[:, group * in_per_group : (group + 1) * in_per_group],
+                    dequant_channels(start, end),
+                    block_bias,
+                    stride,
+                    padding,
+                    dilation,
+                    groups=1,
+                )
+            )
+    else:
+        rows = _chunk_rows(out_channels, in_per_group * kernel_elems, 4)
+        for start in range(0, out_channels, rows):
+            end = min(start + rows, out_channels)
+            block_bias = None if bias is None else bias[start:end]
+            outputs.append(
+                F.conv2d(
+                    x,
+                    dequant_channels(start, end),
+                    block_bias,
+                    stride,
+                    padding,
+                    dilation,
+                    groups=groups,
+                )
+            )
+    if len(outputs) == 1:
+        return outputs[0]
+    return torch.cat(outputs, dim=1)
+
+
+def _evaluate_quantized(module: nn.Module, x: torch.Tensor) -> torch.Tensor:
+    """Run a quantized module through its memory-bounded path when available."""
+    chunked = getattr(module, "forward_chunked", None)
+    if callable(chunked) and type(module).__module__ == __name__:
+        return chunked(x)
+    return module(x)
+
+
+@contextmanager
+def chunked_quantized_forwards(root: nn.Module):
+    """Temporarily route quantized leaves through ``forward_chunked``.
+
+    The module ``forward`` methods (and therefore ONNX export graphs) are never
+    modified; this only affects internal evaluation inside the ``with`` block.
+    """
+    patched: list[nn.Module] = []
+    for submodule in root.modules():
+        chunked = getattr(submodule, "forward_chunked", None)
+        if (
+            callable(chunked)
+            and type(submodule).__module__ == __name__
+            and "forward" not in submodule.__dict__
+        ):
+            submodule.__dict__["forward"] = chunked
+            patched.append(submodule)
+    try:
+        yield root
+    finally:
+        for submodule in patched:
+            del submodule.__dict__["forward"]
 
 
 class HalfPrecisionLinear(nn.Module):
@@ -130,10 +312,9 @@ class StaticINT8QDQLinear(nn.Module):
         self.out_features = linear.out_features
         self.asymmetric_activation = asymmetric_activation
 
-        w = linear.weight.detach().float()
-        w_max = w.abs().amax(dim=1).clamp(min=1e-8)
+        w_max = _per_out_channel_absmax(linear.weight).clamp(min=1e-8)
         w_scales = (w_max / 127.0).contiguous()
-        qw = torch.clamp(torch.round(w / w_scales.unsqueeze(1)), -128, 127).to(torch.int8)
+        qw = _quantize_per_out_channel(linear.weight, w_scales, -128, 127)
 
         # Calibrate static activation scale & zero-point
         if stats is not None and stats.max_abs_activation > 0:
@@ -185,6 +366,28 @@ class StaticINT8QDQLinear(nn.Module):
         bias = self.bias.float() if self.bias is not None else None
         return F.linear(xq, wq, bias).to(orig_dtype)
 
+    def forward_chunked(self, x: torch.Tensor) -> torch.Tensor:
+        """Memory-bounded evaluation; identical math to :meth:`forward`."""
+        orig_dtype = x.dtype
+        xq = torch.fake_quantize_per_tensor_affine(
+            x.float(), self.act_scale, self.act_zp, self.act_qmin, self.act_qmax
+        )
+        bias = self.bias.float() if self.bias is not None else None
+
+        def _dequant_rows(start: int, end: int) -> torch.Tensor:
+            w_float = self.qweight[start:end].float()
+            w_float.mul_(self.w_scales[start:end].unsqueeze(1))
+            return torch.fake_quantize_per_channel_affine(
+                w_float,
+                self.w_scales[start:end],
+                self.w_zero_points[start:end],
+                0,
+                -128,
+                127,
+            )
+
+        return _chunked_linear(xq, self.out_features, _dequant_rows, bias).to(orig_dtype)
+
 
 class StaticINT8QDQConv2d(nn.Module):
     """Calibrated Static INT8 QDQ Conv2d lowering directly to ONNX `QuantizeLinear`/`DequantizeLinear` + `Conv`!"""
@@ -209,10 +412,9 @@ class StaticINT8QDQConv2d(nn.Module):
         self.groups = conv.groups
         self.asymmetric_activation = asymmetric_activation
 
-        w = conv.weight.detach().float()
-        w_max = w.reshape(self.out_channels, -1).abs().amax(dim=1).clamp(min=1e-8)
+        w_max = _per_out_channel_absmax(conv.weight).clamp(min=1e-8)
         w_scales = (w_max / 127.0).contiguous()
-        qw = torch.clamp(torch.round(w / w_scales.view(-1, 1, 1, 1)), -128, 127).to(torch.int8)
+        qw = _quantize_per_out_channel(conv.weight, w_scales, -128, 127)
 
         if stats is not None and stats.max_abs_activation > 0:
             amax = max(stats.percentile_999_abs, stats.max_abs_activation * 0.98, 1e-6)
@@ -279,6 +481,39 @@ class StaticINT8QDQConv2d(nn.Module):
         )
         return out.to(orig_dtype)
 
+    def forward_chunked(self, x: torch.Tensor) -> torch.Tensor:
+        """Memory-bounded evaluation; identical math to :meth:`forward`."""
+        orig_dtype = x.dtype
+        xq = torch.fake_quantize_per_tensor_affine(
+            x.float(), self.act_scale, self.act_zp, self.act_qmin, self.act_qmax
+        )
+        bias = self.bias.float() if self.bias is not None else None
+
+        def _dequant_channels(start: int, end: int) -> torch.Tensor:
+            w_float = self.qweight[start:end].float()
+            w_float.mul_(self.w_scales[start:end].view(-1, 1, 1, 1))
+            return torch.fake_quantize_per_channel_affine(
+                w_float,
+                self.w_scales[start:end],
+                self.w_zero_points[start:end],
+                0,
+                -128,
+                127,
+            )
+
+        out = _chunked_conv2d(
+            xq,
+            self.out_channels,
+            _dequant_channels,
+            bias,
+            self.stride,
+            self.padding,
+            self.dilation,
+            self.groups,
+            self.kernel_size[0] * self.kernel_size[1],
+        )
+        return out.to(orig_dtype)
+
 
 class FP8E4M3QDQLinear(nn.Module):
     """Calibrated FP8 (E4M3) Linear for Blackwell / Thor TensorCores (`[-448, 448]`)."""
@@ -296,9 +531,8 @@ class FP8E4M3QDQLinear(nn.Module):
         self.in_features = linear.in_features
         self.out_features = linear.out_features
 
-        w = linear.weight.detach().float()
-        w_scale = float(w.abs().max().clamp(min=1e-8).item() / 448.0)
-        qw_fp8 = (w / w_scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+        w_scale = max(_global_absmax(linear.weight), 1e-8) / 448.0
+        qw_fp8 = _quantize_to_fp8(linear.weight, w_scale)
 
         amax = stats.max_abs_activation if (stats is not None and stats.max_abs_activation > 0) else 4.0
         self.act_scale = float(max(amax, 1e-6) / 448.0)
@@ -328,6 +562,20 @@ class FP8E4M3QDQLinear(nn.Module):
         bias = self.bias.float() if self.bias is not None else None
         return F.linear(x_deq, w_deq, bias).to(orig_dtype)
 
+    def forward_chunked(self, x: torch.Tensor) -> torch.Tensor:
+        """Memory-bounded evaluation; identical math to :meth:`forward`."""
+        orig_dtype = x.dtype
+        x_fp8 = (x.float() / self.act_scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+        x_deq = x_fp8.float() * self.act_scale
+        bias = self.bias.float() if self.bias is not None else None
+
+        def _dequant_rows(start: int, end: int) -> torch.Tensor:
+            w_float = self.qweight_fp8[start:end].float()
+            w_float.mul_(self.w_scale)
+            return w_float
+
+        return _chunked_linear(x_deq, self.out_features, _dequant_rows, bias).to(orig_dtype)
+
 
 class INT8WeightOnlyLinear(nn.Module):
     """Per-channel symmetric INT8 weight-only Linear (`qweight: int8`, ~4x compression)."""
@@ -341,10 +589,9 @@ class INT8WeightOnlyLinear(nn.Module):
         self.in_features = linear.in_features
         self.out_features = linear.out_features
 
-        w = linear.weight.detach().float()
-        max_abs = w.abs().amax(dim=1, keepdim=True).clamp(min=1e-8)
-        scales = max_abs / 127.0
-        qw = torch.clamp(torch.round(w / scales), -127, 127).to(torch.int8)
+        max_abs = _per_out_channel_absmax(linear.weight).clamp(min=1e-8)
+        scales = (max_abs / 127.0).unsqueeze(1)
+        qw = _quantize_per_out_channel(linear.weight, scales, -127, 127)
 
         self.register_buffer("qweight", qw.to(device=linear.weight.device).contiguous())
         self.register_buffer(
@@ -370,6 +617,17 @@ class INT8WeightOnlyLinear(nn.Module):
         bias = self.bias.to(dtype=x.dtype) if self.bias is not None else None
         return F.linear(x, w_deq, bias)
 
+    def forward_chunked(self, x: torch.Tensor) -> torch.Tensor:
+        """Memory-bounded evaluation; identical math to :meth:`forward`."""
+        bias = self.bias.to(dtype=x.dtype) if self.bias is not None else None
+
+        def _dequant_rows(start: int, end: int) -> torch.Tensor:
+            w_deq = self.qweight[start:end].to(dtype=x.dtype)
+            w_deq.mul_(self.scales[start:end].to(dtype=x.dtype))
+            return w_deq
+
+        return _chunked_linear(x, self.out_features, _dequant_rows, bias)
+
 
 class INT8DynamicLinear(nn.Module):
     """W8A8 Dynamic INT8 Linear: per-channel INT8 weights + dynamic per-token INT8 activations."""
@@ -383,10 +641,9 @@ class INT8DynamicLinear(nn.Module):
         self.in_features = linear.in_features
         self.out_features = linear.out_features
 
-        w = linear.weight.detach().float()
-        w_max = w.abs().amax(dim=1, keepdim=True).clamp(min=1e-8)
-        w_scales = w_max / 127.0
-        qw = torch.clamp(torch.round(w / w_scales), -127, 127).to(torch.int8)
+        w_max = _per_out_channel_absmax(linear.weight).clamp(min=1e-8)
+        w_scales = (w_max / 127.0).unsqueeze(1)
+        qw = _quantize_per_out_channel(linear.weight, w_scales, -127, 127)
 
         self.register_buffer("qweight", qw.to(device=linear.weight.device).contiguous())
         self.register_buffer(
@@ -421,6 +678,26 @@ class INT8DynamicLinear(nn.Module):
             out = out + self.bias.float()
         return out.to(dtype=orig_dtype)
 
+    def forward_chunked(self, x: torch.Tensor) -> torch.Tensor:
+        """Memory-bounded evaluation; identical math to :meth:`forward`."""
+        orig_dtype = x.dtype
+        xf = x.float()
+        x_max = xf.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8)
+        x_scale = x_max / 127.0
+        x_q = torch.clamp(torch.round(xf / x_scale), -127, 127)
+        bias = self.bias.float() if self.bias is not None else None
+        rows = _chunk_rows(self.out_features, self.in_features, 4)
+        outputs: list[torch.Tensor] = []
+        for start in range(0, self.out_features, rows):
+            end = min(start + rows, self.out_features)
+            acc = F.linear(x_q, self.qweight[start:end].float())
+            part = acc * (x_scale * self.scales[start:end].unsqueeze(0))
+            if bias is not None:
+                part = part + bias[start:end]
+            outputs.append(part)
+        out = outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=-1)
+        return out.to(dtype=orig_dtype)
+
 
 class INT4GroupwiseLinear(nn.Module):
     """True bit-packed 4-bit Group-Wise Symmetric Weight-Only Linear (`uint8` 2x4-bit nibbles)."""
@@ -439,32 +716,38 @@ class INT4GroupwiseLinear(nn.Module):
         if self.padded_in % 2 != 0:
             self.padded_in += 1
 
-        w = linear.weight.detach().float()
-        if self.padded_in > self.in_features:
-            w_pad = F.pad(w, (0, self.padded_in - self.in_features))
-        else:
-            w_pad = w
-
-        w_groups = w_pad[:, : self.num_groups * self.group_size].view(
-            self.out_features, self.num_groups, self.group_size
+        out_features = self.out_features
+        rows = _chunk_rows(out_features, linear.in_features, budget=_quant_budget())
+        packed = torch.empty(
+            (out_features, self.padded_in // 2), dtype=torch.uint8, device=linear.weight.device
         )
-        g_max = w_groups.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8)
-        scales = g_max / 7.0
-        q_signed = torch.clamp(torch.round(w_groups / scales), -8, 7).to(torch.int8)
-        q_flat = q_signed.reshape(self.out_features, -1)
-        if q_flat.shape[1] < self.padded_in:
-            q_flat = F.pad(q_flat, (0, self.padded_in - q_flat.shape[1]))
-
-        q_u8 = (q_flat + 8).to(torch.uint8)
-        low_nibble = q_u8[:, 0::2] & 0x0F
-        high_nibble = (q_u8[:, 1::2] & 0x0F) << 4
-        packed = (low_nibble | high_nibble).contiguous()
-
-        self.register_buffer("packed_weight", packed.to(device=linear.weight.device))
-        self.register_buffer(
-            "scales",
-            scales.squeeze(-1).to(dtype=torch.float16, device=linear.weight.device).contiguous(),
+        scales_all = torch.empty(
+            (out_features, self.num_groups), dtype=torch.float16, device=linear.weight.device
         )
+        for start in range(0, out_features, rows):
+            end = min(start + rows, out_features)
+            block = linear.weight[start:end].detach().float()
+            if self.padded_in > self.in_features:
+                block = F.pad(block, (0, self.padded_in - self.in_features))
+            num_rows = end - start
+            w_groups = block[:, : self.num_groups * self.group_size].view(
+                num_rows, self.num_groups, self.group_size
+            )
+            g_max = w_groups.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8)
+            scales = g_max / 7.0
+            q_signed = torch.clamp(torch.round(w_groups / scales), -8, 7).to(torch.int8)
+            q_flat = q_signed.reshape(num_rows, -1)
+            if q_flat.shape[1] < self.padded_in:
+                q_flat = F.pad(q_flat, (0, self.padded_in - q_flat.shape[1]))
+
+            q_u8 = (q_flat + 8).to(torch.uint8)
+            low_nibble = q_u8[:, 0::2] & 0x0F
+            high_nibble = (q_u8[:, 1::2] & 0x0F) << 4
+            packed[start:end] = low_nibble | high_nibble
+            scales_all[start:end] = scales.squeeze(-1).to(dtype=torch.float16)
+
+        self.register_buffer("packed_weight", packed)
+        self.register_buffer("scales", scales_all)
         if linear.bias is not None:
             self.register_buffer("bias", linear.bias.detach().clone().contiguous())
         else:
@@ -482,6 +765,23 @@ class INT4GroupwiseLinear(nn.Module):
         )
         return deq[:, : self.in_features]
 
+    def _unpack_dequantize_rows(
+        self, start: int, end: int, target_dtype: torch.dtype
+    ) -> torch.Tensor:
+        """Row-range slice of :meth:`unpack_dequantize` for chunked evaluation."""
+        packed = self.packed_weight[start:end]
+        low = (packed & 0x0F).to(torch.int8) - 8
+        high = ((packed >> 4) & 0x0F).to(torch.int8) - 8
+        rows = end - start
+        unpacked = torch.stack((low, high), dim=-1).reshape(rows, self.padded_in)
+        valid_g = unpacked[:, : self.num_groups * self.group_size].view(
+            rows, self.num_groups, self.group_size
+        )
+        deq = (
+            valid_g.to(target_dtype) * self.scales[start:end].to(target_dtype).unsqueeze(-1)
+        ).reshape(rows, self.num_groups * self.group_size)
+        return deq[:, : self.in_features]
+
     def effective_parameter_bytes(self) -> int:
         b = self.packed_weight.numel() * 1 + self.scales.numel() * 2
         if self.bias is not None:
@@ -496,6 +796,15 @@ class INT4GroupwiseLinear(nn.Module):
         w_deq = self.unpack_dequantize(x.dtype)
         bias = self.bias.to(dtype=x.dtype) if self.bias is not None else None
         return F.linear(x, w_deq, bias)
+
+    def forward_chunked(self, x: torch.Tensor) -> torch.Tensor:
+        """Memory-bounded evaluation; identical math to :meth:`forward`."""
+        bias = self.bias.to(dtype=x.dtype) if self.bias is not None else None
+
+        def _dequant_rows(start: int, end: int) -> torch.Tensor:
+            return self._unpack_dequantize_rows(start, end, x.dtype)
+
+        return _chunked_linear(x, self.out_features, _dequant_rows, bias)
 
 
 def build_quantized_module(
