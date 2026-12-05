@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 import torch
@@ -207,6 +208,22 @@ def test_non_strict_fills_present_and_leaves_absent_meta(tmp_path: Path) -> None
         assert torch.allclose(meta.a.weight, reference.a.weight)
 
 
+def test_non_strict_ignores_unknown_keys_alongside_tied_groups(tmp_path: Path) -> None:
+    torch.manual_seed(19)
+    reference = _Tied().eval()
+    state = _tied_state(reference)
+    state["ghost"] = torch.zeros(1)
+    path = tmp_path / "tied-ghost.safetensors"
+    save_file(state, str(path))
+
+    meta = _Tied(device="meta")
+    materialize_from_safetensors(meta, path, strict=False)
+
+    assert not meta.lin.weight.is_meta
+    assert not meta.scale.is_meta
+    assert meta.lin.weight is meta.tie.weight
+
+
 def test_dtype_mismatch_reports_name_expected_and_found(tmp_path: Path) -> None:
     torch.manual_seed(6)
     reference = _Mlp().eval()
@@ -288,6 +305,60 @@ def test_tied_parameter_conflicting_keys_raise(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="tied parameter 'tie.weight' does not match"):
         materialize_from_safetensors(_Tied(device="meta"), path)
+
+
+def test_tied_parameter_nan_in_both_keys_materializes(tmp_path: Path) -> None:
+    # Two keys saved from the same tensor are bit-identical even when the
+    # tensor holds NaN; the byte-level alias check must accept them.
+    reference = _Tied().eval()
+    state = _tied_state(reference)
+    nan_weight = torch.full((8, 8), float("nan"))
+    state["lin.weight"] = nan_weight.clone()
+    state["tie.weight"] = nan_weight.clone()
+    path = tmp_path / "tied-nan.safetensors"
+    save_file(state, str(path))
+
+    meta = _Tied(device="meta")
+    materialize_from_safetensors(meta, path)
+
+    assert meta.lin.weight is meta.tie.weight
+    assert torch.isnan(meta.lin.weight).all()
+
+
+def test_tied_conflict_leaves_model_untouched(tmp_path: Path) -> None:
+    torch.manual_seed(16)
+    reference = _Tied().eval()
+    state = _tied_state(reference)
+    state["tie.weight"] = state["lin.weight"] + 1.0
+    path = tmp_path / "tied-conflict-untouched.safetensors"
+    save_file(state, str(path))
+
+    meta = _Tied(device="meta")
+    with pytest.raises(ValueError, match="tied parameter 'tie.weight' does not match"):
+        materialize_from_safetensors(meta, path)
+    # The alias check runs before any slot is filled.
+    assert not _not_meta(meta)
+
+
+def test_tied_alias_in_another_shard_is_verified(tmp_path: Path) -> None:
+    torch.manual_seed(17)
+    reference = _Tied().eval()
+    x = torch.randn(4, 8)
+    expected = reference(x).detach()
+    state = _tied_state(reference)
+    state["tie.weight"] = state["lin.weight"].clone()
+    first = {name: tensor for name, tensor in state.items() if name != "tie.weight"}
+    second = {"tie.weight": state["tie.weight"]}
+    paths = [tmp_path / "alias-0.safetensors", tmp_path / "alias-1.safetensors"]
+    save_file(first, str(paths[0]))
+    save_file(second, str(paths[1]))
+
+    meta = _Tied(device="meta")
+    materialize_from_safetensors(meta, paths)
+
+    assert meta.lin.weight is meta.tie.weight
+    with torch.no_grad():
+        assert torch.allclose(meta(x), expected, atol=1e-6)
 
 
 def test_non_persistent_buffer_is_not_required(tmp_path: Path) -> None:
@@ -413,6 +484,58 @@ def test_large_tied_tensor_conflict_is_detected(tmp_path: Path) -> None:
         materialize_from_safetensors(_BigTied(device="meta"), path)
 
 
+def test_large_tied_tensor_nan_in_both_keys_materializes(tmp_path: Path) -> None:
+    # Same as the small NaN case but on the blocked comparison path: the
+    # 1600x1600 weight exceeds one streaming block.
+    reference = _BigTied().eval()
+    state = _tied_state(reference)
+    nan_weight = torch.full((1600, 1600), float("nan"))
+    state["lin.weight"] = nan_weight.clone()
+    state["tie.weight"] = nan_weight.clone()
+    path = tmp_path / "big-tied-nan.safetensors"
+    save_file(state, str(path))
+
+    meta = _BigTied(device="meta")
+    materialize_from_safetensors(meta, path)
+
+    assert meta.lin.weight is meta.tie.weight
+    assert torch.isnan(meta.lin.weight).all()
+
+
+class _WideRows(nn.Module):
+    """A weight whose single row can exceed one streaming block."""
+
+    def __init__(self, device: torch.device | str | None = None) -> None:
+        super().__init__()
+        self.fc = nn.Linear(1024, 2, device=device)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.fc(x)
+
+
+def test_rows_wider_than_one_block_are_sub_blocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    torch.manual_seed(18)
+    reference = _WideRows().eval()
+    x = torch.randn(3, 1024)
+    expected = reference(x).detach()
+    path = tmp_path / "wide.safetensors"
+    _save_state(reference, path)
+
+    from markat.frontend import safetensors_store
+
+    # The (2, 1024) fp32 weight is 8 KiB total with 4 KiB rows: with the
+    # block budget patched to 1000 bytes, every dimension-0 slice (one row)
+    # is still over budget, forcing the split along the row itself.
+    monkeypatch.setattr(safetensors_store, "_BLOCK_BYTES", 1000)
+    meta = _WideRows(device="meta")
+    materialize_from_safetensors(meta, path)
+
+    with torch.no_grad():
+        assert torch.allclose(meta(x), expected, atol=1e-6)
+
+
 def test_empty_shard_sequence_is_rejected(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="at least one shard path"):
         materialize_from_safetensors(_Mlp(device="meta"), [])
@@ -427,6 +550,14 @@ def test_meta_device_is_rejected(tmp_path: Path) -> None:
     path = tmp_path / "any.safetensors"
     with pytest.raises(ValueError, match="cannot be streamed onto the meta device"):
         materialize_from_safetensors(_Mlp(device="meta"), path, device="meta")
+
+
+def test_stream_device_resolves_cuda_indices_without_a_gpu() -> None:
+    # Pure index resolution: no CUDA device or driver is touched.
+    from markat.frontend.safetensors_store import _stream_device
+
+    assert _stream_device(torch.device("cuda:1")) == 1
+    assert _stream_device(torch.device("cuda")) == 0
 
 
 def test_mixed_meta_and_real_slots_are_rejected(tmp_path: Path) -> None:
@@ -458,7 +589,19 @@ def test_missing_safetensors_package_raises_importerror(
 
 
 # ---------------------------------------------------------------------------
-# Peak-RSS high-water proof, measured in a clean subprocess
+# Peak-private-memory high-water proof, measured in a clean subprocess
+#
+# The gate measures USS (unique set size: pages private to this process), not
+# RSS. ``safe_open`` memory-maps the whole shard; the streaming loop faults in
+# every mapped page, and clean file-backed pages stay RSS-resident until the
+# handle closes, so RSS grows by the destination tensors plus a full mapped
+# copy of the shard (~2x shard bytes on Linux) even when nothing is
+# duplicated in private memory -- an RSS gate fails a correct streaming
+# implementation. USS excludes shared file-backed pages (including the
+# copy-on-write mappings ``safetensors.torch.load_file`` hands out on
+# Windows) and counts the anonymous destination tensors, so it tracks what
+# the implementation actually allocates: ~1.0-1.2x shard bytes for the
+# streaming load and ~2.0x for a naive whole-shard materialization.
 # ---------------------------------------------------------------------------
 
 _MEMORY_PROBE = r"""
@@ -470,12 +613,13 @@ import threading
 import psutil
 import torch
 import torch.nn as nn
-from safetensors.torch import save_file
+from safetensors.torch import load, save_file
 
 from markat.frontend.safetensors_store import materialize_from_safetensors
 from markat.ir.weight_store import parameter_storage_bytes
 
 PATH = __PATH__
+MODE = __MODE__
 
 
 class Blob(nn.Module):
@@ -485,9 +629,6 @@ class Blob(nn.Module):
         self.a = nn.Linear(2048, 2048, device=device)
         self.b = nn.Linear(2048, 2048, device=device)
         self.register_buffer("scale", torch.arange(2048.0, device=device))
-
-    def forward(self, x):
-        return self.b(torch.relu(self.a(x))) * self.scale
 
 
 torch.manual_seed(0)
@@ -500,10 +641,15 @@ shard_bytes = os.path.getsize(PATH)
 del real
 gc.collect()
 
-meta = Blob(device="meta")
 process = psutil.Process()
 gc.collect()
-baseline = process.memory_info().rss
+
+
+def _uss():
+    return process.memory_full_info().uss
+
+
+baseline = _uss()
 peak = baseline
 stop = threading.Event()
 
@@ -511,17 +657,39 @@ stop = threading.Event()
 def _sample():
     global peak
     while not stop.wait(0.001):
-        peak = max(peak, process.memory_info().rss)
+        peak = max(peak, _uss())
 
 
 sampler = threading.Thread(target=_sample, daemon=True)
 sampler.start()
+storage = 0
+not_meta = None
 try:
-    materialize_from_safetensors(meta, PATH)
+    if MODE == "stream":
+        meta = Blob(device="meta")
+        materialize_from_safetensors(meta, PATH)
+        storage = parameter_storage_bytes(meta)
+        not_meta = all(not tensor.is_meta for tensor in meta.parameters()) and all(
+            not tensor.is_meta for tensor in meta.buffers()
+        )
+    else:
+        # Negative control: the naive implementation this gate must reject
+        # reads the whole shard into memory and deserializes it beside the
+        # raw bytes, ~2.0x shard bytes of private memory on every platform.
+        # ``load_file`` cannot play this role on Windows: safetensors hands
+        # out copy-on-write mappings of the file, so a read-only load adds
+        # ~0 private bytes and the gate would pass for it.
+        with open(PATH, "rb") as handle:
+            raw = handle.read()
+        state = load(raw)
+        storage = sum(
+            tensor.numel() * tensor.element_size() for tensor in state.values()
+        )
+        del state
 finally:
     stop.set()
     sampler.join()
-peak = max(peak, process.memory_info().rss)
+peak = max(peak, _uss())
 
 print(
     json.dumps(
@@ -529,17 +697,16 @@ print(
             "baseline": baseline,
             "peak": peak,
             "shard_bytes": shard_bytes,
-            "storage": parameter_storage_bytes(meta),
-            "not_meta": all(not tensor.is_meta for tensor in meta.parameters())
-            and all(not tensor.is_meta for tensor in meta.buffers()),
+            "storage": storage,
+            "not_meta": not_meta,
         }
     )
 )
 """
 
 
-def test_meta_materialization_peak_rss_below_shard_budget(tmp_path: Path) -> None:
-    path = tmp_path / "blob.safetensors"
+def _run_memory_probe(tmp_path: Path, mode: str) -> dict[str, Any]:
+    path = tmp_path / f"blob-{mode}.safetensors"
     env = dict(os.environ)
     src = str(_REPO_ROOT / "src")
     env["PYTHONPATH"] = src + os.pathsep + env.get("PYTHONPATH", "")
@@ -548,7 +715,9 @@ def test_meta_materialization_peak_rss_below_shard_budget(tmp_path: Path) -> Non
     # allocations through mmap so freed source blocks return to the OS.
     env["MALLOC_MMAP_THRESHOLD_"] = "1048576"
     env["MALLOC_ARENA_MAX"] = "2"
-    script = _MEMORY_PROBE.replace("__PATH__", repr(str(path)))
+    script = _MEMORY_PROBE.replace("__PATH__", repr(str(path))).replace(
+        "__MODE__", repr(mode)
+    )
     completed = subprocess.run(
         [sys.executable, "-c", script],
         cwd=_REPO_ROOT,
@@ -557,7 +726,13 @@ def test_meta_materialization_peak_rss_below_shard_budget(tmp_path: Path) -> Non
         text=True,
     )
     assert completed.returncode == 0, completed.stderr
-    result = json.loads(completed.stdout.strip().splitlines()[-1])
+    return json.loads(completed.stdout.strip().splitlines()[-1])
+
+
+def test_meta_materialization_peak_private_memory_below_shard_budget(
+    tmp_path: Path,
+) -> None:
+    result = _run_memory_probe(tmp_path, "stream")
 
     shard_bytes = int(result["shard_bytes"])
     storage = int(result["storage"])
@@ -566,3 +741,16 @@ def test_meta_materialization_peak_rss_below_shard_budget(tmp_path: Path) -> Non
     assert storage <= shard_bytes
     assert storage > 32 * 1024 * 1024
     assert growth < 1.25 * shard_bytes, (growth, shard_bytes)
+
+
+def test_whole_shard_materialization_fails_the_memory_budget(tmp_path: Path) -> None:
+    # Negative control proving the gate discriminates: a naive loader that
+    # holds the raw shard bytes and the deserialized state dict at once is
+    # rejected by the same bound the streaming load passes.
+    result = _run_memory_probe(tmp_path, "load_full")
+
+    shard_bytes = int(result["shard_bytes"])
+    storage = int(result["storage"])
+    growth = max(int(result["peak"]) - int(result["baseline"]), 0)
+    assert storage > 32 * 1024 * 1024
+    assert growth >= 1.25 * shard_bytes, (growth, shard_bytes)

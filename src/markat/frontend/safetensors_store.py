@@ -12,15 +12,16 @@ blocks, so a multi-gigabyte checkpoint never materializes a second full state
 dict.
 
 Tied parameters are handled by object identity. A name group that shares one
-tensor is filled once from its canonical (lexicographically first) key; if the
-other names are also present in the checkpoint their mapped bytes are compared
-against the filled tensor.
+tensor is filled once from its canonical (lexicographically first) key; if
+the other names are also present in the checkpoint their mapped bytes are
+verified against the canonical key's mapped bytes before any slot is filled,
+so a conflicting checkpoint leaves the model completely untouched.
 """
 
 from __future__ import annotations
 
 import os
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -31,8 +32,42 @@ import torch.nn as nn
 from markat.frontend.ingest import ingest_model
 
 # One streaming block. Large enough to amortize per-slice overhead, small
-# enough that a single source block cannot dominate peak resident memory.
+# enough that a single source read cannot dominate peak resident memory.
 _BLOCK_BYTES = 4 * 1024 * 1024
+
+
+def _tensor_bytes(tensor: torch.Tensor) -> int:
+    return tensor.numel() * tensor.element_size()
+
+
+def _block_indices(target: torch.Tensor) -> Iterator[tuple[Any, ...]]:
+    """Split ``target`` into source reads of at most ``_BLOCK_BYTES`` bytes.
+
+    Splitting along dimension 0 alone cannot bound the read size when a
+    single row is wider than one block (a wide embedding table, say), so an
+    over-budget slice is split along the next dimension as well. Every
+    supported dtype is far smaller than one block, so the walk always
+    terminates with a fine enough split.
+    """
+    yield from _split_region(target, ())
+
+
+def _split_region(
+    target: torch.Tensor, index: tuple[Any, ...]
+) -> Iterator[tuple[Any, ...]]:
+    region = target[index]
+    if _tensor_bytes(region) <= _BLOCK_BYTES:
+        yield index
+        return
+    dim = len(index)
+    extent = target.shape[dim]
+    slice_bytes = _tensor_bytes(region) // extent
+    step = max(1, _BLOCK_BYTES // slice_bytes)
+    for start in range(0, extent, step):
+        yield from _split_region(
+            target, index + (slice(start, min(start + step, extent)),)
+        )
+
 
 _MISSING_SAFETENSORS = (
     "safetensors ingestion requires the 'safetensors' package. "
@@ -202,48 +237,49 @@ def _validate(
             )
 
 
-def _rows_per_block(target: torch.Tensor) -> int:
-    row_bytes = target.element_size() * max(1, int(target[0].numel()))
-    return max(1, _BLOCK_BYTES // row_bytes)
-
-
 def _copy_streamed(handle: Any, key: str, target: torch.Tensor) -> None:
-    """Copy one mapped tensor into ``target`` in bounded row blocks."""
+    """Copy one mapped tensor into ``target`` in bounded blocks."""
     if target.numel() == 0:
         return
-    if target.dim() == 0:
+    if target.dim() == 0 or _tensor_bytes(target) <= _BLOCK_BYTES:
         with torch.no_grad():
             target.copy_(handle.get_tensor(key))
         return
-    rows = _rows_per_block(target)
-    if target.shape[0] <= rows:
-        with torch.no_grad():
-            target.copy_(handle.get_tensor(key))
-        return
-    sliced = handle.get_slice(key)
-    for start in range(0, target.shape[0], rows):
-        end = min(start + rows, target.shape[0])
-        with torch.no_grad():
-            target[start:end].copy_(sliced[start:end])
+    source = handle.get_slice(key)
+    with torch.no_grad():
+        for index in _block_indices(target):
+            target[index].copy_(source[index])
+
+
+def _bytes_equal(left: torch.Tensor, right: torch.Tensor) -> bool:
+    """Compare two equally shaped tensors bitwise.
+
+    ``torch.equal`` compares values, and NaN is never equal to itself, so two
+    bit-identical copies of a tied weight containing NaN would read as a
+    conflict. Raw ``uint8`` views of the bytes accept identical bit patterns.
+    They are stricter than value equality in one direction only -- they
+    distinguish ``-0.0`` from ``0.0`` -- which is the right semantics for
+    "these two keys were saved from the same tensor". Both sides are
+    contiguous with equal dtypes, so the byte views have equal lengths.
+    """
+    left_bytes = left.detach().reshape(-1).view(torch.uint8)
+    right_bytes = right.detach().reshape(-1).view(torch.uint8)
+    return bool(torch.equal(left_bytes, right_bytes))
 
 
 def _streamed_equal(handle: Any, key: str, target: torch.Tensor) -> bool:
     """Compare mapped bytes against ``target`` in bounded blocks."""
     if target.numel() == 0:
         return True
-    if target.dim() == 0:
-        return bool(torch.equal(target.detach(), handle.get_tensor(key)))
-    rows = _rows_per_block(target)
-    if target.shape[0] <= rows:
-        return bool(torch.equal(target.detach(), handle.get_tensor(key)))
-    sliced = handle.get_slice(key)
-    for start in range(0, target.shape[0], rows):
-        end = min(start + rows, target.shape[0])
-        # ``.to`` is a no-op when the streamed tensor is already on the target
-        # device, so this also covers a stream device that differs from the
-        # destination.
-        other = sliced[start:end].to(target.device)
-        if not torch.equal(target[start:end].detach(), other):
+    if target.dim() == 0 or _tensor_bytes(target) <= _BLOCK_BYTES:
+        return _bytes_equal(target, handle.get_tensor(key))
+    source = handle.get_slice(key)
+    for index in _block_indices(target):
+        # ``.to`` is a no-op when the streamed tensor is already on the
+        # target device, so this also covers a stream device that differs
+        # from the destination.
+        other = source[index].to(target.device)
+        if not _bytes_equal(target[index], other):
             return False
     return True
 
@@ -263,9 +299,10 @@ def materialize_from_safetensors(
     ``device``; placeholder slots are overwritten in place. Tied parameters stay
     tied: one shared tensor is assigned to every name in the group.
 
-    Validation happens before any slot is touched, so a ``strict`` key mismatch,
-    shape mismatch, or dtype mismatch leaves ``model`` unchanged. Note that a
-    successful materialization mutates ``model`` in place.
+    Validation happens before any slot is touched, so a ``strict`` key
+    mismatch, shape mismatch, dtype mismatch, or a tied-alias byte conflict
+    leaves ``model`` unchanged. Note that a successful materialization
+    mutates ``model`` in place.
 
     ``strict=True`` requires every parameter and persistent buffer to be present
     in the shards and rejects unknown keys. ``strict=False`` loads whatever is
@@ -294,6 +331,15 @@ def materialize_from_safetensors(
         if available:
             canonical[group_id] = available[0]
 
+    safe_open = _load_safetensors()
+
+    # Tied aliases that are also present must match the canonical bytes.
+    # This runs before any slot is filled so a conflicting checkpoint
+    # leaves the model completely untouched.
+    _verify_tied_aliases(
+        canonical, name_to_group, key_to_shard, present, stream_device, safe_open
+    )
+
     # Replace meta slots once per tied group and share the same new tensor.
     for group_id, canonical_key in canonical.items():
         names = groups[group_id]
@@ -312,21 +358,7 @@ def materialize_from_safetensors(
             entries[name] = (value, owner, attribute, is_parameter)
 
     # Copy every canonical key in bounded blocks, one shard open at a time.
-    safe_open = _load_safetensors()
-    _copy_canonical_keys(
-        entries, canonical, key_to_shard, stream_device, safe_open
-    )
-
-    # Tied aliases that are also present must match the canonical bytes.
-    aliases = [
-        name
-        for name in present
-        if name in name_to_group
-        and canonical.get(name_to_group[name]) not in (None, name)
-    ]
-    _verify_aliases(
-        entries, name_to_group, canonical, key_to_shard, aliases, stream_device, safe_open
-    )
+    _copy_canonical_keys(entries, canonical, key_to_shard, stream_device, safe_open)
     return model
 
 
@@ -367,26 +399,51 @@ def _copy_canonical_keys(
                 _copy_streamed(handle, key, entries[key][0])
 
 
-def _verify_aliases(
-    entries: dict[str, tuple[torch.Tensor, nn.Module, str, bool]],
-    name_to_group: dict[str, int],
+def _verify_tied_aliases(
     canonical: dict[int, str],
+    name_to_group: dict[str, int],
     key_to_shard: dict[str, Path],
-    aliases: list[str],
+    present: set[str],
     stream_device: int | str,
     safe_open: Any,
 ) -> None:
-    for alias in sorted(aliases):
-        group_id = name_to_group[alias]
-        canonical_key = canonical[group_id]
-        path = key_to_shard[alias]
-        target = entries[canonical_key][0]
-        with safe_open(str(path), framework="pt", device=stream_device) as handle:
-            if not _streamed_equal(handle, alias, target):
-                raise ValueError(
-                    f"tied parameter {alias!r} does not match canonical key "
-                    f"{canonical_key!r}"
-                )
+    """Verify present tied aliases against their canonical shard bytes.
+
+    Runs before any slot is filled so a conflicting checkpoint leaves the
+    model completely untouched. Aliases are grouped by canonical key so the
+    canonical bytes are materialized at most once per group, and the
+    comparison is bitwise (``_bytes_equal``) so NaN bytes in legitimately
+    identical copies do not read as a conflict.
+    """
+    by_canonical: dict[str, list[str]] = {}
+    for name in sorted(present.intersection(name_to_group)):
+        canonical_key = canonical[name_to_group[name]]
+        if canonical_key == name:
+            continue
+        by_canonical.setdefault(canonical_key, []).append(name)
+
+    for canonical_key, alias_names in by_canonical.items():
+        canonical_path = key_to_shard[canonical_key]
+        with safe_open(
+            str(canonical_path), framework="pt", device=stream_device
+        ) as canonical_handle:
+            canonical_tensor = canonical_handle.get_tensor(canonical_key)
+            for alias in alias_names:
+                path = key_to_shard[alias]
+                if path == canonical_path:
+                    matches = _streamed_equal(
+                        canonical_handle, alias, canonical_tensor
+                    )
+                else:
+                    with safe_open(
+                        str(path), framework="pt", device=stream_device
+                    ) as alias_handle:
+                        matches = _streamed_equal(alias_handle, alias, canonical_tensor)
+                if not matches:
+                    raise ValueError(
+                        f"tied parameter {alias!r} does not match canonical key "
+                        f"{canonical_key!r}"
+                    )
 
 
 def ingest_from_safetensors(
@@ -399,7 +456,12 @@ def ingest_from_safetensors(
     strict: bool = True,
     dynamic_shapes: Any | None = None,
 ) -> fx.GraphModule:
-    """Materialize ``model`` from safetensors shards and ingest it into FX."""
+    """Materialize ``model`` from safetensors shards and ingest it into FX.
+
+    Unlike :func:`markat.frontend.ingest.ingest_model`, which clones the
+    module tree, the passed ``model`` is filled in place: its parameter and
+    buffer slots are replaced by the materialized tensors.
+    """
     materialized = materialize_from_safetensors(
         model, paths, device=device, strict=strict
     )
