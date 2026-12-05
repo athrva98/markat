@@ -23,7 +23,6 @@ class GraphStats:
     estimated_flops: float = 0.0
     estimated_mem_bytes: float = 0.0
     parameter_bytes: float = 0.0
-    estimated_latency_ms: float = 0.0
 
 
 @dataclass
@@ -127,12 +126,6 @@ class SimplificationReport:
             return 1.0
         return self.before.parameter_bytes / self.after.parameter_bytes
 
-    @property
-    def estimated_speedup(self) -> float:
-        if self.after.estimated_latency_ms <= 0:
-            return 1.0
-        return self.before.estimated_latency_ms / self.after.estimated_latency_ms
-
     def summary(self) -> str:
         lines = [
             "=== Markat Simplification Report ===",
@@ -141,8 +134,6 @@ class SimplificationReport:
             f"({self.flop_reduction_ratio * 100:.1f}% reduction)",
             f"Param Memory:    {self.before.parameter_bytes / 1024:.2f} KB -> "
             f"{self.after.parameter_bytes / 1024:.2f} KB ({self.memory_compression_ratio:.2f}x compression)",
-            f"Est. Latency:    {self.before.estimated_latency_ms:.4f} ms -> "
-            f"{self.after.estimated_latency_ms:.4f} ms ({self.estimated_speedup:.2f}x speedup)",
         ]
         if self.fidelity is not None:
             lines.append(

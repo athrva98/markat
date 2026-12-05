@@ -217,7 +217,6 @@ class HalfPrecisionLinear(nn.Module):
         self.scheme = scheme
         self.in_features = linear.in_features
         self.out_features = linear.out_features
-        self.compute_speedup_factor = scheme.compute_speedup_factor
         target_dtype = torch.bfloat16 if scheme == QuantScheme.BF16 else torch.float16
 
         self.register_buffer("qweight", linear.weight.detach().to(dtype=target_dtype).contiguous())
@@ -259,7 +258,6 @@ class HalfPrecisionConv2d(nn.Module):
         self.padding = conv.padding
         self.dilation = conv.dilation
         self.groups = conv.groups
-        self.compute_speedup_factor = scheme.compute_speedup_factor
         target_dtype = torch.bfloat16 if scheme == QuantScheme.BF16 else torch.float16
 
         self.register_buffer("qweight", conv.weight.detach().to(dtype=target_dtype).contiguous())
@@ -310,7 +308,6 @@ class StaticINT8QDQLinear(nn.Module):
 
     _markat_is_leaf = True
     scheme = QuantScheme.INT8_STATIC_QDQ
-    compute_speedup_factor = QuantScheme.INT8_STATIC_QDQ.compute_speedup_factor
 
     def __init__(
         self,
@@ -434,7 +431,6 @@ class StaticINT8QDQConv2d(nn.Module):
 
     _markat_is_leaf = True
     scheme = QuantScheme.INT8_STATIC_QDQ
-    compute_speedup_factor = QuantScheme.INT8_STATIC_QDQ.compute_speedup_factor
 
     def __init__(
         self,
@@ -579,7 +575,6 @@ class FP8E4M3QDQLinear(nn.Module):
 
     _markat_is_leaf = True
     scheme = QuantScheme.FP8_E4M3_QDQ
-    compute_speedup_factor = QuantScheme.FP8_E4M3_QDQ.compute_speedup_factor
 
     def __init__(
         self,
@@ -641,7 +636,6 @@ class INT8WeightOnlyLinear(nn.Module):
 
     _markat_is_leaf = True
     scheme = QuantScheme.INT8_WEIGHT_ONLY
-    compute_speedup_factor = QuantScheme.INT8_WEIGHT_ONLY.compute_speedup_factor
 
     def __init__(self, linear: nn.Linear) -> None:
         super().__init__()
@@ -693,7 +687,6 @@ class INT8DynamicLinear(nn.Module):
 
     _markat_is_leaf = True
     scheme = QuantScheme.INT8_DYNAMIC
-    compute_speedup_factor = QuantScheme.INT8_DYNAMIC.compute_speedup_factor
 
     def __init__(self, linear: nn.Linear) -> None:
         super().__init__()
@@ -763,7 +756,6 @@ class INT4GroupwiseLinear(nn.Module):
 
     _markat_is_leaf = True
     scheme = QuantScheme.INT4_GROUPWISE
-    compute_speedup_factor = QuantScheme.INT4_GROUPWISE.compute_speedup_factor
 
     def __init__(self, linear: nn.Linear, group_size: int = 64) -> None:
         super().__init__()

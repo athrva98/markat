@@ -1,7 +1,12 @@
 # Copyright 2026 Athrva Pandhare
 # SPDX-License-Identifier: Apache-2.0
 
-"""Sensitivity-aware mixed-precision planner with SmoothQuant, Conv2d QDQ, and kinematic head safety."""
+"""Sensitivity-aware mixed-precision planner with SmoothQuant, Conv2d QDQ, and kinematic head safety.
+
+Scheme selection optimizes deterministic byte savings under a measured
+calibration-distortion budget. Runtime speed is a property of the target
+runtime and must be measured on it; this planner never assumes a speed factor.
+"""
 
 from __future__ import annotations
 
@@ -131,8 +136,9 @@ def _evaluate_layer_candidates(
 
         est_global_distortion = err_energy * scale_to_batch * (amp ** 2)
         bytes_saved = max(orig_bytes - qbytes, 0)
-        speedup_bonus = (scheme.compute_speedup_factor - 1.0) * 0.25 * orig_bytes
-        benefit = float(bytes_saved) + speedup_bonus
+        # Benefit is deterministic byte savings only. A throughput multiplier
+        # would be a fabricated speed claim: speed must be measured per target.
+        benefit = float(bytes_saved)
 
         candidates.append(
             _CandidateEval(
@@ -241,7 +247,11 @@ def run_mixed_precision_quantization(
     force_fp32_layers: set[str] | None = None,
     applied_items: set[str] | None = None,
 ) -> list[RewriteEvent]:
-    """Run SmoothQuant/Hadamard outlier smoothing and assign optimal per-op precision across Linear & Conv2d."""
+    """Run SmoothQuant/Hadamard outlier smoothing and assign optimal per-op precision across Linear & Conv2d.
+
+    The knapsack maximizes byte savings subject to the measured distortion
+    budget. It does not trade distortion for a nominal speed factor.
+    """
     if not config.enabled:
         return []
 

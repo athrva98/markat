@@ -38,10 +38,10 @@ The library runs on CPU for development and treats hardware targets as explicit 
 ## What it does
 
 - **Ingests every common PyTorch representation**: `nn.Module`, `torch.fx.GraphModule`, TorchScript `ScriptModule`, and `torch.export.ExportedProgram`. TorchScript control flow falls back to `make_fx` when example inputs are available. `ingest_from_safetensors` builds the module on the `meta` device and streams checkpoint shards through `safetensors` memory mapping instead of materializing a second full state dict.
-- **Rewrites algebraically**: constant folding, Conv/ConvTranspose + BatchNorm fusion, LayerNorm/RMSNorm affine absorption, static per-channel `Mul`/`Add` folding into Conv/Linear weights, horizontal Linear fusion, CSE, identity and layout elision, and local e-graph saturation over matmul/add/layout expressions. Extraction is guarded by a roofline cost model, so a rewrite is kept only when it strictly reduces estimated cost.
+- **Rewrites algebraically**: constant folding, Conv/ConvTranspose + BatchNorm fusion, LayerNorm/RMSNorm affine absorption, static per-channel `Mul`/`Add` folding into Conv/Linear weights, horizontal Linear fusion, CSE, identity and layout elision, and local e-graph saturation over matmul/add/layout expressions. Extraction is guarded by a deterministic work-unit cost model (FLOPs and bytes), so a rewrite is kept only when it strictly reduces work.
 - **Exploits attention structure**: `nn.MultiheadAttention`, functional SDPA, and decomposed ATen `baddbmm → softmax → bmm` patterns are recognized and lowered to block-sparse gather kernels, `is_causal=True` SDPA, or an unmasked fast path. Masks are resolved statically or from calibration observations; non-invariant masks are rejected.
 - **Specializes weights**: exact block-diagonal Linears become batched block GEMMs, and low-rank Linears are factorized with SVD when the tail Frobenius energy and FLOP saving both clear configured thresholds.
-- **Selects precision per layer**: FP32, BF16, FP16, FP8 E4M3, static INT8 QDQ, dynamic INT8, weight-only INT8, and group-wise INT4. A multiple-choice knapsack maximizes byte savings while staying inside an SQNR / relative-L2 distortion budget. An end-to-end guardrail upgrades layers until the full model meets the target.
+- **Selects precision per layer**: FP32, BF16, FP16, FP8 E4M3, static INT8 QDQ, dynamic INT8, weight-only INT8, and group-wise INT4. A multiple-choice knapsack maximizes deterministic byte savings while staying inside an SQNR / relative-L2 distortion budget. Runtime speed is a property of the target and must be measured there; it is never assumed by the planner. An end-to-end guardrail upgrades layers until the full model meets the target.
 - **Protects safety-critical heads**: module-name patterns such as `action_head`, `pose_head`, `steer`, `bbox_head`, and `depth_head` are restricted to FP32/FP16/BF16 by default.
 - **Handles multi-sensor and diffusion graphs**: `vectorize_isomorphic_streams` zips N identical camera/sensor stems into one batched execution, including `F.grid_sample` stems whose per-stream input and grid tensors are packed together, and `hoist_loop_invariant_conditioning` splits a K-step denoising loop into a 1× scene encoder plus a K× step graph.
 - **Exports and validates**: ONNX QDQ dialects for TensorRT and QNN, optional `markat::BlockSparseAttention` custom nodes, an EP-partition audit, a provider-fusion audit (`QLinearConv`/`QLinearMatMul`/`QGemm` counts and remaining Q/DQ-wrapped float ops), legal-dtype gating against the target capability matrix, ONNX Runtime numerical parity, and a C++20 static-arena runner header for the multi-rate bundle. Models whose materialized `ModelProto` reaches 1.8 GiB are written as `<artifact>.onnx.data` external weights instead of failing at the 2 GiB Protobuf ceiling.
@@ -49,7 +49,7 @@ The library runs on CPU for development and treats hardware targets as explicit 
 ## Design principles
 
 - **The target is a compiler input.** Tile alignment, allowed quantization schemes, QDQ dialect, and FMHA break-even are declared in `TargetBackendProfile` and applied during compilation.
-- **Rewrites are cost-guarded.** E-graph extraction keeps an equivalence only when the roofline model says the graph gets cheaper.
+- **Rewrites are cost-guarded.** E-graph extraction keeps an equivalence only when the deterministic FLOP/byte work count says the graph gets cheaper.
 - **Numbers travel with the model.** Simplification and export reports carry SQNR, relative L2, cosine similarity, and ONNX Runtime parity where applicable.
 
 ## Installation
@@ -279,7 +279,7 @@ flowchart LR
 | `qnn_htp()` | QNN EP | Asymmetric UINT8 | 32-element tile alignment, static QDQ only; ONNX `If` is not admitted (a conditional graph fails strict single-partition), dynamic quantization would fall back to CPU, bounded static `scan` unrolled. |
 | `openvino_cpu()` | OpenVINO / ORT CPU EP | Dynamic + static | 8-element tile alignment, dynamic INT8 admitted, ONNX `If` admitted, ONNX `Scan` preserved, FP32/FP16 compute only (BF16 GEMM needs a future AVX512_BF16/AMX profile). |
 
-Each profile also carries roofline parameters used by the cost model and by the attention guard. Single-partition checks are an audit against the profile's operator support set; they do not execute the model on the target runtime.
+Each profile also carries hardware parameters (peak FLOPs, bandwidth, launch cost) that are retained for target metadata and future measured benchmarks; they do not enter any cost estimate. Markat reports deterministic work units only. Single-partition checks are an audit against the profile's operator support set; they do not execute the model on the target runtime.
 
 ### Capability matrix
 
@@ -316,7 +316,7 @@ The demos build representative Transformer and four-camera DiT policies, run the
 python -m pytest -q --cov=markat --cov-branch --cov-report=term-missing
 ```
 
-The suite contains **649 tests** and reports **97.6% branch coverage** locally. CI runs it on Linux with Python 3.10 and 3.12 and on Windows with Python 3.12, publishes the per-module table to the job summary, and uploads `coverage.xml`. `[tool.coverage.report] fail_under` is the ratchet floor; raise it as the suite grows. A `policy` job enforces the floor, rejects new skip/xfail markers and workflow bypasses, and requires tests for executable source changes; the Linux Python 3.12 job enforces 95% patch coverage with `diff-cover`.
+The suite contains **657 tests** and reports **97.6% branch coverage** locally. CI runs it on Linux with Python 3.10 and 3.12 and on Windows with Python 3.12, publishes the per-module table to the job summary, and uploads `coverage.xml`. `[tool.coverage.report] fail_under` is the ratchet floor; raise it as the suite grows. A `policy` job enforces the floor, rejects new skip/xfail markers and workflow bypasses, and requires tests for executable source changes; the Linux Python 3.12 job enforces 95% patch coverage with `diff-cover`.
 
 What the tests cover:
 
@@ -328,7 +328,7 @@ What the tests cover:
 - every quantization module, packing format, planner path, and guardrail upgrade;
 - exact numerical acceptance for ResNet bottleneck, ConvNeXt, UNet `ConvTranspose2d + BatchNorm`, LLaMA/VLA `RMSNorm -> QKV`, and per-channel Conv/Linear affine chains, including rejection of ambiguous broadcasts, runtime constants, multi-consumer producers, shared module call sites, and `get_attr` observers;
 - multi-stream vectorization (including ConvTranspose2d + GroupNorm, `interpolate`, and `grid_sample` stems), loop hoisting, and the dual-rate runner;
-- exact metadata and Roofline cost coverage for Conv1d/2d/3d, ConvTranspose2d, grouped/depthwise convolution, GroupNorm, InstanceNorm2d, RMSNorm, `interpolate`, and `grid_sample`, including declared dynamic dimensions;
+- exact metadata and deterministic FLOP/byte cost coverage for Conv1d/2d/3d, ConvTranspose2d, grouped/depthwise convolution, GroupNorm, InstanceNorm2d, RMSNorm, `interpolate`, and `grid_sample`, including declared dynamic dimensions;
 - ONNX export, QDQ lowering, custom-plugin export, EP audits, and ONNX Runtime parity;
 - capability-gated export: BF16 Conv refusal on every profile, BF16 Linear accepted only on a profile that declares BF16 matmul (and rejected on generic ORT CPU / `openvino_cpu()` before `torch.onnx.export`), raw `nn.Conv2d`/`nn.Linear` BF16 parameters rejected by the post-export graph audit before any artifact is written (including constant weights and control-flow subgraphs), FP16 Conv/Linear refusal on profiles without that dtype, QOperator-only refusal of QDQ graphs, output Q/DQ emission, `require_fused_int8` warnings when fusion cannot be enforced, and a ResNet-18 static-INT8 fusion audit (`QLinearConv` coverage, zero unfused Q/DQ, ORT parity) plus the portable generic-profile path and `require_fused_int8` refusal/tolerance branches;
 - external-data export: the automatic switch at the materialized-size boundary, explicit force and disable, exact weight round-trip through the `.onnx.data` sidecar, rejection without an output path and for custom-plugin exports, and a subprocess probe that exports a real 2.05 GiB fp32 Linear to `.onnx` + `.onnx.data` and asserts the ONNX checker, external initializer locations, ONNX Runtime parity, peak RSS, and elapsed time;

@@ -113,14 +113,14 @@ def test_estimate_node_cost_for_modules() -> None:
 
     propagate_metadata(lin_gm, (x,))
     lin_node = next(n for n in lin_gm.graph.nodes if n.op == "call_module")
-    flops, mem, latency = model.estimate_node_cost(lin_node, dict(lin_gm.named_modules()))
+    flops, mem = model.estimate_node_cost(lin_node, dict(lin_gm.named_modules()))
     assert flops == 2 * 4 * 8 * 16
-    assert mem > 0 and latency > 0
+    assert mem > 0
 
     conv_gm = fx.symbolic_trace(nn.Sequential(nn.Conv2d(4, 8, 3, padding=1)))
     propagate_metadata(conv_gm, (torch.randn(2, 4, 8, 8),))
     conv_node = next(n for n in conv_gm.graph.nodes if n.op == "call_module")
-    conv_flops, _, _ = model.estimate_node_cost(conv_node, dict(conv_gm.named_modules()))
+    conv_flops, _ = model.estimate_node_cost(conv_node, dict(conv_gm.named_modules()))
     assert conv_flops == 2 * 2 * 8 * 8 * 8 * 4 * 3 * 3
 
     # Missing module metadata falls through to a zero-FLOP estimate.
@@ -128,7 +128,7 @@ def test_estimate_node_cost_for_modules() -> None:
 
     # Placeholders and get_attr nodes cost nothing.
     placeholder = next(n for n in lin_gm.graph.nodes if n.op == "placeholder")
-    assert model.estimate_node_cost(placeholder, {}) == (0.0, 0.0, 0.0)
+    assert model.estimate_node_cost(placeholder, {}) == (0.0, 0.0)
 
 
 def test_estimate_node_cost_for_attention_and_norms() -> None:
@@ -149,7 +149,7 @@ def test_estimate_node_cost_for_attention_and_norms() -> None:
 
         propagate_metadata(gm, (torch.randn(*shape),))
         node = next(n for n in gm.graph.nodes if n.op == "call_module")
-        flops, _, _ = model.estimate_node_cost(node, dict(gm.named_modules()))
+        flops, _ = model.estimate_node_cost(node, dict(gm.named_modules()))
         assert flops > 0
 
     ln_gm = fx.symbolic_trace(nn.Sequential(nn.LayerNorm(8)))
@@ -275,7 +275,7 @@ def test_estimate_node_cost_for_cost_only_registered_ops() -> None:
 
     # addmm: matmul FLOPs of the last two operands (bias first), and the
     # default read-inputs + write-output memory.
-    flops, mem, _ = model.estimate_node_cost(addmm_node, modules)
+    flops, mem = model.estimate_node_cost(addmm_node, modules)
     assert flops == model.matmul_flops((4, 8), (8, 16)) == 2.0 * 4 * 16 * 8
     assert mem == (16 + 32 + 128 + 64) * 4
 
@@ -288,12 +288,12 @@ def test_estimate_node_cost_for_cost_only_registered_ops() -> None:
     # Metadata-only selection/view ops: zero FLOPs, 15% of the output bytes
     # (split/chunk output = first chunk of the (16,) input).
     for node, out_numel in ((getitem_node, 16), (split_node, 8), (chunk_node, 8)):
-        flops, mem, _ = model.estimate_node_cost(node, modules)
+        flops, mem = model.estimate_node_cost(node, modules)
         assert flops == 0.0
         assert mem == out_numel * 4 * 0.15
 
     # clone: full read + write copy, no arithmetic.
-    flops, mem, _ = model.estimate_node_cost(clone_node, modules)
+    flops, mem = model.estimate_node_cost(clone_node, modules)
     assert flops == 0.0
     assert mem == (4 * 16 + 4 * 16) * 4
 
@@ -436,7 +436,7 @@ def test_estimate_node_cost_registry_fallbacks_and_degenerate_calls() -> None:
         if node.op in ("call_function", "call_method"):
             by_name.setdefault(getattr(node.target, "__name__", node.target), node)
     for name in ("relu", "sigmoid"):
-        flops, mem, _ = model.estimate_node_cost(by_name[name], {})
+        flops, mem = model.estimate_node_cost(by_name[name], {})
         assert flops == 64.0
         assert mem == (64 + 64) * 4
 
@@ -458,7 +458,7 @@ def test_estimate_node_cost_registry_fallbacks_and_degenerate_calls() -> None:
     graph.output((mm, lin, addmm))
     fx.GraphModule(nn.Module(), graph)
     for node in (mm, lin, addmm):
-        flops, mem, _ = model.estimate_node_cost(node, {})
+        flops, mem = model.estimate_node_cost(node, {})
         assert flops == 0.0
         assert mem > 0.0
 
@@ -476,7 +476,7 @@ def test_estimate_node_cost_registry_fallbacks_and_degenerate_calls() -> None:
     am2.meta["markat_dtype"] = torch.float32
     graph2.output(am2)
     fx.GraphModule(nn.Module(), graph2)
-    flops, _, _ = model.estimate_node_cost(am2, {})
+    flops, _ = model.estimate_node_cost(am2, {})
     assert flops == 2.0 * 4 * 16 * 8
 
     # Boundary: a node with no metadata at all estimates zero bytes.
@@ -485,7 +485,7 @@ def test_estimate_node_cost_registry_fallbacks_and_degenerate_calls() -> None:
     bare = graph3.call_function(operator.getitem, (bare_in, 0))
     graph3.output(bare)
     fx.GraphModule(nn.Module(), graph3)
-    flops, mem, _ = model.estimate_node_cost(bare, {})
+    flops, mem = model.estimate_node_cost(bare, {})
     assert flops == 0.0
     assert mem == 0.0
 
@@ -500,8 +500,39 @@ def test_evaluate_graph_aggregates() -> None:
     assert stats.num_call_ops == 3
     assert stats.estimated_flops > 0
     assert stats.parameter_bytes > 0
-    assert stats.estimated_latency_ms > 0
+    assert stats.estimated_mem_bytes > 0
     assert math.isfinite(stats.estimated_flops)
+
+
+def test_cost_estimates_do_not_depend_on_hardware_profile() -> None:
+    torch.manual_seed(131)
+    gm = fx.symbolic_trace(nn.Sequential(nn.Linear(8, 16), nn.ReLU(), nn.Linear(16, 4)))
+    from markat.frontend.metadata import propagate_metadata
+
+    propagate_metadata(gm, (torch.randn(4, 8),))
+
+    slow = RooflineCostModel(
+        HardwareProfile(
+            name="slow",
+            peak_tflops_fp32=0.01,
+            memory_bandwidth_gbps=1.0,
+            kernel_launch_overhead_us=500.0,
+        )
+    )
+    fast = RooflineCostModel(
+        HardwareProfile(
+            name="fast",
+            peak_tflops_fp32=1000.0,
+            memory_bandwidth_gbps=5000.0,
+            kernel_launch_overhead_us=0.01,
+        )
+    )
+    # Identical deterministic work units regardless of the declared hardware.
+    assert slow.evaluate_graph(gm) == fast.evaluate_graph(gm)
+    node = next(n for n in gm.graph.nodes if n.op == "call_module")
+    modules = dict(gm.named_modules())
+    assert slow.estimate_node_cost(node, modules) == fast.estimate_node_cost(node, modules)
+    assert slow.estimate_node_cost(node, modules)[0] > 0
 
 
 class _DynamicLinear(nn.Module):
@@ -552,10 +583,9 @@ def test_estimate_node_cost_on_detached_graph_uses_default_bindings() -> None:
     node.meta["markat_dtype"] = torch.float32
     graph.output(node)
 
-    flops, mem, latency = RooflineCostModel().estimate_node_cost(node, {})
+    flops, mem = RooflineCostModel().estimate_node_cost(node, {})
     assert flops == 32.0
     assert mem == (32 + 32) * 4
-    assert latency > 0
 
 
 def test_bindings_from_bounds_modes_and_invalid_mode() -> None:
@@ -616,7 +646,7 @@ def test_dynamic_min_typical_max_is_non_decreasing() -> None:
 
 def _module_cost(
     module: nn.Module, input_shape: tuple[int, ...]
-) -> tuple[float, float, float]:
+) -> tuple[float, float]:
     from markat.frontend.metadata import propagate_metadata
 
     gm = fx.symbolic_trace(nn.Sequential(module).eval())
@@ -646,10 +676,9 @@ def _module_cost(
 def test_conv_module_flops_are_exact(
     module: nn.Module, input_shape: tuple[int, ...], expected_flops: float
 ) -> None:
-    flops, mem, latency = _module_cost(module, input_shape)
+    flops, mem = _module_cost(module, input_shape)
     assert flops == expected_flops
     assert mem > 0
-    assert latency > 0
 
 
 @pytest.mark.parametrize(
@@ -663,14 +692,14 @@ def test_conv_module_flops_are_exact(
 def test_new_norm_modules_use_norm_flop_constant(
     module: nn.Module, input_shape: tuple[int, ...]
 ) -> None:
-    flops, mem, _ = _module_cost(module, input_shape)
+    flops, mem = _module_cost(module, input_shape)
     assert flops == 5.0 * math.prod(input_shape)
     assert mem > 0
 
 
 def _function_cost(
     module: nn.Module, example_inputs: tuple[torch.Tensor, ...], target: object
-) -> tuple[float, float, float]:
+) -> tuple[float, float]:
     from markat.frontend.metadata import propagate_metadata
 
     gm = fx.symbolic_trace(module.eval())
@@ -697,20 +726,19 @@ def test_interpolate_and_grid_sample_costs_are_work_proportional() -> None:
             return F.grid_sample(x, grid, align_corners=False)
 
     out_numel = 2 * 3 * 16 * 16
-    nearest_flops, nearest_mem, nearest_latency = _function_cost(
+    nearest_flops, nearest_mem = _function_cost(
         Nearest(), (torch.randn(2, 3, 8, 8),), F.interpolate
     )
-    bilinear_flops, bilinear_mem, bilinear_latency = _function_cost(
+    bilinear_flops, bilinear_mem = _function_cost(
         Bilinear(), (torch.randn(2, 3, 8, 8),), F.interpolate
     )
     assert nearest_flops == 1.0 * out_numel
     assert bilinear_flops == 4.0 * out_numel
     assert bilinear_flops == 4.0 * nearest_flops
     assert nearest_mem == bilinear_mem == (2 * 3 * 8 * 8 + out_numel) * 4
-    assert nearest_latency > 0 and bilinear_latency > 0
 
     grid_numel = 2 * 3 * 5 * 6
-    grid_flops, grid_mem, grid_latency = _function_cost(
+    grid_flops, grid_mem = _function_cost(
         GridSample(),
         (torch.randn(2, 3, 8, 8), torch.rand(2, 5, 6, 2) * 2 - 1),
         F.grid_sample,
@@ -719,7 +747,6 @@ def test_interpolate_and_grid_sample_costs_are_work_proportional() -> None:
     # Not the unknown-op one-flop-per-output fallback.
     assert grid_flops != 1.0 * grid_numel
     assert grid_mem > 0
-    assert grid_latency > 0
 
 
 def test_interpolate_positional_mode_and_missing_shape() -> None:

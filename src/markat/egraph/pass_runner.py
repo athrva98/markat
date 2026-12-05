@@ -199,8 +199,20 @@ def _rewrite_is_cost_monotone(
 def _make_enode_cost_fn(
     cost_model: RooflineCostModel, bindings: DimBindings | None = None
 ):
-    hw = cost_model.hw
+    """Build a deterministic per-e-node work cost.
+
+    The returned value is in *work units*: ``flops * 1e-9 + bytes * 1e-9``
+    plus a small fixed per-op term. It contains no peak-FLOPs, bandwidth, or
+    kernel-launch constant, so equality-saturation extraction depends only on
+    the graph's deterministic FLOP and byte counts, never on a hardware speed
+    assumption.
+    """
     resolved = {str(name): int(value) for name, value in (bindings or {}).items()}
+    # Deterministic scale for FLOPs and bytes. The absolute scale is arbitrary;
+    # only the flop/byte ratio affects extraction ordering.
+    work_scale = 1e-9
+    op_tiebreak = 1e-5
+    const_op_cost = 1e-7
 
     def cost_fn(enode: ENode, eg: EGraph) -> float:
         if enode.op in ("leaf", "scalar"):
@@ -209,7 +221,7 @@ def _make_enode_cost_fn(
         # If all arguments belong to compile-time constant e-classes, this op will be
         # constant-folded away before inference, so its runtime inference cost is ~0!
         if enode.args and all(eg.classes[eg.find(a)].meta.is_const for a in enode.args):
-            return 1e-7
+            return const_op_cost
 
         arg_metas = [eg.classes[eg.find(a)].meta for a in enode.args]
         arg_shapes = [
@@ -222,7 +234,6 @@ def _make_enode_cost_fn(
 
         flops = 0.0
         mem_bytes = 0.0
-        launch_us = hw.kernel_launch_overhead_us
 
         if enode.op == "matmul":
             s0, s1 = arg_shapes[0], arg_shapes[1]
@@ -246,23 +257,15 @@ def _make_enode_cost_fn(
                 )
                 * dt_bytes
             )
-            # Slight discount for bias-add after matmul so fused Linear (matmul + bias) is favored
-            if enode.op == "add" and len(arg_shapes) == 2 and len(arg_shapes[1]) == 1:
-                launch_us *= 0.25
         elif enode.op in ("transpose", "permute", "reshape", "contiguous"):
             out_n = _numel_from_shape(arg_shapes[0], bindings=resolved)
             flops = 0.0
             mem_bytes = float(out_n) * dt_bytes * (0.5 if enode.op == "contiguous" else 0.2)
-            launch_us *= 0.5
 
-        compute_ms = flops / (hw.peak_tflops_fp32 * 1e9)
-        mem_ms = mem_bytes / (hw.memory_bandwidth_gbps * 1e6)
-        # Use work-proportional cost (compute + memory) plus a tiny op-count tiebreaker (0.01 us)
-        # so equality saturation never inflates asymptotic FLOPs/parameters on low-rank bottlenecks!
-        op_tiebreak_ms = 0.01 * 1e-3
-        if enode.op == "add" and len(arg_shapes) == 2 and len(arg_shapes[1]) == 1:
-            op_tiebreak_ms *= 0.25
-        return compute_ms + mem_ms + op_tiebreak_ms
+        # Work-proportional cost plus a tiny per-op tiebreak so equality
+        # saturation never inflates asymptotic FLOPs/parameters on low-rank
+        # bottlenecks.
+        return (flops + mem_bytes) * work_scale + op_tiebreak
 
     return cost_fn
 
