@@ -16,7 +16,7 @@ from markat.config import SimplificationConfig
 from markat.cost_model import RooflineCostModel
 from markat.egraph.pass_runner import _cleanup_unused_submodules_and_buffers, run_egraph_simplification
 from markat.frontend.ingest import ingest_model
-from markat.frontend.metadata import propagate_metadata
+from markat.frontend.metadata import propagate_metadata, propagate_region_metadata
 from markat.ir import canonicalize_graph
 from markat.ir.regions import transform_regions
 from markat.passes.folding import fold_affine_norms, fold_constants
@@ -71,12 +71,15 @@ class MarkatSimplifier:
 
         Regions receive symbolic metadata only: the outer example inputs belong
         to the outer graph and cannot be passed to a branch whose arguments are
-        a different invariant signature. E-graph saturation, quantization,
-        multi-stream batching, and horizontal fusion stay at the top level in
-        this slice; only local, argument-preserving rewrites run here.
+        a different invariant signature. Exact ``tensor_meta``/``val`` recorded
+        by ``torch.export`` is preserved, so layout and negative-dimension
+        canonicalization uses the branch's real rank. E-graph saturation,
+        quantization, multi-stream batching, and horizontal fusion stay at the
+        top level in this slice; only local, argument-preserving rewrites run
+        here.
         """
         events: list[RewriteEvent] = []
-        propagate_metadata(sub_gm)
+        propagate_region_metadata(sub_gm)
         events.extend(canonicalize_graph(sub_gm))
         events.extend(
             eliminate_identities_and_cse(sub_gm, enable_cse=self.config.algebraic.enable_cse)

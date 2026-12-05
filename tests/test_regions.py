@@ -7,11 +7,15 @@ import warnings
 import torch
 import torch.fx as fx
 import torch.nn as nn
+import sympy
 from torch._higher_order_ops.scan import scan
+from torch._higher_order_ops.while_loop import while_loop
 
 import markat
 from markat.config import QuantizationConfig, SimplificationConfig
 from markat.frontend.ingest import ingest_model
+from markat.frontend.metadata import propagate_region_metadata
+from markat.ir import canonicalize_graph
 from markat.ir.regions import (
     _region_kind,
     _resolve_subgraph,
@@ -280,7 +284,8 @@ def test_region_kind_matching() -> None:
     def scan(*args: object) -> None:
         return None
 
-    assert _region_kind(graph.call_function(scan, (placeholder,))) == "scan"
+    # A plain callable named like a higher-order op is not a region target.
+    assert _region_kind(graph.call_function(scan, (placeholder,))) is None
 
     class _BareName:
         __name__ = "custom"
@@ -421,6 +426,220 @@ def test_transform_regions_recompiles_mutation_without_events() -> None:
         expected = model(pred, x)
         actual = gm(pred, x)
     assert torch.allclose(expected, actual, atol=1e-5)
+
+
+def _canonical_gm(target, extra_args: tuple[object, ...], shape: tuple[object, ...]):
+    """A one-op graph whose placeholder carries ``shape`` as ``markat_shape``."""
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    x.meta["markat_shape"] = shape
+    x.meta["markat_dtype"] = torch.float32
+    graph.output(graph.call_function(target, (x, *extra_args)))
+    return fx.GraphModule(nn.Module(), graph)
+
+
+def test_canonicalize_requires_concrete_rank_for_layout_rewrites() -> None:
+    symbolic_shape = (sympy.Symbol("s0", integer=True, positive=True), 3, 4, 5)
+    cases = [
+        (torch.ops.aten.transpose.int, (-1, -2), torch.transpose),
+        (torch.ops.aten.permute.default, ([-2, -1, 0, 1],), torch.permute),
+        (torch.ops.aten.flatten.using_ints, (), torch.flatten),
+        (torch.ops.aten.split.Tensor, (2, -1), torch.split),
+        (torch.ops.aten.chunk.default, (2, -1), torch.split),
+    ]
+    for target, extra_args, expected in cases:
+        symbolic = _canonical_gm(target, extra_args, symbolic_shape)
+        assert canonicalize_graph(symbolic) == []
+        assert all(node.target is not expected for node in symbolic.graph.nodes)
+
+        concrete = _canonical_gm(target, extra_args, (2, 3, 4, 5))
+        assert canonicalize_graph(concrete)
+        assert any(node.target is expected for node in concrete.graph.nodes)
+
+
+class _CondTransposeRank4(nn.Module):
+    def forward(self, pred: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+        return torch.cond(
+            pred,
+            lambda t: t.detach().transpose(-1, -2) + 0.5,
+            lambda t: t.detach().permute(0, 1, 3, 2) + 0.5,
+            (x,),
+        )
+
+
+def test_cond_rank4_transpose_and_permute_use_exact_rank() -> None:
+    torch.manual_seed(5)
+    model = _CondTransposeRank4().eval()
+    x = torch.arange(120, dtype=torch.float32).reshape(2, 3, 4, 5)
+    pred = torch.tensor(True)
+    ep = torch.export.export(model, (pred, x), strict=False)
+
+    gm, report = _simplify_ep(ep, (pred, x))
+
+    transposes = [
+        node for node in gm.true_graph_0.graph.nodes if node.target is torch.transpose
+    ]
+    assert len(transposes) == 1
+    assert transposes[0].args[1:] == (3, 2)
+
+    permutes = [node for node in gm.false_graph_0.graph.nodes if node.target is torch.permute]
+    assert len(permutes) == 1
+    assert permutes[0].args[1] == (0, 1, 3, 2)
+
+    assert _region_events(report, "cond")
+    with torch.no_grad():
+        for value in (True, False):
+            expected = model(torch.tensor(value), x)
+            actual = gm(torch.tensor(value), x)
+            assert expected.shape == actual.shape == (2, 3, 5, 4)
+            assert torch.allclose(expected, actual, atol=1e-5)
+
+
+class _CondFlattenRank4(nn.Module):
+    def forward(self, pred: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+        return torch.cond(
+            pred,
+            lambda t: t.detach().flatten() + 0.5,
+            lambda t: t.detach().reshape(-1) + 0.5,
+            (x,),
+        )
+
+
+def test_cond_rank4_flatten_uses_exact_rank() -> None:
+    torch.manual_seed(6)
+    model = _CondFlattenRank4().eval()
+    x = torch.arange(120, dtype=torch.float32).reshape(2, 3, 4, 5)
+    pred = torch.tensor(True)
+    ep = torch.export.export(model, (pred, x), strict=False)
+
+    gm, report = _simplify_ep(ep, (pred, x))
+
+    flattens = [node for node in gm.true_graph_0.graph.nodes if node.target is torch.flatten]
+    assert len(flattens) == 1
+    assert flattens[0].args[1:] == (0, 3)
+
+    assert _region_events(report, "cond")
+    with torch.no_grad():
+        for value in (True, False):
+            expected = model(torch.tensor(value), x)
+            actual = gm(torch.tensor(value), x)
+            assert expected.shape == actual.shape == (120,)
+            assert torch.allclose(expected, actual, atol=1e-5)
+
+
+def test_region_metadata_prefers_exact_export_metadata() -> None:
+    model = _CondTransposeRank4().eval()
+    x = torch.arange(120, dtype=torch.float32).reshape(2, 3, 4, 5)
+    ep = torch.export.export(model, (torch.tensor(True), x), strict=False)
+
+    branch = ep.module().true_graph_0
+    propagate_region_metadata(branch)
+    placeholder = next(node for node in branch.graph.nodes if node.op == "placeholder")
+    assert placeholder.meta["markat_shape"] == (2, 3, 4, 5)
+    assert placeholder.meta["markat_dtype"] == torch.float32
+
+    # ``val`` is used when ``tensor_meta`` is absent.
+    graph = fx.Graph()
+    val_node = graph.placeholder("x")
+    val_node.meta["val"] = torch.zeros(2, 3, 4, 5)
+    graph.output(val_node)
+    val_gm = fx.GraphModule(nn.Module(), graph)
+    propagate_region_metadata(val_gm)
+    val_placeholder = next(node for node in val_gm.graph.nodes if node.op == "placeholder")
+    assert val_placeholder.meta["markat_shape"] == (2, 3, 4, 5)
+
+    # Nodes without exact metadata still receive a symbolic fallback shape.
+    plain_graph = fx.Graph()
+    plain_node = plain_graph.placeholder("x")
+    plain_graph.output(plain_node)
+    plain_gm = fx.GraphModule(nn.Module(), plain_graph)
+    propagate_region_metadata(plain_gm)
+    plain_placeholder = next(node for node in plain_gm.graph.nodes if node.op == "placeholder")
+    assert len(plain_placeholder.meta["markat_shape"]) == 2
+
+    # A call_module node with exact metadata keeps it too.
+    module_graph = fx.Graph()
+    module_x = module_graph.placeholder("x")
+    module_call = module_graph.call_module("lin", (module_x,))
+    module_graph.output(module_call)
+    module_root = nn.Module()
+    module_root.add_module("lin", nn.Linear(4, 4))
+    module_gm = fx.GraphModule(module_root, module_graph)
+    module_call.meta["tensor_meta"] = torch.zeros(2, 4)
+    propagate_region_metadata(module_gm)
+    assert module_call.meta["markat_shape"] == (2, 4)
+
+
+def test_while_loop_regions_discovered_and_transformed() -> None:
+    def cond_fn(carry: torch.Tensor, i: torch.Tensor) -> torch.Tensor:
+        return i.detach() < 5
+
+    def body_fn(carry: torch.Tensor, i: torch.Tensor):
+        return carry.detach() + 1.0, i + 1
+
+    class _WhileLoopModel(nn.Module):
+        def forward(self, carry: torch.Tensor, i: torch.Tensor):
+            return while_loop(cond_fn, body_fn, (carry, i))
+
+    carry = torch.zeros(3)
+    i = torch.tensor(0)
+    ep = torch.export.export(_WhileLoopModel().eval(), (carry, i), strict=False)
+    gm = ingest_model(ep)
+
+    assert describe_regions(gm) == [
+        "while_loop(while_loop_cond_graph_0, while_loop_body_graph_0)"
+    ]
+
+    visited: list[fx.GraphModule] = []
+
+    def _record(subgraph: fx.GraphModule):
+        visited.append(subgraph)
+        return None
+
+    assert transform_regions(gm, _record) == []
+    assert visited == [gm.while_loop_cond_graph_0, gm.while_loop_body_graph_0]
+
+    simplified, report = _simplify_ep(ep, (carry, i))
+    for name in ("while_loop_cond_graph_0", "while_loop_body_graph_0"):
+        assert _DETACH_NAME not in _node_targets(getattr(simplified, name))
+    assert len(_region_events(report, "while_loop")) == 2
+
+    with torch.no_grad():
+        expected = _WhileLoopModel().eval()(carry, i)
+        actual = simplified(carry, i)
+    for expected_tensor, actual_tensor in zip(expected, actual):
+        assert torch.allclose(expected_tensor, actual_tensor, atol=1e-5)
+
+
+def test_transform_regions_recompiles_args_change_without_node_change() -> None:
+    torch.manual_seed(7)
+
+    class _AddTwo(nn.Module):
+        def forward(self, pred: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+            return torch.cond(
+                pred,
+                lambda t: t.detach() + 2.0,
+                lambda t: t.detach() + 3.0,
+                (x,),
+            )
+
+    model = _AddTwo().eval()
+    x = torch.randn(3)
+    pred = torch.tensor(True)
+    gm = ingest_model(torch.export.export(model, (pred, x), strict=False))
+
+    def _change_constants(subgraph: fx.GraphModule):
+        # Same node objects, same node set; only the constant operand changes.
+        for node in subgraph.graph.nodes:
+            if node.op == "call_function" and node.target is torch.ops.aten.add.Tensor:
+                node.args = (node.args[0], 7.0)
+        return None
+
+    assert transform_regions(gm, _change_constants) == []
+
+    with torch.no_grad():
+        assert torch.allclose(gm(pred, x), x + 7.0, atol=1e-5)
+        assert torch.allclose(gm(torch.tensor(False), x), x + 7.0, atol=1e-5)
 
 
 def test_transform_regions_noop_on_plain_graph_and_seen_guard() -> None:

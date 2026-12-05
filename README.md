@@ -190,10 +190,10 @@ flowchart LR
 |---|---|---|
 | Ingest | `ingest_model` | Normalizes FX, TorchScript, and `torch.export` programs into an eval-mode `GraphModule` with cloned state. |
 | Metadata | `propagate_metadata` | Concrete `ShapeProp` when inputs exist; symbolic shape and constant-provenance propagation otherwise, including exact Conv1d/2d/3d, ConvTranspose2d, grouped/depthwise convolution, GroupNorm/InstanceNorm2d/RMSNorm, `interpolate`, and `grid_sample` shapes. |
-| Canonicalize | `canonicalize_graph` | Rewrites layout, selection, and copy `call_method` nodes and `torch.ops.aten.*` overloads (`view`, `reshape`, `transpose`, `permute`, `flatten`, `split`, `chunk`, `contiguous`, `clone`) onto one canonical `call_function` sequence with positive axis indices where the rank is known, and elides inference `detach` and no-op `contiguous` nodes. |
+| Canonicalize | `canonicalize_graph` | Rewrites layout, selection, and copy `call_method` nodes and `torch.ops.aten.*` overloads (`view`, `reshape`, `transpose`, `permute`, `flatten`, `split`, `chunk`, `contiguous`, `clone`) onto one canonical `call_function` sequence with positive axis indices where the rank is known, and elides inference `detach` and no-op `contiguous` nodes. Rank-dependent normalization requires an all-integer concrete rank; symbolic shapes are left untouched. |
 | Stream batching | `vectorize_isomorphic_streams` | Packs independent identical sensor stems into one batched op and re-splits the result. Covers ConvTranspose2d, GroupNorm, InstanceNorm2d, RMSNorm, `interpolate`, and `grid_sample` (a dedicated path batches both its input and grid tensors). |
 | Attention | `_try_specialize_mha`, `_try_specialize_functional_sdpa`, `_try_specialize_decomposed_baddbmm_attention` | Block-sparse, causal, or unmasked SDPA with static mask schedules. |
-| Regions | `discover_regions`, `transform_regions` | Recursively canonicalizes and simplifies the nested `GraphModule` programs behind `torch.cond`, `scan`, and `while_loop`. Outer operands, including captured tensor arguments, are left untouched; unrolling and backend region lowering are later slices. |
+| Regions | `discover_regions`, `transform_regions` | Recursively canonicalizes and simplifies the nested `GraphModule` programs behind `torch.cond`, `scan`, and `while_loop`, preserving the exact `tensor_meta` ranks recorded by `torch.export`. Outer operands, including captured tensor arguments, are left untouched; unrolling and backend region lowering are later slices. |
 | Algebra | `run_egraph_simplification` | Saturates matmul associativity, distributivity, scale absorption, and layout algebra; extracts the lowest-cost equivalent DAG. |
 | Cleanup | `fold_constants`, `fold_affine_norms`, `fuse_horizontal_linears`, `eliminate_identities_and_cse` | Compile-time constants, fused Conv/ConvTranspose + BatchNorm and norm affines, per-channel affine chains, sibling GEMMs, and dead/duplicate nodes. |
 | Weights | `_try_specialize_structured_weights` | `BlockDiagonalLinear` and `LowRankLinear` replacements. |
@@ -239,7 +239,7 @@ The demos build representative Transformer and four-camera DiT policies, run the
 python -m pytest -q --cov=markat --cov-branch --cov-report=term-missing
 ```
 
-The suite contains **416 tests** and reports **96.9% branch coverage** locally. CI runs it on Linux with Python 3.10 and 3.12 and on Windows with Python 3.12, publishes the per-module table to the job summary, and uploads `coverage.xml`. `[tool.coverage.report] fail_under` is the ratchet floor; raise it as the suite grows. A `policy` job enforces the floor, rejects new skip/xfail markers and workflow bypasses, and requires tests for executable source changes; the Linux Python 3.12 job enforces 95% patch coverage with `diff-cover`.
+The suite contains **422 tests** and reports **96.9% branch coverage** locally. CI runs it on Linux with Python 3.10 and 3.12 and on Windows with Python 3.12, publishes the per-module table to the job summary, and uploads `coverage.xml`. `[tool.coverage.report] fail_under` is the ratchet floor; raise it as the suite grows. A `policy` job enforces the floor, rejects new skip/xfail markers and workflow bypasses, and requires tests for executable source changes; the Linux Python 3.12 job enforces 95% patch coverage with `diff-cover`.
 
 What the tests cover:
 
@@ -247,7 +247,7 @@ What the tests cover:
 - cross-frontend canonical-sequence equality: equivalent models ingested through `symbolic_trace`, `torch.export`, and ScriptModule produce the same canonical node sequence with numerical parity;
 - every rewrite rule, including negative cases and cost-model rejection;
 - mask analysis, all attention specializations, and dynamic-sequence fallbacks;
-- higher-order control-flow regions: `torch.cond` branch and `scan` combine-body simplification with numerical parity, captured tensor operands preserved as outer arguments, recursive nested-region traversal, idempotence, and defensive skipping of unresolved or non-graph subgraph attributes;
+- higher-order control-flow regions: `torch.cond` branch, `scan` combine-body, and `while_loop` cond/body simplification with numerical parity, exact rank preservation for rank>2 `transpose`/`flatten`/`permute`/`split`/`chunk` (and symbolic-rank refusal), captured tensor operands preserved as outer arguments, recursive nested-region traversal, idempotence, and defensive skipping of unresolved or non-graph subgraph attributes;
 - every quantization module, packing format, planner path, and guardrail upgrade;
 - exact numerical acceptance for ResNet bottleneck, ConvNeXt, UNet `ConvTranspose2d + BatchNorm`, LLaMA/VLA `RMSNorm -> QKV`, and per-channel Conv/Linear affine chains, including rejection of ambiguous broadcasts, runtime constants, multi-consumer producers, shared module call sites, and `get_attr` observers;
 - multi-stream vectorization (including ConvTranspose2d + GroupNorm, `interpolate`, and `grid_sample` stems), loop hoisting, and the dual-rate runner;

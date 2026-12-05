@@ -58,8 +58,10 @@ def _region_kind(node: fx.Node) -> str | None:
 
     Matching is deliberately tolerant: a target is recognized by object
     identity against ``torch.ops.higher_order``, by its exported string form
-    (``"torch.ops.higher_order.cond"``), by a bare ``str(target)`` name, and by
-    ``__name__`` for hand-built or wrapped callables.
+    (``"torch.ops.higher_order.cond"``), and by an exact bare ``str(target)``
+    (``"cond"``/``"scan"``/``"while_loop"``) for synthetic or wrapped ops.
+    Plain Python callables are not matched by ``__name__`` alone, so a user
+    function called ``scan`` is not mistaken for a control-flow region.
     """
     if node.op != "call_function":
         return None
@@ -75,9 +77,6 @@ def _region_kind(node: fx.Node) -> str | None:
         candidate = text.rsplit(".", 1)[-1]
         if candidate in _REGION_KINDS:
             return candidate
-    name = getattr(target, "__name__", None)
-    if name in _REGION_KINDS:
-        return name
     return None
 
 
@@ -200,8 +199,9 @@ def transform_regions(
     Returned events are re-emitted with a ``[region <kind> <name>]`` prefix so
     the report attributes them to the nested program that produced them.
 
-    A nested graph is recompiled when the transform changed its nodes but did
-    not refresh its generated code itself. With ``recursive=True`` the same
+    A nested graph is recompiled after every transform call, so a transform
+    that retargets a node or changes its args/kwargs without changing the node
+    set cannot leave stale generated code. With ``recursive=True`` the same
     transform is then applied to regions nested inside that program. Shared
     modules are visited once, which also makes a cyclic attribute layout safe.
     """
@@ -213,14 +213,13 @@ def transform_regions(
     events: list[RewriteEvent] = []
     for region in discover_regions(gm):
         for name, subgraph in region.subgraphs:
-            before_nodes = tuple(subgraph.graph.nodes)
-            before_code = getattr(subgraph, "_code", None)
             produced = transform(subgraph)
             if produced is not None:
                 events.extend(_qualify(event, region, name) for event in produced)
-            changed = tuple(subgraph.graph.nodes) != before_nodes
-            if changed and getattr(subgraph, "_code", None) is before_code:
-                subgraph.recompile()
+            # Refresh the generated code unconditionally: a transform may
+            # retarget a node or change its args/kwargs without changing the
+            # node set, and returning None must not leave stale code behind.
+            subgraph.recompile()
             if recursive:
                 events.extend(
                     transform_regions(subgraph, transform, recursive=True, _seen=seen)
