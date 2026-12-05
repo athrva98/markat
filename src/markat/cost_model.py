@@ -6,15 +6,14 @@
 from __future__ import annotations
 
 import math
-import operator
 from typing import Any
 
 import torch
 import torch.fx as fx
 import torch.nn as nn
-import torch.nn.functional as F
 
 from markat.config import HardwareProfile
+from markat.ir.ops_registry import lookup_op
 from markat.report import GraphStats
 
 
@@ -189,24 +188,25 @@ class RooflineCostModel:
                     flops = float(_numel_from_shape(out_shape))
 
         elif node.op in ("call_function", "call_method"):
-            target = node.target
-            target_name = getattr(target, "__name__", str(target))
-            if target in (torch.matmul, torch.bmm, torch.mm, operator.matmul) or target_name in (
-                "matmul",
-                "bmm",
-                "mm",
-                "addmm",
-            ):
-                if target_name == "addmm" and len(in_shapes) >= 3:
+            # Registry-driven classification: resolve the target through the
+            # canonical operator registry (identity-keyed for call_function
+            # targets, name-keyed for call_method) and dispatch on the
+            # canonical descriptor name. Formulas, guard order, and the
+            # unknown-op fallback are identical to the pre-registry
+            # name-string classification this replaces.
+            descriptor = lookup_op(node)
+            op_name = descriptor.name if descriptor is not None else None
+            if op_name in ("matmul", "mm", "bmm", "addmm"):
+                if op_name == "addmm" and len(in_shapes) >= 3:
                     flops = self.matmul_flops(in_shapes[1], in_shapes[2])
                 elif len(in_shapes) >= 2:
                     flops = self.matmul_flops(in_shapes[0], in_shapes[1])
-            elif target is F.linear or target_name == "linear":
+            elif op_name == "linear":
                 if len(in_shapes) >= 2:
                     batch_tokens = math.prod(in_shapes[0][:-1])
                     out_f, in_f = in_shapes[1][0], in_shapes[1][1]
                     flops = 2.0 * batch_tokens * in_f * out_f
-            elif target is F.scaled_dot_product_attention or "scaled_dot_product_attention" in target_name:
+            elif op_name == "scaled_dot_product_attention":
                 if len(in_shapes) >= 3 and len(in_shapes[0]) == 4:
                     bsz, heads, seq_q, head_dim = in_shapes[0]
                     seq_k = in_shapes[1][2]
@@ -214,11 +214,11 @@ class RooflineCostModel:
                     causal_factor = 0.5 if is_causal and seq_q == seq_k else 1.0
                     flops = 4.0 * bsz * heads * seq_q * seq_k * head_dim * causal_factor
                     # Flash/fused SDPA avoids materializing SxS intermediate score matrix in HBM!
-            elif target_name in ("reshape", "view", "transpose", "permute", "getitem", "split", "chunk"):
+            elif op_name in ("reshape", "view", "transpose", "permute", "getitem", "split", "chunk"):
                 # Metadata-only view operations unless materialization happens; charge small memory/launch cost
                 flops = 0.0
                 mem_bytes = float(out_bytes) * 0.15
-            elif target_name in ("contiguous", "clone"):
+            elif op_name in ("contiguous", "clone"):
                 flops = 0.0
                 mem_bytes = float(in_bytes + out_bytes)
             else:

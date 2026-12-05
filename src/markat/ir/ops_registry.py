@@ -1,26 +1,35 @@
 # Copyright 2026 Athrva Pandhare
 # SPDX-License-Identifier: Apache-2.0
 
-"""Canonical operator registry for Markat's algebraic IR (ticket MKT-101, slice 1).
+"""Canonical operator registry for Markat's algebraic IR (ticket MKT-101).
 
 Single source of truth mapping the FX ``call_function`` and ``call_method``
 targets handled by the algebraic lifting gate
-(``markat.egraph.pass_runner._is_algebraic_node``) to immutable canonical
-:class:`OpDescriptor` entries, replacing ``getattr(target, "__name__", ...)``
-string heuristics with typed lookups.
+(``markat.egraph.pass_runner._is_algebraic_node``) and the Roofline cost
+model (``markat.cost_model.RooflineCostModel.estimate_node_cost``) to
+immutable canonical :class:`OpDescriptor` entries, replacing
+``getattr(target, "__name__", ...)`` string heuristics with typed lookups.
 
-Deliberate slice-1 limits:
+Deliberate slice limits:
 
 - Only function and method call forms are registered. ``call_module`` targets
-  (``nn.Linear``) are resolved by the lifting pass against its module table.
-- ``arity`` and the FLOP/memory callables are descriptive metadata for later
-  slices (graph canonicalization, cost-model wiring). The lifting gate
-  consults only target membership, so its boolean behaviour is identical to
-  the pre-registry implementation.
+  (``nn.Linear``) are resolved by the lifting pass against its module table,
+  and ATen overloads (``torch.ops.aten.*``) are left for a later slice.
+- ``arity`` and the FLOP/memory callables are descriptive metadata. The
+  lifting gate consults only target membership and ``liftable``, and the
+  cost model dispatches on the canonical name while keeping its own
+  formulas as the latency authority.
 - Layout ops (``t``, ``transpose``, ``permute``, ``reshape``, ``view``)
-  intentionally have no ``mem_bytes_fn`` in this slice: they are strided
-  views that move no data; ``contiguous`` is the only layout op that
-  materializes and models its copy.
+  intentionally have no ``mem_bytes_fn``: they are strided views that move
+  no data; ``contiguous`` is the only layout op that materializes and
+  models its copy.
+
+Slice-3 addition: :attr:`OpDescriptor.liftable` separates the algebraic ops
+(the gate's fixed accepted set) from cost-only descriptors the cost model
+classifies (``addmm``, ``scaled_dot_product_attention``, ``getitem``,
+``split``, ``chunk``, ``clone``). Cost-only ops never lift into the
+e-graph; they exist so the cost model resolves the same targets through
+this registry instead of ``__name__`` strings.
 """
 
 from __future__ import annotations
@@ -123,13 +132,26 @@ def _matmul_mem_bytes(shapes: Sequence[ShapeArg], dtype_bytes: int) -> float:
     )
 
 
+def _addmm_flops(shapes: Sequence[ShapeArg]) -> float:
+    """``addmm`` contracts its last two operands: ``input + mat1 @ mat2``.
+
+    Mirrors the cost model's addmm rule for the canonical 3-input form: the
+    first shape is the broadcast bias/input and only ``shapes[1]`` and
+    ``shapes[2]`` participate in the contraction. Fewer than three shapes
+    model no contraction (the cost model keeps its own 2-input fallback).
+    """
+    if len(shapes) < 3:
+        return 0.0
+    return _matmul_flops((shapes[1], shapes[2]))
+
+
 def _zero_flops(shapes: Sequence[ShapeArg]) -> float:
-    """Layout ops execute no arithmetic."""
+    """Layout, selection, and copy ops execute no arithmetic."""
     return 0.0
 
 
 def _copy_mem_bytes(shapes: Sequence[ShapeArg], dtype_bytes: int) -> float:
-    """``contiguous()`` materializes a dense copy: read + write every element."""
+    """``contiguous()``/``clone`` materialize a dense copy: read + write every element."""
     numel = _numel(shapes[0]) if shapes else 0
     return 2.0 * numel * dtype_bytes
 
@@ -180,6 +202,10 @@ class OpDescriptor:
             batching (``transpose``, ``permute``, ``reshape``, ``view``).
         pure: No side effects, no in-place mutation, deterministic.
         layout_only: Changes layout/shape/strides but never element values.
+        liftable: Eligible for algebraic lifting into the e-graph. ``False``
+            marks cost-only descriptors: registered so the cost model can
+            resolve the target, but opaque to the lifting gate, whose
+            accepted set is unchanged.
         flops_fn: Op-intrinsic FLOP estimate from input shapes; ``None`` when
             not modelled in this slice (``linear`` is canonically matmul+add).
         mem_bytes_fn: Op-intrinsic bytes-moved estimate from input shapes and
@@ -194,6 +220,7 @@ class OpDescriptor:
     batch_equivariant: bool = False
     pure: bool = True
     layout_only: bool = False
+    liftable: bool = True
     flops_fn: FlopsFn | None = None
     mem_bytes_fn: MemBytesFn | None = None
 
@@ -331,6 +358,71 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
         function_targets=(F.linear,),
         arity=(2, 3),
         batch_equivariant=True,
+    ),
+    # ------------------------------------------------------------------
+    # Cost-only descriptors (liftable=False): the Roofline cost model
+    # classifies these targets, but they stay opaque to the e-graph
+    # lifting gate, so the gate's accepted set is exactly the slice-1
+    # set above. Intrinsic FLOP/memory metadata is attached only where
+    # it is derivable from input shapes alone.
+    # ------------------------------------------------------------------
+    OpDescriptor(
+        # torch.addmm(input, mat1, mat2) and the Tensor.addmm method
+        # spelling (self + mat1 @ mat2); the pre-registry cost model
+        # classified both by their shared "addmm" name, so both forms
+        # stay classified here.
+        name="addmm",
+        function_targets=(torch.addmm,),
+        method_names=("addmm",),
+        arity=(3, 3),
+        liftable=False,
+        flops_fn=_addmm_flops,
+    ),
+    OpDescriptor(
+        # The causal factor depends on call kwargs, which the shape-only
+        # FLOP signature cannot see, and fused kernels avoid materializing
+        # the score matrix: the cost model keeps both decisions.
+        name="scaled_dot_product_attention",
+        function_targets=(F.scaled_dot_product_attention,),
+        arity=(3, None),
+        liftable=False,
+    ),
+    OpDescriptor(
+        # Selection by index: no arithmetic, and the output shape depends
+        # on the index argument, not on the input shape alone.
+        name="getitem",
+        function_targets=(operator.getitem,),
+        arity=(2, 2),
+        liftable=False,
+        flops_fn=_zero_flops,
+    ),
+    OpDescriptor(
+        name="split",
+        function_targets=(torch.split,),
+        method_names=("split",),
+        arity=(2, None),
+        liftable=False,
+        flops_fn=_zero_flops,
+    ),
+    OpDescriptor(
+        name="chunk",
+        function_targets=(torch.chunk,),
+        method_names=("chunk",),
+        arity=(2, None),
+        liftable=False,
+        flops_fn=_zero_flops,
+    ),
+    OpDescriptor(
+        # A clone copies every element without changing values: the same
+        # read + write traffic contiguous() models.
+        name="clone",
+        function_targets=(torch.clone,),
+        method_names=("clone",),
+        arity=(1, 1),
+        batch_equivariant=True,
+        liftable=False,
+        flops_fn=_zero_flops,
+        mem_bytes_fn=_copy_mem_bytes,
     ),
 )
 

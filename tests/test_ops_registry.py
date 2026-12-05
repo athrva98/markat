@@ -1,12 +1,14 @@
 # Copyright 2026 Athrva Pandhare
 # SPDX-License-Identifier: Apache-2.0
 
-"""Tests for the canonical operator registry (MKT-101 slice 1).
+"""Tests for the canonical operator registry (MKT-101).
 
 Covers registry lookups (known function/method forms, unknown-op fallback,
 non-node inputs), descriptor invariants and immutability, the FLOP/memory
-metadata callables, and boolean parity of ``_is_algebraic_node`` against a
-verbatim copy of the pre-registry implementation.
+metadata callables, the liftable/cost-only split (cost-only descriptors must
+resolve in the registry yet stay opaque to ``_is_algebraic_node``), and
+boolean parity of ``_is_algebraic_node`` against a verbatim copy of the
+pre-registry implementation.
 """
 
 from __future__ import annotations
@@ -29,6 +31,7 @@ from markat.ir import ops_registry as ops_registry_module
 from markat.ir.ops_registry import (
     _FUNCTION_TARGETS,
     _METHOD_NAMES,
+    _addmm_flops,
     _assert_unique_call_targets,
     _copy_mem_bytes,
     _elementwise_flops,
@@ -67,11 +70,19 @@ class _RegistryOps(nn.Module):
         self.act = nn.ReLU()
         self.register_buffer("w", torch.randn(16, 8))
         self.register_buffer("b", torch.randn(16))
+        self.register_buffer("wt", torch.randn(8, 16))
 
     def forward(
-        self, x: torch.Tensor, y: torch.Tensor, z: torch.Tensor
-    ) -> tuple[torch.Tensor, ...]:
+        self,
+        x: torch.Tensor,
+        y: torch.Tensor,
+        z: torch.Tensor,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+    ) -> tuple[torch.Tensor | tuple[torch.Tensor, ...], ...]:
         x3 = x.reshape(2, 2, 8)
+        proj = F.linear(x, self.wt)
         return (
             # Registered call_function forms (operator.*, torch.*, F.linear).
             x + y,
@@ -104,8 +115,21 @@ class _RegistryOps(nn.Module):
             x.reshape(2, 16),
             x.view(2, 16),
             x.contiguous(),
+            # Cost-only registered forms (liftable=False): the cost model
+            # classifies them, the lifting gate keeps them opaque.
+            torch.addmm(self.b, x, self.wt),
+            proj.addmm(x, self.wt),
+            F.scaled_dot_product_attention(q, k, v),
+            (x @ self.wt)[0],
+            torch.split(x3, 2),
+            x3.split(2, 1),
+            torch.chunk(x3, 2),
+            x3.chunk(2),
+            torch.clone(x),
+            x.clone(),
             # Registered targets carrying kwargs: the registry resolves them,
-            # the lifting gate rejects kwargs.
+            # the lifting gate rejects kwargs. (The tracer always materializes
+            # a ``dim`` kwarg for the torch.split function form.)
             torch.add(x, y, alpha=1.0),
             x.transpose(dim0=0, dim1=1),
             # Unknown ops: unknown function/method targets, and method
@@ -218,7 +242,8 @@ def test_module_type_annotations_resolve() -> None:
     assert get_type_hints(lookup_op)["node"] is object
 
 
-def test_registry_covers_exactly_the_legacy_gate_targets() -> None:
+def test_liftable_descriptors_cover_exactly_the_legacy_gate_targets() -> None:
+    """The lifting gate's accepted set stays frozen at the pre-registry targets."""
     expected_functions = {
         operator.add,
         operator.sub,
@@ -251,16 +276,46 @@ def test_registry_covers_exactly_the_legacy_gate_targets() -> None:
         "view",
         "contiguous",
     }
+    liftable = [descriptor for descriptor in OP_REGISTRY.values() if descriptor.liftable]
     registered_functions = {
-        target
-        for descriptor in OP_REGISTRY.values()
-        for target in descriptor.function_targets
+        target for descriptor in liftable for target in descriptor.function_targets
     }
     registered_methods = {
-        name for descriptor in OP_REGISTRY.values() for name in descriptor.method_names
+        name for descriptor in liftable for name in descriptor.method_names
     }
     assert registered_functions == expected_functions
     assert registered_methods == expected_methods
+
+
+def test_cost_only_descriptors_cover_the_cost_model_targets() -> None:
+    """Cost-only descriptors describe exactly the targets the cost model classifies."""
+    cost_only = [descriptor for descriptor in OP_REGISTRY.values() if not descriptor.liftable]
+    assert {descriptor.name for descriptor in cost_only} == {
+        "addmm",
+        "scaled_dot_product_attention",
+        "getitem",
+        "split",
+        "chunk",
+        "clone",
+    }
+    registered_functions = {
+        target for descriptor in cost_only for target in descriptor.function_targets
+    }
+    registered_methods = {
+        name for descriptor in cost_only for name in descriptor.method_names
+    }
+    assert registered_functions == {
+        torch.addmm,
+        F.scaled_dot_product_attention,
+        operator.getitem,
+        torch.split,
+        torch.chunk,
+        torch.clone,
+    }
+    # The Tensor.addmm method spelling was classified by the pre-registry
+    # "addmm" name match, so it stays classified; torch.split always reaches
+    # the cost model with a tracer-carried dim kwarg.
+    assert registered_methods == {"addmm", "split", "chunk", "clone"}
 
 
 def test_call_targets_are_unique_across_descriptors() -> None:
@@ -322,6 +377,18 @@ def test_equivalent_spellings_map_to_one_descriptor() -> None:
     )
     assert lookup_op(function_nodes[torch.reshape]) is lookup_op(
         method_nodes["reshape"]
+    )
+    assert lookup_op(function_nodes[torch.addmm]) is lookup_op(
+        method_nodes["addmm"]
+    )
+    assert lookup_op(function_nodes[torch.split]) is lookup_op(
+        method_nodes["split"]
+    )
+    assert lookup_op(function_nodes[torch.chunk]) is lookup_op(
+        method_nodes["chunk"]
+    )
+    assert lookup_op(function_nodes[torch.clone]) is lookup_op(
+        method_nodes["clone"]
     )
 
 
@@ -413,7 +480,11 @@ def test_keyword_bearing_nodes_are_gated_by_the_pass_not_the_registry() -> None:
         (node.op, getattr(node.target, "__name__", node.target))
         for node in kwarg_nodes
     }
-    assert kinds == {("call_function", "add"), ("call_method", "transpose")}
+    assert kinds == {
+        ("call_function", "add"),
+        ("call_method", "transpose"),
+        ("call_function", "split"),
+    }
     for node in kwarg_nodes:
         # The registry still resolves the target...
         assert lookup_op(node) is not None
@@ -439,6 +510,12 @@ def test_registry_descriptor_invariants() -> None:
         "view",
         "contiguous",
         "linear",
+        "addmm",
+        "scaled_dot_product_attention",
+        "getitem",
+        "split",
+        "chunk",
+        "clone",
     }
     for name, descriptor in OP_REGISTRY.items():
         assert descriptor.name == name
@@ -450,6 +527,7 @@ def test_registry_descriptor_invariants() -> None:
         assert isinstance(descriptor.commutative, bool)
         assert isinstance(descriptor.batch_equivariant, bool)
         assert isinstance(descriptor.layout_only, bool)
+        assert isinstance(descriptor.liftable, bool)
         assert isinstance(descriptor.pure, bool)
         assert descriptor.pure is True  # every registered op is side-effect free
 
@@ -459,6 +537,26 @@ def test_registry_semantic_flags() -> None:
     assert commutative == {"add", "mul"}
     layout_only = {name for name, d in OP_REGISTRY.items() if d.layout_only}
     assert layout_only == {"transpose", "t", "permute", "reshape", "view", "contiguous"}
+    # The liftable subset is exactly the algebraic gate's accepted set; the
+    # cost-only remainder is classified by the cost model only.
+    liftable = {name for name, d in OP_REGISTRY.items() if d.liftable}
+    assert liftable == {
+        "add",
+        "sub",
+        "mul",
+        "div",
+        "neg",
+        "matmul",
+        "mm",
+        "bmm",
+        "transpose",
+        "t",
+        "permute",
+        "reshape",
+        "view",
+        "contiguous",
+        "linear",
+    }
     batch_equivariant = {name for name, d in OP_REGISTRY.items() if d.batch_equivariant}
     assert batch_equivariant == {
         "add",
@@ -469,20 +567,43 @@ def test_registry_semantic_flags() -> None:
         "matmul",
         "contiguous",
         "linear",
+        "clone",
     }
     # Exact-rank contractions and dim-indexed layout ops are not equivariant
     # under a prepended batch dimension.
     for name in ("mm", "bmm", "transpose", "t", "permute", "reshape", "view"):
         assert OP_REGISTRY[name].batch_equivariant is False
     # Metadata modelling boundaries: layout ops cost no arithmetic,
-    # contiguous() models its dense copy, linear defers to matmul+add.
-    for name in ("transpose", "t", "permute", "reshape", "view", "contiguous"):
+    # contiguous()/clone model their dense copy, linear defers to matmul+add,
+    # and selection ops (getitem/split/chunk) do no arithmetic with output
+    # shapes that are not derivable from inputs alone.
+    for name in (
+        "transpose",
+        "t",
+        "permute",
+        "reshape",
+        "view",
+        "contiguous",
+        "clone",
+        "getitem",
+        "split",
+        "chunk",
+    ):
         assert OP_REGISTRY[name].flops_fn is not None
     assert OP_REGISTRY["view"].mem_bytes_fn is None
     assert OP_REGISTRY["contiguous"].mem_bytes_fn is not None
+    assert OP_REGISTRY["clone"].mem_bytes_fn is not None
     assert OP_REGISTRY["linear"].flops_fn is None
     assert OP_REGISTRY["linear"].mem_bytes_fn is None
     assert OP_REGISTRY["matmul"].flops_fn is not None
+    assert OP_REGISTRY["addmm"].flops_fn is not None
+    assert OP_REGISTRY["addmm"].mem_bytes_fn is None
+    # The SDPA causal factor depends on call kwargs and fused kernels avoid
+    # materializing the score matrix: both stay cost-model decisions.
+    assert OP_REGISTRY["scaled_dot_product_attention"].flops_fn is None
+    assert OP_REGISTRY["scaled_dot_product_attention"].mem_bytes_fn is None
+    for name in ("getitem", "split", "chunk"):
+        assert OP_REGISTRY[name].mem_bytes_fn is None
 
 
 def test_registry_and_descriptors_are_immutable() -> None:
@@ -555,6 +676,18 @@ def test_metadata_callables_match_cost_model_conventions() -> None:
     assert _zero_flops([(4, 8)]) == 0.0
     assert _copy_mem_bytes([(4, 8)], 4) == 2 * 32 * 4
     assert _copy_mem_bytes([], 4) == 0.0
+    # addmm: contract the last two operands (bias first), no contraction
+    # for fewer than three shapes.
+    assert _addmm_flops([(16,), (4, 8), (8, 16)]) == 2.0 * 4 * 16 * 8
+    assert _addmm_flops([(16,), (4, 8), (8, 16)]) == cost_model.matmul_flops(
+        (4, 8), (8, 16)
+    )
+    # A shapeless broadcast bias does not affect the contraction...
+    assert _addmm_flops([None, (4, 8), (8, 16)]) == 2.0 * 4 * 16 * 8
+    # ...but a shapeless contraction operand models no FLOPs.
+    assert _addmm_flops([(16,), (4, 8), None]) == 0.0
+    assert _addmm_flops([(4, 8), (8, 16)]) == 0.0
+    assert _addmm_flops([]) == 0.0
 
 
 def test_symbolic_dims_fall_back_to_nominal_size() -> None:
@@ -627,6 +760,24 @@ def test_is_algebraic_node_expected_results() -> None:
     # Method spellings of elementwise ops were never algebraic and stay so.
     for name in ("add", "sub", "mul", "div", "neg", "sigmoid"):
         assert _is_algebraic_node(method_nodes[name], modules) is False
+    # Cost-only descriptors resolve in the registry but stay opaque to the
+    # gate: the accepted set is exactly the liftable subset, for both the
+    # registry-wired gate and the verbatim pre-registry copy.
+    for target in (
+        torch.addmm,
+        F.scaled_dot_product_attention,
+        operator.getitem,
+        torch.split,
+        torch.chunk,
+        torch.clone,
+    ):
+        assert lookup_op(function_nodes[target]) is not None
+        assert _is_algebraic_node(function_nodes[target], modules) is False
+        assert _legacy_is_algebraic_node(function_nodes[target], modules) is False
+    for name in ("addmm", "split", "chunk", "clone"):
+        assert lookup_op(method_nodes[name]) is not None
+        assert _is_algebraic_node(method_nodes[name], modules) is False
+        assert _legacy_is_algebraic_node(method_nodes[name], modules) is False
     # Unknown functions stay unknown even when their __name__ collides.
     assert _is_algebraic_node(function_nodes[torch.relu], modules) is False
     assert _is_algebraic_node(function_nodes[matmul], modules) is False
