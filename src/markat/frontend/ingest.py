@@ -253,8 +253,10 @@ def ingest_model(
     """Ingest a PyTorch model or exported program into an isolated eval-mode FX GraphModule.
 
     `dynamic_shapes` (a `torch.export.Dim` specification) is forwarded to
-    `torch.export.export` on the export and trace-fallback paths. Symbolic FX
-    tracing ignores it; the declaration is re-applied at ONNX export instead.
+    `torch.export.export` on the export and trace-fallback paths. The other
+    ingestion paths (symbolic FX tracing, direct `ExportedProgram`, TorchScript,
+    and a pre-traced `GraphModule`) ignore it, because they carry no export
+    step to configure; the declaration is re-applied at ONNX export instead.
     """
     # 1. Handle torch.export.ExportedProgram directly
     if isinstance(model, torch.export.ExportedProgram):

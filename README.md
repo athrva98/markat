@@ -105,7 +105,7 @@ print(export_report.summary())
 
 `report` contains before/after graph statistics, the chosen scheme for every quantized layer, structural discoveries, rewrite events, and fidelity measured against the original model. `export_report` contains the ONNX node histogram, QDQ counts, custom-plugin nodes, unsupported-EP ops, partition count, and ONNX Runtime parity.
 
-Pass a `torch.export.Dim` specification as `dynamic_shapes` to `markat.simplify` and `markat.export_onnx` to retain named symbolic axes instead of baking the example batch size. The declaration is forwarded to `torch.export.export` on the `export` frontend and re-applied by the dynamo ONNX exporter:
+Pass a `torch.export.Dim` specification as `dynamic_shapes` to `markat.simplify` and `markat.export_onnx` to retain named symbolic axes instead of baking the example batch size. Keys are the model's forward-argument names (for example `"x"`, not a generic `"input"`). The declaration is forwarded to `torch.export.export` on the `export` frontend and re-applied by the dynamo ONNX exporter:
 
 ```python
 from torch.export import Dim
@@ -114,13 +114,13 @@ batch = Dim("batch", min=1, max=8)
 graph, report = markat.simplify(
     model,
     example_inputs=calibration[0],
-    dynamic_shapes={"input": {0: batch}},
+    dynamic_shapes={"x": {0: batch}},
     config=config,
 )
 proto, export_report = markat.export_onnx(
     graph,
     calibration[0],
-    dynamic_shapes={"input": {0: batch}},
+    dynamic_shapes={"x": {0: batch}},
 )
 ```
 
