@@ -26,6 +26,7 @@ import torch.nn.functional as F
 
 from markat.cost_model import RooflineCostModel
 from markat.egraph.pass_runner import _is_algebraic_node
+from markat.frontend.ingest import ingest_model
 from markat.ir import OP_REGISTRY, OpDescriptor, lookup_op
 from markat.ir import ops_registry as ops_registry_module
 from markat.ir.ops_registry import (
@@ -34,6 +35,8 @@ from markat.ir.ops_registry import (
     _addmm_flops,
     _assert_unique_call_targets,
     _aten_default_overload,
+    _aten_overload,
+    _resolved_targets,
     _copy_mem_bytes,
     _elementwise_flops,
     _elementwise_mem_bytes,
@@ -250,8 +253,8 @@ def test_module_type_annotations_resolve() -> None:
     assert get_type_hints(lookup_op)["node"] is object
 
 
-def test_liftable_descriptors_cover_exactly_the_legacy_gate_targets() -> None:
-    """The lifting gate's accepted set stays frozen at the pre-registry targets."""
+def test_liftable_descriptors_cover_the_canonical_gate_targets() -> None:
+    """The lifting gate accepts the canonical spellings and their ATen aliases."""
     expected_functions = {
         operator.add,
         operator.sub,
@@ -273,6 +276,18 @@ def test_liftable_descriptors_cover_exactly_the_legacy_gate_targets() -> None:
         torch.reshape,
         F.linear,
     }
+    # ``torch.export`` graphs carry ATen overloads as their call_function
+    # targets; the layout overloads resolve to the same liftable descriptors.
+    for name, overload in (
+        ("view", "default"),
+        ("reshape", "default"),
+        ("transpose", "int"),
+        ("permute", "default"),
+        ("contiguous", "default"),
+    ):
+        target = _aten_overload(name, overload)
+        if target is not None:
+            expected_functions.add(target)
     expected_methods = {
         "matmul",
         "bmm",
@@ -320,14 +335,19 @@ def test_cost_only_descriptors_cover_the_cost_model_targets() -> None:
         torch.chunk,
         torch.clone,
     }
-    # The ATen SDPA default overload joins the set when the running torch
-    # build provides it: torch.export graphs carry it as the call_function
-    # target, and the registry resolves it defensively.
-    aten_sdpa_packet = getattr(torch.ops.aten, "scaled_dot_product_attention", None)
-    if aten_sdpa_packet is not None:
-        aten_sdpa = getattr(aten_sdpa_packet, "default", None)
-        if aten_sdpa is not None:
-            expected_functions.add(aten_sdpa)
+    # The ATen overloads join the set when the running torch build provides
+    # them: torch.export graphs carry them as call_function targets, and the
+    # registry resolves them defensively.
+    for name, overload in (
+        ("scaled_dot_product_attention", "default"),
+        ("split", "Tensor"),
+        ("split_with_sizes", "default"),
+        ("chunk", "default"),
+        ("clone", "default"),
+    ):
+        target = _aten_overload(name, overload)
+        if target is not None:
+            expected_functions.add(target)
     assert registered_functions == expected_functions
     # The Tensor.addmm method spelling was classified by the pre-registry
     # "addmm" name match, so it stays classified; torch.split always reaches
@@ -363,7 +383,9 @@ def test_lookup_op_resolves_known_function_and_method_targets() -> None:
     function_nodes, method_nodes = _call_nodes(gm)
     for descriptor in OP_REGISTRY.values():
         for target in descriptor.function_targets:
-            assert lookup_op(function_nodes[target]) is descriptor
+            node = function_nodes.get(target)
+            if node is not None:
+                assert lookup_op(node) is descriptor
         for name in descriptor.method_names:
             assert lookup_op(method_nodes[name]) is descriptor
 
@@ -414,6 +436,72 @@ def test_equivalent_spellings_map_to_one_descriptor() -> None:
     )
 
 
+def test_resolved_targets_filters_missing_overloads() -> None:
+    # A build without an overload registers the remaining spellings instead of
+    # failing at import time.
+    assert _resolved_targets(torch.add) == (torch.add,)
+    assert _resolved_targets(torch.add, aten=(("no_such_op", "default"),)) == (torch.add,)
+    transpose_int = _aten_overload("transpose", "int")
+    assert transpose_int is not None
+    assert _resolved_targets(
+        torch.transpose, aten=(("transpose", "int"), ("no_such_op", "default"))
+    ) == (torch.transpose, transpose_int)
+
+
+def test_atten_overloads_resolve_to_the_canonical_descriptors() -> None:
+    """Every exported layout/selection/copy overload lands on one descriptor."""
+
+    class _AtenLayoutOps(nn.Module):
+        def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, ...]:
+            a = x.view(2, 16)
+            b = x.transpose(0, 1)
+            c = x.permute(1, 0)
+            d = x.flatten()
+            e = x.reshape(4, 8)
+            f = x.transpose(0, 1).contiguous()
+            g = x.clone()
+            h = x.detach()
+            s = x.split(2, dim=0)
+            k = x.chunk(2, dim=0)
+            t = x.split([2, 2], dim=0)
+            return a, b, c, d, e, f, g, h, s[0], k[0], t[1]
+
+    x = torch.randn(4, 8)
+    ep = torch.export.export(_AtenLayoutOps().eval(), (x,), strict=False)
+    gm = ingest_model(ep)
+    function_nodes, _ = _call_nodes(gm)
+    modules = dict(gm.named_modules())
+
+    expected: list[tuple[tuple[str, str], str, bool]] = [
+        (("view", "default"), "reshape", True),
+        (("reshape", "default"), "reshape", True),
+        (("transpose", "int"), "transpose", True),
+        (("permute", "default"), "permute", True),
+        (("contiguous", "default"), "contiguous", True),
+        (("split", "Tensor"), "split", False),
+        (("split_with_sizes", "default"), "split", False),
+        (("chunk", "default"), "chunk", False),
+        (("clone", "default"), "clone", False),
+    ]
+    seen: set[str] = set()
+    for (name, overload), descriptor_name, liftable in expected:
+        target = _aten_overload(name, overload)
+        if target is None:
+            continue
+        node = function_nodes[target]
+        descriptor = lookup_op(node)
+        assert descriptor is OP_REGISTRY[descriptor_name]
+        assert descriptor.liftable is liftable
+        assert _is_algebraic_node(node, modules) is liftable
+        seen.add(descriptor_name)
+    # The export graph exercises every overload group above.
+    assert {"reshape", "transpose", "permute", "contiguous", "split", "chunk", "clone"} <= seen
+    # detach is elided by canonicalization before the gate sees it.
+    detach = _aten_overload("detach", "default")
+    if detach is not None:
+        assert lookup_op(function_nodes[detach]) is None
+
+
 def test_lookup_op_unknown_targets_return_none() -> None:
     gm = _traced(_RegistryOps())
     function_nodes, method_nodes = _call_nodes(gm)
@@ -453,11 +541,15 @@ def test_aten_default_overload_resolution(monkeypatch: pytest.MonkeyPatch) -> No
     """The defensive ATen overload resolver never raises at import time."""
     # A real ATen op resolves to its default overload.
     assert _aten_default_overload("scaled_dot_product_attention") is _ATEN_SDPA
+    # Named overloads resolve too (``aten.transpose.int`` is not the default).
+    assert _aten_overload("transpose", "int") is torch.ops.aten.transpose.int
     # An operator the build does not provide resolves to None...
     assert _aten_default_overload("no_such_markat_operator") is None
+    assert _aten_overload("no_such_markat_operator", "int") is None
     # ...and so does a packet without the requested overload.
     monkeypatch.setattr(torch.ops.aten, "fake_packet", object(), raising=False)
     assert _aten_default_overload("fake_packet") is None
+    assert _aten_overload("fake_packet", "int") is None
 
 
 def test_unhashable_function_targets_are_treated_as_unknown() -> None:

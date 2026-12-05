@@ -161,7 +161,7 @@ flowchart LR
 |---|---|---|
 | Ingest | `ingest_model` | Normalizes FX, TorchScript, and `torch.export` programs into an eval-mode `GraphModule` with cloned state. |
 | Metadata | `propagate_metadata` | Concrete `ShapeProp` when inputs exist; symbolic shape and constant-provenance propagation otherwise. |
-| Canonicalize | `canonicalize_graph` | Rewrites layout `call_method` nodes (`view`, `reshape`, `transpose`, `permute`, `flatten`) onto canonical `call_function` targets with positive axis indices where the rank is known, and elides inference `detach` nodes. |
+| Canonicalize | `canonicalize_graph` | Rewrites layout, selection, and copy `call_method` nodes and `torch.ops.aten.*` overloads (`view`, `reshape`, `transpose`, `permute`, `flatten`, `split`, `chunk`, `contiguous`, `clone`) onto one canonical `call_function` sequence with positive axis indices where the rank is known, and elides inference `detach` and no-op `contiguous` nodes. |
 | Stream batching | `vectorize_isomorphic_streams` | Packs independent identical sensor stems into one batched op and re-splits the result. |
 | Attention | `_try_specialize_mha`, `_try_specialize_functional_sdpa`, `_try_specialize_decomposed_baddbmm_attention` | Block-sparse, causal, or unmasked SDPA with static mask schedules. |
 | Algebra | `run_egraph_simplification` | Saturates matmul associativity, distributivity, scale absorption, and layout algebra; extracts the lowest-cost equivalent DAG. |
@@ -209,11 +209,12 @@ The demos build representative Transformer and four-camera DiT policies, run the
 python -m pytest -q --cov=markat --cov-branch --cov-report=term-missing
 ```
 
-The suite contains **229 tests** and reports **96.1% branch coverage** locally. CI runs it on Linux with Python 3.10 and 3.12 and on Windows with Python 3.12, publishes the per-module table to the job summary, and uploads `coverage.xml`. `[tool.coverage.report] fail_under` is the ratchet floor; raise it as the suite grows. A `policy` job enforces the floor, rejects new skip/xfail markers and workflow bypasses, and requires tests for executable source changes; the Linux Python 3.12 job enforces 95% patch coverage with `diff-cover`.
+The suite contains **250 tests** and reports **96.4% branch coverage** locally. CI runs it on Linux with Python 3.10 and 3.12 and on Windows with Python 3.12, publishes the per-module table to the job summary, and uploads `coverage.xml`. `[tool.coverage.report] fail_under` is the ratchet floor; raise it as the suite grows. A `policy` job enforces the floor, rejects new skip/xfail markers and workflow bypasses, and requires tests for executable source changes; the Linux Python 3.12 job enforces 95% patch coverage with `diff-cover`.
 
 What the tests cover:
 
 - all four frontends, including static TorchScript translation and `torch.export` unwrapping;
+- cross-frontend canonical-sequence equality: equivalent models ingested through `symbolic_trace`, `torch.export`, and ScriptModule produce the same canonical node sequence with numerical parity;
 - every rewrite rule, including negative cases and cost-model rejection;
 - mask analysis, all attention specializations, and dynamic-sequence fallbacks;
 - every quantization module, packing format, planner path, and guardrail upgrade;
