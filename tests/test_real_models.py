@@ -5,10 +5,14 @@ initialization, ``weights=None``, no downloads) and asserts two things:
 
 1. A checked-in structural signature of the optimized graph
    (``tests/golden/real_models/<model>.json``) covering the graph nodes,
-   the remaining module inventory, aggregated rewrite events, cost-model
-   stats, and numerical fidelity. Regenerate with ``MARKAT_UPDATE_GOLDENS=1``.
-2. Numerical parity of the optimized graph against the original model
-   (atol=1e-5) and matching output shapes.
+   the remaining module inventory, aggregated rewrite events, and
+   cost-model stats. Regenerate with
+   ``PYTHONHASHSEED=0 MARKAT_UPDATE_GOLDENS=1``.
+2. Numerical fidelity of the optimized graph: bounded relative-L2 error
+   and cosine similarity, plus exact-shape parity against the original
+   model (atol=1e-5). Fidelity numbers depend on BLAS/thread/platform
+   numerics, so they are asserted as thresholds instead of stored in the
+   golden.
 
 The signatures intentionally exclude generated node names, weight values,
 and ``gm.code``: they exist to catch pass/graph regressions, not formatting.
@@ -18,7 +22,6 @@ from __future__ import annotations
 
 import difflib
 import json
-import math
 import os
 from collections import Counter
 from collections.abc import Callable
@@ -255,23 +258,6 @@ def _stats_summary(stats: GraphStats) -> dict[str, Any]:
     }
 
 
-def _fidelity_summary(report: SimplificationReport) -> dict[str, Any] | None:
-    if report.fidelity is None:
-        return None
-    fidelity = report.fidelity
-    # SQNR is the only weight/kernel-dependent entry: it is bucketed to 5 dB
-    # so thread-count and BLAS variation between machines do not flip the
-    # golden, while real numeric regressions still drop it by tens of dB.
-    # Clamp non-finite SQNR (the exact-zero-diff case is capped at 120 by
-    # FidelityMetrics.compute) so the golden stays valid JSON.
-    sqnr = fidelity.sqnr_db if math.isfinite(fidelity.sqnr_db) else 120.0
-    return {
-        "sqnr_db": round(sqnr / 5.0) * 5.0,
-        "relative_l2": round(fidelity.relative_l2_error, 6),
-        "cosine": round(fidelity.cosine_similarity, 6),
-    }
-
-
 def _signature(
     model_name: str, config: SimplificationConfig, gm: Any, report: SimplificationReport
 ) -> dict[str, Any]:
@@ -288,7 +274,6 @@ def _signature(
         "rewrites": _rewrite_summary(report),
         "before": _stats_summary(report.before),
         "after": _stats_summary(report.after),
-        "fidelity": _fidelity_summary(report),
     }
 
 
@@ -339,6 +324,10 @@ def test_real_model_golden_signature_and_parity(model_name: str) -> None:
     gm, report = markat.simplify(model, example_inputs=example_input, config=config)
 
     _compare_or_update_golden(model_name, _signature(model_name, config, gm, report))
+
+    assert report.fidelity is not None
+    assert report.fidelity.relative_l2_error <= 1e-5
+    assert report.fidelity.cosine_similarity >= 0.99999
 
     gm.eval()
     with torch.no_grad():

@@ -19,11 +19,6 @@
     "quantization_enabled": false,
     "structural_enabled": true
   },
-  "fidelity": {
-    "cosine": 1.0,
-    "relative_l2": 0.0,
-    "sqnr_db": 120.0
-  },
   "model": "vit_b_32",
   "modules": [
     {

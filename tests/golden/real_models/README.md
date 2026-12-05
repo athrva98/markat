@@ -23,18 +23,24 @@ Each signature contains:
   events emitted during simplification.
 - `before` / `after`: cost-model stats (`num_nodes`, `num_call_ops`,
   `estimated_flops`, `estimated_memory_bytes`, `parameter_bytes`).
-- `fidelity`: SQNR (bucketed to 5 dB so thread-count and BLAS variation
-  between machines do not flip the golden), relative L2 and cosine
-  (6 decimal places).
 
-Regenerate all three after an intended change:
+Numerical fidelity is deliberately **not** part of the golden: SQNR,
+relative L2, and cosine depend on BLAS/thread/platform numerics.
+`tests/test_real_models.py` asserts fidelity as thresholds (relative
+L2 <= 1e-5, cosine >= 0.99999) plus shape-exact parity against the
+original model at `atol=1e-5`.
+
+Regenerate all three after an intended change (with `PYTHONHASHSEED=0`,
+matching CI):
 
 ```shell
-MARKAT_UPDATE_GOLDENS=1 python -m pytest -q tests/test_real_models.py
+PYTHONHASHSEED=0 MARKAT_UPDATE_GOLDENS=1 python -m pytest -q tests/test_real_models.py
 ```
 
+The goldens depend on the exact traced graph of the pinned dependency
+versions (`torch==2.13.0`, `torchvision==0.28.0` — the versions CI
+installs from the PyTorch CPU index); upgrading either requires
+regenerating them.
+
 The goldens intentionally exclude node names, weight values, and `gm.code`;
-they catch pass/graph regressions, not formatting. Numerical parity against
-the original model is asserted separately in `tests/test_real_models.py`
-(`atol=1e-5`), so the fidelity entries are informative context rather than
-the primary numeric gate.
+they catch pass/graph regressions, not formatting.
