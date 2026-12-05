@@ -111,6 +111,7 @@ def test_static_int8_linear_symmetric_and_asymmetric() -> None:
     default = StaticINT8QDQLinear(nn.Linear(128, 64, bias=False))
     assert default.bias is None
     assert default.act_scale == pytest.approx(4.0 / 127.0)
+    assert default.act_zp == 0
     assert default.effective_parameter_bytes() == 128 * 64 * 1 + 64 * 4
     assert default.estimate_flops([]) == 2.0 * 128 * 64
 
@@ -132,6 +133,28 @@ def test_static_int8_conv2d_forward_and_flops() -> None:
     assert default.bias is None
     assert default.act_zp == 0 and (default.act_qmin, default.act_qmax) == (-128, 127)
     assert default.effective_parameter_bytes() == 16 * 8 * 3 * 3 * 1 + 16 * 4
+
+
+def test_static_int8_output_qdq_mirrors_and_clips_to_activation_range() -> None:
+    torch.manual_seed(60)
+    lin = nn.Linear(16, 8, bias=False)
+    with torch.no_grad():
+        lin.weight.copy_(torch.eye(8, 16) * 10.0)
+    cal = torch.randn(4, 16)  # |x| may exceed 1; amax=4
+    module = StaticINT8QDQLinear(lin, stats=_stats(cal, 4.0))
+
+    assert module.out_scale == pytest.approx(module.act_scale)
+    assert module.out_zp == module.act_zp
+    step = float(module.out_scale)
+    assert step > 0.0
+
+    x = torch.full((1, 16), 3.0)  # in range, output ~30, outside the calibrated grid
+    out = module(x)
+    assert float(out.abs().max()) <= 127.0 * step + 1e-5
+    # The output grid is the calibrated input grid, so the clipped result is an
+    # exact multiple of the step.
+    ratio = out.detach() / step
+    assert torch.allclose(ratio, ratio.round(), atol=1e-4)
 
 
 def test_fp8_linear_forward_and_metadata() -> None:

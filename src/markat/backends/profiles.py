@@ -7,6 +7,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
+from typing import Literal
+
+import torch
 
 from markat.config import HardwareProfile, QuantScheme
 
@@ -153,6 +156,20 @@ class TargetBackendProfile:
     )
     supported_onnx_ops: frozenset[str] = _STANDARD_ACCELERATOR_ONNX_OPS
     nvdla_legal_ops: frozenset[str] = _NVDLA_LEGAL_ONNX_OPS
+    #: ONNX element types the execution provider implements for ``Conv`` /
+    #: ``ConvTranspose`` compute. ONNX itself admits only float16/float/double,
+    #: so bfloat16 can never appear here.
+    conv_dtypes: frozenset[torch.dtype] = frozenset({torch.float32})
+    #: ONNX element types the execution provider implements for ``MatMul`` /
+    #: ``Gemm`` compute. bfloat16 is listed only where the EP has a BF16 GEMM
+    #: kernel; a bfloat16 Linear is refused everywhere else.
+    matmul_dtypes: frozenset[torch.dtype] = frozenset({torch.float32})
+    #: Quantized graph representation the provider consumes: explicit QDQ
+    #: pairs, QOperator kernels (``QLinearConv``/``QGemm``), or both.
+    quant_format: Literal["qdq", "qoperator", "both"] = "qdq"
+    #: Whether the provider documents INT8 Conv/MatMul kernels. Exports stay in
+    #: QDQ form regardless; the fusion audit reports whether they lowered.
+    int8_kernels: bool = False
 
     @classmethod
     def tensorrt_orin(cls, enable_nvdla_stems: bool = False) -> TargetBackendProfile:
@@ -181,6 +198,13 @@ class TargetBackendProfile:
                 QuantScheme.FP16,
                 QuantScheme.INT8_STATIC_QDQ,
             ],
+            # Ampere SM87: FP16 and BF16 Tensor Core GEMM, FP16/FP32 Conv
+            # (ONNX Conv forbids bfloat16). TensorRT imports QDQ only; it does
+            # not accept ONNX QLinearConv/QLinearMatMul QOperator nodes.
+            conv_dtypes=frozenset({torch.float32, torch.float16}),
+            matmul_dtypes=frozenset({torch.float32, torch.float16, torch.bfloat16}),
+            quant_format="qdq",
+            int8_kernels=True,
         )
 
     @classmethod
@@ -209,6 +233,11 @@ class TargetBackendProfile:
                 QuantScheme.FP8_E4M3_QDQ,
                 QuantScheme.INT8_STATIC_QDQ,
             ],
+            # Blackwell SM100: BF16 GEMM Tensor Cores; ONNX Conv stays FP16/FP32.
+            conv_dtypes=frozenset({torch.float32, torch.float16}),
+            matmul_dtypes=frozenset({torch.float32, torch.float16, torch.bfloat16}),
+            quant_format="qdq",
+            int8_kernels=True,
         )
 
     @classmethod
@@ -236,6 +265,11 @@ class TargetBackendProfile:
                 QuantScheme.FP16,
                 QuantScheme.INT8_STATIC_QDQ,
             ],
+            # Hexagon HTP: FP16/FP32 float ops, no BF16; INT8 via QDQ lowering.
+            conv_dtypes=frozenset({torch.float32, torch.float16}),
+            matmul_dtypes=frozenset({torch.float32, torch.float16}),
+            quant_format="qdq",
+            int8_kernels=True,
         )
 
     @classmethod
@@ -258,4 +292,48 @@ class TargetBackendProfile:
                 QuantScheme.INT8_STATIC_QDQ,
                 QuantScheme.INT8_DYNAMIC,
             ],
+            # OpenVINO / ORT CPU: FP32/FP16, BF16 GEMM where the CPU ISA exposes
+            # it, FP32/FP16 Conv. INT8 kernels are documented (VNNI/AMX on x86).
+            conv_dtypes=frozenset({torch.float32, torch.float16}),
+            matmul_dtypes=frozenset({torch.float32, torch.float16, torch.bfloat16}),
+            quant_format="qdq",
+            int8_kernels=True,
         )
+
+
+#: Capability descriptor used whenever ``target_backend`` is ``None``.
+#:
+#: ``None`` means "generic ONNX Runtime CPU", not "anything goes": ORT CPU
+#: implements FP32 and FP16 ``Conv``/``Gemm``/``MatMul``, has no BF16 ``Gemm``
+#: kernel, and consumes QDQ graphs. INT8 fusion is host-ISA dependent
+#: (VNNI/AMX), so it is not assumed: the fusion audit reports the real result
+#: and ``require_fused_int8`` stays a no-op unless an EP declares the kernels.
+_GENERIC_ORT_CPU_PROFILE = TargetBackendProfile(
+    name="generic_ort_cpu",
+    ep_name="CPUExecutionProvider",
+    qdq_dialect=QDQDialect.ORT_DYNAMIC_AND_STATIC,
+    opset_version=19,
+    supported_onnx_ops=_STANDARD_ACCELERATOR_ONNX_OPS_WITH_IF,
+    conv_dtypes=frozenset({torch.float32, torch.float16}),
+    matmul_dtypes=frozenset({torch.float32, torch.float16}),
+    quant_format="qdq",
+    int8_kernels=False,
+    allowed_schemes=[
+        QuantScheme.FP32,
+        QuantScheme.FP16,
+        QuantScheme.INT8_STATIC_QDQ,
+        QuantScheme.INT8_DYNAMIC,
+        QuantScheme.INT8_WEIGHT_ONLY,
+    ],
+)
+
+
+def resolve_profile(
+    target_backend: TargetBackendProfile | None,
+) -> TargetBackendProfile:
+    """Return the declared profile, or the explicit generic ORT CPU descriptor.
+
+    Every legality gate goes through this helper so ``target_backend=None`` is
+    one code path with an explicit capability set instead of "no constraints".
+    """
+    return _GENERIC_ORT_CPU_PROFILE if target_backend is None else target_backend

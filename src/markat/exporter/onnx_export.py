@@ -7,8 +7,10 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+import copy
 import json
 from pathlib import Path
+import tempfile
 from typing import Any, Literal, Sequence
 
 from google.protobuf.message import EncodeError
@@ -21,6 +23,7 @@ import torch.nn as nn
 
 from markat.backends.profiles import TargetBackendProfile
 from markat.calibration.profiler import _extract_primary_tensor
+from markat.exporter.dtype_gating import assert_exportable_dtypes
 from markat.ir.regions import unroll_scan_regions
 from markat.ir.weight_store import cow_clone
 from markat.report import FidelityMetrics
@@ -119,6 +122,10 @@ class ONNXExportReport:
     #: were externalized, otherwise ``None``.
     external_data_path: Path | None = None
     ort_fidelity: FidelityMetrics | None = None
+    #: Quantized-op fusion counts from the provider-optimized graph (see
+    #: :func:`_audit_quantized_fusion`). Empty when the audit is not applicable
+    #: (custom-domain graph, external-data artifact, or no Q/DQ nodes).
+    fusion_audit: dict[str, int] = field(default_factory=dict)
 
     @property
     def is_zero_fallback_single_partition(self) -> bool:
@@ -132,6 +139,14 @@ class ONNXExportReport:
             f"Custom Plugin Nodes: {self.custom_plugin_nodes if self.custom_plugin_nodes else 'None (100% standard ONNX)'}",
             f"Single-EP Partition: {'YES (0 CPU fallbacks)' if self.is_zero_fallback_single_partition else f'NO ({self.estimated_ep_partitions} partitions, unsupported={self.unsupported_ep_ops})'}",
         ]
+        if self.fusion_audit:
+            audit = self.fusion_audit
+            lines.append(
+                f"INT8 Fusion:         {audit.get('qlinear_conv', 0)} QLinearConv, "
+                f"{audit.get('qlinear_matmul', 0)} QLinearMatMul, "
+                f"{audit.get('qlinear_gemm', 0)} QGemm, {audit.get('qlinear_add', 0)} QLinearAdd; "
+                f"{audit.get('unfused_qdq_around_quantized', 0)} unfused Q/DQ around quantized ops"
+            )
         if self.external_data_path is not None:
             lines.insert(2, f"External Weights:    {self.external_data_path.name}")
         if self.ort_fidelity is not None:
@@ -250,6 +265,189 @@ def _audit_ep_partitions(
 EXTERNAL_DATA_THRESHOLD_BYTES = int(1.8 * 1024**3)
 _PROTOBUF_LIMIT_BYTES = 2 * 1024**3
 
+#: ``QLinear*``/``QGemm`` ops count as a fused quantized kernel, regardless of
+#: the domain that defines them (``QGemm``/``QLinearAdd`` live in
+#: ``com.microsoft``).
+_FUSED_QUANT_OPS = frozenset({"QLinearConv", "QLinearMatMul", "QGemm", "QLinearAdd"})
+
+
+def _empty_fusion_audit() -> dict[str, int]:
+    return {
+        "qlinear_conv": 0,
+        "qlinear_matmul": 0,
+        "qlinear_gemm": 0,
+        "qlinear_add": 0,
+        "quantized_conv": 0,
+        "quantized_matmul": 0,
+        "unfused_qdq_around_quantized": 0,
+    }
+
+
+def _count_quantized_fusion(graph: onnx.GraphProto) -> dict[str, int]:
+    """Count fused quantized kernels and remaining Q/DQ-wrapped float ops.
+
+    A ``Conv``/``MatMul``/``Gemm`` whose activation input is produced by a
+    ``DequantizeLinear`` is a quantized op that the provider did not lower. The
+    top-level graph is inspected; ops inside ``If``/``Scan`` bodies are not
+    rewritten by the QDQ fusion pass and are left out.
+    """
+    counts = _empty_fusion_audit()
+    producers: dict[str, onnx.NodeProto] = {}
+    for node in graph.node:
+        for output_name in node.output:
+            producers[output_name] = node
+
+    for node in graph.node:
+        if node.op_type in _FUSED_QUANT_OPS:
+            key = {
+                "QLinearConv": "qlinear_conv",
+                "QLinearMatMul": "qlinear_matmul",
+                "QGemm": "qlinear_gemm",
+                "QLinearAdd": "qlinear_add",
+            }[node.op_type]
+            counts[key] += 1
+            continue
+        if node.op_type not in ("Conv", "ConvTranspose", "MatMul", "Gemm"):
+            continue
+        if not node.input:
+            continue
+        producer = producers.get(node.input[0])
+        if producer is None or producer.op_type != "DequantizeLinear":
+            continue
+        if node.op_type in ("Conv", "ConvTranspose"):
+            counts["quantized_conv"] += 1
+        else:
+            counts["quantized_matmul"] += 1
+
+    counts["unfused_qdq_around_quantized"] = (
+        counts["quantized_conv"] + counts["quantized_matmul"]
+    )
+    return counts
+
+
+def _audit_quantized_fusion(model_source: bytes | str) -> dict[str, int]:
+    """Run the provider graph optimizer and count fused quantized kernels.
+
+    The model is loaded with ``ORT_ENABLE_ALL`` optimizations and the optimized
+    graph is written to a temporary file so the real provider lowering (QDQ
+    fusion, NCHWc transforms) is what gets counted, not a structural guess.
+    """
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        optimized_path = Path(tmp_dir) / "optimized.onnx"
+        options = ort.SessionOptions()
+        options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        options.optimized_model_filepath = str(optimized_path)
+        options.log_severity_level = 3
+        ort.InferenceSession(
+            model_source, sess_options=options, providers=["CPUExecutionProvider"]
+        )
+        optimized = onnx.load(str(optimized_path))
+    return _count_quantized_fusion(optimized.graph)
+
+
+def _param_constant_value(
+    name: str,
+    initializers: dict[str, onnx.TensorProto],
+    constants: dict[str, onnx.NodeProto],
+) -> Any | None:
+    """Return the constant tensor behind ``name`` (initializer or ``Constant``)."""
+    if name in initializers:
+        return onnx.numpy_helper.to_array(initializers[name])
+    node = constants.get(name)
+    if node is not None:
+        for attribute in node.attribute:
+            if attribute.name == "value":
+                return onnx.numpy_helper.to_array(attribute.t)
+    return None
+
+
+def _materialize_per_consumer_qdq(graph: onnx.GraphProto) -> int:
+    """Give every consumer of a shared Q/DQ boundary its own Q/DQ pair.
+
+    ONNX Runtime's QDQ fusion requires a ``DequantizeLinear`` to have a single
+    output edge, and its common-subexpression pass merges equal quantizers that
+    share an activation. A tensor consumed by two quantized ops (a ResNet block
+    input feeding the main and downsampling convolutions, for example) then
+    stays as float ops with unfused Q/DQ. Duplicating the pair per consumer
+    edge, with the scale and zero point copied verbatim into fresh
+    initializers, preserves the exact quantization grid while giving each fused
+    op its own single-consumer boundary. TensorRT's documented form is one Q/DQ
+    pair per quantizable input, so this is also the canonical provider shape.
+
+    Only the top-level graph is rewritten; Q/DQ inside ``If``/``Scan`` bodies is
+    left untouched. Returns the number of duplicated consumer edges.
+    """
+    consumers: dict[str, list[tuple[onnx.NodeProto, int]]] = {}
+    for node in graph.node:
+        for index, name in enumerate(node.input):
+            consumers.setdefault(name, []).append((node, index))
+
+    initializers = {tensor.name: tensor for tensor in graph.initializer}
+    constants: dict[str, onnx.NodeProto] = {}
+    for node in graph.node:
+        if node.op_type == "Constant":
+            for output_name in node.output:
+                constants[output_name] = node
+    graph_outputs = {output.name for output in graph.output}
+    quantize_producers: dict[str, onnx.NodeProto] = {
+        node.output[0]: node for node in graph.node if node.op_type == "QuantizeLinear"
+    }
+
+    insert_before: dict[int, list[onnx.NodeProto]] = {}
+    new_initializers: list[onnx.TensorProto] = []
+    duplicated = 0
+    for dequantize in list(graph.node):
+        if dequantize.op_type != "DequantizeLinear":
+            continue
+        if not dequantize.output or dequantize.output[0] in graph_outputs:
+            continue
+        targets = consumers.get(dequantize.output[0], [])
+        if len(targets) < 2:
+            continue
+        quantize = (
+            quantize_producers.get(dequantize.input[0]) if dequantize.input else None
+        )
+        for consumer, input_index in targets[1:]:
+            duplicated += 1
+            dq_clone = copy.deepcopy(dequantize)
+            dq_clone.name = f"{dequantize.name or 'DequantizeLinear'}_edge_{duplicated}"
+            dq_clone.output[0] = f"{dequantize.output[0]}_edge_{duplicated}"
+            clones = [dq_clone]
+            if quantize is not None:
+                q_clone = copy.deepcopy(quantize)
+                q_clone.name = f"{quantize.name or 'QuantizeLinear'}_edge_{duplicated}"
+                q_clone.output[0] = f"{quantize.output[0]}_edge_{duplicated}"
+                dq_clone.input[0] = q_clone.output[0]
+                clones.insert(0, q_clone)
+            for clone in clones:
+                for index, label in ((1, "scale"), (2, "zero_point")):
+                    if len(clone.input) <= index or not clone.input[index]:
+                        continue
+                    value = _param_constant_value(
+                        clone.input[index], initializers, constants
+                    )
+                    if value is None:
+                        continue
+                    name = f"{clone.name}_{label}"
+                    new_initializers.append(
+                        onnx.numpy_helper.from_array(value, name)
+                    )
+                    clone.input[index] = name
+            consumer.input[input_index] = dq_clone.output[0]
+            insert_before.setdefault(id(consumer), []).extend(clones)
+
+    if not insert_before:
+        return 0
+
+    ordered: list[onnx.NodeProto] = []
+    for node in list(graph.node):
+        ordered.extend(insert_before.get(id(node), []))
+        ordered.append(node)
+    graph.ClearField("node")
+    graph.node.extend(ordered)
+    graph.initializer.extend(new_initializers)
+    return duplicated
+
 
 def _proto_byte_size(proto: onnx.ModelProto) -> int:
     """Return the materialized protobuf size without serializing a copy.
@@ -276,6 +474,7 @@ def export_onnx(
     strict_single_partition: bool = False,
     dynamic_shapes: Any | None = None,
     external_data: bool | None = None,
+    require_fused_int8: bool = False,
 ) -> tuple[onnx.ModelProto, ONNXExportReport]:
     """Export a simplified Markat model to ONNX (+ QDQ / surgical plugin ops) and audit EP legality.
 
@@ -301,11 +500,27 @@ def export_onnx(
     holding a second in-memory copy of the weights. Custom-plugin exports
     (``markat`` domain ops) do not support external data and raise
     `ValueError` when it would be used.
+
+    Every quantized module is checked against the target capability matrix
+    before ``torch.onnx.export`` runs: a bfloat16 Conv is always refused (ONNX
+    admits only float16/float/double for ``Conv``), a bfloat16 Linear is refused
+    on an EP without a BF16 GEMM kernel, and integer-quantized modules are
+    refused on a provider that cannot consume QDQ. Unsupported combinations
+    fail here with the module path instead of inside ONNX/ORT.
+
+    After export the provider-optimized graph is audited for fused quantized
+    kernels. ``require_fused_int8=True`` turns a non-zero
+    ``unfused_qdq_around_quantized`` count into a ``RuntimeError`` only when the
+    resolved profile declares INT8 kernels; generic ORT CPU exports stay
+    portable QDQ and report the audit without failing. Shared activations get
+    one Q/DQ pair per consumer edge so a provider can fuse each quantized op
+    independently.
     """
     ex_tuple = (example_inputs,) if isinstance(example_inputs, torch.Tensor) else tuple(example_inputs)
     # Share untouched weights with the caller; scan unrolling and plugin flags
     # mutate only the copied module tree, never the shared tensor storage.
     export_mod = cow_clone(model)
+    profile = assert_exportable_dtypes(export_mod, target_backend)
     if target_backend is not None and target_backend.unroll_fixed_scan:
         # ``torch.onnx.export`` re-traces the module, so unrolling on the copy
         # keeps the caller's graph unchanged while emitting a loop-free model.
@@ -353,6 +568,13 @@ def export_onnx(
         imp = proto.opset_import.add()
         imp.domain = "markat"
         imp.version = 1
+
+    # Give every consumer of a shared activation its own Q/DQ pair before the
+    # artifact is written: runtimes require a single-consumer dequantizer to
+    # fuse an op (see ``_materialize_per_consumer_qdq``). Parameters are copied
+    # verbatim, so the quantization grid and numerics are unchanged.
+    if not has_markat_domain:
+        _materialize_per_consumer_qdq(proto.graph)
 
     proto_bytes = _proto_byte_size(proto)
     out_path_obj: Path | None = Path(output_path) if output_path is not None else None
@@ -429,6 +651,31 @@ def export_onnx(
             f"unsupported ops={unsupported} ({partitions} partitions)"
         )
 
+    # Audit the provider-optimized graph for real QLinear* lowering. External
+    # data is skipped: optimizing it would need a second multi-gigabyte copy,
+    # and the custom ``markat`` domain cannot be executed by ORT CPU.
+    fusion_audit: dict[str, int] = {}
+    has_quantize_nodes = op_hist.get("QuantizeLinear", 0) > 0
+    if not has_markat_domain and not write_external and has_quantize_nodes:
+        assert serialized is not None
+        fusion_audit = _audit_quantized_fusion(serialized)
+    if require_fused_int8 and profile.int8_kernels and has_quantize_nodes:
+        if not fusion_audit:
+            raise RuntimeError(
+                f"require_fused_int8 cannot be verified on {profile.ep_name}: the fusion "
+                "audit was skipped for this artifact (custom domain or external data)"
+            )
+        if fusion_audit["unfused_qdq_around_quantized"] > 0:
+            raise RuntimeError(
+                f"INT8 export on {profile.ep_name} left "
+                f"{fusion_audit['unfused_qdq_around_quantized']} quantized Conv/MatMul op(s) "
+                f"unfused ({fusion_audit['quantized_conv']} Conv, "
+                f"{fusion_audit['quantized_matmul']} MatMul/Gemm; fused: "
+                f"{fusion_audit['qlinear_conv']} QLinearConv, "
+                f"{fusion_audit['qlinear_matmul']} QLinearMatMul, "
+                f"{fusion_audit['qlinear_gemm']} QGemm)"
+            )
+
     ort_fid: FidelityMetrics | None = None
     if verify_ort and not has_markat_domain:
         # Verify the artifact that was written: ORT resolves the ``.onnx.data``
@@ -464,6 +711,7 @@ def export_onnx(
         onnx_checker_passed=checker_ok,
         external_data_path=external_path,
         ort_fidelity=ort_fid,
+        fusion_audit=fusion_audit,
     )
     return proto, report
 

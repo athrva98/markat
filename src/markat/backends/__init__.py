@@ -3,6 +3,6 @@
 
 """Target hardware and Execution Provider (EP) profiles for backend-aware simplification."""
 
-from markat.backends.profiles import QDQDialect, TargetBackendProfile
+from markat.backends.profiles import QDQDialect, TargetBackendProfile, resolve_profile
 
-__all__ = ["QDQDialect", "TargetBackendProfile"]
+__all__ = ["QDQDialect", "TargetBackendProfile", "resolve_profile"]
