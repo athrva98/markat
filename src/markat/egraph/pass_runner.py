@@ -8,6 +8,7 @@ from __future__ import annotations
 import itertools
 import math
 import operator
+from collections.abc import Callable, Iterable
 from typing import Any
 
 import torch
@@ -91,7 +92,12 @@ def _collect_dim_bounds(gm: fx.GraphModule) -> dict[str, tuple[int | None, int, 
 def _sample_bindings(
     bounds: DimBounds, cap: int = 64
 ) -> list[tuple[BindingKey, dict[str, int]]]:
-    """Enumerate evaluation points: typical plus min/max corners within a cap."""
+    """Enumerate evaluation points: typical plus min/max corners within a cap.
+
+    Unbounded endpoints are not sampled. When the full Cartesian product exceeds
+    ``cap`` (for example with more than three bounded symbols), the fallback is
+    the all-typical baseline plus one-symbol-at-a-time endpoint deviations.
+    """
     names = list(bounds)
     if not names:
         return [((), {})]
@@ -136,6 +142,40 @@ def _sample_bindings(
 
 def _sample_binding_keys(bounds: DimBounds, cap: int = 64) -> list[BindingKey]:
     return [key for key, _ in _sample_bindings(bounds, cap)]
+
+
+def _fixed_selection_cost(
+    selection: dict[int, tuple[float, ENode]],
+    sink_classes: Iterable[int],
+    cost_fn: Callable[[ENode, EGraph], float],
+    eg: EGraph,
+) -> float:
+    """Price a fixed `extract_best` selection under an arbitrary binding.
+
+    The selection is never re-extracted: each selected e-node is evaluated with
+    ``cost_fn`` and every reachable e-class is counted once. This is the cost of
+    the artifact that would actually be spliced, not the endpoint-optimal
+    alternative that happens to be equivalent.
+    """
+    memo: dict[int, float] = {}
+
+    def visit(cid: int) -> float:
+        root = eg.find(cid)
+        if root in memo:
+            return memo[root]
+        entry = selection.get(root)
+        if entry is None:
+            memo[root] = 0.0
+            return 0.0
+        _, enode = entry
+        total = float(cost_fn(enode, eg))
+        for arg in enode.args:
+            total += visit(arg)
+        memo[root] = total
+        return total
+
+    roots = {eg.find(cid) for cid in sink_classes}
+    return sum(visit(root) for root in roots)
 
 
 def _rewrite_is_cost_monotone(
@@ -540,12 +580,19 @@ def run_egraph_simplification(
     typical_bindings = bindings_from_bounds(bounds, "typical")
     typical_key = _binding_key(typical_bindings)
 
-    pre_costs: dict[BindingKey, float] = {}
-    for key, sample in samples:
-        sample_best = eg.extract_best(_make_enode_cost_fn(cost_model, sample))
-        pre_costs[key] = sum(
-            sample_best[eg.find(fx_to_cid[sink])][0] for sink in sink_nodes
+    # Extract the pre artifact once at the typical binding, then price that
+    # fixed selection (not a re-extracted endpoint optimum) at every sample.
+    pre_best = eg.extract_best(_make_enode_cost_fn(cost_model, typical_bindings))
+    pre_sink_classes = [eg.find(fx_to_cid[sink]) for sink in sink_nodes]
+    pre_costs: dict[BindingKey, float] = {
+        key: _fixed_selection_cost(
+            pre_best,
+            pre_sink_classes,
+            _make_enode_cost_fn(cost_model, sample),
+            eg,
         )
+        for key, sample in samples
+    }
 
     triggered_rules = eg.saturate(
         rules,
@@ -559,14 +606,19 @@ def run_egraph_simplification(
         gm.recompile()
         return []
 
-    post_costs: dict[BindingKey, float] = {}
-    post_bests: dict[BindingKey, Any] = {}
-    for key, sample in samples:
-        sample_best = eg.extract_best(_make_enode_cost_fn(cost_model, sample))
-        post_costs[key] = sum(
-            sample_best[eg.find(fx_to_cid[sink])][0] for sink in sink_nodes
+    # The post artifact is the single typical-optimal extraction that will be
+    # spliced; price exactly that selection at every sampled binding.
+    post_best = eg.extract_best(_make_enode_cost_fn(cost_model, typical_bindings))
+    post_sink_classes = [eg.find(fx_to_cid[sink]) for sink in sink_nodes]
+    post_costs: dict[BindingKey, float] = {
+        key: _fixed_selection_cost(
+            post_best,
+            post_sink_classes,
+            _make_enode_cost_fn(cost_model, sample),
+            eg,
         )
-        post_bests[key] = sample_best
+        for key, sample in samples
+    }
 
     # Splice only when the rewrite strictly improves at the typical point and
     # never regresses at a sampled declared-interval endpoint.
@@ -576,7 +628,6 @@ def run_egraph_simplification(
         gm.recompile()
         return []
 
-    post_best = post_bests[typical_key]
     pre_sink_cost = pre_costs[typical_key]
     post_sink_cost = post_costs[typical_key]
 

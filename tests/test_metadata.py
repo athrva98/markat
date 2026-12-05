@@ -305,6 +305,55 @@ def test_duplicate_symbol_unions_bounds_across_placeholders() -> None:
     )
 
 
+def test_shared_symbol_name_with_identical_bounds_is_allowed() -> None:
+    class _TwoInputs(nn.Module):
+        def forward(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            return x + y
+
+    gm = fx.symbolic_trace(_TwoInputs())
+    propagate_metadata(
+        gm,
+        (torch.randn(4, 8), torch.randn(4, 8)),
+        dynamic_shapes={
+            "x": {0: Dim("batch", min=1, max=8)},
+            "y": {0: Dim("batch", min=1, max=8)},
+        },
+    )
+
+    assert gm.meta["markat_dim_bounds"] == {"batch": (1, 4, 8)}
+
+
+def test_shared_symbol_name_with_conflicting_bounds_raises() -> None:
+    gm = _dynamic_mlp()
+    with pytest.raises(ValueError, match="inconsistent"):
+        propagate_metadata(
+            gm,
+            (torch.randn(4, 16),),
+            dynamic_shapes={
+                "x": {
+                    0: Dim("batch", min=1, max=8),
+                    1: Dim("batch", min=1, max=16),
+                }
+            },
+        )
+
+
+def test_dynamic_rank_failure_leaves_placeholder_metadata_untouched() -> None:
+    gm = _dynamic_mlp()
+    with pytest.raises(ValueError, match="rank"):
+        propagate_metadata(
+            gm,
+            (torch.randn(4, 16),),
+            dynamic_shapes={"x": {5: Dim("batch", min=1, max=8)}},
+        )
+
+    placeholder = next(node for node in gm.graph.nodes if node.op == "placeholder")
+    assert "markat_shape" not in placeholder.meta
+    assert "markat_dynamic_dims" not in placeholder.meta
+    assert "markat_dim_bounds" not in placeholder.meta
+    assert "markat_dim_bounds" not in gm.meta
+
+
 def test_seed_propagation_falls_back_to_two_fresh_symbols() -> None:
     graph = fx.Graph()
     x = graph.placeholder("x")

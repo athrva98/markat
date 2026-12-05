@@ -275,6 +275,7 @@ def _parse_dynamic_shapes(
 
     placeholders = {node.name: node for node in gm.graph.nodes if node.op == "placeholder"}
     parsed: dict[fx.Node, dict[int, tuple[str | None, int | None, int | None]]] = {}
+    declared_bounds: dict[str, tuple[int | None, int | None]] = {}
     for arg_name, axis_spec in dynamic_shapes.items():
         if not isinstance(arg_name, str):
             raise ValueError(
@@ -309,6 +310,14 @@ def _parse_dynamic_shapes(
                     raise ValueError(
                         f"dynamic_shapes[{arg_name!r}][{axis}] has min {lo} > max {hi}."
                     )
+                previous = declared_bounds.get(name)
+                if previous is not None and previous != (lo, hi):
+                    raise ValueError(
+                        f"dynamic_shapes uses dimension {name!r} with inconsistent "
+                        f"bounds {previous} and {(lo, hi)}; a shared symbol must "
+                        f"declare identical min/max bounds everywhere."
+                    )
+                declared_bounds[name] = (lo, hi)
                 axis_map[axis] = (name, lo, hi)
             else:
                 raise ValueError(
@@ -453,6 +462,18 @@ def _propagate_metadata_dynamic(
     spec = _parse_dynamic_shapes(gm, dynamic_shapes)
     placeholders = [node for node in gm.graph.nodes if node.op == "placeholder"]
     example_shapes = _example_shapes(placeholders, example_inputs)
+    # Validate declarations against the example ranks before ShapeProp mutates gm.
+    for node in placeholders:
+        axis_map = spec.get(node, {})
+        example_shape = example_shapes.get(node)
+        if example_shape is not None:
+            for axis in axis_map:
+                if axis >= len(example_shape):
+                    raise ValueError(
+                        f"dynamic_shapes declares axis {axis} for {node.name!r}, but the "
+                        f"example input has rank {len(example_shape)}."
+                    )
+
     concrete_ok = (
         example_inputs is not None and _shape_prop_annotate(gm, example_inputs)
     )
@@ -480,13 +501,6 @@ def _propagate_metadata_dynamic(
     for node in placeholders:
         axis_map = spec.get(node, {})
         example_shape = example_shapes.get(node)
-        if example_shape is not None:
-            for axis in axis_map:
-                if axis >= len(example_shape):
-                    raise ValueError(
-                        f"dynamic_shapes declares axis {axis} for {node.name!r}, but the "
-                        f"example input has rank {len(example_shape)}."
-                    )
 
         base = node.meta.get("markat_shape") if concrete_ok else None
         base = hints.get(node) if base is None else base

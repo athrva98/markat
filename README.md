@@ -124,7 +124,7 @@ proto, export_report = markat.export_onnx(
 )
 ```
 
-A single exported file then accepts any batch in `[1, 8]` in ONNX Runtime without re-export. During simplification the declared axes stay symbolic: the cost model evaluates them at the example dimension (or the midpoint of the declared interval), and the e-graph accepts a rewrite only when it improves at that typical point and does not regress at any sampled `min`/`max` endpoint.
+A single exported file then accepts any batch in `[1, 8]` in ONNX Runtime without re-export. During simplification the declared axes stay symbolic: the cost model evaluates them at the example dimension (or the midpoint of the declared interval), and the e-graph accepts a rewrite only when it improves at that typical point and does not regress at any sampled `min`/`max` endpoint. Bounds are priced on the artifact that is actually spliced; unbounded endpoints are not sampled, and more than three bounded symbols switch to one-symbol-at-a-time endpoint deviations.
 
 To inspect the batch statistics for a single layer:
 
@@ -230,7 +230,7 @@ The demos build representative Transformer and four-camera DiT policies, run the
 python -m pytest -q --cov=markat --cov-branch --cov-report=term-missing
 ```
 
-The suite contains **289 tests** and reports **96.6% branch coverage** locally. CI runs it on Linux with Python 3.10 and 3.12 and on Windows with Python 3.12, publishes the per-module table to the job summary, and uploads `coverage.xml`. `[tool.coverage.report] fail_under` is the ratchet floor; raise it as the suite grows. A `policy` job enforces the floor, rejects new skip/xfail markers and workflow bypasses, and requires tests for executable source changes; the Linux Python 3.12 job enforces 95% patch coverage with `diff-cover`.
+The suite contains **293 tests** and reports **96.6% branch coverage** locally. CI runs it on Linux with Python 3.10 and 3.12 and on Windows with Python 3.12, publishes the per-module table to the job summary, and uploads `coverage.xml`. `[tool.coverage.report] fail_under` is the ratchet floor; raise it as the suite grows. A `policy` job enforces the floor, rejects new skip/xfail markers and workflow bypasses, and requires tests for executable source changes; the Linux Python 3.12 job enforces 95% patch coverage with `diff-cover`.
 
 What the tests cover:
 

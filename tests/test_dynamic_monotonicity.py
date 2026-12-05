@@ -8,9 +8,11 @@ import torch.nn as nn
 from torch.export import Dim
 
 from markat.config import AlgebraicConfig, HardwareProfile
+from markat.egraph.core import ClassMeta, EGraph, ENode
 from markat.egraph.pass_runner import (
     _binding_key,
     _collect_dim_bounds,
+    _fixed_selection_cost,
     _rewrite_is_cost_monotone,
     _sample_binding_keys,
     _sample_bindings,
@@ -65,6 +67,141 @@ def test_monotone_gate_handles_empty_bounds_and_missing_typical() -> None:
             {"batch": (1, 4, 8)},
         )
         is False
+    )
+
+
+def test_fixed_selection_cost_prices_the_spliced_artifact_at_endpoints() -> None:
+    eg = EGraph()
+    post_leaf = eg.add(
+        ENode("leaf", (), ("post_leaf",)),
+        ClassMeta(shape=(4,), dtype=torch.float32),
+    )
+    cheap_typical = eg.add(
+        ENode("cheap_typical", (post_leaf,)),
+        ClassMeta(shape=(4,), dtype=torch.float32),
+    )
+    cheap_endpoint = eg.add(
+        ENode("cheap_endpoint", (post_leaf,)),
+        ClassMeta(shape=(4,), dtype=torch.float32),
+    )
+    post_root = eg.merge(cheap_typical, cheap_endpoint)
+
+    pre_leaf = eg.add(
+        ENode("leaf", (), ("pre_leaf",)),
+        ClassMeta(shape=(4,), dtype=torch.float32),
+    )
+    pre_root = eg.add(
+        ENode("pre", (pre_leaf,)),
+        ClassMeta(shape=(4,), dtype=torch.float32),
+    )
+    uniform_root = eg.add(
+        ENode("uniform", (pre_leaf,)),
+        ClassMeta(shape=(4,), dtype=torch.float32),
+    )
+    left = eg.add(
+        ENode("left", (post_leaf,)),
+        ClassMeta(shape=(4,), dtype=torch.float32),
+    )
+    right = eg.add(
+        ENode("right", (post_leaf,)),
+        ClassMeta(shape=(4,), dtype=torch.float32),
+    )
+    diamond_root = eg.add(
+        ENode("diamond", (left, right)),
+        ClassMeta(shape=(4,), dtype=torch.float32),
+    )
+
+    costs_by_binding = {
+        1: {
+            "cheap_typical": 1.0,
+            "cheap_endpoint": 10.0,
+            "pre": 50.0,
+            "uniform": 10.0,
+            "left": 2.0,
+            "right": 3.0,
+            "diamond": 0.0,
+        },
+        4: {
+            "cheap_typical": 1.0,
+            "cheap_endpoint": 10.0,
+            "pre": 50.0,
+            "uniform": 10.0,
+            "left": 2.0,
+            "right": 3.0,
+            "diamond": 0.0,
+        },
+        8: {
+            "cheap_typical": 100.0,
+            "cheap_endpoint": 10.0,
+            "pre": 50.0,
+            "uniform": 10.0,
+            "left": 2.0,
+            "right": 3.0,
+            "diamond": 0.0,
+        },
+    }
+
+    def cost_at(binding: int):
+        costs = costs_by_binding[binding]
+
+        def cost_fn(enode: ENode, graph: EGraph) -> float:
+            return costs.get(enode.op, 0.0)
+
+        return cost_fn
+
+    # The typical-optimal and endpoint-optimal selections differ.
+    typical_selection = eg.extract_best(cost_at(4))
+    endpoint_selection = eg.extract_best(cost_at(8))
+    assert typical_selection[eg.find(post_root)][1].op == "cheap_typical"
+    assert endpoint_selection[eg.find(post_root)][1].op == "cheap_endpoint"
+
+    pre_costs = {
+        _binding_key({"batch": size}): _fixed_selection_cost(
+            typical_selection, [pre_root], cost_at(size), eg
+        )
+        for size in (1, 4, 8)
+    }
+    # Price the artifact that would actually be spliced: cheap_typical.
+    post_costs = {
+        _binding_key({"batch": size}): _fixed_selection_cost(
+            typical_selection, [post_root], cost_at(size), eg
+        )
+        for size in (1, 4, 8)
+    }
+    assert post_costs[_binding_key({"batch": 4})] == 1.0
+    assert post_costs[_binding_key({"batch": 8})] == 100.0
+
+    # A shared child is priced once (memoized), and a class missing from the
+    # selection contributes nothing.
+    assert (
+        _fixed_selection_cost(typical_selection, [diamond_root], cost_at(4), eg)
+        == 5.0
+    )
+    assert _fixed_selection_cost({}, [post_root], cost_at(4), eg) == 0.0
+
+    # Per-sample-optimal selection would choose cheap_endpoint at max (10) and
+    # accept; the fixed spliced artifact regresses and the gate must reject.
+    assert (
+        _rewrite_is_cost_monotone(
+            pre_costs, post_costs, {"batch": (1, 4, 8)}
+        )
+        is False
+    )
+
+    # A typical selection with no endpoint regression is accepted by the same
+    # fixed-selection gate.
+    uniform_costs = {
+        _binding_key({"batch": size}): _fixed_selection_cost(
+            typical_selection, [uniform_root], cost_at(size), eg
+        )
+        for size in (1, 4, 8)
+    }
+    assert uniform_costs[_binding_key({"batch": 8})] == 10.0
+    assert (
+        _rewrite_is_cost_monotone(
+            pre_costs, uniform_costs, {"batch": (1, 4, 8)}
+        )
+        is True
     )
 
 
