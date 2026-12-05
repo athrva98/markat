@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import copy
 from dataclasses import dataclass
 import math
 from typing import Any
@@ -19,7 +18,11 @@ from markat.calibration.profiler import CalibrationProfile, _extract_primary_ten
 from markat.config import QuantScheme, QuantizationConfig
 from markat.cost_model import _dtype_bytes
 from markat.passes.folding import _set_submodule
-from markat.quantization.ops import build_quantized_module
+from markat.quantization.ops import (
+    _evaluate_quantized,
+    build_quantized_module,
+    chunked_quantized_forwards,
+)
 from markat.quantization.smoothing import (
     apply_hadamard_lowrank_smoothing,
     apply_smoothquant_migration,
@@ -118,7 +121,7 @@ def _evaluate_layer_candidates(
             else orig_bytes
         )
         with torch.no_grad():
-            y_q = qmod(x_eval).float()
+            y_q = _evaluate_quantized(qmod, x_eval).float()
             err_energy = float((y_ref - y_q).pow(2).sum().item())
 
         if err_energy <= 1e-18:
@@ -140,6 +143,9 @@ def _evaluate_layer_candidates(
                 sqnr_db=sqnr,
             )
         )
+        # Release the candidate buffers before the next scheme is built; otherwise
+        # one full quantized copy stays alive through the next construction.
+        del y_q, qmod
 
     return orig_bytes, candidates
 
@@ -212,7 +218,7 @@ def _measure_end_to_end_fidelity(
         return None
     ref_cat: list[torch.Tensor] = []
     approx_cat: list[torch.Tensor] = []
-    with torch.no_grad():
+    with chunked_quantized_forwards(gm), torch.no_grad():
         for batch, ref_t in zip(verification_batches, reference_outputs):
             raw = gm(*batch)
             app_t = _extract_primary_tensor(raw)
@@ -252,13 +258,17 @@ def run_mixed_precision_quantization(
     eligible_mods: dict[str, nn.Module] = {}
     for name, mod in gm.named_modules():
         if type(mod) is nn.Linear and mod.weight.numel() >= config.min_weight_elements:
-            eligible_mods[name] = copy.deepcopy(mod)
+            # Reference the graph's module, not a copy. Candidate evaluation and
+            # quantized-module construction only read exact Linear/Conv2d state,
+            # and the selected module replaces this one by name, so a private
+            # copy would only duplicate storage for the whole planning phase.
+            eligible_mods[name] = mod
         elif (
             config.quantize_conv2d
             and type(mod) is nn.Conv2d
             and mod.weight.numel() >= config.min_weight_elements
         ):
-            eligible_mods[name] = copy.deepcopy(mod)
+            eligible_mods[name] = mod
 
     if not eligible_mods:
         return events

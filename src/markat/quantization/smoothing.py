@@ -17,9 +17,23 @@ import torch.nn.functional as F
 
 from markat.calibration.profiler import CalibrationProfile
 from markat.config import QuantizationConfig
+from markat.ir.weight_store import own_module
 from markat.passes.folding import _set_submodule
 from markat.report import RewriteEvent
 from markat.structure.ops import LowRankLinear
+
+
+def _materialize_owned(
+    gm: nn.Module, modules: dict[str, nn.Module], name: str
+) -> nn.Module:
+    """Install a private copy of ``name`` before a pass mutates it in place."""
+    owned = own_module(modules[name])
+    owned.eval()
+    for parameter in owned.parameters():
+        parameter.requires_grad_(False)
+    _set_submodule(gm, name, owned)  # type: ignore[arg-type]
+    modules[name] = owned
+    return owned
 
 
 def build_block_hadamard(dim: int, device: torch.device, dtype: torch.dtype = torch.float32) -> torch.Tensor | None:
@@ -49,20 +63,29 @@ def apply_hadamard_lowrank_smoothing(gm: fx.GraphModule) -> list[RewriteEvent]:
     """Apply zero-cost orthogonal Walsh-Hadamard rotation inside `LowRankLinear` bottlenecks (`W_up @ H`, `H^T @ W_down`)."""
     events: list[RewriteEvent] = []
     rotated = 0
-    for name, mod in gm.named_modules():
+    for name, mod in list(gm.named_modules()):
         if not isinstance(mod, LowRankLinear):
             continue
         h = build_block_hadamard(mod.rank, device=mod.proj_down.weight.device, dtype=torch.float32)
         if h is None:
             continue
+        # A LowRankLinear reached through the graph may share storage with the
+        # caller's model, so rotate a private copy and install it. A LowRankLinear
+        # passed as the root module is the caller's object and is rotated in place.
+        if name == "":
+            target = mod
+        else:
+            target = own_module(mod)
+            assert isinstance(target, LowRankLinear)
+            _set_submodule(gm, name, target)  # type: ignore[arg-type]
         with torch.no_grad():
-            orig_dtype = mod.proj_down.weight.dtype
+            orig_dtype = target.proj_down.weight.dtype
             # proj_down(x) = x @ W_down^T; we want (x @ W_down^T) @ H = x @ (H^T @ W_down)^T
-            w_down_rot = (h.t() @ mod.proj_down.weight.float()).to(dtype=orig_dtype)
+            w_down_rot = (h.t() @ target.proj_down.weight.float()).to(dtype=orig_dtype)
             # proj_up(z_rot) = z_rot @ W_up^T; since z_rot = z @ H and H H^T = I, W_up_rot = W_up @ H
-            w_up_rot = (mod.proj_up.weight.float() @ h).to(dtype=orig_dtype)
-            mod.proj_down.weight.copy_(w_down_rot)
-            mod.proj_up.weight.copy_(w_up_rot)
+            w_up_rot = (target.proj_up.weight.float() @ h).to(dtype=orig_dtype)
+            target.proj_down.weight.copy_(w_down_rot)
+            target.proj_up.weight.copy_(w_up_rot)
             rotated += 1
 
     if rotated > 0:
@@ -164,7 +187,7 @@ def apply_smoothquant_migration(
             with torch.no_grad():
                 for n in lin_nodes:
                     lname = str(n.target)
-                    lmod = modules[lname]
+                    lmod = _materialize_owned(gm, modules, lname)
                     assert isinstance(lmod, nn.Linear)
                     lmod.weight.mul_(s_dev.unsqueeze(0))
                     if lname in profile.layer_stats:
@@ -201,9 +224,11 @@ def apply_smoothquant_migration(
                 and type(modules.get(str(prev_node.target))) is nn.Linear
                 and sum(1 for n in gm.graph.nodes if n.op == "call_module" and n.target == prev_node.target) == 1
             ):
-                up_lin = modules[str(prev_node.target)]
-                assert isinstance(up_lin, nn.Linear)
-                if up_lin.out_features == scales.numel():
+                up_lin_ref = modules[str(prev_node.target)]
+                assert isinstance(up_lin_ref, nn.Linear)
+                if up_lin_ref.out_features == scales.numel():
+                    up_lin = _materialize_owned(gm, modules, str(prev_node.target))
+                    assert isinstance(up_lin, nn.Linear)
                     device = up_lin.weight.device
                     dtype = up_lin.weight.dtype
                     s_dev = scales.to(device=device, dtype=dtype)
@@ -213,7 +238,7 @@ def apply_smoothquant_migration(
                             up_lin.bias.div_(s_dev)
                         for n in lin_nodes:
                             lname = str(n.target)
-                            lmod = modules[lname]
+                            lmod = _materialize_owned(gm, modules, lname)
                             assert isinstance(lmod, nn.Linear)
                             lmod.weight.mul_(s_dev.unsqueeze(0))
                             if lname in profile.layer_stats:

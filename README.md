@@ -239,7 +239,7 @@ The demos build representative Transformer and four-camera DiT policies, run the
 python -m pytest -q --cov=markat --cov-branch --cov-report=term-missing
 ```
 
-The suite contains **491 tests** and reports **97.2% branch coverage** locally. CI runs it on Linux with Python 3.10 and 3.12 and on Windows with Python 3.12, publishes the per-module table to the job summary, and uploads `coverage.xml`. `[tool.coverage.report] fail_under` is the ratchet floor; raise it as the suite grows. A `policy` job enforces the floor, rejects new skip/xfail markers and workflow bypasses, and requires tests for executable source changes; the Linux Python 3.12 job enforces 95% patch coverage with `diff-cover`.
+The suite contains **514 tests** and reports **97.3% branch coverage** locally. CI runs it on Linux with Python 3.10 and 3.12 and on Windows with Python 3.12, publishes the per-module table to the job summary, and uploads `coverage.xml`. `[tool.coverage.report] fail_under` is the ratchet floor; raise it as the suite grows. A `policy` job enforces the floor, rejects new skip/xfail markers and workflow bypasses, and requires tests for executable source changes; the Linux Python 3.12 job enforces 95% patch coverage with `diff-cover`.
 
 What the tests cover:
 
@@ -253,6 +253,7 @@ What the tests cover:
 - multi-stream vectorization (including ConvTranspose2d + GroupNorm, `interpolate`, and `grid_sample` stems), loop hoisting, and the dual-rate runner;
 - exact metadata and Roofline cost coverage for Conv1d/2d/3d, ConvTranspose2d, grouped/depthwise convolution, GroupNorm, InstanceNorm2d, RMSNorm, `interpolate`, and `grid_sample`, including declared dynamic dimensions;
 - ONNX export, QDQ lowering, custom-plugin export, EP audits, and ONNX Runtime parity;
+- copy-on-write ingestion, export, and planning: parameter/buffer storage sharing, caller-model immutability when SmoothQuant/Hadamard passes materialize ownership, tied and non-persistent state, zero-size and meta tensors, and a subprocess peak-RSS check below `1.25x` parameter bytes;
 - dynamic-shape declaration through `markat.simplify` and `markat.export_onnx`, including named symbolic ONNX axes across multiple inputs and axes, single-file ORT parity for a ViT-B/32 and an MLP across batch sizes, and interval-aware e-graph rewrite monotonicity;
 - real torchvision architectures (ResNet-18, ConvNeXt-Tiny, ViT-B/32, random weights) locked in as checked-in optimized-graph goldens with numerical parity checks;
 - the CLI entry points.
@@ -260,11 +261,13 @@ What the tests cover:
 ## Limitations
 
 - The test suite uses synthetic modules that reproduce the relevant graph patterns, plus real torchvision architectures (ResNet-18, ConvNeXt-Tiny, ViT-B/32) with random initialization; it does not run pretrained checkpoints, including pretrained VLA, DiT, or BEV models.
+- Ingestion, export, and quantization planning share registered parameter/buffer storage copy-on-write rather than cloning weights. Treat a model as read-only while its compiled graph is alive; mutating the caller's weights after ingestion is visible through the graph. Passes that rewrite a weight materialize a private copy first.
 - CI is CPU-only. TensorRT, QNN, and OpenVINO support is validated by operator audits and ONNX structure, not by executing on those devices.
 - Equivalence is checked by SQNR and relative L2 on sampled inputs, not by formal verification.
 - The e-graph is local to each algebraic island; it is not a whole-program superoptimizer.
 - Bounded static scan unrolling covers a single init leaf, a single xs leaf, no additional inputs, no reverse flag, and `1 <= K <= 20`; larger, symbolic, or multi-leaf scans stay as ONNX `Scan` and fail strict single-partition export on TensorRT/QNN profiles. Unrolling is top-level only: a `scan` nested inside a `cond`/`while_loop` body is left as ONNX `Scan`.
 - Static TorchScript translation handles a fixed ATen op set. Unsupported control flow requires `example_inputs` so the exporter can trace the model.
+- Copy-on-write sharing covers registered parameters and buffers (including tied and non-persistent state); plain tensor attributes that are not registered are deep-copied. Shared storage is read-only, so a pass that mutates weights or buffers in place must materialize the owning module first. Safetensors `mmap` streaming during ingestion and automatic `external_data` export above the 1.8 GB Protobuf limit are not implemented yet.
 
 ## Repository layout
 
@@ -275,7 +278,7 @@ src/markat/
   egraph/         e-graph core, rewrite rules, lifting/extraction
   exporter/       ONNX/QDQ export, EP audit, bundle and C++ header
   frontend/       FX, TorchScript, torch.export ingestion and metadata
-  ir/             canonicalization, operator registry, higher-order region discovery/unrolling
+  ir/             canonicalization, operator registry, region discovery/unrolling, zero-copy weight store
   passes/         constant folding, affine folding, fusion, identity cleanup, CSE
   quantization/   quantized ops, planner, SmoothQuant/Hadamard
   robotics/       multi-stream vectorization and loop hoisting

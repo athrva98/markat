@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import copy
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 import json
@@ -22,6 +21,7 @@ import torch.nn as nn
 from markat.backends.profiles import TargetBackendProfile
 from markat.calibration.profiler import _extract_primary_tensor
 from markat.ir.regions import unroll_scan_regions
+from markat.ir.weight_store import cow_clone
 from markat.report import FidelityMetrics
 from markat.robotics.loop_hoister import HoistedDiffusionRollout
 from markat.structure.ops import BlockSparseAttention
@@ -251,7 +251,9 @@ def export_onnx(
     named symbolic dimensions instead of baked static shapes.
     """
     ex_tuple = (example_inputs,) if isinstance(example_inputs, torch.Tensor) else tuple(example_inputs)
-    export_mod = copy.deepcopy(model).eval()
+    # Share untouched weights with the caller; scan unrolling and plugin flags
+    # mutate only the copied module tree, never the shared tensor storage.
+    export_mod = cow_clone(model)
     if target_backend is not None and target_backend.unroll_fixed_scan:
         # ``torch.onnx.export`` re-traces the module, so unrolling on the copy
         # keeps the caller's graph unchanged while emitting a loop-free model.

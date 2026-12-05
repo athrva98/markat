@@ -23,6 +23,7 @@ from markat.passes.folding import fold_affine_norms, fold_constants
 from markat.passes.fusion import eliminate_identities_and_cse, fuse_horizontal_linears
 from markat.passes.identities import eliminate_aten_scalar_identities
 from markat.quantization.planner import run_mixed_precision_quantization
+from markat.quantization.ops import chunked_quantized_forwards
 from markat.report import FidelityMetrics, RewriteEvent, SimplificationReport
 from markat.robotics.multistream import vectorize_isomorphic_streams
 from markat.structure.specializer import (
@@ -253,21 +254,25 @@ class MarkatSimplifier:
         _cleanup_unused_submodules_and_buffers(gm)
         gm.graph.lint()
         gm.recompile()
-        propagate_metadata(gm, norm_example, dynamic_shapes=dynamic_shapes)
-        report.after = self.cost_model.evaluate_graph(gm)
+        # Quantized leaves keep their export-facing ``forward``; internal
+        # metadata propagation and final verification use the memory-bounded
+        # evaluation path instead of materializing a full dequantized weight.
+        with chunked_quantized_forwards(gm):
+            propagate_metadata(gm, norm_example, dynamic_shapes=dynamic_shapes)
+            report.after = self.cost_model.evaluate_graph(gm)
 
-        if self.config.verify_numerics and cal_batches and baseline_outputs:
-            ref_vecs: list[torch.Tensor] = []
-            sim_vecs: list[torch.Tensor] = []
-            with torch.no_grad():
-                for batch, ref_t in zip(cal_batches, baseline_outputs):
-                    sim_raw = gm(*batch)
-                    sim_t = _extract_primary_tensor(sim_raw)
-                    if sim_t is not None:
-                        ref_vecs.append(ref_t.float().reshape(-1).cpu())
-                        sim_vecs.append(sim_t.float().reshape(-1).cpu())
-            if ref_vecs:
-                report.fidelity = FidelityMetrics.compute(torch.cat(ref_vecs), torch.cat(sim_vecs))
+            if self.config.verify_numerics and cal_batches and baseline_outputs:
+                ref_vecs: list[torch.Tensor] = []
+                sim_vecs: list[torch.Tensor] = []
+                with torch.no_grad():
+                    for batch, ref_t in zip(cal_batches, baseline_outputs):
+                        sim_raw = gm(*batch)
+                        sim_t = _extract_primary_tensor(sim_raw)
+                        if sim_t is not None:
+                            ref_vecs.append(ref_t.float().reshape(-1).cpu())
+                            sim_vecs.append(sim_t.float().reshape(-1).cpu())
+                if ref_vecs:
+                    report.fidelity = FidelityMetrics.compute(torch.cat(ref_vecs), torch.cat(sim_vecs))
 
         return gm, report
 
