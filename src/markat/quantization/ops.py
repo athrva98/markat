@@ -18,13 +18,14 @@ from markat.config import QuantScheme
 
 # Internal dequantization/quantization block size. Chunked paths keep at most a
 # few of these alive at once so evaluating a multi-gigabyte weight does not
-# materialize two full float copies.
-_DEQUANT_CHUNK_BYTES = 8 * 1024 * 1024
+# materialize two full float copies. A small block also bounds overlap with the
+# retained selected-quantized module and the half-precision candidate.
+_DEQUANT_CHUNK_BYTES = 2 * 1024 * 1024
 
 
 def _quant_budget() -> int:
     """Construction blocks are smaller because quantization keeps several temporaries alive."""
-    return max(_DEQUANT_CHUNK_BYTES // 4, 1)
+    return max(_DEQUANT_CHUNK_BYTES // 2, 1)
 
 
 def _chunk_rows(
@@ -65,7 +66,12 @@ def _quantize_per_out_channel(
         end = min(start + rows, out_features)
         block = weight[start:end].detach().float()
         scale = scales[start:end].reshape((-1,) + (1,) * (block.dim() - 1))
-        quantized[start:end] = torch.clamp(torch.round(block / scale), qmin, qmax).to(torch.int8)
+        # ``block / scale`` is a fresh tensor; round/clamp in place to avoid two
+        # additional full-block temporaries.
+        scaled = block / scale
+        scaled.round_()
+        scaled.clamp_(qmin, qmax)
+        quantized[start:end] = scaled.to(torch.int8)
     return quantized
 
 
@@ -91,7 +97,9 @@ def _quantize_to_fp8(weight: torch.Tensor, scale: float) -> torch.Tensor:
     for start in range(0, out_features, rows):
         end = min(start + rows, out_features)
         block = weight[start:end].detach().float()
-        quantized[start:end] = (block / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+        scaled = block / scale
+        scaled.clamp_(-448.0, 448.0)
+        quantized[start:end] = scaled.to(torch.float8_e4m3fn)
     return quantized
 
 
@@ -770,17 +778,18 @@ class INT4GroupwiseLinear(nn.Module):
     ) -> torch.Tensor:
         """Row-range slice of :meth:`unpack_dequantize` for chunked evaluation."""
         packed = self.packed_weight[start:end]
-        low = (packed & 0x0F).to(torch.int8) - 8
-        high = ((packed >> 4) & 0x0F).to(torch.int8) - 8
         rows = end - start
-        unpacked = torch.stack((low, high), dim=-1).reshape(rows, self.padded_in)
+        # Reassemble nibbles into one int8 block, then upcast once and scale in
+        # place; the stack/intermediate variants doubled the transient footprint.
+        unpacked = torch.empty((rows, self.padded_in), dtype=torch.int8, device=packed.device)
+        unpacked[:, 0::2] = (packed & 0x0F).to(torch.int8) - 8
+        unpacked[:, 1::2] = ((packed >> 4) & 0x0F).to(torch.int8) - 8
         valid_g = unpacked[:, : self.num_groups * self.group_size].view(
             rows, self.num_groups, self.group_size
         )
-        deq = (
-            valid_g.to(target_dtype) * self.scales[start:end].to(target_dtype).unsqueeze(-1)
-        ).reshape(rows, self.num_groups * self.group_size)
-        return deq[:, : self.in_features]
+        deq = valid_g.to(target_dtype)
+        deq.mul_(self.scales[start:end].to(target_dtype).unsqueeze(-1))
+        return deq.reshape(rows, self.num_groups * self.group_size)[:, : self.in_features]
 
     def effective_parameter_bytes(self) -> int:
         b = self.packed_weight.numel() * 1 + self.scales.numel() * 2

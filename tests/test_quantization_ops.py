@@ -301,6 +301,12 @@ def test_chunked_int8_construction_matches_full_quantization(monkeypatch: pytest
     assert torch.equal(static.qweight, asymmetric)
     assert torch.equal(static.w_scales, scales)
 
+    fp8 = FP8E4M3QDQLinear(lin, stats=_stats(torch.randn(4, 16), 3.0))
+    fp8_scale = float(weight.abs().max().clamp(min=1e-8).item() / 448.0)
+    fp8_reference = (weight / fp8_scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    assert fp8.w_scale == fp8_scale
+    assert torch.equal(fp8.qweight_fp8.float(), fp8_reference.float())
+
     conv = nn.Conv2d(4, 8, 2, bias=False)
     conv_weight = conv.weight.detach().float()
     conv_scales = (conv_weight.reshape(8, -1).abs().amax(dim=1).clamp(min=1e-8) / 127).contiguous()
