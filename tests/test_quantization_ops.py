@@ -397,6 +397,37 @@ def test_chunked_conv2d_forward_matches_forward(monkeypatch: pytest.MonkeyPatch)
         assert torch.allclose(reference, chunked, atol=1e-6, rtol=1e-5)
 
 
+def test_chunked_grouped_conv2d_subchunks_within_group_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A full group (4 out x 4 in x 3 x 3 = 144 bytes/row) exceeds the 320-byte
+    # budget, so the chunked path must dequantize at most 2 channels per step
+    # instead of materializing the whole group.
+    monkeypatch.setattr(quant_ops, "_DEQUANT_CHUNK_BYTES", 320)
+    torch.manual_seed(80)
+    conv = nn.Conv2d(8, 8, 3, padding=1, groups=2)
+    x = torch.randn(2, 8, 8, 8)
+    module = build_quantized_module(conv, QuantScheme.INT8_STATIC_QDQ, stats=_stats(x, 3.0))
+    assert isinstance(module, StaticINT8QDQConv2d)
+
+    calls: list[tuple[int, int]] = []
+    real_chunked = quant_ops._chunked_conv2d
+
+    def counting_chunked(x_, out_channels_, dequant_channels, *args, **kwargs):
+        def counted(start: int, end: int):
+            calls.append((start, end))
+            return dequant_channels(start, end)
+
+        return real_chunked(x_, out_channels_, counted, *args, **kwargs)
+
+    monkeypatch.setattr(quant_ops, "_chunked_conv2d", counting_chunked)
+    chunked = module.forward_chunked(x)
+
+    rows = quant_ops._chunk_rows(4, 4 * 9, 4)
+    assert rows == 2
+    # Group 0 channels 0..3 and group 1 channels 4..7, each in 2-channel steps.
+    assert calls == [(0, 2), (2, 4), (4, 6), (6, 8)]
+    assert torch.allclose(module(x), chunked, atol=1e-6, rtol=1e-5)
+
+
 def test_chunked_int8_construction_matches_full_quantization(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(quant_ops, "_DEQUANT_CHUNK_BYTES", 32)
     torch.manual_seed(79)
@@ -461,3 +492,100 @@ def test_chunk_helpers_handle_zero_output_channels() -> None:
     assert quant_ops._quantize_per_out_channel(empty, torch.empty(0), -127, 127).shape == (0, 4)
     assert quant_ops._global_absmax(empty) == 0.0
     assert quant_ops._quantize_to_fp8(empty, 1.0).shape == (0, 4)
+
+
+def test_chunked_quantized_forwards_restores_forwards_on_exception() -> None:
+    """An exception mid-run must still restore every original class forward."""
+    q = INT8WeightOnlyLinear(nn.Linear(4, 4))
+    root = nn.Sequential()
+    root.add_module("leaf", q)
+
+    sentinel = torch.full((1, 4), 42.0)
+
+    def fake_chunked(x: torch.Tensor) -> torch.Tensor:
+        return sentinel
+
+    q.forward_chunked = fake_chunked
+
+    with pytest.raises(RuntimeError):
+        with quant_ops.chunked_quantized_forwards(root) as yielded:
+            assert yielded is root
+            assert q.__dict__["forward"] is q.forward_chunked
+            assert q(torch.zeros(1, 4)) is sentinel
+            raise RuntimeError("evaluation failed mid-run")
+
+    # The finally block deleted the injected entry, so the class forward,
+    # not the chunked stand-in, serves calls after the context.
+    assert "forward" not in q.__dict__
+    assert q(torch.zeros(1, 4)) is not sentinel
+
+
+def test_chunked_quantized_forwards_skips_non_markat_modules() -> None:
+    """Classes defined outside markat.quantization.ops are never patched."""
+    foreign_calls: list[torch.Tensor] = []
+
+    class ForeignChunked(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            foreign_calls.append(x)
+            return x + 1.0
+
+        def forward_chunked(self, x: torch.Tensor) -> torch.Tensor:
+            return x + 2.0
+
+    foreign = ForeignChunked()
+    q = INT8WeightOnlyLinear(nn.Linear(4, 4))
+    root = nn.Sequential()
+    root.add_module("foreign", foreign)
+    root.add_module("leaf", q)
+
+    with quant_ops.chunked_quantized_forwards(root):
+        assert "forward" not in foreign.__dict__
+        assert float(foreign(torch.zeros(1))) == 1.0
+        assert "forward" in q.__dict__
+    assert foreign_calls  # the foreign forward, never forward_chunked, served the call
+    assert "forward" not in foreign.__dict__
+    assert "forward" not in q.__dict__
+
+
+def test_chunked_quantized_forwards_preserves_instance_forward_override() -> None:
+    """An instance-level forward override wins over forward_chunked and survives the block."""
+    q = INT8WeightOnlyLinear(nn.Linear(4, 4))
+    root = nn.Sequential()
+    root.add_module("leaf", q)
+    calls: list[torch.Tensor] = []
+
+    def override(x: torch.Tensor) -> torch.Tensor:
+        calls.append(x)
+        return torch.zeros(1, 4)
+
+    q.forward = override  # instance attribute shadowing the class method
+
+    with quant_ops.chunked_quantized_forwards(root):
+        # The guard refuses to overwrite an existing instance forward.
+        assert q.__dict__["forward"] is override
+        q(torch.ones(1, 4))
+    assert calls
+    assert q.__dict__["forward"] is override
+
+
+def test_chunked_quantized_forwards_processes_shared_leaf_once() -> None:
+    """A leaf referenced from two parents is patched once, so exit never double-deletes."""
+    q = INT8WeightOnlyLinear(nn.Linear(4, 4))
+    root = nn.Sequential()
+    root.add_module("first", q)
+    root.add_module("second", q)
+
+    sentinel = torch.full((1, 4), 7.0)
+
+    def fake_chunked(x: torch.Tensor) -> torch.Tensor:
+        return sentinel
+
+    q.forward_chunked = fake_chunked
+
+    with quant_ops.chunked_quantized_forwards(root):
+        assert q.__dict__["forward"] is q.forward_chunked
+        # Both Sequential slots route through the shared leaf's chunked path.
+        assert root(torch.zeros(1, 4)) is sentinel
+    # Patching twice would install two list entries and the second
+    # restoration would raise KeyError; a clean exit proves dedup.
+    assert "forward" not in q.__dict__

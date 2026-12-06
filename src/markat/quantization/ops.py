@@ -137,7 +137,12 @@ def _chunked_conv2d(
     kernel_elems: int,
     post=None,
 ) -> torch.Tensor:
-    """Apply a Conv2d one output-channel block (or group) at a time, concatenating on dim 1."""
+    """Apply a Conv2d one output-channel block at a time, concatenating on dim 1.
+
+    Grouped convolutions run one output-channel block *within* each group so a
+    whole group's weights never dequantize at once: the per-step budget must
+    hold for a 512-group conv just as it does for a plain one.
+    """
     if out_channels == 0:
         # Degenerate zero-channel layer: F.conv2d rejects an empty weight, so
         # return the empty output directly (batch and spatial shape kept,
@@ -149,20 +154,22 @@ def _chunked_conv2d(
     outputs: list[torch.Tensor] = []
     if groups > 1:
         out_per_group = out_channels // groups
+        rows = _chunk_rows(out_per_group, in_per_group * kernel_elems, 4)
         for group in range(groups):
-            start = group * out_per_group
-            end = start + out_per_group
-            block_bias = None if bias is None else bias[start:end]
-            block = F.conv2d(
-                x[:, group * in_per_group : (group + 1) * in_per_group],
-                dequant_channels(start, end),
-                block_bias,
-                stride,
-                padding,
-                dilation,
-                groups=1,
-            )
-            outputs.append(block if post is None else post(block))
+            group_start = group * out_per_group
+            for start in range(group_start, group_start + out_per_group, rows):
+                end = min(start + rows, group_start + out_per_group)
+                block_bias = None if bias is None else bias[start:end]
+                block = F.conv2d(
+                    x[:, group * in_per_group : (group + 1) * in_per_group],
+                    dequant_channels(start, end),
+                    block_bias,
+                    stride,
+                    padding,
+                    dilation,
+                    groups=1,
+                )
+                outputs.append(block if post is None else post(block))
     else:
         rows = _chunk_rows(out_channels, in_per_group * kernel_elems, 4)
         for start in range(0, out_channels, rows):

@@ -237,7 +237,9 @@ def _is_affine_op(node: fx.Node, targets: frozenset[Any], method: str) -> bool:
     return node.op == "call_method" and node.target == method
 
 
-def _normalize_per_channel(tensor: torch.Tensor, mod: nn.Module) -> torch.Tensor | None:
+def _normalize_per_channel(
+    tensor: torch.Tensor, mod: nn.Module, out_rank: int | None = None
+) -> torch.Tensor | None:
     """Return a flat ``(out_channels,)`` per-channel view, or ``None`` if the broadcast is ambiguous.
 
     Linear outputs are ``[..., out_features]``, so ``(out_features,)`` and ``(1, out_features)``
@@ -245,8 +247,12 @@ def _normalize_per_channel(tensor: torch.Tensor, mod: nn.Module) -> torch.Tensor
     per-channel constant must be ``(out_channels, 1, ...)``. A plain ``(out_channels,)``
     tensor is *not* accepted for a convolution: PyTorch would broadcast it over the trailing
     spatial axis, which is not a per-channel affine and cannot be folded into the weights.
-    Leading-singleton forms such as ``(1, C, 1, 1)`` and ``(1, 1, O)`` broadcast correctly
-    but are intentionally refused for now; they are valid, just not folded.
+
+    Leading-singleton forms broadcast identically to the canonical shapes and are folded
+    too: ``(1, C, 1, ...)`` for a convolution, whose output rank is fixed by the module
+    type, and ``(1, 1, O)`` for a Linear whose propagated output rank is exactly 3. The
+    Linear form needs that rank: broadcast against a 2-D output would grow the rank to
+    ``(1, N, O)``, so without shape metadata the form stays refused as ambiguous.
     """
     out_channels = _out_channels(mod)
     if isinstance(mod, nn.Linear):
@@ -254,13 +260,19 @@ def _normalize_per_channel(tensor: torch.Tensor, mod: nn.Module) -> torch.Tensor
             return tensor
         if tensor.dim() == 2 and tensor.shape == (1, out_channels):
             return tensor.reshape(out_channels)
+        if out_rank == 3 and tensor.shape == (1, 1, out_channels):
+            return tensor.reshape(out_channels)
         return None
     rank = _spatial_rank(mod)
-    if tensor.dim() != rank + 1:
-        return None
-    if tensor.shape[0] != out_channels or any(dim != 1 for dim in tensor.shape[1:]):
-        return None
-    return tensor.reshape(out_channels)
+    if tensor.dim() == rank + 1:
+        if tensor.shape[0] != out_channels or any(dim != 1 for dim in tensor.shape[1:]):
+            return None
+        return tensor.reshape(out_channels)
+    # One extra leading axis: ``(1, C, 1, ...)`` right-aligns against the fixed
+    # output rank exactly like the canonical ``(C, 1, ...)`` form.
+    if tensor.dim() == rank + 2 and tensor.shape == (1, out_channels) + (1,) * rank:
+        return tensor.reshape(out_channels)
+    return None
 
 
 def _per_channel_scale_view(scale: torch.Tensor, mod: nn.Module) -> torch.Tensor:
@@ -400,8 +412,12 @@ def _fold_per_channel_affine(
     shift = _static_tensor(gm, shift_node)
     if scale is None or shift is None:
         return None
-    scale_flat = _normalize_per_channel(scale, mod)
-    shift_flat = _normalize_per_channel(shift, mod)
+    # The propagated output shape gates the 3-D Linear broadcast ``(1, 1, O)``:
+    # only a rank-3 output makes that form shape-preserving per-channel.
+    out_shape = producer.meta.get("markat_shape")
+    out_rank = len(out_shape) if out_shape is not None else None
+    scale_flat = _normalize_per_channel(scale, mod, out_rank)
+    shift_flat = _normalize_per_channel(shift, mod, out_rank)
     if scale_flat is None or shift_flat is None:
         return None
 
