@@ -981,3 +981,215 @@ def test_vit_patch_embed_attention_propagates_symbolic_sequence() -> None:
     assert one.estimated_flops > 0
     assert eight.estimated_flops == 8 * one.estimated_flops
     assert eight.estimated_mem_bytes > one.estimated_mem_bytes
+
+
+def test_broadcast_shape_prefers_non_unit_operand() -> None:
+    """A unit extent on the right contributes nothing, so the left extent wins.
+
+    This is the mirror of the existing left-unit case: ``(2, 3) * (1, 3)`` must
+    resolve to ``(2, 3)`` instead of taking the symbolic fallback.
+    """
+    assert _broadcast_shapes((2, 3), (1, 3)) == (2, 3)
+
+
+def test_sliced_dim_rejects_invalid_steps_and_non_integer_bounds() -> None:
+    """Only integer, non-zero steps and integer bounds can anchor an extent."""
+    from markat.frontend.metadata import _sliced_dim
+
+    tokens = sympy.Symbol("tokens", integer=True, positive=True)
+
+    assert _sliced_dim(8, slice(None, None, 0)) is None
+    assert _sliced_dim(8, slice(None, None, True)) is None
+    assert _sliced_dim(8, slice(None, None, sympy.Symbol("s"))) is None
+    # A symbolic size needs integer start and stop values to stay an interval.
+    assert _sliced_dim(tokens, slice(1.5, None)) is None
+    assert _sliced_dim(tokens, slice(0, 2.5)) is None
+
+
+def test_getitem_shape_handles_slice_wrapper_ellipsis_and_refusals() -> None:
+    """Slice-style indices are normalised; everything else keeps the fallback."""
+    from markat.frontend.metadata import _getitem_output_shape
+
+    batch = sympy.Symbol("batch", integer=True, positive=True)
+
+    # A bare slice is the one-axis form of a tuple index.
+    assert _getitem_output_shape((batch, 8), slice(1, None)) == (batch - 1, 8)
+    # Ellipsis expands to full slices over the untouched leading axes.
+    assert _getitem_output_shape((batch, 3, 8), (Ellipsis, slice(1, None))) == (
+        batch,
+        3,
+        7,
+    )
+    # New-axis insertion, over-indexing, tensor indices, and non-tuple shapes
+    # are not shape-derivable.
+    assert _getitem_output_shape((batch, 8), (None, slice(None))) is None
+    assert _getitem_output_shape((batch,), (slice(None), slice(None))) is None
+    assert _getitem_output_shape((batch, 8), (torch.tensor([0]), slice(None))) is None
+    assert _getitem_output_shape([2, 8], slice(None)) is None
+    # An undecidable slice (non-unit step over a symbol) propagates the refusal.
+    assert _getitem_output_shape((batch, 8), (slice(None, None, 2),)) is None
+
+
+def test_reduced_shape_rejects_unknown_keepdim_and_non_integer_dims() -> None:
+    """Reduction shapes require a real boolean keepdim and integer axes."""
+    from markat.frontend.metadata import _reduced_shape
+
+    assert _reduced_shape((4, 8), 0, None) is None
+    assert _reduced_shape((4, 8), (0, sympy.Symbol("d")), False) is None
+
+
+def test_cat_output_shape_defaults_dim_and_rejects_non_integer_or_rank_mismatch() -> None:
+    """``cat`` defaults to dim 0 and refuses uninterpretable axes/ranks."""
+    from markat.frontend.metadata import _cat_output_shape
+
+    assert _cat_output_shape([(2, 3), (4, 3)], None) == (6, 3)
+    assert _cat_output_shape([(2, 3)], sympy.Symbol("d")) is None
+    assert _cat_output_shape([(2, 3), (4, 3)], 5) is None
+    assert _cat_output_shape([(2, 3), (4, 5, 6)], 0) is None
+
+
+def test_pool_shape_ceil_symbolic_and_adaptive_refusals() -> None:
+    """Ceil-mode pool arithmetic and the undecidable adaptive-pool forms."""
+    from markat.frontend.metadata import _pool_out_dim, _pool_output_shape
+
+    tokens = sympy.Symbol("tokens", integer=True, positive=True)
+
+    # ``padding="same"`` is a string; ceil mode zeroes it and keeps the
+    # symbolic ceiling instead of forcing an int.
+    assert _pool_out_dim(tokens, 2, 2, "same", 1, True) == (
+        sympy.ceiling((tokens - 2) / 2) + 1
+    )
+    assert _pool_out_dim(8, 2, 2, "same", 1, True) == 4
+
+    # Adaptive pooling without a rank match, with "keep input size", with an
+    # over-long target, and on a non-pooling module stays undecided.
+    assert _pool_output_shape(nn.AdaptiveAvgPool2d(2), (2, 8)) is None
+    assert _pool_output_shape(nn.AdaptiveAvgPool2d(None), (2, 3, 8, 8)) == (
+        2,
+        3,
+        8,
+        8,
+    )
+    assert _pool_output_shape(nn.AdaptiveAvgPool2d((2, 2, 2)), (2, 3, 8, 8)) is None
+    assert _pool_output_shape(nn.ReLU(), (2, 3, 8, 8)) is None
+
+
+def test_split_first_output_shape_reads_keyword_and_positional_forms() -> None:
+    """split/chunk first-chunk shaping covers keyword aliases and positional args."""
+    from markat.frontend.metadata import _split_first_output_shape
+
+    root = nn.Module()
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+
+    split_kw = graph.call_function(
+        torch.split, (x,), {"split_size_or_sections": 4, "dim": 0}
+    )
+    assert _split_first_output_shape(split_kw, (8, 4), False) == (4, 4)
+    split_size_kw = graph.call_function(torch.split, (x,), {"split_size": 4})
+    assert _split_first_output_shape(split_size_kw, (10, 4), False) == (4, 4)
+    chunk_kw = graph.call_function(torch.chunk, (x,), {"chunks": 3})
+    assert _split_first_output_shape(chunk_kw, (8, 4), True) == (3, 4)
+
+    # dim may be the third positional argument, and an unusable dim means 0.
+    split_pos = graph.call_function(torch.split, (x, 2, 1))
+    assert _split_first_output_shape(split_pos, (4, 8), False) == (4, 2)
+    chunk_none_dim = graph.call_function(torch.chunk, (x, 2), {"dim": None})
+    assert _split_first_output_shape(chunk_none_dim, (8, 4), True) == (4, 4)
+
+    # Concrete extents clamp split size and ceil chunk size exactly.
+    chunk_concrete = graph.call_function(torch.chunk, (x, 2))
+    assert _split_first_output_shape(chunk_concrete, (8, 4), True) == (4, 4)
+    split_concrete = graph.call_function(torch.split, (x, 5))
+    assert _split_first_output_shape(split_concrete, (3, 4), False) == (3, 4)
+
+    # Section lists are symbolic splits and stay undecided.
+    split_list = graph.call_function(torch.split, (x, [2, 2]))
+    assert _split_first_output_shape(split_list, (4, 4), False) is None
+
+
+def test_placeholder_hints_cover_conv_and_rank_preserving_norms() -> None:
+    """Conv1d/Conv3d fix rank and channels; GroupNorm/InstanceNorm2d fix rank."""
+    from markat.frontend.metadata import _infer_placeholder_hints
+
+    root = nn.Module()
+    root.add_module("conv1", nn.Conv1d(3, 4, 3))
+    root.add_module("conv3", nn.Conv3d(3, 4, 3))
+    root.add_module("group", nn.GroupNorm(1, 4))
+    root.add_module("inst", nn.InstanceNorm2d(4))
+
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    y = graph.placeholder("y")
+    z = graph.placeholder("z")
+    w = graph.placeholder("w")
+    graph.call_module("conv1", (x,))
+    graph.call_module("conv3", (y,))
+    graph.call_module("group", (z,))
+    graph.call_module("inst", (w,))
+    graph.output((x, y, z, w))
+    gm = fx.GraphModule(root, graph)
+
+    hints = _infer_placeholder_hints(gm)
+    assert len(hints[x]) == 4 and hints[x][1] == 3
+    # Conv1d/Conv3d share the channel hint shape; both fix the rank at >= 4.
+    assert len(hints[y]) == 4 and hints[y][1] == 3
+    assert len(hints[z]) == 3
+    assert len(hints[w]) == 4
+
+
+def test_pool_module_propagation_uses_exact_shape_and_rank_fallback() -> None:
+    """Pool modules propagate the exact window arithmetic; rank mismatch keeps input."""
+    from markat.frontend.metadata import _propagate_shapes_from_seeds
+
+    root = nn.Module()
+    root.add_module("pool", nn.MaxPool2d(2, 2))
+    root.add_module("adaptive", nn.AdaptiveAvgPool2d(2))
+
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    y = graph.placeholder("y")
+    pooled = graph.call_module("pool", (x,))
+    adaptive = graph.call_module("adaptive", (y,))
+    graph.output((pooled, adaptive))
+    gm = fx.GraphModule(root, graph)
+
+    _propagate_shapes_from_seeds(
+        gm,
+        {x: (2, 3, 8, 8), y: (2, 8)},
+        placeholder_dtype_default=True,
+    )
+    assert pooled.meta["markat_shape"] == (2, 3, 4, 4)
+    # AdaptiveAvgPool2d refuses a rank-2 input, so the input shape is kept.
+    assert adaptive.meta["markat_shape"] == (2, 8)
+
+
+def test_propagation_reads_positional_flatten_cat_and_reduction_arguments() -> None:
+    """Positional forms of start/end dim, cat dim, and reduction axes are read."""
+    from markat.frontend.metadata import _propagate_shapes_from_seeds
+
+    root = nn.Module()
+    graph = fx.Graph()
+    a = graph.placeholder("a")
+    b = graph.placeholder("b")
+    flat = graph.call_function(torch.flatten, (a, 0, -1))
+    cat = graph.call_function(torch.cat, ([a, b], 0))
+    total = graph.call_function(torch.sum, (a, 0, True))
+    # A redundant explicit ``keepdim=None`` keyword must defer to the
+    # positional axis argument rather than dropping the reduction shape.
+    total_kw = graph.call_function(torch.sum, (a, 0, True), {"keepdim": None})
+    graph.output((flat, cat, total, total_kw))
+    gm = fx.GraphModule(root, graph)
+
+    _propagate_shapes_from_seeds(
+        gm,
+        {a: (2, 3, 4), b: (2, 3, 4)},
+        placeholder_dtype_default=True,
+    )
+    assert flat.meta["markat_shape"] == (24,)
+    assert cat.meta["markat_shape"] == (4, 3, 4)
+    # Without an explicit keyword the default False applies even when a third
+    # positional argument is present...
+    assert total.meta["markat_shape"] == (3, 4)
+    # ...while an explicit ``keepdim=None`` defers to that positional argument.
+    assert total_kw.meta["markat_shape"] == (1, 3, 4)

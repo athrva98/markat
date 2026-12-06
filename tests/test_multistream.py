@@ -821,3 +821,124 @@ def test_exported_aten_grid_sampler_refuses_mismatched_options() -> None:
         )
         == 2
     )
+
+
+def test_unwrap_split_sequence_rejects_size_and_item_mismatches() -> None:
+    """A complete split needs one section per stream and matching indices."""
+    root = nn.Module()
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    # Three consumers but only one declared section: not a complete split.
+    short = graph.call_function(torch.split, (x, [4]), {"dim": 0})
+    short_items = [graph.call_function(operator.getitem, (short, i)) for i in range(3)]
+    graph.output(tuple(short_items))
+    gm = fx.GraphModule(root, graph)
+    propagate_metadata(gm, (torch.randn(4, 3),))
+    assert _try_unwrap_split_sequence(short_items) is None
+
+    # Two consumers that both index section 0: the indices do not match.
+    root = nn.Module()
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    split = graph.call_function(torch.split, (x, [2, 2]), {"dim": 0})
+    repeated = [
+        graph.call_function(operator.getitem, (split, 0)),
+        graph.call_function(operator.getitem, (split, 0)),
+    ]
+    graph.output(tuple(repeated))
+    gm = fx.GraphModule(root, graph)
+    propagate_metadata(gm, (torch.randn(4, 3),))
+    assert _try_unwrap_split_sequence(repeated) is None
+
+
+def test_vectorize_skips_module_calls_with_nonstandard_arguments() -> None:
+    """A batch-equivariant module call must be a plain single-input call."""
+    root = nn.Module()
+    root.add_module("norm", nn.LayerNorm(4))
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    norm = graph.call_module("norm", (x,), {"eps": 1e-5})
+    graph.output(norm)
+    gm = fx.GraphModule(root, graph)
+    x.meta["markat_shape"] = (2, 4)
+    norm.meta["markat_shape"] = (2, 4)
+    norm.meta["markat_dtype"] = torch.float32
+
+    assert vectorize_isomorphic_streams(gm) == []
+
+
+def test_vectorize_skips_module_calls_that_change_the_batch_extent() -> None:
+    """A module whose output batch differs from its input cannot be zippered."""
+    root = nn.Module()
+    root.add_module("norm", nn.LayerNorm(4))
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    norm = graph.call_module("norm", (x,))
+    graph.output(norm)
+    gm = fx.GraphModule(root, graph)
+    x.meta["markat_shape"] = (2, 4)
+    norm.meta["markat_shape"] = (3, 4)
+    norm.meta["markat_dtype"] = torch.float32
+
+    assert vectorize_isomorphic_streams(gm) == []
+
+
+def test_vectorize_skips_function_calls_without_node_input() -> None:
+    """A registered function call with no node operand is not a stream."""
+    root = nn.Module()
+    graph = fx.Graph()
+    relu = graph.call_function(F.relu, ())
+    graph.output(relu)
+    gm = fx.GraphModule(root, graph)
+
+    assert vectorize_isomorphic_streams(gm) == []
+
+
+def test_vectorize_skips_function_calls_that_change_the_batch_extent() -> None:
+    """A function whose output batch differs from its input cannot be zippered."""
+    root = nn.Module()
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    relu = graph.call_function(F.relu, (x,))
+    graph.output(relu)
+    gm = fx.GraphModule(root, graph)
+    x.meta["markat_shape"] = (2, 4)
+    relu.meta["markat_shape"] = (3, 4)
+    relu.meta["markat_dtype"] = torch.float32
+
+    assert vectorize_isomorphic_streams(gm) == []
+
+
+def test_vectorize_skips_unhashable_function_arguments() -> None:
+    """A list-valued keyword makes the grouping key unhashable, so it is skipped."""
+    root = nn.Module()
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    # FX keeps a set-valued keyword as an ordinary set, so the grouping tuple
+    # cannot be hashed. Such a call must be skipped rather than crashing.
+    options = {"mode": {"bilinear"}}
+    first = graph.call_function(F.interpolate, (x,), options)
+    second = graph.call_function(F.interpolate, (x,), options)
+    graph.output((first, second))
+    gm = fx.GraphModule(root, graph)
+    for node in (x, first, second):
+        node.meta["markat_shape"] = (2, 4, 8, 8)
+        node.meta["markat_dtype"] = torch.float32
+
+    assert vectorize_isomorphic_streams(gm) == []
+
+
+def test_vectorize_skips_streams_sharing_the_same_input_node() -> None:
+    """Two identical calls on one input are not independent streams."""
+    root = nn.Module()
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    first = graph.call_function(F.relu, (x,))
+    second = graph.call_function(F.relu, (x,))
+    graph.output((first, second))
+    gm = fx.GraphModule(root, graph)
+    for node in (x, first, second):
+        node.meta["markat_shape"] = (2, 4)
+        node.meta["markat_dtype"] = torch.float32
+
+    assert vectorize_isomorphic_streams(gm) == []

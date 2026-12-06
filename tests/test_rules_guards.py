@@ -5,7 +5,7 @@ from __future__ import annotations
 import torch
 
 from markat.egraph.core import ClassMeta, EGraph, ENode
-from markat.egraph.rules import build_standard_rules
+from markat.egraph.rules import _infer_broadcast_shape, build_standard_rules
 
 
 def _rules() -> dict[str, object]:
@@ -202,3 +202,73 @@ def test_mul_const_assoc_requires_broadcastable_constants() -> None:
     inner = eg.add(ENode("mul", (x, c1)), ClassMeta(shape=(4, 8), dtype=torch.float32))
     eg.add(ENode("mul", (inner, c2)), ClassMeta(shape=(4, 8), dtype=torch.float32))
     assert _apply(eg, "mul_const_assoc") == []
+
+    # A non-constant scale on either side cannot be merged into one literal.
+    eg2 = EGraph()
+    x2 = _leaf(eg2, "x", (4, 8))
+    const_scale = _leaf(eg2, "c1", (4, 1), const=True)
+    dynamic_scale = _leaf(eg2, "c2", (4, 1), const=False)
+    inner2 = eg2.add(
+        ENode("mul", (x2, const_scale)), ClassMeta(shape=(4, 8), dtype=torch.float32)
+    )
+    eg2.add(
+        ENode("mul", (inner2, dynamic_scale)), ClassMeta(shape=(4, 8), dtype=torch.float32)
+    )
+    assert _apply(eg2, "mul_const_assoc") == []
+
+
+def test_broadcast_shape_right_unit_keeps_left_extent() -> None:
+    """The right operand's unit axis must not erase the left extent."""
+    assert _infer_broadcast_shape((2, 3), (1, 3)) == (2, 3)
+
+
+def test_transpose_involution_skips_non_transpose_nodes_in_both_classes() -> None:
+    """Extra e-nodes merged into either class are skipped while scanning."""
+    eg = EGraph()
+    base = _leaf(eg, "base", (2, 3, 4))
+    inner = eg.add(
+        ENode("transpose", (base,), (0, 1)), ClassMeta(shape=(3, 2, 4))
+    )
+    inner_noise = eg.add(
+        ENode("add", (base, base)), ClassMeta(shape=(2, 3, 4), dtype=torch.float32)
+    )
+    eg.merge(inner, inner_noise)
+
+    outer = eg.add(
+        ENode("transpose", (inner,), (0, 2)), ClassMeta(shape=(4, 2, 3))
+    )
+    outer_noise = eg.add(
+        ENode("add", (inner, base)), ClassMeta(shape=(3, 2, 4), dtype=torch.float32)
+    )
+    eg.merge(outer, outer_noise)
+
+    # The nested transpose exists but its axes differ, so nothing is merged.
+    assert _apply(eg, "transpose_involution") == []
+
+
+def test_reshape_collapse_returns_none_without_a_reshape_node() -> None:
+    """The collapse rule is a no-op on a class that has no reshape representation."""
+    eg = EGraph()
+    x = _leaf(eg, "x", (2, 3))
+    add = eg.add(
+        ENode("add", (x, x)), ClassMeta(shape=(2, 3), dtype=torch.float32)
+    )
+    rule = _rules()["reshape_collapse"]
+    assert rule.apply_fn(eg, add, {"x": x}) is None  # type: ignore[union-attr]
+
+
+def test_transpose_matmul_duality_skips_non_transpose_and_bad_axes() -> None:
+    """Duality requires a transpose node and an axis pair that swaps matrix axes."""
+    eg = EGraph()
+    x = _leaf(eg, "x", (2, 3))
+    y = _leaf(eg, "y", (3, 4))
+    mm = eg.add(ENode("matmul", (x, y)), ClassMeta(shape=(2, 4), dtype=torch.float32))
+    outer = eg.add(
+        ENode("transpose", (mm,), (0, 2)), ClassMeta(shape=(4, 2), dtype=torch.float32)
+    )
+    noise = eg.add(
+        ENode("add", (mm, mm)), ClassMeta(shape=(2, 4), dtype=torch.float32)
+    )
+    eg.merge(outer, noise)
+
+    assert _apply(eg, "transpose_matmul_duality") == []

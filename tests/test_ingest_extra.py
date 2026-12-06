@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 import torch
+import torch.fx as fx
 import torch.nn as nn
 import torch.nn.functional as F
 
@@ -108,3 +109,187 @@ def test_torchscript_with_inputs_falls_back_when_make_fx_fails(
     gm = ingest_model(scripted, example_inputs=(x,))
     with torch.no_grad():
         assert torch.allclose(scripted(x), gm(x), atol=1e-6)
+
+
+class _NestedOnlyBuffer(nn.Module):
+    """A submodule that owns a buffer but no parameters."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.sub = nn.Module()
+        self.sub.register_buffer("offset", torch.randn(4))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x + self.sub.offset
+
+
+class _TracedTensorConstant(nn.Module):
+    """Tracing inlines an unregistered tensor attribute as a prim::Constant."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.offset = torch.tensor([1.0, 2.0, 3.0, 4.0])
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x + self.offset
+
+
+def test_static_translation_creates_owner_for_nested_buffer() -> None:
+    """A dotted buffer name must create its missing intermediate module."""
+    torch.manual_seed(184)
+    scripted = torch.jit.script(_NestedOnlyBuffer().eval())
+    x = torch.randn(2, 4)
+    gm = _translate_torchscript_static(scripted)
+    assert any(name == "sub.offset" for name, _ in gm.named_buffers())
+    with torch.no_grad():
+        assert torch.allclose(scripted(x), gm(x), atol=1e-6)
+
+
+def test_static_translation_registers_inlined_tensor_constant() -> None:
+    """A prim::Constant tensor value becomes a registered buffer leaf."""
+    torch.manual_seed(185)
+    traced = torch.jit.trace(_TracedTensorConstant().eval(), (torch.randn(2, 4),))
+    gm = _translate_torchscript_static(traced)
+    assert any(name.startswith("_ts_const_") for name, _ in gm.named_buffers())
+    x = torch.randn(2, 4)
+    with torch.no_grad():
+        assert torch.allclose(traced(x), gm(x), atol=1e-6)
+
+
+class _FakeScriptGraph:
+    """Minimal ScriptModule surface for an arbitrary graph-like object."""
+
+    def __init__(self, graph) -> None:
+        self._graph = graph
+
+    def named_parameters(self, *args, **kwargs):
+        return iter(())
+
+    def named_buffers(self, *args, **kwargs):
+        return iter(())
+
+    @property
+    def inlined_graph(self):
+        return self._graph
+
+
+class _TwoReluOutputs(nn.Module):
+    """Two tensor-producing nodes that can serve as separate graph outputs."""
+
+    def forward(self, x: torch.Tensor, y: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        return torch.relu(x), torch.relu(y)
+
+
+class _RewrittenOutputsGraph:
+    """Delegate a real scripted graph while exposing two separate outputs."""
+
+    def __init__(self, graph, outputs) -> None:
+        self._graph = graph
+        self._outputs = outputs
+
+    def inputs(self):
+        return self._graph.inputs()
+
+    def nodes(self):
+        return self._graph.nodes()
+
+    def outputs(self):
+        return list(self._outputs)
+
+
+def test_static_translation_sanitises_input_names_and_unpacks_outputs() -> None:
+    """Non-identifier IR names are renamed; multi-output graphs stay tuples."""
+    scripted = torch.jit.script(_TwoReluOutputs().eval())
+    graph = scripted.inlined_graph
+    # TorchScript names are normally identifiers; a foreign producer may emit
+    # a debug name that needs sanitising before it can become an FX placeholder.
+    inputs = list(graph.inputs())
+    inputs[1].setDebugName("bad-name")
+    relu_outputs = [
+        next(iter(node.outputs()))
+        for node in graph.nodes()
+        if node.kind() == "aten::relu"
+    ]
+    assert len(relu_outputs) == 2
+    proxy = _RewrittenOutputsGraph(graph, relu_outputs)
+
+    gm = _translate_torchscript_static(_FakeScriptGraph(proxy))  # type: ignore[arg-type]
+    a, b = torch.tensor(-1.0), torch.tensor(-2.0)
+    with torch.no_grad():
+        out = gm(a, b)
+    assert isinstance(out, tuple) and len(out) == 2
+    assert torch.equal(out[0], torch.relu(a)) and torch.equal(out[1], torch.relu(b))
+    assert [node.target for node in gm.graph.nodes if node.op == "placeholder"] == [
+        "arg_0",
+        "y_1",
+    ]
+
+
+class _OnlyBufferExport(nn.Module):
+    """Export keeps a nested buffer without any parameters on its owner."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.sub = nn.Module()
+        self.sub.register_buffer("b", torch.randn(4))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x + self.sub.b
+
+
+def test_unwrap_exported_program_creates_owner_for_nested_buffer() -> None:
+    """A dotted exported buffer name must create its missing owner module."""
+    torch.manual_seed(186)
+    model = _OnlyBufferExport().eval()
+    x = torch.randn(2, 4)
+    ep = torch.export.export(model, (x,))
+    gm = ingest_model(ep)
+    assert hasattr(gm, "sub") and hasattr(gm.sub, "b")
+    with torch.no_grad():
+        assert torch.allclose(model(x), gm(x), atol=1e-6)
+
+
+class _OutOfOrderGraphModule(nn.Module):
+    """Expose a nested module before its parent to exercise tree construction."""
+
+    def __init__(self, graph: fx.Graph) -> None:
+        super().__init__()
+        self.deep = nn.Module()
+        self.deep.inner = nn.Module()
+        self._graph = graph
+
+    @property
+    def graph(self) -> fx.Graph:
+        return self._graph
+
+    def named_modules(self, *args, **kwargs):
+        yield "", self
+        yield "deep.inner", self.deep.inner
+        yield "deep", self.deep
+
+
+class _FakeExportedProgram:
+    call_spec = None
+
+    def __init__(self, module: _OutOfOrderGraphModule) -> None:
+        self._module = module
+
+    def module(self) -> _OutOfOrderGraphModule:
+        return self._module
+
+
+def test_unwrap_exported_program_builds_out_of_order_module_paths() -> None:
+    """A child path seen before its parent still materialises the parent.
+
+    Exported program module iteration is normally parent-first, but the tree
+    builder must not depend on that ordering.
+    """
+    from markat.frontend.ingest import _unwrap_exported_program
+
+    graph = fx.Graph()
+    inner = graph.get_attr("deep.inner")
+    graph.output(inner)
+    fake = _FakeExportedProgram(_OutOfOrderGraphModule(graph))
+
+    gm = _unwrap_exported_program(fake)  # type: ignore[arg-type]
+    assert hasattr(gm, "deep") and hasattr(gm.deep, "inner")

@@ -309,3 +309,100 @@ def test_structured_weight_guards_and_public_entrypoint() -> None:
     out_events = run_structural_specialization(gm, enabled, {}, discoveries)
     assert out_events and discoveries
     assert any(isinstance(mod, DecomposedFastAttention) for mod in gm.modules())
+
+
+def test_mha_nonzero_tuple_index_keeps_tuple_return_mode() -> None:
+    """A consumed non-weight tuple slot forces the replacement to return a tuple."""
+    root = nn.Module()
+    root.add_module("mha", nn.MultiheadAttention(32, 4, batch_first=True))
+    graph = fx.Graph()
+    q = graph.placeholder("q")
+    mha = graph.call_module("mha", (q, q, q))
+    # An index other than 0/1 still makes the caller tuple-shaped; index 2 is
+    # used only as a wiring artifact here so no execution is required.
+    extra = graph.call_function(operator.getitem, (mha, 2))
+    out = graph.call_function(torch.relu, (extra,))
+    graph.output(out)
+    gm = fx.GraphModule(root, graph)
+
+    events = _try_specialize_mha(gm, _config(), {}, {})
+    assert events
+    mod = gm.get_submodule("mha")
+    assert isinstance(mod, DecomposedFastAttention) and mod.return_tuple is True
+
+
+def _baddbmm_guard_graph(
+    *,
+    badd_is_node: bool = True,
+    kt_is_node: bool = True,
+    kt_is_transpose: bool = True,
+    v_is_node: bool = True,
+) -> fx.GraphModule:
+    root = nn.Module()
+    graph = fx.Graph()
+    mask = graph.placeholder("mask")
+    q = graph.placeholder("q")
+    k = graph.placeholder("k")
+    v = graph.placeholder("v")
+    if kt_is_node:
+        if kt_is_transpose:
+            kt: object = graph.call_function(torch.transpose, (k, -2, -1))
+        else:
+            kt = graph.call_function(torch.relu, (k,))
+    else:
+        kt = 3.0
+    if badd_is_node:
+        softmax_input: object = graph.call_function(torch.baddbmm, (mask, q, kt))
+    else:
+        # A non-call_function producer (a bare placeholder) breaks the pattern.
+        softmax_input = q
+    softmax = graph.call_function(torch.softmax, (softmax_input, -1))
+    outer = graph.call_function(torch.bmm, (softmax, v if v_is_node else 3.0))
+    graph.output(outer)
+    return fx.GraphModule(root, graph)
+
+
+def test_decomposed_attention_rejects_non_node_operands() -> None:
+    """Every tensor operand in the decomposed attention pattern must be a node."""
+    # Outer bmm's value operand is a constant.
+    gm = _baddbmm_guard_graph(v_is_node=False)
+    assert _try_specialize_decomposed_baddbmm_attention(gm, _config(), {}, {}) == []
+
+    # The softmax input is not a call_function node.
+    gm = _baddbmm_guard_graph(badd_is_node=False)
+    assert _try_specialize_decomposed_baddbmm_attention(gm, _config(), {}, {}) == []
+
+    # The baddbmm key operand is a constant, not a transpose node.
+    gm = _baddbmm_guard_graph(kt_is_node=False)
+    assert _try_specialize_decomposed_baddbmm_attention(gm, _config(), {}, {}) == []
+
+    # The key operand is a node but not a transpose of the head axes.
+    gm = _baddbmm_guard_graph(kt_is_transpose=False)
+    assert _try_specialize_decomposed_baddbmm_attention(gm, _config(), {}, {}) == []
+
+
+def test_decomposed_attention_block_sparse_name_collision() -> None:
+    """A pre-existing replacement name makes the rewrite pick the next suffix."""
+    torch.manual_seed(171)
+    gm, _ = _aten_graph()
+    gm.add_submodule("block_sparse_aten_attn_0", nn.Identity())
+    events = _try_specialize_decomposed_baddbmm_attention(gm, _config(), {}, {})
+    assert events
+    assert hasattr(gm, "block_sparse_aten_attn_1")
+
+
+def test_structured_weight_svd_failure_is_skipped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failing SVD decomposition leaves the layer unchanged instead of raising."""
+    torch.manual_seed(172)
+    model = fx.symbolic_trace(nn.Sequential(nn.Linear(16, 16)))
+    config = _config()
+    config.enable_block_diagonal_linear = False
+    config.svd_max_rel_error = 0.5
+
+    def _broken_svd(*args, **kwargs):
+        raise RuntimeError("svd unavailable")
+
+    monkeypatch.setattr(torch.linalg, "svd", _broken_svd)
+    assert _try_specialize_structured_weights(model, config, {}) == []

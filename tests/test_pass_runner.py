@@ -5,14 +5,16 @@ from __future__ import annotations
 import operator
 from typing import Any
 
+import pytest
 import torch
 import torch.fx as fx
 import torch.nn as nn
 import torch.nn.functional as F
 
+import markat.egraph.pass_runner as pass_runner_module
 from markat.config import AlgebraicConfig, HardwareProfile
 from markat.cost_model import RooflineCostModel
-from markat.egraph.core import ClassMeta, EGraph, ENode
+from markat.egraph.core import ClassMeta, EGraph, ENode, PatOp, PatVar, RewriteRule
 from markat.egraph.pass_runner import (
     _make_enode_cost_fn,
     resynthesize_linear_modules,
@@ -479,3 +481,181 @@ def test_resynthesize_linear_uses_fresh_name_on_collision() -> None:
     assert resynthesize_linear_modules(gm) == 2
     assert hasattr(gm, "dup")
     assert hasattr(gm, "dup_0")
+
+
+def test_resynthesize_linear_skips_non_node_matmul_operands() -> None:
+    """A matmul whose constant operand is not an FX node cannot become Linear."""
+    root = nn.Module()
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    mm = graph.call_function(operator.matmul, (x, 2.0))
+    graph.output(mm)
+    gm = fx.GraphModule(root, graph)
+    propagate_metadata(gm, (torch.randn(2, 2),))
+
+    assert resynthesize_linear_modules(gm) == 0
+
+
+def test_egraph_disable_flag_is_a_noop() -> None:
+    """``enable_egraph=False`` must short-circuit before any lifting."""
+    gm = fx.symbolic_trace(nn.Linear(4, 4).eval())
+    config = AlgebraicConfig(enabled=True, enable_egraph=False)
+    assert (
+        run_egraph_simplification(
+            gm,
+            config=config,
+            hardware=HardwareProfile(),
+            example_inputs=(torch.randn(2, 4),),
+        )
+        == []
+    )
+
+
+def test_egraph_lifted_op_with_unliftable_operand_stays_opaque() -> None:
+    """An algebraic target fed a non-node, non-scalar argument becomes a leaf."""
+    root = nn.Module()
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    add = graph.call_function(operator.add, (x, [1, 2]))
+    graph.output(add)
+    gm = fx.GraphModule(root, graph)
+
+    events = run_egraph_simplification(
+        gm,
+        config=AlgebraicConfig(enabled=True),
+        hardware=HardwareProfile(),
+        example_inputs=(torch.randn(2, 2),),
+    )
+    # No algebraic island was lifted, so saturation never runs.
+    assert events == []
+    assert any(
+        node.op == "call_function" and node.target is operator.add
+        for node in gm.graph.nodes
+    )
+
+
+def test_egraph_singleton_get_attr_records_scalar_provenance() -> None:
+    """A one-element tensor attribute is lifted as a constant scalar leaf."""
+    root = nn.Module()
+    root.register_buffer("scale", torch.tensor(1.5))
+    graph = fx.Graph()
+    scale = graph.get_attr("scale")
+    graph.output(scale)
+    gm = fx.GraphModule(root, graph)
+
+    assert (
+        run_egraph_simplification(
+            gm,
+            config=AlgebraicConfig(enabled=True),
+            hardware=HardwareProfile(),
+            example_inputs=(),
+        )
+        == []
+    )
+    # The buffer is retained because it is the graph output.
+    assert any(name == "scale" for name, _ in gm.named_buffers())
+
+
+def test_egraph_scalar_sink_is_materialized_as_a_buffer() -> None:
+    """A scalar-valued algebraic sink is wrapped in a registered tensor buffer.
+
+    ``sub_self`` folds ``a - a`` with scalar metadata to a scalar e-class. The
+    extractor prefers that zero-cost scalar over the tensor op, so emission must
+    materialize it as a ``get_attr`` leaf for the original tensor consumer.
+    """
+    root = nn.Module()
+    root.register_buffer("value", torch.tensor(2.0))
+    graph = fx.Graph()
+    a = graph.get_attr("value")
+    sub = graph.call_function(operator.sub, (a, a))
+    graph.output(sub)
+    gm = fx.GraphModule(root, graph)
+
+    events = run_egraph_simplification(
+        gm,
+        config=AlgebraicConfig(enabled=True),
+        hardware=HardwareProfile(),
+        example_inputs=(),
+    )
+    assert events and "sub_self" in events[0].rule_name
+    assert any(name.startswith("_eg_scalar_out_") for name, _ in gm.named_buffers())
+    with torch.no_grad():
+        out = gm()
+    assert out.shape == () and float(out) == 0.0
+
+
+def test_egraph_reemits_surviving_contiguous_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A contiguous e-node that no rule eliminates is spliced back as a method.
+
+    The standard rule set folds every ``contiguous`` into its input, so this
+    emitter branch can only be reached by a pluggable rule set that keeps it.
+    """
+    rules = [
+        rule
+        for rule in pass_runner_module.build_standard_rules()
+        if rule.name != "redundant_contiguous"
+    ]
+    monkeypatch.setattr(pass_runner_module, "build_standard_rules", lambda: rules)
+
+    root = nn.Module()
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    contiguous = graph.call_method("contiguous", (x,))
+    neg = graph.call_function(operator.neg, (x,))
+    double_neg = graph.call_function(operator.neg, (neg,))
+    graph.output((contiguous, double_neg))
+    gm = fx.GraphModule(root, graph)
+    sample = torch.randn(4, 8)
+    with torch.no_grad():
+        ref = gm(sample)
+
+    events = run_egraph_simplification(
+        gm,
+        config=AlgebraicConfig(enabled=True),
+        hardware=HardwareProfile(),
+        example_inputs=(sample,),
+    )
+    assert events and "double_neg" in events[0].rule_name
+    assert any(
+        node.op == "call_method" and node.target == "contiguous"
+        for node in gm.graph.nodes
+    )
+    with torch.no_grad():
+        out = gm(sample)
+    for ref_t, out_t in zip(ref, out):
+        assert torch.allclose(ref_t, out_t, atol=1e-6)
+
+
+def test_egraph_emission_rejects_unknown_enode_op(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An extraction result outside the canonical op set fails loudly.
+
+    A rule set that introduces an op the emitter does not know must never be
+    silently dropped or mis-emitted.
+    """
+
+    def _custom_rules() -> list[RewriteRule]:
+        def _apply(eg: EGraph, cid: int, subst: dict[str, int]) -> int:
+            return eg.add(ENode("mystery", ()), eg.classes[cid].meta)
+
+        return [RewriteRule("mystery_rule", PatOp("neg", (PatVar("x"),)), _apply)]
+
+    monkeypatch.setattr(pass_runner_module, "build_standard_rules", _custom_rules)
+
+    root = nn.Module()
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    neg = graph.call_function(operator.neg, (x,))
+    graph.output(neg)
+    gm = fx.GraphModule(root, graph)
+
+    with pytest.raises(RuntimeError, match="Unknown ENode op"):
+        run_egraph_simplification(
+            gm,
+            config=AlgebraicConfig(enabled=True),
+            hardware=HardwareProfile(),
+            example_inputs=(torch.randn(64, 64),),
+        )
