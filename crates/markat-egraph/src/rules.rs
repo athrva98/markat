@@ -12,9 +12,11 @@
 
 use crate::egraph::{dim_to_attr, Attr, ClassMeta, Dim, EGraph, ENode};
 use crate::ematching::{subst_get, Pattern, Subst};
+use crate::fastmap::FastSet;
+use crate::slots::{concrete_shape, Layout};
 
 /// The standard rule names in their canonical application order.
-pub const RULE_NAMES: [&str; 24] = [
+pub const RULE_NAMES: [&str; 49] = [
     "add_zero_right",
     "add_zero_left",
     "sub_zero",
@@ -39,7 +41,47 @@ pub const RULE_NAMES: [&str; 24] = [
     "reshape_collapse",
     "reshape_identity",
     "transpose_matmul_duality",
+    "layout_canonical_permute",
+    "layout_canonical_transpose",
+    "layout_canonical_reshape",
+    "layout_canonical_flatten",
+    "layout_canonical_unflatten",
+    "layout_canonical_unsqueeze",
+    "layout_canonical_squeeze",
+    "layout_pushdown_transpose_relu",
+    "layout_pushdown_transpose_gelu",
+    "layout_pushdown_transpose_silu",
+    "layout_pushdown_transpose_neg",
+    "layout_pushdown_transpose_mul",
+    "layout_pushdown_transpose_add",
+    "layout_pushdown_permute_relu",
+    "layout_pushdown_permute_gelu",
+    "layout_pushdown_permute_silu",
+    "layout_pushdown_permute_neg",
+    "layout_pushdown_permute_mul",
+    "layout_pushdown_permute_add",
+    "layout_pushdown_reshape_relu",
+    "layout_pushdown_reshape_gelu",
+    "layout_pushdown_reshape_silu",
+    "layout_pushdown_reshape_neg",
+    "layout_pushdown_reshape_mul",
+    "layout_pushdown_reshape_add",
 ];
+
+/// Layout e-nodes the slot map composes.
+pub const LAYOUT_OPS: [&str; 7] = [
+    "permute",
+    "transpose",
+    "reshape",
+    "flatten",
+    "unflatten",
+    "unsqueeze",
+    "squeeze",
+];
+
+/// Elementwise operators a pushdown rule moves past a layout.
+const PUSHDOWN_UNARY: [&str; 4] = ["relu", "gelu", "silu", "neg"];
+const PUSHDOWN_BINARY: [&str; 2] = ["mul", "add"];
 
 /// Return `true` when `name` is a natively implemented standard rule.
 pub fn is_native_rule(name: &str) -> bool {
@@ -52,6 +94,26 @@ pub fn pattern_for(name: &str) -> Option<Pattern> {
     let y = Pattern::var("y");
     let z = Pattern::var("z");
     let w = Pattern::var("w");
+    if let Some(op) = name.strip_prefix("layout_canonical_") {
+        if !LAYOUT_OPS.contains(&op) {
+            return None;
+        }
+        return Some(Pattern::op(op, vec![Pattern::var("x")]));
+    }
+    if let Some(rest) = name.strip_prefix("layout_pushdown_") {
+        let (layout_op, ew_op) = rest.split_once('_')?;
+        if !matches!(layout_op, "transpose" | "permute" | "reshape") {
+            return None;
+        }
+        let inner = if PUSHDOWN_BINARY.contains(&ew_op) {
+            Pattern::op(ew_op, vec![Pattern::var("x"), Pattern::var("y")])
+        } else if PUSHDOWN_UNARY.contains(&ew_op) {
+            Pattern::op(ew_op, vec![Pattern::var("x")])
+        } else {
+            return None;
+        };
+        return Some(Pattern::op(layout_op, vec![inner]));
+    }
     let pattern = match name {
         "add_zero_right" => Pattern::op("add", vec![x, y]),
         "add_zero_left" => Pattern::op("add", vec![y, x]),
@@ -192,12 +254,280 @@ fn tuple_attr_dims(values: Vec<Dim>) -> Attr {
     Attr::Tuple(values.iter().map(dim_to_attr).collect())
 }
 
+fn concrete(eg: &mut EGraph, cid: usize) -> Option<Vec<i64>> {
+    let shape = eg.meta(cid).shape.clone();
+    concrete_shape(&shape)
+}
+
+fn dims_of(values: &[i64]) -> Vec<Dim> {
+    values.iter().map(|value| Dim::Int(*value)).collect()
+}
+
+/// Compose one layout e-node on top of `layout`.
+///
+/// Malformed attributes are skipped, matching the crate-level divergence note;
+/// the Python reference raises for the same nodes.
+pub fn apply_layout_node(layout: &Layout, node: &ENode) -> Option<Layout> {
+    match node.op.as_str() {
+        "permute" => layout.permute(&attr_int_tuple(node, 0)?),
+        "transpose" => {
+            if node.attrs.len() != 2 {
+                return None;
+            }
+            layout.transpose(attr_int(node, 0)?, attr_int(node, 1)?)
+        }
+        "reshape" => layout.reshape(&attr_int_tuple(node, 0)?),
+        "flatten" => match node.attrs.len() {
+            0 => layout.flatten(0, -1),
+            1 => layout.flatten(attr_int(node, 0)?, -1),
+            _ => layout.flatten(attr_int(node, 0)?, attr_int(node, 1)?),
+        },
+        "unflatten" => {
+            let dim = attr_int(node, 0)?;
+            layout.unflatten(dim, &attr_int_tuple(node, 1)?)
+        }
+        "unsqueeze" => layout.unsqueeze(attr_int(node, 0)?),
+        "squeeze" => {
+            if node.attrs.is_empty() {
+                layout.squeeze(None)
+            } else {
+                layout.squeeze(Some(attr_int(node, 0)?))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn first_node(eg: &EGraph, cid: usize, op: &str) -> Option<ENode> {
+    eg.class(cid)
+        .and_then(|class| class.nodes.iter().find(|node| node.op == op).cloned())
+}
+
+/// Absolute `(root class, layout)` of an e-class, or `None`.
+pub fn class_layout(eg: &mut EGraph, cid: usize) -> Option<(usize, Layout)> {
+    let mut visiting: FastSet<usize> = FastSet::default();
+    class_layout_inner(eg, cid, &mut visiting)
+}
+
+fn class_layout_inner(
+    eg: &mut EGraph,
+    cid: usize,
+    visiting: &mut FastSet<usize>,
+) -> Option<(usize, Layout)> {
+    let root = eg.find(cid);
+    if !visiting.insert(root) {
+        return None;
+    }
+    let shape = concrete(eg, root);
+    let result = (|| {
+        let shape = shape?;
+        let nodes: Vec<ENode> = eg
+            .class(root)
+            .map(|class| class.nodes.iter().cloned().collect())
+            .unwrap_or_default();
+        for node in &nodes {
+            if node.op != "layout" || node.args.is_empty() {
+                continue;
+            }
+            if let Some(layout) = Layout::from_attrs(&node.attrs) {
+                if layout.shape != shape {
+                    continue;
+                }
+                let base = eg.find(node.args[0]);
+                if concrete(eg, base).as_deref() == Some(layout.base_shape.as_slice()) {
+                    return Some((base, layout));
+                }
+            }
+        }
+        for node in &nodes {
+            if !LAYOUT_OPS.contains(&node.op.as_str()) || node.args.is_empty() {
+                continue;
+            }
+            if let Some((base, child)) = class_layout_inner(eg, node.args[0], visiting) {
+                if let Some(composed) = apply_layout_node(&child, node) {
+                    return Some((base, composed));
+                }
+            }
+        }
+        Layout::identity(&shape).map(|layout| (root, layout))
+    })();
+    visiting.remove(&root);
+    result
+}
+
+/// Add or look up the canonical e-class representing `layout` over `base`.
+pub fn canonical_slot_class(eg: &mut EGraph, base: usize, layout: &Layout) -> Option<usize> {
+    let base_root = eg.find(base);
+    if concrete(eg, base_root).as_deref() != Some(layout.base_shape.as_slice()) {
+        return None;
+    }
+    if layout.is_identity() {
+        return Some(base_root);
+    }
+    let base_meta = eg.meta(base_root).clone();
+    let meta = ClassMeta {
+        shape: Some(dims_of(&layout.shape)),
+        dtype: base_meta.dtype,
+        is_const: base_meta.is_const,
+        scalar_val: None,
+    };
+    if let Some(permutation) = layout.permutation() {
+        return Some(eg.add(
+            ENode::new("permute", vec![base_root], vec![tuple_attr(permutation)]),
+            Some(meta),
+        ));
+    }
+    Some(eg.add(
+        ENode::new("layout", vec![base_root], layout.to_attrs()),
+        Some(meta),
+    ))
+}
+
+fn adjusted_broadcast(eg: &mut EGraph, other: usize, moved: &Layout) -> Option<usize> {
+    let other_root = eg.find(other);
+    let other_shape = concrete(eg, other_root)?;
+    if other_shape.iter().all(|dim| *dim == 1) {
+        return Some(other_root);
+    }
+    let permutation = moved.permutation()?;
+    let rank = moved.shape.len();
+    if other_shape.len() > rank {
+        return None;
+    }
+    let mut padded = vec![1i64; rank - other_shape.len()];
+    padded.extend_from_slice(&other_shape);
+    let identity = Layout::identity(&other_shape)?;
+    let resized = identity.reshape(&padded)?;
+    let adjusted = resized.permute(&permutation)?;
+    canonical_slot_class(eg, other_root, &adjusted)
+}
+
+fn apply_layout_canonical(eg: &mut EGraph, cid: usize, op: &str) -> Option<usize> {
+    let nodes: Vec<ENode> = eg
+        .class(cid)
+        .map(|class| class.nodes.iter().cloned().collect())
+        .unwrap_or_default();
+    for node in nodes.iter().filter(|node| node.op == op) {
+        if node.args.is_empty() {
+            continue;
+        }
+        let child = match class_layout(eg, node.args[0]) {
+            Some(child) => child,
+            None => continue,
+        };
+        let composed = match apply_layout_node(&child.1, node) {
+            Some(composed) => composed,
+            None => continue,
+        };
+        if let Some(canonical) = canonical_slot_class(eg, child.0, &composed) {
+            return Some(canonical);
+        }
+    }
+    None
+}
+
+fn apply_layout_pushdown(
+    eg: &mut EGraph,
+    cid: usize,
+    subst: &Subst,
+    x: usize,
+    layout_op: &str,
+    ew_op: &str,
+    binary: bool,
+) -> Option<usize> {
+    // Resolve the matched operand before comparing it with an e-node's child,
+    // exactly like the reference rule (`x = eg.find(subst["x"])`).
+    let x = eg.find(x);
+    // One pushdown per (class, rule) per saturation iteration: only the first
+    // layout node and its first matching elementwise node are candidates. Every
+    // further equivalent representation is reachable from the merges this fires,
+    // and limiting the matches is what keeps dense layout chains linear.
+    let node = first_node(eg, cid, layout_op)?;
+    if node.args.is_empty() {
+        return None;
+    }
+    let child = eg.find(node.args[0]);
+    let inner = first_node(eg, child, ew_op)?;
+    let candidates: Vec<(usize, usize, bool)> = if binary {
+        if inner.args.len() != 2 {
+            return None;
+        }
+        let y = eg.find(subst_get(subst, "y")?);
+        let inner_args = (eg.find(inner.args[0]), eg.find(inner.args[1]));
+        if !((inner_args.0 == x && inner_args.1 == y) || (inner_args.0 == y && inner_args.1 == x)) {
+            return None;
+        }
+        vec![(x, y, true), (y, x, false)]
+    } else {
+        if inner.args.len() != 1 || eg.find(inner.args[0]) != x {
+            return None;
+        }
+        vec![(x, x, true)]
+    };
+    for (main, other, main_first) in candidates {
+        let Some((base, main_layout)) = class_layout(eg, main) else {
+            continue;
+        };
+        let Some(moved) = apply_layout_node(&main_layout, &node) else {
+            continue;
+        };
+        let Some(moved_cid) = canonical_slot_class(eg, base, &moved) else {
+            continue;
+        };
+        let main_root = eg.find(main);
+        let main_meta = eg.meta(main_root).clone();
+        if !binary {
+            let meta = ClassMeta {
+                shape: Some(dims_of(&moved.shape)),
+                dtype: main_meta.dtype,
+                is_const: main_meta.is_const,
+                scalar_val: None,
+            };
+            return Some(eg.add(ENode::new(ew_op, vec![moved_cid], Vec::new()), Some(meta)));
+        }
+        let Some(adjusted) = adjusted_broadcast(eg, other, &moved) else {
+            continue;
+        };
+        let other_root = eg.find(other);
+        let other_meta = eg.meta(other_root).clone();
+        let moved_shape = Some(dims_of(&moved.shape));
+        let Some(adjusted_shape) = concrete(eg, adjusted) else {
+            continue;
+        };
+        if infer_broadcast_shape(&moved_shape, &Some(dims_of(&adjusted_shape))) != moved_shape {
+            continue;
+        }
+        let args = if main_first {
+            vec![moved_cid, adjusted]
+        } else {
+            vec![adjusted, moved_cid]
+        };
+        let meta = ClassMeta {
+            shape: moved_shape,
+            dtype: main_meta.dtype,
+            is_const: main_meta.is_const && other_meta.is_const,
+            scalar_val: None,
+        };
+        return Some(eg.add(ENode::new(ew_op, args, Vec::new()), Some(meta)));
+    }
+    None
+}
+
 /// Apply a rule to a match, returning the equivalent class when the rule fires.
 pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Option<usize> {
     let x = subst_get(subst, "x")?;
     let y = subst_get(subst, "y");
     let z = subst_get(subst, "z");
     let w = subst_get(subst, "w");
+
+    if let Some(op) = name.strip_prefix("layout_canonical_") {
+        return apply_layout_canonical(eg, cid, op);
+    }
+    if let Some(rest) = name.strip_prefix("layout_pushdown_") {
+        let (layout_op, ew_op) = rest.split_once('_')?;
+        let binary = PUSHDOWN_BINARY.contains(&ew_op);
+        return apply_layout_pushdown(eg, cid, subst, x, layout_op, ew_op, binary);
+    }
 
     match name {
         "add_zero_right" => {

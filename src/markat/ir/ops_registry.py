@@ -36,6 +36,12 @@ Deliberate slice limits:
   no data; ``contiguous`` is the only layout op that materializes and
   models its copy.
 
+MKT-202 addition: the functional activation spellings (``relu``, ``gelu``,
+``silu``) and the ``unsqueeze``/``squeeze``/``unflatten`` layout ops are
+``liftable`` so the slot-map layout rules can push elementwise activations
+across layout ops. Activation *modules* (``nn.ReLU`` and friends) remain
+opaque: the ``call_module`` gate still accepts exactly ``nn.Linear``.
+
 Slice-3 addition: :attr:`OpDescriptor.liftable` separates the algebraic ops
 (the gate's fixed accepted set) from cost-only descriptors the cost model
 classifies (``addmm``, ``scaled_dot_product_attention``, ``getitem``,
@@ -343,6 +349,39 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
         mem_bytes_fn=_elementwise_mem_bytes,
     ),
     OpDescriptor(
+        # Functional activation spellings only. Module spellings (nn.ReLU and
+        # friends) stay opaque at the lifting gate, which still accepts exactly
+        # nn.Linear as a call_module target.
+        name="relu",
+        function_targets=_resolved_targets(
+            F.relu, torch.relu, aten=(("relu", "default"),)
+        ),
+        arity=(1, 1),
+        batch_equivariant=True,
+        flops_fn=_elementwise_flops,
+        mem_bytes_fn=_elementwise_mem_bytes,
+    ),
+    OpDescriptor(
+        name="gelu",
+        function_targets=_resolved_targets(
+            F.gelu, aten=(("gelu", "default"),)
+        ),
+        arity=(1, 1),
+        batch_equivariant=True,
+        flops_fn=_elementwise_flops,
+        mem_bytes_fn=_elementwise_mem_bytes,
+    ),
+    OpDescriptor(
+        name="silu",
+        function_targets=_resolved_targets(
+            F.silu, aten=(("silu", "default"),)
+        ),
+        arity=(1, 1),
+        batch_equivariant=True,
+        flops_fn=_elementwise_flops,
+        mem_bytes_fn=_elementwise_mem_bytes,
+    ),
+    OpDescriptor(
         name="matmul",
         function_targets=(operator.matmul, torch.matmul),
         method_names=("matmul",),
@@ -439,6 +478,37 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
         layout_only=True,
         flops_fn=_zero_flops,
         mem_bytes_fn=_copy_mem_bytes,
+    ),
+    OpDescriptor(
+        name="unsqueeze",
+        function_targets=_resolved_targets(
+            torch.unsqueeze, aten=(("unsqueeze", "default"),)
+        ),
+        method_names=("unsqueeze",),
+        arity=(2, 2),
+        layout_only=True,
+        flops_fn=_zero_flops,
+    ),
+    OpDescriptor(
+        name="squeeze",
+        function_targets=_resolved_targets(
+            torch.squeeze,
+            aten=(("squeeze", "default"), ("squeeze", "dims")),
+        ),
+        method_names=("squeeze",),
+        arity=(1, 2),
+        layout_only=True,
+        flops_fn=_zero_flops,
+    ),
+    OpDescriptor(
+        name="unflatten",
+        function_targets=_resolved_targets(
+            torch.unflatten, aten=(("unflatten", "int"),)
+        ),
+        method_names=("unflatten",),
+        arity=(3, 3),
+        layout_only=True,
+        flops_fn=_zero_flops,
     ),
     OpDescriptor(
         name="linear",

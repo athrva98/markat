@@ -53,6 +53,7 @@ pub mod ematching;
 pub mod fastmap;
 pub mod rules;
 pub mod saturation;
+pub mod slots;
 pub mod unionfind;
 
 #[cfg(feature = "python")]
@@ -391,6 +392,27 @@ mod python_api {
         #[staticmethod]
         fn standard_rule_names() -> Vec<String> {
             RULE_NAMES.iter().map(|name| (*name).to_string()).collect()
+        }
+
+        /// Canonical slot map of a class as `(root class, attrs)`.
+        ///
+        /// The attributes are the ``layout`` e-node encoding
+        /// `(shape, base_shape, blocks, groups)`; the bridge decodes them into
+        /// the reference `Layout` value.
+        fn slot_map(
+            &mut self,
+            py: Python<'_>,
+            cid: usize,
+        ) -> PyResult<Option<(usize, Vec<PyObject>)>> {
+            self.validate_id(cid)?;
+            let Some((base, layout)) = crate::rules::class_layout(&mut self.inner, cid) else {
+                return Ok(None);
+            };
+            let mut attrs = Vec::with_capacity(4);
+            for attr in layout.to_attrs() {
+                attrs.push(attr_to_python(py, &attr)?);
+            }
+            Ok(Some((base, attrs)))
         }
     }
 

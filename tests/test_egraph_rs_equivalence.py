@@ -123,6 +123,7 @@ def _exact_state(engine: Any) -> tuple[Any, ...]:
                 (node.op, repr(node.attrs), tuple(engine.find(arg) for arg in node.args))
                 for node in engine.classes[cid].nodes
             ),
+            engine.slot_map(cid),
         )
         for cid in roots
     )
@@ -344,6 +345,97 @@ def _random_script(seed: int) -> list[tuple[Any, ...]]:
             target = rng.choice([(total,), (1, total), shape])
             ops.append(("reshape", a, (target,), target))
             pool.append(("t", target))
+
+    # A deeper 4-D layout chain with interleaved activations: the MKT-202
+    # workload that exercises every layout op the slot algebra models.
+    add_leaf("t", (2, 3, 4, 5))
+    index = len(pool) - 1
+    shape = pool[index][1]
+    for _ in range(rng.randint(6, 12)):
+        rank = len(shape)
+        kind = rng.choice(
+            (
+                "permute",
+                "transpose",
+                "flatten",
+                "unsqueeze",
+                "squeeze",
+                "reshape",
+                "relu",
+                "gelu",
+                "silu",
+            )
+        )
+        if kind == "permute" and rank >= 1:
+            permutation = list(range(rank))
+            rng.shuffle(permutation)
+            new_shape = tuple(shape[permutation[i]] for i in range(rank))
+            ops.append(("permute", index, (tuple(permutation),), new_shape))
+        elif kind == "transpose" and rank >= 1:
+            dim0 = rng.randrange(rank)
+            dim1 = rng.randrange(rank)
+            new_shape = list(shape)
+            new_shape[dim0], new_shape[dim1] = new_shape[dim1], new_shape[dim0]
+            ops.append(("transpose", index, (dim0, dim1), tuple(new_shape)))
+        elif kind == "flatten":
+            total = 1
+            for dim in shape:
+                total *= dim
+            ops.append(("flatten", index, (0, -1), (total,)))
+        elif kind == "unsqueeze":
+            dim = rng.randrange(-rank - 1, rank + 1)
+            position = dim if dim >= 0 else rank + 1 + dim
+            new_shape = shape[:position] + (1,) + shape[position:]
+            ops.append(("unsqueeze", index, (dim,), new_shape))
+        elif kind == "squeeze":
+            dim = rng.randrange(rank) if rank else 0
+            if rank and shape[dim] == 1:
+                new_shape = shape[:dim] + shape[dim + 1 :]
+            else:
+                new_shape = shape
+            ops.append(("squeeze", index, (dim,), new_shape))
+        elif kind == "reshape":
+            total = 1
+            for dim in shape:
+                total *= dim
+            divisors = [divisor for divisor in range(1, total + 1) if total % divisor == 0]
+            first = rng.choice(divisors)
+            target = (first, total // first)
+            ops.append(("reshape", index, (target,), target))
+        else:
+            ops.append((kind, index, None, shape))
+        index = len(pool)
+        pool.append(("t", ops[-1][3]))
+
+    # Split-then-permute chains: one root axis split into two (often equal)
+    # extents and then reordered. Block identity, not extent, decides whether the
+    # slot map composes, so these chains exercise the soundness barrier.
+    split_total = rng.choice([4, 6, 8, 12, 16, 24, 36])
+    add_leaf("t", (split_total,))
+    index = len(pool) - 1
+    shape = (split_total,)
+    divisors = [dim for dim in range(2, split_total) if split_total % dim == 0]
+    first = rng.choice(divisors) if divisors else 1
+    target = (first, split_total // first)
+    ops.append(("reshape", index, (target,), target))
+    index = len(pool)
+    pool.append(("t", target))
+    shape = target
+    for _ in range(rng.randint(1, 3)):
+        if rng.random() < 0.7 and len(shape) >= 2:
+            permutation = list(range(len(shape)))
+            rng.shuffle(permutation)
+            new_shape = tuple(shape[axis] for axis in permutation)
+            ops.append(("permute", index, (tuple(permutation),), new_shape))
+        else:
+            flat = 1
+            for dim in shape:
+                flat *= dim
+            new_shape = (flat,)
+            ops.append(("flatten", index, (0, -1), new_shape))
+        index = len(pool)
+        pool.append(("t", new_shape))
+        shape = new_shape
     return ops
 
 
@@ -409,6 +501,46 @@ def _build_from_script(engine: Any, ops: list[tuple[Any, ...]]) -> list[int]:
             ids.append(
                 engine.add(
                     ENode("reshape", (ids[a],), attrs),
+                    ClassMeta(shape=shape, dtype=torch.float32),
+                )
+            )
+        elif kind == "permute":
+            _, a, attrs, shape = op
+            ids.append(
+                engine.add(
+                    ENode("permute", (ids[a],), attrs),
+                    ClassMeta(shape=shape, dtype=torch.float32),
+                )
+            )
+        elif kind == "flatten":
+            _, a, attrs, shape = op
+            ids.append(
+                engine.add(
+                    ENode("flatten", (ids[a],), attrs),
+                    ClassMeta(shape=shape, dtype=torch.float32),
+                )
+            )
+        elif kind == "unsqueeze":
+            _, a, attrs, shape = op
+            ids.append(
+                engine.add(
+                    ENode("unsqueeze", (ids[a],), attrs),
+                    ClassMeta(shape=shape, dtype=torch.float32),
+                )
+            )
+        elif kind == "squeeze":
+            _, a, attrs, shape = op
+            ids.append(
+                engine.add(
+                    ENode("squeeze", (ids[a],), attrs),
+                    ClassMeta(shape=shape, dtype=torch.float32),
+                )
+            )
+        elif kind in ("relu", "gelu", "silu"):
+            _, a, _, shape = op
+            ids.append(
+                engine.add(
+                    ENode(kind, (ids[a],)),
                     ClassMeta(shape=shape, dtype=torch.float32),
                 )
             )
@@ -760,6 +892,211 @@ def full_standard_rules_on_generated_terms(eg: Any) -> None:
         t1 = eg.add(ENode("transpose", (x,), (0, 1)), ClassMeta(shape=(8, 4), dtype=torch.float32))
         eg.add(ENode("transpose", (t1,), (0, 1)), ClassMeta(shape=(4, 8), dtype=torch.float32))
         eg.add(ENode("reshape", (x,), ((4, 8),)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+
+
+@scenario(
+    [
+        "layout_canonical_permute",
+        "layout_canonical_transpose",
+        "layout_canonical_reshape",
+        "layout_canonical_flatten",
+        "layout_canonical_unflatten",
+        "layout_canonical_unsqueeze",
+        "layout_canonical_squeeze",
+        "permute_composition",
+        "transpose_involution",
+        "reshape_collapse",
+        "reshape_identity",
+    ]
+)
+def layout_slot_algebra_chain(eg: Any) -> None:
+    x = _leaf(eg, "x", (2, 3, 4, 5))
+    p1 = eg.add(
+        ENode("permute", (x,), ((0, 2, 3, 1),)),
+        ClassMeta(shape=(2, 4, 5, 3), dtype=torch.float32),
+    )
+    t = eg.add(
+        ENode("transpose", (p1,), (1, 2)),
+        ClassMeta(shape=(2, 5, 4, 3), dtype=torch.float32),
+    )
+    r = eg.add(
+        ENode("reshape", (t,), ((2, 60),)),
+        ClassMeta(shape=(2, 60), dtype=torch.float32),
+    )
+    f = eg.add(
+        ENode("flatten", (r,), (0, 1)),
+        ClassMeta(shape=(120,), dtype=torch.float32),
+    )
+    u = eg.add(
+        ENode("unflatten", (f,), (0, (2, 5, 4, 3))),
+        ClassMeta(shape=(2, 5, 4, 3), dtype=torch.float32),
+    )
+    s = eg.add(
+        ENode("unsqueeze", (u,), (1,)),
+        ClassMeta(shape=(2, 1, 5, 4, 3), dtype=torch.float32),
+    )
+    eg.add(
+        ENode("squeeze", (s,), (1,)),
+        ClassMeta(shape=(2, 5, 4, 3), dtype=torch.float32),
+    )
+    # A round-trip chain that composes back to the identity value.
+    y = _leaf(eg, "y", (2, 3, 4))
+    yp = eg.add(
+        ENode("permute", (y,), ((2, 0, 1),)),
+        ClassMeta(shape=(4, 2, 3), dtype=torch.float32),
+    )
+    yt = eg.add(
+        ENode("transpose", (yp,), (0, 2)),
+        ClassMeta(shape=(3, 2, 4), dtype=torch.float32),
+    )
+    eg.add(
+        ENode("permute", (yt,), ((1, 2, 0),)),
+        ClassMeta(shape=(2, 4, 3), dtype=torch.float32),
+    )
+
+
+@scenario(["layout_canonical_reshape", "layout_canonical_unflatten", "layout_canonical_flatten"])
+def layout_slot_algebra_barriers(eg: Any) -> None:
+    # A reshape boundary that cuts through two root axes is not representable and
+    # both engines keep the raw e-node (no divergence, just no composition).
+    y = _leaf(eg, "y", (4, 3))
+    eg.add(
+        ENode("reshape", (y,), ((3, 4),)),
+        ClassMeta(shape=(3, 4), dtype=torch.float32),
+    )
+    # Symbolic extents are layout roots.
+    z = _leaf(eg, "z", ("B", 3))
+    eg.add(
+        ENode("permute", (z,), ((1, 0),)),
+        ClassMeta(shape=(3, "B"), dtype=torch.float32),
+    )
+    # A base axis split by a single-block reshape may not later be permuted apart.
+    w = _leaf(eg, "w", (12,))
+    split = eg.add(
+        ENode("reshape", (w,), ((3, 4),)),
+        ClassMeta(shape=(3, 4), dtype=torch.float32),
+    )
+    eg.add(
+        ENode("permute", (split,), ((1, 0),)),
+        ClassMeta(shape=(4, 3), dtype=torch.float32),
+    )
+
+
+@scenario(
+    [
+        "layout_pushdown_transpose_relu",
+        "layout_pushdown_transpose_gelu",
+        "layout_pushdown_transpose_silu",
+        "layout_pushdown_transpose_neg",
+        "layout_pushdown_permute_relu",
+        "layout_pushdown_permute_gelu",
+        "layout_pushdown_permute_silu",
+        "layout_pushdown_permute_neg",
+        "layout_canonical_transpose",
+        "layout_canonical_permute",
+        "transpose_involution",
+        "layout_canonical_reshape",
+    ]
+)
+def layout_pushdown_unary_activations(eg: Any) -> None:
+    for index, activation in enumerate(("relu", "gelu", "silu", "neg")):
+        x = _leaf(eg, f"x{index}", (2, 3, 4))
+        p = eg.add(
+            ENode("permute", (x,), ((2, 0, 1),)),
+            ClassMeta(shape=(4, 2, 3), dtype=torch.float32),
+        )
+        active = eg.add(
+            ENode(activation, (p,)),
+            ClassMeta(shape=(4, 2, 3), dtype=torch.float32),
+        )
+        eg.add(
+            ENode("transpose", (active,), (1, 2)),
+            ClassMeta(shape=(4, 3, 2), dtype=torch.float32),
+        )
+
+
+@scenario(
+    [
+        "layout_pushdown_transpose_mul",
+        "layout_pushdown_transpose_add",
+        "layout_pushdown_permute_mul",
+        "layout_pushdown_permute_add",
+        "layout_canonical_permute",
+        "layout_canonical_transpose",
+    ]
+)
+def layout_pushdown_binary_activations(eg: Any) -> None:
+    scalar = _scalar(eg, 2.0)
+    for index, op in enumerate(("mul", "add")):
+        x = _leaf(eg, f"x{index}", (2, 3, 4))
+        p = eg.add(
+            ENode("permute", (x,), ((2, 0, 1),)),
+            ClassMeta(shape=(4, 2, 3), dtype=torch.float32),
+        )
+        if index == 0:
+            combined = eg.add(
+                ENode(op, (p, scalar)),
+                ClassMeta(shape=(4, 2, 3), dtype=torch.float32),
+            )
+        else:
+            # A broadcast constant along the last axis, right-aligned to (4, 2, 3).
+            bias = _leaf(eg, "bias", (3,), const=True)
+            combined = eg.add(
+                ENode(op, (p, bias)),
+                ClassMeta(shape=(4, 2, 3), dtype=torch.float32),
+            )
+        eg.add(
+            ENode("transpose", (combined,), (0, 2)),
+            ClassMeta(shape=(3, 2, 4), dtype=torch.float32),
+        )
+
+
+def _outer_layout_node(layout_op: str, child: int) -> tuple[ENode, tuple[int, ...]]:
+    if layout_op == "transpose":
+        return ENode("transpose", (child,), (0, 2)), (4, 3, 2)
+    if layout_op == "permute":
+        return ENode("permute", (child,), ((2, 0, 1),)), (4, 2, 3)
+    return ENode("reshape", (child,), ((6, 4),)), (6, 4)
+
+
+@scenario(
+    [
+        f"layout_pushdown_{layout_op}_{ew_op}"
+        for layout_op in ("transpose", "permute", "reshape")
+        for ew_op in ("relu", "gelu", "silu", "neg", "mul", "add")
+    ]
+    + [
+        "layout_canonical_transpose",
+        "layout_canonical_permute",
+        "layout_canonical_reshape",
+    ]
+)
+def layout_pushdown_every_rule(eg: Any) -> None:
+    """All 18 pushdown rules fire on identical islands in both engines."""
+    for layout_rank, layout_op in enumerate(("transpose", "permute", "reshape")):
+        for ew_rank, ew_op in enumerate(("relu", "gelu", "silu", "neg", "mul", "add")):
+            x = _leaf(eg, f"x_{layout_rank}_{ew_rank}", (2, 3, 4))
+            if ew_op in ("mul", "add"):
+                inner_args = (x, _scalar(eg, 2.0))
+            else:
+                inner_args = (x,)
+            combined = eg.add(
+                ENode(ew_op, inner_args),
+                ClassMeta(shape=(2, 3, 4), dtype=torch.float32),
+            )
+            node, shape = _outer_layout_node(layout_op, combined)
+            eg.add(node, ClassMeta(shape=shape, dtype=torch.float32))
+    # A right-aligned broadcast constant exercises the adjusted-operand path in
+    # both engines; reshape declines it because it has no permutation.
+    for layout_rank, layout_op in enumerate(("transpose", "permute")):
+        x = _leaf(eg, f"broadcast_x_{layout_rank}", (2, 3, 4))
+        bias = _leaf(eg, f"broadcast_bias_{layout_rank}", (4,), const=True)
+        combined = eg.add(
+            ENode("mul", (x, bias)),
+            ClassMeta(shape=(2, 3, 4), dtype=torch.float32),
+        )
+        node, shape = _outer_layout_node(layout_op, combined)
+        eg.add(node, ClassMeta(shape=shape, dtype=torch.float32))
 
 
 @pytest.mark.parametrize("engine_name", ENGINE_NAMES)
