@@ -397,6 +397,11 @@ def test_call_targets_are_unique_across_descriptors() -> None:
     fourth = OpDescriptor(name="fourth", method_names=("view",), arity=(2, None))
     with pytest.raises(ValueError, match="claimed by both 'third' and 'fourth'"):
         _assert_unique_call_targets((third, fourth))
+    # Same for a call_module module type claimed twice.
+    fifth = OpDescriptor(name="fifth", module_targets=(nn.Linear,))
+    sixth = OpDescriptor(name="sixth", module_targets=(nn.Linear,))
+    with pytest.raises(ValueError, match="claimed by both 'fifth' and 'sixth'"):
+        _assert_unique_call_targets((fifth, sixth))
 
 
 def test_every_registered_target_maps_back_to_its_descriptor() -> None:
@@ -410,18 +415,30 @@ def test_every_registered_target_maps_back_to_its_descriptor() -> None:
 def test_lookup_op_resolves_known_function_and_method_targets() -> None:
     gm = _traced(_RegistryOps())
     function_nodes, method_nodes = _call_nodes(gm)
+    # Every registered method spelling is traced by _RegistryOps except these
+    # three, each deliberately absent for a stated reason. A new descriptor
+    # method name must either be traced or be added here explicitly, so a
+    # silently unexercised spelling cannot hide behind a blanket skip.
+    unexercised_methods = {
+        # _RegistryOps deliberately avoids tensor.flatten: the method spelling
+        # is liftable now, and a flatten node would break the pre-registry
+        # parity oracle below, whose accepted set predates that descriptor.
+        "flatten",
+        # mean/sum are cost-only shape descriptors; the reduction nodes they
+        # would add carry no algebraic meaning for the parity oracle.
+        "mean",
+        "sum",
+    }
     for descriptor in OP_REGISTRY.values():
         for target in descriptor.function_targets:
             node = function_nodes.get(target)
             if node is not None:
                 assert lookup_op(node) is descriptor
         for name in descriptor.method_names:
-            if name not in method_nodes:
-                # _RegistryOps deliberately avoids tensor.flatten: the method
-                # spelling is liftable now, and a flatten node would break the
-                # pre-registry parity oracle below, whose accepted set predates
-                # the flatten descriptor.
+            if name in unexercised_methods:
+                assert name not in method_nodes, name
                 continue
+            assert name in method_nodes, name
             assert lookup_op(method_nodes[name]) is descriptor
 
 
@@ -1030,6 +1047,8 @@ def test_call_module_targets_resolve_by_type_identity() -> None:
     assert lookup_op(by_target["bn"], modules) is OP_REGISTRY["batch_norm"]
     assert lookup_op(by_target["mha"], modules) is OP_REGISTRY["multihead_attention"]
     assert lookup_op(by_target["act"], modules) is None
+    # A module table that does not contain the node's target stays unresolved.
+    assert lookup_op(by_target["lin"], {"other": nn.Linear(8, 4)}) is None
     # Without a module table the call_module spelling stays unresolved.
     assert lookup_op(by_target["lin"]) is None
     # Type identity, not isinstance: a Linear subclass deliberately misses,
@@ -1043,6 +1062,24 @@ def test_call_module_targets_resolve_by_type_identity() -> None:
     fx.GraphModule(root, graph)
     assert lookup_op(sub_node, {"sub": _LinearSubclass(8, 4)}) is None
     assert lookup_op(sub_node, {"sub": nn.Linear(8, 4)}) is OP_REGISTRY["linear"]
+
+
+def test_lookup_module_op_accepts_subclasses_and_refuses_unregistered_types() -> None:
+    """The metadata/cost module resolver is subclass-aware; unknown stays ``None``."""
+    from markat.ir.ops_registry import lookup_module_op
+
+    class _LinearSubclass(nn.Linear):
+        pass
+
+    assert lookup_module_op(nn.Linear(8, 4)) is OP_REGISTRY["linear"]
+    assert lookup_module_op(_LinearSubclass(8, 4)) is OP_REGISTRY["linear"]
+    # The most-derived registered base wins even through a deeper hierarchy.
+    assert lookup_module_op(nn.Conv2d(3, 4, 3)) is OP_REGISTRY["conv2d"]
+    # A module type with no descriptor, an unresolved target, and a sibling
+    # norm that was never registered all stay unknown.
+    assert lookup_module_op(nn.ReLU()) is None
+    assert lookup_module_op(None) is None
+    assert lookup_module_op(nn.BatchNorm3d(4)) is None
 
 
 def test_linear_call_module_shares_the_function_descriptor() -> None:

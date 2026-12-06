@@ -228,6 +228,71 @@ def test_clone_referenced_state_handles_nested_modules_and_attrs() -> None:
     assert "offset" in cloned._buffers
 
 
+def test_hoist_threads_dynamic_shapes_through_both_subgraphs() -> None:
+    """A declared batch axis stays symbolic in the hoisted scene and step graphs.
+
+    The hoister splits one step graph into two and simplifies each; the
+    ``dynamic_shapes`` declaration must reach both so the emitted artifacts are
+    not pinned to the example batch extent, and pricing must resolve the symbol
+    at its declared typical binding.
+    """
+    import sympy
+    from torch.export import Dim
+
+    torch.manual_seed(102)
+    policy = _TinyPolicy().eval()
+    act = torch.randn(2, 4)
+    t = torch.zeros(2)
+    scene = torch.randn(2, 4)
+    batch = Dim("batch", min=1, max=8)
+    cfg = SimplificationConfig(
+        algebraic=AlgebraicConfig(enabled=False),
+        structural=StructuralConfig(enabled=False),
+        quantization=QuantizationConfig(enabled=False),
+        verify_numerics=False,
+    )
+    rollout, report = hoist_loop_invariant_conditioning(
+        policy,
+        example_step_inputs=(act, t, scene),
+        varying_inputs=(0, 1),
+        num_steps=3,
+        config=cfg,
+        dynamic_shapes={"act": {0: batch}, "t": {0: batch}, "scene": {0: batch}},
+    )
+
+    symbol = sympy.Symbol("batch", integer=True, positive=True)
+    declared = {
+        "scene_encoder": (rollout.scene_encoder, {"scene"}),
+        "denoise_step": (rollout.denoise_step, {"act", "t"}),
+    }
+    for module, names in declared.values():
+        shapes = {
+            node.name: node.meta["markat_shape"]
+            for node in module.graph.nodes
+            if node.op == "placeholder"
+        }
+        for name in names:
+            assert shapes[name][0] == symbol, name
+        assert module.meta["markat_dim_bounds"]["batch"] == (1, 2, 8)
+
+    # The cut value is concrete by construction and stays that way.
+    cached = next(
+        node
+        for node in rollout.denoise_step.graph.nodes
+        if node.name.startswith("cached_scene_")
+    )
+    assert cached.meta["markat_shape"] == (2, 4)
+
+    # Pricing saw the symbols (typical binding 2) instead of dropping them.
+    assert 0.0 < report.hoisted_rollout_flops < report.unhoisted_rollout_flops
+
+    # The symbolic artifacts still execute at a batch extent never seen during
+    # hoisting, proving the declaration was not reduced to a constant.
+    with torch.no_grad():
+        out = rollout.rollout_euler(torch.randn(5, 4), torch.randn(5, 4), num_steps=2)
+    assert out.shape == (5, 4)
+
+
 def test_hoist_without_numerical_verification() -> None:
     torch.manual_seed(101)
     policy = _TinyPolicy().eval()

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import copy
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 import operator
 from typing import Any, Sequence
@@ -247,6 +248,25 @@ def _clone_referenced_state_into_module(
     return out_gm
 
 
+def _subgraph_dynamic_shapes(
+    dynamic_shapes: Any | None, names: set[str]
+) -> Any | None:
+    """Restrict a step-model ``dynamic_shapes`` declaration to subgraph placeholders.
+
+    The hoisted subgraphs keep the original forward-argument names for the
+    tensors they consume, so a declaration keyed by those names is still valid
+    after the split. Cut values that became ``cached_scene_*`` placeholders are
+    concrete by construction and stay undeclared. Threading the declaration
+    through each subgraph's simplification is what keeps a declared axis
+    symbolic in the emitted artifacts instead of pinning it to the example
+    extent.
+    """
+    if not isinstance(dynamic_shapes, Mapping):
+        return None
+    selected = {name: spec for name, spec in dynamic_shapes.items() if name in names}
+    return selected or None
+
+
 def hoist_loop_invariant_conditioning(
     step_model: nn.Module,
     example_step_inputs: Sequence[torch.Tensor],
@@ -264,7 +284,8 @@ def hoist_loop_invariant_conditioning(
         num_steps: Number of ODE denoising steps $K$ per control tick.
         config: SimplificationConfig applied to optimize both resulting subgraphs.
         dynamic_shapes: Optional `torch.export.Dim` specification forwarded to
-            ingestion and every metadata pass, keeping declared axes symbolic.
+            ingestion, every metadata pass, and both hoisted subgraphs, keeping
+            declared axes symbolic in the emitted scene and step artifacts.
     """
     from markat.simplifier import MarkatSimplifier
 
@@ -372,7 +393,13 @@ def hoist_loop_invariant_conditioning(
             example_cache = (example_cache,)
 
     simplifier = MarkatSimplifier(config=cfg)
-    opt_scene_gm, scene_rep = simplifier.simplify(raw_scene_gm, example_inputs=inv_example)
+    scene_names = {placeholders[idx].name for idx in invariant_indices_list}
+    step_names = {placeholders[idx].name for idx in varying_indices_list}
+    opt_scene_gm, scene_rep = simplifier.simplify(
+        raw_scene_gm,
+        example_inputs=inv_example,
+        dynamic_shapes=_subgraph_dynamic_shapes(dynamic_shapes, scene_names),
+    )
 
     with torch.no_grad():
         opt_cache = opt_scene_gm(*inv_example)
@@ -380,7 +407,9 @@ def hoist_loop_invariant_conditioning(
             opt_cache = (opt_cache,)
 
     opt_step_gm, step_rep = simplifier.simplify(
-        raw_step_gm, example_inputs=(*var_example, *opt_cache)
+        raw_step_gm,
+        example_inputs=(*var_example, *opt_cache),
+        dynamic_shapes=_subgraph_dynamic_shapes(dynamic_shapes, step_names),
     )
 
     rollout_mod = HoistedDiffusionRollout(

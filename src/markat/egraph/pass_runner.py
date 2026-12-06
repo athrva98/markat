@@ -721,10 +721,6 @@ def run_egraph_simplification(
 
     for sink in sink_nodes:
         replacement = _emit_class(fx_to_cid[sink])
-        if replacement is sink:  # pragma: no cover - unreachable: a lifted sink
-            # is never re-emitted as itself — extraction returns either its
-            # input leaf or a newly emitted node, never the sink e-node.
-            continue
         if not isinstance(replacement, fx.Node):
             # Scalar constant result: wrap in tensor buffer if sink was a tensor
             buf_name = f"_eg_scalar_out_{sink.name}"

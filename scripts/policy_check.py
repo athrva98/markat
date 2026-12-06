@@ -3,12 +3,20 @@
 
 The check runs in CI and locally. It uses only the Python standard library.
 
-Checks:
+The policy's "NEVER CUT CORNERS" rule is the principle behind every check
+below: a silently weakened gate is a corner cut. The checks that can be applied
+mechanically are:
+
 1. Branch coverage is enabled and ``fail_under`` is at least 95 and not lower
-   than the base commit's floor.
-2. No skip or xfail marker is added to tests or source files.
+   than the base commit's floor. A lowered floor would hide lost coverage, so
+   the ratchet is enforced rather than trusted.
+2. No skip or xfail marker is added to tests or source files. A skipped check
+   is a corner cut, and none is permitted by AGENTS.md.
 3. No workflow gains ``continue-on-error: true`` or an ``if: false`` guard.
 4. Executable changes under ``src/markat`` include a test-file change.
+
+Rules that need judgment (root-caused fixes, measured thresholds, real-runtime
+measurements) cannot be machine-checked and stay a review obligation.
 """
 
 from __future__ import annotations
@@ -131,6 +139,9 @@ def main(argv: list[str] | None = None) -> int:
 
     current_text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
     floor, branch = parse_coverage_settings(current_text)
+    # Coverage floor: AGENTS.md forbids lowering it (a relaxed floor is a
+    # diagnosis, never a remedy) and requires at least 95%, so both the
+    # absolute minimum and the base-commit ratchet are enforced here.
     if floor is None:
         errors.append("pyproject.toml does not set [tool.coverage.report] fail_under")
     elif floor < MIN_TOTAL_COVERAGE:

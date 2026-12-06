@@ -284,8 +284,14 @@ def _reshape_output_shape(
             known = known * dim
     target = list(target_dims)
     if infer_index >= 0:
+        # A zero product of the known targets makes the inferred extent
+        # undefined (``total / 0``), not zero: PyTorch raises rather than
+        # broadcasting a ``0`` there, so the caller keeps the example shape
+        # instead of recording a ``sympy.zoo`` dim.
+        if known == 0:
+            return None
         if isinstance(total, int):
-            if known == 0 or total % known != 0:
+            if total % known != 0:
                 return None
             target[infer_index] = total // known
         else:
@@ -373,7 +379,12 @@ def _reduced_shape(
         return None
     if dim is None:
         return (1,) * rank if keepdim else ()
-    dims = (dim,) if isinstance(dim, int) and not isinstance(dim, bool) else tuple(dim)
+    try:
+        dims = (dim,) if isinstance(dim, int) and not isinstance(dim, bool) else tuple(dim)
+    except TypeError:
+        # A bare symbolic or float ``dim`` is not iterable; PyTorch rejects it
+        # at call time, so the shape is undecidable rather than a crash here.
+        return None
     normalized: list[int] = []
     for dim_value in dims:
         if not isinstance(dim_value, int) or isinstance(dim_value, bool):

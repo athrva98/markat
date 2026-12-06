@@ -251,12 +251,15 @@ def _try_merge_grid_sample_group(
         split_node.meta["markat_shape"] = batched_out_shape
         split_node.meta["markat_dtype"] = in_dtype
 
-        created = [
-            batched_in.name,
-            batched_grid.name,
-            batched_out.name,
-            split_node.name,
-        ]
+        # Only nodes this rewrite actually creates belong to the event's
+        # targets: a reused unsplit source predates the rewrite, and recording
+        # it would fold the erased split's lineage into an unrelated node.
+        created: list[str] = []
+        if unwrapped_in is None:
+            created.append(batched_in.name)
+        if unwrapped_grid is None:
+            created.append(batched_grid.name)
+        created.extend([batched_out.name, split_node.name])
         for stream_idx, original in enumerate(group):
             item_node = gm.graph.call_function(operator.getitem, (split_node, stream_idx))
             item_node.meta["markat_shape"] = out_shape

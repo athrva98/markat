@@ -857,6 +857,19 @@ def test_symbolic_view_reshape_slice_cat_reduce_handlers() -> None:
     assert _cat_output_shape([None, (batch, 4)], 0) is None
 
 
+def test_reshape_with_zero_known_product_refuses_the_inferred_dim() -> None:
+    """A ``-1`` target next to a zero known product has no inferred extent."""
+    from markat.frontend.metadata import _reshape_output_shape
+
+    batch = sympy.Symbol("batch", integer=True, positive=True)
+    # The inferred extent is ``total / 0``: undefined, not zero. Recording a
+    # ``sympy.zoo`` dim would corrupt every later shape and cost computation.
+    assert _reshape_output_shape((batch, 4), (0, -1)) is None
+    assert _reshape_output_shape((batch, 4), (0, 2, -1)) is None
+    # A valid symbolic inference still resolves through exact arithmetic.
+    assert _reshape_output_shape((batch, 4), (2, -1)) == (2, 2 * batch)
+
+
 def test_symbolic_split_chunk_and_pool_arithmetic() -> None:
     """split/chunk first chunks and pool stride/padding arithmetic stay symbolic."""
     from markat.frontend.metadata import (
@@ -1036,6 +1049,15 @@ def test_reduced_shape_rejects_unknown_keepdim_and_non_integer_dims() -> None:
 
     assert _reduced_shape((4, 8), 0, None) is None
     assert _reduced_shape((4, 8), (0, sympy.Symbol("d")), False) is None
+
+
+def test_reduced_shape_refuses_non_iterable_dims() -> None:
+    """A bare symbolic or float ``dim`` is undecidable, not a ``TypeError``."""
+    from markat.frontend.metadata import _reduced_shape
+
+    batch = sympy.Symbol("batch", integer=True, positive=True)
+    assert _reduced_shape((4, 8), batch, False) is None
+    assert _reduced_shape((4, 8), 1.5, False) is None
 
 
 def test_cat_output_shape_defaults_dim_and_rejects_non_integer_or_rank_mismatch() -> None:

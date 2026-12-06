@@ -11,6 +11,7 @@ import torch.fx as fx
 import torch.nn as nn
 import torch.nn.functional as F
 
+from markat.diagnostics.provenance import record_rewrites_from_events
 from markat.frontend.ingest import ingest_model
 from markat.frontend.metadata import propagate_metadata
 from markat.ir.ops_registry import GRID_SAMPLE_TARGETS
@@ -356,6 +357,26 @@ def test_vectorize_grid_sample_reuses_unsplit_sources() -> None:
     assert not [
         n for n in gm.graph.nodes if n.op == "call_function" and n.target is torch.cat
     ]
+
+    # The reused placeholders predate the rewrite, so they must not be recorded
+    # as its targets: doing so would attach the erased split's lineage to an
+    # unrelated graph input. Only the batched call, its split, and the two
+    # stream getitems are created.
+    sources = [n for n in gm.graph.nodes if n.op == "placeholder"]
+    assert {n.name for n in sources}.isdisjoint(events[0].target_nodes)
+    assert len(events[0].target_nodes) == 4
+    record_rewrites_from_events(gm, events)
+    batched_lineage = batched_call.meta["markat_lineage"]
+    assert batched_lineage.rewrites[-1].rule_name == (
+        "isomorphic_grid_sample_vectorization"
+    )
+    for source in sources:
+        lineage = source.meta.get("markat_lineage")
+        assert lineage is None or all(
+            record.rule_name != "isomorphic_grid_sample_vectorization"
+            for record in lineage.rewrites
+        )
+
     with torch.no_grad():
         torch.testing.assert_close(ref, gm(*inputs), atol=1e-5, rtol=1e-5)
 
@@ -642,6 +663,10 @@ def test_stream_zipper_refuses_when_insertion_would_cross_a_consumer() -> None:
     gm.graph.lint()
     with torch.no_grad():
         torch.testing.assert_close(ref, gm(*inputs), atol=1e-6, rtol=1e-6)
+
+
+def test_grid_sample_refuses_malformed_rank_or_coordinates() -> None:
+    """A grid whose rank or trailing-coordinate count cannot pair is refused."""
     gm = fx.symbolic_trace(_TwoCameraStreams().eval())
     shapes = [(2, 3, 8, 8), (2, 5, 6, 3), (2, 3, 8, 8), (2, 5, 6, 3)]
     placeholders = [node for node in gm.graph.nodes if node.op == "placeholder"]
