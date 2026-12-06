@@ -278,6 +278,41 @@ def _dump_int8_debug(
                 scales[tensor.name] = [round(float(v), 9) for v in arr.flatten()]
     with open(out / f"{tag}_scales.json", "w", encoding="utf-8") as handle:
         json.dump(scales, handle, indent=1, sort_keys=True)
+
+    # Host-specific ORT optimization decisions: which Q/DQ chains fused to
+    # QLinearConv on THIS host (fusion differs by kernel availability and is
+    # the prime drift suspect — same bytes, different fused graph).
+    import onnx as _onnx
+
+    so = ort.SessionOptions()
+    so.optimized_model_filepath = str(out / f"{tag}_optimized.onnx")
+    ort.InferenceSession(proto.SerializeToString(), so, providers=["CPUExecutionProvider"])
+
+    # Per-layer outputs: a copy of the artifact with every Conv/Gemm output
+    # exposed; run here and save, so the diverging layer can be pinpointed
+    # against the same dump from a healthy host.
+    probe = _onnx.ModelProto(); probe.CopyFrom(proto)
+    inner = probe.graph
+    for node in inner.node:
+        if node.op_type in ("Conv", "Gemm", "MaxPool", "AveragePool", "Add", "Relu"):
+            for out_name in node.output:
+                if out_name:
+                    mid = _onnx.helper.make_empty_tensor_value_info(out_name)
+                    mid.type.tensor_type.elem_type = _onnx.TensorProto.FLOAT
+                    inner.output.append(mid)
+    inferred = _onnx.shape_inference.infer_shapes(probe)
+    try:
+        layer_session = ort.InferenceSession(
+            inferred.SerializeToString(), providers=["CPUExecutionProvider"]
+        )
+        layer_names = [o.name for o in inferred.graph.output]
+        outputs = layer_session.run(None, {layer_session.get_inputs()[0].name: example_input.numpy()})
+        np.savez_compressed(
+            out / f"{tag}_layer_outputs.npz",
+            **{name: value for name, value in zip(layer_names, outputs)},
+        )
+    except Exception as exc:  # diagnostics must never fail the test itself
+        (out / f"{tag}_layer_outputs.ERROR.txt").write_text(repr(exc), encoding="utf-8")
     return actual
 
 
