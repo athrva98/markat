@@ -247,6 +247,16 @@ def _infer_placeholder_hints(
                 elif isinstance(mod, nn.Conv2d):
                     min_rank[root_p] = max(min_rank[root_p], 4)
                     last_dim_hint[root_p] = ("conv2d", mod.in_channels)
+                elif isinstance(mod, (nn.Conv1d, nn.Conv3d)):
+                    min_rank[root_p] = max(min_rank[root_p], len(mod.kernel_size) + 2)
+                    last_dim_hint[root_p] = ("conv2d", mod.in_channels)
+                elif isinstance(mod, (nn.GroupNorm, nn.InstanceNorm2d, nn.RMSNorm)):
+                    # Shape-preserving norms: constrain only rank.
+                    if isinstance(mod, nn.GroupNorm):
+                        min_rank[root_p] = max(min_rank[root_p], 3)
+                    elif isinstance(mod, nn.InstanceNorm2d):
+                        min_rank[root_p] = max(min_rank[root_p], 4)
+                    # nn.RMSNorm normalizes the last dim: no rank constraint.
             else:
                 tname = getattr(node.target, "__name__", str(node.target))
                 if tname == "transpose" and len(node.args) >= 3:
