@@ -15,6 +15,38 @@
 //!
 //! The PyO3 bindings are behind the `python` feature so the core engine can be
 //! built and tested without linking a Python runtime.
+//!
+//! # Reference semantics
+//!
+//! A rule application observes every [`egraph::ClassMeta`] value as of the start
+//! of that application. Metadata is mutable: `EGraph::add` merges the supplied
+//! metadata into an existing class when the node is already hashconsed, so a
+//! rule that read metadata after calling `add` would depend on the order of its
+//! own mutations. The native rules therefore read all metadata they need before
+//! adding nodes, mirroring `freeze_match` in the Python reference. Within a
+//! class, e-nodes are visited in insertion order.
+//!
+//! # Divergence from the Python reference on malformed input
+//!
+//! The rule ports validate attributes instead of indexing them blindly. The
+//! Python reference raises on a malformed e-node — `outer.attrs[0]` on a
+//! `reshape`/`permute` node without attributes is an `IndexError`, and
+//! `d0, d1 = node.attrs` on a `transpose` node with the wrong arity is a
+//! `ValueError`. The native rules `continue` past such a node and keep
+//! saturating. A malformed graph is therefore reported differently by the two
+//! engines; this crate never raises for it, so callers must not depend on an
+//! exception to detect malformed attributes.
+//!
+//! # Textual identity of symbolic values
+//!
+//! Shapes, dtypes, and attributes cross the FFI boundary with non-integer values
+//! preserved by their textual form ([`egraph::Dim::Other`],
+//! [`egraph::Attr::Other`], and the dtype string). Two distinct symbolic objects
+//! that render to the same text — for example two different `sympy` symbols with
+//! identical printing, or the integer `7` versus the string `"7"` in an
+//! attribute slot — collapse to one identity here. Symbolic extents must have
+//! unique textual forms for the native engine to distinguish them; the
+//! equivalence tests use concrete integer extents for the same reason.
 
 pub mod egraph;
 pub mod ematching;
@@ -198,18 +230,22 @@ mod python_api {
         }
 
         /// Resolve an e-class id to its representative.
-        fn find(&mut self, cid: usize) -> usize {
-            self.inner.find(cid)
+        fn find(&mut self, cid: usize) -> PyResult<usize> {
+            self.validate_id(cid)?;
+            Ok(self.inner.find(cid))
         }
 
         /// Alias for [`RustEGraph::find`] used by the bridge.
-        fn canonical(&mut self, cid: usize) -> usize {
-            self.inner.find(cid)
+        fn canonical(&mut self, cid: usize) -> PyResult<usize> {
+            self.validate_id(cid)?;
+            Ok(self.inner.find(cid))
         }
 
         /// Merge two e-classes and return the surviving representative.
-        fn merge(&mut self, id1: usize, id2: usize) -> usize {
-            self.inner.merge(id1, id2)
+        fn merge(&mut self, id1: usize, id2: usize) -> PyResult<usize> {
+            self.validate_id(id1)?;
+            self.validate_id(id2)?;
+            Ok(self.inner.merge(id1, id2))
         }
 
         /// Restore hashcons invariants and upward congruence closure.
@@ -236,6 +272,7 @@ mod python_api {
 
         /// Metadata of a class as `(shape, dtype, is_const, scalar_val)`.
         fn class_meta(&mut self, py: Python<'_>, cid: usize) -> PyResult<PyClassMeta> {
+            self.validate_id(cid)?;
             let root = self.inner.find(cid);
             let meta = self
                 .inner
@@ -282,6 +319,7 @@ mod python_api {
 
         /// E-nodes of a class as `(op, canonical child ids, attrs)`.
         fn class_nodes(&mut self, py: Python<'_>, cid: usize) -> PyResult<Vec<PyNode>> {
+            self.validate_id(cid)?;
             let root = self.inner.find(cid);
             let nodes: Vec<ENode> = self
                 .inner
@@ -328,22 +366,46 @@ mod python_api {
         #[pyo3(signature = (names, max_iterations=8, node_limit=2500))]
         fn saturate(
             &mut self,
+            py: Python<'_>,
             names: Vec<String>,
             max_iterations: usize,
             node_limit: usize,
         ) -> Vec<String> {
-            saturate(&mut self.inner, &names, max_iterations, node_limit)
+            // The saturation loop never calls back into Python, so release the
+            // GIL for its whole duration; a 100k-node run must not block other
+            // Python threads.
+            py.allow_threads(|| saturate(&mut self.inner, &names, max_iterations, node_limit))
         }
 
         /// Run exactly one native saturation iteration.
-        fn saturate_step(&mut self, names: Vec<String>, node_limit: usize) -> Option<Vec<String>> {
-            saturate_step(&mut self.inner, &names, node_limit)
+        fn saturate_step(
+            &mut self,
+            py: Python<'_>,
+            names: Vec<String>,
+            node_limit: usize,
+        ) -> Option<Vec<String>> {
+            py.allow_threads(|| saturate_step(&mut self.inner, &names, node_limit))
         }
 
         /// Names of the natively implemented standard rules.
         #[staticmethod]
         fn standard_rule_names() -> Vec<String> {
             RULE_NAMES.iter().map(|name| (*name).to_string()).collect()
+        }
+    }
+
+    impl RustEGraph {
+        /// Reject an e-class id that was never allocated.
+        ///
+        /// `UnionFind::find` indexes a dense vector, so an unchecked id would
+        /// abort the interpreter with a Rust panic (a `PanicException`, which is
+        /// a `BaseException` and therefore not caught by `except Exception`).
+        /// Every id crossing the Python boundary is validated first.
+        fn validate_id(&self, cid: usize) -> PyResult<()> {
+            if cid >= self.inner.num_ids() {
+                return Err(PyValueError::new_err(format!("unknown e-class id: {cid}")));
+            }
+            Ok(())
         }
     }
 

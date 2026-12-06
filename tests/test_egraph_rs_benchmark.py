@@ -1,11 +1,18 @@
 """Measured saturation benchmark: Rust engine versus the Python reference.
 
-The workload is a deterministic 10,000-e-node tensor graph. Each of 2,000
+The workload is a deterministic 10,000-e-node tensor graph. Each of 1,500
 independent `neg(neg(x))` towers is a redundant double negation that the
-`double_neg` rewrite collapses; the remaining 4,000 e-nodes are independent
-leaves. The graph therefore exercises matching, enqueueing, merging, and upward
-congruence rebuilding at a realistic size without hiding the work behind a
-trivial pattern.
+`double_neg` rewrite collapses (4,500 e-nodes); the remaining 5,500 e-nodes are
+independent leaves. The graph therefore exercises matching, enqueueing, merging,
+and upward congruence rebuilding at a realistic size without hiding the work
+behind a trivial pattern.
+
+The speedup compares two whole engines, not two languages: the Rust engine
+consults an operator-to-class index when matching an operator pattern, while the
+Python reference scans every live class. Part of the measured ratio is therefore
+the matching algorithm, and the rest is the native execution of hashconsing,
+union-find, and congruence rebuilding. The number is reported as an end-to-end
+engine speedup and must not be read as a language-only comparison.
 
 The timed region is the saturation call on each engine. Every number asserted
 here comes from a real `time.perf_counter` run of the engine in this process;
@@ -83,6 +90,11 @@ def test_reference_engine_saturates_the_benchmark_workload() -> None:
 
 def test_rust_engine_is_fast_and_much_faster_than_python() -> None:
     if not _rs_bridge.rust_extension_available():
+        if _rs_bridge.require_rust_extension():
+            raise AssertionError(
+                "MARKAT_REQUIRE_RS is set but markat._egraph_rs is not importable; "
+                "the Rust benchmark would silently measure nothing"
+            )
         # Without the optional extension there is no Rust engine to measure.
         # The wheels CI job installs it and executes this assertion for real.
         assert type(_rs_bridge.make_egraph()) is EGraph
