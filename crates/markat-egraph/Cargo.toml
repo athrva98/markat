@@ -1,0 +1,29 @@
+[package]
+name = "markat-egraph"
+version = "0.4.0"
+edition = "2021"
+rust-version = "1.75"
+license = "Apache-2.0"
+description = "Rust equality-saturation engine for Markat's tensor e-graph rewrites"
+publish = false
+
+[lib]
+name = "markat_egraph_rs"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pyo3 = { version = "0.23", features = ["abi3-py310"], optional = true }
+
+[features]
+default = []
+# The PyO3 bindings are opt-in so `cargo test` exercises the core engine without
+# linking a Python runtime. `cargo test --features python` compiles them too.
+python = ["dep:pyo3"]
+extension-module = ["python", "pyo3/extension-module"]
+
+[profile.test]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
