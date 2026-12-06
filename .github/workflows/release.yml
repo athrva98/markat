@@ -1,0 +1,119 @@
+# Release workflow: build sdist+wheel, verify, publish to PyPI via trusted
+# publishing (OIDC), and create the GitHub release. Triggered by pushing a
+# `v*` tag on main after all required CI checks on the release commit are
+# green.
+
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  id-token: write
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify tag matches package version
+        run: |
+          python - <<'PY'
+          import re, sys
+          from pathlib import Path
+          text = Path("pyproject.toml").read_text(encoding="utf-8")
+          m = re.search(r'^version\s*=\s*"([^"]+)"', text, re.M)
+          assert m, "version not found in pyproject.toml"
+          version = m.group(1)
+          tag = "${{ github.ref_name }}"
+          assert tag == f"v{version}", f"tag {tag} does not match version {version}"
+          init = Path("src/markat/__init__.py").read_text(encoding="utf-8")
+          m2 = re.search(r'^__version__\s*=\s*"([^"]+)"', init, re.M)
+          assert m2 and m2.group(1) == version, "src/markat/__init__.py version mismatch"
+          print(f"version {version} consistent")
+          PY
+
+      - name: Build sdist and wheel
+        run: |
+          python -m pip install --upgrade pip build twine
+          python -m build
+
+      - name: Check distributions with twine
+        run: python -m twine check dist/*
+
+      - name: Smoke-test the wheel in a clean venv
+        run: |
+          python -m venv /tmp/wheelenv
+          /tmp/wheelenv/bin/python -m pip install --upgrade pip
+          /tmp/wheelenv/bin/python -m pip install dist/*.whl onnxruntime
+          /tmp/wheelenv/bin/python - <<'PY'
+          import markat
+          import torch
+          import torch.nn as nn
+          print("markat", markat.__version__)
+          model = nn.Sequential(nn.Linear(32, 32), nn.ReLU(), nn.Linear(32, 8)).eval()
+          x = torch.randn(4, 32)
+          gm, report = markat.simplify(
+              model,
+              example_inputs=x,
+              config=markat.SimplificationConfig(
+                  quantization=markat.QuantizationConfig(enabled=False)
+              ),
+          )
+          proto, export_report = markat.export_onnx(gm, x)
+          assert export_report.onnx_checker_passed
+          print("smoke test OK")
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  publish-pypi:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: pypi
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+      - name: Publish to PyPI (trusted publishing)
+        uses: pypa/gh-action-pypi-publish@release/v1
+
+  github-release:
+    needs: publish-pypi
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ github.ref_name }}" \
+            --title "Markat ${{ github.ref_name }}" \
+            --notes-file CHANGELOG.md \
+            --latest \
+            dist/*
