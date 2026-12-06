@@ -2,12 +2,22 @@
 
 from __future__ import annotations
 
+import onnx
 import torch
 import torch.fx as fx
 import torch.nn as nn
 
+import markat
+from markat.backends.profiles import TargetBackendProfile
 from markat.calibration.profiler import CalibrationProfile, LayerActivationStats
-from markat.config import QuantizationConfig, QuantScheme
+from markat.config import (
+    AlgebraicConfig,
+    QuantizationConfig,
+    QuantScheme,
+    SimplificationConfig,
+    StructuralConfig,
+)
+from markat.quantization.ops import HalfPrecisionLinear
 from markat.quantization.planner import (
     _CandidateEval,
     _evaluate_layer_candidates,
@@ -61,6 +71,8 @@ def test_evaluate_linear_candidates_zero_error_and_protected() -> None:
     _, unprotected = _evaluate_layer_candidates("trunk.proj", lin, config, profile=None)
     quantized = next(c for c in unprotected if c.scheme == QuantScheme.INT8_WEIGHT_ONLY)
     assert quantized.sqnr_db == 120.0  # zero error path
+    # Benefit is deterministic byte savings only: no speed multiplier.
+    assert quantized.benefit_score == orig - quantized.quantized_bytes
 
 
 def test_knapsack_zero_budget_and_infeasible() -> None:
@@ -138,3 +150,100 @@ def test_quantization_guardrail_upgrades_until_fp32() -> None:
 def test_quantization_disabled_is_a_noop() -> None:
     gm = fx.symbolic_trace(nn.Linear(4, 4))
     assert run_mixed_precision_quantization(gm, QuantizationConfig(enabled=False)) == []
+
+
+class _SingleLinear(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.fc = nn.Linear(64, 64)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.fc(x)
+
+
+def _single_linear_setup() -> tuple[nn.Module, torch.Tensor, list[torch.Tensor]]:
+    torch.manual_seed(141)
+    model = _SingleLinear().eval()
+    x = torch.randn(16, 64)
+    return model, x, [x, x, x]
+
+
+def _planner_only_config(min_sqnr_db: float) -> SimplificationConfig:
+    """Algebra/structural passes off so the planner decision is the only rewrite."""
+    return SimplificationConfig(
+        algebraic=AlgebraicConfig(enabled=False),
+        structural=StructuralConfig(enabled=False),
+        quantization=QuantizationConfig(min_sqnr_db=min_sqnr_db),
+    )
+
+
+def test_default_config_filters_candidate_schemes_by_resolved_profile() -> None:
+    cfg = SimplificationConfig()
+    assert cfg.target_backend is None
+    # Generic ONNX Runtime CPU has no BF16 GEMM and does not declare INT4, so the
+    # default pipeline may not plan either one.
+    assert cfg.quantization.candidate_schemes == [
+        QuantScheme.FP32,
+        QuantScheme.INT8_STATIC_QDQ,
+        QuantScheme.INT8_DYNAMIC,
+        QuantScheme.INT8_WEIGHT_ONLY,
+    ]
+
+    # A caller-supplied portable subset is preserved, not replaced.
+    portable = SimplificationConfig(
+        quantization=QuantizationConfig(
+            candidate_schemes=[QuantScheme.INT8_DYNAMIC, QuantScheme.INT8_WEIGHT_ONLY]
+        )
+    )
+    assert portable.quantization.candidate_schemes == [
+        QuantScheme.INT8_DYNAMIC,
+        QuantScheme.INT8_WEIGHT_ONLY,
+    ]
+
+
+def test_explicit_target_profile_keeps_bf16_candidate() -> None:
+    cfg = SimplificationConfig(
+        target_backend=TargetBackendProfile.tensorrt_thor(),
+        quantization=QuantizationConfig(candidate_schemes=[QuantScheme.FP32]),
+    )
+    # An explicit target defines the scheme set: Thor declares BF16 GEMM.
+    assert QuantScheme.BF16 in cfg.quantization.candidate_schemes
+
+
+def test_default_pipeline_refuses_to_plan_bf16_and_exports_cleanly() -> None:
+    model, x, cal = _single_linear_setup()
+    # A strict budget where only a 16-bit scheme can fit, and generic ORT CPU
+    # has no legal 16-bit GEMM in its candidate set.
+    cfg = _planner_only_config(min_sqnr_db=50.0)
+    assert QuantScheme.BF16 not in cfg.quantization.candidate_schemes
+
+    gm, report = markat.simplify(
+        model, example_inputs=x, calibration_data=cal, config=cfg
+    )
+    assert report.quantization_map["fc"].scheme == QuantScheme.FP32
+    assert not any(isinstance(module, HalfPrecisionLinear) for module in gm.modules())
+
+    proto, export_report = markat.export_onnx(
+        gm, x, target_backend=None, verify_ort=False
+    )
+    assert export_report.onnx_checker_passed is True
+    assert not any(
+        initializer.data_type == onnx.TensorProto.BFLOAT16
+        for initializer in proto.graph.initializer
+    )
+
+
+def test_unfiltered_bf16_candidate_would_have_been_planned() -> None:
+    """Pin the A4 scenario: this model does reach a BF16 decision without the filter."""
+    model, x, cal = _single_linear_setup()
+    cfg = _planner_only_config(min_sqnr_db=50.0)
+    # Emulate the pre-fix default list directly; construction already filtered it.
+    cfg.quantization.candidate_schemes = [QuantScheme.FP32, QuantScheme.BF16]
+
+    gm, report = markat.simplify(
+        model, example_inputs=x, calibration_data=cal, config=cfg
+    )
+    assert report.quantization_map["fc"].scheme == QuantScheme.BF16
+    planned = gm.get_submodule("fc")
+    assert isinstance(planned, HalfPrecisionLinear)
+    assert planned.scheme == QuantScheme.BF16

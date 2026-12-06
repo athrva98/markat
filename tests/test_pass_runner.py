@@ -323,13 +323,55 @@ def test_enode_cost_function_branches() -> None:
     assert cost_fn(const_mm, eg) == 1e-7
 
     assert cost_fn(ENode("matmul", (x, w)), eg) > 0.0
-    assert cost_fn(ENode("add", (x, bias)), eg) > 0.0  # bias-add gets a launch discount
+    assert cost_fn(ENode("add", (x, bias)), eg) > 0.0  # bias-add is a real op
     assert cost_fn(ENode("add", (x, x)), eg) > 0.0
     assert cost_fn(ENode("sub", (x, x)), eg) > 0.0
     assert cost_fn(ENode("neg", (x,)), eg) > 0.0
     assert cost_fn(ENode("transpose", (x,), (0, 1)), eg) > 0.0
     assert cost_fn(ENode("contiguous", (x,)), eg) > 0.0
     assert cost_fn(ENode("unknown", (x,)), eg) > 0.0
+
+
+def test_enode_cost_is_hardware_independent_work_units() -> None:
+    slow = _make_enode_cost_fn(
+        RooflineCostModel(
+            HardwareProfile(
+                name="slow",
+                peak_tflops_fp32=0.01,
+                memory_bandwidth_gbps=1.0,
+                kernel_launch_overhead_us=500.0,
+            )
+        )
+    )
+    fast = _make_enode_cost_fn(
+        RooflineCostModel(
+            HardwareProfile(
+                name="fast",
+                peak_tflops_fp32=1000.0,
+                memory_bandwidth_gbps=5000.0,
+                kernel_launch_overhead_us=0.01,
+            )
+        )
+    )
+
+    eg = EGraph()
+
+    def leaf(shape: tuple[int, ...]) -> int:
+        return eg.add(
+            ENode("leaf", (), (f"l{len(eg.classes)}",)),
+            ClassMeta(shape=shape, dtype=torch.float32),
+        )
+
+    x = leaf((4, 8))
+    w = leaf((8, 16))
+    matmul = ENode("matmul", (x, w))
+    transpose = ENode("transpose", (x,), (0, 1))
+
+    assert slow(matmul, eg) == fast(matmul, eg)
+    assert slow(transpose, eg) == fast(transpose, eg)
+    # Work units scale with the contraction: a real matmul costs more than a
+    # metadata-only layout op on the same input.
+    assert slow(matmul, eg) > slow(transpose, eg)
 
 
 class _Root(nn.Module):
