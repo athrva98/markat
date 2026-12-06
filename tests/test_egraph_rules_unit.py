@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pytest
 import torch
 
 from markat.egraph.core import ClassMeta, EGraph, ENode
@@ -437,3 +438,26 @@ def test_matmul_assoc_left_rejects_incompatible_known_shapes() -> None:
     inner = eg.add(ENode("matmul", (y, z)), ClassMeta(shape=(9, 32), dtype=torch.float32))
     eg.add(ENode("matmul", (x, inner)), ClassMeta(shape=(4, 32), dtype=torch.float32))
     assert _apply(eg, "matmul_assoc_left") == []
+
+
+def test_malformed_permute_attributes_raise_in_the_reference_engine() -> None:
+    """The documented divergence: Python raises, the native rule skips.
+
+    ``permute_composition`` indexes ``outer.attrs[0]`` in the reference engine,
+    so a ``permute`` e-node without attributes raises ``IndexError``. The Rust
+    port validates the attribute and skips the node instead (pinned by
+    ``crates/markat-egraph/tests/engine.rs``).
+    """
+    eg = EGraph()
+    x = _leaf(eg, "x", (2, 3))
+    inner = eg.add(
+        ENode("permute", (x,), ((1, 0),)),
+        ClassMeta(shape=(3, 2), dtype=torch.float32),
+    )
+    eg.add(
+        ENode("permute", (inner,), ()),
+        ClassMeta(shape=(3, 2), dtype=torch.float32),
+    )
+
+    with pytest.raises(IndexError):
+        _apply(eg, "permute_composition")

@@ -413,6 +413,35 @@ fn permute_and_reshape_composition() {
 }
 
 #[test]
+fn malformed_permute_attributes_are_skipped_not_raised() {
+    // The reference engine indexes `outer.attrs[0]` and raises IndexError for
+    // this graph. The crate-level divergence note promises that the native
+    // rule skips the malformed node and keeps saturating instead.
+    let mut eg = EGraph::new();
+    let x = leaf(&mut eg, "x", &[2, 3], false);
+    let inner = eg.add(
+        ENode::new(
+            "permute",
+            vec![x],
+            vec![Attr::Tuple(vec![Attr::Int(1), Attr::Int(0)])],
+        ),
+        Some(meta(&[3, 2], false)),
+    );
+    let outer = eg.add(
+        ENode::new("permute", vec![inner], Vec::new()),
+        Some(meta(&[3, 2], false)),
+    );
+
+    let pattern = pattern_for("permute_composition").unwrap();
+    let matches = ematch(&mut eg, &pattern);
+    assert_eq!(matches.len(), 1);
+    let (cid, subst) = &matches[0];
+    assert!(apply_rule(&mut eg, "permute_composition", *cid, subst).is_none());
+    assert!(apply(&mut eg, "permute_composition").is_empty());
+    assert_eq!(eg.find(outer), outer);
+}
+
+#[test]
 fn reshape_identity_and_guard() {
     let mut eg = EGraph::new();
     let x = leaf(&mut eg, "x", &[4, 8], false);
@@ -512,6 +541,32 @@ fn full_standard_ruleset_reaches_a_fixpoint() {
     assert!(triggered.contains(&"add_zero_right".to_string()));
     assert!(triggered.contains(&"mul_one_right".to_string()));
     assert!(triggered.contains(&"matmul_assoc_right".to_string()));
+}
+
+#[test]
+fn rebuild_prunes_merged_away_ids_from_the_operator_index() {
+    let mut eg = EGraph::new();
+    let x = leaf(&mut eg, "x", &[4], false);
+    let y = leaf(&mut eg, "y", &[4], false);
+    let left = eg.add(
+        ENode::new("neg", vec![x], Vec::new()),
+        Some(meta(&[4], false)),
+    );
+    let right = eg.add(
+        ENode::new("neg", vec![y], Vec::new()),
+        Some(meta(&[4], false)),
+    );
+    assert_eq!(eg.classes_with_op("neg"), vec![left, right]);
+
+    let survivor = eg.merge(left, right);
+    eg.rebuild();
+
+    // The absorbed id is gone; the survivor is indexed for the merged op.
+    assert_eq!(eg.classes_with_op("neg"), vec![survivor]);
+    let pattern = Pattern::op("neg", vec![Pattern::var("child")]);
+    let matches = ematch(&mut eg, &pattern);
+    assert_eq!(matches.len(), 2);
+    assert!(matches.iter().all(|(cid, _)| *cid == survivor));
 }
 
 #[test]

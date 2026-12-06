@@ -267,8 +267,12 @@ pub struct EGraph {
     pub(crate) hashcons: FastMap<ENode, usize>,
     pub(crate) worklist: Vec<usize>,
     /// Operator-to-class index used to avoid scanning unrelated classes when a
-    /// pattern's root operator is known. Entries may name merged-away classes;
-    /// matching filters them against the live representative.
+    /// pattern's root operator is known.
+    ///
+    /// A merge can briefly leave the absorbed identifier in the index before
+    /// the next [`EGraph::rebuild`] prunes it. Pruning keeps the index bounded
+    /// by live classes; matching still checks candidates against the live
+    /// representative so a caller that merges without rebuilding is safe.
     op_index: FastMap<String, FastSet<usize>>,
 }
 
@@ -507,10 +511,13 @@ impl EGraph {
             }
         }
 
-        // The operator index needs no rebuild pass: `add` and `merge` register
-        // every operator of every surviving class, and rebuild preserves each
-        // class's operator set (canonicalisation changes child ids, not ops).
-        // Merged-away ids stay in the index and are filtered by the matcher.
+        // `add` and `merge` register every operator of every surviving class,
+        // and rebuild preserves each class's operator set (canonicalisation
+        // changes child ids, not ops), so no re-indexing is needed. Absorbed
+        // identifiers do linger from the merges just processed; dropping them
+        // here keeps the index bounded by live classes instead of growing with
+        // every merge.
+        self.prune_op_index();
 
         loop {
             let mut changed = false;
@@ -549,6 +556,23 @@ impl EGraph {
                 break;
             }
         }
+    }
+
+    /// Drop absorbed identifiers from the operator index.
+    ///
+    /// The survivor is indexed for every operator it holds (see
+    /// [`EGraph::merge`]), so removing a candidate whose identifier is no longer
+    /// its own representative cannot lose a match: the live representative is
+    /// already in the same operator set.
+    fn prune_op_index(&mut self) {
+        let uf = &mut self.uf;
+        let classes = &self.classes;
+        self.op_index.retain(|_, ids| {
+            ids.retain(|id| {
+                classes.get(*id).and_then(Option::as_ref).is_some() && uf.find(*id) == *id
+            });
+            !ids.is_empty()
+        });
     }
 
     /// Root class identifiers in ascending allocation order.
