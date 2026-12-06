@@ -16,10 +16,14 @@ from markat.config import AlgebraicConfig, HardwareProfile
 from markat.cost_model import RooflineCostModel
 from markat.egraph.core import ClassMeta, EGraph, ENode, PatOp, PatVar, RewriteRule
 from markat.egraph.pass_runner import (
+    _cleanup_unused_submodules_and_buffers,
+    _layout_steps,
     _make_enode_cost_fn,
+    _rewrite_is_cost_monotone,
     resynthesize_linear_modules,
     run_egraph_simplification,
 )
+from markat.egraph.slots import Layout
 from markat.frontend.metadata import propagate_metadata
 
 
@@ -376,6 +380,40 @@ def test_enode_cost_is_hardware_independent_work_units() -> None:
     assert slow(matmul, eg) > slow(transpose, eg)
 
 
+def test_layout_enode_cost_is_priced_by_its_realised_steps() -> None:
+    """A ``layout`` node is realised as reshape/permute steps; price all of them.
+
+    The splice gate compares the pre and post selection cost, so a layout node
+    priced at ``len(steps) * tiebreak`` could approve a rewrite that emits more
+    work than the raw ops it replaces. Every step must cost what the raw op
+    e-node it materialises costs.
+    """
+    cost_fn = _make_enode_cost_fn(RooflineCostModel())
+    eg = EGraph()
+    x = eg.add(
+        ENode("leaf", (), ("x",)),
+        ClassMeta(shape=(4, 3), dtype=torch.float32),
+    )
+    split = Layout.identity((4, 3)).unflatten(0, (2, 2))
+    assert split is not None
+    shifted = split.permute((2, 0, 1))
+    assert shifted is not None
+    layout = shifted.unsqueeze(0)
+    assert layout is not None
+    assert layout.shape == (1, 3, 2, 2)
+    steps = _layout_steps(layout)
+    assert len(steps) == 3
+
+    layout_node = ENode("layout", (x,), layout.to_attrs())
+    raw_permute = ENode("permute", (x,), ((2, 0, 1),))
+    per_step = cost_fn(raw_permute, eg)
+    assert cost_fn(layout_node, eg) == pytest.approx(len(steps) * per_step)
+    assert cost_fn(layout_node, eg) > per_step
+
+    # Replacing one permute with three realised steps is not monotone.
+    assert not _rewrite_is_cost_monotone({(): per_step}, {(): cost_fn(layout_node, eg)}, {})
+
+
 class _Root(nn.Module):
     def __init__(self) -> None:
         super().__init__()
@@ -494,6 +532,171 @@ def test_resynthesize_linear_skips_non_node_matmul_operands() -> None:
     propagate_metadata(gm, (torch.randn(2, 2),))
 
     assert resynthesize_linear_modules(gm) == 0
+
+
+class _ProtectedLinearHead(nn.Module):
+    """A safety-critical module name plus an independent rewritable island."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.action_head = nn.Linear(8, 4)
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.action_head(x), -(-x)
+
+
+def test_resynthesized_linear_keeps_the_protected_module_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The rebuilt Linear must re-own ``action_head`` after the splice."""
+    monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
+    monkeypatch.setenv("MARKAT_EGRAPH", "python")
+    torch.manual_seed(96)
+    sample = torch.randn(4, 8)
+    gm = fx.symbolic_trace(_ProtectedLinearHead().eval())
+    with torch.no_grad():
+        reference = gm(sample)
+    events = run_egraph_simplification(
+        gm,
+        config=AlgebraicConfig(enabled=True),
+        hardware=HardwareProfile(),
+        example_inputs=(sample,),
+    )
+    assert events
+    assert isinstance(gm.action_head, nn.Linear)
+    assert "action_head" in {
+        str(node.target) for node in gm.graph.nodes if node.op == "call_module"
+    }
+    with torch.no_grad():
+        output = gm(sample)
+    assert torch.allclose(output[0], reference[0], atol=1e-6)
+    assert torch.allclose(output[1], reference[1], atol=1e-6)
+
+
+def test_resynthesize_linear_uses_fresh_name_when_name_is_still_called() -> None:
+    """A live ``call_module`` under the prefix forbids reusing that name."""
+    torch.manual_seed(97)
+    root = _Root()
+    root.action_head = nn.Linear(8, 3)
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    live = graph.call_module("action_head", (x,))
+    mm = graph.call_function(torch.matmul, (x, graph.get_attr("w")))
+    mm.meta["orig_module_name"] = "action_head"
+    graph.output((mm, live))
+    gm = fx.GraphModule(root, graph)
+    sample = torch.randn(4, 8)
+    propagate_metadata(gm, (sample,))
+    with torch.no_grad():
+        reference = gm(sample)
+
+    assert resynthesize_linear_modules(gm) == 1
+    targets = [str(node.target) for node in gm.graph.nodes if node.op == "call_module"]
+    assert "action_head" in targets  # the original call is still live
+    assert "action_head_0" in targets  # the rebuilt Linear took a fresh name
+    with torch.no_grad():
+        output = gm(sample)
+    assert torch.allclose(output[0], reference[0], atol=1e-6)
+    assert torch.allclose(output[1], reference[1], atol=1e-6)
+
+
+def test_resynthesize_linear_does_not_rebind_a_live_get_attr_under_the_prefix() -> None:
+    """Overwriting ``gm.a`` would rebind a live ``a.weight`` to the new weight."""
+    torch.manual_seed(98)
+
+    class _AttrRoot(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.a = nn.Module()
+            self.a.weight = nn.Parameter(torch.randn(8, 16))
+            self.w2 = nn.Parameter(torch.randn(8, 16))
+
+    root = _AttrRoot()
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    live_weight = graph.get_attr("a.weight")
+    live = graph.call_function(torch.sum, (live_weight,))
+    mm = graph.call_function(torch.matmul, (x, graph.get_attr("w2")))
+    mm.meta["orig_module_name"] = "a"
+    graph.output(graph.call_function(operator.add, (mm, live)))
+    gm = fx.GraphModule(root, graph)
+    sample = torch.randn(4, 8)
+    propagate_metadata(gm, (sample,))
+    with torch.no_grad():
+        reference = gm(sample)
+    original = gm.a.weight.detach().clone()
+
+    assert resynthesize_linear_modules(gm) == 1
+    targets = [str(node.target) for node in gm.graph.nodes if node.op == "call_module"]
+    assert "a_0" in targets
+    assert hasattr(gm, "a")
+    assert torch.equal(gm.a.weight, original)
+    with torch.no_grad():
+        output = gm(sample)
+    assert torch.allclose(output, reference, atol=1e-6)
+
+
+def test_cleanup_removes_an_unreferenced_nested_subtree() -> None:
+    root = nn.Module()
+    root.parent = nn.Module()
+    root.parent.dead = nn.Linear(2, 2)
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    graph.output(graph.call_function(operator.neg, (x,)))
+    gm = fx.GraphModule(root, graph)
+
+    _cleanup_unused_submodules_and_buffers(gm)
+    assert not hasattr(gm, "parent")
+
+
+def test_cleanup_keeps_a_referenced_module_subtree_and_prunes_siblings() -> None:
+    root = nn.Module()
+    root.parent = nn.Module()
+    root.parent.live = nn.Linear(2, 2)
+    root.parent.dead = nn.Linear(2, 2)
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    graph.output(graph.call_module("parent.live", (x,)))
+    gm = fx.GraphModule(root, graph)
+
+    _cleanup_unused_submodules_and_buffers(gm)
+    assert hasattr(gm, "parent")
+    assert hasattr(gm.parent, "live")
+    assert not hasattr(gm.parent, "dead")
+
+
+def test_cleanup_keeps_the_children_of_a_referenced_module() -> None:
+    """A live custom module may call its own children outside the FX graph."""
+    root = nn.Module()
+    root.parent = nn.Module()
+    root.parent.child = nn.Linear(2, 2)
+    root.orphan = nn.Linear(2, 2)
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    graph.output(graph.call_module("parent", (x,)))
+    gm = fx.GraphModule(root, graph)
+
+    _cleanup_unused_submodules_and_buffers(gm)
+    assert hasattr(gm, "parent")
+    assert hasattr(gm.parent, "child")
+    assert not hasattr(gm, "orphan")
+
+
+def test_cleanup_keeps_a_module_with_a_live_get_attr_buffer() -> None:
+    root = nn.Module()
+    root.holder = nn.Module()
+    root.holder.register_buffer("scale", torch.ones(3))
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    scale = graph.get_attr("holder.scale")
+    graph.output(graph.call_function(operator.mul, (x, scale)))
+    gm = fx.GraphModule(root, graph)
+    gm.register_buffer("_eg_unused", torch.ones(2))
+
+    _cleanup_unused_submodules_and_buffers(gm)
+    assert hasattr(gm, "holder")
+    assert "scale" in gm.holder._buffers
+    assert "_eg_unused" not in gm._buffers
 
 
 def test_egraph_disable_flag_is_a_noop() -> None:

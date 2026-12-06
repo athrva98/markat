@@ -362,7 +362,14 @@ def _make_enode_cost_fn(
             layout = Layout.from_attrs(enode.attrs)
             if layout is None:  # pragma: no cover - canonical nodes are well formed
                 return op_tiebreak
-            return float(max(len(_layout_steps(layout)), 1)) * op_tiebreak
+            # A layout e-node is *realised* as its reshape/permute steps, so
+            # price exactly those steps at the same rate as the raw op e-nodes
+            # they replace. Pricing only the step count let the monotonicity
+            # gate approve a splice whose emitted chain was more expensive.
+            steps = _layout_steps(layout)
+            out_n = _numel_from_shape(arg_shapes[0], bindings=resolved)
+            mem_bytes = len(steps) * float(out_n) * dt_bytes * 0.2
+            return mem_bytes * work_scale + float(len(steps)) * op_tiebreak
         elif enode.op in ("transpose", "permute", "reshape", "contiguous"):
             out_n = _numel_from_shape(arg_shapes[0], bindings=resolved)
             flops = 0.0
@@ -388,6 +395,11 @@ def resynthesize_linear_modules(gm: fx.GraphModule) -> int:
         name = f"{base}_{idx}"
         existing_names.add(name)
         return name
+
+    def _references_prefix(prefix: str, targets: set[str]) -> bool:
+        return any(
+            target == prefix or target.startswith(f"{prefix}.") for target in targets
+        )
 
     for node in list(gm.graph.nodes):
         if node.op != "call_function" or node.target not in (torch.matmul, operator.matmul, torch.mm):
@@ -440,14 +452,23 @@ def resynthesize_linear_modules(gm: fx.GraphModule) -> int:
 
         mod_prefix = str(target_replace_node.meta.get("orig_module_name", "simplified_linear")).replace(".", "_")
         # A lifted ``nn.Linear`` may leave its original module attribute behind
-        # after the splice. Reuse that name when nothing in the graph still
-        # calls it: a safety-critical module pattern (``action_head``) must keep
-        # the name the protection policy matches on.
+        # after the splice. Reuse that name when the graph no longer references
+        # the module or anything inside it: a safety-critical module pattern
+        # (``action_head``) must keep the name the protection policy matches on.
+        # The reference set must include ``get_attr`` targets under the prefix
+        # (``a.weight``), otherwise overwriting ``gm.a`` would silently rebind a
+        # live attribute to the rebuilt Linear's parameters.
         used_modules = {str(n.target) for n in gm.graph.nodes if n.op == "call_module"}
+        used_attrs = {str(n.target) for n in gm.graph.nodes if n.op == "get_attr"}
+
         if mod_prefix not in existing_names and not hasattr(gm, mod_prefix):
             mod_name = mod_prefix
             existing_names.add(mod_name)
-        elif mod_prefix not in used_modules and hasattr(gm, mod_prefix):
+        elif (
+            not _references_prefix(mod_prefix, used_modules)
+            and not _references_prefix(mod_prefix, used_attrs)
+            and hasattr(gm, mod_prefix)
+        ):
             mod_name = mod_prefix
         else:
             mod_name = _fresh_name(mod_prefix)
