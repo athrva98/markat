@@ -28,6 +28,45 @@ consequences. Every change must be correct, root-caused, and verified.
 - A violation of this rule invalidates every result produced with the
   offending artifact and blocks the release until re-verified.
 
+## Root-cause analysis discipline
+
+When a failure cannot be explained from the code we wrote, RCA proceeds by
+these steps — in order, without skipping:
+
+1. **Establish the ground truth first.** Reproduce the failure, capture the
+   failing host's own inputs and outputs, and prove which side of the
+   boundary is wrong (our artifact vs the runtime) by re-executing the
+   exact failing bytes on a healthy host. Never reason from a reproduction
+   you do not have.
+2. **Diff what we emit against what the runtime executes.** Our artifact is
+   not what runs: graph transformers, decompositions, and kernel dispatch
+   rewrite it between our export and the failing op. Always inspect the
+   runtime's optimized form on the failing host (e.g. ORT
+   `optimized_model_filepath`) — the rewriting step is where the bug
+   usually hides.
+3. **Read the runtime's source, not just its docs.** Docs describe intent;
+   source is authority. The decisive discovery in the vpmaddubsw case was
+   ORT's `QDQS8ToU8Transformer` — a graph rewrite documented nowhere in the
+   error path.
+4. **Probe mechanisms with adversarial inputs at the invariant's worst
+   case.** Random inputs average a saturation failure into invisibility
+   (random ±100 weights measured 37 dB on the failing hosts). A mechanism
+   probe must construct the extreme deliberately (all ±127 in same-sign
+   pairs) — a probe that cannot fail cannot confirm anything.
+5. **When a probe does not reproduce, the delta is the lead.** Ask what
+   differs between the probe and the failing workload; that difference is
+   the mechanism, not noise. Escalate the probe's realism instead of
+   switching hypotheses.
+6. **Fix at the constraint, not the symptom.** Enforce the mathematical
+   invariant in the producer (bound weight pairs so the worst SIMD lane sum
+   fits the accumulator) so the failure is structurally impossible on every
+   host — do not detect, clamp, or relax downstream.
+7. **Pin the invariant with a test on the executed form.** The regression
+   test asserts the bound on ORT's own fused/optimized weights, not on our
+   pre-transform artifact.
+8. **Restore strict floors once host-dependence is eliminated.** A relaxed
+   floor was a diagnosis; the fix makes it unnecessary again.
+
 ## Merge authority
 
 An automated agent may merge a pull request without a separate human approval when **all** of the following hold:
