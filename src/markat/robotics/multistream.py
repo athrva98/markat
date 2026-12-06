@@ -209,14 +209,26 @@ def _try_merge_grid_sample_group(
     batched_out_shape = (b_each * num_streams,) + out_shape[1:]
     rep = group[0]
 
-    with gm.graph.inserting_before(latest_dep.next):
-        batched_in = gm.graph.call_function(torch.cat, (tuple(in_nodes),), {"dim": 0})
-        batched_in.meta["markat_shape"] = batched_shape
-        batched_in.meta["markat_dtype"] = in_dtype
+    # Like the generic zipper, reuse the unsplit source when every stream input
+    # (or grid) is one complete dim-0 split, so `cat(split(batched))` cancels
+    # across consecutive sampling stages instead of round-tripping the batch axis.
+    unwrapped_in = _try_unwrap_split_sequence(in_nodes)
+    unwrapped_grid = _try_unwrap_split_sequence(grid_nodes)
 
-        batched_grid = gm.graph.call_function(torch.cat, (tuple(grid_nodes),), {"dim": 0})
-        batched_grid.meta["markat_shape"] = batched_grid_shape
-        batched_grid.meta["markat_dtype"] = grid_dtype
+    with gm.graph.inserting_before(latest_dep.next):
+        if unwrapped_in is not None:
+            batched_in = unwrapped_in
+        else:
+            batched_in = gm.graph.call_function(torch.cat, (tuple(in_nodes),), {"dim": 0})
+            batched_in.meta["markat_shape"] = batched_shape
+            batched_in.meta["markat_dtype"] = in_dtype
+
+        if unwrapped_grid is not None:
+            batched_grid = unwrapped_grid
+        else:
+            batched_grid = gm.graph.call_function(torch.cat, (tuple(grid_nodes),), {"dim": 0})
+            batched_grid.meta["markat_shape"] = batched_grid_shape
+            batched_grid.meta["markat_dtype"] = grid_dtype
 
         batched_out = gm.graph.call_function(
             F.grid_sample,
