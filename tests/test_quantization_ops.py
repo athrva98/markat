@@ -397,6 +397,37 @@ def test_chunked_conv2d_forward_matches_forward(monkeypatch: pytest.MonkeyPatch)
         assert torch.allclose(reference, chunked, atol=1e-6, rtol=1e-5)
 
 
+def test_chunked_grouped_conv2d_subchunks_within_group_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A full group (4 out x 4 in x 3 x 3 = 144 bytes/row) exceeds the 320-byte
+    # budget, so the chunked path must dequantize at most 2 channels per step
+    # instead of materializing the whole group.
+    monkeypatch.setattr(quant_ops, "_DEQUANT_CHUNK_BYTES", 320)
+    torch.manual_seed(80)
+    conv = nn.Conv2d(8, 8, 3, padding=1, groups=2)
+    x = torch.randn(2, 8, 8, 8)
+    module = build_quantized_module(conv, QuantScheme.INT8_STATIC_QDQ, stats=_stats(x, 3.0))
+    assert isinstance(module, StaticINT8QDQConv2d)
+
+    calls: list[tuple[int, int]] = []
+    real_chunked = quant_ops._chunked_conv2d
+
+    def counting_chunked(x_, out_channels_, dequant_channels, *args, **kwargs):
+        def counted(start: int, end: int):
+            calls.append((start, end))
+            return dequant_channels(start, end)
+
+        return real_chunked(x_, out_channels_, counted, *args, **kwargs)
+
+    monkeypatch.setattr(quant_ops, "_chunked_conv2d", counting_chunked)
+    chunked = module.forward_chunked(x)
+
+    rows = quant_ops._chunk_rows(4, 4 * 9, 4)
+    assert rows == 2
+    # Group 0 channels 0..3 and group 1 channels 4..7, each in 2-channel steps.
+    assert calls == [(0, 2), (2, 4), (4, 6), (6, 8)]
+    assert torch.allclose(module(x), chunked, atol=1e-6, rtol=1e-5)
+
+
 def test_chunked_int8_construction_matches_full_quantization(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(quant_ops, "_DEQUANT_CHUNK_BYTES", 32)
     torch.manual_seed(79)
