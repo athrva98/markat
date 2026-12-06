@@ -264,6 +264,47 @@ def test_cli_benchmark_requires_an_artifact(
         main()
 
 
+def test_cli_benchmark_reports_missing_artifact(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A missing path must be a clean CLI error, not an uncaught ORT exception."""
+    from markat.cli import main
+
+    missing = tmp_path / "missing.onnx"
+    monkeypatch.setattr(sys, "argv", ["markat", "benchmark", str(missing)])
+    with pytest.raises(SystemExit) as excinfo:
+        main()
+
+    assert excinfo.value.code != 0
+    err = capsys.readouterr().err
+    assert "not found" in err
+    assert str(missing) in err
+
+
+def _write_uint16_identity(tmp_path):
+    node = onnx.helper.make_node("Identity", ["x"], ["y"])
+    graph = onnx.helper.make_graph(
+        [node],
+        "uint16_identity",
+        [onnx.helper.make_tensor_value_info("x", onnx.TensorProto.UINT16, [1, 4])],
+        [onnx.helper.make_tensor_value_info("y", onnx.TensorProto.UINT16, [1, 4])],
+    )
+    model = onnx.helper.make_model(
+        graph, opset_imports=[onnx.helper.make_opsetid("", 19)]
+    )
+    artifact = tmp_path / "uint16_identity.onnx"
+    onnx.save(model, artifact)
+    return artifact
+
+
+def test_benchmark_example_inputs_rejects_unknown_onnx_dtype(tmp_path) -> None:
+    from markat.cli import _benchmark_example_inputs
+
+    artifact = _write_uint16_identity(tmp_path)
+    with pytest.raises(ValueError, match="unsupported ONNX input type"):
+        _benchmark_example_inputs(str(artifact))
+
+
 def test_cli_benchmark_rejects_invalid_iteration_count(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import gc
 import os
 from pathlib import Path
 import platform
@@ -198,11 +199,21 @@ def benchmark_onnx_artifact(
     for _ in range(warmup):
         session.run(None, feeds)
 
+    # A collection triggered by the append/allocate between two timed calls
+    # would be charged to the sample. Disabling the collector for the timed loop
+    # keeps the measured interval to the ``session.run`` call itself; the
+    # previous collector state is restored even if a run raises.
+    gc_was_enabled = gc.isenabled()
+    gc.disable()
     latencies_ms: list[float] = []
-    for _ in range(iters):
-        start = time.perf_counter()
-        session.run(None, feeds)
-        latencies_ms.append((time.perf_counter() - start) * 1000.0)
+    try:
+        for _ in range(iters):
+            start = time.perf_counter()
+            session.run(None, feeds)
+            latencies_ms.append((time.perf_counter() - start) * 1000.0)
+    finally:
+        if gc_was_enabled:
+            gc.enable()
 
     p50, p95, p99, mean = _latency_summary(latencies_ms)
     return BenchmarkResult(

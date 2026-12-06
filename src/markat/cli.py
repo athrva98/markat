@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import argparse
+from pathlib import Path
 import tempfile
 import time
 
@@ -402,15 +403,23 @@ def _benchmark_example_inputs(onnx_path: str) -> tuple[np.ndarray, ...]:
         shape = [
             dim if isinstance(dim, int) and dim > 0 else 1 for dim in meta.shape
         ]
-        inputs.append(
-            np.zeros(shape, dtype=dtype_by_type.get(meta.type, np.float32))
-        )
+        dtype = dtype_by_type.get(meta.type)
+        if dtype is None:
+            raise ValueError(
+                f"cannot synthesize zero-filled input {meta.name!r}: "
+                f"unsupported ONNX input type {meta.type!r}"
+            )
+        inputs.append(np.zeros(shape, dtype=dtype))
     return tuple(inputs)
 
 
 def run_benchmark(onnx_path: str, warmup: int, iters: int) -> None:
     """Load a written ONNX artifact and print a measured latency distribution."""
     console = Console()
+    # Check before ONNX Runtime opens a session: its native error is not a
+    # ``ValueError``/``FileNotFoundError``, so the CLI would otherwise crash.
+    if not Path(onnx_path).is_file():
+        raise ValueError(f"ONNX artifact not found: {onnx_path}")
     example_inputs = _benchmark_example_inputs(onnx_path)
     result = benchmark_onnx_artifact(
         onnx_path, example_inputs, warmup=warmup, iters=iters
@@ -425,7 +434,7 @@ def run_benchmark(onnx_path: str, warmup: int, iters: int) -> None:
     table.add_row("Latency p95", f"{result.latency_ms_p95:.3f} ms")
     table.add_row("Latency p99", f"{result.latency_ms_p99:.3f} ms")
     table.add_row("Latency mean", f"{result.latency_ms_mean:.3f} ms")
-    table.add_row("Artifact Size", f"{result.artifact_bytes / 1024:.2f} KB")
+    table.add_row("Artifact Size", f"{result.artifact_bytes / 1024:.2f} KiB")
     table.add_row("CPU", result.device_meta["processor"])
     table.add_row(
         "Versions",

@@ -12,8 +12,10 @@ their own session and run it.
 
 Coverage: FP32 ResNet-18, ConvNeXt-Tiny, and ViT-B/32 (random weights), static
 INT8 ResNet-18 on the TensorRT Orin profile (with the fused-kernel audit), a
-single dynamic-batch MLP artifact served at B=1/4/8, and the combined
-``cond`` + bounded ``scan`` model executed for both predicate outcomes.
+single dynamic-batch MLP artifact served at B=1/4/8, FP16 / INT8_DYNAMIC /
+INT8_WEIGHT_ONLY MLPs on the generic ORT CPU profile (FP16 also under a
+symbolic batch dimension), and the combined ``cond`` + bounded ``scan`` model
+executed for both predicate outcomes.
 
 Deliberate omission: a static INT8 export of the *dynamic-shape* MLP is not
 part of the gate. ``torch.export`` symbolic capture of the INT8 fake-quant
@@ -39,7 +41,13 @@ from torch.export import Dim
 
 import markat
 from markat.backends.profiles import TargetBackendProfile
-from markat.config import QuantizationConfig, QuantScheme, SimplificationConfig, StructuralConfig
+from markat.config import (
+    AlgebraicConfig,
+    QuantizationConfig,
+    QuantScheme,
+    SimplificationConfig,
+    StructuralConfig,
+)
 from markat.exporter.onnx_export import export_onnx
 
 
@@ -242,6 +250,138 @@ def test_dynamic_batch_mlp_ort_execution_at_1_4_8(tmp_path: Path) -> None:
             expected = model(x).numpy()
         assert actual.shape == expected.shape
         np.testing.assert_allclose(actual, expected, rtol=0.0, atol=1e-5)
+
+
+class _SchemeMLP(nn.Module):
+    """8 -> 32 -> 8 MLP small enough to keep the gate cheap."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.fc1 = nn.Linear(8, 32)
+        self.act = nn.ReLU()
+        self.fc2 = nn.Linear(32, 8)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.fc2(self.act(self.fc1(x)))
+
+
+#: scheme -> (cosine floor, rtol, atol). FP16 stores exported weights at ~1e-3
+#: relative resolution, so an FP32-style 1e-5 absolute tolerance sits below the
+#: representable spacing; INT8 admits a wider output error by design.
+_LOW_PRECISION_TOLERANCES: dict[QuantScheme, tuple[float, float, float]] = {
+    QuantScheme.FP16: (0.999, 1e-3, 1e-3),
+    QuantScheme.INT8_DYNAMIC: (0.99, 2e-2, 2e-2),
+    QuantScheme.INT8_WEIGHT_ONLY: (0.99, 2e-2, 2e-2),
+}
+
+
+def _single_scheme_config(scheme: QuantScheme) -> SimplificationConfig:
+    """Plan exactly one low-precision scheme on the generic ORT CPU profile."""
+    return SimplificationConfig(
+        # The gate exercises the dtype/execution path, not graph rewriting.
+        algebraic=AlgebraicConfig(enabled=False),
+        structural=StructuralConfig(enabled=False),
+        quantization=QuantizationConfig(
+            candidate_schemes=[QuantScheme.FP32, scheme],
+            min_sqnr_db=-100.0,
+            max_relative_l2_error=1e9,
+            verify_end_to_end=False,
+            enable_smoothquant=False,
+        ),
+        verify_numerics=False,
+    )
+
+
+def _assert_low_precision_parity(
+    actual: np.ndarray, expected: torch.Tensor, scheme: QuantScheme
+) -> None:
+    cosine_floor, rtol, atol = _LOW_PRECISION_TOLERANCES[scheme]
+    expected_np = expected.numpy()
+    assert actual.shape == expected_np.shape
+    np.testing.assert_allclose(actual, expected_np, rtol=rtol, atol=atol)
+    assert _cosine(expected, torch.from_numpy(actual)) >= cosine_floor
+
+
+@pytest.mark.parametrize("scheme", sorted(_LOW_PRECISION_TOLERANCES))
+def test_cpu_profile_low_precision_mlp_ort_execution_and_parity(
+    scheme: QuantScheme, tmp_path: Path
+) -> None:
+    """``target_backend=None`` must still export and run every declared scheme.
+
+    The generic ORT CPU profile declares FP16, INT8_DYNAMIC, and
+    INT8_WEIGHT_ONLY legal, so each one has to survive a real session load and
+    ``session.run`` against the PyTorch reference.
+    """
+    torch.manual_seed(1074)
+    model = _SchemeMLP().eval()
+    calibration = [torch.randn(2, 8) for _ in range(2)]
+
+    # config.target_backend stays None: that is the generic ORT CPU profile.
+    gm, report = markat.simplify(
+        model,
+        example_inputs=calibration[0],
+        calibration_data=calibration,
+        config=_single_scheme_config(scheme),
+    )
+    assert {
+        decision.scheme for decision in report.quantization_map.values()
+    } == {scheme}
+
+    artifact = tmp_path / f"mlp_{scheme.value}.onnx"
+    _proto, export_report = export_onnx(gm, calibration[0], output_path=artifact)
+    assert export_report.onnx_checker_passed is True
+    assert export_report.ort_fidelity is not None
+
+    session = ort.InferenceSession(
+        str(artifact), providers=["CPUExecutionProvider"]
+    )
+    actual = session.run(
+        None, {session.get_inputs()[0].name: calibration[0].numpy()}
+    )[0]
+    with torch.no_grad():
+        expected = model(calibration[0])
+
+    _assert_low_precision_parity(actual, expected, scheme)
+
+
+def test_fp16_symbolic_batch_mlp_ort_execution_and_parity(tmp_path: Path) -> None:
+    """One artifact, one session: FP16 must serve every concrete batch size."""
+    torch.manual_seed(1075)
+    model = _SchemeMLP().eval()
+    example = torch.randn(4, 8)
+    calibration = [torch.randn(2, 8) for _ in range(2)]
+    batch = Dim("batch", min=1, max=8)
+    dynamic_shapes = {"x": {0: batch}}
+
+    gm, report = markat.simplify(
+        model,
+        example_inputs=example,
+        calibration_data=calibration,
+        config=_single_scheme_config(QuantScheme.FP16),
+        dynamic_shapes=dynamic_shapes,
+    )
+    assert {
+        decision.scheme for decision in report.quantization_map.values()
+    } == {QuantScheme.FP16}
+
+    artifact = tmp_path / "fp16_dynamic_mlp.onnx"
+    _proto, export_report = export_onnx(
+        gm, example, output_path=artifact, dynamic_shapes=dynamic_shapes
+    )
+    assert export_report.onnx_checker_passed is True
+    assert export_report.ort_fidelity is not None
+
+    session = ort.InferenceSession(
+        str(artifact), providers=["CPUExecutionProvider"]
+    )
+    assert session.get_inputs()[0].shape[0] == "batch"
+    input_name = session.get_inputs()[0].name
+    for batch_size in (1, 8):
+        x = torch.randn(batch_size, 8)
+        actual = session.run(None, {input_name: x.numpy()})[0]
+        with torch.no_grad():
+            expected = model(x)
+        _assert_low_precision_parity(actual, expected, QuantScheme.FP16)
 
 
 _SCAN = str(torch.ops.higher_order.scan)
