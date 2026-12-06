@@ -111,6 +111,8 @@ def _chunked_linear(
     post=None,
 ) -> torch.Tensor:
     """Apply a Linear one output-row block at a time and concatenate on the last axis."""
+    if out_features == 0:
+        return x[..., :0]
     rows = _chunk_rows(out_features, x.shape[-1], 4)
     outputs: list[torch.Tensor] = []
     for start in range(0, out_features, rows):
@@ -136,6 +138,13 @@ def _chunked_conv2d(
     post=None,
 ) -> torch.Tensor:
     """Apply a Conv2d one output-channel block (or group) at a time, concatenating on dim 1."""
+    if out_channels == 0:
+        # Degenerate zero-channel layer: F.conv2d rejects an empty weight, so
+        # return the empty output directly (batch and spatial shape kept,
+        # 0-channel axis), matching what a full F.conv2d would produce.
+        return torch.empty(
+            (x.shape[0], 0, x.shape[2], x.shape[3]), dtype=x.dtype, device=x.device
+        )
     in_per_group = x.shape[1] // groups
     outputs: list[torch.Tensor] = []
     if groups > 1:
