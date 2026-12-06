@@ -15,8 +15,13 @@ The shared tensors are **read-only**: any pass that mutates a weight or buffer
 in place must first replace the owning module with a materialized copy, for
 example ``_set_submodule(gm, name, own_module(gm.get_submodule(name)))``, and
 then mutate that owned copy. Mutating shared storage would silently change the
-caller's model. Passes that build a brand-new module (folding, fusion,
-quantization) already allocate fresh storage and need no extra step.
+caller's model. Folding and fusion always build a brand-new module with
+freshly allocated storage and need no extra step. Quantized replacements are
+not uniformly fresh: ``build_quantized_module`` returns the source module
+itself for FP32, and ``HalfPrecisionLinear``/``HalfPrecisionConv2d`` alias the
+caller's weight (and bias) whenever the source dtype already matches the
+target, so a replacement from those paths must still be materialized with
+``own_module`` before any in-place mutation.
 
 Only registered parameters (``nn.Module.parameters``) and buffers
 (``nn.Module.buffers``, including non-persistent ones) share storage. Plain

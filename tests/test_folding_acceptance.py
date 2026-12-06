@@ -449,6 +449,14 @@ def test_per_channel_conv2d_chains_fold_both_orders(order: str) -> None:
             (2, 4, 8, 8),
             (8, 1, 1),
         ),
+        # Leading-singleton forms broadcast exactly like the canonical
+        # ``(C, 1, 1)`` against a fixed 4-D output.
+        (nn.Conv2d(4, 8, 3, padding=1), (2, 4, 8, 8), (1, 8, 1, 1)),
+        (
+            nn.ConvTranspose2d(4, 8, 3, stride=2, padding=1, output_padding=1, bias=False),
+            (2, 4, 8, 8),
+            (1, 8, 1, 1),
+        ),
     ],
 )
 def test_per_channel_conv_variants_fold(
@@ -461,6 +469,35 @@ def test_per_channel_conv_variants_fold(
     gm, events = _fold_and_check(model, x)
     assert [event.rule_name for event in events] == ["per_channel_affine_fold"]
     assert [node.op for node in gm.graph.nodes] == ["placeholder", "call_module", "output"]
+
+
+def test_per_channel_linear_leading_singleton_folds_on_rank_three_output() -> None:
+    """``(1, 1, O)`` folds only when the propagated output rank proves the broadcast is per-channel."""
+    torch.manual_seed(316)
+    model = _LinearAffine("mul_add", (1, 1, 8))
+    x = torch.randn(2, 3, 6)
+    simplified, report = _simplify_and_check(model, x)
+
+    assert _rule_names(report).count("per_channel_affine_fold") == 1
+    assert [node.op for node in simplified.graph.nodes] == ["placeholder", "call_module", "output"]
+    assert simplified.proj.bias is not None
+
+
+def test_per_channel_linear_leading_singleton_refused_without_rank_three_output() -> None:
+    # A 2-D output broadcast with ``(1, 1, O)`` grows the rank to ``(1, N, O)``,
+    # so the propagated rank-2 metadata must keep the form refused.
+    torch.manual_seed(317)
+    model = _LinearAffine("mul_add", (1, 1, 8))
+    x = torch.randn(4, 6)
+    simplified, report = _simplify_and_check(model, x)
+    assert _rule_names(report).count("per_channel_affine_fold") == 0
+    assert any(node.op == "call_function" for node in simplified.graph.nodes)
+
+    # Without propagated shape metadata the output rank is unknown, so the
+    # form is refused even though a 3-D input would broadcast correctly.
+    gm, events = _fold_and_check(_LinearAffine("mul_add", (1, 1, 8)), torch.randn(2, 3, 6))
+    assert events == []
+    assert any(node.op == "call_function" for node in gm.graph.nodes)
 
 
 def test_per_channel_refuses_multiple_consumers() -> None:
@@ -579,6 +616,46 @@ def test_per_channel_refuses_ambiguous_broadcasts() -> None:
     for model in (Conv2DWrongChannelCount(), LinearWrongRank()):
         gm = fx.symbolic_trace(model.eval())
         assert fold_affine_norms(gm) == []
+
+
+def test_per_channel_leading_singleton_forms_mismatched_are_refused() -> None:
+    class ConvLeadingChannelAxis(nn.Module):
+        # ``(C, 1, 1, 1)`` has the extra axis in the wrong place: the leading
+        # axis must be a singleton, not the channel count.
+        def __init__(self) -> None:
+            super().__init__()
+            self.conv = nn.Conv2d(4, 8, 3, padding=1)
+            self.register_buffer("scale", torch.randn(8, 1, 1, 1))
+            self.register_buffer("shift", torch.randn(8, 1, 1, 1))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.conv(x) * self.scale + self.shift
+
+    class ConvLeadingSingletonWrongNumel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.conv = nn.Conv2d(4, 8, 3, padding=1)
+            self.register_buffer("scale", torch.randn(1, 7, 1, 1))
+            self.register_buffer("shift", torch.randn(1, 7, 1, 1))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.conv(x) * self.scale + self.shift
+
+    # These shapes would fail at runtime; only the folding guard is exercised.
+    for model in (ConvLeadingChannelAxis(), ConvLeadingSingletonWrongNumel()):
+        gm = fx.symbolic_trace(model.eval())
+        assert fold_affine_norms(gm) == []
+
+    # With rank-3 output metadata present, ``(1, 2, O)`` is still refused: the
+    # inner axis is not a singleton, so it would scale the token axis instead.
+    torch.manual_seed(318)
+    token_scaled = fx.symbolic_trace(_LinearAffine("mul_add", (1, 2, 8)).eval())
+    proj_node = next(
+        node for node in token_scaled.graph.nodes if node.op == "call_module"
+    )
+    proj_node.meta["markat_shape"] = (2, 3, 8)
+    assert fold_affine_norms(token_scaled) == []
+    assert any(node.op == "call_function" for node in token_scaled.graph.nodes)
 
 
 def test_per_channel_refuses_dtype_mismatch_and_missing_attr() -> None:
@@ -891,3 +968,84 @@ def test_observed_layernorm_weight_does_not_raise_or_fold() -> None:
     assert any(
         node.op == "get_attr" and node.target == "norm.weight" for node in gm.graph.nodes
     )
+
+
+class _ConvBnModel(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.conv = nn.Conv2d(3, 4, 3, padding=1)
+        self.bn = nn.BatchNorm2d(4)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.relu(self.bn(self.conv(x)))
+
+
+class _LinearBnModel(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.fc = nn.Linear(6, 8)
+        self.bn = nn.BatchNorm1d(8)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.relu(self.bn(self.fc(x)))
+
+
+class _LayerNormLinearModel(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.ln = nn.LayerNorm(16)
+        self.fc = nn.Linear(16, 8)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.fc(self.ln(x))
+
+
+class _RMSNormLinearModel(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.rms = nn.RMSNorm(16)
+        self.fc = nn.Linear(16, 8)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.fc(self.rms(x))
+
+
+@pytest.mark.parametrize(
+    "model_factory",
+    [
+        lambda: _UNetUpsample(True, 1),  # conv_transpose_bn_fusion
+        lambda: _ConvBnModel(),  # conv_bn_fusion
+        lambda: _LinearBnModel(),  # linear_bn_fusion
+        lambda: _LayerNormLinearModel(),  # layernorm_affine_absorption
+        lambda: _RMSNormLinearModel(),  # rmsnorm_affine_absorption
+    ],
+)
+def test_folds_refused_on_meta_modules_without_lying_events(model_factory: Any) -> None:
+    """Meta modules carry no storage: a fold's ``copy_`` is a metadata no-op.
+
+    Folding would drop the norm node while the weight stays un-folded, giving
+    wrong numerics once the module materializes (mmap/CoW weight store), so
+    the pass must refuse — no rewrite events, graph untouched.
+    """
+    torch.manual_seed(313)
+    gm = fx.symbolic_trace(model_factory().to("meta"))
+    before = [(n.name, n.op, str(n.target)) for n in gm.graph.nodes]
+
+    events = fold_affine_norms(gm)
+
+    assert events == []
+    assert [(n.name, n.op, str(n.target)) for n in gm.graph.nodes] == before
+    assert any(t.is_meta for t in gm.parameters())
+
+
+def test_per_channel_affine_fold_refused_on_meta_module() -> None:
+    """The static per-channel Mul/Add fold refuses a meta Conv producer."""
+    torch.manual_seed(314)
+    conv = nn.Conv2d(3, 4, 3, padding=1, bias=False)
+    gm = fx.symbolic_trace(_ConvAffine(conv, "mul_add", (4, 1, 1)).to("meta"))
+    before = [(n.name, n.op, str(n.target)) for n in gm.graph.nodes]
+
+    events = fold_affine_norms(gm)
+
+    assert not any(event.rule_name == "per_channel_affine_fold" for event in events)
+    assert [(n.name, n.op, str(n.target)) for n in gm.graph.nodes] == before

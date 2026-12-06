@@ -6,10 +6,12 @@
 from __future__ import annotations
 
 import copy
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 import operator
 from typing import Any, Sequence
 
+import sympy
 import torch
 import torch.fx as fx
 import torch.nn as nn
@@ -247,12 +249,91 @@ def _clone_referenced_state_into_module(
     return out_gm
 
 
+def _declared_dims_by_symbol(dynamic_shapes: Any) -> dict[str, Any]:
+    """Index the ``Dim`` objects of a dict-of-dicts declaration by symbol name."""
+    if not isinstance(dynamic_shapes, Mapping):
+        return {}
+    dims: dict[str, Any] = {}
+    for axis_spec in dynamic_shapes.values():
+        if not isinstance(axis_spec, Mapping):
+            continue
+        for spec in axis_spec.values():
+            if isinstance(spec, torch.export.Dim):
+                dims.setdefault(str(spec.__name__), spec)
+    return dims
+
+
+def _inherited_cache_shapes(
+    cut_nodes: Sequence[fx.Node], declared_dims: Mapping[str, Any]
+) -> dict[str, dict[int, Any]]:
+    """Derive each hoisted cache input's symbolic axes from the value it replaces.
+
+    A cut value is invariant across ODE steps but not across the batch: the
+    scene encoder computes it from an input whose extent may be declared
+    dynamic, so the cache carries the same symbol on that axis. Leaving the
+    cache placeholder undeclared would pin the axis to the example extent,
+    which contradicts the tensor the encoder produces at runtime and makes
+    ``torch.export`` reject the step graph, because the pinned cache dimension
+    would unify with (and specialise) the symbolic action batch.
+    """
+    inherited: dict[str, dict[int, Any]] = {}
+    for idx, node in enumerate(cut_nodes):
+        shape = node.meta.get("markat_shape") or ()
+        axes = {
+            axis: declared_dims[str(dim)]
+            for axis, dim in enumerate(shape)
+            if isinstance(dim, sympy.Symbol) and str(dim) in declared_dims
+        }
+        if axes:
+            inherited[f"cached_scene_{idx}"] = axes
+    return inherited
+
+
+def _subgraph_dynamic_shapes(
+    dynamic_shapes: Any | None,
+    names: Sequence[str],
+    inherited: Mapping[str, Mapping[int, Any]] | None = None,
+) -> dict[str, Any] | None:
+    """Restrict a step-model ``dynamic_shapes`` declaration to subgraph placeholders.
+
+    The hoisted subgraphs keep the original forward-argument names for the
+    tensors they consume, so a declaration keyed by those names is still valid
+    after the split. Threading the declaration through each subgraph's
+    simplification is what keeps a declared axis symbolic in the emitted
+    artifacts instead of pinning it to the example extent.
+
+    Only a dict-of-dicts declaration is forwarded. ``torch.export`` rejects a
+    dict whose top-level keys are not exactly the call's argument names, so the
+    returned mapping covers every placeholder of the subgraph. ``inherited``
+    supplies the declaration for a placeholder that has no entry of its own
+    (the hoisted cache inputs, whose symbolic axes come from the invariant
+    value they replace); a placeholder with neither stays ``None``, which is an
+    explicit "no declaration" that export accepts. Any other accepted
+    ``dynamic_shapes`` form (a tuple of per-input specs, for example) returns
+    ``None``: without argument names it cannot be re-keyed onto a subgraph, so
+    the subgraph's axes stay pinned to the example extent.
+    """
+    if not isinstance(dynamic_shapes, Mapping):
+        return None
+    inherited = inherited or {}
+    declared: dict[str, Any] = {}
+    for name in names:
+        spec = dynamic_shapes.get(name)
+        if spec is None:
+            spec = inherited.get(name)
+        declared[name] = spec
+    if all(spec is None for spec in declared.values()):
+        return None
+    return declared
+
+
 def hoist_loop_invariant_conditioning(
     step_model: nn.Module,
     example_step_inputs: Sequence[torch.Tensor],
     varying_inputs: Sequence[int | str] = (0, 1),
     num_steps: int = 10,
     config: SimplificationConfig | None = None,
+    dynamic_shapes: Any | None = None,
 ) -> tuple[HoistedDiffusionRollout, LoopHoistReport]:
     """Partition a K-step Diffusion / Flow-Matching / VLA step model into `scene_encoder` (1x) + `denoise_step` (Kx).
 
@@ -262,13 +343,16 @@ def hoist_loop_invariant_conditioning(
         varying_inputs: Indices or parameter names of inputs that change across ODE steps (default `(0, 1)` for `action, t`).
         num_steps: Number of ODE denoising steps $K$ per control tick.
         config: SimplificationConfig applied to optimize both resulting subgraphs.
+        dynamic_shapes: Optional `torch.export.Dim` specification forwarded to
+            ingestion, every metadata pass, and both hoisted subgraphs, keeping
+            declared axes symbolic in the emitted scene and step artifacts.
     """
     from markat.simplifier import MarkatSimplifier
 
     cfg = config or SimplificationConfig()
     ex_tuple = tuple(example_step_inputs)
-    gm = ingest_model(step_model, example_inputs=ex_tuple, frontend=cfg.frontend)
-    propagate_metadata(gm, ex_tuple)
+    gm = ingest_model(step_model, example_inputs=ex_tuple, frontend=cfg.frontend, dynamic_shapes=dynamic_shapes)
+    propagate_metadata(gm, ex_tuple, dynamic_shapes=dynamic_shapes)
 
     cost_model = RooflineCostModel(cfg.hardware)
     raw_step_stats = cost_model.evaluate_graph(gm)
@@ -295,7 +379,7 @@ def hoist_loop_invariant_conditioning(
 
     # Decompose cross-attention MHA(q_varying, k_scene, v_scene) so scene K, V projections become invariant!
     _expand_cross_attention_for_hoisting(gm, varying_set)
-    propagate_metadata(gm, ex_tuple)
+    propagate_metadata(gm, ex_tuple, dynamic_shapes=dynamic_shapes)
 
     # Recompute exact taint set cleanly after cross-attention expansion
     varying_set = {placeholders[i] for i in varying_indices_list}
@@ -369,15 +453,37 @@ def hoist_loop_invariant_conditioning(
             example_cache = (example_cache,)
 
     simplifier = MarkatSimplifier(config=cfg)
-    opt_scene_gm, scene_rep = simplifier.simplify(raw_scene_gm, example_inputs=inv_example)
+    # The declaration keys must be exactly the argument names of the graph
+    # handed to `torch.export`, so read them off the rebuilt subgraphs rather
+    # than assuming the split preserved every original placeholder.
+    scene_names = tuple(
+        node.name for node in raw_scene_gm.graph.nodes if node.op == "placeholder"
+    )
+    step_names = tuple(
+        node.name for node in raw_step_gm.graph.nodes if node.op == "placeholder"
+    )
+    opt_scene_gm, scene_rep = simplifier.simplify(
+        raw_scene_gm,
+        example_inputs=inv_example,
+        dynamic_shapes=_subgraph_dynamic_shapes(dynamic_shapes, scene_names),
+    )
 
     with torch.no_grad():
         opt_cache = opt_scene_gm(*inv_example)
         if not isinstance(opt_cache, tuple):
             opt_cache = (opt_cache,)
 
+    # Cache inputs are invariant across steps but follow the declared extents of
+    # the inputs they were computed from, so they inherit those symbols.
+    cache_shapes = _inherited_cache_shapes(
+        cut_nodes, _declared_dims_by_symbol(dynamic_shapes)
+    )
     opt_step_gm, step_rep = simplifier.simplify(
-        raw_step_gm, example_inputs=(*var_example, *opt_cache)
+        raw_step_gm,
+        example_inputs=(*var_example, *opt_cache),
+        dynamic_shapes=_subgraph_dynamic_shapes(
+            dynamic_shapes, step_names, cache_shapes
+        ),
     )
 
     rollout_mod = HoistedDiffusionRollout(

@@ -4,7 +4,16 @@ from __future__ import annotations
 
 import torch
 
-from markat.egraph.core import ClassMeta, EGraph, ENode, Pattern
+from markat.egraph.core import (
+    ClassMeta,
+    EClass,
+    EGraph,
+    ENode,
+    PatOp,
+    PatVar,
+    Pattern,
+    RewriteRule,
+)
 from markat.egraph.rules import build_standard_rules
 
 
@@ -57,3 +66,104 @@ def test_saturate_zero_iterations_and_node_limit() -> None:
     rules = [r for r in build_standard_rules() if r.name == "div_const_to_mul_recip"]
     triggered = eg.saturate(rules, max_iterations=3, node_limit=4)
     assert triggered == ["div_const_to_mul_recip"]
+
+
+def test_merge_same_class_is_an_identity() -> None:
+    """Merging a class with itself returns the same representative."""
+    eg = EGraph()
+    x = _leaf(eg, "x")
+    assert eg.merge(x, x) == x
+    assert eg.find(x) == x
+
+
+def test_rebuild_skips_worklist_entries_without_a_class() -> None:
+    """The worklist may outlive a class; rebuild must not resurrect it."""
+    eg = EGraph()
+    x = _leaf(eg, "x")
+    # A worklist entry is only meaningful while its class exists. Simulate the
+    # stale entry left behind when a class was removed before the rebuild.
+    eg._worklist.append(x)
+    eg.classes.pop(x)
+
+    eg.rebuild()
+    assert eg.classes == {}
+
+
+def test_rebuild_merges_congruent_parents() -> None:
+    """Parents that canonicalise to the same node become one equivalence class."""
+    eg = EGraph()
+    x = _leaf(eg, "x")
+    y = _leaf(eg, "y")
+    z = _leaf(eg, "z")
+    left = eg.add(ENode("add", (x, z)), ClassMeta(shape=(2, 2)))
+    right = eg.add(ENode("add", (y, z)), ClassMeta(shape=(2, 2)))
+    assert eg.find(left) != eg.find(right)
+
+    eg.merge(x, y)
+    eg.rebuild()
+    assert eg.find(left) == eg.find(right)
+
+
+def test_ematch_ignores_stale_non_root_class_entries() -> None:
+    """Only representative classes are matched, even if a stale key remains."""
+    eg = EGraph()
+    x = _leaf(eg, "x")
+    y = _leaf(eg, "y")
+    z = _leaf(eg, "z")
+    root = eg.merge(x, y)
+    stale = y if root == x else x
+    eg.classes[stale] = EClass(id=stale, nodes=set(), meta=ClassMeta())
+
+    matches = eg.ematch(PatVar("v"))
+    assert len(matches) == 2
+    assert {eg.find(cid) for cid, _ in matches} == {root, z}
+    assert all(cid == eg.find(cid) for cid, _ in matches)
+
+
+def test_extract_best_ignores_stale_non_root_class_entries() -> None:
+    """DP extraction visits each representative class exactly once."""
+    eg = EGraph()
+    x = _leaf(eg, "x")
+    y = _leaf(eg, "y")
+    root = eg.merge(x, y)
+    stale = y if root == x else x
+    eg.classes[stale] = EClass(id=stale, nodes=set(), meta=ClassMeta())
+
+    best = eg.extract_best(lambda enode, graph: 1.0)
+    assert set(best) == {root}
+
+
+def test_saturate_stops_when_pending_merges_become_noops() -> None:
+    """If a rule applies its own merge, the pending list must not loop forever.
+
+    The standard rules never merge inside ``apply_fn``; a pluggable rule may.
+    When every pending pair is already equivalent by the time the merge pass
+    runs, ``saturate`` must stop instead of reporting a phantom rewrite.
+    """
+    eg = EGraph()
+    a = _leaf(eg, "a")
+    b = _leaf(eg, "b")
+    c = _leaf(eg, "c")
+    target = _leaf(eg, "target")
+    eg.add(ENode("add", (a, b)), ClassMeta(shape=(2, 2)))
+    eg.add(ENode("add", (a, c)), ClassMeta(shape=(2, 2)))
+
+    first: dict[str, int] = {}
+
+    def _apply_with_side_effect(
+        graph: EGraph, cid: int, subst: dict[str, int]
+    ) -> int | None:
+        if "cid" not in first:
+            first["cid"] = cid
+            return target
+        # Merge the first pending pair ourselves before the merge pass runs.
+        graph.merge(first["cid"], target)
+        return cid
+
+    rule = RewriteRule(
+        name="side_effect",
+        lhs=PatOp("add", (PatVar("x"), PatVar("y"))),
+        apply_fn=_apply_with_side_effect,
+    )
+    assert eg.saturate([rule], max_iterations=3) == []
+    assert eg.find(first["cid"]) == eg.find(target)

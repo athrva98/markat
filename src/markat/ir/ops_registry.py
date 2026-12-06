@@ -12,8 +12,16 @@ immutable canonical :class:`OpDescriptor` entries, replacing
 
 Deliberate slice limits:
 
-- ``call_module`` targets (``nn.Linear``) are resolved by the lifting pass
-  against its module table; module descriptors are not unified here.
+- ``call_module`` targets are resolved by exact module-type identity through
+  :attr:`OpDescriptor.module_targets`: the registered set is exactly the
+  module types the metadata propagator shapes and the cost model prices
+  (linear, the convolution modules, the normalizing modules, and
+  ``nn.MultiheadAttention``). Only the linear descriptor is ``liftable``,
+  mirroring the lifting pass's exact-``nn.Linear`` gate; the rest are
+  cost-only, so registering them changes no lifting decision. Metadata
+  propagation accepts subclasses of a registered type through
+  :func:`lookup_module_op`; the lifting gate keeps the exact-type contract, and
+  the cost model classifies module instances by ``isinstance`` itself.
 - ``torch.export`` graphs carry ``torch.ops.aten.*`` overloads as their
   ``call_function`` targets. The layout, selection, copy, and SDPA overloads
   below are registered alongside their function/method spellings so every
@@ -46,9 +54,17 @@ from typing import Any, Final
 
 import torch
 import torch.fx as fx
+import torch.nn as nn
 import torch.nn.functional as F
 
-__all__ = ["OP_REGISTRY", "OpDescriptor", "lookup_op"]
+__all__ = [
+    "GRID_SAMPLE_TARGETS",
+    "OP_REGISTRY",
+    "OpDescriptor",
+    "lookup_module_op",
+    "lookup_op",
+]
+
 
 #: Shape handed to the metadata callables; ``None`` marks an unknown shape.
 ShapeArg = tuple[int, ...] | None
@@ -213,6 +229,13 @@ def _assert_unique_call_targets(descriptors: tuple[OpDescriptor, ...]) -> None:
                     f"{seen[name]!r} and {descriptor.name!r}"
                 )
             seen[name] = descriptor.name
+        for module_type in descriptor.module_targets:
+            if module_type in seen:
+                raise ValueError(
+                    f"call_module module type {module_type!r} is claimed by both "
+                    f"{seen[module_type]!r} and {descriptor.name!r}"
+                )
+            seen[module_type] = descriptor.name
 
 
 @dataclass(frozen=True)
@@ -226,6 +249,10 @@ class OpDescriptor:
         function_targets: Exact ``call_function`` targets accepted, matched by
             identity like the previous ``target in (...)`` gate.
         method_names: Exact ``call_method`` target strings accepted.
+        module_targets: Exact ``call_module`` module types accepted, matched by
+            type identity (``type(mod) is target``) like the lifting pass's
+            exact-``nn.Linear`` check; subclasses deliberately miss here, and
+            only the metadata resolver :func:`lookup_module_op` accepts them.
         arity: ``(min, max)`` accepted positional argument counts across the
             listed call forms; ``max=None`` marks a variadic upper bound.
             Descriptive metadata only in this slice.
@@ -249,6 +276,7 @@ class OpDescriptor:
     name: str
     function_targets: tuple[Callable[..., Any], ...] = ()
     method_names: tuple[str, ...] = ()
+    module_targets: tuple[type[nn.Module], ...] = ()
     arity: tuple[int, int | None] = (1, 1)
     commutative: bool = False
     batch_equivariant: bool = False
@@ -261,7 +289,7 @@ class OpDescriptor:
     def __post_init__(self) -> None:
         if not self.name:
             raise ValueError("OpDescriptor.name must be a non-empty string")
-        if not self.function_targets and not self.method_names:
+        if not self.function_targets and not self.method_names and not self.module_targets:
             raise ValueError(f"OpDescriptor {self.name!r} must accept at least one call form")
         low, high = self.arity
         if low < 1 or (high is not None and high < low):
@@ -385,6 +413,22 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
         flops_fn=_zero_flops,
     ),
     OpDescriptor(
+        # torch.flatten (call_function), the Tensor.flatten method spelling,
+        # and the aten.flatten.using_ints overload torch.export emits.
+        # Flatten is a view: it only reinterprets a contiguous run of
+        # dimensions, so it is layout-only with no memory of its own. Like
+        # view/reshape it is not batch-equivariant -- a positive start_dim
+        # indexes dimensions, which shift under a prepended batch axis.
+        name="flatten",
+        function_targets=_resolved_targets(
+            torch.flatten, aten=(("flatten", "using_ints"),)
+        ),
+        method_names=("flatten",),
+        arity=(1, None),
+        layout_only=True,
+        flops_fn=_zero_flops,
+    ),
+    OpDescriptor(
         name="contiguous",
         function_targets=_resolved_targets(
             aten=(("contiguous", "default"),)
@@ -399,6 +443,10 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
     OpDescriptor(
         name="linear",
         function_targets=(F.linear,),
+        # The call_module spelling of the same op: exact nn.Linear modules are
+        # lifted as ``matmul (+ add)`` by the passing gate, so the module form
+        # joins the liftable linear descriptor instead of a separate one.
+        module_targets=(nn.Linear,),
         arity=(2, 3),
         batch_equivariant=True,
     ),
@@ -481,6 +529,109 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
         flops_fn=_zero_flops,
         mem_bytes_fn=_copy_mem_bytes,
     ),
+    # ------------------------------------------------------------------
+    # call_module-only descriptors (module_targets, no function/method
+    # call form): exactly the module types the metadata propagator shapes
+    # and the Roofline cost model prices with dedicated branches. All are
+    # cost-only (``liftable=False``) because the e-graph has no lowering
+    # for them; the lifting pass lifts exact ``nn.Linear`` through the
+    # linear descriptor's module target. Convolution and normalizing
+    # modules keep their per-sample meaning under a prepended batch axis
+    # (eval-mode norms use running statistics, never batch statistics),
+    # so they are batch-equivariant; ``nn.MultiheadAttention`` interprets
+    # a prepended axis as sequence, so it is not.
+    # ------------------------------------------------------------------
+    OpDescriptor(
+        name="conv1d",
+        module_targets=(nn.Conv1d,),
+        batch_equivariant=True,
+        liftable=False,
+    ),
+    OpDescriptor(
+        name="conv2d",
+        module_targets=(nn.Conv2d,),
+        batch_equivariant=True,
+        liftable=False,
+    ),
+    OpDescriptor(
+        name="conv3d",
+        module_targets=(nn.Conv3d,),
+        batch_equivariant=True,
+        liftable=False,
+    ),
+    OpDescriptor(
+        name="conv_transpose2d",
+        module_targets=(nn.ConvTranspose2d,),
+        batch_equivariant=True,
+        liftable=False,
+    ),
+    OpDescriptor(
+        name="layer_norm",
+        module_targets=(nn.LayerNorm,),
+        batch_equivariant=True,
+        liftable=False,
+    ),
+    OpDescriptor(
+        name="group_norm",
+        module_targets=(nn.GroupNorm,),
+        batch_equivariant=True,
+        liftable=False,
+    ),
+    OpDescriptor(
+        name="instance_norm",
+        module_targets=(nn.InstanceNorm2d,),
+        batch_equivariant=True,
+        liftable=False,
+    ),
+    OpDescriptor(
+        name="rms_norm",
+        module_targets=(nn.RMSNorm,),
+        batch_equivariant=True,
+        liftable=False,
+    ),
+    OpDescriptor(
+        # nn.BatchNorm1d/2d share the native_batch_norm ATen op and the
+        # cost model's norm branch; nn.BatchNorm3d has no dedicated branch
+        # anywhere, so it stays unregistered.
+        name="batch_norm",
+        module_targets=(nn.BatchNorm1d, nn.BatchNorm2d),
+        batch_equivariant=True,
+        liftable=False,
+    ),
+    OpDescriptor(
+        name="multihead_attention",
+        module_targets=(nn.MultiheadAttention,),
+        liftable=False,
+    ),
+    OpDescriptor(
+        # torch.cat (call_function) and the aten.cat.default overload
+        # torch.export emits. Registered so the metadata propagator can
+        # dispatch the symbolic shape arithmetic on the canonical name; the
+        # cost model keeps its own accounting for the concatenated traffic.
+        name="cat",
+        function_targets=_resolved_targets(torch.cat, aten=(("cat", "default"),)),
+        arity=(1, None),
+        liftable=False,
+        flops_fn=_zero_flops,
+    ),
+    OpDescriptor(
+        # torch.mean / Tensor.mean / aten.mean.dim reductions: shape-only
+        # descriptors for the metadata dispatch, mirroring the cost-only
+        # split/chunk precedent (the reduction constant stays a cost-model
+        # decision).
+        name="mean",
+        function_targets=_resolved_targets(torch.mean, aten=(("mean", "dim"),)),
+        method_names=("mean",),
+        arity=(1, None),
+        liftable=False,
+    ),
+    OpDescriptor(
+        name="sum",
+        function_targets=_resolved_targets(torch.sum, aten=(("sum", "dim_IntList"),)),
+        method_names=("sum",),
+        arity=(1, None),
+        liftable=False,
+    ),
 )
 
 # Build-time single-source-of-truth check: no call target is claimed twice.
@@ -509,15 +660,48 @@ _METHOD_NAMES: Final[Mapping[str, OpDescriptor]] = MappingProxyType(
     }
 )
 
+#: Exact ``call_module`` module type -> descriptor.
+_MODULE_TARGETS: Final[Mapping[type[nn.Module], OpDescriptor]] = MappingProxyType(
+    {
+        module_type: descriptor
+        for descriptor in _OP_DESCRIPTORS
+        for module_type in descriptor.module_targets
+    }
+)
 
-def lookup_op(node: object) -> OpDescriptor | None:
+#: Every spelling of the grid-sampler op: eager ``F.grid_sample`` plus the
+#: ATen overloads ``torch.export`` emits (the generic ``grid_sampler``
+#: composite with integer interpolation/padding modes, and the rank-specific
+#: ``grid_sampler_2d``/``grid_sampler_3d`` forms). Resolved defensively so a
+#: build without an overload registers the remaining spellings. The metadata
+#: propagator, the cost model, and the multi-stream vectorizer key on this
+#: tuple so exported VLA graphs route into the same grid-sample path as
+#: eager ``F.grid_sample`` calls.
+GRID_SAMPLE_TARGETS: Final[tuple[Any, ...]] = tuple(
+    target
+    for target in (
+        F.grid_sample,
+        _aten_overload("grid_sampler", "default"),
+        _aten_overload("grid_sampler_2d", "default"),
+        _aten_overload("grid_sampler_3d", "default"),
+    )
+    if target is not None
+)
+
+
+def lookup_op(
+    node: object, modules: Mapping[str, nn.Module] | None = None
+) -> OpDescriptor | None:
     """Return the canonical descriptor for an FX node's call target, or ``None``.
 
     Pure registry lookup: ``call_function`` targets are matched by identity
-    (exactly like the previous ``target in (...)`` gate) and ``call_method``
-    targets by name. Keyword-bearing nodes and ``arity`` are deliberately NOT
-    consulted here -- rejecting exotic kwargs is lifting-pass policy and stays
-    in ``_is_algebraic_node``.
+    (exactly like the previous ``target in (...)`` gate), ``call_method``
+    targets by name, and ``call_module`` targets by exact module-type identity
+    through the caller's module table (``modules`` is only consulted for
+    ``call_module`` nodes; a target that resolves to no module stays unknown).
+    Keyword-bearing nodes and ``arity`` are deliberately NOT consulted here --
+    rejecting exotic kwargs is lifting-pass policy and stays in
+    ``_is_algebraic_node``.
     """
     if not isinstance(node, fx.Node):
         return None
@@ -538,4 +722,35 @@ def lookup_op(node: object) -> OpDescriptor | None:
             return _METHOD_NAMES.get(node.target)
         except TypeError:
             return None
+    if node.op == "call_module":
+        if modules is None:
+            return None
+        module = modules.get(str(node.target))
+        if module is None:
+            return None
+        return _MODULE_TARGETS.get(type(module))
+    return None
+
+
+def lookup_module_op(module: nn.Module | None) -> OpDescriptor | None:
+    """Return the descriptor for a module instance, accepting subclasses.
+
+    ``lookup_op`` matches ``call_module`` targets by exact module-type identity
+    because that is the lifting gate's contract: the e-graph lowers a real
+    ``nn.Linear``, and a subclass (for example
+    ``torch.nn.modules.linear.NonDynamicallyQuantizableLinear``) has no
+    lowering. Metadata propagation only needs a module's shape semantics, which
+    a subclass inherits, so this resolver walks the MRO and returns the
+    most-derived registered base instead of silently dropping the subclass's
+    features. The cost model does not consult this resolver: it classifies
+    module instances with ``isinstance``, so subclasses are already priced.
+
+    ``None`` (an unresolved ``call_module`` target) stays unknown.
+    """
+    if module is None:
+        return None
+    for module_type in type(module).__mro__:
+        descriptor = _MODULE_TARGETS.get(module_type)
+        if descriptor is not None:
+            return descriptor
     return None

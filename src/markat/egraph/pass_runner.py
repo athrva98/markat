@@ -43,8 +43,12 @@ def _is_algebraic_node(node: fx.Node, modules: dict[str, nn.Module]) -> bool:
     opaque, exactly as before the registry existed.
     """
     if node.op == "call_module":
-        mod = modules.get(str(node.target))
-        return type(mod) is nn.Linear
+        # Registry-driven exact-type matching mirrors the previous
+        # ``type(mod) is nn.Linear`` check: only the linear descriptor lists
+        # a module target (exact nn.Linear) and only it is liftable, so the
+        # accepted module set is unchanged.
+        descriptor = lookup_op(node, modules)
+        return descriptor is not None and descriptor.liftable
     if node.op not in ("call_function", "call_method"):
         return False
     if node.kwargs:
@@ -717,8 +721,6 @@ def run_egraph_simplification(
 
     for sink in sink_nodes:
         replacement = _emit_class(fx_to_cid[sink])
-        if replacement is sink:
-            continue
         if not isinstance(replacement, fx.Node):
             # Scalar constant result: wrap in tensor buffer if sink was a tensor
             buf_name = f"_eg_scalar_out_{sink.name}"

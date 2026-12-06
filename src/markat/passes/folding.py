@@ -179,6 +179,20 @@ def _can_mutate_module(gm: fx.GraphModule, target: str) -> bool:
     return _module_call_count(gm, target) == 1 and not _module_is_observed(gm, target)
 
 
+def _is_meta_module(mod: nn.Module) -> bool:
+    """Whether every parameter and buffer of ``mod`` lives on the meta device.
+
+    Meta modules carry shape and dtype but no storage. An analytic fold cannot
+    read the weights: ``copy_`` on meta tensors is a metadata-only no-op, so
+    folding would drop the norm node while the conv weight stays un-folded —
+    wrong numerics once the module is materialized (e.g. by the mmap/CoW
+    weight store). Folds are therefore refused on meta modules and stay
+    available after the module loads real storage.
+    """
+    tensors = [*mod.parameters(recurse=False), *mod.buffers(recurse=False)]
+    return bool(tensors) and all(t.is_meta for t in tensors)
+
+
 def _install_folded_module(
     gm: fx.GraphModule, modules: dict[str, nn.Module], target: str, new_mod: nn.Module
 ) -> None:
@@ -237,7 +251,9 @@ def _is_affine_op(node: fx.Node, targets: frozenset[Any], method: str) -> bool:
     return node.op == "call_method" and node.target == method
 
 
-def _normalize_per_channel(tensor: torch.Tensor, mod: nn.Module) -> torch.Tensor | None:
+def _normalize_per_channel(
+    tensor: torch.Tensor, mod: nn.Module, out_rank: int | None = None
+) -> torch.Tensor | None:
     """Return a flat ``(out_channels,)`` per-channel view, or ``None`` if the broadcast is ambiguous.
 
     Linear outputs are ``[..., out_features]``, so ``(out_features,)`` and ``(1, out_features)``
@@ -245,8 +261,12 @@ def _normalize_per_channel(tensor: torch.Tensor, mod: nn.Module) -> torch.Tensor
     per-channel constant must be ``(out_channels, 1, ...)``. A plain ``(out_channels,)``
     tensor is *not* accepted for a convolution: PyTorch would broadcast it over the trailing
     spatial axis, which is not a per-channel affine and cannot be folded into the weights.
-    Leading-singleton forms such as ``(1, C, 1, 1)`` and ``(1, 1, O)`` broadcast correctly
-    but are intentionally refused for now; they are valid, just not folded.
+
+    Leading-singleton forms broadcast identically to the canonical shapes and are folded
+    too: ``(1, C, 1, ...)`` for a convolution, whose output rank is fixed by the module
+    type, and ``(1, 1, O)`` for a Linear whose propagated output rank is exactly 3. The
+    Linear form needs that rank: broadcast against a 2-D output would grow the rank to
+    ``(1, N, O)``, so without shape metadata the form stays refused as ambiguous.
     """
     out_channels = _out_channels(mod)
     if isinstance(mod, nn.Linear):
@@ -254,13 +274,19 @@ def _normalize_per_channel(tensor: torch.Tensor, mod: nn.Module) -> torch.Tensor
             return tensor
         if tensor.dim() == 2 and tensor.shape == (1, out_channels):
             return tensor.reshape(out_channels)
+        if out_rank == 3 and tensor.shape == (1, 1, out_channels):
+            return tensor.reshape(out_channels)
         return None
     rank = _spatial_rank(mod)
-    if tensor.dim() != rank + 1:
-        return None
-    if tensor.shape[0] != out_channels or any(dim != 1 for dim in tensor.shape[1:]):
-        return None
-    return tensor.reshape(out_channels)
+    if tensor.dim() == rank + 1:
+        if tensor.shape[0] != out_channels or any(dim != 1 for dim in tensor.shape[1:]):
+            return None
+        return tensor.reshape(out_channels)
+    # One extra leading axis: ``(1, C, 1, ...)`` right-aligns against the fixed
+    # output rank exactly like the canonical ``(C, 1, ...)`` form.
+    if tensor.dim() == rank + 2 and tensor.shape == (1, out_channels) + (1,) * rank:
+        return tensor.reshape(out_channels)
+    return None
 
 
 def _per_channel_scale_view(scale: torch.Tensor, mod: nn.Module) -> torch.Tensor:
@@ -304,6 +330,8 @@ def _fold_transposed_conv_bn(
     ``scale = gamma / sqrt(running_var + eps)``. Since ``ConvTranspose2d`` stores
     weights as ``[in, out // groups, kH, kW]``, the scale broadcasts on axis 1.
     """
+    if _is_meta_module(conv) or _is_meta_module(bn):
+        return None
     if not _can_mutate_module(gm, str(conv_node.target)):
         return None
     if conv.training or bn.training:
@@ -396,12 +424,18 @@ def _fold_per_channel_affine(
     if not _can_mutate_module(gm, str(producer.target)):
         return None
     mod = modules[str(producer.target)]
+    if _is_meta_module(mod):
+        return None
     scale = _static_tensor(gm, scale_node)
     shift = _static_tensor(gm, shift_node)
     if scale is None or shift is None:
         return None
-    scale_flat = _normalize_per_channel(scale, mod)
-    shift_flat = _normalize_per_channel(shift, mod)
+    # The propagated output shape gates the 3-D Linear broadcast ``(1, 1, O)``:
+    # only a rank-3 output makes that form shape-preserving per-channel.
+    out_shape = producer.meta.get("markat_shape")
+    out_rank = len(out_shape) if out_shape is not None else None
+    scale_flat = _normalize_per_channel(scale, mod, out_rank)
+    shift_flat = _normalize_per_channel(shift, mod, out_rank)
     if scale_flat is None or shift_flat is None:
         return None
 
@@ -480,6 +514,8 @@ def fold_affine_norms(
         prev_mod = modules.get(str(prev.target))
 
         if isinstance(prev_mod, (nn.Conv1d, nn.Conv2d, nn.Conv3d)):
+            if _is_meta_module(prev_mod) or _is_meta_module(bn_mod):
+                continue
             if not _can_mutate_module(gm, str(prev.target)):
                 continue
             key = next_rewrite_key(gm, "affine_folding", "conv_bn_fusion")
@@ -503,6 +539,8 @@ def fold_affine_norms(
             )
         elif isinstance(prev_mod, nn.Linear) and isinstance(bn_mod, nn.BatchNorm1d):
             # Valid when input is 2D [B, C]
+            if _is_meta_module(prev_mod) or _is_meta_module(bn_mod):
+                continue
             if not _can_mutate_module(gm, str(prev.target)):
                 continue
             in_shape = prev.meta.get("markat_shape")
@@ -550,6 +588,11 @@ def fold_affine_norms(
 
         # Check that ALL consumers of this LayerNorm are nn.Linear modules with in_features == d_norm
         users = list(node.users.keys())
+        if _is_meta_module(ln_mod) or any(
+            u.op == "call_module" and _is_meta_module(modules[str(u.target)])
+            for u in users
+        ):
+            continue
         if not all(
             u.op == "call_module"
             and isinstance(modules.get(str(u.target)), nn.Linear)
@@ -633,6 +676,11 @@ def fold_affine_norms(
             continue
 
         users = list(node.users.keys())
+        if _is_meta_module(rms_mod) or any(
+            u.op == "call_module" and _is_meta_module(modules[str(u.target)])
+            for u in users
+        ):
+            continue
         consumer_linears: list[tuple[fx.Node, nn.Linear]] = []
         eligible = True
         for u in users:

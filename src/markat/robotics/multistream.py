@@ -22,6 +22,7 @@ import torch.nn.functional as F
 from markat.cost_model import extract_node_shape_dtype
 from markat.diagnostics.provenance import next_rewrite_key
 from markat.egraph.pass_runner import _cleanup_unused_submodules_and_buffers
+from markat.ir.ops_registry import GRID_SAMPLE_TARGETS
 from markat.report import RewriteEvent
 
 
@@ -145,8 +146,14 @@ def _valid_grid_sample_shapes(
 
 
 def _grid_sample_group_key(node: fx.Node) -> tuple[Any, ...] | None:
-    """Group key for isomorphic ``F.grid_sample`` calls, or None when not batchable."""
-    if node.op != "call_function" or node.target is not F.grid_sample:
+    """Group key for isomorphic ``F.grid_sample`` calls, or None when not batchable.
+
+    ``torch.export`` graphs carry the ATen ``grid_sampler`` overloads (with
+    integer interpolation/padding modes) instead of ``F.grid_sample``; both
+    spellings group here so an exported VLA model vectorizes exactly like an
+    eagerly traced one.
+    """
+    if node.op != "call_function" or node.target not in GRID_SAMPLE_TARGETS:
         return None
     if len(node.args) < 2:
         return None
@@ -209,19 +216,29 @@ def _try_merge_grid_sample_group(
     batched_out_shape = (b_each * num_streams,) + out_shape[1:]
     rep = group[0]
 
-    with gm.graph.inserting_before(latest_dep.next):
-        batched_in = gm.graph.call_function(torch.cat, (tuple(in_nodes),), {"dim": 0})
-        batched_in.meta["markat_shape"] = batched_shape
-        batched_in.meta["markat_dtype"] = in_dtype
+    # Like the generic zipper, reuse the unsplit source when every stream input
+    # (or grid) is one complete dim-0 split, so `cat(split(batched))` cancels
+    # across consecutive sampling stages instead of round-tripping the batch axis.
+    unwrapped_in = _try_unwrap_split_sequence(in_nodes)
+    unwrapped_grid = _try_unwrap_split_sequence(grid_nodes)
 
-        batched_grid = gm.graph.call_function(torch.cat, (tuple(grid_nodes),), {"dim": 0})
-        batched_grid.meta["markat_shape"] = batched_grid_shape
-        batched_grid.meta["markat_dtype"] = grid_dtype
+    with gm.graph.inserting_before(latest_dep.next):
+        if unwrapped_in is not None:
+            batched_in = unwrapped_in
+        else:
+            batched_in = gm.graph.call_function(torch.cat, (tuple(in_nodes),), {"dim": 0})
+            batched_in.meta["markat_shape"] = batched_shape
+            batched_in.meta["markat_dtype"] = in_dtype
+
+        if unwrapped_grid is not None:
+            batched_grid = unwrapped_grid
+        else:
+            batched_grid = gm.graph.call_function(torch.cat, (tuple(grid_nodes),), {"dim": 0})
+            batched_grid.meta["markat_shape"] = batched_grid_shape
+            batched_grid.meta["markat_dtype"] = grid_dtype
 
         batched_out = gm.graph.call_function(
-            F.grid_sample,
-            (batched_in, batched_grid, *rep.args[2:]),
-            dict(rep.kwargs),
+            rep.target, (batched_in, batched_grid, *rep.args[2:]), dict(rep.kwargs)
         )
         batched_out.meta["markat_shape"] = batched_out_shape
         batched_out.meta["markat_dtype"] = in_dtype
@@ -234,12 +251,15 @@ def _try_merge_grid_sample_group(
         split_node.meta["markat_shape"] = batched_out_shape
         split_node.meta["markat_dtype"] = in_dtype
 
-        created = [
-            batched_in.name,
-            batched_grid.name,
-            batched_out.name,
-            split_node.name,
-        ]
+        # Only nodes this rewrite actually creates belong to the event's
+        # targets: a reused unsplit source predates the rewrite, and recording
+        # it would fold the erased split's lineage into an unrelated node.
+        created: list[str] = []
+        if unwrapped_in is None:
+            created.append(batched_in.name)
+        if unwrapped_grid is None:
+            created.append(batched_grid.name)
+        created.extend([batched_out.name, split_node.name])
         for stream_idx, original in enumerate(group):
             item_node = gm.graph.call_function(operator.getitem, (split_node, stream_idx))
             item_node.meta["markat_shape"] = out_shape
@@ -394,6 +414,13 @@ def vectorize_isomorphic_streams(
             # Insert right after the latest input in topological order (which precedes the last node in group)
             idx_map = {n: i for i, n in enumerate(gm.graph.nodes)}
             latest_input = max(in_nodes, key=lambda n: idx_map[n])
+            # The batched replacement lands after `latest_input`, so a consumer that
+            # precedes it would read a node defined later in the graph and FX lint
+            # would reject the rewrite. Mirror `_try_merge_grid_sample_group` and
+            # leave such a group un-rewritten.
+            use_indices = [idx_map[user] for node in group for user in node.users]
+            if not use_indices or idx_map[latest_input] >= min(use_indices):
+                continue
             # Also ensure insertion precedes the earliest node in `group` if `latest_input` is before `group[0]`,
             # otherwise move computation to right after `latest_input` (safe since none of `group` is an ancestor of `latest_input`!)
             unwrapped_batched = _try_unwrap_split_sequence(in_nodes)

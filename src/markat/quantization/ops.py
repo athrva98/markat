@@ -111,6 +111,10 @@ def _chunked_linear(
     post=None,
 ) -> torch.Tensor:
     """Apply a Linear one output-row block at a time and concatenate on the last axis."""
+    if out_features == 0:
+        # ``F.linear`` accepts a zero-row weight and returns an empty trailing
+        # axis; slicing keeps the (possibly symbolic) leading dims exactly.
+        return x[..., :0]
     rows = _chunk_rows(out_features, x.shape[-1], 4)
     outputs: list[torch.Tensor] = []
     for start in range(0, out_features, rows):
@@ -123,6 +127,26 @@ def _chunked_linear(
     return torch.cat(outputs, dim=-1)
 
 
+def _conv2d_spatial_extent(
+    size: int, kernel: int, stride: int, padding: int | str, dilation: int
+) -> int | None:
+    """One spatial output extent of the 2-D window scan ``F.conv2d`` performs.
+
+    Shared by the FLOP estimate and the degenerate zero-output-channel branch so
+    the two cannot drift; ``"same"`` padding keeps the input extent rounded up
+    to the stride, ``"valid"`` pads nothing. Any other string is rejected with
+    ``None``: a misspelled mode must price as unknown rather than silently as
+    unpadded.
+    """
+    if isinstance(padding, str):
+        if padding == "same":
+            return -(-size // stride)
+        if padding == "valid":
+            return (size - dilation * (kernel - 1) - 1) // stride + 1
+        return None
+    return (size + 2 * padding - dilation * (kernel - 1) - 1) // stride + 1
+
+
 def _chunked_conv2d(
     x: torch.Tensor,
     out_channels: int,
@@ -132,28 +156,61 @@ def _chunked_conv2d(
     padding,
     dilation,
     groups: int,
-    kernel_elems: int,
+    kernel_size: tuple[int, int],
     post=None,
 ) -> torch.Tensor:
-    """Apply a Conv2d one output-channel block (or group) at a time, concatenating on dim 1."""
+    """Apply a Conv2d one output-channel block at a time, concatenating on dim 1.
+
+    Grouped convolutions run one output-channel block *within* each group so a
+    whole group's weights never dequantize at once: the per-step budget must
+    hold for a 512-group conv just as it does for a plain one.
+    """
+    if out_channels == 0:
+        # Degenerate zero-channel layer. ``F.conv2d`` rejects a weight with no
+        # output channels, so the empty result is derived here instead of
+        # delegating: batch and the real spatial extents are kept, and the
+        # channel axis is empty. This is the shape callers shape against; it is
+        # not what ``F.conv2d`` would return, because ``F.conv2d`` raises.
+        strides = stride if isinstance(stride, tuple) else (stride, stride)
+        paddings = padding if isinstance(padding, tuple) else (padding, padding)
+        dilations = dilation if isinstance(dilation, tuple) else (dilation, dilation)
+        height = _conv2d_spatial_extent(
+            x.shape[2], kernel_size[0], strides[0], paddings[0], dilations[0]
+        )
+        width = _conv2d_spatial_extent(
+            x.shape[3], kernel_size[1], strides[1], paddings[1], dilations[1]
+        )
+        if height is None or width is None:
+            # An unrecognised padding spelling has no derivable extent; inventing
+            # one would hand callers a silently wrong shape.
+            raise ValueError(
+                f"Unsupported conv2d padding {padding!r}: expected an int, "
+                f"'same', or 'valid'."
+            )
+        return torch.empty(
+            (x.shape[0], 0, height, width), dtype=x.dtype, device=x.device
+        )
+    kernel_elems = kernel_size[0] * kernel_size[1]
     in_per_group = x.shape[1] // groups
     outputs: list[torch.Tensor] = []
     if groups > 1:
         out_per_group = out_channels // groups
+        rows = _chunk_rows(out_per_group, in_per_group * kernel_elems, 4)
         for group in range(groups):
-            start = group * out_per_group
-            end = start + out_per_group
-            block_bias = None if bias is None else bias[start:end]
-            block = F.conv2d(
-                x[:, group * in_per_group : (group + 1) * in_per_group],
-                dequant_channels(start, end),
-                block_bias,
-                stride,
-                padding,
-                dilation,
-                groups=1,
-            )
-            outputs.append(block if post is None else post(block))
+            group_start = group * out_per_group
+            for start in range(group_start, group_start + out_per_group, rows):
+                end = min(start + rows, group_start + out_per_group)
+                block_bias = None if bias is None else bias[start:end]
+                block = F.conv2d(
+                    x[:, group * in_per_group : (group + 1) * in_per_group],
+                    dequant_channels(start, end),
+                    block_bias,
+                    stride,
+                    padding,
+                    dilation,
+                    groups=1,
+                )
+                outputs.append(block if post is None else post(block))
     else:
         rows = _chunk_rows(out_channels, in_per_group * kernel_elems, 4)
         for start in range(0, out_channels, rows):
@@ -280,8 +337,12 @@ class HalfPrecisionConv2d(nn.Module):
         sh, sw = self.stride
         ph, pw = self.padding if isinstance(self.padding, tuple) else (self.padding, self.padding)
         dh, dw = self.dilation
-        hout = (h + 2 * ph - dh * (kh - 1) - 1) // sh + 1
-        wout = (w + 2 * pw - dw * (kw - 1) - 1) // sw + 1
+        hout = _conv2d_spatial_extent(h, kh, sh, ph, dh)
+        wout = _conv2d_spatial_extent(w, kw, sw, pw, dw)
+        if hout is None or wout is None:
+            # Unknown window arithmetic: keep the same conservative fallback the
+            # rank-mismatch branch uses instead of pricing an unpadded extent.
+            return float(self.qweight.numel() * 64)
         return 2.0 * bsz * self.out_channels * hout * wout * (self.in_channels // self.groups) * kh * kw
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -422,7 +483,12 @@ class StaticINT8QDQLinear(nn.Module):
         return out.to(orig_dtype)
 
     def forward_chunked(self, x: torch.Tensor) -> torch.Tensor:
-        """Memory-bounded evaluation; identical math to :meth:`forward`."""
+        """Memory-bounded evaluation matching :meth:`forward`, except at zero outputs.
+
+        A zero-row weight makes ``forward`` raise inside the per-channel fake
+        quantizer, while the chunked path returns the empty trailing axis
+        ``F.linear`` itself produces. Every non-empty shape matches ``forward``.
+        """
         orig_dtype = x.dtype
         xq = torch.fake_quantize_per_tensor_affine(
             x.float(), self.act_scale, self.act_zp, self.act_qmin, self.act_qmax
@@ -540,8 +606,12 @@ class StaticINT8QDQConv2d(nn.Module):
         sh, sw = self.stride
         ph, pw = self.padding if isinstance(self.padding, tuple) else (self.padding, self.padding)
         dh, dw = self.dilation
-        hout = (h + 2 * ph - dh * (kh - 1) - 1) // sh + 1
-        wout = (w + 2 * pw - dw * (kw - 1) - 1) // sw + 1
+        hout = _conv2d_spatial_extent(h, kh, sh, ph, dh)
+        wout = _conv2d_spatial_extent(w, kw, sw, pw, dw)
+        if hout is None or wout is None:
+            # Unknown window arithmetic: keep the same conservative fallback the
+            # rank-mismatch branch uses instead of pricing an unpadded extent.
+            return float(self.qweight.numel() * 64)
         return 2.0 * bsz * self.out_channels * hout * wout * (self.in_channels // self.groups) * kh * kw
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -569,7 +639,13 @@ class StaticINT8QDQConv2d(nn.Module):
         return out.to(orig_dtype)
 
     def forward_chunked(self, x: torch.Tensor) -> torch.Tensor:
-        """Memory-bounded evaluation; identical math to :meth:`forward`."""
+        """Memory-bounded evaluation matching :meth:`forward`, except at zero outputs.
+
+        ``F.conv2d`` rejects a weight with no output channels, so ``forward``
+        raises for that degenerate layer while the chunked path synthesizes the
+        empty result with real window extents. Every non-empty layer matches
+        ``forward``.
+        """
         orig_dtype = x.dtype
         xq = torch.fake_quantize_per_tensor_affine(
             x.float(), self.act_scale, self.act_zp, self.act_qmin, self.act_qmax
@@ -602,7 +678,7 @@ class StaticINT8QDQConv2d(nn.Module):
             self.padding,
             self.dilation,
             self.groups,
-            self.kernel_size[0] * self.kernel_size[1],
+            self.kernel_size,
             post=_quantize_out,
         )
         return out.to(orig_dtype)

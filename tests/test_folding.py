@@ -194,3 +194,80 @@ def test_fold_affine_norms_skips_ineligible_layernorms_and_bns() -> None:
             event.rule_name in ("layernorm_affine_absorption", "conv_bn_fusion", "linear_bn_fusion")
             for event in events
         )
+
+
+def test_fold_constants_ignores_non_executable_node_kinds() -> None:
+    """FX emits only call/placeholder/get_attr/output nodes; anything else is skipped.
+
+    The dispatch is defensive: a foreign graph shape must fall through without
+    evaluating anything or raising.
+    """
+
+    class _ForeignNode:
+        op = "foreign"
+        target = object()
+        args: tuple[object, ...] = ()
+        kwargs: dict[str, object] = {}
+        all_input_nodes: list[object] = []
+
+    class _ForeignGraph:
+        nodes = [_ForeignNode()]
+
+    class _ForeignModule:
+        graph = _ForeignGraph()
+
+        def named_modules(self):
+            return iter([("", self)])
+
+    assert fold_constants(_ForeignModule()) == []  # type: ignore[arg-type]
+
+
+def test_fold_constants_skips_nodes_that_raise_during_evaluation() -> None:
+    """A pure node whose evaluation is invalid is left in place, not fatal."""
+    root = nn.Module()
+    root.register_buffer("a", torch.randn(4, 4))
+    graph = fx.Graph()
+    a = graph.get_attr("a")
+    # 16 elements cannot be reshaped to 3x3.
+    bad = graph.call_function(torch.reshape, (a, (3, 3)))
+    graph.output(bad)
+    gm = fx.GraphModule(root, graph)
+
+    assert fold_constants(gm) == []
+    assert any(
+        node.op == "call_function" and node.target is torch.reshape
+        for node in gm.graph.nodes
+    )
+
+
+def test_fold_transposed_conv_bn_refuses_mixed_device_affine() -> None:
+    """A meta-device affine cannot be folded into a materialised CPU weight."""
+    torch.manual_seed(115)
+    conv = nn.ConvTranspose2d(4, 8, 3, padding=1)
+    bn = nn.BatchNorm2d(8)
+    bn.weight = nn.Parameter(torch.empty(8, device="meta"))
+    bn.bias = nn.Parameter(torch.empty(8, device="meta"))
+    model = nn.Sequential(conv, bn).eval()
+    gm = fx.symbolic_trace(model)
+
+    # The BatchNorm still owns CPU running statistics, so it is not entirely a
+    # meta module; only its affine parameters disagree with the conv weight.
+    assert any(t.is_meta for t in bn.parameters())
+    assert any(t.device.type == "cpu" for t in bn.buffers())
+    assert fold_affine_norms(gm) == []
+    assert isinstance(gm.get_submodule("0"), nn.ConvTranspose2d)
+    assert isinstance(gm.get_submodule("1"), nn.BatchNorm2d)
+
+
+def test_fold_norms_skips_batchnorm_calls_without_a_node_input() -> None:
+    """A BatchNorm invocation with no tensor node operand is not foldable."""
+    root = nn.Module()
+    root.add_module("bn", nn.BatchNorm2d(4).eval())
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    graph.call_module("bn", ())
+    graph.output(x)
+    gm = fx.GraphModule(root, graph)
+
+    assert fold_affine_norms(gm) == []
+    assert isinstance(gm.get_submodule("bn"), nn.BatchNorm2d)
