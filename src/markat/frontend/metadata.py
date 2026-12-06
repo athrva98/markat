@@ -16,7 +16,7 @@ from torch.fx.passes.shape_prop import ShapeProp
 import torch.nn as nn
 import torch.nn.functional as F
 
-from markat.ir.ops_registry import lookup_op
+from markat.ir.ops_registry import GRID_SAMPLE_TARGETS, lookup_op
 
 
 def resolve_attr(gm: fx.GraphModule, target: str) -> Any:
@@ -472,7 +472,7 @@ def _propagate_shapes_from_seeds(
                     else None
                 )
                 node.meta["markat_dtype"] = dt0
-            elif node.target is F.grid_sample:
+            elif node.target in GRID_SAMPLE_TARGETS:
                 node.meta["markat_shape"] = (
                     _grid_sample_output_shape(s0, s1) if s0 is not None else None
                 )

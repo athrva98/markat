@@ -21,7 +21,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from markat.config import HardwareProfile
-from markat.ir.ops_registry import lookup_op
+from markat.ir.ops_registry import GRID_SAMPLE_TARGETS, lookup_op
 from markat.report import GraphStats
 
 
@@ -402,7 +402,7 @@ class RooflineCostModel:
             target_name = getattr(node.target, "__name__", str(node.target))
             if node.target is F.interpolate or target_name == "interpolate":
                 flops = _interpolate_flops(node, out_shape, resolved)
-            elif node.target is F.grid_sample or target_name == "grid_sample":
+            elif node.target in GRID_SAMPLE_TARGETS:
                 flops = _grid_sample_flops(out_shape, resolved)
             elif op_name in ("matmul", "mm", "bmm", "addmm"):
                 if op_name == "addmm" and len(in_shapes) >= 3:

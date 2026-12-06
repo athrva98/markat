@@ -11,7 +11,9 @@ import torch.fx as fx
 import torch.nn as nn
 import torch.nn.functional as F
 
+from markat.frontend.ingest import ingest_model
 from markat.frontend.metadata import propagate_metadata
+from markat.ir.ops_registry import GRID_SAMPLE_TARGETS
 from markat.robotics.multistream import (
     _grid_sample_group_key,
     _grid_sample_options,
@@ -660,3 +662,101 @@ def test_grid_sample_refuses_when_insertion_would_cross_a_consumer() -> None:
     propagate_metadata(gm, tuple(inputs))
     assert vectorize_isomorphic_streams(gm) == []
     assert len(_grid_sample_calls(gm)) == 2
+
+
+def _aten_grid_sampler_spelling() -> object | None:
+    """The generic ATen grid_sampler overload torch.export emits, or None."""
+    packet = getattr(torch.ops.aten, "grid_sampler", None)
+    return getattr(packet, "default", None) if packet is not None else None
+
+
+def test_exported_aten_grid_sampler_vectorizes_like_eager() -> None:
+    """A torch.export graph carrying aten.grid_sampler lands on the same path.
+
+    ``torch.export`` records the grid sampler as an ATen overload with integer
+    interpolation/padding modes instead of ``F.grid_sample``; exported VLA
+    models must reach the isomorphic-vectorization rewrite unchanged.
+    """
+    torch.manual_seed(3)
+    aten_sampler = _aten_grid_sampler_spelling()
+    assert aten_sampler is not None, "torch build lacks aten::grid_sampler.default"
+
+    example_inputs = tuple(_camera_inputs(2))
+    ep = torch.export.export(_TwoCameraStreams().eval(), example_inputs, strict=False)
+    gm = ingest_model(ep)
+    assert len(_grid_sample_calls(gm)) == 0  # the eager spelling is gone
+    exported_samplers = [
+        n
+        for n in gm.graph.nodes
+        if n.op == "call_function" and n.target in GRID_SAMPLE_TARGETS
+    ]
+    assert len(exported_samplers) == 2
+    assert all(n.target is aten_sampler for n in exported_samplers)
+
+    propagate_metadata(gm, example_inputs)
+    with torch.no_grad():
+        ref = gm(*example_inputs)
+
+    events = vectorize_isomorphic_streams(gm)
+    assert [event.rule_name for event in events] == [
+        "isomorphic_grid_sample_vectorization"
+    ]
+    merged = [
+        n
+        for n in gm.graph.nodes
+        if n.op == "call_function" and n.target in GRID_SAMPLE_TARGETS
+    ]
+    assert len(merged) == 1
+    # The batched call keeps the ATen spelling and integer mode arguments.
+    assert merged[0].target is aten_sampler
+    assert merged[0].args[2:] == (0, 0, False)
+    assert merged[0].meta["markat_shape"] == (4, 3, 5, 6)
+    with torch.no_grad():
+        torch.testing.assert_close(ref, gm(*example_inputs), atol=1e-5, rtol=1e-5)
+
+
+def test_exported_aten_grid_sampler_costs_work_proportional() -> None:
+    """The ATen spelling prices through the grid-sample formula, not fallback."""
+    from markat.cost_model import RooflineCostModel
+
+    torch.manual_seed(3)
+    example_inputs = tuple(_camera_inputs(2))
+    ep = torch.export.export(_TwoCameraStreams().eval(), example_inputs, strict=False)
+    gm = ingest_model(ep)
+    propagate_metadata(gm, example_inputs)
+    sampler = next(
+        n
+        for n in gm.graph.nodes
+        if n.op == "call_function" and n.target in GRID_SAMPLE_TARGETS
+    )
+    flops, _ = RooflineCostModel().estimate_node_cost(sampler, {})
+    assert flops == 8.0 * 2 * 3 * 5 * 6
+
+
+def test_exported_aten_grid_sampler_refuses_mismatched_options() -> None:
+    """Integer-mode ATen calls with different options stay unmerged."""
+    torch.manual_seed(3)
+
+    class MixedModes(nn.Module):
+        def forward(
+            self, a: torch.Tensor, ga: torch.Tensor, b: torch.Tensor, gb: torch.Tensor
+        ) -> torch.Tensor:
+            return F.grid_sample(a, ga, align_corners=False) + F.grid_sample(
+                b, gb, mode="nearest", align_corners=False
+            )
+
+    example_inputs = tuple(_camera_inputs(2))
+    ep = torch.export.export(MixedModes().eval(), example_inputs, strict=False)
+    gm = ingest_model(ep)
+    propagate_metadata(gm, example_inputs)
+    assert vectorize_isomorphic_streams(gm) == []
+    assert (
+        len(
+            [
+                n
+                for n in gm.graph.nodes
+                if n.op == "call_function" and n.target in GRID_SAMPLE_TARGETS
+            ]
+        )
+        == 2
+    )

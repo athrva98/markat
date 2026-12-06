@@ -54,7 +54,7 @@ import torch.fx as fx
 import torch.nn as nn
 import torch.nn.functional as F
 
-__all__ = ["OP_REGISTRY", "OpDescriptor", "lookup_op"]
+__all__ = ["GRID_SAMPLE_TARGETS", "OP_REGISTRY", "OpDescriptor", "lookup_op"]
 
 #: Shape handed to the metadata callables; ``None`` marks an unknown shape.
 ShapeArg = tuple[int, ...] | None
@@ -627,6 +627,25 @@ _MODULE_TARGETS: Final[Mapping[type[nn.Module], OpDescriptor]] = MappingProxyTyp
         for descriptor in _OP_DESCRIPTORS
         for module_type in descriptor.module_targets
     }
+)
+
+#: Every spelling of the grid-sampler op: eager ``F.grid_sample`` plus the
+#: ATen overloads ``torch.export`` emits (the generic ``grid_sampler``
+#: composite with integer interpolation/padding modes, and the rank-specific
+#: ``grid_sampler_2d``/``grid_sampler_3d`` forms). Resolved defensively so a
+#: build without an overload registers the remaining spellings. The metadata
+#: propagator, the cost model, and the multi-stream vectorizer key on this
+#: tuple so exported VLA graphs route into the same grid-sample path as
+#: eager ``F.grid_sample`` calls.
+GRID_SAMPLE_TARGETS: Final[tuple[Any, ...]] = tuple(
+    target
+    for target in (
+        F.grid_sample,
+        _aten_overload("grid_sampler", "default"),
+        _aten_overload("grid_sampler_2d", "default"),
+        _aten_overload("grid_sampler_3d", "default"),
+    )
+    if target is not None
 )
 
 
