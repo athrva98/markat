@@ -4,6 +4,11 @@
 """Markat v0.2: Algebraic, structural, Robotics/AV, and target-aware PyTorch-to-ONNX/QDQ compiler."""
 
 from markat.backends.profiles import QDQDialect, TargetBackendProfile
+from markat.benchmark import (
+    BenchmarkResult,
+    benchmark_onnx_artifact,
+    benchmark_simplified,
+)
 from markat.config import (
     AlgebraicConfig,
     HardwareProfile,
@@ -66,6 +71,7 @@ __version__ = "0.2.0"
 
 __all__ = [
     "AlgebraicConfig",
+    "BenchmarkResult",
     "BisectResult",
     "BisectSelection",
     "BlockDiagonalLinear",
@@ -103,6 +109,8 @@ __all__ = [
     "TargetBackendProfile",
     "apply_hadamard_lowrank_smoothing",
     "apply_smoothquant_migration",
+    "benchmark_onnx_artifact",
+    "benchmark_simplified",
     "bisect_regression",
     "build_block_hadamard",
     "export_hoisted_bundle",

@@ -306,9 +306,16 @@ python -m markat.cli --demo --seq-len 512
 python -m markat.cli --demo-robotics --steps 10
 python -m markat.cli --demo --seq-len 256 --min-sqnr 30
 python -m markat.cli bisect policy.pt --threshold 30 --example-inputs 1,16,7
+python -m markat.cli benchmark model.onnx --warmup 10 --iters 50
 ```
 
 The demos build representative Transformer and four-camera DiT policies, run the full pipeline, and print graph statistics, quantization decisions, parity, and per-tick timings. Timings are single-machine measurements, not hardware benchmarks. The `bisect` subcommand loads a full `torch.save(model, path)` checkpoint and reports the isolated rewrite or layer, the evaluation count, and the search history.
+
+## Measured benchmarks
+
+`markat benchmark <artifact.onnx>` loads the written artifact with ONNX Runtime on the CPU execution provider, runs the warmup iterations, then times each `session.run` call with `time.perf_counter` and prints the p50/p95/p99/mean latency, the artifact size, and the markat/torch/onnxruntime versions. The same measurement is available as `markat.benchmark_onnx_artifact(path_or_proto, example_inputs, providers=("CPUExecutionProvider",), warmup=10, iters=50)`. Inputs may be a single tensor, a tuple in session-input order, or a dict keyed by input name; pass the artifact *path* (not an in-memory proto) when weights live in an external `.onnx.data` sidecar. `markat.benchmark_simplified(graph, example_inputs)` is a convenience wrapper that exports with default settings and then measures.
+
+A result is a record of what this machine did in this run: provider, device metadata (platform/processor/cpu capability, best-effort), iteration counts, measured percentiles, artifact bytes, fusion counts when supplied from an export report, UTC timestamp, and versions. Nothing is estimated from the cost model.
 
 ## Testing
 
@@ -316,7 +323,9 @@ The demos build representative Transformer and four-camera DiT policies, run the
 python -m pytest -q --cov=markat --cov-branch --cov-report=term-missing
 ```
 
-The suite contains **660 tests** and reports **97.6% branch coverage** locally. CI runs it on Linux with Python 3.10 and 3.12 and on Windows with Python 3.12, publishes the per-module table to the job summary, and uploads `coverage.xml`. `[tool.coverage.report] fail_under` is the ratchet floor; raise it as the suite grows. A `policy` job enforces the floor, rejects new skip/xfail markers and workflow bypasses, and requires tests for executable source changes; the Linux Python 3.12 job enforces 95% patch coverage with `diff-cover`.
+The suite contains **688 tests** and reports **97.7% branch coverage** locally. CI runs it on Linux with Python 3.10 and 3.12 and on Windows with Python 3.12, publishes the per-module table to the job summary, and uploads `coverage.xml`. `[tool.coverage.report] fail_under` is the ratchet floor; raise it as the suite grows. A `policy` job enforces the floor, rejects new skip/xfail markers and workflow bypasses, and requires tests for executable source changes; the Linux Python 3.12 job enforces 95% patch coverage with `diff-cover`.
+
+`tests/test_ort_execution_gate.py` is the MKT-107 CI execution gate. Every required test job loads representative Markat artifacts into ONNX Runtime, executes them, and asserts numerical parity: FP32 ResNet-18/ConvNeXt-Tiny/ViT-B/32, static INT8 ResNet-18 (with the fused-kernel audit), a single dynamic-batch MLP served at B=1/4/8, and the combined `cond` + bounded `scan` model for both predicate outcomes. Structural audits and `verify_ort=False` do not satisfy the gate.
 
 What the tests cover:
 
@@ -338,6 +347,8 @@ What the tests cover:
 - real torchvision architectures (ResNet-18, ConvNeXt-Tiny, ViT-B/32, random weights) locked in as checked-in optimized-graph goldens with numerical parity checks;
 - node provenance lineage across canonicalization, identity cleanup, folding, fusion, e-graph splicing, and quantization, including stack-trace parsing and erased-node history propagation;
 - fault bisection over a 64-item pipeline with one synthetic fault (8-evaluation acceptance bound), no-violation and no-item fallbacks, monotonic and non-monotonic metrics, budget exhaustion, selective replay, and the `markat bisect` CLI;
+- the measured benchmark harness: percentile ordering and non-negativity, environment/version fields, structural determinism across two runs, tensor/tuple/dict input plumbing, external-data artifacts measured from their path (and rejected in-memory), invalid-argument and missing-artifact paths, the convenience export wrapper, and the `markat benchmark` CLI;
+- the ORT execution gate: ONNX Runtime loads and runs FP32 ResNet-18/ConvNeXt-Tiny/ViT-B/32, static INT8 ResNet-18, a dynamic-batch MLP at several batch sizes, and the `cond` + bounded `scan` model for both branches, with numerical parity in every required job;
 - the CLI entry points.
 
 ## Limitations
@@ -357,6 +368,7 @@ What the tests cover:
 ```text
 src/markat/
   backends/       target profiles and QDQ dialects
+  benchmark/      measured ONNX Runtime latency harness
   calibration/    activation, mask, and sensitivity profiling
   diagnostics/    node provenance lineage and automatic fault bisection
   egraph/         e-graph core, rewrite rules, lifting/extraction
