@@ -50,6 +50,7 @@
 
 pub mod egraph;
 pub mod ematching;
+pub mod extract_dag;
 pub mod fastmap;
 pub mod rules;
 pub mod saturation;
@@ -67,6 +68,7 @@ mod python_api {
 
     use crate::egraph::{Attr, ClassMeta, Dim, EGraph, ENode};
     use crate::ematching::{ematch, Pattern, Subst};
+    use crate::extract_dag::{Island, NodeSpec};
     use crate::rules::{pattern_for, RULE_NAMES};
     use crate::saturation::{saturate, saturate_step};
 
@@ -74,6 +76,9 @@ mod python_api {
     type PyClassMeta = (Option<PyObject>, Option<String>, bool, Option<f64>);
     /// Python-facing e-node tuple: `(op, canonical child ids, attrs)`.
     type PyNode = (String, Vec<usize>, Vec<PyObject>);
+    /// Python-facing DAG-extraction result: selection, mode, exactness, cost,
+    /// root bound, and the greedy fallback's cost.
+    type PyDagSolution = (Vec<Option<usize>>, String, bool, f64, f64, f64);
     /// Python-facing snapshot entry: class id, metadata, and e-nodes.
     type PyClassSnapshot = (
         usize,
@@ -431,10 +436,84 @@ mod python_api {
         }
     }
 
+    /// Minimum-cost acyclic (single-payment) DAG extraction over an island.
+    ///
+    /// The island is the exact input the pure-Python reference builds in
+    /// `markat.egraph.extract.build_island`: dense e-class indices, one entry
+    /// per candidate e-node with its work cost, distinct children, children in
+    /// reference order, and the root e-class indices. Returning the selection
+    /// (one e-node index per materialised class, `None` otherwise) together
+    /// with the search provenance makes the two engines directly comparable.
+    #[pyfunction]
+    #[pyo3(signature = (num_classes, node_classes, node_costs, node_children, node_refs, roots, max_exact_nodes, budget_seconds))]
+    #[allow(clippy::too_many_arguments)]
+    fn extract_dag(
+        py: Python<'_>,
+        num_classes: usize,
+        node_classes: Vec<usize>,
+        node_costs: Vec<f64>,
+        node_children: Vec<Vec<usize>>,
+        node_refs: Vec<Vec<usize>>,
+        roots: Vec<usize>,
+        max_exact_nodes: usize,
+        budget_seconds: f64,
+    ) -> PyResult<PyDagSolution> {
+        let count = node_classes.len();
+        if node_costs.len() != count || node_children.len() != count || node_refs.len() != count {
+            return Err(PyValueError::new_err(
+                "extract_dag island arrays must have equal length",
+            ));
+        }
+        let mut nodes = Vec::with_capacity(count);
+        for index in 0..count {
+            let class = node_classes[index];
+            if class >= num_classes {
+                return Err(PyValueError::new_err(format!(
+                    "e-node {index} belongs to unknown e-class {class}"
+                )));
+            }
+            for &child in node_children[index].iter().chain(node_refs[index].iter()) {
+                if child >= num_classes {
+                    return Err(PyValueError::new_err(format!(
+                        "e-node {index} references unknown e-class {child}"
+                    )));
+                }
+            }
+            nodes.push(NodeSpec {
+                class,
+                cost: node_costs[index],
+                children: node_children[index].clone(),
+                refs: node_refs[index].clone(),
+            });
+        }
+        for &root in &roots {
+            if root >= num_classes {
+                return Err(PyValueError::new_err(format!(
+                    "root references unknown e-class {root}"
+                )));
+            }
+        }
+        let island = Island::new(num_classes, nodes, roots);
+        // The search never calls back into Python, so release the GIL for its
+        // whole duration.
+        let solution = py.allow_threads(move || {
+            crate::extract_dag::solve_island(&island, budget_seconds, max_exact_nodes)
+        });
+        Ok((
+            solution.selection,
+            solution.mode.name().to_string(),
+            solution.exact,
+            solution.total,
+            solution.bound,
+            solution.greedy_total,
+        ))
+    }
+
     /// Python extension module entry point.
     #[pymodule]
     fn _egraph_rs(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.add_class::<RustEGraph>()?;
+        module.add_function(wrap_pyfunction!(extract_dag, module)?)?;
         module.add("__version__", env!("CARGO_PKG_VERSION"))?;
         Ok(())
     }
