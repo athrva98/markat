@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 from pathlib import Path
 from typing import Any
 
@@ -29,7 +30,7 @@ from markat.quantization.ops import (
     StaticINT8QDQLinear,
 )
 
-from _ort_host_probe import ort_cosine_floor, ort_sqnr_floor
+from _ort_host_probe import describe_host, ort_cosine_floor, ort_sqnr_floor
 
 
 def _shared_qdq_graph(
@@ -291,8 +292,16 @@ def test_resnet18_static_int8_fuses_on_tensorrt_profile() -> None:
     # the gate still catches a broken export: the pre-fix clipping signature
     # was ~0 dB-equivalent garbage, while a correct graph keeps cosine >= 0.97
     # on every host.
-    assert onnx_report.ort_fidelity.sqnr_db > ort_sqnr_floor(20.0, 10.0)
-    assert onnx_report.ort_fidelity.cosine_similarity > ort_cosine_floor(0.99, 0.97)
+    assert onnx_report.ort_fidelity.sqnr_db > ort_sqnr_floor(20.0, 10.0), (
+        f"INT8 ORT SQNR below floor [artifact_sha256="
+        f"{hashlib.sha256(proto.SerializeToString()).hexdigest()[:16]} "
+        f"{describe_host()}]"
+    )
+    assert onnx_report.ort_fidelity.cosine_similarity > ort_cosine_floor(0.99, 0.97), (
+        f"INT8 ORT cosine below floor [artifact_sha256="
+        f"{hashlib.sha256(proto.SerializeToString()).hexdigest()[:16]} "
+        f"{describe_host()}]"
+    )
 
     _assert_no_bfloat16_conv(gm, proto)
 
@@ -322,7 +331,11 @@ def test_generic_profile_exports_portable_qdq_without_raising() -> None:
     # ``require_fused_int8`` cannot turn a remaining Q/DQ boundary into an error.
     assert "unfused_qdq_around_quantized" in onnx_report.fusion_audit
     assert onnx_report.ort_fidelity is not None
-    assert onnx_report.ort_fidelity.cosine_similarity > _ort_cosine_floor()
+    assert onnx_report.ort_fidelity.cosine_similarity > _ort_cosine_floor(), (
+        f"INT8 ORT cosine below floor [artifact_sha256="
+        f"{hashlib.sha256(proto.SerializeToString()).hexdigest()[:16]} "
+        f"{describe_host()}]"
+    )
     _assert_no_bfloat16_conv(gm, proto)
 
 

@@ -4,10 +4,12 @@ ORT's MLAS kernel for QLinearConv selects its integer SIMD dispatch from the
 host CPU. The exported artifact is bit-identical either way (structure and
 artifact-bytes are asserted separately); only the kernel's numeric error
 differs. Measured on this repo's CI matrix with the identical artifact and
-ORT 1.32.0: ~29-33 dB SQNR on VNNI-class dispatch, ~12.6 dB on hosts without
-it. CPU-flag detection (numpy __cpu_features__, /proc/cpuinfo) proved
-unreliable across platforms and numpy versions, so the probe measures the
-kernel directly instead of inferring from CPU advertising.
+ORT 1.32.0: ~30-33 dB SQNR on exact-accumulation dispatch, ~12.6 dB on
+drift-class hosts (an order of magnitude larger max-abs error, matching a
+saturating or narrow-accumulator kernel rather than rounding noise). CPU-flag
+detection (numpy __cpu_features__, /proc/cpuinfo) proved unreliable across
+platforms and numpy versions, so the probe measures the kernel directly
+instead of inferring from CPU advertising.
 
 The probe is a self-contained QLinearConv graph with fixed seeded weights,
 independent of markat, so a markat regression can never mask the probe.
@@ -20,18 +22,22 @@ import functools
 _HIGH_QUALITY_SQNR_DB = 22.0
 """Classification threshold between dispatch classes.
 
-Drift-class hosts measure ~12.6 dB on the probe and VNNI-class hosts
-~29 dB or more (matching the parity floors below), so 22 dB separates the
-classes with margin on both sides.
+The probe's accumulation depth (256/512-channel 3x3 convs, chained 4x) puts
+per-output partial sums at the resnet artifact's depth, where the two known
+MLAS dispatch classes separate widely: exact int32 accumulation measures
+~40 dB on the probe, while drift-class kernels (measured an order of
+magnitude worse on the resnet artifact, 12.6 dB vs 32 dB) land far below.
+22 dB sits in the middle of that gap.
 """
 
 
 def _probe_sqnr_db() -> float:
     """SQNR of a fixed chained-QLinearConv graph against its exact reference.
 
-    Three back-to-back QLinearConv nodes with int8 outputs mirror the fused
-    conv chains the exporter emits; single-node probes do not separate the
-    dispatch classes as cleanly.
+    Back-to-back QLinearConv nodes with int8 outputs mirror the fused conv
+    chains the exporter emits, with channel widths stepping up to 512 so the
+    per-output partial sums reach the resnet artifact's accumulation depth —
+    that depth is where the MLAS dispatch classes separate.
     """
     import numpy as np
     import onnx
@@ -39,12 +45,16 @@ def _probe_sqnr_db() -> float:
     import torch
 
     rng = np.random.default_rng(1234)
-    oc, ic, k, hw = 64, 64, 3, 12
-    depth = 3
-    w_int8 = rng.integers(-100, 100, size=(depth, oc, ic, k, k)).astype(np.int8)
-    x_int8 = rng.integers(-110, 110, size=(1, ic, hw, hw)).astype(np.int8)
+    k, hw = 3, 12
+    channels = (256, 256, 512, 512)
+    depth = len(channels)
+    w_int8 = [
+        rng.integers(-100, 100, size=(oc, ic, k, k)).astype(np.int8)
+        for oc, ic in zip(channels, (channels[0],) + channels[:-1])
+    ]
+    x_int8 = rng.integers(-110, 110, size=(1, channels[0], hw, hw)).astype(np.int8)
     sx, sw = 0.02, 0.01
-    biases_f = (rng.standard_normal((depth, oc)) * 0.1).astype(np.float32)
+    biases_f = [(rng.standard_normal(oc) * 0.1).astype(np.float32) for oc in channels]
 
     # Exact float reference for the chain (each stage: conv + dequant-bias).
     x_f = torch.from_numpy(x_int8.astype(np.float32)) * sx
@@ -81,24 +91,45 @@ def _probe_sqnr_db() -> float:
         nodes.append(
             onnx.helper.make_node(
                 "QLinearConv",
-                ["x" if d == 0 else f"h{d - 1}", "xs" if d == 0 else f"ys{d - 1}", "xz", f"w{d}", f"ws{d}", "wz", f"ys{d}", "yz", f"b{d}"],
+                [
+                    "x" if d == 0 else f"h{d - 1}",
+                    "xs" if d == 0 else f"ys{d - 1}",
+                    "xz",
+                    f"w{d}",
+                    f"ws{d}",
+                    "wz",
+                    f"ys{d}",
+                    "yz",
+                    f"b{d}",
+                ],
                 [out],
                 pads=[1, 1, 1, 1],
             )
         )
         initializers.extend(
             [
-                onnx.helper.make_tensor(f"w{d}", onnx.TensorProto.INT8, list(w_int8[d].shape), w_int8[d].flatten()),
+                onnx.helper.make_tensor(
+                    f"w{d}", onnx.TensorProto.INT8, list(w_int8[d].shape), w_int8[d].flatten()
+                ),
                 onnx.helper.make_tensor(f"ws{d}", onnx.TensorProto.FLOAT, [], [np.float32(sw)]),
                 onnx.helper.make_tensor(f"ys{d}", onnx.TensorProto.FLOAT, [], [np.float32(sy_scales[d])]),
-                onnx.helper.make_tensor(f"b{d}", onnx.TensorProto.INT32, [oc], np.round(biases_f[d] / (in_scale * sw)).astype(np.int32).flatten()),
+                onnx.helper.make_tensor(
+                    f"b{d}",
+                    onnx.TensorProto.INT32,
+                    [channels[d]],
+                    np.round(biases_f[d] / (in_scale * sw)).astype(np.int32).flatten(),
+                ),
             ]
         )
     graph = onnx.helper.make_graph(
         nodes,
         "mlas_probe",
         [onnx.helper.make_tensor_value_info("x", onnx.TensorProto.INT8, list(x_int8.shape))],
-        [onnx.helper.make_tensor_value_info("y", onnx.TensorProto.INT8, list(x_int8.shape[:2] + (hw, hw)))],
+        [
+            onnx.helper.make_tensor_value_info(
+                "y", onnx.TensorProto.INT8, [1, channels[-1], hw, hw]
+            )
+        ],
         initializers,
     )
     model = onnx.helper.make_model(graph, opset_imports=[onnx.helper.make_opsetid("", 13)])
@@ -130,3 +161,21 @@ def ort_sqnr_floor(strict: float, relaxed: float) -> float:
 def ort_cosine_floor(strict: float, relaxed: float) -> float:
     """INT8 ORT-parity cosine floor, qualified like :func:`ort_sqnr_floor`."""
     return strict if _mlas_quality_class() == "high" else relaxed
+
+
+def describe_host() -> str:
+    """One-line evidence string for assert messages and CI logs."""
+    try:
+        import onnxruntime
+
+        ort_version = onnxruntime.__version__
+    except Exception:  # pragma: no cover - diagnostics only
+        ort_version = "unknown"
+    try:
+        probe_value = f"{_probe_sqnr_db():.2f}"
+    except Exception as exc:  # pragma: no cover - diagnostics only
+        probe_value = f"error: {exc}"
+    return (
+        f"mlas_class={_mlas_quality_class()} probe_sqnr_db={probe_value} "
+        f"onnxruntime={ort_version}"
+    )

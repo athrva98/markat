@@ -207,8 +207,12 @@ def test_resnet18_static_int8_ort_execution_fusion_and_parity(tmp_path: Path) ->
     # asserted above); only MLAS QLinearConv accumulation differs between
     # dispatch classes. The floors are qualified by a direct measurement of
     # the kernel (tests/_ort_host_probe.py) instead of CPU-flag inference.
-    assert _sqnr_db(expected, candidate) >= ort_sqnr_floor(20.0, 10.0)
-    assert _cosine(expected, candidate) >= ort_cosine_floor(0.99, 0.97)
+    assert _sqnr_db(expected, candidate) >= ort_sqnr_floor(20.0, 10.0), (
+        f"INT8 ORT SQNR below floor [{describe_host()}]"
+    )
+    assert _cosine(expected, candidate) >= ort_cosine_floor(0.99, 0.97), (
+        f"INT8 ORT cosine below floor [{describe_host()}]"
+    )
 
 
 class _DynamicMLP(nn.Module):

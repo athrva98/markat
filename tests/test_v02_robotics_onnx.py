@@ -11,7 +11,7 @@ import torch.nn.functional as F
 import markat
 from markat.cli import _DemoMultiCamDiTPolicy
 
-from _ort_host_probe import ort_sqnr_floor
+from _ort_host_probe import describe_host, ort_sqnr_floor
 
 
 def _int8_sqnr_floor(strict: float = 45.0) -> float:
@@ -97,7 +97,9 @@ def test_multicam_stream_zipper_and_conv_bn_qdq() -> None:
     assert onnx_rep.ort_fidelity is not None
     # ORT QLinearConv accumulation drifts on non-VNNI CI hosts; the exported
     # artifact is identical everywhere (see test_fused_int8_export.py).
-    assert onnx_rep.ort_fidelity.sqnr_db > _int8_sqnr_floor()
+    assert onnx_rep.ort_fidelity.sqnr_db > _int8_sqnr_floor(), (
+        f"INT8 ORT SQNR below floor [{describe_host()}]"
+    )
 
 
 def test_dit_flow_matching_loop_hoisting_and_onnx_bundle(tmp_path: Path) -> None:
@@ -150,7 +152,9 @@ def test_dit_flow_matching_loop_hoisting_and_onnx_bundle(tmp_path: Path) -> None
     assert bundle.scene_export_report.is_zero_fallback_single_partition
     assert bundle.step_export_report.is_zero_fallback_single_partition
     assert bundle.ort_rollout_fidelity is not None
-    assert bundle.ort_rollout_fidelity.sqnr_db > _int8_sqnr_floor(50.0)
+    assert bundle.ort_rollout_fidelity.sqnr_db > _int8_sqnr_floor(50.0), (
+        f"INT8 rollout ORT SQNR below floor [{describe_host()}]"
+    )
 
 
 def test_target_backend_fmha_guard_and_surgical_plugin_export() -> None:
@@ -281,4 +285,6 @@ def test_smoothquant_outlier_migration_and_qnn_asymmetric_qdq() -> None:
     _, qnn_onnx_rep = markat.export_onnx(gm_qnn, cal[0], target_backend=qnn, strict_single_partition=True)
     assert qnn_onnx_rep.is_zero_fallback_single_partition
     assert qnn_onnx_rep.ort_fidelity is not None
-    assert qnn_onnx_rep.ort_fidelity.sqnr_db > _int8_sqnr_floor()
+    assert qnn_onnx_rep.ort_fidelity.sqnr_db > _int8_sqnr_floor(), (
+        f"QNN INT8 ORT SQNR below floor [{describe_host()}]"
+    )
