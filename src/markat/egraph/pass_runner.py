@@ -175,26 +175,28 @@ def _fixed_selection_cost(
     ``cost_fn`` and every reachable e-class is counted once. This is the cost of
     the artifact that would actually be spliced, not the endpoint-optimal
     alternative that happens to be equivalent.
-    """
-    memo: dict[int, float] = {}
 
-    def visit(cid: int) -> float:
-        root = eg.find(cid)
-        if root in memo:
-            return memo[root]
+    Each materialised e-class is paid exactly once even when several parents
+    reference it, because the splicer emits one FX node per e-class (MKT-203).
+    The previous implementation summed the memoised subtree cost once per parent
+    edge, which priced a shared sub-expression several times and could reject a
+    rewrite whose emitted artifact was actually cheaper.
+    """
+    visited: set[int] = set()
+    total = 0.0
+    stack = [eg.find(cid) for cid in sink_classes]
+    while stack:
+        root = stack.pop()
+        if root in visited:
+            continue
+        visited.add(root)
         entry = selection.get(root)
         if entry is None:
-            memo[root] = 0.0
-            return 0.0
+            continue
         _, enode = entry
-        total = float(cost_fn(enode, eg))
-        for arg in enode.args:
-            total += visit(arg)
-        memo[root] = total
-        return total
-
-    roots = {eg.find(cid) for cid in sink_classes}
-    return sum(visit(root) for root in roots)
+        total += float(cost_fn(enode, eg))
+        stack.extend(eg.find(arg) for arg in enode.args)
+    return total
 
 
 def _rewrite_is_cost_monotone(
@@ -795,8 +797,12 @@ def run_egraph_simplification(
 
     # Extract the pre artifact once at the typical binding, then price that
     # fixed selection (not a re-extracted endpoint optimum) at every sample.
-    pre_best = eg.extract_best(_make_enode_cost_fn(cost_model, typical_bindings))
+    # The sink classes are the extraction roots: only their closure is
+    # materialised, and shared e-classes inside it are paid once (MKT-203).
     pre_sink_classes = [eg.find(fx_to_cid[sink]) for sink in sink_nodes]
+    pre_best = eg.extract_best(
+        _make_enode_cost_fn(cost_model, typical_bindings), roots=pre_sink_classes
+    )
     pre_costs: dict[BindingKey, float] = {
         key: _fixed_selection_cost(
             pre_best,
@@ -821,8 +827,10 @@ def run_egraph_simplification(
 
     # The post artifact is the single typical-optimal extraction that will be
     # spliced; price exactly that selection at every sampled binding.
-    post_best = eg.extract_best(_make_enode_cost_fn(cost_model, typical_bindings))
     post_sink_classes = [eg.find(fx_to_cid[sink]) for sink in sink_nodes]
+    post_best = eg.extract_best(
+        _make_enode_cost_fn(cost_model, typical_bindings), roots=post_sink_classes
+    )
     post_costs: dict[BindingKey, float] = {
         key: _fixed_selection_cost(
             post_best,
