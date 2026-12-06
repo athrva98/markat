@@ -292,6 +292,11 @@ def _write_uint16_identity(tmp_path):
     model = onnx.helper.make_model(
         graph, opset_imports=[onnx.helper.make_opsetid("", 19)]
     )
+    # ORT 1.23 (the ubuntu-3.10 CI resolve) tops out at IR version 11, while a
+    # fresh `make_model` defaults to the newest IR the local onnx package
+    # knows. Pin the IR so the fixture loads identically on every ORT build;
+    # the dtype-rejection path under test never reaches a session anyway.
+    model.ir_version = 10
     artifact = tmp_path / "uint16_identity.onnx"
     onnx.save(model, artifact)
     return artifact
