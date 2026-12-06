@@ -31,6 +31,11 @@ from markat.ir.weight_store import (
     share_storage,
 )
 from markat.quantization import planner
+from markat.quantization.ops import (
+    HalfPrecisionConv2d,
+    HalfPrecisionLinear,
+    build_quantized_module,
+)
 from markat.quantization.planner import run_mixed_precision_quantization
 from markat.quantization.smoothing import (
     apply_hadamard_lowrank_smoothing,
@@ -451,6 +456,36 @@ def test_hadamard_materializes_ownership_for_submodule_on_cow_clone() -> None:
     assert torch.equal(low_rank.proj_up.weight, before_up)
     with torch.no_grad():
         assert torch.allclose(reference, clone.block(x), atol=1e-5)
+
+
+def test_quantized_replacements_share_same_dtype_source_storage() -> None:
+    """Half-precision replacement aliases the source weight when the dtype already matches.
+
+    The module docstring promises that brand-new modules need no
+    ``own_module`` step; these replacements are the exception, so the aliasing
+    contract is pinned here: same-dtype sources share one allocation (a write
+    through the replacement reaches the caller), converted sources do not,
+    and FP32 returns the module itself.
+    """
+    torch.manual_seed(70)
+    lin16 = nn.Linear(6, 4, dtype=torch.float16)
+    lin_q = HalfPrecisionLinear(lin16, scheme=QuantScheme.FP16)
+    assert share_storage(lin_q.qweight, lin16.weight)
+    with torch.no_grad():
+        lin_q.qweight[0, 0] = 123.0
+    assert float(lin16.weight[0, 0]) == 123.0
+
+    conv16 = nn.Conv2d(3, 5, 3, dtype=torch.float16)
+    conv_q = HalfPrecisionConv2d(conv16, scheme=QuantScheme.FP16)
+    assert share_storage(conv_q.qweight, conv16.weight)
+
+    # Converting the dtype allocates fresh storage instead.
+    lin32 = nn.Linear(6, 4)
+    converted = HalfPrecisionLinear(lin32, scheme=QuantScheme.FP16)
+    assert not share_storage(converted.qweight, lin32.weight)
+
+    module = nn.Linear(6, 4)
+    assert build_quantized_module(module, QuantScheme.FP32) is module
 
 
 def test_planner_reuses_graph_modules_without_duplicating_storage(monkeypatch: pytest.MonkeyPatch) -> None:
