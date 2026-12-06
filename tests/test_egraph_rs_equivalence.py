@@ -406,6 +406,36 @@ def _random_script(seed: int) -> list[tuple[Any, ...]]:
             ops.append((kind, index, None, shape))
         index = len(pool)
         pool.append(("t", ops[-1][3]))
+
+    # Split-then-permute chains: one root axis split into two (often equal)
+    # extents and then reordered. Block identity, not extent, decides whether the
+    # slot map composes, so these chains exercise the soundness barrier.
+    split_total = rng.choice([4, 6, 8, 12, 16, 24, 36])
+    add_leaf("t", (split_total,))
+    index = len(pool) - 1
+    shape = (split_total,)
+    divisors = [dim for dim in range(2, split_total) if split_total % dim == 0]
+    first = rng.choice(divisors) if divisors else 1
+    target = (first, split_total // first)
+    ops.append(("reshape", index, (target,), target))
+    index = len(pool)
+    pool.append(("t", target))
+    shape = target
+    for _ in range(rng.randint(1, 3)):
+        if rng.random() < 0.7 and len(shape) >= 2:
+            permutation = list(range(len(shape)))
+            rng.shuffle(permutation)
+            new_shape = tuple(shape[axis] for axis in permutation)
+            ops.append(("permute", index, (tuple(permutation),), new_shape))
+        else:
+            flat = 1
+            for dim in shape:
+                flat *= dim
+            new_shape = (flat,)
+            ops.append(("flatten", index, (0, -1), new_shape))
+        index = len(pool)
+        pool.append(("t", new_shape))
+        shape = new_shape
     return ops
 
 
@@ -1019,6 +1049,54 @@ def layout_pushdown_binary_activations(eg: Any) -> None:
             ENode("transpose", (combined,), (0, 2)),
             ClassMeta(shape=(3, 2, 4), dtype=torch.float32),
         )
+
+
+def _outer_layout_node(layout_op: str, child: int) -> tuple[ENode, tuple[int, ...]]:
+    if layout_op == "transpose":
+        return ENode("transpose", (child,), (0, 2)), (4, 3, 2)
+    if layout_op == "permute":
+        return ENode("permute", (child,), ((2, 0, 1),)), (4, 2, 3)
+    return ENode("reshape", (child,), ((6, 4),)), (6, 4)
+
+
+@scenario(
+    [
+        f"layout_pushdown_{layout_op}_{ew_op}"
+        for layout_op in ("transpose", "permute", "reshape")
+        for ew_op in ("relu", "gelu", "silu", "neg", "mul", "add")
+    ]
+    + [
+        "layout_canonical_transpose",
+        "layout_canonical_permute",
+        "layout_canonical_reshape",
+    ]
+)
+def layout_pushdown_every_rule(eg: Any) -> None:
+    """All 18 pushdown rules fire on identical islands in both engines."""
+    for layout_rank, layout_op in enumerate(("transpose", "permute", "reshape")):
+        for ew_rank, ew_op in enumerate(("relu", "gelu", "silu", "neg", "mul", "add")):
+            x = _leaf(eg, f"x_{layout_rank}_{ew_rank}", (2, 3, 4))
+            if ew_op in ("mul", "add"):
+                inner_args = (x, _scalar(eg, 2.0))
+            else:
+                inner_args = (x,)
+            combined = eg.add(
+                ENode(ew_op, inner_args),
+                ClassMeta(shape=(2, 3, 4), dtype=torch.float32),
+            )
+            node, shape = _outer_layout_node(layout_op, combined)
+            eg.add(node, ClassMeta(shape=shape, dtype=torch.float32))
+    # A right-aligned broadcast constant exercises the adjusted-operand path in
+    # both engines; reshape declines it because it has no permutation.
+    for layout_rank, layout_op in enumerate(("transpose", "permute")):
+        x = _leaf(eg, f"broadcast_x_{layout_rank}", (2, 3, 4))
+        bias = _leaf(eg, f"broadcast_bias_{layout_rank}", (4,), const=True)
+        combined = eg.add(
+            ENode("mul", (x, bias)),
+            ClassMeta(shape=(2, 3, 4), dtype=torch.float32),
+        )
+        node, shape = _outer_layout_node(layout_op, combined)
+        eg.add(node, ClassMeta(shape=shape, dtype=torch.float32))
 
 
 @pytest.mark.parametrize("engine_name", ENGINE_NAMES)

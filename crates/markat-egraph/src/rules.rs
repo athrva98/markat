@@ -435,6 +435,9 @@ fn apply_layout_pushdown(
     ew_op: &str,
     binary: bool,
 ) -> Option<usize> {
+    // Resolve the matched operand before comparing it with an e-node's child,
+    // exactly like the reference rule (`x = eg.find(subst["x"])`).
+    let x = eg.find(x);
     // One pushdown per (class, rule) per saturation iteration: only the first
     // layout node and its first matching elementwise node are candidates. Every
     // further equivalent representation is reachable from the merges this fires,
@@ -449,9 +452,7 @@ fn apply_layout_pushdown(
         if inner.args.len() != 2 {
             return None;
         }
-        let y = subst_get(subst, "y")?;
-        let x = eg.find(x);
-        let y = eg.find(y);
+        let y = eg.find(subst_get(subst, "y")?);
         let inner_args = (eg.find(inner.args[0]), eg.find(inner.args[1]));
         if !((inner_args.0 == x && inner_args.1 == y) || (inner_args.0 == y && inner_args.1 == x)) {
             return None;
@@ -461,7 +462,7 @@ fn apply_layout_pushdown(
         if inner.args.len() != 1 || eg.find(inner.args[0]) != x {
             return None;
         }
-        vec![(eg.find(x), eg.find(x), true)]
+        vec![(x, x, true)]
     };
     for (main, other, main_first) in candidates {
         let Some((base, main_layout)) = class_layout(eg, main) else {
