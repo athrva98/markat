@@ -16,6 +16,8 @@ from torch.fx.passes.shape_prop import ShapeProp
 import torch.nn as nn
 import torch.nn.functional as F
 
+from markat.ir.ops_registry import GRID_SAMPLE_TARGETS, lookup_op
+
 
 def resolve_attr(gm: fx.GraphModule, target: str) -> Any:
     """Resolve a dotted attribute path on an FX GraphModule."""
@@ -168,6 +170,36 @@ def _interpolate_output_shape(
     return tuple(in_shape)
 
 
+def _flatten_output_shape(
+    in_shape: tuple[Any, ...], start_dim: Any, end_dim: Any
+) -> tuple[Any, ...] | None:
+    """Output shape of ``torch.flatten``, or ``None`` when the call is malformed.
+
+    A contiguous run ``[start_dim, end_dim]`` of the input collapses into one
+    dimension holding the product of its extents; a symbolic extent stays
+    symbolic because the product is plain multiplication. ``None`` (out-of-
+    range or non-integer bounds) leaves the caller on the input-shape fallback
+    rather than fabricating a wrong rank.
+    """
+    rank = len(in_shape)
+    if (
+        rank == 0
+        or not isinstance(start_dim, int)
+        or not isinstance(end_dim, int)
+        or isinstance(start_dim, bool)
+        or isinstance(end_dim, bool)
+    ):
+        return None
+    start = start_dim + rank if start_dim < 0 else start_dim
+    end = end_dim + rank if end_dim < 0 else end_dim
+    if start < 0 or end >= rank or start > end:
+        return None
+    flattened: Any = 1
+    for dim in in_shape[start : end + 1]:
+        flattened = flattened * dim
+    return tuple(in_shape[:start]) + (flattened,) + tuple(in_shape[end + 1 :])
+
+
 def _grid_sample_output_shape(
     in_shape: tuple[Any, ...], grid_shape: tuple[Any, ...] | None
 ) -> tuple[Any, ...]:
@@ -190,6 +222,286 @@ def _grid_sample_output_shape(
                 grid_shape[3],
             )
     return tuple(in_shape)
+
+
+def _reshape_target_dims(node: fx.Node) -> tuple[Any, ...] | None:
+    """Integer target dims of a ``view``/``reshape`` call, or ``None``.
+
+    Handles ``x.view(2, 16)``, ``x.view((2, 16))``, ``torch.reshape(x, [2, -1])``
+    and the ATen spellings (the exported shape arrives as an inline list of
+    ints). A shape carried in a traced container node cannot be read here and
+    leaves the caller on the input-shape fallback.
+    """
+    raw = node.args[1] if len(node.args) >= 2 else None
+    if isinstance(raw, (tuple, list)):
+        return tuple(raw)
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return (raw,) + tuple(node.args[2:])
+    return None
+
+
+def _reshape_output_shape(
+    in_shape: tuple[Any, ...], target_dims: tuple[Any, ...]
+) -> tuple[Any, ...] | None:
+    """Output shape of ``view``/``reshape``, or ``None`` when undecidable.
+
+    A ``-1`` target infers the missing extent as the product of the input
+    extents over the known targets; symbolic input dims stay symbolic because
+    the inference is exact rational arithmetic. A non-divisible concrete
+    inference would be an invalid reshape, so it returns ``None`` rather than
+    fabricating a rank.
+    """
+    if any(not isinstance(dim, int) or isinstance(dim, bool) for dim in target_dims):
+        return None
+    total: Any = 1
+    for dim in in_shape:
+        total = total * dim
+    known = 1
+    infer_index = -1
+    for index, dim in enumerate(target_dims):
+        if dim == -1:
+            if infer_index >= 0:
+                return None
+            infer_index = index
+        else:
+            known = known * dim
+    target = list(target_dims)
+    if infer_index >= 0:
+        if isinstance(total, int):
+            if known == 0 or total % known != 0:
+                return None
+            target[infer_index] = total // known
+        else:
+            target[infer_index] = sympy.sympify(total) / known
+    return tuple(target)
+
+
+def _sliced_dim(size: Any, bound: slice) -> Any:
+    """Output extent of one sliced dimension, or ``None`` when undecidable.
+
+    Concrete sizes resolve exactly through ``range`` semantics (negative
+    bounds, clamping, and steps included). A symbolic size resolves only for
+    the common ``step=1`` case with non-negative concrete bounds, where the
+    extent is ``min(stop, size) - start`` over the declared symbol.
+    """
+    start = 0 if bound.start is None else bound.start
+    stop = size if bound.stop is None else bound.stop
+    step = 1 if bound.step is None else bound.step
+    if isinstance(step, bool) or not isinstance(step, int) or step == 0:
+        return None
+    if isinstance(size, int):
+        lo, hi, _ = bound.indices(size)
+        return len(range(lo, hi, step))
+    if start < 0 or (bound.stop is not None and stop < 0) or step != 1:
+        return None
+    if not isinstance(start, int) or (bound.stop is not None and not isinstance(stop, int)):
+        return None
+    upper = size if bound.stop is None else sympy.Min(stop, size)
+    return sympy.Max(upper - start, 0)
+
+
+def _getitem_output_shape(
+    in_shape: tuple[Any, ...], index: Any
+) -> tuple[Any, ...] | None:
+    """Output shape of ``x[index]`` for slice-style indices, or ``None``.
+
+    Slice indexing (``x[:, 1:]``, ``x[0, 2:4, ::2]``) is shape-derivable: int
+    components drop their axis and slices resolve through ``range`` semantics
+    for concrete sizes, or ``min(stop, size) - start`` for symbolic sizes. A
+    bare-int index is deliberately NOT resolved: it is indistinguishable from
+    tuple unpacking (``out, _ = multi_output_call(...)``) whose base node's
+    shape already *is* the selected tensor, and the input-shape fallback keeps
+    that pre-existing behaviour. Tensor indices, boolean masks, new-axis
+    insertions, and ellipsis forms return ``None`` for the same fallback.
+    """
+    if not isinstance(in_shape, tuple):
+        return None
+    if isinstance(index, slice):
+        index = (index,)
+    if not isinstance(index, tuple) or not index:
+        return None
+    expanded: list[Any] = []
+    for item in index:
+        if item is Ellipsis:
+            others = len(index) - 1
+            expanded.extend([slice(None)] * max(len(in_shape) - others, 0))
+        else:
+            expanded.append(item)
+    if any(item is None for item in expanded):
+        return None
+    if len(expanded) > len(in_shape):
+        return None
+    out: list[Any] = []
+    for axis, item in enumerate(expanded):
+        size = in_shape[axis]
+        if isinstance(item, int) and not isinstance(item, bool):
+            continue  # the indexed axis is dropped
+        if isinstance(item, slice):
+            extent = _sliced_dim(size, item)
+            if extent is None:
+                return None
+            out.append(extent)
+            continue
+        return None
+    out.extend(in_shape[len(expanded):])
+    return tuple(out)
+
+
+def _reduced_shape(
+    in_shape: tuple[Any, ...], dim: Any, keepdim: Any
+) -> tuple[Any, ...] | None:
+    """Output shape of a ``mean``/``sum`` reduction, or ``None`` when undecidable."""
+    rank = len(in_shape)
+    if keepdim not in (True, False):
+        return None
+    if dim is None:
+        return (1,) * rank if keepdim else ()
+    dims = (dim,) if isinstance(dim, int) and not isinstance(dim, bool) else tuple(dim)
+    normalized: list[int] = []
+    for dim_value in dims:
+        if not isinstance(dim_value, int) or isinstance(dim_value, bool):
+            return None
+        axis = dim_value + rank if dim_value < 0 else dim_value
+        if axis < 0 or axis >= rank:
+            return None
+        normalized.append(axis)
+    reduced = set(normalized)
+    if keepdim:
+        return tuple(1 if axis in reduced else dim for axis, dim in enumerate(in_shape))
+    return tuple(dim for axis, dim in enumerate(in_shape) if axis not in reduced)
+
+
+def _cat_output_shape(
+    in_shapes: list[tuple[Any, ...] | None], dim: Any
+) -> tuple[Any, ...] | None:
+    """Output shape of ``torch.cat`` along ``dim``, or ``None`` when undecidable.
+
+    The concatenated axis sums every input's extent (a symbolic sum stays
+    symbolic); every other axis must match the first input exactly, as in
+    PyTorch.
+    """
+    if not in_shapes or any(shape is None for shape in in_shapes):
+        return None
+    first = in_shapes[0]
+    rank = len(first)
+    if dim is None:
+        dim = 0
+    if not isinstance(dim, int) or isinstance(dim, bool):
+        return None
+    axis = dim + rank if dim < 0 else dim
+    if axis < 0 or axis >= rank or any(len(shape) != rank for shape in in_shapes):
+        return None
+    total: Any = 0
+    for shape in in_shapes:
+        total = total + shape[axis]
+    # Every other axis must match the first input exactly, as in PyTorch;
+    # a mismatch is an invalid cat the graph could not have executed.
+    for shape in in_shapes[1:]:
+        for other_axis, extent in enumerate(shape):
+            if other_axis != axis and extent != first[other_axis]:
+                return None
+    out = list(first)
+    out[axis] = total
+    return tuple(out)
+
+
+def _pool_out_dim(
+    size: Any, kernel: Any, stride: Any, padding: Any, dilation: Any, ceil_mode: bool
+) -> Any:
+    """Single spatial dimension of a forward max/avg pool.
+
+    Floor mode is exactly the forward-convolution arithmetic; ``ceil_mode``
+    replaces the floor with a ceiling.
+    """
+    if not ceil_mode:
+        return _conv_out_dim(size, kernel, stride, padding, dilation)
+    if isinstance(padding, str):
+        padding = 0
+    dividend = size + 2 * padding - dilation * (kernel - 1) - 1
+    if isinstance(size, int):
+        return -(-dividend // stride) + 1
+    return sympy.ceiling(sympy.sympify(dividend) / int(stride)) + 1
+
+
+def _pool_output_shape(mod: nn.Module, in_shape: tuple[Any, ...]) -> tuple[Any, ...] | None:
+    """Exact output shape for the supported pooling modules, or ``None``.
+
+    ``None`` means the input rank does not match the module, so the caller
+    keeps the input shape rather than fabricating one.
+    """
+    if isinstance(mod, (nn.MaxPool2d, nn.AvgPool2d)):
+        if len(in_shape) != 4:
+            return None
+        kernel = _spatial_tuple(mod.kernel_size, 2)
+        # A None stride means "equal to the kernel", as in PyTorch.
+        stride = _spatial_tuple(mod.stride if mod.stride is not None else mod.kernel_size, 2)
+        padding = _spatial_tuple(mod.padding, 2)
+        dilation = _spatial_tuple(getattr(mod, "dilation", 1), 2)
+        ceil_mode = bool(getattr(mod, "ceil_mode", False))
+        out_spatial = tuple(
+            _pool_out_dim(size, k, s, p, d, ceil_mode)
+            for size, k, s, p, d in zip(in_shape[2:], kernel, stride, padding, dilation)
+        )
+        return (in_shape[0], in_shape[1]) + out_spatial
+    if isinstance(mod, nn.AdaptiveAvgPool2d):
+        if len(in_shape) != 4:
+            return None
+        output_size = mod.output_size
+        if output_size is None:
+            return tuple(in_shape)
+        target = (
+            (output_size, output_size) if isinstance(output_size, int) else tuple(output_size)
+        )
+        if len(target) != 2:
+            return None
+        out_hw = tuple(
+            in_shape[2 + axis] if extent in (None, -1) else extent
+            for axis, extent in enumerate(target)
+        )
+        return (in_shape[0], in_shape[1]) + out_hw
+    return None
+
+
+def _split_first_output_shape(
+    node: fx.Node, in_shape: tuple[Any, ...], is_chunk: bool
+) -> tuple[Any, ...] | None:
+    """Shape of the first chunk produced by a ``split``/``chunk`` node, or ``None``.
+
+    ``markat_shape`` records one tensor shape; for the tuple-valued split
+    nodes it mirrors the first chunk, matching the ``tensor_meta[0]`` shape
+    the concrete ShapeProp path records. Undecidable sizes (symbolic section
+    lists, non-unit steps of exotic dims) return ``None`` so the caller keeps
+    the input shape.
+    """
+    rank = len(in_shape)
+    sizes = node.args[1] if len(node.args) >= 2 else None
+    if sizes is None:
+        sizes = node.kwargs.get("split_size_or_sections")
+        if sizes is None and node.kwargs.get("split_size") is not None:
+            sizes = node.kwargs.get("split_size")
+        if sizes is None:
+            sizes = node.kwargs.get("chunks")
+    dim = node.kwargs.get("dim")
+    if dim is None and len(node.args) >= 3:
+        dim = node.args[2]
+    if not isinstance(dim, int) or isinstance(dim, bool):
+        dim = 0
+    axis = dim + rank if dim < 0 else dim
+    if axis < 0 or axis >= rank or not isinstance(sizes, int) or isinstance(sizes, bool):
+        return None
+    extent = in_shape[axis]
+    if is_chunk:
+        if isinstance(extent, int):
+            return tuple(
+                in_shape[:axis] + (-(-extent // sizes),) + in_shape[axis + 1 :]
+            )
+        chunk_extent = sympy.ceiling(sympy.sympify(extent) / sizes)
+        return tuple(in_shape[:axis] + (chunk_extent,) + in_shape[axis + 1 :])
+    # split with an integer size: the first chunk is the size clamped to the
+    # remaining extent.
+    if isinstance(extent, int):
+        return tuple(in_shape[:axis] + (min(sizes, extent),) + in_shape[axis + 1 :])
+    return tuple(in_shape[:axis] + (sympy.Min(sizes, extent),) + in_shape[axis + 1 :])
 
 
 def _fresh_symbol(counter: list[int], reserved: set[str]) -> sympy.Symbol:
@@ -258,12 +570,13 @@ def _infer_placeholder_hints(
                         min_rank[root_p] = max(min_rank[root_p], 4)
                     # nn.RMSNorm normalizes the last dim: no rank constraint.
             else:
-                tname = getattr(node.target, "__name__", str(node.target))
-                if tname == "transpose" and len(node.args) >= 3:
+                descriptor = lookup_op(node)
+                op_name = descriptor.name if descriptor is not None else None
+                if op_name == "transpose" and len(node.args) >= 3:
                     d0, d1 = int(node.args[1]), int(node.args[2])
                     req = max(d0 + 1 if d0 >= 0 else abs(d0), d1 + 1 if d1 >= 0 else abs(d1))
                     min_rank[root_p] = max(min_rank[root_p], req)
-                elif tname == "permute" and len(node.args) >= 2:
+                elif op_name == "permute" and len(node.args) >= 2:
                     dims = node.args[1] if isinstance(node.args[1], (tuple, list)) else node.args[1:]
                     min_rank[root_p] = max(min_rank[root_p], len(dims))
 
@@ -346,10 +659,18 @@ def _propagate_shapes_from_seeds(
             if keep:
                 continue
 
-            if isinstance(mod, nn.Linear) and in_shape is not None:
+            # Registry-driven module dispatch: the call_module target resolves
+            # by exact module-type identity, mirroring the lifting gate's
+            # exact-``nn.Linear`` check. Module types without a descriptor
+            # (and nn.LayerNorm/nn.BatchNorm*, whose shapes the old
+            # isinstance chain never special-cased) keep the input shape and
+            # dtype below.
+            module_op = lookup_op(node, modules)
+            op_name = module_op.name if module_op is not None else None
+            if op_name == "linear" and in_shape is not None:
                 node.meta["markat_shape"] = tuple(in_shape[:-1]) + (mod.out_features,)
                 node.meta["markat_dtype"] = mod.weight.dtype
-            elif isinstance(mod, (nn.Conv1d, nn.Conv2d, nn.Conv3d, nn.ConvTranspose2d)) and in_shape is not None:
+            elif op_name in ("conv1d", "conv2d", "conv3d", "conv_transpose2d") and in_shape is not None:
                 conv_shape = _conv_output_shape(mod, in_shape)
                 if conv_shape is not None:
                     node.meta["markat_shape"] = conv_shape
@@ -357,13 +678,25 @@ def _propagate_shapes_from_seeds(
                 else:
                     node.meta["markat_shape"] = in_shape
                     node.meta["markat_dtype"] = in_dtype
-            elif isinstance(mod, (nn.GroupNorm, nn.InstanceNorm2d, nn.RMSNorm)) and in_shape is not None:
+            elif op_name in ("group_norm", "instance_norm", "rms_norm") and in_shape is not None:
                 node.meta["markat_shape"] = tuple(in_shape)
                 weight = getattr(mod, "weight", None)
                 node.meta["markat_dtype"] = weight.dtype if weight is not None else in_dtype
-            elif isinstance(mod, nn.MultiheadAttention) and in_shape is not None:
+            elif op_name == "multihead_attention" and in_shape is not None:
                 node.meta["markat_shape"] = in_shape
                 node.meta["markat_dtype"] = in_dtype
+            elif isinstance(mod, (nn.MaxPool2d, nn.AvgPool2d, nn.AdaptiveAvgPool2d)) and in_shape is not None:
+                # Pool modules have no registry descriptor (they are not
+                # separately costed), but their stride/padding arithmetic is
+                # shape-derivable, so it is handled here on top of the
+                # registry dispatch.
+                pool_shape = _pool_output_shape(mod, in_shape)
+                if pool_shape is not None:
+                    node.meta["markat_shape"] = pool_shape
+                    node.meta["markat_dtype"] = in_dtype
+                else:
+                    node.meta["markat_shape"] = in_shape
+                    node.meta["markat_dtype"] = in_dtype
             else:
                 node.meta["markat_shape"] = in_shape
                 node.meta["markat_dtype"] = in_dtype
@@ -375,42 +708,102 @@ def _propagate_shapes_from_seeds(
             )
             if keep:
                 continue
-            tname = getattr(node.target, "__name__", str(node.target))
+            # Registry-driven dispatch: resolve the target through the
+            # canonical operator registry (identity-keyed for call_function
+            # targets, name-keyed for call_method names) and branch on the
+            # canonical descriptor name, replacing the former
+            # ``getattr(target, "__name__")`` string heuristic. Unregistered
+            # targets (including elementwise method spellings such as
+            # ``x.add(y)``) fall through to the keep-input-shape fallback.
+            op = lookup_op(node)
+            op_name = op.name if op is not None else None
             s0 = in_nodes[0].meta.get("markat_shape") if len(in_nodes) >= 1 else None
             s1 = in_nodes[1].meta.get("markat_shape") if len(in_nodes) >= 2 else None
             dt0 = in_nodes[0].meta.get("markat_dtype", torch.float32) if in_nodes else torch.float32
 
-            if node.target in (torch.matmul, torch.bmm, torch.mm, operator.matmul) or tname in (
-                "matmul",
-                "bmm",
-                "mm",
-            ):
+            if op_name in ("matmul", "mm", "bmm"):
                 if s0 is not None and s1 is not None and len(s0) >= 2 and len(s1) >= 2:
                     batch = _broadcast_shapes(s0[:-2], s1[:-2]) or ()
                     node.meta["markat_shape"] = batch + (s0[-2], s1[-1])
                 node.meta["markat_dtype"] = dt0
-            elif node.target is F.linear or tname == "linear":
+            elif op_name == "linear":
                 if s0 is not None and s1 is not None:
                     node.meta["markat_shape"] = tuple(s0[:-1]) + (s1[0],)
                 node.meta["markat_dtype"] = dt0
-            elif tname in ("add", "sub", "mul", "truediv"):
+            elif op_name in ("add", "sub", "mul", "div"):
                 node.meta["markat_shape"] = _broadcast_shapes(s0, s1)
                 node.meta["markat_dtype"] = dt0
-            elif tname == "transpose" and s0 is not None and len(node.args) >= 3:
+            elif op_name == "transpose" and s0 is not None and len(node.args) >= 3:
                 d0, d1 = int(node.args[1]), int(node.args[2])
                 lst = list(s0)
                 if -len(lst) <= d0 < len(lst) and -len(lst) <= d1 < len(lst):
                     lst[d0], lst[d1] = lst[d1], lst[d0]
                 node.meta["markat_shape"] = tuple(lst)
                 node.meta["markat_dtype"] = dt0
-            elif tname == "t" and s0 is not None and len(s0) == 2:
+            elif op_name == "t" and s0 is not None and len(s0) == 2:
                 node.meta["markat_shape"] = (s0[1], s0[0])
                 node.meta["markat_dtype"] = dt0
-            elif tname == "permute" and s0 is not None:
+            elif op_name == "permute" and s0 is not None:
                 dims = node.args[1] if isinstance(node.args[1], (tuple, list)) else node.args[1:]
                 node.meta["markat_shape"] = tuple(s0[int(d)] for d in dims)
                 node.meta["markat_dtype"] = dt0
-            elif node.target is F.interpolate or tname == "interpolate":
+            elif op_name == "flatten" and s0 is not None:
+                start_dim = node.kwargs.get("start_dim")
+                if start_dim is None and len(node.args) >= 2:
+                    start_dim = node.args[1]
+                end_dim = node.kwargs.get("end_dim")
+                if end_dim is None and len(node.args) >= 3:
+                    end_dim = node.args[2]
+                flat_shape = _flatten_output_shape(
+                    s0,
+                    0 if start_dim is None else start_dim,
+                    -1 if end_dim is None else end_dim,
+                )
+                node.meta["markat_shape"] = flat_shape if flat_shape is not None else s0
+                node.meta["markat_dtype"] = dt0
+            elif op_name in ("reshape", "view") and s0 is not None:
+                target_dims = _reshape_target_dims(node)
+                reshape_shape = (
+                    _reshape_output_shape(s0, target_dims)
+                    if target_dims is not None
+                    else None
+                )
+                node.meta["markat_shape"] = reshape_shape if reshape_shape is not None else s0
+                node.meta["markat_dtype"] = dt0
+            elif op_name == "cat" and s0 is not None:
+                tensors = node.args[0] if node.args and isinstance(node.args[0], (list, tuple)) else ()
+                in_shapes = [
+                    n.meta.get("markat_shape") for n in tensors if isinstance(n, fx.Node)
+                ]
+                dim = node.kwargs.get("dim")
+                if dim is None and len(node.args) >= 2:
+                    dim = node.args[1]
+                cat_shape = _cat_output_shape(in_shapes, dim)
+                node.meta["markat_shape"] = cat_shape if cat_shape is not None else s0
+                node.meta["markat_dtype"] = dt0
+            elif op_name in ("mean", "sum") and s0 is not None:
+                dim = node.kwargs.get("dim")
+                if dim is None and len(node.args) >= 2:
+                    dim = node.args[1]
+                keepdim = node.kwargs.get("keepdim", False)
+                if keepdim is None and len(node.args) >= 3:
+                    keepdim = node.args[2]
+                reduced_shape = _reduced_shape(s0, dim, keepdim)
+                node.meta["markat_shape"] = (
+                    reduced_shape if reduced_shape is not None else s0
+                )
+                node.meta["markat_dtype"] = dt0
+            elif op_name == "getitem" and s0 is not None and len(node.args) == 2:
+                indexed_shape = _getitem_output_shape(s0, node.args[1])
+                node.meta["markat_shape"] = (
+                    indexed_shape if indexed_shape is not None else s0
+                )
+                node.meta["markat_dtype"] = dt0
+            elif op_name in ("split", "chunk") and s0 is not None:
+                first_chunk = _split_first_output_shape(node, s0, op_name == "chunk")
+                node.meta["markat_shape"] = first_chunk if first_chunk is not None else s0
+                node.meta["markat_dtype"] = dt0
+            elif node.target is F.interpolate:
                 size = node.kwargs.get("size")
                 if size is None and len(node.args) >= 2:
                     size = node.args[1]
@@ -423,7 +816,7 @@ def _propagate_shapes_from_seeds(
                     else None
                 )
                 node.meta["markat_dtype"] = dt0
-            elif node.target is F.grid_sample or tname == "grid_sample":
+            elif node.target in GRID_SAMPLE_TARGETS:
                 node.meta["markat_shape"] = (
                     _grid_sample_output_shape(s0, s1) if s0 is not None else None
                 )

@@ -22,6 +22,7 @@ import torch.nn.functional as F
 from markat.cost_model import extract_node_shape_dtype
 from markat.diagnostics.provenance import next_rewrite_key
 from markat.egraph.pass_runner import _cleanup_unused_submodules_and_buffers
+from markat.ir.ops_registry import GRID_SAMPLE_TARGETS
 from markat.report import RewriteEvent
 
 
@@ -145,8 +146,14 @@ def _valid_grid_sample_shapes(
 
 
 def _grid_sample_group_key(node: fx.Node) -> tuple[Any, ...] | None:
-    """Group key for isomorphic ``F.grid_sample`` calls, or None when not batchable."""
-    if node.op != "call_function" or node.target is not F.grid_sample:
+    """Group key for isomorphic ``F.grid_sample`` calls, or None when not batchable.
+
+    ``torch.export`` graphs carry the ATen ``grid_sampler`` overloads (with
+    integer interpolation/padding modes) instead of ``F.grid_sample``; both
+    spellings group here so an exported VLA model vectorizes exactly like an
+    eagerly traced one.
+    """
+    if node.op != "call_function" or node.target not in GRID_SAMPLE_TARGETS:
         return None
     if len(node.args) < 2:
         return None
@@ -231,9 +238,7 @@ def _try_merge_grid_sample_group(
             batched_grid.meta["markat_dtype"] = grid_dtype
 
         batched_out = gm.graph.call_function(
-            F.grid_sample,
-            (batched_in, batched_grid, *rep.args[2:]),
-            dict(rep.kwargs),
+            rep.target, (batched_in, batched_grid, *rep.args[2:]), dict(rep.kwargs)
         )
         batched_out.meta["markat_shape"] = batched_out_shape
         batched_out.meta["markat_dtype"] = in_dtype

@@ -19,6 +19,7 @@ import operator
 from typing import Any, get_type_hints
 
 import pytest
+import sympy
 import torch
 import torch.fx as fx
 import torch.nn as nn
@@ -275,6 +276,7 @@ def test_liftable_descriptors_cover_the_canonical_gate_targets() -> None:
         torch.permute,
         torch.reshape,
         F.linear,
+        torch.flatten,
     }
     # ``torch.export`` graphs carry ATen overloads as their call_function
     # targets; the layout overloads resolve to the same liftable descriptors.
@@ -284,6 +286,7 @@ def test_liftable_descriptors_cover_the_canonical_gate_targets() -> None:
         ("transpose", "int"),
         ("permute", "default"),
         ("contiguous", "default"),
+        ("flatten", "using_ints"),
     ):
         target = _aten_overload(name, overload)
         if target is not None:
@@ -298,6 +301,7 @@ def test_liftable_descriptors_cover_the_canonical_gate_targets() -> None:
         "reshape",
         "view",
         "contiguous",
+        "flatten",
     }
     liftable = [descriptor for descriptor in OP_REGISTRY.values() if descriptor.liftable]
     registered_functions = {
@@ -320,6 +324,25 @@ def test_cost_only_descriptors_cover_the_cost_model_targets() -> None:
         "split",
         "chunk",
         "clone",
+        # call_module-only descriptors: shaped by the metadata propagator and
+        # priced by the cost model's dedicated module branches, but opaque to
+        # the lifting gate.
+        "conv1d",
+        "conv2d",
+        "conv3d",
+        "conv_transpose2d",
+        "layer_norm",
+        "group_norm",
+        "instance_norm",
+        "rms_norm",
+        "batch_norm",
+        "multihead_attention",
+        # Shape-only dispatch descriptors for the symbolic propagator (item:
+        # deep per-node symbolic shape propagation); the cost model keeps its
+        # own accounting for these.
+        "cat",
+        "mean",
+        "sum",
     }
     registered_functions = {
         target for descriptor in cost_only for target in descriptor.function_targets
@@ -334,6 +357,9 @@ def test_cost_only_descriptors_cover_the_cost_model_targets() -> None:
         torch.split,
         torch.chunk,
         torch.clone,
+        torch.cat,
+        torch.mean,
+        torch.sum,
     }
     # The ATen overloads join the set when the running torch build provides
     # them: torch.export graphs carry them as call_function targets, and the
@@ -344,6 +370,9 @@ def test_cost_only_descriptors_cover_the_cost_model_targets() -> None:
         ("split_with_sizes", "default"),
         ("chunk", "default"),
         ("clone", "default"),
+        ("cat", "default"),
+        ("mean", "dim"),
+        ("sum", "dim_IntList"),
     ):
         target = _aten_overload(name, overload)
         if target is not None:
@@ -352,7 +381,7 @@ def test_cost_only_descriptors_cover_the_cost_model_targets() -> None:
     # The Tensor.addmm method spelling was classified by the pre-registry
     # "addmm" name match, so it stays classified; torch.split always reaches
     # the cost model with a tracer-carried dim kwarg.
-    assert registered_methods == {"addmm", "split", "chunk", "clone"}
+    assert registered_methods == {"addmm", "split", "chunk", "clone", "mean", "sum"}
 
 
 def test_call_targets_are_unique_across_descriptors() -> None:
@@ -387,6 +416,12 @@ def test_lookup_op_resolves_known_function_and_method_targets() -> None:
             if node is not None:
                 assert lookup_op(node) is descriptor
         for name in descriptor.method_names:
+            if name not in method_nodes:
+                # _RegistryOps deliberately avoids tensor.flatten: the method
+                # spelling is liftable now, and a flatten node would break the
+                # pre-registry parity oracle below, whose accepted set predates
+                # the flatten descriptor.
+                continue
             assert lookup_op(method_nodes[name]) is descriptor
 
 
@@ -641,11 +676,29 @@ def test_registry_descriptor_invariants() -> None:
         "split",
         "chunk",
         "clone",
+        "conv1d",
+        "conv2d",
+        "conv3d",
+        "conv_transpose2d",
+        "layer_norm",
+        "group_norm",
+        "instance_norm",
+        "rms_norm",
+        "batch_norm",
+        "multihead_attention",
+        "flatten",
+        "cat",
+        "mean",
+        "sum",
     }
     for name, descriptor in OP_REGISTRY.items():
         assert descriptor.name == name
         assert isinstance(descriptor.name, str) and descriptor.name.strip() != ""
-        assert descriptor.function_targets or descriptor.method_names
+        assert (
+            descriptor.function_targets
+            or descriptor.method_names
+            or descriptor.module_targets
+        )
         low, high = descriptor.arity
         assert low >= 1
         assert high is None or high >= low
@@ -661,7 +714,7 @@ def test_registry_semantic_flags() -> None:
     commutative = {name for name, d in OP_REGISTRY.items() if d.commutative}
     assert commutative == {"add", "mul"}
     layout_only = {name for name, d in OP_REGISTRY.items() if d.layout_only}
-    assert layout_only == {"transpose", "t", "permute", "reshape", "view", "contiguous"}
+    assert layout_only == {"transpose", "t", "permute", "reshape", "view", "contiguous", "flatten"}
     # The liftable subset is exactly the algebraic gate's accepted set; the
     # cost-only remainder is classified by the cost model only.
     liftable = {name for name, d in OP_REGISTRY.items() if d.liftable}
@@ -681,6 +734,7 @@ def test_registry_semantic_flags() -> None:
         "view",
         "contiguous",
         "linear",
+        "flatten",
     }
     batch_equivariant = {name for name, d in OP_REGISTRY.items() if d.batch_equivariant}
     assert batch_equivariant == {
@@ -693,10 +747,23 @@ def test_registry_semantic_flags() -> None:
         "contiguous",
         "linear",
         "clone",
+        # The call_module descriptors keep their per-sample meaning under a
+        # prepended batch axis (eval-mode norms use running statistics);
+        # multihead_attention interprets a prepended axis as sequence.
+        "conv1d",
+        "conv2d",
+        "conv3d",
+        "conv_transpose2d",
+        "layer_norm",
+        "group_norm",
+        "instance_norm",
+        "rms_norm",
+        "batch_norm",
     }
     # Exact-rank contractions and dim-indexed layout ops are not equivariant
     # under a prepended batch dimension.
-    for name in ("mm", "bmm", "transpose", "t", "permute", "reshape", "view"):
+    for name in ("mm", "bmm", "transpose", "t", "permute", "reshape", "view",
+                 "flatten", "multihead_attention"):
         assert OP_REGISTRY[name].batch_equivariant is False
     # Metadata modelling boundaries: layout ops cost no arithmetic,
     # contiguous()/clone model their dense copy, linear defers to matmul+add,
@@ -926,3 +993,206 @@ def test_is_algebraic_node_on_mixed_module_graph() -> None:
     assert _is_algebraic_node(nodes["size"], modules) is False  # unknown method
     assert _is_algebraic_node(nodes["reshape"], modules) is True  # registered form
     assert _is_algebraic_node(nodes["softmax"], modules) is False  # kwargs + unknown
+
+
+def test_call_module_targets_resolve_by_type_identity() -> None:
+    """call_module targets resolve through exact module-type identity."""
+
+    class _LinearSubclass(nn.Linear):
+        """A Linear subclass must miss the exact-type module matching."""
+
+    class _Modules(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.lin = nn.Linear(8, 4)
+            self.conv = nn.Conv2d(3, 4, 3)
+            self.ln = nn.LayerNorm(4)
+            self.gn = nn.GroupNorm(2, 4)
+            self.bn = nn.BatchNorm2d(4)
+            self.mha = nn.MultiheadAttention(4, 2, batch_first=True)
+            # Not meaningfully costed/described anywhere: stays unregistered.
+            self.act = nn.ReLU()
+            self.sub = _LinearSubclass(8, 4)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            h = self.conv(x)
+            h = self.bn(self.gn(h))
+            attn, _ = self.mha(h, h, h, need_weights=False)
+            return self.act(self.ln(self.lin(attn))) + self.sub(x)
+
+    gm = _traced(_Modules().eval())
+    modules = dict(gm.named_modules())
+    by_target = {n.target: n for n in gm.graph.nodes if n.op == "call_module"}
+    assert lookup_op(by_target["lin"], modules) is OP_REGISTRY["linear"]
+    assert lookup_op(by_target["conv"], modules) is OP_REGISTRY["conv2d"]
+    assert lookup_op(by_target["ln"], modules) is OP_REGISTRY["layer_norm"]
+    assert lookup_op(by_target["gn"], modules) is OP_REGISTRY["group_norm"]
+    assert lookup_op(by_target["bn"], modules) is OP_REGISTRY["batch_norm"]
+    assert lookup_op(by_target["mha"], modules) is OP_REGISTRY["multihead_attention"]
+    assert lookup_op(by_target["act"], modules) is None
+    # Without a module table the call_module spelling stays unresolved.
+    assert lookup_op(by_target["lin"]) is None
+    # Type identity, not isinstance: a Linear subclass deliberately misses,
+    # exactly like the lifting gate's exact-``nn.Linear`` check.
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    sub_node = graph.call_module("sub", (x,))
+    graph.output(sub_node)
+    root = nn.Module()
+    root.sub = _LinearSubclass(8, 4)  # type: ignore[attr-defined]
+    fx.GraphModule(root, graph)
+    assert lookup_op(sub_node, {"sub": _LinearSubclass(8, 4)}) is None
+    assert lookup_op(sub_node, {"sub": nn.Linear(8, 4)}) is OP_REGISTRY["linear"]
+
+
+def test_linear_call_module_shares_the_function_descriptor() -> None:
+    """The nn.Linear call_module and F.linear call_function spellings unify."""
+
+    class _LinearAndFn(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.lin = nn.Linear(8, 4)
+            self.register_buffer("w", torch.randn(8, 4))
+
+        def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            return self.lin(x), F.linear(x, self.w)
+
+    gm = _traced(_LinearAndFn().eval())
+    modules = dict(gm.named_modules())
+    module_node = next(n for n in gm.graph.nodes if n.op == "call_module")
+    function_node = next(
+        n for n in gm.graph.nodes if n.op == "call_function" and n.target is F.linear
+    )
+    assert lookup_op(module_node, modules) is lookup_op(function_node)
+    assert lookup_op(module_node, modules) is OP_REGISTRY["linear"]
+
+
+def test_linear_module_metadata_is_registry_derived(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Linear call_module node's shape metadata comes from the registry hit.
+
+    The static symbolic path (no example inputs) exercises the propagation
+    chain directly. Blank out the registry lookup: the node must fall to the
+    keep-input-shape fallback (last dim = ``in_features``), proving the
+    ``out_features`` metadata is produced by the registry dispatch.
+    """
+    import markat.frontend.metadata as metadata_module
+
+    gm = _traced(nn.Sequential(nn.Linear(8, 16)).eval())
+    metadata_module.propagate_symbolic_shapes(gm)
+    lin_node = next(n for n in gm.graph.nodes if n.op == "call_module")
+    assert lin_node.meta["markat_shape"][-1] == 16
+    assert lin_node.meta["markat_dtype"] is torch.float32
+
+    blank_gm = _traced(nn.Sequential(nn.Linear(8, 16)).eval())
+    monkeypatch.setattr(metadata_module, "lookup_op", lambda node, modules=None: None)
+    metadata_module.propagate_symbolic_shapes(blank_gm)
+    blank_node = next(n for n in blank_gm.graph.nodes if n.op == "call_module")
+    assert blank_node.meta["markat_shape"][-1] == 8
+
+
+
+def test_flatten_spellings_unify_on_one_liftable_descriptor() -> None:
+    """torch.flatten, Tensor.flatten, and aten.flatten.using_ints unify."""
+
+    class _FlattenOps(nn.Module):
+        def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            a = torch.flatten(x)
+            b = x.flatten(1)
+            c = x.flatten(start_dim=1, end_dim=2)
+            return a, b, c
+
+    gm = _traced(_FlattenOps().eval())
+    function_nodes, method_nodes = _call_nodes(gm)
+    flatten_descriptor = OP_REGISTRY["flatten"]
+    assert lookup_op(function_nodes[torch.flatten]) is flatten_descriptor
+    assert lookup_op(method_nodes["flatten"]) is flatten_descriptor
+    assert flatten_descriptor.layout_only is True
+    assert flatten_descriptor.pure is True
+    assert flatten_descriptor.liftable is True
+
+    # The exported spelling joins the same descriptor.
+    aten_flatten = _aten_overload("flatten", "using_ints")
+    if aten_flatten is not None:
+        ep = torch.export.export(_FlattenOps().eval(), (torch.randn(2, 3, 4),), strict=False)
+        exported_gm = ingest_model(ep)
+        exported_nodes = [
+            n
+            for n in exported_gm.graph.nodes
+            if n.op == "call_function" and n.target is aten_flatten
+        ]
+        assert exported_nodes
+        assert lookup_op(exported_nodes[0]) is flatten_descriptor
+
+    # Liftable per the same rules as view/reshape: the algebraic gate accepts
+    # a kwargs-free flatten call exactly like a reshape call.
+    from markat.egraph.pass_runner import _is_algebraic_node
+
+    modules = dict(gm.named_modules())
+    assert _is_algebraic_node(function_nodes[torch.flatten], modules) is True
+    assert _is_algebraic_node(method_nodes["flatten"], modules) is True
+
+
+def test_flatten_is_not_costed_as_unknown_op() -> None:
+    """A flatten node costs like the other metadata-only layout ops."""
+    from markat.frontend.metadata import propagate_metadata
+
+    class _Flatten(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return torch.flatten(x, 1)
+
+    gm = _traced(_Flatten().eval())
+    propagate_metadata(gm, (torch.randn(4, 8, 2),))
+    node = next(
+        n
+        for n in gm.graph.nodes
+        if n.op == "call_function" and n.target is torch.flatten
+    )
+    flops, mem = RooflineCostModel().estimate_node_cost(node, {})
+    # The unknown-op fallback charges one flop per output element (64.0);
+    # the layout-op class charges none.
+    assert flops == 0.0
+    assert mem == 0.15 * 64 * 4
+
+
+def test_flatten_metadata_propagates_the_collapsed_extent() -> None:
+    """flatten(2) collapses its run of dimensions, symbols included."""
+    from torch.export import Dim
+
+    from markat.frontend.metadata import _flatten_output_shape, propagate_metadata
+
+    class _Flatten(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x.flatten(2)
+
+    # Concrete extents: (2, 3, 4, 5) flatten(2) -> (2, 3, 20).
+    gm = _traced(_Flatten().eval())
+    propagate_metadata(gm, (torch.randn(2, 3, 4, 5),))
+    node = next(
+        n for n in gm.graph.nodes if n.op == "call_method" and n.target == "flatten"
+    )
+    assert node.meta["markat_shape"] == (2, 3, 20)
+
+    # A declared batch symbol survives the collapse.
+    batch = sympy.Symbol("batch", integer=True, positive=True)
+    dm_gm = _traced(_Flatten().eval())
+    propagate_metadata(
+        dm_gm,
+        (torch.randn(2, 3, 4, 5),),
+        dynamic_shapes={"x": {0: Dim("batch", min=1, max=8)}},
+    )
+    dm_node = next(
+        n
+        for n in dm_gm.graph.nodes
+        if n.op == "call_method" and n.target == "flatten"
+    )
+    assert dm_node.meta["markat_shape"] == (batch, 3, 20)
+
+    assert _flatten_output_shape((batch, 8, 4, 2), 2, -1) == (batch, 8, 8)
+    assert _flatten_output_shape((batch, 8, 4, 2), 1, 2) == (batch, 32, 2)
+    assert _flatten_output_shape((4, 8), 0, -1) == (32,)
+    # Malformed bounds keep the caller on the input-shape fallback.
+    assert _flatten_output_shape((4, 8), 2, 3) is None
+    assert _flatten_output_shape((4, 8), "1", 2) is None
+    assert _flatten_output_shape((), 0, -1) is None
