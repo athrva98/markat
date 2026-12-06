@@ -253,6 +253,7 @@ def hoist_loop_invariant_conditioning(
     varying_inputs: Sequence[int | str] = (0, 1),
     num_steps: int = 10,
     config: SimplificationConfig | None = None,
+    dynamic_shapes: Any | None = None,
 ) -> tuple[HoistedDiffusionRollout, LoopHoistReport]:
     """Partition a K-step Diffusion / Flow-Matching / VLA step model into `scene_encoder` (1x) + `denoise_step` (Kx).
 
@@ -262,13 +263,15 @@ def hoist_loop_invariant_conditioning(
         varying_inputs: Indices or parameter names of inputs that change across ODE steps (default `(0, 1)` for `action, t`).
         num_steps: Number of ODE denoising steps $K$ per control tick.
         config: SimplificationConfig applied to optimize both resulting subgraphs.
+        dynamic_shapes: Optional `torch.export.Dim` specification forwarded to
+            ingestion and every metadata pass, keeping declared axes symbolic.
     """
     from markat.simplifier import MarkatSimplifier
 
     cfg = config or SimplificationConfig()
     ex_tuple = tuple(example_step_inputs)
-    gm = ingest_model(step_model, example_inputs=ex_tuple, frontend=cfg.frontend)
-    propagate_metadata(gm, ex_tuple)
+    gm = ingest_model(step_model, example_inputs=ex_tuple, frontend=cfg.frontend, dynamic_shapes=dynamic_shapes)
+    propagate_metadata(gm, ex_tuple, dynamic_shapes=dynamic_shapes)
 
     cost_model = RooflineCostModel(cfg.hardware)
     raw_step_stats = cost_model.evaluate_graph(gm)
@@ -295,7 +298,7 @@ def hoist_loop_invariant_conditioning(
 
     # Decompose cross-attention MHA(q_varying, k_scene, v_scene) so scene K, V projections become invariant!
     _expand_cross_attention_for_hoisting(gm, varying_set)
-    propagate_metadata(gm, ex_tuple)
+    propagate_metadata(gm, ex_tuple, dynamic_shapes=dynamic_shapes)
 
     # Recompute exact taint set cleanly after cross-attention expansion
     varying_set = {placeholders[i] for i in varying_indices_list}
