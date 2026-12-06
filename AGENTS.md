@@ -2,6 +2,32 @@
 
 This file defines how changes land in this repository. It applies to human contributors and to automated agents working in this checkout. It overrides workspace-level defaults for the merge step only.
 
+## NEVER CUT CORNERS — absolute rule, no exceptions
+
+Markat exports quantized models for **safety-critical automotive and robotics
+workloads**. A silently degraded artifact is a correctness defect with real
+consequences. Every change must be correct, root-caused, and verified.
+
+- **A known gap is fixed, not discussed.** If a gap is identified, the fix
+  lands at its root cause. Deferral tickets, relaxed thresholds, skipped
+  checks, or "revisit later" notes are corner-cutting and are forbidden.
+- **Never guess at a root cause.** Measure, reproduce, and prove the
+  mechanism before writing the fix. A fix based on an unverified theory is
+  a guess, and a guess that makes CI green is worse than a red CI.
+- **Relaxed thresholds require measured evidence** that the value is a
+  property of the runtime on some hosts — and the root cause must still be
+  fixed afterwards. A relaxed floor is a diagnosis, never a remedy.
+- **Confirm green CI before AND after merge.** The PR's own run and the
+  post-merge `main` run are both the author's responsibility.
+- **Numerical claims come from measurements on real runtimes** — never from
+  estimates, extrapolations, or documented hardware assumptions.
+- **If the proper fix is a design change, do the design change.** Shipping a
+  patch that masks the problem, or hiding a numerics change inside an
+  unrelated release, is forbidden. Numerics-changing fixes are versioned as
+  the semver bump their impact requires and land with re-measured floors.
+- A violation of this rule invalidates every result produced with the
+  offending artifact and blocks the release until re-verified.
+
 ## Merge authority
 
 An automated agent may merge a pull request without a separate human approval when **all** of the following hold:
