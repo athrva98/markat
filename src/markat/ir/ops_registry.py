@@ -402,6 +402,22 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
         flops_fn=_zero_flops,
     ),
     OpDescriptor(
+        # torch.flatten (call_function), the Tensor.flatten method spelling,
+        # and the aten.flatten.using_ints overload torch.export emits.
+        # Flatten is a view: it only reinterprets a contiguous run of
+        # dimensions, so it is layout-only with no memory of its own. Like
+        # view/reshape it is not batch-equivariant -- a positive start_dim
+        # indexes dimensions, which shift under a prepended batch axis.
+        name="flatten",
+        function_targets=_resolved_targets(
+            torch.flatten, aten=(("flatten", "using_ints"),)
+        ),
+        method_names=("flatten",),
+        arity=(1, None),
+        layout_only=True,
+        flops_fn=_zero_flops,
+    ),
+    OpDescriptor(
         name="contiguous",
         function_targets=_resolved_targets(
             aten=(("contiguous", "default"),)

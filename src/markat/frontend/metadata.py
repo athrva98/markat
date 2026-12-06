@@ -170,6 +170,36 @@ def _interpolate_output_shape(
     return tuple(in_shape)
 
 
+def _flatten_output_shape(
+    in_shape: tuple[Any, ...], start_dim: Any, end_dim: Any
+) -> tuple[Any, ...] | None:
+    """Output shape of ``torch.flatten``, or ``None`` when the call is malformed.
+
+    A contiguous run ``[start_dim, end_dim]`` of the input collapses into one
+    dimension holding the product of its extents; a symbolic extent stays
+    symbolic because the product is plain multiplication. ``None`` (out-of-
+    range or non-integer bounds) leaves the caller on the input-shape fallback
+    rather than fabricating a wrong rank.
+    """
+    rank = len(in_shape)
+    if (
+        rank == 0
+        or not isinstance(start_dim, int)
+        or not isinstance(end_dim, int)
+        or isinstance(start_dim, bool)
+        or isinstance(end_dim, bool)
+    ):
+        return None
+    start = start_dim + rank if start_dim < 0 else start_dim
+    end = end_dim + rank if end_dim < 0 else end_dim
+    if start < 0 or end >= rank or start > end:
+        return None
+    flattened: Any = 1
+    for dim in in_shape[start : end + 1]:
+        flattened = flattened * dim
+    return tuple(in_shape[:start]) + (flattened,) + tuple(in_shape[end + 1 :])
+
+
 def _grid_sample_output_shape(
     in_shape: tuple[Any, ...], grid_shape: tuple[Any, ...] | None
 ) -> tuple[Any, ...]:
@@ -414,6 +444,20 @@ def _propagate_shapes_from_seeds(
             elif op_name == "permute" and s0 is not None:
                 dims = node.args[1] if isinstance(node.args[1], (tuple, list)) else node.args[1:]
                 node.meta["markat_shape"] = tuple(s0[int(d)] for d in dims)
+                node.meta["markat_dtype"] = dt0
+            elif op_name == "flatten" and s0 is not None:
+                start_dim = node.kwargs.get("start_dim")
+                if start_dim is None and len(node.args) >= 2:
+                    start_dim = node.args[1]
+                end_dim = node.kwargs.get("end_dim")
+                if end_dim is None and len(node.args) >= 3:
+                    end_dim = node.args[2]
+                flat_shape = _flatten_output_shape(
+                    s0,
+                    0 if start_dim is None else start_dim,
+                    -1 if end_dim is None else end_dim,
+                )
+                node.meta["markat_shape"] = flat_shape if flat_shape is not None else s0
                 node.meta["markat_dtype"] = dt0
             elif node.target is F.interpolate:
                 size = node.kwargs.get("size")

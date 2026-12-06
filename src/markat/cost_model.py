@@ -422,7 +422,7 @@ class RooflineCostModel:
                     causal_factor = 0.5 if is_causal and seq_q == seq_k else 1.0
                     flops = 4.0 * bsz * heads * seq_q * seq_k * head_dim * causal_factor
                     # Flash/fused SDPA avoids materializing SxS intermediate score matrix in HBM!
-            elif op_name in ("reshape", "view", "transpose", "permute", "getitem", "split", "chunk"):
+            elif op_name in ("reshape", "view", "transpose", "permute", "flatten", "getitem", "split", "chunk"):
                 # Metadata-only view operations unless materialization happens; charge small memory/launch cost
                 flops = 0.0
                 mem_bytes = float(out_bytes) * 0.15
