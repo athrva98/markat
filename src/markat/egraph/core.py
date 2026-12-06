@@ -403,6 +403,17 @@ class EGraph:
                 break
         return triggered
 
+    def slot_map(self, cid: int) -> Any:
+        """Absolute ``(root class, slot layout)`` of ``cid`` (see MKT-202).
+
+        The slot map is the canonical axis layout of the class relative to the
+        root e-class its layout nodes bottom out in. It is ``None`` when the
+        class has an unknown/symbolic shape or a cyclic layout reference.
+        """
+        from markat.egraph.rules import class_layout
+
+        return class_layout(self, cid)
+
     def extract_best(
         self,
         node_cost_fn: Callable[[ENode, EGraph], float],

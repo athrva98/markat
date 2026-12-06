@@ -31,6 +31,7 @@ from typing import Any
 
 from markat.egraph.core import ClassMeta, EGraph, ENode, PatOp, PatVar, Pattern
 from markat.egraph.rules import build_standard_rules, is_standard_rule_apply_fn
+from markat.egraph.slots import Layout
 
 try:  # optional compiled acceleration
     from markat import _egraph_rs as _rs
@@ -199,6 +200,18 @@ class EGraphEngine:
         if self._identity:
             return eclass_id
         return self._graph.find(eclass_id)
+
+    def slot_map(self, cid: int) -> tuple[int, Layout] | None:
+        """Canonical ``(root class, slot layout)`` of ``cid`` (see MKT-202)."""
+        self._ensure_synced()
+        result = self._graph.slot_map(cid)
+        if result is None:
+            return None
+        base, attrs = result
+        layout = Layout.from_attrs(tuple(attrs))
+        if layout is None:  # pragma: no cover - native nodes are always decodable
+            return None
+        return base, layout
 
     def add(self, node: ENode, meta: ClassMeta | None = None) -> int:
         self._ensure_synced()

@@ -60,6 +60,13 @@ class _FakeRustEGraph:
     def find(self, cid: int) -> int:
         return self._graph.find(cid)
 
+    def slot_map(self, cid: int):
+        result = self._graph.slot_map(cid)
+        if result is None:
+            return None
+        base, layout = result
+        return (base, layout.to_attrs())
+
     def merge(self, id1: int, id2: int) -> int:
         return self._graph.merge(id1, id2)
 
@@ -191,6 +198,20 @@ def test_adapter_metadata_tag_round_trip() -> None:
     assert engine.find(add_after_merge) == add_after_merge
     engine.rebuild()
     assert engine.classes[engine.find(leaf)].meta.shape == symbolic
+
+
+def test_adapter_slot_map_round_trip() -> None:
+    """The bridge exposes the native slot map in reference ``Layout`` form."""
+    engine = _engine()
+    x = _leaf(engine, "x", (2, 3, 4))
+    permuted = engine.add(
+        ENode("permute", (x,), ((2, 0, 1),)),
+        ClassMeta(shape=(4, 2, 3), dtype=torch.float32),
+    )
+    base, layout = engine.slot_map(permuted)
+    assert base == engine.find(x)
+    assert layout.permutation() == (2, 0, 1)
+    assert engine.slot_map(_leaf(engine, "s", ("B", 3))) is None
 
 
 def test_adapter_const_propagation_in_mirror() -> None:
