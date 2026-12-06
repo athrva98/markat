@@ -134,13 +134,14 @@ class FrozenMatch:
     A rewrite rule must observe the graph as it was when the match was produced:
     ``ClassMeta`` is mutable, and ``add`` merges metadata into existing classes.
     Reading live metadata after an ``add`` therefore made a rule's decision
-    depend on the order of its own mutations. This view freezes a copy of the
-    matched class and every class reachable through its e-nodes, so all reads a
-    rule performs see that snapshot while ``add`` keeps mutating the real graph.
+    depend on the order of its own mutations. This view snapshots the classes
+    the rule can mutate before the mutation happens, so all reads a rule
+    performs see the value that class had at rule entry.
 
-    The frozen set is closed over e-node children, which covers the classes the
-    node-inspecting rules (transpose, permute, reshape, transpose-matmul) read
-    two levels below the match.
+    Snapshotting is lazy and therefore O(1) per ``add``: a class that the rule
+    never mutates stays live, and because metadata only changes through
+    ``add``, its live value is exactly its entry value. Only the class an
+    ``add`` is about to merge metadata into is copied, on that first mutation.
     """
 
     __slots__ = ("_graph", "_metas")
@@ -157,32 +158,31 @@ class FrozenMatch:
         return self._graph.find(eclass_id)
 
     def add(self, node: ENode, meta: ClassMeta | None = None) -> int:
+        # `EGraph.add` mutates class metadata only when it hashconses the node
+        # onto an existing class and merges ``meta`` into it. Copy that class's
+        # metadata first so the rule keeps observing its rule-entry value. A
+        # newly created class did not exist at entry and needs no snapshot.
+        canonical = node.canonicalize(self._graph.find)
+        existing = self._graph.hashcons.get(canonical)
+        if existing is not None:
+            root = self._graph.find(existing)
+            if root not in self._metas:
+                self._metas[root] = copy.copy(self._graph.classes[root].meta)
         return self._graph.add(node, meta)
 
 
 def freeze_match(graph: EGraph, cid: int, subst: dict[str, int]) -> FrozenMatch:
     """Snapshot class metadata for one rule application.
 
-    The snapshot covers the matched class, every class bound in ``subst``, and
-    the transitive closure of e-node children reachable from them. Copies are
-    taken so that metadata merged into a class by this rule's own ``add`` calls
-    cannot be observed by the rule itself.
+    The matched class and every class bound in ``subst`` are copied eagerly
+    (there are at most a handful of them). Any other class is copied lazily by
+    :meth:`FrozenMatch.add` before the first mutation, which keeps a deep chain
+    of rule applications linear instead of walking the whole e-node closure for
+    every match.
     """
-    roots = [graph.find(cid)]
-    roots.extend(graph.find(value) for value in subst.values())
-    metas: dict[int, ClassMeta] = {}
-    stack = list(roots)
-    while stack:
-        root = stack.pop()
-        if root in metas:
-            continue
-        ec = graph.classes[root]
-        metas[root] = copy.copy(ec.meta)
-        for node in ec.nodes:
-            for arg in node.args:
-                child = graph.find(arg)
-                if child not in metas:
-                    stack.append(child)
+    roots = {graph.find(cid)}
+    roots.update(graph.find(value) for value in subst.values())
+    metas = {root: copy.copy(graph.classes[root].meta) for root in roots}
     return FrozenMatch(graph, metas)
 
 

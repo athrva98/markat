@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+
 import torch
 
 from markat.egraph.core import (
@@ -192,3 +194,28 @@ def test_add_copies_metadata_instead_of_aliasing_it() -> None:
     contiguous = eg.add(ENode("contiguous", (x,)), meta)
     eg.classes[source].meta.scalar_val = 5.0
     assert eg.classes[eg.find(contiguous)].meta.scalar_val is None
+
+
+def test_deep_double_neg_chain_saturates_within_a_linear_budget() -> None:
+    """Freezing a match must cost O(1), not O(chain depth), per application.
+
+    ``double_neg`` matches once per nested ``neg`` pair. Walking the transitive
+    e-node closure for every match made this workload O(depth**2); this guard
+    fails if that walk comes back. On the development host the 1,200-deep chain
+    measured 15.4 ms after the lazy snapshot fix; restoring the old closure walk
+    measured 810.9 ms on the same host and graph. The 0.2 s bound is roughly 13x
+    the fixed measurement, so it absorbs scheduler and interpreter noise while
+    the O(depth**2) regression still fails.
+    """
+    eg = EGraph()
+    cid = _leaf(eg, "x")
+    for _ in range(1_200):
+        cid = eg.add(ENode("neg", (cid,)), ClassMeta(shape=(2, 2), dtype=torch.float32))
+
+    rule = [r for r in build_standard_rules() if r.name == "double_neg"]
+    start = time.perf_counter()
+    triggered = eg.saturate(rule, max_iterations=8)
+    elapsed = time.perf_counter() - start
+
+    assert triggered == ["double_neg"]
+    assert elapsed < 0.2, f"deep double-neg chain took {elapsed * 1e3:.1f} ms"
