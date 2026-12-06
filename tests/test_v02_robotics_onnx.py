@@ -11,27 +11,22 @@ import torch.nn.functional as F
 import markat
 from markat.cli import _DemoMultiCamDiTPolicy
 
+from _ort_host_probe import ort_sqnr_floor
+
 
 def _int8_sqnr_floor(strict: float = 45.0) -> float:
-    """INT8 ORT-parity floor, host-aware.
+    """INT8 ORT-parity floor, qualified by measured MLAS kernel quality.
 
-    MLAS QLinearConv accumulation on hosts without AVX2/AVX512-VNNI drifts
-    ~10-25 dB below the VNNI result for the identical exported artifact
-    (verified across CI runners and ORT 1.23/1.32; see
-    tests/test_fused_int8_export.py for the measurement). The strict floor
-    still applies on VNNI hosts, so a real export regression fails anywhere.
+    MLAS QLinearConv dispatch drifts ~18-25 dB below the high-accuracy
+    result for the identical exported artifact (measured across CI runners
+    and ORT 1.23/1.32). The floors are qualified by a direct measurement of
+    the kernel (tests/_ort_host_probe.py) instead of CPU-flag inference —
+    the previous /proc/cpuinfo gate hard-coded True off Linux, which a
+    windows-2025 CI runner without VNNI-class dispatch disproved. The
+    strict floor still applies on high-accuracy hosts, so a real export
+    regression fails anywhere.
     """
-    try:
-        with open("/proc/cpuinfo", "rb") as handle:
-            text = handle.read().decode("utf-8", errors="replace")
-        flags = next(
-            (line for line in text.splitlines() if line.startswith("flags")),
-            "",
-        )
-        vnni = any(flag in flags for flag in ("avx512_vnni", "avx_vnni"))
-    except OSError:
-        vnni = True
-    return strict if vnni else min(strict - 25.0, 20.0)
+    return ort_sqnr_floor(strict, 20.0)
 
 
 def test_multicam_stream_zipper_and_conv_bn_qdq() -> None:
