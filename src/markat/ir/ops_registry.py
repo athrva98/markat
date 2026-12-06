@@ -12,8 +12,13 @@ immutable canonical :class:`OpDescriptor` entries, replacing
 
 Deliberate slice limits:
 
-- ``call_module`` targets (``nn.Linear``) are resolved by the lifting pass
-  against its module table; module descriptors are not unified here.
+- ``call_module`` targets are resolved by exact module-type identity through
+  :attr:`OpDescriptor.module_targets`: the registered set is exactly the
+  module types the metadata propagator shapes and the cost model prices
+  (linear, the convolution modules, the normalizing modules, and
+  ``nn.MultiheadAttention``). Only the linear descriptor is ``liftable``,
+  mirroring the lifting pass's exact-``nn.Linear`` gate; the rest are
+  cost-only, so registering them changes no lifting decision.
 - ``torch.export`` graphs carry ``torch.ops.aten.*`` overloads as their
   ``call_function`` targets. The layout, selection, copy, and SDPA overloads
   below are registered alongside their function/method spellings so every
@@ -46,6 +51,7 @@ from typing import Any, Final
 
 import torch
 import torch.fx as fx
+import torch.nn as nn
 import torch.nn.functional as F
 
 __all__ = ["OP_REGISTRY", "OpDescriptor", "lookup_op"]
@@ -213,6 +219,13 @@ def _assert_unique_call_targets(descriptors: tuple[OpDescriptor, ...]) -> None:
                     f"{seen[name]!r} and {descriptor.name!r}"
                 )
             seen[name] = descriptor.name
+        for module_type in descriptor.module_targets:
+            if module_type in seen:
+                raise ValueError(
+                    f"call_module module type {module_type!r} is claimed by both "
+                    f"{seen[module_type]!r} and {descriptor.name!r}"
+                )
+            seen[module_type] = descriptor.name
 
 
 @dataclass(frozen=True)
@@ -226,6 +239,9 @@ class OpDescriptor:
         function_targets: Exact ``call_function`` targets accepted, matched by
             identity like the previous ``target in (...)`` gate.
         method_names: Exact ``call_method`` target strings accepted.
+        module_targets: Exact ``call_module`` module types accepted, matched by
+            type identity (``type(mod) is target``), like the lifting pass's
+            exact-``nn.Linear`` check; subclasses deliberately miss.
         arity: ``(min, max)`` accepted positional argument counts across the
             listed call forms; ``max=None`` marks a variadic upper bound.
             Descriptive metadata only in this slice.
@@ -249,6 +265,7 @@ class OpDescriptor:
     name: str
     function_targets: tuple[Callable[..., Any], ...] = ()
     method_names: tuple[str, ...] = ()
+    module_targets: tuple[type[nn.Module], ...] = ()
     arity: tuple[int, int | None] = (1, 1)
     commutative: bool = False
     batch_equivariant: bool = False
@@ -261,7 +278,7 @@ class OpDescriptor:
     def __post_init__(self) -> None:
         if not self.name:
             raise ValueError("OpDescriptor.name must be a non-empty string")
-        if not self.function_targets and not self.method_names:
+        if not self.function_targets and not self.method_names and not self.module_targets:
             raise ValueError(f"OpDescriptor {self.name!r} must accept at least one call form")
         low, high = self.arity
         if low < 1 or (high is not None and high < low):
@@ -399,6 +416,10 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
     OpDescriptor(
         name="linear",
         function_targets=(F.linear,),
+        # The call_module spelling of the same op: exact nn.Linear modules are
+        # lifted as ``matmul (+ add)`` by the passing gate, so the module form
+        # joins the liftable linear descriptor instead of a separate one.
+        module_targets=(nn.Linear,),
         arity=(2, 3),
         batch_equivariant=True,
     ),
@@ -481,6 +502,80 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
         flops_fn=_zero_flops,
         mem_bytes_fn=_copy_mem_bytes,
     ),
+    # ------------------------------------------------------------------
+    # call_module-only descriptors (module_targets, no function/method
+    # call form): exactly the module types the metadata propagator shapes
+    # and the Roofline cost model prices with dedicated branches. All are
+    # cost-only (``liftable=False``) because the e-graph has no lowering
+    # for them; the lifting pass lifts exact ``nn.Linear`` through the
+    # linear descriptor's module target. Convolution and normalizing
+    # modules keep their per-sample meaning under a prepended batch axis
+    # (eval-mode norms use running statistics, never batch statistics),
+    # so they are batch-equivariant; ``nn.MultiheadAttention`` interprets
+    # a prepended axis as sequence, so it is not.
+    # ------------------------------------------------------------------
+    OpDescriptor(
+        name="conv1d",
+        module_targets=(nn.Conv1d,),
+        batch_equivariant=True,
+        liftable=False,
+    ),
+    OpDescriptor(
+        name="conv2d",
+        module_targets=(nn.Conv2d,),
+        batch_equivariant=True,
+        liftable=False,
+    ),
+    OpDescriptor(
+        name="conv3d",
+        module_targets=(nn.Conv3d,),
+        batch_equivariant=True,
+        liftable=False,
+    ),
+    OpDescriptor(
+        name="conv_transpose2d",
+        module_targets=(nn.ConvTranspose2d,),
+        batch_equivariant=True,
+        liftable=False,
+    ),
+    OpDescriptor(
+        name="layer_norm",
+        module_targets=(nn.LayerNorm,),
+        batch_equivariant=True,
+        liftable=False,
+    ),
+    OpDescriptor(
+        name="group_norm",
+        module_targets=(nn.GroupNorm,),
+        batch_equivariant=True,
+        liftable=False,
+    ),
+    OpDescriptor(
+        name="instance_norm",
+        module_targets=(nn.InstanceNorm2d,),
+        batch_equivariant=True,
+        liftable=False,
+    ),
+    OpDescriptor(
+        name="rms_norm",
+        module_targets=(nn.RMSNorm,),
+        batch_equivariant=True,
+        liftable=False,
+    ),
+    OpDescriptor(
+        # nn.BatchNorm1d/2d share the native_batch_norm ATen op and the
+        # cost model's norm branch; nn.BatchNorm3d has no dedicated branch
+        # anywhere, so it stays unregistered.
+        name="batch_norm",
+        module_targets=(nn.BatchNorm1d, nn.BatchNorm2d),
+        batch_equivariant=True,
+        liftable=False,
+    ),
+    OpDescriptor(
+        name="multihead_attention",
+        module_targets=(nn.MultiheadAttention,),
+        liftable=False,
+    ),
 )
 
 # Build-time single-source-of-truth check: no call target is claimed twice.
@@ -509,15 +604,29 @@ _METHOD_NAMES: Final[Mapping[str, OpDescriptor]] = MappingProxyType(
     }
 )
 
+#: Exact ``call_module`` module type -> descriptor.
+_MODULE_TARGETS: Final[Mapping[type[nn.Module], OpDescriptor]] = MappingProxyType(
+    {
+        module_type: descriptor
+        for descriptor in _OP_DESCRIPTORS
+        for module_type in descriptor.module_targets
+    }
+)
 
-def lookup_op(node: object) -> OpDescriptor | None:
+
+def lookup_op(
+    node: object, modules: Mapping[str, nn.Module] | None = None
+) -> OpDescriptor | None:
     """Return the canonical descriptor for an FX node's call target, or ``None``.
 
     Pure registry lookup: ``call_function`` targets are matched by identity
-    (exactly like the previous ``target in (...)`` gate) and ``call_method``
-    targets by name. Keyword-bearing nodes and ``arity`` are deliberately NOT
-    consulted here -- rejecting exotic kwargs is lifting-pass policy and stays
-    in ``_is_algebraic_node``.
+    (exactly like the previous ``target in (...)`` gate), ``call_method``
+    targets by name, and ``call_module`` targets by exact module-type identity
+    through the caller's module table (``modules`` is only consulted for
+    ``call_module`` nodes; a target that resolves to no module stays unknown).
+    Keyword-bearing nodes and ``arity`` are deliberately NOT consulted here --
+    rejecting exotic kwargs is lifting-pass policy and stays in
+    ``_is_algebraic_node``.
     """
     if not isinstance(node, fx.Node):
         return None
@@ -538,4 +647,11 @@ def lookup_op(node: object) -> OpDescriptor | None:
             return _METHOD_NAMES.get(node.target)
         except TypeError:
             return None
+    if node.op == "call_module":
+        if modules is None:
+            return None
+        module = modules.get(str(node.target))
+        if module is None:
+            return None
+        return _MODULE_TARGETS.get(type(module))
     return None

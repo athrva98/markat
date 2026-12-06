@@ -320,6 +320,19 @@ def test_cost_only_descriptors_cover_the_cost_model_targets() -> None:
         "split",
         "chunk",
         "clone",
+        # call_module-only descriptors: shaped by the metadata propagator and
+        # priced by the cost model's dedicated module branches, but opaque to
+        # the lifting gate.
+        "conv1d",
+        "conv2d",
+        "conv3d",
+        "conv_transpose2d",
+        "layer_norm",
+        "group_norm",
+        "instance_norm",
+        "rms_norm",
+        "batch_norm",
+        "multihead_attention",
     }
     registered_functions = {
         target for descriptor in cost_only for target in descriptor.function_targets
@@ -641,11 +654,25 @@ def test_registry_descriptor_invariants() -> None:
         "split",
         "chunk",
         "clone",
+        "conv1d",
+        "conv2d",
+        "conv3d",
+        "conv_transpose2d",
+        "layer_norm",
+        "group_norm",
+        "instance_norm",
+        "rms_norm",
+        "batch_norm",
+        "multihead_attention",
     }
     for name, descriptor in OP_REGISTRY.items():
         assert descriptor.name == name
         assert isinstance(descriptor.name, str) and descriptor.name.strip() != ""
-        assert descriptor.function_targets or descriptor.method_names
+        assert (
+            descriptor.function_targets
+            or descriptor.method_names
+            or descriptor.module_targets
+        )
         low, high = descriptor.arity
         assert low >= 1
         assert high is None or high >= low
@@ -693,10 +720,23 @@ def test_registry_semantic_flags() -> None:
         "contiguous",
         "linear",
         "clone",
+        # The call_module descriptors keep their per-sample meaning under a
+        # prepended batch axis (eval-mode norms use running statistics);
+        # multihead_attention interprets a prepended axis as sequence.
+        "conv1d",
+        "conv2d",
+        "conv3d",
+        "conv_transpose2d",
+        "layer_norm",
+        "group_norm",
+        "instance_norm",
+        "rms_norm",
+        "batch_norm",
     }
     # Exact-rank contractions and dim-indexed layout ops are not equivariant
     # under a prepended batch dimension.
-    for name in ("mm", "bmm", "transpose", "t", "permute", "reshape", "view"):
+    for name in ("mm", "bmm", "transpose", "t", "permute", "reshape", "view",
+                 "multihead_attention"):
         assert OP_REGISTRY[name].batch_equivariant is False
     # Metadata modelling boundaries: layout ops cost no arithmetic,
     # contiguous()/clone model their dense copy, linear defers to matmul+add,
@@ -926,3 +966,101 @@ def test_is_algebraic_node_on_mixed_module_graph() -> None:
     assert _is_algebraic_node(nodes["size"], modules) is False  # unknown method
     assert _is_algebraic_node(nodes["reshape"], modules) is True  # registered form
     assert _is_algebraic_node(nodes["softmax"], modules) is False  # kwargs + unknown
+
+
+def test_call_module_targets_resolve_by_type_identity() -> None:
+    """call_module targets resolve through exact module-type identity."""
+
+    class _LinearSubclass(nn.Linear):
+        """A Linear subclass must miss the exact-type module matching."""
+
+    class _Modules(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.lin = nn.Linear(8, 4)
+            self.conv = nn.Conv2d(3, 4, 3)
+            self.ln = nn.LayerNorm(4)
+            self.gn = nn.GroupNorm(2, 4)
+            self.bn = nn.BatchNorm2d(4)
+            self.mha = nn.MultiheadAttention(4, 2, batch_first=True)
+            # Not meaningfully costed/described anywhere: stays unregistered.
+            self.act = nn.ReLU()
+            self.sub = _LinearSubclass(8, 4)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            h = self.conv(x)
+            h = self.bn(self.gn(h))
+            attn, _ = self.mha(h, h, h, need_weights=False)
+            return self.act(self.ln(self.lin(attn))) + self.sub(x)
+
+    gm = _traced(_Modules().eval())
+    modules = dict(gm.named_modules())
+    by_target = {n.target: n for n in gm.graph.nodes if n.op == "call_module"}
+    assert lookup_op(by_target["lin"], modules) is OP_REGISTRY["linear"]
+    assert lookup_op(by_target["conv"], modules) is OP_REGISTRY["conv2d"]
+    assert lookup_op(by_target["ln"], modules) is OP_REGISTRY["layer_norm"]
+    assert lookup_op(by_target["gn"], modules) is OP_REGISTRY["group_norm"]
+    assert lookup_op(by_target["bn"], modules) is OP_REGISTRY["batch_norm"]
+    assert lookup_op(by_target["mha"], modules) is OP_REGISTRY["multihead_attention"]
+    assert lookup_op(by_target["act"], modules) is None
+    # Without a module table the call_module spelling stays unresolved.
+    assert lookup_op(by_target["lin"]) is None
+    # Type identity, not isinstance: a Linear subclass deliberately misses,
+    # exactly like the lifting gate's exact-``nn.Linear`` check.
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    sub_node = graph.call_module("sub", (x,))
+    graph.output(sub_node)
+    root = nn.Module()
+    root.sub = _LinearSubclass(8, 4)  # type: ignore[attr-defined]
+    fx.GraphModule(root, graph)
+    assert lookup_op(sub_node, {"sub": _LinearSubclass(8, 4)}) is None
+    assert lookup_op(sub_node, {"sub": nn.Linear(8, 4)}) is OP_REGISTRY["linear"]
+
+
+def test_linear_call_module_shares_the_function_descriptor() -> None:
+    """The nn.Linear call_module and F.linear call_function spellings unify."""
+
+    class _LinearAndFn(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.lin = nn.Linear(8, 4)
+            self.register_buffer("w", torch.randn(8, 4))
+
+        def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            return self.lin(x), F.linear(x, self.w)
+
+    gm = _traced(_LinearAndFn().eval())
+    modules = dict(gm.named_modules())
+    module_node = next(n for n in gm.graph.nodes if n.op == "call_module")
+    function_node = next(
+        n for n in gm.graph.nodes if n.op == "call_function" and n.target is F.linear
+    )
+    assert lookup_op(module_node, modules) is lookup_op(function_node)
+    assert lookup_op(module_node, modules) is OP_REGISTRY["linear"]
+
+
+def test_linear_module_metadata_is_registry_derived(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Linear call_module node's shape metadata comes from the registry hit.
+
+    The static symbolic path (no example inputs) exercises the propagation
+    chain directly. Blank out the registry lookup: the node must fall to the
+    keep-input-shape fallback (last dim = ``in_features``), proving the
+    ``out_features`` metadata is produced by the registry dispatch.
+    """
+    import markat.frontend.metadata as metadata_module
+
+    gm = _traced(nn.Sequential(nn.Linear(8, 16)).eval())
+    metadata_module.propagate_symbolic_shapes(gm)
+    lin_node = next(n for n in gm.graph.nodes if n.op == "call_module")
+    assert lin_node.meta["markat_shape"][-1] == 16
+    assert lin_node.meta["markat_dtype"] is torch.float32
+
+    blank_gm = _traced(nn.Sequential(nn.Linear(8, 16)).eval())
+    monkeypatch.setattr(metadata_module, "lookup_op", lambda node, modules=None: None)
+    metadata_module.propagate_symbolic_shapes(blank_gm)
+    blank_node = next(n for n in blank_gm.graph.nodes if n.op == "call_module")
+    assert blank_node.meta["markat_shape"][-1] == 8
+

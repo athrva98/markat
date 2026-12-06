@@ -16,6 +16,8 @@ from torch.fx.passes.shape_prop import ShapeProp
 import torch.nn as nn
 import torch.nn.functional as F
 
+from markat.ir.ops_registry import lookup_op
+
 
 def resolve_attr(gm: fx.GraphModule, target: str) -> Any:
     """Resolve a dotted attribute path on an FX GraphModule."""
@@ -248,12 +250,13 @@ def _infer_placeholder_hints(
                     min_rank[root_p] = max(min_rank[root_p], 4)
                     last_dim_hint[root_p] = ("conv2d", mod.in_channels)
             else:
-                tname = getattr(node.target, "__name__", str(node.target))
-                if tname == "transpose" and len(node.args) >= 3:
+                descriptor = lookup_op(node)
+                op_name = descriptor.name if descriptor is not None else None
+                if op_name == "transpose" and len(node.args) >= 3:
                     d0, d1 = int(node.args[1]), int(node.args[2])
                     req = max(d0 + 1 if d0 >= 0 else abs(d0), d1 + 1 if d1 >= 0 else abs(d1))
                     min_rank[root_p] = max(min_rank[root_p], req)
-                elif tname == "permute" and len(node.args) >= 2:
+                elif op_name == "permute" and len(node.args) >= 2:
                     dims = node.args[1] if isinstance(node.args[1], (tuple, list)) else node.args[1:]
                     min_rank[root_p] = max(min_rank[root_p], len(dims))
 
@@ -336,10 +339,18 @@ def _propagate_shapes_from_seeds(
             if keep:
                 continue
 
-            if isinstance(mod, nn.Linear) and in_shape is not None:
+            # Registry-driven module dispatch: the call_module target resolves
+            # by exact module-type identity, mirroring the lifting gate's
+            # exact-``nn.Linear`` check. Module types without a descriptor
+            # (and nn.LayerNorm/nn.BatchNorm*, whose shapes the old
+            # isinstance chain never special-cased) keep the input shape and
+            # dtype below.
+            module_op = lookup_op(node, modules)
+            op_name = module_op.name if module_op is not None else None
+            if op_name == "linear" and in_shape is not None:
                 node.meta["markat_shape"] = tuple(in_shape[:-1]) + (mod.out_features,)
                 node.meta["markat_dtype"] = mod.weight.dtype
-            elif isinstance(mod, (nn.Conv1d, nn.Conv2d, nn.Conv3d, nn.ConvTranspose2d)) and in_shape is not None:
+            elif op_name in ("conv1d", "conv2d", "conv3d", "conv_transpose2d") and in_shape is not None:
                 conv_shape = _conv_output_shape(mod, in_shape)
                 if conv_shape is not None:
                     node.meta["markat_shape"] = conv_shape
@@ -347,11 +358,11 @@ def _propagate_shapes_from_seeds(
                 else:
                     node.meta["markat_shape"] = in_shape
                     node.meta["markat_dtype"] = in_dtype
-            elif isinstance(mod, (nn.GroupNorm, nn.InstanceNorm2d, nn.RMSNorm)) and in_shape is not None:
+            elif op_name in ("group_norm", "instance_norm", "rms_norm") and in_shape is not None:
                 node.meta["markat_shape"] = tuple(in_shape)
                 weight = getattr(mod, "weight", None)
                 node.meta["markat_dtype"] = weight.dtype if weight is not None else in_dtype
-            elif isinstance(mod, nn.MultiheadAttention) and in_shape is not None:
+            elif op_name == "multihead_attention" and in_shape is not None:
                 node.meta["markat_shape"] = in_shape
                 node.meta["markat_dtype"] = in_dtype
             else:
@@ -365,42 +376,46 @@ def _propagate_shapes_from_seeds(
             )
             if keep:
                 continue
-            tname = getattr(node.target, "__name__", str(node.target))
+            # Registry-driven dispatch: resolve the target through the
+            # canonical operator registry (identity-keyed for call_function
+            # targets, name-keyed for call_method names) and branch on the
+            # canonical descriptor name, replacing the former
+            # ``getattr(target, "__name__")`` string heuristic. Unregistered
+            # targets (including elementwise method spellings such as
+            # ``x.add(y)``) fall through to the keep-input-shape fallback.
+            op = lookup_op(node)
+            op_name = op.name if op is not None else None
             s0 = in_nodes[0].meta.get("markat_shape") if len(in_nodes) >= 1 else None
             s1 = in_nodes[1].meta.get("markat_shape") if len(in_nodes) >= 2 else None
             dt0 = in_nodes[0].meta.get("markat_dtype", torch.float32) if in_nodes else torch.float32
 
-            if node.target in (torch.matmul, torch.bmm, torch.mm, operator.matmul) or tname in (
-                "matmul",
-                "bmm",
-                "mm",
-            ):
+            if op_name in ("matmul", "mm", "bmm"):
                 if s0 is not None and s1 is not None and len(s0) >= 2 and len(s1) >= 2:
                     batch = _broadcast_shapes(s0[:-2], s1[:-2]) or ()
                     node.meta["markat_shape"] = batch + (s0[-2], s1[-1])
                 node.meta["markat_dtype"] = dt0
-            elif node.target is F.linear or tname == "linear":
+            elif op_name == "linear":
                 if s0 is not None and s1 is not None:
                     node.meta["markat_shape"] = tuple(s0[:-1]) + (s1[0],)
                 node.meta["markat_dtype"] = dt0
-            elif tname in ("add", "sub", "mul", "truediv"):
+            elif op_name in ("add", "sub", "mul", "div"):
                 node.meta["markat_shape"] = _broadcast_shapes(s0, s1)
                 node.meta["markat_dtype"] = dt0
-            elif tname == "transpose" and s0 is not None and len(node.args) >= 3:
+            elif op_name == "transpose" and s0 is not None and len(node.args) >= 3:
                 d0, d1 = int(node.args[1]), int(node.args[2])
                 lst = list(s0)
                 if -len(lst) <= d0 < len(lst) and -len(lst) <= d1 < len(lst):
                     lst[d0], lst[d1] = lst[d1], lst[d0]
                 node.meta["markat_shape"] = tuple(lst)
                 node.meta["markat_dtype"] = dt0
-            elif tname == "t" and s0 is not None and len(s0) == 2:
+            elif op_name == "t" and s0 is not None and len(s0) == 2:
                 node.meta["markat_shape"] = (s0[1], s0[0])
                 node.meta["markat_dtype"] = dt0
-            elif tname == "permute" and s0 is not None:
+            elif op_name == "permute" and s0 is not None:
                 dims = node.args[1] if isinstance(node.args[1], (tuple, list)) else node.args[1:]
                 node.meta["markat_shape"] = tuple(s0[int(d)] for d in dims)
                 node.meta["markat_dtype"] = dt0
-            elif node.target is F.interpolate or tname == "interpolate":
+            elif node.target is F.interpolate:
                 size = node.kwargs.get("size")
                 if size is None and len(node.args) >= 2:
                     size = node.args[1]
@@ -413,7 +428,7 @@ def _propagate_shapes_from_seeds(
                     else None
                 )
                 node.meta["markat_dtype"] = dt0
-            elif node.target is F.grid_sample or tname == "grid_sample":
+            elif node.target is F.grid_sample:
                 node.meta["markat_shape"] = (
                     _grid_sample_output_shape(s0, s1) if s0 is not None else None
                 )
