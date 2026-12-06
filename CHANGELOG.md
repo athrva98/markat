@@ -15,10 +15,15 @@ All notable changes to Markat are documented here. This project follows
   mirrored one-for-one in `crates/markat-egraph/src/extract_dag.rs` (native,
   authoritative when the extension is active) and
   `src/markat/egraph/extract.py` (reference). Independent components with more
-  than 500 candidate e-nodes, or whose search spends the 20 ms CPU budget,
-  fall back to a deterministic single-payment greedy heuristic that refuses
-  cycles.
-  Islands without a shared e-class keep the exact tree relaxation unchanged.
+  than 500 candidate e-nodes, or whose search spends the 20 ms budget, fall
+  back to a deterministic single-payment greedy heuristic that refuses cycles.
+  The tree fast path is used only when no e-class has more than one consumer
+  *counting the roots as consumers*: a root referenced by another candidate
+  e-node is shared with respect to the tree objective and is solved as a DAG.
+  A completed exact search selects the same e-nodes in both engines. The
+  native budget is wall-clock while the reference uses process CPU time, so
+  under host load the native search can fall back earlier and returns a valid
+  but possibly suboptimal graph with `mode="greedy"` and `exact=False`.
 - Optional Rust equality-saturation engine (`markat._egraph_rs`) behind
   `markat.egraph._rs_bridge`, with `MARKAT_EGRAPH=python|rust` selection and
   `MARKAT_REQUIRE_RS=1` to make a missing extension a hard failure. The
@@ -43,12 +48,25 @@ All notable changes to Markat are documented here. This project follows
   `markat._egraph_rs.__version__` are all `0.3.1`, asserted by a test.
 
 ### Fixed
+- DAG extraction could return a suboptimal tree selection with `exact=True`
+  when one requested root was referenced by another root's candidate e-node:
+  the sharing test counted only candidate-reference indegree and missed the
+  root's second consumer, so the tree fast path charged the nested root twice.
+  Root consumers now count as sharing in both engines, and the nested-root
+  island (`A = {inner(S) 1, leaf_a 2}`, `S = 2`, roots `[A, S]`) returns the
+  proven optimum 3.0 instead of 4.0.
 - E-graph extraction over-charged shared sub-expressions: the tree price counted
   a shared e-class's subtree once per parent, so extraction could pick a
   duplicate-compute rewrite whose emitted graph was more expensive than reusing
   the shared node. Extraction now selects against the single-payment DAG
   objective, and the pass runner prices the fixed selection the same way (one
   charge per materialised e-class, matching the one FX node the splicer emits).
+- The native greedy fallback evaluated an extra candidate priced with an empty
+  free set that the Python reference never considers, so a tie could select
+  different e-nodes in the two engines. Both now run exactly two rounds.
+  Rootless components are skipped by both engines, and the oversized-island
+  fallback reports an admissible root lower bound instead of the tree total,
+  which could exceed the greedy result it was supposed to bound.
 - The `wheels` CI job now builds the wheel from the repository root with an
   explicit PyO3 binding, verifies the wheel contains the `markat` package and
   `markat/_egraph_rs`, installs that wheel, and hard-asserts the extension is
