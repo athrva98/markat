@@ -209,6 +209,13 @@ def _legacy_is_algebraic_node(node: fx.Node, modules: dict[str, nn.Module]) -> b
         torch.permute,
         torch.reshape,
         F.linear,
+        F.relu,
+        torch.relu,
+        F.gelu,
+        F.silu,
+        torch.unsqueeze,
+        torch.squeeze,
+        torch.unflatten,
     ):
         return True
     if node.op == "call_method" and tname in (
@@ -221,6 +228,9 @@ def _legacy_is_algebraic_node(node: fx.Node, modules: dict[str, nn.Module]) -> b
         "reshape",
         "view",
         "contiguous",
+        "unsqueeze",
+        "squeeze",
+        "unflatten",
     ):
         return True
     return False
@@ -277,6 +287,13 @@ def test_liftable_descriptors_cover_the_canonical_gate_targets() -> None:
         torch.reshape,
         F.linear,
         torch.flatten,
+        F.relu,
+        torch.relu,
+        F.gelu,
+        F.silu,
+        torch.unsqueeze,
+        torch.squeeze,
+        torch.unflatten,
     }
     # ``torch.export`` graphs carry ATen overloads as their call_function
     # targets; the layout overloads resolve to the same liftable descriptors.
@@ -287,6 +304,13 @@ def test_liftable_descriptors_cover_the_canonical_gate_targets() -> None:
         ("permute", "default"),
         ("contiguous", "default"),
         ("flatten", "using_ints"),
+        ("relu", "default"),
+        ("gelu", "default"),
+        ("silu", "default"),
+        ("unsqueeze", "default"),
+        ("squeeze", "default"),
+        ("squeeze", "dims"),
+        ("unflatten", "int"),
     ):
         target = _aten_overload(name, overload)
         if target is not None:
@@ -302,6 +326,9 @@ def test_liftable_descriptors_cover_the_canonical_gate_targets() -> None:
         "view",
         "contiguous",
         "flatten",
+        "unsqueeze",
+        "squeeze",
+        "unflatten",
     }
     liftable = [descriptor for descriptor in OP_REGISTRY.values() if descriptor.liftable]
     registered_functions = {
@@ -424,6 +451,11 @@ def test_lookup_op_resolves_known_function_and_method_targets() -> None:
         # is liftable now, and a flatten node would break the pre-registry
         # parity oracle below, whose accepted set predates that descriptor.
         "flatten",
+        # Layout ops registered for MKT-202 are not traced by _RegistryOps;
+        # each is covered by its own lifting test instead.
+        "unsqueeze",
+        "squeeze",
+        "unflatten",
         # mean/sum are cost-only shape descriptors; the reduction nodes they
         # would add carry no algebraic meaning for the parity oracle.
         "mean",
@@ -558,7 +590,8 @@ def test_lookup_op_unknown_targets_return_none() -> None:
     gm = _traced(_RegistryOps())
     function_nodes, method_nodes = _call_nodes(gm)
     # Unknown functions...
-    assert lookup_op(function_nodes[torch.relu]) is None
+    assert lookup_op(function_nodes[torch.relu]) is not None  # registered in MKT-202
+    assert lookup_op(function_nodes[matmul]) is None
     # ...and functions whose __name__ collides with registered method names:
     # identity matching must keep them unknown.
     assert lookup_op(function_nodes[matmul]) is None
@@ -704,6 +737,12 @@ def test_registry_descriptor_invariants() -> None:
         "batch_norm",
         "multihead_attention",
         "flatten",
+        "relu",
+        "gelu",
+        "silu",
+        "unsqueeze",
+        "squeeze",
+        "unflatten",
         "cat",
         "mean",
         "sum",
@@ -731,7 +770,18 @@ def test_registry_semantic_flags() -> None:
     commutative = {name for name, d in OP_REGISTRY.items() if d.commutative}
     assert commutative == {"add", "mul"}
     layout_only = {name for name, d in OP_REGISTRY.items() if d.layout_only}
-    assert layout_only == {"transpose", "t", "permute", "reshape", "view", "contiguous", "flatten"}
+    assert layout_only == {
+        "transpose",
+        "t",
+        "permute",
+        "reshape",
+        "view",
+        "contiguous",
+        "flatten",
+        "unsqueeze",
+        "squeeze",
+        "unflatten",
+    }
     # The liftable subset is exactly the algebraic gate's accepted set; the
     # cost-only remainder is classified by the cost model only.
     liftable = {name for name, d in OP_REGISTRY.items() if d.liftable}
@@ -752,6 +802,12 @@ def test_registry_semantic_flags() -> None:
         "contiguous",
         "linear",
         "flatten",
+        "relu",
+        "gelu",
+        "silu",
+        "unsqueeze",
+        "squeeze",
+        "unflatten",
     }
     batch_equivariant = {name for name, d in OP_REGISTRY.items() if d.batch_equivariant}
     assert batch_equivariant == {
@@ -763,6 +819,9 @@ def test_registry_semantic_flags() -> None:
         "matmul",
         "contiguous",
         "linear",
+        "relu",
+        "gelu",
+        "silu",
         "clone",
         # The call_module descriptors keep their per-sample meaning under a
         # prepended batch axis (eval-mode norms use running statistics);
@@ -780,7 +839,7 @@ def test_registry_semantic_flags() -> None:
     # Exact-rank contractions and dim-indexed layout ops are not equivariant
     # under a prepended batch dimension.
     for name in ("mm", "bmm", "transpose", "t", "permute", "reshape", "view",
-                 "flatten", "multihead_attention"):
+                 "flatten", "unsqueeze", "squeeze", "unflatten", "multihead_attention"):
         assert OP_REGISTRY[name].batch_equivariant is False
     # Metadata modelling boundaries: layout ops cost no arithmetic,
     # contiguous()/clone model their dense copy, linear defers to matmul+add,
@@ -952,6 +1011,7 @@ def test_is_algebraic_node_expected_results() -> None:
         torch.permute,
         torch.reshape,
         F.linear,
+        torch.relu,
     ):
         assert _is_algebraic_node(function_nodes[target], modules) is True
     for name in (
@@ -989,7 +1049,6 @@ def test_is_algebraic_node_expected_results() -> None:
         assert _is_algebraic_node(method_nodes[name], modules) is False
         assert _legacy_is_algebraic_node(method_nodes[name], modules) is False
     # Unknown functions stay unknown even when their __name__ collides.
-    assert _is_algebraic_node(function_nodes[torch.relu], modules) is False
     assert _is_algebraic_node(function_nodes[matmul], modules) is False
     assert _is_algebraic_node(function_nodes[view], modules) is False
     # Module calls: exact nn.Linear only.

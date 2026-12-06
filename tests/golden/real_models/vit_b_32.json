@@ -197,6 +197,14 @@
       "target": "_operator.floordiv"
     },
     {
+      "config": null,
+      "dtype": null,
+      "op": "call_function",
+      "shape": null,
+      "static_const": false,
+      "target": "mul"
+    },
+    {
       "config": {
         "bias": true,
         "dilation": [
@@ -229,14 +237,6 @@
       ],
       "static_const": false,
       "target": "Conv2d"
-    },
-    {
-      "config": null,
-      "dtype": null,
-      "op": "call_function",
-      "shape": null,
-      "static_const": false,
-      "target": "mul"
     },
     {
       "config": null,
@@ -2188,6 +2188,11 @@
       "count": 12,
       "phase": "affine_folding",
       "rule": "layernorm_affine_absorption"
+    },
+    {
+      "count": 1,
+      "phase": "algebraic_egraph",
+      "rule": "layout_canonical_permute"
     },
     {
       "count": 1,

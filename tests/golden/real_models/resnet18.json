@@ -4,7 +4,7 @@
     "estimated_memory_bytes": 63164019.2,
     "num_call_ops": 49,
     "num_nodes": 51,
-    "parameter_bytes": 46776736.0
+    "parameter_bytes": 46738848.0
   },
   "before": {
     "estimated_flops": 1190511104.0,

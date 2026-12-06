@@ -787,6 +787,63 @@ def _propagate_shapes_from_seeds(
             elif op_name in ("add", "sub", "mul", "div"):
                 node.meta["markat_shape"] = _broadcast_shapes(s0, s1)
                 node.meta["markat_dtype"] = dt0
+            elif op_name in ("relu", "gelu", "silu"):
+                node.meta["markat_shape"] = s0
+                node.meta["markat_dtype"] = dt0
+            elif op_name == "unsqueeze" and s0 is not None and len(node.args) >= 2:
+                dim = node.args[1]
+                if isinstance(dim, int) and not isinstance(dim, bool):
+                    rank = len(s0)
+                    if -(rank + 1) <= dim <= rank:
+                        position = dim if dim >= 0 else rank + 1 + dim
+                        node.meta["markat_shape"] = (
+                            tuple(s0[:position]) + (1,) + tuple(s0[position:])
+                        )
+                    else:
+                        node.meta["markat_shape"] = s0
+                else:  # pragma: no cover - FX traces unsqueeze dims as ints
+                    node.meta["markat_shape"] = s0
+                node.meta["markat_dtype"] = dt0
+            elif op_name == "squeeze" and s0 is not None:
+                dims = node.args[1] if len(node.args) >= 2 else None
+                shape = list(s0)
+                if dims is None:
+                    shape = [dim for dim in shape if dim != 1]
+                else:
+                    requested = dims if isinstance(dims, (tuple, list)) else (dims,)
+                    rank = len(shape)
+                    targets = set()
+                    for dim in requested:
+                        if isinstance(dim, int) and not isinstance(dim, bool) and -rank <= dim < rank:
+                            position = dim % rank
+                            if shape[position] == 1:
+                                targets.add(position)
+                    shape = [dim for index, dim in enumerate(shape) if index not in targets]
+                node.meta["markat_shape"] = tuple(shape)
+                node.meta["markat_dtype"] = dt0
+            elif op_name == "unflatten" and s0 is not None and len(node.args) >= 3:
+                dim = node.args[1]
+                sizes = node.args[2]
+                shape = list(s0)
+                if (
+                    isinstance(dim, int)
+                    and not isinstance(dim, bool)
+                    and -len(shape) <= dim < len(shape)
+                    and isinstance(sizes, (tuple, list))
+                    and all(isinstance(size, int) and not isinstance(size, bool) for size in sizes)
+                ):
+                    position = dim % len(shape)
+                    resolved = [int(size) for size in sizes]
+                    if -1 in resolved:
+                        known = 1
+                        for size in resolved:
+                            if size != -1:
+                                known *= size
+                        if known:
+                            resolved[resolved.index(-1)] = shape[position] // known
+                    shape = shape[:position] + resolved + shape[position + 1 :]
+                node.meta["markat_shape"] = tuple(shape)
+                node.meta["markat_dtype"] = dt0
             elif op_name == "transpose" and s0 is not None and len(node.args) >= 3:
                 d0, d1 = int(node.args[1]), int(node.args[2])
                 lst = list(s0)

@@ -30,6 +30,7 @@ from markat.cost_model import (
 from markat.egraph._rs_bridge import make_egraph
 from markat.egraph.core import ClassMeta, EGraph, ENode
 from markat.egraph.rules import build_standard_rules
+from markat.egraph.slots import Layout
 from markat.frontend.metadata import propagate_metadata, resolve_attr
 from markat.ir.ops_registry import lookup_op
 from markat.report import RewriteEvent
@@ -53,7 +54,19 @@ def _is_algebraic_node(node: fx.Node, modules: dict[str, nn.Module]) -> bool:
     if node.op not in ("call_function", "call_method"):
         return False
     if node.kwargs:
-        # Avoid lifting calls with exotic kwargs
+        # Kernel-level defaults are interchangeable with their omission for the
+        # pointwise activations: ``F.relu``/``F.silu`` traced by torch.fx carry
+        # ``inplace=False``. An in-place spelling is rejected because reordering
+        # it across a layout op could mutate a shared buffer. Every other
+        # keyword-bearing call stays opaque.
+        descriptor = lookup_op(node)
+        if (
+            descriptor is not None
+            and descriptor.name in ("relu", "silu")
+            and set(node.kwargs) == {"inplace"}
+            and node.kwargs["inplace"] is False
+        ):
+            return True
         return False
     descriptor = lookup_op(node)
     # Cost-only descriptors exist so the cost model can classify their
@@ -201,6 +214,85 @@ def _rewrite_is_cost_monotone(
     return True
 
 
+def _layout_steps(layout: Layout) -> list[tuple[Any, ...]]:
+    """Concrete ``reshape``/``permute`` steps that materialise a slot layout.
+
+    The canonical value stores a permuted mixed-radix block sequence; the FX
+    form is at most ``reshape`` to the block extents in root-axis order,
+    ``permute`` the blocks into iteration order, and ``reshape`` to the target
+    extents. Unit root axes participate as size-one axes so a batch of one does
+    not force a redundant leading reshape, and steps that would be no-ops are
+    omitted.
+    """
+    blocks = list(layout.blocks)
+    base_entries: list[int | None] = []
+    for base in range(len(layout.base_shape)):
+        indices = [index for index, block in enumerate(blocks) if block.base == base]
+        if indices:
+            base_entries.extend(indices)
+        else:
+            base_entries.append(None)
+    base_sizes = tuple(
+        1 if index is None else blocks[index].extent for index in base_entries
+    )
+
+    iteration_entries: list[int | None] = []
+    position = 0
+    for count in layout.groups:
+        if count == 0:
+            iteration_entries.append(None)
+        else:
+            for _ in range(count):
+                iteration_entries.append(position)
+                position += 1
+    iteration_sizes = tuple(
+        1 if index is None else blocks[index].extent for index in iteration_entries
+    )
+
+    steps: list[tuple[Any, ...]] = []
+    if len(iteration_entries) == len(base_entries):
+        current = tuple(layout.base_shape)
+        if base_sizes != tuple(layout.base_shape):
+            steps.append(("reshape", base_sizes))
+            current = base_sizes
+        units = [index for index, entry in enumerate(base_entries) if entry is None]
+        filled: list[int] = []
+        unit_cursor = 0
+        for entry in iteration_entries:
+            if entry is None:
+                filled.append(units[unit_cursor])
+                unit_cursor += 1
+            else:
+                filled.append(base_entries.index(entry))
+        permutation = tuple(filled)
+        if permutation != tuple(range(len(permutation))):
+            steps.append(("permute", permutation))
+            current = iteration_sizes
+        if tuple(layout.shape) != current:
+            steps.append(("reshape", tuple(layout.shape)))
+    else:
+        # A unit axis exists on only one side (an unsqueeze or squeeze). The
+        # block-only decomposition drops the root's unit axes and the final
+        # reshape re-inserts the output's.
+        base_order = sorted(
+            (index for index, block in enumerate(blocks)),
+            key=lambda index: (blocks[index].base, index),
+        )
+        block_base_sizes = tuple(blocks[index].extent for index in base_order)
+        position = {index: rank for rank, index in enumerate(base_order)}
+        permutation = tuple(position[index] for index in range(len(blocks)))
+        current = tuple(layout.base_shape)
+        if block_base_sizes != current:
+            steps.append(("reshape", block_base_sizes))
+            current = block_base_sizes
+        if permutation != tuple(range(len(permutation))):
+            steps.append(("permute", permutation))
+            current = tuple(block.extent for block in blocks)
+        if tuple(layout.shape) != current:
+            steps.append(("reshape", tuple(layout.shape)))
+    return steps
+
+
 def _make_enode_cost_fn(
     cost_model: RooflineCostModel, bindings: DimBindings | None = None
 ):
@@ -262,6 +354,15 @@ def _make_enode_cost_fn(
                 )
                 * dt_bytes
             )
+        elif enode.op in ("relu", "gelu", "silu"):
+            out_n = _numel_from_shape(arg_shapes[0], bindings=resolved)
+            flops = float(out_n)
+            mem_bytes = 2.0 * float(out_n) * dt_bytes
+        elif enode.op == "layout":
+            layout = Layout.from_attrs(enode.attrs)
+            if layout is None:  # pragma: no cover - canonical nodes are well formed
+                return op_tiebreak
+            return float(max(len(_layout_steps(layout)), 1)) * op_tiebreak
         elif enode.op in ("transpose", "permute", "reshape", "contiguous"):
             out_n = _numel_from_shape(arg_shapes[0], bindings=resolved)
             flops = 0.0
@@ -338,9 +439,16 @@ def resynthesize_linear_modules(gm: fx.GraphModule) -> int:
             p.requires_grad_(False)
 
         mod_prefix = str(target_replace_node.meta.get("orig_module_name", "simplified_linear")).replace(".", "_")
+        # A lifted ``nn.Linear`` may leave its original module attribute behind
+        # after the splice. Reuse that name when nothing in the graph still
+        # calls it: a safety-critical module pattern (``action_head``) must keep
+        # the name the protection policy matches on.
+        used_modules = {str(n.target) for n in gm.graph.nodes if n.op == "call_module"}
         if mod_prefix not in existing_names and not hasattr(gm, mod_prefix):
             mod_name = mod_prefix
             existing_names.add(mod_name)
+        elif mod_prefix not in used_modules and hasattr(gm, mod_prefix):
+            mod_name = mod_prefix
         else:
             mod_name = _fresh_name(mod_prefix)
         gm.add_submodule(mod_name, lin)
@@ -495,6 +603,10 @@ def run_egraph_simplification(
                 c0 = _lift_arg(node.args[0])
                 if c0 is not None:
                     lifted_cid = eg.add(ENode("neg", (c0,)), ClassMeta(shape=shape, dtype=dtype, is_const=is_const))
+            elif op_name in ("relu", "gelu", "silu") and len(node.args) == 1:
+                c0 = _lift_arg(node.args[0])
+                if c0 is not None:
+                    lifted_cid = eg.add(ENode(op_name, (c0,)), ClassMeta(shape=shape, dtype=dtype, is_const=is_const))
             elif op_name in ("matmul", "mm", "bmm") and len(node.args) == 2:
                 c0, c1 = _lift_arg(node.args[0]), _lift_arg(node.args[1])
                 if c0 is not None and c1 is not None:
@@ -561,6 +673,70 @@ def run_egraph_simplification(
                 if c0 is not None:
                     lifted_cid = eg.add(
                         ENode("contiguous", (c0,)),
+                        ClassMeta(shape=shape, dtype=dtype, is_const=is_const),
+                    )
+            elif op_name == "flatten" and len(node.args) >= 1:
+                c0 = _lift_arg(node.args[0])
+                start = node.args[1] if len(node.args) >= 2 else 0
+                end = node.args[2] if len(node.args) >= 3 else -1
+                if (
+                    c0 is not None
+                    and isinstance(start, int)
+                    and not isinstance(start, bool)
+                    and isinstance(end, int)
+                    and not isinstance(end, bool)
+                ):
+                    lifted_cid = eg.add(
+                        ENode("flatten", (c0,), (int(start), int(end))),
+                        ClassMeta(shape=shape, dtype=dtype, is_const=is_const),
+                    )
+            elif op_name == "unsqueeze" and len(node.args) == 2:
+                c0 = _lift_arg(node.args[0])
+                dim = node.args[1]
+                if c0 is not None and isinstance(dim, int) and not isinstance(dim, bool):
+                    lifted_cid = eg.add(
+                        ENode("unsqueeze", (c0,), (int(dim),)),
+                        ClassMeta(shape=shape, dtype=dtype, is_const=is_const),
+                    )
+            elif op_name == "squeeze" and 1 <= len(node.args) <= 2:
+                c0 = _lift_arg(node.args[0])
+                attrs: tuple[Any, ...] | None = None
+                if len(node.args) == 1:
+                    attrs = ()
+                else:
+                    dim = node.args[1]
+                    if isinstance(dim, int) and not isinstance(dim, bool):
+                        attrs = (int(dim),)
+                    elif isinstance(dim, (tuple, list)) and all(
+                        isinstance(value, int) and not isinstance(value, bool)
+                        for value in dim
+                    ):
+                        attrs = (tuple(int(value) for value in dim),)
+                if c0 is not None and attrs is not None:
+                    lifted_cid = eg.add(
+                        ENode("squeeze", (c0,), attrs),
+                        ClassMeta(shape=shape, dtype=dtype, is_const=is_const),
+                    )
+            elif op_name == "unflatten" and len(node.args) == 3:
+                c0 = _lift_arg(node.args[0])
+                dim = node.args[1]
+                sizes = node.args[2]
+                if (
+                    c0 is not None
+                    and isinstance(dim, int)
+                    and not isinstance(dim, bool)
+                    and isinstance(sizes, (tuple, list))
+                    and all(
+                        isinstance(value, int) and not isinstance(value, bool)
+                        for value in sizes
+                    )
+                ):
+                    lifted_cid = eg.add(
+                        ENode(
+                            "unflatten",
+                            (c0,),
+                            (int(dim), tuple(int(value) for value in sizes)),
+                        ),
                         ClassMeta(shape=shape, dtype=dtype, is_const=is_const),
                     )
 
@@ -696,6 +872,12 @@ def run_egraph_simplification(
                 fx_n = gm.graph.call_function(operator.truediv, (child_vals[0], child_vals[1]))
             elif enode.op == "neg":
                 fx_n = gm.graph.call_function(operator.neg, (child_vals[0],))
+            elif enode.op == "relu":
+                fx_n = gm.graph.call_function(torch.relu, (child_vals[0],))
+            elif enode.op == "gelu":
+                fx_n = gm.graph.call_function(torch.nn.functional.gelu, (child_vals[0],))
+            elif enode.op == "silu":
+                fx_n = gm.graph.call_function(torch.nn.functional.silu, (child_vals[0],))
             elif enode.op == "matmul":
                 fx_n = gm.graph.call_function(torch.matmul, (child_vals[0], child_vals[1]))
             elif enode.op == "transpose":
@@ -706,8 +888,33 @@ def run_egraph_simplification(
                 fx_n = gm.graph.call_function(torch.permute, (child_vals[0], enode.attrs[0]))
             elif enode.op == "reshape":
                 fx_n = gm.graph.call_function(torch.reshape, (child_vals[0], enode.attrs[0]))
+            elif enode.op == "flatten":
+                fx_n = gm.graph.call_function(
+                    torch.flatten, (child_vals[0], enode.attrs[0], enode.attrs[1])
+                )
+            elif enode.op == "unsqueeze":
+                fx_n = gm.graph.call_function(torch.unsqueeze, (child_vals[0], enode.attrs[0]))
+            elif enode.op == "squeeze":
+                fx_n = gm.graph.call_function(torch.squeeze, (child_vals[0], *enode.attrs))
+            elif enode.op == "unflatten":
+                fx_n = gm.graph.call_function(
+                    torch.unflatten, (child_vals[0], enode.attrs[0], enode.attrs[1])
+                )
             elif enode.op == "contiguous":
                 fx_n = gm.graph.call_method("contiguous", (child_vals[0],))
+            elif enode.op == "layout":
+                layout = Layout.from_attrs(enode.attrs)
+                if layout is None:  # pragma: no cover - canonical nodes are well formed
+                    raise RuntimeError("malformed layout e-node during extraction")
+                current = child_vals[0]
+                fx_n = current
+                for step in _layout_steps(layout):
+                    with gm.graph.inserting_after(current):
+                        if step[0] == "reshape":
+                            current = gm.graph.call_function(torch.reshape, (current, step[1]))
+                        else:
+                            current = gm.graph.call_function(torch.permute, (current, step[1]))
+                    fx_n = current
             else:
                 raise RuntimeError(f"Unknown ENode op during extraction: {enode.op}")
 
@@ -777,14 +984,34 @@ def run_egraph_simplification(
 
 
 def _cleanup_unused_submodules_and_buffers(gm: fx.GraphModule) -> None:
-    """Remove orphaned leaf submodules and temporary `_eg_` buffers not referenced by the graph."""
+    """Remove orphaned submodules and temporary `_eg_` buffers not referenced by the graph.
+
+    Reference sets are the graph's own ``call_module``/``get_attr`` targets. A
+    module is kept when it is referenced or when it *contains* a referenced
+    module (deleting a container would detach the live child), so a spliced
+    island whose nested ``nn.Linear`` layers were re-created as fresh modules
+    does not leave the originals behind as dead parameters.
+    """
     used_modules = {str(n.target) for n in gm.graph.nodes if n.op == "call_module"}
     used_attrs = {str(n.target) for n in gm.graph.nodes if n.op == "get_attr"}
+    referenced = used_modules | used_attrs
 
-    for name, mod in list(gm.named_children()):
-        # Check if `name` or any nested submodule under `name` is referenced
-        if not any(u == name or u.startswith(f"{name}.") for u in used_modules | used_attrs):
-            delattr(gm, name)
+    paths = sorted(
+        (name for name, _ in gm.named_modules() if name),
+        key=lambda name: name.count("."),
+        reverse=True,
+    )
+    for name in paths:
+        if any(target == name or target.startswith(f"{name}.") for target in referenced):
+            continue
+        # A live module may use its own children internally (a custom forward
+        # that is not decomposed into graph nodes), so never prune inside one.
+        if any(name.startswith(f"{target}.") for target in referenced):
+            continue
+        parent_path, _, child = name.rpartition(".")
+        parent = gm.get_submodule(parent_path) if parent_path else gm
+        if hasattr(parent, child):
+            delattr(parent, child)
 
     for buf_name in list(gm._buffers.keys()):
         if buf_name not in used_attrs:

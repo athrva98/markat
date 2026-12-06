@@ -3925,6 +3925,11 @@
       "count": 18,
       "phase": "affine_folding",
       "rule": "layernorm_affine_absorption"
+    },
+    {
+      "count": 1,
+      "phase": "algebraic_egraph",
+      "rule": "layout_canonical_permute"
     }
   ]
 }
