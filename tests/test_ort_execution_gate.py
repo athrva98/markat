@@ -50,7 +50,7 @@ from markat.config import (
 )
 from markat.exporter.onnx_export import export_onnx
 
-from _ort_host_probe import ort_cosine_floor, ort_sqnr_floor
+from _ort_host_probe import describe_host, ort_cosine_floor, ort_sqnr_floor
 
 
 def _real_model_config() -> SimplificationConfig:

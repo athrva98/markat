@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -229,6 +231,50 @@ def _ort_cosine_floor() -> float:
     return ort_cosine_floor(0.99, 0.97)
 
 
+def _dump_int8_debug(
+    proto: onnx.ModelProto,
+    example_input: torch.Tensor,
+    actual: torch.Tensor | None,
+) -> None:
+    """Dump the exported artifact and IO for cross-host INT8-parity triage.
+
+    Enabled via ``MARKAT_DEBUG_DUMP``; CI uploads the directory on failure so
+    a red run's artifact can be re-run through ORT on a green host — which
+    discriminates a host-kernel numeric difference from an artifact bug.
+    """
+    import numpy as np
+
+    dump_dir = os.environ.get("MARKAT_DEBUG_DUMP")
+    if not dump_dir:
+        return
+    tag = os.environ.get("MARKAT_DEBUG_TAG", "resnet18")
+    out = Path(dump_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    with open(out / f"{tag}.onnx", "wb") as handle:
+        handle.write(proto.SerializeToString())
+    np.save(out / f"{tag}_input.npy", example_input.detach().numpy())
+    if actual is None:
+        import onnxruntime as ort
+
+        session = ort.InferenceSession(
+            proto.SerializeToString(), providers=["CPUExecutionProvider"]
+        )
+        actual = torch.from_numpy(
+            session.run(None, {session.get_inputs()[0].name: example_input.numpy()})[0]
+        )
+    np.save(out / f"{tag}_actual.npy", actual.detach().numpy())
+    # Scale-shaped initializers: the calibration grid values are what a
+    # cross-host hash difference would have to come from.
+    scales: dict[str, list[float]] = {}
+    for tensor in proto.graph.initializer:
+        if tensor.data_type == onnx.TensorProto.FLOAT and len(tensor.dims) <= 4:
+            arr = np.frombuffer(tensor.raw_data, dtype="<f4").reshape(tuple(tensor.dims))
+            if arr.size <= 4096 and float(arr.min()) >= 0.0:
+                scales[tensor.name] = [round(float(v), 9) for v in arr.flatten()]
+    with open(out / f"{tag}_scales.json", "w", encoding="utf-8") as handle:
+        json.dump(scales, handle, indent=1, sort_keys=True)
+
+
 def _resnet_int8_inputs() -> tuple[nn.Module, list[torch.Tensor]]:
     torch.manual_seed(0)
     model = torchvision.models.resnet18(weights=None).eval()
@@ -282,6 +328,7 @@ def test_resnet18_static_int8_fuses_on_tensorrt_profile() -> None:
     assert "QLinearConv" in onnx_report.summary()
 
     assert onnx_report.ort_fidelity is not None
+    _dump_int8_debug(proto, calibration[0], None)
     # ORT's MLAS QLinearConv dispatch depends on the host CPU's integer
     # extensions. On VNNI-class dispatch the fused kernel holds ~29-33 dB; on
     # hosts without it (runner lottery, some shared CI runners) the accumulated
@@ -331,6 +378,7 @@ def test_generic_profile_exports_portable_qdq_without_raising() -> None:
     # ``require_fused_int8`` cannot turn a remaining Q/DQ boundary into an error.
     assert "unfused_qdq_around_quantized" in onnx_report.fusion_audit
     assert onnx_report.ort_fidelity is not None
+    _dump_int8_debug(proto, calibration[0], None)
     assert onnx_report.ort_fidelity.cosine_similarity > _ort_cosine_floor(), (
         f"INT8 ORT cosine below floor [artifact_sha256="
         f"{hashlib.sha256(proto.SerializeToString()).hexdigest()[:16]} "
