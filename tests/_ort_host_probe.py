@@ -18,6 +18,7 @@ independent of markat, so a markat regression can never mask the probe.
 from __future__ import annotations
 
 import functools
+from typing import Any
 
 _HIGH_QUALITY_SQNR_DB = 25.0
 """Classification threshold between dispatch classes.
@@ -165,6 +166,37 @@ def ort_sqnr_floor(strict: float, relaxed: float) -> float:
 def ort_cosine_floor(strict: float, relaxed: float) -> float:
     """INT8 ORT-parity cosine floor, qualified like :func:`ort_sqnr_floor`."""
     return strict if _mlas_quality_class() == "high" else relaxed
+
+
+def output_saturation_fraction(proto: Any, actual: Any) -> float:
+    """Fraction of final-output values pinned at the quantizer's grid boundary.
+
+    Cross-host evidence (CI artifact re-run locally): MLAS QLinearConv parity
+    is a runtime property — the identical artifact measured 32.2 dB locally
+    and 12.6 dB on drift-class CI runners, so no SQNR floor can separate a
+    healthy artifact from a clipped one on every host. Saturation is
+    kernel-independent instead: values landing exactly on the final
+    DequantizeLinear grid boundary mean the calibration grid was smaller than
+    the activations. Measured on the resnet18 artifact: healthy 0.05%, a
+    half-sized output grid (the mirrored-input-grid bug class) 7.25%.
+    """
+    import numpy as np
+    import onnx
+
+    graph_outputs = {o.name for o in proto.graph.output}
+    initializers = {t.name: t for t in proto.graph.initializer}
+    scale = None
+    for node in reversed(proto.graph.node):
+        if node.op_type == "DequantizeLinear" and node.output[0] in graph_outputs:
+            tensor = initializers.get(node.input[1])
+            if tensor is not None:
+                scale = float(np.frombuffer(tensor.raw_data, dtype="<f4")[0])
+            break
+    if scale is None or scale <= 0:
+        return 0.0
+    values = np.abs(np.asarray(actual).reshape(-1).astype(np.float32))
+    grid_max = 127.0 * scale
+    return float(np.mean(values >= 0.999 * grid_max))
 
 
 def describe_host() -> str:
