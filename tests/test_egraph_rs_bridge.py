@@ -328,6 +328,41 @@ def test_make_egraph_rejects_unknown_engine(monkeypatch: pytest.MonkeyPatch) -> 
         _rs_bridge.make_egraph()
 
 
+def test_make_egraph_rejects_require_rs_with_python_engine(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`MARKAT_REQUIRE_RS=1` and `MARKAT_EGRAPH=python` contradict each other."""
+    monkeypatch.setattr(_rs_bridge, "_rs", _fake_module())
+    monkeypatch.setenv("MARKAT_EGRAPH", "python")
+    monkeypatch.setenv("MARKAT_REQUIRE_RS", "1")
+    with pytest.raises(RuntimeError, match="MARKAT_EGRAPH=python"):
+        _rs_bridge.make_egraph()
+
+    # The conflict is a selection error even when the extension is absent.
+    monkeypatch.setattr(_rs_bridge, "_rs", None)
+    with pytest.raises(RuntimeError, match="MARKAT_EGRAPH=python"):
+        _rs_bridge.make_egraph()
+
+
+def test_make_egraph_miss_message_names_the_actual_trigger(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(_rs_bridge, "_rs", None)
+    monkeypatch.delenv("MARKAT_EGRAPH", raising=False)
+    monkeypatch.setenv("MARKAT_REQUIRE_RS", "1")
+    with pytest.raises(RuntimeError) as required:
+        _rs_bridge.make_egraph()
+    assert "MARKAT_REQUIRE_RS requires" in str(required.value)
+    assert "MARKAT_EGRAPH=rust" not in str(required.value)
+
+    monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
+    monkeypatch.setenv("MARKAT_EGRAPH", "rust")
+    with pytest.raises(RuntimeError) as requested:
+        _rs_bridge.make_egraph()
+    assert "MARKAT_EGRAPH=rust requested" in str(requested.value)
+    assert "MARKAT_REQUIRE_RS requires" not in str(requested.value)
+
+
 def test_adapter_add_existing_node_without_meta() -> None:
     engine = _engine()
     first = engine.add(ENode("raw", ()))
@@ -416,6 +451,30 @@ def test_adapter_generic_rule_with_changed_standard_pattern() -> None:
     )
     assert engine.saturate([rule], max_iterations=3) == ["double_neg"]
     assert any(node.op == "mystery" for node in engine.classes[engine.find(neg)].nodes)
+
+
+def test_adapter_custom_apply_fn_under_a_standard_name_uses_the_python_loop() -> None:
+    """Eligibility must include ``apply_fn``, not just name and pattern.
+
+    A caller can reuse a standard rule's name and left-hand side while supplying
+    a different implementation. The native loop would silently run the built-in
+    rule, so such a rule must take the Python-driven path and execute its own
+    ``apply_fn``.
+    """
+    engine = _engine()
+    x = _leaf(engine, "x", (4,))
+    inner = engine.add(ENode("neg", (x,)), ClassMeta(shape=(4,)))
+    outer = engine.add(ENode("neg", (inner,)), ClassMeta(shape=(4,)))
+    called: list[int] = []
+
+    def apply(graph, cid: int, subst: dict[str, int]) -> int:
+        called.append(cid)
+        return graph.add(ENode("mystery", ()), graph.classes[cid].meta)
+
+    rule = RewriteRule("double_neg", RULES_BY_NAME["double_neg"].lhs, apply)
+    assert engine.saturate([rule], max_iterations=3) == ["double_neg"]
+    assert called
+    assert any(node.op == "mystery" for node in engine.classes[engine.find(outer)].nodes)
 
 
 def test_adapter_extract_best_skips_self_loops_and_unresolved_children() -> None:

@@ -9,6 +9,9 @@ implementation and always remains available. When the compiled extension
 adapter instead. Setting ``MARKAT_EGRAPH=python`` forces the reference engine and
 ``MARKAT_EGRAPH=rust`` requires the extension; ``MARKAT_REQUIRE_RS=1`` makes the
 extension mandatory without changing which engine is selected when present.
+Because requiring the extension and forcing the Python reference contradict
+each other, ``MARKAT_REQUIRE_RS=1`` together with ``MARKAT_EGRAPH=python`` is a
+selection error rather than a silent downgrade.
 
 The extension is optional at install time: a source install of ``markat`` never
 imports it eagerly through the package ``__init__``, so a missing extension can
@@ -27,7 +30,7 @@ import os
 from typing import Any
 
 from markat.egraph.core import ClassMeta, EGraph, ENode, PatOp, PatVar, Pattern
-from markat.egraph.rules import build_standard_rules
+from markat.egraph.rules import build_standard_rules, is_standard_rule_apply_fn
 
 try:  # optional compiled acceleration
     from markat import _egraph_rs as _rs
@@ -60,20 +63,38 @@ def requested_engine() -> str:
     return os.environ.get("MARKAT_EGRAPH", "").strip().lower()
 
 
-def _miss(engine: str) -> RuntimeError:
+def _miss(requested: str) -> RuntimeError:
+    if requested == "rust":
+        trigger = "MARKAT_EGRAPH=rust requested the compiled e-graph engine"
+        remedy = "unset MARKAT_EGRAPH"
+    else:
+        trigger = "MARKAT_REQUIRE_RS requires the compiled e-graph engine"
+        remedy = "unset MARKAT_REQUIRE_RS"
     return RuntimeError(
-        f"MARKAT_EGRAPH={engine} requested the compiled e-graph engine, but "
-        "markat._egraph_rs is not installed. Build it with `maturin develop "
-        "--release` or unset MARKAT_EGRAPH to use the Python reference engine."
+        f"{trigger}, but markat._egraph_rs is not installed. Build it with "
+        f"`maturin develop --release` or {remedy} to use the Python reference "
+        "engine."
     )
 
 
 def _native_rule_names(rules: list[Any]) -> list[str] | None:
-    """Return native rule names when every rule is a canonical standard rule."""
+    """Return native rule names when every rule is a canonical standard rule.
+
+    Eligibility requires the canonical name, left-hand-side pattern, and
+    ``apply_fn``. Checking only the first two would let a caller replace a
+    standard rule's behaviour while keeping its name and pattern, and the
+    native loop would silently run the built-in rule instead of the caller's.
+    Such a rule stays on the Python-driven loop, where its own ``apply_fn`` is
+    executed.
+    """
     names: list[str] = []
     for rule in rules:
         expected = _STANDARD_PATTERNS.get(rule.name)
-        if expected is None or rule.lhs != expected:
+        if (
+            expected is None
+            or rule.lhs != expected
+            or not is_standard_rule_apply_fn(rule.apply_fn)
+        ):
             return None
         names.append(rule.name)
     return names
@@ -396,18 +417,27 @@ def make_egraph() -> EGraph | EGraphEngine:
     ``MARKAT_EGRAPH=python`` forces the reference engine, ``MARKAT_EGRAPH=rust``
     requires the extension, and ``MARKAT_REQUIRE_RS=1`` requires it regardless
     of ``MARKAT_EGRAPH``. Requiring the extension without it installed raises
-    instead of silently selecting the reference engine.
+    instead of silently selecting the reference engine, and combining
+    ``MARKAT_REQUIRE_RS=1`` with ``MARKAT_EGRAPH=python`` raises because the two
+    requests contradict each other.
     """
     requested = requested_engine()
     if requested not in ("", "python", "rust"):
         raise ValueError(
             f"MARKAT_EGRAPH={requested!r} is not a supported engine; use 'python' or 'rust'"
         )
+    required = require_rust_extension()
     if requested == "python":
+        if required:
+            raise RuntimeError(
+                "MARKAT_REQUIRE_RS requires the compiled e-graph engine, but "
+                "MARKAT_EGRAPH=python forces the Python reference engine; unset "
+                "one of them"
+            )
         return EGraph()
-    if requested == "rust" or require_rust_extension():
+    if requested == "rust" or required:
         if _rs is None:
-            raise _miss(requested or "rust")
+            raise _miss(requested)
         return EGraphEngine(_rs)
     if _rs is None:
         return EGraph()

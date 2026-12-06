@@ -870,6 +870,9 @@ class _IntegrationModel(nn.Module):
 
 
 def _run_integration(monkeypatch: pytest.MonkeyPatch, engine_name: str):
+    # Selecting the Python engine is only valid without MARKAT_REQUIRE_RS; the
+    # two requests conflict by design (see make_egraph).
+    monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
     monkeypatch.setenv("MARKAT_EGRAPH", "python" if engine_name == "python" else "rust")
     torch.manual_seed(7)
     sample = torch.randn(4, 8)
@@ -904,6 +907,9 @@ def test_end_to_end_pass_runner_is_engine_equivalent(monkeypatch: pytest.MonkeyP
 
 
 def test_environment_selects_python_engine(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The suite may run with MARKAT_REQUIRE_RS=1; forcing Python conflicts with
+    # it by design, so this test clears the requirement before selecting.
+    monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
     monkeypatch.setenv("MARKAT_EGRAPH", "python")
     assert type(_rs_bridge.make_egraph()) is EGraph
 
