@@ -323,6 +323,41 @@ def test_vectorize_grid_sample_camera_streams(model: nn.Module, num_streams: int
         torch.testing.assert_close(ref, gm(*inputs), atol=1e-5, rtol=1e-5)
 
 
+def test_vectorize_grid_sample_reuses_unsplit_sources() -> None:
+    # Follows `test_vectorize_reuses_unsplit_source`: when every stream input and
+    # grid is one complete dim-0 split, the batched call must consume the unsplit
+    # sources directly instead of cat/split round-tripping the batch axis.
+    torch.manual_seed(18)
+
+    class SplitCameraStreams(nn.Module):
+        def forward(self, x: torch.Tensor, gx: torch.Tensor) -> torch.Tensor:
+            a, b = torch.split(x, [2, 2], dim=0)
+            ga, gb = torch.split(gx, [2, 2], dim=0)
+            return F.grid_sample(a, ga, align_corners=False) + F.grid_sample(
+                b, gb, align_corners=False
+            )
+
+    gm = fx.symbolic_trace(SplitCameraStreams().eval())
+    inputs = [torch.randn(4, 3, 8, 8), torch.rand(4, 5, 6, 2) * 2 - 1]
+    propagate_metadata(gm, tuple(inputs))
+    with torch.no_grad():
+        ref = gm(*inputs)
+
+    events = vectorize_isomorphic_streams(gm)
+    assert [event.rule_name for event in events] == [
+        "isomorphic_grid_sample_vectorization"
+    ]
+    assert len(_grid_sample_calls(gm)) == 1
+    batched_call = _grid_sample_calls(gm)[0]
+    assert batched_call.args[0].op == "placeholder"
+    assert batched_call.args[1].op == "placeholder"
+    assert not [
+        n for n in gm.graph.nodes if n.op == "call_function" and n.target is torch.cat
+    ]
+    with torch.no_grad():
+        torch.testing.assert_close(ref, gm(*inputs), atol=1e-5, rtol=1e-5)
+
+
 def test_vectorize_grid_sample_volumetric_streams() -> None:
     torch.manual_seed(5)
 
@@ -578,7 +613,33 @@ def test_grid_sample_refuses_shared_input() -> None:
     assert len(_grid_sample_calls(gm)) == 2
 
 
-def test_grid_sample_refuses_malformed_rank_or_coordinates() -> None:
+def test_stream_zipper_refuses_when_insertion_would_cross_a_consumer() -> None:
+    # `scaled` consumes the first ReLU before the second stream's input exists,
+    # so the batched replacement (inserted after that late input) would be read
+    # before it is defined. The zipper must refuse the group instead of
+    # emitting a graph that fails FX lint.
+    torch.manual_seed(16)
+
+    class EarlyConsumer(nn.Module):
+        def forward(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            early = F.relu(a)
+            scaled = early * 2.0
+            late_input = b * 0.5
+            late = F.relu(late_input)
+            return scaled + late
+
+    gm = fx.symbolic_trace(EarlyConsumer().eval())
+    inputs = [torch.randn(2, 4), torch.randn(2, 4)]
+    propagate_metadata(gm, tuple(inputs))
+    with torch.no_grad():
+        ref = gm(*inputs)
+
+    assert vectorize_isomorphic_streams(gm) == []
+    relu_calls = [n for n in gm.graph.nodes if n.op == "call_function" and n.target is F.relu]
+    assert len(relu_calls) == 2
+    gm.graph.lint()
+    with torch.no_grad():
+        torch.testing.assert_close(ref, gm(*inputs), atol=1e-6, rtol=1e-6)
     gm = fx.symbolic_trace(_TwoCameraStreams().eval())
     shapes = [(2, 3, 8, 8), (2, 5, 6, 3), (2, 3, 8, 8), (2, 5, 6, 3)]
     placeholders = [node for node in gm.graph.nodes if node.op == "placeholder"]
