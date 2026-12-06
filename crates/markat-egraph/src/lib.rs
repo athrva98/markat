@@ -53,6 +53,7 @@ pub mod ematching;
 pub mod fastmap;
 pub mod rules;
 pub mod saturation;
+pub mod slots;
 pub mod unionfind;
 
 #[cfg(feature = "python")]
