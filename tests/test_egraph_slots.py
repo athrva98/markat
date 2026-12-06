@@ -77,8 +77,10 @@ def test_flatten_merges_groups_and_tracks_order() -> None:
     # flatten(0, -1) on a single axis is a regroup to one group.
     flat = _identity((2, 3, 4)).flatten(0, -1)
     assert flat is not None and flat.shape == (24,)
-    # An empty range is a no-op, and invalid dimensions are rejected.
-    assert _identity((2, 3)).flatten(1, 0) == _identity((2, 3))
+    # An empty range is invalid in PyTorch, so it stays a barrier (None) and is
+    # never dropped as a no-op; invalid dimensions are rejected too.
+    assert _identity((2, 3)).flatten(1, 0) is None
+    assert _identity((2, 3)).flatten(-1, 0) is None
     assert _identity((2, 3)).flatten(0, 5) is None
 
 
@@ -152,6 +154,22 @@ def test_permutation_of_split_base_axis_is_a_barrier() -> None:
     assert split.permute((1, 0)) is None
     # A group reordering that leaves the split order intact is fine.
     assert split.permute((0, 1)) == split
+
+    # Equal extents are not a licence to reorder: the value is identical to the
+    # unpermuted layout, so accepting this transpose silently merged two
+    # different index maps. Compare block identity, not extents.
+    even = _identity((4,)).reshape((2, 2))
+    assert even is not None
+    assert even.permute((1, 0)) is None
+    assert even.transpose(0, 1) is None
+    assert even.transpose(0, 0) == even
+    assert _identity((6,)).reshape((3, 2)).permute((1, 0)) is None
+    # Three equal parts: any non-trivial reordering is still refused.
+    thirds = _identity((8,)).reshape((2, 2, 2))
+    assert thirds is not None
+    assert thirds.permute((1, 0, 2)) is None
+    assert thirds.permute((2, 1, 0)) is None
+    assert thirds.permute((0, 1, 2)) == thirds
 
 
 def test_build_normalises_and_validates() -> None:

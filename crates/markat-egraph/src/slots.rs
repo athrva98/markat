@@ -35,11 +35,25 @@
 //! # Modelled class (scope)
 //!
 //! The algebra is total on the class `C` in which every root axis's blocks are
-//! contiguous in the flat sequence and in root order. `C` contains every
-//! `permute`/`transpose`, every `unsqueeze`/`squeeze`, every `flatten`, and the
-//! `unflatten`/`reshape` operations whose boundaries align with whole blocks or
-//! split a single block. An operation that would leave `C` returns `None`; the
-//! rewrite engines then keep the un-composed e-node for that step. See
+//! contiguous in the flat sequence and keep their relative order under a
+//! reordering. `C` contains every `unsqueeze`/`squeeze`, every non-empty
+//! `flatten`, the `unflatten`/`reshape` operations whose boundaries align with
+//! whole blocks or split a single block, and a `permute`/`transpose` only when
+//! the new flat order keeps every root axis's own blocks in their original
+//! relative order.
+//!
+//! That last restriction is a soundness requirement. A split base axis owns
+//! several blocks; permuting them apart changes the index map, but when the
+//! split produced equal extents the serialised value stays identical to the
+//! unpermuted layout, so the e-graph would merge the two classes and emit the
+//! wrong graph. [`Layout::permute`] therefore compares each block's original
+//! flat index in the new order and returns `None` unless every root axis's
+//! blocks are increasing.
+//!
+//! An operation that would leave `C` — permuting apart the parts of a split
+//! base axis, crossing two base axes' digits, or a `flatten` whose `start_dim`
+//! is after its `end_dim` (PyTorch raises there) — returns `None`; the rewrite
+//! engines then keep the un-composed e-node for that step. See
 //! `src/markat/egraph/slots.py` for the reasoning; the two implementations are
 //! line-for-line equivalent.
 
@@ -256,6 +270,11 @@ impl Layout {
     }
 
     /// Reorder axes by `dims` (PyTorch `permute` semantics).
+    ///
+    /// Returns `None` when the reordering would move one root axis's own
+    /// blocks relative to each other (for example a reshape that split the
+    /// axis and a later transpose of the resulting halves): the block
+    /// extents alone cannot distinguish that map from the unpermuted one.
     pub fn permute(&self, dims: &[i64]) -> Option<Self> {
         let rank = self.shape.len();
         if dims.len() != rank {
@@ -276,34 +295,33 @@ impl Layout {
         }
         let starts = self.group_starts();
         let mut blocks = Vec::with_capacity(self.blocks.len());
+        let mut origin: Vec<usize> = Vec::with_capacity(self.blocks.len());
         let mut groups = Vec::with_capacity(rank);
         let mut shape = Vec::with_capacity(rank);
         for position in positions {
             let start = starts[position];
-            blocks.extend_from_slice(&self.blocks[start..start + self.groups[position]]);
+            for offset in 0..self.groups[position] {
+                blocks.push(self.blocks[start + offset].clone());
+                origin.push(start + offset);
+            }
             groups.push(self.groups[position]);
             shape.push(self.shape[position]);
         }
         // Reordering groups must not reorder one root axis's own blocks: that
         // would silently change the mapping instead of composing the layout.
-        let mut before: Vec<(usize, Vec<i64>)> = Vec::new();
-        for block in &self.blocks {
-            match before.iter_mut().find(|(base, _)| *base == block.base) {
-                Some((_, extents)) => extents.push(block.extent),
-                None => before.push((block.base, vec![block.extent])),
+        // Extents are not enough to detect it: an equal split has identical
+        // per-block extents, so compare each block's original flat index.
+        let mut last_origin: Vec<Option<usize>> = vec![None; self.base_shape.len()];
+        for (old_index, block) in origin.iter().zip(blocks.iter()) {
+            if block.base >= self.base_shape.len() {
+                return None;
             }
-        }
-        let mut after: Vec<(usize, Vec<i64>)> = Vec::new();
-        for block in &blocks {
-            match after.iter_mut().find(|(base, _)| *base == block.base) {
-                Some((_, extents)) => extents.push(block.extent),
-                None => after.push((block.base, vec![block.extent])),
+            if let Some(previous) = last_origin[block.base] {
+                if *old_index <= previous {
+                    return None;
+                }
             }
-        }
-        before.sort_by_key(|(base, _)| *base);
-        after.sort_by_key(|(base, _)| *base);
-        if before != after {
-            return None;
+            last_origin[block.base] = Some(*old_index);
         }
         Layout::build(shape, self.base_shape.clone(), blocks, groups)
     }
@@ -369,6 +387,10 @@ impl Layout {
     }
 
     /// Merge the axis range `[start_dim, end_dim]` (PyTorch `flatten`).
+    ///
+    /// PyTorch raises when `start_dim` is after `end_dim`, so that call is not
+    /// representable: it returns `None` and stays a barrier instead of being
+    /// dropped as a no-op.
     pub fn flatten(&self, start_dim: i64, end_dim: i64) -> Option<Self> {
         let rank = self.shape.len() as i64;
         if start_dim < -rank || start_dim >= rank || end_dim < -rank || end_dim >= rank {
@@ -377,7 +399,7 @@ impl Layout {
         let start = start_dim.rem_euclid(rank) as usize;
         let end = end_dim.rem_euclid(rank) as usize;
         if start > end {
-            return Some(self.clone());
+            return None;
         }
         let merged = product(&self.shape[start..=end]);
         let mut shape = self.shape[..start].to_vec();

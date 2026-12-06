@@ -48,24 +48,38 @@ Modelled class (scope)
 ----------------------
 
 The algebra is total on the class ``C`` in which every root axis's blocks are
-contiguous in the flat sequence and in root order. ``C`` contains:
+contiguous in the flat sequence and keep their relative order under a
+reordering. ``C`` contains:
 
-* every ``permute``/``transpose`` of a representable layout;
 * every ``unsqueeze``/``squeeze`` (unit output axes own zero blocks);
-* every ``flatten`` (it only removes a group boundary);
+* every ``flatten`` whose range is non-empty (it only removes a group
+  boundary);
 * ``unflatten``/``reshape`` whose boundaries either align with whole blocks, or
   split a *single* block (a base axis) into the requested extents. The latter
-  covers ``x.reshape(2, 3)`` on a ``(6,)`` tensor.
+  covers ``x.reshape(2, 3)`` on a ``(6,)`` tensor; and
+* a ``permute``/``transpose`` of a representable layout only when the new flat
+  order keeps every root axis's own blocks in their original relative order.
+
+The last restriction is a soundness requirement, not an omission. A split base
+axis owns several blocks; permuting them apart changes the index map, but the
+blocks' extents (and therefore the serialised slot value when the blocks were
+split into equal extents) can stay identical. Accepting such a permutation would
+hash-cons the permuted node onto the unpermuted class and materialise the wrong
+graph. Block identity, not extent, decides composition: :meth:`Layout.permute`
+compares the original flat index of every block in the new order and refuses
+when a root axis's blocks are not increasing. A split is therefore reordered as
+one unit at most.
 
 An operation that would leave ``C`` -- reordering the parts of a base axis that
-an earlier reshape split, or regrouping so that a base axis's digits straddle
-another base axis's digits -- returns ``None``. ``None`` means "the slot map
-cannot represent this sequence"; the rewrite engines then keep the original
-e-node for that step instead of composing it. This is the one documented
-simplification: it is impossible to represent arbitrary reshape/permute
-interleavings in bounded space (a reshape can produce a non-separable index map
-such as ``a = (4*i + j) // 3``), so the algebra is closed on ``C`` and honest
-about the boundary.
+an earlier reshape split, regrouping so that a base axis's digits straddle
+another base axis's digits, or a ``flatten`` whose ``start_dim`` is after its
+``end_dim`` (PyTorch raises for that call, so it must stay a barrier) -- returns
+``None``. ``None`` means "the slot map cannot represent this sequence"; the
+rewrite engines then keep the original e-node for that step instead of composing
+it. This is the one documented simplification: it is impossible to represent
+arbitrary reshape/permute interleavings in bounded space (a reshape can produce
+a non-separable index map such as ``a = (4*i + j) // 3``), so the algebra is
+closed on ``C`` and honest about the boundary.
 
 The algebra is defined for tensors whose extents are positive concrete
 integers. Symbolic or zero extents are treated as layout roots. The mirror
@@ -258,7 +272,13 @@ class Layout:
         return starts
 
     def permute(self, dims: Sequence[Any]) -> "Layout | None":
-        """Reorder axes by ``dims`` (PyTorch ``permute`` semantics)."""
+        """Reorder axes by ``dims`` (PyTorch ``permute`` semantics).
+
+        Returns ``None`` when the reordering would move one root axis's own
+        blocks relative to each other (for example a reshape that split the
+        axis and a later transpose of the resulting halves): the block
+        extents alone cannot distinguish that map from the unpermuted one.
+        """
         rank = len(self.shape)
         if len(dims) != rank:
             return None
@@ -274,23 +294,25 @@ class Layout:
             return None
         starts = self._group_starts()
         blocks: list[Block] = []
+        origin: list[int] = []
         groups: list[int] = []
         shape: list[int] = []
         for position in positions:
             start = starts[position]
             blocks.extend(self.blocks[start : start + self.groups[position]])
+            origin.extend(range(start, start + self.groups[position]))
             groups.append(self.groups[position])
             shape.append(self.shape[position])
         # Reordering groups must not reorder one root axis's own blocks: that
         # would silently change the mapping instead of composing the layout.
-        before: dict[int, list[int]] = {}
-        for block in self.blocks:
-            before.setdefault(block.base, []).append(block.extent)
-        after: dict[int, list[int]] = {}
-        for block in blocks:
-            after.setdefault(block.base, []).append(block.extent)
-        if before != after:
-            return None
+        # Extents are not enough to detect it: an equal split has identical
+        # per-block extents, so compare each block's original flat index.
+        seen_origin: dict[int, list[int]] = {}
+        for old_index, block in zip(origin, blocks):
+            seen_origin.setdefault(block.base, []).append(old_index)
+        for indices in seen_origin.values():
+            if any(first >= second for first, second in zip(indices, indices[1:])):
+                return None
         return Layout.build(shape, self.base_shape, blocks, groups)
 
     def transpose(self, dim0: Any, dim1: Any) -> "Layout | None":
@@ -344,7 +366,12 @@ class Layout:
         return Layout.build(shape, self.base_shape, self.blocks, groups)
 
     def flatten(self, start_dim: Any = 0, end_dim: Any = -1) -> "Layout | None":
-        """Merge the axis range ``[start_dim, end_dim]`` (PyTorch ``flatten``)."""
+        """Merge the axis range ``[start_dim, end_dim]`` (PyTorch ``flatten``).
+
+        PyTorch raises when ``start_dim`` is after ``end_dim``, so that call is
+        not representable: it returns ``None`` and stays a barrier instead of
+        being dropped as a no-op.
+        """
         rank = len(self.shape)
         if not _is_dim(start_dim) or not _is_dim(end_dim):
             return None
@@ -354,7 +381,7 @@ class Layout:
         start %= rank
         end %= rank
         if start > end:
-            return self
+            return None
         merged = _product(self.shape[start : end + 1])
         shape = self.shape[:start] + (merged,) + self.shape[end + 1 :]
         groups = (

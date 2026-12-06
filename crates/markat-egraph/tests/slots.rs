@@ -76,7 +76,9 @@ fn flatten_merges_groups_and_tracks_order() {
     assert_eq!(layout.groups, vec![1, 1, 2]);
     let flat = identity(&[2, 3, 4]).flatten(0, -1).unwrap();
     assert_eq!(flat.shape, vec![24]);
-    assert_eq!(identity(&[2, 3]).flatten(1, 0), Some(identity(&[2, 3])));
+    // An empty range raises in PyTorch, so it is a barrier, not a no-op.
+    assert!(identity(&[2, 3]).flatten(1, 0).is_none());
+    assert!(identity(&[2, 3]).flatten(-1, 0).is_none());
     assert!(identity(&[2, 3]).flatten(0, 5).is_none());
 
     let moved = layout.transpose(1, 2).unwrap();
@@ -131,6 +133,23 @@ fn permutation_of_split_base_axis_is_a_barrier() {
     let split = identity(&[12]).reshape(&[3, 4]).unwrap();
     assert!(split.permute(&[1, 0]).is_none());
     assert_eq!(split.permute(&[0, 1]), Some(split));
+
+    // Equal extents are not a licence to reorder: the value equals the
+    // unpermuted layout while the index map differs, so composition must be
+    // refused by comparing block identity, not extents.
+    let even = identity(&[4]).reshape(&[2, 2]).unwrap();
+    assert!(even.permute(&[1, 0]).is_none());
+    assert!(even.transpose(0, 1).is_none());
+    assert_eq!(even.transpose(0, 0), Some(even));
+    assert!(identity(&[6])
+        .reshape(&[3, 2])
+        .unwrap()
+        .permute(&[1, 0])
+        .is_none());
+    let thirds = identity(&[8]).reshape(&[2, 2, 2]).unwrap();
+    assert!(thirds.permute(&[1, 0, 2]).is_none());
+    assert!(thirds.permute(&[2, 1, 0]).is_none());
+    assert_eq!(thirds.permute(&[0, 1, 2]), Some(thirds));
 }
 
 #[test]
