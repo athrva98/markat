@@ -405,9 +405,14 @@ class EGraphEngine:
         The island is built in Python from the mirror (candidate e-nodes, their
         costs through ``node_cost_fn``, children, and roots) and the selection
         is computed by the native single-payment solver, which is authoritative
-        when the extension is active. Annotation and the tree fast path are
-        shared with the reference engine, so both engines see identical inputs
-        and produce identical selections.
+        when the extension is active. Annotation is shared with the reference
+        engine and the tree fast path is mirrored; both engines run the same
+        deterministic algorithm over the same island, so a completed exact
+        search selects the same e-nodes. The native solver's fallback budget is
+        wall-clock while the reference uses process CPU time, so under host load
+        the native search can fall back to the deterministic greedy heuristic
+        earlier and report ``mode="greedy"``/``exact=False``; that result is
+        valid but can differ from the reference selection.
         """
         from markat.egraph.extract import Solution, extract_best
 

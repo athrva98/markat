@@ -58,6 +58,16 @@
 //! optimal (proved by exhaustiveness plus the admissible bound); the returned
 //! `bound` is the root lower bound so a caller can report the residual gap.
 //!
+//! # Routing
+//!
+//! The tree relaxation is exact only when the tree price equals the
+//! single-payment price for every materialised class. That requires every
+//! e-class to have at most one consumer **counting the roots as consumers**: a
+//! root referenced by another candidate e-node is charged once as that e-node's
+//! child and again as its own root, while the artifact pays it once. Such an
+//! island is routed to the exact DAG solver even when no class has an indegree
+//! above one.
+//!
 //! # Fallback
 //!
 //! The search is exponential. An island above [`MAX_EXACT_NODES`] candidate
@@ -70,9 +80,19 @@
 //! the tree artifact's cost because the tree selection is acyclic and is always
 //! a candidate.
 //!
+//! The native budget is wall-clock ([`Instant`]) because portable thread-CPU
+//! time is not available without `unsafe` or a platform crate; the Python
+//! reference measures process CPU time. Under host load the native safety valve
+//! can therefore trigger earlier and return the deterministic greedy result
+//! (`Mode::Greedy`, `exact = false`) where the reference would complete its
+//! exact search. The clock-independent [`MAX_EXACT_EXPANSIONS`] cap is the
+//! primary switch; the time budget only guards against a pathologically slow
+//! host, and every fallback is reported rather than claimed exact.
+//!
 //! The algorithms here are mirrored one-for-one by the pure-Python reference in
 //! `markat.egraph.extract`; both consume the same island (candidate e-nodes,
-//! costs, children, roots), so their selections are directly comparable.
+//! costs, children, roots), so a completed exact search selects the same
+//! e-nodes. The wall-clock caveat above is the only source of divergence.
 
 use std::time::Instant;
 
@@ -124,7 +144,8 @@ pub struct Island {
 /// Which algorithm produced a [`Solution`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
-    /// Tree relaxation; exact because no e-class is shared.
+    /// Tree relaxation; exact because no e-class is shared by consumers
+    /// (roots count as consumers).
     Tree,
     /// Branch-and-bound completed and proved optimality.
     Exact,
@@ -152,9 +173,13 @@ pub struct Solution {
     pub mode: Mode,
     /// Whether `mode == Exact` (optimality proved) or the island was a tree.
     pub exact: bool,
-    /// Single-payment cost of the roots' closure.
+    /// Single-payment cost of the roots' closure (`0.0` when no root is
+    /// materialised).
     pub total: f64,
-    /// Root lower bound of the exact search (tree/greedy cost when not run).
+    /// Admissible lower bound on the optimum. For a completed exact search it
+    /// is the root lower bound; for a greedy fallback it is the sum of the
+    /// roots' cheapest e-node costs. Never exceeds `total` for non-negative
+    /// work-unit costs.
     pub bound: f64,
     /// Cost of the deterministic greedy fallback, for gap reporting.
     pub greedy_total: f64,
@@ -219,9 +244,11 @@ fn closure(island: &Island, selection: &[Option<usize>]) -> Vec<bool> {
             }
         }
     }
-    // Roots that have no candidate e-node are still "materialised" in the sense
-    // that they are part of the requested surface; they contribute no cost, so
-    // marking them keeps the closure symmetric with the Python reference.
+    // A root is only materialised when the selection gives it an e-node. The
+    // island builder only supplies roots with a resolvable derivation, so an
+    // absent root here has no candidate and contributes no cost; it is left
+    // unmaterialised rather than being marked with an imaginary zero-cost
+    // e-node. The Python reference's `_closure` behaves identically.
     visited
 }
 
@@ -380,8 +407,18 @@ fn greedy(
         selection
     };
 
+    // Two rounds, matching the Python reference exactly:
+    //   round 0 frees every shared class (the optimistic single-payment view);
+    //   round 1 frees only the shared classes the best selection materialises,
+    //   so an unused facility stops attracting consumers.
+    // The reference never evaluates a third candidate priced with an empty
+    // `free` set, so neither does this engine; evaluating one would let ties
+    // select different e-nodes in the two engines.
     let mut free = vec![false; island.num_classes];
-    for round in 0..3 {
+    for (index, &count) in indegree.iter().enumerate() {
+        free[index] = count > 1;
+    }
+    for round in 0..2 {
         let candidate = choose(&free);
         if is_acyclic(island, &candidate) {
             let total = closure_cost(island, &candidate);
@@ -392,11 +429,6 @@ fn greedy(
         }
         match round {
             0 => {
-                for (index, &count) in indegree.iter().enumerate() {
-                    free[index] = count > 1;
-                }
-            }
-            1 => {
                 let visited = closure(island, &best_selection);
                 for index in 0..island.num_classes {
                     free[index] = visited[index] && indegree[index] > 1;
@@ -524,10 +556,11 @@ impl<'a> Search<'a> {
             return false;
         }
         self.required[owner] = true;
-        if self.selection[owner].is_none() {
-            self.frontier_lower += self.min_cost[owner];
-            self.undecided += 1;
-        }
+        // A newly required class is always still undecided: the search selects
+        // only classes that are already required, so a selected class would
+        // have returned above.
+        self.frontier_lower += self.min_cost[owner];
+        self.undecided += 1;
         true
     }
 
@@ -573,8 +606,13 @@ impl<'a> Search<'a> {
     }
 
     fn choose_class(&self) -> Option<usize> {
+        use std::cmp::Reverse;
+
         let mut best_owner: Option<usize> = None;
-        let mut best_key: Option<(f64, f64, usize)> = None;
+        // The third key is `Reverse(owner)` so the lexicographic maximum breaks
+        // ties toward the *smallest* class id, matching the Python reference's
+        // maximisation of `-owner`.
+        let mut best_key: Option<(f64, f64, Reverse<usize>)> = None;
         for owner in 0..self.island.num_classes {
             if !self.required[owner] || self.selection[owner].is_some() {
                 continue;
@@ -589,14 +627,14 @@ impl<'a> Search<'a> {
             } else {
                 0.0
             };
-            let key = (self.min_cost[owner], regret, owner);
+            let key = (self.min_cost[owner], regret, Reverse(owner));
             let replace = match best_key {
                 None => true,
                 Some((min, regret_best, owner_best)) => key
                     .0
                     .total_cmp(&min)
                     .then(key.1.total_cmp(&regret_best))
-                    .then(owner_best.cmp(&key.2))
+                    .then(key.2.cmp(&owner_best))
                     .is_gt(),
             };
             if replace {
@@ -807,6 +845,9 @@ fn solve_island_components(
     for classes in &groups {
         let (sub, origin) = sub_island(island, classes);
         if sub.roots.is_empty() {
+            // A component with no requested root is not part of the artifact.
+            // Skip it in both engines so a disconnected class can never change
+            // the reported mode; the Python reference does the same.
             continue;
         }
         let solution = solve_single(&sub, budget_seconds, max_exact_nodes, max_expansions);
@@ -853,6 +894,7 @@ fn solve_single(
     let (tree_selection, _) = tree_extract(island);
     let (greedy_selection, greedy_total) = greedy(island, &nodes_of, &tree_selection);
     let tree_total = closure_cost(island, &tree_selection);
+    let min_cost = island.min_node_cost(&nodes_of);
 
     let mut indegree = vec![0usize; island.num_classes];
     for node in &island.nodes {
@@ -860,7 +902,15 @@ fn solve_single(
             indegree[child] += 1;
         }
     }
-    let shared = indegree.iter().any(|&count| count > 1);
+    // A root referenced by another candidate e-node is a consumer of itself in
+    // the tree objective: that edge adds its subtree cost and the root is then
+    // charged again as a root. Count roots as consumers when deciding whether
+    // the tree price is exact.
+    let root_consumed = island
+        .roots
+        .iter()
+        .any(|&root| indegree.get(root).copied().unwrap_or(0) > 0);
+    let shared = indegree.iter().any(|&count| count > 1) || root_consumed;
     if !shared {
         return Solution {
             selection: project(island, &tree_selection),
@@ -872,12 +922,22 @@ fn solve_single(
         };
     }
     if island.nodes.len() > max_exact_nodes {
+        // Admissible bound for the fallback: every root must materialise one
+        // e-node, so the sum of their cheapest e-node costs cannot exceed any
+        // closed selection's total. The tree total is *not* a lower bound (the
+        // greedy result can be cheaper than it), so it must not be reported as
+        // `bound`.
+        let root_bound: f64 = island
+            .roots
+            .iter()
+            .map(|&root| min_cost.get(root).copied().unwrap_or(f64::INFINITY))
+            .sum();
         return Solution {
             selection: project(island, &greedy_selection),
             mode: Mode::Greedy,
             exact: false,
             total: greedy_total,
-            bound: tree_total,
+            bound: root_bound,
             greedy_total,
         };
     }
@@ -917,5 +977,118 @@ fn solve_single(
         total: search.best_total,
         bound: search.root_bound,
         greedy_total,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn node(class: usize, cost: f64, children: Vec<usize>) -> NodeSpec {
+        NodeSpec {
+            class,
+            cost,
+            refs: children.clone(),
+            children,
+        }
+    }
+
+    #[test]
+    fn root_consumer_routes_to_the_exact_solver() {
+        // A = {inner(S) 1, leaf_a 2}, S = {leaf_s 2}, roots [A, S].
+        let island = Island::new(
+            2,
+            vec![
+                node(0, 1.0, vec![1]),
+                node(0, 2.0, vec![]),
+                node(1, 2.0, vec![]),
+            ],
+            vec![0, 1],
+        );
+        let solution = solve_island(&island, 1.0, MAX_EXACT_NODES);
+        assert_eq!(solution.mode, Mode::Exact);
+        assert!(solution.exact);
+        assert_eq!(solution.total, 3.0);
+        assert_eq!(solution.selection[0], Some(0));
+        assert_eq!(solution.selection[1], Some(2));
+    }
+
+    #[test]
+    fn choose_class_ties_toward_the_smallest_class() {
+        let island = Island::new(
+            2,
+            vec![node(0, 1.0, vec![]), node(1, 1.0, vec![])],
+            vec![0, 1],
+        );
+        let nodes_of = island.nodes_of();
+        let mut search = Search::new(
+            &island,
+            &nodes_of,
+            &[None; 2],
+            0.0,
+            Instant::now() + Duration::from_secs(1),
+            1000,
+        );
+        assert!(search.require(0));
+        assert!(search.require(1));
+        assert_eq!(search.choose_class(), Some(0));
+    }
+
+    #[test]
+    fn rootless_components_are_skipped() {
+        let island = Island::new(
+            8,
+            vec![
+                node(0, 1.0, vec![]),
+                node(1, 2.0, vec![0]),
+                node(2, 0.0, vec![]),
+                node(3, 0.0, vec![]),
+                node(4, 9.0, vec![2, 3]),
+                node(5, 1.0, vec![4]),
+                node(5, 6.0, vec![2, 3]),
+                node(6, 1.0, vec![4]),
+                node(6, 6.0, vec![2, 3]),
+                node(7, 1.0, vec![5, 6]),
+            ],
+            vec![1],
+        );
+        let solution = solve_island_with_limit(&island, 1.0, 0, MAX_EXACT_EXPANSIONS);
+        assert_eq!(solution.mode, Mode::Tree);
+        assert!(solution.exact);
+        assert_eq!(solution.total, 3.0);
+        assert_eq!(solution.bound, 3.0);
+        assert_eq!(solution.greedy_total, 3.0);
+        for owner in 2..8 {
+            assert_eq!(solution.selection[owner], None);
+        }
+    }
+
+    #[test]
+    fn greedy_fallback_reports_an_admissible_bound() {
+        let island = Island::new(
+            2,
+            vec![
+                node(0, 1.0, vec![1]),
+                node(0, 2.0, vec![]),
+                node(1, 2.0, vec![]),
+            ],
+            vec![0, 1],
+        );
+        let solution = solve_island_with_limit(&island, 1.0, 0, MAX_EXACT_EXPANSIONS);
+        assert_eq!(solution.mode, Mode::Greedy);
+        assert!(!solution.exact);
+        assert!(solution.bound <= solution.total);
+        assert_eq!(solution.total, solution.greedy_total);
+    }
+
+    #[test]
+    fn root_without_a_candidate_is_not_materialised() {
+        let island = Island::new(2, vec![node(0, 1.0, vec![])], vec![1]);
+        let solution = solve_island(&island, 1.0, MAX_EXACT_NODES);
+        assert_eq!(solution.mode, Mode::Tree);
+        assert!(solution.exact);
+        assert_eq!(solution.total, 0.0);
+        assert_eq!(solution.selection, vec![None, None]);
     }
 }

@@ -50,14 +50,21 @@ e-nodes, so an expansive island can reach the budget/expansion cap first; the
 deterministic greedy result is then returned and the solution is marked
 inexact rather than claiming optimality.
 
-Routing: an island with no shared e-class (every referenced e-class has exactly
-one parent e-node and no e-node repeats a child) is solved with the tree
-relaxation, which is exact there. Everything else goes through the DAG solver.
+Routing: an island is handed to the tree relaxation only when the tree price is
+provably the single-payment price, which requires every e-class to have at most
+one consumer *including the roots as consumers*. A root referenced by another
+candidate e-node is consumed twice by the tree objective: once as the child of
+that e-node and again as its own root. Treating that root as shared routes the
+island to the DAG solver, which pays it once. Everything else also goes through
+the DAG solver.
 
 The Rust engine implements the same algorithm in ``extract_dag.rs`` and is
 authoritative when the compiled extension is active; it receives exactly the
-island built here (candidate sets, costs, children, roots) so the two are
-directly comparable.
+island built here (candidate sets, costs, children, roots) so a completed exact
+search selects the same e-nodes. The native solver measures its fallback budget
+with a wall clock while this reference measures CPU time, so under host load
+the native search can fall back to the deterministic greedy heuristic earlier;
+that result is reported as inexact and may differ from the reference selection.
 """
 
 from __future__ import annotations
@@ -146,11 +153,16 @@ class Solution:
     selection: tuple[int | None, ...]
     mode: str
     exact: bool
-    # Cost of the selected roots' closure (single payment). ``inf`` when no
-    # root is materialised (only possible for an empty island).
+    # Cost of the selected roots' closure (single payment). ``0.0`` when no
+    # root is materialised (an empty island or an island whose roots have no
+    # resolvable derivation).
     total: float
-    # Lower bound the exact search started from, and the greedy fallback's
-    # cost, so a caller can report the measured optimality gap.
+    # Admissible lower bound on the optimum. For a completed exact search it is
+    # the root bound the search started from; for the greedy fallback it is the
+    # sum of the roots' cheapest e-node costs. Never exceeds ``total`` for the
+    # non-negative work-unit costs the extractor prices. ``greedy_total`` is the
+    # deterministic fallback's cost, so a caller can report the measured
+    # optimality gap.
     bound: float
     greedy_total: float
 
@@ -314,21 +326,26 @@ def build_island(
             )
             nodes_of_lists[local_owner].append(node_index)
 
-    # Sharing is a property of the *candidate* graph: an e-class referenced by
-    # two e-nodes, or twice by one e-node, has more than one consumer, so the
-    # tree price counts its subtree more than once. Only then can the tree
-    # optimum differ from the DAG optimum.
+    # Sharing is a property of the *candidate* graph as consumed by the roots.
+    # An e-class referenced by two e-nodes, or twice by one e-node, has more
+    # than one parent. A root is also a consumer: when another candidate e-node
+    # references it, the tree objective charges the root's subtree on that edge
+    # and then charges the root again as a root, while the artifact pays it
+    # once. Both cases make the tree price differ from the single-payment price.
     indegree = [0] * len(island_classes)
     for node in nodes:
         for child in node.refs:
             indegree[child] += 1
-    shared = any(count > 1 for count in indegree)
+    root_indices = tuple(local_of_global[index] for index in roots_dense)
+    shared = any(count > 1 for count in indegree) or any(
+        indegree[root] > 0 for root in root_indices
+    )
 
     return Island(
         class_ids=class_ids,
         nodes=tuple(nodes),
         nodes_of=tuple(tuple(entries) for entries in nodes_of_lists),
-        roots=tuple(local_of_global[index] for index in roots_dense),
+        roots=root_indices,
         shared=shared,
     )
 
@@ -636,9 +653,11 @@ def _branch_and_bound(
         if required[owner]:
             return False
         required[owner] = True
-        if selection[owner] is None:  # pragma: no cover - selecting requires first
-            frontier_lower += min_cost[owner]
-            undecided += 1
+        # A newly required class is always still undecided: the search selects
+        # only classes that are already required, so a selected class would
+        # have returned above.
+        frontier_lower += min_cost[owner]
+        undecided += 1
         return True
 
     def reaches(start: int, target: int) -> bool:
@@ -830,16 +849,35 @@ def _sub_island(island: Island, classes: Sequence[int]) -> tuple[Island, tuple[i
         for child in node.refs:
             indegree[child] += 1
     roots = tuple(local[root] for root in island.roots if root in local)
+    # As in :func:`build_island`, a root consumed by another candidate e-node
+    # is shared with respect to the tree objective and must use the DAG solver.
+    shared = any(count > 1 for count in indegree) or any(
+        indegree[root] > 0 for root in roots
+    )
     return (
         Island(
             class_ids=tuple(island.class_ids[owner] for owner in classes),
             nodes=tuple(nodes),
             nodes_of=tuple(tuple(entries) for entries in nodes_of_lists),
             roots=roots,
-            shared=any(count > 1 for count in indegree),
+            shared=shared,
         ),
         tuple(origin),
     )
+
+
+def _root_lower_bound(island: Island) -> float:
+    """Admissible lower bound: every root pays at least its cheapest e-node.
+
+    The roots are distinct classes and each must be materialised with exactly
+    one e-node, so the sum of their cheapest e-node costs is a lower bound on
+    any closed selection (it ignores the children those e-nodes force, which
+    can only add cost). It is the bound reported when the exact search is not
+    run, and it never exceeds the greedy total for the non-negative work-unit
+    costs the extractor prices.
+    """
+    min_cost = _min_node_cost(island)
+    return sum((min_cost[root] for root in island.roots), 0.0)
 
 
 def _solve_single(
@@ -853,9 +891,9 @@ def _solve_single(
     tree_total = _closure_cost(island, tree_selection)
 
     if not island.shared:
-        # No e-class has more than one consumer, so every selection is a tree
-        # and the tree relaxation is optimal. Behaviour is unchanged from the
-        # pre-MKT-203 extractor.
+        # No e-class (root or otherwise) has more than one consumer, so every
+        # selection is a tree and the tree relaxation is optimal. Behaviour is
+        # unchanged from the pre-MKT-203 extractor.
         projected = _project(island, tree_selection)
         return Solution(
             tuple(projected),
@@ -873,7 +911,7 @@ def _solve_single(
             "greedy",
             False,
             greedy_total,
-            tree_total,
+            _root_lower_bound(island),
             greedy_total,
         )
 
@@ -937,6 +975,11 @@ def solve_island(
     greedy_total = 0.0
     for classes in components:
         sub, origin = _sub_island(island, classes)
+        if not sub.roots:
+            # A component with no requested root is not part of the artifact.
+            # Skip it in both engines so a disconnected class can never turn a
+            # proven result into a reported fallback or change the mode.
+            continue
         solution = _solve_single(sub, budget_seconds, max_exact_nodes)
         for local_owner, node_index in enumerate(solution.selection):
             combined[classes[local_owner]] = (
