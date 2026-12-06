@@ -397,6 +397,46 @@ def test_chunked_conv2d_forward_matches_forward(monkeypatch: pytest.MonkeyPatch)
         assert torch.allclose(reference, chunked, atol=1e-6, rtol=1e-5)
 
 
+def test_chunked_linear_with_zero_out_features_returns_empty_last_axis() -> None:
+    """A zero-output Linear is degenerate, not an error, in the chunked path."""
+    x = torch.randn(3, 8)
+    module = build_quantized_module(
+        nn.Linear(8, 0), QuantScheme.INT8_STATIC_QDQ, stats=_stats(x, 3.0)
+    )
+    assert isinstance(module, StaticINT8QDQLinear)
+    # No exception escapes and the leading dims are preserved with an empty
+    # trailing axis, which is the shape F.linear produces for this weight.
+    out = module.forward_chunked(x)
+    assert out.shape == (3, 0)
+    assert out.dtype is x.dtype
+
+
+def test_chunked_conv2d_with_zero_out_channels_keeps_real_spatial_extents() -> None:
+    """The zero-output conv guard derives the window extents, not the input ones."""
+    x = torch.randn(2, 4, 8, 8)
+    conv = nn.Conv2d(4, 0, 3, stride=2, padding=1)
+    module = build_quantized_module(
+        conv, QuantScheme.INT8_STATIC_QDQ, stats=_stats(x, 3.0)
+    )
+    assert isinstance(module, StaticINT8QDQConv2d)
+    # F.conv2d rejects a zero-output-channel weight, so the empty result is
+    # synthesized: stride 2 / padding 1 on 8x8 halves to 4x4, matching the
+    # arithmetic estimate_flops prices. No exception escapes.
+    out = module.forward_chunked(x)
+    assert out.shape == (2, 0, 4, 4)
+    assert out.dtype is x.dtype
+    # The FLOP estimate and the guard share the same window arithmetic.
+    assert module.estimate_flops([tuple(x.shape)]) == 0.0
+
+
+def test_conv2d_spatial_extent_covers_every_padding_spelling() -> None:
+    """The shared conv window formula handles int and string padding."""
+    assert quant_ops._conv2d_spatial_extent(8, 3, 1, "same", 1) == 8
+    assert quant_ops._conv2d_spatial_extent(8, 3, 1, "valid", 1) == 6
+    assert quant_ops._conv2d_spatial_extent(8, 3, 2, 1, 1) == 4
+    assert quant_ops._conv2d_spatial_extent(8, 3, 1, 0, 2) == 4
+
+
 def test_chunked_grouped_conv2d_subchunks_within_group_budget(monkeypatch: pytest.MonkeyPatch) -> None:
     # A full group (4 out x 4 in x 3 x 3 = 144 bytes/row) exceeds the 320-byte
     # budget, so the chunked path must dequantize at most 2 channels per step

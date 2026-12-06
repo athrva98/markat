@@ -1087,6 +1087,7 @@ def test_linear_module_metadata_is_registry_derived(
 
     blank_gm = _traced(nn.Sequential(nn.Linear(8, 16)).eval())
     monkeypatch.setattr(metadata_module, "lookup_op", lambda node, modules=None: None)
+    monkeypatch.setattr(metadata_module, "lookup_module_op", lambda module: None)
     metadata_module.propagate_symbolic_shapes(blank_gm)
     blank_node = next(n for n in blank_gm.graph.nodes if n.op == "call_module")
     assert blank_node.meta["markat_shape"][-1] == 8

@@ -16,7 +16,24 @@ from torch.fx.passes.shape_prop import ShapeProp
 import torch.nn as nn
 import torch.nn.functional as F
 
-from markat.ir.ops_registry import GRID_SAMPLE_TARGETS, lookup_op
+from markat.ir.ops_registry import (
+    GRID_SAMPLE_TARGETS,
+    lookup_module_op,
+    lookup_op,
+)
+
+
+#: Elementwise spellings that exist only as ``Tensor`` methods. Their
+#: descriptors (``add``/``sub``/``mul``) intentionally list no
+#: ``method_names``: registering them would widen the lifting gate's accepted
+#: set. Metadata propagation is shape-only, so it still resolves these method
+#: nodes to their canonical elementwise branch through this local map.
+_ELEMENTWISE_METHOD_OPS: Mapping[str, str] = {
+    "add": "add",
+    "sub": "sub",
+    "mul": "mul",
+    "div": "div",
+}
 
 
 def resolve_attr(gm: fx.GraphModule, target: str) -> Any:
@@ -411,16 +428,30 @@ def _pool_out_dim(
     """Single spatial dimension of a forward max/avg pool.
 
     Floor mode is exactly the forward-convolution arithmetic; ``ceil_mode``
-    replaces the floor with a ceiling.
+    replaces the floor with a ceiling and then applies PyTorch's correction:
+    a window that would start beyond the padded input is dropped, so the last
+    pooling window always begins inside the (padded) image.
     """
     if not ceil_mode:
         return _conv_out_dim(size, kernel, stride, padding, dilation)
-    if isinstance(padding, str):
-        padding = 0
+    # Pooling modules only accept numeric padding (``"same"`` is a
+    # convolution-only spelling), so the ceil branch needs no string handling.
     dividend = size + 2 * padding - dilation * (kernel - 1) - 1
     if isinstance(size, int):
-        return -(-dividend // stride) + 1
-    return sympy.ceiling(sympy.sympify(dividend) / int(stride)) + 1
+        out = -(-dividend // stride) + 1
+        # PyTorch's ``ceil_mode`` correction (pooling_shape.cpp): with the
+        # window count rounded up, the final window may start past the padded
+        # input; such a window is not emitted.
+        if (out - 1) * stride >= size + padding:
+            out -= 1
+        return out
+    # The same correction in symbolic form: ``ceiled`` is ``out - 1``, so the
+    # dropped window is selected by ``ceiled * stride >= size + padding``.
+    ceiled = sympy.ceiling(sympy.sympify(dividend) / int(stride))
+    return sympy.Piecewise(
+        (ceiled + 1, ceiled * stride < size + padding),
+        (ceiled, True),
+    )
 
 
 def _pool_output_shape(mod: nn.Module, in_shape: tuple[Any, ...]) -> tuple[Any, ...] | None:
@@ -558,10 +589,11 @@ def _infer_placeholder_hints(
                         last_dim_hint[root_p] = mod.embed_dim
                 elif isinstance(mod, nn.Conv2d):
                     min_rank[root_p] = max(min_rank[root_p], 4)
-                    last_dim_hint[root_p] = ("conv2d", mod.in_channels)
+                    last_dim_hint[root_p] = ("conv", 2, mod.in_channels)
                 elif isinstance(mod, (nn.Conv1d, nn.Conv3d)):
-                    min_rank[root_p] = max(min_rank[root_p], len(mod.kernel_size) + 2)
-                    last_dim_hint[root_p] = ("conv2d", mod.in_channels)
+                    spatial_rank = len(mod.kernel_size)
+                    min_rank[root_p] = max(min_rank[root_p], spatial_rank + 2)
+                    last_dim_hint[root_p] = ("conv", spatial_rank, mod.in_channels)
                 elif isinstance(mod, (nn.GroupNorm, nn.InstanceNorm2d, nn.RMSNorm)):
                     # Shape-preserving norms: constrain only rank.
                     if isinstance(mod, nn.GroupNorm):
@@ -583,9 +615,14 @@ def _infer_placeholder_hints(
     placeholder_hints: dict[fx.Node, tuple[Any, ...]] = {}
     for p in placeholders:
         hint = last_dim_hint.get(p)
-        if isinstance(hint, tuple) and hint[0] == "conv2d":
+        if isinstance(hint, tuple) and hint[0] == "conv":
+            # A conv input is (batch, channels, *spatial). The spatial rank
+            # comes from the consuming module, so a Conv1d placeholder stays
+            # 3-D and a Conv3d placeholder 5-D instead of every conv input
+            # being forced to the 2-D spatial rank.
+            _, spatial_rank, channels = hint
             b_sym = _fresh_symbol(sym_counter, reserved)
-            placeholder_hints[p] = (b_sym, hint[1], 64, 64)
+            placeholder_hints[p] = (b_sym, channels) + (64,) * spatial_rank
         else:
             rk = max(min_rank[p], 3 if p in seq_dim_hint else 2)
             dims_list: list[Any] = []
@@ -660,12 +697,13 @@ def _propagate_shapes_from_seeds(
                 continue
 
             # Registry-driven module dispatch: the call_module target resolves
-            # by exact module-type identity, mirroring the lifting gate's
-            # exact-``nn.Linear`` check. Module types without a descriptor
-            # (and nn.LayerNorm/nn.BatchNorm*, whose shapes the old
-            # isinstance chain never special-cased) keep the input shape and
-            # dtype below.
-            module_op = lookup_op(node, modules)
+            # through the subclass-aware resolver (most-derived registered base
+            # first) because metadata only cares about the module's shape
+            # semantics. The lifting gate keeps its exact-type check: a
+            # subclass of nn.Linear is shaped as a linear but stays opaque to
+            # the e-graph, which has no lowering for it. Module types without a
+            # descriptor keep the input shape and dtype below.
+            module_op = lookup_module_op(mod)
             op_name = module_op.name if module_op is not None else None
             if op_name == "linear" and in_shape is not None:
                 node.meta["markat_shape"] = tuple(in_shape[:-1]) + (mod.out_features,)
@@ -712,11 +750,16 @@ def _propagate_shapes_from_seeds(
             # canonical operator registry (identity-keyed for call_function
             # targets, name-keyed for call_method names) and branch on the
             # canonical descriptor name, replacing the former
-            # ``getattr(target, "__name__")`` string heuristic. Unregistered
-            # targets (including elementwise method spellings such as
-            # ``x.add(y)``) fall through to the keep-input-shape fallback.
+            # ``getattr(target, "__name__")`` string heuristic. Elementwise
+            # ``Tensor`` method spellings (``x.add(y)``) have no descriptor
+            # method name on purpose -- registering them would widen the
+            # lifting gate -- so their broadcast shaping is restored through
+            # the local spelling map. Unregistered targets fall through to the
+            # keep-input-shape fallback.
             op = lookup_op(node)
             op_name = op.name if op is not None else None
+            if op_name is None and node.op == "call_method" and isinstance(node.target, str):
+                op_name = _ELEMENTWISE_METHOD_OPS.get(node.target)
             s0 = in_nodes[0].meta.get("markat_shape") if len(in_nodes) >= 1 else None
             s1 = in_nodes[1].meta.get("markat_shape") if len(in_nodes) >= 2 else None
             dt0 = in_nodes[0].meta.get("markat_dtype", torch.float32) if in_nodes else torch.float32
@@ -785,9 +828,14 @@ def _propagate_shapes_from_seeds(
                 dim = node.kwargs.get("dim")
                 if dim is None and len(node.args) >= 2:
                     dim = node.args[1]
-                keepdim = node.kwargs.get("keepdim", False)
+                # keepdim may be the third positional argument
+                # (``torch.sum(x, 0, True)``); only an absent keyword *and* an
+                # absent positional means the ``False`` default.
+                keepdim = node.kwargs.get("keepdim")
                 if keepdim is None and len(node.args) >= 3:
                     keepdim = node.args[2]
+                if keepdim is None:
+                    keepdim = False
                 reduced_shape = _reduced_shape(s0, dim, keepdim)
                 node.meta["markat_shape"] = (
                     reduced_shape if reduced_shape is not None else s0

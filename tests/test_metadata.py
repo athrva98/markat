@@ -1054,12 +1054,14 @@ def test_pool_shape_ceil_symbolic_and_adaptive_refusals() -> None:
 
     tokens = sympy.Symbol("tokens", integer=True, positive=True)
 
-    # ``padding="same"`` is a string; ceil mode zeroes it and keeps the
-    # symbolic ceiling instead of forcing an int.
-    assert _pool_out_dim(tokens, 2, 2, "same", 1, True) == (
-        sympy.ceiling((tokens - 2) / 2) + 1
+    # Ceil mode with real padding keeps the symbolic ceiling and applies the
+    # "the last window must start inside the padded input" correction as an
+    # unevaluated Piecewise over the declared symbol.
+    ceiled = sympy.ceiling(tokens / 2)
+    assert _pool_out_dim(tokens, 2, 2, 1, 1, True) == sympy.Piecewise(
+        (ceiled + 1, ceiled * 2 < tokens + 1), (ceiled, True)
     )
-    assert _pool_out_dim(8, 2, 2, "same", 1, True) == 4
+    assert _pool_out_dim(8, 2, 2, 1, 1, True) == 5
 
     # Adaptive pooling without a rank match, with "keep input size", with an
     # over-long target, and on a non-pooling module stays undecided.
@@ -1072,6 +1074,50 @@ def test_pool_shape_ceil_symbolic_and_adaptive_refusals() -> None:
     )
     assert _pool_output_shape(nn.AdaptiveAvgPool2d((2, 2, 2)), (2, 3, 8, 8)) is None
     assert _pool_output_shape(nn.ReLU(), (2, 3, 8, 8)) is None
+
+
+@pytest.mark.parametrize(
+    ("size", "kernel", "stride", "padding", "dilation"),
+    [
+        # The reported regression: ceil-mode padding on an odd extent rounds
+        # the window count up, but PyTorch drops the window that would start
+        # outside the padded input, so 3x3 becomes 2x2 rather than 3x3.
+        (3, 2, 2, 1, 1),
+        (8, 2, 2, 1, 1),
+        (5, 3, 2, 1, 1),
+        (4, 3, 1, 1, 2),
+        (6, 4, 3, 2, 1),
+        (4, 2, 1, 0, 1),
+    ],
+)
+def test_pool_ceil_mode_matches_torch_for_padded_windows(
+    size: int,
+    kernel: int,
+    stride: int,
+    padding: int,
+    dilation: int,
+) -> None:
+    """Ceil-mode pool shaping equals real PyTorch, padding correction included."""
+    from markat.frontend.metadata import _pool_out_dim, _pool_output_shape
+
+    module = nn.MaxPool2d(
+        kernel, stride=stride, padding=padding, dilation=dilation, ceil_mode=True
+    )
+    expected = tuple(module(torch.zeros(1, 1, size, size)).shape)
+    assert _pool_output_shape(module, (1, 1, size, size)) == expected
+    assert _pool_out_dim(size, kernel, stride, padding, dilation, True) == expected[2]
+
+
+def test_pool_ceil_mode_symbolic_correction_reduces_to_torch() -> None:
+    """Substituting a concrete extent into the symbolic pool dim hits PyTorch's value."""
+    from markat.frontend.metadata import _pool_out_dim
+
+    tokens = sympy.Symbol("tokens", integer=True, positive=True)
+    padded = _pool_out_dim(tokens, 2, 2, 1, 1, True)
+    for size in (1, 2, 3, 4, 5, 7, 8, 11):
+        module = nn.MaxPool2d(2, stride=2, padding=1, ceil_mode=True)
+        expected = module(torch.zeros(1, 1, size, size)).shape[2]
+        assert padded.subs({tokens: size}) == expected
 
 
 def test_split_first_output_shape_reads_keyword_and_positional_forms() -> None:
@@ -1131,9 +1177,10 @@ def test_placeholder_hints_cover_conv_and_rank_preserving_norms() -> None:
     gm = fx.GraphModule(root, graph)
 
     hints = _infer_placeholder_hints(gm)
-    assert len(hints[x]) == 4 and hints[x][1] == 3
-    # Conv1d/Conv3d share the channel hint shape; both fix the rank at >= 4.
-    assert len(hints[y]) == 4 and hints[y][1] == 3
+    assert len(hints[x]) == 3 and hints[x][1] == 3
+    # Each convolution fixes the placeholder rank to its own spatial rank:
+    # Conv1d consumes (N, C, L) and Conv3d consumes (N, C, D, H, W).
+    assert len(hints[y]) == 5 and hints[y][1] == 3
     assert len(hints[z]) == 3
     assert len(hints[w]) == 4
 
@@ -1178,7 +1225,8 @@ def test_propagation_reads_positional_flatten_cat_and_reduction_arguments() -> N
     # A redundant explicit ``keepdim=None`` keyword must defer to the
     # positional axis argument rather than dropping the reduction shape.
     total_kw = graph.call_function(torch.sum, (a, 0, True), {"keepdim": None})
-    graph.output((flat, cat, total, total_kw))
+    dropped = graph.call_function(torch.sum, (a, 0))
+    graph.output((flat, cat, total, total_kw, dropped))
     gm = fx.GraphModule(root, graph)
 
     _propagate_shapes_from_seeds(
@@ -1188,8 +1236,63 @@ def test_propagation_reads_positional_flatten_cat_and_reduction_arguments() -> N
     )
     assert flat.meta["markat_shape"] == (24,)
     assert cat.meta["markat_shape"] == (4, 3, 4)
-    # Without an explicit keyword the default False applies even when a third
-    # positional argument is present...
-    assert total.meta["markat_shape"] == (3, 4)
-    # ...while an explicit ``keepdim=None`` defers to that positional argument.
+    # keepdim is the third *positional* argument of ``torch.sum``; the
+    # reduction must keep the reduced axis as an extent-1 dim.
+    assert total.meta["markat_shape"] == (1, 3, 4)
+    # An explicit ``keepdim=None`` keyword defers to that positional argument.
     assert total_kw.meta["markat_shape"] == (1, 3, 4)
+    # An absent keyword and absent positional keepdim default to False.
+    assert dropped.meta["markat_shape"] == (3, 4)
+
+
+def test_subclassed_call_module_uses_its_registered_base_for_shaping() -> None:
+    """Metadata shapes a Linear subclass by its inherited semantics.
+
+    The lifting gate keeps its exact-type contract (a subclass stays opaque),
+    but dropping the subclass from metadata dispatch would record the input
+    feature extent instead of the module's output extent.
+    """
+    from torch.nn.modules.linear import NonDynamicallyQuantizableLinear
+
+    gm, x, call = _single_module_graph(NonDynamicallyQuantizableLinear(8, 16))
+    _propagate_shapes_from_seeds(gm, {x: (4, 8)}, placeholder_dtype_default=True)
+    assert call.meta["markat_shape"] == (4, 16)
+    assert call.meta["markat_dtype"] is torch.float32
+
+
+def test_subclassed_conv_module_uses_its_registered_base_for_shaping() -> None:
+    """A Conv2d subclass is shaped by the convolution arithmetic of its base."""
+
+    class _SubclassedConv2d(nn.Conv2d):
+        pass
+
+    gm, x, call = _single_module_graph(_SubclassedConv2d(3, 4, 3, stride=2, padding=1))
+    _propagate_shapes_from_seeds(gm, {x: (2, 3, 8, 8)}, placeholder_dtype_default=True)
+    assert call.meta["markat_shape"] == (2, 4, 4, 4)
+
+
+def test_elementwise_method_spellings_still_broadcast() -> None:
+    """``x.add(y)``/``x.sub(y)``/``x.mul(y)``/``x.div(y)`` keep broadcast shaping.
+
+    Those descriptors deliberately carry no ``method_names`` (adding them would
+    widen the lifting gate's accepted set), so the metadata dispatcher resolves
+    the method spellings locally instead of falling back to the input shape.
+    """
+    from markat.frontend.metadata import _propagate_shapes_from_seeds
+
+    class _MethodOps(nn.Module):
+        def forward(self, x: torch.Tensor, y: torch.Tensor) -> tuple[torch.Tensor, ...]:
+            return (x.add(y), x.sub(y), x.mul(y), x.div(y))
+
+    for name in ("add", "sub", "mul", "div"):
+        traced = fx.symbolic_trace(_MethodOps().eval())
+        placeholders = [n for n in traced.graph.nodes if n.op == "placeholder"]
+        _propagate_shapes_from_seeds(
+            traced,
+            dict(zip(placeholders, ((1, 3, 4), (2, 3, 4)))),
+            placeholder_dtype_default=True,
+        )
+        method_node = next(
+            n for n in traced.graph.nodes if n.op == "call_method" and n.target == name
+        )
+        assert method_node.meta["markat_shape"] == (2, 3, 4), name

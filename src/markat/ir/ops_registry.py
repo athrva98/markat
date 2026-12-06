@@ -18,7 +18,9 @@ Deliberate slice limits:
   (linear, the convolution modules, the normalizing modules, and
   ``nn.MultiheadAttention``). Only the linear descriptor is ``liftable``,
   mirroring the lifting pass's exact-``nn.Linear`` gate; the rest are
-  cost-only, so registering them changes no lifting decision.
+  cost-only, so registering them changes no lifting decision. Metadata and
+  cost shaping accept subclasses of a registered type through
+  :func:`lookup_module_op`; the lifting gate keeps the exact-type contract.
 - ``torch.export`` graphs carry ``torch.ops.aten.*`` overloads as their
   ``call_function`` targets. The layout, selection, copy, and SDPA overloads
   below are registered alongside their function/method spellings so every
@@ -54,7 +56,14 @@ import torch.fx as fx
 import torch.nn as nn
 import torch.nn.functional as F
 
-__all__ = ["GRID_SAMPLE_TARGETS", "OP_REGISTRY", "OpDescriptor", "lookup_op"]
+__all__ = [
+    "GRID_SAMPLE_TARGETS",
+    "OP_REGISTRY",
+    "OpDescriptor",
+    "lookup_module_op",
+    "lookup_op",
+]
+
 
 #: Shape handed to the metadata callables; ``None`` marks an unknown shape.
 ShapeArg = tuple[int, ...] | None
@@ -240,8 +249,10 @@ class OpDescriptor:
             identity like the previous ``target in (...)`` gate.
         method_names: Exact ``call_method`` target strings accepted.
         module_targets: Exact ``call_module`` module types accepted, matched by
-            type identity (``type(mod) is target``), like the lifting pass's
-            exact-``nn.Linear`` check; subclasses deliberately miss.
+            type identity (``type(mod) is target``) like the lifting pass's
+            exact-``nn.Linear`` check; subclasses deliberately miss here, and
+            only the metadata/cost resolver :func:`lookup_module_op` accepts
+            them.
         arity: ``(min, max)`` accepted positional argument counts across the
             listed call forms; ``max=None`` marks a variadic upper bound.
             Descriptive metadata only in this slice.
@@ -718,4 +729,27 @@ def lookup_op(
         if module is None:
             return None
         return _MODULE_TARGETS.get(type(module))
+    return None
+
+
+def lookup_module_op(module: nn.Module | None) -> OpDescriptor | None:
+    """Return the descriptor for a module instance, accepting subclasses.
+
+    ``lookup_op`` matches ``call_module`` targets by exact module-type identity
+    because that is the lifting gate's contract: the e-graph lowers a real
+    ``nn.Linear``, and a subclass (for example
+    ``torch.nn.modules.linear.NonDynamicallyQuantizableLinear``) has no
+    lowering. Metadata propagation and cost shaping only need a module's shape
+    semantics, which a subclass inherits, so this resolver walks the MRO and
+    returns the most-derived registered base instead of silently dropping the
+    subclass's features.
+
+    ``None`` (an unresolved ``call_module`` target) stays unknown.
+    """
+    if module is None:
+        return None
+    for module_type in type(module).__mro__:
+        descriptor = _MODULE_TARGETS.get(module_type)
+        if descriptor is not None:
+            return descriptor
     return None

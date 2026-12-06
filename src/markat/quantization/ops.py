@@ -112,6 +112,8 @@ def _chunked_linear(
 ) -> torch.Tensor:
     """Apply a Linear one output-row block at a time and concatenate on the last axis."""
     if out_features == 0:
+        # ``F.linear`` accepts a zero-row weight and returns an empty trailing
+        # axis; slicing keeps the (possibly symbolic) leading dims exactly.
         return x[..., :0]
     rows = _chunk_rows(out_features, x.shape[-1], 4)
     outputs: list[torch.Tensor] = []
@@ -125,6 +127,22 @@ def _chunked_linear(
     return torch.cat(outputs, dim=-1)
 
 
+def _conv2d_spatial_extent(
+    size: int, kernel: int, stride: int, padding: int | str, dilation: int
+) -> int:
+    """One spatial output extent of the 2-D window scan ``F.conv2d`` performs.
+
+    Shared by the FLOP estimate and the degenerate zero-output-channel branch so
+    the two cannot drift; ``"same"`` padding keeps the input extent rounded up
+    to the stride, ``"valid"`` pads nothing.
+    """
+    if isinstance(padding, str):
+        if padding == "same":
+            return -(-size // stride)
+        padding = 0
+    return (size + 2 * padding - dilation * (kernel - 1) - 1) // stride + 1
+
+
 def _chunked_conv2d(
     x: torch.Tensor,
     out_channels: int,
@@ -134,7 +152,7 @@ def _chunked_conv2d(
     padding,
     dilation,
     groups: int,
-    kernel_elems: int,
+    kernel_size: tuple[int, int],
     post=None,
 ) -> torch.Tensor:
     """Apply a Conv2d one output-channel block at a time, concatenating on dim 1.
@@ -144,12 +162,24 @@ def _chunked_conv2d(
     hold for a 512-group conv just as it does for a plain one.
     """
     if out_channels == 0:
-        # Degenerate zero-channel layer: F.conv2d rejects an empty weight, so
-        # return the empty output directly (batch and spatial shape kept,
-        # 0-channel axis), matching what a full F.conv2d would produce.
-        return torch.empty(
-            (x.shape[0], 0, x.shape[2], x.shape[3]), dtype=x.dtype, device=x.device
+        # Degenerate zero-channel layer. ``F.conv2d`` rejects a weight with no
+        # output channels, so the empty result is derived here instead of
+        # delegating: batch and the real spatial extents are kept, and the
+        # channel axis is empty. This is the shape callers shape against; it is
+        # not what ``F.conv2d`` would return, because ``F.conv2d`` raises.
+        strides = stride if isinstance(stride, tuple) else (stride, stride)
+        paddings = padding if isinstance(padding, tuple) else (padding, padding)
+        dilations = dilation if isinstance(dilation, tuple) else (dilation, dilation)
+        height = _conv2d_spatial_extent(
+            x.shape[2], kernel_size[0], strides[0], paddings[0], dilations[0]
         )
+        width = _conv2d_spatial_extent(
+            x.shape[3], kernel_size[1], strides[1], paddings[1], dilations[1]
+        )
+        return torch.empty(
+            (x.shape[0], 0, height, width), dtype=x.dtype, device=x.device
+        )
+    kernel_elems = kernel_size[0] * kernel_size[1]
     in_per_group = x.shape[1] // groups
     outputs: list[torch.Tensor] = []
     if groups > 1:
@@ -296,8 +326,8 @@ class HalfPrecisionConv2d(nn.Module):
         sh, sw = self.stride
         ph, pw = self.padding if isinstance(self.padding, tuple) else (self.padding, self.padding)
         dh, dw = self.dilation
-        hout = (h + 2 * ph - dh * (kh - 1) - 1) // sh + 1
-        wout = (w + 2 * pw - dw * (kw - 1) - 1) // sw + 1
+        hout = _conv2d_spatial_extent(h, kh, sh, ph, dh)
+        wout = _conv2d_spatial_extent(w, kw, sw, pw, dw)
         return 2.0 * bsz * self.out_channels * hout * wout * (self.in_channels // self.groups) * kh * kw
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -556,8 +586,8 @@ class StaticINT8QDQConv2d(nn.Module):
         sh, sw = self.stride
         ph, pw = self.padding if isinstance(self.padding, tuple) else (self.padding, self.padding)
         dh, dw = self.dilation
-        hout = (h + 2 * ph - dh * (kh - 1) - 1) // sh + 1
-        wout = (w + 2 * pw - dw * (kw - 1) - 1) // sw + 1
+        hout = _conv2d_spatial_extent(h, kh, sh, ph, dh)
+        wout = _conv2d_spatial_extent(w, kw, sw, pw, dw)
         return 2.0 * bsz * self.out_channels * hout * wout * (self.in_channels // self.groups) * kh * kw
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -618,7 +648,7 @@ class StaticINT8QDQConv2d(nn.Module):
             self.padding,
             self.dilation,
             self.groups,
-            self.kernel_size[0] * self.kernel_size[1],
+            self.kernel_size,
             post=_quantize_out,
         )
         return out.to(orig_dtype)
