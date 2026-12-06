@@ -23,6 +23,10 @@ htmlcov/
 .mypy_cache/
 .benchmarks/
 
+# Rust / maturin build artifacts
+target/
+*.pdb
+
 # Exported model artifacts
 *.onnx
 *.engine

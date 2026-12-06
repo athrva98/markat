@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+
 import torch
 
 from markat.egraph.core import (
@@ -167,3 +169,53 @@ def test_saturate_stops_when_pending_merges_become_noops() -> None:
     )
     assert eg.saturate([rule], max_iterations=3) == []
     assert eg.find(first["cid"]) == eg.find(target)
+
+
+def test_class_nodes_iterate_in_insertion_order() -> None:
+    """E-node iteration is insertion order, not hash or sorted order."""
+    eg = EGraph()
+    x = _leaf(eg, "x")
+    first = eg.add(ENode("neg", (x,)), ClassMeta(shape=(2, 2)))
+    second = eg.add(ENode("contiguous", (x,)), ClassMeta(shape=(2, 2)))
+    third = eg.add(ENode("add", (x, x)), ClassMeta(shape=(2, 2)))
+    survivor = eg.merge(first, second)
+    eg.merge(survivor, third)
+    eg.rebuild()
+    ops = [node.op for node in eg.classes[eg.find(survivor)].nodes]
+    assert ops == ["neg", "contiguous", "add"]
+
+
+def test_add_copies_metadata_instead_of_aliasing_it() -> None:
+    """A class owns its metadata; passing another class's meta must copy it."""
+    eg = EGraph()
+    x = _leaf(eg, "x")
+    source = eg.add(ENode("neg", (x,)), ClassMeta(shape=(2, 2), scalar_val=None))
+    meta = eg.classes[source].meta
+    contiguous = eg.add(ENode("contiguous", (x,)), meta)
+    eg.classes[source].meta.scalar_val = 5.0
+    assert eg.classes[eg.find(contiguous)].meta.scalar_val is None
+
+
+def test_deep_double_neg_chain_saturates_within_a_linear_budget() -> None:
+    """Freezing a match must cost O(1), not O(chain depth), per application.
+
+    ``double_neg`` matches once per nested ``neg`` pair. Walking the transitive
+    e-node closure for every match made this workload O(depth**2); this guard
+    fails if that walk comes back. On the development host the 1,200-deep chain
+    measured 15.4 ms after the lazy snapshot fix; restoring the old closure walk
+    measured 810.9 ms on the same host and graph. The 0.2 s bound is roughly 13x
+    the fixed measurement, so it absorbs scheduler and interpreter noise while
+    the O(depth**2) regression still fails.
+    """
+    eg = EGraph()
+    cid = _leaf(eg, "x")
+    for _ in range(1_200):
+        cid = eg.add(ENode("neg", (cid,)), ClassMeta(shape=(2, 2), dtype=torch.float32))
+
+    rule = [r for r in build_standard_rules() if r.name == "double_neg"]
+    start = time.perf_counter()
+    triggered = eg.saturate(rule, max_iterations=8)
+    elapsed = time.perf_counter() - start
+
+    assert triggered == ["double_neg"]
+    assert elapsed < 0.2, f"deep double-neg chain took {elapsed * 1e3:.1f} ms"

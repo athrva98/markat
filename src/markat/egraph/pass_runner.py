@@ -27,6 +27,7 @@ from markat.cost_model import (
     bindings_from_bounds,
     extract_node_shape_dtype,
 )
+from markat.egraph._rs_bridge import make_egraph
 from markat.egraph.core import ClassMeta, EGraph, ENode
 from markat.egraph.rules import build_standard_rules
 from markat.frontend.metadata import propagate_metadata, resolve_attr
@@ -375,7 +376,7 @@ def run_egraph_simplification(
 
     propagate_metadata(gm, example_inputs, dynamic_shapes=dynamic_shapes)
     modules = dict(gm.named_modules())
-    eg = EGraph()
+    eg = make_egraph()
     fx_to_cid: dict[fx.Node, int] = {}
     cid_to_leaf_fx: dict[int, fx.Node] = {}
     algebraic_nodes: set[fx.Node] = set()

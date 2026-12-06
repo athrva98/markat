@@ -4,6 +4,42 @@ All notable changes to Markat are documented here. This project follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- Optional Rust equality-saturation engine (`markat._egraph_rs`) behind
+  `markat.egraph._rs_bridge`, with `MARKAT_EGRAPH=python|rust` selection and
+  `MARKAT_REQUIRE_RS=1` to make a missing extension a hard failure. The
+  pure-Python engine remains the reference implementation.
+- Seeded cross-engine property test over random well-formed tensor graphs at
+  production saturation defaults, comparing the triggered rule sequence and the
+  exact partition (identifiers, ordered e-nodes, and class metadata) at every
+  step.
+
+### Changed
+- **Public API change:** `markat.egraph.core.EClass.nodes` is an
+  insertion-ordered `dict[ENode, None]`, not a `set`. Use
+  `nodes[node] = None` (or `dict.fromkeys(...)`) instead of `nodes.add(node)`;
+  `in`, iteration, and `len` are unchanged. The lifting preserves deterministic
+  insertion-order matching, extraction, and rebuilding.
+- The e-graph reference semantics is explicit and deterministic: e-nodes iterate
+  in insertion order, rebuild worklists deduplicate in worklist order, metadata
+  passed to `add` is copied instead of aliased, and every rule application reads
+  class metadata as of rule entry. The native engine matches this exactly.
+- Version reporting is aligned: the `markat-egraph` crate, the
+  `markat-compiler` distribution, `markat.__version__`, and
+  `markat._egraph_rs.__version__` are all `0.3.1`, asserted by a test.
+
+### Fixed
+- The `wheels` CI job now builds the wheel from the repository root with an
+  explicit PyO3 binding, verifies the wheel contains the `markat` package and
+  `markat/_egraph_rs`, installs that wheel, and hard-asserts the extension is
+  active with `MARKAT_REQUIRE_RS=1`; it previously built an empty CFFI wheel and
+  tested nothing.
+- The Rust bindings validate e-class identifiers before `find`/`merge`, raising
+  `ValueError` instead of aborting the interpreter, and release the GIL for the
+  duration of the saturation loop.
+
 ## [0.3.1] — 2026-12-06
 
 ### Fixed

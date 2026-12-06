@@ -69,6 +69,46 @@ source .venv/bin/activate
 pip install -e ".[dev]"
 ```
 
+The install above is pure Python and needs no Rust toolchain. An optional
+compiled e-graph engine is available for the algebraic saturation pass:
+
+| Platform | Extension |
+|---|---|
+| Linux x86_64 | abi3 wheel built on `ubuntu-latest` (requires glibc ≥ 2.39) |
+| Linux aarch64 | abi3 wheel built on `ubuntu-24.04-arm` (requires glibc ≥ 2.39) |
+| Windows x86_64 | abi3 wheel |
+| macOS arm64 | abi3 wheel |
+| Jetson Orin / Thor (glibc 2.35) and any other platform | build from source, or use the pure-Python reference engine |
+
+The `wheels` CI job builds these wheels from the repository root, verifies that
+each contains the `markat` package and `markat/_egraph_rs`, installs the built
+`markat_compiler-*.whl`, and asserts that the extension is the selected engine
+with `MARKAT_REQUIRE_RS=1` before running the e-graph tests. The wheels are
+uploaded as workflow artifacts; there is no package-index publish step, and they
+are independent of the setuptools source distribution. A plain `maturin build`
+on the CI runner does not lower the manylinux floor, so Linux wheels carry the
+build host's glibc: use the source build on Jetson (glibc 2.35) and on any host
+older than the runner. The extension exposes the same `markat.egraph` API and is
+a drop-in acceleration of a pass that is otherwise fully functional in Python.
+To build it locally (one abi3 wheel serves Python 3.10 and newer):
+
+```shell
+pip install maturin
+maturin develop --release
+```
+
+`markat.egraph._rs_bridge` selects the extension when it imports successfully
+and falls back to `markat.egraph.core.EGraph` otherwise. Set
+`MARKAT_EGRAPH=python` to force the reference engine (for example when
+validating equivalence or bisecting a rewrite), `MARKAT_EGRAPH=rust` to require
+the extension, or `MARKAT_REQUIRE_RS=1` to make a missing extension an error
+instead of a silent fallback:
+
+```shell
+MARKAT_EGRAPH=python python -m pytest tests/test_egraph_rs_equivalence.py
+MARKAT_REQUIRE_RS=1 python -m pytest tests/test_egraph_rs_benchmark.py
+```
+
 ## Quick start
 
 Simplification is driven by `SimplificationConfig`. Every phase can be enabled or disabled independently.
@@ -323,7 +363,7 @@ A result is a record of what this machine did in this run: provider, device meta
 python -m pytest -q --cov=markat --cov-branch --cov-report=term-missing
 ```
 
-The suite contains **694 tests** and reports **97.7% branch coverage** locally. CI runs it on Linux with Python 3.10 and 3.12 and on Windows with Python 3.12, publishes the per-module table to the job summary, and uploads `coverage.xml`. `[tool.coverage.report] fail_under` is the ratchet floor; raise it as the suite grows. A `policy` job enforces the floor, rejects new skip/xfail markers and workflow bypasses, and requires tests for executable source changes; the Linux Python 3.12 job enforces 95% patch coverage with `diff-cover`.
+The suite contains **1001 tests** and reports **98.9% branch coverage** locally. CI runs it on Linux with Python 3.10 and 3.12 and on Windows with Python 3.12, publishes the per-module table to the job summary, and uploads `coverage.xml`. `[tool.coverage.report] fail_under` is the ratchet floor; raise it as the suite grows. A `policy` job enforces the floor, rejects new skip/xfail markers and workflow bypasses, and requires tests for executable source changes; the Linux Python 3.12 job enforces 95% patch coverage with `diff-cover`. A `cargo` job checks Rust formatting, clippy, and the engine tests. A `wheels` job builds abi3 wheels for Linux x86_64/aarch64, Windows x86_64, and macOS arm64 from the repository root, verifies each wheel contains the `markat` package and `markat/_egraph_rs`, installs it, and runs the e-graph equivalence (including the seeded random-graph property test), benchmark, and adapter tests with `MARKAT_REQUIRE_RS=1`, so a wheel without the compiled engine fails instead of silently testing the Python fallback. The adapter itself is also measured by `tests/test_egraph_rs_bridge.py` against a structural stand-in, which keeps it covered in the job that does not build the extension.
 
 `tests/test_ort_execution_gate.py` is the MKT-107 CI execution gate. Every required test job loads representative Markat artifacts into ONNX Runtime, executes them, and asserts numerical parity: FP32 ResNet-18/ConvNeXt-Tiny/ViT-B/32, static INT8 ResNet-18 (with the fused-kernel audit), a single dynamic-batch MLP served at B=1/4/8, FP16 / dynamic INT8 / weight-only INT8 MLPs on the generic ORT CPU profile (including FP16 under a symbolic batch dimension), and the combined `cond` + bounded `scan` model for both predicate outcomes. Structural audits and `verify_ort=False` do not satisfy the gate.
 
@@ -348,6 +388,7 @@ What the tests cover:
 - node provenance lineage across canonicalization, identity cleanup, folding, fusion, e-graph splicing, and quantization, including stack-trace parsing and erased-node history propagation;
 - fault bisection over a 64-item pipeline with one synthetic fault (8-evaluation acceptance bound), no-violation and no-item fallbacks, monotonic and non-monotonic metrics, budget exhaustion, selective replay, and the `markat bisect` CLI;
 - the measured benchmark harness: percentile ordering and non-negativity, environment/version fields, structural determinism across two runs, tensor/tuple/dict input plumbing, external-data artifacts measured from their path (and rejected in-memory), invalid-argument and missing-artifact paths, the convenience export wrapper, and the `markat benchmark` CLI;
+- the e-graph engine: the reference and native engines are compared step by step on every rewrite scenario and on 150 seeded random well-formed tensor graphs at production saturation defaults, asserting the triggered rule sequence, exact class identifiers, ordered e-nodes, and class metadata; a metadata snapshot at rule entry, insertion-ordered iteration, and live parent lists make the reference deterministic, and the Rust adapter is measured against a structural stand-in;
 - the ORT execution gate: ONNX Runtime loads and runs FP32 ResNet-18/ConvNeXt-Tiny/ViT-B/32, static INT8 ResNet-18, a dynamic-batch MLP at several batch sizes, and the `cond` + bounded `scan` model for both branches, with numerical parity in every required job;
 - the CLI entry points.
 

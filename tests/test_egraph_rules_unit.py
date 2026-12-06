@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pytest
 import torch
 
 from markat.egraph.core import ClassMeta, EGraph, ENode
@@ -396,3 +397,67 @@ def test_saturate_respects_node_limit() -> None:
     # A one-node budget stops equational rewriting immediately.
     triggered = eg.saturate(build_standard_rules(), max_iterations=4, node_limit=1)
     assert triggered == []
+
+
+def test_rule_metadata_is_snapshotted_at_rule_entry() -> None:
+    """A rule never observes metadata merged by its own ``add`` calls."""
+    eg = EGraph()
+    x = _leaf(eg, "x", (4, 8))
+    one = eg.add(
+        ENode("scalar", (), (1.0,)),
+        ClassMeta(shape=(), dtype=torch.float32, is_const=True, scalar_val=None),
+    )
+    eg.add(ENode("div", (x, one)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+    rule = {r.name: r for r in build_standard_rules()}["div_const_to_mul_recip"]
+    (cid, subst), = eg.ematch(rule.lhs)
+    result = rule.apply_fn(eg, cid, subst)
+    assert result is not None
+
+    # Adding scalar(1.0) hashconsed onto `one` and merged its scalar value...
+    assert eg.classes[eg.find(one)].meta.scalar_val == 1.0
+    # ...but the reciprocal was computed from the entry snapshot.
+    mul_node = next(node for node in eg.classes[eg.find(result)].nodes if node.op == "mul")
+    recip = eg.classes[eg.find(mul_node.args[1])]
+    assert recip.meta.scalar_val is None
+
+
+def test_transpose_involution_rejects_mismatched_unknown_shape_axes() -> None:
+    """Without a known rank, distinct axis pairs cannot be proven involutions."""
+    eg = EGraph()
+    base = eg.add(ENode("leaf", (), ("base",)), ClassMeta(shape=None))
+    inner = eg.add(ENode("transpose", (base,), (0, 2)), ClassMeta(shape=None))
+    eg.add(ENode("transpose", (inner,), (1, 3)), ClassMeta(shape=None))
+    assert _apply(eg, "transpose_involution") == []
+
+
+def test_matmul_assoc_left_rejects_incompatible_known_shapes() -> None:
+    eg = EGraph()
+    x = _leaf(eg, "x", (4, 8))
+    y = _leaf(eg, "y", (9, 16))
+    z = _leaf(eg, "z", (16, 32))
+    inner = eg.add(ENode("matmul", (y, z)), ClassMeta(shape=(9, 32), dtype=torch.float32))
+    eg.add(ENode("matmul", (x, inner)), ClassMeta(shape=(4, 32), dtype=torch.float32))
+    assert _apply(eg, "matmul_assoc_left") == []
+
+
+def test_malformed_permute_attributes_raise_in_the_reference_engine() -> None:
+    """The documented divergence: Python raises, the native rule skips.
+
+    ``permute_composition`` indexes ``outer.attrs[0]`` in the reference engine,
+    so a ``permute`` e-node without attributes raises ``IndexError``. The Rust
+    port validates the attribute and skips the node instead (pinned by
+    ``crates/markat-egraph/tests/engine.rs``).
+    """
+    eg = EGraph()
+    x = _leaf(eg, "x", (2, 3))
+    inner = eg.add(
+        ENode("permute", (x,), ((1, 0),)),
+        ClassMeta(shape=(3, 2), dtype=torch.float32),
+    )
+    eg.add(
+        ENode("permute", (inner,), ()),
+        ClassMeta(shape=(3, 2), dtype=torch.float32),
+    )
+
+    with pytest.raises(IndexError):
+        _apply(eg, "permute_composition")

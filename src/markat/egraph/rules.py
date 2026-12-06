@@ -5,10 +5,20 @@
 
 from __future__ import annotations
 
+import functools
 import math
-from typing import Any
+from typing import Any, Callable
 
-from markat.egraph.core import ClassMeta, EGraph, ENode, PatOp, PatVar, RewriteRule
+from markat.egraph.core import (
+    ClassMeta,
+    EGraph,
+    ENode,
+    FrozenMatch,
+    PatOp,
+    PatVar,
+    RewriteRule,
+    freeze_match,
+)
 
 
 def _infer_matmul_shape(
@@ -61,6 +71,44 @@ def _transpose_shape(
 
 def _is_scalar_close(meta: ClassMeta, target: float, tol: float = 1e-9) -> bool:
     return meta.scalar_val is not None and abs(float(meta.scalar_val) - target) <= tol
+
+
+# Identity of the apply wrapper created by :func:`_frozen`. The bridge uses it
+# to decide whether a rule is the canonical standard rule: a caller can keep a
+# standard rule's name and pattern while supplying a different ``apply_fn``, and
+# that rule must run through the Python-driven loop instead of being silently
+# replaced by the native implementation.
+_STANDARD_RULE_MARKER = object()
+
+
+def _frozen(fn: Callable[[EGraph, int, dict[str, int]], int | None]) -> Callable[..., int | None]:
+    """Wrap a standard rule so it observes class metadata at rule entry.
+
+    The wrapper hands the rule a :class:`FrozenMatch`, a view of the graph whose
+    metadata was copied before the rule performed any ``add``. This is the
+    reference semantics the native engine implements: a rule never observes
+    metadata merged by its own mutations, and rule outcomes do not depend on
+    read order. Custom rules built outside this module are applied against the
+    live graph, which keeps the public ``RewriteRule`` contract unchanged.
+    """
+
+    @functools.wraps(fn)
+    def apply(eg: EGraph, cid: int, subst: dict[str, int]) -> int | None:
+        view: FrozenMatch = freeze_match(eg, cid, subst)
+        return fn(view, cid, subst)  # type: ignore[arg-type]
+
+    setattr(apply, "_markat_standard_rule", _STANDARD_RULE_MARKER)
+    return apply
+
+
+def is_standard_rule_apply_fn(fn: Callable[..., Any]) -> bool:
+    """Whether ``fn`` is a frozen wrapper this module created.
+
+    The native engine may only substitute its own rule for a rule whose name,
+    pattern, *and* behaviour are the canonical standard rule. A caller-supplied
+    ``apply_fn`` under a standard name is not eligible.
+    """
+    return getattr(fn, "_markat_standard_rule", None) is _STANDARD_RULE_MARKER
 
 
 def build_standard_rules() -> list[RewriteRule]:
@@ -631,4 +679,7 @@ def build_standard_rules() -> list[RewriteRule]:
         )
     )
 
-    return rules
+    return [
+        RewriteRule(name=rule.name, lhs=rule.lhs, apply_fn=_frozen(rule.apply_fn))
+        for rule in rules
+    ]

@@ -64,6 +64,16 @@ markat = "markat.cli:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+# Optional Rust acceleration. The setuptools backend above stays authoritative
+# for a pure-Python install; `maturin develop` / `maturin build` produce the
+# optional `markat._egraph_rs` extension from the same source tree.
+[tool.maturin]
+bindings = "pyo3"
+manifest-path = "crates/markat-egraph/Cargo.toml"
+python-source = "src"
+module-name = "markat._egraph_rs"
+features = ["extension-module"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
