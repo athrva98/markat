@@ -17,6 +17,11 @@ All notable changes to Markat are documented here. This project follows
   step.
 
 ### Changed
+- **Public API change:** `markat.egraph.core.EClass.nodes` is an
+  insertion-ordered `dict[ENode, None]`, not a `set`. Use
+  `nodes[node] = None` (or `dict.fromkeys(...)`) instead of `nodes.add(node)`;
+  `in`, iteration, and `len` are unchanged. The lifting preserves deterministic
+  insertion-order matching, extraction, and rebuilding.
 - The e-graph reference semantics is explicit and deterministic: e-nodes iterate
   in insertion order, rebuild worklists deduplicate in worklist order, metadata
   passed to `add` is copied instead of aliased, and every rule application reads

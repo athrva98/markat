@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 try:
     import tomllib
 except ModuleNotFoundError:  # Python 3.10
@@ -38,7 +40,20 @@ def test_distribution_and_crate_versions_match() -> None:
 def test_extension_reports_distribution_version() -> None:
     distribution = _toml_version(ROOT / "pyproject.toml", "project", "version")
     if not _rs_bridge.rust_extension_available():
+        if _rs_bridge.require_rust_extension():
+            raise AssertionError(
+                "MARKAT_REQUIRE_RS is set but markat._egraph_rs is not importable; "
+                "the extension version cannot be verified"
+            )
         return
     from markat import _egraph_rs
 
     assert _egraph_rs.__version__ == distribution
+
+
+def test_missing_extension_fails_when_required(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``MARKAT_REQUIRE_RS`` must not let the version check silently vanish."""
+    monkeypatch.setattr(_rs_bridge, "_rs", None)
+    monkeypatch.setenv("MARKAT_REQUIRE_RS", "1")
+    with pytest.raises(AssertionError, match="MARKAT_REQUIRE_RS"):
+        test_extension_reports_distribution_version()
