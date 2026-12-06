@@ -19,15 +19,15 @@ from __future__ import annotations
 
 import functools
 
-_HIGH_QUALITY_SQNR_DB = 22.0
+_HIGH_QUALITY_SQNR_DB = 25.0
 """Classification threshold between dispatch classes.
 
-The probe's accumulation depth (256/512-channel 3x3 convs, chained 4x) puts
-per-output partial sums at the resnet artifact's depth, where the two known
-MLAS dispatch classes separate widely: exact int32 accumulation measures
-~40 dB on the probe, while drift-class kernels (measured an order of
-magnitude worse on the resnet artifact, 12.6 dB vs 32 dB) land far below.
-22 dB sits in the middle of that gap.
+The probe's last stage accumulates 512x7x7 = 25,088 products per output —
+the resnet artifact's fc-shaped depth, where the two known MLAS dispatch
+classes separate widely: exact int32 accumulation measures ~40 dB on the
+probe, while drift-class kernels (measured on the resnet artifact: 12.6 dB
+vs 32 dB locally) collapse on long accumulations. 25 dB sits in the middle
+of that gap.
 """
 
 
@@ -45,12 +45,16 @@ def _probe_sqnr_db() -> float:
     import torch
 
     rng = np.random.default_rng(1234)
-    k, hw = 3, 12
-    channels = (256, 256, 512, 512)
+    hw = 12
+    # Channel progression ends with a 7x7-kernel stage whose per-output
+    # accumulation (512 in-channels x 49 taps = 25,088 terms) matches the
+    # resnet artifact's fc — the depth where drift-class kernels collapse.
+    channels = (256, 256, 512, 512, 256)
+    kernels = (3, 3, 3, 3, 7)
     depth = len(channels)
     w_int8 = [
         rng.integers(-100, 100, size=(oc, ic, k, k)).astype(np.int8)
-        for oc, ic in zip(channels, (channels[0],) + channels[:-1])
+        for oc, ic, k in zip(channels, (channels[0],) + channels[:-1], kernels)
     ]
     x_int8 = rng.integers(-110, 110, size=(1, channels[0], hw, hw)).astype(np.int8)
     sx, sw = 0.02, 0.01
@@ -64,7 +68,7 @@ def _probe_sqnr_db() -> float:
     for d in range(depth):
         w_f = torch.from_numpy(w_int8[d].astype(np.float32)) * sw
         stage = torch.nn.functional.conv2d(
-            x_f, w_f, torch.from_numpy(biases_f[d]), padding=1
+            x_f, w_f, torch.from_numpy(biases_f[d]), padding=kernels[d] // 2
         ).numpy()
         # Per-stage output scale from observed activations, exactly like the
         # exporter: deriving it from the input scales saturates int8.
@@ -103,7 +107,7 @@ def _probe_sqnr_db() -> float:
                     f"b{d}",
                 ],
                 [out],
-                pads=[1, 1, 1, 1],
+                pads=[kernels[d] // 2] * 4,
             )
         )
         initializers.extend(
