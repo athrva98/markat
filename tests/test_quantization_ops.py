@@ -492,3 +492,100 @@ def test_chunk_helpers_handle_zero_output_channels() -> None:
     assert quant_ops._quantize_per_out_channel(empty, torch.empty(0), -127, 127).shape == (0, 4)
     assert quant_ops._global_absmax(empty) == 0.0
     assert quant_ops._quantize_to_fp8(empty, 1.0).shape == (0, 4)
+
+
+def test_chunked_quantized_forwards_restores_forwards_on_exception() -> None:
+    """An exception mid-run must still restore every original class forward."""
+    q = INT8WeightOnlyLinear(nn.Linear(4, 4))
+    root = nn.Sequential()
+    root.add_module("leaf", q)
+
+    sentinel = torch.full((1, 4), 42.0)
+
+    def fake_chunked(x: torch.Tensor) -> torch.Tensor:
+        return sentinel
+
+    q.forward_chunked = fake_chunked
+
+    with pytest.raises(RuntimeError):
+        with quant_ops.chunked_quantized_forwards(root) as yielded:
+            assert yielded is root
+            assert q.__dict__["forward"] is q.forward_chunked
+            assert q(torch.zeros(1, 4)) is sentinel
+            raise RuntimeError("evaluation failed mid-run")
+
+    # The finally block deleted the injected entry, so the class forward,
+    # not the chunked stand-in, serves calls after the context.
+    assert "forward" not in q.__dict__
+    assert q(torch.zeros(1, 4)) is not sentinel
+
+
+def test_chunked_quantized_forwards_skips_non_markat_modules() -> None:
+    """Classes defined outside markat.quantization.ops are never patched."""
+    foreign_calls: list[torch.Tensor] = []
+
+    class ForeignChunked(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            foreign_calls.append(x)
+            return x + 1.0
+
+        def forward_chunked(self, x: torch.Tensor) -> torch.Tensor:
+            return x + 2.0
+
+    foreign = ForeignChunked()
+    q = INT8WeightOnlyLinear(nn.Linear(4, 4))
+    root = nn.Sequential()
+    root.add_module("foreign", foreign)
+    root.add_module("leaf", q)
+
+    with quant_ops.chunked_quantized_forwards(root):
+        assert "forward" not in foreign.__dict__
+        assert float(foreign(torch.zeros(1))) == 1.0
+        assert "forward" in q.__dict__
+    assert foreign_calls  # the foreign forward, never forward_chunked, served the call
+    assert "forward" not in foreign.__dict__
+    assert "forward" not in q.__dict__
+
+
+def test_chunked_quantized_forwards_preserves_instance_forward_override() -> None:
+    """An instance-level forward override wins over forward_chunked and survives the block."""
+    q = INT8WeightOnlyLinear(nn.Linear(4, 4))
+    root = nn.Sequential()
+    root.add_module("leaf", q)
+    calls: list[torch.Tensor] = []
+
+    def override(x: torch.Tensor) -> torch.Tensor:
+        calls.append(x)
+        return torch.zeros(1, 4)
+
+    q.forward = override  # instance attribute shadowing the class method
+
+    with quant_ops.chunked_quantized_forwards(root):
+        # The guard refuses to overwrite an existing instance forward.
+        assert q.__dict__["forward"] is override
+        q(torch.ones(1, 4))
+    assert calls
+    assert q.__dict__["forward"] is override
+
+
+def test_chunked_quantized_forwards_processes_shared_leaf_once() -> None:
+    """A leaf referenced from two parents is patched once, so exit never double-deletes."""
+    q = INT8WeightOnlyLinear(nn.Linear(4, 4))
+    root = nn.Sequential()
+    root.add_module("first", q)
+    root.add_module("second", q)
+
+    sentinel = torch.full((1, 4), 7.0)
+
+    def fake_chunked(x: torch.Tensor) -> torch.Tensor:
+        return sentinel
+
+    q.forward_chunked = fake_chunked
+
+    with quant_ops.chunked_quantized_forwards(root):
+        assert q.__dict__["forward"] is q.forward_chunked
+        # Both Sequential slots route through the shared leaf's chunked path.
+        assert root(torch.zeros(1, 4)) is sentinel
+    # Patching twice would install two list entries and the second
+    # restoration would raise KeyError; a clean exit proves dedup.
+    assert "forward" not in q.__dict__
