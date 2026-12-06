@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import pytest
+import sympy
 import torch
 import torch.fx as fx
 import torch.nn as nn
+from torch.export import Dim
 
 import markat
 from markat.config import AlgebraicConfig, QuantizationConfig, SimplificationConfig, StructuralConfig
@@ -13,7 +16,10 @@ from markat.robotics.loop_hoister import (
     HoistedDiffusionRollout,
     LoopHoistReport,
     _clone_referenced_state_into_module,
+    _declared_dims_by_symbol,
     _expand_cross_attention_for_hoisting,
+    _inherited_cache_shapes,
+    _subgraph_dynamic_shapes,
     hoist_loop_invariant_conditioning,
 )
 
@@ -228,30 +234,27 @@ def test_clone_referenced_state_handles_nested_modules_and_attrs() -> None:
     assert "offset" in cloned._buffers
 
 
-def test_hoist_threads_dynamic_shapes_through_both_subgraphs() -> None:
-    """A declared batch axis stays symbolic in the hoisted scene and step graphs.
+def _hoist_dynamic_batch(
+    config: SimplificationConfig | None = None,
+) -> tuple[HoistedDiffusionRollout, LoopHoistReport]:
+    """Hoist `_TinyPolicy` with a declared ``batch`` axis on every input.
 
-    The hoister splits one step graph into two and simplifies each; the
-    ``dynamic_shapes`` declaration must reach both so the emitted artifacts are
-    not pinned to the example batch extent, and pricing must resolve the symbol
-    at its declared typical binding.
+    The default config disables every pass so the test isolates declaration
+    threading; callers that check the full pipeline pass their own config.
     """
-    import sympy
-    from torch.export import Dim
-
     torch.manual_seed(102)
     policy = _TinyPolicy().eval()
     act = torch.randn(2, 4)
     t = torch.zeros(2)
     scene = torch.randn(2, 4)
     batch = Dim("batch", min=1, max=8)
-    cfg = SimplificationConfig(
+    cfg = config or SimplificationConfig(
         algebraic=AlgebraicConfig(enabled=False),
         structural=StructuralConfig(enabled=False),
         quantization=QuantizationConfig(enabled=False),
         verify_numerics=False,
     )
-    rollout, report = hoist_loop_invariant_conditioning(
+    return hoist_loop_invariant_conditioning(
         policy,
         example_step_inputs=(act, t, scene),
         varying_inputs=(0, 1),
@@ -260,28 +263,46 @@ def test_hoist_threads_dynamic_shapes_through_both_subgraphs() -> None:
         dynamic_shapes={"act": {0: batch}, "t": {0: batch}, "scene": {0: batch}},
     )
 
+
+def _placeholder_shapes(module: fx.GraphModule) -> dict[str, tuple]:
+    return {
+        node.name: node.meta["markat_shape"]
+        for node in module.graph.nodes
+        if node.op == "placeholder"
+    }
+
+
+def test_hoist_threads_dynamic_shapes_through_both_subgraphs() -> None:
+    """A declared batch axis stays symbolic in the hoisted scene and step graphs.
+
+    The hoister splits one step graph into two and simplifies each; the
+    ``dynamic_shapes`` declaration must reach both so the emitted artifacts are
+    not pinned to the example batch extent, and pricing must resolve the symbol
+    at its declared typical binding.
+    """
+    rollout, report = _hoist_dynamic_batch()
+
     symbol = sympy.Symbol("batch", integer=True, positive=True)
     declared = {
         "scene_encoder": (rollout.scene_encoder, {"scene"}),
         "denoise_step": (rollout.denoise_step, {"act", "t"}),
     }
     for module, names in declared.values():
-        shapes = {
-            node.name: node.meta["markat_shape"]
-            for node in module.graph.nodes
-            if node.op == "placeholder"
-        }
+        shapes = _placeholder_shapes(module)
         for name in names:
             assert shapes[name][0] == symbol, name
         assert module.meta["markat_dim_bounds"]["batch"] == (1, 2, 8)
 
-    # The cut value is concrete by construction and stays that way.
+    # A cache input is invariant across steps but not across the batch: it is
+    # computed from the declared scene input, so it inherits that symbol on the
+    # batch axis while its feature axis stays concrete.
     cached = next(
         node
         for node in rollout.denoise_step.graph.nodes
         if node.name.startswith("cached_scene_")
     )
-    assert cached.meta["markat_shape"] == (2, 4)
+    assert cached.meta["markat_shape"] == (symbol, 4)
+    assert cached.meta["markat_dynamic_dims"] == {0: "batch"}
 
     # Pricing saw the symbols (typical binding 2) instead of dropping them.
     assert 0.0 < report.hoisted_rollout_flops < report.unhoisted_rollout_flops
@@ -291,6 +312,109 @@ def test_hoist_threads_dynamic_shapes_through_both_subgraphs() -> None:
     with torch.no_grad():
         out = rollout.rollout_euler(torch.randn(5, 4), torch.randn(5, 4), num_steps=2)
     assert out.shape == (5, 4)
+
+
+def test_export_frontend_keeps_declared_batch_symbolic_in_both_subgraphs() -> None:
+    """The export frontend receives a declaration covering every placeholder.
+
+    ``torch.export`` rejects a ``dynamic_shapes`` dict whose top-level keys are
+    not exactly the call's argument names, so the previously name-filtered
+    per-subgraph declaration raised on the export frontend; the default
+    frontend never ran export and hid the bug. Each subgraph now gets every
+    placeholder (undeclared ones as ``None``), and the cache inputs inherit the
+    symbol of the invariant value they replace, which keeps the action batch
+    symbolic instead of specialising it to the cache's example extent.
+    """
+    rollout, report = _hoist_dynamic_batch(SimplificationConfig(frontend="export"))
+
+    symbol = sympy.Symbol("batch", integer=True, positive=True)
+    assert _placeholder_shapes(rollout.scene_encoder)["scene"][0] == symbol
+    step_shapes = _placeholder_shapes(rollout.denoise_step)
+    for name in ("act", "t", "cached_scene_0"):
+        assert step_shapes[name][0] == symbol, name
+    for module in (rollout.scene_encoder, rollout.denoise_step):
+        assert module.meta["markat_dim_bounds"]["batch"] == (1, 2, 8)
+
+    # Both artifacts reject/execute independently of the hoisting example extent.
+    with torch.no_grad():
+        out = rollout.rollout_euler(torch.randn(5, 4), torch.randn(5, 4), num_steps=2)
+    assert out.shape == (5, 4)
+    assert report.hoisted_rollout_flops < report.unhoisted_rollout_flops
+
+
+@pytest.mark.parametrize("frontend", ["auto", "export"])
+def test_all_passes_preserve_declared_dynamic_shapes(frontend: str) -> None:
+    """The full default pipeline (egraph, structural, quantization) keeps the symbol.
+
+    Passes that rewrite module calls must not replace the declared placeholder
+    metadata or pin the axis; the artifacts stay resizable after every pass.
+    """
+    rollout, _ = _hoist_dynamic_batch(SimplificationConfig(frontend=frontend))
+
+    symbol = sympy.Symbol("batch", integer=True, positive=True)
+    assert _placeholder_shapes(rollout.scene_encoder)["scene"][0] == symbol
+    step_shapes = _placeholder_shapes(rollout.denoise_step)
+    assert step_shapes["act"][0] == symbol
+    assert step_shapes["t"][0] == symbol
+    with torch.no_grad():
+        out = rollout.rollout_euler(torch.randn(5, 4), torch.randn(5, 4), num_steps=2)
+    assert out.shape == (5, 4)
+
+
+def test_subgraph_dynamic_shapes_covers_every_placeholder() -> None:
+    """The declaration handed to a subgraph spans all of its argument names.
+
+    ``torch.export`` requires the top-level keys to match the call's arguments
+    exactly, so an undeclared placeholder must appear with a ``None`` value
+    rather than be omitted.
+    """
+    batch = Dim("batch", min=1, max=8)
+    declaration = {"act": {0: batch}, "scene": {0: batch}}
+
+    assert _subgraph_dynamic_shapes(declaration, ("act", "t")) == {
+        "act": {0: batch},
+        "t": None,
+    }
+    # Nothing declared for the subgraph: keep the historical no-declaration path.
+    assert _subgraph_dynamic_shapes(declaration, ("cached_scene_0",)) is None
+    # A dict-of-mappings declaration whose only entry is undeclared.
+    assert _subgraph_dynamic_shapes({"act": None}, ("act",)) is None
+    # An inherited entry fills a placeholder the declaration does not mention.
+    inherited = {"cached_scene_0": {0: batch}}
+    assert _subgraph_dynamic_shapes(
+        declaration, ("cached_scene_0",), inherited
+    ) == {"cached_scene_0": {0: batch}}
+    # Non-Mapping forms cannot be re-keyed onto a subgraph.
+    assert _subgraph_dynamic_shapes(None, ("act",)) is None
+    assert _subgraph_dynamic_shapes([{0: batch}], ("act",)) is None
+
+
+def test_declared_dims_by_symbol_skips_undeclared_and_static_axes() -> None:
+    batch = Dim("batch", min=1, max=8)
+    assert _declared_dims_by_symbol({"act": {0: batch, 1: 4}, "scene": None}) == {
+        "batch": batch
+    }
+    assert _declared_dims_by_symbol(None) == {}
+    assert _declared_dims_by_symbol([{0: batch}]) == {}
+
+
+def test_inherited_cache_shapes_only_carry_declared_symbols() -> None:
+    graph = fx.Graph()
+    node = graph.placeholder("v")
+    batch = Dim("batch", min=1, max=8)
+    symbol = sympy.Symbol("batch", integer=True, positive=True)
+
+    # No shape metadata, then a concrete shape: nothing to inherit.
+    assert _inherited_cache_shapes([node], {"batch": batch}) == {}
+    node.meta["markat_shape"] = (2, 4)
+    assert _inherited_cache_shapes([node], {"batch": batch}) == {}
+
+    node.meta["markat_shape"] = (symbol, 4)
+    assert _inherited_cache_shapes([node], {"batch": batch}) == {
+        "cached_scene_0": {0: batch}
+    }
+    # A symbol with no declaration in the caller's dict is not invented.
+    assert _inherited_cache_shapes([node], {}) == {}
 
 
 def test_hoist_without_numerical_verification() -> None:

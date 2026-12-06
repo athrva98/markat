@@ -408,6 +408,63 @@ def test_metadata_private_helpers_cover_edge_bounds() -> None:
     assert _parse_dynamic_shapes(fx.GraphModule(nn.Module(), fx.Graph()), {}) == {}
 
 
+def test_dynamic_shapes_none_entry_leaves_that_input_undeclared() -> None:
+    """``None`` is the explicit "no declaration" used when one dict is split.
+
+    ``torch.export`` rejects a ``dynamic_shapes`` dict that omits an argument,
+    so callers sharing one declaration across subgraphs list every argument and
+    pass ``None`` for the ones a subgraph does not declare. That must mean the
+    same as omitting the key, not a malformed axis map.
+    """
+
+    class TwoInput(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.proj = nn.Linear(16, 4)
+
+        def forward(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            return self.proj(x) + y
+
+    gm = fx.symbolic_trace(TwoInput().eval())
+    batch = Dim("batch", min=1, max=8)
+    parsed = _parse_dynamic_shapes(gm, {"x": {0: batch}, "y": None})
+    assert parsed == _parse_dynamic_shapes(gm, {"x": {0: batch}})
+
+    x, y = [node for node in gm.graph.nodes if node.op == "placeholder"]
+    propagate_metadata(
+        gm,
+        (torch.randn(2, 16), torch.randn(2, 4)),
+        dynamic_shapes={"x": {0: batch}, "y": None},
+    )
+    symbol = sympy.Symbol("batch", integer=True, positive=True)
+    assert x.meta["markat_shape"] == (symbol, 16)
+    assert x.meta["markat_dynamic_dims"] == {0: "batch"}
+    # The undeclared input keeps its concrete example shape and bounds.
+    assert y.meta["markat_shape"] == (2, 4)
+    assert "markat_dynamic_dims" not in y.meta
+    assert "markat_dim_bounds" not in y.meta
+    assert gm.meta["markat_dim_bounds"] == {"batch": (1, 2, 8)}
+
+
+def test_dynamic_shapes_all_none_matches_an_absent_declaration() -> None:
+    """An all-``None`` declaration keeps the concrete/static path intact."""
+    gm = _dynamic_mlp()
+    propagate_metadata(gm, (torch.randn(4, 16),), dynamic_shapes={"x": None})
+
+    placeholder = next(node for node in gm.graph.nodes if node.op == "placeholder")
+    assert placeholder.meta["markat_shape"] == (4, 16)
+    assert placeholder.meta["is_static_const"] is False
+    assert "markat_dynamic_dims" not in placeholder.meta
+    assert "markat_dim_bounds" not in gm.meta
+
+
+def test_dynamic_shapes_none_entry_still_validates_argument_names() -> None:
+    """A ``None`` entry does not bypass the forward-argument-name check."""
+    gm = _dynamic_mlp()
+    with pytest.raises(ValueError, match="no matching placeholder"):
+        _parse_dynamic_shapes(gm, {"missing": None})
+
+
 def _conv_node(gm: fx.GraphModule) -> fx.Node:
     return next(node for node in gm.graph.nodes if node.op == "call_module")
 

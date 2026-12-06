@@ -948,6 +948,11 @@ def _parse_dynamic_shapes(
 
     Each declaration is ``(symbol_name, min_bound, max_bound)``; ``symbol_name``
     is None for a statically pinned axis (its value is carried in ``min_bound``).
+
+    A ``None`` value marks an input that is deliberately not declared. Callers
+    that split one declaration across several subgraphs must spell out every
+    argument name, because ``torch.export`` rejects a partial dict; ``None`` is
+    how the untouched arguments travel through that split.
     """
     if not isinstance(dynamic_shapes, Mapping):
         raise ValueError(
@@ -969,6 +974,9 @@ def _parse_dynamic_shapes(
                 f"dynamic_shapes declares {arg_name!r}, but the graph has no matching "
                 f"placeholder (available: {available})."
             )
+        if axis_spec is None:
+            # Explicit "not declared": the input keeps its example shape.
+            continue
         if not isinstance(axis_spec, Mapping):
             raise ValueError(
                 f"dynamic_shapes[{arg_name!r}] must be a dict mapping axes to "
@@ -1142,6 +1150,11 @@ def _propagate_metadata_dynamic(
     keep their concrete example shape (when available) or a best-effort symbol.
     """
     spec = _parse_dynamic_shapes(gm, dynamic_shapes)
+    if not any(spec.values()):
+        # Every input is explicitly undeclared (or declares no axes). Treat
+        # that exactly like an absent declaration so the concrete path, which
+        # also records ``is_static_const``, still runs.
+        return _propagate_metadata_static(gm, example_inputs)
     placeholders = [node for node in gm.graph.nodes if node.op == "placeholder"]
     example_shapes = _example_shapes(placeholders, example_inputs)
     # Validate declarations against the example ranks before ShapeProp mutates gm.
@@ -1252,9 +1265,10 @@ def propagate_metadata(
 
     With a dict-of-dicts ``dynamic_shapes`` declaration (keys are forward
     argument names, values map axes to ``torch.export.Dim`` or statically pinned
-    ints), declared axes are replaced by ``sympy.Symbol`` values and propagated
-    through the graph. Each placeholder receives ``markat_dynamic_dims`` and
-    ``markat_dim_bounds``; the union of all symbol bounds is mirrored on
+    ints, or are ``None`` to leave that input undeclared), declared axes are
+    replaced by ``sympy.Symbol`` values and propagated through the graph. Each
+    placeholder receives ``markat_dynamic_dims`` and ``markat_dim_bounds``; the
+    union of all symbol bounds is mirrored on
     ``gm.meta['markat_dim_bounds']``. The nominal (``typical``) value is the
     example-input dimension when it lies inside ``[min, max]``, else the integer
     midpoint of two finite bounds, else the single finite bound, else 1.
