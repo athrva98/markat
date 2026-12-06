@@ -968,3 +968,84 @@ def test_observed_layernorm_weight_does_not_raise_or_fold() -> None:
     assert any(
         node.op == "get_attr" and node.target == "norm.weight" for node in gm.graph.nodes
     )
+
+
+class _ConvBnModel(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.conv = nn.Conv2d(3, 4, 3, padding=1)
+        self.bn = nn.BatchNorm2d(4)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.relu(self.bn(self.conv(x)))
+
+
+class _LinearBnModel(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.fc = nn.Linear(6, 8)
+        self.bn = nn.BatchNorm1d(8)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.relu(self.bn(self.fc(x)))
+
+
+class _LayerNormLinearModel(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.ln = nn.LayerNorm(16)
+        self.fc = nn.Linear(16, 8)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.fc(self.ln(x))
+
+
+class _RMSNormLinearModel(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.rms = nn.RMSNorm(16)
+        self.fc = nn.Linear(16, 8)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.fc(self.rms(x))
+
+
+@pytest.mark.parametrize(
+    "model_factory",
+    [
+        lambda: _UNetUpsample(True, 1),  # conv_transpose_bn_fusion
+        lambda: _ConvBnModel(),  # conv_bn_fusion
+        lambda: _LinearBnModel(),  # linear_bn_fusion
+        lambda: _LayerNormLinearModel(),  # layernorm_affine_absorption
+        lambda: _RMSNormLinearModel(),  # rmsnorm_affine_absorption
+    ],
+)
+def test_folds_refused_on_meta_modules_without_lying_events(model_factory: Any) -> None:
+    """Meta modules carry no storage: a fold's ``copy_`` is a metadata no-op.
+
+    Folding would drop the norm node while the weight stays un-folded, giving
+    wrong numerics once the module materializes (mmap/CoW weight store), so
+    the pass must refuse — no rewrite events, graph untouched.
+    """
+    torch.manual_seed(313)
+    gm = fx.symbolic_trace(model_factory().to("meta"))
+    before = [(n.name, n.op, str(n.target)) for n in gm.graph.nodes]
+
+    events = fold_affine_norms(gm)
+
+    assert events == []
+    assert [(n.name, n.op, str(n.target)) for n in gm.graph.nodes] == before
+    assert any(t.is_meta for t in gm.parameters())
+
+
+def test_per_channel_affine_fold_refused_on_meta_module() -> None:
+    """The static per-channel Mul/Add fold refuses a meta Conv producer."""
+    torch.manual_seed(314)
+    conv = nn.Conv2d(3, 4, 3, padding=1, bias=False)
+    gm = fx.symbolic_trace(_ConvAffine(conv, "mul_add", (4, 1, 1)).to("meta"))
+    before = [(n.name, n.op, str(n.target)) for n in gm.graph.nodes]
+
+    events = fold_affine_norms(gm)
+
+    assert not any(event.rule_name == "per_channel_affine_fold" for event in events)
+    assert [(n.name, n.op, str(n.target)) for n in gm.graph.nodes] == before

@@ -179,6 +179,20 @@ def _can_mutate_module(gm: fx.GraphModule, target: str) -> bool:
     return _module_call_count(gm, target) == 1 and not _module_is_observed(gm, target)
 
 
+def _is_meta_module(mod: nn.Module) -> bool:
+    """Whether every parameter and buffer of ``mod`` lives on the meta device.
+
+    Meta modules carry shape and dtype but no storage. An analytic fold cannot
+    read the weights: ``copy_`` on meta tensors is a metadata-only no-op, so
+    folding would drop the norm node while the conv weight stays un-folded —
+    wrong numerics once the module is materialized (e.g. by the mmap/CoW
+    weight store). Folds are therefore refused on meta modules and stay
+    available after the module loads real storage.
+    """
+    tensors = [*mod.parameters(recurse=False), *mod.buffers(recurse=False)]
+    return bool(tensors) and all(t.is_meta for t in tensors)
+
+
 def _install_folded_module(
     gm: fx.GraphModule, modules: dict[str, nn.Module], target: str, new_mod: nn.Module
 ) -> None:
@@ -316,6 +330,8 @@ def _fold_transposed_conv_bn(
     ``scale = gamma / sqrt(running_var + eps)``. Since ``ConvTranspose2d`` stores
     weights as ``[in, out // groups, kH, kW]``, the scale broadcasts on axis 1.
     """
+    if _is_meta_module(conv) or _is_meta_module(bn):
+        return None
     if not _can_mutate_module(gm, str(conv_node.target)):
         return None
     if conv.training or bn.training:
@@ -408,6 +424,8 @@ def _fold_per_channel_affine(
     if not _can_mutate_module(gm, str(producer.target)):
         return None
     mod = modules[str(producer.target)]
+    if _is_meta_module(mod):
+        return None
     scale = _static_tensor(gm, scale_node)
     shift = _static_tensor(gm, shift_node)
     if scale is None or shift is None:
@@ -496,6 +514,8 @@ def fold_affine_norms(
         prev_mod = modules.get(str(prev.target))
 
         if isinstance(prev_mod, (nn.Conv1d, nn.Conv2d, nn.Conv3d)):
+            if _is_meta_module(prev_mod) or _is_meta_module(bn_mod):
+                continue
             if not _can_mutate_module(gm, str(prev.target)):
                 continue
             key = next_rewrite_key(gm, "affine_folding", "conv_bn_fusion")
@@ -519,6 +539,8 @@ def fold_affine_norms(
             )
         elif isinstance(prev_mod, nn.Linear) and isinstance(bn_mod, nn.BatchNorm1d):
             # Valid when input is 2D [B, C]
+            if _is_meta_module(prev_mod) or _is_meta_module(bn_mod):
+                continue
             if not _can_mutate_module(gm, str(prev.target)):
                 continue
             in_shape = prev.meta.get("markat_shape")
@@ -566,6 +588,11 @@ def fold_affine_norms(
 
         # Check that ALL consumers of this LayerNorm are nn.Linear modules with in_features == d_norm
         users = list(node.users.keys())
+        if _is_meta_module(ln_mod) or any(
+            u.op == "call_module" and _is_meta_module(modules[str(u.target)])
+            for u in users
+        ):
+            continue
         if not all(
             u.op == "call_module"
             and isinstance(modules.get(str(u.target)), nn.Linear)
@@ -649,6 +676,11 @@ def fold_affine_norms(
             continue
 
         users = list(node.users.keys())
+        if _is_meta_module(rms_mod) or any(
+            u.op == "call_module" and _is_meta_module(modules[str(u.target)])
+            for u in users
+        ):
+            continue
         consumer_linears: list[tuple[fx.Node, nn.Linear]] = []
         eligible = True
         for u in users:
