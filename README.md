@@ -69,6 +69,35 @@ source .venv/bin/activate
 pip install -e ".[dev]"
 ```
 
+The install above is pure Python and needs no Rust toolchain. An optional
+compiled e-graph engine is available for the algebraic saturation pass:
+
+| Platform | Extension |
+|---|---|
+| Linux x86_64 / aarch64 (Jetson Orin / Thor) | prebuilt abi3 wheel |
+| Windows x86_64 | prebuilt abi3 wheel |
+| macOS arm64 | prebuilt abi3 wheel |
+| Any other platform | pure-Python reference engine |
+
+The prebuilt wheel is published alongside the source distribution and exposes
+the same `markat.egraph` API; it is a drop-in acceleration of a pass that is
+otherwise fully functional in Python. To build it locally (one abi3 wheel serves
+Python 3.10 and newer):
+
+```shell
+pip install maturin
+maturin develop --release
+```
+
+`markat.egraph._rs_bridge` selects the extension when it imports successfully
+and falls back to `markat.egraph.core.EGraph` otherwise. Set
+`MARKAT_EGRAPH=python` to force the reference engine, for example when
+validating equivalence or bisecting a rewrite:
+
+```shell
+MARKAT_EGRAPH=python python -m pytest tests/test_egraph_rs_equivalence.py
+```
+
 ## Quick start
 
 Simplification is driven by `SimplificationConfig`. Every phase can be enabled or disabled independently.
@@ -323,7 +352,7 @@ A result is a record of what this machine did in this run: provider, device meta
 python -m pytest -q --cov=markat --cov-branch --cov-report=term-missing
 ```
 
-The suite contains **694 tests** and reports **97.7% branch coverage** locally. CI runs it on Linux with Python 3.10 and 3.12 and on Windows with Python 3.12, publishes the per-module table to the job summary, and uploads `coverage.xml`. `[tool.coverage.report] fail_under` is the ratchet floor; raise it as the suite grows. A `policy` job enforces the floor, rejects new skip/xfail markers and workflow bypasses, and requires tests for executable source changes; the Linux Python 3.12 job enforces 95% patch coverage with `diff-cover`.
+The suite contains **817 tests** and reports **98.8% branch coverage** locally. CI runs it on Linux with Python 3.10 and 3.12 and on Windows with Python 3.12, publishes the per-module table to the job summary, and uploads `coverage.xml`. `[tool.coverage.report] fail_under` is the ratchet floor; raise it as the suite grows. A `policy` job enforces the floor, rejects new skip/xfail markers and workflow bypasses, and requires tests for executable source changes; the Linux Python 3.12 job enforces 95% patch coverage with `diff-cover`. A `cargo` job checks Rust formatting, clippy, and the engine tests; a `wheels` job builds abi3 wheels for Linux x86_64/aarch64, Windows x86_64, and macOS arm64, reinstalls the built wheel, and runs the e-graph equivalence and benchmark tests with the compiled engine active.
 
 `tests/test_ort_execution_gate.py` is the MKT-107 CI execution gate. Every required test job loads representative Markat artifacts into ONNX Runtime, executes them, and asserts numerical parity: FP32 ResNet-18/ConvNeXt-Tiny/ViT-B/32, static INT8 ResNet-18 (with the fused-kernel audit), a single dynamic-batch MLP served at B=1/4/8, FP16 / dynamic INT8 / weight-only INT8 MLPs on the generic ORT CPU profile (including FP16 under a symbolic batch dimension), and the combined `cond` + bounded `scan` model for both predicate outcomes. Structural audits and `verify_ort=False` do not satisfy the gate.
 
