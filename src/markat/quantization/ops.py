@@ -54,6 +54,66 @@ def _per_out_channel_absmax(weight: torch.Tensor) -> torch.Tensor:
     return torch.cat(maxima)
 
 
+def _max_adjacent_pair_abs_sum(matrix: torch.Tensor) -> torch.Tensor:
+    """Per-row ``max_k |w[2k] + w[2k+1]|`` over complete adjacent pairs of a 2-D tensor.
+
+    Combined with ``max_k |w[k]|``, this equals the per-row maximum of
+    ``|w[2k]| + |w[2k+1]|`` over same-sign adjacent pairs: opposite-sign pairs
+    satisfy ``|w[2k] + w[2k+1]| <= max(|w[2k]|, |w[2k+1]|)``, and a trailing odd
+    element paired with zero padding has ``|w[K-1] + 0| = |w[K-1]|``.
+    """
+    even_cols = (matrix.shape[1] // 2) * 2
+    if even_cols == 0:
+        return torch.zeros(matrix.shape[0], device=matrix.device, dtype=matrix.dtype)
+    return (matrix[:, 0:even_cols:2] + matrix[:, 1:even_cols:2]).abs().amax(dim=1)
+
+
+def _per_out_channel_qdq_weight_amax(weight: torch.Tensor) -> torch.Tensor:
+    """Per-output-channel effective ``amax`` keeping x86 AVX2 ``vpmaddubsw`` saturation-free.
+
+    On x86-64 hosts, ONNX Runtime's ``QDQS8ToU8Transformer`` rewrites signed
+    ``INT8 (zp=0)`` activation Q/DQ pairs into ``UINT8 (zp=128)`` so fused
+    ``QLinearConv``/``QGemm``/``QLinearMatMul`` nodes execute as ``U8S8``
+    (and asymmetric ``UINT8`` dialects start in ``U8S8`` directly). On CPUs
+    without AVX-VNNI / AVX512-VNNI (such as AMD Zen 3), MLAS dispatches
+    ``U8S8`` kernels to ``vpmaddubsw``, which accumulates adjacent byte pairs
+    ``u[2k]*s[2k] + u[2k+1]*s[2k+1]`` into signed ``int16`` with saturation at
+    ``[-32768, 32767]`` before widening to ``int32``.
+
+    Because ``u in [0, 255]`` is non-negative, opposite-sign weight pairs stay
+    within ``[-32385, 32385]``, while same-sign pairs peak at
+    ``255 * (|s[2k]| + |s[2k+1]|)``. Enforcing ``(|w[2k]| + |w[2k+1]|) / scale <= 127``
+    keeps every rounded same-sign pair sum ``<= 128`` (``255 * 128 = 32640 <= 32767``),
+    making AVX2 ``vpmaddubsw`` accumulation bit-identical to 32-bit VNNI /
+    TensorCore accumulation. For 4-D ``Conv2d`` weights, adjacent pairs are
+    bounded across NCHW ``im2col``, NHWC ``im2col``, and per-tap
+    ``MlasConvSymPackW`` channel orderings, one output-channel block at a time.
+    """
+    out_features = weight.shape[0]
+    if out_features == 0:
+        return torch.empty(0, device=weight.device, dtype=torch.float32)
+    row_elems = weight.numel() // out_features
+    if row_elems == 0:
+        return torch.zeros(out_features, device=weight.device, dtype=torch.float32)
+    rows = _chunk_rows(out_features, row_elems, budget=_quant_budget())
+    maxima: list[torch.Tensor] = []
+    for start in range(0, out_features, rows):
+        end = min(start + rows, out_features)
+        block = weight[start:end].detach().float()
+        batch = end - start
+        flat = block.reshape(batch, row_elems)
+        bound = torch.maximum(flat.abs().amax(dim=1), _max_adjacent_pair_abs_sum(flat))
+        if block.dim() == 4:
+            nhwc = block.permute(0, 2, 3, 1).contiguous()
+            bound = torch.maximum(
+                bound, _max_adjacent_pair_abs_sum(nhwc.reshape(batch, row_elems))
+            )
+            per_tap = _max_adjacent_pair_abs_sum(nhwc.reshape(-1, block.shape[1]))
+            bound = torch.maximum(bound, per_tap.reshape(batch, -1).amax(dim=1))
+        maxima.append(bound)
+    return torch.cat(maxima)
+
+
 def _quantize_per_out_channel(
     weight: torch.Tensor, scales: torch.Tensor, qmin: int, qmax: int
 ) -> torch.Tensor:
@@ -405,9 +465,9 @@ class StaticINT8QDQLinear(nn.Module):
         self.out_features = linear.out_features
         self.asymmetric_activation = asymmetric_activation
 
-        w_max = _per_out_channel_absmax(linear.weight).clamp(min=1e-8)
+        w_max = _per_out_channel_qdq_weight_amax(linear.weight).clamp(min=1e-8)
         w_scales = (w_max / 127.0).contiguous()
-        qw = _quantize_per_out_channel(linear.weight, w_scales, -128, 127)
+        qw = _quantize_per_out_channel(linear.weight, w_scales, -127, 127)
 
         # Calibrate static activation scale & zero-point from the observed
         # inputs; fall back to the documented default range when no stats exist.
@@ -545,9 +605,9 @@ class StaticINT8QDQConv2d(nn.Module):
         self.groups = conv.groups
         self.asymmetric_activation = asymmetric_activation
 
-        w_max = _per_out_channel_absmax(conv.weight).clamp(min=1e-8)
+        w_max = _per_out_channel_qdq_weight_amax(conv.weight).clamp(min=1e-8)
         w_scales = (w_max / 127.0).contiguous()
-        qw = _quantize_per_out_channel(conv.weight, w_scales, -128, 127)
+        qw = _quantize_per_out_channel(conv.weight, w_scales, -127, 127)
 
         # Calibrate static activation scale & zero-point from the observed
         # inputs; fall back to the documented default range when no stats exist.

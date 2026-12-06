@@ -4,6 +4,22 @@ All notable changes to Markat are documented here. This project follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.3.1] — 2026-12-06
+
+### Fixed
+- Eliminate x86-64 AVX2 `vpmaddubsw` `int16` pair saturation in static INT8 QDQ
+  exports (`StaticINT8QDQLinear`, `StaticINT8QDQConv2d`). ONNX Runtime's
+  `QDQS8ToU8Transformer` lowers signed `INT8 (zp=0)` activation Q/DQ boundaries
+  to `UINT8 (zp=128)` (`U8S8` `QLinearConv`/`QGemm`/`QLinearMatMul`), which
+  saturates 16-bit pair accumulators on non-VNNI AVX2 CPUs (e.g., AMD Zen 3,
+  dropping ResNet-18 ORT parity from ~32 dB to 12.6 dB) whenever same-sign
+  adjacent weight pairs sum above 128. Per-output-channel QDQ weight scales now
+  bound adjacent same-sign weight pairs to `<= 128` across Linear, NCHW/NHWC
+  `im2col`, and per-tap `MlasConvSymPackW` layouts, making AVX2 `vpmaddubsw`
+  bit-identical to 32-bit VNNI/TensorCore accumulation and restoring strict
+  universal ORT parity floors (`>= 25 dB` / `>= 0.99` cosine on ResNet-18,
+  `> 45–50 dB` on robotics bundles).
+
 ## [0.3.0] — 2026-12-05
 
 First public release of the Markat compiler (`markat-compiler` on PyPI).

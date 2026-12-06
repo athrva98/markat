@@ -519,8 +519,15 @@ def test_chunked_int8_construction_matches_full_quantization(monkeypatch: pytest
     assert torch.equal(weight_only.scales, scales.unsqueeze(1))
 
     static = StaticINT8QDQLinear(lin, stats=_stats(torch.randn(4, 16), 3.0))
-    assert torch.equal(static.qweight, asymmetric)
-    assert torch.equal(static.w_scales, scales)
+    lin_pair = (weight[:, 0::2] + weight[:, 1::2]).abs().amax(dim=1)
+    lin_qdq_scales = (
+        torch.maximum(weight.abs().amax(dim=1), lin_pair).clamp(min=1e-8) / 127.0
+    ).contiguous()
+    lin_qdq_qw = torch.clamp(
+        torch.round(weight / lin_qdq_scales.unsqueeze(1)), -127, 127
+    ).to(torch.int8)
+    assert torch.equal(static.qweight, lin_qdq_qw)
+    assert torch.equal(static.w_scales, lin_qdq_scales)
 
     fp8 = FP8E4M3QDQLinear(lin, stats=_stats(torch.randn(4, 16), 3.0))
     fp8_scale = float(weight.abs().max().clamp(min=1e-8).item() / 448.0)
@@ -530,9 +537,23 @@ def test_chunked_int8_construction_matches_full_quantization(monkeypatch: pytest
 
     conv = nn.Conv2d(4, 8, 2, bias=False)
     conv_weight = conv.weight.detach().float()
-    conv_scales = (conv_weight.reshape(8, -1).abs().amax(dim=1).clamp(min=1e-8) / 127).contiguous()
+    conv_nchw = conv_weight.reshape(8, -1)
+    conv_nhwc = conv_weight.permute(0, 2, 3, 1).contiguous()
+    conv_nhwc_flat = conv_nhwc.reshape(8, -1)
+    conv_tap = conv_nhwc.reshape(8 * 4, 4)
+    conv_eff = torch.maximum(
+        conv_nchw.abs().amax(dim=1),
+        torch.maximum(
+            (conv_nchw[:, 0::2] + conv_nchw[:, 1::2]).abs().amax(dim=1),
+            torch.maximum(
+                (conv_nhwc_flat[:, 0::2] + conv_nhwc_flat[:, 1::2]).abs().amax(dim=1),
+                (conv_tap[:, 0::2] + conv_tap[:, 1::2]).abs().amax(dim=1).reshape(8, 4).amax(dim=1),
+            ),
+        ),
+    )
+    conv_scales = (conv_eff.clamp(min=1e-8) / 127.0).contiguous()
     conv_qw = (
-        torch.clamp(torch.round(conv_weight / conv_scales.view(-1, 1, 1, 1)), -128, 127)
+        torch.clamp(torch.round(conv_weight / conv_scales.view(-1, 1, 1, 1)), -127, 127)
         .to(torch.int8)
         .contiguous()
     )
@@ -561,9 +582,63 @@ def test_chunk_helpers_handle_zero_output_channels() -> None:
     empty = torch.empty(0, 4)
     assert quant_ops._chunk_rows(0, 4) == 1
     assert quant_ops._per_out_channel_absmax(empty).numel() == 0
+    assert quant_ops._per_out_channel_qdq_weight_amax(empty).numel() == 0
+    assert torch.equal(
+        quant_ops._per_out_channel_qdq_weight_amax(torch.empty(4, 0)),
+        torch.zeros(4),
+    )
+    assert torch.equal(
+        quant_ops._max_adjacent_pair_abs_sum(torch.ones(3, 1)),
+        torch.zeros(3),
+    )
     assert quant_ops._quantize_per_out_channel(empty, torch.empty(0), -127, 127).shape == (0, 4)
     assert quant_ops._global_absmax(empty) == 0.0
     assert quant_ops._quantize_to_fp8(empty, 1.0).shape == (0, 4)
+
+
+def test_qdq_weight_scales_prevent_vpmaddubsw_int16_saturation() -> None:
+    """Static INT8 QDQ weights never saturate x86 AVX2 ``vpmaddubsw`` at ``u = 255``."""
+    # Row 0: worst-case positive pairs; Row 1: worst-case negative pairs;
+    # Row 2: alternating opposite-sign extremes (must keep full +-127 range);
+    # Odd in_features=15 also exercises trailing unpadded element handling.
+    lin = nn.Linear(15, 3, bias=False)
+    with torch.no_grad():
+        lin.weight[0].fill_(5.0)
+        lin.weight[1].fill_(-5.0)
+        lin.weight[2] = torch.tensor([10.0 if i % 2 == 0 else -10.0 for i in range(15)])
+    qlin = StaticINT8QDQLinear(lin, stats=_stats(torch.randn(2, 15), 3.0))
+    q_i32 = qlin.qweight.to(torch.int32)
+    # Worst-case unsigned activation u = 255 in vpmaddubsw: 255 * (s[2k] + s[2k+1])
+    lin_pairs = 255 * (q_i32[:, 0:14:2] + q_i32[:, 1:14:2])
+    assert int(lin_pairs.max()) <= 32767
+    assert int(lin_pairs.min()) >= -32768
+    # Opposite-sign row keeps full 8-bit dynamic range without scale inflation.
+    assert qlin.w_scales[2].item() == pytest.approx(10.0 / 127.0)
+    assert int(q_i32[2].abs().max()) == 127
+
+    # Single-feature Linear (K=1 -> even_cols=0) and 1x1 depthwise Conv (IC/g=1)
+    lin_k1 = StaticINT8QDQLinear(nn.Linear(1, 4, bias=False))
+    assert int(lin_k1.qweight.to(torch.int32).abs().max()) == 127
+    dw_conv = StaticINT8QDQConv2d(nn.Conv2d(4, 4, kernel_size=1, groups=4, bias=False))
+    assert int(dw_conv.qweight.to(torch.int32).abs().max()) == 127
+
+    # RGB 3-channel Conv2d (odd IC=3): MlasConvSymPackW pairs (c0, c1) per spatial tap
+    # even where flat NHWC im2col shifts alignment on odd taps.
+    conv = nn.Conv2d(3, 2, kernel_size=3, padding=1, bias=False)
+    with torch.no_grad():
+        conv.weight[0].fill_(4.0)
+        conv.weight[1].fill_(-4.0)
+    qconv = StaticINT8QDQConv2d(conv, stats=_stats(torch.randn(1, 3, 8, 8), 2.0))
+    cw = qconv.qweight.to(torch.int32)
+    for mat in (
+        cw.reshape(2, -1),
+        cw.permute(0, 2, 3, 1).reshape(2, -1),
+        cw.permute(0, 2, 3, 1).reshape(2 * 9, 3),
+    ):
+        even = (mat.shape[1] // 2) * 2
+        pair_acc = 255 * (mat[:, 0:even:2] + mat[:, 1:even:2])
+        assert int(pair_acc.max()) <= 32767
+        assert int(pair_acc.min()) >= -32768
 
 
 def test_chunked_quantized_forwards_restores_forwards_on_exception() -> None:

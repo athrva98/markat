@@ -203,16 +203,14 @@ def test_resnet18_static_int8_ort_execution_fusion_and_parity(tmp_path: Path) ->
         expected = model(calibration[0])
 
     candidate = torch.from_numpy(actual)
-    # MLAS QLinearConv parity is a runtime property of the host kernel: the
-    # identical artifact measured 32.2 dB locally and 12.6 dB on drift-class
-    # CI runners (CI artifact re-executed locally reproduces the 32 dB). The
-    # universal floors hold on the worst measured host; the kernel-independent
-    # saturation check catches the clipped-grid bug class on every host.
-    assert _sqnr_db(expected, candidate) >= 10.0, (
-        f"INT8 ORT SQNR below floor [{describe_host()}]"
+    # Per-channel QDQ weight scales bound adjacent same-sign pairs to <= 128, so
+    # AVX2 vpmaddubsw and VNNI vpdpbusd produce identical int32 accumulations and
+    # every host clears the strict parity floors.
+    assert _sqnr_db(expected, candidate) >= 25.0, (
+        f"INT8 ORT SQNR below strict floor [{describe_host()}]"
     )
-    assert _cosine(expected, candidate) >= 0.97, (
-        f"INT8 ORT cosine below floor [{describe_host()}]"
+    assert _cosine(expected, candidate) >= 0.99, (
+        f"INT8 ORT cosine below strict floor [{describe_host()}]"
     )
     saturation = output_saturation_fraction(proto, actual)
     assert saturation < 0.02, (
