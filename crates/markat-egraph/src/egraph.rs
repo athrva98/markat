@@ -482,6 +482,10 @@ impl EGraph {
                 let mut unique: Vec<(ENode, usize)> = Vec::new();
                 let mut positions: FastMap<ENode, usize> = FastMap::default();
                 let mut index = 0usize;
+                // Two exit conditions (class merged away, parents exhausted)
+                // plus interior mutation of `self` in the body, so the
+                // clippy::while_let_loop rewrite cannot hold the borrow.
+                #[allow(clippy::while_let_loop)]
                 loop {
                     let Some(class) = self.classes[cid].as_ref() else {
                         break;
