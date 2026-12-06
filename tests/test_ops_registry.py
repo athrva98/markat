@@ -337,6 +337,12 @@ def test_cost_only_descriptors_cover_the_cost_model_targets() -> None:
         "rms_norm",
         "batch_norm",
         "multihead_attention",
+        # Shape-only dispatch descriptors for the symbolic propagator (item:
+        # deep per-node symbolic shape propagation); the cost model keeps its
+        # own accounting for these.
+        "cat",
+        "mean",
+        "sum",
     }
     registered_functions = {
         target for descriptor in cost_only for target in descriptor.function_targets
@@ -351,6 +357,9 @@ def test_cost_only_descriptors_cover_the_cost_model_targets() -> None:
         torch.split,
         torch.chunk,
         torch.clone,
+        torch.cat,
+        torch.mean,
+        torch.sum,
     }
     # The ATen overloads join the set when the running torch build provides
     # them: torch.export graphs carry them as call_function targets, and the
@@ -361,6 +370,9 @@ def test_cost_only_descriptors_cover_the_cost_model_targets() -> None:
         ("split_with_sizes", "default"),
         ("chunk", "default"),
         ("clone", "default"),
+        ("cat", "default"),
+        ("mean", "dim"),
+        ("sum", "dim_IntList"),
     ):
         target = _aten_overload(name, overload)
         if target is not None:
@@ -369,7 +381,7 @@ def test_cost_only_descriptors_cover_the_cost_model_targets() -> None:
     # The Tensor.addmm method spelling was classified by the pre-registry
     # "addmm" name match, so it stays classified; torch.split always reaches
     # the cost model with a tracer-carried dim kwarg.
-    assert registered_methods == {"addmm", "split", "chunk", "clone"}
+    assert registered_methods == {"addmm", "split", "chunk", "clone", "mean", "sum"}
 
 
 def test_call_targets_are_unique_across_descriptors() -> None:
@@ -675,6 +687,9 @@ def test_registry_descriptor_invariants() -> None:
         "batch_norm",
         "multihead_attention",
         "flatten",
+        "cat",
+        "mean",
+        "sum",
     }
     for name, descriptor in OP_REGISTRY.items():
         assert descriptor.name == name

@@ -592,6 +592,35 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
         module_targets=(nn.MultiheadAttention,),
         liftable=False,
     ),
+    OpDescriptor(
+        # torch.cat (call_function) and the aten.cat.default overload
+        # torch.export emits. Registered so the metadata propagator can
+        # dispatch the symbolic shape arithmetic on the canonical name; the
+        # cost model keeps its own accounting for the concatenated traffic.
+        name="cat",
+        function_targets=_resolved_targets(torch.cat, aten=(("cat", "default"),)),
+        arity=(1, None),
+        liftable=False,
+        flops_fn=_zero_flops,
+    ),
+    OpDescriptor(
+        # torch.mean / Tensor.mean / aten.mean.dim reductions: shape-only
+        # descriptors for the metadata dispatch, mirroring the cost-only
+        # split/chunk precedent (the reduction constant stays a cost-model
+        # decision).
+        name="mean",
+        function_targets=_resolved_targets(torch.mean, aten=(("mean", "dim"),)),
+        method_names=("mean",),
+        arity=(1, None),
+        liftable=False,
+    ),
+    OpDescriptor(
+        name="sum",
+        function_targets=_resolved_targets(torch.sum, aten=(("sum", "dim_IntList"),)),
+        method_names=("sum",),
+        arity=(1, None),
+        liftable=False,
+    ),
 )
 
 # Build-time single-source-of-truth check: no call target is claimed twice.

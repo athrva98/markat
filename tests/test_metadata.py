@@ -798,3 +798,186 @@ def test_dynamic_interpolate_keeps_batch_and_scaled_symbol() -> None:
     assert node.meta["markat_shape"][0] == batch
     assert node.meta["markat_shape"][2] == 2 * height
     assert node.meta["markat_shape"][3] == 16
+
+
+def test_symbolic_view_reshape_slice_cat_reduce_handlers() -> None:
+    """Op-specific symbolic handlers propagate expressions, not fallbacks."""
+    from markat.frontend.metadata import (
+        _cat_output_shape,
+        _getitem_output_shape,
+        _reduced_shape,
+        _reshape_output_shape,
+        _sliced_dim,
+    )
+
+    batch = sympy.Symbol("batch", integer=True, positive=True)
+    tokens = sympy.Symbol("tokens", integer=True, positive=True)
+
+    # view/reshape: -1 infers symbolically. Target dims are int arguments,
+    # so the symbolic case enters through the -1 inference only.
+    assert _reshape_output_shape((batch, 128), (2, -1)) == (2, batch * 64)
+    assert _reshape_output_shape((batch, 8, 4, 2), (-1,)) == (batch * 64,)
+    assert _reshape_output_shape((4, 8), (2, -1)) == (2, 16)
+    # A non-divisible concrete reshape is invalid, not inferred.
+    assert _reshape_output_shape((4, 8), (3, -1)) is None
+    assert _reshape_output_shape((4, 8), (-1, -1)) is None
+
+    # Slicing: concrete sizes resolve exactly, symbolic sizes stay symbolic.
+    assert _sliced_dim(8, slice(1, None)) == 7
+    assert _sliced_dim(8, slice(None, 6, 2)) == 3
+    assert _sliced_dim(8, slice(-3, None)) == 3
+    assert _sliced_dim(tokens, slice(1, None)) == tokens - 1
+    assert _sliced_dim(tokens, slice(0, 5)) == sympy.Min(5, tokens)
+    # Step != 1 over a symbolic size is not derived.
+    assert _sliced_dim(tokens, slice(0, None, 2)) is None
+    assert _getitem_output_shape((batch, tokens, 8), (slice(None), slice(1, None))) == (
+        batch,
+        tokens - 1,
+        8,
+    )
+    assert _getitem_output_shape((batch, 8), (slice(None),)) == (batch, 8)
+    # A bare-int index keeps the fallback (tuple-unpack ambiguity)...
+    assert _getitem_output_shape((batch, 8), 0) is None
+    # ...while an int inside a tuple is tensor indexing and drops the axis.
+    assert _getitem_output_shape((batch, 8), (0, slice(1, None))) == (7,)
+
+    # Reductions: dim removal, keepdim pinning, all-reduce.
+    assert _reduced_shape((batch, tokens, 8), 1, False) == (batch, 8)
+    assert _reduced_shape((batch, tokens, 8), -1, True) == (batch, tokens, 1)
+    assert _reduced_shape((batch, tokens, 8), (1, 2), True) == (batch, 1, 1)
+    assert _reduced_shape((batch, 8), None, False) == ()
+    assert _reduced_shape((batch, 8), None, True) == (1, 1)
+    assert _reduced_shape((batch, 8), 5, False) is None
+
+    # Concatenation: the cat axis sums (symbolic sum included); every other
+    # axis must match exactly.
+    assert _cat_output_shape([(batch, 4), (batch, 6)], 1) == (batch, 10)
+    assert _cat_output_shape([(batch, 4), (tokens, 4)], 0) == (batch + tokens, 4)
+    assert _cat_output_shape([(batch, 4), (tokens, 5)], 1) is None
+    assert _cat_output_shape([None, (batch, 4)], 0) is None
+
+
+def test_symbolic_split_chunk_and_pool_arithmetic() -> None:
+    """split/chunk first chunks and pool stride/padding arithmetic stay symbolic."""
+    from markat.frontend.metadata import (
+        _pool_output_shape,
+        _propagate_shapes_from_seeds,
+    )
+
+    batch = sympy.Symbol("batch", integer=True, positive=True)
+
+    # split(x, 4, dim=0) / chunk(x, 3, dim=0): markat_shape mirrors the first
+    # chunk, matching the tensor_meta[0] shape the concrete path records.
+    root = nn.Module()
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    split = graph.call_function(torch.split, (x, 4), {"dim": 0})
+    chunk = graph.call_function(torch.chunk, (x, 3), {"dim": 0})
+    graph.output((split, chunk))
+    gm = fx.GraphModule(root, graph)
+    _propagate_shapes_from_seeds(gm, {x: (batch, 8)}, placeholder_dtype_default=True)
+    nodes = {n.name: n for n in gm.graph.nodes}
+    # The first chunk of split(x, 4, dim=0) is the size clamped to the
+    # (symbolic) extent.
+    assert nodes["split"].meta["markat_shape"] == (sympy.Min(4, batch), 8)
+    # chunk extent over a symbolic batch is a ceiling expression.
+    chunk_shape = nodes["chunk"].meta["markat_shape"]
+    assert isinstance(chunk_shape[0], sympy.Expr)
+
+    # Pool arithmetic reuses the conv floor formula; ceil_mode swaps in a
+    # ceiling.
+    max_pool = nn.MaxPool2d(2, stride=None)  # stride=None means kernel size
+    assert _pool_output_shape(max_pool, (batch, 4, 9, 9)) == (batch, 4, 4, 4)
+    avg_pool = nn.AvgPool2d(3, stride=2, padding=1)
+    assert _pool_output_shape(avg_pool, (batch, 4, 8, 8)) == (batch, 4, 4, 4)
+    assert _pool_output_shape(nn.MaxPool2d(2, ceil_mode=True), (4, 3, 5, 5)) == (4, 3, 3, 3)
+    assert _pool_output_shape(nn.AdaptiveAvgPool2d(2), (batch, 4, 9, 9)) == (batch, 4, 2, 2)
+    assert _pool_output_shape(nn.AdaptiveAvgPool2d((None, 3)), (batch, 4, 9, 9)) == (
+        batch,
+        4,
+        9,
+        3,
+    )
+    # Rank mismatches keep the caller on the input-shape fallback.
+    assert _pool_output_shape(max_pool, (batch, 8)) is None
+
+
+class _ViTStem(nn.Module):
+    """Minimal ViT stem: patch-embed conv, token flatten, one attention block."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.patch = nn.Conv2d(3, 8, kernel_size=4, stride=4)
+        self.norm = nn.LayerNorm(8)
+        self.attn = nn.MultiheadAttention(8, 2, batch_first=True)
+        self.head = nn.Linear(8, 4)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        tokens = self.patch(x).flatten(2).transpose(1, 2)
+        normed = self.norm(tokens)
+        attn, _ = self.attn(normed, normed, normed, need_weights=False)
+        return self.head(attn)
+
+
+def test_vit_patch_embed_attention_propagates_symbolic_sequence() -> None:
+    """ViT-shaped graphs keep Dim-symbol expressions on every handled op.
+
+    The patch-embed convolution, the token flatten, the transpose, and the
+    head must carry expressions over the declared symbols instead of the bare
+    example shape, and the cost totals must scale exactly with the batch
+    binding at a fixed image size.
+    """
+    from markat.cost_model import RooflineCostModel
+
+    torch.manual_seed(4)
+    gm = fx.symbolic_trace(_ViTStem().eval())
+    example = torch.randn(2, 3, 32, 32)
+    propagate_metadata(
+        gm,
+        (example,),
+        dynamic_shapes={
+            "x": {
+                0: Dim("batch", min=1, max=8),
+                2: Dim("height", min=8, max=64),
+                3: Dim("width", min=8, max=64),
+            }
+        },
+    )
+
+    batch = sympy.Symbol("batch", integer=True, positive=True)
+    height = sympy.Symbol("height", integer=True, positive=True)
+    width = sympy.Symbol("width", integer=True, positive=True)
+
+    def _node(target: str) -> fx.Node:
+        return next(
+            n
+            for n in gm.graph.nodes
+            if (n.op == "call_module" or n.op == "call_method") and n.target == target
+        )
+
+    # Patch-embed conv: stride/padding arithmetic over symbolic image dims.
+    patch_shape = _node("patch").meta["markat_shape"]
+    assert patch_shape[0] == batch and patch_shape[1] == 8
+    assert patch_shape[2].free_symbols == {height}
+    assert patch_shape[3].free_symbols == {width}
+
+    # Token flatten: symbolic product expression, not the example extent.
+    flat_shape = _node("flatten").meta["markat_shape"]
+    assert flat_shape[0] == batch
+    assert isinstance(flat_shape[2], sympy.Expr)
+    assert flat_shape[2].free_symbols == {height, width}
+    tokens = flat_shape[2]
+
+    # Transpose and head keep the symbolic sequence axis.
+    assert _node("transpose").meta["markat_shape"] == (batch, tokens, 8)
+    assert _node("head").meta["markat_shape"] == (batch, tokens, 4)
+
+    # Cost totals at a fixed image size scale exactly with the batch binding:
+    # every op here (conv, norm, attention, linear) is batch-proportional in
+    # FLOPs, so the symbolic prices are exact at both endpoints.
+    model = RooflineCostModel()
+    one = model.evaluate_graph(gm, bindings={"batch": 1, "height": 32, "width": 32})
+    eight = model.evaluate_graph(gm, bindings={"batch": 8, "height": 32, "width": 32})
+    assert one.estimated_flops > 0
+    assert eight.estimated_flops == 8 * one.estimated_flops
+    assert eight.estimated_mem_bytes > one.estimated_mem_bytes

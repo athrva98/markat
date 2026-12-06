@@ -312,7 +312,7 @@
         768
       ],
       "static_const": false,
-      "target": "torch._VariableFunctionsClass.cat"
+      "target": "cat"
     },
     {
       "config": null,
