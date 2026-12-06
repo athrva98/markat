@@ -435,6 +435,38 @@ def test_conv2d_spatial_extent_covers_every_padding_spelling() -> None:
     assert quant_ops._conv2d_spatial_extent(8, 3, 1, "valid", 1) == 6
     assert quant_ops._conv2d_spatial_extent(8, 3, 2, 1, 1) == 4
     assert quant_ops._conv2d_spatial_extent(8, 3, 1, 0, 2) == 4
+    # An unrecognised spelling is unknown, not silently unpadded: "sam" would
+    # otherwise be priced as if padding were 0 and yield 6 here.
+    assert quant_ops._conv2d_spatial_extent(8, 3, 1, "sam", 1) is None
+
+
+def test_conv2d_unknown_padding_prices_as_unknown() -> None:
+    """A misspelled padding mode falls back to the conservative FLOP estimate."""
+    x = torch.randn(2, 4, 8, 8)
+    module = build_quantized_module(
+        nn.Conv2d(4, 6, 3), QuantScheme.INT8_STATIC_QDQ, stats=_stats(x, 3.0)
+    )
+    assert isinstance(module, StaticINT8QDQConv2d)
+    module.padding = "sam"  # type: ignore[assignment]
+    assert module.estimate_flops([tuple(x.shape)]) == float(
+        module.qweight.numel() * 64
+    )
+
+    half = quant_ops.HalfPrecisionConv2d(nn.Conv2d(4, 6, 3), QuantScheme.BF16)
+    half.padding = "sam"  # type: ignore[assignment]
+    assert half.estimate_flops([tuple(x.shape)]) == float(half.qweight.numel() * 64)
+
+
+def test_chunked_conv2d_rejects_unknown_padding_for_zero_out_channels() -> None:
+    """The zero-channel guard refuses to invent an extent it cannot derive."""
+    x = torch.randn(2, 4, 8, 8)
+    module = build_quantized_module(
+        nn.Conv2d(4, 0, 3), QuantScheme.INT8_STATIC_QDQ, stats=_stats(x, 3.0)
+    )
+    assert isinstance(module, StaticINT8QDQConv2d)
+    module.padding = "sam"  # type: ignore[assignment]
+    with pytest.raises(ValueError, match="padding"):
+        module.forward_chunked(x)
 
 
 def test_chunked_grouped_conv2d_subchunks_within_group_budget(monkeypatch: pytest.MonkeyPatch) -> None:

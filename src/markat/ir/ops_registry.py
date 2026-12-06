@@ -18,9 +18,10 @@ Deliberate slice limits:
   (linear, the convolution modules, the normalizing modules, and
   ``nn.MultiheadAttention``). Only the linear descriptor is ``liftable``,
   mirroring the lifting pass's exact-``nn.Linear`` gate; the rest are
-  cost-only, so registering them changes no lifting decision. Metadata and
-  cost shaping accept subclasses of a registered type through
-  :func:`lookup_module_op`; the lifting gate keeps the exact-type contract.
+  cost-only, so registering them changes no lifting decision. Metadata
+  propagation accepts subclasses of a registered type through
+  :func:`lookup_module_op`; the lifting gate keeps the exact-type contract, and
+  the cost model classifies module instances by ``isinstance`` itself.
 - ``torch.export`` graphs carry ``torch.ops.aten.*`` overloads as their
   ``call_function`` targets. The layout, selection, copy, and SDPA overloads
   below are registered alongside their function/method spellings so every
@@ -251,8 +252,7 @@ class OpDescriptor:
         module_targets: Exact ``call_module`` module types accepted, matched by
             type identity (``type(mod) is target``) like the lifting pass's
             exact-``nn.Linear`` check; subclasses deliberately miss here, and
-            only the metadata/cost resolver :func:`lookup_module_op` accepts
-            them.
+            only the metadata resolver :func:`lookup_module_op` accepts them.
         arity: ``(min, max)`` accepted positional argument counts across the
             listed call forms; ``max=None`` marks a variadic upper bound.
             Descriptive metadata only in this slice.
@@ -739,10 +739,11 @@ def lookup_module_op(module: nn.Module | None) -> OpDescriptor | None:
     because that is the lifting gate's contract: the e-graph lowers a real
     ``nn.Linear``, and a subclass (for example
     ``torch.nn.modules.linear.NonDynamicallyQuantizableLinear``) has no
-    lowering. Metadata propagation and cost shaping only need a module's shape
-    semantics, which a subclass inherits, so this resolver walks the MRO and
-    returns the most-derived registered base instead of silently dropping the
-    subclass's features.
+    lowering. Metadata propagation only needs a module's shape semantics, which
+    a subclass inherits, so this resolver walks the MRO and returns the
+    most-derived registered base instead of silently dropping the subclass's
+    features. The cost model does not consult this resolver: it classifies
+    module instances with ``isinstance``, so subclasses are already priced.
 
     ``None`` (an unresolved ``call_module`` target) stays unknown.
     """

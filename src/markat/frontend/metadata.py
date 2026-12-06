@@ -24,7 +24,7 @@ from markat.ir.ops_registry import (
 
 
 #: Elementwise spellings that exist only as ``Tensor`` methods. Their
-#: descriptors (``add``/``sub``/``mul``) intentionally list no
+#: descriptors (``add``/``sub``/``mul``/``div``) intentionally list no
 #: ``method_names``: registering them would widen the lifting gate's accepted
 #: set. Metadata propagation is shape-only, so it still resolves these method
 #: nodes to their canonical elementwise branch through this local map.

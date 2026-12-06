@@ -129,17 +129,21 @@ def _chunked_linear(
 
 def _conv2d_spatial_extent(
     size: int, kernel: int, stride: int, padding: int | str, dilation: int
-) -> int:
+) -> int | None:
     """One spatial output extent of the 2-D window scan ``F.conv2d`` performs.
 
     Shared by the FLOP estimate and the degenerate zero-output-channel branch so
     the two cannot drift; ``"same"`` padding keeps the input extent rounded up
-    to the stride, ``"valid"`` pads nothing.
+    to the stride, ``"valid"`` pads nothing. Any other string is rejected with
+    ``None``: a misspelled mode must price as unknown rather than silently as
+    unpadded.
     """
     if isinstance(padding, str):
         if padding == "same":
             return -(-size // stride)
-        padding = 0
+        if padding == "valid":
+            return (size - dilation * (kernel - 1) - 1) // stride + 1
+        return None
     return (size + 2 * padding - dilation * (kernel - 1) - 1) // stride + 1
 
 
@@ -176,6 +180,13 @@ def _chunked_conv2d(
         width = _conv2d_spatial_extent(
             x.shape[3], kernel_size[1], strides[1], paddings[1], dilations[1]
         )
+        if height is None or width is None:
+            # An unrecognised padding spelling has no derivable extent; inventing
+            # one would hand callers a silently wrong shape.
+            raise ValueError(
+                f"Unsupported conv2d padding {padding!r}: expected an int, "
+                f"'same', or 'valid'."
+            )
         return torch.empty(
             (x.shape[0], 0, height, width), dtype=x.dtype, device=x.device
         )
@@ -328,6 +339,10 @@ class HalfPrecisionConv2d(nn.Module):
         dh, dw = self.dilation
         hout = _conv2d_spatial_extent(h, kh, sh, ph, dh)
         wout = _conv2d_spatial_extent(w, kw, sw, pw, dw)
+        if hout is None or wout is None:
+            # Unknown window arithmetic: keep the same conservative fallback the
+            # rank-mismatch branch uses instead of pricing an unpadded extent.
+            return float(self.qweight.numel() * 64)
         return 2.0 * bsz * self.out_channels * hout * wout * (self.in_channels // self.groups) * kh * kw
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -468,7 +483,12 @@ class StaticINT8QDQLinear(nn.Module):
         return out.to(orig_dtype)
 
     def forward_chunked(self, x: torch.Tensor) -> torch.Tensor:
-        """Memory-bounded evaluation; identical math to :meth:`forward`."""
+        """Memory-bounded evaluation matching :meth:`forward`, except at zero outputs.
+
+        A zero-row weight makes ``forward`` raise inside the per-channel fake
+        quantizer, while the chunked path returns the empty trailing axis
+        ``F.linear`` itself produces. Every non-empty shape matches ``forward``.
+        """
         orig_dtype = x.dtype
         xq = torch.fake_quantize_per_tensor_affine(
             x.float(), self.act_scale, self.act_zp, self.act_qmin, self.act_qmax
@@ -588,6 +608,10 @@ class StaticINT8QDQConv2d(nn.Module):
         dh, dw = self.dilation
         hout = _conv2d_spatial_extent(h, kh, sh, ph, dh)
         wout = _conv2d_spatial_extent(w, kw, sw, pw, dw)
+        if hout is None or wout is None:
+            # Unknown window arithmetic: keep the same conservative fallback the
+            # rank-mismatch branch uses instead of pricing an unpadded extent.
+            return float(self.qweight.numel() * 64)
         return 2.0 * bsz * self.out_channels * hout * wout * (self.in_channels // self.groups) * kh * kw
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -615,7 +639,13 @@ class StaticINT8QDQConv2d(nn.Module):
         return out.to(orig_dtype)
 
     def forward_chunked(self, x: torch.Tensor) -> torch.Tensor:
-        """Memory-bounded evaluation; identical math to :meth:`forward`."""
+        """Memory-bounded evaluation matching :meth:`forward`, except at zero outputs.
+
+        ``F.conv2d`` rejects a weight with no output channels, so ``forward``
+        raises for that degenerate layer while the chunked path synthesizes the
+        empty result with real window extents. Every non-empty layer matches
+        ``forward``.
+        """
         orig_dtype = x.dtype
         xq = torch.fake_quantize_per_tensor_affine(
             x.float(), self.act_scale, self.act_zp, self.act_qmin, self.act_qmax
