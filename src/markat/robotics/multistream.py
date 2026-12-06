@@ -394,6 +394,13 @@ def vectorize_isomorphic_streams(
             # Insert right after the latest input in topological order (which precedes the last node in group)
             idx_map = {n: i for i, n in enumerate(gm.graph.nodes)}
             latest_input = max(in_nodes, key=lambda n: idx_map[n])
+            # The batched replacement lands after `latest_input`, so a consumer that
+            # precedes it would read a node defined later in the graph and FX lint
+            # would reject the rewrite. Mirror `_try_merge_grid_sample_group` and
+            # leave such a group un-rewritten.
+            use_indices = [idx_map[user] for node in group for user in node.users]
+            if not use_indices or idx_map[latest_input] >= min(use_indices):
+                continue
             # Also ensure insertion precedes the earliest node in `group` if `latest_input` is before `group[0]`,
             # otherwise move computation to right after `latest_input` (safe since none of `group` is an ancestor of `latest_input`!)
             unwrapped_batched = _try_unwrap_split_sequence(in_nodes)

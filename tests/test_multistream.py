@@ -578,7 +578,33 @@ def test_grid_sample_refuses_shared_input() -> None:
     assert len(_grid_sample_calls(gm)) == 2
 
 
-def test_grid_sample_refuses_malformed_rank_or_coordinates() -> None:
+def test_stream_zipper_refuses_when_insertion_would_cross_a_consumer() -> None:
+    # `scaled` consumes the first ReLU before the second stream's input exists,
+    # so the batched replacement (inserted after that late input) would be read
+    # before it is defined. The zipper must refuse the group instead of
+    # emitting a graph that fails FX lint.
+    torch.manual_seed(16)
+
+    class EarlyConsumer(nn.Module):
+        def forward(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            early = F.relu(a)
+            scaled = early * 2.0
+            late_input = b * 0.5
+            late = F.relu(late_input)
+            return scaled + late
+
+    gm = fx.symbolic_trace(EarlyConsumer().eval())
+    inputs = [torch.randn(2, 4), torch.randn(2, 4)]
+    propagate_metadata(gm, tuple(inputs))
+    with torch.no_grad():
+        ref = gm(*inputs)
+
+    assert vectorize_isomorphic_streams(gm) == []
+    relu_calls = [n for n in gm.graph.nodes if n.op == "call_function" and n.target is F.relu]
+    assert len(relu_calls) == 2
+    gm.graph.lint()
+    with torch.no_grad():
+        torch.testing.assert_close(ref, gm(*inputs), atol=1e-6, rtol=1e-6)
     gm = fx.symbolic_trace(_TwoCameraStreams().eval())
     shapes = [(2, 3, 8, 8), (2, 5, 6, 3), (2, 3, 8, 8), (2, 5, 6, 3)]
     placeholders = [node for node in gm.graph.nodes if node.op == "placeholder"]
