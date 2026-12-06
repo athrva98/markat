@@ -265,7 +265,7 @@ flowchart LR
 | `FP32` | 4 B | 4 B | Reference path. |
 | `BF16` / `FP16` | 2 B | Boundary dtype preserved | Half-precision compute modules. |
 | `FP8_E4M3_QDQ` | 1 B | 1 B | Calibrated E4M3 weights and activations. |
-| `INT8_STATIC_QDQ` | 1 B | 1 B | Per-channel weight scales, calibrated activation scale, and a calibrated **output** Q/DQ that lets the provider fuse the op into `QLinearConv`/`QLinearMatMul`/`QGemm`. TensorRT/OpenVINO use symmetric signed INT8 (`[-128, 127]`, `zp=0`), QNN uses calibrated asymmetric UINT8; shared activations get one Q/DQ pair per consumer edge. |
+| `INT8_STATIC_QDQ` | 1 B | 1 B | Per-channel weight scales (bounded so adjacent `U8S8` SIMD pairs never saturate 16-bit `vpmaddubsw` accumulators on non-VNNI x86 AVX2 hosts), calibrated activation scale, and a calibrated **output** Q/DQ that lets the provider fuse the op into `QLinearConv`/`QLinearMatMul`/`QGemm`. TensorRT/OpenVINO use symmetric signed INT8 (`[-128, 127]`, `zp=0`), QNN uses calibrated asymmetric UINT8; shared activations get one Q/DQ pair per consumer edge. |
 | `INT8_DYNAMIC` | 1 B | Per-token dynamic | Rejected when activation outliers crush dynamic SQNR. |
 | `INT8_WEIGHT_ONLY` | 1 B | FP | Per-channel weight-only compression. |
 | `INT4_GROUPWISE` | 0.5 B | FP | Nibble-packed weights with group-wise scales. |

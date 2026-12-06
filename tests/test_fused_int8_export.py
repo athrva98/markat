@@ -221,17 +221,8 @@ def _resnet_config(profile: TargetBackendProfile | None) -> markat.Simplificatio
 
 
 def _ort_cosine_floor() -> float:
-    """Cosine floor for static-INT8 ORT parity — universal across hosts.
-
-    MLAS QLinearConv parity is a runtime property, not an artifact property:
-    the identical artifact measured 32.2 dB / cosine 0.9997 locally and
-    12.6 dB / 0.9735 on drift-class CI runners (the CI artifact re-executed
-    locally reproduces the 32 dB — host kernel, not export). The strict
-    0.99 holds only on high-accuracy kernels, so CI asserts the drift-class
-    floor 0.97 everywhere and relies on the kernel-independent saturation
-    check to catch the clipped-grid bug class.
-    """
-    return 0.97
+    """Universal strict cosine floor for static-INT8 ORT parity across all hosts."""
+    return 0.99
 
 
 def _dump_int8_debug(
@@ -334,30 +325,21 @@ def test_resnet18_static_int8_fuses_on_tensorrt_profile() -> None:
     assert "QLinearConv" in onnx_report.summary()
 
     assert onnx_report.ort_fidelity is not None
-    _dump_int8_debug(proto, calibration[0], None)
-    # ORT's MLAS QLinearConv dispatch depends on the host CPU's integer
-    # extensions. On VNNI-class dispatch the fused kernel holds ~29-33 dB; on
-    # hosts without it (runner lottery, some shared CI runners) the accumulated
-    # output drifts to ~12.6 dB with the identical exported artifact (verified:
-    # model_size_bytes and op_histogram are identical across runners, only
-    # the kernel differs). The floors are qualified by a direct measurement of
-    # the kernel (tests/_ort_host_probe.py) instead of CPU-flag inference, so
-    # the gate still catches a broken export: the pre-fix clipping signature
-    # was ~0 dB-equivalent garbage, while a correct graph keeps cosine >= 0.97
-    # on every host.
-    assert onnx_report.ort_fidelity.sqnr_db > 10.0, (
-        f"INT8 ORT SQNR below floor [artifact_sha256="
+    actual = _dump_int8_debug(proto, calibration[0], None)
+    # Per-channel QDQ weight scales bound adjacent same-sign pairs to <= 128, so
+    # ORT's U8S8 QLinearConv/QGemm kernels never saturate int16 vpmaddubsw lanes
+    # on non-VNNI x86 AVX2 hosts (e.g. AMD Zen 3) and match VNNI bit-for-bit.
+    assert onnx_report.ort_fidelity.sqnr_db > 25.0, (
+        f"INT8 ORT SQNR below strict floor [artifact_sha256="
         f"{hashlib.sha256(proto.SerializeToString()).hexdigest()[:16]} "
         f"{describe_host()}]"
     )
-    assert onnx_report.ort_fidelity.cosine_similarity > 0.97, (
-        f"INT8 ORT cosine below floor [artifact_sha256="
+    assert onnx_report.ort_fidelity.cosine_similarity > 0.99, (
+        f"INT8 ORT cosine below strict floor [artifact_sha256="
         f"{hashlib.sha256(proto.SerializeToString()).hexdigest()[:16]} "
         f"{describe_host()}]"
     )
-    saturation = output_saturation_fraction(
-        proto, _dump_int8_debug(proto, calibration[0], None)
-    )
+    saturation = output_saturation_fraction(proto, actual)
     assert saturation < 0.02, (
         f"INT8 output grid saturation {saturation:.4f} >= 0.02 — the final "
         f"Q/DQ grid is smaller than the activations (clipped-grid bug class) "
@@ -395,12 +377,78 @@ def test_generic_profile_exports_portable_qdq_without_raising() -> None:
     assert "unfused_qdq_around_quantized" in onnx_report.fusion_audit
     assert onnx_report.ort_fidelity is not None
     _dump_int8_debug(proto, calibration[0], None)
+    assert onnx_report.ort_fidelity.sqnr_db > 25.0, (
+        f"INT8 ORT SQNR below strict floor [artifact_sha256="
+        f"{hashlib.sha256(proto.SerializeToString()).hexdigest()[:16]} "
+        f"{describe_host()}]"
+    )
     assert onnx_report.ort_fidelity.cosine_similarity > _ort_cosine_floor(), (
         f"INT8 ORT cosine below floor [artifact_sha256="
         f"{hashlib.sha256(proto.SerializeToString()).hexdigest()[:16]} "
         f"{describe_host()}]"
     )
     _assert_no_bfloat16_conv(gm, proto)
+
+
+def test_resnet18_fused_u8s8_weights_cannot_saturate_avx2_vpmaddubsw(
+    tmp_path: Path,
+) -> None:
+    """Every fused QLinearConv/QGemm in ORT's U8S8 graph stays within int16 at u=255."""
+    import numpy as np
+    import onnxruntime as ort
+
+    model, calibration = _resnet_int8_inputs()
+    gm, _ = markat.simplify(
+        model,
+        example_inputs=calibration[0],
+        calibration_data=calibration,
+        config=_resnet_config(TargetBackendProfile.tensorrt_orin()),
+    )
+    proto, _ = export_onnx(
+        gm,
+        calibration[0],
+        target_backend=TargetBackendProfile.tensorrt_orin(),
+        require_fused_int8=True,
+        verify_ort=False,
+    )
+    opt_path = tmp_path / "resnet18_ext.onnx"
+    options = ort.SessionOptions()
+    options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_EXTENDED
+    options.optimized_model_filepath = str(opt_path)
+    ort.InferenceSession(proto.SerializeToString(), options, providers=["CPUExecutionProvider"])
+    optimized = onnx.load(str(opt_path))
+    initializers = {
+        t.name: onnx.numpy_helper.to_array(t) for t in optimized.graph.initializer
+    }
+
+    checked = 0
+    for node in optimized.graph.node:
+        if node.op_type == "QLinearConv":
+            w = initializers[node.input[3]].astype(np.int32)
+            oc, icg, kh, kw = w.shape
+            views = (
+                w.reshape(oc, -1),
+                w.transpose(0, 2, 3, 1).reshape(oc, -1),
+                w.transpose(0, 2, 3, 1).reshape(oc * kh * kw, icg),
+            )
+        elif node.op_type in ("QGemm", "QLinearMatMul"):
+            w = initializers[node.input[3]].astype(np.int32)
+            attrs = {a.name: onnx.helper.get_attribute_value(a) for a in node.attribute}
+            if node.op_type == "QGemm" and attrs.get("transB", 0):
+                views = (w,)  # [N, K]: contraction axis K is dim 1
+            else:
+                views = (w.T,)  # [K, N]: contraction axis K is dim 0
+        else:
+            continue
+        checked += 1
+        for mat in views:
+            even = (mat.shape[1] // 2) * 2
+            if even == 0:
+                continue
+            worst = 255 * (mat[:, 0:even:2] + mat[:, 1:even:2])
+            assert int(worst.max()) <= 32767, f"{node.name} overflowed int16: {worst.max()}"
+            assert int(worst.min()) >= -32768, f"{node.name} underflowed int16: {worst.min()}"
+    assert checked >= 21
 
 
 class _LegacyQuantConv(nn.Module):

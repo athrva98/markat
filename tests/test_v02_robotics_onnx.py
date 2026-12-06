@@ -15,15 +15,8 @@ from _ort_host_probe import describe_host
 
 
 def _int8_sqnr_floor(strict: float = 45.0) -> float:
-    """INT8 ORT-parity floor — universal across hosts.
-
-    MLAS QLinearConv parity is a runtime property: the identical artifact
-    measured 45+ dB locally and 33-40 dB on drift-class CI runners (the CI
-    artifact re-executed locally reproduced the high value — host kernel,
-    not export). The strict value holds only on high-accuracy kernels, so
-    CI asserts the drift-class floor 20.0 everywhere.
-    """
-    return 20.0
+    """Universal strict INT8 ORT-parity floor across all CPU ISAs."""
+    return strict
 
 
 def test_multicam_stream_zipper_and_conv_bn_qdq() -> None:

@@ -1,18 +1,16 @@
-"""Probe MLAS QLinearConv numeric quality on this host.
+"""Probe MLAS U8S8 QLinearConv dispatch class and output-grid saturation for CI diagnostics.
 
-ORT's MLAS kernel for QLinearConv selects its integer SIMD dispatch from the
-host CPU. The exported artifact is bit-identical either way (structure and
-artifact-bytes are asserted separately); only the kernel's numeric error
-differs. Measured on this repo's CI matrix with the identical artifact and
-ORT 1.32.0: ~30-33 dB SQNR on exact-accumulation dispatch, ~12.6 dB on
-drift-class hosts (an order of magnitude larger max-abs error, matching a
-saturating or narrow-accumulator kernel rather than rounding noise). CPU-flag
-detection (numpy __cpu_features__, /proc/cpuinfo) proved unreliable across
-platforms and numpy versions, so the probe measures the kernel directly
-instead of inferring from CPU advertising.
+ONNX Runtime's ``QDQS8ToU8Transformer`` lowers signed ``INT8 (zp=0)`` activation
+Q/DQ pairs to ``UINT8 (zp=128)`` on x86-64 so fused ``QLinearConv``/``QGemm``
+nodes run ``U8S8`` kernels. On VNNI-capable hosts ``vpdpbusd`` accumulates
+directly into ``int32``; on AVX2-only hosts without VNNI (e.g. AMD Zen 3), MLAS
+uses ``vpmaddubsw``, which saturates ``int16`` pairwise sums whenever unguarded
+same-sign weight pairs exceed ``128``.
 
-The probe is a self-contained QLinearConv graph with fixed seeded weights,
-independent of markat, so a markat regression can never mask the probe.
+Markat's QDQ weight quantizer prevents that saturation in exported artifacts so
+all hosts clear the same strict parity floors. The unguarded ``U8S8`` probe
+below remains purely as a diagnostic classifier in :func:`describe_host` so any
+future failure log immediately records which MLAS kernel path ran on the host.
 """
 
 from __future__ import annotations
@@ -21,24 +19,14 @@ import functools
 from typing import Any
 
 _HIGH_QUALITY_SQNR_DB = 25.0
-"""Classification threshold between dispatch classes.
-
-The probe's last stage accumulates 512x7x7 = 25,088 products per output —
-the resnet artifact's fc-shaped depth, where the two known MLAS dispatch
-classes separate widely: exact int32 accumulation measures ~40 dB on the
-probe, while drift-class kernels (measured on the resnet artifact: 12.6 dB
-vs 32 dB locally) collapse on long accumulations. 25 dB sits in the middle
-of that gap.
-"""
 
 
 def _probe_sqnr_db() -> float:
-    """SQNR of a fixed chained-QLinearConv graph against its exact reference.
+    """SQNR of an unguarded U8S8 QLinearConv (u in [180, 255], w in {-127, +127}).
 
-    Back-to-back QLinearConv nodes with int8 outputs mirror the fused conv
-    chains the exporter emits, with channel widths stepping up to 512 so the
-    per-output partial sums reach the resnet artifact's accumulation depth —
-    that depth is where the MLAS dispatch classes separate.
+    On 32-bit VNNI/NEON accumulation this measures ~40+ dB (requantization noise
+    only); on x86 AVX2 ``vpmaddubsw`` without VNNI, same-sign ``127 + 127 = 254``
+    weight pairs saturate ``int16`` on every pair and collapse below 15 dB.
     """
     import numpy as np
     import onnx
@@ -46,140 +34,63 @@ def _probe_sqnr_db() -> float:
     import torch
 
     rng = np.random.default_rng(1234)
-    hw = 12
-    # Channel progression ends with a 7x7-kernel stage whose per-output
-    # accumulation (512 in-channels x 49 taps = 25,088 terms) matches the
-    # resnet artifact's fc — the depth where drift-class kernels collapse.
-    channels = (256, 256, 512, 512, 256)
-    kernels = (3, 3, 3, 3, 7)
-    depth = len(channels)
-    w_int8 = [
-        rng.integers(-100, 100, size=(oc, ic, k, k)).astype(np.int8)
-        for oc, ic, k in zip(channels, (channels[0],) + channels[:-1], kernels)
-    ]
-    x_int8 = rng.integers(-110, 110, size=(1, channels[0], hw, hw)).astype(np.int8)
-    sx, sw = 0.02, 0.01
-    biases_f = [(rng.standard_normal(oc) * 0.1).astype(np.float32) for oc in channels]
+    ic, oc, hw = 64, 32, 8
+    # Unguarded +-127 weights arranged in same-sign pairs so vpmaddubsw saturates
+    # while exact int32 accumulation stays within quantization-rounding noise.
+    pair_signs = rng.choice(np.array([-127, 127], dtype=np.int8), size=(oc, ic // 2, 3, 3))
+    w_int8 = np.repeat(pair_signs, 2, axis=1)
+    # Post-ReLU-like unsigned bytes u in [180, 255] with zero_point = 128.
+    x_u8 = rng.integers(180, 256, size=(1, ic, hw, hw), dtype=np.uint8)
+    sx, sw = np.float32(0.02), np.float32(0.01)
 
-    # Exact float reference for the chain (each stage: conv + dequant-bias).
-    x_f = torch.from_numpy(x_int8.astype(np.float32)) * sx
-    stage_int8: list[np.ndarray] = []
-    reference: np.ndarray | None = None
-    sy_scales: list[float] = []
-    for d in range(depth):
-        w_f = torch.from_numpy(w_int8[d].astype(np.float32)) * sw
-        stage = torch.nn.functional.conv2d(
-            x_f, w_f, torch.from_numpy(biases_f[d]), padding=kernels[d] // 2
-        ).numpy()
-        # Per-stage output scale from observed activations, exactly like the
-        # exporter: deriving it from the input scales saturates int8.
-        sy = float(np.abs(stage).max()) / 126.0
-        sy_scales.append(sy)
-        stage_int8.append(np.rint(stage / sy).clip(-127, 127).astype(np.int8))
-        reference = stage
-        x_f = torch.from_numpy(stage_int8[d].astype(np.float32)) * sy
-    assert reference is not None
+    x_f = (torch.from_numpy(x_u8.astype(np.float32)) - 128.0) * float(sx)
+    w_f = torch.from_numpy(w_int8.astype(np.float32)) * float(sw)
+    reference = torch.nn.functional.conv2d(x_f, w_f, padding=1).numpy()
+    sy = np.float32(float(np.abs(reference).max()) / 126.0)
 
-    zeros = np.array(0, np.int8), np.array(0, np.int8), np.array(0, np.int8)
     initializers = [
-        onnx.helper.make_tensor("xs", onnx.TensorProto.FLOAT, [], [np.float32(sx)]),
-        onnx.helper.make_tensor("xz", onnx.TensorProto.INT8, [], [zeros[0]]),
-        onnx.helper.make_tensor("wz", onnx.TensorProto.INT8, [], [zeros[1]]),
-        onnx.helper.make_tensor("yz", onnx.TensorProto.INT8, [], [zeros[2]]),
+        onnx.helper.make_tensor("xs", onnx.TensorProto.FLOAT, [], [sx]),
+        onnx.helper.make_tensor("xz", onnx.TensorProto.UINT8, [], [np.uint8(128)]),
+        onnx.helper.make_tensor(
+            "w", onnx.TensorProto.INT8, list(w_int8.shape), w_int8.flatten()
+        ),
+        onnx.helper.make_tensor("ws", onnx.TensorProto.FLOAT, [], [sw]),
+        onnx.helper.make_tensor("wz", onnx.TensorProto.INT8, [], [np.int8(0)]),
+        onnx.helper.make_tensor("ys", onnx.TensorProto.FLOAT, [], [sy]),
+        onnx.helper.make_tensor("yz", onnx.TensorProto.UINT8, [], [np.uint8(128)]),
     ]
-    nodes = []
-    for d in range(depth):
-        out = "y" if d == depth - 1 else f"h{d}"
-        # Stage d consumes the previous stage's int8 output, so its input
-        # scale (and bias/requant scale factors) use that stage's ys.
-        in_scale = sx if d == 0 else sy_scales[d - 1]
-        nodes.append(
-            onnx.helper.make_node(
-                "QLinearConv",
-                [
-                    "x" if d == 0 else f"h{d - 1}",
-                    "xs" if d == 0 else f"ys{d - 1}",
-                    "xz",
-                    f"w{d}",
-                    f"ws{d}",
-                    "wz",
-                    f"ys{d}",
-                    "yz",
-                    f"b{d}",
-                ],
-                [out],
-                pads=[kernels[d] // 2] * 4,
-            )
-        )
-        initializers.extend(
-            [
-                onnx.helper.make_tensor(
-                    f"w{d}", onnx.TensorProto.INT8, list(w_int8[d].shape), w_int8[d].flatten()
-                ),
-                onnx.helper.make_tensor(f"ws{d}", onnx.TensorProto.FLOAT, [], [np.float32(sw)]),
-                onnx.helper.make_tensor(f"ys{d}", onnx.TensorProto.FLOAT, [], [np.float32(sy_scales[d])]),
-                onnx.helper.make_tensor(
-                    f"b{d}",
-                    onnx.TensorProto.INT32,
-                    [channels[d]],
-                    np.round(biases_f[d] / (in_scale * sw)).astype(np.int32).flatten(),
-                ),
-            ]
-        )
+    node = onnx.helper.make_node(
+        "QLinearConv",
+        ["x", "xs", "xz", "w", "ws", "wz", "ys", "yz"],
+        ["y"],
+        pads=[1, 1, 1, 1],
+    )
     graph = onnx.helper.make_graph(
-        nodes,
-        "mlas_probe",
-        [onnx.helper.make_tensor_value_info("x", onnx.TensorProto.INT8, list(x_int8.shape))],
-        [
-            onnx.helper.make_tensor_value_info(
-                "y", onnx.TensorProto.INT8, [1, channels[-1], hw, hw]
-            )
-        ],
+        [node],
+        "mlas_u8s8_probe",
+        [onnx.helper.make_tensor_value_info("x", onnx.TensorProto.UINT8, list(x_u8.shape))],
+        [onnx.helper.make_tensor_value_info("y", onnx.TensorProto.UINT8, [1, oc, hw, hw])],
         initializers,
     )
     model = onnx.helper.make_model(graph, opset_imports=[onnx.helper.make_opsetid("", 13)])
     model.ir_version = 10
     session = ort.InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"])
-    actual = session.run(["y"], {"x": x_int8})[0].astype(np.float32) * sy_scales[-1]
+    y_u8 = session.run(["y"], {"x": x_u8})[0]
+    actual = (y_u8.astype(np.float32) - 128.0) * float(sy)
 
     noise = actual - reference
     signal = float(np.mean(reference**2))
-    return 10.0 * np.log10(signal / max(float(np.mean(noise**2)), 1e-30))
+    return 10.0 * float(np.log10(signal / max(float(np.mean(noise**2)), 1e-30)))
 
 
 @functools.lru_cache(maxsize=1)
 def _mlas_quality_class() -> str:
-    """Either "high" (strict floors apply) or "drift" (relaxed floors)."""
-    return "high" if _probe_sqnr_db() > _HIGH_QUALITY_SQNR_DB else "drift"
-
-
-def ort_sqnr_floor(strict: float, relaxed: float) -> float:
-    """INT8 ORT-parity SQNR floor, qualified by measured kernel quality.
-
-    ``strict`` applies on high-accuracy dispatch so a real export regression
-    fails there; ``relaxed`` pins the drift-class floor, which still catches
-    a broken graph (garbage output measures near 0 dB on every host).
-    """
-    return strict if _mlas_quality_class() == "high" else relaxed
-
-
-def ort_cosine_floor(strict: float, relaxed: float) -> float:
-    """INT8 ORT-parity cosine floor, qualified like :func:`ort_sqnr_floor`."""
-    return strict if _mlas_quality_class() == "high" else relaxed
+    """Diagnostic host dispatch label: ``'vnni_int32'`` or ``'avx2_vpmaddubsw'``."""
+    return "vnni_int32" if _probe_sqnr_db() > _HIGH_QUALITY_SQNR_DB else "avx2_vpmaddubsw"
 
 
 def output_saturation_fraction(proto: Any, actual: Any) -> float:
-    """Fraction of final-output values pinned at the quantizer's grid boundary.
-
-    Cross-host evidence (CI artifact re-run locally): MLAS QLinearConv parity
-    is a runtime property — the identical artifact measured 32.2 dB locally
-    and 12.6 dB on drift-class CI runners, so no SQNR floor can separate a
-    healthy artifact from a clipped one on every host. Saturation is
-    kernel-independent instead: values landing exactly on the final
-    DequantizeLinear grid boundary mean the calibration grid was smaller than
-    the activations. Measured on the resnet18 artifact: healthy 0.05%, a
-    half-sized output grid (the mirrored-input-grid bug class) 7.25%.
-    """
+    """Fraction of final-output values pinned at the quantizer's grid boundary."""
     import numpy as np
     import onnx
 
@@ -200,7 +111,7 @@ def output_saturation_fraction(proto: Any, actual: Any) -> float:
 
 
 def describe_host() -> str:
-    """One-line evidence string for assert messages and CI logs."""
+    """One-line diagnostic evidence string for assert messages and CI logs."""
     try:
         import onnxruntime
 
@@ -212,6 +123,6 @@ def describe_host() -> str:
     except Exception as exc:  # pragma: no cover - diagnostics only
         probe_value = f"error: {exc}"
     return (
-        f"mlas_class={_mlas_quality_class()} probe_sqnr_db={probe_value} "
+        f"mlas_dispatch={_mlas_quality_class()} probe_sqnr_db={probe_value} "
         f"onnxruntime={ort_version}"
     )
