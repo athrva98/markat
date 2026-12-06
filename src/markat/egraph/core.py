@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -80,9 +81,109 @@ class EClass:
     """Equivalence class of ENodes."""
 
     id: int
-    nodes: set[ENode] = field(default_factory=set)
+    # Insertion-ordered so that matching, extraction, and congruence rebuilding
+    # visit e-nodes in the order the engine created them. Python's ``set`` is
+    # hash-ordered, which made the reference engine depend on hash stability
+    # instead of on the graph it was given; a dict keeps the set semantics while
+    # preserving insertion order.
+    nodes: dict[ENode, None] = field(default_factory=dict)
     parents: list[tuple[ENode, int]] = field(default_factory=list)
     meta: ClassMeta = field(default_factory=ClassMeta)
+
+
+class _FrozenClass:
+    """One class seen through a rule-entry metadata snapshot."""
+
+    __slots__ = ("_live", "meta")
+
+    def __init__(self, live: EClass, meta: ClassMeta) -> None:
+        self._live = live
+        self.meta = meta
+
+    @property
+    def nodes(self) -> dict[ENode, None]:
+        return self._live.nodes
+
+
+class _FrozenClasses:
+    """Mapping view over the classes of an :class:`EGraph` frozen at rule entry.
+
+    Only the represented identifiers are frozen; identifiers outside the
+    snapshot resolve live. The rule-entry snapshot always contains the matched
+    class and every class in the substitution, so the standard rules never read
+    outside it.
+    """
+
+    __slots__ = ("_graph", "_metas")
+
+    def __init__(self, graph: EGraph, metas: dict[int, ClassMeta]) -> None:
+        self._graph = graph
+        self._metas = metas
+
+    def __getitem__(self, cid: int) -> _FrozenClass | EClass:
+        root = self._graph.find(cid)
+        frozen = self._metas.get(root)
+        if frozen is None:  # pragma: no cover - the snapshot closes over every read
+            return self._graph.classes[root]
+        return _FrozenClass(self._graph.classes[root], frozen)
+
+
+class FrozenMatch:
+    """An e-graph view whose class metadata is fixed at rule-entry time.
+
+    A rewrite rule must observe the graph as it was when the match was produced:
+    ``ClassMeta`` is mutable, and ``add`` merges metadata into existing classes.
+    Reading live metadata after an ``add`` therefore made a rule's decision
+    depend on the order of its own mutations. This view freezes a copy of the
+    matched class and every class reachable through its e-nodes, so all reads a
+    rule performs see that snapshot while ``add`` keeps mutating the real graph.
+
+    The frozen set is closed over e-node children, which covers the classes the
+    node-inspecting rules (transpose, permute, reshape, transpose-matmul) read
+    two levels below the match.
+    """
+
+    __slots__ = ("_graph", "_metas")
+
+    def __init__(self, graph: EGraph, metas: dict[int, ClassMeta]) -> None:
+        self._graph = graph
+        self._metas = metas
+
+    @property
+    def classes(self) -> _FrozenClasses:
+        return _FrozenClasses(self._graph, self._metas)
+
+    def find(self, eclass_id: int) -> int:
+        return self._graph.find(eclass_id)
+
+    def add(self, node: ENode, meta: ClassMeta | None = None) -> int:
+        return self._graph.add(node, meta)
+
+
+def freeze_match(graph: EGraph, cid: int, subst: dict[str, int]) -> FrozenMatch:
+    """Snapshot class metadata for one rule application.
+
+    The snapshot covers the matched class, every class bound in ``subst``, and
+    the transitive closure of e-node children reachable from them. Copies are
+    taken so that metadata merged into a class by this rule's own ``add`` calls
+    cannot be observed by the rule itself.
+    """
+    roots = [graph.find(cid)]
+    roots.extend(graph.find(value) for value in subst.values())
+    metas: dict[int, ClassMeta] = {}
+    stack = list(roots)
+    while stack:
+        root = stack.pop()
+        if root in metas:
+            continue
+        ec = graph.classes[root]
+        metas[root] = copy.copy(ec.meta)
+        for node in ec.nodes:
+            for arg in node.args:
+                child = graph.find(arg)
+                if child not in metas:
+                    stack.append(child)
+    return FrozenMatch(graph, metas)
 
 
 class EGraph:
@@ -120,7 +221,10 @@ class EGraph:
 
         cid = len(self._uf)
         self._uf.append(cid)
-        ec = EClass(id=cid, nodes={cnode}, meta=meta or ClassMeta())
+        # Copy the caller's metadata: an equivalence class owns its metadata, and
+        # rules pass the metadata of an existing class when adding a node. Storing
+        # the caller's object would alias the two classes' metadata from then on.
+        ec = EClass(id=cid, nodes={cnode: None}, meta=copy.copy(meta) if meta is not None else ClassMeta())
         # Propagate bottom-up constness if all child classes are constant and op is pure
         if cnode.args and cnode.op not in ("var",):
             if all(self.classes[self.find(a)].meta.is_const for a in cnode.args):
@@ -152,23 +256,36 @@ class EGraph:
     def rebuild(self) -> None:
         """Restore hashcons invariants and upward congruence closure."""
         while self._worklist:
-            todo = {self.find(cid) for cid in self._worklist}
+            # Deduplicate in worklist order (never in hash order) so rebuild is
+            # a function of the merge sequence alone.
+            todo = dict.fromkeys(self.find(cid) for cid in self._worklist)
             self._worklist.clear()
             for cid in todo:
                 ec = self.classes.get(cid)
                 if ec is None:
                     continue
-                new_nodes: set[ENode] = set()
+                new_nodes: dict[ENode, None] = {}
                 for n in ec.nodes:
                     self.hashcons.pop(n, None)
                     cn = n.canonicalize(self.find)
-                    new_nodes.add(cn)
+                    new_nodes[cn] = None
                     self.hashcons[cn] = cid
                 ec.nodes = new_nodes
 
-                # Repair parents for congruence
+                # Repair parents for congruence. The parent list is live: a merge
+                # that keeps this class as the survivor appends the merged
+                # class's links, and those links must be repaired in this pass
+                # too. If this class loses the merge it is gone from `classes`;
+                # the survivor already owns the remaining links and was queued
+                # by `merge` for the next pass.
                 unique_parents: dict[ENode, int] = {}
-                for p_node, p_cid in ec.parents:
+                index = 0
+                while True:
+                    current = self.classes.get(cid)
+                    if current is None or index >= len(current.parents):
+                        break
+                    p_node, p_cid = current.parents[index]
+                    index += 1
                     self.hashcons.pop(p_node, None)
                     cp_node = p_node.canonicalize(self.find)
                     cp_cid = self.find(p_cid)
@@ -177,6 +294,10 @@ class EGraph:
                     self.hashcons[cp_node] = self.find(cp_cid)
                     unique_parents[cp_node] = self.find(cp_cid)
 
+                # Assign on the object captured when the class was dequeued. If
+                # a congruence merge removed the class during the pass, this
+                # writes to the detached object and the survivor already owns
+                # the remaining links; that is what the reference does.
                 ec.parents = list(unique_parents.items())
 
         # Refresh upward const propagation after merges
@@ -240,7 +361,14 @@ class EGraph:
         max_iterations: int = 8,
         node_limit: int = 2500,
     ) -> list[str]:
-        """Run equality saturation and return names of rules that produced new equivalences."""
+        """Run equality saturation and return names of rules that produced new equivalences.
+
+        Every rule application observes class metadata as of the start of that
+        application (see :func:`freeze_match`), so a rule's decision cannot
+        depend on the metadata its own ``add`` calls merge. The reference
+        semantics is therefore deterministic: nodes are visited in insertion
+        order, classes in allocation order, and metadata at rule entry.
+        """
         triggered: list[str] = []
         for _ in range(max_iterations):
             if self.num_nodes >= node_limit:
@@ -248,6 +376,9 @@ class EGraph:
             pending_merges: list[tuple[int, int, str]] = []
             for rule in rules:
                 for cid, subst in self.ematch(rule.lhs):
+                    # Standard rules are wrapped by the rules module and freeze
+                    # their own metadata view at entry; custom rules see the
+                    # live engine, exactly as the public contract states.
                     new_cid = rule.apply_fn(self, cid, subst)
                     if new_cid is not None and self.find(new_cid) != self.find(cid):
                         pending_merges.append((cid, new_cid, rule.name))

@@ -1,19 +1,37 @@
 """Equivalence of the Rust-backed engine and the pure-Python reference.
 
 Every scenario is built twice from identical operations and then saturated in
-lockstep. After each saturation iteration the equivalence-class partition is
-mapped through a canonical signature (colour refinement of the class graph, so
-raw e-node and e-class identifiers are irrelevant) and compared. The triggered
-rule sequence is compared too, because it encodes the order in which rewrites
-enqueued merges.
+lockstep. Two comparisons run after every saturation iteration:
+
+* the **exact state** — class identifier, metadata, and the ordered e-node list
+  of every live class. Both engines construct the graph from the same operation
+  sequence, and the reference semantics fixes allocation, merge survivor choice,
+  and e-node order, so the exact state must be bit-identical. This is strictly
+  stronger than graph-isomorphism comparison and is the primary assertion.
+* the **canonical signature** — metadata-aware colour refinement of the class
+  graph. It is identifier-free, so it still detects divergence if an engine's
+  identifiers ever differ while the partition is isomorphic. Metadata is part of
+  every colour, because every rule guard and extraction reads shape, dtype,
+  constness, and scalar value.
+
+The triggered rule sequence is compared too, because it encodes the order in
+which rewrites enqueued merges.
+
+A seeded property test builds random well-formed tensor graphs — matmul chains,
+same-shape elementwise ops, and scalar mul/div — at production saturation
+defaults and compares both engines step by step. That closes the gap that pure
+colour refinement leaves on symmetric hypergraphs, and it is the permanent form
+of the fuzz that found the metadata-aliasing divergence.
 
 The tests run with the compiled extension when it is importable and always run
-against the reference engine; the wheels CI job installs the extension and
-executes the same file with both engines active.
+against the reference engine. Setting ``MARKAT_REQUIRE_RS=1`` makes a missing
+extension a hard failure rather than a silent reduction in coverage; the wheels
+CI job sets it and executes this file against the built wheel.
 """
 
 from __future__ import annotations
 
+import random
 from collections.abc import Callable
 from typing import Any
 
@@ -31,11 +49,26 @@ from markat.egraph.rules import build_standard_rules
 RuleBuilder = Callable[[EGraph | Any], None]
 
 RULES = {rule.name: rule for rule in build_standard_rules()}
-ENGINE_NAMES = ["python"] + (["rust"] if _rs_bridge.rust_extension_available() else [])
+ALL_RULE_NAMES = [rule.name for rule in build_standard_rules()]
+
+HAVE_RS = _rs_bridge.rust_extension_available()
+if _rs_bridge.require_rust_extension() and not HAVE_RS:
+    raise RuntimeError(
+        "MARKAT_REQUIRE_RS is set but markat._egraph_rs is not importable: the "
+        "Rust-engine parameterizations would silently degrade to the reference "
+        "engine. Install the built wheel or unset MARKAT_REQUIRE_RS."
+    )
+ENGINE_NAMES = ["python"] + (["rust"] if HAVE_RS else [])
+
+_PROD_ITERATIONS = 8
+_PROD_NODE_LIMIT = 2500
+RANDOM_SEEDS = 150
 
 
 def _engine(name: str) -> EGraph | Any:
     if name == "rust":
+        if not HAVE_RS:
+            raise RuntimeError("the Rust engine was requested but is not installed")
         return _rs_bridge.EGraphEngine()
     return EGraph()
 
@@ -54,26 +87,63 @@ def _scalar(eg: Any, value: float) -> int:
     )
 
 
-def _partition_signature(engine: Any) -> tuple[Any, ...]:
-    """Canonical, identifier-free description of the current e-class partition.
+def _dim_signature(dim: Any) -> Any:
+    if isinstance(dim, int) and not isinstance(dim, bool):
+        return ("int", dim)
+    return ("sym", str(dim))
 
-    One round of colour refinement is enough for these finite expression graphs:
-    after refinement, two partitions compare equal exactly when their e-class
-    membership is isomorphic under arbitrary e-node and e-class renaming.
-    """
-    roots = [cid for cid in engine.classes if engine.find(cid) == cid]
-    nodes_by: dict[int, list[tuple[str, str, tuple[int, ...]]]] = {}
-    for cid in roots:
-        nodes_by[cid] = sorted(
-            (node.op, repr(node.attrs), tuple(engine.find(arg) for arg in node.args))
-            for node in engine.classes[cid].nodes
+
+def _meta_signature(meta: ClassMeta) -> tuple[Any, ...]:
+    """Canonical value of the class metadata every rule guard reads."""
+    shape = None if meta.shape is None else tuple(_dim_signature(dim) for dim in meta.shape)
+    scalar = None if meta.scalar_val is None else float(meta.scalar_val)
+    return (shape, None if meta.dtype is None else str(meta.dtype), bool(meta.is_const), scalar)
+
+
+def _node_descriptors(engine: Any, cid: int) -> tuple[tuple[Any, ...], ...]:
+    """Distinct node descriptors of a class; duplicate stale spellings collapse."""
+    return tuple(
+        sorted(
+            {
+                (node.op, repr(node.attrs), tuple(engine.find(arg) for arg in node.args))
+                for node in engine.classes[cid].nodes
+            }
         )
-    colors = {cid: 0 for cid in roots}
+    )
+
+
+def _exact_state(engine: Any) -> tuple[Any, ...]:
+    """Identifier-level state of the partition, including metadata and node order."""
+    roots = sorted(cid for cid in engine.classes if engine.find(cid) == cid)
+    return tuple(
+        (
+            cid,
+            _meta_signature(engine.classes[cid].meta),
+            tuple(
+                (node.op, repr(node.attrs), tuple(engine.find(arg) for arg in node.args))
+                for node in engine.classes[cid].nodes
+            ),
+        )
+        for cid in roots
+    )
+
+
+def _partition_signature(engine: Any) -> tuple[Any, ...]:
+    """Canonical, identifier-free description of the partition, metadata included.
+
+    Colours are refined from a metadata initial colour and a node-shape key, so
+    shape, dtype, constness, and scalar value participate in every round. The
+    result is compared as a multiset of coloured classes: equal signatures mean
+    the partitions agree up to renaming of e-classes and e-nodes.
+    """
+    roots = sorted(cid for cid in engine.classes if engine.find(cid) == cid)
+    metas = {cid: _meta_signature(engine.classes[cid].meta) for cid in roots}
+    nodes_by = {cid: _node_descriptors(engine, cid) for cid in roots}
+    colors: dict[int, Any] = {cid: metas[cid] for cid in roots}
     for _ in range(len(roots) + 2):
-        keys: dict[int, Any] = {}
-        for cid in roots:
-            keys[cid] = (
-                colors[cid],
+        keys = {
+            cid: (
+                metas[cid],
                 tuple(
                     sorted(
                         (op, attrs, tuple(colors[child] for child in children))
@@ -81,7 +151,11 @@ def _partition_signature(engine: Any) -> tuple[Any, ...]:
                     )
                 ),
             )
-        ranks = {key: index for index, key in enumerate(sorted(set(keys.values()), key=repr))}
+            for cid in roots
+        }
+        ranks = {
+            key: index for index, key in enumerate(sorted(set(keys.values()), key=repr))
+        }
         refined = {cid: ranks[keys[cid]] for cid in roots}
         if refined == colors:
             break
@@ -90,6 +164,7 @@ def _partition_signature(engine: Any) -> tuple[Any, ...]:
         sorted(
             (
                 colors[cid],
+                metas[cid],
                 tuple(
                     sorted(
                         (op, attrs, tuple(colors[child] for child in children))
@@ -137,25 +212,34 @@ def _step(engine: Any, rules: list[RewriteRule], node_limit: int) -> list[str] |
 
 def _run_sequence(
     builder: RuleBuilder, rule_names: list[str], max_iterations: int, node_limit: int, name: str
-) -> tuple[list[list[str] | None], list[tuple[Any, ...]]]:
+) -> tuple[list[list[str] | None], list[tuple[Any, ...]], list[tuple[Any, ...]]]:
     engine = _engine(name)
     builder(engine)
     rules = [RULES[rule_name] for rule_name in rule_names]
     triggered: list[list[str] | None] = []
+    states: list[tuple[Any, ...]] = []
     signatures: list[tuple[Any, ...]] = []
     for _ in range(max_iterations):
         step = _step(engine, rules, node_limit)
         triggered.append(step)
+        states.append(_exact_state(engine))
         signatures.append(_partition_signature(engine))
         if step is None:
             break
-    return triggered, signatures
+    return triggered, states, signatures
 
 
 def _assert_equivalent(name: str, builder: RuleBuilder, rule_names: list[str], max_iterations: int = 3, node_limit: int = 2500) -> None:
-    py_triggered, py_signatures = _run_sequence(builder, rule_names, max_iterations, node_limit, "python")
-    rs_triggered, rs_signatures = _run_sequence(builder, rule_names, max_iterations, node_limit, name)
+    py_triggered, py_states, py_signatures = _run_sequence(
+        builder, rule_names, max_iterations, node_limit, "python"
+    )
+    rs_triggered, rs_states, rs_signatures = _run_sequence(
+        builder, rule_names, max_iterations, node_limit, name
+    )
     assert rs_triggered == py_triggered, f"{name}: triggered rule sequence differs"
+    for step, (py_state, rs_state) in enumerate(zip(py_states, rs_states)):
+        assert rs_state == py_state, f"{name}: exact state differs after step {step}"
+    assert rs_states == py_states, f"{name}: saturation ended at different steps"
     assert rs_signatures == py_signatures, f"{name}: equivalence-class partition differs"
 
     py_full = _engine("python")
@@ -171,7 +255,180 @@ def _assert_equivalent(name: str, builder: RuleBuilder, rule_names: list[str], m
         )
 
     assert _saturate(rs_full) == _saturate(py_full)
+    assert _exact_state(rs_full) == _exact_state(py_full)
     assert _partition_signature(rs_full) == _partition_signature(py_full)
+
+
+# -- seeded random well-formed tensor graphs ---------------------------------
+
+
+def _random_script(seed: int) -> list[tuple[Any, ...]]:
+    """Deterministic operation script for one random well-formed tensor graph.
+
+    The script is built once and replayed on each engine, so both engines receive
+    byte-identical operations. It mixes matmul chains over compatible extents,
+    same-shape elementwise ops, and scalar ``mul``/``div`` (including a scalar-1
+    ``div`` whose reciprocal class is also a rewrite candidate), plus the layout
+    ops the standard rule set rewrites.
+    """
+    rng = random.Random(seed)
+    ops: list[tuple[Any, ...]] = []
+    pool: list[tuple[str, tuple[Any, ...]]] = []
+
+    def add_leaf(kind: str, shape: tuple[Any, ...], const: bool = False) -> None:
+        ops.append(("leaf", f"{kind}{len(ops)}", shape, const))
+        pool.append((kind, shape))
+
+    for shape in rng.sample([(4, 8), (8, 16), (16, 4), (2, 3, 8), (8, 8)], 3):
+        add_leaf("t", shape)
+    for _ in range(rng.randint(1, 2)):
+        add_leaf("t", (rng.choice([4, 8, 16]),), const=True)
+    for value in rng.sample([0.0, 1.0, 2.0, 3.0, 0.5], 2):
+        ops.append(("scalar", value, ()))
+        pool.append(("s", ()))
+
+    for _ in range(rng.randint(18, 34)):
+        choice = rng.random()
+        tensors = [i for i, (kind, _) in enumerate(pool) if kind == "t"]
+        scalars = [i for i, (kind, _) in enumerate(pool) if kind == "s"]
+        if choice < 0.35 and tensors:
+            candidates = []
+            for a in tensors:
+                sa = pool[a][1]
+                for b in tensors:
+                    sb = pool[b][1]
+                    if len(sa) >= 2 and len(sb) >= 2 and sa[-1] == sb[-2]:
+                        batch = sa[:-2] if len(sa) >= len(sb) else sb[:-2]
+                        candidates.append((a, b, tuple(batch) + (sa[-2], sb[-1])))
+            if candidates:
+                a, b, shape = rng.choice(candidates)
+                ops.append(("matmul", a, b, shape))
+                pool.append(("t", shape))
+                continue
+        if choice < 0.65 and tensors:
+            groups: dict[tuple[Any, ...], list[int]] = {}
+            for index in tensors:
+                groups.setdefault(pool[index][1], []).append(index)
+            same_shape = [group for group in groups.values() if len(group) >= 2]
+            if same_shape:
+                group = rng.choice(same_shape)
+                a, b = rng.sample(group, 2)
+                op = rng.choice(["add", "mul"])
+                ops.append((op, a, b, pool[a][1]))
+                pool.append(("t", pool[a][1]))
+                continue
+        if choice < 0.8 and tensors and scalars:
+            a = rng.choice(tensors)
+            scalar = rng.choice(scalars)
+            op = "div" if rng.random() < 0.5 and ops[scalar][1] != 0.0 else "mul"
+            ops.append((op, a, scalar, pool[a][1]))
+            pool.append(("t", pool[a][1]))
+            continue
+        if choice < 0.9 and tensors:
+            a = rng.choice(tensors)
+            shape = pool[a][1]
+            if len(shape) >= 2:
+                transposed = (shape[1], shape[0]) + tuple(shape[2:])
+                ops.append(("transpose", a, (0, 1), transposed))
+                pool.append(("t", transposed))
+                continue
+            ops.append(("neg", a, None, shape))
+            pool.append(("t", shape))
+            continue
+        if tensors:
+            a = rng.choice(tensors)
+            shape = pool[a][1]
+            total = 1
+            for dim in shape:
+                total *= dim
+            target = rng.choice([(total,), (1, total), shape])
+            ops.append(("reshape", a, (target,), target))
+            pool.append(("t", target))
+    return ops
+
+
+def _build_from_script(engine: Any, ops: list[tuple[Any, ...]]) -> list[int]:
+    ids: list[int] = []
+    for op in ops:
+        kind = op[0]
+        if kind == "leaf":
+            _, name, shape, const = op
+            ids.append(
+                engine.add(
+                    ENode("leaf", (), (name,)),
+                    ClassMeta(shape=shape, dtype=torch.float32, is_const=const),
+                )
+            )
+        elif kind == "scalar":
+            _, value, shape = op
+            ids.append(
+                engine.add(
+                    ENode("scalar", (), (value,)),
+                    ClassMeta(shape=shape, dtype=torch.float32, is_const=True, scalar_val=value),
+                )
+            )
+        elif kind == "matmul":
+            _, a, b, shape = op
+            left, right = ids[a], ids[b]
+            is_const = (
+                engine.classes[engine.find(left)].meta.is_const
+                and engine.classes[engine.find(right)].meta.is_const
+            )
+            ids.append(
+                engine.add(
+                    ENode("matmul", (left, right)),
+                    ClassMeta(shape=shape, dtype=torch.float32, is_const=is_const),
+                )
+            )
+        elif kind in ("add", "mul", "div"):
+            _, a, b, shape = op
+            ids.append(
+                engine.add(
+                    ENode(kind, (ids[a], ids[b])),
+                    ClassMeta(shape=shape, dtype=torch.float32),
+                )
+            )
+        elif kind == "transpose":
+            _, a, attrs, shape = op
+            ids.append(
+                engine.add(
+                    ENode("transpose", (ids[a],), attrs),
+                    ClassMeta(shape=shape, dtype=torch.float32),
+                )
+            )
+        elif kind == "neg":
+            _, a, _, shape = op
+            ids.append(
+                engine.add(
+                    ENode("neg", (ids[a],)),
+                    ClassMeta(shape=shape, dtype=torch.float32),
+                )
+            )
+        elif kind == "reshape":
+            _, a, attrs, shape = op
+            ids.append(
+                engine.add(
+                    ENode("reshape", (ids[a],), attrs),
+                    ClassMeta(shape=shape, dtype=torch.float32),
+                )
+            )
+        else:  # pragma: no cover - the generator above only emits the listed ops
+            raise AssertionError(f"unknown generated op: {kind}")
+    return ids
+
+
+def _run_random(engine: Any, ops: list[tuple[Any, ...]], steps: int) -> tuple[list[Any], list[Any]]:
+    _build_from_script(engine, ops)
+    rules = [RULES[name] for name in ALL_RULE_NAMES]
+    triggered: list[Any] = []
+    states: list[Any] = []
+    for _ in range(steps):
+        step = _step(engine, rules, _PROD_NODE_LIMIT)
+        triggered.append(step)
+        states.append(_exact_state(engine))
+        if step is None:
+            break
+    return triggered, states
 
 
 SCENARIOS: list[tuple[str, RuleBuilder, list[str], int, int]] = []
@@ -583,6 +840,25 @@ def test_extract_best_is_engine_equivalent() -> None:
         assert value == reference, name
 
 
+@pytest.mark.parametrize("seed", range(RANDOM_SEEDS))
+def test_seeded_random_graph_equivalence(seed: int) -> None:
+    """Seeded well-formed graphs must produce identical engines at production defaults."""
+    ops = _random_script(seed)
+    py_triggered, py_states = _run_random(EGraph(), ops, _PROD_ITERATIONS)
+
+    # The reference must itself be deterministic: replaying the same script is
+    # the same graph, which is what makes a divergence blameable on the engine.
+    replay_triggered, replay_states = _run_random(EGraph(), ops, _PROD_ITERATIONS)
+    assert replay_triggered == py_triggered, f"seed {seed}: reference is not deterministic"
+    assert replay_states == py_states, f"seed {seed}: reference is not deterministic"
+
+    if not HAVE_RS:
+        return
+    rs_triggered, rs_states = _run_random(_rs_bridge.EGraphEngine(), ops, _PROD_ITERATIONS)
+    assert rs_triggered == py_triggered, f"seed {seed}: triggered sequence differs"
+    assert rs_states == py_states, f"seed {seed}: exact state differs"
+
+
 class _IntegrationModel(nn.Module):
     """Independent algebraic islands exercised through the FX pass runner."""
 
@@ -632,10 +908,68 @@ def test_environment_selects_python_engine(monkeypatch: pytest.MonkeyPatch) -> N
     assert type(_rs_bridge.make_egraph()) is EGraph
 
 
+def test_environment_selects_rust_engine_or_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``MARKAT_EGRAPH=rust`` is recognised and never degrades to Python."""
+    monkeypatch.setenv("MARKAT_EGRAPH", "rust")
+    monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
+    if HAVE_RS:
+        assert isinstance(_rs_bridge.make_egraph(), _rs_bridge.EGraphEngine)
+    else:
+        with pytest.raises(RuntimeError, match="markat._egraph_rs is not installed"):
+            _rs_bridge.make_egraph()
+
+
+def test_environment_rejects_unknown_engine(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MARKAT_EGRAPH", "torchscript")
+    with pytest.raises(ValueError, match="not a supported engine"):
+        _rs_bridge.make_egraph()
+
+
+def test_require_rs_fails_instead_of_degrading(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``MARKAT_REQUIRE_RS`` turns a missing extension into a failure."""
+    monkeypatch.setattr(_rs_bridge, "_rs", None)
+    monkeypatch.delenv("MARKAT_EGRAPH", raising=False)
+    monkeypatch.setenv("MARKAT_REQUIRE_RS", "1")
+    assert _rs_bridge.rust_extension_available() is False
+    with pytest.raises(RuntimeError, match="markat._egraph_rs is not installed"):
+        _rs_bridge.make_egraph()
+
+
+def test_python_engine_works_without_extension(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_rs_bridge, "_rs", None)
+    monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
+    monkeypatch.setenv("MARKAT_EGRAPH", "python")
+    assert type(_rs_bridge.make_egraph()) is EGraph
+
+
 def test_default_selection_uses_extension_when_available(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("MARKAT_EGRAPH", raising=False)
+    monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
     engine = _rs_bridge.make_egraph()
     if _rs_bridge.rust_extension_available():
         assert isinstance(engine, _rs_bridge.EGraphEngine)
     else:
         assert type(engine) is EGraph
+
+
+def test_rust_extension_rejects_unknown_class_ids() -> None:
+    """Ids that were never allocated raise ``ValueError``, never a panic."""
+    if not HAVE_RS:
+        return
+    graph = _rs_bridge._rs.RustEGraph()
+    with pytest.raises(ValueError, match="unknown e-class id"):
+        graph.find(5)
+    with pytest.raises(ValueError, match="unknown e-class id"):
+        graph.merge(0, 1)
+    with pytest.raises(ValueError, match="unknown e-class id"):
+        graph.class_meta(3)
+    with pytest.raises(ValueError, match="unknown e-class id"):
+        graph.class_nodes(3)
+    with pytest.raises(ValueError, match="unknown e-class id"):
+        graph.canonical(0)
+
+    cid = graph.add("leaf", [], (), None, None, False, None)
+    assert graph.find(cid) == cid
+    assert graph.canonical(cid) == cid
+    assert graph.saturate([], 8, 2500) == []
+    assert graph.saturate_step([], 2500) is None

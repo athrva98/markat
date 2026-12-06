@@ -12,8 +12,11 @@
 //!
 //! Iteration over classes is by ascending identifier, which is exactly the
 //! insertion order of the Python `dict` that holds its classes.
-
-use std::collections::BTreeSet;
+//!
+//! Within a class, e-nodes are visited in insertion order. The reference engine
+//! stores them in an insertion-ordered mapping, so matching, extraction, and
+//! rebuild must see the same order: `BTreeSet` ordering is sorted, which
+//! reorders matches and changes the merge sequence.
 
 use crate::fastmap::{FastMap, FastSet};
 use crate::unionfind::UnionFind;
@@ -178,13 +181,79 @@ impl ClassMeta {
     }
 }
 
+/// An insertion-ordered set of e-nodes.
+///
+/// Membership is O(1) through a hash side-index; iteration follows insertion
+/// order, matching the Python reference's ordered e-node mapping. Merging
+/// appends the other class's nodes in their order and drops duplicates.
+#[derive(Clone, Debug, Default)]
+pub struct NodeSet {
+    order: Vec<ENode>,
+    index: FastSet<ENode>,
+}
+
+impl NodeSet {
+    /// Create an empty set.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Create a set holding one node.
+    pub fn singleton(node: ENode) -> Self {
+        let mut set = Self::new();
+        set.insert(node);
+        set
+    }
+
+    /// Insert a node, keeping its position when it is already present.
+    pub fn insert(&mut self, node: ENode) -> bool {
+        if self.index.insert(node.clone()) {
+            self.order.push(node);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Append every node of `other` that is not already present.
+    pub fn extend(&mut self, other: NodeSet) {
+        for node in other.order {
+            self.insert(node);
+        }
+    }
+
+    /// Iterate nodes in insertion order.
+    pub fn iter(&self) -> std::slice::Iter<'_, ENode> {
+        self.order.iter()
+    }
+
+    /// Number of distinct nodes.
+    pub fn len(&self) -> usize {
+        self.order.len()
+    }
+
+    /// Return `true` when the set holds no nodes.
+    pub fn is_empty(&self) -> bool {
+        self.order.is_empty()
+    }
+}
+
+impl<'a> IntoIterator for &'a NodeSet {
+    type Item = &'a ENode;
+    type IntoIter = std::slice::Iter<'a, ENode>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.order.iter()
+    }
+}
+
 /// An equivalence class: a set of e-nodes plus their parent links.
 #[derive(Clone, Debug)]
 pub struct EClass {
     /// The class identifier; always the current representative while present.
     pub id: usize,
-    /// Distinct e-nodes in this class.
-    pub nodes: BTreeSet<ENode>,
+    /// Distinct e-nodes in this class, in insertion order.
+    pub nodes: NodeSet,
     /// `(parent e-node, parent class id)` pairs for congruence rebuilding.
     pub parents: Vec<(ENode, usize)>,
     /// Domain metadata.
@@ -224,6 +293,11 @@ impl EGraph {
     /// Number of hashconsed e-nodes.
     pub fn num_nodes(&self) -> usize {
         self.hashcons.len()
+    }
+
+    /// Number of allocated e-class identifiers, including merged-away ones.
+    pub fn num_ids(&self) -> usize {
+        self.uf.len()
     }
 
     /// Number of live equivalence classes.
@@ -278,7 +352,7 @@ impl EGraph {
         let cid = self.uf.push();
         let mut class = EClass {
             id: cid,
-            nodes: BTreeSet::from([canonical.clone()]),
+            nodes: NodeSet::singleton(canonical.clone()),
             parents: Vec::new(),
             meta: meta.unwrap_or_default(),
         };
@@ -346,7 +420,7 @@ impl EGraph {
         let ec1 = self.classes[r1]
             .as_mut()
             .expect("representative class must exist");
-        ec1.nodes.append(&mut ec2.nodes);
+        ec1.nodes.extend(ec2.nodes);
         ec1.parents.append(&mut ec2.parents);
         ec1.meta.merge_from(&ec2.meta);
         for node in &ec1.nodes {
@@ -378,17 +452,14 @@ impl EGraph {
                     continue;
                 }
 
-                let (old_nodes, old_parents) = match self.classes[cid].as_mut() {
-                    Some(class) => (
-                        std::mem::take(&mut class.nodes),
-                        std::mem::take(&mut class.parents),
-                    ),
-                    None => (BTreeSet::new(), Vec::new()),
+                let old_nodes = match self.classes[cid].as_mut() {
+                    Some(class) => std::mem::take(&mut class.nodes),
+                    None => NodeSet::new(),
                 };
 
-                let mut new_nodes: BTreeSet<ENode> = BTreeSet::new();
-                for node in old_nodes {
-                    self.hashcons.remove(&node);
+                let mut new_nodes = NodeSet::new();
+                for node in &old_nodes {
+                    self.hashcons.remove(node);
                     let canonical = node.canonicalize(|arg| self.uf.find(arg));
                     new_nodes.insert(canonical);
                 }
@@ -399,9 +470,22 @@ impl EGraph {
                     class.nodes = new_nodes;
                 }
 
+                // Repair parent links from the live list, exactly like the
+                // reference engine: a merge that keeps this class appends the
+                // other class's links, and they are repaired in this pass. If
+                // this class loses the merge, it disappears and the survivor
+                // (already queued) owns the remaining links.
                 let mut unique: Vec<(ENode, usize)> = Vec::new();
                 let mut positions: FastMap<ENode, usize> = FastMap::default();
-                for (parent_node, parent_cid) in old_parents {
+                let mut index = 0usize;
+                loop {
+                    let Some(class) = self.classes[cid].as_ref() else {
+                        break;
+                    };
+                    let Some((parent_node, parent_cid)) = class.parents.get(index).cloned() else {
+                        break;
+                    };
+                    index += 1;
                     self.hashcons.remove(&parent_node);
                     let canonical = parent_node.canonicalize(|arg| self.uf.find(arg));
                     let canonical_parent = self.uf.find(parent_cid);
@@ -410,8 +494,8 @@ impl EGraph {
                     }
                     let root = self.uf.find(canonical_parent);
                     self.hashcons.insert(canonical.clone(), root);
-                    if let Some(&index) = positions.get(&canonical) {
-                        unique[index].1 = root;
+                    if let Some(&position) = positions.get(&canonical) {
+                        unique[position].1 = root;
                     } else {
                         positions.insert(canonical.clone(), unique.len());
                         unique.push((canonical, root));
@@ -423,18 +507,10 @@ impl EGraph {
             }
         }
 
-        self.op_index.clear();
-        for (index, class) in self.classes.iter().enumerate() {
-            let Some(class) = class else {
-                continue;
-            };
-            for node in &class.nodes {
-                self.op_index
-                    .entry(node.op.clone())
-                    .or_default()
-                    .insert(index);
-            }
-        }
+        // The operator index needs no rebuild pass: `add` and `merge` register
+        // every operator of every surviving class, and rebuild preserves each
+        // class's operator set (canonicalisation changes child ids, not ops).
+        // Merged-away ids stay in the index and are filtered by the matcher.
 
         loop {
             let mut changed = false;

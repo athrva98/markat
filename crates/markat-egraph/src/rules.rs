@@ -4,6 +4,11 @@
 //! The rule list order, the pattern order, the shape/metadata guards, and the
 //! order in which new e-nodes are added are all preserved so that a saturation
 //! run enqueues the same equivalence-class merges as the reference engine.
+//!
+//! Two reference divergences are intentional and documented in the crate root:
+//! malformed attributes (a Python `IndexError`/`ValueError`) are skipped here
+//! instead of raised, and symbolic dims/attrs are identified by their textual
+//! form, so distinct symbols that print identically collapse.
 
 use crate::egraph::{dim_to_attr, Attr, ClassMeta, Dim, EGraph, ENode};
 use crate::ematching::{subst_get, Pattern, Subst};
@@ -256,6 +261,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
             let (y, z) = (y?, z?);
             let my = meta(eg, y);
             let mz = meta(eg, z);
+            let cid_meta = meta(eg, cid);
             if !(my.is_const && mz.is_const) {
                 return None;
             }
@@ -278,12 +284,12 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     scalar_val: comb_val,
                 },
             );
-            let cid_meta = meta(eg, cid);
             Some(add_node(eg, "mul", vec![x, yz], cid_meta))
         }
         "div_const_to_mul_recip" => {
             let y = y?;
             let my = meta(eg, y);
+            let cid_meta = meta(eg, cid);
             if !(my.is_const && (my.scalar_val.is_none() || my.scalar_val.unwrap().abs() > 1e-12)) {
                 return None;
             }
@@ -308,13 +314,13 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     scalar_val: inv_val,
                 },
             );
-            let cid_meta = meta(eg, cid);
             Some(add_node(eg, "mul", vec![x, recip], cid_meta))
         }
         "absorb_scale_into_matmul" => {
             let (y, z) = (y?, z?);
             let ms = meta(eg, y);
             let mw = meta(eg, z);
+            let cid_meta = meta(eg, cid);
             if !(ms.is_const && mw.is_const) {
                 return None;
             }
@@ -335,7 +341,6 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                         scalar_val: None,
                     },
                 );
-                let cid_meta = meta(eg, cid);
                 return Some(add_node(eg, "matmul", vec![x, sw], cid_meta));
             }
             if let Some(channel) = ms.shape.as_ref() {
@@ -363,7 +368,6 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                             scalar_val: None,
                         },
                     );
-                    let cid_meta = meta(eg, cid);
                     return Some(add_node(eg, "matmul", vec![x, sw], cid_meta));
                 }
             }
@@ -374,6 +378,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
             let mx = meta(eg, x);
             let my = meta(eg, y);
             let mz = meta(eg, z);
+            let cid_meta = meta(eg, cid);
             mx.shape.as_ref()?;
             let (sy, sz) = (my.shape.as_ref()?, mz.shape.as_ref()?);
             if sy.len() == 2 && sz.len() == 2 && sy[1] == sz[0] {
@@ -388,7 +393,6 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                         scalar_val: None,
                     },
                 );
-                let cid_meta = meta(eg, cid);
                 Some(add_node(eg, "matmul", vec![x, yz], cid_meta))
             } else {
                 None
@@ -399,6 +403,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
             let mx = meta(eg, x);
             let my = meta(eg, y);
             let mz = meta(eg, z);
+            let cid_meta = meta(eg, cid);
             let (sx, sy, sz) = (mx.shape.as_ref()?, my.shape.as_ref()?, mz.shape.as_ref()?);
             if sx.len() >= 2 && sy.len() == 2 && sz.len() == 2 && sx[sx.len() - 1] == sy[0] {
                 let mut xy_shape = sx[..sx.len() - 1].to_vec();
@@ -414,7 +419,6 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                         scalar_val: None,
                     },
                 );
-                let cid_meta = meta(eg, cid);
                 Some(add_node(eg, "matmul", vec![xy, z], cid_meta))
             } else {
                 None
@@ -426,6 +430,8 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
             let ma = meta(eg, y);
             let mb1 = meta(eg, w);
             let mb = meta(eg, z);
+            let cid_meta = meta(eg, cid);
+            let cid_shape = cid_meta.shape.clone();
             let (sa, sb1, sb) = (ma.shape.as_ref()?, mb1.shape.as_ref()?, mb.shape.as_ref()?);
             if !(sa.len() == 2
                 && sb.len() == 2
@@ -446,7 +452,6 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     scalar_val: None,
                 },
             );
-            let cid_shape = meta(eg, cid).shape;
             let x_ab = add_node(
                 eg,
                 "matmul",
@@ -493,13 +498,13 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     scalar_val: None,
                 },
             );
-            let cid_meta = meta(eg, cid);
             Some(add_node(eg, "add", vec![x_ab, b_prod], cid_meta))
         }
         "matmul_branch_merge" => {
             let (y, z) = (y?, z?);
             let ma = meta(eg, y);
             let mb = meta(eg, z);
+            let cid_meta = meta(eg, cid);
             match ma.shape.as_ref() {
                 Some(shape) if Some(shape) == mb.shape.as_ref() && shape.len() == 2 => {
                     let apb = add_node(
@@ -513,7 +518,6 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                             scalar_val: None,
                         },
                     );
-                    let cid_meta = meta(eg, cid);
                     Some(add_node(eg, "matmul", vec![x, apb], cid_meta))
                 }
                 _ => None,
@@ -523,6 +527,8 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
             let (y, z, w) = (y?, z?, w?);
             let ma = meta(eg, y);
             let mb = meta(eg, z);
+            let cid_meta = meta(eg, cid);
+            let cid_shape = cid_meta.shape.clone();
             match ma.shape.as_ref() {
                 Some(shape) if Some(shape) == mb.shape.as_ref() && shape.len() == 2 => {
                     let apb = add_node(
@@ -536,7 +542,6 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                             scalar_val: None,
                         },
                     );
-                    let cid_shape = meta(eg, cid).shape;
                     let x_apb = add_node(
                         eg,
                         "matmul",
@@ -548,7 +553,6 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                             scalar_val: None,
                         },
                     );
-                    let cid_meta = meta(eg, cid);
                     Some(add_node(eg, "add", vec![x_apb, w], cid_meta))
                 }
                 _ => None,
@@ -561,6 +565,8 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
             let mb = meta(eg, z);
             let mb1 = meta(eg, w);
             let mb2 = meta(eg, b2);
+            let cid_meta = meta(eg, cid);
+            let cid_shape = cid_meta.shape.clone();
             let shapes_match = match ma.shape.as_ref() {
                 Some(shape) => Some(shape) == mb.shape.as_ref() && shape.len() == 2,
                 None => false,
@@ -592,7 +598,6 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     scalar_val: None,
                 },
             );
-            let cid_shape = meta(eg, cid).shape;
             let x_apb = add_node(
                 eg,
                 "matmul",
@@ -604,13 +609,13 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     scalar_val: None,
                 },
             );
-            let cid_meta = meta(eg, cid);
             Some(add_node(eg, "add", vec![x_apb, b_sum], cid_meta))
         }
         "add_const_assoc" => {
             let (y, z) = (y?, z?);
             let my = meta(eg, y);
             let mz = meta(eg, z);
+            let cid_meta = meta(eg, cid);
             if !(my.is_const && mz.is_const) {
                 return None;
             }
@@ -626,7 +631,6 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     scalar_val: None,
                 },
             );
-            let cid_meta = meta(eg, cid);
             Some(add_node(eg, "add", vec![x, inner], cid_meta))
         }
         "transpose_involution" => {
@@ -677,6 +681,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
             None
         }
         "permute_composition" => {
+            let cid_meta = meta(eg, cid);
             let outer_nodes: Vec<ENode> = eg
                 .class(cid)
                 .map(|class| class.nodes.iter().cloned().collect())
@@ -724,7 +729,6 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     {
                         return Some(base_cid);
                     }
-                    let cid_meta = meta(eg, cid);
                     return Some(add_node_attrs(
                         eg,
                         "permute",
@@ -737,6 +741,8 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
             None
         }
         "reshape_collapse" => {
+            let cid_meta = meta(eg, cid);
+            let cid_shape = cid_meta.shape.clone();
             let outer_nodes: Vec<ENode> = eg
                 .class(cid)
                 .map(|class| class.nodes.iter().cloned().collect())
@@ -745,6 +751,8 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                 if outer.op != "reshape" {
                     continue;
                 }
+                // Python raises IndexError when a reshape node has no attrs; the
+                // port skips the node instead (crate-level divergence note).
                 let target_shape = outer.attrs.first().cloned()?;
                 let inner_cid = eg.find(outer.args[0]);
                 let inner_nodes: Vec<ENode> = eg
@@ -757,11 +765,9 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     }
                     let base_cid = inner.args[0];
                     let base_shape = shape(eg, base_cid);
-                    let cid_shape = shape(eg, cid);
                     if base_shape.is_some() && base_shape == cid_shape {
                         return Some(base_cid);
                     }
-                    let cid_meta = meta(eg, cid);
                     return Some(add_node_attrs(
                         eg,
                         "reshape",
@@ -787,6 +793,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
         }
         "transpose_matmul_duality" => {
             let y = y?;
+            let cid_meta = meta(eg, cid);
             let outer_nodes: Vec<ENode> = eg
                 .class(cid)
                 .map(|class| class.nodes.iter().cloned().collect())
@@ -838,7 +845,6 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                         scalar_val: None,
                     },
                 );
-                let cid_meta = meta(eg, cid);
                 return Some(add_node(eg, "matmul", vec![ty, tx], cid_meta));
             }
             None

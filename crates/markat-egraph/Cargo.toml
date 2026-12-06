@@ -1,6 +1,10 @@
 [package]
 name = "markat-egraph"
-version = "0.4.0"
+# Kept equal to `[project] version` in the root pyproject.toml: the extension
+# ships inside the `markat-compiler` distribution and reports its version as
+# `markat._egraph_rs.__version__`, so all three must agree (asserted by
+# tests/test_egraph_version.py).
+version = "0.3.1"
 edition = "2021"
 rust-version = "1.75"
 license = "Apache-2.0"

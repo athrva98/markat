@@ -167,3 +167,28 @@ def test_saturate_stops_when_pending_merges_become_noops() -> None:
     )
     assert eg.saturate([rule], max_iterations=3) == []
     assert eg.find(first["cid"]) == eg.find(target)
+
+
+def test_class_nodes_iterate_in_insertion_order() -> None:
+    """E-node iteration is insertion order, not hash or sorted order."""
+    eg = EGraph()
+    x = _leaf(eg, "x")
+    first = eg.add(ENode("neg", (x,)), ClassMeta(shape=(2, 2)))
+    second = eg.add(ENode("contiguous", (x,)), ClassMeta(shape=(2, 2)))
+    third = eg.add(ENode("add", (x, x)), ClassMeta(shape=(2, 2)))
+    survivor = eg.merge(first, second)
+    eg.merge(survivor, third)
+    eg.rebuild()
+    ops = [node.op for node in eg.classes[eg.find(survivor)].nodes]
+    assert ops == ["neg", "contiguous", "add"]
+
+
+def test_add_copies_metadata_instead_of_aliasing_it() -> None:
+    """A class owns its metadata; passing another class's meta must copy it."""
+    eg = EGraph()
+    x = _leaf(eg, "x")
+    source = eg.add(ENode("neg", (x,)), ClassMeta(shape=(2, 2), scalar_val=None))
+    meta = eg.classes[source].meta
+    contiguous = eg.add(ENode("contiguous", (x,)), meta)
+    eg.classes[source].meta.scalar_val = 5.0
+    assert eg.classes[eg.find(contiguous)].meta.scalar_val is None

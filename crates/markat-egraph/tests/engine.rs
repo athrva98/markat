@@ -2,7 +2,7 @@
 
 use markat_egraph_rs::egraph::{Attr, ClassMeta, Dim, EGraph, ENode};
 use markat_egraph_rs::ematching::{ematch, Pattern};
-use markat_egraph_rs::rules::{pattern_for, RULE_NAMES};
+use markat_egraph_rs::rules::{apply_rule, pattern_for, RULE_NAMES};
 use markat_egraph_rs::saturation::saturate;
 
 fn shape(values: &[i64]) -> Option<Vec<Dim>> {
@@ -512,4 +512,70 @@ fn full_standard_ruleset_reaches_a_fixpoint() {
     assert!(triggered.contains(&"add_zero_right".to_string()));
     assert!(triggered.contains(&"mul_one_right".to_string()));
     assert!(triggered.contains(&"matmul_assoc_right".to_string()));
+}
+
+#[test]
+fn nodes_keep_insertion_order_through_merge_and_rebuild() {
+    let mut eg = EGraph::new();
+    let x = leaf(&mut eg, "x", &[4, 8], false);
+    let neg = eg.add(
+        ENode::new("neg", vec![x], Vec::new()),
+        Some(meta(&[4, 8], false)),
+    );
+    let contiguous = eg.add(
+        ENode::new("contiguous", vec![x], Vec::new()),
+        Some(meta(&[4, 8], false)),
+    );
+    // Equal parent counts keep the first argument as the survivor.
+    let survivor = eg.merge(neg, contiguous);
+    eg.rebuild();
+    assert_eq!(survivor, neg);
+    assert_eq!(
+        node_ops(&mut eg, survivor),
+        vec!["neg".to_string(), "contiguous".to_string()]
+    );
+}
+
+#[test]
+fn rule_metadata_is_snapshotted_at_rule_entry() {
+    // A class holding `scalar(1.0)` whose metadata does not yet record the
+    // scalar value. Applying the div rule adds a scalar(1.0) node, which
+    // hashconses onto this class and merges `scalar_val = 1.0` into it. The
+    // rule must compute the reciprocal from the entry snapshot (`None`), not
+    // from the metadata its own add just merged.
+    let mut eg = EGraph::new();
+    let x = leaf(&mut eg, "x", &[4, 8], false);
+    let one = eg.add(
+        ENode::new("scalar", Vec::new(), vec![Attr::float(1.0)]),
+        Some(ClassMeta {
+            shape: Some(Vec::new()),
+            dtype: None,
+            is_const: true,
+            scalar_val: None,
+        }),
+    );
+    eg.add(
+        ENode::new("div", vec![x, one], Vec::new()),
+        Some(meta(&[4, 8], false)),
+    );
+    let pattern = pattern_for("div_const_to_mul_recip").unwrap();
+    let matches = ematch(&mut eg, &pattern);
+    assert_eq!(matches.len(), 1);
+    let (cid, subst) = matches[0].clone();
+    let result = apply_rule(&mut eg, "div_const_to_mul_recip", cid, &subst).unwrap();
+
+    assert_eq!(eg.meta(one).scalar_val, Some(1.0));
+    let recip_node = eg
+        .class(result)
+        .and_then(|class| {
+            class
+                .nodes
+                .iter()
+                .find(|node| node.op == "mul")
+                .and_then(|node| node.args.get(1).copied())
+        })
+        .expect("the rule adds a mul node over the reciprocal");
+    let recip = eg.lookup(&ENode::new("div", vec![one, one], Vec::new()));
+    assert_eq!(recip.map(|cid| eg.find(cid)), Some(eg.find(recip_node)));
+    assert_eq!(eg.meta(recip_node).scalar_val, None);
 }
