@@ -6,9 +6,12 @@
 from __future__ import annotations
 
 import argparse
+from pathlib import Path
 import tempfile
 import time
 
+import numpy as np
+import onnxruntime as ort
 from rich.console import Console
 from rich.table import Table
 import torch
@@ -16,6 +19,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from markat.backends.profiles import TargetBackendProfile
+from markat.benchmark import benchmark_onnx_artifact
 from markat.calibration.profiler import _extract_primary_tensor
 from markat.config import QuantizationConfig, SimplificationConfig
 from markat.diagnostics.bisect import bisect_regression
@@ -380,10 +384,80 @@ def run_bisect(
     console.print(table)
 
 
+def _benchmark_example_inputs(onnx_path: str) -> tuple[np.ndarray, ...]:
+    """Zero-fill every session input from its declared ONNX shape/dtype."""
+    dtype_by_type = {
+        "tensor(float)": np.float32,
+        "tensor(double)": np.float64,
+        "tensor(float16)": np.float16,
+        "tensor(int64)": np.int64,
+        "tensor(int32)": np.int32,
+        "tensor(int16)": np.int16,
+        "tensor(int8)": np.int8,
+        "tensor(uint8)": np.uint8,
+        "tensor(bool)": np.bool_,
+    }
+    session = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+    inputs: list[np.ndarray] = []
+    for meta in session.get_inputs():
+        shape = [
+            dim if isinstance(dim, int) and dim > 0 else 1 for dim in meta.shape
+        ]
+        dtype = dtype_by_type.get(meta.type)
+        if dtype is None:
+            raise ValueError(
+                f"cannot synthesize zero-filled input {meta.name!r}: "
+                f"unsupported ONNX input type {meta.type!r}"
+            )
+        inputs.append(np.zeros(shape, dtype=dtype))
+    return tuple(inputs)
+
+
+def run_benchmark(onnx_path: str, warmup: int, iters: int) -> None:
+    """Load a written ONNX artifact and print a measured latency distribution."""
+    console = Console()
+    # Check before ONNX Runtime opens a session: its native error is not a
+    # ``ValueError``/``FileNotFoundError``, so the CLI would otherwise crash.
+    if not Path(onnx_path).is_file():
+        raise ValueError(f"ONNX artifact not found: {onnx_path}")
+    example_inputs = _benchmark_example_inputs(onnx_path)
+    result = benchmark_onnx_artifact(
+        onnx_path, example_inputs, warmup=warmup, iters=iters
+    )
+
+    table = Table(title="Markat Measured ONNX Runtime Benchmark")
+    table.add_column("Field", style="cyan")
+    table.add_column("Value", style="green")
+    table.add_row("Provider", result.provider)
+    table.add_row("Warmup / Timed", f"{result.warmup_iters} / {result.timed_iters}")
+    table.add_row("Latency p50", f"{result.latency_ms_p50:.3f} ms")
+    table.add_row("Latency p95", f"{result.latency_ms_p95:.3f} ms")
+    table.add_row("Latency p99", f"{result.latency_ms_p99:.3f} ms")
+    table.add_row("Latency mean", f"{result.latency_ms_mean:.3f} ms")
+    table.add_row("Artifact Size", f"{result.artifact_bytes / 1024:.2f} KiB")
+    table.add_row("CPU", result.device_meta["processor"])
+    table.add_row(
+        "Versions",
+        f"markat {result.markat_version}, torch {result.torch_version}, "
+        f"onnxruntime {result.ort_version}",
+    )
+    table.add_row("Timestamp (UTC)", result.timestamp)
+    console.print(table)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Markat v0.2: Robotics/AV PyTorch-to-ONNX/QDQ Simplifier")
-    parser.add_argument("command", nargs="?", choices=("bisect",), help="Optional subcommand")
-    parser.add_argument("model_path", nargs="?", help="Torch-saved nn.Module checkpoint for bisect")
+    parser.add_argument(
+        "command",
+        nargs="?",
+        choices=("bisect", "benchmark"),
+        help="Optional subcommand",
+    )
+    parser.add_argument(
+        "model_path",
+        nargs="?",
+        help="Torch-saved nn.Module checkpoint for bisect, or .onnx artifact for benchmark",
+    )
     parser.add_argument("--demo", action="store_true", help="Run Transformer simplification benchmark")
     parser.add_argument("--demo-robotics", action="store_true", help="Run 4-camera DiT Robotics policy + ONNX bundle benchmark")
     parser.add_argument("--seq-len", type=int, default=512, help="Sequence length for Transformer benchmark")
@@ -401,6 +475,18 @@ def main() -> None:
         type=int,
         default=None,
         help="Optional cap on fault-bisect pipeline evaluations",
+    )
+    parser.add_argument(
+        "--warmup",
+        type=int,
+        default=10,
+        help="Warmup iterations before timing a benchmark",
+    )
+    parser.add_argument(
+        "--iters",
+        type=int,
+        default=50,
+        help="Timed iterations in a benchmark",
     )
     args = parser.parse_args()
 
@@ -420,6 +506,13 @@ def main() -> None:
                 max_evaluations=args.max_evaluations,
             )
         except ValueError as exc:
+            parser.error(str(exc))
+    elif args.command == "benchmark":
+        if not args.model_path:
+            parser.error("benchmark requires an ONNX artifact path")
+        try:
+            run_benchmark(args.model_path, args.warmup, args.iters)
+        except (ValueError, FileNotFoundError) as exc:
             parser.error(str(exc))
     elif args.demo_robotics:
         run_robotics_demo(num_steps=args.steps)
