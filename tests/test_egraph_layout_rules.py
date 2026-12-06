@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import operator
+import random
+
 import torch
 import torch.fx
+import torch.fx as fx
 import torch.nn as nn
 import pytest
 
@@ -228,48 +232,98 @@ def test_pushdown_unary_activations_across_every_layout() -> None:
             assert any(node.op == ew_op for node in eg.classes[eg.find(outer)].nodes)
 
 
-def test_pushdown_binary_scalar_and_broadcast_both_orders() -> None:
-    shapes = {"mul": (4, 2, 3), "add": (4, 2, 3)}
-    for ew_op in ("mul", "add"):
-        for layout_operand_first in (True, False):
-            eg = EGraph()
-            x = _leaf(eg, "x", (2, 3, 4))
-            p = eg.add(
-                ENode("permute", (x,), ((2, 0, 1),)),
-                ClassMeta(shape=(4, 2, 3), dtype=torch.float32),
-            )
-            scalar = _scalar(eg, 2.0)
-            args = (p, scalar) if layout_operand_first else (scalar, p)
-            combined = eg.add(
-                ENode(ew_op, args),
-                ClassMeta(shape=shapes[ew_op], dtype=torch.float32),
-            )
-            outer = eg.add(
-                ENode("transpose", (combined,), (0, 2)),
-                ClassMeta(shape=(3, 2, 4), dtype=torch.float32),
-            )
-            triggered = _saturate(eg, _layout_rules())
-            assert f"layout_pushdown_transpose_{ew_op}" in triggered
-            assert any(node.op == ew_op for node in eg.classes[eg.find(outer)].nodes)
+def _outer_layout(layout_op: str, child: ENode) -> tuple[ENode, tuple[int, ...]]:
+    """Wrap ``child`` in a layout op over a ``(2, 3, 4)`` input."""
+    if layout_op == "transpose":
+        return ENode("transpose", (child,), (0, 2)), (4, 3, 2)
+    if layout_op == "permute":
+        return ENode("permute", (child,), ((2, 0, 1),)), (4, 2, 3)
+    if layout_op == "reshape":
+        return ENode("reshape", (child,), ((6, 4),)), (6, 4)
+    raise AssertionError(layout_op)
 
-    # Broadcast constant (rank-aligned and left-padded).
-    for bias_shape in ((3,), (1, 2, 3)):
+
+PUSHDOWN_LAYOUT_OPS = ("transpose", "permute", "reshape")
+PUSHDOWN_ELEMENTWISE_OPS = ("relu", "gelu", "silu", "neg", "mul", "add")
+
+
+@pytest.mark.parametrize("layout_op", PUSHDOWN_LAYOUT_OPS)
+@pytest.mark.parametrize("ew_op", PUSHDOWN_ELEMENTWISE_OPS)
+def test_every_layout_pushdown_rule_fires(layout_op: str, ew_op: str) -> None:
+    """Every one of the 18 pushdown rules fires and materialises the pushed op."""
+    eg = EGraph()
+    x = _leaf(eg, "x", (2, 3, 4))
+    if ew_op in ("mul", "add"):
+        combined = eg.add(
+            ENode(ew_op, (x, _scalar(eg, 2.0))),
+            ClassMeta(shape=(2, 3, 4), dtype=torch.float32),
+        )
+    else:
+        combined = eg.add(ENode(ew_op, (x,)), ClassMeta(shape=(2, 3, 4), dtype=torch.float32))
+    node, out_shape = _outer_layout(layout_op, combined)
+    outer = eg.add(node, ClassMeta(shape=out_shape, dtype=torch.float32))
+    triggered = _saturate(eg, _layout_rules())
+    assert f"layout_pushdown_{layout_op}_{ew_op}" in triggered
+    assert any(n.op == ew_op for n in eg.classes[eg.find(outer)].nodes)
+
+
+@pytest.mark.parametrize("layout_op", PUSHDOWN_LAYOUT_OPS)
+@pytest.mark.parametrize("ew_op", ("mul", "add"))
+def test_pushdown_binary_scalar_both_orders(layout_op: str, ew_op: str) -> None:
+    for layout_operand_first in (True, False):
         eg = EGraph()
         x = _leaf(eg, "x", (2, 3, 4))
-        p = eg.add(
-            ENode("permute", (x,), ((2, 0, 1),)),
-            ClassMeta(shape=(4, 2, 3), dtype=torch.float32),
-        )
-        bias = _leaf(eg, "bias", bias_shape, const=True)
+        scalar = _scalar(eg, 2.0)
+        args = (x, scalar) if layout_operand_first else (scalar, x)
         combined = eg.add(
-            ENode("mul", (p, bias)),
-            ClassMeta(shape=(4, 2, 3), dtype=torch.float32),
+            ENode(ew_op, args),
+            ClassMeta(shape=(2, 3, 4), dtype=torch.float32),
         )
-        eg.add(
-            ENode("transpose", (combined,), (0, 2)),
-            ClassMeta(shape=(3, 2, 4), dtype=torch.float32),
-        )
-        _saturate(eg, _layout_rules())
+        node, out_shape = _outer_layout(layout_op, combined)
+        outer = eg.add(node, ClassMeta(shape=out_shape, dtype=torch.float32))
+        triggered = _saturate(eg, _layout_rules())
+        assert f"layout_pushdown_{layout_op}_{ew_op}" in triggered
+        assert any(n.op == ew_op for n in eg.classes[eg.find(outer)].nodes)
+
+
+@pytest.mark.parametrize("layout_op", ("transpose", "permute"))
+@pytest.mark.parametrize("bias_shape", ((4,), (1, 1, 4)))
+def test_pushdown_binary_broadcast_constant_fires(
+    layout_op: str, bias_shape: tuple[int, ...]
+) -> None:
+    """A right-aligned broadcast operand is permuted with the layout operand."""
+    eg = EGraph()
+    x = _leaf(eg, "x", (2, 3, 4))
+    bias = _leaf(eg, "bias", bias_shape, const=True)
+    combined = eg.add(
+        ENode("mul", (x, bias)),
+        ClassMeta(shape=(2, 3, 4), dtype=torch.float32),
+    )
+    node, out_shape = _outer_layout(layout_op, combined)
+    outer = eg.add(node, ClassMeta(shape=out_shape, dtype=torch.float32))
+    triggered = _saturate(eg, _layout_rules())
+    assert f"layout_pushdown_{layout_op}_mul" in triggered
+    pushed = [n for n in eg.classes[eg.find(outer)].nodes if n.op == "mul"]
+    assert pushed, "the pushed multiply must be present in the outer class"
+    # The bias operand was reordered, so the pushed multiply cannot still refer
+    # to the raw bias leaf.
+    assert eg.find(bias) not in {eg.find(arg) for arg in pushed[0].args}
+
+
+def test_pushdown_reshape_broadcast_non_scalar_declines() -> None:
+    """A reshape-moved operand has no permutation to apply to a real broadcast."""
+    eg = EGraph()
+    x = _leaf(eg, "x", (2, 3, 4))
+    bias = _leaf(eg, "bias", (4,), const=True)
+    combined = eg.add(
+        ENode("mul", (x, bias)),
+        ClassMeta(shape=(2, 3, 4), dtype=torch.float32),
+    )
+    node, out_shape = _outer_layout("reshape", combined)
+    outer = eg.add(node, ClassMeta(shape=out_shape, dtype=torch.float32))
+    triggered = _saturate(eg, _layout_rules())
+    assert "layout_pushdown_reshape_mul" not in triggered
+    assert not any(n.op == "mul" for n in eg.classes[eg.find(outer)].nodes)
 
 
 def test_pushdown_declines_unrepresentable_cases() -> None:
@@ -613,6 +667,243 @@ def test_layout_op_lifting_and_emission(monkeypatch: pytest.MonkeyPatch) -> None
     with torch.no_grad():
         output = gm(sample)
     assert torch.allclose(output, reference, atol=1e-6)
+
+
+def _engines() -> list[str]:
+    engines = ["python"]
+    if _rs_bridge.rust_extension_available():
+        engines.append("rust")
+    return engines
+
+
+class _SplitTranspose(nn.Module):
+    """Split the root axis into equal extents, then swap the halves."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x.reshape(2, 2).transpose(0, 1) * 1.0 + 0.0
+
+
+class _SplitPermute(nn.Module):
+    """Equal-extent split of a 24-element root, then a block-reordering permute."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x.reshape(6, 2, 2).permute(0, 2, 1) * 1.0 + 0.0
+
+
+@pytest.mark.parametrize("engine", _engines())
+@pytest.mark.parametrize("module_type,total", [(_SplitTranspose, 4), (_SplitPermute, 24)])
+def test_split_then_permute_emits_the_reference_graph(
+    monkeypatch: pytest.MonkeyPatch, engine: str, module_type: type[nn.Module], total: int
+) -> None:
+    """The slot value must encode the index map, not just the block extents.
+
+    Swapping equal-extent blocks leaves every extent unchanged; the canonical
+    layout must refuse to compose the reordering and the spliced graph must keep
+    the real transpose/permute.
+    """
+    monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
+    monkeypatch.setenv("MARKAT_EGRAPH", engine)
+    sample = torch.arange(float(total))
+    gm = torch.fx.symbolic_trace(module_type().eval())
+    with torch.no_grad():
+        reference = gm(sample)
+    events = run_egraph_simplification(
+        gm,
+        config=AlgebraicConfig(enabled=True),
+        hardware=HardwareProfile(),
+        example_inputs=(sample,),
+    )
+    assert events, engine
+    with torch.no_grad():
+        output = gm(sample)
+    assert output.shape == reference.shape, engine
+    assert torch.equal(output, reference), engine
+
+
+@pytest.mark.parametrize("engine", _engines())
+@pytest.mark.parametrize("module_type,total", [(_SplitTranspose, 4), (_SplitPermute, 24)])
+def test_split_then_permute_through_simplify_matches_the_reference(
+    monkeypatch: pytest.MonkeyPatch, engine: str, module_type: type[nn.Module], total: int
+) -> None:
+    """The full pipeline must not silently rewrite the split transpose either."""
+    monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
+    monkeypatch.setenv("MARKAT_EGRAPH", engine)
+    import markat
+    from markat.config import SimplificationConfig
+
+    sample = torch.arange(float(total))
+    model = module_type().eval()
+    with torch.no_grad():
+        reference = model(sample)
+    gm, _ = markat.simplify(
+        model,
+        example_inputs=sample,
+        config=SimplificationConfig(algebraic=AlgebraicConfig(enabled=True)),
+    )
+    with torch.no_grad():
+        output = gm(sample)
+    assert output.shape == reference.shape, engine
+    assert torch.equal(output, reference), engine
+
+
+def _seeded_split_permute_case(seed: int) -> tuple[fx.GraphModule, torch.Tensor]:
+    """Deterministic split-then-permute chain for the seeded layout fuzz."""
+    rng = random.Random(seed)
+    total = rng.choice([4, 6, 8, 12, 16, 24, 36])
+    graph = fx.Graph()
+    current = graph.placeholder("x")
+    shape: tuple[int, ...] = (total,)
+
+    factors = [(left, total // left) for left in range(2, total) if total % left == 0]
+    if not factors:
+        factors = [(1, total)]
+    equal = [pair for pair in factors if pair[0] == pair[1]]
+    split = rng.choice(equal) if equal and rng.random() < 0.7 else rng.choice(factors)
+    current = graph.call_function(torch.reshape, (current, split))
+    shape = split
+
+    if rng.random() < 0.4:
+        axis = rng.randrange(len(shape))
+        extent = shape[axis]
+        candidates = [
+            (left, extent // left) for left in range(2, extent) if extent % left == 0
+        ]
+        if candidates:
+            first, second = rng.choice(candidates)
+            shape = shape[:axis] + (first, second) + shape[axis + 1 :]
+            current = graph.call_function(torch.reshape, (current, shape))
+
+    for _ in range(rng.randint(1, 3)):
+        if len(shape) >= 2 and rng.random() < 0.75:
+            permutation = list(range(len(shape)))
+            rng.shuffle(permutation)
+            current = graph.call_function(torch.permute, (current, tuple(permutation)))
+            shape = tuple(shape[axis] for axis in permutation)
+        else:
+            flat = 1
+            for dim in shape:
+                flat *= dim
+            current = graph.call_function(torch.reshape, (current, (flat,)))
+            shape = (flat,)
+            if rng.random() < 0.6 and flat >= 2:
+                first = rng.choice([dim for dim in range(2, flat + 1) if flat % dim == 0])
+                shape = (first, flat // first)
+                current = graph.call_function(torch.reshape, (current, shape))
+
+    current = graph.call_function(operator.mul, (current, 1.0))
+    current = graph.call_function(operator.add, (current, 0.0))
+    graph.output(current)
+    return fx.GraphModule(nn.Module(), graph), torch.arange(float(total))
+
+
+@pytest.mark.parametrize("engine", _engines())
+@pytest.mark.parametrize("seed", range(24))
+def test_seeded_split_permute_fuzz_matches_the_reference(
+    monkeypatch: pytest.MonkeyPatch, engine: str, seed: int
+) -> None:
+    """Seeded split/permute chains must stay at zero divergences."""
+    monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
+    monkeypatch.setenv("MARKAT_EGRAPH", engine)
+    gm, sample = _seeded_split_permute_case(seed)
+    with torch.no_grad():
+        reference = gm(sample)
+    events = run_egraph_simplification(
+        gm,
+        config=AlgebraicConfig(enabled=True),
+        hardware=HardwareProfile(),
+        example_inputs=(sample,),
+    )
+    assert events, (engine, seed)
+    with torch.no_grad():
+        output = gm(sample)
+    assert output.shape == reference.shape, (engine, seed)
+    assert torch.equal(output, reference), (engine, seed)
+
+
+def _run_island(
+    monkeypatch: pytest.MonkeyPatch,
+    engine: str,
+    module: nn.Module,
+    sample: torch.Tensor,
+) -> fx.GraphModule:
+    monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
+    monkeypatch.setenv("MARKAT_EGRAPH", engine)
+    gm = torch.fx.symbolic_trace(module.eval())
+    with torch.no_grad():
+        reference = gm(sample)
+    events = run_egraph_simplification(
+        gm,
+        config=AlgebraicConfig(enabled=True),
+        hardware=HardwareProfile(),
+        example_inputs=(sample,),
+    )
+    assert events, engine
+    with torch.no_grad():
+        output = gm(sample)
+    assert output.shape == reference.shape, engine
+    assert torch.equal(output, reference), engine
+    return gm
+
+
+class _UnsqueezeIsland(nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x.unsqueeze(1) * 1.0 + 0.0
+
+
+class _UnflattenIsland(nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x.unflatten(0, (2, 3)) * 1.0 + 0.0
+
+
+class _LayoutPermuteStepIsland(nn.Module):
+    """A split + permute + flatten chain whose canonical map needs 2 steps.
+
+    The raw chain has three layout ops, so the canonical ``layout`` node with a
+    ``reshape`` then ``permute`` materialisation is strictly cheaper and the
+    emitter must realise both steps.
+    """
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        s = x.unflatten(0, (2, 2, 2))
+        p = s.permute(3, 0, 1, 2)
+        return p.flatten(2, 3) * 1.0 + 0.0
+
+
+@pytest.mark.parametrize("engine", _engines())
+def test_emission_realises_unsqueeze(monkeypatch: pytest.MonkeyPatch, engine: str) -> None:
+    gm = _run_island(monkeypatch, engine, _UnsqueezeIsland(), torch.arange(6.0).reshape(2, 3))
+    targets = {
+        node.target for node in gm.graph.nodes if node.op == "call_function"
+    }
+    assert torch.unsqueeze in targets
+
+
+@pytest.mark.parametrize("engine", _engines())
+def test_emission_realises_unflatten(monkeypatch: pytest.MonkeyPatch, engine: str) -> None:
+    gm = _run_island(monkeypatch, engine, _UnflattenIsland(), torch.arange(6.0))
+    targets = {
+        node.target for node in gm.graph.nodes if node.op == "call_function"
+    }
+    assert torch.unflatten in targets
+
+
+@pytest.mark.parametrize("engine", _engines())
+def test_emission_realises_a_layout_permute_step(
+    monkeypatch: pytest.MonkeyPatch, engine: str
+) -> None:
+    gm = _run_island(
+        monkeypatch, engine, _LayoutPermuteStepIsland(), torch.arange(24.0).reshape(8, 3)
+    )
+    nodes = [
+        (node.target, node.args)
+        for node in gm.graph.nodes
+        if node.op == "call_function"
+    ]
+    shapes = [args[1] for target, args in nodes if target is torch.reshape]
+    permutations = [args[1] for target, args in nodes if target is torch.permute]
+    assert (2, 4, 3) in shapes
+    assert (2, 0, 1) in permutations
+    assert not any(target is torch.unflatten for target, _ in nodes)
 
 
 class _MetadataLayoutOps(nn.Module):

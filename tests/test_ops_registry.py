@@ -591,7 +591,6 @@ def test_lookup_op_unknown_targets_return_none() -> None:
     function_nodes, method_nodes = _call_nodes(gm)
     # Unknown functions...
     assert lookup_op(function_nodes[torch.relu]) is not None  # registered in MKT-202
-    assert lookup_op(function_nodes[matmul]) is None
     # ...and functions whose __name__ collides with registered method names:
     # identity matching must keep them unknown.
     assert lookup_op(function_nodes[matmul]) is None
