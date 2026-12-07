@@ -86,6 +86,13 @@ cargo test
 - **Exit gate:** All 3 commands exit with status `0`. Total branch coverage is greater than or equal to both `origin/main` and `95.0%`. Patch coverage is greater than or equal to `95.0%`. The full test suite is green in **both** e-graph engine modes (`MARKAT_EGRAPH=python` and the default Rust engine).
 
 ### Phase 5: Review Before Push (Mandatory for every PR, regardless of author)
+- **Reviewer execution discipline:** reviewers NEVER run long tasks themselves
+  (no full-suite re-runs, fuzz campaigns, or sleeps). Their verdict is based on
+  reading the diff plus the implementer's evidence, and at most 2-3 targeted
+  spot-check commands. Anything longer is REQUESTED from the orchestrator
+  ("RUN: <command>") and the raw output is shared back for the verdict.
+  Reviewers deliver the verdict in their first reply whenever the implementer's
+  evidence plus spot-checks suffice.
 - The reviewer agent runs on the **local tree**, before anything is pushed.
 - The reviewer's verdict is a hard gate: `changes` means fix and re-verify locally (Phase 4 again), then re-review.
 - Maximum **two** review rounds; a third blocking verdict triggers HALT condition 0.4 and the PR goes to a human with the full history.
