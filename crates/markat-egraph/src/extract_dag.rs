@@ -1059,8 +1059,8 @@ mod tests {
         assert_eq!(solution.total, 3.0);
         assert_eq!(solution.bound, 3.0);
         assert_eq!(solution.greedy_total, 3.0);
-        for owner in 2..8 {
-            assert_eq!(solution.selection[owner], None);
+        for slot in &solution.selection[2..8] {
+            assert_eq!(*slot, None);
         }
     }
 
