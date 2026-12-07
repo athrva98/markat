@@ -27,7 +27,25 @@ import torchvision.ops
 
 import markat.passes.block_templates as block_templates
 from markat.config import AlgebraicConfig, HardwareProfile
-from markat.egraph._rs_bridge import rust_extension_available
+from markat.egraph._rs_bridge import (
+    require_rust_extension,
+    rust_extension_available,
+)
+
+
+def _engine_params() -> list[str]:
+    """Engines this suite may parametrize over.
+
+    ``MARKAT_REQUIRE_RS=1`` forbids the ``MARKAT_EGRAPH=python`` combination
+    (``make_egraph`` raises on it by design), so the python parametrization is
+    only meaningful when the run does not require the compiled engine. Under
+    the requirement the rust engine carries the suite; without the requirement
+    both engines run, the rust one only when the extension is installed.
+    """
+    engines = [] if require_rust_extension() else ["python"]
+    if rust_extension_available():
+        engines.append("rust")
+    return engines
 from markat.egraph.pass_runner import _collect_dim_bounds, run_egraph_simplification
 from markat.frontend.ingest import ingest_model
 from markat.frontend.metadata import propagate_metadata
@@ -648,9 +666,7 @@ def test_output_matching_helpers() -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "engine", ["python"] + (["rust"] if rust_extension_available() else [])
-)
+@pytest.mark.parametrize("engine", _engine_params())
 def test_hierarchical_saturation_instantiates_one_recipe_for_the_stack(
     monkeypatch: pytest.MonkeyPatch, engine: str
 ) -> None:

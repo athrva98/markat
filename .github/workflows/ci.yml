@@ -18,7 +18,7 @@ jobs:
   test:
     name: test (${{ matrix.os }}, Python ${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -49,13 +49,54 @@ jobs:
       - name: Install package
         run: python -m pip install -e ".[dev]"
 
-      - name: Run tests with branch coverage
+      # Build the compiled e-graph engine (the production path) so the suite
+      # below cannot silently fall back to the Python reference engine.
+      - uses: dtolnay/rust-toolchain@1.90.0
+
+      - name: Install build tooling
+        run: python -m pip install maturin
+
+      - name: Build the Rust extension
+        run: maturin build --release --out dist
+
+      - name: Install the built extension into the editable checkout
+        shell: bash
+        run: |
+          python -m pip install --force-reinstall --no-deps dist/markat_compiler-*.whl
+          python - <<'PY'
+          import glob
+          import os
+          import shutil
+          import sysconfig
+
+          site = sysconfig.get_paths()["purelib"]
+          ext = glob.glob(os.path.join(site, "markat", "_egraph_rs*"))
+          if not ext:
+              sys.exit(f"built wheel contains no _egraph_rs extension")
+          shutil.copy2(ext[0], os.path.join("src", "markat", os.path.basename(ext[0])))
+          print(f"copied {ext[0]} into src/markat/")
+          PY
+
+      - name: Run tests on the Rust engine (production path)
         env:
+          MARKAT_REQUIRE_RS: "1"
           MARKAT_DEBUG_DUMP: _debug_dump
         run: >
           python -m pytest -q
           --cov=markat
           --cov-branch
+          --cov-report=term-missing
+          --cov-report=xml
+
+      - name: Run tests on the Python reference engine
+        env:
+          MARKAT_EGRAPH: python
+          MARKAT_DEBUG_DUMP: _debug_dump
+        run: >
+          python -m pytest -q
+          --cov=markat
+          --cov-branch
+          --cov-append
           --cov-report=term-missing
           --cov-report=xml
 
@@ -218,6 +259,7 @@ jobs:
           tests/test_egraph_rules_unit.py
           tests/test_egraph_algebra.py
           tests/test_rules_guards.py
+          tests/test_optimization_corpus.py
 
       - name: Upload wheel
         uses: actions/upload-artifact@v4
