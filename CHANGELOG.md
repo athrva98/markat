@@ -62,11 +62,13 @@ All notable changes to Markat are documented here. This project follows
   and cost model, so no instance can fire a rewrite the representative did not.
   Before this distinction, "no rewrite" and "unremappable recipe" both returned
   no recipe, and the driver paid a whole-graph saturation per instance for
-  nothing: measured 3.8x-19.4x the pre-ticket whole-graph pass on torchvision
-  resnet18/resnet50, convnext_tiny and vit_b_16, with 0 of all instances
-  instantiated. After the split the same models measure 1.49x (resnet18),
-  1.69x (resnet50), 0.95x (convnext_tiny) and 0.56x (vit_b_16) of the
-  pre-ticket pass, all with zero fallback instances.
+  nothing: 3.8x-19.4x the pre-ticket whole-graph pass on torchvision
+  resnet18/resnet50, convnext_tiny and vit_b_16 (3.9x-14.0x on the development
+  host), with 0 of all instances instantiated. After the split the same models
+  measure 1.46x (resnet18), 1.71x (resnet50), 1.08x (convnext_tiny) and 0.44x
+  (vit_b_16) of the pre-ticket pass in the recorded run (repeated runs range
+  0.96x-1.49x, 1.65x-1.95x, 0.95x-1.08x, 0.44x-0.74x), all with zero fallback
+  instances.
   `AlgebraicConfig.enable_block_templates` disables the pass; the default keeps
   whole-graph saturation only when no repeated stack exists. A 24-block
   ViT-Large-shaped benchmark measures one template saturation at 0.39x the
