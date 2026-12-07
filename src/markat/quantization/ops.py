@@ -323,6 +323,38 @@ def chunked_quantized_forwards(root: nn.Module):
             del submodule.__dict__["forward"]
 
 
+def _emulate_bf16_on_cpu(x: torch.Tensor, dtype: torch.dtype) -> bool:
+    """Whether a BF16 layer must be evaluated through FP32 accumulation.
+
+    PyTorch's native CPU BF16 GEMM/Conv dispatch executes instructions that some
+    x86 hosts lack (``STATUS_ILLEGAL_INSTRUCTION``, ``0xc000001d``, observed on a
+    Windows CI runner with ``torch==2.13.0+cpu``). Eager CPU evaluation of these
+    half-precision layers therefore never hands a ``bfloat16`` tensor to ATen's
+    GEMM/Conv when the caller supplies FP32 activations: inputs, weights and the
+    output are rounded to BF16 with the same rounding points the native kernel
+    uses, and the contraction runs in FP32, which is also what the BF16 kernels
+    accumulate in (on hosts with a native BF16 reduction the FP32 reduction order
+    can differ in the last bits before the output rounding — at most one BF16
+    ulp). Tracing, scripting and export (fake tensors, ``torch.jit``,
+    ``torch.compile``) keep the native BF16 graph so the exported ONNX still
+    contains a BF16 ``Gemm``.
+    """
+    if dtype is not torch.bfloat16 or x.device.type != "cpu":
+        return False
+    if torch.jit.is_scripting():
+        # TorchScript cannot represent the eager-only type test, and a scripted
+        # model is not executed here anyway: keep the native BF16 graph.
+        return False
+    if torch.compiler.is_compiling() or torch.jit.is_tracing():
+        return False
+    return isinstance(x, torch.Tensor)
+
+
+def _bf16_round(tensor: torch.Tensor) -> torch.Tensor:
+    """Round to BF16 and return the exactly representable FP32 value."""
+    return tensor.to(torch.bfloat16).to(torch.float32)
+
+
 class HalfPrecisionLinear(nn.Module):
     """FP16 or BF16 Linear projection that preserves caller activation dtype at boundaries."""
 
@@ -354,8 +386,35 @@ class HalfPrecisionLinear(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         orig_dtype = x.dtype
+        if _emulate_bf16_on_cpu(x, self.qweight.dtype):
+            bias = None if self.bias is None else _bf16_round(self.bias)
+            out = F.linear(_bf16_round(x), _bf16_round(self.qweight), bias)
+            return _bf16_round(out).to(dtype=orig_dtype)
+        return self._native_forward(x)
+
+    def _native_forward(self, x: torch.Tensor) -> torch.Tensor:
+        orig_dtype = x.dtype
         x_half = x.to(dtype=self.qweight.dtype)
         out = F.linear(x_half, self.qweight, self.bias)
+        return out.to(dtype=orig_dtype)
+
+    def forward_chunked(self, x: torch.Tensor) -> torch.Tensor:
+        """Memory-bounded evaluation; identical math to :meth:`forward`.
+
+        ``chunked_quantized_forwards`` installs this method as the instance
+        ``forward``, so the non-emulated path must not call ``self.forward``.
+        """
+        if not _emulate_bf16_on_cpu(x, self.qweight.dtype):
+            return self._native_forward(x)
+        orig_dtype = x.dtype
+        bias = None if self.bias is None else _bf16_round(self.bias)
+
+        def _dequant_rows(start: int, end: int) -> torch.Tensor:
+            return _bf16_round(self.qweight[start:end])
+
+        out = _chunked_linear(
+            _bf16_round(x), self.out_features, _dequant_rows, bias, post=_bf16_round
+        )
         return out.to(dtype=orig_dtype)
 
 
@@ -407,6 +466,22 @@ class HalfPrecisionConv2d(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         orig_dtype = x.dtype
+        if _emulate_bf16_on_cpu(x, self.qweight.dtype):
+            bias = None if self.bias is None else _bf16_round(self.bias)
+            out = F.conv2d(
+                _bf16_round(x),
+                _bf16_round(self.qweight),
+                bias,
+                stride=self.stride,
+                padding=self.padding,
+                dilation=self.dilation,
+                groups=self.groups,
+            )
+            return _bf16_round(out).to(orig_dtype)
+        return self._native_forward(x)
+
+    def _native_forward(self, x: torch.Tensor) -> torch.Tensor:
+        orig_dtype = x.dtype
         out = F.conv2d(
             x.to(self.qweight.dtype),
             self.qweight,
@@ -415,6 +490,34 @@ class HalfPrecisionConv2d(nn.Module):
             padding=self.padding,
             dilation=self.dilation,
             groups=self.groups,
+        )
+        return out.to(orig_dtype)
+
+    def forward_chunked(self, x: torch.Tensor) -> torch.Tensor:
+        """Memory-bounded evaluation; identical math to :meth:`forward`.
+
+        Installed as the instance ``forward`` by ``chunked_quantized_forwards``,
+        so the non-emulated path must not call ``self.forward``.
+        """
+        if not _emulate_bf16_on_cpu(x, self.qweight.dtype):
+            return self._native_forward(x)
+        orig_dtype = x.dtype
+        bias = None if self.bias is None else _bf16_round(self.bias)
+
+        def _dequant_channels(start: int, end: int) -> torch.Tensor:
+            return _bf16_round(self.qweight[start:end])
+
+        out = _chunked_conv2d(
+            _bf16_round(x),
+            self.out_channels,
+            _dequant_channels,
+            bias,
+            self.stride,
+            self.padding,
+            self.dilation,
+            self.groups,
+            self.kernel_size,
+            post=_bf16_round,
         )
         return out.to(orig_dtype)
 

@@ -72,15 +72,9 @@ def test_half_precision_linear_preserves_boundary_dtype(scheme: QuantScheme) -> 
     assert q.qweight.dtype is expected_dtype
 
     x = torch.randn(4, 64)
-    if scheme == QuantScheme.FP16:
-        out = q(x)
-        assert out.dtype == torch.float32
-        _assert_close(lin(x), out, min_cosine=0.999)
-    else:
-        # Do not execute a CPU BF16 GEMM. PyTorch's BF16 kernel dispatch traps
-        # with STATUS_ILLEGAL_INSTRUCTION on some CI runner CPUs. The forward
-        # implementation is dtype-agnostic and is exercised by the FP16 case.
-        assert q.qweight.dtype is torch.bfloat16
+    out = q(x)
+    assert out.dtype == torch.float32
+    _assert_close(lin(x), out, min_cosine=0.999)
     assert q.effective_parameter_bytes() == 64 * 32 * 2 + 32 * 2
     assert q.estimate_flops([(4, 64)]) == 2.0 * 4 * 64 * 32
     assert q.estimate_flops([]) == 2.0 * 1 * 64 * 32
@@ -736,3 +730,205 @@ def test_chunked_quantized_forwards_processes_shared_leaf_once() -> None:
     # Patching twice would install two list entries and the second
     # restoration would raise KeyError; a clean exit proves dedup.
     assert "forward" not in q.__dict__
+
+
+# ---------------------------------------------------------------------------
+# CPU BF16 evaluation must never reach ATen's BF16 GEMM/Conv dispatch
+# (STATUS_ILLEGAL_INSTRUCTION, 0xc000001d, on some Windows CI CPUs).
+# ---------------------------------------------------------------------------
+
+
+def _reference_bf16_linear(
+    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None
+) -> torch.Tensor:
+    """FP32 contraction of BF16-rounded operands, output rounded to BF16."""
+    rounded = lambda t: t.to(torch.bfloat16).to(torch.float32)  # noqa: E731
+    out = F.linear(rounded(x), rounded(weight), None if bias is None else rounded(bias))
+    return rounded(out)
+
+
+def _forbid_bf16_kernels(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Replace ``F.linear``/``F.conv2d`` with wrappers that reject BF16 operands."""
+    calls: list[str] = []
+    real_linear, real_conv = F.linear, F.conv2d
+
+    def guard(name: str, real):
+        def wrapped(*args, **kwargs):
+            for value in (*args, *kwargs.values()):
+                if isinstance(value, torch.Tensor):
+                    assert value.dtype is not torch.bfloat16, f"{name} received bfloat16"
+            calls.append(name)
+            return real(*args, **kwargs)
+
+        return wrapped
+
+    monkeypatch.setattr(F, "linear", guard("linear", real_linear))
+    monkeypatch.setattr(F, "conv2d", guard("conv2d", real_conv))
+    return calls
+
+
+@pytest.mark.parametrize("bias", [True, False])
+@pytest.mark.parametrize("in_dtype", [torch.float32, torch.bfloat16])
+def test_bf16_linear_cpu_forward_never_dispatches_bf16_gemm(
+    monkeypatch: pytest.MonkeyPatch, bias: bool, in_dtype: torch.dtype
+) -> None:
+    torch.manual_seed(60)
+    lin = nn.Linear(48, 24, bias=bias)
+    q = HalfPrecisionLinear(lin, scheme=QuantScheme.BF16)
+    x = torch.randn(2, 5, 48).to(in_dtype)
+    calls = _forbid_bf16_kernels(monkeypatch)
+
+    out = q(x)
+
+    assert calls == ["linear"]
+    assert out.dtype is in_dtype
+    expected = _reference_bf16_linear(x, q.qweight, q.bias).to(in_dtype)
+    assert torch.equal(out, expected)
+    _assert_close(lin(x.float()), out, min_cosine=0.99)
+
+
+def test_bf16_linear_forward_chunked_matches_forward_in_blocks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    torch.manual_seed(61)
+    q = HalfPrecisionLinear(nn.Linear(32, 40), scheme=QuantScheme.BF16)
+    x = torch.randn(3, 32)
+    whole = q(x)
+    # 32 inputs * 4 bytes = 128 B per row; a 512 B budget forces 4-row blocks.
+    monkeypatch.setattr(quant_ops, "_DEQUANT_CHUNK_BYTES", 512)
+    calls = _forbid_bf16_kernels(monkeypatch)
+
+    chunked = q.forward_chunked(x)
+
+    assert len(calls) == 10
+    assert chunked.dtype is torch.float32
+    assert torch.equal(chunked, whole)
+
+    zero_rows = HalfPrecisionLinear(nn.Linear(32, 0), scheme=QuantScheme.BF16)
+    assert zero_rows.forward_chunked(x).shape == (3, 0)
+
+
+def test_bf16_conv2d_cpu_forward_never_dispatches_bf16_conv(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    torch.manual_seed(62)
+    conv = nn.Conv2d(8, 16, kernel_size=3, stride=2, padding=1)
+    q = HalfPrecisionConv2d(conv, scheme=QuantScheme.BF16)
+    x = torch.randn(2, 8, 12, 12)
+    calls = _forbid_bf16_kernels(monkeypatch)
+
+    out = q(x)
+
+    assert calls == ["conv2d"]
+    assert out.dtype is torch.float32
+    rounded = lambda t: t.to(torch.bfloat16).to(torch.float32)  # noqa: E731
+    expected = rounded(
+        F.conv2d(
+            rounded(x),
+            rounded(q.qweight),
+            rounded(q.bias),
+            stride=q.stride,
+            padding=q.padding,
+            dilation=q.dilation,
+            groups=q.groups,
+        )
+    )
+    assert torch.equal(out, expected)
+    _assert_close(conv(x), out, min_cosine=0.99)
+
+
+@pytest.mark.parametrize("groups", [1, 4])
+def test_bf16_conv2d_forward_chunked_matches_forward_in_blocks(
+    monkeypatch: pytest.MonkeyPatch, groups: int
+) -> None:
+    torch.manual_seed(63)
+    conv = nn.Conv2d(8, 16, kernel_size=3, padding=1, groups=groups, bias=False)
+    q = HalfPrecisionConv2d(conv, scheme=QuantScheme.BF16)
+    x = torch.randn(2, 8, 6, 6)
+    whole = q(x)
+    monkeypatch.setattr(quant_ops, "_DEQUANT_CHUNK_BYTES", 256)
+    calls = _forbid_bf16_kernels(monkeypatch)
+
+    chunked = q.forward_chunked(x)
+
+    assert len(calls) > 1
+    assert torch.equal(chunked, whole)
+
+
+def test_bf16_zero_output_channels_keep_the_chunked_shape() -> None:
+    conv = nn.Conv2d(4, 4, kernel_size=3, padding=1)
+    q = HalfPrecisionConv2d(conv, scheme=QuantScheme.BF16)
+    q.out_channels = 0
+    q.qweight = q.qweight[:0]
+    q.bias = None
+    out = q.forward_chunked(torch.randn(1, 4, 5, 5))
+    assert out.shape == (1, 0, 5, 5)
+    assert out.dtype is torch.float32
+
+
+@pytest.mark.parametrize("tracing_flag", ["compile", "jit_trace"])
+def test_bf16_export_and_trace_paths_keep_native_bf16(
+    monkeypatch: pytest.MonkeyPatch, tracing_flag: str
+) -> None:
+    """Export/trace keeps the BF16 graph; the stub means no native BF16 kernel runs."""
+    seen: list[tuple[str, torch.dtype]] = []
+
+    def record(name: str):
+        def stub(x, weight, *args, **kwargs):
+            seen.append((name, weight.dtype))
+            return torch.zeros(1)
+
+        return stub
+
+    monkeypatch.setattr(F, "linear", record("linear"))
+    monkeypatch.setattr(F, "conv2d", record("conv2d"))
+    if tracing_flag == "compile":
+        monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    else:
+        monkeypatch.setattr(torch.jit, "is_tracing", lambda: True)
+
+    lin = HalfPrecisionLinear(nn.Linear(4, 4), scheme=QuantScheme.BF16)
+    conv = HalfPrecisionConv2d(nn.Conv2d(2, 2, 1), scheme=QuantScheme.BF16)
+    lin(torch.randn(1, 4))
+    lin.forward_chunked(torch.randn(1, 4))
+    conv(torch.randn(1, 2, 3, 3))
+    conv.forward_chunked(torch.randn(1, 2, 3, 3))
+
+    assert seen == [
+        ("linear", torch.bfloat16),
+        ("linear", torch.bfloat16),
+        ("conv2d", torch.bfloat16),
+        ("conv2d", torch.bfloat16),
+    ]
+
+
+def test_fp16_forward_chunked_delegates_to_forward() -> None:
+    torch.manual_seed(64)
+    q = HalfPrecisionLinear(nn.Linear(16, 8), scheme=QuantScheme.FP16)
+    conv = HalfPrecisionConv2d(nn.Conv2d(2, 4, 3), scheme=QuantScheme.FP16)
+    x = torch.randn(2, 16)
+    img = torch.randn(1, 2, 5, 5)
+    assert torch.equal(q.forward_chunked(x), q(x))
+    assert torch.equal(conv.forward_chunked(img), conv(img))
+
+
+def test_bf16_planned_model_remains_torch_scriptable() -> None:
+    """``torch.jit.script`` of a BF16-planned model must keep working.
+
+    The eager emulation predicate uses runtime checks that TorchScript cannot
+    represent (``type(x) is torch.Tensor`` raised ``builtin cannot be used as a
+    value``); scripting is a supported ingestion surface, so a scripted BF16
+    module must keep the native BF16 ``aten::linear`` in its module graph.
+    """
+    torch.manual_seed(77)
+    lin = nn.Linear(16, 8)
+    q = HalfPrecisionLinear(lin, scheme=QuantScheme.BF16)
+    scripted = torch.jit.script(q)
+    x = torch.randn(4, 16)
+    with torch.no_grad():
+        ref = q(x)
+        out = scripted(x)
+    torch.testing.assert_close(out, ref)
+    # The scripted module's live branch is the native BF16 linear (scripted
+    # execution happens on hosts where the native kernel is valid).
+    assert "aten::linear" in str(scripted.graph)
