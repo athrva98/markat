@@ -1013,9 +1013,9 @@ def _branch_and_bound(
         )
         if expansions == 1:
             root_bound = fast_lower
-        if zero_budget or (
-            (expansions - 1) & 0xFF == 0 and time.process_time() > deadline
-        ):
+        if zero_budget:
+            # A zero budget means greedy immediately (documented contract):
+            # there is no budget to evaluate even the root relaxation.
             timed_out = True
             return
         if fast_lower >= best_total - TIE_EPS:
@@ -1029,6 +1029,14 @@ def _branch_and_bound(
         if expansions == 1:
             root_bound = lower
         if lower >= best_total - TIE_EPS:
+            return
+        # The budget gates EXPANSIONS, never the root relaxation: the root
+        # Lagrangian bound is deterministic, decisive, and O(nodes + edges),
+        # so it must run before any fallback is considered — on a slower host
+        # the setup may have consumed the budget, but the root bound still
+        # closes these islands exactly.
+        if (expansions - 1) & 0xFF == 0 and time.process_time() > deadline:
+            timed_out = True
             return
         owner = choose_class(eff_cost)
         if owner < 0:  # pragma: no cover - undecided > 0 guarantees a class

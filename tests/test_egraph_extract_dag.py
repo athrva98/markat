@@ -1463,3 +1463,75 @@ def test_rust_marshalling_rejects_malformed_islands() -> None:
         module.extract_dag(2, [0], [1.0], [[7]], [[7]], [1], 500, 0.02)
     with pytest.raises(ValueError, match="root references unknown e-class 9"):
         module.extract_dag(2, [0], [1.0], [[]], [[]], [9], 500, 0.02)
+
+
+_fake_clock_origin = [0.0]
+
+
+@pytest.mark.parametrize("engine", ENGINE_NAMES)
+def test_root_relaxation_runs_before_any_fallback(engine: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A positive budget must always evaluate the root Lagrangian relaxation.
+
+    The CI runner that motivated this test runs slower cores: setup (the
+    dominator fixpoint and dominance pruning on a 482-class island) consumed
+    the whole 20 ms budget before the old expansion-1 budget check fired, so
+    the solver returned greedy without ever evaluating the root bound that
+    closes these islands exactly. The budget gates EXPANSIONS — the root
+    relaxation always runs when any positive budget remains.
+
+    The slow host is simulated by a clock that advances 100x real time (a
+    fine-grained process clock on a CPU where the solver's setup costs 100x
+    more) — deterministic on any OS, unlike relying on clock granularity.
+    """
+    import time as time_module
+
+    import markat.egraph.extract as extract_module
+
+    real_process_time = time_module.process_time
+    monkeypatch.setattr(
+        extract_module.time,
+        "process_time",
+        lambda: (real_process_time() - _fake_clock_origin[0]) * 100.0,
+    )
+
+    eg = _engine(engine)
+    root = _chained_transformer_graph(eg, layers=24, fanout=3)
+    island = build_island(eg, _layer_costs, [root])
+    _fake_clock_origin[0] = real_process_time()
+    expected_total = 24 * (1000.0 + 3 * 10.0 + 2.0)
+
+    if engine == "rust":
+        selection, mode, exact, total, bound, _greedy = _rust_solve(
+            island, 1e-9, MAX_EXACT_NODES
+        )
+        assert mode == "exact"
+        assert exact is True
+        assert total == pytest.approx(expected_total, abs=1e-12)
+    else:
+        solution = solve_island(island, budget_seconds=1e-9)
+        assert solution.mode == "exact"
+        assert solution.exact is True
+        assert solution.total == pytest.approx(expected_total, abs=1e-12)
+        assert solution.bound == pytest.approx(expected_total, abs=1e-9)
+
+
+@pytest.mark.parametrize("engine", ENGINE_NAMES)
+def test_zero_budget_still_falls_back_to_greedy_immediately(engine: str) -> None:
+    """budget_seconds == 0 means greedy immediately (documented contract)."""
+    eg = _engine(engine)
+    root = _chained_transformer_graph(eg, layers=24, fanout=3)
+    island = build_island(eg, _layer_costs, [root])
+    expected_total = 24 * (1000.0 + 3 * 10.0 + 2.0)
+
+    if engine == "rust":
+        _selection, mode, exact, total, _bound, _greedy = _rust_solve(
+            island, 0.0, MAX_EXACT_NODES
+        )
+        assert mode == "greedy"
+        assert exact is False
+        assert total == pytest.approx(expected_total, abs=1e-12)
+    else:
+        solution = solve_island(island, budget_seconds=0.0)
+        assert solution.mode == "greedy"
+        assert solution.exact is False
+        assert solution.total == pytest.approx(expected_total, abs=1e-12)

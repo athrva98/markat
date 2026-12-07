@@ -1115,9 +1115,9 @@ impl<'a> Search<'a> {
         if self.expansions == 1 {
             self.root_bound = fast_lower;
         }
-        if self.zero_budget
-            || ((self.expansions - 1) & 0xFF == 0 && Instant::now() >= self.deadline)
-        {
+        if self.zero_budget {
+            // A zero budget means greedy immediately (documented contract):
+            // there is no budget to evaluate even the root relaxation.
             self.timed_out = true;
             return;
         }
@@ -1141,6 +1141,15 @@ impl<'a> Search<'a> {
             self.root_bound = lower;
         }
         if lower >= self.best_total - TIE_EPS {
+            return;
+        }
+        // The budget gates EXPANSIONS, never the root relaxation: the root
+        // Lagrangian bound is deterministic, decisive, and O(nodes + edges),
+        // so it must run before any fallback is considered — on a slower host
+        // the setup may have consumed the budget, but the root bound still
+        // closes these islands exactly.
+        if (self.expansions - 1) & 0xFF == 0 && Instant::now() >= self.deadline {
+            self.timed_out = true;
             return;
         }
         let Some(owner) = self.choose_class(&eff_cost) else {
