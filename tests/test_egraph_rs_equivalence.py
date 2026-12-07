@@ -1578,3 +1578,33 @@ def test_rust_extension_rejects_unknown_class_ids() -> None:
     assert graph.canonical(cid) == cid
     assert graph.saturate([], 8, 2500) == []
     assert graph.saturate_step([], 2500) is None
+
+
+def test_seeded_fuzz_exercises_every_new_rule() -> None:
+    """The generated tail must actually fire each MKT-205 rule on both engines.
+
+    Without this, a regression in the generator or a rule guard could silently
+    turn the seeded fuzz into a no-op for one of the new rules while both
+    engines stay trivially equal.
+    """
+    new_rules = {
+        "concat_matmul_fuse",
+        "concat_matmul_split",
+        "matmul_concat_fuse",
+        "slice_matmul",
+        "conv2d_1x1_to_matmul",
+        "conv2d_1x1_bias_to_matmul",
+    }
+    fired = {name: set() for name in ["python"] + (["rust"] if HAVE_RS else [])}
+    for seed in range(12):
+        ops = _random_script(seed)
+        for name in fired:
+            engine = _engine(name)
+            _build_from_script(engine, ops)
+            rules = [RULES[rule_name] for rule_name in ALL_RULE_NAMES]
+            triggered = engine.saturate(
+                rules, max_iterations=_PROD_ITERATIONS, node_limit=_PROD_NODE_LIMIT
+            )
+            fired[name].update(rule for rule in triggered if rule in new_rules)
+    for name, rules in fired.items():
+        assert rules == new_rules, (name, sorted(new_rules - rules))
