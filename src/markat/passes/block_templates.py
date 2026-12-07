@@ -679,19 +679,40 @@ def _isomorphic(
         # Only already-mapped neighbours are comparable. Every remaining edge is
         # checked when its other endpoint is assigned, so skipping unmapped ones
         # here cannot hide a mismatch. Both sides are expressed in right-side
-        # identities so the signatures are directly comparable.
-        return sorted(
-            (position, left_to_right[neighbor])
-            for position, neighbor in edges
-            if neighbor in left_to_right
+        # identities so the signatures are directly comparable. The sort key is
+        # the argument position together with the neighbour's structural
+        # colour — never the identity itself: a value can fan out to several
+        # consumers at one position (MKT-207), and the mapped identities
+        # (``fx.Node`` on runtimes that give them no ordering, ``_Port``) must
+        # never be compared with ``<``. The colour is a plain string shared by
+        # corresponding nodes of isomorphic views, so same-position edges are
+        # ordered identically on both sides regardless of construction order;
+        # stable sorting keeps list order when position and colour both tie.
+        # That tie fallback is a conservative false negative — the block is
+        # left ungrouped and falls back to per-block saturation — never a
+        # wrong bijection.
+        keyed = sorted(
+            (
+                (position, neighbor, left_to_right[neighbor])
+                for position, neighbor in edges
+                if neighbor in left_to_right
+            ),
+            key=lambda entry: (entry[0], left.colors[entry[1]]),
         )
+        return [(position, mapped) for position, _neighbor, mapped in keyed]
 
     def _right_signature(edges: Iterable[tuple[str, Any]]) -> list[tuple[str, Any]]:
-        return sorted(
-            (position, left_to_right[right_to_left[neighbor]])
-            for position, neighbor in edges
-            if neighbor in right_to_left
+        # See ``_left_signature``: position plus neighbour colour is the only
+        # sort key (MKT-207).
+        keyed = sorted(
+            (
+                (position, neighbor, left_to_right[right_to_left[neighbor]])
+                for position, neighbor in edges
+                if neighbor in right_to_left
+            ),
+            key=lambda entry: (entry[0], right.colors[entry[1]]),
         )
+        return [(position, mapped) for position, _neighbor, mapped in keyed]
 
     def _consistent(left_key: Any, right_key: Any) -> bool:
         # Candidates are pre-filtered to the same colour class by ``by_color``.
