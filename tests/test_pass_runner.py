@@ -794,6 +794,8 @@ def test_egraph_reemits_surviving_contiguous_call(
 
     The standard rule set folds every ``contiguous`` into its input, so this
     emitter branch can only be reached by a pluggable rule set that keeps it.
+    The contiguous feeds a registry-known consumer: since MKT-210 a contiguous
+    with an opaque consumer never reaches the e-graph at all.
     """
     rules = [
         rule
@@ -806,9 +808,10 @@ def test_egraph_reemits_surviving_contiguous_call(
     graph = fx.Graph()
     x = graph.placeholder("x")
     contiguous = graph.call_method("contiguous", (x,))
+    neg_of_contiguous = graph.call_function(operator.neg, (contiguous,))
     neg = graph.call_function(operator.neg, (x,))
     double_neg = graph.call_function(operator.neg, (neg,))
-    graph.output((contiguous, double_neg))
+    graph.output((neg_of_contiguous, double_neg))
     gm = fx.GraphModule(root, graph)
     sample = torch.randn(4, 8)
     with torch.no_grad():

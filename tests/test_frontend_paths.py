@@ -154,3 +154,110 @@ def test_ingest_falls_back_to_torch_export_and_raises_without_inputs(
     gm = ingest_model(model, example_inputs=(x,))
     with torch.no_grad():
         assert torch.allclose(model(x), gm(x), atol=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# MKT-210: .contiguous() upstream of an opaque custom op is load-bearing
+# ---------------------------------------------------------------------------
+
+#: Minimal opaque plugin op (field shape: custom autograd/TRT-plugin kernel
+#: reached through ``call_function`` and absent from the ops registry). Its
+#: contract mirrors raw-pointer consumers: the input must be contiguous,
+#: exactly like plugin kernels that call ``.view(...)`` or hand the data
+#: pointer to a backend implementation.
+_FIELD_PLUGIN_LIB = torch.library.Library("markat_field_plugin_paths", "DEF")
+_FIELD_PLUGIN_LIB.define("opaque_field_plugin(Tensor x) -> Tensor")
+
+
+@torch.library.impl("markat_field_plugin_paths::opaque_field_plugin", "CPU")
+def _opaque_field_plugin_cpu(x: torch.Tensor) -> torch.Tensor:
+    if not x.is_contiguous():
+        raise ValueError(
+            "opaque_field_plugin: raw-pointer precondition violated (input not contiguous)"
+        )
+    return x + 1.0
+
+
+@torch.library.register_fake("markat_field_plugin_paths::opaque_field_plugin")
+def _opaque_field_plugin_fake(x: torch.Tensor) -> torch.Tensor:
+    return torch.empty_like(x)
+
+
+def _contiguous_nodes(gm: fx.GraphModule) -> list[fx.Node]:
+    """Every contiguous spelling surviving in ``gm`` (method and ATen forms)."""
+    return [
+        node
+        for node in gm.graph.nodes
+        if (node.op == "call_method" and node.target == "contiguous")
+        or (node.op == "call_function" and "contiguous" in str(node.target))
+    ]
+
+
+class _OpaquePluginModel(nn.Module):
+    """``x.transpose(1, 2).contiguous()`` feeding the opaque plugin op."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        t = x.transpose(1, 2)
+        c = t.contiguous()
+        return torch.ops.markat_field_plugin_paths.opaque_field_plugin(c)
+
+
+def test_contiguous_upstream_of_opaque_op_is_load_bearing() -> None:
+    """MKT-210: the simplify pipeline must not elide contiguous before an opaque op.
+
+    The algebraic rule set folds ``contiguous(x) == x`` and cost-based
+    extraction then drops the materializing copy. For an opaque consumer that
+    observes memory layout the copy is load-bearing: eliding it silently hands
+    the plugin op a strided view, breaking ``.view(...)``/raw-pointer
+    preconditions inside the op (field report: silent value corruption, not a
+    crash). The exported graph must still contain the contiguous node, and the
+    op must receive a contiguous tensor at execution.
+    """
+    torch.manual_seed(75)
+    model = _OpaquePluginModel().eval()
+    x = torch.randn(2, 8, 4)
+    config = SimplificationConfig(
+        algebraic=AlgebraicConfig(enabled=True),
+        quantization=QuantizationConfig(enabled=False),
+    )
+
+    gm, report = markat.simplify(model, example_inputs=(x,), config=config)
+
+    assert len(_contiguous_nodes(gm)) == 1
+    with torch.no_grad():
+        out = gm(x)
+    assert torch.allclose(model(x), out, atol=1e-6)
+
+
+def test_contiguous_with_registry_consumer_still_elides() -> None:
+    """MKT-210 negative control: layout-transparent consumers keep the elision.
+
+    The opaque-consumer gate must not over-correct: the same
+    ``transpose().contiguous()`` feeding a registry-known (layout-transparent)
+    ``nn.Linear`` is still redundant and must be optimized away.
+    """
+    torch.manual_seed(76)
+
+    class RegistryConsumerModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.linear = nn.Linear(8, 4, bias=False)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            t = x.transpose(1, 2)
+            c = t.contiguous()
+            return self.linear(c)
+
+    model = RegistryConsumerModel().eval()
+    x = torch.randn(2, 8, 4)
+    config = SimplificationConfig(
+        algebraic=AlgebraicConfig(enabled=True),
+        quantization=QuantizationConfig(enabled=False),
+    )
+
+    gm, report = markat.simplify(model, example_inputs=(x,), config=config)
+
+    assert len(_contiguous_nodes(gm)) == 0
+    with torch.no_grad():
+        out = gm(x)
+    assert torch.allclose(model(x), out, atol=1e-6)

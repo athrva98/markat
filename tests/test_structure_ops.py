@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 
+import pytest
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -16,6 +17,19 @@ from markat.structure.ops import (
     BlockSparseSDPAFunction,
     DecomposedFastAttention,
 )
+
+def _device_params() -> list[str]:
+    """Devices the buffer-device contract is parametrized over.
+
+    Same dynamic-list pattern as the engine parametrization in
+    ``test_block_templates.py`` and the MHA specialization suite: the cuda
+    param is appended only when a CUDA device exists, with no skip markers.
+    The cpu param pins the device-following contract on CPU-only CI.
+    """
+    devices = ["cpu"]
+    if torch.cuda.is_available():
+        devices.append("cuda")
+    return devices
 
 
 def _projections(dim: int = 64) -> tuple[nn.Linear, nn.Linear, nn.Linear, nn.Linear]:
@@ -202,3 +216,47 @@ def test_block_diagonal_linear_with_and_without_bias() -> None:
     assert with_bias.estimate_flops([(3, 8)]) == 2 * 3 * 2 * 4 * 4
     assert with_bias.estimate_flops([]) == 2 * 2 * 4 * 4
     assert without_bias.bias is None
+
+
+def _sliding_window_sdpa_analysis(seq: int = 192, block: int = 32, window: int = 20):
+    """Block-sparse SDPA analysis with partial active tiles (local additive mask)."""
+    idx = torch.arange(seq)
+    keep = (idx.unsqueeze(1) - idx.unsqueeze(0)).abs() <= window
+    analysis = analyze_attention_mask(
+        keep,
+        source="sdpa",
+        block_size_q=block,
+        block_size_kv=block,
+        min_block_sparsity=0.25,
+    )
+    return analysis, keep
+
+
+@pytest.mark.parametrize("device", _device_params())
+def test_block_sparse_sdpa_function_buffers_follow_query_device(device: str) -> None:
+    """MKT-209: the parameterless BlockSparseSDPAFunction follows the runtime device.
+
+    This module has no parameters, so its block-CSR schedule buffers
+    materialize on CPU at construction. Executing on another device (field
+    runtime: CUDA) used to feed SDPA a cpu ``attn_mask`` against cuda queries
+    and crash; the forward must relocate the buffers to the query device.
+    """
+    torch.manual_seed(166)
+    analysis, keep = _sliding_window_sdpa_analysis()
+    assert analysis.local_additive_mask is not None
+    fn = BlockSparseSDPAFunction(analysis).eval()
+    dev = torch.device(device)
+    q = torch.randn(2, 4, analysis.seq_q, 16, device=dev)
+
+    # Float additive reference (0 attend, -inf masked); built explicitly in
+    # float32 because bool-mask SDPA uses keep semantics (True == attend).
+    additive = torch.zeros_like(keep, dtype=torch.float32).masked_fill_(
+        ~keep.bool(), float("-inf")
+    )
+    with torch.no_grad():
+        ref = F.scaled_dot_product_attention(q, q, q, attn_mask=additive.to(dev))
+        out = fn(q, q, q)
+    assert torch.allclose(ref, out, atol=1e-5)
+    # After forward, the schedule buffers sit on the executing device.
+    assert fn.kv_block_indices.device == q.device
+    assert fn.local_additive_mask.device == q.device

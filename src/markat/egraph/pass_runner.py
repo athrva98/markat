@@ -55,6 +55,25 @@ _ACCEPTED_KWARGS: dict[str, frozenset[str]] = {
 }
 
 
+def _is_load_bearing_contiguous(node: fx.Node, modules: dict[str, nn.Module]) -> bool:
+    """True when ``node`` is a ``contiguous`` call an opaque consumer observes.
+
+    ``contiguous`` is the only lifted op whose output materializes a fresh
+    memory layout: the algebraic rule set folds ``contiguous(x) == x`` and
+    cost-based extraction then drops the copy. That folding is
+    value-preserving only when every consumer is registry-known
+    (layout-transparent). An opaque consumer -- a call_function/call_module
+    target outside the ops registry, such as a custom autograd/TRT plugin op
+    reading raw pointers or calling ``.view`` -- observes the input's memory
+    layout, so the materialization is load-bearing and the node must never be
+    lifted into the e-graph, where it would be folded away (MKT-210).
+    """
+    descriptor = lookup_op(node, modules if node.op == "call_module" else None)
+    if descriptor is None or descriptor.name != "contiguous":
+        return False
+    return any(not _is_algebraic_node(user, modules) for user in node.users)
+
+
 def _is_algebraic_node(node: fx.Node, modules: dict[str, nn.Module]) -> bool:
     """Return True when `node` lifts into a canonical algebraic e-graph op.
 
@@ -642,6 +661,10 @@ def run_egraph_simplification(
 
         if (
             not _is_algebraic_node(node, modules)
+            # A contiguous call feeding an opaque consumer is load-bearing:
+            # lifting it would let ``contiguous(x) == x`` fold away the
+            # materialization the consumer's layout contract depends on.
+            or _is_load_bearing_contiguous(node, modules)
             or (restrict_nodes is not None and node not in restrict_nodes)
         ):
             scalar_val: float | None = None
