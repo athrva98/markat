@@ -6,6 +6,19 @@ All notable changes to Markat are documented here. This project follows
 
 ## [Unreleased]
 
+### Fixed
+- Eager CPU evaluation of BF16 `HalfPrecisionLinear` / `HalfPrecisionConv2d` no
+  longer dispatches PyTorch's native BF16 GEMM/Conv, which raised
+  `STATUS_ILLEGAL_INSTRUCTION` (`0xc000001d`) on a Windows CI runner
+  (`tests/test_planner.py::test_unfiltered_bf16_candidate_would_have_been_planned`,
+  `torch==2.13.0+cpu`). Operands and the output are rounded to BF16 exactly as
+  the kernel rounds them and the contraction runs in FP32 (the BF16 kernels'
+  accumulator). Tracing, `torch.compile`, and ONNX export keep the native BF16
+  graph, so exported models still contain a BF16 `Gemm`. Both modules gain a
+  memory-bounded `forward_chunked`.
+- CI now records the host CPU model on every test job so a host-bound crash can
+  be tied to an ISA.
+
 ### Added
 - Minimum-cost acyclic DAG extraction with **single payment**: a shared
   e-class is costed once regardless of fanout, so a shared `QKV` projection or

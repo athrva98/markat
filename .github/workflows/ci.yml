@@ -41,6 +41,17 @@ jobs:
           cache: pip
           cache-dependency-path: pyproject.toml
 
+      - name: Record host CPU
+        shell: bash
+        run: |
+          # An illegal-instruction crash is host-bound; the failing runner's CPU
+          # must be in the log so the crash can be tied to an ISA.
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            powershell -NoProfile -Command "Get-CimInstance Win32_Processor | Select-Object Name,Manufacturer,Caption,NumberOfLogicalProcessors | Format-List"
+          else
+            lscpu | grep -E "Model name|Vendor ID|Flags"
+          fi
+
       - name: Install CPU-only PyTorch
         run: |
           python -m pip install --upgrade pip

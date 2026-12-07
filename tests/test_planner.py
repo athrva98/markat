@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import onnx
+import pytest
 import torch
 import torch.fx as fx
 import torch.nn as nn
@@ -233,8 +234,27 @@ def test_default_pipeline_refuses_to_plan_bf16_and_exports_cleanly() -> None:
     )
 
 
-def test_unfiltered_bf16_candidate_would_have_been_planned() -> None:
-    """Pin the A4 scenario: this model does reach a BF16 decision without the filter."""
+def test_unfiltered_bf16_candidate_would_have_been_planned(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pin the A4 scenario: this model does reach a BF16 decision without the filter.
+
+    Evaluating the BF16 candidate on CPU must never hand a ``bfloat16`` tensor
+    to ATen's GEMM: that dispatch raised ``STATUS_ILLEGAL_INSTRUCTION``
+    (``0xc000001d``) on a Windows CI runner.
+    """
+    real_linear = torch.nn.functional.linear
+    bf16_operands: list[str] = []
+    calls: list[int] = []
+
+    def guarded_linear(*args, **kwargs):
+        calls.append(1)
+        for value in (*args, *kwargs.values()):
+            if isinstance(value, torch.Tensor) and value.dtype is torch.bfloat16:
+                bf16_operands.append("bfloat16")
+        return real_linear(*args, **kwargs)
+
+    monkeypatch.setattr(torch.nn.functional, "linear", guarded_linear)
     model, x, cal = _single_linear_setup()
     cfg = _planner_only_config(min_sqnr_db=50.0)
     # Emulate the pre-fix default list directly; construction already filtered it.
@@ -247,3 +267,5 @@ def test_unfiltered_bf16_candidate_would_have_been_planned() -> None:
     planned = gm.get_submodule("fc")
     assert isinstance(planned, HalfPrecisionLinear)
     assert planned.scheme == QuantScheme.BF16
+    assert calls
+    assert bf16_operands == []
