@@ -46,6 +46,34 @@ fn brute_force(island: &Island) -> f64 {
     }
     let mut selection = vec![None; island.num_classes];
     let mut best = f64::INFINITY;
+    fn is_acyclic(island: &Island, selection: &[Option<usize>]) -> bool {
+        // Kahn: peel classes with no unpeeled parent until none remain; a
+        // residue means a closed cycle inside the selected set.
+        let mut indegree = vec![0usize; island.num_classes];
+        let mut parents_of: Vec<Vec<usize>> = vec![Vec::new(); island.num_classes];
+        for (owner, &node_index) in selection.iter().enumerate() {
+            if let Some(n) = node_index {
+                for &child in &island.nodes[n].children {
+                    indegree[owner] += 1;
+                    parents_of[child].push(owner);
+                }
+            }
+        }
+        let mut queue: Vec<usize> = (0..island.num_classes)
+            .filter(|&c| selection[c].is_some() && indegree[c] == 0)
+            .collect();
+        let mut peeled = 0usize;
+        while let Some(class) = queue.pop() {
+            peeled += 1;
+            for &parent in &parents_of[class] {
+                indegree[parent] -= 1;
+                if indegree[parent] == 0 {
+                    queue.push(parent);
+                }
+            }
+        }
+        selection.iter().filter(|s| s.is_some()).count() == peeled
+    }
     fn recurse(
         island: &Island,
         choices: &[Vec<Option<usize>>],
@@ -55,6 +83,9 @@ fn brute_force(island: &Island) -> f64 {
     ) {
         if index == island.num_classes {
             if island.roots.iter().any(|&root| selection[root].is_none()) {
+                return;
+            }
+            if !is_acyclic(island, selection) {
                 return;
             }
             let mut total = 0.0;
@@ -353,10 +384,20 @@ fn random_islands_match_the_exhaustive_oracle() {
                 if owner > 0 {
                     let child_count = 1 + (xorshift(&mut state) % 2) as usize;
                     for _ in 0..child_count {
-                        let child = (xorshift(&mut state) as usize) % owner;
-                        if !children.contains(&child) {
-                            children.push(child);
+                        // Mostly smaller-index (acyclic) but every ~6th child
+                        // may reference owner itself or a LATER class, so the
+                        // random oracle exercises cyclic/self-loop rejection
+                        // exactly like the Python fuzz.
+                        let child = if xorshift(&mut state) % 6 == 0 {
+                            (owner + 1 + (xorshift(&mut state) % 3) as usize)
+                                .min(num_classes.saturating_sub(1))
+                        } else {
+                            (xorshift(&mut state) as usize) % owner
+                        };
+                        if child == owner || children.contains(&child) {
+                            continue;
                         }
+                        children.push(child);
                     }
                 }
                 let costs = [0.0, 1.0, 2.0, 5.0, 9.0];
@@ -372,6 +413,12 @@ fn random_islands_match_the_exhaustive_oracle() {
         let oracle = brute_force(&island);
         let solution = solve_island(&island, 1.0, MAX_EXACT_NODES);
         assert!(solution.exact, "seed {seed} did not close");
+        if oracle.is_infinite() {
+            // Infeasible island (every root option reaches a cycle): the
+            // documented contract is the empty selection costing 0.0.
+            assert_eq!(solution.total, 0.0, "seed {seed}: infeasible island");
+            continue;
+        }
         assert!(
             (solution.total - oracle).abs() <= TIE_EPS,
             "seed {seed}: solver {} oracle {}",
@@ -379,6 +426,78 @@ fn random_islands_match_the_exhaustive_oracle() {
             oracle
         );
     }
+}
+
+fn chained_transformer_island(layers: usize, fanout: usize) -> Island {
+    // Matches `_chained_transformer_graph` in `tests/test_egraph_extract_dag.py`.
+    let mut nodes: Vec<(usize, f64, Vec<usize>)> = vec![(0, 0.0, vec![]), (1, 0.0, vec![])];
+    let mut next = 2usize;
+    let mut x = 0usize;
+    for _ in 0..layers {
+        let projection = next;
+        nodes.push((projection, 1000.0, vec![x, 1]));
+        next += 1;
+        let mut consumers = Vec::new();
+        for _ in 0..fanout {
+            let key = next;
+            let consumer = next + 1;
+            nodes.push((key, 0.0, vec![]));
+            nodes.push((consumer, 10.0, vec![projection, key]));
+            nodes.push((consumer, 600.0, vec![x, 1]));
+            consumers.push(consumer);
+            next += 2;
+        }
+        let mut root = consumers[0];
+        for consumer in consumers.iter().skip(1) {
+            nodes.push((next, 1.0, vec![root, *consumer]));
+            root = next;
+            next += 1;
+        }
+        x = root;
+    }
+    let borrowed: Vec<(usize, f64, &[usize])> = nodes
+        .iter()
+        .map(|(owner, cost, children)| (*owner, *cost, children.as_slice()))
+        .collect();
+    island(next, &borrowed, &[x])
+}
+
+#[test]
+fn chained_islands_under_five_hundred_nodes_solve_exact_within_budget() {
+    for (layers, fanout, expected_nodes) in [(24, 3, 290), (18, 4, 290), (32, 3, 386), (24, 5, 482)]
+    {
+        let island = chained_transformer_island(layers, fanout);
+        assert_eq!(island.nodes.len(), expected_nodes);
+        assert!(island.nodes.len() <= MAX_EXACT_NODES);
+        let expected_total =
+            (layers as f64) * (1000.0 + (fanout as f64) * 10.0 + ((fanout - 1) as f64) * 1.0);
+
+        let start = Instant::now();
+        let solution = solve_island(&island, 0.020, MAX_EXACT_NODES);
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1e3;
+
+        assert_eq!(
+            solution.mode,
+            Mode::Exact,
+            "({layers}, {fanout}) fell back to greedy"
+        );
+        assert!(solution.exact);
+        assert!((solution.total - expected_total).abs() <= TIE_EPS);
+        assert!((solution.bound - expected_total).abs() <= 1e-9);
+        assert!(
+            elapsed_ms < 20.0,
+            "({layers}, {fanout}) took {elapsed_ms:.3} ms >= 20 ms"
+        );
+    }
+}
+
+#[test]
+fn zero_budget_falls_back_to_greedy() {
+    let island = chained_transformer_island(24, 3);
+    let solution = solve_island(&island, 0.0, MAX_EXACT_NODES);
+    assert_eq!(solution.mode, Mode::Greedy);
+    assert!(!solution.exact);
+    assert!(solution.bound <= solution.total);
 }
 
 #[test]

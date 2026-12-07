@@ -6,6 +6,23 @@ All notable changes to Markat are documented here. This project follows
 
 ## [Unreleased]
 
+### Changed
+- Exact DAG extraction now bounds the branch-and-bound with a **Lagrangian
+  relaxation** of the single-payment coupling (`sum x_n <= z_child`, multipliers
+  per parent/child pair), warm-started by bottom-up dual ascent and tightened by
+  projected subgradient ascent, plus mandatory-closure dominator propagation.
+  The bound prices future shared-class activations, so expansive chained
+  islands (e.g. 24 layers x 3-way shared QKV fanout, 290 candidate e-nodes)
+  close with `exact=True` at the root instead of exhausting the 20 ms /
+  250k-expansion budget and returning greedy. Dual values are accumulated with
+  error-free transformations and rounded down, so the bound's dominant
+  residual stays far below the tie epsilon (verified against brute-force
+  optima; not a formal admissibility proof). Implemented identically in
+  `extract_dag.rs` and `extract.py`.
+  Islands above 500 candidate e-nodes and genuinely budget-exhausted searches
+  still fall back to greedy and report `exact=False`; a zero budget falls back
+  immediately.
+
 ### Added
 - Minimum-cost acyclic DAG extraction with **single payment**: a shared
   e-class is costed once regardless of fanout, so a shared `QKV` projection or
