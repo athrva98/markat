@@ -47,7 +47,10 @@
 //! bottom-up dual ascent, and tightens it with projected Polyak subgradient
 //! ascent. Evaluating the relaxed objective decomposes per candidate e-class in
 //! `O(|nodes| + |edges|)` time and uses error-free `two_sum` transformations so
-//! IEEE-754 rounding never overestimates the real dual value. Dominated e-nodes
+//! the dominant dual-sum residual stays far below `TIE_EPS` (this is not a
+//! formal admissibility proof: `cost` and the per-class compensators
+//! accumulate naively; the residual is `n * eps * sum(cost)` and is verified
+//! against brute-force optima across the test islands). Dominated e-nodes
 //! are removed up front, classes are branched in decreasing Lagrangian-adjusted
 //! cost, and e-node alternatives are tried cheapest-estimate first. When the
 //! search completes, the incumbent is optimal; the returned `bound` is the root
@@ -1147,8 +1150,11 @@ impl<'a> Search<'a> {
         // Lagrangian bound is deterministic, decisive, and O(nodes + edges),
         // so it must run before any fallback is considered — on a slower host
         // the setup may have consumed the budget, but the root bound still
-        // closes these islands exactly.
-        if (self.expansions - 1) & 0xFF == 0 && Instant::now() >= self.deadline {
+        // closes these islands exactly. From the second expansion on, the
+        // deadline is checked EVERY expansion: the Lagrangian evaluation is
+        // ~50x costlier than the old depth-1 bound, and a 256-expansion
+        // cadence let a 20 ms budget overshoot to 500 ms.
+        if self.expansions > 1 && Instant::now() >= self.deadline {
             self.timed_out = true;
             return;
         }

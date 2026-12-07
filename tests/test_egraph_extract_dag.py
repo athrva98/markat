@@ -782,6 +782,87 @@ def test_chained_islands_under_five_hundred_nodes_solve_exact_within_budget(
 
 
 @pytest.mark.parametrize("engine", ENGINE_NAMES)
+def test_fano_island_with_exhausted_budget_reports_greedy_not_exact(engine: str) -> None:
+    """A budget-exhausted search takes the timed-out branch: greedy, exact=False.
+
+    The Fano-plane island's Lagrangian relaxation is non-integral, so the root
+    bound cannot close it and the search must branch. With a budget of 1e-9 s
+    the check after the root relaxation fires at the second expansion — this
+    pins the timed-out branch deterministically on every OS and host speed.
+    """
+    import time as time_module
+
+    import markat.egraph.extract as extract_module
+
+    real_clock = time_module.perf_counter
+    monkey = pytest.MonkeyPatch()
+    monkey.setattr(
+        extract_module.time,
+        "process_time",
+        lambda: (real_clock() - _fano_clock_origin[0]) * 100.0,
+    )
+    try:
+        eg = _engine(engine)
+        triples = [
+            (0, 1, 3),
+            (1, 2, 4),
+            (2, 3, 5),
+            (3, 4, 6),
+            (4, 5, 0),
+            (5, 6, 1),
+            (6, 0, 2),
+        ]
+        fac_cost = 10.0 + 1.0 / 3.0
+        nodes: list[tuple[int, float, tuple[int, ...]]] = [(0, 0.0, ())]
+        next_cls = 1
+        prev_root = 0
+        for _stage in range(2):
+            facs = []
+            for _ in range(7):
+                facs.append(next_cls)
+                nodes.append((next_cls, fac_cost, (prev_root,)))
+                next_cls += 1
+            elems = []
+            for elem_idx in range(7):
+                cls_e = next_cls
+                next_cls += 1
+                for t_idx, triple in enumerate(triples):
+                    if elem_idx in triple:
+                        nodes.append((cls_e, 0.1, (facs[t_idx],)))
+                elems.append(cls_e)
+            cur = elems[0]
+            for el in elems[1:]:
+                comb = next_cls
+                next_cls += 1
+                nodes.append((comb, 0.5, (cur, el)))
+                cur = comb
+            prev_root = cur
+        island = _island_from_nodes(next_cls, nodes, (prev_root,))
+
+        _fano_clock_origin[0] = real_clock()
+        if engine == "rust":
+            _selection, mode, exact, total, _bound, _greedy = _rust_solve(
+                island, 1e-9, MAX_EXACT_NODES
+            )
+        else:
+            solution = solve_island(island, budget_seconds=1e-9)
+            mode, exact, total = (
+                solution.mode,
+                solution.exact,
+                solution.total,
+            )
+        assert mode == "greedy"
+        assert exact is False
+        # The greedy fallback is bounded by the tree artifact: never worse.
+        assert total <= 2.0 * (7.0 * fac_cost + 7.0 * 0.1 + 6.0 * 0.5) + 1e-9
+    finally:
+        monkey.undo()
+
+
+_fano_clock_origin = [0.0]
+
+
+@pytest.mark.parametrize("engine", ENGINE_NAMES)
 def test_disjoint_chained_or_branches_solve_exact_via_lagrangian_bound(
     engine: str,
 ) -> None:
@@ -1479,25 +1560,27 @@ def test_root_relaxation_runs_before_any_fallback(engine: str, monkeypatch: pyte
     closes these islands exactly. The budget gates EXPANSIONS — the root
     relaxation always runs when any positive budget remains.
 
-    The slow host is simulated by a clock that advances 100x real time (a
-    fine-grained process clock on a CPU where the solver's setup costs 100x
-    more) — deterministic on any OS, unlike relying on clock granularity.
+    The slow host is simulated by a monotonic high-resolution clock that
+    advances 100x real time (a fine-grained process clock on a CPU where the
+    solver's setup costs 100x more) — deterministic on any OS, unlike relying
+    on clock granularity: ``time.process_time`` ticks at 15.6 ms on Windows,
+    which let the pre-fix code pass locally.
     """
     import time as time_module
 
     import markat.egraph.extract as extract_module
 
-    real_process_time = time_module.process_time
+    real_clock = time_module.perf_counter
     monkeypatch.setattr(
         extract_module.time,
         "process_time",
-        lambda: (real_process_time() - _fake_clock_origin[0]) * 100.0,
+        lambda: (real_clock() - _fake_clock_origin[0]) * 100.0,
     )
 
     eg = _engine(engine)
     root = _chained_transformer_graph(eg, layers=24, fanout=3)
     island = build_island(eg, _layer_costs, [root])
-    _fake_clock_origin[0] = real_process_time()
+    _fake_clock_origin[0] = real_clock()
     expected_total = 24 * (1000.0 + 3 * 10.0 + 2.0)
 
     if engine == "rust":
@@ -1513,6 +1596,9 @@ def test_root_relaxation_runs_before_any_fallback(engine: str, monkeypatch: pyte
         assert solution.exact is True
         assert solution.total == pytest.approx(expected_total, abs=1e-12)
         assert solution.bound == pytest.approx(expected_total, abs=1e-9)
+        assert solution.expansions == 1, (
+            "the root Lagrangian bound must close these islands at expansion 1"
+        )
 
 
 @pytest.mark.parametrize("engine", ENGINE_NAMES)

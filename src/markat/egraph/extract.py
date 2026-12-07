@@ -169,6 +169,10 @@ class Solution:
     # optimality gap.
     bound: float
     greedy_total: float
+    # Number of B&B expansions the search used. ``1`` means the root
+    # Lagrangian bound alone closed the island (the relaxation was integral);
+    # larger counts mean the search branched before proving optimality.
+    expansions: int = 0
 
 
 CostFn = Callable[[ENode, Any], float]
@@ -673,8 +677,13 @@ def _branch_and_bound(
     Bound: disaggregated Lagrangian relaxation dualising ``sum_{n in p: d in
     ch(n)} x_n <= z_d`` with multipliers ``lambda_{p,d} >= 0``, warm-started via
     bottom-up dual ascent and tightened with projected Polyak subgradient
-    ascent. Error-free ``_two_sum`` accumulation plus 1-ULP downward rounding
-    when inexact guarantees IEEE-754 admissibility matching ``extract_dag.rs``.
+    ascent. ``_two_sum`` accumulation and 1-ULP downward rounding keep the
+    dominant dual-sum residual below ``TIE_EPS`` (verified against
+    brute-force optima across the test islands); they do not constitute a
+    formal IEEE-754 admissibility proof — ``lb_s`` and the per-class
+    compensators accumulate naively, and the residual is
+    ``n * eps * sum(cost)``, orders of magnitude below ``TIE_EPS`` at the
+    documented ~1e-5 work-unit scale. Matches ``extract_dag.rs``.
     """
     num_classes = island.num_classes
     nodes_of = island.nodes_of
@@ -1034,8 +1043,11 @@ def _branch_and_bound(
         # Lagrangian bound is deterministic, decisive, and O(nodes + edges),
         # so it must run before any fallback is considered — on a slower host
         # the setup may have consumed the budget, but the root bound still
-        # closes these islands exactly.
-        if (expansions - 1) & 0xFF == 0 and time.process_time() > deadline:
+        # closes these islands exactly. From the second expansion on, the
+        # deadline is checked EVERY expansion: the Lagrangian evaluation is
+        # ~50x costlier than the old depth-1 bound, and a 256-expansion
+        # cadence let a 20 ms budget overshoot to 500 ms.
+        if expansions > 1 and time.process_time() > deadline:
             timed_out = True
             return
         owner = choose_class(eff_cost)
@@ -1251,6 +1263,7 @@ def _solve_single(
             incumbent_total,
             root_bound,
             greedy_total,
+            expansions,
         )
     return Solution(
         tuple(_project(island, selection)),
@@ -1259,6 +1272,7 @@ def _solve_single(
         total,
         root_bound,
         greedy_total,
+        expansions,
     )
 
 
@@ -1281,6 +1295,7 @@ def solve_island(
         return _solve_single(island, budget_seconds, max_exact_nodes)
 
     combined: list[int | None] = [None] * island.num_classes
+    expansions = 0
     mode = "tree"
     exact = True
     total = 0.0
@@ -1306,7 +1321,8 @@ def solve_island(
             mode = "greedy"
         elif solution.mode == "exact" and mode == "tree":
             mode = "exact"
-    return Solution(tuple(combined), mode, exact, total, bound, greedy_total)
+        expansions += solution.expansions
+    return Solution(tuple(combined), mode, exact, total, bound, greedy_total, expansions)
 
 
 def annotation(

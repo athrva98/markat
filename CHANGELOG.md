@@ -15,8 +15,10 @@ All notable changes to Markat are documented here. This project follows
   islands (e.g. 24 layers x 3-way shared QKV fanout, 290 candidate e-nodes)
   close with `exact=True` at the root instead of exhausting the 20 ms /
   250k-expansion budget and returning greedy. Dual values are accumulated with
-  error-free transformations and rounded down, so the bound is admissible under
-  IEEE-754. Implemented identically in `extract_dag.rs` and `extract.py`.
+  error-free transformations and rounded down, so the bound's dominant
+  residual stays far below the tie epsilon (verified against brute-force
+  optima; not a formal admissibility proof). Implemented identically in
+  `extract_dag.rs` and `extract.py`.
   Islands above 500 candidate e-nodes and genuinely budget-exhausted searches
   still fall back to greedy and report `exact=False`; a zero budget falls back
   immediately.

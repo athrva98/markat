@@ -46,6 +46,34 @@ fn brute_force(island: &Island) -> f64 {
     }
     let mut selection = vec![None; island.num_classes];
     let mut best = f64::INFINITY;
+    fn is_acyclic(island: &Island, selection: &[Option<usize>]) -> bool {
+        // Kahn: peel classes with no unpeeled parent until none remain; a
+        // residue means a closed cycle inside the selected set.
+        let mut indegree = vec![0usize; island.num_classes];
+        let mut parents_of: Vec<Vec<usize>> = vec![Vec::new(); island.num_classes];
+        for (owner, &node_index) in selection.iter().enumerate() {
+            if let Some(n) = node_index {
+                for &child in &island.nodes[n].children {
+                    indegree[owner] += 1;
+                    parents_of[child].push(owner);
+                }
+            }
+        }
+        let mut queue: Vec<usize> = (0..island.num_classes)
+            .filter(|&c| selection[c].is_some() && indegree[c] == 0)
+            .collect();
+        let mut peeled = 0usize;
+        while let Some(class) = queue.pop() {
+            peeled += 1;
+            for &parent in &parents_of[class] {
+                indegree[parent] -= 1;
+                if indegree[parent] == 0 {
+                    queue.push(parent);
+                }
+            }
+        }
+        selection.iter().filter(|s| s.is_some()).count() == peeled
+    }
     fn recurse(
         island: &Island,
         choices: &[Vec<Option<usize>>],
@@ -55,6 +83,9 @@ fn brute_force(island: &Island) -> f64 {
     ) {
         if index == island.num_classes {
             if island.roots.iter().any(|&root| selection[root].is_none()) {
+                return;
+            }
+            if !is_acyclic(island, selection) {
                 return;
             }
             let mut total = 0.0;
@@ -353,10 +384,20 @@ fn random_islands_match_the_exhaustive_oracle() {
                 if owner > 0 {
                     let child_count = 1 + (xorshift(&mut state) % 2) as usize;
                     for _ in 0..child_count {
-                        let child = (xorshift(&mut state) as usize) % owner;
-                        if !children.contains(&child) {
-                            children.push(child);
+                        // Mostly smaller-index (acyclic) but every ~6th child
+                        // may reference owner itself or a LATER class, so the
+                        // random oracle exercises cyclic/self-loop rejection
+                        // exactly like the Python fuzz.
+                        let child = if xorshift(&mut state) % 6 == 0 {
+                            (owner + 1 + (xorshift(&mut state) % 3) as usize)
+                                .min(num_classes.saturating_sub(1))
+                        } else {
+                            (xorshift(&mut state) as usize) % owner
+                        };
+                        if child == owner || children.contains(&child) {
+                            continue;
                         }
+                        children.push(child);
                     }
                 }
                 let costs = [0.0, 1.0, 2.0, 5.0, 9.0];
@@ -372,6 +413,12 @@ fn random_islands_match_the_exhaustive_oracle() {
         let oracle = brute_force(&island);
         let solution = solve_island(&island, 1.0, MAX_EXACT_NODES);
         assert!(solution.exact, "seed {seed} did not close");
+        if oracle.is_infinite() {
+            // Infeasible island (every root option reaches a cycle): the
+            // documented contract is the empty selection costing 0.0.
+            assert_eq!(solution.total, 0.0, "seed {seed}: infeasible island");
+            continue;
+        }
         assert!(
             (solution.total - oracle).abs() <= TIE_EPS,
             "seed {seed}: solver {} oracle {}",
