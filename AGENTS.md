@@ -67,6 +67,30 @@ these steps — in order, without skipping:
 8. **Restore strict floors once host-dependence is eliminated.** A relaxed
    floor was a diagnosis; the fix makes it unnecessary again.
 
+## PR execution discipline
+
+Each of these rules exists because breaking it cost a CI cycle or shipped a
+wrong result:
+
+1. **Review before push — always.** The reviewer runs on the local tree
+   before anything is pushed, for every PR, regardless of author. Pushing
+   first and reviewing after burns CI cycles on findings that were free to
+   fix locally, and it can merge unreviewed code.
+2. **One CI cycle per PR.** Everything verifiable locally (full test suite
+   in both engine modes, coverage, diff-cover, policy check, cargo
+   fmt/clippy/test) is verified locally BEFORE the push. A push is made
+   only when local verification is complete and the review has approved.
+3. **Stage named files, never `git add -A`.** Working trees contain
+   scratch files, browser artifacts, and local-only state. Before every
+   commit, inspect exactly what is staged.
+4. **Do not add configuration that changes CI's environment without
+   testing that change in CI.** A toolchain pin, a new cache, a new install
+   step: introduce it on its own PR and watch its first run before stacking
+   other work on top.
+5. **A ticket is complete only when the merged state is verified.** Ticket
+   criteria, not the implementer's summary, decide completion; if a
+   criterion is unmet, the ticket stays open or escalates.
+
 ## Merge authority
 
 An automated agent may merge a pull request without a separate human approval when **all** of the following hold:
