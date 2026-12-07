@@ -29,11 +29,32 @@ from markat.cost_model import (
 )
 from markat.egraph._rs_bridge import make_egraph
 from markat.egraph.core import ClassMeta, EGraph, ENode
-from markat.egraph.rules import build_standard_rules
-from markat.egraph.slots import Layout
+from markat.egraph.rules import (
+    PLAIN_SLICE,
+    PRUNABLE_SLICE,
+    build_standard_rules,
+    static_slice_bounds,
+)
+from markat.egraph.slots import Layout, concrete_shape
 from markat.frontend.metadata import propagate_metadata, resolve_attr
 from markat.ir.ops_registry import lookup_op
 from markat.report import RewriteEvent
+
+#: Keyword arguments each lifted call form may carry (MKT-205).
+#:
+#: Keyword-bearing calls were previously opaque without exception. These are
+#: the kernel-default spellings torch.fx emits for the ops the tensor algebra
+#: now lowers: cat/split/chunk route ``dim`` as a keyword, and F.conv2d routes
+#: the four kernel parameters that way. Every value is validated during
+#: lowering; an unexpected key keeps the call opaque.
+_ACCEPTED_KWARGS: dict[str, frozenset[str]] = {
+    "relu": frozenset({"inplace"}),
+    "silu": frozenset({"inplace"}),
+    "cat": frozenset({"dim"}),
+    "split": frozenset({"dim"}),
+    "chunk": frozenset({"dim"}),
+    "conv2d_functional": frozenset({"stride", "padding", "dilation", "groups"}),
+}
 
 
 def _is_algebraic_node(node: fx.Node, modules: dict[str, nn.Module]) -> bool:
@@ -42,7 +63,10 @@ def _is_algebraic_node(node: fx.Node, modules: dict[str, nn.Module]) -> bool:
     Function/method targets are resolved through the canonical operator
     registry (``markat.ir.ops_registry``); keyword-bearing calls, non-
     Linear modules, and cost-only descriptors (``liftable=False``) stay
-    opaque, exactly as before the registry existed.
+    opaque, exactly as before the registry existed. The one extension is the
+    documented keyword whitelist in ``_ACCEPTED_KWARGS``: a call may carry
+    only the listed argument names, and the lowering pass still validates
+    every value before lifting it.
     """
     if node.op == "call_module":
         # Registry-driven exact-type matching mirrors the previous
@@ -53,22 +77,24 @@ def _is_algebraic_node(node: fx.Node, modules: dict[str, nn.Module]) -> bool:
         return descriptor is not None and descriptor.liftable
     if node.op not in ("call_function", "call_method"):
         return False
-    if node.kwargs:
+    descriptor = lookup_op(node)
+    if descriptor is not None and descriptor.name in ("relu", "silu"):
         # Kernel-level defaults are interchangeable with their omission for the
         # pointwise activations: ``F.relu``/``F.silu`` traced by torch.fx carry
         # ``inplace=False``. An in-place spelling is rejected because reordering
-        # it across a layout op could mutate a shared buffer. Every other
-        # keyword-bearing call stays opaque.
-        descriptor = lookup_op(node)
-        if (
-            descriptor is not None
-            and descriptor.name in ("relu", "silu")
+        # it across a layout op could mutate a shared buffer.
+        if not node.kwargs:
+            return descriptor.liftable
+        return (
+            descriptor.liftable
             and set(node.kwargs) == {"inplace"}
             and node.kwargs["inplace"] is False
-        ):
-            return True
-        return False
-    descriptor = lookup_op(node)
+        )
+    if node.kwargs:
+        if descriptor is None or not descriptor.liftable:
+            return False
+        allowed = _ACCEPTED_KWARGS.get(descriptor.name)
+        return allowed is not None and set(node.kwargs) <= allowed
     # Cost-only descriptors exist so the cost model can classify their
     # targets; the gate keeps them opaque so its accepted set is unchanged.
     return descriptor is not None and descriptor.liftable
@@ -342,6 +368,59 @@ def _make_enode_cost_fn(
                 float(
                     _numel_from_shape(s0, bindings=resolved)
                     + _numel_from_shape(s1, bindings=resolved)
+                    + _numel_from_shape(out_s, bindings=resolved)
+                )
+                * dt_bytes
+            )
+        elif enode.op == "cat":
+            axis = int(enode.attrs[0])
+            base = list(arg_shapes[0])
+            base[axis] = sum(int(shape[axis]) for shape in arg_shapes)
+            out_n = _numel_from_shape(tuple(base), bindings=resolved)
+            flops = float(out_n)
+            mem_bytes = (
+                float(
+                    sum(_numel_from_shape(shape, bindings=resolved) for shape in arg_shapes)
+                    + out_n
+                )
+                * dt_bytes
+            )
+        elif enode.op == "slice":
+            axis, start, end = (int(value) for value in enode.attrs[:3])
+            source = list(arg_shapes[0])
+            source[axis] = end - start
+            out_n = _numel_from_shape(tuple(source), bindings=resolved)
+            flops = float(out_n)
+            mem_bytes = (
+                float(
+                    _numel_from_shape(arg_shapes[0], bindings=resolved) + out_n
+                )
+                * dt_bytes
+            )
+        elif enode.op == "conv2d":
+            in_s, weight_s = arg_shapes[0], arg_shapes[1]
+            stride_h, stride_w, pad_h, pad_w, dil_h, dil_w, groups = (
+                int(value) for value in enode.attrs[:7]
+            )
+            batch, channels = in_s[0], in_s[1]
+            out_channels, _, kernel_h, kernel_w = weight_s
+            out_h = (in_s[2] + 2 * pad_h - dil_h * (kernel_h - 1) - 1) // stride_h + 1
+            out_w = (in_s[3] + 2 * pad_w - dil_w * (kernel_w - 1) - 1) // stride_w + 1
+            flops = float(
+                2
+                * batch
+                * out_channels
+                * max(out_h, 0)
+                * max(out_w, 0)
+                * (channels // max(groups, 1))
+                * kernel_h
+                * kernel_w
+            )
+            out_s = (batch, out_channels, max(out_h, 0), max(out_w, 0))
+            mem_bytes = (
+                float(
+                    _numel_from_shape(in_s, bindings=resolved)
+                    + _numel_from_shape(weight_s, bindings=resolved)
                     + _numel_from_shape(out_s, bindings=resolved)
                 )
                 * dt_bytes
@@ -666,6 +745,87 @@ def run_egraph_simplification(
                 c0, c1 = _lift_arg(node.args[0]), _lift_arg(node.args[1])
                 if c0 is not None and c1 is not None:
                     lifted_cid = eg.add(ENode("matmul", (c0, c1)), ClassMeta(shape=shape, dtype=dtype, is_const=is_const))
+            elif op_name == "einsum" and len(node.args) >= 3:
+                equation = node.args[0]
+                raw_operands = node.args[1:]
+                if len(raw_operands) == 2:
+                    c0, c1 = _lift_arg(raw_operands[0]), _lift_arg(raw_operands[1])
+                    if c0 is not None and c1 is not None:
+                        lifted_cid = _lower_einsum(eg, equation, c0, c1, shape)
+            elif op_name == "cat" and len(node.args) >= 1:
+                raw_tensors = node.args[0]
+                dim = node.args[1] if len(node.args) >= 2 else node.kwargs.get("dim", 0)
+                if isinstance(raw_tensors, (tuple, list)) and raw_tensors:
+                    operand_cids = [_lift_arg(item) for item in raw_tensors]
+                    if all(cid is not None for cid in operand_cids):
+                        lifted_cid = _lower_cat(
+                            eg,
+                            [cid for cid in operand_cids if cid is not None],
+                            dim,
+                            shape,
+                        )
+            elif op_name == "getitem" and len(node.args) == 2:
+                base_node, index = node.args[0], node.args[1]
+                if isinstance(base_node, fx.Node):
+                    base_descriptor = lookup_op(base_node)
+                    split_source: fx.Node | None = None
+                    if (
+                        base_descriptor is not None
+                        and base_descriptor.name in ("split", "chunk")
+                        and base_node.args
+                        and isinstance(base_node.args[0], fx.Node)
+                    ):
+                        split_source = base_node.args[0]
+                    target = split_source if split_source is not None else base_node
+                    target_cid = fx_to_cid.get(target)
+                    if target_cid is not None:
+                        target_shape = concrete_shape(
+                            eg.classes[eg.find(target_cid)].meta.shape
+                        )
+                        bounds: tuple[int, int, int] | None = None
+                        if target_shape is not None:
+                            if split_source is not None:
+                                bounds = _split_component_bounds(
+                                    target_shape, base_node, index
+                                )
+                            else:
+                                bounds = static_slice_bounds(target_shape, index)
+                        if bounds is not None:
+                            guard = (
+                                PRUNABLE_SLICE
+                                if _matmul_single_use(target)
+                                else PLAIN_SLICE
+                            )
+                            lifted_cid = eg.add(
+                                ENode("slice", (target_cid,), (*bounds, guard)),
+                                ClassMeta(shape=shape, dtype=dtype, is_const=is_const),
+                            )
+            elif op_name == "conv2d_functional" and 2 <= len(node.args) <= 3:
+                c_x = _lift_arg(node.args[0])
+                c_w = _lift_arg(node.args[1])
+                bias_arg = node.args[2] if len(node.args) >= 3 else None
+                c_b = _lift_arg(bias_arg) if bias_arg is not None else None
+                stride = _int_pairs(node.kwargs.get("stride", 1), 2)
+                padding = _int_pairs(node.kwargs.get("padding", 0), 2)
+                dilation = _int_pairs(node.kwargs.get("dilation", 1), 2)
+                groups = node.kwargs.get("groups", 1)
+                if (
+                    c_x is not None
+                    and c_w is not None
+                    and (bias_arg is None or c_b is not None)
+                    and stride is not None
+                    and padding is not None
+                    and dilation is not None
+                    and isinstance(groups, int)
+                    and not isinstance(groups, bool)
+                    and groups > 0
+                ):
+                    attrs = (*stride, *padding, *dilation, int(groups))
+                    conv_args = (c_x, c_w) if c_b is None else (c_x, c_w, c_b)
+                    lifted_cid = eg.add(
+                        ENode("conv2d", conv_args, attrs),
+                        ClassMeta(shape=shape, dtype=dtype, is_const=is_const),
+                    )
             elif op_name == "linear" and len(node.args) in (2, 3):
                 c_x = _lift_arg(node.args[0])
                 c_w = _lift_arg(node.args[1])
@@ -941,6 +1101,29 @@ def run_egraph_simplification(
                 fx_n = gm.graph.call_function(torch.nn.functional.silu, (child_vals[0],))
             elif enode.op == "matmul":
                 fx_n = gm.graph.call_function(torch.matmul, (child_vals[0], child_vals[1]))
+            elif enode.op == "cat":
+                fx_n = gm.graph.call_function(
+                    torch.cat, ((child_vals[0], child_vals[1]), enode.attrs[0])
+                )
+            elif enode.op == "slice":
+                axis, start, end = enode.attrs[0], enode.attrs[1], enode.attrs[2]
+                fx_n = gm.graph.call_function(
+                    torch.narrow, (child_vals[0], axis, start, end - start)
+                )
+            elif enode.op == "conv2d":
+                stride = (enode.attrs[0], enode.attrs[1])
+                padding = (enode.attrs[2], enode.attrs[3])
+                dilation = (enode.attrs[4], enode.attrs[5])
+                fx_n = gm.graph.call_function(
+                    torch.nn.functional.conv2d,
+                    tuple(child_vals),
+                    {
+                        "stride": stride,
+                        "padding": padding,
+                        "dilation": dilation,
+                        "groups": enode.attrs[6],
+                    },
+                )
             elif enode.op == "transpose":
                 fx_n = gm.graph.call_function(
                     torch.transpose, (child_vals[0], enode.attrs[0], enode.attrs[1])
@@ -1043,6 +1226,282 @@ def run_egraph_simplification(
             carried_lineage=carried_lineage,
         )
     ]
+
+
+def _int_pairs(value: Any, rank: int) -> tuple[int, ...] | None:
+    """Normalise a conv parameter to one non-negative int per spatial axis."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return (int(value),) * rank
+    if isinstance(value, (tuple, list)) and len(value) == rank:
+        if any(isinstance(item, bool) or not isinstance(item, int) for item in value):
+            return None
+        items = tuple(int(item) for item in value)
+        if any(item < 0 for item in items):
+            return None
+        return items
+    return None
+
+
+def _einsum_terms(
+    equation: str, rank_a: int, rank_b: int
+) -> tuple[list[str], list[str], list[str]] | None:
+    """Expand a two-operand einsum equation into per-operand generic labels.
+
+    Returns ``(term_a, term_b, out)`` where ``...`` has been replaced by
+    synthetic leading batch labels shared by both operands. Only the
+    documented subset is accepted: an explicit output, single-character index
+    labels, at most one ``...`` per operand (shared leading batch extents), no
+    repeated label inside one operand, exactly one contracted label, and no
+    label of either operand missing from the output (an extra reduction is not
+    a matmul). Everything else returns ``None`` and the call stays opaque.
+    """
+    if not isinstance(equation, str):
+        return None
+    compact = equation.replace(" ", "")
+    if compact.count("->") != 1:
+        return None
+    lhs, rhs = compact.split("->")
+    if lhs.count(",") != 1:
+        return None
+    term_a, term_b = lhs.split(",")
+
+    def _tokens(term: str) -> list[str] | None:
+        tokens: list[str] = []
+        position = 0
+        while position < len(term):
+            if term.startswith("...", position):
+                tokens.append("...")
+                position += 3
+            elif term[position].isalpha():
+                tokens.append(term[position])
+                position += 1
+            else:
+                return None
+        return tokens
+
+    parsed_a, parsed_b, parsed_out = _tokens(term_a), _tokens(term_b), _tokens(rhs)
+    if parsed_a is None or parsed_b is None or parsed_out is None:
+        return None
+    if ("..." in parsed_a) != ("..." in parsed_b):
+        return None
+    if "..." in parsed_a:
+        count_a = rank_a - (len(parsed_a) - 1)
+        count_b = rank_b - (len(parsed_b) - 1)
+        if count_a != count_b or count_a < 1:
+            return None
+        batch_labels = [f"...{index}" for index in range(count_a)]
+        position_a = parsed_a.index("...")
+        position_b = parsed_b.index("...")
+        parsed_a = parsed_a[:position_a] + batch_labels + parsed_a[position_a + 1 :]
+        parsed_b = parsed_b[:position_b] + batch_labels + parsed_b[position_b + 1 :]
+        if parsed_out.count("...") > 1:
+            return None
+        if "..." in parsed_out:
+            position_out = parsed_out.index("...")
+            parsed_out = (
+                parsed_out[:position_out] + batch_labels + parsed_out[position_out + 1 :]
+            )
+    elif "..." in parsed_out:
+        return None
+    if len(set(parsed_a)) != len(parsed_a) or len(set(parsed_b)) != len(parsed_b):
+        return None
+    if len(set(parsed_out)) != len(parsed_out):
+        return None
+    known = set(parsed_a) | set(parsed_b)
+    if any(label not in known for label in parsed_out):
+        return None
+    batch = [label for label in parsed_a if label in parsed_b and label in parsed_out]
+    contraction = [label for label in parsed_a if label in parsed_b and label not in parsed_out]
+    if len(contraction) != 1:
+        return None
+    free_a = [label for label in parsed_a if label not in contraction and label not in batch]
+    free_b = [label for label in parsed_b if label not in contraction and label not in batch]
+    # The lowering emits `matmul(permute(a), permute(b))`, so each operand needs
+    # a free axis: a matrix-vector or vector-matrix product is not this form.
+    if not free_a or not free_b:
+        return None
+    if parsed_out != batch + free_a + free_b:
+        return None
+    return parsed_a, parsed_b, parsed_out
+
+
+def _permuted(
+    eg: Any, cid: int, labels: list[str], target: list[str], shape: tuple[int, ...]
+) -> int:
+    """Return ``cid`` as a permute e-node whose axes follow ``target``."""
+    permutation = tuple(labels.index(label) for label in target)
+    if permutation == tuple(range(len(permutation))):
+        return eg.find(cid)
+    meta = eg.classes[eg.find(cid)].meta
+    return eg.add(
+        ENode("permute", (cid,), (permutation,)),
+        ClassMeta(shape=shape, dtype=meta.dtype, is_const=meta.is_const),
+    )
+
+
+def _lower_einsum(
+    eg: Any,
+    equation: Any,
+    a_cid: int,
+    b_cid: int,
+    out_shape: tuple[Any, ...] | None,
+) -> int | None:
+    """Lower a supported two-operand einsum to ``permute``/``matmul`` e-nodes."""
+    shape_a = concrete_shape(eg.classes[eg.find(a_cid)].meta.shape)
+    shape_b = concrete_shape(eg.classes[eg.find(b_cid)].meta.shape)
+    if shape_a is None or shape_b is None or out_shape is None:
+        return None
+    terms = _einsum_terms(equation, len(shape_a), len(shape_b))
+    if terms is None:
+        return None
+    term_a, term_b, out = terms
+    if len(term_a) != len(shape_a) or len(term_b) != len(shape_b):
+        return None
+    extents: dict[str, int] = {}
+    for label, extent in zip(term_a, shape_a):
+        extents[label] = extent
+    for label, extent in zip(term_b, shape_b):
+        previous = extents.get(label)
+        if previous is not None and previous != extent:
+            return None
+        extents[label] = extent
+    batch = [label for label in term_a if label in term_b and label in out]
+    contraction = [label for label in term_a if label in term_b and label not in out]
+    free_a = [label for label in term_a if label not in contraction and label not in batch]
+    free_b = [label for label in term_b if label not in contraction and label not in batch]
+    a_order = batch + free_a + contraction
+    b_order = batch + contraction + free_b
+    a_shape = tuple(extents[label] for label in a_order)
+    b_shape = tuple(extents[label] for label in b_order)
+    result = batch + free_a + free_b
+    result_shape = tuple(extents[label] for label in result)
+    if result_shape != tuple(out_shape):
+        return None
+    left = _permuted(eg, a_cid, term_a, a_order, a_shape)
+    right = _permuted(eg, b_cid, term_b, b_order, b_shape)
+    left_meta = eg.classes[eg.find(left)].meta
+    right_meta = eg.classes[eg.find(right)].meta
+    return eg.add(
+        ENode("matmul", (left, right)),
+        ClassMeta(
+            shape=result_shape,
+            dtype=left_meta.dtype,
+            is_const=left_meta.is_const and right_meta.is_const,
+        ),
+    )
+
+
+def _lower_cat(
+    eg: Any,
+    operands: list[int],
+    dim: Any,
+    out_shape: tuple[Any, ...] | None,
+) -> int | None:
+    """Lower ``cat`` to a left-associated chain of binary ``cat`` e-nodes."""
+    if not operands:
+        return None
+    if len(operands) == 1:
+        return operands[0]
+    first_shape = concrete_shape(eg.classes[eg.find(operands[0])].meta.shape)
+    if first_shape is None or not isinstance(dim, int) or isinstance(dim, bool):
+        return None
+    rank = len(first_shape)
+    axis = dim + rank if dim < 0 else dim
+    if axis < 0 or axis >= rank:
+        return None
+    current = operands[0]
+    current_shape = first_shape
+    for operand in operands[1:]:
+        next_shape = concrete_shape(eg.classes[eg.find(operand)].meta.shape)
+        if next_shape is None or len(next_shape) != rank:
+            return None
+        if any(
+            next_shape[other] != current_shape[other]
+            for other in range(rank)
+            if other != axis
+        ):
+            return None
+        combined = list(current_shape)
+        combined[axis] = current_shape[axis] + next_shape[axis]
+        current_meta = eg.classes[eg.find(current)].meta
+        next_meta = eg.classes[eg.find(operand)].meta
+        current = eg.add(
+            ENode("cat", (current, operand), (axis,)),
+            ClassMeta(
+                shape=tuple(combined),
+                dtype=current_meta.dtype,
+                is_const=current_meta.is_const and next_meta.is_const,
+            ),
+        )
+        current_shape = tuple(combined)
+    if out_shape is not None and tuple(out_shape) != current_shape:
+        return None
+    return current
+
+
+def _split_component_bounds(
+    base_shape: tuple[int, ...], split_node: fx.Node, index: Any
+) -> tuple[int, int, int] | None:
+    """Static ``(axis, start, end)`` of one ``split``/``chunk`` component.
+
+    ``index`` must be a non-negative integer selecting the component; the
+    size argument must be a static int (``split``) or a static int list, and
+    the dimension static. Anything else returns ``None`` so the projection
+    stays opaque.
+    """
+    if not base_shape or isinstance(index, bool) or not isinstance(index, int) or index < 0:
+        return None
+    descriptor = lookup_op(split_node)
+    if descriptor is None or descriptor.name not in ("split", "chunk"):
+        return None
+    sizes = split_node.args[1] if len(split_node.args) >= 2 else None
+    dim = split_node.args[2] if len(split_node.args) >= 3 else split_node.kwargs.get("dim", 0)
+    if not isinstance(dim, int) or isinstance(dim, bool):
+        return None
+    rank = len(base_shape)
+    axis = dim + rank if dim < 0 else dim
+    if axis < 0 or axis >= rank:
+        return None
+    extent = base_shape[axis]
+    if descriptor.name == "split":
+        if isinstance(sizes, int) and not isinstance(sizes, bool):
+            if sizes <= 0:
+                return None
+            start = index * sizes
+            end = min(start + sizes, extent)
+        elif isinstance(sizes, (tuple, list)) and sizes:
+            if any(
+                isinstance(size, bool) or not isinstance(size, int) or size < 0
+                for size in sizes
+            ):
+                return None
+            if index >= len(sizes):
+                return None
+            start = sum(int(size) for size in sizes[:index])
+            end = start + int(sizes[index])
+            if end > extent:
+                return None
+        else:
+            return None
+    else:
+        if not isinstance(sizes, int) or isinstance(sizes, bool) or sizes <= 0:
+            return None
+        chunk = -(-extent // sizes)
+        start = index * chunk
+        end = min(start + chunk, extent)
+    if start >= extent or start >= end:
+        return None
+    return axis, start, end
+
+
+def _matmul_single_use(node: Any) -> bool:
+    """Whether ``node`` is a matmul lifted from a single-consumer FX call."""
+    if not isinstance(node, fx.Node):
+        return False
+    descriptor = lookup_op(node)
+    if descriptor is None or descriptor.name not in ("matmul", "mm", "bmm"):
+        return False
+    return len(node.users) == 1
 
 
 def _cleanup_unused_submodules_and_buffers(gm: fx.GraphModule) -> None:

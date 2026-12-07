@@ -175,17 +175,32 @@ class _SoftmaxHead(nn.Module):
 
 
 def _legacy_is_algebraic_node(node: fx.Node, modules: dict[str, nn.Module]) -> bool:
-    """Verbatim copy of the pre-registry gate from ``pass_runner.py``.
+    """Independent copy of the lifting gate contract.
 
     Parity oracle: the registry-wired gate must return the identical boolean
-    for every FX node.
+    for every FX node. It is written as the documented contract (accepted call
+    targets + the keyword whitelist), not by calling the production gate.
     """
     if node.op == "call_module":
         mod = modules.get(str(node.target))
         return type(mod) is nn.Linear
     if node.op not in ("call_function", "call_method"):
         return False
-    if node.kwargs:
+    kwargs_allowed = (
+        not node.kwargs
+        or (
+            node.kwargs.keys() == {"inplace"}
+            and node.kwargs["inplace"] is False
+            and node.target in (F.relu, F.silu)
+        )
+        or (node.target is torch.cat and node.kwargs.keys() <= {"dim"})
+        or (node.target in (torch.split, torch.chunk) and node.kwargs.keys() <= {"dim"})
+        or (
+            node.target is F.conv2d
+            and node.kwargs.keys() <= {"stride", "padding", "dilation", "groups"}
+        )
+    )
+    if not kwargs_allowed:
         return False
     t = node.target
     tname = getattr(t, "__name__", str(t))
@@ -216,6 +231,12 @@ def _legacy_is_algebraic_node(node: fx.Node, modules: dict[str, nn.Module]) -> b
         torch.unsqueeze,
         torch.squeeze,
         torch.unflatten,
+        torch.cat,
+        operator.getitem,
+        torch.split,
+        torch.chunk,
+        torch.einsum,
+        F.conv2d,
     ):
         return True
     if node.op == "call_method" and tname in (
@@ -231,6 +252,8 @@ def _legacy_is_algebraic_node(node: fx.Node, modules: dict[str, nn.Module]) -> b
         "unsqueeze",
         "squeeze",
         "unflatten",
+        "split",
+        "chunk",
     ):
         return True
     return False
@@ -294,6 +317,12 @@ def test_liftable_descriptors_cover_the_canonical_gate_targets() -> None:
         torch.unsqueeze,
         torch.squeeze,
         torch.unflatten,
+        torch.cat,
+        operator.getitem,
+        torch.split,
+        torch.chunk,
+        torch.einsum,
+        F.conv2d,
     }
     # ``torch.export`` graphs carry ATen overloads as their call_function
     # targets; the layout overloads resolve to the same liftable descriptors.
@@ -311,6 +340,10 @@ def test_liftable_descriptors_cover_the_canonical_gate_targets() -> None:
         ("squeeze", "default"),
         ("squeeze", "dims"),
         ("unflatten", "int"),
+        ("cat", "default"),
+        ("split", "Tensor"),
+        ("split_with_sizes", "default"),
+        ("chunk", "default"),
     ):
         target = _aten_overload(name, overload)
         if target is not None:
@@ -329,6 +362,8 @@ def test_liftable_descriptors_cover_the_canonical_gate_targets() -> None:
         "unsqueeze",
         "squeeze",
         "unflatten",
+        "split",
+        "chunk",
     }
     liftable = [descriptor for descriptor in OP_REGISTRY.values() if descriptor.liftable]
     registered_functions = {
@@ -347,9 +382,6 @@ def test_cost_only_descriptors_cover_the_cost_model_targets() -> None:
     assert {descriptor.name for descriptor in cost_only} == {
         "addmm",
         "scaled_dot_product_attention",
-        "getitem",
-        "split",
-        "chunk",
         "clone",
         # call_module-only descriptors: shaped by the metadata propagator and
         # priced by the cost model's dedicated module branches, but opaque to
@@ -367,7 +399,6 @@ def test_cost_only_descriptors_cover_the_cost_model_targets() -> None:
         # Shape-only dispatch descriptors for the symbolic propagator (item:
         # deep per-node symbolic shape propagation); the cost model keeps its
         # own accounting for these.
-        "cat",
         "mean",
         "sum",
     }
@@ -380,11 +411,7 @@ def test_cost_only_descriptors_cover_the_cost_model_targets() -> None:
     expected_functions = {
         torch.addmm,
         F.scaled_dot_product_attention,
-        operator.getitem,
-        torch.split,
-        torch.chunk,
         torch.clone,
-        torch.cat,
         torch.mean,
         torch.sum,
     }
@@ -393,11 +420,7 @@ def test_cost_only_descriptors_cover_the_cost_model_targets() -> None:
     # registry resolves them defensively.
     for name, overload in (
         ("scaled_dot_product_attention", "default"),
-        ("split", "Tensor"),
-        ("split_with_sizes", "default"),
-        ("chunk", "default"),
         ("clone", "default"),
-        ("cat", "default"),
         ("mean", "dim"),
         ("sum", "dim_IntList"),
     ):
@@ -406,9 +429,8 @@ def test_cost_only_descriptors_cover_the_cost_model_targets() -> None:
             expected_functions.add(target)
     assert registered_functions == expected_functions
     # The Tensor.addmm method spelling was classified by the pre-registry
-    # "addmm" name match, so it stays classified; torch.split always reaches
-    # the cost model with a tracer-carried dim kwarg.
-    assert registered_methods == {"addmm", "split", "chunk", "clone", "mean", "sum"}
+    # "addmm" name match, so it stays classified.
+    assert registered_methods == {"addmm", "clone", "mean", "sum"}
 
 
 def test_call_targets_are_unique_across_descriptors() -> None:
@@ -562,9 +584,9 @@ def test_atten_overloads_resolve_to_the_canonical_descriptors() -> None:
         (("transpose", "int"), "transpose", True),
         (("permute", "default"), "permute", True),
         (("contiguous", "default"), "contiguous", True),
-        (("split", "Tensor"), "split", False),
-        (("split_with_sizes", "default"), "split", False),
-        (("chunk", "default"), "chunk", False),
+        (("split", "Tensor"), "split", True),
+        (("split_with_sizes", "default"), "split", True),
+        (("chunk", "default"), "chunk", True),
         (("clone", "default"), "clone", False),
     ]
     seen: set[str] = set()
@@ -697,9 +719,15 @@ def test_keyword_bearing_nodes_are_gated_by_the_pass_not_the_registry() -> None:
     for node in kwarg_nodes:
         # The registry still resolves the target...
         assert lookup_op(node) is not None
-        # ...but the lifting gate rejects kwargs, exactly as before.
-        assert _is_algebraic_node(node, modules) is False
-        assert _legacy_is_algebraic_node(node, modules) is False
+        # ...and the lifting gate accepts exactly the documented keyword
+        # whitelist: cat/split/chunk route ``dim`` as a keyword, everything
+        # else (an ``alpha`` add, a keyword transpose) stays opaque.
+        expected = (node.op, getattr(node.target, "__name__", node.target)) == (
+            "call_function",
+            "split",
+        )
+        assert _is_algebraic_node(node, modules) is expected
+        assert _legacy_is_algebraic_node(node, modules) is expected
 
 
 def test_registry_descriptor_invariants() -> None:
@@ -727,6 +755,7 @@ def test_registry_descriptor_invariants() -> None:
         "clone",
         "conv1d",
         "conv2d",
+        "conv2d_functional",
         "conv3d",
         "conv_transpose2d",
         "layer_norm",
@@ -743,6 +772,7 @@ def test_registry_descriptor_invariants() -> None:
         "squeeze",
         "unflatten",
         "cat",
+        "einsum",
         "mean",
         "sum",
     }
@@ -807,6 +837,12 @@ def test_registry_semantic_flags() -> None:
         "unsqueeze",
         "squeeze",
         "unflatten",
+        "cat",
+        "einsum",
+        "getitem",
+        "split",
+        "chunk",
+        "conv2d_functional",
     }
     batch_equivariant = {name for name, d in OP_REGISTRY.items() if d.batch_equivariant}
     assert batch_equivariant == {
@@ -827,6 +863,7 @@ def test_registry_semantic_flags() -> None:
         # multihead_attention interprets a prepended axis as sequence.
         "conv1d",
         "conv2d",
+        "conv2d_functional",
         "conv3d",
         "conv_transpose2d",
         "layer_norm",
@@ -1030,23 +1067,29 @@ def test_is_algebraic_node_expected_results() -> None:
         assert _is_algebraic_node(method_nodes[name], modules) is False
     # Cost-only descriptors resolve in the registry but stay opaque to the
     # gate: the accepted set is exactly the liftable subset, for both the
-    # registry-wired gate and the verbatim pre-registry copy.
+    # registry-wired gate and the independent contract copy.
     for target in (
         torch.addmm,
         F.scaled_dot_product_attention,
-        operator.getitem,
-        torch.split,
-        torch.chunk,
         torch.clone,
         _ATEN_SDPA,
     ):
         assert lookup_op(function_nodes[target]) is not None
         assert _is_algebraic_node(function_nodes[target], modules) is False
         assert _legacy_is_algebraic_node(function_nodes[target], modules) is False
-    for name in ("addmm", "split", "chunk", "clone"):
+    # Selection and tuple-value forms lower into the e-graph (MKT-205).
+    for target in (operator.getitem, torch.split, torch.chunk):
+        assert lookup_op(function_nodes[target]) is not None
+        assert _is_algebraic_node(function_nodes[target], modules) is True
+        assert _legacy_is_algebraic_node(function_nodes[target], modules) is True
+    for name in ("addmm", "clone"):
         assert lookup_op(method_nodes[name]) is not None
         assert _is_algebraic_node(method_nodes[name], modules) is False
         assert _legacy_is_algebraic_node(method_nodes[name], modules) is False
+    for name in ("split", "chunk"):
+        assert lookup_op(method_nodes[name]) is not None
+        assert _is_algebraic_node(method_nodes[name], modules) is True
+        assert _legacy_is_algebraic_node(method_nodes[name], modules) is True
     # Unknown functions stay unknown even when their __name__ collides.
     assert _is_algebraic_node(function_nodes[matmul], modules) is False
     assert _is_algebraic_node(function_nodes[view], modules) is False

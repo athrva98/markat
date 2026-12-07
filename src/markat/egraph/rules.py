@@ -344,6 +344,86 @@ def _is_scalar_close(meta: ClassMeta, target: float, tol: float = 1e-9) -> bool:
     return meta.scalar_val is not None and abs(float(meta.scalar_val) - target) <= tol
 
 
+# -- MKT-205: contraction, concat, slice, and conv algebraic helpers ----------
+
+#: ``slice`` e-node guard value: 1 marks a slice whose base is a single-use
+#: matmul, so rewriting it to a weight-column matmul cannot duplicate work.
+PRUNABLE_SLICE = 1
+#: ``slice`` e-node guard value: 0 marks any other static slice.
+PLAIN_SLICE = 0
+
+
+def _int_attrs(node: ENode) -> tuple[int, ...] | None:
+    """Positional integer attributes of an e-node, or ``None`` if any is not an int."""
+    out: list[int] = []
+    for value in node.attrs:
+        if isinstance(value, bool) or not isinstance(value, int):
+            return None
+        out.append(int(value))
+    return tuple(out)
+
+
+def static_slice_bounds(
+    shape: tuple[Any, ...] | None, index: Any
+) -> tuple[int, int, int] | None:
+    """Normalise a static single-axis slice to ``(axis, start, end)``.
+
+    Accepted form: a tuple index (or one bare ``slice``) with at most one
+    non-full entry, which must be a ``slice`` with ``step`` of ``None``/``1``
+    and non-negative integer bounds that keep the result non-empty inside the
+    concrete input shape. ``Ellipsis`` expands to full slices. Everything else
+    -- integer indexing (which drops an axis), advanced/boolean/tensor
+    indexing, ``None`` new axes, negative bounds, any other step, symbolic
+    bounds, unknown shapes, or a full slice (which is not a selection at all)
+    -- returns ``None``.
+    """
+    if not isinstance(shape, tuple) or not shape:
+        return None
+    if any(isinstance(dim, bool) or not isinstance(dim, int) for dim in shape):
+        return None
+    if isinstance(index, slice):
+        index = (index,)
+    if not isinstance(index, tuple) or not index:
+        return None
+    if sum(1 for item in index if item is Ellipsis) > 1:
+        return None
+    expanded: list[Any] = []
+    for item in index:
+        if item is Ellipsis:
+            others = len(index) - 1
+            expanded.extend([slice(None)] * max(len(shape) - others, 0))
+        else:
+            expanded.append(item)
+    if len(expanded) > len(shape):
+        return None
+    full = slice(None, None, None)
+    axis: int | None = None
+    bounds: tuple[int, int] | None = None
+    for position, item in enumerate(expanded):
+        if not isinstance(item, slice):
+            return None
+        if item == full:
+            continue
+        if axis is not None:
+            return None
+        if item.step not in (None, 1):
+            return None
+        for bound in (item.start, item.stop):
+            if bound is not None and (
+                isinstance(bound, bool) or not isinstance(bound, int) or bound < 0
+            ):
+                return None
+        size = shape[position]
+        start = 0 if item.start is None else item.start
+        stop = size if item.stop is None else item.stop
+        if start >= size or stop > size or start >= stop:
+            return None
+        axis, bounds = position, (start, stop)
+    if axis is None or bounds is None:
+        return None
+    return (axis, bounds[0], bounds[1])
+
+
 # Identity of the apply wrapper created by :func:`_frozen`. The bridge uses it
 # to decide whether a rule is the canonical standard rule: a caller can keep a
 # standard rule's name and pattern while supplying a different ``apply_fn``, and

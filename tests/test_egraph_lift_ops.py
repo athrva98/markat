@@ -1,0 +1,602 @@
+"""Lifting tests for the MKT-205 tensor-contraction operators.
+
+Covers the FX lifting of ``einsum``, ``cat``, ``split``/``chunk`` projections,
+static ``getitem`` slices, and functional ``conv2d``, plus their e-node
+emission and pricing.
+"""
+
+from __future__ import annotations
+
+import pytest
+import torch
+import torch.fx as fx
+import torch.nn as nn
+import torch.nn.functional as F
+
+from markat.config import AlgebraicConfig, HardwareProfile
+from markat.cost_model import RooflineCostModel
+from markat.egraph import _rs_bridge
+from markat.egraph.core import ClassMeta, EGraph, ENode
+from markat.egraph.pass_runner import (
+    _int_pairs,
+    _is_algebraic_node,
+    _lower_cat,
+    _lower_einsum,
+    _matmul_single_use,
+    _permuted,
+    _split_component_bounds,
+    _einsum_terms,
+    _make_enode_cost_fn,
+    run_egraph_simplification,
+)
+from markat.egraph.rules import build_standard_rules, static_slice_bounds
+
+RULES = {rule.name: rule for rule in build_standard_rules()}
+
+HAVE_RS = _rs_bridge.rust_extension_available()
+ENGINES = ["python"] + (["rust"] if HAVE_RS else [])
+
+
+def _engine(name: str):
+    if name == "rust":
+        if not HAVE_RS:  # pragma: no cover - parametrization skips it
+            raise RuntimeError("the Rust engine was requested but is not installed")
+        return _rs_bridge.EGraphEngine()
+    return EGraph()
+
+
+def _leaf(eg, name: str, shape, const: bool = False) -> int:
+    return eg.add(
+        ENode("leaf", (), (name,)),
+        ClassMeta(shape=shape, dtype=torch.float32, is_const=const),
+    )
+
+
+def _run(monkeypatch: pytest.MonkeyPatch, engine: str, module: nn.Module, *sample):
+    monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
+    monkeypatch.setenv("MARKAT_EGRAPH", engine)
+    torch.manual_seed(11)
+    gm = fx.symbolic_trace(module.eval())
+    with torch.no_grad():
+        reference = gm(*sample)
+    events = run_egraph_simplification(
+        gm,
+        config=AlgebraicConfig(enabled=True),
+        hardware=HardwareProfile(),
+        example_inputs=tuple(sample),
+    )
+    with torch.no_grad():
+        output = gm(*sample)
+    return gm, events, reference, output
+
+
+def _assert_matches(output, reference) -> None:
+    if isinstance(reference, (tuple, list)):
+        assert len(output) == len(reference)
+        for produced, expected in zip(output, reference):
+            assert produced.shape == expected.shape
+            assert torch.allclose(produced, expected, atol=1e-5)
+    else:
+        assert output.shape == reference.shape
+        assert torch.allclose(output, reference, atol=1e-5)
+
+
+def test_static_slice_bounds_accepts_single_axis_unit_step() -> None:
+    assert static_slice_bounds((4, 256), (slice(None), slice(None, 32))) == (1, 0, 32)
+    assert static_slice_bounds((4, 256), (slice(None), slice(8, 32))) == (1, 8, 32)
+    assert static_slice_bounds((4, 256), (slice(None), slice(8, 32, 1))) == (1, 8, 32)
+    assert static_slice_bounds((4, 256), (Ellipsis, slice(8, 32))) == (1, 8, 32)
+    assert static_slice_bounds((4, 8, 16), (Ellipsis, slice(2, 6))) == (2, 2, 6)
+    assert static_slice_bounds((256,), slice(0, 32)) == (0, 0, 32)
+    # A trailing bare slice carries no ellipsis and keeps the leading axes.
+    assert static_slice_bounds((4, 8, 16), (slice(None), slice(0, 4))) == (1, 0, 4)
+    # An open stop is the axis extent.
+    assert static_slice_bounds((4, 16), (slice(None), slice(8, None))) == (1, 8, 16)
+
+
+@pytest.mark.parametrize(
+    "shape,index",
+    [
+        (None, (slice(None), slice(0, 2))),
+        ((), (slice(None), slice(0, 2))),
+        (("B", 8), (slice(None), slice(0, 2))),
+        ((True, 8), (slice(None), slice(0, 2))),
+        ((4, 8), 0),
+        ((4, 8), ()),
+        ((4, 8), (0, slice(0, 2))),
+        ((4, 8), (slice(0, 2), slice(0, 2))),
+        ((4, 8), (slice(0, 2), 0)),
+        ((4, 8), (slice(None), slice(0, 2, 2))),
+        ((4, 8), (slice(None), slice(-2, 4))),
+        ((4, 8), (slice(None), slice(0, -1))),
+        ((4, 8), (slice(None), slice(True, 4))),
+        ((4, 8), (slice(None), slice(8, 8))),
+        ((4, 8), (slice(None), slice(0, 9))),
+        ((4, 8), (slice(None), slice(6, 4))),
+        ((4, 8), (slice(None), slice(None))),
+        ((4, 8), (slice(None), slice(None), slice(None))),
+        ((4, 8), (Ellipsis, Ellipsis, slice(0, 2))),
+        ((4, 8), (torch.tensor([0]),)),
+    ],
+)
+def test_static_slice_bounds_rejects_every_unsupported_form(shape, index) -> None:
+    assert static_slice_bounds(shape, index) is None
+
+
+@pytest.mark.parametrize(
+    "equation,rank_a,rank_b,expected_terms",
+    [
+        ("bi,io->bo", 2, 2, (["b", "i"], ["i", "o"], ["b", "o"])),
+        ("ij,jk->ik", 2, 2, (["i", "j"], ["j", "k"], ["i", "k"])),
+        ("bij,bjk->bik", 3, 3, (["b", "i", "j"], ["b", "j", "k"], ["b", "i", "k"])),
+        (
+            "...ij,...jk->...ik",
+            3,
+            3,
+            (["...0", "i", "j"], ["...0", "j", "k"], ["...0", "i", "k"]),
+        ),
+        (
+            "...ij,...jk->...ik",
+            4,
+            4,
+            (
+                ["...0", "...1", "i", "j"],
+                ["...0", "...1", "j", "k"],
+                ["...0", "...1", "i", "k"],
+            ),
+        ),
+        ("bi,jb->ij", 2, 2, (["b", "i"], ["j", "b"], ["i", "j"])),
+        (" i j , j k -> i k ", 2, 2, (["i", "j"], ["j", "k"], ["i", "k"])),
+    ],
+)
+def test_einsum_terms_expands_supported_equations(
+    equation, rank_a, rank_b, expected_terms
+) -> None:
+    terms = _einsum_terms(equation, rank_a, rank_b)
+    assert terms == expected_terms
+
+
+@pytest.mark.parametrize(
+    "equation,rank_a,rank_b",
+    [
+        (42, 2, 2),
+        ("ij,jk", 2, 2),
+        ("ij->ik", 2, 2),
+        ("ij,jk,jl->il", 2, 2),
+        ("ij,jk,k", 2, 2),
+        ("i#j,jk->ik", 2, 2),
+        ("...ij,jk->...ik", 3, 2),
+        ("ij,...jk->ij", 2, 3),
+        ("...ij,...jk->...ik", 2, 2),
+        ("...ij,...jk->...ik", 1, 1),
+        ("ii,jk->ik", 2, 2),
+        ("ij,jk->ikk", 2, 2),
+        ("ij,jk->iz", 2, 2),
+        ("ij,jk->ik", 2, 2) if False else ("ij,jkl->ik", 2, 3),
+        ("ij,jk->jk", 2, 2),
+        ("ij,ij->j", 2, 2),
+        ("ijk,ikl->jl", 3, 3),
+        ("...ij,...jk->...i...k", 3, 3),
+        ("...ij,...jk->ik", 3, 3),
+        ("ij,jk->...ik", 2, 2),
+    ],
+)
+def test_einsum_terms_rejects_unsupported_equations(equation, rank_a, rank_b) -> None:
+    assert _einsum_terms(equation, rank_a, rank_b) is None
+
+
+class _EinsumModule(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.register_buffer("w", torch.randn(8, 16))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.einsum("bi,io->bo", x, self.w) + 0.0
+
+
+class _EinsumBatched(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.register_buffer("w", torch.randn(2, 8, 16))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.einsum("...ij,...jk->...ik", x, self.w) + 0.0
+
+
+class _EinsumPermuted(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.register_buffer("w", torch.randn(16, 4))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.einsum("bi,jb->ij", x, self.w) + 0.0
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize(
+    "module_type,sample",
+    [
+        (_EinsumModule, torch.randn(4, 8)),
+        (_EinsumBatched, torch.randn(2, 4, 8)),
+        (_EinsumPermuted, torch.randn(4, 8)),
+    ],
+)
+def test_einsum_lowering_matches_the_reference(
+    monkeypatch: pytest.MonkeyPatch, engine, module_type, sample
+) -> None:
+    torch.manual_seed(5)
+    gm, events, reference, output = _run(monkeypatch, engine, module_type(), sample)
+    assert events, engine
+    _assert_matches(output, reference)
+    # The contraction is a matmul in the lifted graph, never an einsum call.
+    assert not any(
+        node.op == "call_function" and node.target is torch.einsum
+        for node in gm.graph.nodes
+    )
+
+
+class _EinsumUnsupported(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.register_buffer("w", torch.randn(8, 8))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        diagonal = torch.einsum("ii->i", x)
+        implicit = torch.einsum("ij,jk", x, x)
+        three = torch.einsum("ij,jk,kl->il", x, x, x)
+        return diagonal.sum() + implicit.sum() + three
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_unsupported_einsum_forms_stay_opaque(
+    monkeypatch: pytest.MonkeyPatch, engine
+) -> None:
+    sample = torch.randn(8, 8)
+    gm, events, reference, output = _run(monkeypatch, engine, _EinsumUnsupported(), sample)
+    assert any(
+        node.op == "call_function" and node.target is torch.einsum
+        for node in gm.graph.nodes
+    )
+    _assert_matches(output, reference)
+
+
+def test_lower_einsum_rejects_unknown_and_mismatched_extents() -> None:
+    eg = EGraph()
+    x = eg.add(ENode("leaf", (), ("x",)), ClassMeta(shape=None))
+    w = _leaf(eg, "w", (8, 16), const=True)
+    assert _lower_einsum(eg, "bi,io->bo", x, w, (4, 16)) is None
+
+    eg2 = EGraph()
+    a = _leaf(eg2, "a", (2, 4, 8))
+    b = _leaf(eg2, "b", (3, 8, 16))
+    # A shared batch label with different extents is not a matmul broadcast.
+    assert _lower_einsum(eg2, "...ij,...jk->...ik", a, b, (2, 4, 16)) is None
+
+    eg3 = EGraph()
+    a3 = _leaf(eg3, "a3", (4, 8))
+    b3 = _leaf(eg3, "b3", (8, 16), const=True)
+    # The declared output shape must match the contraction.
+    assert _lower_einsum(eg3, "bi,io->bo", a3, b3, (4, 17)) is None
+    assert _lower_einsum(eg3, "bi,io->bo", a3, b3, None) is None
+
+
+def test_permuted_returns_the_operand_for_an_identity_order() -> None:
+    eg = EGraph()
+    x = _leaf(eg, "x", (4, 8))
+    assert _permuted(eg, x, ["a", "b"], ["a", "b"], (4, 8)) == x
+    permuted = _permuted(eg, x, ["a", "b"], ["b", "a"], (8, 4))
+    assert permuted != x
+    assert eg.classes[permuted].meta.shape == (8, 4)
+
+
+def test_lower_cat_builds_a_left_associated_chain() -> None:
+    eg = EGraph()
+    a = _leaf(eg, "a", (2, 4))
+    b = _leaf(eg, "b", (2, 8))
+    c = _leaf(eg, "c", (2, 16))
+    cat = _lower_cat(eg, [a, b, c], -1, (2, 28))
+    assert cat is not None
+    node = next(iter(eg.classes[eg.find(cat)].nodes))
+    assert node.op == "cat"
+    assert node.attrs == (1,)
+    inner = eg.classes[eg.find(node.args[0])]
+    inner_node = next(iter(inner.nodes))
+    assert inner_node.op == "cat" and inner_node.attrs == (1,)
+    assert eg.classes[eg.find(cat)].meta.shape == (2, 28)
+    assert _lower_cat(eg, [a], -1, (2, 4)) == a
+
+
+def test_lower_cat_rejects_malformed_requests() -> None:
+    eg = EGraph()
+    a = _leaf(eg, "a", (2, 4))
+    b = _leaf(eg, "b", (3, 4))
+    assert _lower_cat(eg, [], 0, None) is None
+    assert _lower_cat(eg, [a, _leaf(eg, "c", (6, 3))], 0, (8, 4)) is None
+    assert _lower_cat(eg, [a, b], 2, (5, 4)) is None
+    assert _lower_cat(eg, [a, b], 0, (5, 5)) is None
+    assert _lower_cat(eg, [a, _leaf(eg, "d", None)], 0, None) is None
+    unknown = eg.add(ENode("leaf", (), ("u",)), ClassMeta(shape=None))
+    assert _lower_cat(eg, [unknown, b], 0, (5, 4)) is None
+    assert _lower_cat(eg, [a, b], "0", (5, 4)) is None
+
+
+class _CatThreeWays(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.register_buffer("w", torch.randn(8, 4))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        first, second, third = x[:, :2], x[:, 2:4], x[:, 4:8]
+        return torch.cat([first, second, third], dim=-1) @ self.w
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_three_way_cat_lifts_and_preserves_values(
+    monkeypatch: pytest.MonkeyPatch, engine
+) -> None:
+    sample = torch.randn(3, 8)
+    gm, events, reference, output = _run(monkeypatch, engine, _CatThreeWays(), sample)
+    _assert_matches(output, reference)
+    assert any(
+        node.op == "call_function" and node.target is torch.cat
+        for node in gm.graph.nodes
+    )
+
+
+def test_split_component_bounds_resolves_static_components() -> None:
+    split_int = fx.Graph().call_function(torch.split, (0, 4, 1))
+    assert _split_component_bounds((8, 16), split_int, 0) == (1, 0, 4)
+    assert _split_component_bounds((8, 16), split_int, 3) == (1, 12, 16)
+    assert _split_component_bounds((8, 16), split_int, 9) is None
+
+    split_list = fx.Graph().call_function(torch.split, (0, [4, 2, 10], 1))
+    assert _split_component_bounds((8, 16), split_list, 1) == (1, 4, 6)
+    assert _split_component_bounds((8, 16), split_list, 3) is None
+
+    chunk_node = fx.Graph().call_function(torch.chunk, (0, 3, -1))
+    assert _split_component_bounds((8, 5), chunk_node, 0) == (1, 0, 2)
+    assert _split_component_bounds((8, 5), chunk_node, 2) == (1, 4, 5)
+    assert _split_component_bounds((8, 5), chunk_node, 3) is None
+
+
+def test_split_component_bounds_rejects_malformed_requests() -> None:
+    assert _split_component_bounds((), fx.Graph().call_function(torch.split, (0, 4)), 0) is None
+    split_node = fx.Graph().call_function(torch.split, (0, 4, 1))
+    assert _split_component_bounds((8, 16), split_node, -1) is None
+    assert _split_component_bounds((8, 16), split_node, True) is None
+    assert _split_component_bounds((8, 16), split_node, "0") is None
+    wrong_dim = fx.Graph().call_function(torch.split, (0, 4, "1"))
+    assert _split_component_bounds((8, 16), wrong_dim, 0) is None
+    out_of_range = fx.Graph().call_function(torch.split, (0, 4, 3))
+    assert _split_component_bounds((8, 16), out_of_range, 0) is None
+    zero = fx.Graph().call_function(torch.split, (0, 0, 1))
+    assert _split_component_bounds((8, 16), zero, 0) is None
+    bad_list = fx.Graph().call_function(torch.split, (0, [4, -2], 1))
+    assert _split_component_bounds((8, 16), bad_list, 0) is None
+    bad_list_type = fx.Graph().call_function(torch.split, (0, "4", 1))
+    assert _split_component_bounds((8, 16), bad_list_type, 0) is None
+    overflow = fx.Graph().call_function(torch.split, (0, [4, 99], 1))
+    assert _split_component_bounds((8, 16), overflow, 1) is None
+    bad_chunk = fx.Graph().call_function(torch.chunk, (0, 0, 1))
+    assert _split_component_bounds((8, 16), bad_chunk, 0) is None
+    # A node that is not a split/chunk call is rejected.
+    other = fx.Graph().call_function(torch.cat, (0,))
+    assert _split_component_bounds((8, 16), other, 0) is None
+
+
+class _SplitPrune(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.register_buffer("w", torch.randn(16, 64))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        full = x @ self.w
+        first, _second = torch.split(full, 32, dim=-1)
+        return first
+
+
+class _ChunkPrune(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.register_buffer("w", torch.randn(16, 64))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        full = x @ self.w
+        first, _second = torch.chunk(full, 2, dim=-1)
+        return first
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize("module_type", [_SplitPrune, _ChunkPrune])
+def test_split_and_chunk_projection_preserves_values(
+    monkeypatch: pytest.MonkeyPatch, engine, module_type
+) -> None:
+    """The tuple-projected component stays correct under the full pass.
+
+    The selected component is lifted as a static slice of the pre-split
+    tensor. The tuple-valued node itself remains the consumer that keeps the
+    full matmul materialised, so the cost model keeps both: a split projection
+    never prunes work that the split still reads. The pruned form is exercised
+    directly in ``test_split_projection_bounds_enable_slice_pruning``.
+    """
+    sample = torch.randn(3, 16)
+    _gm, _events, reference, output = _run(monkeypatch, engine, module_type(), sample)
+    _assert_matches(output, reference)
+
+
+class _DynamicSlice(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.register_buffer("w", torch.randn(8, 16))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # A tensor index and an integer index are not static single-axis
+        # slices; both stay opaque and the graph is preserved.
+        rows = torch.tensor([0, 1])
+        return (x[rows] @ self.w)[0]
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_unsupported_getitem_stays_opaque(
+    monkeypatch: pytest.MonkeyPatch, engine
+) -> None:
+    sample = torch.randn(4, 8)
+    gm, events, reference, output = _run(monkeypatch, engine, _DynamicSlice(), sample)
+    _assert_matches(output, reference)
+    assert events == []
+
+
+def test_int_pairs_normalises_conv_parameters() -> None:
+    assert _int_pairs(1, 2) == (1, 1)
+    assert _int_pairs((2, 3), 2) == (2, 3)
+    assert _int_pairs([2, 3], 2) == (2, 3)
+    assert _int_pairs((2,), 2) is None
+    assert _int_pairs((2, True), 2) is None
+    assert _int_pairs((-1, 2), 2) is None
+    assert _int_pairs(True, 2) is None
+    assert _int_pairs("1", 2) is None
+
+
+class _Conv1x1(nn.Module):
+    def __init__(self, bias: bool = True) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.randn(6, 4, 1, 1))
+        self.bias = nn.Parameter(torch.randn(6)) if bias else None
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return F.conv2d(x, self.weight, self.bias, stride=1, padding=0)
+
+
+class _Conv3x3(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.randn(6, 4, 3, 3))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return F.conv2d(x, self.weight, None, stride=1, padding=1)
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize("bias", [True, False])
+def test_conv2d_1x1_lift_keeps_values_and_cost_order(
+    monkeypatch: pytest.MonkeyPatch, engine, bias
+) -> None:
+    """The 1x1 conv equivalence is added, and the cheaper conv still ships."""
+    sample = torch.randn(2, 4, 3, 5)
+    gm, _events, reference, output = _run(monkeypatch, engine, _Conv1x1(bias), sample)
+    _assert_matches(output, reference)
+    targets = {node.target for node in gm.graph.nodes if node.op == "call_function"}
+    assert F.conv2d in targets
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_conv2d_3x3_stays_as_a_convolution(
+    monkeypatch: pytest.MonkeyPatch, engine
+) -> None:
+    sample = torch.randn(2, 4, 3, 5)
+    gm, events, reference, output = _run(monkeypatch, engine, _Conv3x3(), sample)
+    _assert_matches(output, reference)
+    targets = {node.target for node in gm.graph.nodes if node.op == "call_function"}
+    assert F.conv2d in targets
+    assert events == []
+
+
+def test_gate_accepts_only_the_documented_conv_keywords() -> None:
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    w = graph.placeholder("w")
+    ok = graph.call_function(F.conv2d, (x, w), {"stride": 1, "groups": 1})
+    bad = graph.call_function(F.conv2d, (x, w), {"stride": 1, "padding_mode": "zeros"})
+    assert _is_algebraic_node(ok, {}) is True
+    assert _is_algebraic_node(bad, {}) is False
+    add_kw = graph.call_function(torch.add, (x, w), {"alpha": 1.0})
+    assert _is_algebraic_node(add_kw, {}) is False
+
+
+def test_matmul_single_use_requires_a_matmul_with_one_user() -> None:
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    w = graph.placeholder("w")
+    mm = graph.call_function(torch.matmul, (x, w))
+    graph.output(mm)
+    assert _matmul_single_use(mm) is True
+    second = graph.call_function(torch.matmul, (mm, w))
+    graph.output((mm, second))
+    assert _matmul_single_use(mm) is False
+    assert _matmul_single_use(x) is False
+    assert _matmul_single_use(object()) is False
+
+
+def test_cost_function_prices_the_new_e_nodes_deterministically() -> None:
+    eg = EGraph()
+    x = _leaf(eg, "x", (4, 8))
+    y = _leaf(eg, "y", (4, 8))
+    w = _leaf(eg, "w", (8, 16), const=True)
+    cat = eg.add(ENode("cat", (x, y), (1,)), ClassMeta(shape=(4, 16)))
+    sliced = eg.add(ENode("slice", (x,), (1, 0, 4, 0)), ClassMeta(shape=(4, 4)))
+    image = _leaf(eg, "image", (2, 3, 4, 5))
+    conv_w = _leaf(eg, "conv_w", (6, 3, 1, 1), const=True)
+    conv = eg.add(
+        ENode("conv2d", (image, conv_w), (1, 1, 0, 0, 1, 1, 1)),
+        ClassMeta(shape=(2, 6, 4, 5)),
+    )
+    cost = _make_enode_cost_fn(RooflineCostModel(HardwareProfile()))
+    cat_node = next(iter(eg.classes[cat].nodes))
+    slice_node = next(iter(eg.classes[sliced].nodes))
+    conv_node = next(iter(eg.classes[conv].nodes))
+    cat_cost = cost(cat_node, eg)
+    slice_cost = cost(slice_node, eg)
+    assert cat_cost > slice_cost >= 0.0
+    assert cost(conv_node, eg) > 0.0
+    # Deterministic: the same node prices identically on a replay.
+    assert cost(cat_node, eg) == cat_cost
+
+
+def test_algebraic_guard_rejects_cost_only_and_missing_keyword_entries() -> None:
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    unknown = graph.call_function(torch.mean, (x,), {"new_kw": 1})
+    assert _is_algebraic_node(unknown, {}) is False
+    clone_kw = graph.call_function(torch.clone, (x,), {"memory_format": 1})
+    assert _is_algebraic_node(clone_kw, {}) is False
+    inplace = graph.call_function(F.relu, (x,), {"inplace": True})
+    assert _is_algebraic_node(inplace, {}) is False
+
+
+class _ConvWithPrunedHead(nn.Module):
+    """A splice that carries both a conv2d e-node and a pruned matmul."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.randn(6, 4, 1, 1))
+        self.bias = nn.Parameter(torch.randn(6))
+        self.register_buffer("head", torch.randn(128, 256))
+
+    def forward(self, x: torch.Tensor, image: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        pruned = (x @ self.head)[:, :32]
+        conv = F.conv2d(image, self.weight, self.bias, stride=1, padding=0)
+        return pruned, conv + 0.0
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_conv2d_e_node_is_emitted_by_a_splice(
+    monkeypatch: pytest.MonkeyPatch, engine
+) -> None:
+    torch.manual_seed(19)
+    x = torch.randn(8, 128)
+    image = torch.randn(2, 4, 3, 5)
+    gm, events, reference, output = _run(
+        monkeypatch, engine, _ConvWithPrunedHead(), x, image
+    )
+    assert events
+    _assert_matches(output, reference)
+    targets = {node.target for node in gm.graph.nodes if node.op == "call_function"}
+    assert F.conv2d in targets
+
+
+def test_lower_einsum_rejects_term_rank_mismatch() -> None:
+    eg = EGraph()
+    a = _leaf(eg, "a", (2, 4, 8))
+    b = _leaf(eg, "b", (3, 8, 16), const=True)
+    # The equation spells two-index terms but the operands are rank 3.
+    assert _lower_einsum(eg, "ij,jk->ik", a, b, (2, 4, 16)) is None

@@ -44,10 +44,18 @@ opaque: the ``call_module`` gate still accepts exactly ``nn.Linear``.
 
 Slice-3 addition: :attr:`OpDescriptor.liftable` separates the algebraic ops
 (the gate's fixed accepted set) from cost-only descriptors the cost model
-classifies (``addmm``, ``scaled_dot_product_attention``, ``getitem``,
-``split``, ``chunk``, ``clone``). Cost-only ops never lift into the
-e-graph; they exist so the cost model resolves the same targets through
-this registry instead of ``__name__`` strings.
+classifies (``addmm``, ``scaled_dot_product_attention``, ``clone``).
+Cost-only ops never lift into the e-graph; they exist so the cost model
+resolves the same targets through this registry instead of ``__name__``
+strings.
+
+MKT-205 addition: the tensor-contraction descriptors are liftable. ``einsum``
+lowers to a matmul chain, ``cat`` to a binary cat e-node chain, ``getitem`` to
+a static ``slice`` e-node, ``split``/``chunk`` to the static slices of their
+tuple projections, and ``F.conv2d`` to a ``conv2d`` e-node. The module
+spellings (``nn.Conv2d`` and friends) stay cost-only: only the functional
+``F.conv2d`` form has an e-graph lowering, exactly like the linear descriptor's
+function/module split.
 """
 
 from __future__ import annotations
@@ -407,6 +415,17 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
         mem_bytes_fn=_matmul_mem_bytes,
     ),
     OpDescriptor(
+        # Two-operand einsum. The lifting pass lowers the supported
+        # contraction forms (a single contracted index, no repeated index
+        # within one operand, optional leading ``...`` batch axes shared by
+        # both operands) to a permute/matmul chain; every other equation
+        # stays an opaque leaf.
+        name="einsum",
+        function_targets=(torch.einsum,),
+        arity=(2, None),
+        batch_equivariant=False,
+    ),
+    OpDescriptor(
         name="transpose",
         function_targets=_resolved_targets(
             torch.transpose, aten=(("transpose", "int"),)
@@ -557,14 +576,19 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
     ),
     OpDescriptor(
         # Selection by index: no arithmetic, and the output shape depends
-        # on the index argument, not on the input shape alone.
+        # on the index argument, not on the input shape alone. Liftable only
+        # for the static single-axis slices the ``slice`` e-node represents;
+        # the lifting pass keeps every other index form (integer, advanced,
+        # symbolic, multi-axis) opaque.
         name="getitem",
         function_targets=(operator.getitem,),
         arity=(2, 2),
-        liftable=False,
         flops_fn=_zero_flops,
     ),
     OpDescriptor(
+        # Tuple-valued ops: each selected component lifts as a static slice
+        # of the pre-split tensor (see the e-graph lifting pass). The tuple
+        # itself has no tensor representation.
         name="split",
         function_targets=_resolved_targets(
             torch.split,
@@ -572,7 +596,6 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
         ),
         method_names=("split",),
         arity=(2, None),
-        liftable=False,
         flops_fn=_zero_flops,
     ),
     OpDescriptor(
@@ -582,7 +605,6 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
         ),
         method_names=("chunk",),
         arity=(2, None),
-        liftable=False,
         flops_fn=_zero_flops,
     ),
     OpDescriptor(
@@ -622,6 +644,17 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
         module_targets=(nn.Conv2d,),
         batch_equivariant=True,
         liftable=False,
+    ),
+    OpDescriptor(
+        # The functional spelling of a 2-D convolution. It is the only form
+        # with an e-graph lowering (a ``conv2d`` e-node that the 1x1 rule
+        # rewrites to a matmul); the nn.Conv2d module stays cost-only because
+        # a lifted module would have to reconstruct its parameters inside the
+        # e-graph.
+        name="conv2d_functional",
+        function_targets=(F.conv2d,),
+        arity=(2, 4),
+        batch_equivariant=True,
     ),
     OpDescriptor(
         name="conv3d",
@@ -674,14 +707,13 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
         liftable=False,
     ),
     OpDescriptor(
-        # torch.cat (call_function) and the aten.cat.default overload
-        # torch.export emits. Registered so the metadata propagator can
-        # dispatch the symbolic shape arithmetic on the canonical name; the
-        # cost model keeps its own accounting for the concatenated traffic.
+        # torch.cat (call_function), the aten.cat.default overload
+        # torch.export emits, and the Tensor-level spellings of the same
+        # op. Lifted as a binary ``cat`` e-node; a multi-input call lowers
+        # to a left-associated chain of binary cats.
         name="cat",
         function_targets=_resolved_targets(torch.cat, aten=(("cat", "default"),)),
         arity=(1, None),
-        liftable=False,
         flops_fn=_zero_flops,
     ),
     OpDescriptor(
