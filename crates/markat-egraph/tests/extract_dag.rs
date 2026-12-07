@@ -1,0 +1,452 @@
+//! Acceptance tests for single-payment (DAG) extraction (MKT-203).
+//!
+//! These mirror the Python acceptance suite on the same islands: the measured
+//! tree-vs-DAG gap, exactness proved against an exhaustive oracle, acyclicity,
+//! the deterministic greedy fallback's measured gap, exactness at 500 candidate
+//! e-nodes, and the 32-layer latency gate. The latency here is wall-clock inside
+//! the solver; the acceptance gate in the Python suite measures the same
+//! extraction in process CPU time (MKT-201 benchmark style).
+
+use std::time::Instant;
+
+use markat_egraph_rs::extract_dag::{
+    solve_island, solve_island_with_limit, Island, Mode, NodeSpec, MAX_EXACT_NODES, TIE_EPS,
+};
+
+/// Build an island from `(class, cost, children)` triples.
+fn island(num_classes: usize, nodes: &[(usize, f64, &[usize])], roots: &[usize]) -> Island {
+    let specs = nodes
+        .iter()
+        .map(|(class, cost, children)| NodeSpec {
+            class: *class,
+            cost: *cost,
+            children: children.to_vec(),
+            refs: children.to_vec(),
+        })
+        .collect();
+    Island::new(num_classes, specs, roots.to_vec())
+}
+
+fn nodes_of(island: &Island) -> Vec<Vec<usize>> {
+    let mut nodes_of = vec![Vec::new(); island.num_classes];
+    for (index, node) in island.nodes.iter().enumerate() {
+        nodes_of[node.class].push(index);
+    }
+    nodes_of
+}
+
+/// Exhaustive optimum over every closed, acyclic selection.
+fn brute_force(island: &Island) -> f64 {
+    let nodes_of = nodes_of(island);
+    let mut choices: Vec<Vec<Option<usize>>> = Vec::new();
+    for entries in &nodes_of {
+        let mut options: Vec<Option<usize>> = entries.iter().map(|&index| Some(index)).collect();
+        options.push(None);
+        choices.push(options);
+    }
+    let mut selection = vec![None; island.num_classes];
+    let mut best = f64::INFINITY;
+    fn recurse(
+        island: &Island,
+        choices: &[Vec<Option<usize>>],
+        selection: &mut Vec<Option<usize>>,
+        index: usize,
+        best: &mut f64,
+    ) {
+        if index == island.num_classes {
+            if island.roots.iter().any(|&root| selection[root].is_none()) {
+                return;
+            }
+            let mut total = 0.0;
+            for &node_index in selection.iter().flatten() {
+                total += island.nodes[node_index].cost;
+                if island.nodes[node_index]
+                    .children
+                    .iter()
+                    .any(|&child| selection[child].is_none())
+                {
+                    return;
+                }
+            }
+            // Independent cycle check over every selected class.
+            let mut state = vec![0u8; island.num_classes];
+            for start in 0..island.num_classes {
+                if selection[start].is_none() || state[start] != 0 {
+                    continue;
+                }
+                let mut stack: Vec<(usize, usize)> = vec![(start, 0)];
+                state[start] = 1;
+                while let Some((owner, cursor)) = stack.last().copied() {
+                    let Some(node_index) = selection[owner] else {
+                        state[owner] = 2;
+                        stack.pop();
+                        continue;
+                    };
+                    let children = &island.nodes[node_index].children;
+                    if cursor >= children.len() {
+                        state[owner] = 2;
+                        stack.pop();
+                        continue;
+                    }
+                    stack.last_mut().expect("non-empty").1 = cursor + 1;
+                    let child = children[cursor];
+                    if state[child] == 1 {
+                        return;
+                    }
+                    if state[child] == 0 {
+                        state[child] = 1;
+                        stack.push((child, 0));
+                    }
+                }
+            }
+            if total < *best {
+                *best = total;
+            }
+            return;
+        }
+        for &option in &choices[index] {
+            selection[index] = option;
+            recurse(island, choices, selection, index + 1, best);
+        }
+        selection[index] = None;
+    }
+    recurse(island, &choices, &mut selection, 0, &mut best);
+    best
+}
+
+fn selected_cost(solution: &markat_egraph_rs::extract_dag::Solution, island: &Island) -> Vec<f64> {
+    solution
+        .selection
+        .iter()
+        .map(|entry| match entry {
+            Some(index) => island.nodes[*index].cost,
+            None => f64::NAN,
+        })
+        .collect()
+}
+
+fn diamond() -> Island {
+    // x, w, shared(9), left{reuse(1), dup(6)}, right{reuse(1), dup(6)}, root(1)
+    island(
+        6,
+        &[
+            (0, 0.0, &[]),
+            (1, 0.0, &[]),
+            (2, 9.0, &[0, 1]),
+            (3, 1.0, &[2]),
+            (3, 6.0, &[0, 1]),
+            (4, 1.0, &[2]),
+            (4, 6.0, &[0, 1]),
+            (5, 1.0, &[3, 4]),
+        ],
+        &[5],
+    )
+}
+
+fn acyclic_fixture() -> Island {
+    // x, A{a_loop(B)=1, a_leaf(x)=10}, B{b_loop(A)=1, b_leaf(x)=10}, root=1
+    island(
+        4,
+        &[
+            (0, 0.0, &[]),
+            (1, 1.0, &[2]),
+            (1, 10.0, &[0]),
+            (2, 1.0, &[1]),
+            (2, 10.0, &[0]),
+            (3, 1.0, &[1, 2]),
+        ],
+        &[3],
+    )
+}
+
+fn greedy_gap_fixture() -> Island {
+    // Measured: exact 11, greedy 12. The greedy's share-aware round frees the
+    // shared classes but not the 9-unit hook it would have to pay to use them.
+    island(
+        4,
+        &[
+            (0, 2.0, &[]),
+            (1, 9.0, &[0]),
+            (2, 5.0, &[0]),
+            (3, 9.0, &[2]),
+            (3, 5.0, &[2]),
+            (3, 0.0, &[0, 1]),
+        ],
+        &[3],
+    )
+}
+
+fn fanout_island(consumers: usize, duplicate_cost: f64) -> Island {
+    // x(0), w(1), projection(2)=100, consumer classes {reuse(1), dup}, chain adds.
+    let mut nodes: Vec<(usize, f64, Vec<usize>)> =
+        vec![(0, 0.0, vec![]), (1, 0.0, vec![]), (2, 100.0, vec![0, 1])];
+    let mut class = 3;
+    let mut consumer_classes = Vec::new();
+    for _ in 0..consumers {
+        let key = class;
+        nodes.push((key, 0.0, vec![]));
+        class += 1;
+        nodes.push((class, 1.0, vec![2, key]));
+        nodes.push((class, duplicate_cost, vec![0, 1]));
+        consumer_classes.push(class);
+        class += 1;
+    }
+    let mut root = consumer_classes[0];
+    for consumer in consumer_classes.iter().skip(1) {
+        nodes.push((class, 1.0, vec![root, *consumer]));
+        root = class;
+        class += 1;
+    }
+    let borrowed: Vec<(usize, f64, &[usize])> = nodes
+        .iter()
+        .map(|(owner, cost, children)| (*owner, *cost, children.as_slice()))
+        .collect();
+    island(class, &borrowed, &[root])
+}
+
+#[test]
+fn diamond_is_globally_minimal() {
+    let island = diamond();
+    let oracle = brute_force(&island);
+    assert_eq!(oracle, 12.0);
+    let solution = solve_island(&island, 1.0, MAX_EXACT_NODES);
+    assert_eq!(solution.mode, Mode::Exact);
+    assert!(solution.exact);
+    assert_eq!(solution.total, oracle);
+    // Paid cost per class: root 1, shared 9, both consumers reuse (1 each).
+    assert_eq!(
+        selected_cost(&solution, &island),
+        vec![0.0, 0.0, 9.0, 1.0, 1.0, 1.0]
+    );
+}
+
+#[test]
+fn shared_projection_is_paid_once() {
+    // Ten consumers make sharing beat the 15-unit duplicate rewrite
+    // (100 + 10 + 9 = 119 versus 10 * 15 + 9 = 159).
+    let island = fanout_island(10, 15.0);
+    let solution = solve_island(&island, 1.0, MAX_EXACT_NODES);
+    assert_eq!(solution.total, 119.0);
+    let paid = selected_cost(&solution, &island)
+        .iter()
+        .filter(|value| !value.is_nan())
+        .sum::<f64>();
+    assert_eq!(paid, 119.0);
+
+    // Three consumers with a 600-unit duplicate: sharing is still optimal
+    // (100 + 3 * 1 + 2 = 105 versus 3 * 600 + 2).
+    let island = fanout_island(3, 600.0);
+    let solution = solve_island(&island, 1.0, MAX_EXACT_NODES);
+    assert_eq!(solution.total, 100.0 + 3.0 + 2.0);
+}
+
+#[test]
+fn cost_attractive_cycle_is_rejected() {
+    let island = acyclic_fixture();
+    assert_eq!(brute_force(&island), 12.0);
+    let solution = solve_island(&island, 1.0, MAX_EXACT_NODES);
+    assert_eq!(solution.mode, Mode::Exact);
+    assert_eq!(solution.total, 12.0);
+    // At most one of the two 1-unit loop nodes is selected.
+    let a_loop = solution.selection[1] == Some(1);
+    let b_loop = solution.selection[2] == Some(3);
+    assert!(!(a_loop && b_loop));
+}
+
+#[test]
+fn tree_island_uses_the_reference_relaxation() {
+    let island = island(3, &[(0, 2.0, &[]), (1, 2.0, &[0]), (2, 2.0, &[1])], &[2]);
+    let solution = solve_island(&island, 1.0, MAX_EXACT_NODES);
+    assert_eq!(solution.mode, Mode::Tree);
+    assert!(solution.exact);
+    assert_eq!(solution.total, 6.0);
+}
+
+#[test]
+fn greedy_fallback_reports_its_measured_gap() {
+    let island = greedy_gap_fixture();
+    let exact = solve_island(&island, 1.0, MAX_EXACT_NODES);
+    assert_eq!(exact.mode, Mode::Exact);
+    assert_eq!(exact.total, 11.0);
+    assert_eq!(exact.greedy_total, 12.0);
+
+    let fallback = solve_island_with_limit(&island, 1.0, MAX_EXACT_NODES, 1);
+    let replay = solve_island_with_limit(&island, 1.0, MAX_EXACT_NODES, 1);
+    assert_eq!(fallback.mode, Mode::Greedy);
+    assert!(!fallback.exact);
+    assert_eq!(fallback.selection, replay.selection);
+    assert_eq!(fallback.total, 12.0);
+    assert_eq!(fallback.total - exact.total, 1.0);
+    println!(
+        "rust greedy gap: exact={} greedy={} gap={}",
+        exact.total,
+        fallback.total,
+        fallback.total - exact.total
+    );
+}
+
+#[test]
+fn oversized_island_skips_the_exact_solver() {
+    let island = fanout_island(3, 600.0);
+    assert!(island.nodes.len() < MAX_EXACT_NODES);
+    let forced = solve_island(&island, 0.0, 0);
+    assert_eq!(forced.mode, Mode::Greedy);
+    assert!(!forced.exact);
+}
+
+#[test]
+fn five_hundred_candidate_nodes_solve_exactly() {
+    // 62 independent diamonds: 62 * 8 = 496 candidate e-nodes.
+    let mut nodes: Vec<(usize, f64, Vec<usize>)> = Vec::new();
+    let mut roots = Vec::new();
+    let mut class = 0usize;
+    for _ in 0..62 {
+        let x = class;
+        let w = class + 1;
+        let shared = class + 2;
+        let left = class + 3;
+        let right = class + 4;
+        let root = class + 5;
+        nodes.push((x, 0.0, vec![]));
+        nodes.push((w, 0.0, vec![]));
+        nodes.push((shared, 9.0, vec![x, w]));
+        nodes.push((left, 1.0, vec![shared]));
+        nodes.push((left, 6.0, vec![x, w]));
+        nodes.push((right, 1.0, vec![shared]));
+        nodes.push((right, 6.0, vec![x, w]));
+        nodes.push((root, 1.0, vec![left, right]));
+        roots.push(root);
+        class += 6;
+    }
+    let borrowed: Vec<(usize, f64, &[usize])> = nodes
+        .iter()
+        .map(|(owner, cost, children)| (*owner, *cost, children.as_slice()))
+        .collect();
+    let island = island(class, &borrowed, &roots);
+    assert_eq!(island.nodes.len(), 496);
+    assert!(island.nodes.len() <= MAX_EXACT_NODES);
+    let solution = solve_island(&island, 1.0, MAX_EXACT_NODES);
+    assert_eq!(solution.mode, Mode::Exact);
+    assert!(solution.exact);
+    assert_eq!(solution.total, 62.0 * 12.0);
+}
+
+fn xorshift(state: &mut u64) -> u64 {
+    let mut value = *state;
+    value ^= value << 13;
+    value ^= value >> 7;
+    value ^= value << 17;
+    *state = value;
+    value
+}
+
+#[test]
+fn random_islands_match_the_exhaustive_oracle() {
+    for seed in 0..200u64 {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let num_classes = 3 + (xorshift(&mut state) % 3) as usize;
+        let mut nodes: Vec<(usize, f64, Vec<usize>)> = Vec::new();
+        for owner in 0..num_classes {
+            let count = 1 + (xorshift(&mut state) % 2) as usize;
+            for _ in 0..count {
+                let mut children = Vec::new();
+                if owner > 0 {
+                    let child_count = 1 + (xorshift(&mut state) % 2) as usize;
+                    for _ in 0..child_count {
+                        let child = (xorshift(&mut state) as usize) % owner;
+                        if !children.contains(&child) {
+                            children.push(child);
+                        }
+                    }
+                }
+                let costs = [0.0, 1.0, 2.0, 5.0, 9.0];
+                let cost = costs[(xorshift(&mut state) as usize) % costs.len()];
+                nodes.push((owner, cost, children));
+            }
+        }
+        let borrowed: Vec<(usize, f64, &[usize])> = nodes
+            .iter()
+            .map(|(owner, cost, children)| (*owner, *cost, children.as_slice()))
+            .collect();
+        let island = island(num_classes, &borrowed, &[num_classes - 1]);
+        let oracle = brute_force(&island);
+        let solution = solve_island(&island, 1.0, MAX_EXACT_NODES);
+        assert!(solution.exact, "seed {seed} did not close");
+        assert!(
+            (solution.total - oracle).abs() <= TIE_EPS,
+            "seed {seed}: solver {} oracle {}",
+            solution.total,
+            oracle
+        );
+    }
+}
+
+#[test]
+fn thirty_two_layer_island_latency() {
+    // 32 layers x 5-way shared projection fanout, chained: 642 candidate nodes.
+    let mut nodes: Vec<(usize, f64, Vec<usize>)> = vec![(0, 0.0, vec![]), (1, 0.0, vec![])];
+    let mut next = 2usize;
+    let mut x = 0usize;
+    for _ in 0..32 {
+        let projection = next;
+        nodes.push((projection, 1000.0, vec![x, 1]));
+        next += 1;
+        let mut consumers = Vec::new();
+        for _ in 0..5 {
+            let key = next;
+            let consumer = next + 1;
+            nodes.push((key, 0.0, vec![]));
+            nodes.push((consumer, 10.0, vec![projection, key]));
+            nodes.push((consumer, 600.0, vec![x, 1]));
+            consumers.push(consumer);
+            next += 3;
+        }
+        let mut root = consumers[0];
+        for consumer in consumers.iter().skip(1) {
+            nodes.push((next, 1.0, vec![root, *consumer]));
+            root = next;
+            next += 1;
+        }
+        x = root;
+    }
+    let borrowed: Vec<(usize, f64, &[usize])> = nodes
+        .iter()
+        .map(|(owner, cost, children)| (*owner, *cost, children.as_slice()))
+        .collect();
+    let island = island(next, &borrowed, &[x]);
+    assert_eq!(island.nodes.len(), 642);
+    assert!(island.nodes.len() > MAX_EXACT_NODES);
+
+    let mut best = f64::INFINITY;
+    let mut solution = solve_island(&island, 0.02, MAX_EXACT_NODES);
+    for _ in 0..5 {
+        let start = Instant::now();
+        solution = solve_island(&island, 0.02, MAX_EXACT_NODES);
+        best = best.min(start.elapsed().as_secs_f64());
+    }
+    assert_eq!(solution.mode, Mode::Greedy);
+    assert_eq!(solution.total, 32.0 * (1000.0 + 5.0 * 10.0 + 4.0 * 1.0));
+    // Measured well under 1 ms here; the Python acceptance gate asserts the
+    // 25 ms process-CPU floor. A failure is a signal to fix the solver.
+    assert!(best < 0.025, "measured {:.3} ms", best * 1e3);
+    println!("rust 32-layer extraction: {:.3} ms", best * 1e3);
+}
+
+#[test]
+fn selection_is_deterministic() {
+    let island = fanout_island(10, 15.0);
+    let first = solve_island(&island, 1.0, MAX_EXACT_NODES);
+    let second = solve_island(&island, 1.0, MAX_EXACT_NODES);
+    assert_eq!(first.selection, second.selection);
+    assert_eq!(first.total, second.total);
+    assert_eq!(first.mode, second.mode);
+}
+
+#[test]
+fn empty_island_is_empty() {
+    let island = Island::new(0, Vec::new(), Vec::new());
+    let solution = solve_island(&island, 1.0, MAX_EXACT_NODES);
+    assert_eq!(solution.mode, Mode::Tree);
+    assert!(solution.selection.is_empty());
+    assert_eq!(solution.total, 0.0);
+}

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import copy
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 
 @dataclass(frozen=True)
@@ -417,27 +417,17 @@ class EGraph:
     def extract_best(
         self,
         node_cost_fn: Callable[[ENode, EGraph], float],
+        roots: Iterable[int] | None = None,
     ) -> dict[int, tuple[float, ENode]]:
-        """Compute minimum-cost acyclic ENode per e-class via bottom-up relaxation."""
-        best: dict[int, tuple[float, ENode]] = {}
-        changed = True
-        while changed:
-            changed = False
-            for cid, ec in self.classes.items():
-                rcid = self.find(cid)
-                if rcid != cid:
-                    continue
-                for enode in ec.nodes:
-                    cnode = enode.canonicalize(self.find)
-                    # Prevent self-loops
-                    if rcid in cnode.args:
-                        continue
-                    if any(self.find(a) not in best for a in cnode.args):
-                        continue
-                    children_cost = sum(best[self.find(a)][0] for a in cnode.args)
-                    total_cost = node_cost_fn(cnode, self) + children_cost
-                    curr = best.get(rcid)
-                    if curr is None or total_cost < curr[0] - 1e-12:
-                        best[rcid] = (total_cost, cnode)
-                        changed = True
-        return best
+        """Extract the minimum-cost acyclic DAG for ``roots``.
+
+        Uses the single-payment DAG objective (MKT-203): a shared e-class's
+        e-node cost is paid once regardless of fanout, and the selected
+        dependency graph is acyclic. Islands without a shared e-class keep the
+        exact tree relaxation, so tree extraction is unchanged. See
+        :mod:`markat.egraph.extract` for the island model, the routing, and the
+        exact/greedy solver documentation.
+        """
+        from markat.egraph.extract import extract_best as _extract_best
+
+        return _extract_best(self, node_cost_fn, roots)

@@ -397,31 +397,43 @@ class EGraphEngine:
                 break
         return triggered
 
-    def extract_best(self, node_cost_fn: Any) -> dict[int, tuple[float, ENode]]:
+    def extract_best(
+        self, node_cost_fn: Any, roots: Any = None
+    ) -> dict[int, tuple[float, ENode]]:
+        """Extract the minimum-cost acyclic DAG (MKT-203).
+
+        The island is built in Python from the mirror (candidate e-nodes, their
+        costs through ``node_cost_fn``, children, and roots) and the selection
+        is computed by the native single-payment solver, which is authoritative
+        when the extension is active. Annotation is shared with the reference
+        engine and the tree fast path is mirrored; both engines run the same
+        deterministic algorithm over the same island, so a completed exact
+        search selects the same e-nodes. The native solver's fallback budget is
+        wall-clock while the reference uses process CPU time, so under host load
+        the native search can fall back to the deterministic greedy heuristic
+        earlier and report ``mode="greedy"``/``exact=False``; that result is
+        valid but can differ from the reference selection.
+        """
+        from markat.egraph.extract import Solution, extract_best
+
         self._ensure_synced()
-        best: dict[int, tuple[float, ENode]] = {}
-        changed = True
-        while changed:
-            changed = False
-            for cid, view in self._classes.items():
-                root = self.find(cid)
-                if root != cid:  # pragma: no cover - the mirror holds only live roots
-                    continue
-                for enode in view.nodes:
-                    canonical = enode.canonicalize(self.find)
-                    if root in canonical.args:
-                        continue
-                    if any(self.find(arg) not in best for arg in canonical.args):
-                        continue
-                    children_cost = sum(
-                        best[self.find(arg)][0] for arg in canonical.args
-                    )
-                    total_cost = node_cost_fn(canonical, self) + children_cost
-                    current = best.get(root)
-                    if current is None or total_cost < current[0] - 1e-12:
-                        best[root] = (total_cost, canonical)
-                        changed = True
-        return best
+
+        def solver(island: Any, budget: float, max_exact_nodes: int) -> Solution:
+            selection, mode, exact, total, bound, greedy_total = self._rs.extract_dag(
+                island.num_classes,
+                [node.owner for node in island.nodes],
+                [node.cost for node in island.nodes],
+                [list(node.children) for node in island.nodes],
+                [list(node.refs) for node in island.nodes],
+                list(island.roots),
+                max_exact_nodes,
+                budget,
+            )
+            return Solution(
+                tuple(selection), mode, bool(exact), total, bound, greedy_total
+            )
+
+        return extract_best(self, node_cost_fn, roots, solver=solver)
 
 
 def make_egraph() -> EGraph | EGraphEngine:

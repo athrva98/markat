@@ -121,8 +121,63 @@ class _FakeRustEGraph:
         return triggered if any_merged else None
 
 
+def _fake_extract_dag(
+    num_classes: int,
+    node_classes: list[int],
+    node_costs: list[float],
+    node_children: list[list[int]],
+    node_refs: list[list[int]],
+    roots: list[int],
+    max_exact_nodes: int,
+    budget_seconds: float,
+) -> tuple:
+    """Native ``extract_dag`` stand-in backed by the Python reference solver.
+
+    The real extension runs the same algorithm in Rust; delegating to the
+    reference here keeps the adapter test able to exercise its marshalling
+    without the compiled module. The wheel job runs the adapter against the
+    real extension.
+    """
+    from markat.egraph.extract import Island, Solution, _Node, solve_island
+
+    nodes = tuple(
+        _Node(
+            owner=node_classes[index],
+            cost=float(node_costs[index]),
+            refs=tuple(node_refs[index]),
+            children=tuple(node_children[index]),
+            enode=ENode("fake", ()),
+        )
+        for index in range(len(node_classes))
+    )
+    nodes_of = tuple(
+        tuple(index for index, node in enumerate(nodes) if node.owner == owner)
+        for owner in range(num_classes)
+    )
+    indegree = [0] * num_classes
+    for node in nodes:
+        for child in node.refs:
+            indegree[child] += 1
+    island = Island(
+        class_ids=tuple(range(num_classes)),
+        nodes=nodes,
+        nodes_of=nodes_of,
+        roots=tuple(roots),
+        shared=any(count > 1 for count in indegree),
+    )
+    solution: Solution = solve_island(island, budget_seconds, max_exact_nodes)
+    return (
+        list(solution.selection),
+        solution.mode,
+        solution.exact,
+        solution.total,
+        solution.bound,
+        solution.greedy_total,
+    )
+
+
 def _fake_module() -> types.SimpleNamespace:
-    return types.SimpleNamespace(RustEGraph=_FakeRustEGraph)
+    return types.SimpleNamespace(RustEGraph=_FakeRustEGraph, extract_dag=_fake_extract_dag)
 
 
 def _engine() -> EGraphEngine:
