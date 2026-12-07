@@ -31,6 +31,7 @@ from markat.egraph.pass_runner import run_egraph_simplification
 from markat.frontend.ingest import ingest_model
 from markat.frontend.metadata import propagate_metadata
 from markat.passes.block_templates import (
+    BlockInstance,
     BlockTemplateGroup,
     HierarchicalStats,
     RewriteRecipe,
@@ -39,6 +40,7 @@ from markat.passes.block_templates import (
     _OpRef,
     _ScalarRef,
     _boundary,
+    _boundary_outputs_aligned,
     _build_recipe,
     _collect_views,
     _evaluate,
@@ -48,14 +50,17 @@ from markat.passes.block_templates import (
     _is_assert_target,
     _isomorphic,
     _iter_tensors,
+    _mapped_module_name,
     _materialize_scalar,
     _module_signature,
     _normalize_scalar,
     _outputs_match,
     _refine,
+    _RecipeStep,
     _scope_is_protected,
     _scope_overlaps,
     _shape_key,
+    _step_meta,
     _target_key,
     _verify_outputs,
     _view_for,
@@ -112,6 +117,92 @@ class _DualStack(nn.Module):
         for block in self.small:
             small = block(small)
         return big, small
+
+
+class _PlaceholderAddBlock(nn.Module):
+    """First lifted op consumes a graph placeholder directly (``x + fc(x)``)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.fc = nn.Linear(8, 8)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return -(-(x + self.fc(x)))
+
+
+class _PlaceholderAddStack(nn.Module):
+    def __init__(self, count: int = 3) -> None:
+        super().__init__()
+        self.blocks = nn.ModuleList([_PlaceholderAddBlock() for _ in range(count)])
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        for block in self.blocks:
+            x = block(x)
+        return x
+
+
+class _SymmetricOutputBlock(nn.Module):
+    """Two structurally identical outputs, built in a per-instance order.
+
+    ``_reverse`` is instance configuration captured by the trace, not a public
+    attribute, so both blocks still hash to the same module signature.
+    """
+
+    def __init__(self, reverse: bool = False, dim: int = 8) -> None:
+        super().__init__()
+        self.fa = nn.Linear(dim, dim)
+        self.fb = nn.Linear(dim, dim)
+        self._reverse = reverse
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        if self._reverse:
+            second = self.fb(x)
+            first = self.fa(x)
+        else:
+            first = self.fa(x)
+            second = self.fb(x)
+        return -(-first), -(-second)
+
+
+class _SymmetricOutputStack(nn.Module):
+    def __init__(self, count: int = 4) -> None:
+        super().__init__()
+        self.blocks = nn.ModuleList(
+            [_SymmetricOutputBlock(bool(index % 2)) for index in range(count)]
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        for block in self.blocks:
+            first, second = block(x)
+            x = first + second
+        return x
+
+
+class _GatedMLPBlock(nn.Module):
+    """A gated MLP whose ``torch.cat`` nests node arguments inside a list."""
+
+    def __init__(self, dim: int = 8, mlp: int = 8) -> None:
+        super().__init__()
+        self.ln = nn.LayerNorm(dim)
+        self.gate = nn.Linear(dim, mlp)
+        self.value = nn.Linear(dim, mlp)
+        self.out = nn.Linear(2 * mlp, dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        hidden = self.ln(x)
+        gated = torch.cat([self.gate(hidden), F.gelu(self.value(hidden))], dim=-1)
+        return -(-(x + self.out(gated)))
+
+
+class _GatedMLPStack(nn.Module):
+    def __init__(self, count: int = 3) -> None:
+        super().__init__()
+        self.blocks = nn.ModuleList([_GatedMLPBlock() for _ in range(count)])
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        for block in self.blocks:
+            x = block(x)
+        return x
 
 
 def _graph(model: nn.Module, *inputs: torch.Tensor) -> fx.GraphModule:
@@ -565,6 +656,324 @@ def test_hierarchical_saturation_instantiates_one_recipe_for_the_stack(
     )
 
 
+def test_recipe_insertion_stays_topological_when_an_op_consumes_a_placeholder() -> None:
+    """A weight constant placed after the placeholders must not become an anchor.
+
+    The first lifted op of ``x + fc(x)`` consumes the block placeholder and a
+    synthetic weight ``get_attr`` that sits immediately after the placeholders.
+    Anchoring on a stale position map emitted ``matmul`` before its weight and
+    ``graph.lint()`` rejected the candidate; the pass must insert after the
+    latest real dependency and adopt the result.
+    """
+    sample = torch.randn(2, 8)
+    graph = _graph(_PlaceholderAddStack(3), sample)
+    reference = graph(sample)
+
+    events, stats = _run_pass(graph, (sample,))
+    assert stats.instantiated_instances == 3
+    assert stats.fallback_instances == 0
+    assert any(event.rule_name == "block_template_instantiation" for event in events)
+    assert _close(reference, graph(sample))
+    graph.graph.lint()
+
+
+def test_nested_cat_arguments_do_not_split_a_template() -> None:
+    """``torch.cat([a, b])`` nests nodes in a list, not a direct argument."""
+    sample = torch.randn(2, 8)
+    graph = _graph(_GatedMLPStack(3), sample)
+    reference = graph(sample)
+
+    events, stats = _run_pass(graph, (sample,))
+    assert stats.templates == 1
+    assert stats.instances == 3
+    assert stats.instantiated_instances == 3
+    assert any(event.rule_name == "block_template_instantiation" for event in events)
+    assert _close(reference, graph(sample))
+
+
+def test_representative_rewrites_are_reported_and_bisectable() -> None:
+    """The rules triggered inside a template are visible to the report/bisect."""
+    sample = torch.randn(2, 8)
+    graph = _graph(_Stack(3), sample)
+    events, stats = _run_pass(graph, (sample,))
+    assert stats.instantiated_instances == 3
+    representative_events = [
+        event
+        for event in events
+        if event.rewrite_id == "algebraic_egraph:egraph_saturation:0"
+    ]
+    assert representative_events
+    assert representative_events[0].rule_name == "double_neg"
+
+    # Disabling that rewrite identifier must disable it inside the template
+    # too: the representative then has no recipe and every block falls back.
+    disabled = _graph(_Stack(3), sample)
+    reference = disabled(sample)
+    _, stats2 = _run_pass(
+        disabled,
+        (sample,),
+        skip_rewrites={representative_events[0].rewrite_id},
+    )
+    assert stats2.instantiated_instances == 0
+    assert stats2.fallback_instances == 3
+    assert _close(reference, disabled(sample))
+
+
+def test_verification_runs_once_per_template_bucket(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two exact-isomorphism subgroups of one WL bucket verify together."""
+    big_sample = torch.randn(2, 16)
+    small_sample = torch.randn(2, 8)
+    graph = _graph(_DualStack(), big_sample, small_sample)
+    reference = graph(big_sample, small_sample)
+    original_grouping = block_templates._group_views
+
+    def _shared_bucket(views: Any) -> list[BlockTemplateGroup]:
+        groups = original_grouping(views)
+        assert len(groups) == 2
+        for group in groups:
+            group.signature = "shared-bucket"
+        return groups
+
+    verifications: list[Any] = []
+    original_verify = block_templates._verify_outputs
+
+    def _count(*args: Any) -> bool:
+        verifications.append(args)
+        return original_verify(*args)
+
+    monkeypatch.setattr(block_templates, "_group_views", _shared_bucket)
+    monkeypatch.setattr(block_templates, "_verify_outputs", _count)
+    events, stats = _run_pass(graph, (big_sample, small_sample))
+    assert stats.templates == 2
+    assert stats.instantiated_instances == 4
+    assert len(verifications) == 1
+    assert any(event.rule_name == "block_template_instantiation" for event in events)
+    assert _close(reference, graph(big_sample, small_sample))
+
+
+def test_step_meta_uses_the_mapped_instance_module() -> None:
+    representative_graph = fx.Graph()
+    representative_input = representative_graph.placeholder("x")
+    representative_module = representative_graph.call_module(
+        "blocks.0.fc", (representative_input,)
+    )
+    representative_graph.output(representative_module)
+    instance_graph = fx.Graph()
+    instance_input = instance_graph.placeholder("x")
+    instance_module = instance_graph.call_module(
+        "blocks.1.fc", (instance_input,)
+    )
+    instance_graph.output(instance_module)
+    step = _RecipeStep(
+        op="call_function",
+        target=torch.matmul,
+        args=(
+            _LeafRef("node", representative_input),
+            _LeafRef("weight_t", representative_module),
+        ),
+        kwargs={},
+        meta={"orig_module_name": "blocks.0.fc", "markat_shape": (8, 8)},
+    )
+    meta = _step_meta(step, {representative_module: instance_module})
+    assert meta["orig_module_name"] == "blocks.1.fc"
+    assert meta["markat_shape"] == (8, 8)
+
+    # No mapped weight leaf: the representative name is the only information
+    # available, so it is kept.
+    unweighted = _RecipeStep(
+        op="call_function",
+        target=operator.neg,
+        args=(_LeafRef("node", representative_input),),
+        kwargs={},
+        meta={"orig_module_name": "blocks.0.fc"},
+    )
+    assert _step_meta(unweighted, {})["orig_module_name"] == "blocks.0.fc"
+
+    # Container arguments are searched recursively; a non-weight leaf or an
+    # empty mapping reports "no per-instance name" and keeps the recipe's name.
+    nested = _RecipeStep(
+        op="call_function",
+        target=operator.add,
+        args=([{"bias": _LeafRef("bias", representative_module)}, 1],),
+        kwargs={},
+        meta={"orig_module_name": "blocks.0.fc"},
+    )
+    assert (
+        _step_meta(nested, {representative_module: instance_module})[
+            "orig_module_name"
+        ]
+        == "blocks.1.fc"
+    )
+    assert (
+        _mapped_module_name({"k": _LeafRef("node", representative_input)}, {})
+        is None
+    )
+    assert (
+        _mapped_module_name((_LeafRef("node", representative_input),), {})
+        is None
+    )
+    # A weight leaf whose module is not mapped reports "no name available".
+    assert (
+        _mapped_module_name(
+            {"k": _LeafRef("weight_t", representative_module)}, {}
+        )
+        is None
+    )
+    assert (
+        _mapped_module_name(
+            (_LeafRef("weight_t", representative_module),), {}
+        )
+        is None
+    )
+    assert _mapped_module_name(3, {}) is None
+    assert (
+        _mapped_module_name(
+            {"k": _LeafRef("bias", representative_module)},
+            {representative_module: instance_module},
+        )
+        == "blocks.1.fc"
+    )
+    assert (
+        _mapped_module_name(
+            [{"k": _LeafRef("bias", representative_module)}],
+            {representative_module: instance_module},
+        )
+        == "blocks.1.fc"
+    )
+
+
+def test_boundary_outputs_aligned_requires_same_arity() -> None:
+    graph = _graph(_Stack(2))
+    instance = discover_block_instances(graph)[0]
+    empty = BlockInstance(
+        scope="not-a-block",
+        order=0,
+        nodes=(),
+        boundary_inputs=(),
+        boundary_outputs=(),
+    )
+    assert not _boundary_outputs_aligned({}, instance, empty)
+
+
+def test_boundary_output_identity_is_structural() -> None:
+    """Two identical outputs cannot be swapped by the isomorphism.
+
+    Blocks built in opposite branch order produce the same WL structure; only
+    the graph order of the two boundary outputs differs. The recipe assigns
+    sinks by index, so the bijection must preserve that index.
+    """
+    sample = torch.randn(2, 8)
+    graph = _graph(_SymmetricOutputStack(4), sample)
+    views = _collect_views(graph)
+    groups = _group_views(views)
+    assert len(groups) == 1
+    assert len(groups[0].instances) == 4
+    view_by_scope = {view.instance.scope: view for view in views}
+    representative = groups[0].representative
+    representative_view = view_by_scope[representative.scope]
+    for instance in groups[0].instances:
+        alignment = _isomorphic(representative_view, view_by_scope[instance.scope])
+        assert alignment is not None
+        assert _boundary_outputs_aligned(
+            alignment[0], representative, instance
+        )
+
+    # The default path (no verification_batches) must still reproduce the
+    # reference; it verifies on example_inputs instead of silently adopting.
+    reference = graph(sample)
+    stats = HierarchicalStats()
+    run_hierarchical_egraph_simplification(
+        graph,
+        config=AlgebraicConfig(),
+        hardware=HardwareProfile(),
+        example_inputs=(sample,),
+        verification_batches=None,
+        stats=stats,
+    )
+    assert stats.instantiated_instances == 4
+    assert _close(reference, graph(sample))
+
+
+def test_default_verification_uses_the_example_inputs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sample = torch.randn(2, 8)
+    graph = _graph(_Stack(3), sample)
+    recorded: list[Any] = []
+    original = block_templates._verify_outputs
+
+    def _record(*args: Any) -> bool:
+        recorded.append(args[2])
+        return original(*args)
+
+    monkeypatch.setattr(block_templates, "_verify_outputs", _record)
+    run_hierarchical_egraph_simplification(
+        graph,
+        config=AlgebraicConfig(),
+        hardware=HardwareProfile(),
+        example_inputs=(sample,),
+        verification_batches=None,
+        stats=HierarchicalStats(),
+    )
+    assert len(recorded) == 1
+    assert len(recorded[0]) == 1
+    assert recorded[0][0][0] is sample
+
+
+def test_swapped_boundary_output_alignment_is_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A legal-but-swapped bijection is skipped, never written by index."""
+    sample = torch.randn(2, 8)
+    graph = _graph(_SymmetricOutputStack(3), sample)
+    reference = graph(sample)
+    original = block_templates._align_instances
+
+    def _swap(left: _InstanceView, right: _InstanceView) -> Any:
+        result = original(left, right)
+        if result is None:
+            return None
+        mapping = dict(result[0])
+        outputs = list(left.instance.boundary_outputs)
+        if len(outputs) >= 2:
+            first, second = outputs[0], outputs[1]
+            mapping[first], mapping[second] = mapping[second], mapping[first]
+        return mapping, dict(result[1])
+
+    monkeypatch.setattr(block_templates, "_align_instances", _swap)
+    events, stats = _run_pass(graph, (sample,))
+    assert stats.instantiated_instances == 0
+    assert stats.unverified_instances == 3
+    assert stats.fallback_instances == 3
+    assert not any(
+        event.rule_name == "block_template_instantiation" for event in events
+    )
+    assert _close(reference, graph(sample))
+
+
+def test_unremappable_recipe_falls_back_to_per_block_saturation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A representative without a faithful recipe still saturates every block."""
+    sample = torch.randn(2, 8)
+    graph = _graph(_Stack(3), sample)
+    reference = graph(sample)
+    monkeypatch.setattr(
+        block_templates,
+        "_saturate_representative",
+        lambda *args, **kwargs: (None, 0.0, []),
+    )
+
+    events, stats = _run_pass(graph, (sample,))
+    assert stats.fallback_templates == 1
+    assert stats.fallback_instances == 3
+    assert stats.instantiated_instances == 0
+    assert sum(1 for event in events if event.rule_name == "double_neg") == 3
+    assert _close(reference, graph(sample))
+
+
 def test_verification_failure_falls_back_to_per_block_saturation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -622,6 +1031,10 @@ def test_failed_instantiation_is_skipped(
     events, stats = _run_pass(graph, (sample,))
     assert stats.instantiated_instances == 0
     assert stats.unverified_instances == 3
+    # A raising instantiation falls back to per-block saturation instead of
+    # leaving the blocks unsaturated.
+    assert stats.fallback_instances == 3
+    assert sum(1 for event in events if event.rule_name == "double_neg") == 3
     assert not any(
         event.rule_name == "block_template_instantiation" for event in events
     )
@@ -790,6 +1203,15 @@ def test_value_normalisation_and_target_keys() -> None:
     assert _normalize_scalar([1, 2])[0] == "seq"
     assert _normalize_scalar(operator.add) == ("callable", "_operator.add")
     assert _normalize_scalar(object())[0] == "repr"
+    # A node nested inside a container is structural through ``_edge_map``; its
+    # per-instance name must not leak into the digest.
+    node_graph = fx.Graph()
+    node = node_graph.placeholder("per_instance_name_7")
+    assert _normalize_scalar([node]) == ("seq", (("node",),))
+    assert _normalize_scalar({"k": (node,)}) == (
+        "map",
+        (("k", ("seq", (("node",),))),),
+    )
 
     class Unnamed:
         def __repr__(self) -> str:
@@ -1251,6 +1673,72 @@ def test_instantiation_rejects_unmappable_leaf_and_weight() -> None:
             [],
             [],
         )
+
+
+def test_instantiate_rejects_unaligned_boundary_outputs() -> None:
+    """The index-alignment guard raises even when called directly."""
+    graph = _graph(_SymmetricOutputStack(2))
+    instances = discover_block_instances(graph)
+    representative_view = _view_for(instances[0], graph)
+    target_view = _view_for(instances[1], graph)
+    recipe, _elapsed, _events = block_templates._saturate_representative(
+        graph,
+        instances[0],
+        representative_view,
+        AlgebraicConfig(),
+        HardwareProfile(),
+    )
+    assert recipe is not None
+    alignment = _isomorphic(representative_view, target_view)
+    assert alignment is not None
+    mapping = dict(alignment[0])
+    first, second = representative_view.instance.boundary_outputs[:2]
+    mapping[first], mapping[second] = mapping[second], mapping[first]
+    candidate = fx.GraphModule(graph, copy.deepcopy(graph.graph))
+    with pytest.raises(ValueError, match="not aligned"):
+        _instantiate(
+            graph,
+            candidate,
+            BlockTemplateGroup(signature="x"),
+            recipe,
+            representative_view,
+            instances[1],
+            target_view,
+            mapping,
+            [],
+            [],
+        )
+
+
+def test_lint_failure_falls_back_and_never_escapes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A structurally invalid candidate is discarded, not propagated."""
+    sample = torch.randn(2, 8)
+    graph = _graph(_Stack(3), sample)
+    reference = graph(sample)
+    original_lint = fx.Graph.lint
+    state = {"raised": False}
+
+    def _fail_once(self: fx.Graph) -> None:
+        if not state["raised"] and any(
+            str(node.target).startswith("_mkt204_")
+            for node in self.nodes
+            if node.op == "get_attr"
+        ):
+            state["raised"] = True
+            raise RuntimeError("forced lint failure")
+        return original_lint(self)
+
+    monkeypatch.setattr(fx.Graph, "lint", _fail_once)
+    events, stats = _run_pass(graph, (sample,))
+    assert state["raised"]
+    assert stats.instantiated_instances == 0
+    assert stats.fallback_instances == 3
+    assert not any(
+        event.rule_name == "block_template_instantiation" for event in events
+    )
+    assert _close(reference, graph(sample))
 
 
 def test_instantiation_caches_weights_and_handles_leaf_steps() -> None:

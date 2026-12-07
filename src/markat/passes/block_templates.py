@@ -27,11 +27,18 @@ Design invariants
 * **Isomorphism is verified, not assumed.** The WL digest is only a bucket key;
   a deterministic backtracking isomorphism check proves the partition before a
   recipe is instantiated, so WL-equivalent non-isomorphic graphs never share a
-  rewrite.
-* **Correctness guard.** Every instantiated group is evaluated on the supplied
-  calibration/example inputs before it is adopted. A failed verification (or a
-  recipe that cannot be remapped faithfully) falls back to per-block saturation
-  for that template, deterministically.
+  rewrite. Boundary output position is part of the structural label, so the
+  bijection must map output ``i`` to output ``i``; an alignment that swaps two
+  structurally identical outputs is rejected rather than silently written to
+  the wrong consumer.
+* **Correctness guard.** The whole-model candidate for a template bucket is
+  evaluated on the effective verification inputs (explicit
+  ``verification_batches``, or one batch built from ``example_inputs`` when the
+  caller supplies no separate set) before it is adopted. A failed verification,
+  a structurally invalid candidate, a recipe that cannot be remapped faithfully,
+  or an instance that cannot be instantiated falls back to deterministic
+  per-block saturation. Only a pass invoked with no observed inputs at all
+  skips the numerical comparison; the structural guards remain.
 """
 
 from __future__ import annotations
@@ -51,7 +58,7 @@ import torch.nn as nn
 
 from markat.config import AlgebraicConfig, HardwareProfile
 from markat.cost_model import extract_node_shape_dtype
-from markat.diagnostics.provenance import next_rewrite_key
+from markat.diagnostics.provenance import ALLOCATOR_META, next_rewrite_key
 from markat.egraph.pass_runner import (
     _cleanup_unused_submodules_and_buffers,
     resynthesize_linear_modules,
@@ -127,9 +134,13 @@ class HierarchicalStats:
     fallback_templates: int = 0
     fallback_instances: int = 0
     residual_events: int = 0
-    #: Time spent saturating the representative of each unique template. This is
-    #: the quantity the MKT-204 acceptance criterion scales: it must stay below
-    #: ``2 *`` the single-block saturation time regardless of ``L``.
+    #: Wall-clock duration of the whole hierarchical pass: discovery, residual
+    #: saturation, representative saturation, instantiation, verification, and
+    #: final resynthesis. This is the phase-level quantity the MKT-204 acceptance
+    #: criterion scales, and it must stay below ``2 *`` the single-block
+    #: saturation time regardless of ``L``.
+    phase_seconds: float = 0.0
+    #: Time spent saturating the representative of each unique template.
     saturation_seconds: float = 0.0
     residual_seconds: float = 0.0
     instantiation_seconds: float = 0.0
@@ -284,6 +295,11 @@ def _target_key(target: Any) -> str:
 
 
 def _normalize_scalar(value: Any) -> Any:
+    if isinstance(value, fx.Node):
+        # A node nested inside a list/tuple/dict argument (``torch.cat([a, b])``)
+        # is structural through ``_edge_map``. Its per-instance name must never
+        # leak into the digest or isomorphic blocks hash differently.
+        return ("node",)
     if value is None or isinstance(value, (bool, int, float, str)):
         return (type(value).__name__, value)
     if isinstance(value, torch.dtype):
@@ -467,9 +483,20 @@ def _build_view(instance: BlockInstance, modules: dict[str, nn.Module]) -> _Inst
         for index, node in enumerate(instance.boundary_inputs)
     }
     ids: list[Any] = list(instance.nodes) + list(ports.values())
+    output_index = {
+        node: index for index, node in enumerate(instance.boundary_outputs)
+    }
     labels: dict[Any, tuple[Any, ...]] = {}
     for node in instance.nodes:
-        labels[node] = _node_label(node, modules)
+        label = _node_label(node, modules)
+        if node in output_index:
+            # Boundary output position is structure, not bookkeeping: two
+            # structurally identical outputs are otherwise interchangeable in
+            # the digest and the isomorphism search, and instantiation assigns
+            # recipe sinks to instance outputs by index. Tagging the position
+            # forces the bijection to preserve it.
+            label = label + (("boundary_output", output_index[node]),)
+        labels[node] = label
     for port in ports.values():
         shape, dtype = extract_node_shape_dtype(port.node)
         labels[port] = (
@@ -534,10 +561,10 @@ def _refine(view: _InstanceView) -> None:
     view.colors = colors
 
     output_labels = []
-    for node in view.instance.boundary_outputs:
+    for index, node in enumerate(view.instance.boundary_outputs):
         shape, dtype = extract_node_shape_dtype(node)
         output_labels.append(
-            (_shape_key(shape), str(dtype) if dtype is not None else None)
+            (index, _shape_key(shape), str(dtype) if dtype is not None else None)
         )
     payload = repr(
         (sorted(colors.values()), tuple(output_labels))
@@ -797,6 +824,14 @@ def _build_representative(
     graph.output(outputs[0] if len(outputs) == 1 else tuple(outputs))
     sub_gm = fx.GraphModule(gm, graph)
     sub_gm.eval()
+    # Saturation inside the representative must allocate rewrite keys from the
+    # same deterministic counter as the real graph: bisect replay then sees the
+    # same identifiers, so it can disable a rule that only fires inside a
+    # template (the alternative, a fresh counter per clone, gives every
+    # template group the identical key).
+    allocator = gm.meta.get(ALLOCATOR_META)
+    if allocator is not None:
+        sub_gm.meta[ALLOCATOR_META] = allocator
     return sub_gm, origins
 
 
@@ -876,22 +911,30 @@ def _saturate_representative(
     view: _InstanceView,
     config: AlgebraicConfig,
     hardware: HardwareProfile,
-) -> tuple[RewriteRecipe | None, float]:
-    """Run equality saturation + DAG extraction exactly once for a template."""
+    skip_rewrites: set[str] | None = None,
+) -> tuple[RewriteRecipe | None, float, list[RewriteEvent]]:
+    """Run equality saturation + DAG extraction exactly once for a template.
+
+    ``skip_rewrites`` is threaded into the representative's saturation so a
+    bisect replay can disable a rule inside a template, and the returned events
+    are the representative's own rewrite records (same rule names and
+    identifiers as a whole-graph run).
+    """
     sub_gm, origins = _build_representative(gm, instance, view)
     pre_nodes = set(sub_gm.graph.nodes)
     started = time.perf_counter()
-    run_egraph_simplification(
+    events = run_egraph_simplification(
         sub_gm,
         config=config,
         hardware=hardware,
+        skip_rewrites=skip_rewrites,
         resynthesize=False,
     )
     elapsed = time.perf_counter() - started
     recipe = _build_recipe(
         sub_gm, pre_nodes, origins, set(instance.nodes)
     )
-    return recipe, elapsed
+    return recipe, elapsed, events
 
 
 # ---------------------------------------------------------------------------
@@ -938,9 +981,17 @@ def _verify_outputs(
     candidate: fx.GraphModule,
     batches: Sequence[tuple[Any, ...]] | None,
 ) -> bool:
+    """Compare whole-model outputs on the effective verification batches.
+
+    The caller resolves ``batches`` before calling: explicit
+    ``verification_batches`` when supplied, otherwise one batch built from
+    ``example_inputs``. Only when neither exists (a pass invoked with no
+    observed inputs at all) is an empty sequence passed; in that mode the
+    numerical guard is unavailable and the structural guards in the caller
+    (exact template partition, shape guard, index-aligned isomorphism) are the
+    entire contract. That no-input mode is documented, not a silent default.
+    """
     if not batches:
-        # The structural guards (exact template partition, shape guard, exact
-        # isomorphism) still hold; there is no observed input to compare on.
         return True
     reference = _evaluate(gm, batches)
     if reference is None:
@@ -974,6 +1025,47 @@ def _insert_constant(candidate: fx.GraphModule, name: str) -> fx.Node:
     with graph.inserting_before(first):
         node = graph.get_attr(name)
     return node
+
+
+def _mapped_module_name(value: Any, mapping: dict[Any, Any]) -> str | None:
+    """Return the instance module target behind a recipe weight/bias leaf."""
+    if isinstance(value, _LeafRef):
+        if value.kind not in ("weight_t", "bias"):
+            return None
+        mapped = mapping.get(value.entity)
+        return str(mapped.target) if isinstance(mapped, fx.Node) else None
+    if isinstance(value, dict):
+        for key in sorted(value, key=str):
+            name = _mapped_module_name(value[key], mapping)
+            if name is not None:
+                return name
+        return None
+    if isinstance(value, (tuple, list)):
+        for item in value:
+            name = _mapped_module_name(item, mapping)
+            if name is not None:
+                return name
+    return None
+
+
+def _step_meta(step: _RecipeStep, mapping: dict[Any, Any]) -> dict[str, Any]:
+    """Per-instance metadata for an emitted recipe step.
+
+    The recipe records ``orig_module_name`` from the representative when the
+    rewrite is extracted. Copying it verbatim would label every instance's op
+    as the representative's module and break name-keyed consumers (protected
+    module patterns, quantization maps). A step's weight/bias leaves are
+    already mapped onto the target instance, so their mapped module target is
+    the authoritative per-instance name.
+    """
+    meta = dict(step.meta)
+    if "orig_module_name" in meta:
+        for value in (*_walk_operands(step.args), *_walk_operands(step.kwargs)):
+            name = _mapped_module_name(value, mapping)
+            if name is not None:
+                meta["orig_module_name"] = name
+                break
+    return meta
 
 
 def _materialize_scalar(
@@ -1028,7 +1120,6 @@ def _instantiate(
     node_map = {node.name: node for node in graph.nodes}
     weight_buffers: dict[tuple[str, str], fx.Node] = {}
     emitted: dict[int, Any] = {}
-    index_of = {node: position for position, node in enumerate(graph.nodes)}
 
     def resolve(ref: Any) -> Any:
         if isinstance(ref, _OpRef):
@@ -1087,7 +1178,14 @@ def _instantiate(
         kwargs = substitute(step.kwargs)
         dependencies = [value for value in (*_walk_operands(args), *_walk_operands(kwargs)) if isinstance(value, fx.Node)]
         if dependencies:
-            anchor = max(dependencies, key=lambda node: index_of.get(node, -1))
+            # The graph is edited in place by ``_insert_constant`` and by earlier
+            # steps, so no cached position map can be authoritative. Read the
+            # current order and anchor after the latest-defined dependency;
+            # anchoring early (e.g. on a synthetic weight constant placed right
+            # after the placeholders) would emit an op before its own operands
+            # and make ``graph.lint()`` reject the graph.
+            positions = {node: position for position, node in enumerate(graph.nodes)}
+            anchor = max(dependencies, key=positions.__getitem__)
             context = graph.inserting_after(anchor)
         else:
             first = next(
@@ -1100,8 +1198,7 @@ def _instantiate(
                 new_node = graph.call_function(step.target, args, kwargs)
             else:
                 new_node = graph.call_method(step.target, args, kwargs)
-        new_node.meta.update(step.meta)
-        index_of[new_node] = len(index_of)
+        new_node.meta.update(_step_meta(step, mapping))
         emitted[index] = new_node
         return new_node
 
@@ -1120,6 +1217,10 @@ def _instantiate(
     else:
         assert len(instance.boundary_outputs) == 1
         values = [_sink_value(sinks, 0)]
+    if not _boundary_outputs_aligned(
+        mapping, representative_view.instance, instance
+    ):
+        raise ValueError("recipe boundary outputs are not aligned with the instance")
     for output, value in zip(instance.boundary_outputs, values):
         pending.append((node_map[output.name], value))
     created.extend(node.name for node in emitted.values())
@@ -1148,6 +1249,27 @@ def _align_instances(
 ) -> tuple[dict[Any, Any], dict[Any, Any]] | None:
     """Isomorphism used at instantiation time (patchable in tests)."""
     return _isomorphic(left, right)
+
+
+def _boundary_outputs_aligned(
+    mapping: dict[Any, Any],
+    representative: BlockInstance,
+    instance: BlockInstance,
+) -> bool:
+    """True when the isomap pairs each boundary output with the same index.
+
+    ``_instantiate`` assigns recipe sinks to ``instance.boundary_outputs`` by
+    index, so an alignment that swaps two outputs would silently write each
+    value to the wrong consumer even though every node is mapped.
+    """
+    return len(representative.boundary_outputs) == len(
+        instance.boundary_outputs
+    ) and all(
+        mapping.get(representative_node) is instance_node
+        for representative_node, instance_node in zip(
+            representative.boundary_outputs, instance.boundary_outputs
+        )
+    )
 
 
 def _template_nodes(groups: Sequence[BlockTemplateGroup]) -> set[fx.Node]:
@@ -1208,11 +1330,22 @@ def run_hierarchical_egraph_simplification(
     non-template graph is saturated once as the residual island, each unique
     template is saturated once on an isolated representative, and the resulting
     rewrite is remapped onto every isomorphic instance whose shapes match.
+
+    All exact-isomorphism subgroups of one WL bucket are instantiated into a
+    single candidate and verified together, once per bucket, on
+    ``verification_batches`` or (when that is absent) on ``example_inputs``.
+    A failed verification discards the whole bucket and saturates every block
+    individually; instances that cannot be aligned, instantiated, or remapped
+    fall back individually. ``HierarchicalStats.phase_seconds`` records the
+    whole-pass wall clock for the acceptance gate.
     """
+    telemetry = stats if stats is not None else HierarchicalStats()
+    pass_started = time.perf_counter()
     if not config.enable_egraph:
+        telemetry.phase_seconds = time.perf_counter() - pass_started
         return []
     if not config.enable_block_templates:
-        return run_egraph_simplification(
+        result = run_egraph_simplification(
             gm,
             config=config,
             hardware=hardware,
@@ -1220,10 +1353,12 @@ def run_hierarchical_egraph_simplification(
             dynamic_shapes=dynamic_shapes,
             skip_rewrites=skip_rewrites,
         )
+        telemetry.phase_seconds = time.perf_counter() - pass_started
+        return result
 
     key = next_rewrite_key(gm, "algebraic_egraph", "block_template_saturation")
     if skip_rewrites and key in skip_rewrites:
-        return run_egraph_simplification(
+        result = run_egraph_simplification(
             gm,
             config=config,
             hardware=hardware,
@@ -1231,12 +1366,19 @@ def run_hierarchical_egraph_simplification(
             dynamic_shapes=dynamic_shapes,
             skip_rewrites=skip_rewrites,
         )
+        telemetry.phase_seconds = time.perf_counter() - pass_started
+        return result
 
-    telemetry = stats if stats is not None else HierarchicalStats()
+    # The default must not be the silent path. When the caller supplies no
+    # verification batches but did provide example inputs, verify the
+    # instantiated candidate on those inputs.
+    effective_batches = verification_batches
+    if not effective_batches and example_inputs:
+        effective_batches = [tuple(example_inputs)]
     views = _collect_views(gm, protected_module_patterns)
     groups = _group_views(views)
     if not groups:
-        return run_egraph_simplification(
+        result = run_egraph_simplification(
             gm,
             config=config,
             hardware=hardware,
@@ -1244,6 +1386,8 @@ def run_hierarchical_egraph_simplification(
             dynamic_shapes=dynamic_shapes,
             skip_rewrites=skip_rewrites,
         )
+        telemetry.phase_seconds = time.perf_counter() - pass_started
+        return result
 
     telemetry.templates = len(groups)
     telemetry.instances = sum(len(group.instances) for group in groups)
@@ -1277,8 +1421,20 @@ def run_hierarchical_egraph_simplification(
     view_by_scope = {view.instance.scope: view for view in views}
     handled: set[str] = set()
     handled_scopes: set[str] = set()
+
+    def _bucket_key(signature: str) -> str:
+        # ``_group_views`` splits one WL digest bucket into exact-isomorphism
+        # subgroups named ``<digest>#<i>``. Every subgroup of a bucket has the
+        # same structural key and is verified together in one whole-model pass.
+        return signature.split("#", 1)[0]
+
+    def _refresh_views() -> None:
+        nonlocal views, view_by_scope
+        views = _collect_views(gm, protected_module_patterns)
+        view_by_scope = {view.instance.scope: view for view in views}
+
     while True:
-        groups = [
+        pending_groups = [
             group
             for group in _group_views(views)
             if group.signature not in handled
@@ -1286,78 +1442,149 @@ def run_hierarchical_egraph_simplification(
                 instance.scope in handled_scopes for instance in group.instances
             )
         ]
-        if not groups:
+        if not pending_groups:
             break
-        group = groups[0]
-        handled.add(group.signature)
-        # A recipe leaves algebraic-free leaves (LayerNorm, embeddings) in place
-        # under the block's module scope. Those survivors must not be treated as
-        # a fresh, smaller template on the next discovery round.
-        handled_scopes.update(instance.scope for instance in group.instances)
-        telemetry.saturated_templates += 1
-        representative = group.representative
-        representative_view = view_by_scope[representative.scope]
-        recipe, elapsed = _saturate_representative(
-            gm, representative, representative_view, config, hardware
-        )
-        telemetry.saturation_seconds += elapsed
-        if recipe is None:
-            continue
+        bucket_key = _bucket_key(pending_groups[0].signature)
+        bucket = [
+            group
+            for group in pending_groups
+            if _bucket_key(group.signature) == bucket_key
+        ]
+        for group in bucket:
+            handled.add(group.signature)
+            # A recipe leaves algebraic-free leaves (LayerNorm, embeddings) in
+            # place under the block's module scope. Those survivors must not be
+            # treated as a fresh, smaller template on the next discovery round.
+            handled_scopes.update(
+                instance.scope for instance in group.instances
+            )
+            telemetry.saturated_templates += 1
+
+        # Saturate every distinct template in the bucket once.
+        prepared: list[tuple[BlockTemplateGroup, RewriteRecipe, _InstanceView]] = []
+        unremappable: list[BlockInstance] = []
+        unremappable_groups: list[BlockTemplateGroup] = []
+        representative_events: list[RewriteEvent] = []
+        for group in bucket:
+            representative = group.representative
+            representative_view = view_by_scope[representative.scope]
+            recipe, elapsed, rep_events = _saturate_representative(
+                gm,
+                representative,
+                representative_view,
+                config,
+                hardware,
+                skip_rewrites,
+            )
+            telemetry.saturation_seconds += elapsed
+            representative_events.extend(rep_events)
+            if recipe is None:
+                # No faithful recipe (no triggered rule, or a new constant whose
+                # provenance cannot be remapped). The documented fallback is
+                # per-block saturation, not leaving the block unsaturated.
+                unremappable.extend(group.instances)
+                unremappable_groups.append(group)
+            else:
+                prepared.append((group, recipe, representative_view))
 
         started = time.perf_counter()
-        candidate = fx.GraphModule(gm, copy.deepcopy(gm.graph))
         registered: list[tuple[str, torch.Tensor]] = []
-        created: list[str] = []
+        created_by_group: dict[int, list[str]] = defaultdict(list)
+        applied_by_group: dict[int, int] = defaultdict(int)
+        skipped_by_group: dict[int, int] = defaultdict(int)
+        lineage_by_group: dict[int, list[Any]] = defaultdict(list)
         applied: list[BlockInstance] = []
-        skipped: list[str] = []
-        lineage: list[Any] = []
+        skipped: list[BlockInstance] = []
         pending: list[tuple[fx.Node, Any]] = []
-        for instance in group.instances:
-            instance_view = view_by_scope[instance.scope]
-            alignment = _align_instances(representative_view, instance_view)
-            if alignment is None:
-                skipped.append(instance.scope)
-                continue
-            try:
-                created.extend(
-                    _instantiate(
-                        gm,
-                        candidate,
-                        group,
-                        recipe,
-                        representative_view,
-                        instance,
-                        instance_view,
-                        alignment[0],
-                        registered,
-                        pending,
+        candidate: fx.GraphModule | None = None
+        if prepared:
+            candidate = fx.GraphModule(gm, copy.deepcopy(gm.graph))
+            for prepared_index, (group, recipe, representative_view) in enumerate(
+                prepared
+            ):
+                for instance in group.instances:
+                    instance_view = view_by_scope.get(instance.scope)
+                    if instance_view is None:  # pragma: no cover - scope is discovered above
+                        skipped.append(instance)
+                        skipped_by_group[prepared_index] += 1
+                        continue
+                    alignment = _align_instances(
+                        representative_view, instance_view
                     )
-                )
-            except (AssertionError, KeyError, TypeError, ValueError):
-                skipped.append(instance.scope)
-            else:
-                applied.append(instance)
-                lineage.extend(
-                    item
-                    for item in (
-                        node.meta.get("markat_lineage") for node in instance.nodes
-                    )
-                    if item is not None
-                )
-        if not applied:
-            telemetry.unverified_instances += len(skipped)
-            telemetry.instantiation_seconds += time.perf_counter() - started
-            continue
+                    if alignment is None or not _boundary_outputs_aligned(
+                        alignment[0], representative_view.instance, instance
+                    ):
+                        skipped.append(instance)
+                        skipped_by_group[prepared_index] += 1
+                        continue
+                    try:
+                        created_by_group[prepared_index].extend(
+                            _instantiate(
+                                gm,
+                                candidate,
+                                group,
+                                recipe,
+                                representative_view,
+                                instance,
+                                instance_view,
+                                alignment[0],
+                                registered,
+                                pending,
+                            )
+                        )
+                    # ``RuntimeError`` covers an FX ``graph.lint()`` rejection;
+                    # no instance may escape this boundary and abort the pass.
+                    except (
+                        AssertionError,
+                        KeyError,
+                        TypeError,
+                        ValueError,
+                        RuntimeError,
+                    ):
+                        skipped.append(instance)
+                        skipped_by_group[prepared_index] += 1
+                    else:
+                        applied.append(instance)
+                        applied_by_group[prepared_index] += 1
+                        lineage_by_group[prepared_index].extend(
+                            item
+                            for item in (
+                                node.meta.get("markat_lineage")
+                                for node in instance.nodes
+                            )
+                            if item is not None
+                        )
 
-        for output, value in pending:
-            for user in list(output.users):
-                user.replace_input_with(output, value)
-        candidate.graph.eliminate_dead_code()
-        candidate.graph.lint()
-        candidate.recompile()
+        linted = False
+        if candidate is not None and applied:
+            try:
+                for output, value in pending:
+                    for user in list(output.users):
+                        user.replace_input_with(output, value)
+                candidate.graph.eliminate_dead_code()
+                candidate.graph.lint()
+            except (
+                AssertionError,
+                KeyError,
+                TypeError,
+                ValueError,
+                RuntimeError,
+            ):
+                # A structurally invalid candidate must never escape the pass;
+                # discard it and use the deterministic per-block fallback.
+                linted = False
+            else:
+                candidate.recompile()
+                linted = True
         telemetry.instantiation_seconds += time.perf_counter() - started
 
-        if _verify_outputs(gm, candidate, verification_batches):
+        adopted = (
+            linted
+            and candidate is not None
+            and bool(applied)
+            and _verify_outputs(gm, candidate, effective_batches)
+        )
+        if adopted:
             before = sum(
                 1
                 for node in gm.graph.nodes
@@ -1374,36 +1601,68 @@ def run_hierarchical_egraph_simplification(
             )
             telemetry.instantiated_instances += len(applied)
             telemetry.unverified_instances += len(skipped)
-            events.append(
-                RewriteEvent(
-                    phase="algebraic_egraph",
-                    rule_name="block_template_instantiation",
-                    description=(
-                        f"Saturated structural template {group.signature[:12]} once "
-                        f"and instantiated its rewrite recipe across "
-                        f"{len(applied)} isomorphic instance(s) "
-                        f"({len(recipe.steps)} op step(s)); skipped {len(skipped)} "
-                        f"non-isomorphic instance(s)"
-                    ),
-                    nodes_before=before,
-                    nodes_after=after,
-                    rewrite_id=key,
-                    target_nodes=tuple(dict.fromkeys(created)),
-                    carried_lineage=tuple(lineage),
+            telemetry.fallback_templates += len(unremappable_groups)
+            for prepared_index, (group, recipe, _view) in enumerate(prepared):
+                events.append(
+                    RewriteEvent(
+                        phase="algebraic_egraph",
+                        rule_name="block_template_instantiation",
+                        description=(
+                            f"Saturated structural template "
+                            f"{group.signature[:12]} once and instantiated its "
+                            f"rewrite recipe across "
+                            f"{applied_by_group[prepared_index]} isomorphic "
+                            f"instance(s) ({len(recipe.steps)} op step(s)); "
+                            f"skipped {skipped_by_group[prepared_index]} "
+                            "non-isomorphic instance(s)"
+                        ),
+                        nodes_before=before,
+                        nodes_after=after,
+                        rewrite_id=key,
+                        target_nodes=tuple(
+                            dict.fromkeys(created_by_group[prepared_index])
+                        ),
+                        carried_lineage=tuple(
+                            lineage_by_group[prepared_index]
+                        ),
+                    )
+                )
+            events.extend(representative_events)
+            # Per-instance fallback for blocks that could not be remapped (or
+            # whose representative had no faithful recipe).
+            fallback_scopes = [instance.scope for instance in unremappable]
+            fallback_scopes.extend(instance.scope for instance in skipped)
+            if fallback_scopes:
+                events.extend(
+                    _fallback_instances(
+                        gm,
+                        list(dict.fromkeys(fallback_scopes)),
+                        config,
+                        hardware,
+                        example_inputs,
+                        dynamic_shapes,
+                        skip_rewrites,
+                        telemetry,
+                        protected_module_patterns,
+                    )
+                )
+        else:
+            # Correctness guard: every recipe in the bucket is discarded and the
+            # templates fall back to one saturation per block. Conservative and
+            # deterministic by construction.
+            fallback_scopes = list(
+                dict.fromkeys(
+                    instance.scope
+                    for group in bucket
+                    for instance in group.instances
                 )
             )
-            views = _collect_views(gm, protected_module_patterns)
-            view_by_scope = {view.instance.scope: view for view in views}
-        else:
-            # Correctness guard: the recipe is discarded and the template falls
-            # back to one saturation per block. Deterministic by construction.
-            excluded = {instance.scope for instance in applied}
-            telemetry.fallback_templates += 1
+            telemetry.fallback_templates += len(bucket)
             telemetry.unverified_instances += len(skipped)
             events.extend(
                 _fallback_instances(
                     gm,
-                    [instance.scope for instance in group.instances if instance.scope in excluded],
+                    fallback_scopes,
                     config,
                     hardware,
                     example_inputs,
@@ -1413,20 +1672,24 @@ def run_hierarchical_egraph_simplification(
                     protected_module_patterns,
                 )
             )
-            events.append(
-                RewriteEvent(
-                    phase="algebraic_egraph",
-                    rule_name="block_template_fallback",
-                    description=(
-                        f"Template {group.signature[:12]} failed post-instantiation "
-                        f"verification; re-saturated {len(excluded)} block(s) "
-                        "individually"
-                    ),
-                    rewrite_id=key,
+            if prepared:
+                events.append(
+                    RewriteEvent(
+                        phase="algebraic_egraph",
+                        rule_name="block_template_fallback",
+                        description=(
+                            f"Template bucket {bucket_key[:12]} failed "
+                            "post-instantiation verification; re-saturated "
+                            f"{len(fallback_scopes)} block(s) individually"
+                        ),
+                        rewrite_id=key,
+                    )
                 )
-            )
-            views = _collect_views(gm, protected_module_patterns)
-            view_by_scope = {view.instance.scope: view for view in views}
+
+        # Refresh only when an unhandled scope remains; the common single
+        # template stack needs no second discovery round.
+        if {view.instance.scope for view in views} - handled_scopes:
+            _refresh_views()
 
     if any(event.rule_name == "block_template_instantiation" for event in events):
         # Restore the canonical Linear form that the per-graph pass produces;
@@ -1435,4 +1698,5 @@ def run_hierarchical_egraph_simplification(
         resynthesize_linear_modules(gm)
         _cleanup_unused_submodules_and_buffers(gm)
         gm.recompile()
+    telemetry.phase_seconds = time.perf_counter() - pass_started
     return events
