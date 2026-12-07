@@ -2,6 +2,67 @@
 
 This file defines how changes land in this repository. It applies to human contributors and to automated agents working in this checkout. It overrides workspace-level defaults for the merge step only.
 
+## ABSOLUTE RULES — strict adherence, no exceptions
+
+Markat targets **safety-critical automotive and robotics workloads**. A silently
+degraded artifact is a correctness defect with real consequences. These rules
+are cumulative: every rule below is elaborated in the sections that follow, and
+none of them may be waived by an agent, a prompt, urgency, or "just this once".
+
+1. **A known gap is fixed, not discussed.** Root cause, not deferral tickets,
+   relaxed thresholds, skips, or "revisit later".
+2. **Never guess at a root cause.** Measure, reproduce, prove the mechanism
+   before writing the fix.
+3. **Relaxed thresholds require measured evidence** that the value is a runtime
+   property — and the root cause is still fixed afterwards. A relaxed floor is
+   a diagnosis, never a remedy.
+4. **Confirm green CI before AND after merge.** Both are the author's job.
+5. **Numerical claims come from measurements on real runtimes** — never
+   estimates, extrapolations, or hardware assumptions.
+6. **If the proper fix is a design change, do the design change.** No masking
+   patches; numerics changes get the semver bump they require and re-measured
+   floors.
+7. **Review before push — always**, on the local tree, for every PR regardless
+   of author. Nothing merges without a reviewer's approval.
+8. **One CI cycle per PR.** Everything verifiable locally (full suite in both
+   engine modes, coverage, diff-cover, policy, cargo fmt/clippy/test) is
+   verified locally before the push.
+9. **Stage named files, never `git add -A`.** Inspect exactly what is staged
+   before every commit.
+10. **Never add CI-environment changes** (toolchain pins, caches, install
+    steps) without introducing them on their own PR and watching their first
+    run.
+11. **A ticket is complete only when the merged state is verified against the
+    ticket's criteria** — never against the implementer's summary. Unmet
+    criteria: the ticket stays open or escalates to the human.
+12. **Escalate honestly and early.** When genuinely stuck, or when a criterion
+    proves unmeetable, stop and hand the human the measured evidence.
+    Escalation is the correct outcome, not a failure.
+13. **Follow the RCA discipline** (below) in order, without skipping steps.
+14. **No tool artifacts, scratch files, or local-only state in any commit.
+    `plan/` and `scripts/plan_queue.py` never leave this machine.**
+15. **No AI tool names, co-author trailers, or generation notes anywhere in
+    the repository.** Author of record: `Athrva Pandhare
+    <athrva98@gmail.com>`.
+
+### Violation protocol
+
+A rule violation is handled immediately and visibly:
+
+- The violating change is **reverted or corrected at once** (self-revert
+  commit referencing the rule number), before any new work continues.
+- The violation is **recorded in the ticket/PR** with the rule number and the
+  corrective action — one line, factual.
+- Two violations of the same rule in one session: **stop all autonomous work**,
+  report the pattern to the human, and continue only on explicit instruction.
+- An agent holds merge authority only while its violation record is clean; the
+  authority is suspended on a repeat violation of the same rule.
+
+Every violation converts into human labor — reading a revert, re-running CI,
+deciding an escalation. The rules exist so the human never pays that cost.
+Prevention is the only acceptable mode; there is no punishment that does not
+cost the human first.
+
 ## NEVER CUT CORNERS — absolute rule, no exceptions
 
 Markat exports quantized models for **safety-critical automotive and robotics
