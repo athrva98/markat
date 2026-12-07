@@ -16,8 +16,6 @@ All notable changes to Markat are documented here. This project follows
   accumulator). Tracing, `torch.compile`, and ONNX export keep the native BF16
   graph, so exported models still contain a BF16 `Gemm`. Both modules gain a
   memory-bounded `forward_chunked`.
-- CI now records the host CPU model on every test job so a host-bound crash can
-  be tied to an ISA.
 
 ### Changed
 - Exact DAG extraction now bounds the branch-and-bound with a **Lagrangian

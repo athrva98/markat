@@ -18,7 +18,7 @@ from markat.config import (
     SimplificationConfig,
     StructuralConfig,
 )
-from markat.quantization.ops import HalfPrecisionLinear
+from markat.quantization.ops import HalfPrecisionConv2d, HalfPrecisionLinear
 from markat.quantization.planner import (
     _CandidateEval,
     _evaluate_layer_candidates,
@@ -283,4 +283,58 @@ def test_unfiltered_bf16_candidate_would_have_been_planned(
     # The BF16 candidate evaluation ran through the GEMM entry points, and no
     # bfloat16 tensor reached any of them (the eager FP32-emulation path).
     assert any(name in calls for name in ("linear", "matmul", "addmm", "mm", "bmm"))
+    assert bf16_operands == []
+
+
+def test_bf16_conv_candidate_evaluation_never_hands_bf16_to_aten_conv(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Same guard as the Linear case, through the Conv2d evaluation path.
+
+    A BF16-planned Conv2d's candidate evaluation must not hand a bfloat16
+    tensor to ``F.conv2d`` on CPU (the 0xc000001d dispatch trap), while the
+    planner still records the BF16 decision.
+    """
+    real_conv2d = torch.nn.functional.conv2d
+    bf16_operands: list[str] = []
+    calls: list[int] = []
+
+    def guarded_conv2d(*args, **kwargs):
+        calls.append("conv2d")
+        for value in (*args, *kwargs.values()):
+            if isinstance(value, torch.Tensor) and value.dtype is torch.bfloat16:
+                bf16_operands.append("conv2d")
+        return real_conv2d(*args, **kwargs)
+
+    monkeypatch.setattr(torch.nn.functional, "conv2d", guarded_conv2d)
+    torch.manual_seed(142)
+
+    class _SingleConv(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.conv = nn.Conv2d(3, 8, 3, padding=1)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return torch.relu(self.conv(x))
+
+    model = _SingleConv().eval()
+    x = torch.randn(4, 3, 16, 16)
+    cal = [x, x, x]
+    # A small conv's BF16 candidate measures below the Linear case's 50 dB
+    # (weight-rounding bound), so this gate sits at 40; the test's subject is
+    # the operand guard, not the fidelity gate.
+    cfg = _planner_only_config(min_sqnr_db=40.0)
+    cfg.quantization.candidate_schemes = [QuantScheme.FP32, QuantScheme.BF16]
+    cfg.quantization.quantize_conv2d = True
+    # A 3x8x3x3 conv has 216 weights, below the 256-element default floor.
+    cfg.quantization.min_weight_elements = 64
+
+    gm, report = markat.simplify(
+        model, example_inputs=x, calibration_data=cal, config=cfg
+    )
+    assert report.quantization_map["conv"].scheme == QuantScheme.BF16
+    planned = gm.get_submodule("conv")
+    assert isinstance(planned, HalfPrecisionConv2d)
+    assert planned.scheme == QuantScheme.BF16
+    assert calls
     assert bf16_operands == []

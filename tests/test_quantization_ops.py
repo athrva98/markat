@@ -929,3 +929,6 @@ def test_bf16_planned_model_remains_torch_scriptable() -> None:
         ref = q(x)
         out = scripted(x)
     torch.testing.assert_close(out, ref)
+    # The scripted module's live branch is the native BF16 linear (scripted
+    # execution happens on hosts where the native kernel is valid).
+    assert "aten::linear" in str(scripted.graph)

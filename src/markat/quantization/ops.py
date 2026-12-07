@@ -335,8 +335,8 @@ def _emulate_bf16_on_cpu(x: torch.Tensor, dtype: torch.dtype) -> bool:
     uses, and the contraction runs in FP32, which is also what the BF16 kernels
     accumulate in (on hosts with a native BF16 reduction the FP32 reduction order
     can differ in the last bits before the output rounding — at most one BF16
-    ulp). Tracing, scripting and export (fake tensors, ``torch.jit``, ``
-    torch.compile``) keep the native BF16 graph so the exported ONNX still
+    ulp). Tracing, scripting and export (fake tensors, ``torch.jit``,
+    ``torch.compile``) keep the native BF16 graph so the exported ONNX still
     contains a BF16 ``Gemm``.
     """
     if dtype is not torch.bfloat16 or x.device.type != "cpu":
