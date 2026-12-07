@@ -679,6 +679,37 @@ def test_conv2d_cost_never_raises_on_unknown_shapes(monkeypatch) -> None:
     assert isinstance(events, list)
 
 
+def test_conv2d_cost_never_raises_on_unknown_shapes(monkeypatch) -> None:
+    """The conv2d cost branch must not index unknown operand shapes.
+
+    ``markat.simplify(model)`` with no ``example_inputs`` is the public
+    default: operand classes carry the unknown-shape placeholder, and the
+    conv2d cost branch used to index rank-2 placeholder tuples
+    (IndexError / ValueError on the weight unpack).
+    """
+
+    class _FunctionalConv(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = nn.Parameter(torch.randn(4, 3, 1, 1))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return torch.nn.functional.conv2d(x, self.w) + 0.0
+
+    module = _FunctionalConv().eval()
+    monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
+    monkeypatch.setenv("MARKAT_EGRAPH", "python")
+    gm = fx.symbolic_trace(module)
+    # Must not raise; returns the fired events (none needed here).
+    events = run_egraph_simplification(
+        gm,
+        config=AlgebraicConfig(enabled=True),
+        hardware=HardwareProfile(),
+        example_inputs=None,
+    )
+    assert isinstance(events, list)
+
+
 def test_cat_and_slice_cost_guards_survive_unknown_operand_ranks(monkeypatch) -> None:
     """cat/slice cost branches must not index unknown operand shapes either.
 
