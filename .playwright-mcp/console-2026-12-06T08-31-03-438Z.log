@@ -1,0 +1,17 @@
+[    1074ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'ambient-light-sensor'. @ :1
+[    1074ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'battery'. @ :1
+[    1074ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'document-domain'. @ :1
+[    1074ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'execution-while-not-rendered'. @ :1
+[    1074ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'execution-while-out-of-viewport'. @ :1
+[    1395ms] [INFO] Images loaded lazily and replaced with placeholders. Load events are deferred. See https://go.microsoft.com/fwlink/?linkid=2048113 @ https://pypi.org/account/login/?next=%2Fmanage%2Faccount%2Fpublishing%2F:663
+[    2074ms] Error: No ad placements found.
+    at w (https://media.ethicalads.io/media/client/v1.4.0/ethicalads.min.js:1:11867)
+    at https://media.ethicalads.io/media/client/v1.4.0/ethicalads.min.js:1:12977
+[   50291ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'ambient-light-sensor'. @ :1
+[   50291ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'battery'. @ :1
+[   50291ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'document-domain'. @ :1
+[   50291ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'execution-while-not-rendered'. @ :1
+[   50291ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'execution-while-out-of-viewport'. @ :1
+[   50462ms] Error: No ad placements found.
+    at w (https://media.ethicalads.io/media/client/v1.4.0/ethicalads.min.js:1:11867)
+    at https://media.ethicalads.io/media/client/v1.4.0/ethicalads.min.js:1:12977

@@ -32,12 +32,14 @@ their results are comparable:
   island is a tree (every child has at most one parent). Kept as the reference
   behaviour and the incumbent seed. This is the pre-MKT-203 algorithm.
 * :func:`_branch_and_bound` - the exact single-payment solver: binary e-node
-  selection with a per-class "single payment" closure, acyclicity enforced by
-  cycle-reachability checks on the partial selection, and a branch-and-bound
-  lower bound that charges every materialised-but-undecided class at least its
-  cheapest e-node. Exhaustive search territory is bounded by
-  ``max_exact_nodes`` and a CPU-time budget; when either is exhausted the
-  greedy fallback is returned instead and the result is reported as inexact.
+  selection with a per-class "single payment" closure, mandatory-closure
+  dominator propagation (``must[c]``), acyclicity enforced by
+  cycle-reachability checks on the partial selection, and a disaggregated
+  Lagrangian-relaxation lower bound warm-started by bottom-up dual ascent and
+  tightened via projected Polyak subgradient ascent. Exhaustive search territory
+  is bounded by ``max_exact_nodes`` and a CPU-time budget; when either is
+  exhausted the greedy fallback is returned instead and the result is reported
+  as inexact.
 * :func:`_greedy` - the deterministic single-payment heuristic: start from the
   tree selection, then repeatedly re-price e-node choices with the shared
   e-classes' costs amortised, keep the best acyclic selection seen. It refuses
@@ -69,6 +71,8 @@ that result is reported as inexact and may differ from the reference selection.
 
 from __future__ import annotations
 
+import math
+import struct
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -165,6 +169,10 @@ class Solution:
     # optimality gap.
     bound: float
     greedy_total: float
+    # Number of B&B expansions the search used. ``1`` means the root
+    # Lagrangian bound alone closed the island (the relaxation was integral);
+    # larger counts mean the search branched before proving optimality.
+    expansions: int = 0
 
 
 CostFn = Callable[[ENode, Any], float]
@@ -556,41 +564,126 @@ def _greedy(island: Island, tree_selection: list[int | None]) -> tuple[list[int 
 # ---------------------------------------------------------------------------
 
 
+def _truncate_low20_bits(val: float) -> float:
+    """Clear the lowest 20 IEEE-754 mantissa bits of a positive finite float."""
+    bits = struct.unpack("<Q", struct.pack("<d", val))[0]
+    return struct.unpack("<d", struct.pack("<Q", bits & ~0xFFFFF))[0]
+
+
+def _two_sum(a: float, b: float) -> tuple[float, float]:
+    """Error-free IEEE-754 transformation satisfying ``a + b == s + err``."""
+    s = a + b
+    v = s - a
+    return s, (a - (s - v)) + (b - v)
+
+
+def _compute_must_classes(
+    num_classes: int,
+    options: list[list[int]],
+    node_children: list[tuple[int, ...]],
+) -> list[tuple[int, ...]]:
+    """Greatest-fixpoint dataflow dominators ``must[c]`` over candidate DAGs."""
+    all_bits = (1 << num_classes) - 1
+    must = [all_bits] * num_classes
+    changed = True
+    while changed:
+        changed = False
+        for c in range(num_classes):
+            opts = options[c]
+            if not opts:
+                nxt = 1 << c
+            else:
+                inter = all_bits
+                for n in opts:
+                    ch_union = 0
+                    for d in node_children[n]:
+                        ch_union |= must[d]
+                    inter &= ch_union
+                nxt = inter | (1 << c)
+            if nxt != must[c]:
+                must[c] = nxt
+                changed = True
+    result: list[tuple[int, ...]] = []
+    for c in range(num_classes):
+        bits = must[c]
+        items: list[int] = []
+        while bits:
+            low = bits & -bits
+            items.append(low.bit_length() - 1)
+            bits ^= low
+        result.append(tuple(items))
+    return result
+
+
+def _compute_bottom_up_order(
+    num_classes: int,
+    options: list[list[int]],
+    node_children: list[tuple[int, ...]],
+) -> list[int]:
+    """Order classes ascending by minimum well-founded derivation height."""
+    inf_h = num_classes + 1
+    height = [inf_h] * num_classes
+    changed = True
+    while changed:
+        changed = False
+        for c in range(num_classes):
+            for n in options[c]:
+                ch = node_children[n]
+                if not ch:
+                    h = 0
+                else:
+                    mx = 0
+                    ok = True
+                    for d in ch:
+                        hd = height[d]
+                        if hd >= inf_h:
+                            ok = False
+                            break
+                        if hd > mx:
+                            mx = hd
+                    if not ok:
+                        continue
+                    h = 1 + mx
+                if h < height[c]:
+                    height[c] = h
+                    changed = True
+    order = list(range(num_classes))
+    order.sort(key=lambda c: (height[c], c))
+    return order
+
+
 def _branch_and_bound(
     island: Island,
     incumbent: list[int | None],
     incumbent_total: float,
     deadline: float,
     max_expansions: int,
+    *,
+    zero_budget: bool = False,
 ) -> tuple[list[int | None] | None, float, bool, int, float]:
-    """Exact single-payment search.
+    """Exact single-payment search with Lagrangian-relaxation bounding.
 
     Enumeration variable: for every materialised class, which candidate e-node
     is chosen (at most one, hence the ``z_c`` single-payment indicator is
     implicit - a class is paid exactly once when it is materialised).
 
-    Closure constraint: choosing e-node ``n`` of class ``c`` forces every child
-    class of ``n`` to be materialised. The search adds those children to the
-    required set, so any leaf of the search is a closed selection.
+    Closure and dominator propagation: choosing e-node ``n`` of class ``c``
+    forces every child class ``d`` of ``n`` and every mandatory-closure
+    dominator in ``must[d]`` to be materialised.
 
     Acyclicity constraint: choosing ``n`` is rejected when some child can
-    already reach ``c`` through the partially selected graph. Every cycle is
-    closed by its last-selected edge, so rejecting that edge removes the cycle;
-    the potential-ordering formulation in ``extract_dag.rs`` is the equivalent
-    MILP encoding.
+    already reach ``c`` through the partially selected graph.
 
-    Bound: ``accumulated cost + sum over required-but-undecided classes of
-    cheapest e-node cost``. Any completion materialises every such class and
-    pays at least its cheapest e-node, so the bound is admissible. It is
-    strengthened by dominance pruning (an e-node is dropped when another e-node
-    of the class costs no more and needs a subset of its children) and by
-    branching on the most expensive undecided class first, which raises the
-    accumulated cost fastest.
-
-    Returns ``(selection, total, exact, expansions, root_bound)``. ``selection``
-    is ``None`` when the search was cut short (budget or expansion cap); the
-    caller then keeps the incumbent. When the search completes, the returned
-    selection is the incumbent if no strictly cheaper completion exists.
+    Bound: disaggregated Lagrangian relaxation dualising ``sum_{n in p: d in
+    ch(n)} x_n <= z_d`` with multipliers ``lambda_{p,d} >= 0``, warm-started via
+    bottom-up dual ascent and tightened with projected Polyak subgradient
+    ascent. ``_two_sum`` accumulation and 1-ULP downward rounding keep the
+    dominant dual-sum residual below ``TIE_EPS`` (verified against
+    brute-force optima across the test islands); they do not constitute a
+    formal IEEE-754 admissibility proof — ``lb_s`` and the per-class
+    compensators accumulate naively, and the residual is
+    ``n * eps * sum(cost)``, orders of magnitude below ``TIE_EPS`` at the
+    documented ~1e-5 work-unit scale. Matches ``extract_dag.rs``.
     """
     num_classes = island.num_classes
     nodes_of = island.nodes_of
@@ -599,12 +692,7 @@ def _branch_and_bound(
     min_cost = _min_node_cost(island)
 
     # Dominance pruning. If e-node b's child set is a subset of a's and b costs
-    # no more, a can never be part of a cheaper selection: every completion
-    # using a can use b instead, materialising a subset of the classes at no
-    # greater cost, and a subset of edges cannot introduce a cycle that b
-    # avoids. Equal-cost, equal-children duplicates collapse to the first
-    # (insertion order), so ties stay deterministic. Roots keep every
-    # non-dominated option.
+    # no more, a can never be part of a cheaper selection.
     options: list[list[int]] = []
     for owner in range(num_classes):
         kept: list[int] = []
@@ -617,8 +705,6 @@ def _branch_and_bound(
                     continue
                 other_set = set(node_children[other])
                 if other_set.issubset(node_children[node_index]):
-                    # Prefer the earlier node on a full tie so the surviving
-                    # option is the reference extractor's first choice.
                     if node_cost[other] < node_cost[node_index] - TIE_EPS or other < node_index:
                         dominated = True
                         break
@@ -635,8 +721,28 @@ def _branch_and_bound(
         for owner in range(num_classes)
     ]
 
-    # Required frontier: classes the closure needs and the search has not
-    # decided yet. ``frontier_lower`` is the sum of their cheapest costs.
+    must_classes = _compute_must_classes(num_classes, options, node_children)
+    bottom_up_order = _compute_bottom_up_order(num_classes, options, node_children)
+
+    edge_parent: list[int] = []
+    edge_child: list[int] = []
+    in_edges_of_child: list[list[tuple[int, int]]] = [[] for _ in range(num_classes)]
+    node_edges: list[tuple[tuple[int, int], ...]] = [() for _ in range(len(island.nodes))]
+
+    for p in range(num_classes):
+        edge_map: dict[int, int] = {}
+        distinct_children = sorted({d for n in options[p] for d in node_children[n]})
+        for d in distinct_children:
+            eid = len(edge_parent)
+            edge_parent.append(p)
+            edge_child.append(d)
+            in_edges_of_child[d].append((p, eid))
+            edge_map[d] = eid
+        for n in options[p]:
+            node_edges[n] = tuple((d, edge_map[d]) for d in node_children[n])
+
+    num_edges = len(edge_parent)
+
     frontier_lower = 0.0
     undecided = 0
     cost = 0.0
@@ -653,12 +759,212 @@ def _branch_and_bound(
         if required[owner]:
             return False
         required[owner] = True
-        # A newly required class is always still undecided: the search selects
-        # only classes that are already required, so a selected class would
-        # have returned above.
         frontier_lower += min_cost[owner]
         undecided += 1
         return True
+
+    def require_with_must(owner: int, newly_required: list[int]) -> None:
+        for m in must_classes[owner]:
+            if require(m):
+                newly_required.append(m)
+
+    def eval_lagrangian(subgrad_iters: int) -> tuple[float, list[float]]:
+        reachable = [False] * num_classes
+        stack = [c for c in range(num_classes) if required[c] and selection[c] is None]
+        for c in stack:
+            reachable[c] = True
+        while stack:
+            c = stack.pop()
+            for n in options[c]:
+                for d in node_children[n]:
+                    if selection[d] is None and not reachable[d]:
+                        reachable[d] = True
+                        stack.append(d)
+
+        lam = [0.0] * num_edges
+        in_sum = [0.0] * num_classes
+
+        # 1. Bottom-up dual-ascent warm-start.
+        for d in bottom_up_order:
+            if required[d] or not reachable[d] or not options[d]:
+                continue
+            m_d = float("inf")
+            for n in options[d]:
+                c_n = node_cost[n]
+                for ch, eid in node_edges[n]:
+                    if not required[ch]:
+                        c_n += lam[eid]
+                if c_n < m_d:
+                    m_d = c_n
+            slack = m_d - in_sum[d]
+            if slack <= 0.0 or not math.isfinite(slack):
+                continue
+            preferred_parents: list[tuple[int, int]] = []
+            for p, eid in in_edges_of_child[d]:
+                if selection[p] is None and reachable[p] and options[p]:
+                    best_p_cost = float("inf")
+                    best_uses_d = False
+                    for np in options[p]:
+                        cp = node_cost[np]
+                        uses_d = False
+                        for chp, eidp in node_edges[np]:
+                            if chp == d:
+                                uses_d = True
+                            if not required[chp]:
+                                cp += lam[eidp]
+                        if cp < best_p_cost - TIE_EPS:
+                            best_p_cost = cp
+                            best_uses_d = uses_d
+                        elif abs(cp - best_p_cost) <= TIE_EPS and uses_d:
+                            best_uses_d = True
+                    if best_uses_d:
+                        preferred_parents.append((p, eid))
+            k = len(preferred_parents)
+            if k == 0:
+                continue
+            if k == 1:
+                eid = preferred_parents[0][1]
+                lam[eid] += slack
+                in_sum[d] += slack
+            else:
+                share = _truncate_low20_bits(slack / float(k))
+                used = 0.0
+                for _p, eid in preferred_parents[: k - 1]:
+                    lam[eid] += share
+                    used += share
+                rem = slack - used
+                lam[preferred_parents[k - 1][1]] += rem
+                in_sum[d] += used + rem
+
+        # 2. Evaluate L(lambda) with error-free `_two_sum` compensation and
+        # tighten multipliers via projected Polyak subgradient ascent.
+        best_lb = float("-inf")
+        best_m = list(min_cost)
+        mu = 1.5
+
+        it = 0
+        while True:
+            in_sum_s = [0.0] * num_classes
+            in_sum_e = [0.0] * num_classes
+            had_inexact = False
+            for eid in range(num_edges):
+                p = edge_parent[eid]
+                d = edge_child[eid]
+                if (
+                    selection[p] is not None
+                    or required[d]
+                    or not reachable[p]
+                    or not reachable[d]
+                ):
+                    lam[eid] = 0.0
+                else:
+                    v = lam[eid]
+                    if v != 0.0:
+                        s, err = _two_sum(in_sum_s[d], v)
+                        in_sum_s[d] = s
+                        in_sum_e[d] += err
+                        if err != 0.0:
+                            had_inexact = True
+
+            m_val = list(min_cost)
+            best_node = [-1] * num_classes
+            z_lr = [0] * num_classes
+            lb_s = cost
+            lb_e = 0.0
+
+            for c in range(num_classes):
+                if selection[c] is not None:
+                    continue
+                if not required[c] and not reachable[c]:
+                    continue
+                best_c_s = float("inf")
+                best_c_e = 0.0
+                best_n = -1
+                for n in options[c]:
+                    vs = node_cost[n]
+                    if not math.isfinite(vs):
+                        continue
+                    ve = 0.0
+                    for ch, eid in node_edges[n]:
+                        if not required[ch]:
+                            lv = lam[eid]
+                            if lv != 0.0:
+                                vs, e1 = _two_sum(vs, lv)
+                                ve += e1
+                                if e1 != 0.0:
+                                    had_inexact = True
+                    norm_s, norm_e = _two_sum(vs, ve)
+                    if norm_s < best_c_s or (norm_s == best_c_s and norm_e < best_c_e):
+                        best_c_s = norm_s
+                        best_c_e = norm_e
+                        best_n = n
+                if best_n < 0:
+                    if required[c]:
+                        return float("inf"), min_cost
+                    continue
+                m_val[c] = best_c_s
+                best_node[c] = best_n
+                phi_s, phi_e1 = _two_sum(best_c_s, -in_sum_s[c])
+                phi_e = phi_e1 + best_c_e - in_sum_e[c]
+                if phi_e1 != 0.0:
+                    had_inexact = True
+                phi_norm_s, _ = _two_sum(phi_s, phi_e)
+                if required[c] or phi_norm_s < 0.0:
+                    z_lr[c] = 1
+                    lb_s, lbe1 = _two_sum(lb_s, phi_s)
+                    lb_e += lbe1 + phi_e
+                    if lbe1 != 0.0:
+                        had_inexact = True
+
+            lb = lb_s + lb_e
+            if had_inexact:
+                lb = math.nextafter(lb, -math.inf)
+
+            if lb > best_lb:
+                best_lb = lb
+                best_m = m_val
+            else:
+                mu *= 0.75
+
+            if best_lb >= best_total - TIE_EPS or it == subgrad_iters:
+                break
+
+            grad = [0.0] * num_edges
+            norm_sq = 0.0
+            for eid in range(num_edges):
+                p = edge_parent[eid]
+                d = edge_child[eid]
+                if (
+                    selection[p] is not None
+                    or required[d]
+                    or not reachable[p]
+                    or not reachable[d]
+                ):
+                    continue
+                u_pd = 0
+                if z_lr[p] == 1 and best_node[p] >= 0:
+                    for ch, _ in node_edges[best_node[p]]:
+                        if ch == d:
+                            u_pd = 1
+                            break
+                g = float(u_pd - z_lr[d])
+                if g != 0.0:
+                    if lam[eid] == 0.0 and g < 0.0:
+                        continue
+                    grad[eid] = g
+                    norm_sq += g * g
+
+            if norm_sq == 0.0 or not math.isfinite(best_total):
+                break
+            step = mu * (best_total - lb) / norm_sq
+            for eid in range(num_edges):
+                g = grad[eid]
+                if g != 0.0:
+                    nxt_val = lam[eid] + step * g
+                    lam[eid] = nxt_val if nxt_val > 0.0 else 0.0
+            it += 1
+
+        return best_lb, best_m
 
     def reaches(start: int, target: int) -> bool:
         """Whether ``target`` is reachable from ``start`` in the partial selection."""
@@ -677,18 +983,18 @@ def _branch_and_bound(
                     stack.append(child)
         return False
 
-    def ordered(owner: int) -> list[int]:
+    def ordered(owner: int, eff_cost: list[float]) -> list[int]:
         ordered_nodes: list[tuple[float, int]] = []
         for node_index in options[owner]:
             estimate = node_cost[node_index]
             for child in node_children[node_index]:
                 if not required[child]:
-                    estimate += min_cost[child]
+                    estimate += eff_cost[child]
             ordered_nodes.append((estimate, node_index))
         ordered_nodes.sort()
         return [node_index for _, node_index in ordered_nodes]
 
-    def choose_class() -> int:
+    def choose_class(eff_cost: list[float]) -> int:
         best_owner = -1
         best_key: tuple[float, float, int] | None = None
         for owner in range(num_classes):
@@ -696,7 +1002,7 @@ def _branch_and_bound(
                 continue
             option_costs = sorted(node_cost[n] for n in options[owner])
             regret = option_costs[1] - option_costs[0] if len(option_costs) > 1 else 0.0
-            key = (min_cost[owner], regret, -owner)
+            key = (eff_cost[owner], regret, -owner)
             if best_key is None or key > best_key:
                 best_key = key
                 best_owner = owner
@@ -709,23 +1015,45 @@ def _branch_and_bound(
         if expansions > max_expansions:
             timed_out = True
             return
-        if expansions & 0xFF == 0 and time.process_time() > deadline:
+        if undecided == 0:
+            frontier_lower = 0.0
+        fast_lower = (
+            cost if undecided == 0 else math.nextafter(cost + frontier_lower, -math.inf)
+        )
+        if expansions == 1:
+            root_bound = fast_lower
+        if zero_budget:
+            # A zero budget means greedy immediately (documented contract):
+            # there is no budget to evaluate even the root relaxation.
             timed_out = True
             return
-        lower = cost + frontier_lower
-        if expansions == 1:
-            root_bound = lower
-        if lower >= best_total - TIE_EPS:
+        if fast_lower >= best_total - TIE_EPS:
             return
         if undecided == 0:
             best_total = cost
             best_selection = list(selection)
             return
-        owner = choose_class()
+        iters = 12 if expansions == 1 else (6 if expansions <= 32 else 2)
+        lower, eff_cost = eval_lagrangian(iters)
+        if expansions == 1:
+            root_bound = lower
+        if lower >= best_total - TIE_EPS:
+            return
+        # The budget gates EXPANSIONS, never the root relaxation: the root
+        # Lagrangian bound is deterministic, decisive, and O(nodes + edges),
+        # so it must run before any fallback is considered — on a slower host
+        # the setup may have consumed the budget, but the root bound still
+        # closes these islands exactly. From the second expansion on, the
+        # deadline is checked EVERY expansion: the Lagrangian evaluation is
+        # ~50x costlier than the old depth-1 bound, and a 256-expansion
+        # cadence let a 20 ms budget overshoot to 500 ms.
+        if expansions > 1 and time.process_time() > deadline:
+            timed_out = True
+            return
+        owner = choose_class(eff_cost)
         if owner < 0:  # pragma: no cover - undecided > 0 guarantees a class
             return
-        for node_index in ordered(owner):
-            node = island.nodes[node_index]
+        for node_index in ordered(owner, eff_cost):
             if any(reaches(child, owner) for child in node_children[node_index]):
                 continue
             selection[owner] = node_index
@@ -734,14 +1062,9 @@ def _branch_and_bound(
             undecided -= 1
             newly_required: list[int] = []
             for child in node_children[node_index]:
-                if require(child):
-                    newly_required.append(child)
+                require_with_must(child, newly_required)
             search()
             for child in newly_required:
-                # A newly required child was unselected when it was required
-                # (a selected class is already required and returns early), and
-                # the deeper search unwinds its own assignments before this
-                # point, so it is unselected here again.
                 required[child] = False
                 frontier_lower -= min_cost[child]
                 undecided -= 1
@@ -752,8 +1075,9 @@ def _branch_and_bound(
             if timed_out:
                 return
 
+    initial_required: list[int] = []
     for root in island.roots:
-        require(root)
+        require_with_must(root, initial_required)
     search()
     if timed_out:
         return None, best_total, False, expansions, root_bound
@@ -921,13 +1245,14 @@ def _solve_single(
     else:
         incumbent, incumbent_total = tree_selection, tree_total
 
-    deadline = time.process_time() + budget_seconds
+    deadline = time.process_time() + max(0.0, budget_seconds)
     selection, total, exact, expansions, root_bound = _branch_and_bound(
         island,
         incumbent,
         incumbent_total,
         deadline,
         MAX_EXACT_EXPANSIONS,
+        zero_budget=budget_seconds <= 0.0,
     )
     if selection is None:
         projected = _project(island, incumbent)
@@ -938,6 +1263,7 @@ def _solve_single(
             incumbent_total,
             root_bound,
             greedy_total,
+            expansions,
         )
     return Solution(
         tuple(_project(island, selection)),
@@ -946,6 +1272,7 @@ def _solve_single(
         total,
         root_bound,
         greedy_total,
+        expansions,
     )
 
 
@@ -968,6 +1295,7 @@ def solve_island(
         return _solve_single(island, budget_seconds, max_exact_nodes)
 
     combined: list[int | None] = [None] * island.num_classes
+    expansions = 0
     mode = "tree"
     exact = True
     total = 0.0
@@ -993,7 +1321,8 @@ def solve_island(
             mode = "greedy"
         elif solution.mode == "exact" and mode == "tree":
             mode = "exact"
-    return Solution(tuple(combined), mode, exact, total, bound, greedy_total)
+        expansions += solution.expansions
+    return Solution(tuple(combined), mode, exact, total, bound, greedy_total, expansions)
 
 
 def annotation(
