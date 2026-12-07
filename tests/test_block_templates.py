@@ -23,6 +23,7 @@ import torch
 import torch.fx as fx
 import torch.nn as nn
 import torch.nn.functional as F
+import torchvision.ops
 
 import markat.passes.block_templates as block_templates
 from markat.config import AlgebraicConfig, HardwareProfile
@@ -69,6 +70,17 @@ from markat.passes.block_templates import (
     run_hierarchical_egraph_simplification,
 )
 from markat.report import RewriteEvent
+
+
+#: The eval-mode drop-path structural rule is exercised below against the real
+#: torchvision entry point. Availability is asserted at import instead of
+#: letting a missing runtime silently disable those assertions: the C++
+#: ``torch.ops.torchvision`` registration depends on the torchvision build,
+#: while the pure-Python entry point the trace targets is always importable.
+assert hasattr(torchvision.ops, "stochastic_depth"), (
+    "torchvision.ops.stochastic_depth is required to verify that an eval-mode "
+    "drop-path call is not structural"
+)
 
 
 # ---------------------------------------------------------------------------
@@ -482,25 +494,21 @@ def test_assert_and_eval_stochastic_depth_are_not_structural() -> None:
     assert not _is_assert_target(operator.add)
 
     # A stochastic-depth call that is an identity in eval mode ignores its
-    # scheduled probability, which differs between ConvNeXt blocks.
-    class Depth(torch.nn.Module):
-        def forward(self, x: torch.Tensor, p: float) -> torch.Tensor:
-            return torch.ops.torchvision.stochastic_depth(x, p, "row", False)
-
-    try:
-        depth = fx.symbolic_trace(Depth())
-    except Exception:  # pragma: no cover - torchvision op unavailable
-        depth = None
-    if depth is not None:
-        node = next(
-            n for n in depth.graph.nodes if n.op == "call_function"
-        )
-        assert _is_eval_stochastic_depth(node)
-        node.args = (*node.args[:3], True)
-        assert not _is_eval_stochastic_depth(node)
-        node.args = node.args[:3]
-        node.kwargs = {"training": True}
-        assert not _is_eval_stochastic_depth(node)
+    # scheduled probability, which differs between ConvNeXt blocks. The node
+    # targets the pure-Python torchvision entry point directly so the check
+    # never depends on a build-specific C++ op registration.
+    depth_graph = fx.Graph()
+    depth_input = depth_graph.placeholder("x")
+    node = depth_graph.call_function(
+        torchvision.ops.stochastic_depth, (depth_input, 0.1, "row", False)
+    )
+    depth_graph.output(node)
+    assert _is_eval_stochastic_depth(node)
+    node.args = (*node.args[:3], True)
+    assert not _is_eval_stochastic_depth(node)
+    node.args = node.args[:3]
+    node.kwargs = {"training": True}
+    assert not _is_eval_stochastic_depth(node)
     assert _shape_key(None) is None
     assert _shape_key((2, 3)) == (2, 3)
 
