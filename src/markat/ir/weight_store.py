@@ -26,13 +26,17 @@ target, so a replacement from those paths must still be materialized with
 Only registered parameters (``nn.Module.parameters``) and buffers
 (``nn.Module.buffers``, including non-persistent ones) share storage. Plain
 tensor attributes that are not registered as parameters or buffers are
-deep-copied like any other attribute.
+deep-copied like any other attribute. References to ``types.ModuleType``
+objects (config modules, as stored by Hydra/Lightning models) are shared
+rather than copied: a module object is a process-global singleton that
+cannot be deep-copied without pickling.
 """
 
 from __future__ import annotations
 
 import copy
 from collections.abc import Iterator
+from types import ModuleType
 from typing import Any
 
 import torch
@@ -99,6 +103,39 @@ def parameter_storage_bytes(model: nn.Module) -> int:
     return total
 
 
+def _seed_module_references(model: nn.Module, memo: dict[int, Any]) -> None:
+    """Pre-seed ``memo`` so ``deepcopy`` shares module references, not pickles them.
+
+    ``copy.deepcopy`` resolves objects without a registered copier through
+    ``__reduce_ex__``, and ``types.ModuleType`` instances cannot be pickled:
+    a model holding a config-module reference (Hydra/Lightning patterns) as a
+    plain attribute made :func:`cow_clone` raise ``TypeError: cannot pickle
+    'module' object`` (MKT-208). A module object is a process-global
+    singleton, so the only sound "copy" is the reference itself; seeding the
+    memo forces ``deepcopy`` to reuse it. Config trees nest such references
+    inside plain containers, so the walk recurses through those, guarded
+    against reference cycles. Every other value is left to ``deepcopy``.
+    """
+    seen: set[int] = set()
+    stack: list[Any] = [vars(module) for module in model.modules()]
+    while stack:
+        value = stack.pop()
+        if isinstance(value, ModuleType):
+            memo[id(value)] = value
+        elif isinstance(value, dict):
+            if id(value) in seen:
+                continue
+            seen.add(id(value))
+            for key, item in value.items():
+                stack.append(key)
+                stack.append(item)
+        elif isinstance(value, (list, tuple, set, frozenset)):
+            if id(value) in seen:
+                continue
+            seen.add(id(value))
+            stack.extend(value)
+
+
 def cow_clone(model: nn.Module) -> nn.Module:
     """Deep-copy ``model`` while sharing parameter and buffer storage.
 
@@ -121,7 +158,9 @@ def cow_clone(model: nn.Module) -> nn.Module:
         # as both a parameter and a buffer, which would otherwise downgrade the
         # parameter to a plain tensor.
         memo.setdefault(id(buffer), buffer.detach())
-
+    # Module references cannot be deep-copied (they cannot be pickled); share
+    # them instead so the deep-copy below never reaches the pickle path.
+    _seed_module_references(model, memo)
     clone = copy.deepcopy(model, memo)
     clone.eval()
     for parameter in clone.parameters():
@@ -138,4 +177,8 @@ def own_module(module: nn.Module) -> nn.Module:
     """
     if not isinstance(module, nn.Module):
         raise TypeError(f"own_module expects an nn.Module, got {type(module).__name__}")
-    return copy.deepcopy(module)
+    memo: dict[int, Any] = {}
+    # Same unpicklable-safe path as ``cow_clone``: module references are
+    # shared, everything else (including every tensor) is copied.
+    _seed_module_references(module, memo)
+    return copy.deepcopy(module, memo)

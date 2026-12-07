@@ -271,6 +271,89 @@ def test_cow_clone_handles_zero_parameter_model_and_rejects_non_modules() -> Non
         own_module(torch.zeros(2))  # type: ignore[arg-type]
 
 
+def test_cow_clone_survives_module_type_and_lambda_attributes() -> None:
+    """MKT-208: config-module references must clone without pickling.
+
+    Hydra/Lightning models store ``types.ModuleType`` references as plain
+    attributes; ``copy.deepcopy`` resolves such objects through
+    ``__reduce_ex__`` and modules cannot be pickled, so ``cow_clone`` crashed
+    with ``TypeError: cannot pickle 'module' object``. The clone must keep
+    the graph structure and every weight bit-exact while sharing the
+    caller's registered tensor storage. Attribute-level copy semantics are
+    pinned on plain modules below: torch's ``GraphModule.__deepcopy__``
+    rebuilds the clone through ``GraphModule.__init__``, which carries only
+    the module tree and graph-referenced attributes.
+    """
+    torch.manual_seed(9)
+    graph = fx.symbolic_trace(_TinyNet().eval())
+    graph.config_module = torch.nn.functional  # type: ignore[attr-defined]
+    graph.act = lambda value: value  # type: ignore[attr-defined]
+    x = torch.randn(2, 6)
+    reference = graph(x).detach()
+
+    clone = cow_clone(graph)
+
+    assert isinstance(clone, fx.GraphModule)
+    assert str(clone.graph) == str(graph.graph)
+    assert clone.code == graph.code
+    source_parameters = dict(graph.named_parameters())
+    for name, cloned in clone.named_parameters():
+        assert torch.equal(cloned, source_parameters[name]), name
+        assert share_storage(cloned, source_parameters[name]), name
+    source_buffers = dict(graph.named_buffers())
+    for name, cloned in clone.named_buffers():
+        assert torch.equal(cloned, source_buffers[name]), name
+        assert share_storage(cloned, source_buffers[name]), name
+    with torch.no_grad():
+        assert torch.equal(reference, clone(x))
+
+
+def test_cow_clone_covers_nested_module_refs_and_parameter_free_modules() -> None:
+    """MKT-208 boundary: nested references, cycles, and no parameters at all.
+
+    Config trees nest module references inside plain containers, and the
+    attribute walk must tolerate reference cycles. ``own_module`` shares the
+    same deep-copy path and must stay module-ref safe too.
+    """
+    model = _NoParams().eval()
+    model.config_module = torch.nn.functional  # type: ignore[attr-defined]
+    model.nested = {"builders": [torch.nn]}  # type: ignore[attr-defined]
+    model.cfg = {"alpha": [1, 2]}  # type: ignore[attr-defined]
+    model.cycle = {}  # type: ignore[attr-defined]
+    model.cycle["self"] = model.cycle  # type: ignore[attr-defined]
+    model.ring = []  # type: ignore[attr-defined]
+    model.ring.append(model.ring)  # type: ignore[attr-defined]
+    assert parameter_storage_bytes(model) == 0
+
+    clone = cow_clone(model)
+
+    assert clone.config_module is model.config_module  # type: ignore[attr-defined]
+    assert clone.nested == {"builders": [torch.nn]}  # type: ignore[attr-defined]
+    assert clone.nested is not model.nested  # type: ignore[attr-defined]
+    assert clone.nested["builders"][0] is torch.nn  # type: ignore[attr-defined]
+    assert clone.cfg == {"alpha": [1, 2]}  # type: ignore[attr-defined]
+    assert clone.cfg is not model.cfg  # type: ignore[attr-defined]
+    assert clone.cfg["alpha"] is not model.cfg["alpha"]  # type: ignore[attr-defined]
+    assert clone.cycle is not model.cycle  # type: ignore[attr-defined]
+    assert clone.cycle["self"] is clone.cycle  # type: ignore[attr-defined]
+    assert clone.ring is not model.ring  # type: ignore[attr-defined]
+    assert clone.ring[0] is clone.ring  # type: ignore[attr-defined]
+    assert torch.equal(model(torch.zeros(2)), clone(torch.zeros(2)))
+
+    # ``own_module`` materializes a fully independent copy through the same
+    # unpicklable-safe path; tied parameters stay tied.
+    torch.manual_seed(10)
+    source = _TinyNet().eval()
+    source.config_module = torch.nn.functional  # type: ignore[attr-defined]
+    owned = own_module(source)
+    assert owned.config_module is source.config_module  # type: ignore[attr-defined]
+    assert owned.lin is not source.lin
+    assert owned.tie.weight is owned.lin.weight
+    assert not share_storage(owned.lin.weight, source.lin.weight)
+    with torch.no_grad():
+        assert torch.equal(owned.lin.weight, source.lin.weight)
+
+
 def test_buffer_mutation_requires_and_respects_materialization() -> None:
     class Buffered(nn.Module):
         def __init__(self) -> None:
