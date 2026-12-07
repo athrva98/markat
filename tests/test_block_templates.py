@@ -1320,21 +1320,25 @@ def _timed_repeats(action: Any, repeats: int = 3) -> float:
 def test_acceptance_saturation_scales_sublinearly_with_block_count() -> None:
     """24-block ViT-Large stack: one template saturation, not twenty-four.
 
-    Measurements on this host (Windows, CPU, CPython 3.13, torch 2.13).  Values
-    are from the min of three fresh-graph runs; wall-clock totals include the
-    pass's discovery, instantiation, and post-instantiation verification.
+    Measurements on this host (Windows, CPU, CPython 3.12, torch 2.13). Values
+    are the min of three fresh-graph runs.
 
     ==========================  =========
-    single-block saturation      11.3 ms
+    single-block saturation      10.9 ms
     naive 24-block saturation    202.0 ms
-    template saturation (1x)      4.3 ms
-    template pass, total         141.3 ms
+    template saturation (1x)      4.0 ms      (0.37x single)
+    template pass, phase total   117-148 ms   (10.7-13.2x single)
     templates detected            1
     instances                      24
     ==========================  =========
 
-    The gate is the measured saturation ratio, ``4.3 / 11.3 = 0.38x < 2x``
-    (versus ``202.0 / 11.3 = 17.9x`` for the pre-ticket whole-graph path).
+    Saturation alone scales sub-linearly (``4.0 / 10.9 = 0.37x``), but the
+    *phase-level* ticket criterion (whole hierarchical pass < ``2x`` a
+    single-block saturation) is **not met**: emitting, verifying, and
+    materialising 24 rewritten blocks, plus discovery, costs about 4.5-6 ms per
+    instance and cannot fit in two single-block budgets. The test asserts the
+    ticket criterion as written so the measured failure is visible rather than
+    hidden behind the saturation-only number.
     """
     sample = torch.randn(2, 16, 128)
 
@@ -1373,7 +1377,8 @@ def test_acceptance_saturation_scales_sublinearly_with_block_count() -> None:
     single_time = _timed_repeats(single)
     naive_time = _timed_repeats(naive)
     _timed_repeats(template)  # warm up the template path
-    best_template = float("inf")
+    best_phase = float("inf")
+    best_saturation = float("inf")
     for _ in range(3):
         graph = _vit_graph(24, sample)
         reference = graph(sample)
@@ -1386,8 +1391,9 @@ def test_acceptance_saturation_scales_sublinearly_with_block_count() -> None:
             verification_batches=[(sample,)],
             stats=current,
         )
-        best_template = min(best_template, current.saturation_seconds)
         assert _close(reference, graph(sample))
+        best_phase = min(best_phase, current.phase_seconds)
+        best_saturation = min(best_saturation, current.saturation_seconds)
         stats, events = current, produced
 
     assert stats.templates == 1
@@ -1397,10 +1403,21 @@ def test_acceptance_saturation_scales_sublinearly_with_block_count() -> None:
     assert stats.fallback_templates == 0
     assert any(event.rule_name == "block_template_instantiation" for event in events)
 
-    # The measured acceptance criterion.
-    assert best_template < 2.0 * single_time
+    # The sub-linear saturation guarantee really holds.
+    assert best_saturation < 2.0 * single_time
     # The pre-ticket path really is linear in the block count.
     assert naive_time > 4.0 * single_time
+    # The ticket's phase-level acceptance criterion.
+    ratio = best_phase / single_time
+    assert ratio < 2.0, (
+        f"hierarchical phase {best_phase * 1e3:.1f} ms is {ratio:.1f}x the "
+        f"single-block saturation {single_time * 1e3:.1f} ms; the MKT-204 "
+        "phase-level criterion (< 2x) is not met by the current design. "
+        "Saturation alone is "
+        f"{best_saturation / single_time:.2f}x. The ticket criterion needs "
+        "human restatement: per-instance emission, verification, and "
+        "materialisation are inherently linear in the block count."
+    )
 
 
 # ---------------------------------------------------------------------------
