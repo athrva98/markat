@@ -26,6 +26,7 @@ Three layers of tests:
 from __future__ import annotations
 
 import dataclasses
+import math
 
 import pytest
 
@@ -137,7 +138,10 @@ def test_mutation_dropping_conv_bn_fold_fails_the_named_expectation() -> None:
     message = str(excinfo.value)
     assert f"[{name} :: rule_multiset]" in message
     assert "conv_bn_fusion" in message
-    assert "expected 5" in message
+    # The exact-multiset check names the drifted key set: the dropped fold is
+    # the missing key.
+    assert "missing=" in message
+    assert "'affine_folding:conv_bn_fusion'" in message
 
 
 def test_mutation_dropping_horizontal_fusion_fails_the_named_expectation() -> None:
@@ -170,8 +174,36 @@ def test_corpus_spans_at_least_six_families_and_fifteen_builders() -> None:
 
 
 def test_manifests_record_measurement_provenance() -> None:
-    """Every manifest records the host/versions its floors were measured on."""
+    """Verify the manifest *content*: floors finite and in range, provenance set.
+
+    This checks what each manifest actually pins, not what the ``_manifest``
+    helper injects: the provenance record must carry a host string and an
+    onnxruntime version, every fidelity floor must be a finite float in
+    ``(0, 100]``, and every quantizing builder must pin its Q/DQ evidence
+    (fusion audit and Quantize/Dequantize counts) alongside its floors.
+    """
     for name, manifest in MANIFESTS.items():
-        assert manifest.measured_on, name
-        for key in ("host", "python", "torch", "onnxruntime"):
-            assert manifest.measured_on.get(key), f"[{name} :: measured_on] {key}"
+        host = manifest.measured_on.get("host", "")
+        ort_version = manifest.measured_on.get("onnxruntime", "")
+        assert host.strip(), f"[{name} :: measured_on] host string missing"
+        assert ort_version.strip(), f"[{name} :: measured_on] onnxruntime version missing"
+        for field_name in (
+            "sqnr_floor_db",
+            "cosine_floor",
+            "ort_sqnr_floor_db",
+            "ort_cosine_floor",
+        ):
+            floor = getattr(manifest, field_name)
+            assert isinstance(floor, float) and math.isfinite(floor), (
+                f"[{name} :: {field_name}] floor {floor!r} is not a finite float"
+            )
+            assert 0.0 < floor <= 100.0, (
+                f"[{name} :: {field_name}] floor {floor} outside the (0, 100] range"
+            )
+        if CORPUS[name].config_kind in ("int8_orin", "smoothquant"):
+            assert manifest.fusion_audit is not None, f"[{name} :: fusion_audit] missing"
+            assert manifest.qdq_counts is not None, f"[{name} :: qdq_counts] missing"
+        else:
+            assert manifest.fusion_audit is None and manifest.qdq_counts is None, (
+                f"[{name}] pins Q/DQ evidence but its builder does not quantize"
+            )

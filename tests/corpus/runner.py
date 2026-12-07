@@ -202,12 +202,19 @@ def _graph_properties(entry: CorpusEntry, gm: Any) -> dict[str, Any]:
         # JSON-stable spelling so the manifest pin compares by value.
         return {"weight_shapes": sorted([list(shape) for shape in weights])}
     if entry.name == "optimization_wide_fanout":
-        shared_calls = [
+        # Single-payment/consolidation topology: the baseline graph invokes 5
+        # Linear modules (1 shared projection + 4 branch Linears); after the
+        # affine branch merges the final graph must invoke exactly 1 fused
+        # Linear. Counting by module type (not name) is non-vacuous — the
+        # merge renames the surviving module, so a name filter would always
+        # report 0 even if the consolidation regressed.
+        linear_calls = [
             node
             for node in gm.graph.nodes
-            if node.op == "call_module" and str(node.target).endswith("shared")
+            if node.op == "call_module" and isinstance(modules.get(str(node.target)), nn.Linear)
         ]
-        return {"shared_projection_calls": len(shared_calls)}
+        baseline = entry.baseline_linear_calls
+        return {"linear_call_nodes": len(linear_calls), "baseline_linear_calls": baseline}
     return {}
 
 
@@ -356,6 +363,21 @@ def _fail(name: str, expectation: str, detail: str) -> None:
 
 
 def _compare_counts(name: str, expectation: str, pinned: dict[str, int], actual: dict[str, int]) -> None:
+    """Assert the measured multiset is *exactly* the pinned one.
+
+    The key set must match exactly: a rule that stopped firing fails on the
+    missing key, and a rule that starts firing (a drift the per-key loop below
+    would silently ignore for unpinned keys) fails on the extra key.
+    """
+    missing = sorted(set(pinned) - set(actual))
+    extra = sorted(set(actual) - set(pinned))
+    if missing or extra:
+        _fail(
+            name,
+            expectation,
+            f"rule multiset key set drifted: missing={missing} extra={extra} "
+            f"(measured multiset: {actual})",
+        )
     for key, expected_count in pinned.items():
         actual_count = actual.get(key, 0)
         if actual_count != expected_count:

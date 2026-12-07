@@ -747,6 +747,9 @@ class CorpusEntry:
     seed: int = 20260
     #: Optional loop-hoisting specification for the diffusion fixture.
     hoist: dict[str, Any] = field(default_factory=dict)
+    #: Number of Linear call sites the unoptimized builder graph invokes, for
+    #: manifests that pin consolidation against the baseline topology.
+    baseline_linear_calls: int | None = None
 
 
 def _entries() -> dict[str, CorpusEntry]:
@@ -909,6 +912,8 @@ def _entries() -> dict[str, CorpusEntry]:
             build=lambda: _WideFanoutResidual().eval(),
             input_shapes=((2, 16),),
             seed=20652,
+            # 1 shared projection + 4 branch Linears in the baseline graph.
+            baseline_linear_calls=5,
         ),
         "optimization_smoothquant_outlier": CorpusEntry(
             name="optimization_smoothquant_outlier",

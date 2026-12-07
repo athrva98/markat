@@ -95,16 +95,6 @@ def _manifest(name: str, family: str, **pins: Any) -> Manifest:
     return Manifest(name=name, family=family, measured_on=dict(PINNED_ON), **pins)
 
 
-_NO_TEMPLATES = {
-    "templates": 0,
-    "instances": 0,
-    "saturated_templates": 0,
-    "instantiated_instances": 0,
-    "fallback_templates": 0,
-    "fallback_instances": 0,
-}
-
-
 MANIFESTS: dict[str, Manifest] = {
     # ------------------------------------------------------------------
     # Family: vision CNNs
@@ -483,7 +473,9 @@ MANIFESTS: dict[str, Manifest] = {
         node_delta=-12,
         flops_delta=-4352.0,
         param_byte_delta=-4352.0,
-        graph_props={"shared_projection_calls": 0},
+        # Single-payment/consolidation topology: the 5 baseline Linear call
+        # sites (1 shared projection + 4 branches) must fuse into exactly 1.
+        graph_props={"linear_call_nodes": 1, "baseline_linear_calls": 5},
     ),
     "optimization_smoothquant_outlier": _manifest(
         "optimization_smoothquant_outlier",
