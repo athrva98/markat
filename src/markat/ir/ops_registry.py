@@ -707,10 +707,9 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
         liftable=False,
     ),
     OpDescriptor(
-        # torch.cat (call_function), the aten.cat.default overload
-        # torch.export emits, and the Tensor-level spellings of the same
-        # op. Lifted as a binary ``cat`` e-node; a multi-input call lowers
-        # to a left-associated chain of binary cats.
+        # torch.cat (call_function) and the aten.cat.default overload
+        # torch.export emits. Lifted as a binary ``cat`` e-node; a
+        # multi-input call lowers to a left-associated chain of binary cats.
         name="cat",
         function_targets=_resolved_targets(torch.cat, aten=(("cat", "default"),)),
         arity=(1, None),
