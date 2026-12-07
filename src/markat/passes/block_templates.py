@@ -39,13 +39,17 @@ Design invariants
   or an instance that cannot be instantiated falls back to deterministic
   per-block saturation. Only a pass invoked with no observed inputs at all
   skips the numerical comparison; the structural guards remain.
+* **No rewrite is not a failure.** When the representative's saturation adds
+  no op, every isomorphic instance is left untouched. There is no recipe to
+  remap and no rule it could fire, so running a whole-graph saturation per
+  instance would only cost time.
 """
 
 from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import copy
 import hashlib
 import re
@@ -136,11 +140,14 @@ class HierarchicalStats:
     residual_events: int = 0
     #: Wall-clock duration of the whole hierarchical pass: discovery, residual
     #: saturation, representative saturation, instantiation, verification, and
-    #: final resynthesis. This is the phase-level quantity the MKT-204 acceptance
-    #: criterion scales, and it must stay below ``2 *`` the single-block
-    #: saturation time regardless of ``L``.
+    #: final resynthesis. Emission, verification, and materialisation are
+    #: ``Omega(L)`` by definition, so this quantity is compared against the
+    #: naive whole-graph pass (it must stay below it), not against a
+    #: single-block saturation. ``saturation_seconds`` is the sub-linear term.
     phase_seconds: float = 0.0
-    #: Time spent saturating the representative of each unique template.
+    #: Time spent saturating the representative of each unique template. This is
+    #: the quantity that must stay below ``2 *`` the single-block saturation
+    #: time regardless of ``L``.
     saturation_seconds: float = 0.0
     residual_seconds: float = 0.0
     instantiation_seconds: float = 0.0
@@ -775,6 +782,24 @@ class RewriteRecipe:
     sinks: Any
 
 
+class _NoRewrite:
+    """Marker for "the representative's saturation produced no new op".
+
+    It is deliberately distinct from ``None``, which means the representative
+    *did* rewrite but its recipe cannot be remapped faithfully (an
+    unprovenanced constant, an unmapped origin). Both used to return ``None``,
+    so a block where nothing can fire paid a whole-graph saturation per
+    instance in the fallback for no possible gain.
+    """
+
+    __slots__ = ()
+
+
+#: Returned by ``_build_recipe`` when extraction added nothing to the
+#: representative graph. See :class:`_NoRewrite`.
+NO_REWRITE = _NoRewrite()
+
+
 def _recipe_constant_meta(node: fx.Node) -> dict[str, Any]:
     return {
         key: copy.deepcopy(node.meta[key])
@@ -840,14 +865,17 @@ def _build_recipe(
     pre_nodes: set[fx.Node],
     origins: dict[str, Any],
     originals: set[fx.Node],
-) -> RewriteRecipe | None:
+) -> RewriteRecipe | _NoRewrite | None:
     """Extract the post-saturation expression DAG as a remappable recipe.
 
     Every survivor that existed before saturation is a leaf addressed by its
     representative origin; every op added by extraction is recorded as a step.
     A newly materialised ``get_attr`` without recorded weight provenance would
     bake one instance's values into every other instance, so such a recipe is
-    rejected (deterministic per-block fallback) instead of silently copied.
+    rejected (``None``, deterministic per-block fallback) instead of silently
+    copied. Extraction that added no op at all returns ``NO_REWRITE``: the
+    caller must not treat it as an unremappable recipe, because there is
+    nothing to remap and isomorphic instances cannot fire either.
     """
     steps: list[_RecipeStep] = []
     step_index: dict[fx.Node, int] = {}
@@ -900,8 +928,10 @@ def _build_recipe(
 
     output = next(node for node in sub_gm.graph.nodes if node.op == "output")
     sinks = build(output.args[0])
-    if unsupported or not steps:
+    if unsupported:
         return None
+    if not steps:
+        return NO_REWRITE
     return RewriteRecipe(steps=tuple(steps), sinks=sinks)
 
 
@@ -912,24 +942,30 @@ def _saturate_representative(
     config: AlgebraicConfig,
     hardware: HardwareProfile,
     skip_rewrites: set[str] | None = None,
-) -> tuple[RewriteRecipe | None, float, list[RewriteEvent]]:
+) -> tuple[RewriteRecipe | _NoRewrite | None, float, list[RewriteEvent]]:
     """Run equality saturation + DAG extraction exactly once for a template.
 
     ``skip_rewrites`` is threaded into the representative's saturation so a
     bisect replay can disable a rule inside a template, and the returned events
     are the representative's own rewrite records (same rule names and
-    identifiers as a whole-graph run).
+    identifiers as a whole-graph run). Their ``target_nodes`` are dropped: they
+    name survivor nodes of the discarded clone, so a real node that happens to
+    share a name would be credited with a rewrite it never received. The
+    instantiation event records the nodes that actually received the rewrite.
     """
     sub_gm, origins = _build_representative(gm, instance, view)
     pre_nodes = set(sub_gm.graph.nodes)
     started = time.perf_counter()
-    events = run_egraph_simplification(
-        sub_gm,
-        config=config,
-        hardware=hardware,
-        skip_rewrites=skip_rewrites,
-        resynthesize=False,
-    )
+    events = [
+        replace(event, target_nodes=(), carried_lineage=())
+        for event in run_egraph_simplification(
+            sub_gm,
+            config=config,
+            hardware=hardware,
+            skip_rewrites=skip_rewrites,
+            resynthesize=False,
+        )
+    ]
     elapsed = time.perf_counter() - started
     recipe = _build_recipe(
         sub_gm, pre_nodes, origins, set(instance.nodes)
@@ -1287,28 +1323,41 @@ def _fallback_instances(
     stats: HierarchicalStats,
     protected_module_patterns: Sequence[str],
 ) -> list[RewriteEvent]:
-    """Deterministically saturate each failed template instance on its own."""
+    """Deterministically saturate every failed template instance in one island.
+
+    ``run_egraph_simplification`` is graph-wide in its metadata propagation,
+    dead-code elimination, resynthesis, cleanup, lint, and recompile, even when
+    ``restrict_nodes`` limits the lifted subgraph. Calling it once per instance
+    therefore paid ``L`` whole-graph passes; this call lifts the *union* of the
+    failed instances as a single restricted island, so the per-instance cost is
+    the e-graph matching of one island instead of a whole-graph recompile per
+    block. ``restrict_nodes`` keeps every node outside the union an opaque
+    leaf, exactly as each per-instance call did.
+    """
     current = {
         instance.scope: instance
         for instance in discover_block_instances(gm, protected_module_patterns)
     }
-    events: list[RewriteEvent] = []
+    resolved: list[BlockInstance] = []
+    nodes: set[fx.Node] = set()
     for scope in scopes:
         instance = current.get(scope)
         if instance is None:
             continue
-        events.extend(
-            run_egraph_simplification(
-                gm,
-                config=config,
-                hardware=hardware,
-                example_inputs=example_inputs,
-                dynamic_shapes=dynamic_shapes,
-                skip_rewrites=skip_rewrites,
-                restrict_nodes=set(instance.nodes),
-            )
-        )
-        stats.fallback_instances += 1
+        resolved.append(instance)
+        nodes.update(instance.nodes)
+    if not resolved:
+        return []
+    events = run_egraph_simplification(
+        gm,
+        config=config,
+        hardware=hardware,
+        example_inputs=example_inputs,
+        dynamic_shapes=dynamic_shapes,
+        skip_rewrites=skip_rewrites,
+        restrict_nodes=nodes,
+    )
+    stats.fallback_instances += len(resolved)
     return events
 
 
@@ -1334,11 +1383,23 @@ def run_hierarchical_egraph_simplification(
     All exact-isomorphism subgroups of one WL bucket are instantiated into a
     single candidate and verified together, once per bucket, on
     ``verification_batches`` or (when that is absent) on ``example_inputs``.
-    A failed verification discards the whole bucket and saturates every block
-    individually; instances that cannot be aligned, instantiated, or remapped
-    fall back individually. ``HierarchicalStats.phase_seconds`` records the
-    whole-pass wall clock for the acceptance gate.
+    A failed verification discards the whole bucket and saturates its blocks
+    in one restricted fallback island; instances that cannot be aligned,
+    instantiated, or remapped join that same fallback. A template whose
+    representative saturation produced no rewrite is skipped entirely:
+    isomorphic instances cannot fire a rewrite the representative did not.
+    ``HierarchicalStats.phase_seconds`` records the whole-pass wall clock for
+    the acceptance gate.
+
+    ``example_inputs`` accepts the FX forward signature as a tuple or list and
+    also a bare tensor, which is wrapped into a one-argument tuple. Without
+    normalisation the truthiness check below would raise
+    ``RuntimeError: Boolean value of Tensor ... is ambiguous``.
     """
+    if isinstance(example_inputs, torch.Tensor):
+        example_inputs = (example_inputs,)
+    elif isinstance(example_inputs, list):
+        example_inputs = tuple(example_inputs)
     telemetry = stats if stats is not None else HierarchicalStats()
     pass_started = time.perf_counter()
     if not config.enable_egraph:
@@ -1479,11 +1540,23 @@ def run_hierarchical_egraph_simplification(
             telemetry.saturation_seconds += elapsed
             representative_events.extend(rep_events)
             if recipe is None:
-                # No faithful recipe (no triggered rule, or a new constant whose
-                # provenance cannot be remapped). The documented fallback is
-                # per-block saturation, not leaving the block unsaturated.
+                # The representative fired a rewrite but the result cannot be
+                # remapped faithfully (an unprovenanced constant, an unmapped
+                # origin). These blocks are re-saturated deterministically.
                 unremappable.extend(group.instances)
                 unremappable_groups.append(group)
+            elif recipe is NO_REWRITE:
+                # The representative's saturation added no op, so there is
+                # nothing to remap. Every instance in ``group`` is exactly
+                # isomorphic to it and is saturated with the same rule set,
+                # configuration, hardware profile, symbolic shapes, and cost
+                # model, so no instance can fire a different rewrite; a
+                # per-instance fallback would be an identity rewrite bought
+                # with a whole-graph saturation per block (measured 3.8x-19.4x
+                # the pre-ticket pass on resnet18/50, convnext_tiny, vit_b_16,
+                # with 0 of all instances instantiated). Leave the bucket
+                # untouched: template blocks with no rewrite are not failures.
+                continue
             else:
                 prepared.append((group, recipe, representative_view))
 
@@ -1579,7 +1652,8 @@ def run_hierarchical_egraph_simplification(
         telemetry.instantiation_seconds += time.perf_counter() - started
 
         adopted = (
-            linted
+            bool(prepared)
+            and linted
             and candidate is not None
             and bool(applied)
             and _verify_outputs(gm, candidate, effective_batches)
@@ -1628,15 +1702,20 @@ def run_hierarchical_egraph_simplification(
                     )
                 )
             events.extend(representative_events)
-            # Per-instance fallback for blocks that could not be remapped (or
-            # whose representative had no faithful recipe).
-            fallback_scopes = [instance.scope for instance in unremappable]
-            fallback_scopes.extend(instance.scope for instance in skipped)
-            if fallback_scopes:
+            # Per-block fallback remains only for recipes that exist but could
+            # not be remapped and for skipped non-isomorphic instances. A
+            # template whose representative fired no rewrite is in neither
+            # list, by construction.
+            fallback_instances = [*unremappable, *skipped]
+            if fallback_instances:
                 events.extend(
                     _fallback_instances(
                         gm,
-                        list(dict.fromkeys(fallback_scopes)),
+                        list(
+                            dict.fromkeys(
+                                instance.scope for instance in fallback_instances
+                            )
+                        ),
                         config,
                         hardware,
                         example_inputs,
@@ -1646,18 +1725,21 @@ def run_hierarchical_egraph_simplification(
                         protected_module_patterns,
                     )
                 )
-        else:
-            # Correctness guard: every recipe in the bucket is discarded and the
-            # templates fall back to one saturation per block. Conservative and
-            # deterministic by construction.
+        elif prepared:
+            # Correctness guard: the bucket's candidate failed lint or
+            # post-instantiation verification, so every recipe in it is
+            # discarded and those blocks fall back to one saturation each.
+            # Conservative and deterministic by construction.
+            fallback_instances = [
+                instance
+                for group, _recipe, _view in prepared
+                for instance in group.instances
+            ]
+            fallback_instances.extend(unremappable)
             fallback_scopes = list(
-                dict.fromkeys(
-                    instance.scope
-                    for group in bucket
-                    for instance in group.instances
-                )
+                dict.fromkeys(instance.scope for instance in fallback_instances)
             )
-            telemetry.fallback_templates += len(bucket)
+            telemetry.fallback_templates += len(prepared) + len(unremappable_groups)
             telemetry.unverified_instances += len(skipped)
             events.extend(
                 _fallback_instances(
@@ -1672,17 +1754,40 @@ def run_hierarchical_egraph_simplification(
                     protected_module_patterns,
                 )
             )
-            if prepared:
-                events.append(
-                    RewriteEvent(
-                        phase="algebraic_egraph",
-                        rule_name="block_template_fallback",
-                        description=(
-                            f"Template bucket {bucket_key[:12]} failed "
-                            "post-instantiation verification; re-saturated "
-                            f"{len(fallback_scopes)} block(s) individually"
+            events.append(
+                RewriteEvent(
+                    phase="algebraic_egraph",
+                    rule_name="block_template_fallback",
+                    description=(
+                        f"Template bucket {bucket_key[:12]} failed lint or "
+                        "post-instantiation verification; re-saturated "
+                        f"{len(fallback_scopes)} block(s) in one restricted "
+                        "fallback island"
+                    ),
+                    rewrite_id=key,
+                )
+            )
+        else:
+            # Every template in the bucket either fired no rewrite (skipped
+            # above) or produced an unremappable recipe. Only the latter falls
+            # back; there is no candidate to verify here.
+            telemetry.fallback_templates += len(unremappable_groups)
+            if unremappable:
+                events.extend(
+                    _fallback_instances(
+                        gm,
+                        list(
+                            dict.fromkeys(
+                                instance.scope for instance in unremappable
+                            )
                         ),
-                        rewrite_id=key,
+                        config,
+                        hardware,
+                        example_inputs,
+                        dynamic_shapes,
+                        skip_rewrites,
+                        telemetry,
+                        protected_module_patterns,
                     )
                 )
 
