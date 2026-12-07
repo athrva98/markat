@@ -1001,9 +1001,10 @@ def test_fano_steiner_integrality_gap_island_and_boundary_costs(
     island = _island_from_nodes(next_cls, nodes, (prev_root,))
     expected = 2.0 * (3.0 * fac_cost + 7.0 * 0.1 + 6.0 * 0.5)
     # 4.0 s, not 0.02: this test's purpose is exactness against the oracle
-    # (the Fano integrality gap forces real branching — about 1 s of CPU on a
-    # fast host, several on the slowest CI cores). Latency is gated separately
-    # by the 32-layer test against the 20 ms product budget.
+    # (the Fano integrality gap forces real branching — measured 902
+    # expansions / 0.07-0.11 s on a fast host; the 4.0 s budget keeps the
+    # exactness assertion stable on the slowest CI cores). Latency is gated
+    # separately by the 32-layer test against the 20 ms product budget.
     ref = solve_island(island, budget_seconds=4.0)
     assert ref.mode == "exact"
     assert ref.exact is True

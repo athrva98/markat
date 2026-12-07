@@ -430,7 +430,11 @@ class EGraphEngine:
                 budget,
             )
             return Solution(
-                tuple(selection), mode, bool(exact), total, bound, greedy_total
+                tuple(selection), mode, bool(exact), total, bound, greedy_total,
+                # The native Rust solution tuple does not carry an expansion
+                # counter (mirroring it is pending); 0 means "not reported"
+                # for this bridge path, not a real expansion count.
+                0,
             )
 
         return extract_best(self, node_cost_fn, roots, solver=solver)
