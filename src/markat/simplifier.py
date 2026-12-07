@@ -251,6 +251,12 @@ class MarkatSimplifier:
                         example_inputs=norm_example,
                         dynamic_shapes=dynamic_shapes,
                         skip_rewrites=skip_rewrites,
+                        # ``verify_numerics`` governs only the explicit
+                        # calibration batches. With ``None`` here the template
+                        # pass still verifies its candidate on the example
+                        # inputs (one whole-model comparison before adoption):
+                        # that guard is the pass's own structural correctness
+                        # boundary, not the caller's numerical-fidelity policy.
                         verification_batches=cal_batches if self.config.verify_numerics else None,
                         protected_module_patterns=tuple(
                             self.config.quantization.protected_module_patterns

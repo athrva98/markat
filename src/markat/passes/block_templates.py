@@ -828,6 +828,12 @@ def _build_representative(
         shape, dtype = extract_node_shape_dtype(source)
         placeholder.meta["markat_shape"] = shape
         placeholder.meta["markat_dtype"] = dtype
+        # A boundary value's declared symbol intervals are read by
+        # ``_collect_dim_bounds`` from node metadata; the clone's fresh
+        # placeholder would otherwise lose the declaration for that input.
+        for key in ("markat_dim_bounds", "markat_dynamic_dims"):
+            if key in source.meta:
+                placeholder.meta[key] = copy.deepcopy(source.meta[key])
         port = view.ports[source]
         placeholders[source] = placeholder
         origins[placeholder.name] = port
@@ -849,6 +855,17 @@ def _build_representative(
     graph.output(outputs[0] if len(outputs) == 1 else tuple(outputs))
     sub_gm = fx.GraphModule(gm, graph)
     sub_gm.eval()
+    # ``fx.GraphModule`` starts with an empty ``meta`` dict: graph-level
+    # metadata does not follow the root module. The cost-monotonicity gate
+    # reads declared symbol intervals from ``gm.meta['markat_dim_bounds']``
+    # (directly, through ``_collect_dim_bounds``, and indirectly through
+    # ``DimBindings``), so without this copy the representative is priced with
+    # undeclared-symbol defaults only, never samples the declared ``Dim``
+    # endpoints, and can accept a rewrite that regresses at the extremes and
+    # then remap it onto every instance.
+    bounds = gm.meta.get("markat_dim_bounds")
+    if bounds:
+        sub_gm.meta["markat_dim_bounds"] = copy.deepcopy(bounds)
     # Saturation inside the representative must allocate rewrite keys from the
     # same deterministic counter as the real graph: bisect replay then sees the
     # same identifiers, so it can disable a rule that only fires inside a
@@ -1043,12 +1060,21 @@ def _verify_outputs(
 def _fresh_buffer_name(
     candidate: fx.GraphModule, kind: str, registered: Sequence[tuple[str, torch.Tensor]]
 ) -> str:
-    """Allocate a buffer name unique across every template group in one graph."""
+    """Allocate a buffer name unique across every template group in one graph.
+
+    Existing buffers, registered names, *and* every other attribute are
+    avoided: ``register_buffer`` raises when the name already belongs to a
+    submodule or parameter, and the real graph adoption would then fail
+    outside the instantiation ``try`` block. ``hasattr`` is the only check
+    that covers modules, parameters, and buffers uniformly.
+    """
     used = set(candidate._buffers) | {name for name, _ in registered}
     index = len(used)
-    while f"_mkt204_{kind}_{index}" in used:
+    name = f"_mkt204_{kind}_{index}"
+    while name in used or hasattr(candidate, name):
         index += 1
-    return f"_mkt204_{kind}_{index}"
+        name = f"_mkt204_{kind}_{index}"
+    return name
 
 
 def _insert_constant(candidate: fx.GraphModule, name: str) -> fx.Node:

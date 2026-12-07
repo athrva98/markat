@@ -27,7 +27,7 @@ import torch.nn.functional as F
 import markat.passes.block_templates as block_templates
 from markat.config import AlgebraicConfig, HardwareProfile
 from markat.egraph._rs_bridge import rust_extension_available
-from markat.egraph.pass_runner import run_egraph_simplification
+from markat.egraph.pass_runner import _collect_dim_bounds, run_egraph_simplification
 from markat.frontend.ingest import ingest_model
 from markat.frontend.metadata import propagate_metadata
 from markat.passes.block_templates import (
@@ -737,6 +737,78 @@ def test_representative_rewrites_are_reported_and_bisectable() -> None:
     assert _close(reference, disabled(sample))
 
 
+def test_representative_clone_inherits_declared_dim_bounds() -> None:
+    """The cost gate inside the clone must see the declared symbol intervals.
+
+    ``fx.GraphModule(root, graph)`` starts with an empty ``meta`` dict, so the
+    representative used to be priced with undeclared-symbol defaults only and
+    never sampled the declared ``Dim`` endpoints. That let the gate accept a
+    rewrite that regresses at the extremes and remap it onto every instance.
+    """
+    from torch.export import Dim
+
+    sample = torch.randn(4, 8)
+    graph = _graph(_Stack(3), sample)
+    placeholder = next(
+        node for node in graph.graph.nodes if node.op == "placeholder"
+    )
+    propagate_metadata(
+        graph,
+        (sample,),
+        dynamic_shapes={placeholder.name: {0: Dim("batch", min=1, max=8)}},
+    )
+    assert graph.meta["markat_dim_bounds"] == {"batch": (1, 4, 8)}
+    instance = discover_block_instances(graph)[0]
+    bound_view = _view_for(instance, graph)
+    clone, _origins = block_templates._build_representative(
+        graph, instance, bound_view
+    )
+    assert _collect_dim_bounds(clone) == _collect_dim_bounds(graph)
+    assert clone.meta["markat_dim_bounds"] == {"batch": (1, 4, 8)}
+
+    # The declaration may also live only on the boundary node (a subgraph
+    # split mirrors it per placeholder); the clone's fresh placeholder must
+    # carry it too.
+    graph.meta.pop("markat_dim_bounds")
+    assert _collect_dim_bounds(graph) == {"batch": (1, 4, 8)}
+    node_only_clone, _origins = block_templates._build_representative(
+        graph, instance, _view_for(instance, graph)
+    )
+    assert _collect_dim_bounds(node_only_clone) == _collect_dim_bounds(graph)
+
+
+def test_cost_gate_rejection_stops_the_template_rewrite(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A rewrite the cost gate rejects is not applied through the template path."""
+    import markat.egraph.pass_runner as pass_runner
+
+    sample = torch.randn(2, 8)
+    graph = _graph(_Stack(3), sample)
+    reference = graph(sample)
+    monkeypatch.setattr(
+        pass_runner, "_rewrite_is_cost_monotone", lambda *_args, **_kwargs: False
+    )
+
+    events, stats = _run_pass(graph, (sample,))
+    assert stats.instantiated_instances == 0
+    assert stats.fallback_instances == 0
+    assert not any(
+        event.rule_name == "block_template_instantiation" for event in events
+    )
+    assert not any(event.rule_name == "double_neg" for event in events)
+    # The rejected rewrite is not remapped: every block keeps both negations.
+    assert (
+        sum(
+            1
+            for node in graph.graph.nodes
+            if node.op == "call_function" and node.target is operator.neg
+        )
+        == 6
+    )
+    assert _close(reference, graph(sample))
+
+
 def test_verification_runs_once_per_template_bucket(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -938,6 +1010,23 @@ def test_default_verification_uses_the_example_inputs(
     assert len(recorded) == 1
     assert len(recorded[0]) == 1
     assert recorded[0][0][0] is sample
+
+    # A bare tensor is a one-argument forward signature, not an ambiguous
+    # truth value: it is wrapped instead of raising. A list is normalised to
+    # the tuple form the FX forward signature uses.
+    for provided in (sample, [sample]):
+        bare = _graph(_Stack(3), sample)
+        recorded.clear()
+        run_hierarchical_egraph_simplification(
+            bare,
+            config=AlgebraicConfig(),
+            hardware=HardwareProfile(),
+            example_inputs=provided,
+            verification_batches=None,
+            stats=HierarchicalStats(),
+        )
+        assert len(recorded) == 1
+        assert recorded[0][0][0] is sample
 
 
 def test_swapped_boundary_output_alignment_is_rejected(
@@ -2106,6 +2195,12 @@ def test_fresh_buffer_name_loops_past_a_collision() -> None:
     gm.register_buffer("_mkt204_weight_t_1", torch.ones(1))
     name = block_templates._fresh_buffer_name(gm, "weight_t", [])
     assert name == "_mkt204_weight_t_2"
+
+    # A submodule with a candidate name is an occupied attribute too:
+    # ``register_buffer`` raises there, and adoption runs outside the
+    # instantiation ``try`` block, so it must be skipped up front.
+    gm.add_module("_mkt204_bias_1", nn.Identity())
+    assert block_templates._fresh_buffer_name(gm, "bias", []) == "_mkt204_bias_2"
 
 
 def test_iter_tensors_handles_lists_and_evaluation_errors() -> None:
