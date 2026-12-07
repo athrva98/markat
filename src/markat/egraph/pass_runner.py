@@ -504,6 +504,16 @@ def run_egraph_simplification(
     This is what :mod:`markat.passes.block_templates` uses to saturate one block
     instance per call and to fall back to per-block saturation.
 
+    The restriction is on *lifting and splicing only*. These steps still operate
+    on the whole graph: ``propagate_metadata``, graph-wide
+    ``eliminate_dead_code``, ``fold_constants``, ``resynthesize_linear_modules``,
+    ``_cleanup_unused_submodules_and_buffers``, ``lint`` and ``recompile``. Dead
+    code removal after a splice can therefore delete nodes outside
+    ``restrict_nodes`` when the splice made them unreachable (observed: a branch
+    whose only consumer was inside the restricted island). Callers that need a
+    strictly local effect must keep every out-of-island node reachable from the
+    graph output.
+
     ``resynthesize`` controls the final ``matmul + bias -> nn.Linear`` rewrite.
     The hierarchical template pass disables it on the representative clone so
     the emitted rewrite is a pure call graph that can be remapped onto every
