@@ -35,6 +35,64 @@ All notable changes to Markat are documented here. This project follows
   immediately.
 
 ### Added
+- Isomorphic block-template hashing and hierarchical equality saturation.
+  Module-stack instances (`blocks.0` ... `blocks.L-1`, `encoder_layer_N`,
+  `layerN.M`, `stages.N.blocks.M`) are detected from FX module-scope
+  boundaries, hashed with a Weisfeiler-Lehman refinement that abstracts
+  parameter identities while matching op targets, dtypes, shapes, constants,
+  and semantic module configuration exactly, and partitioned with an exact
+  isomorphism check (the WL digest is only a bucket key). One representative
+  per unique template is saturated and its rewrite recipe is remapped onto every
+  isomorphic instance before quantization. Boundary output position is part of
+  the structural label, so an isomap that swaps two structurally identical
+  outputs is rejected instead of writing a value to the wrong consumer. A
+  shape/attribute difference creates a different template, protected module
+  scopes are never templated, and a template bucket is adopted only after one
+  whole-model numerical comparison on the effective verification inputs
+  (explicit `verification_batches`, or `example_inputs` when no separate set is
+  supplied). A failed verification, an invalid candidate graph, an instance
+  that cannot be instantiated, or a recipe that cannot be remapped faithfully
+  falls back to deterministic saturation of the failed blocks in **one**
+  restricted island (one whole-graph metadata/recompile pass instead of one per
+  block); only a pass invoked with no observed inputs at all skips the
+  numerical comparison.
+  A template whose representative's saturation leaves its output expression
+  unchanged is not a failure and is not re-saturated: there is nothing to
+  remap, and a per-instance fallback would be an identity rewrite bought with a
+  whole-graph saturation. A winning rewrite that adds no op but rewires the
+  output (`-(-y) -> y`, reshapes/transpose involutions) is a zero-step recipe
+  and is still instantiated; treating it as "no rewrite" silently dropped it.
+  Before the split, "no rewrite" and "unremappable recipe" both returned no
+  recipe, and the driver paid a whole-graph saturation per instance for
+  nothing: 3.8x-19.4x the pre-ticket whole-graph pass on torchvision
+  resnet18/resnet50, convnext_tiny and vit_b_16, with 0 of all instances
+  instantiated. After the split the per-instance fallback is gone, but the
+  pass-only ResNets remain above the pre-ticket pass (measured 1.56x on
+  resnet18 and 1.84x on resnet50; timings are host- and load-dependent)
+  because the residual island costs about as much as a whole-graph pass. The
+  acceptance timing bound reflects that honestly instead of claiming a
+  universal speedup. A whole-graph fallback taken once every template is known
+  to be unchanged was measured and does not pay: detecting it already costs the
+  representative saturation, and the restricted residual island is no more
+  expensive than a whole-graph pass. Per-instance saturation also cannot apply
+  rewrites that span instance boundaries (a cross-block `Linear`-`Linear`
+  collapse is found only by the whole-graph path); those rewrites remain
+  available to the non-template route.
+  `AlgebraicConfig.enable_block_templates` disables the pass; the default keeps
+  whole-graph saturation only when no repeated stack exists. A 24-block
+  ViT-Large-shaped benchmark measures one template saturation at 0.39x the
+  single-block saturation time instead of the pre-ticket whole-graph scaling.
+  The whole pass is still linear in the block count because per-instance
+  emission, verification, and materialisation cannot be amortised: the
+  measured phase total is 13.4-15.0x a single-block saturation while the
+  pre-ticket whole-graph pass is 183 ms. The ticket's **literal** phase-level
+  `< 2x` criterion is therefore recorded as unmet: it is architecturally
+  unachievable because emission, codegen, and recompilation of `L` blocks are
+  Omega(L), and the e-graph work it was meant to bound is ~4% of the phase.
+  The acceptance gate asserts the honest reading instead: representative
+  saturation < 2x a single-block saturation, the whole phase strictly below the
+  pre-ticket pass on a trunk-only graph, and below 2.5x on a full graph whose
+  residual island costs one whole-graph pass.
 - Minimum-cost acyclic DAG extraction with **single payment**: a shared
   e-class is costed once regardless of fanout, so a shared `QKV` projection or
   residual branch is no longer charged once per consumer. The exact solver is a

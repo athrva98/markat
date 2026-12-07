@@ -92,6 +92,10 @@ class AlgebraicConfig:
     enable_constant_folding: bool = True
     enable_horizontal_fusion: bool = True
     enable_cse: bool = True
+    #: Saturate one representative per repeated block template and instantiate
+    #: the recipe across the stack (MKT-204). Disabling it keeps the historical
+    #: whole-graph saturation, which is correct but costs O(L) per block.
+    enable_block_templates: bool = True
 
 
 @dataclass
