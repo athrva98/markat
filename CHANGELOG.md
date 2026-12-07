@@ -35,6 +35,23 @@ All notable changes to Markat are documented here. This project follows
   immediately.
 
 ### Added
+- Isomorphic block-template hashing and hierarchical equality saturation.
+  Module-stack instances (`blocks.0` ... `blocks.L-1`, `encoder_layer_N`,
+  `layerN.M`, `stages.N.blocks.M`) are detected from FX module-scope
+  boundaries, hashed with a Weisfeiler-Lehman refinement that abstracts
+  parameter identities while matching op targets, dtypes, shapes, constants,
+  and semantic module configuration exactly, and partitioned with an exact
+  isomorphism check (the WL digest is only a bucket key). One representative
+  per unique template is saturated and its rewrite recipe is remapped onto every
+  isomorphic instance before quantization. A shape/attribute difference creates
+  a different template, protected module scopes are never templated, and every
+  instantiated group is evaluated against reference outputs before adoption;
+  failure (or a recipe that cannot be remapped faithfully) falls back to
+  deterministic per-block saturation. `AlgebraicConfig.enable_block_templates`
+  disables the pass; the default keeps whole-graph saturation only when no
+  repeated stack exists. A 24-block ViT-Large-shaped benchmark measures one
+  template saturation at 0.38x the single-block saturation time instead of the
+  pre-ticket 17.9x whole-graph scaling.
 - Minimum-cost acyclic DAG extraction with **single payment**: a shared
   e-class is costed once regardless of fanout, so a shared `QKV` projection or
   residual branch is no longer charged once per consumer. The exact solver is a

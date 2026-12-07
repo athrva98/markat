@@ -22,11 +22,12 @@ from markat.diagnostics.provenance import (
     record_rewrites_from_events,
     seed_lineage,
 )
-from markat.egraph.pass_runner import _cleanup_unused_submodules_and_buffers, run_egraph_simplification
+from markat.egraph.pass_runner import _cleanup_unused_submodules_and_buffers
 from markat.frontend.ingest import ingest_model
 from markat.frontend.metadata import propagate_metadata, propagate_region_metadata
 from markat.ir import canonicalize_graph
 from markat.ir.regions import transform_regions, unroll_scan_regions
+from markat.passes.block_templates import run_hierarchical_egraph_simplification
 from markat.passes.folding import fold_affine_norms, fold_constants
 from markat.passes.fusion import eliminate_identities_and_cse, fuse_horizontal_linears
 from markat.passes.identities import eliminate_aten_scalar_identities
@@ -243,13 +244,17 @@ class MarkatSimplifier:
                     else []
                 ),
                 (
-                    run_egraph_simplification(
+                    run_hierarchical_egraph_simplification(
                         gm,
                         config=self.config.algebraic,
                         hardware=self.config.hardware,
                         example_inputs=norm_example,
                         dynamic_shapes=dynamic_shapes,
                         skip_rewrites=skip_rewrites,
+                        verification_batches=cal_batches if self.config.verify_numerics else None,
+                        protected_module_patterns=tuple(
+                            self.config.quantization.protected_module_patterns
+                        ),
                     )
                     if self.config.algebraic.enable_egraph
                     else []
