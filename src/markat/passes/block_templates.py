@@ -688,6 +688,9 @@ def _isomorphic(
         # corresponding nodes of isomorphic views, so same-position edges are
         # ordered identically on both sides regardless of construction order;
         # stable sorting keeps list order when position and colour both tie.
+        # That tie fallback is a conservative false negative — the block is
+        # left ungrouped and falls back to per-block saturation — never a
+        # wrong bijection.
         keyed = sorted(
             (
                 (position, neighbor, left_to_right[neighbor])
