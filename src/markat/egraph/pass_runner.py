@@ -48,8 +48,6 @@ from markat.report import RewriteEvent
 #: the four kernel parameters that way. Every value is validated during
 #: lowering; an unexpected key keeps the call opaque.
 _ACCEPTED_KWARGS: dict[str, frozenset[str]] = {
-    "relu": frozenset({"inplace"}),
-    "silu": frozenset({"inplace"}),
     "cat": frozenset({"dim"}),
     "split": frozenset({"dim"}),
     "chunk": frozenset({"dim"}),
@@ -402,29 +400,37 @@ def _make_enode_cost_fn(
             stride_h, stride_w, pad_h, pad_w, dil_h, dil_w, groups = (
                 int(value) for value in enode.attrs[:7]
             )
-            batch, channels = in_s[0], in_s[1]
-            out_channels, _, kernel_h, kernel_w = weight_s
-            out_h = (in_s[2] + 2 * pad_h - dil_h * (kernel_h - 1) - 1) // stride_h + 1
-            out_w = (in_s[3] + 2 * pad_w - dil_w * (kernel_w - 1) - 1) // stride_w + 1
-            flops = float(
-                2
-                * batch
-                * out_channels
-                * max(out_h, 0)
-                * max(out_w, 0)
-                * (channels // max(groups, 1))
-                * kernel_h
-                * kernel_w
-            )
-            out_s = (batch, out_channels, max(out_h, 0), max(out_w, 0))
-            mem_bytes = (
-                float(
-                    _numel_from_shape(in_s, bindings=resolved)
-                    + _numel_from_shape(weight_s, bindings=resolved)
-                    + _numel_from_shape(out_s, bindings=resolved)
+            if len(in_s) != 4 or len(weight_s) != 4:
+                # Unknown-shape operands (e.g. simplify() with no
+                # example_inputs): the other ops' unknown-shape estimate —
+                # the exact conv arithmetic below needs concrete ranks.
+                flops = 0.0
+                mem_bytes = 0.0
+                out_s = in_s if in_s else ()
+            else:
+                batch, channels = in_s[0], in_s[1]
+                out_channels, _, kernel_h, kernel_w = weight_s
+                out_h = (in_s[2] + 2 * pad_h - dil_h * (kernel_h - 1) - 1) // stride_h + 1
+                out_w = (in_s[3] + 2 * pad_w - dil_w * (kernel_w - 1) - 1) // stride_w + 1
+                flops = float(
+                    2
+                    * batch
+                    * out_channels
+                    * max(out_h, 0)
+                    * max(out_w, 0)
+                    * (channels // max(groups, 1))
+                    * kernel_h
+                    * kernel_w
                 )
-                * dt_bytes
-            )
+                out_s = (batch, out_channels, max(out_h, 0), max(out_w, 0))
+                mem_bytes = (
+                    float(
+                        _numel_from_shape(in_s, bindings=resolved)
+                        + _numel_from_shape(weight_s, bindings=resolved)
+                        + _numel_from_shape(out_s, bindings=resolved)
+                    )
+                    * dt_bytes
+                )
         elif enode.op in ("add", "sub", "mul", "div", "neg"):
             out_n = max((_numel_from_shape(s, bindings=resolved) for s in arg_shapes), default=64)
             flops = float(out_n)

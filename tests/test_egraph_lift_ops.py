@@ -600,3 +600,112 @@ def test_lower_einsum_rejects_term_rank_mismatch() -> None:
     b = _leaf(eg, "b", (3, 8, 16), const=True)
     # The equation spells two-index terms but the operands are rank 3.
     assert _lower_einsum(eg, "ij,jk->ik", a, b, (2, 4, 16)) is None
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_chunk_projection_lift_keeps_values_and_the_full_matmul(
+    monkeypatch: pytest.MonkeyPatch, engine
+) -> None:
+    """The chunk projection lifts to the slice rules without breaking values.
+
+    The slice e-node exists in the island (pinned by the equivalence suite's
+    slice_matmul scenario); this end-to-end pin keeps the lift from silently
+    rotting through the public pipeline: the projection stays correct and the
+    full matmul is retained while the split still consumes it (documented
+    no-prune behaviour).
+    """
+
+    class _ChunkProj(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = nn.Linear(128, 256, bias=False)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            a, _b, _c, _d = (x @ self.w.weight.t()).chunk(4, dim=-1)
+            return a * 2.0
+
+    module = _ChunkProj().eval()
+    sample = torch.randn(8, 128)
+    monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
+    monkeypatch.setenv("MARKAT_EGRAPH", engine)
+    torch.manual_seed(13)
+    gm = fx.symbolic_trace(module)
+    with torch.no_grad():
+        reference = gm(sample)
+    events = run_egraph_simplification(
+        gm,
+        config=AlgebraicConfig(enabled=True),
+        hardware=HardwareProfile(),
+        example_inputs=(sample,),
+    )
+    with torch.no_grad():
+        output = gm(sample)
+    _assert_matches(output, reference)
+    # The chunk projection stayed a chunk of the matmul output (no pruning
+    # while the split tuple consumes the matmul).
+    assert any(
+        node.op == "call_method" and node.target == "chunk" for node in gm.graph.nodes
+    )
+
+
+def test_conv2d_cost_never_raises_on_unknown_shapes(monkeypatch) -> None:
+    """The conv2d cost branch must not index unknown operand shapes.
+
+    ``markat.simplify(model)`` with no ``example_inputs`` is the public
+    default: operand classes carry the unknown-shape placeholder, and the
+    conv2d cost branch used to index rank-2 placeholder tuples
+    (IndexError / ValueError on the weight unpack).
+    """
+
+    class _FunctionalConv(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = nn.Parameter(torch.randn(4, 3, 1, 1))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return torch.nn.functional.conv2d(x, self.w) + 0.0
+
+    module = _FunctionalConv().eval()
+    monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
+    monkeypatch.setenv("MARKAT_EGRAPH", "python")
+    gm = fx.symbolic_trace(module)
+    # Must not raise; returns the fired events (none needed here).
+    events = run_egraph_simplification(
+        gm,
+        config=AlgebraicConfig(enabled=True),
+        hardware=HardwareProfile(),
+        example_inputs=None,
+    )
+    assert isinstance(events, list)
+
+
+def test_cat_and_slice_cost_guards_survive_unknown_operand_ranks(monkeypatch) -> None:
+    """cat/slice cost branches must not index unknown operand shapes either.
+
+    The unknown-shape placeholder is rank 2; a cat/slice e-node over it used
+    to raise IndexError on ``shape[axis]`` in the cost function.
+    """
+
+    class _CatSlice(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = nn.Parameter(torch.randn(8, 16))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            # dim=2 / axis=2 exceed the rank-2 unknown-shape placeholder the
+            # cost function sees with no example inputs; the model itself is
+            # never executed in this configuration.
+            a = torch.nn.functional.linear(x, self.w) + 0.0
+            return torch.cat([a, a], dim=2)[:, :, 8:16] + 0.0
+
+    module = _CatSlice().eval()
+    monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
+    monkeypatch.setenv("MARKAT_EGRAPH", "python")
+    gm = fx.symbolic_trace(module)
+    events = run_egraph_simplification(
+        gm,
+        config=AlgebraicConfig(enabled=True),
+        hardware=HardwareProfile(),
+        example_inputs=None,
+    )
+    assert isinstance(events, list)

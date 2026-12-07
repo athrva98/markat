@@ -1645,9 +1645,9 @@ fn conv1x1_to_matmul(eg: &mut EGraph, cid: usize, subst: &Subst, biased: bool) -
         vec![tuple_attr(vec![0, 3, 1, 2])],
         ClassMeta {
             shape: cid_meta.shape,
-            dtype: mx.dtype.clone(),
-            is_const: false,
-            scalar_val: None,
+            dtype: cid_meta.dtype,
+            is_const: cid_meta.is_const,
+            scalar_val: cid_meta.scalar_val,
         },
     ))
 }
