@@ -244,17 +244,30 @@ def test_unfiltered_bf16_candidate_would_have_been_planned(
     (``0xc000001d``) on a Windows CI runner.
     """
     real_linear = torch.nn.functional.linear
+    real_matmul = torch.matmul
+    real_addmm = torch.addmm
+    real_mm = torch.mm
+    real_bmm = torch.bmm
+    real_conv2d = torch.nn.functional.conv2d
     bf16_operands: list[str] = []
     calls: list[int] = []
 
-    def guarded_linear(*args, **kwargs):
-        calls.append(1)
-        for value in (*args, *kwargs.values()):
-            if isinstance(value, torch.Tensor) and value.dtype is torch.bfloat16:
-                bf16_operands.append("bfloat16")
-        return real_linear(*args, **kwargs)
+    def guarded(name: str, real):
+        def wrapper(*args, **kwargs):
+            calls.append(name)
+            for value in (*args, *kwargs.values()):
+                if isinstance(value, torch.Tensor) and value.dtype is torch.bfloat16:
+                    bf16_operands.append(name)
+            return real(*args, **kwargs)
 
-    monkeypatch.setattr(torch.nn.functional, "linear", guarded_linear)
+        return wrapper
+
+    monkeypatch.setattr(torch.nn.functional, "linear", guarded("linear", real_linear))
+    monkeypatch.setattr(torch.nn.functional, "conv2d", guarded("conv2d", real_conv2d))
+    monkeypatch.setattr(torch, "matmul", guarded("matmul", real_matmul))
+    monkeypatch.setattr(torch, "addmm", guarded("addmm", real_addmm))
+    monkeypatch.setattr(torch, "mm", guarded("mm", real_mm))
+    monkeypatch.setattr(torch, "bmm", guarded("bmm", real_bmm))
     model, x, cal = _single_linear_setup()
     cfg = _planner_only_config(min_sqnr_db=50.0)
     # Emulate the pre-fix default list directly; construction already filtered it.
@@ -267,5 +280,7 @@ def test_unfiltered_bf16_candidate_would_have_been_planned(
     planned = gm.get_submodule("fc")
     assert isinstance(planned, HalfPrecisionLinear)
     assert planned.scheme == QuantScheme.BF16
-    assert calls
+    # The BF16 candidate evaluation ran through the GEMM entry points, and no
+    # bfloat16 tensor reached any of them (the eager FP32-emulation path).
+    assert any(name in calls for name in ("linear", "matmul", "addmm", "mm", "bmm"))
     assert bf16_operands == []

@@ -910,3 +910,22 @@ def test_fp16_forward_chunked_delegates_to_forward() -> None:
     img = torch.randn(1, 2, 5, 5)
     assert torch.equal(q.forward_chunked(x), q(x))
     assert torch.equal(conv.forward_chunked(img), conv(img))
+
+
+def test_bf16_planned_model_remains_torch_scriptable() -> None:
+    """``torch.jit.script`` of a BF16-planned model must keep working.
+
+    The eager emulation predicate uses runtime checks that TorchScript cannot
+    represent (``type(x) is torch.Tensor`` raised ``builtin cannot be used as a
+    value``); scripting is a supported ingestion surface, so a scripted BF16
+    module must keep the native BF16 ``aten::linear`` in its module graph.
+    """
+    torch.manual_seed(77)
+    lin = nn.Linear(16, 8)
+    q = HalfPrecisionLinear(lin, scheme=QuantScheme.BF16)
+    scripted = torch.jit.script(q)
+    x = torch.randn(4, 16)
+    with torch.no_grad():
+        ref = q(x)
+        out = scripted(x)
+    torch.testing.assert_close(out, ref)
