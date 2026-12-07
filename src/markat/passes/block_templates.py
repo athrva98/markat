@@ -39,10 +39,16 @@ Design invariants
   or an instance that cannot be instantiated falls back to deterministic
   per-block saturation. Only a pass invoked with no observed inputs at all
   skips the numerical comparison; the structural guards remain.
-* **No rewrite is not a failure.** When the representative's saturation adds
-  no op, every isomorphic instance is left untouched. There is no recipe to
-  remap and no rule it could fire, so running a whole-graph saturation per
-  instance would only cost time.
+* **No change is not a failure, but no added op is not no change.** When the
+  representative's saturation leaves its output expression structurally
+  identical (no op added, no value rewired), there is nothing to instantiate
+  and every isomorphic instance is left untouched: a per-instance fallback
+  would be an identity rewrite bought with a whole-graph saturation. A winning
+  rewrite may, however, be a pure *rewiring* whose sink is a pre-existing node
+  or boundary port and adds no op (``-(-y) -> y``, a reshape/transpose
+  involution, ``mul_one``). That case is extracted as a zero-step
+  ``RewriteRecipe`` and remapped; treating it as "no rewrite" silently dropped
+  the rewrite.
 """
 
 from __future__ import annotations
@@ -785,13 +791,15 @@ class RewriteRecipe:
 
 
 class _NoRewrite:
-    """Marker for "the representative's saturation produced no new op".
+    """Marker for "the representative's saturation changed nothing at all".
 
     It is deliberately distinct from ``None``, which means the representative
     *did* rewrite but its recipe cannot be remapped faithfully (an
-    unprovenanced constant, an unmapped origin). Both used to return ``None``,
-    so a block where nothing can fire paid a whole-graph saturation per
-    instance in the fallback for no possible gain.
+    unprovenanced constant, an unmapped origin). It is also distinct from a
+    zero-step ``RewriteRecipe``: a pure rewiring adds no op but still changes
+    the output expression and must be instantiated. Both no-op and
+    unremappable results used to return ``None``, so a block where nothing
+    could fire paid a whole-graph saturation per instance for no possible gain.
     """
 
     __slots__ = ()
@@ -884,6 +892,7 @@ def _build_recipe(
     pre_nodes: set[fx.Node],
     origins: dict[str, Any],
     originals: set[fx.Node],
+    pre_sinks: Any,
 ) -> RewriteRecipe | _NoRewrite | None:
     """Extract the post-saturation expression DAG as a remappable recipe.
 
@@ -892,9 +901,17 @@ def _build_recipe(
     A newly materialised ``get_attr`` without recorded weight provenance would
     bake one instance's values into every other instance, so such a recipe is
     rejected (``None``, deterministic per-block fallback) instead of silently
-    copied. Extraction that added no op at all returns ``NO_REWRITE``: the
-    caller must not treat it as an unremappable recipe, because there is
-    nothing to remap and isomorphic instances cannot fire either.
+    copied.
+
+    Extraction that adds no op can still change the graph: a winning rewrite
+    may be a pure *rewiring* (``-(-y) -> y``, reshape/transpose involution)
+    whose sink resolves to a pre-existing node or boundary port. Comparing the
+    post-saturation sinks against ``pre_sinks`` (the pre-saturation output
+    expression built through the same encoder) distinguishes the two cases:
+    identical sinks return ``NO_REWRITE`` (nothing to instantiate), while a
+    different value returns a zero-step ``RewriteRecipe`` that rewires every
+    isomorphic instance's output. Treating a rewiring as ``NO_REWRITE`` silently
+    dropped the rewrite.
     """
     steps: list[_RecipeStep] = []
     step_index: dict[fx.Node, int] = {}
@@ -950,7 +967,14 @@ def _build_recipe(
     if unsupported:
         return None
     if not steps:
-        return NO_REWRITE
+        unchanged = build(pre_sinks)
+        # ``pre_sinks`` is the pre-saturation output expression: every node it
+        # references is a mapped pre node, so encoding it cannot discover an
+        # unresolvable constant the post-saturation sinks did not already.
+        assert not unsupported
+        if unchanged == sinks:
+            return NO_REWRITE
+        return RewriteRecipe(steps=(), sinks=sinks)
     return RewriteRecipe(steps=tuple(steps), sinks=sinks)
 
 
@@ -974,6 +998,8 @@ def _saturate_representative(
     """
     sub_gm, origins = _build_representative(gm, instance, view)
     pre_nodes = set(sub_gm.graph.nodes)
+    pre_output = next(node for node in sub_gm.graph.nodes if node.op == "output")
+    pre_sinks = pre_output.args[0]
     started = time.perf_counter()
     events = [
         replace(event, target_nodes=(), carried_lineage=())
@@ -987,7 +1013,7 @@ def _saturate_representative(
     ]
     elapsed = time.perf_counter() - started
     recipe = _build_recipe(
-        sub_gm, pre_nodes, origins, set(instance.nodes)
+        sub_gm, pre_nodes, origins, set(instance.nodes), pre_sinks
     )
     return recipe, elapsed, events
 
@@ -1288,7 +1314,15 @@ def _instantiate(
     for output, value in zip(instance.boundary_outputs, values):
         pending.append((node_map[output.name], value))
     created.extend(node.name for node in emitted.values())
-    created.extend(node.name for node in values if isinstance(node, fx.Node))
+    # A zero-step recipe materialises no op: its sink may be a pre-existing
+    # internal node or a boundary port, which did not receive the rewrite and
+    # must not be credited as its target. Only nodes absent from the candidate
+    # snapshot (the materialised constants) are new here.
+    created.extend(
+        node.name
+        for node in values
+        if isinstance(node, fx.Node) and node.name not in node_map
+    )
     return list(dict.fromkeys(created))
 
 
@@ -1414,10 +1448,11 @@ def run_hierarchical_egraph_simplification(
     A failed verification discards the whole bucket and saturates its blocks
     in one restricted fallback island; instances that cannot be aligned,
     instantiated, or remapped join that same fallback. A template whose
-    representative saturation produced no rewrite is skipped entirely:
-    isomorphic instances cannot fire a rewrite the representative did not.
-    ``HierarchicalStats.phase_seconds`` records the whole-pass wall clock for
-    the acceptance gate.
+    representative saturation left the output expression unchanged is skipped
+    entirely: there is nothing to remap. A pure rewiring that adds no op is a
+    zero-step recipe, not a no-op, and is instantiated onto every isomorphic
+    instance. ``HierarchicalStats.phase_seconds`` records the whole-pass wall
+    clock for the acceptance gate.
 
     ``example_inputs`` accepts the FX forward signature as a tuple or list and
     also a bare tensor, which is wrapped into a one-argument tuple. Without
@@ -1574,16 +1609,19 @@ def run_hierarchical_egraph_simplification(
                 unremappable.extend(group.instances)
                 unremappable_groups.append(group)
             elif recipe is NO_REWRITE:
-                # The representative's saturation added no op, so there is
-                # nothing to remap. Every instance in ``group`` is exactly
-                # isomorphic to it and is saturated with the same rule set,
+                # The representative's output expression is identical before
+                # and after saturation (no op added, no value rewired), so
+                # there is nothing to remap. Every instance in ``group`` is
+                # exactly isomorphic to it and runs the same rule set,
                 # configuration, hardware profile, symbolic shapes, and cost
-                # model, so no instance can fire a different rewrite; a
+                # model, so its saturation changes nothing either; a
                 # per-instance fallback would be an identity rewrite bought
                 # with a whole-graph saturation per block (measured 3.8x-19.4x
                 # the pre-ticket pass on resnet18/50, convnext_tiny, vit_b_16,
                 # with 0 of all instances instantiated). Leave the bucket
-                # untouched: template blocks with no rewrite are not failures.
+                # untouched. This branch is only for a genuinely unchanged
+                # graph: a zero-step rewiring is a recipe and is prepared
+                # above, never mistaken for a no-op.
                 continue
             else:
                 prepared.append((group, recipe, representative_view))
@@ -1658,7 +1696,23 @@ def run_hierarchical_egraph_simplification(
         linted = False
         if candidate is not None and applied:
             try:
+                # A zero-step rewiring's sink is a boundary input, which in a
+                # chained stack is the previous instance's boundary output.
+                # That output is itself scheduled for replacement, so resolve
+                # the value through the pending map before wiring: replacing
+                # with the intermediate output would leave a chain of dead
+                # producers alive and keep the very ops the rewrite removed.
+                replacement = {output: value for output, value in pending}
                 for output, value in pending:
+                    seen: set[fx.Node] = set()
+                    while isinstance(value, fx.Node) and value in replacement:
+                        # A replacement cycle would mean the extraction mapped
+                        # two outputs onto each other; treat it as an invalid
+                        # candidate (the except below falls back) rather than
+                        # looping forever.
+                        assert value not in seen, "cyclic recipe replacement"
+                        seen.add(value)
+                        value = replacement[value]
                     for user in list(output.users):
                         user.replace_input_with(output, value)
                 candidate.graph.eliminate_dead_code()

@@ -548,8 +548,9 @@ def test_recipe_rejects_unprovenanced_new_constants() -> None:
         constant = sub_gm.graph.get_attr("constant")
         add = sub_gm.graph.call_function(operator.add, (neg, constant))
     output = next(n for n in sub_gm.graph.nodes if n.op == "output")
+    pre_sinks = output.args[0]
     output.args = (add,)
-    assert _build_recipe(sub_gm, pre_nodes, {}, set()) is None
+    assert _build_recipe(sub_gm, pre_nodes, {}, set(), pre_sinks) is None
 
     # No new operation is its own outcome: not an unremappable recipe. The
     # driver must skip the per-instance fallback for it.
@@ -564,6 +565,7 @@ def test_recipe_rejects_unprovenanced_new_constants() -> None:
             plain_nodes,
             {placeholder.name: placeholder},
             plain_nodes,
+            placeholder,
         )
         is block_templates.NO_REWRITE
     )
@@ -1204,6 +1206,79 @@ def test_no_rewrite_recipe_skips_the_per_instance_fallback() -> None:
     assert _close(reference, graph(sample))
 
 
+def test_pure_rewiring_recipe_removes_every_negation() -> None:
+    """A zero-step rewiring recipe is remapped, never mistaken for NO_REWRITE.
+
+    Regression for MKT-204: ``_build_recipe`` returned ``NO_REWRITE`` whenever
+    saturation added no op. A winning rewrite can be a pure rewiring
+    (``-(-x) -> x``) whose sink is a boundary port, so the template path kept
+    all negations while the non-template path removed them via ``double_neg``.
+    The two paths must agree on the triggered rules and the resulting graph.
+    """
+
+    class NegBlock(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return -(-x)
+
+    class NegStack(nn.Module):
+        def __init__(self, count: int = 8) -> None:
+            super().__init__()
+            self.blocks = nn.ModuleList([NegBlock() for _ in range(count)])
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            for block in self.blocks:
+                x = block(x)
+            return x
+
+    def negations(gm: fx.GraphModule) -> int:
+        return sum(
+            1
+            for node in gm.graph.nodes
+            if node.op == "call_function" and node.target is operator.neg
+        )
+
+    sample = torch.randn(2, 4)
+
+    template_graph = _graph(NegStack(), sample)
+    reference = template_graph(sample)
+    assert negations(template_graph) == 16
+    events, stats = _run_pass(template_graph, (sample,))
+    assert stats.templates == 1
+    assert stats.instances == 8
+    assert stats.saturated_templates == 1
+    assert stats.instantiated_instances == 8
+    assert stats.fallback_instances == 0
+    assert stats.fallback_templates == 0
+    template_rules = {
+        event.rule_name
+        for event in events
+        if not event.rule_name.startswith("block_template_")
+    }
+    assert template_rules == {"double_neg"}
+    assert any(
+        event.rule_name == "block_template_instantiation" for event in events
+    )
+    assert _close(reference, template_graph(sample))
+
+    baseline_graph = _graph(NegStack(), sample)
+    baseline_reference = baseline_graph(sample)
+    baseline_events, _ = _run_pass(
+        baseline_graph,
+        (sample,),
+        config=AlgebraicConfig(enable_block_templates=False),
+    )
+    baseline_rules = {
+        event.rule_name
+        for event in baseline_events
+        if not event.rule_name.startswith("block_template_")
+    }
+    assert baseline_rules == template_rules
+    assert _close(baseline_reference, baseline_graph(sample))
+    # Both paths must reach the same graph: every negation is gone.
+    assert negations(baseline_graph) == 0
+    assert negations(template_graph) == 0
+
+
 class _ResidualBlock(nn.Module):
     """A ResNet basic block: two conv/BN/ReLU layers plus the shortcut add."""
 
@@ -1311,14 +1386,20 @@ def test_repeated_resnet_stack_without_rewrites_skips_the_fallback() -> None:
 
     * trunk (the graph *is* the repeated stage): the residual island is empty,
       so the hierarchical pass is strictly faster than pre-ticket (measured
-      0.73x of the whole-graph pass, min of five);
+      0.64-0.82x of the whole-graph pass, min of five);
     * full ResNet (stem + stage + linear head): the residual island forces one
       whole-graph metadata/recompile pass and conv blocks contribute almost no
-      liftable e-graph work, so this variant only asserts the invariant that
-      the fix is about (zero per-instance fallbacks, zero instantiated
-      instances). Its measured ratio is 1.2-1.8x the pre-ticket pass, inside
-      the 2x budget of the measured table and far below the 3.87x fallback
-      regression it replaces.
+      liftable e-graph work, so this variant still asserts the invariant the
+      fix is about (zero per-instance fallbacks, zero instantiated instances)
+      **and** pins the remaining overhead: measured 1.71-1.91x here, 1.56x
+      (resnet18) and 1.84x (resnet50) on the review host. The pass is still
+      far below the 3.8x-19.4x per-instance fallback it replaces.
+
+    A whole-graph fallback taken once every template is known to be unchanged
+    was measured and does not pay: detecting that condition already costs the
+    representative saturation (0.8 ms) and the restricted residual island
+    costs the same as a whole-graph pass (4.0 ms vs 3.9 ms here), so replacing
+    the residual island afterwards changes the total by <0.1 ms.
     """
     torch.manual_seed(31)
 
@@ -1342,7 +1423,7 @@ def test_repeated_resnet_stack_without_rewrites_skips_the_fallback() -> None:
     )
 
     full_sample = torch.randn(1, 3, 16, 16)
-    _naive_full, _hier_full, full_stats, full_events = _timed_model_paths(
+    naive_full, hier_full, full_stats, full_events = _timed_model_paths(
         _SmallResNet(), full_sample
     )
     assert full_stats.templates == 1
@@ -1352,6 +1433,15 @@ def test_repeated_resnet_stack_without_rewrites_skips_the_fallback() -> None:
     assert full_stats.fallback_templates == 0
     assert not any(
         event.rule_name.startswith("block_template") for event in full_events
+    )
+    # The residual island costs about as much as a full whole-graph pass, so
+    # the pass-only overhead is real (measured 1.71-1.91x here; resnet18
+    # 1.56x, resnet50 1.84x on the review host). Bound it instead of silently
+    # accepting it; it remains far below the fallback regression it replaces.
+    assert hier_full < 2.5 * naive_full, (
+        f"hierarchical pass {hier_full * 1e3:.1f} ms is more than 2.5x the "
+        f"pre-ticket whole-graph pass {naive_full * 1e3:.1f} ms on a full "
+        "ResNet"
     )
 
 
@@ -1827,9 +1917,10 @@ def test_recipe_builder_covers_shared_ops_and_container_literals() -> None:
         mapped = sub_gm.graph.call_function(operator.add, (listed, {"k": 1}))
         scalar = sub_gm.graph.call_function(operator.add, (mapped, 3))
     output = next(node for node in sub_gm.graph.nodes if node.op == "output")
+    pre_sinks = output.args[0]
     output.args = ((shared, reshaped, listed, mapped, scalar),)
     origins = {placeholder.name: block_templates._Port(placeholder, 0)}
-    recipe = _build_recipe(sub_gm, pre_nodes, origins, set())
+    recipe = _build_recipe(sub_gm, pre_nodes, origins, set(), pre_sinks)
     assert recipe is not None
     assert len(recipe.steps) == 5
 
@@ -1839,7 +1930,10 @@ def test_recipe_builder_covers_shared_ops_and_container_literals() -> None:
     pre_neg = plain.call_function(operator.neg, (pre_x,))
     plain.output(pre_neg)
     plain_gm = fx.GraphModule(nn.Module(), plain)
-    assert _build_recipe(plain_gm, set(plain_gm.graph.nodes), {}, set()) is None
+    assert (
+        _build_recipe(plain_gm, set(plain_gm.graph.nodes), {}, set(), pre_neg)
+        is None
+    )
 
 
 def test_recipe_builder_rejects_unmapped_origins() -> None:
@@ -1850,6 +1944,9 @@ def test_recipe_builder_rejects_unmapped_origins() -> None:
         graph, representative, _view_for(representative, graph)
     )
     pre_nodes = set(sub_gm.graph.nodes)
+    pre_sinks = next(
+        node for node in sub_gm.graph.nodes if node.op == "output"
+    ).args[0]
     run_egraph_simplification(
         sub_gm,
         config=AlgebraicConfig(),
@@ -1858,7 +1955,7 @@ def test_recipe_builder_rejects_unmapped_origins() -> None:
     )
     # With no origin table the leaves cannot be addressed; the recipe must be
     # rejected instead of baking representative values into every instance.
-    assert _build_recipe(sub_gm, pre_nodes, {}, set()) is None
+    assert _build_recipe(sub_gm, pre_nodes, {}, set(), pre_sinks) is None
 
 
 def test_module_signature_records_callables_not_tensor_values() -> None:

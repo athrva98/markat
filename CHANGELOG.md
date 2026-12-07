@@ -56,19 +56,25 @@ All notable changes to Markat are documented here. This project follows
   restricted island (one whole-graph metadata/recompile pass instead of one per
   block); only a pass invoked with no observed inputs at all skips the
   numerical comparison.
-  A template whose representative fires **no** rewrite is not a failure and is
-  not re-saturated: every instance is exactly isomorphic to the representative
-  and runs the same rules, configuration, hardware profile, symbolic shapes,
-  and cost model, so no instance can fire a rewrite the representative did not.
-  Before this distinction, "no rewrite" and "unremappable recipe" both returned
-  no recipe, and the driver paid a whole-graph saturation per instance for
+  A template whose representative's saturation leaves its output expression
+  unchanged is not a failure and is not re-saturated: there is nothing to
+  remap, and a per-instance fallback would be an identity rewrite bought with a
+  whole-graph saturation. A winning rewrite that adds no op but rewires the
+  output (`-(-y) -> y`, reshapes/transpose involutions) is a zero-step recipe
+  and is still instantiated; treating it as "no rewrite" silently dropped it.
+  Before the split, "no rewrite" and "unremappable recipe" both returned no
+  recipe, and the driver paid a whole-graph saturation per instance for
   nothing: 3.8x-19.4x the pre-ticket whole-graph pass on torchvision
-  resnet18/resnet50, convnext_tiny and vit_b_16 (3.9x-14.0x on the development
-  host), with 0 of all instances instantiated. After the split the same models
-  measure 1.46x (resnet18), 1.71x (resnet50), 1.08x (convnext_tiny) and 0.44x
-  (vit_b_16) of the pre-ticket pass in the recorded run (repeated runs range
-  0.96x-1.49x, 1.65x-1.95x, 0.95x-1.08x, 0.44x-0.74x), all with zero fallback
-  instances.
+  resnet18/resnet50, convnext_tiny and vit_b_16, with 0 of all instances
+  instantiated. After the split the per-instance fallback is gone, but the
+  pass-only ResNets remain above the pre-ticket pass (measured 1.56x on
+  resnet18 and 1.84x on resnet50; timings are host- and load-dependent)
+  because the residual island costs about as much as a whole-graph pass. The
+  acceptance timing bound reflects that honestly instead of claiming a
+  universal speedup. A whole-graph fallback taken once every template is known
+  to be unchanged was measured and does not pay: detecting it already costs the
+  representative saturation, and the restricted residual island is no more
+  expensive than a whole-graph pass.
   `AlgebraicConfig.enable_block_templates` disables the pass; the default keeps
   whole-graph saturation only when no repeated stack exists. A 24-block
   ViT-Large-shaped benchmark measures one template saturation at 0.39x the
@@ -81,8 +87,9 @@ All notable changes to Markat are documented here. This project follows
   unachievable because emission, codegen, and recompilation of `L` blocks are
   Omega(L), and the e-graph work it was meant to bound is ~4% of the phase.
   The acceptance gate asserts the honest reading instead: representative
-  saturation < 2x a single-block saturation, and the whole phase < the
-  pre-ticket whole-graph pass (it remains a net win).
+  saturation < 2x a single-block saturation, the whole phase strictly below the
+  pre-ticket pass on a trunk-only graph, and below 2.5x on a full graph whose
+  residual island costs one whole-graph pass.
 - Minimum-cost acyclic DAG extraction with **single payment**: a shared
   e-class is costed once regardless of fanout, so a shared `QKV` projection or
   residual branch is no longer charged once per consumer. The exact solver is a
