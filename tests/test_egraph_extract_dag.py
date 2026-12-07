@@ -32,6 +32,7 @@ import torch
 from markat.egraph import _rs_bridge
 from markat.egraph.core import ClassMeta, EGraph, ENode
 from markat.egraph.extract import (
+    EXACT_BUDGET_SECONDS,
     MAX_EXACT_NODES,
     Island,
     _Node,
@@ -692,6 +693,288 @@ def test_single_connected_component_above_the_size_gate_uses_greedy() -> None:
     assert solution.bound <= solution.total
 
 
+def _chained_solve_cpu_ms(engine: str, layers: int, fanout: int) -> float:
+    """Measure uninstrumented ``solve_island`` CPU time in ms (best of 5)."""
+    test_file = Path(__file__).resolve()
+    repo = test_file.parents[1]
+    script = (
+        "import runpy\n"
+        f"ns = runpy.run_path({str(test_file)!r})\n"
+        f"eg = ns['_engine']({engine!r})\n"
+        f"root = ns['_chained_transformer_graph'](eg, {layers}, {fanout})\n"
+        "island = ns['build_island'](eg, ns['_layer_costs'], [root])\n"
+        "clock = ns['CPU_SECONDS']\n"
+        "best = float('inf')\n"
+        "for _ in range(5):\n"
+        "    start = clock()\n"
+        "    if " + f"{engine!r} == 'rust':\n"
+        "        sol = ns['_rust_solve'](island, 0.02, ns['MAX_EXACT_NODES'])\n"
+        "        assert sol[1] == 'exact' and sol[2] is True\n"
+        "    else:\n"
+        "        sol = ns['solve_island'](island)\n"
+        "        assert sol.mode == 'exact' and sol.exact is True\n"
+        "    best = min(best, clock() - start)\n"
+        "print(best * 1e3)\n"
+    )
+    env = dict(os.environ)
+    existing = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = os.pathsep.join(
+        part for part in (str(repo / "src"), existing) if part
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return float(completed.stdout.strip().splitlines()[-1])
+
+
+@pytest.mark.parametrize("engine", ENGINE_NAMES)
+@pytest.mark.parametrize(
+    "layers,fanout,expected_nodes",
+    [
+        (24, 3, 290),
+        (18, 4, 290),
+        (32, 3, 386),
+        (24, 5, 482),
+    ],
+)
+def test_chained_islands_under_five_hundred_nodes_solve_exact_within_budget(
+    engine: str, layers: int, fanout: int, expected_nodes: int
+) -> None:
+    """Single-component chained islands <= 500 nodes close with exact=True < 20 ms."""
+    eg = _engine(engine)
+    root = _chained_transformer_graph(eg, layers=layers, fanout=fanout)
+    island = build_island(eg, _layer_costs, [root])
+    assert len(island.nodes) == expected_nodes
+    assert len(island.nodes) <= MAX_EXACT_NODES
+    assert len(_components(island)) == 1
+    expected_total = float(layers * (1000.0 + fanout * 10.0 + (fanout - 1) * 1.0))
+
+    if engine == "rust":
+        selection, mode, exact, total, bound, greedy_total = _rust_solve(
+            island, EXACT_BUDGET_SECONDS, MAX_EXACT_NODES
+        )
+        ref = solve_island(island)
+        assert tuple(selection) == ref.selection
+    else:
+        solution = solve_island(island)
+        mode = solution.mode
+        exact = solution.exact
+        total = solution.total
+        bound = solution.bound
+        greedy_total = solution.greedy_total
+
+    assert mode == "exact"
+    assert exact is True
+    assert total == pytest.approx(expected_total, abs=1e-12)
+    assert bound == pytest.approx(expected_total, abs=1e-9)
+    assert bound <= total + 1e-12
+    assert greedy_total == pytest.approx(expected_total, abs=1e-12)
+
+    measured_ms = _chained_solve_cpu_ms(engine, layers, fanout)
+    assert measured_ms < EXACT_BUDGET_SECONDS * 1e3, (
+        f"{engine} ({layers}, {fanout}) took {measured_ms:.3f} ms >= 20 ms"
+    )
+
+
+@pytest.mark.parametrize("engine", ENGINE_NAMES)
+def test_disjoint_chained_or_branches_solve_exact_via_lagrangian_bound(
+    engine: str,
+) -> None:
+    """Two disjoint 10-layer chains under one OR-root (must[root] == {root})."""
+    eg = _engine(engine)
+    branch_a = _chained_transformer_graph(eg, layers=10, fanout=3)
+    branch_b = _chained_transformer_graph(eg, layers=10, fanout=4)
+    root = eg.merge(
+        eg.add(ENode("pick_a", (branch_a,)), _meta()),
+        eg.add(ENode("pick_b", (branch_b,)), _meta()),
+    )
+    eg.rebuild()
+    island = build_island(eg, _layer_costs, [root])
+    assert len(island.nodes) <= MAX_EXACT_NODES
+    expected = 1.0 + 10.0 * (1000.0 + 3.0 * 10.0 + 2.0 * 1.0)
+
+    ref = solve_island(island, budget_seconds=1.0)
+    assert ref.mode == "exact"
+    assert ref.exact is True
+    assert ref.total == pytest.approx(expected, abs=1e-12)
+    assert ref.bound <= ref.total + 1e-12
+
+    if engine == "rust":
+        selection, mode, exact, total, bound, _ = _rust_solve(
+            island, 1.0, MAX_EXACT_NODES
+        )
+        assert tuple(selection) == ref.selection
+        assert mode == "exact"
+        assert exact is True
+        assert total == pytest.approx(ref.total, abs=1e-12)
+        assert bound == pytest.approx(ref.bound, abs=1e-12)
+
+
+@pytest.mark.parametrize("engine", ENGINE_NAMES)
+def test_partial_sharing_chained_island_redistributes_multipliers(
+    engine: str,
+) -> None:
+    """3 consumers share qkv while 2 consumers take a cheaper direct option."""
+    eg = _engine(engine)
+    x = _leaf(eg, "x")
+    w = _leaf(eg, "w")
+    for layer in range(12):
+        proj = eg.add(ENode("qkv", (x, w)), _meta())
+        consumers = []
+        for idx in range(5):
+            key = _leaf(eg, f"k{layer}_{idx}")
+            reuse = eg.add(ENode(f"reuse{layer}_{idx}", (proj, key)), _meta())
+            alt_op = f"cheap{layer}_{idx}" if idx >= 3 else f"dup{layer}_{idx}"
+            alt = eg.add(ENode(alt_op, (x, w)), _meta())
+            consumers.append(eg.merge(reuse, alt))
+        cur = consumers[0]
+        for c in consumers[1:]:
+            cur = eg.add(ENode("add", (cur, c)), _meta())
+        x = cur
+    eg.rebuild()
+
+    def _partial_costs(enode: ENode, _graph: Any) -> float:
+        if enode.op == "leaf":
+            return 0.0
+        if enode.op == "qkv":
+            return 1000.0
+        if enode.op.startswith("reuse"):
+            return 10.0
+        if enode.op.startswith("dup"):
+            return 600.0
+        if enode.op.startswith("cheap"):
+            return 5.0
+        return 1.0
+
+    island = build_island(eg, _partial_costs, [x])
+    assert len(island.nodes) == 242
+    expected = 12.0 * (1000.0 + 3.0 * 10.0 + 2.0 * 5.0 + 4.0 * 1.0)
+
+    ref = solve_island(island, budget_seconds=1.0)
+    assert ref.mode == "exact"
+    assert ref.exact is True
+    assert ref.total == pytest.approx(expected, abs=1e-12)
+    assert ref.bound == pytest.approx(expected, abs=1e-9)
+
+    if engine == "rust":
+        selection, mode, exact, total, bound, _ = _rust_solve(
+            island, 1.0, MAX_EXACT_NODES
+        )
+        assert tuple(selection) == ref.selection
+        assert mode == "exact"
+        assert exact is True
+        assert total == pytest.approx(expected, abs=1e-12)
+        assert bound == pytest.approx(ref.bound, abs=1e-12)
+
+
+@pytest.mark.parametrize("engine", ENGINE_NAMES)
+def test_fano_steiner_integrality_gap_island_and_boundary_costs(
+    engine: str,
+) -> None:
+    """Stacked Fano-plane Set-Cover islands (LP < IP, >32 B&B expansions) + inf/empty edges."""
+    triples = [
+        (0, 1, 3),
+        (1, 2, 4),
+        (2, 3, 5),
+        (3, 4, 6),
+        (4, 5, 0),
+        (5, 6, 1),
+        (6, 0, 2),
+    ]
+    nodes: list[tuple[int, float, tuple[int, ...]]] = [(0, 0.0, ())]
+    next_cls = 1
+    prev_root = 0
+    # 2 stacked Fano-plane set-cover stages with non-dyadic irrational-like costs:
+    # per stage 7 facilities cost (10 + 1/3) each, LP = 7/3 * cost, IP = 3 * cost.
+    fac_cost = 10.0 + 1.0 / 3.0
+    for _stage in range(2):
+        facs = []
+        for _ in range(7):
+            facs.append(next_cls)
+            nodes.append((next_cls, fac_cost, (prev_root,)))
+            next_cls += 1
+        elems = []
+        for elem_idx in range(7):
+            cls_e = next_cls
+            next_cls += 1
+            for t_idx, triple in enumerate(triples):
+                if elem_idx in triple:
+                    nodes.append((cls_e, 0.1, (facs[t_idx],)))
+            elems.append(cls_e)
+        cur = elems[0]
+        for el in elems[1:]:
+            comb = next_cls
+            next_cls += 1
+            nodes.append((comb, 0.5, (cur, el)))
+            cur = comb
+        prev_root = cur
+
+    island = _island_from_nodes(next_cls, nodes, (prev_root,))
+    expected = 2.0 * (3.0 * fac_cost + 7.0 * 0.1 + 6.0 * 0.5)
+    ref = solve_island(island, budget_seconds=1.0)
+    assert ref.mode == "exact"
+    assert ref.exact is True
+    assert ref.total == pytest.approx(expected, abs=1e-11)
+    assert ref.bound <= ref.total
+
+    if engine == "rust":
+        selection, mode, exact, total, bound, _ = _rust_solve(
+            island, 1.0, MAX_EXACT_NODES
+        )
+        assert tuple(selection) == ref.selection
+        assert mode == "exact"
+        assert exact is True
+        assert total == pytest.approx(ref.total, abs=1e-12)
+        assert bound == pytest.approx(ref.bound, abs=1e-12)
+
+    # Boundary: unrequired empty class + infinite-cost candidate option +
+    # required class whose only option is infinite-cost.
+    boundary = _island_from_nodes(
+        5,
+        [
+            (0, 0.0, ()),
+            # class 1 has NO candidate options (empty, unrequired, reachable via class 3)
+            (2, 4.0, (0,)),
+            (3, float("inf"), (1,)),
+            (3, 1.0, (2,)),
+            (4, 1.0, (2, 3)),
+        ],
+        (4,),
+    )
+    sol_b = solve_island(boundary, budget_seconds=1.0)
+    assert sol_b.exact is True
+    assert sol_b.total == 6.0
+    sel_b, best_b, exact_b, _, _ = _branch_and_bound(
+        boundary, [0, None, 0, 2, 3], 10.0, time.process_time() + 1.0, 100
+    )
+    assert exact_b is True
+    assert best_b == 6.0
+    assert sel_b is not None
+
+    # Required class with only infinite-cost candidates when incumbent_total is also inf.
+    inf_req = _island_from_nodes(
+        3,
+        [
+            (0, 0.0, ()),
+            (1, float("inf"), (0,)),
+            (2, 1.0, (0, 1)),
+        ],
+        (2,),
+    )
+    sel_inf, best_inf, exact_inf, _, bound_inf = _branch_and_bound(
+        inf_req, [0, 1, 2], float("inf"), time.process_time() + 1.0, 100
+    )
+    assert exact_inf is True
+    assert best_inf == float("inf")
+    assert bound_inf == float("inf")
+    assert sel_inf == [0, 1, 2]
+
+
 def _chained_transformer_graph(eg: Any, layers: int, fanout: int) -> int:
     """Transformer-shaped island: per layer a shared projection with ``fanout``
     consumers that each have a duplicate-compute alternative, chained so every
@@ -877,13 +1160,38 @@ def test_expansion_cap_marks_the_result_inexact() -> None:
     incumbent, total = _greedy(island, tree_selection)
     import time as _time
 
-    selection, best, exact, expansions, bound = _branch_and_bound(
+    # With Lagrangian relaxation, the 10-way fanout closes at expansion 1; a
+    # zero expansion cap forces immediate fallback, and a suboptimal-incumbent
+    # island with max_expansions=1 stops at expansion 2.
+    closed_sel, closed_best, closed_exact, closed_exp, _ = _branch_and_bound(
         island, incumbent, total, _time.process_time() + 1.0, 1
+    )
+    assert closed_sel is not None
+    assert closed_exact is True
+    assert closed_exp == 1
+    assert closed_best == total
+
+    gap_island = _island_from_nodes(
+        4,
+        [
+            (0, 2.0, ()),
+            (1, 9.0, (0,)),
+            (2, 5.0, (0,)),
+            (3, 9.0, (2,)),
+            (3, 5.0, (2,)),
+            (3, 0.0, (0, 1)),
+        ],
+        (3,),
+    )
+    gap_tree, _ = _tree_extract(gap_island)
+    gap_inc, gap_tot = _greedy(gap_island, gap_tree)
+    selection, best, exact, expansions, bound = _branch_and_bound(
+        gap_island, gap_inc, gap_tot, _time.process_time() + 1.0, 1
     )
     assert selection is None
     assert exact is False
     assert expansions == 2
-    assert best == total
+    assert best == gap_tot == 12.0
     assert bound >= 0.0
 
 

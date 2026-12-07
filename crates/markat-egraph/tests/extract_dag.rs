@@ -381,6 +381,78 @@ fn random_islands_match_the_exhaustive_oracle() {
     }
 }
 
+fn chained_transformer_island(layers: usize, fanout: usize) -> Island {
+    // Matches `_chained_transformer_graph` in `tests/test_egraph_extract_dag.py`.
+    let mut nodes: Vec<(usize, f64, Vec<usize>)> = vec![(0, 0.0, vec![]), (1, 0.0, vec![])];
+    let mut next = 2usize;
+    let mut x = 0usize;
+    for _ in 0..layers {
+        let projection = next;
+        nodes.push((projection, 1000.0, vec![x, 1]));
+        next += 1;
+        let mut consumers = Vec::new();
+        for _ in 0..fanout {
+            let key = next;
+            let consumer = next + 1;
+            nodes.push((key, 0.0, vec![]));
+            nodes.push((consumer, 10.0, vec![projection, key]));
+            nodes.push((consumer, 600.0, vec![x, 1]));
+            consumers.push(consumer);
+            next += 2;
+        }
+        let mut root = consumers[0];
+        for consumer in consumers.iter().skip(1) {
+            nodes.push((next, 1.0, vec![root, *consumer]));
+            root = next;
+            next += 1;
+        }
+        x = root;
+    }
+    let borrowed: Vec<(usize, f64, &[usize])> = nodes
+        .iter()
+        .map(|(owner, cost, children)| (*owner, *cost, children.as_slice()))
+        .collect();
+    island(next, &borrowed, &[x])
+}
+
+#[test]
+fn chained_islands_under_five_hundred_nodes_solve_exact_within_budget() {
+    for (layers, fanout, expected_nodes) in [(24, 3, 290), (18, 4, 290), (32, 3, 386), (24, 5, 482)]
+    {
+        let island = chained_transformer_island(layers, fanout);
+        assert_eq!(island.nodes.len(), expected_nodes);
+        assert!(island.nodes.len() <= MAX_EXACT_NODES);
+        let expected_total =
+            (layers as f64) * (1000.0 + (fanout as f64) * 10.0 + ((fanout - 1) as f64) * 1.0);
+
+        let start = Instant::now();
+        let solution = solve_island(&island, 0.020, MAX_EXACT_NODES);
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1e3;
+
+        assert_eq!(
+            solution.mode,
+            Mode::Exact,
+            "({layers}, {fanout}) fell back to greedy"
+        );
+        assert!(solution.exact);
+        assert!((solution.total - expected_total).abs() <= TIE_EPS);
+        assert!((solution.bound - expected_total).abs() <= 1e-9);
+        assert!(
+            elapsed_ms < 20.0,
+            "({layers}, {fanout}) took {elapsed_ms:.3} ms >= 20 ms"
+        );
+    }
+}
+
+#[test]
+fn zero_budget_falls_back_to_greedy() {
+    let island = chained_transformer_island(24, 3);
+    let solution = solve_island(&island, 0.0, MAX_EXACT_NODES);
+    assert_eq!(solution.mode, Mode::Greedy);
+    assert!(!solution.exact);
+    assert!(solution.bound <= solution.total);
+}
+
 #[test]
 fn thirty_two_layer_island_latency() {
     // 32 layers x 5-way shared projection fanout, chained: 642 candidate nodes.

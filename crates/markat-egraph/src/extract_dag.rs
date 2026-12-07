@@ -40,23 +40,18 @@
 //!
 //! # Bound (exactness)
 //!
-//! Branch-and-bound explores materialised classes in decreasing cheapest-node
-//! cost and prunes with
-//!
-//! ```text
-//! lower = accumulated node costs + sum over required-but-undecided classes
-//!                                   of that class's cheapest e-node cost
-//! ```
-//!
-//! Any completion materialises every required class and pays at least its
-//! cheapest e-node, so `lower` is admissible. Two refinements tighten the
-//! search: dominated e-nodes are removed up front (an e-node is dominated when
-//! another e-node of the same class costs no more and needs a subset of its
-//! children, so it can be substituted without raising the cost or adding a
-//! cycle), and e-node alternatives are tried cheapest-estimate first so the
-//! incumbent improves early. When the search completes, the incumbent is
-//! optimal (proved by exhaustiveness plus the admissible bound); the returned
-//! `bound` is the root lower bound so a caller can report the residual gap.
+//! Branch-and-bound propagates mandatory-closure dominators (`must[c]`: classes
+//! present in every derivation of `c`), prices future shared-class activations
+//! with a disaggregated Lagrangian relaxation (`sum_{n in c: d in ch(n)} x_n <=
+//! z_d` dualised with multipliers `lambda_{c,d} >= 0`), warm-starts `lambda` via
+//! bottom-up dual ascent, and tightens it with projected Polyak subgradient
+//! ascent. Evaluating the relaxed objective decomposes per candidate e-class in
+//! `O(|nodes| + |edges|)` time and uses error-free `two_sum` transformations so
+//! IEEE-754 rounding never overestimates the real dual value. Dominated e-nodes
+//! are removed up front, classes are branched in decreasing Lagrangian-adjusted
+//! cost, and e-node alternatives are tried cheapest-estimate first. When the
+//! search completes, the incumbent is optimal; the returned `bound` is the root
+//! lower bound so a caller can report the residual gap.
 //!
 //! # Routing
 //!
@@ -452,11 +447,154 @@ fn project(island: &Island, selection: &[Option<usize>]) -> Vec<Option<usize>> {
     projected
 }
 
+fn truncate_low20_bits(val: f64) -> f64 {
+    f64::from_bits(val.to_bits() & !0xFFFFF_u64)
+}
+
+fn next_down_f64(val: f64) -> f64 {
+    if val.is_nan() || val == f64::NEG_INFINITY {
+        return val;
+    }
+    if val == 0.0 {
+        return f64::from_bits((-0.0_f64).to_bits() + 1);
+    }
+    let bits = val.to_bits();
+    if val > 0.0 {
+        f64::from_bits(bits - 1)
+    } else {
+        f64::from_bits(bits + 1)
+    }
+}
+
+fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b;
+    let v = s - a;
+    (s, (a - (s - v)) + (b - v))
+}
+
+fn compute_must_classes(
+    num_classes: usize,
+    options: &[Vec<usize>],
+    island: &Island,
+) -> Vec<Vec<usize>> {
+    let words = num_classes.div_ceil(64);
+    if words == 0 {
+        return Vec::new();
+    }
+    let last_bits = num_classes % 64;
+    let last_mask = if last_bits == 0 {
+        u64::MAX
+    } else {
+        (1u64 << last_bits) - 1
+    };
+    let mut must = vec![u64::MAX; num_classes * words];
+    for c in 0..num_classes {
+        must[c * words + (words - 1)] = last_mask;
+    }
+    let mut inter = vec![0u64; words];
+    let mut ch_union = vec![0u64; words];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (c, opts) in options.iter().enumerate() {
+            inter.fill(0);
+            if !opts.is_empty() {
+                inter.fill(u64::MAX);
+                inter[words - 1] = last_mask;
+                for &n in opts {
+                    ch_union.fill(0);
+                    for &d in &island.nodes[n].children {
+                        let d_base = d * words;
+                        for (u_slot, &m_word) in
+                            ch_union.iter_mut().zip(&must[d_base..d_base + words])
+                        {
+                            *u_slot |= m_word;
+                        }
+                    }
+                    for (i_slot, &u_word) in inter.iter_mut().zip(&ch_union) {
+                        *i_slot &= u_word;
+                    }
+                }
+            }
+            inter[c / 64] |= 1u64 << (c % 64);
+            let c_base = c * words;
+            if must[c_base..c_base + words] != inter[..] {
+                must[c_base..c_base + words].copy_from_slice(&inter);
+                changed = true;
+            }
+        }
+    }
+    let mut result = vec![Vec::new(); num_classes];
+    for (c, items) in result.iter_mut().enumerate() {
+        let c_base = c * words;
+        for w in 0..words {
+            let mut bits = must[c_base + w];
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                items.push(w * 64 + bit);
+                bits &= bits - 1;
+            }
+        }
+    }
+    result
+}
+
+fn compute_bottom_up_order(
+    num_classes: usize,
+    options: &[Vec<usize>],
+    island: &Island,
+) -> Vec<usize> {
+    let inf_h = num_classes + 1;
+    let mut height = vec![inf_h; num_classes];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (c, opts) in options.iter().enumerate() {
+            for &n in opts {
+                let ch = &island.nodes[n].children;
+                let h = if ch.is_empty() {
+                    0
+                } else {
+                    let mut mx = 0usize;
+                    let mut ok = true;
+                    for &d in ch {
+                        let hd = height[d];
+                        if hd >= inf_h {
+                            ok = false;
+                            break;
+                        }
+                        if hd > mx {
+                            mx = hd;
+                        }
+                    }
+                    if !ok {
+                        continue;
+                    }
+                    1 + mx
+                };
+                if h < height[c] {
+                    height[c] = h;
+                    changed = true;
+                }
+            }
+        }
+    }
+    let mut order: Vec<usize> = (0..num_classes).collect();
+    order.sort_by_key(|&c| (height[c], c));
+    order
+}
+
 struct Search<'a> {
     island: &'a Island,
     options: Vec<Vec<usize>>,
     node_cost: Vec<f64>,
     min_cost: Vec<f64>,
+    must_classes: Vec<Vec<usize>>,
+    bottom_up_order: Vec<usize>,
+    edge_parent: Vec<usize>,
+    edge_child: Vec<usize>,
+    in_edges_of_child: Vec<Vec<(usize, usize)>>,
+    node_edges: Vec<Vec<(usize, usize)>>,
     selection: Vec<Option<usize>>,
     required: Vec<bool>,
     frontier_lower: f64,
@@ -466,6 +604,7 @@ struct Search<'a> {
     best_total: f64,
     expansions: usize,
     max_expansions: usize,
+    zero_budget: bool,
     deadline: Instant,
     timed_out: bool,
     root_bound: f64,
@@ -479,6 +618,7 @@ impl<'a> Search<'a> {
         nodes_of: &'a [Vec<usize>],
         incumbent: &[Option<usize>],
         incumbent_total: f64,
+        budget_seconds: f64,
         deadline: Instant,
         max_expansions: usize,
     ) -> Self {
@@ -529,11 +669,56 @@ impl<'a> Search<'a> {
             }
         }
 
+        let must_classes = compute_must_classes(island.num_classes, &options, island);
+        let bottom_up_order = compute_bottom_up_order(island.num_classes, &options, island);
+
+        let mut edge_parent: Vec<usize> = Vec::new();
+        let mut edge_child: Vec<usize> = Vec::new();
+        let mut in_edges_of_child: Vec<Vec<(usize, usize)>> = vec![Vec::new(); island.num_classes];
+        let mut node_edges: Vec<Vec<(usize, usize)>> = vec![Vec::new(); island.nodes.len()];
+        let mut distinct_children: Vec<usize> = Vec::new();
+
+        for (p, opts) in options.iter().enumerate() {
+            distinct_children.clear();
+            for &n in opts {
+                for &d in &island.nodes[n].children {
+                    distinct_children.push(d);
+                }
+            }
+            distinct_children.sort_unstable();
+            distinct_children.dedup();
+            let base_eid = edge_parent.len();
+            for (offset, &d) in distinct_children.iter().enumerate() {
+                let eid = base_eid + offset;
+                edge_parent.push(p);
+                edge_child.push(d);
+                in_edges_of_child[d].push((p, eid));
+            }
+            for &n in opts {
+                node_edges[n] = island.nodes[n]
+                    .children
+                    .iter()
+                    .map(|&d| {
+                        let pos = distinct_children
+                            .binary_search(&d)
+                            .expect("child collected above");
+                        (d, base_eid + pos)
+                    })
+                    .collect();
+            }
+        }
+
         Self {
             island,
             options,
             node_cost,
             min_cost,
+            must_classes,
+            bottom_up_order,
+            edge_parent,
+            edge_child,
+            in_edges_of_child,
+            node_edges,
             selection: vec![None; island.num_classes],
             required: vec![false; island.num_classes],
             frontier_lower: 0.0,
@@ -543,6 +728,7 @@ impl<'a> Search<'a> {
             best_total: incumbent_total,
             expansions: 0,
             max_expansions,
+            zero_budget: budget_seconds <= 0.0,
             deadline,
             timed_out: false,
             root_bound: 0.0,
@@ -556,12 +742,279 @@ impl<'a> Search<'a> {
             return false;
         }
         self.required[owner] = true;
-        // A newly required class is always still undecided: the search selects
-        // only classes that are already required, so a selected class would
-        // have returned above.
         self.frontier_lower += self.min_cost[owner];
         self.undecided += 1;
         true
+    }
+
+    fn require_with_must(&mut self, owner: usize, newly_required: &mut Vec<usize>) {
+        let end = self.must_classes[owner].len();
+        for idx in 0..end {
+            let m = self.must_classes[owner][idx];
+            if self.require(m) {
+                newly_required.push(m);
+            }
+        }
+    }
+
+    fn eval_lagrangian(&self, subgrad_iters: usize) -> (f64, Vec<f64>) {
+        let num_classes = self.island.num_classes;
+        let num_edges = self.edge_parent.len();
+
+        let mut reachable = vec![false; num_classes];
+        let mut stack: Vec<usize> = Vec::new();
+        for (c, &req) in self.required.iter().enumerate() {
+            if req && self.selection[c].is_none() {
+                reachable[c] = true;
+                stack.push(c);
+            }
+        }
+        while let Some(c) = stack.pop() {
+            for &n in &self.options[c] {
+                for &d in &self.island.nodes[n].children {
+                    if self.selection[d].is_none() && !reachable[d] {
+                        reachable[d] = true;
+                        stack.push(d);
+                    }
+                }
+            }
+        }
+
+        let mut lam = vec![0.0; num_edges];
+        let mut in_sum = vec![0.0; num_classes];
+        let mut preferred_parents: Vec<(usize, usize)> = Vec::new();
+
+        // 1. Bottom-up dual-ascent warm-start: distribute each non-required
+        // class's slack across active parents whose current cheapest option
+        // consumes `d`.
+        for &d in &self.bottom_up_order {
+            if self.required[d] || !reachable[d] || self.options[d].is_empty() {
+                continue;
+            }
+            let mut m_d = f64::INFINITY;
+            for &n in &self.options[d] {
+                let mut c_n = self.node_cost[n];
+                for &(ch, eid) in &self.node_edges[n] {
+                    if !self.required[ch] {
+                        c_n += lam[eid];
+                    }
+                }
+                if c_n < m_d {
+                    m_d = c_n;
+                }
+            }
+            let slack = m_d - in_sum[d];
+            if slack <= 0.0 || !slack.is_finite() {
+                continue;
+            }
+            preferred_parents.clear();
+            for &(p, eid) in &self.in_edges_of_child[d] {
+                if self.selection[p].is_none() && reachable[p] && !self.options[p].is_empty() {
+                    let mut best_p_cost = f64::INFINITY;
+                    let mut best_uses_d = false;
+                    for &np in &self.options[p] {
+                        let mut cp = self.node_cost[np];
+                        let mut uses_d = false;
+                        for &(chp, eidp) in &self.node_edges[np] {
+                            if chp == d {
+                                uses_d = true;
+                            }
+                            if !self.required[chp] {
+                                cp += lam[eidp];
+                            }
+                        }
+                        if cp < best_p_cost - TIE_EPS {
+                            best_p_cost = cp;
+                            best_uses_d = uses_d;
+                        } else if (cp - best_p_cost).abs() <= TIE_EPS && uses_d {
+                            best_uses_d = true;
+                        }
+                    }
+                    if best_uses_d {
+                        preferred_parents.push((p, eid));
+                    }
+                }
+            }
+            let k = preferred_parents.len();
+            if k == 0 {
+                continue;
+            }
+            if k == 1 {
+                let eid = preferred_parents[0].1;
+                lam[eid] += slack;
+                in_sum[d] += slack;
+            } else {
+                let share = truncate_low20_bits(slack / (k as f64));
+                let mut used = 0.0;
+                for &(_p, eid) in &preferred_parents[..k - 1] {
+                    lam[eid] += share;
+                    used += share;
+                }
+                let rem = slack - used;
+                lam[preferred_parents[k - 1].1] += rem;
+                in_sum[d] += used + rem;
+            }
+        }
+
+        // 2. Evaluate L(lambda) with error-free `two_sum` compensation and
+        // tighten multipliers via projected Polyak subgradient ascent.
+        let mut best_lb = f64::NEG_INFINITY;
+        let mut best_m = self.min_cost.clone();
+        let mut mu = 1.5;
+        let mut in_sum_s = vec![0.0; num_classes];
+        let mut in_sum_e = vec![0.0; num_classes];
+        let mut best_node = vec![usize::MAX; num_classes];
+        let mut z_lr = vec![0i32; num_classes];
+        let mut grad = vec![0.0; num_edges];
+
+        for it in 0..=subgrad_iters {
+            in_sum_s.fill(0.0);
+            in_sum_e.fill(0.0);
+            let mut had_inexact = false;
+            for (eid, lam_slot) in lam.iter_mut().enumerate() {
+                let p = self.edge_parent[eid];
+                let d = self.edge_child[eid];
+                if self.selection[p].is_some() || self.required[d] || !reachable[p] || !reachable[d]
+                {
+                    *lam_slot = 0.0;
+                } else {
+                    let v = *lam_slot;
+                    if v != 0.0 {
+                        let (s, err) = two_sum(in_sum_s[d], v);
+                        in_sum_s[d] = s;
+                        in_sum_e[d] += err;
+                        if err != 0.0 {
+                            had_inexact = true;
+                        }
+                    }
+                }
+            }
+
+            let mut m_val = self.min_cost.clone();
+            best_node.fill(usize::MAX);
+            z_lr.fill(0);
+            let mut lb_s = self.cost;
+            let mut lb_e = 0.0;
+
+            for c in 0..num_classes {
+                if self.selection[c].is_some() {
+                    continue;
+                }
+                if !self.required[c] && !reachable[c] {
+                    continue;
+                }
+                let mut best_c_s = f64::INFINITY;
+                let mut best_c_e = 0.0;
+                let mut best_n = usize::MAX;
+                for &n in &self.options[c] {
+                    let mut vs = self.node_cost[n];
+                    if !vs.is_finite() {
+                        continue;
+                    }
+                    let mut ve = 0.0;
+                    for &(ch, eid) in &self.node_edges[n] {
+                        if !self.required[ch] {
+                            let lv = lam[eid];
+                            if lv != 0.0 {
+                                let (s, e1) = two_sum(vs, lv);
+                                vs = s;
+                                ve += e1;
+                                if e1 != 0.0 {
+                                    had_inexact = true;
+                                }
+                            }
+                        }
+                    }
+                    let (norm_s, norm_e) = two_sum(vs, ve);
+                    if norm_s < best_c_s || (norm_s == best_c_s && norm_e < best_c_e) {
+                        best_c_s = norm_s;
+                        best_c_e = norm_e;
+                        best_n = n;
+                    }
+                }
+                if best_n == usize::MAX {
+                    if self.required[c] {
+                        return (f64::INFINITY, self.min_cost.clone());
+                    }
+                    continue;
+                }
+                m_val[c] = best_c_s;
+                best_node[c] = best_n;
+                let (phi_s, phi_e1) = two_sum(best_c_s, -in_sum_s[c]);
+                let phi_e = phi_e1 + best_c_e - in_sum_e[c];
+                if phi_e1 != 0.0 {
+                    had_inexact = true;
+                }
+                let (phi_norm_s, _) = two_sum(phi_s, phi_e);
+                if self.required[c] || phi_norm_s < 0.0 {
+                    z_lr[c] = 1;
+                    let (ns, lbe1) = two_sum(lb_s, phi_s);
+                    lb_s = ns;
+                    lb_e += lbe1 + phi_e;
+                    if lbe1 != 0.0 {
+                        had_inexact = true;
+                    }
+                }
+            }
+
+            let mut lb = lb_s + lb_e;
+            if had_inexact {
+                lb = next_down_f64(lb);
+            }
+
+            if lb > best_lb {
+                best_lb = lb;
+                best_m = m_val;
+            } else {
+                mu *= 0.75;
+            }
+
+            if best_lb >= self.best_total - TIE_EPS || it == subgrad_iters {
+                break;
+            }
+
+            grad.fill(0.0);
+            let mut norm_sq = 0.0;
+            for eid in 0..num_edges {
+                let p = self.edge_parent[eid];
+                let d = self.edge_child[eid];
+                if self.selection[p].is_some() || self.required[d] || !reachable[p] || !reachable[d]
+                {
+                    continue;
+                }
+                let mut u_pd = 0i32;
+                if z_lr[p] == 1 && best_node[p] != usize::MAX {
+                    for &(ch, _) in &self.node_edges[best_node[p]] {
+                        if ch == d {
+                            u_pd = 1;
+                            break;
+                        }
+                    }
+                }
+                let g = (u_pd - z_lr[d]) as f64;
+                if g != 0.0 {
+                    if lam[eid] == 0.0 && g < 0.0 {
+                        continue;
+                    }
+                    grad[eid] = g;
+                    norm_sq += g * g;
+                }
+            }
+
+            if norm_sq == 0.0 || !self.best_total.is_finite() {
+                break;
+            }
+            let step = mu * (self.best_total - lb) / norm_sq;
+            for eid in 0..num_edges {
+                let g = grad[eid];
+                if g != 0.0 {
+                    let nxt_val = lam[eid] + step * g;
+                    lam[eid] = if nxt_val > 0.0 { nxt_val } else { 0.0 };
+                }
+            }
+        }
+
+        (best_lb, best_m)
     }
 
     fn reaches(&mut self, start: usize, target: usize) -> bool {
@@ -590,13 +1043,13 @@ impl<'a> Search<'a> {
         false
     }
 
-    fn ordered(&self, owner: usize) -> Vec<usize> {
+    fn ordered(&self, owner: usize, eff_cost: &[f64]) -> Vec<usize> {
         let mut ordered: Vec<(f64, usize)> = Vec::with_capacity(self.options[owner].len());
         for &node_index in &self.options[owner] {
             let mut estimate = self.node_cost[node_index];
             for &child in &self.island.nodes[node_index].children {
                 if !self.required[child] {
-                    estimate += self.min_cost[child];
+                    estimate += eff_cost[child];
                 }
             }
             ordered.push((estimate, node_index));
@@ -605,7 +1058,7 @@ impl<'a> Search<'a> {
         ordered.into_iter().map(|(_, node)| node).collect()
     }
 
-    fn choose_class(&self) -> Option<usize> {
+    fn choose_class(&self, eff_cost: &[f64]) -> Option<usize> {
         use std::cmp::Reverse;
 
         let mut best_owner: Option<usize> = None;
@@ -613,7 +1066,7 @@ impl<'a> Search<'a> {
         // ties toward the *smallest* class id, matching the Python reference's
         // maximisation of `-owner`.
         let mut best_key: Option<(f64, f64, Reverse<usize>)> = None;
-        for owner in 0..self.island.num_classes {
+        for (owner, &eff) in eff_cost.iter().enumerate() {
             if !self.required[owner] || self.selection[owner].is_some() {
                 continue;
             }
@@ -627,7 +1080,7 @@ impl<'a> Search<'a> {
             } else {
                 0.0
             };
-            let key = (self.min_cost[owner], regret, Reverse(owner));
+            let key = (eff, regret, Reverse(owner));
             let replace = match best_key {
                 None => true,
                 Some((min, regret_best, owner_best)) => key
@@ -651,15 +1104,24 @@ impl<'a> Search<'a> {
             self.timed_out = true;
             return;
         }
-        if self.expansions & 0xFF == 0 && Instant::now() >= self.deadline {
+        if self.undecided == 0 {
+            self.frontier_lower = 0.0;
+        }
+        let fast_lower = if self.undecided == 0 {
+            self.cost
+        } else {
+            next_down_f64(self.cost + self.frontier_lower)
+        };
+        if self.expansions == 1 {
+            self.root_bound = fast_lower;
+        }
+        if self.zero_budget
+            || ((self.expansions - 1) & 0xFF == 0 && Instant::now() >= self.deadline)
+        {
             self.timed_out = true;
             return;
         }
-        let lower = self.cost + self.frontier_lower;
-        if self.expansions == 1 {
-            self.root_bound = lower;
-        }
-        if lower >= self.best_total - TIE_EPS {
+        if fast_lower >= self.best_total - TIE_EPS {
             return;
         }
         if self.undecided == 0 {
@@ -667,10 +1129,24 @@ impl<'a> Search<'a> {
             self.best_selection = self.selection.clone();
             return;
         }
-        let Some(owner) = self.choose_class() else {
+        let iters = if self.expansions == 1 {
+            12
+        } else if self.expansions <= 32 {
+            6
+        } else {
+            2
+        };
+        let (lower, eff_cost) = self.eval_lagrangian(iters);
+        if self.expansions == 1 {
+            self.root_bound = lower;
+        }
+        if lower >= self.best_total - TIE_EPS {
+            return;
+        }
+        let Some(owner) = self.choose_class(&eff_cost) else {
             return;
         };
-        for node_index in self.ordered(owner) {
+        for node_index in self.ordered(owner, &eff_cost) {
             let children = self.island.nodes[node_index].children.clone();
             if children.iter().any(|&child| self.reaches(child, owner)) {
                 continue;
@@ -681,16 +1157,12 @@ impl<'a> Search<'a> {
             self.undecided -= 1;
             let mut newly_required: Vec<usize> = Vec::new();
             for &child in &children {
-                if child != owner && self.require(child) {
-                    newly_required.push(child);
+                if child != owner {
+                    self.require_with_must(child, &mut newly_required);
                 }
             }
             self.search();
             for &child in &newly_required {
-                // A newly required child was unselected when it was required
-                // (a selected class is already required and returns early), and
-                // the deeper search unwinds its own assignments before this
-                // point, so it is unselected here again.
                 self.required[child] = false;
                 self.frontier_lower -= self.min_cost[child];
                 self.undecided -= 1;
@@ -952,11 +1424,13 @@ fn solve_single(
         &nodes_of,
         &incumbent,
         incumbent_total,
+        budget_seconds,
         deadline,
         max_expansions,
     );
+    let mut initial_required: Vec<usize> = Vec::new();
     for &root in &island.roots {
-        search.require(root);
+        search.require_with_must(root, &mut initial_required);
     }
     search.search();
     if search.timed_out {
@@ -1027,12 +1501,14 @@ mod tests {
             &nodes_of,
             &[None; 2],
             0.0,
+            1.0,
             Instant::now() + Duration::from_secs(1),
             1000,
         );
         assert!(search.require(0));
         assert!(search.require(1));
-        assert_eq!(search.choose_class(), Some(0));
+        let eff_cost = search.min_cost.clone();
+        assert_eq!(search.choose_class(&eff_cost), Some(0));
     }
 
     #[test]
