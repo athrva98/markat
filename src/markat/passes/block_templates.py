@@ -257,9 +257,9 @@ def discover_block_instances(
     ):
         for index in sorted(members):
             scope = members[index]
+            # ``scope`` is a key of ``by_scope`` with at least
+            # ``_MIN_INSTANCE_NODES`` nodes, so this is never empty.
             nodes = list(dict.fromkeys(_instance_nodes(scope, by_scope)))
-            if not nodes:  # pragma: no cover - a candidate scope owns nodes by construction
-                continue
             if _scope_is_protected(scope, protected_module_patterns) or any(
                 node.op in ("call_module", "get_attr")
                 and _scope_is_protected(str(node.target), protected_module_patterns)
@@ -515,10 +515,12 @@ def _build_view(instance: BlockInstance, modules: dict[str, nn.Module]) -> _Inst
     incoming: dict[Any, list[tuple[str, Any]]] = {key: [] for key in ids}
     for node in instance.nodes:
         for position, child in _edge_map(node):
-            owner = child if child in internal else ports.get(child)
-            if owner is None:  # pragma: no cover - boundary_inputs covers every external input
-                continue
-            incoming[node].append((position, owner))
+            # Every external operand of an instance node is a boundary input by
+            # construction (``_boundary`` collects them from the same edges),
+            # so a non-internal child always has a port.
+            incoming[node].append(
+                (position, child if child in internal else ports[child])
+            )
     outgoing: dict[Any, list[tuple[str, Any]]] = {key: [] for key in ids}
     for node, edges in incoming.items():
         for position, child in edges:
@@ -1602,11 +1604,10 @@ def run_hierarchical_egraph_simplification(
                 prepared
             ):
                 for instance in group.instances:
-                    instance_view = view_by_scope.get(instance.scope)
-                    if instance_view is None:  # pragma: no cover - scope is discovered above
-                        skipped.append(instance)
-                        skipped_by_group[prepared_index] += 1
-                        continue
+                    # ``group.instances`` came from ``_group_views(views)`` and
+                    # ``view_by_scope`` maps exactly those views, so every scope
+                    # is present.
+                    instance_view = view_by_scope[instance.scope]
                     alignment = _align_instances(
                         representative_view, instance_view
                     )
