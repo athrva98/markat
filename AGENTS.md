@@ -59,6 +59,11 @@ Execute all 8 steps in order without skipping:
 - **Exit gate:** A failing regression test exists that reproduces the exact defect before the production fix is written.
 
 ### Phase 3: Scoped Implementation
+- **Diff budget: a PR's diff may not exceed 500 changed lines excluding test
+  files** (test lines are uncapped). A change that needs more is sliced into
+  multiple independently mergeable PRs; `scripts/policy_check.py` fails the
+  policy job when the non-test diff exceeds the budget. This keeps reviews
+  tractable and velocity sustained.
 - Change only the minimum lines required for the stated task.
 - Do NOT reformat untouched lines, rename unrelated symbols, or upgrade dependencies.
 - Keep `README.md` and `AGENTS.md` accurate if behavior or commands change (note: `AGENTS.md` edits trigger HALT condition 0.1 for human merge).
