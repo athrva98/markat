@@ -424,6 +424,312 @@ def static_slice_bounds(
     return (axis, bounds[0], bounds[1])
 
 
+def _cat_node(eg: Any, cid: int, first: int, second: int) -> int | None:
+    """Dim attribute of the first ``cat(first, second)`` e-node in ``cid``."""
+    for node in eg.classes[eg.find(cid)].nodes:
+        if node.op != "cat" or len(node.args) != 2 or len(node.attrs) != 1:
+            continue
+        if eg.find(node.args[0]) != first or eg.find(node.args[1]) != second:
+            continue
+        dim = node.attrs[0]
+        if isinstance(dim, bool) or not isinstance(dim, int):
+            return None
+        return int(dim)
+    return None
+
+
+def _shapes_of(eg: Any, cids: tuple[int, ...]) -> tuple[tuple[int, ...], ...] | None:
+    """Concrete integer shapes of every class, or ``None`` if any is not concrete."""
+    shapes: list[tuple[int, ...]] = []
+    for cid in cids:
+        shape = _concrete(eg, cid)
+        if shape is None:
+            return None
+        shapes.append(shape)
+    return tuple(shapes)
+
+
+def _first_matmul(eg: Any, cid: int, x: int, w: int) -> ENode | None:
+    """First ``matmul(x, w)`` e-node in ``cid``, or ``None``."""
+    for node in eg.classes[eg.find(cid)].nodes:
+        if node.op != "matmul" or len(node.args) != 2:
+            continue
+        if eg.find(node.args[0]) == x and eg.find(node.args[1]) == w:
+            return node
+    return None
+
+
+def _concat_matmul_fuse(eg: Any, cid: int, subst: dict[str, int]) -> int | None:
+    """``cat([X, Y], -1) @ cat([Wx; Wy], 0) -> X @ Wx + Y @ Wy``.
+
+    The two concatenations must be along the contraction axis of a 2-D weight
+    and the operand axis of the right-hand side, the branch widths must agree,
+    and the batch extents of ``X`` and ``Y`` must match exactly (a batched
+    concatenation of broadcastable operands is not this rewrite).
+    """
+    x, y, wx, wy = (
+        eg.find(subst[name]) for name in ("x", "y", "wx", "wy")
+    )
+    shapes = _shapes_of(eg, (x, y, wx, wy))
+    if shapes is None:
+        return None
+    sx, sy, swx, swy = shapes
+    if len(sx) < 2 or len(sx) != len(sy) or len(swx) != 2 or len(swy) != 2:
+        return None
+    if sx[:-1] != sy[:-1] or swx[1] != swy[1]:
+        return None
+    if sx[-1] != swx[0] or sy[-1] != swy[0]:
+        return None
+    matched = False
+    for node in eg.classes[cid].nodes:
+        if node.op != "matmul" or len(node.args) != 2:
+            continue
+        left, right = eg.find(node.args[0]), eg.find(node.args[1])
+        if _cat_node(eg, left, x, y) != len(sx) - 1:
+            continue
+        if _cat_node(eg, right, wx, wy) != 0:
+            continue
+        matched = True
+        break
+    if not matched:
+        return None
+    mx, my, mwx, mwy = (eg.classes[c].meta for c in (x, y, wx, wy))
+    out_shape = sx[:-1] + (swx[1],)
+    mm_x = eg.add(
+        ENode("matmul", (x, wx)),
+        ClassMeta(shape=out_shape, dtype=mx.dtype, is_const=mx.is_const and mwx.is_const),
+    )
+    mm_y = eg.add(
+        ENode("matmul", (y, wy)),
+        ClassMeta(shape=out_shape, dtype=my.dtype, is_const=my.is_const and mwy.is_const),
+    )
+    return eg.add(ENode("add", (mm_x, mm_y)), eg.classes[cid].meta)
+
+
+def _concat_matmul_split(eg: Any, cid: int, subst: dict[str, int]) -> int | None:
+    """``X @ Wx + Y @ Wy -> cat([X, Y], -1) @ cat([Wx; Wy], 0)`` (the reverse).
+
+    Same shape guards as the fuse rule. The equality is added either way, so
+    extraction -- not rule order -- decides which form ships.
+    """
+    x, y, wx, wy = (
+        eg.find(subst[name]) for name in ("x", "y", "wx", "wy")
+    )
+    shapes = _shapes_of(eg, (x, y, wx, wy))
+    if shapes is None:
+        return None
+    sx, sy, swx, swy = shapes
+    if len(sx) < 2 or len(sx) != len(sy) or len(swx) != 2 or len(swy) != 2:
+        return None
+    if sx[:-1] != sy[:-1] or swx[1] != swy[1]:
+        return None
+    if sx[-1] != swx[0] or sy[-1] != swy[0]:
+        return None
+    mx, my, mwx, mwy = (eg.classes[c].meta for c in (x, y, wx, wy))
+    cat_x = eg.add(
+        ENode("cat", (x, y), (len(sx) - 1,)),
+        ClassMeta(
+            shape=sx[:-1] + (sx[-1] + sy[-1],),
+            dtype=mx.dtype,
+            is_const=mx.is_const and my.is_const,
+        ),
+    )
+    cat_w = eg.add(
+        ENode("cat", (wx, wy), (0,)),
+        ClassMeta(
+            shape=(swx[0] + swy[0], swx[1]),
+            dtype=mwx.dtype,
+            is_const=mwx.is_const and mwy.is_const,
+        ),
+    )
+    return eg.add(ENode("matmul", (cat_x, cat_w)), eg.classes[cid].meta)
+
+
+def _matmul_concat_fuse(eg: Any, cid: int, subst: dict[str, int]) -> int | None:
+    """``cat([X @ W1, X @ W2], -1) -> X @ cat([W1, W2], -1)``.
+
+    Only the last-axis case is a matmul: concatenating over any other axis
+    would interleave rows, not features.
+    """
+    x, w1, w2 = (eg.find(subst[name]) for name in ("x", "w1", "w2"))
+    shapes = _shapes_of(eg, (x, w1, w2))
+    if shapes is None:
+        return None
+    sx, sw1, sw2 = shapes
+    if not sx or len(sw1) != 2 or len(sw2) != 2:
+        return None
+    if sw1[0] != sw2[0] or sx[-1] != sw1[0]:
+        return None
+    matched = False
+    for node in eg.classes[cid].nodes:
+        if node.op != "cat" or len(node.args) != 2 or len(node.attrs) != 1:
+            continue
+        if node.attrs[0] != len(sx) - 1:
+            continue
+        if _first_matmul(eg, eg.find(node.args[0]), x, w1) is None:
+            continue
+        if _first_matmul(eg, eg.find(node.args[1]), x, w2) is None:
+            continue
+        matched = True
+        break
+    if not matched:
+        return None
+    mx, mw1, mw2 = (eg.classes[c].meta for c in (x, w1, w2))
+    cat_w = eg.add(
+        ENode("cat", (w1, w2), (1,)),
+        ClassMeta(
+            shape=(sw1[0], sw1[1] + sw2[1]),
+            dtype=mw1.dtype,
+            is_const=mw1.is_const and mw2.is_const,
+        ),
+    )
+    return eg.add(ENode("matmul", (x, cat_w)), eg.classes[cid].meta)
+
+
+def _slice_matmul(eg: Any, cid: int, subst: dict[str, int]) -> int | None:
+    """``(X @ W)[..., a:b] -> X @ W[:, a:b]`` for a single-use matmul.
+
+    The slice must be a prunable static column selection (guard attribute 1,
+    set by the lifting pass only when the matmul has exactly one consumer),
+    the operand must be a 2-D weight, and the bounds must lie inside its
+    output-feature extent. Rewriting to the pruned weight keeps the same
+    values while the runtime contraction and the weight storage shrink to the
+    selected columns.
+    """
+    x, w = eg.find(subst["x"]), eg.find(subst["w"])
+    shapes = _shapes_of(eg, (x, w))
+    if shapes is None:
+        return None
+    sx, sw = shapes
+    if len(sx) < 2 or len(sw) != 2 or sx[-1] != sw[0]:
+        return None
+    bounds: tuple[int, int, int] | None = None
+    for node in eg.classes[cid].nodes:
+        if node.op != "slice" or len(node.args) != 1:
+            continue
+        attrs = _int_attrs(node)
+        if attrs is None or len(attrs) != 4 or attrs[3] != PRUNABLE_SLICE:
+            continue
+        if _first_matmul(eg, eg.find(node.args[0]), x, w) is None:
+            continue
+        bounds = (attrs[0], attrs[1], attrs[2])
+        break
+    if bounds is None:
+        return None
+    axis, start, end = bounds
+    if axis != len(sx) - 1 or not 0 <= start < end <= sw[1]:
+        return None
+    mx, mw = eg.classes[x].meta, eg.classes[w].meta
+    sliced = eg.add(
+        ENode("slice", (w,), (1, start, end, PLAIN_SLICE)),
+        ClassMeta(shape=(sw[0], end - start), dtype=mw.dtype, is_const=mw.is_const),
+    )
+    return eg.add(
+        ENode("matmul", (x, sliced)),
+        ClassMeta(shape=eg.classes[cid].meta.shape, dtype=mx.dtype),
+    )
+
+
+def _conv_node(eg: Any, cid: int, args: tuple[int, ...]) -> tuple[int, ...] | None:
+    """Attributes of the first ``conv2d`` e-node in ``cid`` over exactly ``args``."""
+    for node in eg.classes[eg.find(cid)].nodes:
+        if node.op != "conv2d" or len(node.args) != len(args):
+            continue
+        if tuple(eg.find(arg) for arg in node.args) != args:
+            continue
+        attrs = _int_attrs(node)
+        if attrs is None or len(attrs) != 7:
+            return None
+        return attrs
+    return None
+
+
+def _conv1x1_to_matmul(eg: Any, cid: int, subst: dict[str, int], biased: bool) -> int | None:
+    """``1x1 conv2d`` on ``[B, C, H, W]`` equal to a channel matmul plus layout.
+
+    Only the pointwise case is this rewrite: kernel ``1x1``, unit stride,
+    zero padding, unit dilation, one group, and concrete extents. The emitted
+    chain is ``reshape -> transpose -> matmul -> (bias add) -> reshape ->
+    permute`` so the output stays channels-first ``[B, O, H, W]``.
+    """
+    names = ("x", "w", "b") if biased else ("x", "w")
+    x, w = eg.find(subst["x"]), eg.find(subst["w"])
+    args = (x, w) if not biased else (x, w, eg.find(subst["b"]))
+    attrs = _conv_node(eg, cid, args)
+    if attrs is None:
+        return None
+    stride_h, stride_w, pad_h, pad_w, dil_h, dil_w, groups = attrs
+    if (stride_h, stride_w, pad_h, pad_w, dil_h, dil_w, groups) != (1, 1, 0, 0, 1, 1, 1):
+        return None
+    shapes = _shapes_of(eg, (x, w))
+    if shapes is None:
+        return None
+    sx, sw = shapes
+    if len(sx) != 4 or len(sw) != 4:
+        return None
+    batch, channels, height, width = sx
+    out_channels, in_channels, kh, kw = sw
+    if kh != 1 or kw != 1 or in_channels != channels:
+        return None
+    mx, mw = eg.classes[x].meta, eg.classes[w].meta
+    if biased:
+        sb = _concrete(eg, eg.find(subst["b"]))
+        if sb is None or sb != (out_channels,):
+            return None
+        mb = eg.classes[eg.find(subst["b"])].meta
+        combined_const = mx.is_const and mw.is_const and mb.is_const
+    else:
+        combined_const = mx.is_const and mw.is_const
+    spatial = height * width
+    x_rows = eg.add(
+        ENode("reshape", (x,), ((batch, channels, spatial),)),
+        ClassMeta(shape=(batch, channels, spatial), dtype=mx.dtype, is_const=mx.is_const),
+    )
+    x_t = eg.add(
+        ENode("transpose", (x_rows,), (1, 2)),
+        ClassMeta(shape=(batch, spatial, channels), dtype=mx.dtype, is_const=mx.is_const),
+    )
+    w_rows = eg.add(
+        ENode("reshape", (w,), ((out_channels, in_channels),)),
+        ClassMeta(shape=(out_channels, in_channels), dtype=mw.dtype, is_const=mw.is_const),
+    )
+    w_t = eg.add(
+        ENode("transpose", (w_rows,), (0, 1)),
+        ClassMeta(shape=(in_channels, out_channels), dtype=mw.dtype, is_const=mw.is_const),
+    )
+    mm = eg.add(
+        ENode("matmul", (x_t, w_t)),
+        ClassMeta(
+            shape=(batch, spatial, out_channels),
+            dtype=mx.dtype,
+            is_const=mx.is_const and mw.is_const,
+        ),
+    )
+    current = mm
+    if biased:
+        current = eg.add(
+            ENode("add", (mm, eg.find(subst["b"]))),
+            ClassMeta(
+                shape=(batch, spatial, out_channels),
+                dtype=mx.dtype,
+                is_const=combined_const,
+            ),
+        )
+    shaped = eg.add(
+        ENode("reshape", (current,), ((batch, height, width, out_channels),)),
+        ClassMeta(
+            shape=(batch, height, width, out_channels),
+            dtype=mx.dtype,
+            is_const=combined_const,
+        ),
+    )
+    return eg.add(
+        ENode("permute", (shaped,), ((0, 3, 1, 2),)),
+        eg.classes[cid].meta,
+    )
+
+
+
 # Identity of the apply wrapper created by :func:`_frozen`. The bridge uses it
 # to decide whether a rule is the canonical standard rule: a caller can keep a
 # standard rule's name and pattern while supplying a different ``apply_fn``, and
@@ -1071,6 +1377,71 @@ def build_standard_rules() -> list[RewriteRule]:
                         apply_fn=_pushdown_rule(layout_op, ew_op, True),
                     )
                 )
+
+    # 11. Tensor contraction, concat, slice, and 1x1-conv algebra (MKT-205).
+    # Both directions of the concat/matmul split are separate rules so the
+    # equality exists regardless of which spelling the graph started from;
+    # extraction chooses the cheaper side from the priced e-nodes.
+    rules.append(
+        RewriteRule(
+            name="concat_matmul_fuse",
+            lhs=PatOp(
+                "matmul",
+                (
+                    PatOp("cat", (PatVar("x"), PatVar("y"))),
+                    PatOp("cat", (PatVar("wx"), PatVar("wy"))),
+                ),
+            ),
+            apply_fn=_concat_matmul_fuse,
+        )
+    )
+    rules.append(
+        RewriteRule(
+            name="concat_matmul_split",
+            lhs=PatOp(
+                "add",
+                (
+                    PatOp("matmul", (PatVar("x"), PatVar("wx"))),
+                    PatOp("matmul", (PatVar("y"), PatVar("wy"))),
+                ),
+            ),
+            apply_fn=_concat_matmul_split,
+        )
+    )
+    rules.append(
+        RewriteRule(
+            name="matmul_concat_fuse",
+            lhs=PatOp(
+                "cat",
+                (
+                    PatOp("matmul", (PatVar("x"), PatVar("w1"))),
+                    PatOp("matmul", (PatVar("x"), PatVar("w2"))),
+                ),
+            ),
+            apply_fn=_matmul_concat_fuse,
+        )
+    )
+    rules.append(
+        RewriteRule(
+            name="slice_matmul",
+            lhs=PatOp("slice", (PatOp("matmul", (PatVar("x"), PatVar("w"))),)),
+            apply_fn=_slice_matmul,
+        )
+    )
+    rules.append(
+        RewriteRule(
+            name="conv2d_1x1_to_matmul",
+            lhs=PatOp("conv2d", (PatVar("x"), PatVar("w"))),
+            apply_fn=lambda eg, cid, subst: _conv1x1_to_matmul(eg, cid, subst, False),
+        )
+    )
+    rules.append(
+        RewriteRule(
+            name="conv2d_1x1_bias_to_matmul",
+            lhs=PatOp("conv2d", (PatVar("x"), PatVar("w"), PatVar("b"))),
+            apply_fn=lambda eg, cid, subst: _conv1x1_to_matmul(eg, cid, subst, True),
+        )
+    )
 
     return [
         RewriteRule(name=rule.name, lhs=rule.lhs, apply_fn=_frozen(rule.apply_fn))

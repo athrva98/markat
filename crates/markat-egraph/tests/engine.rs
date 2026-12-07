@@ -634,3 +634,196 @@ fn rule_metadata_is_snapshotted_at_rule_entry() {
     assert_eq!(recip.map(|cid| eg.find(cid)), Some(eg.find(recip_node)));
     assert_eq!(eg.meta(recip_node).scalar_val, None);
 }
+
+// -- MKT-205: contraction, concat, slice, and conv rules ---------------------
+
+fn cat_node(eg: &mut EGraph, first: usize, second: usize, dim: i64, values: &[i64]) -> usize {
+    eg.add(
+        ENode::new("cat", vec![first, second], vec![Attr::Int(dim)]),
+        Some(meta(values, false)),
+    )
+}
+
+#[test]
+fn concat_matmul_fuse_and_split_add_both_directions() {
+    let mut eg = EGraph::new();
+    let x = leaf(&mut eg, "x", &[4, 8], false);
+    let y = leaf(&mut eg, "y", &[4, 8], false);
+    let wx = leaf(&mut eg, "wx", &[8, 16], true);
+    let wy = leaf(&mut eg, "wy", &[8, 16], true);
+    let cat_x = cat_node(&mut eg, x, y, 1, &[4, 16]);
+    let cat_w = cat_node(&mut eg, wx, wy, 0, &[16, 16]);
+    let mm = eg.add(
+        ENode::new("matmul", vec![cat_x, cat_w], Vec::new()),
+        Some(meta(&[4, 16], false)),
+    );
+    assert_eq!(
+        apply(&mut eg, "concat_matmul_fuse"),
+        vec!["concat_matmul_fuse"]
+    );
+    let ops = node_ops(&mut eg, mm);
+    assert!(ops.contains(&"add".to_string()), "{ops:?}");
+    assert_eq!(eg.meta(mm).shape, shape(&[4, 16]));
+
+    // The reverse rule fuses two products into one concatenated matmul.
+    let a = leaf(&mut eg, "a", &[4, 8], false);
+    let b = leaf(&mut eg, "b", &[4, 8], false);
+    let wx2 = leaf(&mut eg, "wx2", &[8, 16], true);
+    let wy2 = leaf(&mut eg, "wy2", &[8, 16], true);
+    let m1 = eg.add(
+        ENode::new("matmul", vec![a, wx2], Vec::new()),
+        Some(meta(&[4, 16], false)),
+    );
+    let m2 = eg.add(
+        ENode::new("matmul", vec![b, wy2], Vec::new()),
+        Some(meta(&[4, 16], false)),
+    );
+    let sum = eg.add(
+        ENode::new("add", vec![m1, m2], Vec::new()),
+        Some(meta(&[4, 16], false)),
+    );
+    assert_eq!(
+        apply(&mut eg, "concat_matmul_split"),
+        vec!["concat_matmul_split"]
+    );
+    let ops = node_ops(&mut eg, sum);
+    assert!(ops.contains(&"matmul".to_string()), "{ops:?}");
+}
+
+#[test]
+fn concat_matmul_rules_reject_wrong_axes_and_shapes() {
+    let mut eg = EGraph::new();
+    let x = leaf(&mut eg, "x", &[4, 8], false);
+    let y = leaf(&mut eg, "y", &[4, 8], false);
+    let wx = leaf(&mut eg, "wx", &[8, 16], true);
+    let wy = leaf(&mut eg, "wy", &[8, 17], true);
+    let cat_x = cat_node(&mut eg, x, y, 0, &[8, 8]);
+    let cat_w = cat_node(&mut eg, wx, wy, 0, &[16, 16]);
+    let mm = eg.add(
+        ENode::new("matmul", vec![cat_x, cat_w], Vec::new()),
+        Some(meta(&[8, 16], false)),
+    );
+    assert!(apply(&mut eg, "concat_matmul_fuse").is_empty());
+    assert_eq!(node_ops(&mut eg, mm), vec!["matmul".to_string()]);
+}
+
+#[test]
+fn matmul_concat_fuse_adds_one_matmul_with_a_cat_weight() {
+    let mut eg = EGraph::new();
+    let x = leaf(&mut eg, "x", &[4, 8], false);
+    let w1 = leaf(&mut eg, "w1", &[8, 16], true);
+    let w2 = leaf(&mut eg, "w2", &[8, 24], true);
+    let m1 = eg.add(
+        ENode::new("matmul", vec![x, w1], Vec::new()),
+        Some(meta(&[4, 16], false)),
+    );
+    let m2 = eg.add(
+        ENode::new("matmul", vec![x, w2], Vec::new()),
+        Some(meta(&[4, 24], false)),
+    );
+    let cat = cat_node(&mut eg, m1, m2, 1, &[4, 40]);
+    assert_eq!(
+        apply(&mut eg, "matmul_concat_fuse"),
+        vec!["matmul_concat_fuse"]
+    );
+    let ops = node_ops(&mut eg, cat);
+    assert!(ops.contains(&"matmul".to_string()), "{ops:?}");
+    assert_eq!(eg.meta(cat).shape, shape(&[4, 40]));
+}
+
+#[test]
+fn slice_matmul_prunes_only_a_guarded_slice() {
+    let mut eg = EGraph::new();
+    let x = leaf(&mut eg, "x", &[4, 32], false);
+    let w = leaf(&mut eg, "w", &[32, 64], true);
+    let mm = eg.add(
+        ENode::new("matmul", vec![x, w], Vec::new()),
+        Some(meta(&[4, 64], false)),
+    );
+    let prunable = eg.add(
+        ENode::new(
+            "slice",
+            vec![mm],
+            vec![Attr::Int(1), Attr::Int(0), Attr::Int(16), Attr::Int(1)],
+        ),
+        Some(meta(&[4, 16], false)),
+    );
+    assert_eq!(apply(&mut eg, "slice_matmul"), vec!["slice_matmul"]);
+    let ops = node_ops(&mut eg, prunable);
+    assert!(ops.contains(&"matmul".to_string()), "{ops:?}");
+
+    // The plain guard value never rewrites, and an out-of-range end declines.
+    let plain = eg.add(
+        ENode::new(
+            "slice",
+            vec![mm],
+            vec![Attr::Int(1), Attr::Int(16), Attr::Int(64), Attr::Int(0)],
+        ),
+        Some(meta(&[4, 48], false)),
+    );
+    assert!(apply(&mut eg, "slice_matmul").is_empty());
+    assert_eq!(node_ops(&mut eg, plain), vec!["slice".to_string()]);
+    let out_of_range = eg.add(
+        ENode::new(
+            "slice",
+            vec![mm],
+            vec![Attr::Int(1), Attr::Int(0), Attr::Int(99), Attr::Int(1)],
+        ),
+        Some(meta(&[4, 99], false)),
+    );
+    assert!(apply(&mut eg, "slice_matmul").is_empty());
+    assert_eq!(node_ops(&mut eg, out_of_range), vec!["slice".to_string()]);
+}
+
+#[test]
+fn conv2d_1x1_rewrites_but_strided_or_large_kernels_do_not() {
+    let mut eg = EGraph::new();
+    let x = leaf(&mut eg, "x", &[2, 4, 3, 5], false);
+    let w = leaf(&mut eg, "w", &[6, 4, 1, 1], true);
+    let bias = leaf(&mut eg, "b", &[6], true);
+    let conv = eg.add(
+        ENode::new(
+            "conv2d",
+            vec![x, w, bias],
+            vec![
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(0),
+                Attr::Int(0),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+            ],
+        ),
+        Some(meta(&[2, 6, 3, 5], false)),
+    );
+    assert_eq!(
+        apply(&mut eg, "conv2d_1x1_bias_to_matmul"),
+        vec!["conv2d_1x1_bias_to_matmul"]
+    );
+    let ops = node_ops(&mut eg, conv);
+    assert!(ops.contains(&"permute".to_string()), "{ops:?}");
+    assert_eq!(eg.meta(conv).shape, shape(&[2, 6, 3, 5]));
+
+    let mut guarded = EGraph::new();
+    let gx = leaf(&mut guarded, "gx", &[2, 4, 3, 5], false);
+    let gw = leaf(&mut guarded, "gw", &[6, 4, 3, 3], true);
+    let gconv = guarded.add(
+        ENode::new(
+            "conv2d",
+            vec![gx, gw],
+            vec![
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+            ],
+        ),
+        Some(meta(&[2, 6, 3, 5], false)),
+    );
+    assert!(apply(&mut guarded, "conv2d_1x1_to_matmul").is_empty());
+    assert_eq!(node_ops(&mut guarded, gconv), vec!["conv2d".to_string()]);
+}
