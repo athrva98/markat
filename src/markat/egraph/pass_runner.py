@@ -494,8 +494,21 @@ def run_egraph_simplification(
     example_inputs: tuple[Any, ...] | None = None,
     dynamic_shapes: Any | None = None,
     skip_rewrites: set[str] | None = None,
+    restrict_nodes: set[fx.Node] | None = None,
+    resynthesize: bool = True,
 ) -> list[RewriteEvent]:
-    """Run local equality saturation over algebraic tensor subgraphs in `gm`."""
+    """Run local equality saturation over algebraic tensor subgraphs in `gm`.
+
+    ``restrict_nodes`` limits lifting to the given FX nodes; every other node is
+    lifted as an opaque leaf, so the island is exactly the requested subgraph.
+    This is what :mod:`markat.passes.block_templates` uses to saturate one block
+    instance per call and to fall back to per-block saturation.
+
+    ``resynthesize`` controls the final ``matmul + bias -> nn.Linear`` rewrite.
+    The hierarchical template pass disables it on the representative clone so
+    the emitted rewrite is a pure call graph that can be remapped onto every
+    isomorphic instance; it is enabled again on the real graph afterwards.
+    """
     if not config.enable_egraph:
         return []
 
@@ -532,7 +545,10 @@ def run_egraph_simplification(
         shape, dtype = extract_node_shape_dtype(node)
         is_const = bool(node.meta.get("is_static_const", node.op == "get_attr"))
 
-        if not _is_algebraic_node(node, modules):
+        if (
+            not _is_algebraic_node(node, modules)
+            or (restrict_nodes is not None and node not in restrict_nodes)
+        ):
             scalar_val: float | None = None
             if node.op == "get_attr":
                 val = resolve_attr(gm, str(node.target))
@@ -563,6 +579,11 @@ def run_egraph_simplification(
                     wt_fx.meta["markat_shape"] = tuple(wt_tensor.shape)
                     wt_fx.meta["markat_dtype"] = wt_tensor.dtype
                     wt_fx.meta["is_static_const"] = True
+                    # Record where this synthetic constant came from so the
+                    # block-template pass can rebuild it from every isomorphic
+                    # instance's own module weight instead of copying one
+                    # instance's values.
+                    wt_fx.meta["markat_template_weight"] = ("weight_t", node.name)
                 wt_cid = eg.add(
                     ENode("leaf", (), (wt_fx.name,)),
                     ClassMeta(shape=tuple(wt_tensor.shape), dtype=wt_tensor.dtype, is_const=True),
@@ -581,6 +602,7 @@ def run_egraph_simplification(
                         b_fx.meta["markat_shape"] = tuple(b_tensor.shape)
                         b_fx.meta["markat_dtype"] = b_tensor.dtype
                         b_fx.meta["is_static_const"] = True
+                        b_fx.meta["markat_template_weight"] = ("bias", node.name)
                     b_cid = eg.add(
                         ENode("leaf", (), (b_fx.name,)),
                         ClassMeta(shape=tuple(b_tensor.shape), dtype=b_tensor.dtype, is_const=True),
@@ -987,7 +1009,8 @@ def run_egraph_simplification(
     from markat.passes.folding import fold_constants
 
     fold_constants(gm)
-    resynthesize_linear_modules(gm)
+    if resynthesize:
+        resynthesize_linear_modules(gm)
     _cleanup_unused_submodules_and_buffers(gm)
     gm.graph.lint()
     gm.recompile()
