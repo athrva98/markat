@@ -33,6 +33,12 @@ All notable changes to Markat are documented here. This project follows
   Islands above 500 candidate e-nodes and genuinely budget-exhausted searches
   still fall back to greedy and report `exact=False`; a zero budget falls back
   immediately.
+- `SimplificationReport` gains an optional `template_stats` field: the MKT-204
+  hierarchical template counters (templates, instances, saturated_templates,
+  instantiated_instances, fallback_templates, fallback_instances) recorded when
+  the e-graph phase runs, `None` when the phase is skipped. Callers can now pin
+  template counts and zero-fallback properties directly from the report
+  without re-running template discovery.
 
 ### Added
 - Extended tensor-contraction, slice/concat, and `1x1`-conv algebraic ruleset.

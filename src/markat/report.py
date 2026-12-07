@@ -113,6 +113,11 @@ class SimplificationReport:
     quantization_map: dict[str, LayerQuantDecision] = field(default_factory=dict)
     structural_discoveries: dict[str, str] = field(default_factory=dict)
     fidelity: FidelityMetrics | None = None
+    #: MKT-204 hierarchical template saturation counters (templates, instances,
+    #: saturated_templates, instantiated_instances, fallback_templates,
+    #: fallback_instances) recorded when the e-graph phase ran; ``None`` when
+    #: the phase was skipped entirely.
+    template_stats: dict[str, int] | None = None
 
     @property
     def flop_reduction_ratio(self) -> float:

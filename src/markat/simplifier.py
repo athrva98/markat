@@ -27,7 +27,10 @@ from markat.frontend.ingest import ingest_model
 from markat.frontend.metadata import propagate_metadata, propagate_region_metadata
 from markat.ir import canonicalize_graph
 from markat.ir.regions import transform_regions, unroll_scan_regions
-from markat.passes.block_templates import run_hierarchical_egraph_simplification
+from markat.passes.block_templates import (
+    HierarchicalStats,
+    run_hierarchical_egraph_simplification,
+)
 from markat.passes.folding import fold_affine_norms, fold_constants
 from markat.passes.fusion import eliminate_identities_and_cse, fuse_horizontal_linears
 from markat.passes.identities import eliminate_aten_scalar_identities
@@ -225,6 +228,7 @@ class MarkatSimplifier:
                     sub_gm, skip_rewrites=skip_rewrites, allocator=allocator
                 )
 
+            template_stats = HierarchicalStats()
             for phase_events in (
                 transform_regions(gm, _region_transform, recursive=True),
                 eliminate_identities_and_cse(
@@ -261,6 +265,7 @@ class MarkatSimplifier:
                         protected_module_patterns=tuple(
                             self.config.quantization.protected_module_patterns
                         ),
+                        stats=template_stats,
                     )
                     if self.config.algebraic.enable_egraph
                     else []
@@ -279,6 +284,18 @@ class MarkatSimplifier:
                 report.rewrites.extend(phase_events)
                 record_rewrites_from_events(gm, phase_events)
             propagate_metadata(gm, norm_example, dynamic_shapes=dynamic_shapes)
+            report.template_stats = (
+                {
+                    "templates": template_stats.templates,
+                    "instances": template_stats.instances,
+                    "saturated_templates": template_stats.saturated_templates,
+                    "instantiated_instances": template_stats.instantiated_instances,
+                    "fallback_templates": template_stats.fallback_templates,
+                    "fallback_instances": template_stats.fallback_instances,
+                }
+                if self.config.algebraic.enable_egraph
+                else None
+            )
 
         # 4b. Backend-mandated static scan unrolling: TensorRT and NPU profiles
         # forbid ONNX ``Scan``/``Loop``, so a bounded fixed-trip scan is expanded
