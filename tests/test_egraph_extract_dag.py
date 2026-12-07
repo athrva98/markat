@@ -781,6 +781,9 @@ def test_chained_islands_under_five_hundred_nodes_solve_exact_within_budget(
     )
 
 
+_fake_clock_origin = [0.0]
+
+
 @pytest.mark.parametrize("engine", ENGINE_NAMES)
 def test_fano_island_with_exhausted_budget_reports_greedy_not_exact(engine: str) -> None:
     """A budget-exhausted search takes the timed-out branch: greedy, exact=False.
@@ -997,7 +1000,11 @@ def test_fano_steiner_integrality_gap_island_and_boundary_costs(
 
     island = _island_from_nodes(next_cls, nodes, (prev_root,))
     expected = 2.0 * (3.0 * fac_cost + 7.0 * 0.1 + 6.0 * 0.5)
-    ref = solve_island(island, budget_seconds=1.0)
+    # 4.0 s, not 0.02: this test's purpose is exactness against the oracle
+    # (the Fano integrality gap forces real branching — about 1 s of CPU on a
+    # fast host, several on the slowest CI cores). Latency is gated separately
+    # by the 32-layer test against the 20 ms product budget.
+    ref = solve_island(island, budget_seconds=4.0)
     assert ref.mode == "exact"
     assert ref.exact is True
     assert ref.total == pytest.approx(expected, abs=1e-11)
@@ -1546,9 +1553,6 @@ def test_rust_marshalling_rejects_malformed_islands() -> None:
         module.extract_dag(2, [0], [1.0], [[]], [[]], [9], 500, 0.02)
 
 
-_fake_clock_origin = [0.0]
-
-
 @pytest.mark.parametrize("engine", ENGINE_NAMES)
 def test_root_relaxation_runs_before_any_fallback(engine: str, monkeypatch: pytest.MonkeyPatch) -> None:
     """A positive budget must always evaluate the root Lagrangian relaxation.
@@ -1621,3 +1625,77 @@ def test_zero_budget_still_falls_back_to_greedy_immediately(engine: str) -> None
         assert solution.mode == "greedy"
         assert solution.exact is False
         assert solution.total == pytest.approx(expected_total, abs=1e-12)
+
+
+def test_budget_cadence_gates_expansions_with_a_step_clock() -> None:
+    """The deadline must be consulted every expansion after the root.
+
+    Regression for the review-measured overshoot: with the deadline consulted
+    only every 256 expansions, a 20 ms budget overshot to 151-501 ms on Fano
+    islands because each expansion's Lagrangian evaluation is ~50x costlier
+    than the old depth-1 bound. The step clock advances a fixed 0.01 s per
+    ``process_time`` CALL, so expansion counts are deterministic: the 0.02 s
+    budget allows exactly two clock calls, and the fallback must fire within
+    a handful of expansions (1281 pre-fix).
+    """
+    import time as time_module
+
+    import markat.egraph.extract as extract_module
+
+    calls = [0]
+
+    def step_clock() -> float:
+        calls[0] += 1
+        return calls[0] * 0.01
+
+    monkey = pytest.MonkeyPatch()
+    monkey.setattr(extract_module.time, "process_time", step_clock)
+    try:
+        eg = _engine("python")
+        triples = [
+            (0, 1, 3),
+            (1, 2, 4),
+            (2, 3, 5),
+            (3, 4, 6),
+            (4, 5, 0),
+            (5, 6, 1),
+            (6, 0, 2),
+        ]
+        fac_cost = 10.0 + 1.0 / 3.0
+        nodes: list[tuple[int, float, tuple[int, ...]]] = [(0, 0.0, ())]
+        next_cls = 1
+        prev_root = 0
+        for _stage in range(5):
+            facs = []
+            for _ in range(7):
+                facs.append(next_cls)
+                nodes.append((next_cls, fac_cost, (prev_root,)))
+                next_cls += 1
+            elems = []
+            for elem_idx in range(7):
+                cls_e = next_cls
+                next_cls += 1
+                for t_idx, triple in enumerate(triples):
+                    if elem_idx in triple:
+                        nodes.append((cls_e, 0.1, (facs[t_idx],)))
+                elems.append(cls_e)
+            cur = elems[0]
+            for el in elems[1:]:
+                comb = next_cls
+                next_cls += 1
+                nodes.append((comb, 0.5, (cur, el)))
+                cur = comb
+            prev_root = cur
+        island = _island_from_nodes(next_cls, nodes, (prev_root,))
+
+        solution = solve_island(island, budget_seconds=0.02)
+        assert solution.mode == "greedy"
+        assert solution.exact is False
+        assert solution.expansions < 256, (
+            f"the budget fired at expansion {solution.expansions}; the "
+            "every-expansion cadence must stop the search within a few "
+            "expansions of a 0.02 s step-clock budget"
+        )
+        assert calls[0] > 0
+    finally:
+        monkey.undo()
