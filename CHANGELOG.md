@@ -74,7 +74,10 @@ All notable changes to Markat are documented here. This project follows
   universal speedup. A whole-graph fallback taken once every template is known
   to be unchanged was measured and does not pay: detecting it already costs the
   representative saturation, and the restricted residual island is no more
-  expensive than a whole-graph pass.
+  expensive than a whole-graph pass. Per-instance saturation also cannot apply
+  rewrites that span instance boundaries (a cross-block `Linear`-`Linear`
+  collapse is found only by the whole-graph path); those rewrites remain
+  available to the non-template route.
   `AlgebraicConfig.enable_block_templates` disables the pass; the default keeps
   whole-graph saturation only when no repeated stack exists. A 24-block
   ViT-Large-shaped benchmark measures one template saturation at 0.39x the

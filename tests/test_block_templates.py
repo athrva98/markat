@@ -1258,6 +1258,13 @@ def test_pure_rewiring_recipe_removes_every_negation() -> None:
     assert any(
         event.rule_name == "block_template_instantiation" for event in events
     )
+    # A zero-step rewiring recipe emits no ops of its own: the instantiation
+    # event must credit no pre-existing node as a rewrite target.
+    assert all(
+        event.target_nodes == ()
+        for event in events
+        if event.rule_name == "block_template_instantiation"
+    )
     assert _close(reference, template_graph(sample))
 
     baseline_graph = _graph(NegStack(), sample)
