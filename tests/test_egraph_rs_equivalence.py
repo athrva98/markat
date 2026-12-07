@@ -436,6 +436,67 @@ def _random_script(seed: int) -> list[tuple[Any, ...]]:
         index = len(pool)
         pool.append(("t", new_shape))
         shape = new_shape
+
+    # MKT-205 tail: the contraction/concat/slice/conv algebra. Shapes are
+    # computed here from the script itself so both engines receive
+    # byte-identical operations and every new rule has a live match.
+    def add_tensor(tensor_shape: tuple[int, ...], const: bool = False) -> int:
+        ops.append(("leaf", f"t{len(ops)}", tensor_shape, const))
+        return len(ops) - 1
+
+    def add_matmul(a: int, b: int, shape_a: tuple[int, ...], shape_b: tuple[int, ...]) -> int:
+        out = shape_a[:-1] + (shape_b[-1],)
+        ops.append(("matmul", a, b, out))
+        return len(ops) - 1
+
+    def add_cat(
+        a: int, b: int, dim: int, shape_a: tuple[int, ...], shape_b: tuple[int, ...]
+    ) -> int:
+        axis = dim % len(shape_a)
+        out = list(shape_a)
+        out[axis] = shape_a[axis] + shape_b[axis]
+        ops.append(("cat", a, b, (dim,), tuple(out)))
+        return len(ops) - 1
+
+    rows = rng.choice([2, 4, 8])
+    k = rng.choice([4, 8, 16])
+    shared = add_tensor((rows, k))
+    n1, n2 = rng.choice([4, 8]), rng.choice([4, 8])
+    left = add_matmul(shared, add_tensor((k, n1), const=True), (rows, k), (k, n1))
+    right = add_matmul(shared, add_tensor((k, n2), const=True), (rows, k), (k, n2))
+    add_cat(left, right, -1, (rows, n1), (rows, n2))  # matmul-concat fusion
+
+    kx, ky, total = rng.choice([4, 8]), rng.choice([4, 8]), 8
+    x = add_tensor((rows, kx))
+    y = add_tensor((rows, ky))
+    wx = add_tensor((kx, total), const=True)
+    wy = add_tensor((ky, total), const=True)
+    cx = add_cat(x, y, -1, (rows, kx), (rows, ky))
+    cw = add_cat(wx, wy, 0, (kx, total), (ky, total))
+    add_matmul(cx, cw, (rows, kx + ky), (kx + ky, total))  # concat-matmul fuse
+    x2 = add_tensor((rows, kx))
+    y2 = add_tensor((rows, ky))
+    branch_a = add_matmul(x2, add_tensor((kx, total), const=True), (rows, kx), (kx, total))
+    branch_b = add_matmul(y2, add_tensor((ky, total), const=True), (rows, ky), (ky, total))
+    ops.append(("add", branch_a, branch_b, (rows, total)))  # concat-matmul split
+
+    sliced_source = add_matmul(
+        add_tensor((rows, 16)), add_tensor((16, 32), const=True), (rows, 16), (16, 32)
+    )
+    cut = rng.choice([4, 8, 16])
+    ops.append(("slice", sliced_source, (1, 0, cut, 1), (rows, cut)))
+    ops.append(("slice", sliced_source, (1, cut, 32, 0), (rows, 32 - cut)))
+
+    cin, cout = 4, 6
+    conv_x = add_tensor((2, cin, 2, 3))
+    conv_w = add_tensor((cout, cin, 1, 1), const=True)
+    ops.append(
+        ("conv2d", conv_x, conv_w, None, (1, 1, 0, 0, 1, 1, 1), (2, cout, 2, 3))
+    )
+    conv_b = add_tensor((cout,), const=True)
+    ops.append(
+        ("conv2d", conv_x, conv_w, conv_b, (1, 1, 0, 0, 1, 1, 1), (2, cout, 2, 3))
+    )
     return ops
 
 
@@ -541,6 +602,31 @@ def _build_from_script(engine: Any, ops: list[tuple[Any, ...]]) -> list[int]:
             ids.append(
                 engine.add(
                     ENode(kind, (ids[a],)),
+                    ClassMeta(shape=shape, dtype=torch.float32),
+                )
+            )
+        elif kind == "cat":
+            _, a, b, attrs, shape = op
+            ids.append(
+                engine.add(
+                    ENode("cat", (ids[a], ids[b]), attrs),
+                    ClassMeta(shape=shape, dtype=torch.float32),
+                )
+            )
+        elif kind == "slice":
+            _, a, attrs, shape = op
+            ids.append(
+                engine.add(
+                    ENode("slice", (ids[a],), attrs),
+                    ClassMeta(shape=shape, dtype=torch.float32),
+                )
+            )
+        elif kind == "conv2d":
+            _, a, b, bias, attrs, shape = op
+            args = (ids[a], ids[b]) if bias is None else (ids[a], ids[b], ids[bias])
+            ids.append(
+                engine.add(
+                    ENode("conv2d", args, attrs),
                     ClassMeta(shape=shape, dtype=torch.float32),
                 )
             )
@@ -840,6 +926,182 @@ def add_const_associativity(eg: Any) -> None:
     c2 = _leaf(eg, "c2", (), const=True)
     inner = eg.add(ENode("add", (x, c1)), ClassMeta(shape=(4, 8), dtype=torch.float32))
     eg.add(ENode("add", (inner, c2)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+
+
+@scenario(["concat_matmul_fuse", "concat_matmul_split"])
+def concat_matmul_directions(eg: Any) -> None:
+    """Both spellings of the concat/matmul split exist as one equivalence class."""
+    x = _leaf(eg, "cm_x", (4, 8))
+    y = _leaf(eg, "cm_y", (4, 8))
+    wx = _leaf(eg, "cm_wx", (8, 16), const=True)
+    wy = _leaf(eg, "cm_wy", (8, 16), const=True)
+    cat_x = eg.add(
+        ENode("cat", (x, y), (1,)), ClassMeta(shape=(4, 16), dtype=torch.float32)
+    )
+    cat_w = eg.add(
+        ENode("cat", (wx, wy), (0,)),
+        ClassMeta(shape=(16, 16), dtype=torch.float32),
+    )
+    eg.add(
+        ENode("matmul", (cat_x, cat_w)),
+        ClassMeta(shape=(4, 16), dtype=torch.float32),
+    )
+    x2 = _leaf(eg, "cm_x2", (4, 8))
+    y2 = _leaf(eg, "cm_y2", (4, 8))
+    a2 = _leaf(eg, "cm_a2", (8, 16), const=True)
+    b2 = _leaf(eg, "cm_b2", (8, 16), const=True)
+    m1 = eg.add(
+        ENode("matmul", (x2, a2)), ClassMeta(shape=(4, 16), dtype=torch.float32)
+    )
+    m2 = eg.add(
+        ENode("matmul", (y2, b2)), ClassMeta(shape=(4, 16), dtype=torch.float32)
+    )
+    eg.add(ENode("add", (m1, m2)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+
+
+@scenario(["concat_matmul_fuse", "concat_matmul_split"])
+def concat_matmul_guards(eg: Any) -> None:
+    """Wrong axes, mismatched widths, and non-2-D weights are rejected."""
+    x = _leaf(eg, "g_x", (4, 8))
+    y = _leaf(eg, "g_y", (4, 8))
+    wx = _leaf(eg, "g_wx", (8, 16), const=True)
+    wy = _leaf(eg, "g_wy", (8, 17), const=True)
+    cat_x = eg.add(
+        ENode("cat", (x, y), (0,)), ClassMeta(shape=(8, 8), dtype=torch.float32)
+    )
+    cat_w = eg.add(
+        ENode("cat", (wx, wy), (0,)), ClassMeta(shape=(16, 16), dtype=torch.float32)
+    )
+    eg.add(
+        ENode("matmul", (cat_x, cat_w)),
+        ClassMeta(shape=(8, 16), dtype=torch.float32),
+    )
+    x2 = _leaf(eg, "g_x2", (4, 8))
+    y2 = _leaf(eg, "g_y2", (4, 8))
+    a2 = _leaf(eg, "g_a2", (8, 16), const=True)
+    b2 = _leaf(eg, "g_b2", (8, 17), const=True)
+    m1 = eg.add(
+        ENode("matmul", (x2, a2)), ClassMeta(shape=(4, 16), dtype=torch.float32)
+    )
+    m2 = eg.add(
+        ENode("matmul", (y2, b2)), ClassMeta(shape=(4, 17), dtype=torch.float32)
+    )
+    eg.add(ENode("add", (m1, m2)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+    # Unknown shapes never fire: the split point is not provable.
+    x3 = _leaf(eg, "g_x3", None)
+    y3 = _leaf(eg, "g_y3", None)
+    a3 = _leaf(eg, "g_a3", (8, 16), const=True)
+    b3 = _leaf(eg, "g_b3", (8, 16), const=True)
+    m3 = eg.add(ENode("matmul", (x3, a3)), ClassMeta(shape=None))
+    m4 = eg.add(ENode("matmul", (y3, b3)), ClassMeta(shape=None))
+    eg.add(ENode("add", (m3, m4)), ClassMeta(shape=None))
+
+
+@scenario(["matmul_concat_fuse"])
+def matmul_concat_horizontal_fusion(eg: Any) -> None:
+    x = _leaf(eg, "mc_x", (4, 8))
+    w1 = _leaf(eg, "mc_w1", (8, 16), const=True)
+    w2 = _leaf(eg, "mc_w2", (8, 24), const=True)
+    m1 = eg.add(
+        ENode("matmul", (x, w1)), ClassMeta(shape=(4, 16), dtype=torch.float32)
+    )
+    m2 = eg.add(
+        ENode("matmul", (x, w2)), ClassMeta(shape=(4, 24), dtype=torch.float32)
+    )
+    eg.add(
+        ENode("cat", (m1, m2), (1,)),
+        ClassMeta(shape=(4, 40), dtype=torch.float32),
+    )
+    # Wrong concat axis and mismatched contraction extents never fire.
+    y = _leaf(eg, "mc_y", (4, 8))
+    n1 = _leaf(eg, "mc_n1", (8, 5), const=True)
+    n2 = _leaf(eg, "mc_n2", (9, 5), const=True)
+    q1 = eg.add(ENode("matmul", (y, n1)), ClassMeta(shape=(4, 5), dtype=torch.float32))
+    q2 = eg.add(ENode("matmul", (y, n2)), ClassMeta(shape=(4, 5), dtype=torch.float32))
+    eg.add(ENode("cat", (q1, q2), (0,)), ClassMeta(shape=(8, 5), dtype=torch.float32))
+
+
+@scenario(["slice_matmul"])
+def slice_of_matmul_pruning(eg: Any) -> None:
+    x = _leaf(eg, "sl_x", (4, 128))
+    w = _leaf(eg, "sl_w", (128, 256), const=True)
+    mm = eg.add(
+        ENode("matmul", (x, w)), ClassMeta(shape=(4, 256), dtype=torch.float32)
+    )
+    eg.add(
+        ENode("slice", (mm,), (1, 0, 32, 1)),
+        ClassMeta(shape=(4, 32), dtype=torch.float32),
+    )
+    # A plain (non-prunable) slice never rewrites.
+    x2 = _leaf(eg, "sl_x2", (4, 128))
+    w2 = _leaf(eg, "sl_w2", (128, 256), const=True)
+    mm2 = eg.add(
+        ENode("matmul", (x2, w2)), ClassMeta(shape=(4, 256), dtype=torch.float32)
+    )
+    eg.add(
+        ENode("slice", (mm2,), (1, 0, 32, 0)),
+        ClassMeta(shape=(4, 32), dtype=torch.float32),
+    )
+    # Wrong axis, out-of-range bounds, and symbolic extents never fire.
+    for name, shapes, attrs in (
+        ("axis", ((4, 128), (128, 256)), (0, 0, 2, 1)),
+        ("bounds", ((4, 128), (128, 256)), (1, 0, 300, 1)),
+        ("empty", ((4, 128), (128, 256)), (1, 8, 8, 1)),
+    ):
+        xs = _leaf(eg, f"sl_{name}_x", shapes[0])
+        ws = _leaf(eg, f"sl_{name}_w", shapes[1], const=True)
+        mms = eg.add(
+            ENode("matmul", (xs, ws)),
+            ClassMeta(shape=(4, shapes[1][1]), dtype=torch.float32),
+        )
+        eg.add(ENode("slice", (mms,), attrs), ClassMeta(shape=(4, 1), dtype=torch.float32))
+    x4 = _leaf(eg, "sl_sym_x", ("B", 128))
+    w4 = _leaf(eg, "sl_sym_w", (128, 256), const=True)
+    mm4 = eg.add(ENode("matmul", (x4, w4)), ClassMeta(shape=("B", 256), dtype=torch.float32))
+    eg.add(
+        ENode("slice", (mm4,), (1, 0, 32, 1)),
+        ClassMeta(shape=("B", 32), dtype=torch.float32),
+    )
+
+
+@scenario(["conv2d_1x1_to_matmul", "conv2d_1x1_bias_to_matmul"])
+def conv2d_1x1_equivalence(eg: Any) -> None:
+    x = _leaf(eg, "cv_x", (2, 8, 5, 7))
+    w = _leaf(eg, "cv_w", (16, 8, 1, 1), const=True)
+    b = _leaf(eg, "cv_b", (16,), const=True)
+    eg.add(
+        ENode("conv2d", (x, w), (1, 1, 0, 0, 1, 1, 1)),
+        ClassMeta(shape=(2, 16, 5, 7), dtype=torch.float32),
+    )
+    eg.add(
+        ENode("conv2d", (x, w, b), (1, 1, 0, 0, 1, 1, 1)),
+        ClassMeta(shape=(2, 16, 5, 7), dtype=torch.float32),
+    )
+    # A 3x3 kernel, a strided conv, and a grouped conv never fire.
+    w3 = _leaf(eg, "cv_w3", (16, 8, 3, 3), const=True)
+    eg.add(
+        ENode("conv2d", (x, w3), (1, 1, 0, 0, 1, 1, 1)),
+        ClassMeta(shape=(2, 16, 5, 7), dtype=torch.float32),
+    )
+    eg.add(
+        ENode("conv2d", (x, w), (2, 1, 0, 0, 1, 1, 1)),
+        ClassMeta(shape=(2, 16, 3, 7), dtype=torch.float32),
+    )
+    eg.add(
+        ENode("conv2d", (x, w), (1, 1, 0, 0, 1, 1, 2)),
+        ClassMeta(shape=(2, 16, 5, 7), dtype=torch.float32),
+    )
+    # Wrong bias extent and unknown extents never fire.
+    bad_bias = _leaf(eg, "cv_bad_b", (7,), const=True)
+    eg.add(
+        ENode("conv2d", (x, w, bad_bias), (1, 1, 0, 0, 1, 1, 1)),
+        ClassMeta(shape=(2, 16, 5, 7), dtype=torch.float32),
+    )
+    x_sym = _leaf(eg, "cv_sym_x", ("N", 8, 5, 7))
+    eg.add(
+        ENode("conv2d", (x_sym, w), (1, 1, 0, 0, 1, 1, 1)),
+        ClassMeta(shape=None),
+    )
 
 
 @scenario(["double_neg"], max_iterations=0)
@@ -1316,3 +1578,33 @@ def test_rust_extension_rejects_unknown_class_ids() -> None:
     assert graph.canonical(cid) == cid
     assert graph.saturate([], 8, 2500) == []
     assert graph.saturate_step([], 2500) is None
+
+
+def test_seeded_fuzz_exercises_every_new_rule() -> None:
+    """The generated tail must actually fire each MKT-205 rule on both engines.
+
+    Without this, a regression in the generator or a rule guard could silently
+    turn the seeded fuzz into a no-op for one of the new rules while both
+    engines stay trivially equal.
+    """
+    new_rules = {
+        "concat_matmul_fuse",
+        "concat_matmul_split",
+        "matmul_concat_fuse",
+        "slice_matmul",
+        "conv2d_1x1_to_matmul",
+        "conv2d_1x1_bias_to_matmul",
+    }
+    fired = {name: set() for name in ["python"] + (["rust"] if HAVE_RS else [])}
+    for seed in range(12):
+        ops = _random_script(seed)
+        for name in fired:
+            engine = _engine(name)
+            _build_from_script(engine, ops)
+            rules = [RULES[rule_name] for rule_name in ALL_RULE_NAMES]
+            triggered = engine.saturate(
+                rules, max_iterations=_PROD_ITERATIONS, node_limit=_PROD_NODE_LIMIT
+            )
+            fired[name].update(rule for rule in triggered if rule in new_rules)
+    for name, rules in fired.items():
+        assert rules == new_rules, (name, sorted(new_rules - rules))

@@ -16,7 +16,7 @@ use crate::fastmap::FastSet;
 use crate::slots::{concrete_shape, Layout};
 
 /// The standard rule names in their canonical application order.
-pub const RULE_NAMES: [&str; 49] = [
+pub const RULE_NAMES: [&str; 55] = [
     "add_zero_right",
     "add_zero_left",
     "sub_zero",
@@ -66,6 +66,12 @@ pub const RULE_NAMES: [&str; 49] = [
     "layout_pushdown_reshape_neg",
     "layout_pushdown_reshape_mul",
     "layout_pushdown_reshape_add",
+    "concat_matmul_fuse",
+    "concat_matmul_split",
+    "matmul_concat_fuse",
+    "slice_matmul",
+    "conv2d_1x1_to_matmul",
+    "conv2d_1x1_bias_to_matmul",
 ];
 
 /// Layout e-nodes the slot map composes.
@@ -170,6 +176,39 @@ pub fn pattern_for(name: &str) -> Option<Pattern> {
         "transpose_matmul_duality" => {
             Pattern::op("transpose", vec![Pattern::op("matmul", vec![x, y])])
         }
+        "concat_matmul_fuse" => Pattern::op(
+            "matmul",
+            vec![
+                Pattern::op("cat", vec![Pattern::var("x"), Pattern::var("y")]),
+                Pattern::op("cat", vec![Pattern::var("wx"), Pattern::var("wy")]),
+            ],
+        ),
+        "concat_matmul_split" => Pattern::op(
+            "add",
+            vec![
+                Pattern::op("matmul", vec![Pattern::var("x"), Pattern::var("wx")]),
+                Pattern::op("matmul", vec![Pattern::var("y"), Pattern::var("wy")]),
+            ],
+        ),
+        "matmul_concat_fuse" => Pattern::op(
+            "cat",
+            vec![
+                Pattern::op("matmul", vec![x.clone(), Pattern::var("w1")]),
+                Pattern::op("matmul", vec![x, Pattern::var("w2")]),
+            ],
+        ),
+        "slice_matmul" => Pattern::op(
+            "slice",
+            vec![Pattern::op(
+                "matmul",
+                vec![Pattern::var("x"), Pattern::var("w")],
+            )],
+        ),
+        "conv2d_1x1_to_matmul" => Pattern::op("conv2d", vec![Pattern::var("x"), Pattern::var("w")]),
+        "conv2d_1x1_bias_to_matmul" => Pattern::op(
+            "conv2d",
+            vec![Pattern::var("x"), Pattern::var("w"), Pattern::var("b")],
+        ),
         _ => return None,
     };
     Some(pattern)
@@ -301,6 +340,50 @@ pub fn apply_layout_node(layout: &Layout, node: &ENode) -> Option<Layout> {
 fn first_node(eg: &EGraph, cid: usize, op: &str) -> Option<ENode> {
     eg.class(cid)
         .and_then(|class| class.nodes.iter().find(|node| node.op == op).cloned())
+}
+
+/// Positional integer attributes of an e-node, or `None` if any is not an int.
+fn int_attrs(node: &ENode) -> Option<Vec<i64>> {
+    node.attrs.iter().map(Attr::as_int).collect()
+}
+
+/// A snapshot of a class's e-nodes in insertion order.
+fn nodes_of(eg: &EGraph, cid: usize) -> Vec<ENode> {
+    eg.class(cid)
+        .map(|class| class.nodes.iter().cloned().collect())
+        .unwrap_or_default()
+}
+
+/// Concrete integer shapes of every listed class, or `None` if any is unknown.
+fn shapes_of(eg: &mut EGraph, ids: &[usize]) -> Option<Vec<Vec<i64>>> {
+    ids.iter().map(|id| concrete(eg, *id)).collect()
+}
+
+/// Dim attribute of the first `cat(first, second)` e-node in `cid`.
+fn cat_dim_for(eg: &mut EGraph, cid: usize, first: usize, second: usize) -> Option<i64> {
+    for node in nodes_of(eg, cid) {
+        if node.op != "cat" || node.args.len() != 2 || node.attrs.len() != 1 {
+            continue;
+        }
+        if eg.find(node.args[0]) != first || eg.find(node.args[1]) != second {
+            continue;
+        }
+        return node.attrs[0].as_int();
+    }
+    None
+}
+
+/// First `matmul(x, w)` e-node in `cid`, or `None`.
+fn first_matmul(eg: &mut EGraph, cid: usize, x: usize, w: usize) -> Option<ENode> {
+    for node in nodes_of(eg, cid) {
+        if node.op != "matmul" || node.args.len() != 2 {
+            continue;
+        }
+        if eg.find(node.args[0]) == x && eg.find(node.args[1]) == w {
+            return Some(node);
+        }
+    }
+    None
 }
 
 /// Absolute `(root class, layout)` of an e-class, or `None`.
@@ -1179,6 +1262,392 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
             }
             None
         }
+        "concat_matmul_fuse" => {
+            let (y, wx, wy) = (
+                subst_get(subst, "y")?,
+                subst_get(subst, "wx")?,
+                subst_get(subst, "wy")?,
+            );
+            let shapes = shapes_of(eg, &[x, y, wx, wy])?;
+            let (sx, sy, swx, swy) = (&shapes[0], &shapes[1], &shapes[2], &shapes[3]);
+            if sx.len() < 2 || sx.len() != sy.len() || swx.len() != 2 || swy.len() != 2 {
+                return None;
+            }
+            if sx[..sx.len() - 1] != sy[..sy.len() - 1] || swx[1] != swy[1] {
+                return None;
+            }
+            if sx[sx.len() - 1] != swx[0] || sy[sy.len() - 1] != swy[0] {
+                return None;
+            }
+            let mut matched = false;
+            for node in nodes_of(eg, cid) {
+                if node.op != "matmul" || node.args.len() != 2 {
+                    continue;
+                }
+                let left = eg.find(node.args[0]);
+                let right = eg.find(node.args[1]);
+                if cat_dim_for(eg, left, x, y) != Some((sx.len() - 1) as i64) {
+                    continue;
+                }
+                if cat_dim_for(eg, right, wx, wy) != Some(0) {
+                    continue;
+                }
+                matched = true;
+                break;
+            }
+            if !matched {
+                return None;
+            }
+            let mx = meta(eg, x);
+            let my = meta(eg, y);
+            let mwx = meta(eg, wx);
+            let mwy = meta(eg, wy);
+            let cid_meta = meta(eg, cid);
+            let mut out_shape = dims_of(&sx[..sx.len() - 1]);
+            out_shape.push(Dim::Int(swx[1]));
+            let mm_x = add_node(
+                eg,
+                "matmul",
+                vec![x, wx],
+                ClassMeta {
+                    shape: Some(out_shape.clone()),
+                    dtype: mx.dtype.clone(),
+                    is_const: mx.is_const && mwx.is_const,
+                    scalar_val: None,
+                },
+            );
+            let mm_y = add_node(
+                eg,
+                "matmul",
+                vec![y, wy],
+                ClassMeta {
+                    shape: Some(out_shape),
+                    dtype: my.dtype.clone(),
+                    is_const: my.is_const && mwy.is_const,
+                    scalar_val: None,
+                },
+            );
+            Some(add_node(eg, "add", vec![mm_x, mm_y], cid_meta))
+        }
+        "concat_matmul_split" => {
+            let (y, wx, wy) = (
+                subst_get(subst, "y")?,
+                subst_get(subst, "wx")?,
+                subst_get(subst, "wy")?,
+            );
+            let shapes = shapes_of(eg, &[x, y, wx, wy])?;
+            let (sx, sy, swx, swy) = (&shapes[0], &shapes[1], &shapes[2], &shapes[3]);
+            if sx.len() < 2 || sx.len() != sy.len() || swx.len() != 2 || swy.len() != 2 {
+                return None;
+            }
+            if sx[..sx.len() - 1] != sy[..sy.len() - 1] || swx[1] != swy[1] {
+                return None;
+            }
+            if sx[sx.len() - 1] != swx[0] || sy[sy.len() - 1] != swy[0] {
+                return None;
+            }
+            let mx = meta(eg, x);
+            let my = meta(eg, y);
+            let mwx = meta(eg, wx);
+            let mwy = meta(eg, wy);
+            let cid_meta = meta(eg, cid);
+            let mut cat_shape = dims_of(&sx[..sx.len() - 1]);
+            cat_shape.push(Dim::Int(sx[sx.len() - 1] + sy[sy.len() - 1]));
+            let cat_x = add_node_attrs(
+                eg,
+                "cat",
+                vec![x, y],
+                vec![Attr::Int((sx.len() - 1) as i64)],
+                ClassMeta {
+                    shape: Some(cat_shape),
+                    dtype: mx.dtype.clone(),
+                    is_const: mx.is_const && my.is_const,
+                    scalar_val: None,
+                },
+            );
+            let cat_w = add_node_attrs(
+                eg,
+                "cat",
+                vec![wx, wy],
+                vec![Attr::Int(0)],
+                ClassMeta {
+                    shape: Some(dims_of(&[swx[0] + swy[0], swx[1]])),
+                    dtype: mwx.dtype.clone(),
+                    is_const: mwx.is_const && mwy.is_const,
+                    scalar_val: None,
+                },
+            );
+            Some(add_node(eg, "matmul", vec![cat_x, cat_w], cid_meta))
+        }
+        "matmul_concat_fuse" => {
+            let (w1, w2) = (subst_get(subst, "w1")?, subst_get(subst, "w2")?);
+            let shapes = shapes_of(eg, &[x, w1, w2])?;
+            let (sx, sw1, sw2) = (&shapes[0], &shapes[1], &shapes[2]);
+            if sx.is_empty() || sw1.len() != 2 || sw2.len() != 2 {
+                return None;
+            }
+            if sw1[0] != sw2[0] || sx[sx.len() - 1] != sw1[0] {
+                return None;
+            }
+            let mut matched = false;
+            for node in nodes_of(eg, cid) {
+                if node.op != "cat" || node.args.len() != 2 || node.attrs.len() != 1 {
+                    continue;
+                }
+                if node.attrs[0].as_int() != Some((sx.len() - 1) as i64) {
+                    continue;
+                }
+                let left = eg.find(node.args[0]);
+                let right = eg.find(node.args[1]);
+                if first_matmul(eg, left, x, w1).is_none() {
+                    continue;
+                }
+                if first_matmul(eg, right, x, w2).is_none() {
+                    continue;
+                }
+                matched = true;
+                break;
+            }
+            if !matched {
+                return None;
+            }
+            let mw1 = meta(eg, w1);
+            let mw2 = meta(eg, w2);
+            let cid_meta = meta(eg, cid);
+            let cat_w = add_node_attrs(
+                eg,
+                "cat",
+                vec![w1, w2],
+                vec![Attr::Int(1)],
+                ClassMeta {
+                    shape: Some(dims_of(&[sw1[0], sw1[1] + sw2[1]])),
+                    dtype: mw1.dtype.clone(),
+                    is_const: mw1.is_const && mw2.is_const,
+                    scalar_val: None,
+                },
+            );
+            Some(add_node(eg, "matmul", vec![x, cat_w], cid_meta))
+        }
+        "slice_matmul" => {
+            let w = subst_get(subst, "w")?;
+            let shapes = shapes_of(eg, &[x, w])?;
+            let (sx, sw) = (&shapes[0], &shapes[1]);
+            if sx.len() < 2 || sw.len() != 2 || sx[sx.len() - 1] != sw[0] {
+                return None;
+            }
+            let mut bounds: Option<(i64, i64, i64)> = None;
+            for node in nodes_of(eg, cid) {
+                if node.op != "slice" || node.args.len() != 1 {
+                    continue;
+                }
+                let Some(attrs) = int_attrs(&node) else {
+                    continue;
+                };
+                if attrs.len() != 4 || attrs[3] != 1 {
+                    continue;
+                }
+                let child = eg.find(node.args[0]);
+                if first_matmul(eg, child, x, w).is_none() {
+                    continue;
+                }
+                bounds = Some((attrs[0], attrs[1], attrs[2]));
+                break;
+            }
+            let (axis, start, end) = bounds?;
+            if axis != (sx.len() - 1) as i64 || !(0 <= start && start < end && end <= sw[1]) {
+                return None;
+            }
+            let mx = meta(eg, x);
+            let mw = meta(eg, w);
+            let cid_meta = meta(eg, cid);
+            let sliced = add_node_attrs(
+                eg,
+                "slice",
+                vec![w],
+                vec![Attr::Int(1), Attr::Int(start), Attr::Int(end), Attr::Int(0)],
+                ClassMeta {
+                    shape: Some(dims_of(&[sw[0], end - start])),
+                    dtype: mw.dtype.clone(),
+                    is_const: mw.is_const,
+                    scalar_val: None,
+                },
+            );
+            Some(add_node(
+                eg,
+                "matmul",
+                vec![x, sliced],
+                ClassMeta {
+                    shape: cid_meta.shape,
+                    dtype: mx.dtype.clone(),
+                    is_const: false,
+                    scalar_val: None,
+                },
+            ))
+        }
+        "conv2d_1x1_to_matmul" => conv1x1_to_matmul(eg, cid, subst, false),
+        "conv2d_1x1_bias_to_matmul" => conv1x1_to_matmul(eg, cid, subst, true),
         _ => None,
     }
+}
+
+/// `1x1 conv2d` on `[B, C, H, W]` as a channel matmul plus layout.
+///
+/// Only the pointwise case is this rewrite: kernel `1x1`, unit stride, zero
+/// padding, unit dilation, one group, and concrete extents. The chain is
+/// `reshape -> transpose -> matmul -> (bias add) -> reshape -> permute`, so the
+/// output stays channels-first `[B, O, H, W]`.
+fn conv1x1_to_matmul(eg: &mut EGraph, cid: usize, subst: &Subst, biased: bool) -> Option<usize> {
+    let x = eg.find(subst_get(subst, "x")?);
+    let w = eg.find(subst_get(subst, "w")?);
+    let args: Vec<usize> = if biased {
+        vec![x, w, eg.find(subst_get(subst, "b")?)]
+    } else {
+        vec![x, w]
+    };
+    let mut attrs: Option<Vec<i64>> = None;
+    for node in nodes_of(eg, cid) {
+        if node.op != "conv2d" || node.args.len() != args.len() {
+            continue;
+        }
+        let canonical: Vec<usize> = node.args.iter().map(|arg| eg.find(*arg)).collect();
+        if canonical != args {
+            continue;
+        }
+        attrs = int_attrs(&node);
+        if attrs.as_ref().map(Vec::len) != Some(7) {
+            return None;
+        }
+        break;
+    }
+    let attrs = attrs?;
+    if attrs[..7] != [1, 1, 0, 0, 1, 1, 1] {
+        return None;
+    }
+    let shapes = shapes_of(eg, &[x, w])?;
+    let (sx, sw) = (&shapes[0], &shapes[1]);
+    if sx.len() != 4 || sw.len() != 4 {
+        return None;
+    }
+    let (batch, channels, height, width) = (sx[0], sx[1], sx[2], sx[3]);
+    let (out_channels, in_channels, kernel_h, kernel_w) = (sw[0], sw[1], sw[2], sw[3]);
+    if kernel_h != 1 || kernel_w != 1 || in_channels != channels {
+        return None;
+    }
+    let mx = meta(eg, x);
+    let mw = meta(eg, w);
+    let combined_const = if biased {
+        let b = eg.find(subst_get(subst, "b")?);
+        let sb = concrete(eg, b)?;
+        if sb != [out_channels] {
+            return None;
+        }
+        mx.is_const && mw.is_const && meta(eg, b).is_const
+    } else {
+        mx.is_const && mw.is_const
+    };
+    let spatial = height * width;
+    let cid_meta = meta(eg, cid);
+    let x_rows = add_node_attrs(
+        eg,
+        "reshape",
+        vec![x],
+        vec![tuple_attr_dims(dims_of(&[batch, channels, spatial]))],
+        ClassMeta {
+            shape: Some(dims_of(&[batch, channels, spatial])),
+            dtype: mx.dtype.clone(),
+            is_const: mx.is_const,
+            scalar_val: None,
+        },
+    );
+    let x_t = add_node_attrs(
+        eg,
+        "transpose",
+        vec![x_rows],
+        vec![Attr::Int(1), Attr::Int(2)],
+        ClassMeta {
+            shape: Some(dims_of(&[batch, spatial, channels])),
+            dtype: mx.dtype.clone(),
+            is_const: mx.is_const,
+            scalar_val: None,
+        },
+    );
+    let w_rows = add_node_attrs(
+        eg,
+        "reshape",
+        vec![w],
+        vec![tuple_attr_dims(dims_of(&[out_channels, in_channels]))],
+        ClassMeta {
+            shape: Some(dims_of(&[out_channels, in_channels])),
+            dtype: mw.dtype.clone(),
+            is_const: mw.is_const,
+            scalar_val: None,
+        },
+    );
+    let w_t = add_node_attrs(
+        eg,
+        "transpose",
+        vec![w_rows],
+        vec![Attr::Int(0), Attr::Int(1)],
+        ClassMeta {
+            shape: Some(dims_of(&[in_channels, out_channels])),
+            dtype: mw.dtype.clone(),
+            is_const: mw.is_const,
+            scalar_val: None,
+        },
+    );
+    let mm = add_node(
+        eg,
+        "matmul",
+        vec![x_t, w_t],
+        ClassMeta {
+            shape: Some(dims_of(&[batch, spatial, out_channels])),
+            dtype: mx.dtype.clone(),
+            is_const: combined_const,
+            scalar_val: None,
+        },
+    );
+    let mut current = mm;
+    if biased {
+        let bias = eg.find(subst_get(subst, "b")?);
+        current = add_node(
+            eg,
+            "add",
+            vec![mm, bias],
+            ClassMeta {
+                shape: Some(dims_of(&[batch, spatial, out_channels])),
+                dtype: mx.dtype.clone(),
+                is_const: combined_const,
+                scalar_val: None,
+            },
+        );
+    }
+    let shaped = add_node_attrs(
+        eg,
+        "reshape",
+        vec![current],
+        vec![tuple_attr_dims(dims_of(&[
+            batch,
+            height,
+            width,
+            out_channels,
+        ]))],
+        ClassMeta {
+            shape: Some(dims_of(&[batch, height, width, out_channels])),
+            dtype: mx.dtype.clone(),
+            is_const: combined_const,
+            scalar_val: None,
+        },
+    );
+    Some(add_node_attrs(
+        eg,
+        "permute",
+        vec![shaped],
+        vec![tuple_attr(vec![0, 3, 1, 2])],
+        ClassMeta {
+            shape: cid_meta.shape,
+            dtype: cid_meta.dtype,
+            is_const: cid_meta.is_const,
+            scalar_val: cid_meta.scalar_val,
+        },
+    ))
 }

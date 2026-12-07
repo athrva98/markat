@@ -35,6 +35,22 @@ All notable changes to Markat are documented here. This project follows
   immediately.
 
 ### Added
+- Extended tensor-contraction, slice/concat, and `1x1`-conv algebraic ruleset.
+  The e-graph lifts two-operand `torch.einsum` matrix contractions, `torch.cat`
+  (lowered to a binary cat chain), static `getitem` slices, `split`/`chunk`
+  component projections, and functional `F.conv2d`, and adds verified rules in
+  both engines: concat-matmul fusion and fission
+  (`cat([X, Y], -1) @ cat([Wx; Wy], 0) <-> X @ Wx + Y @ Wy`), matmul-concat
+  horizontal fusion (`cat([X @ W1, X @ W2], -1) -> X @ cat([W1, W2], -1)`),
+  single-consumer slice-of-matmul dead-output pruning
+  (`(X @ W)[..., a:b] -> X @ W[:, a:b]`), and the `1x1` conv channel-matmul
+  equivalence. Both concat/matmul spellings are added as equalities; the
+  deterministic work-unit extraction chooses fuse or split from the priced
+  e-nodes. Slice pruning needs a static single-axis slice and exactly one FX
+  consumer. `(X @ W)[:, :32]` with `W = [128, 256]` slices the weight to
+  `[128, 32]` at compile time, cutting the emitted contraction and weight bytes
+  8x (measured and asserted in `tests/test_slice_pruning.py`). The Rust rule
+  ports keep the identical guards, order, and node sequence.
 - Isomorphic block-template hashing and hierarchical equality saturation.
   Module-stack instances (`blocks.0` ... `blocks.L-1`, `encoder_layer_N`,
   `layerN.M`, `stages.N.blocks.M`) are detected from FX module-scope
