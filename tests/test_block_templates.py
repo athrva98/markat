@@ -235,6 +235,31 @@ class _GatedMLPStack(nn.Module):
         return x
 
 
+class _FanoutBlock(nn.Module):
+    """A boundary input consumed twice at argument position zero (MKT-207).
+
+    The fan-out makes the input's outgoing adjacency carry two edges tagged
+    ``arg.0``, so the isomorphism signature sort meets two pairs whose first
+    elements are equal and must never fall back to comparing the identities.
+    """
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        first = torch.relu(x)
+        second = torch.relu(x)
+        return first + second
+
+
+class _FanoutStack(nn.Module):
+    def __init__(self, count: int = 2) -> None:
+        super().__init__()
+        self.blocks = nn.ModuleList([_FanoutBlock() for _ in range(count)])
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        for block in self.blocks:
+            x = block(x)
+        return x
+
+
 def _graph(model: nn.Module, *inputs: torch.Tensor) -> fx.GraphModule:
     gm = ingest_model(model.eval(), example_inputs=inputs)
     propagate_metadata(gm, inputs)
@@ -550,6 +575,98 @@ def test_isomorphism_requires_equal_digest_histogram_and_structure() -> None:
     tampered = copy.copy(views[1])
     tampered.colors = {key: "same" for key in tampered.colors}
     assert _isomorphic(views[0], tampered) is None
+
+
+class _OpaqueViewKey:
+    """A view identity with no ordering, like ``_Port``.
+
+    ``_isomorphic`` signature pairs map neighbours onto ``fx.Node`` *and*
+    ``_Port`` identities; neither is contractually orderable. On runtimes
+    whose ``fx.Node`` carries no ``__lt__`` (the OmniDetect field runtime,
+    MKT-207) the same-position fan-out raised ``TypeError: '<' not supported
+    between instances of 'Node' and 'Node'``. This stand-in strips the
+    accidental C-level ordering modern torch attaches to ``fx.Node`` so the
+    position-only contract is pinned on every runtime.
+    """
+
+    __slots__ = ("name",)
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    def __repr__(self) -> str:
+        return self.name
+
+
+def test_isomorphic_sorts_signature_pairs_by_position_and_colour_only() -> None:
+    """MKT-207: same-position fan-out edges sort structurally, never by identity.
+
+    The view mirrors a block whose boundary value feeds two internal
+    consumers at ``arg.0``; the search order checks the fan-out source last,
+    so ``_left_signature`` sorts two same-position pairs whose second
+    elements are already-mapped opaque identities. The key is the argument
+    position plus the neighbour's structural colour — opaque identities are
+    never compared.
+    """
+
+    def _view(names: tuple[str, str, str, str]) -> _InstanceView:
+        source, first, second, join = (_OpaqueViewKey(name) for name in names)
+        return _InstanceView(
+            instance=BlockInstance(
+                scope="blocks.0",
+                order=0,
+                nodes=(),
+                boundary_inputs=(),
+                boundary_outputs=(),
+            ),
+            labels={},
+            incoming={
+                source: [],
+                first: [("arg.0", source)],
+                second: [("arg.0", source)],
+                join: [("arg.0", first), ("arg.1", second)],
+            },
+            outgoing={
+                source: [("arg.0", first), ("arg.0", second)],
+                first: [("arg.0", join)],
+                second: [("arg.1", join)],
+                join: [],
+            },
+            ports={},
+            order=(first, second, join, source),
+            colors={key: "c" * 64 for key in (source, first, second, join)},
+            digest="d" * 64,
+        )
+
+    alignment = _isomorphic(
+        _view(("x", "a", "b", "c")), _view(("x'", "a'", "b'", "c'"))
+    )
+    assert alignment is not None
+    left_to_right, right_to_left = alignment
+    assert len(left_to_right) == 4
+    assert len(right_to_left) == 4
+
+
+def test_isomorphic_and_template_extraction_survive_same_position_fanout() -> None:
+    """MKT-207 integration: template extraction on a same-position fan-out.
+
+    Discovery, the WL digest, the isomorphism proof, and grouping must all
+    run without comparing ``fx.Node`` objects when the block's boundary input
+    fans out to two consumers at ``arg.0``.
+    """
+    graph = _graph(_FanoutStack(2))
+    views = _collect_views(graph)
+    assert len(views) == 2
+
+    alignment = _isomorphic(views[0], views[1])
+    assert alignment is not None
+    left_to_right, right_to_left = alignment
+    assert set(left_to_right) == set(views[0].order)
+    assert set(right_to_left) == set(views[1].order)
+
+    groups = discover_block_templates(graph)
+    assert len(groups) == 1
+    assert [instance.order for instance in groups[0].instances] == [0, 1]
 
 
 def test_recipe_rejects_unprovenanced_new_constants() -> None:
