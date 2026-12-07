@@ -60,9 +60,20 @@ class BlockSparseAttention(nn.Module):
 
         assert analysis.kv_block_indices is not None
         self.k_max = int(analysis.kv_block_indices.shape[1])
-        self.register_buffer("kv_block_indices", analysis.kv_block_indices.clone())
+        # The mask analysis materializes its block-CSR schedule on CPU; a module
+        # carved out of a GraphModule that already lives on another device must
+        # not keep CPU buffers next to device-resident projections -- ShapeProp,
+        # ONNX constant folding, and SDPA all crash on the device mismatch
+        # (MKT-209).
+        device = self.q_proj.weight.device
+        self.register_buffer(
+            "kv_block_indices", analysis.kv_block_indices.clone().to(device=device)
+        )
         if analysis.local_additive_mask is not None:
-            self.register_buffer("local_additive_mask", analysis.local_additive_mask.clone())
+            self.register_buffer(
+                "local_additive_mask",
+                analysis.local_additive_mask.clone().to(device=device),
+            )
         else:
             self.local_additive_mask = None
 
@@ -151,15 +162,17 @@ class BlockSparseAttention(nn.Module):
         else:
             # Broadcast local mask [1, 1, N_q, B_q, span_kv] across heads -> [1, H * N_q, B_q, span_kv]
             lmask = (
-                self.local_additive_mask.to(dtype=q_flat.dtype)
+                self.local_additive_mask.to(dtype=q_flat.dtype, device=q_flat.device)
                 .expand(1, self.num_heads, self.nq, self.block_q, span_kv)
                 .reshape(1, self.num_heads * self.nq, self.block_q, span_kv)
             )
             out_blk = F.scaled_dot_product_attention(q_flat, k_flat, v_flat, attn_mask=lmask)
 
-        # [B, H, N_q, B_q, Dh] -> [B, N_q * B_q, E]
+        # [B, H, N_q, B_q, Dh] -> [B, N_q * B_q, E]. Reshape (not view): the
+        # CUDA SDPA kernels may return a permuted-stride output, where a view
+        # of the merged head dimension is not expressible (MKT-209).
         out_merged = (
-            out_blk.view(bsz, self.num_heads, self.nq, self.block_q, self.head_dim)
+            out_blk.reshape(bsz, self.num_heads, self.nq, self.block_q, self.head_dim)
             .permute(0, 2, 3, 1, 4)
             .reshape(bsz, self.nq * self.block_q, self.embed_dim)
         )
@@ -285,6 +298,16 @@ class BlockSparseSDPAFunction(nn.Module):
             k = k.unsqueeze(0)
             v = v.unsqueeze(0)
 
+        # This module carries no parameters, so its block-CSR schedule buffers
+        # materialize on CPU at construction and must follow the runtime query
+        # device: SDPA rejects an attn_mask on a different device, and export /
+        # shape propagation match buffers against the executing device (MKT-209).
+        # ``.to`` returns the same tensor when the device already matches, so
+        # the unconditional relocation is a no-op store on the hot path.
+        self.kv_block_indices = self.kv_block_indices.to(device=q.device)
+        if self.local_additive_mask is not None:
+            self.local_additive_mask = self.local_additive_mask.to(device=q.device)
+
         bsz, heads, sq, head_dim = q.shape
         skv = k.shape[2]
         if sq != self.seq_q or skv != self.seq_kv:
@@ -315,7 +338,7 @@ class BlockSparseSDPAFunction(nn.Module):
             out_blk = F.scaled_dot_product_attention(q_flat, k_flat, v_flat, scale=self.scale)
         else:
             lmask = (
-                self.local_additive_mask.to(dtype=q_flat.dtype)
+                self.local_additive_mask.to(dtype=q_flat.dtype, device=q_flat.device)
                 .expand(1, heads, self.nq, self.block_q, span_kv)
                 .reshape(1, heads * self.nq, self.block_q, span_kv)
             )
@@ -323,7 +346,10 @@ class BlockSparseSDPAFunction(nn.Module):
                 q_flat, k_flat, v_flat, attn_mask=lmask, scale=self.scale
             )
 
-        out = out_blk.view(bsz, heads, self.nq * self.block_q, head_dim)
+        # Reshape (not view): the CUDA SDPA kernels may return a
+        # permuted-stride output, where the merged-head view is not
+        # expressible (MKT-209).
+        out = out_blk.reshape(bsz, heads, self.nq * self.block_q, head_dim)
         out = out[:, :, :sq, :] if pad_q > 0 else out
         return out.squeeze(0) if squeeze_3d else out
 

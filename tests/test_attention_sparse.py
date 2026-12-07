@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pytest
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -17,6 +18,21 @@ def _struct_only_config() -> SimplificationConfig:
         structural=StructuralConfig(enabled=True, block_size_q=32, block_size_kv=32, min_block_sparsity=0.25),
         quantization=QuantizationConfig(enabled=False),
     )
+
+
+def _device_params() -> list[str]:
+    """Devices the buffer-device contract is parametrized over.
+
+    Same dynamic-list pattern as the engine parametrization in
+    ``test_block_templates.py``: the cuda param is appended only when a CUDA
+    device exists. No skip markers -- on CPU-only CI the cpu param still pins
+    the device-following contract, and on a CUDA host the cuda param
+    reproduces the field runtime failure.
+    """
+    devices = ["cpu"]
+    if torch.cuda.is_available():
+        devices.append("cuda")
+    return devices
 
 
 def test_mha_block_diagonal_mask_specializes_to_block_sparse() -> None:
@@ -170,3 +186,59 @@ def test_runtime_calibrated_mask_discovery_and_dynamic_seq_fallback() -> None:
         q2 = torch.randn(2, 4, 64, 16)
         out_fallback = fgm(q2, q2, q2)
         assert out_fallback.shape == (2, 4, 64, 16)
+
+
+# ---------------------------------------------------------------------------
+# MKT-209: specialized buffers must follow the module's device
+# ---------------------------------------------------------------------------
+
+
+def _sliding_window_mask(seq_len: int = 192, window: int = 20) -> torch.Tensor:
+    """Additive MHA mask (0 keep, -inf masked) with partial active tiles."""
+    idx = torch.arange(seq_len)
+    dist = (idx.unsqueeze(1) - idx.unsqueeze(0)).abs()
+    return torch.where(
+        dist <= window, torch.zeros(seq_len, seq_len), torch.full((seq_len, seq_len), float("-inf"))
+    )
+
+
+@pytest.mark.parametrize("device", _device_params())
+def test_specialized_block_sparse_buffers_follow_module_device(device: str) -> None:
+    """MKT-209: specialize must place every created buffer on the module's device.
+
+    The mask analysis materializes its block-CSR schedule on CPU; a
+    BlockSparseAttention carved out of a GraphModule that already lives on
+    another device (field runtime: CUDA) used to register those CPU tensors as
+    buffers next to device-resident projections, so ShapeProp and ONNX
+    constant folding crashed with a cuda-vs-cpu mismatch ("attn_bias is on
+    cpu"). The cpu param pins the device-following contract on CPU-only CI.
+    """
+    torch.manual_seed(11)
+    dev = torch.device(device)
+    seq_len = 192
+
+    class SlidingWindowMHA(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.mha = nn.MultiheadAttention(embed_dim=64, num_heads=4, batch_first=True)
+            self.register_buffer("mask", _sliding_window_mask(seq_len))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            out, _ = self.mha(x, x, x, attn_mask=self.mask, need_weights=False)
+            return out
+
+    model = SlidingWindowMHA().eval().to(dev)
+    x = torch.randn(2, seq_len, 64, device=dev)
+    gm, report = markat.simplify(model, example_inputs=x, config=_struct_only_config())
+
+    bs_mods = [mod for mod in gm.modules() if isinstance(mod, BlockSparseAttention)]
+    assert len(bs_mods) == 1
+    for mod in bs_mods:
+        param_dev = mod.q_proj.weight.device
+        assert param_dev.type == dev.type
+        for name in ("kv_block_indices", "local_additive_mask"):
+            buf = getattr(mod, name)
+            assert buf is not None
+            assert buf.device == param_dev
+    with torch.no_grad():
+        assert torch.allclose(model(x), gm(x), atol=1e-5)
