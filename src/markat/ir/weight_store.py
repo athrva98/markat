@@ -113,8 +113,10 @@ def _seed_module_references(model: nn.Module, memo: dict[int, Any]) -> None:
     'module' object`` (MKT-208). A module object is a process-global
     singleton, so the only sound "copy" is the reference itself; seeding the
     memo forces ``deepcopy`` to reuse it. Config trees nest such references
-    inside plain containers, so the walk recurses through those, guarded
-    against reference cycles. Every other value is left to ``deepcopy``.
+    inside plain containers and generic config objects (OmegaConf nodes,
+    ``SimpleNamespace``, dataclass instances), so the walk recurses through
+    those, guarded against reference cycles. Every other value is left to
+    ``deepcopy``.
     """
     seen: set[int] = set()
     stack: list[Any] = [vars(module) for module in model.modules()]
@@ -122,6 +124,10 @@ def _seed_module_references(model: nn.Module, memo: dict[int, Any]) -> None:
         value = stack.pop()
         if isinstance(value, ModuleType):
             memo[id(value)] = value
+        elif isinstance(value, (nn.Module, torch.Tensor)):
+            # Submodules are covered by ``model.modules()``; tensors carry no
+            # config state to scan.
+            continue
         elif isinstance(value, dict):
             if id(value) in seen:
                 continue
@@ -134,6 +140,14 @@ def _seed_module_references(model: nn.Module, memo: dict[int, Any]) -> None:
                 continue
             seen.add(id(value))
             stack.extend(value)
+        else:
+            # Config namespaces (OmegaConf nodes, ``SimpleNamespace``,
+            # dataclass instances) nest module references inside their
+            # instance ``__dict__``; walk it with the same cycle guard
+            # (primitives and ``__slots__``-only objects have none).
+            attrs = getattr(value, "__dict__", None)
+            if isinstance(attrs, dict):
+                stack.append(attrs)
 
 
 def cow_clone(model: nn.Module) -> nn.Module:

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -64,6 +66,14 @@ class _TinyNet(nn.Module):
 class _NoParams(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return x + 1.0
+
+
+@dataclass
+class _ConfigDataclass:
+    """Reviewer-probe shape: a dataclass config nesting a module reference."""
+
+    builder: object
+    limit: int = 0
 
 
 class _SmoothBlock(nn.Module):
@@ -352,6 +362,55 @@ def test_cow_clone_covers_nested_module_refs_and_parameter_free_modules() -> Non
     assert not share_storage(owned.lin.weight, source.lin.weight)
     with torch.no_grad():
         assert torch.equal(owned.lin.weight, source.lin.weight)
+
+
+def test_cow_clone_covers_module_refs_in_generic_config_objects() -> None:
+    """MKT-208 review follow-up: namespaces and dataclasses nest module refs.
+
+    Hydra/Lightning config trees also nest module references inside generic
+    objects (``SimpleNamespace``, dataclass instances), so the attribute walk
+    must descend into their instance ``__dict__``. A reference reached from
+    two places must resolve to one shared object in the clone (memo identity).
+    """
+    model = _NoParams().eval()
+    model.namespace_config = SimpleNamespace(builder=torch.nn, limit=3)  # type: ignore[attr-defined]
+    model.dataclass_config = _ConfigDataclass(builder=torch.nn.functional, limit=7)  # type: ignore[attr-defined]
+    # One module object referenced from two places inside one container.
+    model.shared_config = SimpleNamespace(first=torch.nn, second=torch.nn)  # type: ignore[attr-defined]
+    assert parameter_storage_bytes(model) == 0
+
+    clone = cow_clone(model)
+
+    # The containers are copied; the module references inside are shared.
+    assert clone.namespace_config is not model.namespace_config  # type: ignore[attr-defined]
+    assert clone.namespace_config.builder is torch.nn  # type: ignore[attr-defined]
+    assert clone.namespace_config.limit == 3  # type: ignore[attr-defined]
+    assert clone.dataclass_config is not model.dataclass_config  # type: ignore[attr-defined]
+    assert clone.dataclass_config.builder is torch.nn.functional  # type: ignore[attr-defined]
+    assert clone.dataclass_config.limit == 7  # type: ignore[attr-defined]
+    assert clone.shared_config.first is clone.shared_config.second  # type: ignore[attr-defined]
+    assert torch.equal(model(torch.zeros(2)), clone(torch.zeros(2)))
+
+
+def test_cow_clone_covers_module_refs_inside_set_attributes() -> None:
+    """MKT-208 review follow-up: direct test for the set/frozenset walk arm.
+
+    A set attribute holding module references must clone without pickling,
+    and the cloned set must hold the same module objects.
+    """
+    model = _NoParams().eval()
+    model.set_config = {torch.nn, torch.nn.functional}  # type: ignore[attr-defined]
+    model.frozen_config = frozenset({torch.nn})  # type: ignore[attr-defined]
+    assert parameter_storage_bytes(model) == 0
+
+    clone = cow_clone(model)
+
+    assert clone.set_config is not model.set_config  # type: ignore[attr-defined]
+    # Membership is identity for module objects: the clone's set holds the
+    # same module objects, each mapped through one memo entry.
+    assert clone.set_config == {torch.nn, torch.nn.functional}  # type: ignore[attr-defined]
+    assert clone.frozen_config == frozenset({torch.nn})  # type: ignore[attr-defined]
+    assert torch.equal(model(torch.zeros(2)), clone(torch.zeros(2)))
 
 
 def test_buffer_mutation_requires_and_respects_materialization() -> None:
