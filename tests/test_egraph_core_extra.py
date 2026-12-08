@@ -130,7 +130,7 @@ def test_extract_best_ignores_stale_non_root_class_entries() -> None:
     stale = y if root == x else x
     eg.classes[stale] = EClass(id=stale, nodes=set(), meta=ClassMeta())
 
-    best = eg.extract_best(lambda enode, graph: 1.0)
+    best = eg.extract_best(lambda enode, graph: 1.0, budget_seconds=1.0)
     assert set(best) == {root}
 
 

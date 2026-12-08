@@ -398,7 +398,10 @@ class EGraphEngine:
         return triggered
 
     def extract_best(
-        self, node_cost_fn: Any, roots: Any = None
+        self,
+        node_cost_fn: Any,
+        roots: Any = None,
+        budget_seconds: float | None = None,
     ) -> dict[int, tuple[float, ENode]]:
         """Extract the minimum-cost acyclic DAG (MKT-203).
 
@@ -408,13 +411,16 @@ class EGraphEngine:
         when the extension is active. Annotation is shared with the reference
         engine and the tree fast path is mirrored; both engines run the same
         deterministic algorithm over the same island, so a completed exact
-        search selects the same e-nodes. The native solver's fallback budget is
-        wall-clock while the reference uses process CPU time, so under host load
-        the native search can fall back to the deterministic greedy heuristic
-        earlier and report ``mode="greedy"``/``exact=False``; that result is
-        valid but can differ from the reference selection.
+        search selects the same e-nodes. ``budget_seconds=None`` keeps the
+        product default; tests pin an explicit budget so a loaded host can
+        never starve the exact search into the greedy fallback (MKT-217). The
+        native solver's fallback budget is wall-clock while the reference uses
+        process CPU time, so under host load the native search can fall back to
+        the deterministic greedy heuristic earlier and report
+        ``mode="greedy"``/``exact=False``; that result is valid but can differ
+        from the reference selection.
         """
-        from markat.egraph.extract import Solution, extract_best
+        from markat.egraph.extract import EXACT_BUDGET_SECONDS, Solution, extract_best
 
         self._ensure_synced()
 
@@ -437,7 +443,13 @@ class EGraphEngine:
                 0,
             )
 
-        return extract_best(self, node_cost_fn, roots, solver=solver)
+        return extract_best(
+            self,
+            node_cost_fn,
+            roots,
+            solver=solver,
+            budget_seconds=EXACT_BUDGET_SECONDS if budget_seconds is None else budget_seconds,
+        )
 
 
 def make_egraph() -> EGraph | EGraphEngine:

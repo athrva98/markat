@@ -150,8 +150,8 @@ def test_fixed_selection_cost_prices_the_spliced_artifact_at_endpoints() -> None
         return cost_fn
 
     # The typical-optimal and endpoint-optimal selections differ.
-    typical_selection = eg.extract_best(cost_at(4))
-    endpoint_selection = eg.extract_best(cost_at(8))
+    typical_selection = eg.extract_best(cost_at(4), budget_seconds=1.0)
+    endpoint_selection = eg.extract_best(cost_at(8), budget_seconds=1.0)
     assert typical_selection[eg.find(post_root)][1].op == "cheap_typical"
     assert endpoint_selection[eg.find(post_root)][1].op == "cheap_endpoint"
 

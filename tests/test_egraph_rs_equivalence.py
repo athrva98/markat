@@ -1432,7 +1432,7 @@ def test_extract_best_is_engine_equivalent() -> None:
     for name in ENGINE_NAMES:
         eg = _engine(name)
         root = _build(eg)
-        best = eg.extract_best(cost)
+        best = eg.extract_best(cost, budget_seconds=1.0)
         selections[name] = (best[eg.find(root)][0], best[eg.find(root)][1].op)
     reference = selections["python"]
     for name, value in selections.items():

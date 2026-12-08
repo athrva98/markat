@@ -30,7 +30,6 @@ import torch
 from markat.egraph import _rs_bridge
 from markat.egraph.core import ClassMeta, EGraph, ENode
 from markat.egraph.extract import (
-    EXACT_BUDGET_SECONDS,
     MAX_EXACT_NODES,
     Island,
     _Node,
@@ -306,7 +305,9 @@ def test_tree_extraction_double_counts_a_shared_projection() -> None:
         f"dup{i}" for i in range(10)
     }
 
-    entries, solution = extract_best_with_stats(eg, _fanout_costs, roots=[root])
+    entries, solution = extract_best_with_stats(
+        eg, _fanout_costs, roots=[root], budget_seconds=1.0
+    )
     assert solution.mode == "exact"
     assert solution.exact is True
     assert solution.total == 119.0
@@ -321,7 +322,9 @@ def test_shared_e_class_is_costed_once() -> None:
     """Summing the emitted e-node costs equals the shared cost, not the fanout."""
     eg = EGraph()
     root, shared, consumers = _fanout_graph(eg, 10)
-    entries, solution = extract_best_with_stats(eg, _fanout_costs, roots=[root])
+    entries, solution = extract_best_with_stats(
+        eg, _fanout_costs, roots=[root], budget_seconds=1.0
+    )
 
     emitted = sum(_fanout_costs(enode, eg) for _, enode in entries.values())
     assert emitted == 119.0 == solution.total
@@ -365,7 +368,9 @@ def test_nested_root_is_shared_and_solved_as_a_dag(engine: str) -> None:
         island.class_ids.index(s),
     }
 
-    entries, solution = extract_best_with_stats(eg, _nested_root_costs, roots=[a, s])
+    entries, solution = extract_best_with_stats(
+        eg, _nested_root_costs, roots=[a, s], budget_seconds=1.0
+    )
     assert solution.mode != "tree"
     assert solution.exact is True
     assert solution.total == 3.0
@@ -376,6 +381,34 @@ def test_nested_root_is_shared_and_solved_as_a_dag(engine: str) -> None:
 
 
 @pytest.mark.parametrize("engine", ENGINE_NAMES)
+def test_engine_extract_best_method_threads_an_explicit_budget(engine: str) -> None:
+    """The engine ``extract_best`` kwarg pins the budget (MKT-217).
+
+    The nested-root island needs a second expansion (its Lagrangian bound is
+    below the tree incumbent), so a starved real-clock default budget demoted
+    CI's run to greedy (``mode='greedy', exact=False, expansions=2``). A
+    generous explicit budget must complete the exact search on both engines,
+    and a zero budget must take the documented greedy fallback deterministically
+    (the native solver is wall-clock based, so an unstarvable CI run needs the
+    explicit allowance, not the default).
+    """
+    eg = _engine(engine)
+    a, s = _nested_root_graph(eg)
+
+    generous = eg.extract_best(
+        _nested_root_costs, roots=[a, s], budget_seconds=1.0
+    )
+    assert generous[eg.find(a)][0] == 3.0
+    assert generous[eg.find(a)][1].op == "inner"
+
+    starved_solution = solve_island(
+        build_island(eg, _nested_root_costs, [a, s]), budget_seconds=0.0
+    )
+    assert starved_solution.mode == "greedy"
+    assert starved_solution.exact is False
+
+
+@pytest.mark.parametrize("engine", ENGINE_NAMES)
 def test_diamond_is_globally_minimal_and_proved_by_exhaustion(engine: str) -> None:
     eg = _engine(engine)
     root, left, right, shared = _diamond_graph(eg)
@@ -383,7 +416,9 @@ def test_diamond_is_globally_minimal_and_proved_by_exhaustion(engine: str) -> No
     oracle = _brute_force_cost(island)
     assert oracle == 12.0
 
-    entries, solution = extract_best_with_stats(eg, _diamond_costs, roots=[root])
+    entries, solution = extract_best_with_stats(
+        eg, _diamond_costs, roots=[root], budget_seconds=1.0
+    )
     assert solution.mode == "exact" and solution.exact is True
     assert solution.total == oracle
     assert entries[root][0] == oracle
@@ -560,7 +595,7 @@ def test_greedy_fallback_is_deterministic_and_reports_its_gap() -> None:
         ],
         (3,),
     )
-    exact = solve_island(island)
+    exact = solve_island(island, budget_seconds=1.0)
     assert exact.mode == "exact"
     assert exact.total == 11.0
     assert exact.greedy_total == 12.0
@@ -597,7 +632,7 @@ def test_greedy_cycle_refusal_keeps_the_tree_selection() -> None:
     solution = solve_island(island, max_exact_nodes=0)
     assert solution.mode == "greedy"
     assert solution.total == solution.greedy_total == 21.0
-    exact = solve_island(island)
+    exact = solve_island(island, budget_seconds=1.0)
     assert exact.total == 12.0
     assert exact.total < solution.total
 
@@ -650,7 +685,7 @@ def test_five_hundred_candidate_nodes_solve_exactly() -> None:
     island = build_island(eg, _indexed_diamond_costs, roots)
     assert len(island.nodes) == 496
     assert len(island.nodes) <= MAX_EXACT_NODES
-    solution = solve_island(island)
+    solution = solve_island(island, budget_seconds=1.0)
     assert solution.mode == "exact"
     assert solution.exact is True
     assert solution.total == 62.0 * 12.0
@@ -664,7 +699,7 @@ def test_single_connected_component_above_the_size_gate_uses_greedy() -> None:
     assert len(island.nodes) == 502
     assert len(_components(island)) == 1
 
-    solution = solve_island(island)
+    solution = solve_island(island, budget_seconds=1.0)
     assert solution.mode == "greedy"
     assert solution.exact is False
     assert solution.total == solution.greedy_total
@@ -696,12 +731,12 @@ def test_chained_islands_under_five_hundred_nodes_solve_exact(
 
     if engine == "rust":
         selection, mode, exact, total, bound, greedy_total = _rust_solve(
-            island, EXACT_BUDGET_SECONDS, MAX_EXACT_NODES
+            island, 1.0, MAX_EXACT_NODES
         )
-        ref = solve_island(island)
+        ref = solve_island(island, budget_seconds=1.0)
         assert tuple(selection) == ref.selection
     else:
-        solution = solve_island(island)
+        solution = solve_island(island, budget_seconds=1.0)
         mode = solution.mode
         exact = solution.exact
         total = solution.total
@@ -1059,7 +1094,7 @@ def test_thirty_two_layer_island_above_the_size_gate_is_deterministically_greedy
     assert len(island.nodes) > MAX_EXACT_NODES
     expected = 32.0 * (1000.0 + 5.0 * 10.0 + 4.0 * 1.0)
 
-    entries = eg.extract_best(_layer_costs, roots=[root])
+    entries = eg.extract_best(_layer_costs, roots=[root], budget_seconds=1.0)
     assert _selected_artifact_cost(eg, entries, root, _layer_costs) == pytest.approx(
         expected, abs=1e-9
     )
@@ -1069,7 +1104,7 @@ def test_thirty_two_layer_island_above_the_size_gate_is_deterministically_greedy
     assert sum(1 for _, enode in entries.values() if enode.op.startswith("reuse")) == 160
     assert sum(1 for _, enode in entries.values() if enode.op.startswith("dup")) == 0
 
-    solution = solve_island(island)
+    solution = solve_island(island, budget_seconds=1.0)
     assert solution.mode == "greedy"
     assert solution.exact is False
     assert solution.total == expected
@@ -1091,7 +1126,7 @@ def test_default_roots_tolerate_a_rank_increasing_edge() -> None:
         eg.find(cid) for cid in (x, deeper, shallow, root)
     }
     assert [island.class_ids[r] for r in island.roots] == [eg.find(root)]
-    entries, solution = extract_best_with_stats(eg, lambda enode, graph: 1.0)
+    entries, solution = extract_best_with_stats(eg, lambda enode, graph: 1.0, budget_seconds=1.0)
     assert eg.find(root) in entries
     assert solution.total > 0.0
 
@@ -1113,7 +1148,7 @@ def test_explicit_roots_drop_merged_away_ids() -> None:
 def test_island_with_an_unconnected_empty_class() -> None:
     """A class with no candidate e-node is priced at infinity, never selected."""
     island = _island_from_nodes(3, [(0, 1.0, ()), (2, 2.0, (0,))], (2,))
-    solution = solve_island(island)
+    solution = solve_island(island, budget_seconds=1.0)
     assert solution.selection == (0, None, 1)
     assert solution.total == 3.0
 
@@ -1139,7 +1174,7 @@ def test_nested_roots_annotate_once() -> None:
         eg.find(root),
         eg.find(other),
     ]
-    entries, solution = extract_best_with_stats(eg, cost)
+    entries, solution = extract_best_with_stats(eg, cost, budget_seconds=1.0)
     # The roots' closures overlap, so the shared inner class is paid once.
     assert solution.total == 2.0
     assert entries[eg.find(root)][0] == 2.0
@@ -1227,7 +1262,7 @@ def test_root_without_a_candidate_contributes_nothing(engine: str) -> None:
             island, 0.02, MAX_EXACT_NODES
         )
     else:
-        solution = solve_island(island)
+        solution = solve_island(island, budget_seconds=1.0)
         selection, mode, exact, total, bound, greedy_total = (
             list(solution.selection),
             solution.mode,
@@ -1264,7 +1299,7 @@ def test_components_aggregate_modes() -> None:
         ],
         (1, 7),
     )
-    solution = solve_island(island)
+    solution = solve_island(island, budget_seconds=1.0)
     assert solution.mode == "exact"
     assert solution.exact is True
     assert solution.total == 3.0 + 12.0
@@ -1278,20 +1313,24 @@ def test_components_aggregate_modes() -> None:
 def test_extract_best_without_stats_matches_the_stats_call() -> None:
     eg = EGraph()
     root, _, _ = _fanout_graph(eg, 10)
-    plain = extract_best(eg, _fanout_costs, roots=[root])
-    detailed, solution = extract_best_with_stats(eg, _fanout_costs, roots=[root])
+    plain = extract_best(eg, _fanout_costs, roots=[root], budget_seconds=1.0)
+    detailed, solution = extract_best_with_stats(
+        eg, _fanout_costs, roots=[root], budget_seconds=1.0
+    )
     assert {key: value[1].op for key, value in plain.items()} == {
         key: value[1].op for key, value in detailed.items()
     }
     assert solution.total == 119.0
-    assert extract_best(EGraph(), _fanout_costs) == {}
+    assert extract_best(EGraph(), _fanout_costs, budget_seconds=1.0) == {}
 
 
 def test_annotation_covers_full_cost_blocks() -> None:
     """A wide island's deep closures fill whole 64-class cost blocks."""
     eg = EGraph()
     root = _chained_transformer_graph(eg, layers=32, fanout=5)
-    entries, solution = extract_best_with_stats(eg, _layer_costs, roots=[root])
+    entries, solution = extract_best_with_stats(
+        eg, _layer_costs, roots=[root], budget_seconds=1.0
+    )
     assert solution.mode == "greedy"
     assert solution.total == 32.0 * (1000.0 + 5.0 * 10.0 + 4.0 * 1.0)
     assert entries[eg.find(root)][0] == solution.total
@@ -1303,7 +1342,9 @@ def test_tree_island_keeps_the_reference_result() -> None:
     leaf = _leaf(eg, "x")
     inner = eg.add(ENode("a", (leaf,)), _meta())
     root = eg.add(ENode("b", (inner,)), _meta())
-    entries, solution = extract_best_with_stats(eg, lambda enode, graph: 2.0, roots=[root])
+    entries, solution = extract_best_with_stats(
+        eg, lambda enode, graph: 2.0, roots=[root], budget_seconds=1.0
+    )
     assert solution.mode == "tree"
     assert solution.total == 6.0
     assert entries[root][0] == 6.0
@@ -1335,7 +1376,7 @@ def test_explicit_roots_exclude_unreachable_classes() -> None:
     island = build_island(eg, lambda enode, graph: 1.0, [live])
     assert eg.find(dead) not in island.class_ids
     entries, solution = extract_best_with_stats(
-        eg, lambda enode, graph: 1.0, roots=[live]
+        eg, lambda enode, graph: 1.0, roots=[live], budget_seconds=1.0
     )
     assert solution.total == 2.0
     assert eg.find(dead) not in entries
@@ -1352,7 +1393,7 @@ def test_self_looping_node_is_omitted() -> None:
     island = build_island(eg, lambda enode, graph: 1.0)
     assert len(island.nodes) == 1
     assert island.nodes[0].enode.op == "leaf"
-    entries, solution = extract_best_with_stats(eg, lambda enode, graph: 1.0)
+    entries, solution = extract_best_with_stats(eg, lambda enode, graph: 1.0, budget_seconds=1.0)
     assert solution.total == 1.0
     assert {entry[1].op for entry in entries.values()} == {"leaf"}
 
@@ -1380,7 +1421,7 @@ def test_unresolvable_classes_are_omitted() -> None:
     island = build_island(stub, lambda enode, graph: 1.0)
     assert island.class_ids == ()
     assert island.nodes == ()
-    assert solve_island(island).selection == ()
+    assert solve_island(island, budget_seconds=1.0).selection == ()
     # An explicit root that cannot be resolved is dropped, not priced at
     # infinity.
     explicit = build_island(stub, lambda enode, graph: 1.0, [0, 1])
@@ -1389,20 +1430,24 @@ def test_unresolvable_classes_are_omitted() -> None:
 
 def test_empty_graph_and_empty_roots() -> None:
     eg = EGraph()
-    entries, solution = extract_best_with_stats(eg, lambda enode, graph: 1.0)
+    entries, solution = extract_best_with_stats(
+        eg, lambda enode, graph: 1.0, budget_seconds=1.0
+    )
     assert entries == {}
     assert solution.selection == ()
     assert solution.total == 0.0
     _leaf(eg, "x")
     island = build_island(eg, lambda enode, graph: 1.0, [])
     assert island.nodes == ()
-    assert solve_island(island).selection == ()
+    assert solve_island(island, budget_seconds=1.0).selection == ()
 
 
 def test_annotation_reports_single_payment_subtree_costs() -> None:
     eg = EGraph()
     root, shared, consumers = _fanout_graph(eg, 10)
-    entries, solution = extract_best_with_stats(eg, _fanout_costs, roots=[root])
+    entries, solution = extract_best_with_stats(
+        eg, _fanout_costs, roots=[root], budget_seconds=1.0
+    )
     assert solution.total == 119.0
     # Each consumer's closure is the shared projection plus its own reuse.
     assert {entries[eg.find(c)][0] for c in consumers} == {101.0}
@@ -1429,7 +1474,9 @@ def test_engines_produce_identical_extraction(
         eg = _engine(name)
         built = builder(eg)
         root = built[0]
-        entries, solution = extract_best_with_stats(eg, costs, roots=[root])
+        entries, solution = extract_best_with_stats(
+            eg, costs, roots=[root], budget_seconds=1.0
+        )
         results[name] = (
             {cid: (round(cost, 12), enode.op) for cid, (cost, enode) in entries.items()},
             solution.mode,
