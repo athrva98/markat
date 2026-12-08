@@ -5,7 +5,8 @@
 
 Identifies ``Embedding/PatchEmbed -> [Norm -> branch -> ResidualAdd]* -> FinalNorm -> Head`` components and
 conjugates the residual stream by an exact orthonormal Sylvester Walsh-Hadamard matrix ``Q`` (``Q^T Q = I``):
-Linears reading the normed stream fuse ``W_in <- W_in @ Q`` and projections writing into the stream fuse
+Linears reading the normed stream fuse ``W_in <- W_in @ diag(gamma) @ Q`` (each norm is swapped to a bare
+``RMSNorm`` with its gain/bias folded into the adjacent weights) and projections writing into the stream fuse
 ``W_out <- Q^T @ W_out`` (``nn.Linear.weight`` stores exactly that column-convention matrix); with
 ``branch_rot(y) = Q^T f(Q y)`` and unchanged residual adds the composed function is equivalent up to float
 rounding with zero inserted operators. LayerNorm mean-centering: when the scale/gain structure permits (all
@@ -100,16 +101,19 @@ def _branch_norm_and_inputs(writer: fx.Node, modules: dict[str, nn.Module], dim:
         elif not _passthrough(node, core=True):
             return None, [], "unsupported_branch_structure"
         work.extend(a for a in node.args if isinstance(a, fx.Node))
-    assert norm is not None  # every BFS path terminates at a norm, a Linear, or a non-passthrough node
+    if norm is None:
+        return None, [], "unsupported_branch_structure"
     inputs = [n for n in [writer, *calls] if any(getattr(a, "target", None) == norm for a in n.args if isinstance(a, fx.Node))]
     return norm, inputs, None
 
 def _anchored_heads(gm: fx.GraphModule, modules: dict[str, nn.Module]):
-    results = []
+    """``(final-norm, head Linears)`` per norm whose consumers reach a graph output, plus rejected anchors."""
+    results, rejected_anchors = [], []
     for node in gm.graph.nodes:
         if node.op != "call_module" or _norm_width(modules.get(str(node.target))) is None:
             continue
-        frontier, seen, heads, anchored = [(u, False) for u in node.users], set(), [], False
+        frontier, seen, heads = [(u, False) for u in node.users], set(), []
+        anchored = rejected = False
         while frontier:
             u, past = frontier.pop()
             if u in seen:
@@ -124,10 +128,12 @@ def _anchored_heads(gm: fx.GraphModule, modules: dict[str, nn.Module]):
             elif _passthrough(u):
                 frontier.extend((v, past) for v in u.users)
             else:
-                break  # an unfolded consumer of the norm's value: never a final norm
-        if anchored:
+                rejected = rejected or not past  # unfolded consumer of the raw norm value
+        if rejected:
+            rejected_anchors.append(node.name)
+        elif anchored:
             results.append((node, heads))
-    return results
+    return results, rejected_anchors
 
 def _identify_component(gm: fx.GraphModule, anchor: fx.Node, modules: dict[str, nn.Module], heads: list[fx.Node]):
     dim = _norm_width(modules[str(anchor.target)])
@@ -154,6 +160,9 @@ def _identify_component(gm: fx.GraphModule, anchor: fx.Node, modules: dict[str, 
         norm_node = by_target[norm]
         if norm_node.args[0] is not carry or any(u not in w_ins for u in norm_node.users):
             return norm, "unsupported_stream_consumer"
+        boundary = (anchor,) if chain is None else chain
+        if any(u not in boundary for u in cur.users) or any(u not in (norm_node, cur) for u in carry.users):
+            return anchor.name, "unsupported_stream_consumer"
         blocks.append((norm, w_ins, str(writer.target)))
         kinds.add(type(modules[norm]))
         chain, cur = (norm_node, cur), carry
@@ -182,11 +191,16 @@ def _fold(module: nn.Module, mat: torch.Tensor, beta: torch.Tensor | None = None
             b = module.bias.detach().float()
             module.bias.copy_(((mat @ b) if write else (b if beta is None else b + w @ beta)).to(module.bias.dtype))
 
-def rotate_residual_streams(gm: fx.GraphModule) -> tuple[list[dict], list[tuple[str, str]]]:
+def rotate_residual_streams(gm: fx.GraphModule, skip_rewrites: set[str] | None = None) -> tuple[list[dict], list[tuple[str, str]]]:
     """Identify and conjugate every connected residual component; returns (components, skips) records."""
     components, skips = [], []
     modules = dict(gm.named_modules())
-    for anchor, heads in _anchored_heads(gm, modules):
+    anchors, rejected = _anchored_heads(gm, modules)
+    skips.extend((name, "unsupported_stream_consumer") for name in rejected)
+    for anchor, heads in anchors:
+        key = next_rewrite_key(gm, "outlier_smoothing", "residual_stream_rotation")
+        if skip_rewrites and key in skip_rewrites:
+            continue
         comp = _identify_component(gm, anchor, modules, heads)
         if isinstance(comp, tuple):
             skips.append(comp); continue
@@ -195,6 +209,20 @@ def rotate_residual_streams(gm: fx.GraphModule) -> tuple[list[dict], list[tuple[
         q = build_sylvester_hadamard(dim, device=param.device, dtype=param.dtype)
         if q is None:
             skips.append((anchor.name, "stream_dim_not_power_of_two")); continue
+        owners: dict[int, str] = {}
+        tied = False
+        for path in (
+            comp["emb"],
+            *(str(c.target) for c in heads),
+            *(str(c.target) for _, inputs, _ in comp["blocks"] for c in inputs),
+            *(writer_name for _, _, writer_name in comp["blocks"]),
+        ):
+            mod = modules[path]
+            for param in (mod.weight, getattr(mod, "bias", None)):
+                if param is not None and owners.setdefault(id(param), path) != path:
+                    tied = True
+        if tied:
+            skips.append((anchor.name, "tied_weights_unsupported")); continue
         u = q.t() @ torch.ones(dim, device=q.device, dtype=q.dtype)
         eye = torch.eye(dim, device=q.device, dtype=q.dtype)
         write = ((eye - torch.outer(u, u) / dim) if comp["ln"] else eye) @ q.t()
@@ -216,23 +244,21 @@ def rotate_residual_streams(gm: fx.GraphModule) -> tuple[list[dict], list[tuple[
         modules[anchor_name] = bare
         _fold(_materialize_owned(gm, modules, comp["emb"]), write, write=True)
         components.append({
-            "anchor": anchor.name, "stream_dim": dim, "blocks": len(comp["blocks"]), "layernorm_fusions": ln_fusions,
+            "rewrite_id": key, "anchor": anchor.name, "stream_dim": dim, "blocks": len(comp["blocks"]),
+            "layernorm_fusions": ln_fusions,
             "fused_linears": sum(len(i) for _, i, _ in comp["blocks"]) + len(comp["blocks"]) + len(heads)})
     return components, skips
 
 def apply_residual_stream_rotations(gm: fx.GraphModule, skip_rewrites: set[str] | None = None) -> list[RewriteEvent]:
     """Opt-in quantization pre-pass: conjugate residual streams by Hadamard ``Q`` (zero inserted ops)."""
-    key = next_rewrite_key(gm, "outlier_smoothing", "residual_stream_rotation")
-    if skip_rewrites and key in skip_rewrites:
-        return []
-    components, _ = rotate_residual_streams(gm)
+    components, _ = rotate_residual_streams(gm, skip_rewrites=skip_rewrites)
     events = [
         RewriteEvent(
             "outlier_smoothing", "residual_stream_rotation",
             f"Conjugated residual stream (dim={c['stream_dim']}, blocks={c['blocks']}, "
             f"layernorm_fusions={c['layernorm_fusions']}, fused_linears={c['fused_linears']})"
             " by an orthonormal Sylvester Walsh-Hadamard matrix: 0 inserted operators",
-            rewrite_id=key, target_nodes=(c["anchor"],),
+            rewrite_id=c["rewrite_id"], target_nodes=(c["anchor"],),
         )
         for c in components
     ]

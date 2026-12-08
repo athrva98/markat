@@ -659,3 +659,124 @@ def test_no_inserted_operators_and_no_new_graph_nodes() -> None:
         if kind in (nn.LayerNorm, nn.RMSNorm) and modules_after.get(name) is not kind
     }
     assert len(swapped) == components[0]["layernorm_fusions"]  # every swap is a counted fusion
+
+
+def test_final_norm_aux_consumer_skips_and_outputs_unchanged() -> None:
+    """BLOCKING-1 regression: an unfolded consumer of the final norm must reject the anchor.
+
+    The aux branch reads the norm's raw (post-swap, Q^T-space) values when the
+    component fuses, so the anchor must be rejected by name and every model
+    output must stay byte-identical to the un-rotated model.
+    """
+    torch.manual_seed(40)
+
+    class AuxOnNorm(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.embed = nn.Linear(8, 16)
+            self.block = _GateBlock(16, 2, nn.LayerNorm)
+            self.norm = nn.LayerNorm(16)
+            self.head = nn.Linear(16, 4)
+
+        def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            m = self.norm(self.block(self.embed(x)))
+            aux = torch.cat([m, m], dim=-1)  # aux consumer of the final norm, emitted before the head
+            return self.head(m), aux
+
+    net = AuxOnNorm().eval()
+    x = torch.randn(2, 8, 8)
+    gm = _traced(net)
+    with torch.no_grad():
+        ref_main, ref_aux = gm(x)
+    components, skips = rotate_residual_streams(gm)
+    assert components == []
+    assert ("norm", "unsupported_stream_consumer") in skips
+    with torch.no_grad():
+        out_main, out_aux = gm(x)
+    assert torch.equal(out_main, ref_main)
+    assert torch.equal(out_aux, ref_aux)
+
+
+def test_intermediate_stream_aux_consumer_skips_and_outputs_unchanged() -> None:
+    """BLOCKING-2 regression: a third consumer of an intermediate stream node must reject the anchor.
+
+    Multi-exit models (Swin stage outputs, DETR aux heads) read intermediate
+    residual-stream nodes; those read Q^T-space values once the component
+    fuses, so any extra consumer must reject the anchor by name.
+    """
+    torch.manual_seed(41)
+
+    class AuxOnStream(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.embed = nn.Linear(8, 16)
+            self.blocks = nn.ModuleList([_GateBlock(16, 2, nn.LayerNorm) for _ in range(2)])
+            self.norm = nn.LayerNorm(16)
+            self.head = nn.Linear(16, 4)
+            self.aux = nn.Linear(16, 3)
+
+        def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            t = self.embed(x)
+            t = self.blocks[0](t)
+            aux = self.aux(t)  # third consumer of the intermediate stream node
+            t = self.blocks[1](t)
+            return self.head(self.norm(t)), aux
+
+    net = AuxOnStream().eval()
+    x = torch.randn(2, 8, 8)
+    gm = _traced(net)
+    with torch.no_grad():
+        ref_main, ref_aux = gm(x)
+    components, skips = rotate_residual_streams(gm)
+    assert components == []
+    assert ("norm", "unsupported_stream_consumer") in skips
+    with torch.no_grad():
+        out_main, out_aux = gm(x)
+    assert torch.equal(out_main, ref_main)
+    assert torch.equal(out_aux, ref_aux)
+
+
+def test_tied_weights_skip_by_name() -> None:
+    """GPT-2-style tying (lm_head.weight is wte.weight) would fold one storage twice: skip by name."""
+    torch.manual_seed(50)
+    net = _GateNet(dim=16, heads=2, blocks=1)
+    net.embed = nn.Embedding(50, 16)
+    net.head = nn.Linear(16, 50, bias=False)
+    net.head.weight = net.embed.weight  # one Parameter object, two fold roles
+    net = net.eval()
+    idx = torch.randint(0, 50, (2, 8))
+    gm = _traced(net)
+    with torch.no_grad():
+        reference = gm(idx)
+    components, skips = rotate_residual_streams(gm)
+    assert components == []
+    assert ("norm", "tied_weights_unsupported") in skips
+    with torch.no_grad():
+        output = gm(idx)
+    assert torch.equal(reference, output)  # untouched: no partial fold
+
+
+def test_branch_bfs_without_inputs_names_the_skip() -> None:
+    """A writer call with no inputs exhausts the BFS without a norm: named skip, no assertion."""
+    gm = fx.GraphModule(nn.Module(), fx.Graph())
+    gm.fc = nn.Linear(4, 4)
+    node = gm.graph.call_module("fc", args=())
+    gm.graph.output(node)
+    gm.recompile()
+    norm, inputs, reason = rotations._branch_norm_and_inputs(node, {"fc": gm.fc}, 4)
+    assert (norm, inputs, reason) == (None, [], "unsupported_branch_structure")
+
+
+def test_anchored_heads_never_returns_mid_graph_norms() -> None:
+    """Only the final norm anchors; no branch-input Linear is ever a head (non-blocking (e))."""
+    torch.manual_seed(60)
+    net = _GateNet(blocks=3)
+    gm = _traced(net)
+    modules = dict(gm.named_modules())
+    anchors, rejected = rotations._anchored_heads(gm, modules)
+    assert rejected == []
+    assert [(a.name, [str(h.target) for h in heads]) for a, heads in anchors] == [("norm", ["head"])]
+    # heads ∩ branch-inputs == ∅: a mid-graph norm is never an anchor and a branch
+    # input Linear is never collected as a head (q/k/v/fc1 live under blocks.*)
+    head_names = {h for _, heads in anchors for h in map(str, (h.target for h in heads))}
+    assert all(not name.startswith("blocks.") for name in head_names)
