@@ -261,3 +261,103 @@ def test_contiguous_with_registry_consumer_still_elides() -> None:
     with torch.no_grad():
         out = gm(x)
     assert torch.allclose(model(x), out, atol=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# MKT-212: pin the graph-output branch of the opaque-consumer gate
+# ---------------------------------------------------------------------------
+
+
+class _OutputConsumerModel(nn.Module):
+    """``x.transpose(1, 2).contiguous()`` feeding only ``graph.output``."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        t = x.transpose(1, 2)
+        c = t.contiguous()
+        return c
+
+
+class _LinearConsumerModel(nn.Module):
+    """The same contiguous spelling feeding a registry-known ``nn.Linear``."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.linear = nn.Linear(8, 4, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        t = x.transpose(1, 2)
+        c = t.contiguous()
+        return self.linear(c)
+
+
+class _MixedOutputConsumerModel(nn.Module):
+    """One contiguous observed by BOTH the opaque plugin op AND ``graph.output``."""
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        t = x.transpose(1, 2)
+        c = t.contiguous()
+        side = torch.ops.markat_field_plugin_paths.opaque_field_plugin(c)
+        return c, side
+
+
+def test_contiguous_feeding_graph_output_survives() -> None:
+    """MKT-212: ``graph.output`` is an opaque consumer, so the copy survives.
+
+    The output node is not a registry target, so a ``contiguous`` whose only
+    consumer is the graph output must stay load-bearing: lifting it would let
+    ``contiguous(x) == x`` fold the materialization and change the exported
+    output layout from dense contiguous back to a permuted view. The same gate
+    must keep eliding the redundant copy when the consumer is registry-known
+    (layout-transparent): both sides are pinned here.
+    """
+    torch.manual_seed(77)
+    x = torch.randn(2, 8, 4)
+    config = SimplificationConfig(
+        algebraic=AlgebraicConfig(enabled=True),
+        quantization=QuantizationConfig(enabled=False),
+    )
+
+    output_model = _OutputConsumerModel().eval()
+    gm, report = markat.simplify(output_model, example_inputs=(x,), config=config)
+
+    (contiguous,) = _contiguous_nodes(gm)
+    assert all(user.op == "output" for user in contiguous.users)
+    with torch.no_grad():
+        ref = output_model(x)
+        out = gm(x)
+    assert out.is_contiguous()
+    assert torch.allclose(ref, out, atol=1e-6)
+
+    linear_model = _LinearConsumerModel().eval()
+    linear_gm, linear_report = markat.simplify(linear_model, example_inputs=(x,), config=config)
+    assert len(_contiguous_nodes(linear_gm)) == 0
+    with torch.no_grad():
+        linear_out = linear_gm(x)
+    assert torch.allclose(linear_model(x), linear_out, atol=1e-6)
+
+
+def test_contiguous_feeding_opaque_op_and_output_survives() -> None:
+    """MKT-212 boundary: a shared contiguous with mixed opaque consumers survives.
+
+    One ``contiguous`` node observed by both the opaque plugin op and
+    ``graph.output`` has no layout-transparent consumer, so the gate must keep
+    it and both consumers must still observe the materialized copy.
+    """
+    torch.manual_seed(78)
+    model = _MixedOutputConsumerModel().eval()
+    x = torch.randn(2, 8, 4)
+    config = SimplificationConfig(
+        algebraic=AlgebraicConfig(enabled=True),
+        quantization=QuantizationConfig(enabled=False),
+    )
+
+    gm, report = markat.simplify(model, example_inputs=(x,), config=config)
+
+    (contiguous,) = _contiguous_nodes(gm)
+    assert len(contiguous.users) == 2
+    with torch.no_grad():
+        ref_c, ref_side = model(x)
+        out_c, out_side = gm(x)
+    assert out_c.is_contiguous()
+    assert torch.allclose(ref_c, out_c, atol=1e-6)
+    assert torch.allclose(ref_side, out_side, atol=1e-6)
