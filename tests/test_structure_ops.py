@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import copy
 import math
+import pickle
 
 import pytest
 import torch
@@ -10,6 +12,14 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 import markat  # registers the markat::block_sparse_attn custom op
+from markat.config import (
+    AlgebraicConfig,
+    QuantizationConfig,
+    SimplificationConfig,
+    StructuralConfig,
+)
+from markat.exporter.onnx_export import export_onnx
+from markat.ir.weight_store import cow_clone, own_module
 from markat.structure.mask_analyzer import analyze_attention_mask
 from markat.structure.ops import (
     BlockDiagonalLinear,
@@ -307,13 +317,15 @@ def _sliding_window_sdpa_analysis(seq: int = 192, block: int = 32, window: int =
 
 
 @pytest.mark.parametrize("device", _device_params())
-def test_block_sparse_sdpa_function_buffers_follow_query_device(device: str) -> None:
-    """MKT-209: the parameterless BlockSparseSDPAFunction follows the runtime device.
+def test_block_sparse_sdpa_function_locals_follow_query_device(device: str) -> None:
+    """MKT-213: forward relocates schedule tensors via cache, never buffer mutation.
 
     This module has no parameters, so its block-CSR schedule buffers
     materialize on CPU at construction. Executing on another device (field
     runtime: CUDA) used to feed SDPA a cpu ``attn_mask`` against cuda queries
-    and crash; the forward must relocate the buffers to the query device.
+    and crash; the schedule is now relocated per query device into plain
+    cache attributes outside the buffer set, so registered buffers remain
+    untouched on their registration device as the exported constants.
     """
     torch.manual_seed(166)
     analysis, keep = _sliding_window_sdpa_analysis()
@@ -321,6 +333,11 @@ def test_block_sparse_sdpa_function_buffers_follow_query_device(device: str) -> 
     fn = BlockSparseSDPAFunction(analysis).eval()
     dev = torch.device(device)
     q = torch.randn(2, 4, analysis.seq_q, 16, device=dev)
+
+    idx_buf = fn.kv_block_indices
+    mask_buf = fn.local_additive_mask
+    assert idx_buf.device.type == "cpu"
+    assert mask_buf.device.type == "cpu"
 
     # Float additive reference (0 attend, -inf masked); built explicitly in
     # float32 because bool-mask SDPA uses keep semantics (True == attend).
@@ -331,6 +348,411 @@ def test_block_sparse_sdpa_function_buffers_follow_query_device(device: str) -> 
         ref = F.scaled_dot_product_attention(q, q, q, attn_mask=additive.to(dev))
         out = fn(q, q, q)
     assert torch.allclose(ref, out, atol=1e-5)
-    # After forward, the schedule buffers sit on the executing device.
-    assert fn.kv_block_indices.device == q.device
-    assert fn.local_additive_mask.device == q.device
+    # Buffers are the exact same objects on their registration device, and
+    # state_dict contains only the two registered buffers.
+    assert fn.kv_block_indices is idx_buf
+    assert fn.local_additive_mask is mask_buf
+    assert fn.kv_block_indices.device.type == "cpu"
+    assert fn.local_additive_mask.device.type == "cpu"
+    assert list(fn.state_dict()) == ["kv_block_indices", "local_additive_mask"]
+
+
+def test_block_sparse_sdpa_function_relocation_cache() -> None:
+    """MKT-213: per-device relocation caches reuse relocated schedule tensors.
+
+    First forward on a target device / dtype caches the relocated schedule
+    tensors outside ``_buffers``; subsequent forwards reuse the exact cached
+    tensor objects (no per-call copy or cast), foreign device/dtype keys are
+    isolated, and dynamic-sequence fallback bypasses the cache cleanly.
+    """
+    torch.manual_seed(169)
+    analysis, keep = _sliding_window_sdpa_analysis()
+    assert analysis.local_additive_mask is not None
+    fn = BlockSparseSDPAFunction(analysis).eval()
+    dev = torch.device("cpu")
+    q = torch.randn(2, 4, analysis.seq_q, 16)
+    idx_buf = fn.kv_block_indices
+    mask_buf = fn.local_additive_mask
+    assert fn._relocated == {}
+    assert fn._relocated_mask == {}
+
+    additive = torch.zeros_like(keep, dtype=torch.float32).masked_fill_(
+        ~keep.bool(), float("-inf")
+    )
+    with torch.no_grad():
+        ref = F.scaled_dot_product_attention(q, q, q, attn_mask=additive)
+        out1 = fn(q, q, q)
+    assert torch.allclose(ref, out1, atol=1e-5)
+    assert set(fn._relocated) == {dev}
+    assert set(fn._relocated_mask) == {(dev, torch.float32)}
+    src_i, ver_i, cached_idx = fn._relocated[dev]
+    src_m, ver_m, cached_mask = fn._relocated_mask[(dev, torch.float32)]
+    assert src_i is idx_buf and ver_i == idx_buf._version
+    assert src_m is mask_buf and ver_m == mask_buf._version
+    assert cached_idx.data_ptr() == idx_buf.data_ptr()
+    assert cached_mask.data_ptr() == mask_buf.data_ptr()
+
+    # Second forward reuses the exact cached tensors.
+    with torch.no_grad():
+        out2 = fn(q, q, q)
+    assert torch.allclose(ref, out2, atol=1e-5)
+    assert fn._relocated[dev][2] is cached_idx
+    assert fn._relocated_mask[(dev, torch.float32)][2] is cached_mask
+
+    # Real non-aliasing copy path on CPU via float64 queries: the relocated
+    # mask must be allocated once on miss and reused on the second call.
+    q64 = q.to(torch.float64)
+    with torch.no_grad():
+        ref64 = F.scaled_dot_product_attention(
+            q64, q64, q64, attn_mask=additive.to(torch.float64)
+        )
+        out64_1 = fn(q64, q64, q64)
+    assert torch.allclose(ref64, out64_1, atol=1e-6)
+    cached_mask64 = fn._relocated_mask[(dev, torch.float64)][2]
+    assert cached_mask64 is not mask_buf
+    assert cached_mask64.data_ptr() != mask_buf.data_ptr()
+    with torch.no_grad():
+        out64_2 = fn(q64, q64, q64)
+    assert torch.allclose(ref64, out64_2, atol=1e-6)
+    assert fn._relocated_mask[(dev, torch.float64)][2] is cached_mask64
+
+    # Foreign-key isolation: poisoned entries under a foreign device or dtype
+    # must never be consulted for (cpu, float32).
+    foreign_dev = torch.device("cuda:0")
+    poison_idx = torch.zeros_like(idx_buf)
+    poison_mask = torch.full_like(mask_buf, -1e4)
+    fn._relocated[foreign_dev] = (idx_buf, idx_buf._version, poison_idx)
+    fn._relocated_mask[(dev, torch.float16)] = (mask_buf, mask_buf._version, poison_mask)
+    with torch.no_grad():
+        out3 = fn(q, q, q)
+    assert torch.allclose(ref, out3, atol=1e-5)
+    assert fn._relocated[foreign_dev][2] is poison_idx
+    assert fn._relocated[dev][2] is cached_idx
+
+    # Dynamic-sequence early return neither mutates nor evicts cached entries.
+    q_dyn = torch.randn(2, 4, 96, 16)
+    with torch.no_grad():
+        out_dyn = fn(q_dyn, q_dyn, q_dyn)
+        ref_dyn = F.scaled_dot_product_attention(q_dyn, q_dyn, q_dyn)
+    assert torch.allclose(out_dyn, ref_dyn, atol=1e-6)
+    assert fn._relocated[dev][2] is cached_idx
+    assert fn.kv_block_indices is idx_buf
+    assert fn.local_additive_mask is mask_buf
+
+
+def test_block_sparse_sdpa_function_schedule_reload_coherence() -> None:
+    """MKT-213: warm caches stay coherent across copy_, slot replacement, and ABA reuse.
+
+    Covers all three buffer-reload mechanisms against a freshly loaded oracle:
+    1. In-place ``copy_`` (``load_state_dict`` / safetensors materialization)
+       against a real non-aliasing copy entry so a stale cache cannot self-heal
+       via CPU storage aliasing.
+    2. Slot replacement (``assign=True`` / attribute assignment), bounding the
+       cache to one entry per device / (device, dtype).
+    3. Deterministic ABA address reuse: a brand-new ``Tensor`` at the exact
+       same ``(data_ptr, _version == 0)`` carrying a different schedule must
+       miss on object identity (``is``) and serve the post-reload schedule.
+    """
+    torch.manual_seed(170)
+    analysis, _ = _sliding_window_sdpa_analysis()
+    assert analysis.local_additive_mask is not None
+    fn = BlockSparseSDPAFunction(analysis).eval()
+    dev = torch.device("cpu")
+    q64 = torch.randn(2, 4, analysis.seq_q, 16, dtype=torch.float64)
+
+    # Warm the cache with real non-aliasing copies for BOTH buffers (matching
+    # the CUDA field path where .to(device) allocates separate device storage).
+    with torch.no_grad():
+        out_warm = fn(q64, q64, q64)
+    fn._relocated[dev] = (
+        fn.kv_block_indices,
+        fn.kv_block_indices._version,
+        fn.kv_block_indices.clone(),
+    )
+    assert fn._relocated[dev][2].data_ptr() != fn.kv_block_indices.data_ptr()
+    assert (
+        fn._relocated_mask[(dev, torch.float64)][2].data_ptr()
+        != fn.local_additive_mask.data_ptr()
+    )
+
+    # Phase 1: in-place copy_ reload bumps _version without changing data_ptr.
+    idx_ptr_before = fn.kv_block_indices.data_ptr()
+    mask_ptr_before = fn.local_additive_mask.data_ptr()
+    rolled_idx = torch.roll(fn.kv_block_indices, shifts=1, dims=1)
+    shifted_mask = torch.where(
+        torch.isfinite(fn.local_additive_mask),
+        fn.local_additive_mask - 0.75,
+        fn.local_additive_mask,
+    )
+    fn.kv_block_indices.copy_(rolled_idx)
+    fn.local_additive_mask.copy_(shifted_mask)
+    assert fn.kv_block_indices.data_ptr() == idx_ptr_before
+    assert fn.local_additive_mask.data_ptr() == mask_ptr_before
+
+    oracle1 = BlockSparseSDPAFunction(analysis).eval()
+    oracle1.load_state_dict(fn.state_dict())
+    with torch.no_grad():
+        expected1 = oracle1(q64, q64, q64)
+        out_copy = fn(q64, q64, q64)
+    assert not torch.allclose(out_warm, expected1, atol=1e-5)
+    assert torch.allclose(out_copy, expected1, atol=1e-6)
+
+    # Phase 2: slot replacement replaces the buffer objects and evicts old entry.
+    fn.kv_block_indices = torch.roll(fn.kv_block_indices, shifts=1, dims=1)
+    fn.local_additive_mask = torch.zeros_like(fn.local_additive_mask)
+    oracle2 = BlockSparseSDPAFunction(analysis).eval()
+    oracle2.load_state_dict(fn.state_dict())
+    with torch.no_grad():
+        expected2 = oracle2(q64, q64, q64)
+        out_slot = fn(q64, q64, q64)
+    assert not torch.allclose(expected1, expected2, atol=1e-5)
+    assert torch.allclose(out_slot, expected2, atol=1e-6)
+    assert len(fn._relocated) == 1
+    assert len(fn._relocated_mask) == 1
+
+    # Phase 3: deterministic ABA address reuse -- two distinct Tensor objects
+    # backed by the exact same address P0 with _version == 0 and different
+    # schedule contents. An address+version key collides; identity key misses.
+    orig_sched = analysis.kv_block_indices.clone()
+    aba_sched = (orig_sched + 2) % fn.nkv
+    assert not torch.equal(orig_sched, aba_sched)
+
+    backing = bytearray(orig_sched.numpy().tobytes())
+    buf_a = torch.frombuffer(backing, dtype=torch.long).view(orig_sched.shape)
+    p0 = buf_a.data_ptr()
+    assert buf_a._version == 0
+    fn.kv_block_indices = buf_a
+    # Seed a disjoint copy under buf_a (exact CUDA H2D cache shape).
+    stale_copy = orig_sched.clone()
+    fn._relocated[dev] = (buf_a, 0, stale_copy)
+    with torch.no_grad():
+        out_before_aba = fn(q64, q64, q64)
+
+    # Mutate backing memory outside autograd and wrap in a fresh Tensor at P0
+    # with _version == 0, simulating free + allocator reuse of P0.
+    backing[:] = aba_sched.numpy().tobytes()
+    buf_b = torch.frombuffer(backing, dtype=torch.long).view(aba_sched.shape)
+    assert buf_b is not buf_a
+    assert buf_b.data_ptr() == p0
+    assert buf_b._version == 0
+    fn.kv_block_indices = buf_b
+
+    oracle3 = BlockSparseSDPAFunction(analysis).eval()
+    oracle3.load_state_dict(fn.state_dict())
+    with torch.no_grad():
+        expected3 = oracle3(q64, q64, q64)
+        out_after_aba = fn(q64, q64, q64)
+    assert not torch.allclose(out_before_aba, expected3, atol=1e-5)
+    assert torch.allclose(out_after_aba, expected3, atol=1e-6)
+    assert len(fn._relocated) == 1
+    assert fn._relocated[dev][0] is buf_b
+
+
+def test_block_sparse_sdpa_function_clone_pickle_and_apply_coherence() -> None:
+    """MKT-213 review: transient caches never leak across deepcopy, cow_clone, pickle, or _apply.
+
+    ``Tensor.__deepcopy__`` and pickle reconstruction reset cloned buffer
+    ``_version`` counters to ``1``. After ``load_state_dict(sd1)`` (``_version==1``)
+    -> warm forward -> ``load_state_dict(sd2)`` (``_version==2``), cloning or
+    unpickling the module resets the buffer ``_version`` back to ``1``; omitting
+    ``_relocated`` and ``_relocated_mask`` from deepcopy/pickle ensures clones
+    start cold and serve ``sd2`` rather than stale ``sd1`` entries. Calling
+    ``_apply`` (e.g. ``.cpu()``) also clears warm caches immediately.
+    """
+    torch.manual_seed(171)
+    analysis, _ = _sliding_window_sdpa_analysis()
+    assert analysis.local_additive_mask is not None
+    fn = BlockSparseSDPAFunction(analysis).eval()
+    q64 = torch.randn(2, 4, analysis.seq_q, 16, dtype=torch.float64)
+
+    sd1 = {
+        "kv_block_indices": (fn.kv_block_indices + 1) % fn.nkv,
+        "local_additive_mask": torch.where(
+            torch.isfinite(fn.local_additive_mask),
+            fn.local_additive_mask - 0.9,
+            fn.local_additive_mask,
+        ),
+    }
+    fn.load_state_dict(sd1)
+    with torch.no_grad():
+        out_sd1 = fn(q64, q64, q64)
+    assert len(fn._relocated) == 1 and len(fn._relocated_mask) == 1
+
+    sd2 = {
+        "kv_block_indices": (fn.kv_block_indices + 2) % fn.nkv,
+        "local_additive_mask": torch.zeros_like(fn.local_additive_mask),
+    }
+    fn.load_state_dict(sd2)
+
+    oracle = BlockSparseSDPAFunction(analysis).eval()
+    oracle.load_state_dict(fn.state_dict())
+    with torch.no_grad():
+        expected = oracle(q64, q64, q64)
+    assert not torch.allclose(out_sd1, expected, atol=1e-5)
+
+    for variant in (
+        own_module(fn),
+        copy.deepcopy(fn),
+        cow_clone(fn),
+        pickle.loads(pickle.dumps(fn)),
+    ):
+        assert variant._relocated == {}
+        assert variant._relocated_mask == {}
+        with torch.no_grad():
+            out_variant = variant(q64, q64, q64)
+        assert torch.allclose(out_variant, expected, atol=1e-6)
+
+    # _apply (.cpu()) clears warm caches immediately.
+    assert len(fn._relocated) == 1 and len(fn._relocated_mask) == 1
+    fn.cpu()
+    assert fn._relocated == {}
+    assert fn._relocated_mask == {}
+
+
+def test_block_sparse_sdpa_function_inference_mode_coherence() -> None:
+    """MKT-213 review: construction and inference-tensor buffers work under torch.inference_mode().
+
+    1. Constructing ``BlockSparseSDPAFunction`` inside ``torch.inference_mode()``
+       registers normal version-tracked buffers that populate/reuse the warm
+       cache and accept ``load_state_dict`` outside ``inference_mode``.
+    2. Manually installed inference-tensor buffers (``is_inference() == True``,
+       no version counter, unversioned in-place ``copy_`` inside
+       ``inference_mode``) bypass the cache safely without ``RuntimeError`` or
+       stale-schedule corruption.
+    """
+    torch.manual_seed(172)
+    idx = torch.arange(192)
+    keep = (idx.unsqueeze(1) - idx.unsqueeze(0)).abs() <= 20
+    q64 = torch.randn(2, 4, 192, 16, dtype=torch.float64)
+
+    with torch.inference_mode():
+        analysis = analyze_attention_mask(
+            keep,
+            source="sdpa",
+            block_size_q=32,
+            block_size_kv=32,
+            min_block_sparsity=0.25,
+        )
+        fn = BlockSparseSDPAFunction(analysis).eval()
+        assert not fn.kv_block_indices.is_inference()
+        assert fn.local_additive_mask is not None
+        assert not fn.local_additive_mask.is_inference()
+        out_inf1 = fn(q64, q64, q64)
+        out_inf2 = fn(q64, q64, q64)
+    assert torch.allclose(out_inf1, out_inf2, atol=1e-6)
+    assert len(fn._relocated) == 1 and len(fn._relocated_mask) == 1
+    # Standard load_state_dict outside inference_mode succeeds on those buffers.
+    fn.load_state_dict(fn.state_dict())
+
+    # Install genuine inference-tensor buffers and mutate them via unversioned
+    # copy_ inside inference_mode: forward must neither raise on ._version nor
+    # serve pre-copy_ values.
+    fn._relocated.clear()
+    fn._relocated_mask.clear()
+    with torch.inference_mode():
+        inf_idx = analysis.kv_block_indices.clone()
+        assert analysis.local_additive_mask is not None
+        inf_mask = analysis.local_additive_mask.clone()
+        assert inf_idx.is_inference() and inf_mask.is_inference()
+        fn.kv_block_indices = inf_idx
+        fn.local_additive_mask = inf_mask
+        out_before = fn(q64, q64, q64)
+        assert fn._relocated == {} and fn._relocated_mask == {}
+
+        inf_idx.copy_((inf_idx + 2) % fn.nkv)
+        inf_mask.copy_(torch.zeros_like(inf_mask))
+        out_after = fn(q64, q64, q64)
+
+    oracle = BlockSparseSDPAFunction(analysis).eval()
+    oracle.load_state_dict(
+        {
+            "kv_block_indices": fn.kv_block_indices.detach().clone(),
+            "local_additive_mask": fn.local_additive_mask.detach().clone(),
+        }
+    )
+    with torch.no_grad():
+        expected = oracle(q64, q64, q64)
+    assert not torch.allclose(out_before, expected, atol=1e-5)
+    assert torch.allclose(out_after, expected, atol=1e-6)
+
+
+@pytest.mark.parametrize("device", _device_params())
+def test_block_sparse_sdpa_function_exports_through_markat_exporter(device: str) -> None:
+    """MKT-213: GraphModule with BlockSparseSDPAFunction exports cleanly cold and warm.
+
+    Pins the field export path through ``export_onnx(..., verify_ort=True)``:
+    - export tracing does not populate or mutate runtime relocation caches;
+    - only ``(q, k, v)`` appear as ONNX graph inputs (schedule buffers bake as
+      ONNX initializers, never runtime inputs);
+    - cold and warm exports emit identical graph signatures; and
+    - ONNX Runtime execution matches the simplified PyTorch module.
+    """
+    torch.manual_seed(167)
+    dev = torch.device(device)
+    seq, block, window = 192, 32, 20
+    pos = torch.arange(seq)
+    keep = (pos.unsqueeze(1) - pos.unsqueeze(0)).abs() <= window
+    mask = torch.where(
+        keep, torch.zeros(seq, seq), torch.full((seq, seq), float("-inf"))
+    )
+
+    class SlidingWindowSDPA(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.register_buffer("mask", mask)
+
+        def forward(
+            self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+        ) -> torch.Tensor:
+            return F.scaled_dot_product_attention(q, k, v, attn_mask=self.mask)
+
+    model = SlidingWindowSDPA().eval().to(dev)
+    q = torch.randn(2, 4, seq, 16, device=dev)
+    config = SimplificationConfig(
+        algebraic=AlgebraicConfig(enabled=False),
+        structural=StructuralConfig(
+            enabled=True,
+            block_size_q=block,
+            block_size_kv=block,
+            min_block_sparsity=0.25,
+        ),
+        quantization=QuantizationConfig(enabled=False),
+    )
+    gm, report = markat.simplify(model, example_inputs=(q, q, q), config=config)
+    assert "sdpa_to_block_sparse" in [event.rule_name for event in report.rewrites]
+    bs_mods = [mod for mod in gm.modules() if isinstance(mod, BlockSparseSDPAFunction)]
+    assert len(bs_mods) == 1
+    bs_mod = bs_mods[0]
+
+    # Reset caches triggered during simplify's metadata/verification pass to
+    # test a genuinely cold export first.
+    bs_mod._relocated.clear()
+    bs_mod._relocated_mask.clear()
+    proto_cold, report_cold = export_onnx(gm, (q, q, q), verify_ort=True)
+    assert bs_mod._relocated == {}
+    assert bs_mod._relocated_mask == {}
+    assert report_cold.onnx_checker_passed
+    assert report_cold.total_nodes > 0
+    assert report_cold.ort_fidelity is not None
+    assert report_cold.ort_fidelity.max_abs_error < 1e-4
+    assert [inp.name for inp in proto_cold.graph.input] == ["q", "k", "v"]
+    init_types_shapes = [
+        (init.data_type, list(init.dims)) for init in proto_cold.graph.initializer
+    ]
+    # Schedule mask ([1, 1, 6, 32, 96] float32, data_type=1) and int64 gather
+    # indices (data_type=7) are baked as ONNX initializers.
+    assert (1, list(bs_mod.local_additive_mask.shape)) in init_types_shapes
+    assert any(dt == 7 and dims[:2] == [6, 3] for dt, dims in init_types_shapes)
+
+    # Warm the caches via eager execution, then re-export and assert invariance.
+    with torch.no_grad():
+        assert torch.allclose(model(q, q, q), gm(q, q, q), atol=1e-5)
+    assert dev in bs_mod._relocated
+    proto_warm, report_warm = export_onnx(gm, (q, q, q), verify_ort=True)
+    assert report_warm.onnx_checker_passed
+    assert report_warm.ort_fidelity is not None
+    assert report_warm.ort_fidelity.max_abs_error < 1e-4
+    assert [inp.name for inp in proto_warm.graph.input] == ["q", "k", "v"]
+    assert [n.op_type for n in proto_warm.graph.node] == [
+        n.op_type for n in proto_cold.graph.node
+    ]
