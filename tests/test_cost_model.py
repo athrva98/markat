@@ -896,3 +896,45 @@ def test_grid_sample_five_dimensional_cost_uses_output_shape() -> None:
     )
     assert node.meta["markat_shape"] == (2, 3, 4, 5, 6)
     assert RooflineCostModel().estimate_node_cost(node, {})[0] == 8.0 * 2 * 3 * 4 * 5 * 6
+
+
+def test_exported_aten_linear_matmul_and_layout_only_flops() -> None:
+    """Exported ATen GEMM overloads get full 2*M*N*K FLOPs; layout-only ops get 0."""
+    from markat.frontend.ingest import ingest_model
+    from markat.frontend.metadata import propagate_metadata
+
+    class ExportedOps(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fc = nn.Linear(16, 32)
+            self.register_buffer("w2", torch.randn(32, 8))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            # x: (4, 16) -> linear: (4, 32) -> unsqueeze/squeeze/unflatten/t: 0 FLOPs
+            h = self.fc(x)
+            u = h.unsqueeze(1).squeeze(1).unflatten(1, (4, 8)).flatten(1)
+            return torch.matmul(u, self.w2).t()
+
+    model = ExportedOps().eval()
+    x = torch.randn(4, 16)
+    gm = ingest_model(model, (x,), frontend="export")
+    propagate_metadata(gm, (x,))
+    cm = RooflineCostModel()
+    modules = dict(gm.named_modules())
+
+    flops_by_op = {
+        str(n.target): cm.estimate_node_cost(n, modules)[0]
+        for n in gm.graph.nodes
+        if n.op == "call_function"
+    }
+    assert flops_by_op["aten.linear.default"] == 2.0 * 4 * 16 * 32
+    assert flops_by_op["aten.matmul.default"] == 2.0 * 4 * 32 * 8
+    for layout_op in (
+        "aten.unsqueeze.default",
+        "aten.squeeze.dim",
+        "aten.unflatten.int",
+        "aten.flatten.using_ints",
+        "aten.t.default",
+    ):
+        assert flops_by_op[layout_op] == 0.0
+
