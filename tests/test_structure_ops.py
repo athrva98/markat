@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import inspect
 import math
 import pickle
 
@@ -26,6 +27,7 @@ from markat.structure.ops import (
     BlockSparseAttention,
     BlockSparseSDPAFunction,
     DecomposedFastAttention,
+    _RelocationCache,
 )
 
 def _device_params() -> list[str]:
@@ -441,9 +443,9 @@ def test_block_sparse_sdpa_function_relocation_cache() -> None:
 
 
 def test_block_sparse_sdpa_function_schedule_reload_coherence() -> None:
-    """MKT-213: warm caches stay coherent across copy_, slot replacement, and ABA reuse.
+    """MKT-213: warm caches stay coherent across copy_, load_state_dict, slots, ABA.
 
-    Covers all three buffer-reload mechanisms against a freshly loaded oracle:
+    Covers all four buffer-reload mechanisms against a freshly loaded oracle:
     1. In-place ``copy_`` (``load_state_dict`` / safetensors materialization)
        against a real non-aliasing copy entry so a stale cache cannot self-heal
        via CPU storage aliasing.
@@ -452,6 +454,10 @@ def test_block_sparse_sdpa_function_schedule_reload_coherence() -> None:
     3. Deterministic ABA address reuse: a brand-new ``Tensor`` at the exact
        same ``(data_ptr, _version == 0)`` carrying a different schedule must
        miss on object identity (``is``) and serve the post-reload schedule.
+    4. The exact field reload mechanism (MKT-218): the harness call is
+       ``with torch.no_grad(): module.load_state_dict({...})`` -- not a bare
+       ``copy_`` -- and the post-reload forward must serve the new schedule,
+       matching a freshly constructed oracle fed the identical state_dict.
     """
     torch.manual_seed(170)
     analysis, _ = _sliding_window_sdpa_analysis()
@@ -547,6 +553,38 @@ def test_block_sparse_sdpa_function_schedule_reload_coherence() -> None:
     assert len(fn._relocated) == 1
     assert fn._relocated[dev][0] is buf_b
 
+    # Phase 4: the exact field reload mechanism (MKT-218) -- the harness call
+    # is no_grad + load_state_dict, not a bare copy_. The in-place reload
+    # bumps _version without changing data_ptr, so the warm cache must miss
+    # on the version bump and serve the reloaded schedule. The reloaded
+    # schedule must be observably different: a value shift changes each
+    # row's gathered tile multiset (a roll would only permute it -- softmax
+    # over the span is permutation-invariant), and the mask bias alternates
+    # along the span (a uniform bias cancels exactly in softmax).
+    idx_field = (fn.kv_block_indices + 1) % fn.nkv
+    span = fn.local_additive_mask.shape[-1]
+    field_sd = {
+        "kv_block_indices": idx_field,
+        "local_additive_mask": fn.local_additive_mask
+        - 0.5 * (torch.arange(span) % 2).view(1, 1, 1, 1, span),
+    }
+    assert not torch.equal(
+        idx_field.sort(dim=1).values, fn.kv_block_indices.sort(dim=1).values
+    )
+    with torch.no_grad():
+        fn.load_state_dict(field_sd)
+    oracle4 = BlockSparseSDPAFunction(analysis).eval()
+    oracle4.load_state_dict(fn.state_dict())
+    with torch.no_grad():
+        expected4 = oracle4(q64, q64, q64)
+        out_field = fn(q64, q64, q64)
+    assert not torch.allclose(out_after_aba, expected4, atol=1e-5)
+    assert torch.allclose(out_field, expected4, atol=1e-6)
+    assert len(fn._relocated) == 1 and len(fn._relocated_mask) == 1
+    assert fn._relocated[dev][0] is fn.kv_block_indices
+    assert fn._relocated[dev][1] == fn.kv_block_indices._version
+    assert fn._relocated_mask[(dev, torch.float64)][0] is fn.local_additive_mask
+
 
 def test_block_sparse_sdpa_function_clone_pickle_and_apply_coherence() -> None:
     """MKT-213 review: transient caches never leak across deepcopy, cow_clone, pickle, or _apply.
@@ -607,6 +645,95 @@ def test_block_sparse_sdpa_function_clone_pickle_and_apply_coherence() -> None:
     fn.cpu()
     assert fn._relocated == {}
     assert fn._relocated_mask == {}
+
+
+def test_block_sparse_sdpa_function_apply_signature_parity() -> None:
+    """MKT-218: ``_apply`` mirrors ``nn.Module._apply(fn, recurse=True)``.
+
+    A future harness call ``module._apply(fn, recurse=...)`` -- keyword or
+    positional, as ``nn.Module``'s child recursion spells it -- must not
+    raise TypeError, the warm caches must clear for either recursion mode,
+    and the ``recurse`` default stays pinned to ``True``.
+    """
+    torch.manual_seed(173)
+    analysis, _ = _sliding_window_sdpa_analysis()
+    assert analysis.local_additive_mask is not None
+    fn = BlockSparseSDPAFunction(analysis).eval()
+    q64 = torch.randn(2, 4, analysis.seq_q, 16, dtype=torch.float64)
+
+    params = inspect.signature(type(fn)._apply).parameters
+    assert list(params) == ["self", "fn", "recurse"]
+    assert params["recurse"].default is True
+
+    with torch.no_grad():
+        fn(q64, q64, q64)
+    assert len(fn._relocated) == 1 and len(fn._relocated_mask) == 1
+
+    # Keyword recurse=False: buffers still processed, caches still cleared.
+    idx_before = fn.kv_block_indices
+    fn._apply(lambda t: t, recurse=False)
+    assert fn._relocated == {} and fn._relocated_mask == {}
+    assert fn.kv_block_indices is idx_before
+
+    # Positional recurse (nn.Module child-recursion spelling) and the
+    # recurse=True default both keep the cache-clearing contract.
+    with torch.no_grad():
+        fn(q64, q64, q64)
+    fn._apply(lambda t: t, False)
+    assert fn._relocated == {} and fn._relocated_mask == {}
+    with torch.no_grad():
+        fn(q64, q64, q64)
+    fn._apply(lambda t: t)
+    assert fn._relocated == {} and fn._relocated_mask == {}
+
+
+def test_block_sparse_sdpa_function_shallow_copy_cache_hygiene() -> None:
+    """MKT-218: ``copy.copy(module)`` starts with fresh relocation caches.
+
+    ``copy.copy`` transfers ``__dict__`` values by reference, so without the
+    ``__copy__`` override a shallow copy of a warmed module would alias the
+    original's ``_relocated`` / ``_relocated_mask`` objects and forwards on
+    either side would mutate the other's cache state. Shallow copies still
+    share the registered buffers (unchanged semantics); direct shallow
+    copies of the cache objects themselves start empty, mirroring
+    ``__deepcopy__`` / pickle.
+    """
+    torch.manual_seed(174)
+    analysis, _ = _sliding_window_sdpa_analysis()
+    assert analysis.local_additive_mask is not None
+    fn = BlockSparseSDPAFunction(analysis).eval()
+    dev = torch.device("cpu")
+    q64 = torch.randn(2, 4, analysis.seq_q, 16, dtype=torch.float64)
+
+    with torch.no_grad():
+        fn(q64, q64, q64)  # warm
+    assert len(fn._relocated) == 1 and len(fn._relocated_mask) == 1
+
+    fn_copy = copy.copy(fn)
+    assert fn_copy is not fn
+    assert fn_copy._relocated is not fn._relocated
+    assert fn_copy._relocated_mask is not fn._relocated_mask
+    assert fn_copy._relocated == {} and fn_copy._relocated_mask == {}
+    # Shallow-copy semantics otherwise unchanged: same buffer objects.
+    assert fn_copy.kv_block_indices is fn.kv_block_indices
+    assert fn_copy.local_additive_mask is fn.local_additive_mask
+
+    # Forwarding both: identical outputs, each repopulating its OWN cache.
+    with torch.no_grad():
+        out_orig = fn(q64, q64, q64)
+        out_copy = fn_copy(q64, q64, q64)
+    assert torch.allclose(out_orig, out_copy, atol=1e-6)
+    assert fn._relocated[dev] is not fn_copy._relocated[dev]
+    assert (
+        fn._relocated_mask[(dev, torch.float64)]
+        is not fn_copy._relocated_mask[(dev, torch.float64)]
+    )
+
+    # Direct shallow copies of the cache objects start empty as well.
+    fresh_idx = copy.copy(fn._relocated)
+    fresh_mask = copy.copy(fn._relocated_mask)
+    assert isinstance(fresh_idx, _RelocationCache) and fresh_idx == {}
+    assert isinstance(fresh_mask, _RelocationCache) and fresh_mask == {}
 
 
 def test_block_sparse_sdpa_function_inference_mode_coherence() -> None:
@@ -736,23 +863,41 @@ def test_block_sparse_sdpa_function_exports_through_markat_exporter(device: str)
     assert report_cold.ort_fidelity is not None
     assert report_cold.ort_fidelity.max_abs_error < 1e-4
     assert [inp.name for inp in proto_cold.graph.input] == ["q", "k", "v"]
-    init_types_shapes = [
-        (init.data_type, list(init.dims)) for init in proto_cold.graph.initializer
+    inits = [
+        (init.name, init.data_type, list(init.dims))
+        for init in proto_cold.graph.initializer
     ]
-    # Schedule mask ([1, 1, 6, 32, 96] float32, data_type=1) and int64 gather
-    # indices (data_type=7) are baked as ONNX initializers.
-    assert (1, list(bs_mod.local_additive_mask.shape)) in init_types_shapes
-    assert any(dt == 7 and dims[:2] == [6, 3] for dt, dims in init_types_shapes)
+    # The schedule is baked as ONNX initializers, never runtime graph inputs
+    # (MKT-218 pins the provenance): the additive mask keeps the schedule
+    # buffer's name -- ``<rewritten-module-path>.local_additive_mask`` -- at
+    # its float32 dims (data_type=1); the int64 gather indices (data_type=7)
+    # bake under an auto-generated ``val_N`` name in gathered shape
+    # [nq, k_max, 1] (trailing 1 for the broadcast Gather), so their dims --
+    # not names -- are the stable pin.
+    mask_dims = list(bs_mod.local_additive_mask.shape)
+    assert any(
+        name.endswith("local_additive_mask") and dt == 1 and dims == mask_dims
+        for name, dt, dims in inits
+    )
+    assert any(dt == 7 and dims[:2] == [6, 3] for _, dt, dims in inits)
 
     # Warm the caches via eager execution, then re-export and assert invariance.
     with torch.no_grad():
         assert torch.allclose(model(q, q, q), gm(q, q, q), atol=1e-5)
-    assert dev in bs_mod._relocated
+    # Cache keys are the field tensors' CONCRETE device -- cuda materializes
+    # index 0 (device('cuda') != device('cuda:0')), so assert with q.device.
+    assert q.device in bs_mod._relocated
     proto_warm, report_warm = export_onnx(gm, (q, q, q), verify_ort=True)
     assert report_warm.onnx_checker_passed
     assert report_warm.ort_fidelity is not None
     assert report_warm.ort_fidelity.max_abs_error < 1e-4
     assert [inp.name for inp in proto_warm.graph.input] == ["q", "k", "v"]
+    # Warm export bakes the same schedule initializer as the cold one.
+    assert any(
+        init.name.endswith("local_additive_mask")
+        and list(init.dims) == mask_dims
+        for init in proto_warm.graph.initializer
+    )
     assert [n.op_type for n in proto_warm.graph.node] == [
         n.op_type for n in proto_cold.graph.node
     ]
