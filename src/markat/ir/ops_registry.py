@@ -35,6 +35,13 @@ Deliberate slice limits:
   intentionally have no ``mem_bytes_fn``: they are strided views that move
   no data; ``contiguous`` is the only layout op that materializes and
   models its copy.
+- Layout-transparency invariant (MKT-214): every ``liftable`` descriptor is
+  stride-transparent -- ATen/functional semantics that never observe memory
+  layout, with exact ``nn.Linear`` the only liftable module spelling.
+  ``contiguous`` is the sole liftable exception that materializes a layout,
+  and the lifting pass's opaque-consumer gate
+  (``pass_runner._is_load_bearing_contiguous``) keeps its fold
+  value-preserving.
 
 MKT-202 addition: the functional activation spellings (``relu``, ``gelu``,
 ``silu``) and the ``unsqueeze``/``squeeze``/``unflatten`` layout ops are
@@ -487,6 +494,25 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
         flops_fn=_zero_flops,
     ),
     OpDescriptor(
+        # Layout-transparency invariant (MKT-214). This is the ONLY liftable
+        # descriptor whose output materializes a fresh memory layout: every
+        # other liftable descriptor is an ATen/functional op (or exact
+        # nn.Linear, the only liftable call_module spelling) whose semantics
+        # never observe strides. That invariant is what makes
+        # ``pass_runner._is_load_bearing_contiguous``'s use of
+        # ``_is_algebraic_node`` sound: folding ``contiguous(x) == x`` is
+        # value-preserving exactly when every consumer is layout-transparent.
+        # ``tests/test_ops_registry.py`` pins this contract by enumeration,
+        # exactly: the closed reviewed liftable name set; the callable
+        # provenance rule (ATen-namespace overloads or ``torch``/``torch.*``/
+        # operator-layer callables -- plugin overloads are rejected by their
+        # op namespace, their ``__module__`` is torch-prefixed); exact
+        # ``nn.Linear`` as the only liftable module spelling; and
+        # ``contiguous`` as the only materializing layout op and the only
+        # copy-modeling liftable. A future composite module or plugin op
+        # that reads raw pointers must NOT be registered with
+        # ``liftable=True``: it fails that test until the reviewed set and
+        # the gate's guard are consciously extended together.
         name="contiguous",
         function_targets=_resolved_targets(
             aten=(("contiguous", "default"),)

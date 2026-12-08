@@ -910,6 +910,229 @@ def test_registry_semantic_flags() -> None:
         assert OP_REGISTRY[name].mem_bytes_fn is None
 
 
+#: The exact reviewed liftable set. A new liftable descriptor must land here
+#: AND satisfy the stride-transparency checks below; until then the contract
+#: test fails, so a future entry cannot silently bypass the contiguous fold.
+_REVIEWED_LIFTABLE_NAMES = frozenset(
+    {
+        "add",
+        "sub",
+        "mul",
+        "div",
+        "neg",
+        "matmul",
+        "mm",
+        "bmm",
+        "transpose",
+        "t",
+        "permute",
+        "reshape",
+        "view",
+        "contiguous",
+        "linear",
+        "flatten",
+        "relu",
+        "gelu",
+        "silu",
+        "unsqueeze",
+        "squeeze",
+        "unflatten",
+        "cat",
+        "einsum",
+        "getitem",
+        "split",
+        "chunk",
+        "conv2d_functional",
+    }
+)
+
+#: Interpreter-stable module provenance for plain liftable callables
+#: (``operator.add`` reports ``_operator`` on CPython, ``operator`` elsewhere).
+_TRANSPARENT_CALLABLE_MODULES = frozenset({"torch", "torch.nn", "operator", "_operator"})
+
+
+def _liftable_callable_is_stride_transparent(target: Any) -> bool:
+    """True when one liftable ``call_function`` target is stride-transparent.
+
+    ATen overloads are transparent by construction; a raw-pointer plugin
+    overload is rejected by its op namespace, NOT by ``__module__`` prefix --
+    a plugin op reports a torch-prefixed module (``torch._ops.<ns>``), so a
+    naive prefix check alone would admit it. Any other callable must come
+    from ``torch``, ``torch.*``, or the standard ``operator`` layer (never
+    sibling packages like ``torchvision.*`` or ``torchaudio.*``).
+    """
+    if isinstance(target, torch._ops.OpOverload):
+        return target.namespace == "aten"
+    module = getattr(target, "__module__", "") or ""
+    return module in _TRANSPARENT_CALLABLE_MODULES or module.startswith("torch.")
+
+
+def _liftable_transparency_violations(
+    entries: Any,
+) -> list[str]:
+    """Enumerate ``(name, descriptor)`` pairs and report contract violations.
+
+    The predicate ``tests/test_ops_registry.py`` pins for every
+    ``liftable=True`` descriptor:
+
+    - its name is in the reviewed liftable set (closed list);
+    - its ``call_module`` spelling is exactly ``nn.Linear`` (only liftable
+      module), it carries no second liftable module spelling;
+    - every ``call_function`` target is an ATen-namespace overload or a
+      ``torch``/``torch.*``/operator-layer callable (never a plugin overload);
+    - it models no dense-copy traffic unless it is ``contiguous`` (the only
+      materializing layout op, guarded by the opaque-consumer gate).
+    """
+    violations: list[str] = []
+    for name, descriptor in entries:
+        if not descriptor.liftable:
+            continue
+        if name not in _REVIEWED_LIFTABLE_NAMES:
+            violations.append(f"{name}: liftable name outside the reviewed set")
+        if descriptor.module_targets and not (
+            name == "linear" and descriptor.module_targets == (nn.Linear,)
+        ):
+            violations.append(
+                f"{name}: liftable call_module spelling other than exact nn.Linear"
+            )
+        for target in descriptor.function_targets:
+            if not _liftable_callable_is_stride_transparent(target):
+                violations.append(
+                    f"{name}: liftable function target {target!r} is not an "
+                    "ATen/functional spelling"
+                )
+        if descriptor.layout_only and descriptor.mem_bytes_fn is not None and name != "contiguous":
+            violations.append(f"{name}: second materializing layout op")
+        if descriptor.mem_bytes_fn is _copy_mem_bytes and name != "contiguous":
+            violations.append(f"{name}: liftable descriptor models a dense copy")
+    return violations
+
+
+def test_liftable_descriptors_are_layout_transparent() -> None:
+    """MKT-214: only stride-transparent ops may carry ``liftable=True``.
+
+    ``pass_runner._is_load_bearing_contiguous`` folds ``contiguous(x) == x``
+    behind an all-liftable consumer set. That fold is value-preserving only
+    because every liftable descriptor is layout-transparent: an ATen or
+    functional op whose semantics never observe strides, or exact
+    ``nn.Linear`` -- the only liftable ``call_module`` spelling. A composite
+    module or plugin op that reads raw pointers must stay cost-only
+    (``liftable=False``); registering it ``liftable`` would let the gate fold
+    away a load-bearing copy.
+    """
+    assert _liftable_transparency_violations(OP_REGISTRY.items()) == []
+    actual_liftable = {name for name, desc in OP_REGISTRY.items() if desc.liftable}
+    assert actual_liftable == _REVIEWED_LIFTABLE_NAMES
+
+
+def _probe_plugin_overload() -> Any:
+    """Register (once) and return a non-ATen plugin ``OpOverload``."""
+    if not torch._C._dispatch_has_kernel("mutprobe::read_raw_schedule"):
+        @torch.library.custom_op("mutprobe::read_raw_schedule", mutates_args=())
+        def _read_raw(q: torch.Tensor) -> torch.Tensor:
+            # Raw-pointer consumer shape: opaque kernel, never traced here.
+            return q
+
+    return torch.ops.mutprobe.read_raw_schedule.default
+
+
+def test_liftable_invariant_mutation_probe() -> None:
+    """Review mutation probe: each hazard shape must be rejected (A/B/C/D/E).
+
+    Each hazard is injected into an in-memory copy of the registry inputs and
+    must be flagged by exactly the rule designed for it:
+
+    - A: a liftable raw-pointer plugin ``call_function`` (and a ``torchvision``
+      prefix-collision callable) under an already-reviewed name -- only the
+      callable-provenance rule catches it;
+    - B: a liftable materializing non-layout op under an already-reviewed
+      name -- only the dense-copy rule catches it;
+    - C: a liftable composite ``call_module`` other than exact ``nn.Linear``
+      under an already-reviewed name -- only the module-target rule catches it;
+    - D: a second materializing layout op under an already-reviewed name --
+      caught by the materializing-layout rule;
+    - E: a liftable view-like op under a new name -- only the closed
+      reviewed-set rule catches it.
+
+    The unmodified registry passes the contract test
+    (``test_liftable_descriptors_are_layout_transparent``).
+    """
+    plugin = _probe_plugin_overload()
+    assert isinstance(plugin, torch._ops.OpOverload)
+    assert plugin.namespace != "aten"
+
+    def _fake_torchvision_callable(x: torch.Tensor) -> torch.Tensor:
+        return x
+
+    _fake_torchvision_callable.__module__ = "torchvision.ops.deform_conv"
+
+    # The provenance predicate directly: ATen overloads and torch/operator
+    # layer callables are transparent; plugin overloads and sibling
+    # ``torchvision.*`` packages are not.
+    assert _liftable_callable_is_stride_transparent(torch.ops.aten.add.default)
+    assert _liftable_callable_is_stride_transparent(torch.nn.functional.linear)
+    assert _liftable_callable_is_stride_transparent(torch.add)
+    assert _liftable_callable_is_stride_transparent(operator.add)
+    assert not _liftable_callable_is_stride_transparent(plugin)
+    assert not _liftable_callable_is_stride_transparent(_fake_torchvision_callable)
+
+    # Case A1: plugin call_function, liftable, reviewed name ("linear").
+    hazard_a = list(OP_REGISTRY.items()) + [
+        ("linear", OpDescriptor(name="linear", function_targets=(plugin,)))
+    ]
+    violations_a = _liftable_transparency_violations(hazard_a)
+    assert len(violations_a) == 1, violations_a
+    assert "function target" in violations_a[0]
+
+    # Case A2: sibling torch-prefixed package ("torchvision.*"), reviewed name.
+    hazard_a2 = list(OP_REGISTRY.items()) + [
+        ("linear", OpDescriptor(name="linear", function_targets=(_fake_torchvision_callable,)))
+    ]
+    violations_a2 = _liftable_transparency_violations(hazard_a2)
+    assert len(violations_a2) == 1, violations_a2
+    assert "function target" in violations_a2[0]
+
+    # Case B: materializing non-layout op, liftable, reviewed name ("cat").
+    hazard_b = list(OP_REGISTRY.items()) + [
+        ("cat", OpDescriptor(name="cat", function_targets=(torch.cat,), mem_bytes_fn=_copy_mem_bytes))
+    ]
+    violations_b = _liftable_transparency_violations(hazard_b)
+    assert len(violations_b) == 1, violations_b
+    assert "dense copy" in violations_b[0]
+
+    # Case C: composite call_module other than exact nn.Linear, reviewed name.
+    hazard_c = list(OP_REGISTRY.items()) + [
+        ("relu", OpDescriptor(name="relu", module_targets=(nn.ReLU,)))
+    ]
+    violations_c = _liftable_transparency_violations(hazard_c)
+    assert len(violations_c) == 1, violations_c
+    assert "call_module spelling" in violations_c[0]
+
+    # Case D: second materializing layout op (custom mem_bytes_fn), reviewed name.
+    hazard_d = list(OP_REGISTRY.items()) + [
+        (
+            "view",
+            OpDescriptor(
+                name="view",
+                method_names=("view",),
+                layout_only=True,
+                mem_bytes_fn=lambda shapes, db: 1.0,
+            ),
+        )
+    ]
+    violations_d = _liftable_transparency_violations(hazard_d)
+    assert len(violations_d) == 1, violations_d
+    assert "second materializing layout op" in violations_d[0]
+
+    # Case E: view-like op (layout-only, moves no data), new name.
+    hazard_e = list(OP_REGISTRY.items()) + [
+        ("rview", OpDescriptor(name="rview", method_names=("mview",), layout_only=True))
+    ]
+    violations_e = _liftable_transparency_violations(hazard_e)
+    assert len(violations_e) == 1, violations_e
+    assert "outside the reviewed set" in violations_e[0]
+
+
 def test_registry_and_descriptors_are_immutable() -> None:
     descriptor = OP_REGISTRY["add"]
     with pytest.raises(TypeError):
