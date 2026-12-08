@@ -22,6 +22,8 @@ measurements) cannot be machine-checked and stay a review obligation.
 from __future__ import annotations
 
 import argparse
+import json
+import os
 import re
 import subprocess
 import sys
@@ -34,6 +36,10 @@ except ModuleNotFoundError:  # Python 3.10
 
 ROOT = Path(__file__).resolve().parents[1]
 MIN_TOTAL_COVERAGE = 95.0
+
+# Diff budget (AGENTS.md Phase 3): the maximum number of changed lines outside
+# test files in one PR.
+MAX_NON_TEST_DIFF_LINES = 500
 
 SKIP_PATTERNS = (
     r"pytest\.mark\.skip\b",
@@ -127,6 +133,25 @@ def _diff(base: str, head: str, paths: list[str]) -> str:
     return _git("diff", "--unified=0", base, head, "--", *paths).stdout
 
 
+def pr_body() -> str | None:
+    """Return the PR body when running in a pull-request context, else None.
+
+    `PR_BODY` overrides (tests/local); otherwise the GitHub Actions event
+    payload carries the pull request for `pull_request` runs.
+    """
+    override = os.environ.get("PR_BODY")
+    if override:
+        return override
+    event = os.environ.get("GITHUB_EVENT_PATH")
+    if not event:
+        return None
+    try:
+        payload = json.loads(Path(event).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return (payload.get("pull_request") or {}).get("body") or None
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Enforce the repository merge policy.")
     parser.add_argument("--base-ref", default="origin/main", help="Base ref to compare against")
@@ -134,6 +159,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     errors: list[str] = []
+    notes: list[str] = []
     head = args.head_ref
     base = resolve_base(args.base_ref, head)
 
@@ -177,6 +203,28 @@ def main(argv: list[str] | None = None) -> int:
             for path in _git("diff", "--name-only", base, head).stdout.splitlines()
             if path
         ]
+        # Single-concern guidance (AGENTS.md Phase 3): the non-test diff size is
+        # measured and reported; ~500 lines is a review-tractability guideline,
+        # not a hard cap — features that cannot be decomposed may exceed it.
+        # Test files are uncapped. Workflows and governance files count.
+        non_test_paths = [
+            path
+            for path in changed
+            if not path.startswith("tests/")
+            and not path.endswith("test")
+            and not path.endswith("_test.py")
+            and not path.endswith("test.py")
+        ]
+        non_test_lines = sum(
+            sum(1 for _ in changed_lines(_diff(base, head, [path])))
+            for path in non_test_paths
+        )
+        if non_test_lines > MAX_NON_TEST_DIFF_LINES:
+            notes.append(
+                f"diff guideline: {non_test_lines} non-test changed lines "
+                f"exceeds the ~{MAX_NON_TEST_DIFF_LINES}-line review guideline "
+                f"(fine when the PR is single-concern)"
+            )
         source_paths = [
             path
             for path in changed
@@ -198,6 +246,18 @@ def main(argv: list[str] | None = None) -> int:
 
     print(f"policy: base={base or 'none'} head={head}")
     print(f"policy: floor={floor if floor is not None else 'missing'} branch={branch}")
+    # Traceability (AGENTS.md Section 4): every PR names its plan ticket and
+    # links the tracking issue, so the epic's Delivered-in ledger links
+    # automatically. Checked only where a PR body exists (CI pull_request run
+    # or PR_BODY override); local diff-only runs cannot.
+    body = pr_body()
+    if body is not None and not re.search(r"Plan ticket:[*\s]*MKT-\d+", body, re.IGNORECASE):
+        errors.append(
+            "PR body is missing its plan-ticket reference: add a line like "
+            "'Plan ticket: MKT-xxx' (and a Fixes/link to the tracking issue)"
+        )
+    for note in notes:
+        print(f"policy note: {note}")
     if errors:
         for error in errors:
             print(f"FAIL: {error}")
