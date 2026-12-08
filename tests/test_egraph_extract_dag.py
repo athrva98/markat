@@ -6,24 +6,22 @@
 The pre-MKT-203 extractor optimised a per-e-class *tree* cost: every edge added
 the child's whole subtree cost, so a shared e-class was charged once per parent.
 The tests below measure that over-charge, prove the DAG extractor's optimality
-against an exhaustive oracle on small islands, pin the acyclicity rejection, and
-measure the latency gate on a 32-layer Transformer-shaped island.
+against an exhaustive oracle on small islands, pin the acyclicity rejection with
+its exact selection and expansion count, and pin the deterministic fallback
+behaviour of the size gate and of the solver's budget mechanism on a 32-layer
+Transformer-shaped island.
 
-The latency gate measures **process/thread CPU time** with the same
-`QueryThreadCycleTime` clock as the MKT-201 saturation benchmark: wall time lets
-a co-scheduled process turn a measurement into noise, CPU time counts only the
-cycles the extractor actually executes.
+No test here asserts on a measured duration (MKT-217): a single-shot pass/fail
+against a real clock is banned. The budget mechanism is exercised through its
+deterministic semantics instead — a zero budget, and fake or step clocks — so a
+budget-exhausted branch is reached by construction, never by timing.
 """
 
 from __future__ import annotations
 
 import itertools
-import os
 import random
-import subprocess
-import sys
 import time
-from pathlib import Path
 from typing import Any, Callable
 
 import pytest
@@ -56,49 +54,6 @@ if _rs_bridge.require_rust_extension() and not HAVE_RS:
         "reference engine. Install the built wheel or unset MARKAT_REQUIRE_RS."
     )
 ENGINE_NAMES = ["python"] + (["rust"] if HAVE_RS else [])
-
-LATENCY_LIMIT_S = 0.025
-
-
-def _make_cpu_clock():
-    """CPU seconds at the finest clock available (see MKT-201 benchmark gate)."""
-    if sys.platform != "win32":  # pragma: no cover - CI-only branch
-        return time.process_time
-    try:  # pragma: no cover - Windows-only clock
-        import ctypes
-        from ctypes import wintypes
-
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.GetCurrentThread.restype = wintypes.HANDLE
-        query = kernel32.QueryThreadCycleTime
-        query.argtypes = [wintypes.HANDLE, ctypes.POINTER(ctypes.c_ulonglong)]
-        query.restype = wintypes.BOOL
-        handle = kernel32.GetCurrentThread()
-        value = ctypes.c_ulonglong()
-
-        def cycles() -> int | None:
-            if not query(handle, ctypes.byref(value)):
-                return None
-            return value.value
-
-        start_cycles = cycles()
-        if start_cycles is None:
-            return time.process_time
-        start = time.perf_counter()
-        while time.perf_counter() - start < 0.05:
-            pass
-        rate = (cycles() - start_cycles) / (time.perf_counter() - start)
-    except (AttributeError, OSError):  # pragma: no cover - old Windows fallback
-        return time.process_time
-
-    def cpu_seconds() -> float:  # pragma: no cover - Windows-only clock
-        current = cycles()
-        return time.process_time() if current is None else current / rate
-
-    return cpu_seconds
-
-
-CPU_SECONDS = _make_cpu_clock()
 
 
 def _engine(name: str) -> Any:
@@ -445,8 +400,16 @@ def test_diamond_is_globally_minimal_and_proved_by_exhaustion(engine: str) -> No
     assert _selected_artifact_cost(eg, tree_selection, root, _diamond_costs) == 13.0
 
 
-def test_cost_attractive_cycle_is_rejected() -> None:
-    """A 1 + 1 + 1 cycle beats every acyclic option and must be rejected."""
+def test_cost_attractive_cycle_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A 1 + 1 + 1 cycle beats every acyclic option and must be rejected.
+
+    The default ``solve_island`` budget reads the real process clock, and a
+    mis-calibrated host clock inflated that reading by up to 19.7x, exhausting
+    the 20 ms budget and demoting this island to greedy on CI (MKT-217). The
+    budget is now consumed through a step clock, so the exact search can never
+    be starved by host speed, and the outcome itself — selection, cost, and
+    expansion count — is pinned as the regression contract.
+    """
     island = _island_from_nodes(
         4,
         [
@@ -463,12 +426,28 @@ def test_cost_attractive_cycle_is_rejected() -> None:
     # Both loop nodes would cost 3 total but are cyclic; the acyclic optimum is
     # one loop plus the other class's leaf: 1 + 10 + 1 = 12.
     assert oracle == 12.0
-    solution = solve_island(island)
+
+    import markat.egraph.extract as extract_module
+
+    calls = [0]
+
+    def step_clock() -> float:
+        calls[0] += 1
+        return calls[0] * 0.001
+
+    monkeypatch.setattr(extract_module.time, "process_time", step_clock)
+    solution = solve_island(island, budget_seconds=1.0)
+
+    assert calls[0] > 0, "the solver must consult its budget clock"
     assert solution.mode == "exact"
+    assert solution.exact is True
     assert solution.total == oracle
-    chosen = {owner: solution.selection[owner] for owner in range(4)}
-    assert chosen[3] is not None
-    assert not (chosen[1] == 1 and chosen[2] == 3)
+    # Per-class chosen candidate: the *loop* for class A (its child resolves
+    # into B), the leaf for class B, and the root — never both loop nodes,
+    # which would close a cycle.
+    assert solution.selection == (0, 1, 4, 5)
+    # The root Lagrangian bound plus five branch expansions close the island.
+    assert solution.expansions == 6
 
 
 @pytest.mark.parametrize("seed", range(60))
@@ -635,7 +614,7 @@ def test_budget_exhaustion_falls_back_to_greedy() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 500-node exactness and the latency gate
+# 500-node exactness and the deterministic fallback contract
 # ---------------------------------------------------------------------------
 
 
@@ -693,45 +672,6 @@ def test_single_connected_component_above_the_size_gate_uses_greedy() -> None:
     assert solution.bound <= solution.total
 
 
-def _chained_solve_cpu_ms(engine: str, layers: int, fanout: int) -> float:
-    """Measure uninstrumented ``solve_island`` CPU time in ms (best of 5)."""
-    test_file = Path(__file__).resolve()
-    repo = test_file.parents[1]
-    script = (
-        "import runpy\n"
-        f"ns = runpy.run_path({str(test_file)!r})\n"
-        f"eg = ns['_engine']({engine!r})\n"
-        f"root = ns['_chained_transformer_graph'](eg, {layers}, {fanout})\n"
-        "island = ns['build_island'](eg, ns['_layer_costs'], [root])\n"
-        "clock = ns['CPU_SECONDS']\n"
-        "best = float('inf')\n"
-        "for _ in range(5):\n"
-        "    start = clock()\n"
-        "    if " + f"{engine!r} == 'rust':\n"
-        "        sol = ns['_rust_solve'](island, 0.02, ns['MAX_EXACT_NODES'])\n"
-        "        assert sol[1] == 'exact' and sol[2] is True\n"
-        "    else:\n"
-        "        sol = ns['solve_island'](island)\n"
-        "        assert sol.mode == 'exact' and sol.exact is True\n"
-        "    best = min(best, clock() - start)\n"
-        "print(best * 1e3)\n"
-    )
-    env = dict(os.environ)
-    existing = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = os.pathsep.join(
-        part for part in (str(repo / "src"), existing) if part
-    )
-    completed = subprocess.run(
-        [sys.executable, "-c", script],
-        cwd=repo,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    return float(completed.stdout.strip().splitlines()[-1])
-
-
 @pytest.mark.parametrize("engine", ENGINE_NAMES)
 @pytest.mark.parametrize(
     "layers,fanout,expected_nodes",
@@ -742,10 +682,10 @@ def _chained_solve_cpu_ms(engine: str, layers: int, fanout: int) -> float:
         (24, 5, 482),
     ],
 )
-def test_chained_islands_under_five_hundred_nodes_solve_exact_within_budget(
+def test_chained_islands_under_five_hundred_nodes_solve_exact(
     engine: str, layers: int, fanout: int, expected_nodes: int
 ) -> None:
-    """Single-component chained islands <= 500 nodes close with exact=True < 20 ms."""
+    """Single-component chained islands <= 500 nodes close exactly."""
     eg = _engine(engine)
     root = _chained_transformer_graph(eg, layers=layers, fanout=fanout)
     island = build_island(eg, _layer_costs, [root])
@@ -774,11 +714,10 @@ def test_chained_islands_under_five_hundred_nodes_solve_exact_within_budget(
     assert bound == pytest.approx(expected_total, abs=1e-9)
     assert bound <= total + 1e-12
     assert greedy_total == pytest.approx(expected_total, abs=1e-12)
-
-    measured_ms = _chained_solve_cpu_ms(engine, layers, fanout)
-    assert measured_ms < EXACT_BUDGET_SECONDS * 1e3, (
-        f"{engine} ({layers}, {fanout}) took {measured_ms:.3f} ms >= 20 ms"
-    )
+    if engine == "python":
+        # The Lagrangian root bound closes every one of these islands without
+        # branching; a larger count would mean the bound or the order changed.
+        assert solution.expansions == 1
 
 
 _fake_clock_origin = [0.0]
@@ -1002,9 +941,9 @@ def test_fano_steiner_integrality_gap_island_and_boundary_costs(
     expected = 2.0 * (3.0 * fac_cost + 7.0 * 0.1 + 6.0 * 0.5)
     # 4.0 s, not 0.02: this test's purpose is exactness against the oracle
     # (the Fano integrality gap forces real branching — measured 902
-    # expansions / 0.07-0.11 s on a fast host; the 4.0 s budget keeps the
-    # exactness assertion stable on the slowest CI cores). Latency is gated
-    # separately by the 32-layer test against the 20 ms product budget.
+    # expansions / 0.07-0.11 s on a fast host; the generous budget keeps the
+    # exactness assertion stable on the slowest CI cores without asserting
+    # anything about time).
     ref = solve_island(island, budget_seconds=4.0)
     assert ref.mode == "exact"
     assert ref.exact is True
@@ -1098,60 +1037,20 @@ def _layer_costs(enode: ENode, eg: Any) -> float:
     return 1.0
 
 
-def _full_extraction_cpu_ms(engine: str) -> float:
-    """Measure the full public extraction in an uninstrumented subprocess.
-
-    Coverage tracing slows the pure-Python extractor by ~3x, so timing the
-    25 ms product gate in the coverage-enabled test process would measure the
-    tracer rather than the algorithm. The child imports the worktree sources,
-    rebuilds the same 32-layer graph through the public API, and reports the
-    best of five full-region CPU times; the parent asserts the 25 ms gate on
-    that number.
-    """
-    test_file = Path(__file__).resolve()
-    repo = test_file.parents[1]
-    script = (
-        "import runpy\n"
-        f"ns = runpy.run_path({str(test_file)!r})\n"
-        f"eg = ns['_engine']({engine!r})\n"
-        "root = ns['_chained_transformer_graph'](eg, 32, 5)\n"
-        "costs = ns['_layer_costs']\n"
-        "clock = ns['CPU_SECONDS']\n"
-        "best = float('inf')\n"
-        "for _ in range(5):\n"
-        "    start = clock()\n"
-        "    eg.extract_best(costs, roots=[root])\n"
-        "    best = min(best, clock() - start)\n"
-        "print(best * 1e3)\n"
-    )
-    env = dict(os.environ)
-    existing = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = os.pathsep.join(
-        part for part in (str(repo / "src"), existing) if part
-    )
-    completed = subprocess.run(
-        [sys.executable, "-c", script],
-        cwd=repo,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    return float(completed.stdout.strip().splitlines()[-1])
-
-
 @pytest.mark.parametrize("engine", ENGINE_NAMES)
-def test_thirty_two_layer_island_latency(engine: str) -> None:
+def test_thirty_two_layer_island_above_the_size_gate_is_deterministically_greedy(
+    engine: str,
+) -> None:
     """32 layers x 5-way shared QKV fanout, 642 candidate e-nodes.
 
     The island is above the exact-solver size gate (500 candidate e-nodes), so
-    the documented deterministic greedy path answers it. The timed region is the
-    **full public extraction** — island construction, solving, and annotation —
-    on a pre-built graph, which is what production pays. It is measured in an
-    uninstrumented subprocess so branch-coverage tracing cannot inflate it; the
-    clock is the MKT-201 process-CPU clock, so a co-scheduled process cannot
-    inflate it either. The 25 ms floor is the acceptance gate; the measured value
-    is reported.
+    the documented deterministic greedy path answers it through the full public
+    extraction — island construction, solving, and annotation. The MKT-204
+    latency gate this test used to enforce was a real-clock budget (removed in
+    MKT-217): a single-shot pass/fail on a measured duration is banned, and the
+    recorded measurements live with the MKT-204 ticket instead. What stays here
+    is the deterministic contract: the selection, its artifact cost, and the
+    solver provenance.
     """
     eg = _engine(engine)
     root = _chained_transformer_graph(eg, layers=32, fanout=5)
@@ -1160,15 +1059,21 @@ def test_thirty_two_layer_island_latency(engine: str) -> None:
     assert len(island.nodes) > MAX_EXACT_NODES
     expected = 32.0 * (1000.0 + 5.0 * 10.0 + 4.0 * 1.0)
 
-    measured_ms = _full_extraction_cpu_ms(engine)
+    entries = eg.extract_best(_layer_costs, roots=[root])
+    assert _selected_artifact_cost(eg, entries, root, _layer_costs) == pytest.approx(
+        expected, abs=1e-9
+    )
+    # The greedy selection prefers every shared projection over the duplicate:
+    # 5 consumers x 32 layers reuse nodes, no duplicate-compute node survives.
+    assert entries[eg.find(root)][1].op == "add"
+    assert sum(1 for _, enode in entries.values() if enode.op.startswith("reuse")) == 160
+    assert sum(1 for _, enode in entries.values() if enode.op.startswith("dup")) == 0
 
     solution = solve_island(island)
     assert solution.mode == "greedy"
+    assert solution.exact is False
     assert solution.total == expected
     assert solution.bound <= solution.total
-
-    assert measured_ms < LATENCY_LIMIT_S * 1e3, f"measured {measured_ms:.3f} ms"
-    print(f"{engine} 32-layer full extraction: {measured_ms:.3f} ms (gate 25 ms)")
 
 
 def test_default_roots_tolerate_a_rank_increasing_edge() -> None:

@@ -14,6 +14,12 @@ mechanically are:
    is a corner cut, and none is permitted by AGENTS.md.
 3. No workflow gains ``continue-on-error: true`` or an ``if: false`` guard.
 4. Executable changes under ``src/markat`` include a test-file change.
+5. No wall-clock/time-budget assertion is added to a correctness test: a
+   bound or ratio over a real clock as pass/fail has failed CI repeatedly
+   through scheduler and spin-wait noise (MKT-217). Deterministic pins (node
+   counts, expansion counts, rule-fire multisets) make time checks
+   unnecessary; measurements belong only in benchmark files, which record
+   per-run artifacts for the MKT-406 tracked trend without pass/fail.
 
 Rules that need judgment (root-caused fixes, measured thresholds, real-runtime
 measurements) cannot be machine-checked and stay a review obligation.
@@ -60,6 +66,12 @@ WORKFLOW_BYPASS_PATTERNS = (
     r"--deselect\b",
     r"--ignore\b",
 )
+
+# MKT-217: a wall-clock bound or ratio must never be a test's pass/fail.
+# Deliberately simple and low-false-positive: flag an added test line only
+# when a clock-call name AND a comparison operator share the line.
+TIMING_CLOCK_CALLS = re.compile(r"process_time|perf_counter|time\.time|monotonic")
+TIMING_COMPARISON_OPS = ("<=", ">=", "<", ">")
 
 
 def _git(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -129,6 +141,24 @@ def matches_skip(line: str) -> bool:
     return any(re.search(pattern, line) for pattern in SKIP_PATTERNS)
 
 
+def is_benchmark_test_path(path: str) -> bool:
+    """True for test files that record benchmark measurements for the trend."""
+    return "benchmark" in Path(path).name
+
+
+def matches_timing_assertion(line: str) -> bool:
+    """True when a test line reads a real clock and compares the reading.
+
+    Both must appear on the same line so measurement scaffolding (a clock
+    call, or a comparison far from any clock) never trips the scan alone;
+    ``->`` is stripped first so return annotations are not read as ``>``.
+    """
+    scanned = line.replace("->", "")
+    if not TIMING_CLOCK_CALLS.search(scanned):
+        return False
+    return any(op in scanned for op in TIMING_COMPARISON_OPS)
+
+
 def _diff(base: str, head: str, paths: list[str]) -> str:
     return _git("diff", "--unified=0", base, head, "--", *paths).stdout
 
@@ -188,6 +218,25 @@ def main(argv: list[str] | None = None) -> int:
         for line in added_lines(skip_diff):
             if not is_ignorable(line) and matches_skip(line):
                 errors.append(f"skip/xfail marker added: {line.strip()}")
+
+        # MKT-217 (AGENTS.md Section 3, Test Integrity): a wall-clock bound or
+        # ratio may not be a correctness test's pass/fail. Benchmark files are
+        # the exception by design: they record per-run measurements for the
+        # MKT-406 tracked trend without gating on them.
+        test_paths = [
+            path
+            for path in _git("diff", "--name-only", base, head).stdout.splitlines()
+            if path.startswith("tests/") and path.endswith(".py")
+        ]
+        for path in test_paths:
+            if is_benchmark_test_path(path):
+                continue
+            path_diff = _diff(base, head, [path])
+            for line in added_lines(path_diff):
+                if not is_ignorable(line) and matches_timing_assertion(line):
+                    errors.append(
+                        f"wall-clock assertion added in {path}: {line.strip()}"
+                    )
 
         workflow_diff = _diff(base, head, [".github/workflows"])
         for line in added_lines(workflow_diff):
