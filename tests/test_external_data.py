@@ -421,7 +421,7 @@ def test_export_over_two_gigabytes_writes_external_sidecar(tmp_path: Path) -> No
     assert result["cosine"] > 0.999
     assert result["sqnr_db"] > 40.0
 
-    # Environment guards: the export must stay inside a CI-sized memory and time
-    # budget, and it must not serialize a second in-memory copy of the weights.
+    # Environment guard: the export must stay inside a CI-sized memory budget
+    # and must not serialize a second in-memory copy of the weights. Elapsed
+    # time is recorded in the report ("elapsed_s") but never asserted (MKT-217).
     assert result["peak_gb"] < 12.0
-    assert result["elapsed_s"] < 600.0

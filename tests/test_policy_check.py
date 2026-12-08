@@ -72,3 +72,48 @@ def test_workflow_bypass_patterns() -> None:
         re.search(pattern, "continue-on-error: false", re.IGNORECASE)
         for pattern in policy.WORKFLOW_BYPASS_PATTERNS
     )
+
+
+def test_wall_clock_assertions_are_flagged() -> None:
+    """MKT-217: a clock read compared on the same line is a banned assertion.
+
+    The fixtures are assembled from pieces defined on separate lines so this
+    self-test file does not trip the scan it exercises (the same trick the
+    skip-marker test uses for its own markers).
+    """
+    budget = " " + "<= 0.02"
+    floor = " " + ">= deadline"
+    above = " " + "> before"
+    under = " " + "< budget_s"
+    message = " " + "< BUDGET, f'took {elapsed:.1f} ms'"
+    process = "time." + "process_time()"
+    perf = "time." + "perf_counter()"
+
+    assert policy.matches_timing_assertion("assert " + process + " - start" + budget)
+    assert policy.matches_timing_assertion("assert " + "time.time()" + above)
+    assert policy.matches_timing_assertion("assert " + "perf_counter()" + floor)
+    assert policy.matches_timing_assertion("assert " + "monotonic() - start" + under)
+    assert policy.matches_timing_assertion("assert " + perf + " - start" + message)
+
+
+def test_non_asserting_clock_lines_are_not_flagged() -> None:
+    """Measurement scaffolding without a same-line comparison stays allowed."""
+    assert not policy.matches_timing_assertion("started = time." + "perf_counter()")
+    assert not policy.matches_timing_assertion(
+        'monkey.setattr(module.time, "process_' + 'time", step_clock)'
+    )
+    assert not policy.matches_timing_assertion("def step_clock() -> float:")
+    assert not policy.matches_timing_assertion(
+        "deadline = time." + "process_time() + 1.0"
+    )
+    assert not policy.matches_timing_assertion("return calls[0] * 0.01")
+    assert not policy.matches_timing_assertion("assert solution.expansions == 6")
+    # Deliberate scan limit (low false positives over full coverage): a
+    # comparison over a timing *variable* carries no clock-call name, so it is
+    # not flagged here and stays a review obligation.
+
+
+def test_benchmark_test_paths_are_exempt() -> None:
+    assert policy.is_benchmark_test_path("tests/test_egraph_rs_benchmark.py")
+    assert not policy.is_benchmark_test_path("tests/test_egraph_extract_dag.py")
+    assert not policy.is_benchmark_test_path("src/markat/benchmark/runner.py")

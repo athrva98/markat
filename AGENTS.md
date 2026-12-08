@@ -133,6 +133,7 @@ Any PR introducing the following patterns in its diff is **automatically rejecte
 - Swallowing exceptions in tests (`except Exception: pass` or bare `except:`).
 - Mocking the function or invariant under test to force a pass.
 - Changing executable code under `src/markat/` without adding or updating tests under `tests/`.
+- Adding wall-clock/time-budget assertions to correctness tests (MKT-217): a single-shot pass/fail on a bound or ratio over a real clock (`time.process_time`/`perf_counter`/`time.time`/`monotonic`, e.g. `elapsed < budget`, `new_time <= old_time * k`) is banned — scheduler ticks, co-scheduled load, and clock-rate calibration have turned such assertions into repeated CI failures. Pin deterministic outputs instead (node counts, expansion counts, rule-fire multisets, selections); budget *mechanism* tests are driven by fake or step clocks. Timing belongs only in tracked benchmarks recording per-run artifacts (the MKT-406 trend home), reported without pass/fail.
 
 ### Coverage & Linter Integrity
 - Adding `# pragma: no cover` (requires human review; blocks agent merge).

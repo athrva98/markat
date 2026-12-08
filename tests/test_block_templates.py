@@ -3,9 +3,9 @@
 
 """Tests for isomorphic block-template hashing and hierarchical saturation (MKT-204).
 
-The acceptance benchmark at the bottom measures real wall-clock saturation time
-on a 24-block ViT-Large-shaped stack; the measured numbers are recorded in its
-comment.
+The acceptance tests pin the scaling contract with deterministic counters and
+rule-fire multisets (MKT-217): measured durations are recorded with the ticket,
+never asserted against a real clock.
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ import operator
 import os
 import subprocess
 import sys
-import time
+from collections import Counter
 from typing import Any
 
 import pytest
@@ -1463,55 +1463,6 @@ class _ResNetTrunk(nn.Module):
         return x
 
 
-def _timed_model_paths(
-    model: nn.Module, sample: torch.Tensor, repeats: int = 5
-) -> tuple[float, float, HierarchicalStats, list[RewriteEvent]]:
-    """Time the pre-ticket whole-graph pass and the hierarchical pass.
-
-    Graphs are built outside the timer and every run starts from a fresh graph,
-    so the numbers compare the passes, not ingestion.
-    """
-
-    def naive_pass() -> float:
-        graph = _graph(model, sample)
-        reference = graph(sample)
-        started = time.perf_counter()
-        run_egraph_simplification(
-            graph,
-            config=AlgebraicConfig(),
-            hardware=HardwareProfile(),
-            example_inputs=(sample,),
-        )
-        elapsed = time.perf_counter() - started
-        assert _close(reference, graph(sample))
-        return elapsed
-
-    def hierarchical_pass() -> tuple[float, HierarchicalStats, list[RewriteEvent]]:
-        graph = _graph(model, sample)
-        reference = graph(sample)
-        stats = HierarchicalStats()
-        started = time.perf_counter()
-        events = run_hierarchical_egraph_simplification(
-            graph,
-            config=AlgebraicConfig(),
-            hardware=HardwareProfile(),
-            example_inputs=(sample,),
-            verification_batches=[(sample,)],
-            stats=stats,
-        )
-        elapsed = time.perf_counter() - started
-        assert _close(reference, graph(sample))
-        return elapsed, stats, events
-
-    naive_time = min(naive_pass() for _ in range(repeats))
-    hierarchical_pass()  # warm the cache and imports
-    best_hierarchical = float("inf")
-    for _ in range(repeats):
-        elapsed, stats, events = hierarchical_pass()
-        best_hierarchical = min(best_hierarchical, elapsed)
-    return naive_time, best_hierarchical, stats, events
-
-
 def test_repeated_resnet_stack_without_rewrites_skips_the_fallback() -> None:
     """Regression: a no-rewrite template must not pay a whole-graph pass each.
 
@@ -1522,31 +1473,26 @@ def test_repeated_resnet_stack_without_rewrites_skips_the_fallback() -> None:
     rule, so every instance was re-saturated with a whole-graph metadata +
     recompile pass for no possible rewrite.
 
-    Two ResNet variants pin the outcome:
+    Two ResNet variants pin the deterministic outcome (MKT-217; the former
+    measured pass-ratio assertions are recorded in the MKT-204 ticket):
 
-    * trunk (the graph *is* the repeated stage): the residual island is empty,
-      so the hierarchical pass is strictly faster than pre-ticket (measured
-      0.64-0.82x of the whole-graph pass, min of five);
+    * trunk (the graph *is* the repeated stage): exactly one template covers
+      all eight isomorphic instances, the representative is saturated once,
+      and no block_template rule fires anywhere;
     * full ResNet (stem + stage + linear head): the residual island forces one
-      whole-graph metadata/recompile pass and conv blocks contribute almost no
-      liftable e-graph work, so this variant still asserts the invariant the
-      fix is about (zero per-instance fallbacks, zero instantiated instances)
-      **and** pins the remaining overhead: measured 1.71-1.91x here, 1.56x
-      (resnet18) and 1.84x (resnet50) on the review host. The pass is still
-      far below the 3.8x-19.4x per-instance fallback it replaces.
+      whole-graph metadata/recompile pass, and this variant pins the same
+      invariant the fix is about — zero per-instance fallbacks, zero
+      instantiated instances, one saturation.
 
-    A whole-graph fallback taken once every template is known to be unchanged
-    was measured and does not pay: detecting that condition already costs the
-    representative saturation (0.8 ms) and the restricted residual island
-    costs the same as a whole-graph pass (4.0 ms vs 3.9 ms here), so replacing
-    the residual island afterwards changes the total by <0.1 ms.
+    Both variants must preserve the module's outputs.
     """
     torch.manual_seed(31)
 
     trunk_sample = torch.randn(1, 8, 16, 16)
-    naive_trunk, hier_trunk, trunk_stats, trunk_events = _timed_model_paths(
-        _ResNetTrunk(), trunk_sample
-    )
+    trunk_graph = _graph(_ResNetTrunk(), trunk_sample)
+    trunk_reference = trunk_graph(trunk_sample)
+    trunk_events, trunk_stats = _run_pass(trunk_graph, (trunk_sample,))
+    assert _close(trunk_reference, trunk_graph(trunk_sample))
     assert trunk_stats.templates == 1
     assert trunk_stats.instances == 8
     assert trunk_stats.saturated_templates == 1
@@ -1556,16 +1502,12 @@ def test_repeated_resnet_stack_without_rewrites_skips_the_fallback() -> None:
     assert not any(
         event.rule_name.startswith("block_template") for event in trunk_events
     )
-    assert hier_trunk <= naive_trunk, (
-        f"hierarchical pass {hier_trunk * 1e3:.1f} ms is slower than the "
-        f"pre-ticket whole-graph pass {naive_trunk * 1e3:.1f} ms on a "
-        "no-rewrite ResNet trunk"
-    )
 
     full_sample = torch.randn(1, 3, 16, 16)
-    naive_full, hier_full, full_stats, full_events = _timed_model_paths(
-        _SmallResNet(), full_sample
-    )
+    full_graph = _graph(_SmallResNet(), full_sample)
+    full_reference = full_graph(full_sample)
+    full_events, full_stats = _run_pass(full_graph, (full_sample,))
+    assert _close(full_reference, full_graph(full_sample))
     assert full_stats.templates == 1
     assert full_stats.instances == 8
     assert full_stats.instantiated_instances == 0
@@ -1573,15 +1515,6 @@ def test_repeated_resnet_stack_without_rewrites_skips_the_fallback() -> None:
     assert full_stats.fallback_templates == 0
     assert not any(
         event.rule_name.startswith("block_template") for event in full_events
-    )
-    # The residual island costs about as much as a full whole-graph pass, so
-    # the pass-only overhead is real (measured 1.71-1.91x here; resnet18
-    # 1.56x, resnet50 1.84x on the review host). Bound it instead of silently
-    # accepting it; it remains far below the fallback regression it replaces.
-    assert hier_full < 2.5 * naive_full, (
-        f"hierarchical pass {hier_full * 1e3:.1f} ms is more than 2.5x the "
-        f"pre-ticket whole-graph pass {naive_full * 1e3:.1f} ms on a full "
-        "ResNet"
     )
 
 
@@ -1818,70 +1751,33 @@ def _vit_graph(count: int, sample: torch.Tensor) -> fx.GraphModule:
     return _graph(_ViTLargeStack(count), sample)
 
 
-def _timed_repeats(action: Any, repeats: int = 3) -> float:
-    best = float("inf")
-    for _ in range(repeats):
-        started = time.perf_counter()
-        action()
-        best = min(best, time.perf_counter() - started)
-    return best
-
-
-def test_acceptance_saturation_scales_sublinearly_with_block_count() -> None:
+def test_acceptance_template_saturation_stays_constant_as_blocks_scale() -> None:
     """24-block ViT-Large stack: one template saturation, not twenty-four.
 
-    Measurements on this host (Windows, CPU, CPython 3.12, torch 2.13). Values
-    are the min of three fresh-graph runs.
+    The MKT-204 acceptance readings this test replaced compared measured
+    saturation/phase durations (MKT-217 removed the real-clock assertions; the
+    recorded measurements live with the ticket). The scaling property is
+    enumerable directly through the pass's deterministic counters and events:
 
-    ===========================  =========
-    single-block saturation        9.7 ms
-    naive 24-block saturation     183.1 ms
-    template saturation (1x)       3.8 ms      (0.39x single)
-    template pass, phase total    130.5-145.6 ms  (13.4-15.0x single)
-    templates detected              1
-    instances                        24
-    ===========================  =========
-
-    Saturation alone scales sub-linearly (``3.8 / 9.7 = 0.39x``). The
-    literal *phase-level* ticket criterion (whole hierarchical pass < ``2x`` a
-    single-block saturation) is **not met and is not achievable**: emission,
-    materialisation, and recompilation of ``L`` rewritten blocks are
-    ``Omega(L)`` by definition, so the phase must grow with ``L`` even when
-    saturation is free. It is recorded as an unmet literal reading; the
-    honest restatement asserted here is the one the ticket is named for:
-
-    * representative saturation stays below ``2x`` a single-block saturation;
-    * the whole hierarchical phase stays below the pre-ticket whole-graph
-      pass (it remains a net win).
-
-    The measured phase ratio (phase / single-block) is reported in the
-    CHANGELOG entry and in the failure message, never silently dropped.
+    * the representative is saturated exactly once at both block counts — the
+      sub-linear term, compared against the instance count that grows
+      linearly with the stack;
+    * the rule-fire multiset is identical at both block counts: the
+      representative's rewrite fires once and one instantiation event applies
+      it to every instance;
+    * the template needs a second isomorphic instance to form, so a
+      single-block stack falls back to the plain whole-graph pass (pinned
+      boundary);
+    * every run preserves the module's outputs.
     """
     sample = torch.randn(2, 16, 128)
 
-    def single() -> None:
-        graph = _vit_graph(1, sample)
-        run_egraph_simplification(
-            graph,
-            config=AlgebraicConfig(),
-            hardware=HardwareProfile(),
-            example_inputs=(sample,),
-        )
-
-    def naive() -> None:
-        graph = _vit_graph(24, sample)
-        run_egraph_simplification(
-            graph,
-            config=AlgebraicConfig(),
-            hardware=HardwareProfile(),
-            example_inputs=(sample,),
-        )
-
-    def template() -> None:
-        graph = _vit_graph(24, sample)
+    measured: dict[int, tuple[HierarchicalStats, Counter[str]]] = {}
+    for count in (2, 24):
+        graph = _vit_graph(count, sample)
         reference = graph(sample)
         stats = HierarchicalStats()
-        run_hierarchical_egraph_simplification(
+        events = run_hierarchical_egraph_simplification(
             graph,
             config=AlgebraicConfig(),
             hardware=HardwareProfile(),
@@ -1890,52 +1786,45 @@ def test_acceptance_saturation_scales_sublinearly_with_block_count() -> None:
             stats=stats,
         )
         assert _close(reference, graph(sample))
+        measured[count] = (stats, Counter(event.rule_name for event in events))
 
-    single_time = _timed_repeats(single)
-    naive_time = _timed_repeats(naive)
-    _timed_repeats(template)  # warm up the template path
-    best_phase = float("inf")
-    best_saturation = float("inf")
-    for _ in range(3):
-        graph = _vit_graph(24, sample)
-        reference = graph(sample)
-        current = HierarchicalStats()
-        produced = run_hierarchical_egraph_simplification(
-            graph,
-            config=AlgebraicConfig(),
-            hardware=HardwareProfile(),
-            example_inputs=(sample,),
-            verification_batches=[(sample,)],
-            stats=current,
+    for count, (stats, fires) in measured.items():
+        assert stats.templates == 1
+        assert stats.instances == count
+        assert stats.saturated_templates == 1
+        assert stats.instantiated_instances == count
+        assert stats.fallback_templates == 0
+        assert stats.fallback_instances == 0
+        assert stats.residual_events == 0
+        assert fires == Counter(
+            {
+                "block_template_instantiation": 1,
+                "double_neg+layout_canonical_transpose": 1,
+            }
         )
-        assert _close(reference, graph(sample))
-        best_phase = min(best_phase, current.phase_seconds)
-        best_saturation = min(best_saturation, current.saturation_seconds)
-        stats, events = current, produced
 
-    assert stats.templates == 1
-    assert stats.instances == 24
-    assert stats.saturated_templates == 1
-    assert stats.instantiated_instances == 24
-    assert stats.fallback_templates == 0
-    assert any(event.rule_name == "block_template_instantiation" for event in events)
+    # The scaling contract itself: the instance count grows 12x while the
+    # representative-saturation count and the rule-fire multiset do not grow.
+    assert measured[24][0].instances == 12 * measured[2][0].instances
+    assert measured[24][0].saturated_templates == measured[2][0].saturated_templates
+    assert measured[24][1] == measured[2][1]
 
-    # The sub-linear saturation guarantee the ticket is named for.
-    assert best_saturation < 2.0 * single_time
-    # The pre-ticket path really is linear in the block count.
-    assert naive_time > 4.0 * single_time
-    # The pass must remain a net win over the pre-ticket whole-graph path.
-    ratio = best_phase / single_time
-    assert best_phase < naive_time, (
-        f"hierarchical phase {best_phase * 1e3:.1f} ms ({ratio:.1f}x the "
-        f"single-block saturation {single_time * 1e3:.1f} ms) is not below "
-        f"the pre-ticket whole-graph pass {naive_time * 1e3:.1f} ms; "
-        "saturation alone is "
-        f"{best_saturation / single_time:.2f}x. The literal phase-level "
-        "MKT-204 criterion (< 2x single-block) is unachievable because "
-        "per-instance emission, verification, and materialisation are "
-        "Omega(L); the recorded acceptance reading is 'saturation < 2x' and "
-        "'phase < pre-ticket'."
+    # Boundary: with a single block there is no isomorphic second instance, so
+    # no template group forms and the rewrite is applied to the graph itself.
+    single_graph = _vit_graph(1, sample)
+    single_reference = single_graph(sample)
+    single_events, single_stats = _run_pass(single_graph, (sample,))
+    assert _close(single_reference, single_graph(sample))
+    assert single_stats.templates == 0
+    assert single_stats.instances == 0
+    assert single_stats.saturated_templates == 0
+    assert single_stats.instantiated_instances == 0
+    assert single_stats.fallback_templates == 0
+    assert not any(
+        event.rule_name.startswith("block_template") for event in single_events
+    )
+    assert Counter(event.rule_name for event in single_events) == Counter(
+        {"double_neg+layout_canonical_transpose": 1}
     )
 
 

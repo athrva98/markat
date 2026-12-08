@@ -418,6 +418,7 @@ class EGraph:
         self,
         node_cost_fn: Callable[[ENode, EGraph], float],
         roots: Iterable[int] | None = None,
+        budget_seconds: float | None = None,
     ) -> dict[int, tuple[float, ENode]]:
         """Extract the minimum-cost acyclic DAG for ``roots``.
 
@@ -426,8 +427,15 @@ class EGraph:
         dependency graph is acyclic. Islands without a shared e-class keep the
         exact tree relaxation, so tree extraction is unchanged. See
         :mod:`markat.egraph.extract` for the island model, the routing, and the
-        exact/greedy solver documentation.
+        exact/greedy solver documentation. ``budget_seconds=None`` keeps the
+        product default; tests pin an explicit budget so a loaded host can
+        never starve the exact search into the greedy fallback (MKT-217).
         """
-        from markat.egraph.extract import extract_best as _extract_best
+        from markat.egraph.extract import EXACT_BUDGET_SECONDS, extract_best as _extract_best
 
-        return _extract_best(self, node_cost_fn, roots)
+        return _extract_best(
+            self,
+            node_cost_fn,
+            roots,
+            budget_seconds=EXACT_BUDGET_SECONDS if budget_seconds is None else budget_seconds,
+        )

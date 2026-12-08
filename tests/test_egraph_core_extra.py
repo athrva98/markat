@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-import time
-
+import pytest
 import torch
 
 from markat.egraph.core import (
@@ -131,7 +130,7 @@ def test_extract_best_ignores_stale_non_root_class_entries() -> None:
     stale = y if root == x else x
     eg.classes[stale] = EClass(id=stale, nodes=set(), meta=ClassMeta())
 
-    best = eg.extract_best(lambda enode, graph: 1.0)
+    best = eg.extract_best(lambda enode, graph: 1.0, budget_seconds=1.0)
     assert set(best) == {root}
 
 
@@ -196,26 +195,43 @@ def test_add_copies_metadata_instead_of_aliasing_it() -> None:
     assert eg.classes[eg.find(contiguous)].meta.scalar_val is None
 
 
-def test_deep_double_neg_chain_saturates_within_a_linear_budget() -> None:
-    """Freezing a match must cost O(1), not O(chain depth), per application.
+def test_deep_double_neg_chain_freezes_a_bounded_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Freezing a match must snapshot O(1) classes, not O(chain depth).
 
     ``double_neg`` matches once per nested ``neg`` pair. Walking the transitive
     e-node closure for every match made this workload O(depth**2); this guard
-    fails if that walk comes back. On the development host the 1,200-deep chain
-    measured 15.4 ms after the lazy snapshot fix; restoring the old closure walk
-    measured 810.9 ms on the same host and graph. The 0.2 s bound is roughly 13x
-    the fixed measurement, so it absorbs scheduler and interpreter noise while
-    the O(depth**2) regression still fails.
+    fails if that walk comes back. The observable is deterministic: every
+    ``freeze_match`` call eagerly snapshots exactly the matched class plus the
+    substitution classes (two on this chain), never the closure. On the
+    development host the 1,200-deep chain measured 15.4 ms after the lazy
+    snapshot fix and 810.9 ms with the restored closure walk; the snapshot-size
+    pin below fails on that regression without consulting a clock.
     """
+    import markat.egraph.rules as rules_module
+
     eg = EGraph()
     cid = _leaf(eg, "x")
     for _ in range(1_200):
         cid = eg.add(ENode("neg", (cid,)), ClassMeta(shape=(2, 2), dtype=torch.float32))
 
     rule = [r for r in build_standard_rules() if r.name == "double_neg"]
-    start = time.perf_counter()
+    real_freeze = rules_module.freeze_match
+    snapshot_sizes: list[tuple[int, int]] = []
+
+    def sized_freeze(graph: EGraph, matched_cid: int, subst: dict[str, int]) -> object:
+        view = real_freeze(graph, matched_cid, subst)
+        snapshot_sizes.append((len(view._metas), len(subst)))  # type: ignore[attr-defined]
+        return view
+
+    monkeypatch.setattr(rules_module, "freeze_match", sized_freeze)
     triggered = eg.saturate(rule, max_iterations=8)
-    elapsed = time.perf_counter() - start
 
     assert triggered == ["double_neg"]
-    assert elapsed < 0.2, f"deep double-neg chain took {elapsed * 1e3:.1f} ms"
+    assert snapshot_sizes, "double_neg must freeze a match per application"
+    # The eager snapshot is the matched class plus the substitution classes --
+    # here two, never the 1,200-class transitive e-node closure.
+    assert max(size for size, _ in snapshot_sizes) <= 1 + max(
+        subst_size for _, subst_size in snapshot_sizes
+    )

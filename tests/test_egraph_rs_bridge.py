@@ -378,7 +378,7 @@ def test_adapter_extract_best() -> None:
     def cost(enode: ENode, graph) -> float:
         return {"cheap": 1.0, "expensive": 10.0, "loop": 100.0}.get(enode.op, 0.0)
 
-    best = engine.extract_best(cost)
+    best = engine.extract_best(cost, budget_seconds=1.0)
     assert best[engine.find(root)][1].op == "cheap"
     assert best[engine.find(root)][0] == 1.0
 
@@ -561,7 +561,7 @@ def test_adapter_extract_best_skips_self_loops_and_unresolved_children() -> None
     engine.rebuild()
     root = engine.find(x)
     # The class now contains `f(root)`, which is skipped as a self-loop.
-    best = engine.extract_best(lambda enode, graph: 1.0)
+    best = engine.extract_best(lambda enode, graph: 1.0, budget_seconds=1.0)
     assert best[root][1].op == "leaf"
 
     # A parent whose child root sorts after it is visited before its child is
@@ -577,7 +577,7 @@ def test_adapter_extract_best_skips_self_loops_and_unresolved_children() -> None
     engine.rebuild()
     # The parent is visited before its (higher-id) child root, so the first
     # relaxation pass skips it and a later pass resolves both.
-    best = engine.extract_best(lambda enode, graph: 1.0)
+    best = engine.extract_best(lambda enode, graph: 1.0, budget_seconds=1.0)
     assert best[engine.find(survivor)][1].op == "leaf"
     assert best[engine.find(parent)][0] == 2.0
 
