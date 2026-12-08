@@ -271,3 +271,115 @@ def test_fold_norms_skips_batchnorm_calls_without_a_node_input() -> None:
 
     assert fold_affine_norms(gm) == []
     assert isinstance(gm.get_submodule("bn"), nn.BatchNorm2d)
+
+
+def test_fold_affine_norms_handles_exported_aten_linear_conv_bn_and_layernorm() -> None:
+    """Exported ATen linear/conv+batch_norm and layer_norm+linear fold cleanly."""
+    from markat.frontend.ingest import ingest_model
+    from markat.frontend.metadata import propagate_metadata
+
+    class _ExportedNorms(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.lin = nn.Linear(8, 16, bias=False)
+            self.bn1 = nn.BatchNorm1d(16)
+            self.ln = nn.LayerNorm(16, eps=1e-6)
+            self.head_a = nn.Linear(16, 4)
+            self.head_b = nn.Linear(16, 6, bias=False)
+            self.conv = nn.Conv2d(3, 8, 3, padding=1)
+            self.bn2 = nn.BatchNorm2d(8)
+
+        def forward(self, x: torch.Tensor, img: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            h = self.ln(self.bn1(self.lin(x)))
+            return self.head_a(h), self.head_b(h), self.bn2(self.conv(img))
+
+    torch.manual_seed(199)
+    model = _ExportedNorms().eval()
+    # Non-trivial BN stats so folding math is meaningfully exercised.
+    with torch.no_grad():
+        model.bn1.running_mean.normal_()
+        model.bn1.running_var.uniform_(0.5, 2.0)
+        model.bn1.weight.uniform_(0.5, 1.5)
+        model.bn1.bias.normal_()
+        model.bn2.running_mean.normal_()
+        model.bn2.running_var.uniform_(0.5, 2.0)
+        model.ln.weight.uniform_(0.5, 1.5)
+        model.ln.bias.normal_()
+
+    orig_lin_w = model.lin.weight.detach().clone()
+    orig_conv_w = model.conv.weight.detach().clone()
+
+    x = torch.randn(4, 8)
+    img = torch.randn(2, 3, 6, 6)
+    gm = ingest_model(model, (x, img), frontend="export")
+    propagate_metadata(gm, (x, img))
+
+    events = fold_affine_norms(gm)
+    rules = {e.rule_name for e in events}
+    assert {"linear_bn_fusion", "conv_bn_fusion", "layernorm_affine_absorption"} <= rules
+
+    # Both BatchNorm calls are eliminated and the LayerNorm lost its affine weights.
+    bn_nodes = [
+        n
+        for n in gm.graph.nodes
+        if n.op == "call_function" and n.target is torch.ops.aten.batch_norm.default
+    ]
+    assert bn_nodes == []
+    ln_nodes = [
+        n
+        for n in gm.graph.nodes
+        if n.op == "call_function" and n.target is torch.ops.aten.layer_norm.default
+    ]
+    assert len(ln_nodes) == 1
+    assert ln_nodes[0].args[2] is None and ln_nodes[0].args[3] is None
+
+    # Original caller-owned storage was NOT mutated.
+    assert torch.equal(model.lin.weight, orig_lin_w)
+    assert torch.equal(model.conv.weight, orig_conv_w)
+
+    with torch.no_grad():
+        exp_a, exp_b, exp_c = model(x, img)
+        got_a, got_b, got_c = gm(x, img)
+        assert torch.allclose(exp_a, got_a, atol=1e-5)
+        assert torch.allclose(exp_b, got_b, atol=1e-5)
+        assert torch.allclose(exp_c, got_c, atol=1e-5)
+
+
+def test_fold_functional_norms_handles_f_batch_norm_and_guards_training_or_3d() -> None:
+    """F.batch_norm folds when eval+2D, and refuses training=True or 3D linear inputs."""
+    import torch.nn.functional as F
+
+    from markat.frontend.metadata import propagate_metadata
+
+    class _FuncLinearBN(nn.Module):
+        def __init__(self, training_bn: bool) -> None:
+            super().__init__()
+            self.training_bn = training_bn
+            self.register_buffer("w", torch.randn(8, 4))
+            self.register_buffer("rm", torch.randn(8))
+            self.register_buffer("rv", torch.rand(8) + 0.5)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            y = F.linear(x, self.w)
+            return F.batch_norm(y, self.rm, self.rv, training=self.training_bn, eps=1e-5)
+
+    torch.manual_seed(200)
+    x2d = torch.randn(3, 4)
+    eval_mod = _FuncLinearBN(training_bn=False).eval()
+    gm_eval = fx.symbolic_trace(eval_mod)
+    propagate_metadata(gm_eval, (x2d,))
+    events = fold_affine_norms(gm_eval)
+    assert [e.rule_name for e in events] == ["linear_bn_fusion"]
+    with torch.no_grad():
+        assert torch.allclose(eval_mod(x2d), gm_eval(x2d), atol=1e-5)
+
+    # training=True must NOT be folded.
+    gm_train = fx.symbolic_trace(_FuncLinearBN(training_bn=True).eval())
+    propagate_metadata(gm_train, (x2d,))
+    assert fold_affine_norms(gm_train) == []
+
+    # 3D output from Linear + BatchNorm1d must NOT be folded.
+    gm_3d = fx.symbolic_trace(_FuncLinearBN(training_bn=False).eval())
+    propagate_metadata(gm_3d, (torch.randn(2, 8, 4),))
+    assert fold_affine_norms(gm_3d) == []
+
