@@ -260,18 +260,23 @@ class DecomposedFastAttention(nn.Module):
 
 
 class _RelocationCache(dict[Any, Any]):
-    """Transient per-instance relocation cache omitted from deepcopy and pickle.
+    """Transient per-instance relocation cache omitted from deepcopy, pickle, and shallow copies.
 
     ``Tensor.__deepcopy__`` and pickle reconstruction reset cloned buffer
     ``_version`` counters to ``1``, so copying or serializing warm cache entries
     could collide with a post-reload buffer's reset ``_version`` (and would
-    unnecessarily duplicate accelerator tensors during ``cow_clone``).
+    unnecessarily duplicate accelerator tensors during ``cow_clone``). Shallow
+    copies start empty for the same reason: a copied entry could alias the
+    source's cache state.
     """
 
     def __deepcopy__(self, memo: dict[int, Any]) -> _RelocationCache:
         fresh = _RelocationCache()
         memo[id(self)] = fresh
         return fresh
+
+    def __copy__(self) -> _RelocationCache:
+        return _RelocationCache()
 
     def __reduce__(self) -> tuple[type[_RelocationCache], tuple[()]]:
         return (_RelocationCache, ())
@@ -321,10 +326,24 @@ class BlockSparseSDPAFunction(nn.Module):
         self._relocated: _RelocationCache = _RelocationCache()
         self._relocated_mask: _RelocationCache = _RelocationCache()
 
-    def _apply(self, fn: Any) -> BlockSparseSDPAFunction:
+    def _apply(self, fn: Any, recurse: bool = True) -> BlockSparseSDPAFunction:
         self._relocated.clear()
         self._relocated_mask.clear()
-        return super()._apply(fn)
+        return super()._apply(fn, recurse=recurse)
+
+    # ``copy.copy`` transfers ``__dict__`` values by reference -- the caches
+    # are the sole exception: they are re-emptied so a shallow copy's forwards
+    # never mutate the original's cache state (and vice versa), exactly as
+    # deepcopy/pickle already do (MKT-218). The state comes from
+    # ``__getstate__`` -- torch's own copy-state semantics -- so the copy
+    # never carries the source's ``_compiled_call_impl`` compiled closure
+    # (nn.Module.__getstate__ pops it) and stays eager.
+    def __copy__(self) -> BlockSparseSDPAFunction:
+        new = object.__new__(type(self))
+        new.__dict__.update(self.__getstate__())
+        new._relocated = _RelocationCache()
+        new._relocated_mask = _RelocationCache()
+        return new
 
     def estimate_flops(self, in_shapes: list[tuple[int, ...]]) -> float:
         if in_shapes and len(in_shapes[0]) == 4:
@@ -364,6 +383,10 @@ class BlockSparseSDPAFunction(nn.Module):
         # (device, dtype). Under export / compile tracing the cache is
         # bypassed so tracing emits zero module-attribute side effects and
         # bakes the registered buffers directly into the traced artifact.
+        # The ``is_inference()`` bypass is LOAD-BEARING, not an optimization:
+        # reading ``_version`` on an inference tensor RAISES (RuntimeError:
+        # inference tensors do not track version counters), so it must stay
+        # ahead of the version compare -- never folded into it.
         idx_src = self.kv_block_indices
         if torch.compiler.is_compiling() or idx_src.is_inference():
             idx = idx_src.to(device=q.device)
@@ -411,6 +434,7 @@ class BlockSparseSDPAFunction(nn.Module):
             out_blk = F.scaled_dot_product_attention(q_flat, k_flat, v_flat, scale=self.scale)
         else:
             mask_src = self.local_additive_mask
+            # Same load-bearing is_inference bypass as the indices above.
             if torch.compiler.is_compiling() or mask_src.is_inference():
                 mask_rel = mask_src.to(dtype=q_flat.dtype, device=q_flat.device)
             else:
