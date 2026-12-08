@@ -336,3 +336,32 @@ def test_unwrap_exported_program_preserves_lifted_constants() -> None:
     assert fake_gm.nested.meta_const == 42
 
 
+def test_static_translation_handles_num_to_tensor_and_unpack() -> None:
+    """Traced TorchScript graphs using x.size(0) (prim::NumToTensor) and unpack ops translate."""
+
+    class _SizeAndSplit(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fc = nn.Linear(8, 8)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            b = x.size(0)
+            y = self.fc(x).reshape(b, 2, 4)
+            a, c = torch.split(y, 2, dim=2)
+            return a + c
+
+    torch.manual_seed(205)
+    model = _SizeAndSplit().eval()
+    x = torch.randn(3, 8)
+    traced = torch.jit.trace(model, (x,))
+    assert "prim::NumToTensor" in str(traced.inlined_graph)
+
+    gm = _translate_torchscript_static(traced)
+    with torch.no_grad():
+        assert torch.allclose(traced(x), gm(x), atol=1e-6)
+        # Verify dynamic batch size survives without hardcoding trace-time batch=3.
+        x2 = torch.randn(5, 8)
+        assert torch.allclose(model(x2), gm(x2), atol=1e-6)
+
+
+
