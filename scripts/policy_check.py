@@ -22,6 +22,8 @@ measurements) cannot be machine-checked and stay a review obligation.
 from __future__ import annotations
 
 import argparse
+import json
+import os
 import re
 import subprocess
 import sys
@@ -131,6 +133,25 @@ def _diff(base: str, head: str, paths: list[str]) -> str:
     return _git("diff", "--unified=0", base, head, "--", *paths).stdout
 
 
+def pr_body() -> str | None:
+    """Return the PR body when running in a pull-request context, else None.
+
+    `PR_BODY` overrides (tests/local); otherwise the GitHub Actions event
+    payload carries the pull request for `pull_request` runs.
+    """
+    override = os.environ.get("PR_BODY")
+    if override:
+        return override
+    event = os.environ.get("GITHUB_EVENT_PATH")
+    if not event:
+        return None
+    try:
+        payload = json.loads(Path(event).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return (payload.get("pull_request") or {}).get("body") or None
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Enforce the repository merge policy.")
     parser.add_argument("--base-ref", default="origin/main", help="Base ref to compare against")
@@ -225,6 +246,16 @@ def main(argv: list[str] | None = None) -> int:
 
     print(f"policy: base={base or 'none'} head={head}")
     print(f"policy: floor={floor if floor is not None else 'missing'} branch={branch}")
+    # Traceability (AGENTS.md Section 4): every PR names its plan ticket and
+    # links the tracking issue, so the epic's Delivered-in ledger links
+    # automatically. Checked only where a PR body exists (CI pull_request run
+    # or PR_BODY override); local diff-only runs cannot.
+    body = pr_body()
+    if body is not None and not re.search(r"Plan ticket:\s*MKT-\d+", body, re.IGNORECASE):
+        errors.append(
+            "PR body is missing its plan-ticket reference: add a line like "
+            "'Plan ticket: MKT-xxx' (and a Fixes/link to the tracking issue)"
+        )
     for note in notes:
         print(f"policy note: {note}")
     if errors:

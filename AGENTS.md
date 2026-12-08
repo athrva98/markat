@@ -149,7 +149,10 @@ Any PR introducing the following patterns in its diff is **automatically rejecte
 
 ## 4. Mandatory PR Body Schema (Machine-Parsed)
 
-Every PR description MUST contain these exact Markdown headers. Missing headers or empty sections fail the `policy` CI job.
+Every PR description MUST contain these exact Markdown headers. Missing headers, empty sections, or a missing
+**Plan ticket** reference (with a link to the tracking issue) fail the `policy` CI job. The ticket link is what
+makes the epic's Delivered-in ledger automatic — anyone opening a PR (human or agent) does this at open time,
+not after review.
 
 ```markdown
 ## Change Summary
@@ -163,6 +166,7 @@ Every PR description MUST contain these exact Markdown headers. Missing headers 
 - **Numerics impact:** [none | changes emitted artifacts (requires human merge)]
 
 ## RCA Proof (Required for bugfixes; write "N/A - not a bugfix" otherwise)
+- **Plan ticket:** MKT-<xxx> (link the tracking issue, e.g. `Fixes #<n>`; the epic's Delivered-in table is updated at merge)
 - **Reproduction command:** `<exact command>`
 - **Observed failure before fix:** `<raw error / measurement>`
 - **Executed-form inspection:** `<what ORT/runtime optimized form showed>`
