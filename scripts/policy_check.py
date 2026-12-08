@@ -35,6 +35,10 @@ except ModuleNotFoundError:  # Python 3.10
 ROOT = Path(__file__).resolve().parents[1]
 MIN_TOTAL_COVERAGE = 95.0
 
+# Diff budget (AGENTS.md Phase 3): the maximum number of changed lines outside
+# test files in one PR.
+MAX_NON_TEST_DIFF_LINES = 500
+
 SKIP_PATTERNS = (
     r"pytest\.mark\.skip\b",
     r"pytest\.mark\.skipif\b",
@@ -177,6 +181,26 @@ def main(argv: list[str] | None = None) -> int:
             for path in _git("diff", "--name-only", base, head).stdout.splitlines()
             if path
         ]
+        # Diff budget (AGENTS.md Phase 3): at most 500 changed lines excluding
+        # test files, so every review is tractable in one pass. Test files are
+        # uncapped. Workflows and governance files count toward the budget.
+        non_test_paths = [
+            path
+            for path in changed
+            if not path.startswith("tests/")
+            and not path.endswith("test")
+            and not path.endswith("_test.py")
+            and not path.endswith("test.py")
+        ]
+        non_test_lines = sum(
+            sum(1 for _ in changed_lines(_diff(base, head, [path])))
+            for path in non_test_paths
+        )
+        if non_test_lines > MAX_NON_TEST_DIFF_LINES:
+            errors.append(
+                f"diff budget exceeded: {non_test_lines} non-test changed lines "
+                f"> {MAX_NON_TEST_DIFF_LINES} (slice the change into multiple PRs)"
+            )
         source_paths = [
             path
             for path in changed
