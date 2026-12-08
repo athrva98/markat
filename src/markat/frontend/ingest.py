@@ -134,6 +134,15 @@ def _translate_torchscript_static(script_mod: torch.jit.ScriptModule) -> fx.Grap
             val_map[outs[0]] = [val_map[i] for i in ins]
         elif kind == "prim::TupleConstruct":
             val_map[outs[0]] = tuple(val_map[i] for i in ins)
+        elif kind == "prim::NumToTensor":
+            val_map[outs[0]] = fx_graph.call_function(torch.as_tensor, (val_map[ins[0]],))
+        elif kind in ("prim::TupleUnpack", "prim::ListUnpack"):
+            src = val_map[ins[0]]
+            for idx, out in enumerate(outs):
+                if isinstance(src, (tuple, list)):
+                    val_map[out] = src[idx]
+                else:
+                    val_map[out] = fx_graph.call_function(operator.getitem, (src, idx))
         elif kind in ("aten::add", "aten::add_"):
             a, b = val_map[ins[0]], val_map[ins[1]]
             alpha = val_map.get(ins[2], 1) if len(ins) > 2 else 1
