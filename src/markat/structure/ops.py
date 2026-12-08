@@ -260,12 +260,14 @@ class DecomposedFastAttention(nn.Module):
 
 
 class _RelocationCache(dict[Any, Any]):
-    """Transient per-instance relocation cache omitted from deepcopy and pickle.
+    """Transient per-instance relocation cache omitted from deepcopy, pickle, and shallow copies.
 
     ``Tensor.__deepcopy__`` and pickle reconstruction reset cloned buffer
     ``_version`` counters to ``1``, so copying or serializing warm cache entries
     could collide with a post-reload buffer's reset ``_version`` (and would
-    unnecessarily duplicate accelerator tensors during ``cow_clone``).
+    unnecessarily duplicate accelerator tensors during ``cow_clone``). Shallow
+    copies start empty for the same reason: a copied entry could alias the
+    source's cache state.
     """
 
     def __deepcopy__(self, memo: dict[int, Any]) -> _RelocationCache:
@@ -329,12 +331,16 @@ class BlockSparseSDPAFunction(nn.Module):
         self._relocated_mask.clear()
         return super()._apply(fn, recurse=recurse)
 
-    # ``copy.copy`` transfers ``__dict__`` values by reference; fresh caches
-    # keep a shallow copy's forwards from mutating the original's cache state
-    # (and vice versa) exactly as deepcopy/pickle already do (MKT-218).
+    # ``copy.copy`` transfers ``__dict__`` values by reference -- the caches
+    # are the sole exception: they are re-emptied so a shallow copy's forwards
+    # never mutate the original's cache state (and vice versa), exactly as
+    # deepcopy/pickle already do (MKT-218). The state comes from
+    # ``__getstate__`` -- torch's own copy-state semantics -- so the copy
+    # never carries the source's ``_compiled_call_impl`` compiled closure
+    # (nn.Module.__getstate__ pops it) and stays eager.
     def __copy__(self) -> BlockSparseSDPAFunction:
         new = object.__new__(type(self))
-        new.__dict__.update(self.__dict__)
+        new.__dict__.update(self.__getstate__())
         new._relocated = _RelocationCache()
         new._relocated_mask = _RelocationCache()
         return new

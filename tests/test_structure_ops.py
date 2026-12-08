@@ -571,8 +571,12 @@ def test_block_sparse_sdpa_function_schedule_reload_coherence() -> None:
     assert not torch.equal(
         idx_field.sort(dim=1).values, fn.kv_block_indices.sort(dim=1).values
     )
+    # Capture the pre-reload version: the in-place reload must BUMP it, which
+    # is what makes the warm entry's stale-version miss self-evident.
+    ver_before = fn.kv_block_indices._version
     with torch.no_grad():
         fn.load_state_dict(field_sd)
+    assert fn.kv_block_indices._version > ver_before
     oracle4 = BlockSparseSDPAFunction(analysis).eval()
     oracle4.load_state_dict(fn.state_dict())
     with torch.no_grad():
@@ -693,10 +697,14 @@ def test_block_sparse_sdpa_function_shallow_copy_cache_hygiene() -> None:
     ``copy.copy`` transfers ``__dict__`` values by reference, so without the
     ``__copy__`` override a shallow copy of a warmed module would alias the
     original's ``_relocated`` / ``_relocated_mask`` objects and forwards on
-    either side would mutate the other's cache state. Shallow copies still
-    share the registered buffers (unchanged semantics); direct shallow
-    copies of the cache objects themselves start empty, mirroring
-    ``__deepcopy__`` / pickle.
+    either side would mutate the other's cache state. The caches are the sole
+    exception to that by-reference transfer. The override derives its state
+    from ``nn.Module.__getstate__`` (torch's own copy-state semantics), so a
+    compiled closure installed on the source -- ``_compiled_call_impl``, as
+    ``torch.compile`` sets it -- is never carried onto the copy: the copy
+    stays eager. Shallow copies still share the registered buffers
+    (unchanged semantics); direct shallow copies of the cache objects
+    themselves start empty, mirroring ``__deepcopy__`` / pickle.
     """
     torch.manual_seed(174)
     analysis, _ = _sliding_window_sdpa_analysis()
@@ -709,8 +717,13 @@ def test_block_sparse_sdpa_function_shallow_copy_cache_hygiene() -> None:
         fn(q64, q64, q64)  # warm
     assert len(fn._relocated) == 1 and len(fn._relocated_mask) == 1
 
+    # Compiled-attr exclusion (review round 1): whatever compiled closure the
+    # source may carry (the torch.compile state), the copy must start eager.
+    fn._compiled_call_impl = object()
     fn_copy = copy.copy(fn)
+    fn._compiled_call_impl = None
     assert fn_copy is not fn
+    assert fn_copy._compiled_call_impl is None
     assert fn_copy._relocated is not fn._relocated
     assert fn_copy._relocated_mask is not fn._relocated_mask
     assert fn_copy._relocated == {} and fn_copy._relocated_mask == {}
