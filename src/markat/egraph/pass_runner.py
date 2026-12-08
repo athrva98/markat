@@ -1087,6 +1087,44 @@ def run_egraph_simplification(
         next(iter(gm.graph.nodes)),
     )
 
+    # Count references to each e-class across the extracted DAG (plus sink
+    # outputs) so single-use nested same-dim binary `cat` nodes can be
+    # coalesced back into a single N-ary `torch.cat` without materialising
+    # intermediate buffers.
+    extracted_uses: dict[int, int] = {}
+    for sink_cid in post_sink_classes:
+        rs = eg.find(sink_cid)
+        extracted_uses[rs] = extracted_uses.get(rs, 0) + 1
+    visited_dag: set[int] = set()
+    dag_stack = [eg.find(s) for s in post_sink_classes]
+    while dag_stack:
+        cur = dag_stack.pop()
+        if cur in visited_dag:
+            continue
+        visited_dag.add(cur)
+        _, cur_enode = post_best[cur]
+        for arg in cur_enode.args:
+            ra = eg.find(arg)
+            extracted_uses[ra] = extracted_uses.get(ra, 0) + 1
+            if ra not in visited_dag:
+                dag_stack.append(ra)
+
+    def _collect_cat_operands(cat_enode: ENode, dim: Any) -> list[Any]:
+        operands: list[Any] = []
+        for arg in cat_enode.args:
+            ra = eg.find(arg)
+            _, sub_enode = post_best[ra]
+            if (
+                ra not in emitted
+                and extracted_uses.get(ra, 0) == 1
+                and sub_enode.op == "cat"
+                and sub_enode.attrs[0] == dim
+            ):
+                operands.extend(_collect_cat_operands(sub_enode, dim))
+            else:
+                operands.append(_emit_class(ra))
+        return operands
+
     def _emit_class(cid: int) -> Any:
         rcid = eg.find(cid)
         if rcid in emitted:
@@ -1102,7 +1140,10 @@ def run_egraph_simplification(
             emitted[rcid] = val
             return val
 
-        child_vals = [_emit_class(a) for a in enode.args]
+        if enode.op == "cat":
+            child_vals = _collect_cat_operands(enode, enode.attrs[0])
+        else:
+            child_vals = [_emit_class(a) for a in enode.args]
         idx_map = _topo_index_map()
         fx_deps = [v for v in child_vals if isinstance(v, fx.Node)]
         if fx_deps:
@@ -1132,7 +1173,7 @@ def run_egraph_simplification(
                 fx_n = gm.graph.call_function(torch.matmul, (child_vals[0], child_vals[1]))
             elif enode.op == "cat":
                 fx_n = gm.graph.call_function(
-                    torch.cat, ((child_vals[0], child_vals[1]), enode.attrs[0])
+                    torch.cat, (tuple(child_vals), enode.attrs[0])
                 )
             elif enode.op == "slice":
                 axis, start, end = enode.attrs[0], enode.attrs[1], enode.attrs[2]
