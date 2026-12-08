@@ -59,6 +59,14 @@ Execute all 8 steps in order without skipping:
 - **Exit gate:** A failing regression test exists that reproduces the exact defect before the production fix is written.
 
 ### Phase 3: Scoped Implementation
+- **One PR, one concern.** A PR must do a single coherent thing — no mixing
+  unrelated refactors, fixes, or features. As a review-tractability guideline
+  (not a hard cap), a non-test diff near 500 changed lines should be sliced
+  into multiple independently mergeable PRs when the feature decomposes
+  naturally; some features cannot be broken down and may exceed the guideline
+  with the review's blessing, provided the diff stays single-concern.
+  `scripts/policy_check.py` measures and reports the non-test diff size so the
+  number is always visible.
 - Change only the minimum lines required for the stated task.
 - Do NOT reformat untouched lines, rename unrelated symbols, or upgrade dependencies.
 - Keep `README.md` and `AGENTS.md` accurate if behavior or commands change (note: `AGENTS.md` edits trigger HALT condition 0.1 for human merge).
@@ -141,7 +149,10 @@ Any PR introducing the following patterns in its diff is **automatically rejecte
 
 ## 4. Mandatory PR Body Schema (Machine-Parsed)
 
-Every PR description MUST contain these exact Markdown headers. Missing headers or empty sections fail the `policy` CI job.
+Every PR description MUST contain these exact Markdown headers. Missing headers, empty sections, or a missing
+**Plan ticket** reference (with a link to the tracking issue) fail the `policy` CI job. The ticket link is what
+makes the epic's Delivered-in ledger automatic — anyone opening a PR (human or agent) does this at open time,
+not after review.
 
 ```markdown
 ## Change Summary
@@ -155,6 +166,7 @@ Every PR description MUST contain these exact Markdown headers. Missing headers 
 - **Numerics impact:** [none | changes emitted artifacts (requires human merge)]
 
 ## RCA Proof (Required for bugfixes; write "N/A - not a bugfix" otherwise)
+- **Plan ticket:** MKT-<xxx> (link the tracking issue, e.g. `Fixes #<n>`; the epic's Delivered-in table is updated at merge)
 - **Reproduction command:** `<exact command>`
 - **Observed failure before fix:** `<raw error / measurement>`
 - **Executed-form inspection:** `<what ORT/runtime optimized form showed>`

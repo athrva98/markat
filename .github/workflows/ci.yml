@@ -16,6 +16,7 @@ concurrency:
 
 jobs:
   test:
+    needs: policy
     name: test (${{ matrix.os }}, Python ${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
@@ -136,6 +137,7 @@ jobs:
           retention-days: 30
 
   cargo:
+    needs: policy
     name: cargo (format, clippy, test)
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -161,6 +163,7 @@ jobs:
         run: cargo test --manifest-path crates/markat-egraph/Cargo.toml
 
   wheels:
+    needs: policy
     name: wheels (${{ matrix.platform }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
