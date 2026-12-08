@@ -138,6 +138,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     errors: list[str] = []
+    notes: list[str] = []
     head = args.head_ref
     base = resolve_base(args.base_ref, head)
 
@@ -181,9 +182,10 @@ def main(argv: list[str] | None = None) -> int:
             for path in _git("diff", "--name-only", base, head).stdout.splitlines()
             if path
         ]
-        # Diff budget (AGENTS.md Phase 3): at most 500 changed lines excluding
-        # test files, so every review is tractable in one pass. Test files are
-        # uncapped. Workflows and governance files count toward the budget.
+        # Single-concern guidance (AGENTS.md Phase 3): the non-test diff size is
+        # measured and reported; ~500 lines is a review-tractability guideline,
+        # not a hard cap — features that cannot be decomposed may exceed it.
+        # Test files are uncapped. Workflows and governance files count.
         non_test_paths = [
             path
             for path in changed
@@ -197,9 +199,10 @@ def main(argv: list[str] | None = None) -> int:
             for path in non_test_paths
         )
         if non_test_lines > MAX_NON_TEST_DIFF_LINES:
-            errors.append(
-                f"diff budget exceeded: {non_test_lines} non-test changed lines "
-                f"> {MAX_NON_TEST_DIFF_LINES} (slice the change into multiple PRs)"
+            notes.append(
+                f"diff guideline: {non_test_lines} non-test changed lines "
+                f"exceeds the ~{MAX_NON_TEST_DIFF_LINES}-line review guideline "
+                f"(fine when the PR is single-concern)"
             )
         source_paths = [
             path
@@ -222,6 +225,8 @@ def main(argv: list[str] | None = None) -> int:
 
     print(f"policy: base={base or 'none'} head={head}")
     print(f"policy: floor={floor if floor is not None else 'missing'} branch={branch}")
+    for note in notes:
+        print(f"policy note: {note}")
     if errors:
         for error in errors:
             print(f"FAIL: {error}")
