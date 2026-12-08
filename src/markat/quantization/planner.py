@@ -32,6 +32,7 @@ from markat.quantization.smoothing import (
     apply_hadamard_lowrank_smoothing,
     apply_smoothquant_migration,
 )
+from markat.quantization.rotations import apply_residual_stream_rotations
 from markat.report import FidelityMetrics, LayerQuantDecision, RewriteEvent
 
 
@@ -259,6 +260,8 @@ def run_mixed_precision_quantization(
     qmap = quantization_map if quantization_map is not None else {}
 
     # 1. Exact algebraic outlier smoothing prior to quantization!
+    if config.enable_residual_rotation:
+        events.extend(apply_residual_stream_rotations(gm, skip_rewrites=skip_rewrites))
     if config.enable_hadamard_rotation:
         events.extend(apply_hadamard_lowrank_smoothing(gm, skip_rewrites=skip_rewrites))
     if config.enable_smoothquant and profile is not None:

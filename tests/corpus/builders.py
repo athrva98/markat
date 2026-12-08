@@ -76,6 +76,23 @@ def smoothquant_orin_config(min_sqnr_db: float = 20.0) -> SimplificationConfig:
     )
 
 
+def rotations_fp32_config() -> SimplificationConfig:
+    """MKT-301 rotation pre-pass on FP32 candidates (exact-invariance fixture).
+
+    The e-graph stays off: its extraction can splice equivalent residual-add
+    spellings the slice-1 matcher reports as skips, and this fixture pins the
+    conjugation itself.
+    """
+    from markat.config import AlgebraicConfig, QuantScheme, QuantizationConfig
+
+    return SimplificationConfig(
+        algebraic=AlgebraicConfig(enable_egraph=False, enable_block_templates=False),
+        quantization=QuantizationConfig(
+            candidate_schemes=[QuantScheme.FP32], enable_residual_rotation=True
+        ),
+    )
+
+
 # ---------------------------------------------------------------------------
 # Family: vision CNNs
 # ---------------------------------------------------------------------------
@@ -729,6 +746,67 @@ class _SmoothQuantOutlier(nn.Module):
         return self.out(torch.cat([self.head_a(h), self.head_b(h)], dim=-1))
 
 
+class _RotationViT(nn.Module):
+    """Outlier-heavy ViT-like residual stack for the MKT-301 rotation pre-pass.
+
+    PatchEmbed conv -> ``[LayerNorm -> explicit Q/K/V attention -> ResidualAdd
+    -> LayerNorm -> MLP -> ResidualAdd] * 3`` -> final LayerNorm -> head, with
+    planted per-channel activation outliers on stream channels 3 and 11 of the
+    patch projection (the exact outlier shape the Hadamard conjugation exists
+    to spread). Positional embeddings are omitted: folding a parameter add into
+    the rotated stream is deferred, and this fixture pins the component the
+    pre-pass conjugates end to end.
+    """
+
+    def __init__(self, dim: int = 32, heads: int = 4, blocks: int = 3, seq: int = 16) -> None:
+        super().__init__()
+        self.heads = heads
+        self.head_dim = dim // heads
+        self.seq = seq
+        self.patch = nn.Conv2d(3, dim, kernel_size=4, stride=4)
+        self.blocks = nn.ModuleList([_RotationViTBlock(dim, heads) for _ in range(blocks)])
+        self.norm = nn.LayerNorm(dim)
+        self.head = nn.Linear(dim, 10)
+        with torch.no_grad():
+            self.patch.weight[3] *= 48.0
+            self.patch.weight[11] *= 32.0
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        tokens = self.patch(x).flatten(2).transpose(1, 2)
+        for block in self.blocks:
+            tokens = block(tokens)
+        return self.head(self.norm(tokens).mean(dim=1))
+
+
+class _RotationViTBlock(nn.Module):
+    def __init__(self, dim: int, heads: int = 4) -> None:
+        super().__init__()
+        self.heads = heads
+        self.head_dim = dim // heads
+        self.ln1 = nn.LayerNorm(dim)
+        self.q = nn.Linear(dim, dim)
+        self.k = nn.Linear(dim, dim)
+        self.v = nn.Linear(dim, dim)
+        self.out = nn.Linear(dim, dim)
+        self.ln2 = nn.LayerNorm(dim)
+        self.fc1 = nn.Linear(dim, dim * 2)
+        self.fc2 = nn.Linear(dim * 2, dim)
+        with torch.no_grad():
+            self.fc1.weight[:, 3] *= 24.0
+            self.fc1.weight[:, 11] *= 16.0
+
+    def _heads(self, x: torch.Tensor) -> torch.Tensor:
+        batch, seq, _ = x.shape
+        return x.view(batch, seq, self.heads, self.head_dim).transpose(1, 2)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.ln1(x)
+        q, k, v = self._heads(self.q(h)), self._heads(self.k(h)), self._heads(self.v(h))
+        att = torch.matmul(F.softmax(torch.matmul(q, k.transpose(-2, -1)), dim=-1), v)
+        x = x + self.out(att.transpose(1, 2).flatten(2))
+        return x + self.fc2(F.gelu(self.fc1(self.ln2(x))))
+
+
 # ---------------------------------------------------------------------------
 # Registry
 # ---------------------------------------------------------------------------
@@ -922,6 +1000,14 @@ def _entries() -> dict[str, CorpusEntry]:
             input_shapes=((2, 32),),
             config_kind="smoothquant",
             seed=20653,
+        ),
+        "rotation_outlier_vit": CorpusEntry(
+            name="rotation_outlier_vit",
+            family="attention",
+            build=lambda: _RotationViT().eval(),
+            input_shapes=((2, 3, 16, 16),),
+            config_kind="rotations",
+            seed=20654,
         ),
     }
 

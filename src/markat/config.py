@@ -144,6 +144,7 @@ class QuantizationConfig:
     enable_smoothquant: bool = True
     smoothquant_alpha: float = 0.5
     enable_hadamard_rotation: bool = False
+    enable_residual_rotation: bool = False  # MKT-301: Sylvester Walsh-Hadamard residual-stream conjugation
     # Kinematic / control / 3D-geometry regression heads protected from low-bit quantization jitter
     protected_module_patterns: list[str] = field(
         default_factory=lambda: [

@@ -14,6 +14,7 @@ from markat.quantization.ops import (
     StaticINT8QDQLinear,
 )
 from markat.quantization.planner import run_mixed_precision_quantization
+from markat.quantization.rotations import apply_residual_stream_rotations
 from markat.quantization.smoothing import (
     apply_hadamard_lowrank_smoothing,
     apply_smoothquant_migration,
@@ -30,6 +31,7 @@ __all__ = [
     "StaticINT8QDQConv2d",
     "StaticINT8QDQLinear",
     "apply_hadamard_lowrank_smoothing",
+    "apply_residual_stream_rotations",
     "apply_smoothquant_migration",
     "build_block_hadamard",
     "run_mixed_precision_quantization",
