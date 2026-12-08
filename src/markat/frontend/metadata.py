@@ -998,6 +998,18 @@ def _dim_bound(value: Any) -> int | None:
     return int(value) if isinstance(value, int) else None
 
 
+def _is_export_dim(spec: Any) -> bool:
+    """Return True when ``spec`` is a ``torch.export.Dim`` across PyTorch 2.4+."""
+    dim_cls = torch.export.Dim
+    if isinstance(dim_cls, type) and isinstance(spec, dim_cls):
+        return True
+    try:
+        from torch.export.dynamic_shapes import _Dim
+    except ImportError:  # pragma: no cover
+        return False
+    return isinstance(spec, _Dim)
+
+
 def _parse_dynamic_shapes(
     gm: fx.GraphModule, dynamic_shapes: Any
 ) -> dict[fx.Node, dict[int, tuple[str | None, int | None, int | None]]]:
@@ -1049,7 +1061,7 @@ def _parse_dynamic_shapes(
                 )
             if isinstance(spec, int) and not isinstance(spec, bool):
                 axis_map[axis] = (None, int(spec), None)
-            elif isinstance(spec, torch.export.Dim):
+            elif _is_export_dim(spec):
                 name = str(spec.__name__)
                 lo = _dim_bound(spec.min)
                 hi = _dim_bound(spec.max)
