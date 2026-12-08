@@ -1,7 +1,8 @@
-# Release workflow: build sdist+wheel, verify, publish to PyPI via trusted
-# publishing (OIDC), and create the GitHub release. Triggered by pushing a
-# `v*` tag on main after all required CI checks on the release commit are
-# green.
+# Release workflow: build the native (Rust-extension) wheels for every
+# supported platform, smoke-test each wheel in a clean environment, then
+# publish to PyPI via trusted publishing (OIDC) and create the GitHub release.
+# Triggered by pushing a `v*` tag on main after all required CI checks on the
+# release commit are green.
 
 name: release
 
@@ -19,8 +20,22 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build:
-    runs-on: ubuntu-latest
+  build-wheels:
+    name: wheels (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux-x86_64
+          - os: ubuntu-24.04-arm
+            platform: linux-aarch64
+          - os: windows-latest
+            platform: windows-x86_64
+          - os: macos-15
+            platform: macos-arm64
     steps:
       - uses: actions/checkout@v4
         with:
@@ -29,42 +44,153 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
 
-      - name: Verify tag matches package version
+      - uses: dtolnay/rust-toolchain@1.90.0
+
+      - name: Verify the tag matches every package version
+        shell: bash
         run: |
           python - <<'PY'
           import re, sys
           from pathlib import Path
+
+          tag = "${{ github.ref_name }}"
+          versions = {}
           text = Path("pyproject.toml").read_text(encoding="utf-8")
           m = re.search(r'^version\s*=\s*"([^"]+)"', text, re.M)
           assert m, "version not found in pyproject.toml"
-          version = m.group(1)
-          tag = "${{ github.ref_name }}"
-          assert tag == f"v{version}", f"tag {tag} does not match version {version}"
+          versions["pyproject.toml"] = m.group(1)
           init = Path("src/markat/__init__.py").read_text(encoding="utf-8")
           m2 = re.search(r'^__version__\s*=\s*"([^"]+)"', init, re.M)
-          assert m2 and m2.group(1) == version, "src/markat/__init__.py version mismatch"
-          print(f"version {version} consistent")
+          assert m2, "__version__ not found in src/markat/__init__.py"
+          versions["src/markat/__init__.py"] = m2.group(1)
+          cargo = Path("crates/markat-egraph/Cargo.toml").read_text(encoding="utf-8")
+          m3 = re.search(r'^version\s*=\s*"([^"]+)"', cargo, re.M)
+          assert m3, "version not found in crates/markat-egraph/Cargo.toml"
+          versions["crates/markat-egraph/Cargo.toml"] = m3.group(1)
+          unique = set(versions.values())
+          assert unique == {tag.lstrip("v")}, f"tag {tag} does not match versions {versions}"
+          print(f"version {unique.pop()} consistent across {sorted(versions)}")
           PY
 
-      - name: Build sdist and wheel
-        run: |
-          python -m pip install --upgrade pip build twine
-          python -m build
+      - name: Install build tooling
+        run: python -m pip install maturin
 
-      - name: Check distributions with twine
-        run: python -m twine check dist/*
+      - name: Build the native wheel
+        run: maturin build --release --out dist
 
-      - name: Smoke-test the wheel in a clean venv
+      - name: Verify the wheel contains the package and the extension
+        shell: bash
         run: |
-          python -m venv /tmp/wheelenv
-          /tmp/wheelenv/bin/python -m pip install --upgrade pip
-          /tmp/wheelenv/bin/python -m pip install dist/*.whl onnxruntime
-          /tmp/wheelenv/bin/python - <<'PY'
+          python - <<'PY'
+          import glob
+          import sys
+          import zipfile
+
+          wheels = glob.glob("dist/markat_compiler-*.whl")
+          if len(wheels) != 1:
+              sys.exit(f"expected one markat_compiler wheel, found {wheels}")
+          names = zipfile.ZipFile(wheels[0]).namelist()
+          extensions = [name for name in names if name.startswith("markat/_egraph_rs")]
+          if not extensions:
+              sys.exit(f"wheel {wheels[0]} has no markat/_egraph_rs extension: {names}")
+          if "markat/__init__.py" not in names:
+              sys.exit(f"wheel {wheels[0]} has no markat package: {names}")
+          print(f"{wheels[0]} contains {extensions} and the markat package")
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.platform }}
+          path: dist/*.whl
+          if-no-files-found: error
+          retention-days: 30
+
+  build-sdist:
+    name: sdist
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build tooling
+        run: python -m pip install maturin
+
+      - name: Build the source distribution
+        run: maturin sdist --out dist
+
+      - name: Verify the sdist ships the Rust crate
+        shell: bash
+        run: |
+          python - <<'PY'
+          import glob
+          import tarfile
+          import sys
+
+          sdists = glob.glob("dist/markat_compiler-*.tar.gz")
+          if len(sdists) != 1:
+              sys.exit(f"expected one sdist, found {sdists}")
+          names = tarfile.open(sdists[0]).getnames()
+          crate = [n for n in names if "crates/markat-egraph" in n and n.endswith(".rs")]
+          if not crate:
+              sys.exit(f"sdist {sdists[0]} does not ship the Rust crate")
+          print(f"{sdists[0]} ships {len(crate)} Rust sources")
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 30
+
+  smoke:
+    name: smoke (${{ matrix.platform }})
+    needs: build-wheels
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux-x86_64
+          - os: ubuntu-24.04-arm
+            platform: linux-aarch64
+          - os: windows-latest
+            platform: windows-x86_64
+          - os: macos-15
+            platform: macos-arm64
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheel-${{ matrix.platform }}
+          path: dist/
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Smoke-test the wheel in a clean environment
+        shell: bash
+        run: |
+          python -m venv venv-smoke
+          if [ -f venv-smoke/Scripts/python.exe ]; then PY=venv-smoke/Scripts/python.exe; else PY=venv-smoke/bin/python; fi
+          "$PY" -m pip install --upgrade pip
+          "$PY" -m pip install dist/*.whl onnxruntime
+          "$PY" - <<'PY'
           import markat
+          from markat.egraph import _rs_bridge
+          assert _rs_bridge.rust_extension_available(), "released wheel has no Rust extension"
           import torch
           import torch.nn as nn
-          print("markat", markat.__version__)
+          print("markat", markat.__version__, "- Rust extension OK")
           model = nn.Sequential(nn.Linear(32, 32), nn.ReLU(), nn.Linear(32, 8)).eval()
           x = torch.randn(4, 32)
           gm, report = markat.simplify(
@@ -79,20 +205,22 @@ jobs:
           print("smoke test OK")
           PY
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: dist
-          path: dist/
-
   publish-pypi:
-    needs: build
+    needs: [build-sdist, smoke]
     runs-on: ubuntu-latest
     environment: pypi
     steps:
-      - uses: actions/download-artifact@v4
+      - name: Download all distributions
+        uses: actions/download-artifact@v4
         with:
-          name: dist
           path: dist/
+          pattern: "{wheel-*,sdist}"
+          merge-multiple: true
+
+      - name: Check distributions with twine
+        run: |
+          python -m pip install twine
+          python -m twine check dist/*
 
       - name: Publish to PyPI (trusted publishing)
         uses: pypa/gh-action-pypi-publish@release/v1
@@ -103,10 +231,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/download-artifact@v4
+      - name: Download all distributions
+        uses: actions/download-artifact@v4
         with:
-          name: dist
           path: dist/
+          pattern: "{wheel-*,sdist}"
+          merge-multiple: true
 
       - name: Create GitHub release
         env:
