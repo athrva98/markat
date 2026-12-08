@@ -251,7 +251,7 @@ def main(argv: list[str] | None = None) -> int:
     # automatically. Checked only where a PR body exists (CI pull_request run
     # or PR_BODY override); local diff-only runs cannot.
     body = pr_body()
-    if body is not None and not re.search(r"Plan ticket:\s*MKT-\d+", body, re.IGNORECASE):
+    if body is not None and not re.search(r"Plan ticket:[*\s]*MKT-\d+", body, re.IGNORECASE):
         errors.append(
             "PR body is missing its plan-ticket reference: add a line like "
             "'Plan ticket: MKT-xxx' (and a Fixes/link to the tracking issue)"
