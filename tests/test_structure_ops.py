@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import copy
 import math
+import pickle
 
 import pytest
 import torch
@@ -17,6 +19,7 @@ from markat.config import (
     StructuralConfig,
 )
 from markat.exporter.onnx_export import export_onnx
+from markat.ir.weight_store import cow_clone, own_module
 from markat.structure.mask_analyzer import analyze_attention_mask
 from markat.structure.ops import (
     BlockDiagonalLinear,
@@ -469,6 +472,134 @@ def test_block_sparse_sdpa_function_schedule_reload_coherence() -> None:
     assert torch.allclose(out_after_aba, expected3, atol=1e-6)
     assert len(fn._relocated) == 1
     assert fn._relocated[dev][0] is buf_b
+
+
+def test_block_sparse_sdpa_function_clone_pickle_and_apply_coherence() -> None:
+    """MKT-213 review: transient caches never leak across deepcopy, cow_clone, pickle, or _apply.
+
+    ``Tensor.__deepcopy__`` and pickle reconstruction reset cloned buffer
+    ``_version`` counters to ``1``. After ``load_state_dict(sd1)`` (``_version==1``)
+    -> warm forward -> ``load_state_dict(sd2)`` (``_version==2``), cloning or
+    unpickling the module resets the buffer ``_version`` back to ``1``; omitting
+    ``_relocated`` and ``_relocated_mask`` from deepcopy/pickle ensures clones
+    start cold and serve ``sd2`` rather than stale ``sd1`` entries. Calling
+    ``_apply`` (e.g. ``.cpu()``) also clears warm caches immediately.
+    """
+    torch.manual_seed(171)
+    analysis, _ = _sliding_window_sdpa_analysis()
+    assert analysis.local_additive_mask is not None
+    fn = BlockSparseSDPAFunction(analysis).eval()
+    q64 = torch.randn(2, 4, analysis.seq_q, 16, dtype=torch.float64)
+
+    sd1 = {
+        "kv_block_indices": (fn.kv_block_indices + 1) % fn.nkv,
+        "local_additive_mask": torch.where(
+            torch.isfinite(fn.local_additive_mask),
+            fn.local_additive_mask - 0.9,
+            fn.local_additive_mask,
+        ),
+    }
+    fn.load_state_dict(sd1)
+    with torch.no_grad():
+        out_sd1 = fn(q64, q64, q64)
+    assert len(fn._relocated) == 1 and len(fn._relocated_mask) == 1
+
+    sd2 = {
+        "kv_block_indices": (fn.kv_block_indices + 2) % fn.nkv,
+        "local_additive_mask": torch.zeros_like(fn.local_additive_mask),
+    }
+    fn.load_state_dict(sd2)
+
+    oracle = BlockSparseSDPAFunction(analysis).eval()
+    oracle.load_state_dict(fn.state_dict())
+    with torch.no_grad():
+        expected = oracle(q64, q64, q64)
+    assert not torch.allclose(out_sd1, expected, atol=1e-5)
+
+    for variant in (
+        own_module(fn),
+        copy.deepcopy(fn),
+        cow_clone(fn),
+        pickle.loads(pickle.dumps(fn)),
+    ):
+        assert variant._relocated == {}
+        assert variant._relocated_mask == {}
+        with torch.no_grad():
+            out_variant = variant(q64, q64, q64)
+        assert torch.allclose(out_variant, expected, atol=1e-6)
+
+    # _apply (.cpu()) clears warm caches immediately.
+    assert len(fn._relocated) == 1 and len(fn._relocated_mask) == 1
+    fn.cpu()
+    assert fn._relocated == {}
+    assert fn._relocated_mask == {}
+
+
+def test_block_sparse_sdpa_function_inference_mode_coherence() -> None:
+    """MKT-213 review: construction and inference-tensor buffers work under torch.inference_mode().
+
+    1. Constructing ``BlockSparseSDPAFunction`` inside ``torch.inference_mode()``
+       registers normal version-tracked buffers that populate/reuse the warm
+       cache and accept ``load_state_dict`` outside ``inference_mode``.
+    2. Manually installed inference-tensor buffers (``is_inference() == True``,
+       no version counter, unversioned in-place ``copy_`` inside
+       ``inference_mode``) bypass the cache safely without ``RuntimeError`` or
+       stale-schedule corruption.
+    """
+    torch.manual_seed(172)
+    idx = torch.arange(192)
+    keep = (idx.unsqueeze(1) - idx.unsqueeze(0)).abs() <= 20
+    q64 = torch.randn(2, 4, 192, 16, dtype=torch.float64)
+
+    with torch.inference_mode():
+        analysis = analyze_attention_mask(
+            keep,
+            source="sdpa",
+            block_size_q=32,
+            block_size_kv=32,
+            min_block_sparsity=0.25,
+        )
+        fn = BlockSparseSDPAFunction(analysis).eval()
+        assert not fn.kv_block_indices.is_inference()
+        assert fn.local_additive_mask is not None
+        assert not fn.local_additive_mask.is_inference()
+        out_inf1 = fn(q64, q64, q64)
+        out_inf2 = fn(q64, q64, q64)
+    assert torch.allclose(out_inf1, out_inf2, atol=1e-6)
+    assert len(fn._relocated) == 1 and len(fn._relocated_mask) == 1
+    # Standard load_state_dict outside inference_mode succeeds on those buffers.
+    fn.load_state_dict(fn.state_dict())
+
+    # Install genuine inference-tensor buffers and mutate them via unversioned
+    # copy_ inside inference_mode: forward must neither raise on ._version nor
+    # serve pre-copy_ values.
+    fn._relocated.clear()
+    fn._relocated_mask.clear()
+    with torch.inference_mode():
+        inf_idx = analysis.kv_block_indices.clone()
+        assert analysis.local_additive_mask is not None
+        inf_mask = analysis.local_additive_mask.clone()
+        assert inf_idx.is_inference() and inf_mask.is_inference()
+        fn.kv_block_indices = inf_idx
+        fn.local_additive_mask = inf_mask
+        out_before = fn(q64, q64, q64)
+        assert fn._relocated == {} and fn._relocated_mask == {}
+
+        inf_idx.copy_((inf_idx + 2) % fn.nkv)
+        inf_mask.copy_(torch.zeros_like(inf_mask))
+        out_after = fn(q64, q64, q64)
+
+    oracle = BlockSparseSDPAFunction(analysis).eval()
+    oracle.load_state_dict(
+        {
+            "kv_block_indices": fn.kv_block_indices.detach().clone(),
+            "local_additive_mask": fn.local_additive_mask.detach().clone(),
+        }
+    )
+    with torch.no_grad():
+        expected = oracle(q64, q64, q64)
+    assert not torch.allclose(out_before, expected, atol=1e-5)
+    assert torch.allclose(out_after, expected, atol=1e-6)
 
 
 @pytest.mark.parametrize("device", _device_params())

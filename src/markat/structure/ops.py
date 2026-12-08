@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import math
+from typing import Any
 
 import torch
 import torch.nn as nn
@@ -258,6 +259,24 @@ class DecomposedFastAttention(nn.Module):
         return (out, None) if self.return_tuple else out
 
 
+class _RelocationCache(dict[Any, Any]):
+    """Transient per-instance relocation cache omitted from deepcopy and pickle.
+
+    ``Tensor.__deepcopy__`` and pickle reconstruction reset cloned buffer
+    ``_version`` counters to ``1``, so copying or serializing warm cache entries
+    could collide with a post-reload buffer's reset ``_version`` (and would
+    unnecessarily duplicate accelerator tensors during ``cow_clone``).
+    """
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> _RelocationCache:
+        fresh = _RelocationCache()
+        memo[id(self)] = fresh
+        return fresh
+
+    def __reduce__(self) -> tuple[type[_RelocationCache], tuple[()]]:
+        return (_RelocationCache, ())
+
+
 class BlockSparseSDPAFunction(nn.Module):
     """Standalone Block-Sparse SDPA kernel for already-projected 4D `(Q, K, V)` `[B, H, S, Dh]` tensors."""
 
@@ -275,24 +294,37 @@ class BlockSparseSDPAFunction(nn.Module):
         self.scale = scale
         assert analysis.kv_block_indices is not None
         self.k_max = int(analysis.kv_block_indices.shape[1])
-        self.register_buffer("kv_block_indices", analysis.kv_block_indices.clone())
-        if analysis.local_additive_mask is not None:
-            self.register_buffer("local_additive_mask", analysis.local_additive_mask.clone())
-        else:
-            self.local_additive_mask = None
+        # Materialize normal version-tracked buffers even when constructed
+        # inside ``torch.inference_mode()`` so ``_version`` coherence and
+        # standard ``load_state_dict`` mutations always remain available.
+        with torch.inference_mode(False):
+            self.register_buffer(
+                "kv_block_indices", analysis.kv_block_indices.detach().clone()
+            )
+            if analysis.local_additive_mask is not None:
+                self.register_buffer(
+                    "local_additive_mask",
+                    analysis.local_additive_mask.detach().clone(),
+                )
+            else:
+                self.local_additive_mask = None
         # Per-device relocation caches for the registered schedule buffers
-        # (MKT-213): plain attributes, deliberately NOT registered buffers --
-        # they enter neither state_dict nor the exported constants.
+        # (MKT-213): transient ``_RelocationCache`` attributes, deliberately NOT
+        # registered buffers -- they enter neither state_dict, deepcopy/pickle,
+        # nor the exported constants.
         # - ``_relocated`` maps ``device -> (source_indices, version, relocated_indices)``.
         # - ``_relocated_mask`` maps ``(device, dtype) -> (source_mask, version, relocated_mask)``.
         # Holding a strong reference to ``source_*`` keeps its storage alive so
         # object identity (``is``) cannot ABA-collide across slot replacements,
         # ``version`` catches in-place reloads (``copy_``), and keying by
         # device / (device, dtype) bounds each cache to one entry per target.
-        self._relocated: dict[torch.device, tuple[torch.Tensor, int, torch.Tensor]] = {}
-        self._relocated_mask: dict[
-            tuple[torch.device, torch.dtype], tuple[torch.Tensor, int, torch.Tensor]
-        ] = {}
+        self._relocated: _RelocationCache = _RelocationCache()
+        self._relocated_mask: _RelocationCache = _RelocationCache()
+
+    def _apply(self, fn: Any) -> BlockSparseSDPAFunction:
+        self._relocated.clear()
+        self._relocated_mask.clear()
+        return super()._apply(fn)
 
     def estimate_flops(self, in_shapes: list[tuple[int, ...]]) -> float:
         if in_shapes and len(in_shapes[0]) == 4:
@@ -333,7 +365,7 @@ class BlockSparseSDPAFunction(nn.Module):
         # bypassed so tracing emits zero module-attribute side effects and
         # bakes the registered buffers directly into the traced artifact.
         idx_src = self.kv_block_indices
-        if torch.compiler.is_compiling():
+        if torch.compiler.is_compiling() or idx_src.is_inference():
             idx = idx_src.to(device=q.device)
         else:
             entry = self._relocated.get(q.device)
@@ -371,7 +403,7 @@ class BlockSparseSDPAFunction(nn.Module):
             out_blk = F.scaled_dot_product_attention(q_flat, k_flat, v_flat, scale=self.scale)
         else:
             mask_src = self.local_additive_mask
-            if torch.compiler.is_compiling():
+            if torch.compiler.is_compiling() or mask_src.is_inference():
                 mask_rel = mask_src.to(dtype=q_flat.dtype, device=q_flat.device)
             else:
                 mask_key = (q_flat.device, q_flat.dtype)
