@@ -210,6 +210,80 @@ def test_block_sparse_sdpa_function_variants() -> None:
     assert fn.estimate_flops([]) > 0
 
 
+def test_block_sparse_sdpa_function_non_contiguous_inputs() -> None:
+    """MKT-214: the block split is layout-agnostic -- no contiguity precondition.
+
+    Field inputs reach the kernel as projection+transpose outputs: strided
+    views of a larger tensor. The block split is a pure logical regrouping of
+    elements, so the kernel must match the contiguous baseline for every
+    input layout -- including the padded variant, the local additive mask,
+    and the dynamic-sequence fallback -- rather than assuming contiguous input.
+    """
+    torch.manual_seed(168)
+    analysis, _ = _sliding_window_sdpa_analysis()
+    fn = BlockSparseSDPAFunction(analysis).eval()
+    seq = analysis.seq_q
+
+    # Field-shaped non-contiguous layouts of [B, H, S, Dh] tensors.
+    transposed = torch.randn(2, seq, 4, 16).transpose(1, 2)
+    transposed_bhds = torch.randn(2, 4, 16, seq).transpose(2, 3)
+    channels_last = torch.randn(2, 4, seq, 16).to(memory_format=torch.channels_last)
+    seq_sliced = torch.randn(2, 4, seq + 6, 16)[:, :, 3 : 3 + seq, :]
+    seq_strided = torch.randn(2, 4, 2 * seq, 16)[:, :, ::2, :]
+    head_sliced = torch.randn(2, 4, seq, 32)[..., :16]
+    layouts = [
+        transposed,
+        transposed_bhds,
+        channels_last,
+        seq_sliced,
+        seq_strided,
+        head_sliced,
+    ]
+
+    with torch.no_grad():
+        for q_nc in layouts:
+            assert not q_nc.is_contiguous()
+            q_c = q_nc.contiguous()
+            ref = fn(q_c, q_c, q_c)
+            out = fn(q_nc, q_nc, q_nc)
+            assert out.shape == ref.shape
+            assert torch.allclose(ref, out, atol=1e-6), (
+                f"layout strides {q_nc.stride()} diverged from contiguous baseline"
+            )
+
+    # Padded variant: F.pad materializes a dense buffer, then the split; a
+    # non-contiguous pre-pad input must still match its contiguous baseline.
+    padded, _ = _block_analysis(64, block=32, pad=True)
+    fn_pad = BlockSparseSDPAFunction(padded).eval()
+    pad_nc = torch.randn(2, 70, 4, 16).transpose(1, 2)
+    with torch.no_grad():
+        pad_ref = fn_pad(pad_nc.contiguous(), pad_nc.contiguous(), pad_nc.contiguous())
+        pad_out = fn_pad(pad_nc, pad_nc, pad_nc)
+    assert pad_out.shape == pad_ref.shape
+    assert torch.allclose(pad_ref, pad_out, atol=1e-6)
+
+    # Dynamic-sequence fallback with a non-contiguous query: dense SDPA on
+    # the same values, no block schedule involved.
+    fallback_nc = torch.randn(2, 96, 4, 16).transpose(1, 2)
+    with torch.no_grad():
+        fb_ref = F.scaled_dot_product_attention(
+            fallback_nc.contiguous(), fallback_nc.contiguous(), fallback_nc.contiguous()
+        )
+        fb_out = fn(fallback_nc, fallback_nc, fallback_nc)
+    assert fb_out.shape == (2, 4, 96, 16)
+    assert torch.allclose(fb_ref, fb_out, atol=1e-6)
+
+    # 3-D promoted boundary: a non-contiguous [H, S, Dh] slice of the
+    # transposed view is promoted, run, and squeezed back.
+    with torch.no_grad():
+        q3 = transposed[0]
+        assert not q3.is_contiguous()
+        ref3 = fn(q3.contiguous(), q3.contiguous(), q3.contiguous())
+        out3 = fn(q3, q3, q3)
+    assert out3.shape == (4, seq, 16)
+    assert torch.allclose(ref3, out3, atol=1e-6)
+
+
 def test_block_diagonal_linear_with_and_without_bias() -> None:
     torch.manual_seed(165)
     weights = torch.randn(2, 4, 4)

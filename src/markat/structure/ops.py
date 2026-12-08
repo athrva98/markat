@@ -387,9 +387,17 @@ class BlockSparseSDPAFunction(nn.Module):
             k = F.pad(k, (0, 0, 0, pad_kv))
             v = F.pad(v, (0, 0, 0, pad_kv))
 
-        q_blk = q.view(bsz, heads, self.nq, self.block_q, head_dim)
-        k_blk = k.view(bsz, heads, self.nkv, self.block_kv, head_dim)
-        v_blk = v.view(bsz, heads, self.nkv, self.block_kv, head_dim)
+        # Reshape (not view): the block split is a pure logical regrouping of
+        # elements, and the schedule has no contiguity precondition -- every
+        # consumer below (the KV gather, the merged-head flattens, SDPA)
+        # accepts arbitrary strides. reshape preserves the element mapping
+        # for every input layout while staying a zero-copy view whenever the
+        # split is directly expressible, so non-contiguous field-shaped inputs
+        # follow the same layout-agnostic contract as the output reshape below
+        # (MKT-214; cf. MKT-209).
+        q_blk = q.reshape(bsz, heads, self.nq, self.block_q, head_dim)
+        k_blk = k.reshape(bsz, heads, self.nkv, self.block_kv, head_dim)
+        v_blk = v.reshape(bsz, heads, self.nkv, self.block_kv, head_dim)
 
         span_kv = self.k_max * self.block_kv
         k_sel = k_blk[:, :, idx].reshape(bsz, heads, self.nq, span_kv, head_dim)
