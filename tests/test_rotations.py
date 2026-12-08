@@ -780,3 +780,69 @@ def test_anchored_heads_never_returns_mid_graph_norms() -> None:
     # input Linear is never collected as a head (q/k/v/fc1 live under blocks.*)
     head_names = {h for _, heads in anchors for h in map(str, (h.target for h in heads))}
     assert all(not name.startswith("blocks.") for name in head_names)
+
+
+def test_raw_output_edge_from_final_norm_skips() -> None:
+    """BLOCKING regression: a raw norm-value edge straight to a graph output must reject the anchor.
+
+    The returned features read the norm's raw post-swap (Q^T-space) values once
+    the component fuses, so both the flatten-spelled and identity-spelled raw
+    edges must reject the anchor by name and leave every output byte-identical.
+    """
+    for spelled, raw in ((lambda z: z.flatten(1), "flatten"), (lambda z: z, "identity")):
+
+        class RawEdgeNet(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.embed = nn.Linear(8, 16)
+                self.block = _GateBlock(16, 2, nn.LayerNorm)
+                self.norm = nn.LayerNorm(16)
+                self.head = nn.Linear(16, 4)
+
+            def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+                z = self.norm(self.block(self.embed(x)))
+                return spelled(z), self.head(z)
+
+        torch.manual_seed(70)
+        net = RawEdgeNet().eval()
+        x = torch.randn(2, 8, 8)
+        gm = _traced(net)
+        with torch.no_grad():
+            ref_features, ref_logits = gm(x)
+        components, skips = rotate_residual_streams(gm)
+        assert components == [], raw
+        assert ("norm", "unsupported_stream_consumer") in skips, raw
+        with torch.no_grad():
+            out_features, out_logits = gm(x)
+        assert torch.equal(out_features, ref_features), raw
+        assert torch.equal(out_logits, ref_logits), raw
+
+
+def test_shared_head_module_at_two_call_sites_skips() -> None:
+    """BLOCKING regression: one head module applied at two call sites folds its weight twice."""
+    torch.manual_seed(71)
+
+    class SharedHead(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.embed = nn.Linear(8, 16)
+            self.block = _GateBlock(16, 2, nn.LayerNorm)
+            self.norm = nn.LayerNorm(16)
+            self.head = nn.Linear(16, 4)
+
+        def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            m = self.norm(self.block(self.embed(x)))
+            return self.head(m), self.head(m)  # one module, two call sites
+
+    net = SharedHead().eval()
+    x = torch.randn(2, 8, 8)
+    gm = _traced(net)
+    with torch.no_grad():
+        ref_a, ref_b = gm(x)
+    components, skips = rotate_residual_streams(gm)
+    assert components == []
+    assert ("norm", "tied_weights_unsupported") in skips
+    with torch.no_grad():
+        out_a, out_b = gm(x)
+    assert torch.equal(out_a, ref_a)
+    assert torch.equal(out_b, ref_b)

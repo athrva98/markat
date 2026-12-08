@@ -116,11 +116,14 @@ def _anchored_heads(gm: fx.GraphModule, modules: dict[str, nn.Module]):
         anchored = rejected = False
         while frontier:
             u, past = frontier.pop()
-            if u in seen:
+            if (u, past) in seen:
                 continue
-            seen.add(u)
+            seen.add((u, past))
             if u.op == "output":
-                anchored = anchored or bool(heads)
+                if past:
+                    anchored = True
+                else:
+                    rejected = True  # a raw norm-value edge straight to a graph output
             elif u.op == "call_module" and isinstance(modules[str(u.target)], nn.Linear):
                 if not past:
                     heads.append(u)
@@ -210,6 +213,7 @@ def rotate_residual_streams(gm: fx.GraphModule, skip_rewrites: set[str] | None =
         if q is None:
             skips.append((anchor.name, "stream_dim_not_power_of_two")); continue
         owners: dict[int, str] = {}
+        seen_paths: set[str] = set()
         tied = False
         for path in (
             comp["emb"],
@@ -217,6 +221,9 @@ def rotate_residual_streams(gm: fx.GraphModule, skip_rewrites: set[str] | None =
             *(str(c.target) for _, inputs, _ in comp["blocks"] for c in inputs),
             *(writer_name for _, _, writer_name in comp["blocks"]),
         ):
+            if path in seen_paths:
+                tied = True
+            seen_paths.add(path)
             mod = modules[path]
             for param in (mod.weight, getattr(mod, "bias", None)):
                 if param is not None and owners.setdefault(id(param), path) != path:
