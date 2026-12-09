@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
+from typing import Any
 
 import pytest
 
@@ -161,6 +162,160 @@ def test_mutation_dropping_horizontal_fusion_fails_the_named_expectation() -> No
 
 
 # ---------------------------------------------------------------------------
+# 3b. Mutation tests for the MKT-228 expectation kinds
+# ---------------------------------------------------------------------------
+
+
+def _partial_manifest(name: str, **pins: object) -> Any:
+    """A manifest copy neutralised to "nothing pinned", except the given ``pins``.
+
+    Every floor is neutralised to ``-inf`` (no floor) and every exact-count pin
+    to its empty value, so a check failure can only come from the expectation
+    kind the mutation targets. Tests whose mutated run keeps firing the
+    unaffected non-e-graph rules pass those baseline multisets explicitly.
+    """
+    neutral: dict[str, Any] = dict(
+        rule_multiset={},
+        egraph_rule_multiset={},
+        saturation_rule_multiset={},
+        fusion_audit=None,
+        qdq_counts=None,
+        node_delta=0,
+        flops_delta=0.0,
+        param_byte_delta=0.0,
+        sqnr_floor_db=float("-inf"),
+        cosine_floor=float("-inf"),
+        ort_sqnr_floor_db=float("-inf"),
+        ort_cosine_floor=float("-inf"),
+        template_props=None,
+        graph_props={},
+        hoist_props=None,
+        hoist_sqnr_floor_db=0.0,
+        rotation_props={},
+        lift_skips=None,
+        extract_props=None,
+        dynamic_props=None,
+        precision_props=None,
+    )
+    neutral.update(pins)
+    return dataclasses.replace(MANIFESTS[name], **neutral)
+
+
+def test_mutation_disabling_the_egraph_fails_the_lift_skip_pin() -> None:
+    """Perturbation: disable the e-graph on the slice-prune entry.
+
+    With saturation off, the static slice is no longer pruned, so BOTH
+    selections of a projection output survive the artifact — the named skip's
+    evidence disappears and the manifest must fail naming ``lift_skips``.
+    """
+    name = "egraph_slice_prune_1x1_conv"
+    config = _perturbed_config(name, enable_egraph=False)
+    mutated = measure_rules(CORPUS[name], config)
+    manifest = _partial_manifest(name, lift_skips=MANIFESTS[name].lift_skips)
+    with pytest.raises(AssertionError) as excinfo:
+        check_manifest(name, mutated, manifest=manifest)
+    message = str(excinfo.value)
+    assert f"[{name} :: lift_skips]" in message
+    assert "unknown_shape_slice_matmul" in message
+
+
+def test_mutation_disabling_the_egraph_fails_the_saturation_multiset_pin() -> None:
+    """Perturbation: disable the e-graph on the slice-prune entry.
+
+    The manifest pins the per-saturation fire multiset (shipped or not); with
+    the e-graph off no rule fires at all and the pin must fail naming
+    ``saturation_rule_multiset``.
+    """
+    name = "egraph_slice_prune_1x1_conv"
+    config = _perturbed_config(name, enable_egraph=False)
+    mutated = measure_rules(CORPUS[name], config)
+    manifest = _partial_manifest(
+        name, saturation_rule_multiset=MANIFESTS[name].saturation_rule_multiset
+    )
+    with pytest.raises(AssertionError) as excinfo:
+        check_manifest(name, mutated, manifest=manifest)
+    message = str(excinfo.value)
+    assert f"[{name} :: saturation_rule_multiset]" in message
+    assert "missing=" in message
+    assert "'slice_matmul'" in message
+
+
+def test_mutation_disabling_the_egraph_fails_the_extract_props_pin() -> None:
+    """Perturbation: disable the e-graph on the shared-QKV deep DAG entry.
+
+    Without saturation there is no extraction, so no extractor Solution
+    provenance exists and the manifest must fail naming ``extract_props``.
+    """
+    name = "shared_qkv_deep_dag"
+    baseline = measure_rules(CORPUS[name], _entry_config(CORPUS[name].config_kind))
+    config = _perturbed_config(name, enable_egraph=False)
+    mutated = measure_rules(CORPUS[name], config)
+    manifest = _partial_manifest(
+        name,
+        # With the e-graph off the canonicalize/cleanup rules still fire, so
+        # the neutralised rule multisets are the baseline's measured ones.
+        rule_multiset=baseline.rule_multiset,
+        egraph_rule_multiset=baseline.egraph_rule_multiset,
+        graph_props=MANIFESTS[name].graph_props,
+        extract_props=MANIFESTS[name].extract_props,
+    )
+    with pytest.raises(AssertionError) as excinfo:
+        check_manifest(name, mutated, manifest=manifest)
+    message = str(excinfo.value)
+    assert f"[{name} :: extract_props]" in message
+    assert "no extractor Solution was captured" in message
+
+
+def test_mutation_unprotecting_heads_fails_the_precision_lock_pin() -> None:
+    """Perturbation: drop the protection patterns on the knapsack-stress entry.
+
+    With the protection policy emptied, the knapsack is free to plan INT8 for
+    the heads — and does — so the pinned assignment multiset and the protected
+    schemes must fail naming ``precision_props``.
+    """
+    name = "mixed_precision_knapsack_stress"
+    base_config = _entry_config(CORPUS[name].config_kind)
+    baseline = measure_rules(CORPUS[name], base_config)
+    config = dataclasses.replace(
+        base_config,
+        quantization=dataclasses.replace(
+            base_config.quantization,
+            protected_module_patterns=[],
+        ),
+    )
+    mutated = measure_rules(CORPUS[name], config)
+    manifest = _partial_manifest(
+        name,
+        # The unprotection does not touch which passes fire, so the neutralised
+        # rule multisets are the baseline's measured ones.
+        rule_multiset=baseline.rule_multiset,
+        egraph_rule_multiset=baseline.egraph_rule_multiset,
+        saturation_rule_multiset=baseline.saturation_rule_multiset,
+        precision_props=MANIFESTS[name].precision_props,
+    )
+    with pytest.raises(AssertionError) as excinfo:
+        check_manifest(name, mutated, manifest=manifest)
+    message = str(excinfo.value)
+    assert f"[{name} :: precision_props]" in message
+    assert "scheme_multiset" in message
+
+
+def test_mutation_baking_dynamic_shapes_fails_the_dynamic_props_pin(tmp_path) -> None:
+    """Perturbation: run the dynamic-MLP/ViT pipeline without its declaration.
+
+    With no ``dynamic_shapes`` the declared axes bake to the example extents,
+    the artifact carries no named axes, and the manifest must fail naming
+    ``dynamic_props``.
+    """
+    name = "dynamic_shapes_mlp_vit"
+    mutated = measure_full(CORPUS[name], tmp_path, drop_dynamic_shapes=True)
+    with pytest.raises(AssertionError) as excinfo:
+        check_manifest(name, mutated)
+    message = str(excinfo.value)
+    assert f"[{name} :: dynamic_props]" in message
+
+
+# ---------------------------------------------------------------------------
 # 4. Corpus meta properties (ticket acceptance criteria)
 # ---------------------------------------------------------------------------
 
@@ -200,7 +355,7 @@ def test_manifests_record_measurement_provenance() -> None:
             assert 0.0 < floor <= 100.0, (
                 f"[{name} :: {field_name}] floor {floor} outside the (0, 100] range"
             )
-        if CORPUS[name].config_kind in ("int8_orin", "smoothquant"):
+        if CORPUS[name].config_kind in ("int8_orin", "int8_orin_tight", "smoothquant"):
             assert manifest.fusion_audit is not None, f"[{name} :: fusion_audit] missing"
             assert manifest.qdq_counts is not None, f"[{name} :: qdq_counts] missing"
         else:

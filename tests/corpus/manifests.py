@@ -10,6 +10,9 @@ Every corpus builder has one :class:`Manifest`. A manifest pins, per model:
 - ``egraph_rule_multiset``: the exact per-rule fire counts inside the e-graph
   saturation events (the event's ``rule_name`` truncates to five entries; the
   full list is parsed from the event description);
+- ``saturation_rule_multiset`` (MKT-228): the exact per-rule fire counts across
+  every saturation call — including rules that fired an equivalence but lost
+  extraction, which the shipped events never name;
 - ``fusion_audit``: ORT-provider fusion counts measured on the
   provider-optimized graph (QLinearConv / QGemm / QLinearMatMul / unfused
   Q-DQ leftovers) — subset-pinned, unpinned audit keys are free;
@@ -28,7 +31,20 @@ Every corpus builder has one :class:`Manifest`. A manifest pins, per model:
 - ``graph_props``: graph-level DAG properties (single-payment projection
   counts, pruned weight shapes) pinned exactly;
 - ``hoist_props``: MKT-robotics loop-hoisting telemetry for the diffusion
-  fixture (exact FLOP-ratio pin, call-op counts) plus a rollout SQNR floor.
+  fixture (exact FLOP-ratio pin, call-op counts) plus a rollout SQNR floor;
+- ``lift_skips`` (MKT-228): named lift-refusal skips — each key names a
+  subgraph the lifter must refuse (e.g. a slice over symbolic extents), each
+  value documents the mechanism, and the runner must observe the refusal's
+  structural evidence on the artifact;
+- ``extract_props`` (MKT-228): the DAG extractor's Solution provenance (mode,
+  exactness, B&B expansion counts) captured on the reference engine — a
+  deterministic observable of search effort, never a wall-clock pin;
+- ``dynamic_props`` (MKT-228): declared dim bounds, the named symbolic axes
+  serialized into the artifact, cost-model FLOPs at the declared min/typ/max
+  corners, and the artifact's corner-sweep output shapes;
+- ``precision_props`` (MKT-228): per-layer precision-assignment facts from the
+  planner's quantization map (assignment multiset, per-layer schemes, and the
+  schemes of protection-pattern matches — the precision lock).
 
 Both e-graph engines must produce identical events for every entry; that
 property is asserted per builder by ``tests/test_optimization_corpus.py``.
@@ -90,6 +106,28 @@ class Manifest:
     #: (e) MKT-301 rotation counters, pinned by equality (components matched,
     #: streams conjugated, LayerNorm fusions, fused Linears, skips).
     rotation_props: dict[str, Any] = field(default_factory=dict)
+    #: Named lift-refusal skips: each key names a subgraph the lifter must
+    #: refuse to lift algebraically, each value documents the refusal
+    #: mechanism. The runner must observe every declared skip on the final
+    #: artifact, so a future lift that starts accepting the refused shape is
+    #: caught here.
+    lift_skips: dict[str, str] | None = None
+    #: Extractor Solution provenance captured on the reference engine during
+    #: the full measurement: modes, exactness flags, and B&B expansion counts
+    #: (a deterministic observable of search effort — never a wall-clock pin).
+    extract_props: dict[str, Any] | None = None
+    #: Dynamic-axis facts pinned by equality: declared dim bounds
+    #: ``[min, typical, max]``, the named axes serialized into the artifact,
+    #: cost-model FLOPs at the declared corners, and the corner-sweep output
+    #: shapes.
+    dynamic_props: dict[str, Any] | None = None
+    #: Per-layer precision-assignment facts pinned by equality (subset of the
+    #: measured quantization-map telemetry): scheme assignment multiset,
+    #: per-layer schemes, and the schemes of protection-pattern matches.
+    precision_props: dict[str, Any] | None = None
+    #: Exact per-rule fire counts across every saturation call (shipped or
+    #: not). Empty by default: only manifests that pin it are checked.
+    saturation_rule_multiset: dict[str, int] = field(default_factory=dict)
     #: Provenance of the measurement session the pins were recorded on.
     measured_on: dict[str, str] = field(default_factory=dict)
 
@@ -530,5 +568,250 @@ MANIFESTS: dict[str, Manifest] = {
         cosine_floor=0.999,
         ort_sqnr_floor_db=25.0,
         ort_cosine_floor=0.999,
+    ),
+    # ------------------------------------------------------------------
+    # Family: MKT-228 corpus wave 1
+    # ------------------------------------------------------------------
+    "egraph_slice_prune_1x1_conv": _manifest(
+        "egraph_slice_prune_1x1_conv",
+        "optimization_targets",
+        rule_multiset={
+            "algebraic_egraph:slice_matmul+conv2d_1x1_bias_to_matmul"
+            "+layout_canonical_transpose+layout_canonical_reshape": 1,
+        },
+        egraph_rule_multiset={
+            "conv2d_1x1_bias_to_matmul": 1,
+            "layout_canonical_reshape": 1,
+            "layout_canonical_transpose": 1,
+            "slice_matmul": 1,
+        },
+        saturation_rule_multiset={
+            "conv2d_1x1_bias_to_matmul": 1,
+            "layout_canonical_reshape": 1,
+            "layout_canonical_transpose": 1,
+            "slice_matmul": 1,
+        },
+        node_delta=-3,
+        flops_delta=-114688.0,
+        param_byte_delta=40960.0,
+        graph_props={"matmul_output_slices": 1},
+        lift_skips={
+            "unknown_shape_slice_matmul": (
+                "static_slice_bounds refuses non-integer extents: the "
+                "declared-dynamic input's selection cannot be normalised to "
+                "static bounds, so the lifter keeps it opaque and slice_matmul "
+                "must never fire on it (the static slice's weight selection "
+                "constant-folds into the pruned weight instead)"
+            ),
+        },
+        dynamic_props={
+            "dim_bounds": {"sliced_batch": [1, 4, 8]},
+            "artifact_input_dims": {
+                "img": [2, 4, 6, 5],
+                "x": [4, 64],
+                "y": ["sliced_batch", 64],
+            },
+            "flops_at_points": {
+                "sliced_batch=min": 33016.0,
+                "sliced_batch=typical": 82168.0,
+                "sliced_batch=max": 147704.0,
+            },
+            "sweep_output_shapes": {
+                "sliced_batch=min": [4, 32],
+                "sliced_batch=typical": [4, 32],
+                "sliced_batch=max": [4, 32],
+            },
+        },
+    ),
+    "egraph_layout_dense_chain": _manifest(
+        "egraph_layout_dense_chain",
+        "optimization_targets",
+        # Linearity made observable: 2 transpose canonicalisations per unit
+        # across chains of 3 + 8 + 16 units (54), one reshape pair per fourth
+        # unit (7 sites -> 14), and the shipped slot-algebra rewrites.
+        rule_multiset={
+            "algebraic_egraph:layout_canonical_transpose+layout_pushdown_transpose_add"
+            "+layout_pushdown_permute_relu+layout_pushdown_permute_gelu"
+            "+layout_pushdown_permute_silu": 1,
+            "canonicalize:reshape_to_function": 14,
+            "canonicalize:transpose_to_function": 54,
+            "cleanup:identity_and_cse": 1,
+        },
+        egraph_rule_multiset={
+            "layout_canonical_transpose": 1,
+            "layout_pushdown_permute_gelu": 1,
+            "layout_pushdown_permute_relu": 1,
+            "layout_pushdown_permute_silu": 1,
+            "layout_pushdown_transpose_add": 1,
+        },
+        node_delta=-56,
+        flops_delta=-512.0,
+        param_byte_delta=-864.0,
+    ),
+    "template_24block_vit": _manifest(
+        "template_24block_vit",
+        "attention",
+        rule_multiset={
+            "affine_folding:layernorm_affine_absorption": 24,
+            "canonicalize:flatten_to_function": 1,
+            "canonicalize:transpose_to_function": 1,
+            "identity_folding:add_identity_elision": 1,
+            "structural_attention:mha_to_fast_sdpa": 24,
+        },
+        egraph_rule_multiset={},
+        node_delta=-50,
+        flops_delta=-128.0,
+        param_byte_delta=-3072.0,
+        template_props={
+            "templates": 1,
+            "instances": 24,
+            "saturated_templates": 1,
+            "instantiated_instances": 0,
+            "fallback_templates": 0,
+            "fallback_instances": 0,
+        },
+    ),
+    "shared_qkv_deep_dag": _manifest(
+        "shared_qkv_deep_dag",
+        "mixer_concat",
+        rule_multiset={
+            "canonicalize:chunk_to_split": 1,
+            "canonicalize:transpose_to_function": 8,
+            "cleanup:identity_and_cse": 1,
+        },
+        egraph_rule_multiset={},
+        node_delta=-7,
+        flops_delta=0.0,
+        param_byte_delta=0.0,
+        # Single payment across the 8-site deep DAG: one QKV projection call
+        # survives, and the extractor proved the island optimal at expansion 1
+        # (reference-engine provenance, deterministic — never a timing pin).
+        graph_props={
+            "qkv_projection_calls": 1,
+            "linear_call_nodes": 10,
+            "baseline_linear_calls": 10,
+        },
+        extract_props={
+            "modes": ["exact", "exact"],
+            "exact": [True, True],
+            "expansions": [1, 1],
+        },
+    ),
+    "diffusion_hoist_k8": _manifest(
+        "diffusion_hoist_k8",
+        "robotics",
+        rule_multiset={
+            "affine_folding:conv_bn_fusion": 1,
+            "algebraic_egraph:affine_matmul_collapse+layout_canonical_reshape"
+            "+layout_canonical_flatten+layout_canonical_unsqueeze+matmul_assoc_left": 1,
+            "canonicalize:chunk_to_split": 1,
+            "canonicalize:flatten_to_function": 1,
+        },
+        egraph_rule_multiset={
+            "add_const_assoc": 1,
+            "affine_matmul_collapse": 1,
+            "layout_canonical_flatten": 1,
+            "layout_canonical_reshape": 1,
+            "layout_canonical_unsqueeze": 1,
+            "matmul_assoc_left": 1,
+        },
+        node_delta=-3,
+        flops_delta=-24448.0,
+        param_byte_delta=-4480.0,
+        hoist_props={
+            "num_steps": 8,
+            "hoisted_call_ops": 5,
+            "step_call_ops": 14,
+            "rollout_flop_reduction_ratio": 0.837628,
+        },
+        precision_props={
+            # INT8 re-planning of the same seeded model: the protected action
+            # head stays FP16 while five surrounding layers go INT8.
+            "scheme_multiset": {"fp16": 1, "int8_static_qdq": 5},
+            "protected_schemes": {"denoise_step_action_head": "fp16"},
+        },
+        hoist_sqnr_floor_db=60.0,
+    ),
+    "dynamic_shapes_mlp_vit": _manifest(
+        "dynamic_shapes_mlp_vit",
+        "optimization_targets",
+        rule_multiset={
+            "affine_folding:layernorm_affine_absorption": 2,
+            "structural_attention:mha_to_fast_sdpa": 2,
+        },
+        egraph_rule_multiset={},
+        node_delta=-4,
+        flops_delta=0.0,
+        param_byte_delta=-256.0,
+        dynamic_props={
+            "dim_bounds": {"batch": [1, 4, 8], "seq": [4, 8, 16]},
+            "artifact_input_dims": {
+                "tokens": ["batch", "seq", 16],
+                "x": ["batch", 16],
+            },
+            "flops_at_points": {
+                "batch=min,seq=min": 38456.0,
+                "batch=min,seq=typical": 79480.0,
+                "batch=min,seq=max": 173816.0,
+                "batch=typical,seq=min": 153824.0,
+                "batch=typical,seq=typical": 317920.0,
+                "batch=typical,seq=max": 695264.0,
+                "batch=max,seq=min": 307648.0,
+                "batch=max,seq=typical": 635840.0,
+                "batch=max,seq=max": 1390528.0,
+            },
+            "sweep_output_shapes": {
+                "batch=min,seq=min": [1, 4],
+                "batch=min,seq=typical": [1, 4],
+                "batch=min,seq=max": [1, 4],
+                "batch=typical,seq=min": [4, 4],
+                "batch=typical,seq=typical": [4, 4],
+                "batch=typical,seq=max": [4, 4],
+                "batch=max,seq=min": [8, 4],
+                "batch=max,seq=typical": [8, 4],
+                "batch=max,seq=max": [8, 4],
+            },
+        },
+    ),
+    "mixed_precision_knapsack_stress": _manifest(
+        "mixed_precision_knapsack_stress",
+        "optimization_targets",
+        rule_multiset={
+            "outlier_smoothing:smoothquant_channel_migration": 1,
+            "quantization:sensitivity_knapsack_mixed_precision": 1,
+        },
+        egraph_rule_multiset={},
+        fusion_audit={"qlinear_gemm": 11, "unfused_qdq_around_quantized": 0},
+        qdq_counts=(33, 33),
+        node_delta=0,
+        flops_delta=0.0,
+        param_byte_delta=-43584.0,
+        sqnr_floor_db=30.0,
+        cosine_floor=0.999,
+        ort_sqnr_floor_db=30.0,
+        ort_cosine_floor=0.999,
+        precision_props={
+            "scheme_multiset": {"fp16": 6, "int8_static_qdq": 11},
+            "layer_schemes": {
+                "action_head": "fp16",
+                "dec.0": "fp16",
+                "dec.1": "int8_static_qdq",
+                "enc.0": "int8_static_qdq",
+                "enc.1": "int8_static_qdq",
+                "enc.10": "fp16",
+                "enc.11": "fp16",
+                "enc.2": "int8_static_qdq",
+                "enc.3": "int8_static_qdq",
+                "enc.4": "int8_static_qdq",
+                "enc.5": "int8_static_qdq",
+                "enc.6": "int8_static_qdq",
+                "enc.7": "int8_static_qdq",
+                "enc.8": "int8_static_qdq",
+                "enc.9": "int8_static_qdq",
+                "mid": "fp16",
+                "pose_head": "fp16",
+            },
+            "protected_schemes": {"action_head": "fp16", "pose_head": "fp16"},
+        },
     ),
 }
