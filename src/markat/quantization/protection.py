@@ -10,7 +10,7 @@ pass that renames or merges modules must consult this same predicate BEFORE it
 generates a new name: a fused module's generated name matches no pattern, so
 merging a protected module into it silently drops the lock (MKT-230).
 
-This module imports nothing: both the planner (``markat.quantization.planner``)
+This module imports no project modules: both the planner (``markat.quantization.planner``)
 and the horizontal-fusion pass (``markat.passes.fusion``) depend on it, so a
 single predicate — not two drifting copies — decides what the lock protects.
 """
