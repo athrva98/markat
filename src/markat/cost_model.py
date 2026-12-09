@@ -410,7 +410,7 @@ class RooflineCostModel:
                 elif len(in_shapes) >= 2:
                     flops = self.matmul_flops(in_shapes[0], in_shapes[1])
             elif op_name == "linear":
-                if len(in_shapes) >= 2:
+                if len(in_shapes) >= 2 and len(in_shapes[1]) >= 2:
                     batch_tokens = math.prod(in_shapes[0][:-1])
                     out_f, in_f = in_shapes[1][0], in_shapes[1][1]
                     flops = 2.0 * batch_tokens * in_f * out_f
@@ -422,13 +422,17 @@ class RooflineCostModel:
                     causal_factor = 0.5 if is_causal and seq_q == seq_k else 1.0
                     flops = 4.0 * bsz * heads * seq_q * seq_k * head_dim * causal_factor
                     # Flash/fused SDPA avoids materializing SxS intermediate score matrix in HBM!
-            elif op_name in ("reshape", "view", "transpose", "permute", "flatten", "getitem", "split", "chunk"):
-                # Metadata-only view operations unless materialization happens; charge small memory/launch cost
-                flops = 0.0
-                mem_bytes = float(out_bytes) * 0.15
             elif op_name in ("contiguous", "clone"):
                 flops = 0.0
                 mem_bytes = float(in_bytes + out_bytes)
+            elif (descriptor is not None and descriptor.layout_only) or op_name in (
+                "getitem",
+                "split",
+                "chunk",
+            ):
+                # Metadata-only view operations unless materialization happens; charge small memory/launch cost
+                flops = 0.0
+                mem_bytes = float(out_bytes) * 0.15
             else:
                 flops = float(_numel_from_shape(out_shape, bindings=resolved))
 
