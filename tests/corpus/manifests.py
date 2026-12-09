@@ -617,9 +617,12 @@ MANIFESTS: dict[str, Manifest] = {
                 "sliced_batch=max": 147704.0,
             },
             "sweep_output_shapes": {
-                "sliced_batch=min": [4, 32],
-                "sliced_batch=typical": [4, 32],
-                "sliced_batch=max": [4, 32],
+                # The sweep pins the output that tracks the declared axis:
+                # the second output is the declared-dynamic input's slice
+                # branch (kept (B, 16)); the first output's shape is constant.
+                "sliced_batch=min": [1, 16],
+                "sliced_batch=typical": [4, 16],
+                "sliced_batch=max": [8, 16],
             },
         },
     ),

@@ -240,30 +240,41 @@ def test_mutation_disabling_the_egraph_fails_the_saturation_multiset_pin() -> No
     assert "'slice_matmul'" in message
 
 
-def test_mutation_disabling_the_egraph_fails_the_extract_props_pin() -> None:
+def test_mutation_disabling_the_egraph_fails_the_extract_props_pin(tmp_path) -> None:
     """Perturbation: disable the e-graph on the shared-QKV deep DAG entry.
 
-    Without saturation there is no extraction, so no extractor Solution
-    provenance exists and the manifest must fail naming ``extract_props``.
+    The pin is proven real first: the *unmutated* full pipeline captures
+    exactly the pinned Solution provenance. Then, with the e-graph off, no
+    extraction runs at all — the captured provenance is empty — and the
+    manifest must fail naming ``extract_props`` on that emptiness.
     """
     name = "shared_qkv_deep_dag"
-    baseline = measure_rules(CORPUS[name], _entry_config(CORPUS[name].config_kind))
+    unmutated = measure_full(CORPUS[name], tmp_path)
+    assert unmutated.extract_props == MANIFESTS[name].extract_props
+
     config = _perturbed_config(name, enable_egraph=False)
-    mutated = measure_rules(CORPUS[name], config)
+    mutated = measure_full(CORPUS[name], tmp_path, config=config)
+    assert mutated.extract_props == {"modes": [], "exact": [], "expansions": []}
     manifest = _partial_manifest(
         name,
-        # With the e-graph off the canonicalize/cleanup rules still fire, so
-        # the neutralised rule multisets are the baseline's measured ones.
-        rule_multiset=baseline.rule_multiset,
-        egraph_rule_multiset=baseline.egraph_rule_multiset,
-        graph_props=MANIFESTS[name].graph_props,
+        # The mutated run keeps its own canonicalize/cleanup events, deltas,
+        # and graph properties; pin those to the mutated measurements so the
+        # only expectation under test is the extractor provenance.
+        rule_multiset=mutated.rule_multiset,
+        egraph_rule_multiset=mutated.egraph_rule_multiset,
+        saturation_rule_multiset=mutated.saturation_rule_multiset,
+        node_delta=mutated.node_delta,
+        flops_delta=mutated.flops_delta,
+        param_byte_delta=mutated.param_byte_delta,
+        graph_props=mutated.graph_props,
         extract_props=MANIFESTS[name].extract_props,
     )
     with pytest.raises(AssertionError) as excinfo:
         check_manifest(name, mutated, manifest=manifest)
     message = str(excinfo.value)
     assert f"[{name} :: extract_props]" in message
-    assert "no extractor Solution was captured" in message
+    assert "modes" in message
+    assert "no extractor Solution was captured" not in message
 
 
 def test_mutation_unprotecting_heads_fails_the_precision_lock_pin() -> None:

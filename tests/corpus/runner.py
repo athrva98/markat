@@ -368,7 +368,7 @@ def _observed_lift_skips(entry: CorpusEntry, gm: Any) -> dict[str, str]:
     }
 
 
-def _run_extract_stats(entry: CorpusEntry) -> dict[str, Any]:
+def _run_extract_stats(entry: CorpusEntry, config: Any) -> dict[str, Any]:
     """Capture the extractor's Solution provenance on the reference engine.
 
     The expansion count is a deterministic observable of the exact search's
@@ -376,7 +376,8 @@ def _run_extract_stats(entry: CorpusEntry) -> dict[str, Any]:
     The measurement forces the reference engine, whose B&B search is fully
     deterministic; the native solver does not report an expansion counter, and
     cross-engine parity of the shipped rewrite events is the separate parity
-    gate.
+    gate. The config is the caller's (possibly perturbed) pipeline config, so
+    a mutated run reports the same empty-provenance shape a user would get.
     """
     import markat.egraph.extract as extract_mod
 
@@ -407,7 +408,12 @@ def _run_extract_stats(entry: CorpusEntry) -> dict[str, Any]:
             torch.manual_seed(entry.seed)
             model = entry.build()
             inputs = _entry_inputs(entry)
-            _gm, _report = simplify_entry(entry, model, inputs)
+            _gm, _report = markat.simplify(
+                model,
+                example_inputs=inputs,
+                config=config,
+                dynamic_shapes=entry.dynamic_shapes,
+            )
         finally:
             extract_mod.extract_best = real_extract
     finally:
@@ -453,8 +459,10 @@ def _run_dynamic_props(
 
     The FLOP evaluations at the declared corners are deterministic shape
     algebra (MKT-217: no timing). The corner sweep additionally executes the
-    written artifact at every declared min/typ/max corner and pins the output
-    shapes, so a baked axis cannot pass silently.
+    written artifact at every declared min/typ/max corner — fed by placeholder
+    NAME, never by argument position — and pins the output shapes of the model
+    output that actually tracks the declared axes, so a baked axis cannot pass
+    silently.
     """
     from markat.cost_model import RooflineCostModel
 
@@ -470,41 +478,85 @@ def _run_dynamic_props(
         for inp in proto.graph.input
     }
 
-    cost_model = RooflineCostModel(config.hardware)
     session = ort.InferenceSession(artifact, providers=["CPUExecutionProvider"])
-    input_names = [meta.name for meta in session.get_inputs()]
-    flops_at_points = {}
-    output_shapes = {}
+    session_inputs = [meta.name for meta in session.get_inputs()]
+    # Feed by placeholder name: the artifact's input order is the exporter's,
+    # not the model's forward order. A mismatch fails loudly here instead of
+    # silently binding the wrong tensor by position.
+    placeholder_names = [
+        str(node.target) for node in gm.graph.nodes if node.op == "placeholder"
+    ]
+
+    cost_model = RooflineCostModel(config.hardware)
+    # Evaluate the model at every corner first: the sweep gates the output
+    # that actually tracks the declared axes — the first output whose shape
+    # varies across corners. A constant shape cannot evidence a dynamic axis.
+    corners: list[tuple[str, dict[str, int], tuple[torch.Tensor, ...]]] = []
     for label, bindings in _dynamic_shape_points(entry, gm):
-        flops_at_points[label] = round(
-            cost_model.evaluate_graph(gm, bindings=bindings).estimated_flops, 3
-        )
         corner_inputs = _corner_inputs(entry, bindings, gm, inputs)
         with torch.no_grad():
             raw = model(*corner_inputs)
-        expected = raw if isinstance(raw, tuple) else (raw,)
-        feeds = {
-            name: tensor.detach().cpu().numpy()
-            for name, tensor in zip(input_names, corner_inputs)
-        }
+        outputs = raw if isinstance(raw, tuple) else (raw,)
+        feeds = {}
+        for name in session_inputs:
+            if name not in placeholder_names:
+                _fail(
+                    entry.name,
+                    "dynamic_sweep",
+                    f"artifact input {name!r} matches no graph placeholder "
+                    f"({placeholder_names}); feeding by position would be a guess",
+                )
+            tensor = corner_inputs[placeholder_names.index(name)]
+            feeds[name] = tensor.detach().cpu().numpy()
         actual = session.run(None, feeds)
-        primary_ref = _primary(expected)
-        primary_act = torch.from_numpy(actual[0])
-        assert primary_act.shape == primary_ref.shape, (
-            f"[{entry.name} :: dynamic_sweep] corner {label}: output shape "
-            f"{tuple(primary_act.shape)} != model shape {tuple(primary_ref.shape)}"
+        assert len(actual) == len(outputs), (
+            f"[{entry.name} :: dynamic_sweep] corner {label}: artifact returned "
+            f"{len(actual)} output(s), the model has {len(outputs)}"
         )
-        assert np.allclose(
-            primary_act.detach().cpu().numpy(), primary_ref.detach().cpu().numpy(),
-            rtol=0.0, atol=1e-5,
-        ), f"[{entry.name} :: dynamic_sweep] corner {label}: outputs diverged"
-        output_shapes[label] = list(primary_ref.shape)
+        for index, (reference, produced) in enumerate(zip(outputs, actual)):
+            produced_tensor = torch.from_numpy(produced)
+            assert produced_tensor.shape == reference.shape, (
+                f"[{entry.name} :: dynamic_sweep] corner {label} output[{index}]: "
+                f"shape {tuple(produced_tensor.shape)} != model shape "
+                f"{tuple(reference.shape)}"
+            )
+            assert np.allclose(
+                produced_tensor.detach().cpu().numpy(),
+                reference.detach().cpu().numpy(),
+                rtol=0.0,
+                atol=1e-5,
+            ), (
+                f"[{entry.name} :: dynamic_sweep] corner {label} output[{index}]: "
+                "outputs diverged"
+            )
+        corners.append((label, bindings, outputs))
+
+    sweep_index = 0
+    if corners:
+        shapes_per_output: list[set[tuple[int, ...]]] = [
+            set() for _ in corners[0][2]
+        ]
+        for _label, _bindings, outputs in corners:
+            for index, out in enumerate(outputs):
+                shapes_per_output[index].add(tuple(out.shape))
+        for index, shapes in enumerate(shapes_per_output):
+            if len(shapes) > 1:
+                sweep_index = index
+                break
+
+    flops_at_points = {}
+    sweep_output_shapes = {}
+    for label, bindings, outputs in corners:
+        flops_at_points[label] = round(
+            cost_model.evaluate_graph(gm, bindings=bindings).estimated_flops, 3
+        )
+        sweep_output_shapes[label] = list(outputs[sweep_index].shape)
 
     return {
         "dim_bounds": dim_bounds,
         "artifact_input_dims": artifact_dims,
         "flops_at_points": flops_at_points,
-        "sweep_output_shapes": output_shapes,
+        "sweep_output_shapes": sweep_output_shapes,
     }
 
 
@@ -667,14 +719,22 @@ def _run_precision_lock(entry: CorpusEntry) -> dict[str, Any]:
     return props
 
 
-def measure_full(entry: CorpusEntry, tmp_dir: Any, drop_dynamic_shapes: bool = False) -> Measurement:
+def measure_full(
+    entry: CorpusEntry,
+    tmp_dir: Any,
+    drop_dynamic_shapes: bool = False,
+    config: Any = None,
+) -> Measurement:
     """Full pipeline: simplify -> export_onnx(verify_ort=True) -> ORT execution.
 
     ``drop_dynamic_shapes`` re-runs the pipeline WITHOUT the entry's declared
     dynamic axes (mutation testing: the dynamic-axis pins must fail when a
-    declared axis is baked to the example extent).
+    declared axis is baked to the example extent). ``config`` overrides the
+    entry's pipeline config (mutation testing a config perturbation through
+    the full pipeline, export and execution gate included).
     """
     dynamic_shapes = None if drop_dynamic_shapes else entry.dynamic_shapes
+    config = config if config is not None else _entry_config(entry.config_kind)
     torch.manual_seed(entry.seed)
     model = entry.build()
     inputs = _entry_inputs(entry)
@@ -682,7 +742,6 @@ def measure_full(entry: CorpusEntry, tmp_dir: Any, drop_dynamic_shapes: bool = F
     with torch.no_grad():
         reference = _primary(model(*inputs))
 
-    config = _entry_config(entry.config_kind)
     gm, report, saturation = _simplify_capturing_saturation(entry, model, inputs, config)
 
     measured = Measurement(name=entry.name, family=entry.family)
@@ -701,7 +760,7 @@ def measure_full(entry: CorpusEntry, tmp_dir: Any, drop_dynamic_shapes: bool = F
     measured.graph_props = _graph_properties(entry, gm)
     measured.lift_skips = _observed_lift_skips(entry, gm)
     if entry.extract_stats:
-        measured.extract_props = _run_extract_stats(entry)
+        measured.extract_props = _run_extract_stats(entry, config)
     measured.precision_props = _precision_props(config, report)
     if measured.precision_props:
         _assert_precision_lock(entry, config, measured.precision_props)
