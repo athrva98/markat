@@ -364,4 +364,3 @@ def test_static_translation_handles_num_to_tensor_and_unpack() -> None:
         assert torch.allclose(model(x2), gm(x2), atol=1e-6)
 
 
-
