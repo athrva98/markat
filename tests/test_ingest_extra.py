@@ -400,41 +400,99 @@ def test_static_translation_unpack_of_node_value_emits_getitem() -> None:
     )
 
 
+class _FakeTSValue:
+    """TorchScript value stand-in: identity-keyed, named, optionally constant."""
+
+    def __init__(self, name, ivalue=None) -> None:
+        self._name = name
+        self._ivalue = ivalue
+
+    def debugName(self) -> str:
+        return self._name
+
+    def toIValue(self):
+        return self._ivalue
+
+
+class _FakeTSNode:
+    """TorchScript node stand-in carrying its kind and its value lists."""
+
+    def __init__(self, kind, inputs, outputs) -> None:
+        self._kind = kind
+        self._inputs = inputs
+        self._outputs = outputs
+
+    def kind(self) -> str:
+        return self._kind
+
+    def inputs(self):
+        return list(self._inputs)
+
+    def outputs(self):
+        return list(self._outputs)
+
+
+class _FakeTSGraph:
+    """TorchScript graph stand-in over an explicit node list."""
+
+    def __init__(self, inputs, nodes, outputs) -> None:
+        self._inputs = inputs
+        self._nodes = nodes
+        self._outputs = outputs
+
+    def inputs(self):
+        return list(self._inputs)
+
+    def nodes(self):
+        return list(self._nodes)
+
+    def outputs(self):
+        return list(self._outputs)
+
+
 def test_static_translation_tuple_construct_then_unpack_indexes_statically() -> None:
     """TupleUnpack over a TupleConstruct value takes the static python-tuple branch.
 
-    ``pair = (s, m)`` traces to ``prim::TupleConstruct``; unpacking it traces to
-    ``prim::TupleUnpack`` over the construct's output — the translator maps the
-    construct to a python tuple, so the unpack indexes it statically.
+    Direct unit test of the translator's unpack handler on the node shape real
+    TorchScript producers emit when a scripted submodule returns a tuple that
+    the parent unpacks (``prim::TupleConstruct`` feeding ``prim::TupleUnpack``;
+    verified reachable in ``inlined_graph``). Scripting eliminates LOCAL
+    construct+unpack pairs, so no scripted local tuple can pin that shape —
+    the fake pins the translator's contract instead: the construct maps to a
+    python tuple and both unpack nodes read it directly, the outputs bind
+    positionally, and no ``operator.getitem`` call_function node is emitted.
     """
+    self_val = _FakeTSValue("self")
+    x = _FakeTSValue("x")
+    one = _FakeTSValue("c1", ivalue=1)
+    t, tup, s, m, s2, u, out = (
+        _FakeTSValue(name) for name in ("t", "tup", "s", "m", "s2", "u", "out")
+    )
+    graph = _FakeTSGraph(
+        inputs=[self_val, x],
+        nodes=[
+            _FakeTSNode("prim::Constant", [], [one]),
+            _FakeTSNode("aten::add", [x, one], [t]),
+            _FakeTSNode("prim::TupleConstruct", [t, x], [tup]),
+            _FakeTSNode("prim::TupleUnpack", [tup], [s, m]),
+            _FakeTSNode("prim::TupleUnpack", [tup], [s2]),
+            _FakeTSNode("aten::add", [s, m], [u]),
+            _FakeTSNode("aten::mul", [s2, u], [out]),
+        ],
+        outputs=[out],
+    )
 
-    class _PairSum(nn.Module):
-        def __init__(self) -> None:
-            super().__init__()
-            self.fc = nn.Linear(8, 8)
+    gm = _translate_torchscript_static(_FakeScriptGraph(graph))  # type: ignore[arg-type]
 
-        def forward(self, x: torch.Tensor) -> torch.Tensor:
-            pair = (self.fc(x).sum(), self.fc(x).mean())
-            s, m = pair
-            return s + m
-
-    torch.manual_seed(207)
-    model = _PairSum().eval()
-    x = torch.randn(3, 8)
-    traced = torch.jit.trace(model, (x,))
-    assert "prim::TupleConstruct" in str(traced.inlined_graph)
-    assert "prim::TupleUnpack" in str(traced.inlined_graph)
-
-    gm = _translate_torchscript_static(traced)
-    with torch.no_grad():
-        assert torch.allclose(traced(x), gm(x), atol=1e-6)
-        x2 = torch.randn(5, 8)
-        assert torch.allclose(model(x2), gm(x2), atol=1e-6)
-    # the unpack indexed the python tuple: no getitem nodes from THIS construct
-    getitem_uses = [
+    # The unpack indexed the python tuple: no getitem node emitted at all.
+    assert not [
         n for n in gm.graph.nodes if n.op == "call_function" and n.target is operator.getitem
     ]
-    assert not getitem_uses
+    # Both unpacks bound the right element positionally: t = x + 1 flows from
+    # tuple element 0 and x from element 1, so out = (x + 1) * ((x + 1) + x).
+    for probe in (torch.tensor(2.0), torch.randn(3, 4)):
+        with torch.no_grad():
+            assert torch.allclose(gm(probe), (probe + 1.0) * ((probe + 1.0) + probe))
 
 
 
