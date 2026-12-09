@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pytest
+import operator
 import torch
 import torch.fx as fx
 import torch.nn as nn
@@ -362,6 +363,41 @@ def test_static_translation_handles_num_to_tensor_and_unpack() -> None:
         # Verify dynamic batch size survives without hardcoding trace-time batch=3.
         x2 = torch.randn(5, 8)
         assert torch.allclose(model(x2), gm(x2), atol=1e-6)
+
+
+def test_static_translation_unpack_of_node_value_emits_getitem() -> None:
+    """ListUnpack whose source is an FX node (not a python tuple) emits getitem.
+
+    ``y.chunk(...)`` traces to ``aten::chunk`` + ``prim::ListUnpack`` over the
+    chunk node — the unpack source stays an FX node, so the translator must
+    emit ``operator.getitem`` per output rather than index a python container.
+    """
+
+    class _ChunkUnpack(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fc = nn.Linear(8, 8)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            y = self.fc(x)
+            a, c = y.chunk(2, dim=1)
+            return a + c
+
+    torch.manual_seed(206)
+    model = _ChunkUnpack().eval()
+    x = torch.randn(3, 8)
+    traced = torch.jit.trace(model, (x,))
+    assert "prim::ListUnpack" in str(traced.inlined_graph)
+
+    gm = _translate_torchscript_static(traced)
+    with torch.no_grad():
+        assert torch.allclose(traced(x), gm(x), atol=1e-6)
+        x2 = torch.randn(5, 8)
+        assert torch.allclose(model(x2), gm(x2), atol=1e-6)
+    # the unpack emitted a real getitem node (the node-source branch)
+    assert any(
+        n.target is operator.getitem for n in gm.graph.nodes if n.op == "call_function"
+    )
 
 
 
