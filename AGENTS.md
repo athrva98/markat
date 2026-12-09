@@ -102,6 +102,12 @@ cargo test
   Reviewers deliver the verdict in their first reply whenever the implementer's
   evidence plus spot-checks suffice.
 - The reviewer agent runs on the **local tree**, before anything is pushed.
+- **The reviewer also reviews the drafted PR body** (before anything is
+  pushed): Section-4 headers complete; the Plan-ticket reference present with
+  the tracking issue linked; the raw Phase-4 outputs pasted verbatim (not
+  summarized); no AI tool names or customer project names. A body defect is a
+  blocking finding — catching it pre-push avoids burning a CI cycle on a
+  policy rejection.
 - The reviewer's verdict is a hard gate: `changes` means fix and re-verify locally (Phase 4 again), then re-review.
 - Maximum **two** review rounds; a third blocking verdict triggers HALT condition 0.4 and the PR goes to a human with the full history.
 - **Exit gate:** A recorded reviewer verdict of **approve** on the final tree.
@@ -118,6 +124,9 @@ cargo test
 ### Phase 7: Merge & Post-Merge Verification
 - Verify every condition in Section 5 (Merge Authority) is strictly satisfied.
 - Squash-merge the PR. Never force-push or rewrite `main`.
+- **Always prefer rebase over merge commits.** Branch updates use rebase
+  (`gh pr update-branch --rebase`; `git rebase` locally); merge commits in any
+  branch's history are avoided. Squash-merges keep `main` itself linear.
 - **Post-merge gate:** Wait for and verify that the `main` branch CI run for the resulting squash-merge commit SHA passes 100% green. If `main` turns red, immediately revert or escalate to a human.
 
 ---
