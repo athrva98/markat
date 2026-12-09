@@ -15,12 +15,15 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass, field
+import itertools
 import math
+import operator
 import os
 import platform
 import re
 from typing import Any
 
+import numpy as np
 import onnxruntime as ort
 import torch
 import torch.nn as nn
@@ -100,6 +103,10 @@ def _entry_config(kind: str) -> Any:
         return fp32_config()
     if kind == "int8_orin":
         return int8_orin_config()
+    if kind == "int8_orin_tight":
+        from corpus.builders import int8_orin_tight_config
+
+        return int8_orin_tight_config()
     if kind == "smoothquant":
         from corpus.builders import smoothquant_orin_config
 
@@ -117,6 +124,67 @@ def _entry_inputs(entry: CorpusEntry, seed_offset: int = 0) -> tuple[torch.Tenso
     return tuple(torch.randn(shape, generator=generator) for shape in entry.input_shapes)
 
 
+class _SaturationSpy:
+    """E-graph wrapper that records every saturation's triggered rule names.
+
+    The shipped rewrite events name only the rules whose equality survived
+    extraction; a rule can fire (add an equivalence) and still lose extraction.
+    The wrapper observes both, so a manifest can pin rules the pipeline never
+    splices.
+    """
+
+    def __init__(self, inner: Any, captured: Counter[str]) -> None:
+        self._inner = inner
+        self._captured = captured
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def saturate(self, rules: Any, **kwargs: Any) -> list[str]:
+        triggered = self._inner.saturate(rules, **kwargs)
+        self._captured.update(triggered)
+        return triggered
+
+
+def _simplify_capturing_saturation(
+    entry: CorpusEntry,
+    model: nn.Module,
+    inputs: tuple[torch.Tensor, ...],
+    config: Any,
+    dynamic_shapes: Any = ...,
+) -> tuple[Any, Any, dict[str, int]]:
+    """Run :func:`markat.simplify` with the entry's config, capturing saturation fires.
+
+    Returns ``(gm, report, saturation_rule_multiset)``. The capture wraps
+    ``pass_runner.make_egraph``, so every saturation in the pipeline — whole
+    graph, template representative, and per-block fallback — is observed.
+    ``dynamic_shapes=...`` keeps the default (the entry's own declaration);
+    passing ``None`` explicitly drops it.
+    """
+    import markat.egraph.pass_runner as pass_runner
+
+    if dynamic_shapes is ...:
+        dynamic_shapes = entry.dynamic_shapes
+
+    captured: Counter[str] = Counter()
+    real_make = pass_runner.make_egraph
+
+    def spy_make() -> _SaturationSpy:
+        return _SaturationSpy(real_make(), captured)
+
+    pass_runner.make_egraph = spy_make
+    try:
+        gm, report = markat.simplify(
+            model,
+            example_inputs=inputs,
+            config=config,
+            dynamic_shapes=dynamic_shapes,
+        )
+    finally:
+        pass_runner.make_egraph = real_make
+    return gm, report, dict(sorted(captured.items()))
+
+
 @dataclass
 class Measurement:
     """Everything one corpus entry measured on this host."""
@@ -125,6 +193,8 @@ class Measurement:
     family: str
     rule_multiset: dict[str, int] = field(default_factory=dict)
     egraph_rule_multiset: dict[str, int] = field(default_factory=dict)
+    #: Per-rule fire counts inside every saturation call (shipped or not).
+    saturation_rule_multiset: dict[str, int] = field(default_factory=dict)
     node_delta: int = 0
     flops_delta: float = 0.0
     param_byte_delta: float = 0.0
@@ -132,6 +202,15 @@ class Measurement:
     fidelity_cosine: float = float("-inf")
     template_stats: dict[str, int] | None = None
     graph_props: dict[str, Any] = field(default_factory=dict)
+    #: Named lift-refusal skips observed on the final artifact graph.
+    lift_skips: dict[str, str] = field(default_factory=dict)
+    #: Extractor Solution provenance captured on the reference engine.
+    extract_props: dict[str, Any] = field(default_factory=dict)
+    #: Dynamic-axis facts: declared dim bounds, artifact axis names, and the
+    #: deterministic cost-model FLOPs evaluated at the min/typ/max points.
+    dynamic_props: dict[str, Any] = field(default_factory=dict)
+    #: Per-layer precision-assignment facts from the planner's quantization map.
+    precision_props: dict[str, Any] = field(default_factory=dict)
     #: ONNX/QDQ export telemetry (empty audit when no QDQ nodes were planned).
     fusion_audit: dict[str, int] | None = None
     quantize_nodes: int | None = None
@@ -184,7 +263,7 @@ def resolve_attr_shape(gm: Any, node: Any) -> tuple[int, ...]:
 def _graph_properties(entry: CorpusEntry, gm: Any) -> dict[str, Any]:
     """DAG/template-adjacent graph properties pinned by some manifests."""
     modules = dict(gm.named_modules())
-    if entry.name == "mixer_shared_qkv_dag":
+    if entry.name in ("mixer_shared_qkv_dag", "shared_qkv_deep_dag"):
         # Single-payment property: the shared QKV projection is materialized
         # exactly once and fans out to all three chunk consumers.
         qkv_calls = [
@@ -193,7 +272,24 @@ def _graph_properties(entry: CorpusEntry, gm: Any) -> dict[str, Any]:
             if node.op == "call_module" and isinstance(modules.get(str(node.target)), nn.Linear)
             and str(node.target).endswith("qkv")
         ]
-        return {"qkv_projection_calls": len(qkv_calls)}
+        props: dict[str, Any] = {"qkv_projection_calls": len(qkv_calls)}
+        if entry.name == "shared_qkv_deep_dag":
+            # The deep DAG keeps every consumer site: consolidation must not
+            # silently drop sites, and the shared projection must stay single.
+            linear_calls = [
+                node
+                for node in gm.graph.nodes
+                if node.op == "call_module" and isinstance(modules.get(str(node.target)), nn.Linear)
+            ]
+            props["linear_call_nodes"] = len(linear_calls)
+            props["baseline_linear_calls"] = entry.baseline_linear_calls
+        return props
+    if entry.name == "egraph_slice_prune_1x1_conv":
+        # Prune evidence: the static slice's weight selection constant-folds
+        # into the weight buffer, so the only surviving selection of a matmul
+        # output is the dynamic branch's (its symbolic extents made the lift
+        # refuse to normalise it — see ``_observed_lift_skips``).
+        return {"matmul_output_slices": _count_matmul_output_slices(gm)}
     if entry.name == "optimization_slice_of_matmul":
         weights = [
             resolve_attr_shape(gm, node)
@@ -222,6 +318,270 @@ def _graph_properties(entry: CorpusEntry, gm: Any) -> dict[str, Any]:
         baseline = entry.baseline_linear_calls
         return {"linear_call_nodes": len(linear_calls), "baseline_linear_calls": baseline}
     return {}
+
+
+def _count_matmul_output_slices(gm: Any) -> int:
+    """Count selection nodes applied to a raw ``matmul`` call or ``Linear`` module.
+
+    Both spellings are the same projection output: the e-graph emits
+    ``torch.matmul`` and the linear resynthesis step rewrites a single-use
+    ``matmul(x, W)`` back into an ``nn.Linear`` module call.
+    """
+    matmul_targets = (torch.matmul, operator.matmul, torch.bmm, torch.mm)
+    selection_targets = (operator.getitem, torch.narrow)
+    modules = dict(gm.named_modules())
+    count = 0
+    for node in gm.graph.nodes:
+        if node.op != "call_function" or node.target not in selection_targets:
+            continue
+        for inp in node.all_input_nodes:
+            if inp.op == "call_function" and inp.target in matmul_targets:
+                count += 1
+            elif inp.op == "call_module" and isinstance(
+                modules.get(str(inp.target)), nn.Linear
+            ):
+                count += 1
+    return count
+
+
+def _observed_lift_skips(entry: CorpusEntry, gm: Any) -> dict[str, str]:
+    """Observe the named lift-refusal skips a manifest declares.
+
+    A skip is confirmed by structural evidence on the FINAL artifact graph; a
+    skip whose evidence disappeared (the lift started accepting the shape, or
+    the pruning regressed) is simply absent, and the manifest check fails on
+    the missing name. This keeps a refusal pinned without a test that asserts
+    nothing.
+    """
+    if entry.name != "egraph_slice_prune_1x1_conv":
+        return {}
+    survivors = _count_matmul_output_slices(gm)
+    if survivors != 1:
+        return {}
+    return {
+        "unknown_shape_slice_matmul": (
+            "static_slice_bounds refuses non-integer extents: the "
+            "declared-dynamic input's selection survives un-pruned in the "
+            f"artifact ({survivors} matmul-output selection; the static slice "
+            "was pruned and its weight slice constant-folded)"
+        )
+    }
+
+
+def _run_extract_stats(entry: CorpusEntry, config: Any) -> dict[str, Any]:
+    """Capture the extractor's Solution provenance on the reference engine.
+
+    The expansion count is a deterministic observable of the exact search's
+    effort (MKT-217: a pass/fail may never hang off a wall-clock measurement).
+    The measurement forces the reference engine, whose B&B search is fully
+    deterministic; the native solver does not report an expansion counter, and
+    cross-engine parity of the shipped rewrite events is the separate parity
+    gate. The config is the caller's (possibly perturbed) pipeline config, so
+    a mutated run reports the same empty-provenance shape a user would get.
+    """
+    import markat.egraph.extract as extract_mod
+
+    solutions: list[Any] = []
+    real_extract = extract_mod.extract_best
+
+    def capturing_extract(graph: Any, node_cost_fn: Any, roots: Any = None, **kwargs: Any) -> Any:
+        selection, solution = extract_mod.extract_best_with_stats(
+            graph, node_cost_fn, roots, **kwargs
+        )
+        solutions.append(solution)
+        return selection
+
+    previous = os.environ.get("MARKAT_EGRAPH")
+    previous_require = os.environ.get("MARKAT_REQUIRE_RS")
+    try:
+        os.environ["MARKAT_EGRAPH"] = "python"
+        # Forcing the reference engine while the outer environment requires the
+        # extension is a selection contradiction; this measurement pins the
+        # reference engine's provenance and must be able to force it.
+        if previous_require is not None:
+            os.environ.pop("MARKAT_REQUIRE_RS", None)
+        from markat.egraph import _rs_bridge
+
+        assert _rs_bridge.requested_engine() == "python"
+        extract_mod.extract_best = capturing_extract
+        try:
+            torch.manual_seed(entry.seed)
+            model = entry.build()
+            inputs = _entry_inputs(entry)
+            _gm, _report = markat.simplify(
+                model,
+                example_inputs=inputs,
+                config=config,
+                dynamic_shapes=entry.dynamic_shapes,
+            )
+        finally:
+            extract_mod.extract_best = real_extract
+    finally:
+        if previous is None:
+            os.environ.pop("MARKAT_EGRAPH", None)
+        else:
+            os.environ["MARKAT_EGRAPH"] = previous
+        if previous_require is not None:
+            os.environ["MARKAT_REQUIRE_RS"] = previous_require
+
+    return {
+        "modes": [solution.mode for solution in solutions],
+        "exact": [solution.exact for solution in solutions],
+        "expansions": sorted(solution.expansions for solution in solutions),
+    }
+
+
+def _dynamic_shape_points(entry: CorpusEntry, gm: Any) -> list[tuple[str, dict[str, int]]]:
+    """Every min/typ/max corner of the entry's declared symbol intervals."""
+    bounds = dict(gm.meta.get("markat_dim_bounds") or {})
+    if not bounds:
+        return []
+    names = sorted(bounds)
+    corners = (("min", 0), ("typical", 1), ("max", 2))
+    points = []
+    for combo in itertools.product(corners, repeat=len(names)):
+        bindings = {name: int(bounds[name][idx]) for name, (_, idx) in zip(names, combo)}
+        label = ",".join(f"{name}={corners[idx][0]}" for name, (_, idx) in zip(names, combo))
+        points.append((label, bindings))
+    return points
+
+
+def _run_dynamic_props(
+    entry: CorpusEntry,
+    config: Any,
+    gm: Any,
+    model: nn.Module,
+    inputs: tuple[torch.Tensor, ...],
+    proto: Any,
+    artifact: str,
+) -> dict[str, Any]:
+    """Dynamic-axis facts: declared bounds, artifact axis names, cost points, sweep.
+
+    The FLOP evaluations at the declared corners are deterministic shape
+    algebra (MKT-217: no timing). The corner sweep additionally executes the
+    written artifact at every declared min/typ/max corner — fed by placeholder
+    NAME, never by argument position — and pins the output shapes of the model
+    output that actually tracks the declared axes, so a baked axis cannot pass
+    silently.
+    """
+    from markat.cost_model import RooflineCostModel
+
+    dim_bounds = {
+        name: [int(lo), int(typical), int(hi)]
+        for name, (lo, typical, hi) in sorted((gm.meta.get("markat_dim_bounds") or {}).items())
+    }
+    artifact_dims = {
+        inp.name: [
+            dim.dim_param if dim.dim_param else dim.dim_value
+            for dim in inp.type.tensor_type.shape.dim
+        ]
+        for inp in proto.graph.input
+    }
+
+    session = ort.InferenceSession(artifact, providers=["CPUExecutionProvider"])
+    session_inputs = [meta.name for meta in session.get_inputs()]
+    # Feed by placeholder name: the artifact's input order is the exporter's,
+    # not the model's forward order. A mismatch fails loudly here instead of
+    # silently binding the wrong tensor by position.
+    placeholder_names = [
+        str(node.target) for node in gm.graph.nodes if node.op == "placeholder"
+    ]
+
+    cost_model = RooflineCostModel(config.hardware)
+    # Evaluate the model at every corner first: the sweep gates the output
+    # that actually tracks the declared axes — the first output whose shape
+    # varies across corners. A constant shape cannot evidence a dynamic axis.
+    corners: list[tuple[str, dict[str, int], tuple[torch.Tensor, ...]]] = []
+    for label, bindings in _dynamic_shape_points(entry, gm):
+        corner_inputs = _corner_inputs(entry, bindings, gm, inputs)
+        with torch.no_grad():
+            raw = model(*corner_inputs)
+        outputs = raw if isinstance(raw, tuple) else (raw,)
+        feeds = {}
+        for name in session_inputs:
+            if name not in placeholder_names:
+                _fail(
+                    entry.name,
+                    "dynamic_sweep",
+                    f"artifact input {name!r} matches no graph placeholder "
+                    f"({placeholder_names}); feeding by position would be a guess",
+                )
+            tensor = corner_inputs[placeholder_names.index(name)]
+            feeds[name] = tensor.detach().cpu().numpy()
+        actual = session.run(None, feeds)
+        assert len(actual) == len(outputs), (
+            f"[{entry.name} :: dynamic_sweep] corner {label}: artifact returned "
+            f"{len(actual)} output(s), the model has {len(outputs)}"
+        )
+        for index, (reference, produced) in enumerate(zip(outputs, actual)):
+            produced_tensor = torch.from_numpy(produced)
+            assert produced_tensor.shape == reference.shape, (
+                f"[{entry.name} :: dynamic_sweep] corner {label} output[{index}]: "
+                f"shape {tuple(produced_tensor.shape)} != model shape "
+                f"{tuple(reference.shape)}"
+            )
+            assert np.allclose(
+                produced_tensor.detach().cpu().numpy(),
+                reference.detach().cpu().numpy(),
+                rtol=0.0,
+                atol=1e-5,
+            ), (
+                f"[{entry.name} :: dynamic_sweep] corner {label} output[{index}]: "
+                "outputs diverged"
+            )
+        corners.append((label, bindings, outputs))
+
+    sweep_index = 0
+    if corners:
+        shapes_per_output: list[set[tuple[int, ...]]] = [
+            set() for _ in corners[0][2]
+        ]
+        for _label, _bindings, outputs in corners:
+            for index, out in enumerate(outputs):
+                shapes_per_output[index].add(tuple(out.shape))
+        for index, shapes in enumerate(shapes_per_output):
+            if len(shapes) > 1:
+                sweep_index = index
+                break
+
+    flops_at_points = {}
+    sweep_output_shapes = {}
+    for label, bindings, outputs in corners:
+        flops_at_points[label] = round(
+            cost_model.evaluate_graph(gm, bindings=bindings).estimated_flops, 3
+        )
+        sweep_output_shapes[label] = list(outputs[sweep_index].shape)
+
+    return {
+        "dim_bounds": dim_bounds,
+        "artifact_input_dims": artifact_dims,
+        "flops_at_points": flops_at_points,
+        "sweep_output_shapes": sweep_output_shapes,
+    }
+
+
+def _corner_inputs(
+    entry: CorpusEntry, bindings: dict[str, int], gm: Any, inputs: tuple[torch.Tensor, ...]
+) -> tuple[torch.Tensor, ...]:
+    """Rebuild the entry's inputs with each declared axis at a corner extent.
+
+    The declaration is keyed by forward-argument name; the traced graph names
+    its placeholders after those arguments, so position and name agree.
+    """
+    declaration = entry.dynamic_shapes or {}
+    placeholder_names = [str(node.target) for node in gm.graph.nodes if node.op == "placeholder"]
+    corner: list[torch.Tensor] = []
+    for index, tensor in enumerate(inputs):
+        shape = list(tensor.shape)
+        arg_name = placeholder_names[index] if index < len(placeholder_names) else str(index)
+        for axis, symbol in (declaration.get(arg_name) or {}).items():
+            symbol_name = getattr(symbol, "__name__", None) or str(symbol)
+            if symbol_name in bindings:
+                shape[axis] = bindings[symbol_name]
+        corner.append(
+            torch.randn(shape, generator=torch.Generator().manual_seed(entry.seed))
+        )
+    return tuple(corner)
 
 
 def _run_hoist(entry: CorpusEntry, model: nn.Module, inputs: tuple[torch.Tensor, ...]) -> dict[str, Any]:
@@ -271,7 +631,12 @@ def simplify_entry(
 ) -> tuple[Any, Any]:
     """Run :func:`markat.simplify` with the entry's pipeline config."""
     config = _entry_config(entry.config_kind)
-    return markat.simplify(model, example_inputs=inputs, config=config)
+    return markat.simplify(
+        model,
+        example_inputs=inputs,
+        config=config,
+        dynamic_shapes=entry.dynamic_shapes,
+    )
 
 
 def measure_rules(entry: CorpusEntry, config: Any) -> Measurement:
@@ -285,15 +650,91 @@ def measure_rules(entry: CorpusEntry, config: Any) -> Measurement:
     torch.manual_seed(entry.seed)
     model = entry.build()
     inputs = _entry_inputs(entry)
-    _gm, report = markat.simplify(model, example_inputs=inputs, config=config)
+    gm, report, saturation = _simplify_capturing_saturation(entry, model, inputs, config)
     measured = Measurement(name=entry.name, family=entry.family)
     measured.rule_multiset = _rule_multiset(report.rewrites)
     measured.egraph_rule_multiset = _egraph_rule_multiset(report.rewrites)
+    measured.saturation_rule_multiset = saturation
+    measured.graph_props = _graph_properties(entry, gm)
+    measured.lift_skips = _observed_lift_skips(entry, gm)
+    measured.precision_props = _precision_props(config, report)
     return measured
 
 
-def measure_full(entry: CorpusEntry, tmp_dir: Any) -> Measurement:
-    """Full pipeline: simplify -> export_onnx(verify_ort=True) -> ORT execution."""
+def _precision_props(config: Any, report: Any) -> dict[str, Any]:
+    """Per-layer precision-assignment facts from the planner's quantization map."""
+    qmap = report.quantization_map
+    if not qmap:
+        return {}
+    protected = list(getattr(config.quantization, "protected_module_patterns", []))
+    return {
+        "scheme_multiset": dict(
+            sorted(Counter(decision.scheme.value for decision in qmap.values()).items())
+        ),
+        "layer_schemes": {
+            name: decision.scheme.value for name, decision in sorted(qmap.items())
+        },
+        "protected_schemes": {
+            name: decision.scheme.value
+            for name, decision in sorted(qmap.items())
+            if any(pattern.lower() in name.lower() for pattern in protected)
+        },
+    }
+
+
+def _assert_precision_lock(entry: CorpusEntry, config: Any, precision_props: dict[str, Any]) -> None:
+    """The precision-lock invariant: a protected layer never leaves its scheme set.
+
+    ``config.quantization.protected_module_patterns`` names the safety-critical
+    modules and ``protected_allowed_schemes`` the only schemes they may take;
+    the planner itself enforces this, so the assertion is the corpus's witness
+    that the planner kept the lock on this fixture.
+    """
+    allowed = {scheme.value for scheme in config.quantization.protected_allowed_schemes}
+    for layer_name, scheme in precision_props.get("protected_schemes", {}).items():
+        assert scheme in allowed, (
+            f"[{entry.name} :: precision_lock] protected layer {layer_name!r} was "
+            f"assigned {scheme!r}, outside the protected scheme set {sorted(allowed)}"
+        )
+
+
+def _run_precision_lock(entry: CorpusEntry) -> dict[str, Any]:
+    """Re-plan the entry's model under INT8 planning and report the assignment.
+
+    The fixture's own pipeline config may keep quantization off (the hoist
+    fixture does); the precision-lock behavior is the planner's, measured by
+    running the production ``markat.simplify`` with INT8 planning on the same
+    seeded model.
+    """
+    from corpus.builders import int8_orin_config
+
+    spec = entry.precision_lock or {}
+    config = int8_orin_config(**spec)
+    torch.manual_seed(entry.seed)
+    model = entry.build()
+    inputs = _entry_inputs(entry)
+    _gm, report = markat.simplify(model, example_inputs=inputs, config=config)
+    props = _precision_props(config, report)
+    _assert_precision_lock(entry, config, props)
+    return props
+
+
+def measure_full(
+    entry: CorpusEntry,
+    tmp_dir: Any,
+    drop_dynamic_shapes: bool = False,
+    config: Any = None,
+) -> Measurement:
+    """Full pipeline: simplify -> export_onnx(verify_ort=True) -> ORT execution.
+
+    ``drop_dynamic_shapes`` re-runs the pipeline WITHOUT the entry's declared
+    dynamic axes (mutation testing: the dynamic-axis pins must fail when a
+    declared axis is baked to the example extent). ``config`` overrides the
+    entry's pipeline config (mutation testing a config perturbation through
+    the full pipeline, export and execution gate included).
+    """
+    dynamic_shapes = None if drop_dynamic_shapes else entry.dynamic_shapes
+    config = config if config is not None else _entry_config(entry.config_kind)
     torch.manual_seed(entry.seed)
     model = entry.build()
     inputs = _entry_inputs(entry)
@@ -301,11 +742,12 @@ def measure_full(entry: CorpusEntry, tmp_dir: Any) -> Measurement:
     with torch.no_grad():
         reference = _primary(model(*inputs))
 
-    gm, report = simplify_entry(entry, model, inputs)
+    gm, report, saturation = _simplify_capturing_saturation(entry, model, inputs, config)
 
     measured = Measurement(name=entry.name, family=entry.family)
     measured.rule_multiset = _rule_multiset(report.rewrites)
     measured.egraph_rule_multiset = _egraph_rule_multiset(report.rewrites)
+    measured.saturation_rule_multiset = saturation
     measured.node_delta = report.after.num_nodes - report.before.num_nodes
     measured.flops_delta = round(report.after.estimated_flops - report.before.estimated_flops, 3)
     measured.param_byte_delta = round(
@@ -316,6 +758,14 @@ def measure_full(entry: CorpusEntry, tmp_dir: Any) -> Measurement:
         measured.fidelity_cosine = round(report.fidelity.cosine_similarity, 6)
     measured.template_stats = report.template_stats
     measured.graph_props = _graph_properties(entry, gm)
+    measured.lift_skips = _observed_lift_skips(entry, gm)
+    if entry.extract_stats:
+        measured.extract_props = _run_extract_stats(entry, config)
+    measured.precision_props = _precision_props(config, report)
+    if measured.precision_props:
+        _assert_precision_lock(entry, config, measured.precision_props)
+    if entry.precision_lock:
+        measured.precision_props = _run_precision_lock(entry)
     if entry.name == "rotation_outlier_vit":
         measured.rotation_props = _run_rotations(entry)
 
@@ -327,20 +777,26 @@ def measure_full(entry: CorpusEntry, tmp_dir: Any) -> Measurement:
 
     # Export with ORT verification on, then execute the written artifact in an
     # independent ORT CPU session: the execution gate.
-    target_backend = _entry_config(entry.config_kind).target_backend
+    target_backend = config.target_backend
     artifact = os.path.join(str(tmp_dir), f"{entry.name}.onnx")
     _proto, export_report = markat.export_onnx(
         gm,
         inputs,
         output_path=artifact,
         target_backend=target_backend,
-        require_fused_int8=entry.config_kind == "int8_orin",
+        require_fused_int8=entry.config_kind in ("int8_orin", "int8_orin_tight"),
+        dynamic_shapes=dynamic_shapes,
     )
     assert export_report.onnx_checker_passed is True, entry.name
     assert export_report.ort_fidelity is not None, entry.name
     measured.fusion_audit = dict(export_report.fusion_audit)
     measured.quantize_nodes = export_report.num_quantize_nodes
     measured.dequantize_nodes = export_report.num_dequantize_nodes
+
+    if dynamic_shapes is not None:
+        measured.dynamic_props = _run_dynamic_props(
+            entry, config, gm, model, inputs, _proto, artifact
+        )
 
     session = ort.InferenceSession(artifact, providers=["CPUExecutionProvider"])
     input_names = [meta.name for meta in session.get_inputs()]
@@ -511,6 +967,63 @@ def check_manifest(name: str, measured: Measurement, manifest: Manifest | None =
         actual_value = measured.graph_props.get(key)
         if actual_value != expected_value:
             _fail(name, "graph_props", f"{key}: expected {expected_value}, measured {actual_value}")
+    if manifest.lift_skips is not None:
+        for skip, reason in manifest.lift_skips.items():
+            observed = measured.lift_skips.get(skip)
+            if observed is None:
+                _fail(
+                    name,
+                    "lift_skips",
+                    f"declared skip {skip!r} was not observed on the artifact: its "
+                    f"evidence disappeared (observed skips: {measured.lift_skips or 'none'})",
+                )
+            if not reason.strip():
+                _fail(name, "lift_skips", f"skip {skip!r} documents no refusal reason")
+    if manifest.extract_props is not None:
+        assert measured.extract_props, (
+            f"[{name} :: extract_props] no extractor Solution was captured"
+        )
+        for key, expected_value in manifest.extract_props.items():
+            actual_value = measured.extract_props.get(key)
+            if actual_value != expected_value:
+                _fail(
+                    name,
+                    "extract_props",
+                    f"{key}: expected {expected_value}, measured {actual_value} "
+                    f"(provenance: {measured.extract_props})",
+                )
+    if manifest.dynamic_props is not None:
+        assert measured.dynamic_props, (
+            f"[{name} :: dynamic_props] the artifact carries no dynamic-axis "
+            "measurement, but the manifest pins one"
+        )
+        for key, expected_value in manifest.dynamic_props.items():
+            actual_value = measured.dynamic_props.get(key)
+            if actual_value != expected_value:
+                _fail(
+                    name,
+                    "dynamic_props",
+                    f"{key}: expected {expected_value}, measured {actual_value} "
+                    f"(dynamic telemetry: {measured.dynamic_props})",
+                )
+    if manifest.precision_props is not None:
+        assert measured.precision_props, (
+            f"[{name} :: precision_props] the pipeline produced no quantization "
+            "map, but the manifest pins precision assignments"
+        )
+        for key, expected_value in manifest.precision_props.items():
+            actual_value = measured.precision_props.get(key)
+            if actual_value != expected_value:
+                _fail(
+                    name,
+                    "precision_props",
+                    f"{key}: expected {expected_value}, measured {actual_value} "
+                    f"(quantization map: {measured.precision_props})",
+                )
+    if manifest.saturation_rule_multiset:
+        _compare_counts(
+            name, "saturation_rule_multiset", manifest.saturation_rule_multiset, measured.saturation_rule_multiset
+        )
     if manifest.hoist_props is not None:
         for key, expected_value in manifest.hoist_props.items():
             actual_value = measured.hoist_props.get(key)
