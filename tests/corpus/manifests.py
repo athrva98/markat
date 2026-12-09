@@ -419,9 +419,9 @@ MANIFESTS: dict[str, Manifest] = {
             "canonicalize:aten_flatten_to_function": 3,
             "robotics_multistream:isomorphic_stream_batch_vectorization": 1,
         },
-        node_delta=0,
-        flops_delta=48.0,
-        param_byte_delta=0.0,
+        node_delta=-15,
+        flops_delta=-12240.0,
+        param_byte_delta=-2880.0,
         template_props={
             "templates": 1,
             "instances": 3,
