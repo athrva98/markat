@@ -18,6 +18,9 @@ coverage.json
 coverage.xml
 htmlcov/
 
+# MKT-229 benchmark records (MKT-406 trend tracking; workflow-artifact upload is a governance-gated follow-up)
+_bench_records/
+
 # Tool caches
 .ruff_cache/
 .mypy_cache/
