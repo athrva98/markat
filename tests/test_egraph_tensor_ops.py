@@ -433,3 +433,97 @@ def test_split_projection_bounds_enable_slice_pruning(engine, split_kind) -> Non
         node for node in eg.classes[eg.find(sliced)].nodes if node.op == "matmul"
     ]
     assert weight_slices[0].args != (x, w)
+
+
+def test_egraph_emission_coalesces_nary_cat_back_into_single_call() -> None:
+    """Splicing an island with an N-ary cat must not expand it into N-1 binary cats."""
+    import torch.nn as nn
+
+    from markat.config import AlgebraicConfig
+    from markat.egraph.pass_runner import run_egraph_simplification
+    from markat.frontend.ingest import ingest_model
+    from markat.frontend.metadata import propagate_metadata
+
+    class _FourWayCatWithNoopFlatten(nn.Module):
+        def forward(
+            self,
+            a: torch.Tensor,
+            b: torch.Tensor,
+            c: torch.Tensor,
+            d: torch.Tensor,
+        ) -> torch.Tensor:
+            # No-op flatten on a 2D tensor triggers layout_canonical_flatten in the
+            # same algebraic island as the 4-way cat, forcing the island to be spliced.
+            return torch.cat([a, b, c, d], dim=1).flatten(1)
+
+    inputs = (
+        torch.randn(8, 16),
+        torch.randn(8, 32),
+        torch.randn(8, 24),
+        torch.randn(8, 8),
+    )
+    model = _FourWayCatWithNoopFlatten().eval()
+    gm = ingest_model(model, inputs, frontend="export")
+    propagate_metadata(gm, inputs)
+    events = run_egraph_simplification(gm, AlgebraicConfig(), HardwareProfile(), inputs)
+    assert events, "expected layout_canonical_flatten to trigger an e-graph rewrite"
+
+    cat_nodes = [
+        n
+        for n in gm.graph.nodes
+        if n.op == "call_function"
+        and n.target in (torch.cat, torch.ops.aten.cat.default)
+    ]
+    assert len(cat_nodes) == 1, f"expected 1 coalesced 4-way cat, got {len(cat_nodes)}"
+    assert len(cat_nodes[0].args[0]) == 4
+    with torch.no_grad():
+        assert torch.allclose(model(*inputs), gm(*inputs), atol=1e-6)
+
+
+def test_egraph_emission_preserves_shared_intermediate_cat() -> None:
+    """A binary cat that is itself a sink is shared, not duplicated into its parent."""
+    import torch.nn as nn
+
+    from markat.config import AlgebraicConfig
+    from markat.egraph.pass_runner import run_egraph_simplification
+    from markat.frontend.ingest import ingest_model
+    from markat.frontend.metadata import propagate_metadata
+
+    class _SharedCat(nn.Module):
+        def forward(
+            self,
+            a: torch.Tensor,
+            b: torch.Tensor,
+            c: torch.Tensor,
+            d: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            ab = torch.cat([a, b], dim=1)
+            abcd = torch.cat([ab, c, d], dim=1).flatten(1)
+            return ab, abcd
+
+    inputs = (
+        torch.randn(4, 8),
+        torch.randn(4, 8),
+        torch.randn(4, 8),
+        torch.randn(4, 8),
+    )
+    model = _SharedCat().eval()
+    gm = ingest_model(model, inputs, frontend="export")
+    propagate_metadata(gm, inputs)
+    run_egraph_simplification(gm, AlgebraicConfig(), HardwareProfile(), inputs)
+
+    cat_nodes = [
+        n
+        for n in gm.graph.nodes
+        if n.op == "call_function"
+        and n.target in (torch.cat, torch.ops.aten.cat.default)
+    ]
+    assert len(cat_nodes) == 2
+    arities = sorted(len(n.args[0]) for n in cat_nodes)
+    assert arities == [2, 3]
+    with torch.no_grad():
+        exp_ab, exp_abcd = model(*inputs)
+        got_ab, got_abcd = gm(*inputs)
+        assert torch.allclose(exp_ab, got_ab, atol=1e-6)
+        assert torch.allclose(exp_abcd, got_abcd, atol=1e-6)
+
