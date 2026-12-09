@@ -25,6 +25,7 @@ from typing import Any
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.export import Dim
 
 from markat.config import SimplificationConfig
 
@@ -91,6 +92,12 @@ def rotations_fp32_config() -> SimplificationConfig:
             candidate_schemes=[QuantScheme.FP32], enable_residual_rotation=True
         ),
     )
+
+
+def int8_orin_tight_config(min_sqnr_db: float = 33.0) -> SimplificationConfig:
+    """INT8 planning under a tight SQNR budget: the knapsack cannot afford
+    INT8 everywhere and must leave layers at higher precision."""
+    return int8_orin_config(min_sqnr_db=min_sqnr_db)
 
 
 # ---------------------------------------------------------------------------
@@ -808,6 +815,298 @@ class _RotationViTBlock(nn.Module):
 
 
 # ---------------------------------------------------------------------------
+# Family: MKT-228 corpus wave 1
+# ---------------------------------------------------------------------------
+
+
+class _SlicePruneConv1x1(nn.Module):
+    """Slice-of-matmul pruning + 1x1-conv lowering + a lift-refused dynamic slice.
+
+    Three independent islands share one artifact:
+
+    - ``x @ W`` then a static last-axis slice: the ``slice_matmul`` rule prunes
+      the weight to the selected columns (the weight slice constant-folds).
+    - ``F.conv2d`` with a 1x1 kernel and bias: the ``conv2d_1x1_bias_to_matmul``
+      rule adds the channel-matmul equivalence inside saturation.
+    - a rank-2 input whose batch axis is declared symbolic: its slice cannot be
+      normalised (``static_slice_bounds`` refuses non-integer extents), so the
+      lift keeps it opaque and ``slice_matmul`` must never fire on it — the
+      manifest pins that refusal as a named skip.
+    """
+
+    def __init__(self, in_features: int = 64, out_features: int = 256, keep: int = 32) -> None:
+        super().__init__()
+        self.w = nn.Parameter(torch.randn(in_features, out_features) * 0.05)
+        self.keep = keep
+        self.conv_w = nn.Parameter(torch.randn(8, 4, 1, 1))
+        self.conv_b = nn.Parameter(torch.randn(8))
+        self.wy = nn.Parameter(torch.randn(in_features, 128) * 0.05)
+        self.keep_y = 16
+
+    def forward(self, x: torch.Tensor, y: torch.Tensor, img: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        pruned = (x @ self.w)[:, : self.keep]
+        lowered = F.conv2d(img, self.conv_w, self.conv_b)
+        dynamic = (y @ self.wy)[:, : self.keep_y]
+        return pruned, dynamic, lowered.mean(dim=(2, 3))
+
+
+class _DenseLayoutChain(nn.Module):
+    """Dense layout chains of 3 / 8 / 16 transpose units with elementwise ops.
+
+    Every unit is transpose -> activation -> broadcast add -> transpose ->
+    broadcast mul, and every fourth unit wraps a reshape round-trip. The
+    canonicalize and slot-algebra layout rule counts are therefore linear in
+    the chain depth (2 transposes per unit, one reshape pair per fourth unit),
+    which is what the manifest pins at each depth.
+    """
+
+    def __init__(self, dim: int = 16, tokens: int = 8) -> None:
+        super().__init__()
+        self.stem = nn.Linear(8, dim)
+        self.tok_scales = nn.ParameterList(
+            [nn.Parameter(torch.randn(tokens) * 0.02) for _ in range(27)]
+        )
+        self.ch_scales = nn.ParameterList(
+            [nn.Parameter(torch.randn(dim) * 0.02) for _ in range(27)]
+        )
+        self.head = nn.Linear(dim, 4)
+
+    def _chain(self, x: torch.Tensor, units: int, pidx: int) -> torch.Tensor:
+        h = x
+        for i in range(units):
+            h = h.transpose(1, 2)
+            if i % 3 == 0:
+                h = F.gelu(h)
+            elif i % 3 == 1:
+                h = F.silu(h)
+            else:
+                h = F.relu(h)
+            h = h + self.tok_scales[pidx + i]
+            h = h.transpose(1, 2)
+            h = h * self.ch_scales[pidx + i]
+            if i % 4 == 2:
+                batch, tokens, dim = h.shape
+                h = h.reshape(batch * tokens, dim).reshape(batch, tokens, dim)
+        return h
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        tokens = self.stem(x)
+        a = self._chain(tokens, 3, 0)
+        b = self._chain(tokens, 8, 3)
+        c = self._chain(tokens, 16, 11)
+        return self.head(a.mean(dim=1) + b.mean(dim=1) + c.mean(dim=1))
+
+
+class _PlainResidualBlock(nn.Module):
+    """Deliberately non-isomorphic residual block (no attention, no LayerNorm)."""
+
+    def __init__(self, dim: int) -> None:
+        super().__init__()
+        self.fc1 = nn.Linear(dim, dim)
+        self.fc2 = nn.Linear(dim, dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x + self.fc2(F.silu(self.fc1(x)))
+
+
+class _TemplateViT24(nn.Module):
+    """24 identical ViT-style blocks plus one non-isomorphic residual block.
+
+    The identical stack forms exactly one structural template that saturates
+    once and remaps across all 24 instances; the odd block keeps the template
+    discovery from degenerating (it is not isomorphic to anything, so it never
+    joins a template).
+    """
+
+    def __init__(self, dim: int = 16, heads: int = 2, blocks: int = 24, seq: int = 4) -> None:
+        super().__init__()
+        self.patch = nn.Conv2d(3, dim, kernel_size=4, stride=4)
+        self.pos = nn.Parameter(torch.zeros(1, seq, dim))
+        self.blocks = nn.ModuleList(
+            [_ViTBlock(dim, heads) for _ in range(blocks)] + [_PlainResidualBlock(dim)]
+        )
+        self.norm = nn.LayerNorm(dim)
+        self.head = nn.Linear(dim, 10)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        tokens = self.patch(x).flatten(2).transpose(1, 2) + self.pos
+        for block in self.blocks:
+            tokens = block(tokens)
+        return self.head(self.norm(tokens).mean(dim=1))
+
+
+class _SharedQKVDeep(nn.Module):
+    """One shared QKV projection fanning out to 8 attention sites + residuals.
+
+    The deep DAG keeps the projection's cost a single payment: every site reads
+    the same chunked q/k/v values, so the artifact must keep exactly one QKV
+    Linear call no matter how many consumers it has.
+    """
+
+    def __init__(self, dim: int = 16, heads: int = 2, consumers: int = 8) -> None:
+        super().__init__()
+        self.heads = heads
+        self.head_dim = dim // heads
+        self.qkv = nn.Linear(dim, dim * 3)
+        self.site_scale = nn.ParameterList(
+            [nn.Parameter(torch.randn(dim) * 0.02) for _ in range(consumers)]
+        )
+        self.site_out = nn.ModuleList([nn.Linear(dim, dim) for _ in range(consumers)])
+        self.head = nn.Linear(dim, 4)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        qkv = self.qkv(x)
+        q, k, v = qkv.chunk(3, dim=-1)
+        out = x
+        for proj, scale in zip(self.site_out, self.site_scale):
+            qs = q * scale
+            att = torch.matmul(F.softmax(torch.matmul(qs, k.transpose(-2, -1)), dim=-1), v)
+            out = out + proj(att)
+        return self.head(out)
+
+
+class _K8SceneEncoder(nn.Module):
+    """Tick-invariant scene encoder for the K8 diffusion fixture."""
+
+    def __init__(self, dim: int = 32) -> None:
+        super().__init__()
+        self.conv = nn.Conv2d(3, dim, 3, stride=2, padding=1)
+        self.bn = nn.BatchNorm2d(dim)
+        self.pool = nn.AdaptiveAvgPool2d(1)
+        self.proj = nn.Linear(dim, dim)
+
+    def forward(self, scene_img: torch.Tensor) -> torch.Tensor:
+        x = F.relu(self.bn(self.conv(scene_img)))
+        return self.proj(self.pool(x).flatten(1))
+
+
+class _K8DenoiseStep(nn.Module):
+    """Step-varying denoiser ending in a safety-critical action head.
+
+    The head's module name matches the default protection policy
+    (``action_head``), which locks its precision assignment to FP32/FP16/BF16
+    even when the rest of the graph plans INT8.
+    """
+
+    def __init__(self, dim: int = 32, action_dim: int = 8) -> None:
+        super().__init__()
+        self.action_in = nn.Linear(action_dim, dim)
+        self.time_mlp = nn.Linear(1, dim)
+        self.film = nn.Linear(dim, dim * 2)
+        self.mlp1 = nn.Linear(dim, dim)
+        self.mlp2 = nn.Linear(dim, dim)
+        self.action_head = nn.Linear(dim, action_dim)
+
+    def forward(
+        self, noisy_action: torch.Tensor, timestep: torch.Tensor, scene_tokens: torch.Tensor
+    ) -> torch.Tensor:
+        cond = F.silu(self.time_mlp(timestep.unsqueeze(-1))) + scene_tokens
+        scale, shift = self.film(cond).chunk(2, dim=-1)
+        hidden = self.action_in(noisy_action) * (1.0 + scale) + shift
+        return self.action_head(self.mlp2(F.silu(self.mlp1(hidden))))
+
+
+class _K8DiffusionPolicy(nn.Module):
+    """Unsplit K-step policy (K=8) whose action head is precision-protected."""
+
+    def __init__(self, dim: int = 32, action_dim: int = 8) -> None:
+        super().__init__()
+        self.scene_encoder = _K8SceneEncoder(dim)
+        self.denoise_step = _K8DenoiseStep(dim, action_dim)
+
+    def forward(
+        self, noisy_action: torch.Tensor, timestep: torch.Tensor, scene_img: torch.Tensor
+    ) -> torch.Tensor:
+        scene_tokens = self.scene_encoder(scene_img)
+        return self.denoise_step(noisy_action, timestep, scene_tokens)
+
+
+class _TinyMLP(nn.Module):
+    def __init__(self, feat: int = 16, hidden: int = 32, out: int = 4) -> None:
+        super().__init__()
+        self.fc1 = nn.Linear(feat, hidden)
+        self.fc2 = nn.Linear(hidden, out)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.fc2(F.gelu(self.fc1(x)))
+
+
+class _TinyViTBlock(nn.Module):
+    def __init__(self, dim: int, heads: int) -> None:
+        super().__init__()
+        self.norm1 = nn.LayerNorm(dim)
+        self.attn = nn.MultiheadAttention(dim, heads, batch_first=True)
+        self.norm2 = nn.LayerNorm(dim)
+        self.fc1 = nn.Linear(dim, dim * 2)
+        self.fc2 = nn.Linear(dim * 2, dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.norm1(x)
+        attended, _ = self.attn(h, h, h)
+        x = x + attended
+        x = x + self.fc2(F.gelu(self.fc1(self.norm2(x))))
+        return x
+
+
+class _TokenViT(nn.Module):
+    """Small ViT over pre-embedded tokens: symbolic batch and sequence axes."""
+
+    def __init__(self, dim: int = 16, heads: int = 2, blocks: int = 2, out: int = 4) -> None:
+        super().__init__()
+        self.blocks = nn.ModuleList([_TinyViTBlock(dim, heads) for _ in range(blocks)])
+        self.norm = nn.LayerNorm(dim)
+        self.head = nn.Linear(dim, out)
+
+    def forward(self, tokens: torch.Tensor) -> torch.Tensor:
+        h = tokens
+        for block in self.blocks:
+            h = block(h)
+        return self.head(self.norm(h).mean(dim=1))
+
+
+class _DynamicMLPViT(nn.Module):
+    """An MLP and a token-sequence ViT sharing symbolic batch/seq extents."""
+
+    def __init__(self, dim: int = 16, feat: int = 16, out: int = 4) -> None:
+        super().__init__()
+        self.mlp = _TinyMLP(feat=feat, out=out)
+        self.vit = _TokenViT(dim=dim, out=out)
+        self.fuse = nn.Linear(out * 2, 4)
+
+    def forward(self, x: torch.Tensor, tokens: torch.Tensor) -> torch.Tensor:
+        return self.fuse(torch.cat([self.mlp(x), self.vit(tokens)], dim=-1))
+
+
+class _KnapsackStress(nn.Module):
+    """17 plan-sensitive Linears under a tight SQNR budget, two heads protected.
+
+    Twelve encoder, one mid, and two decoder Linears compete for the distortion
+    budget; ``action_head`` and ``pose_head`` match the default protection
+    patterns and may only leave FP32/FP16/BF16. The heads consume *different*
+    feature transforms, so sibling Linear fusion cannot merge them into a
+    module whose name no longer matches the protection policy.
+    """
+
+    def __init__(self, dim: int = 32) -> None:
+        super().__init__()
+        self.enc = nn.ModuleList([nn.Linear(dim, dim) for _ in range(12)])
+        self.mid = nn.Linear(dim, dim)
+        self.dec = nn.ModuleList([nn.Linear(dim, dim) for _ in range(2)])
+        self.pose_shift = nn.Parameter(torch.randn(dim) * 0.02)
+        self.action_head = nn.Linear(dim, 8)
+        self.pose_head = nn.Linear(dim, 8)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = x
+        for lin in self.enc:
+            h = F.relu(lin(h))
+        h = F.relu(self.mid(h))
+        for lin in self.dec:
+            h = F.relu(lin(h))
+        return torch.cat([self.action_head(h), self.pose_head(h + self.pose_shift)], dim=-1)
+
+
+# ---------------------------------------------------------------------------
 # Registry
 # ---------------------------------------------------------------------------
 
@@ -828,6 +1127,16 @@ class CorpusEntry:
     #: Number of Linear call sites the unoptimized builder graph invokes, for
     #: manifests that pin consolidation against the baseline topology.
     baseline_linear_calls: int | None = None
+    #: Optional ``torch.export.Dim`` declaration keyed by forward-argument name,
+    #: threaded through simplify, export, and the artifact measurements.
+    dynamic_shapes: dict[str, dict[int, Any]] | None = None
+    #: Capture the extractor's Solution provenance (mode / exact / expansions)
+    #: on the reference engine during the full measurement.
+    extract_stats: bool = False
+    #: Re-plan the entry's model under INT8 planning and pin the assignment:
+    #: the precision-lock behavior (protection-pattern matches may only leave
+    #: FP32/FP16/BF16). Value: keyword overrides for ``int8_orin_config``.
+    precision_lock: dict[str, Any] | None = None
 
 
 def _entries() -> dict[str, CorpusEntry]:
@@ -1008,6 +1317,75 @@ def _entries() -> dict[str, CorpusEntry]:
             input_shapes=((2, 3, 16, 16),),
             config_kind="rotations",
             seed=20654,
+        ),
+        # --- MKT-228 corpus wave 1 ------------------------------------------
+        "egraph_slice_prune_1x1_conv": CorpusEntry(
+            name="egraph_slice_prune_1x1_conv",
+            family="optimization_targets",
+            build=lambda: _SlicePruneConv1x1().eval(),
+            input_shapes=((4, 64), (4, 64), (2, 4, 6, 5)),
+            seed=20661,
+            # torch.export requires every forward argument as a key; an empty
+            # axis map declares the argument fully static.
+            dynamic_shapes={
+                "x": {},
+                "y": {0: Dim("sliced_batch", min=1, max=8)},
+                "img": {},
+            },
+        ),
+        "egraph_layout_dense_chain": CorpusEntry(
+            name="egraph_layout_dense_chain",
+            family="optimization_targets",
+            build=lambda: _DenseLayoutChain().eval(),
+            input_shapes=((2, 8, 8),),
+            seed=20662,
+        ),
+        "template_24block_vit": CorpusEntry(
+            name="template_24block_vit",
+            family="attention",
+            build=lambda: _TemplateViT24().eval(),
+            input_shapes=((2, 3, 8, 8),),
+            seed=20671,
+        ),
+        "shared_qkv_deep_dag": CorpusEntry(
+            name="shared_qkv_deep_dag",
+            family="mixer_concat",
+            build=lambda: _SharedQKVDeep().eval(),
+            input_shapes=((2, 8, 16),),
+            seed=20672,
+            # 1 shared QKV projection + 8 site outputs + 1 head in the baseline.
+            baseline_linear_calls=10,
+            extract_stats=True,
+        ),
+        "diffusion_hoist_k8": CorpusEntry(
+            name="diffusion_hoist_k8",
+            family="robotics",
+            build=lambda: _K8DiffusionPolicy().eval(),
+            input_shapes=((2, 8), (2,), (2, 3, 16, 16)),
+            seed=20673,
+            hoist={"varying": (0, 1), "invariant": (2,), "num_steps": 8},
+            # The safety-critical action head is precision-locked under INT8
+            # planning even though the rollout pipeline itself runs FP32.
+            precision_lock={"min_sqnr_db": 24.0},
+        ),
+        "dynamic_shapes_mlp_vit": CorpusEntry(
+            name="dynamic_shapes_mlp_vit",
+            family="optimization_targets",
+            build=lambda: _DynamicMLPViT().eval(),
+            input_shapes=((4, 16), (4, 8, 16)),
+            seed=20674,
+            dynamic_shapes={
+                "x": {0: Dim("batch", min=1, max=8)},
+                "tokens": {0: Dim("batch", min=1, max=8), 1: Dim("seq", min=4, max=16)},
+            },
+        ),
+        "mixed_precision_knapsack_stress": CorpusEntry(
+            name="mixed_precision_knapsack_stress",
+            family="optimization_targets",
+            build=lambda: _KnapsackStress().eval(),
+            input_shapes=((2, 32),),
+            config_kind="int8_orin_tight",
+            seed=20675,
         ),
     }
 
