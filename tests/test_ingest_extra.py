@@ -400,4 +400,41 @@ def test_static_translation_unpack_of_node_value_emits_getitem() -> None:
     )
 
 
+def test_static_translation_tuple_construct_then_unpack_indexes_statically() -> None:
+    """TupleUnpack over a TupleConstruct value takes the static python-tuple branch.
+
+    ``pair = (s, m)`` traces to ``prim::TupleConstruct``; unpacking it traces to
+    ``prim::TupleUnpack`` over the construct's output — the translator maps the
+    construct to a python tuple, so the unpack indexes it statically.
+    """
+
+    class _PairSum(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fc = nn.Linear(8, 8)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            pair = (self.fc(x).sum(), self.fc(x).mean())
+            s, m = pair
+            return s + m
+
+    torch.manual_seed(207)
+    model = _PairSum().eval()
+    x = torch.randn(3, 8)
+    traced = torch.jit.trace(model, (x,))
+    assert "prim::TupleConstruct" in str(traced.inlined_graph)
+    assert "prim::TupleUnpack" in str(traced.inlined_graph)
+
+    gm = _translate_torchscript_static(traced)
+    with torch.no_grad():
+        assert torch.allclose(traced(x), gm(x), atol=1e-6)
+        x2 = torch.randn(5, 8)
+        assert torch.allclose(model(x2), gm(x2), atol=1e-6)
+    # the unpack indexed the python tuple: no getitem nodes from THIS construct
+    getitem_uses = [
+        n for n in gm.graph.nodes if n.op == "call_function" and n.target is operator.getitem
+    ]
+    assert not getitem_uses
+
+
 
