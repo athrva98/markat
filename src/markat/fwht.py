@@ -26,7 +26,8 @@ __all__ = ["FastWalshHadamard", "fast_fwht"]
 
 
 def _fwht_with_dim(x: torch.Tensor, dim: int) -> torch.Tensor:
-    """Orthonormal transform for a validated static ``dim`` (trace-safe: never reads ``x.shape``)."""
+    """Orthonormal transform for a validated static ``dim``. Trace-safe: ``x.shape`` is
+    never read for control flow or scaling — only as the closing reshape's target."""
     y = x.reshape(-1, dim)
     step = dim // 2
     while step:  # stage s pairs elements s apart in every 2s-block: (a, b) -> (a + b, a - b)
@@ -46,16 +47,23 @@ def fast_fwht(x: torch.Tensor) -> torch.Tensor:
 
 
 class FastWalshHadamard(nn.Module):
-    """Explicit ``y = Q x`` for a fixed stream width ``dim`` (``dim >= 4`` keeps ``Q``
-    symmetric and det ``= +1``, matching the conjugation matrix; the dim-2 fold matrix
-    is sign-adjusted and therefore excluded from insertion)."""
+    """Explicit ``y = Q x`` for a fixed stream width ``dim >= 4``.
+
+    ``dim >= 4`` keeps the Sylvester matrix symmetric with det ``= +1`` — exactly
+    the matrix slice 1's conjugation folds — and exactly self-inverse. ``dim == 2``
+    is rejected outright: slice 1's fold matrix sign-adjusts that base case, so a
+    direct caller must not silently get a different basis.
+    """
 
     _markat_is_leaf = True
 
     def __init__(self, dim: int) -> None:
         super().__init__()
-        if dim < 2 or dim & (dim - 1) != 0:
-            raise ValueError(f"FastWalshHadamard requires a power-of-two dim >= 2, got {dim!r}")
+        if dim < 4 or dim & (dim - 1) != 0:
+            raise ValueError(
+                f"FastWalshHadamard requires a power-of-two dim >= 4 "
+                f"(dim == 2 is not slice 1's fold matrix), got {dim!r}"
+            )
         self.dim = dim
 
     def estimate_flops(self, in_shapes: list[tuple[int, ...]]) -> float:

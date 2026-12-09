@@ -185,6 +185,8 @@ def test_fwht_rejects_non_power_of_two_and_tiny_dims() -> None:
         fwht_module.fast_fwht(torch.randn(2, 1))
     with pytest.raises(ValueError, match="power-of-two"):
         fwht_module.FastWalshHadamard(12)
+    with pytest.raises(ValueError, match="dim == 2"):  # not slice 1's fold matrix
+        fwht_module.FastWalshHadamard(2)
 
 
 def test_fwht_module_matches_function_and_honors_layout() -> None:
@@ -572,6 +574,69 @@ def test_nested_stream_activation_with_inner_output_edge_skips() -> None:
     with torch.no_grad():
         out_main, out_aux = gm(x)
     assert torch.equal(out_main, ref_main) and torch.equal(out_aux, ref_aux)
+
+
+def test_insert_fwht_pairs_raises_on_non_node_boundary() -> None:
+    """The defensive raise stands without ``-O`` (asserts would be stripped): a non-node
+    stream boundary can never be wrapped, and identification should never produce one."""
+    import markat.quantization.rotations as rotations
+    from markat.fwht import FastWalshHadamard
+
+    gm = fx.GraphModule(nn.Module(), fx.Graph())
+    gm.fwht = FastWalshHadamard(8)
+    bad = gm.graph.call_function(F.gelu, args=(None,))  # args[0] is not an fx.Node
+    gm.recompile()
+    with pytest.raises(RuntimeError, match="non-node stream boundary"):
+        rotations._insert_fwht_pairs(gm, "norm", [bad], 8)
+
+
+def test_aux_linear_tap_on_absorbed_nonlinearity_refuses() -> None:
+    """Round-1 BLOCKING regression: a MID-GRAPH tap on an ABSORBED stream nonlinearity
+    (an aux Linear whose result is a second graph output) must refuse the component.
+
+    The tap reads original-basis values; silently redirecting it to the
+    post-rotation output corrupts it while the main output stays exact, so any
+    consumer outside the stream boundary must reject the anchor by name and
+    leave every output byte-identical.
+    """
+
+    class AuxTapOnFinalGelu(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.embed = nn.Linear(8, 16)
+            self.blocks = nn.ModuleList([_NonlinearBlock(16, 2) for _ in range(2)])
+            self.norm = nn.RMSNorm(16)
+            self.head = nn.Linear(16, 4)
+            self.aux = nn.Linear(16, 3)
+
+        def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            tokens = self.embed(x)
+            tokens = self.blocks[0](tokens)
+            tokens = F.gelu(tokens)
+            tokens = self.blocks[1](tokens)
+            activated = F.gelu(tokens)  # final stream gelu: absorbed at the top of the walk
+            features = self.norm(activated).mean(dim=1)
+            return self.head(features), self.aux(activated)  # aux tap on the absorbed gelu
+
+    torch.manual_seed(402)
+    gm = _traced(AuxTapOnFinalGelu().eval())
+    torch.manual_seed(2)
+    x = torch.randn(2, 8, 8)
+    with torch.no_grad():
+        ref_main, ref_aux = gm(x)
+    components, skips = rotate_residual_streams(
+        gm,
+        enable_fwht_insertion=True,
+        fwht_min_sqnr_gain_db=DEFAULT_GATE_DB,
+        calibration_batches=_batches(x),
+    )
+    assert components == [], components
+    assert ("norm", "unsupported_stream_consumer") in skips
+    assert _fwht_submodules(gm) == []
+    with torch.no_grad():
+        out_main, out_aux = gm(x)
+    assert torch.equal(out_main, ref_main)
+    assert torch.equal(out_aux, ref_aux)  # byte-identical: no silent rotation of the tap
 
 
 def test_gate_refuses_when_the_model_has_no_primary_tensor_output(monkeypatch) -> None:

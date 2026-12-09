@@ -161,12 +161,20 @@ def _anchored_heads(gm: fx.GraphModule, modules: dict[str, nn.Module]):
 def _absorb_stream_nonlinearities(
     cur: fx.Node | None, boundary: tuple[fx.Node, ...]
 ) -> tuple[fx.Node | None, tuple[fx.Node, ...], list[fx.Node], str | None]:
-    """Walk a run of stream-nonlinearity nodes backward, extending the boundary path; a
-    non-``None`` reason rejects the anchor (a raw graph-output consumer cannot be
-    counter-rotated, and a non-node input is not a stream boundary)."""
+    """Walk a run of stream-nonlinearity nodes backward, extending the boundary path.
+
+    Every user of every absorbed node must already be in the stream boundary —
+    the anchor, a previously absorbed nonlinearity of the run, or the
+    (norm_node, residual add) pair of the block just above it. A consumer
+    outside the boundary (a raw graph-output edge, or a mid-graph tap like an
+    aux head) would be silently re-based by the inserted counter-rotation
+    while reading original-basis values, so any such user refuses the anchor
+    (a non-``None`` reason). A non-node input is likewise not a stream
+    boundary.
+    """
     absorbed: list[fx.Node] = []
     while isinstance(cur, fx.Node) and cur.op == "call_function" and cur.target in _STREAM_NONLINEAR_FUNCTIONS:
-        if not cur.args or not isinstance(cur.args[0], fx.Node) or any(u.op == "output" for u in cur.users):
+        if not cur.args or not isinstance(cur.args[0], fx.Node) or any(u not in boundary for u in cur.users):
             return None, boundary, [], "unsupported_stream_consumer"
         absorbed.append(cur)
         boundary = (*boundary, cur)
@@ -180,7 +188,7 @@ def _identify_component(
 ):
     dim = _norm_width(modules[str(anchor.target)])
     by_target = {str(n.target): n for n in gm.graph.nodes if n.op == "call_module"}
-    blocks, cur, chain = [], anchor.args[0], None
+    blocks, cur = [], anchor.args[0]
     kinds = {type(modules[str(anchor.target)])}
     boundary: tuple[fx.Node, ...] = (anchor,)
     boundaries: list[fx.Node] = []
@@ -214,7 +222,7 @@ def _identify_component(
         blocks.append((norm, w_ins, str(writer.target)))
         kinds.add(type(modules[norm]))
         boundary = (*boundary, norm_node, cur)
-        chain, cur = (norm_node, cur), carry
+        cur = carry
         if accept_nonlinear:
             cur, boundary, absorbed, reason = _absorb_stream_nonlinearities(cur, boundary)
             if reason is not None:
@@ -373,11 +381,13 @@ def _fwht_insertion_gate(
 
     The ticket's cost rule — insert only when the W8A8/FP8/NVFP4 distortion savings
     exceed the O(D log D) kernel cost — realized as a measurement: the component's
-    projections are quantized end to end with the pipeline's ``INT8_STATIC_QDQ``
-    modules, each arm calibrated by the pipeline's own profiler on the same fixed
-    calibration batches, without the rotation and with the rotation + inserted pairs,
-    both against the unmodified FP32 model. Approved only when the measured gain
-    strictly exceeds ``min_gain_db``. Deterministic; no wall-clock enters the decision.
+    projections are quantized with the pipeline's ``INT8_STATIC_QDQ`` modules, each
+    arm calibrated by the pipeline's own profiler on the same fixed calibration
+    batches. The measured quantity is the WHOLE-MODEL output SQNR against the
+    unmodified FP32 model (the aggregate distortion the artifact would deploy with,
+    not the component's marginal distortion), without the rotation and with the
+    rotation + inserted pairs. Approved only when the measured gain strictly exceeds
+    ``min_gain_db``. Deterministic; no wall-clock enters the decision.
     """
     def primary_outputs(graph: fx.GraphModule) -> torch.Tensor | None:
         flattened: list[torch.Tensor] = []
@@ -421,7 +431,8 @@ def _insert_fwht_pairs(gm: fx.GraphModule, anchor_name: str, boundaries: list[fx
     inserted = 0
     for index, node in enumerate(boundaries):
         tail = node.args[0]
-        assert isinstance(tail, fx.Node)  # guaranteed by identification
+        if not isinstance(tail, fx.Node):  # identification guarantees a stream boundary
+            raise RuntimeError("fwht insertion reached a non-node stream boundary")
         pre_name, post_name = f"{anchor_name}_fwht_pre_{index}", f"{anchor_name}_fwht_post_{index}"
         gm.add_submodule(pre_name, FastWalshHadamard(dim))  # call_module validates existence
         gm.add_submodule(post_name, FastWalshHadamard(dim))
