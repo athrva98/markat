@@ -415,6 +415,7 @@ MANIFESTS: dict[str, Manifest] = {
         "robotics_multicam_stems",
         "robotics",
         rule_multiset={
+            "affine_folding:conv_bn_fusion": 3,
             "canonicalize:aten_flatten_to_function": 3,
             "robotics_multistream:isomorphic_stream_batch_vectorization": 1,
         },
