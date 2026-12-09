@@ -41,6 +41,7 @@ from markat.quantization.ops import (
     StaticINT8QDQConv2d,
     StaticINT8QDQLinear,
 )
+from markat.quantization.rotations import apply_residual_stream_rotations
 from markat.quantization.smoothing import (
     apply_hadamard_lowrank_smoothing,
     apply_smoothquant_migration,
@@ -108,6 +109,7 @@ __all__ = [
     "StructuralConfig",
     "TargetBackendProfile",
     "apply_hadamard_lowrank_smoothing",
+    "apply_residual_stream_rotations",
     "apply_smoothquant_migration",
     "benchmark_onnx_artifact",
     "benchmark_simplified",

@@ -87,6 +87,9 @@ class Manifest:
     hoist_props: dict[str, Any] | None = None
     #: (e) rollout fidelity floor for the hoisted diffusion fixture.
     hoist_sqnr_floor_db: float = 60.0
+    #: (e) MKT-301 rotation counters, pinned by equality (components matched,
+    #: streams conjugated, LayerNorm fusions, fused Linears, skips).
+    rotation_props: dict[str, Any] = field(default_factory=dict)
     #: Provenance of the measurement session the pins were recorded on.
     measured_on: dict[str, str] = field(default_factory=dict)
 
@@ -287,6 +290,38 @@ MANIFESTS: dict[str, Manifest] = {
         node_delta=-4,
         flops_delta=1920.0,
         param_byte_delta=0.0,
+    ),
+    "rotation_outlier_vit": _manifest(
+        "rotation_outlier_vit",
+        "attention",
+        rule_multiset={
+            "affine_folding:layernorm_affine_absorption": 6,
+            "canonicalize:flatten_to_function": 4,
+            "canonicalize:transpose_to_function": 16,
+            "canonicalize:view_to_reshape": 9,
+            "horizontal_fusion:sibling_linear_fusion": 3,
+            "outlier_smoothing:residual_stream_rotation": 1,
+        },
+        egraph_rule_multiset={},
+        node_delta=-3,
+        flops_delta=0.0,
+        param_byte_delta=-1792.0,
+        sqnr_floor_db=60.0,
+        cosine_floor=0.99999,
+        ort_sqnr_floor_db=60.0,
+        ort_cosine_floor=0.99999,
+        rotation_props={
+            "components": [
+                {
+                    "components_matched": 1,
+                    "streams_conjugated": 1,
+                    "layernorm_fusions": 7,
+                    "fused_linears": 19,
+                    "skips": 0,
+                }
+            ],
+            "skips": [],
+        },
     ),
     # ------------------------------------------------------------------
     # Family: sequence / 1D

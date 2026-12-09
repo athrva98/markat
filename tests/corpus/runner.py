@@ -104,6 +104,10 @@ def _entry_config(kind: str) -> Any:
         from corpus.builders import smoothquant_orin_config
 
         return smoothquant_orin_config()
+    if kind == "rotations":
+        from corpus.builders import rotations_fp32_config
+
+        return rotations_fp32_config()
     raise ValueError(f"unknown corpus config kind {kind!r}")
 
 
@@ -136,6 +140,8 @@ class Measurement:
     ort_cosine: float = float("-inf")
     #: Loop-hoisting telemetry for the diffusion fixture.
     hoist_props: dict[str, Any] = field(default_factory=dict)
+    #: MKT-301 rotation counters measured by invoking the pass directly.
+    rotation_props: dict[str, Any] = field(default_factory=dict)
 
 
 def _primary(output: Any) -> torch.Tensor:
@@ -239,6 +245,27 @@ def _run_hoist(entry: CorpusEntry, model: nn.Module, inputs: tuple[torch.Tensor,
     }
 
 
+def _run_rotations(entry: CorpusEntry) -> dict[str, Any]:
+    """Invoke the MKT-301 rotation pass directly on a fresh traced model and report its counters."""
+    from torch.fx import symbolic_trace
+
+    from markat.quantization.rotations import rotate_residual_streams
+
+    torch.manual_seed(entry.seed)
+    gm = symbolic_trace(entry.build())
+    components, skips = rotate_residual_streams(gm)
+    matched = [
+        {
+            "components_matched": len(components),
+            "streams_conjugated": len(components),
+            "layernorm_fusions": sum(c["layernorm_fusions"] for c in components),
+            "fused_linears": sum(c["fused_linears"] for c in components),
+            "skips": len(skips),
+        }
+    ] if components else []
+    return {"components": matched, "skips": [{"anchor": a, "reason": r} for a, r in skips]}
+
+
 def simplify_entry(
     entry: CorpusEntry, model: nn.Module, inputs: tuple[torch.Tensor, ...]
 ) -> tuple[Any, Any]:
@@ -289,6 +316,8 @@ def measure_full(entry: CorpusEntry, tmp_dir: Any) -> Measurement:
         measured.fidelity_cosine = round(report.fidelity.cosine_similarity, 6)
     measured.template_stats = report.template_stats
     measured.graph_props = _graph_properties(entry, gm)
+    if entry.name == "rotation_outlier_vit":
+        measured.rotation_props = _run_rotations(entry)
 
     # The diffusion fixture additionally pins the loop-hoisting report.
     if entry.hoist:
@@ -498,6 +527,15 @@ def check_manifest(name: str, measured: Measurement, manifest: Manifest | None =
                 name,
                 "hoist_sqnr_floor",
                 f"rollout SQNR {rollout_sqnr} dB < floor {manifest.hoist_sqnr_floor_db} dB",
+            )
+    for key, expected_value in manifest.rotation_props.items():
+        actual_value = measured.rotation_props.get(key)
+        if actual_value != expected_value:
+            _fail(
+                name,
+                "rotation_props",
+                f"{key}: expected {expected_value}, measured {actual_value} "
+                f"(rotation telemetry: {measured.rotation_props})",
             )
 
     # Provenance: the recorded measurement context must stay populated.
