@@ -846,3 +846,72 @@ def test_shared_head_module_at_two_call_sites_skips() -> None:
         out_a, out_b = gm(x)
     assert torch.equal(out_a, ref_a)
     assert torch.equal(out_b, ref_b)
+
+
+def test_minimal_residual_branch_dual_role_folds_exactly() -> None:
+    """The minimal branch x + fc(ln1(x)): fc is the block's reader AND writer.
+
+    The dual role composes exactly (Q^T P W diag(gamma) Q), so the component
+    must fuse — not no-op as a tied_weights_unsupported skip.
+    """
+    torch.manual_seed(80)
+
+    class MinimalBranch(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.embed = nn.Linear(8, 16)
+            self.ln1 = nn.LayerNorm(16)
+            self.fc = nn.Linear(16, 16)
+            self.norm = nn.LayerNorm(16)
+            self.head = nn.Linear(16, 4)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            t = self.embed(x)
+            t = t + self.fc(self.ln1(t))
+            return self.head(self.norm(t))
+
+    net = MinimalBranch().eval()
+    x = torch.randn(2, 8, 8)
+    gm = _traced(net)
+    with torch.no_grad():
+        reference = gm(x)
+    components, skips = rotate_residual_streams(gm)
+    assert skips == [] and len(components) == 1
+    assert components[0]["fused_linears"] == 3  # fc (reader+writer) + head + embed
+    with torch.no_grad():
+        output = gm(x)
+    _assert_stream_invariance(reference, output, components[0]["anchor"])
+    assert torch.allclose(reference, output, atol=1e-6)
+
+
+def test_shared_fc_spanning_two_blocks_skips_by_name() -> None:
+    """Negative control on the dual-role shape: one fc shared by two blocks still rejects."""
+    torch.manual_seed(81)
+
+    class TwoBlock(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.embed = nn.Linear(8, 16)
+            self.ln1 = nn.LayerNorm(16)
+            self.ln2 = nn.LayerNorm(16)
+            self.fc = nn.Linear(16, 16)
+            self.norm = nn.LayerNorm(16)
+            self.head = nn.Linear(16, 4)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            t = self.embed(x)
+            t = t + self.fc(self.ln1(t))
+            t = t + self.fc(self.ln2(t))
+            return self.head(self.norm(t))
+
+    net = TwoBlock().eval()
+    x = torch.randn(2, 8, 8)
+    gm = _traced(net)
+    with torch.no_grad():
+        reference = gm(x)
+    components, skips = rotate_residual_streams(gm)
+    assert components == []
+    assert ("norm", "tied_weights_unsupported") in skips
+    with torch.no_grad():
+        output = gm(x)
+    assert torch.equal(reference, output)  # untouched: no partial fold

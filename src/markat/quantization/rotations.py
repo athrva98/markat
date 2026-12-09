@@ -212,18 +212,23 @@ def rotate_residual_streams(gm: fx.GraphModule, skip_rewrites: set[str] | None =
         q = build_sylvester_hadamard(dim, device=param.device, dtype=param.dtype)
         if q is None:
             skips.append((anchor.name, "stream_dim_not_power_of_two")); continue
+        occurrences = [(comp["emb"], None, "emb")] + [(str(c.target), None, "head") for c in heads]
+        for block_index, (_, inputs, writer_name) in enumerate(comp["blocks"]):
+            occurrences += [(str(c.target), block_index, "reader") for c in inputs]
+            occurrences.append((writer_name, block_index, "writer"))
+        roles_by_path: dict[str, list] = {}
+        for path, block, role in occurrences:
+            roles_by_path.setdefault(path, []).append((block, role))
         owners: dict[int, str] = {}
-        seen_paths: set[str] = set()
         tied = False
-        for path in (
-            comp["emb"],
-            *(str(c.target) for c in heads),
-            *(str(c.target) for _, inputs, _ in comp["blocks"] for c in inputs),
-            *(writer_name for _, _, writer_name in comp["blocks"]),
-        ):
-            if path in seen_paths:
+        for path, roles in roles_by_path.items():
+            # the minimal residual branch x + fc(norm(x)) folds fc as both the block's
+            # reader and writer: the dual role composes exactly (Q^T P W diag(gamma) Q).
+            # Every other repetition shares one weight across roles or blocks and would
+            # fold it twice under the owned copies.
+            dual = len(roles) == 2 and roles[0][0] == roles[1][0] and {r[1] for r in roles} == {"reader", "writer"}
+            if len(roles) > 1 and not dual:
                 tied = True
-            seen_paths.add(path)
             mod = modules[path]
             for param in (mod.weight, getattr(mod, "bias", None)):
                 if param is not None and owners.setdefault(id(param), path) != path:
