@@ -118,6 +118,9 @@ cargo test
 ### Phase 7: Merge & Post-Merge Verification
 - Verify every condition in Section 5 (Merge Authority) is strictly satisfied.
 - Squash-merge the PR. Never force-push or rewrite `main`.
+- **Always prefer rebase over merge commits.** Branch updates use rebase
+  (`gh pr update-branch --rebase`; `git rebase` locally); merge commits in any
+  branch's history are avoided. Squash-merges keep `main` itself linear.
 - **Post-merge gate:** Wait for and verify that the `main` branch CI run for the resulting squash-merge commit SHA passes 100% green. If `main` turns red, immediately revert or escalate to a human.
 
 ---
