@@ -6,6 +6,9 @@ import torch
 import torch.fx as fx
 import torch.nn as nn
 
+import markat
+from markat.backends.profiles import TargetBackendProfile
+from markat.config import QuantizationConfig, SimplificationConfig
 from markat.frontend.metadata import propagate_metadata
 from markat.passes.fusion import eliminate_identities_and_cse, fuse_horizontal_linears
 
@@ -53,6 +56,133 @@ def test_horizontal_linear_fusion_skips_incompatible_features() -> None:
     gm = fx.symbolic_trace(M().eval())
     assert fuse_horizontal_linears(gm) == []
     assert hasattr(gm, "a") and hasattr(gm, "b")
+
+
+def test_horizontal_fusion_preserves_precision_locked_heads() -> None:
+    """MKT-230: sibling protected heads sharing one input keep the precision lock.
+
+    The planner's lock is name-based: a module whose path matches
+    ``protected_module_patterns`` may only leave FP32/FP16/BF16. When the
+    horizontal fusion merged ``action_head`` + ``pose_head`` into
+    ``fused_horizontal_linear_N``, the generated name matched no pattern and
+    the planner legally assigned INT8 to weights the user had locked — a
+    silent precision-lock bypass on safety-critical heads. Whatever fuses (or
+    refuses to fuse), no layer holding locked weights may be planned outside
+    the allowed scheme set.
+    """
+    torch.manual_seed(230)
+
+    class TwinHeads(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.trunk = nn.Linear(16, 16)
+            self.action_head = nn.Linear(16, 8)
+            self.pose_head = nn.Linear(16, 8)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            h = torch.relu(self.trunk(x))
+            return torch.cat([self.action_head(h), self.pose_head(h)], dim=-1)
+
+    model = TwinHeads().eval()
+    inputs = (torch.randn(4, 16),)
+
+    # TensorRT Orin plans FP32/FP16/INT8_STATIC_QDQ; the default protection
+    # patterns name both heads, so their only legal schemes are FP32/FP16.
+    config = SimplificationConfig(
+        target_backend=TargetBackendProfile.tensorrt_orin(),
+        quantization=QuantizationConfig(min_sqnr_db=24.0, min_weight_elements=0),
+    )
+    gm, report = markat.simplify(model, example_inputs=inputs, config=config)
+
+    qmap = report.quantization_map
+    assert qmap, "quantization planning must run for this fixture"
+    allowed = {"fp32", "fp16", "bf16"}
+    assignment = {name: decision.scheme.value for name, decision in sorted(qmap.items())}
+
+    # The heads must survive under names the planner still protects, holding
+    # only allowed schemes.
+    protected = {
+        name: decision
+        for name, decision in qmap.items()
+        if any(p in name for p in config.quantization.protected_module_patterns)
+    }
+    assert "action_head" in protected and "pose_head" in protected, (
+        f"precision-locked heads vanished from the plan (assignment: {assignment})"
+    )
+    for name, decision in protected.items():
+        assert decision.scheme.value in allowed, (
+            f"protected layer {name!r} was planned {decision.scheme.value} "
+            f"(assignment: {assignment})"
+        )
+
+    # No generated fused module may carry a low-precision plan for locked
+    # weights either: a fused name matches no pattern, so if it absorbed a
+    # protected head the lock would be gone without a trace.
+    for name, decision in qmap.items():
+        if "fused_horizontal_linear" in name:
+            assert decision.scheme.value in allowed, (
+                f"fused layer {name!r} was planned {decision.scheme.value}; "
+                "the merged weights included precision-locked head weights "
+                f"(assignment: {assignment})"
+            )
+
+
+def test_horizontal_fusion_never_merges_protected_siblings() -> None:
+    """MKT-230: a protection-locked sibling is never merged into a fused name."""
+    torch.manual_seed(121)
+
+    class M(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.action_head = nn.Linear(16, 8)
+            self.pose_head = nn.Linear(16, 8)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.action_head(x) + self.pose_head(x)
+
+    model = M().eval()
+    gm = fx.symbolic_trace(model)
+    x = torch.randn(4, 16)
+    with torch.no_grad():
+        ref = gm(x)
+
+    assert fuse_horizontal_linears(gm, protected_module_patterns=("action_head", "pose_head")) == []
+    # Both heads survive under their own (protected) names with exact numerics.
+    assert hasattr(gm, "action_head") and hasattr(gm, "pose_head")
+    assert not any("fused_horizontal_linear" in name for name, _ in gm.named_modules())
+    with torch.no_grad():
+        assert torch.equal(ref, gm(x))
+
+
+def test_horizontal_fusion_fuses_unprotected_siblings_of_a_protected_one() -> None:
+    """MKT-230: in a mixed group only the unprotected siblings fuse."""
+    torch.manual_seed(122)
+
+    class M(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.action_head = nn.Linear(16, 8)
+            self.q_proj = nn.Linear(16, 8)
+            self.k_proj = nn.Linear(16, 8, bias=False)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.action_head(x) + self.q_proj(x) + self.k_proj(x)
+
+    model = M().eval()
+    gm = fx.symbolic_trace(model)
+    x = torch.randn(4, 16)
+    with torch.no_grad():
+        ref = gm(x)
+
+    events = fuse_horizontal_linears(gm, protected_module_patterns=("action_head",))
+    assert [event.rule_name for event in events] == ["sibling_linear_fusion"]
+    # The locked head kept its name; the unprotected pair fused.
+    assert hasattr(gm, "action_head")
+    assert not hasattr(gm, "q_proj") and not hasattr(gm, "k_proj")
+    fused = gm.fused_horizontal_linear_0
+    assert fused.out_features == 16 and fused.weight.shape == (16, 16)
+    with torch.no_grad():
+        assert torch.allclose(ref, gm(x), atol=1e-6)
 
 
 def test_identity_removal_and_slice_elision() -> None:
