@@ -293,3 +293,46 @@ def test_unwrap_exported_program_builds_out_of_order_module_paths() -> None:
 
     gm = _unwrap_exported_program(fake)  # type: ignore[arg-type]
     assert hasattr(gm, "deep") and hasattr(gm.deep, "inner")
+
+
+def test_unwrap_exported_program_preserves_lifted_constants() -> None:
+    """Inline torch.tensor(...) constants in ep.constants survive unwrapping."""
+
+    class _SubWithConst(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x + torch.tensor([1.0, 2.0, 3.0, 4.0])
+
+    class _OuterWithConst(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.sub = _SubWithConst()
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.sub(x) * torch.tensor(2.0)
+
+    model = _OuterWithConst().eval()
+    x = torch.randn(3, 4)
+    ep = torch.export.export(model, (x,))
+    assert ep.constants, "expected torch.export to lift inline tensor constants"
+
+    gm = ingest_model(ep)
+    with torch.no_grad():
+        assert torch.allclose(model(x), gm(x), atol=1e-6)
+    # Storage is shared (CoW) and every lifted constant resolves on gm.
+    for const_name, const_val in ep.constants.items():
+        if isinstance(const_val, torch.Tensor):
+            resolved = gm.get_buffer(const_name)
+            assert resolved.data_ptr() == const_val.data_ptr()
+
+    # Non-tensor constants in ep.constants are also preserved.
+    from markat.frontend.ingest import _unwrap_exported_program
+
+    graph = fx.Graph()
+    attr = graph.get_attr("nested.meta_const")
+    graph.output(attr)
+    fake = _FakeExportedProgram(_OutOfOrderGraphModule(graph))
+    fake.constants = {"nested.meta_const": 42}  # type: ignore[attr-defined]
+    fake_gm = _unwrap_exported_program(fake)  # type: ignore[arg-type]
+    assert fake_gm.nested.meta_const == 42
+
+

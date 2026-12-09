@@ -208,6 +208,22 @@ def _unwrap_exported_program(ep: torch.export.ExportedProgram) -> fx.GraphModule
         # clone, not a storage clone, and must treat it as read-only.
         curr.register_buffer(parts[-1], buf.detach())
 
+    # Lifted inline tensor constants (e.g. torch.tensor(...) inside forward())
+    # live in ep.constants rather than named_parameters() or named_buffers(),
+    # yet get_attr nodes in ep.module().graph target their dotted paths.
+    for name, const in (getattr(ep, "constants", None) or {}).items():
+        parts = name.split(".")
+        curr = root
+        for p in parts[:-1]:
+            if not hasattr(curr, p):
+                setattr(curr, p, nn.Module())
+            curr = getattr(curr, p)
+        if not hasattr(curr, parts[-1]):
+            if isinstance(const, torch.Tensor):
+                curr.register_buffer(parts[-1], const.detach(), persistent=False)
+            else:
+                setattr(curr, parts[-1], const)
+
     for name, submod in ep_gm.named_modules():
         if not name or name == "_guards_fn":
             continue
