@@ -271,3 +271,407 @@ def test_fold_norms_skips_batchnorm_calls_without_a_node_input() -> None:
 
     assert fold_affine_norms(gm) == []
     assert isinstance(gm.get_submodule("bn"), nn.BatchNorm2d)
+
+
+def test_fold_affine_norms_handles_exported_aten_linear_conv_bn_and_layernorm() -> None:
+    """Exported ATen linear/conv+batch_norm and layer_norm+linear fold cleanly."""
+    from markat.frontend.ingest import ingest_model
+    from markat.frontend.metadata import propagate_metadata
+
+    class _ExportedNorms(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.lin = nn.Linear(8, 16, bias=False)
+            self.bn1 = nn.BatchNorm1d(16)
+            self.ln = nn.LayerNorm(16, eps=1e-6)
+            self.head_a = nn.Linear(16, 4)
+            self.head_b = nn.Linear(16, 6, bias=False)
+            self.conv = nn.Conv2d(3, 8, 3, padding=1)
+            self.bn2 = nn.BatchNorm2d(8)
+
+        def forward(self, x: torch.Tensor, img: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            h = self.ln(self.bn1(self.lin(x)))
+            return self.head_a(h), self.head_b(h), self.bn2(self.conv(img))
+
+    torch.manual_seed(199)
+    model = _ExportedNorms().eval()
+    # Non-trivial BN stats so folding math is meaningfully exercised.
+    with torch.no_grad():
+        model.bn1.running_mean.normal_()
+        model.bn1.running_var.uniform_(0.5, 2.0)
+        model.bn1.weight.uniform_(0.5, 1.5)
+        model.bn1.bias.normal_()
+        model.bn2.running_mean.normal_()
+        model.bn2.running_var.uniform_(0.5, 2.0)
+        model.ln.weight.uniform_(0.5, 1.5)
+        model.ln.bias.normal_()
+
+    orig_lin_w = model.lin.weight.detach().clone()
+    orig_conv_w = model.conv.weight.detach().clone()
+
+    x = torch.randn(4, 8)
+    img = torch.randn(2, 3, 6, 6)
+    gm = ingest_model(model, (x, img), frontend="export")
+    propagate_metadata(gm, (x, img))
+
+    events = fold_affine_norms(gm)
+    rules = {e.rule_name for e in events}
+    assert {"linear_bn_fusion", "conv_bn_fusion", "layernorm_affine_absorption"} <= rules
+
+    # Both BatchNorm calls are eliminated and the LayerNorm lost its affine weights.
+    bn_nodes = [
+        n
+        for n in gm.graph.nodes
+        if n.op == "call_function" and n.target is torch.ops.aten.batch_norm.default
+    ]
+    assert bn_nodes == []
+    ln_nodes = [
+        n
+        for n in gm.graph.nodes
+        if n.op == "call_function" and n.target is torch.ops.aten.layer_norm.default
+    ]
+    assert len(ln_nodes) == 1
+    assert ln_nodes[0].args[2] is None and ln_nodes[0].args[3] is None
+
+    # Original caller-owned storage was NOT mutated.
+    assert torch.equal(model.lin.weight, orig_lin_w)
+    assert torch.equal(model.conv.weight, orig_conv_w)
+
+    with torch.no_grad():
+        exp_a, exp_b, exp_c = model(x, img)
+        got_a, got_b, got_c = gm(x, img)
+        assert torch.allclose(exp_a, got_a, atol=1e-5)
+        assert torch.allclose(exp_b, got_b, atol=1e-5)
+        assert torch.allclose(exp_c, got_c, atol=1e-5)
+
+
+def test_fold_functional_norms_handles_f_batch_norm_and_guards_training_or_3d() -> None:
+    """F.batch_norm folds when eval+2D, and refuses training=True or 3D linear inputs."""
+    import torch.nn.functional as F
+
+    from markat.frontend.metadata import propagate_metadata
+
+    class _FuncLinearBN(nn.Module):
+        def __init__(self, training_bn: bool) -> None:
+            super().__init__()
+            self.training_bn = training_bn
+            self.register_buffer("w", torch.randn(8, 4))
+            self.register_buffer("rm", torch.randn(8))
+            self.register_buffer("rv", torch.rand(8) + 0.5)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            y = F.linear(x, self.w)
+            return F.batch_norm(y, self.rm, self.rv, training=self.training_bn, eps=1e-5)
+
+    torch.manual_seed(200)
+    x2d = torch.randn(3, 4)
+    eval_mod = _FuncLinearBN(training_bn=False).eval()
+    gm_eval = fx.symbolic_trace(eval_mod)
+    propagate_metadata(gm_eval, (x2d,))
+    events = fold_affine_norms(gm_eval)
+    assert [e.rule_name for e in events] == ["linear_bn_fusion"]
+    with torch.no_grad():
+        assert torch.allclose(eval_mod(x2d), gm_eval(x2d), atol=1e-5)
+
+    # training=True must NOT be folded.
+    gm_train = fx.symbolic_trace(_FuncLinearBN(training_bn=True).eval())
+    propagate_metadata(gm_train, (x2d,))
+    assert fold_affine_norms(gm_train) == []
+
+    # 3D output from Linear + BatchNorm1d must NOT be folded.
+    gm_3d = fx.symbolic_trace(_FuncLinearBN(training_bn=False).eval())
+    propagate_metadata(gm_3d, (torch.randn(2, 8, 4),))
+    assert fold_affine_norms(gm_3d) == []
+
+
+def test_fold_functional_conv1d_conv2d_conv3d_batch_norm_variants() -> None:
+    """F.conv1d/2d/3d + eval-mode F.batch_norm folds for every conv dimensionality.
+
+    Exercises kwarg-bias conv spellings, bias-free convs, affine-free BatchNorm
+    (scale-only), and per-conv eps variants.
+    """
+    import torch.nn.functional as F
+
+    from markat.frontend.metadata import propagate_metadata
+
+    class _FuncConvBanks(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.register_buffer("c1w", torch.randn(6, 4, 3))
+            self.register_buffer("c1b", torch.randn(6))
+            self.register_buffer("rm1", torch.randn(6))
+            self.register_buffer("rv1", torch.rand(6) + 0.5)
+            self.register_buffer("c2w", torch.randn(8, 3, 3, 3))
+            self.register_buffer("g2", torch.rand(8) + 0.5)
+            self.register_buffer("rm2", torch.randn(8))
+            self.register_buffer("rv2", torch.rand(8) + 0.5)
+            self.register_buffer("c3w", torch.randn(5, 7, 3, 3, 3))
+            self.register_buffer("c3b", torch.randn(5))
+            self.register_buffer("rm3", torch.randn(5))
+            self.register_buffer("rv3", torch.rand(5) + 0.5)
+
+        def forward(self, a: torch.Tensor, img: torch.Tensor, vol: torch.Tensor):
+            # Kwarg bias + kwarg eps variant.
+            y1 = F.conv1d(a, self.c1w, bias=self.c1b, padding=1)
+            y1 = F.batch_norm(y1, self.rm1, self.rv1, training=False, eps=1e-3)
+            # Positional None bias + scale-only (no-shift) BatchNorm variant.
+            y2 = F.conv2d(img, self.c2w, None, padding=1)
+            y2 = F.batch_norm(
+                y2, self.rm2, self.rv2, weight=self.g2, bias=None, training=False, eps=1e-5
+            )
+            y3 = F.conv3d(vol, self.c3w, bias=self.c3b, padding=1)
+            y3 = F.batch_norm(y3, self.rm3, self.rv3, training=False, eps=1e-4)
+            return y1, y2, y3
+
+    torch.manual_seed(201)
+    model = _FuncConvBanks()
+    a = torch.randn(2, 4, 9)
+    img = torch.randn(2, 3, 7, 7)
+    vol = torch.randn(2, 7, 5, 5, 5)
+    orig_c1w = model.c1w.detach().clone()
+    orig_c3w = model.c3w.detach().clone()
+
+    gm = fx.symbolic_trace(model)
+    propagate_metadata(gm, (a, img, vol))
+    events = fold_affine_norms(gm)
+    assert [e.rule_name for e in events] == [
+        "conv_bn_fusion",
+        "conv_bn_fusion",
+        "conv_bn_fusion",
+    ]
+
+    bn_nodes = [
+        n
+        for n in gm.graph.nodes
+        if n.op == "call_function" and n.target is F.batch_norm
+    ]
+    assert bn_nodes == []
+
+    # Caller-owned storage was not mutated.
+    assert torch.equal(model.c1w, orig_c1w)
+    assert torch.equal(model.c3w, orig_c3w)
+
+    with torch.no_grad():
+        exp = model(a, img, vol)
+        got = gm(a, img, vol)
+    for e, g in zip(exp, got):
+        assert torch.allclose(e, g, atol=1e-4)
+
+
+def test_fold_functional_linear_batch_norm_with_kwarg_bias() -> None:
+    """F.linear with kwarg bias + eval F.batch_norm folds into fresh fused buffers."""
+    import torch.nn.functional as F
+
+    from markat.frontend.metadata import propagate_metadata
+
+    class _FuncLinearBNKwarg(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.register_buffer("w", torch.randn(8, 4))
+            self.register_buffer("b", torch.randn(8))
+            self.register_buffer("rm", torch.randn(8))
+            self.register_buffer("rv", torch.rand(8) + 0.5)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            y = F.linear(x, self.w, bias=self.b)
+            return F.batch_norm(y, self.rm, self.rv, training=False, eps=1e-4)
+
+    torch.manual_seed(202)
+    x = torch.randn(3, 4)
+    model = _FuncLinearBNKwarg()
+    orig_w = model.w.detach().clone()
+
+    gm = fx.symbolic_trace(model)
+    propagate_metadata(gm, (x,))
+    events = fold_affine_norms(gm)
+    assert [e.rule_name for e in events] == ["linear_bn_fusion"]
+
+    bn_nodes = [
+        n
+        for n in gm.graph.nodes
+        if n.op == "call_function" and n.target is F.batch_norm
+    ]
+    assert bn_nodes == []
+    assert torch.equal(model.w, orig_w)
+
+    with torch.no_grad():
+        assert torch.allclose(model(x), gm(x), atol=1e-5)
+
+
+def test_fold_functional_layernorm_linear_absorbs_kwarg_affine() -> None:
+    """F.layer_norm kwargs affine is absorbed into kwarg-bias and bias-free Linears."""
+    import torch.nn.functional as F
+
+    class _FuncLNKwargs(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.register_buffer("ln_w", torch.randn(16))
+            self.register_buffer("ln_b", torch.randn(16))
+            self.register_buffer("h1w", torch.randn(4, 16))
+            self.register_buffer("h1b", torch.randn(4))
+            self.register_buffer("h2w", torch.randn(6, 16))
+
+        def forward(self, x: torch.Tensor):
+            n = F.layer_norm(x, (16,), weight=self.ln_w, bias=self.ln_b)
+            return F.linear(n, self.h1w, bias=self.h1b), F.linear(n, self.h2w)
+
+    torch.manual_seed(203)
+    x = torch.randn(2, 16)
+    model = _FuncLNKwargs()
+
+    gm = fx.symbolic_trace(model)
+    events = fold_affine_norms(gm)
+    assert [e.rule_name for e in events] == ["layernorm_affine_absorption"]
+
+    ln_node = next(n for n in gm.graph.nodes if n.target is F.layer_norm)
+    # Affine args were neutralised and the kwargs spelling was cleaned up.
+    assert ln_node.args[2] is None and ln_node.args[3] is None
+    assert "weight" not in ln_node.kwargs and "bias" not in ln_node.kwargs
+
+    with torch.no_grad():
+        exp = model(x)
+        got = gm(x)
+    for e, g in zip(exp, got):
+        assert torch.allclose(e, g, atol=1e-5)
+
+
+def test_fold_functional_norms_guards_malformed_batch_norm_nodes() -> None:
+    """Malformed BatchNorm call shapes are refused without raising or folding."""
+    import torch.nn.functional as F
+
+    aten_bn = torch.ops.aten.batch_norm.default
+
+    g = fx.Graph()
+    x = g.placeholder("x")
+    rm = g.get_attr("rm")
+    rv = g.get_attr("rv")
+
+    # ATen batch_norm with too few positional args (no eps): refused.
+    g.call_function(aten_bn, args=(x, None, None, rm, rv, False))
+    # F.batch_norm with too few positional args: refused.
+    g.call_function(F.batch_norm, args=(x, rm))
+    # Non-numeric eps: refused.
+    g.call_function(aten_bn, args=(x, None, None, rm, rv, False, None, None))
+    # Running stats resolved from a placeholder (non-static): refused.
+    g.call_function(aten_bn, args=(x, None, None, x, rv, False, None, 1e-5))
+    # BN weight resolved from a placeholder (non-static): refused.
+    g.call_function(aten_bn, args=(x, x, None, rm, rv, False, None, 1e-5))
+    # Producer is not a functional conv/linear: refused.
+    y = g.call_function(torch.relu, args=(x,))
+    g.call_function(aten_bn, args=(y, None, None, rm, rv, False, None, 1e-5))
+    # Linear producer whose weight is a placeholder (non-static): refused.
+    y2 = g.call_function(F.linear, args=(x, x))
+    g.call_function(aten_bn, args=(y2, None, None, rm, rv, False, None, 1e-5))
+    g.output(x)
+
+    root = nn.Module()
+    root.register_buffer("rm", torch.randn(8))
+    root.register_buffer("rv", torch.rand(8) + 0.5)
+    gm = fx.GraphModule(root, g)
+
+    assert fold_affine_norms(gm) == []
+    # Nothing was folded away: all six ATen calls and the F.batch_norm call remain.
+    bn_nodes = [n for n in gm.graph.nodes if n.target is aten_bn]
+    assert len(bn_nodes) == 6
+    f_bn_nodes = [n for n in gm.graph.nodes if n.target is F.batch_norm]
+    assert len(f_bn_nodes) == 1
+
+
+def test_fold_functional_norms_skip_rewrites_disables_functional_folds() -> None:
+    """Bisect skip_rewrites keys disable each functional fold rule individually."""
+    import torch.nn.functional as F
+
+    class _FuncAllRules(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.register_buffer("conv_w", torch.randn(8, 3, 3, 3))
+            self.register_buffer("conv_b", torch.randn(8))
+            self.register_buffer("bn_rm", torch.randn(8))
+            self.register_buffer("bn_rv", torch.rand(8) + 0.5)
+            self.register_buffer("lin_w", torch.randn(16, 8))
+            self.register_buffer("bn2_rm", torch.randn(16))
+            self.register_buffer("bn2_rv", torch.rand(16) + 0.5)
+            self.register_buffer("ln_w", torch.randn(16))
+            self.register_buffer("ln_b", torch.randn(16))
+            self.register_buffer("head_w", torch.randn(4, 16))
+            self.register_buffer("head_b", torch.randn(4))
+
+        def forward(self, img: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+            c = F.conv2d(img, self.conv_w, bias=self.conv_b, padding=1)
+            c = F.batch_norm(c, self.bn_rm, self.bn_rv, training=False, eps=1e-5)
+            h = F.linear(x, self.lin_w)
+            h = F.batch_norm(h, self.bn2_rm, self.bn2_rv, training=False, eps=1e-5)
+            n = F.layer_norm(h, (16,), weight=self.ln_w, bias=self.ln_b)
+            return F.linear(n, self.head_w, bias=self.head_b)
+
+    torch.manual_seed(204)
+    img = torch.randn(2, 3, 6, 6)
+    x = torch.randn(2, 8)
+
+    # Probe run collects the rewrite keys the pass allocates for this graph.
+    gm_probe = fx.symbolic_trace(_FuncAllRules())
+    probe_events = fold_affine_norms(gm_probe)
+    skip = {e.rewrite_id for e in probe_events}
+    assert {e.rule_name for e in probe_events} == {
+        "conv_bn_fusion",
+        "linear_bn_fusion",
+        "layernorm_affine_absorption",
+    }
+
+    # A fresh, identical trace with those keys disabled folds nothing.
+    gm = fx.symbolic_trace(_FuncAllRules())
+    assert fold_affine_norms(gm, skip_rewrites=skip) == []
+    bn_nodes = [
+        n
+        for n in gm.graph.nodes
+        if n.op == "call_function" and n.target is F.batch_norm
+    ]
+    assert len(bn_nodes) == 2
+
+
+def test_fold_functional_layernorm_guards_reject_ineligible_nodes() -> None:
+    """Functional LayerNorm absorption refuses malformed norms and non-Linear users."""
+    import torch.nn.functional as F
+
+    class _LNGuards(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.register_buffer("w4", torch.randn(4))
+            self.register_buffer("b4", torch.randn(4))
+            self.register_buffer("w8", torch.randn(8))
+            self.register_buffer("b8", torch.randn(8))
+
+        def forward(self, x: torch.Tensor, ln_w: torch.Tensor, lin_w: torch.Tensor):
+            # Multi-dim normalized_shape: refused.
+            a = F.layer_norm(x, (4, 4), self.w4, self.b4)
+            # Non-integer normalized dim: refused.
+            b = F.layer_norm(x, ("8",), self.w4, self.b4)
+            # Norm weight from a placeholder (non-static): refused.
+            c = F.layer_norm(x, (8,), ln_w)
+            # Gamma/beta shape mismatch with normalized_shape: refused.
+            d = F.layer_norm(x, (8,), self.w4, self.b4)
+            # No affine operands at all: nothing to absorb.
+            e = F.layer_norm(x, (8,))
+            # Consumer is not a functional Linear: refused.
+            f = torch.relu(F.layer_norm(x, (8,), self.w8, self.b8))
+            # Consumer Linear weight from a placeholder (non-static): refused.
+            g = F.linear(F.layer_norm(x, (8,), self.w8, self.b8), lin_w)
+            return a, b, c, d, e, f, g
+
+    gm = fx.symbolic_trace(_LNGuards())
+    assert fold_affine_norms(gm) == []
+    ln_nodes = [n for n in gm.graph.nodes if n.target is F.layer_norm]
+    assert len(ln_nodes) == 7
+    # Refusal never stripped affine operands: exactly one node (the affine-free
+    # F.layer_norm(x, (8,)) guard) has no weight/bias anywhere.
+    def _has_affine(n: fx.Node) -> bool:
+        arg_w = n.args[2] if len(n.args) >= 3 else None
+        arg_b = n.args[3] if len(n.args) >= 4 else None
+        kw_w = n.kwargs.get("weight")
+        kw_b = n.kwargs.get("bias")
+        return any(t is not None for t in (arg_w, arg_b, kw_w, kw_b))
+
+    without_affine = [n for n in ln_nodes if not _has_affine(n)]
+    assert len(without_affine) == 1
+    assert without_affine[0].args[1] == (8,)
+

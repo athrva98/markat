@@ -13,7 +13,12 @@ import torch
 import torch.fx as fx
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.nn.utils.fusion import fuse_conv_bn_eval, fuse_linear_bn_eval
+from torch.nn.utils.fusion import (
+    fuse_conv_bn_eval,
+    fuse_conv_bn_weights,
+    fuse_linear_bn_eval,
+    fuse_linear_bn_weights,
+)
 
 from markat.diagnostics.provenance import next_rewrite_key
 from markat.egraph.pass_runner import _cleanup_unused_submodules_and_buffers
@@ -28,6 +33,22 @@ _CONV_OR_LINEAR_TYPES = (
     nn.Conv2d,
     nn.Conv3d,
     nn.ConvTranspose2d,
+)
+_ATEN_LINEAR = getattr(getattr(torch.ops.aten, "linear", None), "default", None)
+_ATEN_CONV1D = getattr(getattr(torch.ops.aten, "conv1d", None), "default", None)
+_ATEN_CONV2D = getattr(getattr(torch.ops.aten, "conv2d", None), "default", None)
+_ATEN_CONV3D = getattr(getattr(torch.ops.aten, "conv3d", None), "default", None)
+_ATEN_BATCH_NORM = getattr(getattr(torch.ops.aten, "batch_norm", None), "default", None)
+_ATEN_LAYER_NORM = getattr(getattr(torch.ops.aten, "layer_norm", None), "default", None)
+
+_FUNC_LINEAR_TARGETS = frozenset(t for t in (F.linear, _ATEN_LINEAR) if t is not None)
+_FUNC_CONV_TARGETS = frozenset(
+    t
+    for t in (F.conv1d, F.conv2d, F.conv3d, _ATEN_CONV1D, _ATEN_CONV2D, _ATEN_CONV3D)
+    if t is not None
+)
+_FUNC_LAYER_NORM_TARGETS = frozenset(
+    t for t in (F.layer_norm, _ATEN_LAYER_NORM) if t is not None
 )
 
 
@@ -492,6 +513,268 @@ def _fold_per_channel_affine(
     )
 
 
+def _register_fused_tensor(
+    gm: fx.GraphModule, before_node: fx.Node, prefix: str, tensor: torch.Tensor
+) -> fx.Node:
+    """Register a fresh buffer for a fused weight/bias without mutating existing storage."""
+    idx = 0
+    while hasattr(gm, f"{prefix}_{idx}"):
+        idx += 1
+    bname = f"{prefix}_{idx}"
+    gm.register_buffer(bname, tensor.detach().clone().contiguous())
+    with gm.graph.inserting_before(before_node):
+        attr_node = gm.graph.get_attr(bname)
+        attr_node.meta["markat_shape"] = tuple(tensor.shape)
+        attr_node.meta["markat_dtype"] = tensor.dtype
+        attr_node.meta["is_static_const"] = True
+    return attr_node
+
+
+def _replace_func_weight_bias(
+    gm: fx.GraphModule, node: fx.Node, fused_w: torch.Tensor, fused_b: torch.Tensor
+) -> None:
+    """Point a functional linear/conv call at fresh fused weight and bias buffers."""
+    w_attr = _register_fused_tensor(gm, node, "_markat_fused_weight", fused_w)
+    b_attr = _register_fused_tensor(gm, node, "_markat_fused_bias", fused_b)
+    new_args = list(node.args)
+    new_args[1] = w_attr
+    if len(new_args) >= 3:
+        new_args[2] = b_attr
+    else:
+        new_args.append(b_attr)
+    node.args = tuple(new_args)
+    if "bias" in node.kwargs:
+        new_kwargs = dict(node.kwargs)
+        new_kwargs.pop("bias")
+        node.kwargs = new_kwargs
+
+
+def _parse_functional_bn(
+    gm: fx.GraphModule, node: fx.Node
+) -> tuple[
+    fx.Node,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor,
+    torch.Tensor,
+    float,
+] | None:
+    """Extract static eval-mode BatchNorm parameters from an ATen or F.batch_norm call."""
+    if node.op != "call_function":
+        return None
+    if node.target is _ATEN_BATCH_NORM:
+        if len(node.args) < 8:
+            return None
+        inp, w_arg, b_arg, rm_arg, rv_arg, training, _momentum, eps = node.args[:8]
+    elif node.target is F.batch_norm:
+        if len(node.args) < 3:
+            return None
+        inp, rm_arg, rv_arg = node.args[0], node.args[1], node.args[2]
+        w_arg = node.args[3] if len(node.args) >= 4 else node.kwargs.get("weight")
+        b_arg = node.args[4] if len(node.args) >= 5 else node.kwargs.get("bias")
+        training = node.args[5] if len(node.args) >= 6 else node.kwargs.get("training", False)
+        eps = node.args[7] if len(node.args) >= 8 else node.kwargs.get("eps", 1e-5)
+    else:
+        return None
+
+    if not isinstance(inp, fx.Node) or training is not False:
+        return None
+    if isinstance(eps, bool) or not isinstance(eps, (int, float)):
+        return None
+    rm = _static_tensor(gm, rm_arg)
+    rv = _static_tensor(gm, rv_arg)
+    if rm is None or rv is None or rm.is_meta or rv.is_meta:
+        return None
+    w = None if w_arg is None else _static_tensor(gm, w_arg)
+    b = None if b_arg is None else _static_tensor(gm, b_arg)
+    if (w_arg is not None and (w is None or w.is_meta)) or (
+        b_arg is not None and (b is None or b.is_meta)
+    ):
+        return None
+    return inp, w, b, rm, rv, float(eps)
+
+
+def _fold_functional_norms(
+    gm: fx.GraphModule, skip_rewrites: set[str] | None
+) -> list[RewriteEvent]:
+    """Fold ATen/functional Conv/Linear+BatchNorm and LayerNorm+Linear from torch.export."""
+    events: list[RewriteEvent] = []
+
+    # 1. Functional/ATen Conv/Linear + eval-mode BatchNorm
+    for node in list(gm.graph.nodes):
+        parsed = _parse_functional_bn(gm, node)
+        if parsed is None:
+            continue
+        prev, bn_w, bn_b, bn_rm, bn_rv, eps = parsed
+        if (
+            prev.op != "call_function"
+            or len(prev.users) != 1
+            or len(prev.args) < 2
+            or (
+                prev.target not in _FUNC_CONV_TARGETS
+                and prev.target not in _FUNC_LINEAR_TARGETS
+            )
+        ):
+            continue
+        w = _static_tensor(gm, prev.args[1])
+        b_arg = prev.args[2] if len(prev.args) >= 3 else prev.kwargs.get("bias")
+        b = None if b_arg is None else _static_tensor(gm, b_arg)
+        if (
+            w is None
+            or w.is_meta
+            or (b_arg is not None and (b is None or b.is_meta))
+            or w.device != bn_rm.device
+            or bn_rm.shape != (w.shape[0],)
+        ):
+            continue
+
+        if prev.target in _FUNC_CONV_TARGETS:
+            key = next_rewrite_key(gm, "affine_folding", "conv_bn_fusion")
+            if skip_rewrites and key in skip_rewrites:
+                continue
+            lineage_raw = node.meta.get("markat_lineage")
+            carried = (lineage_raw,) if lineage_raw is not None else ()
+            with torch.no_grad():
+                fused_w, fused_b = fuse_conv_bn_weights(
+                    w, b, bn_rm, bn_rv, eps, bn_w, bn_b
+                )
+            _replace_func_weight_bias(gm, prev, fused_w, fused_b)
+            node.replace_all_uses_with(prev)
+            events.append(
+                RewriteEvent(
+                    phase="affine_folding",
+                    rule_name="conv_bn_fusion",
+                    description=f"Folded functional BatchNorm {node.name} into {prev.name}",
+                    rewrite_id=key,
+                    target_nodes=(prev.name,),
+                    carried_lineage=carried,
+                )
+            )
+        else:
+            prev_shape = prev.meta.get("markat_shape")
+            if prev_shape is not None and len(prev_shape) != 2:
+                continue
+            key = next_rewrite_key(gm, "affine_folding", "linear_bn_fusion")
+            if skip_rewrites and key in skip_rewrites:
+                continue
+            lineage_raw = node.meta.get("markat_lineage")
+            carried = (lineage_raw,) if lineage_raw is not None else ()
+            bn_w_eff = bn_w if bn_w is not None else torch.ones_like(bn_rm)
+            bn_b_eff = bn_b if bn_b is not None else torch.zeros_like(bn_rm)
+            with torch.no_grad():
+                fused_w, fused_b = fuse_linear_bn_weights(
+                    w, b, bn_rm, bn_rv, eps, bn_w_eff, bn_b_eff
+                )
+            _replace_func_weight_bias(gm, prev, fused_w, fused_b)
+            node.replace_all_uses_with(prev)
+            events.append(
+                RewriteEvent(
+                    phase="affine_folding",
+                    rule_name="linear_bn_fusion",
+                    description=f"Folded functional BatchNorm {node.name} into {prev.name}",
+                    rewrite_id=key,
+                    target_nodes=(prev.name,),
+                    carried_lineage=carried,
+                )
+            )
+
+    # 2. Functional/ATen LayerNorm affine absorption into exclusively-Linear consumers
+    for node in list(gm.graph.nodes):
+        if (
+            node.op != "call_function"
+            or node.target not in _FUNC_LAYER_NORM_TARGETS
+            or not node.users
+            or len(node.args) < 2
+        ):
+            continue
+        norm_shape = node.args[1]
+        if not isinstance(norm_shape, (list, tuple)) or len(norm_shape) != 1:
+            continue
+        d_norm = norm_shape[0]
+        if isinstance(d_norm, bool) or not isinstance(d_norm, int):
+            continue
+        w_arg = node.args[2] if len(node.args) >= 3 else node.kwargs.get("weight")
+        b_arg = node.args[3] if len(node.args) >= 4 else node.kwargs.get("bias")
+        if w_arg is None and b_arg is None:
+            continue
+        ln_w = None if w_arg is None else _static_tensor(gm, w_arg)
+        ln_b = None if b_arg is None else _static_tensor(gm, b_arg)
+        if (w_arg is not None and (ln_w is None or ln_w.is_meta)) or (
+            b_arg is not None and (ln_b is None or ln_b.is_meta)
+        ):
+            continue
+        ref_t = ln_w if ln_w is not None else ln_b
+        assert ref_t is not None
+        gamma = ln_w if ln_w is not None else torch.ones(d_norm, dtype=ref_t.dtype, device=ref_t.device)
+        beta = ln_b if ln_b is not None else torch.zeros(d_norm, dtype=ref_t.dtype, device=ref_t.device)
+        if gamma.shape != (d_norm,) or beta.shape != (d_norm,):
+            continue
+
+        users = list(node.users.keys())
+        consumer_specs: list[tuple[fx.Node, torch.Tensor, torch.Tensor | None]] = []
+        eligible = True
+        for u in users:
+            if (
+                u.op != "call_function"
+                or u.target not in _FUNC_LINEAR_TARGETS
+                or len(u.args) < 2
+                or u.args[0] is not node
+            ):
+                eligible = False
+                break
+            uw = _static_tensor(gm, u.args[1])
+            ub_arg = u.args[2] if len(u.args) >= 3 else u.kwargs.get("bias")
+            ub = None if ub_arg is None else _static_tensor(gm, ub_arg)
+            if (
+                uw is None
+                or uw.is_meta
+                or uw.ndim != 2
+                or uw.shape[1] != d_norm
+                or uw.dtype != gamma.dtype
+                or uw.device != gamma.device
+                or (ub_arg is not None and (ub is None or ub.is_meta))
+            ):
+                eligible = False
+                break
+            consumer_specs.append((u, uw, ub))
+        if not eligible or not consumer_specs:
+            continue
+
+        key = next_rewrite_key(gm, "affine_folding", "layernorm_affine_absorption")
+        if skip_rewrites and key in skip_rewrites:
+            continue
+
+        with torch.no_grad():
+            for u, uw, ub in consumer_specs:
+                w_new = uw * gamma.unsqueeze(0)
+                b_shift = torch.matmul(uw, beta)
+                b_new = ub + b_shift if ub is not None else b_shift
+                _replace_func_weight_bias(gm, u, w_new, b_new)
+
+        new_args = (node.args[0], node.args[1], None, None, *node.args[4:])
+        node.args = new_args
+        if "weight" in node.kwargs or "bias" in node.kwargs:
+            new_kwargs = dict(node.kwargs)
+            new_kwargs.pop("weight", None)
+            new_kwargs.pop("bias", None)
+            node.kwargs = new_kwargs
+
+        events.append(
+            RewriteEvent(
+                phase="affine_folding",
+                rule_name="layernorm_affine_absorption",
+                description=(
+                    f"Absorbed affine scale/shift of functional LayerNorm {node.name} "
+                    f"into {len(consumer_specs)} downstream Linear call(s)"
+                ),
+                rewrite_id=key,
+                target_nodes=(node.name, *(u.name for u, _, _ in consumer_specs)),
+            )
+        )
+
+    return events
+
+
 def fold_affine_norms(
     gm: fx.GraphModule, skip_rewrites: set[str] | None = None
 ) -> list[RewriteEvent]:
@@ -732,6 +1015,9 @@ def fold_affine_norms(
                 ),
             )
         )
+
+    # 3b. Functional/ATen Conv/Linear+BatchNorm and LayerNorm+Linear (torch.export)
+    events.extend(_fold_functional_norms(gm, skip_rewrites))
 
     # 4. Static per-channel Mul/Add chains into a preceding Conv1d/2d/3d,
     #    ConvTranspose2d, or Linear. Remove nodes made dead by the norm fusions
