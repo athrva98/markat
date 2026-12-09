@@ -14,22 +14,36 @@ component norms are LayerNorms) the stream writers fold the rotated mean project
 (``P_y = Q^T P Q`` zeroes stream channel 0 for the Sylvester order) and each LayerNorm is swapped to a bare
 ``RMSNorm`` with gain/bias fused into adjacent weights; all-RMSNorm components need no projection, mixed ones
 skip by name. ``Q`` exists only for power-of-two stream dimensions (others skip, never approximate); the fusion
-is a pure pre-pass inserting no operator — no FastWalshHadamard kernel (slice 2).
+is a pure pre-pass inserting no operator.
+
+Slice 2 (``enable_fwht_insertion``): a stream that crosses an elementwise nonlinearity between blocks
+(``F.gelu``/``F.silu``/``torch.relu``) no longer forces a skip — the pass inserts an ``(FWHT, FWHT)``
+counter-rotation pair around each nonlinearity (the Sylvester matrix is symmetric orthonormal, hence exactly
+self-inverse: the nonlinearity still computes unchanged original-basis values and the folded consumers keep the
+rotated basis), gated on a measured static-INT8 end-to-end SQNR gain exceeding ``fwht_min_sqnr_gain_db`` on the
+calibration batches (deterministic, never wall-clock). Insertion requires all-RMSNorm components (the
+LayerNorm mean-centering projection ``P`` folded into writers cannot pass through a nonlinearity) and
+``dim >= 4`` (the dim-2 fold matrix is sign-adjusted, not the symmetric butterfly matrix).
 """
 
 from __future__ import annotations
 
-import math, operator
+import copy, math, operator
+from typing import Any
 
 import torch
 import torch.fx as fx
 import torch.nn as nn
 import torch.nn.functional as F
 
+from markat.calibration.profiler import CalibrationProfiler, _extract_primary_tensor
+from markat.config import QuantScheme
 from markat.diagnostics.provenance import next_rewrite_key
+from markat.fwht import FastWalshHadamard
 from markat.passes.folding import _set_submodule
+from markat.quantization.ops import build_quantized_module
 from markat.quantization.smoothing import _materialize_owned
-from markat.report import RewriteEvent
+from markat.report import FidelityMetrics, RewriteEvent
 
 _EMBEDDER_TYPES = (nn.Linear, nn.Conv2d, nn.Embedding)
 _NORM_TYPES = (nn.LayerNorm, nn.RMSNorm)
@@ -41,6 +55,12 @@ _CORE_FUNCTIONS = _HEAD_FUNCTIONS | frozenset({
     operator.getitem, operator.add, operator.mul, torch.add, getattr, F.gelu, F.silu, F.relu, torch.relu,
     torch.sigmoid, torch.softmax, F.softmax, torch.matmul, torch.mul, torch.split, torch.chunk,
 })
+# Elementwise nonlinearities that may sit ON the residual stream between blocks. Folding
+# through them is impossible (a nonlinearity is not rotation-invariant); with insertion
+# enabled they are wrapped in FWHT counter-rotation pairs instead of skipping the
+# component. Functional spellings only, matching the _CORE_FUNCTIONS convention;
+# module-spelled activations stay opaque this slice.
+_STREAM_NONLINEAR_FUNCTIONS = frozenset({F.gelu, F.silu, torch.relu})
 
 def build_sylvester_hadamard(dim: int, device: torch.device | None = None, dtype: torch.dtype = torch.float32):
     """Build the exact orthonormal Sylvester Walsh-Hadamard matrix (``Q^T Q = I``).
@@ -138,11 +158,45 @@ def _anchored_heads(gm: fx.GraphModule, modules: dict[str, nn.Module]):
             results.append((node, heads))
     return results, rejected_anchors
 
-def _identify_component(gm: fx.GraphModule, anchor: fx.Node, modules: dict[str, nn.Module], heads: list[fx.Node]):
+def _absorb_stream_nonlinearities(
+    cur: fx.Node | None, boundary: tuple[fx.Node, ...]
+) -> tuple[fx.Node | None, tuple[fx.Node, ...], list[fx.Node], str | None]:
+    """Walk a run of stream-nonlinearity nodes backward, extending the boundary path.
+
+    Every user of every absorbed node must already be in the stream boundary —
+    the anchor, a previously absorbed nonlinearity of the run, or the
+    (norm_node, residual add) pair of the block just above it. A consumer
+    outside the boundary (a raw graph-output edge, or a mid-graph tap like an
+    aux head) would be silently re-based by the inserted counter-rotation
+    while reading original-basis values, so any such user refuses the anchor
+    (a non-``None`` reason). A non-node input is likewise not a stream
+    boundary.
+    """
+    absorbed: list[fx.Node] = []
+    while isinstance(cur, fx.Node) and cur.op == "call_function" and cur.target in _STREAM_NONLINEAR_FUNCTIONS:
+        if not cur.args or not isinstance(cur.args[0], fx.Node) or any(u not in boundary for u in cur.users):
+            return None, boundary, [], "unsupported_stream_consumer"
+        absorbed.append(cur)
+        boundary = (*boundary, cur)
+        cur = cur.args[0]
+    return cur, boundary, absorbed, None
+
+
+def _identify_component(
+    gm: fx.GraphModule, anchor: fx.Node, modules: dict[str, nn.Module], heads: list[fx.Node],
+    accept_nonlinear: bool = False,
+):
     dim = _norm_width(modules[str(anchor.target)])
     by_target = {str(n.target): n for n in gm.graph.nodes if n.op == "call_module"}
-    blocks, cur, chain = [], anchor.args[0], None
+    blocks, cur = [], anchor.args[0]
     kinds = {type(modules[str(anchor.target)])}
+    boundary: tuple[fx.Node, ...] = (anchor,)
+    boundaries: list[fx.Node] = []
+    if accept_nonlinear:
+        cur, boundary, absorbed, reason = _absorb_stream_nonlinearities(cur, boundary)
+        if reason is not None:
+            return anchor.name, reason
+        boundaries.extend(absorbed)
     while isinstance(cur, fx.Node) and cur.op == "call_function" and cur.target in (operator.add, torch.add):
         writer = carry = norm = w_ins = None
         reason = None
@@ -163,20 +217,25 @@ def _identify_component(gm: fx.GraphModule, anchor: fx.Node, modules: dict[str, 
         norm_node = by_target[norm]
         if norm_node.args[0] is not carry or any(u not in w_ins for u in norm_node.users):
             return norm, "unsupported_stream_consumer"
-        boundary = (anchor,) if chain is None else chain
         if any(u not in boundary for u in cur.users) or any(u not in (norm_node, cur) for u in carry.users):
             return anchor.name, "unsupported_stream_consumer"
         blocks.append((norm, w_ins, str(writer.target)))
         kinds.add(type(modules[norm]))
-        chain, cur = (norm_node, cur), carry
+        boundary = (*boundary, norm_node, cur)
+        cur = carry
+        if accept_nonlinear:
+            cur, boundary, absorbed, reason = _absorb_stream_nonlinearities(cur, boundary)
+            if reason is not None:
+                return anchor.name, reason
+            boundaries.extend(absorbed)
     source = _back_to_module(cur) if isinstance(cur, fx.Node) else None
     if source is None or not isinstance(modules[str(source.target)], _EMBEDDER_TYPES) or any(
-        u not in ((anchor,) if chain is None else chain) for u in cur.users
+        u not in boundary for u in cur.users
     ):
         return anchor.name, "unsupported_stream_source"
     if len(kinds) != 1:
         return anchor.name, "unsupported_norm_kind_mix"
-    return {"dim": dim, "blocks": blocks, "heads": heads, "emb": str(source.target),
+    return {"dim": dim, "blocks": blocks, "heads": heads, "emb": str(source.target), "boundaries": boundaries,
             "ln": issubclass(kinds.pop(), nn.LayerNorm)}
 
 def _fold(module: nn.Module, mat: torch.Tensor, beta: torch.Tensor | None = None, write: bool = False) -> None:
@@ -194,17 +253,33 @@ def _fold(module: nn.Module, mat: torch.Tensor, beta: torch.Tensor | None = None
             b = module.bias.detach().float()
             module.bias.copy_(((mat @ b) if write else (b if beta is None else b + w @ beta)).to(module.bias.dtype))
 
-def rotate_residual_streams(gm: fx.GraphModule, skip_rewrites: set[str] | None = None) -> tuple[list[dict], list[tuple[str, str]]]:
-    """Identify and conjugate every connected residual component; returns (components, skips) records."""
+def rotate_residual_streams(
+    gm: fx.GraphModule,
+    skip_rewrites: set[str] | None = None,
+    *,
+    enable_fwht_insertion: bool = False,
+    fwht_min_sqnr_gain_db: float = 3.0,
+    calibration_batches: list[tuple[Any, ...]] | None = None,
+    _force_insertion: bool = False,
+) -> tuple[list[dict], list[tuple[str, str]]]:
+    """Identify and conjugate every connected residual component; returns (components, skips) records.
+
+    With ``enable_fwht_insertion`` the identification also accepts components whose stream
+    crosses elementwise nonlinearities between blocks; each is measured against the
+    static-INT8 SQNR gate and its counter-rotation pairs inserted only when the measured
+    gain exceeds ``fwht_min_sqnr_gain_db``. ``_force_insertion`` bypasses the gate (the
+    gate's own with-rotation probe arm and the mutation tests use it).
+    """
     components, skips = [], []
     modules = dict(gm.named_modules())
     anchors, rejected = _anchored_heads(gm, modules)
     skips.extend((name, "unsupported_stream_consumer") for name in rejected)
+    graph_mutated = False
     for anchor, heads in anchors:
         key = next_rewrite_key(gm, "outlier_smoothing", "residual_stream_rotation")
         if skip_rewrites and key in skip_rewrites:
             continue
-        comp = _identify_component(gm, anchor, modules, heads)
+        comp = _identify_component(gm, anchor, modules, heads, accept_nonlinear=enable_fwht_insertion)
         if isinstance(comp, tuple):
             skips.append(comp); continue
         dim = comp["dim"]
@@ -235,6 +310,27 @@ def rotate_residual_streams(gm: fx.GraphModule, skip_rewrites: set[str] | None =
                     tied = True
         if tied:
             skips.append((anchor.name, "tied_weights_unsupported")); continue
+        gate_numbers: dict[str, float] | None = None
+        inserted_pairs = 0
+        if comp["boundaries"]:
+            if comp["ln"] or dim < 4:
+                # LayerNorm components fold the mean-centering projection P into the stream
+                # writers: an inserted FWHT pair undoes the rotation Q but not P, so the
+                # nonlinearity would see the stream shifted by the accumulated mean-part.
+                # dim < 4: the dim-2 fold matrix is sign-adjusted for det = +1, not the
+                # symmetric self-inverse matrix the FWHT butterfly implements.
+                skips.append((anchor.name, "fwht_mean_centering_blocks_insertion" if comp["ln"] else "fwht_dim_unsupported"))
+                continue
+            if not _force_insertion and calibration_batches is None:
+                skips.append((anchor.name, "fwht_gate_unmeasured")); continue
+            if not _force_insertion:
+                approved, without_db, with_db = _fwht_insertion_gate(
+                    gm, comp, fwht_min_sqnr_gain_db, calibration_batches
+                )
+                if not approved:
+                    skips.append((anchor.name, "fwht_gain_below_threshold")); continue
+                gate_numbers = {"sqnr_without_db": without_db, "sqnr_with_db": with_db}
+            inserted_pairs = _insert_fwht_pairs(gm, anchor.name, comp["boundaries"], dim)
         u = q.t() @ torch.ones(dim, device=q.device, dtype=q.dtype)
         eye = torch.eye(dim, device=q.device, dtype=q.dtype)
         write = ((eye - torch.outer(u, u) / dim) if comp["ln"] else eye) @ q.t()
@@ -258,22 +354,140 @@ def rotate_residual_streams(gm: fx.GraphModule, skip_rewrites: set[str] | None =
         components.append({
             "rewrite_id": key, "anchor": anchor.name, "stream_dim": dim, "blocks": len(comp["blocks"]),
             "layernorm_fusions": ln_fusions,
-            "fused_linears": sum(len(i) for _, i, _ in comp["blocks"]) + len(comp["blocks"]) + len(heads)})
+            "fused_linears": sum(len(i) for _, i, _ in comp["blocks"]) + len(comp["blocks"]) + len(heads),
+            "inserted_fwht": 2 * inserted_pairs, **(gate_numbers or {}),
+        })
+        graph_mutated = graph_mutated or inserted_pairs > 0
+    if graph_mutated:
+        gm.recompile()  # inserted call_module nodes are live only after recompile
     return components, skips
 
-def apply_residual_stream_rotations(gm: fx.GraphModule, skip_rewrites: set[str] | None = None) -> list[RewriteEvent]:
-    """Opt-in quantization pre-pass: conjugate residual streams by Hadamard ``Q`` (zero inserted ops)."""
-    components, _ = rotate_residual_streams(gm, skip_rewrites=skip_rewrites)
-    events = [
-        RewriteEvent(
-            "outlier_smoothing", "residual_stream_rotation",
+
+def _component_linear_paths(comp: dict) -> list[str]:
+    """Every projection-module path the component's fold touches (deduped, in order)."""
+    paths = [comp["emb"], *(str(call.target) for call in comp["heads"])]
+    for _, inputs, writer_name in comp["blocks"]:
+        paths.extend([*(str(call.target) for call in inputs), writer_name])
+    return list(dict.fromkeys(paths))
+
+
+def _fwht_insertion_gate(
+    gm: fx.GraphModule,
+    comp: dict,
+    min_gain_db: float,
+    batches: list[tuple[Any, ...]],
+) -> tuple[bool, float, float]:
+    """Measured cost gate: insert FWHT pairs only when static-INT8 SQNR improves.
+
+    The ticket's cost rule — insert only when the W8A8/FP8/NVFP4 distortion savings
+    exceed the O(D log D) kernel cost — realized as a measurement: the component's
+    projections are quantized with the pipeline's ``INT8_STATIC_QDQ`` modules, each
+    arm calibrated by the pipeline's own profiler on the same fixed calibration
+    batches. The measured quantity is the WHOLE-MODEL output SQNR against the
+    unmodified FP32 model (the aggregate distortion the artifact would deploy with,
+    not the component's marginal distortion), without the rotation and with the
+    rotation + inserted pairs. Approved only when the measured gain strictly exceeds
+    ``min_gain_db``. Deterministic; no wall-clock enters the decision.
+    """
+    def primary_outputs(graph: fx.GraphModule) -> torch.Tensor | None:
+        flattened: list[torch.Tensor] = []
+        with torch.no_grad():
+            for batch in batches:
+                primary = _extract_primary_tensor(graph(*batch))
+                if primary is None:
+                    return None
+                flattened.append(primary.detach().float().reshape(-1).cpu())
+        return torch.cat(flattened)
+
+    references = primary_outputs(gm)
+    if references is None:
+        return False, float("-inf"), float("-inf")
+
+    def arm(with_rotation: bool) -> float:
+        probe = copy.deepcopy(gm)  # the caller's model is never touched
+        if with_rotation:
+            rotate_residual_streams(
+                probe, enable_fwht_insertion=True, fwht_min_sqnr_gain_db=min_gain_db,
+                calibration_batches=list(batches), _force_insertion=True,
+            )
+        stats = CalibrationProfiler().collect_layer_activations_and_sensitivity(probe, batches).layer_stats
+        for path in _component_linear_paths(comp):
+            # an Embedding source has no INT8 lowering: only Linears/Convs quantize
+            quantized = build_quantized_module(probe.get_submodule(path), QuantScheme.INT8_STATIC_QDQ, stats=stats.get(path))
+            if quantized is not None:
+                _set_submodule(probe, path, quantized)
+        approximated = primary_outputs(probe)
+        return float("-inf") if approximated is None else FidelityMetrics.compute(references, approximated).sqnr_db
+
+    without_db, with_db = arm(False), arm(True)
+    return with_db - without_db > min_gain_db, without_db, with_db
+
+
+def _insert_fwht_pairs(gm: fx.GraphModule, anchor_name: str, boundaries: list[fx.Node], dim: int) -> int:
+    """Insert an ``(FWHT, FWHT)`` counter-rotation pair around each stream nonlinearity: the
+    first member returns the rotated stream to the original basis so the nonlinearity computes
+    unchanged values, the second re-enters the rotated basis for the folded consumers. Returns
+    the number of pairs (two graph ops each)."""
+    inserted = 0
+    for index, node in enumerate(boundaries):
+        tail = node.args[0]
+        if not isinstance(tail, fx.Node):  # identification guarantees a stream boundary
+            raise RuntimeError("fwht insertion reached a non-node stream boundary")
+        pre_name, post_name = f"{anchor_name}_fwht_pre_{index}", f"{anchor_name}_fwht_post_{index}"
+        gm.add_submodule(pre_name, FastWalshHadamard(dim))  # call_module validates existence
+        gm.add_submodule(post_name, FastWalshHadamard(dim))
+        with gm.graph.inserting_before(node):
+            pre = gm.graph.call_module(pre_name, args=(tail,))
+        node.args = (pre,)
+        with gm.graph.inserting_after(node):
+            post = gm.graph.call_module(post_name, args=(node,))
+        for user in list(node.users):  # every consumer (norm + residual add) now reads the re-rotated value
+            if user is not post:
+                user.replace_input_with(node, post)
+        inserted += 1
+    return inserted
+
+def apply_residual_stream_rotations(
+    gm: fx.GraphModule,
+    skip_rewrites: set[str] | None = None,
+    *,
+    enable_fwht_insertion: bool = False,
+    fwht_min_sqnr_gain_db: float = 3.0,
+    calibration_batches: list[tuple[Any, ...]] | None = None,
+) -> list[RewriteEvent]:
+    """Opt-in quantization pre-pass: conjugate residual streams by Hadamard ``Q``.
+
+    Zero inserted operators for fully foldable components; with
+    ``enable_fwht_insertion``, components whose stream crosses a nonlinearity
+    gain measured, gate-approved ``(FWHT, FWHT)`` counter-rotation pairs.
+    """
+    components, _ = rotate_residual_streams(
+        gm,
+        skip_rewrites=skip_rewrites,
+        enable_fwht_insertion=enable_fwht_insertion,
+        fwht_min_sqnr_gain_db=fwht_min_sqnr_gain_db,
+        calibration_batches=calibration_batches,
+    )
+    events = []
+    for c in components:
+        description = (
             f"Conjugated residual stream (dim={c['stream_dim']}, blocks={c['blocks']}, "
             f"layernorm_fusions={c['layernorm_fusions']}, fused_linears={c['fused_linears']})"
-            " by an orthonormal Sylvester Walsh-Hadamard matrix: 0 inserted operators",
-            rewrite_id=c["rewrite_id"], target_nodes=(c["anchor"],),
+            " by an orthonormal Sylvester Walsh-Hadamard matrix: "
         )
-        for c in components
-    ]
+        if c["inserted_fwht"]:
+            description += (
+                f"{c['inserted_fwht']} inserted FastWalshHadamard ops "
+                f"(static-INT8 SQNR {c['sqnr_without_db']:.2f} -> {c['sqnr_with_db']:.2f} dB)"
+            )
+        else:
+            description += "0 inserted operators"
+        events.append(
+            RewriteEvent(
+                "outlier_smoothing", "residual_stream_rotation", description,
+                rewrite_id=c["rewrite_id"], target_nodes=(c["anchor"],),
+            )
+        )
     if events:
         gm.recompile()
     return events

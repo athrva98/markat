@@ -261,7 +261,15 @@ def run_mixed_precision_quantization(
 
     # 1. Exact algebraic outlier smoothing prior to quantization!
     if config.enable_residual_rotation:
-        events.extend(apply_residual_stream_rotations(gm, skip_rewrites=skip_rewrites))
+        events.extend(
+            apply_residual_stream_rotations(
+                gm,
+                skip_rewrites=skip_rewrites,
+                enable_fwht_insertion=config.enable_residual_fwht_insertion,
+                fwht_min_sqnr_gain_db=config.residual_fwht_min_sqnr_gain_db,
+                calibration_batches=list(verification_batches) if verification_batches else None,
+            )
+        )
     if config.enable_hadamard_rotation:
         events.extend(apply_hadamard_lowrank_smoothing(gm, skip_rewrites=skip_rewrites))
     if config.enable_smoothquant and profile is not None:
