@@ -103,9 +103,13 @@ class Manifest:
     hoist_props: dict[str, Any] | None = None
     #: (e) rollout fidelity floor for the hoisted diffusion fixture.
     hoist_sqnr_floor_db: float = 60.0
-    #: (e) MKT-301 rotation counters, pinned by equality (components matched,
+    #: MKT-301 rotation counters, pinned by equality (components matched,
     #: streams conjugated, LayerNorm fusions, fused Linears, skips).
     rotation_props: dict[str, Any] = field(default_factory=dict)
+    #: MKT-301 slice 2: floor (``>=``) on the measured static-INT8 SQNR gain of
+    #: the FWHT insertion decision, reported in ``rotation_props`` as
+    #: ``sqnr_gain_db``. A floor, not an exact pin: the gain is a measurement.
+    rotation_sqnr_gain_floor_db: float | None = None
     #: Named lift-refusal skips: each key names a subgraph the lifter must
     #: refuse to lift algebraically, each value documents the refusal
     #: mechanism. The runner must observe every declared skip on the final
@@ -360,6 +364,41 @@ MANIFESTS: dict[str, Manifest] = {
             ],
             "skips": [],
         },
+    ),
+    "rotation_fwht_nonlinear": _manifest(
+        "rotation_fwht_nonlinear",
+        "attention",
+        rule_multiset={
+            "affine_folding:rmsnorm_affine_absorption": 6,
+            "canonicalize:flatten_to_function": 3,
+            "canonicalize:transpose_to_function": 15,
+            "canonicalize:view_to_reshape": 9,
+            "horizontal_fusion:sibling_linear_fusion": 3,
+            "outlier_smoothing:residual_stream_rotation": 1,
+        },
+        egraph_rule_multiset={},
+        # 6 inserted FWHT call_modules against pipeline eliminations; the FLOP
+        # delta is exactly 6 ops x 32 tokens x 32 x log2(32) = 30720 adds: the
+        # ticket's O(D log D) kernel cost, visible on the artifact.
+        node_delta=3,
+        flops_delta=30720.0,
+        param_byte_delta=-896.0,
+        rotation_props={
+            "components": [
+                {
+                    "components_matched": 1,
+                    "streams_conjugated": 1,
+                    "layernorm_fusions": 0,
+                    "fused_linears": 19,
+                    "skips": 0,
+                    "inserted_fwht": 6,
+                }
+            ],
+            "skips": [],
+        },
+        # Measured static-INT8 SQNR gain of the insertion decision (7.01 dB on
+        # the pinned session); pinned as a floor with 2 dB of measurement slack.
+        rotation_sqnr_gain_floor_db=5.0,
     ),
     # ------------------------------------------------------------------
     # Family: sequence / 1D

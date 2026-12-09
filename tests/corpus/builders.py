@@ -94,6 +94,25 @@ def rotations_fp32_config() -> SimplificationConfig:
     )
 
 
+def rotations_fwht_fp32_config() -> SimplificationConfig:
+    """MKT-301 slice 2: FWHT counter-rotation insertion on FP32 candidates.
+
+    Same shape as :func:`rotations_fp32_config` with the insertion flag on:
+    the nonlinear-stream fixture's component is conjugated with measured,
+    gate-approved ``(FWHT, FWHT)`` pairs instead of being skipped.
+    """
+    from markat.config import AlgebraicConfig, QuantScheme, QuantizationConfig
+
+    return SimplificationConfig(
+        algebraic=AlgebraicConfig(enable_egraph=False, enable_block_templates=False),
+        quantization=QuantizationConfig(
+            candidate_schemes=[QuantScheme.FP32],
+            enable_residual_rotation=True,
+            enable_residual_fwht_insertion=True,
+        ),
+    )
+
+
 def int8_orin_tight_config(min_sqnr_db: float = 33.0) -> SimplificationConfig:
     """INT8 planning under a tight SQNR budget: the knapsack cannot afford
     INT8 everywhere and must leave layers at higher precision."""
@@ -819,6 +838,69 @@ class _RotationViTBlock(nn.Module):
 # ---------------------------------------------------------------------------
 
 
+class _RotationNonlinearBlock(nn.Module):
+    """RMSNorm attention + MLP block; the net appends the stream activation itself."""
+
+    def __init__(self, dim: int, heads: int = 4) -> None:
+        super().__init__()
+        self.heads = heads
+        self.head_dim = dim // heads
+        self.ln1 = nn.RMSNorm(dim)
+        self.q = nn.Linear(dim, dim)
+        self.k = nn.Linear(dim, dim)
+        self.v = nn.Linear(dim, dim)
+        self.out = nn.Linear(dim, dim)
+        self.ln2 = nn.RMSNorm(dim)
+        self.fc1 = nn.Linear(dim, dim * 2)
+        self.fc2 = nn.Linear(dim * 2, dim)
+
+    def _heads(self, x: torch.Tensor) -> torch.Tensor:
+        batch, seq, _ = x.shape
+        return x.view(batch, seq, self.heads, self.head_dim).transpose(1, 2)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.ln1(x)
+        q, k, v = self._heads(self.q(h)), self._heads(self.k(h)), self._heads(self.v(h))
+        att = torch.matmul(F.softmax(torch.matmul(q, k.transpose(-2, -1)), dim=-1), v)
+        x = x + self.out(att.transpose(1, 2).flatten(2))
+        return x + self.fc2(F.gelu(self.fc1(self.ln2(x))))
+
+
+class _RotationNonlinearStreamNet(nn.Module):
+    """MKT-301 slice 2: outlier-heavy residual stream crossing F.gelu between blocks.
+
+    Embedding-row outliers (x100/x70 on channels 3/11) tax the per-tensor output
+    grid of the folded embed, and a moderate x3 RMSNorm gain outlier survives
+    normalization into every reader's input grid — the measured static-INT8
+    SQNR gain of conjugating this stream is 5-15 dB across seeds, so the
+    insertion gate approves at its 3 dB default. Positional embeddings are
+    omitted like ``_RotationViT``.
+    """
+
+    def __init__(self, dim: int = 32, heads: int = 4, blocks: int = 3, seq: int = 16) -> None:
+        super().__init__()
+        self.heads = heads
+        self.head_dim = dim // heads
+        self.seq = seq
+        self.embed = nn.Linear(8, dim)
+        self.blocks = nn.ModuleList(_RotationNonlinearBlock(dim, heads) for _ in range(blocks))
+        self.norm = nn.RMSNorm(dim)
+        self.head = nn.Linear(dim, 10)
+        with torch.no_grad():
+            self.embed.weight[3] *= 100.0
+            self.embed.weight[11] *= 70.0
+            for block in self.blocks:
+                block.ln1.weight[3] *= 3.0
+            self.norm.weight[3] *= 3.0
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        tokens = self.embed(x)
+        for block in self.blocks:
+            tokens = block(tokens)
+            tokens = F.gelu(tokens)  # the stream nonlinearity blocking static absorption
+        return self.head(self.norm(tokens).mean(dim=1))
+
+
 class _SlicePruneConv1x1(nn.Module):
     """Slice-of-matmul pruning + 1x1-conv lowering + a lift-refused dynamic slice.
 
@@ -1317,6 +1399,14 @@ def _entries() -> dict[str, CorpusEntry]:
             input_shapes=((2, 3, 16, 16),),
             config_kind="rotations",
             seed=20654,
+        ),
+        "rotation_fwht_nonlinear": CorpusEntry(
+            name="rotation_fwht_nonlinear",
+            family="attention",
+            build=lambda: _RotationNonlinearStreamNet().eval(),
+            input_shapes=((2, 16, 8),),
+            config_kind="rotations_fwht",
+            seed=30206,
         ),
         # --- MKT-228 corpus wave 1 ------------------------------------------
         "egraph_slice_prune_1x1_conv": CorpusEntry(

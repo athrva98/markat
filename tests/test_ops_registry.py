@@ -402,6 +402,9 @@ def test_cost_only_descriptors_cover_the_cost_model_targets() -> None:
         "rms_norm",
         "batch_norm",
         "multihead_attention",
+        # MKT-301 slice 2: the explicit FWHT operator is cost-only (composite
+        # ATen chain, no e-graph lowering) with intrinsic D log2 D flop metadata.
+        "fwht",
         # Shape-only dispatch descriptors for the symbolic propagator (item:
         # deep per-node symbolic shape propagation); the cost model keeps its
         # own accounting for these.
@@ -771,6 +774,7 @@ def test_registry_descriptor_invariants() -> None:
         "rms_norm",
         "batch_norm",
         "multihead_attention",
+        "fwht",
         "flatten",
         "relu",
         "gelu",
@@ -873,6 +877,7 @@ def test_registry_semantic_flags() -> None:
         "conv2d_functional",
         "conv3d",
         "conv_transpose2d",
+        "fwht",  # the FWHT acts on the last axis only: per-sample meaning survives a prepended batch axis
         "layer_norm",
         "group_norm",
         "instance_norm",
