@@ -145,6 +145,11 @@ class QuantizationConfig:
     smoothquant_alpha: float = 0.5
     enable_hadamard_rotation: bool = False
     enable_residual_rotation: bool = False  # MKT-301: Sylvester Walsh-Hadamard residual-stream conjugation
+    # MKT-301 slice 2: where a stream nonlinearity blocks weight folding, insert
+    # (FWHT, FWHT) counter-rotation pairs, gated on a measured static-INT8 SQNR
+    # gain (dB) exceeding the threshold on the calibration batches.
+    enable_residual_fwht_insertion: bool = False
+    residual_fwht_min_sqnr_gain_db: float = 3.0
     # Kinematic / control / 3D-geometry regression heads protected from low-bit quantization jitter
     protected_module_patterns: list[str] = field(
         default_factory=lambda: [

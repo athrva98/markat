@@ -115,6 +115,10 @@ def _entry_config(kind: str) -> Any:
         from corpus.builders import rotations_fp32_config
 
         return rotations_fp32_config()
+    if kind == "rotations_fwht":
+        from corpus.builders import rotations_fwht_fp32_config
+
+        return rotations_fwht_fp32_config()
     raise ValueError(f"unknown corpus config kind {kind!r}")
 
 
@@ -613,6 +617,31 @@ def _run_rotations(entry: CorpusEntry) -> dict[str, Any]:
 
     torch.manual_seed(entry.seed)
     gm = symbolic_trace(entry.build())
+    if entry.name == "rotation_fwht_nonlinear":
+        # Slice 2: insertion-on telemetry. The calibration batches are the
+        # entry's own deterministic inputs (seed-offset generator), the gate
+        # runs at its documented default threshold, and the measured gain is
+        # reported for the manifest's floor pin.
+        calibration = _entry_inputs(entry, seed_offset=1)
+        components, skips = rotate_residual_streams(
+            gm,
+            enable_fwht_insertion=True,
+            fwht_min_sqnr_gain_db=3.0,
+            calibration_batches=[(calibration[0],), (calibration[0] * 0.5 + 0.25,)],
+        )
+        gains = [c["sqnr_with_db"] - c["sqnr_without_db"] for c in components]
+        matched = [
+            {
+                "components_matched": len(components),
+                "streams_conjugated": len(components),
+                "layernorm_fusions": sum(c["layernorm_fusions"] for c in components),
+                "fused_linears": sum(c["fused_linears"] for c in components),
+                "skips": len(skips),
+                "inserted_fwht": sum(c["inserted_fwht"] for c in components),
+                "sqnr_gain_db": min(gains) if gains else float("-inf"),
+            }
+        ] if components else []
+        return {"components": matched, "skips": [{"anchor": a, "reason": r} for a, r in skips]}
     components, skips = rotate_residual_streams(gm)
     matched = [
         {
@@ -766,7 +795,7 @@ def measure_full(
         _assert_precision_lock(entry, config, measured.precision_props)
     if entry.precision_lock:
         measured.precision_props = _run_precision_lock(entry)
-    if entry.name == "rotation_outlier_vit":
+    if entry.name == "rotation_outlier_vit" or entry.name == "rotation_fwht_nonlinear":
         measured.rotation_props = _run_rotations(entry)
 
     # The diffusion fixture additionally pins the loop-hoisting report.
@@ -1043,12 +1072,46 @@ def check_manifest(name: str, measured: Measurement, manifest: Manifest | None =
             )
     for key, expected_value in manifest.rotation_props.items():
         actual_value = measured.rotation_props.get(key)
-        if actual_value != expected_value:
+        if isinstance(expected_value, dict) and isinstance(actual_value, dict):
+            # Key-subset comparison: measured telemetry may carry extra keys
+            # (e.g. the slice-2 sqnr_gain_db measurement, pinned as a floor
+            # separately); every pinned key must still match exactly.
+            drift = {
+                sub: (expected_value[sub], actual_value.get(sub))
+                for sub in expected_value
+                if actual_value.get(sub) != expected_value[sub]
+            }
+        elif isinstance(expected_value, list) and isinstance(actual_value, list):
+            drift = {
+                f"[{index}]": (expected_item, actual_item)
+                for index, (expected_item, actual_item) in enumerate(zip(expected_value, actual_value))
+                if not isinstance(expected_item, dict) or not isinstance(actual_item, dict)
+                or any(actual_item.get(sub) != expected_item[sub] for sub in expected_item)
+            }
+            if len(actual_value) != len(expected_value):
+                drift["[len]"] = (len(expected_value), len(actual_value))
+        else:
+            drift = {} if actual_value == expected_value else {"value": (expected_value, actual_value)}
+        if drift:
             _fail(
                 name,
                 "rotation_props",
-                f"{key}: expected {expected_value}, measured {actual_value} "
-                f"(rotation telemetry: {measured.rotation_props})",
+                f"{key}: drift {drift} (rotation telemetry: {measured.rotation_props})",
+            )
+    if manifest.rotation_sqnr_gain_floor_db is not None:
+        measured_components = measured.rotation_props.get("components") or []
+        gains = [
+            component.get("sqnr_gain_db")
+            for component in measured_components
+            if isinstance(component, dict) and component.get("sqnr_gain_db") is not None
+        ]
+        measured_gain = min(gains) if gains else None
+        if measured_gain is None or measured_gain < manifest.rotation_sqnr_gain_floor_db:
+            _fail(
+                name,
+                "rotation_sqnr_gain_floor",
+                f"insertion SQNR gain {measured_gain} < floor "
+                f"{manifest.rotation_sqnr_gain_floor_db} dB (rotation telemetry: {measured.rotation_props})",
             )
 
     # Provenance: the recorded measurement context must stay populated.

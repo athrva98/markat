@@ -67,6 +67,7 @@ function/module split.
 
 from __future__ import annotations
 
+import math
 import operator
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -77,6 +78,10 @@ import torch
 import torch.fx as fx
 import torch.nn as nn
 import torch.nn.functional as F
+
+# Torch-only operator module: safe to import from every import order (see the
+# module docstring of markat.fwht).
+from markat.fwht import FastWalshHadamard
 
 __all__ = [
     "GRID_SAMPLE_TARGETS",
@@ -189,6 +194,17 @@ def _addmm_flops(shapes: Sequence[ShapeArg]) -> float:
 def _zero_flops(shapes: Sequence[ShapeArg]) -> float:
     """Layout, selection, and copy ops execute no arithmetic."""
     return 0.0
+
+
+def _fwht_flops(shapes: Sequence[ShapeArg]) -> float:
+    """``numel * log2(D)`` additions for a power-of-two last axis ``D``; 0.0 otherwise
+    (the operator itself rejects non-power-of-two inputs, so callers never execute it)."""
+    if not shapes or shapes[0] is None or not shapes[0]:
+        return 0.0
+    dim = _safe_dim(shapes[0][-1])
+    if dim < 2 or dim & (dim - 1) != 0:
+        return 0.0
+    return float(_numel(shapes[0])) * math.log2(dim)
 
 
 def _copy_mem_bytes(shapes: Sequence[ShapeArg], dtype_bytes: int) -> float:
@@ -733,6 +749,18 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
         name="multihead_attention",
         module_targets=(nn.MultiheadAttention,),
         liftable=False,
+    ),
+    OpDescriptor(
+        # MKT-301 slice 2: explicit y = Q x butterfly, inserted in counter-rotation
+        # pairs where a stream nonlinearity blocks weight folding. It CHANGES element
+        # values (not layout_only) and is a composite of plain ATen ops, so it stays
+        # cost-only (opaque to the e-graph) like the other module spellings.
+        name="fwht",
+        module_targets=(FastWalshHadamard,),
+        arity=(1, 1),
+        batch_equivariant=True,
+        liftable=False,
+        flops_fn=_fwht_flops,
     ),
     OpDescriptor(
         # torch.cat (call_function) and the aten.cat.default overload
