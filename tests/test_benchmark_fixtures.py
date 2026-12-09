@@ -310,6 +310,9 @@ def test_axis_a_template_amortization(blocks, tmp_path, _bench_record_sink) -> N
         # constant at exactly one while the instance count tracks the stack.
         assert stats["templates"] == 1
         assert stats["instances"] == blocks
+        assert stats["fallback_templates"] == 0
+        assert stats["fallback_instances"] == 0
+
         assert stats["saturated_templates"] == 1
     assert export_report.onnx_checker_passed is True
     assert ort_output.shape == reference.shape
