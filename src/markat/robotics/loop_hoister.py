@@ -20,7 +20,7 @@ import torch.nn.functional as F
 from markat.config import SimplificationConfig
 from markat.cost_model import RooflineCostModel
 from markat.frontend.ingest import ingest_model
-from markat.frontend.metadata import propagate_metadata
+from markat.frontend.metadata import _is_export_dim, propagate_metadata
 from markat.passes.folding import _set_submodule
 from markat.report import FidelityMetrics, SimplificationReport
 from markat.structure.specializer import _extract_qkv_linears_from_mha
@@ -258,7 +258,7 @@ def _declared_dims_by_symbol(dynamic_shapes: Any) -> dict[str, Any]:
         if not isinstance(axis_spec, Mapping):
             continue
         for spec in axis_spec.values():
-            if isinstance(spec, torch.export.Dim):
+            if _is_export_dim(spec):
                 dims.setdefault(str(spec.__name__), spec)
     return dims
 
