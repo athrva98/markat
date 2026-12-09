@@ -327,6 +327,11 @@ def test_liftable_descriptors_cover_the_canonical_gate_targets() -> None:
     # ``torch.export`` graphs carry ATen overloads as their call_function
     # targets; the layout overloads resolve to the same liftable descriptors.
     for name, overload in (
+        ("matmul", "default"),
+        ("mm", "default"),
+        ("bmm", "default"),
+        ("t", "default"),
+        ("linear", "default"),
         ("view", "default"),
         ("reshape", "default"),
         ("transpose", "int"),
@@ -338,6 +343,7 @@ def test_liftable_descriptors_cover_the_canonical_gate_targets() -> None:
         ("silu", "default"),
         ("unsqueeze", "default"),
         ("squeeze", "default"),
+        ("squeeze", "dim"),
         ("squeeze", "dims"),
         ("unflatten", "int"),
         ("cat", "default"),
@@ -419,6 +425,7 @@ def test_cost_only_descriptors_cover_the_cost_model_targets() -> None:
     # them: torch.export graphs carry them as call_function targets, and the
     # registry resolves them defensively.
     for name, overload in (
+        ("addmm", "default"),
         ("scaled_dot_product_attention", "default"),
         ("clone", "default"),
         ("mean", "dim"),

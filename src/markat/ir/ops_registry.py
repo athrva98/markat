@@ -398,7 +398,9 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
     ),
     OpDescriptor(
         name="matmul",
-        function_targets=(operator.matmul, torch.matmul),
+        function_targets=_resolved_targets(
+            operator.matmul, torch.matmul, aten=(("matmul", "default"),)
+        ),
         method_names=("matmul",),
         arity=(2, 2),
         batch_equivariant=True,
@@ -407,7 +409,7 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
     ),
     OpDescriptor(
         name="mm",
-        function_targets=(torch.mm,),
+        function_targets=_resolved_targets(torch.mm, aten=(("mm", "default"),)),
         method_names=("mm",),
         arity=(2, 2),
         flops_fn=_matmul_flops,
@@ -415,7 +417,7 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
     ),
     OpDescriptor(
         name="bmm",
-        function_targets=(torch.bmm,),
+        function_targets=_resolved_targets(torch.bmm, aten=(("bmm", "default"),)),
         method_names=("bmm",),
         arity=(2, 2),
         flops_fn=_matmul_flops,
@@ -444,7 +446,7 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
     ),
     OpDescriptor(
         name="t",
-        function_targets=(torch.t,),
+        function_targets=_resolved_targets(torch.t, aten=(("t", "default"),)),
         method_names=("t",),
         arity=(1, 1),
         layout_only=True,
@@ -538,7 +540,7 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
         name="squeeze",
         function_targets=_resolved_targets(
             torch.squeeze,
-            aten=(("squeeze", "default"), ("squeeze", "dims")),
+            aten=(("squeeze", "default"), ("squeeze", "dim"), ("squeeze", "dims")),
         ),
         method_names=("squeeze",),
         arity=(1, 2),
@@ -557,7 +559,7 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
     ),
     OpDescriptor(
         name="linear",
-        function_targets=(F.linear,),
+        function_targets=_resolved_targets(F.linear, aten=(("linear", "default"),)),
         # The call_module spelling of the same op: exact nn.Linear modules are
         # lifted as ``matmul (+ add)`` by the passing gate, so the module form
         # joins the liftable linear descriptor instead of a separate one.
@@ -578,7 +580,7 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
         # classified both by their shared "addmm" name, so both forms
         # stay classified here.
         name="addmm",
-        function_targets=(torch.addmm,),
+        function_targets=_resolved_targets(torch.addmm, aten=(("addmm", "default"),)),
         method_names=("addmm",),
         arity=(3, 3),
         liftable=False,
