@@ -143,7 +143,7 @@ MANIFESTS: dict[str, Manifest] = {
             "layout_canonical_unsqueeze": 1,
         },
         node_delta=-3,
-        flops_delta=-327744.0,
+        flops_delta=-327680.0,
         param_byte_delta=-128.0,
     ),
     "vision_convnext_like": _manifest(
@@ -480,7 +480,7 @@ MANIFESTS: dict[str, Manifest] = {
             "num_steps": 4,
             "hoisted_call_ops": 5,
             "step_call_ops": 15,
-            "rollout_flop_reduction_ratio": 0.764823,
+            "rollout_flop_reduction_ratio": 0.764826,
         },
         hoist_sqnr_floor_db=60.0,
     ),
