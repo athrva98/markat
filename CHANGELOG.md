@@ -6,6 +6,18 @@ All notable changes to Markat are documented here. This project follows
 
 ## [Unreleased]
 
+### Changed
+- Process rigor: preflight is mandatory before every iteration
+  (`scripts/preflight.py`). It deletes stale native extension artifacts (the
+  stale-extension trap), verifies the branch is rebased on the latest
+  `origin/main`, and with `--gates` runs the CI-identical gate sequence
+  (Rust-engine pytest with coverage, Python-reference-engine pytest appended,
+  `policy_check.py`, `diff_cover`). A locally-green result that contradicts CI
+  is evidence of nothing.
+- Every PR diff must edit `CHANGELOG.md` — an entry under `[Unreleased]`
+  describing the change, governance changes included, no exceptions;
+  `policy_check` rejects the diff otherwise.
+
 ## [0.4.1] - 2026-12-10
 
 
