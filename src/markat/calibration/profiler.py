@@ -400,6 +400,12 @@ class LayerActivationStats:
     activation_mean: float = 0.0
     activation_variance: float = 0.0
     calibrator: ActivationCalibrator = ActivationCalibrator.PERCENTILE
+    # MKT-302: streaming float64 input Hessian (2/N) sum(X^T X) over every
+    # calibration token (unfolded patches for Conv2d); None when the layer
+    # type has no single unfolded Hessian (grouped Conv2d). ``hessian_tokens``
+    # counts the rows accumulated. Hand-built stats default to absent.
+    hessian: torch.Tensor | None = None
+    hessian_tokens: int = 0
 
 
 @dataclass
@@ -499,6 +505,7 @@ class CalibrationProfiler:
         max_conv_samples: int = 16,
         calibrator: ActivationCalibrator = ActivationCalibrator.PERCENTILE,
         num_bins: int = 2048,
+        collect_hessian: bool = False,
     ) -> None:
         if not isinstance(calibrator, ActivationCalibrator):
             raise TypeError("calibrator must be an ActivationCalibrator")
@@ -506,6 +513,9 @@ class CalibrationProfiler:
         self.max_conv_samples = max_conv_samples
         self.calibrator = calibrator
         self.num_bins = num_bins
+        # Hessian accumulation is opt-in: a float64 gram costs O(C^2)
+        # memory per layer, paid only when a consumer (GPTQ) asked for it.
+        self.collect_hessian = collect_hessian
 
     def collect_masks(
         self, gm: fx.GraphModule, batches: list[tuple[Any, ...]]
@@ -550,8 +560,11 @@ class CalibrationProfiler:
         if not batches:
             return profile
 
+        from markat.quantization.gptq import HessianAccumulator
+
         captured_inputs: dict[str, list[torch.Tensor]] = {}
         captured_outputs: dict[str, list[torch.Tensor]] = {}
+        hessians: dict[str, HessianAccumulator] = {}
         captured_out_energy: dict[str, list[float]] = {}
         # Streaming histograms see *every* element of *every* batch and
         # produce the calibrated ranges (MKT-304). The capped sample tensors
@@ -577,6 +590,23 @@ class CalibrationProfiler:
                 if in_hist is None:
                     in_hist = in_hists[lname] = StreamingHistogram(self.num_bins)
                 in_hist.update(x)
+                # MKT-302: the Hessian accumulates EVERY calibration row
+                # (not just the bounded samples below) in float64 at
+                # O(C^2) memory. Grouped convs have no single unfolded
+                # Hessian and record none.
+                if self.collect_hessian and is_conv:
+                    conv_mod = target_modules[lname]
+                    assert isinstance(conv_mod, nn.Conv2d)
+                    if conv_mod.groups == 1:
+                        acc = hessians.setdefault(lname, HessianAccumulator())
+                        acc.add_conv_patches(
+                            x, conv_mod.kernel_size, conv_mod.stride,
+                            conv_mod.padding, conv_mod.dilation,
+                        )
+                elif self.collect_hessian:
+                    hessians.setdefault(lname, HessianAccumulator()).add(
+                        x.reshape(-1, x.shape[-1])
+                    )
                 curr = captured_inputs.setdefault(lname, [])
                 already = sum(t.shape[0] for t in curr)
                 if is_conv:
@@ -730,6 +760,8 @@ class CalibrationProfiler:
                 activation_mean=in_hist.mean,
                 activation_variance=in_hist.variance,
                 calibrator=self.calibrator,
+                hessian=hessians[name].hessian() if name in hessians else None,
+                hessian_tokens=hessians[name].tokens if name in hessians else 0,
             )
 
         return profile
