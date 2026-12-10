@@ -403,17 +403,17 @@ def _make_enode_cost_fn(
                 * dt_bytes
             )
         elif enode.op == "slice":
+            # A slice is realised as ``torch.narrow`` -- a metadata-only view
+            # the report prices at 15% of the output bytes with zero FLOPs,
+            # exactly like the ``split``/``getitem`` chain it was lifted from
+            # (MKT-236). Pricing a full input read + output write here let
+            # the guard approve splices whose printed traffic rose.
             axis, start, end = (int(value) for value in enode.attrs[:3])
             source = list(arg_shapes[0])
             source[axis] = end - start
             out_n = _numel_from_shape(tuple(source), bindings=resolved)
-            flops = float(out_n)
-            mem_bytes = (
-                float(
-                    _numel_from_shape(arg_shapes[0], bindings=resolved) + out_n
-                )
-                * dt_bytes
-            )
+            flops = 0.0
+            mem_bytes = float(out_n) * dt_bytes * 0.15
         elif enode.op == "conv2d":
             in_s, weight_s = arg_shapes[0], arg_shapes[1]
             stride_h, stride_w, pad_h, pad_w, dil_h, dil_w, groups = (
