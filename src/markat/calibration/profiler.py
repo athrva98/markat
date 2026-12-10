@@ -36,6 +36,12 @@ class LayerActivationStats:
     out_min_activation: float = 0.0
     out_max_activation: float = 0.0
     out_percentile_999_abs: float = 0.0
+    # MKT-302: streaming float64 input Hessian (2/N) sum(X^T X) over every
+    # calibration token (unfolded patches for Conv2d); None when the layer
+    # type has no single unfolded Hessian (grouped Conv2d). ``hessian_tokens``
+    # counts the rows accumulated. Hand-built stats default to absent.
+    hessian: torch.Tensor | None = None
+    hessian_tokens: int = 0
 
 
 @dataclass
@@ -117,9 +123,17 @@ def _sample_activation_stats(
 class CalibrationProfiler:
     """Collects runtime mask invariants and per-layer Linear/Conv2d activation sensitivity data."""
 
-    def __init__(self, max_tokens_per_layer: int = 512, max_conv_samples: int = 16) -> None:
+    def __init__(
+        self,
+        max_tokens_per_layer: int = 512,
+        max_conv_samples: int = 16,
+        collect_hessian: bool = False,
+    ) -> None:
         self.max_tokens_per_layer = max_tokens_per_layer
         self.max_conv_samples = max_conv_samples
+        # Hessian accumulation is opt-in: a float64 gram costs O(C^2)
+        # memory per layer, paid only when a consumer (GPTQ) asked for it.
+        self.collect_hessian = collect_hessian
 
     def collect_masks(
         self, gm: fx.GraphModule, batches: list[tuple[Any, ...]]
@@ -164,8 +178,11 @@ class CalibrationProfiler:
         if not batches:
             return profile
 
+        from markat.quantization.gptq import HessianAccumulator
+
         captured_inputs: dict[str, list[torch.Tensor]] = {}
         captured_outputs: dict[str, list[torch.Tensor]] = {}
+        hessians: dict[str, HessianAccumulator] = {}
         captured_out_energy: dict[str, list[float]] = {}
         hooks: list[Any] = []
 
@@ -180,6 +197,23 @@ class CalibrationProfiler:
                 if not inp or not isinstance(inp[0], torch.Tensor):
                     return
                 x = inp[0].detach()
+                # MKT-302: the Hessian accumulates EVERY calibration row
+                # (not just the bounded samples below) in float64 at
+                # O(C^2) memory. Grouped convs have no single unfolded
+                # Hessian and record none.
+                if self.collect_hessian and is_conv:
+                    conv_mod = target_modules[lname]
+                    assert isinstance(conv_mod, nn.Conv2d)
+                    if conv_mod.groups == 1:
+                        acc = hessians.setdefault(lname, HessianAccumulator())
+                        acc.add_conv_patches(
+                            x, conv_mod.kernel_size, conv_mod.stride,
+                            conv_mod.padding, conv_mod.dilation,
+                        )
+                elif self.collect_hessian:
+                    hessians.setdefault(lname, HessianAccumulator()).add(
+                        x.reshape(-1, x.shape[-1])
+                    )
                 curr = captured_inputs.setdefault(lname, [])
                 already = sum(t.shape[0] for t in curr)
                 if is_conv:
@@ -312,6 +346,8 @@ class CalibrationProfiler:
                 out_min_activation=out_min_v,
                 out_max_activation=out_max_v,
                 out_percentile_999_abs=out_p999,
+                hessian=hessians[name].hessian() if name in hessians else None,
+                hessian_tokens=hessians[name].tokens if name in hessians else 0,
             )
 
         return profile
