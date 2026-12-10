@@ -128,6 +128,23 @@ def test_finalize_empty_zero_constant_and_nonfinite() -> None:
     assert h.min_value == -2.0 and h.max_value == 4.0
 
 
+def test_constant_stream_all_calibrators_symmetric_and_asymmetric() -> None:
+    # Degenerate min == max stream: every calibrator must return the exact
+    # constant magnitude, never a near-zero clip (round-1 review blocking:
+    # symmetric ENTROPY_KL collapsed to amax_obs/65536 on c8d923b).
+    for value in (3.0, -2.5):
+        hist = _hist(torch.full((1000,), value))
+        for calibrator in ActivationCalibrator:
+            sym = hist.finalize(calibrator, asymmetric=False)
+            assert sym.amax == pytest.approx(abs(value))
+            assert sym.lo == pytest.approx(-abs(value))
+            assert sym.hi == pytest.approx(abs(value))
+            asym = hist.finalize(calibrator, asymmetric=True)
+            assert asym.amax == pytest.approx(abs(value))
+            assert asym.lo == pytest.approx(value)
+            assert asym.hi == pytest.approx(value)
+
+
 def test_percentile_and_kl_ranges() -> None:
     gen = torch.Generator().manual_seed(3)
     x = _laplace(gen, 100_000)

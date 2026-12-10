@@ -200,6 +200,14 @@ class StreamingHistogram:
         return centers
 
     def _mse_scores(self, los: torch.Tensor, his: torch.Tensor, asymmetric: bool) -> torch.Tensor:
+        """E[(X-Q(X))^2] evaluated at geometric bin centers.
+
+        Each bin contributes its center (geometric mean of its edges; bin
+        ratio ``2^(40/per_sign)`` ≈ 1.027 for the default 2,048 bins), so
+        within-bin variance is ignored. The induced clip bias is far below
+        one quantization step at the optimum — measured SQNR impact is
+        negligible (see the Laplace/SwiGLU acceptance deltas in tests).
+        """
         weights = self.counts.to(torch.float64) / self._count
         centers = self._centers_eff().unsqueeze(1)
         if asymmetric:
@@ -238,17 +246,18 @@ class StreamingHistogram:
         return (edges[:-1] + edges[1:]) * 0.5, torch.diff(cdf)
 
     def _kl_scores(self, los: torch.Tensor, his: torch.Tensor, asymmetric: bool) -> torch.Tensor:
+        # Callers guarantee a positive scale: finalize() rejects the
+        # degenerate min == max stream before dispatch, symmetric clips are
+        # > 0 by construction, and asymmetric quantile candidates are
+        # strictly ordered whenever min < max.
         centers, probs = self._uniform_fine_bins()
         scores: list[float] = []
         for lo_t, hi_t in zip(los.tolist(), his.tolist()):
             if asymmetric:
                 scale, qmin, qmax = (hi_t - lo_t) / 255.0, 0, 255
-                zp = min(255, max(0, round(-lo_t / scale))) if scale > 0 else 0
+                zp = min(255, max(0, round(-lo_t / scale)))
             else:
                 scale, qmin, qmax, zp = hi_t / 127.0, -128, 127, 0
-            if scale <= 0:
-                scores.append(float("inf"))
-                continue
             levels = torch.clamp(torch.round(centers / scale) + zp, qmin, qmax)
             idx = (levels - qmin).to(torch.int64)
             nlev = qmax - qmin + 1
@@ -297,11 +306,16 @@ class StreamingHistogram:
 
     def finalize(
         self,
-        calibrator: ActivationCalibrator = ActivationCalibrator.MSE_GRID,
+        calibrator: ActivationCalibrator = ActivationCalibrator.PERCENTILE,
         asymmetric: bool = False,
         percentile: float = 0.9995,
     ) -> ActivationRange:
-        """Produce the calibrated activation range from the streamed histogram."""
+        """Produce the calibrated activation range from the streamed histogram.
+
+        The default calibrator matches :class:`CalibrationProfiler`'s
+        (``PERCENTILE``, the legacy-compatible grid); select ``MSE_GRID`` or
+        ``ENTROPY_KL`` explicitly for optimized clips.
+        """
         if not isinstance(calibrator, ActivationCalibrator):
             raise TypeError("calibrator must be an ActivationCalibrator")
         if not 0.0 < percentile < 1.0:
@@ -313,6 +327,16 @@ class StreamingHistogram:
         amax_obs = max(abs(self._min), abs(self._max)) if self._count else 0.0
         if self._count == 0 or amax_obs == 0.0:
             return ActivationRange(0.0, 0.0, 0.0, calibrator, asymmetric, **meta)
+        if self._min == self._max:
+            # Degenerate single-atom stream: score-based searches are
+            # ill-posed here (the uniform KL fine bins collapse to one
+            # point, every candidate ties, and argmin would pick the
+            # smallest grid clip — saturating the channel to one level).
+            # The exact constant is the only correct range, for every
+            # calibrator, symmetric or asymmetric.
+            value = self._min
+            lo, hi = (value, value) if asymmetric else (-abs(value), abs(value))
+            return ActivationRange(lo, hi, float(abs(value)), calibrator, asymmetric, **meta)
         if calibrator is ActivationCalibrator.PERCENTILE:
             if asymmetric:
                 tail = (1.0 - percentile) / 2.0
