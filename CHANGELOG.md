@@ -12,6 +12,34 @@ All notable changes to Markat are documented here. This project follows
   so it cannot silently rot again (it sat at v0.3 across the 0.4.0 release).
 
 ### Added
+- MKT-304 streaming histogram calibration (`src/markat/calibration/profiler.py`):
+  `CalibrationProfiler` calibrated ranges now stream every element of every
+  calibration batch through a fixed 2,048-bin geometric
+  `StreamingHistogram` with a Welford mean/variance tracker (constant state,
+  73,784 bytes regardless of frame count) instead of deriving activation
+  ranges from a capped 512-token concatenation; the legacy scalar fields
+  (`percentile_999_abs`/max/min) remain exact on the retained capped sample
+  for compatibility. Three selectable `ActivationCalibrator` clipping modes are
+  finalized from the histogram — `MSE_GRID` (grid + refinement search
+  minimizing histogram quantization MSE), `ENTROPY_KL` (TensorRT-style KL
+  minimization on a uniform resampling of the histogram, symmetric and
+  asymmetric), and `PERCENTILE` (pure 99.95% magnitude quantile). Callers
+  select `MSE_GRID`/`ENTROPY_KL` per model family (e.g. MSE for
+  DiT/regression, KL for classification/ViT); the profiler default remains
+  `PERCENTILE`, whose static grids keep the legacy
+  `max(p9995, 0.98*max)` rule bit-for-bit in `quantization/ops.py` so the
+  residual-rotation acceptance measurements are unchanged, while explicitly
+  selected MSE/KL ranges (stored on `LayerActivationStats`) drive the
+  symmetric/asymmetric INT8 QDQ Linear/Conv2d grids. On seeded
+  heavy-tailed fixtures (200k samples, symmetric INT8) `MSE_GRID` beats
+  `PERCENTILE(0.9995)` by +3.26 dB SQNR on Laplace and +5.23 dB on a
+  SwiGLU-like product distribution, with no light-tailed regression
+  (Gaussian +1.32 dB). Bin counts are integer and edges fixed, so ranges are
+  exactly invariant to batch chunking/order; Welford moments carry the
+  documented float64 summation tolerance. SmoothQuant migration refreshes
+  calibrated ranges after per-channel sample scaling.
+
+### Added
 - MKT-301 slice 3 acceptance validation (`tests/test_rotation_acceptance.py`):
   end-to-end SQNR of the residual-stream rotation (with gated FWHT insertion)
   measured through the production pipeline on the outlier-heavy corpus

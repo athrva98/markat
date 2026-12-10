@@ -3,6 +3,20 @@
 
 """Runtime calibration profiling for attention structure and activation quantization sensitivity."""
 
-from markat.calibration.profiler import CalibrationProfile, CalibrationProfiler
+from markat.calibration.profiler import (
+    ActivationCalibrator,
+    ActivationRange,
+    CalibrationProfile,
+    CalibrationProfiler,
+    StreamingHistogram,
+    activation_range_from_tensor,
+)
 
-__all__ = ["CalibrationProfile", "CalibrationProfiler"]
+__all__ = [
+    "ActivationCalibrator",
+    "ActivationRange",
+    "CalibrationProfile",
+    "CalibrationProfiler",
+    "StreamingHistogram",
+    "activation_range_from_tensor",
+]

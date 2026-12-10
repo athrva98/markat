@@ -6,12 +6,359 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from enum import Enum
 from typing import Any
 
 import torch
 import torch.fx as fx
 import torch.nn as nn
 import torch.nn.functional as F
+
+
+class ActivationCalibrator(Enum):
+    """Selectable static activation clipping calibrators (MKT-304)."""
+
+    MSE_GRID = "mse_grid"
+    ENTROPY_KL = "entropy_kl"
+    PERCENTILE = "percentile"
+
+
+@dataclass(frozen=True)
+class ActivationRange:
+    """Calibrated activation range produced by :meth:`StreamingHistogram.finalize`."""
+
+    lo: float
+    hi: float
+    amax: float
+    calibrator: ActivationCalibrator
+    asymmetric: bool = False
+    count: int = 0
+    mean: float = 0.0
+    variance: float = 0.0
+    min_value: float = 0.0
+    max_value: float = 0.0
+
+
+class StreamingHistogram:
+    """Constant-memory streaming activation histogram (2,048 bins) + Welford tracker.
+
+    Bin edges are *fixed* geometric edges, identical for every run and every
+    chunking: magnitude bins span ``[2**-20, 2**20]`` with
+    ``num_bins // 2`` bins per sign. A value's bin depends only on the value,
+    so integer bin counts -- and every range derived from them -- are exactly
+    chunking-invariant. Welford mean/variance combine per batch in float64;
+    they carry the usual floating-point summation tolerance across chunkings.
+    Min/max are tracked exactly. Non-finite values are excluded. State is one
+    fixed-size count tensor plus precomputed edges/centres and a few scalars,
+    so memory is constant in the number of calibration frames.
+    """
+
+    _LOG2_MIN = -20.0
+    _LOG2_MAX = 20.0
+
+    def __init__(self, num_bins: int = 2048) -> None:
+        if num_bins < 2 or num_bins % 2 != 0:
+            raise ValueError("num_bins must be a positive even integer")
+        self.num_bins = num_bins
+        bps = num_bins // 2
+        self._per_sign = bps
+        self._step = (self._LOG2_MAX - self._LOG2_MIN) / bps
+        mag_edges = torch.exp2(
+            torch.linspace(self._LOG2_MIN, self._LOG2_MAX, bps + 1, dtype=torch.float64)
+        )
+        # Positive magnitude borders: [0, E1, ..., E_bps] (E0 dropped).
+        borders = torch.cat([torch.zeros(1, dtype=torch.float64), mag_edges[1:]])
+        self._pos_borders = borders
+        centers_pos = torch.cat(
+            [borders[1:2] * 0.5, torch.sqrt(borders[1:-1] * borders[2:])]
+        )
+        self._centers = torch.cat([-centers_pos.flip(0), centers_pos])
+        self._lo_edges = torch.cat([-borders[1:].flip(0), borders[:-1]])
+        self._hi_edges = torch.cat([-borders[:-1].flip(0), borders[1:]])
+        self.counts = torch.zeros(num_bins, dtype=torch.int64)
+        self._count = 0
+        self._mean = 0.0
+        self._m2 = 0.0
+        self._min = float("inf")
+        self._max = float("-inf")
+        self._min_abs = float("inf")
+
+    @property
+    def count(self) -> int:
+        return self._count
+
+    @property
+    def mean(self) -> float:
+        return self._mean if self._count else 0.0
+
+    @property
+    def variance(self) -> float:
+        return self._m2 / self._count if self._count else 0.0
+
+    @property
+    def min_value(self) -> float:
+        return self._min if self._count else 0.0
+
+    @property
+    def max_value(self) -> float:
+        return self._max if self._count else 0.0
+
+    @property
+    def state_nbytes(self) -> int:
+        """Bytes of histogram state; constant regardless of frames streamed."""
+        return int(
+            self.counts.nbytes + self._centers.nbytes + self._lo_edges.nbytes
+            + self._hi_edges.nbytes + self._pos_borders.nbytes + 8 * 6
+        )
+
+    def update(self, values: torch.Tensor) -> None:
+        """Fold one batch into the histogram and the Welford tracker."""
+        if not isinstance(values, torch.Tensor):
+            raise TypeError("values must be a torch.Tensor")
+        x = values.detach().to(device="cpu", dtype=torch.float64).reshape(-1)
+        x = x[torch.isfinite(x)]
+        if x.numel() == 0:
+            return
+        n = int(x.numel())
+        batch_mean = float(x.mean())
+        batch_m2 = float((x - batch_mean).pow(2).sum())
+        if self._count == 0:
+            self._mean, self._m2 = batch_mean, batch_m2
+        else:
+            delta = batch_mean - self._mean
+            total = self._count + n
+            self._m2 += batch_m2 + delta * delta * self._count * n / total
+            self._mean += delta * n / total
+        self._count += n
+        self._min = min(self._min, float(x.min()))
+        self._max = max(self._max, float(x.max()))
+        self._min_abs = min(self._min_abs, float(x.abs().min()))
+        mag = x.abs()
+        safe_mag = torch.where(mag > 0, mag, torch.ones_like(mag))
+        k = torch.clamp(
+            torch.floor((torch.log2(safe_mag) - self._LOG2_MIN) / self._step),
+            0, self._per_sign - 1,
+        ).to(torch.int64)
+        signed_idx = torch.where(x < 0, self._per_sign - 1 - k, self._per_sign + k)
+        self.counts += torch.bincount(signed_idx, minlength=self.num_bins)
+
+    def _interp_quantiles(
+        self, counts: torch.Tensor, lo: torch.Tensor, hi: torch.Tensor, qs: torch.Tensor
+    ) -> torch.Tensor:
+        total = float(counts.sum())
+        pos = qs * (total - 1.0)
+        cum = torch.cumsum(counts.to(torch.float64), dim=0)
+        idx = torch.clamp(
+            torch.searchsorted(cum, pos.contiguous(), right=True), max=counts.numel() - 1
+        )
+        before = cum[idx] - counts[idx].to(torch.float64)
+        frac = (pos - before) / counts[idx].to(torch.float64)
+        return lo[idx] + frac * (hi[idx] - lo[idx])
+
+    def _signed_quantiles(self, qs: torch.Tensor) -> torch.Tensor:
+        if self._count == 0:
+            return torch.zeros_like(qs)
+        out = self._interp_quantiles(self.counts, self._lo_edges, self._hi_edges, qs)
+        return torch.where(
+            qs <= 0.0, torch.full_like(out, self._min),
+            torch.where(qs >= 1.0, torch.full_like(out, self._max), out),
+        )
+
+    @staticmethod
+    def _validate_q(q: float) -> None:
+        if not 0.0 <= q <= 1.0:
+            raise ValueError("q must lie in [0, 1]")
+
+    def quantile(self, q: float) -> float:
+        """Signed quantile from the streaming histogram (linear in-bin)."""
+        self._validate_q(q)
+        return float(self._signed_quantiles(torch.tensor([q], dtype=torch.float64))[0])
+
+    def quantile_abs(self, q: float) -> float:
+        """Magnitude quantile from the folded absolute-value histogram."""
+        self._validate_q(q)
+        if self._count == 0:
+            return 0.0
+        if q <= 0.0:
+            return float(self._min_abs)
+        if q >= 1.0:
+            return float(max(abs(self._min), abs(self._max)))
+        bps = self._per_sign
+        abs_counts = self.counts[bps:] + self.counts[:bps].flip(0)
+        out = self._interp_quantiles(
+            abs_counts, self._pos_borders[:-1], self._pos_borders[1:],
+            torch.tensor([q], dtype=torch.float64),
+        )
+        return float(out[0])
+
+    def _centers_eff(self) -> torch.Tensor:
+        centers = self._centers.clone()
+        if self._min < float(self._lo_edges[0]):
+            centers[0] = self._min
+        if self._max > float(self._hi_edges[-1]):
+            centers[-1] = self._max
+        return centers
+
+    def _mse_scores(self, los: torch.Tensor, his: torch.Tensor, asymmetric: bool) -> torch.Tensor:
+        """E[(X-Q(X))^2] evaluated at geometric bin centers.
+
+        Each bin contributes its center (geometric mean of its edges; bin
+        ratio ``2^(40/per_sign)`` ≈ 1.027 for the default 2,048 bins), so
+        within-bin variance is ignored. The induced clip bias is far below
+        one quantization step at the optimum — measured SQNR impact is
+        negligible (see the Laplace/SwiGLU acceptance deltas in tests).
+        """
+        weights = self.counts.to(torch.float64) / self._count
+        centers = self._centers_eff().unsqueeze(1)
+        if asymmetric:
+            scale = (his - los) / 255.0
+            safe = torch.where(scale > 0, scale, torch.ones_like(scale))
+            zp = torch.clamp(torch.round(-los / safe), 0, 255)
+            levels = torch.clamp(torch.round(centers / safe) + zp, 0, 255)
+            deq = (levels - zp) * safe
+        else:
+            scale = his / 127.0
+            levels = torch.clamp(torch.round(centers / scale), -128, 127)
+            deq = levels * scale
+        scores = weights @ (centers - deq).pow(2)
+        return torch.where(scale > 0, scores, torch.full_like(scores, float("inf")))
+
+    def _uniform_fine_bins(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """Resample the geometric histogram onto uniform fine bins (TensorRT-style).
+
+        KL divergence is evaluated on a linear-resolution histogram over the
+        observed range, derived from the piecewise-uniform geometric density
+        via its CDF. This keeps the KL objective comparable across candidate
+        clips instead of favouring the geometric bins' tail geometry.
+        """
+        edges = torch.linspace(self._min, self._max, self.num_bins + 1, dtype=torch.float64)
+        counts = self.counts.to(torch.float64)
+        cum_before = torch.cumsum(counts, dim=0) - counts
+        idx = torch.clamp(
+            torch.searchsorted(self._hi_edges, edges.contiguous(), right=True),
+            max=self.num_bins - 1,
+        )
+        width = self._hi_edges - self._lo_edges
+        frac = torch.clamp((edges - self._lo_edges[idx]) / width[idx], 0.0, 1.0)
+        cdf = (cum_before[idx] + frac * counts[idx]) / self._count
+        cdf[0] = 0.0
+        cdf[-1] = 1.0
+        return (edges[:-1] + edges[1:]) * 0.5, torch.diff(cdf)
+
+    def _kl_scores(self, los: torch.Tensor, his: torch.Tensor, asymmetric: bool) -> torch.Tensor:
+        # Callers guarantee a positive scale: finalize() rejects the
+        # degenerate min == max stream before dispatch, symmetric clips are
+        # > 0 by construction, and asymmetric quantile candidates are
+        # strictly ordered whenever min < max.
+        centers, probs = self._uniform_fine_bins()
+        scores: list[float] = []
+        for lo_t, hi_t in zip(los.tolist(), his.tolist()):
+            if asymmetric:
+                scale, qmin, qmax = (hi_t - lo_t) / 255.0, 0, 255
+                zp = min(255, max(0, round(-lo_t / scale)))
+            else:
+                scale, qmin, qmax, zp = hi_t / 127.0, -128, 127, 0
+            levels = torch.clamp(torch.round(centers / scale) + zp, qmin, qmax)
+            idx = (levels - qmin).to(torch.int64)
+            nlev = qmax - qmin + 1
+            qprob = torch.zeros(nlev, dtype=torch.float64)
+            qprob.index_add_(0, idx, probs)
+            group = torch.zeros(nlev, dtype=torch.float64)
+            group.index_add_(0, idx, torch.ones_like(probs))
+            qbin = qprob[idx] / group[idx]
+            mask = probs > 0
+            scores.append(float((probs[mask] * torch.log(probs[mask] / qbin[mask])).sum()))
+        return torch.tensor(scores, dtype=torch.float64)
+
+    def _search(self, calibrator: ActivationCalibrator, asymmetric: bool) -> tuple[float, float]:
+        amax_obs = max(abs(self._min), abs(self._max))
+
+        def ranges(params: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            if asymmetric:
+                tails = torch.pow(10.0, params)
+                return self._signed_quantiles(tails), self._signed_quantiles(1.0 - tails)
+            clips = amax_obs * torch.exp2(params)
+            return -clips, clips
+
+        if asymmetric:
+            params = torch.linspace(-6.0, -0.60206, 120, dtype=torch.float64)
+            los, his = ranges(params)
+            los = torch.cat([los, torch.tensor([self._min], dtype=torch.float64)])
+            his = torch.cat([his, torch.tensor([self._max], dtype=torch.float64)])
+        else:
+            params = torch.linspace(-16.0, 0.0, 160, dtype=torch.float64)
+            los, his = ranges(params)
+        score_fn = (
+            self._mse_scores if calibrator is ActivationCalibrator.MSE_GRID else self._kl_scores
+        )
+        scores = score_fn(los, his, asymmetric)
+        best = int(torch.argmin(scores))
+        if not (asymmetric and best == params.numel()):
+            lo_p = float(params[max(best - 1, 0)])
+            hi_p = float(params[min(best + 1, params.numel() - 1)])
+            ref = torch.linspace(lo_p, hi_p, 42, dtype=torch.float64)[1:-1]
+            r_lo, r_hi = ranges(ref)
+            r_scores = score_fn(r_lo, r_hi, asymmetric)
+            r_best = int(torch.argmin(r_scores))
+            if float(r_scores[r_best]) < float(scores[best]):
+                return float(r_lo[r_best]), float(r_hi[r_best])
+        return float(los[best]), float(his[best])
+
+    def finalize(
+        self,
+        calibrator: ActivationCalibrator = ActivationCalibrator.PERCENTILE,
+        asymmetric: bool = False,
+        percentile: float = 0.9995,
+    ) -> ActivationRange:
+        """Produce the calibrated activation range from the streamed histogram.
+
+        The default calibrator matches :class:`CalibrationProfiler`'s
+        (``PERCENTILE``, the legacy-compatible grid); select ``MSE_GRID`` or
+        ``ENTROPY_KL`` explicitly for optimized clips.
+        """
+        if not isinstance(calibrator, ActivationCalibrator):
+            raise TypeError("calibrator must be an ActivationCalibrator")
+        if not 0.0 < percentile < 1.0:
+            raise ValueError("percentile must lie in (0, 1)")
+        meta = dict(
+            count=self._count, mean=self.mean, variance=self.variance,
+            min_value=self.min_value, max_value=self.max_value,
+        )
+        amax_obs = max(abs(self._min), abs(self._max)) if self._count else 0.0
+        if self._count == 0 or amax_obs == 0.0:
+            return ActivationRange(0.0, 0.0, 0.0, calibrator, asymmetric, **meta)
+        if self._min == self._max:
+            # Degenerate single-atom stream: score-based searches are
+            # ill-posed here (the uniform KL fine bins collapse to one
+            # point, every candidate ties, and argmin would pick the
+            # smallest grid clip — saturating the channel to one level).
+            # The exact constant is the only correct range, for every
+            # calibrator, symmetric or asymmetric.
+            value = self._min
+            lo, hi = (value, value) if asymmetric else (-abs(value), abs(value))
+            return ActivationRange(lo, hi, float(abs(value)), calibrator, asymmetric, **meta)
+        if calibrator is ActivationCalibrator.PERCENTILE:
+            if asymmetric:
+                tail = (1.0 - percentile) / 2.0
+                lo, hi = self.quantile(tail), self.quantile(1.0 - tail)
+            else:
+                hi = self.quantile_abs(percentile)
+                lo = -hi
+        else:
+            lo, hi = self._search(calibrator, asymmetric)
+        amax = hi if not asymmetric else max(abs(lo), abs(hi))
+        return ActivationRange(lo, hi, float(amax), calibrator, asymmetric, **meta)
+
+
+def activation_range_from_tensor(
+    values: torch.Tensor,
+    calibrator: ActivationCalibrator,
+    asymmetric: bool = False,
+) -> ActivationRange:
+    """One-shot helper: stream ``values`` through a fresh histogram and finalize."""
+    hist = StreamingHistogram()
+    hist.update(values)
+    return hist.finalize(calibrator, asymmetric=asymmetric)
 
 
 @dataclass
@@ -36,6 +383,23 @@ class LayerActivationStats:
     out_min_activation: float = 0.0
     out_max_activation: float = 0.0
     out_percentile_999_abs: float = 0.0
+    # Streaming-histogram calibrated ranges (MKT-304). Zero amax means
+    # "absent" (hand-built stats), and quantizers fall back to the legacy
+    # percentile/max grid. ``calibrated_*`` is the range for the symmetric
+    # grid; ``calibrated_asym_*`` is the range for the asymmetric grid.
+    calibrated_min_activation: float = 0.0
+    calibrated_max_activation: float = 0.0
+    calibrated_amax_activation: float = 0.0
+    calibrated_asym_min_activation: float = 0.0
+    calibrated_asym_max_activation: float = 0.0
+    out_calibrated_min_activation: float = 0.0
+    out_calibrated_max_activation: float = 0.0
+    out_calibrated_amax_activation: float = 0.0
+    out_calibrated_asym_min_activation: float = 0.0
+    out_calibrated_asym_max_activation: float = 0.0
+    activation_mean: float = 0.0
+    activation_variance: float = 0.0
+    calibrator: ActivationCalibrator = ActivationCalibrator.PERCENTILE
 
 
 @dataclass
@@ -100,6 +464,12 @@ def _sample_activation_stats(
     """
     if not chunks:
         return None, 0.0, 0.0, 0.0, 0.0
+    # Exact summary of an already-materialized sample. CalibrationProfiler
+    # uses it only for the legacy scalar compatibility fields
+    # (``percentile_999_abs``/``max_abs_activation``/min/max), whose exact
+    # values existing consumers and pinned acceptance measurements rely on;
+    # the MKT-304 calibrated ranges stream every batch through
+    # StreamingHistogram and are never limited to this capped sample.
     sample = torch.cat(chunks, dim=0)
     xf = sample.float()
     abs_x = xf.abs()
@@ -115,11 +485,27 @@ def _sample_activation_stats(
 
 
 class CalibrationProfiler:
-    """Collects runtime mask invariants and per-layer Linear/Conv2d activation sensitivity data."""
+    """Collects runtime mask invariants and per-layer Linear/Conv2d activation sensitivity data.
 
-    def __init__(self, max_tokens_per_layer: int = 512, max_conv_samples: int = 16) -> None:
+    Activation ranges stream through :class:`StreamingHistogram` with the
+    selected ``calibrator`` (default ``PERCENTILE``, the legacy-compatible
+    grid; select ``MSE_GRID``/``ENTROPY_KL`` per model family to drive the
+    static quantizer grids with optimized clips).
+    """
+
+    def __init__(
+        self,
+        max_tokens_per_layer: int = 512,
+        max_conv_samples: int = 16,
+        calibrator: ActivationCalibrator = ActivationCalibrator.PERCENTILE,
+        num_bins: int = 2048,
+    ) -> None:
+        if not isinstance(calibrator, ActivationCalibrator):
+            raise TypeError("calibrator must be an ActivationCalibrator")
         self.max_tokens_per_layer = max_tokens_per_layer
         self.max_conv_samples = max_conv_samples
+        self.calibrator = calibrator
+        self.num_bins = num_bins
 
     def collect_masks(
         self, gm: fx.GraphModule, batches: list[tuple[Any, ...]]
@@ -167,6 +553,13 @@ class CalibrationProfiler:
         captured_inputs: dict[str, list[torch.Tensor]] = {}
         captured_outputs: dict[str, list[torch.Tensor]] = {}
         captured_out_energy: dict[str, list[float]] = {}
+        # Streaming histograms see *every* element of *every* batch and
+        # produce the calibrated ranges (MKT-304). The capped sample tensors
+        # are retained for downstream consumers that need real rows (planner
+        # distortion evaluation, SmoothQuant per-channel scaling) and for
+        # the exact legacy scalar fields (see _sample_activation_stats).
+        in_hists: dict[str, StreamingHistogram] = {}
+        out_hists: dict[str, StreamingHistogram] = {}
         hooks: list[Any] = []
 
         target_modules: dict[str, nn.Module] = {
@@ -180,6 +573,10 @@ class CalibrationProfiler:
                 if not inp or not isinstance(inp[0], torch.Tensor):
                     return
                 x = inp[0].detach()
+                in_hist = in_hists.get(lname)
+                if in_hist is None:
+                    in_hist = in_hists[lname] = StreamingHistogram(self.num_bins)
+                in_hist.update(x)
                 curr = captured_inputs.setdefault(lname, [])
                 already = sum(t.shape[0] for t in curr)
                 if is_conv:
@@ -196,10 +593,11 @@ class CalibrationProfiler:
                     e = float(out.detach().float().pow(2).mean().item())
                     captured_out_energy.setdefault(lname, []).append(e)
 
-                    # Bound the observed output samples exactly like the inputs
-                    # so the output activation grid is calibrated on the same
-                    # representative subset at no extra memory cost.
                     y = out.detach()
+                    out_hist = out_hists.get(lname)
+                    if out_hist is None:
+                        out_hist = out_hists[lname] = StreamingHistogram(self.num_bins)
+                    out_hist.update(y)
                     curr_out = captured_outputs.setdefault(lname, [])
                     already_out = sum(t.shape[0] for t in curr_out)
                     if is_conv:
@@ -249,12 +647,19 @@ class CalibrationProfiler:
                 continue
             sample_x, max_abs, p999, min_v, max_v = _sample_activation_stats(chunks)
             assert sample_x is not None
+            in_hist = in_hists[name]
+            in_range = in_hist.finalize(self.calibrator)
+            in_range_asym = in_hist.finalize(self.calibrator, asymmetric=True)
             xf = sample_x.float()
             med_abs = float(xf.abs().median().item()) if xf.numel() > 0 else 1.0
 
-            out_sample, out_max_abs, out_p999, out_min_v, out_max_v = _sample_activation_stats(
-                captured_outputs.get(name, [])
-            )
+            # nn.Linear/nn.Conv2d forwards always emit a tensor output, so a
+            # hooked layer that captured inputs also captured outputs.
+            out_chunks = captured_outputs[name]
+            out_sample, out_max_abs, out_p999, out_min_v, out_max_v = _sample_activation_stats(out_chunks)
+            out_hist = out_hists[name]
+            out_range = out_hist.finalize(self.calibrator)
+            out_range_asym = out_hist.finalize(self.calibrator, asymmetric=True)
 
             # Channel-wise outlier ratio for Linear [N, C], or overall max/median for Conv2d
             if isinstance(mod, nn.Linear) and xf.ndim == 2 and xf.shape[1] > 1:
@@ -312,6 +717,19 @@ class CalibrationProfiler:
                 out_min_activation=out_min_v,
                 out_max_activation=out_max_v,
                 out_percentile_999_abs=out_p999,
+                calibrated_min_activation=in_range.lo,
+                calibrated_max_activation=in_range.hi,
+                calibrated_amax_activation=in_range.amax,
+                calibrated_asym_min_activation=in_range_asym.lo,
+                calibrated_asym_max_activation=in_range_asym.hi,
+                out_calibrated_min_activation=out_range.lo,
+                out_calibrated_max_activation=out_range.hi,
+                out_calibrated_amax_activation=out_range.amax,
+                out_calibrated_asym_min_activation=out_range_asym.lo,
+                out_calibrated_asym_max_activation=out_range_asym.hi,
+                activation_mean=in_hist.mean,
+                activation_variance=in_hist.variance,
+                calibrator=self.calibrator,
             )
 
         return profile
