@@ -159,6 +159,9 @@ def calibrate_scene_cache_quantization(
     `CalibrationProfiler` cannot see) and summarized with the profiler's
     `_sample_activation_stats` range convention: the symmetric scale is the
     largest observed absolute value divided by 127 (INT8) or 448 (FP8 E4M3).
+    The scale is the observed amax, so thin/unrepresentative calibration
+    clips at eval time (measured: 3 batches -> 24.34 dB rollout SQNR vs
+    49.93 dB with 16 disjoint batches on the tiny bundle fixture).
     A cache tensor that is always zero (or empty) falls back to a unit scale,
     which quantizes its zeros exactly.
     """

@@ -932,7 +932,7 @@ def _apply_scene_cache_qdq(
             f"scene encoder exposes {len(scene_proto.graph.output)} outputs but "
             f"scene-cache calibration produced {count} tensors"
         )
-    if len(step_proto.graph.input) < 2 + count:
+    if len(step_proto.graph.input) != 2 + count:
         raise ValueError(
             f"denoise_step exposes {len(step_proto.graph.input) - 2} scene-cache "
             f"inputs but calibration produced {count} tensors"

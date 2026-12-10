@@ -316,6 +316,27 @@ def test_scene_cache_qdq_surgery_rejects_mismatched_boundaries() -> None:
         _apply_scene_cache_qdq(scene_model, step_short, two)
 
 
+def test_scene_cache_qdq_surgery_rejects_surplus_step_inputs() -> None:
+    # Surplus step inputs must also refuse: with count=2 against inputs
+    # X,t,c0,c1,EXTRA the extra input would silently stay float at the
+    # retyped INT8 boundary instead of raising.
+    scene_model, _step_model = _tiny_protos()
+    _scene3, step_long = _tiny_protos(cache_inputs=3)
+    two = SceneCacheQuantization(
+        scheme="int8", scales=(0.01, 0.02), zero_points=(0, 0), calibration_batches=1
+    )
+    with pytest.raises(ValueError, match="scene-cache inputs"):
+        _apply_scene_cache_qdq(scene_model, step_long, two)
+    # The refused call must not have retyped anything on either graph.
+    assert [o.type.tensor_type.elem_type for o in scene_model.graph.output] == [
+        onnx.TensorProto.FLOAT,
+        onnx.TensorProto.FLOAT,
+    ]
+    assert [i.type.tensor_type.elem_type for i in step_long.graph.input[2:]] == [
+        onnx.TensorProto.FLOAT,
+    ] * 3
+
+
 def test_bundle_int8_handoff_footprint_independent_ort_and_rollout_sqnr(
     tmp_path: Path,
 ) -> None:
