@@ -445,6 +445,37 @@ class _EinsumAttention(nn.Module):
         return self.out_proj(mixed.permute(0, 2, 1, 3).reshape(batch, seq, -1))
 
 
+class _MaskedAttentionSoftmax(nn.Module):
+    """Explicit masked attention: chunked QKV, additive causal mask, softmax.
+
+    MKT-236 witness: canonicalisation rewrites ``chunk`` to ``split`` and the
+    e-graph splices the ``split`` + ``getitem`` selections back as static
+    slices. The manifest pins the exact estimated-memory delta so the splice
+    can never again print higher traffic than the chain it replaced.
+    """
+
+    def __init__(self, dim: int = 32, heads: int = 4, seq: int = 16) -> None:
+        super().__init__()
+        self.heads = heads
+        self.head_dim = dim // heads
+        self.dim = dim
+        self.qkv = nn.Linear(dim, dim * 3)
+        self.out = nn.Linear(dim, dim)
+        additive = torch.triu(torch.full((seq, seq), float("-inf")), diagonal=1)
+        self.register_buffer("attn_mask", additive)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        q, k, v = self.qkv(x).chunk(3, dim=-1)
+        batch, seq, _ = x.shape
+        q = q.view(batch, seq, self.heads, self.head_dim).transpose(1, 2)
+        k = k.view(batch, seq, self.heads, self.head_dim).transpose(1, 2)
+        v = v.view(batch, seq, self.heads, self.head_dim).transpose(1, 2)
+        scores = torch.matmul(q, k.transpose(-2, -1)) * (self.head_dim**-0.5)
+        weights = F.softmax(scores + self.attn_mask, dim=-1)
+        context = torch.matmul(weights, v)
+        return self.out(context.transpose(1, 2).reshape(batch, seq, self.dim))
+
+
 # ---------------------------------------------------------------------------
 # Family: sequence / 1D
 # ---------------------------------------------------------------------------
@@ -1334,6 +1365,13 @@ def _entries() -> dict[str, CorpusEntry]:
             build=lambda: _EinsumAttention().eval(),
             input_shapes=((2, 16, 16),),
             seed=20614,
+        ),
+        "attention_masked_manual_softmax": CorpusEntry(
+            name="attention_masked_manual_softmax",
+            family="attention",
+            build=lambda: _MaskedAttentionSoftmax().eval(),
+            input_shapes=((2, 16, 32),),
+            seed=20677,
         ),
         # --- sequence / 1D ------------------------------------------------
         "sequence_conv1d_audio": CorpusEntry(

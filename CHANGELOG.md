@@ -10,6 +10,18 @@ All notable changes to Markat are documented here. This project follows
 - The README status line now names the current release (`v0.4.1 (beta)`) and is
   pinned by `tests/test_version.py::test_readme_status_matches_package_version`
   so it cannot silently rot again (it sat at v0.3 across the 0.4.0 release).
+- MKT-236: masked-attention rewrites no longer raise the report's estimated
+  memory traffic. The e-graph splicer re-emits lifted `split`/`getitem`
+  selections as `torch.narrow` views, but the cost model priced `narrow` as a
+  full read+write copy while the chain it replaced cost 15% of the output
+  bytes — so the guard approved a splice (priced on slices) whose printed
+  traffic rose (136,499 B -> 182,579 B on the regression fixture). `narrow`
+  is now a registered cost-only view descriptor priced like
+  `split`/`getitem`, and the e-graph `slice` e-node prices at the same view
+  rate, unifying the guard basis with the report basis. Pinned by
+  `tests/test_masked_attention_cost.py` (both engines) and the new
+  `attention_masked_manual_softmax` corpus entry (exact
+  `mem_byte_delta=-1228.8`; pre-fix `+46080.0`).
 
 ### Added
 - MKT-304 streaming histogram calibration (`src/markat/calibration/profiler.py`):
