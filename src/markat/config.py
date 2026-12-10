@@ -126,6 +126,11 @@ class QuantizationConfig:
     """
 
     enabled: bool = True
+    # INT4_GROUPWISE is deliberately not a default candidate (MKT-234): its
+    # ONNX lowering is defective today (MKT-235), so the default pipeline
+    # must not emit INT4 artifacts unasked. Explicit INT4 requests are
+    # honoured -- the generic profile declares the scheme, so the profile
+    # intersection in SimplificationConfig preserves them.
     candidate_schemes: list[QuantScheme] = field(
         default_factory=lambda: [
             QuantScheme.FP32,
@@ -133,7 +138,6 @@ class QuantizationConfig:
             QuantScheme.INT8_STATIC_QDQ,
             QuantScheme.INT8_DYNAMIC,
             QuantScheme.INT8_WEIGHT_ONLY,
-            QuantScheme.INT4_GROUPWISE,
         ]
     )
     min_sqnr_db: float = 26.0

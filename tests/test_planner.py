@@ -181,8 +181,11 @@ def _planner_only_config(min_sqnr_db: float) -> SimplificationConfig:
 def test_default_config_filters_candidate_schemes_by_resolved_profile() -> None:
     cfg = SimplificationConfig()
     assert cfg.target_backend is None
-    # Generic ONNX Runtime CPU has no BF16 GEMM and does not declare INT4, so the
-    # default pipeline may not plan either one.
+    # Generic ONNX Runtime CPU has no BF16 GEMM, so the default pipeline may
+    # not plan BF16. INT4_GROUPWISE is declared on the generic profile
+    # (MKT-234) but is not a default candidate -- it is an explicit opt-in
+    # while its ONNX lowering is defective (MKT-235) -- so it is absent here
+    # too, now by opt-in rather than by silent candidate pruning.
     assert cfg.quantization.candidate_schemes == [
         QuantScheme.FP32,
         QuantScheme.INT8_STATIC_QDQ,
