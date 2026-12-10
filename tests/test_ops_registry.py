@@ -410,6 +410,10 @@ def test_cost_only_descriptors_cover_the_cost_model_targets() -> None:
         # own accounting for these.
         "mean",
         "sum",
+        # MKT-236: the selection view the e-graph splicer emits for a static
+        # slice; cost-only so the report prices the emission as a view while
+        # the lifting gate's accepted set stays unchanged.
+        "narrow",
     }
     registered_functions = {
         target for descriptor in cost_only for target in descriptor.function_targets
@@ -423,6 +427,7 @@ def test_cost_only_descriptors_cover_the_cost_model_targets() -> None:
         torch.clone,
         torch.mean,
         torch.sum,
+        torch.narrow,
     }
     # The ATen overloads join the set when the running torch build provides
     # them: torch.export graphs carry them as call_function targets, and the
@@ -433,6 +438,7 @@ def test_cost_only_descriptors_cover_the_cost_model_targets() -> None:
         ("clone", "default"),
         ("mean", "dim"),
         ("sum", "dim_IntList"),
+        ("narrow", "default"),
     ):
         target = _aten_overload(name, overload)
         if target is not None:
@@ -440,7 +446,7 @@ def test_cost_only_descriptors_cover_the_cost_model_targets() -> None:
     assert registered_functions == expected_functions
     # The Tensor.addmm method spelling was classified by the pre-registry
     # "addmm" name match, so it stays classified.
-    assert registered_methods == {"addmm", "clone", "mean", "sum"}
+    assert registered_methods == {"addmm", "clone", "mean", "sum", "narrow"}
 
 
 def test_call_targets_are_unique_across_descriptors() -> None:
@@ -492,6 +498,10 @@ def test_lookup_op_resolves_known_function_and_method_targets() -> None:
         # would add carry no algebraic meaning for the parity oracle.
         "mean",
         "sum",
+        # narrow is the cost-only view the splicer emits for slice e-nodes;
+        # its spellings are covered by the cost-model and masked-attention
+        # regression tests instead of the parity-oracle trace.
+        "narrow",
     }
     for descriptor in OP_REGISTRY.values():
         for target in descriptor.function_targets:
@@ -762,6 +772,7 @@ def test_registry_descriptor_invariants() -> None:
         "getitem",
         "split",
         "chunk",
+        "narrow",
         "clone",
         "conv1d",
         "conv2d",
@@ -821,6 +832,7 @@ def test_registry_semantic_flags() -> None:
         "unsqueeze",
         "squeeze",
         "unflatten",
+        "narrow",
     }
     # The liftable subset is exactly the algebraic gate's accepted set; the
     # cost-only remainder is classified by the cost model only.

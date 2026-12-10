@@ -652,6 +652,22 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
         flops_fn=_zero_flops,
     ),
     OpDescriptor(
+        # Selection view the e-graph splicer emits for a static slice e-node
+        # (MKT-236). Cost-only like split/chunk: registered so the cost model
+        # prices every spelling (functional, method, ATen overload) as the
+        # metadata-only view it is, while ``liftable=False`` keeps the
+        # lifting gate's accepted set unchanged.
+        name="narrow",
+        function_targets=_resolved_targets(
+            torch.narrow, aten=(("narrow", "default"),)
+        ),
+        method_names=("narrow",),
+        arity=(3, 4),
+        layout_only=True,
+        liftable=False,
+        flops_fn=_zero_flops,
+    ),
+    OpDescriptor(
         # A clone copies every element without changing values: the same
         # read + write traffic contiguous() models.
         name="clone",

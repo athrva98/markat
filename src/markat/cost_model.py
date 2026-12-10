@@ -429,6 +429,7 @@ class RooflineCostModel:
                 "getitem",
                 "split",
                 "chunk",
+                "narrow",
             ):
                 # Metadata-only view operations unless materialization happens; charge small memory/launch cost
                 flops = 0.0
