@@ -41,3 +41,16 @@ def test_extension_crate_version_matches_package() -> None:
 
 def test_version_is_a_valid_semver_release() -> None:
     assert re.fullmatch(r"\d+\.\d+\.\d+", markat.__version__), markat.__version__
+
+def test_changelog_documents_the_current_release() -> None:
+    """The CHANGELOG's newest dated section must match the package version.
+
+    Release hygiene: a version bump without a dated CHANGELOG section ships
+    with a changelog that misquotes what was released.
+    """
+    changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    m = re.search(r"^## \[(\d+\.\d+\.\d+)\] - (\d{4}-\d{2}-\d{2})$", changelog, re.M)
+    assert m, "CHANGELOG.md has no dated release section"
+    assert m.group(1) == markat.__version__, (
+        f"CHANGELOG newest section {m.group(1)} != package version {markat.__version__}"
+    )

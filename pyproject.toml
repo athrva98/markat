@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "markat-compiler"
-version = "0.4.0"
+version = "0.4.1"
 description = "Algebraic, symbolic, structural, and target-aware PyTorch-to-ONNX/QDQ model simplifier for Robotics & AV"
 readme = "README.md"
 requires-python = ">=3.10"
