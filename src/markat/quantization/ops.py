@@ -12,7 +12,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from markat.calibration.profiler import LayerActivationStats
+from markat.calibration.profiler import ActivationCalibrator, LayerActivationStats
 from markat.config import QuantScheme
 
 
@@ -528,19 +528,33 @@ def _calibrated_activation_grid(
     min_activation: float,
     max_activation: float,
     asymmetric: bool,
+    calibrated_amax: float = 0.0,
+    calibrated_asym_min: float = 0.0,
+    calibrated_asym_max: float = 0.0,
+    calibrator: ActivationCalibrator = ActivationCalibrator.PERCENTILE,
 ) -> tuple[float, int, int, int]:
     """Return ``(scale, zero_point, qmin, qmax)`` for an observed activation range.
 
     The same rule calibrates the layer input grid and the layer output grid, so
     an amplifying layer gets an output grid sized for its own activations
-    instead of clipping them to the input range.
+    instead of clipping them to the input range. Explicitly selected
+    streaming-histogram calibrators (``MSE_GRID`` / ``ENTROPY_KL``, MKT-304)
+    win when their range is present: the symmetric grid uses the clip
+    magnitude and the asymmetric grid the ``calibrated_asym_*`` endpoints.
+    The default ``PERCENTILE`` calibrator and hand-built stats keep the
+    legacy percentile/max rule bit-for-bit, so existing pipelines (notably
+    the residual-rotation acceptance measurements, whose gate was tuned
+    around the near-max legacy grid) are unchanged unless a caller opts in.
     """
-    amax = max(percentile_abs, max_abs * 0.98, 1e-6)
+    use_calibrated = calibrated_amax > 0 and calibrator is not ActivationCalibrator.PERCENTILE
     if asymmetric:
-        span = max(max_activation - min_activation, 1e-6)
+        lo = calibrated_asym_min if use_calibrated else min_activation
+        hi = calibrated_asym_max if use_calibrated else max_activation
+        span = max(hi - lo, 1e-6)
         scale = float(span / 255.0)
-        zp = int(max(0, min(255, round(-min_activation / scale))))
+        zp = int(max(0, min(255, round(-lo / scale))))
         return scale, zp, 0, 255
+    amax = calibrated_amax if use_calibrated else max(percentile_abs, max_abs * 0.98, 1e-6)
     # TensorRT INT8 is signed 2's complement with an implicit zero point:
     # the activation grid stays [-128, 127]/zp=0.
     return float(amax / 127.0), 0, -128, 127
@@ -581,6 +595,10 @@ class StaticINT8QDQLinear(nn.Module):
                 stats.min_activation,
                 stats.max_activation,
                 asymmetric_activation,
+                calibrated_amax=stats.calibrated_amax_activation,
+                calibrated_asym_min=stats.calibrated_asym_min_activation,
+                calibrated_asym_max=stats.calibrated_asym_max_activation,
+                calibrator=stats.calibrator,
             )
         else:
             self.act_scale, self.act_zp, self.act_qmin, self.act_qmax = _calibrated_activation_grid(
@@ -604,6 +622,10 @@ class StaticINT8QDQLinear(nn.Module):
                 stats.out_min_activation,
                 stats.out_max_activation,
                 asymmetric_activation,
+                calibrated_amax=stats.out_calibrated_amax_activation,
+                calibrated_asym_min=stats.out_calibrated_asym_min_activation,
+                calibrated_asym_max=stats.out_calibrated_asym_max_activation,
+                calibrator=stats.calibrator,
             )
         else:
             out_scale, out_zp = float(self.act_scale), int(self.act_zp)
@@ -721,6 +743,10 @@ class StaticINT8QDQConv2d(nn.Module):
                 stats.min_activation,
                 stats.max_activation,
                 asymmetric_activation,
+                calibrated_amax=stats.calibrated_amax_activation,
+                calibrated_asym_min=stats.calibrated_asym_min_activation,
+                calibrated_asym_max=stats.calibrated_asym_max_activation,
+                calibrator=stats.calibrator,
             )
         else:
             self.act_scale, self.act_zp, self.act_qmin, self.act_qmax = _calibrated_activation_grid(
@@ -741,6 +767,10 @@ class StaticINT8QDQConv2d(nn.Module):
                 stats.out_min_activation,
                 stats.out_max_activation,
                 asymmetric_activation,
+                calibrated_amax=stats.out_calibrated_amax_activation,
+                calibrated_asym_min=stats.out_calibrated_asym_min_activation,
+                calibrated_asym_max=stats.out_calibrated_asym_max_activation,
+                calibrator=stats.calibrator,
             )
         else:
             out_scale, out_zp = float(self.act_scale), int(self.act_zp)
