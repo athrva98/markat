@@ -29,6 +29,25 @@ All notable changes to Markat are documented here. This project follows
   guardrail keeps them FP32). Pinned deterministically in
   `tests/test_int4_plannability.py`; the scheme-forced rotation deltas in
   `tests/test_rotation_acceptance.py` are unaffected.
+- MKT-240: the e-graph guard and the report now price the remaining
+  layout/copy/conv ops on one basis, so a splice the guard approves can no
+  longer print as a regression. Flatten/unsqueeze/squeeze/unflatten were
+  tiebreak-only in the guard (zero work on any tensor size) and
+  transpose/permute/reshape cost 0.2x output bytes there, while the report
+  priced every view at 0.15x; `contiguous` cost 0.5x in the guard vs the
+  report's full in+out copy. All views (and realised `layout` steps) now
+  price 0 FLOPs + 15% of output bytes on both sides, and `contiguous`
+  prices the in+out copy on both. Functional `F.conv2d` charged bare
+  output-element FLOPs in the report while the guard priced real MACs;
+  the report now uses the exact contraction (the same formula it already
+  applied to `nn.Conv2d` modules), and the guard's conv traffic includes
+  bias bytes like the report's. Corpus pins updated with measured values:
+  `attention_bert_manual_mha` node_delta 2 -> 6 (identical rule multisets
+  and flops_delta; the layout-canonical extraction now ties at the
+  unified view rate) and `egraph_slice_prune_1x1_conv` absolute FLOPs
+  +3600 at every dynamic point (the retained conv reprices 240 -> 3840;
+  flops_delta unchanged). Pinned by the guard==report huge-tensor probes
+  in `tests/test_cost_model.py`.
 
 ### Added
 - MKT-238 static-shape export warning (`src/markat/exporter/onnx_export.py`):

@@ -249,6 +249,24 @@ def _interpolate_flops(
     return taps * float(out_numel)
 
 
+def _conv_pair(value: Any, default: tuple[int, int]) -> tuple[int, int]:
+    """Normalise a conv ``stride``/``padding``/``dilation`` to an ``(h, w)`` pair.
+
+    Ints broadcast to both axes; length-2 int sequences pass through.
+    Anything else (including bools) is not a shape the guard's lifting
+    accepts, so the documented default applies.
+    """
+    if isinstance(value, int) and not isinstance(value, bool):
+        return (value, value)
+    if (
+        isinstance(value, (tuple, list))
+        and len(value) == 2
+        and all(isinstance(item, int) and not isinstance(item, bool) for item in value)
+    ):
+        return (int(value[0]), int(value[1]))
+    return default
+
+
 def _grid_sample_flops(
     out_shape: tuple[Any, ...] | None, bindings: DimBindings
 ) -> float:
@@ -422,6 +440,74 @@ class RooflineCostModel:
                     causal_factor = 0.5 if is_causal and seq_q == seq_k else 1.0
                     flops = 4.0 * bsz * heads * seq_q * seq_k * head_dim * causal_factor
                     # Flash/fused SDPA avoids materializing SxS intermediate score matrix in HBM!
+            elif op_name == "conv2d_functional":
+                # Exact multiply-accumulate FLOPs (MKT-240): the same
+                # formula ``_conv_module_flops`` applies to nn.Conv2d
+                # modules and the guard applies to the conv2d e-node, so
+                # a 1x1 conv and the matmul it rewrites to price
+                # identically. The previous output-element default
+                # understated a huge convolution by orders of magnitude
+                # while the guard priced its real MACs. The output extent
+                # is derived from the operands and stride/padding/
+                # dilation exactly as the guard derives it -- spliced
+                # conv nodes can carry stale input-shaped output
+                # metadata -- and traffic is inputs (bias included) plus
+                # that derived output, matching the guard's operand sum.
+                # Operands without rank-4 shapes keep the guard's
+                # zero-FLOP unknown-shape fallback.
+                if (
+                    len(in_shapes) >= 2
+                    and len(in_shapes[0]) == 4
+                    and len(in_shapes[1]) == 4
+                ):
+                    stride_arg = node.kwargs.get(
+                        "stride", node.args[3] if len(node.args) > 3 else 1
+                    )
+                    padding_arg = node.kwargs.get(
+                        "padding", node.args[4] if len(node.args) > 4 else 0
+                    )
+                    dilation_arg = node.kwargs.get(
+                        "dilation", node.args[5] if len(node.args) > 5 else 1
+                    )
+                    groups_arg = node.kwargs.get(
+                        "groups", node.args[6] if len(node.args) > 6 else 1
+                    )
+                    groups = (
+                        int(groups_arg)
+                        if isinstance(groups_arg, int)
+                        and not isinstance(groups_arg, bool)
+                        and groups_arg > 0
+                        else 1
+                    )
+                    stride_h, stride_w = _conv_pair(stride_arg, (1, 1))
+                    padding_h, padding_w = _conv_pair(padding_arg, (0, 0))
+                    dilation_h, dilation_w = _conv_pair(dilation_arg, (1, 1))
+                    if stride_h > 0 and stride_w > 0:
+                        batch, channels = in_shapes[0][0], in_shapes[0][1]
+                        out_channels, _, kernel_h, kernel_w = in_shapes[1]
+                        out_h = max(
+                            (in_shapes[0][2] + 2 * padding_h - dilation_h * (kernel_h - 1) - 1)
+                            // stride_h
+                            + 1,
+                            0,
+                        )
+                        out_w = max(
+                            (in_shapes[0][3] + 2 * padding_w - dilation_w * (kernel_w - 1) - 1)
+                            // stride_w
+                            + 1,
+                            0,
+                        )
+                        out_numel = batch * out_channels * out_h * out_w
+                        flops = float(
+                            2
+                            * out_numel
+                            * (channels // groups)
+                            * kernel_h
+                            * kernel_w
+                        )
+                        mem_bytes = float(
+                            in_bytes + out_numel * _dtype_bytes(out_dtype)
+                        )
             elif op_name in ("contiguous", "clone"):
                 flops = 0.0
                 mem_bytes = float(in_bytes + out_bytes)
