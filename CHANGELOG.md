@@ -31,6 +31,15 @@ All notable changes to Markat are documented here. This project follows
   `tests/test_rotation_acceptance.py` are unaffected.
 
 ### Added
+- MKT-238 static-shape export warning (`src/markat/exporter/onnx_export.py`):
+  `export_onnx` now emits a `RuntimeWarning` when no `dynamic_shapes` are
+  supplied (`None` or empty) and an example input's leading (batch) dimension
+  exceeds 1, because the exported ONNX graph is then locked to the example
+  batch shape and other batch sizes are rejected at runtime rather than
+  failing at export time; pass `dynamic_shapes` (e.g. a `torch.export.Dim`
+  on axis 0) for a variable-batch graph. Warning only: exported artifacts
+  are byte-identical with or without it, pinned in
+  `tests/test_dynamic_shapes.py`.
 - MKT-304 streaming histogram calibration (`src/markat/calibration/profiler.py`):
   `CalibrationProfiler` calibrated ranges now stream every element of every
   calibration batch through a fixed 2,048-bin geometric

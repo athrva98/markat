@@ -571,7 +571,10 @@ def export_onnx(
 
     `dynamic_shapes` (a `torch.export.Dim` specification keyed by input name)
     is forwarded to the dynamo ONNX exporter so declared axes are serialized as
-    named symbolic dimensions instead of baked static shapes.
+    named symbolic dimensions instead of baked static shapes. Without
+    `dynamic_shapes`, an example batch larger than 1 bakes that extent into
+    the graph and a `RuntimeWarning` says so: other batch sizes are then
+    rejected at runtime instead of being served.
 
     `external_data` controls how initializer bytes are written when
     `output_path` is given:
@@ -612,6 +615,17 @@ def export_onnx(
     quantized op independently.
     """
     ex_tuple = (example_inputs,) if isinstance(example_inputs, torch.Tensor) else tuple(example_inputs)
+    if not dynamic_shapes and any(
+        isinstance(t, torch.Tensor) and t.ndim > 0 and t.shape[0] > 1 for t in ex_tuple
+    ):
+        warnings.warn(
+            "export_onnx was called without dynamic_shapes, but an example input "
+            "has leading dimension (batch) > 1: the exported ONNX graph is locked "
+            "to the example batch shape and other batch sizes will be rejected at "
+            "runtime. Pass dynamic_shapes to export a variable-batch graph.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
     # Share untouched weights with the caller; scan unrolling and plugin flags
     # mutate only the copied module tree, never the shared tensor storage.
     export_mod = cow_clone(model)
