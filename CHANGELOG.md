@@ -6,6 +6,20 @@ All notable changes to Markat are documented here. This project follows
 
 ## [Unreleased]
 
+### Added
+- MKT-301 slice 3 acceptance validation (`tests/test_rotation_acceptance.py`):
+  end-to-end SQNR of the residual-stream rotation (with gated FWHT insertion)
+  measured through the production pipeline on the outlier-heavy corpus
+  fixtures, every row recorded to the gitignored `_bench_records/` sink with
+  full provenance. `INT8_STATIC_QDQ` meets the ticket's >= 6 dB criterion on
+  `rotation_fwht_nonlinear` (+7.58 dB FX graph / +8.50 dB executed artifact);
+  the measured failures are pinned as named finding gates instead of weakened
+  assertions — `rotation_outlier_vit` INT8 (+1.35 / +1.95 dB),
+  `INT4_GROUPWISE` never assigned by the planner on the outlier fixtures and
+  negative scheme-forced on them (+4.54 dB on the new column-outlier fixture),
+  and the MKT-235 INT4 ORT export defect (caught `BitwiseAnd` exception
+  recorded verbatim) — so the ticket stays blocked on those numbers.
+
 ### Changed
 - Process rigor: preflight is mandatory before every iteration
   (`scripts/preflight.py`). It deletes stale native extension artifacts (the
