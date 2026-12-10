@@ -10,6 +10,25 @@ All notable changes to Markat are documented here. This project follows
 - The README status line now names the current release (`v0.4.1 (beta)`) and is
   pinned by `tests/test_version.py::test_readme_status_matches_package_version`
   so it cannot silently rot again (it sat at v0.3 across the 0.4.0 release).
+- MKT-234: `INT4_GROUPWISE` is plannable again. The generic ORT CPU profile
+  did not declare the scheme, so `SimplificationConfig`'s profile
+  intersection silently pruned every explicit INT4-only candidate request
+  before the planner evaluated it — the MKT-301 slice-3 "distortion budget
+  refuses INT4" pin recorded the wrong mechanism (candidate lists contained
+  only FP32; the knapsack never saw the scheme). The generic profile now
+  declares `INT4_GROUPWISE` (weight-only dequantization to a plain FP32
+  Gemm, already permitted by the export dtype gate), and INT4 becomes an
+  explicit opt-in removed from the default candidates until the MKT-235
+  export lowering defect lands, so default-pipeline behaviour is unchanged.
+  Under the unchanged 26 dB / 0.05 floors the planner now assigns INT4 on
+  `rotation_fwht_nonlinear` (12/14 projections, 28.03 dB base / 28.22 dB
+  rotated+FWHT), on `rotation_outlier_vit` (27.11 dB base / 29.52 dB
+  rotated), and on the attention-stream projections of
+  `int4_column_outlier_vit` (fused qkv + `out`, 30.70 dB; assigning
+  `fc1`/`fc2`/`head` INT4 as well measures 12.17 dB, so the measured
+  guardrail keeps them FP32). Pinned deterministically in
+  `tests/test_int4_plannability.py`; the scheme-forced rotation deltas in
+  `tests/test_rotation_acceptance.py` are unaffected.
 
 ### Added
 - MKT-301 slice 3 acceptance validation (`tests/test_rotation_acceptance.py`):

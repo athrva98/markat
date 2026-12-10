@@ -25,16 +25,24 @@ full provenance):
    the outlier source is the patch-embed ``Conv2d``, whose own INT8 output
    Q/DQ boundary sits on the stream in both arms and is not conjugated, and
    that unconjugated boundary may mask the stream-outlier relief.
-3. FINDING — ``INT4_GROUPWISE`` is never assigned by the production knapsack
-   on either outlier-heavy corpus fixture (every eligible layer plans FP32:
-   the planner's distortion budget refuses the scheme outright), so the
-   scheme's end-to-end SQNR is measured scheme-forced: the production
-   ``INT4GroupwiseLinear`` op applied to a fixed, arm-symmetric projection set.
-   Under that measurement the corpus fixtures' deltas are negative and the
-   purpose-built column-outlier fixture reaches only ~+4.5 dB — below 6 dB.
-   The mechanism is structural: Hadamard conjugation conserves weight energy,
-   so spreading one concentrated weight outlier coarsens the per-group INT4
-   scale of every previously clean conjugated projection.
+3. RESOLVED BY MKT-234 — ``INT4_GROUPWISE`` was never assigned on either
+   outlier-heavy corpus fixture, but NOT because the knapsack's distortion
+   budget refused it: the generic ORT CPU profile did not declare the
+   scheme, so ``SimplificationConfig``'s profile intersection silently
+   pruned the explicit INT4-only candidate request before the planner ever
+   evaluated a candidate (probe: the simplified graph's candidate lists
+   contained only FP32). The generic profile now declares INT4 (it stays
+   an explicit opt-in in the default candidates pending the MKT-235 export
+   defect) and the production planner assigns INT4 on both corpus fixtures
+   and on the column-outlier fixture under the unchanged 26 dB / 0.05
+   floors (pinned in ``tests/test_int4_plannability.py``). The
+   scheme-forced measurement below is unchanged: conjugation's delta under
+   a fixed all-projection INT4 policy is still negative on the corpus
+   fixtures and ~+4.5 dB on the purpose-built column-outlier fixture —
+   below 6 dB. The mechanism is structural: Hadamard conjugation conserves
+   weight energy, so spreading one concentrated weight outlier coarsens
+   the per-group INT4 scale of every previously clean conjugated
+   projection.
 4. FINDING — ``INT4_GROUPWISE`` artifacts cannot even be exported today
    (ticket MKT-235): the nibble-unpacking lowers to ONNX ``BitwiseAnd`` with
    mismatched int8/uint8 operands and ONNX Runtime rejects the model, so the
@@ -201,8 +209,7 @@ class _Int4ColumnOutlierViT(nn.Module):
     """Outlier-heavy ViT-like block stack carrying INPUT-CHANNEL weight outliers.
 
     The new builder covering the ``INT4_GROUPWISE`` gap: the dim-32 corpus
-    fixtures quantize a whole INT4 group per weight row, and the planner
-    refuses the scheme there outright (measured below). This fixture is wide
+    fixtures quantize a whole INT4 group per weight row. This fixture is wide
     enough (dim 128) for group-wise INT4 to be meaningful and carries large
     concentrated weight outliers on the exact projections the stream
     conjugation mixes (``fc1`` input channels 9 and 27, the same
@@ -864,17 +871,20 @@ def test_outlier_light_control_gate_refuses_and_pipeline_is_unchanged(rows, _ben
     )
 
 
-def test_finding_int4_groupwise_planner_never_assigns_on_outlier_fixtures(
-    rows, _bench_record_sink
-) -> None:
-    """FINDING: the production knapsack assigns no INT4_GROUPWISE layer on the outlier fixtures.
+def test_int4_groupwise_planner_assigns_on_outlier_fixtures(rows, _bench_record_sink) -> None:
+    """RESOLVED (MKT-234): the production planner assigns INT4_GROUPWISE on the outlier fixtures.
 
-    Under an INT4-only candidate set every eligible layer plans FP32 on both
-    corpus fixtures and in both rotation arms: the planner's distortion budget
-    refuses the scheme outright, so the ticket's INT4 acceptance is not even
-    reachable through default planning. The INT8 contrast proves the planner
-    itself assigns quantized schemes on the same fixtures (the refusal is the
-    scheme's, not a broken planner).
+    Root cause of the former fp32-only pins: the generic ORT CPU profile did
+    not declare ``INT4_GROUPWISE``, so ``SimplificationConfig``'s profile
+    intersection silently pruned the explicit INT4-only candidate request
+    and the knapsack never evaluated the scheme (the earlier recording of
+    this gate misattributed the refusal to the distortion budget). With the
+    scheme declared on the generic profile -- still an explicit opt-in in
+    the default candidates pending MKT-235 -- the planner assigns INT4 in
+    both rotation arms on both corpus fixtures under the unchanged floors
+    (exact maps and SQNR floors are pinned in
+    ``tests/test_int4_plannability.py``). The INT8 contrast is kept: the
+    planner assigns quantized schemes on the same fixtures either way.
     """
     for name_key, int8_row_key in (
         ("int4_planner_refusal_rotation_outlier_vit", "int8_rotation_outlier_vit"),
@@ -882,20 +892,22 @@ def test_finding_int4_groupwise_planner_never_assigns_on_outlier_fixtures(
     ):
         refusal = rows[name_key]
         for arm in ("base", "rot"):
-            assert refusal[arm] == {"fp32": refusal[arm].get("fp32")}, (
-                f"[{name_key} :: {arm}] planner assigned {refusal[arm]} — INT4_GROUPWISE became "
-                "plannable on this fixture; re-measure the acceptance rows"
+            assert refusal[arm].get("int4_groupwise", 0) > 0, (
+                f"[{name_key} :: {arm}] planner assigned {refusal[arm]} — "
+                "INT4_GROUPWISE is unplannable again on this fixture"
             )
-            assert "int4_groupwise" not in refusal[arm]
         contrast = rows[int8_row_key]["runs"][0]["base"]["scheme_multiset"]
         assert contrast.get("int8_static_qdq", 0) > 0, f"[{name_key}] planner assigned nothing quantized"
         _record(
             _bench_record_sink,
-            row=f"int4_groupwise/planner_refusal/{name_key}",
-            finding=True,
-            finding_reason="knapsack distortion budget refuses INT4_GROUPWISE on every eligible layer",
+            row=f"int4_groupwise/planner/{name_key}",
+            finding=False,
+            finding_reason=(
+                "MKT-234: generic profile now declares INT4_GROUPWISE (explicit opt-in); "
+                "the former fp32-only assignment was candidate pruning, not the distortion budget"
+            ),
             scheme_multiset=refusal,
-            verdict="scheme-unplannable",
+            verdict="scheme-plannable",
         )
 
 
