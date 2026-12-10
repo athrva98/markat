@@ -41,6 +41,12 @@ All notable changes to Markat are documented here. This project follows
   two calibration batches to the pipeline gate and its direct refusal pin
   (ubuntu py3.10 CI showed the single-batch pipeline measurement disagreeing
   with the two-batch direct measurement).
+- AWQ activation-aware scaling (`enable_awq_scaling`, opt-in): a deterministic
+  20-point grid search over the `(act/w)^alpha` migration family minimizing
+  measured INT8 post-QDQ output MSE on calibration batches; groups migrate
+  only when the searched MSE strictly beats the unscaled baseline (projection
+  guards refuse shared/double-consumed producers). Measured corpus relief
+  +4.55 dB SQNR on the SmoothQuant outlier fixture.
 
 ### Changed
 - Process rigor: preflight is mandatory before every iteration
