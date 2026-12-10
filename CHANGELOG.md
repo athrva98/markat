@@ -6,6 +6,11 @@ All notable changes to Markat are documented here. This project follows
 
 ## [Unreleased]
 
+### Fixed
+- The README status line now names the current release (`v0.4.1 (beta)`) and is
+  pinned by `tests/test_version.py::test_readme_status_matches_package_version`
+  so it cannot silently rot again (it sat at v0.3 across the 0.4.0 release).
+
 ### Added
 - MKT-301 slice 3 acceptance validation (`tests/test_rotation_acceptance.py`):
   end-to-end SQNR of the residual-stream rotation (with gated FWHT insertion)

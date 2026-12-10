@@ -54,3 +54,16 @@ def test_changelog_documents_the_current_release() -> None:
     assert m.group(1) == markat.__version__, (
         f"CHANGELOG newest section {m.group(1)} != package version {markat.__version__}"
     )
+
+def test_readme_status_matches_package_version() -> None:
+    """The README status line must name the current release line.
+
+    Release hygiene (caught twice): the status line rotted at v0.3 across the
+    0.4.0 release, then sat at v0.4 across 0.4.1 — prose rules did not hold it
+    current, so it is pinned mechanically like the CHANGELOG section above.
+    """
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert f"**Status:** v{markat.__version__} (beta)" in readme, (
+        f"README status line is stale for package version {markat.__version__} "
+        f"(expected '**Status:** v{markat.__version__} (beta)')"
+    )
