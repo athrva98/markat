@@ -16,7 +16,7 @@ use crate::fastmap::FastSet;
 use crate::slots::{concrete_shape, Layout};
 
 /// The standard rule names in their canonical application order.
-pub const RULE_NAMES: [&str; 55] = [
+pub const RULE_NAMES: [&str; 57] = [
     "add_zero_right",
     "add_zero_left",
     "sub_zero",
@@ -36,6 +36,8 @@ pub const RULE_NAMES: [&str; 55] = [
     "affine_branch_lora_merge",
     "double_affine_branch_merge",
     "add_const_assoc",
+    "add_const_cancel",
+    "sub_const_cancel",
     "transpose_involution",
     "permute_composition",
     "reshape_collapse",
@@ -169,6 +171,8 @@ pub fn pattern_for(name: &str) -> Option<Pattern> {
             ],
         ),
         "add_const_assoc" => Pattern::op("add", vec![Pattern::op("add", vec![x, y]), z]),
+        "add_const_cancel" => Pattern::op("sub", vec![Pattern::op("add", vec![x, y]), z]),
+        "sub_const_cancel" => Pattern::op("add", vec![Pattern::op("sub", vec![x, y]), z]),
         "transpose_involution" => Pattern::op("transpose", vec![Pattern::op("transpose", vec![x])]),
         "permute_composition" => Pattern::op("permute", vec![Pattern::op("permute", vec![x])]),
         "reshape_collapse" => Pattern::op("reshape", vec![Pattern::op("reshape", vec![x])]),
@@ -231,6 +235,93 @@ fn scalar_close(value: Option<f64>, target: f64) -> bool {
 
 fn scalar_of(meta: &ClassMeta) -> Option<f64> {
     meta.scalar_val
+}
+
+fn dtype_tag_of(dtype: &Option<String>) -> &str {
+    dtype
+        .as_deref()
+        .map(|d| d.strip_prefix("torch.").unwrap_or(d))
+        .unwrap_or("")
+}
+
+/// Inverse-constant cancellation target (`(x + c) - c` / `(x - c) + c` -> `x`).
+///
+/// Mirrors `_const_cancel` in `rules.py`: integer dtypes only (the Z/2^n ring
+/// makes the pair exact for every input; binary floating point does not, for
+/// any nonzero constant), result shape must equal x's shape, both constants
+/// must be constant classes, and the constants must be provably equal — the
+/// same e-class, or distinct classes with equal integer scalar values within
+/// 2^53 (exactly representable in f64).
+///
+/// Ring identity is required: the inner op's result dtype tag must equal the
+/// outer op's tag (both known; an empty or missing tag refuses here exactly
+/// as in the Python reference). Distinct widths compute the inner wrap in
+/// the narrower ring, which cannot cancel in the wider one.
+fn const_cancel(
+    eg: &mut EGraph,
+    cid: usize,
+    x: usize,
+    y: usize,
+    z: usize,
+    inner_op: &str,
+    outer_op: &str,
+) -> Option<usize> {
+    let mx = meta(eg, x);
+    let my = meta(eg, y);
+    let mz = meta(eg, z);
+    let cid_meta = meta(eg, cid);
+    let outer_tag = dtype_tag_of(&cid_meta.dtype).to_string();
+    if !matches!(
+        outer_tag.as_str(),
+        "int8" | "int16" | "int32" | "int64" | "uint8" | "uint16" | "uint32" | "uint64"
+    ) {
+        return None;
+    }
+    let outer_nodes: Vec<ENode> = eg
+        .class(cid)
+        .map(|class| class.nodes.iter().cloned().collect())
+        .unwrap_or_default();
+    let mut inner_tag: Option<String> = None;
+    for outer_node in outer_nodes {
+        if outer_node.op != outer_op
+            || outer_node.args.len() != 2
+            || eg.find(outer_node.args[1]) != eg.find(z)
+        {
+            continue;
+        }
+        let inner_root = eg.find(outer_node.args[0]);
+        let inner_nodes: Vec<ENode> = eg
+            .class(inner_root)
+            .map(|class| class.nodes.iter().cloned().collect())
+            .unwrap_or_default();
+        for inner_node in inner_nodes {
+            if inner_node.op == inner_op
+                && inner_node.args.len() == 2
+                && eg.find(inner_node.args[0]) == eg.find(x)
+                && eg.find(inner_node.args[1]) == eg.find(y)
+            {
+                inner_tag = Some(dtype_tag_of(&meta(eg, inner_root).dtype).to_string());
+            }
+        }
+    }
+    if inner_tag.as_deref() != Some(outer_tag.as_str()) {
+        return None;
+    }
+    if mx.shape != cid_meta.shape {
+        return None;
+    }
+    if !(my.is_const && mz.is_const) {
+        return None;
+    }
+    if eg.find(y) == eg.find(z) {
+        return Some(x);
+    }
+    if let (Some(vy), Some(vz)) = (my.scalar_val, mz.scalar_val) {
+        if vy == vz && vy.fract() == 0.0 && vy.abs() <= 9_007_199_254_740_992.0 {
+            return Some(x);
+        }
+    }
+    None
 }
 
 /// Broadcast two shapes using the same right-aligned rules as the reference
@@ -1045,6 +1136,14 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                 },
             );
             Some(add_node(eg, "add", vec![x, inner], cid_meta))
+        }
+        "add_const_cancel" => {
+            let (y, z) = (y?, z?);
+            const_cancel(eg, cid, x, y, z, "add", "sub")
+        }
+        "sub_const_cancel" => {
+            let (y, z) = (y?, z?);
+            const_cancel(eg, cid, x, y, z, "sub", "add")
         }
         "transpose_involution" => {
             let outer_nodes: Vec<ENode> = eg

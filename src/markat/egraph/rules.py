@@ -344,6 +344,18 @@ def _is_scalar_close(meta: ClassMeta, target: float, tol: float = 1e-9) -> bool:
     return meta.scalar_val is not None and abs(float(meta.scalar_val) - target) <= tol
 
 
+#: Integer dtype tags (``torch.``-stripped) whose add/subtract form the ring
+#: Z/2^n, where inverse-constant cancellation is exact for every input.
+_INT_DTYPES = frozenset(
+    {"int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64"}
+)
+
+
+def _dtype_tag(dtype: Any) -> str:
+    tag = str(dtype)
+    return tag[len("torch.") :] if tag.startswith("torch.") else tag
+
+
 # -- MKT-205: contraction, concat, slice, and conv algebraic helpers ----------
 
 #: ``slice`` e-node guard value: 1 marks a slice whose base is a single-use
@@ -1187,6 +1199,82 @@ def build_standard_rules() -> list[RewriteRule]:
             and _infer_broadcast_shape(eg.classes[s["y"]].meta.shape, eg.classes[s["z"]].meta.shape)
             is not None
             else None,
+        )
+    )
+
+    # 7b. Inverse-constant cancellation: (x + c) - c -> x, (x - c) + c -> x.
+    # Exactness boundary (MKT-237, measured): in binary floating point
+    # fl(fl(x + c) - c) != x for every nonzero c (fl(x + c) discards low
+    # mantissa bits of x that the subtraction cannot restore), so the fold
+    # is restricted to integer dtypes, where add/subtract form Z/2^n and
+    # the pair cancels for every input, wrap-around included. The two
+    # constants must be provably equal: the same e-class, or distinct
+    # classes whose float scalar values are equal integers within 2^53
+    # (exactly representable). Mul/div pairs stay unfolded: truncating
+    # integer division breaks (x / c) * c even in the integer ring.
+    #
+    # Ring identity is required, not just an integer outer dtype: the inner
+    # op's result dtype tag must equal the outer op's (both known; an empty
+    # or missing tag refuses in both engines). With distinct widths the
+    # inner wrap is computed in the narrower ring and cannot cancel in the
+    # wider one (int8: 100 + 100 wraps to -56; -56 - 100 in int64 is -156).
+    def _const_cancel(
+        eg: EGraph, cid: int, s: dict[str, int], inner_op: str, outer_op: str
+    ) -> int | None:
+        mx = eg.classes[s["x"]].meta
+        my = eg.classes[s["y"]].meta
+        mz = eg.classes[s["z"]].meta
+        outer_tag = _dtype_tag(eg.classes[cid].meta.dtype)
+        if outer_tag not in _INT_DTYPES:
+            return None
+        inner_tag: str | None = None
+        for outer_n in eg.classes[cid].nodes:
+            if (
+                outer_n.op != outer_op
+                or len(outer_n.args) != 2
+                or eg.find(outer_n.args[1]) != eg.find(s["z"])
+            ):
+                continue
+            inner_root = eg.find(outer_n.args[0])
+            for inner_n in eg.classes[inner_root].nodes:
+                if (
+                    inner_n.op == inner_op
+                    and len(inner_n.args) == 2
+                    and eg.find(inner_n.args[0]) == eg.find(s["x"])
+                    and eg.find(inner_n.args[1]) == eg.find(s["y"])
+                ):
+                    inner_tag = _dtype_tag(eg.classes[inner_root].meta.dtype)
+        if inner_tag is None or inner_tag != outer_tag:
+            return None
+        if mx.shape != eg.classes[cid].meta.shape:
+            return None
+        if not (my.is_const and mz.is_const):
+            return None
+        if eg.find(s["y"]) == eg.find(s["z"]):
+            return s["x"]
+        vy, vz = my.scalar_val, mz.scalar_val
+        if (
+            vy is not None
+            and vz is not None
+            and float(vy) == float(vz)
+            and float(vy).is_integer()
+            and abs(float(vy)) <= float(2**53)
+        ):
+            return s["x"]
+        return None
+
+    rules.append(
+        RewriteRule(
+            name="add_const_cancel",
+            lhs=PatOp("sub", (PatOp("add", (X, Y)), Z)),
+            apply_fn=lambda eg, cid, s: _const_cancel(eg, cid, s, "add", "sub"),
+        )
+    )
+    rules.append(
+        RewriteRule(
+            name="sub_const_cancel",
+            lhs=PatOp("add", (PatOp("sub", (X, Y)), Z)),
+            apply_fn=lambda eg, cid, s: _const_cancel(eg, cid, s, "sub", "add"),
         )
     )
 
