@@ -44,7 +44,9 @@ All notable changes to Markat are documented here. This project follows
 - MKT-237 inverse-constant cancellation in the algebraic e-graph
   (`add_const_cancel` / `sub_const_cancel`, both engines): `(x + c) - c` and
   `(x - c) + c` now fold to `x` where the fold is provably bit-exact —
-  integer dtypes only, where add/subtract form the ring Z/2^n. Measured
+  integer dtypes only, where add/subtract form the ring Z/2^n, and only
+  when the inner and outer ops compute in the same ring (inner-ring ==
+  outer-ring dtype tag, both known; distinct widths refuse). Measured
   boundary: in binary floating point `fl(fl(x + c) - c) != x` for every
   nonzero `c` (e.g. float32 `x = -(1 - 2^-23)`, `c = 3` yields `-1.0`), so
   float pairs stay unfolded and mul/div pairs are not cancelled (truncating

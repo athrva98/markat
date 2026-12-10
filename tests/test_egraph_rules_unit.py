@@ -389,15 +389,17 @@ def _cancel_pair(
     x_shape: tuple[int, ...] = (4, 8),
     out_shape: tuple[int, ...] = (4, 8),
     x_dtype: object = None,
+    inner_dtype: object = None,
+    outer_dtype: object = None,
 ) -> tuple[int, int]:
     x = _typed_leaf(eg, "x", x_shape, dtype if x_dtype is None else x_dtype)
     inner = eg.add(
         ENode(inner_op, (x, y)),
-        ClassMeta(shape=out_shape, dtype=dtype)
+        ClassMeta(shape=out_shape, dtype=dtype if inner_dtype is None else inner_dtype)
     )
     outer = eg.add(
         ENode(outer_op, (inner, z)),
-        ClassMeta(shape=out_shape, dtype=dtype)
+        ClassMeta(shape=out_shape, dtype=dtype if outer_dtype is None else outer_dtype)
     )
     return x, outer
 
@@ -516,14 +518,17 @@ def test_const_cancel_rejects_mismatched_nonconst_shape_and_unknown_dtype() -> N
     assert _apply(eg, "add_const_cancel") == []
     assert eg.find(outer) != eg.find(x)
 
-    # Unknown result dtype falls back to x's dtype: integer x still cancels.
+    # Unknown result (outer) dtype: the outer ring is not established, so
+    # exactness cannot be proven even when x and the inner op are int64.
+    # There is no fallback to x's dtype (round-1 review: inner-ring ==
+    # outer-ring must both be known).
     eg = EGraph()
     c = _scalar(eg, 3.0)
     x = _typed_leaf(eg, "x", (4, 8), torch.int64)
     inner = eg.add(ENode("add", (x, c)), ClassMeta(shape=(4, 8), dtype=torch.int64))
     outer = eg.add(ENode("sub", (inner, c)), ClassMeta(shape=(4, 8)))
-    assert _apply(eg, "add_const_cancel") == ["add_const_cancel"]
-    assert eg.find(outer) == eg.find(x)
+    assert _apply(eg, "add_const_cancel") == []
+    assert eg.find(outer) != eg.find(x)
 
 
 def test_const_cancel_rejects_noninteger_and_unrepresentable_scalars() -> None:
@@ -553,6 +558,109 @@ def test_const_cancel_rejects_noninteger_and_unrepresentable_scalars() -> None:
     x, outer = _cancel_pair(eg, dtype=torch.int64, inner_op="sub", outer_op="add", y=b1, z=b2)
     assert _apply(eg, "sub_const_cancel") == []
     assert eg.find(outer) != eg.find(x)
+
+
+def test_const_cancel_mixed_width_rings_refused_both_orders() -> None:
+    # Round-1 blocking: the guard must establish inner-ring == outer-ring.
+    # Distinct constants of different widths break the fold: measured on the
+    # runtime, x=100 (int8) + 100 (int8) wraps to -56, and -56 - 100 (int64)
+    # is -156, not 100. Both constants are const with equal scalar_val 100
+    # and the result dtype is int64, so a result-only dtype check fires and
+    # corrupts the value.
+    x_val = torch.tensor(100, dtype=torch.int8)
+    inner_val = x_val + torch.tensor(100, dtype=torch.int8)
+    assert inner_val.item() == -56
+    assert (inner_val - torch.tensor(100, dtype=torch.int64)).item() == -156
+
+    # int8 inner ring, int64 outer ring: (x + c8) - c64 must refuse.
+    eg = EGraph()
+    c1 = _typed_leaf(eg, "c1", (), torch.int8, const=True, scalar_val=100.0)
+    c2 = _typed_leaf(eg, "c2", (), torch.int64, const=True, scalar_val=100.0)
+    x, outer = _cancel_pair(
+        eg,
+        dtype=torch.int64,
+        inner_op="add",
+        outer_op="sub",
+        y=c1,
+        z=c2,
+        x_dtype=torch.int8,
+        inner_dtype=torch.int8,
+        outer_dtype=torch.int64,
+    )
+    assert _apply(eg, "add_const_cancel") == []
+    assert eg.find(outer) != eg.find(x)
+
+    # Mirror order: int64 inner ring, int8 outer ring: (x - c64) + c8 refuses.
+    eg = EGraph()
+    c1 = _typed_leaf(eg, "c1", (), torch.int64, const=True, scalar_val=100.0)
+    c2 = _typed_leaf(eg, "c2", (), torch.int8, const=True, scalar_val=100.0)
+    x, outer = _cancel_pair(
+        eg,
+        dtype=torch.int8,
+        inner_op="sub",
+        outer_op="add",
+        y=c1,
+        z=c2,
+        x_dtype=torch.int64,
+        inner_dtype=torch.int64,
+        outer_dtype=torch.int8,
+    )
+    assert _apply(eg, "sub_const_cancel") == []
+    assert eg.find(outer) != eg.find(x)
+
+
+def test_const_cancel_bool_and_empty_dtype_refused() -> None:
+    # Bool is not in the integer whitelist: add/sub on bool is not Z/2^n
+    # arithmetic, so the pair must refuse in both orders.
+    for inner_op, outer_op, rule in (
+        ("add", "sub", "add_const_cancel"),
+        ("sub", "add", "sub_const_cancel"),
+    ):
+        eg = EGraph()
+        c = _scalar(eg, 1.0)
+        x, outer = _cancel_pair(
+            eg, dtype=torch.bool, inner_op=inner_op, outer_op=outer_op, y=c, z=c
+        )
+        assert _apply(eg, rule) == []
+        assert eg.find(outer) != eg.find(x)
+
+    # Empty-string dtype counts as missing in both engines: an empty outer
+    # dtype refuses, and so does an empty inner dtype, even with int64 x.
+    eg = EGraph()
+    c = _scalar(eg, 3.0)
+    x, outer = _cancel_pair(
+        eg, dtype="", inner_op="add", outer_op="sub", y=c, z=c, x_dtype=torch.int64,
+        inner_dtype=torch.int64, outer_dtype="",
+    )
+    assert _apply(eg, "add_const_cancel") == []
+    assert eg.find(outer) != eg.find(x)
+
+    eg = EGraph()
+    c = _scalar(eg, 3.0)
+    x, outer = _cancel_pair(
+        eg, dtype=torch.int64, inner_op="add", outer_op="sub", y=c, z=c,
+        inner_dtype="", outer_dtype=torch.int64,
+    )
+    assert _apply(eg, "add_const_cancel") == []
+    assert eg.find(outer) != eg.find(x)
+
+
+def test_const_cancel_inner_lookup_miss_refused() -> None:
+    # Direct apply with a substitution that does not match the outer node:
+    # the inner-ring lookup must miss and refuse rather than guess a dtype.
+    eg = EGraph()
+    c1 = _scalar(eg, 3.0)
+    c2 = _scalar(eg, 3.0)
+    other = _scalar(eg, 999.0)
+    x, outer = _cancel_pair(
+        eg, dtype=torch.int64, inner_op="add", outer_op="sub", y=c1, z=c2
+    )
+    rule = _rule("add_const_cancel")
+    # z is not the outer node's second operand: outer scan finds nothing.
+    assert rule.apply_fn(eg, outer, {"x": x, "y": c1, "z": other}) is None
+    # z matches, but x is not the inner node's first operand: inner scan misses.
+    wrong_x = _typed_leaf(eg, "wrong", (4, 8), torch.int64)
+    assert rule.apply_fn(eg, outer, {"x": wrong_x, "y": c1, "z": c2}) is None
 
 
 def test_metadata_merge_fills_missing_fields() -> None:

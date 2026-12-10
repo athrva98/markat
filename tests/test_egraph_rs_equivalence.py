@@ -965,6 +965,38 @@ def const_cancel_float_refused(eg: Any) -> None:
 
 
 @scenario(["add_const_cancel", "sub_const_cancel"])
+def const_cancel_mixed_width_rings_refused(eg: Any) -> None:
+    # Round-1 blocking: inner ring != outer ring must refuse in both engines.
+    # int8 inner / int64 outer with equal scalar constants 100.
+    x = _typed_leaf(eg, "x", (4, 8), torch.int8)
+    c1 = _typed_leaf(eg, "c1", (), torch.int8, const=True, scalar_val=100.0)
+    c2 = _typed_leaf(eg, "c2", (), torch.int64, const=True, scalar_val=100.0)
+    inner = eg.add(ENode("add", (x, c1)), ClassMeta(shape=(4, 8), dtype=torch.int8))
+    eg.add(ENode("sub", (inner, c2)), ClassMeta(shape=(4, 8), dtype=torch.int64))
+    # Mirror order: int64 inner / int8 outer.
+    x2 = _typed_leaf(eg, "x2", (4, 8), torch.int64)
+    c3 = _typed_leaf(eg, "c3", (), torch.int64, const=True, scalar_val=100.0)
+    c4 = _typed_leaf(eg, "c4", (), torch.int8, const=True, scalar_val=100.0)
+    inner2 = eg.add(ENode("sub", (x2, c3)), ClassMeta(shape=(4, 8), dtype=torch.int64))
+    eg.add(ENode("add", (inner2, c4)), ClassMeta(shape=(4, 8), dtype=torch.int8))
+
+
+@scenario(["add_const_cancel", "sub_const_cancel"])
+def const_cancel_bool_and_empty_dtype_refused(eg: Any) -> None:
+    x = _typed_leaf(eg, "xb", (4, 8), torch.bool)
+    c = _scalar(eg, 1.0)
+    inner = eg.add(ENode("add", (x, c)), ClassMeta(shape=(4, 8), dtype=torch.bool))
+    eg.add(ENode("sub", (inner, c)), ClassMeta(shape=(4, 8), dtype=torch.bool))
+    x2 = _typed_leaf(eg, "xe", (4, 8), torch.int64)
+    c2 = _scalar(eg, 3.0)
+    inner2 = eg.add(ENode("add", (x2, c2)), ClassMeta(shape=(4, 8), dtype=torch.int64))
+    eg.add(ENode("sub", (inner2, c2)), ClassMeta(shape=(4, 8), dtype=""))
+    x3 = _typed_leaf(eg, "xi", (4, 8), torch.int64)
+    inner3 = eg.add(ENode("add", (x3, c2)), ClassMeta(shape=(4, 8), dtype=""))
+    eg.add(ENode("sub", (inner3, c2)), ClassMeta(shape=(4, 8), dtype=torch.int64))
+
+
+@scenario(["add_const_cancel", "sub_const_cancel"])
 def const_cancel_rejects_mismatched_and_broadcast(eg: Any) -> None:
     x = _typed_leaf(eg, "x", (4, 8), torch.int64)
     c1 = _typed_leaf(eg, "c1", (), torch.int64, const=True, scalar_val=3.0)
