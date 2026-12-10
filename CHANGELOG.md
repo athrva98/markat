@@ -213,6 +213,27 @@ All notable changes to Markat are documented here. This project follows
   vit_b_32 0.95x) while artifact bytes fall 31-74% on the large models and
   SQNR is 28.7-58.7 dB where defined (vit_b_32's random-init reference
   output is all zeros). No kernel or TensorRT claims; that path is Epic 5.
+- MKT-402 Diffusion Policy benchmark suite
+  (`benchmarks/suite_diffusion_policy.py`, gate
+  `tests/test_diffusion_policy_suite.py`): runs two clearly labeled
+  randomly initialized stand-ins -- a reduced-width 1D-UNet FiLM head over
+  a ResNet-18-topology shared camera encoder (PushT-like) and the repo
+  demo multi-camera DiT builder (ALOHA TransferCube-like) -- through
+  `hoist_loop_invariant_conditioning` (multistream vectorization fires
+  inside its simplification), an explicit `vectorize_isomorphic_streams`
+  re-application, and `export_hoisted_bundle` at K=10, recording bundle
+  structure/bytes and open-loop MSE/SQNR vs FP32 PyTorch to
+  `_bench_records/diffusion-policy-<utc>-<pid>.json`. Measured on the
+  development host: UNet-FiLM stand-in 88.3% rollout-FLOP reduction,
+  ORT-vs-FP32 SQNR 48.96 dB (MSE 9.1e-06, bundle 4,150,148 bytes);
+  DiT stand-in 83.5% FLOP reduction, SQNR 50.99 dB (MSE 8.1e-06, bundle
+  456,737 bytes); recorded Batch=1 ORT tick speedups vs unhoisted
+  PyTorch 11.54x / 1.95x (recorded only, never asserted). Real
+  `lerobot` checkpoints and closed-loop PushT/MuJoCo acceptance remain
+  blocked on external artifacts (`lerobot`/`mujoco`/pymunk runtimes are
+  not installed or declared, and no ALOHA diffusion checkpoint was
+  identified); the suite itemizes the blockers in every record instead
+  of claiming closed-loop success.
 
 ### Changed
 - Process rigor: preflight is mandatory before every iteration
