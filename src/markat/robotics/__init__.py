@@ -6,6 +6,8 @@
 from markat.robotics.loop_hoister import (
     HoistedDiffusionRollout,
     LoopHoistReport,
+    SceneCacheQuantization,
+    calibrate_scene_cache_quantization,
     hoist_loop_invariant_conditioning,
 )
 from markat.robotics.multistream import vectorize_isomorphic_streams
@@ -13,6 +15,8 @@ from markat.robotics.multistream import vectorize_isomorphic_streams
 __all__ = [
     "HoistedDiffusionRollout",
     "LoopHoistReport",
+    "SceneCacheQuantization",
+    "calibrate_scene_cache_quantization",
     "hoist_loop_invariant_conditioning",
     "vectorize_isomorphic_streams",
 ]
