@@ -15,13 +15,26 @@ import torch.fx as fx
 import torch.nn as nn
 import torch.nn.functional as F
 
-from markat.calibration.profiler import CalibrationProfile
+from markat.calibration.profiler import (
+    CalibrationProfile,
+    LayerActivationStats,
+    activation_range_from_tensor,
+)
 from markat.config import QuantizationConfig
 from markat.diagnostics.provenance import next_rewrite_key
 from markat.ir.weight_store import own_module
 from markat.passes.folding import _set_submodule
 from markat.report import RewriteEvent
 from markat.structure.ops import LowRankLinear
+
+
+def _refresh_calibrated_range(st: LayerActivationStats) -> None:
+    """Recompute histogram-calibrated ranges after per-channel sample scaling."""
+    sym = activation_range_from_tensor(st.sample_inputs, st.calibrator)
+    asym = activation_range_from_tensor(st.sample_inputs, st.calibrator, asymmetric=True)
+    st.calibrated_min_activation, st.calibrated_max_activation = sym.lo, sym.hi
+    st.calibrated_amax_activation = sym.amax
+    st.calibrated_asym_min_activation, st.calibrated_asym_max_activation = asym.lo, asym.hi
 
 
 def _materialize_owned(
@@ -223,6 +236,7 @@ def apply_smoothquant_migration(
                         st.min_activation = float(xf_s.min().item())
                         st.max_activation = float(xf_s.max().item())
                         st.outlier_ratio = st.max_abs_activation / max(float(abs_s.median().item()), 1e-6)
+                        _refresh_calibrated_range(st)
 
             migrated_groups += 1
             migrated_targets.add(src_node.name)
@@ -270,6 +284,7 @@ def apply_smoothquant_migration(
                                 abs_s = st.sample_inputs.float().abs()
                                 st.max_abs_activation = float(abs_s.max().item())
                                 st.outlier_ratio = st.max_abs_activation / max(float(abs_s.median().item()), 1e-6)
+                                _refresh_calibrated_range(st)
                     migrated_groups += 1
                     migrated_targets.add(src_node.name)
                     migrated_targets.add(prev_node.name)
