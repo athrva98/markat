@@ -41,6 +41,19 @@ All notable changes to Markat are documented here. This project follows
   two calibration batches to the pipeline gate and its direct refusal pin
   (ubuntu py3.10 CI showed the single-batch pipeline measurement disagreeing
   with the two-batch direct measurement).
+- MKT-401 slice 1 acceleration measurement harness
+  (`benchmarks/acceleration_report.py`, CI-light smoke gate
+  `tests/test_acceleration_smoke.py`, measured report
+  `docs/acceleration.md`): baseline FP32 `torch.onnx` export vs the Markat
+  INT8_STATIC_QDQ pipeline, timed in interleaved ONNX Runtime CPU rounds
+  (median of per-round medians) on resnet18 / convnext_tiny / vit_b_32 and
+  four corpus fixtures, each run recorded to the gitignored
+  `_bench_records/acceleration-<utc>-<pid>.json` with full provenance.
+  Measured on the development host, CPU/ORT graph-level latency is
+  parity-to-negative on most fixtures (resnet18 1.00x, convnext_tiny 0.51x,
+  vit_b_32 0.95x) while artifact bytes fall 31-74% on the large models and
+  SQNR is 28.7-58.7 dB where defined (vit_b_32's random-init reference
+  output is all zeros). No kernel or TensorRT claims; that path is Epic 5.
 
 ### Changed
 - Process rigor: preflight is mandatory before every iteration
