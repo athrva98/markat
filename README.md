@@ -33,7 +33,7 @@ The library runs on CPU for development and treats hardware targets as explicit 
 | **Targets** | TensorRT Orin / Thor, QNN HTP, OpenVINO / ORT CPU |
 | **Evidence** | SQNR and relative-L2 reports, ONNX Runtime parity, 95% patch-coverage gate |
 
-**Status:** v0.4 (beta). Interfaces may change before 1.0.
+**Status:** v0.4.1 (beta). Interfaces may change before 1.0.
 
 ## What it does
 
