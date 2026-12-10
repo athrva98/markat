@@ -47,6 +47,18 @@ All notable changes to Markat are documented here. This project follows
   only when the searched MSE strictly beats the unscaled baseline (projection
   guards refuse shared/double-consumed producers). Measured corpus relief
   +4.55 dB SQNR on the SmoothQuant outlier fixture.
+- MKT-235: `INT4_GROUPWISE` artifacts now export and execute in ONNX Runtime.
+  The nibble unpacking combined the packed `uint8` bytes with a `uint8` mask
+  scalar against an `int8` initializer, which ORT rejected at type inference
+  (`BitwiseAnd bound to int8 and uint8`). The dequantizer now casts the packed
+  tensor to `int32` once and extracts both nibbles in that single dtype
+  (`(p & 0xF) - 8`, `((p >> 4) & 0xF) - 8`), then scales in the target dtype.
+  Dequantized values are identical for every packed byte value, and the
+  `uint8` 2-weights-per-byte packed storage is unchanged. The MKT-301
+  rotation-acceptance INT4 rows are re-measured on executed ORT artifacts
+  (-1.992 dB and -4.344 dB on the corpus fixtures, +4.538 dB on the
+  column-outlier fixture — still below the 6 dB acceptance, so those
+  findings stand on the executed numbers).
 
 ### Changed
 - Process rigor: preflight is mandatory before every iteration

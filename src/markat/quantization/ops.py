@@ -1082,8 +1082,15 @@ class INT4GroupwiseLinear(nn.Module):
             self.bias = None
 
     def unpack_dequantize(self, target_dtype: torch.dtype) -> torch.Tensor:
-        low = (self.packed_weight & 0x0F).to(torch.int8) - 8
-        high = ((self.packed_weight >> 4) & 0x0F).to(torch.int8) - 8
+        # Cast the packed bytes to int32 once and extract both nibbles in that
+        # single dtype. ONNX has no mixed-type bitwise operands: the uint8
+        # mask scalar bound against an int8 initializer is rejected by ORT at
+        # type inference. Masking after the shift keeps the extraction exact
+        # for every byte value under either zero- (uint8) or sign-extension
+        # (int8 initializer) of the packed storage.
+        packed = self.packed_weight.to(torch.int32)
+        low = (packed & 0x0F) - 8
+        high = ((packed >> 4) & 0x0F) - 8
         unpacked = torch.stack((low, high), dim=-1).reshape(self.out_features, self.padded_in)
         valid_g = unpacked[:, : self.num_groups * self.group_size].view(
             self.out_features, self.num_groups, self.group_size
@@ -1097,13 +1104,15 @@ class INT4GroupwiseLinear(nn.Module):
         self, start: int, end: int, target_dtype: torch.dtype
     ) -> torch.Tensor:
         """Row-range slice of :meth:`unpack_dequantize` for chunked evaluation."""
-        packed = self.packed_weight[start:end]
+        # Single-dtype int32 nibble extraction (see unpack_dequantize); the
+        # shifted-out nibble is masked, so every byte value is exact.
+        packed = self.packed_weight[start:end].to(torch.int32)
         rows = end - start
         # Reassemble nibbles into one int8 block, then upcast once and scale in
         # place; the stack/intermediate variants doubled the transient footprint.
         unpacked = torch.empty((rows, self.padded_in), dtype=torch.int8, device=packed.device)
-        unpacked[:, 0::2] = (packed & 0x0F).to(torch.int8) - 8
-        unpacked[:, 1::2] = ((packed >> 4) & 0x0F).to(torch.int8) - 8
+        unpacked[:, 0::2] = ((packed & 0x0F) - 8).to(torch.int8)
+        unpacked[:, 1::2] = (((packed >> 4) & 0x0F) - 8).to(torch.int8)
         valid_g = unpacked[:, : self.num_groups * self.group_size].view(
             rows, self.num_groups, self.group_size
         )
