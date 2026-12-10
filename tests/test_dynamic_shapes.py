@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 import onnx
 import onnxruntime as ort
 import pytest
 import torch
+import torch.fx as fx
 import torch.nn as nn
 import torchvision
 from torch.export import Dim
@@ -14,8 +17,9 @@ from torch.export import Dim
 import markat
 import markat.frontend.ingest as ingest_mod
 from markat.config import QuantizationConfig, SimplificationConfig, StructuralConfig
-from markat.exporter.onnx_export import export_onnx
+from markat.exporter.onnx_export import export_hoisted_bundle, export_onnx
 from markat.frontend.ingest import ingest_model
+from markat.robotics.loop_hoister import HoistedDiffusionRollout
 
 
 class _MLP(nn.Module):
@@ -39,6 +43,28 @@ class _TwoInputSeqModel(nn.Module):
     def forward(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
         # x: (batch, dim), y: (batch, seq, dim) -> (batch, seq, dim)
         return x.unsqueeze(1) + self.proj(y)
+
+
+class _MixedInputModel(nn.Module):
+    """Batched tensor plus a 0-dim tensor and a non-tensor flag input."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.fc = nn.Linear(16, 4)
+
+    def forward(self, x: torch.Tensor, scale: torch.Tensor, flag: bool) -> torch.Tensor:
+        return self.fc(x) * scale + (1.0 if flag else 0.0)
+
+
+class _BundleStepModel(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.proj = nn.Linear(4, 4)
+
+    def forward(
+        self, x: torch.Tensor, t: torch.Tensor, cache: torch.Tensor
+    ) -> torch.Tensor:
+        return self.proj(x) + cache + t.unsqueeze(1)
 
 
 def _quantization_off_config(frontend: str = "auto") -> SimplificationConfig:
@@ -281,10 +307,133 @@ def test_static_export_without_dynamic_shapes_bakes_concrete_dim() -> None:
         example_inputs=example,
         config=_quantization_off_config(),
     )
-    proto, _ = export_onnx(gm, example, verify_ort=False)
+    with pytest.warns(RuntimeWarning, match="locked to the example batch shape"):
+        proto, _ = export_onnx(gm, example, verify_ort=False)
 
     assert _dim0(proto).dim_value == 4
     assert not _dim0(proto).dim_param
+
+
+def _static_shape_warnings(
+    recorded: list[warnings.WarningMessage],
+) -> list[warnings.WarningMessage]:
+    return [
+        w
+        for w in recorded
+        if issubclass(w.category, RuntimeWarning)
+        and "locked to the example batch shape" in str(w.message)
+    ]
+
+
+def test_static_batch_export_warns_without_dynamic_shapes() -> None:
+    torch.manual_seed(538)
+    model = _MLP().eval()
+    example = torch.randn(4, 16)
+
+    with pytest.warns(RuntimeWarning, match="locked to the example batch shape"):
+        proto, _ = export_onnx(model, example, verify_ort=False)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        suppressed_proto, _ = export_onnx(model, example, verify_ort=False)
+
+    # Warning-only change: the artifact is byte-identical either way and the
+    # batch axis stays baked to the example extent.
+    assert proto.SerializeToString() == suppressed_proto.SerializeToString()
+    assert _dim0(proto).dim_value == 4
+    assert not _dim0(proto).dim_param
+
+
+def test_empty_dynamic_shapes_warns_like_none() -> None:
+    torch.manual_seed(539)
+    model = _MLP().eval()
+    example = torch.randn(4, 16)
+
+    with pytest.warns(RuntimeWarning, match="locked to the example batch shape"):
+        proto, _ = export_onnx(model, example, dynamic_shapes={}, verify_ort=False)
+
+    assert _dim0(proto).dim_value == 4
+    assert not _dim0(proto).dim_param
+
+
+def test_batch_one_export_without_dynamic_shapes_does_not_warn() -> None:
+    torch.manual_seed(540)
+    model = _MLP().eval()
+    example = torch.randn(1, 16)
+
+    with warnings.catch_warnings(record=True) as recorded:
+        warnings.simplefilter("always")
+        proto, _ = export_onnx(model, example, verify_ort=False)
+
+    assert _dim0(proto).dim_value == 1
+    assert not _static_shape_warnings(recorded)
+
+
+def test_dynamic_shapes_export_does_not_warn() -> None:
+    torch.manual_seed(541)
+    model = _MLP().eval()
+    example = torch.randn(4, 16)
+    batch = Dim("batch", min=1, max=8)
+
+    with warnings.catch_warnings(record=True) as recorded:
+        warnings.simplefilter("always")
+        proto, _ = export_onnx(
+            model, example, dynamic_shapes={"x": {0: batch}}, verify_ort=False
+        )
+
+    assert _dim0(proto).dim_param == "batch"
+    assert not _static_shape_warnings(recorded)
+
+
+def test_mixed_inputs_warn_without_crashing() -> None:
+    torch.manual_seed(542)
+    model = _MixedInputModel().eval()
+
+    with pytest.warns(RuntimeWarning, match="locked to the example batch shape"):
+        proto, _ = export_onnx(
+            model,
+            (torch.randn(4, 16), torch.tensor(2.0), True),
+            verify_ort=False,
+        )
+    assert _dim0(proto).dim_value == 4
+
+    # Batch 1 with a 0-dim tensor and a non-tensor input: the check walks
+    # every element, finds no leading dim > 1, and stays silent.
+    with warnings.catch_warnings(record=True) as recorded:
+        warnings.simplefilter("always")
+        proto, _ = export_onnx(
+            model,
+            (torch.randn(1, 16), torch.tensor(2.0), True),
+            verify_ort=False,
+        )
+    assert _dim0(proto).dim_value == 1
+    assert not _static_shape_warnings(recorded)
+
+
+def test_hoisted_bundle_inherits_static_batch_warning(tmp_path) -> None:
+    torch.manual_seed(543)
+    scene = fx.symbolic_trace(nn.Linear(4, 4).eval())
+    step = fx.symbolic_trace(_BundleStepModel().eval())
+    rollout = HoistedDiffusionRollout(
+        scene_encoder=scene,
+        denoise_step=step,
+        varying_indices=(0, 1),
+        invariant_indices=(2,),
+        num_steps=2,
+    ).eval()
+
+    with warnings.catch_warnings(record=True) as recorded:
+        warnings.simplefilter("always")
+        report = export_hoisted_bundle(
+            rollout,
+            torch.randn(2, 4),
+            [torch.randn(2, 4)],
+            output_dir=tmp_path / "bundle",
+            verify_ort_rollout=False,
+        )
+
+    assert _static_shape_warnings(recorded)
+    assert report.scene_onnx_path.exists()
+    assert report.step_onnx_path.exists()
 
 
 def test_out_of_range_dynamic_shape_raises() -> None:
