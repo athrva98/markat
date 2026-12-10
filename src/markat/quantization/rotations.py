@@ -23,7 +23,8 @@ Slice 2 (``enable_fwht_insertion``): a stream that crosses an elementwise nonlin
 counter-rotation pair around each nonlinearity (the Sylvester matrix is symmetric orthonormal, hence exactly
 self-inverse: the nonlinearity still computes unchanged original-basis values and the folded consumers keep the
 rotated basis), gated on a measured static-INT8 end-to-end SQNR gain exceeding ``fwht_min_sqnr_gain_db`` on the
-calibration batches (deterministic, never wall-clock). Insertion requires all-RMSNorm components (the
+calibration batches (deterministic, never wall-clock; both arms are measured in float64 so the decision is
+reproducible across CPU kernel dispatches — see ``_fwht_insertion_gate``). Insertion requires all-RMSNorm components (the
 LayerNorm mean-centering projection ``P`` folded into writers cannot pass through a nonlinearity) and
 ``dim >= 4`` (the dim-2 fold matrix is sign-adjusted, not the symmetric butterfly matrix).
 """
@@ -45,7 +46,7 @@ from markat.fwht import FastWalshHadamard
 from markat.passes.folding import _set_submodule
 from markat.quantization.ops import build_quantized_module
 from markat.quantization.smoothing import _materialize_owned
-from markat.report import FidelityMetrics, RewriteEvent
+from markat.report import RewriteEvent
 
 _EMBEDDER_TYPES = (nn.Linear, nn.Conv2d, nn.Embedding)
 _NORM_TYPES = (nn.LayerNorm, nn.RMSNorm)
@@ -98,8 +99,19 @@ def _back_to_module(node: fx.Node | None) -> fx.Node | None:
     return node if node is not None and node.op == "call_module" else None
 
 def _gain(norm: nn.Module, dim: int) -> tuple[torch.Tensor, torch.Tensor | None]:
-    gamma = norm.weight.detach().float() if norm.weight is not None else torch.ones(dim)
-    return gamma, norm.bias.detach().float() if isinstance(norm, nn.LayerNorm) and norm.bias is not None else None
+    # Fold arithmetic runs at float32 or wider: half-precision gains upcast exactly as before, float64
+    # gains (the insertion gate's probe arms) stay float64 instead of being downcast.
+    gamma = (
+        norm.weight.detach().to(torch.promote_types(norm.weight.dtype, torch.float32))
+        if norm.weight is not None
+        else torch.ones(dim)
+    )
+    beta = (
+        norm.bias.detach().to(torch.promote_types(norm.bias.dtype, torch.float32))
+        if isinstance(norm, nn.LayerNorm) and norm.bias is not None
+        else None
+    )
+    return gamma, beta
 
 def _branch_norm_and_inputs(writer: fx.Node, modules: dict[str, nn.Module], dim: int):
     norm, seen, calls = None, set(), []
@@ -249,7 +261,15 @@ def _identify_component(
 
 def _fold(module: nn.Module, mat: torch.Tensor, beta: torch.Tensor | None = None, write: bool = False) -> None:
     with torch.no_grad():
-        w = module.weight.detach().float()
+        # Compute dtype preserves the historical float32 floor for half-precision weights while letting
+        # float64 probe arms (the insertion gate) fold in float64; for float32 modules this is identity.
+        w = module.weight.detach()
+        # floored at float32 on BOTH paths: the writer matrix carries the parameter
+        # dtype, so an unfloored promote would compute half-precision writer folds
+        # in half precision while the reader path floors through ``_gain``
+        compute = torch.promote_types(torch.promote_types(w.dtype, mat.dtype), torch.float32)
+        w = w.to(compute)
+        mat = mat.to(compute)
         if isinstance(module, nn.Embedding):
             module.weight.copy_((w @ mat.t()).to(module.weight.dtype))
             return
@@ -259,8 +279,10 @@ def _fold(module: nn.Module, mat: torch.Tensor, beta: torch.Tensor | None = None
         else:
             module.weight.copy_(((mat @ w) if write else (w @ mat)).to(module.weight.dtype))
         if module.bias is not None:
-            b = module.bias.detach().float()
-            module.bias.copy_(((mat @ b) if write else (b if beta is None else b + w @ beta)).to(module.bias.dtype))
+            b = module.bias.detach().to(compute)
+            module.bias.copy_(
+                ((mat @ b) if write else (b if beta is None else b + w @ beta.to(compute))).to(module.bias.dtype)
+            )
 
 def rotate_residual_streams(
     gm: fx.GraphModule,
@@ -397,38 +419,85 @@ def _fwht_insertion_gate(
     not the component's marginal distortion), without the rotation and with the
     rotation + inserted pairs. Approved only when the measured gain strictly exceeds
     ``min_gain_db``. Deterministic; no wall-clock enters the decision.
+
+    Both arms are measured in float64 on deep-copied probes. The float32 statistic
+    this gate used previously is discontinuous under kernel-level rounding
+    differences: quantizer tie-flips amplify a ~1e-6 relative activation difference
+    (AVX2 vs AVX-512 vs scalar CPU dispatch) into >1 dB of measured-gain movement,
+    so a fixture sitting within that band of the threshold approved on some hosts
+    and refused on others. In float64 the same variation moves the measured gain by
+    <1e-3 dB (pinned by ``test_gate_gain_is_cpu_dispatch_invariant``), making the
+    recorded decision reproducible across hosts by construction. A probe graph that
+    cannot evaluate in float64 at all is unmeasurable by this gate and refuses,
+    exactly like the existing no-primary-output path — refusal never inserts.
     """
-    def primary_outputs(graph: fx.GraphModule) -> torch.Tensor | None:
+    def primary_outputs(graph: fx.GraphModule, probe_batches: list[tuple[Any, ...]]) -> torch.Tensor | None:
         flattened: list[torch.Tensor] = []
         with torch.no_grad():
-            for batch in batches:
+            for batch in probe_batches:
                 primary = _extract_primary_tensor(graph(*batch))
                 if primary is None:
                     return None
-                flattened.append(primary.detach().float().reshape(-1).cpu())
+                flattened.append(primary.detach().double().reshape(-1).cpu())
         return torch.cat(flattened)
 
-    references = primary_outputs(gm)
-    if references is None:
+    def sqnr_db(reference: torch.Tensor, approximated: torch.Tensor) -> float:
+        # float64 sums with the same caps as FidelityMetrics: diff_norm <= 1e-12 -> 120 dB,
+        # ref_norm <= 1e-12 -> 0 dB (squared forms of the same thresholds)
+        diff = reference - approximated
+        diff_power = float((diff * diff).sum())
+        if diff_power <= 1e-24:
+            return 120.0
+        ref_power = float((reference * reference).sum())
+        if ref_power <= 1e-24:
+            return 0.0
+        return 10.0 * math.log10(ref_power / diff_power)
+
+    def double_batches() -> list[tuple[Any, ...]]:
+        def conv(value: Any) -> Any:
+            if isinstance(value, torch.Tensor):
+                # Only floating/complex tensors promote: integral indices (e.g.
+                # Embedding lookups) and bool masks keep their dtype, or the
+                # float64 probe graph fails lookup and refuses forever.
+                return value.double() if value.is_floating_point() or value.is_complex() else value
+            if isinstance(value, tuple):
+                return tuple(conv(v) for v in value)
+            if isinstance(value, list):
+                return [conv(v) for v in value]
+            if isinstance(value, dict):
+                return {k: conv(v) for k, v in value.items()}
+            return value
+
+        return [conv(batch) for batch in batches]
+
+    try:
+        probe_gm = copy.deepcopy(gm).double()  # the caller's model is never touched
+        probe_batches = double_batches()
+        references = primary_outputs(probe_gm, probe_batches)
+        if references is None:
+            return False, float("-inf"), float("-inf")
+
+        def arm(with_rotation: bool) -> float:
+            probe = copy.deepcopy(probe_gm)
+            if with_rotation:
+                rotate_residual_streams(
+                    probe, enable_fwht_insertion=True, fwht_min_sqnr_gain_db=min_gain_db,
+                    calibration_batches=list(probe_batches), _force_insertion=True,
+                )
+            stats = CalibrationProfiler().collect_layer_activations_and_sensitivity(probe, probe_batches).layer_stats
+            for path in _component_linear_paths(comp):
+                # an Embedding source has no INT8 lowering: only Linears/Convs quantize
+                quantized = build_quantized_module(probe.get_submodule(path), QuantScheme.INT8_STATIC_QDQ, stats=stats.get(path))
+                if quantized is not None:
+                    _set_submodule(probe, path, quantized)
+            approximated = primary_outputs(probe, probe_batches)
+            return float("-inf") if approximated is None else sqnr_db(references, approximated)
+
+        without_db, with_db = arm(False), arm(True)
+    except Exception:
+        # A graph that cannot be probed in float64 is unmeasurable here: refuse by
+        # name upstream (fwht_gain_below_threshold) rather than inserting blind.
         return False, float("-inf"), float("-inf")
-
-    def arm(with_rotation: bool) -> float:
-        probe = copy.deepcopy(gm)  # the caller's model is never touched
-        if with_rotation:
-            rotate_residual_streams(
-                probe, enable_fwht_insertion=True, fwht_min_sqnr_gain_db=min_gain_db,
-                calibration_batches=list(batches), _force_insertion=True,
-            )
-        stats = CalibrationProfiler().collect_layer_activations_and_sensitivity(probe, batches).layer_stats
-        for path in _component_linear_paths(comp):
-            # an Embedding source has no INT8 lowering: only Linears/Convs quantize
-            quantized = build_quantized_module(probe.get_submodule(path), QuantScheme.INT8_STATIC_QDQ, stats=stats.get(path))
-            if quantized is not None:
-                _set_submodule(probe, path, quantized)
-        approximated = primary_outputs(probe)
-        return float("-inf") if approximated is None else FidelityMetrics.compute(references, approximated).sqnr_db
-
-    without_db, with_db = arm(False), arm(True)
     return with_db - without_db > min_gain_db, without_db, with_db
 
 
