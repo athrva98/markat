@@ -41,6 +41,14 @@ All notable changes to Markat are documented here. This project follows
   two calibration batches to the pipeline gate and its direct refusal pin
   (ubuntu py3.10 CI showed the single-batch pipeline measurement disagreeing
   with the two-batch direct measurement).
+- MKT-235: `INT4_GROUPWISE` artifacts now export and execute in ONNX Runtime.
+  The nibble unpacking combined the packed `uint8` bytes with a `uint8` mask
+  scalar against an `int8` initializer, which ORT rejected at type inference
+  (`BitwiseAnd bound to int8 and uint8`). The dequantizer now casts the packed
+  tensor to `int32` once and extracts both nibbles in that single dtype
+  (`(p & 0xF) - 8`, `((p >> 4) & 0xF) - 8`), then scales in the target dtype.
+  Dequantized values are identical for every packed byte value, and the
+  `uint8` 2-weights-per-byte packed storage is unchanged.
 
 ### Changed
 - Process rigor: preflight is mandatory before every iteration
