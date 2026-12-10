@@ -57,6 +57,7 @@ from markat.report import (
 from markat.robotics.loop_hoister import (
     HoistedDiffusionRollout,
     LoopHoistReport,
+    SceneCacheQuantization,
     hoist_loop_invariant_conditioning,
 )
 from markat.robotics.multistream import vectorize_isomorphic_streams
@@ -102,6 +103,7 @@ __all__ = [
     "RewriteRecord",
     "RoboticsConfig",
     "RooflineCostModel",
+    "SceneCacheQuantization",
     "SimplificationConfig",
     "SimplificationReport",
     "StaticINT8QDQConv2d",

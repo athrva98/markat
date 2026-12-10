@@ -17,6 +17,7 @@ import torch.fx as fx
 import torch.nn as nn
 import torch.nn.functional as F
 
+from markat.calibration.profiler import _sample_activation_stats
 from markat.config import SimplificationConfig
 from markat.cost_model import RooflineCostModel
 from markat.frontend.ingest import ingest_model
@@ -123,6 +124,78 @@ class HoistedDiffusionRollout(nn.Module):
         *invariant_scene_inputs: torch.Tensor,
     ) -> torch.Tensor:
         return self.rollout_euler(init_action, *invariant_scene_inputs)
+
+
+@dataclass(frozen=True)
+class SceneCacheQuantization:
+    """Calibrated static QDQ grid for the scene-cache tensors crossing the bundle boundary.
+
+    ``scales[i]`` (and ``zero_points[i]`` for INT8) quantize the ``i``-th tensor
+    produced by :meth:`HoistedDiffusionRollout.encode_scene`. FP8 (E4M3) grids
+    carry no zero point, so ``zero_points`` is empty for that scheme.
+    """
+
+    scheme: str
+    scales: tuple[float, ...]
+    zero_points: tuple[int, ...]
+    calibration_batches: int
+
+    @property
+    def cache_count(self) -> int:
+        return len(self.scales)
+
+
+def calibrate_scene_cache_quantization(
+    rollout: HoistedDiffusionRollout,
+    calibration_batches: Sequence[Sequence[torch.Tensor]],
+    scheme: str = "int8",
+) -> SceneCacheQuantization:
+    """Calibrate per-tensor scene-cache QDQ scales from batches through the hoisted rollout.
+
+    Each batch is one ``encode_scene(*invariant_inputs)`` call, matching the
+    invariant-argument order of `export_hoisted_bundle`. The cache tensors are
+    observed directly at the boundary (they are post-op values such as the
+    transposed cross-attention K/V, which the Linear/Conv2d hooks of
+    `CalibrationProfiler` cannot see) and summarized with the profiler's
+    `_sample_activation_stats` range convention: the symmetric scale is the
+    largest observed absolute value divided by 127 (INT8) or 448 (FP8 E4M3).
+    A cache tensor that is always zero (or empty) falls back to a unit scale,
+    which quantizes its zeros exactly.
+    """
+    if scheme not in ("int8", "fp8"):
+        raise ValueError(
+            f"unknown scene-cache quantization scheme {scheme!r}: expected 'int8' or 'fp8'"
+        )
+    if not calibration_batches:
+        raise ValueError(
+            "scene-cache calibration requires at least one calibration batch"
+        )
+
+    chunks: list[list[torch.Tensor]] = []
+    with torch.no_grad():
+        for batch in calibration_batches:
+            cache = rollout.encode_scene(*batch)
+            if not chunks:
+                chunks = [[] for _ in cache]
+            for idx, tensor in enumerate(cache):
+                chunks[idx].append(tensor.detach().cpu().float())
+
+    qmax = 127.0 if scheme == "int8" else 448.0
+    scales: list[float] = []
+    for idx_chunks in chunks:
+        _, max_abs, _percentile_999, _min_v, _max_v = _sample_activation_stats(
+            idx_chunks
+        )
+        scales.append(max_abs / qmax if max_abs > 0 else 1.0)
+    zero_points = (
+        tuple(0 for _ in scales) if scheme == "int8" else ()
+    )
+    return SceneCacheQuantization(
+        scheme=scheme,
+        scales=tuple(scales),
+        zero_points=zero_points,
+        calibration_batches=len(calibration_batches),
+    )
 
 
 def _expand_cross_attention_for_hoisting(
