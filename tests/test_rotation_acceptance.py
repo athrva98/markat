@@ -585,7 +585,17 @@ def rows(tmp_path_factory) -> dict[str, Any]:
             config = _simplify_config(
                 QuantScheme.INT8_STATIC_QDQ, rotation=rotation, fwht_insertion=fwht
             )
-            gm, report = markat.simplify(model, example_inputs=inputs, config=config)
+            # MKT-233 CI fix (ubuntu py3.10 leg): the direct refusal pin below
+            # measures the FWHT gate on TWO calibration batches while simplify
+            # otherwise gates on the single example batch — and the measured
+            # gain is batch-set-sensitive (this host: -5.35 dB on one batch,
+            # +0.09 dB on two). Pass the identical two batches as calibration
+            # data so the pipeline gate and the direct pin measure the same
+            # quantity and cannot disagree host-dependently.
+            calibration = [(inputs[0],), (inputs[0] * 0.5 + 0.25,)]
+            gm, report = markat.simplify(
+                model, example_inputs=inputs, calibration_data=calibration, config=config
+            )
             with chunked_quantized_forwards(gm), torch.no_grad():
                 output = gm(*inputs)
             arms[arm] = {

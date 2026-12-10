@@ -29,8 +29,13 @@ All notable changes to Markat are documented here. This project follows
   (`groups=1`) patch embeds keep folding their output channels through the
   shared writer matrix; a dedicated planted-outlier fixture measures the
   fixed-assignment static-INT8 delta of that fold at +10.16 dB (seed pinned),
-  while the corpus ViT fixture's fixed-assignment delta (+4.25 dB) remains
-  below the 6 dB acceptance and is pinned as a finding, not a lowered gate.
+  while the corpus ViT fixture's fixed-assignment delta is host-variable
+  around the 6 dB acceptance (+4.25 dB Windows, +6.411 dB ubuntu py3.12 CI)
+  and is pinned within its measured cross-host band as a finding, not a
+  lowered gate. The slice-3 outlier-light control now passes the identical
+  two calibration batches to the pipeline gate and its direct refusal pin
+  (ubuntu py3.10 CI showed the single-batch pipeline measurement disagreeing
+  with the two-batch direct measurement).
 
 ### Changed
 - Process rigor: preflight is mandatory before every iteration
