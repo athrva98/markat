@@ -1188,6 +1188,31 @@ class _KnapsackStress(nn.Module):
         return torch.cat([self.action_head(h), self.pose_head(h + self.pose_shift)], dim=-1)
 
 
+class _ProtectedSiblingFusion(nn.Module):
+    """The MKT-230 shape: two protected heads sharing ONE input.
+
+    ``action_head`` and ``pose_head`` take the same feature tensor, inviting
+    sibling Linear fusion to merge them into ``fused_horizontal_linear_N`` — a
+    generated name matching no protection pattern, which let the planner
+    assign INT8 to precision-locked weights (issue #151). The fix refuses to
+    merge protected modules; the corpus pins that both heads survive under
+    their own names in an allowed scheme (measured: everything FP16 under the
+    re-plan's distortion budget, pre-fix the fused pair was planned
+    ``int8_static_qdq``).
+    """
+
+    def __init__(self, dim: int = 32) -> None:
+        super().__init__()
+        self.enc = nn.Linear(dim, dim)
+        self.mid = nn.Linear(dim, dim)
+        self.action_head = nn.Linear(dim, 8)
+        self.pose_head = nn.Linear(dim, 8)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = torch.relu(self.mid(torch.relu(self.enc(x))))
+        return torch.cat([self.action_head(h), self.pose_head(h)], dim=-1)
+
+
 # ---------------------------------------------------------------------------
 # Registry
 # ---------------------------------------------------------------------------
@@ -1476,6 +1501,17 @@ def _entries() -> dict[str, CorpusEntry]:
             input_shapes=((2, 32),),
             config_kind="int8_orin_tight",
             seed=20675,
+        ),
+        "precision_lock_sibling_fusion": CorpusEntry(
+            name="precision_lock_sibling_fusion",
+            family="optimization_targets",
+            build=lambda: _ProtectedSiblingFusion().eval(),
+            input_shapes=((2, 32),),
+            seed=20676,
+            # The MKT-230 witness: under INT8 re-planning the sibling heads
+            # sharing one input must keep their own (protected) names and an
+            # allowed scheme — never a fused module planned INT8.
+            precision_lock={"min_sqnr_db": 24.0},
         ),
     }
 

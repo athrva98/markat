@@ -271,7 +271,16 @@ class MarkatSimplifier:
                     else []
                 ),
                 (
-                    fuse_horizontal_linears(gm, skip_rewrites=skip_rewrites)
+                    fuse_horizontal_linears(
+                        gm,
+                        skip_rewrites=skip_rewrites,
+                        # The precision lock is name-based; the fusion must
+                        # never move a protected module into a generated name
+                        # the planner would no longer protect (MKT-230).
+                        protected_module_patterns=tuple(
+                            self.config.quantization.protected_module_patterns
+                        ),
+                    )
                     if self.config.algebraic.enable_horizontal_fusion
                     else []
                 ),
