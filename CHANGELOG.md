@@ -4,66 +4,10 @@ All notable changes to Markat are documented here. This project follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and uses
 [Semantic Versioning](https://semver.org/).
 
-## [0.4.0] - 2026-12-08
-
-### Added
-- Extended tensor contraction, slice/concat & conv algebraic ruleset: two-operand
-  einsum (permute/matmul), binary cat, static getitem slices, static split/chunk
-  tuple projections, and `F.conv2d` (1x1 conv-to-matmul + bias) lift into the
-  e-graph with six new verified rules in BOTH engines (concat-matmul fuse and
-  fission, horizontal multi-branch matmul fusion, dead output-channel slice
-  pruning, 1x1 conv lowering). The conv2d cost branch handles unknown-shape
-  operands, so the public `simplify()` path no longer crashes on rank-2
-  placeholders.
-- Optimization corpus: 22 pinned model/graph builders across 6 families
-  (vision CNN, attention, sequence-1D, mixer/DAG, robotics, optimization-target
-  shapes), each gating in CI on the exact rule-fire multiset (missing AND extra
-  keys fail, named per model), fusion/QDQ counts where quantized, node/FLOP/byte
-  deltas, measured SQNR/cosine floors with provenance, template/DAG properties
-  with zero fallbacks, and identical events under both e-graph engines. Every
-  artifact runs the full simplify -> ONNX export (verified) -> ORT CPU execution
-  pipeline. Two mutation tests prove the gate bites.
-- CI runs the full suite on the Rust engine (production path) under
-  `MARKAT_REQUIRE_RS=1` in all three test matrices, with the Python reference
-  engine appended for both-engine coverage; the corpus also runs against the
-  native wheel per platform (linux x86_64/aarch64, windows, macOS arm64).
-- The release now publishes NATIVE wheels per platform (Rust extension included,
-  smoke-tested per platform before publish) instead of a pure-Python wheel;
-  the sdist ships the Rust crate. Version consistency is verified across the
-  tag, `pyproject.toml`, `src/markat/__init__.py`, and the crate.
-
-### Changed
-- `SimplificationReport.template_stats` (new optional field) exposes MKT-204's
-  hierarchical template counters so manifests can pin template counts and zero
-  fallbacks.
-
-### Fixed
-- `_isomorphic`'s signature helpers sorted `(position, node)` pairs without a
-  key: on runtimes whose `fx.Node` carries no ordering (the v0.3.1 field
-  runtime) template extraction crashed with `TypeError` whenever a node fanned
-  out to 2+ consumers at the same argument position. Both helpers now sort by
-  `(position, neighbour's structural colour)` — plain strings, deterministic
-  across construction orders and engines; identities are never compared.
-- `cow_clone` / `own_module` deep-copied via `copy.deepcopy`, which pickles the
-  module tree and raised `TypeError: cannot pickle 'module' object` on models
-  holding `types.ModuleType` references (Hydra/Lightning configs). The deepcopy
-  memo is now pre-seeded with every reachable module reference — through plain
-  containers AND generic config objects' `__dict__` (OmegaConf/SimpleNamespace/
-  dataclass), cycle-guarded — so module aliases share one object and the pickle
-  path is unreachable by construction. Weights and graph remain bit-exact.
-- BlockSparse attention buffers stayed on CPU (`.to(dtype=...)` without a
-  device) when the module moved to a GPU device, crashing ShapeProp and ONNX
-  constant-folding with cross-device args; buffers now anchor to the module's
-  parameter device and the parameterless SDPA path relocates them to the
-  runtime query device. SDPA-output merges use `.reshape` (CUDA SDPA returns
-  permuted strides; value-identical).
-- `.contiguous()` upstream of opaque custom ops (registry-external
-  `call_function`/`call_module` plugins) is now load-bearing: the e-graph gate
-  keeps it out of the algebra entirely, so plugin ops' `.view` / raw-pointer
-  preconditions hold. Registry-known consumers keep full elision (pinned by a
-  negative control).
-
 ## [Unreleased]
+
+## [0.4.1] - 2026-12-10
+
 
 ### Fixed
 - `fuse_horizontal_linears` no longer merges precision-locked sibling heads
@@ -251,6 +195,65 @@ All notable changes to Markat are documented here. This project follows
 - The Rust bindings validate e-class identifiers before `find`/`merge`, raising
   `ValueError` instead of aborting the interpreter, and release the GIL for the
   duration of the saturation loop.
+
+## [0.4.0] - 2026-12-08
+
+### Added
+- Extended tensor contraction, slice/concat & conv algebraic ruleset: two-operand
+  einsum (permute/matmul), binary cat, static getitem slices, static split/chunk
+  tuple projections, and `F.conv2d` (1x1 conv-to-matmul + bias) lift into the
+  e-graph with six new verified rules in BOTH engines (concat-matmul fuse and
+  fission, horizontal multi-branch matmul fusion, dead output-channel slice
+  pruning, 1x1 conv lowering). The conv2d cost branch handles unknown-shape
+  operands, so the public `simplify()` path no longer crashes on rank-2
+  placeholders.
+- Optimization corpus: 22 pinned model/graph builders across 6 families
+  (vision CNN, attention, sequence-1D, mixer/DAG, robotics, optimization-target
+  shapes), each gating in CI on the exact rule-fire multiset (missing AND extra
+  keys fail, named per model), fusion/QDQ counts where quantized, node/FLOP/byte
+  deltas, measured SQNR/cosine floors with provenance, template/DAG properties
+  with zero fallbacks, and identical events under both e-graph engines. Every
+  artifact runs the full simplify -> ONNX export (verified) -> ORT CPU execution
+  pipeline. Two mutation tests prove the gate bites.
+- CI runs the full suite on the Rust engine (production path) under
+  `MARKAT_REQUIRE_RS=1` in all three test matrices, with the Python reference
+  engine appended for both-engine coverage; the corpus also runs against the
+  native wheel per platform (linux x86_64/aarch64, windows, macOS arm64).
+- The release now publishes NATIVE wheels per platform (Rust extension included,
+  smoke-tested per platform before publish) instead of a pure-Python wheel;
+  the sdist ships the Rust crate. Version consistency is verified across the
+  tag, `pyproject.toml`, `src/markat/__init__.py`, and the crate.
+
+### Changed
+- `SimplificationReport.template_stats` (new optional field) exposes MKT-204's
+  hierarchical template counters so manifests can pin template counts and zero
+  fallbacks.
+
+### Fixed
+- `_isomorphic`'s signature helpers sorted `(position, node)` pairs without a
+  key: on runtimes whose `fx.Node` carries no ordering (the v0.3.1 field
+  runtime) template extraction crashed with `TypeError` whenever a node fanned
+  out to 2+ consumers at the same argument position. Both helpers now sort by
+  `(position, neighbour's structural colour)` — plain strings, deterministic
+  across construction orders and engines; identities are never compared.
+- `cow_clone` / `own_module` deep-copied via `copy.deepcopy`, which pickles the
+  module tree and raised `TypeError: cannot pickle 'module' object` on models
+  holding `types.ModuleType` references (Hydra/Lightning configs). The deepcopy
+  memo is now pre-seeded with every reachable module reference — through plain
+  containers AND generic config objects' `__dict__` (OmegaConf/SimpleNamespace/
+  dataclass), cycle-guarded — so module aliases share one object and the pickle
+  path is unreachable by construction. Weights and graph remain bit-exact.
+- BlockSparse attention buffers stayed on CPU (`.to(dtype=...)` without a
+  device) when the module moved to a GPU device, crashing ShapeProp and ONNX
+  constant-folding with cross-device args; buffers now anchor to the module's
+  parameter device and the parameterless SDPA path relocates them to the
+  runtime query device. SDPA-output merges use `.reshape` (CUDA SDPA returns
+  permuted strides; value-identical).
+- `.contiguous()` upstream of opaque custom ops (registry-external
+  `call_function`/`call_module` plugins) is now load-bearing: the e-graph gate
+  keeps it out of the algebra entirely, so plugin ops' `.view` / raw-pointer
+  preconditions hold. Registry-known consumers keep full elision (pinned by a
+  negative control).
 
 ## [0.3.1] — 2026-12-06
 
