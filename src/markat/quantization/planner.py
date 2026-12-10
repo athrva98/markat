@@ -28,6 +28,7 @@ from markat.quantization.ops import (
     build_quantized_module,
     chunked_quantized_forwards,
 )
+from markat.quantization.protection import is_protected_module
 from markat.quantization.smoothing import (
     apply_hadamard_lowrank_smoothing,
     apply_smoothquant_migration,
@@ -43,11 +44,6 @@ class _CandidateEval:
     benefit_score: float
     distortion: float
     sqnr_db: float
-
-
-def _is_protected_module(name: str, patterns: list[str]) -> bool:
-    lname = name.lower()
-    return any(pat.lower() in lname for pat in patterns)
 
 
 def _evaluate_layer_candidates(
@@ -85,7 +81,7 @@ def _evaluate_layer_candidates(
         ref_energy = float(y_ref.pow(2).sum().item())
         scale_to_batch = 1.0 / max(x_eval.shape[0], 1)
 
-    is_protected = _is_protected_module(name, config.protected_module_patterns)
+    is_protected = is_protected_module(name, config.protected_module_patterns)
     allowed_for_layer = (
         [s for s in config.candidate_schemes if s in config.protected_allowed_schemes]
         if is_protected
@@ -410,7 +406,7 @@ def run_mixed_precision_quantization(
         total_before += ob
         total_after += cand.quantized_bytes
         scheme_counts[cand.scheme.value] = scheme_counts.get(cand.scheme.value, 0) + 1
-        if _is_protected_module(name, config.protected_module_patterns):
+        if is_protected_module(name, config.protected_module_patterns):
             protected_count += 1
         mod_obj = eligible_mods[name]
         qmap[name] = LayerQuantDecision(
