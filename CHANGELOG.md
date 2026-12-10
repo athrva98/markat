@@ -6,6 +6,16 @@ All notable changes to Markat are documented here. This project follows
 
 ## [Unreleased]
 
+### Fixed
+- MKT-235: `INT4_GROUPWISE` artifacts now export and execute in ONNX Runtime.
+  The nibble unpacking combined the packed `uint8` bytes with a `uint8` mask
+  scalar against an `int8` initializer, which ORT rejected at type inference
+  (`BitwiseAnd bound to int8 and uint8`). The dequantizer now casts the packed
+  tensor to `int32` once and extracts both nibbles in that single dtype
+  (`(p & 0xF) - 8`, `((p >> 4) & 0xF) - 8`), then scales in the target dtype.
+  Dequantized values are identical for every packed byte value, and the
+  `uint8` 2-weights-per-byte packed storage is unchanged.
+
 ### Changed
 - Process rigor: preflight is mandatory before every iteration
   (`scripts/preflight.py`). It deletes stale native extension artifacts (the
