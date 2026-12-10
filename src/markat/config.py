@@ -143,6 +143,10 @@ class QuantizationConfig:
     quantize_conv2d: bool = True
     enable_smoothquant: bool = True
     smoothquant_alpha: float = 0.5
+    # MKT-303: grid-searched AWQ activation-aware scaling (opt-in; the search
+    # runs only when a group strictly beats unscaled quantization on calibration).
+    enable_awq_scaling: bool = False
+    awq_grid_points: int = 20
     enable_hadamard_rotation: bool = False
     enable_residual_rotation: bool = False  # MKT-301: Sylvester Walsh-Hadamard residual-stream conjugation
     # MKT-301 slice 2: where a stream nonlinearity blocks weight folding, insert

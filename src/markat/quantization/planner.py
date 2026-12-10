@@ -34,6 +34,7 @@ from markat.quantization.smoothing import (
     apply_smoothquant_migration,
 )
 from markat.quantization.rotations import apply_residual_stream_rotations
+from markat.quantization.scaling import apply_awq_scaling
 from markat.report import FidelityMetrics, LayerQuantDecision, RewriteEvent
 
 
@@ -272,6 +273,8 @@ def run_mixed_precision_quantization(
         events.extend(
             apply_smoothquant_migration(gm, profile, config, skip_rewrites=skip_rewrites)
         )
+    if config.enable_awq_scaling and profile is not None:
+        events.extend(apply_awq_scaling(gm, profile, config, skip_rewrites=skip_rewrites))
 
     asymmetric_act = bool(
         target_backend is not None and target_backend.qdq_dialect == QDQDialect.QNN_STATIC_ASYMMETRIC
