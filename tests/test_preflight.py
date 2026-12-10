@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import importlib.util
+import os
+import runpy
 import subprocess
 import sys
 import zipfile
@@ -292,3 +294,291 @@ def test_diff_cover_command_falls_back_to_the_module(
     missing_python = tmp_path / "python.exe"
     argv = preflight._diff_cover_command(str(missing_python))
     assert argv == [str(missing_python), "-m", "diff_cover"]
+
+
+def test_diff_cover_command_uses_which_when_no_console_script(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """No diff-cover beside the interpreter, but shutil.which finds one."""
+    monkeypatch.setattr(preflight.shutil, "which", lambda name: "/opt/bin/diff-cover")
+    argv = preflight._diff_cover_command(str(tmp_path / "python.exe"))
+    assert argv == ["/opt/bin/diff-cover"]
+
+
+# --- rebuild_extension (maturin build + wheel copy) -------------------------
+
+
+def _write_wheel(path: Path, extension_bytes: bytes) -> None:
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("markat/__init__.py", "")
+        archive.writestr("markat/_egraph_rs.pyd", extension_bytes)
+
+
+def test_rebuild_extension_copies_the_newest_wheel(
+    tmp_path: Path, monkeypatch
+) -> None:
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    older = dist / "markat_compiler-0.4.0-cp310-abi3-win_amd64.whl"
+    newer = dist / "markat_compiler-0.4.1-cp310-abi3-win_amd64.whl"
+    _write_wheel(older, b"stale-extension")
+    _write_wheel(newer, b"fresh-extension")
+    os.utime(older, (1000, 1000))
+    os.utime(newer, (2000, 2000))
+
+    calls: list[tuple[list[str], str]] = []
+
+    def fake_run(cmd, cwd):
+        calls.append((list(cmd), cwd))
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(preflight.subprocess, "run", fake_run)
+
+    copied = preflight.rebuild_extension(tmp_path, python="python-x")
+
+    assert copied == tmp_path / "src" / "markat" / "_egraph_rs.pyd"
+    assert copied.read_bytes() == b"fresh-extension"
+    assert calls == [
+        (
+            ["python-x", "-m", "maturin", "build", "--release", "--out", str(dist)],
+            str(tmp_path),
+        )
+    ]
+
+
+def test_rebuild_extension_defaults_to_the_running_interpreter(
+    tmp_path: Path, monkeypatch
+) -> None:
+    (tmp_path / "dist").mkdir()
+    _write_wheel(
+        tmp_path / "dist" / "markat_compiler-0.4.1-cp310-abi3-win_amd64.whl",
+        b"extension-bytes",
+    )
+
+    def fake_run(cmd, cwd):
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(preflight.subprocess, "run", fake_run)
+
+    copied = preflight.rebuild_extension(tmp_path)
+
+    assert copied.read_bytes() == b"extension-bytes"
+
+
+def test_rebuild_extension_fails_when_maturin_fails(
+    tmp_path: Path, monkeypatch
+) -> None:
+    def fake_run(cmd, cwd):
+        return subprocess.CompletedProcess(cmd, 3)
+
+    monkeypatch.setattr(preflight.subprocess, "run", fake_run)
+
+    with pytest.raises(preflight.PreflightError, match="maturin build failed.*exit 3"):
+        preflight.rebuild_extension(tmp_path)
+
+
+def test_rebuild_extension_fails_without_a_wheel(
+    tmp_path: Path, monkeypatch
+) -> None:
+    (tmp_path / "dist").mkdir()
+
+    def fake_run(cmd, cwd):
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(preflight.subprocess, "run", fake_run)
+
+    with pytest.raises(
+        preflight.PreflightError, match=r"no markat_compiler-\*\.whl"
+    ):
+        preflight.rebuild_extension(tmp_path)
+
+
+# --- check_base_currency error branches -------------------------------------
+
+
+def test_base_currency_fails_when_origin_main_is_missing(
+    tmp_path: Path, monkeypatch
+) -> None:
+    def fake_git(*args: str, cwd: Path) -> subprocess.CompletedProcess[str]:
+        if args[0] == "fetch":
+            return subprocess.CompletedProcess(args, 0)
+        assert args[0] == "rev-parse"
+        return subprocess.CompletedProcess(args, 128, stderr="fatal: ambiguous argument")
+
+    monkeypatch.setattr(preflight, "_git", fake_git)
+
+    with pytest.raises(
+        preflight.PreflightError, match="origin/main not found after fetch"
+    ):
+        preflight.check_base_currency(tmp_path, stamp=tmp_path / "stamp")
+
+
+def test_base_currency_fails_when_merge_base_errors(
+    tmp_path: Path, monkeypatch
+) -> None:
+    stamp = tmp_path / "stamp"
+
+    def fake_git(*args: str, cwd: Path) -> subprocess.CompletedProcess[str]:
+        if args[0] == "fetch":
+            return subprocess.CompletedProcess(args, 0)
+        if args[0] == "rev-parse":
+            return subprocess.CompletedProcess(args, 0, stdout="a" * 40 + "\n")
+        assert args[0] == "merge-base"
+        return subprocess.CompletedProcess(args, 128, stderr="fatal: not a git repo")
+
+    monkeypatch.setattr(preflight, "_git", fake_git)
+
+    with pytest.raises(
+        preflight.PreflightError, match=r"git merge-base --is-ancestor origin/main HEAD failed"
+    ):
+        preflight.check_base_currency(tmp_path, stamp=stamp)
+    # The stamp records the observed tip even when the ancestry check errors.
+    assert stamp.read_text(encoding="utf-8").strip() == "a" * 40
+
+
+def test_base_currency_is_quiet_when_the_stamp_is_unchanged(
+    git_repo: tuple[Path, Path], tmp_path: Path
+) -> None:
+    """A second run over an unmoved origin/main must not warn."""
+    _origin, work = git_repo
+    _commit(work, "base", "a.txt")
+    _git("push", "origin", "main", cwd=work)
+    _git("checkout", "-b", "feature", cwd=work)
+    _commit(work, "feature work", "b.txt")
+    stamp = tmp_path / "stamp"
+
+    first = preflight.check_base_currency(work, stamp=stamp)
+    second = preflight.check_base_currency(work, stamp=stamp)
+
+    assert first.warned is False
+    assert second.warned is False
+    assert second.origin_sha == first.origin_sha
+
+
+# --- main(): argparse wiring, failure routing, gate delegation --------------
+
+
+def test_main_default_path_ok(monkeypatch, capsys) -> None:
+    base = preflight.BaseCurrency(origin_sha="a" * 40, warned=False)
+    deleted = [preflight.ROOT / "src" / "markat" / "_egraph_rs.pyd"]
+    monkeypatch.setattr(preflight, "check_base_currency", lambda: base)
+    monkeypatch.setattr(
+        preflight, "clean_artifacts", lambda rebuild: deleted if rebuild else []
+    )
+    gates: list[int] = []
+    monkeypatch.setattr(preflight, "run_gates", lambda: gates.append(1))
+
+    assert preflight.main([]) == 0
+    output = capsys.readouterr().out
+    assert "preflight: base currency ok: origin/main=aaaaaaaaaaaa" in output
+    assert "preflight: deleted " in output and "_egraph_rs.pyd" in output
+    assert "preflight: OK (pass --gates" in output
+    assert gates == []
+
+
+def test_main_warns_when_skip_rebuild_and_extension_missing(monkeypatch, capsys) -> None:
+    monkeypatch.setattr(
+        preflight,
+        "check_base_currency",
+        lambda: preflight.BaseCurrency(origin_sha="a" * 40, warned=False),
+    )
+    monkeypatch.setattr(preflight, "stale_extension_artifacts", lambda: [])
+    calls: list[bool] = []
+    monkeypatch.setattr(
+        preflight, "clean_artifacts", lambda rebuild: calls.append(rebuild) or []
+    )
+
+    assert preflight.main(["--skip-rebuild"]) == 0
+    output = capsys.readouterr().out
+    assert "preflight warning: no native extension in src/markat/" in output
+    assert "preflight: --skip-rebuild set; native extension left untouched" in output
+    assert calls == [False]
+
+
+def test_main_skip_rebuild_with_extension_present(monkeypatch, capsys) -> None:
+    monkeypatch.setattr(
+        preflight,
+        "check_base_currency",
+        lambda: preflight.BaseCurrency(origin_sha="a" * 40, warned=False),
+    )
+    monkeypatch.setattr(
+        preflight,
+        "stale_extension_artifacts",
+        lambda: [preflight.ROOT / "src" / "markat" / "_egraph_rs.pyd"],
+    )
+    monkeypatch.setattr(preflight, "clean_artifacts", lambda rebuild: [])
+
+    assert preflight.main(["--skip-rebuild"]) == 0
+    output = capsys.readouterr().out
+    assert "preflight warning: no native extension" not in output
+    assert "preflight: --skip-rebuild set; native extension left untouched" in output
+
+
+def test_main_reports_a_base_currency_failure(monkeypatch, capsys) -> None:
+    def fail() -> preflight.BaseCurrency:
+        raise preflight.PreflightError(
+            "branch is behind origin/main - run git rebase origin/main"
+        )
+
+    monkeypatch.setattr(preflight, "check_base_currency", fail)
+
+    assert preflight.main([]) == 1
+    assert (
+        "FAIL: branch is behind origin/main - run git rebase origin/main"
+        in capsys.readouterr().out
+    )
+
+
+def test_main_reports_an_artifact_failure(monkeypatch, capsys) -> None:
+    monkeypatch.setattr(
+        preflight,
+        "check_base_currency",
+        lambda: preflight.BaseCurrency(origin_sha="a" * 40, warned=False),
+    )
+
+    def fail(rebuild: bool) -> list[Path]:
+        raise preflight.PreflightError("maturin build failed (exit 1)")
+
+    monkeypatch.setattr(preflight, "clean_artifacts", fail)
+
+    assert preflight.main([]) == 1
+    assert "FAIL: maturin build failed (exit 1)" in capsys.readouterr().out
+
+
+def test_main_gates_run_and_report_green(monkeypatch, capsys) -> None:
+    base = preflight.BaseCurrency(origin_sha="b" * 40, warned=True)
+    monkeypatch.setattr(preflight, "check_base_currency", lambda: base)
+    monkeypatch.setattr(preflight, "clean_artifacts", lambda rebuild: [])
+    gates: list[int] = []
+    monkeypatch.setattr(preflight, "run_gates", lambda: gates.append(1) or 0)
+
+    assert preflight.main(["--gates"]) == 0
+    output = capsys.readouterr().out
+    assert "preflight: all gates green" in output
+    assert "(origin/main moved since the last preflight run)" in output
+    assert gates == [1]
+
+
+def test_main_gates_failure_propagates_the_exit_code(monkeypatch, capsys) -> None:
+    monkeypatch.setattr(
+        preflight,
+        "check_base_currency",
+        lambda: preflight.BaseCurrency(origin_sha="b" * 40, warned=False),
+    )
+    monkeypatch.setattr(preflight, "clean_artifacts", lambda rebuild: [])
+    monkeypatch.setattr(preflight, "run_gates", lambda: 7)
+
+    assert preflight.main(["--gates"]) == 7
+    assert "preflight: all gates green" not in capsys.readouterr().out
+
+
+def test_main_entry_point_invokes_main_under_runpy(
+    monkeypatch, capsys
+) -> None:
+    """The `if __name__ == "__main__"` guard wires main() to sys.exit."""
+    monkeypatch.setattr(sys, "argv", ["preflight", "--help"])
+    script = Path(preflight.__file__)
+    with pytest.raises(SystemExit) as excinfo:
+        runpy.run_path(str(script), run_name="__main__")
+    assert excinfo.value.code == 0
+    assert "usage: preflight" in capsys.readouterr().out
