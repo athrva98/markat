@@ -213,6 +213,18 @@ All notable changes to Markat are documented here. This project follows
   vit_b_32 0.95x) while artifact bytes fall 31-74% on the large models and
   SQNR is 28.7-58.7 dB where defined (vit_b_32's random-init reference
   output is all zeros). No kernel or TensorRT claims; that path is Epic 5.
+- MKT-302: opt-in GPTQ Hessian-compensated weight rounding
+  (`QuantizationConfig.enable_gptq`, default off). The calibration profiler
+  accumulates a streaming float64 input Hessian per Linear/Conv2d layer
+  (unfolded patches for convs; grouped convs record none), and the planner
+  rounds each selected layer's weights onto its scheme's existing grid
+  (INT8 static QDQ, FP8 E4M3, INT8 weight-only, INT4 groupwise) with
+  Cholesky-ordered error feedback (`markat.quantization.gptq`), damping
+  relative to the mean Hessian diagonal with deterministic escalation and
+  an exact-RTN fallback for unrecoverable Hessians. Act-order column
+  permutation is available (`gptq_act_order`) and undone before codes are
+  emitted, so no runtime gather is introduced. Default-off: existing
+  pipelines round-to-nearest exactly as before.
 
 ### Changed
 - Process rigor: preflight is mandatory before every iteration
