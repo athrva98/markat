@@ -131,6 +131,19 @@ def rotations_fwht_fp32_config() -> SimplificationConfig:
     )
 
 
+def gptq_config() -> SimplificationConfig:
+    """MKT-302: INT8 weight-only planning with GPTQ Hessian compensation on."""
+    from markat.config import QuantScheme, QuantizationConfig
+
+    return SimplificationConfig(
+        quantization=QuantizationConfig(
+            candidate_schemes=[QuantScheme.FP32, QuantScheme.INT8_WEIGHT_ONLY],
+            min_sqnr_db=15.0,
+            enable_gptq=True,
+        )
+    )
+
+
 def int8_orin_tight_config(min_sqnr_db: float = 33.0) -> SimplificationConfig:
     """INT8 planning under a tight SQNR budget: the knapsack cannot afford
     INT8 everywhere and must leave layers at higher precision."""
@@ -1237,6 +1250,31 @@ class _KnapsackStress(nn.Module):
         return torch.cat([self.action_head(h), self.pose_head(h + self.pose_shift)], dim=-1)
 
 
+class _GptqLowRankMLP(nn.Module):
+    """Rank-3 input projection feeding a 32-wide MLP (MKT-302 GPTQ fixture).
+
+    ``fc_in``'s weight is a rank-3 product by construction, so the
+    activations ``fc1`` calibrates on concentrate near a low-dimensional
+    subspace: its profiler Hessian is singular and GPTQ error feedback
+    into the near-nullspace is worth the most there. The corpus pins the
+    compensation event, the compensated-layer count, and the measured
+    whole-model SQNR gain over the same pipeline with GPTQ off.
+    """
+
+    def __init__(self, in_features: int = 16, hidden: int = 32, out_features: int = 4) -> None:
+        super().__init__()
+        self.fc_in = nn.Linear(in_features, hidden, bias=False)
+        self.fc1 = nn.Linear(hidden, hidden)
+        self.head = nn.Linear(hidden, out_features)
+        with torch.no_grad():
+            basis = torch.randn(3, in_features) * 0.4
+            mixing = torch.randn(hidden, 3) * 0.4
+            self.fc_in.weight.copy_(mixing @ basis)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.head(F.gelu(self.fc1(F.relu(self.fc_in(x)))))
+
+
 class _ProtectedSiblingFusion(nn.Module):
     """The MKT-230 shape: two protected heads sharing ONE input.
 
@@ -1557,6 +1595,14 @@ def _entries() -> dict[str, CorpusEntry]:
             input_shapes=((2, 32),),
             config_kind="int8_orin_tight",
             seed=20675,
+        ),
+        "gptq_lowrank_mlp": CorpusEntry(
+            name="gptq_lowrank_mlp",
+            family="optimization_targets",
+            build=lambda: _GptqLowRankMLP().eval(),
+            input_shapes=((16, 16),),
+            config_kind="gptq",
+            seed=20680,
         ),
         "precision_lock_sibling_fusion": CorpusEntry(
             name="precision_lock_sibling_fusion",
