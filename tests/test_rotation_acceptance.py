@@ -20,10 +20,11 @@ full provenance):
    +7.6 dB (simplified FX graph) / +8.5 dB (executed ORT artifact) with the
    FWHT insertion gate approving 6 inserted pairs.
 2. FINDING — ``rotation_outlier_vit`` under ``INT8_STATIC_QDQ`` gains only
-   ~+1.3 dB (simplified FX graph) / ~+2.0 dB (executed ORT artifact): the
-   outlier source is the patch-embed ``Conv2d``, whose own INT8 output Q/DQ
-   boundary sits on the stream in both arms and is not conjugated, so the
-   stream-outlier relief is masked.
+   ~+1.3 dB (simplified FX graph) / ~+2.0 dB (executed ORT artifact). The
+   filed hypothesis for the small delta (not isolated by this measurement):
+   the outlier source is the patch-embed ``Conv2d``, whose own INT8 output
+   Q/DQ boundary sits on the stream in both arms and is not conjugated, and
+   that unconjugated boundary may mask the stream-outlier relief.
 3. FINDING — ``INT4_GROUPWISE`` is never assigned by the production knapsack
    on either outlier-heavy corpus fixture (every eligible layer plans FP32:
    the planner's distortion budget refuses the scheme outright), so the
@@ -34,11 +35,12 @@ full provenance):
    The mechanism is structural: Hadamard conjugation conserves weight energy,
    so spreading one concentrated weight outlier coarsens the per-group INT4
    scale of every previously clean conjugated projection.
-4. FINDING — ``INT4_GROUPWISE`` artifacts cannot even be exported today: the
-   nibble-unpacking lowers to ONNX ``BitwiseAnd`` with mismatched int8/uint8
-   operands and ONNX Runtime rejects the model, so the INT4 rows are measured
-   on the simplified FX graph (the full-model end-to-end output, INT4
-   quantizer in every targeted projection) and the export defect is recorded.
+4. FINDING — ``INT4_GROUPWISE`` artifacts cannot even be exported today
+   (ticket MKT-235): the nibble-unpacking lowers to ONNX ``BitwiseAnd`` with
+   mismatched int8/uint8 operands and ONNX Runtime rejects the model, so the
+   INT4 rows are measured on the simplified FX graph (the full-model
+   end-to-end output, INT4 quantizer in every targeted projection) and the
+   caught ORT exception is recorded verbatim in the bench sink.
 
 The outlier-LIGHT controls close the loop: the same nonlinear-stream shape
 without planted outliers makes the insertion gate refuse by name
@@ -54,8 +56,15 @@ Measurement contract:
 - The INT8 arms run the production pipeline (``markat.simplify`` ->
   ``markat.export_onnx`` -> an independent ONNX Runtime CPU session) with the
   planner's own defaults; the e-graph and SmoothQuant are disabled in BOTH
-  arms so the rotation pre-pass is the only measured variable (the corpus's
-  ``rotations_fp32_config`` precedent for pinning the conjugation itself).
+  arms and the config differs only in the rotation flags — but the measured
+  delta is the END-TO-END pipeline effect, not pure conjugation at a fixed
+  assignment: the planner re-plans on the conjugated weights/activations, so
+  the INT8 assignment counts drift between arms (measured: 13 -> 12 on
+  ``rotation_fwht_nonlinear``, 14 -> 11 on ``rotation_outlier_vit``; the
+  recorded ``scheme_multiset`` exposes the drift). The scheme-forced INT4
+  arms, by contrast, hold the projection policy fixed across arms, so their
+  delta isolates conjugation under that fixed policy (the planner is
+  bypassed there by construction).
 - With the e-graph disabled the measurements are engine-independent, so the
   module is green under both ``MARKAT_EGRAPH`` engines by construction.
 """
@@ -223,8 +232,10 @@ class _Int4ColumnOutlierViT(nn.Module):
 
 
 #: The a-priori INT4 deployment policy of the new builder, fixed for BOTH arms
-#: before any measurement: W4A16 on every stream-touching projection (the
-#: standard recipe); the embedding and the final head stay FP32.
+#: before any measurement: W4A16 on every stream-touching projection plus the
+#: final classifier head — ``head`` IS in the tuple below and IS INT4-quantized
+#: (13 projections: 6 per block x 2 blocks + the head once). The embedding is
+#: the only Linear left FP32.
 INT4_STREAM_PROJECTIONS = ("q", "k", "v", "out", "fc1", "fc2", "head")
 
 
@@ -269,8 +280,11 @@ def _simplify_config(scheme: QuantScheme, *, rotation: bool, fwht_insertion: boo
     """The acceptance measurement config: production planner defaults, rotation isolated.
 
     The e-graph and SmoothQuant are off in EVERY arm (both arms identical
-    except the rotation flags) so the measured delta attributes to the
-    rotation pre-pass alone; planner floors/budgets stay at their defaults.
+    except the rotation flags) and planner floors/budgets stay at their
+    defaults. The measured delta is nevertheless the END-TO-END pipeline
+    effect, not pure conjugation at a fixed assignment: the planner re-plans
+    on the conjugated weights/activations, so INT8 assignment counts can
+    drift between arms (the recorded ``scheme_multiset`` exposes the drift).
     """
     return SimplificationConfig(
         algebraic=AlgebraicConfig(enable_egraph=False, enable_block_templates=False),
@@ -355,9 +369,11 @@ def _int4_forced_arm(
     """One scheme-forced INT4_GROUPWISE arm measured on the full-model output.
 
     The exported-ORT path is structurally unavailable for INT4 (finding 4 in
-    the module docstring: ONNX Runtime rejects the nibble-unpacking graph), so
-    the end-to-end number is the whole simplified FX graph's output — the full
-    model with the production INT4 quantizer in every targeted projection.
+    the module docstring, ticket MKT-235: ONNX Runtime rejects the
+    nibble-unpacking graph; the caught exception is recorded in the bench
+    sink by the ``rows`` fixture probe), so the end-to-end number is the whole
+    simplified FX graph's output — the full model with the production INT4
+    quantizer in every targeted projection.
     """
     replaced = _force_int4_groupwise(gm, policy)
     with chunked_quantized_forwards(gm), torch.no_grad():
@@ -528,6 +544,34 @@ def rows(tmp_path_factory) -> dict[str, Any]:
 
     measured["int8_int4_column_outlier_vit"] = _measure_row("int8_int4_column_outlier_vit", int8_int4_vit_once)
     int4_vit_row()
+
+    # INT4 ORT-export defect probe (MKT-235): attempt the full export (with
+    # ORT verification) and an independent session run on the scheme-forced
+    # INT4 graph, and record the caught exception verbatim for the bench sink.
+    # The INT4 gates assert the ``BitwiseAnd`` defect is still present; if
+    # export starts succeeding, those gates fail as stale findings and the
+    # INT4 rows must be re-measured on executed artifacts.
+    probe_gm, probe_inputs, _probe_reference, _probe_skips = _build_int4_vit_graph(rotation=False)
+    _force_int4_groupwise(probe_gm, _int4_stream_projection_policy)
+    probe_path = artifacts / "int4_export_probe.onnx"
+    try:
+        markat.export_onnx(probe_gm, probe_inputs, output_path=str(probe_path))
+        probe_session = ort.InferenceSession(str(probe_path), providers=["CPUExecutionProvider"])
+        probe_names = [meta.name for meta in probe_session.get_inputs()]
+        probe_feeds = {n: t.detach().cpu().numpy() for n, t in zip(probe_names, probe_inputs)}
+        probe_session.run(None, probe_feeds)
+    except Exception as exc:  # recorded verbatim below and asserted by the INT4 gates — not swallowed
+        measured["int4_ort_export_defect"] = {
+            "ticket": "MKT-235",
+            "exception_type": type(exc).__name__,
+            "exception": str(exc)[:1000],
+        }
+    else:
+        measured["int4_ort_export_defect"] = {
+            "ticket": "MKT-235",
+            "exception_type": None,
+            "exception": None,
+        }
 
     def light_once() -> dict[str, Any]:
         """The outlier-light control arms: pipeline SQNR with and without the (refused) insertion."""
@@ -701,9 +745,10 @@ def test_finding_int8_delta_below_6db_on_rotation_outlier_vit(rows, _bench_recor
     The assertion is deliberately NOT the acceptance: the measured gain
     (~+1.3 dB FX / ~+2.0 dB ORT) fails the ticket's criterion on this shape,
     and this gate pins that failure so the ticket stays blocked until the
-    mechanism is fixed. The patch-embed Conv2d — the outlier source — is not
-    conjugated, and its own INT8 output Q/DQ boundary sits on the stream in
-    both arms, masking the stream relief the conjugation buys.
+    mechanism is fixed. Filed hypothesis for the small delta (not isolated
+    by this measurement): the patch-embed Conv2d — the outlier source — is
+    not conjugated, and its own INT8 output Q/DQ boundary sits on the stream
+    in both arms, which may mask the stream relief the conjugation buys.
     """
     row = rows["int8_rotation_outlier_vit"]
     for run in row["runs"]:
@@ -728,7 +773,7 @@ def test_finding_int8_delta_below_6db_on_rotation_outlier_vit(rows, _bench_recor
         row="int8_static_qdq/rotation_outlier_vit",
         seed=SEED_OUTLIER_VIT,
         finding=True,
-        finding_reason="patch-embed Conv2d outlier source is unconjugated; its INT8 output Q/DQ masks the gain",
+        finding_reason="filed hypothesis (not isolated by this measurement): patch-embed Conv2d outlier source is unconjugated and its INT8 output Q/DQ may mask the gain",
         base=row["runs"][0]["base"],
         rot=row["runs"][0]["rot"],
         fx_delta_db=fx_deltas,
@@ -878,12 +923,29 @@ def test_finding_int4_groupwise_forced_deltas_below_6db_on_corpus_fixtures(
     _assert_deterministic(fwht_nonlinear, "fx_sqnr_db")
     assert max(outlier_deltas) < ACCEPTANCE_DELTA_DB
     assert max(fwht_deltas) < ACCEPTANCE_DELTA_DB
+    # Stronger pin: both corpus INT4 deltas are measured NEGATIVE and deterministic.
+    assert max(outlier_deltas) < 0.0, (
+        f"finding stale on rotation_outlier_vit (INT4_GROUPWISE, scheme-forced): "
+        f"deltas {outlier_deltas} dB no longer negative — re-measure the finding"
+    )
+    assert max(fwht_deltas) < 0.0, (
+        f"finding stale on rotation_fwht_nonlinear (INT4_GROUPWISE, scheme-forced): "
+        f"deltas {fwht_deltas} dB no longer negative — re-measure the finding"
+    )
+    # The MKT-235 export defect that forces the FX-graph measurement path:
+    defect = rows["int4_ort_export_defect"]
+    assert defect["ticket"] == "MKT-235"
+    assert defect["exception"] and "BitwiseAnd" in defect["exception"], (
+        f"finding stale (MKT-235): INT4 ORT export defect no longer reproduced — "
+        f"recorded defect: {defect!r}; re-measure the INT4 rows on executed artifacts"
+    )
     _record(
         _bench_record_sink,
         row="int4_groupwise/forced/rotation_outlier_vit",
         seed=SEED_OUTLIER_VIT,
         finding=True,
         finding_reason="conjugation spreads the weight outlier's energy into every clean conjugated projection's INT4 group scale",
+        ort_export_defect=defect,
         runs=outlier_vit["runs"],
         fx_delta_db=outlier_deltas,
         acceptance_db=ACCEPTANCE_DELTA_DB,
@@ -895,6 +957,7 @@ def test_finding_int4_groupwise_forced_deltas_below_6db_on_corpus_fixtures(
         seed=SEED_FWHT_NONLINEAR,
         finding=True,
         finding_reason="same weight-energy-conservation mechanism, with gate-approved FWHT insertion",
+        ort_export_defect=defect,
         runs=fwht_nonlinear["runs"],
         fx_delta_db=fwht_deltas,
         acceptance_db=ACCEPTANCE_DELTA_DB,
@@ -905,17 +968,18 @@ def test_finding_int4_groupwise_forced_deltas_below_6db_on_corpus_fixtures(
 def test_int4_groupwise_forced_delta_on_int4_column_outlier_vit_is_measured_and_recorded(
     rows, _bench_record_sink
 ) -> None:
-    """The purpose-built column-outlier fixture: the closest INT4 attempt, recorded.
+    """The purpose-built column-outlier fixture: the closest INT4 attempt, pinned as a finding.
 
     On the wide column-outlier fixture the selective W4A16 policy (stream
-    projections INT4, embedding/head FP32 — fixed a-priori for both arms)
-    measures a POSITIVE delta: the conjugated outlier layer's group scale
-    improves enough to beat the collateral spreading on this shape. It is
-    recorded with its run-to-run determinism; the 6 dB acceptance is
-    deliberately not asserted here — the measured delta sits below the
-    threshold with too little margin to pin as a stable finding gate, and the
-    bench record plus the ticket report carry the number instead.
+    projections + final head INT4, embedding FP32 — fixed a-priori for both
+    arms; ``INT4_STREAM_PROJECTIONS`` includes ``head``) measures a POSITIVE
+    delta: the conjugated outlier layer's group scale improves enough to beat
+    the collateral spreading on this shape. Both bounds are pinned as a
+    finding gate: the delta must stay positive (the prose above) and below
+    the 6 dB acceptance (measured +4.538 dB — a 1.462 dB margin with
+    bit-identical repeated runs, deterministic well inside the 0.5 dB band).
     """
+
     row = rows["int4_int4_column_outlier_vit"]
     for run in row["runs"]:
         assert run["base"]["skips"] == []
@@ -924,6 +988,21 @@ def test_int4_groupwise_forced_delta_on_int4_column_outlier_vit_is_measured_and_
         assert run["base"]["quantized_projections"] == run["rot"]["quantized_projections"] == expected
     fx_deltas = _deltas(row, "fx_sqnr_db")
     _assert_deterministic(row, "fx_sqnr_db")
+    assert max(fx_deltas) < ACCEPTANCE_DELTA_DB, (
+        f"finding stale on int4_column_outlier_vit (INT4_GROUPWISE, scheme-forced): "
+        f"deltas {fx_deltas} dB now meet the {ACCEPTANCE_DELTA_DB} dB acceptance — "
+        "re-open MKT-301 slice 3 with the new numbers"
+    )
+    assert min(fx_deltas) > 0.0, (
+        f"finding stale on int4_column_outlier_vit (INT4_GROUPWISE, scheme-forced): "
+        f"deltas {fx_deltas} dB no longer positive — the positive-delta finding prose is stale"
+    )
+    defect = rows["int4_ort_export_defect"]
+    assert defect["ticket"] == "MKT-235"
+    assert defect["exception"] and "BitwiseAnd" in defect["exception"], (
+        f"finding stale (MKT-235): INT4 ORT export defect no longer reproduced — "
+        f"recorded defect: {defect!r}; re-measure the INT4 rows on executed artifacts"
+    )
     _record(
         _bench_record_sink,
         row="int4_groupwise/forced/int4_column_outlier_vit",
@@ -931,8 +1010,10 @@ def test_int4_groupwise_forced_delta_on_int4_column_outlier_vit_is_measured_and_
         finding=True,
         finding_reason=(
             "positive delta from the conjugated outlier layer's group-scale relief, but below the "
-            "6 dB acceptance; policy fixed a-priori (stream projections INT4, embed/head FP32)"
+            "6 dB acceptance; policy fixed a-priori (stream projections + final head INT4, "
+            "embedding FP32 — INT4_STREAM_PROJECTIONS includes 'head')"
         ),
+        ort_export_defect=defect,
         quantized_projections=row["runs"][0]["base"]["quantized_projections"],
         runs=row["runs"],
         fx_delta_db=fx_deltas,
