@@ -13,7 +13,9 @@ rounding with zero inserted operators. LayerNorm mean-centering: when the scale/
 component norms are LayerNorms) the stream writers fold the rotated mean projection ``P = I - (1/D) 1 1^T``
 (``P_y = Q^T P Q`` zeroes stream channel 0 for the Sylvester order) and each LayerNorm is swapped to a bare
 ``RMSNorm`` with gain/bias fused into adjacent weights; all-RMSNorm components need no projection, mixed ones
-skip by name. ``Q`` exists only for power-of-two stream dimensions (others skip, never approximate); the fusion
+skip by name. A ``Conv2d`` patch-embed source folds its output-channel axis through the same writer matrix
+(grouped/depthwise patch embeds are refused by name: their rows read disjoint input subsets, so output-row
+mixing would smear weights across inputs). ``Q`` exists only for power-of-two stream dimensions (others skip, never approximate); the fusion
 is a pure pre-pass inserting no operator.
 
 Slice 2 (``enable_fwht_insertion``): a stream that crosses an elementwise nonlinearity between blocks
@@ -232,6 +234,13 @@ def _identify_component(
     if source is None or not isinstance(modules[str(source.target)], _EMBEDDER_TYPES) or any(
         u not in boundary for u in cur.users
     ):
+        return anchor.name, "unsupported_stream_source"
+    emb = modules[str(source.target)]
+    if isinstance(emb, nn.Conv2d) and emb.groups != 1:
+        # Grouped/depthwise rows read disjoint input-channel subsets, so mixing
+        # output rows would smear weights onto inputs they never read: refuse.
+        return anchor.name, "unsupported_grouped_conv_writer"
+    if isinstance(emb, nn.Conv2d) and emb.out_channels != dim:
         return anchor.name, "unsupported_stream_source"
     if len(kinds) != 1:
         return anchor.name, "unsupported_norm_kind_mix"
