@@ -19,6 +19,12 @@ All notable changes to Markat are documented here. This project follows
   negative scheme-forced on them (+4.54 dB on the new column-outlier fixture),
   and the MKT-235 INT4 ORT export defect (caught `BitwiseAnd` exception
   recorded verbatim) — so the ticket stays blocked on those numbers.
+- AWQ activation-aware scaling (`enable_awq_scaling`, opt-in): a deterministic
+  20-point grid search over the `(act/w)^alpha` migration family minimizing
+  measured INT8 post-QDQ output MSE on calibration batches; groups migrate
+  only when the searched MSE strictly beats the unscaled baseline (projection
+  guards refuse shared/double-consumed producers). Measured corpus relief
+  +4.55 dB SQNR on the SmoothQuant outlier fixture.
 
 ### Changed
 - Process rigor: preflight is mandatory before every iteration
