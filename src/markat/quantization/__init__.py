@@ -13,6 +13,11 @@ from markat.quantization.ops import (
     StaticINT8QDQConv2d,
     StaticINT8QDQLinear,
 )
+from markat.quantization.gptq import (
+    GPTQ_BLOCK_SIZE, GPTQ_DAMP_PERCENT, GPTQ_SUPPORTED_SCHEMES, GptqResult,
+    HessianAccumulator, gptq_fp8_codes, gptq_groupwise_codes, gptq_per_row_codes,
+    gptq_quantize, hessian_for_module,
+)
 from markat.quantization.planner import run_mixed_precision_quantization
 from markat.quantization.rotations import apply_residual_stream_rotations
 from markat.quantization.smoothing import (
@@ -22,7 +27,12 @@ from markat.quantization.smoothing import (
 )
 
 __all__ = [
+    "GPTQ_BLOCK_SIZE",
+    "GPTQ_DAMP_PERCENT",
+    "GPTQ_SUPPORTED_SCHEMES",
     "FP8E4M3QDQLinear",
+    "GptqResult",
+    "HessianAccumulator",
     "HalfPrecisionConv2d",
     "HalfPrecisionLinear",
     "INT4GroupwiseLinear",
@@ -34,5 +44,10 @@ __all__ = [
     "apply_residual_stream_rotations",
     "apply_smoothquant_migration",
     "build_block_hadamard",
+    "gptq_fp8_codes",
+    "gptq_groupwise_codes",
+    "gptq_per_row_codes",
+    "gptq_quantize",
+    "hessian_for_module",
     "run_mixed_precision_quantization",
 ]

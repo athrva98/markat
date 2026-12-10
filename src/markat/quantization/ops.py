@@ -14,6 +14,13 @@ import torch.nn.functional as F
 
 from markat.calibration.profiler import LayerActivationStats
 from markat.config import QuantScheme
+from markat.quantization.gptq import (
+    GPTQ_BLOCK_SIZE,
+    GPTQ_DAMP_PERCENT,
+    gptq_fp8_codes,
+    gptq_groupwise_codes,
+    gptq_per_row_codes,
+)
 
 
 # Internal dequantization/quantization block size. Chunked paths keep at most a
@@ -562,6 +569,10 @@ class StaticINT8QDQLinear(nn.Module):
         linear: nn.Linear,
         stats: LayerActivationStats | None = None,
         asymmetric_activation: bool = False,
+        hessian: torch.Tensor | None = None,
+        gptq_damp_percent: float = GPTQ_DAMP_PERCENT,
+        gptq_block_size: int = GPTQ_BLOCK_SIZE,
+        gptq_act_order: bool = False,
     ) -> None:
         super().__init__()
         self.in_features = linear.in_features
@@ -570,7 +581,14 @@ class StaticINT8QDQLinear(nn.Module):
 
         w_max = _per_out_channel_qdq_weight_amax(linear.weight).clamp(min=1e-8)
         w_scales = (w_max / 127.0).contiguous()
-        qw = _quantize_per_out_channel(linear.weight, w_scales, -127, 127)
+        if hessian is not None:
+            qw = gptq_per_row_codes(
+                linear.weight, hessian, w_scales, -127, 127,
+                damp_percent=gptq_damp_percent, block_size=gptq_block_size,
+                act_order=gptq_act_order,
+            )
+        else:
+            qw = _quantize_per_out_channel(linear.weight, w_scales, -127, 127)
 
         # Calibrate static activation scale & zero-point from the observed
         # inputs; fall back to the documented default range when no stats exist.
@@ -697,6 +715,10 @@ class StaticINT8QDQConv2d(nn.Module):
         conv: nn.Conv2d,
         stats: LayerActivationStats | None = None,
         asymmetric_activation: bool = False,
+        hessian: torch.Tensor | None = None,
+        gptq_damp_percent: float = GPTQ_DAMP_PERCENT,
+        gptq_block_size: int = GPTQ_BLOCK_SIZE,
+        gptq_act_order: bool = False,
     ) -> None:
         super().__init__()
         self.in_channels = conv.in_channels
@@ -710,7 +732,15 @@ class StaticINT8QDQConv2d(nn.Module):
 
         w_max = _per_out_channel_qdq_weight_amax(conv.weight).clamp(min=1e-8)
         w_scales = (w_max / 127.0).contiguous()
-        qw = _quantize_per_out_channel(conv.weight, w_scales, -127, 127)
+        # Grouped convs have no single unfolded Hessian; they stay RTN.
+        if hessian is not None and conv.groups == 1:
+            qw = gptq_per_row_codes(
+                conv.weight, hessian, w_scales, -127, 127,
+                damp_percent=gptq_damp_percent, block_size=gptq_block_size,
+                act_order=gptq_act_order,
+            )
+        else:
+            qw = _quantize_per_out_channel(conv.weight, w_scales, -127, 127)
 
         # Calibrate static activation scale & zero-point from the observed
         # inputs; fall back to the documented default range when no stats exist.
@@ -857,13 +887,24 @@ class FP8E4M3QDQLinear(nn.Module):
         self,
         linear: nn.Linear,
         stats: LayerActivationStats | None = None,
+        hessian: torch.Tensor | None = None,
+        gptq_damp_percent: float = GPTQ_DAMP_PERCENT,
+        gptq_block_size: int = GPTQ_BLOCK_SIZE,
+        gptq_act_order: bool = False,
     ) -> None:
         super().__init__()
         self.in_features = linear.in_features
         self.out_features = linear.out_features
 
         w_scale = max(_global_absmax(linear.weight), 1e-8) / 448.0
-        qw_fp8 = _quantize_to_fp8(linear.weight, w_scale)
+        if hessian is not None:
+            qw_fp8 = gptq_fp8_codes(
+                linear.weight, hessian, w_scale,
+                damp_percent=gptq_damp_percent, block_size=gptq_block_size,
+                act_order=gptq_act_order,
+            )
+        else:
+            qw_fp8 = _quantize_to_fp8(linear.weight, w_scale)
 
         amax = stats.max_abs_activation if (stats is not None and stats.max_abs_activation > 0) else 4.0
         self.act_scale = float(max(amax, 1e-6) / 448.0)
@@ -914,14 +955,28 @@ class INT8WeightOnlyLinear(nn.Module):
     _markat_is_leaf = True
     scheme = QuantScheme.INT8_WEIGHT_ONLY
 
-    def __init__(self, linear: nn.Linear) -> None:
+    def __init__(
+        self,
+        linear: nn.Linear,
+        hessian: torch.Tensor | None = None,
+        gptq_damp_percent: float = GPTQ_DAMP_PERCENT,
+        gptq_block_size: int = GPTQ_BLOCK_SIZE,
+        gptq_act_order: bool = False,
+    ) -> None:
         super().__init__()
         self.in_features = linear.in_features
         self.out_features = linear.out_features
 
         max_abs = _per_out_channel_absmax(linear.weight).clamp(min=1e-8)
         scales = (max_abs / 127.0).unsqueeze(1)
-        qw = _quantize_per_out_channel(linear.weight, scales, -127, 127)
+        if hessian is not None:
+            qw = gptq_per_row_codes(
+                linear.weight, hessian, scales.squeeze(1), -127, 127,
+                damp_percent=gptq_damp_percent, block_size=gptq_block_size,
+                act_order=gptq_act_order,
+            )
+        else:
+            qw = _quantize_per_out_channel(linear.weight, scales, -127, 127)
 
         self.register_buffer("qweight", qw.to(device=linear.weight.device).contiguous())
         self.register_buffer(
@@ -1034,7 +1089,15 @@ class INT4GroupwiseLinear(nn.Module):
     _markat_is_leaf = True
     scheme = QuantScheme.INT4_GROUPWISE
 
-    def __init__(self, linear: nn.Linear, group_size: int = 64) -> None:
+    def __init__(
+        self,
+        linear: nn.Linear,
+        group_size: int = 64,
+        hessian: torch.Tensor | None = None,
+        gptq_damp_percent: float = GPTQ_DAMP_PERCENT,
+        gptq_block_size: int = GPTQ_BLOCK_SIZE,
+        gptq_act_order: bool = False,
+    ) -> None:
         super().__init__()
         self.in_features = linear.in_features
         self.out_features = linear.out_features
@@ -1052,7 +1115,22 @@ class INT4GroupwiseLinear(nn.Module):
         scales_all = torch.empty(
             (out_features, self.num_groups), dtype=torch.float16, device=linear.weight.device
         )
-        for start in range(0, out_features, rows):
+        if hessian is not None:
+            # GPTQ codes are computed whole-matrix (the compensation is
+            # inherently cross-column); packing below is identical to RTN.
+            gptq_codes, group_scales = gptq_groupwise_codes(
+                linear.weight.detach(), hessian, self.group_size,
+                damp_percent=gptq_damp_percent, block_size=gptq_block_size,
+                act_order=gptq_act_order,
+            )
+            scales_all = group_scales.to(dtype=torch.float16, device=linear.weight.device)
+            q_flat = gptq_codes
+            if q_flat.shape[1] < self.padded_in:
+                q_flat = F.pad(q_flat, (0, self.padded_in - q_flat.shape[1]))
+            q_u8 = (q_flat + 8).to(torch.uint8)
+            packed = (q_u8[:, 0::2] & 0x0F) | ((q_u8[:, 1::2] & 0x0F) << 4)
+        # RTN packing loop (skipped when GPTQ filled `packed` above).
+        for start in (range(0, out_features, rows) if hessian is None else ()):
             end = min(start + rows, out_features)
             block = linear.weight[start:end].detach().float()
             if self.padded_in > self.in_features:
@@ -1142,29 +1220,48 @@ def build_quantized_module(
     int4_group_size: int = 64,
     stats: LayerActivationStats | None = None,
     asymmetric_activation: bool = False,
+    hessian: torch.Tensor | None = None,
+    gptq_damp_percent: float = GPTQ_DAMP_PERCENT,
+    gptq_block_size: int = GPTQ_BLOCK_SIZE,
+    gptq_act_order: bool = False,
 ) -> nn.Module | None:
-    """Instantiate the quantized replacement module for a Linear or Conv2d layer, or None if unsupported."""
+    """Instantiate the quantized replacement module for a Linear or Conv2d layer, or None if unsupported.
+
+    ``hessian`` (the calibration profiler's per-layer Hessian) is forwarded
+    only to schemes with a fixed weight code grid GPTQ can round onto;
+    half-precision and dynamic schemes ignore it and round as before.
+    """
     if scheme == QuantScheme.FP32:
         return mod
 
+    gptq_kwargs = {
+        "hessian": hessian,
+        "gptq_damp_percent": gptq_damp_percent,
+        "gptq_block_size": gptq_block_size,
+        "gptq_act_order": gptq_act_order,
+    }
     if isinstance(mod, nn.Linear):
         if scheme in (QuantScheme.BF16, QuantScheme.FP16):
             return HalfPrecisionLinear(mod, scheme=scheme)
         if scheme == QuantScheme.INT8_STATIC_QDQ:
-            return StaticINT8QDQLinear(mod, stats=stats, asymmetric_activation=asymmetric_activation)
+            return StaticINT8QDQLinear(
+                mod, stats=stats, asymmetric_activation=asymmetric_activation, **gptq_kwargs
+            )
         if scheme == QuantScheme.FP8_E4M3_QDQ:
-            return FP8E4M3QDQLinear(mod, stats=stats)
+            return FP8E4M3QDQLinear(mod, stats=stats, **gptq_kwargs)
         if scheme == QuantScheme.INT8_WEIGHT_ONLY:
-            return INT8WeightOnlyLinear(mod)
+            return INT8WeightOnlyLinear(mod, **gptq_kwargs)
         if scheme == QuantScheme.INT8_DYNAMIC:
             return INT8DynamicLinear(mod)
         if scheme == QuantScheme.INT4_GROUPWISE:
-            return INT4GroupwiseLinear(mod, group_size=int4_group_size)
+            return INT4GroupwiseLinear(mod, group_size=int4_group_size, **gptq_kwargs)
 
     elif isinstance(mod, nn.Conv2d):
         if scheme in (QuantScheme.BF16, QuantScheme.FP16):
             return HalfPrecisionConv2d(mod, scheme=scheme)
         if scheme == QuantScheme.INT8_STATIC_QDQ:
-            return StaticINT8QDQConv2d(mod, stats=stats, asymmetric_activation=asymmetric_activation)
+            return StaticINT8QDQConv2d(
+                mod, stats=stats, asymmetric_activation=asymmetric_activation, **gptq_kwargs
+            )
 
     return None
