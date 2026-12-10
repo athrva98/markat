@@ -6,6 +6,19 @@ All notable changes to Markat are documented here. This project follows
 
 ## [Unreleased]
 
+### Fixed
+- Residual-stream rotation now refuses grouped/depthwise `Conv2d` patch-embed
+  writers by name (`unsupported_grouped_conv_writer`) and patch embeds whose
+  `out_channels` differ from the stream dim. Previously a grouped patch embed
+  was silently output-row-mixed across its input partitions, corrupting FP32
+  outputs (measured max-abs ~0.57 on a grouped probe), and a width-mismatched
+  patch embed crashed mid-fold after partial weight mutation. Plain
+  (`groups=1`) patch embeds keep folding their output channels through the
+  shared writer matrix; a dedicated planted-outlier fixture measures the
+  fixed-assignment static-INT8 delta of that fold at +10.16 dB (seed pinned),
+  while the corpus ViT fixture's fixed-assignment delta (+4.25 dB) remains
+  below the 6 dB acceptance and is pinned as a finding, not a lowered gate.
+
 ### Changed
 - Process rigor: preflight is mandatory before every iteration
   (`scripts/preflight.py`). It deletes stale native extension artifacts (the
