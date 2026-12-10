@@ -54,7 +54,11 @@ All notable changes to Markat are documented here. This project follows
   tensor to `int32` once and extracts both nibbles in that single dtype
   (`(p & 0xF) - 8`, `((p >> 4) & 0xF) - 8`), then scales in the target dtype.
   Dequantized values are identical for every packed byte value, and the
-  `uint8` 2-weights-per-byte packed storage is unchanged.
+  `uint8` 2-weights-per-byte packed storage is unchanged. The MKT-301
+  rotation-acceptance INT4 rows are re-measured on executed ORT artifacts
+  (-1.992 dB and -4.344 dB on the corpus fixtures, +4.538 dB on the
+  column-outlier fixture — still below the 6 dB acceptance, so those
+  findings stand on the executed numbers).
 
 ### Changed
 - Process rigor: preflight is mandatory before every iteration
