@@ -67,6 +67,7 @@ Execute all 8 steps in order without skipping:
   with the review's blessing, provided the diff stays single-concern.
   `scripts/policy_check.py` measures and reports the non-test diff size so the
   number is always visible.
+- **Preflight is mandatory before every iteration**: run `scripts/preflight.py` — it deletes stale native artifacts (the stale-extension trap), verifies the branch is rebased on the latest origin/main, and (with `--gates`) runs the CI-identical gate sequence. A locally-green result that contradicts CI is evidence of nothing (it happened: #154/#155's diff-cover).
 - Change only the minimum lines required for the stated task.
 - Do NOT reformat untouched lines, rename unrelated symbols, or upgrade dependencies.
 - Keep `README.md` and `AGENTS.md` accurate if behavior or commands change (note: `AGENTS.md` edits trigger HALT condition 0.1 for human merge).
@@ -108,6 +109,8 @@ cargo test
   summarized); no AI tool names or customer project names. A body defect is a
   blocking finding — catching it pre-push avoids burning a CI cycle on a
   policy rejection.
+- **Preflight evidence:** the reviewer verifies preflight was run — its
+  log/output included in the evidence.
 - The reviewer's verdict is a hard gate: `changes` means fix and re-verify locally (Phase 4 again), then re-review.
 - Maximum **two** review rounds; a third blocking verdict triggers HALT condition 0.4 and the PR goes to a human with the full history.
 - **Exit gate:** A recorded reviewer verdict of **approve** on the final tree.
@@ -148,6 +151,7 @@ Any PR introducing the following patterns in its diff is **automatically rejecte
 - Adding `# pragma: no cover` (requires human review; blocks agent merge).
 - Lowering `fail_under` in `pyproject.toml` or disabling `--cov-branch`.
 - Adding `# noqa`, `# type: ignore`, `# pylint: disable`, or `warnings.filterwarnings("ignore")` without an explicit rule code.
+- A PR diff that does not edit `CHANGELOG.md` — every PR, governance changes included, no exceptions; `policy_check` rejects it.
 
 ### Code & Numerical Integrity
 - Adding `TODO`, `FIXME`, `HACK`, `XXX`, or `NotImplementedError` stubs in `src/markat/`.

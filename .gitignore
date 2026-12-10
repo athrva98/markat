@@ -26,6 +26,9 @@ _bench_records/
 .mypy_cache/
 .benchmarks/
 
+# Preflight local state (last-seen origin/main tip)
+scripts/.preflight_base_stamp
+
 # Rust / maturin build artifacts
 target/
 *.pdb

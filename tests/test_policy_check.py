@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -117,3 +118,55 @@ def test_benchmark_test_paths_are_exempt() -> None:
     assert policy.is_benchmark_test_path("tests/test_egraph_rs_benchmark.py")
     assert not policy.is_benchmark_test_path("tests/test_egraph_extract_dag.py")
     assert not policy.is_benchmark_test_path("src/markat/benchmark/runner.py")
+
+
+# --- CHANGELOG discipline (every PR must edit CHANGELOG.md) -----------------
+
+
+def test_changelog_rule_unit() -> None:
+    assert policy.changelog_error([]) == policy.CHANGELOG_RULE_MESSAGE
+    assert policy.changelog_error(["scripts/preflight.py"]) == policy.CHANGELOG_RULE_MESSAGE
+    assert policy.changelog_error(["CHANGELOG.md", "scripts/preflight.py"]) is None
+
+
+def _completed(returncode: int, stdout: str = "") -> subprocess.CompletedProcess[str]:
+    return subprocess.CompletedProcess(args=[], returncode=returncode, stdout=stdout, stderr="")
+
+
+def _fake_git(changed: list[str]):
+    """A scripted _git for main(): merge-base resolves, every diff is empty
+    except --name-only, which reports `changed`."""
+
+    def fake(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+        if args[0] == "merge-base":
+            return _completed(0, "b" * 40)
+        if args[0] == "show":
+            return _completed(1, "")
+        if args[0] == "diff" and "--name-only" in args:
+            return _completed(0, "\n".join(changed) + "\n")
+        if args[0] == "diff":
+            return _completed(0, "")
+        raise AssertionError(f"unexpected git invocation: {args}")
+
+    return fake
+
+
+def test_main_fails_when_changelog_is_not_edited(monkeypatch, capsys) -> None:
+    monkeypatch.setattr(policy, "_git", _fake_git(["scripts/preflight.py"]))
+    monkeypatch.delenv("PR_BODY", raising=False)
+    monkeypatch.delenv("GITHUB_EVENT_PATH", raising=False)
+
+    assert policy.main(["--base-ref", "origin/main"]) == 1
+    output = capsys.readouterr().out
+    assert f"FAIL: {policy.CHANGELOG_RULE_MESSAGE}" in output
+
+
+def test_main_passes_when_changelog_is_edited(monkeypatch, capsys) -> None:
+    monkeypatch.setattr(policy, "_git", _fake_git(["CHANGELOG.md", "scripts/preflight.py"]))
+    monkeypatch.delenv("PR_BODY", raising=False)
+    monkeypatch.delenv("GITHUB_EVENT_PATH", raising=False)
+
+    assert policy.main(["--base-ref", "origin/main"]) == 0
+    output = capsys.readouterr().out
+    assert "policy: OK" in output
+    assert "FAIL:" not in output

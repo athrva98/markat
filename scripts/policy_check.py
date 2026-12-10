@@ -20,6 +20,8 @@ mechanically are:
    counts, expansion counts, rule-fire multisets) make time checks
    unnecessary; measurements belong only in benchmark files, which record
    per-run artifacts for the MKT-406 tracked trend without pass/fail.
+6. Every PR diff edits ``CHANGELOG.md`` -- governance changes included -- so
+   the human-facing change history never skips a change.
 
 Rules that need judgment (root-caused fixes, measured thresholds, real-runtime
 measurements) cannot be machine-checked and stay a review obligation.
@@ -72,6 +74,22 @@ WORKFLOW_BYPASS_PATTERNS = (
 # when a clock-call name AND a comparison operator share the line.
 TIMING_CLOCK_CALLS = re.compile(r"process_time|perf_counter|time\.time|monotonic")
 TIMING_COMPARISON_OPS = ("<=", ">=", "<", ">")
+
+# CHANGELOG discipline: the human-facing history must record every change,
+# governance changes included, so no PR can silently alter the contract.
+CHANGELOG_PATH = "CHANGELOG.md"
+CHANGELOG_RULE_MESSAGE = (
+    "CHANGELOG.md is not among the changed paths: every PR must edit "
+    "CHANGELOG.md - add an entry under [Unreleased] describing the change; "
+    "no exceptions (governance changes included)"
+)
+
+
+def changelog_error(changed_paths: list[str]) -> str | None:
+    """The CHANGELOG-discipline error for a PR diff, or None when it complies."""
+    if CHANGELOG_PATH not in changed_paths:
+        return CHANGELOG_RULE_MESSAGE
+    return None
 
 
 def _git(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -252,6 +270,12 @@ def main(argv: list[str] | None = None) -> int:
             for path in _git("diff", "--name-only", base, head).stdout.splitlines()
             if path
         ]
+        # CHANGELOG discipline (AGENTS.md Section 3): every PR must edit
+        # CHANGELOG.md, governance changes included, so the human-facing
+        # history never skips a change.
+        changelog = changelog_error(changed)
+        if changelog is not None:
+            errors.append(changelog)
         # Single-concern guidance (AGENTS.md Phase 3): the non-test diff size is
         # measured and reported; ~500 lines is a review-tractability guideline,
         # not a hard cap — features that cannot be decomposed may exceed it.
