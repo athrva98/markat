@@ -298,6 +298,52 @@ def test_estimate_node_cost_for_cost_only_registered_ops() -> None:
     assert mem == (4 * 16 + 4 * 16) * 4
 
 
+def test_estimate_node_cost_prices_narrow_as_view() -> None:
+    """``torch.narrow`` is a metadata-only view like ``split``/``getitem``.
+
+    MKT-236: the e-graph splicer materialises a static slice e-node as
+    ``torch.narrow``. Pricing that view as a full read+write copy (while the
+    ``split`` + ``getitem`` chain it replaces costs 15% of the output bytes)
+    made the report's estimated memory traffic rise on a masked-attention
+    graph even though the splice only removed view nodes. Every spelling of
+    the op -- functional, method, and the ATen overload ``torch.export``
+    emits -- must price as the same view.
+    """
+
+    class _NarrowOps(nn.Module):
+        def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            return torch.narrow(x, 0, 0, 2), x.narrow(1, 0, 8)
+
+    model = RooflineCostModel()
+    gm = fx.symbolic_trace(_NarrowOps().eval())
+    from markat.frontend.metadata import propagate_metadata
+
+    propagate_metadata(gm, (torch.randn(4, 16),))
+    modules = dict(gm.named_modules())
+
+    narrow_fn = next(
+        n for n in gm.graph.nodes if n.op == "call_function" and n.target is torch.narrow
+    )
+    narrow_method = next(
+        n for n in gm.graph.nodes if n.op == "call_method" and n.target == "narrow"
+    )
+    # Both selections are (2, 16) / (4, 8): 32 elements at float32.
+    for node in (narrow_fn, narrow_method):
+        flops, mem = model.estimate_node_cost(node, modules)
+        assert flops == 0.0
+        assert mem == 32 * 4 * 0.15
+
+    # The ATen overload spelling an exported graph carries.
+    graph = fx.Graph()
+    src = graph.placeholder("x")
+    src.meta["tensor_meta"] = _Meta((4, 16), torch.float32)
+    aten_node = graph.call_function(torch.ops.aten.narrow.default, (src, 0, 0, 2))
+    aten_node.meta["tensor_meta"] = _Meta((2, 16), torch.float32)
+    flops, mem = model.estimate_node_cost(aten_node, {})
+    assert flops == 0.0
+    assert mem == 32 * 4 * 0.15
+
+
 def test_estimate_node_cost_for_aten_sdpa_overload() -> None:
     """``torch.ops.aten.scaled_dot_product_attention.default`` costs like F.sdpa.
 

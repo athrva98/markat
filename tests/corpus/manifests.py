@@ -20,7 +20,8 @@ Every corpus builder has one :class:`Manifest`. A manifest pins, per model:
   node counts — one Q/DQ pair per quantized consumer edge;
 - ``node_delta`` / ``flops_delta`` / ``param_byte_delta``: exact artifact
   deltas against the baseline graph (deterministic shape algebra, so exact
-  pins, not floors);
+  pins, not floors); ``mem_byte_delta`` pins the exact estimated
+  memory-traffic delta on the entries that declare it (MKT-236);
 - fidelity floors: measured SQNR/cosine of both the simplified FX graph and
   the ORT-executed artifact, pinned as floors (``>=``) so host/BLAS
   re-association noise cannot flake them, with the measurement session
@@ -89,6 +90,9 @@ class Manifest:
     node_delta: int = 0
     flops_delta: float = 0.0
     param_byte_delta: float = 0.0
+    #: (c) exact estimated-memory-traffic delta (after - before), pinned only
+    #: where declared (MKT-236 masked-attention regression witness).
+    mem_byte_delta: float | None = None
     #: (d) measured fidelity floors (simplified FX graph).
     sqnr_floor_db: float = 60.0
     cosine_floor: float = 0.99999
@@ -333,6 +337,26 @@ MANIFESTS: dict[str, Manifest] = {
         flops_delta=1920.0,
         param_byte_delta=0.0,
     ),
+    # MKT-236 witness: chunk -> split canonicalisation plus the e-graph
+    # slice splice (split+getitem selections re-emitted as narrows) must
+    # never raise the printed estimate. Pre-fix this entry measured
+    # mem_byte_delta=+46080.0 with the guard reporting a cost reduction.
+    "attention_masked_manual_softmax": _manifest(
+        "attention_masked_manual_softmax",
+        "attention",
+        rule_multiset={
+            "algebraic_egraph:layout_canonical_transpose": 1,
+            "canonicalize:chunk_to_split": 1,
+            "canonicalize:reshape_to_function": 1,
+            "canonicalize:transpose_to_function": 5,
+            "canonicalize:view_to_reshape": 3,
+        },
+        egraph_rule_multiset={"layout_canonical_transpose": 1},
+        node_delta=-3,
+        flops_delta=0.0,
+        mem_byte_delta=-1228.8,
+        param_byte_delta=0.0,
+    ),
     "rotation_outlier_vit": _manifest(
         "rotation_outlier_vit",
         "attention",
@@ -481,7 +505,9 @@ MANIFESTS: dict[str, Manifest] = {
             "layout_canonical_transpose": 1,
         },
         node_delta=-11,
-        flops_delta=1536.0,
+        # MKT-236: the spliced narrows price as views (0 FLOPs), so the delta
+        # is 0.0 -- the pre-fix pin of +1536.0 encoded the bug's FLOP rise.
+        flops_delta=0.0,
         param_byte_delta=0.0,
         graph_props={"qkv_projection_calls": 1},
     ),
@@ -759,13 +785,16 @@ MANIFESTS: dict[str, Manifest] = {
             "matmul_assoc_left": 1,
         },
         node_delta=-3,
-        flops_delta=-24448.0,
+        # MKT-236: one spliced narrow no longer charges output-element FLOPs.
+        flops_delta=-24576.0,
         param_byte_delta=-4480.0,
         hoist_props={
             "num_steps": 8,
             "hoisted_call_ops": 5,
             "step_call_ops": 14,
-            "rollout_flop_reduction_ratio": 0.837628,
+            # MKT-236: spliced narrows no longer charge FLOPs, so the
+            # unhoisted per-step total drops and the reduction ratio rises.
+            "rollout_flop_reduction_ratio": 0.838104,
         },
         precision_props={
             # INT8 re-planning of the same seeded model: the protected action

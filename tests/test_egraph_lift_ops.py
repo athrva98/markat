@@ -552,6 +552,32 @@ def test_cost_function_prices_the_new_e_nodes_deterministically() -> None:
     assert cost(cat_node, eg) == cat_cost
 
 
+def test_slice_enode_cost_matches_report_view_pricing() -> None:
+    """A ``slice`` e-node prices exactly what the report charges its emission.
+
+    MKT-236: the splicer emits a slice e-node as ``torch.narrow`` -- a
+    metadata-only view the report prices at 15% of the output bytes with zero
+    FLOPs, like the ``split``/``getitem`` chain the slice was lifted from.
+    The guard priced the e-node as a full input read + output write instead,
+    so a splice the guard approved (layout saving only) repriced three view
+    selections from 3 x 614 B to 3 x 16,384 B in the printed report. The
+    guard must evaluate the same view basis the report prints.
+    """
+    eg = EGraph()
+    src = eg.add(
+        ENode("leaf", (), ("qkv",)),
+        ClassMeta(shape=(2, 16, 96), dtype=torch.float32),
+    )
+    sliced = eg.add(
+        ENode("slice", (src,), (2, 32, 64, 0)),
+        ClassMeta(shape=(2, 16, 32), dtype=torch.float32),
+    )
+    cost = _make_enode_cost_fn(RooflineCostModel(HardwareProfile()))
+    slice_node = next(iter(eg.classes[sliced].nodes))
+    out_bytes = 2 * 16 * 32 * 4
+    assert cost(slice_node, eg) == out_bytes * 0.15 * 1e-9 + 1e-5
+
+
 def test_algebraic_guard_rejects_cost_only_and_missing_keyword_entries() -> None:
     graph = fx.Graph()
     x = graph.placeholder("x")

@@ -201,6 +201,7 @@ class Measurement:
     saturation_rule_multiset: dict[str, int] = field(default_factory=dict)
     node_delta: int = 0
     flops_delta: float = 0.0
+    mem_byte_delta: float = 0.0
     param_byte_delta: float = 0.0
     fidelity_sqnr_db: float = float("-inf")
     fidelity_cosine: float = float("-inf")
@@ -779,6 +780,9 @@ def measure_full(
     measured.saturation_rule_multiset = saturation
     measured.node_delta = report.after.num_nodes - report.before.num_nodes
     measured.flops_delta = round(report.after.estimated_flops - report.before.estimated_flops, 3)
+    measured.mem_byte_delta = round(
+        report.after.estimated_mem_bytes - report.before.estimated_mem_bytes, 3
+    )
     measured.param_byte_delta = round(
         report.after.parameter_bytes - report.before.parameter_bytes, 3
     )
@@ -945,6 +949,17 @@ def check_manifest(name: str, measured: Measurement, manifest: Manifest | None =
         _fail(name, "node_delta", f"expected {manifest.node_delta}, measured {measured.node_delta}")
     if measured.flops_delta != manifest.flops_delta:
         _fail(name, "flops_delta", f"expected {manifest.flops_delta}, measured {measured.flops_delta}")
+    # Memory-traffic delta is pinned only where a manifest declares it
+    # (MKT-236): the masked-attention entry pins its exact post-fix value so
+    # a splice that reprices traffic upward fails by name.
+    if manifest.mem_byte_delta is not None and (
+        measured.mem_byte_delta != manifest.mem_byte_delta
+    ):
+        _fail(
+            name,
+            "mem_byte_delta",
+            f"expected {manifest.mem_byte_delta}, measured {measured.mem_byte_delta}",
+        )
     if measured.param_byte_delta != manifest.param_byte_delta:
         _fail(
             name,
