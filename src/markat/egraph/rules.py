@@ -1212,12 +1212,39 @@ def build_standard_rules() -> list[RewriteRule]:
     # classes whose float scalar values are equal integers within 2^53
     # (exactly representable). Mul/div pairs stay unfolded: truncating
     # integer division breaks (x / c) * c even in the integer ring.
-    def _const_cancel(eg: EGraph, cid: int, s: dict[str, int]) -> int | None:
+    #
+    # Ring identity is required, not just an integer outer dtype: the inner
+    # op's result dtype tag must equal the outer op's (both known; an empty
+    # or missing tag refuses in both engines). With distinct widths the
+    # inner wrap is computed in the narrower ring and cannot cancel in the
+    # wider one (int8: 100 + 100 wraps to -56; -56 - 100 in int64 is -156).
+    def _const_cancel(
+        eg: EGraph, cid: int, s: dict[str, int], inner_op: str, outer_op: str
+    ) -> int | None:
         mx = eg.classes[s["x"]].meta
         my = eg.classes[s["y"]].meta
         mz = eg.classes[s["z"]].meta
-        dtype = eg.classes[cid].meta.dtype or mx.dtype
-        if _dtype_tag(dtype) not in _INT_DTYPES:
+        outer_tag = _dtype_tag(eg.classes[cid].meta.dtype)
+        if outer_tag not in _INT_DTYPES:
+            return None
+        inner_tag: str | None = None
+        for outer_n in eg.classes[cid].nodes:
+            if (
+                outer_n.op != outer_op
+                or len(outer_n.args) != 2
+                or eg.find(outer_n.args[1]) != eg.find(s["z"])
+            ):
+                continue
+            inner_root = eg.find(outer_n.args[0])
+            for inner_n in eg.classes[inner_root].nodes:
+                if (
+                    inner_n.op == inner_op
+                    and len(inner_n.args) == 2
+                    and eg.find(inner_n.args[0]) == eg.find(s["x"])
+                    and eg.find(inner_n.args[1]) == eg.find(s["y"])
+                ):
+                    inner_tag = _dtype_tag(eg.classes[inner_root].meta.dtype)
+        if inner_tag is None or inner_tag != outer_tag:
             return None
         if mx.shape != eg.classes[cid].meta.shape:
             return None
@@ -1240,14 +1267,14 @@ def build_standard_rules() -> list[RewriteRule]:
         RewriteRule(
             name="add_const_cancel",
             lhs=PatOp("sub", (PatOp("add", (X, Y)), Z)),
-            apply_fn=_const_cancel,
+            apply_fn=lambda eg, cid, s: _const_cancel(eg, cid, s, "add", "sub"),
         )
     )
     rules.append(
         RewriteRule(
             name="sub_const_cancel",
             lhs=PatOp("add", (PatOp("sub", (X, Y)), Z)),
-            apply_fn=_const_cancel,
+            apply_fn=lambda eg, cid, s: _const_cancel(eg, cid, s, "sub", "add"),
         )
     )
 
