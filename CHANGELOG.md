@@ -41,6 +41,18 @@ All notable changes to Markat are documented here. This project follows
   two calibration batches to the pipeline gate and its direct refusal pin
   (ubuntu py3.10 CI showed the single-batch pipeline measurement disagreeing
   with the two-batch direct measurement).
+- MKT-302: opt-in GPTQ Hessian-compensated weight rounding
+  (`QuantizationConfig.enable_gptq`, default off). The calibration profiler
+  accumulates a streaming float64 input Hessian per Linear/Conv2d layer
+  (unfolded patches for convs; grouped convs record none), and the planner
+  rounds each selected layer's weights onto its scheme's existing grid
+  (INT8 static QDQ, FP8 E4M3, INT8 weight-only, INT4 groupwise) with
+  Cholesky-ordered error feedback (`markat.quantization.gptq`), damping
+  relative to the mean Hessian diagonal with deterministic escalation and
+  an exact-RTN fallback for unrecoverable Hessians. Act-order column
+  permutation is available (`gptq_act_order`) and undone before codes are
+  emitted, so no runtime gather is introduced. Default-off: existing
+  pipelines round-to-nearest exactly as before.
 
 ### Changed
 - Process rigor: preflight is mandatory before every iteration

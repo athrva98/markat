@@ -110,6 +110,11 @@ class Manifest:
     #: the FWHT insertion decision, reported in ``rotation_props`` as
     #: ``sqnr_gain_db``. A floor, not an exact pin: the gain is a measurement.
     rotation_sqnr_gain_floor_db: float | None = None
+    #: MKT-302 GPTQ counters pinned by equality (events, compensated layers);
+    #: ``sqnr_gain_db`` inside is floor-pinned via the next field.
+    gptq_props: dict[str, Any] = field(default_factory=dict)
+    #: Floor (``>=``) on the measured GPTQ-vs-RTN whole-model SQNR gain.
+    gptq_sqnr_gain_floor_db: float | None = None
     #: Named lift-refusal skips: each key names a subgraph the lifter must
     #: refuse to lift algebraically, each value documents the refusal
     #: mechanism. The runner must observe every declared skip on the final
@@ -884,6 +889,35 @@ MANIFESTS: dict[str, Manifest] = {
                 "pose_head": "fp16",
             },
             "protected_schemes": {"action_head": "fp16", "pose_head": "fp16"},
+        },
+    ),
+    "gptq_lowrank_mlp": _manifest(
+        "gptq_lowrank_mlp",
+        "optimization_targets",
+        rule_multiset={
+            "quantization:gptq_hessian_compensation": 1,
+            "quantization:sensitivity_knapsack_mixed_precision": 1,
+            "structural_weights:linear_low_rank_svd": 1,
+        },
+        egraph_rule_multiset={},
+        node_delta=0,
+        flops_delta=-11776.0,
+        param_byte_delta=-4544.0,
+        sqnr_floor_db=50.0,
+        cosine_floor=0.999,
+        ort_sqnr_floor_db=50.0,
+        ort_cosine_floor=0.999,
+        gptq_props={
+            "events": 1,
+            "layers_compensated": 1,
+            "sqnr_gain_db": 8.801,
+        },
+        # Measured GPTQ-vs-RTN whole-model gain 8.801 dB on the pinned
+        # session; pinned as a floor with ~2.8 dB of measurement slack.
+        gptq_sqnr_gain_floor_db=6.0,
+        precision_props={
+            "scheme_multiset": {"int8_weight_only": 1},
+            "layer_schemes": {"fc1": "int8_weight_only"},
         },
     ),
 }
