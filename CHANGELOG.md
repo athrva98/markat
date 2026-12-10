@@ -66,6 +66,15 @@ All notable changes to Markat are documented here. This project follows
 ## [Unreleased]
 
 ### Fixed
+- `fuse_horizontal_linears` no longer merges precision-locked sibling heads
+  (matching `protected_module_patterns`) into an unprotected fused module — the
+  planner could then assign INT8 to FP32/FP16-locked weights. Protected
+  siblings are skipped; mixed groups partially fuse (only unprotected members
+  merge), and the matching predicate now lives in
+  `markat.quantization.protection`, shared with the planner so the two cannot
+  drift.
+
+### Fixed
 - Eager CPU evaluation of BF16 `HalfPrecisionLinear` / `HalfPrecisionConv2d` no
   longer dispatches PyTorch's native BF16 GEMM/Conv, which raised
   `STATUS_ILLEGAL_INSTRUCTION` (`0xc000001d`) on a Windows CI runner

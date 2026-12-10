@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 import operator
-from typing import Any
+from typing import Any, Sequence
 
 import torch
 import torch.fx as fx
@@ -15,13 +15,22 @@ import torch.nn as nn
 
 from markat.diagnostics.provenance import next_rewrite_key
 from markat.egraph.pass_runner import _cleanup_unused_submodules_and_buffers
+from markat.quantization.protection import is_protected_module
 from markat.report import RewriteEvent
 
 
 def fuse_horizontal_linears(
-    gm: fx.GraphModule, skip_rewrites: set[str] | None = None
+    gm: fx.GraphModule,
+    skip_rewrites: set[str] | None = None,
+    protected_module_patterns: Sequence[str] = (),
 ) -> list[RewriteEvent]:
-    """Fuse 2+ sibling `nn.Linear` ops sharing the same input tensor into one GEMM + `torch.split`."""
+    """Fuse 2+ sibling `nn.Linear` ops sharing the same input tensor into one GEMM + `torch.split`.
+
+    A sibling whose module path matches ``protected_module_patterns`` is never
+    merged (MKT-230): the fused module's generated name matches no protection
+    pattern, so the name-based precision lock would silently stop applying to
+    its weights and the planner could plan INT8 for FP32/FP16/BF16-only heads.
+    """
     events: list[RewriteEvent] = []
     modules = dict(gm.named_modules())
     existing_names = {name for name, _ in gm.named_modules()}
@@ -38,7 +47,18 @@ def fuse_horizontal_linears(
     for src_node, siblings in groups.items():
         if len(siblings) < 2:
             continue
-        lin_mods = [modules[str(s.target)] for s in siblings]
+        # Precision-locked members are excluded before any fusion decision:
+        # their weights must stay under module paths the planner still
+        # protects. The list preserves graph order, so [0] below remains the
+        # topologically earliest fuseable sibling.
+        fuseable = [
+            sib
+            for sib in siblings
+            if not is_protected_module(str(sib.target), protected_module_patterns)
+        ]
+        if len(fuseable) < 2:
+            continue
+        lin_mods = [modules[str(s.target)] for s in fuseable]
         assert all(isinstance(m, nn.Linear) for m in lin_mods)
 
         # Ensure compatible in_features, dtype, and device
@@ -52,7 +72,7 @@ def fuse_horizontal_linears(
             continue
         carried = tuple(
             lineage
-            for lineage in (s.meta.get("markat_lineage") for s in siblings)
+            for lineage in (s.meta.get("markat_lineage") for s in fuseable)
             if lineage is not None
         )
 
@@ -84,11 +104,11 @@ def fuse_horizontal_linears(
         gm.add_submodule(fused_name, fused_lin)
 
         # Insert fused call right before the earliest sibling in topological order
-        anchor = siblings[0]
+        anchor = fuseable[0]
         with gm.graph.inserting_before(anchor):
             fused_call = gm.graph.call_module(fused_name, (src_node,))
             split_call = gm.graph.call_function(torch.split, (fused_call, split_sizes), {"dim": -1})
-            for idx, sib in enumerate(siblings):
+            for idx, sib in enumerate(fuseable):
                 chunk_node = gm.graph.call_function(operator.getitem, (split_call, idx))
                 chunk_node.meta.update(sib.meta)
                 sib.replace_all_uses_with(chunk_node)
@@ -98,8 +118,8 @@ def fuse_horizontal_linears(
                 phase="horizontal_fusion",
                 rule_name="sibling_linear_fusion",
                 description=(
-                    f"Fused {len(siblings)} parallel Linear projections "
-                    f"({[str(s.target) for s in siblings]}) -> {fused_name} ({in_f} -> {total_out})"
+                    f"Fused {len(fuseable)} parallel Linear projections "
+                    f"({[str(s.target) for s in fuseable]}) -> {fused_name} ({in_f} -> {total_out})"
                 ),
                 rewrite_id=key,
                 target_nodes=(fused_call.name,),

@@ -857,4 +857,33 @@ MANIFESTS: dict[str, Manifest] = {
             "protected_schemes": {"action_head": "fp16", "pose_head": "fp16"},
         },
     ),
+    "precision_lock_sibling_fusion": _manifest(
+        "precision_lock_sibling_fusion",
+        "optimization_targets",
+        # MKT-230: the model's ONLY sibling group is the protected head pair
+        # (action_head + pose_head on one shared input). The horizontal fusion
+        # must refuse it — pre-fix it merged the heads into
+        # fused_horizontal_linear_0 and this pin measured a
+        # ``horizontal_fusion:sibling_linear_fusion`` fire — so an empty rule
+        # multiset is the structural refusal witness.
+        rule_multiset={},
+        egraph_rule_multiset={},
+        node_delta=0,
+        flops_delta=0.0,
+        param_byte_delta=0.0,
+        precision_props={
+            # INT8 re-planning of the same seeded model: both sibling heads
+            # keep their own protected names in FP16. Pre-fix the same re-plan
+            # assigned fused_horizontal_linear_0=int8_static_qdq and dropped
+            # both heads from the map entirely.
+            "scheme_multiset": {"fp16": 4},
+            "layer_schemes": {
+                "action_head": "fp16",
+                "enc": "fp16",
+                "mid": "fp16",
+                "pose_head": "fp16",
+            },
+            "protected_schemes": {"action_head": "fp16", "pose_head": "fp16"},
+        },
+    ),
 }
