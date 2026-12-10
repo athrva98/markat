@@ -80,6 +80,18 @@ All notable changes to Markat are documented here. This project follows
   negative scheme-forced on them (+4.54 dB on the new column-outlier fixture),
   and the MKT-235 INT4 ORT export defect (caught `BitwiseAnd` exception
   recorded verbatim) — so the ticket stays blocked on those numbers.
+- MKT-306 scene-cache QDQ compression (opt-in): `export_hoisted_bundle` accepts
+  `scene_cache_quantization="int8"|"fp8"` (default `"off"` leaves the float
+  cache boundary byte-identical). `calibrate_scene_cache_quantization` runs the
+  hoisted rollout's `encode_scene` over calibration batches and derives
+  per-tensor symmetric scales (observed amax/127 INT8, amax/448 FP8 E4M3);
+  the exporter appends `QuantizeLinear` to `scene_encoder.onnx` and prepends
+  `DequantizeLinear` to `denoise_step.onnx` so kh/vh cache tensors cross the
+  boundary as 1-byte elements. Measured: demo DiT cache 589,824 B FP32 ->
+  147,456 B INT8 (4x; 2x vs FP16) with 10-step ORT rollout SQNR 62.23 dB
+  (69.13 dB uncompressed); tiny-bundle pin 49.93 dB against a 44 dB floor.
+  FP8 exports bump the ONNX opset to 21 and refuse the Python ORT verifier
+  (ORT cannot re-feed FP8 numpy outputs as FP8 inputs; measured on ORT 1.32).
 ### Fixed
 - Residual-stream rotation now refuses grouped/depthwise `Conv2d` patch-embed
   writers by name (`unsupported_grouped_conv_writer`) and patch embeds whose

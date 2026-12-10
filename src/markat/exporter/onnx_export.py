@@ -17,6 +17,7 @@ import warnings
 from google.protobuf.message import EncodeError
 import numpy as np
 import onnx
+from onnx import helper
 import onnxruntime as ort
 import onnxscript
 import torch
@@ -28,7 +29,11 @@ from markat.exporter.dtype_gating import assert_exportable_dtypes
 from markat.ir.regions import unroll_scan_regions
 from markat.ir.weight_store import cow_clone
 from markat.report import FidelityMetrics
-from markat.robotics.loop_hoister import HoistedDiffusionRollout
+from markat.robotics.loop_hoister import (
+    HoistedDiffusionRollout,
+    SceneCacheQuantization,
+    calibrate_scene_cache_quantization,
+)
 from markat.structure.ops import BlockSparseAttention
 
 
@@ -170,6 +175,8 @@ class MultiRateBundleReport:
     scene_export_report: ONNXExportReport
     step_export_report: ONNXExportReport
     ort_rollout_fidelity: FidelityMetrics | None = None
+    #: Calibrated scene-cache QDQ grid when compression was requested, else ``None``.
+    scene_cache_quantization: SceneCacheQuantization | None = None
 
 
 def _graph_attributes(node: onnx.NodeProto) -> Iterator[onnx.GraphProto]:
@@ -904,6 +911,102 @@ private:
 """
 
 
+def _apply_scene_cache_qdq(
+    scene_proto: onnx.ModelProto,
+    step_proto: onnx.ModelProto,
+    quantization: SceneCacheQuantization,
+) -> None:
+    """Rewrite the scene/step boundary so cache tensors cross it as INT8/FP8 bytes.
+
+    `scene_encoder` gains one `QuantizeLinear` per graph output and the output
+    value-info is retyped to the compact dtype; `denoise_step` gains one
+    `DequantizeLinear` per scene-cache input (inputs from index 2 on, matching
+    the schedule's `step_varying_inputs` + cache layout) retyping those inputs,
+    with each dequantizer emitting the input's original float name so every
+    existing consumer keeps its wiring. Shapes are untouched, so an INT8 cache
+    is exactly 4x (2x vs FP16) the bytes of the FP32 (FP16) cache it replaces.
+    """
+    count = quantization.cache_count
+    if len(scene_proto.graph.output) != count:
+        raise ValueError(
+            f"scene encoder exposes {len(scene_proto.graph.output)} outputs but "
+            f"scene-cache calibration produced {count} tensors"
+        )
+    if len(step_proto.graph.input) != 2 + count:
+        raise ValueError(
+            f"denoise_step exposes {len(step_proto.graph.input) - 2} scene-cache "
+            f"inputs but calibration produced {count} tensors"
+        )
+    elem_type = (
+        onnx.TensorProto.FLOAT8E4M3FN
+        if quantization.scheme == "fp8"
+        else onnx.TensorProto.INT8
+    )
+    if quantization.scheme == "fp8":
+        # FP8 output types for QuantizeLinear/DequantizeLinear are an opset-21
+        # schema extension; opset-19 runtimes reject a float8 graph output.
+        for proto in (scene_proto, step_proto):
+            for opset in proto.opset_import:
+                if opset.domain in ("", "ai.onnx"):
+                    opset.version = max(opset.version, 21)
+    quantize_nodes: list[onnx.NodeProto] = []
+    dequantize_nodes: list[onnx.NodeProto] = []
+    for idx, scale in enumerate(quantization.scales):
+        scene_output = scene_proto.graph.output[idx]
+        step_input = step_proto.graph.input[2 + idx]
+        scale_name = f"markat_scene_cache_scale_{idx}"
+        scale_array = np.array(scale, dtype=np.float32)
+        scene_proto.graph.initializer.append(
+            onnx.numpy_helper.from_array(scale_array, scale_name)
+        )
+        step_proto.graph.initializer.append(
+            onnx.numpy_helper.from_array(scale_array, scale_name)
+        )
+        quantize_inputs = [scene_output.name, scale_name]
+        dequantize_inputs = [f"markat_scene_cache_q_{idx}", scale_name]
+        if quantization.scheme != "fp8":
+            zp_name = f"markat_scene_cache_zero_point_{idx}"
+            zp_array = np.array(quantization.zero_points[idx], dtype=np.int8)
+            scene_proto.graph.initializer.append(
+                onnx.numpy_helper.from_array(zp_array, zp_name)
+            )
+            step_proto.graph.initializer.append(
+                onnx.numpy_helper.from_array(zp_array, zp_name)
+            )
+            quantize_inputs.append(zp_name)
+            dequantize_inputs.append(zp_name)
+        quantize_kwargs: dict[str, int] = {}
+        if quantization.scheme == "fp8":
+            # Without a zero point, QuantizeLinear infers a uint8 output
+            # unless output_dtype names the FP8 type it must emit.
+            quantize_kwargs["output_dtype"] = elem_type
+        quantize_nodes.append(
+            helper.make_node(
+                "QuantizeLinear",
+                quantize_inputs,
+                [f"markat_scene_cache_q_{idx}"],
+                name=f"markat_scene_cache_quantize_{idx}",
+                **quantize_kwargs,
+            )
+        )
+        dequantize_nodes.append(
+            helper.make_node(
+                "DequantizeLinear",
+                dequantize_inputs,
+                [step_input.name],
+                name=f"markat_scene_cache_dequantize_{idx}",
+            )
+        )
+        scene_output.name = f"markat_scene_cache_q_{idx}"
+        scene_output.type.tensor_type.elem_type = elem_type
+        step_input.name = f"markat_scene_cache_q_{idx}"
+        step_input.type.tensor_type.elem_type = elem_type
+    scene_proto.graph.node.extend(quantize_nodes)
+    ordered = dequantize_nodes + list(step_proto.graph.node)
+    step_proto.graph.ClearField("node")
+    step_proto.graph.node.extend(ordered)
+
+
 def export_hoisted_bundle(
     rollout_model: HoistedDiffusionRollout,
     init_action: torch.Tensor,
@@ -912,8 +1015,27 @@ def export_hoisted_bundle(
     target_backend: TargetBackendProfile | None = None,
     sparse_attention_mode: Literal["auto", "standard_onnx", "custom_plugin"] = "standard_onnx",
     verify_ort_rollout: bool = True,
+    scene_cache_quantization: Literal["off", "int8", "fp8"] = "off",
+    scene_cache_calibration_batches: Sequence[Sequence[torch.Tensor]] | None = None,
 ) -> MultiRateBundleReport:
-    """Export a `HoistedDiffusionRollout` into `scene_encoder.onnx` + `denoise_step.onnx` + JSON schedule + C++20 header."""
+    """Export a `HoistedDiffusionRollout` into `scene_encoder.onnx` + `denoise_step.onnx` + JSON schedule + C++20 header.
+
+    `scene_cache_quantization="off"` (default) exports the float scene-cache
+    boundary exactly as before. `"int8"`/`"fp8"` appends calibrated
+    `QuantizeLinear` nodes to the scene graph and prepends matching
+    `DequantizeLinear` nodes to the step graph (see `_apply_scene_cache_qdq`),
+    so the cache tensors read by every denoise step cross the boundary as
+    1-byte elements. Scales are calibrated by
+    `calibrate_scene_cache_quantization` over `scene_cache_calibration_batches`
+    (each batch is one tuple of invariant scene inputs); when no batches are
+    given, the single `invariant_scene_inputs` example is the calibration set.
+    FP8 exports bump the ONNX opset to 21 (the QuantizeLinear FP8 schema) and
+    must be exported with `verify_ort_rollout=False` (see the verifier guard).
+    The exported `ModelProto`s are rewritten in place after `export_onnx`
+    writes them, and the per-graph reports are adjusted for the added nodes
+    and bytes; pre-existing external-data sidecars are untouched because the
+    rewrite only adds small scale/zero-point initializers.
+    """
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -927,6 +1049,13 @@ def export_hoisted_bundle(
         example_cache = rollout_model.encode_scene(*inv_tuple)
         bsz = init_action.shape[0]
         t0 = torch.zeros((bsz,), dtype=init_action.dtype, device=init_action.device)
+
+    cache_quantization: SceneCacheQuantization | None = None
+    if scene_cache_quantization != "off":
+        calibration_batches = scene_cache_calibration_batches or [inv_tuple]
+        cache_quantization = calibrate_scene_cache_quantization(
+            rollout_model, calibration_batches, scheme=scene_cache_quantization
+        )
 
     scene_proto, scene_rep = export_onnx(
         rollout_model.scene_encoder,
@@ -945,6 +1074,17 @@ def export_hoisted_bundle(
         verify_ort=False,
     )
 
+    if cache_quantization is not None:
+        scene_bytes_before = scene_path.stat().st_size
+        step_bytes_before = step_path.stat().st_size
+        _apply_scene_cache_qdq(scene_proto, step_proto, cache_quantization)
+        scene_path.write_bytes(scene_proto.SerializeToString())
+        step_path.write_bytes(step_proto.SerializeToString())
+        scene_rep.model_size_bytes += scene_path.stat().st_size - scene_bytes_before
+        step_rep.model_size_bytes += step_path.stat().st_size - step_bytes_before
+        scene_rep.num_quantize_nodes += cache_quantization.cache_count
+        step_rep.num_dequantize_nodes += cache_quantization.cache_count
+
     schedule = {
         "markat_version": "0.2.0",
         "target_backend": target_backend.name if target_backend is not None else "generic_onnx",
@@ -960,6 +1100,18 @@ def export_hoisted_bundle(
         "step_varying_inputs": [step_proto.graph.input[0].name, step_proto.graph.input[1].name],
         "step_output": step_proto.graph.output[0].name,
     }
+    if cache_quantization is not None:
+        schedule["scene_cache_quantization"] = {
+            "scheme": cache_quantization.scheme,
+            "dtype": (
+                "float8_e4m3fn"
+                if cache_quantization.scheme == "fp8"
+                else "int8"
+            ),
+            "scales": list(cache_quantization.scales),
+            "zero_points": list(cache_quantization.zero_points),
+            "calibration_batches": cache_quantization.calibration_batches,
+        }
     sched_path.write_text(json.dumps(schedule, indent=2), encoding="utf-8")
     cpp_path.write_text(_generate_cpp20_runner_header(schedule), encoding="utf-8")
 
@@ -967,6 +1119,17 @@ def export_hoisted_bundle(
     ort_rollout_fid: FidelityMetrics | None = None
     has_custom = bool(scene_rep.custom_plugin_nodes or step_rep.custom_plugin_nodes)
     if verify_ort_rollout and not has_custom:
+        if cache_quantization is not None and cache_quantization.scheme == "fp8":
+            # ONNX Runtime's Python API returns FP8 outputs as uint8 numpy
+            # arrays and refuses to re-feed them as float8e4m3fn inputs, so
+            # the numpy handoff below cannot verify an FP8 bundle (measured
+            # on ORT 1.32). The artifacts are checker-valid; verify FP8 runs
+            # through a native runner, or re-export with INT8 to verify here.
+            raise ValueError(
+                "scene_cache_quantization='fp8' cannot be verified through the "
+                "ONNX Runtime Python numpy handoff: pass verify_ort_rollout=False "
+                "for FP8 bundles (or use scene_cache_quantization='int8')"
+            )
         sess_scene = ort.InferenceSession(str(scene_path), providers=["CPUExecutionProvider"])
         sess_step = ort.InferenceSession(str(step_path), providers=["CPUExecutionProvider"])
 
@@ -1003,4 +1166,5 @@ def export_hoisted_bundle(
         scene_export_report=scene_rep,
         step_export_report=step_rep,
         ort_rollout_fidelity=ort_rollout_fid,
+        scene_cache_quantization=cache_quantization,
     )
