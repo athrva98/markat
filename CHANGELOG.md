@@ -63,6 +63,33 @@ All notable changes to Markat are documented here. This project follows
   preconditions hold. Registry-known consumers keep full elision (pinned by a
   negative control).
 
+## [0.4.1] - 2026-12-10
+
+### Fixed
+- `fuse_horizontal_linears` no longer merges precision-locked sibling heads
+  (matching `protected_module_patterns`) into an unprotected fused module — the
+  planner could then assign INT8 to FP32/FP16-locked weights. Protected
+  siblings are skipped; mixed groups partially fuse (only unprotected members
+  merge), and the matching predicate now lives in
+  `markat.quantization.protection`, shared with the planner so the two cannot
+  drift.
+- `markat.frontend.metadata` recognizes `torch.export.Dim` factory products
+  (`_Dim`) on PyTorch 2.4-2.6, so dynamic axes parse instead of degrading to
+  static bounds; the loop hoister uses the same predicate.
+- The static TorchScript translator handles `prim::NumToTensor` and
+  `prim::TupleUnpack`/`prim::ListUnpack` (static tuple indexing and
+  `operator.getitem` emission for node sources), and ExportedProgram unwrapping
+  preserves `ep.constants` lifted inline tensors as non-persistent buffers.
+- ATen GEMM/squeeze/t overloads registered; `linear` FLOP accounting guards
+  1-D weight shapes; layout-only ops price zero FLOPs via the registry
+  predicate (corpus pins re-measured: mobilenet flops_delta -327680,
+  diffusion-hoist ratio 0.764826, multicam stems conv+BN fusion +3).
+- Nested single-use same-dim binary `cat` chains coalesce back into one N-ary
+  `torch.cat` on FX emission; shared intermediates preserved.
+- `_apply` signature parity with torch (`recurse` forwarded); `_RelocationCache`
+  transient across deepcopy/cow_clone/pickle/shallow copies and cleared on
+  `_apply`.
+
 ## [Unreleased]
 
 ### Fixed
