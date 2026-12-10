@@ -35,12 +35,15 @@ full provenance):
    The mechanism is structural: Hadamard conjugation conserves weight energy,
    so spreading one concentrated weight outlier coarsens the per-group INT4
    scale of every previously clean conjugated projection.
-4. FINDING — ``INT4_GROUPWISE`` artifacts cannot even be exported today
-   (ticket MKT-235): the nibble-unpacking lowers to ONNX ``BitwiseAnd`` with
-   mismatched int8/uint8 operands and ONNX Runtime rejects the model, so the
-   INT4 rows are measured on the simplified FX graph (the full-model
-   end-to-end output, INT4 quantizer in every targeted projection) and the
-   caught ORT exception is recorded verbatim in the bench sink.
+4. RESOLVED (ticket MKT-235) — ``INT4_GROUPWISE`` artifacts export and
+   execute in ONNX Runtime: the nibble-unpacking now casts the packed bytes
+   to int32 once and extracts both nibbles in that single dtype, ending the
+   ``BitwiseAnd`` int8/uint8 binding rejection. The INT4 rows are therefore
+   measured on executed artifacts like the INT8 rows (``export_onnx`` ->
+   independent ORT CPU session); the executed-artifact deltas match the FX
+   deltas to three decimals (corpus: -1.992 dB and -4.344 dB; column-outlier
+   fixture: +4.538 dB, both paths, both runs). The < 6 dB findings above
+   stand on the executed numbers, unchanged.
 
 The outlier-LIGHT controls close the loop: the same nonlinear-stream shape
 without planted outliers makes the insertion gate refuse by name
@@ -62,9 +65,10 @@ Measurement contract:
   the INT8 assignment counts drift between arms (measured: 13 -> 12 on
   ``rotation_fwht_nonlinear``, 14 -> 11 on ``rotation_outlier_vit``; the
   recorded ``scheme_multiset`` exposes the drift). The scheme-forced INT4
-  arms, by contrast, hold the projection policy fixed across arms, so their
-  delta isolates conjugation under that fixed policy (the planner is
-  bypassed there by construction).
+  arms, by contrast, hold the projection policy fixed across arms and run
+  the same export-and-execute path on the forced graph (resolution 4
+  above), so their delta isolates conjugation under that fixed policy (the
+  planner is bypassed there by construction).
 - With the e-graph disabled the measurements are engine-independent, so the
   module is green under both ``MARKAT_EGRAPH`` engines by construction.
 """
@@ -365,21 +369,32 @@ def _int4_forced_arm(
     inputs: tuple[torch.Tensor, ...],
     reference: torch.Tensor,
     policy,
+    *,
+    artifact_path: Path,
 ) -> dict[str, Any]:
     """One scheme-forced INT4_GROUPWISE arm measured on the full-model output.
 
-    The exported-ORT path is structurally unavailable for INT4 (finding 4 in
-    the module docstring, ticket MKT-235: ONNX Runtime rejects the
-    nibble-unpacking graph; the caught exception is recorded in the bench
-    sink by the ``rows`` fixture probe), so the end-to-end number is the whole
-    simplified FX graph's output — the full model with the production INT4
-    quantizer in every targeted projection.
+    Mirrors the INT8 pipeline arm: the FX number is the whole simplified
+    graph's output (the full model with the production INT4 quantizer in
+    every targeted projection), and the ORT number runs the exported
+    artifact in an independent ONNX Runtime CPU session. Exports have been
+    executable since the MKT-235 single-dtype nibble-unpacking fix
+    (resolution 4 in the module docstring), so both numbers are recorded.
     """
     replaced = _force_int4_groupwise(gm, policy)
     with chunked_quantized_forwards(gm), torch.no_grad():
-        output = gm(*inputs)
+        fx_output = gm(*inputs)
+    _proto, export_report = markat.export_onnx(
+        gm, inputs, output_path=str(artifact_path), verify_ort=True
+    )
+    assert export_report.onnx_checker_passed is True, name
+    session = ort.InferenceSession(str(artifact_path), providers=["CPUExecutionProvider"])
+    input_names = [meta.name for meta in session.get_inputs()]
+    feeds = {n: t.detach().cpu().numpy() for n, t in zip(input_names, inputs)}
+    ort_output = session.run(None, feeds)[0]
     return {
-        "fx_sqnr_db": round(_sqnr_db(reference, output), 3),
+        "fx_sqnr_db": round(_sqnr_db(reference, fx_output), 3),
+        "ort_sqnr_db": round(_sqnr_db(reference, torch.from_numpy(ort_output)), 3),
         "quantized_projections": replaced,
         "fwht_modules": _fwht_module_count(gm),
     }
@@ -483,9 +498,15 @@ def rows(tmp_path_factory) -> dict[str, Any]:
             base_gm, inputs, reference, base_skips = _build_corpus_graph(name, rotation=False)
             rot_gm, _, _, rot_skips = _build_corpus_graph(name, rotation=True, fwht_insertion=fwht_insertion)
             return {
-                "base": _int4_forced_arm(name, base_gm, inputs, reference, _int4_all_linear_policy)
+                "base": _int4_forced_arm(
+                    name, base_gm, inputs, reference, _int4_all_linear_policy,
+                    artifact_path=artifacts / f"{row_key}_base.onnx",
+                )
                 | {"skips": base_skips},
-                "rot": _int4_forced_arm(name, rot_gm, inputs, reference, _int4_all_linear_policy)
+                "rot": _int4_forced_arm(
+                    name, rot_gm, inputs, reference, _int4_all_linear_policy,
+                    artifact_path=artifacts / f"{row_key}_rot.onnx",
+                )
                 | {"skips": rot_skips},
             }
 
@@ -497,11 +518,13 @@ def rows(tmp_path_factory) -> dict[str, Any]:
             rot_gm, _, _, rot_skips = _build_int4_vit_graph(rotation=True)
             return {
                 "base": _int4_forced_arm(
-                    "int4_column_outlier_vit", base_gm, inputs, reference, _int4_stream_projection_policy
+                    "int4_column_outlier_vit", base_gm, inputs, reference, _int4_stream_projection_policy,
+                    artifact_path=artifacts / "int4_int4_column_outlier_vit_base.onnx",
                 )
                 | {"skips": base_skips},
                 "rot": _int4_forced_arm(
-                    "int4_column_outlier_vit", rot_gm, inputs, reference, _int4_stream_projection_policy
+                    "int4_column_outlier_vit", rot_gm, inputs, reference, _int4_stream_projection_policy,
+                    artifact_path=artifacts / "int4_int4_column_outlier_vit_rot.onnx",
                 )
                 | {"skips": rot_skips},
             }
@@ -545,30 +568,38 @@ def rows(tmp_path_factory) -> dict[str, Any]:
     measured["int8_int4_column_outlier_vit"] = _measure_row("int8_int4_column_outlier_vit", int8_int4_vit_once)
     int4_vit_row()
 
-    # INT4 ORT-export defect probe (MKT-235): attempt the full export (with
-    # ORT verification) and an independent session run on the scheme-forced
-    # INT4 graph, and record the caught exception verbatim for the bench sink.
-    # The INT4 gates assert the ``BitwiseAnd`` defect is still present; if
-    # export starts succeeding, those gates fail as stale findings and the
-    # INT4 rows must be re-measured on executed artifacts.
+    # INT4 ORT-export probe (MKT-235): attempt the full export (with ORT
+    # verification) and an independent session run on the scheme-forced INT4
+    # graph, and record the outcome for the bench sink. Since the MKT-235
+    # single-dtype unpacking fix the export must succeed; the INT4 gates
+    # assert ``export_ok`` with no exception, so any regression to the
+    # mixed-dtype ``BitwiseAnd`` graph fails them by name.
     probe_gm, probe_inputs, _probe_reference, _probe_skips = _build_int4_vit_graph(rotation=False)
     _force_int4_groupwise(probe_gm, _int4_stream_projection_policy)
     probe_path = artifacts / "int4_export_probe.onnx"
     try:
-        markat.export_onnx(probe_gm, probe_inputs, output_path=str(probe_path))
+        _probe_proto, probe_report = markat.export_onnx(
+            probe_gm, probe_inputs, output_path=str(probe_path), verify_ort=True
+        )
         probe_session = ort.InferenceSession(str(probe_path), providers=["CPUExecutionProvider"])
         probe_names = [meta.name for meta in probe_session.get_inputs()]
         probe_feeds = {n: t.detach().cpu().numpy() for n, t in zip(probe_names, probe_inputs)}
         probe_session.run(None, probe_feeds)
     except Exception as exc:  # recorded verbatim below and asserted by the INT4 gates — not swallowed
-        measured["int4_ort_export_defect"] = {
+        measured["int4_ort_export_probe"] = {
             "ticket": "MKT-235",
+            "status": "export_failed",
+            "export_ok": False,
+            "onnx_checker_passed": False,
             "exception_type": type(exc).__name__,
             "exception": str(exc)[:1000],
         }
     else:
-        measured["int4_ort_export_defect"] = {
+        measured["int4_ort_export_probe"] = {
             "ticket": "MKT-235",
+            "status": "export_ok",
+            "export_ok": True,
+            "onnx_checker_passed": probe_report.onnx_checker_passed,
             "exception_type": None,
             "exception": None,
         }
@@ -932,22 +963,40 @@ def test_finding_int4_groupwise_forced_deltas_below_6db_on_corpus_fixtures(
         f"finding stale on rotation_fwht_nonlinear (INT4_GROUPWISE, scheme-forced): "
         f"deltas {fwht_deltas} dB no longer negative — re-measure the finding"
     )
-    # The MKT-235 export defect that forces the FX-graph measurement path:
-    defect = rows["int4_ort_export_defect"]
-    assert defect["ticket"] == "MKT-235"
-    assert defect["exception"] and "BitwiseAnd" in defect["exception"], (
-        f"finding stale (MKT-235): INT4 ORT export defect no longer reproduced — "
-        f"recorded defect: {defect!r}; re-measure the INT4 rows on executed artifacts"
+    # The same pins on the executed ORT artifacts (MKT-235 made INT4 export
+    # executable): measured -1.992 dB (outlier_vit) and -4.344 dB
+    # (fwht_nonlinear), identical to the FX deltas at three decimals.
+    outlier_ort_deltas = _deltas(outlier_vit, "ort_sqnr_db")
+    fwht_ort_deltas = _deltas(fwht_nonlinear, "ort_sqnr_db")
+    _assert_deterministic(outlier_vit, "ort_sqnr_db")
+    _assert_deterministic(fwht_nonlinear, "ort_sqnr_db")
+    assert max(outlier_ort_deltas) < ACCEPTANCE_DELTA_DB
+    assert max(fwht_ort_deltas) < ACCEPTANCE_DELTA_DB
+    assert max(outlier_ort_deltas) < 0.0, (
+        f"finding stale on rotation_outlier_vit (INT4_GROUPWISE, executed artifact): "
+        f"deltas {outlier_ort_deltas} dB no longer negative — re-measure the finding"
     )
+    assert max(fwht_ort_deltas) < 0.0, (
+        f"finding stale on rotation_fwht_nonlinear (INT4_GROUPWISE, executed artifact): "
+        f"deltas {fwht_ort_deltas} dB no longer negative — re-measure the finding"
+    )
+    # MKT-235 regression probe: INT4 export + ORT execution must succeed.
+    probe = rows["int4_ort_export_probe"]
+    assert probe["ticket"] == "MKT-235"
+    assert probe["export_ok"] is True and probe["exception"] is None, (
+        f"MKT-235 regressed: INT4 ORT export failed again — recorded probe: {probe!r}"
+    )
+    assert probe["onnx_checker_passed"] is True, probe
     _record(
         _bench_record_sink,
         row="int4_groupwise/forced/rotation_outlier_vit",
         seed=SEED_OUTLIER_VIT,
         finding=True,
         finding_reason="conjugation spreads the weight outlier's energy into every clean conjugated projection's INT4 group scale",
-        ort_export_defect=defect,
+        int4_ort_export_probe=probe,
         runs=outlier_vit["runs"],
         fx_delta_db=outlier_deltas,
+        ort_delta_db=outlier_ort_deltas,
         acceptance_db=ACCEPTANCE_DELTA_DB,
         verdict="acceptance-failed",
     )
@@ -957,9 +1006,10 @@ def test_finding_int4_groupwise_forced_deltas_below_6db_on_corpus_fixtures(
         seed=SEED_FWHT_NONLINEAR,
         finding=True,
         finding_reason="same weight-energy-conservation mechanism, with gate-approved FWHT insertion",
-        ort_export_defect=defect,
+        int4_ort_export_probe=probe,
         runs=fwht_nonlinear["runs"],
         fx_delta_db=fwht_deltas,
+        ort_delta_db=fwht_ort_deltas,
         acceptance_db=ACCEPTANCE_DELTA_DB,
         verdict="acceptance-failed",
     )
@@ -975,9 +1025,11 @@ def test_int4_groupwise_forced_delta_on_int4_column_outlier_vit_is_measured_and_
     arms; ``INT4_STREAM_PROJECTIONS`` includes ``head``) measures a POSITIVE
     delta: the conjugated outlier layer's group scale improves enough to beat
     the collateral spreading on this shape. Both bounds are pinned as a
-    finding gate: the delta must stay positive (the prose above) and below
-    the 6 dB acceptance (measured +4.538 dB — a 1.462 dB margin with
-    bit-identical repeated runs, deterministic well inside the 0.5 dB band).
+    finding gate on the FX graph and on the executed ORT artifact alike:
+    the delta must stay positive (the prose above) and below the 6 dB
+    acceptance (measured +4.538 dB on both paths — SQNR 12.174 -> 16.712 dB,
+    a 1.462 dB margin with bit-identical repeated runs, deterministic well
+    inside the 0.5 dB band).
     """
 
     row = rows["int4_int4_column_outlier_vit"]
@@ -997,12 +1049,26 @@ def test_int4_groupwise_forced_delta_on_int4_column_outlier_vit_is_measured_and_
         f"finding stale on int4_column_outlier_vit (INT4_GROUPWISE, scheme-forced): "
         f"deltas {fx_deltas} dB no longer positive — the positive-delta finding prose is stale"
     )
-    defect = rows["int4_ort_export_defect"]
-    assert defect["ticket"] == "MKT-235"
-    assert defect["exception"] and "BitwiseAnd" in defect["exception"], (
-        f"finding stale (MKT-235): INT4 ORT export defect no longer reproduced — "
-        f"recorded defect: {defect!r}; re-measure the INT4 rows on executed artifacts"
+    # The same bounds on the executed ORT artifact (measured +4.538 dB,
+    # identical to the FX delta at three decimals).
+    ort_deltas = _deltas(row, "ort_sqnr_db")
+    _assert_deterministic(row, "ort_sqnr_db")
+    assert max(ort_deltas) < ACCEPTANCE_DELTA_DB, (
+        f"finding stale on int4_column_outlier_vit (INT4_GROUPWISE, executed artifact): "
+        f"deltas {ort_deltas} dB now meet the {ACCEPTANCE_DELTA_DB} dB acceptance — "
+        "re-open MKT-301 slice 3 with the new numbers"
     )
+    assert min(ort_deltas) > 0.0, (
+        f"finding stale on int4_column_outlier_vit (INT4_GROUPWISE, executed artifact): "
+        f"deltas {ort_deltas} dB no longer positive — the positive-delta finding prose is stale"
+    )
+    # MKT-235 regression probe: INT4 export + ORT execution must succeed.
+    probe = rows["int4_ort_export_probe"]
+    assert probe["ticket"] == "MKT-235"
+    assert probe["export_ok"] is True and probe["exception"] is None, (
+        f"MKT-235 regressed: INT4 ORT export failed again — recorded probe: {probe!r}"
+    )
+    assert probe["onnx_checker_passed"] is True, probe
     _record(
         _bench_record_sink,
         row="int4_groupwise/forced/int4_column_outlier_vit",
@@ -1013,10 +1079,11 @@ def test_int4_groupwise_forced_delta_on_int4_column_outlier_vit_is_measured_and_
             "6 dB acceptance; policy fixed a-priori (stream projections + final head INT4, "
             "embedding FP32 — INT4_STREAM_PROJECTIONS includes 'head')"
         ),
-        ort_export_defect=defect,
+        int4_ort_export_probe=probe,
         quantized_projections=row["runs"][0]["base"]["quantized_projections"],
         runs=row["runs"],
         fx_delta_db=fx_deltas,
+        ort_delta_db=ort_deltas,
         acceptance_db=ACCEPTANCE_DELTA_DB,
         verdict="acceptance-failed",
     )
