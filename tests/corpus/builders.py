@@ -77,6 +77,24 @@ def smoothquant_orin_config(min_sqnr_db: float = 20.0) -> SimplificationConfig:
     )
 
 
+def awq_orin_config(min_sqnr_db: float = 20.0) -> SimplificationConfig:
+    """INT8 planning with grid-searched AWQ scaling (SmoothQuant off) on Orin.
+
+    MKT-303 pin config: on the SmoothQuant-outlier fixture the searched scales
+    are compared against the identical pipeline with AWQ disabled, isolating
+    the scaling gain from the fixed-alpha migration.
+    """
+    from markat.backends.profiles import TargetBackendProfile
+    from markat.config import QuantizationConfig
+
+    return SimplificationConfig(
+        target_backend=TargetBackendProfile.tensorrt_orin(),
+        quantization=QuantizationConfig(
+            min_sqnr_db=min_sqnr_db, enable_smoothquant=False, enable_awq_scaling=True
+        ),
+    )
+
+
 def rotations_fp32_config() -> SimplificationConfig:
     """MKT-301 rotation pre-pass on FP32 candidates (exact-invariance fixture).
 
