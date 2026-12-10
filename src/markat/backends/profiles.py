@@ -323,12 +323,20 @@ _GENERIC_ORT_CPU_PROFILE = TargetBackendProfile(
     matmul_dtypes=frozenset({torch.float32, torch.float16}),
     quant_format="qdq",
     int8_kernels=False,
+    # INT4_GROUPWISE is declared (MKT-234): it is weight-only, dequantizes to
+    # a plain FP32 Gemm over uint8 packed initializers, and the export dtype
+    # gate already permits it on this QDQ-format profile. It stays an
+    # explicit opt-in in QuantizationConfig's defaults only because its ONNX
+    # lowering is defective today (MKT-235); declaring it here is what lets
+    # SimplificationConfig's profile intersection honour an explicit INT4
+    # request instead of silently pruning every INT4 candidate.
     allowed_schemes=[
         QuantScheme.FP32,
         QuantScheme.FP16,
         QuantScheme.INT8_STATIC_QDQ,
         QuantScheme.INT8_DYNAMIC,
         QuantScheme.INT8_WEIGHT_ONLY,
+        QuantScheme.INT4_GROUPWISE,
     ],
 )
 
