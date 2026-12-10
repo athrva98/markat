@@ -87,6 +87,20 @@ def _scalar(eg: Any, value: float) -> int:
     )
 
 
+def _typed_leaf(
+    eg: Any,
+    name: str,
+    shape: tuple[int, ...] | None,
+    dtype: Any,
+    const: bool = False,
+    scalar_val: float | None = None,
+) -> int:
+    return eg.add(
+        ENode("leaf", (), (name,)),
+        ClassMeta(shape=shape, dtype=dtype, is_const=const, scalar_val=scalar_val),
+    )
+
+
 def _dim_signature(dim: Any) -> Any:
     if isinstance(dim, int) and not isinstance(dim, bool):
         return ("int", dim)
@@ -928,6 +942,41 @@ def add_const_associativity(eg: Any) -> None:
     eg.add(ENode("add", (inner, c2)), ClassMeta(shape=(4, 8), dtype=torch.float32))
 
 
+@scenario(["add_const_cancel", "sub_const_cancel"])
+def const_cancel_integer_dtype(eg: Any) -> None:
+    x = _typed_leaf(eg, "x", (4, 8), torch.int64)
+    c = _scalar(eg, 3.0)
+    inner = eg.add(ENode("add", (x, c)), ClassMeta(shape=(4, 8), dtype=torch.int64))
+    eg.add(ENode("sub", (inner, c)), ClassMeta(shape=(4, 8), dtype=torch.int64))
+    x2 = _typed_leaf(eg, "x2", (4, 8), torch.int32)
+    bias = _typed_leaf(eg, "bias", (8,), torch.int32, const=True)
+    inner2 = eg.add(ENode("sub", (x2, bias)), ClassMeta(shape=(4, 8), dtype=torch.int32))
+    eg.add(ENode("add", (inner2, bias)), ClassMeta(shape=(4, 8), dtype=torch.int32))
+
+
+@scenario(["add_const_cancel", "sub_const_cancel"])
+def const_cancel_float_refused(eg: Any) -> None:
+    x = _leaf(eg, "x", (4, 8))
+    c = _scalar(eg, 3.0)
+    inner = eg.add(ENode("add", (x, c)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+    eg.add(ENode("sub", (inner, c)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+    inner2 = eg.add(ENode("sub", (x, c)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+    eg.add(ENode("add", (inner2, c)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+
+
+@scenario(["add_const_cancel", "sub_const_cancel"])
+def const_cancel_rejects_mismatched_and_broadcast(eg: Any) -> None:
+    x = _typed_leaf(eg, "x", (4, 8), torch.int64)
+    c1 = _typed_leaf(eg, "c1", (), torch.int64, const=True, scalar_val=3.0)
+    c2 = _typed_leaf(eg, "c2", (), torch.int64, const=True, scalar_val=4.0)
+    inner = eg.add(ENode("add", (x, c1)), ClassMeta(shape=(4, 8), dtype=torch.int64))
+    eg.add(ENode("sub", (inner, c2)), ClassMeta(shape=(4, 8), dtype=torch.int64))
+    x2 = _typed_leaf(eg, "x2", (4, 1), torch.int64)
+    bias = _typed_leaf(eg, "bias", (1, 8), torch.int64, const=True)
+    inner2 = eg.add(ENode("add", (x2, bias)), ClassMeta(shape=(4, 8), dtype=torch.int64))
+    eg.add(ENode("sub", (inner2, bias)), ClassMeta(shape=(4, 8), dtype=torch.int64))
+
+
 @scenario(["concat_matmul_fuse", "concat_matmul_split"])
 def concat_matmul_directions(eg: Any) -> None:
     """Both spellings of the concat/matmul split exist as one equivalence class."""
@@ -1503,6 +1552,85 @@ def test_end_to_end_pass_runner_is_engine_equivalent(monkeypatch: pytest.MonkeyP
         assert structure == reference_structure, name
         assert summaries == reference_summaries, name
         assert torch.allclose(output, reference_output, atol=1e-6), name
+
+
+class _IntConstCancelModel(nn.Module):
+    """(x * two + three) - three over integers: the constant pair cancels.
+
+    The constants are int64 buffers, not literals: the lifter materializes
+    literal scalars as float32 classes, which would change the result dtype
+    on emission independent of this rule.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.register_buffer("two", torch.tensor(2, dtype=torch.int64))
+        self.register_buffer("three", torch.tensor(3, dtype=torch.int64))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x * self.two + self.three - self.three
+
+
+class _FloatConstCancelModel(nn.Module):
+    """(x * 2 + 3) - 3 over floats: cancelling would change rounding."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x * 2.0 + 3.0 - 3.0
+
+
+def _run_cancel_integration(
+    monkeypatch: pytest.MonkeyPatch, engine_name: str, model: nn.Module, sample: torch.Tensor
+):
+    monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
+    monkeypatch.setenv("MARKAT_EGRAPH", "python" if engine_name == "python" else "rust")
+    gm = fx.symbolic_trace(model.eval())
+    events = run_egraph_simplification(
+        gm,
+        config=AlgebraicConfig(enabled=True),
+        hardware=HardwareProfile(),
+        example_inputs=(sample,),
+    )
+    with torch.no_grad():
+        output = gm(sample)
+    arith = [
+        getattr(node.target, "__name__", str(node.target))
+        for node in gm.graph.nodes
+        if node.op in ("call_function", "call_method")
+    ]
+    return events, output, arith
+
+
+def test_const_cancel_end_to_end_integer_both_engines(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Values include int64 wrap-around range: (x * 2 + 3) - 3 == x * 2 holds
+    # in Z/2^64 even where x * 2 overflows, so the output must be bit-equal.
+    sample = torch.tensor(
+        [[0, 1, -1, 2**62, -(2**62), 123456789, -987654321, 7]], dtype=torch.int64
+    )
+    model = _IntConstCancelModel()
+    with torch.no_grad():
+        reference = model(sample)
+    for name in ENGINE_NAMES:
+        events, output, arith = _run_cancel_integration(monkeypatch, name, model, sample)
+        assert torch.equal(output, reference), name
+        assert any("add_const_cancel" in event.rule_name for event in events), name
+        assert "add" not in arith and "sub" not in arith, name
+        assert arith.count("mul") == 1, name
+
+
+def test_const_cancel_end_to_end_float_pair_stays(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Adversarial float32 boundary: x = 2.5 + 2^-22 makes 2x = 5 + 2^-21, and
+    # fl(fl(2x + 3) - 3) rounds the half-ulp tie at 8.0 down to 5.0 != 2x, so
+    # a float cancellation would change the output bits. The pair must stay.
+    sample = torch.tensor([[2.5 + 2.0**-22]], dtype=torch.float32)
+    model = _FloatConstCancelModel()
+    with torch.no_grad():
+        reference = model(sample)
+    assert reference.item() != (sample * 2.0).item()
+    for name in ENGINE_NAMES:
+        _, output, arith = _run_cancel_integration(monkeypatch, name, model, sample)
+        assert torch.equal(output, reference), name
+        assert arith.count("add") == 1, name
+        assert arith.count("sub") == 1, name
 
 
 def test_environment_selects_python_engine(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -344,6 +344,18 @@ def _is_scalar_close(meta: ClassMeta, target: float, tol: float = 1e-9) -> bool:
     return meta.scalar_val is not None and abs(float(meta.scalar_val) - target) <= tol
 
 
+#: Integer dtype tags (``torch.``-stripped) whose add/subtract form the ring
+#: Z/2^n, where inverse-constant cancellation is exact for every input.
+_INT_DTYPES = frozenset(
+    {"int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64"}
+)
+
+
+def _dtype_tag(dtype: Any) -> str:
+    tag = str(dtype)
+    return tag[len("torch.") :] if tag.startswith("torch.") else tag
+
+
 # -- MKT-205: contraction, concat, slice, and conv algebraic helpers ----------
 
 #: ``slice`` e-node guard value: 1 marks a slice whose base is a single-use
@@ -1187,6 +1199,55 @@ def build_standard_rules() -> list[RewriteRule]:
             and _infer_broadcast_shape(eg.classes[s["y"]].meta.shape, eg.classes[s["z"]].meta.shape)
             is not None
             else None,
+        )
+    )
+
+    # 7b. Inverse-constant cancellation: (x + c) - c -> x, (x - c) + c -> x.
+    # Exactness boundary (MKT-237, measured): in binary floating point
+    # fl(fl(x + c) - c) != x for every nonzero c (fl(x + c) discards low
+    # mantissa bits of x that the subtraction cannot restore), so the fold
+    # is restricted to integer dtypes, where add/subtract form Z/2^n and
+    # the pair cancels for every input, wrap-around included. The two
+    # constants must be provably equal: the same e-class, or distinct
+    # classes whose float scalar values are equal integers within 2^53
+    # (exactly representable). Mul/div pairs stay unfolded: truncating
+    # integer division breaks (x / c) * c even in the integer ring.
+    def _const_cancel(eg: EGraph, cid: int, s: dict[str, int]) -> int | None:
+        mx = eg.classes[s["x"]].meta
+        my = eg.classes[s["y"]].meta
+        mz = eg.classes[s["z"]].meta
+        dtype = eg.classes[cid].meta.dtype or mx.dtype
+        if _dtype_tag(dtype) not in _INT_DTYPES:
+            return None
+        if mx.shape != eg.classes[cid].meta.shape:
+            return None
+        if not (my.is_const and mz.is_const):
+            return None
+        if eg.find(s["y"]) == eg.find(s["z"]):
+            return s["x"]
+        vy, vz = my.scalar_val, mz.scalar_val
+        if (
+            vy is not None
+            and vz is not None
+            and float(vy) == float(vz)
+            and float(vy).is_integer()
+            and abs(float(vy)) <= float(2**53)
+        ):
+            return s["x"]
+        return None
+
+    rules.append(
+        RewriteRule(
+            name="add_const_cancel",
+            lhs=PatOp("sub", (PatOp("add", (X, Y)), Z)),
+            apply_fn=_const_cancel,
+        )
+    )
+    rules.append(
+        RewriteRule(
+            name="sub_const_cancel",
+            lhs=PatOp("add", (PatOp("sub", (X, Y)), Z)),
+            apply_fn=_const_cancel,
         )
     )
 
