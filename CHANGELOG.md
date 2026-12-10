@@ -19,6 +19,23 @@ All notable changes to Markat are documented here. This project follows
   negative scheme-forced on them (+4.54 dB on the new column-outlier fixture),
   and the MKT-235 INT4 ORT export defect (caught `BitwiseAnd` exception
   recorded verbatim) — so the ticket stays blocked on those numbers.
+### Fixed
+- Residual-stream rotation now refuses grouped/depthwise `Conv2d` patch-embed
+  writers by name (`unsupported_grouped_conv_writer`) and patch embeds whose
+  `out_channels` differ from the stream dim. Previously a grouped patch embed
+  was silently output-row-mixed across its input partitions, corrupting FP32
+  outputs (measured max-abs ~0.57 on a grouped probe), and a width-mismatched
+  patch embed crashed mid-fold after partial weight mutation. Plain
+  (`groups=1`) patch embeds keep folding their output channels through the
+  shared writer matrix; a dedicated planted-outlier fixture measures the
+  fixed-assignment static-INT8 delta of that fold at +10.16 dB (seed pinned),
+  while the corpus ViT fixture's fixed-assignment delta is host-variable
+  around the 6 dB acceptance (+4.25 dB Windows, +6.411 dB ubuntu py3.12 CI)
+  and is pinned within its measured cross-host band as a finding, not a
+  lowered gate. The slice-3 outlier-light control now passes the identical
+  two calibration batches to the pipeline gate and its direct refusal pin
+  (ubuntu py3.10 CI showed the single-batch pipeline measurement disagreeing
+  with the two-batch direct measurement).
 
 ### Changed
 - Process rigor: preflight is mandatory before every iteration
