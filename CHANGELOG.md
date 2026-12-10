@@ -41,6 +41,14 @@ All notable changes to Markat are documented here. This project follows
   two calibration batches to the pipeline gate and its direct refusal pin
   (ubuntu py3.10 CI showed the single-batch pipeline measurement disagreeing
   with the two-batch direct measurement).
+- MKT-237 inverse-constant cancellation in the algebraic e-graph
+  (`add_const_cancel` / `sub_const_cancel`, both engines): `(x + c) - c` and
+  `(x - c) + c` now fold to `x` where the fold is provably bit-exact —
+  integer dtypes only, where add/subtract form the ring Z/2^n. Measured
+  boundary: in binary floating point `fl(fl(x + c) - c) != x` for every
+  nonzero `c` (e.g. float32 `x = -(1 - 2^-23)`, `c = 3` yields `-1.0`), so
+  float pairs stay unfolded and mul/div pairs are not cancelled (truncating
+  division breaks `(x / c) * c` even for integers).
 - AWQ activation-aware scaling (`enable_awq_scaling`, opt-in): a deterministic
   20-point grid search over the `(act/w)^alpha` migration family minimizing
   measured INT8 post-QDQ output MSE on calibration batches; groups migrate

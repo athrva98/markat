@@ -364,6 +364,197 @@ def test_add_const_associativity() -> None:
     assert any(node.op == "add" for node in const_sum.nodes)
 
 
+def _typed_leaf(
+    eg: EGraph,
+    name: str,
+    shape: tuple[int, ...],
+    dtype: object,
+    const: bool = False,
+    scalar_val: float | None = None,
+) -> int:
+    return eg.add(
+        ENode("leaf", (), (name,)),
+        ClassMeta(shape=shape, dtype=dtype, is_const=const, scalar_val=scalar_val)
+    )
+
+
+def _cancel_pair(
+    eg: EGraph,
+    *,
+    dtype: object,
+    inner_op: str,
+    outer_op: str,
+    y: int,
+    z: int,
+    x_shape: tuple[int, ...] = (4, 8),
+    out_shape: tuple[int, ...] = (4, 8),
+    x_dtype: object = None,
+) -> tuple[int, int]:
+    x = _typed_leaf(eg, "x", x_shape, dtype if x_dtype is None else x_dtype)
+    inner = eg.add(
+        ENode(inner_op, (x, y)),
+        ClassMeta(shape=out_shape, dtype=dtype)
+    )
+    outer = eg.add(
+        ENode(outer_op, (inner, z)),
+        ClassMeta(shape=out_shape, dtype=dtype)
+    )
+    return x, outer
+
+
+def test_const_cancel_integer_dtype_fires_both_orders() -> None:
+    # (x + c) - c -> x and (x - c) + c -> x are exact in integer arithmetic:
+    # addition/subtraction form the ring Z/2^n, so the pair cancels for every
+    # input, including values that wrap around the dtype range.
+    for inner_op, outer_op, rule in (
+        ("add", "sub", "add_const_cancel"),
+        ("sub", "add", "sub_const_cancel"),
+    ):
+        eg = EGraph()
+        c = _scalar(eg, 3.0)
+        x, outer = _cancel_pair(
+            eg, dtype=torch.int64, inner_op=inner_op, outer_op=outer_op, y=c, z=c
+        )
+        assert _apply(eg, rule) == [rule]
+        assert eg.find(outer) == eg.find(x)
+
+
+def test_const_cancel_integer_equal_scalar_consts_and_tensor_const() -> None:
+    # Two distinct constant classes carrying the same integer scalar cancel.
+    eg = EGraph()
+    c1 = _typed_leaf(eg, "c1", (), torch.int64, const=True, scalar_val=3.0)
+    c2 = _typed_leaf(eg, "c2", (), torch.int64, const=True, scalar_val=3.0)
+    x, outer = _cancel_pair(eg, dtype=torch.int64, inner_op="add", outer_op="sub", y=c1, z=c2)
+    assert _apply(eg, "add_const_cancel") == ["add_const_cancel"]
+    assert eg.find(outer) == eg.find(x)
+
+    # The same tensor-valued constant class on both sides cancels without a
+    # scalar value: identity of the class is identity of the values.
+    eg = EGraph()
+    bias = _typed_leaf(eg, "bias", (8,), torch.int32, const=True)
+    x, outer = _cancel_pair(
+        eg, dtype=torch.int32, inner_op="sub", outer_op="add", y=bias, z=bias
+    )
+    assert _apply(eg, "sub_const_cancel") == ["sub_const_cancel"]
+    assert eg.find(outer) == eg.find(x)
+
+
+def test_const_cancel_float_boundary_is_measured_and_refused() -> None:
+    # Boundary pin (MKT-237): (x + c) - c == x is NOT bit-exact in binary
+    # floating point for any nonzero c, because fl(x + c) discards low
+    # mantissa bits of x that fl(... - c) cannot restore. Measured on the
+    # runtime: in float32, x = -(1 - 2^-23) with c = 3 gives x + c == 2.0
+    # (half-ulp tie to even) and (x + c) - c == -1.0 != x; x = 1 + 2^-23
+    # with c = 4 gives (x + c) - c == 1.0 != x. The float pair must therefore
+    # stay unfolded; only the proven-exact integer subset cancels.
+    x3 = torch.tensor(-0.9999998807907104, dtype=torch.float32)
+    assert ((x3 + 3.0) - 3.0).item() == -1.0
+    assert ((x3 + 3.0) - 3.0).item() != x3.item()
+    x4 = torch.tensor(1.0000001192092896, dtype=torch.float32)
+    assert ((x4 + 4.0) - 4.0).item() == 1.0
+    assert ((x4 + 4.0) - 4.0).item() != x4.item()
+
+    for inner_op, outer_op, rule in (
+        ("add", "sub", "add_const_cancel"),
+        ("sub", "add", "sub_const_cancel"),
+    ):
+        eg = EGraph()
+        c = _scalar(eg, 3.0)
+        x, outer = _cancel_pair(
+            eg, dtype=torch.float32, inner_op=inner_op, outer_op=outer_op, y=c, z=c
+        )
+        assert _apply(eg, rule) == []
+        assert eg.find(outer) != eg.find(x)
+
+
+def test_const_cancel_rejects_mismatched_nonconst_shape_and_unknown_dtype() -> None:
+    # Different constants do not cancel.
+    eg = EGraph()
+    x, outer = _cancel_pair(
+        eg,
+        dtype=torch.int64,
+        inner_op="add",
+        outer_op="sub",
+        y=_scalar(eg, 3.0),
+        z=_scalar(eg, 4.0),
+    )
+    assert _apply(eg, "add_const_cancel") == []
+    assert eg.find(outer) != eg.find(x)
+
+    # A runtime (non-constant) operand pair is outside the constant rule.
+    eg = EGraph()
+    w = _typed_leaf(eg, "w", (), torch.int64)
+    x, outer = _cancel_pair(
+        eg, dtype=torch.int64, inner_op="add", outer_op="sub", y=w, z=w
+    )
+    assert _apply(eg, "add_const_cancel") == []
+    assert eg.find(outer) != eg.find(x)
+
+    # Broadcasting the constant changes the result shape away from x's, so
+    # returning x would change the graph's output shape.
+    eg = EGraph()
+    bias = _typed_leaf(eg, "bias", (1, 8), torch.int64, const=True)
+    x, outer = _cancel_pair(
+        eg,
+        dtype=torch.int64,
+        inner_op="add",
+        outer_op="sub",
+        y=bias,
+        z=bias,
+        x_shape=(4, 1),
+        out_shape=(4, 8),
+    )
+    assert _apply(eg, "add_const_cancel") == []
+    assert eg.find(outer) != eg.find(x)
+
+    # Unknown dtype on both the result and x: exactness cannot be proven.
+    eg = EGraph()
+    c = _scalar(eg, 3.0)
+    x, outer = _cancel_pair(
+        eg, dtype=None, inner_op="add", outer_op="sub", y=c, z=c, x_dtype=None
+    )
+    assert _apply(eg, "add_const_cancel") == []
+    assert eg.find(outer) != eg.find(x)
+
+    # Unknown result dtype falls back to x's dtype: integer x still cancels.
+    eg = EGraph()
+    c = _scalar(eg, 3.0)
+    x = _typed_leaf(eg, "x", (4, 8), torch.int64)
+    inner = eg.add(ENode("add", (x, c)), ClassMeta(shape=(4, 8), dtype=torch.int64))
+    outer = eg.add(ENode("sub", (inner, c)), ClassMeta(shape=(4, 8)))
+    assert _apply(eg, "add_const_cancel") == ["add_const_cancel"]
+    assert eg.find(outer) == eg.find(x)
+
+
+def test_const_cancel_rejects_noninteger_and_unrepresentable_scalars() -> None:
+    # Equal but non-integer scalar constants are not proven exact once the
+    # computation dtype's cast of the literal is involved.
+    eg = EGraph()
+    c1 = _typed_leaf(eg, "c1", (), torch.int64, const=True, scalar_val=3.5)
+    c2 = _typed_leaf(eg, "c2", (), torch.int64, const=True, scalar_val=3.5)
+    x, outer = _cancel_pair(eg, dtype=torch.int64, inner_op="add", outer_op="sub", y=c1, z=c2)
+    assert _apply(eg, "add_const_cancel") == []
+    assert eg.find(outer) != eg.find(x)
+
+    # Integer scalars beyond 2^53 are not exactly represented by the float
+    # scalar_val, so float equality cannot prove the constants equal.
+    eg = EGraph()
+    big = float(2**54)
+    c1 = _typed_leaf(eg, "c1", (), torch.int64, const=True, scalar_val=big)
+    c2 = _typed_leaf(eg, "c2", (), torch.int64, const=True, scalar_val=big)
+    x, outer = _cancel_pair(eg, dtype=torch.int64, inner_op="add", outer_op="sub", y=c1, z=c2)
+    assert _apply(eg, "add_const_cancel") == []
+    assert eg.find(outer) != eg.find(x)
+
+    # Distinct tensor constants without scalar values cannot be proven equal.
+    eg = EGraph()
+    b1 = _typed_leaf(eg, "b1", (8,), torch.int64, const=True)
+    b2 = _typed_leaf(eg, "b2", (8,), torch.int64, const=True)
+    x, outer = _cancel_pair(eg, dtype=torch.int64, inner_op="sub", outer_op="add", y=b1, z=b2)
+    assert _apply(eg, "sub_const_cancel") == []
+    assert eg.find(outer) != eg.find(x)
+
+
 def test_metadata_merge_fills_missing_fields() -> None:
     meta = ClassMeta()
     meta.merge_from(ClassMeta(shape=(4, 8), dtype=torch.float32, is_const=True, scalar_val=2.0))
