@@ -984,3 +984,227 @@ def test_exported_aten_linear_matmul_and_layout_only_flops() -> None:
     ):
         assert flops_by_op[layout_op] == 0.0
 
+
+def _report_node(target, in_shapes, out_shape, extra_args=(), kwargs=None, method=None):
+    graph = fx.Graph()
+    inputs = []
+    for index, shape in enumerate(in_shapes):
+        placeholder = graph.placeholder(f"x{index}")
+        placeholder.meta["tensor_meta"] = _Meta(shape, torch.float32)
+        inputs.append(placeholder)
+    if method is not None:
+        node = graph.call_method(method, tuple(inputs) + tuple(extra_args))
+    else:
+        node = graph.call_function(target, tuple(inputs) + tuple(extra_args), kwargs or {})
+    node.meta["tensor_meta"] = _Meta(out_shape, torch.float32)
+    return node
+
+
+def test_guard_and_report_price_view_ops_identically_on_huge_tensor() -> None:
+    """MKT-240: every view e-node prices at the report's 0.15*out_bytes basis.
+
+    The guard priced ``flatten``/``unsqueeze``/``squeeze``/``unflatten``
+    e-nodes at the bare 1e-5 tiebreak (zero work even on a huge tensor) and
+    ``transpose``/``permute``/``reshape`` at 0.2*out_bytes, while the report
+    prices all of them as metadata-only views at 0.15*out_bytes with zero
+    FLOPs. A rewrite the guard approved could therefore print as a traffic
+    regression. Both sides must evaluate the one view basis (the MKT-236
+    slice precedent): 0 FLOPs + 15% of the output bytes.
+    """
+    from markat.egraph.core import ClassMeta, EGraph, ENode
+    from markat.egraph.pass_runner import _make_enode_cost_fn
+
+    model = RooflineCostModel()
+    cost_fn = _make_enode_cost_fn(model)
+    huge = (16, 1024, 1024)
+    # (e-node op, report target, in shape, out shape, extra args, e-node attrs)
+    cases = [
+        ("flatten", torch.flatten, huge, (16, 1048576), (0, -1), (0, -1)),
+        ("unsqueeze", torch.unsqueeze, huge, (16, 1, 1024, 1024), (1,), (1,)),
+        ("squeeze", torch.squeeze, (16, 1, 1024, 1024), huge, (1,), (1,)),
+        ("unflatten", torch.unflatten, huge, (16, 32, 32, 1024), (1, (32, 32)), (1, (32, 32))),
+        ("transpose", torch.transpose, huge, (1024, 16, 1024), (0, 1), (0, 1)),
+        ("permute", torch.permute, huge, (1024, 16, 1024), ((1, 0, 2),), ((1, 0, 2),)),
+        ("reshape", torch.reshape, huge, (16, 1048576), ((16, 1048576),), ((16, 1048576),)),
+    ]
+    for op, target, in_shape, out_shape, extra, attrs in cases:
+        eg = EGraph()
+        src = eg.add(
+            ENode("leaf", (), ("x",)),
+            ClassMeta(shape=in_shape, dtype=torch.float32),
+        )
+        cid = eg.add(
+            ENode(op, (src,), attrs),
+            ClassMeta(shape=out_shape, dtype=torch.float32),
+        )
+        enode = next(iter(eg.classes[cid].nodes))
+        out_bytes = math.prod(out_shape) * 4
+        assert cost_fn(enode, eg) == out_bytes * 0.15 * 1e-9 + 1e-5, op
+        node = _report_node(target, [in_shape], out_shape, extra)
+        assert model.estimate_node_cost(node, {}) == (0.0, out_bytes * 0.15), op
+
+
+def test_guard_and_report_price_contiguous_as_full_copy_on_huge_tensor() -> None:
+    """MKT-240: ``contiguous`` is the materializing copy (in + out bytes).
+
+    The guard priced the e-node at 0.5*out_bytes while the report (and the
+    registry's ``_copy_mem_bytes``) prices a dense read + write of every
+    element: input bytes + output bytes, zero FLOPs.
+    """
+    from markat.egraph.core import ClassMeta, EGraph, ENode
+    from markat.egraph.pass_runner import _make_enode_cost_fn
+
+    model = RooflineCostModel()
+    cost_fn = _make_enode_cost_fn(model)
+    huge = (16, 1024, 1024)
+    eg = EGraph()
+    src = eg.add(
+        ENode("leaf", (), ("x",)),
+        ClassMeta(shape=huge, dtype=torch.float32),
+    )
+    cid = eg.add(ENode("contiguous", (src,)), ClassMeta(shape=huge, dtype=torch.float32))
+    enode = next(iter(eg.classes[cid].nodes))
+    in_plus_out = 2 * math.prod(huge) * 4
+    assert cost_fn(enode, eg) == in_plus_out * 1e-9 + 1e-5
+    node = _report_node(None, [huge], huge, method="contiguous")
+    assert model.estimate_node_cost(node, {}) == (0.0, float(in_plus_out))
+
+
+def test_guard_and_report_price_functional_conv2d_with_real_macs() -> None:
+    """MKT-240: functional conv2d prices real MACs on both sides.
+
+    The guard used the exact contraction
+    ``2*B*Co*Ho*Wo*(Cin/groups)*Kh*Kw`` plus (inputs + output) traffic
+    while the report charged bare output-element FLOPs. The report already
+    prices ``nn.Conv2d`` modules with the exact formula
+    (``_conv_module_flops``), so the functional spelling adopts the same
+    basis -- a 1x1 conv rewritten to a matmul must price identically.
+    Bias bytes are part of both sides' input traffic. Unknown-rank
+    operands keep the guard's zero-work fallback on both sides.
+    """
+    from markat.egraph.core import ClassMeta, EGraph, ENode
+    from markat.egraph.pass_runner import _make_enode_cost_fn
+
+    model = RooflineCostModel()
+    cost_fn = _make_enode_cost_fn(model)
+
+    def _guard_conv(in_shape, weight_shape, out_shape, groups, bias_shape=None):
+        eg = EGraph()
+        args = []
+        for name, shape in (("x", in_shape), ("w", weight_shape)):
+            args.append(
+                eg.add(
+                    ENode("leaf", (), (name,)),
+                    ClassMeta(shape=shape, dtype=torch.float32),
+                )
+            )
+        if bias_shape is not None:
+            args.append(
+                eg.add(
+                    ENode("leaf", (), ("b",)),
+                    ClassMeta(shape=bias_shape, dtype=torch.float32),
+                )
+            )
+        attrs = (1, 1, 1, 1, 1, 1, groups)
+        cid = eg.add(
+            ENode("conv2d", tuple(args), attrs),
+            ClassMeta(shape=out_shape, dtype=torch.float32),
+        )
+        enode = next(iter(eg.classes[cid].nodes))
+        return cost_fn(enode, eg)
+
+    big_in, big_w, big_out = (8, 64, 256, 256), (32, 64, 3, 3), (8, 32, 256, 256)
+    big_flops = 2.0 * 8 * 32 * 256 * 256 * 64 * 3 * 3
+    big_mem = (math.prod(big_in) + math.prod(big_w) + math.prod(big_out)) * 4
+    node = _report_node(
+        F.conv2d, [big_in, big_w], big_out, kwargs={"stride": 1, "padding": 1}
+    )
+    assert model.estimate_node_cost(node, {}) == (big_flops, float(big_mem))
+    assert _guard_conv(big_in, big_w, big_out, 1) == (big_flops + big_mem) * 1e-9 + 1e-5
+
+    # Bias: its bytes join the input traffic on both sides.
+    node = _report_node(
+        F.conv2d, [big_in, big_w, (32,)], big_out, kwargs={"stride": 1, "padding": 1}
+    )
+    assert model.estimate_node_cost(node, {}) == (big_flops, float(big_mem + 32 * 4))
+    assert _guard_conv(big_in, big_w, big_out, 1, (32,)) == (
+        big_flops + big_mem + 32 * 4
+    ) * 1e-9 + 1e-5
+
+    # Grouped convolution (kwargs and positional spellings), invalid
+    # ``groups`` values falling back to 1.
+    grp_in, grp_w, grp_out = (4, 64, 32, 32), (32, 32, 3, 3), (4, 32, 32, 32)
+    grp_mem = (math.prod(grp_in) + math.prod(grp_w) + math.prod(grp_out)) * 4
+    grouped_flops = 2.0 * 4 * 32 * 32 * 32 * (64 // 2) * 3 * 3
+    node = _report_node(
+        F.conv2d, [grp_in, grp_w], grp_out, kwargs={"stride": 1, "padding": 1, "groups": 2}
+    )
+    assert model.estimate_node_cost(node, {}) == (grouped_flops, float(grp_mem))
+    assert _guard_conv(grp_in, grp_w, grp_out, 2) == (grouped_flops + grp_mem) * 1e-9 + 1e-5
+
+    positional = _report_node(
+        F.conv2d,
+        [grp_in, grp_w, (32,)],
+        grp_out,
+        extra_args=(1, 1, 1, 2),
+    )
+    assert model.estimate_node_cost(positional, {}) == (
+        grouped_flops,
+        float(grp_mem + 32 * 4),
+    )
+
+    for bad_groups in (0, True):
+        # No padding in these spellings: the derived extent is 30x30.
+        node = _report_node(
+            F.conv2d, [grp_in, grp_w], grp_out, kwargs={"groups": bad_groups}
+        )
+        flops, mem = model.estimate_node_cost(node, {})
+        assert flops == 2.0 * 4 * 32 * 30 * 30 * 64 * 3 * 3
+        assert mem == float(
+            (math.prod(grp_in) + math.prod(grp_w) + 4 * 32 * 30 * 30) * 4
+        )
+
+    # Stale output metadata (spliced conv nodes can carry input-shaped
+    # meta): the spatial extent derives from operands + attrs, exactly
+    # like the guard, and traffic follows the derived output.
+    stale = _report_node(
+        F.conv2d,
+        [big_in, big_w],
+        (2, 4, 6, 5),
+        kwargs={"stride": (2, 2), "padding": (1, 1)},
+    )
+    derived_out = (8, 32, 128, 128)
+    derived_flops = 2.0 * math.prod(derived_out) * 64 * 3 * 3
+    derived_mem = (math.prod(big_in) + math.prod(big_w) + math.prod(derived_out)) * 4
+    assert model.estimate_node_cost(stale, {}) == (derived_flops, float(derived_mem))
+
+    missing = _report_node(
+        F.conv2d, [big_in, big_w], big_out, kwargs={"stride": 1, "padding": 1}
+    )
+    missing.meta.pop("tensor_meta")
+    assert model.estimate_node_cost(missing, {}) == (big_flops, float(big_mem))
+
+    # Unparseable stride spellings fall back to the unit-stride default;
+    # a zero stride cannot form an output extent and keeps zero FLOPs
+    # with the default traffic.
+    for bad_stride in ("bad", (1, 2, 3), True):
+        node = _report_node(
+            F.conv2d,
+            [big_in, big_w],
+            big_out,
+            kwargs={"stride": bad_stride, "padding": 1},
+        )
+        assert model.estimate_node_cost(node, {}) == (big_flops, float(big_mem))
+    node = _report_node(
+        F.conv2d, [big_in, big_w], big_out, kwargs={"stride": 0, "padding": 1}
+    )
+    assert model.estimate_node_cost(node, {}) == (0.0, float(big_mem))
+
+    # Unknown-rank operands: the exact arithmetic needs rank-4 shapes, so
+    # both sides keep the zero-FLOPs fallback (report still charges the
+    # default input + output traffic; the guard's selection prices the
+    # e-node at its tiebreak only).
+    node = _report_node(F.conv2d, [(8, 64), (32, 64)], (8, 32))
+    assert model.estimate_node_cost(node, {}) == (0.0, float((8 * 64 + 32 * 64 + 8 * 32) * 4))
+    assert _guard_conv((8, 64), (32, 64), (8, 32), 1) == 1e-5
+

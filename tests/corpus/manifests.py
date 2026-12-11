@@ -282,7 +282,14 @@ MANIFESTS: dict[str, Manifest] = {
             "layout_canonical_flatten": 1,
             "layout_canonical_transpose": 1,
         },
-        node_delta=2,
+        # MKT-240: node_delta 2 -> 6 (+2 per block). Rule multisets,
+        # flops_delta (133120.0), param bytes and template stats are
+        # unchanged; the layout-canonical merge extraction now emits
+        # permute+reshape steps alongside transpose+flatten (measured
+        # after-graph report mem 513070.4 -> 515528.0 B) because at the
+        # unified 0.15 view rate the layout steps tie the raw
+        # transpose+flatten chain they previously lost to at 0.2/tiebreak.
+        node_delta=6,
         flops_delta=133120.0,
         param_byte_delta=7424.0,
         template_props={
@@ -677,10 +684,16 @@ MANIFESTS: dict[str, Manifest] = {
                 "x": [4, 64],
                 "y": ["sliced_batch", 64],
             },
+            # MKT-240: +3600.0 at every point -- the retained functional
+            # conv2d reprices from the output-element default (240.0
+            # measured in situ pre-fix) to real MACs (3840.0). The
+            # flops_delta above is unchanged (-114688.0) because the
+            # before graph carries the same conv and reprices identically
+            # (196856.0 -> 200456.0 at typical).
             "flops_at_points": {
-                "sliced_batch=min": 33016.0,
-                "sliced_batch=typical": 82168.0,
-                "sliced_batch=max": 147704.0,
+                "sliced_batch=min": 36616.0,
+                "sliced_batch=typical": 85768.0,
+                "sliced_batch=max": 151304.0,
             },
             "sweep_output_shapes": {
                 # The sweep pins the output that tracks the declared axis:
