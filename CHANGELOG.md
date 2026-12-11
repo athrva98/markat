@@ -6,6 +6,22 @@ All notable changes to Markat are documented here. This project follows
 
 ## [Unreleased]
 
+### Added
+- MKT-1301 slice 1: Colab adoption example for ResNet-18 INT8. New
+  `examples/resnet_int8_demo.py` (`build_model()` / `run_demo()` /
+  `render_summary_table()`) builds torchvision ResNet-18 (random weights by
+  default; `pretrained=True` loads ImageNet-1K V1), simplifies with
+  FP32 + INT8_STATIC_QDQ candidates, exports ONNX, executes the artifact in
+  ONNX Runtime, and reports deterministic observables (FP32-baseline vs
+  INT8 artifact bytes, node counts, scheme assignments, SQNR / max abs diff
+  / cosine vs the original FP32 model on a fixed seeded input). Measured on
+  the development host at (1, 3, 64, 64): 46,803,030 -> 12,021,660 bytes
+  (ratio 0.257), 21 INT8 layers, SQNR 30.26 dB — fidelity on seeded noise,
+  not ImageNet accuracy. `examples/01_resnet18_int8.ipynb` is a thin Colab
+  wrapper (library via `pip install markat`, demo module via repo clone);
+  `tests/test_examples_smoke.py` gates the module path and the notebook
+  structure in CI with measured parity pins.
+
 ### Fixed
 - MKT-239: ConvNeXt-Tiny no longer exports a 2x-slower ORT-CPU artifact
   after simplification (measured baseline 34.5 ms -> simplified 67.9 ms at
