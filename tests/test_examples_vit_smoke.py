@@ -1,0 +1,440 @@
+# Copyright 2026 Athrva Pandhare
+# SPDX-License-Identifier: Apache-2.0
+
+"""MKT-1301 slice 2 smoke gate for the small-ViT AWQ/GPTQ Colab demo.
+
+``examples/vit_demo.py`` is the tested code behind
+``examples/02_vit_awq_gptq.ipynb``: the notebook is a thin wrapper and CI
+gates the module. This module loads the demo by path (the ``benchmarks/``
+harness pattern), builds a small randomly initialized ViT (no pretrained
+weights, no network), runs ``run_demo`` on seeded inputs under the three
+demo configurations (INT8_STATIC_QDQ baseline, +AWQ
+``enable_awq_scaling``, +GPTQ ``enable_gptq``), and asserts only
+deterministic observables: summary keys, artifact bytes, scheme and
+AWQ/GPTQ event counts from the simplification report, ONNX checker / ORT
+finite execution, and output parity against the original FP32 torch
+model captured before simplification. No wall-clock assertion anywhere.
+
+Pins follow the MKT-401 provenance style (measured value recorded,
+floor/ceiling derived from it with margin, never invented):
+
+Smoke protocol (torch.manual_seed(1301) build of embed_dim=96, depth=2,
+num_heads=4, image_size=32, patch_size=8, num_classes=10 -> mlp_dim=384,
+245,098 params; demo seed 1301; input (1, 3, 32, 32); 3 calibration
+batches), measured on the development host (PYTHONHASHSEED=0):
+
+- FP32 baseline (plain torch.onnx): 1,090,767 bytes, 94 nodes.
+- base: 507,725 bytes (ratio 0.46547521147962856), SQNR
+  30.585169426542713 dB, max abs diff 0.0305899977684021, cosine
+  0.9998413324356079, relative L2 0.02956252522620229, 14/14 INT8 layers,
+  FX nodes 35 -> 31, ONNX nodes 204, fusion 13 QGemm + 1 QLinearConv,
+  AWQ events 0, GPTQ events 0.
+- awq: 510,078 bytes (ratio 0.46763240912128806), SQNR
+  29.583221323521343 dB, max abs diff 0.0390009880065918, cosine
+  0.9996774196624756, relative L2 0.033177139114989755, 14/14 INT8 layers,
+  AWQ events 1 (3 groups: blocks.0.ln2, blocks.1.ln2, norm; 6 target
+  nodes), GPTQ events 0.
+- gptq: 507,725 bytes (ratio 0.46547521147962856), SQNR
+  29.34168978769251 dB, max abs diff 0.03823217749595642, cosine
+  0.9994455575942993, relative L2 0.03411265410451722, 14/14 INT8 layers,
+  GPTQ events 1 on 14 layers (every selected INT8 layer), AWQ events 0.
+
+The SQNR floor (25.0 dB) and cosine floor (0.99) are this repo's
+established strict floors for static INT8 (``tests/test_examples_smoke.py``,
+``tests/test_ort_execution_gate.py``); the thinnest measured margin above
+the floor is 4.34 dB (gptq). The relative-L2 ceiling (0.05) is the
+planner's default budget (``QuantizationConfig.max_relative_l2_error``);
+the max-abs ceiling keeps 10x margin over the largest measured value
+(0.0390), and the byte-ratio ceiling (0.6) keeps ~28% margin over the
+largest measured ratio (0.4676). Per-config byte bands keep +/-10%
+around the measured sizes. This smoke sizing was chosen on measured
+grounds during development: an embed-32 probe's INT8 artifact was
+*larger* than its FP32 baseline (QDQ overhead dominates ~27k params),
+and an embed-64/depth-2 probe's baseline SQNR (25.94 dB) cleared the
+25.0 dB floor by less than 1 dB — both too fragile to pin.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import inspect
+import json
+from pathlib import Path
+import sys
+
+import pytest
+import torch
+
+from markat.config import QuantScheme, QuantizationConfig
+
+_ROOT = Path(__file__).resolve().parent.parent
+_spec = importlib.util.spec_from_file_location(
+    "vit_demo", _ROOT / "examples" / "vit_demo.py"
+)
+assert _spec is not None and _spec.loader is not None
+demo = importlib.util.module_from_spec(_spec)
+sys.modules[_spec.name] = demo  # mirrors the benchmarks/ harness loading pattern
+_spec.loader.exec_module(demo)
+
+#: CI smoke sizing (see module docstring for the measured rationale).
+_SMOKE_KWARGS = {
+    "embed_dim": 96,
+    "depth": 2,
+    "num_heads": 4,
+    "image_size": 32,
+    "patch_size": 8,
+    "num_classes": 10,
+}
+#: Measured 0.0390009880065918 (awq, the largest); ceiling keeps 10x margin.
+MAX_ABS_CEILING = 0.39
+#: Measured thinnest margin: gptq SQNR 29.34168978769251 dB clears this by 4.34 dB.
+SQNR_FLOOR_DB = 25.0
+#: Measured minimum cosine 0.9994455575942993 (gptq).
+COSINE_FLOOR = 0.99
+#: Planner default budget; measured maximum relative L2 is 0.03411265410451722.
+RELATIVE_L2_CEILING = 0.05
+#: Measured maximum bytes ratio 0.46763240912128806 (awq); ~28% margin.
+BYTES_RATIO_CEILING = 0.6
+#: Measured artifact bytes per variant; pins keep a +/-10% band.
+MEASURED_BYTES = {"base": 507_725, "awq": 510_078, "gptq": 507_725}
+#: Measured FP32 baseline artifact bytes (plain torch.onnx, opset 19).
+MEASURED_FP32_BYTES = 1_090_767
+
+_SUMMARY_KEYS = {
+    "model",
+    "seed",
+    "model_config",
+    "config_variants",
+    "input_shape",
+    "calibration_batches",
+    "output_shape",
+    "fp32_baseline_bytes",
+    "fp32_baseline_nodes",
+    "fp32_baseline_path",
+    "configs",
+}
+
+_CONFIG_KEYS = {
+    "name",
+    "label",
+    "artifact_bytes",
+    "onnx_nodes",
+    "bytes_ratio_vs_fp32",
+    "fx_nodes_before",
+    "fx_nodes_after",
+    "quantized_layers",
+    "int8_layers",
+    "scheme_counts",
+    "awq_events",
+    "awq_target_nodes",
+    "awq_description",
+    "gptq_events",
+    "gptq_layers",
+    "gptq_description",
+    "onnx_checker_passed",
+    "ort_outputs_finite",
+    "max_abs_diff",
+    "mean_abs_diff",
+    "relative_l2",
+    "cosine_similarity",
+    "sqnr_db",
+    "fusion_audit",
+    "artifact_path",
+}
+
+
+def _smoke_model() -> demo.TinyViT:
+    torch.manual_seed(1301)
+    return demo.build_model(**_SMOKE_KWARGS)
+
+
+def test_build_model_defaults_to_random_init_eval_tinyvit() -> None:
+    # The no-pretrained-weights default is part of the contract: there is
+    # no checkpoint to download, and CI must never touch the network.
+    signature = inspect.signature(demo.build_model)
+    assert signature.parameters["embed_dim"].default == demo.DEFAULT_EMBED_DIM == 96
+    assert signature.parameters["depth"].default == demo.DEFAULT_DEPTH == 3
+    assert signature.parameters["num_heads"].default == demo.DEFAULT_NUM_HEADS == 4
+    assert signature.parameters["image_size"].default == demo.DEFAULT_IMAGE_SIZE == 32
+    assert signature.parameters["patch_size"].default == demo.DEFAULT_PATCH_SIZE == 8
+    assert signature.parameters["num_classes"].default == demo.DEFAULT_NUM_CLASSES == 10
+
+    torch.manual_seed(1301)
+    model = demo.build_model()
+    assert isinstance(model, demo.TinyViT)
+    assert model.training is False
+    assert (model.embed_dim, model.depth, model.image_size) == (96, 3, 32)
+    assert model.mlp_dim == 384  # 4 * embed_dim default
+
+    generator = torch.Generator()
+    generator.manual_seed(1301)
+    example = torch.randn(1, 3, 32, 32, generator=generator)
+    with torch.no_grad():
+        output = model(example)
+    assert output.shape == (1, 10)
+    assert torch.isfinite(output).all()
+
+
+def test_build_model_rejects_invalid_sizes() -> None:
+    with pytest.raises(ValueError, match="divisible"):
+        demo.build_model(embed_dim=30, num_heads=4)
+    with pytest.raises(ValueError, match="divisible"):
+        demo.build_model(image_size=30, patch_size=8)
+    with pytest.raises(ValueError, match="depth"):
+        demo.build_model(depth=0)
+    with pytest.raises(ValueError, match="embed_dim"):
+        demo.build_model(embed_dim=True)
+    with pytest.raises(ValueError, match="num_classes"):
+        demo.build_model(num_classes=-1)
+
+
+def test_build_simplification_config_flags_are_opt_in_only() -> None:
+    # The public opt-ins default off in the library itself (MKT-302/303);
+    # the demo variants flip exactly one flag each and nothing else.
+    assert QuantizationConfig().enable_awq_scaling is False
+    assert QuantizationConfig().enable_gptq is False
+
+    base = demo.build_simplification_config("base").quantization
+    assert base.enable_awq_scaling is False
+    assert base.enable_gptq is False
+    assert base.candidate_schemes == [QuantScheme.FP32, QuantScheme.INT8_STATIC_QDQ]
+
+    awq = demo.build_simplification_config("awq").quantization
+    assert awq.enable_awq_scaling is True
+    assert awq.enable_gptq is False
+    assert awq.candidate_schemes == base.candidate_schemes
+
+    gptq = demo.build_simplification_config("gptq").quantization
+    assert gptq.enable_awq_scaling is False
+    assert gptq.enable_gptq is True
+    assert gptq.candidate_schemes == base.candidate_schemes
+
+    with pytest.raises(ValueError, match="unknown config variant"):
+        demo.build_simplification_config("int4")
+
+
+def test_run_demo_tiny_vit_three_configs_smoke(tmp_path: Path) -> None:
+    summary = demo.run_demo(
+        model=_smoke_model(), seed=1301, output_dir=tmp_path / "demo"
+    )
+
+    assert set(summary) >= _SUMMARY_KEYS
+    assert summary["model"] == "TinyViT"
+    assert summary["seed"] == 1301
+    assert summary["model_config"] == {**_SMOKE_KWARGS, "mlp_dim": 384}
+    assert summary["input_shape"] == [1, 3, 32, 32]
+    assert summary["output_shape"] == [1, 10]
+    assert summary["calibration_batches"] == 3
+    assert list(summary["configs"]) == ["base", "awq", "gptq"]
+    assert summary["config_variants"] == ["base", "awq", "gptq"]
+
+    # Before/after bytes: plain-torch FP32 baseline vs each Markat artifact.
+    assert 0.9 * MEASURED_FP32_BYTES <= summary["fp32_baseline_bytes"] <= 1.1 * MEASURED_FP32_BYTES
+    assert summary["fp32_baseline_nodes"] == 94  # measured
+    fp32_path = Path(summary["fp32_baseline_path"])
+    assert fp32_path.is_file()
+    assert fp32_path.stat().st_size == summary["fp32_baseline_bytes"]
+
+    for variant, cfg in summary["configs"].items():
+        assert set(cfg) >= _CONFIG_KEYS
+        assert cfg["name"] == variant
+
+        measured = MEASURED_BYTES[variant]
+        assert 0.9 * measured <= cfg["artifact_bytes"] <= 1.1 * measured
+        assert cfg["artifact_bytes"] < summary["fp32_baseline_bytes"]
+        assert cfg["bytes_ratio_vs_fp32"] == pytest.approx(
+            cfg["artifact_bytes"] / summary["fp32_baseline_bytes"]
+        )
+        assert cfg["bytes_ratio_vs_fp32"] < BYTES_RATIO_CEILING
+        artifact_path = Path(cfg["artifact_path"])
+        assert artifact_path.is_file()
+        assert artifact_path.stat().st_size == cfg["artifact_bytes"]
+
+        # Structural observables: QDQ planning actually happened in every
+        # configuration, and the ONNX graph grew Q/DQ pairs over FP32.
+        assert cfg["int8_layers"] >= 12  # measured 14 of 14 planned
+        assert cfg["scheme_counts"]["int8_static_qdq"] == cfg["int8_layers"]
+        assert cfg["fusion_audit"]["qlinear_gemm"] >= 12  # measured 13
+        assert cfg["fusion_audit"]["qlinear_conv"] >= 1  # measured 1
+        assert cfg["fx_nodes_after"] < cfg["fx_nodes_before"]  # measured 31 < 35
+        assert cfg["onnx_nodes"] > summary["fp32_baseline_nodes"]  # measured 204 > 94
+
+        # Executed-artifact validity and pinned parity vs original FP32 torch
+        # (reference captured pre-simplify; SQNR floors measured-then-margined).
+        assert cfg["onnx_checker_passed"] is True
+        assert cfg["ort_outputs_finite"] is True
+        assert cfg["sqnr_db"] >= SQNR_FLOOR_DB
+        assert cfg["max_abs_diff"] <= MAX_ABS_CEILING
+        assert cfg["cosine_similarity"] >= COSINE_FLOOR
+        assert cfg["relative_l2"] <= RELATIVE_L2_CEILING
+
+    # Measured ordering on the same INT8 grid: GPTQ changes codes, not
+    # sizes; AWQ's scaled weights serialize a few KB larger.
+    base_bytes = summary["configs"]["base"]["artifact_bytes"]
+    gptq_bytes = summary["configs"]["gptq"]["artifact_bytes"]
+    assert abs(gptq_bytes - base_bytes) <= 0.01 * base_bytes  # measured equal
+    assert summary["configs"]["awq"]["artifact_bytes"] >= base_bytes  # measured +2,353
+
+    # The opt-in searches actually fired — and only in their own config.
+    configs = summary["configs"]
+    assert configs["base"]["awq_events"] == 0
+    assert configs["base"]["gptq_events"] == 0
+    assert configs["awq"]["gptq_events"] == 0
+    assert configs["gptq"]["awq_events"] == 0
+
+    assert configs["awq"]["awq_events"] == 1  # measured: 1 event, 3 groups
+    assert configs["awq"]["awq_target_nodes"] == 6  # measured
+    assert configs["awq"]["awq_description"] is not None
+    assert "3 group(s)" in configs["awq"]["awq_description"]
+
+    assert configs["gptq"]["gptq_events"] == 1
+    # Every selected INT8 layer carries a Hessian and was compensated
+    # (measured: all 14).
+    assert configs["gptq"]["gptq_layers"] == configs["gptq"]["int8_layers"]
+    assert configs["gptq"]["gptq_description"] is not None
+    assert "act_order=off" in configs["gptq"]["gptq_description"]
+
+
+def test_run_demo_rejects_invalid_arguments(tmp_path: Path) -> None:
+    model = _smoke_model()
+    with pytest.raises(ValueError, match="num_calibration_batches"):
+        demo.run_demo(model=model, num_calibration_batches=0, output_dir=tmp_path)
+    with pytest.raises(ValueError, match="input_shape"):
+        demo.run_demo(model=model, input_shape=(), output_dir=tmp_path)
+    with pytest.raises(ValueError, match="input_shape"):
+        demo.run_demo(model=model, input_shape=(1, 4, 32, 32), output_dir=tmp_path)
+    with pytest.raises(ValueError, match="image_size"):
+        demo.run_demo(model=model, input_shape=(1, 3, 16, 16), output_dir=tmp_path)
+    # The no-model path validates before building/simplifying anything.
+    with pytest.raises(ValueError, match="num_calibration_batches"):
+        demo.run_demo(num_calibration_batches=0, output_dir=tmp_path)
+
+
+_LABELS = {
+    "base": "INT8_STATIC_QDQ (baseline)",
+    "awq": "INT8_STATIC_QDQ + AWQ",
+    "gptq": "INT8_STATIC_QDQ + GPTQ",
+}
+
+
+def _synthetic_config(name: str, **overrides: object) -> dict:
+    cfg = {
+        "name": name,
+        "label": _LABELS[name],
+        "artifact_bytes": MEASURED_BYTES[name],
+        "onnx_nodes": 204,
+        "bytes_ratio_vs_fp32": MEASURED_BYTES[name] / MEASURED_FP32_BYTES,
+        "fx_nodes_before": 35,
+        "fx_nodes_after": 31,
+        "quantized_layers": 14,
+        "int8_layers": 14,
+        "scheme_counts": {"int8_static_qdq": 14},
+        "awq_events": 0,
+        "awq_target_nodes": 0,
+        "awq_description": None,
+        "gptq_events": 0,
+        "gptq_layers": 0,
+        "gptq_description": None,
+        "onnx_checker_passed": True,
+        "ort_outputs_finite": True,
+        "max_abs_diff": 0.0305899977684021,
+        "mean_abs_diff": 0.012388484552502632,
+        "relative_l2": 0.02956252522620229,
+        "cosine_similarity": 0.9998413324356079,
+        "sqnr_db": 30.585169426542713,
+        "fusion_audit": {},
+        "artifact_path": f"tinyvit_{name}.onnx",
+    }
+    cfg.update(overrides)
+    return cfg
+
+
+def _synthetic_summary(**cfg_overrides: dict) -> dict:
+    return {
+        "model": "TinyViT",
+        "seed": 1301,
+        "model_config": {**_SMOKE_KWARGS, "mlp_dim": 384},
+        "config_variants": ["base", "awq", "gptq"],
+        "input_shape": [1, 3, 32, 32],
+        "calibration_batches": 3,
+        "output_shape": [1, 10],
+        "fp32_baseline_bytes": MEASURED_FP32_BYTES,
+        "fp32_baseline_nodes": 94,
+        "fp32_baseline_path": "tinyvit_fp32.onnx",
+        "configs": {
+            "base": _synthetic_config("base"),
+            "awq": _synthetic_config(
+                "awq",
+                awq_events=1,
+                awq_target_nodes=6,
+                sqnr_db=29.583221323521343,
+                **cfg_overrides.get("awq", {}),
+            ),
+            "gptq": _synthetic_config(
+                "gptq",
+                gptq_events=1,
+                gptq_layers=14,
+                sqnr_db=29.34168978769251,
+                **cfg_overrides.get("gptq", {}),
+            ),
+        },
+    }
+
+
+def test_render_summary_table_reports_measured_fields() -> None:
+    table = demo.render_summary_table(_synthetic_summary())
+    assert table.startswith("| Metric | Value |")
+    assert "| FP32 baseline artifact (bytes) | 1,090,767 |" in table
+    assert "| INT8_STATIC_QDQ (baseline) | 507,725 | 0.465 | 30.59 |" in table
+    assert "| INT8_STATIC_QDQ + AWQ | 510,078 | 0.468 | 29.58 |" in table
+    assert "| INT8_STATIC_QDQ + GPTQ | 507,725 | 0.465 | 29.34 |" in table
+    assert "14 of 14 planned | 0 | 0 (0) | True | True |" in table
+    assert "14 of 14 planned | 1 | 0 (0) | True | True |" in table
+    assert "14 of 14 planned | 0 | 1 (14) | True | True |" in table
+
+    # The FP32-baseline-skipped rendering path (slice-1 convention).
+    summary = _synthetic_summary()
+    summary["fp32_baseline_bytes"] = None
+    for cfg in summary["configs"].values():
+        cfg["bytes_ratio_vs_fp32"] = None
+    skipped = demo.render_summary_table(summary)
+    assert "| FP32 baseline artifact (bytes) | n/a (skipped) |" in skipped
+    assert "n/a (skipped)" in skipped
+
+
+def test_notebook_structure_mirrors_demo_api() -> None:
+    """The notebook must stay a thin, headless-executable wrapper (MKT-1301)."""
+    notebook_path = _ROOT / "examples" / "02_vit_awq_gptq.ipynb"
+    notebook = json.loads(notebook_path.read_text(encoding="utf-8"))
+    assert notebook["nbformat"] == 4
+
+    cells = notebook["cells"]
+    assert 0 < len(cells) <= 8
+    markdown = "\n".join(
+        "".join(cell.get("source", []))
+        for cell in cells
+        if cell.get("cell_type") == "markdown"
+    )
+    code = "\n".join(
+        "".join(cell.get("source", []))
+        for cell in cells
+        if cell.get("cell_type") == "code"
+    )
+    assert (
+        "https://colab.research.google.com/github/athrva98/markat/blob/main/"
+        "examples/02_vit_awq_gptq.ipynb" in markdown
+    )
+    # Honest-scope framing: random init, mechanics demo, no accuracy claim.
+    assert "randomly initialized" in markdown.lower()
+    # Library from PyPI, never an editable/dev install; demo module via clone.
+    assert "!pip install markat" in code
+    assert "pip install -e" not in code
+    assert "from examples.vit_demo import" in code
+    assert "build_model(" in code
+    assert "run_demo(" in code
+    assert "render_summary_table" in code
+    for cell in cells:
+        if cell.get("cell_type") == "code":
+            assert "".join(cell.get("source", [])).strip()
+            # The shipped notebook carries no executed outputs.
+            assert cell.get("outputs") == []

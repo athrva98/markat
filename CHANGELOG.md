@@ -7,6 +7,29 @@ All notable changes to Markat are documented here. This project follows
 ## [Unreleased]
 
 ### Added
+- MKT-1301 slice 2: Colab adoption example for a small ViT under three
+  INT8 configurations. New `examples/vit_demo.py` (`build_model()` /
+  `run_demo()` / `render_summary_table()` / `build_simplification_config()`)
+  builds a randomly initialized TinyViT from plain torch modules
+  (patch-embed conv, class/position embeddings, `MultiheadAttention` +
+  MLP blocks, linear head; no pretrained weights), then simplifies the
+  same seeded model three ways that differ only in Markat's public
+  opt-in flags — static INT8 QDQ baseline, `enable_awq_scaling=True`
+  (MKT-303), `enable_gptq=True` (MKT-302) — exports each artifact,
+  executes it in ONNX Runtime, and reports deterministic observables
+  per configuration (FP32-baseline vs artifact bytes, scheme counts,
+  AWQ/GPTQ event counts from the simplification report, SQNR / max abs
+  diff / cosine vs the original FP32 model captured pre-simplify on
+  seeded synthetic calibration batches). Measured through the shipped
+  notebook path at the defaults (embed 96, depth 3, 32x32/patch 8):
+  FP32 1,592,539 -> base/GPTQ 738,903 bytes (ratio 0.464) and AWQ
+  742,063 (0.466), 20 INT8 layers each, SQNR 31.16 / 36.50 / 35.93 dB,
+  AWQ 1 event (4 groups), GPTQ 1 event (20 layers) — fidelity on seeded
+  synthetic inputs with random weights, not accuracy.
+  `examples/02_vit_awq_gptq.ipynb` is a thin Colab wrapper (library via
+  `pip install markat`, demo module via repo clone);
+  `tests/test_examples_vit_smoke.py` gates the module path and the
+  notebook structure in CI with measured pins (MKT-401 style).
 - MKT-1301 slice 1: Colab adoption example for ResNet-18 INT8. New
   `examples/resnet_int8_demo.py` (`build_model()` / `run_demo()` /
   `render_summary_table()`) builds torchvision ResNet-18 (random weights by
