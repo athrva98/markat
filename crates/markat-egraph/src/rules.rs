@@ -272,6 +272,8 @@ fn sub_self_preserves_dtype(eg: &mut EGraph, cid: usize, x: usize) -> bool {
         result_tag.as_str(),
         "float16" | "bfloat16" | "float32" | "float64"
     ) && result_tag == x_tag
+}
+
 /// Finite range of the floating dtypes a precomputed constant combination is
 /// materialised in: `(largest finite value, smallest positive subnormal)`.
 /// Mirrors `_FLOAT_EXTREMES` in `rules.py`.
@@ -279,8 +281,8 @@ fn float_extremes(tag: &str) -> Option<(f64, f64)> {
     match tag {
         "float16" => Some((65504.0, 5.960464477539063e-08)),
         "bfloat16" => Some((3.3895313892515355e38, 9.183549615799121e-41)),
-        "float32" => Some((3.4028234663852886e38, 1.401298464324817e-45)),
-        "float64" => Some((1.7976931348623157e308, 4.9406564584124654e-324)),
+        "float32" => Some((f32::MAX as f64, f32::from_bits(1) as f64)),
+        "float64" => Some((f64::MAX, f64::from_bits(1))),
         "float8_e4m3fn" => Some((448.0, 0.001953125)),
         "float8_e5m2" => Some((57344.0, 1.52587890625e-05)),
         _ => None,
