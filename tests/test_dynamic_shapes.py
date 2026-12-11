@@ -499,11 +499,13 @@ def test_trace_fallback_forwards_dynamic_shapes(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr(ingest_mod, "MarkatTracer", _BrokenTracer)
     monkeypatch.setattr(ingest_mod.torch.export, "export", _spy)
 
-    gm = ingest_model(
-        model,
-        example_inputs=(example,),
-        dynamic_shapes={"x": {0: batch}},
-    )
+    # MKT-1307 F1: the deliberate trace failure must surface as a warning.
+    with pytest.warns(RuntimeWarning, match="falling back to torch.export"):
+        gm = ingest_model(
+            model,
+            example_inputs=(example,),
+            dynamic_shapes={"x": {0: batch}},
+        )
     assert captured["dynamic_shapes"] == {"x": {0: batch}}
 
     with torch.no_grad():

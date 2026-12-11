@@ -53,7 +53,10 @@ def _simplify(model: nn.Module, inputs: tuple[object, ...], backend):
         quantization=QuantizationConfig(enabled=False),
         target_backend=backend,
     )
-    return markat.simplify(model, example_inputs=inputs, config=config)
+    # MKT-1307 F1: cond/scan forwards cannot symbolic-trace, so ingest takes
+    # the torch.export fallback; pin that expected warning here.
+    with pytest.warns(RuntimeWarning, match="falling back to torch.export"):
+        return markat.simplify(model, example_inputs=inputs, config=config)
 
 
 def test_backend_profiles_declare_if_and_scan_policy() -> None:
