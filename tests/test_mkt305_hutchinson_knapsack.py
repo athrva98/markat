@@ -103,7 +103,8 @@ def test_profiler_diagonal_downstream_sensitivity_is_exact() -> None:
     torch.manual_seed(300)
     gm = _diag_gm()
     batches = [(torch.randn(3, 4),)]
-    profile = CalibrationProfiler().collect_layer_activations_and_sensitivity(gm, batches)
+    profile = CalibrationProfiler(sensitivity_estimator="hutchinson")
+    profile = profile.collect_layer_activations_and_sensitivity(gm, batches)
 
     first = profile.layer_stats["0"]
     # J = diag(1,2,3,4) from h_0 to y: Omega = Tr(J^T J)/d_h = 30/4 = 7.5.
@@ -119,7 +120,8 @@ def test_profiler_weighted_task_channels() -> None:
     torch.manual_seed(301)
     gm = _diag_gm()
     batches = [(torch.randn(3, 4),)]
-    profile = CalibrationProfiler().collect_layer_activations_and_sensitivity(
+    profile = CalibrationProfiler(sensitivity_estimator="hutchinson")
+    profile = profile.collect_layer_activations_and_sensitivity(
         gm, batches, output_channel_weights=[0.0, 1.0, 0.0, 0.0]
     )
     first = profile.layer_stats["0"]
@@ -138,8 +140,8 @@ def test_profiler_hutchinson_seeded_reproducibility_and_validation() -> None:
     gm = fx.symbolic_trace(model)
     batches = [(torch.randn(3, 6),)]
 
-    prof_a = CalibrationProfiler().collect_layer_activations_and_sensitivity(gm, batches)
-    prof_b = CalibrationProfiler().collect_layer_activations_and_sensitivity(gm, batches)
+    prof_a = CalibrationProfiler(sensitivity_estimator="hutchinson").collect_layer_activations_and_sensitivity(gm, batches)
+    prof_b = CalibrationProfiler(sensitivity_estimator="hutchinson").collect_layer_activations_and_sensitivity(gm, batches)
     assert prof_a.layer_stats["0"].task_jacobian_trace == (
         prof_b.layer_stats["0"].task_jacobian_trace
     )
@@ -147,20 +149,42 @@ def test_profiler_hutchinson_seeded_reproducibility_and_validation() -> None:
         prof_b.layer_stats["0"].amplification_factor
     )
 
-    prof_c = CalibrationProfiler(hutchinson_seed=999).collect_layer_activations_and_sensitivity(
+    prof_c = CalibrationProfiler(sensitivity_estimator="hutchinson", hutchinson_seed=999).collect_layer_activations_and_sensitivity(
         gm, batches
     )
     assert prof_c.layer_stats["0"].task_jacobian_trace != (
         prof_a.layer_stats["0"].task_jacobian_trace
     )
 
-    single = CalibrationProfiler(hutchinson_probes=1).collect_layer_activations_and_sensitivity(
+    single = CalibrationProfiler(sensitivity_estimator="hutchinson", hutchinson_probes=1).collect_layer_activations_and_sensitivity(
         gm, batches
     )
     assert single.layer_stats["0"].task_jacobian_trace > 0.0
 
     with pytest.raises(ValueError, match="hutchinson_probes"):
         CalibrationProfiler(hutchinson_probes=0)
+    with pytest.raises(ValueError, match="sensitivity_estimator"):
+        CalibrationProfiler(sensitivity_estimator="bogus")
+
+
+def test_profiler_default_legacy_estimator_unchanged() -> None:
+    # Default estimator is the legacy single Gaussian draw (seed 1337):
+    # on the diagonal fixture its amp is the analytic ratio for that draw,
+    # and no Hutchinson trace is recorded.
+    torch.manual_seed(305)
+    gm = _diag_gm()
+    batches = [(torch.randn(3, 4),)]
+    profile = CalibrationProfiler().collect_layer_activations_and_sensitivity(gm, batches)
+    gen = torch.Generator(device="cpu").manual_seed(1337)
+    draw = torch.randn((3, 4), generator=gen, dtype=torch.float32)
+    scales = torch.tensor([1.0, 2.0, 3.0, 4.0])
+    expected_amp = math.sqrt(
+        float((draw * scales).pow(2).sum()) / float(draw.pow(2).sum())
+    )
+    assert profile.layer_stats["0"].amplification_factor == pytest.approx(
+        expected_amp, rel=2e-3
+    )
+    assert profile.layer_stats["0"].task_jacobian_trace == 0.0
 
 
 def test_profiler_sensitivity_non_tensor_probe_falls_back() -> None:
@@ -178,7 +202,8 @@ def test_profiler_sensitivity_non_tensor_probe_falls_back() -> None:
         return original_forward(x)
 
     mod.forward = flaky  # type: ignore[method-assign]
-    profile = CalibrationProfiler().collect_layer_activations_and_sensitivity(gm, batches)
+    profile = CalibrationProfiler(sensitivity_estimator="hutchinson")
+    profile = profile.collect_layer_activations_and_sensitivity(gm, batches)
     assert profile.layer_stats["0"].amplification_factor == 1.0
     assert profile.layer_stats["0"].task_jacobian_trace == 0.0
 
@@ -199,7 +224,8 @@ def test_profiler_sensitivity_hook_bypass_falls_back() -> None:
         return original_forward(x)
 
     mod.forward = flaky  # type: ignore[method-assign]
-    profile = CalibrationProfiler().collect_layer_activations_and_sensitivity(gm, batches)
+    profile = CalibrationProfiler(sensitivity_estimator="hutchinson")
+    profile = profile.collect_layer_activations_and_sensitivity(gm, batches)
     assert profile.layer_stats["0"].amplification_factor == 1.0
     assert profile.layer_stats["0"].task_jacobian_trace == 0.0
 
@@ -399,7 +425,8 @@ def test_conv_vit_head_dual_mode_acceptance() -> None:
     x = torch.randn(2, 3, 8, 8)
     batches = [(x,)]
     gm = fx.symbolic_trace(model)
-    profile = CalibrationProfiler().collect_layer_activations_and_sensitivity(gm, batches)
+    profile = CalibrationProfiler(sensitivity_estimator="hutchinson")
+    profile = profile.collect_layer_activations_and_sensitivity(gm, batches)
     assert set(profile.layer_stats) == {"conv", "mlp_fc1", "mlp_fc2", "head"}
     for stats in profile.layer_stats.values():
         assert stats.task_jacobian_trace >= 0.0
@@ -484,6 +511,7 @@ def test_default_config_planner_mode_snapshot() -> None:
     config = QuantizationConfig()
     assert config.planner_mode == "meet_quality_maximize_speed"
     assert config.max_latency_ms is None
+    assert config.sensitivity_estimator == "legacy"
 
 
 def test_run_mixed_rejects_invalid_mode_and_latency_budget() -> None:
@@ -623,3 +651,43 @@ def test_simplify_latency_mode_end_to_end() -> None:
         model, example_inputs=x, calibration_data=[x], config=latency_cfg(1e-9)
     )
     assert tight.quantization_map["fc"].scheme == QuantScheme.INT8_WEIGHT_ONLY
+
+
+def test_guardrail_fallback_when_no_safer_candidate() -> None:
+    # Zero measured distortion (amp = 0 in hand-built stats) makes every
+    # candidate's distortion 0, so the guardrail's safer pool is empty and
+    # the FP32 fallback path (within slack) must fire.
+    torch.manual_seed(323)
+    gm = fx.symbolic_trace(nn.Sequential(nn.Linear(16, 8)).eval())
+    x = torch.randn(8, 16)
+    with torch.no_grad():
+        ref = gm(x)
+    from markat.calibration.profiler import CalibrationProfile, LayerActivationStats
+
+    stats = LayerActivationStats(
+        sample_inputs=x,
+        output_energy=1.0,
+        amplification_factor=0.0,
+        max_abs_activation=float(x.abs().max()),
+        percentile_999_abs=float(x.abs().flatten().quantile(0.999)),
+        min_activation=float(x.min()),
+        max_activation=float(x.max()),
+        outlier_ratio=1.0,
+    )
+    profile = CalibrationProfile(layer_stats={"0": stats}, reference_outputs=[ref])
+    config = QuantizationConfig(
+        candidate_schemes=[QuantScheme.FP32, QuantScheme.INT8_DYNAMIC],
+        min_sqnr_db=0.0,
+        max_relative_l2_error=10.0,
+        verify_end_to_end=True,
+        enable_smoothquant=False,
+        protected_module_patterns=[],
+        min_weight_elements=0,
+    )
+    run_mixed_precision_quantization(
+        gm,
+        config,
+        profile=profile,
+        verification_batches=[(x * 100.0,)],
+    )
+    assert type(gm.get_submodule("0")) is nn.Linear

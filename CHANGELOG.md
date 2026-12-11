@@ -84,13 +84,20 @@ All notable changes to Markat are documented here. This project follows
 ### Added
 - MKT-305 Hutchinson task-Jacobian trace estimator and dual-mode knapsack
   (`src/markat/calibration/profiler.py`, `src/markat/quantization/planner.py`):
-  layer sensitivity now averages 8 seeded Rademacher finite-difference
+  opt-in `sensitivity_estimator="hutchinson"` (profiler and
+  `QuantizationConfig`) averages 8 seeded Rademacher finite-difference
   probes (fresh `Generator(1337)` per layer by default; `CalibrationProfiler`
   takes `hutchinson_probes`/`hutchinson_seed`) instead of one Gaussian draw,
   estimating `Omega = (1/d_h) Tr(J^T W_task J)` with `W_task = diag(w^2)` from
   the existing `output_channel_weights` surface (identity by default) and
   `amplification_factor = sqrt(Omega)`, also stored as
-  `LayerActivationStats.task_jacobian_trace`. The planner gains opt-in
+  `LayerActivationStats.task_jacobian_trace`. The default `"legacy"`
+  estimator is byte-identical to the historical single-draw path: making
+  Hutchinson the default repriced one base-arm layer of
+  `rotation_fwht_nonlinear` in the MKT-301 acceptance fixture (legacy amp
+  0.00235 vs exact-basis 0.00378 on `blocks.0.fc1`; base SQNR 34.7 -> 45.0 dB,
+  rotated arm unchanged), collapsing the measured rotation delta, so the
+  estimator is opt-in until that acceptance is re-baselined. The planner gains opt-in
   `meet_latency_maximize_quality` mode (`QuantizationConfig.planner_mode` /
   `max_latency_ms`): an exact Pareto DP minimises total distortion subject
   to a hard cap on deterministic roofline latency, where the declared

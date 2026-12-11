@@ -553,10 +553,14 @@ class CalibrationProfiler:
     grid; select ``MSE_GRID``/``ENTROPY_KL`` per model family to drive the
     static quantizer grids with optimized clips).
 
-    Layer sensitivities use the MKT-305 Hutchinson Rademacher estimator
-    (``hutchinson_probes`` probes, default 8, seeded by
-    ``hutchinson_seed``): seeded finite-difference perturbations of the
-    layer output estimate ``Omega = (1/d_h) Tr(J^T W_task J)`` and
+    Layer sensitivities use the legacy single-draw Gaussian perturbation
+    by default (``sensitivity_estimator="legacy"``), preserving the
+    historical ``amplification_factor`` decisions exactly. Select
+    ``sensitivity_estimator="hutchinson"`` for the MKT-305 Hutchinson
+    Rademacher estimator (``hutchinson_probes`` probes, default 8, seeded
+    by ``hutchinson_seed``): seeded finite-difference perturbations of
+    the layer output estimate ``Omega = (1/d_h) Tr(J^T W_task J)`` stored
+    in ``task_jacobian_trace``, with
     ``amplification_factor = sqrt(Omega)``.
     """
 
@@ -567,17 +571,21 @@ class CalibrationProfiler:
         calibrator: ActivationCalibrator = ActivationCalibrator.PERCENTILE,
         num_bins: int = 2048,
         collect_hessian: bool = False,
+        sensitivity_estimator: str = "legacy",
         hutchinson_probes: int = 8,
         hutchinson_seed: int = 1337,
     ) -> None:
         if not isinstance(calibrator, ActivationCalibrator):
             raise TypeError("calibrator must be an ActivationCalibrator")
+        if sensitivity_estimator not in ("legacy", "hutchinson"):
+            raise ValueError("sensitivity_estimator must be 'legacy' or 'hutchinson'")
         if hutchinson_probes < 1:
             raise ValueError("hutchinson_probes must be >= 1")
         self.max_tokens_per_layer = max_tokens_per_layer
         self.max_conv_samples = max_conv_samples
         self.calibrator = calibrator
         self.num_bins = num_bins
+        self.sensitivity_estimator = sensitivity_estimator
         self.hutchinson_probes = hutchinson_probes
         self.hutchinson_seed = hutchinson_seed
         # Hessian accumulation is opt-in: a float64 gram costs O(C^2)
@@ -775,7 +783,7 @@ class CalibrationProfiler:
 
             amp = 1.0
             task_trace = 0.0
-            if base_out is not None:
+            if base_out is not None and self.sensitivity_estimator == "hutchinson":
                 # MKT-305: Hutchinson Rademacher trace estimator. Each probe
                 # injects eps * v (v entries +-1) at this layer's output via
                 # a forward hook and finite-differences the task output,
@@ -826,6 +834,38 @@ class CalibrationProfiler:
                 except Exception:
                     amp = 1.0
                     task_trace = 0.0
+                finally:
+                    ph.remove()
+            elif base_out is not None:
+                # Legacy single-draw estimator (default): one Gaussian
+                # perturbation seeded 1337 per hook, exactly as pre-MKT-305,
+                # so default amplification factors are unchanged.
+                noise_norm_sq = 0.0
+
+                def _perturb_hook(_m: nn.Module, _i: Any, o: torch.Tensor) -> torch.Tensor:
+                    nonlocal noise_norm_sq
+                    eps_scale = max(float(o.detach().float().std().item()) * 1e-3, 1e-4)
+                    gen = torch.Generator(device="cpu").manual_seed(1337)
+                    delta = (
+                        torch.randn(o.shape, generator=gen, dtype=torch.float32).to(o.device)
+                        * eps_scale
+                    )
+                    noise_norm_sq = float(delta.pow(2).sum().item())
+                    return o + delta.to(o.dtype)
+
+                ph = mod.register_forward_hook(_perturb_hook)
+                try:
+                    with torch.no_grad():
+                        pert_raw = gm(*first_batch)
+                    pert_t = _extract_primary_tensor(pert_raw)
+                    if pert_t is not None and noise_norm_sq > 0:
+                        diff = pert_t.float() - base_out
+                        if chan_w_tensor is not None:
+                            diff = diff * chan_w_tensor
+                        out_diff_sq = float(diff.pow(2).sum().item())
+                        amp = (out_diff_sq / noise_norm_sq) ** 0.5
+                except Exception:
+                    amp = 1.0
                 finally:
                     ph.remove()
 

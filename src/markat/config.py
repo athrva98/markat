@@ -189,6 +189,10 @@ class QuantizationConfig:
     # ``quantization/planner.py`` ``_roofline_latency_ms``).
     planner_mode: str = "meet_quality_maximize_speed"
     max_latency_ms: float | None = None
+    # MKT-305: "legacy" keeps the historical single-draw sensitivity amp
+    # (default decisions unchanged); "hutchinson" prices layers with the
+    # K-probe trace estimator stored in ``task_jacobian_trace``.
+    sensitivity_estimator: str = "legacy"
     verify_end_to_end: bool = True
 
 
