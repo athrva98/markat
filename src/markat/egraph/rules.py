@@ -356,6 +356,48 @@ def _dtype_tag(dtype: Any) -> str:
     return tag[len("torch.") :] if tag.startswith("torch.") else tag
 
 
+def _known_dtype_tag(dtype: Any) -> str:
+    """Dtype tag for a possibly-missing dtype; missing maps to ``""``."""
+    if dtype is None:
+        return ""
+    return _dtype_tag(dtype)
+
+
+#: Floating dtype tags for which ``sub_self`` may fold (MKT-1302 audit):
+#: its replacement scalar is the Python float ``0.0``, which a floating
+#: operand's downstream operations absorb without promotion, while an
+#: integral operand would be promoted to float32 by that emitted float.
+_FLOAT_DTYPES = frozenset({"float16", "bfloat16", "float32", "float64"})
+
+
+def _identity_preserves_dtype(eg: Any, cid: int, x: int) -> bool:
+    """Whether eliding ``x <op> const`` keeps x's shape and dtype (MKT-1302).
+
+    The lifter stamps Python scalars as float32 constants regardless of the
+    literal kind, but stamps every operation result with the propagated
+    result dtype, which already encodes torch's promotion semantics
+    (including weak Python/0-dim scalars). The fold is therefore sound
+    exactly when the result tag equals the tensor operand's tag; a
+    recomputation from the constant's tag would refuse sound folds (int32
+    tensor + Python int 0, stamped float32, stays int32). Missing/empty
+    tags refuse, matching the MKT-237 unknown-dtype discipline.
+    """
+    result_tag = _known_dtype_tag(eg.classes[cid].meta.dtype)
+    x_tag = _known_dtype_tag(eg.classes[x].meta.dtype)
+    return (
+        bool(result_tag)
+        and result_tag == x_tag
+        and eg.classes[x].meta.shape == eg.classes[cid].meta.shape
+    )
+
+
+def _sub_self_preserves_dtype(eg: Any, cid: int, x: int) -> bool:
+    """Whether folding ``x - x`` to a Python float scalar is dtype-safe."""
+    result_tag = _known_dtype_tag(eg.classes[cid].meta.dtype)
+    x_tag = _known_dtype_tag(eg.classes[x].meta.dtype)
+    return result_tag in _FLOAT_DTYPES and result_tag == x_tag
+
+
 # -- MKT-205: contraction, concat, slice, and conv algebraic helpers ----------
 
 #: ``slice`` e-node guard value: 1 marks a slice whose base is a single-use
@@ -786,13 +828,18 @@ def build_standard_rules() -> list[RewriteRule]:
     rules: list[RewriteRule] = []
 
     # 1. Additive & Multiplicative Identities / Annihilation
+    # MKT-1302: every fold that returns x requires the dtype-preserving
+    # guard (result tag == x tag, both known, shapes equal). Without it,
+    # int32 + 0.0 elided the op and silently dropped torch's float32
+    # promotion. div_one gains the shape half of the guard it lacked.
+    # sub_self folds only for floating scalars (see _FLOAT_DTYPES).
     rules.append(
         RewriteRule(
             name="add_zero_right",
             lhs=PatOp("add", (X, Y)),
             apply_fn=lambda eg, cid, s: s["x"]
             if _is_scalar_close(eg.classes[s["y"]].meta, 0.0)
-            and eg.classes[s["x"]].meta.shape == eg.classes[cid].meta.shape
+            and _identity_preserves_dtype(eg, cid, s["x"])
             else None,
         )
     )
@@ -802,7 +849,7 @@ def build_standard_rules() -> list[RewriteRule]:
             lhs=PatOp("add", (Y, X)),
             apply_fn=lambda eg, cid, s: s["x"]
             if _is_scalar_close(eg.classes[s["y"]].meta, 0.0)
-            and eg.classes[s["x"]].meta.shape == eg.classes[cid].meta.shape
+            and _identity_preserves_dtype(eg, cid, s["x"])
             else None,
         )
     )
@@ -812,7 +859,7 @@ def build_standard_rules() -> list[RewriteRule]:
             lhs=PatOp("sub", (X, Y)),
             apply_fn=lambda eg, cid, s: s["x"]
             if _is_scalar_close(eg.classes[s["y"]].meta, 0.0)
-            and eg.classes[s["x"]].meta.shape == eg.classes[cid].meta.shape
+            and _identity_preserves_dtype(eg, cid, s["x"])
             else None,
         )
     )
@@ -825,6 +872,7 @@ def build_standard_rules() -> list[RewriteRule]:
                 ClassMeta(shape=eg.classes[cid].meta.shape, is_const=True, scalar_val=0.0),
             )
             if eg.classes[cid].meta.shape == ()
+            and _sub_self_preserves_dtype(eg, cid, s["x"])
             else None,
         )
     )
@@ -834,7 +882,7 @@ def build_standard_rules() -> list[RewriteRule]:
             lhs=PatOp("mul", (X, Y)),
             apply_fn=lambda eg, cid, s: s["x"]
             if _is_scalar_close(eg.classes[s["y"]].meta, 1.0)
-            and eg.classes[s["x"]].meta.shape == eg.classes[cid].meta.shape
+            and _identity_preserves_dtype(eg, cid, s["x"])
             else None,
         )
     )
@@ -844,7 +892,7 @@ def build_standard_rules() -> list[RewriteRule]:
             lhs=PatOp("mul", (Y, X)),
             apply_fn=lambda eg, cid, s: s["x"]
             if _is_scalar_close(eg.classes[s["y"]].meta, 1.0)
-            and eg.classes[s["x"]].meta.shape == eg.classes[cid].meta.shape
+            and _identity_preserves_dtype(eg, cid, s["x"])
             else None,
         )
     )
@@ -854,6 +902,7 @@ def build_standard_rules() -> list[RewriteRule]:
             lhs=PatOp("div", (X, Y)),
             apply_fn=lambda eg, cid, s: s["x"]
             if _is_scalar_close(eg.classes[s["y"]].meta, 1.0)
+            and _identity_preserves_dtype(eg, cid, s["x"])
             else None,
         )
     )

@@ -696,6 +696,113 @@ def multiplicative_identities(eg: Any) -> None:
     eg.add(ENode("div", (x, one)), ClassMeta(shape=(4, 8), dtype=torch.float32))
 
 
+@scenario(
+    [
+        "add_zero_right",
+        "add_zero_left",
+        "sub_zero",
+        "mul_one_right",
+        "mul_one_left",
+        "div_one",
+    ]
+)
+def identity_rules_refuse_dtype_promotion(eg: Any) -> None:
+    # MKT-1302: int32 tensor + float32 constant promotes every identity
+    # result to float32, so none of the identity rules may elide the op.
+    x = _typed_leaf(eg, "x", (4, 8), torch.int32)
+    zero = _typed_leaf(
+        eg, "zero", (), torch.float32, const=True, scalar_val=0.0
+    )
+    one = _typed_leaf(eg, "one", (), torch.float32, const=True, scalar_val=1.0)
+    eg.add(ENode("add", (x, zero)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+    eg.add(ENode("add", (zero, x)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+    eg.add(ENode("sub", (x, zero)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+    eg.add(ENode("mul", (x, one)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+    eg.add(ENode("mul", (one, x)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+    eg.add(ENode("div", (x, one)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+
+
+@scenario(
+    [
+        "add_zero_right",
+        "add_zero_left",
+        "sub_zero",
+        "mul_one_right",
+        "mul_one_left",
+        "div_one",
+    ]
+)
+def identity_rules_fire_when_result_dtype_matches_tensor(eg: Any) -> None:
+    # The constants keep the float32 stamp the lifter gives Python scalars;
+    # the propagated result dtype equals the tensor dtype (int32 + Python
+    # int, float64 + Python float), so the folds are dtype-preserving.
+    zero = _typed_leaf(
+        eg, "zero", (), torch.float32, const=True, scalar_val=0.0
+    )
+    one = _typed_leaf(eg, "one", (), torch.float32, const=True, scalar_val=1.0)
+    xi = _typed_leaf(eg, "xi", (4, 8), torch.int32)
+    eg.add(ENode("add", (xi, zero)), ClassMeta(shape=(4, 8), dtype=torch.int32))
+    eg.add(ENode("add", (zero, xi)), ClassMeta(shape=(4, 8), dtype=torch.int32))
+    eg.add(ENode("sub", (xi, zero)), ClassMeta(shape=(4, 8), dtype=torch.int32))
+    eg.add(ENode("mul", (xi, one)), ClassMeta(shape=(4, 8), dtype=torch.int32))
+    eg.add(ENode("mul", (one, xi)), ClassMeta(shape=(4, 8), dtype=torch.int32))
+    xf = _typed_leaf(eg, "xf", (4, 8), torch.float32)
+    eg.add(ENode("add", (xf, zero)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+    eg.add(ENode("mul", (xf, one)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+    eg.add(ENode("div", (xf, one)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+    xd = _typed_leaf(eg, "xd", (4, 8), torch.float64)
+    eg.add(ENode("add", (xd, zero)), ClassMeta(shape=(4, 8), dtype=torch.float64))
+    eg.add(ENode("div", (xd, one)), ClassMeta(shape=(4, 8), dtype=torch.float64))
+
+
+@scenario(
+    [
+        "add_zero_right",
+        "add_zero_left",
+        "sub_zero",
+        "mul_one_right",
+        "mul_one_left",
+        "div_one",
+    ]
+)
+def identity_rules_refuse_unknown_dtypes(eg: Any) -> None:
+    # Missing/empty dtype on either side refuses in both engines.
+    zero = _typed_leaf(
+        eg, "zero", (), torch.float32, const=True, scalar_val=0.0
+    )
+    one = _typed_leaf(eg, "one", (), torch.float32, const=True, scalar_val=1.0)
+    x_none = _typed_leaf(eg, "x_none", (4, 8), "")
+    eg.add(ENode("add", (x_none, zero)), ClassMeta(shape=(4, 8), dtype=""))
+    eg.add(ENode("add", (zero, x_none)), ClassMeta(shape=(4, 8), dtype=""))
+    eg.add(ENode("sub", (x_none, zero)), ClassMeta(shape=(4, 8), dtype=""))
+    eg.add(ENode("mul", (x_none, one)), ClassMeta(shape=(4, 8), dtype=""))
+    eg.add(ENode("mul", (one, x_none)), ClassMeta(shape=(4, 8), dtype=""))
+    eg.add(ENode("div", (x_none, one)), ClassMeta(shape=(4, 8), dtype=""))
+    x_int = _typed_leaf(eg, "x_int", (4, 8), torch.int32)
+    eg.add(ENode("add", (x_int, zero)), ClassMeta(shape=(4, 8), dtype=""))
+    x_float = _typed_leaf(eg, "x_float", (4, 8), torch.float32)
+    eg.add(
+        ENode("mul", (x_float, one)),
+        ClassMeta(shape=(4, 8), dtype=""),
+    )
+    x_empty = _typed_leaf(eg, "x_empty", (4, 8), "")
+    eg.add(ENode("div", (x_empty, one)), ClassMeta(shape=(4, 8), dtype=""))
+
+
+@scenario(["sub_self"])
+def sub_self_dtype_guard(eg: Any) -> None:
+    # sub_self folds only for floating scalars: the emitted Python float
+    # 0.0 would promote an integral scalar downstream (MKT-1302 audit).
+    xf = _typed_leaf(eg, "xf", (), torch.float32, scalar_val=2.0)
+    eg.add(ENode("sub", (xf, xf)), ClassMeta(shape=(), dtype=torch.float32))
+    xd = _typed_leaf(eg, "xd", (), torch.float64, scalar_val=2.0)
+    eg.add(ENode("sub", (xd, xd)), ClassMeta(shape=(), dtype=torch.float64))
+    xi = _typed_leaf(eg, "xi", (), torch.int32, scalar_val=2.0)
+    eg.add(ENode("sub", (xi, xi)), ClassMeta(shape=(), dtype=torch.int32))
+    xn = _typed_leaf(eg, "xn", (), "", scalar_val=2.0)
+    eg.add(ENode("sub", (xn, xn)), ClassMeta(shape=(), dtype=""))
+
+
 @scenario(["sub_self"])
 def sub_self_scalar(eg: Any) -> None:
     x = eg.add(
