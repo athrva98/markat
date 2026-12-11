@@ -148,21 +148,23 @@ class _Fp16OverflowFold(nn.Module):
         return (x * self.c1) * self.c2
 
 
-def test_simplify_completes_when_simplified_output_overflows_fp16() -> None:
-    """Folding 300*300 in fp16 overflows to inf; fidelity must report, not crash.
-
-    The simplified output itself is preserved (still inf everywhere) --
-    only the metric computation is guarded, nothing is clamped.
+def test_simplify_preserves_finite_fp16_chain() -> None:
+    """MKT-1303 refuses the fp16-overflowing 300*300 product fold, so the
+    chain stays sequential: the simplified output is finite and matches the
+    reference exactly, and fidelity reports the 120 dB exact-match cap
+    instead of the overflow sentinel (the sentinel path itself is pinned
+    by the unit cases above).
     """
     x = torch.tensor([[0.1, 0.2]], dtype=torch.float16)
     config = markat.SimplificationConfig(
         quantization=markat.QuantizationConfig(enabled=False)
     )
-    gm, report = markat.simplify(_Fp16OverflowFold().eval(), example_inputs=x, config=config)
+    model = _Fp16OverflowFold().eval()
+    gm, report = markat.simplify(model, example_inputs=x, config=config)
 
     assert report is not None
     assert report.fidelity is not None
-    assert report.fidelity.sqnr_db == float("-inf")
+    assert report.fidelity.sqnr_db == 120.0
     with torch.no_grad():
         out = gm(x)
-    assert torch.isinf(out).all().item()
+    assert torch.equal(out, model(x))
