@@ -50,6 +50,20 @@ All notable changes to Markat are documented here. This project follows
   structure in CI with measured parity pins.
 
 ### Fixed
+- MKT-1304: `FidelityMetrics.compute` no longer crashes `simplify()` when the
+  simplified output overflows to inf. A non-finite diff made
+  `ref_norm / diff_norm` exactly 0.0, so `math.log10` raised
+  `ValueError: math domain error` (reproduced by folding an fp16
+  `(x * 300) * 300`, whose simplified output is inf while the reference is
+  finite); NaN diffs and infinite/NaN reference norms instead leaked a NaN
+  SQNR, which downstream `< floor` comparisons silently pass. The metric now
+  reports the existing `-inf` failure sentinel for a zero or NaN SQNR ratio
+  (with relative L2 reported as inf and cosine as 0.0), so the comparisons
+  fail closed; the 120 dB exact-match cap, the 0 dB zero-reference convention,
+  and the finite-ratio formula are unchanged, and simplified outputs are
+  never clamped. Pinned in `tests/test_report.py` (unit cases for inf/NaN
+  diffs, inf/NaN references, and both-inf, plus an end-to-end fp16-overflow
+  simplification that completes with inf output preserved).
 - MKT-239: ConvNeXt-Tiny no longer exports a 2x-slower ORT-CPU artifact
   after simplification (measured baseline 34.5 ms -> simplified 67.9 ms at
   114.8 MB -> 30.2 MB; reproduction on the MKT-401 host protocol measured
