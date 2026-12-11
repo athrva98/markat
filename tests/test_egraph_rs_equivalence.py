@@ -1665,6 +1665,180 @@ def test_const_cancel_end_to_end_float_pair_stays(monkeypatch: pytest.MonkeyPatc
         assert arith.count("sub") == 1, name
 
 
+# ---------------------------------------------------------------------------
+# Signed-zero identity rules (MKT-1306)
+# ---------------------------------------------------------------------------
+#
+# ``x + (+0.0)`` flips a -0.0 input to +0.0 while ``x + (-0.0)`` is exact;
+# dually ``x - (+0.0)`` is exact and ``x - (-0.0)`` flips. ``x * 1`` and
+# ``x / 1`` preserve the sign of zero. Both engines must encode the same
+# sign logic: only the exact spelling fires.
+
+
+@pytest.mark.parametrize("engine_name", ENGINE_NAMES)
+@pytest.mark.parametrize(
+    "rule_name,op,const_first,scalar_value,should_fire",
+    [
+        ("add_zero_right", "add", False, 0.0, False),
+        ("add_zero_right", "add", False, -0.0, True),
+        ("add_zero_left", "add", True, 0.0, False),
+        ("add_zero_left", "add", True, -0.0, True),
+        ("sub_zero", "sub", False, 0.0, True),
+        ("sub_zero", "sub", False, -0.0, False),
+        ("mul_one_right", "mul", False, 1.0, True),
+        ("mul_one_left", "mul", True, 1.0, True),
+        ("div_one", "div", False, 1.0, True),
+    ],
+)
+def test_signed_zero_identity_rules_both_engines(
+    engine_name, rule_name, op, const_first, scalar_value, should_fire
+) -> None:
+    eg = _engine(engine_name)
+    x = _leaf(eg, "x", (4, 8))
+    const = _scalar(eg, scalar_value)
+    args = (const, x) if const_first else (x, const)
+    node = eg.add(
+        ENode(op, args), ClassMeta(shape=(4, 8), dtype=torch.float32)
+    )
+
+    triggered = eg.saturate([RULES[rule_name]], max_iterations=1)
+
+    assert (rule_name in triggered) is should_fire, (engine_name, rule_name, scalar_value)
+    assert (eg.find(node) == eg.find(x)) is should_fire, (
+        engine_name,
+        rule_name,
+        scalar_value,
+    )
+
+
+@pytest.mark.parametrize("engine_name", ENGINE_NAMES)
+def test_signed_zero_scalars_do_not_hashcons_together(engine_name) -> None:
+    # -0.0 == 0.0 in Python and in Rust ``f64`` equality, so the scalar
+    # e-nodes need sign-aware identity; otherwise the first zero added
+    # decides the sign for both spellings and ``x + 0.0`` can be elided
+    # through a ``-0.0`` scalar class.
+    eg = _engine(engine_name)
+    x = _leaf(eg, "x", (4, 8))
+    y = _leaf(eg, "y", (4, 8))
+    neg_zero = _scalar(eg, -0.0)
+    pos_zero = _scalar(eg, 0.0)
+    assert eg.find(neg_zero) != eg.find(pos_zero), engine_name
+    add_pos = eg.add(
+        ENode("add", (x, pos_zero)), ClassMeta(shape=(4, 8), dtype=torch.float32)
+    )
+    add_neg = eg.add(
+        ENode("add", (y, neg_zero)), ClassMeta(shape=(4, 8), dtype=torch.float32)
+    )
+
+    triggered = eg.saturate([RULES["add_zero_right"]], max_iterations=1)
+
+    assert "add_zero_right" in triggered, engine_name
+    assert eg.find(add_neg) == eg.find(y), engine_name
+    assert eg.find(add_pos) != eg.find(x), engine_name
+
+
+@pytest.mark.parametrize("engine_name", ENGINE_NAMES)
+@pytest.mark.parametrize(
+    "rule_name,op",
+    [
+        ("add_zero_right", "add"),
+        ("sub_zero", "sub"),
+        ("mul_one_right", "mul"),
+        ("div_one", "div"),
+    ],
+)
+def test_signed_zero_identity_rules_refuse_complex(engine_name, rule_name, op) -> None:
+    # torch complex arithmetic does not preserve component zero signs for
+    # these constants, so the rules must not fire on complex classes. The
+    # add/sub constants use the sign that would be exact for real floats.
+    eg = _engine(engine_name)
+    x = eg.add(
+        ENode("leaf", (), ("x",)),
+        ClassMeta(shape=(4, 8), dtype=torch.complex64),
+    )
+    scalar_value = -0.0 if op == "add" else (0.0 if op == "sub" else 1.0)
+    const = eg.add(
+        ENode("scalar", (), (scalar_value,)),
+        ClassMeta(shape=(), dtype=torch.complex64, is_const=True, scalar_val=scalar_value),
+    )
+    node = eg.add(
+        ENode(op, (x, const)), ClassMeta(shape=(4, 8), dtype=torch.complex64)
+    )
+
+    triggered = eg.saturate([RULES[rule_name]], max_iterations=1)
+
+    assert rule_name not in triggered, (engine_name, rule_name)
+    assert eg.find(node) != eg.find(x), (engine_name, rule_name)
+
+
+class _SignedZeroAddPosModel(nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x + 0.0
+
+
+class _SignedZeroAddNegModel(nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x + -0.0
+
+
+class _SignedZeroSubPosModel(nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x - 0.0
+
+
+class _SignedZeroSubNegModel(nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x - -0.0
+
+
+def _run_signed_zero_pass_runner(
+    monkeypatch: pytest.MonkeyPatch, engine_name: str, model: nn.Module
+):
+    monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
+    monkeypatch.setenv("MARKAT_EGRAPH", "python" if engine_name == "python" else "rust")
+    sample = torch.tensor([-0.0, 0.0, 1.0, -1.0])
+    gm = fx.symbolic_trace(model.eval())
+    events = run_egraph_simplification(
+        gm,
+        config=AlgebraicConfig(enabled=True),
+        hardware=HardwareProfile(),
+        example_inputs=(sample,),
+    )
+    with torch.no_grad():
+        output = gm(sample)
+    arith = [
+        getattr(node.target, "__name__", str(node.target))
+        for node in gm.graph.nodes
+        if node.op in ("call_function", "call_method")
+    ]
+    return events, output, arith
+
+
+@pytest.mark.parametrize(
+    "model,op_name,kept",
+    [
+        (_SignedZeroAddPosModel(), "add", True),
+        (_SignedZeroAddNegModel(), "add", False),
+        (_SignedZeroSubPosModel(), "sub", False),
+        (_SignedZeroSubNegModel(), "sub", True),
+    ],
+)
+def test_pass_runner_signed_zero_both_engines(
+    monkeypatch: pytest.MonkeyPatch, model, op_name, kept
+) -> None:
+    sample = torch.tensor([-0.0, 0.0, 1.0, -1.0])
+    with torch.no_grad():
+        reference = model(sample)
+    for name in ENGINE_NAMES:
+        _events, output, arith = _run_signed_zero_pass_runner(monkeypatch, name, model)
+        assert torch.equal(output, reference), (name, op_name)
+        assert torch.signbit(output).tolist() == torch.signbit(reference).tolist(), (
+            name,
+            op_name,
+        )
+        assert (op_name in arith) is kept, (name, op_name, arith)
+
+
 def test_environment_selects_python_engine(monkeypatch: pytest.MonkeyPatch) -> None:
     # The suite may run with MARKAT_REQUIRE_RS=1; forcing Python conflicts with
     # it by design, so this test clears the requirement before selecting.

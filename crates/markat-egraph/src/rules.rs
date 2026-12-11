@@ -237,6 +237,29 @@ fn scalar_of(meta: &ClassMeta) -> Option<f64> {
     meta.scalar_val
 }
 
+/// Sign of an exact-zero scalar: `-1` for `-0.0`, `+1` for `+0.0`, else `0`.
+///
+/// Mirrors `_scalar_zero_sign` in `rules.py` (MKT-1306): `x + (-0.0)` is
+/// exact for every `x` while `x + (+0.0)` flips a negative-zero input, and
+/// dually for subtraction. The check is exact (no tolerance).
+fn scalar_zero_sign(value: Option<f64>) -> i32 {
+    match value {
+        Some(scalar) if scalar == 0.0 => {
+            if scalar.is_sign_negative() {
+                -1
+            } else {
+                1
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Whether a class is known complex-typed. Mirrors `_is_complex_meta`.
+fn is_complex_meta(meta: &ClassMeta) -> bool {
+    matches!(dtype_tag_of(&meta.dtype), "complex64" | "complex128")
+}
+
 fn dtype_tag_of(dtype: &Option<String>) -> &str {
     dtype
         .as_deref()
@@ -704,9 +727,14 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
     }
 
     match name {
+        // Signed zero (MKT-1306): add fires only for a -0.0 addend, sub
+        // only for a +0.0 subtrahend; complex classes never fire.
         "add_zero_right" => {
             let y = y?;
-            if scalar_close(scalar_of(&meta(eg, y)), 0.0) && shape(eg, x) == shape(eg, cid) {
+            if scalar_zero_sign(scalar_of(&meta(eg, y))) == -1
+                && !is_complex_meta(&meta(eg, x))
+                && shape(eg, x) == shape(eg, cid)
+            {
                 Some(x)
             } else {
                 None
@@ -714,7 +742,10 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
         }
         "add_zero_left" => {
             let y = y?;
-            if scalar_close(scalar_of(&meta(eg, y)), 0.0) && shape(eg, x) == shape(eg, cid) {
+            if scalar_zero_sign(scalar_of(&meta(eg, y))) == -1
+                && !is_complex_meta(&meta(eg, x))
+                && shape(eg, x) == shape(eg, cid)
+            {
                 Some(x)
             } else {
                 None
@@ -722,7 +753,10 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
         }
         "sub_zero" => {
             let y = y?;
-            if scalar_close(scalar_of(&meta(eg, y)), 0.0) && shape(eg, x) == shape(eg, cid) {
+            if scalar_zero_sign(scalar_of(&meta(eg, y))) == 1
+                && !is_complex_meta(&meta(eg, x))
+                && shape(eg, x) == shape(eg, cid)
+            {
                 Some(x)
             } else {
                 None
@@ -746,7 +780,10 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
         }
         "mul_one_right" | "mul_one_left" => {
             let y = y?;
-            if scalar_close(scalar_of(&meta(eg, y)), 1.0) && shape(eg, x) == shape(eg, cid) {
+            if scalar_close(scalar_of(&meta(eg, y)), 1.0)
+                && !is_complex_meta(&meta(eg, x))
+                && shape(eg, x) == shape(eg, cid)
+            {
                 Some(x)
             } else {
                 None
@@ -754,7 +791,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
         }
         "div_one" => {
             let y = y?;
-            if scalar_close(scalar_of(&meta(eg, y)), 1.0) {
+            if scalar_close(scalar_of(&meta(eg, y)), 1.0) && !is_complex_meta(&meta(eg, x)) {
                 Some(x)
             } else {
                 None

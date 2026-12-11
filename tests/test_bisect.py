@@ -75,7 +75,11 @@ class _DeepMLP(nn.Module):
 
 
 class _IdentityMLP(nn.Module):
-    """32 Linear layers, each followed by a literal ``+ 0.0`` identity."""
+    """32 Linear layers, each followed by a literal ``+ -0.0`` identity.
+
+    The ``-0.0`` spelling is the exact zero addend (MKT-1306); ``+ 0.0``
+    would flip a -0.0 input and is now refused, producing no rewrites.
+    """
 
     def __init__(self, width: int = 32, layers: int = 32) -> None:
         super().__init__()
@@ -83,7 +87,7 @@ class _IdentityMLP(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         for layer in self.layers:
-            x = layer(x) + 0.0
+            x = layer(x) + -0.0
         return x
 
 
