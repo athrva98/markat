@@ -442,10 +442,14 @@ def _make_enode_cost_fn(
                     * kernel_w
                 )
                 out_s = (batch, out_channels, max(out_h, 0), max(out_w, 0))
+                # Traffic is every operand (bias included) plus the output:
+                # the same in + out basis the report charges (MKT-240).
                 mem_bytes = (
                     float(
-                        _numel_from_shape(in_s, bindings=resolved)
-                        + _numel_from_shape(weight_s, bindings=resolved)
+                        sum(
+                            _numel_from_shape(shape, bindings=resolved)
+                            for shape in arg_shapes
+                        )
                         + _numel_from_shape(out_s, bindings=resolved)
                     )
                     * dt_bytes
@@ -474,12 +478,36 @@ def _make_enode_cost_fn(
             # gate approve a splice whose emitted chain was more expensive.
             steps = _layout_steps(layout)
             out_n = _numel_from_shape(arg_shapes[0], bindings=resolved)
-            mem_bytes = len(steps) * float(out_n) * dt_bytes * 0.2
+            mem_bytes = len(steps) * float(out_n) * dt_bytes * 0.15
             return mem_bytes * work_scale + float(len(steps)) * op_tiebreak
-        elif enode.op in ("transpose", "permute", "reshape", "contiguous"):
+        elif enode.op in (
+            "flatten",
+            "unsqueeze",
+            "squeeze",
+            "unflatten",
+            "transpose",
+            "permute",
+            "reshape",
+        ):
+            # Views move no data (MKT-240): the report prices every
+            # layout-only view at 15% of the output bytes with zero FLOPs
+            # -- its relative-work proxy for the emitted view node -- so
+            # the guard prices the same basis. The previous tiebreak-only
+            # (flatten family) and 0.2 rates let the guard approve views
+            # the report then charged proportionally to tensor size.
             out_n = _numel_from_shape(arg_shapes[0], bindings=resolved)
             flops = 0.0
-            mem_bytes = float(out_n) * dt_bytes * (0.5 if enode.op == "contiguous" else 0.2)
+            mem_bytes = float(out_n) * dt_bytes * 0.15
+        elif enode.op == "contiguous":
+            # The one materializing layout op (MKT-240): a dense read +
+            # write of every element, i.e. the report's in + out copy
+            # basis -- not the 0.5*out view-ish rate priced before.
+            out_n = _numel_from_shape(arg_shapes[0], bindings=resolved)
+            flops = 0.0
+            mem_bytes = (
+                float(_numel_from_shape(arg_shapes[0], bindings=resolved) + out_n)
+                * dt_bytes
+            )
 
         # Work-proportional cost plus a tiny per-op tiebreak so equality
         # saturation never inflates asymptotic FLOPs/parameters on low-rank
