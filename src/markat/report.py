@@ -82,17 +82,33 @@ class FidelityMetrics:
         diff_norm = float(torch.linalg.vector_norm(diff).item())
 
         rel_l2 = diff_norm / max(ref_norm, 1e-12)
+        if math.isnan(rel_l2):
+            # inf/inf or NaN norms: the relative error is unbounded, not NaN
+            # (a NaN would pass downstream ``< floor`` comparisons).
+            rel_l2 = float("inf")
         if diff_norm <= 1e-12:
             sqnr_db = 120.0
         elif ref_norm <= 1e-12:
             sqnr_db = 0.0
         else:
-            sqnr_db = 20.0 * math.log10(ref_norm / diff_norm)
+            ratio = ref_norm / diff_norm
+            if ratio == 0.0 or math.isnan(ratio):
+                # The diff overflowed to inf (ratio 0, where log10 raises a
+                # domain error) or a norm is NaN / both norms are inf (NaN
+                # ratio). Report the existing -inf failure sentinel, which
+                # fails closed in planner/corpus comparisons.
+                sqnr_db = float("-inf")
+            else:
+                sqnr_db = 20.0 * math.log10(ratio)
 
         if ref_norm > 1e-12 and float(torch.linalg.vector_norm(app_f).item()) > 1e-12:
             cos = float(torch.nn.functional.cosine_similarity(ref_f.unsqueeze(0), app_f.unsqueeze(0)).item())
         else:
             cos = 1.0 if diff_norm <= 1e-12 else 0.0
+        if math.isnan(cos):
+            # Non-finite vectors leave the cosine undefined (inf/inf);
+            # report the existing no-similarity value instead of NaN.
+            cos = 0.0
 
         return cls(
             max_abs_error=max_abs,
