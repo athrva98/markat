@@ -73,7 +73,10 @@ All notable changes to Markat are documented here. This project follows
   `tests/test_regions.py` (identities pass + public `simplify()`),
   `tests/test_egraph_rs_equivalence.py` (both engines + pass runner), and
   `tests/test_fusion.py` (CSE); the ViT corpus manifests drop their
-  `add_identity_elision` pin because the generated `+0.0` add now stays.
+  `add_identity_elision` pin because the generated `+0.0` add now stays,
+  and `tests/test_control_flow_acceptance.py` pins the retained
+  signed-zero `aten.add.Tensor` in its cond true branch (signbit parity
+  against eager `t + 0`) instead of expecting the pre-D5 elision.
 - MKT-1304: `FidelityMetrics.compute` no longer crashes `simplify()` when the
   simplified output overflows to inf. A non-finite diff made
   `ref_norm / diff_norm` exactly 0.0, so `math.log10` raised
