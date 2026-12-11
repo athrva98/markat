@@ -29,7 +29,11 @@ All notable changes to Markat are documented here. This project follows
   `examples/02_vit_awq_gptq.ipynb` is a thin Colab wrapper (library via
   `pip install markat`, demo module via repo clone);
   `tests/test_examples_vit_smoke.py` gates the module path and the
-  notebook structure in CI with measured pins (MKT-401 style).
+  notebook structure in CI with measured pins (MKT-401 style). On
+  markat releases predating AWQ/GPTQ (e.g. 0.4.1), the AWQ/GPTQ
+  variants are recorded as unavailable with the reason instead of
+  failing the run; the baseline INT8 measurement still completes and
+  the table shows the unavailable rows explicitly.
 - MKT-1301 slice 1: Colab adoption example for ResNet-18 INT8. New
   `examples/resnet_int8_demo.py` (`build_model()` / `run_demo()` /
   `render_summary_table()`) builds torchvision ResNet-18 (random weights by

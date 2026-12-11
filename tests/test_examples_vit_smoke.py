@@ -52,6 +52,17 @@ grounds during development: an embed-32 probe's INT8 artifact was
 *larger* than its FP32 baseline (QDQ overhead dominates ~27k params),
 and an embed-64/depth-2 probe's baseline SQNR (25.94 dB) cleared the
 25.0 dB floor by less than 1 dB — both too fragile to pin.
+
+Degradation path (v0.4.1 compatibility): markat 0.4.1 predates the
+AWQ/GPTQ flags, so on that release the AWQ/GPTQ variant configs raise
+``TypeError`` at construction. The simulated-old-markat test below
+reproduces exactly that (monkeypatched
+``QuantizationConfig`` rejecting the opt-in kwargs) and pins: the
+baseline still measures under the same bands/floors above, the
+rejected variants are recorded ``status="unavailable"`` with the
+reason in ``note`` and ``None`` measurements (never zeros), no
+exception escapes ``run_demo``, and the rendered table shows explicit
+unavailable rows plus reason footnotes.
 """
 
 from __future__ import annotations
@@ -117,6 +128,8 @@ _SUMMARY_KEYS = {
 _CONFIG_KEYS = {
     "name",
     "label",
+    "status",
+    "note",
     "artifact_bytes",
     "onnx_nodes",
     "bytes_ratio_vs_fp32",
@@ -238,6 +251,8 @@ def test_run_demo_tiny_vit_three_configs_smoke(tmp_path: Path) -> None:
     for variant, cfg in summary["configs"].items():
         assert set(cfg) >= _CONFIG_KEYS
         assert cfg["name"] == variant
+        assert cfg["status"] == "ok"
+        assert cfg["note"] is None
 
         measured = MEASURED_BYTES[variant]
         assert 0.9 * measured <= cfg["artifact_bytes"] <= 1.1 * measured
@@ -295,6 +310,102 @@ def test_run_demo_tiny_vit_three_configs_smoke(tmp_path: Path) -> None:
     assert "act_order=off" in configs["gptq"]["gptq_description"]
 
 
+class _OldQuantizationConfig(QuantizationConfig):
+    """Simulated pre-AWQ/GPTQ ``QuantizationConfig`` (the markat 0.4.1 shape).
+
+    Rejects the opt-in kwargs with the same ``TypeError`` a dataclass
+    ``__init__`` raises for unexpected keywords on 0.4.1; every other
+    construction delegates to the real class unchanged.
+    """
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        for flag in ("enable_awq_scaling", "enable_gptq"):
+            if flag in kwargs:
+                raise TypeError(
+                    "QuantizationConfig.__init__() got an unexpected "
+                    f"keyword argument '{flag}'"
+                )
+        super().__init__(*args, **kwargs)
+
+
+def test_run_demo_degrades_unavailable_variants_on_old_markat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Seam: demo.build_simplification_config constructs demo.QuantizationConfig.
+    monkeypatch.setattr(demo, "QuantizationConfig", _OldQuantizationConfig)
+
+    # No exception escapes: run_demo completes with all three variants.
+    summary = demo.run_demo(
+        model=_smoke_model(), seed=1301, output_dir=tmp_path / "old_markat"
+    )
+    assert list(summary["configs"]) == ["base", "awq", "gptq"]
+
+    # The baseline (long-standing APIs only) still fully measures.
+    base = summary["configs"]["base"]
+    assert set(base) >= _CONFIG_KEYS
+    assert base["status"] == "ok"
+    assert base["note"] is None
+    assert 0.9 * MEASURED_BYTES["base"] <= base["artifact_bytes"] <= 1.1 * MEASURED_BYTES["base"]
+    assert base["artifact_bytes"] < summary["fp32_baseline_bytes"]
+    assert base["awq_events"] == 0  # measured on the available path
+    assert base["gptq_events"] == 0
+    assert base["onnx_checker_passed"] is True
+    assert base["ort_outputs_finite"] is True
+    assert base["sqnr_db"] >= SQNR_FLOOR_DB
+    assert base["max_abs_diff"] <= MAX_ABS_CEILING
+    assert base["cosine_similarity"] >= COSINE_FLOOR
+    assert base["relative_l2"] <= RELATIVE_L2_CEILING
+    base_path = Path(base["artifact_path"])
+    assert base_path.is_file() and base_path.stat().st_size == base["artifact_bytes"]
+
+    # Rejected variants: explicit unavailable record, reason attached,
+    # and None measurements — never zeros masquerading as data.
+    for variant, flag in (
+        ("awq", "enable_awq_scaling"),
+        ("gptq", "enable_gptq"),
+    ):
+        cfg = summary["configs"][variant]
+        assert set(cfg) >= _CONFIG_KEYS
+        assert cfg["status"] == "unavailable"
+        assert flag in cfg["note"]
+        assert "AWQ/GPTQ" in cfg["note"]
+        assert "TypeError" in cfg["note"]
+        assert flag in cfg["note"].split(";")[0]  # reason leads, error follows
+        for field in (
+            "artifact_bytes",
+            "onnx_nodes",
+            "bytes_ratio_vs_fp32",
+            "quantized_layers",
+            "int8_layers",
+            "awq_events",
+            "gptq_events",
+            "gptq_layers",
+            "onnx_checker_passed",
+            "ort_outputs_finite",
+            "max_abs_diff",
+            "relative_l2",
+            "cosine_similarity",
+            "sqnr_db",
+        ):
+            assert cfg[field] is None, field
+        assert cfg["artifact_path"] is None
+        assert cfg["scheme_counts"] == {}
+
+    # Rendering: unavailable rows are explicit (11 unavailable cells),
+    # reasons appear as footnotes, and the measured base row is intact.
+    table = demo.render_summary_table(summary)
+    lines = table.splitlines()
+    base_line = next(line for line in lines if line.startswith("| INT8_STATIC_QDQ (baseline)"))
+    assert f"{base['artifact_bytes']:,}" in base_line
+    for label, flag in (
+        ("INT8_STATIC_QDQ + AWQ", "enable_awq_scaling"),
+        ("INT8_STATIC_QDQ + GPTQ", "enable_gptq"),
+    ):
+        row = next(line for line in lines if line.startswith(f"| {label}"))
+        assert row.count("unavailable") == 11
+        assert f"- {label}: installed markat lacks {flag}" in table
+
+
 def test_run_demo_rejects_invalid_arguments(tmp_path: Path) -> None:
     model = _smoke_model()
     with pytest.raises(ValueError, match="num_calibration_batches"):
@@ -321,6 +432,8 @@ def _synthetic_config(name: str, **overrides: object) -> dict:
     cfg = {
         "name": name,
         "label": _LABELS[name],
+        "status": "ok",
+        "note": None,
         "artifact_bytes": MEASURED_BYTES[name],
         "onnx_nodes": 204,
         "bytes_ratio_vs_fp32": MEASURED_BYTES[name] / MEASURED_FP32_BYTES,
@@ -392,6 +505,23 @@ def test_render_summary_table_reports_measured_fields() -> None:
     assert "14 of 14 planned | 1 | 0 (0) | True | True |" in table
     assert "14 of 14 planned | 0 | 1 (14) | True | True |" in table
 
+    # Unavailable rendering path: explicit row + reason footnote.
+    unavailable = _synthetic_summary()
+    unavailable["configs"]["awq"] = {
+        **unavailable["configs"]["awq"],
+        "status": "unavailable",
+        "note": (
+            "installed markat lacks enable_awq_scaling (AWQ requires a "
+            "release containing AWQ/GPTQ); TypeError: simulated"
+        ),
+        "artifact_bytes": None,
+        "sqnr_db": None,
+    }
+    degraded = demo.render_summary_table(unavailable)
+    assert "| INT8_STATIC_QDQ + AWQ | unavailable | unavailable |" in degraded
+    assert "- INT8_STATIC_QDQ + AWQ: installed markat lacks enable_awq_scaling" in degraded
+    assert "| INT8_STATIC_QDQ + AWQ | 510,078 |" not in degraded
+
     # The FP32-baseline-skipped rendering path (slice-1 convention).
     summary = _synthetic_summary()
     summary["fp32_baseline_bytes"] = None
@@ -426,6 +556,10 @@ def test_notebook_structure_mirrors_demo_api() -> None:
     )
     # Honest-scope framing: random init, mechanics demo, no accuracy claim.
     assert "randomly initialized" in markdown.lower()
+    # Version framing: AWQ/GPTQ rows need a post-0.4.1 release and
+    # degrade to explicit unavailable rows (never a mid-run crash).
+    assert "0.4.1" in markdown
+    assert "unavailable" in markdown.lower()
     # Library from PyPI, never an editable/dev install; demo module via clone.
     assert "!pip install markat" in code
     assert "pip install -e" not in code

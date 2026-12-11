@@ -32,6 +32,15 @@ supported scheme; the reported event counts are measured, so a model
 or seed where a search finds nothing honestly reports zero events
 and the plain INT8 result.
 
+Availability: the AWQ/GPTQ opt-in flags landed after markat 0.4.1, so
+an older installed markat rejects the AWQ/GPTQ variant configs at
+construction (``TypeError``/``AttributeError``). ``run_demo`` records
+such a variant as ``status="unavailable"`` with the reason in
+``note`` (all measurement fields ``None``, never zeros) and continues
+with the remaining variants; the baseline INT8 variant, which needs
+only long-standing APIs, always runs. The rendered table shows
+unavailable rows explicitly with their reasons.
+
 Sizing: the defaults (``embed_dim=96``, ``depth=3``, image 32x32,
 patch 8x8) are sized so the three-configuration notebook path runs
 quickly on a plain CPU runtime; ``build_model`` parameters shrink it
@@ -101,6 +110,12 @@ _LABELS = {
     "base": "INT8_STATIC_QDQ (baseline)",
     "awq": "INT8_STATIC_QDQ + AWQ",
     "gptq": "INT8_STATIC_QDQ + GPTQ",
+}
+
+#: Opt-in flag each non-baseline variant needs, for the unavailable note.
+_VARIANT_FLAG = {
+    "awq": ("enable_awq_scaling", "AWQ"),
+    "gptq": ("enable_gptq", "GPTQ"),
 }
 
 
@@ -319,6 +334,49 @@ def _event_rollup(report: Any, rule_name: str) -> tuple[int, int, str | None]:
     return len(events), targets, description
 
 
+def _unavailable_config(variant: str, exc: BaseException) -> dict[str, Any]:
+    """Per-variant record for an opt-in the installed markat rejects.
+
+    Every measurement field is ``None`` (never a zero that could be
+    misread as a measurement); the reason — including the literal
+    construction error — travels in ``note`` so the rendered table
+    and any caller can show exactly why this variant did not run.
+    """
+    flag, feature = _VARIANT_FLAG[variant]
+    return {
+        "name": variant,
+        "label": _LABELS[variant],
+        "status": "unavailable",
+        "note": (
+            f"installed markat lacks {flag} ({feature} requires a release "
+            f"containing AWQ/GPTQ); {type(exc).__name__}: {exc}"
+        ),
+        "artifact_bytes": None,
+        "onnx_nodes": None,
+        "bytes_ratio_vs_fp32": None,
+        "fx_nodes_before": None,
+        "fx_nodes_after": None,
+        "quantized_layers": None,
+        "int8_layers": None,
+        "scheme_counts": {},
+        "awq_events": None,
+        "awq_target_nodes": None,
+        "awq_description": None,
+        "gptq_events": None,
+        "gptq_layers": None,
+        "gptq_description": None,
+        "onnx_checker_passed": None,
+        "ort_outputs_finite": None,
+        "max_abs_diff": None,
+        "mean_abs_diff": None,
+        "relative_l2": None,
+        "cosine_similarity": None,
+        "sqnr_db": None,
+        "fusion_audit": {},
+        "artifact_path": None,
+    }
+
+
 def run_demo(
     model: nn.Module | None = None,
     *,
@@ -355,6 +413,17 @@ def run_demo(
     accumulate per-layer Hessians. Without a profile both searches
     are no-ops (AWQ returns no event, GPTQ rounds-to-nearest) — see
     ``QuantizationConfig`` in ``src/markat/config.py``.
+
+    Availability degradation: the AWQ/GPTQ flags postdate markat
+    0.4.1, so on an older installed markat, constructing an AWQ/GPTQ
+    variant config raises ``TypeError``/``AttributeError``. Only that
+    construction is caught, per non-baseline variant: the variant is
+    recorded with ``status="unavailable"`` and the reason in ``note``
+    (measurement fields ``None``) and the remaining variants still
+    run. The baseline variant is never degraded this way — a failure
+    to construct it propagates, since the demo cannot measure
+    anything without it. Failures inside ``simplify``/export are
+    never caught here.
 
     Args:
         model: Optional caller-built model (used as-is, switched to
@@ -394,6 +463,11 @@ def run_demo(
         GPTQ compensated-layer counts) from the simplification
         report, fusion audit, parity metrics vs the pre-simplify
         FP32 reference, checker/finite flags, and the artifact path.
+        Every per-config dict also carries ``status`` (``"ok"`` for a
+        measured variant, ``"unavailable"`` when the installed
+        markat rejected that variant's config construction) and
+        ``note`` (``None`` when ok, else the degradation reason);
+        unavailable variants carry ``None`` for every measurement.
     """
     if isinstance(num_calibration_batches, bool) or not isinstance(
         num_calibration_batches, int
@@ -472,11 +546,18 @@ def run_demo(
     configs: dict[str, Any] = {}
     output_shape: list[int] = []
     for variant in CONFIG_VARIANTS:
+        try:
+            variant_config = build_simplification_config(variant)
+        except (TypeError, AttributeError) as exc:
+            if variant == "base":
+                raise
+            configs[variant] = _unavailable_config(variant, exc)
+            continue
         gm, report = markat.simplify(
             copy.deepcopy(model),
             example_inputs=example,
             calibration_data=calibration,
-            config=build_simplification_config(variant),
+            config=variant_config,
         )
         artifact_path = out_dir / f"{slug}_{variant}.onnx"
         _proto, export_report = markat.export_onnx(
@@ -503,6 +584,8 @@ def run_demo(
         configs[variant] = {
             "name": variant,
             "label": _LABELS[variant],
+            "status": "ok",
+            "note": None,
             "artifact_bytes": artifact_bytes,
             "onnx_nodes": int(export_report.total_nodes),
             "bytes_ratio_vs_fp32": (artifact_bytes / fp32_bytes) if fp32_bytes else None,
@@ -587,14 +670,28 @@ def render_summary_table(summary: dict[str, Any]) -> str:
     ]
     for name in summary["config_variants"]:
         cfg = summary["configs"][name]
-        lines.append(
-            f"| {cfg['label']} | {cfg['artifact_bytes']:,} | {ratio_texts[name]} | "
-            f"{cfg['sqnr_db']:.2f} | {cfg['max_abs_diff']:.4f} | "
-            f"{cfg['cosine_similarity']:.6f} | {cfg['relative_l2']:.4f} | "
-            f"{cfg['int8_layers']} of {cfg['quantized_layers']} planned | "
-            f"{cfg['awq_events']} | {cfg['gptq_events']} ({cfg['gptq_layers']}) | "
-            f"{cfg['onnx_checker_passed']} | {cfg['ort_outputs_finite']} |"
-        )
+        if cfg.get("status") == "unavailable":
+            # Explicit unavailable row: the word, never zeros that
+            # could be misread as measurements.
+            lines.append(
+                f"| {cfg['label']} | unavailable | unavailable | unavailable | "
+                "unavailable | unavailable | unavailable | unavailable | "
+                "unavailable | unavailable | unavailable | unavailable |"
+            )
+        else:
+            lines.append(
+                f"| {cfg['label']} | {cfg['artifact_bytes']:,} | {ratio_texts[name]} | "
+                f"{cfg['sqnr_db']:.2f} | {cfg['max_abs_diff']:.4f} | "
+                f"{cfg['cosine_similarity']:.6f} | {cfg['relative_l2']:.4f} | "
+                f"{cfg['int8_layers']} of {cfg['quantized_layers']} planned | "
+                f"{cfg['awq_events']} | {cfg['gptq_events']} ({cfg['gptq_layers']}) | "
+                f"{cfg['onnx_checker_passed']} | {cfg['ort_outputs_finite']} |"
+            )
+    for name in summary["config_variants"]:
+        cfg = summary["configs"][name]
+        if cfg.get("status") == "unavailable":
+            lines.append("")
+            lines.append(f"- {cfg['label']}: {cfg['note']}")
     return "\n".join(lines)
 
 
@@ -635,7 +732,11 @@ def main(argv: list[str] | None = None) -> int:
     elapsed = time.perf_counter() - started
     print(render_summary_table(summary))
     for name in summary["config_variants"]:
-        print(f"{name} artifact: {summary['configs'][name]['artifact_path']}")
+        cfg = summary["configs"][name]
+        if cfg.get("status") == "unavailable":
+            print(f"{name} artifact: unavailable ({cfg['note']})")
+        else:
+            print(f"{name} artifact: {cfg['artifact_path']}")
     if summary["fp32_baseline_path"] is not None:
         print(f"FP32 baseline artifact: {summary['fp32_baseline_path']}")
     # Recorded-only operator information: machine-dependent, never asserted.
