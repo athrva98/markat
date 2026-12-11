@@ -773,9 +773,12 @@ def test_malformed_permute_attributes_raise_in_the_reference_engine() -> None:
 # result-dtype == tensor-dtype (both known), never a recomputation from the
 # constant's stamped dtype.
 
+# MKT-1306: add only fires for a -0.0 addend (+0.0 would flip a -0.0
+# input's sign). The +0.0 refusal itself is pinned in the signed-zero
+# equivalence tests; these dtype-focused cases use the fireable spelling.
 _IDENTITY_CASES = (
-    ("add_zero_right", "add", 0.0, False),
-    ("add_zero_left", "add", 0.0, True),
+    ("add_zero_right", "add", -0.0, False),
+    ("add_zero_left", "add", -0.0, True),
     ("sub_zero", "sub", 0.0, False),
     ("mul_one_right", "mul", 1.0, False),
     ("mul_one_left", "mul", 1.0, True),
@@ -867,13 +870,15 @@ def test_identity_rules_fire_on_matching_float_dtype(
 @pytest.mark.parametrize(
     "rule,op,const_value,const_left,x_dtype",
     [
-        ("add_zero_right", "add", 0.0, False, torch.int32),
-        ("add_zero_left", "add", 0.0, True, torch.int32),
+        # -0.0 addend spellings: the only zero-addend the MKT-1306 sign
+        # guard lets fire; dtype preservation is the subject of this test.
+        ("add_zero_right", "add", -0.0, False, torch.int32),
+        ("add_zero_left", "add", -0.0, True, torch.int32),
         ("sub_zero", "sub", 0.0, False, torch.int32),
         ("mul_one_right", "mul", 1.0, False, torch.int32),
         ("mul_one_left", "mul", 1.0, True, torch.int32),
-        ("add_zero_right", "add", 0.0, False, torch.float64),
-        ("add_zero_left", "add", 0.0, True, torch.float64),
+        ("add_zero_right", "add", -0.0, False, torch.float64),
+        ("add_zero_left", "add", -0.0, True, torch.float64),
         ("sub_zero", "sub", 0.0, False, torch.float64),
         ("mul_one_right", "mul", 1.0, False, torch.float64),
         ("mul_one_left", "mul", 1.0, True, torch.float64),

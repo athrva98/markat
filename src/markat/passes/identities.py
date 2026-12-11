@@ -10,7 +10,7 @@ combine body. Those nodes are legal PyTorch but they surface as extra ONNX
 only identities that are proven from the node itself:
 
 * ``x + 0`` / ``0 + x``, ``x - 0``, ``x * 1`` / ``1 * x`` and ``x / 1`` for a
-  literal scalar operand;
+  literal scalar operand, subject to the signed-zero rule below;
 * the same rules for a registered ``get_attr`` constant tensor whose values are
   all zero (add/sub) or all one (mul/div), and only when the constant has the
   input's dtype and does not broadcast the output beyond the input shape;
@@ -21,6 +21,16 @@ any keyword argument (``alpha=``/``rounding_mode=``/``out=``), non-literal
 Python operands, symbolic or missing shapes, broadcast expansion, dtype
 promotion, missing input dtype metadata, and integer true division (which
 returns a float tensor).
+
+Signed zero is part of the semantics (MKT-1306): ``(-0.0) + (+0.0)`` is
+``+0.0``, so eliding ``x + 0.0`` would flip the sign bit of a negative-zero
+input while keeping the value. Only ``x + (-0.0)`` is exact for every input;
+dually only ``x - (+0.0)`` is exact and ``x - (-0.0)`` flips. An integer
+``0`` operand on a floating input materializes as ``+0.0`` in torch, so it
+follows the ``+0.0`` spelling. ``x * 1`` and ``x / 1`` preserve the sign of
+zero for real inputs. For complex inputs no identity elision is provable:
+torch's complex add/sub/mul/div flip component zero signs for every one of
+these constants, so complex operands are always kept.
 
 ``torch.cond`` forbids a branch whose output aliases one of its inputs. When a
 removed identity is the branch's direct output and its surviving input is a
@@ -33,6 +43,7 @@ silently miscompiling it.
 
 from __future__ import annotations
 
+import math
 import operator
 from typing import Any
 
@@ -101,6 +112,32 @@ def _literal_equals(value: Any, expected: int) -> bool:
     return _is_literal(value) and value == expected
 
 
+def _is_negative_zero(value: Any) -> bool:
+    """True only for the float spelling ``-0.0`` (sign bit set, value zero)."""
+    return (
+        isinstance(value, float)
+        and value == 0.0
+        and math.copysign(1.0, value) < 0.0
+    )
+
+
+def _literal_zero_is_safe(kind: str, value: Any, input_dtype: torch.dtype) -> bool:
+    """Whether eliding a literal-zero ``kind`` operand preserves signed zero.
+
+    ``x + (-0.0)`` is exact for every ``x`` (including ``-0.0``/``+0.0``);
+    every other zero spelling on a floating input (``+0.0`` float, or an
+    ``int`` ``0`` that torch materializes as ``+0.0``) flips ``-0.0``.
+    ``x - (+0.0)`` is exact; ``x - (-0.0)`` is ``x + (+0.0)`` and flips.
+    Integer inputs have no negative zero, so both spellings are safe there
+    (a float literal on an integer input is already refused by the caller).
+    """
+    if kind == "add":
+        if _is_negative_zero(value):
+            return True
+        return not input_dtype.is_floating_point
+    return not _is_negative_zero(value)
+
+
 def _static_tensor(gm: fx.GraphModule, value: Any) -> torch.Tensor | None:
     """Resolve a ``get_attr`` operand to a detached tensor, or ``None``."""
     if not isinstance(value, fx.Node) or value.op != "get_attr":
@@ -166,6 +203,24 @@ def _all_equal(value: torch.Tensor, expected: int) -> bool:
         return False
 
 
+def _all_zero_signbit(value: torch.Tensor, *, negative: bool) -> bool:
+    """True when every element of a floating tensor is a zero of one sign.
+
+    ``value == 0`` cannot distinguish ``+0.0`` from ``-0.0``; only a tensor
+    whose elements are *all* ``-0.0`` makes ``x + c`` exact (add), and only
+    a tensor whose elements are all ``+0.0`` makes ``x - c`` exact (sub).
+    """
+    if value.numel() == 0:
+        return False
+    try:
+        signs = torch.signbit(value)
+        return bool(torch.all(signs).item()) if negative else not bool(
+            torch.any(signs).item()
+        )
+    except (RuntimeError, TypeError):
+        return False
+
+
 def _tensor_identity(
     gm: fx.GraphModule,
     node: fx.Node,
@@ -192,6 +247,13 @@ def _tensor_identity(
         return False
     if kind == "div" and not (input_dtype.is_floating_point or input_dtype.is_complex):
         return False
+    if input_dtype.is_complex:
+        # No constant makes a complex identity sign-exact in torch (MKT-1306).
+        return False
+    if kind in ("add", "sub") and input_dtype.is_floating_point:
+        # Add needs every element to be -0.0; sub needs every element +0.0.
+        if not _all_zero_signbit(constant, negative=(kind == "add")):
+            return False
     return True
 
 
@@ -215,8 +277,16 @@ def _scalar_identity(node: fx.Node, surviving: fx.Node, kind: str, value: Any) -
         return False
     if kind == "div":
         # Integer true division returns a floating tensor, so ``x / 1`` is only
-        # an identity for a real or complex input of the same output dtype.
+        # an identity for a real input of the same output dtype. (Complex
+        # inputs are refused below for every kind, signed zero included.)
         if not (input_dtype.is_floating_point or input_dtype.is_complex):
+            return False
+    if input_dtype.is_complex:
+        # No constant makes a complex identity sign-exact in torch (MKT-1306):
+        # complex add/sub/mul/div flip component zero signs even for ``* 1``.
+        return False
+    if kind in ("add", "sub") and _literal_equals(value, 0):
+        if not _literal_zero_is_safe(kind, value, input_dtype):
             return False
     return True
 

@@ -44,7 +44,8 @@ class _CondScanModel(nn.Module):
         self, pred: torch.Tensor, xs: torch.Tensor, init: torch.Tensor
     ):
         final, stacked = scan(_combine, init, xs)
-        selected = torch.cond(pred, lambda t: t + 0, lambda t: t * 1, (final,))
+        # ``+ -0.0``: exact zero spelling (MKT-1306); ``+ 0`` must be kept.
+        selected = torch.cond(pred, lambda t: t + -0.0, lambda t: t * 1, (final,))
         return selected, stacked
 
 
@@ -81,7 +82,7 @@ class _CondOnlyModel(nn.Module):
     """A ``cond`` whose branches simplify to an alias-breaking clone."""
 
     def forward(self, pred: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
-        return torch.cond(pred, lambda t: t + 0, lambda t: t * 1, (x,))
+        return torch.cond(pred, lambda t: t + -0.0, lambda t: t * 1, (x,))
 
 
 def test_qnn_cond_export_strict_partition_refuses_if() -> None:

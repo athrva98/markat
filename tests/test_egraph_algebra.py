@@ -107,7 +107,9 @@ def test_layout_involution_and_scale_absorption() -> None:
         def forward(self, x: torch.Tensor) -> torch.Tensor:
             y = x.transpose(1, 2).transpose(1, 2)
             y = y.permute(0, 2, 1).permute(0, 2, 1)
-            y = (y / 4.0) * 1.0 + 0.0
+            # ``- 0.0`` is the exact zero spelling (MKT-1306): ``+ 0.0``
+            # would flip a -0.0 input and must be kept, not absorbed away.
+            y = (y / 4.0) * 1.0 - 0.0
             return self.proj(y)
 
     m = RedundantLayoutAndScale().eval()
