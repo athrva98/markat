@@ -64,6 +64,20 @@ All notable changes to Markat are documented here. This project follows
   never clamped. Pinned in `tests/test_report.py` (unit cases for inf/NaN
   diffs, inf/NaN references, and both-inf, plus an end-to-end fp16-overflow
   simplification that completes with inf output preserved).
+- MKT-1305: removing an all-true SDPA mask no longer drops its sibling
+  arguments. `_try_specialize_functional_sdpa` rebuilt the call as plain
+  `F.scaled_dot_product_attention(q, k, v)`, so `attn_mask=<all-true>` with
+  `is_causal=True` simplified to the mask-only result instead of the causal
+  one (measured max abs diff 0.84 vs torch eager on 4x4 inputs; torch applies
+  mask and `is_causal` together, and an all-true mask is a no-op, so
+  causal-only is correct). The rebuild now preserves every non-mask argument
+  verbatim — `is_causal` (keyword or positional index 5, including explicit
+  `False`), `dropout_p`, `scale`, and `enable_gqa` — in both the
+  `sdpa_remove_unmasked_tensor` and `sdpa_mask_to_causal` rebuilds, and the
+  block-sparse lowering bakes in a static `scale` while refusing
+  `is_causal`/`dropout_p`/`enable_gqa`/dynamic-`scale` combinations it cannot
+  represent. Pinned in `tests/test_structure_paths.py`; the D4 reproduction
+  now measures max abs diff 0.0.
 - MKT-239: ConvNeXt-Tiny no longer exports a 2x-slower ORT-CPU artifact
   after simplification (measured baseline 34.5 ms -> simplified 67.9 ms at
   114.8 MB -> 30.2 MB; reproduction on the MKT-401 host protocol measured
