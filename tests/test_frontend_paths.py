@@ -137,23 +137,167 @@ def test_ingest_export_frontend_requires_inputs() -> None:
         ingest_model(nn.Linear(4, 4), example_inputs=None, frontend="export")
 
 
+class _VarArgsDoubleNeg(nn.Module):
+    """``forward(*xs)`` defeats FX proxy iteration; the fallback keeps ``aten.neg``."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.proj = nn.Linear(4, 4)
+
+    def forward(self, *xs: torch.Tensor) -> torch.Tensor:
+        return -(-sum(xs)) + self.proj(xs[0])
+
+
+def _fallback_warnings(recorded) -> list:
+    return [
+        w
+        for w in recorded
+        if "falling back to torch.export" in str(w.message)
+    ]
+
+
 def test_ingest_falls_back_to_torch_export_and_raises_without_inputs(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    trace_error = RuntimeError("symbolic tracing unavailable")
+
     class _BrokenTracer:
         def trace(self, model: nn.Module) -> fx.Graph:
-            raise RuntimeError("symbolic tracing unavailable")
+            raise trace_error
 
     monkeypatch.setattr(ingest_mod, "MarkatTracer", _BrokenTracer)
     model = nn.Linear(8, 8).eval()
     x = torch.randn(2, 8)
 
-    with pytest.raises(RuntimeError, match="Symbolic tracing failed"):
+    with pytest.raises(RuntimeError, match="Symbolic tracing failed") as exc_info:
         ingest_model(model, example_inputs=None)
+    assert exc_info.value.__cause__ is trace_error
 
-    gm = ingest_model(model, example_inputs=(x,))
+    with pytest.warns(RuntimeWarning, match="falling back to torch.export") as record:
+        gm = ingest_model(model, example_inputs=(x,))
+    matching = [
+        w for w in record if "symbolic tracing unavailable" in str(w.message)
+    ]
+    assert len(matching) == 1
     with torch.no_grad():
         assert torch.allclose(model(x), gm(x), atol=1e-6)
+
+
+def test_ingest_fallback_export_failure_keeps_trace_context(
+    monkeypatch: pytest.MonkeyPatch, recwarn: pytest.WarningsRecorder
+) -> None:
+    """MKT-1307 F1: a fallback that itself fails emits no warning; chaining survives."""
+    trace_error = RuntimeError("symbolic tracing unavailable")
+
+    class _BrokenTracer:
+        def trace(self, model: nn.Module) -> fx.Graph:
+            raise trace_error
+
+    monkeypatch.setattr(ingest_mod, "MarkatTracer", _BrokenTracer)
+    model = nn.Linear(8, 8).eval()
+
+    with pytest.raises(RuntimeError) as exc_info:
+        ingest_model(model, example_inputs=(torch.randn(2, 4),))
+
+    assert exc_info.value.__context__ is trace_error
+    assert not _fallback_warnings(recwarn.list)
+
+
+def test_ingest_varargs_symbolic_failure_warns_once(
+    recwarn: pytest.WarningsRecorder,
+) -> None:
+    """MKT-1307 F1: a ``*xs`` trace failure warns once, names reason, keeps parity."""
+    torch.manual_seed(780)
+    model = _VarArgsDoubleNeg().eval()
+    x = torch.randn(2, 4)
+    y = torch.randn(2, 4)
+
+    gm = ingest_model(model, example_inputs=(x, y))
+
+    matching = [
+        w for w in _fallback_warnings(recwarn.list) if w.category is RuntimeWarning
+    ]
+    assert len(matching) == 1
+    message = str(matching[0].message)
+    assert "TraceError" in message
+    assert "Proxy object cannot be iterated" in message
+    assert "some rewrites may not fire" in message
+    # stacklevel=2: the warning points at this direct ingest caller.
+    assert matching[0].filename.endswith("test_frontend_paths.py")
+    # Warning-only change: the fallback graph is unchanged (aten.neg not lifted).
+    assert any(
+        "aten.neg" in str(node.target)
+        for node in gm.graph.nodes
+        if node.op == "call_function"
+    )
+    with torch.no_grad():
+        assert torch.allclose(model(x, y), gm(x, y), atol=1e-6)
+
+
+def test_ingest_clean_trace_does_not_warn(recwarn: pytest.WarningsRecorder) -> None:
+    """MKT-1307 F1: a model that traces cleanly stays silent."""
+
+    class _DoubleNeg(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return -(-x)
+
+    torch.manual_seed(781)
+    model = _DoubleNeg().eval()
+    x = torch.randn(2, 4)
+
+    gm = ingest_model(model, example_inputs=(x,))
+
+    assert not _fallback_warnings(recwarn.list)
+    with torch.no_grad():
+        assert torch.allclose(model(x), gm(x), atol=1e-6)
+
+
+def test_simplify_varargs_fallback_warns() -> None:
+    """MKT-1307 F1: the warning also fires when ingest runs under ``simplify``."""
+    torch.manual_seed(782)
+    model = _VarArgsDoubleNeg().eval()
+    x = torch.randn(2, 4)
+    y = torch.randn(2, 4)
+
+    with pytest.warns(RuntimeWarning, match="falling back to torch.export"):
+        gm, _report = markat.simplify(
+            model, example_inputs=(x, y), config=_frontend_only_config()
+        )
+
+    with torch.no_grad():
+        assert torch.allclose(model(x, y), gm(x, y), atol=1e-6)
+
+
+def test_ingest_explicit_export_frontend_does_not_warn(
+    recwarn: pytest.WarningsRecorder,
+) -> None:
+    """MKT-1307 F1: ``frontend="export"`` is an explicit choice, not a fallback."""
+    torch.manual_seed(783)
+    model = _VarArgsDoubleNeg().eval()
+    x = torch.randn(2, 4)
+    y = torch.randn(2, 4)
+
+    gm = ingest_model(model, example_inputs=(x, y), frontend="export")
+
+    assert not _fallback_warnings(recwarn.list)
+    with torch.no_grad():
+        assert torch.allclose(model(x, y), gm(x, y), atol=1e-6)
+
+
+def test_shorten_trace_error_takes_first_line_and_truncates() -> None:
+    """MKT-1307 F1: the warning carries a short form of the trace failure."""
+    assert (
+        ingest_mod._shorten_trace_error(RuntimeError("first line\nsecond line"))
+        == "first line"
+    )
+    long_reason = ingest_mod._shorten_trace_error(RuntimeError("x" * 250))
+    assert len(long_reason) == 200
+    assert long_reason.endswith("...")
+    assert ingest_mod._shorten_trace_error(RuntimeError()) == "RuntimeError"
+    assert (
+        ingest_mod._shorten_trace_error(RuntimeError("  padded reason  "))
+        == "padded reason"
+    )
 
 
 # ---------------------------------------------------------------------------
