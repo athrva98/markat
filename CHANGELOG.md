@@ -7,6 +7,38 @@ All notable changes to Markat are documented here. This project follows
 ## [Unreleased]
 
 ### Fixed
+- MKT-239: ConvNeXt-Tiny no longer exports a 2x-slower ORT-CPU artifact
+  after simplification (measured baseline 34.5 ms -> simplified 67.9 ms at
+  114.8 MB -> 30.2 MB; reproduction on the MKT-401 host protocol measured
+  30.4 ms -> 68.0 ms). Root cause was the exporter's unconditional
+  per-consumer Q/DQ duplication
+  (`_materialize_per_consumer_qdq`): for each ConvNeXt block the expand
+  Linear's output boundary feeds both uses of the exact GELU decomposition
+  (Div for erf, Mul for x*gelu(x)), so duplication put two
+  ``QuantizeLinear`` consumers on that Linear's float output tensor and
+  ONNX Runtime refused to fuse the Linear into a QGemm. All 18 expand
+  linears stayed unfused, dequantizing ~12.9M weights plus both activation
+  boundaries as runtime nodes every inference (DequantizeLinear alone
+  profiled at 31% of node time; FP32-only simplification and per-class
+  quantization bisects isolated the expand linears, not the depthwise
+  convs or the LayerNorm-absorption rewrite). Duplication is now gated on
+  a fusable consumer (Conv/ConvTranspose/MatMul/Gemm/QuantizeLinear input
+  boundary): ResNet's shared conv inputs still duplicate and fuse
+  (unfused quantized convs 0, unchanged), ConvNeXt's float-only GELU
+  boundary stays shared so every Linear fuses to QGemm (37/37; only the 3
+  stage-transition downsample convs remain unfused, whose output tensor is
+  inherently shared between the residual Add and the next depthwise input
+  boundary), and the measured ConvNeXt latency returns to baseline parity
+  (interleaved medians on the RCA host: baseline 44.3 ms, before-fix
+  55.8 ms in the same rounds, after-fix 32.5 ms; host noise is large, so
+  the committed pins assert the deterministic executed-form fusion counts,
+  never wall-clock). Pinned in
+  `tests/test_fused_int8_export.py`
+  (`test_convnext_block_expand_linear_fuses_into_qgemm` fails pre-fix with
+  one unfused MatMul; unit pins cover the Div/Mul float-consumer and
+  QuantizeLinear-consumer boundary shapes). Numerics are unchanged: the
+  shared pair carries the identical scale/zero-point grid, and the pin
+  model's executed SQNR is bit-identical before and after (56.54 dB).
 - The README status line now names the current release (`v0.4.1 (beta)`) and is
   pinned by `tests/test_version.py::test_readme_status_matches_package_version`
   so it cannot silently rot again (it sat at v0.3 across the 0.4.0 release).
