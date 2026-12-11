@@ -201,6 +201,12 @@ decision = report.quantization_map["0"]
 print(decision.scheme, decision.original_bytes, decision.quantized_bytes, decision.estimated_sqnr_db)
 ```
 
+## Examples (Colab)
+
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/athrva98/markat/blob/main/examples/01_resnet18_int8.ipynb)
+
+Click-and-run notebook that simplifies ResNet-18 to static INT8 QDQ, exports ONNX, executes it in ONNX Runtime, and compares artifact bytes and output parity against FP32 — a thin wrapper over the CI-tested `examples/resnet_int8_demo.py` (run the same demo locally with `python examples/resnet_int8_demo.py`).
+
 ## Provenance lineage and fault bisection
 
 Every node in a simplified graph carries `node.meta["markat_lineage"]` — a `NodeLineage` with the original module or operator identity, the source file/line recorded by `fx` / `torch.export` when available, and an ordered log of the rewrites that reached it. Quantization decisions are recorded as `LayerQuantDecision` entries alongside graph rewrites, and a fusion or e-graph splice carries the erased nodes' history into the surviving node.
