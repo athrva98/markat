@@ -92,6 +92,13 @@ All notable changes to Markat are documented here. This project follows
   `markat_dtype`, and the ATen identity pass resolves dtypes exact-first.
   End-to-end regressions cover `x / 1`, `x * 1.0` and `x + 0.0` with no
   example inputs, dynamic shapes, and public `simplify()` in both engines.
+- MKT-1303: `mul_const_assoc` and `add_const_assoc` no longer precompute a
+  constant product/sum that overflows (or, for products, underflows to zero)
+  in the target dtype. `(x * 1e30) * 1e30` previously simplified to `x * inf`
+  in float32 and `(x * 1e-30) * 1e-30` to `x * 0`; both now keep the
+  sequential form, matching torch. The guard mirrors in both e-graph engines
+  and only applies when both constant scalar values are known; ordinary
+  constants still reassociate.
 - MKT-239: ConvNeXt-Tiny no longer exports a 2x-slower ORT-CPU artifact
   after simplification (measured baseline 34.5 ms -> simplified 67.9 ms at
   114.8 MB -> 30.2 MB; reproduction on the MKT-401 host protocol measured

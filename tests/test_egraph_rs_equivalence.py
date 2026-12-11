@@ -866,6 +866,24 @@ def scalar_const_chain_folding(eg: Any) -> None:
 
 
 @scenario(["mul_const_assoc"])
+def mul_const_assoc_refuses_overflowing_product(eg: Any) -> None:
+    x = _leaf(eg, "x", (4, 8))
+    c1 = _scalar(eg, 1e30)
+    c2 = _scalar(eg, 1e30)
+    inner = eg.add(ENode("mul", (x, c1)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+    eg.add(ENode("mul", (inner, c2)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+
+
+@scenario(["mul_const_assoc"])
+def mul_const_assoc_refuses_underflowing_product_to_zero(eg: Any) -> None:
+    x = _leaf(eg, "x", (4, 8))
+    c1 = _scalar(eg, 1e-30)
+    c2 = _scalar(eg, 1e-30)
+    inner = eg.add(ENode("mul", (x, c1)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+    eg.add(ENode("mul", (inner, c2)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+
+
+@scenario(["mul_const_assoc"])
 def mul_const_assoc_rejects_non_broadcastable(eg: Any) -> None:
     x = _leaf(eg, "x", (4, 8))
     c1 = _leaf(eg, "c1", (4, 1), const=True)
@@ -1045,6 +1063,15 @@ def add_const_associativity(eg: Any) -> None:
     x = _leaf(eg, "x", (4, 8))
     c1 = _leaf(eg, "c1", (), const=True)
     c2 = _leaf(eg, "c2", (), const=True)
+    inner = eg.add(ENode("add", (x, c1)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+    eg.add(ENode("add", (inner, c2)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+
+
+@scenario(["add_const_assoc"])
+def add_const_assoc_refuses_overflowing_sum(eg: Any) -> None:
+    x = _leaf(eg, "x", (4, 8))
+    c1 = _scalar(eg, 2e38)
+    c2 = _scalar(eg, 2e38)
     inner = eg.add(ENode("add", (x, c1)), ClassMeta(shape=(4, 8), dtype=torch.float32))
     eg.add(ENode("add", (inner, c2)), ClassMeta(shape=(4, 8), dtype=torch.float32))
 

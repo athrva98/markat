@@ -22,6 +22,42 @@ def _scalar(eg: EGraph, value: float) -> int:
     return eg.add(ENode("scalar", (), (value,)), ClassMeta(shape=(), is_const=True, scalar_val=value))
 
 
+def _typed_scalar(eg: EGraph, value: float, dtype: object) -> int:
+    return eg.add(
+        ENode("scalar", (), (value,)),
+        ClassMeta(shape=(), dtype=dtype, is_const=True, scalar_val=value),
+    )
+
+
+def _mul_chain(
+    eg: EGraph, first: float, second: float, const_dtype: object, outer_dtype: object
+) -> tuple[int, int]:
+    x = _leaf(eg, "x", (4, 8))
+    c1 = _typed_scalar(eg, first, const_dtype)
+    c2 = _typed_scalar(eg, second, const_dtype)
+    inner = eg.add(ENode("mul", (x, c1)), ClassMeta(shape=(4, 8), dtype=outer_dtype))
+    outer = eg.add(ENode("mul", (inner, c2)), ClassMeta(shape=(4, 8), dtype=outer_dtype))
+    return outer, x
+
+
+def _add_chain(
+    eg: EGraph, first: float, second: float, const_dtype: object, outer_dtype: object
+) -> tuple[int, int]:
+    x = _leaf(eg, "x", (4, 8))
+    c1 = _typed_scalar(eg, first, const_dtype)
+    c2 = _typed_scalar(eg, second, const_dtype)
+    inner = eg.add(ENode("add", (x, c1)), ClassMeta(shape=(4, 8), dtype=outer_dtype))
+    outer = eg.add(ENode("add", (inner, c2)), ClassMeta(shape=(4, 8), dtype=outer_dtype))
+    return outer, x
+
+
+def _rewritten(eg: EGraph, outer: int, x: int, op: str) -> list[ENode]:
+    root = eg.classes[eg.find(outer)]
+    return [
+        node for node in root.nodes if node.op == op and node.args[0] == eg.find(x)
+    ]
+
+
 def _rule(name: str):
     rules = {r.name: r for r in build_standard_rules()}
     assert name in rules
@@ -219,6 +255,81 @@ def test_scalar_const_chain_folding() -> None:
     assert any(node.op == "mul" for node in merged.nodes)
 
 
+def test_mul_const_assoc_refuses_overflowing_product() -> None:
+    # (x * 1e30) * 1e30 is finite for x = 1e-40 in float32, but the
+    # precomputed 1e30 * 1e30 = 1e60 overflows float32 to inf.
+    eg = EGraph()
+    outer, x = _mul_chain(eg, 1e30, 1e30, torch.float32, torch.float32)
+    assert _apply(eg, "mul_const_assoc") == []
+    assert _rewritten(eg, outer, x, "mul") == []
+
+
+def test_mul_const_assoc_refuses_underflowing_product_to_zero() -> None:
+    # (x * 1e-30) * 1e-30 is nonzero for x = 1e30 in float32, but the
+    # precomputed 1e-30 * 1e-30 = 1e-60 underflows float32 to zero.
+    eg = EGraph()
+    outer, x = _mul_chain(eg, 1e-30, 1e-30, torch.float32, torch.float32)
+    assert _apply(eg, "mul_const_assoc") == []
+    assert _rewritten(eg, outer, x, "mul") == []
+
+
+def test_mul_const_assoc_refuses_nonfinite_float64_product() -> None:
+    eg = EGraph()
+    outer, x = _mul_chain(eg, 1e200, 1e200, torch.float64, torch.float64)
+    assert _apply(eg, "mul_const_assoc") == []
+    assert _rewritten(eg, outer, x, "mul") == []
+
+
+def test_mul_const_assoc_refuses_underflowing_float64_product_to_zero() -> None:
+    eg = EGraph()
+    outer, x = _mul_chain(eg, 1e-200, 1e-200, torch.float64, torch.float64)
+    assert _apply(eg, "mul_const_assoc") == []
+    assert _rewritten(eg, outer, x, "mul") == []
+
+
+def test_mul_const_assoc_refuses_overflowing_float16_product() -> None:
+    # 300 * 300 = 90000 exceeds the float16 maximum of 65504.
+    eg = EGraph()
+    outer, x = _mul_chain(eg, 300.0, 300.0, torch.float16, torch.float16)
+    assert _apply(eg, "mul_const_assoc") == []
+    assert _rewritten(eg, outer, x, "mul") == []
+
+
+def test_mul_const_assoc_uses_constant_dtype_when_outer_dtype_unknown() -> None:
+    eg = EGraph()
+    outer, x = _mul_chain(eg, 1e30, 1e30, torch.float32, None)
+    assert _apply(eg, "mul_const_assoc") == []
+    assert _rewritten(eg, outer, x, "mul") == []
+
+
+def test_mul_const_assoc_fires_with_zero_factor() -> None:
+    eg = EGraph()
+    outer, x = _mul_chain(eg, 0.0, 3.0, torch.float32, torch.float32)
+    assert _apply(eg, "mul_const_assoc") == ["mul_const_assoc"]
+    rewritten = _rewritten(eg, outer, x, "mul")
+    assert rewritten
+    merged = eg.classes[eg.find(rewritten[0].args[1])]
+    assert merged.meta.scalar_val == 0.0
+
+    eg2 = EGraph()
+    outer2, x2 = _mul_chain(eg2, 3.0, 0.0, torch.float32, torch.float32)
+    assert _apply(eg2, "mul_const_assoc") == ["mul_const_assoc"]
+    rewritten2 = _rewritten(eg2, outer2, x2, "mul")
+    assert rewritten2
+    merged2 = eg2.classes[eg2.find(rewritten2[0].args[1])]
+    assert merged2.meta.scalar_val == 0.0
+
+
+def test_mul_const_assoc_fires_for_ordinary_constants_without_dtypes() -> None:
+    eg = EGraph()
+    outer, x = _mul_chain(eg, 2.0, 3.0, None, None)
+    assert _apply(eg, "mul_const_assoc") == ["mul_const_assoc"]
+    rewritten = _rewritten(eg, outer, x, "mul")
+    assert rewritten
+    merged = eg.classes[eg.find(rewritten[0].args[1])]
+    assert merged.meta.scalar_val == 6.0
+
+
 def test_scalar_scale_absorption_into_matmul() -> None:
     eg = EGraph()
     x = _leaf(eg, "x", (4, 8))
@@ -362,6 +473,54 @@ def test_add_const_associativity() -> None:
     assert rewritten
     const_sum = eg.classes[eg.find(rewritten[0].args[1])]
     assert any(node.op == "add" for node in const_sum.nodes)
+
+
+def test_add_const_assoc_rejects_non_broadcastable_constants() -> None:
+    eg = EGraph()
+    x = _leaf(eg, "x", (4, 8))
+    c1 = _leaf(eg, "c1", (4, 1), const=True)
+    c2 = _leaf(eg, "c2", (3, 1), const=True)
+    inner = eg.add(ENode("add", (x, c1)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+    eg.add(ENode("add", (inner, c2)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+    assert _apply(eg, "add_const_assoc") == []
+
+
+def test_add_const_assoc_refuses_overflowing_sum() -> None:
+    # (x + 2e38) + 2e38 is finite for x = -1e38 in float32, but the
+    # precomputed 2e38 + 2e38 = 4e38 overflows float32 to inf.
+    eg = EGraph()
+    outer, x = _add_chain(eg, 2e38, 2e38, torch.float32, torch.float32)
+    assert _apply(eg, "add_const_assoc") == []
+    assert _rewritten(eg, outer, x, "add") == []
+
+
+def test_add_const_assoc_refuses_nonfinite_float64_sum() -> None:
+    eg = EGraph()
+    outer, x = _add_chain(eg, 1e308, 1e308, torch.float64, torch.float64)
+    assert _apply(eg, "add_const_assoc") == []
+    assert _rewritten(eg, outer, x, "add") == []
+
+
+def test_add_const_assoc_uses_constant_dtype_when_outer_dtype_unknown() -> None:
+    eg = EGraph()
+    outer, x = _add_chain(eg, 2e38, 2e38, torch.float32, None)
+    assert _apply(eg, "add_const_assoc") == []
+    assert _rewritten(eg, outer, x, "add") == []
+
+
+def test_add_const_assoc_fires_for_ordinary_scalar_constants() -> None:
+    eg = EGraph()
+    outer, x = _add_chain(eg, 2.0, 3.0, torch.float32, torch.float32)
+    assert _apply(eg, "add_const_assoc") == ["add_const_assoc"]
+    rewritten = _rewritten(eg, outer, x, "add")
+    assert rewritten
+    const_sum = eg.classes[eg.find(rewritten[0].args[1])]
+    assert any(node.op == "add" for node in const_sum.nodes)
+
+    eg2 = EGraph()
+    outer2, x2 = _add_chain(eg2, 2.0, 3.0, None, None)
+    assert _apply(eg2, "add_const_assoc") == ["add_const_assoc"]
+    assert _rewritten(eg2, outer2, x2, "add")
 
 
 def _typed_leaf(
