@@ -213,6 +213,22 @@ All notable changes to Markat are documented here. This project follows
   vit_b_32 0.95x) while artifact bytes fall 31-74% on the large models and
   SQNR is 28.7-58.7 dB where defined (vit_b_32's random-init reference
   output is all zeros). No kernel or TensorRT claims; that path is Epic 5.
+- The FWHT insertion gate (`_fwht_insertion_gate`) now measures both of its
+  SQNR arms in float64 on deep-copied probes (`_gain`/`_fold` preserve float64
+  instead of forcing float32; float32 and half-precision folds are unchanged).
+  The float32 statistic was discontinuous under CPU kernel-dispatch rounding:
+  quantizer tie-flips amplified ~1e-6 relative activation differences into
+  >1 dB of measured-gain movement (measured: 1.48 dB between AVX2 and scalar
+  dispatch on the slice-3 outlier-light pipeline fixture), so the
+  approve/refuse decision flipped across CI hosts near the 3 dB threshold
+  while passing locally. The float64 measurement moves <1e-3 dB under the same
+  variation, pinning the decision reproducibly on every host; a graph that
+  cannot be probed in float64 refuses insertion by name. Its SQNR caps are
+  FidelityMetrics' norm floors in squared form, so a reference at or below
+  the floor caps at 0 dB instead of dividing by ~zero power. Regression tests pin
+  invariance to ambient RNG/thread state and to CPU dispatch
+  (`test_gate_decision_invariant_to_ambient_rng_and_threads`,
+  `test_gate_gain_is_cpu_dispatch_invariant`).
 
 ### Changed
 - Process rigor: preflight is mandatory before every iteration
