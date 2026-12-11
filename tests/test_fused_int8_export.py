@@ -58,12 +58,17 @@ def _shared_qdq_graph(
     else:
         param_nodes = []
         dq_inputs = ["q", "scale", "zp"]
+    # The consumers are MatMul ops: duplication is gated on a fusable
+    # quantized consumer (MKT-239), so the shared-boundary helper must feed
+    # quantizable ops for the duplication assertions below to exercise the
+    # cloning path. Plain float consumers (Relu/Sigmoid) are pinned
+    # separately by ``test_per_consumer_qdq_keeps_boundary_shared_for_float_consumers``.
     nodes = [
         *param_nodes,
         helper.make_node("QuantizeLinear", ["x", dq_inputs[1], dq_inputs[2]], ["q"]),
         helper.make_node("DequantizeLinear", dq_inputs, ["dq"]),
-        helper.make_node("Relu", ["dq"], ["y1"]),
-        helper.make_node("Sigmoid", ["dq"], ["y2"]),
+        helper.make_node("MatMul", ["dq", "w1"], ["y1"], name="matmul_1"),
+        helper.make_node("MatMul", ["dq", "w2"], ["y2"], name="matmul_2"),
     ]
     outputs = [
         helper.make_tensor_value_info("y1", TensorProto.FLOAT, [2, 4]),
@@ -76,6 +81,12 @@ def _shared_qdq_graph(
         "shared_qdq",
         [helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 4])],
         outputs,
+    )
+    graph.initializer.extend(
+        [
+            helper.make_tensor("w1", TensorProto.FLOAT, [4, 4], [0.1] * 16),
+            helper.make_tensor("w2", TensorProto.FLOAT, [4, 4], [0.2] * 16),
+        ]
     )
     if not constant_params:
         graph.initializer.extend(
@@ -103,11 +114,11 @@ def test_per_consumer_qdq_duplicates_shared_boundary(
     # Every consumer reads its own dequantized value and each pair owns its
     # own scale / zero-point initializer.
     consumer_inputs = {
-        node.op_type: node.input[0]
+        node.name: node.input[0]
         for node in graph.node
-        if node.op_type in ("Relu", "Sigmoid")
+        if node.op_type == "MatMul"
     }
-    assert consumer_inputs["Relu"] != consumer_inputs["Sigmoid"]
+    assert consumer_inputs["matmul_1"] != consumer_inputs["matmul_2"]
     assert dequantize[0].input[1] != dequantize[1].input[1]
     assert dequantize[0].input[2] != dequantize[1].input[2]
     if not constant_params:
@@ -118,11 +129,14 @@ def test_per_consumer_qdq_duplicates_shared_boundary(
 
 
 def test_per_consumer_qdq_duplicates_repeated_input_edges() -> None:
+    # A quantizable consumer reading the shared tensor on both input edges
+    # (MatMul(dq, dq)) still gets one pair per edge: the repeated edge is a
+    # second consumer edge even though it is the same node.
     graph = helper.make_graph(
         [
             helper.make_node("QuantizeLinear", ["x", "scale", "zp"], ["q"]),
             helper.make_node("DequantizeLinear", ["q", "scale", "zp"], ["dq"]),
-            helper.make_node("Add", ["dq", "dq"], ["y"]),
+            helper.make_node("MatMul", ["dq", "dq"], ["y"]),
         ],
         "repeated_edge",
         [helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 4])],
@@ -136,8 +150,8 @@ def test_per_consumer_qdq_duplicates_repeated_input_edges() -> None:
     )
 
     assert onnx_export_module._materialize_per_consumer_qdq(graph) == 1
-    add = next(node for node in graph.node if node.op_type == "Add")
-    assert add.input[0] != add.input[1]
+    matmul = next(node for node in graph.node if node.op_type == "MatMul")
+    assert matmul.input[0] != matmul.input[1]
     assert len([n for n in graph.node if n.op_type == "DequantizeLinear"]) == 2
 
 
@@ -146,13 +160,14 @@ def test_per_consumer_qdq_keeps_nonconstant_parameters_shared() -> None:
         [
             helper.make_node("QuantizeLinear", ["x", "x_scale"], ["q"]),
             helper.make_node("DequantizeLinear", ["q", "x_scale"], ["dq"]),
-            helper.make_node("Relu", ["dq"], ["y1"]),
-            helper.make_node("Sigmoid", ["dq"], ["y2"]),
+            helper.make_node("MatMul", ["dq", "w"], ["y1"]),
+            helper.make_node("MatMul", ["dq", "w"], ["y2"]),
         ],
         "dynamic_scale",
         [
             helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 4]),
             helper.make_tensor_value_info("x_scale", TensorProto.FLOAT, []),
+            helper.make_tensor_value_info("w", TensorProto.FLOAT, [4, 4]),
         ],
         [
             helper.make_tensor_value_info("y1", TensorProto.FLOAT, [2, 4]),
@@ -188,6 +203,168 @@ def test_per_consumer_qdq_skips_single_consumer_and_graph_outputs() -> None:
 
     exposed = _shared_qdq_graph(as_graph_output=True)
     assert onnx_export_module._materialize_per_consumer_qdq(exposed) == 0
+
+
+def test_per_consumer_qdq_keeps_boundary_shared_for_float_consumers() -> None:
+    # MKT-239: a boundary feeding only plain float ops must stay shared.
+    # The exact-GELU decomposition reads its input twice (Div for erf(x),
+    # Mul for x * gelu(x)); duplicating the pair there adds a second
+    # QuantizeLinear consumer to the producer Linear's float output, which
+    # blocks ONNX Runtime from fusing that Linear into a QGemm at all.
+    graph = helper.make_graph(
+        [
+            helper.make_node("QuantizeLinear", ["x", "scale", "zp"], ["q"]),
+            helper.make_node("DequantizeLinear", ["q", "scale", "zp"], ["dq"]),
+            helper.make_node("Div", ["dq", "denom"], ["y1"]),
+            helper.make_node("Mul", ["dq", "half"], ["y2"]),
+        ],
+        "gelu_shared_boundary",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 4])],
+        [
+            helper.make_tensor_value_info("y1", TensorProto.FLOAT, [2, 4]),
+            helper.make_tensor_value_info("y2", TensorProto.FLOAT, [2, 4]),
+        ],
+    )
+    graph.initializer.extend(
+        [
+            helper.make_tensor("scale", TensorProto.FLOAT, [], [0.1]),
+            helper.make_tensor("zp", TensorProto.INT8, [], [0]),
+            helper.make_tensor("denom", TensorProto.FLOAT, [], [1.4142]),
+            helper.make_tensor("half", TensorProto.FLOAT, [], [0.5]),
+        ]
+    )
+    initializer_count = len(graph.initializer)
+
+    assert onnx_export_module._materialize_per_consumer_qdq(graph) == 0
+
+    assert len([n for n in graph.node if n.op_type == "QuantizeLinear"]) == 1
+    assert len([n for n in graph.node if n.op_type == "DequantizeLinear"]) == 1
+    assert len(graph.initializer) == initializer_count
+    for op_type in ("Div", "Mul"):
+        consumer = next(node for node in graph.node if node.op_type == op_type)
+        assert consumer.input[0] == "dq"
+
+
+def test_per_consumer_qdq_duplicates_for_quantize_linear_consumer() -> None:
+    # MKT-239 counterpart: a boundary feeding the next quantized module's
+    # QuantizeLinear input boundary (plus a float residual Add) must still
+    # duplicate, so the next module's op sees a single-consumer DQ and can
+    # fuse (the ConvNeXt stage-transition depthwise shape).
+    graph = helper.make_graph(
+        [
+            helper.make_node("QuantizeLinear", ["x", "scale", "zp"], ["q"]),
+            helper.make_node("DequantizeLinear", ["q", "scale", "zp"], ["dq"]),
+            helper.make_node("QuantizeLinear", ["dq", "scale2", "zp"], ["q2"]),
+            helper.make_node("Add", ["dq", "x"], ["y"]),
+        ],
+        "quantize_consumer_boundary",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 4])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [2, 4])],
+    )
+    graph.initializer.extend(
+        [
+            helper.make_tensor("scale", TensorProto.FLOAT, [], [0.1]),
+            helper.make_tensor("zp", TensorProto.INT8, [], [0]),
+            helper.make_tensor("scale2", TensorProto.FLOAT, [], [0.2]),
+        ]
+    )
+
+    assert onnx_export_module._materialize_per_consumer_qdq(graph) == 1
+
+    assert len([n for n in graph.node if n.op_type == "DequantizeLinear"]) == 2
+    quantize_consumer = [
+        node
+        for node in graph.node
+        if node.op_type == "QuantizeLinear" and node.input[0] == "dq"
+    ]
+    assert len(quantize_consumer) == 1
+    add = next(node for node in graph.node if node.op_type == "Add")
+    assert add.input[0] != "dq"
+    onnx.checker.check_model(
+        helper.make_model(graph, opset_imports=[helper.make_opsetid("", 19)])
+    )
+
+
+def _convnext_block_stats(amax: float, out_amax: float) -> LayerActivationStats:
+    return LayerActivationStats(
+        sample_inputs=torch.randn(4, 16),
+        output_energy=1.0,
+        max_abs_activation=amax,
+        percentile_999_abs=amax * 0.95,
+        min_activation=-amax,
+        max_activation=amax,
+        outlier_ratio=8.0,
+        out_max_abs_activation=out_amax,
+        out_percentile_999_abs=out_amax * 0.95,
+        out_min_activation=-out_amax,
+        out_max_activation=out_amax,
+    )
+
+
+class _ConvNeXtLikeBlock(nn.Module):
+    """One ConvNeXt block in miniature: depthwise conv, NHWC expand/GELU/project."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.dw = StaticINT8QDQConv2d(
+            nn.Conv2d(16, 16, 7, padding=3, groups=16, bias=True),
+            stats=LayerActivationStats(
+                sample_inputs=torch.randn(2, 16, 8, 8),
+                output_energy=1.0,
+                max_abs_activation=2.0,
+                percentile_999_abs=1.9,
+                min_activation=-2.0,
+                max_activation=2.0,
+                outlier_ratio=8.0,
+                out_max_abs_activation=2.5,
+                out_percentile_999_abs=2.4,
+                out_min_activation=-2.5,
+                out_max_activation=2.5,
+            ),
+        )
+        self.ln = nn.LayerNorm(16)
+        self.expand = StaticINT8QDQLinear(
+            nn.Linear(16, 64), stats=_convnext_block_stats(3.1, 4.7)
+        )
+        self.act = nn.GELU()
+        self.project = StaticINT8QDQLinear(
+            nn.Linear(64, 16), stats=_convnext_block_stats(5.3, 2.9)
+        )
+        self.gamma = nn.Parameter(torch.ones(16))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        y = self.dw(x).permute(0, 2, 3, 1)
+        y = self.ln(y)
+        y = self.expand(y)
+        y = self.act(y)
+        y = self.project(y)
+        y = (y * self.gamma).permute(0, 3, 1, 2)
+        return x + y
+
+
+def test_convnext_block_expand_linear_fuses_into_qgemm() -> None:
+    # MKT-239 regression pin (executed form, deterministic): the expand
+    # Linear's output boundary feeds both uses of the exact GELU
+    # decomposition. Duplicating that boundary per consumer left the expand
+    # Linear unfused (runtime weight DequantizeLinear every inference) while
+    # the project Linear fused; on convnext_tiny that priced as a measured
+    # ~2x ORT-CPU slowdown. The exported artifact must fuse every quantized
+    # op in the block.
+    torch.manual_seed(11)
+    model = _ConvNeXtLikeBlock().eval()
+    example = torch.randn(2, 16, 8, 8)
+
+    _proto, report = export_onnx(model, example, verify_ort=True)
+
+    assert report.onnx_checker_passed is True
+    audit = report.fusion_audit
+    assert audit["qlinear_conv"] == 1
+    assert audit["qlinear_gemm"] == 2
+    assert audit["quantized_conv"] == 0
+    assert audit["quantized_matmul"] == 0
+    assert audit["unfused_qdq_around_quantized"] == 0
+    assert report.ort_fidelity is not None
+    assert report.ort_fidelity.sqnr_db > 25.0
 from onnx import TensorProto, helper
 
 

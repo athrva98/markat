@@ -190,6 +190,14 @@ def _graph_attributes(node: onnx.NodeProto) -> Iterator[onnx.GraphProto]:
 
 _CONV_OPS = frozenset({"Conv", "ConvTranspose"})
 _MATMUL_OPS = frozenset({"Gemm", "MatMul"})
+#: Consumer ops that can fuse a preceding Q/DQ boundary into a quantized
+#: kernel (``QuantizeLinear`` included: it is the next quantized module's
+#: input boundary, whose own consumer then fuses through it). A shared
+#: boundary is duplicated per consumer edge only when at least one consumer
+#: is in this set (see :func:`_materialize_per_consumer_qdq`).
+_QDQ_FUSABLE_CONSUMER_OPS = frozenset(
+    {"Conv", "ConvTranspose", "MatMul", "Gemm", "QuantizeLinear"}
+)
 
 
 def _constant_tensor(node: onnx.NodeProto) -> onnx.TensorProto | None:
@@ -472,6 +480,23 @@ def _materialize_per_consumer_qdq(graph: onnx.GraphProto) -> int:
     op its own single-consumer boundary. TensorRT's documented form is one Q/DQ
     pair per quantizable input, so this is also the canonical provider shape.
 
+    Duplication is gated on the consumers (MKT-239): it runs only when at
+    least one consumer is a fusable quantized op (``Conv``/``MatMul``/``Gemm``
+    or a ``QuantizeLinear`` input boundary). When every consumer is a plain
+    float op, duplication is not merely useless, it is harmful: each clone
+    adds another ``QuantizeLinear`` consumer to the producer op's float
+    output tensor, and ONNX Runtime then refuses to fuse that producer at
+    all, leaving its weight ``DequantizeLinear`` and both activation
+    boundaries as runtime nodes on every inference. That is the ConvNeXt
+    expand-Linear shape, whose output boundary feeds both uses of the exact
+    GELU decomposition (``Div`` and ``Mul``): unconditional duplication left
+    all 18 expand linears unfused (measured 2x ORT-CPU slowdown), while the
+    shared pair fuses the producer and feeds both float consumers. A
+    boundary feeding a quantizable consumer keeps the duplicate so that
+    consumer can fuse (ResNet shared conv inputs, ConvNeXt stage-transition
+    depthwise inputs); in that mixed case the trade is one unfused producer
+    for the fused consumer(s), rather than every consumer staying unfused.
+
     Only the top-level graph is rewritten; Q/DQ inside ``If``/``Scan`` bodies is
     left untouched. Returns the number of duplicated consumer edges.
     """
@@ -501,6 +526,13 @@ def _materialize_per_consumer_qdq(graph: onnx.GraphProto) -> int:
             continue
         targets = consumers.get(dequantize.output[0], [])
         if len(targets) < 2:
+            continue
+        if not any(
+            consumer.op_type in _QDQ_FUSABLE_CONSUMER_OPS for consumer, _ in targets
+        ):
+            # No consumer can fuse this boundary, so a clone would only add
+            # a second QuantizeLinear consumer to the producer's float output
+            # and block the producer's own fusion (MKT-239).
             continue
         quantize = (
             quantize_producers.get(dequantize.input[0]) if dequantize.input else None
@@ -618,8 +650,10 @@ def export_onnx(
     resolved profile declares INT8 kernels; generic ORT CPU exports stay
     portable QDQ, report the audit without failing, and warn that fusion could
     not be enforced. A request with no quantized ops also warns. Shared
-    activations get one Q/DQ pair per consumer edge so a provider can fuse each
-    quantized op independently.
+    activations feeding a quantizable consumer get one Q/DQ pair per consumer
+    edge so a provider can fuse each quantized op independently; boundaries
+    feeding only plain float consumers stay shared so the producer op itself
+    remains fusable (MKT-239).
     """
     ex_tuple = (example_inputs,) if isinstance(example_inputs, torch.Tensor) else tuple(example_inputs)
     if not dynamic_shapes and any(
@@ -691,10 +725,11 @@ def export_onnx(
     # ORT and fail at load. Run on the produced proto before anything is written.
     _audit_graph_dtypes(proto.graph, profile)
 
-    # Give every consumer of a shared activation its own Q/DQ pair before the
-    # artifact is written: runtimes require a single-consumer dequantizer to
-    # fuse an op (see ``_materialize_per_consumer_qdq``). Parameters are copied
-    # verbatim, so the quantization grid and numerics are unchanged.
+    # Give every quantizable consumer of a shared activation its own Q/DQ
+    # pair before the artifact is written: runtimes require a
+    # single-consumer dequantizer to fuse an op (see
+    # ``_materialize_per_consumer_qdq``). Parameters are copied verbatim, so
+    # the quantization grid and numerics are unchanged.
     if not has_markat_domain:
         _materialize_per_consumer_qdq(proto.graph)
 
