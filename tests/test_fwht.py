@@ -29,6 +29,11 @@ gain is below the threshold must be refused by the gate.
 from __future__ import annotations
 
 import math
+import os
+from pathlib import Path
+import random
+import subprocess
+import sys
 
 import pytest
 import torch
@@ -40,6 +45,7 @@ import markat.fwht as fwht_module
 from markat.config import QuantScheme, QuantizationConfig
 from markat.quantization.planner import run_mixed_precision_quantization
 from markat.quantization.rotations import (
+    _fwht_insertion_gate,
     build_sylvester_hadamard,
     rotate_residual_streams,
 )
@@ -331,6 +337,382 @@ def test_gate_refuses_when_measured_sqnr_gain_is_small() -> None:
     assert _fwht_submodules(gm) == []
     with torch.no_grad():
         assert torch.equal(gm(x), reference)
+
+
+def _gate_run(heavy: bool):
+    """One direct gate measurement on a fresh traced net; returns decision + outputs."""
+    torch.manual_seed(311)
+    gm = _traced(_NonlinearStreamNet(heavy=heavy))
+    x = torch.randn(2, 16, 8, generator=torch.Generator().manual_seed(2))
+    with torch.no_grad():
+        reference = gm(x)
+    components, skips = rotate_residual_streams(
+        gm,
+        enable_fwht_insertion=True,
+        fwht_min_sqnr_gain_db=DEFAULT_GATE_DB,
+        calibration_batches=_batches(x),
+    )
+    with torch.no_grad():
+        output = gm(x)
+    return components, skips, _fwht_submodules(gm), reference, output
+
+
+def test_gate_decision_invariant_to_ambient_rng_and_threads() -> None:
+    """The gate decision must not move with ambient RNG consumption or thread count.
+
+    Regression (gate determinism): burning global RNG state and running under
+    ``torch.set_num_threads(1)`` vs ``(8)`` must yield the identical decision
+    (refuse on the outlier-light net, approve on the outlier-heavy net) and
+    the identical inserted-operator count. The gate samples nothing from the
+    global RNG (its profiler perturbation is seeded), and its float64
+    measurement is thread-count stable.
+
+    Cross-run output bit-identity is deliberately NOT asserted: float32 GEMM
+    reduction order varies with thread count / CPU dispatch (measured: folds
+    bit-identical, forward outputs move ~1e-7 across kernels), and bit-identity
+    across thread counts is not an ATen guarantee. Each arm's output is instead
+    checked against its own fresh same-thread reference below.
+    """
+    original_threads = torch.get_num_threads()
+    try:
+        for heavy, expected_inserted in ((False, 0), (True, 6)):
+            base_components, base_skips, base_fwht, _reference, _base_output = _gate_run(heavy)
+            assert len(base_fwht) == expected_inserted
+            for threads in (1, 8):
+                # Ambient-state burn: global torch RNG, stdlib RNG, and a thread-count change.
+                torch.randn(100_000)
+                for _ in range(1000):
+                    random.random()
+                torch.set_num_threads(threads)
+                components, skips, fwht, _ref, output = _gate_run(heavy)
+                assert skips == base_skips, (heavy, threads)
+                assert len(fwht) == len(base_fwht) == expected_inserted, (heavy, threads)
+                assert len(components) == len(base_components), (heavy, threads)
+                if base_components:
+                    assert components[0]["inserted_fwht"] == base_components[0]["inserted_fwht"]
+                    assert components[0]["sqnr_without_db"] == pytest.approx(
+                        base_components[0]["sqnr_without_db"], abs=1e-6
+                    )
+                    assert components[0]["sqnr_with_db"] == pytest.approx(
+                        base_components[0]["sqnr_with_db"], abs=1e-6
+                    )
+                # No cross-run output bit-equality here (see docstring): the
+                # per-arm checks below compare against this arm's OWN fresh
+                # reference, computed under the same thread count.
+                if heavy:
+                    _assert_stream_invariance(_ref, output, components[0]["anchor"])
+                else:
+                    assert torch.equal(output, _ref)  # refused: graph untouched
+    finally:
+        torch.set_num_threads(original_threads)
+
+
+#: Subprocess probe for the CPU-dispatch invariance test: runs the production
+#: pipeline arm of the slice-3 outlier-light control (the measurement whose
+#: float32 statistic sat within host noise of the gate threshold) and prints
+#: the gate's measured gain. ``MARKAT_EGRAPH=python`` pins the engine; the
+#: acceptance config disables the e-graph in both arms regardless.
+_GATE_DISPATCH_PROBE = """
+import os, sys
+os.environ["MARKAT_EGRAPH"] = "python"
+root = os.getcwd()
+sys.path.insert(0, os.path.join(root, "src"))
+sys.path.insert(0, os.path.join(root, "tests"))
+import importlib.util
+spec = importlib.util.spec_from_file_location(
+    "acc", os.path.join(root, "tests", "test_rotation_acceptance.py")
+)
+acc = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(acc)
+import torch
+import markat
+from markat.config import QuantScheme
+from markat.quantization import rotations as R
+
+orig = R._fwht_insertion_gate
+
+
+def wrapped(gm, comp, thr, batches):
+    r = orig(gm, comp, thr, batches)
+    print("GATE_APPROVED=%s GAIN=%.6f" % (r[0], r[2] - r[1]), flush=True)
+    return r
+
+
+R._fwht_insertion_gate = wrapped
+torch.manual_seed(acc.SEED_LIGHT_WEIGHTS)
+model = acc._LightNonlinearStreamNet().eval()
+inputs = (torch.randn((2, 16, 8), generator=acc._generator(acc.SEED_LIGHT_INPUTS)),)
+cfg = acc._simplify_config(QuantScheme.INT8_STATIC_QDQ, rotation=True, fwht_insertion=True)
+_gm, rep = markat.simplify(model, example_inputs=inputs, config=cfg)
+events = sum(1 for e in rep.rewrites if e.rule_name == "residual_stream_rotation")
+print("ROTATION_EVENTS=%d" % events, flush=True)
+"""
+
+
+def _dispatch_probe_gain(capability: str | None) -> tuple[bool, float, int]:
+    env = dict(os.environ)
+    env["PYTHONHASHSEED"] = "0"
+    if capability is None:
+        env.pop("ATEN_CPU_CAPABILITY", None)
+    else:
+        env["ATEN_CPU_CAPABILITY"] = capability
+    repo_root = Path(__file__).resolve().parent.parent
+    proc = subprocess.run(
+        [sys.executable, "-c", _GATE_DISPATCH_PROBE],
+        cwd=str(repo_root),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=900,
+    )
+    assert proc.returncode == 0, proc.stderr[-4000:]
+    approved = gain = events = None
+    for line in proc.stdout.splitlines():
+        if line.startswith("GATE_APPROVED="):
+            approved = "True" in line
+            gain = float(line.rsplit("GAIN=", 1)[1])
+        elif line.startswith("ROTATION_EVENTS="):
+            events = int(line.rsplit("=", 1)[1])
+    assert approved is not None and gain is not None and events is not None, proc.stdout[-2000:]
+    return approved, gain, events
+
+
+def test_gate_gain_is_cpu_dispatch_invariant() -> None:
+    """The measured gate gain must not move across CPU kernel dispatches.
+
+    Regression (MKT-301 slice-3 CI flip): the float32 gate statistic moved by
+    1.48 dB between AVX2 and scalar (``ATEN_CPU_CAPABILITY=default``) dispatch
+    on the outlier-light pipeline fixture — quantizer tie-flips amplify
+    kernel-level rounding differences — flipping the decision across hosts
+    near the 3 dB threshold. The float64 gate moves by <1e-3 dB under the same
+    switch. Each arm runs in a fresh subprocess because the CPU capability is
+    process-level dispatch state; on hosts where the env var is unsupported
+    (e.g. ARM) both arms trivially agree.
+    """
+    approved_native, gain_native, events_native = _dispatch_probe_gain(None)
+    approved_scalar, gain_scalar, events_scalar = _dispatch_probe_gain("default")
+    assert abs(gain_native - gain_scalar) < 0.05, (
+        f"gate gain moved across CPU dispatch: native {gain_native:.4f} dB vs "
+        f"scalar {gain_scalar:.4f} dB (float32 statistic measured 1.48 dB here)"
+    )
+    assert approved_native == approved_scalar
+    assert events_native == events_scalar == 0  # outlier-light control: refused everywhere
+
+
+def test_gate_exact_match_arm_caps_at_120db() -> None:
+    """An arm reproducing the reference exactly caps at 120 dB (FidelityMetrics parity).
+
+    The fabricated component names only the final norm, which has no INT8
+    lowering, so the without-rotation arm quantizes nothing and its output is
+    the reference itself: the gate must report the exact-match cap instead of
+    dividing by a zero noise power, and must refuse (gain vs the cap).
+    """
+    torch.manual_seed(311)
+    gm = _traced(_NonlinearStreamNet(heavy=False))
+    x = torch.randn(2, 16, 8, generator=torch.Generator().manual_seed(2))
+    comp = {"emb": "norm", "heads": [], "blocks": []}
+    approved, without_db, _with_db = _fwht_insertion_gate(gm, comp, DEFAULT_GATE_DB, _batches(x))
+    assert without_db == 120.0
+    assert approved is False
+
+
+class _ZeroRefNet(nn.Module):
+    """Two identical heads whose difference is exactly zero in FP32/FP64.
+
+    Pins the gate's zero-reference cap: the FP reference power is exactly 0
+    while the quantized arm differs, so the arm SQNR must be the 0 dB cap.
+    The scalar ``scale`` argument also pins non-tensor batch passthrough in
+    the gate's float64 batch conversion.
+    """
+
+    def __init__(self, dim: int = 8) -> None:
+        super().__init__()
+        self.embed = nn.Linear(dim, dim)
+        self.head = nn.Linear(dim, 4)
+        self.head2 = nn.Linear(dim, 4)
+        with torch.no_grad():
+            self.head2.weight.copy_(self.head.weight)
+            self.head2.bias.copy_(self.head.bias)
+
+    def forward(self, x: torch.Tensor, scale: float) -> torch.Tensor:
+        encoded = self.embed(x)
+        return (self.head(encoded) - self.head2(encoded)) * scale
+
+
+def test_gate_zero_reference_arm_returns_zero_db() -> None:
+    torch.manual_seed(312)
+    gm = _traced(_ZeroRefNet())
+    x = torch.randn(2, 8, generator=torch.Generator().manual_seed(4))
+    comp = {"emb": "head", "heads": [], "blocks": []}
+    approved, without_db, with_db = _fwht_insertion_gate(gm, comp, DEFAULT_GATE_DB, [(x, 2.0)])
+    assert without_db == 0.0
+    assert with_db == 0.0
+    assert approved is False
+
+
+def test_gate_tiny_reference_arm_returns_zero_db() -> None:
+    """A nonzero reference at/below FidelityMetrics' 1e-12 norm floor caps at 0 dB.
+
+    The heads differ by a 1e-14 bias delta (applied in float64, where it is
+    representable), so the reference power is nonzero but its norm is below
+    the 1e-12 floor FidelityMetrics uses — the squared form of that floor is
+    what the gate's cap must apply, not an exact-zero test. The quantized arm
+    still differs from the reference by ordinary quantization error, so this
+    exercises the reference-power cap branch, not the exact-match cap.
+    """
+    torch.manual_seed(312)
+    gm = _traced(_ZeroRefNet()).double()
+    with torch.no_grad():
+        gm.head2.bias.add_(1e-14)
+    x = torch.randn(2, 8, generator=torch.Generator().manual_seed(4))
+    comp = {"emb": "head", "heads": [], "blocks": []}
+    approved, without_db, with_db = _fwht_insertion_gate(gm, comp, DEFAULT_GATE_DB, [(x, 2.0)])
+    assert without_db == 0.0
+    assert with_db == 0.0
+    assert approved is False
+
+
+def test_gate_unmeasurable_probe_refuses_by_name() -> None:
+    """A probe that cannot evaluate (here: calibration shape mismatch) refuses.
+
+    The gate's float64 arms raise on the mismatched batch; the refusal must
+    surface as the named skip with the graph untouched — never as an
+    exception escaping ``rotate_residual_streams`` and never as insertion.
+    """
+    torch.manual_seed(302)
+    gm = _traced(_NonlinearStreamNet(heavy=True))
+    x = torch.randn(2, 16, 8, generator=torch.Generator().manual_seed(2))
+    with torch.no_grad():
+        reference = gm(x)
+    bad_batch = (torch.randn(2, 16, 7, generator=torch.Generator().manual_seed(5)),)
+    components, skips = rotate_residual_streams(
+        gm,
+        enable_fwht_insertion=True,
+        fwht_min_sqnr_gain_db=DEFAULT_GATE_DB,
+        calibration_batches=[bad_batch],
+    )
+    assert components == []
+    assert ("norm", "fwht_gain_below_threshold") in skips
+    assert _fwht_submodules(gm) == []
+    with torch.no_grad():
+        assert torch.equal(gm(x), reference)
+
+
+class _TokenNestedNet(nn.Module):
+    """Embedding-lookup net consuming long indices nested in dict/list batch containers.
+
+    Pins the gate's float64 batch conversion: integral (token indices) and bool
+    tensors must pass through untouched — only floating/complex tensors are
+    promoted — and nested containers must recurse. Doubling the indices makes
+    the lookup fail and the gate refuse forever on a supported source family.
+    """
+
+    def __init__(self, dim: int = 32) -> None:
+        super().__init__()
+        self.embed = nn.Embedding(11, dim)
+        self.norm = nn.RMSNorm(dim)
+        self.head = nn.Linear(dim, 5)
+
+    def forward(self, payload: dict) -> torch.Tensor:
+        idx = payload["idx"]
+        scale = payload["aux"][0]
+        mask = payload["mask"]
+        return self.head(self.norm(self.embed(idx))) * scale * mask.float()
+
+
+class _TokenNet(nn.Module):
+    """Same lookup shape with the indices as a plain top-level batch argument."""
+
+    def __init__(self, dim: int = 32) -> None:
+        super().__init__()
+        self.embed = nn.Embedding(11, dim)
+        self.norm = nn.RMSNorm(dim)
+        self.head = nn.Linear(dim, 5)
+
+    def forward(self, idx: torch.Tensor) -> torch.Tensor:
+        return self.head(self.norm(self.embed(idx)))
+
+
+def test_gate_preserves_integral_indices_in_nested_batches() -> None:
+    """Token-index calibration batches must reach a finite gate measurement.
+
+    The plain ``(idx,)`` arm is the failing-first pin: promoting the long
+    indices to float64 breaks the embedding lookup, the blanket probe
+    fallback swallows it, and the gate refuses with -inf/-inf forever. The
+    nested arm pins container recursion (dict/list) with the same semantics.
+    """
+    torch.manual_seed(313)
+    comp = {"emb": "head", "heads": [], "blocks": []}
+    idx = torch.tensor([[1, 2, 3, 4], [5, 6, 7, 8]])
+    approved, without_db, with_db = _fwht_insertion_gate(
+        _traced(_TokenNet()), comp, DEFAULT_GATE_DB, [(idx,)]
+    )
+    assert math.isfinite(without_db), without_db
+    assert math.isfinite(with_db), with_db
+    assert approved == (with_db - without_db > DEFAULT_GATE_DB)
+
+    payload = {
+        "idx": idx,
+        "aux": [torch.tensor(2.0)],
+        "mask": torch.ones(2, 4, 1, dtype=torch.bool),
+    }
+    approved, without_db, with_db = _fwht_insertion_gate(
+        _traced(_TokenNestedNet()), comp, DEFAULT_GATE_DB, [(payload,)]
+    )
+    assert math.isfinite(without_db), without_db
+    assert math.isfinite(with_db), with_db
+    assert approved == (with_db - without_db > DEFAULT_GATE_DB)
+
+
+class _PlainStreamNet(nn.Module):
+    """The slice-1 foldable shape (no stream nonlinearity) over existing blocks."""
+
+    def __init__(self, dim: int = 32, heads: int = 4, blocks: int = 2) -> None:
+        super().__init__()
+        self.embed = nn.Linear(8, dim)
+        self.blocks = nn.ModuleList(_NonlinearBlock(dim, heads) for _ in range(blocks))
+        self.norm = nn.RMSNorm(dim)
+        self.head = nn.Linear(dim, 6)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        tokens = self.embed(x)
+        for block in self.blocks:
+            tokens = block(tokens)
+        return self.head(self.norm(tokens).mean(dim=1))
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_half_writer_fold_floors_at_float32(dtype: torch.dtype) -> None:
+    """Writer folds on half-precision models compute in float32, then cast.
+
+    The writer matrix carries the embedder-param dtype, so without the
+    float32 floor a uniform fp16/bf16 model's writer folds would compute in
+    half precision — unlike the reader path, which floors through ``_gain``.
+    Expected weights are the matrix product in float32 over the exactly
+    upcast half operands, cast back — bit-for-bit. Dim 512 is load-bearing:
+    at small widths the CPU half GEMMs happen to reproduce the
+    float32-then-cast result exactly, while at width 512 their accumulation
+    order diverges in dozens of entries per matrix (measured), which is
+    what makes this pin able to fail at all.
+    """
+    dim = 512
+    torch.manual_seed(317)
+    net = _PlainStreamNet(dim=dim, heads=8, blocks=1).eval()
+    writers_before = {
+        path: net.get_submodule(path).weight.detach().clone()
+        for path in ("embed", "blocks.0.out", "blocks.0.fc2")
+    }
+    gm = _traced(net.to(dtype))
+    components, skips = rotate_residual_streams(gm)
+    assert skips == [] and len(components) == 1
+    # ``write`` for an all-RMSNorm component is ``eye @ Q^T`` with ``Q`` built in
+    # the parameter dtype (a contiguous product, not a transposed view — GEMM
+    # summation order is layout-sensitive, so the expected product must use the
+    # same layout to be bit-comparable); in float32 that is the upcast transpose.
+    write_f32 = build_sylvester_hadamard(dim, dtype=dtype).t().contiguous().float()
+    for path, before in writers_before.items():
+        expected = (write_f32 @ before.to(dtype).float()).to(dtype)
+        assert torch.equal(gm.get_submodule(path).weight, expected), path
 
 
 def test_cost_gate_mutation_forcing_insertion_below_threshold() -> None:
