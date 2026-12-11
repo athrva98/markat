@@ -33,6 +33,7 @@ from markat.ir.regions import (
 )
 from markat.passes.identities import (
     _all_equal,
+    _all_zero_signbit,
     _arithmetic_kind,
     _concrete_shape as _identity_concrete_shape,
     _dtype as _identity_dtype,
@@ -990,6 +991,24 @@ def test_identity_helpers_defensive_paths() -> None:
     assert _identity_dtype(3) is None
     assert _all_equal(_RaisesOnCompare(), 0) is False
 
+    # _all_zero_signbit (MKT-1306): an empty tensor is not uniformly
+    # signed-zero in either direction, a mixed-sign tensor matches
+    # neither spelling, and a value whose signbit computation fails is
+    # refused rather than assumed safe.
+    assert _all_zero_signbit(torch.empty(0), negative=True) is False
+    assert _all_zero_signbit(torch.empty(0), negative=False) is False
+    assert _all_zero_signbit(torch.tensor([0.0, -0.0]), negative=True) is False
+    assert _all_zero_signbit(torch.tensor([0.0, -0.0]), negative=False) is False
+    assert _all_zero_signbit(torch.full((2,), -0.0), negative=True) is True
+    assert _all_zero_signbit(torch.zeros(2), negative=False) is True
+
+    class _RaisesOnSignbit:
+        def numel(self) -> int:
+            return 1
+
+    assert _all_zero_signbit(_RaisesOnSignbit(), negative=True) is False
+    assert _all_zero_signbit(_RaisesOnSignbit(), negative=False) is False
+
     graph = fx.Graph()
     tensor_meta_only = graph.placeholder("tensor_meta_only")
     tensor_meta_only.meta["tensor_meta"] = torch.zeros(2, dtype=torch.float64)
@@ -1161,6 +1180,26 @@ def test_scalar_identity_complex_operands_are_kept(target, scalar) -> None:
     # for any of these constants, so no identity elision is provable.
     gm = _scalar_identity_gm(
         target, scalar, x_dtype=torch.complex64, out_dtype=torch.complex64
+    )
+
+    assert eliminate_aten_scalar_identities(gm) == []
+    assert any(node.target is target for node in gm.graph.nodes)
+
+
+@pytest.mark.parametrize(
+    "target,constant",
+    [
+        (torch.ops.aten.add.Tensor, torch.zeros(2, 3, dtype=torch.complex64)),
+        (torch.ops.aten.sub.Tensor, torch.zeros(2, 3, dtype=torch.complex64)),
+        (torch.ops.aten.mul.Tensor, torch.ones(2, 3, dtype=torch.complex64)),
+        (torch.ops.aten.div.Tensor, torch.ones(2, 3, dtype=torch.complex64)),
+    ],
+)
+def test_tensor_identity_complex_constants_are_kept(target, constant) -> None:
+    # Tensor-constant spellings on complex inputs: same refusal as the
+    # literal forms above (MKT-1306) -- no complex identity is sign-exact.
+    gm = _tensor_identity_gm(
+        target, constant, x_dtype=torch.complex64, out_dtype=torch.complex64
     )
 
     assert eliminate_aten_scalar_identities(gm) == []
