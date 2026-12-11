@@ -619,6 +619,36 @@ def resynthesize_linear_modules(gm: fx.GraphModule) -> int:
     return count
 
 
+def _lifted_node_dtype(node: fx.Node) -> Any:
+    """Dtype trustworthy enough to stamp on a lifted e-class (MKT-1302).
+
+    Exact export metadata (``tensor_meta``/``val``) wins; otherwise the
+    propagated ``markat_dtype`` is used only when actually present.
+    ``extract_node_shape_dtype`` defaults a missing ``markat_dtype`` to
+    float32 for costing, and that fabricated tag must never reach the
+    e-graph, where the identity rules treat tag equality as proof that
+    no promotion would be dropped. Missing stays ``None`` (unknown),
+    which the rules refuse.
+    """
+    tensor_meta = node.meta.get("tensor_meta")
+    if tensor_meta is not None and hasattr(tensor_meta, "dtype"):
+        dtype = tensor_meta.dtype
+        if isinstance(dtype, torch.dtype):
+            return dtype
+    if (
+        isinstance(tensor_meta, (tuple, list))
+        and len(tensor_meta) > 0
+        and hasattr(tensor_meta[0], "dtype")
+    ):
+        dtype = tensor_meta[0].dtype
+        if isinstance(dtype, torch.dtype):
+            return dtype
+    val = node.meta.get("val")
+    if isinstance(val, torch.Tensor):
+        return val.dtype
+    return node.meta.get("markat_dtype")
+
+
 def run_egraph_simplification(
     gm: fx.GraphModule,
     config: AlgebraicConfig,
@@ -685,6 +715,7 @@ def run_egraph_simplification(
             continue
 
         shape, dtype = extract_node_shape_dtype(node)
+        dtype = _lifted_node_dtype(node)
         is_const = bool(node.meta.get("is_static_const", node.op == "get_attr"))
 
         if (

@@ -1772,6 +1772,125 @@ def test_const_cancel_end_to_end_float_pair_stays(monkeypatch: pytest.MonkeyPatc
         assert arith.count("sub") == 1, name
 
 
+class _DivOneModel(nn.Module):
+    """``x / 1``: integer true division promotes to the default float."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x / 1
+
+
+class _MulOneFloatModel(nn.Module):
+    """``x * 1.0``: a float literal promotes an integral tensor."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x * 1.0
+
+
+class _AddZeroFloatModel(nn.Module):
+    """``x + 0.0``: a float literal promotes an integral tensor."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x + 0.0
+
+
+def _run_identity_promotion_integration(
+    monkeypatch: pytest.MonkeyPatch,
+    engine_name: str,
+    model: nn.Module,
+    sample: torch.Tensor,
+    *,
+    example_inputs: tuple[Any, ...] | None,
+    dynamic_shapes: Any = None,
+) -> torch.Tensor:
+    monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
+    monkeypatch.setenv("MARKAT_EGRAPH", "python" if engine_name == "python" else "rust")
+    gm = fx.symbolic_trace(model.eval())
+    run_egraph_simplification(
+        gm,
+        config=AlgebraicConfig(enabled=True),
+        hardware=HardwareProfile(),
+        example_inputs=example_inputs,
+        dynamic_shapes=dynamic_shapes,
+    )
+    with torch.no_grad():
+        return gm(sample)
+
+
+def test_identity_promotion_no_example_inputs_both_engines(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # MKT-1302 round 2: with no example inputs the symbolic seeder must not
+    # manufacture a float32 placeholder/result dtype that makes the
+    # identity guard fire. The operations stay, so an int32 runtime input
+    # still promotes to float32 exactly as torch does.
+    sample = torch.tensor([[1, 2], [3, 4]], dtype=torch.int32)
+    for model in (_DivOneModel(), _MulOneFloatModel(), _AddZeroFloatModel()):
+        with torch.no_grad():
+            reference = model(sample)
+        assert reference.dtype == torch.float32
+        for name in ENGINE_NAMES:
+            output = _run_identity_promotion_integration(
+                monkeypatch, name, model, sample, example_inputs=None
+            )
+            assert output.dtype == reference.dtype, (type(model).__name__, name)
+            assert torch.equal(output, reference), (type(model).__name__, name)
+
+
+def test_identity_promotion_dynamic_shapes_both_engines(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The dynamic branch must not overwrite ShapeProp's promoted result
+    # dtype with the first operand's dtype.
+    from torch.export import Dim
+
+    sample = torch.tensor([[1, 2], [3, 4]], dtype=torch.int32)
+    model = _DivOneModel()
+    with torch.no_grad():
+        reference = model(sample)
+    for name in ENGINE_NAMES:
+        output = _run_identity_promotion_integration(
+            monkeypatch,
+            name,
+            model,
+            sample,
+            example_inputs=(sample,),
+            dynamic_shapes={"x": {0: Dim("batch", min=1, max=8)}},
+        )
+        assert output.dtype == reference.dtype, name
+        assert torch.equal(output, reference), name
+
+
+def test_identity_promotion_public_simplify_no_example(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Public simplify() runs the identities pass before the e-graph; with
+    # example_inputs=None neither pass may elide ``x + 0.0`` on an
+    # integral input.
+    from markat.config import QuantizationConfig, SimplificationConfig
+    from markat.simplifier import simplify
+
+    sample = torch.tensor([[1, 2], [3, 4]], dtype=torch.int32)
+    model = _AddZeroFloatModel()
+    with torch.no_grad():
+        reference = model(sample)
+    for name in ENGINE_NAMES:
+        monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
+        monkeypatch.setenv(
+            "MARKAT_EGRAPH", "python" if name == "python" else "rust"
+        )
+        simplified, _report = simplify(
+            model.eval(),
+            example_inputs=None,
+            config=SimplificationConfig(
+                quantization=QuantizationConfig(enabled=False)
+            ),
+        )
+        with torch.no_grad():
+            output = simplified(sample)
+        assert output.dtype == reference.dtype, name
+        assert torch.equal(output, reference), name
+
+
 def test_environment_selects_python_engine(monkeypatch: pytest.MonkeyPatch) -> None:
     # The suite may run with MARKAT_REQUIRE_RS=1; forcing Python conflicts with
     # it by design, so this test clears the requirement before selecting.
