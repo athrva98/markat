@@ -181,6 +181,18 @@ class QuantizationConfig:
         default_factory=lambda: [QuantScheme.FP32, QuantScheme.FP16, QuantScheme.BF16]
     )
     output_channel_weights: list[float] | None = None
+    # MKT-305: dual-mode planner. The default quality mode preserves the
+    # legacy byte-savings-under-distortion-budget decisions exactly.
+    # Latency mode instead minimizes total distortion subject to the
+    # deterministic roofline cap ``max_latency_ms`` (declared
+    # HardwareProfile peaks convert cost-model FLOPs/bytes to ms; see
+    # ``quantization/planner.py`` ``_roofline_latency_ms``).
+    planner_mode: str = "meet_quality_maximize_speed"
+    max_latency_ms: float | None = None
+    # MKT-305: "legacy" keeps the historical single-draw sensitivity amp
+    # (default decisions unchanged); "hutchinson" prices layers with the
+    # K-probe trace estimator stored in ``task_jacobian_trace``.
+    sensitivity_estimator: str = "legacy"
     verify_end_to_end: bool = True
 
 
