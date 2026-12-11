@@ -80,7 +80,8 @@ class MarkatSimplifier:
         self.cost_model = RooflineCostModel(self.config.hardware)
         # MKT-302: Hessians are accumulated only when GPTQ will consume them.
         self.profiler = CalibrationProfiler(
-            collect_hessian=self.config.quantization.enable_gptq
+            collect_hessian=self.config.quantization.enable_gptq,
+            sensitivity_estimator=self.config.quantization.sensitivity_estimator,
         )
 
     def _simplify_region(
@@ -357,6 +358,7 @@ class MarkatSimplifier:
                 skip_rewrites=skip_rewrites,
                 force_fp32_layers=force_fp32_layers,
                 applied_items=applied_quant,
+                hardware=self.config.hardware,
             )
             report.rewrites.extend(quant_events)
             record_rewrites_from_events(gm, quant_events)

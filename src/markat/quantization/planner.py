@@ -20,7 +20,7 @@ import torch.nn as nn
 
 from markat.backends.profiles import QDQDialect, TargetBackendProfile
 from markat.calibration.profiler import CalibrationProfile, _extract_primary_tensor
-from markat.config import QuantScheme, QuantizationConfig
+from markat.config import HardwareProfile, QuantScheme, QuantizationConfig
 from markat.cost_model import _dtype_bytes
 from markat.passes.folding import _set_submodule
 from markat.quantization.ops import (
@@ -39,6 +39,10 @@ from markat.quantization.scaling import apply_awq_scaling
 from markat.report import FidelityMetrics, LayerQuantDecision, RewriteEvent
 
 
+_MEET_QUALITY = "meet_quality_maximize_speed"
+_MEET_LATENCY = "meet_latency_maximize_quality"
+
+
 @dataclass
 class _CandidateEval:
     scheme: QuantScheme
@@ -46,6 +50,39 @@ class _CandidateEval:
     benefit_score: float
     distortion: float
     sqnr_db: float
+    # MKT-305: deterministic roofline latency cost in ms (see
+    # ``_roofline_latency_ms``); 0.0 for hand-built candidates.
+    latency_ms: float = 0.0
+
+
+def _roofline_latency_ms(flops: float, mem_bytes: float, hardware: HardwareProfile) -> float:
+    """Roofline latency in ms from the cost model's work units.
+
+    Units mapping (the cost model emits FLOPs and bytes; the declared
+    ``HardwareProfile`` peaks convert them): 1 TFLOP/s = 1e9 FLOP/ms and
+    1 GB/s = 1e6 byte/ms, so ``latency = max(flops / peak_rate,
+    mem_bytes / bandwidth) + launch_overhead``. These are declared-profile
+    figures, never measured runtime values; the planner trades on this
+    deterministic observable only.
+    """
+    flops_per_ms = max(float(hardware.peak_tflops_fp32), 1e-12) * 1e9
+    bytes_per_ms = max(float(hardware.memory_bandwidth_gbps), 1e-12) * 1e6
+    return max(flops / flops_per_ms, mem_bytes / bytes_per_ms) + float(
+        hardware.kernel_launch_overhead_us
+    ) / 1000.0
+
+
+def _layer_work_flops(mod: nn.Module, x_eval: torch.Tensor, y_ref: torch.Tensor) -> float:
+    """Exact MAC FLOPs for a Linear/Conv2d candidate evaluation batch."""
+    assert isinstance(mod, (nn.Linear, nn.Conv2d))
+    if isinstance(mod, nn.Linear):
+        return 2.0 * x_eval.numel() * mod.out_features
+    return (
+        2.0
+        * y_ref.numel()
+        * (mod.in_channels // mod.groups)
+        * math.prod(mod.kernel_size)
+    )
 
 
 def _evaluate_layer_candidates(
@@ -54,6 +91,7 @@ def _evaluate_layer_candidates(
     config: QuantizationConfig,
     profile: CalibrationProfile | None,
     asymmetric_activation: bool = False,
+    hardware: HardwareProfile | None = None,
 ) -> tuple[int, list[_CandidateEval]]:
     """Measure byte savings and activation-aware distortion across Linear or Conv2d candidates."""
     assert isinstance(mod, (nn.Linear, nn.Conv2d))
@@ -87,6 +125,10 @@ def _evaluate_layer_candidates(
         ref_energy = float(y_ref.pow(2).sum().item())
         scale_to_batch = 1.0 / max(x_eval.shape[0], 1)
 
+    hw = hardware if hardware is not None else HardwareProfile()
+    work_flops = _layer_work_flops(mod, x_eval, y_ref)
+    activation_bytes = (x_eval.numel() + y_ref.numel()) * _dtype_bytes(mod.weight.dtype)
+
     is_protected = is_protected_module(name, config.protected_module_patterns)
     allowed_for_layer = (
         [s for s in config.candidate_schemes if s in config.protected_allowed_schemes]
@@ -109,6 +151,9 @@ def _evaluate_layer_candidates(
                     benefit_score=0.0,
                     distortion=0.0,
                     sqnr_db=120.0,
+                    latency_ms=_roofline_latency_ms(
+                        work_flops, orig_bytes + activation_bytes, hw
+                    ),
                 )
             )
             continue
@@ -154,6 +199,9 @@ def _evaluate_layer_candidates(
                 benefit_score=benefit,
                 distortion=est_global_distortion,
                 sqnr_db=sqnr,
+                latency_ms=_roofline_latency_ms(
+                    work_flops, qbytes + activation_bytes, hw
+                ),
             )
         )
         # Release the candidate buffers before the next scheme is built; otherwise
@@ -163,13 +211,75 @@ def _evaluate_layer_candidates(
     return orig_bytes, candidates
 
 
+def _solve_latency_knapsack(
+    layer_names: list[str],
+    all_candidates: dict[str, list[_CandidateEval]],
+    max_latency_ms: float,
+) -> dict[str, _CandidateEval]:
+    """Exact Pareto DP minimizing total distortion subject to a latency cap.
+
+    States are ``(latency_ms, distortion, choices)``; dominated states
+    (another state no slower and no more distorting) are pruned each layer,
+    so the result is the budget-feasible optimum -- no bucket rounding.
+    When even the cheapest assignment exceeds the cap, fall back to the
+    per-layer minimum-latency candidate (the minimum total latency).
+    """
+    states: list[tuple[float, float, tuple[int, ...]]] = [(0.0, 0.0, ())]
+    for name in layer_names:
+        expanded: list[tuple[float, float, tuple[int, ...]]] = []
+        for latency, distortion, choices in states:
+            for c_idx, cand in enumerate(all_candidates[name]):
+                total_latency = latency + cand.latency_ms
+                if total_latency <= max_latency_ms:
+                    expanded.append(
+                        (total_latency, distortion + cand.distortion, choices + (c_idx,))
+                    )
+        if not expanded:
+            return {
+                n: min(all_candidates[n], key=lambda c: (c.latency_ms, c.distortion))
+                for n in layer_names
+            }
+        expanded.sort(key=lambda s: (s[0], s[1]))
+        states = []
+        best_distortion = math.inf
+        for state in expanded:
+            if state[1] < best_distortion:
+                states.append(state)
+                best_distortion = state[1]
+
+    _, _, best_choices = min(states, key=lambda s: (s[1], s[0]))
+    return {
+        name: all_candidates[name][c_idx]
+        for name, c_idx in zip(layer_names, best_choices)
+    }
+
+
 def _solve_multiple_choice_knapsack(
     layer_names: list[str],
     all_candidates: dict[str, list[_CandidateEval]],
     distortion_budget: float,
     num_buckets: int = 400,
+    *,
+    mode: str = _MEET_QUALITY,
+    max_latency_ms: float | None = None,
 ) -> dict[str, _CandidateEval]:
-    """Exact Multiple-Choice Knapsack DP maximizing benefit within `distortion_budget`."""
+    """Multiple-choice knapsack in quality or latency mode.
+
+    ``meet_quality_maximize_speed`` (default, legacy): bucketed DP
+    maximizing benefit (deterministic byte savings) within
+    ``distortion_budget`` -- decisions are unchanged from the pre-MKT-305
+    solver. ``meet_latency_maximize_quality``: exact Pareto DP minimizing
+    total distortion subject to total ``latency_ms <= max_latency_ms``
+    (the distortion budget is then unused).
+    """
+    if mode not in (_MEET_QUALITY, _MEET_LATENCY):
+        raise ValueError(
+            f"mode must be {_MEET_QUALITY!r} or {_MEET_LATENCY!r}, got {mode!r}"
+        )
+    if mode == _MEET_LATENCY:
+        if max_latency_ms is None or max_latency_ms <= 0:
+            raise ValueError("max_latency_ms must be positive in latency mode")
+        return _solve_latency_knapsack(layer_names, all_candidates, float(max_latency_ms))
     if distortion_budget <= 0 or not layer_names:
         return {name: all_candidates[name][0] for name in layer_names}
 
@@ -253,14 +363,31 @@ def run_mixed_precision_quantization(
     skip_rewrites: set[str] | None = None,
     force_fp32_layers: set[str] | None = None,
     applied_items: set[str] | None = None,
+    hardware: HardwareProfile | None = None,
 ) -> list[RewriteEvent]:
     """Run SmoothQuant/Hadamard outlier smoothing and assign optimal per-op precision across Linear & Conv2d.
 
-    The knapsack maximizes byte savings subject to the measured distortion
-    budget. It does not trade distortion for a nominal speed factor.
+    Default quality mode maximizes byte savings subject to the measured
+    distortion budget. Opt-in latency mode (``config.planner_mode`` =
+    ``meet_latency_maximize_quality`` with ``config.max_latency_ms``)
+    minimizes total distortion subject to the deterministic roofline
+    latency cap (``_roofline_latency_ms``); the end-to-end guardrail then
+    only upgrades assignments that keep the total within the cap.
     """
     if not config.enabled:
         return []
+
+    if config.planner_mode not in (_MEET_QUALITY, _MEET_LATENCY):
+        raise ValueError(
+            f"planner_mode must be {_MEET_QUALITY!r} or {_MEET_LATENCY!r}, "
+            f"got {config.planner_mode!r}"
+        )
+    latency_mode = config.planner_mode == _MEET_LATENCY
+    if latency_mode and (config.max_latency_ms is None or config.max_latency_ms <= 0):
+        raise ValueError(
+            "max_latency_ms must be positive when planner_mode is "
+            f"{_MEET_LATENCY!r}"
+        )
 
     events: list[RewriteEvent] = []
     qmap = quantization_map if quantization_map is not None else {}
@@ -312,11 +439,18 @@ def run_mixed_precision_quantization(
     if not eligible_mods:
         return events
 
+    resolved_hardware = (
+        hardware
+        if hardware is not None
+        else (target_backend.hardware if target_backend is not None else HardwareProfile())
+    )
+
     orig_bytes_map: dict[str, int] = {}
     candidates_map: dict[str, list[_CandidateEval]] = {}
     for name, mod in eligible_mods.items():
         obytes, cands = _evaluate_layer_candidates(
-            name, mod, config, profile, asymmetric_activation=asymmetric_act
+            name, mod, config, profile, asymmetric_activation=asymmetric_act,
+            hardware=resolved_hardware,
         )
         orig_bytes_map[name] = obytes
         candidates_map[name] = cands
@@ -338,7 +472,16 @@ def run_mixed_precision_quantization(
     distortion_budget = max(sample_ref_energy * allowed_noise_ratio, 1e-12)
 
     layer_names = list(eligible_mods.keys())
-    selected = _solve_multiple_choice_knapsack(layer_names, candidates_map, distortion_budget)
+    if latency_mode:
+        selected = _solve_multiple_choice_knapsack(
+            layer_names,
+            candidates_map,
+            distortion_budget,
+            mode=config.planner_mode,
+            max_latency_ms=config.max_latency_ms,
+        )
+    else:
+        selected = _solve_multiple_choice_knapsack(layer_names, candidates_map, distortion_budget)
 
     compensated: list[str] = []
     for name, cand in selected.items():
@@ -377,16 +520,32 @@ def run_mixed_precision_quantization(
             ):
                 break
 
+            # In latency mode a guardrail upgrade must not break the hard
+            # cap: only targets whose latency delta fits the remaining slack
+            # are eligible (quality mode slack is infinite, legacy path).
+            latency_slack = (
+                float(config.max_latency_ms)
+                - sum(selected[n].latency_ms for n in layer_names)
+                if latency_mode
+                else math.inf
+            )
             best_upgrade: tuple[float, str, _CandidateEval] | None = None
             for name in layer_names:
                 curr = selected[name]
                 if curr.scheme == QuantScheme.FP32:
                     continue
                 safer_cands = [
-                    c for c in candidates_map[name] if c.distortion < curr.distortion * 0.5
+                    c
+                    for c in candidates_map[name]
+                    if c.distortion < curr.distortion * 0.5
+                    and c.latency_ms - curr.latency_ms <= latency_slack
                 ]
                 if not safer_cands:
-                    safer_cands = [candidates_map[name][0]]
+                    fallback = candidates_map[name][0]
+                    if fallback.latency_ms - curr.latency_ms <= latency_slack:
+                        safer_cands = [fallback]
+                if not safer_cands:
+                    continue
                 target_cand = min(
                     safer_cands,
                     key=lambda c: (curr.benefit_score - c.benefit_score)
