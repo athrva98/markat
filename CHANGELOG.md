@@ -77,6 +77,22 @@ All notable changes to Markat are documented here. This project follows
   and `tests/test_control_flow_acceptance.py` pins the retained
   signed-zero `aten.add.Tensor` in its cond true branch (signbit parity
   against eager `t + 0`) instead of expecting the pre-D5 elision.
+- MKT-1307 slice 1 (F1): `ingest_model` no longer falls back from symbolic
+  tracing to `torch.export` silently. When tracing fails and `example_inputs`
+  enables the export fallback, ingest now emits exactly one `RuntimeWarning`
+  per call naming the trace-failure type and a shortened reason (first line,
+  capped at 200 chars) and stating that the exported graph may contain
+  `aten.*` ops the rewrites do not lift, so some rewrites may not fire. Clean
+  traces and an explicit `frontend="export"` stay silent; the warning fires
+  only after the fallback export succeeds, so a failing fallback still raises
+  with the trace error as its context (the no-inputs path keeps its explicit
+  `__cause__` chaining). No graph or numerical behavior changes — `aten` ops
+  remain unlifted in this slice. Pinned in `tests/test_frontend_paths.py`
+  (real `forward(*xs)` double-neg repro, clean-trace and explicit-export
+  silence, once-per-call dedupe, simplify-path warning, chaining); existing
+  tests that already relied on the fallback (control-flow `cond`/`scan`,
+  dynamic-shapes trace fallback, padded-MHA, multicam corpus entry) now
+  assert the warning locally instead of emitting it stray.
 - MKT-1304: `FidelityMetrics.compute` no longer crashes `simplify()` when the
   simplified output overflows to inf. A non-finite diff made
   `ref_norm / diff_norm` exactly 0.0, so `math.log10` raised
