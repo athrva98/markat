@@ -92,12 +92,14 @@ class FidelityMetrics:
             sqnr_db = 0.0
         else:
             ratio = ref_norm / diff_norm
-            if ratio == 0.0 or math.isnan(ratio):
+            if ratio == 0.0 or not math.isfinite(ratio):
                 # The diff overflowed to inf (ratio 0, where log10 raises a
-                # domain error) or a norm is NaN / both norms are inf (NaN
-                # ratio). Report the existing -inf failure sentinel, which
-                # fails closed in planner/corpus comparisons.
+                # domain error), a norm is NaN / both norms are inf (NaN
+                # ratio), or ref_norm overflowed to inf with a finite diff
+                # (+inf ratio). Report the existing -inf failure sentinel,
+                # which fails closed in planner/corpus comparisons.
                 sqnr_db = float("-inf")
+                rel_l2 = float("inf")
             else:
                 sqnr_db = 20.0 * math.log10(ratio)
 

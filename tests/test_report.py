@@ -123,6 +123,21 @@ def test_fidelity_metrics_nonfinite_diff_reports_failure_without_raising() -> No
         assert "SQNR=-inf dB" in summary, name
 
 
+def test_fidelity_metrics_overflow_ref_norm_reports_failure_without_raising() -> None:
+    """A float32-overflowed ref_norm (inf) with a finite diff must fail closed.
+
+    Here ``ref_norm`` overflows to inf in the float32 norm while
+    ``diff_norm`` stays finite, so the SQNR ratio is +inf: unguarded, that
+    reported ``sqnr_db=+inf`` with ``relative_l2_error=0.0`` and passed
+    every downstream ``>=`` / ``< floor`` gate despite a true SQNR of ~6 dB.
+    """
+    metrics = FidelityMetrics.compute(
+        torch.tensor([2e19, 0.0]), torch.tensor([1e19, 0.0])
+    )
+    assert metrics.sqnr_db == float("-inf")
+    assert metrics.relative_l2_error == float("inf")
+
+
 class _Fp16OverflowFold(nn.Module):
     def __init__(self) -> None:
         super().__init__()
