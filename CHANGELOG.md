@@ -161,6 +161,20 @@ All notable changes to Markat are documented here. This project follows
   tests that already relied on the fallback (control-flow `cond`/`scan`,
   dynamic-shapes trace fallback, padded-MHA, multicam corpus entry) now
   assert the warning locally instead of emitting it stray.
+- MKT-1308: an `nn.MultiheadAttention` call combining a block-sparse
+  `attn_mask` with `is_causal=True` is no longer specialized to
+  `BlockSparseAttention`, which silently dropped the causal side (measured
+  max abs diff 0.99 vs torch eager on seeded 128-token float-mask inputs with
+  `need_weights=False`). Torch defines MHA `is_causal` as a hint that the mask
+  *is* causal, and which operand governs the output depends on the mask dtype
+  and `need_weights` (float mask + `need_weights=False` is causal-only; bool
+  mask and `need_weights=True` are mask-only; measured on torch 2.13), so no
+  single rewrite is eager-equivalent for every legal call. `_try_specialize_mha`
+  now declines the rewrite whenever `is_causal=True` without an exactly-causal
+  analyzed mask (including unresolved masks), leaving the MHA node untouched;
+  an exactly-causal mask keeps the `DecomposedFastAttention(is_causal=True)`
+  rewrite and a block-sparse mask without `is_causal` keeps the block-sparse
+  rewrite. Pinned in `tests/test_attention_sparse.py`.
 - MKT-1304: `FidelityMetrics.compute` no longer crashes `simplify()` when the
   simplified output overflows to inf. A non-finite diff made
   `ref_norm / diff_norm` exactly 0.0, so `math.log10` raised
