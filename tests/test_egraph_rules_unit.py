@@ -792,10 +792,13 @@ def _identity_graph(
     x_dtype: object,
     result_dtype: object,
     const_dtype: object = torch.float32,
+    const_shape: tuple[int, ...] = (),
     result_shape: tuple[int, ...] = (4, 8),
 ) -> tuple[int, int]:
     x = _typed_leaf(eg, "x", (4, 8), x_dtype)
-    c = _typed_leaf(eg, "c", (), const_dtype, const=True, scalar_val=const_value)
+    c = _typed_leaf(
+        eg, "c", const_shape, const_dtype, const=True, scalar_val=const_value
+    )
     args = (c, x) if const_left else (x, c)
     result = eg.add(
         ENode(op, args), ClassMeta(shape=result_shape, dtype=result_dtype)
@@ -942,6 +945,83 @@ def test_identity_rules_refuse_result_shape_mismatch(
     )
     assert _apply(eg, rule) == []
     assert eg.find(result) != eg.find(x)
+
+
+def test_identity_rules_refuse_bool_plus_int_promotion() -> None:
+    # Reviewer add (MKT-1302 round 2): bool tensor + int constant promotes
+    # to int64 on torch, so add_zero must refuse for a bool operand.
+    assert (
+        torch.tensor([True]) + torch.tensor(0, dtype=torch.int64)
+    ).dtype == torch.int64
+    assert (torch.tensor([True]) + 0).dtype == torch.int64
+    for const_dtype in (torch.int64, torch.float32):
+        eg = EGraph()
+        x, result = _identity_graph(
+            eg,
+            "add",
+            0.0,
+            False,
+            x_dtype=torch.bool,
+            result_dtype=torch.int64,
+            const_dtype=const_dtype,
+        )
+        assert _apply(eg, "add_zero_right") == []
+        assert eg.find(result) != eg.find(x)
+
+
+def test_identity_rules_refuse_float16_full_shape_float32_const() -> None:
+    # Reviewer add (MKT-1302 round 2): a full-shape float32 tensor constant
+    # is not a weak scalar: float16 + float32 promotes to float32.
+    assert (
+        torch.zeros(4, 8, dtype=torch.float16)
+        + torch.zeros(4, 8, dtype=torch.float32)
+    ).dtype == torch.float32
+    eg = EGraph()
+    x, result = _identity_graph(
+        eg,
+        "add",
+        0.0,
+        False,
+        x_dtype=torch.float16,
+        result_dtype=torch.float32,
+        const_shape=(4, 8),
+    )
+    assert _apply(eg, "add_zero_right") == []
+    assert eg.find(result) != eg.find(x)
+
+
+def test_lifted_node_dtype_preference_order() -> None:
+    # MKT-1302 round 2: the lifter trusts exact export metadata over
+    # markat_dtype, and a missing dtype stays unknown (never the
+    # float32 fabrication extract_node_shape_dtype applies for costing).
+    import types
+
+    import torch.fx as fx
+
+    from markat.egraph.pass_runner import _lifted_node_dtype
+
+    graph = fx.Graph()
+    exact_meta = graph.placeholder("exact_meta")
+    exact_meta.meta["tensor_meta"] = types.SimpleNamespace(
+        dtype=torch.int64, shape=(2, 2)
+    )
+    tuple_meta = graph.placeholder("tuple_meta")
+    tuple_meta.meta["tensor_meta"] = (
+        types.SimpleNamespace(dtype=torch.uint8, shape=(2, 2)),
+    )
+    val_node = graph.placeholder("val_node")
+    val_node.meta["val"] = torch.zeros(2, dtype=torch.int32)
+    val_node.meta["markat_dtype"] = torch.float32
+    marked = graph.placeholder("marked")
+    marked.meta["markat_dtype"] = torch.float64
+    unknown = graph.placeholder("unknown")
+    graph.output((exact_meta, tuple_meta, val_node, marked, unknown))
+
+    assert _lifted_node_dtype(exact_meta) is torch.int64
+    assert _lifted_node_dtype(tuple_meta) is torch.uint8
+    assert _lifted_node_dtype(val_node) is torch.int32
+    assert _lifted_node_dtype(marked) is torch.float64
+    assert _lifted_node_dtype(unknown) is None
 
 
 def _sub_self_graph(

@@ -81,7 +81,17 @@ All notable changes to Markat are documented here. This project follows
   downstream integral operands (`(s - s) * t` simplified int32 to float32).
   Pinned by per-rule promotion/unknown-dtype/shape cases in
   `tests/test_egraph_rules_unit.py` and lockstep scenarios in
-  `tests/test_egraph_rs_equivalence.py`.
+  `tests/test_egraph_rs_equivalence.py`. Round 2 makes the tags themselves
+  trustworthy: the symbolic seeder no longer fabricates a float32
+  placeholder dtype when no example input exists and stamps binary-op
+  results with true torch promotion (computed by probing torch, including
+  integer true division and weak Python/0-dim scalars; unknown operands
+  stay unknown), the dynamic-shapes branch restores ShapeProp's exact
+  result dtypes after symbolic seeding, the e-graph lifter prefers exact
+  `tensor_meta`/`val` dtypes and otherwise requires a present
+  `markat_dtype`, and the ATen identity pass resolves dtypes exact-first.
+  End-to-end regressions cover `x / 1`, `x * 1.0` and `x + 0.0` with no
+  example inputs, dynamic shapes, and public `simplify()` in both engines.
 - MKT-239: ConvNeXt-Tiny no longer exports a 2x-slower ORT-CPU artifact
   after simplification (measured baseline 34.5 ms -> simplified 67.9 ms at
   114.8 MB -> 30.2 MB; reproduction on the MKT-401 host protocol measured

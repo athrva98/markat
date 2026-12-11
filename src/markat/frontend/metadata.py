@@ -650,6 +650,115 @@ def _infer_placeholder_hints(
     return placeholder_hints
 
 
+def _known_node_dtype(node: fx.Node) -> torch.dtype | None:
+    """Authoritative dtype of a node, or ``None`` when genuinely unknown.
+
+    Exact export metadata (``tensor_meta``/``val``) wins over the
+    propagated ``markat_dtype``. A missing dtype is unknown -- never a
+    manufactured float32 -- so dtype-sensitive consumers can refuse
+    instead of trusting a fabricated tag (MKT-1302 round 2).
+    """
+    tensor_meta = node.meta.get("tensor_meta")
+    if tensor_meta is not None and hasattr(tensor_meta, "dtype"):
+        dtype = tensor_meta.dtype
+        if isinstance(dtype, torch.dtype):
+            return dtype
+    if (
+        isinstance(tensor_meta, (tuple, list))
+        and len(tensor_meta) > 0
+        and hasattr(tensor_meta[0], "dtype")
+    ):
+        dtype = tensor_meta[0].dtype
+        if isinstance(dtype, torch.dtype):
+            return dtype
+    val = node.meta.get("val")
+    if isinstance(val, torch.Tensor):
+        return val.dtype
+    dtype = node.meta.get("markat_dtype")
+    return dtype if isinstance(dtype, torch.dtype) else None
+
+
+def _stamp_dtype(node: fx.Node, dtype: torch.dtype | None) -> None:
+    """Stamp ``markat_dtype`` when known; drop the stamp when unknown."""
+    if dtype is None:
+        node.meta.pop("markat_dtype", None)
+    else:
+        node.meta["markat_dtype"] = dtype
+
+
+_BINARY_OPS = {
+    "add": operator.add,
+    "sub": operator.sub,
+    "mul": operator.mul,
+    "div": operator.truediv,
+}
+
+
+def _binary_operand_probe(arg: Any) -> Any | None:
+    """Probe value carrying an operand's promotion semantics, or ``None``.
+
+    Tensor operands become 0-dim probes when their shape is ``()`` (0-dim
+    tensors are weak, like Python scalars) and rank-1 probes otherwise;
+    Python scalars probe as themselves. Unknown dtypes probe as ``None``.
+    """
+    if isinstance(arg, fx.Node):
+        dtype = _known_node_dtype(arg)
+        if dtype is None:
+            return None
+        val = arg.meta.get("val")
+        if isinstance(val, torch.Tensor) and val.ndim == 0:
+            return torch.zeros((), dtype=dtype)
+        shape = arg.meta.get("markat_shape")
+        if isinstance(shape, tuple) and shape == ():
+            return torch.zeros((), dtype=dtype)
+        return torch.zeros((1,), dtype=dtype)
+    if isinstance(arg, bool):
+        return arg
+    if isinstance(arg, (int, float, complex)):
+        return arg
+    return None
+
+
+def _promoted_binary_dtype(
+    op_name: str, left: Any, right: Any
+) -> torch.dtype | None:
+    """True torch result dtype of a binary op, computed by probing torch.
+
+    Probing (rather than a hand table) keeps the seeder aligned with the
+    runtime for every category edge: weak Python/0-dim scalars, integer
+    true division promoting to the default float, bool arithmetic, and
+    float16/bfloat16 absorption. Any unknown operand or probing failure
+    yields ``None`` (unknown), never a fabricated dtype.
+    """
+    left_probe = _binary_operand_probe(left)
+    right_probe = _binary_operand_probe(right)
+    if left_probe is None or right_probe is None:
+        return None
+    try:
+        result = _BINARY_OPS[op_name](left_probe, right_probe)
+    except Exception:
+        return None
+    return result.dtype if isinstance(result, torch.Tensor) else None
+
+
+def _promoted_cat_dtype(tensors: Any) -> torch.dtype | None:
+    """True torch result dtype of ``cat`` over tensor operands, or ``None``."""
+    if not isinstance(tensors, (tuple, list)) or not tensors:
+        return None
+    probes: list[torch.Tensor] = []
+    for tensor in tensors:
+        if not isinstance(tensor, fx.Node):
+            return None
+        dtype = _known_node_dtype(tensor)
+        if dtype is None:
+            return None
+        probes.append(torch.zeros((1,), dtype=dtype))
+    try:
+        return torch.cat(probes).dtype
+    except Exception:
+        return None
+
+
 def _propagate_shapes_from_seeds(
     gm: fx.GraphModule,
     seed_shapes: dict[fx.Node, tuple[Any, ...]],
@@ -684,7 +793,10 @@ def _propagate_shapes_from_seeds(
                         _fresh_symbol(sym_counter, reserved),
                         _fresh_symbol(sym_counter, reserved),
                     )
-                if placeholder_dtype_default or "markat_dtype" not in node.meta:
+                known_dtype = _known_node_dtype(node)
+                if known_dtype is not None:
+                    node.meta["markat_dtype"] = known_dtype
+                elif placeholder_dtype_default:
                     node.meta["markat_dtype"] = torch.float32
             node.meta["is_static_const"] = False
 
@@ -700,7 +812,7 @@ def _propagate_shapes_from_seeds(
             mod = modules.get(str(node.target))
             in_nodes = [a for a in node.args if isinstance(a, fx.Node)]
             in_shape = in_nodes[0].meta.get("markat_shape") if in_nodes else None
-            in_dtype = in_nodes[0].meta.get("markat_dtype", torch.float32) if in_nodes else torch.float32
+            in_dtype = _known_node_dtype(in_nodes[0]) if in_nodes else None
             node.meta["is_static_const"] = bool(in_nodes) and all(
                 n.meta.get("is_static_const", False) for n in in_nodes
             )
@@ -726,14 +838,21 @@ def _propagate_shapes_from_seeds(
                     node.meta["markat_dtype"] = mod.weight.dtype
                 else:
                     node.meta["markat_shape"] = in_shape
-                    node.meta["markat_dtype"] = in_dtype
+                    _stamp_dtype(node, in_dtype)
             elif op_name in ("group_norm", "instance_norm", "rms_norm") and in_shape is not None:
                 node.meta["markat_shape"] = tuple(in_shape)
                 weight = getattr(mod, "weight", None)
-                node.meta["markat_dtype"] = weight.dtype if weight is not None else in_dtype
+                _stamp_dtype(
+                    node, weight.dtype if weight is not None else in_dtype
+                )
             elif op_name == "multihead_attention" and in_shape is not None:
                 node.meta["markat_shape"] = in_shape
-                node.meta["markat_dtype"] = in_dtype
+                param_dtype = (
+                    next((p.dtype for p in mod.parameters()), None)
+                    if mod is not None
+                    else None
+                )
+                _stamp_dtype(node, in_dtype if in_dtype is not None else param_dtype)
             elif isinstance(mod, (nn.MaxPool2d, nn.AvgPool2d, nn.AdaptiveAvgPool2d)) and in_shape is not None:
                 # Pool modules have no registry descriptor (they are not
                 # separately costed), but their stride/padding arithmetic is
@@ -742,13 +861,13 @@ def _propagate_shapes_from_seeds(
                 pool_shape = _pool_output_shape(mod, in_shape)
                 if pool_shape is not None:
                     node.meta["markat_shape"] = pool_shape
-                    node.meta["markat_dtype"] = in_dtype
+                    _stamp_dtype(node, in_dtype)
                 else:
                     node.meta["markat_shape"] = in_shape
-                    node.meta["markat_dtype"] = in_dtype
+                    _stamp_dtype(node, in_dtype)
             else:
                 node.meta["markat_shape"] = in_shape
-                node.meta["markat_dtype"] = in_dtype
+                _stamp_dtype(node, in_dtype)
 
         elif node.op in ("call_function", "call_method"):
             in_nodes = node.all_input_nodes
@@ -773,23 +892,29 @@ def _propagate_shapes_from_seeds(
                 op_name = _ELEMENTWISE_METHOD_OPS.get(node.target)
             s0 = in_nodes[0].meta.get("markat_shape") if len(in_nodes) >= 1 else None
             s1 = in_nodes[1].meta.get("markat_shape") if len(in_nodes) >= 2 else None
-            dt0 = in_nodes[0].meta.get("markat_dtype", torch.float32) if in_nodes else torch.float32
+            dt0 = _known_node_dtype(in_nodes[0]) if in_nodes else None
 
             if op_name in ("matmul", "mm", "bmm"):
                 if s0 is not None and s1 is not None and len(s0) >= 2 and len(s1) >= 2:
                     batch = _broadcast_shapes(s0[:-2], s1[:-2]) or ()
                     node.meta["markat_shape"] = batch + (s0[-2], s1[-1])
-                node.meta["markat_dtype"] = dt0
+                _stamp_dtype(node, dt0)
             elif op_name == "linear":
                 if s0 is not None and s1 is not None:
                     node.meta["markat_shape"] = tuple(s0[:-1]) + (s1[0],)
-                node.meta["markat_dtype"] = dt0
+                _stamp_dtype(node, dt0)
             elif op_name in ("add", "sub", "mul", "div"):
                 node.meta["markat_shape"] = _broadcast_shapes(s0, s1)
-                node.meta["markat_dtype"] = dt0
+                operands = node.args[:2] if len(node.args) >= 2 else ()
+                _stamp_dtype(
+                    node,
+                    _promoted_binary_dtype(op_name, operands[0], operands[1])
+                    if len(operands) == 2
+                    else None,
+                )
             elif op_name in ("relu", "gelu", "silu"):
                 node.meta["markat_shape"] = s0
-                node.meta["markat_dtype"] = dt0
+                _stamp_dtype(node, dt0)
             elif op_name == "unsqueeze" and s0 is not None and len(node.args) >= 2:
                 dim = node.args[1]
                 if isinstance(dim, int) and not isinstance(dim, bool):
@@ -803,7 +928,7 @@ def _propagate_shapes_from_seeds(
                         node.meta["markat_shape"] = s0
                 else:  # pragma: no cover - FX traces unsqueeze dims as ints
                     node.meta["markat_shape"] = s0
-                node.meta["markat_dtype"] = dt0
+                _stamp_dtype(node, dt0)
             elif op_name == "squeeze" and s0 is not None:
                 dims = node.args[1] if len(node.args) >= 2 else None
                 shape = list(s0)
@@ -820,7 +945,7 @@ def _propagate_shapes_from_seeds(
                                 targets.add(position)
                     shape = [dim for index, dim in enumerate(shape) if index not in targets]
                 node.meta["markat_shape"] = tuple(shape)
-                node.meta["markat_dtype"] = dt0
+                _stamp_dtype(node, dt0)
             elif op_name == "unflatten" and s0 is not None and len(node.args) >= 3:
                 dim = node.args[1]
                 sizes = node.args[2]
@@ -843,21 +968,21 @@ def _propagate_shapes_from_seeds(
                             resolved[resolved.index(-1)] = shape[position] // known
                     shape = shape[:position] + resolved + shape[position + 1 :]
                 node.meta["markat_shape"] = tuple(shape)
-                node.meta["markat_dtype"] = dt0
+                _stamp_dtype(node, dt0)
             elif op_name == "transpose" and s0 is not None and len(node.args) >= 3:
                 d0, d1 = int(node.args[1]), int(node.args[2])
                 lst = list(s0)
                 if -len(lst) <= d0 < len(lst) and -len(lst) <= d1 < len(lst):
                     lst[d0], lst[d1] = lst[d1], lst[d0]
                 node.meta["markat_shape"] = tuple(lst)
-                node.meta["markat_dtype"] = dt0
+                _stamp_dtype(node, dt0)
             elif op_name == "t" and s0 is not None and len(s0) == 2:
                 node.meta["markat_shape"] = (s0[1], s0[0])
-                node.meta["markat_dtype"] = dt0
+                _stamp_dtype(node, dt0)
             elif op_name == "permute" and s0 is not None:
                 dims = node.args[1] if isinstance(node.args[1], (tuple, list)) else node.args[1:]
                 node.meta["markat_shape"] = tuple(s0[int(d)] for d in dims)
-                node.meta["markat_dtype"] = dt0
+                _stamp_dtype(node, dt0)
             elif op_name == "flatten" and s0 is not None:
                 start_dim = node.kwargs.get("start_dim")
                 if start_dim is None and len(node.args) >= 2:
@@ -871,7 +996,7 @@ def _propagate_shapes_from_seeds(
                     -1 if end_dim is None else end_dim,
                 )
                 node.meta["markat_shape"] = flat_shape if flat_shape is not None else s0
-                node.meta["markat_dtype"] = dt0
+                _stamp_dtype(node, dt0)
             elif op_name in ("reshape", "view") and s0 is not None:
                 target_dims = _reshape_target_dims(node)
                 reshape_shape = (
@@ -880,7 +1005,7 @@ def _propagate_shapes_from_seeds(
                     else None
                 )
                 node.meta["markat_shape"] = reshape_shape if reshape_shape is not None else s0
-                node.meta["markat_dtype"] = dt0
+                _stamp_dtype(node, dt0)
             elif op_name == "cat" and s0 is not None:
                 tensors = node.args[0] if node.args and isinstance(node.args[0], (list, tuple)) else ()
                 in_shapes = [
@@ -891,7 +1016,7 @@ def _propagate_shapes_from_seeds(
                     dim = node.args[1]
                 cat_shape = _cat_output_shape(in_shapes, dim)
                 node.meta["markat_shape"] = cat_shape if cat_shape is not None else s0
-                node.meta["markat_dtype"] = dt0
+                _stamp_dtype(node, _promoted_cat_dtype(tensors))
             elif op_name in ("mean", "sum") and s0 is not None:
                 dim = node.kwargs.get("dim")
                 if dim is None and len(node.args) >= 2:
@@ -908,17 +1033,17 @@ def _propagate_shapes_from_seeds(
                 node.meta["markat_shape"] = (
                     reduced_shape if reduced_shape is not None else s0
                 )
-                node.meta["markat_dtype"] = dt0
+                _stamp_dtype(node, dt0)
             elif op_name == "getitem" and s0 is not None and len(node.args) == 2:
                 indexed_shape = _getitem_output_shape(s0, node.args[1])
                 node.meta["markat_shape"] = (
                     indexed_shape if indexed_shape is not None else s0
                 )
-                node.meta["markat_dtype"] = dt0
+                _stamp_dtype(node, dt0)
             elif op_name in ("split", "chunk") and s0 is not None:
                 first_chunk = _split_first_output_shape(node, s0, op_name == "chunk")
                 node.meta["markat_shape"] = first_chunk if first_chunk is not None else s0
-                node.meta["markat_dtype"] = dt0
+                _stamp_dtype(node, dt0)
             elif node.target is F.interpolate:
                 size = node.kwargs.get("size")
                 if size is None and len(node.args) >= 2:
@@ -931,15 +1056,15 @@ def _propagate_shapes_from_seeds(
                     if s0 is not None
                     else None
                 )
-                node.meta["markat_dtype"] = dt0
+                _stamp_dtype(node, dt0)
             elif node.target in GRID_SAMPLE_TARGETS:
                 node.meta["markat_shape"] = (
                     _grid_sample_output_shape(s0, s1) if s0 is not None else None
                 )
-                node.meta["markat_dtype"] = dt0
+                _stamp_dtype(node, dt0)
             else:
                 node.meta["markat_shape"] = s0
-                node.meta["markat_dtype"] = dt0
+                _stamp_dtype(node, dt0)
 
 
 def _exact_tensor_metadata(
@@ -988,9 +1113,16 @@ def propagate_region_metadata(gm: fx.GraphModule) -> fx.GraphModule:
 
 
 def propagate_symbolic_shapes(gm: fx.GraphModule) -> None:
-    """Static symbolic shape and constant-provenance propagation when example_inputs are absent."""
+    """Static symbolic shape and constant-provenance propagation when example_inputs are absent.
+
+    Placeholder dtypes stay unknown unless exact metadata or an existing
+    ``markat_dtype`` provides them: with no example input there is no
+    honest default, and a fabricated float32 tag would let dtype-sensitive
+    rewrites (MKT-1302) fire on a graph whose runtime inputs may be
+    integral.
+    """
     hints = _infer_placeholder_hints(gm)
-    _propagate_shapes_from_seeds(gm, hints, placeholder_dtype_default=True)
+    _propagate_shapes_from_seeds(gm, hints, placeholder_dtype_default=False)
 
 
 def _dim_bound(value: Any) -> int | None:
@@ -1241,6 +1373,16 @@ def _propagate_metadata_dynamic(
     concrete_ok = (
         example_inputs is not None and _shape_prop_annotate(gm, example_inputs)
     )
+    # ShapeProp ran on real examples, so its per-node dtypes are exact.
+    # Snapshot them and restore after symbolic seeding, which recomputes
+    # shapes symbolically but must not overwrite a promoted result dtype
+    # (e.g. int32 / 1 -> float32) with a first-operand guess.
+    exact_dtypes: dict[fx.Node, torch.dtype] = {}
+    if concrete_ok:
+        for node in gm.graph.nodes:
+            exact = _exact_tensor_metadata(node)
+            if exact is not None:
+                exact_dtypes[node] = exact[1]
 
     declared_names = {
         decl[0]
@@ -1301,6 +1443,8 @@ def _propagate_metadata_dynamic(
     _propagate_shapes_from_seeds(
         gm, seed_shapes, placeholder_dtype_default=False
     )
+    for node, dtype in exact_dtypes.items():
+        node.meta["markat_dtype"] = dtype
 
     for node in placeholders:
         dynamic_dims = pending_dynamic_dims.get(node, {})

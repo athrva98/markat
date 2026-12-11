@@ -1375,3 +1375,152 @@ def test_elementwise_method_spellings_still_broadcast() -> None:
             n for n in traced.graph.nodes if n.op == "call_method" and n.target == name
         )
         assert method_node.meta["markat_shape"] == (2, 3, 4), name
+
+
+def _seeded_binary_result_dtype(target, x_dtype, arg) -> torch.dtype | None:
+    """Result dtype the symbolic seeder stamps for ``x <op> arg``."""
+    root = nn.Module()
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    if x_dtype is not None:
+        x.meta["markat_dtype"] = x_dtype
+    node = graph.call_function(target, (x, arg))
+    graph.output(node)
+    gm = fx.GraphModule(root, graph)
+    _propagate_shapes_from_seeds(gm, {x: (4, 8)}, placeholder_dtype_default=False)
+    return node.meta.get("markat_dtype")
+
+
+@pytest.mark.parametrize(
+    ("target", "x_dtype", "arg", "expected"),
+    [
+        # A float literal promotes an integral tensor (MKT-1302 round 2).
+        (operator.add, torch.int32, 0.0, torch.float32),
+        (operator.mul, torch.int32, 1.0, torch.float32),
+        (operator.sub, torch.int64, 0.0, torch.float32),
+        # Integer literals do not promote; float64 stays float64.
+        (operator.add, torch.int32, 0, torch.int32),
+        (operator.mul, torch.int32, 1, torch.int32),
+        (operator.add, torch.float64, 0.0, torch.float64),
+        (operator.mul, torch.float16, 1.0, torch.float16),
+        # True division of an integral tensor yields the default float.
+        (operator.truediv, torch.int32, 1, torch.float32),
+        (operator.truediv, torch.int64, 1, torch.float32),
+        (operator.truediv, torch.float16, 1, torch.float16),
+        # Unknown operand dtype stays unknown (no manufactured float32).
+        (operator.add, None, 0.0, None),
+        (operator.truediv, None, 1, None),
+    ],
+)
+def test_seeder_binary_dtype_is_true_promotion(
+    target, x_dtype, arg, expected
+) -> None:
+    assert _seeded_binary_result_dtype(target, x_dtype, arg) is expected
+
+
+def test_seeder_binary_dtype_promotes_tensor_operands() -> None:
+    # A full-shape float32 tensor operand is not weak: float16 + float32
+    # promotes to float32, while a 0-dim float32 tensor does not.
+    root = nn.Module()
+    root.register_buffer("c_full", torch.zeros(4, 8, dtype=torch.float32))
+    root.register_buffer("c_row", torch.zeros(1, dtype=torch.float32))
+    root.register_buffer("c_scalar", torch.tensor(0.0, dtype=torch.float32))
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    x.meta["markat_dtype"] = torch.float16
+    full = graph.call_function(
+        operator.add, (x, graph.get_attr("c_full"))
+    )
+    row = graph.call_function(operator.add, (x, graph.get_attr("c_row")))
+    scalar = graph.call_function(operator.add, (x, graph.get_attr("c_scalar")))
+    graph.output((full, row, scalar))
+    gm = fx.GraphModule(root, graph)
+    _propagate_shapes_from_seeds(gm, {x: (4, 8)}, placeholder_dtype_default=False)
+    assert full.meta["markat_dtype"] is torch.float32
+    assert row.meta["markat_dtype"] is torch.float32
+    assert scalar.meta["markat_dtype"] is torch.float16
+
+
+def test_symbolic_shapes_leave_unknown_placeholder_dtype_absent() -> None:
+    class _AddZero(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x + 0.0
+
+    gm = fx.symbolic_trace(_AddZero().eval())
+    propagate_symbolic_shapes(gm)
+    placeholder = next(n for n in gm.graph.nodes if n.op == "placeholder")
+    add = next(
+        n for n in gm.graph.nodes if getattr(n.target, "__name__", "") == "add"
+    )
+    assert placeholder.meta.get("markat_dtype") is None
+    assert add.meta.get("markat_dtype") is None
+
+    # With a known placeholder dtype the seeder stamps the true promotion.
+    gm2 = fx.symbolic_trace(_AddZero().eval())
+    ph2 = next(n for n in gm2.graph.nodes if n.op == "placeholder")
+    ph2.meta["markat_dtype"] = torch.int32
+    propagate_symbolic_shapes(gm2)
+    add2 = next(
+        n for n in gm2.graph.nodes if getattr(n.target, "__name__", "") == "add"
+    )
+    assert add2.meta["markat_dtype"] is torch.float32
+
+
+def test_promotion_probe_edge_branches(monkeypatch: pytest.MonkeyPatch) -> None:
+    from markat.frontend.metadata import (
+        _promoted_binary_dtype,
+        _promoted_cat_dtype,
+    )
+
+    graph = fx.Graph()
+    zero_dim = graph.placeholder("zero_dim")
+    zero_dim.meta["val"] = torch.tensor(1.0, dtype=torch.float64)
+    row = graph.placeholder("row")
+    row.meta["markat_dtype"] = torch.float32
+    row.meta["markat_shape"] = (2,)
+    flags = graph.placeholder("flags")
+    flags.meta["markat_dtype"] = torch.bool
+    flags.meta["markat_shape"] = (2,)
+    unknown = graph.placeholder("unknown")
+    graph.output((zero_dim, row, flags, unknown))
+
+    # A 0-dim val operand is weak: float64 0-dim + float32 row -> float32.
+    assert _promoted_binary_dtype("add", zero_dim, row) is torch.float32
+    # Bool scalar probes as a bool; bool - True raises and stays unknown.
+    assert _promoted_binary_dtype("add", flags, True) is torch.bool
+    assert _promoted_binary_dtype("sub", flags, True) is None
+    # Non-scalar literals and scalar+scalar probes stay unknown.
+    assert _promoted_binary_dtype("add", row, "nope") is None
+    assert _promoted_binary_dtype("add", 1, 2) is None
+    # Cat degradation: bad container, non-node element, unknown dtype,
+    # and a failing torch.cat all yield unknown rather than a guess.
+    assert _promoted_cat_dtype(None) is None
+    assert _promoted_cat_dtype(()) is None
+    assert _promoted_cat_dtype((row, 1)) is None
+    assert _promoted_cat_dtype((unknown,)) is None
+
+    def _boom(*_args: object, **_kwargs: object) -> torch.Tensor:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(torch, "cat", _boom)
+    assert _promoted_cat_dtype((row,)) is None
+
+
+def test_dynamic_propagation_preserves_shapeprop_result_dtype() -> None:
+    class _DivOne(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x / 1
+
+    gm = fx.symbolic_trace(_DivOne().eval())
+    sample = torch.tensor([[1, 2], [3, 4]], dtype=torch.int32)
+    propagate_metadata(
+        gm,
+        (sample,),
+        dynamic_shapes={"x": {0: Dim("batch", min=1, max=8)}},
+    )
+    placeholder = next(n for n in gm.graph.nodes if n.op == "placeholder")
+    div = next(
+        n for n in gm.graph.nodes if getattr(n.target, "__name__", "") in ("truediv", "div")
+    )
+    assert placeholder.meta["markat_dtype"] is torch.int32
+    assert div.meta["markat_dtype"] is torch.float32

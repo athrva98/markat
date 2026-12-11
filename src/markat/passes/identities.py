@@ -136,18 +136,24 @@ def _concrete_shape(node: Any) -> tuple[int, ...] | None:
 
 
 def _dtype(node: Any) -> torch.dtype | None:
-    """Dtype of ``node``, from ``markat_dtype`` or export metadata."""
+    """Dtype of ``node``: exact export metadata first, then ``markat_dtype``.
+
+    Exact ``tensor_meta``/``val`` is authoritative over the propagated
+    ``markat_dtype``, which symbolic seeding may have derived (or, before
+    MKT-1302 round 2, fabricated). Trusting a manufactured float32 tag
+    over an exact int32 ``val`` would elide a promoting identity.
+    """
     if not isinstance(node, fx.Node):
         return None
-    dtype = node.meta.get("markat_dtype")
-    if isinstance(dtype, torch.dtype):
-        return dtype
     tensor_meta = node.meta.get("tensor_meta")
     dtype = getattr(tensor_meta, "dtype", None) if tensor_meta is not None else None
     if isinstance(dtype, torch.dtype):
         return dtype
     value = node.meta.get("val")
-    return value.dtype if isinstance(value, torch.Tensor) else None
+    if isinstance(value, torch.Tensor):
+        return value.dtype
+    dtype = node.meta.get("markat_dtype")
+    return dtype if isinstance(dtype, torch.dtype) else None
 
 
 def _all_equal(value: torch.Tensor, expected: int) -> bool:
