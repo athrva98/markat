@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import math
+import operator
+
 import torch
 import torch.fx as fx
 import torch.nn as nn
@@ -238,3 +241,34 @@ def test_cse_merges_duplicate_pure_calls_and_can_be_disabled() -> None:
         node for node in gm2.graph.nodes if node.op == "call_function" and node.target is torch.relu
     ]
     assert len(relu_nodes2) == 3
+
+
+def test_cse_does_not_merge_signed_zero_operands() -> None:
+    # MKT-1306: -0.0 == 0.0 and hash(-0.0) == hash(0.0), so a naive CSE key
+    # merges ``x + -0.0`` into ``x + 0.0`` and flips the sign of a -0.0 input.
+    class M(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return (x + 0.0) + (x + -0.0) + (x + 0.0)
+
+    gm = fx.symbolic_trace(M().eval())
+    x = torch.tensor([-0.0, 0.0, 1.0, -1.0])
+    with torch.no_grad():
+        ref = M()(x)
+
+    eliminate_identities_and_cse(gm)
+
+    literal_adds = [
+        node
+        for node in gm.graph.nodes
+        if node.op == "call_function"
+        and node.target is operator.add
+        and len(node.args) == 2
+        and isinstance(node.args[1], float)
+    ]
+    # The duplicated +0.0 add CSE-merges; the -0.0 add must survive intact.
+    assert len(literal_adds) == 2
+    assert sorted(math.copysign(1.0, node.args[1]) for node in literal_adds) == [-1.0, 1.0]
+    with torch.no_grad():
+        actual = gm(x)
+    assert torch.equal(actual, ref)
+    assert torch.signbit(actual).tolist() == torch.signbit(ref).tolist()

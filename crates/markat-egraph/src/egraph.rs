@@ -56,15 +56,14 @@ pub enum Attr {
 }
 
 impl Attr {
-    /// Build a float attribute with canonicalised zero/NaN bit patterns.
+    /// Build a float attribute with canonicalised NaN bit patterns.
+    ///
+    /// Zeros keep their sign bit: ``+0.0`` and ``-0.0`` are distinct e-node
+    /// attributes (MKT-1306), matching the reference engine's sign-aware
+    /// attribute identity. Canonicalising them together would hashcons a
+    /// ``+0.0`` scalar onto a ``-0.0`` scalar class.
     pub fn float(value: f64) -> Self {
-        let value = if value == 0.0 {
-            0.0
-        } else if value.is_nan() {
-            f64::NAN
-        } else {
-            value
-        };
+        let value = if value.is_nan() { f64::NAN } else { value };
         Attr::Float(value.to_bits())
     }
 

@@ -731,9 +731,12 @@ def _tensor_identity_gm(
 @pytest.mark.parametrize(
     "target,scalar,const_first",
     [
-        (torch.ops.aten.add.Tensor, 0, False),
-        (torch.ops.aten.add.Tensor, 0, True),
-        (torch.ops.aten.add.Scalar, 0, False),
+        # Add zeros use the -0.0 spelling: it is the only zero addend whose
+        # elision is exact for a float input (MKT-1306). The +0.0 spelling
+        # is pinned as refused by test_scalar_identity_signed_zero.
+        (torch.ops.aten.add.Tensor, -0.0, False),
+        (torch.ops.aten.add.Tensor, -0.0, True),
+        (torch.ops.aten.add.Scalar, -0.0, False),
         (torch.ops.aten.sub.Tensor, 0, False),
         (torch.ops.aten.sub.Scalar, 0, False),
         (torch.ops.aten.mul.Tensor, 1, False),
@@ -741,11 +744,11 @@ def _tensor_identity_gm(
         (torch.ops.aten.mul.Scalar, 1, False),
         (torch.ops.aten.div.Tensor, 1, False),
         (torch.ops.aten.div.Scalar, 1, False),
-        (operator.add, 0, False),
+        (operator.add, -0.0, False),
         (operator.sub, 0, False),
         (operator.mul, 1, False),
         (operator.truediv, 1, False),
-        (torch.add, 0, True),
+        (torch.add, -0.0, True),
         (torch.sub, 0, False),
         (torch.mul, 1, False),
         (torch.div, 1, False),
@@ -800,24 +803,22 @@ def _metadata_free_scalar_gm(target, scalar):
 
 
 @pytest.mark.parametrize(
-    "dtype,out_dtype,expected_events",
+    "target,scalar,dtype,out_dtype,expected_events",
     [
-        (torch.int64, torch.int64, 1),
-        (torch.float32, torch.float32, 1),
+        (torch.ops.aten.add.Tensor, 0, torch.int64, torch.int64, 1),
+        (torch.ops.aten.mul.Tensor, 1, torch.int64, torch.int64, 1),
+        # An int 0 addend on a float tensor acts as +0.0 and would flip a
+        # -0.0 input, so it is kept (MKT-1306); ``* 1`` stays exact.
+        (torch.ops.aten.add.Tensor, 0, torch.float32, torch.float32, 0),
+        (torch.ops.aten.mul.Tensor, 1, torch.float32, torch.float32, 1),
         # bool + 0 and bool * 1 promote to int64 in PyTorch; correct metadata
         # therefore keeps the node.
-        (torch.bool, torch.int64, 0),
-    ],
-)
-@pytest.mark.parametrize(
-    "target,scalar",
-    [
-        (torch.ops.aten.add.Tensor, 0),
-        (torch.ops.aten.mul.Tensor, 1),
+        (torch.ops.aten.add.Tensor, 0, torch.bool, torch.int64, 0),
+        (torch.ops.aten.mul.Tensor, 1, torch.bool, torch.int64, 0),
     ],
 )
 def test_scalar_identity_requires_input_dtype_metadata(
-    dtype, out_dtype, expected_events, target, scalar
+    target, scalar, dtype, out_dtype, expected_events
 ) -> None:
     without_metadata = _metadata_free_scalar_gm(target, scalar)
     before = tuple(without_metadata.graph.nodes)
@@ -855,15 +856,18 @@ def test_scalar_identity_prefers_exact_metadata_over_markat_dtype() -> None:
 
 def test_tensor_identity_elision_and_commutativity() -> None:
     zero = torch.zeros(2, 3)
+    # Only an all-(-0.0) tensor is an exact addend; all-(+0.0) is refused
+    # (MKT-1306, pinned by test_tensor_identity_signed_zero_constants).
+    neg_zero = torch.full((2, 3), -0.0)
     one = torch.ones(2, 3)
     cases = [
-        (torch.ops.aten.add.Tensor, zero, False),
-        (torch.ops.aten.add.Tensor, zero, True),
+        (torch.ops.aten.add.Tensor, neg_zero, False),
+        (torch.ops.aten.add.Tensor, neg_zero, True),
         (torch.ops.aten.sub.Tensor, zero, False),
         (torch.ops.aten.mul.Tensor, one, False),
         (torch.ops.aten.mul.Tensor, one, True),
         (torch.ops.aten.div.Tensor, one, False),
-        (torch.add, zero, False),
+        (torch.add, neg_zero, False),
         (operator.mul, one, True),
     ]
     for target, constant, const_first in cases:
@@ -957,7 +961,8 @@ def test_identity_elimination_reports_plain_rewire_when_no_alias() -> None:
     x = graph.placeholder("x")
     x.meta["markat_shape"] = (2, 3)
     x.meta["markat_dtype"] = torch.float32
-    add = graph.call_function(torch.ops.aten.add.Tensor, (x, 0))
+    # -0.0 spelling: the exact addend whose elision this test exercises.
+    add = graph.call_function(torch.ops.aten.add.Tensor, (x, -0.0))
     add.meta["markat_shape"] = (2, 3)
     add.meta["markat_dtype"] = torch.float32
     relu = graph.call_function(torch.relu, (add,))
@@ -1019,7 +1024,9 @@ class _CondScalarIdentity(nn.Module):
     """``cond`` whose branches are exact scalar identities."""
 
     def forward(self, pred: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
-        return torch.cond(pred, lambda t: t + 0, lambda t: t * 1, (x,))
+        # ``t + -0.0`` is the exact (elidable) add spelling; ``t + 0`` would
+        # flip a -0.0 input and must be kept (MKT-1306).
+        return torch.cond(pred, lambda t: t + -0.0, lambda t: t * 1, (x,))
 
 
 def test_cond_scalar_identity_branches_removed_with_parity() -> None:
@@ -1090,6 +1097,176 @@ def test_cond_scalar_non_identity_branches_kept() -> None:
             expected = model(torch.tensor(value), x)
             actual = gm(torch.tensor(value), x)
             assert torch.allclose(expected, actual, atol=1e-5)
+
+
+# ---------------------------------------------------------------------------
+# Signed-zero identity elision (MKT-1306)
+# ---------------------------------------------------------------------------
+#
+# IEEE-754: (-0.0) + (+0.0) == +0.0, so eliding ``x + 0.0`` flips the sign
+# of a negative-zero input even though the values compare equal. Only
+# ``x + (-0.0)`` is exact for every x; dually ``x - (+0.0)`` is exact and
+# ``x - (-0.0)`` flips. An int ``0`` operand on a float tensor materializes
+# as ``+0.0``, so it follows the ``+0.0`` spelling. ``x * 1`` and ``x / 1``
+# preserve the sign of zero. These tests assert both the structural
+# outcome (elided vs kept) and executed ``torch.signbit`` parity.
+
+_SIGNED_ZERO_INPUT = (-0.0, 0.0, 1.0, -1.0)
+
+
+@pytest.mark.parametrize(
+    "target,scalar,const_first,elided",
+    [
+        (operator.add, 0.0, False, False),
+        (operator.add, -0.0, False, True),
+        (operator.add, 0.0, True, False),
+        (operator.add, -0.0, True, True),
+        (operator.add, 0, False, False),
+        (operator.add, 0, True, False),
+        (operator.sub, 0.0, False, True),
+        (operator.sub, -0.0, False, False),
+        (operator.sub, 0, False, True),
+        (operator.mul, 1.0, False, True),
+        (operator.mul, 1, False, True),
+        (operator.mul, 1.0, True, True),
+        (operator.truediv, 1.0, False, True),
+        (operator.truediv, 1, False, True),
+    ],
+)
+def test_scalar_identity_signed_zero(target, scalar, const_first, elided) -> None:
+    gm = _scalar_identity_gm(target, scalar, const_first=const_first)
+    x = torch.tensor(_SIGNED_ZERO_INPUT, dtype=torch.float32)
+
+    events = eliminate_aten_scalar_identities(gm)
+
+    assert len(events) == (1 if elided else 0), (target, scalar, const_first)
+    expected = target(scalar, x) if const_first else target(x, scalar)
+    actual = gm(x)
+    assert torch.equal(actual, expected)
+    assert torch.signbit(actual).tolist() == torch.signbit(expected).tolist()
+
+
+@pytest.mark.parametrize(
+    "target,scalar",
+    [
+        (operator.add, -0.0),
+        (operator.add, 0.0),
+        (operator.sub, 0.0),
+        (operator.mul, 1.0),
+        (operator.truediv, 1.0),
+    ],
+)
+def test_scalar_identity_complex_operands_are_kept(target, scalar) -> None:
+    # torch complex add/sub/mul/div do not preserve component zero signs
+    # for any of these constants, so no identity elision is provable.
+    gm = _scalar_identity_gm(
+        target, scalar, x_dtype=torch.complex64, out_dtype=torch.complex64
+    )
+
+    assert eliminate_aten_scalar_identities(gm) == []
+    assert any(node.target is target for node in gm.graph.nodes)
+
+
+def test_scalar_identity_integer_zero_on_integer_input_elides() -> None:
+    # Integer tensors have no negative zero: int 0 spellings stay exact.
+    for target, scalar in ((operator.add, 0), (operator.sub, 0)):
+        gm = _scalar_identity_gm(
+            target, scalar, x_dtype=torch.int64, out_dtype=torch.int64
+        )
+        assert len(eliminate_aten_scalar_identities(gm)) == 1
+
+
+def test_tensor_identity_signed_zero_constants() -> None:
+    neg_zero = torch.full((2, 3), -0.0)
+    pos_zero = torch.zeros(2, 3)
+    mixed_zero = torch.tensor([[0.0, -0.0, 0.0], [-0.0, 0.0, -0.0]])
+    ones = torch.ones(2, 3)
+    cases = [
+        (torch.ops.aten.add.Tensor, neg_zero, False, True),
+        (torch.ops.aten.add.Tensor, neg_zero, True, True),
+        (torch.ops.aten.add.Tensor, pos_zero, False, False),
+        (torch.ops.aten.add.Tensor, mixed_zero, False, False),
+        (torch.ops.aten.sub.Tensor, pos_zero, False, True),
+        (torch.ops.aten.sub.Tensor, neg_zero, False, False),
+        (torch.ops.aten.sub.Tensor, mixed_zero, False, False),
+        (torch.ops.aten.mul.Tensor, ones, False, True),
+        (torch.ops.aten.div.Tensor, ones, False, True),
+    ]
+    x = torch.tensor([[-0.0, 0.0, 1.0], [-1.0, -0.0, 2.0]], dtype=torch.float32)
+    for target, constant, const_first, elided in cases:
+        gm = _tensor_identity_gm(target, constant, const_first=const_first)
+
+        events = eliminate_aten_scalar_identities(gm)
+
+        assert len(events) == (1 if elided else 0), (target, const_first, elided)
+        expected = target(constant, x) if const_first else target(x, constant)
+        actual = gm(x)
+        assert torch.equal(actual, expected)
+        assert torch.signbit(actual).tolist() == torch.signbit(expected).tolist()
+
+
+@pytest.mark.parametrize(
+    "model_factory,op_fragments,elided",
+    [
+        (lambda: _SignedZeroAddPos(), ("aten.add.Tensor", "<built-in function add>"), False),
+        (lambda: _SignedZeroAddNeg(), ("aten.add.Tensor", "<built-in function add>"), True),
+        (lambda: _SignedZeroSubPos(), ("aten.sub.Tensor", "<built-in function sub>"), True),
+        (lambda: _SignedZeroSubNeg(), ("aten.sub.Tensor", "<built-in function sub>"), False),
+        (lambda: _SignedZeroMulOne(), ("aten.mul.Tensor", "<built-in function mul>"), True),
+        (lambda: _SignedZeroDivOne(), ("aten.div.Tensor", "<built-in function truediv>"), True),
+    ],
+)
+def test_simplify_preserves_signed_zero_end_to_end(
+    model_factory, op_fragments, elided
+) -> None:
+    model = model_factory().eval()
+    x = torch.tensor(_SIGNED_ZERO_INPUT, dtype=torch.float32)
+
+    gm, _report = markat.simplify(
+        model,
+        example_inputs=(x,),
+        config=SimplificationConfig(quantization=QuantizationConfig(enabled=False)),
+    )
+
+    expected = model(x)
+    actual = gm(x)
+    assert torch.equal(actual, expected)
+    assert torch.signbit(actual).tolist() == torch.signbit(expected).tolist()
+    targets = [str(node.target) for node in gm.graph.nodes]
+    present = any(
+        fragment in target for target in targets for fragment in op_fragments
+    )
+    assert present is not elided
+
+
+class _SignedZeroAddPos(nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x + 0.0
+
+
+class _SignedZeroAddNeg(nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x + -0.0
+
+
+class _SignedZeroSubPos(nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x - 0.0
+
+
+class _SignedZeroSubNeg(nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x - -0.0
+
+
+class _SignedZeroMulOne(nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x * 1.0
+
+
+class _SignedZeroDivOne(nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x / 1.0
 
 
 # ---------------------------------------------------------------------------
