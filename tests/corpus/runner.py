@@ -119,6 +119,10 @@ def _entry_config(kind: str) -> Any:
         from corpus.builders import rotations_fwht_fp32_config
 
         return rotations_fwht_fp32_config()
+    if kind == "gptq":
+        from corpus.builders import gptq_config
+
+        return gptq_config()
     raise ValueError(f"unknown corpus config kind {kind!r}")
 
 
@@ -226,6 +230,9 @@ class Measurement:
     hoist_props: dict[str, Any] = field(default_factory=dict)
     #: MKT-301 rotation counters measured by invoking the pass directly.
     rotation_props: dict[str, Any] = field(default_factory=dict)
+    #: MKT-302 GPTQ telemetry: compensation events/layers and the measured
+    #: whole-model SQNR gain over the same pipeline with GPTQ disabled.
+    gptq_props: dict[str, Any] = field(default_factory=dict)
 
 
 def _primary(output: Any) -> torch.Tensor:
@@ -749,6 +756,43 @@ def _run_precision_lock(entry: CorpusEntry) -> dict[str, Any]:
     return props
 
 
+def _run_gptq(entry: CorpusEntry) -> dict[str, Any]:
+    """Measure GPTQ vs RTN whole-model fidelity on identical seeded builds.
+
+    The same model and inputs simplify twice — once with
+    ``enable_gptq`` on (the entry config) and once with it off — and the
+    gain is the difference of the pipeline's own end-to-end fidelity SQNRs.
+    Both arms are deterministic functions of the entry seed; no wall-clock
+    or host timing enters the pin.
+    """
+    fidelities: dict[bool, float] = {}
+    events = 0
+    layers = 0
+    for enabled in (True, False):
+        config = _entry_config(entry.config_kind)
+        config.quantization.enable_gptq = enabled
+        torch.manual_seed(entry.seed)
+        model = entry.build()
+        inputs = _entry_inputs(entry)
+        _gm, report = markat.simplify(model, example_inputs=inputs, config=config)
+        fidelities[enabled] = (
+            float(report.fidelity.sqnr_db) if report.fidelity is not None else float("-inf")
+        )
+        if enabled:
+            fired = [
+                event
+                for event in report.rewrites
+                if event.rule_name == "gptq_hessian_compensation"
+            ]
+            events = len(fired)
+            layers = sum(len(event.target_nodes) for event in fired)
+    return {
+        "events": events,
+        "layers_compensated": layers,
+        "sqnr_gain_db": round(fidelities[True] - fidelities[False], 3),
+    }
+
+
 def measure_full(
     entry: CorpusEntry,
     tmp_dir: Any,
@@ -801,6 +845,8 @@ def measure_full(
         measured.precision_props = _run_precision_lock(entry)
     if entry.name == "rotation_outlier_vit" or entry.name == "rotation_fwht_nonlinear":
         measured.rotation_props = _run_rotations(entry)
+    if entry.name == "gptq_lowrank_mlp":
+        measured.gptq_props = _run_gptq(entry)
 
     # The diffusion fixture additionally pins the loop-hoisting report.
     if entry.hoist:
@@ -1127,6 +1173,27 @@ def check_manifest(name: str, measured: Measurement, manifest: Manifest | None =
                 "rotation_sqnr_gain_floor",
                 f"insertion SQNR gain {measured_gain} < floor "
                 f"{manifest.rotation_sqnr_gain_floor_db} dB (rotation telemetry: {measured.rotation_props})",
+            )
+
+    for key, expected_value in manifest.gptq_props.items():
+        actual_value = measured.gptq_props.get(key)
+        if key == "sqnr_gain_db":
+            continue  # floor-pinned below, not equality-pinned
+        if actual_value != expected_value:
+            _fail(
+                name,
+                "gptq_props",
+                f"{key}: expected {expected_value}, measured {actual_value} "
+                f"(gptq telemetry: {measured.gptq_props})",
+            )
+    if manifest.gptq_sqnr_gain_floor_db is not None:
+        measured_gain = measured.gptq_props.get("sqnr_gain_db")
+        if measured_gain is None or measured_gain < manifest.gptq_sqnr_gain_floor_db:
+            _fail(
+                name,
+                "gptq_sqnr_gain_floor",
+                f"GPTQ SQNR gain {measured_gain} < floor "
+                f"{manifest.gptq_sqnr_gain_floor_db} dB (gptq telemetry: {measured.gptq_props})",
             )
 
     # Provenance: the recorded measurement context must stay populated.
