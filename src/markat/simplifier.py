@@ -357,6 +357,7 @@ class MarkatSimplifier:
                 skip_rewrites=skip_rewrites,
                 force_fp32_layers=force_fp32_layers,
                 applied_items=applied_quant,
+                hardware=self.config.hardware,
             )
             report.rewrites.extend(quant_events)
             record_rewrites_from_events(gm, quant_events)

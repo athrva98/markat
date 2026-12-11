@@ -82,6 +82,26 @@ All notable changes to Markat are documented here. This project follows
   in `tests/test_cost_model.py`.
 
 ### Added
+- MKT-305 Hutchinson task-Jacobian trace estimator and dual-mode knapsack
+  (`src/markat/calibration/profiler.py`, `src/markat/quantization/planner.py`):
+  layer sensitivity now averages 8 seeded Rademacher finite-difference
+  probes (fresh `Generator(1337)` per layer by default; `CalibrationProfiler`
+  takes `hutchinson_probes`/`hutchinson_seed`) instead of one Gaussian draw,
+  estimating `Omega = (1/d_h) Tr(J^T W_task J)` with `W_task = diag(w^2)` from
+  the existing `output_channel_weights` surface (identity by default) and
+  `amplification_factor = sqrt(Omega)`, also stored as
+  `LayerActivationStats.task_jacobian_trace`. The planner gains opt-in
+  `meet_latency_maximize_quality` mode (`QuantizationConfig.planner_mode` /
+  `max_latency_ms`): an exact Pareto DP minimises total distortion subject
+  to a hard cap on deterministic roofline latency, where the declared
+  `HardwareProfile` peaks convert cost-model work to ms (1 TFLOP/s =
+  1e9 FLOP/ms, 1 GB/s = 1e6 B/ms, plus launch overhead); the end-to-end
+  guardrail may then only upgrade within the remaining slack. The default
+  `meet_quality_maximize_speed` path is unchanged (existing planner tests
+  and a default-vs-explicit assignment snapshot pin it). Pinned in
+  `tests/test_mkt305_hutchinson_knapsack.py` (analytic diagonal/variance
+  bounds, brute-force latency optimum on a Conv+ViT+Head fixture in both
+  modes: latency mode 0.001520 ms <= 0.001579 ms budget at the optimum).
 - MKT-238 static-shape export warning (`src/markat/exporter/onnx_export.py`):
   `export_onnx` now emits a `RuntimeWarning` when no `dynamic_shapes` are
   supplied (`None` or empty) and an example input's leading (batch) dimension

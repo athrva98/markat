@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
@@ -406,6 +407,11 @@ class LayerActivationStats:
     # counts the rows accumulated. Hand-built stats default to absent.
     hessian: torch.Tensor | None = None
     hessian_tokens: int = 0
+    # MKT-305: Hutchinson estimate of Omega = (1/d_h) Tr(J^T W_task J), where
+    # d_h is the layer-output numel and W_task = diag(w^2) for the output
+    # channel weights ``w`` (identity when unset). 0.0 means "not measured"
+    # (hand-built stats, or the unit-amplification fallback fired).
+    task_jacobian_trace: float = 0.0
 
 
 @dataclass
@@ -490,6 +496,55 @@ def _sample_activation_stats(
     return sample, max_abs, p999, min_v, max_v
 
 
+def _rademacher_probes(
+    shape: tuple[int, ...], num_probes: int, seed: int
+) -> torch.Tensor:
+    if num_probes < 1:
+        raise ValueError("num_probes must be >= 1")
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    bits = torch.randint(0, 2, (num_probes, *shape), generator=gen)
+    return (bits * 2 - 1).to(torch.float32)
+
+
+def estimate_hutchinson_trace(
+    jvp_fn: Any,
+    input_shape: tuple[int, ...],
+    *,
+    num_probes: int = 8,
+    seed: int = 1337,
+    channel_weights: Any = None,
+) -> float:
+    """Hutchinson Rademacher estimate of ``Tr(J^T W J)`` for ``J = jvp_fn``.
+
+    ``jvp_fn`` maps a shaped probe vector to the shaped directional
+    derivative ``J v`` (the profiler supplies it by finite differences
+    through the graph). ``W`` is ``diag(w^2)`` applied to the tangent's last
+    dimension when ``channel_weights`` is given (``w = 1``, i.e. plain
+    ``Tr(J^T J)``, otherwise); the profiler passes its existing
+    ``output_channel_weights`` surface unchanged, so ``W`` weights the final
+    task channels (steering, kinematic xyz/quaternion, obstacle distance,
+    ...) exactly as the legacy sensitivity path did. For Rademacher probes
+    the estimator is unbiased for PSD ``W`` and exact for diagonal ``J``.
+    Probes come from a fresh ``Generator(seed)`` per call, so the estimate
+    is deterministic under the caller's seeding discipline.
+    """
+    probes = _rademacher_probes(input_shape, num_probes, seed)
+    weights = (
+        None
+        if channel_weights is None
+        else torch.as_tensor(channel_weights, dtype=torch.float32)
+    )
+    total = 0.0
+    for probe in probes:
+        tangent = jvp_fn(probe)
+        if weights is not None:
+            if tangent.shape[-1] != weights.numel():
+                raise ValueError("channel_weights length must match tangent last dim")
+            tangent = tangent * weights.to(device=tangent.device, dtype=torch.float32)
+        total += float(tangent.float().pow(2).sum().item())
+    return total / num_probes
+
+
 class CalibrationProfiler:
     """Collects runtime mask invariants and per-layer Linear/Conv2d activation sensitivity data.
 
@@ -497,6 +552,12 @@ class CalibrationProfiler:
     selected ``calibrator`` (default ``PERCENTILE``, the legacy-compatible
     grid; select ``MSE_GRID``/``ENTROPY_KL`` per model family to drive the
     static quantizer grids with optimized clips).
+
+    Layer sensitivities use the MKT-305 Hutchinson Rademacher estimator
+    (``hutchinson_probes`` probes, default 8, seeded by
+    ``hutchinson_seed``): seeded finite-difference perturbations of the
+    layer output estimate ``Omega = (1/d_h) Tr(J^T W_task J)`` and
+    ``amplification_factor = sqrt(Omega)``.
     """
 
     def __init__(
@@ -506,13 +567,19 @@ class CalibrationProfiler:
         calibrator: ActivationCalibrator = ActivationCalibrator.PERCENTILE,
         num_bins: int = 2048,
         collect_hessian: bool = False,
+        hutchinson_probes: int = 8,
+        hutchinson_seed: int = 1337,
     ) -> None:
         if not isinstance(calibrator, ActivationCalibrator):
             raise TypeError("calibrator must be an ActivationCalibrator")
+        if hutchinson_probes < 1:
+            raise ValueError("hutchinson_probes must be >= 1")
         self.max_tokens_per_layer = max_tokens_per_layer
         self.max_conv_samples = max_conv_samples
         self.calibrator = calibrator
         self.num_bins = num_bins
+        self.hutchinson_probes = hutchinson_probes
+        self.hutchinson_seed = hutchinson_seed
         # Hessian accumulation is opt-in: a float64 gram costs O(C^2)
         # memory per layer, paid only when a consumer (GPTQ) asked for it.
         self.collect_hessian = collect_hessian
@@ -564,6 +631,9 @@ class CalibrationProfiler:
 
         captured_inputs: dict[str, list[torch.Tensor]] = {}
         captured_outputs: dict[str, list[torch.Tensor]] = {}
+        # First observed output shape per layer (the first calibration
+        # batch's shape, which the sensitivity probes below run on).
+        captured_out_shapes: dict[str, torch.Size] = {}
         hessians: dict[str, HessianAccumulator] = {}
         captured_out_energy: dict[str, list[float]] = {}
         # Streaming histograms see *every* element of *every* batch and
@@ -624,6 +694,7 @@ class CalibrationProfiler:
                     captured_out_energy.setdefault(lname, []).append(e)
 
                     y = out.detach()
+                    captured_out_shapes.setdefault(lname, y.shape)
                     out_hist = out_hists.get(lname)
                     if out_hist is None:
                         out_hist = out_hists[lname] = StreamingHistogram(self.num_bins)
@@ -703,33 +774,58 @@ class CalibrationProfiler:
             )
 
             amp = 1.0
+            task_trace = 0.0
             if base_out is not None:
-                noise_norm_sq = 0.0
+                # MKT-305: Hutchinson Rademacher trace estimator. Each probe
+                # injects eps * v (v entries +-1) at this layer's output via
+                # a forward hook and finite-differences the task output,
+                # giving J v up to O(eps) downstream curvature -- the same
+                # perturbation surface (and eps_scale) as the legacy
+                # single-draw hook, averaged over ``hutchinson_probes``
+                # seeded probes. Omega = Tr(J^T W J) / d_h with d_h the
+                # layer-output numel, so amplification_factor = sqrt(Omega)
+                # keeps the planner's distortion-gain semantics (an
+                # isotropic layer error of summed square E propagates to
+                # expected weighted task square E * Omega).
+                holder: dict[str, Any] = {"probe": None, "eps": 0.0}
+                out_shape = captured_out_shapes[name]
 
                 def _perturb_hook(_m: nn.Module, _i: Any, o: torch.Tensor) -> torch.Tensor:
-                    nonlocal noise_norm_sq
+                    probe = holder["probe"]
                     eps_scale = max(float(o.detach().float().std().item()) * 1e-3, 1e-4)
-                    gen = torch.Generator(device="cpu").manual_seed(1337)
-                    delta = (
-                        torch.randn(o.shape, generator=gen, dtype=torch.float32).to(o.device)
-                        * eps_scale
-                    )
-                    noise_norm_sq = float(delta.pow(2).sum().item())
+                    holder["eps"] = eps_scale
+                    delta = probe.to(device=o.device, dtype=torch.float32) * eps_scale
                     return o + delta.to(o.dtype)
+
+                def _jvp(probe: torch.Tensor) -> torch.Tensor:
+                    holder["probe"] = probe
+                    holder["eps"] = 0.0
+                    with torch.no_grad():
+                        pert_raw = gm(*first_batch)
+                    pert_t = _extract_primary_tensor(pert_raw)
+                    if pert_t is None or float(holder["eps"]) <= 0.0:
+                        raise RuntimeError("sensitivity hook did not fire for a probe")
+                    return (pert_t.float() - base_out) / float(holder["eps"])
 
                 ph = mod.register_forward_hook(_perturb_hook)
                 try:
                     with torch.no_grad():
-                        pert_raw = gm(*first_batch)
-                    pert_t = _extract_primary_tensor(pert_raw)
-                    if pert_t is not None and noise_norm_sq > 0:
-                        diff = pert_t.float() - base_out
-                        if chan_w_tensor is not None:
-                            diff = diff * chan_w_tensor
-                        out_diff_sq = float(diff.pow(2).sum().item())
-                        amp = (out_diff_sq / noise_norm_sq) ** 0.5
+                        trace = estimate_hutchinson_trace(
+                            _jvp,
+                            tuple(out_shape),
+                            num_probes=self.hutchinson_probes,
+                            seed=self.hutchinson_seed,
+                            channel_weights=(
+                                output_channel_weights
+                                if chan_w_tensor is not None
+                                else None
+                            ),
+                        )
+                    task_trace = trace / max(math.prod(out_shape), 1)
+                    amp = task_trace**0.5
                 except Exception:
                     amp = 1.0
+                    task_trace = 0.0
                 finally:
                     ph.remove()
 
@@ -762,6 +858,7 @@ class CalibrationProfiler:
                 calibrator=self.calibrator,
                 hessian=hessians[name].hessian() if name in hessians else None,
                 hessian_tokens=hessians[name].tokens if name in hessians else 0,
+                task_jacobian_trace=task_trace,
             )
 
         return profile
