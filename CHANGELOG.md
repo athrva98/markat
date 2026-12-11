@@ -64,6 +64,24 @@ All notable changes to Markat are documented here. This project follows
   never clamped. Pinned in `tests/test_report.py` (unit cases for inf/NaN
   diffs, inf/NaN references, and both-inf, plus an end-to-end fp16-overflow
   simplification that completes with inf output preserved).
+- MKT-1302: e-graph identity rules no longer drop dtype promotion. Measured
+  on torch, `int32_tensor + 0.0` (and the `0.0 + x`, `x - 0.0`, `x * 1.0`,
+  `1.0 * x`, `x / 1` forms) promotes to float32, but `add_zero_right`,
+  `add_zero_left`, `sub_zero`, `mul_one_right`, `mul_one_left` and `div_one`
+  checked only the constant's value and the result shape, so eliding the
+  operation silently returned the int32 operand. The folds now fire only
+  when the operation result's dtype tag (stamped by the lifter from the
+  propagated FX result dtype, which encodes torch's weak Python/0-dim
+  scalar promotion) equals the tensor operand's tag with both tags known
+  and the shapes equal; missing/empty tags refuse in both engines,
+  matching the MKT-237 unknown-dtype discipline (`div_one` also gains the
+  shape half of the guard). The same-block audit found no `mul_zero` or
+  `add_self` rule in either engine, and `sub_self` is now restricted to
+  floating scalars: its Python float `0.0` replacement measurably promoted
+  downstream integral operands (`(s - s) * t` simplified int32 to float32).
+  Pinned by per-rule promotion/unknown-dtype/shape cases in
+  `tests/test_egraph_rules_unit.py` and lockstep scenarios in
+  `tests/test_egraph_rs_equivalence.py`.
 - MKT-239: ConvNeXt-Tiny no longer exports a 2x-slower ORT-CPU artifact
   after simplification (measured baseline 34.5 ms -> simplified 67.9 ms at
   114.8 MB -> 30.2 MB; reproduction on the MKT-401 host protocol measured
