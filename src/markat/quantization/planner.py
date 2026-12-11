@@ -28,6 +28,7 @@ from markat.quantization.ops import (
     build_quantized_module,
     chunked_quantized_forwards,
 )
+from markat.quantization.gptq import GPTQ_SUPPORTED_SCHEMES, hessian_for_module
 from markat.quantization.protection import is_protected_module
 from markat.quantization.smoothing import (
     apply_hadamard_lowrank_smoothing,
@@ -62,6 +63,10 @@ def _evaluate_layer_candidates(
 
     stats = profile.layer_stats.get(name) if profile is not None else None
     amp = stats.amplification_factor if stats is not None else 1.0
+    # MKT-302: the layer's calibration Hessian feeds GPTQ candidate builds
+    # when opted in; without a profile (or a recorded Hessian) candidates
+    # round-to-nearest exactly as before.
+    layer_hessian = hessian_for_module(mod, stats) if config.enable_gptq else None
 
     # Prepare evaluation input X
     if stats is not None and stats.sample_inputs.numel() > 0:
@@ -114,6 +119,10 @@ def _evaluate_layer_candidates(
             int4_group_size=config.int4_group_size,
             stats=stats,
             asymmetric_activation=asymmetric_activation,
+            hessian=layer_hessian,
+            gptq_damp_percent=config.gptq_damp_percent,
+            gptq_block_size=config.gptq_block_size,
+            gptq_act_order=config.gptq_act_order,
         )
         if qmod is None:
             continue
@@ -331,14 +340,22 @@ def run_mixed_precision_quantization(
     layer_names = list(eligible_mods.keys())
     selected = _solve_multiple_choice_knapsack(layer_names, candidates_map, distortion_budget)
 
+    compensated: list[str] = []
     for name, cand in selected.items():
         stats = profile.layer_stats.get(name) if profile is not None else None
+        layer_hessian = hessian_for_module(eligible_mods[name], stats) if config.enable_gptq else None
+        if layer_hessian is not None and cand.scheme in GPTQ_SUPPORTED_SCHEMES:
+            compensated.append(name)
         qmod = build_quantized_module(
             eligible_mods[name],
             cand.scheme,
             int4_group_size=config.int4_group_size,
             stats=stats,
             asymmetric_activation=asymmetric_act,
+            hessian=layer_hessian,
+            gptq_damp_percent=config.gptq_damp_percent,
+            gptq_block_size=config.gptq_block_size,
+            gptq_act_order=config.gptq_act_order,
         )
         assert qmod is not None
         _set_submodule(gm, name, qmod)
@@ -393,6 +410,12 @@ def run_mixed_precision_quantization(
                 int4_group_size=config.int4_group_size,
                 stats=stats,
                 asymmetric_activation=asymmetric_act,
+                hessian=hessian_for_module(eligible_mods[up_name], stats)
+                if config.enable_gptq
+                else None,
+                gptq_damp_percent=config.gptq_damp_percent,
+                gptq_block_size=config.gptq_block_size,
+                gptq_act_order=config.gptq_act_order,
             )
             assert up_mod is not None
             _set_submodule(gm, up_name, up_mod)
@@ -424,6 +447,21 @@ def run_mixed_precision_quantization(
         )
         if applied_items is not None and cand.scheme != QuantScheme.FP32:
             applied_items.add(f"quant:{name}")
+
+    if compensated:
+        events.append(
+            RewriteEvent(
+                phase="quantization",
+                rule_name="gptq_hessian_compensation",
+                description=(
+                    f"Hessian-compensated GPTQ rounding on {len(compensated)} layer(s) "
+                    f"(damp_percent={config.gptq_damp_percent:g}, "
+                    f"block_size={config.gptq_block_size}, "
+                    f"act_order={'on' if config.gptq_act_order else 'off'})"
+                ),
+                target_nodes=tuple(compensated),
+            )
+        )
 
     if any(c.scheme != QuantScheme.FP32 for c in selected.values()) or protected_count > 0:
         prot_note = f", {protected_count} safety-protected head(s)" if protected_count else ""

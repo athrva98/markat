@@ -152,6 +152,13 @@ class QuantizationConfig:
     enable_awq_scaling: bool = False
     awq_grid_points: int = 20
     enable_hadamard_rotation: bool = False
+    # MKT-302: Hessian-compensated (GPTQ) weight rounding onto the selected
+    # scheme's grid, using the calibration profiler's per-layer Hessian.
+    # Opt-in; when off, weights round-to-nearest exactly as before.
+    enable_gptq: bool = False
+    gptq_damp_percent: float = 0.01
+    gptq_block_size: int = 128
+    gptq_act_order: bool = False
     enable_residual_rotation: bool = False  # MKT-301: Sylvester Walsh-Hadamard residual-stream conjugation
     # MKT-301 slice 2: where a stream nonlinearity blocks weight folding, insert
     # (FWHT, FWHT) counter-rotation pairs, gated on a measured static-INT8 SQNR
