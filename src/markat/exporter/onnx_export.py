@@ -106,6 +106,160 @@ def _translate_markat_block_sparse_attn(
     return _MARKAT_BSA_ONNX_OP(q, k, v, kv_indices, block_q=block_q, block_kv=block_kv)
 
 
+# ---------------------------------------------------------------------------
+# MKT-1333: decomposition for aten._fused_rms_norm / aten.rms_norm
+# ---------------------------------------------------------------------------
+# The decomposed-RMSNorm recognizer (MKT-1325) rewrites chains to a fused
+# rms_norm node. Depending on backend and torch version, capturing that node
+# with torch.export produces aten.rms_norm or aten._fused_rms_norm in the
+# ExportedProgram graph. The dynamo ONNX exporter on torch 2.11 has no ONNX
+# function or decomposition for aten._fused_rms_norm below opset 23
+# (pytorch/pytorch#168306), so export dies at translation time even though
+# aten.rms_norm decomposes fine -- which is why the FX-graph probe in
+# MKT-1325 (re-captured on CPU as aten.rms_norm) passed while the bundle
+# path, whose graph already carried the fused op, failed.
+# torch.onnx.export exposes no `decompositions` kwarg on the supported
+# versions (2.13 verified by signature inspection; the 2.11 exporter trace
+# in pytorch/pytorch#168306 shows the same export() surface), so Markat
+# applies the decomposition to the captured ExportedProgram itself
+# (ExportedProgram.run_decompositions) before handing the program to the
+# exporter, and also gap-fills torch's global decomposition table so a bare
+# torch.onnx.export in the same process picks the decomposition up. The
+# decomposition is plain tensor ops, traceable by both paths, with exactly
+# the aten kernel's semantics (verified bitwise-equal to
+# aten._fused_rms_norm on torch 2.13 across fp32/fp16/bf16/fp64, with and
+# without weight, eps given and None).
+
+
+def _decompose_fused_rms_norm(
+    input: torch.Tensor,
+    normalized_shape: Sequence[int],
+    weight: torch.Tensor | None,
+    eps: float | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Decompose ``aten._fused_rms_norm`` to primitive ops (MKT-1333)."""
+    dims_to_reduce = [input.dim() - i - 1 for i in range(len(normalized_shape))]
+    computation_dtype = (
+        torch.float32
+        if input.dtype in (torch.float16, torch.bfloat16)
+        else torch.complex64
+        if input.dtype == torch.complex32
+        else input.dtype
+    )
+    upcasted = input.to(computation_dtype)
+    if eps is None:
+        eps_value = (
+            torch.finfo(torch.float32).eps
+            if computation_dtype in (torch.float32, torch.complex64)
+            else torch.finfo(torch.float64).eps
+        )
+    else:
+        eps_value = eps
+    inv_rms = torch.rsqrt(
+        upcasted.pow(2).mean(dim=dims_to_reduce, keepdim=True) + eps_value
+    )
+    normalized = upcasted.mul(inv_rms)
+    if weight is not None:
+        normalized = normalized.mul(weight)
+    return normalized.to(input.dtype), inv_rms
+
+
+def _decompose_rms_norm(
+    input: torch.Tensor,
+    normalized_shape: Sequence[int],
+    weight: torch.Tensor | None = None,
+    eps: float | None = None,
+) -> torch.Tensor:
+    """Decompose ``aten.rms_norm`` (the single-output form of the fused op)."""
+    return _decompose_fused_rms_norm(input, normalized_shape, weight, eps)[0]
+
+
+def _rms_norm_decomposition_table() -> dict[Any, Any]:
+    """Markat's aten-to-aten decomposition table for the RMSNorm ops."""
+    return {
+        torch.ops.aten._fused_rms_norm.default: _decompose_fused_rms_norm,
+        torch.ops.aten.rms_norm.default: _decompose_rms_norm,
+    }
+
+
+def _ensure_fused_rms_norm_decomposition_registered() -> None:
+    """Gap-fill torch's global decomposition table for the fused RMSNorm op.
+
+    Never overwrites a torch-provided decomposition: on versions whose
+    exporter already decomposes ``aten._fused_rms_norm`` natively (2.13
+    verified) this is a no-op, and on versions where the entry is missing
+    (2.11) the dynamo exporter's onnx-friendly decomposition table, built
+    as ``default_decompositions()`` union ``decomposition_table``, picks the
+    Markat decomposition up.
+    """
+    from torch._decomp import decomposition_table
+
+    decomposition_table.setdefault(
+        torch.ops.aten._fused_rms_norm.default, _decompose_fused_rms_norm
+    )
+
+
+def _is_rms_norm_target(target: Any) -> bool:
+    name = getattr(target, "__name__", "").split(".", 1)[0]
+    return name in ("rms_norm", "_fused_rms_norm") or str(target) in (
+        "aten.rms_norm",
+        "aten._fused_rms_norm",
+    )
+
+
+def _is_fused_rms_norm_target(target: Any) -> bool:
+    name = getattr(target, "__name__", "").split(".", 1)[0]
+    return name == "_fused_rms_norm" or str(target) == "aten._fused_rms_norm"
+
+
+def _model_contains_rms_norm(model: nn.Module, *, fused_only: bool = False) -> bool:
+    """Whether a module's FX graphs (or ``nn.RMSNorm`` leaves) carry RMSNorm."""
+    if not fused_only and any(isinstance(sub, nn.RMSNorm) for sub in model.modules()):
+        return True
+    is_target = _is_fused_rms_norm_target if fused_only else _is_rms_norm_target
+    for sub in model.modules():
+        if isinstance(sub, torch.fx.GraphModule) and any(
+            is_target(node.target) for node in sub.graph.nodes
+        ):
+            return True
+    return False
+
+
+def _pre_decompose_rms_norm(
+    model: nn.Module,
+    example_inputs: tuple[Any, ...],
+    dynamic_shapes: Any | None,
+) -> torch.export.ExportedProgram | None:
+    """Capture ``model`` and decompose its RMSNorm ops before ONNX export.
+
+    Returns the decomposed ExportedProgram, or ``None`` to fall back to the
+    plain module export path when capture/decomposition fails on a graph
+    without the fused op (the exporter then tries its own capture
+    strategies). When the input graph carries ``aten._fused_rms_norm`` and
+    decomposition cannot be applied, raises a RuntimeError naming the op
+    and the workaround instead of letting the exporter die with a
+    ConversionError.
+    """
+    try:
+        exported = torch.export.export(
+            model, example_inputs, strict=False, dynamic_shapes=dynamic_shapes
+        )
+        return exported.run_decompositions(_rms_norm_decomposition_table())
+    except Exception as exc:
+        if _model_contains_rms_norm(model, fused_only=True):
+            raise RuntimeError(
+                "Markat could not decompose aten._fused_rms_norm for ONNX export; "
+                "the dynamo exporter has no ONNX function or decomposition for "
+                "this op below opset 23 on this torch version. Workaround: "
+                "export the decomposed RMSNorm form (pow -> mean -> rsqrt -> "
+                f"mul chain) instead of the fused op, or upgrade torch. Original error: {type(exc).__name__}: {exc}"
+            ) from exc
+        return None
+
+
+_ensure_fused_rms_norm_decomposition_registered()
+
+
 @dataclass
 class ONNXExportReport:
     """Validation, QDQ count, EP single-partition legality, and ORT parity telemetry."""
@@ -712,15 +866,31 @@ def export_onnx(
         torch.ops.markat.block_sparse_attn.default: _translate_markat_block_sparse_attn
     }
 
+    # MKT-1333: capturing a fused rms_norm may produce
+    # aten._fused_rms_norm, which the dynamo exporter cannot translate on
+    # torch versions without a registered decomposition for it (2.11).
+    # Decompose RMSNorm ops on the captured ExportedProgram first and hand
+    # the exporter the decomposed program; the program already carries the
+    # requested dynamic shapes, so they are not passed a second time. The
+    # bundle exporter reaches this same call for its scene/step graphs.
+    _ensure_fused_rms_norm_decomposition_registered()
+    onnx_model: Any = export_mod
+    onnx_dynamic_shapes = dynamic_shapes
+    if _model_contains_rms_norm(export_mod):
+        decomposed_model = _pre_decompose_rms_norm(export_mod, ex_tuple, dynamic_shapes)
+        if decomposed_model is not None:
+            onnx_model = decomposed_model
+            onnx_dynamic_shapes = None
+
     onnx_prog = torch.onnx.export(
-        export_mod,
+        onnx_model,
         ex_tuple,
         dynamo=True,
         opset_version=opset,
         external_data=False,
         optimize=not use_plugin,
         custom_translation_table=custom_table,
-        dynamic_shapes=dynamic_shapes,
+        dynamic_shapes=onnx_dynamic_shapes,
         verbose=False,
     )
     assert onnx_prog is not None
