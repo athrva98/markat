@@ -40,6 +40,7 @@ import torch
 import torch.fx as fx
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils._python_dispatch import TorchDispatchMode
 
 import markat.fwht as fwht_module
 from markat.config import QuantScheme, QuantizationConfig
@@ -681,6 +682,57 @@ class _PlainStreamNet(nn.Module):
         return self.head(self.norm(tokens).mean(dim=1))
 
 
+class _PlainLayerNormStreamNet(nn.Module):
+    """``_PlainStreamNet`` with LayerNorms, so the writer fold carries the
+    mean-centering Householder projection (the ``ln`` branch of ``write``)."""
+
+    def __init__(self, dim: int = 32, heads: int = 4, blocks: int = 2) -> None:
+        super().__init__()
+        self.embed = nn.Linear(8, dim)
+        self.blocks = nn.ModuleList(_NonlinearBlock(dim, heads, norm=nn.LayerNorm) for _ in range(blocks))
+        self.norm = nn.LayerNorm(dim)
+        self.head = nn.Linear(dim, 6)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        tokens = self.embed(x)
+        for block in self.blocks:
+            tokens = block(tokens)
+        return self.head(self.norm(tokens).mean(dim=1))
+
+
+class _CpuBf16MatmulRecorder(TorchDispatchMode):
+    """Records matmul-family dispatches carrying a CPU bfloat16 operand (MKT-1310).
+
+    The passthrough runs every op for real; only the record is added, so a
+    positive ``matmul_count`` proves the capture was live (the fold
+    contractions really dispatched) while ``bf16_cpu_matmuls`` staying empty
+    proves no raw BF16 GEMM was issued on the CPU path.
+    """
+
+    _MATMUL_OPS = frozenset(
+        {"aten::mm", "aten::matmul", "aten::mv", "aten::bmm", "aten::addmm", "aten::addmv", "aten::baddbmm"}
+    )
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.matmul_count = 0
+        self.bf16_cpu_matmuls: list[str] = []
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        name = func._schema.name
+        if name in self._MATMUL_OPS:
+            self.matmul_count += 1
+
+            def _is_bf16_cpu(value: object) -> bool:
+                if isinstance(value, torch.Tensor):
+                    return value.dtype is torch.bfloat16 and value.device.type == "cpu"
+                return isinstance(value, (list, tuple)) and any(_is_bf16_cpu(v) for v in value)
+
+            if any(_is_bf16_cpu(a) for a in args) or any(_is_bf16_cpu(v) for v in (kwargs or {}).values()):
+                self.bf16_cpu_matmuls.append(name)
+        return func(*args, **(kwargs or {}))
+
+
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_half_writer_fold_floors_at_float32(dtype: torch.dtype) -> None:
     """Writer folds on half-precision models compute in float32, then cast.
@@ -713,6 +765,73 @@ def test_half_writer_fold_floors_at_float32(dtype: torch.dtype) -> None:
     for path, before in writers_before.items():
         expected = (write_f32 @ before.to(dtype).float()).to(dtype)
         assert torch.equal(gm.get_submodule(path).weight, expected), path
+
+
+def test_bf16_layernorm_writer_fold_matches_fp32_compute_then_round() -> None:
+    """MKT-1310: CPU BF16 Householder writes compute in FP32, then round to BF16.
+
+    PR #225's windows leg crashed with ``0xc000001d`` (illegal instruction) on
+    the raw BF16 ``q.t() @ ones`` / ``(...) @ q.t()`` in
+    ``rotate_residual_streams`` — the sibling path PR #113's CPU BF16
+    emulation did not cover (it lives only in ``quantization/ops.py``). This
+    dev host has BF16 ISA, so the crash does not reproduce here; the pin is
+    behavioral, at dim 512 on a LayerNorm component. Measured on the dev
+    host: the native BF16 write's first row is exactly zero (its BF16
+    intermediate ``u0*u0/dim`` rounds to 1.0, so ``eye - uu^T/dim`` zeroes
+    the row), while the FP32-compute-then-round write's first row is
+    ``bf16(9.417533874511719e-06)`` throughout (512 entries differ, and the
+    folded writers differ in their full first row). Both values are built
+    from exact power-of-two scalings of the BF16-rounded ``1/sqrt(512)``,
+    so the reference is kernel-order independent, while the equality
+    itself is same-process (production and reference dispatch the identical
+    FP32 GEMM shapes). Pre-fix this failed on every writer's first row.
+    """
+    dim = 512
+    torch.manual_seed(317)
+    net = _PlainLayerNormStreamNet(dim=dim, heads=8, blocks=1).eval()
+    writers_before = {
+        path: net.get_submodule(path).weight.detach().clone()
+        for path in ("embed", "blocks.0.out", "blocks.0.fc2")
+    }
+    gm = _traced(net.to(torch.bfloat16))
+    components, skips = rotate_residual_streams(gm)
+    assert skips == [] and len(components) == 1
+    # FP32-compute-then-round reference: operands are the exact BF16 values
+    # of Q (its ``.float()`` upcast), ones and eye (1.0/0.0 are exact in
+    # BF16), the Householder product runs in FP32, and only the finished
+    # write rounds back to BF16 — mirroring ``_emulate_bf16_on_cpu`` in ops.
+    q32 = build_sylvester_hadamard(dim, dtype=torch.bfloat16).float()
+    u32 = q32.t() @ torch.ones(dim)
+    eye32 = torch.eye(dim)
+    write32 = ((eye32 - torch.outer(u32, u32) / dim) @ q32.t()).to(torch.bfloat16).float()
+    assert float(write32[0, 0]) == pytest.approx(9.417533874511719e-06)  # the distinguishing row
+    assert torch.count_nonzero(write32[0]) == dim
+    for path, before in writers_before.items():
+        expected = (write32 @ before.to(torch.bfloat16).float()).to(torch.bfloat16)
+        assert torch.equal(gm.get_submodule(path).weight, expected), path
+
+
+def test_bf16_cpu_rotation_issues_no_bf16_matmul() -> None:
+    """MKT-1310 dispatch pin: rotating a CPU BF16 model issues no BF16 GEMM.
+
+    The reference-equality pin above is value-based and only distinguishes
+    at dim 512 on the LN projection row; this pin is dtype-based and
+    host-independent: a ``TorchDispatchMode`` recorder wraps the rotation
+    and fails if any matmul-family op carries a CPU BF16 operand — the
+    exact dispatch that issued BF16-ISA instructions on the crashing host.
+    ``matmul_count > 0`` keeps the capture non-vacuous (the FP32 fold
+    contractions still dispatch). Pre-fix the recorder captured the raw
+    BF16 ``u`` and ``write`` products.
+    """
+    dim = 512
+    torch.manual_seed(317)
+    gm = _traced(_PlainLayerNormStreamNet(dim=dim, heads=8, blocks=1).eval().to(torch.bfloat16))
+    recorder = _CpuBf16MatmulRecorder()
+    with recorder:
+        components, skips = rotate_residual_streams(gm)
+    assert skips == [] and len(components) == 1
+    assert recorder.matmul_count > 0
+    assert recorder.bf16_cpu_matmuls == [], recorder.bf16_cpu_matmuls
 
 
 def test_cost_gate_mutation_forcing_insertion_below_threshold() -> None:

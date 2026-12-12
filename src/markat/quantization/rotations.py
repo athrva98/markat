@@ -44,7 +44,7 @@ from markat.config import QuantScheme
 from markat.diagnostics.provenance import next_rewrite_key
 from markat.fwht import FastWalshHadamard
 from markat.passes.folding import _set_submodule
-from markat.quantization.ops import build_quantized_module
+from markat.quantization.ops import _bf16_round, _emulate_bf16_on_cpu, build_quantized_module
 from markat.quantization.smoothing import _materialize_owned
 from markat.report import RewriteEvent
 
@@ -362,9 +362,25 @@ def rotate_residual_streams(
                     skips.append((anchor.name, "fwht_gain_below_threshold")); continue
                 gate_numbers = {"sqnr_without_db": without_db, "sqnr_with_db": with_db}
             inserted_pairs = _insert_fwht_pairs(gm, anchor.name, comp["boundaries"], dim)
-        u = q.t() @ torch.ones(dim, device=q.device, dtype=q.dtype)
+        # MKT-1310: on CPU BF16 these two products are raw ATen BF16 GEMMs, which
+        # execute instructions some hosts lack (STATUS_ILLEGAL_INSTRUCTION,
+        # 0xc000001d — the crash class PR #113 fixed for HalfPrecisionLinear/Conv
+        # eager paths in ops.py; this Householder construction was its uncovered
+        # sibling). Mirror that emulation exactly: BF16-rounded operands (exact
+        # BF16 values held in FP32), contraction in FP32, result rounded back to
+        # BF16 before ``_fold`` (which itself floors at FP32) consumes it. CUDA
+        # BF16 GEMM is universally supported, so ``_emulate_bf16_on_cpu`` scopes
+        # this to CPU and every other dtype/device keeps the native path.
+        emulate_bf16 = _emulate_bf16_on_cpu(q, q.dtype)
+        q_compute = _bf16_round(q) if emulate_bf16 else q
+        ones = torch.ones(dim, device=q.device, dtype=q.dtype)
         eye = torch.eye(dim, device=q.device, dtype=q.dtype)
-        write = ((eye - torch.outer(u, u) / dim) if comp["ln"] else eye) @ q.t()
+        if emulate_bf16:
+            ones, eye = _bf16_round(ones), _bf16_round(eye)
+        u = q_compute.t() @ ones
+        write = ((eye - torch.outer(u, u) / dim) if comp["ln"] else eye) @ q_compute.t()
+        if emulate_bf16:
+            write = write.to(q.dtype)
 
         ln_fusions = sum(isinstance(modules[n], nn.LayerNorm) for n, _, _ in comp["blocks"])
         ln_fusions += int(isinstance(modules[str(anchor.target)], nn.LayerNorm))
