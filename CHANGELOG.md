@@ -89,6 +89,35 @@ All notable changes to Markat are documented here. This project follows
   ORT-Python/CPU-EP path (BF16 has no CPU-EP Gemm kernel). Existing Thor
   users see no numerics change unless the planner now selects the newly
   available FP16 candidate where its distortion/benefit wins.
+- MKT-1318 (#246): `export_hoisted_bundle` ORT rollout verification no longer
+  hardcodes the CPU execution provider, so BF16 graphs admitted by the
+  `tensorrt_thor` profile no longer abort an otherwise valid export with
+  `NOT_IMPLEMENTED` at session creation. A new keyword-only `providers`
+  parameter resolves per target profile by default (`None`): TensorRT/CUDA
+  profiles prefer `CUDAExecutionProvider` when this ORT build provides it,
+  every profile falls back to `CPUExecutionProvider`, and candidates are
+  filtered through `ort.get_available_providers()`; an explicit sequence (or
+  bare provider name) is passed to ORT verbatim. Under the resolved defaults,
+  EP-capability failures -- no resolved provider available in this build
+  (`provider_unavailable`) or a graph op/dtype no resolved provider implements
+  (`op_not_implemented`, e.g. a BF16 `Mul` on CPU, or a BF16 feed the numpy
+  handoff cannot represent) -- skip verification instead of raising: a
+  `RuntimeWarning` is issued and the reason plus attempted/actual providers are
+  recorded on the new `MultiRateBundleReport.ort_rollout_skip_reason` /
+  `ort_rollout_providers` fields while the checker-valid artifacts are still
+  returned. Explicit providers keep the strict contract: the same failures
+  propagate, as does a list with no provider present in this ORT build (no
+  silent fallback to a different EP). Other ORT failures (e.g.
+  `INVALID_ARGUMENT`) always propagate. The verification loop also derives the
+  timestep feed dtype from the exported step session's input metadata instead
+  of hardcoded FP32 (falling back to the init-action dtype for element types
+  with no numpy dtype here, such as bfloat16 without `ml_dtypes`), so FP16
+  bundles verify instead of being rejected with a dtype mismatch, and casts
+  each step velocity back to the init-action dtype per the host integrator
+  contract. FP32 default bundles are unchanged -- same CPU sessions and
+  identical fidelity numbers -- pinned by real tiny-graph tests in
+  `tests/test_onnx_export_extra.py` (BF16-Mul default skip and explicit-CPU
+  raise, FP16 timestep feed, explicit-vs-default FP32 fidelity equality).
 - MKT-1315: static INT8 QDQ output zero-points are now `int32` tensors (were
   `int64` in both `StaticINT8QDQLinear` and `StaticINT8QDQConv2d`), so
   `torch.fake_quantize_per_tensor_affine` no longer raises
