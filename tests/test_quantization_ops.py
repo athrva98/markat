@@ -219,6 +219,48 @@ def test_static_int8_conv_output_grid_uses_observed_output_range() -> None:
     assert fallback.out_zp == fallback.act_zp
 
 
+def test_static_int8_output_zero_point_is_int32_in_every_grid_mode() -> None:
+    """MKT-1315: ``fake_quantize_per_tensor_affine`` requires an Int zero-point.
+
+    Strict PyTorch builds reject a Long (int64) zero-point tensor with
+    ``RuntimeError: expected scalar type Int but found Long``; the output
+    zp buffer must be int32 in the symmetric, asymmetric, observed-output,
+    mirrored-fallback, and no-stats grid modes, with values unchanged.
+    """
+    torch.manual_seed(64)
+    lin = nn.Linear(8, 6, bias=False)
+    cal = torch.randn(4, 8)
+    out_stats = _stats_with_output(cal, 4.0, 200.0)
+    linear_cases = [
+        StaticINT8QDQLinear(lin, stats=out_stats),
+        StaticINT8QDQLinear(lin, stats=out_stats, asymmetric_activation=True),
+        StaticINT8QDQLinear(lin, stats=_stats(cal, 4.0)),
+        StaticINT8QDQLinear(lin),
+    ]
+    conv = nn.Conv2d(4, 6, 3, padding=1, bias=False)
+    conv_cal = torch.randn(2, 4, 8, 8)
+    conv_out_stats = _stats_with_output(conv_cal, 4.0, 150.0)
+    conv_cases = [
+        StaticINT8QDQConv2d(conv, stats=conv_out_stats),
+        StaticINT8QDQConv2d(conv, stats=conv_out_stats, asymmetric_activation=True),
+        StaticINT8QDQConv2d(conv, stats=_stats(conv_cal, 4.0)),
+        StaticINT8QDQConv2d(conv),
+    ]
+    for module in (*linear_cases, *conv_cases):
+        assert module.out_zp.dtype == torch.int32
+        assert module.w_zero_points.dtype == torch.int32
+        assert module.out_zp.shape == ()
+    assert int(linear_cases[0].out_zp) == 0
+    assert int(linear_cases[1].out_zp) == 128
+    assert int(conv_cases[0].out_zp) == 0
+    assert int(conv_cases[1].out_zp) == 128
+    # Chunked evaluation routes the output grid through _quantize_out, the
+    # exact call site from the MKT-1315 traceback, and must match forward.
+    module = linear_cases[1]
+    x = torch.randn(3, 8)
+    assert torch.equal(module.forward_chunked(x), module(x))
+
+
 def test_static_int8_output_grid_does_not_clip_amplified_output() -> None:
     torch.manual_seed(63)
     # Identity weights scaled by 10: real output range is 10x the input range.

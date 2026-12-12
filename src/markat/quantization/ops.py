@@ -651,7 +651,7 @@ class StaticINT8QDQLinear(nn.Module):
             "out_scale", torch.tensor(float(out_scale), dtype=torch.float32, device=dev)
         )
         self.register_buffer(
-            "out_zp", torch.tensor(int(out_zp), dtype=torch.int64, device=dev)
+            "out_zp", torch.tensor(int(out_zp), dtype=torch.int32, device=dev)
         )
         if linear.bias is not None:
             self.register_buffer("bias", linear.bias.detach().clone().contiguous())
@@ -808,7 +808,7 @@ class StaticINT8QDQConv2d(nn.Module):
             "out_scale", torch.tensor(float(out_scale), dtype=torch.float32, device=dev)
         )
         self.register_buffer(
-            "out_zp", torch.tensor(int(out_zp), dtype=torch.int64, device=dev)
+            "out_zp", torch.tensor(int(out_zp), dtype=torch.int32, device=dev)
         )
         if conv.bias is not None:
             self.register_buffer("bias", conv.bias.detach().clone().contiguous())
