@@ -54,11 +54,13 @@ All notable changes to Markat are documented here. This project follows
   no lower than FP32's), degenerate domination (zero-weight/zero-input
   layers: a retained zero-distortion scheme beating the candidate on
   benefit/latency), and INT8-static domination/over-budget via an
-  output-grid distortion lower bound (every emitted static output lies on
-  the calibrated lattice, so the reference's lattice distance lower-bounds
-  its priced distortion; the candidate is built -- failures still recorded
-  -- but evaluated only if no measured candidate strictly dominates it and
-  it fits the quality budget). FP32 is always evaluated and every
+  output-grid distortion lower bound (every emitted static output lies in
+  the float32-emitted set {fl32(k*s)} -- zero-point and clamp only shrink
+  it -- so the reference's emitted-set distance lower-bounds its priced
+  distortion, and a value emitted unchanged has bound exactly zero; the
+  candidate is built -- failures still recorded -- but evaluated only if
+  no measured candidate strictly dominates it and it fits the quality
+  budget). FP32 is always evaluated and every
   dominator stays in the candidate list, so the guardrail upgrade path is
   preserved. Prunes are counted in `PlannerCostStats`
   (`planner_pruned_before_eval` plus per-reason `planner_pruned_<reason>`)

@@ -24,6 +24,7 @@ from markat.quantization.ops import _evaluate_quantized, build_quantized_module
 from markat.quantization.planner import (
     _CandidateEval,
     _DISTORTION_INFLATION,
+    _emitted_lattice_distance,
     _evaluate_layer_candidates,
     _layer_work_flops,
     _qdq_overhead_work,
@@ -411,6 +412,87 @@ def test_latency_unreachable_pruned_in_latency_mode() -> None:
     ]
     assert stats.pruned_before_eval_by_reason == {"latency_unreachable": 1}
     _assert_identity(stats)
+
+
+def test_emitted_lattice_bound_zero_on_emitted_bias_adversarial() -> None:
+    """MKT-1347 review round 1: bias == fl32(k*s) has emitted distance 0.
+
+    The fake-quantizer emits fl32 products, off the real-arithmetic
+    lattice s*Z by up to 1/2 ulp. A real-lattice distance is > 0 for such
+    a bias (reviewer probe: k=37, s=0.020121736451983452, f64 dist
+    2.421e-08) while the measured distortion is exactly 0, falsifying a
+    real-lattice lower bound and rule 5's static dist_pos. The bound must
+    be the distance to the emitted set {fl32(k*s)}: dlb == 0 here, and
+    the degenerate rule must not prune static on a false dist_pos.
+    """
+    torch.manual_seed(21)
+    lin = nn.Linear(16, 8, bias=True)
+    with torch.no_grad():
+        lin.weight.zero_()
+    x = torch.randn(8, 16)
+    stats = _stats(x)
+    probe = build_quantized_module(lin, QuantScheme.INT8_STATIC_QDQ, stats=stats)
+    assert probe is not None
+    out_scale = float(probe.out_scale.item())  # type: ignore[attr-defined]
+    assert int(probe.out_zp.item()) == 0  # type: ignore[attr-defined]
+    # Bias entries exactly on the emitted set, inside the clamp range
+    # [-128, 127] so Qout(bias) == bias elementwise (fp32 multiply).
+    ks = torch.tensor([0, 1, 37, -12, 100, -128, 127, 3], dtype=torch.float32)
+    emitted_bias = ks * torch.tensor(out_scale, dtype=torch.float32)
+    with torch.no_grad():
+        lin.bias.copy_(emitted_bias)  # type: ignore[union-attr]
+
+    # The real-arithmetic lattice distance is positive on this fixture
+    # (the adversarial property), the emitted-set distance is exactly 0.
+    b64 = emitted_bias.double()
+    real_dist = b64 - torch.round(b64 / out_scale) * out_scale
+    assert float((real_dist * real_dist).sum().item()) > 0.0
+    dist = _emitted_lattice_distance(lin.bias, out_scale)  # type: ignore[arg-type]
+    assert float(dist.abs().max().item()) == 0.0
+
+    # Measured priced distortion is exactly 0, and dlb == 0 <= priced.
+    qmod = build_quantized_module(lin, QuantScheme.INT8_STATIC_QDQ, stats=stats)
+    assert qmod is not None
+    with torch.no_grad():
+        y_ref = lin(x).float()
+        y_q = _evaluate_quantized(qmod, x).float()
+        err_energy = float((y_ref - y_q).pow(2).sum().item())
+    assert err_energy == 0.0
+    inflation = _DISTORTION_INFLATION[QuantScheme.INT8_STATIC_QDQ]
+    priced = err_energy / max(x.shape[0], 1) * inflation
+    dlb = _static_grid_distortion_lower_bound(
+        y_ref, out_scale, 1.0 / max(x.shape[0], 1), 1.0, inflation
+    )
+    assert dlb == 0.0
+    assert dlb <= priced
+
+    # Rule 5 dist_pos must be False for this bias: weight-only dominates
+    # static only weakly here (same benefit, lower latency, both exact
+    # zero distortion), so in direct-call mode neither may prune the
+    # other and static is retained with measured distortion 0.
+    profile = CalibrationProfile(layer_stats={"fc": stats})
+    config = QuantizationConfig(
+        candidate_schemes=[
+            QuantScheme.FP32,
+            QuantScheme.INT8_STATIC_QDQ,
+            QuantScheme.INT8_WEIGHT_ONLY,
+        ],
+        min_weight_elements=0,
+        protected_module_patterns=[],
+    )
+    planner_stats = PlannerCostStats()
+    _, candidates = _evaluate_layer_candidates(
+        "fc", lin, config, profile, cost_stats=planner_stats
+    )
+    assert [c.scheme for c in candidates] == [
+        QuantScheme.FP32,
+        QuantScheme.INT8_STATIC_QDQ,
+        QuantScheme.INT8_WEIGHT_ONLY,
+    ]
+    static_cand = next(c for c in candidates if c.scheme == QuantScheme.INT8_STATIC_QDQ)
+    assert static_cand.distortion == 0.0
+    assert planner_stats.pruned_before_eval == 0
+    _assert_identity(planner_stats)
 
 
 def test_guardrail_still_upgrades_to_fp32_with_static_pruned() -> None:

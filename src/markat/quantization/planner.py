@@ -237,10 +237,16 @@ _PRUNE_DEGENERATE_DOMINATED = "degenerate_dominated"
 _PRUNE_STATIC_GRID_DOMINATED = "static_grid_dominated"
 _PRUNE_STATIC_GRID_OVER_BUDGET = "static_grid_over_budget"
 
-# Conservative shrink for float grid-distance lower bounds (MKT-1347): the
-# lattice distance is exact in real arithmetic; (1 - eps) absorbs last-ulp
-# differences between the planner's float64 lattice distance and the float32
-# fake-quant lattice the quantized module actually emits.
+# Conservative shrink for float grid-distance lower bounds (MKT-1347 fix):
+# the distance itself is now computed to the float32-emitted set
+# {fl32(k*s)} (see ``_emitted_lattice_distance``), so the bound is exact
+# elementwise in real arithmetic. The (1 - eps) shrink is retained only
+# against float64 rounding in the distance computation itself (the f64
+# quotient y/s locating k0, and the f64 subtraction of two fp32 values),
+# which is relative ~1e-16 -- far inside this margin. It is NOT what makes
+# the bound sound: a value on the emitted set has distance exactly 0 here,
+# whereas a real-arithmetic lattice distance can be > 0 there (the
+# MKT-1347 review-round-1 adversarial case, regression-tested).
 _GRID_LB_SHRINK = 1.0 - 1e-6
 
 # Linear schemes whose output is *exactly* the reference output when the
@@ -444,6 +450,38 @@ def _static_output_scale(
     return out_scale if math.isfinite(out_scale) and out_scale > 0 else None
 
 
+def _emitted_lattice_distance(y: torch.Tensor, out_scale: float) -> torch.Tensor:
+    """Elementwise float64 distance from ``y`` to the emitted set ``{fl32(k*s)}``.
+
+    The static module's output fake-quantizer emits
+    ``fl32((clamp(round(z/s) + zp) - zp) * s)`` for its (unknown without a
+    forward) intermediate ``z``: an fp32 multiply of an integer-valued
+    fp32 by the fp32 scale. Parametrizing over all integers ``k`` covers
+    every zero-point shift (``k = q - zp``) and the clamp only shrinks the
+    emitted set to ``k in [qmin - zp, qmax - zp]``, so the emitted value
+    is always in ``{fl32(k*s) : k in Z}`` and
+    ``|y - y_q| >= dist(y, emitted superset)`` elementwise regardless of
+    ``z``, the zero point, or the clamp range. The nearest superset point
+    lies at ``k0 = round(y/s)`` (computed in float64) up to the neighbours
+    the fp32 rounding of ``k*s`` can shift, so the distance is the minimum
+    over ``fl32((k0 + d)*s)`` for ``d in (-1, 0, 1)``, each evaluated with
+    the same fp32 multiply the fake-quantizer emits; differences are taken
+    in float64. A value that is itself an emitted point (e.g. a bias entry
+    ``fl32(k*s)``) therefore has distance exactly 0, as the module's
+    emitted output requires.
+    """
+    y64 = y.detach().double()
+    scale32 = torch.tensor(out_scale, dtype=torch.float32, device=y.device)
+    k0 = torch.round(y64 / out_scale)
+    dist: torch.Tensor | None = None
+    for offset in (-1, 0, 1):
+        cand64 = ((k0 + offset).to(torch.float32) * scale32).double()
+        d = (y64 - cand64).abs()
+        dist = d if dist is None else torch.minimum(dist, d)
+    assert dist is not None
+    return dist
+
+
 def _static_grid_distortion_lower_bound(
     y_ref: torch.Tensor,
     out_scale: float,
@@ -453,17 +491,16 @@ def _static_grid_distortion_lower_bound(
 ) -> float:
     """Priced distortion lower bound for INT8-static QDQ (MKT-1347).
 
-    The static module emits fake-quantized outputs on the lattice
-    ``out_scale * Z`` (intersected with the calibrated range), so every
-    emitted value is a lattice point and, elementwise,
-    ``|y_ref - y_q| >= dist(y_ref, lattice)`` -- regardless of the
-    intermediate activations a forward would compute, the weight rounding
-    (including GPTQ), or the input quantization. Only applied to FP32
-    layers: other weight dtypes round the emitted output once more at the
-    module boundary, off-lattice by up to half an ulp of that dtype.
+    Every emitted static output lies in the float32-emitted set of
+    ``_emitted_lattice_distance`` (zero-point shifts and clamping only
+    shrink that set), so elementwise ``|y_ref - y_q| >= dist(y_ref,
+    emitted set)`` -- regardless of the intermediate activations a
+    forward would compute, the weight rounding (including GPTQ), or the
+    input quantization. Only applied to FP32 layers: other weight dtypes
+    round the emitted output once more (``.to(orig_dtype)`` at the module
+    boundary), off the emitted set by up to half an ulp of that dtype.
     """
-    y64 = y_ref.detach().double()
-    dist = y64 - torch.round(y64 / out_scale) * out_scale
+    dist = _emitted_lattice_distance(y_ref, out_scale)
     lb_energy = float((dist * dist).sum().item()) * _GRID_LB_SHRINK
     return lb_energy * scale_to_batch * (amp**2) * inflation
 
@@ -677,8 +714,15 @@ def _evaluate_layer_candidates(
                     out_scale = _static_output_scale(stats, asymmetric_activation)
                     if out_scale is None:
                         return False
-                    b64 = mod.bias.detach().double()
-                    dist = b64 - torch.round(b64 / out_scale) * out_scale
+                    # Emitted-set distance (review round 1): a bias entry
+                    # equal to fl32(k*s) is emitted unchanged by Qout, so
+                    # its exact degenerate distortion is 0 -- a
+                    # real-arithmetic lattice distance would falsely
+                    # report it positive. dist > 0 here implies the
+                    # emitted (clamped) value differs, hence exact
+                    # distortion > 0; dist == 0 is conservative (clamped
+                    # out-of-range lattice points still report False).
+                    dist = _emitted_lattice_distance(mod.bias, out_scale)
                     return float((dist * dist).sum().item()) > 0.0
                 if s in (QuantScheme.FP16, QuantScheme.BF16):
                     half_dtype = (
