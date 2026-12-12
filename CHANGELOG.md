@@ -26,6 +26,23 @@ All notable changes to Markat are documented here. This project follows
   behavior change: rewrite/decline/diagnostic event sequences and output
   graphs are identical (idiom, attention, structure, and specializer-guard
   suites green untouched; corpus manifests unchanged).
+- MKT-1348: addmm e-graph lift (the MKT-1342 census's next-ranked item).
+  Decomposed graphs spell every Linear as ``aten.addmm(bias, x, permute(w))``,
+  which stayed an opaque leaf, so ``absorb_scale_into_matmul`` could not fire
+  inside decomposed regions (30x/6 fired on raw export, 0/0 decomposed).
+  The ``addmm`` descriptor is now liftable and the pass runner lowers the
+  call to the canonical ``add(matmul(mat1, mat2), input)`` expansion -- the
+  same form ``linear``/``nn.Linear`` lift to -- so no new e-node kind exists,
+  both engines share the lift, and splice re-emits matmul+add (exactly how
+  ``mm`` splices to ``torch.matmul``) before the existing resynthesis folds
+  a static-weight island back into ``nn.Linear``. The gate accepts only the
+  numeric-1 spellings (three positional arguments or the full five-positional
+  form, beta/alpha by keyword or omitted; bool/tensor/complex/non-1 scales,
+  duplicate positional+keyword scales, and unknown kwargs stay opaque, so
+  ``beta == 0`` keeps dropping its NaN bias exactly as before). Census on a
+  decomposed 3-block tower (18 addmm nodes): lift coverage 0/18 -> 18/18,
+  absorb now fires (52 -> 34 call nodes, outputs equal within 4.5e-8 in
+  both engines); corpus manifests unchanged.
 - MKT-1340 (#255 extensions): repeat_interleave KV + chunk-spelling RoPE.
   Census (torch 2.13, auto + export ingests): pure
   ``k.repeat_interleave(n_rep, dim=1)`` eager GQA chains counted 0 (the

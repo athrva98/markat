@@ -71,6 +71,10 @@ def view(x: Any, shape: Any) -> Any:
 #: defensively so builds without it register the F.* form alone.
 _ATEN_SDPA = torch.ops.aten.scaled_dot_product_attention.default
 
+#: The ATen addmm default overload (MKT-1348), resolved defensively like the
+#: registry does; ``None`` on a build without it.
+_ATEN_ADDMM_DEFAULT = _aten_overload("addmm", "default")
+
 
 class _RegistryOps(nn.Module):
     """Traces one node for every registered call form plus unknown/kwargs/module ops."""
@@ -126,8 +130,9 @@ class _RegistryOps(nn.Module):
             x.reshape(2, 16),
             x.view(2, 16),
             x.contiguous(),
-            # Cost-only registered forms (liftable=False): the cost model
-            # classifies them, the lifting gate keeps them opaque.
+            # Registered forms: addmm lifts since MKT-1348 (beta/alpha are
+            # the omitted numeric-1 defaults in both spellings); the SDPA
+            # forms stay cost-only.
             torch.addmm(self.b, x, self.wt),
             proj.addmm(x, self.wt),
             F.scaled_dot_product_attention(q, k, v),
@@ -188,6 +193,32 @@ def _legacy_is_algebraic_node(node: fx.Node, modules: dict[str, nn.Module]) -> b
         return type(mod) is nn.Linear
     if node.op not in ("call_function", "call_method"):
         return False
+    # MKT-1348: addmm lifts only as the plain ``input + mat1 @ mat2`` the
+    # canonical expansion denotes: three or five positional arguments,
+    # beta/alpha numeric 1 (positional, keyword, or omitted), no other
+    # keyword, and never both spellings of a scale.
+    if (
+        node.target is torch.addmm
+        or node.target is _ATEN_ADDMM_DEFAULT
+        or (node.op == "call_method" and node.target == "addmm")
+    ):
+        if len(node.args) not in (3, 5):
+            return False
+        if set(node.kwargs) - {"beta", "alpha"}:
+            return False
+        if len(node.args) == 5 and {"beta", "alpha"} & set(node.kwargs):
+            return False
+        beta_value = node.args[3] if len(node.args) == 5 else node.kwargs.get("beta", 1)
+        alpha_value = node.args[4] if len(node.args) == 5 else node.kwargs.get("alpha", 1)
+
+        def _is_numeric_one(value: Any) -> bool:
+            return (
+                isinstance(value, (int, float))
+                and not isinstance(value, bool)
+                and value == 1
+            )
+
+        return _is_numeric_one(beta_value) and _is_numeric_one(alpha_value)
     kwargs_allowed = (
         not node.kwargs
         or (
@@ -317,6 +348,7 @@ def test_liftable_descriptors_cover_the_canonical_gate_targets() -> None:
         torch.matmul,
         torch.mm,
         torch.bmm,
+        torch.addmm,
         torch.transpose,
         torch.t,
         torch.permute,
@@ -363,6 +395,8 @@ def test_liftable_descriptors_cover_the_canonical_gate_targets() -> None:
         ("split", "Tensor"),
         ("split_with_sizes", "default"),
         ("chunk", "default"),
+        # MKT-1348: aten.addmm joins the liftable descriptors.
+        ("addmm", "default"),
         # MKT-1342: ATen elementwise spellings join the liftable descriptors.
         ("add", "Tensor"),
         ("add", "Scalar"),
@@ -381,6 +415,7 @@ def test_liftable_descriptors_cover_the_canonical_gate_targets() -> None:
         "matmul",
         "bmm",
         "mm",
+        "addmm",
         "transpose",
         "t",
         "permute",
@@ -409,7 +444,6 @@ def test_cost_only_descriptors_cover_the_cost_model_targets() -> None:
     """Cost-only descriptors describe exactly the targets the cost model classifies."""
     cost_only = [descriptor for descriptor in OP_REGISTRY.values() if not descriptor.liftable]
     assert {descriptor.name for descriptor in cost_only} == {
-        "addmm",
         "scaled_dot_product_attention",
         "clone",
         # call_module-only descriptors: shaped by the metadata propagator and
@@ -445,7 +479,6 @@ def test_cost_only_descriptors_cover_the_cost_model_targets() -> None:
         name for descriptor in cost_only for name in descriptor.method_names
     }
     expected_functions = {
-        torch.addmm,
         F.scaled_dot_product_attention,
         torch.clone,
         torch.mean,
@@ -456,7 +489,6 @@ def test_cost_only_descriptors_cover_the_cost_model_targets() -> None:
     # them: torch.export graphs carry them as call_function targets, and the
     # registry resolves them defensively.
     for name, overload in (
-        ("addmm", "default"),
         ("scaled_dot_product_attention", "default"),
         ("clone", "default"),
         ("mean", "dim"),
@@ -467,9 +499,7 @@ def test_cost_only_descriptors_cover_the_cost_model_targets() -> None:
         if target is not None:
             expected_functions.add(target)
     assert registered_functions == expected_functions
-    # The Tensor.addmm method spelling was classified by the pre-registry
-    # "addmm" name match, so it stays classified.
-    assert registered_methods == {"addmm", "clone", "mean", "sum", "narrow"}
+    assert registered_methods == {"clone", "mean", "sum", "narrow"}
 
 
 def test_call_targets_are_unique_across_descriptors() -> None:
@@ -870,6 +900,7 @@ def test_registry_semantic_flags() -> None:
         "matmul",
         "mm",
         "bmm",
+        "addmm",
         "transpose",
         "t",
         "permute",
@@ -971,6 +1002,7 @@ _REVIEWED_LIFTABLE_NAMES = frozenset(
         "matmul",
         "mm",
         "bmm",
+        "addmm",
         "transpose",
         "t",
         "permute",
@@ -1313,6 +1345,7 @@ def test_is_algebraic_node_expected_results() -> None:
         torch.matmul,
         torch.mm,
         torch.bmm,
+        torch.addmm,
         torch.transpose,
         torch.t,
         torch.permute,
@@ -1325,6 +1358,7 @@ def test_is_algebraic_node_expected_results() -> None:
         "matmul",
         "bmm",
         "mm",
+        "addmm",
         "transpose",
         "t",
         "permute",
@@ -1340,7 +1374,6 @@ def test_is_algebraic_node_expected_results() -> None:
     # gate: the accepted set is exactly the liftable subset, for both the
     # registry-wired gate and the independent contract copy.
     for target in (
-        torch.addmm,
         F.scaled_dot_product_attention,
         torch.clone,
         _ATEN_SDPA,
@@ -1353,7 +1386,7 @@ def test_is_algebraic_node_expected_results() -> None:
         assert lookup_op(function_nodes[target]) is not None
         assert _is_algebraic_node(function_nodes[target], modules) is True
         assert _legacy_is_algebraic_node(function_nodes[target], modules) is True
-    for name in ("addmm", "clone"):
+    for name in ("clone",):
         assert lookup_op(method_nodes[name]) is not None
         assert _is_algebraic_node(method_nodes[name], modules) is False
         assert _legacy_is_algebraic_node(method_nodes[name], modules) is False
