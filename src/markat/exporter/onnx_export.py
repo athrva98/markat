@@ -178,6 +178,19 @@ class MultiRateBundleReport:
     scene_export_report: ONNXExportReport
     step_export_report: ONNXExportReport
     ort_rollout_fidelity: FidelityMetrics | None = None
+    #: Reason ORT rollout verification was attempted under the resolved
+    #: default providers and then skipped because no resolved provider was
+    #: available in this ORT build (``provider_unavailable: ...``) or could
+    #: execute the exported graph (``op_not_implemented: ...``, e.g. a BF16
+    #: ``Mul`` on the CPU EP). ``None`` when verification ran, was disabled
+    #: with ``verify_ort_rollout=False``, or was skipped for custom-domain
+    #: nodes. The exported artifacts are unaffected either way.
+    ort_rollout_skip_reason: str | None = None
+    #: Provider names the ORT rollout verification ran under (the actual
+    #: session providers on success, the attempted resolved providers on an
+    #: EP-capability skip, empty when no default provider was available).
+    #: ``None`` when no verification was attempted.
+    ort_rollout_providers: tuple[str, ...] | None = None
     #: Calibrated scene-cache QDQ grid when compression was requested, else ``None``.
     scene_cache_quantization: SceneCacheQuantization | None = None
 
@@ -1086,6 +1099,156 @@ def _apply_scene_cache_qdq(
     step_proto.graph.node.extend(ordered)
 
 
+def _ort_provider_name(provider: Any) -> str:
+    """Return the provider name from a string or ``(name, options)`` spec."""
+    if (
+        isinstance(provider, (tuple, list))
+        and provider
+        and isinstance(provider[0], str)
+    ):
+        return provider[0]
+    return str(provider)
+
+
+def _resolve_ort_rollout_providers(
+    target_backend: TargetBackendProfile | None,
+    providers: Sequence[str | tuple[str, dict[str, Any]]] | str | None,
+    available_providers: Sequence[str] | None = None,
+) -> tuple[list[Any], bool]:
+    """Resolve the ORT providers for the in-process rollout verification.
+
+    Returns ``(providers_to_pass_to_ort, explicit)``. An explicit ``providers``
+    argument is honored verbatim (entries, including ``(name, options)``
+    tuples, are passed through unchanged); the single exception is a list in
+    which *no* provider exists in this ORT build, which raises ``RuntimeError``
+    instead of silently verifying under a different EP than the caller asked
+    for. An empty explicit list is passed through verbatim (ORT then applies
+    its own default) but still counts as explicit for failure propagation --
+    pass ``None`` to get the resolved defaults described next.
+
+    With ``providers=None`` the defaults are resolved per target profile: a
+    TensorRT/CUDA profile prefers ``CUDAExecutionProvider`` when this ORT
+    build provides it, and every profile falls back to
+    ``CPUExecutionProvider``; candidates the build does not provide are
+    filtered out via ``ort.get_available_providers()``. The returned list may
+    therefore be empty (a build providing neither CUDA nor CPU), which the
+    caller treats as a ``provider_unavailable`` verification skip.
+    """
+    available = (
+        list(available_providers)
+        if available_providers is not None
+        else ort.get_available_providers()
+    )
+    if providers is not None:
+        # A bare provider name is a single provider, not a sequence of
+        # one-character provider names.
+        explicit_providers = (
+            [providers] if isinstance(providers, str) else list(providers)
+        )
+        if explicit_providers and not any(
+            _ort_provider_name(provider) in available for provider in explicit_providers
+        ):
+            names = [_ort_provider_name(provider) for provider in explicit_providers]
+            raise RuntimeError(
+                f"ORT rollout verification provider(s) {names} not available in "
+                f"this ONNX Runtime build (available providers: {available}); "
+                "explicit providers were passed to export_hoisted_bundle, so "
+                "verification is not silently falling back to another EP"
+            )
+        return explicit_providers, True
+
+    ep_name = target_backend.ep_name if target_backend is not None else None
+    profile_name = target_backend.name.lower() if target_backend is not None else ""
+    candidates: list[str] = []
+    if (
+        ep_name in {"CUDAExecutionProvider", "TensorrtExecutionProvider"}
+        or "tensorrt" in profile_name
+        or "cuda" in profile_name
+    ):
+        candidates.append("CUDAExecutionProvider")
+    candidates.append("CPUExecutionProvider")
+    return [provider for provider in candidates if provider in available], False
+
+
+def _classify_ort_verification_failure(exc: BaseException) -> str | None:
+    """Classify an ORT verification failure as an EP-capability limitation.
+
+    Returns ``"op_not_implemented"`` when the provider has no kernel for a
+    graph op/dtype (ORT reports ``NOT_IMPLEMENTED`` / "Could not find an
+    implementation") or the numpy feed handoff cannot represent a graph
+    dtype (torch's "unsupported ScalarType", e.g. BF16 feeds),
+    ``"provider_unavailable"`` when the requested provider
+    is absent from this ORT build, and ``None`` for every other failure
+    (e.g. ``INVALID_ARGUMENT`` feed mismatches), which must keep propagating
+    under both default and explicit providers.
+    """
+    message = str(exc).lower()
+    if (
+        "not_implemented" in message
+        or "could not find an implementation" in message
+        or "unsupported scalartype" in message
+        or type(exc).__name__ == "NotImplemented"
+    ):
+        # ``unsupported scalartype`` is torch's ``Tensor.numpy()`` refusal for
+        # e.g. BF16 feeds: the numpy handoff cannot represent the graph's
+        # dtype even when the EP itself could execute it.
+        return "op_not_implemented"
+    if "provider" in message and (
+        "not available" in message
+        or "not in available" in message
+        or "unknown provider" in message
+    ):
+        return "provider_unavailable"
+    return None
+
+
+#: ORT session-metadata element types with a native numpy dtype. Element
+#: types absent here (bfloat16 without ``ml_dtypes``, float8 variants, ...)
+#: fall back to the init-action dtype in ``_numpy_dtype_for_ort_type``.
+_ORT_TYPE_TO_NUMPY_DTYPE: dict[str, np.dtype] = {
+    "float": np.dtype(np.float32),
+    "float32": np.dtype(np.float32),
+    "float16": np.dtype(np.float16),
+    "double": np.dtype(np.float64),
+    "float64": np.dtype(np.float64),
+    "int8": np.dtype(np.int8),
+    "int16": np.dtype(np.int16),
+    "int32": np.dtype(np.int32),
+    "int64": np.dtype(np.int64),
+    "uint8": np.dtype(np.uint8),
+    "uint16": np.dtype(np.uint16),
+    "uint32": np.dtype(np.uint32),
+    "uint64": np.dtype(np.uint64),
+    "bool": np.dtype(np.bool_),
+}
+
+
+def _numpy_dtype_for_ort_type(type_str: str, fallback: np.dtype) -> np.dtype:
+    """Parse an ORT NodeArg ``type`` string (e.g. ``tensor(float16)``) to a dtype.
+
+    The timestep feed for bundle verification is derived from the exported
+    step session's own metadata through this helper, so an FP16 (or double,
+    int, ...) step graph receives a feed of its declared element type instead
+    of the historical hardcoded FP32. Element types with no numpy dtype
+    available in this environment (bfloat16 when ``ml_dtypes`` is absent,
+    float8 variants) and unparsable type strings fall back to ``fallback``
+    -- the init-action dtype, which is also the dtype the exported step
+    graph's timestep input was traced with.
+    """
+    text = type_str.strip().lower()
+    if not text.startswith("tensor(") or ")" not in text:
+        return fallback
+    elem_type = text[len("tensor(") : text.index(")")].strip()
+    if elem_type == "bfloat16":
+        try:
+            import ml_dtypes
+        except ImportError:
+            return fallback
+        return np.dtype(ml_dtypes.bfloat16)
+    mapped = _ORT_TYPE_TO_NUMPY_DTYPE.get(elem_type)
+    return mapped if mapped is not None else fallback
+
+
 def export_hoisted_bundle(
     rollout_model: HoistedDiffusionRollout,
     init_action: torch.Tensor,
@@ -1098,6 +1261,7 @@ def export_hoisted_bundle(
     scene_cache_calibration_batches: Sequence[Sequence[torch.Tensor]] | None = None,
     *,
     convention: RolloutConvention | None = None,
+    providers: Sequence[str | tuple[str, dict[str, Any]]] | str | None = None,
 ) -> MultiRateBundleReport:
     """Export a `HoistedDiffusionRollout` into `scene_encoder.onnx` + `denoise_step.onnx` + JSON schedule + C++20 header.
 
@@ -1130,6 +1294,37 @@ def export_hoisted_bundle(
     exported bundle silently produces wrong actions. The internal ORT
     fidelity is exact-vs-hoisted *under the declared convention* and
     cannot detect a wrong declaration -- the host integrator is the oracle.
+
+    Verification providers: ``providers=None`` (default) resolves the ONNX
+    Runtime execution providers used by the in-process verification rollout
+    from the target profile -- TensorRT/CUDA profiles prefer
+    ``CUDAExecutionProvider`` when this ORT build provides it, and every
+    profile falls back to (or defaults to) ``CPUExecutionProvider``. An
+    explicit ``providers`` sequence (or bare provider name) is passed to
+    ORT verbatim.
+    **The verification EP must be able to execute every op and dtype in the
+    exported graphs**: verification runs in-process, so a graph containing
+    e.g. a BF16 ``Mul`` (admitted by ``tensorrt_thor``) cannot be verified by
+    the CPU EP, which has no BF16 kernel for it. The exported ONNX artifacts
+    and the ONNX checker are provider-independent and unaffected either way.
+    Under the resolved defaults such EP-capability failures -- no resolved
+    provider available in this ORT build, or a graph op/dtype no resolved
+    provider implements (``NOT_IMPLEMENTED`` at session creation or during
+    the rollout) -- do NOT raise: verification is skipped, a ``RuntimeWarning``
+    is issued, and the reason is recorded on
+    ``MultiRateBundleReport.ort_rollout_skip_reason`` (with the attempted
+    providers on ``ort_rollout_providers``) while the artifacts are still
+    returned. When the caller passes ``providers`` explicitly, the same
+    failures propagate as exceptions -- the caller asked for that EP -- as
+    does a list in which no provider exists in this ORT build. Other ORT
+    failures (e.g. ``INVALID_ARGUMENT``) always propagate.
+
+    The verification rollout's timestep feed dtype is derived from the
+    exported step session's input metadata for the timestep input (falling
+    back to the init-action dtype for element types with no numpy dtype in
+    this environment, such as bfloat16 without ``ml_dtypes``), so FP16 and
+    other non-FP32 bundles verify without a dtype-mismatch rejection. FP32
+    bundles are fed exactly as before.
     """
     resolved_convention = (
         _validate_rollout_convention(convention)
@@ -1227,6 +1422,8 @@ def export_hoisted_bundle(
 
     # Full K-step Euler ODE verification running ENTIRELY inside ONNX Runtime!
     ort_rollout_fid: FidelityMetrics | None = None
+    ort_rollout_skip_reason: str | None = None
+    ort_rollout_providers: tuple[str, ...] | None = None
     has_custom = bool(scene_rep.custom_plugin_nodes or step_rep.custom_plugin_nodes)
     if verify_ort_rollout and not has_custom:
         if cache_quantization is not None and cache_quantization.scheme == "fp8":
@@ -1240,34 +1437,83 @@ def export_hoisted_bundle(
                 "ONNX Runtime Python numpy handoff: pass verify_ort_rollout=False "
                 "for FP8 bundles (or use scene_cache_quantization='int8')"
             )
-        sess_scene = ort.InferenceSession(str(scene_path), providers=["CPUExecutionProvider"])
-        sess_step = ort.InferenceSession(str(step_path), providers=["CPUExecutionProvider"])
-
-        scene_feed = {
-            meta.name: t.detach().cpu().numpy()
-            for meta, t in zip(sess_scene.get_inputs(), inv_tuple)
-        }
-        ort_cache = sess_scene.run(None, scene_feed)
-
-        dt = dt_signed
-        x_np = init_action.detach().cpu().numpy().copy()
-        step_in_metas = sess_step.get_inputs()
-        for k in range(rollout_model.num_steps):
-            t_np = np.full((bsz,), t_start + float(k) * dt, dtype=np.float32)
-            step_feed: dict[str, Any] = {
-                step_in_metas[0].name: x_np,
-                step_in_metas[1].name: t_np,
-            }
-            for c_idx, c_arr in enumerate(ort_cache):
-                step_feed[step_in_metas[2 + c_idx].name] = c_arr
-            vel_np = sess_step.run(None, step_feed)[0]
-            x_np = x_np + dt * vel_np
-
-        with torch.no_grad():
-            pt_rollout = rollout_model.rollout_euler(
-                init_action.clone(), *inv_tuple, convention=resolved_convention
+        resolved_providers, providers_explicit = _resolve_ort_rollout_providers(
+            target_backend, providers
+        )
+        resolved_provider_names = tuple(
+            _ort_provider_name(provider) for provider in resolved_providers
+        )
+        if not providers_explicit and not resolved_providers:
+            ort_rollout_skip_reason = (
+                "provider_unavailable: no resolved ORT verification provider "
+                "is available in this ONNX Runtime build (available providers: "
+                f"{ort.get_available_providers()}); ORT rollout verification "
+                "skipped, exported artifacts unaffected"
             )
-        ort_rollout_fid = FidelityMetrics.compute(pt_rollout.cpu(), torch.from_numpy(x_np))
+            ort_rollout_providers = ()
+            warnings.warn(ort_rollout_skip_reason, RuntimeWarning, stacklevel=2)
+        else:
+            try:
+                sess_scene = ort.InferenceSession(
+                    str(scene_path), providers=resolved_providers
+                )
+                sess_step = ort.InferenceSession(
+                    str(step_path), providers=resolved_providers
+                )
+                ort_rollout_providers = tuple(sess_scene.get_providers())
+
+                scene_feed = {
+                    meta.name: t.detach().cpu().numpy()
+                    for meta, t in zip(sess_scene.get_inputs(), inv_tuple)
+                }
+                ort_cache = sess_scene.run(None, scene_feed)
+
+                dt = dt_signed
+                x_np = init_action.detach().cpu().numpy().copy()
+                step_in_metas = sess_step.get_inputs()
+                # Derive the timestep feed dtype from the exported step
+                # session's own metadata for the timestep input (index 1),
+                # falling back to the init-action dtype for element types
+                # with no numpy dtype in this environment. This composes
+                # with the init-dtype host-contract cast below: both derive
+                # from the exported graph/init instead of assuming FP32.
+                t_feed_dtype = _numpy_dtype_for_ort_type(
+                    step_in_metas[1].type, x_np.dtype
+                )
+                for k in range(rollout_model.num_steps):
+                    t_np = np.full(
+                        (bsz,), t_start + float(k) * dt, dtype=t_feed_dtype
+                    )
+                    step_feed: dict[str, Any] = {
+                        step_in_metas[0].name: x_np,
+                        step_in_metas[1].name: t_np,
+                    }
+                    for c_idx, c_arr in enumerate(ort_cache):
+                        step_feed[step_in_metas[2 + c_idx].name] = c_arr
+                    vel_np = sess_step.run(None, step_feed)[0]
+                    # Host-contract cast: velocity back to the init-action
+                    # dtype each step, so a mixed-dtype step graph cannot
+                    # promote the state re-fed into the next step.
+                    vel_np = vel_np.astype(x_np.dtype, copy=False)
+                    x_np = x_np + dt * vel_np
+
+                with torch.no_grad():
+                    pt_rollout = rollout_model.rollout_euler(
+                        init_action.clone(), *inv_tuple, convention=resolved_convention
+                    )
+                ort_rollout_fid = FidelityMetrics.compute(
+                    pt_rollout.cpu(), torch.from_numpy(x_np)
+                )
+            except Exception as exc:
+                failure_kind = _classify_ort_verification_failure(exc)
+                if providers_explicit or failure_kind is None:
+                    raise
+                ort_rollout_skip_reason = (
+                    f"{failure_kind}: ORT rollout verification skipped under "
+                    f"default providers {list(resolved_provider_names)}: {exc}"
+                )
+                ort_rollout_providers = resolved_provider_names
+                warnings.warn(ort_rollout_skip_reason, RuntimeWarning, stacklevel=2)
 
     return MultiRateBundleReport(
         output_dir=out_dir,
@@ -1278,5 +1524,7 @@ def export_hoisted_bundle(
         scene_export_report=scene_rep,
         step_export_report=step_rep,
         ort_rollout_fidelity=ort_rollout_fid,
+        ort_rollout_skip_reason=ort_rollout_skip_reason,
+        ort_rollout_providers=ort_rollout_providers,
         scene_cache_quantization=cache_quantization,
     )
