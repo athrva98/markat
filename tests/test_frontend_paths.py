@@ -13,6 +13,7 @@ import torch.nn.functional as F
 import markat
 import markat.frontend.ingest as ingest_mod
 from markat.config import AlgebraicConfig, QuantizationConfig, SimplificationConfig, StructuralConfig
+from markat.egraph.pass_runner import resynthesize_linear_modules
 from markat.frontend.ingest import ingest_model
 
 
@@ -298,6 +299,57 @@ def test_shorten_trace_error_takes_first_line_and_truncates() -> None:
         ingest_mod._shorten_trace_error(RuntimeError("  padded reason  "))
         == "padded reason"
     )
+
+
+def test_ingest_contiguous_weight_forms_resynthesize() -> None:
+    """MKT-1337: real export/auto contiguous(t(w)) weights resynthesize.
+
+    Census: ``frontend="export"`` emits ``aten.contiguous(aten.t(w))``
+    addmm/mm weights and the decomposed form lowers contiguous to
+    ``aten.clone(permute(w), memory_format=contiguous_format)``; the
+    ``auto`` tracer emits the method spellings. All three reached
+    resynthesis as unsupported weight forms (0 conversions) before the
+    wrapper recognition landed.
+    """
+    torch.manual_seed(1407)
+
+    class ContiguousWeights(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.gate_w = nn.Parameter(torch.randn(16, 8))
+            self.gate_b = nn.Parameter(torch.randn(16))
+            self.up_w = nn.Parameter(torch.randn(16, 8))
+            self.up_b = nn.Parameter(torch.randn(16))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            gate = torch.addmm(self.gate_b, x, self.gate_w.t().contiguous())
+            up = torch.mm(x, self.up_w.t().contiguous()) + self.up_b
+            return F.silu(gate) * up
+
+    model = ContiguousWeights().eval()
+    x = torch.randn(4, 8)
+    with torch.no_grad():
+        ref = model(x)
+
+    for frontend in ("auto", "export"):
+        gm = ingest_model(model, example_inputs=(x,), frontend=frontend)
+        declines: list = []
+        assert resynthesize_linear_modules(gm, declines=declines) == 2
+        assert declines == []
+        with torch.no_grad():
+            out = gm(x)
+        out_tensor = out[0] if isinstance(out, tuple) else out
+        assert float((out_tensor - ref).abs().max()) <= 1e-6
+
+    decomposed = torch.export.export(model, (x,), strict=False).run_decompositions()
+    gm = ingest_model(decomposed)
+    declines = []
+    assert resynthesize_linear_modules(gm, declines=declines) == 2
+    assert declines == []
+    with torch.no_grad():
+        out = gm(x)
+    out_tensor = out[0] if isinstance(out, tuple) else out
+    assert float((out_tensor - ref).abs().max()) <= 1e-6
 
 
 # ---------------------------------------------------------------------------

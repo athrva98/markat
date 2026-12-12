@@ -7,6 +7,49 @@ All notable changes to Markat are documented here. This project follows
 ## [Unreleased]
 
 ### Added
+- MKT-1337 (#254 slice 4): addmm/mm resynthesis for the remaining real
+  graph forms. Census (torch 2.13, real `torch.export` raw/decomposed,
+  `make_fx`, and markat `auto`/`export` ingests, not only
+  `run_decompositions` fixtures): undecomposed export emits
+  `aten.linear` (already converted), decomposed export emits
+  `aten.addmm(bias, x, permute(w))` with beta/alpha as kwargs, a module
+  written with explicit `torch.addmm(..., beta=, alpha=)` keeps kwargs,
+  tensor-scalar beta/alpha cannot survive `torch.export` (guard error)
+  and `make_fx` folds them to float kwargs, no markat frontend emits
+  direct tensor weight args (export/`make_fx` lift initializers to
+  `get_attr`; TorchScript constants become buffers), and positional
+  beta/alpha cannot come from eager/export/make_fx (keyword-only ATen
+  schema) -- five-positional graphs are hand-built/other-builder FX
+  that cannot execute until resynthesized. The forms that returned
+  "addmm resynthesis 0" were the layout-copy wrappers: the `auto`
+  tracer and raw export emit `contiguous(t(w))` / method
+  `contiguous`/`t`/`permute` weights and decomposition lowers
+  `contiguous` to `clone(permute(w), memory_format=contiguous_format)`;
+  all declined as unsupported weight forms at the resynthesis function
+  and on the non-algebraic simplify site (the algebraic pipeline's CSE
+  masked some of them by erasing the copy first). Resynthesis now
+  unwraps one contiguous/clone node (contiguous format only) around
+  the weight transform -- shared wrappers keep the base `get_attr`
+  live under the sole-user closure, so no owner module is rebound --
+  accepts the method `permute` spelling, parses positional beta/alpha
+  (exactly 3 or 5 arguments; non-bool numeric == 1 checks identical,
+  so positional beta=0 still declines with a recorded reason) plus
+  literal tensor scales equal to 1, and materializes direct tensor
+  initializer weights/biases only when owning-module identity survives
+  (`orig_module_name`/`nn_module_stack` meta or a `*.bias` get_attr
+  path, which also names the rebuilt module); an identity-less direct
+  weight declines with a recorded reason because name-based precision
+  protection (`protected_module_patterns`) cannot match a nameless
+  tensor and fusion must not silently absorb it under a generated
+  name. Census also showed the simplifier gate silently skipping
+  resynthesis when horizontal fusion, structural specialization, and
+  quantization are all disabled (0 events, addmm untouched); both
+  simplifier sites now record one `linear_resynthesis_skipped` event
+  naming the disabled consumers. All MKT-1330 guards unchanged
+  (sole-user closure, attention silence for computed operands,
+  recorded declines); converted weights/biases are value-exact
+  copies reachable from `state_dict`, pinned at <=1e-6 with
+  deepcopy/lint round-trips.
 - MKT-1335 (#256 slice 3): ATen-spelling stream recognition + near-miss
   diagnostic. Census on torch 2.13: the auto/fx frontends emit
   getitem/select/narrow+squeeze extracts and `call_module` stages, while

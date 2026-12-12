@@ -892,6 +892,8 @@ def _single_addmm_gm(
     alpha: Any = 1,
     extra_kwargs: dict[str, Any] | None = None,
     positional_beta_alpha: bool = False,
+    four_args: bool = False,
+    duplicate_kwargs: bool = False,
     bias: str = "get_attr",
     static_x: bool = False,
     input_literal: bool = False,
@@ -943,6 +945,51 @@ def _single_addmm_gm(
         w_node = graph.call_function(
             torch.ops.aten.t.default, (graph.get_attr("not_tensor_w"),)
         )
+    elif weight_form == "contiguous_t":
+        w_node = graph.call_function(
+            torch.ops.aten.contiguous.default,
+            (
+                graph.call_function(
+                    torch.ops.aten.t.default, (graph.get_attr("wg"),)
+                ),
+            ),
+        )
+    elif weight_form == "clone_permute":
+        w_node = graph.call_function(
+            torch.ops.aten.clone.default,
+            (
+                graph.call_function(
+                    torch.ops.aten.permute.default, (graph.get_attr("wg"), (1, 0))
+                ),
+            ),
+            {"memory_format": torch.contiguous_format},
+        )
+    elif weight_form == "contiguous_bad_format":
+        w_node = graph.create_node(
+            "call_function",
+            torch.ops.aten.contiguous.default,
+            (
+                graph.call_function(
+                    torch.ops.aten.t.default, (graph.get_attr("wg"),)
+                ),
+            ),
+            {"memory_format": torch.preserve_format},
+        )
+    elif weight_form == "contiguous_extra_arg":
+        w_node = graph.call_function(
+            torch.ops.aten.contiguous.default,
+            (
+                graph.call_function(
+                    torch.ops.aten.t.default, (graph.get_attr("wg"),)
+                ),
+                torch.contiguous_format,
+                1,
+            ),
+        )
+    elif weight_form == "method_permute_varargs":
+        w_node = graph.call_method("permute", (graph.get_attr("wg"), 1, 0))
+    elif weight_form == "method_permute_tuple":
+        w_node = graph.call_method("permute", (graph.get_attr("wg"), (1, 0)))
     else:
         w_node = graph.get_attr("wg")
     if bias == "get_attr":
@@ -973,9 +1020,20 @@ def _single_addmm_gm(
     if extra_kwargs:
         kwargs.update(extra_kwargs)
     if positional_beta_alpha:
-        out = graph.call_function(
-            torch.ops.aten.addmm.default, (bias_node, x_arg, w_node, beta, alpha)
+        pos_args: tuple[Any, ...] = (
+            (bias_node, x_arg, w_node, beta)
+            if four_args
+            else (bias_node, x_arg, w_node, beta, alpha)
         )
+        if duplicate_kwargs:
+            out = graph.create_node(
+                "call_function",
+                torch.ops.aten.addmm.default,
+                pos_args,
+                {"beta": beta, "alpha": alpha},
+            )
+        else:
+            out = graph.call_function(torch.ops.aten.addmm.default, pos_args)
     else:
         out = graph.create_node(
             "call_function", torch.ops.aten.addmm.default, (bias_node, x_arg, w_node), kwargs
@@ -995,7 +1053,21 @@ def test_resynthesize_addmm_declines_record_reasons() -> None:
         (_single_addmm_gm(beta=0.0), "beta"),
         (_single_addmm_gm(beta=True), "beta"),
         (_single_addmm_gm(extra_kwargs={"foo": 2}), "unsupported kwargs"),
-        (_single_addmm_gm(positional_beta_alpha=True), "argument count"),
+        # MKT-1337: positional beta/alpha convert when both are 1 (positive
+        # test below); every non-1 positional spelling declines like kwargs.
+        (_single_addmm_gm(positional_beta_alpha=True, beta=0.0), "beta"),
+        (_single_addmm_gm(positional_beta_alpha=True, alpha=2), "alpha"),
+        (_single_addmm_gm(positional_beta_alpha=True, beta=True), "beta"),
+        (_single_addmm_gm(positional_beta_alpha=True, four_args=True), "argument count"),
+        (
+            _single_addmm_gm(positional_beta_alpha=True, duplicate_kwargs=True),
+            "both positionally",
+        ),
+        (_single_addmm_gm(beta="one"), "beta"),
+        (_single_addmm_gm(beta=torch.tensor(2.0)), "beta"),
+        (_single_addmm_gm(beta=torch.tensor([1.0, 1.0])), "beta"),
+        (_single_addmm_gm(beta=torch.tensor(True)), "beta"),
+        (_single_addmm_gm(alpha=torch.empty((), device="meta")), "alpha"),
         (_single_addmm_gm(bias="placeholder"), "bias"),
         (_single_addmm_gm(bias="bad_shape"), "bias shape"),
         (_single_addmm_gm(bias="bad_dtype"), "dtype"),
@@ -1008,6 +1080,8 @@ def test_resynthesize_addmm_declines_record_reasons() -> None:
         (_single_addmm_gm(weight_form="computed"), "weight"),
         (_single_addmm_gm(weight_form="t_malformed"), "weight"),
         (_single_addmm_gm(weight_form="non_tensor_weight"), "weight"),
+        (_single_addmm_gm(weight_form="contiguous_bad_format"), "weight"),
+        (_single_addmm_gm(weight_form="contiguous_extra_arg"), "weight"),
         (_single_addmm_gm(bias="missing"), "bias"),
         (_single_addmm_gm(bias="meta"), "meta"),
         (_single_addmm_gm(bias="sparse"), "sparse"),
@@ -1229,6 +1303,385 @@ def test_resynthesize_mm_transform_of_computed_stays_silent() -> None:
     declines = []
     assert resynthesize_linear_modules(gm, declines=declines) == 0
     assert declines == []
+
+    # A malformed contiguous wrapper with no operand is likewise silent.
+    graph = fx.Graph()
+    q = graph.placeholder("q")
+    empty_c = graph.call_function(torch.ops.aten.contiguous.default, ())
+    graph.output(graph.call_function(torch.ops.aten.mm.default, (q, empty_c)))
+    gm = fx.GraphModule(nn.Module(), graph)
+    declines = []
+    assert resynthesize_linear_modules(gm, declines=declines) == 0
+    assert declines == []
+
+
+def test_resynthesize_addmm_positional_and_tensor_scale_forms_convert() -> None:
+    # MKT-1337: full-schema positional beta/alpha and literal tensor
+    # beta/alpha equal to 1 resynthesize exactly like the kwargs floats.
+    # The pre-conversion graphs cannot execute (keyword-only ATen schema,
+    # tensor literals in FX codegen), so references are eager-computed
+    # from the same tensors.
+    torch.manual_seed(1401)
+    variants = [
+        _single_addmm_gm(positional_beta_alpha=True),
+        _single_addmm_gm(beta=torch.tensor(1.0), alpha=torch.tensor(1)),
+    ]
+    for gm in variants:
+        x = torch.randn(4, 8)
+        with torch.no_grad():
+            ref = x @ gm.wg.detach().t() + gm.bg.detach()
+        assert resynthesize_linear_modules(gm) == 1
+        (lin,) = [mod for mod in gm.modules() if type(mod) is nn.Linear]
+        assert torch.equal(lin.weight.detach(), gm.wg.detach().contiguous())
+        assert torch.equal(lin.bias.detach(), gm.bg.detach())
+        assert "simplified_linear.weight" in gm.state_dict()
+        assert "simplified_linear.bias" in gm.state_dict()
+        with torch.no_grad():
+            assert float((gm(x) - ref).abs().max()) <= 1e-6
+        twin = copy.deepcopy(gm)
+        twin.load_state_dict(gm.state_dict())
+        with torch.no_grad():
+            assert float((twin(x) - ref).abs().max()) <= 1e-6
+        gm.graph.lint()
+
+
+def test_resynthesize_contiguous_clone_and_method_permute_weights() -> None:
+    # MKT-1337 census forms: aten contiguous(t(w)), the decomposed
+    # clone(permute(w), memory_format=contiguous), method
+    # contiguous(t(w)) on an aten mm with a sole-user bias add, method
+    # permute varargs, and contiguous of a direct [in, out] get_attr.
+    torch.manual_seed(1402)
+    root = nn.Module()
+    root.wg = nn.Parameter(torch.randn(16, 8))
+    root.bg = nn.Parameter(torch.randn(16))
+    root.wu = nn.Parameter(torch.randn(16, 8))
+    root.bu = nn.Parameter(torch.randn(16))
+    root.wd = nn.Parameter(torch.randn(16, 8))
+    root.bd = nn.Parameter(torch.randn(16))
+    root.wp = nn.Parameter(torch.randn(16, 8))
+    root.bp = nn.Parameter(torch.randn(16))
+    root.wt = nn.Parameter(torch.randn(8, 16))
+    root.bt = nn.Parameter(torch.randn(16))
+    root.wc = nn.Parameter(torch.randn(16, 8))
+    root.bc = nn.Parameter(torch.randn(16))
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    gate_t = graph.call_function(torch.ops.aten.t.default, (graph.get_attr("wg"),))
+    gate_c = graph.call_function(torch.ops.aten.contiguous.default, (gate_t,))
+    gate = graph.call_function(
+        torch.ops.aten.addmm.default, (graph.get_attr("bg"), x, gate_c)
+    )
+    up_p = graph.call_function(
+        torch.ops.aten.permute.default, (graph.get_attr("wu"), [1, 0])
+    )
+    up_c = graph.call_function(
+        torch.ops.aten.clone.default,
+        (up_p,),
+        {"memory_format": torch.contiguous_format},
+    )
+    up = graph.call_function(
+        torch.ops.aten.addmm.default, (graph.get_attr("bu"), x, up_c)
+    )
+    down_t = graph.call_method("t", (graph.get_attr("wd"),))
+    down_c = graph.call_method("contiguous", (down_t,))
+    down_mm = graph.call_function(torch.ops.aten.mm.default, (x, down_c))
+    down = graph.call_function(
+        torch.ops.aten.add.Tensor, (down_mm, graph.get_attr("bd"))
+    )
+    mp = graph.call_method("permute", (graph.get_attr("wp"), 1, 0))
+    mp_out = graph.call_function(
+        torch.ops.aten.addmm.default, (graph.get_attr("bp"), x, mp)
+    )
+    direct_c = graph.call_function(
+        torch.ops.aten.contiguous.default, (graph.get_attr("wt"),)
+    )
+    direct_out = graph.call_function(
+        torch.ops.aten.addmm.default, (graph.get_attr("bt"), x, direct_c)
+    )
+    clone_t = graph.call_method("t", (graph.get_attr("wc"),))
+    clone_m = graph.call_method(
+        "clone", (clone_t,), {"memory_format": torch.contiguous_format}
+    )
+    clone_out = graph.call_function(
+        torch.ops.aten.addmm.default, (graph.get_attr("bc"), x, clone_m)
+    )
+    total = gate
+    for part in (up, down, mp_out, direct_out, clone_out):
+        total = graph.call_function(operator.add, (total, part))
+    graph.output(total)
+    gm = fx.GraphModule(root, graph)
+    sample = torch.randn(4, 8)
+    with torch.no_grad():
+        ref = gm(sample)
+
+    assert resynthesize_linear_modules(gm) == 6
+    linears = [mod for mod in gm.modules() if type(mod) is nn.Linear]
+    assert len(linears) == 6
+    weight_keys = {k for k in gm.state_dict() if k.endswith(".weight")}
+    assert len(weight_keys) == 6
+    with torch.no_grad():
+        assert float((gm(sample) - ref).abs().max()) <= 1e-6
+    twin = copy.deepcopy(gm)
+    twin.load_state_dict(gm.state_dict())
+    with torch.no_grad():
+        assert float((twin(sample) - ref).abs().max()) <= 1e-6
+    gm.graph.lint()
+
+
+def test_resynthesize_clone_positional_memory_format() -> None:
+    # Positional memory_format spelling of the clone wrapper (hand-built
+    # FX; the ATen schema is keyword-only so the graph cannot execute
+    # before conversion -- reference computed eagerly from the tensors).
+    torch.manual_seed(1408)
+    root = nn.Module()
+    root.wg = nn.Parameter(torch.randn(16, 8))
+    root.bg = nn.Parameter(torch.randn(16))
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    t_node = graph.call_function(torch.ops.aten.t.default, (graph.get_attr("wg"),))
+    clone_node = graph.call_function(
+        torch.ops.aten.clone.default, (t_node, torch.contiguous_format)
+    )
+    graph.output(
+        graph.call_function(
+            torch.ops.aten.addmm.default, (graph.get_attr("bg"), x, clone_node)
+        )
+    )
+    gm = fx.GraphModule(root, graph)
+    sample = torch.randn(4, 8)
+    with torch.no_grad():
+        ref = sample @ root.wg.detach().t() + root.bg.detach()
+    assert resynthesize_linear_modules(gm) == 1
+    with torch.no_grad():
+        assert float((gm(sample) - ref).abs().max()) <= 1e-6
+    gm.graph.lint()
+
+
+def test_resynthesize_shared_contiguous_wrapper_does_not_rebind_owner() -> None:
+    # MKT-1337: the MKT-1330 sole-user closure covers the wrapper too --
+    # a contiguous node shared with a non-linear user keeps gate.weight
+    # live, so the rebuilt Linear takes a fresh name.
+    torch.manual_seed(1403)
+    root = nn.Module()
+    root.gate = nn.Linear(8, 16)
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    t_node = graph.call_function(
+        torch.ops.aten.t.default, (graph.get_attr("gate.weight"),)
+    )
+    c_node = graph.call_function(torch.ops.aten.contiguous.default, (t_node,))
+    addmm_out = graph.call_function(
+        torch.ops.aten.addmm.default, (graph.get_attr("gate.bias"), x, c_node)
+    )
+    sum_out = graph.call_function(torch.sum, (c_node,))
+    graph.output((addmm_out, sum_out))
+    gm = fx.GraphModule(root, graph)
+    original_gate = gm.gate
+    sample = torch.randn(4, 8)
+    with torch.no_grad():
+        ref_addmm, ref_sum = gm(sample)
+
+    assert resynthesize_linear_modules(gm) == 1
+    assert gm.get_submodule("gate") is original_gate
+    targets = [str(n.target) for n in gm.graph.nodes if n.op == "call_module"]
+    assert targets == ["gate_0"]
+    assert "gate.weight" in gm.state_dict()
+    assert "gate_0.weight" in gm.state_dict()
+    gm.graph.lint()
+    with torch.no_grad():
+        out_addmm, out_sum = gm(sample)
+    assert float((out_addmm - ref_addmm).abs().max()) <= 1e-6
+    assert float((out_sum - ref_sum).abs().max()) <= 1e-6
+
+
+def test_resynthesize_direct_tensor_weights_identity_gate() -> None:
+    # MKT-1337: a direct tensor initializer weight materializes only
+    # under owning-module identity (orig meta, nn_module_stack meta, or
+    # a *.bias get_attr path); identity-less direct weights decline.
+    torch.manual_seed(1404)
+
+    def _direct_graph(
+        *,
+        weight: torch.Tensor,
+        bias: torch.Tensor,
+        meta: dict[str, Any] | None = None,
+        weight_form: str = "direct",
+        bias_get_attr: bool = False,
+    ) -> tuple[fx.GraphModule, torch.Tensor, torch.Tensor]:
+        root = nn.Module()
+        bias_ref = bias
+        if bias_get_attr:
+            root.gate = nn.Linear(8, 16)
+            bias_ref = root.gate.bias.detach().clone()
+        graph = fx.Graph()
+        x = graph.placeholder("x")
+        bias_arg: Any = graph.get_attr("gate.bias") if bias_get_attr else bias
+        w_arg: Any = weight
+        if weight_form == "t":
+            w_arg = graph.call_function(torch.ops.aten.t.default, (weight,))
+        elif weight_form == "contiguous":
+            w_arg = graph.call_function(torch.ops.aten.contiguous.default, (weight,))
+        out = graph.call_function(torch.ops.aten.addmm.default, (bias_arg, x, w_arg))
+        if meta:
+            out.meta.update(meta)
+        graph.output(out)
+        return fx.GraphModule(root, graph), weight, bias_ref
+
+    sample = torch.randn(4, 8)
+
+    # orig_module_name identity (also carries a direct tensor bias).
+    w_in_out = torch.randn(8, 16)
+    b_lit = torch.randn(16)
+    gm, _, _ = _direct_graph(
+        weight=w_in_out, bias=b_lit, meta={"orig_module_name": "gate_head"}
+    )
+    with torch.no_grad():
+        ref = sample @ w_in_out + b_lit
+    assert resynthesize_linear_modules(gm) == 1
+    assert tuple(gm.get_submodule("gate_head").weight.shape) == (16, 8)
+    assert torch.equal(gm.gate_head.weight.detach(), w_in_out.t().contiguous())
+    assert torch.equal(gm.gate_head.bias.detach(), b_lit)
+    assert "gate_head.weight" in gm.state_dict()
+    with torch.no_grad():
+        assert float((gm(sample) - ref).abs().max()) <= 1e-6
+    twin = copy.deepcopy(gm)
+    twin.load_state_dict(gm.state_dict())
+    with torch.no_grad():
+        assert float((twin(sample) - ref).abs().max()) <= 1e-6
+    gm.graph.lint()
+
+    # nn_module_stack identity, dict / list / str spellings.
+    stack_cases: list[tuple[Any, str]] = [
+        (
+            {"L__self__": ("", "DirectM"), "7": ("gate", "torch.nn.modules.linear.Linear")},
+            "gate",
+        ),
+        ([123, ("up", "X")], "up"),
+        ("down", "down"),
+    ]
+    for stack, expected_name in stack_cases:
+        gm_s, w_s, b_s = _direct_graph(
+            weight=w_in_out, bias=b_lit, meta={"nn_module_stack": stack}
+        )
+        with torch.no_grad():
+            ref_s = sample @ w_s + b_s
+        assert resynthesize_linear_modules(gm_s) == 1
+        assert hasattr(gm_s, expected_name)
+        with torch.no_grad():
+            assert float((gm_s(sample) - ref_s).abs().max()) <= 1e-6
+        gm_s.graph.lint()
+
+    # *.bias get_attr identity names (and rebinds) the owning module.
+    gm_b, w_b, b_b = _direct_graph(weight=w_in_out, bias=b_lit, bias_get_attr=True)
+    with torch.no_grad():
+        ref_b = sample @ w_b + b_b
+    assert resynthesize_linear_modules(gm_b) == 1
+    targets_b = [str(n.target) for n in gm_b.graph.nodes if n.op == "call_module"]
+    assert targets_b == ["gate"]
+    assert torch.equal(gm_b.gate.weight.detach(), w_b.t().contiguous())
+    assert torch.equal(gm_b.gate.bias.detach(), b_b)
+    with torch.no_grad():
+        assert float((gm_b(sample) - ref_b).abs().max()) <= 1e-6
+
+    # Identity-less direct weight: recorded decline, graph unchanged.
+    gm_n, _, _ = _direct_graph(weight=w_in_out, bias=b_lit)
+    nodes_before = [(n.op, str(n.target)) for n in gm_n.graph.nodes]
+    declines: list[Any] = []
+    assert resynthesize_linear_modules(gm_n, declines=declines) == 0
+    assert [(n.op, str(n.target)) for n in gm_n.graph.nodes] == nodes_before
+    assert len(declines) == 1
+    assert "identity" in declines[0].description
+    assert not any(type(mod) is nn.Linear for mod in gm_n.modules())
+
+    # t()/contiguous() of a direct tensor under identity.
+    w_out_in = torch.randn(16, 8)
+    gm_t, _, _ = _direct_graph(
+        weight=w_out_in,
+        bias=b_lit,
+        meta={"orig_module_name": "tp"},
+        weight_form="t",
+    )
+    with torch.no_grad():
+        ref_t = sample @ w_out_in.t() + b_lit
+    assert resynthesize_linear_modules(gm_t) == 1
+    assert torch.equal(gm_t.tp.weight.detach(), w_out_in.contiguous())
+    with torch.no_grad():
+        assert float((gm_t(sample) - ref_t).abs().max()) <= 1e-6
+
+    gm_c, _, _ = _direct_graph(
+        weight=w_in_out,
+        bias=b_lit,
+        meta={"orig_module_name": "cp"},
+        weight_form="contiguous",
+    )
+    with torch.no_grad():
+        ref_c = sample @ w_in_out + b_lit
+    assert resynthesize_linear_modules(gm_c) == 1
+    assert torch.equal(gm_c.cp.weight.detach(), w_in_out.t().contiguous())
+    with torch.no_grad():
+        assert float((gm_c(sample) - ref_c).abs().max()) <= 1e-6
+
+    # Direct tensor bias with a get_attr weight needs no extra identity.
+    root_d = nn.Module()
+    root_d.wt = nn.Parameter(torch.randn(8, 16))
+    graph_d = fx.Graph()
+    x_d = graph_d.placeholder("x")
+    out_d = graph_d.call_function(
+        torch.ops.aten.addmm.default, (b_lit, x_d, graph_d.get_attr("wt"))
+    )
+    graph_d.output(out_d)
+    gm_d = fx.GraphModule(root_d, graph_d)
+    with torch.no_grad():
+        ref_d = sample @ root_d.wt.detach() + b_lit
+    assert resynthesize_linear_modules(gm_d) == 1
+    (lin_d,) = [mod for mod in gm_d.modules() if type(mod) is nn.Linear]
+    assert torch.equal(lin_d.bias.detach(), b_lit)
+    with torch.no_grad():
+        assert float((gm_d(sample) - ref_d).abs().max()) <= 1e-6
+
+    # Direct tensor mm weight: converts under identity, declines without.
+    for meta, expected in [
+        ({"orig_module_name": "proj"}, 1),
+        (None, 0),
+    ]:
+        graph_m = fx.Graph()
+        x_m = graph_m.placeholder("x")
+        mm_node = graph_m.call_function(torch.ops.aten.mm.default, (x_m, w_in_out))
+        if meta:
+            mm_node.meta.update(meta)
+        graph_m.output(mm_node)
+        gm_m = fx.GraphModule(nn.Module(), graph_m)
+        declines_m: list[Any] = []
+        assert resynthesize_linear_modules(gm_m, declines=declines_m) == expected
+        if expected == 0:
+            assert len(declines_m) == 1
+            assert "identity" in declines_m[0].description
+        else:
+            with torch.no_grad():
+                assert float((gm_m(sample) - (sample @ w_in_out)).abs().max()) <= 1e-6
+
+    # Identity on the mm node, but naming reads the bias-add target: the
+    # fresh-name fallback applies and the bias add is still consumed.
+    root_mb = nn.Module()
+    root_mb.bd = nn.Parameter(torch.randn(16))
+    graph_mb = fx.Graph()
+    x_mb = graph_mb.placeholder("x")
+    mm_mb = graph_mb.call_function(torch.ops.aten.mm.default, (x_mb, w_in_out))
+    mm_mb.meta.update({"orig_module_name": "projb"})
+    out_mb = graph_mb.call_function(
+        torch.ops.aten.add.Tensor, (mm_mb, graph_mb.get_attr("bd"))
+    )
+    graph_mb.output(out_mb)
+    gm_mb = fx.GraphModule(root_mb, graph_mb)
+    with torch.no_grad():
+        ref_mb = sample @ w_in_out + root_mb.bd.detach()
+    assert resynthesize_linear_modules(gm_mb) == 1
+    (lin_mb,) = [mod for mod in gm_mb.modules() if type(mod) is nn.Linear]
+    assert lin_mb.bias is not None
+    assert torch.equal(lin_mb.bias.detach(), root_mb.bd.detach())
+    with torch.no_grad():
+        assert float((gm_mb(sample) - ref_mb).abs().max()) <= 1e-6
+    gm_mb.graph.lint()
 
 
 def test_cleanup_removes_an_unreferenced_nested_subtree() -> None:
