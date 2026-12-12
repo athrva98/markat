@@ -585,15 +585,19 @@ def resynthesize_linear_modules(
     wrapping the weight transform (decomposition lowers ``contiguous``
     to ``clone``), the method ``permute`` spelling, and literal tensor
     beta/alpha scalars equal to 1 (``make_fx`` folds tensor scalars to
-    floats; a tensor beta node declines). A weight (or bias) carried as
+    floats; a tensor beta node declines). A weight or bias carried as
     a direct tensor initializer -- no markat frontend emits one; they
-    come from hand-built FX -- materializes the same way, but only when
-    the node still carries owning-module identity
+    come from hand-built FX -- materializes the same way, under
+    different identity rules. A direct tensor *bias* with a ``get_attr``
+    weight needs no extra identity: naming and protection derive from
+    the weight's module path as before. A direct tensor *weight*
+    converts only when the node still carries owning-module identity
     (``orig_module_name``/``nn_module_stack`` meta, or a ``*.bias``
-    ``get_attr`` path): name-based precision protection cannot match a
-    nameless tensor, so an identity-less direct weight declines with a
-    recorded reason instead of silently becoming fusable under a
-    generated name.
+    ``get_attr`` path -- the identity the rebuilt module is named
+    from): name-based precision protection cannot match a nameless
+    tensor, so an identity-less direct weight declines with a recorded
+    reason instead of silently becoming fusable under a generated
+    name.
     """
     count = 0
     existing_names = {name for name, _ in gm.named_modules()}
@@ -668,21 +672,31 @@ def resynthesize_linear_modules(
         return None
 
     def _default_prefix(
-        target_node: fx.Node, w_node: fx.Node | None, bias_node: fx.Node | None = None
+        target_node: fx.Node,
+        w_node: fx.Node | None,
+        bias_node: fx.Node | None = None,
+        owner_node: fx.Node | None = None,
     ) -> str:
+        if w_node is None:
+            # Direct-tensor weight: name from the owning-module identity
+            # the conversion gate required, read from the conversion node
+            # itself (``owner_node`` -- the mm node behind a consumed
+            # bias-add, whose meta the gate read) before falling back to
+            # the replaced target node. Naming from the target alone
+            # would hide a gated module under a generated name when the
+            # add user carries no identity (MKT-1337 fix round 1).
+            owner = (
+                _owner_identity(owner_node, bias_node)
+                if owner_node is not None
+                else None
+            ) or _owner_identity(target_node, bias_node)
+            return owner.replace(".", "_") if owner else "simplified_linear"
         orig = target_node.meta.get("orig_module_name")
         if orig:
             return str(orig).replace(".", "_")
-        if w_node is not None:
-            w_target = str(w_node.target)
-            if w_target.endswith(".weight"):
-                return w_target[: -len(".weight")].replace(".", "_")
-            return "simplified_linear"
-        # Direct-tensor weight: name from the owning-module identity the
-        # conversion gate required (stack meta or a ``*.bias`` get_attr).
-        owner = _owner_identity(target_node, bias_node)
-        if owner:
-            return owner.replace(".", "_")
+        w_target = str(w_node.target)
+        if w_target.endswith(".weight"):
+            return w_target[: -len(".weight")].replace(".", "_")
         return "simplified_linear"
 
     def _record_decline(node_: fx.Node, reason: str) -> None:
@@ -741,6 +755,7 @@ def resynthesize_linear_modules(
         if (
             len(node_.args) not in (1, 2)
             or extra
+            or (len(node_.args) == 2 and "memory_format" in node_.kwargs)
             or memory_format is not torch.contiguous_format
         ):
             return (
@@ -806,6 +821,7 @@ def resynthesize_linear_modules(
             if (
                 value.is_meta
                 or value.is_sparse
+                or value.is_complex()
                 or value.numel() != 1
                 or value.dtype == torch.bool
             ):
@@ -1033,6 +1049,7 @@ def resynthesize_linear_modules(
         bias_tensor: torch.Tensor | None = None
         target_replace_node = node
         transform_nodes: tuple[fx.Node, ...] = ()
+        weight_direct = False
 
         if (
             node.op == "call_function"
@@ -1360,7 +1377,7 @@ def resynthesize_linear_modules(
         for p in lin.parameters():
             p.requires_grad_(False)
 
-        mod_prefix = _default_prefix(target_replace_node, w_node, b_node)
+        mod_prefix = _default_prefix(target_replace_node, w_node, b_node, owner_node=node)
         # A lifted ``nn.Linear`` may leave its original module attribute behind
         # after the splice. Reuse that name when the graph no longer references
         # the module or anything inside it: a safety-critical module pattern
@@ -1405,6 +1422,13 @@ def resynthesize_linear_modules(
         gm.add_submodule(mod_name, lin)
         with gm.graph.inserting_before(target_replace_node):
             call_lin = gm.graph.call_module(mod_name, (x_node,))
+            if weight_direct and target_replace_node is not node:
+                # The identity the gate/naming read lives on the
+                # conversion node (the mm behind a consumed bias-add);
+                # merge it under the target meta so protection lookups
+                # on the new call see the same identity the name came
+                # from. Target keys win on conflict.
+                call_lin.meta.update(node.meta)
             call_lin.meta.update(target_replace_node.meta)
         target_replace_node.replace_all_uses_with(call_lin)
         count += 1

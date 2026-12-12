@@ -689,6 +689,47 @@ def test_simplify_records_resynthesis_skipped_when_consumers_disabled() -> None:
     assert float((actual_tensor - ref).abs().max()) <= 1e-6
 
 
+def test_simplify_records_resynthesis_skipped_when_algebraic_disabled() -> None:
+    # Fix round 1: pin the second skipped-diagnostic site directly --
+    # algebraic pipeline off with structural and quantization also off
+    # must record the same attributable skip, graph unchanged.
+    torch.manual_seed(1409)
+
+    class SwiGLU(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.gate = nn.Linear(8, 16)
+            self.up = nn.Linear(8, 16)
+            self.down = nn.Linear(16, 8)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.down(F.silu(self.gate(x)) * self.up(x))
+
+    model = SwiGLU().eval()
+    x = torch.randn(4, 8)
+    with torch.no_grad():
+        ref = model(x)
+    decomposed = torch.export.export(model, (x,)).run_decompositions().module()
+    config = SimplificationConfig(
+        algebraic=AlgebraicConfig(enabled=False),
+        structural=StructuralConfig(enabled=False),
+        quantization=QuantizationConfig(enabled=False),
+    )
+    gm, report = markat.simplify(decomposed, example_inputs=(x,), config=config)
+
+    skipped = [e for e in report.rewrites if e.rule_name == "linear_resynthesis_skipped"]
+    assert len(skipped) == 1
+    assert "Skipped linear resynthesis" in skipped[0].description
+    assert any(
+        node.op == "call_function" and node.target == torch.ops.aten.addmm.default
+        for node in gm.graph.nodes
+    )
+    with torch.no_grad():
+        actual = gm(x)
+    actual_tensor = actual[0] if isinstance(actual, tuple) else actual
+    assert float((actual_tensor - ref).abs().max()) <= 1e-6
+
+
 def test_functional_linear_direct_tensor_weights_fuse() -> None:
     # Hand-built graph form: weight/bias carried as tensor args, not get_attr.
     torch.manual_seed(1324)

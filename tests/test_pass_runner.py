@@ -975,6 +975,18 @@ def _single_addmm_gm(
             ),
             {"memory_format": torch.preserve_format},
         )
+    elif weight_form == "contiguous_dup_format":
+        w_node = graph.create_node(
+            "call_function",
+            torch.ops.aten.contiguous.default,
+            (
+                graph.call_function(
+                    torch.ops.aten.t.default, (graph.get_attr("wg"),)
+                ),
+                torch.contiguous_format,
+            ),
+            {"memory_format": torch.contiguous_format},
+        )
     elif weight_form == "contiguous_extra_arg":
         w_node = graph.call_function(
             torch.ops.aten.contiguous.default,
@@ -1065,6 +1077,8 @@ def test_resynthesize_addmm_declines_record_reasons() -> None:
         ),
         (_single_addmm_gm(beta="one"), "beta"),
         (_single_addmm_gm(beta=torch.tensor(2.0)), "beta"),
+        # Fix round 1: a complex tensor scale declines recorded, never crashes .item().
+        (_single_addmm_gm(beta=torch.tensor(1 + 0j)), "beta"),
         (_single_addmm_gm(beta=torch.tensor([1.0, 1.0])), "beta"),
         (_single_addmm_gm(beta=torch.tensor(True)), "beta"),
         (_single_addmm_gm(alpha=torch.empty((), device="meta")), "alpha"),
@@ -1081,6 +1095,7 @@ def test_resynthesize_addmm_declines_record_reasons() -> None:
         (_single_addmm_gm(weight_form="t_malformed"), "weight"),
         (_single_addmm_gm(weight_form="non_tensor_weight"), "weight"),
         (_single_addmm_gm(weight_form="contiguous_bad_format"), "weight"),
+        (_single_addmm_gm(weight_form="contiguous_dup_format"), "weight"),
         (_single_addmm_gm(weight_form="contiguous_extra_arg"), "weight"),
         (_single_addmm_gm(bias="missing"), "bias"),
         (_single_addmm_gm(bias="meta"), "meta"),
@@ -1660,8 +1675,11 @@ def test_resynthesize_direct_tensor_weights_identity_gate() -> None:
             with torch.no_grad():
                 assert float((gm_m(sample) - (sample @ w_in_out)).abs().max()) <= 1e-6
 
-    # Identity on the mm node, but naming reads the bias-add target: the
-    # fresh-name fallback applies and the bias add is still consumed.
+    # Identity on the mm node, bias-add target carries none and the bias
+    # is a loose get_attr (not *.bias): fix round 1 pins that naming reads
+    # the conversion (mm) node's identity -- the gate's source -- so the
+    # module keeps the protection-visible name "projb" instead of a
+    # generated simplified_linear, and the call meta carries it too.
     root_mb = nn.Module()
     root_mb.bd = nn.Parameter(torch.randn(16))
     graph_mb = fx.Graph()
@@ -1676,9 +1694,16 @@ def test_resynthesize_direct_tensor_weights_identity_gate() -> None:
     with torch.no_grad():
         ref_mb = sample @ w_in_out + root_mb.bd.detach()
     assert resynthesize_linear_modules(gm_mb) == 1
-    (lin_mb,) = [mod for mod in gm_mb.modules() if type(mod) is nn.Linear]
-    assert lin_mb.bias is not None
+    targets_mb = [str(n.target) for n in gm_mb.graph.nodes if n.op == "call_module"]
+    assert targets_mb == ["projb"]
+    lin_mb = gm_mb.get_submodule("projb")
+    assert type(lin_mb) is nn.Linear and lin_mb.bias is not None
+    assert torch.equal(lin_mb.weight.detach(), w_in_out.t().contiguous())
     assert torch.equal(lin_mb.bias.detach(), root_mb.bd.detach())
+    assert "projb.weight" in gm_mb.state_dict()
+    assert "projb.bias" in gm_mb.state_dict()
+    (call_mb,) = [n for n in gm_mb.graph.nodes if n.op == "call_module"]
+    assert call_mb.meta.get("orig_module_name") == "projb"
     with torch.no_grad():
         assert float((gm_mb(sample) - ref_mb).abs().max()) <= 1e-6
     gm_mb.graph.lint()
