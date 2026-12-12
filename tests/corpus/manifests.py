@@ -261,6 +261,11 @@ MANIFESTS: dict[str, Manifest] = {
         egraph_rule_multiset={},
         node_delta=-6,
         flops_delta=0.0,
+        # MKT-1312 measured on current main: -768.0 (unchanged). The
+        # zero-valued ``pos`` (1, 16, 32) stays referenced here (its adds are
+        # retained post-MKT-1306), so orphan-parameter pruning does not fire
+        # for this entry; the -2816.0 measured on the pre-D5 base no longer
+        # applies. node_delta/flops_delta are the current-main values.
         param_byte_delta=-768.0,
         template_props={
             "templates": 1,
@@ -491,7 +496,11 @@ MANIFESTS: dict[str, Manifest] = {
         },
         node_delta=-5,
         flops_delta=-2112.0,
-        param_byte_delta=0.0,
+        # MKT-1312: orphan top-level ``_parameters`` pruning removes the
+        # superseded ``w1``/``w2`` (16, 8) = 512 B each, previously counted
+        # alongside the fused projection: 0.0 - 1024.0 = -1024.0. Rules,
+        # node_delta and flops_delta unchanged.
+        param_byte_delta=-1024.0,
     ),
     "mixer_concat_matmul_split": _manifest(
         "mixer_concat_matmul_split",
@@ -500,7 +509,10 @@ MANIFESTS: dict[str, Manifest] = {
         egraph_rule_multiset={"concat_matmul_split": 1},
         node_delta=-3,
         flops_delta=96.0,
-        param_byte_delta=1024.0,
+        # MKT-1312: orphan top-level ``_parameters`` pruning removes the
+        # superseded ``wx``/``wy`` (16, 8) = 512 B each:
+        # 1024.0 - 1024.0 = 0.0. Rules, node_delta, flops_delta unchanged.
+        param_byte_delta=0.0,
     ),
     "mixer_shared_qkv_dag": _manifest(
         "mixer_shared_qkv_dag",
@@ -537,7 +549,11 @@ MANIFESTS: dict[str, Manifest] = {
         },
         node_delta=-15,
         flops_delta=-12240.0,
-        param_byte_delta=-2880.0,
+        # MKT-1312: the 3 conv-BN fused weights/biases are now registered as
+        # Parameters (were buffers, uncounted by parameter accounting):
+        # 3 x (864.0 + 32.0) = +2688.0, so -2880.0 + 2688.0 = -192.0.
+        # Rules, node_delta and flops_delta unchanged.
+        param_byte_delta=-192.0,
         template_props={
             "templates": 1,
             "instances": 3,
@@ -611,7 +627,11 @@ MANIFESTS: dict[str, Manifest] = {
         egraph_rule_multiset={"slice_matmul": 1},
         node_delta=-2,
         flops_delta=-114688.0,
-        param_byte_delta=8192.0,
+        # MKT-1312: orphan top-level ``_parameters`` pruning removes the
+        # superseded full weight ``w`` (64, 256) = 65536 B, previously counted
+        # alongside its sliced projection: 8192.0 - 65536.0 = -57344.0.
+        # Rules, node_delta and flops_delta unchanged.
+        param_byte_delta=-57344.0,
         graph_props={"weight_shapes": [[32, 64]]},
     ),
     "optimization_wide_fanout": _manifest(
@@ -672,7 +692,11 @@ MANIFESTS: dict[str, Manifest] = {
         },
         node_delta=-3,
         flops_delta=-114688.0,
-        param_byte_delta=40960.0,
+        # MKT-1312: orphan top-level ``_parameters`` pruning removes the
+        # superseded ``w`` (64, 256) = 65536 B and ``wy`` (64, 128) = 32768 B,
+        # previously counted alongside their projections:
+        # 40960.0 - 98304.0 = -57344.0. Rules, node_delta, flops unchanged.
+        param_byte_delta=-57344.0,
         graph_props={"matmul_output_slices": 1},
         lift_skips={
             "unknown_shape_slice_matmul": (
@@ -750,6 +774,10 @@ MANIFESTS: dict[str, Manifest] = {
         egraph_rule_multiset={},
         node_delta=-48,
         flops_delta=0.0,
+        # MKT-1312 measured on current main: -3072.0 (unchanged). The
+        # zero-valued ``pos`` (1, 4, 16) stays referenced here (adds retained
+        # post-MKT-1306), so orphan pruning does not fire for this entry;
+        # the -3328.0 measured on the pre-D5 base no longer applies.
         param_byte_delta=-3072.0,
         template_props={
             "templates": 1,
