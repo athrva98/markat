@@ -1666,3 +1666,7 @@ def _cleanup_unused_submodules_and_buffers(gm: fx.GraphModule) -> None:
     for buf_name in list(gm._buffers.keys()):
         if buf_name not in used_attrs:
             del gm._buffers[buf_name]
+
+    for param_name in list(gm._parameters.keys()):
+        if param_name not in used_attrs:
+            del gm._parameters[param_name]
