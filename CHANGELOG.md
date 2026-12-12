@@ -7,6 +7,85 @@ All notable changes to Markat are documented here. This project follows
 ## [Unreleased]
 
 ### Added
+- MKT-1325 slice 2a: decomposed RMSNorm recognizer. The structural
+  specializer now lowers a complete decomposed RMSNorm chain (mean of
+  squares over the last dim -> optional `+ eps` -> `rsqrt`/reciprocal-sqrt
+  -> multiply by the squared base, with an optional trailing gamma multiply)
+  to a single fused `F.rms_norm` node (`decomposed_rmsnorm_to_fused_rms_norm`),
+  sharing the slice-1 detector's pattern matcher. The fused input is the
+  chain's multiply-back operand as written, so explicit fp32-upcast chains
+  (e.g. HF Gemma spelling) keep their fp32 compute and cast-back; the gamma
+  stays the original parameter node and `state_dict` names are unchanged.
+  Exactness was measured before rewriting (torch 2.13 CPU): `aten.rms_norm`
+  computes in fp32 internally, so rewritten chains are bitwise equal to the
+  decomposed original in fp32, fp16 and bf16 (max abs diff 0.0); a no-cast
+  fp16/bf16 chain would change by ~1 ulp (SQNR ~68 dB), so it declines.
+  Declines are recorded (`rmsnorm_recognizer_declined`) with the reason --
+  tensor/negative/non-finite eps, inverse-RMS scale other than 1.0,
+  non-keepdim mean, extra consumers of intermediate nodes, gamma
+  shape/dtype mismatch or computed gamma, and upcast/dtype mismatches.
+  Declined chains whose eps is absent or scalar keep their slice-1
+  diagnostic; tensor-eps chains decline without one (the detector has
+  never counted that form). Exported ONNX is the
+  same decomposed Pow/ReduceMean/Add/Sqrt/Reciprocal/Mul form as before
+  (the dynamo exporter decomposes `rms_norm`), with identical ORT parity.
+  Mean-centered (LayerNorm-like) chains are untouched.
+- MKT-1320 slice 1: eager-attention/RMSNorm/RoPE idiom diagnostics. The
+  structural specializer phase now records one `structural_diagnostics`
+  rewrite event per idiom it left unlowered — `eager_attention_idiom_unlowered`
+  (kv-expand -> matmul QK^T -> mask -> softmax -> matmul AV chains),
+  `rmsnorm_decomposed_idiom_unlowered` (mean-of-squares -> rsqrt/reciprocal-sqrt
+  -> multiply-by-input chains), and `rope_rotate_half_idiom_unlowered`
+  (rotate-half cat completions and paired slice-write bases) — with complete
+  occurrence counts in the event description. Detection matches the FX/ATen
+  forms `simplify` actually ingests (traced and exported spellings, including
+  the multistream-fused kv-expand form) and is presence-gated on complete
+  patterns, so functional-SDPA graphs, `nn.LayerNorm`/`nn.RMSNorm` modules,
+  fused `rms_norm` ops, no-expand manual softmax attention, and incompletely
+  matched chains emit nothing. Diagnostics are read-only: graphs, outputs, and
+  every other recorded event are unchanged. Lowering these idioms (SDPA
+  rewrite for eager attention, fused-norm recognizer, RoPE slice-write
+  elimination) remains for follow-up slices.
+- MKT-1321 slice 1 (#256, with MKT-1307 F4): `vectorize_isomorphic_streams`
+  now batches repeated calls to the *same* leaf submodule on sibling slices
+  of one stacked tensor (`images[:, i]` per camera) into one batched call
+  (`isomorphic_submodule_stream_batching`): the stacked source is
+  permuted/reshaped/cloned to a batched tensor, the submodule runs once, and
+  its output is split back per camera, leaving `state_dict` untouched. The
+  recognized slice forms (`operator.getitem`, `torch.select`,
+  `narrow`+`squeeze`) were verified against the auto frontend's FX output;
+  the whitelisted single-op zipper is unchanged. Near misses are declined
+  and recorded in `gm.meta["markat_multistream_submodule_declines"]`
+  (training-mode/RNG submodules, forward hooks, dependent or shared-input
+  calls, non-sibling inputs, incomplete camera sets, and -- F4 -- distinct
+  module targets, which are separate instances with distinct weights and
+  intentionally not batched). Measured on a synthetic seeded leaf-tower
+  fixture (input `(2, 3, 3, 8, 8)`, tower called three times): 3 calls ->
+  1 batched call, per-camera max abs diff <= 3.6e-7 (SQNR >= 131.8 dB;
+  `torch.equal` is false because batched GEMM reduction order differs),
+  output shapes/dtypes preserved. A plain custom tower is decomposed by
+  the auto frontend into its child ops (only the final linear zippered
+  today); batching decomposed towers is slice 2.
+- MKT-1322 (#257 slice 1): post-split boundary dedupe of identical constant
+  cut tensors in `hoist_loop_invariant_conditioning`. After both split
+  subgraphs are simplified (where folded constants materialize as scene
+  buffers), byte-identical provably input-independent constant cache tensors
+  -- such as duplicated rope-like tables or masks computed under different
+  names -- collapse to a single scene output, with every step use rewired to
+  the surviving cache placeholder. `LoopHoistReport` records the boundary
+  counts (`boundary_cache_tensors_before`/`_after`) and a `boundary_dedupe`
+  `RewriteEvent`; both graphs are re-labelled (metadata, graph stats, and the
+  exporter schedule derived from them) so the exported scene-cache list
+  shrinks consistently. Guards are conservative: input-dependent cuts never
+  dedupe on example-value equality alone, non-tensor cuts are untouched, and
+  a constant copy mutated in place in the step graph keeps its own tensor --
+  including mutation through alias views (`unbind`/`movedim`/`chunk`/
+  `broadcast_to`/`_conj` chains), `out=` writes, opaque modules, and
+  scene-side views of the mutated copy.
+  Measured on the synthetic duplicate-table fixture (export frontend, folded
+  and unfolded producers): boundary 4 -> 3 tensors with exact
+  (`torch.equal`) hoisted-vs-joint rollout parity; promoting the surviving
+  input-independent cuts to step initializers is the follow-up slice.
 - MKT-1301 slice 3: Colab adoption example for a diffusion-policy hoisted
   bundle. New `examples/diffusion_demo.py` (`build_fixture()` /
   `build_model()` / `run_demo()` / `render_summary_table()`) wraps the
@@ -81,6 +160,84 @@ All notable changes to Markat are documented here. This project follows
   structure in CI with measured parity pins.
 
 ### Fixed
+- MKT-1317: `tensorrt_thor()` now admits the FP16 scheme, mirroring
+  `tensorrt_orin()`. Thor's `conv_dtypes`/`matmul_dtypes` already declared
+  `torch.float16`, but `allowed_schemes` omitted `QuantScheme.FP16`, so the
+  planner could never select an FP16 candidate on the Blackwell profile even
+  though FP16 is the only reduced-precision scheme with an end-to-end
+  ORT-Python/CPU-EP path (BF16 has no CPU-EP Gemm kernel). Existing Thor
+  users see no numerics change unless the planner now selects the newly
+  available FP16 candidate where its distortion/benefit wins.
+- MKT-1318 (#246): `export_hoisted_bundle` ORT rollout verification no longer
+  hardcodes the CPU execution provider, so BF16 graphs admitted by the
+  `tensorrt_thor` profile no longer abort an otherwise valid export with
+  `NOT_IMPLEMENTED` at session creation. A new keyword-only `providers`
+  parameter resolves per target profile by default (`None`): TensorRT/CUDA
+  profiles prefer `CUDAExecutionProvider` when this ORT build provides it,
+  every profile falls back to `CPUExecutionProvider`, and candidates are
+  filtered through `ort.get_available_providers()`; an explicit sequence (or
+  bare provider name) is passed to ORT verbatim. Under the resolved defaults,
+  EP-capability failures -- no resolved provider available in this build
+  (`provider_unavailable`) or a graph op/dtype no resolved provider implements
+  (`op_not_implemented`, e.g. a BF16 `Mul` on CPU, or a BF16 feed the numpy
+  handoff cannot represent) -- skip verification instead of raising: a
+  `RuntimeWarning` is issued and the reason plus attempted/actual providers are
+  recorded on the new `MultiRateBundleReport.ort_rollout_skip_reason` /
+  `ort_rollout_providers` fields while the checker-valid artifacts are still
+  returned. Explicit providers keep the strict contract: the same failures
+  propagate, as does a list with no provider present in this ORT build (no
+  silent fallback to a different EP). Other ORT failures (e.g.
+  `INVALID_ARGUMENT`) always propagate. The verification loop also derives the
+  timestep feed dtype from the exported step session's input metadata instead
+  of hardcoded FP32 (falling back to the init-action dtype for element types
+  with no numpy dtype here, such as bfloat16 without `ml_dtypes`), so FP16
+  bundles verify instead of being rejected with a dtype mismatch, and casts
+  each step velocity back to the init-action dtype per the host integrator
+  contract. FP32 default bundles are unchanged -- same CPU sessions and
+  identical fidelity numbers -- pinned by real tiny-graph tests in
+  `tests/test_onnx_export_extra.py` (BF16-Mul default skip and explicit-CPU
+  raise, FP16 timestep feed, explicit-vs-default FP32 fidelity equality).
+- MKT-1319: horizontal Linear fusion now also matches decomposed
+  `F.linear`/`aten.linear` siblings sharing one input (the SwiGLU gate/up
+  form the trace-auto and `torch.export` frontends emit), which previously
+  never fused because only `call_module` `nn.Linear` nodes were grouped.
+  Functional siblings fuse into one registered `nn.Linear` submodule
+  (state-dict-reachable `Parameter` weights, concatenated along the output
+  dim) plus a `torch.split` whose chunks replace each sibling, mirroring
+  the `call_module` path's protected-module exclusion (MKT-230) and
+  dtype/device/in-features compatibility checks; functional bias must be
+  present on every sibling or on none. A functional group that cannot fuse
+  (unsupported weight/bias form, shared weight, in-features/dtype/device or
+  bias-presence mismatch) is left unchanged and recorded as a
+  `sibling_linear_fusion_declined` rewrite event naming the reason instead
+  of being silently skipped. Fused-GEMM parity is not bitwise in general
+  (rows are independent dot products); the pinned fixture measures a max
+  abs diff of 3.6e-07 against a 1e-6 tolerance. `call_module` fusion
+  behavior, rewrite keys, and mixed-bias handling are unchanged.
+- MKT-1323 slice 2 (#254): horizontal Linear fusion now groups siblings
+  across spellings, so one `call_module` `nn.Linear` and one
+  `F.linear`/`aten.linear` on the same input fuse into a single fused
+  linear (previously each spelling needed two of its own and a 1+1
+  SwiGLU gate/up pair produced no fusion at all, output correct but
+  graph untouched). Processing stays single-spelling first --
+  effective `call_module`-only groups, then functional-only groups, then
+  mixed groups -- so historical rewrite keys and fused names are
+  unchanged for single-spelling graphs; functional and mixed groups
+  validate every sibling before allocating a key (declines consume
+  none) and decline a weight tensor shared across spellings (module
+  weight vs `get_attr` vs direct tensor), in-features or dtype/device
+  mismatches, and unusable module weights, with the reason recorded.
+  The bias rule is unified across spellings: a sibling without a bias
+  zero-fills in the fused module (measured `F.linear(x, w, None)` equal
+  to `F.linear(x, w, 0)`; mixed-bias fused chunks measured within
+  4.8e-07), replacing the slice-1 functional all-or-none decline and
+  matching the historical `call_module` path. Precision-lock protection
+  now also consults `nn_module_stack` meta for both spellings (the
+  export dict form and the symbolic-trace `OrderedDict` form were both
+  probed on real graphs; dict keys and tuple first elements are the
+  candidate paths, the class element is excluded so a class name cannot
+  false-positive), so a stack-only protected sibling with direct tensor
+  weights is excluded while the remaining siblings fuse.
 - MKT-1315: static INT8 QDQ output zero-points are now `int32` tensors (were
   `int64` in both `StaticINT8QDQLinear` and `StaticINT8QDQConv2d`), so
   `torch.fake_quantize_per_tensor_affine` no longer raises
@@ -306,6 +463,40 @@ All notable changes to Markat are documented here. This project follows
   sequential form, matching torch. The guard mirrors in both e-graph engines
   and only applies when both constant scalar values are known; ordinary
   constants still reassociate.
+- MKT-1309 slice A: `mul_const_assoc` also refuses a folded constant product
+  that is nonzero-subnormal in the target dtype (below its smallest normal:
+  float16/bfloat16/float32/float64 and both float8 formats are tabulated).
+  `(x * 1e-22) * 1e-22` at `x = 1e30` previously reassociated to `x * 1e-44`
+  in float32, which keeps only about three mantissa bits and differed from
+  sequential eager by 1.91% relative; it now keeps the sequential form. A
+  nonzero operand that is itself subnormal in the target dtype, or beyond
+  the dtype's largest finite value, likewise refuses (measured bfloat16
+  `(x * 1e-40) * 1e35` vs `x * 1e-5`: 9.1% relative at `x = 1e20`). Products
+  exactly at the smallest normal and ordinary constants still reassociate.
+  The guard mirrors in both e-graph engines; `div_const_to_mul_recip` and
+  tensor-constant folding are audited in the ticket for follow-up slices
+  and are unchanged here. Fix round 1 also threads the engine name through
+  `test_egraph_rs_equivalence._assert_equivalent` (it previously passed the
+  scenario name to `_engine`, so the `rust` parametrization compared Python
+  against Python since MKT-201 and never executed the native rules); the
+  rs-labelled runs now construct the Rust engine, pin its type, and fail
+  loudly under `MARKAT_REQUIRE_RS=1` when the extension is unavailable.
+- MKT-1324 (MKT-1309 slice B): `div_const_to_mul_recip` now refuses to
+  rewrite `x / c` to `x * (1 / c)` when the reciprocal is nonfinite, zero,
+  subnormal, or overflowing in the target dtype (float16/bfloat16/
+  float32/float64 and both float8 formats tabulated), or when a nonzero
+  `c` is itself subnormal or beyond the largest finite value in that
+  dtype. Measured eager counterexamples that previously fired: bfloat16
+  `c = 3e38` at `x = 1e20` differed by 0.51% relative (subnormal
+  reciprocal); float16 `c = 1e-6` at `x = 0.001` folded to `inf` where
+  sequential division is 987.5 (reciprocal overflow); bfloat16 `c = 5e-39`
+  at `x = 1` differed by 1.32% relative (subnormal operand, normal
+  reciprocal). Reciprocals exactly at the smallest normal and ordinary
+  constants still rewrite; unknown dtypes keep the legacy `|c| > 1e-12`
+  gate, which the dtype check supplements rather than replaces. The guard
+  mirrors in both e-graph engines. Tensor constants without a scalar
+  value still rewrite unconditionally (MKT-1309 item (4) residual,
+  unchanged here).
 - MKT-239: ConvNeXt-Tiny no longer exports a 2x-slower ORT-CPU artifact
   after simplification (measured baseline 34.5 ms -> simplified 67.9 ms at
   114.8 MB -> 30.2 MB; reproduction on the MKT-401 host protocol measured
