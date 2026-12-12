@@ -478,6 +478,41 @@ All notable changes to Markat are documented here. This project follows
   as are MKT-305's quality/latency knapsack semantics (one MKT-305 test
   scenario moved from INT8_DYNAMIC to INT8_WEIGHT_ONLY: with overhead
   priced, dynamic quantization is slower than FP32 on its tiny layer).
+- MKT-1339: closes the INT8-static residual disclosed by MKT-1338. Static
+  INT8 QDQ shares FP8's calibrated-clip class -- its per-tensor activation
+  scale (``amax / 127``) and calibrated output Q/DQ boundary saturate when
+  activations drift past the calibration range, and per-out-channel
+  weight scales do not protect that clip. Measured on the MKT-1338
+  fixture (single-batch calibration, 10-step rollout): INT8-static
+  rollout/single distortion-energy ratio 125.4x on the canonical seed
+  (single-step SQNR ~30.7 dB, rollout ~10.7 dB) and 33.0x / 37.2x /
+  10.5x / 142.0x / 91.9x on seeds 1339 / 42 / 7 / 2024 / 123 -- worse
+  than FP8's 12.5x canonical because the in-range INT8 error is far
+  smaller while saturated rollout SQNR is the same. Oracle recalibration
+  on the reference rollout states recovers 34-64x of the rollout error,
+  so drift dominates compounding. INT8-static candidate distortions are
+  now priced at 150x isolated distortion (conservative against every
+  measured seed; reported SQNR drops by 21.8 dB); latency pricing is
+  unchanged (MKT-1338's (1, 2) QDQ overhead sweeps). On the fixture the
+  selection flips INT8-static 7/7 -> FP16 with rollout SQNR 10.7 ->
+  65.7 dB. Numerics disclosure: scheme selection changes wherever the
+  distortion budget binds -- INT8 assignments that previously won on
+  bytes now lose to FP16 unless their isolated distortion is ~150x under
+  budget, raising weight bytes on those layers (4x -> 2x compression)
+  in exchange for rollout-faithful quality estimates; layers calibrated
+  over the full operating distribution are unaffected in reality but
+  still priced conservatively until calibration covers that
+  distribution. Tests that exist to exercise the INT8 export/execution
+  path itself (ResNet fused-INT8 export, ORT execution gate, SmoothQuant
+  fidelity comparison) now widen the planner budget through the
+  established forcing idiom; their measured fidelity floors are
+  unchanged. The rotation-acceptance INT8 arms take the same widening
+  (INT4 arms and the INT4 planner-refusal measurement untouched): at a
+  fixed INT8 policy the ``rotation_fwht_nonlinear`` delta re-measures at
+  +4.911 dB FX / +3.696 dB ORT (previously acceptance-met at +7.6 / +8.5
+  dB under a planner-drift confound) and ``rotation_outlier_vit`` at
+  -3.001 / -2.695 dB, so both rows are re-pinned as <6 dB findings with
+  the 6.0 dB threshold unchanged.
 - MKT-1331 (MKT-1309 item 4): tensor-constant folds in the e-graph now
   carry per-element bounds. `mul_const_assoc`, `add_const_assoc`,
   `div_const_to_mul_recip` and `absorb_scale_into_matmul` previously
