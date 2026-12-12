@@ -147,6 +147,9 @@ def canonical_slot_class(eg: Any, base: int, layout: Layout) -> int | None:
         shape=layout.shape,
         dtype=base_meta.dtype,
         is_const=base_meta.is_const,
+        # A layout only reorders/resizes axes: the element multiset (and
+        # therefore its magnitude bounds) is preserved (MKT-1331).
+        const_bounds=base_meta.const_bounds,
     )
     permutation = layout.permutation()
     if permutation is not None:
@@ -481,8 +484,8 @@ def _add_const_refused(first: float, second: float, tag: str) -> bool:
 # x=1: 1.32% relative). A reciprocal exactly at the smallest normal, and
 # operands at or inside the normal range, still fire. This supplements the
 # legacy ``|c| > 1e-12`` gate; apart from the float64 nonfinite/zero
-# reciprocal check above it stays the only check for unknown dtypes, and
-# tensor constants without a scalar value skip the guard entirely (item (4)).
+# reciprocal check above it stays the only check for unknown dtypes.
+# Tensor constants take the per-element analogue guard below (MKT-1331).
 def _div_recip_refused(const_value: float, tag: str) -> bool:
     recip = 1.0 / const_value
     if not math.isfinite(recip) or recip == 0.0:
@@ -495,6 +498,127 @@ def _div_recip_refused(const_value: float, tag: str) -> bool:
         return True
     const_mag = abs(const_value)
     return const_mag < extremes[2] or const_mag > extremes[0]
+
+
+# Tensor-constant bounds (MKT-1331, MKT-1309 item (4)): a tensor constant
+# carries no ``scalar_val``, so the scalar guards above cannot see its
+# elements. The lifter now summarises each lifted tensor constant as
+# ``(max_abs, min_nonzero_abs, has_zero)`` on ``ClassMeta.const_bounds``
+# (both engines mirror the field); a scalar constant's bounds are derived
+# from its value. The tensor guards below are the per-element analogues of
+# the scalar guards, evaluated on those summaries: they refuse when *some*
+# broadcast element pair could cross the boundary (overflow, subnormal
+# nonzero product/reciprocal), which is conservative -- the extreme
+# elements of the two operands need not be the ones broadcast together.
+# Tensor elements are already stored on the target dtype grid, so unlike
+# the scalar path there is no operand-side rounding check for tensor
+# operands (measured: stored subnormal divisors reciprocate exactly as
+# sequential division uses them); a *scalar* operand in a mixed fold keeps
+# the scalar operand check. Measured eager divergences (sequential dtype
+# ops vs the folded dtype form): mul subnormal product f32 1.91% relative,
+# bf16 7.98%; mul overflow product f32/f16 finite-vs-inf; add overflow sum
+# f32/f16/bf16/f64 finite-vs-inf; div subnormal reciprocal bf16 0.51%,
+# f32 3.3e-05, f64 9.5e-14 and reciprocal overflow finite-vs-inf; absorb
+# scale*weight overflow finite-vs-inf and subnormal scale*weight f32 1.9%.
+# Unknown bounds (a constant the lifter never summarised) decline the fold:
+# without element data no boundary can be ruled out.
+def _meta_const_bounds(meta: ClassMeta) -> tuple[float, float, bool] | None:
+    if meta.scalar_val is not None:
+        magnitude = abs(float(meta.scalar_val))
+        return (magnitude, magnitude if magnitude > 0.0 else math.inf, magnitude == 0.0)
+    return meta.const_bounds
+
+
+def _product_const_bounds(
+    first: tuple[float, float, bool], second: tuple[float, float, bool]
+) -> tuple[float, float, bool]:
+    return (
+        first[0] * second[0],
+        first[1] * second[1],
+        first[2] or second[2],
+    )
+
+
+def _matmul_const_bounds(
+    left: ClassMeta, right: ClassMeta, contraction: Any
+) -> tuple[float, float, bool] | None:
+    """Sound max bound for a constant matmul result (MKT-1331).
+
+    Every output element is a sum of ``contraction`` products, so its
+    magnitude is at most ``K * max_a * max_b``. No nonzero lower bound is
+    sound (products can cancel), recorded as the ``0.0`` sentinel, and a
+    zero element cannot be ruled out: downstream mul/div/absorb guards
+    refuse on the sentinel while the add guard, which reads only the max,
+    still fires for safe sums.
+    """
+    if isinstance(contraction, bool) or not isinstance(contraction, int):
+        return None
+    left_bounds = _meta_const_bounds(left)
+    right_bounds = _meta_const_bounds(right)
+    if left_bounds is None or right_bounds is None:
+        return None
+    return (float(contraction) * left_bounds[0] * right_bounds[0], 0.0, True)
+
+
+def _scalar_operand_refused(meta: ClassMeta, tag: str) -> bool:
+    """Scalar-operand side of the tensor guards (tensor operands skip it)."""
+    if meta.scalar_val is None:
+        return False
+    extremes = _FLOAT_EXTREMES.get(tag)
+    if extremes is None:
+        return False
+    magnitude = abs(float(meta.scalar_val))
+    return magnitude > 0.0 and (magnitude < extremes[2] or magnitude > extremes[0])
+
+
+def _tensor_bounds_or_none(
+    first_meta: ClassMeta, second_meta: ClassMeta
+) -> tuple[tuple[float, float, bool], tuple[float, float, bool]] | None:
+    first = _meta_const_bounds(first_meta)
+    second = _meta_const_bounds(second_meta)
+    if first is None or second is None:
+        return None
+    return first, second
+
+
+def _mul_tensor_const_refused(
+    first_meta: ClassMeta, second_meta: ClassMeta, bounds: tuple[tuple[float, float, bool], tuple[float, float, bool]], tag: str
+) -> bool:
+    if _scalar_operand_refused(first_meta, tag) or _scalar_operand_refused(second_meta, tag):
+        return True
+    extremes = _FLOAT_EXTREMES.get(tag)
+    max_finite = extremes[0] if extremes is not None else 1.7976931348623157e308
+    product_max = bounds[0][0] * bounds[1][0]
+    if not math.isfinite(product_max) or product_max > max_finite:
+        return True
+    if extremes is not None and bounds[0][1] * bounds[1][1] < extremes[2]:
+        return True
+    return False
+
+
+def _add_tensor_const_refused(
+    bounds: tuple[tuple[float, float, bool], tuple[float, float, bool]], tag: str
+) -> bool:
+    extremes = _FLOAT_EXTREMES.get(tag)
+    max_finite = extremes[0] if extremes is not None else 1.7976931348623157e308
+    total_max = bounds[0][0] + bounds[1][0]
+    return not math.isfinite(total_max) or total_max > max_finite
+
+
+def _div_tensor_const_refused(
+    bounds: tuple[float, float, bool], tag: str
+) -> bool:
+    if bounds[2]:
+        return True
+    extremes = _FLOAT_EXTREMES.get(tag)
+    max_finite = extremes[0] if extremes is not None else 1.7976931348623157e308
+    recip_max = math.inf if bounds[1] == 0.0 else 1.0 / bounds[1] if bounds[1] != math.inf else 0.0
+    if not math.isfinite(recip_max) or recip_max > max_finite:
+        return True
+    recip_min = 0.0 if bounds[0] == math.inf else 1.0 / bounds[0] if bounds[0] > 0.0 else math.inf
+    if recip_min == 0.0:
+        return True
+    return extremes is not None and recip_min < extremes[2]
 
 
 def _scalar_zero_sign(meta: ClassMeta) -> int:
@@ -1062,10 +1186,22 @@ def build_standard_rules() -> list[RewriteRule]:
             comb_shape = _infer_broadcast_shape(m_y.shape, m_z.shape)
             if comb_shape is None and (m_y.shape is not None or m_z.shape is not None):
                 return None
+            comb_bounds: tuple[float, float, bool] | None = None
             if m_y.scalar_val is not None and m_z.scalar_val is not None:
                 tag = _const_float_tag(eg.classes[cid].meta.dtype, m_y.dtype)
                 if _mul_const_refused(float(m_y.scalar_val), float(m_z.scalar_val), tag):
                     return None
+            else:
+                # Tensor-constant path (MKT-1331): refuse when the element
+                # bounds are unknown or some broadcast product could cross
+                # the overflow/subnormal boundary.
+                yzb = _tensor_bounds_or_none(m_y, m_z)
+                if yzb is None:
+                    return None
+                tag = _const_float_tag(eg.classes[cid].meta.dtype, m_y.dtype)
+                if _mul_tensor_const_refused(m_y, m_z, yzb, tag):
+                    return None
+                comb_bounds = _product_const_bounds(yzb[0], yzb[1])
             comb_val = (
                 float(m_y.scalar_val) * float(m_z.scalar_val)
                 if m_y.scalar_val is not None and m_z.scalar_val is not None
@@ -1073,7 +1209,13 @@ def build_standard_rules() -> list[RewriteRule]:
             )
             yz = eg.add(
                 ENode("mul", (s["y"], s["z"])),
-                ClassMeta(shape=comb_shape, dtype=m_y.dtype, is_const=True, scalar_val=comb_val),
+                ClassMeta(
+                    shape=comb_shape,
+                    dtype=m_y.dtype,
+                    is_const=True,
+                    scalar_val=comb_val,
+                    const_bounds=comb_bounds,
+                ),
             )
             return eg.add(ENode("mul", (s["x"], yz)), eg.classes[cid].meta)
         return None
@@ -1090,10 +1232,27 @@ def build_standard_rules() -> list[RewriteRule]:
     def _div_const_to_mul(eg: EGraph, cid: int, s: dict[str, int]) -> int | None:
         m_y = eg.classes[s["y"]].meta
         if m_y.is_const and (m_y.scalar_val is None or abs(float(m_y.scalar_val)) > 1e-12):
+            recip_bounds: tuple[float, float, bool] | None = None
             if m_y.scalar_val is not None:
                 tag = _const_float_tag(eg.classes[cid].meta.dtype, m_y.dtype)
                 if _div_recip_refused(float(m_y.scalar_val), tag):
                     return None
+            else:
+                # Tensor-constant path (MKT-1331): refuse when the element
+                # bounds are unknown or some reciprocal could overflow, be
+                # zero, or land subnormal in the target dtype.
+                cbounds = _meta_const_bounds(m_y)
+                if cbounds is None:
+                    return None
+                tag = _const_float_tag(eg.classes[cid].meta.dtype, m_y.dtype)
+                if _div_tensor_const_refused(cbounds, tag):
+                    return None
+                if cbounds[0] not in (0.0, math.inf) and cbounds[1] != math.inf:
+                    recip_bounds = (
+                        1.0 / cbounds[1],
+                        1.0 / cbounds[0],
+                        False,
+                    )
             one = eg.add(
                 ENode("scalar", (), (1.0,)),
                 ClassMeta(shape=(), is_const=True, scalar_val=1.0),
@@ -1101,7 +1260,13 @@ def build_standard_rules() -> list[RewriteRule]:
             inv_val = 1.0 / float(m_y.scalar_val) if m_y.scalar_val is not None else None
             recip = eg.add(
                 ENode("div", (one, s["y"])),
-                ClassMeta(shape=m_y.shape, dtype=m_y.dtype, is_const=True, scalar_val=inv_val),
+                ClassMeta(
+                    shape=m_y.shape,
+                    dtype=m_y.dtype,
+                    is_const=True,
+                    scalar_val=inv_val,
+                    const_bounds=recip_bounds,
+                ),
             )
             return eg.add(ENode("mul", (s["x"], recip)), eg.classes[cid].meta)
         return None
@@ -1121,22 +1286,42 @@ def build_standard_rules() -> list[RewriteRule]:
         mw = eg.classes[s["z"]].meta
         if not (ms.is_const and mw.is_const) or mw.shape is None or len(mw.shape) != 2:
             return None
+        # Tensor-constant guard (MKT-1331): ``s * W`` is materialised in the
+        # target dtype, so refuse when the scale/weight element bounds are
+        # unknown or some scale*weight product could overflow or land
+        # subnormal (the mul tensor guard on the (scale, W) pair).
+        swb = _tensor_bounds_or_none(ms, mw)
+        if swb is None:
+            return None
+        tag = _const_float_tag(eg.classes[cid].meta.dtype, mw.dtype)
+        if _mul_tensor_const_refused(ms, mw, swb, tag):
+            return None
+        scaled_bounds = _product_const_bounds(swb[0], swb[1])
         # Case A: scalar scale s (shape () or (1,))
         if ms.shape in ((), (1,)):
             sw = eg.add(
                 ENode("mul", (s["z"], s["y"])),
-                ClassMeta(shape=mw.shape, dtype=mw.dtype, is_const=True),
+                ClassMeta(
+                    shape=mw.shape, dtype=mw.dtype, is_const=True, const_bounds=scaled_bounds
+                ),
             )
             return eg.add(ENode("matmul", (s["x"], sw)), eg.classes[cid].meta)
         # Case B: per-channel vector scale s of shape (K,) matching X[..., K] and W[K, N]
         if ms.shape is not None and len(ms.shape) == 1 and ms.shape[0] == mw.shape[0]:
             s_col = eg.add(
                 ENode("reshape", (s["y"],), ((ms.shape[0], 1),)),
-                ClassMeta(shape=(ms.shape[0], 1), dtype=ms.dtype, is_const=True),
+                ClassMeta(
+                    shape=(ms.shape[0], 1),
+                    dtype=ms.dtype,
+                    is_const=True,
+                    const_bounds=_meta_const_bounds(ms),
+                ),
             )
             sw = eg.add(
                 ENode("mul", (s_col, s["z"])),
-                ClassMeta(shape=mw.shape, dtype=mw.dtype, is_const=True),
+                ClassMeta(
+                    shape=mw.shape, dtype=mw.dtype, is_const=True, const_bounds=scaled_bounds
+                ),
             )
             return eg.add(ENode("matmul", (s["x"], sw)), eg.classes[cid].meta)
         return None
@@ -1163,6 +1348,7 @@ def build_standard_rules() -> list[RewriteRule]:
                     shape=yz_shape,
                     dtype=my.dtype,
                     is_const=my.is_const and mz.is_const,
+                    const_bounds=_matmul_const_bounds(my, mz, my.shape[1]),
                 ),
             )
             return eg.add(ENode("matmul", (s["x"], yz)), eg.classes[cid].meta)
@@ -1180,6 +1366,7 @@ def build_standard_rules() -> list[RewriteRule]:
                     shape=xy_shape,
                     dtype=mx.dtype,
                     is_const=mx.is_const and my.is_const,
+                    const_bounds=_matmul_const_bounds(mx, my, mx.shape[-1]),
                 ),
             )
             return eg.add(ENode("matmul", (xy, s["z"])), eg.classes[cid].meta)
@@ -1223,6 +1410,7 @@ def build_standard_rules() -> list[RewriteRule]:
                     shape=(ma.shape[0], mb.shape[1]),
                     dtype=ma.dtype,
                     is_const=ma.is_const and mb.is_const,
+                    const_bounds=_matmul_const_bounds(ma, mb, ma.shape[1]),
                 ),
             )
             x_ab = eg.add(
@@ -1232,7 +1420,12 @@ def build_standard_rules() -> list[RewriteRule]:
             # Bias propagation: reshape (K,) -> (1, K) @ (K, N) -> reshape (N,)
             b1_2d = eg.add(
                 ENode("reshape", (s["w"],), ((1, mb1.shape[0]),)),
-                ClassMeta(shape=(1, mb1.shape[0]), dtype=mb1.dtype, is_const=mb1.is_const),
+                ClassMeta(
+                    shape=(1, mb1.shape[0]),
+                    dtype=mb1.dtype,
+                    is_const=mb1.is_const,
+                    const_bounds=_meta_const_bounds(mb1),
+                ),
             )
             b_prod_2d = eg.add(
                 ENode("matmul", (b1_2d, s["z"])),
@@ -1240,6 +1433,7 @@ def build_standard_rules() -> list[RewriteRule]:
                     shape=(1, mb.shape[1]),
                     dtype=mb1.dtype,
                     is_const=mb1.is_const and mb.is_const,
+                    const_bounds=_matmul_const_bounds(mb1, mb, mb1.shape[0]),
                 ),
             )
             b_prod = eg.add(
@@ -1370,6 +1564,16 @@ def build_standard_rules() -> list[RewriteRule]:
         if m_y.scalar_val is not None and m_z.scalar_val is not None:
             tag = _const_float_tag(eg.classes[cid].meta.dtype, m_y.dtype)
             if _add_const_refused(float(m_y.scalar_val), float(m_z.scalar_val), tag):
+                return None
+        else:
+            # Tensor-constant path (MKT-1331): refuse when the element
+            # bounds are unknown or some broadcast sum could overflow the
+            # target dtype (bounded by the sum of the max magnitudes).
+            yzb = _tensor_bounds_or_none(m_y, m_z)
+            if yzb is None:
+                return None
+            tag = _const_float_tag(eg.classes[cid].meta.dtype, m_y.dtype)
+            if _add_tensor_const_refused(yzb, tag):
                 return None
         inner = eg.add(
             ENode("add", (s["y"], s["z"])),

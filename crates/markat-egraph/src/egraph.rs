@@ -156,6 +156,11 @@ pub struct ClassMeta {
     pub is_const: bool,
     /// Scalar literal value, when the class denotes one.
     pub scalar_val: Option<f64>,
+    /// Per-element magnitude bounds of a tensor constant (MKT-1331):
+    /// `(max_abs, min_nonzero_abs, has_zero)`, with `min_nonzero_abs == inf`
+    /// when no element is nonzero and `max_abs == inf` when any element is
+    /// nonfinite. Mirrors `ClassMeta.const_bounds` in `core.py`.
+    pub const_bounds: Option<(f64, f64, bool)>,
 }
 
 impl ClassMeta {
@@ -176,6 +181,21 @@ impl ClassMeta {
         }
         if self.scalar_val.is_none() && other.scalar_val.is_some() {
             self.scalar_val = other.scalar_val;
+        }
+        // Bounds describe the union of both classes' constant elements:
+        // two known summaries combine conservatively, a lone one is kept.
+        // Mirrors `ClassMeta.merge_from` in `core.py`.
+        if let Some(other_bounds) = other.const_bounds {
+            match self.const_bounds {
+                None => self.const_bounds = Some(other_bounds),
+                Some((max_abs, min_nonzero, has_zero)) => {
+                    self.const_bounds = Some((
+                        max_abs.max(other_bounds.0),
+                        min_nonzero.min(other_bounds.1),
+                        has_zero || other_bounds.2,
+                    ));
+                }
+            }
         }
     }
 }
@@ -338,6 +358,46 @@ impl EGraph {
     /// constant propagation for pure operators with constant children.
     pub fn add(&mut self, node: ENode, meta: Option<ClassMeta>) -> usize {
         let canonical = node.canonicalize(|arg| self.uf.find(arg));
+        // Element-preserving ops inherit the operand's magnitude bounds
+        // (MKT-1331). Mirrors `EGraph.add` in the reference engine.
+        let mut meta = meta;
+        if let Some(meta_ref) = meta.as_mut() {
+            if meta_ref.const_bounds.is_none()
+                && canonical.args.len() == 1
+                && matches!(
+                    canonical.op.as_str(),
+                    "reshape"
+                        | "permute"
+                        | "transpose"
+                        | "flatten"
+                        | "unflatten"
+                        | "unsqueeze"
+                        | "squeeze"
+                        | "layout"
+                        | "contiguous"
+                        | "neg"
+                )
+            {
+                let child_root = self.uf.find(canonical.args[0]);
+                if let Some(child) = self.classes[child_root].as_ref() {
+                    meta_ref.const_bounds = match child.meta.scalar_val {
+                        Some(value) => {
+                            let magnitude = value.abs();
+                            Some((
+                                magnitude,
+                                if magnitude > 0.0 {
+                                    magnitude
+                                } else {
+                                    f64::INFINITY
+                                },
+                                magnitude == 0.0,
+                            ))
+                        }
+                        None => child.meta.const_bounds,
+                    };
+                }
+            }
+        }
         if let Some(&existing) = self.hashcons.get(&canonical) {
             let cid = self.uf.find(existing);
             if let Some(meta) = meta {

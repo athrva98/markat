@@ -251,6 +251,28 @@ All notable changes to Markat are documented here. This project follows
   structure in CI with measured parity pins.
 
 ### Fixed
+- MKT-1331 (MKT-1309 item 4): tensor-constant folds in the e-graph now
+  carry per-element bounds. `mul_const_assoc`, `add_const_assoc`,
+  `div_const_to_mul_recip` and `absorb_scale_into_matmul` previously
+  skipped every numeric guard when a constant was a tensor
+  (`scalar_val` is `None`): a subnormal/overflowing product element, an
+  overflowing sum element, a subnormal/overflowing reciprocal element,
+  or an overflowing/subnormal scale*weight element folded to a different
+  result than sequential eager evaluation (measured on CPU torch:
+  f32 subnormal product 1.91% relative, bf16 7.98%; overflow products and
+  sums finite-vs-inf in f32/f16/bf16/f64; bf16 subnormal reciprocal
+  0.51%; absorb scale*weight overflow finite-vs-inf and subnormal
+  product 1.9% in f32). The lifter now summarises each lifted tensor
+  constant as `(max_abs, min_nonzero_abs, has_zero)` on
+  `ClassMeta.const_bounds` (mirrored through the Rust engine and the
+  bridge), element-preserving ops and matmul-of-constants results
+  propagate sound bounds, and the four rules refuse a fold when the
+  bounds are unknown or some broadcast element could cross the boundary
+  (products/sums/reciprocals exactly at the dtype boundary still fire).
+  Both engines mirror the guards; equivalence scenarios pin refusal,
+  boundary firing, and unknown-bounds decline per op. Corpus saturation
+  counts for the four rules are unchanged (add_const_assoc 2, others 0);
+  `compile_time_const_eval` is a separate path and is untouched.
 - MKT-1317: `tensorrt_thor()` now admits the FP16 scheme, mirroring
   `tensorrt_orin()`. Thor's `conv_dtypes`/`matmul_dtypes` already declared
   `torch.float16`, but `allowed_schemes` omitted `QuantScheme.FP16`, so the
