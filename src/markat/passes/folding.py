@@ -516,14 +516,16 @@ def _fold_per_channel_affine(
 def _register_fused_tensor(
     gm: fx.GraphModule, before_node: fx.Node, prefix: str, tensor: torch.Tensor
 ) -> fx.Node:
-    """Register a fresh buffer for a fused weight/bias without mutating existing storage."""
+    """Register a fresh parameter for a fused weight/bias without mutating existing storage."""
     idx = 0
     while hasattr(gm, f"{prefix}_{idx}"):
         idx += 1
-    bname = f"{prefix}_{idx}"
-    gm.register_buffer(bname, tensor.detach().clone().contiguous())
+    pname = f"{prefix}_{idx}"
+    gm.register_parameter(
+        pname, nn.Parameter(tensor.detach().clone().contiguous(), requires_grad=False)
+    )
     with gm.graph.inserting_before(before_node):
-        attr_node = gm.graph.get_attr(bname)
+        attr_node = gm.graph.get_attr(pname)
         attr_node.meta["markat_shape"] = tuple(tensor.shape)
         attr_node.meta["markat_dtype"] = tensor.dtype
         attr_node.meta["is_static_const"] = True
@@ -533,7 +535,13 @@ def _register_fused_tensor(
 def _replace_func_weight_bias(
     gm: fx.GraphModule, node: fx.Node, fused_w: torch.Tensor, fused_b: torch.Tensor
 ) -> None:
-    """Point a functional linear/conv call at fresh fused weight and bias buffers."""
+    """Point a functional linear/conv call at fresh fused weight and bias parameters."""
+    if "orig_module_name" not in node.meta and len(node.args) >= 2:
+        orig_w = node.args[1]
+        if isinstance(orig_w, fx.Node) and orig_w.op == "get_attr":
+            target_str = str(orig_w.target)
+            if target_str.endswith(".weight"):
+                node.meta["orig_module_name"] = target_str[: -len(".weight")]
     w_attr = _register_fused_tensor(gm, node, "_markat_fused_weight", fused_w)
     b_attr = _register_fused_tensor(gm, node, "_markat_fused_bias", fused_b)
     new_args = list(node.args)
