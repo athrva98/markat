@@ -22,15 +22,38 @@ reason, and keep their diagnostic.
 from __future__ import annotations
 
 import math
+import operator
+from types import SimpleNamespace
 from typing import Literal
 
 import torch
+import torch.fx as fx
 import torch.nn as nn
 import torch.nn.functional as F
 
 import markat
 from markat.config import AlgebraicConfig, QuantizationConfig, SimplificationConfig, StructuralConfig
-from markat.structure.specializer import _diagnose_unlowered_idioms
+from markat.structure.specializer import (
+    _bounds_equal,
+    _cast_target_dtype,
+    _concrete_last_dim,
+    _count_eager_attention_idioms,
+    _count_rope_idioms,
+    _diagnose_unlowered_idioms,
+    _dim_is_last,
+    _dims_equal,
+    _evaluate_rmsnorm_chain,
+    _expand_in_tensor_chain,
+    _find_decomposed_rmsnorm_chains,
+    _idiom_node_rank,
+    _idiom_structural_key,
+    _last_two_transpose_input,
+    _mean_dim_is_last,
+    _node_dtype,
+    _node_shape,
+    _rmsnorm_weight_mul,
+    _slice_info,
+)
 
 EAGER_RULE = "eager_attention_idiom_unlowered"
 RMSNORM_RULE = "rmsnorm_decomposed_idiom_unlowered"
@@ -1101,3 +1124,1071 @@ def test_diagnostics_also_fire_under_default_config() -> None:
     assert len(_by_rule(report, EAGER_RULE)) == 1
     with torch.no_grad():
         assert torch.allclose(model(*inputs), gm(*inputs), atol=1e-5)
+
+
+# ---------------------------------------------------------------------------
+# MKT-1326 coverage pins: detector boundary/helper branches and the
+# remaining recognizer decline gates. Each test asserts the detector's
+# count, the recognizer's event (rewrite/decline reason), or the helper's
+# exact return value for the boundary input -- never mere reachability.
+# ---------------------------------------------------------------------------
+
+
+def _fx_placeholder(graph: fx.Graph, name: str, meta: dict | None = None) -> fx.Node:
+    node = graph.create_node("placeholder", name, args=(), name=name)
+    if meta:
+        node.meta.update(meta)
+    return node
+
+
+def _fx_method(graph: fx.Graph, name: str, args, kwargs: dict | None = None) -> fx.Node:
+    return graph.create_node("call_method", name, args=args, kwargs=kwargs or {})
+
+
+def _fx_function(graph: fx.Graph, target, args, kwargs: dict | None = None) -> fx.Node:
+    return graph.create_node("call_function", target, args=args, kwargs=kwargs or {})
+
+
+class _EagerTransposeKwargsAttention(nn.Module):
+    """Eager GQA chain whose K transpose is spelled with dim0/dim1 kwargs."""
+
+    def _repeat_kv(self, x: torch.Tensor) -> torch.Tensor:
+        batch, heads, seq, dim = x.shape
+        return x[:, :, None, :, :].expand(batch, heads, 2, seq, dim).reshape(batch, heads * 2, seq, dim)
+
+    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        k_rep = self._repeat_kv(k)
+        v_rep = self._repeat_kv(v)
+        scores = torch.matmul(q.float(), k_rep.float().transpose(dim0=2, dim1=3)) / math.sqrt(q.shape[-1])
+        scores = torch.where(mask, scores, torch.full_like(scores, float("-inf")))
+        attn = torch.softmax(scores, dim=-1)
+        return torch.matmul(attn.to(v.dtype), v_rep)
+
+
+class _EagerPermuteWhereAttention(nn.Module):
+    """Eager chain with permute-K but a where mask and softmax dim=-1 (raw scan)."""
+
+    def _repeat_kv(self, x: torch.Tensor) -> torch.Tensor:
+        batch, heads, seq, dim = x.shape
+        return x[:, :, None, :, :].expand(batch, heads, 2, seq, dim).reshape(batch, heads * 2, seq, dim)
+
+    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        k_rep = self._repeat_kv(k)
+        v_rep = self._repeat_kv(v)
+        scores = torch.matmul(q.float(), k_rep.float().permute(0, 1, 3, 2))
+        scores = torch.where(mask, scores, torch.full_like(scores, float("-inf")))
+        attn = torch.softmax(scores, dim=-1)
+        return torch.matmul(attn.to(v.dtype), v_rep)
+
+
+class _EagerWrongTransposeAttention(nn.Module):
+    """QK matmul whose K layout op swaps batch/heads, not the last two axes."""
+
+    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        batch, heads, seq, dim = k.shape
+        k_rep = k[:, :, None, :, :].expand(batch, heads, 2, seq, dim).reshape(batch, heads * 2, seq, dim)
+        scores = torch.matmul(q.float(), k_rep.float().transpose(0, 1)) / math.sqrt(q.shape[-1])
+        scores = torch.where(mask, scores, torch.full_like(scores, float("-inf")))
+        attn = torch.softmax(scores, dim=-1)
+        return torch.matmul(attn.to(v.dtype), v)
+
+
+class _EagerSoftmaxNodeDimAttention(nn.Module):
+    """Eager chain whose softmax dim is a computed (node) value, not a constant."""
+
+    def _repeat_kv(self, x: torch.Tensor) -> torch.Tensor:
+        batch, heads, seq, dim = x.shape
+        return x[:, :, None, :, :].expand(batch, heads, 2, seq, dim).reshape(batch, heads * 2, seq, dim)
+
+    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        k_rep = self._repeat_kv(k)
+        v_rep = self._repeat_kv(v)
+        scores = torch.matmul(q.float(), k_rep.float().transpose(2, 3)) / math.sqrt(q.shape[-1])
+        scores = torch.where(mask, scores, torch.full_like(scores, float("-inf")))
+        attn = torch.softmax(scores, dim=q.shape[0])
+        return torch.matmul(attn.to(v.dtype), v_rep)
+
+
+def test_transpose_kwargs_and_raw_permute_spellings_count_eager_attention() -> None:
+    """Kwargs transpose and (shape-metadata-free) permute spellings still count.
+
+    The kwargs form exercises the dim0/dim1-kwargs unpacking; the raw permute
+    scan has no propagated rank, so the matcher must fall back to the literal
+    (0, 1, 3, 2) dims. Both are complete eager chains and count exactly once.
+    """
+    from markat.frontend.ingest import ingest_model
+
+    torch.manual_seed(1400)
+    for model in (_EagerTransposeKwargsAttention().eval(), _EagerPermuteWhereAttention().eval()):
+        inputs = _attn_inputs()
+        gm = ingest_model(model, example_inputs=inputs, frontend="auto")
+        events = _diagnose_unlowered_idioms(gm)
+        assert [event.rule_name for event in events] == [EAGER_RULE], type(model).__name__
+        assert "1 eager-attention occurrence(s)" in events[0].description, type(model).__name__
+        with torch.no_grad():
+            assert torch.allclose(model(*inputs), gm(*inputs), atol=1e-6)
+
+
+def test_last_two_transpose_input_accepts_only_last_two_axis_swaps() -> None:
+    """Boundary pins for the transpose/permute input matcher (node identity)."""
+    graph = fx.Graph()
+    ranked = _fx_placeholder(graph, "ranked", {"markat_shape": (2, 4, 8, 16)})
+    plain = _fx_placeholder(graph, "plain")
+
+    # Kwargs spelling and tuple-dims permute spelling both resolve to the input.
+    kw_transpose = _fx_method(graph, "transpose", (ranked,), {"dim0": -2, "dim1": -1})
+    assert _last_two_transpose_input(kw_transpose) is ranked
+    tuple_permute = _fx_method(graph, "permute", (plain, (0, 1, -1, -2)))
+    assert _last_two_transpose_input(tuple_permute) is plain
+    flat_permute = _fx_method(graph, "permute", (plain, 0, 1, 3, 2))
+    assert _last_two_transpose_input(flat_permute) is plain
+
+    # Invalid operand shapes/dims are rejected, never guessed.
+    assert _last_two_transpose_input(42) is None
+    assert _last_two_transpose_input(_fx_method(graph, "transpose", ())) is None
+    assert _last_two_transpose_input(_fx_method(graph, "transpose", (ranked, "2", 3))) is None
+    assert _last_two_transpose_input(_fx_method(graph, "transpose", (ranked, True, 3))) is None
+    assert _last_two_transpose_input(_fx_method(graph, "permute", ())) is None
+    assert _last_two_transpose_input(_fx_method(graph, "permute", (ranked, 0, 1, "bad", 2))) is None
+
+    # A swap of any other pair (rank known or unknown) is not a last-two swap.
+    assert _last_two_transpose_input(_fx_method(graph, "permute", (ranked, 0, 1, 2, 3))) is None
+    assert _last_two_transpose_input(_fx_method(graph, "permute", (plain, 0, 2, 1, 3))) is None
+    assert _last_two_transpose_input(_fx_method(graph, "transpose", (ranked, 0, 1))) is None
+
+
+def test_idiom_metadata_falls_back_to_tensor_meta_then_val() -> None:
+    """Rank/dtype/shape readers use markat_shape, then tensor_meta, then val."""
+    graph = fx.Graph()
+    val_node = _fx_placeholder(graph, "val_node", {"val": torch.randn(2, 8, 16).half()})
+    assert _idiom_node_rank(val_node) == 3
+    assert _node_dtype(val_node) == torch.float16
+    assert _node_shape(val_node) == (2, 8, 16)
+    assert _concrete_last_dim(val_node) == 16
+
+    meta_node = _fx_placeholder(
+        graph,
+        "meta_node",
+        {"tensor_meta": SimpleNamespace(shape=(4, 5), dtype=torch.float64)},
+    )
+    assert _idiom_node_rank(meta_node) == 2
+    assert _node_dtype(meta_node) == torch.float64
+    assert _node_shape(meta_node) == (4, 5)
+    assert _concrete_last_dim(meta_node) == 5
+
+    bare_node = _fx_placeholder(graph, "bare_node")
+    assert _idiom_node_rank(bare_node) is None
+    assert _node_dtype(bare_node) is None
+    assert _node_shape(bare_node) is None
+    assert _concrete_last_dim(bare_node) is None
+
+
+def test_cast_target_dtype_reads_each_to_spelling() -> None:
+    """Static cast dtype: simple methods, positional dtype, dtype kwarg, fallback."""
+    graph = fx.Graph()
+    x = _fx_placeholder(graph, "x")
+    assert _cast_target_dtype(_fx_method(graph, "float", (x,))) == torch.float32
+    assert _cast_target_dtype(_fx_method(graph, "to", (x, torch.float32))) == torch.float32
+    assert _cast_target_dtype(_fx_method(graph, "to", (x,), {"dtype": torch.float64})) == torch.float64
+    # Serialized _to_copy-style node carrying its dtype among the kwargs values.
+    fallback = _fx_method(graph, "_to_copy", (x,), {"dtype": None, "target_dtype": torch.float16})
+    assert _cast_target_dtype(fallback) == torch.float16
+    # A device-only cast proves no dtype statically.
+    assert _cast_target_dtype(_fx_method(graph, "to", (x, "cpu"), {"device": "cpu"})) is None
+
+
+def test_expand_chain_walks_layouts_and_ignores_repeated_operands() -> None:
+    """kv-expand detection sees through layouts/cats and tolerates reused nodes."""
+    graph = fx.Graph()
+    x = _fx_placeholder(graph, "x")
+    expanded = _fx_method(graph, "expand", (x, (2, 4, 8, 16)))
+    reshaped = _fx_method(graph, "reshape", (expanded, (32, 8, 16)))
+    assert _expand_in_tensor_chain(reshaped) is True
+
+    plain = _fx_method(graph, "reshape", (x, (32, 16)))
+    cat = _fx_function(graph, torch.cat, ([plain, plain],), {"dim": 0})
+    assert _expand_in_tensor_chain(cat) is False
+    assert _expand_in_tensor_chain(42) is False
+
+
+def test_slice_info_and_dim_helpers_reject_malformed_slices() -> None:
+    """Slice geometry helpers return None/False for non-slice and non-last forms."""
+    graph = fx.Graph()
+    x = _fx_placeholder(graph, "x", {"markat_shape": (2, 4, 8, 16)})
+    assert _slice_info(None) is None
+    assert _slice_info(x) is None
+    assert _slice_info(_fx_function(graph, operator.add, (x, x))) is None
+
+    indexed = _fx_function(graph, operator.getitem, (x, (Ellipsis, 0, slice(None, 8))))
+    assert _slice_info(indexed) is None
+    valid = _fx_function(graph, operator.getitem, (x, (Ellipsis, slice(0, 8))))
+    info = _slice_info(valid)
+    assert info is not None
+    assert info.base is x and info.start == 0 and info.end == 8 and info.step == 1
+
+    assert _dim_is_last(0, x) is False
+    assert _dim_is_last(3, x) is True
+    assert _dim_is_last(-1, x) is True
+    assert _dim_is_last(None, x) is False
+    assert _dim_is_last(x, x) is False
+    assert _dims_equal(None, None, x) is True
+    assert _dims_equal(None, -1, x) is False
+    assert _dims_equal(x, x, x) is True
+
+
+def test_structural_key_equates_recomputed_bounds_at_any_depth() -> None:
+    """Distinct-but-identical bound expressions compare equal; different ones do not."""
+    graph = fx.Graph()
+    x = _fx_placeholder(graph, "x")
+
+    def bound(end: int) -> fx.Node:
+        sliced = _fx_function(graph, operator.getitem, (x, (Ellipsis, slice(None, end))))
+        return _fx_function(graph, operator.add, (sliced, 0))
+
+    left, right, other = bound(8), bound(8), bound(9)
+    assert _bounds_equal(left, right) is True
+    assert _idiom_structural_key(left) == _idiom_structural_key(right)
+    assert _bounds_equal(left, other) is False
+    assert _idiom_structural_key(left) != _idiom_structural_key(other)
+    assert _bounds_equal(left, 8) is False
+    assert _bounds_equal(8, 8) is True
+
+    def deep_bound() -> fx.Node:
+        node = bound(8)
+        for _ in range(12):
+            node = _fx_function(graph, operator.add, (node, 0))
+        return node
+
+    assert _bounds_equal(deep_bound(), deep_bound()) is True
+
+
+def test_eager_attention_rejects_wrong_transpose_and_node_softmax_dim() -> None:
+    """Near-miss eager chains (wrong K axes / non-constant softmax dim) count zero."""
+    from markat.frontend.ingest import ingest_model
+
+    torch.manual_seed(1401)
+    wrong_t = _EagerWrongTransposeAttention().eval()
+    square_inputs = (
+        torch.randn(2, 2, 16, 16),
+        torch.randn(2, 1, 16, 16),
+        torch.randn(2, 1, 16, 16),
+        torch.rand(2, 2, 16, 16) > 0.5,
+    )
+    gm = ingest_model(wrong_t, example_inputs=square_inputs, frontend="auto")
+    assert _count_eager_attention_idioms(list(gm.graph.nodes)) == 0
+    assert _diagnose_unlowered_idioms(gm) == []
+    with torch.no_grad():
+        assert torch.allclose(wrong_t(*square_inputs), gm(*square_inputs), atol=1e-6)
+
+    node_dim = _EagerSoftmaxNodeDimAttention().eval()
+    inputs = _attn_inputs()
+    gm = ingest_model(node_dim, example_inputs=inputs, frontend="auto")
+    assert _count_eager_attention_idioms(list(gm.graph.nodes)) == 0
+    assert _diagnose_unlowered_idioms(gm) == []
+    with torch.no_grad():
+        assert torch.allclose(node_dim(*inputs), gm(*inputs), atol=1e-6)
+
+
+def test_eager_softmax_without_tensor_input_is_not_counted() -> None:
+    """A softmax node whose input is not a tensor node cannot complete a chain."""
+    from markat.frontend.ingest import ingest_model
+
+    model = _EagerGQAAttention().eval()
+    gm = ingest_model(model, example_inputs=_attn_inputs(), frontend="auto")
+    assert _count_eager_attention_idioms(list(gm.graph.nodes)) == 1
+    softmax_node = next(node for node in gm.graph.nodes if _idiom_softmax_name(node))
+    softmax_node.args = (2.0, -1)
+    assert _count_eager_attention_idioms(list(gm.graph.nodes)) == 0
+    assert _diagnose_unlowered_idioms(gm) == []
+
+
+def _idiom_softmax_name(node: fx.Node) -> bool:
+    return getattr(node.target, "__name__", str(node.target)) == "softmax"
+
+
+class _RMSNormToDtypeArgs(nn.Module):
+    """Gemma chain with the fp32 upcast spelled ``x.to(torch.float32)``."""
+
+    def __init__(self, dim: int = 16) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.randn(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        xf = x.to(torch.float32)
+        mean_square = xf.pow(2).mean(dim=-1, keepdim=True)
+        return (self.weight * (xf * torch.rsqrt(mean_square + 1e-6))).to(x.dtype)
+
+
+class _RMSNormToDtypeKwarg(nn.Module):
+    """Same chain with the upcast spelled ``x.to(dtype=torch.float32)``."""
+
+    def __init__(self, dim: int = 16) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.randn(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        xf = x.to(dtype=torch.float32)
+        mean_square = xf.pow(2).mean(dim=-1, keepdim=True)
+        return (self.weight * (xf * torch.rsqrt(mean_square + 1e-6))).to(x.dtype)
+
+
+class _RMSNormTensorScaleReciprocal(nn.Module):
+    """``x * (scale_tensor * reciprocal(sqrt(...)))``: inverse scale is a tensor."""
+
+    def __init__(self, dim: int = 16) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.randn(dim))
+
+    def forward(self, x: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+        mean_square = (x * x).mean(dim=-1, keepdim=True)
+        return x * (scale * torch.reciprocal(torch.sqrt(mean_square + 1e-6))) * self.weight
+
+
+class _RMSNormScalarReciprocalMul(nn.Module):
+    """``x * (1.0 * reciprocal(sqrt(...)))``: scalar-wrapped reciprocal spelling."""
+
+    def __init__(self, dim: int = 16) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.randn(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        mean_square = (x * x).mean(dim=-1, keepdim=True)
+        return x * (1.0 * torch.reciprocal(torch.sqrt(mean_square + 1e-6))) * self.weight
+
+
+class _RMSNormScalarDownstream(nn.Module):
+    """Normalized tensor scaled by a scalar afterwards: not a gamma multiply."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        xf = x.float()
+        mean_square = xf.pow(2).mean(dim=-1, keepdim=True)
+        return ((xf * torch.rsqrt(mean_square + 1e-6)) * 2.0).to(x.dtype)
+
+
+class _RMSNormBaseAgainDownstream(nn.Module):
+    """Normalized tensor multiplied by the base again before the gamma multiply."""
+
+    def __init__(self, dim: int = 16) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.randn(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        xf = x.float()
+        mean_square = xf.pow(2).mean(dim=-1, keepdim=True)
+        return (((xf * torch.rsqrt(mean_square + 1e-6)) * xf) * self.weight).to(x.dtype)
+
+
+class _RMSNormDeepCastPath(nn.Module):
+    """Five fp32 casts between the multiply-back and the gamma multiply."""
+
+    def __init__(self, dim: int = 16) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.randn(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        xf = x.float()
+        mean_square = xf.pow(2).mean(dim=-1, keepdim=True)
+        normalized = xf * torch.rsqrt(mean_square + 1e-6)
+        return normalized.float().float().float().float().float() * self.weight
+
+
+class _RMSNormTwoGammas(nn.Module):
+    """Normalized tensor feeds two different gamma multiplies."""
+
+    def __init__(self, dim: int = 16) -> None:
+        super().__init__()
+        self.weight_a = nn.Parameter(torch.randn(dim))
+        self.weight_b = nn.Parameter(torch.randn(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        xf = x.float()
+        mean_square = xf.pow(2).mean(dim=-1, keepdim=True)
+        normalized = xf * torch.rsqrt(mean_square + 1e-6)
+        return (normalized * self.weight_a + normalized * self.weight_b).to(x.dtype)
+
+
+class _RMSNormMeanExtraConsumer(nn.Module):
+    """Mean-of-squares also feeds the output add, outside the chain."""
+
+    def __init__(self, dim: int = 16) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.randn(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        xf = x.float()
+        mean_square = xf.pow(2).mean(dim=-1, keepdim=True)
+        normalized = xf * torch.rsqrt(mean_square + 1e-6)
+        return (normalized * self.weight + mean_square).to(x.dtype)
+
+
+class _RMSNormMixedCastBase(nn.Module):
+    """Base cast chain ``double().float()``: mixed cast dtypes along one chain."""
+
+    def __init__(self, dim: int = 16) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.randn(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        xf = x.double().float()
+        mean_square = xf.pow(2).mean(dim=-1, keepdim=True)
+        return (self.weight * (xf * torch.rsqrt(mean_square + 1e-6))).to(x.dtype)
+
+
+class _RMSNormDoubleBase(nn.Module):
+    """Chain explicitly computing in fp64 via a ``.double()`` base cast."""
+
+    def __init__(self, dim: int = 16) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.randn(dim, dtype=torch.float64))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        xf = x.double()
+        mean_square = xf.pow(2).mean(dim=-1, keepdim=True)
+        return (self.weight * (xf * torch.rsqrt(mean_square + 1e-6))).to(x.dtype)
+
+
+class _RMSNormJunctionCast(nn.Module):
+    """Lossy ``half().float()`` junction cast between the square and the mean."""
+
+    def __init__(self, dim: int = 16) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.randn(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        xf = x.float()
+        mean_square = xf.pow(2).half().float().mean(dim=-1, keepdim=True)
+        return (self.weight * (xf * torch.rsqrt(mean_square + 1e-6))).to(x.dtype)
+
+
+class _RMSNormSquareHalfCast(nn.Module):
+    """Squared operand cast to fp16 while the multiply-back operand is fp32."""
+
+    def __init__(self, dim: int = 16) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.randn(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        xf = x.float()
+        mean_square = x.half().pow(2).mean(dim=-1, keepdim=True)
+        return (self.weight * (xf * torch.rsqrt(mean_square + 1e-6))).to(x.dtype)
+
+
+class _RMSNormSquareRaw(nn.Module):
+    """Square over the raw input; multiply-back over the fp32 cast of it."""
+
+    def __init__(self, dim: int = 16) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.randn(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        xf = x.float()
+        mean_square = (x * x).mean(dim=-1, keepdim=True)
+        return (self.weight * (xf * torch.rsqrt(mean_square + 1e-6))).to(x.dtype)
+
+
+class _RMSNormDirectGamma(nn.Module):
+    """Gamma supplied directly as an input tensor (placeholder node)."""
+
+    def forward(self, x: torch.Tensor, gamma: torch.Tensor) -> torch.Tensor:
+        xf = x.float()
+        mean_square = xf.pow(2).mean(dim=-1, keepdim=True)
+        return (gamma * (xf * torch.rsqrt(mean_square + 1e-6))).to(x.dtype)
+
+
+class _RMSNormGammaHalfCast(nn.Module):
+    """Gamma operand cast to fp16 before the multiply."""
+
+    def forward(self, x: torch.Tensor, gamma: torch.Tensor) -> torch.Tensor:
+        xf = x.float()
+        mean_square = xf.pow(2).mean(dim=-1, keepdim=True)
+        return ((xf * torch.rsqrt(mean_square + 1e-6)) * gamma.half()).to(x.dtype)
+
+
+class _RMSNormUnitGamma(nn.Module):
+    """Gamma stored with shape (1,): broadcasts, but is not a last-dim gamma."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.randn(1))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        xf = x.float()
+        mean_square = xf.pow(2).mean(dim=-1, keepdim=True)
+        return (self.weight * (xf * torch.rsqrt(mean_square + 1e-6))).to(x.dtype)
+
+
+class _RMSNormMeanTupleDim(nn.Module):
+    """Mean over a dim tuple: not a single last-dim reduction."""
+
+    def __init__(self, dim: int = 16) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.randn(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        mean_square = (x * x).mean(dim=(0, -1), keepdim=True)
+        return x * torch.rsqrt(mean_square + 1e-6) * self.weight
+
+
+class _RMSNormMeanNodeDim(nn.Module):
+    """Mean dim computed from the input shape: not a provable constant."""
+
+    def __init__(self, dim: int = 16) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.randn(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        mean_square = (x * x).mean(dim=x.shape[0], keepdim=True)
+        return x * torch.rsqrt(mean_square + 1e-6) * self.weight
+
+
+class _RMSNormDistinctSquare(nn.Module):
+    """Mean of a product of two different tensors: not a square."""
+
+    def __init__(self, dim: int = 16) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.randn(dim))
+
+    def forward(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        mean_square = (x.abs() * y).mean(dim=-1, keepdim=True)
+        return x * torch.rsqrt(mean_square + 1e-6) * self.weight
+
+
+class _RMSNormTensorEpsScaledMean(nn.Module):
+    """Tensor eps added to a scaled mean: neither add operand strips to the mean."""
+
+    def __init__(self, dim: int = 16) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.randn(dim))
+        self.register_buffer("eps", torch.tensor(1e-6))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        mean_square = (x * x).mean(dim=-1, keepdim=True) * 2.0
+        return x * torch.rsqrt(mean_square + self.eps) * self.weight
+
+
+class _RMSNormBoolEps(nn.Module):
+    """Bool eps addend: not a scalar-constant eps the fused op can carry."""
+
+    def __init__(self, dim: int = 16) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.randn(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        mean_square = (x * x).mean(dim=-1, keepdim=True)
+        return x * torch.rsqrt(mean_square + True) * self.weight
+
+
+def _assert_rmsnorm_declined(report, fragment: str) -> None:
+    declines = _by_rule(report, RMSNORM_DECLINE_RULE)
+    assert len(declines) == 1, fragment
+    assert fragment in declines[0].description, fragment
+    assert _by_rule(report, RMSNORM_REWRITE_RULE) == [], fragment
+    assert len(_by_rule(report, RMSNORM_RULE)) == 1, fragment
+
+
+def test_rmsnorm_to_dtype_spellings_rewrite_to_fused() -> None:
+    """``.to(dtype)`` upcasts (positional, kwarg, export) rewrite like ``.float()``."""
+    torch.manual_seed(1402)
+    x = torch.randn(2, 8, 16)
+    cases = (
+        (_RMSNormToDtypeArgs().eval(), "auto"),
+        (_RMSNormToDtypeKwarg().eval(), "auto"),
+        (_RMSNormToDtypeArgs().eval(), "export"),
+    )
+    for model, frontend in cases:
+        gm, report = markat.simplify(model, example_inputs=(x,), config=_struct_only_config(frontend))
+        assert len(_by_rule(report, RMSNORM_REWRITE_RULE)) == 1, frontend
+        assert _by_rule(report, RMSNORM_RULE) == [], frontend
+        assert len(_fused_rmsnorm_nodes(gm)) == 1, frontend
+        with torch.no_grad():
+            assert torch.allclose(model(x), gm(x), atol=1e-6), frontend
+
+
+def test_rmsnorm_reciprocal_mul_spellings_scale_gate() -> None:
+    """Tensor inverse scale declines; a scalar 1.0 reciprocal-mul rewrites."""
+    torch.manual_seed(1403)
+    x = torch.randn(2, 8, 16)
+
+    model = _RMSNormTensorScaleReciprocal().eval()
+    scale = torch.tensor(2.0)
+    gm, report = markat.simplify(model, example_inputs=(x, scale), config=_struct_only_config())
+    _assert_rmsnorm_declined(report, "inverse-RMS scale is not 1.0")
+    assert _fused_rmsnorm_nodes(gm) == []
+    with torch.no_grad():
+        assert torch.equal(model(x, scale), gm(x, scale))
+
+    model = _RMSNormScalarReciprocalMul().eval()
+    gm, report = markat.simplify(model, example_inputs=(x,), config=_struct_only_config())
+    assert len(_by_rule(report, RMSNORM_REWRITE_RULE)) == 1
+    assert len(_fused_rmsnorm_nodes(gm)) == 1
+    with torch.no_grad():
+        assert torch.allclose(model(x), gm(x), atol=1e-6)
+
+
+def test_rmsnorm_scalar_and_base_downstream_multiplies_stay_weightless() -> None:
+    """Scalar/base downstream multiplies are not gammas: fused weight stays None."""
+    torch.manual_seed(1404)
+    x = torch.randn(2, 8, 16)
+    for model in (_RMSNormScalarDownstream().eval(), _RMSNormBaseAgainDownstream().eval()):
+        gm, report = markat.simplify(model, example_inputs=(x,), config=_struct_only_config())
+        assert len(_by_rule(report, RMSNORM_REWRITE_RULE)) == 1, type(model).__name__
+        fused = _fused_rmsnorm_nodes(gm)
+        assert len(fused) == 1, type(model).__name__
+        assert fused[0].args[2] is None, type(model).__name__
+        with torch.no_grad():
+            assert torch.allclose(model(x), gm(x), atol=1e-6), type(model).__name__
+
+
+def test_rmsnorm_deep_cast_path_rewrites_with_weight_none() -> None:
+    """A cast path longer than the gamma search depth leaves the gamma downstream."""
+    torch.manual_seed(1405)
+    model = _RMSNormDeepCastPath().eval()
+    x = torch.randn(2, 8, 16)
+    gm, report = markat.simplify(model, example_inputs=(x,), config=_struct_only_config())
+    assert len(_by_rule(report, RMSNORM_REWRITE_RULE)) == 1
+    fused = _fused_rmsnorm_nodes(gm)
+    assert len(fused) == 1
+    assert fused[0].args[2] is None
+    with torch.no_grad():
+        assert torch.allclose(model(x), gm(x), atol=1e-6)
+
+
+def test_rmsnorm_multiple_gamma_candidates_decline() -> None:
+    """Two gamma multiplies of one normalized tensor: ambiguous, must decline."""
+    torch.manual_seed(1406)
+    model = _RMSNormTwoGammas().eval()
+    x = torch.randn(2, 8, 16)
+    gm, report = markat.simplify(model, example_inputs=(x,), config=_struct_only_config())
+    _assert_rmsnorm_declined(report, "multiple candidate gamma multiplies")
+    assert _fused_rmsnorm_nodes(gm) == []
+    with torch.no_grad():
+        assert torch.equal(model(x), gm(x))
+
+
+def test_rmsnorm_mean_extra_consumer_declines() -> None:
+    """An internal chain node (the mean) with an outside consumer declines."""
+    torch.manual_seed(1407)
+    model = _RMSNormMeanExtraConsumer().eval()
+    x = torch.randn(2, 8, 16)
+    gm, report = markat.simplify(model, example_inputs=(x,), config=_struct_only_config())
+    _assert_rmsnorm_declined(report, "intermediate node mean has consumers outside")
+    assert _fused_rmsnorm_nodes(gm) == []
+    with torch.no_grad():
+        assert torch.equal(model(x), gm(x))
+
+
+def test_rmsnorm_cast_chain_gates_decline() -> None:
+    """Mixed base casts, fp64 compute, and a lossy junction cast each decline."""
+    torch.manual_seed(1408)
+    mixed = _RMSNormMixedCastBase().eval()
+    double = _RMSNormDoubleBase().eval()
+    junction = _RMSNormJunctionCast().eval()
+    cases = (
+        (mixed, torch.randn(2, 8, 16), "not provably constant"),
+        (double, torch.randn(2, 8, 16, dtype=torch.float64), "explicitly computes in torch.float64"),
+        (junction, torch.randn(2, 8, 16), "junction cast"),
+    )
+    for model, example, fragment in cases:
+        gm, report = markat.simplify(model, example_inputs=(example,), config=_struct_only_config())
+        _assert_rmsnorm_declined(report, fragment)
+        assert _fused_rmsnorm_nodes(gm) == [], fragment
+        with torch.no_grad():
+            assert torch.equal(model(example), gm(example)), fragment
+
+
+def test_rmsnorm_squared_operand_dtype_gates_decline() -> None:
+    """Squared-operand cast/metadata dtype must match the multiply-back dtype."""
+    from markat.frontend.ingest import ingest_model
+    from markat.structure.specializer import run_structural_specialization
+
+    torch.manual_seed(1409)
+    x32 = torch.randn(2, 8, 16)
+
+    model = _RMSNormSquareHalfCast().eval()
+    gm, report = markat.simplify(model, example_inputs=(x32,), config=_struct_only_config())
+    _assert_rmsnorm_declined(report, "squared operand cast dtype differs")
+    assert _fused_rmsnorm_nodes(gm) == []
+    with torch.no_grad():
+        assert torch.equal(model(x32), gm(x32))
+
+    model = _RMSNormSquareRaw().eval()
+    x16 = x32.half()
+    gm, report = markat.simplify(model, example_inputs=(x16,), config=_struct_only_config())
+    _assert_rmsnorm_declined(report, "squared operand computes in torch.float16")
+    assert _fused_rmsnorm_nodes(gm) == []
+    with torch.no_grad():
+        assert torch.equal(model(x16), gm(x16))
+
+    # Raw ingested graph (no dtype metadata): the same chain declines as unknown.
+    model = _RMSNormSquareRaw().eval()
+    gm = ingest_model(model, example_inputs=(x32,), frontend="auto")
+    events = run_structural_specialization(gm, StructuralConfig(enabled=True), {}, {})
+    declines = [event for event in events if event.rule_name == RMSNORM_DECLINE_RULE]
+    assert len(declines) == 1
+    assert "squared operand has no cast and no dtype metadata" in declines[0].description
+    assert _fused_rmsnorm_nodes(gm) == []
+
+
+def test_rmsnorm_gamma_cast_and_unit_gamma_gates_decline() -> None:
+    """A cast gamma declines; a unit gamma declines against a known last dim."""
+    torch.manual_seed(1410)
+    x = torch.randn(2, 8, 16)
+
+    model = _RMSNormGammaHalfCast().eval()
+    gamma = torch.randn(16)
+    gm, report = markat.simplify(model, example_inputs=(x, gamma), config=_struct_only_config())
+    _assert_rmsnorm_declined(report, "gamma cast targets a dtype other than the compute dtype")
+    assert _fused_rmsnorm_nodes(gm) == []
+    with torch.no_grad():
+        assert torch.equal(model(x, gamma), gm(x, gamma))
+
+    model = _RMSNormUnitGamma().eval()
+    gm, report = markat.simplify(model, example_inputs=(x,), config=_struct_only_config())
+    _assert_rmsnorm_declined(report, "weight shape (1,) mismatch: normalized last dim is 16")
+    assert _fused_rmsnorm_nodes(gm) == []
+    with torch.no_grad():
+        assert torch.equal(model(x), gm(x))
+
+
+def test_rmsnorm_mean_and_eps_shape_gates_never_match() -> None:
+    """Non-last/non-constant means, a non-square product, and bad eps adds never match."""
+    torch.manual_seed(1411)
+    x = torch.randn(2, 8, 16)
+    cases = (
+        (_RMSNormMeanTupleDim().eval(), (x,)),
+        (_RMSNormMeanNodeDim().eval(), (x,)),
+        (_RMSNormDistinctSquare().eval(), (x, torch.rand(2, 8, 16))),
+        (_RMSNormTensorEpsScaledMean().eval(), (x,)),
+        (_RMSNormBoolEps().eval(), (x,)),
+    )
+    for model, inputs in cases:
+        gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+        assert _by_rule(report, RMSNORM_RULE) == [], type(model).__name__
+        assert _by_rule(report, RMSNORM_REWRITE_RULE) == [], type(model).__name__
+        assert _by_rule(report, RMSNORM_DECLINE_RULE) == [], type(model).__name__
+        with torch.no_grad():
+            assert torch.allclose(model(*inputs), gm(*inputs), atol=1e-6), type(model).__name__
+
+
+def test_rmsnorm_mean_without_args_cannot_match() -> None:
+    """A mean node with no tensor argument is rejected by the chain matcher."""
+    from markat.frontend.ingest import ingest_model
+
+    model = _DecomposedRMSNorm().eval()
+    gm = ingest_model(model, example_inputs=(torch.randn(2, 8, 16),), frontend="auto")
+    assert len(_find_decomposed_rmsnorm_chains(list(gm.graph.nodes))) == 1
+    mean_node = next(node for node in gm.graph.nodes if str(node.target) == "mean")
+    mean_node.args = ()
+    assert _mean_dim_is_last(mean_node) is True
+    assert _find_decomposed_rmsnorm_chains(list(gm.graph.nodes)) == []
+
+
+def test_rmsnorm_nested_mul_user_is_not_a_multiply_back() -> None:
+    """A mul user holding the inverse only inside a nested arg is not a multiply-back."""
+    from markat.frontend.ingest import ingest_model
+
+    model = _RMSNormChainNoMultiplyBack().eval()
+    gm = ingest_model(model, example_inputs=(torch.randn(2, 8, 16),), frontend="auto")
+    assert _find_decomposed_rmsnorm_chains(list(gm.graph.nodes)) == []
+    rsqrt_node = next(
+        node for node in gm.graph.nodes if getattr(node.target, "__name__", str(node.target)) == "rsqrt"
+    )
+    x_node = next(node for node in gm.graph.nodes if node.op == "placeholder")
+    gm.graph.create_node("call_function", torch.mul, args=((rsqrt_node, x_node), 1.0), name="nested_mul")
+    assert _find_decomposed_rmsnorm_chains(list(gm.graph.nodes)) == []
+
+
+def _raw_rmsnorm_events(model: nn.Module, inputs) -> list:
+    from markat.frontend.ingest import ingest_model
+    from markat.structure.specializer import run_structural_specialization
+
+    gm = ingest_model(model, example_inputs=inputs, frontend="auto")
+    events = run_structural_specialization(gm, StructuralConfig(enabled=True), {}, {})
+    return gm, events
+
+
+def test_rmsnorm_unit_gamma_without_last_dim_metadata_declines() -> None:
+    """Raw graph: unit gamma with no concrete last-dim metadata declines."""
+    torch.manual_seed(1412)
+    gm, events = _raw_rmsnorm_events(_RMSNormUnitGamma().eval(), (torch.randn(2, 8, 16),))
+    declines = [event for event in events if event.rule_name == RMSNORM_DECLINE_RULE]
+    assert len(declines) == 1
+    assert "unit gamma with no concrete last-dim metadata" in declines[0].description
+    assert _fused_rmsnorm_nodes(gm) == []
+
+
+def test_rmsnorm_no_gamma_without_last_dim_metadata_declines() -> None:
+    """Raw no-gamma chain: no concrete last dim, so the fused shape is unknown."""
+    torch.manual_seed(1413)
+    gm, events = _raw_rmsnorm_events(_DecomposedRMSNormNoWeight().eval(), (torch.randn(2, 8, 16),))
+    declines = [event for event in events if event.rule_name == RMSNORM_DECLINE_RULE]
+    assert len(declines) == 1
+    assert "no gamma and no concrete last-dim metadata" in declines[0].description
+    assert [event.rule_name for event in events if event.rule_name == RMSNORM_RULE] == [RMSNORM_RULE]
+    assert _fused_rmsnorm_nodes(gm) == []
+
+
+def test_rmsnorm_placeholder_gamma_shape_then_dtype_gates_decline() -> None:
+    """Raw placeholder gamma: shape unknown first, then dtype unknown once shaped."""
+    torch.manual_seed(1414)
+    x = torch.randn(2, 8, 16)
+    gamma = torch.randn(16)
+
+    # With propagated metadata the same placeholder gamma rewrites (control).
+    model = _RMSNormDirectGamma().eval()
+    gm, report = markat.simplify(model, example_inputs=(x, gamma), config=_struct_only_config())
+    assert len(_by_rule(report, RMSNORM_REWRITE_RULE)) == 1
+    with torch.no_grad():
+        assert torch.allclose(model(x, gamma), gm(x, gamma), atol=1e-6)
+
+    gm, events = _raw_rmsnorm_events(_RMSNormDirectGamma().eval(), (x, gamma))
+    declines = [event for event in events if event.rule_name == RMSNORM_DECLINE_RULE]
+    assert len(declines) == 1
+    assert "weight shape unknown" in declines[0].description
+
+    gm, events = _raw_rmsnorm_events(_RMSNormDirectGamma().eval(), (x, gamma))
+    gamma_node = next(node for node in gm.graph.nodes if node.name == "gamma")
+    gamma_node.meta["markat_shape"] = (16,)
+    from markat.structure.specializer import run_structural_specialization
+
+    events = run_structural_specialization(gm, StructuralConfig(enabled=True), {}, {})
+    declines = [event for event in events if event.rule_name == RMSNORM_DECLINE_RULE]
+    assert len(declines) == 1
+    assert "weight dtype unknown" in declines[0].description
+    assert _fused_rmsnorm_nodes(gm) == []
+
+
+def test_rmsnorm_missing_gamma_attribute_declines() -> None:
+    """An unresolvable gamma get_attr declines as weight-shape-unknown, graph intact."""
+    from markat.frontend.ingest import ingest_model
+
+    model = _DecomposedRMSNorm().eval()
+    gm = ingest_model(model, example_inputs=(torch.randn(2, 8, 16),), frontend="auto")
+    chains = _find_decomposed_rmsnorm_chains(list(gm.graph.nodes))
+    assert len(chains) == 1
+    weight_node = next(node for node in gm.graph.nodes if node.op == "get_attr" and str(node.target) == "weight")
+    weight_node.target = "missing_weight"
+    weight_node.meta.clear()
+    reason, dim, _eps, _weight, _terminal = _evaluate_rmsnorm_chain(gm, chains[0])
+    assert dim is None
+    assert reason is not None and "weight shape unknown" in reason
+    assert _fused_rmsnorm_nodes(gm) == []
+
+
+def _assert_tensor_metadata(value) -> None:
+    """Stand-in assert-node target for the weight-mul user walk (name matters)."""
+    return None
+
+
+def test_rmsnorm_weight_mul_walks_past_assert_and_nested_users() -> None:
+    """Assert users are ignored and nested-arg mul users are not gamma candidates."""
+    from markat.frontend.ingest import ingest_model
+
+    model = _DecomposedRMSNorm().eval()
+    gm = ingest_model(model, example_inputs=(torch.randn(2, 8, 16),), frontend="auto")
+    chain = _find_decomposed_rmsnorm_chains(list(gm.graph.nodes))[0]
+    gm.graph.create_node("call_function", _assert_tensor_metadata, args=(chain.mulback_node,), name="assert_user")
+    candidates, _path = _rmsnorm_weight_mul(chain)
+    assert len(candidates) == 1
+    assert candidates[0][0].name != chain.mulback_node.name
+    reason, dim, _eps, weight_operand, _terminal = _evaluate_rmsnorm_chain(gm, chain)
+    assert reason is None and dim == 16 and weight_operand is not None
+
+    model = _DecomposedRMSNormNoWeight().eval()
+    gm = ingest_model(model, example_inputs=(torch.randn(2, 8, 16),), frontend="auto")
+    chain = _find_decomposed_rmsnorm_chains(list(gm.graph.nodes))[0]
+    x_node = next(node for node in gm.graph.nodes if node.op == "placeholder")
+    gm.graph.create_node(
+        "call_function", torch.mul, args=((chain.mulback_node, x_node), 1.0), name="nested_mul_user"
+    )
+    # A ternary mul user (two tensor operands plus a scalar) is not a gamma either.
+    gm.graph.create_node(
+        "call_function", torch.mul, args=(chain.mulback_node, x_node, 2.0), name="scalar_mul_user"
+    )
+    candidates, _path = _rmsnorm_weight_mul(chain)
+    assert candidates == []
+
+
+class _RecomputedHalfRoPE(nn.Module):
+    """Rotate-half cat with the half bound recomputed inline at each slice."""
+
+    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        rotated = torch.cat((-x[..., x.shape[-1] // 2 :], x[..., : x.shape[-1] // 2]), dim=-1)
+        return (x * cos) + (rotated * sin)
+
+
+class _RoPECATDim0(nn.Module):
+    """Rotate-half slices concatenated on dim 0 instead of the last dim."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.cat((-x[..., 8:], x[..., :8]), dim=0)
+
+
+class _RoPECATStepped(nn.Module):
+    """Stepped (strided) slices: not complementary halves at step 1."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.cat((-x[..., 1::2], x[..., ::2]), dim=-1)
+
+
+class _RoPECATBoundedHi(nn.Module):
+    """High slice with a finite end: not the open-ended second half."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.cat((-x[..., 8:10], x[..., :8]), dim=-1)
+
+
+class _RoPECATFullLo(nn.Module):
+    """Low slice spanning the whole last dim: bounds cannot complement."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.cat((-x[..., 8:], x[..., :]), dim=-1)
+
+
+class _RoPECATFirstAxisSlices(nn.Module):
+    """Rotate-half slices taken on the first axis (export slice dim 0)."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.cat((-x[1:, :], x[:1, :]), dim=0)
+
+
+class _RoPECATReturned(nn.Module):
+    """Rotate-half cat returned directly, never multiplied by sin."""
+
+    def forward(self, x: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        return torch.cat((-x[..., 8:], x[..., :8]), dim=-1)
+
+
+class _RoPECATMulOnly(nn.Module):
+    """Rotate-half cat multiplied by sin but never added to ``x * cos``."""
+
+    def forward(self, x: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        rotated = torch.cat((-x[..., 8:], x[..., :8]), dim=-1)
+        return rotated * sin
+
+
+class _RoPEPlainSliceWrites(nn.Module):
+    """Paired slice writes of plain slices (no computed rotation values)."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out = x.clone()
+        half = x.shape[-1] // 2
+        out[..., :half] = x[..., half:]
+        out[..., half:] = x[..., :half]
+        return out
+
+
+class _RoPEWholeCopy(nn.Module):
+    """Whole-tensor copy_ write: not a slice write on the last dim."""
+
+    def forward(self, x: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+        out = x.clone()
+        out.copy_(x * scale)
+        return out
+
+
+def test_rope_recomputed_half_bounds_count_once() -> None:
+    """Separately recomputed (but structurally equal) half bounds still count."""
+    from markat.frontend.ingest import ingest_model
+
+    torch.manual_seed(1415)
+    model = _RecomputedHalfRoPE().eval()
+    x = torch.randn(2, 4, 8, 16)
+    inputs = (x, torch.randn_like(x), torch.randn_like(x))
+    gm = ingest_model(model, example_inputs=inputs, frontend="auto")
+    assert _count_rope_idioms(list(gm.graph.nodes)) == (1, 0)
+    events = _diagnose_unlowered_idioms(gm)
+    assert [event.rule_name for event in events] == [ROPE_RULE]
+    assert "1 rotate-half cat" in events[0].description
+    with torch.no_grad():
+        assert torch.allclose(model(*inputs), gm(*inputs), atol=1e-6)
+
+
+def test_rope_cat_near_miss_gates_do_not_count() -> None:
+    """Each near-miss rotate-half cat fails exactly one completion gate: count 0."""
+    from markat.frontend.ingest import ingest_model
+
+    torch.manual_seed(1416)
+    x = torch.randn(2, 8, 16)
+    sin = torch.randn_like(x)
+    cases = (
+        (_RoPECATDim0().eval(), (x,)),
+        (_RoPECATStepped().eval(), (x,)),
+        (_RoPECATBoundedHi().eval(), (x,)),
+        (_RoPECATFullLo().eval(), (x,)),
+        (_RoPECATReturned().eval(), (x, sin)),
+        (_RoPECATMulOnly().eval(), (x, sin)),
+    )
+    for model, inputs in cases:
+        gm = ingest_model(model, example_inputs=inputs, frontend="auto")
+        assert _count_rope_idioms(list(gm.graph.nodes)) == (0, 0), type(model).__name__
+        assert _diagnose_unlowered_idioms(gm) == [], type(model).__name__
+        with torch.no_grad():
+            assert torch.allclose(model(*inputs), gm(*inputs), atol=1e-6), type(model).__name__
+
+    # Export spelling carries an explicit slice dim: first-axis slices are not last-dim.
+    first_axis = _RoPECATFirstAxisSlices().eval()
+    square = torch.randn(4, 16)
+    gm = ingest_model(first_axis, example_inputs=(square,), frontend="export")
+    assert _count_rope_idioms(list(gm.graph.nodes)) == (0, 0)
+    assert _diagnose_unlowered_idioms(gm) == []
+    with torch.no_grad():
+        assert torch.allclose(first_axis(square), gm(square), atol=1e-6)
+
+
+def test_rope_non_list_cat_and_nested_operands_do_not_complete() -> None:
+    """Non-list cat operands and nested (non-direct) mul/add operands never count."""
+    from markat.frontend.ingest import ingest_model
+
+    graph = fx.Graph()
+    x_node = _fx_placeholder(graph, "x")
+    _fx_function(graph, torch.cat, (x_node, -1))
+    assert _count_rope_idioms(list(graph.nodes)) == (0, 0)
+
+    torch.manual_seed(1417)
+    x = torch.randn(2, 4, 8, 16)
+    inputs = (x, torch.randn_like(x), torch.randn_like(x))
+    gm = ingest_model(_RoPECAT().eval(), example_inputs=inputs, frontend="auto")
+    assert _count_rope_idioms(list(gm.graph.nodes)) == (1, 0)
+
+    # Nested mul operand: the cat is inside a tuple arg, not a direct mul operand.
+    model = _RoPECATReturned().eval()
+    gm = ingest_model(model, example_inputs=(x, inputs[2]), frontend="auto")
+    cat_node = next(node for node in gm.graph.nodes if "cat" in str(node.target))
+    sin_node = [node for node in gm.graph.nodes if node.op == "placeholder"][1]
+    gm.graph.create_node("call_function", torch.mul, args=((cat_node, sin_node),), name="nested_mul")
+    assert _count_rope_idioms(list(gm.graph.nodes)) == (0, 0)
+
+    # Nested add operand: the mul(cat, sin) result is inside a tuple arg.
+    model = _RoPECATMulOnly().eval()
+    gm = ingest_model(model, example_inputs=(x, inputs[2]), frontend="auto")
+    mul_node = next(
+        node
+        for node in gm.graph.nodes
+        if "mul" in str(node.target) and any("cat" in str(arg.target) for arg in node.args if isinstance(arg, fx.Node))
+    )
+    x_node = next(node for node in gm.graph.nodes if node.op == "placeholder")
+    gm.graph.create_node("call_function", torch.add, args=((mul_node, x_node), sin_node), name="nested_add")
+    assert _count_rope_idioms(list(gm.graph.nodes)) == (0, 0)
+
+
+def test_rope_plain_and_whole_tensor_copies_are_not_slice_writes() -> None:
+    """Plain-slice copy values and whole-tensor copies are not paired RoPE writes."""
+    from markat.frontend.ingest import ingest_model
+
+    torch.manual_seed(1418)
+    x = torch.randn(2, 4, 8, 16)
+    plain = _RoPEPlainSliceWrites().eval()
+    gm = ingest_model(plain, example_inputs=(x,), frontend="export")
+    assert _count_rope_idioms(list(gm.graph.nodes)) == (0, 0)
+    assert _diagnose_unlowered_idioms(gm) == []
+    with torch.no_grad():
+        assert torch.allclose(plain(x), gm(x), atol=1e-6)
+
+    whole = _RoPEWholeCopy().eval()
+    inputs = (x, torch.randn_like(x))
+    gm = ingest_model(whole, example_inputs=inputs, frontend="export")
+    assert _count_rope_idioms(list(gm.graph.nodes)) == (0, 0)
+    assert _diagnose_unlowered_idioms(gm) == []
+    with torch.no_grad():
+        assert torch.allclose(whole(*inputs), gm(*inputs), atol=1e-6)
