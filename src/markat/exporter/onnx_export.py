@@ -920,6 +920,12 @@ def _generate_cpp20_runner_header(schedule: dict[str, Any]) -> str:
     convention field keep the historical inference -- the grid is inferred
     from the sign of ``dt`` and absent ``t_start``/``t_end`` default from
     it -- and are not newly rejected.
+
+    The scene-cache buffer count is ``len(scene_cache_tensors)`` only:
+    promoted constant tensors (MKT-1328, schedule field
+    ``promoted_constant_tensors`` when present) are step initializers, not
+    crossed buffers, and are never counted. Legacy schedules without that
+    field are accepted unchanged.
     """
     num_steps = schedule["num_steps"]
     dt = schedule["dt"]
@@ -1017,6 +1023,12 @@ def _apply_scene_cache_qdq(
     with each dequantizer emitting the input's original float name so every
     existing consumer keeps its wiring. Shapes are untouched, so an INT8 cache
     is exactly 4x (2x vs FP16) the bytes of the FP32 (FP16) cache it replaces.
+
+    Promoted constant tensors (MKT-1328) are excluded by construction: they
+    are neither scene graph outputs nor step graph inputs (they are step
+    initializers), so calibration counts and this index alignment cover
+    only the crossed tensors -- the count assertions below fail loudly if a
+    rollout still crosses a tensor it declares promoted.
     """
     count = quantization.cache_count
     if len(scene_proto.graph.output) != count:
@@ -1276,6 +1288,16 @@ def export_hoisted_bundle(
     given, the single `invariant_scene_inputs` example is the calibration set.
     FP8 exports bump the ONNX opset to 21 (the QuantizeLinear FP8 schema) and
     must be exported with `verify_ort_rollout=False` (see the verifier guard).
+
+    Promoted constants (MKT-1328): when the rollout declares
+    `promoted_constant_tensors`, those step-module buffers are recorded in
+    the schedule under `promoted_constant_tensors` (each entry
+    `step_initializer`/`shape`/`source="step_initializer"`) and appear in
+    neither `scene_cache_tensors`, the runner's `kNumSceneCacheBuffers`,
+    scene-cache calibration, nor the ORT verification feeds -- the step
+    graph carries them as initializers. The field is additive: bundles
+    without promoted constants serialize byte-identically to before, and
+    legacy schedules without it remain consumable.
     The exported `ModelProto`s are rewritten in place after `export_onnx`
     writes them, and the per-graph reports are adjusted for the added nodes
     and bytes; pre-existing external-data sidecars are untouched because the
@@ -1352,6 +1374,32 @@ def export_hoisted_bundle(
             (bsz,), t_start, dtype=init_action.dtype, device=init_action.device
         )
 
+    # Promoted constants (MKT-1328) must resolve to denoise_step buffers:
+    # they are recorded in the schedule and carried by the step graph as
+    # initializers, never crossed. Fail before writing any artifact if a
+    # declared name does not resolve.
+    promoted_names = tuple(
+        getattr(rollout_model, "promoted_constant_tensors", ()) or ()
+    )
+    promoted_entries: list[dict[str, Any]] = []
+    if promoted_names:
+        step_buffers = dict(rollout_model.denoise_step.named_buffers())
+        for promoted_name in promoted_names:
+            buffer = step_buffers.get(promoted_name)
+            if buffer is None:
+                raise ValueError(
+                    f"rollout declares promoted constant {promoted_name!r} but "
+                    "denoise_step has no buffer with that name; promoted "
+                    "constants must be registered on the step module"
+                )
+            promoted_entries.append(
+                {
+                    "step_initializer": promoted_name,
+                    "shape": list(buffer.shape),
+                    "source": "step_initializer",
+                }
+            )
+
     cache_quantization: SceneCacheQuantization | None = None
     if scene_cache_quantization != "off":
         calibration_batches = scene_cache_calibration_batches or [inv_tuple]
@@ -1405,6 +1453,8 @@ def export_hoisted_bundle(
         "step_varying_inputs": [step_proto.graph.input[0].name, step_proto.graph.input[1].name],
         "step_output": step_proto.graph.output[0].name,
     }
+    if promoted_entries:
+        schedule["promoted_constant_tensors"] = promoted_entries
     if cache_quantization is not None:
         schedule["scene_cache_quantization"] = {
             "scheme": cache_quantization.scheme,
@@ -1488,6 +1538,10 @@ def export_hoisted_bundle(
                         step_in_metas[0].name: x_np,
                         step_in_metas[1].name: t_np,
                     }
+                    # Feeds are by session-input position: crossed cache
+                    # tensors align 1:1 from index 2, and promoted constants
+                    # (MKT-1328) are step initializers -- absent from both
+                    # the scene outputs and these inputs, so nothing to feed.
                     for c_idx, c_arr in enumerate(ort_cache):
                         step_feed[step_in_metas[2 + c_idx].name] = c_arr
                     vel_np = sess_step.run(None, step_feed)[0]

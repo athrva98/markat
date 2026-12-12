@@ -6,6 +6,7 @@ import json
 import operator
 from pathlib import Path
 
+import onnx
 import pytest
 import sympy
 import torch
@@ -31,6 +32,7 @@ from markat.robotics.loop_hoister import (
     _is_input_independent_constant,
     _mutated_cache_indices,
     _node_target_name,
+    _promote_constant_cuts_to_step_initializers,
     _subgraph_dynamic_shapes,
     hoist_loop_invariant_conditioning,
 )
@@ -74,6 +76,9 @@ def _rollout() -> HoistedDiffusionRollout:
 
 def test_rollout_wrapper_entry_points() -> None:
     rollout = _rollout()
+    # A user-constructed rollout has no promoted constants: encode_scene
+    # carries the full scene output tuple exactly as before (MKT-1328).
+    assert rollout.promoted_constant_tensors == ()
     x = torch.randn(2, 4)
     t = torch.randn(2)
     c = torch.randn(2, 4)
@@ -712,11 +717,12 @@ def _hoist_duplicate_constants(folded: bool) -> tuple[
 def test_hoist_dedupes_identical_constant_cuts_across_boundary(folded: bool) -> None:
     rollout, report, policy, act, scene = _hoist_duplicate_constants(folded)
 
-    # Pre-fix boundary carried both cos copies (4 tensors); the identical
-    # pair collapses to one scene output, the distinct sin table and the
-    # scene-derived feature stay.
+    # Pre-fix boundary carried all 4 cuts across. Dedupe collapses the
+    # identical cos pair (4 -> 3), then promotion moves both surviving
+    # input-independent constants (cos survivor + sin) to step initializers
+    # (3 -> 1): only the scene-derived feature still crosses (MKT-1328).
     assert report.boundary_cache_tensors_before == 4
-    assert report.boundary_cache_tensors_after == 3
+    assert report.boundary_cache_tensors_after == 1
     assert report.boundary_dedupe is not None
     assert report.boundary_dedupe.phase == "boundary_dedupe"
     assert report.boundary_dedupe.rule_name == "identical_constant_cut"
@@ -724,31 +730,57 @@ def test_hoist_dedupes_identical_constant_cuts_across_boundary(folded: bool) -> 
     assert report.boundary_dedupe.nodes_after == 3
     assert report.boundary_dedupe.bytes_delta == -16.0
     assert "4 -> 3" in report.boundary_dedupe.description
-    assert "4 -> 3" in report.summary()
+    assert report.boundary_promotion is not None
+    assert report.boundary_promotion.phase == "boundary_promotion"
+    assert report.boundary_promotion.rule_name == "constant_cut_to_step_initializer"
+    assert report.boundary_promotion.nodes_before == 3
+    assert report.boundary_promotion.nodes_after == 1
+    assert report.boundary_promotion.bytes_delta == -32.0
+    assert report.boundary_promoted_count == 2
+    assert "4 -> 1" in report.summary()
+    assert "promoted" in report.summary()
 
     with torch.no_grad():
         cache = rollout.encode_scene(scene)
         other_scene = torch.randn(2, 4)
         other_cache = rollout.encode_scene(other_scene)
-    assert len(cache) == 3
+    assert len(cache) == 1
     cos_table = torch.cos(policy.freqs_a)
     sin_table = torch.sin(policy.freqs_c)
-    assert sum(1 for tensor in cache if torch.equal(tensor, cos_table)) == 1
-    assert sum(1 for tensor in cache if torch.equal(tensor, sin_table)) == 1
+    # Neither constant crosses any more, under either scene input.
+    assert sum(1 for tensor in cache if torch.equal(tensor, cos_table)) == 0
+    assert sum(1 for tensor in cache if torch.equal(tensor, sin_table)) == 0
+    assert sum(1 for tensor in other_cache if torch.equal(tensor, cos_table)) == 0
     scene_feats = [tensor for tensor in cache if tensor.shape == scene.shape]
     assert len(scene_feats) == 1
     with torch.no_grad():
         assert torch.equal(scene_feats[0], policy.scene(scene))
         other_feats = [tensor for tensor in other_cache if tensor.shape == scene.shape]
+        assert len(other_feats) == 1
+        assert torch.equal(other_feats[0], policy.scene(other_scene))
         assert not torch.equal(scene_feats[0], other_feats[0])
-    # The surviving constant is input-independent: identical under a new scene.
-    assert sum(1 for tensor in other_cache if torch.equal(tensor, cos_table)) == 1
+
+    # Promoted constants live as buffers on the step module, named after the
+    # surviving cache placeholders, and the step graph reads them via get_attr.
+    assert rollout.promoted_constant_tensors == ("cached_scene_0", "cached_scene_2")
+    step_buffers = dict(rollout.denoise_step.named_buffers())
+    assert torch.equal(step_buffers["cached_scene_0"], cos_table)
+    assert torch.equal(step_buffers["cached_scene_2"], sin_table)
+    get_attr_targets = {
+        str(node.target)
+        for node in rollout.denoise_step.graph.nodes
+        if node.op == "get_attr"
+    }
+    assert {"cached_scene_0", "cached_scene_2"} <= get_attr_targets
+    # The scene encoder no longer computes or carries the constants.
+    scene_output = [n for n in rollout.scene_encoder.graph.nodes if n.op == "output"][0]
+    assert len(scene_output.args[0]) == 1
+    scene_buffer_names = {name for name, _ in rollout.scene_encoder.named_buffers()}
 
     step_placeholders = [
         node.name for node in rollout.denoise_step.graph.nodes if node.op == "placeholder"
     ]
-    assert step_placeholders[:2] == ["act", "t"]
-    assert len(step_placeholders) == 5
+    assert step_placeholders == ["act", "t", "cached_scene_3"]
     assert "cached_scene_1" not in step_placeholders
 
     with torch.no_grad():
@@ -761,9 +793,21 @@ def test_hoist_dedupes_identical_constant_cuts_across_boundary(folded: bool) -> 
             _joint_rollout(policy, act, other_scene, 3),
         )
         single = rollout.forward_single_step(act.clone(), torch.zeros(2), scene.clone())
+        # step_with_cache keeps its signature: the cache tuple now carries
+        # only the crossed tensor, and the step reads its constants itself.
+        via_cache = rollout.step_with_cache(
+            act.clone(), torch.zeros(2), scene_cache=rollout.encode_scene(scene)
+        )
     with torch.no_grad():
         joint_single = policy(act.clone(), torch.zeros(2), scene.clone())
     assert torch.equal(single, joint_single)
+    assert torch.equal(via_cache, joint_single)
+    if folded:
+        assert "_folded_const_0" not in scene_buffer_names
+        assert "_folded_const_2" not in scene_buffer_names
+    else:
+        assert "freqs_a" not in scene_buffer_names
+        assert "freqs_c" not in scene_buffer_names
 
 
 def test_hoist_dedupe_is_reflected_in_exported_schedule(tmp_path: Path) -> None:
@@ -773,19 +817,42 @@ def test_hoist_dedupe_is_reflected_in_exported_schedule(tmp_path: Path) -> None:
     )
     schedule = json.loads(bundle.schedule_json_path.read_text(encoding="utf-8"))
 
-    # The exporter derives the cache list from the (deduped) graphs, so the
-    # schedule, runner count, and calibrated QDQ count all shrink together.
+    # The exporter derives the cache list from the (deduped + promoted)
+    # graphs, so the schedule, runner count, and calibrated QDQ count all
+    # shrink together: only the scene-derived feature crosses (MKT-1328).
     assert report.boundary_cache_tensors_before == 4
-    assert report.boundary_cache_tensors_after == 3
-    assert len(schedule["scene_cache_tensors"]) == 3
+    assert report.boundary_cache_tensors_after == 1
+    assert report.boundary_promotion is not None
+    assert len(schedule["scene_cache_tensors"]) == 1
     step_inputs = [entry["step_input"] for entry in schedule["scene_cache_tensors"]]
-    assert len(set(step_inputs)) == 3
+    assert step_inputs == ["cached_scene_3"]
     shapes = [entry["shape"] for entry in schedule["scene_cache_tensors"]]
     assert shapes == [list(tensor.shape) for tensor in rollout.encode_scene(scene)]
+    promoted = schedule["promoted_constant_tensors"]
+    assert [entry["step_initializer"] for entry in promoted] == [
+        "cached_scene_0",
+        "cached_scene_2",
+    ]
+    assert [entry["shape"] for entry in promoted] == [[4], [4]]
+    assert all(entry["source"] == "step_initializer" for entry in promoted)
     header = bundle.cpp_runner_header_path.read_text(encoding="utf-8")
-    assert "kNumSceneCacheBuffers = 3" in header
+    assert "kNumSceneCacheBuffers = 1" in header
     assert bundle.ort_rollout_fidelity is not None
     assert bundle.ort_rollout_fidelity.sqnr_db >= 40.0
+
+    # Promoted constants are step initializers, not session inputs: the ORT
+    # verification loop feeds by session-input position, so they vanish from
+    # the step inputs automatically while the scene emits one output.
+    scene_proto = onnx.load(str(bundle.scene_onnx_path))
+    step_proto = onnx.load(str(bundle.step_onnx_path))
+    assert len(scene_proto.graph.output) == 1
+    assert [value.name for value in step_proto.graph.input] == [
+        "act",
+        "t",
+        "cached_scene_3",
+    ]
+    initializer_names = {init.name for init in step_proto.graph.initializer}
+    assert {"cached_scene_0", "cached_scene_2"} <= initializer_names
 
 
 def test_hoist_does_not_dedupe_input_dependent_cuts_with_equal_example_values() -> None:
@@ -842,12 +909,32 @@ def test_hoist_does_not_dedupe_constant_cut_mutated_in_step() -> None:
     # semantics -- simplification executes the step graph -- so no numeric
     # parity is asserted for this fixture.)
     assert report.boundary_cache_tensors_before == 3
-    assert report.boundary_cache_tensors_after == 3
+    # MKT-1328 mutation guard: the mutated cos_a copy (cached_scene_0) is NOT
+    # promoted -- a step initializer mutated in place would persist across
+    # all K steps -- while its unmutated identical sibling cos_b promotes.
+    assert report.boundary_cache_tensors_after == 2
     assert report.boundary_dedupe is None
+    assert report.boundary_promotion is not None
+    assert report.boundary_promotion.nodes_before == 3
+    assert report.boundary_promotion.nodes_after == 2
+    assert rollout.promoted_constant_tensors == ("cached_scene_2",)
     with torch.no_grad():
         cache = rollout.encode_scene(scene)
-    assert len(cache) == 3
-    mutated = _mutated_cache_indices(rollout.denoise_step, varying_count=2, cache_count=3)
+    assert len(cache) == 2
+    # Exactly one crossed tensor has the constant table's shape: the mutated
+    # copy. Its example value is not asserted -- step simplification executes
+    # the mutating step graph on the folded buffer (pre-existing semantics
+    # noted above), so the pin is the placeholder/topology, not the value.
+    assert sum(1 for tensor in cache if tensor.shape == (4,)) == 1
+    step_placeholders = [
+        node.name for node in rollout.denoise_step.graph.nodes if node.op == "placeholder"
+    ]
+    assert step_placeholders == ["act", "t", "cached_scene_0", "cached_scene_1"]
+    assert "cached_scene_0" not in dict(rollout.denoise_step.named_buffers())
+    mutated = _mutated_cache_indices(
+        rollout.denoise_step, varying_count=2, cache_count=len(cache)
+    )
+    assert mutated == {0}
     assert len(mutated) == 1
 
 
@@ -1085,16 +1172,27 @@ def test_hoist_does_not_dedupe_view_mutated_constant_cuts(
         config=_constant_cut_config(folded=False),
     )
 
-    # The mutated view (row/moved) and both identical cos tables plus the
-    # scene feature cross the boundary: nothing may collapse, because the
-    # step mutation reaches the cos_a storage through the view. With
-    # folding disabled the scene producers are fresh tensors per encoding,
+    # The mutated view (row/moved) and the cos_a base it aliases plus the
+    # scene feature cross the boundary: nothing may collapse or promote
+    # them, because the step mutation reaches the cos_a storage through the
+    # view (scene-view alias class). The distinct cos_b copy is neither
+    # mutated nor aliased, so only it promotes (MKT-1328). With folding
+    # disabled the crossed scene producers are fresh tensors per encoding,
     # so the single-step output still matches the joint model exactly.
     assert report.boundary_cache_tensors_before == 4
-    assert report.boundary_cache_tensors_after == 4
+    assert report.boundary_cache_tensors_after == 3
     assert report.boundary_dedupe is None
+    assert report.boundary_promotion is not None
+    assert report.boundary_promotion.nodes_before == 4
+    assert report.boundary_promotion.nodes_after == 3
+    assert rollout.promoted_constant_tensors == ("cached_scene_2",)
+    step_buffers = dict(rollout.denoise_step.named_buffers())
+    assert torch.equal(step_buffers["cached_scene_2"], torch.cos(policy.freqs_b))
+    with torch.no_grad():
+        crossed = rollout.encode_scene(scene)
+    assert len(crossed) == 3
     mutated = _mutated_cache_indices(
-        rollout.denoise_step, varying_count=2, cache_count=4
+        rollout.denoise_step, varying_count=2, cache_count=len(crossed)
     )
     assert len(mutated) == 1
     with torch.no_grad():
@@ -1139,11 +1237,21 @@ def test_hoist_does_not_dedupe_out_written_constant_cut() -> None:
         config=_constant_cut_config(folded=True),
     )
     assert report.boundary_cache_tensors_before == 3
-    assert report.boundary_cache_tensors_after == 3
+    # The out=-written cos_a copy stays crossed (mutation guard); only the
+    # read-only cos_b copy promotes (MKT-1328).
+    assert report.boundary_cache_tensors_after == 2
     assert report.boundary_dedupe is None
+    assert report.boundary_promotion is not None
+    assert report.boundary_promotion.nodes_before == 3
+    assert report.boundary_promotion.nodes_after == 2
+    assert rollout.promoted_constant_tensors == ("cached_scene_0",)
+    with torch.no_grad():
+        crossed = rollout.encode_scene(scene)
+    assert len(crossed) == 2
     mutated = _mutated_cache_indices(
-        rollout.denoise_step, varying_count=2, cache_count=3
+        rollout.denoise_step, varying_count=2, cache_count=len(crossed)
     )
+    assert mutated == {0}
     assert len(mutated) == 1
 
 
@@ -1467,3 +1575,399 @@ def test_dedupe_helper_single_node_output_and_structural_declines() -> None:
     assert [
         node.name for node in arity_step_gm.graph.nodes if node.op == "placeholder"
     ] == ["act", "cached_scene_0", "cached_scene_1"]
+
+
+def _promotion_fixture(
+    *, mutated_first: bool = False
+) -> tuple[fx.GraphModule, fx.GraphModule, tuple]:
+    root = nn.Module()
+    root.register_buffer("const_a", torch.tensor([1.0, 2.0]))
+    root.register_buffer("const_b", torch.tensor([3.0, 4.0]))
+    scene_graph = fx.Graph()
+    scene_in = scene_graph.placeholder("scene")
+    const_a = scene_graph.get_attr("const_a")
+    const_b = scene_graph.get_attr("const_b")
+    from_scene = scene_graph.call_function(torch.cos, (scene_in,))
+    scene_graph.output((const_a, const_b, from_scene))
+    scene_gm = fx.GraphModule(root, scene_graph)
+
+    step_graph = fx.Graph()
+    step_graph.placeholder("act")
+    cached = [step_graph.placeholder(f"cached_scene_{idx}") for idx in range(3)]
+    if mutated_first:
+        step_graph.call_function(torch.Tensor.add_, (cached[0], 1.0))
+    total = step_graph.call_function(operator.add, (cached[0], cached[1]))
+    total = step_graph.call_function(operator.add, (total, cached[2]))
+    step_graph.output((total,))
+    step_gm = fx.GraphModule(nn.Module(), step_graph)
+
+    cache = (
+        torch.tensor([1.0, 2.0]),
+        torch.tensor([3.0, 4.0]),
+        torch.cos(torch.tensor([0.5, 0.6])),
+    )
+    return scene_gm, step_gm, cache
+
+
+def test_promote_helper_registers_buffers_and_rewires_step() -> None:
+    scene_gm, step_gm, cache = _promotion_fixture()
+    crossed, event, promoted = _promote_constant_cuts_to_step_initializers(
+        scene_gm, step_gm, cache, varying_count=1
+    )
+    assert crossed == (2,)
+    assert promoted == ("cached_scene_0", "cached_scene_1")
+    assert event is not None
+    assert event.phase == "boundary_promotion"
+    assert event.rule_name == "constant_cut_to_step_initializer"
+    assert event.nodes_before == 3
+    assert event.nodes_after == 1
+    assert event.bytes_delta == -16.0
+
+    step_buffers = dict(step_gm.named_buffers())
+    assert torch.equal(step_buffers["cached_scene_0"], cache[0])
+    assert torch.equal(step_buffers["cached_scene_1"], cache[1])
+    assert [
+        node.name for node in step_gm.graph.nodes if node.op == "placeholder"
+    ] == ["act", "cached_scene_2"]
+    get_attr_targets = {
+        str(node.target) for node in step_gm.graph.nodes if node.op == "get_attr"
+    }
+    assert get_attr_targets == {"cached_scene_0", "cached_scene_1"}
+
+    # Scene-side buffers are dead-code eliminated together with their nodes.
+    scene_output = [n for n in scene_gm.graph.nodes if n.op == "output"][0]
+    assert len(scene_output.args[0]) == 1
+    assert "const_a" not in dict(scene_gm.named_buffers())
+    assert "const_b" not in dict(scene_gm.named_buffers())
+
+    with torch.no_grad():
+        expected = cache[0] + cache[1] + cache[2]
+        assert torch.equal(step_gm(torch.zeros(1), cache[2])[0], expected)
+        assert len(scene_gm(torch.tensor([0.5, 0.6]))) == 1
+
+
+def test_promote_helper_skips_mutated_non_tensor_and_structural_mismatches() -> None:
+    # Mutated first constant stays crossed; the unmutated sibling promotes.
+    scene_gm, step_gm, cache = _promotion_fixture(mutated_first=True)
+    crossed, event, promoted = _promote_constant_cuts_to_step_initializers(
+        scene_gm, step_gm, cache, varying_count=1
+    )
+    assert crossed == (0, 2)
+    assert promoted == ("cached_scene_1",)
+    assert event is not None
+    assert "cached_scene_0" not in dict(step_gm.named_buffers())
+
+    # Arity mismatch between the cache list and the step placeholders: no-op
+    # returning every index of the cache list as passed.
+    scene_gm2, step_gm2, cache2 = _promotion_fixture()
+    crossed2, event2, promoted2 = _promote_constant_cuts_to_step_initializers(
+        scene_gm2, step_gm2, cache2[:2], varying_count=1
+    )
+    assert crossed2 == (0, 1)
+    assert event2 is None
+    assert promoted2 == ()
+    assert dict(step_gm2.named_buffers()) == {}
+
+    # Non-tensor cut in the middle: kept crossed in place, tensors promote.
+    root = nn.Module()
+    root.register_buffer("const_a", torch.tensor([1.0, 2.0]))
+    root.register_buffer("const_b", torch.tensor([3.0, 4.0]))
+    scene_graph = fx.Graph()
+    scene_graph.output(
+        (scene_graph.get_attr("const_a"), 3, scene_graph.get_attr("const_b"))
+    )
+    scene_gm3 = fx.GraphModule(root, scene_graph)
+    step_graph3 = fx.Graph()
+    step_graph3.placeholder("act")
+    cached3 = [step_graph3.placeholder(f"cached_scene_{idx}") for idx in range(3)]
+    step_graph3.output((cached3[0], cached3[2]))
+    step_gm3 = fx.GraphModule(nn.Module(), step_graph3)
+    cache3 = (torch.tensor([1.0, 2.0]), 3, torch.tensor([3.0, 4.0]))
+    crossed3, event3, promoted3 = _promote_constant_cuts_to_step_initializers(
+        scene_gm3, step_gm3, cache3, varying_count=1  # type: ignore[arg-type]
+    )
+    assert crossed3 == (1,)
+    assert promoted3 == ("cached_scene_0", "cached_scene_2")
+    assert event3 is not None
+
+    # Unused cache placeholder: the get_attr anchors on the output node and
+    # the dead placeholder simply disappears with its promotion.
+    unused_scene_gm, _unused_step_gm, unused_cache = _promotion_fixture()
+    unused_graph = fx.Graph()
+    unused_graph.placeholder("act")
+    unused_graph.placeholder("cached_scene_0")
+    used = unused_graph.placeholder("cached_scene_1")
+    crossed_leaf = unused_graph.placeholder("cached_scene_2")
+    unused_graph.output((used, crossed_leaf))
+    unused_step_gm = fx.GraphModule(nn.Module(), unused_graph)
+    crossed4, event4, promoted4 = _promote_constant_cuts_to_step_initializers(
+        unused_scene_gm, unused_step_gm, unused_cache, varying_count=1
+    )
+    assert crossed4 == (2,)
+    assert promoted4 == ("cached_scene_0", "cached_scene_1")
+    assert event4 is not None
+    assert [
+        node.name for node in unused_step_gm.graph.nodes if node.op == "placeholder"
+    ] == ["act", "cached_scene_2"]
+
+    # Bare multi-arg scene output (no wrapping tuple): structural decline.
+    bare_root = nn.Module()
+    bare_root.register_buffer("const_a", torch.tensor([1.0, 2.0]))
+    bare_root.register_buffer("const_b", torch.tensor([3.0, 4.0]))
+    bare_graph = fx.Graph()
+    bare_a = bare_graph.get_attr("const_a")
+    bare_b = bare_graph.get_attr("const_b")
+    bare_output = bare_graph.output((bare_a, bare_b))
+    bare_output.args = (bare_a, bare_b)
+    bare_scene_gm = fx.GraphModule(bare_root, bare_graph)
+    bare_step_graph = fx.Graph()
+    bare_step_graph.placeholder("act")
+    bare_cached_a = bare_step_graph.placeholder("cached_scene_0")
+    bare_cached_b = bare_step_graph.placeholder("cached_scene_1")
+    bare_step_graph.output((bare_cached_a, bare_cached_b))
+    bare_step_gm = fx.GraphModule(nn.Module(), bare_step_graph)
+    crossed5, event5, promoted5 = _promote_constant_cuts_to_step_initializers(
+        bare_scene_gm,
+        bare_step_gm,
+        (torch.tensor([1.0, 2.0]), torch.tensor([3.0, 4.0])),
+        varying_count=1,
+    )
+    assert crossed5 == (0, 1)
+    assert event5 is None
+    assert promoted5 == ()
+
+    # Meta (unmaterializable) cache tensor: no byte key, so that cut is
+    # never promoted even though its producer is a provable constant.
+    meta_scene_gm, meta_step_gm, meta_cache = _promotion_fixture()
+    meta_cache = (meta_cache[0], torch.empty(2, device="meta"), meta_cache[2])
+    crossed6, event6, promoted6 = _promote_constant_cuts_to_step_initializers(
+        meta_scene_gm, meta_step_gm, meta_cache, varying_count=1
+    )
+    assert crossed6 == (1, 2)
+    assert promoted6 == ("cached_scene_0",)
+    assert event6 is not None
+
+
+def test_promote_helper_declines_when_crossed_would_be_empty() -> None:
+    # Every cut is a constant: promoting all of them would leave the scene
+    # encoder with no outputs (invalid ONNX), so the boundary is preserved.
+    root = nn.Module()
+    root.register_buffer("const_a", torch.tensor([1.0, 2.0]))
+    root.register_buffer("const_b", torch.tensor([3.0, 4.0]))
+    scene_graph = fx.Graph()
+    scene_graph.output(
+        (scene_graph.get_attr("const_a"), scene_graph.get_attr("const_b"))
+    )
+    scene_gm = fx.GraphModule(root, scene_graph)
+    step_graph = fx.Graph()
+    step_graph.placeholder("act")
+    cached = [step_graph.placeholder(f"cached_scene_{idx}") for idx in range(2)]
+    step_graph.output((cached[0], cached[1]))
+    step_gm = fx.GraphModule(nn.Module(), step_graph)
+    cache = (torch.tensor([1.0, 2.0]), torch.tensor([3.0, 4.0]))
+    crossed, event, promoted = _promote_constant_cuts_to_step_initializers(
+        scene_gm, step_gm, cache, varying_count=1
+    )
+    assert crossed == (0, 1)
+    assert event is None
+    assert promoted == ()
+    assert dict(step_gm.named_buffers()) == {}
+
+
+def test_promote_helper_uniquifies_buffer_name_on_collision() -> None:
+    scene_gm, step_gm, cache = _promotion_fixture()
+    # A live step buffer already owns the survivor placeholder name.
+    existing = torch.tensor([9.0, 9.0])
+    step_gm.register_buffer("cached_scene_0", existing.clone())
+    output_first = [n for n in step_gm.graph.nodes if n.op == "output"][0]
+    with step_gm.graph.inserting_before(output_first):
+        live = step_gm.graph.get_attr("cached_scene_0")
+    output_node = [n for n in step_gm.graph.nodes if n.op == "output"][0]
+    with step_gm.graph.inserting_before(output_node):
+        step_gm.graph.call_function(operator.add, (output_node.args[0], live))
+    # Rewire the last add into the output so the live buffer stays referenced.
+    adds = [n for n in step_gm.graph.nodes if n.op == "call_function"]
+    output_node.args = (adds[-1],)
+    step_gm.recompile()
+
+    crossed, event, promoted = _promote_constant_cuts_to_step_initializers(
+        scene_gm, step_gm, cache, varying_count=1
+    )
+    assert crossed == (2,)
+    assert promoted == ("cached_scene_0_promoted", "cached_scene_1")
+    assert event is not None
+    step_buffers = dict(step_gm.named_buffers())
+    assert torch.equal(step_buffers["cached_scene_0"], existing)
+    assert torch.equal(step_buffers["cached_scene_0_promoted"], cache[0])
+
+
+def test_hoist_without_promotion_candidates_schedule_is_byte_identical(
+    tmp_path: Path,
+) -> None:
+    # Backward-compat pin (MKT-1328): a bundle with no promotion candidates
+    # serializes exactly as before the promoted field existed.
+    torch.manual_seed(101)
+    policy = _TinyPolicy().eval()
+    act = torch.randn(2, 4)
+    t = torch.zeros(2)
+    scene = torch.randn(2, 4)
+    cfg = SimplificationConfig(
+        algebraic=AlgebraicConfig(enabled=False),
+        structural=StructuralConfig(enabled=False),
+        quantization=QuantizationConfig(enabled=False),
+        verify_numerics=False,
+    )
+    rollout, report = hoist_loop_invariant_conditioning(
+        policy,
+        example_step_inputs=(act, t, scene),
+        varying_inputs=(0, 1),
+        num_steps=3,
+        config=cfg,
+    )
+    assert report.boundary_promotion is None
+    assert report.boundary_promoted_count == 0
+    assert rollout.promoted_constant_tensors == ()
+    bundle = export_hoisted_bundle(
+        rollout, act.clone(), [scene], output_dir=tmp_path / "tiny"
+    )
+    schedule_text = bundle.schedule_json_path.read_text(encoding="utf-8")
+    assert "promoted_constant_tensors" not in schedule_text
+    expected = (
+        '{\n'
+        '  "markat_version": "0.2.0",\n'
+        '  "target_backend": "generic_onnx",\n'
+        '  "num_steps": 3,\n'
+        '  "dt": 0.3333333333333333,\n'
+        '  "convention": "noise_at_zero",\n'
+        '  "t_start": 0.0,\n'
+        '  "t_end": 1.0,\n'
+        '  "scene_encoder_onnx": "scene_encoder.onnx",\n'
+        '  "denoise_step_onnx": "denoise_step.onnx",\n'
+        '  "scene_inputs": [\n'
+        '    "scene"\n'
+        '  ],\n'
+        '  "scene_cache_tensors": [\n'
+        '    {\n'
+        '      "scene_output": "linear_1",\n'
+        '      "step_input": "cached_scene_0",\n'
+        '      "shape": [\n'
+        '        2,\n'
+        '        4\n'
+        '      ]\n'
+        '    }\n'
+        '  ],\n'
+        '  "step_varying_inputs": [\n'
+        '    "act",\n'
+        '    "t"\n'
+        '  ],\n'
+        '  "step_output": "linear"\n'
+        '}'
+    )
+    assert schedule_text == expected
+
+
+class _OnlyDuplicateConstantPolicy(nn.Module):
+    """Nothing crosses except one duplicated constant table."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        freqs = torch.tensor([0.1, 0.2, 0.3, 0.4])
+        self.register_buffer("freqs_a", freqs.clone())
+        self.register_buffer("freqs_b", freqs.clone())
+
+    def forward(
+        self, act: torch.Tensor, t: torch.Tensor, scene: torch.Tensor
+    ) -> torch.Tensor:
+        return act + torch.cos(self.freqs_a) + torch.cos(self.freqs_b) + t.unsqueeze(1)
+
+
+def test_hoist_dedupe_without_promotion_when_crossed_would_be_empty() -> None:
+    # Dedupe collapses the pair, but promoting the survivor would leave the
+    # scene encoder with no outputs, so promotion declines and the single
+    # constant still crosses (MKT-1328 empty-crossed guard at hoist level).
+    torch.manual_seed(1328)
+    policy = _OnlyDuplicateConstantPolicy().eval()
+    act = torch.randn(2, 4)
+    scene = torch.randn(2, 4)
+    rollout, report = hoist_loop_invariant_conditioning(
+        policy,
+        example_step_inputs=(act, torch.zeros(2), scene),
+        varying_inputs=(0, 1),
+        num_steps=3,
+        config=_constant_cut_config(folded=True),
+    )
+    assert report.boundary_cache_tensors_before == 2
+    assert report.boundary_cache_tensors_after == 1
+    assert report.boundary_dedupe is not None
+    assert report.boundary_dedupe.nodes_before == 2
+    assert report.boundary_dedupe.nodes_after == 1
+    assert report.boundary_promotion is None
+    assert report.boundary_promoted_count == 0
+    assert rollout.promoted_constant_tensors == ()
+    with torch.no_grad():
+        cache = rollout.encode_scene(scene)
+        assert len(cache) == 1
+        assert torch.equal(cache[0], torch.cos(policy.freqs_a))
+        assert torch.equal(
+            rollout.rollout_euler(act.clone(), scene, num_steps=3),
+            _joint_rollout(policy, act, scene, 3),
+        )
+
+
+def test_hoist_promotion_preserves_declared_dynamic_batch_on_crossed_cache() -> None:
+    # With a declared batch axis, promotion rewires the step placeholders
+    # and re-propagates metadata: the surviving crossed cache input keeps
+    # its inherited batch symbol (MKT-1328 metadata re-propagation).
+    torch.manual_seed(1322)
+    policy = _DuplicateConstantPolicy().eval()
+    act = torch.randn(2, 4)
+    scene = torch.randn(2, 4)
+    batch = Dim("batch", min=1, max=8)
+    rollout, report = hoist_loop_invariant_conditioning(
+        policy,
+        example_step_inputs=(act, torch.zeros(2), scene),
+        varying_inputs=(0, 1),
+        num_steps=3,
+        config=_constant_cut_config(folded=True),
+        dynamic_shapes={"act": {0: batch}, "t": {0: batch}, "scene": {0: batch}},
+    )
+    assert report.boundary_promotion is not None
+    assert rollout.promoted_constant_tensors == ("cached_scene_0", "cached_scene_2")
+    symbol = sympy.Symbol("batch", integer=True, positive=True)
+    step_shapes = _placeholder_shapes(rollout.denoise_step)
+    assert step_shapes["act"][0] == symbol
+    assert step_shapes["t"][0] == symbol
+    assert step_shapes["cached_scene_3"][0] == symbol
+    with torch.no_grad():
+        out = rollout.rollout_euler(torch.randn(5, 4), torch.randn(5, 4), num_steps=2)
+    assert out.shape == (5, 4)
+
+
+def test_export_rejects_promoted_name_without_step_buffer(tmp_path: Path) -> None:
+    rollout = _rollout()
+    rollout.promoted_constant_tensors = ("missing_promoted_buffer",)
+    with pytest.raises(ValueError, match="promoted constant"):
+        export_hoisted_bundle(
+            rollout,
+            torch.randn(2, 4),
+            [torch.randn(2, 4)],
+            output_dir=tmp_path / "bad_promoted",
+        )
+    # Validation fails before any artifact is written.
+    assert not (tmp_path / "bad_promoted" / "markat_schedule.json").exists()
+
+
+def test_export_tolerates_rollout_without_promoted_attribute(tmp_path: Path) -> None:
+    # Backward compat: a rollout object predating the promoted field (no
+    # attribute at all) exports exactly the legacy schedule shape.
+    rollout = _rollout()
+    del rollout.promoted_constant_tensors
+    bundle = export_hoisted_bundle(
+        rollout,
+        torch.randn(2, 4),
+        [torch.randn(2, 4)],
+        output_dir=tmp_path / "legacy_rollout",
+    )
+    schedule = json.loads(bundle.schedule_json_path.read_text(encoding="utf-8"))
+    assert "promoted_constant_tensors" not in schedule
+    assert len(schedule["scene_cache_tensors"]) == 1
