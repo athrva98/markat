@@ -7,6 +7,22 @@ All notable changes to Markat are documented here. This project follows
 ## [Unreleased]
 
 ### Added
+- MKT-1320 slice 1: eager-attention/RMSNorm/RoPE idiom diagnostics. The
+  structural specializer phase now records one `structural_diagnostics`
+  rewrite event per idiom it left unlowered — `eager_attention_idiom_unlowered`
+  (kv-expand -> matmul QK^T -> mask -> softmax -> matmul AV chains),
+  `rmsnorm_decomposed_idiom_unlowered` (mean-of-squares -> rsqrt/reciprocal-sqrt
+  -> multiply-by-input chains), and `rope_rotate_half_idiom_unlowered`
+  (rotate-half cat completions and paired slice-write bases) — with complete
+  occurrence counts in the event description. Detection matches the FX/ATen
+  forms `simplify` actually ingests (traced and exported spellings, including
+  the multistream-fused kv-expand form) and is presence-gated on complete
+  patterns, so functional-SDPA graphs, `nn.LayerNorm`/`nn.RMSNorm` modules,
+  fused `rms_norm` ops, no-expand manual softmax attention, and incompletely
+  matched chains emit nothing. Diagnostics are read-only: graphs, outputs, and
+  every other recorded event are unchanged. Lowering these idioms (SDPA
+  rewrite for eager attention, fused-norm recognizer, RoPE slice-write
+  elimination) remains for follow-up slices.
 - MKT-1301 slice 3: Colab adoption example for a diffusion-policy hoisted
   bundle. New `examples/diffusion_demo.py` (`build_fixture()` /
   `build_model()` / `run_demo()` / `render_summary_table()`) wraps the

@@ -42,6 +42,7 @@ from markat.quantization.ops import chunked_quantized_forwards
 from markat.report import FidelityMetrics, RewriteEvent, SimplificationReport
 from markat.robotics.multistream import vectorize_isomorphic_streams
 from markat.structure.specializer import (
+    _diagnose_unlowered_idioms,
     _try_specialize_functional_sdpa,
     _try_specialize_mha,
     _try_specialize_structured_weights,
@@ -218,6 +219,11 @@ class MarkatSimplifier:
                     gm, self.config.structural, observed_masks, report.structural_discoveries
                 )
             )
+            # MKT-1320 slice 1: record one diagnostic per idiom the
+            # specializers above left unlowered (eager GQA attention,
+            # decomposed RMSNorm, rotate-half RoPE). Read-only: the graph
+            # passes through unchanged, matching run_structural_specialization.
+            phase_events.extend(_diagnose_unlowered_idioms(gm))
             report.rewrites.extend(phase_events)
             record_rewrites_from_events(gm, phase_events)
             gm.graph.eliminate_dead_code()
