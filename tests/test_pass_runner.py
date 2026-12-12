@@ -1995,8 +1995,48 @@ def test_resynthesize_linear_handles_aten_and_functional_linear_preserving_names
     assert resynthesize_linear_modules(gm_guards) == 0
 
 
+def test_resynthesis_names_folded_weight_linear_from_bias_path() -> None:
+    """MKT-1342: a folded-constant weight keeps its owner's name via the bias.
+
+    After an e-graph splice the weight operand is a ``_folded_const_N``
+    buffer with no ``*.weight`` path; naming the rebuilt Linear from the
+    ``*.bias`` get_attr path preserves name-based precision protection
+    (the default protected patterns include ``action_head``).
+    """
+    torch.manual_seed(113)
+    root = nn.Module()
+    root.action_head = nn.Linear(8, 16)
+    root.register_buffer("_folded_const_0", torch.randn(8, 16))
+    g = fx.Graph()
+    x = g.placeholder("x")
+    w = g.get_attr("_folded_const_0")
+    b = g.get_attr("action_head.bias")
+    mm = g.call_function(torch.matmul, (x, w))
+    out = g.call_function(operator.add, (mm, b))
+    g.output(out)
+    gm = fx.GraphModule(root, g)
+    folded = root._folded_const_0.clone()
+    bias = root.action_head.bias.detach().clone()
+    assert resynthesize_linear_modules(gm) == 1
+    rebuilt = gm.action_head
+    assert isinstance(rebuilt, nn.Linear)
+    assert rebuilt.in_features == 8 and rebuilt.out_features == 16
+    assert torch.allclose(rebuilt.weight.detach(), folded.t().contiguous())
+    assert torch.allclose(rebuilt.bias.detach(), bias)
+    sample = torch.randn(3, 8)
+    with torch.no_grad():
+        assert torch.allclose(gm(sample), sample @ folded + bias, atol=1e-6)
+
+
 def test_simplify_export_frontend_reaches_horizontal_fusion_and_quantization() -> None:
-    """``frontend='export'`` reaches horizontal fusion and quantization without e-graph rewrites."""
+    """``frontend='export'`` reaches fusion and quantization.
+
+    MKT-1342: the ATen elementwise lift lets the e-graph fire
+    ``double_affine_branch_merge`` on the exported sibling linears
+    (``q(x) + k(x) + v(x)``), subsuming the sibling-linear horizontal
+    fusion that previously only fired because the e-graph could not see
+    the ATen adds. The BN fusion and quantization pins are unchanged.
+    """
     import markat
     from markat.config import (
         QuantizationConfig,
@@ -2048,7 +2088,10 @@ def test_simplify_export_frontend_reaches_horizontal_fusion_and_quantization() -
     )
     rules = {e.rule_name for e in report.rewrites}
     assert "linear_bn_fusion" in rules
-    assert "sibling_linear_fusion" in rules
+    # The sibling merge now happens inside the e-graph (MKT-1342); the
+    # horizontal pass then correctly finds nothing left to fuse.
+    assert any("double_affine_branch_merge" in rule for rule in rules), rules
+    assert "sibling_linear_fusion" not in rules
     assert any(
         decision.scheme == QuantScheme.INT8_WEIGHT_ONLY
         for name, decision in report.quantization_map.items()

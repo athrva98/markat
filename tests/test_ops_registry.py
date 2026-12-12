@@ -139,9 +139,11 @@ class _RegistryOps(nn.Module):
             x3.chunk(2),
             torch.clone(x),
             x.clone(),
-            # Registered targets carrying kwargs: the registry resolves them,
-            # the lifting gate rejects kwargs. (The tracer always materializes
-            # a ``dim`` kwarg for the torch.split function form.)
+            # Registered targets carrying kwargs: the registry resolves them.
+            # The tracer always materializes a ``dim`` kwarg for the
+            # torch.split function form; MKT-1342 accepts the add ``alpha``
+            # kwarg only at numeric 1 (this one), while a keyword transpose
+            # stays opaque.
             torch.add(x, y, alpha=1.0),
             x.transpose(dim0=0, dim1=1),
             # Unknown ops: unknown function/method targets, and method
@@ -198,6 +200,17 @@ def _legacy_is_algebraic_node(node: fx.Node, modules: dict[str, nn.Module]) -> b
         or (
             node.target is F.conv2d
             and node.kwargs.keys() <= {"stride", "padding", "dilation", "groups"}
+        )
+        # MKT-1342: add/sub accept ``alpha`` only at numeric 1 (the plain
+        # add/subtract the e-node denotes); the ATen spellings of the same
+        # descriptors carry the same validated keyword.
+        or (
+            node.target
+            in (operator.add, torch.add, operator.sub, torch.sub)
+            and node.kwargs.keys() <= {"alpha"}
+            and isinstance(node.kwargs.get("alpha", 1), (int, float))
+            and not isinstance(node.kwargs.get("alpha", 1), bool)
+            and node.kwargs.get("alpha", 1) == 1
         )
     )
     if not kwargs_allowed:
@@ -350,6 +363,16 @@ def test_liftable_descriptors_cover_the_canonical_gate_targets() -> None:
         ("split", "Tensor"),
         ("split_with_sizes", "default"),
         ("chunk", "default"),
+        # MKT-1342: ATen elementwise spellings join the liftable descriptors.
+        ("add", "Tensor"),
+        ("add", "Scalar"),
+        ("sub", "Tensor"),
+        ("sub", "Scalar"),
+        ("mul", "Tensor"),
+        ("mul", "Scalar"),
+        ("div", "Tensor"),
+        ("div", "Scalar"),
+        ("neg", "default"),
     ):
         target = _aten_overload(name, overload)
         if target is not None:
@@ -740,11 +763,12 @@ def test_keyword_bearing_nodes_are_gated_by_the_pass_not_the_registry() -> None:
         # The registry still resolves the target...
         assert lookup_op(node) is not None
         # ...and the lifting gate accepts exactly the documented keyword
-        # whitelist: cat/split/chunk route ``dim`` as a keyword, everything
-        # else (an ``alpha`` add, a keyword transpose) stays opaque.
-        expected = (node.op, getattr(node.target, "__name__", node.target)) == (
-            "call_function",
-            "split",
+        # whitelist: cat/split/chunk route ``dim`` as a keyword, an add
+        # routes ``alpha`` (accepted only at numeric 1, MKT-1342), and
+        # everything else (a keyword transpose) stays opaque.
+        kind = (node.op, getattr(node.target, "__name__", node.target))
+        expected = kind == ("call_function", "split") or (
+            kind == ("call_function", "add") and node.kwargs.get("alpha") == 1
         )
         assert _is_algebraic_node(node, modules) is expected
         assert _legacy_is_algebraic_node(node, modules) is expected

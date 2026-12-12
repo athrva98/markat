@@ -63,6 +63,17 @@ tuple projections, and ``F.conv2d`` to a ``conv2d`` e-node. The module
 spellings (``nn.Conv2d`` and friends) stay cost-only: only the functional
 ``F.conv2d`` form has an e-graph lowering, exactly like the linear descriptor's
 function/module split.
+
+MKT-1342 addition: the ATen elementwise overloads (``add``/``sub``/``mul``/
+``div`` in their ``Tensor`` and ``Scalar`` forms, plus ``neg.default``) join
+the existing liftable elementwise descriptors. A census of decomposed
+exported transformer graphs showed these spellings resolving to no
+descriptor at all, so every residual add, gating mul and scale div was an
+opaque leaf and no elementwise rule could match across it, while the
+equivalent FX-traced graph fired ``div_const_to_mul_recip`` and
+``absorb_scale_into_matmul``. The descriptor name set is unchanged (the
+overloads join reviewed liftable names); ``alpha`` on add/sub is validated
+to numeric 1 by the lifting gate, and in-place overloads stay unregistered.
 """
 
 from __future__ import annotations
@@ -339,7 +350,11 @@ class OpDescriptor:
 _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
     OpDescriptor(
         name="add",
-        function_targets=(operator.add, torch.add),
+        function_targets=_resolved_targets(
+            operator.add,
+            torch.add,
+            aten=(("add", "Tensor"), ("add", "Scalar")),
+        ),
         arity=(2, 2),
         commutative=True,
         batch_equivariant=True,
@@ -348,7 +363,11 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
     ),
     OpDescriptor(
         name="sub",
-        function_targets=(operator.sub, torch.sub),
+        function_targets=_resolved_targets(
+            operator.sub,
+            torch.sub,
+            aten=(("sub", "Tensor"), ("sub", "Scalar")),
+        ),
         arity=(2, 2),
         batch_equivariant=True,
         flops_fn=_elementwise_flops,
@@ -356,7 +375,11 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
     ),
     OpDescriptor(
         name="mul",
-        function_targets=(operator.mul, torch.mul),
+        function_targets=_resolved_targets(
+            operator.mul,
+            torch.mul,
+            aten=(("mul", "Tensor"), ("mul", "Scalar")),
+        ),
         arity=(2, 2),
         commutative=True,
         batch_equivariant=True,
@@ -365,7 +388,11 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
     ),
     OpDescriptor(
         name="div",
-        function_targets=(operator.truediv, torch.div),
+        function_targets=_resolved_targets(
+            operator.truediv,
+            torch.div,
+            aten=(("div", "Tensor"), ("div", "Scalar")),
+        ),
         arity=(2, 2),
         batch_equivariant=True,
         flops_fn=_elementwise_flops,
@@ -373,7 +400,11 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
     ),
     OpDescriptor(
         name="neg",
-        function_targets=(operator.neg, torch.neg),
+        function_targets=_resolved_targets(
+            operator.neg,
+            torch.neg,
+            aten=(("neg", "default"),),
+        ),
         arity=(1, 1),
         batch_equivariant=True,
         flops_fn=_elementwise_flops,
