@@ -278,7 +278,17 @@ def test_mha_skips_unsupported_variants() -> None:
 
     x = torch.randn(2, 8, 32)
     for model in (Weighted(), Padded(), ZeroAttn()):
-        gm, report = markat.simplify(model.eval(), example_inputs=x, config=_struct_config())
+        # MKT-1307 F1: Padded's positional ``torch.zeros`` defeats symbolic
+        # tracing, so only that variant takes the (warned) export fallback.
+        if isinstance(model, Padded):
+            with pytest.warns(RuntimeWarning, match="falling back to torch.export"):
+                gm, report = markat.simplify(
+                    model.eval(), example_inputs=x, config=_struct_config()
+                )
+        else:
+            gm, report = markat.simplify(
+                model.eval(), example_inputs=x, config=_struct_config()
+            )
         assert not any(isinstance(mod, DecomposedFastAttention) for mod in gm.modules())
         assert not any(isinstance(mod, markat.BlockSparseAttention) for mod in gm.modules())
 

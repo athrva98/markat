@@ -424,14 +424,16 @@ def test_cond_and_bounded_scan_ort_execution_both_branches() -> None:
     pred = torch.tensor(True)
     inputs = (pred, xs, init)
 
-    gm, _simplify_report = markat.simplify(
-        model,
-        example_inputs=inputs,
-        config=SimplificationConfig(
-            quantization=QuantizationConfig(enabled=False),
-            target_backend=TargetBackendProfile.tensorrt_orin(),
-        ),
-    )
+    # MKT-1307 F1: cond/scan cannot symbolic-trace; the export fallback warns.
+    with pytest.warns(RuntimeWarning, match="falling back to torch.export"):
+        gm, _simplify_report = markat.simplify(
+            model,
+            example_inputs=inputs,
+            config=SimplificationConfig(
+                quantization=QuantizationConfig(enabled=False),
+                target_backend=TargetBackendProfile.tensorrt_orin(),
+            ),
+        )
     # The bounded scan is unrolled on the Orin profile, leaving ONNX ``If``.
     assert _SCAN not in {
         str(node.target) for node in gm.graph.nodes

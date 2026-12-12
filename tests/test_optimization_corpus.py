@@ -27,6 +27,8 @@ from __future__ import annotations
 
 import dataclasses
 import math
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
 import pytest
@@ -53,12 +55,27 @@ assert set(CORPUS) == set(MANIFESTS), (
 # 1. Manifest gate (full pipeline + ORT execution)
 # ---------------------------------------------------------------------------
 
+#: Corpus entries whose forward defeats symbolic tracing (``*cams`` zip
+#: iteration), so simplify's ingest takes the ``torch.export`` fallback and
+#: MKT-1307 F1 requires the ``RuntimeWarning`` to fire.
+_FALLBACK_ENTRIES = {"robotics_multicam_stems"}
+
+
+@contextmanager
+def _expected_ingest_fallback(name: str) -> Iterator[None]:
+    if name in _FALLBACK_ENTRIES:
+        with pytest.warns(RuntimeWarning, match="falling back to torch.export"):
+            yield
+    else:
+        yield
+
 
 @pytest.mark.parametrize("name", sorted(CORPUS))
 def test_corpus_manifest(name: str, tmp_path) -> None:
     """Full pipeline per corpus model, checked against its pinned manifest."""
     entry = CORPUS[name]
-    measured = measure_full(entry, tmp_path)
+    with _expected_ingest_fallback(name):
+        measured = measure_full(entry, tmp_path)
     check_manifest(name, measured)
 
 
@@ -87,7 +104,8 @@ def test_corpus_engine_parity(name: str, engine: str) -> None:
 
     entry = CORPUS[name]
     manifest = MANIFESTS[name]
-    events = measure_engine_events(entry, engine)
+    with _expected_ingest_fallback(name):
+        events = measure_engine_events(entry, engine)
 
     # The engine run must also reproduce the manifest's pinned rule multiset:
     # parity between engines alone would not catch a shared drift.
@@ -105,7 +123,8 @@ def test_corpus_engine_parity(name: str, engine: str) -> None:
 
     # Cross-engine identity: compare against every other installed engine.
     for other in (candidate for candidate in _ENGINES if candidate != engine):
-        other_events = measure_engine_events(entry, other)
+        with _expected_ingest_fallback(name):
+            other_events = measure_engine_events(entry, other)
         assert events == other_events, (
             f"[{name} :: engine_parity] {engine} and {other} engines disagree: "
             f"{len(events)} vs {len(other_events)} events"

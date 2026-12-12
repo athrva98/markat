@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import copy
 import operator
+import warnings
 from typing import Any
 
 import torch
@@ -274,6 +275,17 @@ def _unwrap_exported_program(ep: torch.export.ExportedProgram) -> fx.GraphModule
     return gm
 
 
+def _shorten_trace_error(trace_err: Exception) -> str:
+    """First line of a trace failure, capped so the fallback warning stays one line."""
+    lines = str(trace_err).strip().splitlines()
+    reason = lines[0].strip() if lines else ""
+    if not reason:
+        reason = type(trace_err).__name__
+    if len(reason) > 200:
+        reason = f"{reason[:197].rstrip()}..."
+    return reason
+
+
 def ingest_model(
     model: nn.Module | fx.GraphModule | torch.export.ExportedProgram | torch.jit.ScriptModule,
     example_inputs: tuple[Any, ...] | None = None,
@@ -293,6 +305,11 @@ def ingest_model(
     ingestion paths (symbolic FX tracing, direct `ExportedProgram`, TorchScript,
     and a pre-traced `GraphModule`) ignore it, because they carry no export
     step to configure; the declaration is re-applied at ONNX export instead.
+
+    When symbolic tracing fails and `example_inputs` enables the
+    `torch.export` fallback, a `RuntimeWarning` naming the trace failure is
+    emitted once per call: the exported graph can carry `aten.*` ops the
+    rewrites do not lift. An explicit `frontend="export"` does not warn.
     """
     # 1. Handle torch.export.ExportedProgram directly
     if isinstance(model, torch.export.ExportedProgram):
@@ -343,6 +360,17 @@ def ingest_model(
         if example_inputs is not None:
             ep = torch.export.export(
                 cloned, example_inputs, strict=False, dynamic_shapes=dynamic_shapes
+            )
+            # Exactly one warning per ingest call: this is the sole fallback
+            # site, reached once regardless of how many submodules the model
+            # has. stacklevel=2 points at the direct caller (e.g. simplify()).
+            warnings.warn(
+                f"Symbolic tracing failed ({type(trace_err).__name__}: "
+                f"{_shorten_trace_error(trace_err)}); falling back to torch.export. "
+                "The exported graph may contain aten.* ops that the algebraic rewrites "
+                "do not lift, so some rewrites may not fire on this graph.",
+                RuntimeWarning,
+                stacklevel=2,
             )
             return _unwrap_exported_program(ep)
         raise RuntimeError(
