@@ -7,6 +7,29 @@ All notable changes to Markat are documented here. This project follows
 ## [Unreleased]
 
 ### Added
+- MKT-1325 slice 2a: decomposed RMSNorm recognizer. The structural
+  specializer now lowers a complete decomposed RMSNorm chain (mean of
+  squares over the last dim -> optional `+ eps` -> `rsqrt`/reciprocal-sqrt
+  -> multiply by the squared base, with an optional trailing gamma multiply)
+  to a single fused `F.rms_norm` node (`decomposed_rmsnorm_to_fused_rms_norm`),
+  sharing the slice-1 detector's pattern matcher. The fused input is the
+  chain's multiply-back operand as written, so explicit fp32-upcast chains
+  (e.g. HF Gemma spelling) keep their fp32 compute and cast-back; the gamma
+  stays the original parameter node and `state_dict` names are unchanged.
+  Exactness was measured before rewriting (torch 2.13 CPU): `aten.rms_norm`
+  computes in fp32 internally, so rewritten chains are bitwise equal to the
+  decomposed original in fp32, fp16 and bf16 (max abs diff 0.0); a no-cast
+  fp16/bf16 chain would change by ~1 ulp (SQNR ~68 dB), so it declines.
+  Declines are recorded (`rmsnorm_recognizer_declined`) with the reason --
+  tensor/negative/non-finite eps, inverse-RMS scale other than 1.0,
+  non-keepdim mean, extra consumers of intermediate nodes, gamma
+  shape/dtype mismatch or computed gamma, and upcast/dtype mismatches.
+  Declined chains whose eps is absent or scalar keep their slice-1
+  diagnostic; tensor-eps chains decline without one (the detector has
+  never counted that form). Exported ONNX is the
+  same decomposed Pow/ReduceMean/Add/Sqrt/Reciprocal/Mul form as before
+  (the dynamo exporter decomposes `rms_norm`), with identical ORT parity.
+  Mean-centered (LayerNorm-like) chains are untouched.
 - MKT-1320 slice 1: eager-attention/RMSNorm/RoPE idiom diagnostics. The
   structural specializer phase now records one `structural_diagnostics`
   rewrite event per idiom it left unlowered — `eager_attention_idiom_unlowered`
