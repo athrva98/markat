@@ -356,6 +356,51 @@ def _try_specialize_decomposed_baddbmm_attention(
     return events
 
 
+# SDPA's non-mask parameters by position in
+# ``(query, key, value, attn_mask, dropout_p, is_causal, scale, enable_gqa)``.
+# ``scale``/``enable_gqa`` are keyword-only in the Python binding, but traced
+# graphs may still carry them positionally, so both forms are read.
+_SDPA_TAIL_PARAMS = ((4, "dropout_p"), (5, "is_causal"), (6, "scale"), (7, "enable_gqa"))
+
+
+def _sdpa_preserved_kwargs(node: fx.Node) -> dict[str, Any]:
+    """Every SDPA argument besides ``attn_mask``, normalised to keyword form.
+
+    Removing or replacing the mask must never silently drop sibling arguments:
+    ``is_causal`` changes the effective mask, ``scale`` changes the softmax
+    temperature, ``enable_gqa`` changes head repetition, and ``dropout_p``
+    changes training-time behaviour.
+    """
+    preserved: dict[str, Any] = {}
+    for index, name in _SDPA_TAIL_PARAMS:
+        if len(node.args) > index:
+            preserved[name] = node.args[index]
+    for name, value in node.kwargs.items():
+        if name != "attn_mask" and name not in preserved:
+            preserved[name] = value
+    return preserved
+
+
+def _block_sparse_sdpa_scale(preserved_kwargs: dict[str, Any]) -> tuple[bool, float | None]:
+    """``(supported, scale)`` for lowering an SDPA call to `BlockSparseSDPAFunction`.
+
+    The module encodes only the mask schedule plus an optional static
+    ``scale``; it cannot represent ``is_causal``, ``dropout_p``, or
+    ``enable_gqa``. When any of those is present with a non-default (or
+    non-static) value, or ``scale`` is not a literal number, the rewrite is
+    unsupported and the caller must leave the original node untouched.
+    """
+    for name, default in (("is_causal", False), ("dropout_p", 0.0), ("enable_gqa", False)):
+        if name in preserved_kwargs:
+            value = preserved_kwargs[name]
+            if value is not default and not (type(value) is type(default) and value == default):
+                return False, None
+    scale = preserved_kwargs.get("scale")
+    if scale is not None and type(scale) not in (int, float):
+        return False, None
+    return True, float(scale) if scale is not None else None
+
+
 def _try_specialize_functional_sdpa(
     gm: fx.GraphModule,
     config: StructuralConfig,
@@ -392,12 +437,16 @@ def _try_specialize_functional_sdpa(
         except ValueError:
             continue
 
+        # Only the mask argument is removed/replaced below; every sibling SDPA
+        # argument (is_causal, dropout_p, scale, enable_gqa) is preserved.
+        preserved_kwargs = _sdpa_preserved_kwargs(node)
+
         if analysis.kind == MaskKind.CAUSAL:
             with gm.graph.inserting_before(node):
                 new_node = gm.graph.call_function(
                     F.scaled_dot_product_attention,
                     (q_arg, k_arg, v_arg),
-                    {"is_causal": True},
+                    {**preserved_kwargs, "is_causal": True},
                 )
                 new_node.meta.update(node.meta)
             node.replace_all_uses_with(new_node)
@@ -414,6 +463,7 @@ def _try_specialize_functional_sdpa(
                 new_node = gm.graph.call_function(
                     F.scaled_dot_product_attention,
                     (q_arg, k_arg, v_arg),
+                    preserved_kwargs,
                 )
                 new_node.meta.update(node.meta)
             node.replace_all_uses_with(new_node)
@@ -426,11 +476,14 @@ def _try_specialize_functional_sdpa(
                 )
             )
         elif analysis.kind == MaskKind.BLOCK_SPARSE:
+            supported, scale = _block_sparse_sdpa_scale(preserved_kwargs)
+            if not supported:
+                continue
             while f"block_sparse_sdpa_{idx}" in existing_names or hasattr(gm, f"block_sparse_sdpa_{idx}"):
                 idx += 1
             mod_name = f"block_sparse_sdpa_{idx}"
             existing_names.add(mod_name)
-            bs_mod = BlockSparseSDPAFunction(analysis)
+            bs_mod = BlockSparseSDPAFunction(analysis, scale=scale)
             gm.add_submodule(mod_name, bs_mod)
             with gm.graph.inserting_before(node):
                 new_node = gm.graph.call_module(mod_name, (q_arg, k_arg, v_arg))
