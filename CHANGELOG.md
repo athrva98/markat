@@ -81,6 +81,14 @@ All notable changes to Markat are documented here. This project follows
   structure in CI with measured parity pins.
 
 ### Fixed
+- MKT-1317: `tensorrt_thor()` now admits the FP16 scheme, mirroring
+  `tensorrt_orin()`. Thor's `conv_dtypes`/`matmul_dtypes` already declared
+  `torch.float16`, but `allowed_schemes` omitted `QuantScheme.FP16`, so the
+  planner could never select an FP16 candidate on the Blackwell profile even
+  though FP16 is the only reduced-precision scheme with an end-to-end
+  ORT-Python/CPU-EP path (BF16 has no CPU-EP Gemm kernel). Existing Thor
+  users see no numerics change unless the planner now selects the newly
+  available FP16 candidate where its distortion/benefit wins.
 - MKT-1315: static INT8 QDQ output zero-points are now `int32` tensors (were
   `int64` in both `StaticINT8QDQLinear` and `StaticINT8QDQConv2d`), so
   `torch.fake_quantize_per_tensor_affine` no longer raises
