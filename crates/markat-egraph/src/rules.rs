@@ -16,7 +16,7 @@ use crate::fastmap::FastSet;
 use crate::slots::{concrete_shape, Layout};
 
 /// The standard rule names in their canonical application order.
-pub const RULE_NAMES: [&str; 57] = [
+pub const RULE_NAMES: [&str; 59] = [
     "add_zero_right",
     "add_zero_left",
     "sub_zero",
@@ -26,6 +26,8 @@ pub const RULE_NAMES: [&str; 57] = [
     "div_one",
     "double_neg",
     "redundant_contiguous",
+    "redundant_clone",
+    "expand_identity",
     "mul_const_assoc",
     "div_const_to_mul_recip",
     "absorb_scale_into_matmul",
@@ -132,6 +134,8 @@ pub fn pattern_for(name: &str) -> Option<Pattern> {
         "div_one" => Pattern::op("div", vec![x, y]),
         "double_neg" => Pattern::op("neg", vec![Pattern::op("neg", vec![x])]),
         "redundant_contiguous" => Pattern::op("contiguous", vec![x]),
+        "redundant_clone" => Pattern::op("clone", vec![x]),
+        "expand_identity" => Pattern::op("expand", vec![x]),
         "mul_const_assoc" => Pattern::op("mul", vec![Pattern::op("mul", vec![x, y]), z]),
         "div_const_to_mul_recip" => Pattern::op("div", vec![x, y]),
         "absorb_scale_into_matmul" => {
@@ -991,6 +995,53 @@ fn apply_layout_pushdown(
     None
 }
 
+/// Target shape of `expand(sizes)` over a concrete input shape, or `None`
+/// for any size below -1. Mirrors `_resolved_expand_shape` in `rules.py`:
+/// sizes right-align (shorter keeps leading input extents, longer pads
+/// leading ones) and `-1` keeps the aligned extent.
+fn resolved_expand_shape(input_shape: &[i64], sizes: &[i64]) -> Option<Vec<i64>> {
+    if sizes.iter().any(|size| *size < -1) {
+        return None;
+    }
+    let (lead, aligned): (Vec<i64>, Vec<i64>) = if sizes.len() < input_shape.len() {
+        let cut = input_shape.len() - sizes.len();
+        (input_shape[..cut].to_vec(), input_shape[cut..].to_vec())
+    } else {
+        let mut aligned = vec![1i64; sizes.len() - input_shape.len()];
+        aligned.extend_from_slice(input_shape);
+        (Vec::new(), aligned)
+    };
+    let mut resolved = lead;
+    for (index, size) in sizes.iter().enumerate() {
+        resolved.push(if *size == -1 { aligned[index] } else { *size });
+    }
+    Some(resolved)
+}
+
+/// `expand(x) -> x` when the broadcast target is exactly x's shape (and
+/// the matched class's shape). Mirrors `_apply_expand_identity` in
+/// `rules.py` (MKT-1349); any true broadcast declines.
+fn expand_identity(eg: &mut EGraph, cid: usize, x: usize) -> Option<usize> {
+    let input_shape = concrete(eg, x)?;
+    if concrete(eg, cid)? != input_shape {
+        return None;
+    }
+    let x_root = eg.find(x);
+    for node in nodes_of(eg, cid) {
+        if node.op != "expand" || node.args.len() != 1 {
+            continue;
+        }
+        if eg.find(node.args[0]) != x_root {
+            continue;
+        }
+        let sizes = attr_int_tuple(&node, 0)?;
+        if resolved_expand_shape(&input_shape, &sizes).as_deref() == Some(input_shape.as_slice()) {
+            return Some(x_root);
+        }
+    }
+    None
+}
+
 /// Apply a rule to a match, returning the equivalent class when the rule fires.
 pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Option<usize> {
     let x = subst_get(subst, "x")?;
@@ -1084,7 +1135,8 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                 None
             }
         }
-        "double_neg" | "redundant_contiguous" => Some(x),
+        "double_neg" | "redundant_contiguous" | "redundant_clone" => Some(x),
+        "expand_identity" => expand_identity(eg, cid, x),
         "mul_const_assoc" => {
             let (y, z) = (y?, z?);
             let my = meta(eg, y);

@@ -38,10 +38,10 @@ Deliberate slice limits:
 - Layout-transparency invariant (MKT-214): every ``liftable`` descriptor is
   stride-transparent -- ATen/functional semantics that never observe memory
   layout, with exact ``nn.Linear`` the only liftable module spelling.
-  ``contiguous`` is the sole liftable exception that materializes a layout,
-  and the lifting pass's opaque-consumer gate
-  (``pass_runner._is_load_bearing_contiguous``) keeps its fold
-  value-preserving.
+  ``contiguous`` and ``clone`` (MKT-1349) are the guarded liftable
+  exceptions that materialize a copy, and the lifting pass's
+  opaque-consumer gates (``pass_runner._is_load_bearing_contiguous`` and
+  ``_is_load_bearing_clone``) keep their folds value-preserving.
 
 MKT-202 addition: the functional activation spellings (``relu``, ``gelu``,
 ``silu``) and the ``unsqueeze``/``squeeze``/``unflatten`` layout ops are
@@ -93,6 +93,13 @@ operand is exactly that sigmoid applied to the mul's other operand
 (single-use, matching real floating dtypes), canonicalizes the mul to the
 fused ``silu`` e-node at lift time -- the same lift-time placement as the
 addmm expansion, so both engines share one lift and no new rule exists.
+MKT-1349 addition: ``clone`` joins the liftable set as the second guarded
+materializer beside ``contiguous`` -- the gate accepts only the preserve and
+contiguous memory formats, and ``_is_load_bearing_clone`` keeps a clone
+opaque when a direct consumer is opaque, the graph output, or a contraction
+kernel -- and a new ``expand`` descriptor (a broadcast view) joins as
+liftable layout-only. Identity-size expands fold in the rule set; true
+broadcasts stay expand e-nodes and never enter the slot layout algebra.
 """
 
 from __future__ import annotations
@@ -579,11 +586,12 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
         flops_fn=_zero_flops,
     ),
     OpDescriptor(
-        # Layout-transparency invariant (MKT-214). This is the ONLY liftable
-        # descriptor whose output materializes a fresh memory layout: every
-        # other liftable descriptor is an ATen/functional op (or exact
-        # nn.Linear, the only liftable call_module spelling) whose semantics
-        # never observe strides. That invariant is what makes
+        # Layout-transparency invariant (MKT-214). This is one of two guarded
+        # liftable descriptors whose output materializes a fresh copy
+        # (``clone`` is the other, MKT-1349): every remaining liftable
+        # descriptor is an ATen/functional op (or exact nn.Linear, the only
+        # liftable call_module spelling) whose semantics never observe
+        # strides. That invariant is what makes
         # ``pass_runner._is_load_bearing_contiguous``'s use of
         # ``_is_algebraic_node`` sound: folding ``contiguous(x) == x`` is
         # value-preserving exactly when every consumer is layout-transparent.
@@ -593,9 +601,9 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
         # operator-layer callables -- plugin overloads are rejected by their
         # op namespace, their ``__module__`` is torch-prefixed); exact
         # ``nn.Linear`` as the only liftable module spelling; and
-        # ``contiguous`` as the only materializing layout op and the only
-        # copy-modeling liftable. A future composite module or plugin op
-        # that reads raw pointers must NOT be registered with
+        # ``contiguous``/``clone`` as the only copy-modeling liftables, each
+        # behind its load-bearing gate. A future composite module or plugin
+        # op that reads raw pointers must NOT be registered with
         # ``liftable=True``: it fails that test until the reviewed set and
         # the gate's guard are consciously extended together.
         name="contiguous",
@@ -608,6 +616,39 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
         layout_only=True,
         flops_fn=_zero_flops,
         mem_bytes_fn=_copy_mem_bytes,
+    ),
+    OpDescriptor(
+        # MKT-1349: a clone copies every element without changing values --
+        # the same read + write traffic contiguous() models, and the second
+        # guarded materializer. The gate accepts only preserve/contiguous
+        # memory formats and ``_is_load_bearing_clone`` declines direct
+        # opaque/output/contraction consumers, so the ``redundant_clone``
+        # fold (``clone(x) == x``) is value-preserving exactly where it is
+        # lifted. ``layout_only`` stays False: this materializes a copy, it
+        # is not a view.
+        name="clone",
+        function_targets=_resolved_targets(
+            torch.clone, aten=(("clone", "default"),)
+        ),
+        method_names=("clone",),
+        arity=(1, 1),
+        batch_equivariant=True,
+        flops_fn=_zero_flops,
+        mem_bytes_fn=_copy_mem_bytes,
+    ),
+    OpDescriptor(
+        # Broadcast view (MKT-1349): a stride-0 view that duplicates
+        # elements, so it never enters the slot layout algebra (which is
+        # bijective). Lifted so congruence propagates rewrites beneath it
+        # and identity-size expands fold; true broadcasts are re-emitted
+        # verbatim. Sizes are absolute, so a prepended batch axis does not
+        # preserve meaning (``batch_equivariant=False``).
+        name="expand",
+        function_targets=_resolved_targets(aten=(("expand", "default"),)),
+        method_names=("expand",),
+        arity=(2, None),
+        layout_only=True,
+        flops_fn=_zero_flops,
     ),
     OpDescriptor(
         name="unsqueeze",
@@ -735,20 +776,6 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
         layout_only=True,
         liftable=False,
         flops_fn=_zero_flops,
-    ),
-    OpDescriptor(
-        # A clone copies every element without changing values: the same
-        # read + write traffic contiguous() models.
-        name="clone",
-        function_targets=_resolved_targets(
-            torch.clone, aten=(("clone", "default"),)
-        ),
-        method_names=("clone",),
-        arity=(1, 1),
-        batch_equivariant=True,
-        liftable=False,
-        flops_fn=_zero_flops,
-        mem_bytes_fn=_copy_mem_bytes,
     ),
     # ------------------------------------------------------------------
     # call_module-only descriptors (module_targets, no function/method
