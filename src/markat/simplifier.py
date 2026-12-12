@@ -79,6 +79,43 @@ def _normalize_calibration_batches(
     return batches
 
 
+def _record_resynthesis_skipped(gm: fx.GraphModule, report: SimplificationReport) -> None:
+    """Record addmm nodes left unmaterialized when every resynthesis consumer is off.
+
+    Resynthesis is gated on a consumer (horizontal fusion, structural
+    specialization, or quantization) needing ``nn.Linear`` leaves. With
+    all three disabled the gate used to skip silently -- a report with
+    zero resynthesis events and zero declines on a graph full of addmm
+    nodes (MKT-1337 census). The graph stays unchanged; the event makes
+    the skip attributable instead of indistinguishable from a decline-free
+    conversion.
+    """
+    addmm_nodes = [
+        node
+        for node in gm.graph.nodes
+        if (
+            node.op == "call_function"
+            and node.target in (torch.addmm, torch.ops.aten.addmm.default)
+        )
+        or (node.op == "call_method" and node.target == "addmm")
+    ]
+    if not addmm_nodes:
+        return
+    event = RewriteEvent(
+        phase="linear_resynthesis",
+        rule_name="linear_resynthesis_skipped",
+        description=(
+            f"Skipped linear resynthesis of {len(addmm_nodes)} addmm node(s): "
+            "horizontal fusion, structural specialization, and quantization "
+            "are all disabled, so no consumer needs materialized nn.Linear "
+            "modules; graph unchanged"
+        ),
+        target_nodes=tuple(node.name for node in addmm_nodes),
+    )
+    report.rewrites.append(event)
+    record_rewrites_from_events(gm, [event])
+
+
 class MarkatSimplifier:
     """Multi-phase PyTorch graph simplifier combining e-graphs, structure exploitation, and quantization."""
 
@@ -325,6 +362,8 @@ class MarkatSimplifier:
                 if resynth_declines:
                     report.rewrites.extend(resynth_declines)
                     record_rewrites_from_events(gm, resynth_declines)
+            else:
+                _record_resynthesis_skipped(gm, report)
             for phase_events in (
                 (
                     fuse_horizontal_linears(
@@ -370,6 +409,8 @@ class MarkatSimplifier:
             if resynthesized > 0:
                 _cleanup_unused_submodules_and_buffers(gm)
                 propagate_metadata(gm, norm_example, dynamic_shapes=dynamic_shapes)
+        else:
+            _record_resynthesis_skipped(gm, report)
 
         # 4b. Backend-mandated static scan unrolling: TensorRT and NPU profiles
         # forbid ONNX ``Scan``/``Loop``, so a bounded fixed-trip scan is expanded
