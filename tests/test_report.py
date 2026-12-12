@@ -148,21 +148,30 @@ class _Fp16OverflowFold(nn.Module):
         return (x * self.c1) * self.c2
 
 
-def test_simplify_completes_when_simplified_output_overflows_fp16() -> None:
-    """Folding 300*300 in fp16 overflows to inf; fidelity must report, not crash.
+def test_simplify_preserves_finite_fp16_overflow_chain() -> None:
+    """Cross-defect interaction (MKT-1303 x MKT-1304): simplify completes.
 
-    The simplified output itself is preserved (still inf everywhere) --
-    only the metric computation is guarded, nothing is clamped.
+    Pre-D2, constant folding reassociated 300*300 in fp16 to an inf
+    constant, the simplified output overflowed to inf, and the MKT-1304
+    metric guard reported -inf. MKT-1303's ``mul_const_assoc`` refusal now
+    keeps the sequential fp16 evaluation (0.1*300=30, *300=9000), which is
+    finite and bit-exact vs eager, so fidelity reports the 120 dB
+    exact-match cap. The crash path itself remains pinned by the direct
+    ``FidelityMetrics.compute`` unit cases above.
     """
     x = torch.tensor([[0.1, 0.2]], dtype=torch.float16)
     config = markat.SimplificationConfig(
         quantization=markat.QuantizationConfig(enabled=False)
     )
-    gm, report = markat.simplify(_Fp16OverflowFold().eval(), example_inputs=x, config=config)
+    model = _Fp16OverflowFold().eval()
+    gm, report = markat.simplify(model, example_inputs=x, config=config)
 
     assert report is not None
     assert report.fidelity is not None
-    assert report.fidelity.sqnr_db == float("-inf")
+    assert report.fidelity.sqnr_db == 120.0
+    assert report.fidelity.max_abs_error == 0.0
     with torch.no_grad():
         out = gm(x)
-    assert torch.isinf(out).all().item()
+    assert torch.isfinite(out).all().item()
+    assert out.tolist() == [[9000.0, 18000.0]]
+    assert torch.equal(out, model(x))
