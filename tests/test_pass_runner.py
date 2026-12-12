@@ -865,3 +865,143 @@ def test_egraph_emission_rejects_unknown_enode_op(
             hardware=HardwareProfile(),
             example_inputs=(torch.randn(64, 64),),
         )
+
+
+def test_resynthesize_linear_handles_aten_and_functional_linear_preserving_names() -> None:
+    """``F.linear`` and ``aten.linear.default`` with static weights become ``nn.Linear``."""
+    torch.manual_seed(111)
+
+    class _FuncLinearNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.action_head = nn.Linear(8, 4, bias=True)
+            self.no_bias = nn.Linear(8, 6, bias=False)
+            self.register_buffer("w_kw", torch.randn(5, 8))
+            self.register_buffer("b_kw", torch.randn(5))
+
+        def forward(self, x: torch.Tensor):
+            a = torch.ops.aten.linear.default(x, self.action_head.weight, self.action_head.bias)
+            b = torch.ops.aten.linear.default(x, self.no_bias.weight, None)
+            c = F.linear(x, self.w_kw, bias=self.b_kw)
+            return a, b, c
+
+    model = _FuncLinearNet().eval()
+    x = torch.randn(3, 8)
+    gm = fx.symbolic_trace(model)
+    with torch.no_grad():
+        ref = model(x)
+
+    assert resynthesize_linear_modules(gm) == 3
+    call_mods = {str(n.target) for n in gm.graph.nodes if n.op == "call_module"}
+    assert "action_head" in call_mods
+    assert "no_bias" in call_mods
+    assert any(name.startswith("simplified_linear") for name in call_mods)
+    assert isinstance(gm.get_submodule("action_head"), nn.Linear)
+    assert gm.get_submodule("no_bias").bias is None
+    with torch.no_grad():
+        out = gm(x)
+    for r, o in zip(ref, out):
+        assert torch.allclose(r, o, atol=1e-6)
+
+    # Guard checks: non-static weight, non-static bias, bad bias shape, extra kwargs, meta weight.
+    g = fx.Graph()
+    px = g.placeholder("x")
+    pw = g.placeholder("w")
+    pb = g.placeholder("b")
+    root = nn.Module()
+    root.register_buffer("good_w", torch.randn(4, 8))
+    root.register_buffer("bad_b", torch.randn(3))
+    root.register_buffer("meta_w", torch.empty((4, 8), device="meta"))
+    g.call_function(F.linear, args=(px, pw))
+    g.call_function(F.linear, args=(px, g.get_attr("good_w"), pb))
+    g.call_function(F.linear, args=(px, g.get_attr("good_w"), g.get_attr("bad_b")))
+    g.call_function(F.linear, args=(px, g.get_attr("good_w")), kwargs={"unexpected": 1})
+    g.call_function(F.linear, args=(px, g.get_attr("meta_w")))
+    g.output(px)
+    gm_guards = fx.GraphModule(root, g)
+    assert resynthesize_linear_modules(gm_guards) == 0
+
+
+def test_simplify_export_frontend_reaches_horizontal_fusion_and_quantization() -> None:
+    """``frontend='export'`` reaches horizontal fusion and quantization without e-graph rewrites."""
+    import markat
+    from markat.config import (
+        QuantizationConfig,
+        QuantScheme,
+        SimplificationConfig,
+        StructuralConfig,
+    )
+
+    class _ExportMLP(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.q = nn.Linear(32, 32)
+            self.k = nn.Linear(32, 32)
+            self.v = nn.Linear(32, 32)
+            self.fc = nn.Linear(32, 32, bias=False)
+            self.bn = nn.BatchNorm1d(32)
+            self.action_head = nn.Linear(32, 16)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            h = torch.relu(self.q(x) + self.k(x) + self.v(x))
+            h = torch.relu(self.bn(self.fc(h)))
+            return self.action_head(h)
+
+    torch.manual_seed(112)
+    model = _ExportMLP().eval()
+    x = torch.randn(4, 32)
+    cal = [(torch.randn(4, 32),) for _ in range(4)]
+
+    quant_cfg = QuantizationConfig(
+        enabled=True,
+        candidate_schemes=[QuantScheme.FP32, QuantScheme.INT8_WEIGHT_ONLY],
+        min_sqnr_db=10.0,
+        max_relative_l2_error=0.5,
+        enable_smoothquant=False,
+        enable_hadamard_rotation=False,
+    )
+    cfg = SimplificationConfig(
+        frontend="export",
+        algebraic=AlgebraicConfig(enabled=True, enable_egraph=True, enable_horizontal_fusion=True),
+        structural=StructuralConfig(enabled=False),
+        quantization=quant_cfg,
+        verify_numerics=False,
+    )
+    _, report = markat.simplify(
+        model,
+        example_inputs=(x,),
+        calibration_data=cal,
+        config=cfg,
+    )
+    rules = {e.rule_name for e in report.rewrites}
+    assert "linear_bn_fusion" in rules
+    assert "sibling_linear_fusion" in rules
+    assert any(
+        decision.scheme == QuantScheme.INT8_WEIGHT_ONLY
+        for name, decision in report.quantization_map.items()
+        if "action_head" not in name
+    )
+    assert any(
+        "action_head" in name and decision.scheme == QuantScheme.FP32
+        for name, decision in report.quantization_map.items()
+    )
+
+    # Also verify export frontend with algebraic=False still quantizes static-weight linears.
+    cfg_no_alg = SimplificationConfig(
+        frontend="export",
+        algebraic=AlgebraicConfig(enabled=False),
+        structural=StructuralConfig(enabled=False),
+        quantization=quant_cfg,
+        verify_numerics=False,
+    )
+    _, report_no_alg = markat.simplify(
+        model,
+        example_inputs=(x,),
+        calibration_data=cal,
+        config=cfg_no_alg,
+    )
+    assert any(
+        decision.scheme == QuantScheme.INT8_WEIGHT_ONLY
+        for name, decision in report_no_alg.quantization_map.items()
+        if "action_head" not in name
+    )
