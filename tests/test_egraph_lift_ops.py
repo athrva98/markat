@@ -7,6 +7,8 @@ emission and pricing.
 
 from __future__ import annotations
 
+import operator
+
 import pytest
 import torch
 import torch.fx as fx
@@ -30,6 +32,7 @@ from markat.egraph.pass_runner import (
     run_egraph_simplification,
 )
 from markat.egraph.rules import build_standard_rules, static_slice_bounds
+from markat.ir.ops_registry import lookup_op
 
 RULES = {rule.name: rule for rule in build_standard_rules()}
 
@@ -510,8 +513,12 @@ def test_gate_accepts_only_the_documented_conv_keywords() -> None:
     bad = graph.call_function(F.conv2d, (x, w), {"stride": 1, "padding_mode": "zeros"})
     assert _is_algebraic_node(ok, {}) is True
     assert _is_algebraic_node(bad, {}) is False
+    # MKT-1342: ``alpha == 1`` is the plain add the e-node denotes, so the
+    # keyword form lifts; any other alpha changes values and stays opaque.
     add_kw = graph.call_function(torch.add, (x, w), {"alpha": 1.0})
-    assert _is_algebraic_node(add_kw, {}) is False
+    assert _is_algebraic_node(add_kw, {}) is True
+    add_kw2 = graph.call_function(torch.add, (x, w), {"alpha": 2.0})
+    assert _is_algebraic_node(add_kw2, {}) is False
 
 
 def test_matmul_single_use_requires_a_matmul_with_one_user() -> None:
@@ -767,3 +774,299 @@ def test_cat_and_slice_cost_guards_survive_unknown_operand_ranks(monkeypatch) ->
         example_inputs=None,
     )
     assert isinstance(events, list)
+
+
+# ---------------------------------------------------------------------------
+# MKT-1342: ATen elementwise spellings lift (census category (a)/(d)).
+#
+# The decomposed/export census showed ``aten.add.Tensor`` / ``aten.mul.Tensor``
+# / ``aten.div.Tensor`` resolving to no registry descriptor, so every
+# residual add, SwiGLU mul and attention-scale div in an exported graph was
+# an opaque leaf and no elementwise rule could match across it, while the
+# equivalent FX-traced graph fired ``div_const_to_mul_recip`` and
+# ``absorb_scale_into_matmul``. These tests pin the ATen spellings onto the
+# existing liftable descriptors and prove the rules now fire end to end in
+# both engines, with the alpha/rounding-mode/dtype fallbacks staying opaque.
+# ---------------------------------------------------------------------------
+
+
+def _run_gm(monkeypatch: pytest.MonkeyPatch, engine: str, gm: fx.GraphModule, *sample):
+    monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
+    monkeypatch.setenv("MARKAT_EGRAPH", engine)
+    with torch.no_grad():
+        reference = gm(*sample)
+    events = run_egraph_simplification(
+        gm,
+        config=AlgebraicConfig(enabled=True),
+        hardware=HardwareProfile(),
+        example_inputs=tuple(sample),
+    )
+    with torch.no_grad():
+        output = gm(*sample)
+    return events, reference, output
+
+
+def _aten_gm(build) -> fx.GraphModule:
+    graph = fx.Graph()
+    gm = fx.GraphModule(nn.Module(), graph)
+    build(gm, graph)
+    gm.graph.lint()
+    gm.recompile()
+    return gm
+
+
+def test_aten_elementwise_spellings_resolve_and_pass_the_gate() -> None:
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    y = graph.placeholder("y")
+    cases = [
+        (torch.ops.aten.add.Tensor, (x, y), {}, "add"),
+        (torch.ops.aten.add.Scalar, (x, 1.5), {}, "add"),
+        (torch.ops.aten.sub.Tensor, (x, y), {}, "sub"),
+        (torch.ops.aten.sub.Scalar, (x, 1.5), {}, "sub"),
+        (torch.ops.aten.mul.Tensor, (x, y), {}, "mul"),
+        (torch.ops.aten.mul.Scalar, (x, 2.0), {}, "mul"),
+        (torch.ops.aten.div.Tensor, (x, y), {}, "div"),
+        (torch.ops.aten.div.Scalar, (x, 2.0), {}, "div"),
+        (torch.ops.aten.neg.default, (x,), {}, "neg"),
+        (torch.ops.aten.add.Tensor, (x, y), {"alpha": 1}, "add"),
+        (torch.ops.aten.sub.Scalar, (x, 1.5), {"alpha": 1.0}, "sub"),
+    ]
+    for target, args, kwargs, expected_name in cases:
+        node = graph.call_function(target, args, kwargs)
+        descriptor = lookup_op(node)
+        assert descriptor is not None, str(target)
+        assert descriptor.name == expected_name, str(target)
+        assert descriptor.liftable is True, str(target)
+        assert _is_algebraic_node(node, {}) is True, str(target)
+    # Value-changing spellings stay opaque: a non-unit alpha scales the
+    # second operand, a rounding mode changes integer division, a bool
+    # alpha is not the numeric 1, and unknown kwargs are never assumed away.
+    declined = [
+        graph.call_function(torch.ops.aten.add.Tensor, (x, y), {"alpha": 2}),
+        graph.call_function(torch.ops.aten.add.Tensor, (x, y), {"alpha": 2.0}),
+        graph.call_function(torch.ops.aten.sub.Tensor, (x, y), {"alpha": True}),
+        graph.call_function(torch.ops.aten.add.Tensor, (x, y), {"alpha": y}),
+        graph.call_function(
+            torch.ops.aten.div.Tensor, (x, y), {"rounding_mode": "floor"}
+        ),
+        graph.call_function(torch.ops.aten.mul.Tensor, (x, y), {"bogus": 1}),
+    ]
+    for node in declined:
+        assert _is_algebraic_node(node, {}) is False, node.kwargs
+
+
+def _scale_matmul_gm(op_target, scalar: float) -> fx.GraphModule:
+    def build(gm: fx.GraphModule, graph: fx.Graph) -> None:
+        gm.register_buffer("w", torch.randn(8, 16))
+        x = graph.placeholder("x")
+        w = graph.get_attr("w")
+        scaled = graph.call_function(op_target, (x, scalar))
+        y = graph.call_function(torch.ops.aten.matmul.default, (scaled, w))
+        graph.output(y)
+
+    return _aten_gm(build)
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_aten_scale_absorption_fires_end_to_end(
+    monkeypatch: pytest.MonkeyPatch, engine
+) -> None:
+    """``(x * 2) @ W`` in ATen spelling: absorb fires and the mul is gone."""
+    torch.manual_seed(23)
+    gm = _scale_matmul_gm(torch.ops.aten.mul.Tensor, 2.0)
+    sample = torch.randn(4, 8)
+    events, reference, output = _run_gm(monkeypatch, engine, gm, sample)
+    assert events, engine
+    assert "absorb_scale_into_matmul" in events[0].rule_name, engine
+    _assert_matches(output, reference)
+    # Extraction ships the absorbed form: no mul of the data operand remains.
+    assert not any(
+        node.op == "call_function"
+        and node.target in (torch.ops.aten.mul.Tensor, torch.ops.aten.mul.Scalar)
+        for node in gm.graph.nodes
+    ), engine
+    assert events[0].nodes_after < events[0].nodes_before, engine
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_aten_div_const_reciprocal_absorption_fires_end_to_end(
+    monkeypatch: pytest.MonkeyPatch, engine
+) -> None:
+    """``(x / 4) @ W`` in ATen spelling: div->mul-recip then absorb fires."""
+    torch.manual_seed(29)
+    gm = _scale_matmul_gm(torch.ops.aten.div.Tensor, 4.0)
+    sample = torch.randn(4, 8)
+    events, reference, output = _run_gm(monkeypatch, engine, gm, sample)
+    assert events, engine
+    assert "div_const_to_mul_recip" in events[0].rule_name, engine
+    assert "absorb_scale_into_matmul" in events[0].rule_name, engine
+    _assert_matches(output, reference)
+    assert not any(
+        node.op == "call_function" and node.target is torch.ops.aten.div.Tensor
+        for node in gm.graph.nodes
+    ), engine
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_aten_swiglu_residual_chain_lifts_and_folds_identities(
+    monkeypatch: pytest.MonkeyPatch, engine
+) -> None:
+    """SwiGLU mul + residual add lift; ``* 1`` / ``/ 1`` identities fold."""
+    torch.manual_seed(31)
+
+    def build(gm: fx.GraphModule, graph: fx.Graph) -> None:
+        x = graph.placeholder("x")
+        y = graph.placeholder("y")
+        gate = graph.call_function(torch.ops.aten.silu.default, (x,))
+        mixed = graph.call_function(torch.ops.aten.mul.Tensor, (gate, y))
+        residual = graph.call_function(torch.ops.aten.add.Tensor, (mixed, x))
+        scaled = graph.call_function(torch.ops.aten.mul.Scalar, (residual, 1.0))
+        out = graph.call_function(torch.ops.aten.div.Tensor, (scaled, 1.0))
+        graph.output(out)
+
+    gm = _aten_gm(build)
+    sample_x = torch.randn(4, 8)
+    sample_y = torch.randn(4, 8)
+    events, reference, output = _run_gm(monkeypatch, engine, gm, sample_x, sample_y)
+    assert events, engine
+    assert "mul_one_right" in events[0].rule_name, engine
+    assert "div_one" in events[0].rule_name, engine
+    _assert_matches(output, reference)
+    targets = {
+        str(node.target) for node in gm.graph.nodes if node.op == "call_function"
+    }
+    assert "aten.mul.Scalar" not in targets, engine
+    assert "aten.div.Tensor" not in targets, engine
+    # The SwiGLU mul and residual add survive as one mul and one add,
+    # re-emitted in the operator spellings the splicer uses.
+    emitted = {node.target for node in gm.graph.nodes if node.op == "call_function"}
+    assert operator.mul in emitted and operator.add in emitted, engine
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize("alpha,expected_events", [(2.0, False), (1.0, True)])
+def test_aten_add_alpha_gate_end_to_end(
+    monkeypatch: pytest.MonkeyPatch, engine, alpha, expected_events
+) -> None:
+    """``alpha == 2`` stays opaque (values would change); ``alpha == 1`` lifts."""
+
+    def build(gm: fx.GraphModule, graph: fx.Graph) -> None:
+        x = graph.placeholder("x")
+        y = graph.placeholder("y")
+        total = graph.call_function(
+            torch.ops.aten.add.Tensor, (x, y), {"alpha": alpha}
+        )
+        out = graph.call_function(torch.ops.aten.mul.Scalar, (total, 1.0))
+        graph.output(out)
+
+    torch.manual_seed(37)
+    gm = _aten_gm(build)
+    sample_x = torch.randn(4, 8)
+    sample_y = torch.randn(4, 8)
+    events, reference, output = _run_gm(monkeypatch, engine, gm, sample_x, sample_y)
+    _assert_matches(output, reference)
+    if expected_events:
+        assert events, engine
+        assert "mul_one_right" in events[0].rule_name, engine
+    else:
+        # The add stays opaque, so the mul island has an opaque leaf input
+        # only: mul_one may still fold the scalar, but the add node itself
+        # must survive verbatim with its alpha.
+        assert any(
+            node.op == "call_function"
+            and node.target is torch.ops.aten.add.Tensor
+            and node.kwargs.get("alpha") == 2.0
+            for node in gm.graph.nodes
+        ), engine
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_aten_div_rounding_mode_stays_opaque(
+    monkeypatch: pytest.MonkeyPatch, engine
+) -> None:
+    # ``rounding_mode`` is not in this torch build's aten.div.Tensor schema,
+    # so such a node (from other FX builders) cannot execute; the pin is
+    # structural: the pass must not lift it (lifting would drop the mode).
+    def build(gm: fx.GraphModule, graph: fx.Graph) -> None:
+        x = graph.placeholder("x")
+        y = graph.placeholder("y")
+        out = graph.call_function(
+            torch.ops.aten.div.Tensor, (x, y), {"rounding_mode": "floor"}
+        )
+        graph.output(out)
+
+    gm = _aten_gm(build)
+    monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
+    monkeypatch.setenv("MARKAT_EGRAPH", engine)
+    events = run_egraph_simplification(
+        gm,
+        config=AlgebraicConfig(enabled=True),
+        hardware=HardwareProfile(),
+        example_inputs=(torch.randn(2, 2), torch.randn(2, 2)),
+    )
+    assert events == [], engine
+    assert any(
+        node.op == "call_function"
+        and node.target is torch.ops.aten.div.Tensor
+        and node.kwargs.get("rounding_mode") == "floor"
+        for node in gm.graph.nodes
+    ), engine
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize(
+    "scalar,should_fold,expected_sign",
+    [(-0.0, True, -1.0), (0.0, False, 1.0)],
+)
+def test_aten_add_scalar_signed_zero_boundary_both_engines(
+    monkeypatch: pytest.MonkeyPatch, engine, scalar, should_fold, expected_sign
+) -> None:
+    """Only the ``-0.0`` addend is an exact identity for ATen-scalar adds."""
+
+    def build(gm: fx.GraphModule, graph: fx.Graph) -> None:
+        x = graph.placeholder("x")
+        out = graph.call_function(torch.ops.aten.add.Scalar, (x, scalar))
+        graph.output(out)
+
+    gm = _aten_gm(build)
+    sample = torch.tensor([[-0.0, 1.5, -2.5]])
+    events, reference, output = _run_gm(monkeypatch, engine, gm, sample)
+    assert torch.equal(output, reference)
+    # The -0.0 lane proves exactness: folded or not, its sign is preserved
+    # only by the elidable spelling, while +0.0 flips it and must stay.
+    assert bool(torch.signbit(output[0, 0])) is (expected_sign < 0), engine
+    has_add = any(
+        node.op == "call_function" and node.target is torch.ops.aten.add.Scalar
+        for node in gm.graph.nodes
+    )
+    assert has_add is (not should_fold), engine
+    if should_fold:
+        assert events and "add_zero_right" in events[0].rule_name, engine
+    else:
+        assert events == [], engine
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_aten_add_dtype_promotion_refuses_identity_fold(
+    monkeypatch: pytest.MonkeyPatch, engine
+) -> None:
+    """int32 tensor + float32 ``-0.0`` tensor promotes: the fold must refuse."""
+
+    def build(gm: fx.GraphModule, graph: fx.Graph) -> None:
+        gm.register_buffer("neg_zero", torch.tensor(-0.0))
+        x = graph.placeholder("x")
+        c = graph.get_attr("neg_zero")
+        out = graph.call_function(torch.ops.aten.add.Tensor, (x, c))
+        graph.output(out)
+
+    gm = _aten_gm(build)
+    sample = torch.tensor([[1, -2], [0, 3]], dtype=torch.int32)
+    events, reference, output = _run_gm(monkeypatch, engine, gm, sample)
+    assert events == [], engine
+    assert output.dtype == torch.float32
+    assert torch.equal(output, reference)
+    assert any(
+        node.op == "call_function" and node.target is torch.ops.aten.add.Tensor
+        for node in gm.graph.nodes
+    ), engine
