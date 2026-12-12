@@ -19,7 +19,9 @@ from markat.robotics.multistream import (
     _concrete_shape,
     _grid_sample_group_key,
     _grid_sample_options,
+    _is_mutating_node,
     _sibling_slice_info,
+    _target_op_name,
     _try_unwrap_split_sequence,
     vectorize_isomorphic_streams,
 )
@@ -1431,6 +1433,199 @@ def test_submodule_streams_decline_hooked_tower() -> None:
     assert events == []
     assert len(_tower_calls(gm)) == 2
     assert any("forward hooks" in d for d in _submodule_declines(gm))
+
+
+def test_submodule_streams_decline_live_source_mutation() -> None:
+    # Reviewer repro (MKT-1321 fix round 1): slices are extracted, then a
+    # live ``images.mul_(0)`` (whose result feeds the output) zeroes the
+    # shared storage before the tower calls. Original calls read the slice
+    # views after the mutation; a batched clone inserted after the source
+    # would snapshot the pre-mutation values and silently change numerics.
+    torch.manual_seed(1401)
+
+    class Scene(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.tower = _LeafVisionTower()
+
+        def forward(
+            self, images: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            s0 = images[:, 0]
+            s1 = images[:, 1]
+            zeroed = images.mul_(0)
+            a = self.tower(s0)
+            b = self.tower(s1)
+            return a, b, zeroed[:, 0]
+
+    example = torch.randn(2, 2, 3, 8, 8)
+    gm = _ingested_leaf_scene(Scene(), example)
+    with torch.no_grad():
+        ref = gm(example.clone())
+    events = vectorize_isomorphic_streams(gm)
+    assert events == []
+    assert len(_tower_calls(gm)) == 2
+    declines = _submodule_declines(gm)
+    assert any("in-place mutation of the stacked source" in d for d in declines)
+    with torch.no_grad():
+        out = gm(example.clone())
+    for expected, actual in zip(ref, out):
+        assert torch.equal(actual, expected)
+
+
+def test_submodule_streams_batches_on_rebound_mutated_source() -> None:
+    # The rebound form is safe: ``images = images.relu_()`` produces the
+    # stacked source itself, slices hang off the relu_ node, and the batched
+    # clone (inserted after that node) snapshots post-mutation values,
+    # exactly like the original slice views.
+    torch.manual_seed(1402)
+
+    class Scene(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.tower = _LeafVisionTower()
+
+        def forward(self, images: torch.Tensor) -> torch.Tensor:
+            images = images.relu_()
+            return self.tower(images[:, 0]) + self.tower(images[:, 1])
+
+    example = torch.randn(2, 2, 3, 8, 8)
+    gm = _ingested_leaf_scene(Scene(), example)
+    with torch.no_grad():
+        ref = gm(example.clone())
+    events = vectorize_isomorphic_streams(gm)
+    assert [event.rule_name for event in events] == [
+        "isomorphic_submodule_stream_batching"
+    ]
+    assert len(_tower_calls(gm)) == 1
+    assert not any(
+        "in-place mutation" in d for d in _submodule_declines(gm)
+    )
+    with torch.no_grad():
+        torch.testing.assert_close(
+            gm(example.clone()), ref, atol=1e-5, rtol=1e-5
+        )
+    gm.graph.lint()
+
+
+def test_submodule_streams_decline_forward_pre_hooked_tower() -> None:
+    torch.manual_seed(1403)
+
+    class Scene(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.tower = _LeafVisionTower()
+
+        def forward(self, images: torch.Tensor) -> torch.Tensor:
+            return self.tower(images[:, 0]) + self.tower(images[:, 1])
+
+    example = torch.randn(2, 2, 3, 8, 8)
+    gm = _ingested_leaf_scene(Scene(), example)
+    gm.tower.register_forward_pre_hook(lambda module, args: args)
+    events = vectorize_isomorphic_streams(gm)
+    assert events == []
+    assert len(_tower_calls(gm)) == 2
+    assert any("forward pre-hooks" in d for d in _submodule_declines(gm))
+
+
+def test_submodule_clone_protects_source_from_inplace_tower() -> None:
+    # Clone-necessity pin: the tower relu_s its input in place. In the
+    # original graph that writes through the slice views into the stacked
+    # source; batched, it must act on the clone so the source (and its
+    # other consumers, here ``total`` computed before the calls) is
+    # unaffected and per-camera outputs still match.
+    torch.manual_seed(1404)
+
+    class InplaceTower(nn.Module):
+        _markat_is_leaf = True
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.fc = nn.Linear(8, 16)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.fc(x.relu_())
+
+    class Scene(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.tower = InplaceTower()
+
+        def forward(
+            self, images: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            total = images.sum()
+            a = self.tower(images[:, 0])
+            b = self.tower(images[:, 1])
+            return a, b, total
+
+    example = torch.randn(2, 2, 8)
+    gm = _ingested_leaf_scene(Scene(), example)
+    with torch.no_grad():
+        ref = gm(example.clone())
+    events = vectorize_isomorphic_streams(gm)
+    assert [event.rule_name for event in events] == [
+        "isomorphic_submodule_stream_batching"
+    ]
+    assert len(_tower_calls(gm)) == 1
+    batched_input = example.clone()
+    with torch.no_grad():
+        out = gm(batched_input)
+    for expected, actual in zip(ref, out):
+        torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
+    # The in-place tower op hit the clone, not the caller's stacked tensor.
+    assert torch.equal(batched_input, example)
+    gm.graph.lint()
+
+
+def test_mutation_node_helpers_cover_spellings() -> None:
+    assert _target_op_name("mul_") == "mul_"
+    assert _target_op_name("aten.mul_.Tensor") == "mul_"
+    assert _target_op_name("aten::mul_.Tensor") == "mul_"
+    assert _target_op_name(torch.ops.aten.mul_.Tensor) == "mul_"
+    assert _target_op_name(torch.ops.aten.mul.Tensor) == "mul"
+    assert _target_op_name(F.relu) == "relu"
+
+    root = nn.Module()
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    setitem = graph.call_function(operator.setitem, (x, 0, x))
+    inplace_relu = graph.call_function(F.relu, (x,), {"inplace": True})
+    plain_relu = graph.call_function(F.relu, (x,), {"inplace": False})
+    aten_mul = graph.call_function(torch.ops.aten.mul_.Tensor, (x, x))
+    graph.output(x)
+    fx.GraphModule(root, graph)
+    assert _is_mutating_node(setitem)
+    assert _is_mutating_node(inplace_relu)
+    assert not _is_mutating_node(plain_relu)
+    assert _is_mutating_node(aten_mul)
+
+
+def test_submodule_streams_batch_with_unused_view_of_source() -> None:
+    # A non-mutating view of the stacked source that is not a group input
+    # joins the alias set during the forward scan without declining.
+    torch.manual_seed(1405)
+
+    class Scene(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.tower = _LeafVisionTower()
+
+        def forward(self, images: torch.Tensor) -> torch.Tensor:
+            _unused_view = images.permute(1, 0, 2, 3, 4)
+            return self.tower(images[:, 0]) + self.tower(images[:, 1])
+
+    example = torch.randn(2, 2, 3, 8, 8)
+    gm = _ingested_leaf_scene(Scene(), example)
+    with torch.no_grad():
+        ref = gm(example)
+    events = vectorize_isomorphic_streams(gm)
+    assert [event.rule_name for event in events] == [
+        "isomorphic_submodule_stream_batching"
+    ]
+    assert len(_tower_calls(gm)) == 1
+    with torch.no_grad():
+        torch.testing.assert_close(gm(example), ref, atol=1e-5, rtol=1e-5)
 
 
 def _manual_slice_graph(build) -> tuple[fx.GraphModule, fx.Node, fx.Node]:

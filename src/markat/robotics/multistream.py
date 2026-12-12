@@ -80,6 +80,65 @@ _RNG_MODULES = (
     nn.FeatureAlphaDropout,
 )
 
+# Ops whose output shares storage with an input (so mutating the output, or
+# an output of one of these, mutates the input tensor too).
+_VIEW_METHODS = {
+    "permute",
+    "transpose",
+    "squeeze",
+    "unsqueeze",
+    "narrow",
+    "select",
+    "view",
+    "reshape",
+    "expand",
+    "t",
+    "movedim",
+    "swapaxes",
+    "detach",
+    "contiguous",
+    "as_strided",
+    "flatten",
+    "unflatten",
+    "split",
+    "chunk",
+}
+
+_VIEW_FUNCTIONS = {
+    torch.permute,
+    torch.reshape,
+    torch.transpose,
+    torch.select,
+    torch.narrow,
+    torch.squeeze,
+    torch.unsqueeze,
+    torch.detach,
+    torch.t,
+    torch.movedim,
+    torch.swapaxes,
+    torch.as_strided,
+    torch.flatten,
+    torch.unflatten,
+    torch.split,
+    torch.chunk,
+}
+
+_INPLACE_OPERATOR_TARGETS = {
+    operator.setitem,
+    operator.iadd,
+    operator.isub,
+    operator.imul,
+    operator.itruediv,
+    operator.ifloordiv,
+    operator.imod,
+    operator.ipow,
+    operator.ilshift,
+    operator.irshift,
+    operator.iand,
+    operator.ior,
+    operator.ixor,
+}
+
 _SUBMODULE_DECLINES_META = "markat_multistream_submodule_declines"
 
 
@@ -209,9 +268,14 @@ def _submodule_batch_blocker(mod: nn.Module) -> str | None:
     The existing zipper relies on its module whitelist for purity; a leaf
     submodule outside that whitelist is opaque, so only deterministic
     eval-mode executions are batched: any training-mode descendant (RNG
-    modules and batch-statistics norms included) or a registered forward
-    hook blocks the rewrite.
+    modules and batch-statistics norms included) or a registered forward /
+    forward-pre hook blocks the rewrite.
+
+    Known limitation: randomness drawn *functionally* inside an opaque leaf
+    forward (e.g. ``F.dropout`` with its default ``training=True``) is not
+    visible to this module-tree audit -- only RNG *modules* are declined.
     """
+
     for sub in mod.modules():
         if isinstance(sub, _RNG_MODULES) and sub.training:
             return (
@@ -226,6 +290,94 @@ def _submodule_batch_blocker(mod: nn.Module) -> str | None:
             )
         if getattr(sub, "_forward_hooks", None):
             return "submodule registers forward hooks (side effects cannot be batched safely)"
+        if getattr(sub, "_forward_pre_hooks", None):
+            return (
+                "submodule registers forward pre-hooks "
+                "(side effects cannot be batched safely)"
+            )
+    return None
+
+
+def _target_op_name(target: Any) -> str:
+    """Short op name for a trailing-underscore check across spellings.
+
+    Covers method strings (``"mul_"``), plain functions (``torch.Tensor.mul_``
+    descriptors, ``F.*``), and ATen overloads (``aten.mul_.Tensor`` /
+    ``aten::mul_.Tensor``).
+    """
+    raw = getattr(target, "__name__", None) or str(target)
+    if "::" in raw:
+        raw = raw.split("::", 1)[1]
+    if raw.startswith("aten."):
+        raw = raw[len("aten.") :]
+    return raw.split(".")[0].split("(")[0].strip()
+
+
+def _is_mutating_node(node: fx.Node) -> bool:
+    """True for nodes that write into an input tensor's storage in place."""
+    if node.op == "call_function" and node.target in _INPLACE_OPERATOR_TARGETS:
+        return True
+    if node.kwargs.get("inplace") is True:
+        return True
+    if node.op not in ("call_function", "call_method"):
+        return False
+    op_name = _target_op_name(node.target)
+    return len(op_name) > 1 and op_name.endswith("_")
+
+
+def _is_view_node(node: fx.Node) -> bool:
+    """True when ``node``'s output shares storage with one of its inputs."""
+    if node.op == "call_method":
+        return str(node.target) in _VIEW_METHODS
+    if node.op == "call_function":
+        # Tensor indexing (``x[:, i]``, ``x[i]``) is a view; ``split`` pieces
+        # reached through ``getitem`` are views of the split source.
+        return node.target is operator.getitem or node.target in _VIEW_FUNCTIONS
+    return False
+
+
+def _find_stacked_source_mutation(
+    gm: fx.GraphModule,
+    src: fx.Node,
+    slice_nodes: list[fx.Node],
+    group: list[fx.Node],
+) -> fx.Node | None:
+    """First in-place mutation of the stacked storage before the last call.
+
+    The batched clone is inserted right after ``src`` and snapshots its
+    values at that point, while the original calls read slice *views* at
+    their own positions. A live mutation (e.g. ``images.mul_(0)`` whose
+    result is used elsewhere) between ``src`` and the last group call would
+    therefore be seen by later original calls but not by the batched clone,
+    silently changing numerics. Scan graph order in that window for a
+    mutating node reading ``src``, a slice, or any storage-aliasing view of
+    them (views forward from them, and the view chain backward from ``src``
+    itself). Mutations that *produce* ``src`` (the rebound
+    ``images = images.relu_()`` form) sit before the window and stay safe.
+    """
+    alias: set[fx.Node] = {src, *slice_nodes}
+    for start in (src, *slice_nodes):
+        current = start
+        while _is_view_node(current) and current.all_input_nodes:
+            parent = current.all_input_nodes[0]
+            alias.add(parent)
+            current = parent
+    for node in gm.graph.nodes:
+        if (
+            node not in alias
+            and _is_view_node(node)
+            and any(parent in alias for parent in node.all_input_nodes)
+        ):
+            alias.add(node)
+
+    ordered = list(gm.graph.nodes)
+    index_of = {node: idx for idx, node in enumerate(ordered)}
+    last_call_idx = max(index_of[node] for node in group)
+    for node in ordered[index_of[src] + 1 : last_call_idx]:
+        if _is_mutating_node(node) and any(
+            parent in alias for parent in node.all_input_nodes
+        ):
+            return node
     return None
 
 
@@ -492,9 +644,13 @@ def _vectorize_submodule_streams(
     the clone keeps a hypothetical in-place tower op from writing through a
     view into the shared source), inserted right after the source -- an
     ancestor of every slice, call, and consumer, so the rewrite never
-    crosses a consumer the way a ``cat`` of late slice nodes would. Outputs
-    are split back per camera. Whitelisted modules are left to the generic
-    zipper. Refusals are recorded in ``gm.meta`` declines, never as rewrites.
+    crosses a consumer the way a ``cat`` of late slice nodes would. A live
+    in-place mutation of the stacked storage between the source and the last
+    call (``_find_stacked_source_mutation``) declines the group, since the
+    clone would snapshot pre-mutation values the later original calls never
+    see. Outputs are split back per camera. Whitelisted modules are left to
+    the generic zipper. Refusals are recorded in ``gm.meta`` declines, never
+    as rewrites.
     """
     total_stages = 0
     stream_widths: set[int] = set()
@@ -539,11 +695,16 @@ def _vectorize_submodule_streams(
                 gm,
                 "distinct submodule targets "
                 + ", ".join(sorted(targets))
-                + ": separate module instances are not batched (weights differ)",
+                + ": calls on distinct targets are not batched together "
+                "(separate module instances, weights differ); same-target "
+                "groups may still batch",
             )
 
     for key in sorted(groups, key=repr):
-        group = groups[key]
+        # Groups were snapshotted before any merge; an earlier merge in this
+        # loop may have eliminated a later group's nodes as dead code.
+        live_nodes = set(gm.graph.nodes)
+        group = [node for node in groups[key] if node in live_nodes]
         if len(group) < 2:
             continue
         target = str(key[1])
@@ -584,6 +745,16 @@ def _vectorize_submodule_streams(
             continue
         src = valid_infos[0][0]
         stack_dim = valid_infos[0][1]
+        mutation = _find_stacked_source_mutation(gm, src, in_nodes, group)
+        if mutation is not None:
+            _record_submodule_decline(
+                gm,
+                f"{target}: in-place mutation of the stacked source "
+                f"(node {mutation.name}) between the source definition and "
+                "the last stream call; the batched clone would snapshot "
+                "pre-mutation values",
+            )
+            continue
         src_shape = _concrete_shape(extract_node_shape_dtype(src)[0])
         src_dtype = extract_node_shape_dtype(src)[1]
         assert src_shape is not None  # _sibling_slice_info requires concrete source shape
