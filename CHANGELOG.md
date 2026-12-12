@@ -339,6 +339,32 @@ All notable changes to Markat are documented here. This project follows
   structure in CI with measured parity pins.
 
 ### Fixed
+- MKT-1338: the planner no longer prices FP8 (E4M3) candidates at their
+  in-range isolated distortion or at zero QDQ overhead. FP8 activation
+  scales are calibrated to the observed range, so on an iterative
+  (rollout) consumer whose state drifts outside that range the clipped
+  activations saturate: on the new fixture (residual velocity model,
+  10-step Euler rollout, single-batch calibration) the planner-selected
+  assignment measured 26.6 dB single-step but 13.7 dB over the rollout
+  (measured rollout/single distortion-energy ratios 12.5x FP8-all, 19.5x
+  mixed selection; FP16, which has no calibrated activation clip, 0.58x),
+  yet was selected under the 26 dB floor. FP8 candidate distortions are
+  now priced at 20x isolated distortion (conservative against both
+  measurements; reported SQNR drops by the same 13.0 dB), and the
+  roofline latency prices each scheme's QDQ activation sweeps counted
+  from the exported ONNX census (FP8 Linear: Div/Clip/Cast/Cast/Mul over
+  the input vs FP16's two boundary casts; INT8 dynamic 11 nodes vs
+  weight-only's single folded Gemm). Numerics disclosure: scheme
+  selection changes wherever the 26 dB distortion budget binds --
+  FP8 assignments that previously won on bytes now lose to FP16/BF16
+  unless their isolated distortion is ~20x under budget, which raises
+  weight bytes on those layers (4x -> 2x compression) in exchange for
+  rollout-faithful quality estimates; well-calibrated FP8 layers with
+  large margin are unaffected. Single-step SQNR accounting itself was
+  verified accurate (26.4 predicted vs 26.6 measured) and is unchanged,
+  as are MKT-305's quality/latency knapsack semantics (one MKT-305 test
+  scenario moved from INT8_DYNAMIC to INT8_WEIGHT_ONLY: with overhead
+  priced, dynamic quantization is slower than FP32 on its tiny layer).
 - MKT-1331 (MKT-1309 item 4): tensor-constant folds in the e-graph now
   carry per-element bounds. `mul_const_assoc`, `add_const_assoc`,
   `div_const_to_mul_recip` and `absorb_scale_into_matmul` previously

@@ -562,8 +562,13 @@ def test_latency_mode_guardrail_never_breaks_budget() -> None:
         name="fixture", peak_tflops_fp32=1.0, memory_bandwidth_gbps=1.0,
         kernel_launch_overhead_us=0.0,
     )
+    # MKT-1338: INT8_WEIGHT_ONLY replaces INT8_DYNAMIC here -- with QDQ
+    # overhead priced, dynamic quantization (11 exported nodes) is slower
+    # than FP32 on this tiny layer, so the old premise (FP32 upgrade breaks
+    # the cap) no longer holds for it. Weight-only folds to a single Gemm
+    # (0 overhead passes) and stays strictly cheaper than FP32.
     config = QuantizationConfig(
-        candidate_schemes=[QuantScheme.FP32, QuantScheme.INT8_DYNAMIC],
+        candidate_schemes=[QuantScheme.FP32, QuantScheme.INT8_WEIGHT_ONLY],
         min_sqnr_db=0.0,
         max_relative_l2_error=10.0,
         verify_end_to_end=True,
@@ -573,7 +578,7 @@ def test_latency_mode_guardrail_never_breaks_budget() -> None:
         planner_mode="meet_latency_maximize_quality",
     )
     _, cands = _evaluate_layer_candidates("0", lin, config, profile, hardware=hardware)
-    int8 = next(c for c in cands if c.scheme == QuantScheme.INT8_DYNAMIC)
+    int8 = next(c for c in cands if c.scheme == QuantScheme.INT8_WEIGHT_ONLY)
     config.max_latency_ms = int8.latency_ms
 
     qmap: dict = {}
@@ -588,7 +593,7 @@ def test_latency_mode_guardrail_never_breaks_budget() -> None:
         quantization_map=qmap,
         hardware=hardware,
     )
-    assert qmap["0"].scheme == QuantScheme.INT8_DYNAMIC
+    assert qmap["0"].scheme == QuantScheme.INT8_WEIGHT_ONLY
     assert type(gm.get_submodule("0")) is not nn.Linear
 
 
