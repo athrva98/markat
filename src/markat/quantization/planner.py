@@ -58,6 +58,30 @@ _MEET_LATENCY = "meet_latency_maximize_quality"
 # operating distribution.
 _FP8_DISTORTION_INFLATION = 20.0
 
+# MKT-1339: INT8-static QDQ shares the calibrated-clip class -- its
+# per-tensor activation scale is ``amax / 127`` from the calibration batch
+# (plus a calibrated output Q/DQ boundary), so activations that drift past
+# that range saturate exactly as FP8's do; per-out-channel weight scales do
+# not protect the activation clip. Measured on the same MKT-1338 fixture
+# (single-batch calibration, 10-step rollout; ratio = rollout distortion
+# energy / single-step distortion energy): 125.4x on the canonical seed,
+# 33.0x / 37.2x / 10.5x / 142.0x / 91.9x on seeds 1339 / 42 / 7 / 2024 /
+# 123 -- materially worse than FP8's 12.5x canonical because the in-range
+# INT8 error is far smaller (single-step SQNR ~31 dB vs FP8 ~21 dB) while
+# saturated rollout SQNR lands at the same ~11 dB. Oracle recalibration on
+# the reference rollout states recovers 34-64x of the rollout error across
+# seeds, so calibration drift, not error compounding, dominates. INT8-static
+# candidates are therefore priced at 150x isolated distortion --
+# conservative against every measured seed and within 2x of the canonical
+# measurement -- until calibration covers the operating distribution.
+_INT8_STATIC_DISTORTION_INFLATION = 150.0
+
+# Calibrated-clip schemes priced at measured rollout distortion (above).
+_DISTORTION_INFLATION: dict[QuantScheme, float] = {
+    QuantScheme.FP8_E4M3_QDQ: _FP8_DISTORTION_INFLATION,
+    QuantScheme.INT8_STATIC_QDQ: _INT8_STATIC_DISTORTION_INFLATION,
+}
+
 # MKT-1338: QDQ overhead sweeps over the activation tensors, counted from
 # the exported ONNX census of each scheme's Linear lowering (one Gemm plus
 # elementwise Cast/Div/Clip/Mul/QuantizeLinear/DequantizeLinear nodes;
@@ -303,12 +327,14 @@ def _evaluate_layer_candidates(
                 sqnr = 10.0 * math.log10(max(ref_energy, 1e-12) / err_energy)
 
             est_global_distortion = err_energy * scale_to_batch * (amp ** 2)
-            if scheme == QuantScheme.FP8_E4M3_QDQ:
-                # MKT-1338: price FP8 at its measured rollout distortion,
-                # not its in-range isolated distortion (see the constant).
-                est_global_distortion *= _FP8_DISTORTION_INFLATION
+            inflation = _DISTORTION_INFLATION.get(scheme, 1.0)
+            if inflation != 1.0:
+                # MKT-1338/1339: price calibrated-clip schemes at their
+                # measured rollout distortion, not their in-range isolated
+                # distortion (see the constants).
+                est_global_distortion *= inflation
                 if sqnr < 120.0:
-                    sqnr -= 10.0 * math.log10(_FP8_DISTORTION_INFLATION)
+                    sqnr -= 10.0 * math.log10(inflation)
             bytes_saved = max(orig_bytes - qbytes, 0)
             # Benefit is deterministic byte savings only. A throughput multiplier
             # would be a fabricated speed claim: speed must be measured per target.

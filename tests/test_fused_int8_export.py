@@ -384,10 +384,18 @@ def _resnet_config(profile: TargetBackendProfile | None) -> markat.Simplificatio
     # The generic (``None``) profile has no BF16 GEMM kernel, so ask the planner
     # for the portable set explicitly; with ``target_backend`` set the profile's
     # own allowed schemes win in ``SimplificationConfig.__post_init__``.
+    # MKT-1339: INT8-static is now priced at its measured 150x rollout
+    # distortion, so at a 30 dB budget the planner no longer selects it and
+    # these export/fusion tests would exercise no INT8 graph at all. Widen
+    # the budget (the ``_single_scheme_config`` forcing idiom) to keep
+    # exercising the INT8 export path; the tests' measured fidelity floors
+    # (>= 29.75 dB FX, > 25 dB ORT) are unchanged.
     return markat.SimplificationConfig(
         target_backend=profile,
         quantization=markat.QuantizationConfig(
-            min_sqnr_db=30.0,
+            min_sqnr_db=-100.0,
+            max_relative_l2_error=1e9,
+            verify_end_to_end=False,
             candidate_schemes=[
                 QuantScheme.FP32,
                 QuantScheme.FP16,

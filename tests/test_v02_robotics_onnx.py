@@ -232,13 +232,19 @@ def test_smoothquant_outlier_migration_and_qnn_asymmetric_qdq() -> None:
     cal = [torch.randn(8, 16, 128) for _ in range(4)]
 
     # Force static INT8 QDQ with vs without SmoothQuant (disable backoff to compare raw INT8_STATIC_QDQ fidelity!)
+    # MKT-1339: INT8-static is now priced at its measured 150x rollout
+    # distortion, which also backs the no-SmoothQuant arm off to FP32 at a
+    # 0 dB budget and would defeat the comparison; use the established
+    # forcing idiom (min_sqnr_db=-100 / max_relative_l2_error=1e9, as in
+    # test_bisect) so both arms measure raw INT8 fidelity. The >12 dB
+    # SmoothQuant improvement assertion below is unchanged.
     cfg_no_sq = markat.SimplificationConfig(
         algebraic=markat.AlgebraicConfig(enabled=False),
         structural=markat.StructuralConfig(enabled=False),
         quantization=markat.QuantizationConfig(
             candidate_schemes=[markat.QuantScheme.INT8_STATIC_QDQ],
-            min_sqnr_db=0.0,
-            max_relative_l2_error=10.0,
+            min_sqnr_db=-100.0,
+            max_relative_l2_error=1e9,
             enable_smoothquant=False,
             verify_end_to_end=False,
             protected_module_patterns=[],
@@ -249,8 +255,8 @@ def test_smoothquant_outlier_migration_and_qnn_asymmetric_qdq() -> None:
         structural=markat.StructuralConfig(enabled=False),
         quantization=markat.QuantizationConfig(
             candidate_schemes=[markat.QuantScheme.INT8_STATIC_QDQ],
-            min_sqnr_db=0.0,
-            max_relative_l2_error=10.0,
+            min_sqnr_db=-100.0,
+            max_relative_l2_error=1e9,
             enable_smoothquant=True,
             enable_hadamard_rotation=True,
             verify_end_to_end=False,
