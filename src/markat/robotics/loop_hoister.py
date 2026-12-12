@@ -167,6 +167,13 @@ class HoistedDiffusionRollout(nn.Module):
         NOISE_AT_ONE host integrators (``t: 1 -> 0``, ``dt = -1/K``) must
         select ``"noise_at_one"`` -- under the default the actions are
         silently wrong for such policies.
+
+        Internal rollouts enforce the host integrator contract (e.g. lerobot's
+        ``euler_integrate``): the returned velocity has the same dtype as the
+        initial action. Each step casts the velocity back to the init-action
+        dtype before accumulating, so a mixed-dtype step model (e.g. an FP16
+        trunk under an FP32 head) cannot promote the state fed into the next
+        step. The cast is a no-op for homogeneous-dtype models.
         """
         steps = num_steps if num_steps is not None else self.num_steps
         resolved = (
@@ -180,12 +187,13 @@ class HoistedDiffusionRollout(nn.Module):
         scene_cache = self.encode_scene(*invariant_scene_inputs)
 
         x = init_action
+        init_dtype = x.dtype
         bsz = x.shape[0]
         for k in range(steps):
             t_val = t_start + float(k) * dt
             t_tensor = torch.full((bsz,), t_val, dtype=x.dtype, device=x.device)
             vel = self.denoise_step(x, t_tensor, *scene_cache)
-            x = x + dt * vel
+            x = x + dt * vel.to(dtype=init_dtype)
         return x
 
     def forward(
@@ -486,6 +494,12 @@ def hoist_loop_invariant_conditioning(
 ) -> tuple[HoistedDiffusionRollout, LoopHoistReport]:
     """Partition a K-step Diffusion / Flow-Matching / VLA step model into `scene_encoder` (1x) + `denoise_step` (Kx).
 
+    Both the internal fidelity reference rollout and
+    :meth:`HoistedDiffusionRollout.rollout_euler` enforce the host integrator
+    contract: each step's velocity is cast to the init-action dtype before
+    accumulating, so mixed-dtype step models (FP16 trunk, FP32 head) roll out
+    without a caller-side wrapper cast.
+
     Args:
         step_model: PyTorch module computing single-step velocity/noise `v_theta(noisy_action, timestep, *scene_obs)`.
         example_step_inputs: Tuple/list of example inputs matching `step_model.forward`.
@@ -667,6 +681,7 @@ def hoist_loop_invariant_conditioning(
             # Ground-truth K-step Euler integration under the declared convention
             t_start, _t_end, dt = _rollout_time_grid(num_steps, validated_convention)
             x_ref = init_act.clone()
+            init_dtype = x_ref.dtype
             bsz = x_ref.shape[0]
             for k in range(num_steps):
                 t_k = torch.full(
@@ -679,7 +694,10 @@ def hoist_loop_invariant_conditioning(
                 for i_pos, orig_i in enumerate(invariant_indices_list):
                     full_args[orig_i] = inv_example[i_pos]
                 v_ref = orig_eval(*full_args)
-                x_ref = x_ref + dt * v_ref
+                # Same host-contract cast as `rollout_euler` (velocity to the
+                # init-action dtype each step) so fidelity compares the hoisted
+                # and joint models under identical Euler semantics.
+                x_ref = x_ref + dt * v_ref.to(dtype=init_dtype)
 
             x_opt = rollout_mod.rollout_euler(
                 init_act.clone(), *inv_example, num_steps=num_steps, convention=validated_convention

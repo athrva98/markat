@@ -278,3 +278,60 @@ def test_smoothquant_outlier_migration_and_qnn_asymmetric_qdq() -> None:
     assert qnn_onnx_rep.ort_fidelity.sqnr_db > _int8_sqnr_floor(), (
         f"QNN INT8 ORT SQNR below floor [{describe_host()}]"
     )
+
+
+def test_mixed_dtype_bundle_ort_rollout_verification(tmp_path: Path) -> None:
+    """ORT-verification Euler loop preserves the init-action dtype (host contract).
+
+    FP16 trunk + FP32 head: the step graph returns FP32 velocity for FP16
+    actions. The numpy verification loop must cast velocity back to the
+    init-action dtype (and feed `t` in that dtype) instead of promoting the
+    state it re-feeds into the next step.
+    """
+    torch.manual_seed(1316)
+
+    class MixedDtypeStep(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.trunk = nn.Linear(4, 4, dtype=torch.float16)
+            self.scene_proj = nn.Linear(4, 4)
+            self.head = nn.Linear(4, 4)
+
+        def forward(
+            self, act: torch.Tensor, t: torch.Tensor, scene: torch.Tensor
+        ) -> torch.Tensor:
+            h = self.trunk(act)
+            s = self.scene_proj(scene)
+            return self.head(h.float() + s + t.float().unsqueeze(1))
+
+    policy = MixedDtypeStep().eval()
+    act = torch.randn(2, 4, dtype=torch.float16)
+    t = torch.zeros(2)
+    scene = torch.randn(2, 4)
+    cfg = markat.SimplificationConfig(
+        algebraic=markat.AlgebraicConfig(enabled=False),
+        structural=markat.StructuralConfig(enabled=False),
+        quantization=markat.QuantizationConfig(enabled=False),
+        verify_numerics=True,
+    )
+    rollout, hoist_rep = markat.hoist_loop_invariant_conditioning(
+        policy,
+        example_step_inputs=(act, t, scene),
+        varying_inputs=(0, 1),
+        num_steps=3,
+        config=cfg,
+    )
+    assert hoist_rep.rollout_fidelity is not None
+    assert hoist_rep.rollout_fidelity.max_abs_error == 0.0
+
+    bundle = markat.export_hoisted_bundle(
+        rollout,
+        init_action=act,
+        invariant_scene_inputs=(scene,),
+        output_dir=tmp_path / "mixed_dtype_bundle",
+    )
+    assert bundle.ort_rollout_fidelity is not None
+    assert bundle.ort_rollout_fidelity.sqnr_db > 60.0, (
+        f"mixed-dtype ORT rollout SQNR below floor [{describe_host()}]"
+    )
+    assert bundle.ort_rollout_fidelity.cosine_similarity > 0.99999

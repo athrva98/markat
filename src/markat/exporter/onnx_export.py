@@ -1253,7 +1253,7 @@ def export_hoisted_bundle(
         x_np = init_action.detach().cpu().numpy().copy()
         step_in_metas = sess_step.get_inputs()
         for k in range(rollout_model.num_steps):
-            t_np = np.full((bsz,), t_start + float(k) * dt, dtype=np.float32)
+            t_np = np.full((bsz,), t_start + float(k) * dt, dtype=x_np.dtype)
             step_feed: dict[str, Any] = {
                 step_in_metas[0].name: x_np,
                 step_in_metas[1].name: t_np,
@@ -1261,6 +1261,10 @@ def export_hoisted_bundle(
             for c_idx, c_arr in enumerate(ort_cache):
                 step_feed[step_in_metas[2 + c_idx].name] = c_arr
             vel_np = sess_step.run(None, step_feed)[0]
+            # Host-contract cast (see `HoistedDiffusionRollout.rollout_euler`):
+            # velocity back to the init-action dtype each step, so a mixed-dtype
+            # step graph cannot promote the state re-fed into the next step.
+            vel_np = vel_np.astype(x_np.dtype, copy=False)
             x_np = x_np + dt * vel_np
 
         with torch.no_grad():
