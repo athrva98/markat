@@ -28,6 +28,24 @@ All notable changes to Markat are documented here. This project follows
   operands are negated slices, unlike this cat's computed rotated halves)
   matches the lowered graph. The native rotate-half cat form is unchanged
   and remains diagnosed as unlowered.
+- MKT-1330 (#254 slice 3): linear resynthesis now covers the decomposed
+  `addmm`/`mm` spellings that `torch.export` run-decompositions and
+  `torch.fx` make_fx emit for a Linear -- `aten.addmm.default(bias, x,
+  t/permute(weight))`, the torch-function and FX method spellings, and
+  bias-free `mm(x, t/permute(weight))` (with a sole-user alpha=1 bias add
+  folded in). Each becomes a `call_module` `nn.Linear` with the weight
+  materialized as its Parameter (direct `[in, out]` operands transposed,
+  `t`/`permute(..., (1, 0))` operands undone), keeping the owning module's
+  name when it is free, so horizontal fusion merges the decomposed
+  siblings into one GEMM. Legacy forms convert first, so their generated
+  names are unchanged. Guards: `beta`/`alpha` exactly 1, dense 2D
+  non-degenerate weights, matching 1D bias shape/dtype/device, and
+  data-dependent inputs; declines in the new class are recorded as
+  `linear_resynthesis_declined` events with reasons and leave the graph
+  unchanged. Measured on an export-decomposed SwiGLU fixture: gate/up
+  fuse to one GEMM at 6e-08 max abs diff. Placeholder/computed weights,
+  `beta=0` addmm, and `contiguous(t(w))` weights remain declined
+  follow-ups.
 - MKT-1325 slice 2a: decomposed RMSNorm recognizer. The structural
   specializer now lowers a complete decomposed RMSNorm chain (mean of
   squares over the last dim -> optional `+ eps` -> `rsqrt`/reciprocal-sqrt

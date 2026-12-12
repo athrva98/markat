@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import operator
 from typing import Any
 
@@ -634,6 +635,600 @@ def test_resynthesize_linear_does_not_rebind_a_live_get_attr_under_the_prefix() 
     with torch.no_grad():
         output = gm(sample)
     assert torch.allclose(output, reference, atol=1e-6)
+
+
+def _addmm_sibling_graph(*, permute_dims: Any = (1, 0)) -> fx.GraphModule:
+    """Export-decomposed SwiGLU spelling: ``addmm(bias, x, permute(w))`` siblings."""
+    root = nn.Module()
+    root.gate = nn.Linear(8, 16)
+    root.up = nn.Linear(8, 16)
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    gate_w = graph.get_attr("gate.weight")
+    gate_t = graph.call_function(torch.ops.aten.permute.default, (gate_w, permute_dims))
+    gate = graph.call_function(
+        torch.ops.aten.addmm.default, (graph.get_attr("gate.bias"), x, gate_t)
+    )
+    up_w = graph.get_attr("up.weight")
+    up_t = graph.call_function(torch.ops.aten.permute.default, (up_w, permute_dims))
+    up = graph.call_function(
+        torch.ops.aten.addmm.default, (graph.get_attr("up.bias"), x, up_t)
+    )
+    graph.output(graph.call_function(operator.mul, (gate, up)))
+    return fx.GraphModule(root, graph)
+
+
+def test_resynthesize_addmm_permute_siblings_export_spelling() -> None:
+    # MKT-1330: torch.export run_decompositions emits
+    # aten.addmm.default(bias, x, aten.permute.default(weight, [1, 0])).
+    # Resynthesis materializes each as a call_module nn.Linear (keeping the
+    # owning Linear's name), so horizontal fusion can then group them.
+    torch.manual_seed(1330)
+    gm = _addmm_sibling_graph()
+    gate_weight = gm.gate.weight.detach().clone()
+    gate_bias = gm.gate.bias.detach().clone()
+    x = torch.randn(4, 8)
+    with torch.no_grad():
+        ref = gm(x)
+
+    assert resynthesize_linear_modules(gm) == 2
+    targets = [str(n.target) for n in gm.graph.nodes if n.op == "call_module"]
+    assert targets == ["gate", "up"]
+    assert isinstance(gm.gate, nn.Linear) and isinstance(gm.up, nn.Linear)
+    assert torch.equal(gm.gate.weight.detach(), gate_weight)
+    assert torch.equal(gm.gate.bias.detach(), gate_bias)
+    assert "gate.weight" in gm.state_dict() and "up.bias" in gm.state_dict()
+    with torch.no_grad():
+        actual = gm(x)
+    assert float((actual - ref).abs().max()) <= 1e-6
+    assert resynthesize_linear_modules(gm) == 0
+
+
+def test_resynthesize_addmm_direct_and_t_weights() -> None:
+    torch.manual_seed(1331)
+    root = nn.Module()
+    root.wg_t = nn.Parameter(torch.randn(8, 16))
+    root.wu = nn.Parameter(torch.randn(16, 8))
+    root.bg = nn.Parameter(torch.randn(16))
+    root.bu = nn.Parameter(torch.randn(16))
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    gate = graph.call_function(
+        torch.ops.aten.addmm.default, (graph.get_attr("bg"), x, graph.get_attr("wg_t"))
+    )
+    up_t = graph.call_function(torch.ops.aten.t.default, (graph.get_attr("wu"),))
+    up = graph.call_function(torch.ops.aten.addmm.default, (graph.get_attr("bu"), x, up_t))
+    graph.output(graph.call_function(operator.mul, (gate, up)))
+    gm = fx.GraphModule(root, graph)
+    sample = torch.randn(4, 8)
+    with torch.no_grad():
+        ref = gm(sample)
+
+    assert resynthesize_linear_modules(gm) == 2
+    linears = [mod for mod in gm.modules() if type(mod) is nn.Linear]
+    assert len(linears) == 2
+    assert torch.equal(linears[0].weight.detach(), root.wg_t.detach().t().contiguous())
+    assert torch.equal(linears[1].weight.detach(), root.wu.detach().contiguous())
+    with torch.no_grad():
+        actual = gm(sample)
+    assert float((actual - ref).abs().max()) <= 1e-6
+
+
+def test_resynthesize_mm_t_and_permute_weights_with_and_without_bias() -> None:
+    # Bias-free decompositions emit aten.mm(x, t(w)); with a bias the mm is
+    # followed by a sole-user aten.add.Tensor.
+    torch.manual_seed(1332)
+    root = nn.Module()
+    root.wg = nn.Parameter(torch.randn(16, 8))
+    root.wu = nn.Parameter(torch.randn(16, 8))
+    root.bg = nn.Parameter(torch.randn(16))
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    gate_t = graph.call_function(torch.ops.aten.t.default, (graph.get_attr("wg"),))
+    gate_mm = graph.call_function(torch.ops.aten.mm.default, (x, gate_t))
+    gate = graph.call_function(
+        torch.ops.aten.add.Tensor, (gate_mm, graph.get_attr("bg"))
+    )
+    up_t = graph.call_function(torch.ops.aten.permute.default, (graph.get_attr("wu"), [1, 0]))
+    up = graph.call_function(torch.ops.aten.mm.default, (x, up_t))
+    graph.output(graph.call_function(operator.mul, (gate, up)))
+    gm = fx.GraphModule(root, graph)
+    sample = torch.randn(4, 8)
+    with torch.no_grad():
+        ref = gm(sample)
+
+    assert resynthesize_linear_modules(gm) == 2
+    linears = [mod for mod in gm.modules() if type(mod) is nn.Linear]
+    assert len(linears) == 2
+    assert linears[0].bias is not None
+    assert torch.equal(linears[0].bias.detach(), root.bg.detach())
+    assert linears[1].bias is None
+    with torch.no_grad():
+        actual = gm(sample)
+    assert float((actual - ref).abs().max()) <= 1e-6
+
+
+def test_resynthesize_torch_addmm_and_method_spellings() -> None:
+    # TorchScript-ingest spelling (torch.addmm + torch.t, beta/alpha kwargs)
+    # and the symbolic-trace method spellings (call_method addmm/t).
+    torch.manual_seed(1333)
+    root = nn.Module()
+    root.wg = nn.Parameter(torch.randn(16, 8))
+    root.wu = nn.Parameter(torch.randn(16, 8))
+    root.bg = nn.Parameter(torch.randn(16))
+    root.bu = nn.Parameter(torch.randn(16))
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    gate_t = graph.call_function(torch.t, (graph.get_attr("wg"),))
+    gate = graph.create_node(
+        "call_function",
+        torch.addmm,
+        (graph.get_attr("bg"), x, gate_t),
+        {"beta": 1.0, "alpha": 1.0},
+    )
+    up_t = graph.call_method("t", (graph.get_attr("wu"),))
+    up = graph.call_method("addmm", (graph.get_attr("bu"), x, up_t))
+    graph.output(graph.call_function(operator.mul, (gate, up)))
+    gm = fx.GraphModule(root, graph)
+    sample = torch.randn(4, 8)
+    with torch.no_grad():
+        ref = gm(sample)
+
+    assert resynthesize_linear_modules(gm) == 2
+    with torch.no_grad():
+        actual = gm(sample)
+    assert float((actual - ref).abs().max()) <= 1e-6
+
+
+def test_resynthesize_aten_matmul_t_weight_and_permute_kwargs_dims() -> None:
+    torch.manual_seed(1334)
+    root = nn.Module()
+    root.wg = nn.Parameter(torch.randn(16, 8))
+    root.wu = nn.Parameter(torch.randn(16, 8))
+    root.bg = nn.Parameter(torch.randn(16))
+    root.bu = nn.Parameter(torch.randn(16))
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    gate_t = graph.call_function(torch.ops.aten.t.default, (graph.get_attr("wg"),))
+    gate_mm = graph.call_function(torch.ops.aten.matmul.default, (x, gate_t))
+    gate = graph.call_function(torch.ops.aten.add.Tensor, (gate_mm, graph.get_attr("bg")))
+    up_t = graph.create_node(
+        "call_function",
+        torch.ops.aten.permute.default,
+        (graph.get_attr("wu"),),
+        {"dims": (1, 0)},
+    )
+    up_mm = graph.call_function(torch.ops.aten.mm.default, (x, up_t))
+    up = graph.call_function(torch.add, (up_mm, graph.get_attr("bu")))
+    graph.output(graph.call_function(operator.mul, (gate, up)))
+    gm = fx.GraphModule(root, graph)
+    sample = torch.randn(4, 8)
+    with torch.no_grad():
+        ref = gm(sample)
+
+    assert resynthesize_linear_modules(gm) == 2
+    with torch.no_grad():
+        actual = gm(sample)
+    assert float((actual - ref).abs().max()) <= 1e-6
+
+
+def test_resynthesize_mm_add_alpha_one_consumed_alpha_two_left_alone() -> None:
+    def _alpha_graph(alpha: float) -> fx.GraphModule:
+        root = nn.Module()
+        root.wt = nn.Parameter(torch.randn(8, 16))
+        root.bg = nn.Parameter(torch.randn(16))
+        graph = fx.Graph()
+        x = graph.placeholder("x")
+        mm = graph.call_function(torch.ops.aten.mm.default, (x, graph.get_attr("wt")))
+        out = graph.create_node(
+            "call_function", torch.ops.aten.add.Tensor, (mm, graph.get_attr("bg")), {"alpha": alpha}
+        )
+        graph.output(out)
+        return fx.GraphModule(root, graph)
+
+    torch.manual_seed(1335)
+    sample = torch.randn(4, 8)
+    gm = _alpha_graph(1.0)
+    with torch.no_grad():
+        ref = gm(sample)
+    assert resynthesize_linear_modules(gm) == 1
+    linear = next(mod for mod in gm.modules() if type(mod) is nn.Linear)
+    assert linear.bias is not None
+    with torch.no_grad():
+        assert float((gm(sample) - ref).abs().max()) <= 1e-6
+
+    gm = _alpha_graph(2.0)
+    with torch.no_grad():
+        ref = gm(sample)
+    assert resynthesize_linear_modules(gm) == 1
+    linear = next(mod for mod in gm.modules() if type(mod) is nn.Linear)
+    assert linear.bias is None
+    # The alpha=2 add stays in the graph and still applies after the Linear.
+    assert any(
+        n.op == "call_function" and n.target == torch.ops.aten.add.Tensor
+        for n in gm.graph.nodes
+    )
+    with torch.no_grad():
+        assert float((gm(sample) - ref).abs().max()) <= 1e-6
+
+
+def test_resynthesize_new_class_names_come_after_legacy_names() -> None:
+    # Slice-2 ordering: legacy matmul forms keep their historical generated
+    # names even when an addmm form precedes them in graph order.
+    torch.manual_seed(1336)
+    root = nn.Module()
+    root.wa = nn.Parameter(torch.randn(8, 16))
+    root.ba = nn.Parameter(torch.randn(16))
+    root.wm = nn.Parameter(torch.randn(8, 16))
+    root.bm = nn.Parameter(torch.randn(16))
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    addmm_out = graph.call_function(
+        torch.ops.aten.addmm.default, (graph.get_attr("ba"), x, graph.get_attr("wa"))
+    )
+    mm = graph.call_function(torch.matmul, (x, graph.get_attr("wm")))
+    mm_out = graph.call_function(operator.add, (mm, graph.get_attr("bm")))
+    graph.output((addmm_out, mm_out))
+    gm = fx.GraphModule(root, graph)
+    sample = torch.randn(4, 8)
+    with torch.no_grad():
+        ref_a, ref_m = gm(sample)
+
+    assert resynthesize_linear_modules(gm) == 2
+    targets = [str(n.target) for n in gm.graph.nodes if n.op == "call_module"]
+    # The legacy matmul (second in graph order) takes the bare prefix name;
+    # the new-class addmm (first in graph order) takes the next fresh name.
+    assert targets == ["simplified_linear_0", "simplified_linear"]
+    with torch.no_grad():
+        out_a, out_m = gm(sample)
+    assert float((out_a - ref_a).abs().max()) <= 1e-6
+    assert float((out_m - ref_m).abs().max()) <= 1e-6
+
+
+def _single_addmm_gm(
+    *,
+    weight_form: str = "permute",
+    beta: Any = 1,
+    alpha: Any = 1,
+    extra_kwargs: dict[str, Any] | None = None,
+    positional_beta_alpha: bool = False,
+    bias: str = "get_attr",
+    static_x: bool = False,
+    input_literal: bool = False,
+) -> fx.GraphModule:
+    root = nn.Module()
+    root.wg = nn.Parameter(torch.randn(16, 8))
+    root.bg = nn.Parameter(torch.randn(16))
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    if static_x:
+        x.meta["is_static_const"] = True
+    if weight_form == "permute":
+        w_node: fx.Node = graph.call_function(
+            torch.ops.aten.permute.default, (graph.get_attr("wg"), (1, 0))
+        )
+    elif weight_form == "t_placeholder":
+        w_node = graph.call_function(
+            torch.ops.aten.t.default, (graph.placeholder("w_ph"),)
+        )
+    elif weight_form == "permute_bad_dims":
+        w_node = graph.call_function(
+            torch.ops.aten.permute.default, (graph.get_attr("wg"), (0, 1))
+        )
+    elif weight_form == "permute_extra_kwarg":
+        w_node = graph.create_node(
+            "call_function",
+            torch.ops.aten.permute.default,
+            (graph.get_attr("wg"), (1, 0)),
+            {"foo": 1},
+        )
+    elif weight_form == "missing_get_attr":
+        # GraphModule copies get_attr targets at construction, so point the
+        # node at a missing path only after the module exists (below).
+        w_node = graph.call_function(
+            torch.ops.aten.t.default, (graph.get_attr("wg"),)
+        )
+    elif weight_form == "literal":
+        w_node = 2.0  # not a node at all
+    elif weight_form == "computed":
+        w_node = graph.call_function(
+            torch.ops.aten.mul.Tensor, (graph.get_attr("wg"), 2.0)
+        )
+    elif weight_form == "t_malformed":
+        w_node = graph.call_function(
+            torch.ops.aten.t.default, (graph.get_attr("wg"), 1)
+        )
+    elif weight_form == "non_tensor_weight":
+        root.not_tensor_w = "text"
+        w_node = graph.call_function(
+            torch.ops.aten.t.default, (graph.get_attr("not_tensor_w"),)
+        )
+    else:
+        w_node = graph.get_attr("wg")
+    if bias == "get_attr":
+        bias_node: fx.Node = graph.get_attr("bg")
+    elif bias == "placeholder":
+        bias_node = graph.placeholder("b_ph")
+    elif bias == "bad_shape":
+        root.bad_b = nn.Parameter(torch.randn(8))
+        bias_node = graph.get_attr("bad_b")
+    elif bias == "bad_dtype":
+        root.bad_b64 = nn.Parameter(torch.randn(16, dtype=torch.float64))
+        bias_node = graph.get_attr("bad_b64")
+    elif bias == "non_tensor":
+        root.not_tensor = "text"
+        bias_node = graph.get_attr("not_tensor")
+    elif bias == "missing":
+        bias_node = graph.get_attr("bg")
+    elif bias == "meta":
+        root.register_buffer("bad_meta", torch.empty(16, device="meta"))
+        bias_node = graph.get_attr("bad_meta")
+    elif bias == "sparse":
+        root.register_buffer("bad_sparse", torch.randn(16).to_sparse())
+        bias_node = graph.get_attr("bad_sparse")
+    else:
+        bias_node = graph.get_attr("bg")
+    x_arg: Any = 2.0 if input_literal else x
+    kwargs: dict[str, Any] = {"beta": beta, "alpha": alpha}
+    if extra_kwargs:
+        kwargs.update(extra_kwargs)
+    if positional_beta_alpha:
+        out = graph.call_function(
+            torch.ops.aten.addmm.default, (bias_node, x_arg, w_node, beta, alpha)
+        )
+    else:
+        out = graph.create_node(
+            "call_function", torch.ops.aten.addmm.default, (bias_node, x_arg, w_node), kwargs
+        )
+    graph.output(out)
+    gm = fx.GraphModule(root, graph)
+    if weight_form == "missing_get_attr":
+        w_node.args[0].target = "missing.weight"
+    if bias == "missing":
+        bias_node.target = "missing.bias"
+    return gm
+
+
+def test_resynthesize_addmm_declines_record_reasons() -> None:
+    cases: list[tuple[fx.GraphModule, str]] = [
+        (_single_addmm_gm(alpha=2), "alpha"),
+        (_single_addmm_gm(beta=0.0), "beta"),
+        (_single_addmm_gm(beta=True), "beta"),
+        (_single_addmm_gm(extra_kwargs={"foo": 2}), "unsupported kwargs"),
+        (_single_addmm_gm(positional_beta_alpha=True), "argument count"),
+        (_single_addmm_gm(bias="placeholder"), "bias"),
+        (_single_addmm_gm(bias="bad_shape"), "bias shape"),
+        (_single_addmm_gm(bias="bad_dtype"), "dtype"),
+        (_single_addmm_gm(bias="non_tensor"), "bias"),
+        (_single_addmm_gm(weight_form="t_placeholder"), "weight"),
+        (_single_addmm_gm(weight_form="permute_bad_dims"), "permute"),
+        (_single_addmm_gm(weight_form="permute_extra_kwarg"), "permute"),
+        (_single_addmm_gm(weight_form="missing_get_attr"), "weight"),
+        (_single_addmm_gm(weight_form="literal"), "weight"),
+        (_single_addmm_gm(weight_form="computed"), "weight"),
+        (_single_addmm_gm(weight_form="t_malformed"), "weight"),
+        (_single_addmm_gm(weight_form="non_tensor_weight"), "weight"),
+        (_single_addmm_gm(bias="missing"), "bias"),
+        (_single_addmm_gm(bias="meta"), "meta"),
+        (_single_addmm_gm(bias="sparse"), "sparse"),
+        (_single_addmm_gm(static_x=True), "static"),
+        (_single_addmm_gm(input_literal=True), "input"),
+    ]
+    for gm, needle in cases:
+        nodes_before = [(n.op, str(n.target)) for n in gm.graph.nodes]
+        declines: list[Any] = []
+        assert resynthesize_linear_modules(gm, declines=declines) == 0
+        assert [(n.op, str(n.target)) for n in gm.graph.nodes] == nodes_before
+        assert len(declines) == 1
+        assert declines[0].rule_name == "linear_resynthesis_declined"
+        assert needle in declines[0].description
+
+
+def test_resynthesize_addmm_declines_sparse_meta_and_degenerate_weights() -> None:
+    def _gm_with_weight(weight: torch.Tensor) -> fx.GraphModule:
+        root = nn.Module()
+        root.register_buffer("wg", weight)
+        root.bg = nn.Parameter(torch.randn(16))
+        graph = fx.Graph()
+        x = graph.placeholder("x")
+        w_node = graph.call_function(torch.ops.aten.t.default, (graph.get_attr("wg"),))
+        out = graph.call_function(
+            torch.ops.aten.addmm.default, (graph.get_attr("bg"), x, w_node)
+        )
+        graph.output(out)
+        return fx.GraphModule(root, graph)
+
+    cases = [
+        (torch.randn(16, 8).to_sparse(), "sparse"),
+        (torch.empty(16, 8, device="meta"), "meta"),
+        (torch.randn(16, 0), "degenerate"),
+        (torch.randn(16, 8, 1), "2D"),
+    ]
+    for weight, needle in cases:
+        declines: list[Any] = []
+        assert resynthesize_linear_modules(_gm_with_weight(weight), declines=declines) == 0
+        assert len(declines) == 1
+        assert needle in declines[0].description
+
+
+def test_resynthesize_mm_transformed_weight_decline_is_recorded() -> None:
+    root = nn.Module()
+    root.wg = nn.Parameter(torch.randn(16, 8))
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    w_node = graph.call_function(
+        torch.ops.aten.permute.default, (graph.get_attr("wg"), (0, 1))
+    )
+    out = graph.call_function(torch.ops.aten.mm.default, (x, w_node))
+    graph.output(out)
+    gm = fx.GraphModule(root, graph)
+
+    declines: list[Any] = []
+    assert resynthesize_linear_modules(gm, declines=declines) == 0
+    assert len(declines) == 1
+    assert "permute" in declines[0].description
+    # An mm whose weight is a computed (non-transform) node is not a linear
+    # candidate at all: no conversion and no decline noise.
+    graph2 = fx.Graph()
+    x2 = graph2.placeholder("x")
+    root2 = nn.Module()
+    root2.wg = nn.Parameter(torch.randn(16, 8))
+    scaled = graph2.call_function(torch.ops.aten.mul.Tensor, (graph2.get_attr("wg"), 2.0))
+    graph2.output(graph2.call_function(torch.ops.aten.mm.default, (x2, scaled)))
+    gm2 = fx.GraphModule(root2, graph2)
+    declines2: list[Any] = []
+    assert resynthesize_linear_modules(gm2, declines=declines2) == 0
+    assert declines2 == []
+
+    def _mm_decline_gm(kind: str) -> fx.GraphModule:
+        root_mm = nn.Module()
+        root_mm.wg = nn.Parameter(torch.randn(16, 8))
+        graph_mm = fx.Graph()
+        x_mm = graph_mm.placeholder("x")
+        if kind == "static":
+            x_mm.meta["is_static_const"] = True
+        t_mm = graph_mm.call_function(
+            torch.ops.aten.t.default, (graph_mm.get_attr("wg"),)
+        )
+        if kind == "extra_arg":
+            out_mm = graph_mm.call_function(torch.ops.aten.mm.default, (x_mm, t_mm, 1))
+        elif kind == "literal_x":
+            out_mm = graph_mm.call_function(torch.ops.aten.mm.default, (2.0, t_mm))
+        elif kind == "kwargs":
+            out_mm = graph_mm.create_node(
+                "call_function", torch.ops.aten.mm.default, (x_mm, t_mm), {"foo": 1}
+            )
+        else:
+            out_mm = graph_mm.call_function(torch.ops.aten.mm.default, (x_mm, t_mm))
+            out_mm.args[0].meta["is_static_const"] = kind == "static"
+        graph_mm.output(out_mm)
+        return fx.GraphModule(root_mm, graph_mm)
+
+    for kind, needle in [
+        ("extra_arg", "argument count"),
+        ("kwargs", "unsupported kwargs"),
+        ("literal_x", "input"),
+        ("static", "static"),
+    ]:
+        mm_declines: list[Any] = []
+        assert resynthesize_linear_modules(_mm_decline_gm(kind), declines=mm_declines) == 0
+        assert len(mm_declines) == 1
+        assert needle in mm_declines[0].description
+
+
+def test_resynthesize_mm_unresolvable_bias_add_declines() -> None:
+    # A sole-user bias add whose get_attr cannot resolve declines the whole
+    # candidate: converting bias-free would leave the graph referencing the
+    # missing attribute through the surviving add.
+    root = nn.Module()
+    root.wg = nn.Parameter(torch.randn(16, 8))
+    root.bg = nn.Parameter(torch.randn(16))
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    t_node = graph.call_function(torch.ops.aten.t.default, (graph.get_attr("wg"),))
+    mm = graph.call_function(torch.ops.aten.mm.default, (x, t_node))
+    bias_node = graph.get_attr("bg")
+    graph.output(graph.call_function(torch.ops.aten.add.Tensor, (mm, bias_node)))
+    gm = fx.GraphModule(root, graph)
+    bias_node.target = "missing.bias"
+
+    declines: list[Any] = []
+    assert resynthesize_linear_modules(gm, declines=declines) == 0
+    assert len(declines) == 1
+    assert "unresolvable bias get_attr" in declines[0].description
+    assert not any(type(mod) is nn.Linear for mod in gm.modules())
+    assert any(
+        n.op == "call_function" and n.target == torch.ops.aten.add.Tensor
+        for n in gm.graph.nodes
+    )
+
+
+def test_resynthesize_addmm_result_survives_deepcopy_and_state_dict_roundtrip() -> None:
+    torch.manual_seed(1337)
+    gm = _addmm_sibling_graph()
+    x = torch.randn(4, 8)
+    with torch.no_grad():
+        ref = gm(x)
+    assert resynthesize_linear_modules(gm) == 2
+
+    twin = copy.deepcopy(gm)
+    twin.load_state_dict(gm.state_dict())
+    with torch.no_grad():
+        out = twin(x)
+    assert float((out - ref).abs().max()) <= 1e-6
+    gm.graph.lint()
+
+
+def test_resynthesize_addmm_shared_transform_does_not_rebind_owner() -> None:
+    # MKT-1330 fix round 1: a t()/permute() node shared with a non-linear
+    # user keeps the base gate.weight get_attr live, so the owning module
+    # must not be rebound — the rebuilt Linear takes a fresh name instead.
+    torch.manual_seed(1342)
+    root = nn.Module()
+    root.gate = nn.Linear(8, 16)
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    w_node = graph.get_attr("gate.weight")
+    t_node = graph.call_function(torch.ops.aten.t.default, (w_node,))
+    addmm_out = graph.call_function(
+        torch.ops.aten.addmm.default, (graph.get_attr("gate.bias"), x, t_node)
+    )
+    sum_out = graph.call_function(torch.sum, (t_node,))
+    graph.output((addmm_out, sum_out))
+    gm = fx.GraphModule(root, graph)
+    original_gate = gm.gate
+    original_weight = gm.gate.weight.detach().clone()
+    sample = torch.randn(4, 8)
+    with torch.no_grad():
+        ref_addmm, ref_sum = gm(sample)
+
+    assert resynthesize_linear_modules(gm) == 1
+
+    # The owning module object and its parameter identity are preserved.
+    assert gm.get_submodule("gate") is original_gate
+    assert torch.equal(gm.gate.weight.detach(), original_weight)
+    assert "gate.weight" in gm.state_dict()
+    # The rebuilt Linear took the fresh name, never rebinding "gate".
+    targets = [str(n.target) for n in gm.graph.nodes if n.op == "call_module"]
+    assert targets == ["gate_0"]
+    assert "gate_0.weight" in gm.state_dict()
+    gm.graph.lint()
+    with torch.no_grad():
+        out_addmm, out_sum = gm(sample)
+    assert float((out_addmm - ref_addmm).abs().max()) <= 1e-6
+    assert float((out_sum - ref_sum).abs().max()) <= 1e-6
+
+
+def test_resynthesize_mm_transform_of_computed_stays_silent() -> None:
+    # An attention-spelling mm over a transformed computed tensor
+    # (mm(q, t(computed_k))) is not a linear candidate: no conversion and
+    # no decline event, for both aten and legacy mm targets.
+    for target in (torch.ops.aten.mm.default, torch.mm):
+        root = nn.Module()
+        root.wg = nn.Parameter(torch.randn(16, 8))
+        graph = fx.Graph()
+        q = graph.placeholder("q")
+        computed_k = graph.call_function(
+            torch.ops.aten.unsqueeze.default, (graph.placeholder("k"), 0)
+        )
+        t_node = graph.call_function(torch.ops.aten.t.default, (computed_k,))
+        graph.output(graph.call_function(target, (q, t_node)))
+        gm = fx.GraphModule(root, graph)
+
+        declines: list[Any] = []
+        assert resynthesize_linear_modules(gm, declines=declines) == 0
+        assert declines == []
+
+    # A malformed transform node with no operand is likewise silent.
+    root = nn.Module()
+    graph = fx.Graph()
+    q = graph.placeholder("q")
+    empty_t = graph.call_function(torch.ops.aten.t.default, ())
+    graph.output(graph.call_function(torch.ops.aten.mm.default, (q, empty_t)))
+    gm = fx.GraphModule(root, graph)
+    declines = []
+    assert resynthesize_linear_modules(gm, declines=declines) == 0
+    assert declines == []
 
 
 def test_cleanup_removes_an_unreferenced_nested_subtree() -> None:
