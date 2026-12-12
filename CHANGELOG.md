@@ -273,6 +273,27 @@ All notable changes to Markat are documented here. This project follows
   boundary firing, and unknown-bounds decline per op. Corpus saturation
   counts for the four rules are unchanged (add_const_assoc 2, others 0);
   `compile_time_const_eval` is a separate path and is untouched.
+- MKT-1333 (#286): hotfix for a regression from the MKT-1325 RMSNorm
+  recognizer -- `export_onnx` (and therefore `export_hoisted_bundle`, which
+  exports its scene/step graphs through it) died on torch 2.11 with a
+  dynamo ConversionError ("No ONNX function found for
+  aten._fused_rms_norm") below opset 23, because capturing the recognizer's
+  fused node can produce `aten._fused_rms_norm` in the ExportedProgram
+  graph and that exporter version registers no decomposition for it (the
+  MKT-1325 probe re-captured the FX graph on CPU as `aten.rms_norm`, which
+  does decompose, so it missed the bundle path). `export_onnx` now
+  applies Markat's own plain-ops decomposition of
+  `aten._fused_rms_norm`/`aten.rms_norm` to the captured program
+  (`ExportedProgram.run_decompositions`; `torch.onnx.export` has no
+  `decompositions` kwarg on 2.11/2.13) and gap-fills torch's global
+  decomposition table (never overwriting a torch-provided entry), so the
+  exporter never sees the fused op. The decomposition matches the aten
+  kernel bitwise on torch 2.13 (fp32/fp16/bf16/fp64, with/without gamma,
+  eps given/None, including the `(out, inv_rms)` tuple) and exports the
+  same Pow/ReduceMean/Add/Sqrt/Reciprocal/Mul ONNX form as the decomposed
+  chain, with ORT parity against the original model <= 1e-5 on the Gemma
+  fp32-upcast and no-weight fixtures and through a hoisted bundle. No
+  numerics change relative to the pre-regression decomposed form.
 - MKT-1317: `tensorrt_thor()` now admits the FP16 scheme, mirroring
   `tensorrt_orin()`. Thor's `conv_dtypes`/`matmul_dtypes` already declared
   `torch.float16`, but `allowed_schemes` omitted `QuantScheme.FP16`, so the

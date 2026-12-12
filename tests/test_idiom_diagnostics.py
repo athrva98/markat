@@ -39,6 +39,7 @@ import operator
 from types import SimpleNamespace
 from typing import Literal
 
+import pytest
 import torch
 import torch.fx as fx
 import torch.nn as nn
@@ -918,6 +919,268 @@ def test_rewritten_rmsnorm_exports_to_same_onnx_form() -> None:
     with torch.no_grad():
         max_abs = float((torch.from_numpy(ort_out) - model(x)).abs().max())
     assert max_abs <= 1e-5
+
+
+def test_rmsnorm_decomposition_table_matches_fused_and_rms_ops() -> None:
+    """MKT-1333: Markat supplies its own aten decomposition for the fused op.
+
+    The dynamo ONNX exporter on torch 2.11 has no ONNX function or
+    decomposition for ``aten._fused_rms_norm`` below opset 23 (upstream
+    pytorch/pytorch#168306), so an ExportedProgram whose graph contains that
+    node dies with a ConversionError at translation time. Markat therefore
+    registers/passes a plain-ops decomposition whose semantics match the
+    fused op exactly: fp32 computation (fp16/bf16 upcast, fp64 stays fp64),
+    mean of squares over the trailing ``normalized_shape`` dims, ``+ eps``
+    (finfo eps when ``eps is None``, matching the aten kernel), ``rsqrt``,
+    multiply by the input, multiply by the gamma when present, cast back to
+    the input dtype, and the ``(out, inv_rms)`` tuple the aten schema
+    returns (``inv_rms`` stays in the computation dtype).
+    """
+    from markat.exporter.onnx_export import (
+        _decompose_fused_rms_norm,
+        _decompose_rms_norm,
+        _model_contains_rms_norm,
+        _rms_norm_decomposition_table,
+    )
+
+    table = _rms_norm_decomposition_table()
+    assert set(table) == {
+        torch.ops.aten._fused_rms_norm.default,
+        torch.ops.aten.rms_norm.default,
+    }
+    assert table[torch.ops.aten._fused_rms_norm.default] is _decompose_fused_rms_norm
+    assert table[torch.ops.aten.rms_norm.default] is _decompose_rms_norm
+
+    for dtype in (torch.float32, torch.float16, torch.bfloat16, torch.float64):
+        for has_weight in (True, False):
+            for eps in (1e-6, None):
+                torch.manual_seed(13330)
+                x = (torch.randn(2, 3, 16) * 3).to(dtype)
+                w = torch.randn(16).to(dtype) if has_weight else None
+                expected_out, expected_inv = torch.ops.aten._fused_rms_norm.default(
+                    x, [16], w, eps
+                )
+                out, inv_rms = _decompose_fused_rms_norm(x, [16], w, eps)
+                assert torch.equal(out, expected_out), (dtype, has_weight, eps)
+                assert torch.equal(inv_rms, expected_inv), (dtype, has_weight, eps)
+                assert torch.equal(
+                    _decompose_rms_norm(x, [16], w, eps),
+                    F.rms_norm(x, (16,), w, eps),
+                ), (dtype, has_weight, eps)
+
+    # Multi-dim normalized_shape reduces over the trailing dims.
+    torch.manual_seed(13331)
+    x = torch.randn(2, 4, 8)
+    w = torch.randn(4, 8)
+    expected_out, expected_inv = torch.ops.aten._fused_rms_norm.default(
+        x, [4, 8], w, 1e-5
+    )
+    out, inv_rms = _decompose_fused_rms_norm(x, [4, 8], w, 1e-5)
+    assert torch.equal(out, expected_out)
+    assert torch.equal(inv_rms, expected_inv)
+
+    # Detection gates the pre-decomposition: recognizer output and nn.RMSNorm
+    # are detected, unrelated modules are not.
+    torch.manual_seed(13332)
+    model = _DecomposedRMSNorm().eval()
+    gm, _report = markat.simplify(
+        model, example_inputs=(torch.randn(2, 8, 16),), config=_struct_only_config()
+    )
+    assert _model_contains_rms_norm(gm)
+    assert _model_contains_rms_norm(nn.RMSNorm(16).eval())
+    assert not _model_contains_rms_norm(nn.Linear(4, 4).eval())
+
+
+def test_rewritten_rmsnorm_export_paths_decompose_fused_op(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MKT-1333 e2e: the recognizer graph exports on both dynamo routes.
+
+    Route 1 is ``markat.export_onnx`` on the simplified FX graph (the
+    ``export_hoisted_bundle`` scene/step route delegates to it); a
+    call-through spy on ``torch.onnx.export`` pins that the exporter receives
+    an ExportedProgram already decomposed by Markat, never a graph carrying
+    ``aten.rms_norm``/``aten._fused_rms_norm``. Route 2 is the raw
+    ``torch.export.export -> run_decompositions -> torch.onnx.export``
+    sequence a bundle consumer performs on an ExportedProgram. Both routes
+    must produce the decomposed Pow/ReduceMean/... ONNX form with ORT parity
+    against the decomposed original. The Gemma fp32-upcast fixture (the
+    firing case) and the no-weight fixture both run.
+    """
+    import tempfile
+
+    import onnxruntime as ort
+
+    from markat.exporter.onnx_export import _rms_norm_decomposition_table
+
+    seen: list[object] = []
+    real_onnx_export = torch.onnx.export
+
+    def _spy(*args: object, **kwargs: object) -> object:
+        seen.append(args[0] if args else kwargs.get("model"))
+        return real_onnx_export(*args, **kwargs)
+
+    monkeypatch.setattr(torch.onnx, "export", _spy)
+
+    cases: list[tuple[nn.Module, torch.Tensor, object]] = []
+    for make in (_DecomposedRMSNorm, _DecomposedRMSNormNoWeight):
+        torch.manual_seed(13333)
+        model = make().eval()
+        x = torch.randn(2, 8, 16)
+        gm, report = markat.simplify(
+            model, example_inputs=(x,), config=_struct_only_config()
+        )
+        assert len(_by_rule(report, RMSNORM_REWRITE_RULE)) == 1
+        cases.append((model, x, gm))
+
+    with tempfile.TemporaryDirectory() as tmp:
+        for idx, (model, x, gm) in enumerate(cases):
+            seen.clear()
+            proto, _rep = markat.export_onnx(
+                gm, (x,), output_path=f"{tmp}/m{idx}.onnx", verify_ort=False
+            )
+            assert len(seen) == 1
+            assert isinstance(seen[0], torch.export.ExportedProgram), type(seen[0])
+            ep_targets = [str(node.target) for node in seen[0].graph_module.graph.nodes]
+            assert not any("rms_norm" in target for target in ep_targets), ep_targets
+            proto_ops = [n.op_type for n in proto.graph.node]
+            assert "Pow" in proto_ops and "RMSNorm" not in proto_ops
+            sess = ort.InferenceSession(
+                f"{tmp}/m{idx}.onnx", providers=["CPUExecutionProvider"]
+            )
+            ort_out = sess.run(None, {sess.get_inputs()[0].name: x.numpy()})[0]
+            with torch.no_grad():
+                eager = model(x)
+            max_abs = float((torch.from_numpy(ort_out) - eager).abs().max())
+            assert max_abs <= 1e-5, max_abs
+
+            ep = torch.export.export(gm, (x,), strict=False)
+            decomposed_ep = ep.run_decompositions(_rms_norm_decomposition_table())
+            dep_targets = [
+                str(node.target)
+                for node in decomposed_ep.graph_module.graph.nodes
+                if node.op == "call_function"
+            ]
+            assert not any("rms_norm" in target for target in dep_targets), dep_targets
+            assert any("pow" in target for target in dep_targets), dep_targets
+            torch.onnx.export(
+                decomposed_ep,
+                (x,),
+                f"{tmp}/ep{idx}.onnx",
+                dynamo=True,
+                opset_version=19,
+                external_data=False,
+            )
+            sess2 = ort.InferenceSession(
+                f"{tmp}/ep{idx}.onnx", providers=["CPUExecutionProvider"]
+            )
+            ort_out2 = sess2.run(None, {sess2.get_inputs()[0].name: x.numpy()})[0]
+            max_abs2 = float((torch.from_numpy(ort_out2) - eager).abs().max())
+            assert max_abs2 <= 1e-5, max_abs2
+
+
+def test_fused_rmsnorm_graph_exports_through_hoisted_bundle(tmp_path) -> None:
+    """MKT-1333: ``export_hoisted_bundle`` survives fused RMSNorm step graphs.
+
+    The bundle path is what died on the real model (68 recognizer sites):
+    scene/step graphs go through ``export_onnx``, which on torch 2.11
+    captured the fused op into an ExportedProgram the dynamo exporter then
+    refused below opset 23. Both the post-recognizer ``F.rms_norm`` spelling
+    and a literal ``aten._fused_rms_norm`` spelling must export, with ORT
+    rollout parity against the torch rollout.
+    """
+    import torch.fx as fx
+
+    from markat.exporter.onnx_export import export_hoisted_bundle
+    from markat.robotics.loop_hoister import HoistedDiffusionRollout
+
+    class _RecognizedRMSNormStep(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.weight = nn.Parameter(torch.randn(4))
+
+        def forward(
+            self, x: torch.Tensor, t: torch.Tensor, cache: torch.Tensor
+        ) -> torch.Tensor:
+            normalized = F.rms_norm(x.float(), (4,), self.weight, 1e-6).to(x.dtype)
+            return normalized + cache + t.unsqueeze(1)
+
+    class _FusedRMSNormStep(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.weight = nn.Parameter(torch.randn(4))
+
+        def forward(
+            self, x: torch.Tensor, t: torch.Tensor, cache: torch.Tensor
+        ) -> torch.Tensor:
+            out, _inv_rms = torch.ops.aten._fused_rms_norm.default(
+                x.float(), [4], self.weight, 1e-6
+            )
+            return out.to(x.dtype) + cache + t.unsqueeze(1)
+
+    for step_cls in (_RecognizedRMSNormStep, _FusedRMSNormStep):
+        torch.manual_seed(13334)
+        rollout = HoistedDiffusionRollout(
+            scene_encoder=fx.symbolic_trace(nn.Linear(4, 4).eval()),
+            denoise_step=fx.symbolic_trace(step_cls().eval()),
+            varying_indices=(0, 1),
+            invariant_indices=(2,),
+            num_steps=2,
+        ).eval()
+        report = export_hoisted_bundle(
+            rollout,
+            torch.randn(2, 4),
+            [torch.randn(2, 4)],
+            output_dir=tmp_path / step_cls.__name__,
+            verify_ort_rollout=True,
+        )
+        assert report.step_onnx_path.exists()
+        assert report.ort_rollout_fidelity is not None
+        assert report.ort_rollout_fidelity.max_abs_error <= 1e-5
+        step_ops = report.step_export_report.op_histogram
+        assert "Pow" in step_ops, step_ops
+        assert "RMSNorm" not in step_ops, step_ops
+
+
+def test_pre_decompose_rms_norm_fallback_and_clear_fused_error() -> None:
+    """MKT-1333 defense in depth for the pre-decomposition helper.
+
+    A capture failure on a graph with no fused RMSNorm returns ``None`` so
+    the caller falls back to the plain module export path (the exporter
+    tries its own capture strategies). A capture failure on a graph that
+    carries ``aten._fused_rms_norm`` raises a RuntimeError naming the op and
+    the decomposed-form workaround instead of dying inside the dynamo
+    exporter with a ConversionError.
+    """
+    import torch.fx as fx
+
+    from markat.exporter.onnx_export import _pre_decompose_rms_norm
+
+    class _Boom(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            raise RuntimeError("boom")
+
+    assert _pre_decompose_rms_norm(_Boom().eval(), (torch.randn(2, 4),), None) is None
+
+    class _BadFusedRMSNorm(nn.Module):
+        """Gamma shape (8,) under a [16] normalization: capture must fail."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.weight = nn.Parameter(torch.randn(8))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            out, _inv_rms = torch.ops.aten._fused_rms_norm.default(
+                x.float(), [16], self.weight, 1e-6
+            )
+            return out.to(x.dtype)
+
+    bad_gm = fx.symbolic_trace(_BadFusedRMSNorm().eval())
+    with pytest.raises(RuntimeError) as exc_info:
+        _pre_decompose_rms_norm(bad_gm, (torch.randn(2, 16),), None)
+    message = str(exc_info.value)
+    assert "aten._fused_rms_norm" in message
+    assert "decomposed" in message
 
 
 def test_detector_still_counts_raw_decomposed_chain() -> None:
