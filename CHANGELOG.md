@@ -7,6 +7,39 @@ All notable changes to Markat are documented here. This project follows
 ## [Unreleased]
 
 ### Added
+- MKT-1335 (#256 slice 3): ATen-spelling stream recognition + near-miss
+  diagnostic. Census on torch 2.13: the auto/fx frontends emit
+  getitem/select/narrow+squeeze extracts and `call_module` stages, while
+  `torch.export` / ExportedProgram ingest (and the auto frontend's export
+  fallback) emits `aten.select.int` for `images[:, i]`,
+  `aten.narrow.default`/`aten.slice.Tensor` + `aten.squeeze.dim` for the
+  narrow/range forms, and decomposed stages (`aten.conv2d.default`,
+  `aten.group_norm.default`, `aten.relu.default`,
+  `aten.flatten.using_ints`, `aten.linear.default`); the simplifier
+  canonicalizes only flatten before multistream, so the ATen forms reached
+  the zipper unrecognized (0 stream events, Conv x3 retained). The slice
+  helpers and hoist now recognize those spellings with every slice-1/2
+  guard unchanged (mutation window via ATen view aliasing, purity,
+  completeness), hoisted recreation re-emits the original ATen targets,
+  and the zipper admits the ATen stage overloads the existing
+  batch-equivariance guards cover (conv/convolution/transpose-conv,
+  group/layer/RMS norm, linear, elementwise, pools, upsample spellings),
+  with training-mode batch-norm, instance-norm-with-input-stats+running
+  -stats, batch-axis flatten, and `return_indices` pools declined at the
+  argument level. Multi-output `native_*` forms, `.out` overloads,
+  in-place overloads, and `addmm`/`mm` (stream input not arg 0 / no
+  existing guard coverage) stay declined. When nothing batches but
+  near-miss stream structures were declined (unrecognized slice forms,
+  distinct-target clusters, insertion-window/mutation guards, declined
+  ATen stages), one target-less `multistream_diagnostics` event
+  (`near_miss_stream_batching_not_applied`, empty rewrite_id so bisection
+  never collects it) summarizes the reasons in the simplifier report; it
+  never fires when batching succeeds. Layout/plumbing repeats
+  (reshape/view over split pieces) are not stages and never trigger it.
+  Corpus pin moved for `robotics_multicam_stems`: weightless ATen stages
+  (relu, adaptive_avg_pool2d) now batch alongside flatten (+3 nodes and
+  one priced `cat` per stage), and the stems no longer match as block
+  templates.
 - MKT-1329 slice 2b: RoPE slice-write elimination. The structural
   specializer now rewrites paired computed slice-writes into a fresh
   destination (complementary last-dim halves, or interleaved even/odd

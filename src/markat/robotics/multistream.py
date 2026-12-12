@@ -27,8 +27,19 @@ live in-place mutation of the stacked storage lies between the source and
 the last slice extraction, and the zipper itself declines a slice-fed stage
 group when such a mutation lies between the source and the last stage call,
 plus stage-level hook / training-mode batch-statistics guards for
-``call_module`` groups. ATen-spelled graphs are not recognized by the slice
-helpers yet, so exported decomposed towers keep decline-by-default there.
+``call_module`` groups.
+
+MKT-1335 slice 3 recognizes the ATen spellings the ``torch.export``
+frontend emits for the same structures (``aten.select.int``,
+``aten.narrow.default``/``aten.slice.Tensor`` + ``aten.squeeze.dim``, and
+decomposed stages such as ``aten.conv2d.default`` / ``aten.linear``),
+reusing every slice-1/2 guard unchanged; hoisted recreation re-emits the
+original ATen targets so dialects never mix. When no stream batches but
+near-miss structures were seen and declined (unrecognized slice forms,
+distinct-target clusters, insertion-window or mutation guards, declined
+ATen stage forms), one target-less ``multistream_diagnostics`` event
+summarizes the reasons; it carries no rewrite_id, so bisection never
+collects it as an applied item.
 """
 
 from __future__ import annotations
@@ -47,6 +58,126 @@ from markat.diagnostics.provenance import next_rewrite_key
 from markat.egraph.pass_runner import _cleanup_unused_submodules_and_buffers
 from markat.ir.ops_registry import GRID_SAMPLE_TARGETS
 from markat.report import RewriteEvent
+
+
+def _aten_overload(name: str, overload: str) -> Any | None:
+    """Resolve ``torch.ops.aten.<name>.<overload>`` defensively, or ``None``."""
+    packet = getattr(torch.ops.aten, name, None)
+    return getattr(packet, overload, None) if packet is not None else None
+
+
+# Slice-extraction overloads the export frontend emits (MKT-1335 census on
+# torch 2.13: ``images[:, i]`` -> aten.select.int, narrow+squeeze ->
+# aten.narrow.default + aten.squeeze.dim, range+squeeze ->
+# aten.slice.Tensor + aten.squeeze.dim). Identity comparisons only, so
+# lookalikes (aten.select.t on lists, aten.narrow.Tensor with a tensor
+# start, aten.squeeze.default without a dim) are never recognized here.
+_ATEN_SELECT_INT = _aten_overload("select", "int")
+_ATEN_SLICE_TENSOR = _aten_overload("slice", "Tensor")
+_ATEN_NARROW_DEFAULT = _aten_overload("narrow", "default")
+_ATEN_SQUEEZE_DIM = _aten_overload("squeeze", "dim")
+_ATEN_SQUEEZE_DIMS = _aten_overload("squeeze", "dims")
+_ATEN_FLATTEN_USING_INTS = _aten_overload("flatten", "using_ints")
+_ATEN_BATCH_NORM_DEFAULT = _aten_overload("batch_norm", "default")
+_ATEN_INSTANCE_NORM_DEFAULT = _aten_overload("instance_norm", "default")
+_ATEN_MAX_POOL2D_DEFAULT = _aten_overload("max_pool2d", "default")
+_ATEN_ADDMM_DEFAULT = _aten_overload("addmm", "default")
+
+# ATen stage overloads whose batch-equivariance the existing guards cover:
+# the call_module whitelist mapped onto its decomposed forms (conv /
+# convolution, norms, linear, pools, interpolate's upsample spellings) and
+# the call_function whitelist mapped onto elementwise overloads. Training
+# -mode batch-norm / instance-norm-with-running-stats and flatten covering
+# the batch axis are declined per-node by ``_aten_stage_decline_reason``;
+# multi-output native_* forms and ``.out`` overloads are not admitted.
+_ATEN_BATCH_EQUIVARIANT_FUNCTIONS = {
+    op
+    for op in (
+        _aten_overload(name, overload)
+        for name, overload in (
+            ("conv1d", "default"),
+            ("conv2d", "default"),
+            ("conv3d", "default"),
+            ("convolution", "default"),
+            ("conv_transpose1d", "default"),
+            ("conv_transpose2d", "input"),
+            ("conv_transpose3d", "input"),
+            ("group_norm", "default"),
+            ("layer_norm", "default"),
+            ("rms_norm", "default"),
+            ("linear", "default"),
+            ("relu", "default"),
+            ("gelu", "default"),
+            ("silu", "default"),
+            ("sigmoid", "default"),
+            ("tanh", "default"),
+            ("flatten", "using_ints"),
+            ("batch_norm", "default"),
+            ("instance_norm", "default"),
+            ("max_pool2d", "default"),
+            ("avg_pool2d", "default"),
+            ("adaptive_avg_pool2d", "default"),
+            ("upsample_bilinear2d", "default"),
+            ("upsample_bilinear2d", "vec"),
+            ("upsample_nearest2d", "default"),
+            ("upsample_nearest2d", "vec"),
+            ("upsample_bicubic2d", "default"),
+            ("upsample_bicubic2d", "vec"),
+            ("upsample_linear1d", "default"),
+            ("upsample_linear1d", "vec"),
+            ("upsample_trilinear3d", "default"),
+            ("upsample_trilinear3d", "vec"),
+        )
+    )
+    if op is not None
+}
+
+_ATEN_DECLINED_STAGE_FUNCTIONS = {
+    op
+    for op in (
+        _aten_overload("native_batch_norm", "default"),
+        _aten_overload("native_group_norm", "default"),
+        _aten_overload("native_layer_norm", "default"),
+    )
+    if op is not None
+}
+
+# ATen view overloads aliasing their input's storage (the ATen spellings of
+# ``_VIEW_METHODS``/``_VIEW_FUNCTIONS``), for the mutation-window scan.
+_ATEN_VIEW_FUNCTIONS = {
+    op
+    for op in (
+        _aten_overload(name, overload)
+        for name, overload in (
+            ("select", "int"),
+            ("slice", "Tensor"),
+            ("narrow", "default"),
+            ("squeeze", "default"),
+            ("squeeze", "dim"),
+            ("squeeze", "dims"),
+            ("permute", "default"),
+            ("transpose", "int"),
+            ("reshape", "default"),
+            ("view", "default"),
+            ("unsqueeze", "default"),
+            ("expand", "default"),
+            ("t", "default"),
+            ("movedim", "default"),
+            ("swapaxes", "default"),
+            ("detach", "default"),
+            ("contiguous", "default"),
+            ("as_strided", "default"),
+            ("flatten", "using_ints"),
+            ("unflatten", "default"),
+            ("split", "Tensor"),
+            ("split", "sizes"),
+            ("split", "default"),
+            ("split_with_sizes", "default"),
+            ("chunk", "default"),
+        )
+    )
+    if op is not None
+}
 
 
 _BATCH_EQUIVARIANT_MODULES = (
@@ -182,12 +313,71 @@ def _is_full_slice(value: Any) -> bool:
     )
 
 
+def _is_plain_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _hashable_key_arg(value: Any) -> Any:
+    """Recursively hashable form of a node argument, for stage group keys.
+
+    ATen stage arguments carry lists (strides, paddings, pool kernels) that
+    the raw-arg key hashing elsewhere rejects; nodes stay identity-keyed.
+    """
+    if isinstance(value, fx.Node):
+        return value
+    if isinstance(value, (list, tuple)):
+        return tuple(_hashable_key_arg(item) for item in value)
+    try:
+        hash(value)
+    except TypeError:
+        return repr(value)
+    return value
+
+
+def _is_squeeze_terminal(node: fx.Node) -> bool:
+    """True for squeeze spellings carrying one explicit dim (auto + ATen)."""
+    if node.op == "call_method":
+        return node.target == "squeeze"
+    if node.op != "call_function":
+        return False
+    return (
+        node.target is torch.squeeze
+        or (_ATEN_SQUEEZE_DIM is not None and node.target is _ATEN_SQUEEZE_DIM)
+        or (_ATEN_SQUEEZE_DIMS is not None and node.target is _ATEN_SQUEEZE_DIMS)
+    )
+
+
+def _squeeze_dim_arg(node: fx.Node) -> int | None:
+    """The single explicit squeeze dim of a squeeze terminal, or None.
+
+    Callers guarantee at least two args (``_narrow_slice_parts`` checks).
+    """
+    if (
+        _ATEN_SQUEEZE_DIMS is not None
+        and node.op == "call_function"
+        and node.target is _ATEN_SQUEEZE_DIMS
+    ):
+        dims = node.args[1]
+        if isinstance(dims, (list, tuple)) and len(dims) == 1 and _is_plain_int(dims[0]):
+            return int(dims[0])
+        return None
+    return int(node.args[1]) if _is_plain_int(node.args[1]) else None
+
+
 def _narrow_slice_parts(node: fx.Node) -> tuple[fx.Node, int, int] | None:
-    """Unpack a ``squeeze(narrow(x, dim, start, 1), dim)`` chain, if present."""
+    """Unpack a ``squeeze(length-1 slice, dim)`` chain, if present.
+
+    The inner length-1 form may be ``narrow(x, dim, start, 1)`` in torch,
+    method, or ``aten.narrow.default`` spelling, or ``aten.slice.Tensor``
+    with ``end - start == 1`` and step 1 (the export spelling of
+    ``x[:, i:i+1]``). The squeeze terminal may be any spelling
+    ``_squeeze_dim_arg`` reads. Open-ended slices (``end=None``) decline:
+    their length is not statically one camera.
+    """
     if len(node.args) < 2 or not isinstance(node.args[0], fx.Node):
         return None
-    dim = node.args[1]
-    if not isinstance(dim, int) or isinstance(dim, bool):
+    dim = _squeeze_dim_arg(node)
+    if dim is None:
         return None
     narrow = node.args[0]
     narrow_args: tuple[Any, ...] | None = None
@@ -195,20 +385,44 @@ def _narrow_slice_parts(node: fx.Node) -> tuple[fx.Node, int, int] | None:
         narrow_args = narrow.args
     elif narrow.op == "call_method" and narrow.target == "narrow" and len(narrow.args) == 4:
         narrow_args = narrow.args
-    if narrow_args is None:
-        return None
-    src, narrow_dim, start, length = narrow_args
-    if (
-        not isinstance(src, fx.Node)
-        or not isinstance(narrow_dim, int)
-        or isinstance(narrow_dim, bool)
-        or not isinstance(start, int)
-        or isinstance(start, bool)
-        or narrow_dim != dim
-        or length != 1
+    elif (
+        _ATEN_NARROW_DEFAULT is not None
+        and narrow.op == "call_function"
+        and narrow.target is _ATEN_NARROW_DEFAULT
+        and len(narrow.args) == 4
     ):
-        return None
-    return src, dim, start
+        narrow_args = narrow.args
+    if narrow_args is not None:
+        src, narrow_dim, start, length = narrow_args
+        if (
+            not isinstance(src, fx.Node)
+            or not _is_plain_int(narrow_dim)
+            or not _is_plain_int(start)
+            or narrow_dim != dim
+            or length != 1
+        ):
+            return None
+        return src, dim, start
+    if (
+        _ATEN_SLICE_TENSOR is not None
+        and narrow.op == "call_function"
+        and narrow.target is _ATEN_SLICE_TENSOR
+        and len(narrow.args) in (4, 5)
+    ):
+        src, slice_dim, start, end = narrow.args[:4]
+        step = narrow.args[4] if len(narrow.args) == 5 else 1
+        if (
+            not isinstance(src, fx.Node)
+            or not _is_plain_int(slice_dim)
+            or not _is_plain_int(start)
+            or not _is_plain_int(end)
+            or slice_dim != dim
+            or step != 1
+            or end - start != 1
+        ):
+            return None
+        return src, dim, start
+    return None
 
 
 def _sibling_slice_info(node: fx.Node) -> tuple[fx.Node, int, int] | None:
@@ -217,14 +431,16 @@ def _sibling_slice_info(node: fx.Node) -> tuple[fx.Node, int, int] | None:
     Recognizes exactly the forms the auto frontend emits for ``images[:, i]``
     style slicing (verified against ``ingest_model``): ``operator.getitem``
     with an int or a full-slice-plus-int tuple, ``torch.select``, and
-    ``narrow(..., 1)`` followed by ``squeeze`` on the same dim. Indices and
-    dims are normalized against the source's concrete shape; anything else
+    ``narrow(..., 1)`` followed by ``squeeze`` on the same dim; plus the
+    ATen spellings the export frontend emits (MKT-1335 census):
+    ``aten.select.int``, and ``aten.narrow.default`` /
+    ``aten.slice.Tensor`` (length 1, step 1) followed by
+    ``aten.squeeze.dim``/``aten.squeeze.dims``. Indices and dims are
+    normalized against the source's concrete shape; anything else
     (strided slices, multi-int indexing, missing shape metadata) is None.
     """
     extracted: tuple[fx.Node, int, int] | None = None
-    if (node.op == "call_method" and node.target == "squeeze") or (
-        node.op == "call_function" and node.target is torch.squeeze
-    ):
+    if _is_squeeze_terminal(node):
         extracted = _narrow_slice_parts(node)
     elif (
         node.op == "call_function"
@@ -247,8 +463,14 @@ def _sibling_slice_info(node: fx.Node) -> tuple[fx.Node, int, int] | None:
                 if pos != int_positions[0]
             ):
                 extracted = (src, int_positions[0], index[int_positions[0]])
-    elif (node.op == "call_function" and node.target is torch.select) or (
-        node.op == "call_method" and node.target == "select"
+    elif (
+        (node.op == "call_function" and node.target is torch.select)
+        or (
+            _ATEN_SELECT_INT is not None
+            and node.op == "call_function"
+            and node.target is _ATEN_SELECT_INT
+        )
+        or (node.op == "call_method" and node.target == "select")
     ):
         if (
             len(node.args) == 3
@@ -347,8 +569,14 @@ def _is_view_node(node: fx.Node) -> bool:
         return str(node.target) in _VIEW_METHODS
     if node.op == "call_function":
         # Tensor indexing (``x[:, i]``, ``x[i]``) is a view; ``split`` pieces
-        # reached through ``getitem`` are views of the split source.
-        return node.target is operator.getitem or node.target in _VIEW_FUNCTIONS
+        # reached through ``getitem`` are views of the split source. ATen
+        # view overloads (aten.select.int / slice.Tensor / squeeze.dim...)
+        # alias identically and must join the mutation-window alias scan.
+        return (
+            node.target is operator.getitem
+            or node.target in _VIEW_FUNCTIONS
+            or node.target in _ATEN_VIEW_FUNCTIONS
+        )
     return False
 
 
@@ -400,13 +628,13 @@ def _find_stacked_source_mutation(
 def _slice_extraction_chain(terminal: fx.Node, src: fx.Node) -> list[fx.Node] | None:
     """Dependency-ordered extraction chain feeding a sibling-slice terminal.
 
-    A ``narrow(..., 1)`` + ``squeeze`` camera extract is a two-node chain;
-    ``getitem``/``select`` extracts are single nodes. Returns None when the
-    terminal's chain does not hang directly off ``src``.
+    A ``narrow(..., 1)`` + ``squeeze`` camera extract is a two-node chain
+    (in auto or ATen spelling: ``aten.narrow.default`` /
+    ``aten.slice.Tensor`` + ``aten.squeeze.dim``); ``getitem``/``select``
+    extracts (including ``aten.select.int``) are single nodes. Returns
+    None when the terminal's chain does not hang directly off ``src``.
     """
-    if (terminal.op == "call_method" and terminal.target == "squeeze") or (
-        terminal.op == "call_function" and terminal.target is torch.squeeze
-    ):
+    if _is_squeeze_terminal(terminal):
         parts = _narrow_slice_parts(terminal)
         if parts is None or parts[0] is not src:
             return None
@@ -446,9 +674,11 @@ def _hoist_pure_slice_extractions(gm: fx.GraphModule) -> None:
     after the latest group input and before the earliest group consumer, so
     it can never fire while the last slice sits after the first consumer.
     Recreating each extraction chain (pure views only: ``getitem`` /
-    ``select`` / ``narrow``+``squeeze`` reading nothing but the source and
-    their chain predecessor) immediately after the source groups every
-    slice before every stage consumer and unlocks the per-stage zipper.
+    ``select`` / ``narrow``+``squeeze`` in auto or ATen spelling, reading
+    nothing but the source and their chain predecessor; recreated nodes
+    reuse the original targets, so ATen chains stay ATen) immediately
+    after the source groups every slice before every stage consumer and
+    unlocks the per-stage zipper.
     Only the view nodes move; every consumer keeps its position and reads
     the recreated view, so data dependencies and side-effect order for all
     non-pure nodes are unchanged.
@@ -736,6 +966,12 @@ def _try_merge_grid_sample_group(
     latest_dep_idx = idx_map[latest_dep]
     use_indices = [idx_map[user] for node in group for user in node.users]
     if not use_indices or latest_dep_idx >= min(use_indices):
+        _record_submodule_decline(
+            gm,
+            f"{_target_op_name(group[0].target)}: stream insertion window "
+            "closed (an earlier stream consumer precedes the latest stream "
+            "input); stages not batched",
+        )
         return None
 
     num_streams = len(group)
@@ -845,6 +1081,306 @@ def _vectorize_grid_sample_streams(
             break
 
     return total_stages, stream_widths, tuple(created_names), tuple(carried_lineages)
+
+
+def _aten_stage_decline_reason(
+    node: fx.Node, in_shape: tuple[int, ...] | None
+) -> str | None:
+    """Why an admitted ATen stage node must still decline, or None to admit.
+
+    Mirrors the call_module stage guards at the argument level: training
+    batch-norm would compute joint statistics over the packed batch,
+    instance-norm with input statistics plus running stats would update
+    them once instead of per stream, flatten covering dim 0 would collapse
+    the batch axis itself, and max_pool returning indices is a tuple
+    output the zipper cannot re-split.
+    """
+    target = node.target
+    if _ATEN_FLATTEN_USING_INTS is not None and target is _ATEN_FLATTEN_USING_INTS:
+        start = node.args[1] if len(node.args) >= 2 else node.kwargs.get("start_dim", 0)
+        if not _is_plain_int(start):
+            return (
+                "aten.flatten.using_ints without a concrete start_dim "
+                "is not batched"
+            )
+        if start < 0 and in_shape is not None:
+            start = start + len(in_shape)
+        if start == 0:
+            return (
+                "aten.flatten.using_ints with start_dim covering the "
+                "batch axis is not batched"
+            )
+        return None
+    if _ATEN_BATCH_NORM_DEFAULT is not None and target is _ATEN_BATCH_NORM_DEFAULT:
+        training = node.args[5] if len(node.args) > 5 else node.kwargs.get("training")
+        if training is not False:
+            return (
+                "aten.batch_norm.default in training mode (batch "
+                "statistics would become joint over the packed batch) "
+                "is not batched"
+            )
+        return None
+    if (
+        _ATEN_INSTANCE_NORM_DEFAULT is not None
+        and target is _ATEN_INSTANCE_NORM_DEFAULT
+    ):
+        use_input_stats = (
+            node.args[5] if len(node.args) > 5 else node.kwargs.get("use_input_stats", False)
+        )
+        running_mean = (
+            node.args[3] if len(node.args) > 3 else node.kwargs.get("running_mean")
+        )
+        if use_input_stats is True and running_mean is not None:
+            return (
+                "aten.instance_norm.default with use_input_stats and "
+                "running statistics is not batched (a batched call would "
+                "update them once, not per stream)"
+            )
+        return None
+    if _ATEN_MAX_POOL2D_DEFAULT is not None and target is _ATEN_MAX_POOL2D_DEFAULT:
+        if node.kwargs.get("return_indices") is True:
+            return (
+                "aten.max_pool2d.default with return_indices=True "
+                "(tuple output) is not batched"
+            )
+    return None
+
+
+_ATEN_EQUIVARIANT_OP_NAMES = {
+    _target_op_name(op) for op in _ATEN_BATCH_EQUIVARIANT_FUNCTIONS
+}
+
+
+def _aten_declined_stage_reason(node: fx.Node) -> str | None:
+    """Decline reason for ATen stage forms outside the admitted set.
+
+    Callers guarantee ``node`` is a ``call_function`` node.
+    """
+    target = node.target
+    if target in _ATEN_DECLINED_STAGE_FUNCTIONS:
+        return (
+            f"{_target_op_name(target)}: multi-output ATen stage form "
+            "is not batched"
+        )
+    overload_name = getattr(target, "_overloadname", "")
+    base_name = _target_op_name(target)
+    if overload_name in ("out", "vec_out") and base_name in _ATEN_EQUIVARIANT_OP_NAMES:
+        return (
+            f"{base_name}.{overload_name}: out= overload writes through "
+            "a caller tensor and is not batched"
+        )
+    if (
+        len(base_name) > 1
+        and base_name.endswith("_")
+        and base_name[:-1] in _ATEN_EQUIVARIANT_OP_NAMES
+    ):
+        return f"{base_name}: in-place ATen stage form is not batched"
+    return None
+
+
+_SLICE_LIKE_OPS = {
+    "getitem",
+    "select",
+    "slice",
+    "narrow",
+    "squeeze",
+    "unbind",
+    "split",
+    "chunk",
+}
+
+# Layout/plumbing ops are not stream stages: repeated reshapes/views over
+# split pieces of one tensor are ordinary graph plumbing, and scanning
+# them as unsupported stages would fire the near-miss diagnostic on
+# graphs with no stream structure at all.
+_LAYOUT_OPS = {
+    "reshape",
+    "view",
+    "permute",
+    "transpose",
+    "squeeze",
+    "unsqueeze",
+    "narrow",
+    "slice",
+    "select",
+    "detach",
+    "contiguous",
+    "expand",
+    "clone",
+    "as_strided",
+    "movedim",
+    "swapaxes",
+    "t",
+    "unflatten",
+    "split",
+    "chunk",
+    "unbind",
+    "getitem",
+    "stack",
+    "cat",
+    "repeat",
+    "tile",
+    "broadcast_to",
+    "type_as",
+}
+
+
+def _stream_input_index(node: fx.Node) -> int:
+    """Positional index of a stage node's per-stream tensor input."""
+    if (
+        _ATEN_ADDMM_DEFAULT is not None
+        and node.op == "call_function"
+        and node.target is _ATEN_ADDMM_DEFAULT
+    ):
+        return 1
+    return 0
+
+
+def _slice_chain_root(node: fx.Node) -> fx.Node | None:
+    """Ultimate source of a slice-like extraction chain, or None.
+
+    Walks first-argument links while the node is a slice-family op
+    (getitem/select/slice/narrow/squeeze/unbind/split/chunk in any
+    spelling); returns the first non-slice node reached. A non-slice
+    terminal (placeholder, stage output) yields None.
+    """
+    current = node
+    walked = False
+    for _ in range(8):
+        if current.op not in ("call_function", "call_method"):
+            break
+        op_name = (
+            str(current.target)
+            if current.op == "call_method"
+            else _target_op_name(current.target)
+        )
+        if op_name not in _SLICE_LIKE_OPS:
+            break
+        if not current.args or not isinstance(current.args[0], fx.Node):
+            break
+        current = current.args[0]
+        walked = True
+    return current if walked else None
+
+
+def _near_miss_stream_reasons(
+    gm: fx.GraphModule,
+    modules: dict[str, nn.Module],
+    *,
+    include_zipper: bool,
+    include_tower: bool,
+) -> list[str]:
+    """Near-miss reasons for repeated stream structures nothing batched.
+
+    Read-only scan over stage-shaped nodes (single stream input, concrete
+    input shape), grouped by target and remaining arguments. A group is a
+    near miss when its stage form is not one the paths above recognize --
+    a declined ATen stage form (training batch-norm, multi-output
+    native_* overloads, ``.out``/in-place overloads), or an unrecognized
+    target fed by >=2 slice extractions of one stacked source. Groups a
+    path already recognizes are skipped: their declines are recorded in
+    ``gm.meta`` at the guard sites. Governing-path skips (``skip_rewrites``)
+    suppress the corresponding category entirely, and layout/plumbing ops
+    (reshape/view/permute/...) are not stages and never count.
+    """
+    groups: dict[tuple[Any, ...], list[fx.Node]] = defaultdict(list)
+    group_shapes: dict[tuple[Any, ...], tuple[int, ...]] = {}
+    for node in gm.graph.nodes:
+        if node.op not in ("call_module", "call_function", "call_method"):
+            continue
+        if node.op == "call_function" and node.target in GRID_SAMPLE_TARGETS:
+            continue
+        input_idx = _stream_input_index(node)
+        if len(node.args) <= input_idx or not isinstance(node.args[input_idx], fx.Node):
+            continue
+        inp = node.args[input_idx]
+        in_shape = _concrete_shape(extract_node_shape_dtype(inp)[0])
+        if in_shape is None:
+            continue
+        key = (
+            node.op,
+            str(node.target),
+            tuple(_hashable_key_arg(arg) for arg in node.args[input_idx + 1 :]),
+            tuple(
+                sorted(
+                    (name, _hashable_key_arg(value))
+                    for name, value in node.kwargs.items()
+                )
+            ),
+            in_shape,
+            extract_node_shape_dtype(inp)[1],
+        )
+        groups[key].append(node)
+        group_shapes[key] = in_shape
+
+    reasons: list[str] = []
+    for key, group in groups.items():
+        if len(group) < 2:
+            continue
+        input_idx = _stream_input_index(group[0])
+        inputs = [node.args[input_idx] for node in group]
+        if len({id(inp) for inp in inputs}) < 2:
+            continue
+        rep = group[0]
+        in_shape = group_shapes[key]
+        label = (
+            str(rep.target)
+            if rep.op == "call_module"
+            else _target_op_name(rep.target)
+        )
+        aten_reason: str | None = None
+        if rep.op == "call_function":
+            if rep.target in _ATEN_BATCH_EQUIVARIANT_FUNCTIONS:
+                aten_reason = _aten_stage_decline_reason(rep, in_shape)
+            else:
+                aten_reason = _aten_declined_stage_reason(rep)
+        if aten_reason is not None:
+            if include_zipper:
+                reasons.append(aten_reason)
+            continue
+
+        # Governing path and whether it recognizes this stage form.
+        if rep.op == "call_module":
+            mod = modules.get(str(rep.target))
+            if isinstance(mod, _BATCH_EQUIVARIANT_MODULES):
+                # Zipper-recognized: guard declines are meta-recorded.
+                continue
+            if not include_tower:
+                continue
+            out_shape = _concrete_shape(extract_node_shape_dtype(rep)[0])
+            if (
+                len(rep.args) == 1
+                and not rep.kwargs
+                and out_shape is not None
+                and out_shape[0] == in_shape[0]
+            ):
+                continue
+        else:
+            if not include_zipper:
+                continue
+            if rep.op == "call_function" and (
+                rep.target in _BATCH_EQUIVARIANT_FUNCTIONS
+                or rep.target in _ATEN_BATCH_EQUIVARIANT_FUNCTIONS
+            ):
+                continue
+            if rep.op == "call_method" and rep.target == "flatten":
+                continue
+
+        if label in _LAYOUT_OPS:
+            continue
+        root_counts: dict[int, int] = defaultdict(int)
+        for inp in inputs:
+            info = _sibling_slice_info(inp)
+            root = info[0] if info is not None else _slice_chain_root(inp)
+            if root is not None:
+                root_counts[id(root)] += 1
+        if not any(count >= 2 for count in root_counts.values()):
+            continue
+        reasons.append(
+            f"{label}: repeated stream stage form is not a recognized "
+            "batch-equivariant target; stages not batched"
+        )
+    return reasons
 
 
 def _vectorize_submodule_streams(
@@ -1063,6 +1599,15 @@ def vectorize_isomorphic_streams(
     tower_key = next_rewrite_key(
         gm, "robotics_multistream", "isomorphic_submodule_stream_batching"
     )
+    # MKT-1335: snapshot pre-existing declines so the near-miss diagnostic
+    # only summarizes refusals recorded by this call.
+    _gm_meta = getattr(gm, "meta", None)
+    declines_before: list[str] = (
+        list(_gm_meta.get(_SUBMODULE_DECLINES_META, []))
+        if isinstance(_gm_meta, dict)
+        else []
+    )
+    tower_skipped = bool(skip_rewrites and tower_key in skip_rewrites)
     if skip_rewrites and grid_key in skip_rewrites:
         grid_sample_stages = 0
         grid_sample_widths: set[int] = set()
@@ -1112,7 +1657,10 @@ def vectorize_isomorphic_streams(
                 key = ("call_module", str(node.target), in_shape, in_dtype)
                 candidates[key].append(node)
 
-            elif node.op == "call_function" and node.target in _BATCH_EQUIVARIANT_FUNCTIONS:
+            elif node.op == "call_function" and (
+                node.target in _BATCH_EQUIVARIANT_FUNCTIONS
+                or node.target in _ATEN_BATCH_EQUIVARIANT_FUNCTIONS
+            ):
                 if not node.args or not isinstance(node.args[0], fx.Node):
                     continue
                 extra_args = node.args[1:]
@@ -1127,12 +1675,29 @@ def vectorize_isomorphic_streams(
                     continue
                 if out_shape is None or len(out_shape) < 2 or out_shape[0] != in_shape[0]:
                     continue
+                if node.target in _ATEN_BATCH_EQUIVARIANT_FUNCTIONS and (
+                    _aten_stage_decline_reason(node, tuple(in_shape)) is not None
+                ):
+                    continue
+                if node.target in _ATEN_BATCH_EQUIVARIANT_FUNCTIONS:
+                    # ATen stage arguments carry lists (strides, kernels);
+                    # normalize them into the group key recursively.
+                    key_extra = tuple(_hashable_key_arg(arg) for arg in extra_args)
+                    key_kwargs = tuple(
+                        sorted(
+                            (name, _hashable_key_arg(value))
+                            for name, value in node.kwargs.items()
+                        )
+                    )
+                else:
+                    key_extra = extra_args
+                    key_kwargs = tuple(sorted(node.kwargs.items()))
                 try:
                     key = (
                         "call_function",
                         node.target,
-                        extra_args,
-                        tuple(sorted(node.kwargs.items())),
+                        key_extra,
+                        key_kwargs,
                         in_shape,
                         in_dtype,
                     )
@@ -1244,6 +1809,12 @@ def vectorize_isomorphic_streams(
             # leave such a group un-rewritten.
             use_indices = [idx_map[user] for node in group for user in node.users]
             if not use_indices or idx_map[latest_input] >= min(use_indices):
+                _record_submodule_decline(
+                    gm,
+                    f"{group_label}: stream insertion window closed (an "
+                    "earlier stream consumer precedes the latest stream "
+                    "input); stages not batched",
+                )
                 continue
             # Also ensure insertion precedes the earliest node in `group` if `latest_input` is before `group[0]`,
             # otherwise move computation to right after `latest_input` (safe since none of `group` is an ancestor of `latest_input`!)
@@ -1359,4 +1930,47 @@ def vectorize_isomorphic_streams(
                 carried_lineage=tower_carried,
             )
         )
+    if total_zippered_stages == 0 and grid_sample_stages == 0 and tower_stages == 0:
+        # MKT-1335 near-miss diagnostic: nothing batched, but repeated
+        # stream structures were seen and declined. Surfacing the reasons
+        # (meta declines recorded by this call plus the read-only scan for
+        # unrecognized stage/slice forms) distinguishes "unsupported form"
+        # from "not even looked at" in the simplifier report. Target-less
+        # with an empty rewrite_id, so bisection never collects it and
+        # provenance recording adds no applied item (MKT-1320 precedent).
+        current_declines: list[str] = (
+            list(_gm_meta.get(_SUBMODULE_DECLINES_META, []))
+            if isinstance(_gm_meta, dict)
+            else []
+        )
+        reasons = [d for d in current_declines if d not in declines_before]
+        for reason in _near_miss_stream_reasons(
+            gm,
+            modules,
+            include_zipper=not skip_batch,
+            include_tower=not tower_skipped,
+        ):
+            if reason not in reasons:
+                reasons.append(reason)
+        if reasons:
+            shown = reasons[:5]
+            suffix = (
+                f" (+{len(reasons) - len(shown)} more)" if len(reasons) > len(shown) else ""
+            )
+            events.append(
+                RewriteEvent(
+                    phase="multistream_diagnostics",
+                    rule_name="near_miss_stream_batching_not_applied",
+                    description=(
+                        "Diagnostic only, no streams batched: detected "
+                        f"near-miss stream structure(s) that were not "
+                        f"batched ({len(reasons)} reason(s)): "
+                        + "; ".join(shown)
+                        + suffix
+                    ),
+                    rewrite_id="",
+                    target_nodes=(),
+                    carried_lineage=(),
+                )
+            )
     return events
