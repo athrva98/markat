@@ -45,6 +45,7 @@ from markat.structure.specializer import (
     _diagnose_unlowered_idioms,
     _try_rewrite_decomposed_rmsnorm,
     _try_rewrite_eager_attention_to_sdpa,
+    _try_rewrite_rope_chunk_cat,
     _try_rewrite_rope_slice_writes,
     _try_specialize_functional_sdpa,
     _try_specialize_mha,
@@ -280,6 +281,13 @@ class MarkatSimplifier:
                 gm, report.structural_discoveries
             )
             phase_events.extend([*rope_events, *rope_declines])
+            # MKT-1340: lower chunk-spelling rotate-half RoPE completions to
+            # computed-halves cat form (declines recorded), before
+            # diagnostics so rewritten completions go silent.
+            chunk_rope_events, chunk_rope_declines = _try_rewrite_rope_chunk_cat(
+                gm, report.structural_discoveries
+            )
+            phase_events.extend([*chunk_rope_events, *chunk_rope_declines])
             # MKT-1320 slice 1: record one diagnostic per idiom the
             # specializers above left unlowered (eager GQA attention,
             # decomposed RMSNorm, rotate-half RoPE). Read-only: the graph

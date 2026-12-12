@@ -7,6 +7,39 @@ All notable changes to Markat are documented here. This project follows
 ## [Unreleased]
 
 ### Added
+- MKT-1340 (#255 extensions): repeat_interleave KV + chunk-spelling RoPE.
+  Census (torch 2.13, auto + export ingests): pure
+  ``k.repeat_interleave(n_rep, dim=1)`` eager GQA chains counted 0 (the
+  expand-only evidence helper missed them; a mixed repeat_interleave-K /
+  expand-V chain already counted via the V side), and chunk rotate-half
+  RoPE counted 0 on both frontends while the native slice-cat form
+  counted 1. The shared detector helpers now treat ``repeat_interleave``
+  as kv materialization exactly like ``expand`` (the shared eager finder
+  counts and the MKT-1336 SDPA recognizer rewrites, with the same
+  completeness discipline: partial chains stay silent, gated chains
+  decline recorded and keep their diagnostic), and the RoPE cat finder
+  (``_find_rope_cat_completions``, shared by detector and recognizer)
+  accepts ``getitem(chunk(x, 2))`` / canonicalized-``split`` part pairs
+  alongside slice operands -- simplify canonicalizes chunk to
+  ``split(x, (h, h), dim)`` before the structural phase, so both
+  spellings are matched by the one helper. SDPA parity was measured
+  before rewriting: feeding the as-written repeat_interleave K/V and
+  ``enable_gqa=True`` with unexpanded K/V measure identically (fp32
+  142.6/130.1 dB small/chunked, fp16 70.4/69.6 dB, bf16 52.8/51.8 dB,
+  all clearing the MKT-1336 pins 115/62/46 dB), so the rewrite feeds the
+  tensors as-written like the expand form and ``enable_gqa`` stays off
+  -- no repeat count/dim is ever interpreted. Chunk-cat RoPE completions
+  rewrite directly to the computed-halves cat
+  ``cat([x1*c1 - x2*s1, x2*c2 + x1*s2], dim=-1)`` (the MKT-1329 output
+  form, with chunk parts reused as-written and cos/sin halves as
+  ``narrow``\\ s) rather than normalizing chunk to slices, which would
+  land on the native cat form that stays diagnosed; the reassociation
+  is bitwise exact (``torch.equal``, exported ONNX ORT-exact), and
+  declines -- reversed cat order, multi-consumer intermediates, dtype
+  or shape proof failures (odd last dims, unprovable tiling) -- are
+  recorded and keep the diagnostic. Rewritten forms are silent, native
+  slice-cat counts are unchanged, and all MKT-1320/1329/1336 pins stay
+  green.
 - MKT-1337 (#254 slice 4): addmm/mm resynthesis for the remaining real
   graph forms. Census (torch 2.13, real `torch.export` raw/decomposed,
   `make_fx`, and markat `auto`/`export` ingests, not only

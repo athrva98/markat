@@ -323,7 +323,7 @@ class _RoPEInterleavedSliceWrites(nn.Module):
 
 
 class _RoPEChunkCat(nn.Module):
-    """Rotate-half via chunk instead of slices: not a slice-1 form (later slice)."""
+    """Rotate-half via chunk instead of slices (MKT-1340 chunk-cat form)."""
 
     def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
         x1, x2 = x.chunk(2, dim=-1)
@@ -1319,14 +1319,20 @@ def test_rope_interleaved_slice_writes_rewritten_to_stack_flatten() -> None:
         assert torch.equal(model(x, cos, sin), gm(x, cos, sin))
 
 
-def test_rope_chunk_spelling_is_not_diagnosed() -> None:
-    """Boundary: chunk-based rotate-half is not among the slice-1 slice/cat forms."""
+def test_rope_chunk_spelling_rewrites_and_is_not_diagnosed() -> None:
+    """MKT-1340: chunk-based rotate-half now counts in the cat bucket when
+    raw, rewrites to computed-halves cat in simplify, and goes silent."""
     model = _RoPEChunkCat().eval()
     x = torch.randn(2, 4, 8, 16)
     cos = torch.randn_like(x)
     sin = torch.randn_like(x)
-    _, report = markat.simplify(model, example_inputs=(x, cos, sin), config=_struct_only_config())
+    gm, report = markat.simplify(model, example_inputs=(x, cos, sin), config=_struct_only_config())
+    assert len(_by_rule(report, "rope_chunk_cat_to_computed_cat")) == 1
+    assert _by_rule(report, "rope_chunk_recognizer_declined") == []
     assert _by_rule(report, ROPE_RULE) == []
+    assert _count_rope_idioms(list(gm.graph.nodes)) == (0, 0)
+    with torch.no_grad():
+        assert torch.equal(model(x, cos, sin), gm(x, cos, sin))
 
 
 def test_single_slice_write_is_not_diagnosed() -> None:
@@ -3919,3 +3925,538 @@ def test_eager_peel_scalar_inside_cast_returns_reason() -> None:
     assert core is x and scale == 0.5 and reason is None
     assert _leading_scalar_stripped_operand(scaled_outside) is floated
     assert _leading_scalar_stripped_operand(floated) is floated
+
+
+# ---------------------------------------------------------------------------
+# MKT-1340 (#255 extensions): repeat_interleave KV replication + chunk-spelling
+# RoPE. Census on torch 2.13 (auto + export ingests): pure
+# ``k.repeat_interleave(n_rep, dim=1)`` eager GQA chains counted 0 (the
+# expand-only evidence helper missed them), and chunk rotate-half RoPE
+# counted 0 (only slice operands completed the cat form). Parity measured
+# before rewriting (eager repeat_interleave reference vs fp32-preserved
+# SDPA): as-written repeat_interleave K/V and ``enable_gqa=True`` with
+# unexpanded K/V measure identically (fp32 142.6/130.1 dB small/chunked,
+# fp16 70.4/69.6 dB, bf16 52.8/51.8 dB) -- both clear the MKT-1336 pins
+# (115/62/46 dB), so the rewrite feeds the as-written tensors exactly like
+# the expand form and ``enable_gqa`` stays off. Chunk-cat RoPE rewritten to
+# computed-halves cat is bitwise equal (torch.equal) across dtypes.
+# ---------------------------------------------------------------------------
+
+ROPE_CHUNK_REWRITE_RULE = "rope_chunk_cat_to_computed_cat"
+ROPE_CHUNK_DECLINE_RULE = "rope_chunk_recognizer_declined"
+
+
+class _EagerGQARITAttention(nn.Module):
+    """HF eager GQA with repeat_interleave kv replication instead of expand."""
+
+    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        k_rep = k.repeat_interleave(2, dim=1)
+        v_rep = v.repeat_interleave(2, dim=1)
+        scores = torch.matmul(q.float(), k_rep.float().transpose(2, 3)) / math.sqrt(q.shape[-1])
+        scores = torch.where(mask, scores, torch.full_like(scores, float("-inf")))
+        attn = torch.softmax(scores, dim=-1)
+        return torch.matmul(attn.to(v.dtype), v_rep)
+
+
+class _NoCastEagerRITAttention(nn.Module):
+    """repeat_interleave chain computing in the input dtype (no fp32 upcast)."""
+
+    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        k_rep = k.repeat_interleave(2, dim=1)
+        v_rep = v.repeat_interleave(2, dim=1)
+        scores = torch.matmul(q, k_rep.transpose(2, 3)) / math.sqrt(q.shape[-1])
+        scores = torch.where(mask, scores, torch.full_like(scores, float("-inf")))
+        attn = torch.softmax(scores, dim=-1)
+        return torch.matmul(attn, v_rep)
+
+
+class _EagerRIMismatchHeadsAttention(nn.Module):
+    """repeat_interleave K/V heads (4) do not match Q heads (1, broadcast): decline."""
+
+    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        k_rep = k.repeat_interleave(2, dim=1)
+        v_rep = v.repeat_interleave(2, dim=1)
+        scores = torch.matmul(q.float(), k_rep.float().transpose(2, 3)) / math.sqrt(q.shape[-1])
+        scores = torch.where(mask, scores, torch.full_like(scores, float("-inf")))
+        attn = torch.softmax(scores, dim=-1)
+        return torch.matmul(attn.to(v.dtype), v_rep)
+
+
+class _EagerRINoAVAttention(nn.Module):
+    """repeat_interleave + QK^T + where + softmax, but no AV matmul: partial."""
+
+    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        k_rep = k.repeat_interleave(2, dim=1)
+        scores = torch.matmul(q.float(), k_rep.float().transpose(2, 3))
+        scores = torch.where(mask, scores, torch.full_like(scores, float("-inf")))
+        return torch.softmax(scores, dim=-1)
+
+
+class _RoPEChunkReversedCat(nn.Module):
+    """chunk rotate-half with reversed cat order cat((x1, -x2)): counted, declined."""
+
+    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        x1, x2 = x.chunk(2, dim=-1)
+        rotated = torch.cat((x1, -x2), dim=-1)
+        return (x * cos) + (rotated * sin)
+
+
+class _RoPEChunkMultiConsumer(nn.Module):
+    """The chunk cat feeds the RoPE completion and a second mul: decline."""
+
+    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        x1, x2 = x.chunk(2, dim=-1)
+        rotated = torch.cat((-x2, x1), dim=-1)
+        return (x * cos) + (rotated * sin) + rotated * 0
+
+
+class _RoPEChunkIncomplete(nn.Module):
+    """chunk cat multiplied by sin but never added to x*cos: partial, silent."""
+
+    def forward(self, x: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        x1, x2 = x.chunk(2, dim=-1)
+        rotated = torch.cat((-x2, x1), dim=-1)
+        return rotated * sin
+
+
+def test_repeat_interleave_eager_detector_counts_auto_and_export() -> None:
+    """Failing-first pin: raw repeat_interleave chains count once per frontend."""
+    from markat.frontend.ingest import ingest_model
+
+    torch.manual_seed(1700)
+    model = _EagerGQARITAttention().eval()
+    inputs = _attn_inputs()
+    for frontend in ("auto", "export"):
+        raw = ingest_model(model, example_inputs=inputs, frontend=frontend)
+        assert _count_eager_attention_idioms(list(raw.graph.nodes)) == 1, frontend
+        events = _diagnose_unlowered_idioms(raw)
+        assert [event.rule_name for event in events] == [EAGER_RULE], frontend
+
+
+def test_repeat_interleave_eager_rewrites_to_sdpa_auto_and_export() -> None:
+    """Pure repeat_interleave chains rewrite to SDPA fed as-written K/V."""
+    from markat.structure.specializer import _idiom_op_name, _strip_idiom_cast
+
+    torch.manual_seed(1701)
+    model = _EagerGQARITAttention().eval()
+    inputs = _attn_inputs()
+    for frontend in ("auto", "export"):
+        gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config(frontend))
+        _assert_eager_sdpa_rewritten(gm, report)
+        node = _sdpa_nodes(gm)[0]
+        assert node.kwargs.get("enable_gqa", False) is False
+        assert _idiom_op_name(_strip_idiom_cast(node.args[1])) == "repeat_interleave", frontend
+        assert _idiom_op_name(_strip_idiom_cast(node.args[2])) == "repeat_interleave", frontend
+        with torch.no_grad():
+            assert _sqnr_db(model(*inputs), gm(*inputs)) >= _SDPA_FP32_SQNR_PIN_DB, frontend
+
+
+def test_repeat_interleave_fp16_bf16_upcast_within_1336_pins() -> None:
+    """fp16/bf16 repeat_interleave upcast chains keep fp32 SDPA compute (1336 pins)."""
+    torch.manual_seed(1702)
+    model = _EagerGQARITAttention().eval()
+    q, k, v, mask = _attn_inputs()
+    for dtype, pin in ((torch.float16, _SDPA_FP16_SQNR_PIN_DB), (torch.bfloat16, _SDPA_BF16_SQNR_PIN_DB)):
+        inputs = (q.to(dtype), k.to(dtype), v.to(dtype), mask)
+        gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+        _assert_eager_sdpa_rewritten(gm, report)
+        with torch.no_grad():
+            out = gm(*inputs)
+            ref = model(*inputs)
+        assert out.dtype == dtype
+        assert _sqnr_db(ref, out) >= pin, (dtype, _sqnr_db(ref, out))
+
+
+def test_repeat_interleave_nocast_fp16_declines_and_diagnoses() -> None:
+    """No-cast fp16 repeat_interleave chain: counted, declined, diagnosed, exact."""
+    torch.manual_seed(1703)
+    model = _NoCastEagerRITAttention().eval()
+    q, k, v, mask = _attn_inputs()
+    inputs = (q.half(), k.half(), v.half(), mask)
+    gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+    _assert_eager_sdpa_declined(gm, report, "no-cast")
+    with torch.no_grad():
+        assert torch.equal(model(*inputs), gm(*inputs))
+
+
+def test_repeat_interleave_head_mismatch_declines_and_diagnoses() -> None:
+    """repeat_interleave evidence counts the chain; head mismatch declines it."""
+    torch.manual_seed(1704)
+    model = _EagerRIMismatchHeadsAttention().eval()
+    q, k, v, mask = _attn_inputs()
+    inputs = (q[:, :1], k, v, mask)
+    gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+    _assert_eager_sdpa_declined(gm, report, "head counts differ")
+    with torch.no_grad():
+        assert torch.allclose(model(*inputs), gm(*inputs), atol=1e-6)
+
+
+def test_repeat_interleave_partial_chain_is_silent() -> None:
+    """repeat_interleave + softmax without the AV matmul is not a complete chain."""
+    from markat.frontend.ingest import ingest_model
+
+    torch.manual_seed(1705)
+    model = _EagerRINoAVAttention().eval()
+    inputs = _attn_inputs()
+    raw = ingest_model(model, example_inputs=inputs, frontend="auto")
+    assert _count_eager_attention_idioms(list(raw.graph.nodes)) == 0
+    _gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+    assert _by_rule(report, EAGER_RULE) == []
+    assert _by_rule(report, EAGER_SDPA_RULE) == []
+    assert _by_rule(report, EAGER_SDPA_DECLINE_RULE) == []
+
+
+def test_expand_chain_helper_treats_repeat_interleave_as_kv_materialization() -> None:
+    """Shared evidence helper: repeat_interleave (method and function) counts."""
+    graph = fx.Graph()
+    x = _fx_placeholder(graph, "x")
+    repeated = _fx_method(graph, "repeat_interleave", (x, 2), {"dim": 1})
+    reshaped = _fx_method(graph, "reshape", (repeated, (2, 4, 8, 16)))
+    assert _expand_in_tensor_chain(reshaped) is True
+    fn_repeated = _fx_function(graph, torch.repeat_interleave, (x, 2, 1))
+    assert _expand_in_tensor_chain(fn_repeated) is True
+
+
+def test_rope_chunk_detector_counts_auto_and_export() -> None:
+    """Failing-first pin: raw chunk rotate-half completions count (1, 0)."""
+    from markat.frontend.ingest import ingest_model
+
+    torch.manual_seed(1706)
+    model = _RoPEChunkCat().eval()
+    x = torch.randn(2, 4, 8, 16)
+    inputs = (x, torch.randn_like(x), torch.randn_like(x))
+    for frontend in ("auto", "export"):
+        raw = ingest_model(model, example_inputs=inputs, frontend=frontend)
+        assert _count_rope_idioms(list(raw.graph.nodes)) == (1, 0), frontend
+        events = _diagnose_unlowered_idioms(raw)
+        assert [event.rule_name for event in events] == [ROPE_RULE], frontend
+        assert "1 rotate-half cat" in events[0].description, frontend
+
+
+def test_rope_chunk_cat_rewrites_to_computed_cat_auto_and_export() -> None:
+    """Chunk-cat completion -> cat of computed halves: silent, bitwise equal."""
+    torch.manual_seed(1707)
+    model = _RoPEChunkCat().eval()
+    x = torch.randn(2, 4, 8, 16)
+    cos = torch.randn_like(x)
+    sin = torch.randn_like(x)
+    inputs = (x, cos, sin)
+    for frontend in ("auto", "export"):
+        gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config(frontend))
+        assert len(_by_rule(report, ROPE_CHUNK_REWRITE_RULE)) == 1, frontend
+        assert _by_rule(report, ROPE_CHUNK_DECLINE_RULE) == [], frontend
+        assert _by_rule(report, ROPE_RULE) == [], frontend
+        assert _count_rope_idioms(list(gm.graph.nodes)) == (0, 0), frontend
+        assert any("aten.cat" in str(node.target) for node in gm.graph.nodes), frontend
+        assert any("aten.sub" in str(node.target) for node in gm.graph.nodes), frontend
+        with torch.no_grad():
+            assert torch.equal(model(*inputs), gm(*inputs)), frontend
+
+
+def test_rope_chunk_broadcast_cos_sin_rewrites() -> None:
+    """cos/sin broadcast over leading dims (trailing-only shapes) still rewrite."""
+    torch.manual_seed(1708)
+    model = _RoPEChunkCat().eval()
+    x = torch.randn(2, 4, 8, 16)
+    inputs = (x, torch.randn(8, 16), torch.randn(8, 16))
+    gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+    assert len(_by_rule(report, ROPE_CHUNK_REWRITE_RULE)) == 1
+    assert _by_rule(report, ROPE_RULE) == []
+    with torch.no_grad():
+        assert torch.equal(model(*inputs), gm(*inputs))
+
+
+def test_rope_chunk_odd_last_dim_declines_and_diagnoses() -> None:
+    """Odd last dim: chunk parts are unequal, computed halves cannot tile."""
+    torch.manual_seed(1709)
+    model = _RoPEChunkCat().eval()
+    x = torch.randn(2, 4, 8, 15)
+    inputs = (x, torch.randn_like(x), torch.randn_like(x))
+    gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+    declines = _by_rule(report, ROPE_CHUNK_DECLINE_RULE)
+    assert len(declines) == 1
+    assert "shape mismatch" in declines[0].description
+    assert _by_rule(report, ROPE_CHUNK_REWRITE_RULE) == []
+    assert len(_by_rule(report, ROPE_RULE)) == 1
+    with torch.no_grad():
+        assert torch.equal(model(*inputs), gm(*inputs))
+
+
+def test_rope_chunk_reversed_cat_declines_and_diagnoses() -> None:
+    """cat((x1, -x2)) counts as a cat idiom but is not rotate-half order."""
+    torch.manual_seed(1710)
+    model = _RoPEChunkReversedCat().eval()
+    x = torch.randn(2, 4, 8, 16)
+    inputs = (x, torch.randn_like(x), torch.randn_like(x))
+    gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+    declines = _by_rule(report, ROPE_CHUNK_DECLINE_RULE)
+    assert len(declines) == 1
+    assert "operand order" in declines[0].description
+    assert _by_rule(report, ROPE_CHUNK_REWRITE_RULE) == []
+    assert len(_by_rule(report, ROPE_RULE)) == 1
+    with torch.no_grad():
+        assert torch.equal(model(*inputs), gm(*inputs))
+
+
+def test_rope_chunk_multi_consumer_declines_and_diagnoses() -> None:
+    """A second consumer of the chunk cat declines the rewrite (single-use gate)."""
+    torch.manual_seed(1711)
+    model = _RoPEChunkMultiConsumer().eval()
+    x = torch.randn(2, 4, 8, 16)
+    inputs = (x, torch.randn_like(x), torch.randn_like(x))
+    gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+    declines = _by_rule(report, ROPE_CHUNK_DECLINE_RULE)
+    assert len(declines) == 1
+    assert "consumed by" in declines[0].description
+    assert _by_rule(report, ROPE_CHUNK_REWRITE_RULE) == []
+    assert len(_by_rule(report, ROPE_RULE)) == 1
+    with torch.no_grad():
+        assert torch.equal(model(*inputs), gm(*inputs))
+
+
+def test_rope_chunk_dtype_mismatch_declines_and_diagnoses() -> None:
+    """Mixed dtypes in the chunk completion decline (copy_/cat exactness gate)."""
+    torch.manual_seed(1712)
+    model = _RoPEChunkCat().eval()
+    x = torch.randn(2, 4, 8, 16)
+    inputs = (x, torch.randn_like(x).half(), torch.randn_like(x).half())
+    gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+    declines = _by_rule(report, ROPE_CHUNK_DECLINE_RULE)
+    assert len(declines) == 1
+    assert "dtype" in declines[0].description
+    assert len(_by_rule(report, ROPE_RULE)) == 1
+    with torch.no_grad():
+        assert torch.equal(model(*inputs), gm(*inputs))
+
+
+def test_rope_chunk_incomplete_completion_is_silent() -> None:
+    """chunk cat * sin without the x*cos add never completes: no count, no event."""
+    torch.manual_seed(1713)
+    model = _RoPEChunkIncomplete().eval()
+    x = torch.randn(2, 4, 8, 16)
+    inputs = (x, torch.randn_like(x))
+    gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+    assert _by_rule(report, ROPE_RULE) == []
+    assert _by_rule(report, ROPE_CHUNK_REWRITE_RULE) == []
+    assert _by_rule(report, ROPE_CHUNK_DECLINE_RULE) == []
+    with torch.no_grad():
+        assert torch.equal(model(*inputs), gm(*inputs))
+
+
+def _manual_rope_chunk_meta(shape: tuple[int, ...] | None) -> dict:
+    return {"tensor_meta": SimpleNamespace(shape=shape, dtype=torch.float32)}
+
+
+def _manual_rope_chunk_graph(
+    with_shape_meta: bool = True,
+    assert_users: bool = False,
+    cos_shape: tuple[int, ...] = (2, 16),
+    producer_sections: tuple[int, ...] | int | None = None,
+    swap_part_indexes: bool = False,
+    sin_is_cat: bool = False,
+    mul_sin_extra_arg: bool = False,
+    mul_cos_extra_arg: bool = False,
+    add_extra_scalar: bool = False,
+    shape_override: tuple[int, ...] | None = None,
+) -> fx.GraphModule:
+    """Hand-built traced chunk-cat completion for recognizer branch pins."""
+    graph = fx.Graph()
+    full = (2, 16)
+    half_shape = (2, 8)
+
+    def _meta(default: tuple[int, ...]) -> dict:
+        shape = shape_override if shape_override is not None else (default if with_shape_meta else None)
+        return _manual_rope_chunk_meta(shape)
+
+    x = _fx_placeholder(graph, "x", _meta(full))
+    cos = _fx_placeholder(graph, "cos", _meta(cos_shape))
+    sin = _fx_placeholder(graph, "sin", _meta(full))
+    if producer_sections is None:
+        chunk_node = _fx_method(graph, "chunk", (x, 2), {"dim": -1})
+    else:
+        chunk_node = _fx_function(graph, torch.split, (x, producer_sections, -1))
+    part_meta = _meta(half_shape)
+    lo_index, hi_index = (1, 0) if swap_part_indexes else (0, 1)
+    lo_part = _fx_function(graph, operator.getitem, (chunk_node, lo_index))
+    lo_part.meta.update(part_meta)
+    hi_part = _fx_function(graph, operator.getitem, (chunk_node, hi_index))
+    hi_part.meta.update(part_meta)
+    neg_node = _fx_function(graph, torch.neg, (hi_part,))
+    neg_node.meta.update(part_meta)
+    cat_node = _fx_function(graph, torch.cat, ([neg_node, lo_part],), {"dim": -1})
+    cat_node.meta.update(_meta(full))
+    if sin_is_cat:
+        mul_sin_args = (cat_node, cat_node)
+    elif mul_sin_extra_arg:
+        mul_sin_args = (cat_node, sin, sin)
+    else:
+        mul_sin_args = (cat_node, sin)
+    mul_sin = _fx_function(graph, operator.mul, mul_sin_args)
+    mul_sin.meta.update(_meta(full))
+    mul_cos_args = (x, cos, cos) if mul_cos_extra_arg else (x, cos)
+    mul_cos = _fx_function(graph, operator.mul, mul_cos_args)
+    mul_cos.meta.update(_meta(full))
+    add_args = (mul_cos, mul_sin, 1.0) if add_extra_scalar else (mul_cos, mul_sin)
+    add_node = _fx_function(graph, operator.add, add_args)
+    add_node.meta.update(_meta(full))
+    if assert_users:
+        _fx_function(graph, _assert_rope_leaf, (cat_node,))
+        _fx_function(graph, _assert_rope_leaf, (add_node,))
+    graph.output(add_node)
+    gm = fx.GraphModule(nn.Module(), graph)
+    gm.recompile()
+    return gm
+
+
+def test_rope_chunk_manual_unknown_shapes_decline() -> None:
+    """Manual pin: dtype-known but shape-unknown chunk completions decline."""
+    from markat.structure.specializer import _try_rewrite_rope_chunk_cat
+
+    gm = _manual_rope_chunk_graph(with_shape_meta=False)
+    assert _count_rope_idioms(list(gm.graph.nodes)) == (1, 0)
+    events, declines = _try_rewrite_rope_chunk_cat(gm, {})
+    assert events == []
+    assert len(declines) == 1
+    assert declines[0].rule_name == ROPE_CHUNK_DECLINE_RULE
+    assert "concrete" in declines[0].description
+
+
+def test_rope_chunk_manual_cos_shape_mismatch_declines() -> None:
+    """Manual pin: a cos shape that cannot tile the halves declines."""
+    from markat.structure.specializer import _try_rewrite_rope_chunk_cat
+
+    gm = _manual_rope_chunk_graph(cos_shape=(2, 15))
+    events, declines = _try_rewrite_rope_chunk_cat(gm, {})
+    assert events == []
+    assert len(declines) == 1
+    assert "shape mismatch" in declines[0].description
+
+
+def test_rope_chunk_manual_assert_users_erased_on_rewrite() -> None:
+    """Leaf assert consumers of the dead chunk chain are erased on rewrite."""
+    from markat.structure.specializer import _try_rewrite_rope_chunk_cat
+
+    gm = _manual_rope_chunk_graph(assert_users=True)
+    events, declines = _try_rewrite_rope_chunk_cat(gm, {})
+    assert declines == []
+    assert [event.rule_name for event in events] == [ROPE_CHUNK_REWRITE_RULE]
+    assert not any("_assert_rope_leaf" in str(node.target) for node in gm.graph.nodes)
+    assert any("aten.cat" in str(node.target) for node in gm.graph.nodes)
+
+
+def test_rope_chunk_part_info_rejects_malformed_parts() -> None:
+    """Direct pin: only getitem(chunk) parts with literal index 0/1 have info."""
+    from markat.structure.specializer import _rope_chunk_part_info
+
+    graph = fx.Graph()
+    x = _fx_placeholder(graph, "x")
+    assert _rope_chunk_part_info(x) is None
+    assert _rope_chunk_part_info(42) is None
+    chunk_node = _fx_method(graph, "chunk", (x, 2), {"dim": -1})
+    first = _fx_function(graph, operator.getitem, (chunk_node, 0))
+    info = _rope_chunk_part_info(first)
+    assert info is not None and info.base is x and info.index == 0 and info.chunk_node is chunk_node
+    second = _fx_function(graph, operator.getitem, (chunk_node, 1))
+    info = _rope_chunk_part_info(second)
+    assert info is not None and info.index == 1
+    third = _fx_function(graph, operator.getitem, (chunk_node, 2))
+    assert _rope_chunk_part_info(third) is None
+    plain = _fx_function(graph, operator.getitem, (x, 0))
+    assert _rope_chunk_part_info(plain) is None
+    argless = _fx_method(graph, "chunk", (x,))
+    argless_part = _fx_function(graph, operator.getitem, (argless, 0))
+    assert _rope_chunk_part_info(argless_part) is None
+    # Canonicalized twin: simplify rewrites chunk(2) to split(x, (8, 8), dim)
+    # before the structural phase, so split parts carry the same geometry.
+    split_node = _fx_function(graph, torch.split, (x, (8, 8), -1))
+    split_part = _fx_function(graph, operator.getitem, (split_node, 1))
+    split_info = _rope_chunk_part_info(split_part)
+    assert split_info is not None and split_info.index == 1 and split_info.chunks == (8, 8)
+
+
+def test_rope_chunk_near_miss_counts_are_silent() -> None:
+    """chunk(3) parts and non-last-dim chunk completions never count."""
+    graph = fx.Graph()
+    x = _fx_placeholder(graph, "x")
+    cos = _fx_placeholder(graph, "cos")
+    sin = _fx_placeholder(graph, "sin")
+
+    def _completion(chunks: int, dim: int) -> None:
+        chunk_node = _fx_method(graph, "chunk", (x, chunks), {"dim": dim})
+        lo_part = _fx_function(graph, operator.getitem, (chunk_node, 0))
+        hi_part = _fx_function(graph, operator.getitem, (chunk_node, 1))
+        neg_node = _fx_function(graph, torch.neg, (hi_part,))
+        cat_node = _fx_function(graph, torch.cat, ([neg_node, lo_part],), {"dim": -1})
+        mul_sin = _fx_function(graph, operator.mul, (cat_node, sin))
+        mul_cos = _fx_function(graph, operator.mul, (x, cos))
+        _fx_function(graph, operator.add, (mul_cos, mul_sin))
+
+    _completion(3, -1)
+    _completion(2, 0)
+    assert _count_rope_idioms(list(graph.nodes)) == (0, 0)
+
+
+def test_rope_chunk_rewritten_graph_exports_and_ort_matches(tmp_path) -> None:
+    """Export pin: rewritten chunk graph is narrow/mul/sub/cat ONNX, ORT-exact."""
+    import onnxruntime as ort
+
+    torch.manual_seed(1714)
+    model = _RoPEChunkCat().eval()
+    x = torch.randn(2, 4, 8, 16)
+    inputs = (x, torch.randn_like(x), torch.randn_like(x))
+    gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+    assert len(_by_rule(report, ROPE_CHUNK_REWRITE_RULE)) == 1
+    out_path = str(tmp_path / "rope_chunk.onnx")
+    proto, _export_report = markat.export_onnx(gm, inputs, output_path=out_path, verify_ort=False)
+    op_types = [node.op_type for node in proto.graph.node]
+    assert "Concat" in op_types and "Sub" in op_types, op_types
+    assert "ScatterND" not in op_types, op_types
+    sess = ort.InferenceSession(out_path, providers=["CPUExecutionProvider"])
+    feed = {sess.get_inputs()[i].name: inputs[i].numpy() for i in range(len(inputs))}
+    ort_out = sess.run(None, feed)[0]
+    with torch.no_grad():
+        assert torch.equal(torch.from_numpy(ort_out), model(*inputs))
+
+
+def test_rope_chunk_manual_malformed_completions_decline_or_stay_silent() -> None:
+    """Manual pins: malformed chunk completions decline recorded or never count."""
+    from markat.structure.specializer import _try_rewrite_rope_chunk_cat
+
+    def _decline_fragment(gm: fx.GraphModule) -> str:
+        events, declines = _try_rewrite_rope_chunk_cat(gm, {})
+        assert events == []
+        assert len(declines) == 1
+        assert declines[0].rule_name == ROPE_CHUNK_DECLINE_RULE
+        return declines[0].description
+
+    # Swapped part indexes / split producers without exactly two parts: silent.
+    for kwargs in (
+        {"swap_part_indexes": True},
+        {"producer_sections": (5, 5, 6)},
+        {"producer_sections": 8},
+    ):
+        gm = _manual_rope_chunk_graph(**kwargs)
+        assert _count_rope_idioms(list(gm.graph.nodes)) == (0, 0), kwargs
+        events, declines = _try_rewrite_rope_chunk_cat(gm, {})
+        assert events == [] and declines == [], kwargs
+
+    # Non-binary completion operands: counted, declined on exactness.
+    for kwargs in (
+        {"sin_is_cat": True},
+        {"mul_sin_extra_arg": True},
+        {"mul_cos_extra_arg": True},
+        {"add_extra_scalar": True},
+    ):
+        gm = _manual_rope_chunk_graph(**kwargs)
+        assert _count_rope_idioms(list(gm.graph.nodes)) == (1, 0), kwargs
+        assert "not exactly" in _decline_fragment(gm), kwargs
+
+    # Scalar (0-dim) shapes cannot be chunk halves.
+    gm = _manual_rope_chunk_graph(shape_override=())
+    assert _count_rope_idioms(list(gm.graph.nodes)) == (1, 0)
+    assert "scalar shapes" in _decline_fragment(gm)
+
+    # cos rank above base rank cannot broadcast-tile the halves.
+    gm = _manual_rope_chunk_graph(cos_shape=(3, 2, 16))
+    assert _count_rope_idioms(list(gm.graph.nodes)) == (1, 0)
+    assert "shape mismatch" in _decline_fragment(gm)
