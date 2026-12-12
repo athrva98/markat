@@ -306,6 +306,90 @@ def test_explicit_target_profile_keeps_bf16_candidate() -> None:
     assert QuantScheme.BF16 in cfg.quantization.candidate_schemes
 
 
+def test_tensorrt_thor_admits_fp16_scheme_mirroring_orin() -> None:
+    """MKT-1317: Thor's dtype matrix admits FP16, so its scheme list must too.
+
+    Both TensorRT profiles declare FP16 in ``conv_dtypes`` and
+    ``matmul_dtypes``; Orin already admits the FP16 scheme. Thor omitting it
+    meant the planner could never select an FP16 candidate on Blackwell even
+    though FP16 is the only reduced-precision scheme with an end-to-end
+    ORT-Python/CPU-EP path (BF16 has no CPU-EP Gemm kernel).
+    """
+    thor = TargetBackendProfile.tensorrt_thor()
+    orin = TargetBackendProfile.tensorrt_orin()
+    assert QuantScheme.FP16 in orin.allowed_schemes
+    assert QuantScheme.FP16 in thor.allowed_schemes
+    # The pre-existing Thor schemes are unchanged apart from the FP16 addition.
+    assert thor.allowed_schemes == [
+        QuantScheme.FP32,
+        QuantScheme.FP16,
+        QuantScheme.BF16,
+        QuantScheme.FP8_E4M3_QDQ,
+        QuantScheme.INT8_STATIC_QDQ,
+    ]
+
+
+def test_tensorrt_float_dtypes_have_admitted_schemes() -> None:
+    """Capability-matrix consistency: an admitted float dtype needs its scheme.
+
+    For the FP32/FP16 dtypes both TensorRT profiles declare (Conv and
+    MatMul), the matching scheme must be planner-admitted, otherwise the
+    export gate accepts a dtype the planner can never produce. Thor also
+    admits the BF16 scheme, so its full MatMul dtype set is covered. Orin's
+    BF16 MatMul dtype is export-gate admission for pre-existing BF16 weights
+    only: BF16 is deliberately not a planner-created scheme there because it
+    has no ORT-Python/CPU-EP verification path, unlike FP16.
+    """
+    dtype_scheme = {
+        torch.float32: QuantScheme.FP32,
+        torch.float16: QuantScheme.FP16,
+    }
+    for profile in (
+        TargetBackendProfile.tensorrt_orin(),
+        TargetBackendProfile.tensorrt_thor(),
+    ):
+        declared = profile.conv_dtypes | profile.matmul_dtypes
+        for dtype, scheme in dtype_scheme.items():
+            if dtype in declared:
+                assert scheme in profile.allowed_schemes, (
+                    f"{profile.name} declares {dtype} but excludes {scheme}"
+                )
+    thor = TargetBackendProfile.tensorrt_thor()
+    assert torch.bfloat16 in thor.matmul_dtypes
+    assert QuantScheme.BF16 in thor.allowed_schemes
+
+
+def test_planner_with_thor_profile_evaluates_fp16_candidate() -> None:
+    """Behavioral: explicit Thor target makes the planner evaluate FP16.
+
+    Covers both planner branches that reach the scheme list: an ordinary
+    layer (all candidates) and a protected layer (candidates intersected
+    with ``protected_allowed_schemes``, which already admits FP16).
+    """
+    cfg = SimplificationConfig(
+        target_backend=TargetBackendProfile.tensorrt_thor(),
+        quantization=QuantizationConfig(candidate_schemes=[QuantScheme.FP32]),
+    )
+    assert QuantScheme.FP16 in cfg.quantization.candidate_schemes
+
+    torch.manual_seed(1317)
+    lin = nn.Linear(16, 8, bias=False)
+    orig, candidates = _evaluate_layer_candidates(
+        "fc", lin, cfg.quantization, profile=None
+    )
+    fp16 = next(c for c in candidates if c.scheme == QuantScheme.FP16)
+    assert fp16.quantized_bytes == orig // 2
+    assert fp16.benefit_score == orig - fp16.quantized_bytes
+
+    _, protected = _evaluate_layer_candidates(
+        "policy.action_head.proj", lin, cfg.quantization, profile=None
+    )
+    protected_schemes = {c.scheme for c in protected}
+    assert QuantScheme.FP16 in protected_schemes
+    assert QuantScheme.FP8_E4M3_QDQ not in protected_schemes
+    assert QuantScheme.INT8_STATIC_QDQ not in protected_schemes
+
+
 def test_default_pipeline_refuses_to_plan_bf16_and_exports_cleanly() -> None:
     model, x, cal = _single_linear_setup()
     # A strict budget where only a 16-bit scheme can fit, and generic ORT CPU
