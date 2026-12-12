@@ -95,6 +95,17 @@ class LoopHoistReport:
     boundary_promotion: RewriteEvent | None = None
     #: How many constant cuts were promoted to step initializers.
     boundary_promoted_count: int = 0
+    #: MKT-1341: exact ``copy.deepcopy`` work in the hoist path -- module
+    #: deepcopies while cloning referenced state into the scene/step graphs,
+    #: plus the step-model deepcopy made for the fidelity reference rollout.
+    deepcopy_count: int = 0
+    #: Tensor elements copied by those deepcopies (state-dict numel sum).
+    deepcopy_elements: int = 0
+    #: Model forwards executed by the internal fidelity check: the K-step
+    #: reference rollout on the deepcopied original plus the hoisted rollout
+    #: (one scene encode + K denoise-step forwards). Zero when the fidelity
+    #: check did not run.
+    fidelity_rollout_forwards: int = 0
 
     @property
     def rollout_flop_reduction_ratio(self) -> float:
@@ -129,6 +140,12 @@ class LoopHoistReport:
             lines.append(
                 f"Rollout Fidelity:            SQNR={self.rollout_fidelity.sqnr_db:.2f} dB, "
                 f"MaxAbs={self.rollout_fidelity.max_abs_error:.6f}"
+            )
+        if self.deepcopy_count:
+            lines.append(
+                f"Hoist Deepcopies:            {self.deepcopy_count} "
+                f"({self.deepcopy_elements} tensor elements), "
+                f"fidelity rollout forwards={self.fidelity_rollout_forwards}"
             )
         return "\n".join(lines)
 
@@ -426,8 +443,22 @@ def _expand_cross_attention_for_hoisting(
     gm.recompile()
 
 
+def _note_deepcopy(cost_counter: dict[str, int] | None, module: nn.Module) -> None:
+    """Record one module deepcopy and its tensor-element size (MKT-1341)."""
+    if cost_counter is None:
+        return
+    cost_counter["deepcopy_count"] = cost_counter.get("deepcopy_count", 0) + 1
+    cost_counter["deepcopy_elements"] = cost_counter.get("deepcopy_elements", 0) + sum(
+        tensor.numel()
+        for tensor in module.state_dict().values()
+        if isinstance(tensor, torch.Tensor)
+    )
+
+
 def _clone_referenced_state_into_module(
-    src_gm: fx.GraphModule, sub_graph: fx.Graph
+    src_gm: fx.GraphModule,
+    sub_graph: fx.Graph,
+    cost_counter: dict[str, int] | None = None,
 ) -> fx.GraphModule:
     """Create a standalone `fx.GraphModule` holding copies of only the submodules/params/buffers used by `sub_graph`."""
     root = nn.Module()
@@ -447,7 +478,9 @@ def _clone_referenced_state_into_module(
             target = str(node.target)
             parent, leaf = _ensure_parent(target)
             if not hasattr(parent, leaf):
-                setattr(parent, leaf, copy.deepcopy(src_modules[target]))
+                cloned_module = copy.deepcopy(src_modules[target])
+                _note_deepcopy(cost_counter, cloned_module)
+                setattr(parent, leaf, cloned_module)
         elif node.op == "get_attr":
             target = str(node.target)
             parent, leaf = _ensure_parent(target)
@@ -1912,8 +1945,9 @@ def hoist_loop_invariant_conditioning(
         else:
             scene_map[node] = scene_graph.node_copy(node, lambda n: scene_map[n])
 
+    deepcopy_counter: dict[str, int] = {"deepcopy_count": 0, "deepcopy_elements": 0}
     scene_graph.output(tuple(scene_map[c] for c in cut_nodes))
-    raw_scene_gm = _clone_referenced_state_into_module(gm, scene_graph)
+    raw_scene_gm = _clone_referenced_state_into_module(gm, scene_graph, deepcopy_counter)
     raw_scene_gm.graph.eliminate_dead_code()
     raw_scene_gm.recompile()
 
@@ -1936,7 +1970,7 @@ def hoist_loop_invariant_conditioning(
         elif node in varying_set or node.op == "output":
             step_map[node] = step_graph.node_copy(node, lambda n: step_map[n])
 
-    raw_step_gm = _clone_referenced_state_into_module(gm, step_graph)
+    raw_step_gm = _clone_referenced_state_into_module(gm, step_graph, deepcopy_counter)
     raw_step_gm.graph.eliminate_dead_code()
     raw_step_gm.recompile()
 
@@ -2087,8 +2121,10 @@ def hoist_loop_invariant_conditioning(
     # the declared rollout, and cannot detect a wrong declaration (the host
     # integrator is the oracle for the convention choice).
     rollout_fid: FidelityMetrics | None = None
+    fidelity_rollout_forwards = 0
     if cfg.verify_numerics and len(varying_indices_list) == 2:
         orig_eval = copy.deepcopy(step_model).eval()
+        _note_deepcopy(deepcopy_counter, orig_eval)
         init_act = ex_tuple[varying_indices_list[0]]
         with torch.no_grad():
             # Ground-truth K-step Euler integration under the declared convention
@@ -2096,7 +2132,9 @@ def hoist_loop_invariant_conditioning(
             x_ref = init_act.clone()
             init_dtype = x_ref.dtype
             bsz = x_ref.shape[0]
+            ref_forwards = 0
             for k in range(num_steps):
+                ref_forwards += 1
                 t_k = torch.full(
                     (bsz,), t_start + float(k) * dt, dtype=x_ref.dtype, device=x_ref.device
                 )
@@ -2114,6 +2152,11 @@ def hoist_loop_invariant_conditioning(
 
             x_opt = rollout_mod.rollout_euler(
                 init_act.clone(), *inv_example, num_steps=num_steps, convention=validated_convention
+            )
+            # Reference forwards executed above, plus the hoisted rollout:
+            # one scene encode and one denoise-step forward per executed step.
+            fidelity_rollout_forwards = (
+                ref_forwards + 1 + len(range(num_steps))
             )
             rollout_fid = FidelityMetrics.compute(x_ref, x_opt)
 
@@ -2134,5 +2177,8 @@ def hoist_loop_invariant_conditioning(
         boundary_dedupe=boundary_dedupe_event,
         boundary_promotion=boundary_promotion_event,
         boundary_promoted_count=len(promoted_names),
+        deepcopy_count=deepcopy_counter["deepcopy_count"],
+        deepcopy_elements=deepcopy_counter["deepcopy_elements"],
+        fidelity_rollout_forwards=fidelity_rollout_forwards,
     )
     return rollout_mod, hoist_report

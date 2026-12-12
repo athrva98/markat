@@ -62,6 +62,21 @@ All notable changes to Markat are documented here. This project follows
   `_folded_const_N` buffer, so a rebuilt head keeps its name and its
   default precision protection. No rule or threshold changes; corpus
   manifests unchanged (full corpus file green in both engines).
+- MKT-1341 (profiling slice 1): per-pass cost attribution in the simplify
+  report. `SimplificationReport.cost_attribution` records, per pipeline
+  phase, exact deterministic counters: graph nodes scanned per pass
+  invocation (repeated whole-graph scans count repeatedly), rewrite events
+  tallied by rule, and phase sub-counters -- e-graph saturation iterations
+  performed and e-class/e-node counts at saturation (both engines count
+  iterations; the Rust bridge steps saturation so the count is exact),
+  planner layers/scheme slots/candidate attempts/evals/forward evals/
+  failures and guardrail rounds, block-template deepcopy graph clones, and
+  hoister deepcopy count/elements plus fidelity-rollout forwards on
+  `LoopHoistReport`. Wall-clock seconds per phase are recorded only when
+  `SimplificationConfig.record_phase_wall_time=True` (default off, never
+  asserted). Additive fields only: emitted graphs, rewrite events, and
+  decisions are unchanged, and default-constructed reports compare equal
+  to pre-change reports.
 - MKT-1337 (#254 slice 4): addmm/mm resynthesis for the remaining real
   graph forms. Census (torch 2.13, real `torch.export` raw/decomposed,
   `make_fx`, and markat `auto`/`export` ingests, not only

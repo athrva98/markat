@@ -281,6 +281,10 @@ class EGraph:
         self.classes: dict[int, EClass] = {}
         self.hashcons: dict[ENode, int] = {}
         self._worklist: list[int] = []
+        #: Saturation passes performed by :meth:`saturate` (MKT-1341): one per
+        #: loop pass entered after the node-limit check, including the final
+        #: pass that finds no pending merges.
+        self.saturation_iterations: int = 0
 
     @property
     def num_nodes(self) -> int:
@@ -476,6 +480,7 @@ class EGraph:
         for _ in range(max_iterations):
             if self.num_nodes >= node_limit:
                 break
+            self.saturation_iterations += 1
             pending_merges: list[tuple[int, int, str]] = []
             for rule in rules:
                 for cid, subst in self.ematch(rule.lhs):
