@@ -99,6 +99,89 @@ def _addmm_beta_alpha_is_one(node: fx.Node) -> bool:
     return _alpha_is_one(beta) and _alpha_is_one(alpha)
 
 
+def _resolve_size_arg_reshape_dims(node: fx.Node) -> tuple[int, ...] | None:
+    """Resolve ``size()``-arg reshape/view dims from propagated metadata.
+
+    FX-traced transformer code spells reshapes as
+    ``x.reshape(x.size(0), -1)``: the shape arguments are ``call_method``
+    ``size`` nodes, not literal ints, so the literal-only lowering left
+    every such node opaque (MKT-1351). This resolver substitutes a literal
+    for each ``size(i)`` argument (``i`` a literal int, negative indices
+    normalized against the source rank) only when *every* shape it needs
+    is present, fully concrete, and mutually consistent:
+
+    - the reshape node's own propagated output shape and its input shape
+      (via ``extract_node_shape_dtype``: exact ``tensor_meta``/``val``, else
+      ``markat_shape``) are concrete int tuples -- a symbolic dim (sympy
+      ``Symbol`` from a declared dynamic axis, or a ``SymInt``) declines;
+    - each size() source node's propagated shape is concrete, so the
+      substituted extent is exactly the runtime ``size(i)`` value under
+      the static-shape contract ``propagate_metadata`` recorded;
+    - the resolved tuple matches the output shape positionally (every
+      non-``-1`` dim equal), carries at most one ``-1`` (preserved as-is,
+      never resolved), and its numel agrees with the input numel.
+
+    Anything else -- a non-size node argument (``x.shape``, a getitem, an
+    ``aten.sym_size`` export node), a keyword/no-index/computed ``size``
+    spelling, an out-of-range index, or missing/symbolic/inconsistent
+    metadata -- returns ``None`` and the node stays an opaque leaf.
+    """
+    if len(node.args) < 2 or not isinstance(node.args[0], fx.Node):
+        return None
+    raw_dims = node.args[1] if isinstance(node.args[1], (tuple, list)) else node.args[1:]
+    node_shape = concrete_shape(extract_node_shape_dtype(node)[0])
+    input_shape = concrete_shape(extract_node_shape_dtype(node.args[0])[0])
+    if node_shape is None or input_shape is None or len(raw_dims) != len(node_shape):
+        return None
+    resolved: list[int] = []
+    saw_size_arg = False
+    infer_count = 0
+    for dim in raw_dims:
+        if isinstance(dim, int) and not isinstance(dim, bool):
+            if dim == -1:
+                infer_count += 1
+            resolved.append(int(dim))
+            continue
+        if not (
+            isinstance(dim, fx.Node)
+            and dim.op == "call_method"
+            and dim.target == "size"
+            and not dim.kwargs
+            and len(dim.args) == 2
+            and isinstance(dim.args[0], fx.Node)
+            and isinstance(dim.args[1], int)
+            and not isinstance(dim.args[1], bool)
+        ):
+            return None
+        saw_size_arg = True
+        source_shape = concrete_shape(extract_node_shape_dtype(dim.args[0])[0])
+        if source_shape is None:
+            return None
+        index = int(dim.args[1])
+        if index < 0:
+            index += len(source_shape)
+        if not 0 <= index < len(source_shape):
+            return None
+        resolved.append(source_shape[index])
+    if not saw_size_arg or infer_count > 1:
+        return None
+    for dim, extent in zip(resolved, node_shape):
+        if dim != -1 and dim != extent:
+            return None
+    input_numel = 1
+    for extent in input_shape:
+        input_numel *= extent
+    node_numel = 1
+    for extent in node_shape:
+        node_numel *= extent
+    # Numel equality plus the positional checks above also pin the ``-1``
+    # extent: known dims already equal the output extents, so the inferred
+    # extent (the output shape at the ``-1`` position) is forced.
+    if input_numel != node_numel:
+        return None
+    return tuple(resolved)
+
+
 def _tensor_const_bounds(value: Any) -> tuple[float, float, bool] | None:
     """Per-element magnitude bounds of a lifted tensor constant (MKT-1331).
 
@@ -1912,9 +1995,18 @@ def run_egraph_simplification(
             elif op_name in ("reshape", "view") and len(node.args) >= 2:
                 c0 = _lift_arg(node.args[0])
                 raw_dims = node.args[1] if isinstance(node.args[1], (tuple, list)) else node.args[1:]
-                if c0 is not None and all(isinstance(d, int) for d in raw_dims):
+                resolved_dims: tuple[int, ...] | None = None
+                if all(isinstance(d, int) for d in raw_dims):
+                    resolved_dims = tuple(int(d) for d in raw_dims)
+                elif c0 is not None:
+                    # MKT-1351: size()-arg spellings resolve from propagated
+                    # metadata only under the concrete+consistent contract
+                    # in ``_resolve_size_arg_reshape_dims``; every other
+                    # spelling keeps the opaque-leaf fallback below.
+                    resolved_dims = _resolve_size_arg_reshape_dims(node)
+                if c0 is not None and resolved_dims is not None:
                     lifted_cid = eg.add(
-                        ENode("reshape", (c0,), (tuple(int(d) for d in raw_dims),)),
+                        ENode("reshape", (c0,), (resolved_dims,)),
                         ClassMeta(shape=shape, dtype=dtype, is_const=is_const),
                     )
             elif op_name == "contiguous" and len(node.args) == 1:
