@@ -310,8 +310,13 @@ class MarkatSimplifier:
                 self.config.algebraic.enable_horizontal_fusion
                 or self.config.structural.enabled
                 or self.config.quantization.enabled
-            ) and resynthesize_linear_modules(gm) > 0:
-                _cleanup_unused_submodules_and_buffers(gm)
+            ):
+                resynth_declines: list[RewriteEvent] = []
+                if resynthesize_linear_modules(gm, declines=resynth_declines) > 0:
+                    _cleanup_unused_submodules_and_buffers(gm)
+                if resynth_declines:
+                    report.rewrites.extend(resynth_declines)
+                    record_rewrites_from_events(gm, resynth_declines)
             for phase_events in (
                 (
                     fuse_horizontal_linears(
@@ -348,11 +353,15 @@ class MarkatSimplifier:
                 if self.config.algebraic.enable_egraph
                 else None
             )
-        elif (
-            self.config.structural.enabled or self.config.quantization.enabled
-        ) and resynthesize_linear_modules(gm) > 0:
-            _cleanup_unused_submodules_and_buffers(gm)
-            propagate_metadata(gm, norm_example, dynamic_shapes=dynamic_shapes)
+        elif self.config.structural.enabled or self.config.quantization.enabled:
+            resynth_declines: list[RewriteEvent] = []
+            resynthesized = resynthesize_linear_modules(gm, declines=resynth_declines)
+            if resynth_declines:
+                report.rewrites.extend(resynth_declines)
+                record_rewrites_from_events(gm, resynth_declines)
+            if resynthesized > 0:
+                _cleanup_unused_submodules_and_buffers(gm)
+                propagate_metadata(gm, norm_example, dynamic_shapes=dynamic_shapes)
 
         # 4b. Backend-mandated static scan unrolling: TensorRT and NPU profiles
         # forbid ONNX ``Scan``/``Loop``, so a bounded fixed-trip scan is expanded
