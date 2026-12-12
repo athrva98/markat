@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import copy
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 import operator
@@ -86,13 +87,25 @@ class LoopHoistReport:
     #: Scene-cache tensors crossing the boundary after post-split dedupe
     #: and constant promotion (the count the exporter schedule carries).
     boundary_cache_tensors_after: int = 0
-    #: The dedupe rewrite, when any identical constant cuts were collapsed.
+    #: The dedupe rewrite, when any identical constant and/or structurally
+    #: identical expression cuts were collapsed (MKT-1322 / MKT-1334).
     boundary_dedupe: RewriteEvent | None = None
     #: The promotion rewrite, when surviving constant cuts became step
     #: initializers instead of boundary tensors.
     boundary_promotion: RewriteEvent | None = None
     #: How many constant cuts were promoted to step initializers.
     boundary_promoted_count: int = 0
+    #: MKT-1341: exact ``copy.deepcopy`` work in the hoist path -- module
+    #: deepcopies while cloning referenced state into the scene/step graphs,
+    #: plus the step-model deepcopy made for the fidelity reference rollout.
+    deepcopy_count: int = 0
+    #: Tensor elements copied by those deepcopies (state-dict numel sum).
+    deepcopy_elements: int = 0
+    #: Model forwards executed by the internal fidelity check: the K-step
+    #: reference rollout on the deepcopied original plus the hoisted rollout
+    #: (one scene encode + K denoise-step forwards). Zero when the fidelity
+    #: check did not run.
+    fidelity_rollout_forwards: int = 0
 
     @property
     def rollout_flop_reduction_ratio(self) -> float:
@@ -111,7 +124,10 @@ class LoopHoistReport:
         if self.boundary_dedupe is not None or self.boundary_promotion is not None:
             notes: list[str] = []
             if self.boundary_dedupe is not None:
-                notes.append("identical constants deduped")
+                if "expression" in self.boundary_dedupe.rule_name:
+                    notes.append("identical constants/expressions deduped")
+                else:
+                    notes.append("identical constants deduped")
             if self.boundary_promotion is not None:
                 notes.append(
                     f"{self.boundary_promoted_count} constants promoted to step initializers"
@@ -124,6 +140,12 @@ class LoopHoistReport:
             lines.append(
                 f"Rollout Fidelity:            SQNR={self.rollout_fidelity.sqnr_db:.2f} dB, "
                 f"MaxAbs={self.rollout_fidelity.max_abs_error:.6f}"
+            )
+        if self.deepcopy_count:
+            lines.append(
+                f"Hoist Deepcopies:            {self.deepcopy_count} "
+                f"({self.deepcopy_elements} tensor elements), "
+                f"fidelity rollout forwards={self.fidelity_rollout_forwards}"
             )
         return "\n".join(lines)
 
@@ -421,8 +443,22 @@ def _expand_cross_attention_for_hoisting(
     gm.recompile()
 
 
+def _note_deepcopy(cost_counter: dict[str, int] | None, module: nn.Module) -> None:
+    """Record one module deepcopy and its tensor-element size (MKT-1341)."""
+    if cost_counter is None:
+        return
+    cost_counter["deepcopy_count"] = cost_counter.get("deepcopy_count", 0) + 1
+    cost_counter["deepcopy_elements"] = cost_counter.get("deepcopy_elements", 0) + sum(
+        tensor.numel()
+        for tensor in module.state_dict().values()
+        if isinstance(tensor, torch.Tensor)
+    )
+
+
 def _clone_referenced_state_into_module(
-    src_gm: fx.GraphModule, sub_graph: fx.Graph
+    src_gm: fx.GraphModule,
+    sub_graph: fx.Graph,
+    cost_counter: dict[str, int] | None = None,
 ) -> fx.GraphModule:
     """Create a standalone `fx.GraphModule` holding copies of only the submodules/params/buffers used by `sub_graph`."""
     root = nn.Module()
@@ -442,7 +478,9 @@ def _clone_referenced_state_into_module(
             target = str(node.target)
             parent, leaf = _ensure_parent(target)
             if not hasattr(parent, leaf):
-                setattr(parent, leaf, copy.deepcopy(src_modules[target]))
+                cloned_module = copy.deepcopy(src_modules[target])
+                _note_deepcopy(cost_counter, cloned_module)
+                setattr(parent, leaf, cloned_module)
         elif node.op == "get_attr":
             target = str(node.target)
             parent, leaf = _ensure_parent(target)
@@ -559,6 +597,190 @@ _IMPURE_CONSTANT_NODE_NAMES = frozenset(
         "normal_",
         "uniform_",
         "dropout",
+    }
+)
+
+#: Pure op short names allowed inside a structurally deduped expression
+#: tree (MKT-1334). Membership is the soundness boundary: an op not listed
+#: here -- any RNG/uninitialized factory, ``dropout``, an in-place spelling,
+#: a data-dependent or device/state query, or a ``call_module`` (disqualified
+#: by node kind, never by name) -- makes the whole producer tree ineligible,
+#: however identical two trees look. Listed ops are deterministic pure
+#: functions of their tensor/scalar arguments across the torch / method /
+#: ATen spellings (``_node_target_name`` normalizes the spelling); mutating
+#: spellings of listed families (``add_``, ``inplace=True``, ``out=``) are
+#: still rejected by ``_is_mutating_function_node`` before the whitelist is
+#: consulted. The set covers the arithmetic/trigonometric table builders,
+#: deterministic factories, shape/view/cat ops, comparisons and casts that
+#: per-layer RoPE tables and masks are made of, plus core matmul/linear and
+#: reduction spellings.
+_PURE_EXPRESSION_NODE_NAMES = frozenset(
+    {
+        "__abs__",
+        "__add__",
+        "__floordiv__",
+        "__getitem__",
+        "__mod__",
+        "__mul__",
+        "__neg__",
+        "__pow__",
+        "__sub__",
+        "__truediv__",
+        "abs",
+        "acos",
+        "add",
+        "addmm",
+        "addmv",
+        "alias",
+        "all",
+        "amax",
+        "amin",
+        "any",
+        "arange",
+        "as_strided",
+        "asin",
+        "atan",
+        "atan2",
+        "bfloat16",
+        "bmm",
+        "bool",
+        "broadcast_to",
+        "broadcast_tensors",
+        "byte",
+        "cat",
+        "celu",
+        "char",
+        "chunk",
+        "clamp",
+        "clamp_max",
+        "clamp_min",
+        "clone",
+        "concat",
+        "concatenate",
+        "contiguous",
+        "cos",
+        "cosh",
+        "detach",
+        "diagonal",
+        "div",
+        "double",
+        "einsum",
+        "elu",
+        "eq",
+        "equal",
+        "erf",
+        "exp",
+        "expand",
+        "expand_as",
+        "expm1",
+        "eye",
+        "float",
+        "flip",
+        "floordiv",
+        "fmax",
+        "fmin",
+        "fmod",
+        "full",
+        "full_like",
+        "gather",
+        "gelu",
+        "ge",
+        "getitem",
+        "gt",
+        "half",
+        "imag",
+        "index",
+        "index_select",
+        "int",
+        "isfinite",
+        "isinf",
+        "isnan",
+        "le",
+        "leaky_relu",
+        "linspace",
+        "linear",
+        "log",
+        "log10",
+        "log1p",
+        "log2",
+        "logical_and",
+        "logical_not",
+        "logical_or",
+        "logical_xor",
+        "log_softmax",
+        "logspace",
+        "long",
+        "lt",
+        "masked_fill",
+        "matmul",
+        "maximum",
+        "mean",
+        "min",
+        "max",
+        "minimum",
+        "mish",
+        "mm",
+        "mod",
+        "movedim",
+        "mul",
+        "mv",
+        "narrow",
+        "ne",
+        "neg",
+        "ones",
+        "ones_like",
+        "permute",
+        "pow",
+        "prod",
+        "real",
+        "reciprocal",
+        "relu",
+        "remainder",
+        "repeat",
+        "reshape",
+        "resolve_conj",
+        "_conj",
+        "_to_copy",
+        "roll",
+        "rsqrt",
+        "scalar_tensor",
+        "select",
+        "short",
+        "sigmoid",
+        "silu",
+        "sin",
+        "sinh",
+        "size",
+        "slice",
+        "softmax",
+        "softplus",
+        "split",
+        "split_with_sizes",
+        "sqrt",
+        "squeeze",
+        "stack",
+        "sub",
+        "swapaxes",
+        "swapdims",
+        "sym_size",
+        "t",
+        "take",
+        "tan",
+        "tanh",
+        "tensor",
+        "tile",
+        "to",
+        "transpose",
+        "truediv",
+        "type",
+        "unbind",
+        "unflatten",
+        "unfold",
+        "unsqueeze",
+        "view",
+        "where",
+        "zeros",
+        "zeros_like",
     }
 )
 
@@ -824,6 +1046,206 @@ def _constant_tensor_key(
     return (cpu.dtype, tuple(cpu.shape), raw)
 
 
+class _ExpressionKeyDecline(Exception):
+    """Internal unwind for a producer tree with no structural key."""
+
+
+def _producer_tree_nodes(root: fx.Node) -> set[fx.Node]:
+    """Every node feeding ``root`` (root included), by identity."""
+    seen: set[fx.Node] = set()
+    stack = [root]
+    while stack:
+        current = stack.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        stack.extend(current.all_input_nodes)
+    return seen
+
+
+def _expression_target_key(target: Any) -> tuple[str, str, str, str]:
+    """Stable identity of an op target across FX spellings.
+
+    ``str(torch.cos)`` embeds a process address, so the text is cut at
+    ``" at "``; module/qualname carry the stable identity (``aten.cos``
+    overloads keep their overload in the text, ``aten.mul.Tensor`` vs
+    ``aten.mul.Scalar``). Method targets are plain strings.
+    """
+    if isinstance(target, str):
+        return ("method", "", "", target)
+    module = str(getattr(target, "__module__", "") or "")
+    qualname = str(getattr(target, "__qualname__", "") or "")
+    text = str(target).split(" at ")[0]
+    return ("target", module, qualname, text)
+
+
+def _expression_structural_key(
+    scene_gm: fx.GraphModule, root: fx.Node
+) -> tuple[Any, ...] | None:
+    """Recursive structural key of a producer tree, or ``None`` if ineligible.
+
+    Two producers key equal only when every node matches in kind and target,
+    every argument matches (node arguments by their own subkeys, scalars by
+    value -- floats with sign bit so ``-0.0``/``+0.0`` stay apart), and every
+    leaf matches by identity: placeholders by node object (the same scene
+    placeholder node, never merely the same shape), ``get_attr`` reads by
+    target *name* (distinct equal-valued buffers under different names are
+    not structurally identical -- MKT-1322 byte dedupe owns those). Any
+    ``call_module`` node, any op outside ``_PURE_EXPRESSION_NODE_NAMES``, any
+    mutating/``out=`` node, a module-valued ``get_attr``, an unmaterializable
+    tensor argument, or an over-large tree disqualifies the whole tree.
+    Keys are computed in graph (topological) order over the collected tree,
+    so shared subtrees are keyed once and no recursion depth is consumed.
+    """
+    tree = _producer_tree_nodes(root)
+    if len(tree) > 256:
+        return None
+
+    def encode(value: Any, keys: Mapping[fx.Node, tuple[Any, ...]]) -> tuple[Any, ...]:
+        if isinstance(value, fx.Node):
+            subkey = keys.get(value)
+            if subkey is None:
+                raise _ExpressionKeyDecline
+            return ("node", subkey)
+        if isinstance(value, bool):
+            return ("bool", value)
+        if isinstance(value, float):
+            return ("float", value, math.copysign(1.0, value))
+        if isinstance(value, int):
+            return ("int", value)
+        if value is None:
+            return ("none",)
+        if value is Ellipsis:
+            return ("ellipsis",)
+        if isinstance(value, slice):
+            return (
+                "slice",
+                encode(value.start, keys),
+                encode(value.stop, keys),
+                encode(value.step, keys),
+            )
+        if isinstance(value, (list, tuple)):
+            return ("seq", tuple(encode(item, keys) for item in value))
+        if isinstance(value, dict):
+            return (
+                "dict",
+                tuple(
+                    (repr(key), encode(item, keys))
+                    for key, item in sorted(value.items(), key=lambda kv: repr(kv[0]))
+                ),
+            )
+        if isinstance(value, torch.dtype):
+            return ("dtype", str(value))
+        if isinstance(value, torch.device):
+            return ("device", str(value))
+        if isinstance(value, torch.Tensor):
+            tensor_key = _constant_tensor_key(value)
+            if tensor_key is None:
+                raise _ExpressionKeyDecline
+            return ("tensor", tensor_key)
+        if isinstance(value, sympy.Basic):
+            return ("sympy", str(value))
+        if isinstance(value, str):
+            return ("str", value)
+        return ("py", type(value).__qualname__, repr(value))
+
+    keys: dict[fx.Node, tuple[Any, ...]] = {}
+    try:
+        for node in scene_gm.graph.nodes:
+            if node not in tree:
+                continue
+            if node.op == "placeholder":
+                keys[node] = ("placeholder", id(node))
+            elif node.op == "get_attr":
+                try:
+                    resolved = resolve_attr(scene_gm, str(node.target))
+                except Exception:
+                    return None
+                if isinstance(resolved, nn.Module) or callable(resolved):
+                    return None
+                keys[node] = ("get_attr", str(node.target))
+            elif node.op in ("call_function", "call_method"):
+                name = _node_target_name(node.target)
+                if (
+                    name in _IMPURE_CONSTANT_NODE_NAMES
+                    or name not in _PURE_EXPRESSION_NODE_NAMES
+                    or _is_mutating_function_node(node)
+                    or _out_mutated_nodes(node)
+                ):
+                    return None
+                keys[node] = (
+                    node.op,
+                    _expression_target_key(node.target),
+                    encode(node.args, keys),
+                    encode(node.kwargs, keys),
+                )
+            else:
+                return None
+    except _ExpressionKeyDecline:
+        return None
+    return keys.get(root)
+
+
+def _alias_source_nodes(
+    root: fx.Node, modules: Mapping[str, nn.Module]
+) -> set[fx.Node]:
+    """Nodes sharing storage with ``root`` through alias-preserving ops."""
+    found: set[fx.Node] = set()
+    stack = [root]
+    while stack:
+        current = stack.pop()
+        if current in found:
+            continue
+        found.add(current)
+        if current.op in ("placeholder", "get_attr"):
+            continue
+        if current.op == "call_module":
+            if (
+                isinstance(modules.get(str(current.target)), nn.Identity)
+                and current.args
+                and isinstance(current.args[0], fx.Node)
+            ):
+                stack.append(current.args[0])
+            continue
+        if (
+            current.op in ("call_function", "call_method")
+            and _node_target_name(current.target) in _ALIAS_PRESERVING_NODE_NAMES
+        ):
+            stack.extend(current.all_input_nodes)
+    return found
+
+
+def _scene_tainted_nodes(scene_gm: fx.GraphModule) -> set[fx.Node]:
+    """Scene nodes mutated in place (or aliasing a mutated node) in the scene graph.
+
+    A structural producer is a deterministic function of its leaves only
+    while nothing in the scene graph writes into its tree between the leaf
+    read and the cut: an in-place op on a tree node (or a view of one), an
+    ``out=`` write onto it, an inplace module, or an opaque ``call_module``
+    consuming it therefore taints the whole tree -- the same module purity
+    split as ``_mutated_cache_indices`` on the step side.
+    """
+    modules = dict(scene_gm.named_modules())
+    tainted: set[fx.Node] = set()
+    for node in scene_gm.graph.nodes:
+        roots: list[fx.Node] = []
+        if node.op == "call_module":
+            module = modules.get(str(node.target))
+            if module is not None and getattr(module, "inplace", False) is True:
+                roots = list(node.all_input_nodes)
+            elif module is None or not isinstance(module, _PURE_STEP_MODULE_TYPES):
+                roots = list(node.all_input_nodes)
+        elif node.op in ("call_function", "call_method"):
+            roots.extend(_out_mutated_nodes(node))
+            if _is_mutating_function_node(node) and node.args:
+                first = node.args[0]
+                if isinstance(first, fx.Node) and first not in roots:
+                    roots.append(first)
+        for root in roots:
+            tainted.update(_alias_source_nodes(root, modules))
+    return tainted
+
+
 def _cache_indices_through_alias(
     root: fx.Node,
     cache_positions: Mapping[fx.Node, int],
@@ -1071,6 +1493,181 @@ def _dedupe_identical_constant_cuts(
         carried_lineage=carried,
     )
     return tuple(kept), event
+
+
+def _dedupe_identical_expression_cuts(
+    scene_gm: fx.GraphModule,
+    step_gm: fx.GraphModule,
+    cache_tensors: Sequence[Any],
+    *,
+    varying_count: int,
+) -> tuple[tuple[int, ...], RewriteEvent | None]:
+    """Collapse cuts whose producers are identical pure expressions, post-split.
+
+    Runs after :func:`_dedupe_identical_constant_cuts`, on the simplified
+    subgraphs (``hoist_loop_invariant_conditioning`` step 4): a cut that
+    MKT-1322 declined because its producer reads a scene input -- the
+    per-layer ``sin``/``cos(position_ids * freqs)`` tables and masks of the
+    MKT-1334 census -- still dedupes here when a second cut's producer is
+    the *same deterministic expression on the same leaf nodes*
+    (``_expression_structural_key``): placeholders by node identity,
+    ``get_attr`` by target name, pure whitelisted ops only (any impure,
+    mutating, or ``call_module`` node in the tree disqualifies it). Identical
+    expression on identical inputs is the same tensor at every runtime
+    encoding, which is exactly the soundness MKT-1322's byte criterion could
+    not grant input-dependent producers. Two further guards mirror the
+    constant pass: neither copy may be mutated in the step graph
+    (``_mutated_cache_indices`` expanded through scene views), and no node
+    of the producer tree may be mutated inside the scene graph
+    (``_scene_tainted_nodes``). As defense in depth the materialized example
+    tensors must also agree byte for byte (``_constant_tensor_key``), so a
+    whitelist mistake that already diverges on the example cannot merge.
+    Distinct equal-valued buffers under different names never merge here
+    (``get_attr`` keys by name); input-independent duplicates remain
+    MKT-1322's byte criterion, applied first. Returns the kept cache
+    indices (relative to ``cache_tensors``) and the recorded rewrite, or
+    all indices and ``None`` for a no-op.
+    """
+    before = len(cache_tensors)
+    all_indices = tuple(range(before))
+    output_nodes = [n for n in scene_gm.graph.nodes if n.op == "output"]
+    step_placeholders = [n for n in step_gm.graph.nodes if n.op == "placeholder"]
+    if len(output_nodes) != 1 or len(step_placeholders) != varying_count + before:
+        return all_indices, None
+    output_node = output_nodes[0]
+    if len(output_node.args) == 1 and isinstance(output_node.args[0], (tuple, list)):
+        wrapped = True
+        scene_outputs: list[Any] = list(output_node.args[0])
+    elif len(output_node.args) == 1 and isinstance(output_node.args[0], fx.Node):
+        wrapped = False
+        scene_outputs = [output_node.args[0]]
+    else:
+        return all_indices, None
+    if len(scene_outputs) != before:
+        return all_indices, None
+
+    mutated = _mutated_cache_indices(step_gm, varying_count, before)
+    mutated = _expand_mutation_through_scene_views(scene_gm, scene_outputs, mutated)
+    scene_tainted = _scene_tainted_nodes(scene_gm)
+    survivors: dict[tuple[Any, ...], int] = {}
+    kept: list[int] = []
+    removed_survivor: dict[int, int] = {}
+    saved_bytes = 0
+    for idx, (producer, tensor) in enumerate(zip(scene_outputs, cache_tensors)):
+        survivor_key: tuple[Any, ...] | None = None
+        if (
+            idx not in mutated
+            and isinstance(producer, fx.Node)
+            and isinstance(tensor, torch.Tensor)
+            and not tensor.is_sparse
+            and not tensor.is_quantized
+            and not tensor.is_meta
+        ):
+            structural_key = _expression_structural_key(scene_gm, producer)
+            tensor_key = _constant_tensor_key(tensor)
+            if (
+                structural_key is not None
+                and tensor_key is not None
+                and not (_producer_tree_nodes(producer) & scene_tainted)
+            ):
+                survivor_key = (structural_key, tensor_key)
+        if survivor_key is None:
+            kept.append(idx)
+        elif survivor_key in survivors:
+            removed_survivor[idx] = survivors[survivor_key]
+            saved_bytes += tensor.numel() * tensor.element_size()
+        else:
+            survivors[survivor_key] = idx
+            kept.append(idx)
+    if not removed_survivor:
+        return all_indices, None
+
+    carried = tuple(
+        scene_outputs[idx].meta["markat_lineage"]
+        for idx in removed_survivor
+        if isinstance(scene_outputs[idx], fx.Node)
+        and "markat_lineage" in scene_outputs[idx].meta
+    )
+    new_outputs = tuple(scene_outputs[idx] for idx in kept)
+    output_node.args = (new_outputs,) if wrapped else (new_outputs[0],)
+    scene_gm.graph.eliminate_dead_code()
+    scene_gm.recompile()
+
+    cache_placeholders = step_placeholders[varying_count:]
+    for removed_idx in sorted(removed_survivor, reverse=True):
+        duplicate = cache_placeholders[removed_idx]
+        duplicate.replace_all_uses_with(cache_placeholders[removed_survivor[removed_idx]])
+        step_gm.graph.erase_node(duplicate)
+    step_gm.recompile()
+    scene_gm.graph.lint()
+    step_gm.graph.lint()
+
+    event = RewriteEvent(
+        phase="boundary_dedupe",
+        rule_name="identical_expression_cut",
+        description=(
+            f"Deduped {len(removed_survivor)} structurally identical expression cut "
+            f"tensor(s); boundary cache tensors {before} -> {len(kept)}"
+        ),
+        nodes_before=before,
+        nodes_after=len(kept),
+        bytes_delta=float(-saved_bytes),
+        rewrite_id=next_rewrite_key(
+            scene_gm, "boundary_dedupe", "identical_expression_cut"
+        ),
+        target_nodes=tuple(
+            scene_outputs[idx].name
+            for idx in kept
+            if isinstance(scene_outputs[idx], fx.Node)
+        ),
+        carried_lineage=carried,
+    )
+    return tuple(kept), event
+
+
+def _combine_boundary_dedupe_events(
+    scene_gm: fx.GraphModule,
+    constant_event: RewriteEvent | None,
+    expression_event: RewriteEvent | None,
+) -> RewriteEvent | None:
+    """Merge the constant (MKT-1322) and expression (MKT-1334) dedupe events.
+
+    ``LoopHoistReport.boundary_dedupe`` carries one event: a single-criterion
+    run keeps that criterion's event verbatim (rule name and counts), while a
+    run where both criteria fired records one combined event whose
+    ``nodes_before``/``nodes_after`` span the whole boundary reduction and
+    whose description carries both removal counts.
+    """
+    if constant_event is None:
+        return expression_event
+    if expression_event is None:
+        return constant_event
+    constant_removed = constant_event.nodes_before - constant_event.nodes_after
+    expression_removed = (
+        expression_event.nodes_before - expression_event.nodes_after
+    )
+    return RewriteEvent(
+        phase="boundary_dedupe",
+        rule_name="identical_constant_and_expression_cut",
+        description=(
+            f"Deduped {constant_removed} byte-identical constant cut tensor(s) "
+            f"and {expression_removed} structurally identical expression cut "
+            f"tensor(s); boundary cache tensors {constant_event.nodes_before} "
+            f"-> {expression_event.nodes_after}"
+        ),
+        nodes_before=constant_event.nodes_before,
+        nodes_after=expression_event.nodes_after,
+        bytes_delta=constant_event.bytes_delta + expression_event.bytes_delta,
+        flops_delta=constant_event.flops_delta + expression_event.flops_delta,
+        rewrite_id=next_rewrite_key(
+            scene_gm, "boundary_dedupe", "identical_constant_and_expression_cut"
+        ),
+        target_nodes=tuple(
+            dict.fromkeys(constant_event.target_nodes + expression_event.target_nodes)
+        ),
+        carried_lineage=constant_event.carried_lineage
+        + expression_event.carried_lineage,
+    )
 
 
 def _promote_constant_cuts_to_step_initializers(
@@ -1348,8 +1945,9 @@ def hoist_loop_invariant_conditioning(
         else:
             scene_map[node] = scene_graph.node_copy(node, lambda n: scene_map[n])
 
+    deepcopy_counter: dict[str, int] = {"deepcopy_count": 0, "deepcopy_elements": 0}
     scene_graph.output(tuple(scene_map[c] for c in cut_nodes))
-    raw_scene_gm = _clone_referenced_state_into_module(gm, scene_graph)
+    raw_scene_gm = _clone_referenced_state_into_module(gm, scene_graph, deepcopy_counter)
     raw_scene_gm.graph.eliminate_dead_code()
     raw_scene_gm.recompile()
 
@@ -1372,7 +1970,7 @@ def hoist_loop_invariant_conditioning(
         elif node in varying_set or node.op == "output":
             step_map[node] = step_graph.node_copy(node, lambda n: step_map[n])
 
-    raw_step_gm = _clone_referenced_state_into_module(gm, step_graph)
+    raw_step_gm = _clone_referenced_state_into_module(gm, step_graph, deepcopy_counter)
     raw_step_gm.graph.eliminate_dead_code()
     raw_step_gm.recompile()
 
@@ -1425,20 +2023,42 @@ def hoist_loop_invariant_conditioning(
     # graph (not the raw split) is the authority for in-place mutation.
     # The exporter derives its cache list from these two graphs, so
     # rewriting them here keeps every downstream name/count consistent.
+    # Structural-expression dedupe (MKT-1334) then runs on what survives:
+    # its duplicate producers are already visible on these simplified
+    # graphs (scene CSE may have merged them to one node, or left distinct
+    # identical trees), while the boundary placeholders are still the
+    # pre-simplify cut-set's -- the placement this slice needs.
     #
     # 5. Constant promotion (MKT-1328): each dedupe survivor that is
     # provably input-independent and unmutated in the step graph leaves the
     # boundary entirely and becomes a buffer (export initializer) on the
     # step module. Same simplified-graph authority and guards as dedupe;
     # the crossed cache the step still consumes shrinks accordingly.
+    # Structural survivors are input-dependent by construction here, so
+    # promotion still only ever fires on constants.
     boundary_before = len(opt_cache)
-    kept_cache_indices, boundary_dedupe_event = _dedupe_identical_constant_cuts(
+    constant_kept_indices, constant_dedupe_event = _dedupe_identical_constant_cuts(
         opt_scene_gm,
         opt_step_gm,
         tuple(opt_cache),
         varying_count=len(varying_indices_list),
     )
-    deduped_cache = tuple(opt_cache[i] for i in kept_cache_indices)
+    constant_deduped_cache = tuple(opt_cache[i] for i in constant_kept_indices)
+    expression_kept_indices, expression_dedupe_event = (
+        _dedupe_identical_expression_cuts(
+            opt_scene_gm,
+            opt_step_gm,
+            constant_deduped_cache,
+            varying_count=len(varying_indices_list),
+        )
+    )
+    kept_cache_indices = tuple(
+        constant_kept_indices[i] for i in expression_kept_indices
+    )
+    boundary_dedupe_event = _combine_boundary_dedupe_events(
+        opt_scene_gm, constant_dedupe_event, expression_dedupe_event
+    )
+    deduped_cache = tuple(constant_deduped_cache[i] for i in expression_kept_indices)
     crossed_cache_indices, boundary_promotion_event, promoted_names = (
         _promote_constant_cuts_to_step_initializers(
             opt_scene_gm,
@@ -1501,8 +2121,10 @@ def hoist_loop_invariant_conditioning(
     # the declared rollout, and cannot detect a wrong declaration (the host
     # integrator is the oracle for the convention choice).
     rollout_fid: FidelityMetrics | None = None
+    fidelity_rollout_forwards = 0
     if cfg.verify_numerics and len(varying_indices_list) == 2:
         orig_eval = copy.deepcopy(step_model).eval()
+        _note_deepcopy(deepcopy_counter, orig_eval)
         init_act = ex_tuple[varying_indices_list[0]]
         with torch.no_grad():
             # Ground-truth K-step Euler integration under the declared convention
@@ -1510,7 +2132,9 @@ def hoist_loop_invariant_conditioning(
             x_ref = init_act.clone()
             init_dtype = x_ref.dtype
             bsz = x_ref.shape[0]
+            ref_forwards = 0
             for k in range(num_steps):
+                ref_forwards += 1
                 t_k = torch.full(
                     (bsz,), t_start + float(k) * dt, dtype=x_ref.dtype, device=x_ref.device
                 )
@@ -1528,6 +2152,11 @@ def hoist_loop_invariant_conditioning(
 
             x_opt = rollout_mod.rollout_euler(
                 init_act.clone(), *inv_example, num_steps=num_steps, convention=validated_convention
+            )
+            # Reference forwards executed above, plus the hoisted rollout:
+            # one scene encode and one denoise-step forward per executed step.
+            fidelity_rollout_forwards = (
+                ref_forwards + 1 + len(range(num_steps))
             )
             rollout_fid = FidelityMetrics.compute(x_ref, x_opt)
 
@@ -1548,5 +2177,8 @@ def hoist_loop_invariant_conditioning(
         boundary_dedupe=boundary_dedupe_event,
         boundary_promotion=boundary_promotion_event,
         boundary_promoted_count=len(promoted_names),
+        deepcopy_count=deepcopy_counter["deepcopy_count"],
+        deepcopy_elements=deepcopy_counter["deepcopy_elements"],
+        fidelity_rollout_forwards=fidelity_rollout_forwards,
     )
     return rollout_mod, hoist_report

@@ -643,8 +643,21 @@ def test_awq_corpus_outlier_fixture_sqnr_improvement() -> None:
 
     Same seeded model and example inputs through the Orin pipeline, AWQ off
     vs on (SmoothQuant off in both to isolate the searched scaling). Measured
-    locally: 28.884 dB unscaled -> 33.434 dB searched (+4.55 dB); the pin
-    requires at least half that margin.
+    locally at the forced INT8 policy below: 28.884445312688758 dB unscaled
+    -> 33.434245322859915 dB searched (+4.5498 dB); the pin requires at
+    least half that margin (+2.0 dB), unchanged.
+
+    MKT-1345: at production-default pricing both arms now plan FP16 for
+    all 3 layers (MKT-1338 QDQ overhead + MKT-1339 INT8-static x150), and
+    the comparison inverts (measured 71.74036638082745 dB unscaled ->
+    61.993092476047366 dB searched): with no INT8 grid to improve, the
+    scaling's requantisation noise is all that remains. Calibration is
+    undisturbed — identical FP16 selections in both arms, AWQ event fires
+    only in the scaled arm, cosine 1.0 both arms. As in MKT-1339's
+    forced-INT8 comparison scenarios, both arms therefore widen the
+    planner budget (min_sqnr_db=-100 / max_relative_l2_error=1e9) so they
+    measure the same INT8 policy symmetrically; the +2.0 dB assertion
+    below is unchanged.
     """
     import markat
     from corpus.builders import awq_orin_config, entry
@@ -657,10 +670,21 @@ def test_awq_corpus_outlier_fixture_sqnr_improvement() -> None:
         gen = torch.Generator().manual_seed(corpus_entry.seed)
         inputs = tuple(torch.randn(shape, generator=gen) for shape in corpus_entry.input_shapes)
         config = awq_orin_config()
+        # MKT-1345 forcing idiom (see docstring): symmetric INT8 arms.
+        config.quantization.min_sqnr_db = -100.0
+        config.quantization.max_relative_l2_error = 1e9
+        config.quantization.verify_end_to_end = False
         config.quantization.enable_awq_scaling = enable_awq
         _gm, report = markat.simplify(model, example_inputs=inputs, config=config)
         rules = [e.rule_name for e in report.rewrites]
         assert report.fidelity is not None
+        # Premise pin: both arms plan the identical all-INT8 assignment, so
+        # the SQNR delta measures AWQ scaling, not planner drift.
+        assert report.quantization_map, "forced arms planned no layers"
+        assert all(
+            decision.scheme == QuantScheme.INT8_STATIC_QDQ
+            for decision in report.quantization_map.values()
+        ), f"forced arm left the INT8 policy: {report.quantization_map}"
         return report.fidelity.sqnr_db, rules
 
     baseline_sqnr, baseline_rules = run(False)

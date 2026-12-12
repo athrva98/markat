@@ -42,6 +42,72 @@ from markat.report import FidelityMetrics, LayerQuantDecision, RewriteEvent
 _MEET_QUALITY = "meet_quality_maximize_speed"
 _MEET_LATENCY = "meet_latency_maximize_quality"
 
+# MKT-1338: FP8 (E4M3) QDQ activation scales are calibrated to the observed
+# activation range, so per-layer distortion is measured only on in-range
+# calibration inputs. On an iterative (rollout) consumer the state drifts
+# outside that range and clipped activations saturate: on the MKT-1338
+# fixture (multi-layer velocity model, 10-step Euler rollout, single-batch
+# calibration) measured rollout distortion energy exceeds the sum of
+# isolated estimates by 12.5x (FP8-all) and the planner-selected mixed
+# assignment's rollout SQNR sits 12.9 dB below its single-step SQNR
+# (19.5x energy), while FP16 (no calibrated activation clip) measures
+# 0.58x. The planner has no rollout semantics for arbitrary model
+# signatures, so single-step verification cannot observe this; instead
+# FP8 candidates are priced at 20x isolated distortion -- conservative
+# against both fixture measurements -- until calibration covers the
+# operating distribution.
+_FP8_DISTORTION_INFLATION = 20.0
+
+# MKT-1339: INT8-static QDQ shares the calibrated-clip class -- its
+# per-tensor activation scale is ``amax / 127`` from the calibration batch
+# (plus a calibrated output Q/DQ boundary), so activations that drift past
+# that range saturate exactly as FP8's do; per-out-channel weight scales do
+# not protect the activation clip. Measured on the same MKT-1338 fixture
+# (single-batch calibration, 10-step rollout; ratio = rollout distortion
+# energy / single-step distortion energy): 125.4x on the canonical seed,
+# 33.0x / 37.2x / 10.5x / 142.0x / 91.9x on seeds 1339 / 42 / 7 / 2024 /
+# 123 -- materially worse than FP8's 12.5x canonical because the in-range
+# INT8 error is far smaller (single-step SQNR ~31 dB vs FP8 ~21 dB) while
+# saturated rollout SQNR lands at the same ~11 dB. Oracle recalibration on
+# the reference rollout states recovers 34-64x of the rollout error across
+# seeds, so calibration drift, not error compounding, dominates. INT8-static
+# candidates are therefore priced at 150x isolated distortion --
+# conservative against every measured seed and within 2x of the canonical
+# measurement -- until calibration covers the operating distribution.
+_INT8_STATIC_DISTORTION_INFLATION = 150.0
+
+# Calibrated-clip schemes priced at measured rollout distortion (above).
+_DISTORTION_INFLATION: dict[QuantScheme, float] = {
+    QuantScheme.FP8_E4M3_QDQ: _FP8_DISTORTION_INFLATION,
+    QuantScheme.INT8_STATIC_QDQ: _INT8_STATIC_DISTORTION_INFLATION,
+}
+
+# MKT-1338: QDQ overhead sweeps over the activation tensors, counted from
+# the exported ONNX census of each scheme's Linear lowering (one Gemm plus
+# elementwise Cast/Div/Clip/Mul/QuantizeLinear/DequantizeLinear nodes;
+# weight-side Cast/Mul on static initializers fold at export and are not
+# priced). Each pass is one deterministic elementwise sweep (1 flop and
+# 4 bytes of FP32 traffic per element) added to the roofline latency.
+_QDQ_OVERHEAD_PASSES: dict[QuantScheme, tuple[int, int]] = {
+    QuantScheme.FP32: (0, 0),
+    QuantScheme.FP16: (1, 1),
+    QuantScheme.BF16: (1, 1),
+    QuantScheme.FP8_E4M3_QDQ: (5, 1),
+    QuantScheme.INT8_STATIC_QDQ: (1, 2),
+    QuantScheme.INT8_DYNAMIC: (5, 2),
+    QuantScheme.INT8_WEIGHT_ONLY: (0, 0),
+    QuantScheme.INT4_GROUPWISE: (1, 1),
+}
+
+
+def _qdq_overhead_work(
+    scheme: QuantScheme, in_elems: int, out_elems: int
+) -> tuple[float, float]:
+    """Deterministic (flops, bytes) of a scheme's QDQ activation sweeps."""
+    in_passes, out_passes = _QDQ_OVERHEAD_PASSES.get(scheme, (0, 0))
+    elems = in_passes * int(in_elems) + out_passes * int(out_elems)
+    return float(elems), float(elems * 4)
+
 
 @dataclass
 class _CandidateEval:
@@ -53,6 +119,45 @@ class _CandidateEval:
     # MKT-305: deterministic roofline latency cost in ms (see
     # ``_roofline_latency_ms``); 0.0 for hand-built candidates.
     latency_ms: float = 0.0
+
+
+@dataclass
+class PlannerCostStats:
+    """Exact deterministic planner work counters (MKT-1341).
+
+    ``layers`` is the eligible Linear/Conv2d count. ``scheme_slots`` sums the
+    per-layer scheme list lengths (FP32 always included, protected layers
+    restricted). ``candidate_attempts`` counts scheme-loop iterations that
+    reached build/evaluation (the static-QDQ-without-stats skip excluded).
+    ``candidate_evals`` counts candidates actually appended (FP32 included).
+    ``forward_evals`` counts module forwards started: one reference forward
+    per layer plus one quantized forward per non-FP32 candidate whose build
+    succeeded. ``candidate_failures`` counts build/evaluation exceptions.
+    ``end_to_end_measures`` counts guardrail verification rounds and
+    ``guardrail_upgrades`` the upgrades they applied.
+    """
+
+    layers: int = 0
+    scheme_slots: int = 0
+    candidate_attempts: int = 0
+    candidate_evals: int = 0
+    forward_evals: int = 0
+    candidate_failures: int = 0
+    end_to_end_measures: int = 0
+    guardrail_upgrades: int = 0
+
+    def to_counters(self) -> dict[str, int]:
+        """Plain ``planner_*`` counter dict for report attribution."""
+        return {
+            "planner_layers": self.layers,
+            "planner_scheme_slots": self.scheme_slots,
+            "planner_candidate_attempts": self.candidate_attempts,
+            "planner_candidate_evals": self.candidate_evals,
+            "planner_forward_evals": self.forward_evals,
+            "planner_candidate_failures": self.candidate_failures,
+            "planner_end_to_end_measures": self.end_to_end_measures,
+            "planner_guardrail_upgrades": self.guardrail_upgrades,
+        }
 
 
 @dataclass
@@ -107,6 +212,7 @@ def _evaluate_layer_candidates(
     asymmetric_activation: bool = False,
     hardware: HardwareProfile | None = None,
     failures: list[_CandidateEvalFailure] | None = None,
+    cost_stats: PlannerCostStats | None = None,
 ) -> tuple[int, list[_CandidateEval]]:
     """Measure byte savings and activation-aware distortion across Linear or Conv2d candidates.
 
@@ -143,6 +249,8 @@ def _evaluate_layer_candidates(
                 device=mod.weight.device, dtype=mod.weight.dtype
             )
 
+    if cost_stats is not None:
+        cost_stats.forward_evals += 1
     with torch.no_grad():
         y_ref = mod(x_eval).float()
         ref_energy = float(y_ref.pow(2).sum().item())
@@ -159,6 +267,8 @@ def _evaluate_layer_candidates(
         else list(config.candidate_schemes)
     )
     schemes = list(dict.fromkeys([QuantScheme.FP32] + allowed_for_layer))
+    if cost_stats is not None:
+        cost_stats.scheme_slots += len(schemes)
 
     candidates: list[_CandidateEval] = []
     for scheme in schemes:
@@ -166,6 +276,8 @@ def _evaluate_layer_candidates(
         if scheme == QuantScheme.INT8_STATIC_QDQ and stats is None:
             continue
 
+        if cost_stats is not None:
+            cost_stats.candidate_attempts += 1
         if scheme == QuantScheme.FP32:
             candidates.append(
                 _CandidateEval(
@@ -179,6 +291,8 @@ def _evaluate_layer_candidates(
                     ),
                 )
             )
+            if cost_stats is not None:
+                cost_stats.candidate_evals += 1
             continue
 
         try:
@@ -201,6 +315,8 @@ def _evaluate_layer_candidates(
                 if hasattr(qmod, "effective_parameter_bytes")
                 else orig_bytes
             )
+            if cost_stats is not None:
+                cost_stats.forward_evals += 1
             with torch.no_grad():
                 y_q = _evaluate_quantized(qmod, x_eval).float()
                 err_energy = float((y_ref - y_q).pow(2).sum().item())
@@ -211,11 +327,22 @@ def _evaluate_layer_candidates(
                 sqnr = 10.0 * math.log10(max(ref_energy, 1e-12) / err_energy)
 
             est_global_distortion = err_energy * scale_to_batch * (amp ** 2)
+            inflation = _DISTORTION_INFLATION.get(scheme, 1.0)
+            if inflation != 1.0:
+                # MKT-1338/1339: price calibrated-clip schemes at their
+                # measured rollout distortion, not their in-range isolated
+                # distortion (see the constants).
+                est_global_distortion *= inflation
+                if sqnr < 120.0:
+                    sqnr -= 10.0 * math.log10(inflation)
             bytes_saved = max(orig_bytes - qbytes, 0)
             # Benefit is deterministic byte savings only. A throughput multiplier
             # would be a fabricated speed claim: speed must be measured per target.
             benefit = float(bytes_saved)
 
+            ov_flops, ov_bytes = _qdq_overhead_work(
+                scheme, x_eval.numel(), y_ref.numel()
+            )
             candidates.append(
                 _CandidateEval(
                     scheme=scheme,
@@ -224,14 +351,20 @@ def _evaluate_layer_candidates(
                     distortion=est_global_distortion,
                     sqnr_db=sqnr,
                     latency_ms=_roofline_latency_ms(
-                        work_flops, qbytes + activation_bytes, hw
+                        work_flops + ov_flops,
+                        qbytes + activation_bytes + ov_bytes,
+                        hw,
                     ),
                 )
             )
+            if cost_stats is not None:
+                cost_stats.candidate_evals += 1
         except (RuntimeError, TypeError, ValueError) as exc:
             # MKT-1315: one bad scheme must not abort simplification. Record
             # the failure for the report surface and keep the candidates
             # that did evaluate (FP32 first among them).
+            if cost_stats is not None:
+                cost_stats.candidate_failures += 1
             if failures is not None:
                 failures.append(
                     _CandidateEvalFailure(
@@ -402,6 +535,7 @@ def run_mixed_precision_quantization(
     force_fp32_layers: set[str] | None = None,
     applied_items: set[str] | None = None,
     hardware: HardwareProfile | None = None,
+    cost_stats: PlannerCostStats | None = None,
 ) -> list[RewriteEvent]:
     """Run SmoothQuant/Hadamard outlier smoothing and assign optimal per-op precision across Linear & Conv2d.
 
@@ -474,6 +608,8 @@ def run_mixed_precision_quantization(
         ):
             eligible_mods[name] = mod
 
+    if cost_stats is not None:
+        cost_stats.layers = len(eligible_mods)
     if not eligible_mods:
         return events
 
@@ -490,6 +626,7 @@ def run_mixed_precision_quantization(
         obytes, cands = _evaluate_layer_candidates(
             name, mod, config, profile, asymmetric_activation=asymmetric_act,
             hardware=resolved_hardware, failures=candidate_failures,
+            cost_stats=cost_stats,
         )
         orig_bytes_map[name] = obytes
         candidates_map[name] = cands
@@ -564,6 +701,8 @@ def run_mixed_precision_quantization(
         and profile.reference_outputs
     ):
         while True:
+            if cost_stats is not None:
+                cost_stats.end_to_end_measures += 1
             fid = _measure_end_to_end_fidelity(gm, verification_batches, profile.reference_outputs)
             if fid is None:
                 break
@@ -614,6 +753,8 @@ def run_mixed_precision_quantization(
                 break
 
             _, up_name, up_cand = best_upgrade
+            if cost_stats is not None:
+                cost_stats.guardrail_upgrades += 1
             selected[up_name] = up_cand
             stats = profile.layer_stats.get(up_name) if profile is not None else None
             up_mod = build_quantized_module(

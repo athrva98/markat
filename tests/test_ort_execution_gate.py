@@ -66,10 +66,18 @@ def _real_model_config() -> SimplificationConfig:
 
 
 def _resnet_int8_config() -> SimplificationConfig:
+    # MKT-1339: INT8-static is now priced at its measured 150x rollout
+    # distortion, so at a 30 dB budget the planner no longer selects it and
+    # this execution gate would exercise no INT8 graph. Widen the budget
+    # (the ``_single_scheme_config`` forcing idiom below) to keep exercising
+    # the INT8 ORT execution path; the measured SQNR/cosine floors in the
+    # test are unchanged.
     return SimplificationConfig(
         target_backend=TargetBackendProfile.tensorrt_orin(),
         quantization=QuantizationConfig(
-            min_sqnr_db=30.0,
+            min_sqnr_db=-100.0,
+            max_relative_l2_error=1e9,
+            verify_end_to_end=False,
             candidate_schemes=[
                 QuantScheme.FP32,
                 QuantScheme.FP16,

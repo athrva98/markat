@@ -24,28 +24,35 @@ Smoke protocol (scaled fixture: DiT ``d_model=32``, ``action_dim=7``,
 ``fixture.seed + 999`` generator), measured on the development host
 (PYTHONHASHSEED=0) through ``examples/diffusion_demo.py`` itself:
 
-- hoisted vs unhoisted: SQNR 47.12824454336942 dB, MSE 2.1754676708951592e-05,
-  cosine 0.9999908804893494, FLOP reduction ratio 0.8298007900437497.
-- off: scene 85,574 B / 51 nodes, step 127,739 B / 81 nodes (bundle
-  213,313 B), cache footprint 16,384 B (2x FLOAT [1, 4, 64, 8]), ORT-vs-FP32
-  SQNR 47.11248505879809 dB, MSE 2.1833760911249556e-05, cosine
-  0.9999908208847046, max abs diff 0.01279139518737793, internal (exporter)
-  SQNR 78.45576260326824 dB.
-- int8: scene 86,048 B / 53 nodes, step 128,221 B / 83 nodes (bundle
-  214,269 B), cache footprint 4,096 B (2x INT8 [1, 4, 64, 8] — exactly
+- hoisted vs unhoisted: SQNR 46.91027602625627 dB, MSE 2.2874388378113508e-05,
+  cosine 0.9999904036521912, FLOP reduction ratio 0.8298007900437497.
+- off: scene 77,579 B / 41 nodes, step 127,612 B / 81 nodes (bundle
+  205,191 B), cache footprint 16,384 B (2x FLOAT [1, 4, 64, 8]), ORT-vs-FP32
+  SQNR 47.017690035288375 dB, MSE 2.2315574824460782e-05, cosine
+  0.9999905228614807, max abs diff 0.012847185134887695, internal (exporter)
+  SQNR 73.22072442083467 dB.
+- int8: scene 78,053 B / 43 nodes, step 128,094 B / 83 nodes (bundle
+  206,147 B), cache footprint 4,096 B (2x INT8 [1, 4, 64, 8] — exactly
   off/4), scales [0.003081535964500247, 0.0030574615546098845], zero-points
-  [0, 0], ORT-vs-FP32 SQNR/MSE/cosine identical to off at this size
-  (measured: the step graph's internal Q/DQ grid absorbs the <=1/2-scale
-  boundary perturbation, so the executed rollout is bit-identical; the
-  pins use floors, not identity, so this is recorded, not assumed).
+  [0, 0], ORT-vs-FP32 SQNR 47.013750445169094 dB (MSE/cosine as recorded
+  for off within float noise; the pins use floors, not identity).
+
+MKT-1345 re-pin: under MKT-1338 QDQ-overhead pricing + MKT-1339
+INT8-static x150 distortion pricing the scene graph sheds its planned
+INT8 Q/DQ pairs (measured scene nodes 51 -> 41 off / 53 -> 43 int8, scene
+bytes 85,574 -> 77,579 off) while the step graph is unchanged (81/83
+nodes); cache calibration scales are byte-identical to the pre-re-pin
+measurement. Fidelity vs the FP32 rollout is unchanged within noise
+(47.11 -> 47.02 dB).
 
 The SQNR floor (30.0 dB), MSE ceiling (2e-4) and cosine floor (0.999)
 follow ``tests/test_diffusion_policy_suite.py``: ~17 dB of margin under the
-measured 47.11 dB, ~9x margin over the measured MSE, and the suite's cosine
+measured 47.02 dB, ~9x margin over the measured MSE, and the suite's cosine
 floor. The internal-verification floor (50.0 dB) is the suite's own
-(measured 78.46 dB). The max-abs ceiling keeps 10x margin over the measured
-0.01279. Per-mode byte pins keep +/-10% bands around the measured sizes;
-node counts and cache footprints are exact (deterministic written graphs).
+(measured 73.22/74.30 dB). The max-abs ceiling keeps 10x margin over the
+measured 0.01285. Per-mode byte pins keep +/-10% bands around the measured
+sizes; node counts and cache footprints are exact (deterministic written
+graphs).
 
 Degradation path (v0.4.1 compatibility): markat 0.4.1 predates MKT-306, so
 its ``export_hoisted_bundle`` lacks the ``scene_cache_quantization``
@@ -83,21 +90,24 @@ _spec.loader.exec_module(demo)
 
 #: CI smoke sizing (see module docstring for the measured rationale).
 _SMOKE_SIZES = {"d_model": 32, "action_dim": 7, "horizon": 8, "camera_size": 16}
-#: Measured 47.11248505879809 dB (both modes); ~17 dB of margin.
+#: Measured 47.017690035288375 dB (off; int8 47.013750445169094); ~17 dB margin.
 SQNR_FLOOR_DB = 30.0
-#: Measured 2.1833760911249556e-05 (both modes); ~9x margin.
+#: Measured 2.2335825633490458e-05 (int8; off 2.2315574824460782e-05); ~9x margin.
 MSE_CEILING = 2e-4
-#: Measured minimum cosine 0.9999908208847046 (both modes); suite floor.
+#: Measured minimum cosine 0.9999905228614807 (off); suite floor.
 COSINE_FLOOR = 0.999
-#: Measured 0.01279139518737793 (both modes); ceiling keeps 10x margin.
+#: Measured 0.012847185134887695 (off; int8 0.012827157974243164); 10x margin.
 MAX_ABS_CEILING = 0.13
-#: Suite precedent (tests/test_diffusion_policy_suite.py); measured 78.46 dB.
+#: Suite precedent (tests/test_diffusion_policy_suite.py); measured
+#: 73.22072442083467 dB (off) / 74.2982101891968 dB (int8).
 INTERNAL_SQNR_FLOOR_DB = 50.0
 #: Measured written-file node counts (deterministic): report totals omit
 #: the MKT-306 boundary nodes spliced after export, the files do not.
-MEASURED_NODES = {"off": (51, 81), "int8": (53, 83)}
+#: MKT-1345: scene counts drop 51 -> 41 (off) / 53 -> 43 (int8) under the
+#: MKT-1338/1339 pricing above; step counts are unchanged.
+MEASURED_NODES = {"off": (41, 81), "int8": (43, 83)}
 #: Measured artifact bytes per mode (scene, step); pins keep a +/-10% band.
-MEASURED_BYTES = {"off": (85_574, 127_739), "int8": (86_048, 128_221)}
+MEASURED_BYTES = {"off": (77_579, 127_612), "int8": (78_053, 128_094)}
 #: Measured exact cache footprints from graph elem types/shapes.
 MEASURED_CACHE_FOOTPRINT = {"off": 16_384, "int8": 4_096}
 #: Measured INT8 calibration outcome (8 batches, fixture seed 1301).
@@ -456,7 +466,7 @@ def test_run_demo_degrades_int8_cache_on_old_markat(
     # reason appears as a footnote, and the measured off row is intact.
     table = demo.render_summary_table(summary)
     off_line = next(line for line in table.splitlines() if line.startswith("| FP32 scene cache"))
-    assert "213,313" in off_line or f"{summary['configs']['off']['bundle_bytes']:,}" in off_line
+    assert "205,191" in off_line or f"{summary['configs']['off']['bundle_bytes']:,}" in off_line
     int8_line = next(
         line for line in table.splitlines() if line.startswith("| INT8 scene cache")
     )
@@ -576,9 +586,9 @@ def test_render_summary_table_reports_measured_fields() -> None:
     assert "| Stand-in fixture | aloha_dit_standin_scaled |" in table
     assert "| K (rollout steps) | 10 |" in table
     assert "| Cache calibration batches | 8 |" in table
-    assert "| FP32 scene cache (off) | 213,313 | 51 | 81 | 16,384 | 47.11 |" in table
+    assert "| FP32 scene cache (off) | 205,191 | 41 | 81 | 16,384 | 47.11 |" in table
     assert "0.999991" in table
-    assert "| INT8 scene cache" in table and "214,269 | 53 | 83 | 4,096 | 47.11 |" in table
+    assert "| INT8 scene cache" in table and "206,147 | 43 | 83 | 4,096 | 47.11 |" in table
     # Honesty labeling travels into the rendered table verbatim.
     assert "randomly initialized" in table
     assert "no closed-loop task success" in table
@@ -603,7 +613,7 @@ def test_render_summary_table_reports_measured_fields() -> None:
         line for line in degraded.splitlines() if line.startswith("| INT8 scene cache")
     )
     assert int8_line.count("unavailable") == 10
-    assert "214,269" not in int8_line
+    assert "206,147" not in int8_line
     assert (
         '- INT8 scene cache (scene_cache_quantization="int8"): '
         "installed markat lacks scene_cache_quantization" in degraded

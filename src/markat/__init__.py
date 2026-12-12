@@ -51,6 +51,7 @@ from markat.report import (
     FidelityMetrics,
     GraphStats,
     LayerQuantDecision,
+    PhaseCostRecord,
     RewriteEvent,
     SimplificationReport,
 )
@@ -96,6 +97,7 @@ __all__ = [
     "NodeLineage",
     "MultiRateBundleReport",
     "ONNXExportReport",
+    "PhaseCostRecord",
     "QDQDialect",
     "QuantScheme",
     "QuantizationConfig",

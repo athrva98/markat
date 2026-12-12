@@ -675,6 +675,32 @@ def test_skip_rewrites_disables_grid_sample_vectorization() -> None:
     assert sum(1 for n in gm.graph.nodes if n.target is F.grid_sample) == 2
 
 
+def test_multistream_near_miss_diagnostic_is_not_a_bisect_item() -> None:
+    # MKT-1335: the target-less diagnostic event (empty rewrite_id) must
+    # not be collected as a disableable bisect item nor recorded applied.
+    class EarlyConsumer(nn.Module):
+        def forward(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            early = F.relu(a)
+            scaled = early * 2.0
+            late_input = b * 0.5
+            late = F.relu(late_input)
+            return scaled + late
+
+    gm = fx.symbolic_trace(EarlyConsumer().eval())
+    propagate_metadata(gm, (torch.randn(2, 4), torch.randn(2, 4)))
+    events = vectorize_isomorphic_streams(gm)
+    assert [event.rule_name for event in events] == [
+        "near_miss_stream_batching_not_applied"
+    ]
+    assert events[0].phase == "multistream_diagnostics"
+    assert events[0].rewrite_id == ""
+    assert events[0].target_nodes == ()
+    report = SimplificationReport(rewrites=list(events))
+    assert _collect_items(report) == []
+    record_rewrites_from_events(gm, events)
+    assert gm.meta.get("markat_applied_items", []) == []
+
+
 def test_force_fp32_layers_excludes_from_quantization() -> None:
     model = nn.Sequential(nn.Linear(32, 32)).eval()
     gm = fx.symbolic_trace(model)
