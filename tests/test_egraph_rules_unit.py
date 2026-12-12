@@ -760,3 +760,322 @@ def test_malformed_permute_attributes_raise_in_the_reference_engine() -> None:
 
     with pytest.raises(IndexError):
         _apply(eg, "permute_composition")
+
+
+# -- MKT-1302: identity rules must not drop dtype promotion -------------------
+#
+# Measured on the torch runtime: an int32 tensor combined with a float
+# constant promotes to float32 (``x + 0.0``, ``x * 1.0``, ``x / 1`` all yield
+# float32), while a Python int constant does not (``x + 0`` stays int32) and
+# a Python float constant does not promote float64 (``x64 + 0.0`` stays
+# float64). The lifter stamps Python scalars as float32 constants but stamps
+# each operation result with the propagated result dtype, so the guard is
+# result-dtype == tensor-dtype (both known), never a recomputation from the
+# constant's stamped dtype.
+
+_IDENTITY_CASES = (
+    ("add_zero_right", "add", 0.0, False),
+    ("add_zero_left", "add", 0.0, True),
+    ("sub_zero", "sub", 0.0, False),
+    ("mul_one_right", "mul", 1.0, False),
+    ("mul_one_left", "mul", 1.0, True),
+    ("div_one", "div", 1.0, False),
+)
+
+
+def _identity_graph(
+    eg: EGraph,
+    op: str,
+    const_value: float,
+    const_left: bool,
+    *,
+    x_dtype: object,
+    result_dtype: object,
+    const_dtype: object = torch.float32,
+    const_shape: tuple[int, ...] = (),
+    result_shape: tuple[int, ...] = (4, 8),
+) -> tuple[int, int]:
+    x = _typed_leaf(eg, "x", (4, 8), x_dtype)
+    c = _typed_leaf(
+        eg, "c", const_shape, const_dtype, const=True, scalar_val=const_value
+    )
+    args = (c, x) if const_left else (x, c)
+    result = eg.add(
+        ENode(op, args), ClassMeta(shape=result_shape, dtype=result_dtype)
+    )
+    return x, result
+
+
+def test_identity_promotion_ground_truth_on_torch_runtime() -> None:
+    xi = torch.zeros(4, 8, dtype=torch.int32)
+    assert (xi + 0.0).dtype == torch.float32
+    assert (0.0 + xi).dtype == torch.float32
+    assert (xi - 0.0).dtype == torch.float32
+    assert (xi * 1.0).dtype == torch.float32
+    assert (1.0 * xi).dtype == torch.float32
+    assert (xi / 1).dtype == torch.float32
+    assert (xi + 0).dtype == torch.int32
+    assert (xi * 1).dtype == torch.int32
+    xf = torch.zeros(4, 8, dtype=torch.float32)
+    assert (xf + 0.0).dtype == torch.float32
+    assert (xf / 1).dtype == torch.float32
+    xd = torch.zeros(4, 8, dtype=torch.float64)
+    assert (xd + 0.0).dtype == torch.float64
+    assert (xd / 1.0).dtype == torch.float64
+
+
+@pytest.mark.parametrize(
+    "rule,op,const_value,const_left", _IDENTITY_CASES
+)
+def test_identity_rules_refuse_dtype_promotion(
+    rule: str, op: str, const_value: float, const_left: bool
+) -> None:
+    # int32 tensor + float32 constant promotes the result to float32:
+    # eliding the operation would silently drop that promotion.
+    eg = EGraph()
+    x, result = _identity_graph(
+        eg,
+        op,
+        const_value,
+        const_left,
+        x_dtype=torch.int32,
+        result_dtype=torch.float32,
+    )
+    assert _apply(eg, rule) == []
+    assert eg.find(result) != eg.find(x)
+
+
+@pytest.mark.parametrize(
+    "rule,op,const_value,const_left", _IDENTITY_CASES
+)
+def test_identity_rules_fire_on_matching_float_dtype(
+    rule: str, op: str, const_value: float, const_left: bool
+) -> None:
+    eg = EGraph()
+    x, result = _identity_graph(
+        eg,
+        op,
+        const_value,
+        const_left,
+        x_dtype=torch.float32,
+        result_dtype=torch.float32,
+    )
+    assert _apply(eg, rule) == [rule]
+    assert eg.find(result) == eg.find(x)
+
+
+@pytest.mark.parametrize(
+    "rule,op,const_value,const_left,x_dtype",
+    [
+        ("add_zero_right", "add", 0.0, False, torch.int32),
+        ("add_zero_left", "add", 0.0, True, torch.int32),
+        ("sub_zero", "sub", 0.0, False, torch.int32),
+        ("mul_one_right", "mul", 1.0, False, torch.int32),
+        ("mul_one_left", "mul", 1.0, True, torch.int32),
+        ("add_zero_right", "add", 0.0, False, torch.float64),
+        ("add_zero_left", "add", 0.0, True, torch.float64),
+        ("sub_zero", "sub", 0.0, False, torch.float64),
+        ("mul_one_right", "mul", 1.0, False, torch.float64),
+        ("mul_one_left", "mul", 1.0, True, torch.float64),
+        ("div_one", "div", 1.0, False, torch.float64),
+    ],
+)
+def test_identity_rules_fire_when_result_dtype_matches_tensor(
+    rule: str, op: str, const_value: float, const_left: bool, x_dtype: object
+) -> None:
+    # The constant keeps the float32 stamp the lifter gives every Python
+    # scalar, but the propagated result dtype equals the tensor dtype
+    # (int32 + Python int 0, float64 + Python float 0.0), so the fold is
+    # dtype-preserving and must still fire.
+    eg = EGraph()
+    x, result = _identity_graph(
+        eg,
+        op,
+        const_value,
+        const_left,
+        x_dtype=x_dtype,
+        result_dtype=x_dtype,
+    )
+    assert _apply(eg, rule) == [rule]
+    assert eg.find(result) == eg.find(x)
+
+
+@pytest.mark.parametrize(
+    "rule,op,const_value,const_left", _IDENTITY_CASES
+)
+def test_identity_rules_refuse_unknown_dtypes(
+    rule: str, op: str, const_value: float, const_left: bool
+) -> None:
+    # Unknown (missing/empty) dtype on either side: dtype preservation
+    # cannot be proven, so every identity rule refuses.
+    for x_dtype, result_dtype in (
+        (torch.int32, None),
+        (None, torch.float32),
+        (None, None),
+        ("", ""),
+    ):
+        eg = EGraph()
+        x, result = _identity_graph(
+            eg,
+            op,
+            const_value,
+            const_left,
+            x_dtype=x_dtype,
+            result_dtype=result_dtype,
+        )
+        assert _apply(eg, rule) == []
+        assert eg.find(result) != eg.find(x)
+
+
+@pytest.mark.parametrize(
+    "rule,op,const_value,const_left", _IDENTITY_CASES
+)
+def test_identity_rules_refuse_result_shape_mismatch(
+    rule: str, op: str, const_value: float, const_left: bool
+) -> None:
+    eg = EGraph()
+    x, result = _identity_graph(
+        eg,
+        op,
+        const_value,
+        const_left,
+        x_dtype=torch.float32,
+        result_dtype=torch.float32,
+        result_shape=(8, 4),
+    )
+    assert _apply(eg, rule) == []
+    assert eg.find(result) != eg.find(x)
+
+
+def test_identity_rules_refuse_bool_plus_int_promotion() -> None:
+    # Reviewer add (MKT-1302 round 2): bool tensor + int constant promotes
+    # to int64 on torch, so add_zero must refuse for a bool operand.
+    assert (
+        torch.tensor([True]) + torch.tensor(0, dtype=torch.int64)
+    ).dtype == torch.int64
+    assert (torch.tensor([True]) + 0).dtype == torch.int64
+    for const_dtype in (torch.int64, torch.float32):
+        eg = EGraph()
+        x, result = _identity_graph(
+            eg,
+            "add",
+            0.0,
+            False,
+            x_dtype=torch.bool,
+            result_dtype=torch.int64,
+            const_dtype=const_dtype,
+        )
+        assert _apply(eg, "add_zero_right") == []
+        assert eg.find(result) != eg.find(x)
+
+
+def test_identity_rules_refuse_float16_full_shape_float32_const() -> None:
+    # Reviewer add (MKT-1302 round 2): a full-shape float32 tensor constant
+    # is not a weak scalar: float16 + float32 promotes to float32.
+    assert (
+        torch.zeros(4, 8, dtype=torch.float16)
+        + torch.zeros(4, 8, dtype=torch.float32)
+    ).dtype == torch.float32
+    eg = EGraph()
+    x, result = _identity_graph(
+        eg,
+        "add",
+        0.0,
+        False,
+        x_dtype=torch.float16,
+        result_dtype=torch.float32,
+        const_shape=(4, 8),
+    )
+    assert _apply(eg, "add_zero_right") == []
+    assert eg.find(result) != eg.find(x)
+
+
+def test_lifted_node_dtype_preference_order() -> None:
+    # MKT-1302 round 2: the lifter trusts exact export metadata over
+    # markat_dtype, and a missing dtype stays unknown (never the
+    # float32 fabrication extract_node_shape_dtype applies for costing).
+    import types
+
+    import torch.fx as fx
+
+    from markat.egraph.pass_runner import _lifted_node_dtype
+
+    graph = fx.Graph()
+    exact_meta = graph.placeholder("exact_meta")
+    exact_meta.meta["tensor_meta"] = types.SimpleNamespace(
+        dtype=torch.int64, shape=(2, 2)
+    )
+    tuple_meta = graph.placeholder("tuple_meta")
+    tuple_meta.meta["tensor_meta"] = (
+        types.SimpleNamespace(dtype=torch.uint8, shape=(2, 2)),
+    )
+    val_node = graph.placeholder("val_node")
+    val_node.meta["val"] = torch.zeros(2, dtype=torch.int32)
+    val_node.meta["markat_dtype"] = torch.float32
+    marked = graph.placeholder("marked")
+    marked.meta["markat_dtype"] = torch.float64
+    unknown = graph.placeholder("unknown")
+    graph.output((exact_meta, tuple_meta, val_node, marked, unknown))
+
+    assert _lifted_node_dtype(exact_meta) is torch.int64
+    assert _lifted_node_dtype(tuple_meta) is torch.uint8
+    assert _lifted_node_dtype(val_node) is torch.int32
+    assert _lifted_node_dtype(marked) is torch.float64
+    assert _lifted_node_dtype(unknown) is None
+
+
+def _sub_self_graph(
+    eg: EGraph, *, x_dtype: object, result_dtype: object
+) -> tuple[int, int]:
+    x = _typed_leaf(eg, "x", (), x_dtype, scalar_val=2.0)
+    result = eg.add(
+        ENode("sub", (x, x)), ClassMeta(shape=(), dtype=result_dtype)
+    )
+    return x, result
+
+
+@pytest.mark.parametrize(
+    "dtype", [torch.float16, torch.float32, torch.float64]
+)
+def test_sub_self_fires_for_float_scalars(dtype: object) -> None:
+    # sub_self emits a Python float 0.0 scalar; for a floating operand that
+    # weak scalar cannot promote the result dtype downstream.
+    eg = EGraph()
+    _, result = _sub_self_graph(eg, x_dtype=dtype, result_dtype=dtype)
+    assert _apply(eg, "sub_self") == ["sub_self"]
+    root = eg.classes[eg.find(result)]
+    assert any(node.op == "scalar" for node in root.nodes)
+    assert root.meta.scalar_val == 0.0
+    assert str(root.meta.dtype).endswith(str(dtype)[len("torch.") :])
+
+
+@pytest.mark.parametrize(
+    "dtype", [torch.int32, torch.int64, torch.uint8, torch.bool]
+)
+def test_sub_self_refuses_for_non_float_scalars(dtype: object) -> None:
+    # Measured downstream leak: (s - s) * t with int32 scalars simplified
+    # to ``0.0 * t`` (float32) in markat vs int32 in torch, because the
+    # emitted Python float promotes an integral operand.
+    eg = EGraph()
+    x, result = _sub_self_graph(eg, x_dtype=dtype, result_dtype=dtype)
+    assert _apply(eg, "sub_self") == []
+    assert eg.find(result) != eg.find(x)
+    assert not any(
+        node.op == "scalar" for node in eg.classes[eg.find(result)].nodes
+    )
+
+
+def test_sub_self_refuses_unknown_and_mismatched_dtypes() -> None:
+    for x_dtype, result_dtype in (
+        (torch.float32, None),
+        (None, torch.float32),
+        (None, None),
+        (torch.float32, torch.float64),
+        ("", ""),
+    ):
+        eg = EGraph()
+        x, result = _sub_self_graph(
+            eg, x_dtype=x_dtype, result_dtype=result_dtype
+        )
+        assert _apply(eg, "sub_self") == []
+        assert eg.find(result) != eg.find(x)
