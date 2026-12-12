@@ -322,6 +322,54 @@ def test_runner_header_legacy_schedules_and_inconsistent_fields() -> None:
     )
     assert _runner_constants(explicit)["kStartTime"] == 1.0
 
+    # Declared convention with the t fields absent: the convention's exact
+    # grid is emitted as the default.
+    declared_no_t = _generate_cpp20_runner_header(
+        {"num_steps": 4, "dt": -0.25, "convention": "noise_at_one", "scene_cache_tensors": []}
+    )
+    assert _runner_constants(declared_no_t) == {
+        "kStartTime": 1.0,
+        "kEndTime": 0.0,
+        "kStepDt": -0.25,
+    }
+
+    # Reviewer probe (MKT-1314 follow-up): the dt sign agrees with the
+    # convention but t_start does not -- emitting this runner would run
+    # the t: 0 -> -0.75 grid under a noise_at_one declaration.
+    with pytest.raises(ValueError, match="t_start/t_end disagree"):
+        _generate_cpp20_runner_header(
+            {
+                "num_steps": 4,
+                "dt": -0.25,
+                "convention": "noise_at_one",
+                "t_start": 0.0,
+                "t_end": 0.0,
+                "scene_cache_tensors": [],
+            }
+        )
+    with pytest.raises(ValueError, match="t_start/t_end disagree"):
+        _generate_cpp20_runner_header(
+            {
+                "num_steps": 4,
+                "dt": 0.25,
+                "convention": "noise_at_zero",
+                "t_start": 0.0,
+                "t_end": 0.0,
+                "scene_cache_tensors": [],
+            }
+        )
+    with pytest.raises(ValueError, match="t_start/t_end disagree"):
+        _generate_cpp20_runner_header(
+            {
+                "num_steps": 4,
+                "dt": -0.25,
+                "convention": "noise_at_one",
+                "t_start": 1.0,
+                "t_end": 1.0,
+                "scene_cache_tensors": [],
+            }
+        )
+
     with pytest.raises(ValueError, match="unknown rollout convention"):
         _generate_cpp20_runner_header(
             {"num_steps": 4, "dt": 0.25, "convention": "bogus", "scene_cache_tensors": []}

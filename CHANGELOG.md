@@ -94,7 +94,11 @@ All notable changes to Markat are documented here. This project follows
   whose schedule JSON records `convention`, `t_start`, `t_end`, and the
   *signed* `dt`; the generated C++ runner evaluates
   `kStartTime + k * kStepDt` from those fields instead of a hardcoded
-  positive grid. **NOISE_AT_ONE adopters must set
+  positive grid -- and a schedule whose `t_start`/`t_end` (or signed
+  `dt`) disagree with its declared convention is rejected rather than
+  emitting a silently wrong runner, while legacy schedules without a
+  convention field keep the historical grid inference from the sign of
+  `dt`. **NOISE_AT_ONE adopters must set
   `convention="noise_at_one"`** -- the default remains `noise_at_zero`
   for backward compatibility (default trajectories, schedule fields, and
   runner behaviour are unchanged apart from the added schedule fields),
