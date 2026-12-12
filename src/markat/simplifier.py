@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any, Sequence
 
 import torch
@@ -37,7 +38,7 @@ from markat.passes.block_templates import (
 from markat.passes.folding import fold_affine_norms, fold_constants
 from markat.passes.fusion import eliminate_identities_and_cse, fuse_horizontal_linears
 from markat.passes.identities import eliminate_aten_scalar_identities
-from markat.quantization.planner import run_mixed_precision_quantization
+from markat.quantization.planner import PlannerCostStats, run_mixed_precision_quantization
 from markat.quantization.ops import chunked_quantized_forwards
 from markat.report import FidelityMetrics, RewriteEvent, SimplificationReport
 from markat.robotics.multistream import vectorize_isomorphic_streams
@@ -51,6 +52,27 @@ from markat.structure.specializer import (
     _try_specialize_mha,
     _try_specialize_structured_weights,
 )
+
+
+def _phase_timer_start(report: SimplificationReport, phase: str, enabled: bool) -> float | None:
+    """Start optional wall-time attribution for ``phase`` (MKT-1341).
+
+    Returns ``None`` when wall time is not enabled, in which case the phase
+    record's ``wall_seconds`` stays ``None`` and reports remain fully
+    deterministic.
+    """
+    if not enabled:
+        return None
+    report.phase_record(phase)
+    return time.perf_counter()
+
+
+def _phase_timer_stop(report: SimplificationReport, phase: str, started: float | None) -> None:
+    """Accumulate elapsed wall time into ``phase``'s record (no-op when disabled)."""
+    if started is None:
+        return
+    record = report.phase_record(phase)
+    record.wall_seconds = (record.wall_seconds or 0.0) + (time.perf_counter() - started)
 
 
 def _normalize_input_tuple(inp: Any) -> tuple[Any, ...] | None:
@@ -115,6 +137,8 @@ def _record_resynthesis_skipped(gm: fx.GraphModule, report: SimplificationReport
     )
     report.rewrites.append(event)
     record_rewrites_from_events(gm, [event])
+    report.note_phase_scan("linear_resynthesis", len(gm.graph.nodes))
+    report.note_phase_events("linear_resynthesis", [event])
 
 
 class MarkatSimplifier:
@@ -194,6 +218,16 @@ class MarkatSimplifier:
             norm_example = cal_batches[0]
 
         report = SimplificationReport()
+
+        def _scan(phase: str, target: fx.GraphModule) -> None:
+            report.note_phase_scan(phase, len(target.graph.nodes))
+
+        def _record(phase: str, events: list[RewriteEvent]) -> None:
+            if events:
+                report.rewrites.extend(events)
+                record_rewrites_from_events(gm, events)
+            report.note_phase_events(phase, events)
+
         skip_rewrites = set(
             getattr(bisect_selection, "skip_rewrites", None) or ()
         )
@@ -203,6 +237,9 @@ class MarkatSimplifier:
         allocator = RewriteKeyAllocator()
 
         # 1. Frontend ingestion & baseline telemetry
+        frontend_timer = _phase_timer_start(
+            report, "frontend", self.config.record_phase_wall_time
+        )
         gm = ingest_model(
             model,
             example_inputs=norm_example,
@@ -211,10 +248,10 @@ class MarkatSimplifier:
         )
         seed_lineage(gm, allocator=allocator)
         propagate_metadata(gm, norm_example, dynamic_shapes=dynamic_shapes)
+        _scan("frontend", gm)
         canonical_events = canonicalize_graph(gm, skip_rewrites=skip_rewrites)
+        _record("frontend", canonical_events)
         if canonical_events:
-            report.rewrites.extend(canonical_events)
-            record_rewrites_from_events(gm, canonical_events)
             propagate_metadata(gm, norm_example, dynamic_shapes=dynamic_shapes)
         report.before = self.cost_model.evaluate_graph(gm)
 
@@ -224,17 +261,23 @@ class MarkatSimplifier:
             with torch.no_grad():
                 for batch in cal_batches:
                     raw = gm(*batch)
+                    report.add_phase_counters("frontend", {"baseline_forwards": 1})
                     t = _extract_primary_tensor(raw)
                     if t is not None:
                         baseline_outputs.append(t.detach().clone())
+        _phase_timer_stop(report, "frontend", frontend_timer)
 
         # 2. Phase 0: Multi-Camera / Multi-Stream Batch Vectorization (zippers N sensor stems into 1 batched stream!)
         if self.config.robotics.enabled and self.config.robotics.enable_multistream_batching:
+            ms_timer = _phase_timer_start(
+                report, "multistream", self.config.record_phase_wall_time
+            )
+            _scan("multistream", gm)
             ms_events = vectorize_isomorphic_streams(gm, skip_rewrites=skip_rewrites)
+            _record("multistream", ms_events)
             if ms_events:
-                report.rewrites.extend(ms_events)
-                record_rewrites_from_events(gm, ms_events)
                 propagate_metadata(gm, norm_example, dynamic_shapes=dynamic_shapes)
+            _phase_timer_stop(report, "multistream", ms_timer)
 
         # 3. Pre-pass runtime mask observation (catches dynamically constructed block-sparse masks)
         observed_masks: dict[str, torch.Tensor] = {}
@@ -243,11 +286,17 @@ class MarkatSimplifier:
 
         # 3. Phase 1A: Attention structural specialization (MHA & SDPA -> BlockSparse / Causal / FastSDPA)
         if self.config.structural.enabled and self.config.structural.specialize_attention:
+            structural_timer = _phase_timer_start(
+                report, "structural_attention", self.config.record_phase_wall_time
+            )
             phase_events: list[RewriteEvent] = []
+            _scan("structural_attention", gm)
             phase_events.extend(fold_constants(gm, skip_rewrites=skip_rewrites))
+            _scan("structural_attention", gm)
             phase_events.extend(
                 _try_specialize_mha(gm, self.config.structural, observed_masks, report.structural_discoveries)
             )
+            _scan("structural_attention", gm)
             phase_events.extend(
                 _try_specialize_functional_sdpa(
                     gm, self.config.structural, observed_masks, report.structural_discoveries
@@ -255,6 +304,7 @@ class MarkatSimplifier:
             )
             from markat.structure.specializer import _try_specialize_decomposed_baddbmm_attention
 
+            _scan("structural_attention", gm)
             phase_events.extend(
                 _try_specialize_decomposed_baddbmm_attention(
                     gm, self.config.structural, observed_masks, report.structural_discoveries
@@ -263,6 +313,7 @@ class MarkatSimplifier:
             # MKT-1336 slice 2c: lower complete eager-attention chains to
             # SDPA after the attention specializers above, before
             # diagnostics so rewritten chains go silent; declines recorded.
+            _scan("structural_attention", gm)
             eager_events, eager_declines = _try_rewrite_eager_attention_to_sdpa(
                 gm, report.structural_discoveries
             )
@@ -270,6 +321,7 @@ class MarkatSimplifier:
             # MKT-1325 slice 2a: lower decomposed RMSNorm chains to fused
             # rms_norm nodes (declines recorded, graph unchanged for them),
             # before diagnostics so rewritten chains go silent.
+            _scan("structural_attention", gm)
             rms_events, rms_declines = _try_rewrite_decomposed_rmsnorm(
                 gm, report.structural_discoveries
             )
@@ -277,6 +329,7 @@ class MarkatSimplifier:
             # MKT-1329 slice 2b: lower paired RoPE slice-writes to cat form
             # (declines recorded, graph unchanged for them), before diagnostics
             # so rewritten groups go silent.
+            _scan("structural_attention", gm)
             rope_events, rope_declines = _try_rewrite_rope_slice_writes(
                 gm, report.structural_discoveries
             )
@@ -292,44 +345,57 @@ class MarkatSimplifier:
             # specializers above left unlowered (eager GQA attention,
             # decomposed RMSNorm, rotate-half RoPE). Read-only: the graph
             # passes through unchanged, matching run_structural_specialization.
+            _scan("structural_attention", gm)
             phase_events.extend(_diagnose_unlowered_idioms(gm))
-            report.rewrites.extend(phase_events)
-            record_rewrites_from_events(gm, phase_events)
+            _record("structural_attention", phase_events)
             gm.graph.eliminate_dead_code()
             _cleanup_unused_submodules_and_buffers(gm)
             gm.recompile()
             propagate_metadata(gm, norm_example, dynamic_shapes=dynamic_shapes)
+            _phase_timer_stop(report, "structural_attention", structural_timer)
 
         # 4. Phase 2: Algebraic & Symbolic Simplification (Folding + E-Graph + Sibling Fusion + CSE)
+        algebraic_timer = _phase_timer_start(
+            report, "algebraic", self.config.record_phase_wall_time
+        )
         if self.config.algebraic.enabled:
             # Nested higher-order programs are simplified before the top-level
             # algebraic passes. The region transform never rewrites the outer
             # op's operands, so captured tensors remain explicit arguments.
             def _region_transform(sub_gm: fx.GraphModule) -> list[RewriteEvent]:
+                _scan("algebraic", sub_gm)
                 return self._simplify_region(
                     sub_gm, skip_rewrites=skip_rewrites, allocator=allocator
                 )
 
             template_stats = HierarchicalStats()
-            for phase_events in (
-                transform_regions(gm, _region_transform, recursive=True),
+            # Sequential form of the former eager tuple: identical pass order
+            # and identical record-after-all-passes timing (batches are
+            # collected first, then extended/recorded in order below).
+            algebraic_batches: list[list[RewriteEvent]] = []
+            _scan("algebraic", gm)
+            algebraic_batches.append(transform_regions(gm, _region_transform, recursive=True))
+            _scan("algebraic", gm)
+            algebraic_batches.append(
                 eliminate_identities_and_cse(
                     gm,
                     enable_cse=self.config.algebraic.enable_cse,
                     skip_rewrites=skip_rewrites,
-                ),
-                eliminate_aten_scalar_identities(gm, skip_rewrites=skip_rewrites),
-                (
-                    fold_constants(gm, skip_rewrites=skip_rewrites)
-                    if self.config.algebraic.enable_constant_folding
-                    else []
-                ),
-                (
-                    fold_affine_norms(gm, skip_rewrites=skip_rewrites)
-                    if self.config.algebraic.enable_affine_folding
-                    else []
-                ),
-                (
+                )
+            )
+            _scan("algebraic", gm)
+            algebraic_batches.append(
+                eliminate_aten_scalar_identities(gm, skip_rewrites=skip_rewrites)
+            )
+            if self.config.algebraic.enable_constant_folding:
+                _scan("algebraic", gm)
+                algebraic_batches.append(fold_constants(gm, skip_rewrites=skip_rewrites))
+            if self.config.algebraic.enable_affine_folding:
+                _scan("algebraic", gm)
+                algebraic_batches.append(fold_affine_norms(gm, skip_rewrites=skip_rewrites))
+            if self.config.algebraic.enable_egraph:
+                _scan("algebraic", gm)
+                algebraic_batches.append(
                     run_hierarchical_egraph_simplification(
                         gm,
                         config=self.config.algebraic,
@@ -349,12 +415,9 @@ class MarkatSimplifier:
                         ),
                         stats=template_stats,
                     )
-                    if self.config.algebraic.enable_egraph
-                    else []
-                ),
-            ):
-                report.rewrites.extend(phase_events)
-                record_rewrites_from_events(gm, phase_events)
+                )
+            for phase_events in algebraic_batches:
+                _record("algebraic", phase_events)
             # Re-materialize functional/ATen static-weight linears (e.g. from
             # ``frontend="export"`` when no e-graph rewrite fires) into clean
             # ``nn.Linear`` leaf modules so horizontal fusion, structured-weight
@@ -365,15 +428,17 @@ class MarkatSimplifier:
                 or self.config.quantization.enabled
             ):
                 resynth_declines: list[RewriteEvent] = []
+                _scan("linear_resynthesis", gm)
                 if resynthesize_linear_modules(gm, declines=resynth_declines) > 0:
                     _cleanup_unused_submodules_and_buffers(gm)
                 if resynth_declines:
-                    report.rewrites.extend(resynth_declines)
-                    record_rewrites_from_events(gm, resynth_declines)
+                    _record("linear_resynthesis", resynth_declines)
             else:
                 _record_resynthesis_skipped(gm, report)
-            for phase_events in (
-                (
+            fusion_batches: list[list[RewriteEvent]] = []
+            if self.config.algebraic.enable_horizontal_fusion:
+                _scan("algebraic", gm)
+                fusion_batches.append(
                     fuse_horizontal_linears(
                         gm,
                         skip_rewrites=skip_rewrites,
@@ -384,17 +449,17 @@ class MarkatSimplifier:
                             self.config.quantization.protected_module_patterns
                         ),
                     )
-                    if self.config.algebraic.enable_horizontal_fusion
-                    else []
-                ),
+                )
+            _scan("algebraic", gm)
+            fusion_batches.append(
                 eliminate_identities_and_cse(
                     gm,
                     enable_cse=self.config.algebraic.enable_cse,
                     skip_rewrites=skip_rewrites,
-                ),
-            ):
-                report.rewrites.extend(phase_events)
-                record_rewrites_from_events(gm, phase_events)
+                )
+            )
+            for phase_events in fusion_batches:
+                _record("algebraic", phase_events)
             propagate_metadata(gm, norm_example, dynamic_shapes=dynamic_shapes)
             report.template_stats = (
                 {
@@ -408,17 +473,20 @@ class MarkatSimplifier:
                 if self.config.algebraic.enable_egraph
                 else None
             )
+            if self.config.algebraic.enable_egraph:
+                report.add_phase_counters("algebraic", template_stats.egraph_counters())
         elif self.config.structural.enabled or self.config.quantization.enabled:
             resynth_declines: list[RewriteEvent] = []
+            _scan("linear_resynthesis", gm)
             resynthesized = resynthesize_linear_modules(gm, declines=resynth_declines)
             if resynth_declines:
-                report.rewrites.extend(resynth_declines)
-                record_rewrites_from_events(gm, resynth_declines)
+                _record("linear_resynthesis", resynth_declines)
             if resynthesized > 0:
                 _cleanup_unused_submodules_and_buffers(gm)
                 propagate_metadata(gm, norm_example, dynamic_shapes=dynamic_shapes)
         else:
             _record_resynthesis_skipped(gm, report)
+        _phase_timer_stop(report, "algebraic", algebraic_timer)
 
         # 4b. Backend-mandated static scan unrolling: TensorRT and NPU profiles
         # forbid ONNX ``Scan``/``Loop``, so a bounded fixed-trip scan is expanded
@@ -427,10 +495,10 @@ class MarkatSimplifier:
             self.config.target_backend is not None
             and self.config.target_backend.unroll_fixed_scan
         ):
+            _scan("scan_unroll", gm)
             unroll_events = unroll_scan_regions(gm)
+            _record("scan_unroll", unroll_events)
             if unroll_events:
-                report.rewrites.extend(unroll_events)
-                record_rewrites_from_events(gm, unroll_events)
                 propagate_metadata(gm, norm_example, dynamic_shapes=dynamic_shapes)
 
         # 5. Phase 1B: Structured Weight Specialization (Block-Diagonal & Low-Rank SVD on consolidated Linears)
@@ -438,11 +506,11 @@ class MarkatSimplifier:
             self.config.structural.enable_block_diagonal_linear
             or self.config.structural.enable_low_rank_svd
         ):
+            _scan("structured_weights", gm)
             structure_events = _try_specialize_structured_weights(
                 gm, self.config.structural, report.structural_discoveries
             )
-            report.rewrites.extend(structure_events)
-            record_rewrites_from_events(gm, structure_events)
+            _record("structured_weights", structure_events)
             gm.graph.eliminate_dead_code()
             _cleanup_unused_submodules_and_buffers(gm)
             gm.recompile()
@@ -450,6 +518,10 @@ class MarkatSimplifier:
 
         # 6. Phase 3: Sensitivity-Aware Mixed-Precision Quantization (+ SmoothQuant/Hadamard & Kinematic Head Safety)
         if self.config.quantization.enabled:
+            quant_timer = _phase_timer_start(
+                report, "quantization", self.config.record_phase_wall_time
+            )
+            _scan("quantization", gm)
             profile = self.profiler.collect_layer_activations_and_sensitivity(
                 gm,
                 cal_batches,
@@ -458,6 +530,7 @@ class MarkatSimplifier:
             if baseline_outputs:
                 profile.reference_outputs = baseline_outputs
             applied_quant: set[str] = set()
+            planner_stats = PlannerCostStats()
             quant_events = run_mixed_precision_quantization(
                 gm,
                 config=self.config.quantization,
@@ -469,16 +542,25 @@ class MarkatSimplifier:
                 force_fp32_layers=force_fp32_layers,
                 applied_items=applied_quant,
                 hardware=self.config.hardware,
+                cost_stats=planner_stats,
             )
-            report.rewrites.extend(quant_events)
-            record_rewrites_from_events(gm, quant_events)
+            _record("quantization", quant_events)
+            report.add_phase_counters("quantization", planner_stats.to_counters())
+            report.add_phase_counters(
+                "quantization", {"calibration_batches": len(cal_batches)}
+            )
             record_quantization_decisions(gm, report.quantization_map, applied_quant)
             applied_list = gm.meta.setdefault(APPLIED_ITEMS_META, [])
             for key in sorted(applied_quant):
                 if key not in applied_list:
                     applied_list.append(key)
+            _phase_timer_stop(report, "quantization", quant_timer)
 
         # 7. Final verification, graph lint, and post-simplification telemetry
+        final_timer = _phase_timer_start(
+            report, "final_verification", self.config.record_phase_wall_time
+        )
+        _scan("final_verification", gm)
         gm.graph.eliminate_dead_code()
         _cleanup_unused_submodules_and_buffers(gm)
         gm.graph.lint()
@@ -496,12 +578,16 @@ class MarkatSimplifier:
                 with torch.no_grad():
                     for batch, ref_t in zip(cal_batches, baseline_outputs):
                         sim_raw = gm(*batch)
+                        report.add_phase_counters(
+                            "final_verification", {"fidelity_forwards": 1}
+                        )
                         sim_t = _extract_primary_tensor(sim_raw)
                         if sim_t is not None:
                             ref_vecs.append(ref_t.float().reshape(-1).cpu())
                             sim_vecs.append(sim_t.float().reshape(-1).cpu())
                 if ref_vecs:
                     report.fidelity = FidelityMetrics.compute(torch.cat(ref_vecs), torch.cat(sim_vecs))
+        _phase_timer_stop(report, "final_verification", final_timer)
 
         return gm, report
 

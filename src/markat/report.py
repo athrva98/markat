@@ -122,6 +122,44 @@ class FidelityMetrics:
 
 
 @dataclass
+class PhaseCostRecord:
+    """Deterministic per-phase cost attribution for one simplify phase (MKT-1341).
+
+    ``nodes_scanned`` is the sum, over every pass invocation the simplifier
+    makes for the phase, of the graph size (``len(graph.nodes)``) observed
+    immediately before that invocation -- so repeated whole-graph scans are
+    counted repeatedly, exactly as executed. ``pass_invocations`` in
+    ``counters`` is the number of those invocations. ``rewrite_events`` and
+    ``rewrites_by_rule`` are tallied from the same ``RewriteEvent`` objects
+    appended to the report. ``counters`` carries phase-specific exact integer
+    sub-counters (planner candidate evaluations, e-graph saturation
+    iterations and sizes, forward evaluations) merged by the code that
+    performed the work. ``wall_seconds`` stays ``None`` unless the caller
+    explicitly enables wall-time attribution
+    (``SimplificationConfig.record_phase_wall_time``); it is recorded for
+    visibility only and is never a correctness signal.
+    """
+
+    phase: str
+    nodes_scanned: int = 0
+    rewrite_events: int = 0
+    rewrites_by_rule: dict[str, int] = field(default_factory=dict)
+    counters: dict[str, int] = field(default_factory=dict)
+    wall_seconds: float | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Plain-data view of this record (additive, JSON-friendly types)."""
+        return {
+            "phase": self.phase,
+            "nodes_scanned": self.nodes_scanned,
+            "rewrite_events": self.rewrite_events,
+            "rewrites_by_rule": dict(self.rewrites_by_rule),
+            "counters": dict(self.counters),
+            "wall_seconds": self.wall_seconds,
+        }
+
+
+@dataclass
 class SimplificationReport:
     """Complete report emitted alongside a simplified PyTorch model."""
 
@@ -136,6 +174,57 @@ class SimplificationReport:
     #: fallback_instances) recorded when the e-graph phase ran; ``None`` when
     #: the phase was skipped entirely.
     template_stats: dict[str, int] | None = None
+    #: Per-phase deterministic cost attribution (MKT-1341), keyed by phase
+    #: name in pipeline order. Additive field: reports constructed without
+    #: it (the default) compare equal to reports built before it existed.
+    cost_attribution: dict[str, PhaseCostRecord] = field(default_factory=dict)
+
+    def phase_record(self, phase: str) -> PhaseCostRecord:
+        """Return the attribution record for ``phase``, creating it if absent."""
+        record = self.cost_attribution.get(phase)
+        if record is None:
+            record = PhaseCostRecord(phase=phase)
+            self.cost_attribution[phase] = record
+        return record
+
+    def note_phase_scan(self, phase: str, num_nodes: int) -> None:
+        """Record one pass invocation that is about to scan a graph of ``num_nodes`` nodes."""
+        record = self.phase_record(phase)
+        record.nodes_scanned += int(num_nodes)
+        record.counters["pass_invocations"] = record.counters.get("pass_invocations", 0) + 1
+
+    def note_phase_events(self, phase: str, events: Any) -> None:
+        """Tally ``events`` (this phase's ``RewriteEvent`` objects) into its record."""
+        record = self.phase_record(phase)
+        for event in events:
+            record.rewrite_events += 1
+            rule = str(event.rule_name)
+            record.rewrites_by_rule[rule] = record.rewrites_by_rule.get(rule, 0) + 1
+
+    def add_phase_counters(self, phase: str, counters: dict[str, int]) -> None:
+        """Merge exact integer sub-counters performed by ``phase`` into its record."""
+        record = self.phase_record(phase)
+        for key, value in counters.items():
+            record.counters[key] = record.counters.get(key, 0) + int(value)
+
+    def cost_attribution_table(self) -> str:
+        """Deterministic one-line-per-phase attribution table (empty when unattributed)."""
+        lines: list[str] = []
+        for record in self.cost_attribution.values():
+            counters = ", ".join(
+                f"{key}={record.counters[key]}" for key in sorted(record.counters)
+            )
+            rules = ", ".join(
+                f"{rule}={count}" for rule, count in sorted(record.rewrites_by_rule.items())
+            )
+            wall = "" if record.wall_seconds is None else f", wall={record.wall_seconds:.3f}s"
+            lines.append(
+                f"  [{record.phase}] nodes_scanned={record.nodes_scanned}, "
+                f"rewrite_events={record.rewrite_events}{wall}"
+                + (f", counters: {counters}" if counters else "")
+                + (f", rules: {rules}" if rules else "")
+            )
+        return "\n".join(lines)
 
     @property
     def flop_reduction_ratio(self) -> float:
@@ -179,4 +268,7 @@ class SimplificationReport:
                     f"  - {name} ({qd.module_type}, {qd.weight_shape}): "
                     f"{qd.scheme.value} (SQNR~{qd.estimated_sqnr_db:.1f} dB)"
                 )
+        if self.cost_attribution:
+            lines.append("Per-Phase Cost Attribution (deterministic counters):")
+            lines.append(self.cost_attribution_table())
         return "\n".join(lines)

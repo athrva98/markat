@@ -18,7 +18,7 @@ from markat.quantization.gptq import (
     HessianAccumulator, gptq_fp8_codes, gptq_groupwise_codes, gptq_per_row_codes,
     gptq_quantize, hessian_for_module,
 )
-from markat.quantization.planner import run_mixed_precision_quantization
+from markat.quantization.planner import PlannerCostStats, run_mixed_precision_quantization
 from markat.quantization.rotations import apply_residual_stream_rotations
 from markat.quantization.scaling import (
     ScalingSearchResult, apply_awq_scaling, migration_scales, quantized_output_mse, search_activation_scaling)
@@ -52,5 +52,6 @@ __all__ = [
     "gptq_per_row_codes",
     "gptq_quantize",
     "hessian_for_module",
+    "PlannerCostStats",
     "run_mixed_precision_quantization",
 ]
