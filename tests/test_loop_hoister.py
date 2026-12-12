@@ -22,6 +22,7 @@ from markat.exporter.onnx_export import export_hoisted_bundle
 from markat.robotics.loop_hoister import (
     HoistedDiffusionRollout,
     LoopHoistReport,
+    _alias_source_nodes,
     _clone_referenced_state_into_module,
     _constant_tensor_key,
     _declared_dims_by_symbol,
@@ -35,6 +36,7 @@ from markat.robotics.loop_hoister import (
     _mutated_cache_indices,
     _node_target_name,
     _promote_constant_cuts_to_step_initializers,
+    _scene_tainted_nodes,
     _subgraph_dynamic_shapes,
     hoist_loop_invariant_conditioning,
 )
@@ -1536,6 +1538,74 @@ def test_expression_structural_key_identity_and_disqualifiers() -> None:
     assert _expression_structural_key(gm, missing_attr) is None
 
 
+def test_expression_structural_key_method_foreign_leaf_and_opaque_args() -> None:
+    # ``call_method`` producers (``pos.cos()``) key by their method-name
+    # spelling: two method trees on the same placeholder are identical,
+    # and the method spelling stays distinct from the ``torch.cos``
+    # function spelling of the same math.
+    graph = fx.Graph()
+    pos = graph.placeholder("pos")
+    method_a = graph.call_method("cos", (pos,))
+    method_b = graph.call_method("cos", (pos,))
+    function_a = graph.call_function(torch.cos, (pos,))
+    graph.output((method_a, method_b, function_a))
+    gm = fx.GraphModule(nn.Module(), graph)
+    method_key = _expression_structural_key(gm, method_a)
+    assert method_key is not None
+    assert _expression_structural_key(gm, method_b) == method_key
+    function_key = _expression_structural_key(gm, function_a)
+    assert function_key is not None
+    assert function_key != method_key
+
+    # A node argument that is never keyed -- here a placeholder from a
+    # foreign graph, standing in for any non-topological leaf -- declines
+    # the whole tree, while the well-ordered twin expression keys equal.
+    order_graph = fx.Graph()
+    order_pos = order_graph.placeholder("pos")
+    mul_a = order_graph.call_function(torch.mul, (order_pos, 0.1))
+    cos_a = order_graph.call_function(torch.cos, (mul_a,))
+    mul_twin = order_graph.call_function(torch.mul, (order_pos, 0.1))
+    cos_twin = order_graph.call_function(torch.cos, (mul_twin,))
+    order_graph.output((cos_a, cos_twin))
+    order_gm = fx.GraphModule(nn.Module(), order_graph)
+    foreign = fx.Graph().placeholder("foreign")
+    output_node = [node for node in order_gm.graph.nodes if node.op == "output"][0]
+    with order_gm.graph.inserting_before(output_node):
+        foreign_mul = order_gm.graph.create_node(
+            "call_function", torch.mul, (foreign, 0.1), {}
+        )
+        foreign_cos = order_gm.graph.create_node(
+            "call_function", torch.cos, (foreign_mul,), {}
+        )
+    assert _expression_structural_key(order_gm, cos_a) is not None
+    assert _expression_structural_key(order_gm, cos_twin) == _expression_structural_key(
+        order_gm, cos_a
+    )
+    assert _expression_structural_key(order_gm, foreign_cos) is None
+
+    # String arguments key by value and opaque scalar arguments (here a
+    # complex scalar, which is neither float nor int) key by
+    # type-and-repr: equal spellings merge, different spellings do not.
+    args_graph = fx.Graph()
+    args_pos = args_graph.placeholder("pos")
+    str_a = args_graph.call_function(torch.add, (args_pos, "mask"))
+    str_b = args_graph.call_function(torch.add, (args_pos, "mask"))
+    str_other = args_graph.call_function(torch.add, (args_pos, "other"))
+    cplx_a = args_graph.call_function(torch.mul, (args_pos, 1 + 2j))
+    cplx_b = args_graph.call_function(torch.mul, (args_pos, 1 + 2j))
+    cplx_other = args_graph.call_function(torch.mul, (args_pos, 3 + 4j))
+    args_graph.output((str_a, str_b, str_other, cplx_a, cplx_b, cplx_other))
+    args_gm = fx.GraphModule(nn.Module(), args_graph)
+    str_key = _expression_structural_key(args_gm, str_a)
+    assert str_key is not None
+    assert _expression_structural_key(args_gm, str_b) == str_key
+    assert _expression_structural_key(args_gm, str_other) != str_key
+    cplx_key = _expression_structural_key(args_gm, cplx_a)
+    assert cplx_key is not None
+    assert _expression_structural_key(args_gm, cplx_b) == cplx_key
+    assert _expression_structural_key(args_gm, cplx_other) != cplx_key
+
+
 def test_dedupe_expression_cuts_respects_step_and_scene_mutation() -> None:
     def build(*, mutate_step: bool, mutate_scene: bool):
         scene_graph = fx.Graph()
@@ -1587,6 +1657,64 @@ def test_dedupe_expression_cuts_respects_step_and_scene_mutation() -> None:
     )
     assert kept == (0, 1)
     assert event is None
+
+
+def test_alias_source_nodes_walk_and_scene_taint_through_inplace_module() -> None:
+    root = nn.Module()
+    root.register_buffer("table", torch.tensor([0.1, 0.2]))
+    root.add_module("ident", nn.Identity())
+    root.add_module("proj", nn.Linear(4, 4))
+    graph = fx.Graph()
+    pos = graph.placeholder("pos")
+    table = graph.get_attr("table")
+    viewed = graph.call_function(torch.movedim, (pos, 0, 1))
+    left = graph.call_function(torch.movedim, (viewed, 0, 1))
+    right = graph.call_function(torch.movedim, (viewed, 0, 1))
+    diamond = graph.call_function(torch.ops.aten.expand_as.default, (left, right))
+    ident_node = graph.call_module("ident", (pos,))
+    proj_node = graph.call_module("proj", (pos,))
+    graph.output((diamond, ident_node, proj_node))
+    gm = fx.GraphModule(root, graph)
+    modules = dict(gm.named_modules())
+
+    # Leaves terminate the walk: a placeholder or get_attr source is its
+    # own sole alias source.
+    assert _alias_source_nodes(pos, modules) == {pos}
+    assert _alias_source_nodes(table, modules) == {table}
+    # A single alias-preserving view passes through to its input.
+    assert _alias_source_nodes(viewed, modules) == {viewed, pos}
+    # Diamond: both branches reach the shared view; the second visit is a
+    # no-op and the source set is exactly the shared ancestor chain.
+    assert _alias_source_nodes(diamond, modules) == {diamond, left, right, viewed, pos}
+    # An Identity module is transparent to the walk; any other module
+    # breaks it (its output does not share storage by construction here).
+    assert _alias_source_nodes(ident_node, modules) == {ident_node, pos}
+    assert _alias_source_nodes(proj_node, modules) == {proj_node}
+
+    # Scene taint: an in-place module taints its input and every alias
+    # source behind it, while a pure module taints nothing and an opaque
+    # (non-pure-type) module taints its input leaf.
+    class _OpaqueModule(nn.Module):
+        def forward(self, value: torch.Tensor) -> torch.Tensor:
+            return value
+
+    taint_root = nn.Module()
+    taint_root.add_module("relu_inplace", nn.ReLU(inplace=True))
+    taint_root.add_module("relu_pure", nn.ReLU(inplace=False))
+    taint_root.add_module("opaque", _OpaqueModule())
+    taint_graph = fx.Graph()
+    taint_pos = taint_graph.placeholder("pos")
+    taint_view = taint_graph.call_function(torch.movedim, (taint_pos, 0, 1))
+    inplace_out = taint_graph.call_module("relu_inplace", (taint_view,))
+    pure_out = taint_graph.call_module("relu_pure", (taint_pos,))
+    opaque_out = taint_graph.call_module("opaque", (taint_pos,))
+    taint_graph.output((inplace_out, pure_out, opaque_out))
+    taint_gm = fx.GraphModule(taint_root, taint_graph)
+    tainted = _scene_tainted_nodes(taint_gm)
+    assert tainted == {taint_view, taint_pos}
+    assert inplace_out not in tainted
+    assert pure_out not in tainted
+    assert opaque_out not in tainted
 
 
 def test_constant_tensor_key_distinguishes_dtype_and_shape_but_not_layout() -> None:
@@ -2228,6 +2356,114 @@ def test_dedupe_helper_single_node_output_and_structural_declines() -> None:
     ] == ["act", "cached_scene_0", "cached_scene_1"]
 
 
+def test_expression_dedupe_helper_output_shapes_and_arity_declines() -> None:
+    def build(
+        output_mode: str, step_cache_count: int, cache_count: int
+    ) -> tuple[fx.GraphModule, fx.GraphModule, tuple, fx.Node, fx.Node]:
+        scene_graph = fx.Graph()
+        scene_pos = scene_graph.placeholder("pos")
+        mul_a = scene_graph.call_function(torch.mul, (scene_pos, 0.1))
+        cos_a = scene_graph.call_function(torch.cos, (mul_a,))
+        mul_b = scene_graph.call_function(torch.mul, (scene_pos, 0.1))
+        cos_b = scene_graph.call_function(torch.cos, (mul_b,))
+        if output_mode == "unwrapped":
+            output_node = scene_graph.output(cos_a)
+        elif output_mode == "bare":
+            output_node = scene_graph.output((cos_a, cos_b))
+            output_node.args = (cos_a, cos_b)
+        else:
+            output_node = scene_graph.output((cos_a, cos_b))
+        scene_gm = fx.GraphModule(nn.Module(), scene_graph)
+        if output_mode == "no_output":
+            scene_gm.graph.erase_node(output_node)
+
+        step_graph = fx.Graph()
+        step_graph.placeholder("act")
+        cached = [
+            step_graph.placeholder(f"cached_scene_{idx}")
+            for idx in range(step_cache_count)
+        ]
+        step_graph.output(tuple(cached))
+        step_gm = fx.GraphModule(nn.Module(), step_graph)
+
+        values = torch.cos(torch.arange(8, dtype=torch.float32).reshape(2, 4) / 10)
+        cache = tuple(values.clone() for _ in range(cache_count))
+        return scene_gm, step_gm, cache, cos_a, cos_b
+
+    def output_args(scene_gm: fx.GraphModule) -> tuple:
+        return [
+            node for node in scene_gm.graph.nodes if node.op == "output"
+        ][0].args
+
+    # Step-placeholder count mismatch: the boundary surgery cannot run,
+    # so both identical cuts stay crossed; the correct-shape twin on
+    # fresh graphs dedupes them (2 -> 1).
+    scene_gm, step_gm, cache, cos_a, cos_b = build("wrapped", 1, 2)
+    kept, event = _dedupe_identical_expression_cuts(
+        scene_gm, step_gm, cache, varying_count=1
+    )
+    assert kept == (0, 1)
+    assert event is None
+    assert output_args(scene_gm) == ((cos_a, cos_b),)
+
+    scene_gm, step_gm, cache, cos_a, cos_b = build("wrapped", 2, 2)
+    kept, event = _dedupe_identical_expression_cuts(
+        scene_gm, step_gm, cache, varying_count=1
+    )
+    assert kept == (0,)
+    assert event is not None
+    assert event.rule_name == "identical_expression_cut"
+    assert event.nodes_before == 2
+    assert event.nodes_after == 1
+    assert event.bytes_delta == -32.0
+
+    # No scene output node at all: same structural decline, nothing moves.
+    scene_gm, step_gm, cache, _cos_a, _cos_b = build("no_output", 2, 2)
+    kept, event = _dedupe_identical_expression_cuts(
+        scene_gm, step_gm, cache, varying_count=1
+    )
+    assert kept == (0, 1)
+    assert event is None
+    assert [node for node in scene_gm.graph.nodes if node.op == "output"] == []
+
+    # Single unwrapped scene output: one cut has nothing to dedupe
+    # against, and the boundary is preserved exactly.
+    scene_gm, step_gm, cache, cos_a, _cos_b = build("unwrapped", 1, 1)
+    kept, event = _dedupe_identical_expression_cuts(
+        scene_gm, step_gm, cache, varying_count=1
+    )
+    assert kept == (0,)
+    assert event is None
+    assert output_args(scene_gm) == (cos_a,)
+    assert [
+        node.name for node in step_gm.graph.nodes if node.op == "placeholder"
+    ] == ["act", "cached_scene_0"]
+
+    # Bare multi-arg scene output (no wrapping tuple): structural
+    # decline even though the two producers are identical expressions.
+    scene_gm, step_gm, cache, cos_a, cos_b = build("bare", 2, 2)
+    kept, event = _dedupe_identical_expression_cuts(
+        scene_gm, step_gm, cache, varying_count=1
+    )
+    assert kept == (0, 1)
+    assert event is None
+    assert output_args(scene_gm) == (cos_a, cos_b)
+
+    # Arity mismatch isolated from the placeholder guard: the step graph
+    # carries three cache placeholders for a three-tensor cache list,
+    # but the scene emits only two cuts. Nothing is rewritten.
+    scene_gm, step_gm, cache, cos_a, cos_b = build("wrapped", 3, 3)
+    kept, event = _dedupe_identical_expression_cuts(
+        scene_gm, step_gm, cache, varying_count=1
+    )
+    assert kept == (0, 1, 2)
+    assert event is None
+    assert output_args(scene_gm) == ((cos_a, cos_b),)
+    assert [
+        node.name for node in step_gm.graph.nodes if node.op == "placeholder"
+    ] == ["act", "cached_scene_0", "cached_scene_1", "cached_scene_2"]
+
+
 def _promotion_fixture(
     *, mutated_first: bool = False
 ) -> tuple[fx.GraphModule, fx.GraphModule, tuple]:
@@ -2423,6 +2659,58 @@ def test_promote_helper_declines_when_crossed_would_be_empty() -> None:
     assert event is None
     assert promoted == ()
     assert dict(step_gm.named_buffers()) == {}
+
+
+def test_promote_helper_unwrapped_and_arity_shapes_decline() -> None:
+    # Single unwrapped scene output: the sole cut is a provable constant,
+    # but promoting it would leave the scene encoder with no outputs, so
+    # the boundary is preserved exactly and no buffer is registered.
+    root = nn.Module()
+    root.register_buffer("const_a", torch.tensor([1.0, 2.0]))
+    scene_graph = fx.Graph()
+    const_a = scene_graph.get_attr("const_a")
+    scene_graph.output(const_a)
+    scene_gm = fx.GraphModule(root, scene_graph)
+    step_graph = fx.Graph()
+    step_graph.placeholder("act")
+    unwrapped_cached = step_graph.placeholder("cached_scene_0")
+    step_graph.output((unwrapped_cached,))
+    step_gm = fx.GraphModule(nn.Module(), step_graph)
+    crossed, event, promoted = _promote_constant_cuts_to_step_initializers(
+        scene_gm, step_gm, (torch.tensor([1.0, 2.0]),), varying_count=1
+    )
+    assert crossed == (0,)
+    assert event is None
+    assert promoted == ()
+    assert dict(step_gm.named_buffers()) == {}
+    output_node = [node for node in scene_gm.graph.nodes if node.op == "output"][0]
+    assert output_node.args == (const_a,)
+
+    # Arity mismatch isolated from the placeholder guard: the step graph
+    # carries two cache placeholders for a two-tensor cache list (so the
+    # placeholder guard passes), but the scene emits three cuts. No
+    # buffer is registered and nothing moves.
+    scene_gm2, _fixture_step_gm, cache2 = _promotion_fixture()
+    step_graph2 = fx.Graph()
+    step_graph2.placeholder("act")
+    cached2 = [
+        step_graph2.placeholder(f"cached_scene_{idx}") for idx in range(2)
+    ]
+    step_graph2.output(tuple(cached2))
+    step_gm2 = fx.GraphModule(nn.Module(), step_graph2)
+    scene_outputs_before = [
+        node for node in scene_gm2.graph.nodes if node.op == "output"
+    ][0].args
+    crossed2, event2, promoted2 = _promote_constant_cuts_to_step_initializers(
+        scene_gm2, step_gm2, cache2[:2], varying_count=1
+    )
+    assert crossed2 == (0, 1)
+    assert event2 is None
+    assert promoted2 == ()
+    assert dict(step_gm2.named_buffers()) == {}
+    assert [
+        node for node in scene_gm2.graph.nodes if node.op == "output"
+    ][0].args == scene_outputs_before
 
 
 def test_promote_helper_uniquifies_buffer_name_on_collision() -> None:
