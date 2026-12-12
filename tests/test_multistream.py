@@ -14,6 +14,7 @@ import torch.nn.functional as F
 from markat.diagnostics.provenance import record_rewrites_from_events
 from markat.frontend.ingest import ingest_model
 from markat.frontend.metadata import propagate_metadata
+from markat.ir.canonicalize import canonicalize_graph
 from markat.ir.ops_registry import GRID_SAMPLE_TARGETS
 from markat.robotics.multistream import (
     _concrete_shape,
@@ -21,6 +22,9 @@ from markat.robotics.multistream import (
     _grid_sample_options,
     _hoist_pure_slice_extractions,
     _is_mutating_node,
+    _aten_stage_decline_reason,
+    _is_view_node,
+    _slice_chain_root,
     _zipper_stage_blocker,
     _sibling_slice_info,
     _target_op_name,
@@ -663,7 +667,8 @@ def test_stream_zipper_refuses_when_insertion_would_cross_a_consumer() -> None:
     with torch.no_grad():
         ref = gm(*inputs)
 
-    assert vectorize_isomorphic_streams(gm) == []
+    events = vectorize_isomorphic_streams(gm)
+    _assert_near_miss_diagnostic(events)
     relu_calls = [n for n in gm.graph.nodes if n.op == "call_function" and n.target is F.relu]
     assert len(relu_calls) == 2
     gm.graph.lint()
@@ -752,7 +757,8 @@ def test_grid_sample_refuses_when_insertion_would_cross_a_consumer() -> None:
         torch.rand(2, 5, 6, 2) * 2 - 1,
     ]
     propagate_metadata(gm, tuple(inputs))
-    assert vectorize_isomorphic_streams(gm) == []
+    events = vectorize_isomorphic_streams(gm)
+    _assert_near_miss_diagnostic(events)
     assert len(_grid_sample_calls(gm)) == 2
 
 
@@ -1024,6 +1030,18 @@ def _submodule_declines(gm: fx.GraphModule) -> list[str]:
     return list(gm.meta.get("markat_multistream_submodule_declines", []))
 
 
+def _assert_near_miss_diagnostic(events: list) -> None:
+    # MKT-1335: a target-less diagnostic event (empty rewrite_id) so the
+    # bisector never collects it as a disableable applied item.
+    assert [event.rule_name for event in events] == [
+        "near_miss_stream_batching_not_applied"
+    ]
+    assert events[0].phase == "multistream_diagnostics"
+    assert events[0].rewrite_id == ""
+    assert events[0].target_nodes == ()
+    assert "no streams batched" in events[0].description
+
+
 def _ingested_leaf_scene(model: nn.Module, example: torch.Tensor) -> fx.GraphModule:
     gm = ingest_model(model.eval(), example_inputs=(example,))
     propagate_metadata(gm, (example,))
@@ -1232,7 +1250,7 @@ def test_submodule_streams_decline_separate_instances() -> None:
     with torch.no_grad():
         ref = gm(example)
     events = vectorize_isomorphic_streams(gm)
-    assert events == []
+    _assert_near_miss_diagnostic(events)
     assert len(_tower_calls(gm, "t0")) == 1
     assert len(_tower_calls(gm, "t1")) == 1
     assert len(_tower_calls(gm, "t2")) == 1
@@ -1262,7 +1280,7 @@ def test_submodule_streams_decline_non_sibling_inputs() -> None:
     gm = ingest_model(Scene().eval(), example_inputs=(example_a, example_b))
     propagate_metadata(gm, (example_a, example_b))
     events = vectorize_isomorphic_streams(gm)
-    assert events == []
+    _assert_near_miss_diagnostic(events)
     assert len(_tower_calls(gm)) == 2
     declines = _submodule_declines(gm)
     assert any("not sibling slices of one stacked tensor" in d for d in declines)
@@ -1284,7 +1302,7 @@ def test_submodule_streams_decline_incomplete_camera_set() -> None:
     with torch.no_grad():
         ref = gm(example)
     events = vectorize_isomorphic_streams(gm)
-    assert events == []
+    _assert_near_miss_diagnostic(events)
     assert len(_tower_calls(gm)) == 2
     declines = _submodule_declines(gm)
     assert any("incomplete camera set" in d for d in declines)
@@ -1308,7 +1326,7 @@ def test_submodule_streams_decline_different_stacked_sources() -> None:
     gm = ingest_model(Scene().eval(), example_inputs=(example_x, example_y))
     propagate_metadata(gm, (example_x, example_y))
     events = vectorize_isomorphic_streams(gm)
-    assert events == []
+    _assert_near_miss_diagnostic(events)
     assert len(_tower_calls(gm)) == 2
     assert any("one stacked source" in d for d in _submodule_declines(gm))
 
@@ -1339,7 +1357,7 @@ def test_submodule_streams_decline_different_stack_dims() -> None:
     example = torch.randn(3, 3, 8)
     gm = _ingested_leaf_scene(Scene(), example)
     events = vectorize_isomorphic_streams(gm)
-    assert events == []
+    _assert_near_miss_diagnostic(events)
     assert len(_tower_calls(gm)) == 2
     assert any("one stacked source" in d for d in _submodule_declines(gm))
 
@@ -1359,7 +1377,7 @@ def test_submodule_streams_decline_shared_slice_input() -> None:
     example = torch.randn(2, 3, 3, 8, 8)
     gm = _ingested_leaf_scene(Scene(), example)
     events = vectorize_isomorphic_streams(gm)
-    assert events == []
+    _assert_near_miss_diagnostic(events)
     assert len(_tower_calls(gm)) == 2
     assert any("share an input" in d for d in _submodule_declines(gm))
 
@@ -1380,7 +1398,7 @@ def test_submodule_streams_decline_training_rng_tower() -> None:
     gm.tower.train()
     node_count = len(list(gm.graph.nodes))
     events = vectorize_isomorphic_streams(gm)
-    assert events == []
+    _assert_near_miss_diagnostic(events)
     assert len(_tower_calls(gm)) == 2
     assert len(list(gm.graph.nodes)) == node_count
     declines = _submodule_declines(gm)
@@ -1412,7 +1430,7 @@ def test_submodule_streams_decline_training_tower() -> None:
     gm = _ingested_leaf_scene(Scene(), example)
     gm.tower.train()
     events = vectorize_isomorphic_streams(gm)
-    assert events == []
+    _assert_near_miss_diagnostic(events)
     assert len(_tower_calls(gm)) == 2
     assert any("training-mode submodule" in d for d in _submodule_declines(gm))
 
@@ -1432,7 +1450,7 @@ def test_submodule_streams_decline_hooked_tower() -> None:
     gm = _ingested_leaf_scene(Scene(), example)
     gm.tower.register_forward_hook(lambda module, args, output: output)
     events = vectorize_isomorphic_streams(gm)
-    assert events == []
+    _assert_near_miss_diagnostic(events)
     assert len(_tower_calls(gm)) == 2
     assert any("forward hooks" in d for d in _submodule_declines(gm))
 
@@ -1465,7 +1483,7 @@ def test_submodule_streams_decline_live_source_mutation() -> None:
     with torch.no_grad():
         ref = gm(example.clone())
     events = vectorize_isomorphic_streams(gm)
-    assert events == []
+    _assert_near_miss_diagnostic(events)
     assert len(_tower_calls(gm)) == 2
     declines = _submodule_declines(gm)
     assert any("in-place mutation of the stacked source" in d for d in declines)
@@ -1525,7 +1543,7 @@ def test_submodule_streams_decline_forward_pre_hooked_tower() -> None:
     gm = _ingested_leaf_scene(Scene(), example)
     gm.tower.register_forward_pre_hook(lambda module, args: args)
     events = vectorize_isomorphic_streams(gm)
-    assert events == []
+    _assert_near_miss_diagnostic(events)
     assert len(_tower_calls(gm)) == 2
     assert any("forward pre-hooks" in d for d in _submodule_declines(gm))
 
@@ -1743,7 +1761,7 @@ def test_submodule_streams_decline_dependent_calls() -> None:
     # The tower submodule is an eval-mode leaf here; the refusal must come
     # from the dependency between the two calls, not from the purity audit.
     events = vectorize_isomorphic_streams(gm)
-    assert events == []
+    _assert_near_miss_diagnostic(events)
     assert any("dependent" in d for d in _submodule_declines(gm))
 
 
@@ -1771,7 +1789,7 @@ def test_submodule_streams_decline_slice_shape_mismatch() -> None:
         node.meta["markat_shape"] = (2, 16)
         node.meta["markat_dtype"] = torch.float32
     events = vectorize_isomorphic_streams(gm)
-    assert events == []
+    _assert_near_miss_diagnostic(events)
     assert any("does not match" in d for d in _submodule_declines(gm))
 
 
@@ -2155,7 +2173,7 @@ def test_zipper_declines_hooked_stage_module() -> None:
 
     gm.conv.register_forward_hook(counting_hook)
     events = vectorize_isomorphic_streams(gm)
-    assert events == []
+    _assert_near_miss_diagnostic(events)
     assert len(_stage_module_calls(gm, "conv")) == 2
     assert any("forward hooks" in d for d in _submodule_declines(gm))
     hook_calls.clear()
@@ -2374,7 +2392,7 @@ def test_zipper_declines_training_batchnorm_streams() -> None:
     with torch.no_grad():
         ref = gm(a.clone(), b.clone())
     events = vectorize_isomorphic_streams(gm)
-    assert events == []
+    _assert_near_miss_diagnostic(events)
     assert len(_stage_module_calls(gm, "bn")) == 2
     assert any("batch-norm" in d.lower() for d in _submodule_declines(gm))
     with torch.no_grad():
@@ -2439,3 +2457,844 @@ def test_hoist_skips_duplicate_slice_indices() -> None:
     gm.graph.lint()
 
 
+
+
+
+
+# ---------------------------------------------------------------------------
+# MKT-1335 (#256 slice 3): ATen spellings from the export frontend +
+# near-miss diagnostics. Census (torch 2.13.0+cpu): the auto/fx frontends
+# emit getitem/select/narrow+squeeze extracts and call_module stages,
+# while torch.export / ExportedProgram ingest emits aten.select.int for
+# ``images[:, i]``, aten.narrow.default + aten.squeeze.dim for
+# narrow+squeeze, aten.slice.Tensor + aten.squeeze.dim for
+# ``images[:, i:i+1].squeeze(...)``, and decomposed aten stages
+# (conv2d / group_norm / relu / flatten.using_ints / linear). The shipped
+# simplifier canonicalizes only flatten before multistream, so the ATen
+# forms reach the zipper unchanged.
+# ---------------------------------------------------------------------------
+
+
+def _aten_op(name: str, overload: str):
+    return getattr(getattr(torch.ops.aten, name), overload)
+
+
+def _aten_calls(gm: fx.GraphModule, name: str, overload: str) -> list[fx.Node]:
+    target = _aten_op(name, overload)
+    return [n for n in gm.graph.nodes if n.op == "call_function" and n.target is target]
+
+
+def _exported_scene_gm(model: nn.Module, example: torch.Tensor) -> fx.GraphModule:
+    gm = ingest_model(
+        model.eval(), example_inputs=(example.clone(),), frontend="export"
+    )
+    propagate_metadata(gm, (example.clone(),))
+    return gm
+
+
+def test_sibling_slice_info_accepts_aten_forms() -> None:
+    _, x, node = _manual_slice_graph(
+        lambda g, x: g.call_function(_aten_op("select", "int"), (x, 1, 2))
+    )
+    assert _sibling_slice_info(node) == (x, 1, 2)
+
+    _, x, node = _manual_slice_graph(
+        lambda g, x: g.call_function(_aten_op("select", "int"), (x, -4, -1))
+    )
+    assert _sibling_slice_info(node) == (x, 1, 2)
+
+    def aten_narrow_squeeze(g: fx.Graph, x: fx.Node) -> fx.Node:
+        narrow = g.call_function(_aten_op("narrow", "default"), (x, 1, 0, 1))
+        return g.call_function(_aten_op("squeeze", "dim"), (narrow, 1))
+
+    _, x, node = _manual_slice_graph(aten_narrow_squeeze)
+    assert _sibling_slice_info(node) == (x, 1, 0)
+
+    def aten_slice_squeeze(g: fx.Graph, x: fx.Node) -> fx.Node:
+        sliced = g.call_function(_aten_op("slice", "Tensor"), (x, 1, 1, 2))
+        return g.call_function(_aten_op("squeeze", "dim"), (sliced, 1))
+
+    _, x, node = _manual_slice_graph(aten_slice_squeeze)
+    assert _sibling_slice_info(node) == (x, 1, 1)
+
+    def aten_slice_squeeze_step1(g: fx.Graph, x: fx.Node) -> fx.Node:
+        sliced = g.call_function(_aten_op("slice", "Tensor"), (x, 1, 2, 3, 1))
+        return g.call_function(_aten_op("squeeze", "dim"), (sliced, 1))
+
+    _, x, node = _manual_slice_graph(aten_slice_squeeze_step1)
+    assert _sibling_slice_info(node) == (x, 1, 2)
+
+    def aten_squeeze_dims(g: fx.Graph, x: fx.Node) -> fx.Node:
+        narrow = g.call_function(_aten_op("narrow", "default"), (x, 1, 2, 1))
+        return g.call_function(_aten_op("squeeze", "dims"), (narrow, [1]))
+
+    _, x, node = _manual_slice_graph(aten_squeeze_dims)
+    assert _sibling_slice_info(node) == (x, 1, 2)
+
+    def cross_dialect(g: fx.Graph, x: fx.Node) -> fx.Node:
+        narrow = g.call_function(torch.narrow, (x, 1, 0, 1))
+        return g.call_function(_aten_op("squeeze", "dim"), (narrow, 1))
+
+    _, x, node = _manual_slice_graph(cross_dialect)
+    assert _sibling_slice_info(node) == (x, 1, 0)
+
+    # ATen views alias the stacked storage for the mutation-window scan.
+    assert _is_view_node(node.args[0])
+    _, _, sel = _manual_slice_graph(
+        lambda g, x: g.call_function(_aten_op("select", "int"), (x, 1, 0))
+    )
+    assert _is_view_node(sel)
+
+
+def test_sibling_slice_info_rejects_non_aten_forms() -> None:
+    def step2_slice_squeeze(g: fx.Graph, x: fx.Node) -> fx.Node:
+        sliced = g.call_function(_aten_op("slice", "Tensor"), (x, 1, 0, 2, 2))
+        return g.call_function(_aten_op("squeeze", "dim"), (sliced, 1))
+
+    def length2_slice_squeeze(g: fx.Graph, x: fx.Node) -> fx.Node:
+        sliced = g.call_function(_aten_op("slice", "Tensor"), (x, 1, 0, 2))
+        return g.call_function(_aten_op("squeeze", "dim"), (sliced, 1))
+
+    def multi_dim_squeeze_dims(g: fx.Graph, x: fx.Node) -> fx.Node:
+        narrow = g.call_function(_aten_op("narrow", "default"), (x, 1, 0, 1))
+        return g.call_function(_aten_op("squeeze", "dims"), (narrow, [1, 2]))
+
+    def plain_squeeze_default(g: fx.Graph, x: fx.Node) -> fx.Node:
+        narrow = g.call_function(_aten_op("narrow", "default"), (x, 1, 0, 1))
+        return g.call_function(_aten_op("squeeze", "default"), (narrow,))
+
+    def open_ended_slice_squeeze(g: fx.Graph, x: fx.Node) -> fx.Node:
+        sliced = g.call_function(_aten_op("slice", "Tensor"), (x, 1, 0, None))
+        return g.call_function(_aten_op("squeeze", "dim"), (sliced, 1))
+
+    builders = [
+        step2_slice_squeeze,
+        length2_slice_squeeze,
+        multi_dim_squeeze_dims,
+        plain_squeeze_default,
+        open_ended_slice_squeeze,
+        lambda g, x: g.call_function(_aten_op("select", "int"), (x, 1, 9)),
+        lambda g, x: g.call_function(_aten_op("select", "int"), (x, 9, 0)),
+    ]
+    for build in builders:
+        _, _, node = _manual_slice_graph(build)
+        assert _sibling_slice_info(node) is None
+
+    # aten.narrow.Tensor takes its start as a tensor node, not an int index.
+    root = nn.Module()
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    x.meta["markat_shape"] = (2, 3, 3, 8, 8)
+    x.meta["markat_dtype"] = torch.float32
+    start = graph.placeholder("start")
+    narrow = graph.call_function(_aten_op("narrow", "Tensor"), (x, 1, start, 1))
+    node = graph.call_function(_aten_op("squeeze", "dim"), (narrow, 1))
+    graph.output(node)
+    fx.GraphModule(root, graph)
+    assert _sibling_slice_info(node) is None
+
+
+def test_vectorize_export_frontend_decomposed_tower_streams() -> None:
+    torch.manual_seed(1335)
+
+    class Scene(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.tower = _PlainVisionTower()
+
+        def forward(self, images: torch.Tensor) -> torch.Tensor:
+            return (
+                self.tower(images[:, 0])
+                + self.tower(images[:, 1])
+                + self.tower(images[:, 2])
+            )
+
+    example = torch.randn(2, 3, 3, 8, 8)
+    gm = _exported_scene_gm(Scene(), example)
+    # Census pin: export spellings reach multistream untouched.
+    assert len(_aten_calls(gm, "select", "int")) == 3
+    assert len(_aten_calls(gm, "conv2d", "default")) == 3
+    assert len(_aten_calls(gm, "group_norm", "default")) == 3
+    assert len(_aten_calls(gm, "relu", "default")) == 3
+    assert len(_aten_calls(gm, "flatten", "using_ints")) == 3
+    assert len(_aten_calls(gm, "linear", "default")) == 3
+    assert _stage_module_calls(gm, "tower.conv") == []
+    snapshot = _state_dict_snapshot(gm)
+    with torch.no_grad():
+        ref = gm(example.clone())
+
+    events = vectorize_isomorphic_streams(gm)
+
+    assert [event.rule_name for event in events] == [
+        "isomorphic_stream_batch_vectorization"
+    ]
+    assert "streams=[3]" in events[0].description
+    assert len(_aten_calls(gm, "conv2d", "default")) == 1
+    assert len(_aten_calls(gm, "group_norm", "default")) == 1
+    assert len(_aten_calls(gm, "relu", "default")) == 1
+    assert len(_aten_calls(gm, "flatten", "using_ints")) == 1
+    assert len(_aten_calls(gm, "linear", "default")) == 1
+    assert _aten_calls(gm, "conv2d", "default")[0].meta["markat_shape"] == (
+        6,
+        8,
+        8,
+        8,
+    )
+    assert _aten_calls(gm, "linear", "default")[0].meta["markat_shape"] == (6, 16)
+    # Hoisted recreation keeps the ATen spelling, contiguous after the source.
+    nodes = list(gm.graph.nodes)
+    placeholder_idx = next(i for i, n in enumerate(nodes) if n.op == "placeholder")
+    hoisted = []
+    for n in nodes:
+        info = _sibling_slice_info(n)
+        if info is not None and info[0].op == "placeholder":
+            hoisted.append(n)
+    assert [nodes.index(n) for n in hoisted] == [
+        placeholder_idx + 1,
+        placeholder_idx + 2,
+        placeholder_idx + 3,
+    ]
+    assert all(n.target is _aten_op("select", "int") for n in hoisted)
+    with torch.no_grad():
+        out = gm(example.clone())
+    assert out.shape == (2, 16)
+    assert out.dtype == torch.float32
+    torch.testing.assert_close(out, ref, atol=1e-5, rtol=1e-5)
+    _assert_state_dict_unchanged(gm, snapshot)
+    gm.graph.lint()
+
+
+def test_vectorize_export_frontend_tower_after_canonicalize() -> None:
+    # Shipped simplifier order: canonicalize_graph (aten flatten ->
+    # torch.flatten) runs before multistream.
+    torch.manual_seed(1351)
+
+    class Scene(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.tower = _PlainVisionTower()
+
+        def forward(self, images: torch.Tensor) -> torch.Tensor:
+            return (
+                self.tower(images[:, 0])
+                + self.tower(images[:, 1])
+                + self.tower(images[:, 2])
+            )
+
+    example = torch.randn(2, 3, 3, 8, 8)
+    gm = _exported_scene_gm(Scene(), example)
+    canonicalize_graph(gm)
+    assert len(_aten_calls(gm, "flatten", "using_ints")) == 0
+    with torch.no_grad():
+        ref = gm(example.clone())
+
+    events = vectorize_isomorphic_streams(gm)
+
+    assert [event.rule_name for event in events] == [
+        "isomorphic_stream_batch_vectorization"
+    ]
+    assert len(_aten_calls(gm, "conv2d", "default")) == 1
+    assert len(_aten_calls(gm, "linear", "default")) == 1
+    flatten_calls = [
+        n
+        for n in gm.graph.nodes
+        if n.op == "call_function" and n.target is torch.flatten
+    ]
+    assert len(flatten_calls) == 1
+    with torch.no_grad():
+        torch.testing.assert_close(gm(example.clone()), ref, atol=1e-5, rtol=1e-5)
+    gm.graph.lint()
+
+
+def test_vectorize_export_frontend_narrow_squeeze_tower() -> None:
+    torch.manual_seed(1352)
+
+    class Scene(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.tower = _PlainVisionTower()
+
+        def forward(self, images: torch.Tensor) -> torch.Tensor:
+            return (
+                self.tower(torch.narrow(images, 1, 0, 1).squeeze(1))
+                + self.tower(torch.narrow(images, 1, 1, 1).squeeze(1))
+                + self.tower(torch.narrow(images, 1, 2, 1).squeeze(1))
+            )
+
+    example = torch.randn(2, 3, 3, 8, 8)
+    gm = _exported_scene_gm(Scene(), example)
+    assert len(_aten_calls(gm, "narrow", "default")) == 3
+    assert len(_aten_calls(gm, "squeeze", "dim")) == 3
+    assert len(_aten_calls(gm, "conv2d", "default")) == 3
+    with torch.no_grad():
+        ref = gm(example.clone())
+
+    events = vectorize_isomorphic_streams(gm)
+
+    assert [event.rule_name for event in events] == [
+        "isomorphic_stream_batch_vectorization"
+    ]
+    assert len(_aten_calls(gm, "conv2d", "default")) == 1
+    assert len(_aten_calls(gm, "linear", "default")) == 1
+    with torch.no_grad():
+        torch.testing.assert_close(gm(example.clone()), ref, atol=1e-5, rtol=1e-5)
+    gm.graph.lint()
+
+
+def test_vectorize_export_frontend_slice_squeeze_tower() -> None:
+    torch.manual_seed(1353)
+
+    class Scene(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.tower = _PlainVisionTower()
+
+        def forward(self, images: torch.Tensor) -> torch.Tensor:
+            return (
+                self.tower(images[:, 0:1].squeeze(1))
+                + self.tower(images[:, 1:2].squeeze(1))
+                + self.tower(images[:, 2:3].squeeze(1))
+            )
+
+    example = torch.randn(2, 3, 3, 8, 8)
+    gm = _exported_scene_gm(Scene(), example)
+    assert len(_aten_calls(gm, "slice", "Tensor")) == 3
+    assert len(_aten_calls(gm, "squeeze", "dim")) == 3
+    assert len(_aten_calls(gm, "conv2d", "default")) == 3
+    with torch.no_grad():
+        ref = gm(example.clone())
+
+    events = vectorize_isomorphic_streams(gm)
+
+    assert [event.rule_name for event in events] == [
+        "isomorphic_stream_batch_vectorization"
+    ]
+    assert len(_aten_calls(gm, "conv2d", "default")) == 1
+    assert len(_aten_calls(gm, "linear", "default")) == 1
+    with torch.no_grad():
+        torch.testing.assert_close(gm(example.clone()), ref, atol=1e-5, rtol=1e-5)
+    gm.graph.lint()
+
+
+def _manual_aten_conv_scene() -> tuple[fx.GraphModule, torch.Tensor]:
+    # Slices extracted first, then a live aten.mul_.Tensor zeroes the
+    # shared storage before the conv stages read the slice views.
+    torch.manual_seed(1354)
+    root = nn.Module()
+    root.register_buffer("w", torch.randn(8, 3, 3, 3))
+    root.register_buffer("b", torch.randn(8))
+    graph = fx.Graph()
+    w = graph.get_attr("w")
+    b = graph.get_attr("b")
+    x = graph.placeholder("x")
+    x.meta["markat_shape"] = (2, 3, 3, 8, 8)
+    x.meta["markat_dtype"] = torch.float32
+    selects = []
+    for idx in range(3):
+        sel = graph.call_function(_aten_op("select", "int"), (x, 1, idx))
+        sel.meta["markat_shape"] = (2, 3, 8, 8)
+        sel.meta["markat_dtype"] = torch.float32
+        selects.append(sel)
+    mul = graph.call_function(_aten_op("mul_", "Tensor"), (x, 0))
+    mul.meta["markat_shape"] = (2, 3, 3, 8, 8)
+    mul.meta["markat_dtype"] = torch.float32
+    convs = []
+    for sel in selects:
+        conv = graph.call_function(
+            _aten_op("conv2d", "default"), (sel, w, b, [1, 1], [1, 1])
+        )
+        conv.meta["markat_shape"] = (2, 8, 8, 8)
+        conv.meta["markat_dtype"] = torch.float32
+        convs.append(conv)
+    add = graph.call_function(operator.add, (convs[0], convs[1]))
+    add.meta["markat_shape"] = (2, 8, 8, 8)
+    add.meta["markat_dtype"] = torch.float32
+    graph.output((add, convs[2], mul))
+    gm = fx.GraphModule(root, graph)
+    return gm, torch.randn(2, 3, 3, 8, 8)
+
+
+def test_aten_tower_declines_live_mutation_before_stages() -> None:
+    gm, example = _manual_aten_conv_scene()
+    assert _is_view_node(_aten_calls(gm, "select", "int")[0])
+    with torch.no_grad():
+        ref = gm(example.clone())
+
+    events = vectorize_isomorphic_streams(gm)
+
+    _assert_near_miss_diagnostic(events)
+    assert "in-place mutation" in events[0].description
+    assert len(_aten_calls(gm, "conv2d", "default")) == 3
+    assert any(
+        "in-place mutation of the stacked source" in d
+        for d in _submodule_declines(gm)
+    )
+    with torch.no_grad():
+        out = gm(example.clone())
+    for expected, actual in zip(ref, out):
+        assert torch.equal(actual, expected)
+    gm.graph.lint()
+
+
+def test_unbind_streams_emit_insertion_diagnostic() -> None:
+    # Manual ATen graph (deterministic order): aten.unbind.int + getitem
+    # extracts are not recognized sibling slices, so no hoist groups them;
+    # the early consumer of conv0 sits before the last getitem, closing
+    # the zipper insertion window. The decline surfaces as a diagnostic.
+    torch.manual_seed(1355)
+    root = nn.Module()
+    root.register_buffer("w", torch.randn(8, 3, 3, 3))
+    root.register_buffer("b", torch.randn(8))
+    graph = fx.Graph()
+    w = graph.get_attr("w")
+    b = graph.get_attr("b")
+    x = graph.placeholder("x")
+    x.meta["markat_shape"] = (2, 3, 3, 8, 8)
+    x.meta["markat_dtype"] = torch.float32
+    unbind = graph.call_function(_aten_op("unbind", "int"), (x, 1))
+    unbind.meta["markat_shape"] = (2, 3, 3, 8, 8)
+    unbind.meta["markat_dtype"] = torch.float32
+    convs = []
+    early = None
+    for idx in range(3):
+        part = graph.call_function(operator.getitem, (unbind, idx))
+        part.meta["markat_shape"] = (2, 3, 8, 8)
+        part.meta["markat_dtype"] = torch.float32
+        conv = graph.call_function(
+            _aten_op("conv2d", "default"), (part, w, b, [1, 1], [1, 1])
+        )
+        conv.meta["markat_shape"] = (2, 8, 8, 8)
+        conv.meta["markat_dtype"] = torch.float32
+        convs.append(conv)
+        if idx == 0:
+            early = graph.call_function(
+                _aten_op("mul", "Scalar"), (conv, 2.0)
+            )
+            early.meta["markat_shape"] = (2, 8, 8, 8)
+            early.meta["markat_dtype"] = torch.float32
+    add = graph.call_function(operator.add, (early, convs[1]))
+    add.meta["markat_shape"] = (2, 8, 8, 8)
+    add.meta["markat_dtype"] = torch.float32
+    total = graph.call_function(operator.add, (add, convs[2]))
+    total.meta["markat_shape"] = (2, 8, 8, 8)
+    total.meta["markat_dtype"] = torch.float32
+    graph.output(total)
+    gm = fx.GraphModule(root, graph)
+    example = torch.randn(2, 3, 3, 8, 8)
+    with torch.no_grad():
+        ref = gm(example.clone())
+
+    events = vectorize_isomorphic_streams(gm)
+
+    _assert_near_miss_diagnostic(events)
+    assert "insertion" in events[0].description
+    assert len(_aten_calls(gm, "conv2d", "default")) == 3
+    with torch.no_grad():
+        torch.testing.assert_close(gm(example.clone()), ref, atol=1e-5, rtol=1e-5)
+    gm.graph.lint()
+
+
+def test_aten_declined_stage_forms_emit_diagnostic() -> None:
+    # Training-mode aten.batch_norm: packing would compute joint batch
+    # statistics over the packed batch, so the form declines (recorded).
+    torch.manual_seed(1356)
+    root = nn.Module()
+    for name in ("weight", "bias", "running_mean", "running_var"):
+        root.register_buffer(
+            name, torch.randn(3).abs() + 0.5 if name == "running_var" else torch.randn(3)
+        )
+    graph = fx.Graph()
+    params = [
+        graph.get_attr(name)
+        for name in ("weight", "bias", "running_mean", "running_var")
+    ]
+    a = graph.placeholder("inp_a")
+    bnode = graph.placeholder("inp_b")
+    outs = []
+    for inp in (a, bnode):
+        inp.meta["markat_shape"] = (2, 3, 8, 8)
+        inp.meta["markat_dtype"] = torch.float32
+        bn = graph.call_function(
+            _aten_op("batch_norm", "default"),
+            (inp, *params, True, 0.1, 1e-5, True),
+        )
+        bn.meta["markat_shape"] = (2, 3, 8, 8)
+        bn.meta["markat_dtype"] = torch.float32
+        outs.append(bn)
+    graph.output(graph.call_function(operator.add, tuple(outs)))
+    gm = fx.GraphModule(root, graph)
+    inputs = (torch.randn(2, 3, 8, 8), torch.randn(2, 3, 8, 8))
+    with torch.no_grad():
+        ref = gm(*inputs)
+
+    events = vectorize_isomorphic_streams(gm)
+
+    _assert_near_miss_diagnostic(events)
+    assert "batch_norm" in events[0].description
+    assert "training" in events[0].description
+    assert len(_aten_calls(gm, "batch_norm", "default")) == 2
+    with torch.no_grad():
+        torch.testing.assert_close(gm(*inputs), ref, atol=1e-5, rtol=1e-5)
+
+    # aten.native_batch_norm returns a tuple; it is not a zipper stage.
+    root2 = nn.Module()
+    for name in ("weight", "bias", "running_mean", "running_var"):
+        root2.register_buffer(
+            name, torch.randn(3).abs() + 0.5 if name == "running_var" else torch.randn(3)
+        )
+    graph2 = fx.Graph()
+    params2 = [
+        graph2.get_attr(name)
+        for name in ("weight", "bias", "running_mean", "running_var")
+    ]
+    a2 = graph2.placeholder("inp_a")
+    b2 = graph2.placeholder("inp_b")
+    items = []
+    for inp in (a2, b2):
+        inp.meta["markat_shape"] = (2, 3, 8, 8)
+        inp.meta["markat_dtype"] = torch.float32
+        native = graph2.call_function(
+            _aten_op("native_batch_norm", "default"),
+            (inp, *params2, False, 0.1, 1e-5),
+        )
+        native.meta["markat_shape"] = (2, 3, 8, 8)
+        native.meta["markat_dtype"] = torch.float32
+        item = graph2.call_function(operator.getitem, (native, 0))
+        item.meta["markat_shape"] = (2, 3, 8, 8)
+        item.meta["markat_dtype"] = torch.float32
+        items.append(item)
+    graph2.output(graph2.call_function(operator.add, tuple(items)))
+    gm2 = fx.GraphModule(root2, graph2)
+    with torch.no_grad():
+        ref2 = gm2(*inputs)
+
+    events2 = vectorize_isomorphic_streams(gm2)
+
+    _assert_near_miss_diagnostic(events2)
+    assert "native_batch_norm" in events2[0].description
+    assert len(_aten_calls(gm2, "native_batch_norm", "default")) == 2
+    with torch.no_grad():
+        torch.testing.assert_close(gm2(*inputs), ref2, atol=1e-5, rtol=1e-5)
+    gm2.graph.lint()
+
+
+def test_same_target_batch_suppresses_distinct_target_diagnostic() -> None:
+    # The distinct-target cluster declines (recorded) but the same-target
+    # pair batches, so no diagnostic fires.
+    torch.manual_seed(1357)
+
+    class Scene(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.t0 = _LeafVisionTower()
+            self.t1 = _LeafVisionTower()
+
+        def forward(self, images: torch.Tensor) -> torch.Tensor:
+            return (
+                self.t0(images[:, 0])
+                + self.t0(images[:, 1])
+                + self.t1(images[:, 0])
+            )
+
+    example = torch.randn(2, 2, 3, 8, 8)
+    gm = _ingested_leaf_scene(Scene(), example)
+    with torch.no_grad():
+        ref = gm(example.clone())
+
+    events = vectorize_isomorphic_streams(gm)
+
+    assert [event.rule_name for event in events] == [
+        "isomorphic_submodule_stream_batching"
+    ]
+    assert any(
+        "distinct submodule targets" in d for d in _submodule_declines(gm)
+    )
+    assert len(_tower_calls(gm, "t0")) == 1
+    assert len(_tower_calls(gm, "t1")) == 1
+    with torch.no_grad():
+        torch.testing.assert_close(gm(example.clone()), ref, atol=1e-5, rtol=1e-5)
+    gm.graph.lint()
+
+
+def test_layout_plumbing_repeats_do_not_emit_diagnostic() -> None:
+    # Repeated reshape plumbing over split pieces of one tensor is not a
+    # stream stage: no diagnostic fires (corpus-pinned behavior).
+    class ReshapePlumbing(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            parts = torch.split(x, [2, 2], dim=0)
+            return parts[0].reshape(2, 16) + parts[1].reshape(2, 16)
+
+    gm = fx.symbolic_trace(ReshapePlumbing().eval())
+    propagate_metadata(gm, (torch.randn(4, 16),))
+    assert vectorize_isomorphic_streams(gm) == []
+
+
+def _manual_two_input_graph(build, buffers: dict[str, torch.Tensor]):
+    root = nn.Module()
+    for name, tensor in buffers.items():
+        root.register_buffer(name, tensor)
+    graph = fx.Graph()
+    params = {name: graph.get_attr(name) for name in buffers}
+    a = graph.placeholder("inp_a")
+    bnode = graph.placeholder("inp_b")
+    outs = []
+    for inp in (a, bnode):
+        inp.meta["markat_shape"] = (2, 3, 8, 8)
+        inp.meta["markat_dtype"] = torch.float32
+        outs.append(build(graph, inp, params))
+    graph.output(graph.call_function(operator.add, tuple(outs)))
+    return fx.GraphModule(root, graph)
+
+
+def test_aten_flatten_batch_dim_declines_with_diagnostic() -> None:
+    def build(graph, inp, _params):
+        flat = graph.call_function(
+            _aten_op("flatten", "using_ints"), (inp, 0)
+        )
+        flat.meta["markat_shape"] = (6, 8, 8)
+        flat.meta["markat_dtype"] = torch.float32
+        return flat
+
+    gm = _manual_two_input_graph(build, {})
+    events = vectorize_isomorphic_streams(gm)
+    _assert_near_miss_diagnostic(events)
+    assert "flatten" in events[0].description
+    assert len(_aten_calls(gm, "flatten", "using_ints")) == 2
+
+
+def test_aten_instance_norm_running_stats_declines_with_diagnostic() -> None:
+    def build(graph, inp, params):
+        node = graph.call_function(
+            _aten_op("instance_norm", "default"),
+            (inp, params["weight"], params["bias"], params["running_mean"], params["running_var"], True, 0.1, 1e-5, True),
+        )
+        node.meta["markat_shape"] = (2, 3, 8, 8)
+        node.meta["markat_dtype"] = torch.float32
+        return node
+
+    buffers = {
+        "weight": torch.randn(3),
+        "bias": torch.randn(3),
+        "running_mean": torch.randn(3),
+        "running_var": torch.randn(3).abs() + 0.5,
+    }
+    gm = _manual_two_input_graph(build, buffers)
+    inputs = (torch.randn(2, 3, 8, 8), torch.randn(2, 3, 8, 8))
+    with torch.no_grad():
+        ref = gm(*inputs)
+    events = vectorize_isomorphic_streams(gm)
+    _assert_near_miss_diagnostic(events)
+    assert "instance_norm" in events[0].description
+    assert len(_aten_calls(gm, "instance_norm", "default")) == 2
+    with torch.no_grad():
+        torch.testing.assert_close(gm(*inputs), ref, atol=1e-5, rtol=1e-5)
+
+
+def test_aten_maxpool_indices_declines_with_diagnostic() -> None:
+    def build(graph, inp, _params):
+        pooled = graph.call_function(
+            _aten_op("max_pool2d", "default"),
+            (inp, [2, 2], [], 0, 1, False),
+            {"return_indices": True},
+        )
+        pooled.meta["markat_shape"] = (2, 3, 8, 8)
+        pooled.meta["markat_dtype"] = torch.float32
+        item = graph.call_function(operator.getitem, (pooled, 0))
+        item.meta["markat_shape"] = (2, 3, 4, 4)
+        item.meta["markat_dtype"] = torch.float32
+        return item
+
+    gm = _manual_two_input_graph(build, {})
+    events = vectorize_isomorphic_streams(gm)
+    _assert_near_miss_diagnostic(events)
+    assert "return_indices" in events[0].description
+    assert len(_aten_calls(gm, "max_pool2d", "default")) == 2
+
+
+def test_aten_inplace_and_out_forms_decline_with_diagnostic() -> None:
+    def build_relu(graph, inp, _params):
+        node = graph.call_function(_aten_op("relu_", "default"), (inp,))
+        node.meta["markat_shape"] = (2, 3, 8, 8)
+        node.meta["markat_dtype"] = torch.float32
+        return node
+
+    gm = _manual_two_input_graph(build_relu, {})
+    events = vectorize_isomorphic_streams(gm)
+    _assert_near_miss_diagnostic(events)
+    assert "relu_" in events[0].description
+    assert len(_aten_calls(gm, "relu_", "default")) == 2
+
+    # aten.linear.out writes through the caller's out tensor.
+    root = nn.Module()
+    root.register_buffer("weight", torch.randn(4, 3))
+    root.register_buffer("bias", torch.randn(4))
+    graph = fx.Graph()
+    weight = graph.get_attr("weight")
+    bias = graph.get_attr("bias")
+    outp = graph.placeholder("outp")
+    outp.meta["markat_shape"] = (2, 4)
+    outp.meta["markat_dtype"] = torch.float32
+    outs = []
+    for idx in range(2):
+        inp = graph.placeholder(f"inp_{idx}")
+        inp.meta["markat_shape"] = (2, 3)
+        inp.meta["markat_dtype"] = torch.float32
+        node = graph.call_function(
+            _aten_op("linear", "out"), (inp, weight, bias), {"out": outp}
+        )
+        node.meta["markat_shape"] = (2, 4)
+        node.meta["markat_dtype"] = torch.float32
+        outs.append(node)
+    graph.output(graph.call_function(operator.add, tuple(outs)))
+    gm2 = fx.GraphModule(root, graph)
+    events2 = vectorize_isomorphic_streams(gm2)
+    _assert_near_miss_diagnostic(events2)
+    assert "out=" in events2[0].description
+    assert len(_aten_calls(gm2, "linear", "out")) == 2
+
+
+def test_aten_addmm_streams_emit_diagnostic() -> None:
+    # addmm's stream input is mat1 (arg 1), not the bias (arg 0); the
+    # zipper does not admit it, and the scan keys on mat1's slice roots.
+    root = nn.Module()
+    root.register_buffer("bias", torch.randn(4))
+    root.register_buffer("weight", torch.randn(3, 4))
+    graph = fx.Graph()
+    bias = graph.get_attr("bias")
+    weight = graph.get_attr("weight")
+    x = graph.placeholder("x")
+    x.meta["markat_shape"] = (2, 3, 3)
+    x.meta["markat_dtype"] = torch.float32
+    outs = []
+    for idx in range(2):
+        sel = graph.call_function(_aten_op("select", "int"), (x, 1, idx))
+        sel.meta["markat_shape"] = (2, 3)
+        sel.meta["markat_dtype"] = torch.float32
+        node = graph.call_function(
+            _aten_op("addmm", "default"), (bias, sel, weight)
+        )
+        node.meta["markat_shape"] = (2, 4)
+        node.meta["markat_dtype"] = torch.float32
+        outs.append(node)
+    graph.output(graph.call_function(operator.add, tuple(outs)))
+    gm = fx.GraphModule(root, graph)
+    example = torch.randn(2, 3, 3)
+    with torch.no_grad():
+        ref = gm(example.clone())
+    events = vectorize_isomorphic_streams(gm)
+    _assert_near_miss_diagnostic(events)
+    assert "addmm" in events[0].description
+    assert len(_aten_calls(gm, "addmm", "default")) == 2
+    with torch.no_grad():
+        torch.testing.assert_close(gm(example.clone()), ref, atol=1e-5, rtol=1e-5)
+    gm.graph.lint()
+
+
+def test_aten_stage_decline_reason_argument_branches() -> None:
+    # Direct guard pins: eval-mode norm forms are admitted (None), a
+    # non-concrete flatten start declines, and a negative flatten start
+    # normalizes against the concrete rank.
+    root = nn.Module()
+    root.register_buffer("w", torch.randn(3))
+    root.register_buffer("b", torch.randn(3))
+    root.register_buffer("rm", torch.randn(3))
+    root.register_buffer("rv", torch.randn(3).abs() + 0.5)
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    x.meta["markat_shape"] = (2, 3, 8, 8)
+    x.meta["markat_dtype"] = torch.float32
+    start_node = graph.placeholder("start")
+    w = graph.get_attr("w")
+    b = graph.get_attr("b")
+    rm = graph.get_attr("rm")
+    rv = graph.get_attr("rv")
+
+    flat_node_start = graph.call_function(
+        _aten_op("flatten", "using_ints"), (x, start_node)
+    )
+    reason = _aten_stage_decline_reason(flat_node_start, (2, 3, 8, 8))
+    assert reason is not None and "start_dim" in reason
+
+    flat_negative = graph.call_function(
+        _aten_op("flatten", "using_ints"), (x, -2)
+    )
+    assert _aten_stage_decline_reason(flat_negative, (2, 3, 8, 8)) is None
+
+    bn_eval = graph.call_function(
+        _aten_op("batch_norm", "default"),
+        (x, w, b, rm, rv, False, 0.1, 1e-5, True),
+    )
+    assert _aten_stage_decline_reason(bn_eval, (2, 3, 8, 8)) is None
+
+    inst_eval = graph.call_function(
+        _aten_op("instance_norm", "default"),
+        (x, w, b, rm, rv, False, 0.1, 1e-5, True),
+    )
+    assert _aten_stage_decline_reason(inst_eval, (2, 3, 8, 8)) is None
+
+    inst_no_running = graph.call_function(
+        _aten_op("instance_norm", "default"),
+        (x, w, b, None, None, True, 0.1, 1e-5, True),
+    )
+    assert _aten_stage_decline_reason(inst_no_running, (2, 3, 8, 8)) is None
+    graph.output(x)
+    fx.GraphModule(root, graph)
+
+
+def test_softmax_on_unbind_pieces_emits_unsupported_diagnostic() -> None:
+    # The unbind node carries no shape meta, so getitem pieces are not
+    # recognized sibling slices; the root walk still groups them under
+    # the stacked source and the unsupported softmax stage is reported.
+    torch.manual_seed(1358)
+    root = nn.Module()
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    x.meta["markat_shape"] = (2, 3, 8)
+    x.meta["markat_dtype"] = torch.float32
+    unbind = graph.call_function(_aten_op("unbind", "int"), (x, 1))
+    outs = []
+    for idx in range(2):
+        part = graph.call_function(operator.getitem, (unbind, idx))
+        part.meta["markat_shape"] = (2, 8)
+        part.meta["markat_dtype"] = torch.float32
+        node = graph.call_function(torch.softmax, (part,), {"dim": -1})
+        node.meta["markat_shape"] = (2, 8)
+        node.meta["markat_dtype"] = torch.float32
+        outs.append(node)
+    graph.output(graph.call_function(operator.add, tuple(outs)))
+    gm = fx.GraphModule(root, graph)
+    example = torch.randn(2, 3, 8)
+    with torch.no_grad():
+        ref = gm(example.clone())
+    events = vectorize_isomorphic_streams(gm)
+    _assert_near_miss_diagnostic(events)
+    assert "softmax" in events[0].description
+    with torch.no_grad():
+        torch.testing.assert_close(gm(example.clone()), ref, atol=1e-5, rtol=1e-5)
+    gm.graph.lint()
+
+
+def test_slice_chain_root_walks_and_stops() -> None:
+    root = nn.Module()
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    add = graph.call_function(operator.add, (x, x))
+    item = graph.call_function(operator.getitem, (add, 0))
+    graph.output(item)
+    fx.GraphModule(root, graph)
+    # getitem is slice-like; its parent add is not, so the walk stops
+    # at the add node as the chain root.
+    assert _slice_chain_root(item) is add
+    # A non-slice terminal has no chain.
+    assert _slice_chain_root(add) is None
+    assert _slice_chain_root(x) is None
+
+    # A slice-like node whose first arg is not a node ends the walk with
+    # no root (malformed graph built via create_node).
+    graph2 = fx.Graph()
+    bogus = graph2.create_node(
+        "call_function", _aten_op("select", "int"), (1, 0), {}
+    )
+    graph2.output(bogus)
+    fx.GraphModule(nn.Module(), graph2)
+    assert _slice_chain_root(bogus) is None
