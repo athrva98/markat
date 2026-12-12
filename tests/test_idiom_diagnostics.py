@@ -1086,7 +1086,9 @@ def test_rewritten_rmsnorm_export_paths_decompose_fused_op(
             assert max_abs2 <= 1e-5, max_abs2
 
 
-def test_fused_rmsnorm_graph_exports_through_hoisted_bundle(tmp_path) -> None:
+def test_fused_rmsnorm_graph_exports_through_hoisted_bundle(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """MKT-1333: ``export_hoisted_bundle`` survives fused RMSNorm step graphs.
 
     The bundle path is what died on the real model (68 recognizer sites):
@@ -1094,12 +1096,24 @@ def test_fused_rmsnorm_graph_exports_through_hoisted_bundle(tmp_path) -> None:
     captured the fused op into an ExportedProgram the dynamo exporter then
     refused below opset 23. Both the post-recognizer ``F.rms_norm`` spelling
     and a literal ``aten._fused_rms_norm`` spelling must export, with ORT
-    rollout parity against the torch rollout.
+    rollout parity against the torch rollout. A call-through spy on
+    ``torch.onnx.export`` also pins the step route directly: per bundle the
+    exporter receives the RMSNorm-free scene module plus exactly one
+    already-decomposed ExportedProgram for the step.
     """
     import torch.fx as fx
 
     from markat.exporter.onnx_export import export_hoisted_bundle
     from markat.robotics.loop_hoister import HoistedDiffusionRollout
+
+    seen: list[object] = []
+    real_onnx_export = torch.onnx.export
+
+    def _spy(*args: object, **kwargs: object) -> object:
+        seen.append(args[0] if args else kwargs.get("model"))
+        return real_onnx_export(*args, **kwargs)
+
+    monkeypatch.setattr(torch.onnx, "export", _spy)
 
     class _RecognizedRMSNormStep(nn.Module):
         def __init__(self) -> None:
@@ -1126,6 +1140,7 @@ def test_fused_rmsnorm_graph_exports_through_hoisted_bundle(tmp_path) -> None:
             return out.to(x.dtype) + cache + t.unsqueeze(1)
 
     for step_cls in (_RecognizedRMSNormStep, _FusedRMSNormStep):
+        seen.clear()
         torch.manual_seed(13334)
         rollout = HoistedDiffusionRollout(
             scene_encoder=fx.symbolic_trace(nn.Linear(4, 4).eval()),
@@ -1147,6 +1162,17 @@ def test_fused_rmsnorm_graph_exports_through_hoisted_bundle(tmp_path) -> None:
         step_ops = report.step_export_report.op_histogram
         assert "Pow" in step_ops, step_ops
         assert "RMSNorm" not in step_ops, step_ops
+        # Spy pin: scene (no RMSNorm) stays a plain module, step reaches the
+        # exporter as exactly one decomposed ExportedProgram.
+        assert len(seen) == 2, seen
+        step_programs = [
+            model for model in seen if isinstance(model, torch.export.ExportedProgram)
+        ]
+        assert len(step_programs) == 1, seen
+        step_targets = [
+            str(node.target) for node in step_programs[0].graph_module.graph.nodes
+        ]
+        assert not any("rms_norm" in target for target in step_targets), step_targets
 
 
 def test_pre_decompose_rms_norm_fallback_and_clear_fused_error() -> None:
@@ -1188,6 +1214,67 @@ def test_pre_decompose_rms_norm_fallback_and_clear_fused_error() -> None:
     message = str(exc_info.value)
     assert "aten._fused_rms_norm" in message
     assert "decomposed" in message
+
+
+def test_fused_rms_norm_resolution_guards_missing_op(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MKT-1333 review: torch 2.4-2.7 has no ``aten._fused_rms_norm``.
+
+    The op was added in torch 2.8 (absent from native_functions.yaml in
+    v2.4.0-v2.7.0 tags) while the declared floor is ``torch>=2.4.0`` and
+    ``markat/__init__`` imports the exporter eagerly, so import-time
+    resolution must be getattr-guarded. Simulate the missing op by
+    monkeypatching the resolver ``_fused_rms_norm_op`` to return ``None``
+    (the exact mechanism the guard uses) and pin: registration no-ops,
+    the decomposition table omits the fused key but keeps ``rms_norm``,
+    and the pre-decompose gate falls back (``None``) instead of raising
+    the clear fused error for a fused-looking graph.
+    """
+    import torch.fx as fx
+    from torch._decomp import decomposition_table
+
+    import markat.exporter.onnx_export as onnx_export_mod
+    from markat.exporter.onnx_export import (
+        _decompose_rms_norm,
+        _ensure_fused_rms_norm_decomposition_registered,
+        _pre_decompose_rms_norm,
+        _rms_norm_decomposition_table,
+    )
+
+    real_fused_op = torch.ops.aten._fused_rms_norm.default
+    assert onnx_export_mod._fused_rms_norm_op() == real_fused_op
+
+    monkeypatch.setattr(onnx_export_mod, "_fused_rms_norm_op", lambda: None)
+
+    table = _rms_norm_decomposition_table()
+    assert real_fused_op not in table
+    assert table[torch.ops.aten.rms_norm.default] is _decompose_rms_norm
+
+    saved_entry = decomposition_table.get(real_fused_op)
+    assert saved_entry is not None
+    try:
+        del decomposition_table[real_fused_op]
+        _ensure_fused_rms_norm_decomposition_registered()
+        assert real_fused_op not in decomposition_table
+    finally:
+        decomposition_table[real_fused_op] = saved_entry
+
+    class _BadFusedRMSNorm(nn.Module):
+        """Gamma shape (8,) under a [16] normalization: capture must fail."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.weight = nn.Parameter(torch.randn(8))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            out, _inv_rms = torch.ops.aten._fused_rms_norm.default(
+                x.float(), [16], self.weight, 1e-6
+            )
+            return out.to(x.dtype)
+
+    bad_gm = fx.symbolic_trace(_BadFusedRMSNorm().eval())
+    assert _pre_decompose_rms_norm(bad_gm, (torch.randn(2, 16),), None) is None
 
 
 def test_detector_still_counts_raw_decomposed_chain() -> None:
