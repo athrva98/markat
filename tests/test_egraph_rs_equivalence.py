@@ -727,6 +727,39 @@ def identity_and_involution(eg: Any) -> None:
     eg.add(ENode("add", (x, zero)), ClassMeta(shape=(4, 8), dtype=torch.float32))
 
 
+@scenario(["redundant_clone", "expand_identity", "layout_canonical_permute"])
+def clone_expand_transparency(eg: Any) -> None:
+    # MKT-1349: clone folds to its operand (the lift gate is what keeps
+    # load-bearing clones out), identity expand folds, and a true-broadcast
+    # expand (new leading extent) stays. The permute/clone/permute chain
+    # then composes to the identity layout through the clone fold.
+    x = _leaf(eg, "x", (2, 3, 4))
+    p = eg.add(
+        ENode("permute", (x,), ((0, 2, 1),)),
+        ClassMeta(shape=(2, 4, 3), dtype=torch.float32),
+    )
+    c = eg.add(
+        ENode("clone", (p,), (0,)),
+        ClassMeta(shape=(2, 4, 3), dtype=torch.float32),
+    )
+    eg.add(
+        ENode("permute", (c,), ((0, 2, 1),)),
+        ClassMeta(shape=(2, 3, 4), dtype=torch.float32),
+    )
+    eg.add(
+        ENode("expand", (x,), ((2, 3, 4),)),
+        ClassMeta(shape=(2, 3, 4), dtype=torch.float32),
+    )
+    eg.add(
+        ENode("expand", (x,), ((5, 2, 3, 4),)),
+        ClassMeta(shape=(5, 2, 3, 4), dtype=torch.float32),
+    )
+    eg.add(
+        ENode("expand", (x,), ((-1, 3, 4),)),
+        ClassMeta(shape=(2, 3, 4), dtype=torch.float32),
+    )
+
+
 @scenario(["mul_one_right", "mul_one_left", "div_one"])
 def multiplicative_identities(eg: Any) -> None:
     x = _leaf(eg, "x", (4, 8))

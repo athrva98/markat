@@ -94,6 +94,30 @@ All notable changes to Markat are documented here. This project follows
   decomposed 3-block tower (18 addmm nodes): lift coverage 0/18 -> 18/18,
   absorb now fires (52 -> 34 call nodes, outputs equal within 4.5e-8 in
   both engines); corpus manifests unchanged.
+- MKT-1349: clone/expand layout transparency in the e-graph (the MKT-1342
+  census's next-ranked item). On a decomposed 3-layer TransformerEncoder,
+  the post-canonicalize graph carries preserve-format clones and expands
+  on layout chains (permute/relu/reshape -> clone -> add/flatten;
+  permute/mul/where/reshape -> expand -> flatten) that blocked every
+  layout-canonical/pushdown composition. ``clone`` joins the liftable set
+  as the second guarded materializer beside ``contiguous``: the gate
+  accepts only preserve/contiguous memory formats, and
+  ``_is_load_bearing_clone`` keeps a clone opaque when a direct consumer
+  is non-algebraic (the MKT-210 opaque/output rule), a contraction kernel
+  (matmul/mm/bmm/addmm/linear/conv/einsum -- the copy is that kernel
+  operand's direct layout preparation), or when the cloned input itself
+  also feeds a non-algebraic consumer (the clone is a snapshot of that
+  storage). Lifted clones fold via ``redundant_clone`` (mirrored in
+  Rust), so layout chains compose through them. ``expand`` joins as a
+  liftable broadcast view: identity-size expands fold via
+  ``expand_identity`` (resolved target shape equals the input shape, so
+  no stride-0 axis appears and layout chains compose through), while true
+  broadcasts stay expand e-nodes rooted outside the slot algebra
+  (duplication is not representable) and re-emit verbatim. Census on the
+  decomposed fixture: every remaining clone passes the gate and is not
+  load-bearing, identity expands fold, and the per-layer weight-broadcast
+  expands are consumed by Linear resynthesis -- outputs value-equal in
+  both engines; corpus manifests unchanged.
 - MKT-1347 (profiling slice 2b): planner scheme pruning before forward
   evals. Schemes are now skipped before their quantized forward only under
   bounds that dominate them in every consumer (quality/latency knapsack
