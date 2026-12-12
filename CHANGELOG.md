@@ -43,6 +43,26 @@ All notable changes to Markat are documented here. This project follows
   output shapes/dtypes preserved. A plain custom tower is decomposed by
   the auto frontend into its child ops (only the final linear zippered
   today); batching decomposed towers is slice 2.
+- MKT-1322 (#257 slice 1): post-split boundary dedupe of identical constant
+  cut tensors in `hoist_loop_invariant_conditioning`. After both split
+  subgraphs are simplified (where folded constants materialize as scene
+  buffers), byte-identical provably input-independent constant cache tensors
+  -- such as duplicated rope-like tables or masks computed under different
+  names -- collapse to a single scene output, with every step use rewired to
+  the surviving cache placeholder. `LoopHoistReport` records the boundary
+  counts (`boundary_cache_tensors_before`/`_after`) and a `boundary_dedupe`
+  `RewriteEvent`; both graphs are re-labelled (metadata, graph stats, and the
+  exporter schedule derived from them) so the exported scene-cache list
+  shrinks consistently. Guards are conservative: input-dependent cuts never
+  dedupe on example-value equality alone, non-tensor cuts are untouched, and
+  a constant copy mutated in place in the step graph keeps its own tensor --
+  including mutation through alias views (`unbind`/`movedim`/`chunk`/
+  `broadcast_to`/`_conj` chains), `out=` writes, opaque modules, and
+  scene-side views of the mutated copy.
+  Measured on the synthetic duplicate-table fixture (export frontend, folded
+  and unfolded producers): boundary 4 -> 3 tensors with exact
+  (`torch.equal`) hoisted-vs-joint rollout parity; promoting the surviving
+  input-independent cuts to step initializers is the follow-up slice.
 - MKT-1301 slice 3: Colab adoption example for a diffusion-policy hoisted
   bundle. New `examples/diffusion_demo.py` (`build_fixture()` /
   `build_model()` / `run_demo()` / `render_summary_table()`) wraps the

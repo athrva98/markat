@@ -20,10 +20,11 @@ import torch.nn.functional as F
 from markat.calibration.profiler import _sample_activation_stats
 from markat.config import SimplificationConfig
 from markat.cost_model import RooflineCostModel
+from markat.diagnostics.provenance import next_rewrite_key
 from markat.frontend.ingest import ingest_model
-from markat.frontend.metadata import _is_export_dim, propagate_metadata
+from markat.frontend.metadata import _is_export_dim, propagate_metadata, resolve_attr
 from markat.passes.folding import _set_submodule
-from markat.report import FidelityMetrics, SimplificationReport
+from markat.report import FidelityMetrics, RewriteEvent, SimplificationReport
 from markat.structure.specializer import _extract_qkv_linears_from_mha
 
 #: Euler rollout time convention. ``"noise_at_zero"`` integrates
@@ -80,6 +81,12 @@ class LoopHoistReport:
     scene_encoder_report: SimplificationReport = field(default_factory=SimplificationReport)
     denoise_step_report: SimplificationReport = field(default_factory=SimplificationReport)
     rollout_fidelity: FidelityMetrics | None = None
+    #: Scene-cache tensors crossing the boundary before post-split dedupe.
+    boundary_cache_tensors_before: int = 0
+    #: Scene-cache tensors crossing the boundary after post-split dedupe.
+    boundary_cache_tensors_after: int = 0
+    #: The dedupe rewrite, when any identical constant cuts were collapsed.
+    boundary_dedupe: RewriteEvent | None = None
 
     @property
     def rollout_flop_reduction_ratio(self) -> float:
@@ -95,6 +102,11 @@ class LoopHoistReport:
             f"Total K-Step Rollout FLOPs:  {self.unhoisted_rollout_flops:,.0f} -> "
             f"{self.hoisted_rollout_flops:,.0f} ({self.rollout_flop_reduction_ratio * 100:.1f}% reduction)",
         ]
+        if self.boundary_dedupe is not None:
+            lines.append(
+                f"Boundary Cache Tensors:      {self.boundary_cache_tensors_before} -> "
+                f"{self.boundary_cache_tensors_after} (identical constants deduped)"
+            )
         if self.rollout_fidelity is not None:
             lines.append(
                 f"Rollout Fidelity:            SQNR={self.rollout_fidelity.sqnr_db:.2f} dB, "
@@ -474,6 +486,540 @@ def _subgraph_dynamic_shapes(
     return declared
 
 
+#: Targets producing fresh random or uninitialized values; a producer using
+#: one is never a provable constant (mirrors ``fold_constants``' impure set).
+_IMPURE_CONSTANT_NODE_NAMES = frozenset(
+    {
+        "rand",
+        "randn",
+        "randint",
+        "randperm",
+        "rand_like",
+        "randn_like",
+        "randint_like",
+        "empty",
+        "empty_like",
+        "new_empty",
+        "bernoulli",
+        "normal",
+        "uniform",
+        "normal_",
+        "uniform_",
+        "dropout",
+    }
+)
+
+#: In-place operator spellings that do not end in ``_``.
+_INPLACE_NODE_NAMES = frozenset(
+    {
+        "__setitem__",
+        "__iadd__",
+        "__imul__",
+        "__isub__",
+        "__itruediv__",
+        "__ifloordiv__",
+        "__imod__",
+        "__ipow__",
+        "setitem",
+    }
+)
+
+#: Functional activations whose second positional argument is ``inplace``.
+_INPLACE_ACTIVATION_NAMES = frozenset({"relu", "leaky_relu", "elu", "celu"})
+
+#: Ops whose result shares storage with their input, so mutating the result
+#: mutates the input. ``clone`` is deliberately absent: it copies storage.
+#: Membership was audited against this torch version's exported spellings
+#: (``aten.<op>.<overload>`` -> short name): ``unbind``/``chunk``/``split``/
+#: ``split_with_sizes`` return tuples consumed via ``getitem``, so the walk
+#: passes getitem -> tuple producer -> tensor arg. ``conj`` exports as
+#: ``aten._conj`` (fx spelling ``conj`` also listed); ``contiguous``/``to``
+#: may return the input itself, so they are included conservatively.
+#: Excluded as always-copying: ``clone``, ``flip``, ``repeat``, ``roll``.
+#: ``_sliced`` is absent from this torch version's aten namespace (the
+#: exported slicing spelling is ``slice.Tensor``, listed as ``slice``).
+_ALIAS_PRESERVING_NODE_NAMES = frozenset(
+    {
+        "__getitem__",
+        "_assert_tensor_metadata",
+        "_conj",
+        "_to_copy",
+        "alias",
+        "as_strided",
+        "broadcast_to",
+        "chunk",
+        "conj",
+        "contiguous",
+        "detach",
+        "diagonal",
+        "expand",
+        "expand_as",
+        "flatten",
+        "getitem",
+        "imag",
+        "movedim",
+        "narrow",
+        "permute",
+        "real",
+        "reshape",
+        "resolve_conj",
+        "select",
+        "slice",
+        "split",
+        "split_with_sizes",
+        "squeeze",
+        "swapaxes",
+        "swapdims",
+        "t",
+        "to",
+        "transpose",
+        "unbind",
+        "unflatten",
+        "unfold",
+        "unsqueeze",
+        "view",
+    }
+)
+
+#: Module types whose forward is a pure function of its inputs and frozen
+#: parameters (never mutates an input argument in eval). Cache tensors fed
+#: to any other ``call_module`` are opaque: the step graph cannot see inside
+#: the module, so its cache arguments are treated as mutated.
+_PURE_STEP_MODULE_TYPES = tuple(
+    module_type
+    for module_type in (
+        getattr(nn, name, None)
+        for name in (
+            "AdaptiveAvgPool1d",
+            "AdaptiveAvgPool2d",
+            "AdaptiveAvgPool3d",
+            "AdaptiveMaxPool1d",
+            "AdaptiveMaxPool2d",
+            "AdaptiveMaxPool3d",
+            "AvgPool1d",
+            "AvgPool2d",
+            "AvgPool3d",
+            "BatchNorm1d",
+            "BatchNorm2d",
+            "BatchNorm3d",
+            "CELU",
+            "ChannelShuffle",
+            "ConstantPad1d",
+            "ConstantPad2d",
+            "ConstantPad3d",
+            "Conv1d",
+            "Conv2d",
+            "Conv3d",
+            "ConvTranspose1d",
+            "ConvTranspose2d",
+            "ConvTranspose3d",
+            "Dropout",
+            "ELU",
+            "Embedding",
+            "Flatten",
+            "GELU",
+            "GroupNorm",
+            "Identity",
+            "LayerNorm",
+            "LeakyReLU",
+            "Linear",
+            "LogSoftmax",
+            "MaxPool1d",
+            "MaxPool2d",
+            "MaxPool3d",
+            "Mish",
+            "MultiheadAttention",
+            "PixelShuffle",
+            "PixelUnshuffle",
+            "ReflectionPad1d",
+            "ReflectionPad2d",
+            "ReflectionPad3d",
+            "ReLU",
+            "ReLU6",
+            "ReplicationPad1d",
+            "ReplicationPad2d",
+            "ReplicationPad3d",
+            "SiLU",
+            "Sigmoid",
+            "Softmax",
+            "Softplus",
+            "Tanh",
+            "Unflatten",
+            "Upsample",
+            "ZeroPad1d",
+            "ZeroPad2d",
+            "ZeroPad3d",
+        )
+    )
+    if isinstance(module_type, type)
+)
+
+
+def _node_target_name(target: Any) -> str:
+    """Short operator name for an FX target across frontend spellings.
+
+    ATen overloads are checked via ``str`` first: an overload's
+    ``__name__`` is its overload suffix (``Tensor``/``default``), not the
+    operator name (``add``/``add_``).
+    """
+    text = str(target)
+    if text.startswith("aten."):
+        parts = text.split(".")
+        return parts[1] if len(parts) > 1 else text
+    raw = getattr(target, "__name__", None) or text
+    return raw.rsplit(".", 1)[-1]
+
+
+def _out_mutated_nodes(node: fx.Node) -> list[fx.Node]:
+    """Nodes written through an ``out=`` keyword argument.
+
+    ``out`` is keyword-only in the ATen schemas (``aten.add.out`` exports
+    with the output tensor in ``kwargs`` and only the inputs positional),
+    so a positional last argument must never be read as the output.
+    """
+    out = node.kwargs.get("out")
+    return [out] if isinstance(out, fx.Node) else []
+
+
+def _is_mutating_function_node(node: fx.Node) -> bool:
+    """Whether a ``call_function``/``call_method`` node mutates an input.
+
+    Covers in-place spellings (``add_`` family, ``setitem``), ``inplace=True``
+    activations, and ``out=`` writes (see ``_out_mutated_nodes``).
+    """
+    if _out_mutated_nodes(node):
+        return True
+    name = _node_target_name(node.target)
+    if name in _INPLACE_NODE_NAMES:
+        return True
+    if name.endswith("_") and not name.startswith("__"):
+        return True
+    if node.kwargs.get("inplace") is True:
+        return True
+    return (
+        name in _INPLACE_ACTIVATION_NAMES
+        and len(node.args) > 1
+        and node.args[1] is True
+    )
+
+
+def _is_input_independent_constant(gm: fx.GraphModule, node: fx.Node) -> bool:
+    """Whether ``node``'s value is fixed by constants alone, for every input.
+
+    Walks the producer subgraph backwards: any placeholder dependence (even
+    through a shape/dtype extraction) disqualifies it, as do ``call_module``
+    nodes (module state and randomness are opaque to the graph; a folded
+    pure module computation already appears as a ``get_attr`` buffer) and
+    impure or in-place targets. This is ``fold_constants``' static-environment
+    criterion, minus module calls. Example-value equality alone is never
+    sufficient: two scene-derived cuts can coincide on the example inputs
+    and diverge at runtime.
+    """
+    seen: set[fx.Node] = set()
+    stack = [node]
+    while stack:
+        current = stack.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        if current.op == "placeholder":
+            return False
+        if current.op == "get_attr":
+            try:
+                resolved = resolve_attr(gm, str(current.target))
+            except Exception:
+                return False
+            if isinstance(resolved, nn.Module):
+                return False
+            continue
+        if current.op == "call_module":
+            return False
+        if current.op in ("call_function", "call_method"):
+            name = _node_target_name(current.target)
+            if name in _IMPURE_CONSTANT_NODE_NAMES or _is_mutating_function_node(current):
+                return False
+            stack.extend(current.all_input_nodes)
+            continue
+        return False
+    return True
+
+
+def _constant_tensor_key(
+    tensor: torch.Tensor,
+) -> tuple[torch.dtype, tuple[int, ...], bytes] | None:
+    """Logical byte identity of a materialized tensor, or ``None``.
+
+    The key is (dtype, shape, contiguous storage bytes) with the storage
+    offset honoured, so a view and its contiguous copy key identically when
+    their logical values match. Non-tensor, sparse, quantized, and meta
+    tensors have no usable materialized bytes and return ``None``.
+    """
+    if (
+        not isinstance(tensor, torch.Tensor)
+        or tensor.is_sparse
+        or tensor.is_quantized
+        or tensor.is_meta
+    ):
+        return None
+    try:
+        cpu = tensor.detach().cpu().contiguous()
+        start = cpu.storage_offset() * cpu.element_size()
+        stop = start + cpu.numel() * cpu.element_size()
+        raw = bytes(cpu.untyped_storage()[start:stop])
+    except Exception:
+        return None
+    return (cpu.dtype, tuple(cpu.shape), raw)
+
+
+def _cache_indices_through_alias(
+    root: fx.Node,
+    cache_positions: Mapping[fx.Node, int],
+    modules: Mapping[str, nn.Module],
+) -> set[int]:
+    """Cache positions sharing storage with ``root`` through view ops.
+
+    Walks backwards through alias-preserving ops only; tuple-producing ops
+    (``unbind``/``chunk``/``split``) are reached the same way via their
+    ``getitem`` consumer. A non-view op (``clone``, arithmetic, a pure
+    module) breaks the chain: its result has fresh storage.
+    """
+    found: set[int] = set()
+    seen: set[fx.Node] = set()
+    stack = [root]
+    while stack:
+        current = stack.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        if current in cache_positions:
+            found.add(cache_positions[current])
+            continue
+        if current.op == "placeholder":
+            continue
+        if current.op == "call_module":
+            if (
+                isinstance(modules.get(str(current.target)), nn.Identity)
+                and current.args
+                and isinstance(current.args[0], fx.Node)
+            ):
+                stack.append(current.args[0])
+            continue
+        if (
+            current.op in ("call_function", "call_method")
+            and _node_target_name(current.target) in _ALIAS_PRESERVING_NODE_NAMES
+        ):
+            stack.extend(current.all_input_nodes)
+    return found
+
+
+def _mutated_cache_indices(
+    step_gm: fx.GraphModule, varying_count: int, cache_count: int
+) -> set[int]:
+    """Cache positions mutated in place anywhere in the step graph.
+
+    A cache placeholder is tainted when a mutating node (an ``add_``-family
+    op, a ``setitem``, an ``inplace=True`` activation/module, an ``out=``
+    write, or an opaque ``call_module``) acts on it directly or through
+    alias-preserving view ops. Mutating a ``clone`` of a cache tensor does
+    not taint it. A placeholder-count mismatch taints every cache position:
+    the boundary cannot be mapped confidently, so nothing may be deduped.
+    """
+    placeholders = [n for n in step_gm.graph.nodes if n.op == "placeholder"]
+    if len(placeholders) != varying_count + cache_count:
+        return set(range(cache_count))
+    cache_positions = {
+        node: idx for idx, node in enumerate(placeholders[varying_count:])
+    }
+    modules = dict(step_gm.named_modules())
+    tainted: set[int] = set()
+    for node in step_gm.graph.nodes:
+        mutated_roots: list[fx.Node] = []
+        if node.op == "call_module":
+            module = modules.get(str(node.target))
+            if (
+                module is not None
+                and getattr(module, "inplace", False) is True
+                and node.args
+                and isinstance(node.args[0], fx.Node)
+            ):
+                mutated_roots = [node.args[0]]
+            elif module is None or not isinstance(module, _PURE_STEP_MODULE_TYPES):
+                # Opaque module: its forward could mutate any tensor argument.
+                mutated_roots = [
+                    arg for arg in node.args if isinstance(arg, fx.Node)
+                ]
+        elif node.op in ("call_function", "call_method"):
+            mutated_roots.extend(_out_mutated_nodes(node))
+            if _is_mutating_function_node(node) and node.args:
+                first = node.args[0]
+                if isinstance(first, fx.Node) and first not in mutated_roots:
+                    mutated_roots.append(first)
+        for root in mutated_roots:
+            tainted.update(_cache_indices_through_alias(root, cache_positions, modules))
+    return tainted
+
+
+def _expand_mutation_through_scene_views(
+    scene_gm: fx.GraphModule,
+    scene_outputs: Sequence[Any],
+    mutated: set[int],
+) -> set[int]:
+    """Expand step-side mutation taint across scene outputs sharing storage.
+
+    Two scene outputs alias each other when walking backwards through
+    alias-preserving ops from both producers reaches a common terminal node
+    (e.g. a ``movedim``/``select`` cut that is a view of the ``cos`` cut):
+    mutating the view in the step graph mutates the base tensor returned in
+    the same encoding, so the base copy must keep its own boundary tensor.
+    """
+    if not mutated:
+        return mutated
+    modules = dict(scene_gm.named_modules())
+    terminals_by_output: list[set[fx.Node]] = []
+    for producer in scene_outputs:
+        terminals: set[fx.Node] = set()
+        if isinstance(producer, fx.Node):
+            seen: set[fx.Node] = set()
+            stack = [producer]
+            while stack:
+                current = stack.pop()
+                if current in seen:
+                    continue
+                seen.add(current)
+                if current.op == "call_module" and isinstance(
+                    modules.get(str(current.target)), nn.Identity
+                ):
+                    if current.args and isinstance(current.args[0], fx.Node):
+                        stack.append(current.args[0])
+                    continue
+                if (
+                    current.op in ("call_function", "call_method")
+                    and _node_target_name(current.target)
+                    in _ALIAS_PRESERVING_NODE_NAMES
+                ):
+                    stack.extend(current.all_input_nodes)
+                    continue
+                terminals.add(current)
+        terminals_by_output.append(terminals)
+    expanded = set(mutated)
+    for idx, terminals in enumerate(terminals_by_output):
+        if idx in mutated:
+            continue
+        if any(
+            terminals & terminals_by_output[other]
+            for other in mutated
+            if other != idx
+        ):
+            expanded.add(idx)
+    return expanded
+
+
+def _dedupe_identical_constant_cuts(
+    scene_gm: fx.GraphModule,
+    step_gm: fx.GraphModule,
+    cache_tensors: Sequence[Any],
+    *,
+    varying_count: int,
+) -> tuple[tuple[int, ...], RewriteEvent | None]:
+    """Collapse byte-identical constant cuts to one scene output, post-split.
+
+    Runs on the simplified subgraphs, where folded constants have
+    materialized as scene buffers: two cuts dedupe only when both producers
+    are provably input-independent constants (see
+    ``_is_input_independent_constant``), neither copy is mutated in place in
+    the step graph, and the materialized cache tensors share dtype, shape,
+    and bytes. Identical bytes at identical shape are then sufficient for
+    value semantics in both graphs: every runtime scene encoding produces
+    that same constant, the step graph reads it through the surviving
+    placeholder, and the ONNX boundary (derived from these graphs by the
+    exporter) carries one tensor instead of two. Non-tensor cuts and any
+    structural mismatch are kept untouched. Returns the kept cache indices
+    and the recorded rewrite, or all indices and ``None`` for a no-op.
+    """
+    before = len(cache_tensors)
+    all_indices = tuple(range(before))
+    output_nodes = [n for n in scene_gm.graph.nodes if n.op == "output"]
+    step_placeholders = [n for n in step_gm.graph.nodes if n.op == "placeholder"]
+    if len(output_nodes) != 1 or len(step_placeholders) != varying_count + before:
+        return all_indices, None
+    output_node = output_nodes[0]
+    if len(output_node.args) == 1 and isinstance(output_node.args[0], (tuple, list)):
+        wrapped = True
+        scene_outputs: list[Any] = list(output_node.args[0])
+    elif len(output_node.args) == 1 and isinstance(output_node.args[0], fx.Node):
+        wrapped = False
+        scene_outputs = [output_node.args[0]]
+    else:
+        return all_indices, None
+    if len(scene_outputs) != before:
+        return all_indices, None
+
+    mutated = _mutated_cache_indices(step_gm, varying_count, before)
+    mutated = _expand_mutation_through_scene_views(scene_gm, scene_outputs, mutated)
+    survivors: dict[tuple[torch.dtype, tuple[int, ...], bytes], int] = {}
+    kept: list[int] = []
+    removed_survivor: dict[int, int] = {}
+    saved_bytes = 0
+    for idx, (producer, tensor) in enumerate(zip(scene_outputs, cache_tensors)):
+        key = None
+        if (
+            idx not in mutated
+            and isinstance(producer, fx.Node)
+            and _is_input_independent_constant(scene_gm, producer)
+        ):
+            key = _constant_tensor_key(tensor)
+        if key is None:
+            kept.append(idx)
+        elif key in survivors:
+            removed_survivor[idx] = survivors[key]
+            saved_bytes += tensor.numel() * tensor.element_size()
+        else:
+            survivors[key] = idx
+            kept.append(idx)
+    if not removed_survivor:
+        return all_indices, None
+
+    carried = tuple(
+        scene_outputs[idx].meta["markat_lineage"]
+        for idx in removed_survivor
+        if isinstance(scene_outputs[idx], fx.Node)
+        and "markat_lineage" in scene_outputs[idx].meta
+    )
+    new_outputs = tuple(scene_outputs[idx] for idx in kept)
+    output_node.args = (new_outputs,) if wrapped else (new_outputs[0],)
+    scene_gm.graph.eliminate_dead_code()
+    scene_gm.recompile()
+
+    cache_placeholders = step_placeholders[varying_count:]
+    for removed_idx in sorted(removed_survivor, reverse=True):
+        duplicate = cache_placeholders[removed_idx]
+        duplicate.replace_all_uses_with(cache_placeholders[removed_survivor[removed_idx]])
+        step_gm.graph.erase_node(duplicate)
+    step_gm.recompile()
+    scene_gm.graph.lint()
+    step_gm.graph.lint()
+
+    event = RewriteEvent(
+        phase="boundary_dedupe",
+        rule_name="identical_constant_cut",
+        description=(
+            f"Deduped {len(removed_survivor)} byte-identical constant cut "
+            f"tensor(s); boundary cache tensors {before} -> {len(kept)}"
+        ),
+        nodes_before=before,
+        nodes_after=len(kept),
+        bytes_delta=float(-saved_bytes),
+        rewrite_id=next_rewrite_key(scene_gm, "boundary_dedupe", "identical_constant_cut"),
+        target_nodes=tuple(
+            scene_outputs[idx].name
+            for idx in kept
+            if isinstance(scene_outputs[idx], fx.Node)
+        ),
+        carried_lineage=carried,
+    )
+    return tuple(kept), event
+
+
 def hoist_loop_invariant_conditioning(
     step_model: nn.Module,
     example_step_inputs: Sequence[torch.Tensor],
@@ -645,6 +1191,56 @@ def hoist_loop_invariant_conditioning(
         ),
     )
 
+    # 4. Post-split boundary dedupe on the SIMPLIFIED subgraphs: identical
+    # constants only become visible once scene simplification has folded
+    # each cut's producer into materialized buffers, and the executed step
+    # graph (not the raw split) is the authority for in-place mutation.
+    # The exporter derives its cache list from these two graphs, so
+    # rewriting them here keeps every downstream name/count consistent.
+    boundary_before = len(opt_cache)
+    kept_cache_indices, boundary_dedupe_event = _dedupe_identical_constant_cuts(
+        opt_scene_gm,
+        opt_step_gm,
+        tuple(opt_cache),
+        varying_count=len(varying_indices_list),
+    )
+    if boundary_dedupe_event is not None:
+        from markat.egraph.pass_runner import _cleanup_unused_submodules_and_buffers
+
+        _cleanup_unused_submodules_and_buffers(opt_scene_gm)
+        _cleanup_unused_submodules_and_buffers(opt_step_gm)
+        deduped_cache = tuple(opt_cache[i] for i in kept_cache_indices)
+        scene_names_after = tuple(
+            node.name for node in opt_scene_gm.graph.nodes if node.op == "placeholder"
+        )
+        propagate_metadata(
+            opt_scene_gm,
+            inv_example,
+            dynamic_shapes=_subgraph_dynamic_shapes(dynamic_shapes, scene_names_after),
+        )
+        step_names_after = tuple(
+            node.name for node in opt_step_gm.graph.nodes if node.op == "placeholder"
+        )
+        inherited_all = _inherited_cache_shapes(
+            cut_nodes, _declared_dims_by_symbol(dynamic_shapes)
+        )
+        inherited_after: dict[str, Any] = {}
+        for position, original_idx in enumerate(kept_cache_indices):
+            axes = inherited_all.get(f"cached_scene_{original_idx}")
+            if axes:
+                inherited_after[
+                    step_names_after[len(varying_indices_list) + position]
+                ] = axes
+        propagate_metadata(
+            opt_step_gm,
+            (*var_example, *deduped_cache),
+            dynamic_shapes=_subgraph_dynamic_shapes(
+                dynamic_shapes, step_names_after, inherited_after
+            ),
+        )
+        scene_rep.after = cost_model.evaluate_graph(opt_scene_gm)
+        step_rep.after = cost_model.evaluate_graph(opt_step_gm)
+
     rollout_mod = HoistedDiffusionRollout(
         scene_encoder=opt_scene_gm,
         denoise_step=opt_step_gm,
@@ -698,5 +1294,8 @@ def hoist_loop_invariant_conditioning(
         scene_encoder_report=scene_rep,
         denoise_step_report=step_rep,
         rollout_fidelity=rollout_fid,
+        boundary_cache_tensors_before=boundary_before,
+        boundary_cache_tensors_after=len(kept_cache_indices),
+        boundary_dedupe=boundary_dedupe_event,
     )
     return rollout_mod, hoist_report
