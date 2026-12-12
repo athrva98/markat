@@ -86,6 +86,32 @@ All notable changes to Markat are documented here. This project follows
   and unfolded producers): boundary 4 -> 3 tensors with exact
   (`torch.equal`) hoisted-vs-joint rollout parity; promoting the surviving
   input-independent cuts to step initializers is the follow-up slice.
+- MKT-1328 (#257 slice 2): promote surviving constant cuts to step
+  initializers. After dedupe, each surviving cut that is provably
+  input-independent *and* unmutated in the step graph (both MKT-1322 guards,
+  including scene-view alias classes) leaves the boundary: its value is
+  cloned onto the step module as a buffer named after the surviving
+  `cached_scene_*` placeholder, the placeholder becomes a `get_attr` read,
+  the scene output is removed, and orphaned scene buffers are dead-code
+  eliminated. `HoistedDiffusionRollout.encode_scene` therefore returns only
+  the crossed tensors for hoist-built rollouts (signatures unchanged;
+  user-constructed rollouts default to no promotion), and the exporter
+  records promoted tensors in the additive schedule field
+  `promoted_constant_tensors` (`source="step_initializer"`), outside
+  `scene_cache_tensors`, the runner's `kNumSceneCacheBuffers`, scene-cache
+  QDQ calibration/alignment, and the ORT verification feeds (which feed by
+  session-input position, so promoted names vanish automatically).
+  `LoopHoistReport` gains a `boundary_promotion` event and
+  `boundary_promoted_count`; `boundary_cache_tensors_after` is now the final
+  crossed count. Measured on the MKT-1322 duplicate-table fixture (folded
+  and unfolded producers): boundary 4 -> 1 crossed tensor (dedupe 4 -> 3,
+  then cos + sin promoted, 32 boundary bytes/tick no longer crossing) with
+  exact (`torch.equal`) rollout and single-step parity under a second scene
+  input; a constant copy mutated in the step graph stays crossed. Bundles
+  without promotion candidates serialize a byte-identical schedule, and the
+  non-constant DiT INT8 cache pin (589,824 bytes) is unaffected. Promotion
+  declines conservatively on structural mismatch and when it would leave
+  the scene encoder with no outputs.
 - MKT-1301 slice 3: Colab adoption example for a diffusion-policy hoisted
   bundle. New `examples/diffusion_demo.py` (`build_fixture()` /
   `build_model()` / `run_demo()` / `render_summary_table()`) wraps the

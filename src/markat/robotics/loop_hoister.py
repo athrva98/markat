@@ -83,10 +83,16 @@ class LoopHoistReport:
     rollout_fidelity: FidelityMetrics | None = None
     #: Scene-cache tensors crossing the boundary before post-split dedupe.
     boundary_cache_tensors_before: int = 0
-    #: Scene-cache tensors crossing the boundary after post-split dedupe.
+    #: Scene-cache tensors crossing the boundary after post-split dedupe
+    #: and constant promotion (the count the exporter schedule carries).
     boundary_cache_tensors_after: int = 0
     #: The dedupe rewrite, when any identical constant cuts were collapsed.
     boundary_dedupe: RewriteEvent | None = None
+    #: The promotion rewrite, when surviving constant cuts became step
+    #: initializers instead of boundary tensors.
+    boundary_promotion: RewriteEvent | None = None
+    #: How many constant cuts were promoted to step initializers.
+    boundary_promoted_count: int = 0
 
     @property
     def rollout_flop_reduction_ratio(self) -> float:
@@ -102,10 +108,17 @@ class LoopHoistReport:
             f"Total K-Step Rollout FLOPs:  {self.unhoisted_rollout_flops:,.0f} -> "
             f"{self.hoisted_rollout_flops:,.0f} ({self.rollout_flop_reduction_ratio * 100:.1f}% reduction)",
         ]
-        if self.boundary_dedupe is not None:
+        if self.boundary_dedupe is not None or self.boundary_promotion is not None:
+            notes: list[str] = []
+            if self.boundary_dedupe is not None:
+                notes.append("identical constants deduped")
+            if self.boundary_promotion is not None:
+                notes.append(
+                    f"{self.boundary_promoted_count} constants promoted to step initializers"
+                )
             lines.append(
                 f"Boundary Cache Tensors:      {self.boundary_cache_tensors_before} -> "
-                f"{self.boundary_cache_tensors_after} (identical constants deduped)"
+                f"{self.boundary_cache_tensors_after} ({'; '.join(notes)})"
             )
         if self.rollout_fidelity is not None:
             lines.append(
@@ -125,6 +138,21 @@ class HoistedDiffusionRollout(nn.Module):
     negative step -- MUST pass ``convention="noise_at_one"`` (here or to
     :meth:`rollout_euler`); Markat cannot infer the host convention, and
     the wrong declaration silently produces wrong actions.
+
+    Promoted constants (``promoted_constant_tensors``, MKT-1328): a rollout
+    built by :func:`hoist_loop_invariant_conditioning` may have its
+    surviving input-independent constant cuts removed from the scene/step
+    boundary and registered as buffers on ``denoise_step`` instead. Those
+    tensors are *not* part of :meth:`encode_scene`'s return tuple and are
+    *not* passed through ``scene_cache``; the step graph reads them directly
+    via ``get_attr`` (an ONNX initializer after export). The public
+    signatures are unchanged -- ``encode_scene`` still returns exactly the
+    crossed cache tuple ``scene_encoder`` now emits, and
+    :meth:`step_with_cache` / :meth:`rollout_euler` still consume that tuple
+    verbatim -- so callers that pass ``encode_scene(...)`` output through
+    keep working, while a caller that hand-builds a cache tuple against the
+    pre-promotion boundary must drop the promoted entries. User-constructed
+    rollouts default to ``promoted_constant_tensors=()`` and are unaffected.
     """
 
     def __init__(
@@ -136,6 +164,7 @@ class HoistedDiffusionRollout(nn.Module):
         num_steps: int = 10,
         *,
         convention: RolloutConvention = "noise_at_zero",
+        promoted_constant_tensors: Sequence[str] = (),
     ) -> None:
         super().__init__()
         self.scene_encoder = scene_encoder
@@ -144,8 +173,20 @@ class HoistedDiffusionRollout(nn.Module):
         self.invariant_indices = invariant_indices
         self.num_steps = num_steps
         self.convention = _validate_rollout_convention(convention)
+        #: Buffer names on ``denoise_step`` holding promoted constant cuts
+        #: (empty for user-constructed rollouts). Metadata for the exporter
+        #: schedule; execution reads them through the step graph itself.
+        self.promoted_constant_tensors = tuple(promoted_constant_tensors)
 
     def encode_scene(self, *invariant_inputs: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        """Return the crossed scene-cache tuple (promoted constants excluded).
+
+        Promoted constant cuts (see the class docstring) were removed from
+        ``scene_encoder``'s outputs when the rollout was built, so they are
+        absent here by construction and the returned tuple feeds
+        :meth:`step_with_cache`, :meth:`forward_single_step`, and
+        :meth:`rollout_euler` unchanged.
+        """
         cached = self.scene_encoder(*invariant_inputs)
         return cached if isinstance(cached, tuple) else (cached,)
 
@@ -224,6 +265,8 @@ class SceneCacheQuantization:
     ``scales[i]`` (and ``zero_points[i]`` for INT8) quantize the ``i``-th tensor
     produced by :meth:`HoistedDiffusionRollout.encode_scene`. FP8 (E4M3) grids
     carry no zero point, so ``zero_points`` is empty for that scheme.
+    Promoted constant cuts are step initializers, not ``encode_scene``
+    outputs, so they are never calibrated or quantized here (MKT-1328).
     """
 
     scheme: str
@@ -254,7 +297,9 @@ def calibrate_scene_cache_quantization(
     clips at eval time (measured: 3 batches -> 24.34 dB rollout SQNR vs
     49.93 dB with 16 disjoint batches on the tiny bundle fixture).
     A cache tensor that is always zero (or empty) falls back to a unit scale,
-    which quantizes its zeros exactly.
+    which quantizes its zeros exactly. Promoted constants never appear in
+    ``encode_scene`` output, so they are excluded from calibration by
+    construction (MKT-1328).
     """
     if scheme not in ("int8", "fp8"):
         raise ValueError(
@@ -1028,6 +1073,175 @@ def _dedupe_identical_constant_cuts(
     return tuple(kept), event
 
 
+def _promote_constant_cuts_to_step_initializers(
+    scene_gm: fx.GraphModule,
+    step_gm: fx.GraphModule,
+    cache_tensors: Sequence[Any],
+    *,
+    varying_count: int,
+) -> tuple[tuple[int, ...], RewriteEvent | None, tuple[str, ...]]:
+    """Promote surviving input-independent constant cuts to step initializers.
+
+    Runs after :func:`_dedupe_identical_constant_cuts`, on the simplified
+    subgraphs, so only the single surviving copy of each constant can
+    promote. A cut promotes only when BOTH guards pass: its scene producer
+    is provably input-independent (``_is_input_independent_constant``) and
+    its boundary position is not mutated in the step graph
+    (``_mutated_cache_indices`` expanded through scene-view alias classes
+    by ``_expand_mutation_through_scene_views``) -- a promoted tensor lives
+    in one step buffer read by every step, so an in-place mutation would
+    persist across all K steps. The materialized cache tensor must also
+    have usable bytes (``_constant_tensor_key``), which excludes non-tensor,
+    sparse, quantized, meta, and otherwise unloadable cuts.
+
+    For each promoted cut the value is cloned onto the step module as a
+    buffer named after the surviving ``cached_scene_*`` placeholder
+    (uniquified on collision), the step placeholder is replaced by a
+    ``get_attr`` read, the cut is removed from the scene outputs, and
+    orphaned scene/step buffers are cleaned up. Structural mismatches
+    (output-node count, boundary arity, a bare multi-arg scene output) and
+    a promotion that would leave the scene encoder with no outputs -- an
+    invalid ONNX graph -- decline the whole rewrite untouched. Returns the
+    crossed cache indices (relative to ``cache_tensors``), the recorded
+    rewrite, and the promoted buffer names in boundary order.
+    """
+    before = len(cache_tensors)
+    all_indices = tuple(range(before))
+    output_nodes = [n for n in scene_gm.graph.nodes if n.op == "output"]
+    step_placeholders = [n for n in step_gm.graph.nodes if n.op == "placeholder"]
+    step_output_nodes = [n for n in step_gm.graph.nodes if n.op == "output"]
+    if (
+        len(output_nodes) != 1
+        or len(step_output_nodes) != 1
+        or len(step_placeholders) != varying_count + before
+    ):
+        return all_indices, None, ()
+    output_node = output_nodes[0]
+    if len(output_node.args) == 1 and isinstance(output_node.args[0], (tuple, list)):
+        wrapped = True
+        scene_outputs: list[Any] = list(output_node.args[0])
+    elif len(output_node.args) == 1 and isinstance(output_node.args[0], fx.Node):
+        wrapped = False
+        scene_outputs = [output_node.args[0]]
+    else:
+        return all_indices, None, ()
+    if len(scene_outputs) != before:
+        return all_indices, None, ()
+
+    mutated = _mutated_cache_indices(step_gm, varying_count, before)
+    mutated = _expand_mutation_through_scene_views(scene_gm, scene_outputs, mutated)
+    candidates: list[int] = []
+    for idx, (producer, tensor) in enumerate(zip(scene_outputs, cache_tensors)):
+        if idx in mutated:
+            continue
+        if not isinstance(producer, fx.Node):
+            continue
+        if not _is_input_independent_constant(scene_gm, producer):
+            continue
+        if _constant_tensor_key(tensor) is None:
+            continue
+        candidates.append(idx)
+    if not candidates:
+        return all_indices, None, ()
+    candidate_set = set(candidates)
+    crossed = tuple(idx for idx in range(before) if idx not in candidate_set)
+    if not crossed:
+        return all_indices, None, ()
+
+    # Stable buffer names: the survivor placeholder's own name, uniquified
+    # against everything the step module already owns at its top level.
+    existing_names: set[str] = set()
+    for named in (
+        dict(step_gm.named_parameters()),
+        dict(step_gm.named_buffers()),
+        dict(step_gm.named_modules()),
+    ):
+        for name in named:
+            existing_names.add(name)
+            existing_names.add(name.split(".")[0])
+    cache_placeholders = step_placeholders[varying_count:]
+    promoted_names: dict[int, str] = {}
+    for idx in candidates:
+        base = cache_placeholders[idx].name
+        name = base
+        suffix = 0
+        while name in existing_names or name in promoted_names.values():
+            suffix += 1
+            name = f"{base}_promoted" if suffix == 1 else f"{base}_promoted_{suffix - 1}"
+        promoted_names[idx] = name
+
+    saved_bytes = 0
+    for idx in candidates:
+        tensor = cache_tensors[idx]
+        step_gm.register_buffer(
+            promoted_names[idx], tensor.detach().clone().contiguous()
+        )
+        saved_bytes += tensor.numel() * tensor.element_size()
+
+    carried = tuple(
+        scene_outputs[idx].meta["markat_lineage"]
+        for idx in candidates
+        if isinstance(scene_outputs[idx], fx.Node)
+        and "markat_lineage" in scene_outputs[idx].meta
+    )
+
+    # Step surgery first, while the scene producer nodes (and their
+    # metadata) are still intact: placeholder -> cloned buffer via get_attr.
+    for idx in candidates:
+        placeholder = cache_placeholders[idx]
+        users = list(placeholder.users.keys())
+        anchor = users[0] if users else step_output_nodes[0]
+        with step_gm.graph.inserting_before(anchor):
+            attr_node = step_gm.graph.get_attr(promoted_names[idx])
+        producer = scene_outputs[idx]
+        if isinstance(producer, fx.Node):
+            for key in ("markat_lineage", "tensor_meta"):
+                if key in producer.meta:
+                    attr_node.meta[key] = producer.meta[key]
+        tensor = cache_tensors[idx]
+        attr_node.meta["markat_shape"] = tuple(tensor.shape)
+        attr_node.meta["markat_dtype"] = tensor.dtype
+        attr_node.meta["is_static_const"] = True
+        placeholder.replace_all_uses_with(attr_node)
+        step_gm.graph.erase_node(placeholder)
+    step_gm.recompile()
+
+    # Scene surgery: drop promoted cuts from the outputs, then dead-code
+    # the producers and orphaned buffers away.
+    new_outputs = tuple(
+        producer for idx, producer in enumerate(scene_outputs) if idx not in candidate_set
+    )
+    output_node.args = (new_outputs,) if wrapped else (new_outputs[0],)
+    scene_gm.graph.eliminate_dead_code()
+    scene_gm.recompile()
+
+    from markat.egraph.pass_runner import _cleanup_unused_submodules_and_buffers
+
+    _cleanup_unused_submodules_and_buffers(scene_gm)
+    _cleanup_unused_submodules_and_buffers(step_gm)
+    scene_gm.graph.lint()
+    step_gm.graph.lint()
+
+    event = RewriteEvent(
+        phase="boundary_promotion",
+        rule_name="constant_cut_to_step_initializer",
+        description=(
+            f"Promoted {len(candidates)} input-independent constant cut "
+            f"tensor(s) to step initializers; boundary cache tensors "
+            f"{before} -> {len(crossed)}"
+        ),
+        nodes_before=before,
+        nodes_after=len(crossed),
+        bytes_delta=float(-saved_bytes),
+        rewrite_id=next_rewrite_key(
+            scene_gm, "boundary_promotion", "constant_cut_to_step_initializer"
+        ),
+        target_nodes=tuple(promoted_names[idx] for idx in candidates),
+        carried_lineage=carried,
+    )
+    return crossed, event, tuple(promoted_names[idx] for idx in candidates)
+
+
 def hoist_loop_invariant_conditioning(
     step_model: nn.Module,
     example_step_inputs: Sequence[torch.Tensor],
@@ -1211,6 +1425,12 @@ def hoist_loop_invariant_conditioning(
     # graph (not the raw split) is the authority for in-place mutation.
     # The exporter derives its cache list from these two graphs, so
     # rewriting them here keeps every downstream name/count consistent.
+    #
+    # 5. Constant promotion (MKT-1328): each dedupe survivor that is
+    # provably input-independent and unmutated in the step graph leaves the
+    # boundary entirely and becomes a buffer (export initializer) on the
+    # step module. Same simplified-graph authority and guards as dedupe;
+    # the crossed cache the step still consumes shrinks accordingly.
     boundary_before = len(opt_cache)
     kept_cache_indices, boundary_dedupe_event = _dedupe_identical_constant_cuts(
         opt_scene_gm,
@@ -1218,12 +1438,21 @@ def hoist_loop_invariant_conditioning(
         tuple(opt_cache),
         varying_count=len(varying_indices_list),
     )
-    if boundary_dedupe_event is not None:
+    deduped_cache = tuple(opt_cache[i] for i in kept_cache_indices)
+    crossed_cache_indices, boundary_promotion_event, promoted_names = (
+        _promote_constant_cuts_to_step_initializers(
+            opt_scene_gm,
+            opt_step_gm,
+            deduped_cache,
+            varying_count=len(varying_indices_list),
+        )
+    )
+    if boundary_dedupe_event is not None or boundary_promotion_event is not None:
         from markat.egraph.pass_runner import _cleanup_unused_submodules_and_buffers
 
         _cleanup_unused_submodules_and_buffers(opt_scene_gm)
         _cleanup_unused_submodules_and_buffers(opt_step_gm)
-        deduped_cache = tuple(opt_cache[i] for i in kept_cache_indices)
+        crossed_cache = tuple(deduped_cache[i] for i in crossed_cache_indices)
         scene_names_after = tuple(
             node.name for node in opt_scene_gm.graph.nodes if node.op == "placeholder"
         )
@@ -1239,7 +1468,8 @@ def hoist_loop_invariant_conditioning(
             cut_nodes, _declared_dims_by_symbol(dynamic_shapes)
         )
         inherited_after: dict[str, Any] = {}
-        for position, original_idx in enumerate(kept_cache_indices):
+        for position, deduped_idx in enumerate(crossed_cache_indices):
+            original_idx = kept_cache_indices[deduped_idx]
             axes = inherited_all.get(f"cached_scene_{original_idx}")
             if axes:
                 inherited_after[
@@ -1247,7 +1477,7 @@ def hoist_loop_invariant_conditioning(
                 ] = axes
         propagate_metadata(
             opt_step_gm,
-            (*var_example, *deduped_cache),
+            (*var_example, *crossed_cache),
             dynamic_shapes=_subgraph_dynamic_shapes(
                 dynamic_shapes, step_names_after, inherited_after
             ),
@@ -1262,6 +1492,7 @@ def hoist_loop_invariant_conditioning(
         invariant_indices=tuple(invariant_indices_list),
         num_steps=num_steps,
         convention=validated_convention,
+        promoted_constant_tensors=promoted_names,
     ).eval()
 
     # Verify full K-step Euler rollout numerical parity against original `step_model`!
@@ -1313,7 +1544,9 @@ def hoist_loop_invariant_conditioning(
         denoise_step_report=step_rep,
         rollout_fidelity=rollout_fid,
         boundary_cache_tensors_before=boundary_before,
-        boundary_cache_tensors_after=len(kept_cache_indices),
+        boundary_cache_tensors_after=len(crossed_cache_indices),
         boundary_dedupe=boundary_dedupe_event,
+        boundary_promotion=boundary_promotion_event,
+        boundary_promoted_count=len(promoted_names),
     )
     return rollout_mod, hoist_report
