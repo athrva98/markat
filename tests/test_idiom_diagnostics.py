@@ -3551,3 +3551,108 @@ def test_eager_filler_and_scale_combo_helpers_return_exact_values() -> None:
     assert value is None and reason is not None and "not concrete" in reason
     value, reason = _combine_scale_factors([("default", 1.0), ("default", 1.0)], 16)
     assert reason is None and value == 0.0625
+
+
+# ---------------------------------------------------------------------------
+# MKT-1336 fix round 1: operand cast chains must be preserved exactly.
+#
+# Regression for the reviewer probe: feeding SDPA from peeled cores dropped
+# a lossy AV V-cast (fp32 V core downcast to fp16/bf16 at the AV matmul).
+# The fix feeds cast(as-written operand, compute_dtype) for Q/K/V, so the
+# widening to fp32 is exact and the cast rounding survives bit-for-bit.
+# ---------------------------------------------------------------------------
+
+
+class _EagerVDowncastAttention(nn.Module):
+    """fp32 chain whose AV operands downcast: ``attn.to(dt) @ v_rep.to(dt)``."""
+
+    def __init__(self, dtype: torch.dtype = torch.float16) -> None:
+        super().__init__()
+        self.dtype = dtype
+
+    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        scores = torch.matmul(q.float(), _repeat_kv_factor(k, q).float().transpose(2, 3)) / math.sqrt(q.shape[-1])
+        scores = torch.where(mask, scores, torch.full_like(scores, float("-inf")))
+        attn = torch.softmax(scores, dim=-1)
+        return torch.matmul(attn.to(self.dtype), _repeat_kv_factor(v, q).to(self.dtype))
+
+
+class _EagerLossyQCastAttention(nn.Module):
+    """Q operand cast ``float().half().float()`` at the scores matmul."""
+
+    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        scores = torch.matmul(
+            q.float().half().float(), _repeat_kv_factor(k, q).float().transpose(2, 3)
+        ) / math.sqrt(q.shape[-1])
+        scores = torch.where(mask, scores, torch.full_like(scores, float("-inf")))
+        attn = torch.softmax(scores, dim=-1)
+        return torch.matmul(attn.to(v.dtype), _repeat_kv_factor(v, q))
+
+
+class _EagerScaleInsideCastAttention(nn.Module):
+    """Q operand ``(q * 0.5).float()``: scalar scale inside the cast layer."""
+
+    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        scores = torch.matmul(
+            (q * 0.5).float(), _repeat_kv_factor(k, q).float().transpose(2, 3)
+        ) / math.sqrt(q.shape[-1])
+        scores = torch.where(mask, scores, torch.full_like(scores, float("-inf")))
+        attn = torch.softmax(scores, dim=-1)
+        return torch.matmul(attn.to(v.dtype), _repeat_kv_factor(v, q))
+
+
+def test_eager_v_downcast_at_av_rewrites_preserving_cast() -> None:
+    """fp32 inputs with a lossy V downcast at AV: SDPA must be fed the
+    as-written (already-rounded) V operand widened to fp32, not the fp32
+    core. Asserts the feed wiring plus the measured parity pins."""
+    torch.manual_seed(1800)
+    q, k, v, mask = _attn_inputs()
+    mask = mask.clone()
+    mask[..., 0] = True
+    inputs = (q, k, v, mask)
+    for dtype, pin in ((torch.float16, _SDPA_FP16_SQNR_PIN_DB), (torch.bfloat16, _SDPA_BF16_SQNR_PIN_DB)):
+        model = _EagerVDowncastAttention(dtype).eval()
+        gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+        _assert_eager_sdpa_rewritten(gm, report)
+        node = _sdpa_nodes(gm)[0]
+        # Q feed is the as-written .float() cast node, not the placeholder core.
+        assert "float" in str(node.args[0].target), node.args[0].target
+        # V feed is cast(as-written V operand): a _to_copy widening whose
+        # input is the original .to(dtype) AV cast node.
+        v_feed = node.args[2]
+        assert "_to_copy" in str(v_feed.target), v_feed.target
+        assert "to" in str(v_feed.args[0].target), v_feed.args[0].target
+        with torch.no_grad():
+            out = gm(*inputs)
+            ref = model(*inputs)
+        assert out.dtype == dtype
+        assert _sqnr_db(ref, out) >= pin, (dtype, _sqnr_db(ref, out))
+
+
+def test_eager_lossy_q_cast_and_scale_inside_cast_decline() -> None:
+    """Symmetric Q/K audit: a lossy Q cast chain declines as mixed targets,
+    and a scalar scale inside a cast layer declines instead of peeling the
+    scale through the cast's rounding."""
+    torch.manual_seed(1801)
+    inputs = _attn_inputs()
+    _assert_eager_variant_declined(_EagerLossyQCastAttention().eval(), inputs, "mixed dtypes")
+    _assert_eager_variant_declined(_EagerScaleInsideCastAttention().eval(), inputs, "inside a cast")
+
+
+def test_eager_peel_scalar_inside_cast_returns_reason() -> None:
+    """Direct pin: peeling ``(x * 0.5).float()`` declines; ``x.float() * 0.5``
+    peels the scalar and keeps the cast for the SDPA feed."""
+    from markat.structure.specializer import _leading_scalar_stripped_operand, _peel_attention_operand
+
+    graph = fx.Graph()
+    x = _fx_placeholder(graph, "x")
+    scaled = _fx_function(graph, torch.mul, (x, 0.5))
+    cast_outside = _fx_method(graph, "float", (scaled,))
+    core, _targets, _scale, reason = _peel_attention_operand(cast_outside, allow_scale=True)
+    assert core is None and reason is not None and "inside a cast" in reason
+    floated = _fx_method(graph, "float", (x,))
+    scaled_outside = _fx_function(graph, torch.mul, (floated, 0.5))
+    core, _targets, scale, reason = _peel_attention_operand(scaled_outside, allow_scale=True)
+    assert core is x and scale == 0.5 and reason is None
+    assert _leading_scalar_stripped_operand(scaled_outside) is floated
+    assert _leading_scalar_stripped_operand(floated) is floated

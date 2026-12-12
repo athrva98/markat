@@ -1939,12 +1939,16 @@ def _av_matmul_through_passthrough(
 def _find_eager_attention_chains(nodes: list[fx.Node]) -> list[_EagerAttentionChain]:
     """Match complete eager-attention chains, once per softmax.
 
-    Detector predicates are exactly the slice-1 counter's: softmax over the
-    last dim, scores unwrapping through a mask application to a QK matmul
-    whose K operand is a last-two transpose of an expanded tensor (or whose
-    AV partner V operand is expanded), and an AV matmul consuming the
-    softmax. Detailed layer extraction runs only on detector-complete
-    chains and records failures as ``unsupported`` for the recognizer.
+    Detector predicates are the slice-1 counter's, with one extension: the
+    AV-matmul search also sees through dropout nodes (recorded as
+    ``via_dropout``) so the recognizer can decline those chains, meaning
+    this finder (and therefore the counter) also counts dropout-intervening
+    chains. Otherwise the counter is unchanged: softmax over the last dim,
+    scores unwrapping through a mask application to a QK matmul whose K
+    operand is a last-two transpose of an expanded tensor (or whose AV
+    partner V operand is expanded), and an AV matmul consuming the softmax.
+    Detailed layer extraction runs only on detector-complete chains and
+    records failures as ``unsupported`` for the recognizer.
     """
     chains: list[_EagerAttentionChain] = []
     for node in nodes:
@@ -2100,6 +2104,18 @@ def _peel_attention_operand(
                 factor = divisor if name == "mul" else 1.0 / divisor
                 peeled = left
             if factor is not None and peeled is not None:
+                if targets:
+                    # A scalar layer inside a cast layer: peeling the scalar
+                    # into the SDPA scale would drop the cast's rounding of
+                    # the scaled operand, so this nesting declines while
+                    # scalar-outside-cast (``q.float() * c``) rewrites by
+                    # feeding the cast node itself.
+                    return (
+                        None,
+                        targets,
+                        scale,
+                        f"scalar scale layer at {current.name} sits inside a cast layer",
+                    )
                 scale = factor if scale is None else scale * factor
                 current = peeled
                 continue
@@ -2107,6 +2123,30 @@ def _peel_attention_operand(
     if not isinstance(current, fx.Node):
         return None, targets, scale, "operand is not a tensor node"
     return current, targets, scale, None
+
+
+def _leading_scalar_stripped_operand(node: Any) -> Any:
+    """Operand as written minus its leading (outermost) scalar scale layers.
+
+    The SDPA feed for Q/K is this node cast to the compute dtype: cast
+    layers below the peeled scalars (e.g. ``q.float() * c``) stay in the
+    graph exactly as written, preserving any rounding they applied, while
+    the peeled scalar folds into the SDPA scale argument.
+    """
+    current = node
+    for _ in range(8):
+        if not isinstance(current, fx.Node) or len(current.args) < 2:
+            break
+        if _idiom_op_name(current) not in ("mul", "div", "truediv"):
+            break
+        left, right = current.args[0], current.args[1]
+        if _is_idiom_scalar(left) and isinstance(right, fx.Node) and _idiom_op_name(current) == "mul":
+            current = right
+        elif _is_idiom_scalar(right) and isinstance(left, fx.Node):
+            current = left
+        else:
+            break
+    return current
 
 
 def _shape_last_index_node(node: Any, cores: tuple[fx.Node, ...]) -> bool:
@@ -2202,6 +2242,13 @@ class _EagerSDPAPlan(NamedTuple):
     q_core: fx.Node
     k_core: fx.Node
     v_core: fx.Node
+    # As-written SDPA feeds (Q/K minus leading scalar layers, V verbatim),
+    # cast to compute_dtype at rewrite time so operand cast chains keep
+    # their rounding exactly; the *_core nodes above are peel results used
+    # only for the dtype/shape gates.
+    q_feed: fx.Node
+    k_feed: fx.Node
+    v_feed: fx.Node
     mask_kind: str
     mask_node: fx.Node
     mask_keep_when_true: bool
@@ -2572,6 +2619,9 @@ def _evaluate_eager_attention_chain(
         q_core=q_core,
         k_core=k_core,
         v_core=v_core,
+        q_feed=_leading_scalar_stripped_operand(chain.q_operand),
+        k_feed=_leading_scalar_stripped_operand(chain.k_operand),
+        v_feed=chain.v_operand,
         mask_kind=mask_kind,
         mask_node=mask_node,
         mask_keep_when_true=mask_keep_when_true,
@@ -2592,8 +2642,11 @@ def _try_rewrite_eager_attention_to_sdpa(
     where the chain's fp32 compute requires them) between the AV matmul's
     position and its consumers; the expanded K/V tensors feed SDPA
     directly, so ``enable_gqa`` stays off and head counts match by
-    construction. Declined chains stay untouched and recorded, keeping
-    their slice-1 diagnostic.
+    construction. SDPA operands are the as-written Q/K/V operands (minus
+    leading scalar scale layers on Q/K) cast to the compute dtype, never
+    the peeled cores, so operand cast chains keep their rounding exactly.
+    Declined chains stay untouched and recorded, keeping their slice-1
+    diagnostic.
     """
     disc = discoveries if discoveries is not None else {}
     events: list[RewriteEvent] = []
@@ -2628,9 +2681,13 @@ def _try_rewrite_eager_attention_to_sdpa(
             )
 
         with gm.graph.inserting_before(av):
-            q_feed = _cast_to(plan.q_core, plan.compute_dtype)
-            k_feed = _cast_to(plan.k_core, plan.compute_dtype)
-            v_feed = _cast_to(plan.v_core, plan.compute_dtype)
+            # Cast the as-written operands (not the peeled cores) to the
+            # compute dtype: the widening is exact, so any rounding in the
+            # operand cast chains (e.g. a V downcast at the AV matmul) is
+            # preserved bit-for-bit before SDPA sees the tensor.
+            q_feed = _cast_to(plan.q_feed, plan.compute_dtype)
+            k_feed = _cast_to(plan.k_feed, plan.compute_dtype)
+            v_feed = _cast_to(plan.v_feed, plan.compute_dtype)
             if plan.mask_kind == "where":
                 if plan.mask_keep_when_true:
                     mask_feed: fx.Node = plan.mask_node
@@ -2665,6 +2722,8 @@ def _try_rewrite_eager_attention_to_sdpa(
                     (sdpa_node,),
                     {"dtype": plan.v_dtype},
                 )
+        # AV metadata copied as a starting point; harmless if stale, since
+        # simplify re-propagates metadata after Phase 1A.
         sdpa_node.meta.update(av.meta)
         if terminal is not sdpa_node:
             terminal.meta.update(av.meta)
