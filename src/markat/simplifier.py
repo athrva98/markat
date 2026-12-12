@@ -43,6 +43,7 @@ from markat.report import FidelityMetrics, RewriteEvent, SimplificationReport
 from markat.robotics.multistream import vectorize_isomorphic_streams
 from markat.structure.specializer import (
     _diagnose_unlowered_idioms,
+    _try_rewrite_decomposed_rmsnorm,
     _try_specialize_functional_sdpa,
     _try_specialize_mha,
     _try_specialize_structured_weights,
@@ -219,6 +220,13 @@ class MarkatSimplifier:
                     gm, self.config.structural, observed_masks, report.structural_discoveries
                 )
             )
+            # MKT-1325 slice 2a: lower decomposed RMSNorm chains to fused
+            # rms_norm nodes (declines recorded, graph unchanged for them),
+            # before diagnostics so rewritten chains go silent.
+            rms_events, rms_declines = _try_rewrite_decomposed_rmsnorm(
+                gm, report.structural_discoveries
+            )
+            phase_events.extend([*rms_events, *rms_declines])
             # MKT-1320 slice 1: record one diagnostic per idiom the
             # specializers above left unlowered (eager GQA attention,
             # decomposed RMSNorm, rotate-half RoPE). Read-only: the graph
