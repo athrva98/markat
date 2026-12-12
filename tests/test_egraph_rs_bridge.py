@@ -45,8 +45,20 @@ class _FakeRustEGraph:
         dtype: str | None,
         is_const: bool,
         scalar_val: float | None,
+        bounds_max: float | None = None,
+        bounds_min_nonzero: float | None = None,
+        bounds_has_zero: bool | None = None,
     ) -> int:
-        if shape is None and dtype is None and not is_const and scalar_val is None:
+        const_bounds = None
+        if bounds_max is not None and bounds_min_nonzero is not None and bounds_has_zero is not None:
+            const_bounds = (bounds_max, bounds_min_nonzero, bounds_has_zero)
+        if (
+            shape is None
+            and dtype is None
+            and not is_const
+            and scalar_val is None
+            and const_bounds is None
+        ):
             meta = None
         else:
             meta = ClassMeta(
@@ -54,6 +66,7 @@ class _FakeRustEGraph:
                 dtype=dtype,
                 is_const=is_const,
                 scalar_val=scalar_val,
+                const_bounds=const_bounds,
             )
         return self._graph.add(ENode(op, tuple(args), tuple(attrs)), meta)
 
@@ -82,8 +95,19 @@ class _FakeRustEGraph:
             ec = self._graph.classes[root]
             shape = None if ec.meta.shape is None else list(ec.meta.shape)
             nodes = [(n.op, list(n.args), list(n.attrs)) for n in ec.nodes]
+            bounds = ec.meta.const_bounds
             result.append(
-                (cid, shape, ec.meta.dtype, ec.meta.is_const, ec.meta.scalar_val, nodes)
+                (
+                    cid,
+                    shape,
+                    ec.meta.dtype,
+                    ec.meta.is_const,
+                    ec.meta.scalar_val,
+                    bounds[0] if bounds is not None else None,
+                    bounds[1] if bounds is not None else None,
+                    bounds[2] if bounds is not None else None,
+                    nodes,
+                )
             )
         return result
 

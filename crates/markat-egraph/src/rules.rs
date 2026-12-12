@@ -400,6 +400,149 @@ fn div_recip_refused(const_value: f64, tag: &str) -> bool {
     }
 }
 
+/// Per-element constant bounds: `(max_abs, min_nonzero_abs, has_zero)`.
+type ConstBounds = (f64, f64, bool);
+
+/// Per-element bounds of a constant class: derived from `scalar_val` when
+/// present, else the lifter-supplied `const_bounds`. Mirrors
+/// `_meta_const_bounds` in `rules.py` (MKT-1331).
+fn meta_const_bounds(meta: &ClassMeta) -> Option<ConstBounds> {
+    match meta.scalar_val {
+        Some(value) => {
+            let magnitude = value.abs();
+            Some((
+                magnitude,
+                if magnitude > 0.0 {
+                    magnitude
+                } else {
+                    f64::INFINITY
+                },
+                magnitude == 0.0,
+            ))
+        }
+        None => meta.const_bounds,
+    }
+}
+
+/// Product bounds of two constant summaries. Mirrors
+/// `_product_const_bounds` in `rules.py`.
+fn product_const_bounds(first: (f64, f64, bool), second: (f64, f64, bool)) -> (f64, f64, bool) {
+    (first.0 * second.0, first.1 * second.1, first.2 || second.2)
+}
+
+/// Sound max bound for a constant matmul result (MKT-1331): every output
+/// element is a sum of `contraction` products, bounded by
+/// `K * max_a * max_b`; no nonzero lower bound is sound (cancellation),
+/// recorded as the `0.0` sentinel with `has_zero` set. Mirrors
+/// `_matmul_const_bounds` in `rules.py`.
+fn matmul_const_bounds(
+    left: &ClassMeta,
+    right: &ClassMeta,
+    contraction: &Dim,
+) -> Option<ConstBounds> {
+    let k = match contraction {
+        Dim::Int(value) => *value as f64,
+        _ => return None,
+    };
+    let left_bounds = meta_const_bounds(left)?;
+    let right_bounds = meta_const_bounds(right)?;
+    Some((k * left_bounds.0 * right_bounds.0, 0.0, true))
+}
+
+/// Bounds of both operands, or `None` when either is unknown. Mirrors
+/// `_tensor_bounds_or_none` in `rules.py`.
+fn tensor_bounds_or_none(
+    first: &ClassMeta,
+    second: &ClassMeta,
+) -> Option<(ConstBounds, ConstBounds)> {
+    Some((meta_const_bounds(first)?, meta_const_bounds(second)?))
+}
+
+/// Scalar-operand side of the tensor guards. Mirrors
+/// `_scalar_operand_refused` in `rules.py`.
+fn scalar_operand_refused(meta: &ClassMeta, tag: &str) -> bool {
+    let Some(value) = meta.scalar_val else {
+        return false;
+    };
+    let Some((max_finite, _, min_normal)) = float_extremes(tag) else {
+        return false;
+    };
+    let magnitude = value.abs();
+    magnitude > 0.0 && (magnitude < min_normal || magnitude > max_finite)
+}
+
+/// Whether a tensor-constant product fold is refused because some
+/// broadcast product could overflow or land subnormal. Mirrors
+/// `_mul_tensor_const_refused` in `rules.py`.
+fn mul_tensor_const_refused(
+    first_meta: &ClassMeta,
+    second_meta: &ClassMeta,
+    bounds: (ConstBounds, ConstBounds),
+    tag: &str,
+) -> bool {
+    if scalar_operand_refused(first_meta, tag) || scalar_operand_refused(second_meta, tag) {
+        return true;
+    }
+    let (max_finite, min_normal) = match float_extremes(tag) {
+        Some((max_finite, _, min_normal)) => (max_finite, Some(min_normal)),
+        None => (f64::MAX, None),
+    };
+    let product_max = bounds.0 .0 * bounds.1 .0;
+    if !product_max.is_finite() || product_max > max_finite {
+        return true;
+    }
+    match min_normal {
+        Some(min_normal) => bounds.0 .1 * bounds.1 .1 < min_normal,
+        None => false,
+    }
+}
+
+/// Whether a tensor-constant sum fold is refused because some broadcast
+/// sum could overflow. Mirrors `_add_tensor_const_refused` in `rules.py`.
+fn add_tensor_const_refused(bounds: (ConstBounds, ConstBounds), tag: &str) -> bool {
+    let max_finite = match float_extremes(tag) {
+        Some((max_finite, _, _)) => max_finite,
+        None => f64::MAX,
+    };
+    let total_max = bounds.0 .0 + bounds.1 .0;
+    !total_max.is_finite() || total_max > max_finite
+}
+
+/// Whether a tensor-constant reciprocal fold is refused because some
+/// reciprocal could overflow, be zero, or land subnormal. Mirrors
+/// `_div_tensor_const_refused` in `rules.py`.
+fn div_tensor_const_refused(bounds: ConstBounds, tag: &str) -> bool {
+    if bounds.2 {
+        return true;
+    }
+    let (max_finite, min_normal) = match float_extremes(tag) {
+        Some((max_finite, _, min_normal)) => (max_finite, Some(min_normal)),
+        None => (f64::MAX, None),
+    };
+    let recip_max = if bounds.1 == f64::INFINITY {
+        0.0
+    } else {
+        1.0 / bounds.1
+    };
+    if !recip_max.is_finite() || recip_max > max_finite {
+        return true;
+    }
+    let recip_min = if bounds.0 == f64::INFINITY {
+        0.0
+    } else if bounds.0 > 0.0 {
+        1.0 / bounds.0
+    } else {
+        f64::INFINITY
+    };
+    if recip_min == 0.0 {
+        return true;
+    }
+    match min_normal {
+        Some(min_normal) => recip_min < min_normal,
+        None => false,
+    }
+}
+
 /// Inverse-constant cancellation target (`(x + c) - c` / `(x - c) + c` -> `x`).
 ///
 /// Mirrors `_const_cancel` in `rules.py`: integer dtypes only (the Z/2^n ring
@@ -700,6 +843,9 @@ pub fn canonical_slot_class(eg: &mut EGraph, base: usize, layout: &Layout) -> Op
         dtype: base_meta.dtype,
         is_const: base_meta.is_const,
         scalar_val: None,
+        // A layout preserves the element multiset (MKT-1331). Mirrors
+        // `canonical_slot_class` in `rules.py`.
+        const_bounds: base_meta.const_bounds,
     };
     if let Some(permutation) = layout.permutation() {
         return Some(eg.add(
@@ -812,6 +958,7 @@ fn apply_layout_pushdown(
                 dtype: main_meta.dtype,
                 is_const: main_meta.is_const,
                 scalar_val: None,
+                const_bounds: None,
             };
             return Some(eg.add(ENode::new(ew_op, vec![moved_cid], Vec::new()), Some(meta)));
         }
@@ -837,6 +984,7 @@ fn apply_layout_pushdown(
             dtype: main_meta.dtype,
             is_const: main_meta.is_const && other_meta.is_const,
             scalar_val: None,
+            const_bounds: None,
         };
         return Some(eg.add(ENode::new(ew_op, args, Vec::new()), Some(meta)));
     }
@@ -904,6 +1052,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     dtype: None,
                     is_const: true,
                     scalar_val: Some(0.0),
+                    const_bounds: None,
                 };
                 Some(eg.add(
                     ENode::new("scalar", Vec::new(), vec![Attr::float(0.0)]),
@@ -948,11 +1097,21 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
             if comb_shape.is_none() && (my.shape.is_some() || mz.shape.is_some()) {
                 return None;
             }
+            let mut comb_bounds = None;
             if let (Some(first), Some(second)) = (my.scalar_val, mz.scalar_val) {
                 let tag = const_float_tag(&cid_meta.dtype, &my.dtype);
                 if mul_const_refused(first, second, &tag) {
                     return None;
                 }
+            } else {
+                // Tensor-constant path (MKT-1331): refuse on unknown bounds
+                // or a possible overflow/subnormal broadcast product.
+                let bounds = tensor_bounds_or_none(&my, &mz)?;
+                let tag = const_float_tag(&cid_meta.dtype, &my.dtype);
+                if mul_tensor_const_refused(&my, &mz, bounds, &tag) {
+                    return None;
+                }
+                comb_bounds = Some(product_const_bounds(bounds.0, bounds.1));
             }
             let comb_val = match (my.scalar_val, mz.scalar_val) {
                 (Some(a), Some(b)) => Some(a * b),
@@ -967,6 +1126,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     dtype: my.dtype,
                     is_const: true,
                     scalar_val: comb_val,
+                    const_bounds: comb_bounds,
                 },
             );
             Some(add_node(eg, "mul", vec![x, yz], cid_meta))
@@ -978,10 +1138,22 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
             if !(my.is_const && (my.scalar_val.is_none() || my.scalar_val.unwrap().abs() > 1e-12)) {
                 return None;
             }
+            let mut recip_bounds = None;
             if let Some(value) = my.scalar_val {
                 let tag = const_float_tag(&cid_meta.dtype, &my.dtype);
                 if div_recip_refused(value, &tag) {
                     return None;
+                }
+            } else {
+                // Tensor-constant path (MKT-1331): refuse on unknown bounds
+                // or a possible overflow/zero/subnormal reciprocal element.
+                let cbounds = meta_const_bounds(&my)?;
+                let tag = const_float_tag(&cid_meta.dtype, &my.dtype);
+                if div_tensor_const_refused(cbounds, &tag) {
+                    return None;
+                }
+                if cbounds.0 != 0.0 && cbounds.0 != f64::INFINITY && cbounds.1 != f64::INFINITY {
+                    recip_bounds = Some((1.0 / cbounds.1, 1.0 / cbounds.0, false));
                 }
             }
             let one = eg.add(
@@ -991,6 +1163,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     dtype: None,
                     is_const: true,
                     scalar_val: Some(1.0),
+                    const_bounds: None,
                 }),
             );
             let inv_val = my.scalar_val.map(|value| 1.0 / value);
@@ -1003,6 +1176,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     dtype: my.dtype,
                     is_const: true,
                     scalar_val: inv_val,
+                    const_bounds: recip_bounds,
                 },
             );
             Some(add_node(eg, "mul", vec![x, recip], cid_meta))
@@ -1015,6 +1189,17 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
             if !(ms.is_const && mw.is_const) {
                 return None;
             }
+            // Tensor-constant guard (MKT-1331): refuse on unknown
+            // scale/weight bounds or a possible overflow/subnormal
+            // scale*weight product. Mirrors `_absorb_scale_into_matmul`.
+            // Evaluated before `mw.shape` is moved out below.
+            let swb = tensor_bounds_or_none(&ms, &mw)?;
+            let tag = const_float_tag(&cid_meta.dtype, &mw.dtype);
+            if mul_tensor_const_refused(&ms, &mw, swb, &tag) {
+                return None;
+            }
+            let scaled_bounds = Some(product_const_bounds(swb.0, swb.1));
+            let scale_bounds = meta_const_bounds(&ms);
             let weight_shape = mw.shape?;
             if weight_shape.len() != 2 {
                 return None;
@@ -1030,6 +1215,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                         dtype: mw.dtype,
                         is_const: true,
                         scalar_val: None,
+                        const_bounds: scaled_bounds,
                     },
                 );
                 return Some(add_node(eg, "matmul", vec![x, sw], cid_meta));
@@ -1046,6 +1232,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                             dtype: ms.dtype,
                             is_const: true,
                             scalar_val: None,
+                            const_bounds: scale_bounds,
                         },
                     );
                     let sw = add_node(
@@ -1057,6 +1244,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                             dtype: mw.dtype,
                             is_const: true,
                             scalar_val: None,
+                            const_bounds: scaled_bounds,
                         },
                     );
                     return Some(add_node(eg, "matmul", vec![x, sw], cid_meta));
@@ -1073,6 +1261,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
             mx.shape.as_ref()?;
             let (sy, sz) = (my.shape.as_ref()?, mz.shape.as_ref()?);
             if sy.len() == 2 && sz.len() == 2 && sy[1] == sz[0] {
+                let yz_bounds = matmul_const_bounds(&my, &mz, &sy[1]);
                 let yz = add_node(
                     eg,
                     "matmul",
@@ -1082,6 +1271,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                         dtype: my.dtype.clone(),
                         is_const: my.is_const && mz.is_const,
                         scalar_val: None,
+                        const_bounds: yz_bounds,
                     },
                 );
                 Some(add_node(eg, "matmul", vec![x, yz], cid_meta))
@@ -1097,6 +1287,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
             let cid_meta = meta(eg, cid);
             let (sx, sy, sz) = (mx.shape.as_ref()?, my.shape.as_ref()?, mz.shape.as_ref()?);
             if sx.len() >= 2 && sy.len() == 2 && sz.len() == 2 && sx[sx.len() - 1] == sy[0] {
+                let xy_bounds = matmul_const_bounds(&mx, &my, &sx[sx.len() - 1]);
                 let mut xy_shape = sx[..sx.len() - 1].to_vec();
                 xy_shape.push(sy[1].clone());
                 let xy = add_node(
@@ -1108,6 +1299,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                         dtype: mx.dtype.clone(),
                         is_const: mx.is_const && my.is_const,
                         scalar_val: None,
+                        const_bounds: xy_bounds,
                     },
                 );
                 Some(add_node(eg, "matmul", vec![xy, z], cid_meta))
@@ -1132,6 +1324,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
             {
                 return None;
             }
+            let ab_bounds = matmul_const_bounds(&ma, &mb, &sa[1]);
             let ab = add_node(
                 eg,
                 "matmul",
@@ -1141,6 +1334,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     dtype: ma.dtype.clone(),
                     is_const: ma.is_const && mb.is_const,
                     scalar_val: None,
+                    const_bounds: ab_bounds,
                 },
             );
             let x_ab = add_node(
@@ -1152,6 +1346,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     dtype: mx.dtype.clone(),
                     is_const: false,
                     scalar_val: None,
+                    const_bounds: None,
                 },
             );
             let b1_2d = add_node_attrs(
@@ -1164,8 +1359,10 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     dtype: mb1.dtype.clone(),
                     is_const: mb1.is_const,
                     scalar_val: None,
+                    const_bounds: meta_const_bounds(&mb1),
                 },
             );
+            let b_prod_bounds = matmul_const_bounds(&mb1, &mb, &sb1[0]);
             let b_prod_2d = add_node(
                 eg,
                 "matmul",
@@ -1175,6 +1372,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     dtype: mb1.dtype.clone(),
                     is_const: mb1.is_const && mb.is_const,
                     scalar_val: None,
+                    const_bounds: b_prod_bounds,
                 },
             );
             let b_prod = add_node_attrs(
@@ -1187,6 +1385,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     dtype: mb1.dtype.clone(),
                     is_const: mb1.is_const && mb.is_const,
                     scalar_val: None,
+                    const_bounds: None,
                 },
             );
             Some(add_node(eg, "add", vec![x_ab, b_prod], cid_meta))
@@ -1207,6 +1406,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                             dtype: ma.dtype.clone(),
                             is_const: ma.is_const && mb.is_const,
                             scalar_val: None,
+                            const_bounds: None,
                         },
                     );
                     Some(add_node(eg, "matmul", vec![x, apb], cid_meta))
@@ -1231,6 +1431,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                             dtype: ma.dtype.clone(),
                             is_const: ma.is_const && mb.is_const,
                             scalar_val: None,
+                            const_bounds: None,
                         },
                     );
                     let x_apb = add_node(
@@ -1242,6 +1443,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                             dtype: ma.dtype.clone(),
                             is_const: false,
                             scalar_val: None,
+                            const_bounds: None,
                         },
                     );
                     Some(add_node(eg, "add", vec![x_apb, w], cid_meta))
@@ -1276,6 +1478,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     dtype: ma.dtype.clone(),
                     is_const: ma.is_const && mb.is_const,
                     scalar_val: None,
+                    const_bounds: None,
                 },
             );
             let b_sum = add_node(
@@ -1287,6 +1490,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     dtype: mb1.dtype.clone(),
                     is_const: mb1.is_const && mb2.is_const,
                     scalar_val: None,
+                    const_bounds: None,
                 },
             );
             let x_apb = add_node(
@@ -1298,6 +1502,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     dtype: ma.dtype.clone(),
                     is_const: false,
                     scalar_val: None,
+                    const_bounds: None,
                 },
             );
             Some(add_node(eg, "add", vec![x_apb, b_sum], cid_meta))
@@ -1316,6 +1521,14 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                 if add_const_refused(first, second, &tag) {
                     return None;
                 }
+            } else {
+                // Tensor-constant path (MKT-1331): refuse on unknown bounds
+                // or a possible overflow broadcast sum.
+                let bounds = tensor_bounds_or_none(&my, &mz)?;
+                let tag = const_float_tag(&cid_meta.dtype, &my.dtype);
+                if add_tensor_const_refused(bounds, &tag) {
+                    return None;
+                }
             }
             let inner = add_node(
                 eg,
@@ -1326,6 +1539,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     dtype: my.dtype.clone(),
                     is_const: true,
                     scalar_val: None,
+                    const_bounds: None,
                 },
             );
             Some(add_node(eg, "add", vec![x, inner], cid_meta))
@@ -1536,6 +1750,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                         dtype: my.dtype.clone(),
                         is_const: my.is_const,
                         scalar_val: None,
+                        const_bounds: None,
                     },
                 );
                 let tx = add_node_attrs(
@@ -1548,6 +1763,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                         dtype: mx.dtype.clone(),
                         is_const: mx.is_const,
                         scalar_val: None,
+                        const_bounds: None,
                     },
                 );
                 return Some(add_node(eg, "matmul", vec![ty, tx], cid_meta));
@@ -1606,6 +1822,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     dtype: mx.dtype.clone(),
                     is_const: mx.is_const && mwx.is_const,
                     scalar_val: None,
+                    const_bounds: None,
                 },
             );
             let mm_y = add_node(
@@ -1617,6 +1834,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     dtype: my.dtype.clone(),
                     is_const: my.is_const && mwy.is_const,
                     scalar_val: None,
+                    const_bounds: None,
                 },
             );
             Some(add_node(eg, "add", vec![mm_x, mm_y], cid_meta))
@@ -1655,6 +1873,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     dtype: mx.dtype.clone(),
                     is_const: mx.is_const && my.is_const,
                     scalar_val: None,
+                    const_bounds: None,
                 },
             );
             let cat_w = add_node_attrs(
@@ -1667,6 +1886,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     dtype: mwx.dtype.clone(),
                     is_const: mwx.is_const && mwy.is_const,
                     scalar_val: None,
+                    const_bounds: None,
                 },
             );
             Some(add_node(eg, "matmul", vec![cat_x, cat_w], cid_meta))
@@ -1716,6 +1936,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     dtype: mw1.dtype.clone(),
                     is_const: mw1.is_const && mw2.is_const,
                     scalar_val: None,
+                    const_bounds: None,
                 },
             );
             Some(add_node(eg, "matmul", vec![x, cat_w], cid_meta))
@@ -1762,6 +1983,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     dtype: mw.dtype.clone(),
                     is_const: mw.is_const,
                     scalar_val: None,
+                    const_bounds: None,
                 },
             );
             Some(add_node(
@@ -1773,6 +1995,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     dtype: mx.dtype.clone(),
                     is_const: false,
                     scalar_val: None,
+                    const_bounds: None,
                 },
             ))
         }
@@ -1849,6 +2072,7 @@ fn conv1x1_to_matmul(eg: &mut EGraph, cid: usize, subst: &Subst, biased: bool) -
             dtype: mx.dtype.clone(),
             is_const: mx.is_const,
             scalar_val: None,
+            const_bounds: None,
         },
     );
     let x_t = add_node_attrs(
@@ -1861,6 +2085,7 @@ fn conv1x1_to_matmul(eg: &mut EGraph, cid: usize, subst: &Subst, biased: bool) -
             dtype: mx.dtype.clone(),
             is_const: mx.is_const,
             scalar_val: None,
+            const_bounds: None,
         },
     );
     let w_rows = add_node_attrs(
@@ -1873,6 +2098,7 @@ fn conv1x1_to_matmul(eg: &mut EGraph, cid: usize, subst: &Subst, biased: bool) -
             dtype: mw.dtype.clone(),
             is_const: mw.is_const,
             scalar_val: None,
+            const_bounds: None,
         },
     );
     let w_t = add_node_attrs(
@@ -1885,6 +2111,7 @@ fn conv1x1_to_matmul(eg: &mut EGraph, cid: usize, subst: &Subst, biased: bool) -
             dtype: mw.dtype.clone(),
             is_const: mw.is_const,
             scalar_val: None,
+            const_bounds: None,
         },
     );
     let mm = add_node(
@@ -1896,6 +2123,7 @@ fn conv1x1_to_matmul(eg: &mut EGraph, cid: usize, subst: &Subst, biased: bool) -
             dtype: mx.dtype.clone(),
             is_const: combined_const,
             scalar_val: None,
+            const_bounds: None,
         },
     );
     let mut current = mm;
@@ -1910,6 +2138,7 @@ fn conv1x1_to_matmul(eg: &mut EGraph, cid: usize, subst: &Subst, biased: bool) -
                 dtype: mx.dtype.clone(),
                 is_const: combined_const,
                 scalar_val: None,
+                const_bounds: None,
             },
         );
     }
@@ -1928,6 +2157,7 @@ fn conv1x1_to_matmul(eg: &mut EGraph, cid: usize, subst: &Subst, biased: bool) -
             dtype: mx.dtype.clone(),
             is_const: combined_const,
             scalar_val: None,
+            const_bounds: None,
         },
     );
     Some(add_node_attrs(
@@ -1940,6 +2170,7 @@ fn conv1x1_to_matmul(eg: &mut EGraph, cid: usize, subst: &Subst, biased: bool) -
             dtype: cid_meta.dtype,
             is_const: cid_meta.is_const,
             scalar_val: cid_meta.scalar_val,
+            const_bounds: None,
         },
     ))
 }

@@ -94,10 +94,17 @@ def _typed_leaf(
     dtype: Any,
     const: bool = False,
     scalar_val: float | None = None,
+    const_bounds: tuple[float, float, bool] | None = None,
 ) -> int:
     return eg.add(
         ENode("leaf", (), (name,)),
-        ClassMeta(shape=shape, dtype=dtype, is_const=const, scalar_val=scalar_val),
+        ClassMeta(
+            shape=shape,
+            dtype=dtype,
+            is_const=const,
+            scalar_val=scalar_val,
+            const_bounds=const_bounds,
+        ),
     )
 
 
@@ -111,7 +118,14 @@ def _meta_signature(meta: ClassMeta) -> tuple[Any, ...]:
     """Canonical value of the class metadata every rule guard reads."""
     shape = None if meta.shape is None else tuple(_dim_signature(dim) for dim in meta.shape)
     scalar = None if meta.scalar_val is None else float(meta.scalar_val)
-    return (shape, None if meta.dtype is None else str(meta.dtype), bool(meta.is_const), scalar)
+    bounds = meta.const_bounds
+    return (
+        shape,
+        None if meta.dtype is None else str(meta.dtype),
+        bool(meta.is_const),
+        scalar,
+        repr(bounds),
+    )
 
 
 def _node_descriptors(engine: Any, cid: int) -> tuple[tuple[Any, ...], ...]:
@@ -890,12 +904,44 @@ def div_const_fires_at_reciprocal_min_normal(eg: Any) -> None:
 
 
 @scenario(["div_const_to_mul_recip"])
-def div_const_tensor_constant_still_fires(eg: Any) -> None:
-    # MKT-1309 item (4) residual, unchanged: a tensor constant carries no
-    # scalar_val to bound, so the rewrite fires exactly as before.
+def div_const_tensor_constant_unknown_bounds_declines(eg: Any) -> None:
+    # MKT-1331 (MKT-1309 item (4)): a tensor constant without element
+    # bounds declines in both engines; no element can be ruled safe.
     x = _leaf(eg, "x", (4, 8))
     c = _typed_leaf(eg, "c", (), torch.float32, const=True, scalar_val=None)
     eg.add(ENode("div", (x, c)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+
+
+@scenario(["div_const_to_mul_recip"])
+def div_const_tensor_constant_safe_bounds_fire(eg: Any) -> None:
+    # Safe element bounds (ordinary reciprocal) fire in both engines.
+    x = _leaf(eg, "x", (4, 8))
+    c = _typed_leaf(
+        eg, "c", (8,), torch.float32, const=True, const_bounds=(4.0, 4.0, False)
+    )
+    eg.add(ENode("div", (x, c)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+
+
+@scenario(["div_const_to_mul_recip"])
+def div_const_tensor_constant_refuses_subnormal_reciprocal(eg: Any) -> None:
+    # bf16 elements at 3e38 reciprocate subnormal (measured 0.51% eager
+    # divergence): both engines refuse the tensor fold.
+    x = _leaf(eg, "x", (4, 8))
+    c = _typed_leaf(
+        eg, "c", (8,), torch.bfloat16, const=True, const_bounds=(3e38, 3e38, False)
+    )
+    eg.add(ENode("div", (x, c)), ClassMeta(shape=(4, 8), dtype=torch.bfloat16))
+
+
+@scenario(["div_const_to_mul_recip"])
+def div_const_tensor_constant_fires_at_reciprocal_min_normal(eg: Any) -> None:
+    # Boundary: elements at 16384 reciprocate at exactly the float16
+    # smallest normal, so the tensor fold still fires in both engines.
+    x = _leaf(eg, "x", (4, 8))
+    c = _typed_leaf(
+        eg, "c", (8,), torch.float16, const=True, const_bounds=(16384.0, 16384.0, False)
+    )
+    eg.add(ENode("div", (x, c)), ClassMeta(shape=(4, 8), dtype=torch.float16))
 
 
 @scenario(["div_const_to_mul_recip"])
@@ -913,7 +959,9 @@ def div_const_unknown_dtype_keeps_legacy_gate(eg: Any) -> None:
 def scalar_scale_absorption_into_matmul(eg: Any) -> None:
     x = _leaf(eg, "x", (4, 8))
     scale = _scalar(eg, 2.0)
-    weight = _leaf(eg, "w", (8, 16), const=True)
+    weight = _typed_leaf(
+        eg, "w", (8, 16), torch.float32, const=True, const_bounds=(0.5, 0.25, False)
+    )
     scaled = eg.add(ENode("mul", (x, scale)), ClassMeta(shape=(4, 8), dtype=torch.float32))
     eg.add(ENode("matmul", (scaled, weight)), ClassMeta(shape=(4, 16), dtype=torch.float32))
 
@@ -921,8 +969,39 @@ def scalar_scale_absorption_into_matmul(eg: Any) -> None:
 @scenario(["absorb_scale_into_matmul"])
 def per_channel_scale_absorption_into_matmul(eg: Any) -> None:
     x = _leaf(eg, "x", (4, 8))
-    scale = _leaf(eg, "scale", (8,), const=True)
-    weight = _leaf(eg, "w", (8, 16), const=True)
+    scale = _typed_leaf(
+        eg, "scale", (8,), torch.float32, const=True, const_bounds=(2.0, 2.0, False)
+    )
+    weight = _typed_leaf(
+        eg, "w", (8, 16), torch.float32, const=True, const_bounds=(0.5, 0.25, False)
+    )
+    scaled = eg.add(ENode("mul", (x, scale)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+    eg.add(ENode("matmul", (scaled, weight)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+
+
+@scenario(["absorb_scale_into_matmul"])
+def absorb_scale_refuses_overflowing_weight_product(eg: Any) -> None:
+    # MKT-1331: scalar 1e20 times weight elements at 1e20 overflows float32
+    # folded (measured finite-vs-inf eager): both engines refuse.
+    x = _leaf(eg, "x", (4, 8))
+    scale = _typed_leaf(eg, "scale", (), torch.float32, const=True, scalar_val=1e20)
+    weight = _typed_leaf(
+        eg, "w", (8, 16), torch.float32, const=True, const_bounds=(1e20, 1e20, False)
+    )
+    scaled = eg.add(ENode("mul", (x, scale)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+    eg.add(ENode("matmul", (scaled, weight)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+
+
+@scenario(["absorb_scale_into_matmul"])
+def absorb_scale_fires_at_max_finite_product(eg: Any) -> None:
+    # Boundary: scale 2.0 times weight elements at half of float32 max is
+    # exactly max finite folded, so absorption still fires in both engines.
+    x = _leaf(eg, "x", (4, 8))
+    scale = _scalar(eg, 2.0)
+    half_max = 1.7014117331925683e38
+    weight = _typed_leaf(
+        eg, "w", (8, 16), torch.float32, const=True, const_bounds=(half_max, half_max, False)
+    )
     scaled = eg.add(ENode("mul", (x, scale)), ClassMeta(shape=(4, 8), dtype=torch.float32))
     eg.add(ENode("matmul", (scaled, weight)), ClassMeta(shape=(4, 16), dtype=torch.float32))
 
@@ -1176,10 +1255,87 @@ def transpose_duality_rejects_non_matrix(eg: Any) -> None:
 @scenario(["add_const_assoc"])
 def add_const_associativity(eg: Any) -> None:
     x = _leaf(eg, "x", (4, 8))
-    c1 = _leaf(eg, "c1", (), const=True)
-    c2 = _leaf(eg, "c2", (), const=True)
+    c1 = _typed_leaf(eg, "c1", (), torch.float32, const=True, const_bounds=(1.0, 1.0, False))
+    c2 = _typed_leaf(eg, "c2", (), torch.float32, const=True, const_bounds=(2.0, 2.0, False))
     inner = eg.add(ENode("add", (x, c1)), ClassMeta(shape=(4, 8), dtype=torch.float32))
     eg.add(ENode("add", (inner, c2)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+
+
+@scenario(["add_const_assoc"])
+def add_const_tensor_refuses_overflowing_sum(eg: Any) -> None:
+    # MKT-1331: tensor elements at 2e38 sum past float32 max folded
+    # (measured finite-vs-inf eager): both engines refuse.
+    x = _leaf(eg, "x", (4, 8))
+    c1 = _typed_leaf(
+        eg, "c1", (8,), torch.float32, const=True, const_bounds=(2e38, 2e38, False)
+    )
+    c2 = _typed_leaf(
+        eg, "c2", (8,), torch.float32, const=True, const_bounds=(2e38, 2e38, False)
+    )
+    inner = eg.add(ENode("add", (x, c1)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+    eg.add(ENode("add", (inner, c2)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+
+
+@scenario(["mul_const_assoc"])
+def mul_const_tensor_refuses_subnormal_product(eg: Any) -> None:
+    # MKT-1331: tensor elements at 1e-22 multiply subnormal in float32
+    # (measured 1.91% eager divergence): both engines refuse.
+    x = _leaf(eg, "x", (4, 8))
+    c1 = _typed_leaf(
+        eg, "c1", (8,), torch.float32, const=True, const_bounds=(1e-22, 1e-22, False)
+    )
+    c2 = _typed_leaf(
+        eg, "c2", (8,), torch.float32, const=True, const_bounds=(1e-22, 1e-22, False)
+    )
+    inner = eg.add(ENode("mul", (x, c1)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+    eg.add(ENode("mul", (inner, c2)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+
+
+@scenario(["add_const_assoc"])
+def matmul_derived_const_add_fires_on_max_bound(eg: Any) -> None:
+    # MKT-1331: a matmul-of-constants class carries a sound max bound
+    # (K * max_a * max_b = 8.0 here) with the 0.0 min-nonzero sentinel;
+    # the reshape view inherits the bounds and the add guard, which reads
+    # only the max, still folds the bias add in both engines.
+    a = _typed_leaf(
+        eg, "a", (1, 32), torch.float32, const=True, const_bounds=(0.5, 0.25, False)
+    )
+    w = _typed_leaf(
+        eg, "w", (32, 8), torch.float32, const=True, const_bounds=(0.5, 0.25, False)
+    )
+    dyn = _leaf(eg, "dyn", (1, 8))
+    xy = eg.add(
+        ENode("matmul", (a, w)),
+        ClassMeta(
+            shape=(1, 8),
+            dtype=torch.float32,
+            is_const=True,
+            const_bounds=(8.0, 0.0, True),
+        ),
+    )
+    view = eg.add(
+        ENode("reshape", (xy,), ((8,),)), ClassMeta(shape=(8,), dtype=torch.float32)
+    )
+    bias = _typed_leaf(
+        eg, "bias", (8,), torch.float32, const=True, const_bounds=(0.25, 0.25, False)
+    )
+    inner = eg.add(ENode("add", (dyn, view)), ClassMeta(shape=(1, 8), dtype=torch.float32))
+    eg.add(ENode("add", (inner, bias)), ClassMeta(shape=(1, 8), dtype=torch.float32))
+
+
+@scenario(["mul_const_assoc"])
+def mul_const_tensor_fires_at_min_normal_product(eg: Any) -> None:
+    # Boundary: 2^-63 elements multiply at exactly the float32 smallest
+    # normal, so the tensor fold still fires in both engines.
+    x = _leaf(eg, "x", (4, 8))
+    c1 = _typed_leaf(
+        eg, "c1", (8,), torch.float32, const=True, const_bounds=(2.0**-63, 2.0**-63, False)
+    )
+    c2 = _typed_leaf(
+        eg, "c2", (8,), torch.float32, const=True, const_bounds=(2.0**-63, 2.0**-63, False)
+    )
+    inner = eg.add(ENode("mul", (x, c1)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+    eg.add(ENode("mul", (inner, c2)), ClassMeta(shape=(4, 8), dtype=torch.float32))
 
 
 @scenario(["add_const_assoc"])

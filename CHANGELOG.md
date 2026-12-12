@@ -7,6 +7,45 @@ All notable changes to Markat are documented here. This project follows
 ## [Unreleased]
 
 ### Added
+- MKT-1329 slice 2b: RoPE slice-write elimination. The structural
+  specializer now rewrites paired computed slice-writes into a fresh
+  destination (complementary last-dim halves, or interleaved even/odd
+  strides) to cat form — `cat([lo, hi], dim=-1)`, or stack+flatten for
+  interleaved — sharing the slice-1 detector's slice-write matcher
+  (`rope_slice_writes_to_cat` /
+  `rope_interleaved_slice_writes_to_stack_flatten`). The writes are exact
+  assignments, so the rewrite is bitwise (`torch.equal` pinned on half and
+  interleaved fixtures) and exported ONNX loses the ScatterND nodes the
+  `copy_` writes produced (op-census + ORT parity pinned). The rewrite
+  declines and records the reason (`rope_slice_write_recognizer_declined`)
+  when the writes do not partition the last dim exactly, the destination is
+  not a fresh allocation or is mutated elsewhere, a computed value is not
+  single-use into its write, the destination is consumed before all writes
+  complete, or value/destination shapes or dtypes cannot prove exact tiling
+  without the broadcast/cast `copy_` would silently apply. Detector-complete
+  declines keep their slice-1 diagnostic; rewritten groups are silent
+  because neither the slice-write form nor the rotate-half cat form (whose
+  operands are negated slices, unlike this cat's computed rotated halves)
+  matches the lowered graph. The native rotate-half cat form is unchanged
+  and remains diagnosed as unlowered.
+- MKT-1330 (#254 slice 3): linear resynthesis now covers the decomposed
+  `addmm`/`mm` spellings that `torch.export` run-decompositions and
+  `torch.fx` make_fx emit for a Linear -- `aten.addmm.default(bias, x,
+  t/permute(weight))`, the torch-function and FX method spellings, and
+  bias-free `mm(x, t/permute(weight))` (with a sole-user alpha=1 bias add
+  folded in). Each becomes a `call_module` `nn.Linear` with the weight
+  materialized as its Parameter (direct `[in, out]` operands transposed,
+  `t`/`permute(..., (1, 0))` operands undone), keeping the owning module's
+  name when it is free, so horizontal fusion merges the decomposed
+  siblings into one GEMM. Legacy forms convert first, so their generated
+  names are unchanged. Guards: `beta`/`alpha` exactly 1, dense 2D
+  non-degenerate weights, matching 1D bias shape/dtype/device, and
+  data-dependent inputs; declines in the new class are recorded as
+  `linear_resynthesis_declined` events with reasons and leave the graph
+  unchanged. Measured on an export-decomposed SwiGLU fixture: gate/up
+  fuse to one GEMM at 6e-08 max abs diff. Placeholder/computed weights,
+  `beta=0` addmm, and `contiguous(t(w))` weights remain declined
+  follow-ups.
 - MKT-1325 slice 2a: decomposed RMSNorm recognizer. The structural
   specializer now lowers a complete decomposed RMSNorm chain (mean of
   squares over the last dim -> optional `+ eps` -> `rsqrt`/reciprocal-sqrt
@@ -66,6 +105,32 @@ All notable changes to Markat are documented here. This project follows
   output shapes/dtypes preserved. A plain custom tower is decomposed by
   the auto frontend into its child ops (only the final linear zippered
   today); batching decomposed towers is slice 2.
+- MKT-1332 slice 2 (#256): decomposed tower stream batching. A plain
+  custom tower (`tower.conv` -> `tower.norm` -> relu -> flatten ->
+  `tower.fc`, no `call_module[tower]`) called on `images[:, i]` slices now
+  batches every stage: the pure slice-extraction nodes are hoisted to
+  immediately after the stacked source (stable reschedule -- only the view
+  nodes move, consumers keep their positions), then the existing per-stage
+  zipper batches conv/norm/relu/flatten/fc with `cat`/`split` cancellation
+  across stages (the `x.flatten(1)` method spelling, previously only the
+  `torch.flatten` function form, joins the whitelist grouping). The
+  slice-1 guards are re-derived at the new levels, not carried over: the
+  hoist declines (recorded in
+  `gm.meta["markat_multistream_submodule_declines"]`) when a live in-place
+  mutation aliasing the stacked storage lies between the source and the
+  last slice extraction or when an extraction chain is not a pure private
+  view chain; the zipper declines a slice-fed stage group when such a
+  mutation lies between the source and the last stage call, and declines
+  `call_module` stage groups whose module registers hooks or runs
+  training-mode batch-statistics/RNG behaviour (eval-mode and
+  mode-insensitive stages are unaffected). Measured on the slice-1 shapes
+  with a plain (non-leaf) tower fixture (input `(2, 3, 3, 8, 8)`, three
+  cameras): 5 stages batched, per-camera max abs diff 3.4e-07 (SQNR
+  131.2 dB; batched reduction order differs), shapes/dtypes and
+  `state_dict` preserved; the mutated-source fixtures keep the first
+  stage sequential with outputs unchanged within the same tolerance.
+  ATen-spelled graphs are not recognized by the slice helpers yet, so
+  exported decomposed towers decline by default there.
 - MKT-1322 (#257 slice 1): post-split boundary dedupe of identical constant
   cut tensors in `hoist_loop_invariant_conditioning`. After both split
   subgraphs are simplified (where folded constants materialize as scene
@@ -86,6 +151,32 @@ All notable changes to Markat are documented here. This project follows
   and unfolded producers): boundary 4 -> 3 tensors with exact
   (`torch.equal`) hoisted-vs-joint rollout parity; promoting the surviving
   input-independent cuts to step initializers is the follow-up slice.
+- MKT-1328 (#257 slice 2): promote surviving constant cuts to step
+  initializers. After dedupe, each surviving cut that is provably
+  input-independent *and* unmutated in the step graph (both MKT-1322 guards,
+  including scene-view alias classes) leaves the boundary: its value is
+  cloned onto the step module as a buffer named after the surviving
+  `cached_scene_*` placeholder, the placeholder becomes a `get_attr` read,
+  the scene output is removed, and orphaned scene buffers are dead-code
+  eliminated. `HoistedDiffusionRollout.encode_scene` therefore returns only
+  the crossed tensors for hoist-built rollouts (signatures unchanged;
+  user-constructed rollouts default to no promotion), and the exporter
+  records promoted tensors in the additive schedule field
+  `promoted_constant_tensors` (`source="step_initializer"`), outside
+  `scene_cache_tensors`, the runner's `kNumSceneCacheBuffers`, scene-cache
+  QDQ calibration/alignment, and the ORT verification feeds (which feed by
+  session-input position, so promoted names vanish automatically).
+  `LoopHoistReport` gains a `boundary_promotion` event and
+  `boundary_promoted_count`; `boundary_cache_tensors_after` is now the final
+  crossed count. Measured on the MKT-1322 duplicate-table fixture (folded
+  and unfolded producers): boundary 4 -> 1 crossed tensor (dedupe 4 -> 3,
+  then cos + sin promoted, 32 boundary bytes/tick no longer crossing) with
+  exact (`torch.equal`) rollout and single-step parity under a second scene
+  input; a constant copy mutated in the step graph stays crossed. Bundles
+  without promotion candidates serialize a byte-identical schedule, and the
+  non-constant DiT INT8 cache pin (589,824 bytes) is unaffected. Promotion
+  declines conservatively on structural mismatch and when it would leave
+  the scene encoder with no outputs.
 - MKT-1301 slice 3: Colab adoption example for a diffusion-policy hoisted
   bundle. New `examples/diffusion_demo.py` (`build_fixture()` /
   `build_model()` / `run_demo()` / `render_summary_table()`) wraps the
@@ -160,6 +251,28 @@ All notable changes to Markat are documented here. This project follows
   structure in CI with measured parity pins.
 
 ### Fixed
+- MKT-1331 (MKT-1309 item 4): tensor-constant folds in the e-graph now
+  carry per-element bounds. `mul_const_assoc`, `add_const_assoc`,
+  `div_const_to_mul_recip` and `absorb_scale_into_matmul` previously
+  skipped every numeric guard when a constant was a tensor
+  (`scalar_val` is `None`): a subnormal/overflowing product element, an
+  overflowing sum element, a subnormal/overflowing reciprocal element,
+  or an overflowing/subnormal scale*weight element folded to a different
+  result than sequential eager evaluation (measured on CPU torch:
+  f32 subnormal product 1.91% relative, bf16 7.98%; overflow products and
+  sums finite-vs-inf in f32/f16/bf16/f64; bf16 subnormal reciprocal
+  0.51%; absorb scale*weight overflow finite-vs-inf and subnormal
+  product 1.9% in f32). The lifter now summarises each lifted tensor
+  constant as `(max_abs, min_nonzero_abs, has_zero)` on
+  `ClassMeta.const_bounds` (mirrored through the Rust engine and the
+  bridge), element-preserving ops and matmul-of-constants results
+  propagate sound bounds, and the four rules refuse a fold when the
+  bounds are unknown or some broadcast element could cross the boundary
+  (products/sums/reciprocals exactly at the dtype boundary still fire).
+  Both engines mirror the guards; equivalence scenarios pin refusal,
+  boundary firing, and unknown-bounds decline per op. Corpus saturation
+  counts for the four rules are unchanged (add_const_assoc 2, others 0);
+  `compile_time_const_eval` is a separate path and is untouched.
 - MKT-1317: `tensorrt_thor()` now admits the FP16 scheme, mirroring
   `tensorrt_orin()`. Thor's `conv_dtypes`/`matmul_dtypes` already declared
   `torch.float16`, but `allowed_schemes` omitted `QuantScheme.FP16`, so the

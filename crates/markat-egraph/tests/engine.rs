@@ -15,6 +15,7 @@ fn meta(values: &[i64], is_const: bool) -> ClassMeta {
         dtype: Some("torch.float32".to_string()),
         is_const,
         scalar_val: None,
+        const_bounds: None,
     }
 }
 
@@ -33,6 +34,7 @@ fn scalar(eg: &mut EGraph, value: f64) -> usize {
             dtype: Some("torch.float32".to_string()),
             is_const: true,
             scalar_val: Some(value),
+            const_bounds: None,
         }),
     )
 }
@@ -188,8 +190,27 @@ fn div_by_zero_is_rejected() {
 fn per_channel_scale_absorption_reshares_scale() {
     let mut eg = EGraph::new();
     let x = leaf(&mut eg, "x", &[4, 8], false);
-    let scale = leaf(&mut eg, "scale", &[8], true);
-    let weight = leaf(&mut eg, "w", &[8, 16], true);
+    // Ordinary bounded constants (MKT-1331): scale*weight cannot overflow.
+    let scale = eg.add(
+        ENode::new("leaf", Vec::new(), vec![Attr::Str("scale".to_string())]),
+        Some(ClassMeta {
+            shape: shape(&[8]),
+            dtype: Some("torch.float32".to_string()),
+            is_const: true,
+            scalar_val: None,
+            const_bounds: Some((2.0, 2.0, false)),
+        }),
+    );
+    let weight = eg.add(
+        ENode::new("leaf", Vec::new(), vec![Attr::Str("w".to_string())]),
+        Some(ClassMeta {
+            shape: shape(&[8, 16]),
+            dtype: Some("torch.float32".to_string()),
+            is_const: true,
+            scalar_val: None,
+            const_bounds: Some((0.5, 0.25, false)),
+        }),
+    );
     let scaled = eg.add(
         ENode::new("mul", vec![x, scale], Vec::new()),
         Some(meta(&[4, 8], false)),
@@ -608,6 +629,7 @@ fn rule_metadata_is_snapshotted_at_rule_entry() {
             dtype: None,
             is_const: true,
             scalar_val: None,
+            const_bounds: Some((1.0, 1.0, false)),
         }),
     );
     eg.add(

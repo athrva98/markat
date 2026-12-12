@@ -13,6 +13,22 @@ folded back into one batched tensor, the submodule runs once, and its output
 is split back per camera. Only calls to the *same* module target are batched
 (distinct targets are distinct instances with distinct weights, MKT-1307 F4);
 refusals are recorded in ``gm.meta["markat_multistream_submodule_declines"]``.
+
+MKT-1332 slice 2 batches a *decomposed* plain tower (``tower.conv`` ->
+``tower.norm`` -> relu -> flatten -> ``tower.fc``, no ``call_module[tower]``).
+The per-camera slice extractions sit interleaved between the stages, so the
+zipper's insertion guard (the batched stage must land after its latest input
+but before its earliest consumer) fires only on the final Linear. Before
+zippering, the pure slice-extraction nodes are therefore hoisted to
+immediately after the stacked source (``_hoist_pure_slice_extractions``) and
+the existing per-stage zipper batches each stage. The slice-1 guards are
+re-derived at the new levels, not carried over: the hoist declines when a
+live in-place mutation of the stacked storage lies between the source and
+the last slice extraction, and the zipper itself declines a slice-fed stage
+group when such a mutation lies between the source and the last stage call,
+plus stage-level hook / training-mode batch-statistics guards for
+``call_module`` groups. ATen-spelled graphs are not recognized by the slice
+helpers yet, so exported decomposed towers keep decline-by-default there.
 """
 
 from __future__ import annotations
@@ -378,6 +394,206 @@ def _find_stacked_source_mutation(
             parent in alias for parent in node.all_input_nodes
         ):
             return node
+    return None
+
+
+def _slice_extraction_chain(terminal: fx.Node, src: fx.Node) -> list[fx.Node] | None:
+    """Dependency-ordered extraction chain feeding a sibling-slice terminal.
+
+    A ``narrow(..., 1)`` + ``squeeze`` camera extract is a two-node chain;
+    ``getitem``/``select`` extracts are single nodes. Returns None when the
+    terminal's chain does not hang directly off ``src``.
+    """
+    if (terminal.op == "call_method" and terminal.target == "squeeze") or (
+        terminal.op == "call_function" and terminal.target is torch.squeeze
+    ):
+        parts = _narrow_slice_parts(terminal)
+        if parts is None or parts[0] is not src:
+            return None
+        narrow = terminal.args[0]
+        return [narrow, terminal] if isinstance(narrow, fx.Node) else None
+    if not terminal.all_input_nodes or src not in terminal.all_input_nodes:
+        return None
+    return [terminal]
+
+
+def _slice_chain_is_pure(chain: list[fx.Node], src: fx.Node) -> bool:
+    """True when every chain node is a pure view of its chain predecessor.
+
+    Each node must read exactly its predecessor (the source for the first
+    node, constants such as dim/index aside), and every intermediate node
+    must feed only the next chain node, so recreating the chain after the
+    source cannot drag an unrelated consumer across the reschedule.
+    """
+    prev = src
+    for idx, node in enumerate(chain):
+        if node.op not in ("call_function", "call_method"):
+            return False
+        if set(node.all_input_nodes) != {prev}:
+            return False
+        if idx < len(chain) - 1 and set(node.users) != {chain[idx + 1]}:
+            return False
+        prev = node
+    return True
+
+
+def _hoist_pure_slice_extractions(gm: fx.GraphModule) -> None:
+    """Move pure sibling-slice extractions to right after their source.
+
+    MKT-1332 slice 2 (option b): in a decomposed tower the slice for camera
+    ``i`` sits immediately before camera ``i``'s first stage, interleaved
+    with the earlier cameras' stages. The zipper inserts its batched stage
+    after the latest group input and before the earliest group consumer, so
+    it can never fire while the last slice sits after the first consumer.
+    Recreating each extraction chain (pure views only: ``getitem`` /
+    ``select`` / ``narrow``+``squeeze`` reading nothing but the source and
+    their chain predecessor) immediately after the source groups every
+    slice before every stage consumer and unlocks the per-stage zipper.
+    Only the view nodes move; every consumer keeps its position and reads
+    the recreated view, so data dependencies and side-effect order for all
+    non-pure nodes are unchanged.
+
+    Guards, re-derived at this level (not inherited from slice 1):
+
+    * Purity: a chain node reading anything besides its predecessor, or an
+      intermediate with consumers outside the chain, declines the group.
+    * Mutation window: ``_find_stacked_source_mutation`` adapted with the
+      slice terminals as the group -- a live in-place mutation aliasing the
+      stacked storage between the source definition and the last slice
+      extraction declines the hoist (recorded), because the zipper's
+      ``cat`` after the hoisted slices would snapshot pre-mutation values
+      the original stages never see. Mutations producing the source itself
+      (the rebound form) sit before the window and stay safe.
+    * Groups need >= 2 distinct slice indices of one source/dim; a lone or
+      duplicated extraction is not a stream group and is left alone.
+
+    The graph is linted after each hoisted group. Groups already sitting
+    contiguously after their source are left untouched.
+    """
+    groups: dict[tuple[fx.Node, int], list[tuple[fx.Node, int]]] = defaultdict(list)
+    for node in gm.graph.nodes:
+        info = _sibling_slice_info(node)
+        if info is not None:
+            src, stack_dim, index = info
+            groups[(src, stack_dim)].append((node, index))
+
+    def _first_position(items: list[tuple[fx.Node, int]]) -> int:
+        order = {node: idx for idx, node in enumerate(gm.graph.nodes)}
+        return min(order[terminal] for terminal, _index in items)
+
+    for (src, _stack_dim), items in sorted(
+        groups.items(), key=lambda pair: _first_position(pair[1])
+    ):
+        if len(items) < 2:
+            continue
+        indices = [index for _terminal, index in items]
+        if len(set(indices)) != len(indices):
+            continue
+        if src.next is None:
+            continue
+        ordered_items = sorted(items, key=lambda pair: pair[1])
+        terminals = [terminal for terminal, _index in ordered_items]
+
+        chains: list[list[fx.Node]] = []
+        impure = False
+        for terminal in terminals:
+            chain = _slice_extraction_chain(terminal, src)
+            if chain is None or not _slice_chain_is_pure(chain, src):
+                impure = True
+                break
+            chains.append(chain)
+        if impure:
+            _record_submodule_decline(
+                gm,
+                f"slice hoist (source {src.name}): slice extraction chain is "
+                "not a pure view chain off the stacked source; slices not hoisted",
+            )
+            continue
+
+        mutation = _find_stacked_source_mutation(gm, src, terminals, terminals)
+        if mutation is not None:
+            _record_submodule_decline(
+                gm,
+                f"slice hoist (source {src.name}): in-place mutation of the "
+                f"stacked source (node {mutation.name}) between the source "
+                "definition and the last slice extraction; slices not hoisted "
+                "past the mutation",
+            )
+            continue
+
+        # Already grouped contiguously after the source: nothing to gain.
+        flat_chain = [node for chain in chains for node in chain]
+        ordered_nodes = list(gm.graph.nodes)
+        src_pos = ordered_nodes.index(src)
+        if ordered_nodes[src_pos + 1 : src_pos + 1 + len(flat_chain)] == flat_chain:
+            continue
+
+        mapping: dict[fx.Node, fx.Node] = {src: src}
+        with gm.graph.inserting_before(src.next):
+            for chain in chains:
+                for old in chain:
+                    mapped_args = fx.map_arg(old.args, lambda n: mapping.get(n, n))
+                    mapped_kwargs = fx.map_arg(
+                        old.kwargs, lambda n: mapping.get(n, n)
+                    )
+                    if old.op == "call_method":
+                        created = gm.graph.call_method(
+                            str(old.target), mapped_args, mapped_kwargs
+                        )
+                    else:
+                        created = gm.graph.call_function(
+                            old.target, mapped_args, mapped_kwargs
+                        )
+                    created.meta.update(old.meta)
+                    mapping[old] = created
+        for terminal, chain in zip(terminals, chains):
+            terminal.replace_all_uses_with(mapping[terminal])
+            for old in reversed(chain):
+                gm.graph.erase_node(old)
+        gm.graph.lint()
+
+
+def _zipper_stage_blocker(mod: nn.Module) -> str | None:
+    """Stage-level purity guard for one whitelisted ``call_module`` stage.
+
+    Re-derived for decomposed stages rather than inherited from the
+    slice-1 submodule audit: whitelisted leaf ops (conv, norms, linear,
+    activations, pooling, flatten) are training-mode insensitive except
+    where statistics or randomness are involved, so only those forms -- and
+    hooks, whose per-call side effects batching would collapse to one --
+    decline a stage group. A plain ``training`` flag on a conv is not a
+    reason to decline.
+    """
+    for sub in mod.modules():
+        if getattr(sub, "_forward_hooks", None):
+            return (
+                "stage module registers forward hooks "
+                "(side effects cannot be batched safely)"
+            )
+        if getattr(sub, "_forward_pre_hooks", None):
+            return (
+                "stage module registers forward pre-hooks "
+                "(side effects cannot be batched safely)"
+            )
+        if isinstance(sub, _RNG_MODULES) and sub.training:
+            return (
+                "training-mode RNG submodule (dropout-family module in train "
+                "mode draws per-row randomness that batching would change)"
+            )
+        if isinstance(sub, (nn.BatchNorm1d, nn.BatchNorm2d, nn.BatchNorm3d)) and sub.training:
+            return (
+                "training-mode batch-norm submodule (per-stream batch "
+                "statistics would become joint statistics over the packed batch)"
+            )
+        if (
+            isinstance(sub, nn.InstanceNorm2d)
+            and sub.training
+            and sub.track_running_stats
+        ):
+            return (
+                "training-mode instance-norm submodule with running "
+                "statistics (batched call would update them once, not per stream)"
+            )
     return None
 
 
@@ -867,6 +1083,14 @@ def vectorize_isomorphic_streams(
     batch_carried: list[Any] = []
     skip_batch = bool(skip_rewrites and batch_key in skip_rewrites)
 
+    # MKT-1332 slice 2: group the pure per-camera slice extractions right
+    # after their stacked source so each decomposed stage's inputs precede
+    # every stage consumer (see `_hoist_pure_slice_extractions`). Runs after
+    # the grid-sample path, whose grouping is unchanged, and only when the
+    # batch zipper itself is not skipped.
+    if not skip_batch:
+        _hoist_pure_slice_extractions(gm)
+
     # Iterate layer-by-layer so `cat(split(batched))` cancels across entire multi-layer sensor stems!
     for _ in range(32 if not skip_batch else 0):
         anc = _build_ancestor_sets(gm)
@@ -917,6 +1141,43 @@ def vectorize_isomorphic_streams(
                     continue
                 candidates[key].append(node)
 
+            elif node.op == "call_method" and node.target == "flatten":
+                # Method spelling of the whitelisted ``torch.flatten``
+                # function (what the auto frontend emits for
+                # ``x.flatten(1)`` in a decomposed tower). Same grouping
+                # and batch-dim guard as the function spelling.
+                if not node.args or not isinstance(node.args[0], fx.Node):
+                    continue
+                extra_args = node.args[1:]
+                if len(extra_args) >= 1 and not isinstance(extra_args[0], int):
+                    continue
+                start_dim = (
+                    int(extra_args[0])
+                    if len(extra_args) >= 1
+                    else int(node.kwargs.get("start_dim", 0))
+                )
+                if start_dim == 0:
+                    continue
+                in_shape, in_dtype = extract_node_shape_dtype(node.args[0])
+                out_shape, _ = extract_node_shape_dtype(node)
+                if in_shape is None or len(in_shape) < 2 or not isinstance(in_shape[0], int):
+                    continue
+                if out_shape is None or len(out_shape) < 2 or out_shape[0] != in_shape[0]:
+                    continue
+                try:
+                    key = (
+                        "call_method",
+                        "flatten",
+                        extra_args,
+                        tuple(sorted(node.kwargs.items())),
+                        in_shape,
+                        in_dtype,
+                    )
+                    hash(key)
+                except TypeError:
+                    continue
+                candidates[key].append(node)
+
         merged_this_round = False
         for key, group in candidates.items():
             if len(group) < 2:
@@ -927,6 +1188,47 @@ def vectorize_isomorphic_streams(
                 continue
             if not _are_independent_nodes(group, anc):
                 continue
+
+            # Stage-level guards re-derived for the zipper (MKT-1332):
+            # a whitelisted stage module with hooks or training-mode
+            # batch-statistics/RNG behaviour cannot be packed (one batched
+            # call would collapse its per-stream side effects), and a group
+            # fed by sibling slices of one stacked source cannot be packed
+            # when a live in-place mutation aliasing that storage sits
+            # between the source definition and the last group call -- the
+            # inserted ``cat`` snapshots at the latest slice, the original
+            # calls read their views at their own positions.
+            group_label = (
+                str(group[0].target)
+                if group[0].op == "call_module"
+                else _target_op_name(group[0].target)
+            )
+            if group[0].op == "call_module":
+                stage_mod = modules.get(str(group[0].target))
+                blocker = (
+                    _zipper_stage_blocker(stage_mod) if stage_mod is not None else None
+                )
+                if blocker is not None:
+                    _record_submodule_decline(gm, f"{group_label}: {blocker}")
+                    continue
+            slice_infos = [_sibling_slice_info(inp) for inp in in_nodes]
+            if all(info is not None for info in slice_infos):
+                valid_slice_infos = [info for info in slice_infos if info is not None]
+                if len({info[0] for info in valid_slice_infos}) == 1 and len(
+                    {info[1] for info in valid_slice_infos}
+                ) == 1:
+                    mutation = _find_stacked_source_mutation(
+                        gm, valid_slice_infos[0][0], in_nodes, group
+                    )
+                    if mutation is not None:
+                        _record_submodule_decline(
+                            gm,
+                            f"{group_label}: in-place mutation of the stacked "
+                            f"source (node {mutation.name}) between the source "
+                            "definition and the last stream call; the batched "
+                            "cat would snapshot pre-mutation values",
+                        )
+                        continue
 
             num_streams = len(group)
             b_each = int(extract_node_shape_dtype(in_nodes[0])[0][0])  # type: ignore[index]
@@ -960,6 +1262,10 @@ def vectorize_isomorphic_streams(
                 rep = group[0]
                 if rep.op == "call_module":
                     batched_out = gm.graph.call_module(rep.target, (batched_in,))
+                elif rep.op == "call_method":
+                    batched_out = gm.graph.call_method(
+                        str(rep.target), (batched_in, *rep.args[1:]), dict(rep.kwargs)
+                    )
                 else:
                     batched_out = gm.graph.call_function(
                         rep.target, (batched_in, *rep.args[1:]), dict(rep.kwargs)
