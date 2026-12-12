@@ -831,6 +831,28 @@ def test_scalar_identity_requires_input_dtype_metadata(
     assert len(eliminate_aten_scalar_identities(with_metadata)) == expected_events
 
 
+def test_scalar_identity_prefers_exact_metadata_over_markat_dtype() -> None:
+    # MKT-1302 round 2: a manufactured ``markat_dtype`` must not override
+    # exact export metadata. The placeholder's exact dtype is int32 while
+    # its markat_dtype claims float32; ``x + 0.0`` promotes, so the node
+    # must be kept.
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    x.meta["markat_shape"] = (2, 3)
+    x.meta["markat_dtype"] = torch.float32
+    x.meta["val"] = torch.zeros(2, 3, dtype=torch.int32)
+    node = graph.call_function(operator.add, (x, 0.0))
+    node.meta["markat_shape"] = (2, 3)
+    node.meta["markat_dtype"] = torch.float32
+    node.meta["val"] = torch.zeros(2, 3, dtype=torch.float32)
+    graph.output(node)
+    gm = fx.GraphModule(nn.Module(), graph)
+    before = tuple(gm.graph.nodes)
+
+    assert eliminate_aten_scalar_identities(gm) == []
+    assert tuple(gm.graph.nodes) == before
+
+
 def test_tensor_identity_elision_and_commutativity() -> None:
     zero = torch.zeros(2, 3)
     one = torch.ones(2, 3)

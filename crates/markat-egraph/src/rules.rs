@@ -244,6 +244,36 @@ fn dtype_tag_of(dtype: &Option<String>) -> &str {
         .unwrap_or("")
 }
 
+/// Whether eliding `x <op> const` keeps x's shape and dtype (MKT-1302).
+///
+/// Mirrors `_identity_preserves_dtype` in `rules.py`: the lifter stamps
+/// Python scalars as float32 constants but stamps every operation result
+/// with the propagated result dtype, which already encodes torch's
+/// promotion semantics (including weak Python/0-dim scalars). The fold is
+/// sound exactly when the result tag equals the tensor operand's tag.
+/// Missing/empty tags refuse, matching the MKT-237 unknown-dtype
+/// discipline.
+fn identity_preserves_dtype(eg: &mut EGraph, cid: usize, x: usize) -> bool {
+    let result_tag = dtype_tag_of(&meta(eg, cid).dtype).to_string();
+    let x_tag = dtype_tag_of(&meta(eg, x).dtype).to_string();
+    !result_tag.is_empty() && result_tag == x_tag && shape(eg, x) == shape(eg, cid)
+}
+
+/// Whether folding `x - x` to a Python float scalar is dtype-safe.
+///
+/// Mirrors `_sub_self_preserves_dtype` in `rules.py`: the replacement
+/// scalar is the Python float `0.0`, which a floating operand's
+/// downstream operations absorb without promotion, while an integral
+/// operand would be promoted to float32 by that emitted float.
+fn sub_self_preserves_dtype(eg: &mut EGraph, cid: usize, x: usize) -> bool {
+    let result_tag = dtype_tag_of(&meta(eg, cid).dtype).to_string();
+    let x_tag = dtype_tag_of(&meta(eg, x).dtype).to_string();
+    matches!(
+        result_tag.as_str(),
+        "float16" | "bfloat16" | "float32" | "float64"
+    ) && result_tag == x_tag
+}
+
 /// Inverse-constant cancellation target (`(x + c) - c` / `(x - c) + c` -> `x`).
 ///
 /// Mirrors `_const_cancel` in `rules.py`: integer dtypes only (the Z/2^n ring
@@ -706,7 +736,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
     match name {
         "add_zero_right" => {
             let y = y?;
-            if scalar_close(scalar_of(&meta(eg, y)), 0.0) && shape(eg, x) == shape(eg, cid) {
+            if scalar_close(scalar_of(&meta(eg, y)), 0.0) && identity_preserves_dtype(eg, cid, x) {
                 Some(x)
             } else {
                 None
@@ -714,7 +744,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
         }
         "add_zero_left" => {
             let y = y?;
-            if scalar_close(scalar_of(&meta(eg, y)), 0.0) && shape(eg, x) == shape(eg, cid) {
+            if scalar_close(scalar_of(&meta(eg, y)), 0.0) && identity_preserves_dtype(eg, cid, x) {
                 Some(x)
             } else {
                 None
@@ -722,14 +752,16 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
         }
         "sub_zero" => {
             let y = y?;
-            if scalar_close(scalar_of(&meta(eg, y)), 0.0) && shape(eg, x) == shape(eg, cid) {
+            if scalar_close(scalar_of(&meta(eg, y)), 0.0) && identity_preserves_dtype(eg, cid, x) {
                 Some(x)
             } else {
                 None
             }
         }
         "sub_self" => {
-            if shape(eg, cid).as_deref() == Some(&[] as &[Dim]) {
+            if shape(eg, cid).as_deref() == Some(&[] as &[Dim])
+                && sub_self_preserves_dtype(eg, cid, x)
+            {
                 let meta = ClassMeta {
                     shape: Some(Vec::new()),
                     dtype: None,
@@ -746,7 +778,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
         }
         "mul_one_right" | "mul_one_left" => {
             let y = y?;
-            if scalar_close(scalar_of(&meta(eg, y)), 1.0) && shape(eg, x) == shape(eg, cid) {
+            if scalar_close(scalar_of(&meta(eg, y)), 1.0) && identity_preserves_dtype(eg, cid, x) {
                 Some(x)
             } else {
                 None
@@ -754,7 +786,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
         }
         "div_one" => {
             let y = y?;
-            if scalar_close(scalar_of(&meta(eg, y)), 1.0) {
+            if scalar_close(scalar_of(&meta(eg, y)), 1.0) && identity_preserves_dtype(eg, cid, x) {
                 Some(x)
             } else {
                 None
