@@ -50,6 +50,33 @@ All notable changes to Markat are documented here. This project follows
   structure in CI with measured parity pins.
 
 ### Fixed
+- MKT-1306: identity elision no longer flips the sign of a `-0.0` input.
+  `(-0.0) + (+0.0)` is `+0.0` in IEEE-754/torch, but both the ATen identity
+  pass and the e-graph `add_zero_*` rules elided `x + 0.0` to `x`, so a
+  `-0.0` input came back `+0.0` (`torch.signbit` mismatch; values compare
+  equal). Sign-of-zero preservation is now part of the contract, enforced
+  by refusal: `x + (-0.0)` still elides (exact for every input) while
+  `x + (+0.0)` is kept; dually `x - (+0.0)` elides and `x - (-0.0)` is
+  kept, and an int `0` operand on a float tensor follows the `+0.0`
+  spelling. `x * 1` / `x / 1` were verified sign-exact for real inputs and
+  still elide. For complex inputs no identity elision is provable (torch
+  complex add/sub/mul/div flip component zero signs even for `* 1`), so
+  complex operands are always kept. The same sign logic lands in the
+  identities pass (literal and tensor-constant forms; tensor constants
+  must be uniformly `-0.0` for add / `+0.0` for sub) and in both e-graph
+  engines (`add_zero_right`/`add_zero_left` fire only for a negative-zero
+  addend, `sub_zero` only for a positive-zero subtrahend), with
+  sign-aware e-node identity in both engines so `+0.0` and `-0.0` scalar
+  classes no longer hashcons together, and a sign-aware CSE key in the
+  fusion-cleanup pass, which previously merged `x + -0.0` into `x + 0.0`.
+  Pinned by signbit-parity tests on `[-0.0, 0.0, 1.0, -1.0]` inputs in
+  `tests/test_regions.py` (identities pass + public `simplify()`),
+  `tests/test_egraph_rs_equivalence.py` (both engines + pass runner), and
+  `tests/test_fusion.py` (CSE); the ViT corpus manifests drop their
+  `add_identity_elision` pin because the generated `+0.0` add now stays,
+  and `tests/test_control_flow_acceptance.py` pins the retained
+  signed-zero `aten.add.Tensor` in its cond true branch (signbit parity
+  against eager `t + 0`) instead of expecting the pre-D5 elision.
 - MKT-1304: `FidelityMetrics.compute` no longer crashes `simplify()` when the
   simplified output overflows to inf. A non-finite diff made
   `ref_norm / diff_norm` exactly 0.0, so `math.log10` raised

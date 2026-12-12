@@ -34,6 +34,38 @@ def test_add_existing_node_without_meta_keeps_class() -> None:
     assert eg.num_nodes == 1
 
 
+def test_enode_equality_contract_and_signed_zero_separation() -> None:
+    # ENode equality backs hashconsing, so its contract is behavioral:
+    # reflexive (same object), equal for distinct identical nodes, and
+    # unequal -- never an error -- against non-ENode values.
+    node = ENode("scalar", (), (0.0,))
+    same = ENode("scalar", (), (0.0,))
+    assert node == node
+    assert node == same
+    assert hash(node) == hash(same)
+    assert node != "scalar"
+    assert node != 0
+    assert node != object()
+
+    # MKT-1306: +0.0 and -0.0 scalar nodes are different nodes (plain
+    # float equality would hashcons them together), as are int-zero and
+    # float-zero attributes, including inside nested tuple attributes.
+    neg_zero = ENode("scalar", (), (-0.0,))
+    assert neg_zero != node
+    assert ENode("scalar", (), (0,)) != node
+    assert ENode("scalar", (), ((-0.0,),)) != ENode("scalar", (), ((0.0,),))
+    registry = {node: "pos"}
+    assert neg_zero not in registry
+    assert registry[same] == "pos"
+
+    # The engine observes the same separation through its public API.
+    eg = EGraph()
+    first = eg.add(node)
+    assert eg.add(node) == first
+    assert eg.add(neg_zero) != first
+    assert eg.num_nodes == 2
+
+
 def test_rebuild_restores_constness_after_merges() -> None:
     eg = EGraph()
     x = _leaf(eg, "x")
