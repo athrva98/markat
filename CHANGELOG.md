@@ -23,6 +23,26 @@ All notable changes to Markat are documented here. This project follows
   every other recorded event are unchanged. Lowering these idioms (SDPA
   rewrite for eager attention, fused-norm recognizer, RoPE slice-write
   elimination) remains for follow-up slices.
+- MKT-1321 slice 1 (#256, with MKT-1307 F4): `vectorize_isomorphic_streams`
+  now batches repeated calls to the *same* leaf submodule on sibling slices
+  of one stacked tensor (`images[:, i]` per camera) into one batched call
+  (`isomorphic_submodule_stream_batching`): the stacked source is
+  permuted/reshaped/cloned to a batched tensor, the submodule runs once, and
+  its output is split back per camera, leaving `state_dict` untouched. The
+  recognized slice forms (`operator.getitem`, `torch.select`,
+  `narrow`+`squeeze`) were verified against the auto frontend's FX output;
+  the whitelisted single-op zipper is unchanged. Near misses are declined
+  and recorded in `gm.meta["markat_multistream_submodule_declines"]`
+  (training-mode/RNG submodules, forward hooks, dependent or shared-input
+  calls, non-sibling inputs, incomplete camera sets, and -- F4 -- distinct
+  module targets, which are separate instances with distinct weights and
+  intentionally not batched). Measured on a synthetic seeded leaf-tower
+  fixture (input `(2, 3, 3, 8, 8)`, tower called three times): 3 calls ->
+  1 batched call, per-camera max abs diff <= 3.6e-7 (SQNR >= 131.8 dB;
+  `torch.equal` is false because batched GEMM reduction order differs),
+  output shapes/dtypes preserved. A plain custom tower is decomposed by
+  the auto frontend into its child ops (only the final linear zippered
+  today); batching decomposed towers is slice 2.
 - MKT-1301 slice 3: Colab adoption example for a diffusion-policy hoisted
   bundle. New `examples/diffusion_demo.py` (`build_fixture()` /
   `build_model()` / `run_demo()` / `render_summary_table()`) wraps the
