@@ -118,6 +118,23 @@ All notable changes to Markat are documented here. This project follows
   identical fidelity numbers -- pinned by real tiny-graph tests in
   `tests/test_onnx_export_extra.py` (BF16-Mul default skip and explicit-CPU
   raise, FP16 timestep feed, explicit-vs-default FP32 fidelity equality).
+- MKT-1319: horizontal Linear fusion now also matches decomposed
+  `F.linear`/`aten.linear` siblings sharing one input (the SwiGLU gate/up
+  form the trace-auto and `torch.export` frontends emit), which previously
+  never fused because only `call_module` `nn.Linear` nodes were grouped.
+  Functional siblings fuse into one registered `nn.Linear` submodule
+  (state-dict-reachable `Parameter` weights, concatenated along the output
+  dim) plus a `torch.split` whose chunks replace each sibling, mirroring
+  the `call_module` path's protected-module exclusion (MKT-230) and
+  dtype/device/in-features compatibility checks; functional bias must be
+  present on every sibling or on none. A functional group that cannot fuse
+  (unsupported weight/bias form, shared weight, in-features/dtype/device or
+  bias-presence mismatch) is left unchanged and recorded as a
+  `sibling_linear_fusion_declined` rewrite event naming the reason instead
+  of being silently skipped. Fused-GEMM parity is not bitwise in general
+  (rows are independent dot products); the pinned fixture measures a max
+  abs diff of 3.6e-07 against a 1e-6 tolerance. `call_module` fusion
+  behavior, rewrite keys, and mixed-bias handling are unchanged.
 - MKT-1315: static INT8 QDQ output zero-points are now `int32` tensors (were
   `int64` in both `StaticINT8QDQLinear` and `StaticINT8QDQConv2d`), so
   `torch.fake_quantize_per_tensor_affine` no longer raises
