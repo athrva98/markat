@@ -666,8 +666,9 @@ def _try_specialize_structured_weights(
 # widely used spellings match none of them and used to pass through simplify
 # with zero structural events explaining why:
 #
-# - eager GQA attention: kv ``expand`` -> fp32-upcast ``matmul`` QK^T -> mask
-#   application (``where``/add) -> ``softmax`` -> ``matmul`` AV;
+# - eager GQA attention: kv ``expand``/``repeat_interleave`` -> fp32-upcast
+#   ``matmul`` QK^T -> mask application (``where``/add) -> ``softmax`` ->
+#   ``matmul`` AV;
 # - decomposed RMSNorm: mean of squares over the last dim -> ``rsqrt`` (or
 #   ``sqrt`` + reciprocal/division) -> multiply by the (cast) input;
 # - rotate-half RoPE: ``cat((-x_hi, x_lo))`` multiplied by sin and added to
@@ -682,7 +683,12 @@ def _try_specialize_structured_weights(
 # (MKT-1329) lowers the paired slice-write RoPE form to cat form before
 # diagnostics run, so rewritten groups count as neither form (the cat's
 # operands are computed rotated halves, not negated slices) while the native
-# rotate-half cat form remains diagnosed as unlowered.
+# rotate-half cat form remains diagnosed as unlowered. MKT-1340 extends the
+# cat detector/finder to chunk-operand halves (``getitem(chunk(x, 2))``)
+# and lowers complete chunk completions to the same computed-halves cat
+# form, so rewritten chunk completions are silent and declined ones keep
+# their diagnostic; pure repeat_interleave kv chains count through the
+# same expand-evidence helper as the expand spelling.
 # ---------------------------------------------------------------------------
 
 #: Base op names (``aten.matmul.default`` -> ``matmul``, ``pow.Tensor_Scalar``
@@ -788,6 +794,10 @@ def _last_two_transpose_input(node: Any) -> fx.Node | None:
 def _expand_in_tensor_chain(node: fx.Node) -> bool:
     """True when a layout/cast chain from ``node`` back to its source has an expand.
 
+    ``repeat_interleave`` counts identically (MKT-1340): it is the other kv
+    materialization spelling HF GQA code uses (``k.repeat_interleave(n_rep,
+    dim=1)``), and the SDPA rewrite feeds the tensor as-written either way,
+    so no repeat count/dim interpretation is needed here or downstream.
     The walk also follows the multistream-fused spelling Phase 0 can leave
     behind (``getitem(split(flatten(cat(expand_k, expand_v))))``): split
     projections and cats are transparent, and any expanded cat operand counts
@@ -801,7 +811,7 @@ def _expand_in_tensor_chain(node: fx.Node) -> bool:
             continue
         seen.add(id(current))
         name = _idiom_op_name(current)
-        if name == "expand":
+        if name in ("expand", "repeat_interleave"):
             return True
         if name == "cat":
             if current.args and isinstance(current.args[0], (list, tuple)):
@@ -1443,16 +1453,150 @@ def _rope_group_detector_complete(group: _RopeSliceWriteGroup) -> bool:
     return False
 
 
-def _count_rope_idioms(nodes: list[fx.Node]) -> tuple[int, int]:
-    """(rotate-half cat count, paired slice-write base count) for RoPE forms.
+class _ChunkPartInfo(NamedTuple):
+    """One ``getitem(chunk, i)`` part: chunk node, base, index, chunks, dim."""
 
-    Cat form: ``cat((-x_hi, x_lo), -1)`` over complementary halves of one
-    base, consumed by ``mul(cat, sin)`` and added to ``mul(base, cos)``.
-    Slice-write form: at least two computed ``copy_`` writes into slices of
-    one base on the last dim whose ranges are complementary halves
-    (``[0, h)``/``[h, end)``) or interleaved strides (``0::2``/``1::2``).
+    base: fx.Node
+    chunk_node: fx.Node
+    index: int
+    chunks: Any
+    dim: Any
+
+
+def _rope_chunk_part_info(node: Any) -> _ChunkPartInfo | None:
+    """``getitem(producer, 0|1)`` geometry, or ``None`` for any other node.
+
+    Recognizes the traced ``chunk`` method and the ATen ``chunk.default``
+    spellings alike (``_idiom_op_name`` canonicalizes both to ``chunk``),
+    plus the ``split`` twin: simplify's canonicalizer rewrites
+    ``chunk(2)`` to ``split`` with concrete section sizes
+    (``chunk_to_split``/``aten_chunk_to_split``) *before* the structural
+    phase, so the split spelling is what the recognizer actually ingests
+    from ``simplify`` while raw ingests still carry ``chunk``. The
+    chunk count/sections and dim ride along for the caller's gates.
     """
-    cat_count = 0
+    if not isinstance(node, fx.Node) or _idiom_op_name(node) != "getitem" or len(node.args) < 2:
+        return None
+    src, index = node.args[0], node.args[1]
+    if not isinstance(src, fx.Node) or _idiom_op_name(src) not in ("chunk", "split", "split_with_sizes"):
+        return None
+    if not (_is_idiom_int(index, 0) or _is_idiom_int(index, 1)):
+        return None
+    if len(src.args) < 2 or not isinstance(src.args[0], fx.Node):
+        return None
+    dim = src.args[2] if len(src.args) > 2 else src.kwargs.get("dim", 0)
+    return _ChunkPartInfo(base=src.args[0], chunk_node=src, index=int(index), chunks=src.args[1], dim=dim)
+
+
+class _RopeCatCompletion(NamedTuple):
+    """One complete rotate-half cat completion (shared finder output).
+
+    ``form`` is ``"slice"`` (complementary slice operands, the slice-1
+    native form) or ``"chunk"`` (``getitem(chunk)`` operands, MKT-1340).
+    ``neg_first`` records whether the negated hi part leads the cat; the
+    chunk recognizer only rewrites the rotate-half order ``(-hi, lo)``.
+    """
+
+    cat_node: fx.Node
+    base: fx.Node
+    lo_part: fx.Node
+    hi_part: fx.Node
+    neg_node: fx.Node
+    form: str
+    chunk_node: fx.Node | None
+    neg_first: bool
+    mul_sin_node: fx.Node
+    mul_cos_node: fx.Node
+    add_node: fx.Node
+
+
+def _rope_slice_cat_parts(neg_elem: fx.Node, plain_elem: fx.Node) -> tuple[fx.Node, fx.Node, fx.Node] | None:
+    """Slice-1 cat operands: ``(base, lo_slice, hi_slice)`` or ``None``."""
+    if _idiom_op_name(neg_elem) != "neg" or not neg_elem.args:
+        return None
+    hi = _slice_info(neg_elem.args[0])
+    lo = _slice_info(plain_elem)
+    if hi is None or lo is None or hi.base is not lo.base:
+        return None
+    if not _dim_is_last(lo.dim, lo.base) or not _dims_equal(lo.dim, hi.dim, lo.base):
+        return None
+    if not (_is_idiom_int(lo.step, 1) and _is_idiom_int(hi.step, 1)):
+        return None
+    if not _is_open_slice_start(lo.start) or hi.end is not None:
+        return None
+    if lo.end is None or not _bounds_equal(lo.end, hi.start):
+        return None
+    return lo.base, plain_elem, neg_elem.args[0]
+
+
+def _rope_chunk_cat_parts(
+    neg_elem: fx.Node, plain_elem: fx.Node
+) -> tuple[fx.Node, fx.Node, fx.Node, fx.Node] | None:
+    """MKT-1340 chunk cat operands: ``(base, lo_part, hi_part, chunk)`` or ``None``.
+
+    Both parts must be ``getitem``\\ s of the *same* producer on the last
+    dim (index 1 under the neg, index 0 plain) -- the chunk analogue of
+    the slice classifier's complementary-halves gate. The producer is a
+    literal ``chunk(2)`` or a ``split`` with exactly two sections (the
+    canonicalized chunk spelling); a bare integer split size does not
+    prove two parts and never counts.
+    """
+    if _idiom_op_name(neg_elem) != "neg" or not neg_elem.args:
+        return None
+    hi_info = _rope_chunk_part_info(neg_elem.args[0])
+    lo_info = _rope_chunk_part_info(plain_elem)
+    if hi_info is None or lo_info is None:
+        return None
+    if hi_info.index != 1 or lo_info.index != 0 or hi_info.chunk_node is not lo_info.chunk_node:
+        return None
+    if _idiom_op_name(lo_info.chunk_node) == "chunk":
+        if not _is_idiom_int(lo_info.chunks, 2):
+            return None
+    elif not (isinstance(lo_info.chunks, (list, tuple)) and len(lo_info.chunks) == 2):
+        return None
+    if not _dim_is_last(lo_info.dim, lo_info.base):
+        return None
+    return lo_info.base, plain_elem, neg_elem.args[0], lo_info.chunk_node
+
+
+def _rope_cat_completion(cat_node: fx.Node, base: fx.Node) -> tuple[fx.Node, fx.Node, fx.Node] | None:
+    """``(mul(cat, sin), mul(base, cos), add)`` completing a cat, or ``None``.
+
+    Slice-1 completion semantics, verbatim: a ``mul`` consuming the cat,
+    then an ``add`` of exactly two tensor operands whose other side is a
+    ``mul`` containing ``base`` itself.
+    """
+    for user in cat_node.users:
+        if _idiom_op_name(user) != "mul":
+            continue
+        mul_operands = [arg for arg in user.args if isinstance(arg, fx.Node)]
+        if cat_node not in mul_operands:
+            continue
+        for add_user in user.users:
+            if _idiom_op_name(add_user) != "add":
+                continue
+            add_operands = [arg for arg in add_user.args if isinstance(arg, fx.Node)]
+            if user not in add_operands or len(add_operands) != 2:
+                continue
+            other = add_operands[0] if add_operands[1] is user else add_operands[1]
+            if _idiom_op_name(other) == "mul" and any(
+                isinstance(arg, fx.Node) and arg is base for arg in other.args
+            ):
+                return user, other, add_user
+    return None
+
+
+def _find_rope_cat_completions(nodes: list[fx.Node]) -> list[_RopeCatCompletion]:
+    """Match complete rotate-half cat completions, once per cat.
+
+    The single matcher shared by the slice-1 detector (``_count_rope_idioms``,
+    which counts slice and chunk forms together in its cat bucket) and the
+    MKT-1340 chunk recognizer (which only acts on ``form == "chunk"``), so
+    counter and recognizer can never disagree on completeness. Orientation
+    order is slice-1's: either cat order counts for *detection*; the
+    recognizer declines the reversed order (see its evaluator).
+    """
+    completions: list[_RopeCatCompletion] = []
     for node in nodes:
         if _idiom_op_name(node) != "cat":
             continue
@@ -1462,50 +1606,58 @@ def _count_rope_idioms(nodes: list[fx.Node]) -> tuple[int, int]:
         dim = node.args[1] if len(node.args) > 1 else node.kwargs.get("dim", 0)
         if len(tensors) != 2 or not all(isinstance(item, fx.Node) for item in tensors):
             continue
-        matched_cat = False
-        for neg_elem, plain_elem in ((tensors[0], tensors[1]), (tensors[1], tensors[0])):
-            if _idiom_op_name(neg_elem) != "neg" or not neg_elem.args:
-                continue
-            hi = _slice_info(neg_elem.args[0])
-            lo = _slice_info(plain_elem)
-            if hi is None or lo is None or hi.base is not lo.base:
-                continue
-            if not _dim_is_last(lo.dim, lo.base) or not _dims_equal(lo.dim, hi.dim, lo.base):
-                continue
-            if not _dim_is_last(dim, lo.base):
-                continue
-            if not (_is_idiom_int(lo.step, 1) and _is_idiom_int(hi.step, 1)):
-                continue
-            if not _is_open_slice_start(lo.start) or hi.end is not None:
-                continue
-            if lo.end is None or not _bounds_equal(lo.end, hi.start):
-                continue
-            # Completion: mul(cat, sin) added to mul(base, cos).
-            for user in node.users:
-                if _idiom_op_name(user) != "mul":
+        for neg_first, neg_elem, plain_elem in (
+            (True, tensors[0], tensors[1]),
+            (False, tensors[1], tensors[0]),
+        ):
+            slice_parts = _rope_slice_cat_parts(neg_elem, plain_elem)
+            if slice_parts is not None:
+                base, lo_part, hi_part = slice_parts
+                form, chunk_node = "slice", None
+            else:
+                chunk_parts = _rope_chunk_cat_parts(neg_elem, plain_elem)
+                if chunk_parts is None:
                     continue
-                mul_operands = [arg for arg in user.args if isinstance(arg, fx.Node)]
-                if node not in mul_operands:
-                    continue
-                for add_user in user.users:
-                    if _idiom_op_name(add_user) != "add":
-                        continue
-                    add_operands = [arg for arg in add_user.args if isinstance(arg, fx.Node)]
-                    if user not in add_operands or len(add_operands) != 2:
-                        continue
-                    other = add_operands[0] if add_operands[1] is user else add_operands[1]
-                    if _idiom_op_name(other) == "mul" and any(
-                        isinstance(arg, fx.Node) and arg is lo.base for arg in other.args
-                    ):
-                        matched_cat = True
-                        break
-                if matched_cat:
-                    break
-            if matched_cat:
-                break
-        if matched_cat:
-            cat_count += 1
+                base, lo_part, hi_part, chunk_node = chunk_parts
+                form = "chunk"
+            if not _dim_is_last(dim, base):
+                continue
+            completion = _rope_cat_completion(node, base)
+            if completion is None:
+                continue
+            mul_sin, mul_cos, add_node = completion
+            completions.append(
+                _RopeCatCompletion(
+                    cat_node=node,
+                    base=base,
+                    lo_part=lo_part,
+                    hi_part=hi_part,
+                    neg_node=neg_elem,
+                    form=form,
+                    chunk_node=chunk_node,
+                    neg_first=neg_first,
+                    mul_sin_node=mul_sin,
+                    mul_cos_node=mul_cos,
+                    add_node=add_node,
+                )
+            )
+            break
+    return completions
 
+
+def _count_rope_idioms(nodes: list[fx.Node]) -> tuple[int, int]:
+    """(rotate-half cat count, paired slice-write base count) for RoPE forms.
+
+    Cat form: ``cat((-x_hi, x_lo), -1)`` over complementary halves of one
+    base, consumed by ``mul(cat, sin)`` and added to ``mul(base, cos)``.
+    The halves may be slices of the base (slice-1 form) or the two parts of
+    a literal ``chunk(2)`` of the base on the last dim (MKT-1340 form);
+    both delegate to the shared finder ``_find_rope_cat_completions``.
+    Slice-write form: at least two computed ``copy_`` writes into slices of
+    one base on the last dim whose ranges are complementary halves
+    (``[0, h)``/``[h, end)``) or interleaved strides (``0::2``/``1::2``).
+    """
+    cat_count = len(_find_rope_cat_completions(nodes))
     write_count = sum(
         1 for group in _find_rope_slice_write_groups(nodes) if _rope_group_detector_complete(group)
     )
@@ -1851,6 +2003,264 @@ def _try_rewrite_rope_slice_writes(
                 description=(
                     f"Rewrote paired RoPE slice-writes at {group.base.name} -> {form}; "
                     "exact copy semantics, writes removed"
+                ),
+                target_nodes=(final.name,),
+                carried_lineage=carried,
+            )
+        )
+        rewrote = True
+
+    if rewrote:
+        gm.graph.eliminate_dead_code()
+        gm.recompile()
+    return events, declines
+
+
+#: MKT-1340: chunk-spelling rotate-half RoPE -> computed-halves cat recognizer.
+_ROPE_CHUNK_REWRITE_RULE = "rope_chunk_cat_to_computed_cat"
+_ROPE_CHUNK_DECLINE_RULE = "rope_chunk_recognizer_declined"
+
+
+def _right_aligned_broadcastable(shape: tuple[Any, ...], ref_shape: tuple[Any, ...]) -> bool:
+    """True when ``shape`` right-aligned against ``ref_shape`` broadcasts into it."""
+    if len(shape) > len(ref_shape):
+        return False
+    offset = len(ref_shape) - len(shape)
+    return all(dim == 1 or dim == ref_shape[offset + index] for index, dim in enumerate(shape))
+
+
+def _rope_chunk_cos_sin_operands(
+    completion: _RopeCatCompletion,
+) -> tuple[fx.Node, fx.Node] | None:
+    """``(cos_op, sin_op)`` iff the completion muls are exactly binary tensor muls."""
+    mul_sin, mul_cos, add_node = completion.mul_sin_node, completion.mul_cos_node, completion.add_node
+    if len(mul_sin.args) != 2 or not all(isinstance(arg, fx.Node) for arg in mul_sin.args):
+        return None
+    if len(mul_cos.args) != 2 or not all(isinstance(arg, fx.Node) for arg in mul_cos.args):
+        return None
+    if len(add_node.args) != 2 or {id(arg) for arg in add_node.args} != {id(mul_sin), id(mul_cos)}:
+        return None
+    sin_op = mul_sin.args[1] if mul_sin.args[0] is completion.cat_node else mul_sin.args[0]
+    cos_op = mul_cos.args[1] if mul_cos.args[0] is completion.base else mul_cos.args[0]
+    if sin_op is completion.cat_node or cos_op is completion.base:
+        return None
+    return cos_op, sin_op
+
+
+def _evaluate_rope_chunk_completion(completion: _RopeCatCompletion) -> str | None:
+    """Gate one chunk completion for the computed-halves cat rewrite.
+
+    The rewrite is exact elementwise reassociation -- ``result = [x1*c1 -
+    x2*s1, x2*c2 + x1*s2]`` -- so it is sound only for the rotate-half cat
+    order, with the completion muls exactly binary, the neg/cat/mul chain
+    single-use into the add (the chunk parts and base stay live inputs),
+    one provable dtype across the whole completion (the slice-2b gate),
+    and concrete shapes proving the parts are equal halves tiling the base
+    with cos/sin last dims matching and other dims broadcastable (odd last
+    dims and scalar-broadcast cos/sin last dims decline instead).
+    """
+    if not completion.neg_first:
+        return (
+            "cat operand order is (lo, -hi), not rotate-half (-hi, lo), so the "
+            "computed-halves reassociation does not apply"
+        )
+    operands = _rope_chunk_cos_sin_operands(completion)
+    if operands is None:
+        return (
+            f"completion mul/add nodes {completion.mul_sin_node.name}/"
+            f"{completion.mul_cos_node.name}/{completion.add_node.name} are not exactly "
+            "mul(cat, sin) + mul(base, cos) binary tensor operands"
+        )
+    cos_op, sin_op = operands
+    for label, node, allowed in (
+        ("negated hi part", completion.neg_node, completion.cat_node),
+        ("chunk cat", completion.cat_node, completion.mul_sin_node),
+        ("mul(cat, sin)", completion.mul_sin_node, completion.add_node),
+        ("mul(base, cos)", completion.mul_cos_node, completion.add_node),
+    ):
+        extra = [user for user in _rope_blocking_users(node) if user is not allowed]
+        if extra:
+            return f"{label} {node.name} is consumed by {extra[0].name} outside the RoPE chunk completion"
+    dtype_nodes = (
+        completion.base,
+        completion.lo_part,
+        completion.hi_part,
+        cos_op,
+        sin_op,
+        completion.cat_node,
+        completion.mul_sin_node,
+        completion.mul_cos_node,
+        completion.add_node,
+    )
+    dtypes = tuple(_node_dtype(node) for node in dtype_nodes)
+    if None in dtypes or len(set(dtypes)) != 1:
+        return (
+            f"dtype proof failed for chunk completion at {completion.add_node.name}: "
+            f"completion dtypes {dtypes} are not provably one dtype "
+            "(elementwise reassociation must not change promotion)"
+        )
+    shapes = (
+        _node_shape(completion.base),
+        _node_shape(completion.lo_part),
+        _node_shape(completion.hi_part),
+        _node_shape(cos_op),
+        _node_shape(sin_op),
+        _node_shape(completion.add_node),
+    )
+    if any(shape is None or any(type(dim) is not int for dim in shape) for shape in shapes):
+        return (
+            f"shape proof failed for chunk completion at {completion.add_node.name}: "
+            f"shapes {shapes} are not all concrete, so exact tiling cannot be proven"
+        )
+    base_shape, lo_shape, hi_shape, cos_shape, sin_shape, add_shape = shapes
+    assert None not in shapes
+    if not base_shape or not lo_shape or not hi_shape or not cos_shape or not sin_shape:
+        return (
+            f"shape mismatch: scalar shapes {shapes} cannot be chunk halves of a "
+            f"completion at {completion.add_node.name}"
+        )
+    if (
+        lo_shape[-1] != hi_shape[-1]
+        or lo_shape[:-1] != base_shape[:-1]
+        or hi_shape[:-1] != base_shape[:-1]
+        or cos_shape[-1] != base_shape[-1]
+        or sin_shape[-1] != base_shape[-1]
+        or add_shape != base_shape
+        or not _right_aligned_broadcastable(cos_shape, base_shape)
+        or not _right_aligned_broadcastable(sin_shape, base_shape)
+    ):
+        return (
+            f"shape mismatch: parts {lo_shape}/{hi_shape} with cos {cos_shape} and "
+            f"sin {sin_shape} do not tile base {base_shape} exactly at {completion.add_node.name}"
+        )
+    return None
+
+
+def _try_rewrite_rope_chunk_cat(
+    gm: fx.GraphModule,
+    discoveries: dict[str, str] | None = None,
+) -> tuple[list[RewriteEvent], list[RewriteEvent]]:
+    """Rewrite chunk-cat RoPE completions to cat of computed rotated halves.
+
+    Returns ``(rewrite_events, decline_events)``. The chosen path is the
+    direct reassociation analogous to the slice-write recognizer's output
+    (``cat([lo, hi])`` of computed halves), not a chunk->slice normalization:
+    normalizing to slice operands would land on the native rotate-half cat
+    form, which stays diagnosed as unlowered, whereas the computed-halves
+    cat matches neither detector form and goes silent. cos/sin halves are
+    ``narrow``\\ s of the original operands on the last dim; the chunk part
+    nodes are reused as-written. Rewritten completions are bitwise equal to
+    the original (each output element is the same mul/sub/add in the same
+    order; ``a - b`` is ``a + (-b)`` exactly). Declined completions stay
+    untouched, are recorded with the reason, and keep their diagnostic.
+    Native slice-cat completions are not this recognizer's business.
+    """
+    disc = discoveries if discoveries is not None else {}
+    events: list[RewriteEvent] = []
+    declines: list[RewriteEvent] = []
+    plans: list[_RopeCatCompletion] = []
+    for completion in _find_rope_cat_completions(list(gm.graph.nodes)):
+        if completion.form != "chunk":
+            continue
+        reason = _evaluate_rope_chunk_completion(completion)
+        if reason is not None:
+            declines.append(
+                RewriteEvent(
+                    phase="structural_rope",
+                    rule_name=_ROPE_CHUNK_DECLINE_RULE,
+                    description=(
+                        f"Declined RoPE chunk-cat rewrite at {completion.add_node.name}: {reason}; "
+                        "graph unchanged"
+                    ),
+                    target_nodes=(completion.add_node.name,),
+                )
+            )
+            continue
+        plans.append(completion)
+
+    rewrote = False
+    for completion in plans:
+        operands = _rope_chunk_cos_sin_operands(completion)
+        assert operands is not None
+        cos_op, sin_op = operands
+        base_shape = _node_shape(completion.base)
+        lo_shape = _node_shape(completion.lo_part)
+        hi_shape = _node_shape(completion.hi_part)
+        cos_shape = _node_shape(cos_op)
+        sin_shape = _node_shape(sin_op)
+        assert base_shape is not None and lo_shape is not None and hi_shape is not None
+        assert cos_shape is not None and sin_shape is not None
+        half = lo_shape[-1]
+        cos_half_shape = tuple(cos_shape[:-1]) + (half,)
+        sin_half_shape = tuple(sin_shape[:-1]) + (half,)
+
+        def _narrow(node: fx.Node, start: int, shape: tuple[Any, ...]) -> fx.Node:
+            narrowed = gm.graph.call_function(
+                torch.ops.aten.narrow.default, (node, -1, start, half)
+            )
+            narrowed.meta["markat_shape"] = shape
+            return narrowed
+
+        def _mul(left: fx.Node, right: fx.Node, shape: tuple[Any, ...]) -> fx.Node:
+            multiplied = gm.graph.call_function(torch.ops.aten.mul.Tensor, (left, right))
+            multiplied.meta["markat_shape"] = shape
+            return multiplied
+
+        with gm.graph.inserting_before(completion.add_node):
+            lo_rotated = gm.graph.call_function(
+                torch.ops.aten.sub.Tensor,
+                (
+                    _mul(completion.lo_part, _narrow(cos_op, 0, cos_half_shape), lo_shape),
+                    _mul(completion.hi_part, _narrow(sin_op, 0, sin_half_shape), hi_shape),
+                ),
+            )
+            lo_rotated.meta["markat_shape"] = lo_shape
+            hi_rotated = gm.graph.call_function(
+                torch.ops.aten.add.Tensor,
+                (
+                    _mul(completion.hi_part, _narrow(cos_op, half, cos_half_shape), hi_shape),
+                    _mul(completion.lo_part, _narrow(sin_op, half, sin_half_shape), lo_shape),
+                ),
+            )
+            hi_rotated.meta["markat_shape"] = hi_shape
+            final = gm.graph.call_function(
+                torch.ops.aten.cat.default, ([lo_rotated, hi_rotated], -1)
+            )
+        final.meta.update(completion.add_node.meta)
+        final.meta["markat_shape"] = base_shape
+        carried = tuple(
+            lineage
+            for src in (
+                completion.add_node,
+                completion.cat_node,
+                completion.mul_sin_node,
+                completion.mul_cos_node,
+            )
+            if (lineage := src.meta.get("markat_lineage")) is not None
+        )
+        for src in (
+            completion.neg_node,
+            completion.cat_node,
+            completion.mul_sin_node,
+            completion.mul_cos_node,
+            completion.add_node,
+        ):
+            for user in list(src.users):
+                if _is_assert_node(user) and not user.users:
+                    gm.graph.erase_node(user)
+        completion.add_node.replace_all_uses_with(final)
+        disc[completion.add_node.name] = (
+            "RoPE chunk rotate-half -> cat([x1*c1 - x2*s1, x2*c2 + x1*s2], dim=-1) "
+            "(computed halves, chunk parts reused as-written)"
+        )
+        events.append(
+            RewriteEvent(
+                phase="structural_rope",
+                rule_name=_ROPE_CHUNK_REWRITE_RULE,
+                description=(
+                    f"Rewrote RoPE chunk-cat completion at {completion.add_node.name} -> "
+                    "cat of computed rotated halves (cat([lo, hi], dim=-1)); "
+                    "exact reassociation, chunk chain removed"
                 ),
                 target_nodes=(final.name,),
                 carried_lineage=carried,
@@ -2548,7 +2958,7 @@ def _evaluate_eager_attention_chain(
     if not (q_heads == k_heads == v_heads):
         return (
             f"head counts differ (Q {q_heads}, K {k_heads}, V {v_heads}); the chain carries "
-            "expanded KV so enable_gqa is not used",
+            "materialized (expanded/repeat_interleave) KV so enable_gqa is not used",
             None,
         )
     if k_len != v_len:
@@ -2640,9 +3050,10 @@ def _try_rewrite_eager_attention_to_sdpa(
     Returns ``(rewrite_events, decline_events)``. Rewritten chains become
     one ``F.scaled_dot_product_attention`` call (plus explicit dtype casts
     where the chain's fp32 compute requires them) between the AV matmul's
-    position and its consumers; the expanded K/V tensors feed SDPA
-    directly, so ``enable_gqa`` stays off and head counts match by
-    construction. SDPA operands are the as-written Q/K/V operands (minus
+    position and its consumers; the materialized K/V tensors feed SDPA
+    directly as-written (expand or repeat_interleave forms alike, so no
+    repeat count is interpreted), ``enable_gqa`` stays off and head counts
+    match by construction. SDPA operands are the as-written Q/K/V operands (minus
     leading scalar scale layers on Q/K) cast to the compute dtype, never
     the peeled cores, so operand cast chains keep their rounding exactly.
     Declined chains stay untouched and recorded, keeping their slice-1
@@ -2763,8 +3174,8 @@ def _try_rewrite_eager_attention_to_sdpa(
                 description=(
                     f"Rewrote eager-attention chain at {av.name} -> "
                     f"F.scaled_dot_product_attention (compute={plan.compute_dtype}, "
-                    f"mask={plan.mask_kind}, scale={scale_desc}); expanded KV fed "
-                    "directly (enable_gqa=False)"
+                    f"mask={plan.mask_kind}, scale={scale_desc}); materialized KV fed "
+                    "directly as-written (enable_gqa=False)"
                 ),
                 target_nodes=(terminal.name,),
                 carried_lineage=carried,
@@ -3141,6 +3552,12 @@ def run_structural_specialization(
         # rewritten groups go silent; declines ride with the diagnostics).
         rope_events, rope_declines = _try_rewrite_rope_slice_writes(gm, disc)
         events.extend(rope_events)
+        # MKT-1340: lower chunk-spelling rotate-half RoPE completions to
+        # computed-halves cat form with the same placement contract as the
+        # slice-write recognizer (before diagnostics, so rewritten
+        # completions go silent; declines ride with the diagnostics).
+        chunk_rope_events, chunk_rope_declines = _try_rewrite_rope_chunk_cat(gm, disc)
+        events.extend(chunk_rope_events)
         # MKT-1320 slice 1: whatever the specializers left behind that matches
         # a known unlowered idiom gets one diagnostic event per idiom. Kept
         # out of `events` so a diagnostics-only run does not trigger the
@@ -3150,6 +3567,7 @@ def run_structural_specialization(
             *eager_declines,
             *rms_declines,
             *rope_declines,
+            *chunk_rope_declines,
             *_diagnose_unlowered_idioms(gm),
         ]
 
