@@ -22,7 +22,10 @@ from markat.diagnostics.provenance import (
     record_rewrites_from_events,
     seed_lineage,
 )
-from markat.egraph.pass_runner import _cleanup_unused_submodules_and_buffers
+from markat.egraph.pass_runner import (
+    _cleanup_unused_submodules_and_buffers,
+    resynthesize_linear_modules,
+)
 from markat.frontend.ingest import ingest_model
 from markat.frontend.metadata import propagate_metadata, propagate_region_metadata
 from markat.ir import canonicalize_graph
@@ -274,6 +277,20 @@ class MarkatSimplifier:
                     if self.config.algebraic.enable_egraph
                     else []
                 ),
+            ):
+                report.rewrites.extend(phase_events)
+                record_rewrites_from_events(gm, phase_events)
+            # Re-materialize functional/ATen static-weight linears (e.g. from
+            # ``frontend="export"`` when no e-graph rewrite fires) into clean
+            # ``nn.Linear`` leaf modules so horizontal fusion, structured-weight
+            # specialization, and mixed-precision quantization can operate on them.
+            if (
+                self.config.algebraic.enable_horizontal_fusion
+                or self.config.structural.enabled
+                or self.config.quantization.enabled
+            ) and resynthesize_linear_modules(gm) > 0:
+                _cleanup_unused_submodules_and_buffers(gm)
+            for phase_events in (
                 (
                     fuse_horizontal_linears(
                         gm,
@@ -309,6 +326,11 @@ class MarkatSimplifier:
                 if self.config.algebraic.enable_egraph
                 else None
             )
+        elif (
+            self.config.structural.enabled or self.config.quantization.enabled
+        ) and resynthesize_linear_modules(gm) > 0:
+            _cleanup_unused_submodules_and_buffers(gm)
+            propagate_metadata(gm, norm_example, dynamic_shapes=dynamic_shapes)
 
         # 4b. Backend-mandated static scan unrolling: TensorRT and NPU profiles
         # forbid ONNX ``Scan``/``Loop``, so a bounded fixed-trip scan is expanded
