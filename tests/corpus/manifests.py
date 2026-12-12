@@ -547,7 +547,12 @@ MANIFESTS: dict[str, Manifest] = {
             "canonicalize:aten_flatten_to_function": 3,
             "robotics_multistream:isomorphic_stream_batch_vectorization": 1,
         },
-        node_delta=-15,
+        # MKT-1313: the export-frontend ``aten.linear.default`` head is now
+        # resynthesized into a ``call_module`` ``nn.Linear`` leaf before
+        # fusion, collapsing its ``linear`` + weight/bias ``get_attr`` nodes
+        # (3) into one ``call_module`` node -- the -15 pin encoded those
+        # leftover get_attrs. FLOPs/params are unchanged.
+        node_delta=-17,
         flops_delta=-12240.0,
         # MKT-1312: the 3 conv-BN fused weights/biases are now registered as
         # Parameters (were buffers, uncounted by parameter accounting):
