@@ -106,6 +106,13 @@ All notable changes to Markat are documented here. This project follows
   `is_causal`/`dropout_p`/`enable_gqa`/dynamic-`scale` combinations it cannot
   represent. Pinned in `tests/test_structure_paths.py`; the D4 reproduction
   now measures max abs diff 0.0.
+- MKT-1303: `mul_const_assoc` and `add_const_assoc` no longer precompute a
+  constant product/sum that overflows (or, for products, underflows to zero)
+  in the target dtype. `(x * 1e30) * 1e30` previously simplified to `x * inf`
+  in float32 and `(x * 1e-30) * 1e-30` to `x * 0`; both now keep the
+  sequential form, matching torch. The guard mirrors in both e-graph engines
+  and only applies when both constant scalar values are known; ordinary
+  constants still reassociate.
 - MKT-239: ConvNeXt-Tiny no longer exports a 2x-slower ORT-CPU artifact
   after simplification (measured baseline 34.5 ms -> simplified 67.9 ms at
   114.8 MB -> 30.2 MB; reproduction on the MKT-401 host protocol measured

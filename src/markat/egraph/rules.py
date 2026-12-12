@@ -396,6 +396,52 @@ def _sub_self_preserves_dtype(eg: Any, cid: int, x: int) -> bool:
     result_tag = _known_dtype_tag(eg.classes[cid].meta.dtype)
     x_tag = _known_dtype_tag(eg.classes[x].meta.dtype)
     return result_tag in _FLOAT_DTYPES and result_tag == x_tag
+#: Finite range of the floating dtypes a precomputed constant combination is
+#: materialised in: ``(largest finite value, smallest positive subnormal)``.
+_FLOAT_EXTREMES: dict[str, tuple[float, float]] = {
+    "float16": (65504.0, 5.960464477539063e-08),
+    "bfloat16": (3.3895313892515355e+38, 9.183549615799121e-41),
+    "float32": (3.4028234663852886e+38, 1.401298464324817e-45),
+    "float64": (1.7976931348623157e+308, 4.9406564584124654e-324),
+    "float8_e4m3fn": (448.0, 0.001953125),
+    "float8_e5m2": (57344.0, 1.52587890625e-05),
+}
+
+
+def _const_float_tag(primary: Any, fallback: Any) -> str:
+    tag = _dtype_tag(primary)
+    if tag in _FLOAT_EXTREMES:
+        return tag
+    return _dtype_tag(fallback)
+
+
+# Reassociation precomputes the constant combination before ``x`` is applied,
+# so the combination is evaluated once in the target dtype instead of
+# interleaved with ``x``. A combination that overflows that dtype (or, for
+# products, underflows it to zero) changes finite/nonzero results the
+# sequential form preserves, so those combinations are refused. Integer
+# dtypes are ring-exact and unknown dtypes fall back to the float64 checks.
+def _mul_const_refused(first: float, second: float, tag: str) -> bool:
+    product = first * second
+    if not math.isfinite(product):
+        return True
+    if product == 0.0:
+        return first != 0.0 and second != 0.0
+    extremes = _FLOAT_EXTREMES.get(tag)
+    if extremes is None:
+        return False
+    max_finite, min_subnormal = extremes
+    return abs(product) > max_finite or abs(product) <= min_subnormal * 0.5
+
+
+def _add_const_refused(first: float, second: float, tag: str) -> bool:
+    total = first + second
+    if not math.isfinite(total):
+        return True
+    extremes = _FLOAT_EXTREMES.get(tag)
+    if extremes is None:
+        return False
+    return abs(total) > extremes[0]
 
 
 # -- MKT-205: contraction, concat, slice, and conv algebraic helpers ----------
@@ -931,6 +977,10 @@ def build_standard_rules() -> list[RewriteRule]:
             comb_shape = _infer_broadcast_shape(m_y.shape, m_z.shape)
             if comb_shape is None and (m_y.shape is not None or m_z.shape is not None):
                 return None
+            if m_y.scalar_val is not None and m_z.scalar_val is not None:
+                tag = _const_float_tag(eg.classes[cid].meta.dtype, m_y.dtype)
+                if _mul_const_refused(float(m_y.scalar_val), float(m_z.scalar_val), tag):
+                    return None
             comb_val = (
                 float(m_y.scalar_val) * float(m_z.scalar_val)
                 if m_y.scalar_val is not None and m_z.scalar_val is not None
@@ -1220,34 +1270,29 @@ def build_standard_rules() -> list[RewriteRule]:
             apply_fn=_double_affine_branch_merge,
         )
     )
+    def _assoc_add_const(eg: EGraph, cid: int, s: dict[str, int]) -> int | None:
+        m_y = eg.classes[s["y"]].meta
+        m_z = eg.classes[s["z"]].meta
+        if not (m_y.is_const and m_z.is_const):
+            return None
+        comb_shape = _infer_broadcast_shape(m_y.shape, m_z.shape)
+        if comb_shape is None:
+            return None
+        if m_y.scalar_val is not None and m_z.scalar_val is not None:
+            tag = _const_float_tag(eg.classes[cid].meta.dtype, m_y.dtype)
+            if _add_const_refused(float(m_y.scalar_val), float(m_z.scalar_val), tag):
+                return None
+        inner = eg.add(
+            ENode("add", (s["y"], s["z"])),
+            ClassMeta(shape=comb_shape, dtype=m_y.dtype, is_const=True),
+        )
+        return eg.add(ENode("add", (s["x"], inner)), eg.classes[cid].meta)
+
     rules.append(
         RewriteRule(
             name="add_const_assoc",
             lhs=PatOp("add", (PatOp("add", (X, Y)), Z)),
-            apply_fn=lambda eg, cid, s: eg.add(
-                ENode(
-                    "add",
-                    (
-                        s["x"],
-                        eg.add(
-                            ENode("add", (s["y"], s["z"])),
-                            ClassMeta(
-                                shape=_infer_broadcast_shape(
-                                    eg.classes[s["y"]].meta.shape, eg.classes[s["z"]].meta.shape
-                                ),
-                                dtype=eg.classes[s["y"]].meta.dtype,
-                                is_const=True,
-                            ),
-                        ),
-                    ),
-                ),
-                eg.classes[cid].meta,
-            )
-            if eg.classes[s["y"]].meta.is_const
-            and eg.classes[s["z"]].meta.is_const
-            and _infer_broadcast_shape(eg.classes[s["y"]].meta.shape, eg.classes[s["z"]].meta.shape)
-            is not None
-            else None,
+            apply_fn=_assoc_add_const,
         )
     )
 

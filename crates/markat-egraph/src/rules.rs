@@ -274,6 +274,65 @@ fn sub_self_preserves_dtype(eg: &mut EGraph, cid: usize, x: usize) -> bool {
     ) && result_tag == x_tag
 }
 
+/// Finite range of the floating dtypes a precomputed constant combination is
+/// materialised in: `(largest finite value, smallest positive subnormal)`.
+/// Mirrors `_FLOAT_EXTREMES` in `rules.py`.
+fn float_extremes(tag: &str) -> Option<(f64, f64)> {
+    match tag {
+        "float16" => Some((65504.0, 5.960464477539063e-08)),
+        "bfloat16" => Some((3.3895313892515355e38, 9.183549615799121e-41)),
+        "float32" => Some((f32::MAX as f64, f32::from_bits(1) as f64)),
+        "float64" => Some((f64::MAX, f64::from_bits(1))),
+        "float8_e4m3fn" => Some((448.0, 0.001953125)),
+        "float8_e5m2" => Some((57344.0, 1.52587890625e-05)),
+        _ => None,
+    }
+}
+
+/// Target dtype tag for a precomputed constant combination: the outer
+/// result dtype when it names a float dtype, else the constant's dtype.
+/// Mirrors `_const_float_tag` in `rules.py`.
+fn const_float_tag(primary: &Option<String>, fallback: &Option<String>) -> String {
+    let tag = dtype_tag_of(primary);
+    if float_extremes(tag).is_some() {
+        return tag.to_string();
+    }
+    dtype_tag_of(fallback).to_string()
+}
+
+/// Whether `(x * first) * second -> x * (first * second)` is refused because
+/// the precomputed product is non-finite or underflows to zero in the target
+/// dtype. Mirrors `_mul_const_refused` in `rules.py`.
+fn mul_const_refused(first: f64, second: f64, tag: &str) -> bool {
+    let product = first * second;
+    if !product.is_finite() {
+        return true;
+    }
+    if product == 0.0 {
+        return first != 0.0 && second != 0.0;
+    }
+    match float_extremes(tag) {
+        None => false,
+        Some((max_finite, min_subnormal)) => {
+            product.abs() > max_finite || product.abs() <= min_subnormal * 0.5
+        }
+    }
+}
+
+/// Whether `(x + first) + second -> x + (first + second)` is refused because
+/// the precomputed sum is non-finite in the target dtype. Mirrors
+/// `_add_const_refused` in `rules.py`.
+fn add_const_refused(first: f64, second: f64, tag: &str) -> bool {
+    let total = first + second;
+    if !total.is_finite() {
+        return true;
+    }
+    match float_extremes(tag) {
+        None => false,
+        Some((max_finite, _)) => total.abs() > max_finite,
+    }
+}
+
 /// Inverse-constant cancellation target (`(x + c) - c` / `(x - c) + c` -> `x`).
 ///
 /// Mirrors `_const_cancel` in `rules.py`: integer dtypes only (the Z/2^n ring
@@ -805,6 +864,12 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
             if comb_shape.is_none() && (my.shape.is_some() || mz.shape.is_some()) {
                 return None;
             }
+            if let (Some(first), Some(second)) = (my.scalar_val, mz.scalar_val) {
+                let tag = const_float_tag(&cid_meta.dtype, &my.dtype);
+                if mul_const_refused(first, second, &tag) {
+                    return None;
+                }
+            }
             let comb_val = match (my.scalar_val, mz.scalar_val) {
                 (Some(a), Some(b)) => Some(a * b),
                 _ => None,
@@ -1156,6 +1221,12 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                 return None;
             }
             let comb_shape = infer_broadcast_shape(&my.shape, &mz.shape)?;
+            if let (Some(first), Some(second)) = (my.scalar_val, mz.scalar_val) {
+                let tag = const_float_tag(&cid_meta.dtype, &my.dtype);
+                if add_const_refused(first, second, &tag) {
+                    return None;
+                }
+            }
             let inner = add_node(
                 eg,
                 "add",
