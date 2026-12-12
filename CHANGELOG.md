@@ -7,6 +7,37 @@ All notable changes to Markat are documented here. This project follows
 ## [Unreleased]
 
 ### Added
+- MKT-1301 slice 3: Colab adoption example for a diffusion-policy hoisted
+  bundle. New `examples/diffusion_demo.py` (`build_fixture()` /
+  `build_model()` / `run_demo()` / `render_summary_table()`) wraps the
+  merged MKT-402 suite stand-ins from `benchmarks/suite_diffusion_policy.py`
+  (imported, not copied): it hoists the loop-invariant scene conditioning
+  out of a K=10 denoising rollout via `hoist_loop_invariant_conditioning`
+  (shared multi-camera stems vectorized inside the hoist simplification),
+  exports the multi-rate bundle twice — FP32 scene cache (`off`) and the
+  MKT-306 calibrated INT8 scene cache (`scene_cache_quantization="int8"`,
+  scales from 8 seeded calibration batches) — verifies each bundle during
+  export, re-executes both in fresh independent ONNX Runtime sessions, and
+  reports deterministic observables per mode (bundle bytes/node counts,
+  cache footprint bytes computed from the written graphs' element
+  types/shapes, rollout SQNR/MSE/cosine vs the FP32 PyTorch unhoisted
+  rollout). The DiT stand-in is the measured default (452,567-byte bundle,
+  ~8 s recorded at notebook defaults vs the UNet stand-in's 4,170,082
+  bytes / ~14 s, whose cache is a single 64-dim vector); the UNet stand-in
+  remains selectable. Measured through the shipped notebook path (DiT
+  suite fixture, seed 1301): FP32-cache bundle 452,567 bytes with a
+  589,824-byte scene cache at 45.63 dB rollout SQNR vs FP32; INT8-cache
+  bundle 453,523 bytes with a 147,456-byte scene cache (exactly 1/4) at
+  45.55 dB — open-loop export fidelity on randomly initialized stand-ins,
+  not closed-loop task success or trained-checkpoint accuracy (the suite's
+  `EXTERNAL_BLOCKED` items are carried verbatim into every summary).
+  `examples/03_diffusion_bundle.ipynb` is a thin Colab wrapper (library
+  via `pip install markat`, demo module + suite stand-ins via repo clone);
+  `tests/test_examples_diffusion_smoke.py` gates the module path and the
+  notebook structure in CI with measured pins (MKT-401/MKT-402 style,
+  scaled-down fixture). On markat releases predating MKT-306 (e.g. 0.4.1),
+  the INT8-cache mode is recorded as unavailable with the reason instead
+  of failing the run; the FP32-cache bundle still measures.
 - MKT-1301 slice 2: Colab adoption example for a small ViT under three
   INT8 configurations. New `examples/vit_demo.py` (`build_model()` /
   `run_demo()` / `render_summary_table()` / `build_simplification_config()`)
