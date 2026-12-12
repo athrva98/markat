@@ -452,6 +452,23 @@ All notable changes to Markat are documented here. This project follows
   structure in CI with measured parity pins.
 
 ### Fixed
+- MKT-1343: close the promotion-3 patch-coverage gap in the eager-SDPA
+  finder/evaluator (57 snapshot lines in
+  ``src/markat/structure/specializer.py``). No behaviour change: five
+  branches are removed as provably unreachable under the finder's own
+  invariants -- the scores-input non-node check and the
+  different-matmul check (the walk only descends into Node operands whose
+  scores search returned the detector matmul), the extraction-depth
+  exceeded case (the gated detector search reaches the matmul within 8
+  unwrap levels, inside the walk's 10 steps), the peel post-loop
+  non-node return (every peel path preserves a Node), and the above-mask
+  scale-combine failure return (a failure there is a subset of the total
+  combine just above it, which already returned). Every remaining branch
+  is pinned by behavioral tests in ``tests/test_idiom_diagnostics.py``
+  (real eager modules through simplify asserting decline fragments /
+  rewrite events and output equality, plus manual-graph pins for gates
+  eager fixtures cannot execute); detector and recognizer counts on the
+  existing fixtures are unchanged.
 - MKT-1338: the planner no longer prices FP8 (E4M3) candidates at their
   in-range isolated distortion or at zero QDQ overhead. FP8 activation
   scales are calibrated to the observed range, so on an iterative

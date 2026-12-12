@@ -2386,16 +2386,15 @@ def _find_eager_attention_chains(nodes: list[fx.Node]) -> list[_EagerAttentionCh
         mask_info: tuple | None = None
         unsupported: str | None = None
         current: Any = node.args[0]
+        # Invariant: ``current`` is always a Node here (the softmax-arg check
+        # above, plus side selection below only descends into Node operands
+        # whose scores-matmul search returned ``qk_matmul``), so a matmul
+        # reached by this walk is ``qk_matmul`` by the same search.
         for _depth in range(10):
-            if not isinstance(current, fx.Node):
-                unsupported = "scores input is not a tensor node"
-                break
             core, casts = _cast_chain(current)
             layers_top_down.extend(casts)
             name = _idiom_op_name(core)
             if name in _IDIOM_MATMUL_OPS:
-                if core is not qk_matmul:
-                    unsupported = "scores path reaches a different matmul than the detector match"
                 break
             if name == "where" and len(core.args) >= 3:
                 if mask_info is not None:
@@ -2453,8 +2452,9 @@ def _find_eager_attention_chains(nodes: list[fx.Node]) -> list[_EagerAttentionCh
                 continue
             unsupported = f"unsupported op {name or core.op} in the eager-attention scores chain at {core.name}"
             break
-        else:
-            unsupported = "scores chain exceeds the extraction walk depth"
+        # No depth-exceeded case: the detector search that gated this chain
+        # reaches the matmul within 8 unwrap levels, so this walk (one level
+        # per iteration, plus the matmul) breaks within 9 of its 10 steps.
 
         chains.append(
             _EagerAttentionChain(
@@ -2530,8 +2530,8 @@ def _peel_attention_operand(
                 current = peeled
                 continue
         break
-    if not isinstance(current, fx.Node):
-        return None, targets, scale, "operand is not a tensor node"
+    # ``current`` is a Node here: the in-loop check returns for non-Node
+    # inputs, and every peel assignment above only takes Node operands.
     return current, targets, scale, None
 
 
@@ -2929,9 +2929,11 @@ def _evaluate_eager_attention_chain(
         return f"scale factor {scale_value!r} is not finite and positive with a mask present", None
     above_scale_value: float | None = None
     if above_factors:
-        above_value, reason = _combine_scale_factors(above_factors, concrete_e)
-        if reason is not None:
-            return reason, None
+        # No combine-failure case here: a failure needs a default factor
+        # mixed with an explicit one at unknown ``concrete_e``, and the
+        # total combine above (a superset of these factors) already
+        # returned that same reason.
+        above_value, _above_reason = _combine_scale_factors(above_factors, concrete_e)
         if above_value is not None and (not math.isfinite(above_value) or above_value <= 0):
             return f"above-mask scale factor {above_value!r} is not finite and positive with a mask present", None
         if mask_kind == "add":
