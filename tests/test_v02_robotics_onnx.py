@@ -232,13 +232,19 @@ def test_smoothquant_outlier_migration_and_qnn_asymmetric_qdq() -> None:
     cal = [torch.randn(8, 16, 128) for _ in range(4)]
 
     # Force static INT8 QDQ with vs without SmoothQuant (disable backoff to compare raw INT8_STATIC_QDQ fidelity!)
+    # MKT-1339: INT8-static is now priced at its measured 150x rollout
+    # distortion, which also backs the no-SmoothQuant arm off to FP32 at a
+    # 0 dB budget and would defeat the comparison; use the established
+    # forcing idiom (min_sqnr_db=-100 / max_relative_l2_error=1e9, as in
+    # test_bisect) so both arms measure raw INT8 fidelity. The >12 dB
+    # SmoothQuant improvement assertion below is unchanged.
     cfg_no_sq = markat.SimplificationConfig(
         algebraic=markat.AlgebraicConfig(enabled=False),
         structural=markat.StructuralConfig(enabled=False),
         quantization=markat.QuantizationConfig(
             candidate_schemes=[markat.QuantScheme.INT8_STATIC_QDQ],
-            min_sqnr_db=0.0,
-            max_relative_l2_error=10.0,
+            min_sqnr_db=-100.0,
+            max_relative_l2_error=1e9,
             enable_smoothquant=False,
             verify_end_to_end=False,
             protected_module_patterns=[],
@@ -249,8 +255,8 @@ def test_smoothquant_outlier_migration_and_qnn_asymmetric_qdq() -> None:
         structural=markat.StructuralConfig(enabled=False),
         quantization=markat.QuantizationConfig(
             candidate_schemes=[markat.QuantScheme.INT8_STATIC_QDQ],
-            min_sqnr_db=0.0,
-            max_relative_l2_error=10.0,
+            min_sqnr_db=-100.0,
+            max_relative_l2_error=1e9,
             enable_smoothquant=True,
             enable_hadamard_rotation=True,
             verify_end_to_end=False,
@@ -271,7 +277,15 @@ def test_smoothquant_outlier_migration_and_qnn_asymmetric_qdq() -> None:
         target_backend=qnn,
         quantization=markat.QuantizationConfig(min_sqnr_db=25.0, protected_module_patterns=[]),
     )
-    gm_qnn, _ = markat.simplify(m, example_inputs=cal[0], calibration_data=cal, config=cfg_qnn)
+    gm_qnn, rep_qnn = markat.simplify(m, example_inputs=cal[0], calibration_data=cal, config=cfg_qnn)
+    # Pin the selection itself (MKT-1339 review): the SQNR floor below alone
+    # would also pass on an FP16 fallback, silently losing the INT8 QDQ
+    # coverage. Measured post-inflation on this fixture: fc still selects
+    # INT8_STATIC_QDQ (fidelity 36.9 dB), so no budget widening is needed.
+    assert any(
+        decision.scheme == markat.QuantScheme.INT8_STATIC_QDQ
+        for decision in rep_qnn.quantization_map.values()
+    ), f"QNN sub-arm no longer selects INT8_STATIC_QDQ: {rep_qnn.quantization_map}"
     _, qnn_onnx_rep = markat.export_onnx(gm_qnn, cal[0], target_backend=qnn, strict_single_partition=True)
     assert qnn_onnx_rep.is_zero_fallback_single_partition
     assert qnn_onnx_rep.ort_fidelity is not None

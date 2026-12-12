@@ -22,10 +22,13 @@ from markat.exporter.onnx_export import export_hoisted_bundle
 from markat.robotics.loop_hoister import (
     HoistedDiffusionRollout,
     LoopHoistReport,
+    _alias_source_nodes,
     _clone_referenced_state_into_module,
     _constant_tensor_key,
     _declared_dims_by_symbol,
     _dedupe_identical_constant_cuts,
+    _dedupe_identical_expression_cuts,
+    _expression_structural_key,
     _expand_cross_attention_for_hoisting,
     _expand_mutation_through_scene_views,
     _inherited_cache_shapes,
@@ -33,6 +36,7 @@ from markat.robotics.loop_hoister import (
     _mutated_cache_indices,
     _node_target_name,
     _promote_constant_cuts_to_step_initializers,
+    _scene_tainted_nodes,
     _subgraph_dynamic_shapes,
     hoist_loop_invariant_conditioning,
 )
@@ -938,6 +942,781 @@ def test_hoist_does_not_dedupe_constant_cut_mutated_in_step() -> None:
     assert len(mutated) == 1
 
 
+class _DuplicateExpressionPolicy(nn.Module):
+    """Two identical input-dependent rope tables from one shared input."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.scene = nn.Linear(4, 4)
+
+    def forward(
+        self, act: torch.Tensor, t: torch.Tensor, scene: torch.Tensor, pos: torch.Tensor
+    ) -> torch.Tensor:
+        return (
+            act
+            + torch.cos(pos * 0.1)
+            + torch.cos(pos * 0.1)
+            + torch.sin(pos * 0.1)
+            + self.scene(scene)
+            + t.unsqueeze(1)
+        )
+
+
+class _SharedFreqExpressionPolicy(nn.Module):
+    """Rope tables over one shared buffer, plus duplicated ones-like masks."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.scene = nn.Linear(4, 4)
+        self.register_buffer("freqs", torch.tensor([0.1, 0.2, 0.3, 0.4]))
+
+    def forward(
+        self, act: torch.Tensor, t: torch.Tensor, scene: torch.Tensor, pos: torch.Tensor
+    ) -> torch.Tensor:
+        return (
+            act
+            + torch.cos(pos * self.freqs)
+            + torch.cos(pos * self.freqs)
+            + torch.sin(pos * self.freqs)
+            + torch.ones_like(pos)
+            + torch.ones_like(pos)
+            + self.scene(scene)
+            + t.unsqueeze(1)
+        )
+
+
+class _DuplicateMaskPolicy(nn.Module):
+    """Masks built twice from the same shared input."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.scene = nn.Linear(4, 4)
+
+    def forward(
+        self, act: torch.Tensor, t: torch.Tensor, scene: torch.Tensor, pos: torch.Tensor
+    ) -> torch.Tensor:
+        return (
+            act
+            + torch.ones_like(pos)
+            + torch.ones_like(pos)
+            + (pos >= 0).float()
+            + (pos >= 0).float()
+            + self.scene(scene)
+            + t.unsqueeze(1)
+        )
+
+
+class _CombinedBoundaryPolicy(nn.Module):
+    """One byte-identical constant pair and one identical expression pair."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.scene = nn.Linear(4, 4)
+        freqs = torch.tensor([0.1, 0.2, 0.3, 0.4])
+        self.register_buffer("freqs_a", freqs.clone())
+        self.register_buffer("freqs_b", freqs.clone())
+
+    def forward(
+        self, act: torch.Tensor, t: torch.Tensor, scene: torch.Tensor, pos: torch.Tensor
+    ) -> torch.Tensor:
+        return (
+            act
+            + torch.cos(self.freqs_a)
+            + torch.cos(self.freqs_b)
+            + torch.cos(pos * 0.1)
+            + torch.cos(pos * 0.1)
+            + torch.sin(pos * 0.2)
+            + self.scene(scene)
+            + t.unsqueeze(1)
+        )
+
+
+class _MutatedExpressionPolicy(nn.Module):
+    """Mutates one copy of a duplicated input-dependent table in the step."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.scene = nn.Linear(4, 4)
+
+    def forward(
+        self, act: torch.Tensor, t: torch.Tensor, scene: torch.Tensor, pos: torch.Tensor
+    ) -> torch.Tensor:
+        cos_a = torch.cos(pos * 0.1)
+        cos_b = torch.cos(pos * 0.1)
+        scene_feat = self.scene(scene)
+        x = act + cos_a + cos_b + scene_feat
+        cos_a.add_(t[0])
+        return x + cos_a + cos_b + t.unsqueeze(1)
+
+
+class _RandExpressionPolicy(nn.Module):
+    """Two structurally identical but impure random producers."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.scene = nn.Linear(4, 4)
+
+    def forward(
+        self, act: torch.Tensor, t: torch.Tensor, scene: torch.Tensor, pos: torch.Tensor
+    ) -> torch.Tensor:
+        return (
+            act
+            + torch.rand_like(pos)
+            + torch.rand_like(pos)
+            + self.scene(scene)
+            + t.unsqueeze(1)
+        )
+
+
+class _DistinctPositionPolicy(nn.Module):
+    """Identical trees over two different position placeholders."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.scene = nn.Linear(4, 4)
+
+    def forward(
+        self,
+        act: torch.Tensor,
+        t: torch.Tensor,
+        scene: torch.Tensor,
+        pos: torch.Tensor,
+        pos_other: torch.Tensor,
+    ) -> torch.Tensor:
+        return (
+            act
+            + torch.cos(pos * 0.1)
+            + torch.cos(pos_other * 0.1)
+            + self.scene(scene)
+            + t.unsqueeze(1)
+        )
+
+
+def _joint_rollout_inputs(
+    policy: nn.Module,
+    act: torch.Tensor,
+    invariant_inputs: tuple[torch.Tensor, ...],
+    num_steps: int,
+) -> torch.Tensor:
+    x = act.clone()
+    dt = 1.0 / num_steps
+    with torch.no_grad():
+        for k in range(num_steps):
+            t_k = torch.full((x.shape[0],), k * dt, dtype=x.dtype)
+            x = x + dt * policy(x, t_k, *invariant_inputs)
+    return x
+
+
+@pytest.mark.parametrize("folded", [True, False])
+def test_hoist_dedupes_identical_expression_cuts_across_boundary(folded: bool) -> None:
+    torch.manual_seed(1334)
+    policy = _DuplicateExpressionPolicy().eval()
+    act = torch.randn(2, 4)
+    scene = torch.randn(2, 4)
+    pos = torch.randn(2, 4)
+    rollout, report = hoist_loop_invariant_conditioning(
+        policy,
+        example_step_inputs=(act, torch.zeros(2), scene, pos),
+        varying_inputs=(0, 1),
+        num_steps=3,
+        config=_constant_cut_config(folded=folded),
+    )
+
+    # MKT-1334 census form (a): with folding on, scene CSE merges the two
+    # cos producers to one node, but the pre-simplify cut-set still puts two
+    # boundary tensors in the step graph; with folding off the producers
+    # stay distinct identical trees. MKT-1322 declines both (input-dependent),
+    # structural dedupe collapses the pair (4 -> 3) and nothing promotes.
+    assert report.boundary_cache_tensors_before == 4
+    assert report.boundary_cache_tensors_after == 3
+    assert report.boundary_dedupe is not None
+    assert report.boundary_dedupe.phase == "boundary_dedupe"
+    assert report.boundary_dedupe.rule_name == "identical_expression_cut"
+    assert report.boundary_dedupe.nodes_before == 4
+    assert report.boundary_dedupe.nodes_after == 3
+    assert report.boundary_dedupe.bytes_delta == -32.0
+    assert "4 -> 3" in report.boundary_dedupe.description
+    assert "identical constants/expressions deduped" in report.summary()
+    assert report.boundary_promotion is None
+    assert rollout.promoted_constant_tensors == ()
+
+    step_placeholders = [
+        node.name for node in rollout.denoise_step.graph.nodes if node.op == "placeholder"
+    ]
+    assert step_placeholders == ["act", "t", "cached_scene_0", "cached_scene_2", "cached_scene_3"]
+
+    for scene_in, pos_in in ((scene, pos), (torch.randn(2, 4), pos * 2 + 0.3)):
+        with torch.no_grad():
+            cache = rollout.encode_scene(scene_in, pos_in)
+            assert len(cache) == 3
+            assert sum(1 for tensor in cache if torch.equal(tensor, torch.cos(pos_in * 0.1))) == 1
+            assert sum(1 for tensor in cache if torch.equal(tensor, torch.sin(pos_in * 0.1))) == 1
+            assert torch.equal(
+                rollout.rollout_euler(act.clone(), scene_in, pos_in, num_steps=3),
+                _joint_rollout_inputs(policy, act, (scene_in, pos_in), 3),
+            )
+            joint_single = policy(act.clone(), torch.zeros(2), scene_in.clone(), pos_in.clone())
+            single = rollout.forward_single_step(
+                act.clone(), torch.zeros(2), scene_in.clone(), pos_in.clone()
+            )
+            via_cache = rollout.step_with_cache(
+                act.clone(), torch.zeros(2), scene_cache=rollout.encode_scene(scene_in, pos_in)
+            )
+        assert torch.equal(single, joint_single)
+        assert torch.equal(via_cache, joint_single)
+
+
+@pytest.mark.parametrize("folded", [True, False])
+def test_hoist_dedupes_shared_buffer_rope_and_mask_expressions(folded: bool) -> None:
+    torch.manual_seed(1334)
+    policy = _SharedFreqExpressionPolicy().eval()
+    act = torch.randn(2, 4)
+    scene = torch.randn(2, 4)
+    pos = torch.randn(2, 4)
+    rollout, report = hoist_loop_invariant_conditioning(
+        policy,
+        example_step_inputs=(act, torch.zeros(2), scene, pos),
+        varying_inputs=(0, 1),
+        num_steps=3,
+        config=_constant_cut_config(folded=folded),
+    )
+
+    # One shared ``freqs`` buffer (get_attr keyed by name) and shared-input
+    # ones-like masks: both duplicated pairs collapse (6 -> 4).
+    assert report.boundary_cache_tensors_before == 6
+    assert report.boundary_cache_tensors_after == 4
+    assert report.boundary_dedupe is not None
+    assert report.boundary_dedupe.rule_name == "identical_expression_cut"
+    assert report.boundary_dedupe.nodes_before == 6
+    assert report.boundary_dedupe.nodes_after == 4
+    assert report.boundary_dedupe.bytes_delta == -64.0
+    assert report.boundary_promotion is None
+
+    for scene_in, pos_in in ((scene, pos), (torch.randn(2, 4), pos * 3 - 0.2)):
+        with torch.no_grad():
+            cache = rollout.encode_scene(scene_in, pos_in)
+            assert len(cache) == 4
+            cos_table = torch.cos(pos_in * policy.freqs)
+            assert sum(1 for tensor in cache if torch.equal(tensor, cos_table)) == 1
+            assert sum(1 for tensor in cache if torch.equal(tensor, torch.ones_like(pos_in))) == 1
+            assert torch.equal(
+                rollout.rollout_euler(act.clone(), scene_in, pos_in, num_steps=3),
+                _joint_rollout_inputs(policy, act, (scene_in, pos_in), 3),
+            )
+
+
+@pytest.mark.parametrize("folded", [True, False])
+def test_hoist_dedupes_duplicate_mask_expressions(folded: bool) -> None:
+    torch.manual_seed(1334)
+    policy = _DuplicateMaskPolicy().eval()
+    act = torch.randn(2, 4)
+    scene = torch.randn(2, 4)
+    pos = torch.randn(2, 4)
+    rollout, report = hoist_loop_invariant_conditioning(
+        policy,
+        example_step_inputs=(act, torch.zeros(2), scene, pos),
+        varying_inputs=(0, 1),
+        num_steps=3,
+        config=_constant_cut_config(folded=folded),
+    )
+
+    # Census form (c): ones-like and comparison-cast masks, each built twice
+    # from the same shared input, collapse pairwise (5 -> 3).
+    assert report.boundary_cache_tensors_before == 5
+    assert report.boundary_cache_tensors_after == 3
+    assert report.boundary_dedupe is not None
+    assert report.boundary_dedupe.rule_name == "identical_expression_cut"
+    assert report.boundary_dedupe.nodes_before == 5
+    assert report.boundary_dedupe.nodes_after == 3
+    assert report.boundary_dedupe.bytes_delta == -64.0
+
+    for scene_in, pos_in in ((scene, pos), (torch.randn(2, 4), -pos - 0.1)):
+        with torch.no_grad():
+            cache = rollout.encode_scene(scene_in, pos_in)
+            assert len(cache) == 3
+            assert sum(1 for tensor in cache if torch.equal(tensor, torch.ones_like(pos_in))) == 1
+            mask = (pos_in >= 0).float()
+            assert sum(1 for tensor in cache if torch.equal(tensor, mask)) == 1
+            assert torch.equal(
+                rollout.rollout_euler(act.clone(), scene_in, pos_in, num_steps=3),
+                _joint_rollout_inputs(policy, act, (scene_in, pos_in), 3),
+            )
+
+
+@pytest.mark.parametrize("folded", [True, False])
+def test_hoist_dedupes_constant_and_expression_cuts_together(folded: bool) -> None:
+    torch.manual_seed(1334)
+    policy = _CombinedBoundaryPolicy().eval()
+    act = torch.randn(2, 4)
+    scene = torch.randn(2, 4)
+    pos = torch.randn(2, 4)
+    rollout, report = hoist_loop_invariant_conditioning(
+        policy,
+        example_step_inputs=(act, torch.zeros(2), scene, pos),
+        varying_inputs=(0, 1),
+        num_steps=3,
+        config=_constant_cut_config(folded=folded),
+    )
+
+    # Constant dedupe first (6 -> 5), structural dedupe on the survivors
+    # (5 -> 4), recorded as one combined boundary_dedupe event; promotion
+    # then moves the surviving constant out (4 -> 3).
+    assert report.boundary_cache_tensors_before == 6
+    assert report.boundary_cache_tensors_after == 3
+    assert report.boundary_dedupe is not None
+    assert report.boundary_dedupe.rule_name == "identical_constant_and_expression_cut"
+    assert report.boundary_dedupe.nodes_before == 6
+    assert report.boundary_dedupe.nodes_after == 4
+    assert report.boundary_dedupe.bytes_delta == -48.0
+    assert "1 byte-identical constant" in report.boundary_dedupe.description
+    assert "1 structurally identical expression" in report.boundary_dedupe.description
+    assert "6 -> 4" in report.boundary_dedupe.description
+    assert report.boundary_promotion is not None
+    assert report.boundary_promotion.nodes_before == 4
+    assert report.boundary_promotion.nodes_after == 3
+    assert rollout.promoted_constant_tensors == ("cached_scene_0",)
+    with torch.no_grad():
+        assert torch.equal(
+            dict(rollout.denoise_step.named_buffers())["cached_scene_0"],
+            torch.cos(policy.freqs_a),
+        )
+
+    for scene_in, pos_in in ((scene, pos), (torch.randn(2, 4), pos * 2 + 0.3)):
+        with torch.no_grad():
+            cache = rollout.encode_scene(scene_in, pos_in)
+            assert len(cache) == 3
+            assert sum(1 for tensor in cache if torch.equal(tensor, torch.cos(pos_in * 0.1))) == 1
+            assert torch.equal(
+                rollout.rollout_euler(act.clone(), scene_in, pos_in, num_steps=3),
+                _joint_rollout_inputs(policy, act, (scene_in, pos_in), 3),
+            )
+
+
+@pytest.mark.parametrize("folded", [True, False])
+def test_hoist_does_not_dedupe_expression_cut_mutated_in_step(folded: bool) -> None:
+    torch.manual_seed(1334)
+    policy = _MutatedExpressionPolicy().eval()
+    act = torch.randn(2, 4)
+    t = torch.full((2,), 0.25)
+    scene = torch.randn(2, 4)
+    pos = torch.randn(2, 4)
+    rollout, report = hoist_loop_invariant_conditioning(
+        policy,
+        example_step_inputs=(act, t, scene, pos),
+        varying_inputs=(0, 1),
+        num_steps=3,
+        config=_constant_cut_config(folded=folded),
+    )
+
+    # The mutated copy keeps its own boundary tensor (no numeric parity is
+    # asserted for a mutating step graph -- same semantics note as the
+    # constant-mutation fixture above).
+    assert report.boundary_cache_tensors_before == 3
+    assert report.boundary_cache_tensors_after == 3
+    assert report.boundary_dedupe is None
+    assert report.boundary_promotion is None
+    assert rollout.promoted_constant_tensors == ()
+    with torch.no_grad():
+        cache = rollout.encode_scene(scene, pos)
+    assert len(cache) == 3
+    step_placeholders = [
+        node.name for node in rollout.denoise_step.graph.nodes if node.op == "placeholder"
+    ]
+    assert step_placeholders[:2] == ["act", "t"]
+    assert len(step_placeholders) == 5
+    mutated = _mutated_cache_indices(
+        rollout.denoise_step, varying_count=2, cache_count=len(cache)
+    )
+    assert len(mutated) == 1
+
+
+def test_hoist_does_not_dedupe_rand_expression_cuts() -> None:
+    torch.manual_seed(1334)
+    policy = _RandExpressionPolicy().eval()
+    act = torch.randn(2, 4)
+    scene = torch.randn(2, 4)
+    pos = torch.randn(2, 4)
+    rollout, report = hoist_loop_invariant_conditioning(
+        policy,
+        example_step_inputs=(act, torch.zeros(2), scene, pos),
+        varying_inputs=(0, 1),
+        num_steps=3,
+        config=_constant_cut_config(folded=True),
+    )
+
+    # ``rand_like`` is outside the purity whitelist: identical-looking trees
+    # stay separate boundary tensors (and no rollout parity is asserted --
+    # a random producer has no joint value to preserve across the split).
+    assert report.boundary_cache_tensors_before == 3
+    assert report.boundary_cache_tensors_after == 3
+    assert report.boundary_dedupe is None
+    assert report.boundary_promotion is None
+    with torch.no_grad():
+        assert len(rollout.encode_scene(scene, pos)) == 3
+
+
+def test_hoist_does_not_dedupe_expression_cuts_on_distinct_position_inputs() -> None:
+    torch.manual_seed(1334)
+    policy = _DistinctPositionPolicy().eval()
+    act = torch.randn(2, 4)
+    scene = torch.randn(2, 4)
+    pos = torch.randn(2, 4)
+    pos_other = pos + 1.0
+    rollout, report = hoist_loop_invariant_conditioning(
+        policy,
+        example_step_inputs=(act, torch.zeros(2), scene, pos, pos_other),
+        varying_inputs=(0, 1),
+        num_steps=3,
+        config=_constant_cut_config(folded=True),
+    )
+
+    # Placeholder identity is part of the key: same shape and same op tree
+    # over different position inputs never merges.
+    assert report.boundary_cache_tensors_before == 3
+    assert report.boundary_cache_tensors_after == 3
+    assert report.boundary_dedupe is None
+    assert report.boundary_promotion is None
+
+    for scene_in, pos_in, other_in in (
+        (scene, pos, pos_other),
+        (torch.randn(2, 4), pos * 2, pos_other - 0.5),
+    ):
+        with torch.no_grad():
+            cache = rollout.encode_scene(scene_in, pos_in, other_in)
+            assert len(cache) == 3
+            assert sum(1 for tensor in cache if torch.equal(tensor, torch.cos(pos_in * 0.1))) == 1
+            assert (
+                sum(1 for tensor in cache if torch.equal(tensor, torch.cos(other_in * 0.1))) == 1
+            )
+            assert torch.equal(
+                rollout.rollout_euler(act.clone(), scene_in, pos_in, other_in, num_steps=3),
+                _joint_rollout_inputs(policy, act, (scene_in, pos_in, other_in), 3),
+            )
+
+
+def test_expression_structural_key_identity_and_disqualifiers() -> None:
+    root = nn.Module()
+    freqs = torch.tensor([0.1, 0.2, 0.3, 0.4])
+    root.register_buffer("freqs", freqs.clone())
+    root.register_buffer("freqs_other", freqs.clone())
+    root.add_module("proj", nn.Linear(4, 4).eval())
+    def _helper_fn(value: torch.Tensor) -> torch.Tensor:
+        return value
+
+    root.helper = _helper_fn
+
+    graph = fx.Graph()
+    pos = graph.placeholder("pos")
+    other_pos = graph.placeholder("other_pos")
+    freqs_a = graph.get_attr("freqs")
+    freqs_b = graph.get_attr("freqs")
+    freqs_other = graph.get_attr("freqs_other")
+    cos_a = graph.call_function(torch.cos, (graph.call_function(torch.mul, (pos, freqs_a)),))
+    cos_b = graph.call_function(torch.cos, (graph.call_function(torch.mul, (pos, freqs_b)),))
+    cos_other_buffer = graph.call_function(
+        torch.cos, (graph.call_function(torch.mul, (pos, freqs_other)),)
+    )
+    cos_other_pos = graph.call_function(
+        torch.cos, (graph.call_function(torch.mul, (other_pos, freqs_a)),)
+    )
+    mul_scalar = graph.call_function(torch.mul, (pos, 0.1))
+    mul_scalar_dup = graph.call_function(torch.mul, (pos, 0.1))
+    mul_neg_zero = graph.call_function(torch.mul, (pos, -0.0))
+    mul_pos_zero = graph.call_function(torch.mul, (pos, 0.0))
+    rand_node = graph.call_function(torch.rand_like, (pos,))
+    module_node = graph.call_module("proj", (pos,))
+    relu_inplace = graph.call_function(F.relu, (pos,), {"inplace": True})
+    add_inplace = graph.call_function(torch.Tensor.add_, (pos, 1.0))
+    module_attr = graph.get_attr("proj")
+    callable_attr = graph.get_attr("helper")
+    slice_a = graph.call_function(operator.getitem, (pos, slice(0, 2)))
+    slice_b = graph.call_function(operator.getitem, (pos, slice(0, 2)))
+    ellipsis_a = graph.call_function(operator.getitem, (pos, (Ellipsis, 0)))
+    ellipsis_b = graph.call_function(operator.getitem, (pos, (Ellipsis, 0)))
+    tensor_arg = graph.call_function(torch.add, (pos, torch.tensor([0.1, 0.2, 0.3, 0.4])))
+    tensor_arg_dup = graph.call_function(
+        torch.add, (pos, torch.tensor([0.1, 0.2, 0.3, 0.4]))
+    )
+    sparse_arg = graph.call_function(torch.add, (pos, torch.tensor([0.1]).to_sparse()))
+    sym_a = graph.call_function(
+        torch.ops.aten.mul.Scalar, (pos, sympy.Symbol("s"))
+    )
+    sym_b = graph.call_function(
+        torch.ops.aten.mul.Scalar, (pos, sympy.Symbol("s"))
+    )
+    ones_dtype = graph.call_function(torch.ones, ((2,),), {"dtype": torch.float32})
+    ones_dtype_dup = graph.call_function(torch.ones, ((2,),), {"dtype": torch.float32})
+    ones_device = graph.call_function(
+        torch.ones, ((2,),), {"device": torch.device("cpu")}
+    )
+    ones_device_dup = graph.call_function(
+        torch.ones, ((2,),), {"device": torch.device("cpu")}
+    )
+    chain = pos
+    for _ in range(300):
+        chain = graph.call_function(torch.mul, (chain, 1.0))
+    outputs = (
+        cos_a,
+        cos_b,
+        cos_other_buffer,
+        cos_other_pos,
+        mul_scalar,
+        mul_scalar_dup,
+        mul_neg_zero,
+        mul_pos_zero,
+        rand_node,
+        module_node,
+        relu_inplace,
+        add_inplace,
+        module_attr,
+        callable_attr,
+        slice_a,
+        slice_b,
+        ellipsis_a,
+        ellipsis_b,
+        tensor_arg,
+        tensor_arg_dup,
+        sparse_arg,
+        sym_a,
+        sym_b,
+        ones_dtype,
+        ones_dtype_dup,
+        ones_device,
+        ones_device_dup,
+        chain,
+    )
+    graph.output(outputs)
+    gm = fx.GraphModule(root, graph)
+    # A missing get_attr target cannot be present at GraphModule
+    # construction; insert it afterwards to exercise the decline path.
+    output_node = [node for node in gm.graph.nodes if node.op == "output"][0]
+    with gm.graph.inserting_before(output_node):
+        missing_attr = gm.graph.create_node("get_attr", "does_not_exist", (), {})
+
+    key_a = _expression_structural_key(gm, cos_a)
+    assert key_a is not None
+    # Same placeholder node + same get_attr target name (distinct nodes).
+    assert _expression_structural_key(gm, cos_b) == key_a
+    assert _expression_structural_key(gm, mul_scalar_dup) == _expression_structural_key(
+        gm, mul_scalar
+    )
+    # Distinct buffer name / distinct placeholder: different keys.
+    assert _expression_structural_key(gm, cos_other_buffer) != key_a
+    assert _expression_structural_key(gm, cos_other_pos) != key_a
+    # -0.0 stays apart from +0.0.
+    assert _expression_structural_key(gm, mul_neg_zero) != _expression_structural_key(
+        gm, mul_pos_zero
+    )
+    # Container/scalar argument spellings key by value.
+    assert _expression_structural_key(gm, slice_a) == _expression_structural_key(gm, slice_b)
+    assert _expression_structural_key(gm, ellipsis_a) == _expression_structural_key(
+        gm, ellipsis_b
+    )
+    assert _expression_structural_key(gm, tensor_arg) == _expression_structural_key(
+        gm, tensor_arg_dup
+    )
+    assert _expression_structural_key(gm, sym_a) == _expression_structural_key(gm, sym_b)
+    assert _expression_structural_key(gm, ones_dtype) == _expression_structural_key(
+        gm, ones_dtype_dup
+    )
+    assert _expression_structural_key(gm, ones_device) == _expression_structural_key(
+        gm, ones_device_dup
+    )
+    # Disqualifiers: impure, call_module, inplace, module/callable/missing
+    # get_attr, unmaterializable tensor argument, over-large tree.
+    for node in (
+        rand_node,
+        module_node,
+        relu_inplace,
+        add_inplace,
+        module_attr,
+        callable_attr,
+        sparse_arg,
+        chain,
+    ):
+        assert _expression_structural_key(gm, node) is None
+    assert _expression_structural_key(gm, missing_attr) is None
+
+
+def test_expression_structural_key_method_foreign_leaf_and_opaque_args() -> None:
+    # ``call_method`` producers (``pos.cos()``) key by their method-name
+    # spelling: two method trees on the same placeholder are identical,
+    # and the method spelling stays distinct from the ``torch.cos``
+    # function spelling of the same math.
+    graph = fx.Graph()
+    pos = graph.placeholder("pos")
+    method_a = graph.call_method("cos", (pos,))
+    method_b = graph.call_method("cos", (pos,))
+    function_a = graph.call_function(torch.cos, (pos,))
+    graph.output((method_a, method_b, function_a))
+    gm = fx.GraphModule(nn.Module(), graph)
+    method_key = _expression_structural_key(gm, method_a)
+    assert method_key is not None
+    assert _expression_structural_key(gm, method_b) == method_key
+    function_key = _expression_structural_key(gm, function_a)
+    assert function_key is not None
+    assert function_key != method_key
+
+    # A node argument that is never keyed -- here a placeholder from a
+    # foreign graph, standing in for any non-topological leaf -- declines
+    # the whole tree, while the well-ordered twin expression keys equal.
+    order_graph = fx.Graph()
+    order_pos = order_graph.placeholder("pos")
+    mul_a = order_graph.call_function(torch.mul, (order_pos, 0.1))
+    cos_a = order_graph.call_function(torch.cos, (mul_a,))
+    mul_twin = order_graph.call_function(torch.mul, (order_pos, 0.1))
+    cos_twin = order_graph.call_function(torch.cos, (mul_twin,))
+    order_graph.output((cos_a, cos_twin))
+    order_gm = fx.GraphModule(nn.Module(), order_graph)
+    foreign = fx.Graph().placeholder("foreign")
+    output_node = [node for node in order_gm.graph.nodes if node.op == "output"][0]
+    with order_gm.graph.inserting_before(output_node):
+        foreign_mul = order_gm.graph.create_node(
+            "call_function", torch.mul, (foreign, 0.1), {}
+        )
+        foreign_cos = order_gm.graph.create_node(
+            "call_function", torch.cos, (foreign_mul,), {}
+        )
+    assert _expression_structural_key(order_gm, cos_a) is not None
+    assert _expression_structural_key(order_gm, cos_twin) == _expression_structural_key(
+        order_gm, cos_a
+    )
+    assert _expression_structural_key(order_gm, foreign_cos) is None
+
+    # String arguments key by value and opaque scalar arguments (here a
+    # complex scalar, which is neither float nor int) key by
+    # type-and-repr: equal spellings merge, different spellings do not.
+    args_graph = fx.Graph()
+    args_pos = args_graph.placeholder("pos")
+    str_a = args_graph.call_function(torch.add, (args_pos, "mask"))
+    str_b = args_graph.call_function(torch.add, (args_pos, "mask"))
+    str_other = args_graph.call_function(torch.add, (args_pos, "other"))
+    cplx_a = args_graph.call_function(torch.mul, (args_pos, 1 + 2j))
+    cplx_b = args_graph.call_function(torch.mul, (args_pos, 1 + 2j))
+    cplx_other = args_graph.call_function(torch.mul, (args_pos, 3 + 4j))
+    args_graph.output((str_a, str_b, str_other, cplx_a, cplx_b, cplx_other))
+    args_gm = fx.GraphModule(nn.Module(), args_graph)
+    str_key = _expression_structural_key(args_gm, str_a)
+    assert str_key is not None
+    assert _expression_structural_key(args_gm, str_b) == str_key
+    assert _expression_structural_key(args_gm, str_other) != str_key
+    cplx_key = _expression_structural_key(args_gm, cplx_a)
+    assert cplx_key is not None
+    assert _expression_structural_key(args_gm, cplx_b) == cplx_key
+    assert _expression_structural_key(args_gm, cplx_other) != cplx_key
+
+
+def test_dedupe_expression_cuts_respects_step_and_scene_mutation() -> None:
+    def build(*, mutate_step: bool, mutate_scene: bool):
+        scene_graph = fx.Graph()
+        scene_pos = scene_graph.placeholder("pos")
+        mul_a = scene_graph.call_function(torch.mul, (scene_pos, 0.1))
+        cos_a = scene_graph.call_function(torch.cos, (mul_a,))
+        if mutate_scene:
+            scene_graph.call_function(torch.Tensor.add_, (cos_a, 1.0))
+        mul_b = scene_graph.call_function(torch.mul, (scene_pos, 0.1))
+        cos_b = scene_graph.call_function(torch.cos, (mul_b,))
+        scene_graph.output((cos_a, cos_b))
+        scene_gm = fx.GraphModule(nn.Module(), scene_graph)
+
+        step_graph = fx.Graph()
+        act = step_graph.placeholder("act")
+        cached_a = step_graph.placeholder("cached_scene_0")
+        cached_b = step_graph.placeholder("cached_scene_1")
+        summed = step_graph.call_function(torch.add, (act, cached_a))
+        summed = step_graph.call_function(torch.add, (summed, cached_b))
+        if mutate_step:
+            step_graph.call_function(torch.Tensor.add_, (cached_a, 1.0))
+        step_graph.output((summed,))
+        step_gm = fx.GraphModule(nn.Module(), step_graph)
+
+        values = torch.cos(torch.arange(8, dtype=torch.float32).reshape(2, 4) / 10)
+        return scene_gm, step_gm, (values, values.clone())
+
+    scene_gm, step_gm, cache = build(mutate_step=False, mutate_scene=False)
+    kept, event = _dedupe_identical_expression_cuts(
+        scene_gm, step_gm, cache, varying_count=1
+    )
+    assert kept == (0,)
+    assert event is not None
+    assert event.rule_name == "identical_expression_cut"
+    assert event.nodes_before == 2
+    assert event.nodes_after == 1
+    assert event.bytes_delta == -32.0
+
+    scene_gm, step_gm, cache = build(mutate_step=True, mutate_scene=False)
+    kept, event = _dedupe_identical_expression_cuts(
+        scene_gm, step_gm, cache, varying_count=1
+    )
+    assert kept == (0, 1)
+    assert event is None
+
+    scene_gm, step_gm, cache = build(mutate_step=False, mutate_scene=True)
+    kept, event = _dedupe_identical_expression_cuts(
+        scene_gm, step_gm, cache, varying_count=1
+    )
+    assert kept == (0, 1)
+    assert event is None
+
+
+def test_alias_source_nodes_walk_and_scene_taint_through_inplace_module() -> None:
+    root = nn.Module()
+    root.register_buffer("table", torch.tensor([0.1, 0.2]))
+    root.add_module("ident", nn.Identity())
+    root.add_module("proj", nn.Linear(4, 4))
+    graph = fx.Graph()
+    pos = graph.placeholder("pos")
+    table = graph.get_attr("table")
+    viewed = graph.call_function(torch.movedim, (pos, 0, 1))
+    left = graph.call_function(torch.movedim, (viewed, 0, 1))
+    right = graph.call_function(torch.movedim, (viewed, 0, 1))
+    diamond = graph.call_function(torch.ops.aten.expand_as.default, (left, right))
+    ident_node = graph.call_module("ident", (pos,))
+    proj_node = graph.call_module("proj", (pos,))
+    graph.output((diamond, ident_node, proj_node))
+    gm = fx.GraphModule(root, graph)
+    modules = dict(gm.named_modules())
+
+    # Leaves terminate the walk: a placeholder or get_attr source is its
+    # own sole alias source.
+    assert _alias_source_nodes(pos, modules) == {pos}
+    assert _alias_source_nodes(table, modules) == {table}
+    # A single alias-preserving view passes through to its input.
+    assert _alias_source_nodes(viewed, modules) == {viewed, pos}
+    # Diamond: both branches reach the shared view; the second visit is a
+    # no-op and the source set is exactly the shared ancestor chain.
+    assert _alias_source_nodes(diamond, modules) == {diamond, left, right, viewed, pos}
+    # An Identity module is transparent to the walk; any other module
+    # breaks it (its output does not share storage by construction here).
+    assert _alias_source_nodes(ident_node, modules) == {ident_node, pos}
+    assert _alias_source_nodes(proj_node, modules) == {proj_node}
+
+    # Scene taint: an in-place module taints its input and every alias
+    # source behind it, while a pure module taints nothing and an opaque
+    # (non-pure-type) module taints its input leaf.
+    class _OpaqueModule(nn.Module):
+        def forward(self, value: torch.Tensor) -> torch.Tensor:
+            return value
+
+    taint_root = nn.Module()
+    taint_root.add_module("relu_inplace", nn.ReLU(inplace=True))
+    taint_root.add_module("relu_pure", nn.ReLU(inplace=False))
+    taint_root.add_module("opaque", _OpaqueModule())
+    taint_graph = fx.Graph()
+    taint_pos = taint_graph.placeholder("pos")
+    taint_view = taint_graph.call_function(torch.movedim, (taint_pos, 0, 1))
+    inplace_out = taint_graph.call_module("relu_inplace", (taint_view,))
+    pure_out = taint_graph.call_module("relu_pure", (taint_pos,))
+    opaque_out = taint_graph.call_module("opaque", (taint_pos,))
+    taint_graph.output((inplace_out, pure_out, opaque_out))
+    taint_gm = fx.GraphModule(taint_root, taint_graph)
+    tainted = _scene_tainted_nodes(taint_gm)
+    assert tainted == {taint_view, taint_pos}
+    assert inplace_out not in tainted
+    assert pure_out not in tainted
+    assert opaque_out not in tainted
+
+
 def test_constant_tensor_key_distinguishes_dtype_and_shape_but_not_layout() -> None:
     values = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
     assert _constant_tensor_key(values) == _constant_tensor_key(values.clone())
@@ -1577,6 +2356,114 @@ def test_dedupe_helper_single_node_output_and_structural_declines() -> None:
     ] == ["act", "cached_scene_0", "cached_scene_1"]
 
 
+def test_expression_dedupe_helper_output_shapes_and_arity_declines() -> None:
+    def build(
+        output_mode: str, step_cache_count: int, cache_count: int
+    ) -> tuple[fx.GraphModule, fx.GraphModule, tuple, fx.Node, fx.Node]:
+        scene_graph = fx.Graph()
+        scene_pos = scene_graph.placeholder("pos")
+        mul_a = scene_graph.call_function(torch.mul, (scene_pos, 0.1))
+        cos_a = scene_graph.call_function(torch.cos, (mul_a,))
+        mul_b = scene_graph.call_function(torch.mul, (scene_pos, 0.1))
+        cos_b = scene_graph.call_function(torch.cos, (mul_b,))
+        if output_mode == "unwrapped":
+            output_node = scene_graph.output(cos_a)
+        elif output_mode == "bare":
+            output_node = scene_graph.output((cos_a, cos_b))
+            output_node.args = (cos_a, cos_b)
+        else:
+            output_node = scene_graph.output((cos_a, cos_b))
+        scene_gm = fx.GraphModule(nn.Module(), scene_graph)
+        if output_mode == "no_output":
+            scene_gm.graph.erase_node(output_node)
+
+        step_graph = fx.Graph()
+        step_graph.placeholder("act")
+        cached = [
+            step_graph.placeholder(f"cached_scene_{idx}")
+            for idx in range(step_cache_count)
+        ]
+        step_graph.output(tuple(cached))
+        step_gm = fx.GraphModule(nn.Module(), step_graph)
+
+        values = torch.cos(torch.arange(8, dtype=torch.float32).reshape(2, 4) / 10)
+        cache = tuple(values.clone() for _ in range(cache_count))
+        return scene_gm, step_gm, cache, cos_a, cos_b
+
+    def output_args(scene_gm: fx.GraphModule) -> tuple:
+        return [
+            node for node in scene_gm.graph.nodes if node.op == "output"
+        ][0].args
+
+    # Step-placeholder count mismatch: the boundary surgery cannot run,
+    # so both identical cuts stay crossed; the correct-shape twin on
+    # fresh graphs dedupes them (2 -> 1).
+    scene_gm, step_gm, cache, cos_a, cos_b = build("wrapped", 1, 2)
+    kept, event = _dedupe_identical_expression_cuts(
+        scene_gm, step_gm, cache, varying_count=1
+    )
+    assert kept == (0, 1)
+    assert event is None
+    assert output_args(scene_gm) == ((cos_a, cos_b),)
+
+    scene_gm, step_gm, cache, cos_a, cos_b = build("wrapped", 2, 2)
+    kept, event = _dedupe_identical_expression_cuts(
+        scene_gm, step_gm, cache, varying_count=1
+    )
+    assert kept == (0,)
+    assert event is not None
+    assert event.rule_name == "identical_expression_cut"
+    assert event.nodes_before == 2
+    assert event.nodes_after == 1
+    assert event.bytes_delta == -32.0
+
+    # No scene output node at all: same structural decline, nothing moves.
+    scene_gm, step_gm, cache, _cos_a, _cos_b = build("no_output", 2, 2)
+    kept, event = _dedupe_identical_expression_cuts(
+        scene_gm, step_gm, cache, varying_count=1
+    )
+    assert kept == (0, 1)
+    assert event is None
+    assert [node for node in scene_gm.graph.nodes if node.op == "output"] == []
+
+    # Single unwrapped scene output: one cut has nothing to dedupe
+    # against, and the boundary is preserved exactly.
+    scene_gm, step_gm, cache, cos_a, _cos_b = build("unwrapped", 1, 1)
+    kept, event = _dedupe_identical_expression_cuts(
+        scene_gm, step_gm, cache, varying_count=1
+    )
+    assert kept == (0,)
+    assert event is None
+    assert output_args(scene_gm) == (cos_a,)
+    assert [
+        node.name for node in step_gm.graph.nodes if node.op == "placeholder"
+    ] == ["act", "cached_scene_0"]
+
+    # Bare multi-arg scene output (no wrapping tuple): structural
+    # decline even though the two producers are identical expressions.
+    scene_gm, step_gm, cache, cos_a, cos_b = build("bare", 2, 2)
+    kept, event = _dedupe_identical_expression_cuts(
+        scene_gm, step_gm, cache, varying_count=1
+    )
+    assert kept == (0, 1)
+    assert event is None
+    assert output_args(scene_gm) == (cos_a, cos_b)
+
+    # Arity mismatch isolated from the placeholder guard: the step graph
+    # carries three cache placeholders for a three-tensor cache list,
+    # but the scene emits only two cuts. Nothing is rewritten.
+    scene_gm, step_gm, cache, cos_a, cos_b = build("wrapped", 3, 3)
+    kept, event = _dedupe_identical_expression_cuts(
+        scene_gm, step_gm, cache, varying_count=1
+    )
+    assert kept == (0, 1, 2)
+    assert event is None
+    assert output_args(scene_gm) == ((cos_a, cos_b),)
+    assert [
+        node.name for node in step_gm.graph.nodes if node.op == "placeholder"
+    ] == ["act", "cached_scene_0", "cached_scene_1", "cached_scene_2"]
+
+
 def _promotion_fixture(
     *, mutated_first: bool = False
 ) -> tuple[fx.GraphModule, fx.GraphModule, tuple]:
@@ -1772,6 +2659,58 @@ def test_promote_helper_declines_when_crossed_would_be_empty() -> None:
     assert event is None
     assert promoted == ()
     assert dict(step_gm.named_buffers()) == {}
+
+
+def test_promote_helper_unwrapped_and_arity_shapes_decline() -> None:
+    # Single unwrapped scene output: the sole cut is a provable constant,
+    # but promoting it would leave the scene encoder with no outputs, so
+    # the boundary is preserved exactly and no buffer is registered.
+    root = nn.Module()
+    root.register_buffer("const_a", torch.tensor([1.0, 2.0]))
+    scene_graph = fx.Graph()
+    const_a = scene_graph.get_attr("const_a")
+    scene_graph.output(const_a)
+    scene_gm = fx.GraphModule(root, scene_graph)
+    step_graph = fx.Graph()
+    step_graph.placeholder("act")
+    unwrapped_cached = step_graph.placeholder("cached_scene_0")
+    step_graph.output((unwrapped_cached,))
+    step_gm = fx.GraphModule(nn.Module(), step_graph)
+    crossed, event, promoted = _promote_constant_cuts_to_step_initializers(
+        scene_gm, step_gm, (torch.tensor([1.0, 2.0]),), varying_count=1
+    )
+    assert crossed == (0,)
+    assert event is None
+    assert promoted == ()
+    assert dict(step_gm.named_buffers()) == {}
+    output_node = [node for node in scene_gm.graph.nodes if node.op == "output"][0]
+    assert output_node.args == (const_a,)
+
+    # Arity mismatch isolated from the placeholder guard: the step graph
+    # carries two cache placeholders for a two-tensor cache list (so the
+    # placeholder guard passes), but the scene emits three cuts. No
+    # buffer is registered and nothing moves.
+    scene_gm2, _fixture_step_gm, cache2 = _promotion_fixture()
+    step_graph2 = fx.Graph()
+    step_graph2.placeholder("act")
+    cached2 = [
+        step_graph2.placeholder(f"cached_scene_{idx}") for idx in range(2)
+    ]
+    step_graph2.output(tuple(cached2))
+    step_gm2 = fx.GraphModule(nn.Module(), step_graph2)
+    scene_outputs_before = [
+        node for node in scene_gm2.graph.nodes if node.op == "output"
+    ][0].args
+    crossed2, event2, promoted2 = _promote_constant_cuts_to_step_initializers(
+        scene_gm2, step_gm2, cache2[:2], varying_count=1
+    )
+    assert crossed2 == (0, 1)
+    assert event2 is None
+    assert promoted2 == ()
+    assert dict(step_gm2.named_buffers()) == {}
+    assert [
+        node for node in scene_gm2.graph.nodes if node.op == "output"
+    ][0].args == scene_outputs_before
 
 
 def test_promote_helper_uniquifies_buffer_name_on_collision() -> None:

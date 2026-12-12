@@ -18,14 +18,24 @@ floor/ceiling derived from it with margin, never invented):
 
 ResNet-18 protocol (torch.manual_seed(1301) model build, demo seed 1301,
 input (1, 3, 64, 64)), measured on the development host (PYTHONHASHSEED=0):
-SQNR 30.263371395348152 dB, max abs diff 0.08258295059204102, cosine
-0.9995413422584534, relative L2 0.03067830990221324, byte ratio
-0.25685644711464195 (46,803,030 -> 12,021,660 bytes), 21 INT8_STATIC_QDQ
-layers, fusion audit 20 QLinearConv + 1 QGemm. The SQNR floor (25.0 dB) and
+SQNR 125.02180404859423 dB, max abs diff 1.430511474609375e-06, cosine 1.0,
+relative L2 5.609314591585589e-07, byte ratio 0.9993555118119489
+(46,803,030 -> 46,772,866 bytes), 0 INT8_STATIC_QDQ layers (FP32 planned
+for all 21 layers), fusion audit empty. The SQNR floor (25.0 dB) and
 cosine floor (0.99) are this repo's established strict floors for exactly
 this model/scheme (``tests/test_ort_execution_gate.py``,
-``tests/test_fused_int8_export.py``); the measurement clears the SQNR floor
-by 5.26 dB. Ceilings keep ~10x margin over the measured values.
+``tests/test_fused_int8_export.py``) and are unchanged; the measurement
+clears the SQNR floor because no layer is quantized any more. Ceilings
+keep ~10x margin over the measured values.
+
+MKT-1345 re-pin: under MKT-1338 QDQ-overhead pricing + MKT-1339
+INT8-static x150 distortion pricing the planner declines INT8-static for
+every ResNet-18 layer at the demo's production-default budget (candidates
+FP32 + INT8_STATIC_QDQ), so the artifact is the FP32 graph (49 ONNX nodes,
+byte ratio ~1) executed near-exactly. The pre-re-pin measurement (SQNR
+30.26 dB, byte ratio 0.2569, 21 INT8 layers, 20 QLinearConv + 1 QGemm) is
+superseded by the measured selection above; this test now pins that
+selection exactly so a future pricing reversal fails by name here.
 
 Tiny-CNN protocol (torch.manual_seed(7) model build, demo seed 1301, input
 (1, 3, 32, 32), no FP32 baseline), measured on the same host: SQNR
@@ -56,18 +66,21 @@ demo = importlib.util.module_from_spec(_spec)
 sys.modules[_spec.name] = demo  # mirrors the benchmarks/ harness loading pattern
 _spec.loader.exec_module(demo)
 
-#: Measured 0.08258295059204102; ceiling keeps ~10x margin.
+#: Measured 0.000001430511474609375; ceiling keeps ~10x margin.
 MAX_ABS_CEILING = 0.83
 #: Measured 0.00046575069427490234; ceiling keeps >10x margin.
 TINY_MAX_ABS_CEILING = 0.005
-#: Measured SQNR 30.263371395348152 dB clears this by 5.26 dB.
+#: Measured SQNR 125.02180404859423 dB (FP32 selection, see module docstring);
+#: the 25.0 dB floor is unchanged from the INT8-era pin.
 RESNET_SQNR_FLOOR_DB = 25.0
-#: Measured cosine 0.9995413422584534.
+#: Measured cosine 1.0.
 RESNET_COSINE_FLOOR = 0.99
-#: Measured relative L2 0.03067830990221324; 0.05 is the planner default budget.
+#: Measured relative L2 5.609314591585589e-07; 0.05 is the planner default budget.
 RESNET_RELATIVE_L2_CEILING = 0.05
-#: Measured bytes ratio 0.25685644711464195; ceiling keeps ~2x margin.
-BYTES_RATIO_CEILING = 0.5
+#: Measured bytes ratio 0.9993555118119489 (FP32 planned for all 21 layers,
+#: MKT-1345); the 1.0 ceiling pins the artifact no larger than the FP32
+#: baseline while the exact scheme pin below carries the selection itself.
+BYTES_RATIO_CEILING = 1.0
 #: Measured 57.928863142048534 dB; floor keeps a 17.93 dB margin.
 TINY_SQNR_FLOOR_DB = 40.0
 
@@ -162,13 +175,16 @@ def test_run_demo_resnet18_int8_smoke(tmp_path: Path) -> None:
     assert int8_path.is_file() and int8_path.stat().st_size == summary["int8_bytes"]
     assert fp32_path.is_file() and fp32_path.stat().st_size == summary["fp32_baseline_bytes"]
 
-    # Structural observables: QDQ planning actually happened, and the FX
-    # graph shrank under simplification while the ONNX graph grew Q/DQ pairs.
-    assert summary["int8_layers"] >= 15  # measured 21
-    assert summary["scheme_counts"]["int8_static_qdq"] == summary["int8_layers"]
-    assert summary["fusion_audit"]["qlinear_conv"] >= 15  # measured 20 (+1 QGemm)
+    # Structural observables (MKT-1345 measured selection): at the demo's
+    # production-default budget the planner now declines INT8-static for
+    # every layer under MKT-1338/1339 pricing, so no Q/DQ pairs are emitted
+    # and the ONNX graph keeps the FP32 node count; the FX graph still
+    # shrinks under simplification.
+    assert summary["int8_layers"] == 0  # measured 0 of 21 planned
+    assert summary["scheme_counts"] == {"fp32": 21}  # measured exact
+    assert summary["fusion_audit"] == {}  # measured: no quantized nodes
     assert summary["fx_nodes_after"] < summary["fx_nodes_before"]  # measured 51 < 71
-    assert summary["int8_nodes"] > summary["fp32_baseline_nodes"]  # measured 215 > 49
+    assert summary["int8_nodes"] == summary["fp32_baseline_nodes"]  # measured 49 == 49
 
     # Executed-artifact validity and pinned parity vs original FP32 torch.
     assert summary["onnx_checker_passed"] is True

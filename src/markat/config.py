@@ -208,6 +208,10 @@ class SimplificationConfig:
     hardware: HardwareProfile = field(default_factory=HardwareProfile)
     target_backend: TargetBackendProfile | None = None
     verify_numerics: bool = True
+    #: MKT-1341: when True, per-phase wall-clock seconds are recorded in the
+    #: report's cost attribution. Default False keeps reports fully
+    #: deterministic; recorded wall time is visibility only, never gated on.
+    record_phase_wall_time: bool = False
 
     def __post_init__(self) -> None:
         if self.target_backend is not None:

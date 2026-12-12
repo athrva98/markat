@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import math
 import operator
 from typing import Any, NamedTuple
 
@@ -665,8 +666,9 @@ def _try_specialize_structured_weights(
 # widely used spellings match none of them and used to pass through simplify
 # with zero structural events explaining why:
 #
-# - eager GQA attention: kv ``expand`` -> fp32-upcast ``matmul`` QK^T -> mask
-#   application (``where``/add) -> ``softmax`` -> ``matmul`` AV;
+# - eager GQA attention: kv ``expand``/``repeat_interleave`` -> fp32-upcast
+#   ``matmul`` QK^T -> mask application (``where``/add) -> ``softmax`` ->
+#   ``matmul`` AV;
 # - decomposed RMSNorm: mean of squares over the last dim -> ``rsqrt`` (or
 #   ``sqrt`` + reciprocal/division) -> multiply by the (cast) input;
 # - rotate-half RoPE: ``cat((-x_hi, x_lo))`` multiplied by sin and added to
@@ -681,7 +683,12 @@ def _try_specialize_structured_weights(
 # (MKT-1329) lowers the paired slice-write RoPE form to cat form before
 # diagnostics run, so rewritten groups count as neither form (the cat's
 # operands are computed rotated halves, not negated slices) while the native
-# rotate-half cat form remains diagnosed as unlowered.
+# rotate-half cat form remains diagnosed as unlowered. MKT-1340 extends the
+# cat detector/finder to chunk-operand halves (``getitem(chunk(x, 2))``)
+# and lowers complete chunk completions to the same computed-halves cat
+# form, so rewritten chunk completions are silent and declined ones keep
+# their diagnostic; pure repeat_interleave kv chains count through the
+# same expand-evidence helper as the expand spelling.
 # ---------------------------------------------------------------------------
 
 #: Base op names (``aten.matmul.default`` -> ``matmul``, ``pow.Tensor_Scalar``
@@ -787,6 +794,10 @@ def _last_two_transpose_input(node: Any) -> fx.Node | None:
 def _expand_in_tensor_chain(node: fx.Node) -> bool:
     """True when a layout/cast chain from ``node`` back to its source has an expand.
 
+    ``repeat_interleave`` counts identically (MKT-1340): it is the other kv
+    materialization spelling HF GQA code uses (``k.repeat_interleave(n_rep,
+    dim=1)``), and the SDPA rewrite feeds the tensor as-written either way,
+    so no repeat count/dim interpretation is needed here or downstream.
     The walk also follows the multistream-fused spelling Phase 0 can leave
     behind (``getitem(split(flatten(cat(expand_k, expand_v))))``): split
     projections and cats are transparent, and any expanded cat operand counts
@@ -800,7 +811,7 @@ def _expand_in_tensor_chain(node: fx.Node) -> bool:
             continue
         seen.add(id(current))
         name = _idiom_op_name(current)
-        if name == "expand":
+        if name in ("expand", "repeat_interleave"):
             return True
         if name == "cat":
             if current.args and isinstance(current.args[0], (list, tuple)):
@@ -878,26 +889,13 @@ def _matmul_consuming(node: fx.Node) -> fx.Node | None:
 
 
 def _count_eager_attention_idioms(nodes: list[fx.Node]) -> int:
-    """Complete eager-GQA chains: expand -> QK^T matmul -> mask -> softmax -> AV matmul."""
-    count = 0
-    for node in nodes:
-        if _idiom_op_name(node) != "softmax" or not _softmax_dim_is_last(node):
-            continue
-        if not node.args or not isinstance(node.args[0], fx.Node):
-            continue
-        qk_matmul, saw_mask = _find_scores_matmul(node.args[0])
-        if qk_matmul is None or not saw_mask or len(qk_matmul.args) < 2:
-            continue
-        k_node = _last_two_transpose_input(qk_matmul.args[1])
-        if k_node is None:
-            continue
-        av_matmul = _matmul_consuming(node)
-        if av_matmul is None or len(av_matmul.args) < 2 or not isinstance(av_matmul.args[1], fx.Node):
-            continue
-        v_node = _strip_idiom_cast(av_matmul.args[1])
-        if _expand_in_tensor_chain(k_node) or _expand_in_tensor_chain(v_node):
-            count += 1
-    return count
+    """Complete eager-GQA chains: expand -> QK^T matmul -> mask -> softmax -> AV matmul.
+
+    Counting delegates to the shared finder ``_find_eager_attention_chains``
+    (MKT-1336 slice 2c), so the detector and the SDPA recognizer can never
+    disagree on what a complete chain is.
+    """
+    return len(_find_eager_attention_chains(nodes))
 
 
 def _mean_dim_is_last(mean_node: fx.Node) -> bool:
@@ -1455,16 +1453,150 @@ def _rope_group_detector_complete(group: _RopeSliceWriteGroup) -> bool:
     return False
 
 
-def _count_rope_idioms(nodes: list[fx.Node]) -> tuple[int, int]:
-    """(rotate-half cat count, paired slice-write base count) for RoPE forms.
+class _ChunkPartInfo(NamedTuple):
+    """One ``getitem(chunk, i)`` part: chunk node, base, index, chunks, dim."""
 
-    Cat form: ``cat((-x_hi, x_lo), -1)`` over complementary halves of one
-    base, consumed by ``mul(cat, sin)`` and added to ``mul(base, cos)``.
-    Slice-write form: at least two computed ``copy_`` writes into slices of
-    one base on the last dim whose ranges are complementary halves
-    (``[0, h)``/``[h, end)``) or interleaved strides (``0::2``/``1::2``).
+    base: fx.Node
+    chunk_node: fx.Node
+    index: int
+    chunks: Any
+    dim: Any
+
+
+def _rope_chunk_part_info(node: Any) -> _ChunkPartInfo | None:
+    """``getitem(producer, 0|1)`` geometry, or ``None`` for any other node.
+
+    Recognizes the traced ``chunk`` method and the ATen ``chunk.default``
+    spellings alike (``_idiom_op_name`` canonicalizes both to ``chunk``),
+    plus the ``split`` twin: simplify's canonicalizer rewrites
+    ``chunk(2)`` to ``split`` with concrete section sizes
+    (``chunk_to_split``/``aten_chunk_to_split``) *before* the structural
+    phase, so the split spelling is what the recognizer actually ingests
+    from ``simplify`` while raw ingests still carry ``chunk``. The
+    chunk count/sections and dim ride along for the caller's gates.
     """
-    cat_count = 0
+    if not isinstance(node, fx.Node) or _idiom_op_name(node) != "getitem" or len(node.args) < 2:
+        return None
+    src, index = node.args[0], node.args[1]
+    if not isinstance(src, fx.Node) or _idiom_op_name(src) not in ("chunk", "split", "split_with_sizes"):
+        return None
+    if not (_is_idiom_int(index, 0) or _is_idiom_int(index, 1)):
+        return None
+    if len(src.args) < 2 or not isinstance(src.args[0], fx.Node):
+        return None
+    dim = src.args[2] if len(src.args) > 2 else src.kwargs.get("dim", 0)
+    return _ChunkPartInfo(base=src.args[0], chunk_node=src, index=int(index), chunks=src.args[1], dim=dim)
+
+
+class _RopeCatCompletion(NamedTuple):
+    """One complete rotate-half cat completion (shared finder output).
+
+    ``form`` is ``"slice"`` (complementary slice operands, the slice-1
+    native form) or ``"chunk"`` (``getitem(chunk)`` operands, MKT-1340).
+    ``neg_first`` records whether the negated hi part leads the cat; the
+    chunk recognizer only rewrites the rotate-half order ``(-hi, lo)``.
+    """
+
+    cat_node: fx.Node
+    base: fx.Node
+    lo_part: fx.Node
+    hi_part: fx.Node
+    neg_node: fx.Node
+    form: str
+    chunk_node: fx.Node | None
+    neg_first: bool
+    mul_sin_node: fx.Node
+    mul_cos_node: fx.Node
+    add_node: fx.Node
+
+
+def _rope_slice_cat_parts(neg_elem: fx.Node, plain_elem: fx.Node) -> tuple[fx.Node, fx.Node, fx.Node] | None:
+    """Slice-1 cat operands: ``(base, lo_slice, hi_slice)`` or ``None``."""
+    if _idiom_op_name(neg_elem) != "neg" or not neg_elem.args:
+        return None
+    hi = _slice_info(neg_elem.args[0])
+    lo = _slice_info(plain_elem)
+    if hi is None or lo is None or hi.base is not lo.base:
+        return None
+    if not _dim_is_last(lo.dim, lo.base) or not _dims_equal(lo.dim, hi.dim, lo.base):
+        return None
+    if not (_is_idiom_int(lo.step, 1) and _is_idiom_int(hi.step, 1)):
+        return None
+    if not _is_open_slice_start(lo.start) or hi.end is not None:
+        return None
+    if lo.end is None or not _bounds_equal(lo.end, hi.start):
+        return None
+    return lo.base, plain_elem, neg_elem.args[0]
+
+
+def _rope_chunk_cat_parts(
+    neg_elem: fx.Node, plain_elem: fx.Node
+) -> tuple[fx.Node, fx.Node, fx.Node, fx.Node] | None:
+    """MKT-1340 chunk cat operands: ``(base, lo_part, hi_part, chunk)`` or ``None``.
+
+    Both parts must be ``getitem``\\ s of the *same* producer on the last
+    dim (index 1 under the neg, index 0 plain) -- the chunk analogue of
+    the slice classifier's complementary-halves gate. The producer is a
+    literal ``chunk(2)`` or a ``split`` with exactly two sections (the
+    canonicalized chunk spelling); a bare integer split size does not
+    prove two parts and never counts.
+    """
+    if _idiom_op_name(neg_elem) != "neg" or not neg_elem.args:
+        return None
+    hi_info = _rope_chunk_part_info(neg_elem.args[0])
+    lo_info = _rope_chunk_part_info(plain_elem)
+    if hi_info is None or lo_info is None:
+        return None
+    if hi_info.index != 1 or lo_info.index != 0 or hi_info.chunk_node is not lo_info.chunk_node:
+        return None
+    if _idiom_op_name(lo_info.chunk_node) == "chunk":
+        if not _is_idiom_int(lo_info.chunks, 2):
+            return None
+    elif not (isinstance(lo_info.chunks, (list, tuple)) and len(lo_info.chunks) == 2):
+        return None
+    if not _dim_is_last(lo_info.dim, lo_info.base):
+        return None
+    return lo_info.base, plain_elem, neg_elem.args[0], lo_info.chunk_node
+
+
+def _rope_cat_completion(cat_node: fx.Node, base: fx.Node) -> tuple[fx.Node, fx.Node, fx.Node] | None:
+    """``(mul(cat, sin), mul(base, cos), add)`` completing a cat, or ``None``.
+
+    Slice-1 completion semantics, verbatim: a ``mul`` consuming the cat,
+    then an ``add`` of exactly two tensor operands whose other side is a
+    ``mul`` containing ``base`` itself.
+    """
+    for user in cat_node.users:
+        if _idiom_op_name(user) != "mul":
+            continue
+        mul_operands = [arg for arg in user.args if isinstance(arg, fx.Node)]
+        if cat_node not in mul_operands:
+            continue
+        for add_user in user.users:
+            if _idiom_op_name(add_user) != "add":
+                continue
+            add_operands = [arg for arg in add_user.args if isinstance(arg, fx.Node)]
+            if user not in add_operands or len(add_operands) != 2:
+                continue
+            other = add_operands[0] if add_operands[1] is user else add_operands[1]
+            if _idiom_op_name(other) == "mul" and any(
+                isinstance(arg, fx.Node) and arg is base for arg in other.args
+            ):
+                return user, other, add_user
+    return None
+
+
+def _find_rope_cat_completions(nodes: list[fx.Node]) -> list[_RopeCatCompletion]:
+    """Match complete rotate-half cat completions, once per cat.
+
+    The single matcher shared by the slice-1 detector (``_count_rope_idioms``,
+    which counts slice and chunk forms together in its cat bucket) and the
+    MKT-1340 chunk recognizer (which only acts on ``form == "chunk"``), so
+    counter and recognizer can never disagree on completeness. Orientation
+    order is slice-1's: either cat order counts for *detection*; the
+    recognizer declines the reversed order (see its evaluator).
+    """
+    completions: list[_RopeCatCompletion] = []
     for node in nodes:
         if _idiom_op_name(node) != "cat":
             continue
@@ -1474,50 +1606,58 @@ def _count_rope_idioms(nodes: list[fx.Node]) -> tuple[int, int]:
         dim = node.args[1] if len(node.args) > 1 else node.kwargs.get("dim", 0)
         if len(tensors) != 2 or not all(isinstance(item, fx.Node) for item in tensors):
             continue
-        matched_cat = False
-        for neg_elem, plain_elem in ((tensors[0], tensors[1]), (tensors[1], tensors[0])):
-            if _idiom_op_name(neg_elem) != "neg" or not neg_elem.args:
-                continue
-            hi = _slice_info(neg_elem.args[0])
-            lo = _slice_info(plain_elem)
-            if hi is None or lo is None or hi.base is not lo.base:
-                continue
-            if not _dim_is_last(lo.dim, lo.base) or not _dims_equal(lo.dim, hi.dim, lo.base):
-                continue
-            if not _dim_is_last(dim, lo.base):
-                continue
-            if not (_is_idiom_int(lo.step, 1) and _is_idiom_int(hi.step, 1)):
-                continue
-            if not _is_open_slice_start(lo.start) or hi.end is not None:
-                continue
-            if lo.end is None or not _bounds_equal(lo.end, hi.start):
-                continue
-            # Completion: mul(cat, sin) added to mul(base, cos).
-            for user in node.users:
-                if _idiom_op_name(user) != "mul":
+        for neg_first, neg_elem, plain_elem in (
+            (True, tensors[0], tensors[1]),
+            (False, tensors[1], tensors[0]),
+        ):
+            slice_parts = _rope_slice_cat_parts(neg_elem, plain_elem)
+            if slice_parts is not None:
+                base, lo_part, hi_part = slice_parts
+                form, chunk_node = "slice", None
+            else:
+                chunk_parts = _rope_chunk_cat_parts(neg_elem, plain_elem)
+                if chunk_parts is None:
                     continue
-                mul_operands = [arg for arg in user.args if isinstance(arg, fx.Node)]
-                if node not in mul_operands:
-                    continue
-                for add_user in user.users:
-                    if _idiom_op_name(add_user) != "add":
-                        continue
-                    add_operands = [arg for arg in add_user.args if isinstance(arg, fx.Node)]
-                    if user not in add_operands or len(add_operands) != 2:
-                        continue
-                    other = add_operands[0] if add_operands[1] is user else add_operands[1]
-                    if _idiom_op_name(other) == "mul" and any(
-                        isinstance(arg, fx.Node) and arg is lo.base for arg in other.args
-                    ):
-                        matched_cat = True
-                        break
-                if matched_cat:
-                    break
-            if matched_cat:
-                break
-        if matched_cat:
-            cat_count += 1
+                base, lo_part, hi_part, chunk_node = chunk_parts
+                form = "chunk"
+            if not _dim_is_last(dim, base):
+                continue
+            completion = _rope_cat_completion(node, base)
+            if completion is None:
+                continue
+            mul_sin, mul_cos, add_node = completion
+            completions.append(
+                _RopeCatCompletion(
+                    cat_node=node,
+                    base=base,
+                    lo_part=lo_part,
+                    hi_part=hi_part,
+                    neg_node=neg_elem,
+                    form=form,
+                    chunk_node=chunk_node,
+                    neg_first=neg_first,
+                    mul_sin_node=mul_sin,
+                    mul_cos_node=mul_cos,
+                    add_node=add_node,
+                )
+            )
+            break
+    return completions
 
+
+def _count_rope_idioms(nodes: list[fx.Node]) -> tuple[int, int]:
+    """(rotate-half cat count, paired slice-write base count) for RoPE forms.
+
+    Cat form: ``cat((-x_hi, x_lo), -1)`` over complementary halves of one
+    base, consumed by ``mul(cat, sin)`` and added to ``mul(base, cos)``.
+    The halves may be slices of the base (slice-1 form) or the two parts of
+    a literal ``chunk(2)`` of the base on the last dim (MKT-1340 form);
+    both delegate to the shared finder ``_find_rope_cat_completions``.
+    Slice-write form: at least two computed ``copy_`` writes into slices of
+    one base on the last dim whose ranges are complementary halves
+    (``[0, h)``/``[h, end)``) or interleaved strides (``0::2``/``1::2``).
+    """
+    cat_count = len(_find_rope_cat_completions(nodes))
     write_count = sum(
         1 for group in _find_rope_slice_write_groups(nodes) if _rope_group_detector_complete(group)
     )
@@ -1876,6 +2016,1181 @@ def _try_rewrite_rope_slice_writes(
     return events, declines
 
 
+#: MKT-1340: chunk-spelling rotate-half RoPE -> computed-halves cat recognizer.
+_ROPE_CHUNK_REWRITE_RULE = "rope_chunk_cat_to_computed_cat"
+_ROPE_CHUNK_DECLINE_RULE = "rope_chunk_recognizer_declined"
+
+
+def _right_aligned_broadcastable(shape: tuple[Any, ...], ref_shape: tuple[Any, ...]) -> bool:
+    """True when ``shape`` right-aligned against ``ref_shape`` broadcasts into it."""
+    if len(shape) > len(ref_shape):
+        return False
+    offset = len(ref_shape) - len(shape)
+    return all(dim == 1 or dim == ref_shape[offset + index] for index, dim in enumerate(shape))
+
+
+def _rope_chunk_cos_sin_operands(
+    completion: _RopeCatCompletion,
+) -> tuple[fx.Node, fx.Node] | None:
+    """``(cos_op, sin_op)`` iff the completion muls are exactly binary tensor muls."""
+    mul_sin, mul_cos, add_node = completion.mul_sin_node, completion.mul_cos_node, completion.add_node
+    if len(mul_sin.args) != 2 or not all(isinstance(arg, fx.Node) for arg in mul_sin.args):
+        return None
+    if len(mul_cos.args) != 2 or not all(isinstance(arg, fx.Node) for arg in mul_cos.args):
+        return None
+    if len(add_node.args) != 2 or {id(arg) for arg in add_node.args} != {id(mul_sin), id(mul_cos)}:
+        return None
+    sin_op = mul_sin.args[1] if mul_sin.args[0] is completion.cat_node else mul_sin.args[0]
+    cos_op = mul_cos.args[1] if mul_cos.args[0] is completion.base else mul_cos.args[0]
+    if sin_op is completion.cat_node or cos_op is completion.base:
+        return None
+    return cos_op, sin_op
+
+
+def _evaluate_rope_chunk_completion(completion: _RopeCatCompletion) -> str | None:
+    """Gate one chunk completion for the computed-halves cat rewrite.
+
+    The rewrite is exact elementwise reassociation -- ``result = [x1*c1 -
+    x2*s1, x2*c2 + x1*s2]`` -- so it is sound only for the rotate-half cat
+    order, with the completion muls exactly binary, the neg/cat/mul chain
+    single-use into the add (the chunk parts and base stay live inputs),
+    one provable dtype across the whole completion (the slice-2b gate),
+    and concrete shapes proving the parts are equal halves tiling the base
+    with cos/sin last dims matching and other dims broadcastable (odd last
+    dims and scalar-broadcast cos/sin last dims decline instead).
+    """
+    if not completion.neg_first:
+        return (
+            "cat operand order is (lo, -hi), not rotate-half (-hi, lo), so the "
+            "computed-halves reassociation does not apply"
+        )
+    operands = _rope_chunk_cos_sin_operands(completion)
+    if operands is None:
+        return (
+            f"completion mul/add nodes {completion.mul_sin_node.name}/"
+            f"{completion.mul_cos_node.name}/{completion.add_node.name} are not exactly "
+            "mul(cat, sin) + mul(base, cos) binary tensor operands"
+        )
+    cos_op, sin_op = operands
+    for label, node, allowed in (
+        ("negated hi part", completion.neg_node, completion.cat_node),
+        ("chunk cat", completion.cat_node, completion.mul_sin_node),
+        ("mul(cat, sin)", completion.mul_sin_node, completion.add_node),
+        ("mul(base, cos)", completion.mul_cos_node, completion.add_node),
+    ):
+        extra = [user for user in _rope_blocking_users(node) if user is not allowed]
+        if extra:
+            return f"{label} {node.name} is consumed by {extra[0].name} outside the RoPE chunk completion"
+    dtype_nodes = (
+        completion.base,
+        completion.lo_part,
+        completion.hi_part,
+        cos_op,
+        sin_op,
+        completion.cat_node,
+        completion.mul_sin_node,
+        completion.mul_cos_node,
+        completion.add_node,
+    )
+    dtypes = tuple(_node_dtype(node) for node in dtype_nodes)
+    if None in dtypes or len(set(dtypes)) != 1:
+        return (
+            f"dtype proof failed for chunk completion at {completion.add_node.name}: "
+            f"completion dtypes {dtypes} are not provably one dtype "
+            "(elementwise reassociation must not change promotion)"
+        )
+    shapes = (
+        _node_shape(completion.base),
+        _node_shape(completion.lo_part),
+        _node_shape(completion.hi_part),
+        _node_shape(cos_op),
+        _node_shape(sin_op),
+        _node_shape(completion.add_node),
+    )
+    if any(shape is None or any(type(dim) is not int for dim in shape) for shape in shapes):
+        return (
+            f"shape proof failed for chunk completion at {completion.add_node.name}: "
+            f"shapes {shapes} are not all concrete, so exact tiling cannot be proven"
+        )
+    base_shape, lo_shape, hi_shape, cos_shape, sin_shape, add_shape = shapes
+    assert None not in shapes
+    if not base_shape or not lo_shape or not hi_shape or not cos_shape or not sin_shape:
+        return (
+            f"shape mismatch: scalar shapes {shapes} cannot be chunk halves of a "
+            f"completion at {completion.add_node.name}"
+        )
+    if (
+        lo_shape[-1] != hi_shape[-1]
+        or lo_shape[:-1] != base_shape[:-1]
+        or hi_shape[:-1] != base_shape[:-1]
+        or cos_shape[-1] != base_shape[-1]
+        or sin_shape[-1] != base_shape[-1]
+        or add_shape != base_shape
+        or not _right_aligned_broadcastable(cos_shape, base_shape)
+        or not _right_aligned_broadcastable(sin_shape, base_shape)
+    ):
+        return (
+            f"shape mismatch: parts {lo_shape}/{hi_shape} with cos {cos_shape} and "
+            f"sin {sin_shape} do not tile base {base_shape} exactly at {completion.add_node.name}"
+        )
+    return None
+
+
+def _try_rewrite_rope_chunk_cat(
+    gm: fx.GraphModule,
+    discoveries: dict[str, str] | None = None,
+) -> tuple[list[RewriteEvent], list[RewriteEvent]]:
+    """Rewrite chunk-cat RoPE completions to cat of computed rotated halves.
+
+    Returns ``(rewrite_events, decline_events)``. The chosen path is the
+    direct reassociation analogous to the slice-write recognizer's output
+    (``cat([lo, hi])`` of computed halves), not a chunk->slice normalization:
+    normalizing to slice operands would land on the native rotate-half cat
+    form, which stays diagnosed as unlowered, whereas the computed-halves
+    cat matches neither detector form and goes silent. cos/sin halves are
+    ``narrow``\\ s of the original operands on the last dim; the chunk part
+    nodes are reused as-written. Rewritten completions are bitwise equal to
+    the original (each output element is the same mul/sub/add in the same
+    order; ``a - b`` is ``a + (-b)`` exactly). Declined completions stay
+    untouched, are recorded with the reason, and keep their diagnostic.
+    Native slice-cat completions are not this recognizer's business.
+    """
+    disc = discoveries if discoveries is not None else {}
+    events: list[RewriteEvent] = []
+    declines: list[RewriteEvent] = []
+    plans: list[_RopeCatCompletion] = []
+    for completion in _find_rope_cat_completions(list(gm.graph.nodes)):
+        if completion.form != "chunk":
+            continue
+        reason = _evaluate_rope_chunk_completion(completion)
+        if reason is not None:
+            declines.append(
+                RewriteEvent(
+                    phase="structural_rope",
+                    rule_name=_ROPE_CHUNK_DECLINE_RULE,
+                    description=(
+                        f"Declined RoPE chunk-cat rewrite at {completion.add_node.name}: {reason}; "
+                        "graph unchanged"
+                    ),
+                    target_nodes=(completion.add_node.name,),
+                )
+            )
+            continue
+        plans.append(completion)
+
+    rewrote = False
+    for completion in plans:
+        operands = _rope_chunk_cos_sin_operands(completion)
+        assert operands is not None
+        cos_op, sin_op = operands
+        base_shape = _node_shape(completion.base)
+        lo_shape = _node_shape(completion.lo_part)
+        hi_shape = _node_shape(completion.hi_part)
+        cos_shape = _node_shape(cos_op)
+        sin_shape = _node_shape(sin_op)
+        assert base_shape is not None and lo_shape is not None and hi_shape is not None
+        assert cos_shape is not None and sin_shape is not None
+        half = lo_shape[-1]
+        cos_half_shape = tuple(cos_shape[:-1]) + (half,)
+        sin_half_shape = tuple(sin_shape[:-1]) + (half,)
+
+        def _narrow(node: fx.Node, start: int, shape: tuple[Any, ...]) -> fx.Node:
+            narrowed = gm.graph.call_function(
+                torch.ops.aten.narrow.default, (node, -1, start, half)
+            )
+            narrowed.meta["markat_shape"] = shape
+            return narrowed
+
+        def _mul(left: fx.Node, right: fx.Node, shape: tuple[Any, ...]) -> fx.Node:
+            multiplied = gm.graph.call_function(torch.ops.aten.mul.Tensor, (left, right))
+            multiplied.meta["markat_shape"] = shape
+            return multiplied
+
+        with gm.graph.inserting_before(completion.add_node):
+            lo_rotated = gm.graph.call_function(
+                torch.ops.aten.sub.Tensor,
+                (
+                    _mul(completion.lo_part, _narrow(cos_op, 0, cos_half_shape), lo_shape),
+                    _mul(completion.hi_part, _narrow(sin_op, 0, sin_half_shape), hi_shape),
+                ),
+            )
+            lo_rotated.meta["markat_shape"] = lo_shape
+            hi_rotated = gm.graph.call_function(
+                torch.ops.aten.add.Tensor,
+                (
+                    _mul(completion.hi_part, _narrow(cos_op, half, cos_half_shape), hi_shape),
+                    _mul(completion.lo_part, _narrow(sin_op, half, sin_half_shape), lo_shape),
+                ),
+            )
+            hi_rotated.meta["markat_shape"] = hi_shape
+            final = gm.graph.call_function(
+                torch.ops.aten.cat.default, ([lo_rotated, hi_rotated], -1)
+            )
+        final.meta.update(completion.add_node.meta)
+        final.meta["markat_shape"] = base_shape
+        carried = tuple(
+            lineage
+            for src in (
+                completion.add_node,
+                completion.cat_node,
+                completion.mul_sin_node,
+                completion.mul_cos_node,
+            )
+            if (lineage := src.meta.get("markat_lineage")) is not None
+        )
+        for src in (
+            completion.neg_node,
+            completion.cat_node,
+            completion.mul_sin_node,
+            completion.mul_cos_node,
+            completion.add_node,
+        ):
+            for user in list(src.users):
+                if _is_assert_node(user) and not user.users:
+                    gm.graph.erase_node(user)
+        completion.add_node.replace_all_uses_with(final)
+        disc[completion.add_node.name] = (
+            "RoPE chunk rotate-half -> cat([x1*c1 - x2*s1, x2*c2 + x1*s2], dim=-1) "
+            "(computed halves, chunk parts reused as-written)"
+        )
+        events.append(
+            RewriteEvent(
+                phase="structural_rope",
+                rule_name=_ROPE_CHUNK_REWRITE_RULE,
+                description=(
+                    f"Rewrote RoPE chunk-cat completion at {completion.add_node.name} -> "
+                    "cat of computed rotated halves (cat([lo, hi], dim=-1)); "
+                    "exact reassociation, chunk chain removed"
+                ),
+                target_nodes=(final.name,),
+                carried_lineage=carried,
+            )
+        )
+        rewrote = True
+
+    if rewrote:
+        gm.graph.eliminate_dead_code()
+        gm.recompile()
+    return events, declines
+
+
+#: MKT-1336 slice 2c: eager GQA attention -> functional SDPA recognizer.
+_EAGER_SDPA_REWRITE_RULE = "eager_attention_to_sdpa"
+_EAGER_SDPA_DECLINE_RULE = "eager_attention_to_sdpa_declined"
+
+#: Ops that may sit between the softmax and the AV matmul in a detector
+#: complete chain. Dropout is recognizer-visible only so it can decline.
+_EAGER_AV_PASSTHROUGH_OPS = frozenset({"dropout"})
+
+
+class _EagerAttentionChain(NamedTuple):
+    """One detector-complete eager-attention chain (shared matcher output).
+
+    ``walk_nodes`` are the scores-path nodes between the QK matmul and the
+    softmax input in dataflow order (casts, scale layers, the mask layer).
+    ``mask_info`` is ``("where", node, condition, filler, keep_when_true)``
+    or ``("add", node, additive_operand)``. ``scale_layers`` are
+    ``(node, above_mask, scores_side_index)`` in top-down walk order.
+    ``unsupported`` records a detailed-extraction failure on a chain the
+    detector predicates matched; the evaluator declines with that reason.
+    """
+
+    softmax_node: fx.Node
+    qk_matmul: fx.Node
+    k_transpose_node: fx.Node | None
+    k_operand: fx.Node
+    q_operand: Any
+    v_operand: fx.Node
+    av_matmul: fx.Node
+    attn_cast_nodes: tuple[fx.Node, ...]
+    via_dropout: bool
+    walk_nodes: tuple[fx.Node, ...]
+    mask_info: tuple | None
+    scale_layers: tuple[tuple[fx.Node, bool, int], ...]
+    unsupported: str | None
+
+
+def _av_matmul_through_passthrough(
+    softmax_node: fx.Node,
+) -> tuple[fx.Node | None, tuple[fx.Node, ...], bool]:
+    """AV matmul reachable from ``softmax_node`` through casts/dropout nodes.
+
+    Returns ``(av_matmul, cast_path, via_dropout)`` where ``cast_path`` holds
+    the cast nodes between softmax and AV in dataflow order. The plain cast
+    walk (``_matmul_consuming``) is tried first so detector semantics for
+    cast-only chains are unchanged; the dropout-aware search only runs when
+    that fails, letting the recognizer decline dropout chains it can see.
+    """
+    av = _matmul_consuming(softmax_node)
+    if av is not None and av.args and isinstance(av.args[0], fx.Node):
+        _core, casts = _cast_chain(av.args[0])
+        return av, tuple(reversed(casts)), False
+    stack: list[tuple[fx.Node, tuple[fx.Node, ...]]] = [(softmax_node, ())]
+    seen: set[int] = {id(softmax_node)}
+    while stack:
+        current, path = stack.pop()
+        for user in current.users:
+            if user is current:
+                continue
+            name = _idiom_op_name(user)
+            if (
+                name in _IDIOM_MATMUL_OPS
+                and user.args
+                and user.args[0] is current
+            ):
+                casts = tuple(node for node in path if _idiom_op_name(node) in _IDIOM_CAST_OPS)
+                return user, casts, any(_idiom_op_name(node) == "dropout" for node in path)
+            if (name in _IDIOM_CAST_OPS or name in _EAGER_AV_PASSTHROUGH_OPS) and id(user) not in seen:
+                seen.add(id(user))
+                stack.append((user, (*path, user)))
+    return None, (), False
+
+
+def _find_eager_attention_chains(nodes: list[fx.Node]) -> list[_EagerAttentionChain]:
+    """Match complete eager-attention chains, once per softmax.
+
+    Detector predicates are the slice-1 counter's, with one extension: the
+    AV-matmul search also sees through dropout nodes (recorded as
+    ``via_dropout``) so the recognizer can decline those chains, meaning
+    this finder (and therefore the counter) also counts dropout-intervening
+    chains. Otherwise the counter is unchanged: softmax over the last dim,
+    scores unwrapping through a mask application to a QK matmul whose K
+    operand is a last-two transpose of an expanded tensor (or whose AV
+    partner V operand is expanded), and an AV matmul consuming the softmax.
+    Detailed layer extraction runs only on detector-complete chains and
+    records failures as ``unsupported`` for the recognizer.
+    """
+    chains: list[_EagerAttentionChain] = []
+    for node in nodes:
+        if _idiom_op_name(node) != "softmax" or not _softmax_dim_is_last(node):
+            continue
+        if not node.args or not isinstance(node.args[0], fx.Node):
+            continue
+        qk_matmul, saw_mask = _find_scores_matmul(node.args[0])
+        if qk_matmul is None or not saw_mask or len(qk_matmul.args) < 2:
+            continue
+        k_node = _last_two_transpose_input(qk_matmul.args[1])
+        if k_node is None:
+            continue
+        av_matmul, attn_casts, via_dropout = _av_matmul_through_passthrough(node)
+        if av_matmul is None or len(av_matmul.args) < 2 or not isinstance(av_matmul.args[1], fx.Node):
+            continue
+        v_node = _strip_idiom_cast(av_matmul.args[1])
+        if not (_expand_in_tensor_chain(k_node) or _expand_in_tensor_chain(v_node)):
+            continue
+
+        # Detailed extraction: walk softmax input -> QK matmul recording
+        # casts, the (single) mask layer, and scale layers with their sides.
+        layers_top_down: list[fx.Node] = []
+        scale_layers: list[tuple[fx.Node, bool, int]] = []
+        mask_info: tuple | None = None
+        unsupported: str | None = None
+        current: Any = node.args[0]
+        # Invariant: ``current`` is always a Node here (the softmax-arg check
+        # above, plus side selection below only descends into Node operands
+        # whose scores-matmul search returned ``qk_matmul``), so a matmul
+        # reached by this walk is ``qk_matmul`` by the same search.
+        for _depth in range(10):
+            core, casts = _cast_chain(current)
+            layers_top_down.extend(casts)
+            name = _idiom_op_name(core)
+            if name in _IDIOM_MATMUL_OPS:
+                break
+            if name == "where" and len(core.args) >= 3:
+                if mask_info is not None:
+                    unsupported = "multiple mask applications in the eager-attention chain"
+                    break
+                sides = [
+                    idx
+                    for idx in (1, 2)
+                    if isinstance(core.args[idx], fx.Node)
+                    and _find_scores_matmul(core.args[idx])[0] is qk_matmul
+                ]
+                if len(sides) != 1:
+                    unsupported = "where mask application does not isolate the scores tensor"
+                    break
+                side = sides[0]
+                mask_info = ("where", core, core.args[0], core.args[2 if side == 1 else 1], side == 1)
+                layers_top_down.append(core)
+                current = core.args[side]
+                continue
+            if name == "add" and len(core.args) >= 2:
+                if mask_info is not None:
+                    unsupported = "multiple mask applications in the eager-attention chain"
+                    break
+                sides = [
+                    idx
+                    for idx in (0, 1)
+                    if isinstance(core.args[idx], fx.Node)
+                    and _find_scores_matmul(core.args[idx])[0] is qk_matmul
+                ]
+                if len(sides) != 1:
+                    unsupported = "additive mask application does not isolate the scores tensor"
+                    break
+                side = sides[0]
+                mask_info = ("add", core, core.args[1 - side])
+                layers_top_down.append(core)
+                current = core.args[side]
+                continue
+            if name in ("mul", "div", "truediv") and len(core.args) >= 2:
+                sides = [
+                    idx
+                    for idx in (0, 1)
+                    if isinstance(core.args[idx], fx.Node)
+                    and _find_scores_matmul(core.args[idx])[0] is qk_matmul
+                ]
+                if len(sides) != 1:
+                    unsupported = "scale layer does not isolate the scores tensor"
+                    break
+                side = sides[0]
+                if name in ("div", "truediv") and side == 1:
+                    unsupported = "scores tensor is the denominator of a scale division"
+                    break
+                scale_layers.append((core, mask_info is None, side))
+                layers_top_down.append(core)
+                current = core.args[side]
+                continue
+            unsupported = f"unsupported op {name or core.op} in the eager-attention scores chain at {core.name}"
+            break
+        # No depth-exceeded case: the detector search that gated this chain
+        # reaches the matmul within 8 unwrap levels, so this walk (one level
+        # per iteration, plus the matmul) breaks within 9 of its 10 steps.
+
+        chains.append(
+            _EagerAttentionChain(
+                softmax_node=node,
+                qk_matmul=qk_matmul,
+                k_transpose_node=_strip_idiom_cast(qk_matmul.args[1])
+                if isinstance(qk_matmul.args[1], fx.Node)
+                else None,
+                k_operand=k_node,
+                q_operand=qk_matmul.args[0],
+                v_operand=av_matmul.args[1],
+                av_matmul=av_matmul,
+                attn_cast_nodes=tuple(attn_casts),
+                via_dropout=via_dropout,
+                walk_nodes=tuple(reversed(layers_top_down)),
+                mask_info=mask_info,
+                scale_layers=tuple(scale_layers),
+                unsupported=unsupported,
+            )
+        )
+    return chains
+
+
+def _peel_attention_operand(
+    node: Any, allow_scale: bool
+) -> tuple[fx.Node | None, list[torch.dtype | None], float | None, str | None]:
+    """Peel casts (and optionally scalar scale layers) off an SDPA operand.
+
+    Returns ``(core, cast_targets_outer_to_inner, scale_factor, reason)``;
+    ``scale_factor`` is the combined scalar multiplier the peeled layers
+    applied to the core (``None`` when no scalar layer was peeled), and
+    ``reason`` is set exactly when the operand cannot be peeled safely.
+    """
+    targets: list[torch.dtype | None] = []
+    scale: float | None = None
+    current = node
+    for _ in range(8):
+        if not isinstance(current, fx.Node):
+            return None, targets, scale, "operand is not a tensor node"
+        name = _idiom_op_name(current)
+        if name in _IDIOM_CAST_OPS:
+            if not current.args or not isinstance(current.args[0], fx.Node):
+                return None, targets, scale, f"cast node {current.name} has no tensor operand"
+            targets.append(_cast_target_dtype(current) or _node_dtype(current))
+            current = current.args[0]
+            continue
+        if allow_scale and name in ("mul", "div", "truediv") and len(current.args) >= 2:
+            left, right = current.args[0], current.args[1]
+            factor: float | None = None
+            peeled: Any = None
+            if _is_idiom_scalar(left) and isinstance(right, fx.Node) and name == "mul":
+                factor, peeled = float(left), right
+            elif _is_idiom_scalar(right) and isinstance(left, fx.Node):
+                divisor = float(right)
+                if name in ("div", "truediv") and divisor == 0.0:
+                    return None, targets, scale, f"scale division by zero at {current.name}"
+                factor = divisor if name == "mul" else 1.0 / divisor
+                peeled = left
+            if factor is not None and peeled is not None:
+                if targets:
+                    # A scalar layer inside a cast layer: peeling the scalar
+                    # into the SDPA scale would drop the cast's rounding of
+                    # the scaled operand, so this nesting declines while
+                    # scalar-outside-cast (``q.float() * c``) rewrites by
+                    # feeding the cast node itself.
+                    return (
+                        None,
+                        targets,
+                        scale,
+                        f"scalar scale layer at {current.name} sits inside a cast layer",
+                    )
+                scale = factor if scale is None else scale * factor
+                current = peeled
+                continue
+        break
+    # ``current`` is a Node here: the in-loop check returns for non-Node
+    # inputs, and every peel assignment above only takes Node operands.
+    return current, targets, scale, None
+
+
+def _leading_scalar_stripped_operand(node: Any) -> Any:
+    """Operand as written minus its leading (outermost) scalar scale layers.
+
+    The SDPA feed for Q/K is this node cast to the compute dtype: cast
+    layers below the peeled scalars (e.g. ``q.float() * c``) stay in the
+    graph exactly as written, preserving any rounding they applied, while
+    the peeled scalar folds into the SDPA scale argument.
+    """
+    current = node
+    for _ in range(8):
+        if not isinstance(current, fx.Node) or len(current.args) < 2:
+            break
+        if _idiom_op_name(current) not in ("mul", "div", "truediv"):
+            break
+        left, right = current.args[0], current.args[1]
+        if _is_idiom_scalar(left) and isinstance(right, fx.Node) and _idiom_op_name(current) == "mul":
+            current = right
+        elif _is_idiom_scalar(right) and isinstance(left, fx.Node):
+            current = left
+        else:
+            break
+    return current
+
+
+def _shape_last_index_node(node: Any, cores: tuple[fx.Node, ...]) -> bool:
+    """True for ``src.shape[-1]`` (or rank-1 index) with ``src`` stripping to a core."""
+    if not isinstance(node, fx.Node) or _idiom_op_name(node) != "getitem" or len(node.args) < 2:
+        return False
+    owner = node.args[0]
+    if not isinstance(owner, fx.Node) or _idiom_op_name(owner) != "getattr" or len(owner.args) < 2:
+        return False
+    if owner.args[1] != "shape" or not isinstance(owner.args[0], fx.Node):
+        return False
+    src = _strip_idiom_cast(owner.args[0])
+    if src not in cores:
+        return False
+    index = node.args[1]
+    if _is_idiom_int(index, -1):
+        return True
+    rank = _idiom_node_rank(src)
+    return isinstance(index, int) and not isinstance(index, bool) and rank is not None and index == rank - 1
+
+
+def _is_sqrt_of_last_dim(node: Any, cores: tuple[fx.Node, ...]) -> bool:
+    if not isinstance(node, fx.Node):
+        return False
+    core = _strip_idiom_cast(node)
+    name = _idiom_op_name(core)
+    if name == "sqrt" and core.args:
+        return _shape_last_index_node(core.args[0], cores)
+    return False
+
+
+def _is_inverse_sqrt_last_dim(node: Any, cores: tuple[fx.Node, ...]) -> bool:
+    """True for ``rsqrt(E)`` / ``reciprocal(sqrt(E))`` / ``1/sqrt(E)`` spellings."""
+    if not isinstance(node, fx.Node):
+        return False
+    core = _strip_idiom_cast(node)
+    name = _idiom_op_name(core)
+    if name == "rsqrt" and core.args:
+        return _shape_last_index_node(core.args[0], cores)
+    if name == "reciprocal" and core.args:
+        inner = _strip_idiom_cast(core.args[0]) if isinstance(core.args[0], fx.Node) else None
+        return (
+            inner is not None
+            and _idiom_op_name(inner) == "sqrt"
+            and bool(inner.args)
+            and _shape_last_index_node(inner.args[0], cores)
+        )
+    if name in ("div", "truediv") and len(core.args) >= 2:
+        numerator, denominator = core.args[0], core.args[1]
+        if _is_idiom_scalar(numerator) and float(numerator) == 1.0:
+            denom = _strip_idiom_cast(denominator) if isinstance(denominator, fx.Node) else None
+            return (
+                denom is not None
+                and _idiom_op_name(denom) == "sqrt"
+                and bool(denom.args)
+                and _shape_last_index_node(denom.args[0], cores)
+            )
+    return False
+
+
+def _where_filler_is_neg_inf(gm: fx.GraphModule, node: Any) -> bool:
+    """True when a ``where`` filler operand provably fills with ``-inf``."""
+    if _is_idiom_scalar(node):
+        return isinstance(node, float) and node == float("-inf")
+    if not isinstance(node, fx.Node):
+        return False
+    core = _strip_idiom_cast(node)
+    name = _idiom_op_name(core)
+    if name == "full_like" and len(core.args) >= 2:
+        fill = core.kwargs.get("fill_value", core.args[1])
+        return _is_idiom_scalar(fill) and isinstance(fill, float) and fill == float("-inf")
+    if name == "full" and len(core.args) >= 2:
+        fill = core.kwargs.get("fill_value", core.args[1])
+        return _is_idiom_scalar(fill) and isinstance(fill, float) and fill == float("-inf")
+    if core.op == "get_attr":
+        try:
+            resolved = resolve_attr(gm, str(core.target))
+        except (AttributeError, TypeError, KeyError):
+            return False
+        if not isinstance(resolved, torch.Tensor) or resolved.numel() == 0 or resolved.numel() > 1_000_000:
+            return False
+        if resolved.dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
+            return False
+        return bool((resolved.float() == float("-inf")).all().item())
+    return False
+
+
+class _EagerSDPAPlan(NamedTuple):
+    """A gated SDPA rewrite: operands, mask routing, and scale resolution."""
+
+    compute_dtype: torch.dtype
+    v_dtype: torch.dtype
+    q_core: fx.Node
+    k_core: fx.Node
+    v_core: fx.Node
+    # As-written SDPA feeds (Q/K minus leading scalar layers, V verbatim),
+    # cast to compute_dtype at rewrite time so operand cast chains keep
+    # their rounding exactly; the *_core nodes above are peel results used
+    # only for the dtype/shape gates.
+    q_feed: fx.Node
+    k_feed: fx.Node
+    v_feed: fx.Node
+    mask_kind: str
+    mask_node: fx.Node
+    mask_keep_when_true: bool
+    mask_cast_to_compute: bool
+    scale_value: float | None  # None = SDPA default 1/sqrt(E)
+    above_scale_value: float | None  # numeric above-mask factor for additive masks
+
+
+def _combine_scale_factors(
+    factors: list[tuple[str, float]], concrete_e: int | None
+) -> tuple[float | None, str | None]:
+    """Resolve ``("explicit", v)`` / ``("default", 1.0)`` factors to one scale.
+
+    Returns ``(value, reason)``; ``value is None`` with no reason is the
+    SDPA-default sentinel (a sole ``1/sqrt(E)`` factor and nothing else).
+    """
+    explicit = 1.0
+    has_explicit = False
+    defaults = 0
+    for kind, value in factors:
+        if kind == "default":
+            defaults += 1
+        else:
+            explicit *= value
+            has_explicit = True
+    if defaults == 0:
+        return explicit, None
+    if defaults == 1 and not has_explicit:
+        return None, None
+    if concrete_e is None:
+        return None, "scale combines 1/sqrt(E) with other factors but the head dim is not concrete"
+    return explicit * (1.0 / math.sqrt(concrete_e)) ** defaults, None
+
+
+def _evaluate_eager_attention_chain(
+    gm: fx.GraphModule, chain: _EagerAttentionChain
+) -> tuple[str | None, _EagerSDPAPlan | None]:
+    """Gate one matched chain for the SDPA rewrite; ``None`` reason = safe.
+
+    The rewrite is sound only when the chain computes in fp32 from the Q/K
+    operands onward (explicit fp32 upcasts, or native fp32), the mask layer
+    routes to SDPA exactly (bool ``where`` with a provably ``-inf`` filler,
+    or a float additive mask), every scale factor is a scalar constant (or
+    the symbolic ``1/sqrt(E)`` spelling) resolving to a finite positive
+    SDPA scale, operand shapes prove SDPA head compatibility, and every
+    chain-internal node feeds only its chain successor. Measured parity
+    (torch 2.13 CPU, GQA shapes): fp32 SQNR ~130 dB, fp16-upcast ~70 dB,
+    bf16-upcast ~51 dB; no-cast fp16/bf16 chains measure 58.9/40.6 dB
+    against native SDPA and decline below.
+    """
+    if chain.unsupported is not None:
+        return chain.unsupported, None
+    if chain.via_dropout:
+        return "dropout node between the softmax and the AV matmul is not representable in SDPA", None
+
+    q_core, q_targets, q_scale, reason = _peel_attention_operand(chain.q_operand, allow_scale=True)
+    if reason is not None or q_core is None:
+        return f"Q operand: {reason}", None
+    k_core, k_targets, k_scale, reason = _peel_attention_operand(chain.k_operand, allow_scale=True)
+    if reason is not None or k_core is None:
+        return f"K operand: {reason}", None
+    v_core, v_targets, _v_scale, reason = _peel_attention_operand(chain.v_operand, allow_scale=False)
+    if reason is not None or v_core is None:
+        return f"V operand: {reason}", None
+
+    def _single_target(targets: list[torch.dtype | None], label: str) -> tuple[torch.dtype | None, str | None]:
+        if not targets:
+            return None, None
+        if any(target is None for target in targets):
+            return None, f"{label} cast dtype unknown (dtype unknown: a cast target is not provable)"
+        distinct = set(targets)
+        if len(distinct) != 1:
+            return None, f"{label} cast chain targets mixed dtypes {sorted(distinct, key=str)}"
+        return targets[0], None
+
+    q_compute, reason = _single_target(q_targets, "Q")
+    if reason is not None:
+        return reason, None
+    k_compute, reason = _single_target(k_targets, "K")
+    if reason is not None:
+        return reason, None
+    if q_compute is not None and k_compute is not None and q_compute != k_compute:
+        return f"Q/K compute dtypes differ ({q_compute} vs {k_compute})", None
+    compute_dtype = q_compute or k_compute
+    if compute_dtype is None:
+        q_dtype, k_dtype = _node_dtype(q_core), _node_dtype(k_core)
+        if q_dtype is None or k_dtype is None:
+            return "compute dtype unknown: no cast and no dtype metadata for the Q/K operand", None
+        if q_dtype != k_dtype:
+            return f"Q/K dtypes differ without casts ({q_dtype} vs {k_dtype})", None
+        compute_dtype = q_dtype
+    elif q_compute is not None and k_compute is None:
+        other_dtype = _node_dtype(k_core)
+        if other_dtype is None:
+            return "compute dtype unknown: the uncast Q/K operand has no dtype metadata", None
+        if other_dtype != compute_dtype:
+            return (
+                f"mixed Q/K compute: cast operand computes in {compute_dtype}, "
+                f"uncast operand in {other_dtype}",
+                None,
+            )
+    elif k_compute is not None and q_compute is None:
+        other_dtype = _node_dtype(q_core)
+        if other_dtype is None:
+            return "compute dtype unknown: the uncast Q/K operand has no dtype metadata", None
+        if other_dtype != compute_dtype:
+            return (
+                f"mixed Q/K compute: cast operand computes in {compute_dtype}, "
+                f"uncast operand in {other_dtype}",
+                None,
+            )
+
+    # Junction casts on the scores path must target the compute dtype.
+    for walk_node in chain.walk_nodes:
+        if _idiom_op_name(walk_node) in _IDIOM_CAST_OPS:
+            target = _cast_target_dtype(walk_node) or _node_dtype(walk_node)
+            if target is None:
+                return f"junction cast {walk_node.name} dtype unknown (dtype unknown)", None
+            if target != compute_dtype:
+                return (
+                    f"junction cast {walk_node.name} targets {target}, not the compute dtype {compute_dtype}",
+                    None,
+                )
+
+    # A softmax dtype override must agree with the compute dtype; scores
+    # rounded in a narrower dtype before an fp32 softmax decline (measured
+    # SQNR 59.3/41.6 dB for fp16/bf16 post-matmul upcasts vs SDPA).
+    override: Any = chain.softmax_node.kwargs.get("dtype")
+    if override is None and len(chain.softmax_node.args) > 2:
+        override = chain.softmax_node.args[2]
+    if override is not None:
+        if not isinstance(override, torch.dtype):
+            return "softmax dtype argument is not a static dtype", None
+        if override != compute_dtype:
+            return (
+                f"softmax dtype override {override} differs from compute dtype {compute_dtype}: "
+                "scores are rounded before the softmax upcast",
+                None,
+            )
+    for meta_node, label in ((chain.softmax_node, "softmax"), (chain.qk_matmul, "scores matmul")):
+        meta_dtype = _node_dtype(meta_node)
+        if meta_dtype is not None and meta_dtype != compute_dtype:
+            return f"{label} dtype {meta_dtype} differs from compute dtype {compute_dtype}", None
+
+    if compute_dtype == torch.float64:
+        return "chain explicitly computes in torch.float64, outside the measured fp32 SDPA parity set", None
+    if compute_dtype != torch.float32:
+        if q_targets or k_targets:
+            return (
+                f"upcast mismatch: chain explicitly computes in {compute_dtype} while "
+                "the measured SDPA parity set is fp32 compute",
+                None,
+            )
+        return (
+            f"upcast mismatch: no-cast {compute_dtype} chain computes and rounds in {compute_dtype} while "
+            "SDPA kernels upcast fp16/bf16 softmax internally to fp32 (measured SQNR 58.9 dB fp16 / "
+            "40.6 dB bf16 for no-cast chains vs 69.4/51.4 dB for explicit fp32-upcast chains)",
+            None,
+        )
+
+    # V dtype and the softmax->AV cast interface define the output dtype.
+    v_dtype_decl, reason = _single_target(v_targets, "V")
+    if reason is not None:
+        return reason, None
+    v_dtype = _node_dtype(chain.v_operand) or v_dtype_decl or _node_dtype(v_core)
+    if v_dtype is None:
+        return "V dtype unknown (dtype unknown: no cast and no dtype metadata for the V operand)", None
+    attn_targets: list[torch.dtype] = []
+    for cast_node in chain.attn_cast_nodes:
+        cast_dtype = _cast_target_dtype(cast_node) or _node_dtype(cast_node)
+        if cast_dtype is None:
+            return f"attn cast {cast_node.name} dtype unknown (dtype unknown)", None
+        attn_targets.append(cast_dtype)
+    if len(set(attn_targets)) > 1:
+        return "lossy cast chain between the softmax and the AV matmul targets multiple dtypes", None
+    attn_dtype = attn_targets[0] if attn_targets else compute_dtype
+    if attn_dtype != v_dtype:
+        return f"attn dtype {attn_dtype} != V dtype {v_dtype} at the AV matmul", None
+
+    # Mask routing.
+    if chain.mask_info is None:
+        return "no mask application found on the scores path", None
+    mask_kind = str(chain.mask_info[0])
+    mask_node: fx.Node
+    mask_keep_when_true = True
+    mask_cast_to_compute = False
+    if mask_kind == "where":
+        _kind, _node, condition, filler, keep_when_true = chain.mask_info
+        if not isinstance(condition, fx.Node):
+            return "where condition is not a tensor node", None
+        cond_dtype = _cast_target_dtype(condition) or _node_dtype(condition)
+        if cond_dtype is None:
+            return "where condition dtype unknown (dtype unknown); an SDPA bool mask requires bool", None
+        if cond_dtype != torch.bool:
+            return f"where condition dtype {cond_dtype} is not bool, so it cannot route to an SDPA bool mask", None
+        if not _where_filler_is_neg_inf(gm, filler):
+            filler_name = filler.name if isinstance(filler, fx.Node) else repr(filler)
+            return (
+                f"where filler {filler_name} is not provably -inf: a finite filler changes "
+                "all-masked-row semantics (eager uniform vs SDPA zero row)",
+                None,
+            )
+        mask_node = condition
+        mask_keep_when_true = bool(keep_when_true)
+    else:
+        _kind, _node, additive = chain.mask_info
+        if not isinstance(additive, fx.Node):
+            return "additive mask operand is not a tensor node (a scalar addend is not an SDPA mask)", None
+        mask_dtype = _node_dtype(additive)
+        if mask_dtype is None:
+            _core, cast_list = _cast_chain(additive)
+            cast_targets = [_cast_target_dtype(c) or _node_dtype(c) for c in cast_list]
+            if cast_list and all(t == compute_dtype for t in cast_targets):
+                mask_dtype = compute_dtype
+            else:
+                return "additive mask dtype unknown (dtype unknown)", None
+        if mask_dtype == torch.bool:
+            return "additive mask dtype torch.bool cannot route to a float SDPA mask", None
+        if mask_dtype != compute_dtype:
+            if mask_dtype in (torch.float16, torch.bfloat16):
+                mask_cast_to_compute = True
+            else:
+                return (
+                    f"additive mask dtype {mask_dtype} does not match SDPA compute dtype "
+                    f"{compute_dtype} and is not a lossless widening to it",
+                    None,
+                )
+        mask_node = additive
+
+    # Scale accounting: Q/K peel factors and below-mask walk factors fold
+    # into the SDPA scale; above-mask factors additionally scale an
+    # additive mask (SDPA adds its mask after scaling the scores).
+    concrete_e = _concrete_last_dim(q_core) or _concrete_last_dim(k_core)
+    cores = (q_core, k_core)
+
+    def _factor_for(node: fx.Node, side: int) -> tuple[tuple[str, float] | None, str | None]:
+        other = node.args[1 - side]
+        op = _idiom_op_name(node)
+        if _is_idiom_scalar(other):
+            value = float(other)
+            if op == "mul":
+                return ("explicit", value), None
+            if value == 0.0:
+                return None, f"scale division by zero at {node.name}"
+            return ("explicit", 1.0 / value), None
+        if isinstance(other, fx.Node):
+            if op == "mul" and _is_inverse_sqrt_last_dim(other, cores):
+                return ("default", 1.0), None
+            if op in ("div", "truediv") and _is_sqrt_of_last_dim(other, cores):
+                return ("default", 1.0), None
+            return None, f"scale operand {other.name} is a computed tensor, not a scalar constant"
+        return None, "scale operand is neither a scalar constant nor a tensor node"
+
+    below_factors: list[tuple[str, float]] = []
+    above_factors: list[tuple[str, float]] = []
+    for peel_scale in (q_scale, k_scale):
+        if peel_scale is not None:
+            below_factors.append(("explicit", peel_scale))
+    for scale_node, above_mask, side in chain.scale_layers:
+        factor, reason = _factor_for(scale_node, side)
+        if reason is not None or factor is None:
+            return reason or f"scale layer {scale_node.name} is not resolvable", None
+        (above_factors if above_mask else below_factors).append(factor)
+    scale_value, reason = _combine_scale_factors(below_factors + above_factors, concrete_e)
+    if reason is not None:
+        return reason, None
+    if scale_value is not None and (not math.isfinite(scale_value) or scale_value <= 0):
+        return f"scale factor {scale_value!r} is not finite and positive with a mask present", None
+    above_scale_value: float | None = None
+    if above_factors:
+        # No combine-failure case here: a failure needs a default factor
+        # mixed with an explicit one at unknown ``concrete_e``, and the
+        # total combine above (a superset of these factors) already
+        # returned that same reason.
+        above_value, _above_reason = _combine_scale_factors(above_factors, concrete_e)
+        if above_value is not None and (not math.isfinite(above_value) or above_value <= 0):
+            return f"above-mask scale factor {above_value!r} is not finite and positive with a mask present", None
+        if mask_kind == "add":
+            if above_value is None:
+                if concrete_e is None:
+                    return "above-mask scale is 1/sqrt(E) but the head dim is not concrete", None
+                above_value = 1.0 / math.sqrt(concrete_e)
+            above_scale_value = above_value
+
+    # Operand shapes must prove SDPA head compatibility (expanded KV, no
+    # enable_gqa): trailing (heads, seq, dim) concrete and matching.
+    shapes = (_node_shape(q_core), _node_shape(k_core), _node_shape(v_core))
+    if any(shape is None for shape in shapes):
+        return "operand shape unknown (no concrete shape metadata) for Q/K/V", None
+    q_shape, k_shape, v_shape = (shape for shape in shapes if shape is not None)
+    if min(len(q_shape), len(k_shape), len(v_shape)) < 3:
+        return "operand ranks differ from the (..., heads, seq, dim) SDPA form", None
+    trailing = (q_shape[-3:], k_shape[-3:], v_shape[-3:])
+    if any(type(dim) is not int for dims in trailing for dim in dims):
+        return "head/seq/head-dim shape is not concrete for Q/K/V", None
+    (q_heads, _q_len, q_dim), (k_heads, k_len, k_dim), (v_heads, v_len, _v_dim) = trailing
+    if q_dim != k_dim:
+        return f"Q/K head dims differ ({q_dim} vs {k_dim})", None
+    if not (q_heads == k_heads == v_heads):
+        return (
+            f"head counts differ (Q {q_heads}, K {k_heads}, V {v_heads}); the chain carries "
+            "materialized (expanded/repeat_interleave) KV so enable_gqa is not used",
+            None,
+        )
+    if k_len != v_len:
+        return f"K/V seq lens differ ({k_len} vs {v_len})", None
+    mask_shape = _node_shape(mask_node)
+    if mask_shape is None:
+        return "mask shape unknown (no concrete shape metadata)", None
+    # Reversed mask dims align to (S, L) first, then heads, then batch.
+    scores_trailing = (k_shape[-2], q_shape[-2])
+    for offset, dim in enumerate(reversed(mask_shape)):
+        if offset < 2:
+            target = scores_trailing[offset]
+        else:
+            # Offset 2 aligns with q's heads dim, offset 3 with batch, etc:
+            # from the right of q_shape that is (offset + 1) positions back.
+            q_from_right = offset + 1
+            target = q_shape[-q_from_right] if q_from_right <= len(q_shape) else 1
+        if type(dim) is int and type(target) is int and dim not in (1, target):
+            return f"mask shape {mask_shape} is not broadcastable to the scores shape", None
+
+    # Single-consumer gate over the deletable chain sequence.
+    sequence = [
+        chain.qk_matmul,
+        *chain.walk_nodes,
+        chain.softmax_node,
+        *chain.attn_cast_nodes,
+        chain.av_matmul,
+    ]
+    allowed: dict[int, frozenset[int]] = {}
+    for index, seq_node in enumerate(sequence[:-1]):
+        allowed[id(seq_node)] = frozenset({id(sequence[index + 1])})
+    if chain.k_transpose_node is not None:
+        allowed[id(chain.k_transpose_node)] = frozenset({id(chain.qk_matmul)})
+    gated = [n for n in sequence[:-1]] + ([chain.k_transpose_node] if chain.k_transpose_node else [])
+    # A where filler built from a scores node (``full_like(scores, -inf)``)
+    # legitimately consumes that node alongside the mask layer; filler
+    # construction nodes are chain-internal consumers, not outside ones.
+    filler_ids: set[int] = set()
+    if mask_kind == "where" and isinstance(chain.mask_info[3], fx.Node):
+        stack: list[Any] = [chain.mask_info[3]]
+        while stack and len(filler_ids) < 128:
+            item = stack.pop()
+            if isinstance(item, fx.Node):
+                if id(item) in filler_ids:
+                    continue
+                filler_ids.add(id(item))
+                stack.extend(item.args)
+            elif isinstance(item, (list, tuple)):
+                stack.extend(item)
+    for seq_node in gated:
+        extra = [
+            u
+            for u in _rope_blocking_users(seq_node)
+            if id(u) not in allowed.get(id(seq_node), frozenset()) and id(u) not in filler_ids
+        ]
+        if extra:
+            return (
+                f"intermediate node {seq_node.name} has consumers outside the eager-attention "
+                "chain; rewriting would fork its semantics",
+                None,
+            )
+        if _idiom_op_name(seq_node).split(".")[0] in ("dropout", "alpha_dropout"):
+            return f"dropout node {seq_node.name} in the eager-attention chain", None
+
+    return None, _EagerSDPAPlan(
+        compute_dtype=compute_dtype,
+        v_dtype=v_dtype,
+        q_core=q_core,
+        k_core=k_core,
+        v_core=v_core,
+        q_feed=_leading_scalar_stripped_operand(chain.q_operand),
+        k_feed=_leading_scalar_stripped_operand(chain.k_operand),
+        v_feed=chain.v_operand,
+        mask_kind=mask_kind,
+        mask_node=mask_node,
+        mask_keep_when_true=mask_keep_when_true,
+        mask_cast_to_compute=mask_cast_to_compute,
+        scale_value=scale_value,
+        above_scale_value=above_scale_value,
+    )
+
+
+def _try_rewrite_eager_attention_to_sdpa(
+    gm: fx.GraphModule,
+    discoveries: dict[str, str] | None = None,
+) -> tuple[list[RewriteEvent], list[RewriteEvent]]:
+    """Rewrite complete eager-attention chains to functional SDPA nodes.
+
+    Returns ``(rewrite_events, decline_events)``. Rewritten chains become
+    one ``F.scaled_dot_product_attention`` call (plus explicit dtype casts
+    where the chain's fp32 compute requires them) between the AV matmul's
+    position and its consumers; the materialized K/V tensors feed SDPA
+    directly as-written (expand or repeat_interleave forms alike, so no
+    repeat count is interpreted), ``enable_gqa`` stays off and head counts
+    match by construction. SDPA operands are the as-written Q/K/V operands (minus
+    leading scalar scale layers on Q/K) cast to the compute dtype, never
+    the peeled cores, so operand cast chains keep their rounding exactly.
+    Declined chains stay untouched and recorded, keeping their slice-1
+    diagnostic.
+    """
+    disc = discoveries if discoveries is not None else {}
+    events: list[RewriteEvent] = []
+    declines: list[RewriteEvent] = []
+    plans: list[tuple[_EagerAttentionChain, _EagerSDPAPlan]] = []
+    for chain in _find_eager_attention_chains(list(gm.graph.nodes)):
+        reason, plan = _evaluate_eager_attention_chain(gm, chain)
+        if reason is not None or plan is None:
+            declines.append(
+                RewriteEvent(
+                    phase="structural_attention",
+                    rule_name=_EAGER_SDPA_DECLINE_RULE,
+                    description=(
+                        f"Declined eager-attention SDPA rewrite at {chain.av_matmul.name}: {reason}; "
+                        "graph unchanged"
+                    ),
+                    target_nodes=(chain.av_matmul.name,),
+                )
+            )
+            continue
+        plans.append((chain, plan))
+
+    rewrote = False
+    for chain, plan in plans:
+        av = chain.av_matmul
+
+        def _cast_to(node: fx.Node, dtype: torch.dtype) -> fx.Node:
+            if _node_dtype(node) == dtype:
+                return node
+            return gm.graph.call_function(
+                torch.ops.aten._to_copy.default, (node,), {"dtype": dtype}
+            )
+
+        with gm.graph.inserting_before(av):
+            # Cast the as-written operands (not the peeled cores) to the
+            # compute dtype: the widening is exact, so any rounding in the
+            # operand cast chains (e.g. a V downcast at the AV matmul) is
+            # preserved bit-for-bit before SDPA sees the tensor.
+            q_feed = _cast_to(plan.q_feed, plan.compute_dtype)
+            k_feed = _cast_to(plan.k_feed, plan.compute_dtype)
+            v_feed = _cast_to(plan.v_feed, plan.compute_dtype)
+            if plan.mask_kind == "where":
+                if plan.mask_keep_when_true:
+                    mask_feed: fx.Node = plan.mask_node
+                else:
+                    mask_feed = gm.graph.call_function(
+                        torch.ops.aten.logical_not.default, (plan.mask_node,)
+                    )
+            else:
+                mask_feed = plan.mask_node
+                if plan.mask_cast_to_compute:
+                    mask_feed = gm.graph.call_function(
+                        torch.ops.aten._to_copy.default,
+                        (mask_feed,),
+                        {"dtype": plan.compute_dtype},
+                    )
+                if plan.above_scale_value is not None and plan.above_scale_value != 1.0:
+                    mask_feed = gm.graph.call_function(
+                        torch.ops.aten.mul.Tensor, (mask_feed, plan.above_scale_value)
+                    )
+            sdpa_kwargs: dict[str, Any] = {"attn_mask": mask_feed}
+            if plan.scale_value is not None:
+                sdpa_kwargs["scale"] = plan.scale_value
+            sdpa_node = gm.graph.call_function(
+                F.scaled_dot_product_attention,
+                (q_feed, k_feed, v_feed),
+                sdpa_kwargs,
+            )
+            terminal: fx.Node = sdpa_node
+            if plan.v_dtype != plan.compute_dtype:
+                terminal = gm.graph.call_function(
+                    torch.ops.aten._to_copy.default,
+                    (sdpa_node,),
+                    {"dtype": plan.v_dtype},
+                )
+        # AV metadata copied as a starting point; harmless if stale, since
+        # simplify re-propagates metadata after Phase 1A.
+        sdpa_node.meta.update(av.meta)
+        if terminal is not sdpa_node:
+            terminal.meta.update(av.meta)
+        carried = tuple(
+            lineage
+            for src in (
+                chain.qk_matmul,
+                *chain.walk_nodes,
+                chain.softmax_node,
+                *chain.attn_cast_nodes,
+                av,
+            )
+            if (lineage := src.meta.get("markat_lineage")) is not None
+        )
+        av.replace_all_uses_with(terminal)
+        # Leaf assert users (export metadata asserts) would otherwise keep
+        # the dead eager chain alive past dead-code elimination.
+        for src in (
+            chain.qk_matmul,
+            *chain.walk_nodes,
+            chain.softmax_node,
+            *chain.attn_cast_nodes,
+            av,
+        ):
+            for user in list(src.users):
+                if _is_assert_node(user) and not user.users:
+                    gm.graph.erase_node(user)
+        scale_desc = "default 1/sqrt(E)" if plan.scale_value is None else f"{plan.scale_value:g}"
+        disc[av.name] = (
+            f"Eager GQA attention -> SDPA (compute={plan.compute_dtype}, "
+            f"mask={plan.mask_kind}, scale={scale_desc})"
+        )
+        events.append(
+            RewriteEvent(
+                phase="structural_attention",
+                rule_name=_EAGER_SDPA_REWRITE_RULE,
+                description=(
+                    f"Rewrote eager-attention chain at {av.name} -> "
+                    f"F.scaled_dot_product_attention (compute={plan.compute_dtype}, "
+                    f"mask={plan.mask_kind}, scale={scale_desc}); materialized KV fed "
+                    "directly as-written (enable_gqa=False)"
+                ),
+                target_nodes=(terminal.name,),
+                carried_lineage=carried,
+            )
+        )
+        rewrote = True
+
+    if rewrote:
+        gm.graph.eliminate_dead_code()
+        gm.recompile()
+    return events, declines
+
+
 #: MKT-1325 slice 2a: decomposed RMSNorm -> fused ``F.rms_norm`` recognizer.
 _RMSNORM_REWRITE_RULE = "decomposed_rmsnorm_to_fused_rms_norm"
 _RMSNORM_DECLINE_RULE = "rmsnorm_recognizer_declined"
@@ -2223,6 +3538,11 @@ def run_structural_specialization(
         events.extend(_try_specialize_mha(gm, config, observed_masks, disc))
         events.extend(_try_specialize_functional_sdpa(gm, config, observed_masks, disc))
         events.extend(_try_specialize_decomposed_baddbmm_attention(gm, config, observed_masks, disc))
+        # MKT-1336 slice 2c: lower complete eager-attention chains to SDPA
+        # after the attention specializers above, before diagnostics so
+        # rewritten chains go silent. Declines ride with the diagnostics.
+        eager_events, eager_declines = _try_rewrite_eager_attention_to_sdpa(gm, disc)
+        events.extend(eager_events)
         # MKT-1325 slice 2a: lower decomposed RMSNorm chains the attention
         # specializers do not touch, before diagnostics so rewritten chains
         # go silent. Declines ride with the diagnostics (they rewrote
@@ -2234,12 +3554,24 @@ def run_structural_specialization(
         # rewritten groups go silent; declines ride with the diagnostics).
         rope_events, rope_declines = _try_rewrite_rope_slice_writes(gm, disc)
         events.extend(rope_events)
+        # MKT-1340: lower chunk-spelling rotate-half RoPE completions to
+        # computed-halves cat form with the same placement contract as the
+        # slice-write recognizer (before diagnostics, so rewritten
+        # completions go silent; declines ride with the diagnostics).
+        chunk_rope_events, chunk_rope_declines = _try_rewrite_rope_chunk_cat(gm, disc)
+        events.extend(chunk_rope_events)
         # MKT-1320 slice 1: whatever the specializers left behind that matches
         # a known unlowered idiom gets one diagnostic event per idiom. Kept
         # out of `events` so a diagnostics-only run does not trigger the
         # dead-code cleanup below on the strength of events that rewrote
         # nothing.
-        diagnostic_events = [*rms_declines, *rope_declines, *_diagnose_unlowered_idioms(gm)]
+        diagnostic_events = [
+            *eager_declines,
+            *rms_declines,
+            *rope_declines,
+            *chunk_rope_declines,
+            *_diagnose_unlowered_idioms(gm),
+        ]
 
     events.extend(_try_specialize_structured_weights(gm, config, disc))
 

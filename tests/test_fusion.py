@@ -15,7 +15,12 @@ import torch.nn.functional as F
 
 import markat
 from markat.backends.profiles import TargetBackendProfile
-from markat.config import AlgebraicConfig, QuantizationConfig, SimplificationConfig
+from markat.config import (
+    AlgebraicConfig,
+    QuantizationConfig,
+    SimplificationConfig,
+    StructuralConfig,
+)
 from markat.frontend.ingest import ingest_model
 from markat.frontend.metadata import propagate_metadata
 from markat.passes.fusion import (
@@ -590,6 +595,139 @@ def test_simplify_without_algebraic_resynthesizes_addmm() -> None:
         actual2 = gm2(sample)
     actual2_tensor = actual2[0] if isinstance(actual2, tuple) else actual2
     assert float((actual2_tensor - ref2).abs().max()) <= 1e-6
+
+
+def test_simplify_contiguous_weight_addmm_without_algebraic() -> None:
+    # MKT-1337: contiguous(t(w)) weights (real export/auto spelling) must
+    # resynthesize on the structural site too, not only when the algebraic
+    # pipeline's CSE happens to erase the contiguous node first. With the
+    # algebraic pipeline and attention specialization off, no earlier pass
+    # masks the wrapper: before the fix this recorded one decline and
+    # materialized zero Linears.
+    torch.manual_seed(1405)
+
+    class ContiguousWeights(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.gate_w = nn.Parameter(torch.randn(16, 8))
+            self.gate_b = nn.Parameter(torch.randn(16))
+            self.up_w = nn.Parameter(torch.randn(16, 8))
+            self.up_b = nn.Parameter(torch.randn(16))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            gate = torch.addmm(self.gate_b, x, self.gate_w.t().contiguous())
+            up = torch.mm(x, self.up_w.t().contiguous()) + self.up_b
+            return F.silu(gate) * up
+
+    model = ContiguousWeights().eval()
+    x = torch.randn(4, 8)
+    with torch.no_grad():
+        ref = model(x)
+    config = SimplificationConfig(
+        frontend="export",
+        algebraic=AlgebraicConfig(enabled=False),
+        structural=StructuralConfig(
+            enabled=True,
+            specialize_attention=False,
+            enable_block_diagonal_linear=False,
+            enable_low_rank_svd=False,
+        ),
+        quantization=QuantizationConfig(enabled=False),
+    )
+    gm, report = markat.simplify(model, example_inputs=(x,), config=config)
+
+    declines = [e for e in report.rewrites if e.rule_name == "linear_resynthesis_declined"]
+    assert declines == []
+    targets = [str(n.target) for n in gm.graph.nodes if n.op == "call_module"]
+    assert len(targets) == 2
+    assert all(type(gm.get_submodule(t)) is nn.Linear for t in targets)
+    with torch.no_grad():
+        actual = gm(x)
+    actual_tensor = actual[0] if isinstance(actual, tuple) else actual
+    assert float((actual_tensor - ref).abs().max()) <= 1e-6
+
+
+def test_simplify_records_resynthesis_skipped_when_consumers_disabled() -> None:
+    # MKT-1337: with horizontal fusion, structural specialization, and
+    # quantization all disabled, resynthesis is gate-kept; the report now
+    # records the skip instead of silently showing zero resynthesis events
+    # on a graph still full of addmm nodes.
+    torch.manual_seed(1406)
+
+    class SwiGLU(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.gate = nn.Linear(8, 16)
+            self.up = nn.Linear(8, 16)
+            self.down = nn.Linear(16, 8)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.down(F.silu(self.gate(x)) * self.up(x))
+
+    model = SwiGLU().eval()
+    x = torch.randn(4, 8)
+    with torch.no_grad():
+        ref = model(x)
+    decomposed = torch.export.export(model, (x,)).run_decompositions().module()
+    config = SimplificationConfig(
+        algebraic=AlgebraicConfig(enabled=True, enable_horizontal_fusion=False),
+        structural=StructuralConfig(enabled=False),
+        quantization=QuantizationConfig(enabled=False),
+    )
+    gm, report = markat.simplify(decomposed, example_inputs=(x,), config=config)
+
+    skipped = [e for e in report.rewrites if e.rule_name == "linear_resynthesis_skipped"]
+    assert len(skipped) == 1
+    assert "Skipped linear resynthesis" in skipped[0].description
+    assert any(
+        node.op == "call_function" and node.target == torch.ops.aten.addmm.default
+        for node in gm.graph.nodes
+    )
+    with torch.no_grad():
+        actual = gm(x)
+    actual_tensor = actual[0] if isinstance(actual, tuple) else actual
+    assert float((actual_tensor - ref).abs().max()) <= 1e-6
+
+
+def test_simplify_records_resynthesis_skipped_when_algebraic_disabled() -> None:
+    # Fix round 1: pin the second skipped-diagnostic site directly --
+    # algebraic pipeline off with structural and quantization also off
+    # must record the same attributable skip, graph unchanged.
+    torch.manual_seed(1409)
+
+    class SwiGLU(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.gate = nn.Linear(8, 16)
+            self.up = nn.Linear(8, 16)
+            self.down = nn.Linear(16, 8)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.down(F.silu(self.gate(x)) * self.up(x))
+
+    model = SwiGLU().eval()
+    x = torch.randn(4, 8)
+    with torch.no_grad():
+        ref = model(x)
+    decomposed = torch.export.export(model, (x,)).run_decompositions().module()
+    config = SimplificationConfig(
+        algebraic=AlgebraicConfig(enabled=False),
+        structural=StructuralConfig(enabled=False),
+        quantization=QuantizationConfig(enabled=False),
+    )
+    gm, report = markat.simplify(decomposed, example_inputs=(x,), config=config)
+
+    skipped = [e for e in report.rewrites if e.rule_name == "linear_resynthesis_skipped"]
+    assert len(skipped) == 1
+    assert "Skipped linear resynthesis" in skipped[0].description
+    assert any(
+        node.op == "call_function" and node.target == torch.ops.aten.addmm.default
+        for node in gm.graph.nodes
+    )
+    with torch.no_grad():
+        actual = gm(x)
+    actual_tensor = actual[0] if isinstance(actual, tuple) else actual
+    assert float((actual_tensor - ref).abs().max()) <= 1e-6
 
 
 def test_functional_linear_direct_tensor_weights_fuse() -> None:

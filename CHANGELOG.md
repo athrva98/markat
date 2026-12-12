@@ -7,6 +7,181 @@ All notable changes to Markat are documented here. This project follows
 ## [Unreleased]
 
 ### Added
+- MKT-1340 (#255 extensions): repeat_interleave KV + chunk-spelling RoPE.
+  Census (torch 2.13, auto + export ingests): pure
+  ``k.repeat_interleave(n_rep, dim=1)`` eager GQA chains counted 0 (the
+  expand-only evidence helper missed them; a mixed repeat_interleave-K /
+  expand-V chain already counted via the V side), and chunk rotate-half
+  RoPE counted 0 on both frontends while the native slice-cat form
+  counted 1. The shared detector helpers now treat ``repeat_interleave``
+  as kv materialization exactly like ``expand`` (the shared eager finder
+  counts and the MKT-1336 SDPA recognizer rewrites, with the same
+  completeness discipline: partial chains stay silent, gated chains
+  decline recorded and keep their diagnostic), and the RoPE cat finder
+  (``_find_rope_cat_completions``, shared by detector and recognizer)
+  accepts ``getitem(chunk(x, 2))`` / canonicalized-``split`` part pairs
+  alongside slice operands -- simplify canonicalizes chunk to
+  ``split(x, (h, h), dim)`` before the structural phase, so both
+  spellings are matched by the one helper. SDPA parity was measured
+  before rewriting: feeding the as-written repeat_interleave K/V and
+  ``enable_gqa=True`` with unexpanded K/V measure identically (fp32
+  142.6/130.1 dB small/chunked, fp16 70.4/69.6 dB, bf16 52.8/51.8 dB,
+  all clearing the MKT-1336 pins 115/62/46 dB), so the rewrite feeds the
+  tensors as-written like the expand form and ``enable_gqa`` stays off
+  -- no repeat count/dim is ever interpreted. Chunk-cat RoPE completions
+  rewrite directly to the computed-halves cat
+  ``cat([x1*c1 - x2*s1, x2*c2 + x1*s2], dim=-1)`` (the MKT-1329 output
+  form, with chunk parts reused as-written and cos/sin halves as
+  ``narrow``\\ s) rather than normalizing chunk to slices, which would
+  land on the native cat form that stays diagnosed; the reassociation
+  is bitwise exact (``torch.equal``, exported ONNX ORT-exact), and
+  declines -- reversed cat order, multi-consumer intermediates, dtype
+  or shape proof failures (odd last dims, unprovable tiling) -- are
+  recorded and keep the diagnostic. Rewritten forms are silent, native
+  slice-cat counts are unchanged, and all MKT-1320/1329/1336 pins stay
+  green.
+- MKT-1342: e-graph firing census on decomposed graphs + ATen elementwise
+  lift. Census (6-block transformer fixture, 366 call nodes decomposed):
+  on the FX-traced form `div_const_to_mul_recip` matched 20x/7 fired and
+  `absorb_scale_into_matmul` 18x/6, but on raw/decomposed export both
+  matched 0 times because `aten.add.Tensor`/`aten.mul.Tensor`/
+  `aten.div.Tensor` resolved to no registry descriptor and every residual
+  add, SwiGLU mul and attention-scale div was an opaque leaf (category
+  (a)/(d) lift failure, not the cost gate: the gate passed on every form).
+  The Tensor/Scalar ATen overloads of add/sub/mul/div plus `neg.default`
+  now join the existing liftable elementwise descriptors (reviewed
+  liftable name set unchanged, in-place overloads still unregistered);
+  the lifting gate validates add/sub `alpha` as numeric 1 and keeps
+  rounding-mode/unknown-kwarg forms opaque. After: raw-export lift
+  coverage 108/174 -> 138/174 with div/absorb firing 20x/7 and 30x/6 and
+  `layout_pushdown_reshape_mul` 36x/6; decomposed 222/366 -> 258/366 with
+  div 20x/7 and pushdown 54x/12 (absorb stays blocked there by the
+  still-opaque `aten.addmm`, the next-ranked census item). Linear
+  resynthesis naming now falls back to the bias-path/stack owning-module
+  identity when an e-graph splice folds the weight into a
+  `_folded_const_N` buffer, so a rebuilt head keeps its name and its
+  default precision protection. No rule or threshold changes; corpus
+  manifests unchanged (full corpus file green in both engines).
+- MKT-1341 (profiling slice 1): per-pass cost attribution in the simplify
+  report. `SimplificationReport.cost_attribution` records, per pipeline
+  phase, exact deterministic counters: graph nodes scanned per pass
+  invocation (repeated whole-graph scans count repeatedly), rewrite events
+  tallied by rule, and phase sub-counters -- e-graph saturation iterations
+  performed and e-class/e-node counts at saturation (both engines count
+  iterations; the Rust bridge steps saturation so the count is exact),
+  planner layers/scheme slots/candidate attempts/evals/forward evals/
+  failures and guardrail rounds, block-template deepcopy graph clones, and
+  hoister deepcopy count/elements plus fidelity-rollout forwards on
+  `LoopHoistReport`. Wall-clock seconds per phase are recorded only when
+  `SimplificationConfig.record_phase_wall_time=True` (default off, never
+  asserted). Additive fields only: emitted graphs, rewrite events, and
+  decisions are unchanged, and default-constructed reports compare equal
+  to pre-change reports.
+- MKT-1337 (#254 slice 4): addmm/mm resynthesis for the remaining real
+  graph forms. Census (torch 2.13, real `torch.export` raw/decomposed,
+  `make_fx`, and markat `auto`/`export` ingests, not only
+  `run_decompositions` fixtures): undecomposed export emits
+  `aten.linear` (already converted), decomposed export emits
+  `aten.addmm(bias, x, permute(w))` with beta/alpha as kwargs, a module
+  written with explicit `torch.addmm(..., beta=, alpha=)` keeps kwargs,
+  tensor-scalar beta/alpha cannot survive `torch.export` (guard error)
+  and `make_fx` folds them to float kwargs, no markat frontend emits
+  direct tensor weight args (export/`make_fx` lift initializers to
+  `get_attr`; TorchScript constants become buffers), and positional
+  beta/alpha cannot come from eager/export/make_fx (keyword-only ATen
+  schema) -- five-positional graphs are hand-built/other-builder FX
+  that cannot execute until resynthesized. The forms that returned
+  "addmm resynthesis 0" were the layout-copy wrappers: the `auto`
+  tracer and raw export emit `contiguous(t(w))` / method
+  `contiguous`/`t`/`permute` weights and decomposition lowers
+  `contiguous` to `clone(permute(w), memory_format=contiguous_format)`;
+  all declined as unsupported weight forms at the resynthesis function
+  and on the non-algebraic simplify site (the algebraic pipeline's CSE
+  masked some of them by erasing the copy first). Resynthesis now
+  unwraps one contiguous/clone node (contiguous format only) around
+  the weight transform -- shared wrappers keep the base `get_attr`
+  live under the sole-user closure, so no owner module is rebound --
+  accepts the method `permute` spelling, parses positional beta/alpha
+  (exactly 3 or 5 arguments; non-bool numeric == 1 checks identical,
+  so positional beta=0 still declines with a recorded reason) plus
+  literal tensor scales equal to 1, and materializes direct tensor
+  initializer weights/biases only when owning-module identity survives
+  (`orig_module_name`/`nn_module_stack` meta or a `*.bias` get_attr
+  path, which also names the rebuilt module); an identity-less direct
+  weight declines with a recorded reason because name-based precision
+  protection (`protected_module_patterns`) cannot match a nameless
+  tensor and fusion must not silently absorb it under a generated
+  name. Census also showed the simplifier gate silently skipping
+  resynthesis when horizontal fusion, structural specialization, and
+  quantization are all disabled (0 events, addmm untouched); both
+  simplifier sites now record one `linear_resynthesis_skipped` event
+  naming the disabled consumers. All MKT-1330 guards unchanged
+  (sole-user closure, attention silence for computed operands,
+  recorded declines); converted weights/biases are value-exact
+  copies reachable from `state_dict`, pinned at <=1e-6 with
+  deepcopy/lint round-trips.
+- MKT-1335 (#256 slice 3): ATen-spelling stream recognition + near-miss
+  diagnostic. Census on torch 2.13: the auto/fx frontends emit
+  getitem/select/narrow+squeeze extracts and `call_module` stages, while
+  `torch.export` / ExportedProgram ingest (and the auto frontend's export
+  fallback) emits `aten.select.int` for `images[:, i]`,
+  `aten.narrow.default`/`aten.slice.Tensor` + `aten.squeeze.dim` for the
+  narrow/range forms, and decomposed stages (`aten.conv2d.default`,
+  `aten.group_norm.default`, `aten.relu.default`,
+  `aten.flatten.using_ints`, `aten.linear.default`); the simplifier
+  canonicalizes only flatten before multistream, so the ATen forms reached
+  the zipper unrecognized (0 stream events, Conv x3 retained). The slice
+  helpers and hoist now recognize those spellings with every slice-1/2
+  guard unchanged (mutation window via ATen view aliasing, purity,
+  completeness), hoisted recreation re-emits the original ATen targets,
+  and the zipper admits the ATen stage overloads the existing
+  batch-equivariance guards cover (conv/convolution/transpose-conv,
+  group/layer/RMS norm, linear, elementwise, pools, upsample spellings),
+  with training-mode batch-norm, instance-norm-with-input-stats+running
+  -stats, batch-axis flatten, and `return_indices` pools declined at the
+  argument level. Multi-output `native_*` forms, `.out` overloads,
+  in-place overloads, and `addmm`/`mm` (stream input not arg 0 / no
+  existing guard coverage) stay declined. When nothing batches but
+  near-miss stream structures were declined (unrecognized slice forms,
+  distinct-target clusters, insertion-window/mutation guards, declined
+  ATen stages), one target-less `multistream_diagnostics` event
+  (`near_miss_stream_batching_not_applied`, empty rewrite_id so bisection
+  never collects it) summarizes the reasons in the simplifier report; it
+  never fires when batching succeeds. Layout/plumbing repeats
+  (reshape/view over split pieces) are not stages and never trigger it.
+  Corpus pin moved for `robotics_multicam_stems`: weightless ATen stages
+  (relu, adaptive_avg_pool2d) now batch alongside flatten (+3 nodes and
+  one priced `cat` per stage), and the stems no longer match as block
+  templates.
+- MKT-1336 slice 2c (#255): eager GQA attention -> SDPA lowering. The
+  structural specializer now rewrites a complete eager chain (kv `expand`
+  -> QK^T matmul -> mask application -> softmax -> AV matmul, casts
+  transparent, including the multistream-fused
+  `getitem(split(flatten(cat(expand, expand))))` kv spelling) to one
+  functional `F.scaled_dot_product_attention` node
+  (`eager_attention_to_sdpa`), sharing the slice-1 detector's matcher, so
+  rewritten chains go silent in the diagnostic and declined chains keep it
+  plus a recorded `eager_attention_to_sdpa_declined` reason. Expanded K/V
+  feed SDPA directly (`enable_gqa` stays off); the chain scale folds into
+  SDPA's `scale` (omitted only when the chain scale is provably
+  `1/sqrt(E)`), with above-mask scales additionally applied to an additive
+  mask. Bool `where` masks route directly (inverted polarity via
+  `logical_not`); a finite `where` filler declines because SDPA bool masks
+  change all-masked-row semantics (eager uniform vs SDPA zero row).
+  Numerics were measured before rewriting (torch 2.13 CPU, eager reference
+  vs the fp32-preserved SDPA construction, GQA shapes incl. chunked
+  L=50/S=241): fp32 SQNR ~130 dB, fp16-with-fp32-upcast ~69-71 dB,
+  bf16-with-fp32-upcast ~51-53 dB, stable across input scales; test pins
+  sit below those measurements (115/62/46 dB). The rewrite therefore only
+  fires when the chain computes in fp32 from the Q/K operands onward
+  (explicit `.float()` upcasts or native fp32, with V cast to fp32 and the
+  output cast back to the AV dtype); no-cast fp16/bf16 chains decline
+  (measured 58.9/40.6 dB against native SDPA because SDPA kernels upcast
+  the softmax internally), as do post-matmul softmax upcasts, non-fp32
+  compute, tensor/negative/zero scales, multi-consumer intermediates,
+  dropout between softmax and AV, and unprovable mask/dtype/shape
+  metadata. Rewritten graphs export through dynamo with ORT parity pinned
+  against the eager original.
 - MKT-1329 slice 2b: RoPE slice-write elimination. The structural
   specializer now rewrites paired computed slice-writes into a fresh
   destination (complementary last-dim halves, or interleaved even/odd
@@ -177,6 +352,32 @@ All notable changes to Markat are documented here. This project follows
   non-constant DiT INT8 cache pin (589,824 bytes) is unaffected. Promotion
   declines conservatively on structural mismatch and when it would leave
   the scene encoder with no outputs.
+- MKT-1334 (#257 slice 3): post-split boundary dedupe by producer
+  expression. After constant dedupe (MKT-1322), cuts whose scene producers
+  are the same pure expression on the same leaf nodes collapse to one
+  scene output: producers are hashed by recursive structural key (op
+  target, argument subkeys with float sign bits, placeholders by node
+  identity, `get_attr` by target name), restricted to a pure-op whitelist
+  (any impure/RNG, mutating, or `call_module` node in the tree disqualifies
+  it), with the MKT-1322 step-mutation guard (scene-view expanded), a
+  scene-side mutation guard over the whole producer tree, and byte
+  agreement of the materialized example tensors as defense in depth.
+  Census on the plausible real forms (folded and unfolded producers):
+  identical `cos(position_ids * freqs)` trees on a shared placeholder and
+  duplicated ones-like/comparison masks survive scene CSE as two boundary
+  tensors each (CSE merges producers but the cut-set precedes it) and were
+  missed by constant-only dedupe; distinct equal-valued buffers feeding
+  input-independent compute were already collapsed by bytes, while the
+  same buffers multiplied by an input stay separate by design (`get_attr`
+  identity is the target name). Measured: shared-input rope pair 4 -> 3,
+  shared-buffer rope + mask pairs 6 -> 4, mask pairs 5 -> 3, and a mixed
+  constant+expression boundary 6 -> 4 under one combined
+  `boundary_dedupe` event (then constant promotion 4 -> 3), all with exact
+  (`torch.equal`) hoisted-vs-joint rollout parity under a second scene
+  input; a step-mutated copy, a `rand_like` pair, and identical trees over
+  distinct position placeholders stay unmerged. Promotion (MKT-1328) is
+  unchanged: structural dedupe merges crossed cuts, promotion still only
+  fires on provably input-independent constants.
 - MKT-1301 slice 3: Colab adoption example for a diffusion-policy hoisted
   bundle. New `examples/diffusion_demo.py` (`build_fixture()` /
   `build_model()` / `run_demo()` / `render_summary_table()`) wraps the
@@ -251,6 +452,106 @@ All notable changes to Markat are documented here. This project follows
   structure in CI with measured parity pins.
 
 ### Fixed
+- MKT-1345: re-pin the corpus/example manifests to the planner selections
+  MKT-1338 (FP8 x20 + QDQ-overhead pricing) and MKT-1339 (INT8-static x150
+  rollout-distortion pricing) legitimately produce. Measured changes: the
+  knapsack-stress corpus entry drops 4 INT8 layers to FP16 (qgemm 11 -> 7,
+  Q/DQ 33 -> 21, fidelity 71.354/72.688 dB vs the unchanged 30 dB floors),
+  the SmoothQuant-outlier entry plans FP16 everywhere (Q/DQ 6 -> 0,
+  75.728/66.798 dB vs 25 dB), the VGG-like classifier Gemm leaves INT8
+  (Q/DQ 15 -> 12, 60.757/60.819 dB vs 35 dB), and diffusion_hoist_k8 plans
+  FP16 for denoise_step_film + simplified_linear_2 (135.722/139.215 dB and
+  159.279 dB rollout vs 60 dB). The example smokes follow the same measured
+  selections: the diffusion bundle's scene graph sheds its INT8 Q/DQ pairs
+  (51 -> 41 nodes off / 53 -> 43 int8, cache scales byte-identical), the
+  ResNet-18 demo plans FP32 for all 21 layers (0 INT8, byte ratio
+  0.9993555118119489, SQNR 125.02 dB vs the unchanged 25 dB floor), and the
+  tiny-ViT demo plans 7/8/9 INT8 layers per variant (615,533 / 603,737 /
+  587,246 bytes; SQNRs 35.41/28.92/33.74 dB vs the unchanged 25 dB floor,
+  byte-ratio ceiling 0.6 unchanged). No SQNR/cosine/relative-L2 floor or
+  ceiling moved. The AWQ corpus-outlier scaling pin keeps its +2.0 dB
+  assertion: at production pricing both arms plan FP16 and the delta
+  inverts (71.740 -> 61.993 dB, calibration undisturbed), so both arms use
+  the MKT-1339 forcing idiom and re-measure symmetrically at INT8
+  (28.884445312688758 -> 33.434245322859915 dB, +4.5498 dB).
+- MKT-1343: close the promotion-3 patch-coverage gap in the eager-SDPA
+  finder/evaluator (57 snapshot lines in
+  ``src/markat/structure/specializer.py``). No behaviour change: five
+  branches are removed as provably unreachable under the finder's own
+  invariants -- the scores-input non-node check and the
+  different-matmul check (the walk only descends into Node operands whose
+  scores search returned the detector matmul), the extraction-depth
+  exceeded case (the gated detector search reaches the matmul within 8
+  unwrap levels, inside the walk's 10 steps), the peel post-loop
+  non-node return (every peel path preserves a Node), and the above-mask
+  scale-combine failure return (a failure there is a subset of the total
+  combine just above it, which already returned). Every remaining branch
+  is pinned by behavioral tests in ``tests/test_idiom_diagnostics.py``
+  (real eager modules through simplify asserting decline fragments /
+  rewrite events and output equality, plus manual-graph pins for gates
+  eager fixtures cannot execute); detector and recognizer counts on the
+  existing fixtures are unchanged.
+- MKT-1338: the planner no longer prices FP8 (E4M3) candidates at their
+  in-range isolated distortion or at zero QDQ overhead. FP8 activation
+  scales are calibrated to the observed range, so on an iterative
+  (rollout) consumer whose state drifts outside that range the clipped
+  activations saturate: on the new fixture (residual velocity model,
+  10-step Euler rollout, single-batch calibration) the planner-selected
+  assignment measured 26.6 dB single-step but 13.7 dB over the rollout
+  (measured rollout/single distortion-energy ratios 12.5x FP8-all, 19.5x
+  mixed selection; FP16, which has no calibrated activation clip, 0.58x),
+  yet was selected under the 26 dB floor. FP8 candidate distortions are
+  now priced at 20x isolated distortion (conservative against both
+  measurements; reported SQNR drops by the same 13.0 dB), and the
+  roofline latency prices each scheme's QDQ activation sweeps counted
+  from the exported ONNX census (FP8 Linear: Div/Clip/Cast/Cast/Mul over
+  the input vs FP16's two boundary casts; INT8 dynamic 11 nodes vs
+  weight-only's single folded Gemm). Numerics disclosure: scheme
+  selection changes wherever the 26 dB distortion budget binds --
+  FP8 assignments that previously won on bytes now lose to FP16/BF16
+  unless their isolated distortion is ~20x under budget, which raises
+  weight bytes on those layers (4x -> 2x compression) in exchange for
+  rollout-faithful quality estimates; well-calibrated FP8 layers with
+  large margin are unaffected. Single-step SQNR accounting itself was
+  verified accurate (26.4 predicted vs 26.6 measured) and is unchanged,
+  as are MKT-305's quality/latency knapsack semantics (one MKT-305 test
+  scenario moved from INT8_DYNAMIC to INT8_WEIGHT_ONLY: with overhead
+  priced, dynamic quantization is slower than FP32 on its tiny layer).
+- MKT-1339: closes the INT8-static residual disclosed by MKT-1338. Static
+  INT8 QDQ shares FP8's calibrated-clip class -- its per-tensor activation
+  scale (``amax / 127``) and calibrated output Q/DQ boundary saturate when
+  activations drift past the calibration range, and per-out-channel
+  weight scales do not protect that clip. Measured on the MKT-1338
+  fixture (single-batch calibration, 10-step rollout): INT8-static
+  rollout/single distortion-energy ratio 125.4x on the canonical seed
+  (single-step SQNR ~30.7 dB, rollout ~10.7 dB) and 33.0x / 37.2x /
+  10.5x / 142.0x / 91.9x on seeds 1339 / 42 / 7 / 2024 / 123 -- worse
+  than FP8's 12.5x canonical because the in-range INT8 error is far
+  smaller while saturated rollout SQNR is the same. Oracle recalibration
+  on the reference rollout states recovers 34-64x of the rollout error,
+  so drift dominates compounding. INT8-static candidate distortions are
+  now priced at 150x isolated distortion (conservative against every
+  measured seed; reported SQNR drops by 21.8 dB); latency pricing is
+  unchanged (MKT-1338's (1, 2) QDQ overhead sweeps). On the fixture the
+  selection flips INT8-static 7/7 -> FP16 with rollout SQNR 10.7 ->
+  65.7 dB. Numerics disclosure: scheme selection changes wherever the
+  distortion budget binds -- INT8 assignments that previously won on
+  bytes now lose to FP16 unless their isolated distortion is ~150x under
+  budget, raising weight bytes on those layers (4x -> 2x compression)
+  in exchange for rollout-faithful quality estimates; layers calibrated
+  over the full operating distribution are unaffected in reality but
+  still priced conservatively until calibration covers that
+  distribution. Tests that exist to exercise the INT8 export/execution
+  path itself (ResNet fused-INT8 export, ORT execution gate, SmoothQuant
+  fidelity comparison) now widen the planner budget through the
+  established forcing idiom; their measured fidelity floors are
+  unchanged. The rotation-acceptance INT8 arms take the same widening
+  (INT4 arms and the INT4 planner-refusal measurement untouched): at a
+  fixed INT8 policy the ``rotation_fwht_nonlinear`` delta re-measures at
+  +4.911 dB FX / +3.696 dB ORT (previously acceptance-met at +7.6 / +8.5
+  dB under a planner-drift confound) and ``rotation_outlier_vit`` at
+  -3.001 / -2.695 dB, so both rows are re-pinned as <6 dB findings with
+  the 6.0 dB threshold unchanged.
 - MKT-1331 (MKT-1309 item 4): tensor-constant folds in the e-graph now
   carry per-element bounds. `mul_const_assoc`, `add_const_assoc`,
   `div_const_to_mul_recip` and `absorb_scale_into_matmul` previously
