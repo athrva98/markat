@@ -40,6 +40,35 @@ All notable changes to Markat are documented here. This project follows
   (relu, adaptive_avg_pool2d) now batch alongside flatten (+3 nodes and
   one priced `cat` per stage), and the stems no longer match as block
   templates.
+- MKT-1336 slice 2c (#255): eager GQA attention -> SDPA lowering. The
+  structural specializer now rewrites a complete eager chain (kv `expand`
+  -> QK^T matmul -> mask application -> softmax -> AV matmul, casts
+  transparent, including the multistream-fused
+  `getitem(split(flatten(cat(expand, expand))))` kv spelling) to one
+  functional `F.scaled_dot_product_attention` node
+  (`eager_attention_to_sdpa`), sharing the slice-1 detector's matcher, so
+  rewritten chains go silent in the diagnostic and declined chains keep it
+  plus a recorded `eager_attention_to_sdpa_declined` reason. Expanded K/V
+  feed SDPA directly (`enable_gqa` stays off); the chain scale folds into
+  SDPA's `scale` (omitted only when the chain scale is provably
+  `1/sqrt(E)`), with above-mask scales additionally applied to an additive
+  mask. Bool `where` masks route directly (inverted polarity via
+  `logical_not`); a finite `where` filler declines because SDPA bool masks
+  change all-masked-row semantics (eager uniform vs SDPA zero row).
+  Numerics were measured before rewriting (torch 2.13 CPU, eager reference
+  vs the fp32-preserved SDPA construction, GQA shapes incl. chunked
+  L=50/S=241): fp32 SQNR ~130 dB, fp16-with-fp32-upcast ~69-71 dB,
+  bf16-with-fp32-upcast ~51-53 dB, stable across input scales; test pins
+  sit below those measurements (115/62/46 dB). The rewrite therefore only
+  fires when the chain computes in fp32 from the Q/K operands onward
+  (explicit `.float()` upcasts or native fp32, with V cast to fp32 and the
+  output cast back to the AV dtype); no-cast fp16/bf16 chains decline
+  (measured 58.9/40.6 dB against native SDPA because SDPA kernels upcast
+  the softmax internally), as do post-matmul softmax upcasts, non-fp32
+  compute, tensor/negative/zero scales, multi-consumer intermediates,
+  dropout between softmax and AV, and unprovable mask/dtype/shape
+  metadata. Rewritten graphs export through dynamo with ORT parity pinned
+  against the eager original.
 - MKT-1329 slice 2b: RoPE slice-write elimination. The structural
   specializer now rewrites paired computed slice-writes into a fresh
   destination (complementary last-dim halves, or interleaved even/odd
