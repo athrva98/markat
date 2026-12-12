@@ -7,6 +7,26 @@ All notable changes to Markat are documented here. This project follows
 ## [Unreleased]
 
 ### Added
+- MKT-1351: FX ``size()``-arg reshape/view lowering from propagated shapes
+  (MKT-1342 census ranked #5). FX-traced transformer code spells reshapes as
+  ``x.reshape(x.size(0), -1)`` / ``x.view(x.size(0), x.size(1), -1)``; the
+  registry gate already accepted those nodes, but the e-graph lowering
+  required literal int dims, so every size()-arg reshape stayed an opaque
+  leaf and the layout rules never fired on FX graphs. The pass runner now
+  resolves each ``size(i)`` argument (literal ``i``, negative indices
+  normalized against the source rank) to a literal extent only when the
+  reshape input shape, the reshape output shape, and every size() source
+  shape from ``propagate_metadata`` are present, fully concrete, and
+  mutually consistent (positional extents equal, at most one preserved
+  ``-1``, numel agreement); symbolic dims (declared dynamic axes, ``SymInt``),
+  missing or inconsistent metadata, and non-``size`` node arguments
+  (``x.shape``, ``aten.sym_size``) keep the opaque fallback. Census on a
+  6-reshape/9-size() FX chain: lift coverage 0/6 -> 6/6,
+  ``reshape_collapse`` + ``layout_canonical_reshape`` now fire (16 -> 2 call
+  nodes, all size() producers eliminated, outputs ``torch.equal`` in both
+  engines, matching the export spelling of the same module), while declared
+  dynamic shapes and no-example propagation decline unchanged; corpus
+  manifests unchanged.
 - MKT-1346 (profiling slice 2a): structural recognition fused into shared
   sweeps. Phase 1A previously ran eight sequential whole-graph scans
   (fold, MHA, functional SDPA, decomposed baddbmm, eager-attention SDPA,

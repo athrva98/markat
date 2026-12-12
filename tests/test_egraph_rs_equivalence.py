@@ -2441,6 +2441,64 @@ def test_pass_runner_signed_zero_both_engines(
         assert (op_name in arith) is kept, (name, op_name, arith)
 
 
+class _SizeArgReshapeEquivModel(nn.Module):
+    """MKT-1351: ``size()``-arg reshape chain ending in a Linear."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.lin = nn.Linear(12, 12)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        a = x.reshape(x.size(0), -1)
+        b = a.view(a.size(0), a.size(1), 1)
+        c = b.reshape(b.size(0), -1)
+        d = torch.reshape(c, (c.size(0), -1))
+        e = d.view((d.size(0), d.size(-1)))
+        f = e.reshape(e.size(-2), e.size(-1))
+        return self.lin(f)
+
+
+def test_size_arg_reshape_lift_equivalent_both_engines(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both engines lift the size()-arg reshapes from concrete metadata and
+    collapse the chain to the same literal reshape; outputs are exact."""
+    torch.manual_seed(1351)
+    model = _SizeArgReshapeEquivModel().eval()
+    sample = torch.randn(2, 3, 4)
+    with torch.no_grad():
+        reference = model(sample)
+    emitted_shapes: dict[str, list[tuple[int, ...]]] = {}
+    for name in ENGINE_NAMES:
+        monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
+        monkeypatch.setenv("MARKAT_EGRAPH", "python" if name == "python" else "rust")
+        gm = fx.symbolic_trace(model)
+        events = run_egraph_simplification(
+            gm,
+            config=AlgebraicConfig(enabled=True),
+            hardware=HardwareProfile(),
+            example_inputs=(sample,),
+        )
+        assert events, name
+        assert "reshape_collapse" in events[0].rule_name, (name, events[0].rule_name)
+        with torch.no_grad():
+            output = gm(sample)
+        assert torch.equal(output, reference), name
+        assert not any(
+            node.op == "call_method" and node.target == "size"
+            for node in gm.graph.nodes
+        ), name
+        emitted_shapes[name] = sorted(
+            tuple(node.args[1])
+            for node in gm.graph.nodes
+            if node.op == "call_function"
+            and getattr(node.target, "__name__", "") == "reshape"
+            and isinstance(node.args[1], tuple)
+        )
+    assert len({tuple(v) for v in emitted_shapes.values()}) == 1, emitted_shapes
+    assert all(emitted_shapes[name] for name in ENGINE_NAMES), emitted_shapes
+
+
 def test_environment_selects_python_engine(monkeypatch: pytest.MonkeyPatch) -> None:
     # The suite may run with MARKAT_REQUIRE_RS=1; forcing Python conflicts with
     # it by design, so this test clears the requirement before selecting.

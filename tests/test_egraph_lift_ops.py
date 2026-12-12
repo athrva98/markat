@@ -8,6 +8,7 @@ emission and pricing.
 from __future__ import annotations
 
 import operator
+from typing import Any
 
 import pytest
 import torch
@@ -27,6 +28,7 @@ from markat.egraph.pass_runner import (
     _lower_einsum,
     _matmul_single_use,
     _permuted,
+    _resolve_size_arg_reshape_dims,
     _split_component_bounds,
     _einsum_terms,
     _make_enode_cost_fn,
@@ -1465,3 +1467,358 @@ def test_addmm_decomposed_census_lifts_all_18_and_absorbs(
         )
         for node in gm.graph.nodes
     ), engine
+
+
+# ---------------------------------------------------------------------------
+# MKT-1351: reshape/view nodes whose shape arguments are ``size()`` calls
+# (the spelling ``torch.fx.symbolic_trace`` produces for transformer-style
+# ``x.reshape(x.size(0), -1)`` code) lift from propagated metadata when the
+# metadata is fully concrete. The MKT-1342 census attributed the FX-traced
+# lift gap partly to this spelling: the registry gate already accepts the
+# nodes, but the lowering required literal int dims, so every size()-arg
+# reshape fell back to an opaque leaf and the layout rules never saw it.
+# ---------------------------------------------------------------------------
+
+
+class _SizeArgReshapeNet(nn.Module):
+    """Six size()-arg reshape/view spellings in one chain (9 size nodes)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.lin = nn.Linear(12, 12)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        a = x.reshape(x.size(0), -1)
+        b = a.view(a.size(0), a.size(1), 1)
+        c = b.reshape(b.size(0), -1)
+        d = torch.reshape(c, (c.size(0), -1))
+        e = d.view((d.size(0), d.size(-1)))
+        f = e.reshape(e.size(-2), e.size(-1))
+        return self.lin(f)
+
+
+def _size_reshape_census(gm: fx.GraphModule) -> tuple[list[fx.Node], list[fx.Node]]:
+    reshape_nodes: list[fx.Node] = []
+    size_nodes: list[fx.Node] = []
+    for node in gm.graph.nodes:
+        if node.op == "call_method" and node.target == "size":
+            size_nodes.append(node)
+        descriptor = lookup_op(node)
+        if descriptor is not None and descriptor.name in ("reshape", "view"):
+            reshape_nodes.append(node)
+    return reshape_nodes, size_nodes
+
+
+def _raw_dims(node: fx.Node) -> tuple[Any, ...]:
+    raw = node.args[1] if len(node.args) >= 2 else ()
+    return tuple(raw) if isinstance(raw, (tuple, list)) else tuple(node.args[1:])
+
+
+def _run_size_net(monkeypatch, engine, gm, sample, dynamic_shapes=None):
+    monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
+    monkeypatch.setenv("MARKAT_EGRAPH", engine)
+    with torch.no_grad():
+        reference = gm(sample)
+    events = run_egraph_simplification(
+        gm,
+        config=AlgebraicConfig(enabled=True),
+        hardware=HardwareProfile(),
+        example_inputs=(sample,),
+        dynamic_shapes=dynamic_shapes,
+    )
+    with torch.no_grad():
+        output = gm(sample)
+    return events, reference, output
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_size_arg_reshapes_census_lift_and_collapse_end_to_end(
+    monkeypatch: pytest.MonkeyPatch, engine
+) -> None:
+    """Census (MKT-1342/MKT-1351): 6 reshape/view nodes carry 9 size() args
+    and all 6 pass the lifting gate, yet pre-fix 0/6 lifted (the lowering
+    required literal int dims), so ``reshape_collapse`` never fired on the
+    FX spelling while the export spelling of the same module collapses.
+    Post-fix all 6 resolve from concrete propagated metadata."""
+    torch.manual_seed(1351)
+    gm = fx.symbolic_trace(_SizeArgReshapeNet().eval())
+    sample = torch.randn(2, 3, 4)
+    reshape_nodes, size_nodes = _size_reshape_census(gm)
+    assert len(reshape_nodes) == 6, engine
+    assert len(size_nodes) == 9, engine
+    assert all(any(isinstance(d, fx.Node) for d in _raw_dims(n)) for n in reshape_nodes), engine
+    modules = dict(gm.named_modules())
+    assert all(_is_algebraic_node(n, modules) for n in reshape_nodes), engine
+    events, reference, output = _run_size_net(monkeypatch, engine, gm, sample)
+    assert events, engine
+    assert "reshape_collapse" in events[0].rule_name, (engine, events[0].rule_name)
+    assert events[0].nodes_after < events[0].nodes_before, engine
+    assert torch.equal(output, reference), engine
+    remaining_reshapes, remaining_sizes = _size_reshape_census(gm)
+    assert not remaining_sizes, (engine, [n.name for n in remaining_sizes])
+    for node in remaining_reshapes:
+        dims = _raw_dims(node)
+        # The input node is args[0]; every shape argument is a literal int
+        # (a preserved -1 included), never a size() node.
+        assert all(isinstance(d, int) and not isinstance(d, bool) for d in dims), (
+            engine,
+            node.name,
+            [d.name if isinstance(d, fx.Node) else d for d in dims],
+        )
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_size_arg_reshapes_decline_under_declared_dynamic_shapes(
+    monkeypatch: pytest.MonkeyPatch, engine
+) -> None:
+    """A declared dynamic axis makes the propagated shapes symbolic, so the
+    size() substitution must decline exactly as before: the original
+    call_method reshape/view nodes and their size() producers survive
+    verbatim and the output is unchanged."""
+    from torch.export import Dim
+
+    torch.manual_seed(1351)
+    gm = fx.symbolic_trace(_SizeArgReshapeNet().eval())
+    sample = torch.randn(2, 3, 4)
+    dynamic = {"x": {0: Dim("B", min=1, max=8)}}
+    events, reference, output = _run_size_net(
+        monkeypatch, engine, gm, sample, dynamic_shapes=dynamic
+    )
+    assert torch.equal(output, reference), engine
+    assert "reshape_collapse" not in "".join(e.rule_name for e in events), (
+        engine,
+        [e.rule_name for e in events],
+    )
+    reshape_nodes, size_nodes = _size_reshape_census(gm)
+    assert len(reshape_nodes) == 6, engine
+    assert len(size_nodes) == 9, engine
+    assert all(
+        any(isinstance(d, fx.Node) for d in _raw_dims(n)) for n in reshape_nodes
+    ), engine
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_size_arg_reshapes_decline_without_example_inputs(
+    monkeypatch: pytest.MonkeyPatch, engine
+) -> None:
+    """With no example inputs the propagated shapes carry fresh symbols, so
+    the substitution declines (never guesses) and does not raise."""
+    torch.manual_seed(1351)
+    gm = fx.symbolic_trace(_SizeArgReshapeNet().eval())
+    sample = torch.randn(2, 3, 4)
+    with torch.no_grad():
+        reference = gm(sample)
+    monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
+    monkeypatch.setenv("MARKAT_EGRAPH", engine)
+    events = run_egraph_simplification(
+        gm,
+        config=AlgebraicConfig(enabled=True),
+        hardware=HardwareProfile(),
+        example_inputs=None,
+    )
+    assert isinstance(events, list), engine
+    with torch.no_grad():
+        output = gm(sample)
+    assert torch.equal(output, reference), engine
+    reshape_nodes, size_nodes = _size_reshape_census(gm)
+    assert len(size_nodes) == 9, engine
+    assert all(
+        any(isinstance(d, fx.Node) for d in _raw_dims(n)) for n in reshape_nodes
+    ), engine
+
+
+def _case_reshape_node(stamps: dict[str, Any], make_args) -> fx.Node:
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    y = graph.placeholder("y")
+    if "x" in stamps:
+        x.meta["markat_shape"] = stamps["x"]
+    if "y" in stamps:
+        y.meta["markat_shape"] = stamps["y"]
+    node = graph.call_method("reshape", make_args(graph, x, y))
+    if "node" in stamps:
+        node.meta["markat_shape"] = stamps["node"]
+    return node
+
+
+def _size(graph, source, index):
+    return graph.call_method("size", (source, index))
+
+
+def test_size_arg_resolver_accepts_concrete_spellings() -> None:
+    # Positive index, varargs method spelling; -1 preserved unresolved.
+    node = _case_reshape_node(
+        {"x": (2, 3, 4), "y": (2, 3, 4), "node": (2, 12)},
+        lambda g, x, y: (x, _size(g, y, 0), -1),
+    )
+    assert _resolve_size_arg_reshape_dims(node) == (2, -1)
+    # Negative indices normalize against the source rank.
+    node = _case_reshape_node(
+        {"x": (2, 12), "y": (2, 12), "node": (2, 12)},
+        lambda g, x, y: (x, _size(g, y, -2), _size(g, y, -1)),
+    )
+    assert _resolve_size_arg_reshape_dims(node) == (2, 12)
+    # Tuple spelling (torch.reshape(x, (size, -1)) / x.view((size, -1))).
+    node = _case_reshape_node(
+        {"x": (2, 3, 4), "y": (2, 3, 4), "node": (2, 12)},
+        lambda g, x, y: (x, (_size(g, y, 0), -1)),
+    )
+    assert _resolve_size_arg_reshape_dims(node) == (2, -1)
+    # The size() source need not be the reshape input: its own propagated
+    # shape decides the substituted extent.
+    node = _case_reshape_node(
+        {"x": (2, 12), "y": (2, 99), "node": (2, 12)},
+        lambda g, x, y: (x, _size(g, y, 0), -1),
+    )
+    assert _resolve_size_arg_reshape_dims(node) == (2, -1)
+    # A zero extent resolves like any other concrete dim.
+    node = _case_reshape_node(
+        {"x": (0, 3), "y": (0, 3), "node": (0, 3)},
+        lambda g, x, y: (x, _size(g, y, 0), -1),
+    )
+    assert _resolve_size_arg_reshape_dims(node) == (0, -1)
+
+
+def test_size_arg_resolver_declines_malformed_reshape_nodes() -> None:
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    x.meta["markat_shape"] = (2, 3)
+    # Fewer than two args, and a non-node reshape input, have no dims to
+    # resolve (the call site guards arity; the helper stays total).
+    assert _resolve_size_arg_reshape_dims(graph.call_method("reshape", (x,))) is None
+    assert _resolve_size_arg_reshape_dims(graph.call_method("reshape", (5, -1))) is None
+
+
+def test_size_arg_resolver_requires_a_size_arg() -> None:
+    # The literal-only path owns all-int dims; the resolver declines them
+    # so the call site keeps exactly one owner per spelling.
+    node = _case_reshape_node(
+        {"x": (2, 3, 4), "node": (2, 12)},
+        lambda g, x, y: (x, 2, -1),
+    )
+    assert _resolve_size_arg_reshape_dims(node) is None
+
+
+@pytest.mark.parametrize(
+    "stamps,make_args",
+    [
+        # Symbolic source shape (declared dynamic axis).
+        (
+            {"x": (2, 3, 4), "y": ("B", 3, 4), "node": (2, 12)},
+            lambda g, x, y: (x, _size(g, y, 0), -1),
+        ),
+        # Symbolic reshape-node output shape.
+        (
+            {"x": (2, 3, 4), "y": (2, 3, 4), "node": ("B", 12)},
+            lambda g, x, y: (x, _size(g, y, 0), -1),
+        ),
+        # Symbolic reshape input shape.
+        (
+            {"x": ("B", 3, 4), "y": (2, 3, 4), "node": (2, 12)},
+            lambda g, x, y: (x, _size(g, y, 0), -1),
+        ),
+        # Missing source metadata.
+        (
+            {"x": (2, 3, 4), "node": (2, 12)},
+            lambda g, x, y: (x, _size(g, y, 0), -1),
+        ),
+        # Missing reshape-node metadata.
+        (
+            {"x": (2, 3, 4), "y": (2, 3, 4)},
+            lambda g, x, y: (x, _size(g, y, 0), -1),
+        ),
+        # Missing input metadata.
+        (
+            {"y": (2, 3, 4), "node": (2, 12)},
+            lambda g, x, y: (x, _size(g, y, 0), -1),
+        ),
+        # Inconsistent metadata: size(0) is 2 but the output extent is 3.
+        (
+            {"x": (2, 3, 4), "y": (2, 3, 4), "node": (3, 12)},
+            lambda g, x, y: (x, _size(g, y, 0), -1),
+        ),
+        # Rank mismatch between resolved dims and the output shape.
+        (
+            {"x": (2, 3, 4), "y": (2, 3, 4), "node": (2, 12)},
+            lambda g, x, y: (x, _size(g, y, 0), 3, -1),
+        ),
+        # Two inferred dims: preserved -1 semantics never guess.
+        (
+            {"x": (2, 3, 4), "y": (2, 3, 4), "node": (2, 12, 1)},
+            lambda g, x, y: (x, _size(g, y, 0), -1, -1),
+        ),
+        # Index out of range, both directions.
+        (
+            {"x": (2, 3, 4), "y": (2, 3, 4), "node": (2, 12)},
+            lambda g, x, y: (x, _size(g, y, 5), -1),
+        ),
+        (
+            {"x": (2, 3, 4), "y": (2, 3, 4), "node": (2, 12)},
+            lambda g, x, y: (x, _size(g, y, -4), -1),
+        ),
+        # size() with no index returns a tuple, not a dim.
+        (
+            {"x": (2, 3, 4), "y": (2, 3, 4), "node": (2, 12)},
+            lambda g, x, y: (x, g.call_method("size", (y,)), -1),
+        ),
+        # Keyword spelling of the index declines.
+        (
+            {"x": (2, 3, 4), "y": (2, 3, 4), "node": (2, 12)},
+            lambda g, x, y: (x, g.create_node("call_method", "size", (y,), {"dim": 0}), -1),
+        ),
+        # Computed (node) and bool indices decline.
+        (
+            {"x": (2, 3, 4), "y": (2, 3, 4), "node": (2, 12)},
+            lambda g, x, y: (x, _size(g, y, x), -1),
+        ),
+        (
+            {"x": (2, 3, 4), "y": (2, 3, 4), "node": (2, 12)},
+            lambda g, x, y: (x, _size(g, y, True), -1),
+        ),
+        # Non-size node arguments decline: x.shape getattr, and the export
+        # aten.sym_size.int spelling (its SymInt value is not a literal).
+        (
+            {"x": (2, 3, 4), "y": (2, 3, 4), "node": (2, 12)},
+            lambda g, x, y: (x, g.call_function(getattr, (y, "shape")), -1),
+        ),
+        (
+            {"x": (2, 3, 4), "y": (2, 3, 4), "node": (2, 12)},
+            lambda g, x, y: (
+                x,
+                g.call_function(torch.ops.aten.sym_size.int, (y, 0)),
+                -1,
+            ),
+        ),
+        # A literal dim below -1 mixed with a size() arg is inconsistent.
+        (
+            {"x": (2, 3, 4), "y": (2, 3, 4), "node": (2, 12)},
+            lambda g, x, y: (x, _size(g, y, 0), -2),
+        ),
+        # Positional dims agree but the numels do not (24 in, 12 out).
+        (
+            {"x": (2, 3, 4), "y": (2, 3, 4), "node": (2, 6)},
+            lambda g, x, y: (x, _size(g, y, 0), -1),
+        ),
+        # A call_method other than size is not a size() source.
+        (
+            {"x": (2, 3, 4), "y": (2, 3, 4), "node": (2, 12)},
+            lambda g, x, y: (x, g.call_method("dim", (y, 0)), -1),
+        ),
+        # size() on a non-node source carries no propagated shape.
+        (
+            {"x": (2, 3, 4), "y": (2, 3, 4), "node": (2, 12)},
+            lambda g, x, y: (x, g.call_method("size", (5, 0)), -1),
+        ),
+    ],
+)
+def test_size_arg_resolver_declines_unsafe_spellings(stamps, make_args) -> None:
+    import sympy
+
+    # String dims stand in for sympy symbols, the shape the dynamic
+    # propagation actually stamps; resolve them before building the case.
+    stamps = {
+        key: tuple(sympy.Symbol(d) if isinstance(d, str) else d for d in shape)
+        for key, shape in stamps.items()
+    }
+    node = _case_reshape_node(stamps, make_args)
+    assert _resolve_size_arg_reshape_dims(node) is None
