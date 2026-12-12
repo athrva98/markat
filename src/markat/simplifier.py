@@ -43,13 +43,8 @@ from markat.quantization.ops import chunked_quantized_forwards
 from markat.report import FidelityMetrics, RewriteEvent, SimplificationReport
 from markat.robotics.multistream import vectorize_isomorphic_streams
 from markat.structure.specializer import (
-    _diagnose_unlowered_idioms,
-    _try_rewrite_decomposed_rmsnorm,
-    _try_rewrite_eager_attention_to_sdpa,
-    _try_rewrite_rope_chunk_cat,
-    _try_rewrite_rope_slice_writes,
-    _try_specialize_functional_sdpa,
-    _try_specialize_mha,
+    _recognize_idioms_with_shared_finders,
+    _specialize_attention_candidates,
     _try_specialize_structured_weights,
 )
 
@@ -292,61 +287,41 @@ class MarkatSimplifier:
             phase_events: list[RewriteEvent] = []
             _scan("structural_attention", gm)
             phase_events.extend(fold_constants(gm, skip_rewrites=skip_rewrites))
+            # MKT-1346 profiling slice 2a: the three attention specializers
+            # (MHA, functional SDPA, decomposed baddbmm) now share one
+            # candidate snapshot instead of three sequential whole-graph
+            # scans; they still apply in the original order, re-reading live
+            # graph state per candidate.
             _scan("structural_attention", gm)
             phase_events.extend(
-                _try_specialize_mha(gm, self.config.structural, observed_masks, report.structural_discoveries)
-            )
-            _scan("structural_attention", gm)
-            phase_events.extend(
-                _try_specialize_functional_sdpa(
+                _specialize_attention_candidates(
                     gm, self.config.structural, observed_masks, report.structural_discoveries
                 )
             )
-            from markat.structure.specializer import _try_specialize_decomposed_baddbmm_attention
-
+            # MKT-1346: the idiom recognizers (MKT-1336 eager SDPA, MKT-1325
+            # RMSNorm, MKT-1329 RoPE slice-writes, MKT-1340 RoPE chunk-cat)
+            # and the MKT-1320 diagnostics now share one finder sweep
+            # instead of eight sequential scans (five recognizer/diagnostic
+            # snapshots plus the chunk recognizer's uncounted one). Order is
+            # unchanged: recognizers before diagnostics, declines recorded
+            # before diagnostics, rewritten idioms silent.
             _scan("structural_attention", gm)
+            outcome = _recognize_idioms_with_shared_finders(
+                gm, report.structural_discoveries
+            )
             phase_events.extend(
-                _try_specialize_decomposed_baddbmm_attention(
-                    gm, self.config.structural, observed_masks, report.structural_discoveries
-                )
+                [
+                    *outcome.eager_events,
+                    *outcome.eager_declines,
+                    *outcome.rms_events,
+                    *outcome.rms_declines,
+                    *outcome.rope_events,
+                    *outcome.rope_declines,
+                    *outcome.chunk_events,
+                    *outcome.chunk_declines,
+                    *outcome.diagnostic_events,
+                ]
             )
-            # MKT-1336 slice 2c: lower complete eager-attention chains to
-            # SDPA after the attention specializers above, before
-            # diagnostics so rewritten chains go silent; declines recorded.
-            _scan("structural_attention", gm)
-            eager_events, eager_declines = _try_rewrite_eager_attention_to_sdpa(
-                gm, report.structural_discoveries
-            )
-            phase_events.extend([*eager_events, *eager_declines])
-            # MKT-1325 slice 2a: lower decomposed RMSNorm chains to fused
-            # rms_norm nodes (declines recorded, graph unchanged for them),
-            # before diagnostics so rewritten chains go silent.
-            _scan("structural_attention", gm)
-            rms_events, rms_declines = _try_rewrite_decomposed_rmsnorm(
-                gm, report.structural_discoveries
-            )
-            phase_events.extend([*rms_events, *rms_declines])
-            # MKT-1329 slice 2b: lower paired RoPE slice-writes to cat form
-            # (declines recorded, graph unchanged for them), before diagnostics
-            # so rewritten groups go silent.
-            _scan("structural_attention", gm)
-            rope_events, rope_declines = _try_rewrite_rope_slice_writes(
-                gm, report.structural_discoveries
-            )
-            phase_events.extend([*rope_events, *rope_declines])
-            # MKT-1340: lower chunk-spelling rotate-half RoPE completions to
-            # computed-halves cat form (declines recorded), before
-            # diagnostics so rewritten completions go silent.
-            chunk_rope_events, chunk_rope_declines = _try_rewrite_rope_chunk_cat(
-                gm, report.structural_discoveries
-            )
-            phase_events.extend([*chunk_rope_events, *chunk_rope_declines])
-            # MKT-1320 slice 1: record one diagnostic per idiom the
-            # specializers above left unlowered (eager GQA attention,
-            # decomposed RMSNorm, rotate-half RoPE). Read-only: the graph
-            # passes through unchanged, matching run_structural_specialization.
-            _scan("structural_attention", gm)
-            phase_events.extend(_diagnose_unlowered_idioms(gm))
             _record("structural_attention", phase_events)
             gm.graph.eliminate_dead_code()
             _cleanup_unused_submodules_and_buffers(gm)

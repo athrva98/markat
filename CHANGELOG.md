@@ -7,6 +7,25 @@ All notable changes to Markat are documented here. This project follows
 ## [Unreleased]
 
 ### Added
+- MKT-1346 (profiling slice 2a): structural recognition fused into shared
+  sweeps. Phase 1A previously ran eight sequential whole-graph scans
+  (fold, MHA, functional SDPA, decomposed baddbmm, eager-attention SDPA,
+  decomposed RMSNorm, RoPE slice-writes, diagnostics -- plus an uncounted
+  RoPE chunk-cat finder sweep), and diagnostics re-ran every idiom finder
+  the recognizers had just run. Now the three attention specializers share
+  one candidate snapshot (node identities derived once; each specializer
+  still applies in the original order re-reading live module/args/users),
+  and the four idiom recognizers plus diagnostics share one finder sweep
+  (each finder runs once; recognizers re-evaluate their gates live at
+  their original turns, skip results an earlier recognizer erased, and
+  re-resolve endpoint operands an earlier rewrite rewired; diagnostics
+  count the shared results minus rewrote chains). On the 822-node MKT-1341
+  census fixture, `structural_attention` attribution drops from 5465 nodes
+  scanned over 8 pass invocations to 2240 over 3 (-59%), pinned in
+  `test_cost_attribution` against the recorded pre-fusion baseline. No
+  behavior change: rewrite/decline/diagnostic event sequences and output
+  graphs are identical (idiom, attention, structure, and specializer-guard
+  suites green untouched; corpus manifests unchanged).
 - MKT-1340 (#255 extensions): repeat_interleave KV + chunk-spelling RoPE.
   Census (torch 2.13, auto + export ingests): pure
   ``k.repeat_interleave(n_rep, dim=1)`` eager GQA chains counted 0 (the

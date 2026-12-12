@@ -391,6 +391,38 @@ def test_census_attribution_is_deterministic(census_report: SimplificationReport
     ]
 
 
+# MKT-1346 (profiling slice 2a) baseline, measured pre-fusion on this exact
+# _CensusNet fixture (822 nodes before simplification): structural_attention
+# scanned 5465 nodes over 8 pass invocations -- per-scan graph sizes
+# 822 (fold), 709 (MHA), 709 (SDPA), 709 (baddbmm), 709 (eager), 709 (RMSNorm),
+# 549 (RoPE slice-writes), 549 (diagnostics); the RoPE chunk-cat recognizer
+# additionally ran an uncounted finder sweep over the 549-node graph.
+_CENSUS_STRUCTURAL_BASELINE_NODES_SCANNED = 5465
+_CENSUS_STRUCTURAL_BASELINE_INVOCATIONS = 8
+
+
+def test_census_structural_attention_scans_are_fused(
+    census_report: SimplificationReport,
+) -> None:
+    record = census_report.cost_attribution["structural_attention"]
+    # Fused (MKT-1346): fold scan (822) + shared-candidate attention scan
+    # (709, MHA+SDPA+baddbmm from one snapshot) + shared-finder idiom scan
+    # (709, eager/RMSNorm/RoPE recognizers + diagnostics from one sweep).
+    assert record.counters["pass_invocations"] == 3
+    assert record.nodes_scanned == 2240
+    # At least 40% below the pre-fusion baseline (5465 -> 2240 is -59%).
+    assert record.nodes_scanned <= int(0.6 * _CENSUS_STRUCTURAL_BASELINE_NODES_SCANNED)
+    assert _CENSUS_STRUCTURAL_BASELINE_INVOCATIONS == 8
+    # Identity: the same structural events as the pre-fusion baseline --
+    # one fold event and 32 RMSNorm rewrites, no declines, and no
+    # diagnostics (rewritten chains go silent, exactly as before).
+    assert record.rewrites_by_rule == {
+        "compile_time_const_eval": 1,
+        "decomposed_rmsnorm_to_fused_rms_norm": 32,
+    }
+    assert census_report.after.num_nodes == 387
+
+
 class _TinyPolicy(nn.Module):
     def __init__(self) -> None:
         super().__init__()
