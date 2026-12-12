@@ -6,6 +6,13 @@
 Single-input ops are packed by the generic zipper. ``F.grid_sample`` has two
 per-stream tensor inputs (``input`` and ``grid``), so it uses a dedicated path
 that packs both tensors along the batch axis before one batched sampling call.
+
+MKT-1321 slice 1 adds repeated calls to one leaf submodule on sibling slices
+of a single stacked tensor (``images[:, i]`` per camera): the slices are
+folded back into one batched tensor, the submodule runs once, and its output
+is split back per camera. Only calls to the *same* module target are batched
+(distinct targets are distinct instances with distinct weights, MKT-1307 F4);
+refusals are recorded in ``gm.meta["markat_multistream_submodule_declines"]``.
 """
 
 from __future__ import annotations
@@ -63,6 +70,163 @@ _BATCH_EQUIVARIANT_FUNCTIONS = {
     torch.flatten,
     F.interpolate,
 }
+
+_RNG_MODULES = (
+    nn.Dropout,
+    nn.Dropout1d,
+    nn.Dropout2d,
+    nn.Dropout3d,
+    nn.AlphaDropout,
+    nn.FeatureAlphaDropout,
+)
+
+_SUBMODULE_DECLINES_META = "markat_multistream_submodule_declines"
+
+
+def _record_submodule_decline(gm: fx.GraphModule, reason: str) -> None:
+    declines = gm.meta.setdefault(_SUBMODULE_DECLINES_META, [])
+    if reason not in declines:
+        declines.append(reason)
+
+
+def _concrete_shape(shape: Any) -> tuple[int, ...] | None:
+    if shape is None:
+        return None
+    shape = tuple(shape)
+    if not shape or any(not isinstance(d, int) or isinstance(d, bool) for d in shape):
+        return None
+    return shape
+
+
+def _is_full_slice(value: Any) -> bool:
+    return (
+        isinstance(value, slice)
+        and value.start is None
+        and value.stop is None
+        and value.step is None
+    )
+
+
+def _narrow_slice_parts(node: fx.Node) -> tuple[fx.Node, int, int] | None:
+    """Unpack a ``squeeze(narrow(x, dim, start, 1), dim)`` chain, if present."""
+    if len(node.args) < 2 or not isinstance(node.args[0], fx.Node):
+        return None
+    dim = node.args[1]
+    if not isinstance(dim, int) or isinstance(dim, bool):
+        return None
+    narrow = node.args[0]
+    narrow_args: tuple[Any, ...] | None = None
+    if narrow.op == "call_function" and narrow.target is torch.narrow and len(narrow.args) == 4:
+        narrow_args = narrow.args
+    elif narrow.op == "call_method" and narrow.target == "narrow" and len(narrow.args) == 4:
+        narrow_args = narrow.args
+    if narrow_args is None:
+        return None
+    src, narrow_dim, start, length = narrow_args
+    if (
+        not isinstance(src, fx.Node)
+        or not isinstance(narrow_dim, int)
+        or isinstance(narrow_dim, bool)
+        or not isinstance(start, int)
+        or isinstance(start, bool)
+        or narrow_dim != dim
+        or length != 1
+    ):
+        return None
+    return src, dim, start
+
+
+def _sibling_slice_info(node: fx.Node) -> tuple[fx.Node, int, int] | None:
+    """Return ``(source, stack_dim, index)`` for a whole-slice camera extract.
+
+    Recognizes exactly the forms the auto frontend emits for ``images[:, i]``
+    style slicing (verified against ``ingest_model``): ``operator.getitem``
+    with an int or a full-slice-plus-int tuple, ``torch.select``, and
+    ``narrow(..., 1)`` followed by ``squeeze`` on the same dim. Indices and
+    dims are normalized against the source's concrete shape; anything else
+    (strided slices, multi-int indexing, missing shape metadata) is None.
+    """
+    extracted: tuple[fx.Node, int, int] | None = None
+    if (node.op == "call_method" and node.target == "squeeze") or (
+        node.op == "call_function" and node.target is torch.squeeze
+    ):
+        extracted = _narrow_slice_parts(node)
+    elif (
+        node.op == "call_function"
+        and node.target is operator.getitem
+        and len(node.args) == 2
+        and isinstance(node.args[0], fx.Node)
+    ):
+        src, index = node.args
+        if isinstance(index, int) and not isinstance(index, bool):
+            extracted = (src, 0, index)
+        elif isinstance(index, tuple):
+            int_positions = [
+                pos
+                for pos, value in enumerate(index)
+                if isinstance(value, int) and not isinstance(value, bool)
+            ]
+            if len(int_positions) == 1 and all(
+                _is_full_slice(value)
+                for pos, value in enumerate(index)
+                if pos != int_positions[0]
+            ):
+                extracted = (src, int_positions[0], index[int_positions[0]])
+    elif (node.op == "call_function" and node.target is torch.select) or (
+        node.op == "call_method" and node.target == "select"
+    ):
+        if (
+            len(node.args) == 3
+            and not node.kwargs
+            and isinstance(node.args[0], fx.Node)
+            and isinstance(node.args[1], int)
+            and not isinstance(node.args[1], bool)
+            and isinstance(node.args[2], int)
+            and not isinstance(node.args[2], bool)
+        ):
+            extracted = (node.args[0], node.args[1], node.args[2])
+
+    if extracted is None:
+        return None
+    src, dim, index = extracted
+    src_shape = _concrete_shape(extract_node_shape_dtype(src)[0])
+    if src_shape is None:
+        return None
+    rank = len(src_shape)
+    dim_norm = dim + rank if dim < 0 else dim
+    if not 0 <= dim_norm < rank:
+        return None
+    size = src_shape[dim_norm]
+    index_norm = index + size if index < 0 else index
+    if not 0 <= index_norm < size:
+        return None
+    return src, dim_norm, index_norm
+
+
+def _submodule_batch_blocker(mod: nn.Module) -> str | None:
+    """Return why batching calls to ``mod`` is unsafe, or None when safe.
+
+    The existing zipper relies on its module whitelist for purity; a leaf
+    submodule outside that whitelist is opaque, so only deterministic
+    eval-mode executions are batched: any training-mode descendant (RNG
+    modules and batch-statistics norms included) or a registered forward
+    hook blocks the rewrite.
+    """
+    for sub in mod.modules():
+        if isinstance(sub, _RNG_MODULES) and sub.training:
+            return (
+                "training-mode RNG submodule (dropout-family module in train "
+                "mode draws per-row randomness that batching would change)"
+            )
+    for sub in mod.modules():
+        if sub.training:
+            return (
+                "training-mode submodule (deterministic eval semantics "
+                "required to batch streams)"
+            )
+        if getattr(sub, "_forward_hooks", None):
+            return "submodule registers forward hooks (side effects cannot be batched safely)"
+    return None
 
 
 def _are_independent_nodes(nodes: list[fx.Node], reachability: dict[fx.Node, set[fx.Node]]) -> bool:
@@ -315,6 +479,190 @@ def _vectorize_grid_sample_streams(
     return total_stages, stream_widths, tuple(created_names), tuple(carried_lineages)
 
 
+def _vectorize_submodule_streams(
+    gm: fx.GraphModule,
+) -> tuple[int, set[int], tuple[str, ...], tuple[Any, ...]]:
+    """Batch repeated calls to one leaf submodule on sibling stacked slices.
+
+    A group is >=2 ``call_module`` nodes with the same target, a single
+    positional input, concrete in/out shapes with a preserved concrete batch,
+    and inputs that are sibling slices of one stacked source covering every
+    camera index. The batched input is rebuilt from the stacked source
+    (``permute`` when the stack dim is not 0, then ``reshape`` and ``clone``;
+    the clone keeps a hypothetical in-place tower op from writing through a
+    view into the shared source), inserted right after the source -- an
+    ancestor of every slice, call, and consumer, so the rewrite never
+    crosses a consumer the way a ``cat`` of late slice nodes would. Outputs
+    are split back per camera. Whitelisted modules are left to the generic
+    zipper. Refusals are recorded in ``gm.meta`` declines, never as rewrites.
+    """
+    total_stages = 0
+    stream_widths: set[int] = set()
+    created_names: list[str] = []
+    carried_lineages: list[Any] = []
+    modules = dict(gm.named_modules())
+    ancestry = _build_ancestor_sets(gm)
+
+    groups: dict[tuple[Any, ...], list[fx.Node]] = defaultdict(list)
+    eligible: list[tuple[fx.Node, nn.Module, tuple[int, ...], Any]] = []
+    for node in gm.graph.nodes:
+        if node.op != "call_module":
+            continue
+        mod = modules.get(str(node.target))
+        if mod is None or isinstance(mod, _BATCH_EQUIVARIANT_MODULES):
+            continue
+        if len(node.args) != 1 or not isinstance(node.args[0], fx.Node) or node.kwargs:
+            continue
+        in_shape = _concrete_shape(extract_node_shape_dtype(node.args[0])[0])
+        in_dtype = extract_node_shape_dtype(node.args[0])[1]
+        out_shape = _concrete_shape(extract_node_shape_dtype(node)[0])
+        out_dtype = extract_node_shape_dtype(node)[1]
+        if in_shape is None or out_shape is None or out_shape[0] != in_shape[0]:
+            continue
+        key = ("call_module", str(node.target), in_shape, in_dtype, out_shape, out_dtype)
+        groups[key].append(node)
+        eligible.append((node, mod, in_shape, in_dtype))
+
+    # MKT-1307 F4: identical-structure calls on distinct targets are distinct
+    # instances with distinct weights; record the refusal once per cluster
+    # instead of silently dropping it.
+    clusters: dict[tuple[Any, ...], set[str]] = defaultdict(set)
+    for node, mod, in_shape, in_dtype in eligible:
+        info = _sibling_slice_info(node.args[0])  # type: ignore[arg-type]
+        if info is None:
+            continue
+        src, stack_dim, _index = info
+        clusters[(type(mod), in_shape, in_dtype, id(src), stack_dim)].add(str(node.target))
+    for targets in clusters.values():
+        if len(targets) >= 2:
+            _record_submodule_decline(
+                gm,
+                "distinct submodule targets "
+                + ", ".join(sorted(targets))
+                + ": separate module instances are not batched (weights differ)",
+            )
+
+    for key in sorted(groups, key=repr):
+        group = groups[key]
+        if len(group) < 2:
+            continue
+        target = str(key[1])
+        mod = modules[target]
+        in_shape: tuple[int, ...] = key[2]
+        in_dtype = key[3]
+        out_shape: tuple[int, ...] = key[4]
+        out_dtype = key[5]
+
+        blocker = _submodule_batch_blocker(mod)
+        if blocker is not None:
+            _record_submodule_decline(gm, f"{target}: {blocker}")
+            continue
+
+        in_nodes = [n.args[0] for n in group]
+        if len(set(in_nodes)) != len(in_nodes):
+            _record_submodule_decline(gm, f"{target}: streams share an input node")
+            continue
+        if not _are_independent_nodes(group, ancestry):
+            _record_submodule_decline(gm, f"{target}: calls are dependent, not independent streams")
+            continue
+
+        infos = [_sibling_slice_info(inp) for inp in in_nodes]
+        if any(info is None for info in infos):
+            _record_submodule_decline(
+                gm,
+                f"{target}: inputs are not sibling slices of one stacked tensor",
+            )
+            continue
+        valid_infos = [info for info in infos if info is not None]
+        sources = {info[0] for info in valid_infos}
+        stack_dims = {info[1] for info in valid_infos}
+        if len(sources) != 1 or len(stack_dims) != 1:
+            _record_submodule_decline(
+                gm,
+                f"{target}: sibling slices do not share one stacked source and stack dim",
+            )
+            continue
+        src = valid_infos[0][0]
+        stack_dim = valid_infos[0][1]
+        src_shape = _concrete_shape(extract_node_shape_dtype(src)[0])
+        src_dtype = extract_node_shape_dtype(src)[1]
+        assert src_shape is not None  # _sibling_slice_info requires concrete source shape
+        expected_slice_shape = src_shape[:stack_dim] + src_shape[stack_dim + 1 :]
+        if in_shape != expected_slice_shape or (
+            src_dtype is not None and in_dtype is not None and src_dtype != in_dtype
+        ):
+            _record_submodule_decline(
+                gm,
+                f"{target}: slice shape/dtype does not match the stacked source",
+            )
+            continue
+
+        num_cameras = src_shape[stack_dim]
+        indices = sorted(info[2] for info in valid_infos)
+        if indices != list(range(num_cameras)):
+            _record_submodule_decline(
+                gm,
+                f"{target}: incomplete camera set {indices} for {num_cameras} stacked slices",
+            )
+            continue
+
+        ordered = [node for _info, node in sorted(zip(valid_infos, group), key=lambda pair: pair[0][2])]
+        num_streams = len(ordered)
+        b_each = in_shape[0]
+        batched_in_shape = (num_streams * b_each,) + in_shape[1:]
+        batched_out_shape = (num_streams * b_each,) + out_shape[1:]
+        batch_dtype = in_dtype or src_dtype or torch.float32
+        out_batch_dtype = out_dtype or batch_dtype
+
+        with gm.graph.inserting_before(src.next):
+            created: list[str] = []
+            base = src
+            if stack_dim > 0:
+                perm = [stack_dim] + [d for d in range(len(src_shape)) if d != stack_dim]
+                permuted = gm.graph.call_function(torch.permute, (src, tuple(perm)))
+                permuted.meta["markat_shape"] = tuple(src_shape[d] for d in perm)
+                permuted.meta["markat_dtype"] = src_dtype or batch_dtype
+                created.append(permuted.name)
+                base = permuted
+            reshaped = gm.graph.call_function(torch.reshape, (base, list(batched_in_shape)))
+            reshaped.meta["markat_shape"] = batched_in_shape
+            reshaped.meta["markat_dtype"] = batch_dtype
+            cloned = gm.graph.call_function(torch.clone, (reshaped,))
+            cloned.meta["markat_shape"] = batched_in_shape
+            cloned.meta["markat_dtype"] = batch_dtype
+            created.extend([reshaped.name, cloned.name])
+
+            batched_out = gm.graph.call_module(target, (cloned,))
+            batched_out.meta["markat_shape"] = batched_out_shape
+            batched_out.meta["markat_dtype"] = out_batch_dtype
+            split_node = gm.graph.call_function(
+                torch.split,
+                (batched_out, [b_each] * num_streams),
+                {"dim": 0},
+            )
+            split_node.meta["markat_shape"] = batched_out_shape
+            split_node.meta["markat_dtype"] = out_batch_dtype
+            created.extend([batched_out.name, split_node.name])
+            for stream_idx, original in enumerate(ordered):
+                item_node = gm.graph.call_function(operator.getitem, (split_node, stream_idx))
+                item_node.meta["markat_shape"] = out_shape
+                item_node.meta["markat_dtype"] = out_batch_dtype
+                original.replace_all_uses_with(item_node)
+                created.append(item_node.name)
+
+        created_names.extend(created)
+        carried_lineages.extend(
+            lineage
+            for lineage in (node.meta.get("markat_lineage") for node in group)
+            if lineage is not None
+        )
+        total_stages += 1
+        stream_widths.add(num_streams)
+        gm.graph.eliminate_dead_code()
+
+    return total_stages, stream_widths, tuple(created_names), tuple(carried_lineages)
+
+
 def vectorize_isomorphic_streams(
     gm: fx.GraphModule, skip_rewrites: set[str] | None = None
 ) -> list[RewriteEvent]:
@@ -324,6 +672,9 @@ def vectorize_isomorphic_streams(
     )
     batch_key = next_rewrite_key(
         gm, "robotics_multistream", "isomorphic_stream_batch_vectorization"
+    )
+    tower_key = next_rewrite_key(
+        gm, "robotics_multistream", "isomorphic_submodule_stream_batching"
     )
     if skip_rewrites and grid_key in skip_rewrites:
         grid_sample_stages = 0
@@ -471,7 +822,17 @@ def vectorize_isomorphic_streams(
         if not merged_this_round:
             break
 
-    if total_zippered_stages > 0 or grid_sample_stages > 0:
+    if skip_rewrites and tower_key in skip_rewrites:
+        tower_stages = 0
+        tower_widths: set[int] = set()
+        tower_targets: tuple[str, ...] = ()
+        tower_carried: tuple[Any, ...] = ()
+    else:
+        tower_stages, tower_widths, tower_targets, tower_carried = (
+            _vectorize_submodule_streams(gm)
+        )
+
+    if total_zippered_stages > 0 or grid_sample_stages > 0 or tower_stages > 0:
         _cleanup_unused_submodules_and_buffers(gm)
         gm.graph.lint()
         gm.recompile()
@@ -504,6 +865,21 @@ def vectorize_isomorphic_streams(
                 rewrite_id=batch_key,
                 target_nodes=tuple(dict.fromkeys(batch_targets)),
                 carried_lineage=tuple(batch_carried),
+            )
+        )
+    if tower_stages > 0:
+        events.append(
+            RewriteEvent(
+                phase="robotics_multistream",
+                rule_name="isomorphic_submodule_stream_batching",
+                description=(
+                    f"Vectorized {tower_stages} repeated submodule stream group(s) "
+                    f"(streams={sorted(tower_widths)}) into single batched execution "
+                    "on sibling slices of one stacked tensor"
+                ),
+                rewrite_id=tower_key,
+                target_nodes=tuple(dict.fromkeys(tower_targets)),
+                carried_lineage=tower_carried,
             )
         )
     return events
