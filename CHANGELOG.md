@@ -81,6 +81,30 @@ All notable changes to Markat are documented here. This project follows
   structure in CI with measured parity pins.
 
 ### Fixed
+- MKT-1314: **safety-relevant -- new explicit rollout `convention` parameter.**
+  The hoisted Euler rollout hardcoded `t = k/K`, `dt = +1/K`
+  (`noise_at_zero`), so NOISE_AT_ONE policies whose host integrator runs
+  `t: 1 -> 0` with `dt = -1/K` silently produced wrong actions while the
+  internal hoist/ORT fidelity -- computed under that same hardcoded
+  convention -- reported a misleadingly perfect score. `convention:
+  Literal["noise_at_zero", "noise_at_one"]` is now plumbed through
+  `HoistedDiffusionRollout` (constructor + keyword-only per-call override
+  in `rollout_euler`), `hoist_loop_invariant_conditioning` (including its
+  internal fidelity reference rollout), and `export_hoisted_bundle`,
+  whose schedule JSON records `convention`, `t_start`, `t_end`, and the
+  *signed* `dt`; the generated C++ runner evaluates
+  `kStartTime + k * kStepDt` from those fields instead of a hardcoded
+  positive grid. **NOISE_AT_ONE adopters must set
+  `convention="noise_at_one"`** -- the default remains `noise_at_zero`
+  for backward compatibility (default trajectories, schedule fields, and
+  runner behaviour are unchanged apart from the added schedule fields),
+  so existing NOISE_AT_ONE users get no warning from the old behaviour
+  and must opt in explicitly. Internal fidelity remains
+  exact-vs-hoisted under the *declared* convention and cannot detect a
+  wrong declaration; the host integrator is the oracle. Pinned by
+  analytic-trajectory tests (`v = 1 + t` at K=4: `+1.375` under
+  `noise_at_zero`, `-1.625` under `noise_at_one`) and schedule/runner
+  simulation tests in `tests/test_rollout_convention.py`.
 - MKT-1306: identity elision no longer flips the sign of a `-0.0` input.
   `(-0.0) + (+0.0)` is `+0.0` in IEEE-754/torch, but both the ATen identity
   pass and the e-graph `add_zero_*` rules elided `x + 0.0` to `x`, so a
