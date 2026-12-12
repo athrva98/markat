@@ -23,31 +23,42 @@ num_heads=4, image_size=32, patch_size=8, num_classes=10 -> mlp_dim=384,
 245,098 params; demo seed 1301; input (1, 3, 32, 32); 3 calibration
 batches), measured on the development host (PYTHONHASHSEED=0):
 
-- FP32 baseline (plain torch.onnx): 1,090,767 bytes, 94 nodes.
-- base: 507,725 bytes (ratio 0.46547521147962856), SQNR
-  30.585169426542713 dB, max abs diff 0.0305899977684021, cosine
-  0.9998413324356079, relative L2 0.02956252522620229, 14/14 INT8 layers,
-  FX nodes 35 -> 31, ONNX nodes 204, fusion 13 QGemm + 1 QLinearConv,
+- FP32 baseline (plain torch.onnx): 1,090,227 bytes measured today
+  (pin band 1,090,767 +/-10%), 94 nodes.
+- base: 615,533 bytes (ratio 0.5645915942276242), SQNR
+  35.40666182367087 dB, max abs diff 0.014353007078170776, cosine
+  0.9999125599861145, relative L2 0.01696941648542805, 7/14 INT8 layers
+  (7 FP32), FX nodes 35 -> 31, ONNX nodes 145, fusion 7 QGemm,
   AWQ events 0, GPTQ events 0.
-- awq: 510,078 bytes (ratio 0.46763240912128806), SQNR
-  29.583221323521343 dB, max abs diff 0.0390009880065918, cosine
-  0.9996774196624756, relative L2 0.033177139114989755, 14/14 INT8 layers,
-  AWQ events 1 (3 groups: blocks.0.ln2, blocks.1.ln2, norm; 6 target
-  nodes), GPTQ events 0.
-- gptq: 507,725 bytes (ratio 0.46547521147962856), SQNR
-  29.34168978769251 dB, max abs diff 0.03823217749595642, cosine
-  0.9994455575942993, relative L2 0.03411265410451722, 14/14 INT8 layers,
-  GPTQ events 1 on 14 layers (every selected INT8 layer), AWQ events 0.
+- awq: 603,737 bytes (ratio 0.5537718291695216), SQNR
+  28.921300300016295 dB, max abs diff 0.03499738872051239, cosine
+  0.9993595480918884, relative L2 0.03580428331575106, 8/14 INT8 layers
+  (6 FP32), ONNX nodes 154, fusion 8 QGemm, AWQ events 1 (3 groups:
+  blocks.0.ln2, blocks.1.ln2, norm; 6 target nodes), GPTQ events 0.
+- gptq: 587,246 bytes (ratio 0.5386456215081813), SQNR
+  33.74043947077755 dB, max abs diff 0.021836280822753906, cosine
+  0.9998277425765991, relative L2 0.02055786578892053, 9/14 INT8 layers
+  (5 FP32), ONNX nodes 163, fusion 9 QGemm, GPTQ events 1 on 9 layers
+  (every selected INT8 layer), AWQ events 0.
+
+MKT-1345 re-pin: under MKT-1338 QDQ-overhead pricing + MKT-1339
+INT8-static x150 distortion pricing the planner now leaves roughly half
+the layers FP32 in every variant (measured INT8 counts 7 base / 8 awq /
+9 gptq, previously 14/14/14), so artifacts grew (507,725 -> 615,533 base)
+while base/gptq fidelity improved; the awq variant's SQNR (28.92 dB) sits
+below its pre-re-pin 29.58 dB because AWQ scaling re-plans a different
+8-layer INT8 set, still above the unchanged floor.
 
 The SQNR floor (25.0 dB) and cosine floor (0.99) are this repo's
 established strict floors for static INT8 (``tests/test_examples_smoke.py``,
-``tests/test_ort_execution_gate.py``); the thinnest measured margin above
-the floor is 4.34 dB (gptq). The relative-L2 ceiling (0.05) is the
-planner's default budget (``QuantizationConfig.max_relative_l2_error``);
-the max-abs ceiling keeps 10x margin over the largest measured value
-(0.0390), and the byte-ratio ceiling (0.6) keeps ~28% margin over the
-largest measured ratio (0.4676). Per-config byte bands keep +/-10%
-around the measured sizes. This smoke sizing was chosen on measured
+``tests/test_ort_execution_gate.py``) and are unchanged; the thinnest
+measured margin above the floor is 3.92 dB (awq). The relative-L2 ceiling
+(0.05) is the planner's default budget
+(``QuantizationConfig.max_relative_l2_error``); the max-abs ceiling keeps
+10x margin over the largest measured value (0.0350), and the byte-ratio
+ceiling (0.6, unchanged) keeps ~6% margin over the largest measured
+ratio (0.5646). Per-config byte bands keep +/-10% around the measured
+sizes. This smoke sizing was chosen on measured
 grounds during development: an embed-32 probe's INT8 artifact was
 *larger* than its FP32 baseline (QDQ overhead dominates ~27k params),
 and an embed-64/depth-2 probe's baseline SQNR (25.94 dB) cleared the
@@ -96,18 +107,20 @@ _SMOKE_KWARGS = {
     "patch_size": 8,
     "num_classes": 10,
 }
-#: Measured 0.0390009880065918 (awq, the largest); ceiling keeps 10x margin.
+#: Measured 0.03499738872051239 (awq, the largest); ceiling keeps 10x margin.
 MAX_ABS_CEILING = 0.39
-#: Measured thinnest margin: gptq SQNR 29.34168978769251 dB clears this by 4.34 dB.
+#: Measured thinnest margin: awq SQNR 28.921300300016295 dB clears this by 3.92 dB.
 SQNR_FLOOR_DB = 25.0
-#: Measured minimum cosine 0.9994455575942993 (gptq).
+#: Measured minimum cosine 0.9993595480918884 (awq).
 COSINE_FLOOR = 0.99
-#: Planner default budget; measured maximum relative L2 is 0.03411265410451722.
+#: Planner default budget; measured maximum relative L2 is 0.03580428331575106 (awq).
 RELATIVE_L2_CEILING = 0.05
-#: Measured maximum bytes ratio 0.46763240912128806 (awq); ~28% margin.
+#: Measured maximum bytes ratio 0.5645915942276242 (base); ceiling unchanged.
 BYTES_RATIO_CEILING = 0.6
-#: Measured artifact bytes per variant; pins keep a +/-10% band.
-MEASURED_BYTES = {"base": 507_725, "awq": 510_078, "gptq": 507_725}
+#: Measured artifact bytes per variant (MKT-1345); pins keep a +/-10% band.
+MEASURED_BYTES = {"base": 615_533, "awq": 603_737, "gptq": 587_246}
+#: Measured INT8_STATIC_QDQ layers per variant (MKT-1345; remainder FP32).
+MEASURED_INT8_LAYERS = {"base": 7, "awq": 8, "gptq": 9}
 #: Measured FP32 baseline artifact bytes (plain torch.onnx, opset 19).
 MEASURED_FP32_BYTES = 1_090_767
 
@@ -265,14 +278,17 @@ def test_run_demo_tiny_vit_three_configs_smoke(tmp_path: Path) -> None:
         assert artifact_path.is_file()
         assert artifact_path.stat().st_size == cfg["artifact_bytes"]
 
-        # Structural observables: QDQ planning actually happened in every
-        # configuration, and the ONNX graph grew Q/DQ pairs over FP32.
-        assert cfg["int8_layers"] >= 12  # measured 14 of 14 planned
+        # Structural observables (MKT-1345 measured selections): QDQ
+        # planning happened in every configuration, but under MKT-1338/1339
+        # pricing only part of the layer set still plans INT8 (the rest
+        # FP32); the ONNX graph still grew Q/DQ pairs over FP32.
+        assert cfg["int8_layers"] == MEASURED_INT8_LAYERS[variant]
         assert cfg["scheme_counts"]["int8_static_qdq"] == cfg["int8_layers"]
-        assert cfg["fusion_audit"]["qlinear_gemm"] >= 12  # measured 13
-        assert cfg["fusion_audit"]["qlinear_conv"] >= 1  # measured 1
+        assert cfg["scheme_counts"]["fp32"] == cfg["quantized_layers"] - cfg["int8_layers"]
+        assert cfg["fusion_audit"]["qlinear_gemm"] == MEASURED_INT8_LAYERS[variant]
+        assert cfg["fusion_audit"].get("qlinear_conv", 0) == 0  # measured: none
         assert cfg["fx_nodes_after"] < cfg["fx_nodes_before"]  # measured 31 < 35
-        assert cfg["onnx_nodes"] > summary["fp32_baseline_nodes"]  # measured 204 > 94
+        assert cfg["onnx_nodes"] > summary["fp32_baseline_nodes"]  # measured 145/154/163 > 94
 
         # Executed-artifact validity and pinned parity vs original FP32 torch
         # (reference captured pre-simplify; SQNR floors measured-then-margined).
@@ -283,12 +299,14 @@ def test_run_demo_tiny_vit_three_configs_smoke(tmp_path: Path) -> None:
         assert cfg["cosine_similarity"] >= COSINE_FLOOR
         assert cfg["relative_l2"] <= RELATIVE_L2_CEILING
 
-    # Measured ordering on the same INT8 grid: GPTQ changes codes, not
-    # sizes; AWQ's scaled weights serialize a few KB larger.
+    # Measured ordering (MKT-1345): the variants no longer share one INT8
+    # grid — AWQ/GPTQ preprocessing re-plans a different INT8 layer count
+    # per variant (7 base / 8 awq / 9 gptq), so artifact sizes order
+    # strictly by INT8 count: gptq 587,246 < awq 603,737 < base 615,533.
     base_bytes = summary["configs"]["base"]["artifact_bytes"]
+    awq_bytes = summary["configs"]["awq"]["artifact_bytes"]
     gptq_bytes = summary["configs"]["gptq"]["artifact_bytes"]
-    assert abs(gptq_bytes - base_bytes) <= 0.01 * base_bytes  # measured equal
-    assert summary["configs"]["awq"]["artifact_bytes"] >= base_bytes  # measured +2,353
+    assert gptq_bytes < awq_bytes < base_bytes
 
     # The opt-in searches actually fired — and only in their own config.
     configs = summary["configs"]
@@ -304,7 +322,7 @@ def test_run_demo_tiny_vit_three_configs_smoke(tmp_path: Path) -> None:
 
     assert configs["gptq"]["gptq_events"] == 1
     # Every selected INT8 layer carries a Hessian and was compensated
-    # (measured: all 14).
+    # (measured: all 9 of the gptq variant's INT8 layers).
     assert configs["gptq"]["gptq_layers"] == configs["gptq"]["int8_layers"]
     assert configs["gptq"]["gptq_description"] is not None
     assert "act_order=off" in configs["gptq"]["gptq_description"]
@@ -498,9 +516,9 @@ def test_render_summary_table_reports_measured_fields() -> None:
     table = demo.render_summary_table(_synthetic_summary())
     assert table.startswith("| Metric | Value |")
     assert "| FP32 baseline artifact (bytes) | 1,090,767 |" in table
-    assert "| INT8_STATIC_QDQ (baseline) | 507,725 | 0.465 | 30.59 |" in table
-    assert "| INT8_STATIC_QDQ + AWQ | 510,078 | 0.468 | 29.58 |" in table
-    assert "| INT8_STATIC_QDQ + GPTQ | 507,725 | 0.465 | 29.34 |" in table
+    assert "| INT8_STATIC_QDQ (baseline) | 615,533 | 0.564 | 30.59 |" in table
+    assert "| INT8_STATIC_QDQ + AWQ | 603,737 | 0.553 | 29.58 |" in table
+    assert "| INT8_STATIC_QDQ + GPTQ | 587,246 | 0.538 | 29.34 |" in table
     assert "14 of 14 planned | 0 | 0 (0) | True | True |" in table
     assert "14 of 14 planned | 1 | 0 (0) | True | True |" in table
     assert "14 of 14 planned | 0 | 1 (14) | True | True |" in table
@@ -520,7 +538,7 @@ def test_render_summary_table_reports_measured_fields() -> None:
     degraded = demo.render_summary_table(unavailable)
     assert "| INT8_STATIC_QDQ + AWQ | unavailable | unavailable |" in degraded
     assert "- INT8_STATIC_QDQ + AWQ: installed markat lacks enable_awq_scaling" in degraded
-    assert "| INT8_STATIC_QDQ + AWQ | 510,078 |" not in degraded
+    assert "| INT8_STATIC_QDQ + AWQ | 603,737 |" not in degraded
 
     # The FP32-baseline-skipped rendering path (slice-1 convention).
     summary = _synthetic_summary()

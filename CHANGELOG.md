@@ -452,6 +452,28 @@ All notable changes to Markat are documented here. This project follows
   structure in CI with measured parity pins.
 
 ### Fixed
+- MKT-1345: re-pin the corpus/example manifests to the planner selections
+  MKT-1338 (FP8 x20 + QDQ-overhead pricing) and MKT-1339 (INT8-static x150
+  rollout-distortion pricing) legitimately produce. Measured changes: the
+  knapsack-stress corpus entry drops 4 INT8 layers to FP16 (qgemm 11 -> 7,
+  Q/DQ 33 -> 21, fidelity 71.354/72.688 dB vs the unchanged 30 dB floors),
+  the SmoothQuant-outlier entry plans FP16 everywhere (Q/DQ 6 -> 0,
+  75.728/66.798 dB vs 25 dB), the VGG-like classifier Gemm leaves INT8
+  (Q/DQ 15 -> 12, 60.757/60.819 dB vs 35 dB), and diffusion_hoist_k8 plans
+  FP16 for denoise_step_film + simplified_linear_2 (135.722/139.215 dB and
+  159.279 dB rollout vs 60 dB). The example smokes follow the same measured
+  selections: the diffusion bundle's scene graph sheds its INT8 Q/DQ pairs
+  (51 -> 41 nodes off / 53 -> 43 int8, cache scales byte-identical), the
+  ResNet-18 demo plans FP32 for all 21 layers (0 INT8, byte ratio
+  0.9993555118119489, SQNR 125.02 dB vs the unchanged 25 dB floor), and the
+  tiny-ViT demo plans 7/8/9 INT8 layers per variant (615,533 / 603,737 /
+  587,246 bytes; SQNRs 35.41/28.92/33.74 dB vs the unchanged 25 dB floor,
+  byte-ratio ceiling 0.6 unchanged). No SQNR/cosine/relative-L2 floor or
+  ceiling moved. The AWQ corpus-outlier scaling pin keeps its +2.0 dB
+  assertion: at production pricing both arms plan FP16 and the delta
+  inverts (71.740 -> 61.993 dB, calibration undisturbed), so both arms use
+  the MKT-1339 forcing idiom and re-measure symmetrically at INT8
+  (28.884445312688758 -> 33.434245322859915 dB, +4.5498 dB).
 - MKT-1343: close the promotion-3 patch-coverage gap in the eager-SDPA
   finder/evaluator (57 snapshot lines in
   ``src/markat/structure/specializer.py``). No behaviour change: five

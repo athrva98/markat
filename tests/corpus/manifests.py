@@ -218,15 +218,21 @@ MANIFESTS: dict[str, Manifest] = {
             "quantization:sensitivity_knapsack_mixed_precision": 1,
         },
         egraph_rule_multiset={},
+        # MKT-1345 re-pin (measured): under MKT-1338 QDQ-overhead pricing +
+        # MKT-1339 INT8-static x150 distortion pricing the classifier Gemm
+        # leaves INT8 for FP16 (features.0/3/6/9 stay INT8): qlinear_gemm
+        # 1 -> 0, Q/DQ pairs 15 -> 12, param_byte_delta -72272.0 -> -71992.0.
+        # Measured fidelity 60.757 dB FX / 60.819 dB ORT clears the unchanged
+        # 35.0 dB floors.
         fusion_audit={
             "qlinear_conv": 4,
-            "qlinear_gemm": 1,
+            "qlinear_gemm": 0,
             "unfused_qdq_around_quantized": 0,
         },
-        qdq_counts=(15, 15),
+        qdq_counts=(12, 12),
         node_delta=-4,
         flops_delta=-286720.0,
-        param_byte_delta=-72272.0,
+        param_byte_delta=-71992.0,
         sqnr_floor_db=35.0,
         cosine_floor=0.999,
         ort_sqnr_floor_db=35.0,
@@ -675,11 +681,17 @@ MANIFESTS: dict[str, Manifest] = {
             "quantization:sensitivity_knapsack_mixed_precision": 1,
         },
         egraph_rule_multiset={},
-        fusion_audit={"qlinear_gemm": 2, "unfused_qdq_around_quantized": 0},
-        qdq_counts=(6, 6),
+        # MKT-1345 re-pin (measured): under MKT-1338 QDQ-overhead pricing +
+        # MKT-1339 INT8-static x150 distortion pricing every layer now plans
+        # FP16 (fused_horizontal_linear_0/out/up): no QDQ nodes remain
+        # (qlinear_gemm 2 -> 0, Q/DQ counts (6, 6) -> (0, 0)) and
+        # param_byte_delta -9088.0 -> -7056.0. Measured fidelity 75.728 dB
+        # FX / 66.798 dB ORT clears the unchanged 25.0 dB floors.
+        fusion_audit={"qlinear_gemm": 0, "unfused_qdq_around_quantized": 0},
+        qdq_counts=(0, 0),
         node_delta=2,
         flops_delta=0.0,
-        param_byte_delta=-9088.0,
+        param_byte_delta=-7056.0,
         sqnr_floor_db=25.0,
         cosine_floor=0.999,
         ort_sqnr_floor_db=25.0,
@@ -862,9 +874,23 @@ MANIFESTS: dict[str, Manifest] = {
             "rollout_flop_reduction_ratio": 0.838104,
         },
         precision_props={
-            # INT8 re-planning of the same seeded model: the protected action
-            # head stays FP16 while five surrounding layers go INT8.
-            "scheme_multiset": {"fp16": 1, "int8_static_qdq": 5},
+            # MKT-1345 re-pin (measured): under MKT-1338 QDQ-overhead
+            # pricing + MKT-1339 INT8-static x150 distortion pricing,
+            # denoise_step_film and simplified_linear_2 leave INT8 for FP16
+            # (scene_encoder.conv + simplified_linear{,_1} stay INT8):
+            # scheme multiset {fp16: 1, int8_static_qdq: 5} ->
+            # {fp16: 3, int8_static_qdq: 3}. The protected action head stays
+            # FP16. Measured fidelity 135.722 dB FX / 139.215 dB ORT and
+            # 159.279 dB rollout clear the unchanged 60.0 dB floors.
+            "scheme_multiset": {"fp16": 3, "int8_static_qdq": 3},
+            "layer_schemes": {
+                "denoise_step_action_head": "fp16",
+                "denoise_step_film": "fp16",
+                "scene_encoder.conv": "int8_static_qdq",
+                "simplified_linear": "int8_static_qdq",
+                "simplified_linear_1": "int8_static_qdq",
+                "simplified_linear_2": "fp16",
+            },
             "protected_schemes": {"denoise_step_action_head": "fp16"},
         },
         hoist_sqnr_floor_db=60.0,
@@ -918,21 +944,26 @@ MANIFESTS: dict[str, Manifest] = {
             "quantization:sensitivity_knapsack_mixed_precision": 1,
         },
         egraph_rule_multiset={},
-        fusion_audit={"qlinear_gemm": 11, "unfused_qdq_around_quantized": 0},
-        qdq_counts=(33, 33),
+        # MKT-1345 re-pin (measured): under MKT-1338 QDQ-overhead pricing +
+        # MKT-1339 INT8-static x150 distortion pricing, dec.1 and enc.7/8/9
+        # leave INT8 for FP16: qlinear_gemm 11 -> 7, Q/DQ pairs 33 -> 21,
+        # param_byte_delta -43584.0 -> -40000.0. Measured fidelity 71.354 dB
+        # FX / 72.688 dB ORT clears the unchanged 30.0 dB floors.
+        fusion_audit={"qlinear_gemm": 7, "unfused_qdq_around_quantized": 0},
+        qdq_counts=(21, 21),
         node_delta=0,
         flops_delta=0.0,
-        param_byte_delta=-43584.0,
+        param_byte_delta=-40000.0,
         sqnr_floor_db=30.0,
         cosine_floor=0.999,
         ort_sqnr_floor_db=30.0,
         ort_cosine_floor=0.999,
         precision_props={
-            "scheme_multiset": {"fp16": 6, "int8_static_qdq": 11},
+            "scheme_multiset": {"fp16": 10, "int8_static_qdq": 7},
             "layer_schemes": {
                 "action_head": "fp16",
                 "dec.0": "fp16",
-                "dec.1": "int8_static_qdq",
+                "dec.1": "fp16",
                 "enc.0": "int8_static_qdq",
                 "enc.1": "int8_static_qdq",
                 "enc.10": "fp16",
@@ -942,9 +973,9 @@ MANIFESTS: dict[str, Manifest] = {
                 "enc.4": "int8_static_qdq",
                 "enc.5": "int8_static_qdq",
                 "enc.6": "int8_static_qdq",
-                "enc.7": "int8_static_qdq",
-                "enc.8": "int8_static_qdq",
-                "enc.9": "int8_static_qdq",
+                "enc.7": "fp16",
+                "enc.8": "fp16",
+                "enc.9": "fp16",
                 "mid": "fp16",
                 "pose_head": "fp16",
             },
