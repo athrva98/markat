@@ -366,11 +366,22 @@ def test_census_fixture_attribution_identities(census_report: SimplificationRepo
         {QuantScheme.FP32, *SimplificationConfig().quantization.candidate_schemes}
     )
     assert quant["planner_layers"] > 0
-    assert quant["planner_candidate_evals"] == quant["planner_layers"] * schemes_per_layer
-    assert quant["planner_scheme_slots"] == quant["planner_candidate_evals"]
-    assert quant["planner_candidate_attempts"] == quant["planner_candidate_evals"]
+    assert quant["planner_scheme_slots"] == quant["planner_layers"] * schemes_per_layer
+    # MKT-1347: every layer's INT8-static candidate is built, then pruned
+    # before its forward by the output-grid distortion lower bound (the
+    # measured weight-only candidate dominates it on benefit/latency/
+    # distortion), so evals drop by exactly the pruned count while attempts
+    # (builds) are unchanged and selections are identical.
+    assert quant["planner_pruned_before_eval"] == quant["planner_layers"]
+    assert quant["planner_pruned_static_grid_dominated"] == quant["planner_layers"]
+    assert quant["planner_candidate_evals"] == (
+        quant["planner_scheme_slots"] - quant["planner_pruned_before_eval"]
+    )
+    assert quant["planner_candidate_attempts"] == quant["planner_scheme_slots"]
     assert quant["planner_candidate_failures"] == 0
-    # One reference forward per layer + one forward per non-FP32 candidate.
+    # One reference forward per layer + one forward per non-FP32 candidate;
+    # the reference replaces the FP32 candidate's (trivial) slot, so the
+    # forward count still equals the candidate-eval count.
     assert quant["planner_forward_evals"] == quant["planner_candidate_evals"]
     assert quant["calibration_batches"] == 1
 
