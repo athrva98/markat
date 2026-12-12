@@ -116,11 +116,16 @@ def _try_specialize_mha(
     config: StructuralConfig,
     observed_masks: dict[str, torch.Tensor] | None,
     discoveries: dict[str, str],
+    *,
+    candidate_nodes: list[fx.Node] | None = None,
 ) -> list[RewriteEvent]:
     events: list[RewriteEvent] = []
     modules = dict(gm.named_modules())
 
-    for node in list(gm.graph.nodes):
+    # ``candidate_nodes`` (MKT-1346 fused sweep) supplies node identities
+    # only: module lookup and every gate below still re-read live state, so
+    # applying a shared candidate list is identical to scanning here.
+    for node in candidate_nodes if candidate_nodes is not None else list(gm.graph.nodes):
         if node.op != "call_module":
             continue
         mod = modules.get(str(node.target))
@@ -291,13 +296,15 @@ def _try_specialize_decomposed_baddbmm_attention(
     config: StructuralConfig,
     observed_masks: dict[str, torch.Tensor] | None,
     discoveries: dict[str, str],
+    *,
+    candidate_nodes: list[fx.Node] | None = None,
 ) -> list[RewriteEvent]:
     """Recognize decomposed ATen attention `baddbmm(mask, q_scaled, transpose(k, -2, -1)) -> softmax -> bmm(..., v)`."""
     events: list[RewriteEvent] = []
     existing_names = {name for name, _ in gm.named_modules()}
     idx = 0
 
-    for node in list(gm.graph.nodes):
+    for node in candidate_nodes if candidate_nodes is not None else list(gm.graph.nodes):
         if node.op != "call_function" or "bmm" not in getattr(node.target, "__name__", str(node.target)):
             continue
         if "baddbmm" in getattr(node.target, "__name__", str(node.target)) or len(node.args) != 2:
@@ -425,13 +432,15 @@ def _try_specialize_functional_sdpa(
     config: StructuralConfig,
     observed_masks: dict[str, torch.Tensor] | None,
     discoveries: dict[str, str],
+    *,
+    candidate_nodes: list[fx.Node] | None = None,
 ) -> list[RewriteEvent]:
     """Specialize `F.scaled_dot_product_attention(q, k, v, attn_mask=...)` calls."""
     events: list[RewriteEvent] = []
     existing_names = {name for name, _ in gm.named_modules()}
     idx = 0
 
-    for node in list(gm.graph.nodes):
+    for node in candidate_nodes if candidate_nodes is not None else list(gm.graph.nodes):
         if node.op != "call_function" or node.target is not F.scaled_dot_product_attention:
             continue
         if len(node.args) < 3:
@@ -1003,6 +1012,20 @@ def _concrete_last_dim(node: fx.Node) -> int | None:
 
 def _is_assert_node(node: fx.Node) -> bool:
     return _idiom_op_name(node).startswith("_assert")
+
+
+def _node_erased(node: fx.Node) -> bool:
+    """True when fx has erased ``node`` (``erase_node``/dead-code elimination).
+
+    The fused recognition sweep (MKT-1346) computes finder results once and
+    then applies recognizers in sequence; a chain whose pivotal node an
+    earlier recognizer erased is gone exactly as a fresh finder run on the
+    mutated graph would (not) find it, so recognizers skip it silently
+    instead of evaluating gates against an erased node (whose args fx has
+    nulled). ``getattr`` keeps this a no-op filter on fx versions without
+    the flag, where gates simply see the stale node as before fusion.
+    """
+    return bool(getattr(node, "_erased", False))
 
 
 def _mean_keepdim_is_true(mean_node: fx.Node) -> bool:
@@ -1664,17 +1687,207 @@ def _count_rope_idioms(nodes: list[fx.Node]) -> tuple[int, int]:
     return cat_count, write_count
 
 
-def _diagnose_unlowered_idioms(gm: fx.GraphModule) -> list[RewriteEvent]:
+class _SharedIdiomResults(NamedTuple):
+    """Finder results computed once by the fused sweep (MKT-1346), shared by
+    the recognizers that consume them and by diagnostics afterwards.
+
+    ``rewrote_*`` hold ``id()`` of each rewritten chain's stable pivotal
+    node (eager AV matmul, RMSNorm multiply-back, RoPE slice-write
+    destination base, chunk completion add): diagnostics counts a shared
+    chain exactly when its own recognizer did not rewrite it and the chain
+    is still present in the graph (see the ``_still_present`` validators),
+    which is the same set a fresh diagnostic finder run would count on the
+    post-recognizer graph for disjoint idiom families.
+    """
+
+    eager_chains: list[_EagerAttentionChain]
+    rms_chains: list[_DecomposedRMSNormChain]
+    rope_groups: list[_RopeSliceWriteGroup]
+    rope_completions: list[_RopeCatCompletion]
+    rewrote_eager_av_ids: frozenset[int]
+    rewrote_rms_mulback_ids: frozenset[int]
+    rewrote_rope_base_ids: frozenset[int]
+    rewrote_chunk_add_ids: frozenset[int]
+
+
+def _arg_is(node: fx.Node, target: fx.Node) -> bool:
+    return any(arg is target for arg in node.args)
+
+
+def _eager_chain_still_present(chain: _EagerAttentionChain) -> bool:
+    """Live-link revalidation of a shared eager chain (diagnostics only)."""
+    pivotal = [
+        chain.softmax_node,
+        chain.qk_matmul,
+        chain.av_matmul,
+        *chain.walk_nodes,
+        *chain.attn_cast_nodes,
+    ]
+    if chain.k_transpose_node is not None:
+        pivotal.append(chain.k_transpose_node)
+    if any(_node_erased(node) for node in pivotal):
+        return False
+    if not chain.softmax_node.args or not isinstance(chain.softmax_node.args[0], fx.Node):
+        return False
+    qk_matmul, saw_mask = _find_scores_matmul(chain.softmax_node.args[0])
+    if qk_matmul is not chain.qk_matmul or not saw_mask:
+        return False
+    av_matmul, _casts, _via_dropout = _av_matmul_through_passthrough(chain.softmax_node)
+    return av_matmul is chain.av_matmul
+
+
+def _rms_chain_still_present(chain: _DecomposedRMSNormChain) -> bool:
+    """Live-link revalidation of a shared RMSNorm chain (diagnostics only)."""
+    if any(_node_erased(node) for node in chain.internal_nodes):
+        return False
+    if not chain.mean_node.args or not isinstance(chain.mean_node.args[0], fx.Node):
+        return False
+    square_core, _casts = _cast_chain(chain.mean_node.args[0])
+    if square_core is not chain.square_node:
+        return False
+    if not chain.square_node.args or not isinstance(chain.square_node.args[0], fx.Node):
+        return False
+    live_base_core = _strip_idiom_cast(chain.square_node.args[0])
+    operands = [arg for arg in chain.mulback_node.args if isinstance(arg, fx.Node)]
+    if not any(operand is chain.effective_inv for operand in operands):
+        return False
+    return any(
+        _strip_idiom_cast(operand) is live_base_core
+        for operand in operands
+        if operand is not chain.effective_inv
+    )
+
+
+def _rope_completion_live_base(completion: _RopeCatCompletion) -> fx.Node | None:
+    """Base tensor a shared completion's lo part slices/chunks, re-read live.
+
+    An earlier recognizer may have rewired the lo part's source to its
+    replacement node; the stored base is stale then, the live source is not.
+    """
+    part_info = _rope_chunk_part_info(completion.lo_part)
+    if part_info is not None:
+        return part_info.base
+    info = _slice_info(completion.lo_part)
+    if info is not None:
+        return info.base
+    return None if _node_erased(completion.base) else completion.base
+
+
+def _rope_completion_still_present(completion: _RopeCatCompletion) -> bool:
+    """Live-link revalidation of a shared RoPE completion (diagnostics only)."""
+    pivotal = [
+        completion.cat_node,
+        completion.neg_node,
+        completion.mul_sin_node,
+        completion.mul_cos_node,
+        completion.add_node,
+        completion.lo_part,
+        completion.hi_part,
+    ]
+    if any(_node_erased(node) for node in pivotal):
+        return False
+    if not completion.cat_node.args or not isinstance(
+        completion.cat_node.args[0], (list, tuple)
+    ):
+        return False
+    if not any(item is completion.neg_node for item in completion.cat_node.args[0]):
+        return False
+    if not _arg_is(completion.mul_sin_node, completion.cat_node):
+        return False
+    if not _arg_is(completion.add_node, completion.mul_sin_node):
+        return False
+    if not _arg_is(completion.add_node, completion.mul_cos_node):
+        return False
+    live_base = _rope_completion_live_base(completion)
+    if live_base is None:
+        return False
+    return _arg_is(completion.mul_cos_node, live_base)
+
+
+def _rebuild_rope_groups_from_shared(
+    groups: list[_RopeSliceWriteGroup],
+) -> list[_RopeSliceWriteGroup]:
+    """Re-derive slice-write groups from shared results against live ``copy_`` args.
+
+    Mirrors ``_find_rope_slice_write_groups`` over the surviving writes: an
+    earlier recognizer may have erased a write or rewired its value (dropping
+    it out of the computed-value ops), and grouping by the live destination
+    base/dim preserves the finder's groups and their order (predecessor
+    rewrites never insert ``copy_`` nodes or reorder existing ones).
+    """
+    rebuilt: dict[tuple[int, Any], list[_RopeSliceWrite]] = {}
+    for group in groups:
+        for write in group.writes:
+            copy_node = write.copy_node
+            if _node_erased(copy_node) or len(copy_node.args) < 2:
+                continue
+            dest, value = copy_node.args[0], copy_node.args[1]
+            if not isinstance(dest, fx.Node) or not isinstance(value, fx.Node):
+                continue
+            if _idiom_op_name(value) not in _ROPE_VALUE_OPS:
+                continue
+            info = _slice_info(dest)
+            if info is None or not _dim_is_last(info.dim, info.base):
+                continue
+            dim_key = info.dim if isinstance(info.dim, int) and not isinstance(info.dim, bool) else -1
+            rebuilt.setdefault((id(info.base), dim_key), []).append(
+                _RopeSliceWrite(copy_node=copy_node, dest_slice=dest, info=info, value=value)
+            )
+    return [
+        _RopeSliceWriteGroup(base=writes[0].info.base, dim=dim_key, writes=tuple(writes))
+        for (_base_id, dim_key), writes in rebuilt.items()
+    ]
+
+
+def _diagnose_unlowered_idioms(
+    gm: fx.GraphModule,
+    *,
+    shared: _SharedIdiomResults | None = None,
+) -> list[RewriteEvent]:
     """Emit one diagnostic event per unlowered idiom present in ``gm`` (MKT-1320).
 
     Pure read-only scan: the graph, its modules, and every node's metadata
     are left untouched, so callers fold the events in exactly like any other
     specializer event. Counts are complete-pattern occurrences per idiom.
+
+    With ``shared`` (MKT-1346 fused sweep) the counts come from the finder
+    results the recognizers already consumed, minus the chains they rewrote
+    and minus chains no longer present in the graph -- no finder re-runs.
+    Without it the original fresh finder counts run unchanged.
     """
-    nodes = list(gm.graph.nodes)
     events: list[RewriteEvent] = []
 
-    eager_count = _count_eager_attention_idioms(nodes)
+    if shared is None:
+        nodes = list(gm.graph.nodes)
+        eager_count = _count_eager_attention_idioms(nodes)
+        rmsnorm_count = _count_decomposed_rmsnorm_idioms(nodes)
+        rope_cat_count, rope_write_count = _count_rope_idioms(nodes)
+    else:
+        eager_count = sum(
+            1
+            for chain in shared.eager_chains
+            if id(chain.av_matmul) not in shared.rewrote_eager_av_ids
+            and _eager_chain_still_present(chain)
+        )
+        rmsnorm_count = sum(
+            1
+            for chain in shared.rms_chains
+            if chain.eps_kind in ("absent", "scalar")
+            and id(chain.mulback_node) not in shared.rewrote_rms_mulback_ids
+            and _rms_chain_still_present(chain)
+        )
+        rope_cat_count = sum(
+            1
+            for completion in shared.rope_completions
+            if id(completion.add_node) not in shared.rewrote_chunk_add_ids
+            and _rope_completion_still_present(completion)
+        )
+        rope_write_count = sum(
+            1
+            for group in _rebuild_rope_groups_from_shared(shared.rope_groups)
+            if id(group.base) not in shared.rewrote_rope_base_ids
+            and _rope_group_detector_complete(group)
+        )
     if eager_count:
         events.append(
             RewriteEvent(
@@ -1688,7 +1901,6 @@ def _diagnose_unlowered_idioms(gm: fx.GraphModule) -> list[RewriteEvent]:
             )
         )
 
-    rmsnorm_count = _count_decomposed_rmsnorm_idioms(nodes)
     if rmsnorm_count:
         events.append(
             RewriteEvent(
@@ -1702,7 +1914,6 @@ def _diagnose_unlowered_idioms(gm: fx.GraphModule) -> list[RewriteEvent]:
             )
         )
 
-    rope_cat_count, rope_write_count = _count_rope_idioms(nodes)
     rope_total = rope_cat_count + rope_write_count
     if rope_total:
         events.append(
@@ -1905,10 +2116,12 @@ def _evaluate_rope_group(
     return None
 
 
-def _try_rewrite_rope_slice_writes(
+def _try_rewrite_rope_slice_writes_impl(
     gm: fx.GraphModule,
     discoveries: dict[str, str] | None = None,
-) -> tuple[list[RewriteEvent], list[RewriteEvent]]:
+    *,
+    groups: list[_RopeSliceWriteGroup] | None = None,
+) -> tuple[list[RewriteEvent], list[RewriteEvent], set[int]]:
     """Rewrite paired slice-write RoPE groups to cat / stack+flatten form.
 
     Returns ``(rewrite_events, decline_events)``. Rewritten groups emit one
@@ -1923,10 +2136,19 @@ def _try_rewrite_rope_slice_writes(
     disc = discoveries if discoveries is not None else {}
     events: list[RewriteEvent] = []
     declines: list[RewriteEvent] = []
+    rewrote_base_ids: set[int] = set()
     nodes = list(gm.graph.nodes)
     positions = {id(node): index for index, node in enumerate(nodes)}
     plans: list[tuple[_RopeSliceWriteGroup, str, tuple[_RopeSliceWrite, _RopeSliceWrite]]] = []
-    for group in _find_rope_slice_write_groups(nodes):
+    # Shared groups (MKT-1346) are rebuilt from live ``copy_`` args at this
+    # recognizer's turn; a fresh finder run is the standalone default. Gate
+    # evaluation and application below are identical either way.
+    source_groups = (
+        _rebuild_rope_groups_from_shared(groups)
+        if groups is not None
+        else _find_rope_slice_write_groups(nodes)
+    )
+    for group in source_groups:
         if len(group.writes) < 2:
             continue
         kind, ordered, reason = _classify_rope_group(group)
@@ -2008,11 +2230,20 @@ def _try_rewrite_rope_slice_writes(
                 carried_lineage=carried,
             )
         )
+        rewrote_base_ids.add(id(group.base))
         rewrote = True
 
     if rewrote:
         gm.graph.eliminate_dead_code()
         gm.recompile()
+    return events, declines, rewrote_base_ids
+
+
+def _try_rewrite_rope_slice_writes(
+    gm: fx.GraphModule,
+    discoveries: dict[str, str] | None = None,
+) -> tuple[list[RewriteEvent], list[RewriteEvent]]:
+    events, declines, _rewrote = _try_rewrite_rope_slice_writes_impl(gm, discoveries)
     return events, declines
 
 
@@ -2136,10 +2367,42 @@ def _evaluate_rope_chunk_completion(completion: _RopeCatCompletion) -> str | Non
     return None
 
 
-def _try_rewrite_rope_chunk_cat(
+def _reresolve_rope_chunk_completion(
+    completion: _RopeCatCompletion,
+) -> _RopeCatCompletion | None:
+    """Re-read a shared chunk completion's base from its live lo part.
+
+    Returns ``None`` when a pivotal node was erased by an earlier recognizer
+    (a fresh finder would not report the completion). The base itself is an
+    endpoint operand: an earlier rewrite may have rewired the lo part's
+    source (and the cos multiply's operand) to a replacement node, so the
+    live source -- not the stored base -- is what the gate must see.
+    """
+    pivotal = [
+        completion.cat_node,
+        completion.neg_node,
+        completion.mul_sin_node,
+        completion.mul_cos_node,
+        completion.add_node,
+        completion.lo_part,
+        completion.hi_part,
+    ]
+    if any(_node_erased(node) for node in pivotal):
+        return None
+    live_base = _rope_completion_live_base(completion)
+    if live_base is None:
+        return None
+    if live_base is completion.base:
+        return completion
+    return completion._replace(base=live_base)
+
+
+def _try_rewrite_rope_chunk_cat_impl(
     gm: fx.GraphModule,
     discoveries: dict[str, str] | None = None,
-) -> tuple[list[RewriteEvent], list[RewriteEvent]]:
+    *,
+    completions: list[_RopeCatCompletion] | None = None,
+) -> tuple[list[RewriteEvent], list[RewriteEvent], set[int]]:
     """Rewrite chunk-cat RoPE completions to cat of computed rotated halves.
 
     Returns ``(rewrite_events, decline_events)``. The chosen path is the
@@ -2158,10 +2421,21 @@ def _try_rewrite_rope_chunk_cat(
     disc = discoveries if discoveries is not None else {}
     events: list[RewriteEvent] = []
     declines: list[RewriteEvent] = []
+    rewrote_add_ids: set[int] = set()
     plans: list[_RopeCatCompletion] = []
-    for completion in _find_rope_cat_completions(list(gm.graph.nodes)):
+    source_completions = (
+        completions
+        if completions is not None
+        else _find_rope_cat_completions(list(gm.graph.nodes))
+    )
+    for completion in source_completions:
         if completion.form != "chunk":
             continue
+        if completions is not None:
+            live_completion = _reresolve_rope_chunk_completion(completion)
+            if live_completion is None:
+                continue
+            completion = live_completion
         reason = _evaluate_rope_chunk_completion(completion)
         if reason is not None:
             declines.append(
@@ -2266,11 +2540,20 @@ def _try_rewrite_rope_chunk_cat(
                 carried_lineage=carried,
             )
         )
+        rewrote_add_ids.add(id(completion.add_node))
         rewrote = True
 
     if rewrote:
         gm.graph.eliminate_dead_code()
         gm.recompile()
+    return events, declines, rewrote_add_ids
+
+
+def _try_rewrite_rope_chunk_cat(
+    gm: fx.GraphModule,
+    discoveries: dict[str, str] | None = None,
+) -> tuple[list[RewriteEvent], list[RewriteEvent]]:
+    events, declines, _rewrote = _try_rewrite_rope_chunk_cat_impl(gm, discoveries)
     return events, declines
 
 
@@ -3043,10 +3326,12 @@ def _evaluate_eager_attention_chain(
     )
 
 
-def _try_rewrite_eager_attention_to_sdpa(
+def _try_rewrite_eager_attention_to_sdpa_impl(
     gm: fx.GraphModule,
     discoveries: dict[str, str] | None = None,
-) -> tuple[list[RewriteEvent], list[RewriteEvent]]:
+    *,
+    chains: list[_EagerAttentionChain] | None = None,
+) -> tuple[list[RewriteEvent], list[RewriteEvent], set[int]]:
     """Rewrite complete eager-attention chains to functional SDPA nodes.
 
     Returns ``(rewrite_events, decline_events)``. Rewritten chains become
@@ -3064,8 +3349,12 @@ def _try_rewrite_eager_attention_to_sdpa(
     disc = discoveries if discoveries is not None else {}
     events: list[RewriteEvent] = []
     declines: list[RewriteEvent] = []
+    rewrote_av_ids: set[int] = set()
     plans: list[tuple[_EagerAttentionChain, _EagerSDPAPlan]] = []
-    for chain in _find_eager_attention_chains(list(gm.graph.nodes)):
+    source_chains = (
+        chains if chains is not None else _find_eager_attention_chains(list(gm.graph.nodes))
+    )
+    for chain in source_chains:
         reason, plan = _evaluate_eager_attention_chain(gm, chain)
         if reason is not None or plan is None:
             declines.append(
@@ -3183,11 +3472,20 @@ def _try_rewrite_eager_attention_to_sdpa(
                 carried_lineage=carried,
             )
         )
+        rewrote_av_ids.add(id(av))
         rewrote = True
 
     if rewrote:
         gm.graph.eliminate_dead_code()
         gm.recompile()
+    return events, declines, rewrote_av_ids
+
+
+def _try_rewrite_eager_attention_to_sdpa(
+    gm: fx.GraphModule,
+    discoveries: dict[str, str] | None = None,
+) -> tuple[list[RewriteEvent], list[RewriteEvent]]:
+    events, declines, _rewrote = _try_rewrite_eager_attention_to_sdpa_impl(gm, discoveries)
     return events, declines
 
 
@@ -3445,10 +3743,48 @@ def _evaluate_rmsnorm_chain(
     return None, dim, float(eps), weight_operand, terminal
 
 
-def _try_rewrite_decomposed_rmsnorm(
+def _reresolve_rmsnorm_chain(
+    chain: _DecomposedRMSNormChain,
+) -> _DecomposedRMSNormChain | None:
+    """Re-read a shared RMSNorm chain's base operands from live parents.
+
+    Returns ``None`` when a chain-internal node was erased by an earlier
+    recognizer (a fresh finder would not report the chain). The base
+    operands are endpoint references: an earlier rewrite (e.g. eager
+    attention lowering) may have rewired the multiply-back's and the
+    square's base operand to its replacement node -- possibly erasing the
+    stored operand -- so the gate and the fused input must see the live
+    operands, exactly as a fresh finder result would carry them.
+    """
+    if any(_node_erased(node) for node in chain.internal_nodes):
+        return None
+    operands = [arg for arg in chain.mulback_node.args if isinstance(arg, fx.Node)]
+    others = [arg for arg in operands if arg is not chain.effective_inv]
+    if len(others) != 1:
+        return None
+    if not chain.square_node.args or not isinstance(chain.square_node.args[0], fx.Node):
+        return None
+    live_square_base = chain.square_node.args[0]
+    live_base_core = _strip_idiom_cast(live_square_base)
+    if (
+        others[0] is chain.base_operand
+        and live_square_base is chain.square_base_operand
+        and live_base_core is chain.base_core
+    ):
+        return chain
+    return chain._replace(
+        base_operand=others[0],
+        square_base_operand=live_square_base,
+        base_core=live_base_core,
+    )
+
+
+def _try_rewrite_decomposed_rmsnorm_impl(
     gm: fx.GraphModule,
     discoveries: dict[str, str] | None = None,
-) -> tuple[list[RewriteEvent], list[RewriteEvent]]:
+    *,
+    chains: list[_DecomposedRMSNormChain] | None = None,
+) -> tuple[list[RewriteEvent], list[RewriteEvent], set[int]]:
     """Rewrite complete decomposed RMSNorm chains to fused ``F.rms_norm`` nodes.
 
     Returns ``(rewrite_events, decline_events)``. Declined chains stay in the
@@ -3462,9 +3798,20 @@ def _try_rewrite_decomposed_rmsnorm(
     disc = discoveries if discoveries is not None else {}
     events: list[RewriteEvent] = []
     declines: list[RewriteEvent] = []
+    rewrote_mulback_ids: set[int] = set()
     rewrote = False
 
-    for chain in _find_decomposed_rmsnorm_chains(list(gm.graph.nodes)):
+    source_chains = (
+        chains
+        if chains is not None
+        else _find_decomposed_rmsnorm_chains(list(gm.graph.nodes))
+    )
+    for chain in source_chains:
+        if chains is not None:
+            live_chain = _reresolve_rmsnorm_chain(chain)
+            if live_chain is None:
+                continue
+            chain = live_chain
         reason, dim, eps, weight_operand, terminal = _evaluate_rmsnorm_chain(gm, chain)
         if reason is not None:
             declines.append(
@@ -3508,12 +3855,151 @@ def _try_rewrite_decomposed_rmsnorm(
                 carried_lineage=carried,
             )
         )
+        rewrote_mulback_ids.add(id(chain.mulback_node))
         rewrote = True
 
     if rewrote:
         gm.graph.eliminate_dead_code()
         gm.recompile()
+    return events, declines, rewrote_mulback_ids
+
+
+def _try_rewrite_decomposed_rmsnorm(
+    gm: fx.GraphModule,
+    discoveries: dict[str, str] | None = None,
+) -> tuple[list[RewriteEvent], list[RewriteEvent]]:
+    events, declines, _rewrote = _try_rewrite_decomposed_rmsnorm_impl(gm, discoveries)
     return events, declines
+
+
+def _find_attention_candidate_nodes(
+    nodes: list[fx.Node],
+) -> tuple[list[fx.Node], list[fx.Node], list[fx.Node]]:
+    """Bucket one nodes snapshot into MHA / SDPA / baddbmm candidate nodes.
+
+    MKT-1346 fused sweep: node identities only. The three specializers
+    apply in their original order and re-read live module state, args, and
+    users for every candidate, exactly as their standalone scans did; a
+    predecessor specializer inserts only ``call_module``/SDPA nodes (never
+    a new candidate for a later one), and its own scan snapshot likewise
+    excluded nodes it inserted, so the candidate sets are identical.
+    """
+    mha_nodes: list[fx.Node] = []
+    sdpa_nodes: list[fx.Node] = []
+    baddbmm_nodes: list[fx.Node] = []
+    for node in nodes:
+        if node.op == "call_module":
+            mha_nodes.append(node)
+        elif node.op == "call_function":
+            if node.target is F.scaled_dot_product_attention:
+                sdpa_nodes.append(node)
+            if "bmm" in getattr(node.target, "__name__", str(node.target)):
+                baddbmm_nodes.append(node)
+    return mha_nodes, sdpa_nodes, baddbmm_nodes
+
+
+def _specialize_attention_candidates(
+    gm: fx.GraphModule,
+    config: StructuralConfig,
+    observed_masks: dict[str, torch.Tensor] | None,
+    discoveries: dict[str, str],
+) -> list[RewriteEvent]:
+    """Run MHA, functional-SDPA, and decomposed-baddbmm specialization from
+    one shared candidate snapshot (MKT-1346), in the original order."""
+    mha_nodes, sdpa_nodes, baddbmm_nodes = _find_attention_candidate_nodes(
+        list(gm.graph.nodes)
+    )
+    events: list[RewriteEvent] = []
+    events.extend(
+        _try_specialize_mha(gm, config, observed_masks, discoveries, candidate_nodes=mha_nodes)
+    )
+    events.extend(
+        _try_specialize_functional_sdpa(
+            gm, config, observed_masks, discoveries, candidate_nodes=sdpa_nodes
+        )
+    )
+    events.extend(
+        _try_specialize_decomposed_baddbmm_attention(
+            gm, config, observed_masks, discoveries, candidate_nodes=baddbmm_nodes
+        )
+    )
+    return events
+
+
+class _IdiomRecognitionOutcome(NamedTuple):
+    """One fused idiom-recognition pass's events, grouped for the callers'
+    original assembly orders (MKT-1346)."""
+
+    eager_events: list[RewriteEvent]
+    eager_declines: list[RewriteEvent]
+    rms_events: list[RewriteEvent]
+    rms_declines: list[RewriteEvent]
+    rope_events: list[RewriteEvent]
+    rope_declines: list[RewriteEvent]
+    chunk_events: list[RewriteEvent]
+    chunk_declines: list[RewriteEvent]
+    diagnostic_events: list[RewriteEvent]
+
+
+def _recognize_idioms_with_shared_finders(
+    gm: fx.GraphModule,
+    discoveries: dict[str, str] | None = None,
+) -> _IdiomRecognitionOutcome:
+    """Run the four idiom recognizers and diagnostics over shared finders.
+
+    One finder sweep over a single nodes snapshot computes each idiom
+    family's chains/groups/completions once; the recognizers then apply in
+    their original order (eager SDPA, RMSNorm, RoPE slice-writes, RoPE
+    chunk-cat), each evaluating its gates live at its turn and skipping
+    results an earlier recognizer erased or rewired away from (see the
+    ``_reresolve_*``/``_rebuild_*`` helpers). Diagnostics run last, from
+    the same results minus rewrote chains, so rewritten idioms go silent
+    and declined ones keep their diagnostic -- the pre-fusion placement
+    contract. Each finder used to run twice (recognizer, then diagnostics)
+    over eight sequential graph snapshots; now each runs once over one.
+    """
+    disc = discoveries if discoveries is not None else {}
+    nodes = list(gm.graph.nodes)
+    eager_chains = _find_eager_attention_chains(nodes)
+    rms_chains = _find_decomposed_rmsnorm_chains(nodes)
+    rope_groups = _find_rope_slice_write_groups(nodes)
+    rope_completions = _find_rope_cat_completions(nodes)
+
+    eager_events, eager_declines, rewrote_eager = _try_rewrite_eager_attention_to_sdpa_impl(
+        gm, disc, chains=eager_chains
+    )
+    rms_events, rms_declines, rewrote_rms = _try_rewrite_decomposed_rmsnorm_impl(
+        gm, disc, chains=rms_chains
+    )
+    rope_events, rope_declines, rewrote_rope = _try_rewrite_rope_slice_writes_impl(
+        gm, disc, groups=rope_groups
+    )
+    chunk_events, chunk_declines, rewrote_chunk = _try_rewrite_rope_chunk_cat_impl(
+        gm, disc, completions=rope_completions
+    )
+
+    shared = _SharedIdiomResults(
+        eager_chains=eager_chains,
+        rms_chains=rms_chains,
+        rope_groups=rope_groups,
+        rope_completions=rope_completions,
+        rewrote_eager_av_ids=frozenset(rewrote_eager),
+        rewrote_rms_mulback_ids=frozenset(rewrote_rms),
+        rewrote_rope_base_ids=frozenset(rewrote_rope),
+        rewrote_chunk_add_ids=frozenset(rewrote_chunk),
+    )
+    diagnostic_events = _diagnose_unlowered_idioms(gm, shared=shared)
+    return _IdiomRecognitionOutcome(
+        eager_events=eager_events,
+        eager_declines=eager_declines,
+        rms_events=rms_events,
+        rms_declines=rms_declines,
+        rope_events=rope_events,
+        rope_declines=rope_declines,
+        chunk_events=chunk_events,
+        chunk_declines=chunk_declines,
+        diagnostic_events=diagnostic_events,
+    )
 
 
 def run_structural_specialization(
@@ -3535,42 +4021,26 @@ def run_structural_specialization(
         from markat.passes.folding import fold_constants
 
         events.extend(fold_constants(gm))
-        events.extend(_try_specialize_mha(gm, config, observed_masks, disc))
-        events.extend(_try_specialize_functional_sdpa(gm, config, observed_masks, disc))
-        events.extend(_try_specialize_decomposed_baddbmm_attention(gm, config, observed_masks, disc))
-        # MKT-1336 slice 2c: lower complete eager-attention chains to SDPA
-        # after the attention specializers above, before diagnostics so
-        # rewritten chains go silent. Declines ride with the diagnostics.
-        eager_events, eager_declines = _try_rewrite_eager_attention_to_sdpa(gm, disc)
-        events.extend(eager_events)
-        # MKT-1325 slice 2a: lower decomposed RMSNorm chains the attention
-        # specializers do not touch, before diagnostics so rewritten chains
-        # go silent. Declines ride with the diagnostics (they rewrote
-        # nothing, so they must not trigger the cleanup below by themselves).
-        rms_events, rms_declines = _try_rewrite_decomposed_rmsnorm(gm, disc)
-        events.extend(rms_events)
-        # MKT-1329 slice 2b: lower paired RoPE slice-writes to cat form with
-        # the same placement contract as RMSNorm (before diagnostics, so
-        # rewritten groups go silent; declines ride with the diagnostics).
-        rope_events, rope_declines = _try_rewrite_rope_slice_writes(gm, disc)
-        events.extend(rope_events)
-        # MKT-1340: lower chunk-spelling rotate-half RoPE completions to
-        # computed-halves cat form with the same placement contract as the
-        # slice-write recognizer (before diagnostics, so rewritten
-        # completions go silent; declines ride with the diagnostics).
-        chunk_rope_events, chunk_rope_declines = _try_rewrite_rope_chunk_cat(gm, disc)
-        events.extend(chunk_rope_events)
-        # MKT-1320 slice 1: whatever the specializers left behind that matches
-        # a known unlowered idiom gets one diagnostic event per idiom. Kept
-        # out of `events` so a diagnostics-only run does not trigger the
-        # dead-code cleanup below on the strength of events that rewrote
-        # nothing.
+        events.extend(_specialize_attention_candidates(gm, config, observed_masks, disc))
+        # MKT-1336/1325/1329/1340 recognizers (eager SDPA, RMSNorm, RoPE
+        # slice-writes, RoPE chunk-cat) run over finder results computed
+        # once (MKT-1346), after the attention specializers above and before
+        # diagnostics so rewritten idioms go silent. Declines ride with the
+        # diagnostics (they rewrote nothing, so they must not trigger the
+        # cleanup below by themselves); whatever the recognizers left
+        # behind that matches a known unlowered idiom gets one diagnostic
+        # event per idiom, kept out of `events` for the same reason.
+        outcome = _recognize_idioms_with_shared_finders(gm, disc)
+        events.extend(outcome.eager_events)
+        events.extend(outcome.rms_events)
+        events.extend(outcome.rope_events)
+        events.extend(outcome.chunk_events)
         diagnostic_events = [
-            *eager_declines,
-            *rms_declines,
-            *rope_declines,
-            *chunk_rope_declines,
-            *_diagnose_unlowered_idioms(gm),
+            *outcome.eager_declines,
+            *outcome.rms_declines,
+            *outcome.rope_declines,
+            *outcome.chunk_declines,
+            *outcome.diagnostic_events,
         ]
 
     events.extend(_try_specialize_structured_weights(gm, config, disc))
