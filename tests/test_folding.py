@@ -675,3 +675,50 @@ def test_fold_functional_layernorm_guards_reject_ineligible_nodes() -> None:
     assert len(without_affine) == 1
     assert without_affine[0].args[1] == (8,)
 
+
+def test_fold_functional_norms_preserves_parameter_bytes_and_orig_module_name() -> None:
+    """Fused functional weights must stay ``nn.Parameter``s so parameter bytes remain accurate."""
+    from markat.cost_model import RooflineCostModel
+    from markat.frontend.ingest import ingest_model
+
+    class _ExportableHead(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.conv = nn.Conv2d(4, 8, 3, padding=1, bias=False)
+            self.bn_conv = nn.BatchNorm2d(8)
+            self.action_head = nn.Linear(8, 16, bias=False)
+            self.bn_lin = nn.BatchNorm1d(16)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            y = self.bn_conv(self.conv(x)).mean(dim=(2, 3))
+            return self.bn_lin(self.action_head(y))
+
+    torch.manual_seed(42)
+    model = _ExportableHead().eval()
+    x = torch.randn(2, 4, 6, 6)
+    gm = ingest_model(model, example_inputs=(x,), frontend="export")
+
+    cost_model = RooflineCostModel()
+    before_bytes = cost_model.module_parameter_bytes(gm)
+    # Conv2d(4->8, 3x3) = 288 weights; Linear(8->16) = 128 weights; plus BN params.
+    assert before_bytes > (288 + 128) * 4
+
+    with torch.no_grad():
+        ref = model(x)
+        events = fold_affine_norms(gm)
+        assert {e.rule_name for e in events} == {"conv_bn_fusion", "linear_bn_fusion"}
+        assert torch.allclose(gm(x), ref, atol=1e-5)
+
+    after_bytes = cost_model.module_parameter_bytes(gm)
+    # Expected fused params: conv weight (288) + conv bias (8) + linear weight (128) + linear bias (16) = 440 floats.
+    assert after_bytes == (288 + 8 + 128 + 16) * 4
+
+    linear_nodes = [
+        n
+        for n in gm.graph.nodes
+        if n.op == "call_function" and n.target is torch.ops.aten.linear.default
+    ]
+    assert len(linear_nodes) == 1
+    assert linear_nodes[0].meta.get("orig_module_name") == "action_head"
+
+
