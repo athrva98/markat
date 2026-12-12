@@ -87,6 +87,32 @@ All notable changes to Markat are documented here. This project follows
   output shapes/dtypes preserved. A plain custom tower is decomposed by
   the auto frontend into its child ops (only the final linear zippered
   today); batching decomposed towers is slice 2.
+- MKT-1332 slice 2 (#256): decomposed tower stream batching. A plain
+  custom tower (`tower.conv` -> `tower.norm` -> relu -> flatten ->
+  `tower.fc`, no `call_module[tower]`) called on `images[:, i]` slices now
+  batches every stage: the pure slice-extraction nodes are hoisted to
+  immediately after the stacked source (stable reschedule -- only the view
+  nodes move, consumers keep their positions), then the existing per-stage
+  zipper batches conv/norm/relu/flatten/fc with `cat`/`split` cancellation
+  across stages (the `x.flatten(1)` method spelling, previously only the
+  `torch.flatten` function form, joins the whitelist grouping). The
+  slice-1 guards are re-derived at the new levels, not carried over: the
+  hoist declines (recorded in
+  `gm.meta["markat_multistream_submodule_declines"]`) when a live in-place
+  mutation aliasing the stacked storage lies between the source and the
+  last slice extraction or when an extraction chain is not a pure private
+  view chain; the zipper declines a slice-fed stage group when such a
+  mutation lies between the source and the last stage call, and declines
+  `call_module` stage groups whose module registers hooks or runs
+  training-mode batch-statistics/RNG behaviour (eval-mode and
+  mode-insensitive stages are unaffected). Measured on the slice-1 shapes
+  with a plain (non-leaf) tower fixture (input `(2, 3, 3, 8, 8)`, three
+  cameras): 5 stages batched, per-camera max abs diff 3.4e-07 (SQNR
+  131.2 dB; batched reduction order differs), shapes/dtypes and
+  `state_dict` preserved; the mutated-source fixtures keep the first
+  stage sequential with outputs unchanged within the same tolerance.
+  ATen-spelled graphs are not recognized by the slice helpers yet, so
+  exported decomposed towers decline by default there.
 - MKT-1322 (#257 slice 1): post-split boundary dedupe of identical constant
   cut tensors in `hoist_loop_invariant_conditioning`. After both split
   subgraphs are simplified (where folded constants materialize as scene
