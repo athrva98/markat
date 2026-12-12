@@ -226,9 +226,13 @@ def _step(engine: Any, rules: list[RewriteRule], node_limit: int) -> list[str] |
 
 
 def _run_sequence(
-    builder: RuleBuilder, rule_names: list[str], max_iterations: int, node_limit: int, name: str
-) -> tuple[list[list[str] | None], list[tuple[Any, ...]], list[tuple[Any, ...]]]:
-    engine = _engine(name)
+    builder: RuleBuilder,
+    rule_names: list[str],
+    max_iterations: int,
+    node_limit: int,
+    engine_name: str,
+) -> tuple[list[list[str] | None], list[tuple[Any, ...]], list[tuple[Any, ...]], Any]:
+    engine = _engine(engine_name)
     builder(engine)
     rules = [RULES[rule_name] for rule_name in rule_names]
     triggered: list[list[str] | None] = []
@@ -241,16 +245,34 @@ def _run_sequence(
         signatures.append(_partition_signature(engine))
         if step is None:
             break
-    return triggered, states, signatures
+    return triggered, states, signatures, engine
 
 
-def _assert_equivalent(name: str, builder: RuleBuilder, rule_names: list[str], max_iterations: int = 3, node_limit: int = 2500) -> None:
-    py_triggered, py_states, py_signatures = _run_sequence(
+def _assert_equivalent(
+    name: str,
+    engine_name: str,
+    builder: RuleBuilder,
+    rule_names: list[str],
+    max_iterations: int = 3,
+    node_limit: int = 2500,
+) -> None:
+    # ``name`` is the scenario name (assertion messages only); ``engine_name``
+    # selects the engine construction. These were conflated until MKT-1309
+    # slice A fix round 1: the scenario name was passed to ``_engine``, which
+    # returns the Rust engine only for the literal ``"rust"``, so every
+    # scenario's "rs" run silently compared Python against Python. The
+    # isinstance pins below fail loudly if that threading ever regresses.
+    py_triggered, py_states, py_signatures, py_engine = _run_sequence(
         builder, rule_names, max_iterations, node_limit, "python"
     )
-    rs_triggered, rs_states, rs_signatures = _run_sequence(
-        builder, rule_names, max_iterations, node_limit, name
+    rs_triggered, rs_states, rs_signatures, rs_engine = _run_sequence(
+        builder, rule_names, max_iterations, node_limit, engine_name
     )
+    assert isinstance(py_engine, EGraph), f"{name}: python run is not the reference engine"
+    if engine_name == "rust":
+        assert isinstance(rs_engine, _rs_bridge.EGraphEngine), (
+            f"{name}: rs run did not construct the Rust engine"
+        )
     assert rs_triggered == py_triggered, f"{name}: triggered rule sequence differs"
     for step, (py_state, rs_state) in enumerate(zip(py_states, rs_states)):
         assert rs_state == py_state, f"{name}: exact state differs after step {step}"
@@ -259,7 +281,11 @@ def _assert_equivalent(name: str, builder: RuleBuilder, rule_names: list[str], m
 
     py_full = _engine("python")
     builder(py_full)
-    rs_full = _engine(name)
+    rs_full = _engine(engine_name)
+    if engine_name == "rust":
+        assert isinstance(rs_full, _rs_bridge.EGraphEngine), (
+            f"{name}: rs saturate run did not construct the Rust engine"
+        )
     builder(rs_full)
 
     def _saturate(engine: Any) -> list[str]:
@@ -826,6 +852,63 @@ def div_by_zero_is_rejected(eg: Any) -> None:
     eg.add(ENode("div", (x, zero)), ClassMeta(shape=(4, 8), dtype=torch.float32))
 
 
+@scenario(["div_const_to_mul_recip"])
+def div_const_refuses_subnormal_reciprocal_bfloat16(eg: Any) -> None:
+    # MKT-1324: 1 / 3e38 is subnormal in bfloat16, so the rewrite refuses
+    # in both engines (eager rel diff 0.51% at x = 1e20, pinned in the
+    # Python unit tests).
+    x = _leaf(eg, "x", (4, 8))
+    c = _typed_leaf(eg, "c", (), torch.bfloat16, const=True, scalar_val=3e38)
+    eg.add(ENode("div", (x, c)), ClassMeta(shape=(4, 8), dtype=torch.bfloat16))
+
+
+@scenario(["div_const_to_mul_recip"])
+def div_const_refuses_reciprocal_overflow_float16(eg: Any) -> None:
+    # MKT-1324: 1 / 1e-6 overflows float16 (folded form is inf where
+    # sequential division is finite), so the rewrite refuses.
+    x = _leaf(eg, "x", (4, 8))
+    c = _typed_leaf(eg, "c", (), torch.float16, const=True, scalar_val=1e-6)
+    eg.add(ENode("div", (x, c)), ClassMeta(shape=(4, 8), dtype=torch.float16))
+
+
+@scenario(["div_const_to_mul_recip"])
+def div_const_refuses_subnormal_operand_bfloat16(eg: Any) -> None:
+    # MKT-1324 operand side: 5e-39 is subnormal in bfloat16 even though
+    # the reciprocal 2e38 is a normal bfloat16, so the rewrite refuses.
+    x = _leaf(eg, "x", (4, 8))
+    c = _typed_leaf(eg, "c", (), torch.bfloat16, const=True, scalar_val=5e-39)
+    eg.add(ENode("div", (x, c)), ClassMeta(shape=(4, 8), dtype=torch.bfloat16))
+
+
+@scenario(["div_const_to_mul_recip"])
+def div_const_fires_at_reciprocal_min_normal(eg: Any) -> None:
+    # MKT-1324 boundary: 1 / 2^126 is exactly the float32 smallest
+    # normal, so the rewrite still fires in both engines.
+    x = _leaf(eg, "x", (4, 8))
+    c = _scalar(eg, 2.0**126)
+    eg.add(ENode("div", (x, c)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+
+
+@scenario(["div_const_to_mul_recip"])
+def div_const_tensor_constant_still_fires(eg: Any) -> None:
+    # MKT-1309 item (4) residual, unchanged: a tensor constant carries no
+    # scalar_val to bound, so the rewrite fires exactly as before.
+    x = _leaf(eg, "x", (4, 8))
+    c = _typed_leaf(eg, "c", (), torch.float32, const=True, scalar_val=None)
+    eg.add(ENode("div", (x, c)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+
+
+@scenario(["div_const_to_mul_recip"])
+def div_const_unknown_dtype_keeps_legacy_gate(eg: Any) -> None:
+    # No dtype anywhere: only the legacy |c| > 1e-12 gate decides, in
+    # both engines (an ordinary constant fires; a tiny one refuses).
+    x = _typed_leaf(eg, "x", (4, 8), None)
+    c = _typed_leaf(eg, "c", (), None, const=True, scalar_val=2.0)
+    eg.add(ENode("div", (x, c)), ClassMeta(shape=(4, 8)))
+    tiny = _typed_leaf(eg, "tiny", (), None, const=True, scalar_val=1e-13)
+    eg.add(ENode("div", (x, tiny)), ClassMeta(shape=(4, 8)))
+
+
 @scenario(["absorb_scale_into_matmul"])
 def scalar_scale_absorption_into_matmul(eg: Any) -> None:
     x = _leaf(eg, "x", (4, 8))
@@ -879,6 +962,38 @@ def mul_const_assoc_refuses_underflowing_product_to_zero(eg: Any) -> None:
     x = _leaf(eg, "x", (4, 8))
     c1 = _scalar(eg, 1e-30)
     c2 = _scalar(eg, 1e-30)
+    inner = eg.add(ENode("mul", (x, c1)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+    eg.add(ENode("mul", (inner, c2)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+
+
+@scenario(["mul_const_assoc"])
+def mul_const_assoc_refuses_subnormal_product(eg: Any) -> None:
+    # MKT-1309: 1e-22 * 1e-22 = 1e-44 is nonzero-subnormal in float32.
+    x = _leaf(eg, "x", (4, 8))
+    c1 = _scalar(eg, 1e-22)
+    c2 = _scalar(eg, 1e-22)
+    inner = eg.add(ENode("mul", (x, c1)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+    eg.add(ENode("mul", (inner, c2)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+
+
+@scenario(["mul_const_assoc"])
+def mul_const_assoc_fires_at_smallest_normal_product(eg: Any) -> None:
+    # MKT-1309 boundary: 2^-63 * 2^-63 = 2^-126 is exactly the float32
+    # smallest normal, so the fold still fires in both engines.
+    x = _leaf(eg, "x", (4, 8))
+    c1 = _scalar(eg, 2.0**-63)
+    c2 = _scalar(eg, 2.0**-63)
+    inner = eg.add(ENode("mul", (x, c1)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+    eg.add(ENode("mul", (inner, c2)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+
+
+@scenario(["mul_const_assoc"])
+def mul_const_assoc_refuses_subnormal_operand(eg: Any) -> None:
+    # MKT-1309 operand-side: 1e-40 is subnormal in float32 even though the
+    # folded product 1e-5 is a normal float32.
+    x = _leaf(eg, "x", (4, 8))
+    c1 = _scalar(eg, 1e-40)
+    c2 = _scalar(eg, 1e35)
     inner = eg.add(ENode("mul", (x, c1)), ClassMeta(shape=(4, 8), dtype=torch.float32))
     eg.add(ENode("mul", (inner, c2)), ClassMeta(shape=(4, 8), dtype=torch.float32))
 
@@ -1579,7 +1694,7 @@ def layout_pushdown_every_rule(eg: Any) -> None:
 @pytest.mark.parametrize("engine_name", ENGINE_NAMES)
 def test_scenario_equivalence(engine_name: str) -> None:
     for name, builder, rule_names, max_iterations, node_limit in SCENARIOS:
-        _assert_equivalent(name, builder, rule_names, max_iterations, node_limit)
+        _assert_equivalent(name, engine_name, builder, rule_names, max_iterations, node_limit)
 
 
 def test_rebuild_merges_congruent_parents() -> None:

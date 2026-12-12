@@ -230,11 +230,16 @@ class TargetBackendProfile:
             ),
             allowed_schemes=[
                 QuantScheme.FP32,
+                QuantScheme.FP16,
                 QuantScheme.BF16,
                 QuantScheme.FP8_E4M3_QDQ,
                 QuantScheme.INT8_STATIC_QDQ,
             ],
-            # Blackwell SM100: BF16 GEMM Tensor Cores; ONNX Conv stays FP16/FP32.
+            # Blackwell SM100: FP16 and BF16 Tensor Core GEMM, FP16/FP32 Conv
+            # (ONNX Conv forbids bfloat16). FP16 is admitted as a scheme
+            # alongside BF16: it is the only reduced-precision scheme with an
+            # end-to-end ORT-Python/CPU-EP path, so the planner can select
+            # FP16 linears where BF16 cannot be verified on that stack.
             conv_dtypes=frozenset({torch.float32, torch.float16}),
             matmul_dtypes=frozenset({torch.float32, torch.float16, torch.bfloat16}),
             quant_format="qdq",

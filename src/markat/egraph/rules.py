@@ -397,14 +397,17 @@ def _sub_self_preserves_dtype(eg: Any, cid: int, x: int) -> bool:
     x_tag = _known_dtype_tag(eg.classes[x].meta.dtype)
     return result_tag in _FLOAT_DTYPES and result_tag == x_tag
 #: Finite range of the floating dtypes a precomputed constant combination is
-#: materialised in: ``(largest finite value, smallest positive subnormal)``.
-_FLOAT_EXTREMES: dict[str, tuple[float, float]] = {
-    "float16": (65504.0, 5.960464477539063e-08),
-    "bfloat16": (3.3895313892515355e+38, 9.183549615799121e-41),
-    "float32": (3.4028234663852886e+38, 1.401298464324817e-45),
-    "float64": (1.7976931348623157e+308, 4.9406564584124654e-324),
-    "float8_e4m3fn": (448.0, 0.001953125),
-    "float8_e5m2": (57344.0, 1.52587890625e-05),
+#: materialised in: ``(largest finite value, smallest positive subnormal,
+#: smallest positive normal)``. The smallest normal is the subnormal
+#: boundary (MKT-1309): bfloat16 shares float32's exponent range, so its
+#: smallest normal is 2^-126 while its smallest subnormal is 2^-133.
+_FLOAT_EXTREMES: dict[str, tuple[float, float, float]] = {
+    "float16": (65504.0, 5.960464477539063e-08, 6.103515625e-05),
+    "bfloat16": (3.3895313892515355e+38, 9.183549615799121e-41, 1.1754943508222875e-38),
+    "float32": (3.4028234663852886e+38, 1.401298464324817e-45, 1.1754943508222875e-38),
+    "float64": (1.7976931348623157e+308, 4.9406564584124654e-324, 2.2250738585072014e-308),
+    "float8_e4m3fn": (448.0, 0.001953125, 0.015625),
+    "float8_e5m2": (57344.0, 1.52587890625e-05, 6.103515625e-05),
 }
 
 
@@ -421,6 +424,19 @@ def _const_float_tag(primary: Any, fallback: Any) -> str:
 # products, underflows it to zero) changes finite/nonzero results the
 # sequential form preserves, so those combinations are refused. Integer
 # dtypes are ring-exact and unknown dtypes fall back to the float64 checks.
+#
+# Subnormal boundary (MKT-1309): a nonzero product below the dtype's
+# smallest normal is representable only with reduced mantissa bits (e.g.
+# float32 1e-22 * 1e-22 = 1e-44 keeps ~3 bits; sequential eager at x = 1e30
+# differs from the reassociated form by 1.91% relative), so it refuses too.
+# The same applies operand-side: a nonzero operand that is itself
+# subnormal in the target dtype has already been rounded onto the
+# subnormal grid by the sequential form (measured bfloat16: (x * 1e-40) *
+# 1e35 vs x * 1e-5 differ by 9.1% relative at x = 1e20), and an operand
+# beyond the largest finite value materialises as inf sequentially while
+# a normal folded product would bypass that. Both refuse; a product
+# exactly at the smallest normal, and operands at or inside the normal
+# range, still fire.
 def _mul_const_refused(first: float, second: float, tag: str) -> bool:
     product = first * second
     if not math.isfinite(product):
@@ -430,8 +446,16 @@ def _mul_const_refused(first: float, second: float, tag: str) -> bool:
     extremes = _FLOAT_EXTREMES.get(tag)
     if extremes is None:
         return False
-    max_finite, min_subnormal = extremes
-    return abs(product) > max_finite or abs(product) <= min_subnormal * 0.5
+    max_finite, min_subnormal, min_normal = extremes
+    if abs(product) > max_finite or abs(product) <= min_subnormal * 0.5:
+        return True
+    if abs(product) < min_normal:
+        return True
+    for operand in (first, second):
+        magnitude = abs(operand)
+        if magnitude > 0.0 and (magnitude < min_normal or magnitude > max_finite):
+            return True
+    return False
 
 
 def _add_const_refused(first: float, second: float, tag: str) -> bool:
@@ -442,6 +466,37 @@ def _add_const_refused(first: float, second: float, tag: str) -> bool:
     if extremes is None:
         return False
     return abs(total) > extremes[0]
+
+
+# Reciprocal boundary (MKT-1324, MKT-1309 slice B audit): ``x / c`` rewritten
+# to ``x * (1 / c)`` precomputes the reciprocal once in the target dtype, so
+# a reciprocal that is nonfinite, zero, or subnormal in that dtype destroys
+# precision the sequential division keeps (measured eager: bfloat16
+# c=3e38, x=1e20 differs by 0.51% relative; float16 c=1e-6, x=0.001 folds
+# to inf where sequential division is 987.5). The operand side mirrors
+# slice A: sequential division casts ``c`` onto the dtype grid first, so a
+# subnormal or over-maximum ``c`` has already been rounded (or materialised
+# as inf) before the division, while the folded reciprocal is taken from
+# the ideal value (measured bfloat16 c=5e-39 with normal reciprocal 2e38,
+# x=1: 1.32% relative). A reciprocal exactly at the smallest normal, and
+# operands at or inside the normal range, still fire. This supplements the
+# legacy ``|c| > 1e-12`` gate; apart from the float64 nonfinite/zero
+# reciprocal check above it stays the only check for unknown dtypes, and
+# tensor constants without a scalar value skip the guard entirely (item (4)).
+def _div_recip_refused(const_value: float, tag: str) -> bool:
+    recip = 1.0 / const_value
+    if not math.isfinite(recip) or recip == 0.0:
+        return True
+    extremes = _FLOAT_EXTREMES.get(tag)
+    if extremes is None:
+        return False
+    recip_mag = abs(recip)
+    if recip_mag > extremes[0] or recip_mag < extremes[2]:
+        return True
+    const_mag = abs(const_value)
+    return const_mag < extremes[2] or const_mag > extremes[0]
+
+
 def _scalar_zero_sign(meta: ClassMeta) -> int:
     """Sign of an exact-zero scalar: ``-1`` for ``-0.0``, ``+1`` for ``+0.0``.
 
@@ -1035,6 +1090,10 @@ def build_standard_rules() -> list[RewriteRule]:
     def _div_const_to_mul(eg: EGraph, cid: int, s: dict[str, int]) -> int | None:
         m_y = eg.classes[s["y"]].meta
         if m_y.is_const and (m_y.scalar_val is None or abs(float(m_y.scalar_val)) > 1e-12):
+            if m_y.scalar_val is not None:
+                tag = _const_float_tag(eg.classes[cid].meta.dtype, m_y.dtype)
+                if _div_recip_refused(float(m_y.scalar_val), tag):
+                    return None
             one = eg.add(
                 ENode("scalar", (), (1.0,)),
                 ClassMeta(shape=(), is_const=True, scalar_val=1.0),

@@ -16,8 +16,12 @@ from markat.frontend.ingest import ingest_model
 from markat.frontend.metadata import propagate_metadata
 from markat.ir.ops_registry import GRID_SAMPLE_TARGETS
 from markat.robotics.multistream import (
+    _concrete_shape,
     _grid_sample_group_key,
     _grid_sample_options,
+    _is_mutating_node,
+    _sibling_slice_info,
+    _target_op_name,
     _try_unwrap_split_sequence,
     vectorize_isomorphic_streams,
 )
@@ -967,3 +971,848 @@ def test_vectorize_skips_streams_sharing_the_same_input_node() -> None:
         node.meta["markat_dtype"] = torch.float32
 
     assert vectorize_isomorphic_streams(gm) == []
+
+
+# ---------------------------------------------------------------------------
+# MKT-1321 slice 1: repeated calls to one leaf submodule on sibling slices
+# of a single stacked tensor (``images[:, i]`` per camera) are batched into
+# one call. A plain custom tower is decomposed by the auto frontend into its
+# children (see the slice-2 outlook); the fixture tower is therefore marked
+# ``_markat_is_leaf`` -- the tracer's supported mechanism for keeping a
+# structural submodule intact as one ``call_module``.
+# ---------------------------------------------------------------------------
+
+
+class _LeafVisionTower(nn.Module):
+    _markat_is_leaf = True
+
+    def __init__(self, in_channels: int = 3, hidden: int = 8, side: int = 8, out_features: int = 16) -> None:
+        super().__init__()
+        self.conv = nn.Conv2d(in_channels, hidden, 3, padding=1)
+        self.norm = nn.GroupNorm(2, hidden)
+        self.fc = nn.Linear(hidden * side * side, out_features)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.conv(x)
+        x = F.relu(self.norm(x))
+        return self.fc(x.flatten(1))
+
+
+class _LeafDropoutTower(nn.Module):
+    _markat_is_leaf = True
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.fc = nn.Linear(8, 16)
+        self.drop = nn.Dropout(0.5)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.drop(self.fc(x))
+
+
+def _tower_calls(gm: fx.GraphModule, target: str = "tower") -> list[fx.Node]:
+    return [
+        n
+        for n in gm.graph.nodes
+        if n.op == "call_module" and str(n.target) == target
+    ]
+
+
+def _submodule_declines(gm: fx.GraphModule) -> list[str]:
+    return list(gm.meta.get("markat_multistream_submodule_declines", []))
+
+
+def _ingested_leaf_scene(model: nn.Module, example: torch.Tensor) -> fx.GraphModule:
+    gm = ingest_model(model.eval(), example_inputs=(example,))
+    propagate_metadata(gm, (example,))
+    return gm
+
+
+def _state_dict_snapshot(gm: fx.GraphModule) -> dict[str, torch.Tensor]:
+    return {k: v.detach().clone() for k, v in gm.state_dict().items()}
+
+
+def _assert_state_dict_unchanged(
+    gm: fx.GraphModule, snapshot: dict[str, torch.Tensor]
+) -> None:
+    after = gm.state_dict()
+    assert set(after) == set(snapshot)
+    for key, expected in snapshot.items():
+        assert torch.equal(after[key], expected), key
+
+
+def test_vectorize_shared_leaf_tower_on_getitem_slices() -> None:
+    torch.manual_seed(1321)
+
+    class Scene(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.tower = _LeafVisionTower()
+
+        def forward(self, images: torch.Tensor) -> tuple[torch.Tensor, ...]:
+            a = self.tower(images[:, 0])
+            b = self.tower(images[:, 1])
+            c = self.tower(images[:, 2])
+            return a, b, c
+
+    example = torch.randn(2, 3, 3, 8, 8)
+    gm = _ingested_leaf_scene(Scene(), example)
+    assert len(_tower_calls(gm)) == 3
+    snapshot = _state_dict_snapshot(gm)
+    with torch.no_grad():
+        ref = gm(example)
+
+    events = vectorize_isomorphic_streams(gm)
+
+    assert [event.rule_name for event in events] == [
+        "isomorphic_submodule_stream_batching"
+    ]
+    assert events[0].phase == "robotics_multistream"
+    assert "streams=[3]" in events[0].description
+    assert len(_tower_calls(gm)) == 1
+    batched = _tower_calls(gm)[0]
+    assert batched.meta["markat_shape"] == (6, 16)
+    permutes = [
+        n for n in gm.graph.nodes if n.op == "call_function" and n.target is torch.permute
+    ]
+    assert [n.meta["markat_shape"] for n in permutes] == [(3, 2, 3, 8, 8)]
+    reshapes = [
+        n for n in gm.graph.nodes if n.op == "call_function" and n.target is torch.reshape
+    ]
+    assert [n.meta["markat_shape"] for n in reshapes] == [(6, 3, 8, 8)]
+    split_node = next(
+        n for n in gm.graph.nodes if n.op == "call_function" and n.target is torch.split
+    )
+    assert split_node.args[1] == [2, 2, 2]
+    assert split_node.meta["markat_shape"] == (6, 16)
+    with torch.no_grad():
+        out = gm(example)
+    assert len(out) == 3
+    for expected, actual in zip(ref, out):
+        assert actual.shape == (2, 16)
+        assert actual.dtype == torch.float32
+        torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
+    _assert_state_dict_unchanged(gm, snapshot)
+    gm.graph.lint()
+
+
+def test_vectorize_shared_leaf_tower_on_select_slices() -> None:
+    torch.manual_seed(1322)
+
+    class Scene(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.tower = _LeafVisionTower()
+
+        def forward(self, images: torch.Tensor) -> torch.Tensor:
+            a = self.tower(torch.select(images, 1, 0))
+            b = self.tower(torch.select(images, 1, 1))
+            c = self.tower(torch.select(images, 1, 2))
+            return a + b + c
+
+    example = torch.randn(2, 3, 3, 8, 8)
+    gm = _ingested_leaf_scene(Scene(), example)
+    assert len(_tower_calls(gm)) == 3
+    with torch.no_grad():
+        ref = gm(example)
+    events = vectorize_isomorphic_streams(gm)
+    assert [event.rule_name for event in events] == [
+        "isomorphic_submodule_stream_batching"
+    ]
+    assert len(_tower_calls(gm)) == 1
+    with torch.no_grad():
+        torch.testing.assert_close(gm(example), ref, atol=1e-5, rtol=1e-5)
+    gm.graph.lint()
+
+
+def test_vectorize_shared_leaf_tower_on_narrow_squeeze_slices() -> None:
+    torch.manual_seed(1323)
+
+    class Scene(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.tower = _LeafVisionTower()
+
+        def forward(self, images: torch.Tensor) -> torch.Tensor:
+            a = self.tower(torch.narrow(images, 1, 0, 1).squeeze(1))
+            b = self.tower(torch.narrow(images, 1, 1, 1).squeeze(1))
+            c = self.tower(torch.narrow(images, 1, 2, 1).squeeze(1))
+            return a + b + c
+
+    example = torch.randn(2, 3, 3, 8, 8)
+    gm = _ingested_leaf_scene(Scene(), example)
+    assert len(_tower_calls(gm)) == 3
+    with torch.no_grad():
+        ref = gm(example)
+    events = vectorize_isomorphic_streams(gm)
+    assert [event.rule_name for event in events] == [
+        "isomorphic_submodule_stream_batching"
+    ]
+    assert len(_tower_calls(gm)) == 1
+    with torch.no_grad():
+        torch.testing.assert_close(gm(example), ref, atol=1e-5, rtol=1e-5)
+    gm.graph.lint()
+
+
+def test_vectorize_shared_leaf_tower_on_dim0_getitem_slices() -> None:
+    torch.manual_seed(1324)
+
+    class Scene(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.tower = _LeafVisionTower()
+
+        def forward(self, images: torch.Tensor) -> torch.Tensor:
+            a = self.tower(images[0])
+            b = self.tower(images[1])
+            c = self.tower(images[2])
+            return a + b + c
+
+    example = torch.randn(3, 2, 3, 8, 8)
+    gm = _ingested_leaf_scene(Scene(), example)
+    assert len(_tower_calls(gm)) == 3
+    with torch.no_grad():
+        ref = gm(example)
+    events = vectorize_isomorphic_streams(gm)
+    assert [event.rule_name for event in events] == [
+        "isomorphic_submodule_stream_batching"
+    ]
+    assert len(_tower_calls(gm)) == 1
+    assert not [
+        n for n in gm.graph.nodes if n.op == "call_function" and n.target is torch.permute
+    ]
+    batched = _tower_calls(gm)[0]
+    assert batched.meta["markat_shape"] == (6, 16)
+    with torch.no_grad():
+        torch.testing.assert_close(gm(example), ref, atol=1e-5, rtol=1e-5)
+    gm.graph.lint()
+
+
+def test_submodule_batching_skipped_by_rewrite_key() -> None:
+    torch.manual_seed(1325)
+
+    class Scene(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.tower = _LeafVisionTower()
+
+        def forward(self, images: torch.Tensor) -> torch.Tensor:
+            return self.tower(images[:, 0]) + self.tower(images[:, 1])
+
+    example = torch.randn(2, 2, 3, 8, 8)
+    gm = _ingested_leaf_scene(Scene(), example)
+    events = vectorize_isomorphic_streams(
+        gm,
+        skip_rewrites={"robotics_multistream:isomorphic_submodule_stream_batching:0"},
+    )
+    assert events == []
+    assert len(_tower_calls(gm)) == 2
+    assert _submodule_declines(gm) == []
+
+
+def test_submodule_streams_decline_separate_instances() -> None:
+    # MKT-1307 F4: distinct targets are distinct instances with distinct
+    # weights, so one batched call cannot serve them.
+    torch.manual_seed(1326)
+
+    class Scene(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.t0 = _LeafVisionTower()
+            self.t1 = _LeafVisionTower()
+            self.t2 = _LeafVisionTower()
+
+        def forward(self, images: torch.Tensor) -> torch.Tensor:
+            return self.t0(images[:, 0]) + self.t1(images[:, 1]) + self.t2(images[:, 2])
+
+    example = torch.randn(2, 3, 3, 8, 8)
+    gm = _ingested_leaf_scene(Scene(), example)
+    with torch.no_grad():
+        ref = gm(example)
+    events = vectorize_isomorphic_streams(gm)
+    assert events == []
+    assert len(_tower_calls(gm, "t0")) == 1
+    assert len(_tower_calls(gm, "t1")) == 1
+    assert len(_tower_calls(gm, "t2")) == 1
+    declines = _submodule_declines(gm)
+    assert len(declines) == 1
+    assert "distinct submodule targets" in declines[0]
+    assert "t0" in declines[0] and "t1" in declines[0] and "t2" in declines[0]
+    with torch.no_grad():
+        torch.testing.assert_close(gm(example), ref, atol=1e-6, rtol=1e-6)
+
+
+def test_submodule_streams_decline_non_sibling_inputs() -> None:
+    torch.manual_seed(1327)
+
+    class Scene(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.tower = _LeafVisionTower()
+
+        def forward(
+            self, a: torch.Tensor, b: torch.Tensor
+        ) -> torch.Tensor:
+            return self.tower(a) + self.tower(b)
+
+    example_a = torch.randn(2, 3, 8, 8)
+    example_b = torch.randn(2, 3, 8, 8)
+    gm = ingest_model(Scene().eval(), example_inputs=(example_a, example_b))
+    propagate_metadata(gm, (example_a, example_b))
+    events = vectorize_isomorphic_streams(gm)
+    assert events == []
+    assert len(_tower_calls(gm)) == 2
+    declines = _submodule_declines(gm)
+    assert any("not sibling slices of one stacked tensor" in d for d in declines)
+
+
+def test_submodule_streams_decline_incomplete_camera_set() -> None:
+    torch.manual_seed(1328)
+
+    class Scene(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.tower = _LeafVisionTower()
+
+        def forward(self, images: torch.Tensor) -> torch.Tensor:
+            return self.tower(images[:, 0]) + self.tower(images[:, 2])
+
+    example = torch.randn(2, 3, 3, 8, 8)
+    gm = _ingested_leaf_scene(Scene(), example)
+    with torch.no_grad():
+        ref = gm(example)
+    events = vectorize_isomorphic_streams(gm)
+    assert events == []
+    assert len(_tower_calls(gm)) == 2
+    declines = _submodule_declines(gm)
+    assert any("incomplete camera set" in d for d in declines)
+    with torch.no_grad():
+        torch.testing.assert_close(gm(example), ref, atol=1e-6, rtol=1e-6)
+
+
+def test_submodule_streams_decline_different_stacked_sources() -> None:
+    torch.manual_seed(1329)
+
+    class Scene(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.tower = _LeafVisionTower()
+
+        def forward(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            return self.tower(x[:, 0]) + self.tower(y[:, 0])
+
+    example_x = torch.randn(2, 3, 3, 8, 8)
+    example_y = torch.randn(2, 3, 3, 8, 8)
+    gm = ingest_model(Scene().eval(), example_inputs=(example_x, example_y))
+    propagate_metadata(gm, (example_x, example_y))
+    events = vectorize_isomorphic_streams(gm)
+    assert events == []
+    assert len(_tower_calls(gm)) == 2
+    assert any("one stacked source" in d for d in _submodule_declines(gm))
+
+
+def test_submodule_streams_decline_different_stack_dims() -> None:
+    torch.manual_seed(1330)
+
+    class TinyTower(nn.Module):
+        _markat_is_leaf = True
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.fc = nn.Linear(8, 4)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.fc(x)
+
+    class Scene(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.tower = TinyTower()
+
+        def forward(self, images: torch.Tensor) -> torch.Tensor:
+            # images[0] drops dim 0, images[:, 0] drops dim 1; both are
+            # (3, 8) but they are not slices along one shared stack dim.
+            return self.tower(images[0]) + self.tower(images[:, 0])
+
+    example = torch.randn(3, 3, 8)
+    gm = _ingested_leaf_scene(Scene(), example)
+    events = vectorize_isomorphic_streams(gm)
+    assert events == []
+    assert len(_tower_calls(gm)) == 2
+    assert any("one stacked source" in d for d in _submodule_declines(gm))
+
+
+def test_submodule_streams_decline_shared_slice_input() -> None:
+    torch.manual_seed(1331)
+
+    class Scene(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.tower = _LeafVisionTower()
+
+        def forward(self, images: torch.Tensor) -> torch.Tensor:
+            shared = images[:, 0]
+            return self.tower(shared) + self.tower(shared)
+
+    example = torch.randn(2, 3, 3, 8, 8)
+    gm = _ingested_leaf_scene(Scene(), example)
+    events = vectorize_isomorphic_streams(gm)
+    assert events == []
+    assert len(_tower_calls(gm)) == 2
+    assert any("share an input" in d for d in _submodule_declines(gm))
+
+
+def test_submodule_streams_decline_training_rng_tower() -> None:
+    torch.manual_seed(1332)
+
+    class Scene(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.tower = _LeafDropoutTower()
+
+        def forward(self, images: torch.Tensor) -> torch.Tensor:
+            return self.tower(images[:, 0]) + self.tower(images[:, 1])
+
+    example = torch.randn(2, 2, 8)
+    gm = _ingested_leaf_scene(Scene(), example)
+    gm.tower.train()
+    node_count = len(list(gm.graph.nodes))
+    events = vectorize_isomorphic_streams(gm)
+    assert events == []
+    assert len(_tower_calls(gm)) == 2
+    assert len(list(gm.graph.nodes)) == node_count
+    declines = _submodule_declines(gm)
+    assert any("RNG" in d for d in declines)
+
+
+def test_submodule_streams_decline_training_tower() -> None:
+    torch.manual_seed(1333)
+
+    class TinyTower(nn.Module):
+        _markat_is_leaf = True
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.fc = nn.Linear(8, 16)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.fc(x)
+
+    class Scene(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.tower = TinyTower()
+
+        def forward(self, images: torch.Tensor) -> torch.Tensor:
+            return self.tower(images[:, 0]) + self.tower(images[:, 1])
+
+    example = torch.randn(2, 2, 8)
+    gm = _ingested_leaf_scene(Scene(), example)
+    gm.tower.train()
+    events = vectorize_isomorphic_streams(gm)
+    assert events == []
+    assert len(_tower_calls(gm)) == 2
+    assert any("training-mode submodule" in d for d in _submodule_declines(gm))
+
+
+def test_submodule_streams_decline_hooked_tower() -> None:
+    torch.manual_seed(1334)
+
+    class Scene(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.tower = _LeafVisionTower()
+
+        def forward(self, images: torch.Tensor) -> torch.Tensor:
+            return self.tower(images[:, 0]) + self.tower(images[:, 1])
+
+    example = torch.randn(2, 2, 3, 8, 8)
+    gm = _ingested_leaf_scene(Scene(), example)
+    gm.tower.register_forward_hook(lambda module, args, output: output)
+    events = vectorize_isomorphic_streams(gm)
+    assert events == []
+    assert len(_tower_calls(gm)) == 2
+    assert any("forward hooks" in d for d in _submodule_declines(gm))
+
+
+def test_submodule_streams_decline_live_source_mutation() -> None:
+    # Reviewer repro (MKT-1321 fix round 1): slices are extracted, then a
+    # live ``images.mul_(0)`` (whose result feeds the output) zeroes the
+    # shared storage before the tower calls. Original calls read the slice
+    # views after the mutation; a batched clone inserted after the source
+    # would snapshot the pre-mutation values and silently change numerics.
+    torch.manual_seed(1401)
+
+    class Scene(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.tower = _LeafVisionTower()
+
+        def forward(
+            self, images: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            s0 = images[:, 0]
+            s1 = images[:, 1]
+            zeroed = images.mul_(0)
+            a = self.tower(s0)
+            b = self.tower(s1)
+            return a, b, zeroed[:, 0]
+
+    example = torch.randn(2, 2, 3, 8, 8)
+    gm = _ingested_leaf_scene(Scene(), example)
+    with torch.no_grad():
+        ref = gm(example.clone())
+    events = vectorize_isomorphic_streams(gm)
+    assert events == []
+    assert len(_tower_calls(gm)) == 2
+    declines = _submodule_declines(gm)
+    assert any("in-place mutation of the stacked source" in d for d in declines)
+    with torch.no_grad():
+        out = gm(example.clone())
+    for expected, actual in zip(ref, out):
+        assert torch.equal(actual, expected)
+
+
+def test_submodule_streams_batches_on_rebound_mutated_source() -> None:
+    # The rebound form is safe: ``images = images.relu_()`` produces the
+    # stacked source itself, slices hang off the relu_ node, and the batched
+    # clone (inserted after that node) snapshots post-mutation values,
+    # exactly like the original slice views.
+    torch.manual_seed(1402)
+
+    class Scene(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.tower = _LeafVisionTower()
+
+        def forward(self, images: torch.Tensor) -> torch.Tensor:
+            images = images.relu_()
+            return self.tower(images[:, 0]) + self.tower(images[:, 1])
+
+    example = torch.randn(2, 2, 3, 8, 8)
+    gm = _ingested_leaf_scene(Scene(), example)
+    with torch.no_grad():
+        ref = gm(example.clone())
+    events = vectorize_isomorphic_streams(gm)
+    assert [event.rule_name for event in events] == [
+        "isomorphic_submodule_stream_batching"
+    ]
+    assert len(_tower_calls(gm)) == 1
+    assert not any(
+        "in-place mutation" in d for d in _submodule_declines(gm)
+    )
+    with torch.no_grad():
+        torch.testing.assert_close(
+            gm(example.clone()), ref, atol=1e-5, rtol=1e-5
+        )
+    gm.graph.lint()
+
+
+def test_submodule_streams_decline_forward_pre_hooked_tower() -> None:
+    torch.manual_seed(1403)
+
+    class Scene(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.tower = _LeafVisionTower()
+
+        def forward(self, images: torch.Tensor) -> torch.Tensor:
+            return self.tower(images[:, 0]) + self.tower(images[:, 1])
+
+    example = torch.randn(2, 2, 3, 8, 8)
+    gm = _ingested_leaf_scene(Scene(), example)
+    gm.tower.register_forward_pre_hook(lambda module, args: args)
+    events = vectorize_isomorphic_streams(gm)
+    assert events == []
+    assert len(_tower_calls(gm)) == 2
+    assert any("forward pre-hooks" in d for d in _submodule_declines(gm))
+
+
+def test_submodule_clone_protects_source_from_inplace_tower() -> None:
+    # Clone-necessity pin: the tower relu_s its input in place. In the
+    # original graph that writes through the slice views into the stacked
+    # source; batched, it must act on the clone so the source (and its
+    # other consumers, here ``total`` computed before the calls) is
+    # unaffected and per-camera outputs still match.
+    torch.manual_seed(1404)
+
+    class InplaceTower(nn.Module):
+        _markat_is_leaf = True
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.fc = nn.Linear(8, 16)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.fc(x.relu_())
+
+    class Scene(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.tower = InplaceTower()
+
+        def forward(
+            self, images: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            total = images.sum()
+            a = self.tower(images[:, 0])
+            b = self.tower(images[:, 1])
+            return a, b, total
+
+    example = torch.randn(2, 2, 8)
+    gm = _ingested_leaf_scene(Scene(), example)
+    with torch.no_grad():
+        ref = gm(example.clone())
+    events = vectorize_isomorphic_streams(gm)
+    assert [event.rule_name for event in events] == [
+        "isomorphic_submodule_stream_batching"
+    ]
+    assert len(_tower_calls(gm)) == 1
+    batched_input = example.clone()
+    with torch.no_grad():
+        out = gm(batched_input)
+    for expected, actual in zip(ref, out):
+        torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
+    # The in-place tower op hit the clone, not the caller's stacked tensor.
+    assert torch.equal(batched_input, example)
+    gm.graph.lint()
+
+
+def test_mutation_node_helpers_cover_spellings() -> None:
+    assert _target_op_name("mul_") == "mul_"
+    assert _target_op_name("aten.mul_.Tensor") == "mul_"
+    assert _target_op_name("aten::mul_.Tensor") == "mul_"
+    assert _target_op_name(torch.ops.aten.mul_.Tensor) == "mul_"
+    assert _target_op_name(torch.ops.aten.mul.Tensor) == "mul"
+    assert _target_op_name(F.relu) == "relu"
+
+    root = nn.Module()
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    setitem = graph.call_function(operator.setitem, (x, 0, x))
+    inplace_relu = graph.call_function(F.relu, (x,), {"inplace": True})
+    plain_relu = graph.call_function(F.relu, (x,), {"inplace": False})
+    aten_mul = graph.call_function(torch.ops.aten.mul_.Tensor, (x, x))
+    graph.output(x)
+    fx.GraphModule(root, graph)
+    assert _is_mutating_node(setitem)
+    assert _is_mutating_node(inplace_relu)
+    assert not _is_mutating_node(plain_relu)
+    assert _is_mutating_node(aten_mul)
+
+
+def test_submodule_streams_batch_with_unused_view_of_source() -> None:
+    # A non-mutating view of the stacked source that is not a group input
+    # joins the alias set during the forward scan without declining.
+    torch.manual_seed(1405)
+
+    class Scene(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.tower = _LeafVisionTower()
+
+        def forward(self, images: torch.Tensor) -> torch.Tensor:
+            _unused_view = images.permute(1, 0, 2, 3, 4)
+            return self.tower(images[:, 0]) + self.tower(images[:, 1])
+
+    example = torch.randn(2, 2, 3, 8, 8)
+    gm = _ingested_leaf_scene(Scene(), example)
+    with torch.no_grad():
+        ref = gm(example)
+    events = vectorize_isomorphic_streams(gm)
+    assert [event.rule_name for event in events] == [
+        "isomorphic_submodule_stream_batching"
+    ]
+    assert len(_tower_calls(gm)) == 1
+    with torch.no_grad():
+        torch.testing.assert_close(gm(example), ref, atol=1e-5, rtol=1e-5)
+
+
+def _manual_slice_graph(build) -> tuple[fx.GraphModule, fx.Node, fx.Node]:
+    root = nn.Module()
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    x.meta["markat_shape"] = (2, 3, 3, 8, 8)
+    x.meta["markat_dtype"] = torch.float32
+    node = build(graph, x)
+    graph.output(node)
+    return fx.GraphModule(root, graph), x, node
+
+
+def test_sibling_slice_info_accepts_fixture_forms() -> None:
+    _, x, node = _manual_slice_graph(
+        lambda g, x: g.call_function(operator.getitem, (x, (slice(None), 2)))
+    )
+    assert _sibling_slice_info(node) == (x, 1, 2)
+
+    _, x, node = _manual_slice_graph(
+        lambda g, x: g.call_function(operator.getitem, (x, -1))
+    )
+    assert _sibling_slice_info(node) == (x, 0, 1)
+
+    _, x, node = _manual_slice_graph(
+        lambda g, x: g.call_function(torch.select, (x, 1, 0))
+    )
+    assert _sibling_slice_info(node) == (x, 1, 0)
+
+    _, x, node = _manual_slice_graph(
+        lambda g, x: g.call_method("select", (x, 1, 1))
+    )
+    assert _sibling_slice_info(node) == (x, 1, 1)
+
+    def narrow_fn_squeeze_method(g: fx.Graph, x: fx.Node) -> fx.Node:
+        narrow = g.call_function(torch.narrow, (x, 1, 2, 1))
+        return g.call_method("squeeze", (narrow, 1))
+
+    _, x, node = _manual_slice_graph(narrow_fn_squeeze_method)
+    assert _sibling_slice_info(node) == (x, 1, 2)
+
+    def narrow_method_squeeze_fn(g: fx.Graph, x: fx.Node) -> fx.Node:
+        narrow = g.call_method("narrow", (x, 1, 0, 1))
+        return g.call_function(torch.squeeze, (narrow, 1))
+
+    _, x, node = _manual_slice_graph(narrow_method_squeeze_fn)
+    assert _sibling_slice_info(node) == (x, 1, 0)
+
+
+def test_sibling_slice_info_rejects_non_fixture_forms() -> None:
+    builders = [
+        # Two integer indices drop two dims at once.
+        lambda g, x: g.call_function(operator.getitem, (x, (0, 1))),
+        # A strided slice is not a whole-camera slice.
+        lambda g, x: g.call_function(
+            operator.getitem, (x, (slice(None, None, 2), 0))
+        ),
+        # Index past the end of dim 0.
+        lambda g, x: g.call_function(operator.getitem, (x, 5)),
+        # Select dimension out of range.
+        lambda g, x: g.call_function(torch.select, (x, 9, 0)),
+        # Select index out of range.
+        lambda g, x: g.call_function(torch.select, (x, 1, 9)),
+        # Squeeze without an explicit dim is ambiguous.
+        lambda g, x: g.call_method(
+            "squeeze", (g.call_function(torch.narrow, (x, 1, 0, 1)),)
+        ),
+        # Narrow of length 2 keeps a stack dim the tower cannot consume.
+        lambda g, x: g.call_method(
+            "squeeze", (g.call_function(torch.narrow, (x, 1, 0, 2)), 1)
+        ),
+        # A plain placeholder is not a slice at all.
+        lambda g, x: x,
+        # Squeeze of a non-narrow node has no narrow chain to unpack.
+        lambda g, x: g.call_method("squeeze", (x, 1)),
+        # Squeeze dim must be an integer stack dim.
+        lambda g, x: g.call_method(
+            "squeeze", (g.call_function(torch.narrow, (x, 1, 0, 1)), "dim")
+        ),
+    ]
+    for build in builders:
+        _, _, node = _manual_slice_graph(build)
+        assert _sibling_slice_info(node) is None
+
+    # Non-concrete (symbolic) source shape cannot be reshaped to a batch.
+    _, x, node = _manual_slice_graph(
+        lambda g, x: g.call_function(operator.getitem, (x, (slice(None), 0)))
+    )
+    batch = sympy.Symbol("batch", integer=True, positive=True)
+    x.meta["markat_shape"] = (batch, 3, 3, 8, 8)
+    assert _sibling_slice_info(node) is None
+
+    assert _concrete_shape(None) is None
+
+
+def test_submodule_streams_decline_dependent_calls() -> None:
+    root = nn.Module()
+    root.add_module("tower", _LeafDropoutTower())
+    root.tower.eval()
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    x.meta["markat_shape"] = (2, 3, 8)
+    x.meta["markat_dtype"] = torch.float32
+    slice0 = graph.call_function(operator.getitem, (x, (slice(None), 0)))
+    first = graph.call_module("tower", (slice0,))
+    relu = graph.call_function(F.relu, (first,))
+    second = graph.call_module("tower", (relu,))
+    graph.output(second)
+    gm = fx.GraphModule(root, graph)
+    for node in (slice0, first, relu, second):
+        node.meta["markat_shape"] = (2, 8)
+        node.meta["markat_dtype"] = torch.float32
+    # The tower submodule is an eval-mode leaf here; the refusal must come
+    # from the dependency between the two calls, not from the purity audit.
+    events = vectorize_isomorphic_streams(gm)
+    assert events == []
+    assert any("dependent" in d for d in _submodule_declines(gm))
+
+
+def test_submodule_streams_decline_slice_shape_mismatch() -> None:
+    root = nn.Module()
+    root.add_module("tower", _LeafDropoutTower())
+    root.tower.eval()
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    x.meta["markat_shape"] = (2, 3, 3, 8, 8)
+    x.meta["markat_dtype"] = torch.float32
+    first_slice = graph.call_function(operator.getitem, (x, (slice(None), 0)))
+    second_slice = graph.call_function(operator.getitem, (x, (slice(None), 1)))
+    # Metadata claims a wider per-camera tensor than dropping the stack dim
+    # of the source could produce; batching would need a reshape that does
+    # not exist, so the group must be declined.
+    for slice_node in (first_slice, second_slice):
+        slice_node.meta["markat_shape"] = (2, 9, 8, 8)
+        slice_node.meta["markat_dtype"] = torch.float32
+    first = graph.call_module("tower", (first_slice,))
+    second = graph.call_module("tower", (second_slice,))
+    graph.output((first, second))
+    gm = fx.GraphModule(root, graph)
+    for node in (first, second):
+        node.meta["markat_shape"] = (2, 16)
+        node.meta["markat_dtype"] = torch.float32
+    events = vectorize_isomorphic_streams(gm)
+    assert events == []
+    assert any("does not match" in d for d in _submodule_declines(gm))
+
+
+def test_submodule_streams_skip_module_call_with_kwargs() -> None:
+    root = nn.Module()
+    root.add_module("tower", _LeafDropoutTower())
+    root.tower.eval()
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    x.meta["markat_shape"] = (2, 8)
+    x.meta["markat_dtype"] = torch.float32
+    node = graph.call_module("tower", (x,), {"eps": 1e-5})
+    node.meta["markat_shape"] = (2, 16)
+    node.meta["markat_dtype"] = torch.float32
+    graph.output(node)
+    gm = fx.GraphModule(root, graph)
+    assert vectorize_isomorphic_streams(gm) == []
+    assert _submodule_declines(gm) == []
+
+
+def test_submodule_streams_skip_module_call_without_shapes() -> None:
+    root = nn.Module()
+    root.add_module("tower", _LeafDropoutTower())
+    root.tower.eval()
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    node = graph.call_module("tower", (x,))
+    graph.output(node)
+    gm = fx.GraphModule(root, graph)
+    assert vectorize_isomorphic_streams(gm) == []
+    assert _submodule_declines(gm) == []
+
+
+def test_submodule_streams_skip_unknown_module_target() -> None:
+    root = nn.Module()
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    graph.output(x)
+    gm = fx.GraphModule(root, graph)
+    # Nodes are appended after construction via ``create_node`` (``call_module``
+    # validates the target against the owning module): a ``call_module`` to a
+    # target the root does not own is the malformed graph under test.
+    graph.create_node("call_module", "missing", (x,), {})
+    graph.create_node("call_module", "missing", (x,), {})
+    assert vectorize_isomorphic_streams(gm) == []
+
