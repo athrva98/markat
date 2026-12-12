@@ -466,6 +466,37 @@ def _add_const_refused(first: float, second: float, tag: str) -> bool:
     if extremes is None:
         return False
     return abs(total) > extremes[0]
+
+
+# Reciprocal boundary (MKT-1324, MKT-1309 slice B audit): ``x / c`` rewritten
+# to ``x * (1 / c)`` precomputes the reciprocal once in the target dtype, so
+# a reciprocal that is nonfinite, zero, or subnormal in that dtype destroys
+# precision the sequential division keeps (measured eager: bfloat16
+# c=3e38, x=1e20 differs by 0.51% relative; float16 c=1e-6, x=0.001 folds
+# to inf where sequential division is 987.5). The operand side mirrors
+# slice A: sequential division casts ``c`` onto the dtype grid first, so a
+# subnormal or over-maximum ``c`` has already been rounded (or materialised
+# as inf) before the division, while the folded reciprocal is taken from
+# the ideal value (measured bfloat16 c=5e-39 with normal reciprocal 2e38,
+# x=1: 1.32% relative). A reciprocal exactly at the smallest normal, and
+# operands at or inside the normal range, still fire. This supplements the
+# legacy ``|c| > 1e-12`` gate; apart from the float64 nonfinite/zero
+# reciprocal check above it stays the only check for unknown dtypes, and
+# tensor constants without a scalar value skip the guard entirely (item (4)).
+def _div_recip_refused(const_value: float, tag: str) -> bool:
+    recip = 1.0 / const_value
+    if not math.isfinite(recip) or recip == 0.0:
+        return True
+    extremes = _FLOAT_EXTREMES.get(tag)
+    if extremes is None:
+        return False
+    recip_mag = abs(recip)
+    if recip_mag > extremes[0] or recip_mag < extremes[2]:
+        return True
+    const_mag = abs(const_value)
+    return const_mag < extremes[2] or const_mag > extremes[0]
+
+
 def _scalar_zero_sign(meta: ClassMeta) -> int:
     """Sign of an exact-zero scalar: ``-1`` for ``-0.0``, ``+1`` for ``+0.0``.
 
@@ -1059,6 +1090,10 @@ def build_standard_rules() -> list[RewriteRule]:
     def _div_const_to_mul(eg: EGraph, cid: int, s: dict[str, int]) -> int | None:
         m_y = eg.classes[s["y"]].meta
         if m_y.is_const and (m_y.scalar_val is None or abs(float(m_y.scalar_val)) > 1e-12):
+            if m_y.scalar_val is not None:
+                tag = _const_float_tag(eg.classes[cid].meta.dtype, m_y.dtype)
+                if _div_recip_refused(float(m_y.scalar_val), tag):
+                    return None
             one = eg.add(
                 ENode("scalar", (), (1.0,)),
                 ClassMeta(shape=(), is_const=True, scalar_val=1.0),

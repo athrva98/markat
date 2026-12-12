@@ -376,6 +376,30 @@ fn add_const_refused(first: f64, second: f64, tag: &str) -> bool {
     }
 }
 
+/// Whether `x / c -> x * (1 / c)` is refused because the reciprocal is
+/// nonfinite, zero, subnormal, or overflowing in the target dtype
+/// (MKT-1324), or because a nonzero `c` is itself subnormal or beyond
+/// the largest finite value in that dtype. Mirrors `_div_recip_refused`
+/// in `rules.py`; unknown dtypes keep only the float64-level checks and
+/// the legacy `|c| > 1e-12` gate at the call site.
+fn div_recip_refused(const_value: f64, tag: &str) -> bool {
+    let recip = 1.0 / const_value;
+    if !recip.is_finite() || recip == 0.0 {
+        return true;
+    }
+    match float_extremes(tag) {
+        None => false,
+        Some((max_finite, _, min_normal)) => {
+            let recip_mag = recip.abs();
+            if recip_mag > max_finite || recip_mag < min_normal {
+                return true;
+            }
+            let const_mag = const_value.abs();
+            const_mag < min_normal || const_mag > max_finite
+        }
+    }
+}
+
 /// Inverse-constant cancellation target (`(x + c) - c` / `(x - c) + c` -> `x`).
 ///
 /// Mirrors `_const_cancel` in `rules.py`: integer dtypes only (the Z/2^n ring
@@ -953,6 +977,12 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
             let cid_meta = meta(eg, cid);
             if !(my.is_const && (my.scalar_val.is_none() || my.scalar_val.unwrap().abs() > 1e-12)) {
                 return None;
+            }
+            if let Some(value) = my.scalar_val {
+                let tag = const_float_tag(&cid_meta.dtype, &my.dtype);
+                if div_recip_refused(value, &tag) {
+                    return None;
+                }
             }
             let one = eg.add(
                 ENode::new("scalar", Vec::new(), vec![Attr::float(1.0)]),

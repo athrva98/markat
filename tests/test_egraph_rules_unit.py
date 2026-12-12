@@ -40,6 +40,15 @@ def _mul_chain(
     return outer, x
 
 
+def _div_chain(
+    eg: EGraph, const_value: float, const_dtype: object, outer_dtype: object
+) -> tuple[int, int]:
+    x = _leaf(eg, "x", (4, 8))
+    c = _typed_scalar(eg, const_value, const_dtype)
+    div = eg.add(ENode("div", (x, c)), ClassMeta(shape=(4, 8), dtype=outer_dtype))
+    return div, x
+
+
 def _add_chain(
     eg: EGraph, first: float, second: float, const_dtype: object, outer_dtype: object
 ) -> tuple[int, int]:
@@ -476,6 +485,207 @@ def test_mul_const_assoc_unknown_dtype_keeps_float64_only_guard() -> None:
     assert rewritten
     merged = eg.classes[eg.find(rewritten[0].args[1])]
     assert merged.meta.scalar_val == 1e-160 * 1e-160
+
+
+def test_div_const_refuses_subnormal_reciprocal() -> None:
+    # MKT-1324 (MKT-1309 slice B audit): ``x / c -> x * (1 / c)`` with a
+    # subnormal reciprocal keeps only a few mantissa bits in ``1 / c``, so
+    # the folded form diverges from sequential division far beyond the
+    # ordinary ~1ulp recip rounding. Measured eager counterexamples
+    # (sequential ``x / c_dtype`` vs ``x * fl(1 / c_ideal)``):
+    # bfloat16 c=3e38, x=1e20: 0.51% relative; float16 c=60000, x=100:
+    # 0.11% relative; float32 c=3e38 with a subnormal result: 3.3e-05
+    # relative (~280 ulps of the result); float64 c=1e308: 9.5e-14
+    # relative (~430 ulps of the subnormal-grid result).
+    eager_cases = [
+        (3e38, 1e20, torch.bfloat16, 0.004),
+        (60000.0, 100.0, torch.float16, 0.001),
+        (3e38, 0.012884309515357018, torch.float32, 1e-05),
+        (1e308, 0.005181563917282089, torch.float64, 1e-14),
+    ]
+    for const_value, x_value, dtype, floor in eager_cases:
+        x = torch.tensor([x_value], dtype=dtype)
+        sequential = x / torch.tensor([const_value], dtype=dtype)
+        folded = x * torch.tensor([1.0 / const_value], dtype=dtype)
+        rel_diff = abs(float(folded.item()) - float(sequential.item())) / abs(
+            float(sequential.item())
+        )
+        assert rel_diff > floor, (const_value, dtype, rel_diff)
+
+    cases = [
+        (3e38, torch.bfloat16),
+        (-3e38, torch.bfloat16),
+        (60000.0, torch.float16),
+        (65504.0, torch.float16),  # c at max: reciprocal is subnormal in f16
+        (3e38, torch.float32),
+        (1e38, torch.float32),
+        (1e308, torch.float64),
+    ]
+    for const_value, dtype in cases:
+        eg = EGraph()
+        outer, x_id = _div_chain(eg, const_value, dtype, dtype)
+        assert _apply(eg, "div_const_to_mul_recip") == [], (const_value, dtype)
+        assert _rewritten(eg, outer, x_id, "mul") == []
+
+
+def test_div_const_refuses_reciprocal_overflow() -> None:
+    # Reciprocal overflow: ``1 / c`` is beyond the dtype's largest finite
+    # value, so the folded form multiplies by inf where sequential
+    # division stays finite. Measured eager: float16 c=1e-6, x=0.001 --
+    # sequential is 987.5, folded is inf; float32 c=1e-40, x=0.001 --
+    # sequential is ~1e37, folded is inf. float8 has no CPU mul/div, so
+    # the e4m3fn case is a guard pin only (1/0.002 = 500 > 448).
+    eager_cases = [
+        (1e-6, 0.001, torch.float16),
+        (1e-40, 0.001, torch.float32),
+        (1e-310, 1e-310, torch.float64),
+    ]
+    for const_value, x_value, dtype in eager_cases:
+        x = torch.tensor([x_value], dtype=dtype)
+        sequential = x / torch.tensor([const_value], dtype=dtype)
+        folded = x * torch.tensor([1.0 / const_value], dtype=dtype)
+        assert float(folded.item()) == float("inf"), (const_value, dtype)
+        assert float(sequential.item()) != float("inf"), (const_value, dtype)
+
+    cases = [
+        (1e-6, torch.float16),
+        (1e-40, torch.float32),
+        (1e-310, torch.float64),
+        (1e-39, torch.bfloat16),
+        (0.002, torch.float8_e4m3fn),
+        (float("inf"), torch.float32),  # reciprocal underflows to zero
+    ]
+    for const_value, dtype in cases:
+        eg = EGraph()
+        outer, x_id = _div_chain(eg, const_value, dtype, dtype)
+        assert _apply(eg, "div_const_to_mul_recip") == [], (const_value, dtype)
+        assert _rewritten(eg, outer, x_id, "mul") == []
+
+
+def test_div_const_refuses_subnormal_or_overmax_operand() -> None:
+    # Operand side (mirrors the MKT-1309 slice-A operand guard): sequential
+    # division casts ``c`` onto the dtype grid first, so a subnormal ``c``
+    # has already lost mantissa bits before the division, while the folded
+    # reciprocal is taken from the ideal Python value. Measured eager with
+    # a normal finite reciprocal: bfloat16 c=5e-39 (r=2e38), x=1 -- 1.32%
+    # relative; float16 c=2e-5 (r=50000), x=1 -- 0.13% relative. An operand
+    # beyond the largest finite value materialises as inf sequentially
+    # (x / inf = 0) while the ideal reciprocal is a nonzero subnormal.
+    eager_cases = [
+        (5e-39, 1.0, torch.bfloat16, 0.01),
+        (2e-5, 1.0, torch.float16, 0.001),
+    ]
+    for const_value, x_value, dtype, floor in eager_cases:
+        x = torch.tensor([x_value], dtype=dtype)
+        sequential = x / torch.tensor([const_value], dtype=dtype)
+        folded = x * torch.tensor([1.0 / const_value], dtype=dtype)
+        rel_diff = abs(float(folded.item()) - float(sequential.item())) / abs(
+            float(sequential.item())
+        )
+        assert rel_diff > floor, (const_value, dtype, rel_diff)
+
+    cases = [
+        (5e-39, torch.bfloat16),  # subnormal c, normal reciprocal 2e38
+        (2e-5, torch.float16),  # subnormal c, normal reciprocal 50000
+        (4e-39, torch.float32),  # subnormal c, normal reciprocal 2.5e38
+        (1e-308, torch.float64),  # subnormal c, normal reciprocal 1e308
+        (0.01, torch.float8_e4m3fn),  # subnormal c, normal reciprocal 100
+        (2e-5, torch.float8_e5m2),  # subnormal c, normal reciprocal 50000
+        (1e5, torch.float16),  # over max (65504)
+        (1e39, torch.bfloat16),  # over max
+        (1000.0, torch.float8_e4m3fn),  # over max (448)
+    ]
+    for const_value, dtype in cases:
+        eg = EGraph()
+        outer, x_id = _div_chain(eg, const_value, dtype, dtype)
+        assert _apply(eg, "div_const_to_mul_recip") == [], (const_value, dtype)
+        assert _rewritten(eg, outer, x_id, "mul") == []
+
+
+def test_div_const_fires_at_reciprocal_min_normal_boundary() -> None:
+    # Boundary pin: a reciprocal exactly at the dtype's smallest normal is
+    # representable at full precision and the rewrite still fires. An
+    # operand exactly at the smallest normal (float16) likewise fires, as
+    # does an ordinary negative constant.
+    cases = [
+        (16384.0, torch.float16, 2.0**-14),
+        (2.0**126, torch.float32, 2.0**-126),
+        (2.0**126, torch.bfloat16, 2.0**-126),
+        (2.0**1022, torch.float64, 2.0**-1022),
+        (64.0, torch.float8_e4m3fn, 0.015625),
+        (16384.0, torch.float8_e5m2, 2.0**-14),
+        (2.0**-14, torch.float16, 16384.0),
+        (-2.0, torch.float32, -0.5),
+    ]
+    for const_value, dtype, expected_recip in cases:
+        eg = EGraph()
+        outer, x_id = _div_chain(eg, const_value, dtype, dtype)
+        assert _apply(eg, "div_const_to_mul_recip") == ["div_const_to_mul_recip"], (
+            const_value,
+            dtype,
+        )
+        rewritten = _rewritten(eg, outer, x_id, "mul")
+        assert rewritten
+        recip = eg.classes[eg.find(rewritten[0].args[1])]
+        assert recip.meta.scalar_val == expected_recip
+
+
+def test_div_const_refuses_just_below_reciprocal_min_normal() -> None:
+    # Boundary pin from below: reciprocals one power of two under the
+    # smallest normal refuse in every tabulated dtype.
+    cases = [
+        (32768.0, torch.float16),
+        (2.0**127, torch.float32),
+        (2.0**127, torch.bfloat16),
+        (2.0**1023, torch.float64),
+        (128.0, torch.float8_e4m3fn),
+        (32768.0, torch.float8_e5m2),
+    ]
+    for const_value, dtype in cases:
+        eg = EGraph()
+        outer, x_id = _div_chain(eg, const_value, dtype, dtype)
+        assert _apply(eg, "div_const_to_mul_recip") == [], (const_value, dtype)
+        assert _rewritten(eg, outer, x_id, "mul") == []
+
+
+def test_div_const_unknown_dtype_keeps_legacy_gate() -> None:
+    # No dtype anywhere: the tabulated per-dtype boundaries do not apply
+    # (MKT-1309 slice-A pattern), so only the legacy ``|c| > 1e-12`` gate
+    # decides. A reciprocal that would be subnormal in float64 therefore
+    # still fires with no dtype tag, and tiny constants still refuse.
+    eg = EGraph()
+    outer, x_id = _div_chain(eg, 2.0, None, None)
+    assert _apply(eg, "div_const_to_mul_recip") == ["div_const_to_mul_recip"]
+    assert _rewritten(eg, outer, x_id, "mul")
+
+    eg = EGraph()
+    outer, x_id = _div_chain(eg, 1e308, None, None)
+    assert _apply(eg, "div_const_to_mul_recip") == ["div_const_to_mul_recip"]
+    assert _rewritten(eg, outer, x_id, "mul")
+
+    eg = EGraph()
+    outer, x_id = _div_chain(eg, 1e-13, None, None)
+    assert _apply(eg, "div_const_to_mul_recip") == []
+
+    # The legacy gate is supplemented, not replaced: a typed float64
+    # constant inside the normal range but at/below 1e-12 still refuses,
+    # exactly as before this guard.
+    eg = EGraph()
+    outer, x_id = _div_chain(eg, 1e-13, torch.float64, torch.float64)
+    assert _apply(eg, "div_const_to_mul_recip") == []
+    assert _rewritten(eg, outer, x_id, "mul") == []
+
+
+def test_div_const_tensor_constant_without_scalar_still_fires() -> None:
+    # MKT-1309 item (4) residual, unchanged by this slice: a tensor
+    # constant has no ``scalar_val`` to bound, so the rule fires exactly
+    # as before. Per-element reciprocal bounds are out of scope here.
+    eg = EGraph()
+    x = _leaf(eg, "x", (4, 8))
+    c = _leaf(eg, "c", (), const=True)
+    div = eg.add(ENode("div", (x, c)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+    assert _apply(eg, "div_const_to_mul_recip") == ["div_const_to_mul_recip"]
+    assert _rewritten(eg, div, x, "mul")
 
 
 def test_scalar_scale_absorption_into_matmul() -> None:
