@@ -1504,6 +1504,7 @@ def run_egraph_simplification(
     skip_rewrites: set[str] | None = None,
     restrict_nodes: set[fx.Node] | None = None,
     resynthesize: bool = True,
+    cost_stats: dict[str, int] | None = None,
 ) -> list[RewriteEvent]:
     """Run local equality saturation over algebraic tensor subgraphs in `gm`.
 
@@ -1526,6 +1527,12 @@ def run_egraph_simplification(
     The hierarchical template pass disables it on the representative clone so
     the emitted rewrite is a pure call graph that can be remapped onto every
     isomorphic instance; it is enabled again on the real graph afterwards.
+
+    ``cost_stats`` (MKT-1341) optionally collects exact integer counters for
+    this invocation: ``egraph_calls``, ``egraph_nodes_scanned`` (graph size
+    at entry), ``egraph_lifted_nodes``, and -- only when saturation ran --
+    ``egraph_iterations``, ``egraph_eclasses`` and ``egraph_enodes`` at
+    saturation, plus ``egraph_triggered_rules``.
     """
     if not config.enable_egraph:
         return []
@@ -1535,6 +1542,12 @@ def run_egraph_simplification(
     egraph_key = next_rewrite_key(gm, "algebraic_egraph", "egraph_saturation")
     if skip_rewrites and egraph_key in skip_rewrites:
         return []
+
+    if cost_stats is not None:
+        cost_stats["egraph_calls"] = cost_stats.get("egraph_calls", 0) + 1
+        cost_stats["egraph_nodes_scanned"] = (
+            cost_stats.get("egraph_nodes_scanned", 0) + len(gm.graph.nodes)
+        )
 
     propagate_metadata(gm, example_inputs, dynamic_shapes=dynamic_shapes)
     modules = dict(gm.named_modules())
@@ -1939,6 +1952,11 @@ def run_egraph_simplification(
             fx_to_cid[node] = lifted_cid
             algebraic_nodes.add(node)
 
+    if cost_stats is not None:
+        cost_stats["egraph_lifted_nodes"] = (
+            cost_stats.get("egraph_lifted_nodes", 0) + len(fx_to_cid)
+        )
+
     if not algebraic_nodes:
         gm.graph.eliminate_dead_code()
         gm.recompile()
@@ -1982,6 +2000,15 @@ def run_egraph_simplification(
         max_iterations=config.egraph_max_iterations,
         node_limit=config.egraph_node_limit,
     )
+    if cost_stats is not None:
+        cost_stats["egraph_iterations"] = cost_stats.get("egraph_iterations", 0) + int(
+            getattr(eg, "saturation_iterations", 0)
+        )
+        cost_stats["egraph_eclasses"] = cost_stats.get("egraph_eclasses", 0) + len(eg.classes)
+        cost_stats["egraph_enodes"] = cost_stats.get("egraph_enodes", 0) + int(eg.num_nodes)
+        cost_stats["egraph_triggered_rules"] = (
+            cost_stats.get("egraph_triggered_rules", 0) + len(triggered_rules)
+        )
     if not triggered_rules:
         # Clean up temporary buffers we added for Linear lifting
         gm.graph.eliminate_dead_code()

@@ -143,6 +143,10 @@ class EGraphEngine:
         self._classes: dict[int, _ClassView] = {}
         self._identity = True
         self._stale = False
+        #: Saturation passes performed by :meth:`saturate` (MKT-1341), counted
+        #: per step pass entered after the node-limit check -- the same
+        #: definition as the reference engine in ``core.py``.
+        self.saturation_iterations: int = 0
         self._dtypes: dict[str, Any] = {}
         self._dims: dict[str, Any] = {}
 
@@ -362,7 +366,24 @@ class EGraphEngine:
     ) -> list[str]:
         names = _native_rule_names(rules)
         if names is not None:
-            triggered = self._graph.saturate(names, max_iterations, node_limit)
+            # Drive saturation one native step at a time so the iteration
+            # count is exact. ``saturate_step`` is the Rust ``saturate``
+            # loop body verbatim (see ``crates/markat-egraph/src/
+            # saturation.rs``): same node-limit stop, same pending-merge
+            # collection, same merge/rebuild, so stepping to exhaustion
+            # yields the identical triggered-rule order the one-shot call
+            # returned, while counting each entered pass.
+            triggered: list[str] = []
+            for _ in range(max_iterations):
+                if self.num_nodes >= node_limit:
+                    break
+                self.saturation_iterations += 1
+                step_rules = self._graph.saturate_step(names, node_limit)
+                if step_rules is None:
+                    break
+                for rule_name in step_rules:
+                    if rule_name not in triggered:
+                        triggered.append(rule_name)
             self._identity = False
             self._stale = True
             return triggered
@@ -419,6 +440,9 @@ class EGraphEngine:
         triggered: list[str] = []
         for _ in range(max_iterations):
             pending = self._pending_generic(rules, node_limit)
+            if pending is None:
+                break
+            self.saturation_iterations += 1
             if not pending:
                 break
             any_merged = False

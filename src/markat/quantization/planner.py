@@ -98,6 +98,45 @@ class _CandidateEval:
 
 
 @dataclass
+class PlannerCostStats:
+    """Exact deterministic planner work counters (MKT-1341).
+
+    ``layers`` is the eligible Linear/Conv2d count. ``scheme_slots`` sums the
+    per-layer scheme list lengths (FP32 always included, protected layers
+    restricted). ``candidate_attempts`` counts scheme-loop iterations that
+    reached build/evaluation (the static-QDQ-without-stats skip excluded).
+    ``candidate_evals`` counts candidates actually appended (FP32 included).
+    ``forward_evals`` counts module forwards started: one reference forward
+    per layer plus one quantized forward per non-FP32 candidate whose build
+    succeeded. ``candidate_failures`` counts build/evaluation exceptions.
+    ``end_to_end_measures`` counts guardrail verification rounds and
+    ``guardrail_upgrades`` the upgrades they applied.
+    """
+
+    layers: int = 0
+    scheme_slots: int = 0
+    candidate_attempts: int = 0
+    candidate_evals: int = 0
+    forward_evals: int = 0
+    candidate_failures: int = 0
+    end_to_end_measures: int = 0
+    guardrail_upgrades: int = 0
+
+    def to_counters(self) -> dict[str, int]:
+        """Plain ``planner_*`` counter dict for report attribution."""
+        return {
+            "planner_layers": self.layers,
+            "planner_scheme_slots": self.scheme_slots,
+            "planner_candidate_attempts": self.candidate_attempts,
+            "planner_candidate_evals": self.candidate_evals,
+            "planner_forward_evals": self.forward_evals,
+            "planner_candidate_failures": self.candidate_failures,
+            "planner_end_to_end_measures": self.end_to_end_measures,
+            "planner_guardrail_upgrades": self.guardrail_upgrades,
+        }
+
+
+@dataclass
 class _CandidateEvalFailure:
     """One scheme's build/evaluation failure for one layer (MKT-1315).
 
@@ -149,6 +188,7 @@ def _evaluate_layer_candidates(
     asymmetric_activation: bool = False,
     hardware: HardwareProfile | None = None,
     failures: list[_CandidateEvalFailure] | None = None,
+    cost_stats: PlannerCostStats | None = None,
 ) -> tuple[int, list[_CandidateEval]]:
     """Measure byte savings and activation-aware distortion across Linear or Conv2d candidates.
 
@@ -185,6 +225,8 @@ def _evaluate_layer_candidates(
                 device=mod.weight.device, dtype=mod.weight.dtype
             )
 
+    if cost_stats is not None:
+        cost_stats.forward_evals += 1
     with torch.no_grad():
         y_ref = mod(x_eval).float()
         ref_energy = float(y_ref.pow(2).sum().item())
@@ -201,6 +243,8 @@ def _evaluate_layer_candidates(
         else list(config.candidate_schemes)
     )
     schemes = list(dict.fromkeys([QuantScheme.FP32] + allowed_for_layer))
+    if cost_stats is not None:
+        cost_stats.scheme_slots += len(schemes)
 
     candidates: list[_CandidateEval] = []
     for scheme in schemes:
@@ -208,6 +252,8 @@ def _evaluate_layer_candidates(
         if scheme == QuantScheme.INT8_STATIC_QDQ and stats is None:
             continue
 
+        if cost_stats is not None:
+            cost_stats.candidate_attempts += 1
         if scheme == QuantScheme.FP32:
             candidates.append(
                 _CandidateEval(
@@ -221,6 +267,8 @@ def _evaluate_layer_candidates(
                     ),
                 )
             )
+            if cost_stats is not None:
+                cost_stats.candidate_evals += 1
             continue
 
         try:
@@ -243,6 +291,8 @@ def _evaluate_layer_candidates(
                 if hasattr(qmod, "effective_parameter_bytes")
                 else orig_bytes
             )
+            if cost_stats is not None:
+                cost_stats.forward_evals += 1
             with torch.no_grad():
                 y_q = _evaluate_quantized(qmod, x_eval).float()
                 err_energy = float((y_ref - y_q).pow(2).sum().item())
@@ -281,10 +331,14 @@ def _evaluate_layer_candidates(
                     ),
                 )
             )
+            if cost_stats is not None:
+                cost_stats.candidate_evals += 1
         except (RuntimeError, TypeError, ValueError) as exc:
             # MKT-1315: one bad scheme must not abort simplification. Record
             # the failure for the report surface and keep the candidates
             # that did evaluate (FP32 first among them).
+            if cost_stats is not None:
+                cost_stats.candidate_failures += 1
             if failures is not None:
                 failures.append(
                     _CandidateEvalFailure(
@@ -455,6 +509,7 @@ def run_mixed_precision_quantization(
     force_fp32_layers: set[str] | None = None,
     applied_items: set[str] | None = None,
     hardware: HardwareProfile | None = None,
+    cost_stats: PlannerCostStats | None = None,
 ) -> list[RewriteEvent]:
     """Run SmoothQuant/Hadamard outlier smoothing and assign optimal per-op precision across Linear & Conv2d.
 
@@ -527,6 +582,8 @@ def run_mixed_precision_quantization(
         ):
             eligible_mods[name] = mod
 
+    if cost_stats is not None:
+        cost_stats.layers = len(eligible_mods)
     if not eligible_mods:
         return events
 
@@ -543,6 +600,7 @@ def run_mixed_precision_quantization(
         obytes, cands = _evaluate_layer_candidates(
             name, mod, config, profile, asymmetric_activation=asymmetric_act,
             hardware=resolved_hardware, failures=candidate_failures,
+            cost_stats=cost_stats,
         )
         orig_bytes_map[name] = obytes
         candidates_map[name] = cands
@@ -617,6 +675,8 @@ def run_mixed_precision_quantization(
         and profile.reference_outputs
     ):
         while True:
+            if cost_stats is not None:
+                cost_stats.end_to_end_measures += 1
             fid = _measure_end_to_end_fidelity(gm, verification_batches, profile.reference_outputs)
             if fid is None:
                 break
@@ -667,6 +727,8 @@ def run_mixed_precision_quantization(
                 break
 
             _, up_name, up_cand = best_upgrade
+            if cost_stats is not None:
+                cost_stats.guardrail_upgrades += 1
             selected[up_name] = up_cand
             stats = profile.layer_stats.get(up_name) if profile is not None else None
             up_mod = build_quantized_module(

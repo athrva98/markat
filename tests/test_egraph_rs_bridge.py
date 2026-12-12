@@ -379,6 +379,25 @@ def test_adapter_generic_rule_without_pending_merges() -> None:
     assert engine.saturate_step([rule], node_limit=2500) is None
 
 
+def test_adapter_saturate_node_limit_counts_no_iterations() -> None:
+    """MKT-1341: a budget-exhausted ``saturate`` enters zero counted passes."""
+    engine = _engine()
+    x = _leaf(engine, "x", (4,))
+    engine.add(ENode("neg", (x,)), ClassMeta(shape=(4,)))
+    assert engine.saturate(RULES, max_iterations=8, node_limit=1) == []
+    assert engine.saturation_iterations == 0
+
+    def apply(graph, cid: int, subst: dict[str, int]) -> int:
+        return graph.add(ENode("mystery", ()), graph.classes[cid].meta)
+
+    rule = RewriteRule("mystery_rule", PatOp("neg", (PatVar("x"),)), apply)
+    generic = _engine()
+    gx = _leaf(generic, "x", (4,))
+    generic.add(ENode("neg", (gx,)), ClassMeta(shape=(4,)))
+    assert generic.saturate([rule], max_iterations=3, node_limit=1) == []
+    assert generic.saturation_iterations == 0
+
+
 def test_adapter_ematch_shapes() -> None:
     engine = _engine()
     x = _leaf(engine, "x", (4,))

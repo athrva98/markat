@@ -144,6 +144,24 @@ class HierarchicalStats:
     fallback_templates: int = 0
     fallback_instances: int = 0
     residual_events: int = 0
+    #: MKT-1341 exact e-graph cost counters aggregated over every
+    #: ``run_egraph_simplification`` invocation this pass makes (residual,
+    #: representative, fallback, and template-disabled whole-graph calls).
+    #: ``*_total`` sums the per-call value; ``*_max`` is the largest single
+    #: call, so one huge saturation is distinguishable from many small ones.
+    egraph_calls: int = 0
+    egraph_iterations: int = 0
+    egraph_nodes_scanned: int = 0
+    egraph_lifted_nodes: int = 0
+    egraph_eclasses_total: int = 0
+    egraph_eclasses_max: int = 0
+    egraph_enodes_total: int = 0
+    egraph_enodes_max: int = 0
+    egraph_triggered_rules: int = 0
+    #: Whole-graph ``copy.deepcopy(gm.graph)`` clones made for per-bucket
+    #: instantiation candidates, and the graph size each clone copied.
+    deepcopy_graphs: int = 0
+    deepcopy_graph_nodes: int = 0
     #: Wall-clock duration of the whole hierarchical pass: discovery, residual
     #: saturation, representative saturation, instantiation, verification, and
     #: final resynthesis. Emission, verification, and materialisation are
@@ -157,6 +175,40 @@ class HierarchicalStats:
     saturation_seconds: float = 0.0
     residual_seconds: float = 0.0
     instantiation_seconds: float = 0.0
+
+    def egraph_counters(self) -> dict[str, int]:
+        """Exact e-graph/deepcopy counters for report attribution (MKT-1341)."""
+        return {
+            "egraph_calls": self.egraph_calls,
+            "egraph_iterations": self.egraph_iterations,
+            "egraph_nodes_scanned": self.egraph_nodes_scanned,
+            "egraph_lifted_nodes": self.egraph_lifted_nodes,
+            "egraph_eclasses_total": self.egraph_eclasses_total,
+            "egraph_eclasses_max": self.egraph_eclasses_max,
+            "egraph_enodes_total": self.egraph_enodes_total,
+            "egraph_enodes_max": self.egraph_enodes_max,
+            "egraph_triggered_rules": self.egraph_triggered_rules,
+            "deepcopy_graphs": self.deepcopy_graphs,
+            "deepcopy_graph_nodes": self.deepcopy_graph_nodes,
+            "saturated_templates": self.saturated_templates,
+            "instantiated_instances": self.instantiated_instances,
+            "fallback_instances": self.fallback_instances,
+        }
+
+
+def _accumulate_egraph_stats(stats: HierarchicalStats, counters: dict[str, int]) -> None:
+    """Fold one ``run_egraph_simplification`` cost dict into ``stats`` (MKT-1341)."""
+    stats.egraph_calls += counters.get("egraph_calls", 0)
+    stats.egraph_iterations += counters.get("egraph_iterations", 0)
+    stats.egraph_nodes_scanned += counters.get("egraph_nodes_scanned", 0)
+    stats.egraph_lifted_nodes += counters.get("egraph_lifted_nodes", 0)
+    stats.egraph_eclasses_total += counters.get("egraph_eclasses", 0)
+    stats.egraph_eclasses_max = max(
+        stats.egraph_eclasses_max, counters.get("egraph_eclasses", 0)
+    )
+    stats.egraph_enodes_total += counters.get("egraph_enodes", 0)
+    stats.egraph_enodes_max = max(stats.egraph_enodes_max, counters.get("egraph_enodes", 0))
+    stats.egraph_triggered_rules += counters.get("egraph_triggered_rules", 0)
 
 
 # ---------------------------------------------------------------------------
@@ -1006,6 +1058,7 @@ def _saturate_representative(
     config: AlgebraicConfig,
     hardware: HardwareProfile,
     skip_rewrites: set[str] | None = None,
+    egraph_stats: dict[str, int] | None = None,
 ) -> tuple[RewriteRecipe | _NoRewrite | None, float, list[RewriteEvent]]:
     """Run equality saturation + DAG extraction exactly once for a template.
 
@@ -1030,6 +1083,7 @@ def _saturate_representative(
             hardware=hardware,
             skip_rewrites=skip_rewrites,
             resynthesize=False,
+            cost_stats=egraph_stats,
         )
     ]
     elapsed = time.perf_counter() - started
@@ -1431,6 +1485,7 @@ def _fallback_instances(
         nodes.update(instance.nodes)
     if not resolved:
         return []
+    fallback_stats: dict[str, int] = {}
     events = run_egraph_simplification(
         gm,
         config=config,
@@ -1439,7 +1494,9 @@ def _fallback_instances(
         dynamic_shapes=dynamic_shapes,
         skip_rewrites=skip_rewrites,
         restrict_nodes=nodes,
+        cost_stats=fallback_stats,
     )
+    _accumulate_egraph_stats(stats, fallback_stats)
     stats.fallback_instances += len(resolved)
     return events
 
@@ -1490,6 +1547,7 @@ def run_hierarchical_egraph_simplification(
         telemetry.phase_seconds = time.perf_counter() - pass_started
         return []
     if not config.enable_block_templates:
+        eg_stats: dict[str, int] = {}
         result = run_egraph_simplification(
             gm,
             config=config,
@@ -1497,12 +1555,15 @@ def run_hierarchical_egraph_simplification(
             example_inputs=example_inputs,
             dynamic_shapes=dynamic_shapes,
             skip_rewrites=skip_rewrites,
+            cost_stats=eg_stats,
         )
+        _accumulate_egraph_stats(telemetry, eg_stats)
         telemetry.phase_seconds = time.perf_counter() - pass_started
         return result
 
     key = next_rewrite_key(gm, "algebraic_egraph", "block_template_saturation")
     if skip_rewrites and key in skip_rewrites:
+        skip_stats: dict[str, int] = {}
         result = run_egraph_simplification(
             gm,
             config=config,
@@ -1510,7 +1571,9 @@ def run_hierarchical_egraph_simplification(
             example_inputs=example_inputs,
             dynamic_shapes=dynamic_shapes,
             skip_rewrites=skip_rewrites,
+            cost_stats=skip_stats,
         )
+        _accumulate_egraph_stats(telemetry, skip_stats)
         telemetry.phase_seconds = time.perf_counter() - pass_started
         return result
 
@@ -1523,6 +1586,7 @@ def run_hierarchical_egraph_simplification(
     views = _collect_views(gm, protected_module_patterns)
     groups = _group_views(views)
     if not groups:
+        residual_stats: dict[str, int] = {}
         result = run_egraph_simplification(
             gm,
             config=config,
@@ -1530,7 +1594,9 @@ def run_hierarchical_egraph_simplification(
             example_inputs=example_inputs,
             dynamic_shapes=dynamic_shapes,
             skip_rewrites=skip_rewrites,
+            cost_stats=residual_stats,
         )
+        _accumulate_egraph_stats(telemetry, residual_stats)
         telemetry.phase_seconds = time.perf_counter() - pass_started
         return result
 
@@ -1548,6 +1614,7 @@ def run_hierarchical_egraph_simplification(
         for node in residual
     ):
         started = time.perf_counter()
+        residual_call_stats: dict[str, int] = {}
         residual_events = run_egraph_simplification(
             gm,
             config=config,
@@ -1556,7 +1623,9 @@ def run_hierarchical_egraph_simplification(
             dynamic_shapes=dynamic_shapes,
             skip_rewrites=skip_rewrites,
             restrict_nodes=residual,
+            cost_stats=residual_call_stats,
         )
+        _accumulate_egraph_stats(telemetry, residual_call_stats)
         telemetry.residual_seconds = time.perf_counter() - started
         telemetry.residual_events = len(residual_events)
         events.extend(residual_events)
@@ -1613,6 +1682,7 @@ def run_hierarchical_egraph_simplification(
         for group in bucket:
             representative = group.representative
             representative_view = view_by_scope[representative.scope]
+            rep_stats: dict[str, int] = {}
             recipe, elapsed, rep_events = _saturate_representative(
                 gm,
                 representative,
@@ -1620,7 +1690,9 @@ def run_hierarchical_egraph_simplification(
                 config,
                 hardware,
                 skip_rewrites,
+                egraph_stats=rep_stats,
             )
+            _accumulate_egraph_stats(telemetry, rep_stats)
             telemetry.saturation_seconds += elapsed
             representative_events.extend(rep_events)
             if recipe is None:
@@ -1658,6 +1730,8 @@ def run_hierarchical_egraph_simplification(
         pending: list[tuple[fx.Node, Any]] = []
         candidate: fx.GraphModule | None = None
         if prepared:
+            telemetry.deepcopy_graphs += 1
+            telemetry.deepcopy_graph_nodes += len(gm.graph.nodes)
             candidate = fx.GraphModule(gm, copy.deepcopy(gm.graph))
             for prepared_index, (group, recipe, representative_view) in enumerate(
                 prepared
