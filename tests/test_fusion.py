@@ -17,7 +17,11 @@ from markat.backends.profiles import TargetBackendProfile
 from markat.config import QuantizationConfig, SimplificationConfig
 from markat.frontend.ingest import ingest_model
 from markat.frontend.metadata import propagate_metadata
-from markat.passes.fusion import eliminate_identities_and_cse, fuse_horizontal_linears
+from markat.passes.fusion import (
+    _validate_sibling_group,
+    eliminate_identities_and_cse,
+    fuse_horizontal_linears,
+)
 
 
 def test_horizontal_linear_fusion_mixed_bias_and_collision() -> None:
@@ -1524,3 +1528,95 @@ def test_mixed_module_descriptor_bad_weight_or_bias_declines() -> None:
         assert not any(
             "fused_horizontal_linear" in name for name, _ in gm.named_modules()
         ), label
+
+
+def test_validate_sibling_group_device_mismatch_declines() -> None:
+    # The device axis of cross-sibling validation. The parse layer rejects
+    # meta weights before fusion, so the validator's own device contract is
+    # exercised with parsed descriptors directly: a group whose weights
+    # live on different devices must decline (a fused GEMM cannot read
+    # both), while a same-device pair validates clean.
+    cpu_weight = torch.randn(8, 16)
+    meta_weight = torch.empty(8, 16, device="meta")
+    parsed_mixed = [
+        {"weight": cpu_weight, "weight_key": ("tensor", id(cpu_weight)), "bias": None},
+        {"weight": meta_weight, "weight_key": ("tensor", id(meta_weight)), "bias": None},
+    ]
+    assert _validate_sibling_group(parsed_mixed) == (
+        "weight device mismatch: ['cpu', 'meta']"
+    )
+
+    other_cpu = torch.randn(8, 16)
+    parsed_same = [
+        {"weight": cpu_weight, "weight_key": ("tensor", id(cpu_weight)), "bias": None},
+        {"weight": other_cpu, "weight_key": ("tensor", id(other_cpu)), "bias": None},
+    ]
+    assert _validate_sibling_group(parsed_same) is None
+
+
+def test_mixed_module_bias_problem_declines() -> None:
+    # A call_module sibling whose bias tensor is unusable (here: wrong
+    # length for its weight) declines the mixed group through the module
+    # descriptor's bias-problem branch, with the reason recorded and the
+    # graph left structurally unchanged.
+    torch.manual_seed(1327)
+    root = nn.Module()
+    gate = nn.Linear(16, 8)
+    gate.bias = nn.Parameter(torch.randn(7))
+    root.add_module("gate", gate)
+    graph = fx.Graph()
+    x_node = graph.placeholder("x")
+    gate_node = graph.call_module("gate", (x_node,))
+    up_node = graph.call_function(F.linear, (x_node, torch.randn(8, 16)))
+    graph.output(graph.call_function(operator.add, (gate_node, up_node)))
+    gm = fx.GraphModule(root, graph)
+
+    events = fuse_horizontal_linears(gm)
+
+    assert [e.rule_name for e in events] == ["sibling_linear_fusion_declined"]
+    assert "bias shape mismatch: bias shape (7,) vs weight out_features 8" in (
+        events[0].description
+    )
+    assert not any(
+        "fused_horizontal_linear" in name for name, _ in gm.named_modules()
+    )
+    assert hasattr(gm, "gate")
+    targets = [str(n.target) for n in gm.graph.nodes if n.op == "call_module"]
+    assert targets == ["gate"]
+
+
+def test_mixed_protected_sibling_declines_when_fewer_than_two_remain() -> None:
+    # Mixed group (one protected call_module sibling + one functional
+    # sibling): protection leaves a single fuseable sibling, so the group
+    # is categorized mixed and declines with the protected reason recorded
+    # instead of fusing a lone sibling or silently skipping.
+    torch.manual_seed(1327)
+
+    class M(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.gate = nn.Linear(16, 8)
+            self.up_w = nn.Parameter(torch.randn(8, 16) * 0.25)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.gate(x) + F.linear(x, self.up_w)
+
+    model = M().eval()
+    gm = fx.symbolic_trace(model)
+    x = torch.randn(4, 16)
+    with torch.no_grad():
+        ref = gm(x)
+
+    events = fuse_horizontal_linears(gm, protected_module_patterns=("gate",))
+
+    assert [e.rule_name for e in events] == ["sibling_linear_fusion_declined"]
+    assert "2 linear sibling(s)" in events[0].description
+    assert "protected sibling(s) excluded by protected_module_patterns" in (
+        events[0].description
+    )
+    assert not any(
+        "fused_horizontal_linear" in name for name, _ in gm.named_modules()
+    )
+    assert hasattr(gm, "gate")
+    with torch.no_grad():
+        assert torch.equal(ref, gm(x))

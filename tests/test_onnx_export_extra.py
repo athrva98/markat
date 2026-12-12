@@ -537,6 +537,25 @@ def test_numpy_dtype_for_ort_type_parsing_and_fallback() -> None:
         assert _numpy_dtype_for_ort_type("tensor(bfloat16)", fallback) == fallback
 
 
+def test_numpy_dtype_for_ort_type_bfloat16_without_ml_dtypes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Environment without ml_dtypes: the bfloat16 branch must fall back to
+    # the init-action dtype (documented behavior), while other element
+    # types keep parsing through the blocked import.
+    import sys
+
+    from markat.exporter.onnx_export import _numpy_dtype_for_ort_type
+
+    fallback = np.dtype(np.float32)
+    monkeypatch.setitem(sys.modules, "ml_dtypes", None)
+    assert _numpy_dtype_for_ort_type("tensor(bfloat16)", fallback) == fallback
+    assert _numpy_dtype_for_ort_type("tensor(BFloat16)", fallback) == fallback
+    assert _numpy_dtype_for_ort_type("tensor( bfloat16 )", fallback) == fallback
+    assert _numpy_dtype_for_ort_type("tensor(float16)", fallback) == np.dtype(np.float16)
+    assert _numpy_dtype_for_ort_type("tensor(float)", fallback) == np.dtype(np.float32)
+
+
 def test_classify_ort_verification_failure_categories() -> None:
     from markat.exporter.onnx_export import _classify_ort_verification_failure
 

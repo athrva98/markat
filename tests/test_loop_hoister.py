@@ -11,6 +11,7 @@ import sympy
 import torch
 import torch.fx as fx
 import torch.nn as nn
+import torch.nn.functional as F
 from torch.export import Dim
 
 import markat
@@ -25,6 +26,7 @@ from markat.robotics.loop_hoister import (
     _declared_dims_by_symbol,
     _dedupe_identical_constant_cuts,
     _expand_cross_attention_for_hoisting,
+    _expand_mutation_through_scene_views,
     _inherited_cache_shapes,
     _is_input_independent_constant,
     _mutated_cache_indices,
@@ -1187,3 +1189,281 @@ def test_dedupe_helper_skips_non_tensor_and_arity_mismatch() -> None:
     )
     assert kept2 == (0, 1, 2)
     assert event2 is None
+
+
+def test_mutated_cache_indices_detects_setitem_and_functional_inplace_kwarg() -> None:
+    # ``operator.setitem`` is an in-place spelling that does not end in
+    # ``_`` (the ``_INPLACE_NODE_NAMES`` set): writing a varying value into
+    # a cache tensor through it must taint that cache position.
+    graph = fx.Graph()
+    graph.placeholder("act")
+    cached = graph.placeholder("cached_scene_0")
+    graph.call_function(operator.setitem, (cached, 0, 1.0))
+    graph.output((cached,))
+    gm = fx.GraphModule(nn.Module(), graph)
+    assert _mutated_cache_indices(gm, varying_count=1, cache_count=1) == {0}
+    source = torch.arange(8, dtype=torch.float32).reshape(2, 4)
+    with torch.no_grad():
+        written = source.clone()
+        written[0] = 1.0
+        assert torch.equal(gm(torch.zeros(1), source.clone())[0], written)
+
+    # A pure read of the same cache tensor taints nothing.
+    read_graph = fx.Graph()
+    read_graph.placeholder("act")
+    read_cached = read_graph.placeholder("cached_scene_0")
+    row = read_graph.call_function(operator.getitem, (read_cached, 0))
+    read_graph.output((row,))
+    read_gm = fx.GraphModule(nn.Module(), read_graph)
+    assert _mutated_cache_indices(read_gm, varying_count=1, cache_count=1) == set()
+
+    # ``inplace=True`` as a keyword on a functional activation mutates its
+    # input; the same call with ``inplace=False`` is pure.
+    for inplace, expected in [(True, {0}), (False, set())]:
+        act_graph = fx.Graph()
+        act_graph.placeholder("act")
+        act_cached = act_graph.placeholder("cached_scene_0")
+        activated = act_graph.call_function(
+            F.relu, (act_cached,), {"inplace": inplace}
+        )
+        act_graph.output((activated,))
+        act_gm = fx.GraphModule(nn.Module(), act_graph)
+        mutated = _mutated_cache_indices(act_gm, varying_count=1, cache_count=1)
+        assert mutated == expected, inplace
+
+
+def test_is_input_independent_constant_handles_diamonds_stale_and_module_attrs() -> None:
+    root = nn.Module()
+    root.register_buffer("table", torch.tensor([0.1, 0.2]))
+    root.add_module("proj", nn.Linear(2, 2))
+
+    # Diamond: both cos branches share the same get_attr producer, so the
+    # backward walk reaches it twice; the second visit is a no-op and the
+    # producer graph is still provably constant.
+    graph = fx.Graph()
+    table = graph.get_attr("table")
+    left = graph.call_function(torch.cos, (table,))
+    right = graph.call_function(torch.cos, (table,))
+    total = graph.call_function(operator.add, (left, right))
+    output = graph.output((total,))
+    gm = fx.GraphModule(root, graph)
+    assert _is_input_independent_constant(gm, total)
+    assert _is_input_independent_constant(gm, left)
+
+    # The output node itself is not a constant producer: it is the one op
+    # that reaches the classifier's fallthrough.
+    assert not _is_input_independent_constant(gm, output)
+
+    # A get_attr resolving to a submodule (not a tensor buffer) is opaque
+    # module state, never a provable constant.
+    module_graph = fx.Graph()
+    proj_node = module_graph.get_attr("proj")
+    module_graph.output((proj_node,))
+    module_gm = fx.GraphModule(root, module_graph)
+    assert not _is_input_independent_constant(module_gm, proj_node)
+
+    # A stale get_attr whose buffer was removed after graph construction
+    # cannot be resolved, so its consumer is not a provable constant.
+    stale_root = nn.Module()
+    stale_root.register_buffer("gone", torch.tensor([0.1, 0.2]))
+    stale_graph = fx.Graph()
+    gone = stale_graph.get_attr("gone")
+    stale_cos = stale_graph.call_function(torch.cos, (gone,))
+    stale_graph.output((stale_cos,))
+    stale_gm = fx.GraphModule(stale_root, stale_graph)
+    assert _is_input_independent_constant(stale_gm, stale_cos)
+    del stale_gm._buffers["gone"]
+    assert not _is_input_independent_constant(stale_gm, stale_cos)
+    assert not _is_input_independent_constant(stale_gm, gone)
+
+
+def test_constant_tensor_key_none_for_unmaterializable_tensor_blocks_dedupe() -> None:
+    # A tensor whose storage cannot be materialized (the lazy/distributed
+    # shape of tensor that passes the sparse/quantized/meta guards but has
+    # no readable bytes) has no byte key, so identical producers carrying
+    # such tensors must never merge at the boundary.
+    class _UnloadableTensor(torch.Tensor):
+        @staticmethod
+        def _make(values: torch.Tensor) -> _UnloadableTensor:
+            return torch.Tensor._make_subclass(_UnloadableTensor, values, False)
+
+        def detach(self) -> torch.Tensor:
+            raise RuntimeError("storage cannot be materialized on this device")
+
+    unloadable = _UnloadableTensor._make(torch.tensor([1.0, 2.0]))
+    assert _constant_tensor_key(unloadable) is None
+    assert _constant_tensor_key(torch.empty(2, device="meta")) is None
+
+    root = nn.Module()
+    table = torch.tensor([1.0, 2.0])
+    root.register_buffer("table_a", table.clone())
+    root.register_buffer("table_b", table.clone())
+    scene_graph = fx.Graph()
+    scene_graph.output(
+        (scene_graph.get_attr("table_a"), scene_graph.get_attr("table_b"))
+    )
+    scene_gm = fx.GraphModule(root, scene_graph)
+
+    step_graph = fx.Graph()
+    step_graph.placeholder("act")
+    cached_a = step_graph.placeholder("cached_scene_0")
+    cached_b = step_graph.placeholder("cached_scene_1")
+    step_graph.output((cached_a, cached_b))
+    step_gm = fx.GraphModule(nn.Module(), step_graph)
+
+    cache = (unloadable, _UnloadableTensor._make(torch.tensor([1.0, 2.0])))
+    kept, event = _dedupe_identical_constant_cuts(scene_gm, step_gm, cache, varying_count=1)
+    assert kept == (0, 1)
+    assert event is None
+    step_placeholders = [
+        node.name for node in step_gm.graph.nodes if node.op == "placeholder"
+    ]
+    assert step_placeholders == ["act", "cached_scene_0", "cached_scene_1"]
+
+
+def test_mutated_cache_indices_follows_identity_module_and_diamond_views() -> None:
+    # Mutation through an ``nn.Identity`` module call on the cache tensor:
+    # Identity returns its input storage, so the add_ taints the cache.
+    root = nn.Module()
+    root.add_module("ident", nn.Identity())
+    graph = fx.Graph()
+    graph.placeholder("act")
+    cached = graph.placeholder("cached_scene_0")
+    ident_out = graph.call_module("ident", (cached,))
+    graph.call_function(torch.Tensor.add_, (ident_out, 1.0))
+    graph.output((ident_out,))
+    gm = fx.GraphModule(root, graph)
+    assert _mutated_cache_indices(gm, varying_count=1, cache_count=1) == {0}
+    source = torch.arange(8, dtype=torch.float32).reshape(2, 4)
+    with torch.no_grad():
+        assert torch.equal(gm(torch.zeros(1), source.clone())[0], source + 1.0)
+
+    # Diamond alias walk: expand_as consumes two movedim views of one
+    # reshape of the cache tensor, so the shared reshape ancestor is
+    # reached twice; the walk must terminate and still taint the cache.
+    diamond_graph = fx.Graph()
+    diamond_graph.placeholder("act")
+    diamond_cached = diamond_graph.placeholder("cached_scene_0")
+    viewed = diamond_graph.call_function(torch.reshape, (diamond_cached, (2, 4)))
+    moved_a = diamond_graph.call_function(torch.movedim, (viewed, 0, 1))
+    moved_b = diamond_graph.call_function(torch.movedim, (viewed, 0, 1))
+    expanded = diamond_graph.call_function(
+        torch.ops.aten.expand_as.default, (moved_a, moved_b)
+    )
+    diamond_graph.call_function(torch.Tensor.add_, (expanded, 1.0))
+    diamond_graph.output((expanded,))
+    diamond_gm = fx.GraphModule(nn.Module(), diamond_graph)
+    assert _mutated_cache_indices(diamond_gm, varying_count=1, cache_count=1) == {0}
+    with torch.no_grad():
+        diamond_out = diamond_gm(torch.zeros(1), source.clone())[0]
+    assert torch.equal(diamond_out, torch.movedim(source + 1.0, 0, 1))
+
+
+def test_expand_mutation_through_scene_views_identity_and_diamond() -> None:
+    # Identity-wrapped scene output: mutating either the base cos cut or
+    # its Identity view taints the other, because both producers terminate
+    # at the same cos node.
+    root = nn.Module()
+    root.register_buffer("table", torch.tensor([0.1, 0.2, 0.3, 0.4]))
+    root.add_module("ident", nn.Identity())
+    graph = fx.Graph()
+    cos_node = graph.call_function(torch.cos, (graph.get_attr("table"),))
+    ident_node = graph.call_module("ident", (cos_node,))
+    graph.output((cos_node, ident_node))
+    scene_gm = fx.GraphModule(root, graph)
+    assert _expand_mutation_through_scene_views(scene_gm, [cos_node, ident_node], {1}) == {
+        0,
+        1,
+    }
+    assert _expand_mutation_through_scene_views(scene_gm, [cos_node, ident_node], {0}) == {
+        0,
+        1,
+    }
+    assert _expand_mutation_through_scene_views(scene_gm, [cos_node, ident_node], set()) == set()
+
+    # Diamond scene producers: the expanded-view output reaches the shared
+    # reshape ancestor twice during the terminal walk, and still shares
+    # the scene-input terminal with the mutated sibling output.
+    diamond_graph = fx.Graph()
+    scene_in = diamond_graph.placeholder("scene")
+    viewed = diamond_graph.call_function(torch.reshape, (scene_in, (2, 4)))
+    moved_a = diamond_graph.call_function(torch.movedim, (viewed, 0, 1))
+    moved_b = diamond_graph.call_function(torch.movedim, (viewed, 0, 1))
+    diamond_node = diamond_graph.call_function(
+        torch.ops.aten.expand_as.default, (moved_a, moved_b)
+    )
+    sibling = diamond_graph.call_function(torch.reshape, (scene_in, (2, 4)))
+    diamond_graph.output((diamond_node, sibling))
+    diamond_scene_gm = fx.GraphModule(nn.Module(), diamond_graph)
+    expanded = _expand_mutation_through_scene_views(
+        diamond_scene_gm, [diamond_node, sibling], {1}
+    )
+    assert expanded == {0, 1}
+
+
+def test_dedupe_helper_single_node_output_and_structural_declines() -> None:
+    root = nn.Module()
+    root.register_buffer("table_a", torch.tensor([1.0, 2.0]))
+    root.register_buffer("table_b", torch.tensor([3.0, 4.0]))
+
+    def make_step(cache_count: int) -> fx.GraphModule:
+        step_graph = fx.Graph()
+        step_graph.placeholder("act")
+        cached = [
+            step_graph.placeholder(f"cached_scene_{idx}") for idx in range(cache_count)
+        ]
+        step_graph.output(tuple(cached))
+        return fx.GraphModule(nn.Module(), step_graph)
+
+    # Single unwrapped scene output (not a tuple): one cache tensor has
+    # nothing to dedupe against, and the boundary is preserved exactly.
+    single_graph = fx.Graph()
+    only = single_graph.get_attr("table_a")
+    single_graph.output(only)
+    single_scene_gm = fx.GraphModule(root, single_graph)
+    single_step_gm = make_step(1)
+    kept, event = _dedupe_identical_constant_cuts(
+        single_scene_gm, single_step_gm, (torch.tensor([1.0, 2.0]),), varying_count=1
+    )
+    assert kept == (0,)
+    assert event is None
+    assert [
+        node.name for node in single_step_gm.graph.nodes if node.op == "placeholder"
+    ] == ["act", "cached_scene_0"]
+
+    # Output node carrying two bare args (no wrapping tuple) is a
+    # structural shape the dedupe surgery does not rewrite.
+    multi_graph = fx.Graph()
+    node_a = multi_graph.get_attr("table_a")
+    node_b = multi_graph.get_attr("table_b")
+    multi_output = multi_graph.output((node_a, node_b))
+    multi_output.args = (node_a, node_b)
+    multi_scene_gm = fx.GraphModule(root, multi_graph)
+    multi_step_gm = make_step(2)
+    kept_multi, event_multi = _dedupe_identical_constant_cuts(
+        multi_scene_gm,
+        multi_step_gm,
+        (torch.tensor([1.0, 2.0]), torch.tensor([3.0, 4.0])),
+        varying_count=1,
+    )
+    assert kept_multi == (0, 1)
+    assert event_multi is None
+
+    # Fresh arity mismatch: scene emits one cut but the boundary (step
+    # placeholders and cache list) carries two. Nothing may be rewritten;
+    # each sub-case uses fresh graphs so an earlier guard cannot mask it.
+    arity_graph = fx.Graph()
+    arity_graph.output((arity_graph.get_attr("table_a"),))
+    arity_scene_gm = fx.GraphModule(root, arity_graph)
+    arity_step_gm = make_step(2)
+    kept_arity, event_arity = _dedupe_identical_constant_cuts(
+        arity_scene_gm,
+        arity_step_gm,
+        (torch.tensor([1.0, 2.0]), torch.tensor([1.0, 2.0])),
+        varying_count=1,
+    )
+    assert kept_arity == (0, 1)
+    assert event_arity is None
+    assert [
+        node.name for node in arity_step_gm.graph.nodes if node.op == "placeholder"
+    ] == ["act", "cached_scene_0", "cached_scene_1"]
