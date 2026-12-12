@@ -307,7 +307,12 @@ All notable changes to Markat are documented here. This project follows
   exactly at the smallest normal and ordinary constants still reassociate.
   The guard mirrors in both e-graph engines; `div_const_to_mul_recip` and
   tensor-constant folding are audited in the ticket for follow-up slices
-  and are unchanged here.
+  and are unchanged here. Fix round 1 also threads the engine name through
+  `test_egraph_rs_equivalence._assert_equivalent` (it previously passed the
+  scenario name to `_engine`, so the `rust` parametrization compared Python
+  against Python since MKT-201 and never executed the native rules); the
+  rs-labelled runs now construct the Rust engine, pin its type, and fail
+  loudly under `MARKAT_REQUIRE_RS=1` when the extension is unavailable.
 - MKT-239: ConvNeXt-Tiny no longer exports a 2x-slower ORT-CPU artifact
   after simplification (measured baseline 34.5 ms -> simplified 67.9 ms at
   114.8 MB -> 30.2 MB; reproduction on the MKT-401 host protocol measured
