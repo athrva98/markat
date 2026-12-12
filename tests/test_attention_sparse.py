@@ -152,6 +152,42 @@ def test_mha_causal_mask_with_is_causal_still_specializes_to_causal_sdpa() -> No
     assert "mha_to_causal_sdpa" in {e.rule_name for e in report.rewrites}
 
 
+def test_mha_is_causal_only_without_mask_specializes_to_causal_sdpa() -> None:
+    """MKT-1308 review: ``is_causal=True`` with no ``attn_mask`` keeps the causal rewrite.
+
+    The decline gate applies only when a mask is actually present; the
+    canonical is_causal-only call must still specialize to
+    ``DecomposedFastAttention(is_causal=True)``. Parity is pinned against the
+    same weights run with an explicit causal mask, which is the semantics
+    ``is_causal=True`` requests (plain eager no-mask ``is_causal=True`` is
+    unmasked via torch's native fastpath and never causal).
+    """
+    torch.manual_seed(1311)
+    seq_len = 128
+
+    class CausalOnlyMHA(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.mha = nn.MultiheadAttention(embed_dim=64, num_heads=4, batch_first=True)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            out, _ = self.mha(x, x, x, need_weights=False, is_causal=True)
+            return out
+
+    model = CausalOnlyMHA().eval()
+    x = torch.randn(2, seq_len, 64)
+    gm, report = markat.simplify(model, example_inputs=x, config=_struct_only_config())
+
+    fast_mods = [mod for mod in gm.modules() if isinstance(mod, DecomposedFastAttention)]
+    assert len(fast_mods) == 1 and fast_mods[0].is_causal is True
+    assert not any(isinstance(mod, BlockSparseAttention) for mod in gm.modules())
+    assert "mha_to_causal_sdpa" in {e.rule_name for e in report.rewrites}
+    causal_float = torch.triu(torch.full((seq_len, seq_len), float("-inf")), diagonal=1)
+    with torch.no_grad():
+        expected = model.mha(x, x, x, attn_mask=causal_float, need_weights=False)[0]
+        assert torch.allclose(gm(x), expected, atol=1e-5)
+
+
 def test_mha_block_sparse_mask_without_is_causal_still_specializes() -> None:
     """MKT-1308: block-sparse-only MHA (no ``is_causal``) keeps the block-sparse rewrite."""
     torch.manual_seed(1310)
