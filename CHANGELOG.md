@@ -177,6 +177,32 @@ All notable changes to Markat are documented here. This project follows
   non-constant DiT INT8 cache pin (589,824 bytes) is unaffected. Promotion
   declines conservatively on structural mismatch and when it would leave
   the scene encoder with no outputs.
+- MKT-1334 (#257 slice 3): post-split boundary dedupe by producer
+  expression. After constant dedupe (MKT-1322), cuts whose scene producers
+  are the same pure expression on the same leaf nodes collapse to one
+  scene output: producers are hashed by recursive structural key (op
+  target, argument subkeys with float sign bits, placeholders by node
+  identity, `get_attr` by target name), restricted to a pure-op whitelist
+  (any impure/RNG, mutating, or `call_module` node in the tree disqualifies
+  it), with the MKT-1322 step-mutation guard (scene-view expanded), a
+  scene-side mutation guard over the whole producer tree, and byte
+  agreement of the materialized example tensors as defense in depth.
+  Census on the plausible real forms (folded and unfolded producers):
+  identical `cos(position_ids * freqs)` trees on a shared placeholder and
+  duplicated ones-like/comparison masks survive scene CSE as two boundary
+  tensors each (CSE merges producers but the cut-set precedes it) and were
+  missed by constant-only dedupe; distinct equal-valued buffers feeding
+  input-independent compute were already collapsed by bytes, while the
+  same buffers multiplied by an input stay separate by design (`get_attr`
+  identity is the target name). Measured: shared-input rope pair 4 -> 3,
+  shared-buffer rope + mask pairs 6 -> 4, mask pairs 5 -> 3, and a mixed
+  constant+expression boundary 6 -> 4 under one combined
+  `boundary_dedupe` event (then constant promotion 4 -> 3), all with exact
+  (`torch.equal`) hoisted-vs-joint rollout parity under a second scene
+  input; a step-mutated copy, a `rand_like` pair, and identical trees over
+  distinct position placeholders stay unmerged. Promotion (MKT-1328) is
+  unchanged: structural dedupe merges crossed cuts, promotion still only
+  fires on provably input-independent constants.
 - MKT-1301 slice 3: Colab adoption example for a diffusion-policy hoisted
   bundle. New `examples/diffusion_demo.py` (`build_fixture()` /
   `build_model()` / `run_demo()` / `render_summary_table()`) wraps the
