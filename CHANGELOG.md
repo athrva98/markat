@@ -120,6 +120,25 @@ All notable changes to Markat are documented here. This project follows
   analytic-trajectory tests (`v = 1 + t` at K=4: `+1.375` under
   `noise_at_zero`, `-1.625` under `noise_at_one`) and schedule/runner
   simulation tests in `tests/test_rollout_convention.py`.
+- MKT-1316 (#248): internal Euler rollouts preserve the init-action dtype per
+  the host integrator contract, so mixed-dtype step models (FP16 trunk under
+  an FP32 head) hoist without a caller-side wrapper cast. Previously the
+  fidelity reference loop in `hoist_loop_invariant_conditioning` and
+  `HoistedDiffusionRollout.rollout_euler` accumulated `x + dt * v` uncast:
+  after step 1 the FP32 head promoted the state, step 2 fed FP32 into the
+  FP16 trunk, and the rollout died with a matmul dtype mismatch. Both loops
+  now cast each step's velocity to the init-action dtype before accumulating
+  (a no-op for homogeneous-dtype models, byte-identical trajectories), and
+  both sides of the fidelity comparison apply the same cast so exact-vs-joint
+  parity is preserved under the enforced contract. The ONNX Runtime
+  verification loop in `export_hoisted_bundle` gets the matching numpy cast
+  and feeds `t` in the init-action dtype instead of hardcoded FP32 (the
+  exported step graph declares `t` in the init dtype). Pinned by mixed-dtype
+  tests in `tests/test_loop_hoister.py` (hoist completes with exact fidelity;
+  `rollout_euler` matches a manual host-contract loop bit-for-bit at 1 and 3
+  steps; homogeneous FP32 trajectory identical to uncast semantics) and
+  `tests/test_v02_robotics_onnx.py` (mixed-dtype bundle verifies through
+  ONNX Runtime).
 - MKT-1306: identity elision no longer flips the sign of a `-0.0` input.
   `(-0.0) + (+0.0)` is `+0.0` in IEEE-754/torch, but both the ATen identity
   pass and the e-graph `add_zero_*` rules elided `x + 0.0` to `x`, so a

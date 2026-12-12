@@ -417,6 +417,156 @@ def test_inherited_cache_shapes_only_carry_declared_symbols() -> None:
     assert _inherited_cache_shapes([node], {}) == {}
 
 
+class _MixedDtypeStep(nn.Module):
+    """FP16 trunk under an FP32 head: velocity comes back FP32 from FP16 actions.
+
+    Pre-fix, the internal Euler accumulations promoted the state to FP32 after
+    step 1 and fed it into the FP16 trunk on step 2, dying with
+    ``RuntimeError: mat1 and mat2 must have the same dtype``.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.trunk = nn.Linear(4, 4, dtype=torch.float16)
+        self.scene_proj = nn.Linear(4, 4)
+        self.head = nn.Linear(4, 4)
+
+    def forward(
+        self, act: torch.Tensor, t: torch.Tensor, scene: torch.Tensor
+    ) -> torch.Tensor:
+        h = self.trunk(act)
+        s = self.scene_proj(scene)
+        return self.head(h.float() + s + t.float().unsqueeze(1))
+
+
+def _mixed_dtype_fixture() -> tuple[_MixedDtypeStep, torch.Tensor, torch.Tensor, torch.Tensor]:
+    torch.manual_seed(1316)
+    model = _MixedDtypeStep().eval()
+    act = torch.randn(2, 4, dtype=torch.float16)
+    t = torch.zeros(2)
+    scene = torch.randn(2, 4)
+    return model, act, t, scene
+
+
+def _passes_disabled_cfg(*, verify_numerics: bool) -> SimplificationConfig:
+    return SimplificationConfig(
+        algebraic=AlgebraicConfig(enabled=False),
+        structural=StructuralConfig(enabled=False),
+        quantization=QuantizationConfig(enabled=False),
+        verify_numerics=verify_numerics,
+    )
+
+
+def _host_contract_reference(
+    step_fn, init_action: torch.Tensor, scene: torch.Tensor, num_steps: int
+) -> torch.Tensor:
+    """Manual host-contract Euler loop: cast velocity to init dtype each step."""
+    dt = 1.0 / max(num_steps, 1)
+    x = init_action.clone()
+    for k in range(num_steps):
+        t_k = torch.full((x.shape[0],), float(k) * dt, dtype=x.dtype, device=x.device)
+        vel = step_fn(x, t_k, scene)
+        x = x + dt * vel.to(dtype=init_action.dtype)
+    return x
+
+
+def test_hoist_mixed_dtype_step_completes_with_exact_fidelity() -> None:
+    """Hoisting a mixed-dtype step model must not crash and stays exact.
+
+    The fidelity reference rollout and the hoisted rollout both evaluate the
+    joint model under the host contract (velocity cast to the init-action
+    dtype each step), so fidelity must be exact, not merely close.
+    """
+    model, act, t, scene = _mixed_dtype_fixture()
+    probe = model(act, t, scene)
+    assert probe.dtype == torch.float32  # FP32 head promotes the velocity
+
+    rollout, report = hoist_loop_invariant_conditioning(
+        model,
+        example_step_inputs=(act, t, scene),
+        varying_inputs=(0, 1),
+        num_steps=3,
+        config=_passes_disabled_cfg(verify_numerics=True),
+    )
+
+    assert report.rollout_fidelity is not None
+    assert report.rollout_fidelity.max_abs_error == 0.0
+    assert abs(report.rollout_fidelity.cosine_similarity - 1.0) < 1e-6
+
+    with torch.no_grad():
+        out = rollout.rollout_euler(act.clone(), scene, num_steps=3)
+    expected = _host_contract_reference(model, act, scene, num_steps=3)
+    assert out.dtype == torch.float16
+    assert torch.equal(out, expected)
+
+
+@pytest.mark.parametrize("num_steps", [1, 3])
+def test_rollout_euler_mixed_dtype_matches_host_contract_loop(num_steps: int) -> None:
+    """`rollout_euler` casts velocity to the init dtype, matching a manual loop exactly."""
+
+    class _Scene(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.proj = nn.Linear(4, 4)
+
+        def forward(self, scene: torch.Tensor) -> torch.Tensor:
+            return self.proj(scene)
+
+    class _StepFn(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.trunk = nn.Linear(4, 4, dtype=torch.float16)
+            self.head = nn.Linear(4, 4)
+
+        def forward(
+            self, x: torch.Tensor, t: torch.Tensor, cache: torch.Tensor
+        ) -> torch.Tensor:
+            return self.head(self.trunk(x).float() + cache + t.float().unsqueeze(1))
+
+    torch.manual_seed(1317)
+    rollout = HoistedDiffusionRollout(
+        scene_encoder=fx.symbolic_trace(_Scene().eval()),
+        denoise_step=fx.symbolic_trace(_StepFn().eval()),
+        varying_indices=(0, 1),
+        invariant_indices=(2,),
+        num_steps=num_steps,
+    ).eval()
+    act = torch.randn(2, 4, dtype=torch.float16)
+    scene = torch.randn(2, 4)
+
+    def _joint(x: torch.Tensor, t_k: torch.Tensor, _scene: torch.Tensor) -> torch.Tensor:
+        cache = rollout.encode_scene(scene)
+        return rollout.denoise_step(x, t_k, *cache)
+
+    with torch.no_grad():
+        out = rollout.rollout_euler(act.clone(), scene, num_steps=num_steps)
+    expected = _host_contract_reference(_joint, act, scene, num_steps=num_steps)
+    assert out.dtype == torch.float16
+    assert torch.equal(out, expected)
+
+
+def test_rollout_euler_homogeneous_fp32_matches_uncast_semantics() -> None:
+    """Homogeneous dtypes: the host-contract cast is a no-op, trajectory unchanged."""
+    rollout = _rollout()
+    x0 = torch.randn(2, 4)
+    scene = torch.randn(2, 4)
+    num_steps = 3
+    dt = 1.0 / num_steps
+
+    with torch.no_grad():
+        cache = rollout.encode_scene(scene)
+        x = x0.clone()
+        for k in range(num_steps):
+            t_k = torch.full((x.shape[0],), float(k) * dt, dtype=x.dtype)
+            vel = rollout.denoise_step(x, t_k, *cache)
+            assert vel.dtype == x.dtype
+            x = x + dt * vel  # pre-cast semantics
+        out = rollout.rollout_euler(x0.clone(), scene, num_steps=num_steps)
+
+    assert out.dtype == torch.float32
+    assert torch.equal(out, x)
+
+
 def test_hoist_without_numerical_verification() -> None:
     torch.manual_seed(101)
     policy = _TinyPolicy().eval()
