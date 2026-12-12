@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import json
+import operator
+from pathlib import Path
+
 import pytest
 import sympy
 import torch
@@ -12,13 +16,19 @@ from torch.export import Dim
 import markat
 from markat.config import AlgebraicConfig, QuantizationConfig, SimplificationConfig, StructuralConfig
 from markat.report import FidelityMetrics
+from markat.exporter.onnx_export import export_hoisted_bundle
 from markat.robotics.loop_hoister import (
     HoistedDiffusionRollout,
     LoopHoistReport,
     _clone_referenced_state_into_module,
+    _constant_tensor_key,
     _declared_dims_by_symbol,
+    _dedupe_identical_constant_cuts,
     _expand_cross_attention_for_hoisting,
     _inherited_cache_shapes,
+    _is_input_independent_constant,
+    _mutated_cache_indices,
+    _node_target_name,
     _subgraph_dynamic_shapes,
     hoist_loop_invariant_conditioning,
 )
@@ -441,3 +451,364 @@ def test_hoist_without_numerical_verification() -> None:
     with torch.no_grad():
         out = rollout.rollout_euler(act, scene, num_steps=3)
     assert out.shape == act.shape
+
+
+class _DuplicateConstantPolicy(nn.Module):
+    """Two blocks carry the same rope-like table under different buffers.
+
+    Under the export frontend both ``cos`` computations survive ingestion as
+    cuts (the FX tracer would eagerly fold buffer arithmetic into step-side
+    constants instead), and scene simplification folds each into its own
+    buffer -- the duplicate boundary tensors this slice collapses. A distinct
+    ``sin`` table and a scene-derived feature must survive untouched.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.scene = nn.Linear(4, 4)
+        freqs = torch.tensor([0.1, 0.2, 0.3, 0.4])
+        self.register_buffer("freqs_a", freqs.clone())
+        self.register_buffer("freqs_b", freqs.clone())
+        self.register_buffer("freqs_c", torch.tensor([0.5, 0.6, 0.7, 0.8]))
+
+    def forward(
+        self, act: torch.Tensor, t: torch.Tensor, scene: torch.Tensor
+    ) -> torch.Tensor:
+        cos_a = torch.cos(self.freqs_a)
+        cos_b = torch.cos(self.freqs_b)
+        sin_c = torch.sin(self.freqs_c)
+        scene_feat = self.scene(scene)
+        return act + cos_a + cos_b + sin_c + scene_feat + t.unsqueeze(1)
+
+
+class _CoincidentScenePolicy(nn.Module):
+    """Two scene-derived cuts that coincide (both zero) on a zero example."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.scene = nn.Linear(4, 4)
+
+    def forward(
+        self, act: torch.Tensor, t: torch.Tensor, scene: torch.Tensor
+    ) -> torch.Tensor:
+        return act + scene * 0.0 + scene.clone() + t.unsqueeze(1)
+
+
+class _MutatedConstantPolicy(nn.Module):
+    """Mutates one copy of a duplicated constant table inside the step."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.scene = nn.Linear(4, 4)
+        freqs = torch.tensor([0.1, 0.2, 0.3, 0.4])
+        self.register_buffer("freqs_a", freqs.clone())
+        self.register_buffer("freqs_b", freqs.clone())
+
+    def forward(
+        self, act: torch.Tensor, t: torch.Tensor, scene: torch.Tensor
+    ) -> torch.Tensor:
+        cos_a = torch.cos(self.freqs_a)
+        cos_b = torch.cos(self.freqs_b)
+        scene_feat = self.scene(scene)
+        x = act + cos_a + scene_feat
+        cos_a.add_(t[0])
+        return x + cos_a + cos_b
+
+
+def _constant_cut_config(*, folded: bool) -> SimplificationConfig:
+    return SimplificationConfig(
+        frontend="export",
+        algebraic=AlgebraicConfig(
+            enabled=folded, enable_egraph=False, enable_horizontal_fusion=False
+        ),
+        structural=StructuralConfig(enabled=False),
+        quantization=QuantizationConfig(enabled=False),
+        verify_numerics=False,
+    )
+
+
+def _joint_rollout(
+    policy: nn.Module, act: torch.Tensor, scene: torch.Tensor, num_steps: int
+) -> torch.Tensor:
+    x = act.clone()
+    dt = 1.0 / num_steps
+    with torch.no_grad():
+        for k in range(num_steps):
+            t_k = torch.full((x.shape[0],), k * dt, dtype=x.dtype)
+            x = x + dt * policy(x, t_k, scene)
+    return x
+
+
+def _hoist_duplicate_constants(folded: bool) -> tuple[
+    HoistedDiffusionRollout, LoopHoistReport, _DuplicateConstantPolicy, torch.Tensor, torch.Tensor
+]:
+    torch.manual_seed(1322)
+    policy = _DuplicateConstantPolicy().eval()
+    act = torch.randn(2, 4)
+    scene = torch.randn(2, 4)
+    rollout, report = hoist_loop_invariant_conditioning(
+        policy,
+        example_step_inputs=(act, torch.zeros(2), scene),
+        varying_inputs=(0, 1),
+        num_steps=3,
+        config=_constant_cut_config(folded=folded),
+    )
+    return rollout, report, policy, act, scene
+
+
+@pytest.mark.parametrize("folded", [True, False])
+def test_hoist_dedupes_identical_constant_cuts_across_boundary(folded: bool) -> None:
+    rollout, report, policy, act, scene = _hoist_duplicate_constants(folded)
+
+    # Pre-fix boundary carried both cos copies (4 tensors); the identical
+    # pair collapses to one scene output, the distinct sin table and the
+    # scene-derived feature stay.
+    assert report.boundary_cache_tensors_before == 4
+    assert report.boundary_cache_tensors_after == 3
+    assert report.boundary_dedupe is not None
+    assert report.boundary_dedupe.phase == "boundary_dedupe"
+    assert report.boundary_dedupe.rule_name == "identical_constant_cut"
+    assert report.boundary_dedupe.nodes_before == 4
+    assert report.boundary_dedupe.nodes_after == 3
+    assert report.boundary_dedupe.bytes_delta == -16.0
+    assert "4 -> 3" in report.boundary_dedupe.description
+    assert "4 -> 3" in report.summary()
+
+    with torch.no_grad():
+        cache = rollout.encode_scene(scene)
+        other_scene = torch.randn(2, 4)
+        other_cache = rollout.encode_scene(other_scene)
+    assert len(cache) == 3
+    cos_table = torch.cos(policy.freqs_a)
+    sin_table = torch.sin(policy.freqs_c)
+    assert sum(1 for tensor in cache if torch.equal(tensor, cos_table)) == 1
+    assert sum(1 for tensor in cache if torch.equal(tensor, sin_table)) == 1
+    scene_feats = [tensor for tensor in cache if tensor.shape == scene.shape]
+    assert len(scene_feats) == 1
+    with torch.no_grad():
+        assert torch.equal(scene_feats[0], policy.scene(scene))
+        other_feats = [tensor for tensor in other_cache if tensor.shape == scene.shape]
+        assert not torch.equal(scene_feats[0], other_feats[0])
+    # The surviving constant is input-independent: identical under a new scene.
+    assert sum(1 for tensor in other_cache if torch.equal(tensor, cos_table)) == 1
+
+    step_placeholders = [
+        node.name for node in rollout.denoise_step.graph.nodes if node.op == "placeholder"
+    ]
+    assert step_placeholders[:2] == ["act", "t"]
+    assert len(step_placeholders) == 5
+    assert "cached_scene_1" not in step_placeholders
+
+    with torch.no_grad():
+        assert torch.equal(
+            rollout.rollout_euler(act.clone(), scene, num_steps=3),
+            _joint_rollout(policy, act, scene, 3),
+        )
+        assert torch.equal(
+            rollout.rollout_euler(act.clone(), other_scene, num_steps=3),
+            _joint_rollout(policy, act, other_scene, 3),
+        )
+        single = rollout.forward_single_step(act.clone(), torch.zeros(2), scene.clone())
+    with torch.no_grad():
+        joint_single = policy(act.clone(), torch.zeros(2), scene.clone())
+    assert torch.equal(single, joint_single)
+
+
+def test_hoist_dedupe_is_reflected_in_exported_schedule(tmp_path: Path) -> None:
+    rollout, report, _policy, act, scene = _hoist_duplicate_constants(folded=True)
+    bundle = export_hoisted_bundle(
+        rollout, act.clone(), [scene], output_dir=tmp_path / "bundle"
+    )
+    schedule = json.loads(bundle.schedule_json_path.read_text(encoding="utf-8"))
+
+    # The exporter derives the cache list from the (deduped) graphs, so the
+    # schedule, runner count, and calibrated QDQ count all shrink together.
+    assert report.boundary_cache_tensors_before == 4
+    assert report.boundary_cache_tensors_after == 3
+    assert len(schedule["scene_cache_tensors"]) == 3
+    step_inputs = [entry["step_input"] for entry in schedule["scene_cache_tensors"]]
+    assert len(set(step_inputs)) == 3
+    shapes = [entry["shape"] for entry in schedule["scene_cache_tensors"]]
+    assert shapes == [list(tensor.shape) for tensor in rollout.encode_scene(scene)]
+    header = bundle.cpp_runner_header_path.read_text(encoding="utf-8")
+    assert "kNumSceneCacheBuffers = 3" in header
+    assert bundle.ort_rollout_fidelity is not None
+    assert bundle.ort_rollout_fidelity.sqnr_db >= 40.0
+
+
+def test_hoist_does_not_dedupe_input_dependent_cuts_with_equal_example_values() -> None:
+    torch.manual_seed(1322)
+    policy = _CoincidentScenePolicy().eval()
+    act = torch.randn(2, 4)
+    zero_scene = torch.zeros(2, 4)
+    rollout, report = hoist_loop_invariant_conditioning(
+        policy,
+        example_step_inputs=(act, torch.zeros(2), zero_scene),
+        varying_inputs=(0, 1),
+        num_steps=3,
+        config=_constant_cut_config(folded=True),
+    )
+
+    # Both cuts are the zero tensor on the example, but each is computed from
+    # the scene input, so example equality proves nothing: no dedupe.
+    assert report.boundary_cache_tensors_before == 2
+    assert report.boundary_cache_tensors_after == 2
+    assert report.boundary_dedupe is None
+    with torch.no_grad():
+        cache = rollout.encode_scene(zero_scene)
+        assert len(cache) == 2
+        assert all(torch.equal(tensor, torch.zeros(2, 4)) for tensor in cache)
+        rollout_out = rollout.rollout_euler(act.clone(), zero_scene, num_steps=3)
+    assert torch.equal(rollout_out, _joint_rollout(policy, act, zero_scene, 3))
+
+    nonzero_scene = torch.randn(2, 4)
+    with torch.no_grad():
+        cache = rollout.encode_scene(nonzero_scene)
+        rollout_out = rollout.rollout_euler(act.clone(), nonzero_scene, num_steps=3)
+    assert sorted(bool(torch.all(tensor == 0)) for tensor in cache) == [False, True]
+    assert torch.equal(rollout_out, _joint_rollout(policy, act, nonzero_scene, 3))
+
+
+def test_hoist_does_not_dedupe_constant_cut_mutated_in_step() -> None:
+    torch.manual_seed(1322)
+    policy = _MutatedConstantPolicy().eval()
+    act = torch.randn(2, 4)
+    t = torch.full((2,), 0.25)
+    scene = torch.randn(2, 4)
+    rollout, report = hoist_loop_invariant_conditioning(
+        policy,
+        example_step_inputs=(act, t, scene),
+        varying_inputs=(0, 1),
+        num_steps=3,
+        config=_constant_cut_config(folded=True),
+    )
+
+    # Boundary count is the observable here: a step graph that mutates a
+    # cache tensor in place must keep its own copy, because collapsing the
+    # pair would let the mutation leak into the survivor's other use. (A
+    # mutating step graph's rollout parity is already outside hoist
+    # semantics -- simplification executes the step graph -- so no numeric
+    # parity is asserted for this fixture.)
+    assert report.boundary_cache_tensors_before == 3
+    assert report.boundary_cache_tensors_after == 3
+    assert report.boundary_dedupe is None
+    with torch.no_grad():
+        cache = rollout.encode_scene(scene)
+    assert len(cache) == 3
+    mutated = _mutated_cache_indices(rollout.denoise_step, varying_count=2, cache_count=3)
+    assert len(mutated) == 1
+
+
+def test_constant_tensor_key_distinguishes_dtype_and_shape_but_not_layout() -> None:
+    values = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+    assert _constant_tensor_key(values) == _constant_tensor_key(values.clone())
+    # A storage-offset slice carries the same logical bytes as its contiguous copy.
+    sliced = torch.tensor([9.0, 1.0, 2.0, 3.0, 4.0])[1:].reshape(2, 2)
+    assert _constant_tensor_key(sliced) == _constant_tensor_key(values)
+    assert _constant_tensor_key(values.double()) != _constant_tensor_key(values)
+    assert _constant_tensor_key(values.reshape(4)) != _constant_tensor_key(values)
+    assert _constant_tensor_key(values.to_sparse()) is None
+    assert _constant_tensor_key(3) is None  # type: ignore[arg-type]
+
+
+def test_is_input_independent_constant_classifies_scene_producers() -> None:
+    root = nn.Module()
+    root.register_buffer("table", torch.tensor([0.1, 0.2]))
+    graph = fx.Graph()
+    scene_in = graph.placeholder("scene")
+    table = graph.get_attr("table")
+    folded = graph.call_function(torch.cos, (table,))
+    from_scene = graph.call_function(torch.cos, (scene_in,))
+    random_table = graph.call_function(torch.rand, (2,))
+    graph.output((folded, from_scene, random_table))
+    gm = fx.GraphModule(root, graph)
+
+    assert _is_input_independent_constant(gm, table)
+    assert _is_input_independent_constant(gm, folded)
+    assert not _is_input_independent_constant(gm, scene_in)
+    assert not _is_input_independent_constant(gm, from_scene)
+    assert not _is_input_independent_constant(gm, random_table)
+
+    linear_graph = fx.Graph()
+    table2 = linear_graph.get_attr("table")
+    linear_output = linear_graph.call_module("proj", (table2,))
+    linear_graph.output((linear_output,))
+    root.add_module("proj", nn.Linear(2, 2))
+    linear_gm = fx.GraphModule(root, linear_graph)
+    # A module call is not provably constant here even on a constant input:
+    # module state/randomness is opaque to the graph.
+    assert not _is_input_independent_constant(linear_gm, linear_output)
+
+
+def test_mutated_cache_indices_follows_views_but_not_clones() -> None:
+    graph = fx.Graph()
+    graph.placeholder("act")
+    cached_a = graph.placeholder("cached_scene_0")
+    cached_b = graph.placeholder("cached_scene_1")
+    viewed = graph.call_function(torch.reshape, (cached_a, (-1,)))
+    graph.call_function(torch.Tensor.add_, (viewed, 1.0))
+    cloned = graph.call_function(torch.clone, (cached_b,))
+    graph.call_function(torch.Tensor.add_, (cloned, 1.0))
+    graph.output((viewed, cloned))
+    gm = fx.GraphModule(nn.Module(), graph)
+    assert _mutated_cache_indices(gm, varying_count=1, cache_count=2) == {0}
+
+    inplace_graph = fx.Graph()
+    inplace_graph.placeholder("act")
+    cached = inplace_graph.placeholder("cached_scene_0")
+    relu_out = inplace_graph.call_module("relu", (cached,))
+    inplace_graph.output((relu_out,))
+    root = nn.Module()
+    root.add_module("relu", nn.ReLU(inplace=True))
+    inplace_gm = fx.GraphModule(root, inplace_graph)
+    assert _mutated_cache_indices(inplace_gm, varying_count=1, cache_count=1) == {0}
+
+    # A placeholder-count mismatch taints everything rather than guessing.
+    assert _mutated_cache_indices(gm, varying_count=5, cache_count=2) == {0, 1}
+    # ATen overloads name the operator in ``str``, not ``__name__``.
+    assert _node_target_name(torch.ops.aten.add_.Tensor) == "add_"
+    assert _node_target_name(torch.ops.aten.cos.default) == "cos"
+
+
+def test_dedupe_helper_skips_non_tensor_and_arity_mismatch() -> None:
+    root = nn.Module()
+    table = torch.tensor([1.0, 2.0])
+    root.register_buffer("table_a", table.clone())
+    root.register_buffer("table_b", table.clone())
+    scene_graph = fx.Graph()
+    a_node = scene_graph.get_attr("table_a")
+    b_node = scene_graph.get_attr("table_b")
+    scene_graph.output((a_node, 3, b_node))
+    scene_gm = fx.GraphModule(root, scene_graph)
+
+    step_graph = fx.Graph()
+    step_graph.placeholder("act")
+    cached = step_graph.placeholder("cached_scene_0")
+    step_graph.placeholder("cached_scene_1")
+    other = step_graph.placeholder("cached_scene_2")
+    added = step_graph.call_function(operator.add, (cached, other))
+    step_graph.output((added,))
+    step_gm = fx.GraphModule(nn.Module(), step_graph)
+
+    cache = (table.clone(), 3, table.clone())
+    kept, event = _dedupe_identical_constant_cuts(
+        scene_gm, step_gm, cache, varying_count=1  # type: ignore[arg-type]
+    )
+    # The integer cut is not a tensor: kept in place between the survivors.
+    assert kept == (0, 1)
+    assert event is not None
+    assert event.nodes_before == 3
+    assert event.nodes_after == 2
+    with torch.no_grad():
+        assert len(scene_gm()) == 2
+
+    # Arity mismatch between cache list and scene outputs: structural no-op.
+    scene_graph2 = fx.Graph()
+    only = scene_graph2.get_attr("table_a")
+    scene_graph2.output((only,))
+    scene_gm2 = fx.GraphModule(root, scene_graph2)
+    kept2, event2 = _dedupe_identical_constant_cuts(
+        scene_gm2, step_gm, cache, varying_count=1  # type: ignore[arg-type]
+    )
+    assert kept2 == (0, 1, 2)
+    assert event2 is None
