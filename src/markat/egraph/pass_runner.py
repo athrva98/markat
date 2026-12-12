@@ -50,7 +50,9 @@ from markat.report import RewriteEvent
 #: lowering; an unexpected key keeps the call opaque. MKT-1342 adds add/sub
 #: ``alpha`` (the ATen schemas carry it as a keyword): the gate itself
 #: validates numeric 1, because any other value scales the second operand
-#: and is not the plain add/subtract the e-node denotes.
+#: and is not the plain add/subtract the e-node denotes. MKT-1348 adds
+#: addmm ``beta``/``alpha`` under the same numeric-1 validation (see
+#: ``_addmm_beta_alpha_is_one``).
 _ACCEPTED_KWARGS: dict[str, frozenset[str]] = {
     "cat": frozenset({"dim"}),
     "split": frozenset({"dim"}),
@@ -58,12 +60,43 @@ _ACCEPTED_KWARGS: dict[str, frozenset[str]] = {
     "conv2d_functional": frozenset({"stride", "padding", "dilation", "groups"}),
     "add": frozenset({"alpha"}),
     "sub": frozenset({"alpha"}),
+    "addmm": frozenset({"beta", "alpha"}),
 }
 
 
 def _alpha_is_one(value: Any) -> bool:
-    """True only for a non-bool int/float exactly equal to 1 (MKT-1342)."""
+    """True only for a non-bool int/float exactly equal to 1 (MKT-1342).
+
+    Tensor, complex, bool, string, and node values are not the numeric 1
+    this gate requires, so every such spelling stays opaque; the same
+    predicate validates addmm's ``beta``/``alpha`` scales (MKT-1348).
+    """
     return isinstance(value, (int, float)) and not isinstance(value, bool) and value == 1
+
+
+def _addmm_beta_alpha_is_one(node: fx.Node) -> bool:
+    """True only for the addmm spellings whose scales are both numeric 1.
+
+    ``addmm(input, mat1, mat2, beta=1, alpha=1)`` denotes
+    ``input + mat1 @ mat2`` -- the canonical ``add(matmul(...), input)``
+    expansion the e-graph lifts to. Every other scale is a different
+    computation (``beta == 0`` drops the input operand entirely, including
+    its NaNs, which is not ``0 * input``), so those calls stay opaque.
+    Accepted spellings mirror the MKT-1337 resynthesis census: three
+    positional arguments (the exported decomposed form, scales omitted or
+    by keyword), or the full five-positional form; beta/alpha carried both
+    positionally and by keyword, any other argument count (including the
+    four-argument dtype overload), and any other keyword decline.
+    """
+    if len(node.args) not in (3, 5):
+        return False
+    if set(node.kwargs) - {"beta", "alpha"}:
+        return False
+    if len(node.args) == 5 and {"beta", "alpha"} & set(node.kwargs):
+        return False
+    beta: Any = node.args[3] if len(node.args) == 5 else node.kwargs.get("beta", 1)
+    alpha: Any = node.args[4] if len(node.args) == 5 else node.kwargs.get("alpha", 1)
+    return _alpha_is_one(beta) and _alpha_is_one(alpha)
 
 
 def _tensor_const_bounds(value: Any) -> tuple[float, float, bool] | None:
@@ -165,10 +198,19 @@ def _is_algebraic_node(node: fx.Node, modules: dict[str, nn.Module]) -> bool:
             return False
         # ``alpha`` is validated here, not only at lowering: the gate also
         # decides load-bearing-contiguous consumers, and a scaled add must
-        # stay opaque in both roles (MKT-1342).
+        # stay opaque in both roles (MKT-1342). MKT-1348: addmm beta/alpha
+        # get the same in-gate validation (the expansion denotes the plain
+        # ``input + mat1 @ mat2``); the helper also resolves any positional
+        # scales and rejects duplicate positional+keyword spellings.
         if descriptor.name in ("add", "sub"):
             return _alpha_is_one(node.kwargs.get("alpha", 1))
+        if descriptor.name == "addmm":
+            return _addmm_beta_alpha_is_one(node)
         return True
+    if descriptor is not None and descriptor.name == "addmm":
+        # No keywords: positional scales (five-argument form) or the omitted
+        # numeric-1 defaults decide, under the same validation.
+        return descriptor.liftable and _addmm_beta_alpha_is_one(node)
     # Cost-only descriptors exist so the cost model can classify their
     # targets; the gate keeps them opaque so its accepted set is unchanged.
     return descriptor is not None and descriptor.liftable
@@ -1711,6 +1753,32 @@ def run_egraph_simplification(
                 c0, c1 = _lift_arg(node.args[0]), _lift_arg(node.args[1])
                 if c0 is not None and c1 is not None:
                     lifted_cid = eg.add(ENode("matmul", (c0, c1)), ClassMeta(shape=shape, dtype=dtype, is_const=is_const))
+            elif (
+                op_name == "addmm"
+                and len(node.args) in (3, 5)
+                and _addmm_beta_alpha_is_one(node)
+            ):
+                # MKT-1348: canonical expansion to ``add(matmul(mat1, mat2),
+                # input)`` -- the same form ``linear``/``nn.Linear`` lift to
+                # below, so the existing matmul rules (absorb, assoc,
+                # affine) match across the bias add and no new e-node kind
+                # (or per-engine rule copy) is needed. The gate already
+                # validated beta/alpha == numeric 1; re-validating here
+                # keeps the lowering sound on its own. Splice re-emits the
+                # canonical matmul+add (exactly how ``mm`` splices to
+                # ``torch.matmul``), and the post-splice resynthesis folds
+                # a static-weight matmul+ bias-add back into ``nn.Linear``.
+                c_in = _lift_arg(node.args[0])
+                c1, c2 = _lift_arg(node.args[1]), _lift_arg(node.args[2])
+                if c_in is not None and c1 is not None and c2 is not None:
+                    mm_cid = eg.add(
+                        ENode("matmul", (c1, c2)),
+                        ClassMeta(shape=shape, dtype=dtype, is_const=is_const),
+                    )
+                    lifted_cid = eg.add(
+                        ENode("add", (mm_cid, c_in)),
+                        ClassMeta(shape=shape, dtype=dtype, is_const=is_const),
+                    )
             elif op_name == "einsum" and len(node.args) >= 3:
                 equation = node.args[0]
                 raw_operands = node.args[1:]
