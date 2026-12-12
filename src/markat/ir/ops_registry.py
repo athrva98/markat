@@ -81,6 +81,18 @@ keyword, defaults 1) and the lifting pass lowers the call to the canonical
 ``add(matmul(mat1, mat2), input)`` expansion -- the same canonical form
 ``linear``/``nn.Linear`` lower to -- so no new e-node kind exists and both
 e-graph engines share the lift. Any other scale spelling stays opaque.
+
+MKT-1350 addition: the ``sigmoid`` descriptor joins the liftable set
+(``aten.sigmoid.default``, ``torch.sigmoid``, and the ``Tensor.sigmoid``
+method spelling; the in-place ``sigmoid_`` and ``out`` overloads stay
+unregistered). The decomposed census showed decomposed SiLU spelling the
+gate half of a SwiGLU as ``mul(x, sigmoid(x))`` with the sigmoid node
+resolving to no descriptor at all, so it stayed an opaque leaf. The lifting
+pass now lowers sigmoid to a canonical ``sigmoid`` e-node and, when a mul
+operand is exactly that sigmoid applied to the mul's other operand
+(single-use, matching real floating dtypes), canonicalizes the mul to the
+fused ``silu`` e-node at lift time -- the same lift-time placement as the
+addmm expansion, so both engines share one lift and no new rule exists.
 """
 
 from __future__ import annotations
@@ -445,6 +457,23 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
         function_targets=_resolved_targets(
             F.silu, aten=(("silu", "default"),)
         ),
+        arity=(1, 1),
+        batch_equivariant=True,
+        flops_fn=_elementwise_flops,
+        mem_bytes_fn=_elementwise_mem_bytes,
+    ),
+    OpDescriptor(
+        # MKT-1350: the decomposed-export spelling of the silu gate half.
+        # ``aten.sigmoid.default`` is what ``run_decompositions`` emits for
+        # silu's sigmoid factor; ``torch.sigmoid``/``Tensor.sigmoid`` are
+        # the auto-FX spellings of the same op. The in-place ``sigmoid_``
+        # overload and the ``out`` variant stay unregistered (mutation /
+        # aliasing spellings must never lift).
+        name="sigmoid",
+        function_targets=_resolved_targets(
+            torch.sigmoid, aten=(("sigmoid", "default"),)
+        ),
+        method_names=("sigmoid",),
         arity=(1, 1),
         batch_equivariant=True,
         flops_fn=_elementwise_flops,

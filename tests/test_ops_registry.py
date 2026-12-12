@@ -153,7 +153,10 @@ class _RegistryOps(nn.Module):
             x.transpose(dim0=0, dim1=1),
             # Unknown ops: unknown function/method targets, and method
             # spellings of elementwise ops that were never registered.
+            # (MKT-1350 registers the ``x.sigmoid()`` method spelling below.)
             torch.relu(x),
+            # MKT-1350: both sigmoid spellings lift (function and method).
+            torch.sigmoid(x),
             x.sigmoid(),
             x.add(y),
             x.sub(y),
@@ -193,6 +196,15 @@ def _legacy_is_algebraic_node(node: fx.Node, modules: dict[str, nn.Module]) -> b
         return type(mod) is nn.Linear
     if node.op not in ("call_function", "call_method"):
         return False
+    # MKT-1350: ``torch.sigmoid`` (function) and the ``sigmoid`` method join
+    # the accepted set alongside ``aten.sigmoid.default``; the in-place
+    # ``sigmoid_`` overload is never registered.
+    if (
+        node.target is torch.sigmoid
+        or node.target is _aten_overload("sigmoid", "default")
+        or (node.op == "call_method" and node.target == "sigmoid")
+    ):
+        return not node.kwargs
     # MKT-1348: addmm lifts only as the plain ``input + mat1 @ mat2`` the
     # canonical expansion denotes: three or five positional arguments,
     # beta/alpha numeric 1 (positional, keyword, or omitted), no other
@@ -272,6 +284,7 @@ def _legacy_is_algebraic_node(node: fx.Node, modules: dict[str, nn.Module]) -> b
         torch.relu,
         F.gelu,
         F.silu,
+        torch.sigmoid,
         torch.unsqueeze,
         torch.squeeze,
         torch.unflatten,
@@ -298,6 +311,7 @@ def _legacy_is_algebraic_node(node: fx.Node, modules: dict[str, nn.Module]) -> b
         "unflatten",
         "split",
         "chunk",
+        "sigmoid",
     ):
         return True
     return False
@@ -359,6 +373,7 @@ def test_liftable_descriptors_cover_the_canonical_gate_targets() -> None:
         torch.relu,
         F.gelu,
         F.silu,
+        torch.sigmoid,
         torch.unsqueeze,
         torch.squeeze,
         torch.unflatten,
@@ -386,6 +401,8 @@ def test_liftable_descriptors_cover_the_canonical_gate_targets() -> None:
         ("relu", "default"),
         ("gelu", "default"),
         ("silu", "default"),
+        # MKT-1350: aten.sigmoid joins the liftable descriptors.
+        ("sigmoid", "default"),
         ("unsqueeze", "default"),
         ("squeeze", "default"),
         ("squeeze", "dim"),
@@ -416,6 +433,7 @@ def test_liftable_descriptors_cover_the_canonical_gate_targets() -> None:
         "bmm",
         "mm",
         "addmm",
+        "sigmoid",
         "transpose",
         "t",
         "permute",
@@ -692,8 +710,10 @@ def test_lookup_op_unknown_targets_return_none() -> None:
     assert lookup_op(function_nodes[view]) is None
     # Unknown methods, including elementwise method spellings that were never
     # registered (x.add(y) was not algebraic before the registry either).
-    for name in ("sigmoid", "add", "sub", "mul", "div", "neg"):
+    # MKT-1350 registers the sigmoid method spelling.
+    for name in ("add", "sub", "mul", "div", "neg"):
         assert lookup_op(method_nodes[name]) is None
+    assert lookup_op(method_nodes["sigmoid"]) is not None
     assert lookup_op(method_nodes["transpose"]) is not None  # method space works
     # Every non-call node kind resolves to None (placeholder, get_attr,
     # call_module, output).
@@ -844,6 +864,7 @@ def test_registry_descriptor_invariants() -> None:
         "relu",
         "gelu",
         "silu",
+        "sigmoid",
         "unsqueeze",
         "squeeze",
         "unflatten",
@@ -912,6 +933,7 @@ def test_registry_semantic_flags() -> None:
         "relu",
         "gelu",
         "silu",
+        "sigmoid",
         "unsqueeze",
         "squeeze",
         "unflatten",
@@ -935,6 +957,7 @@ def test_registry_semantic_flags() -> None:
         "relu",
         "gelu",
         "silu",
+        "sigmoid",
         "clone",
         # The call_module descriptors keep their per-sample meaning under a
         # prepended batch axis (eval-mode norms use running statistics);
@@ -1014,6 +1037,7 @@ _REVIEWED_LIFTABLE_NAMES = frozenset(
         "relu",
         "gelu",
         "silu",
+        "sigmoid",
         "unsqueeze",
         "squeeze",
         "unflatten",
@@ -1352,6 +1376,7 @@ def test_is_algebraic_node_expected_results() -> None:
         torch.reshape,
         F.linear,
         torch.relu,
+        torch.sigmoid,
     ):
         assert _is_algebraic_node(function_nodes[target], modules) is True
     for name in (
@@ -1359,6 +1384,7 @@ def test_is_algebraic_node_expected_results() -> None:
         "bmm",
         "mm",
         "addmm",
+        "sigmoid",
         "transpose",
         "t",
         "permute",
@@ -1367,8 +1393,9 @@ def test_is_algebraic_node_expected_results() -> None:
         "contiguous",
     ):
         assert _is_algebraic_node(method_nodes[name], modules) is True
-    # Method spellings of elementwise ops were never algebraic and stay so.
-    for name in ("add", "sub", "mul", "div", "neg", "sigmoid"):
+    # Method spellings of elementwise ops were never algebraic and stay so
+    # (the sigmoid method spelling lifts since MKT-1350, asserted above).
+    for name in ("add", "sub", "mul", "div", "neg"):
         assert _is_algebraic_node(method_nodes[name], modules) is False
     # Cost-only descriptors resolve in the registry but stay opaque to the
     # gate: the accepted set is exactly the liftable subset, for both the

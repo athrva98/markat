@@ -646,7 +646,7 @@ def _make_enode_cost_fn(
                 )
                 * dt_bytes
             )
-        elif enode.op in ("relu", "gelu", "silu"):
+        elif enode.op in ("relu", "gelu", "silu", "sigmoid"):
             out_n = _numel_from_shape(arg_shapes[0], bindings=resolved)
             flops = float(out_n)
             mem_bytes = 2.0 * float(out_n) * dt_bytes
@@ -1620,6 +1620,52 @@ def _lifted_node_dtype(node: fx.Node) -> Any:
     return node.meta.get("markat_dtype")
 
 
+def _silu_recombination_operand(
+    mul_node: fx.Node, algebraic_nodes: set[fx.Node]
+) -> fx.Node | None:
+    """The ``x`` node when ``mul_node`` is exactly ``mul(x, sigmoid(x))``.
+
+    MKT-1350 lift-time silu recombination (the decomposed-export spelling
+    of silu). Guards, all required: one mul operand is a sigmoid node that
+    itself lifted algebraically (keyword/opaque or restricted-out sigmoids
+    decline), the sigmoid's sole argument is the mul's other operand node
+    (identity, so ``mul(sig(x), sig(x))`` and ``mul(x, sig(y))`` decline),
+    the sigmoid is single-use with this mul as its only user, and ``x``,
+    the sigmoid result, and the mul result all carry the same known dtype
+    among the four measured real floating dtypes (fp16/bf16/fp32/fp64).
+    Integral inputs promote under sigmoid but fused silu rejects them,
+    complex and reduced-precision floats were not measured, and unknown
+    dtypes must not license the rewrite -- all decline and keep the
+    decomposed form.
+    Operand order does not matter: IEEE multiplication is commutative
+    under rounding, so ``mul(sig(x), x)`` is the same decomposition.
+    Returns ``None`` for every non-matching shape.
+    """
+    if len(mul_node.args) != 2:
+        return None
+    left, right = mul_node.args
+    if not isinstance(left, fx.Node) or not isinstance(right, fx.Node):
+        return None
+    mul_dtype = _lifted_node_dtype(mul_node)
+    for sig_node, x_node in ((left, right), (right, left)):
+        if sig_node not in algebraic_nodes:
+            continue
+        descriptor = lookup_op(sig_node)
+        if descriptor is None or descriptor.name != "sigmoid":
+            continue
+        if len(sig_node.args) != 1 or sig_node.args[0] is not x_node:
+            continue
+        if set(sig_node.users) != {mul_node}:
+            continue
+        x_dtype = _lifted_node_dtype(x_node)
+        if x_dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
+            continue
+        if _lifted_node_dtype(sig_node) != x_dtype or mul_dtype != x_dtype:
+            continue
+        return x_node
+    return None
+
+
 def run_egraph_simplification(
     gm: fx.GraphModule,
     config: AlgebraicConfig,
@@ -1817,9 +1863,19 @@ def run_egraph_simplification(
                 if c0 is not None and c1 is not None:
                     lifted_cid = eg.add(ENode("sub", (c0, c1)), ClassMeta(shape=shape, dtype=dtype, is_const=is_const))
             elif op_name == "mul" and len(node.args) == 2:
-                c0, c1 = _lift_arg(node.args[0]), _lift_arg(node.args[1])
-                if c0 is not None and c1 is not None:
-                    lifted_cid = eg.add(ENode("mul", (c0, c1)), ClassMeta(shape=shape, dtype=dtype, is_const=is_const))
+                # MKT-1350: a decomposed silu ``mul(x, sigmoid(x))`` lifts
+                # directly to the canonical fused ``silu(x)`` e-node (the
+                # addmm-style lift-time placement, so both engines share
+                # the lift and the single-use sigmoid needs no separate
+                # extraction). Every guard failure keeps the plain mul.
+                silu_x = _silu_recombination_operand(node, algebraic_nodes)
+                silu_cid = _lift_arg(silu_x) if silu_x is not None else None
+                if silu_x is not None and silu_cid is not None:
+                    lifted_cid = eg.add(ENode("silu", (silu_cid,)), ClassMeta(shape=shape, dtype=dtype, is_const=is_const))
+                else:
+                    c0, c1 = _lift_arg(node.args[0]), _lift_arg(node.args[1])
+                    if c0 is not None and c1 is not None:
+                        lifted_cid = eg.add(ENode("mul", (c0, c1)), ClassMeta(shape=shape, dtype=dtype, is_const=is_const))
             elif op_name == "div" and len(node.args) == 2:
                 c0, c1 = _lift_arg(node.args[0]), _lift_arg(node.args[1])
                 if c0 is not None and c1 is not None:
@@ -1828,7 +1884,7 @@ def run_egraph_simplification(
                 c0 = _lift_arg(node.args[0])
                 if c0 is not None:
                     lifted_cid = eg.add(ENode("neg", (c0,)), ClassMeta(shape=shape, dtype=dtype, is_const=is_const))
-            elif op_name in ("relu", "gelu", "silu") and len(node.args) == 1:
+            elif op_name in ("relu", "gelu", "silu", "sigmoid") and len(node.args) == 1:
                 c0 = _lift_arg(node.args[0])
                 if c0 is not None:
                     lifted_cid = eg.add(ENode(op_name, (c0,)), ClassMeta(shape=shape, dtype=dtype, is_const=is_const))
@@ -2299,6 +2355,8 @@ def run_egraph_simplification(
                 fx_n = gm.graph.call_function(torch.nn.functional.gelu, (child_vals[0],))
             elif enode.op == "silu":
                 fx_n = gm.graph.call_function(torch.nn.functional.silu, (child_vals[0],))
+            elif enode.op == "sigmoid":
+                fx_n = gm.graph.call_function(torch.sigmoid, (child_vals[0],))
             elif enode.op == "matmul":
                 fx_n = gm.graph.call_function(torch.matmul, (child_vals[0], child_vals[1]))
             elif enode.op == "cat":
