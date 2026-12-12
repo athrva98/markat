@@ -18,7 +18,12 @@ from markat.config import (
     SimplificationConfig,
     StructuralConfig,
 )
-from markat.quantization.ops import HalfPrecisionConv2d, HalfPrecisionLinear
+from markat.quantization import planner as planner_module
+from markat.quantization.ops import (
+    HalfPrecisionConv2d,
+    HalfPrecisionLinear,
+    StaticINT8QDQLinear,
+)
 from markat.quantization.planner import (
     _CandidateEval,
     _evaluate_layer_candidates,
@@ -74,6 +79,93 @@ def test_evaluate_linear_candidates_zero_error_and_protected() -> None:
     assert quantized.sqnr_db == 120.0  # zero error path
     # Benefit is deterministic byte savings only: no speed multiplier.
     assert quantized.benefit_score == orig - quantized.quantized_bytes
+
+
+def test_candidate_build_failure_is_recorded_and_other_candidates_survive(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MKT-1315: one scheme's build failure must not abort candidate evaluation."""
+    torch.manual_seed(143)
+    lin = nn.Linear(16, 8, bias=False)
+    x = torch.randn(8, 16)
+    profile = CalibrationProfile(layer_stats={"fc": _stats(x)})
+    config = QuantizationConfig(
+        candidate_schemes=[
+            QuantScheme.FP32,
+            QuantScheme.INT8_STATIC_QDQ,
+            QuantScheme.INT8_WEIGHT_ONLY,
+        ],
+        min_weight_elements=0,
+        protected_module_patterns=[],
+    )
+    real_build = planner_module.build_quantized_module
+
+    def flaky_build(mod, scheme, *args, **kwargs):
+        if scheme == QuantScheme.INT8_STATIC_QDQ:
+            raise RuntimeError("expected scalar type Int but found Long")
+        return real_build(mod, scheme, *args, **kwargs)
+
+    monkeypatch.setattr(planner_module, "build_quantized_module", flaky_build)
+    failures: list = []
+    _, candidates = _evaluate_layer_candidates(
+        "fc", lin, config, profile, failures=failures
+    )
+    assert [c.scheme for c in candidates] == [QuantScheme.FP32, QuantScheme.INT8_WEIGHT_ONLY]
+    assert len(failures) == 1
+    assert failures[0].layer_name == "fc"
+    assert failures[0].scheme == QuantScheme.INT8_STATIC_QDQ
+    assert "RuntimeError" in failures[0].error
+    assert "Int but found Long" in failures[0].error
+    # Without a failures sink the same failure is still isolated per candidate.
+    _, unrecorded = _evaluate_layer_candidates("fc", lin, config, profile)
+    assert [c.scheme for c in unrecorded] == [QuantScheme.FP32, QuantScheme.INT8_WEIGHT_ONLY]
+
+
+def test_candidate_eval_failure_falls_back_to_fp32_with_visible_event(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MKT-1315: an eval-time failure (the reported traceback path) is isolated.
+
+    Simplification completes on the always-available FP32 candidate and the
+    failure is recorded as a quantization RewriteEvent, never swallowed.
+    """
+    torch.manual_seed(144)
+    gm = fx.symbolic_trace(nn.Sequential(nn.Linear(16, 8)))
+    x = torch.randn(8, 16)
+    with torch.no_grad():
+        ref = gm(x)
+    profile = CalibrationProfile(layer_stats={"0": _stats(x)}, reference_outputs=[ref])
+    config = QuantizationConfig(
+        candidate_schemes=[QuantScheme.FP32, QuantScheme.INT8_STATIC_QDQ],
+        min_sqnr_db=0.0,
+        max_relative_l2_error=10.0,
+        verify_end_to_end=False,
+        enable_smoothquant=False,
+        protected_module_patterns=[],
+        min_weight_elements=0,
+    )
+    real_evaluate = planner_module._evaluate_quantized
+
+    def flaky_evaluate(module, inputs):
+        if isinstance(module, StaticINT8QDQLinear):
+            raise RuntimeError("expected scalar type Int but found Long")
+        return real_evaluate(module, inputs)
+
+    monkeypatch.setattr(planner_module, "_evaluate_quantized", flaky_evaluate)
+    qmap: dict = {}
+    events = run_mixed_precision_quantization(gm, config, profile=profile, quantization_map=qmap)
+    assert qmap["0"].scheme == QuantScheme.FP32
+    assert type(gm.get_submodule("0")) is nn.Linear
+    failure_events = [
+        e for e in events if e.rule_name == "quantization_candidate_evaluation_failed"
+    ]
+    assert len(failure_events) == 1
+    event = failure_events[0]
+    assert event.phase == "quantization"
+    assert event.target_nodes == ("0",)
+    assert "int8_static_qdq" in event.description
+    assert "RuntimeError" in event.description
+    assert "Int but found Long" in event.description
 
 
 def test_knapsack_zero_budget_and_infeasible() -> None:

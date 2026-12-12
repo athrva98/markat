@@ -81,6 +81,17 @@ All notable changes to Markat are documented here. This project follows
   structure in CI with measured parity pins.
 
 ### Fixed
+- MKT-1315: static INT8 QDQ output zero-points are now `int32` tensors (were
+  `int64` in both `StaticINT8QDQLinear` and `StaticINT8QDQConv2d`), so
+  `torch.fake_quantize_per_tensor_affine` no longer raises
+  `RuntimeError: expected scalar type Int but found Long` on strict PyTorch
+  builds regardless of calibration-stat dtype; zp values are unchanged
+  (symmetric `0`, asymmetric grid clamped to `[0, 255]`). The planner also
+  isolates per-candidate build/evaluation failures: a failing scheme is
+  skipped, recorded as a `quantization_candidate_evaluation_failed`
+  `RewriteEvent` naming the layer, scheme, and error, and the layer falls
+  back to its remaining candidates (FP32 always included) instead of
+  aborting simplification.
 - MKT-1306: identity elision no longer flips the sign of a `-0.0` input.
   `(-0.0) + (+0.0)` is `+0.0` in IEEE-754/torch, but both the ATen identity
   pass and the e-graph `add_zero_*` rules elided `x + 0.0` to `x`, so a

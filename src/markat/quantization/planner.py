@@ -55,6 +55,20 @@ class _CandidateEval:
     latency_ms: float = 0.0
 
 
+@dataclass
+class _CandidateEvalFailure:
+    """One scheme's build/evaluation failure for one layer (MKT-1315).
+
+    Recorded so the planner can surface it as a ``RewriteEvent`` instead of
+    aborting simplification (or silently swallowing the failure); the FP32
+    candidate remains available for the layer.
+    """
+
+    layer_name: str
+    scheme: QuantScheme
+    error: str
+
+
 def _roofline_latency_ms(flops: float, mem_bytes: float, hardware: HardwareProfile) -> float:
     """Roofline latency in ms from the cost model's work units.
 
@@ -92,8 +106,17 @@ def _evaluate_layer_candidates(
     profile: CalibrationProfile | None,
     asymmetric_activation: bool = False,
     hardware: HardwareProfile | None = None,
+    failures: list[_CandidateEvalFailure] | None = None,
 ) -> tuple[int, list[_CandidateEval]]:
-    """Measure byte savings and activation-aware distortion across Linear or Conv2d candidates."""
+    """Measure byte savings and activation-aware distortion across Linear or Conv2d candidates.
+
+    A single non-FP32 candidate whose build or evaluation raises
+    (``RuntimeError``/``TypeError``/``ValueError``) is skipped and, when
+    ``failures`` is supplied, recorded there; the remaining candidates —
+    FP32 is always evaluated first — still decide the layer (MKT-1315).
+    Failures in the shared setup before the scheme loop (reference output,
+    work accounting) are not candidate failures and still propagate.
+    """
     assert isinstance(mod, (nn.Linear, nn.Conv2d))
     orig_bytes = mod.weight.numel() * _dtype_bytes(mod.weight.dtype)
     if mod.bias is not None:
@@ -158,52 +181,67 @@ def _evaluate_layer_candidates(
             )
             continue
 
-        qmod = build_quantized_module(
-            mod,
-            scheme,
-            int4_group_size=config.int4_group_size,
-            stats=stats,
-            asymmetric_activation=asymmetric_activation,
-            hessian=layer_hessian,
-            gptq_damp_percent=config.gptq_damp_percent,
-            gptq_block_size=config.gptq_block_size,
-            gptq_act_order=config.gptq_act_order,
-        )
-        if qmod is None:
-            continue
-
-        qbytes = (
-            qmod.effective_parameter_bytes()
-            if hasattr(qmod, "effective_parameter_bytes")
-            else orig_bytes
-        )
-        with torch.no_grad():
-            y_q = _evaluate_quantized(qmod, x_eval).float()
-            err_energy = float((y_ref - y_q).pow(2).sum().item())
-
-        if err_energy <= 1e-18:
-            sqnr = 120.0
-        else:
-            sqnr = 10.0 * math.log10(max(ref_energy, 1e-12) / err_energy)
-
-        est_global_distortion = err_energy * scale_to_batch * (amp ** 2)
-        bytes_saved = max(orig_bytes - qbytes, 0)
-        # Benefit is deterministic byte savings only. A throughput multiplier
-        # would be a fabricated speed claim: speed must be measured per target.
-        benefit = float(bytes_saved)
-
-        candidates.append(
-            _CandidateEval(
-                scheme=scheme,
-                quantized_bytes=qbytes,
-                benefit_score=benefit,
-                distortion=est_global_distortion,
-                sqnr_db=sqnr,
-                latency_ms=_roofline_latency_ms(
-                    work_flops, qbytes + activation_bytes, hw
-                ),
+        try:
+            qmod = build_quantized_module(
+                mod,
+                scheme,
+                int4_group_size=config.int4_group_size,
+                stats=stats,
+                asymmetric_activation=asymmetric_activation,
+                hessian=layer_hessian,
+                gptq_damp_percent=config.gptq_damp_percent,
+                gptq_block_size=config.gptq_block_size,
+                gptq_act_order=config.gptq_act_order,
             )
-        )
+            if qmod is None:
+                continue
+
+            qbytes = (
+                qmod.effective_parameter_bytes()
+                if hasattr(qmod, "effective_parameter_bytes")
+                else orig_bytes
+            )
+            with torch.no_grad():
+                y_q = _evaluate_quantized(qmod, x_eval).float()
+                err_energy = float((y_ref - y_q).pow(2).sum().item())
+
+            if err_energy <= 1e-18:
+                sqnr = 120.0
+            else:
+                sqnr = 10.0 * math.log10(max(ref_energy, 1e-12) / err_energy)
+
+            est_global_distortion = err_energy * scale_to_batch * (amp ** 2)
+            bytes_saved = max(orig_bytes - qbytes, 0)
+            # Benefit is deterministic byte savings only. A throughput multiplier
+            # would be a fabricated speed claim: speed must be measured per target.
+            benefit = float(bytes_saved)
+
+            candidates.append(
+                _CandidateEval(
+                    scheme=scheme,
+                    quantized_bytes=qbytes,
+                    benefit_score=benefit,
+                    distortion=est_global_distortion,
+                    sqnr_db=sqnr,
+                    latency_ms=_roofline_latency_ms(
+                        work_flops, qbytes + activation_bytes, hw
+                    ),
+                )
+            )
+        except (RuntimeError, TypeError, ValueError) as exc:
+            # MKT-1315: one bad scheme must not abort simplification. Record
+            # the failure for the report surface and keep the candidates
+            # that did evaluate (FP32 first among them).
+            if failures is not None:
+                failures.append(
+                    _CandidateEvalFailure(
+                        layer_name=name,
+                        scheme=scheme,
+                        error=f"{type(exc).__name__}: {exc}",
+                    )
+                )
+            qmod = None
+            continue
         # Release the candidate buffers before the next scheme is built; otherwise
         # one full quantized copy stays alive through the next construction.
         del y_q, qmod
@@ -447,13 +485,28 @@ def run_mixed_precision_quantization(
 
     orig_bytes_map: dict[str, int] = {}
     candidates_map: dict[str, list[_CandidateEval]] = {}
+    candidate_failures: list[_CandidateEvalFailure] = []
     for name, mod in eligible_mods.items():
         obytes, cands = _evaluate_layer_candidates(
             name, mod, config, profile, asymmetric_activation=asymmetric_act,
-            hardware=resolved_hardware,
+            hardware=resolved_hardware, failures=candidate_failures,
         )
         orig_bytes_map[name] = obytes
         candidates_map[name] = cands
+
+    for failure in candidate_failures:
+        events.append(
+            RewriteEvent(
+                phase="quantization",
+                rule_name="quantization_candidate_evaluation_failed",
+                description=(
+                    f"Candidate {failure.scheme.value} evaluation failed for "
+                    f"{failure.layer_name}: {failure.error}; continuing with "
+                    "the remaining candidates (FP32 included)"
+                ),
+                target_nodes=(failure.layer_name,),
+            )
+        )
 
     if profile is not None and profile.reference_outputs:
         sample_ref_energy = sum(
