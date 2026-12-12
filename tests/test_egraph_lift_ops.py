@@ -23,6 +23,7 @@ from markat.egraph.pass_runner import (
     _resolve_size_arg_reshape_dims,
     _int_pairs,
     _is_algebraic_node,
+    _is_load_bearing_clone,
     _is_load_bearing_contiguous,
     _lower_cat,
     _lower_einsum,
@@ -2284,3 +2285,509 @@ def test_size_arg_resolver_declines_unsafe_spellings(stamps, make_args) -> None:
     }
     node = _case_reshape_node(stamps, make_args)
     assert _resolve_size_arg_reshape_dims(node) is None
+
+
+
+
+# ---------------------------------------------------------------------------
+# MKT-1349: clone/expand layout transparency. Clone materializes a copy, so
+# it lifts only under a load-bearing gate (direct opaque/output/contraction
+# consumers decline, mirroring MKT-210's contiguous gate); preserve-format
+# clones are value+layout identities for algebraic consumers and fold.
+# Expand is a view: identity-size expands fold so layout chains compose
+# through them, true broadcasts stay as expand e-nodes (slot layouts cannot
+# represent duplication).
+# ---------------------------------------------------------------------------
+
+
+def _clone_nodes(gm: fx.GraphModule) -> list[fx.Node]:
+    return [
+        node
+        for node in gm.graph.nodes
+        if (node.op == "call_method" and node.target == "clone")
+        or (
+            node.op == "call_function"
+            and node.target
+            in (torch.clone, torch.ops.aten.clone.default)
+        )
+    ]
+
+
+def _expand_nodes(gm: fx.GraphModule) -> list[fx.Node]:
+    return [
+        node
+        for node in gm.graph.nodes
+        if (node.op == "call_method" and node.target == "expand")
+        or (
+            node.op == "call_function"
+            and node.target is torch.ops.aten.expand.default
+        )
+    ]
+
+
+def test_clone_expand_spellings_resolve_and_pass_the_gate() -> None:
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    accepted = [
+        graph.call_function(torch.clone, (x,)),
+        graph.call_method("clone", (x,)),
+        graph.call_function(torch.ops.aten.clone.default, (x,)),
+        graph.call_function(
+            torch.ops.aten.clone.default,
+            (x,),
+            {"memory_format": torch.preserve_format},
+        ),
+        graph.call_function(
+            torch.clone, (x,), {"memory_format": torch.contiguous_format}
+        ),
+        graph.call_function(torch.ops.aten.expand.default, (x, [4, 2, 3])),
+        graph.call_method("expand", (x, 4, 2, 3)),
+        graph.call_method("expand", (x, (4, 2, 3))),
+        graph.call_method("expand", (x, -1, 3)),
+        graph.call_function(torch.ops.aten.expand.default, (x, [-1, 3])),
+    ]
+    for node in accepted:
+        descriptor = lookup_op(node)
+        assert descriptor is not None, (node.op, node.target)
+        assert descriptor.liftable is True, (node.op, node.target)
+        assert _is_algebraic_node(node, {}) is True, (node.args, node.kwargs)
+    declined = [
+        graph.call_function(torch.clone, (x,), {"memory_format": 1}),
+        graph.call_function(torch.clone, (x,), {"memory_format": "preserve"}),
+        graph.call_function(torch.clone, (x,), {"memory_format": x}),
+        graph.call_function(torch.clone, (x,), {"bogus": 1}),
+        graph.call_function(torch.clone, (x, torch.preserve_format)),
+        graph.call_function(torch.clone, ()),
+        graph.call_function(torch.ops.aten.expand.default, (x, [4, 2.0])),
+        graph.call_function(torch.ops.aten.expand.default, (x, [4, True])),
+        graph.call_function(torch.ops.aten.expand.default, (x, x)),
+        graph.call_function(torch.ops.aten.expand.default, (x, [4, -2])),
+        graph.create_node(
+            "call_function", torch.ops.aten.expand.default, (x, [4, 3]), {"bogus": 1}
+        ),
+        graph.call_method("expand", (x,)),
+        graph.call_method("expand", (x, ())),
+        graph.call_function(torch.ops.aten.expand.default, (x, [])),
+    ]
+    for node in declined:
+        assert _is_algebraic_node(node, {}) is False, (node.args, node.kwargs)
+
+
+def test_load_bearing_clone_gate_direct_consumers() -> None:
+    """Direct-edge analogue of MKT-210: opaque/output/direct-contraction
+    consumers are load-bearing; a layout-op consumer is not."""
+
+    def _graph(user_kind: str, memory_format, sibling_opaque: bool = False):
+        graph = fx.Graph()
+        x = graph.placeholder("x")
+        if memory_format is None:
+            clone = graph.call_method("clone", (x,))
+        else:
+            clone = graph.create_node(
+                "call_function",
+                torch.ops.aten.clone.default,
+                (x,),
+                {"memory_format": memory_format},
+            )
+        if sibling_opaque:
+            # The cloned input also feeds an opaque consumer (which may
+            # observe/mutate its storage): the snapshot must survive.
+            graph.call_function(torch.topk, (x, 1))
+        if user_kind == "add":
+            out = graph.call_function(operator.add, (clone, x))
+        elif user_kind == "permute":
+            out = graph.call_function(torch.permute, (clone, (1, 0)))
+        elif user_kind == "matmul":
+            out = graph.call_function(torch.matmul, (clone, x))
+        elif user_kind == "sigmoid":
+            # topk stands in for a genuinely opaque consumer (sigmoid is
+            # algebraic since MKT-1350 and would not be load-bearing).
+            out = graph.call_function(torch.topk, (clone, 1))
+        elif user_kind == "select":
+            out = graph.call_function(torch.ops.aten.select.int, (clone, 0))
+        else:  # output
+            out = clone
+        graph.output(out)
+        return clone
+
+    preserve = torch.preserve_format
+    contiguous = torch.contiguous_format
+    cases = [
+        ("add", None, False),
+        ("add", preserve, False),
+        ("add", contiguous, False),
+        ("permute", contiguous, False),
+        ("matmul", None, True),
+        ("matmul", preserve, True),
+        ("matmul", contiguous, True),
+        ("sigmoid", None, True),
+        ("sigmoid", contiguous, True),
+        ("select", contiguous, True),
+        ("output", None, True),
+        ("output", contiguous, True),
+    ]
+    for user_kind, fmt, expected in cases:
+        clone = _graph(user_kind, fmt)
+        assert _is_load_bearing_clone(clone, {}) is expected, (user_kind, fmt)
+    # Input-sibling opaque consumer: the clone is a snapshot of storage
+    # another (opaque) node also observes, so it declines.
+    clone = _graph("add", None, sibling_opaque=True)
+    assert _is_load_bearing_clone(clone, {}) is True
+    # Direct nn.Linear module consumer is a contraction edge.
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    clone = graph.call_method("clone", (x,))
+    linear = graph.call_module("lin", (clone,))
+    graph.output(linear)
+    assert _is_load_bearing_clone(clone, {"lin": nn.Linear(8, 8)}) is True
+
+
+class _ClonePermuteRoundtrip(nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x.permute(0, 2, 1).clone().permute(0, 2, 1) * 1.0
+
+
+class _CloneContiguousView(nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x.relu().clone(memory_format=torch.contiguous_format).reshape(-1) * 1.0
+
+
+class _CloneMatmul(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.register_buffer("w", torch.randn(8, 16))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.matmul(x.clone(), self.w) * 1.0
+
+
+class _CloneOutput(nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return (x * 2.0).clone()
+
+
+class _CloneOpaque(nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # topk is genuinely opaque to the e-graph (a bare sigmoid consumer
+        # stopped being opaque when MKT-1350 lifted sigmoid, which
+        # legitimately lets the clone fold).
+        return torch.topk(x.permute(1, 0).clone(), k=1, dim=-1).values
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize(
+    "module_type,sample_fn",
+    [
+        (_ClonePermuteRoundtrip, lambda: torch.randn(4, 3, 2).permute(2, 1, 0)),
+        (_CloneContiguousView, lambda: torch.randn(3, 4).permute(1, 0)),
+    ],
+)
+def test_clone_transparency_folds_and_preserves_values(
+    monkeypatch: pytest.MonkeyPatch, engine, module_type, sample_fn
+) -> None:
+    """Clone between layout ops folds (non-contiguous inputs included)."""
+    torch.manual_seed(1349)
+    sample = sample_fn()
+    assert not sample.is_contiguous()
+    gm, events, reference, output = _run(monkeypatch, engine, module_type(), sample)
+    assert events, engine
+    assert "redundant_clone" in events[0].description, (engine, events[0].rule_name)
+    assert torch.equal(output, reference), engine
+    assert _clone_nodes(gm) == [], engine
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_clone_feeding_matmul_declines_transparency(
+    monkeypatch: pytest.MonkeyPatch, engine
+) -> None:
+    """A clone directly feeding a contraction stays (load-bearing edge)."""
+    torch.manual_seed(1350)
+    gm = _aten_gm(
+        lambda g, graph: (
+            g.register_buffer("w", torch.randn(8, 16)),
+            graph.output(
+                graph.call_function(
+                    operator.mul,
+                    (
+                        graph.call_function(
+                            torch.ops.aten.matmul.default,
+                            (
+                                graph.call_function(
+                                    torch.ops.aten.clone.default,
+                                    (graph.placeholder("x"),),
+                                    {"memory_format": torch.contiguous_format},
+                                ),
+                                graph.get_attr("w"),
+                            ),
+                        ),
+                        1.0,
+                    ),
+                )
+            ),
+        )
+    )
+    sample = torch.randn(4, 8)
+    events, reference, output = _run_gm(monkeypatch, engine, gm, sample)
+    assert torch.equal(output, reference), engine
+    assert len(_clone_nodes(gm)) == 1, engine
+    assert all("redundant_clone" not in e.description for e in events), engine
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize("module_type", [_CloneMatmul, _CloneOpaque, _CloneOutput])
+def test_clone_declines_end_to_end(
+    monkeypatch: pytest.MonkeyPatch, engine, module_type
+) -> None:
+    torch.manual_seed(1351)
+    sample = torch.randn(4, 8)
+    gm = fx.symbolic_trace(module_type().eval()) if module_type is not _CloneMatmul else fx.symbolic_trace(module_type().eval())
+    with torch.no_grad():
+        reference = gm(sample)
+    monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
+    monkeypatch.setenv("MARKAT_EGRAPH", engine)
+    events = run_egraph_simplification(
+        gm,
+        config=AlgebraicConfig(enabled=True),
+        hardware=HardwareProfile(),
+        example_inputs=(sample,),
+    )
+    with torch.no_grad():
+        output = gm(sample)
+    assert torch.equal(output, reference), (engine, module_type)
+    assert len(_clone_nodes(gm)) == 1, (engine, module_type)
+    assert all("redundant_clone" not in e.description for e in events), engine
+
+
+class _ExpandIdentityChain(nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x.permute(0, 2, 1).expand(2, 4, 3).reshape(2, 3, 4) * 1.0
+
+
+class _ExpandBroadcast(nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x.unsqueeze(0).expand(3, 1, 8) * 2.0 * 1.0
+
+
+class _ExpandBroadcastMatmul(nn.Module):
+    def forward(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        w = y[0].expand(3, 4, 8)
+        return torch.matmul(x, w) * 1.0
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_expand_identity_folds_layout_chain_exactly(
+    monkeypatch: pytest.MonkeyPatch, engine
+) -> None:
+    torch.manual_seed(1352)
+    sample = torch.randn(4, 3, 2).permute(2, 1, 0)  # non-contiguous (2,3,4)
+    gm, events, reference, output = _run(
+        monkeypatch, engine, _ExpandIdentityChain(), sample
+    )
+    assert events, engine
+    assert "expand_identity" in events[0].description, (engine, events[0].rule_name)
+    assert torch.equal(output, reference), engine
+    assert _expand_nodes(gm) == [], engine
+    assert not any(
+        node.op == "call_method" and node.target == "permute"
+        for node in gm.graph.nodes
+    ), engine
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize(
+    "module_type,sample",
+    [
+        (_ExpandBroadcast, torch.randn(1, 8)),
+        (_ExpandBroadcastMatmul, (torch.randn(3, 2, 4), torch.randn(2, 4, 8))),
+    ],
+)
+def test_expand_broadcast_keeps_node_and_exact_values(
+    monkeypatch: pytest.MonkeyPatch, engine, module_type, sample
+) -> None:
+    torch.manual_seed(1353)
+    samples = sample if isinstance(sample, tuple) else (sample,)
+    gm, events, reference, output = _run(monkeypatch, engine, module_type(), *samples)
+    assert events, engine
+    assert torch.equal(output, reference), (engine, module_type)
+    assert len(_expand_nodes(gm)) == 1, (engine, module_type)
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_clone_expand_unknown_shapes_do_not_raise(
+    monkeypatch: pytest.MonkeyPatch, engine
+) -> None:
+    """``simplify()`` with no example inputs: clone/expand pricing uses the
+    unknown-shape fallbacks without raising."""
+    gm = fx.symbolic_trace(_ClonePermuteRoundtrip().eval())
+    monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
+    monkeypatch.setenv("MARKAT_EGRAPH", engine)
+    events = run_egraph_simplification(
+        gm,
+        config=AlgebraicConfig(enabled=True),
+        hardware=HardwareProfile(),
+        example_inputs=None,
+    )
+    assert isinstance(events, list), engine
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_clone_expand_decomposed_census_transparent(
+    monkeypatch: pytest.MonkeyPatch, engine
+) -> None:
+    """Census (MKT-1349): a decomposed 3-layer TransformerEncoder carries
+    clone/expand nodes blocking layout chains. Post-canonicalize every
+    remaining clone passes the gate and is not load-bearing (direct users
+    are add/flatten), and every identity-shape expand folds; true-broadcast
+    expands (one per layer) stay as expand e-nodes."""
+    from markat.frontend.metadata import propagate_metadata
+    from markat.ir import canonicalize_graph
+
+    torch.manual_seed(0)
+    layer = nn.TransformerEncoderLayer(
+        d_model=32, nhead=4, dim_feedforward=64, batch_first=True
+    )
+    model = nn.TransformerEncoder(layer, num_layers=3).eval()
+    sample = torch.randn(2, 4, 32)
+    gm = torch.export.export(model, (sample,), strict=False).run_decompositions().module()
+    propagate_metadata(gm, (sample,))
+    canonicalize_graph(gm)
+    propagate_metadata(gm, (sample,))
+    modules = dict(gm.named_modules())
+    clones = _clone_nodes(gm)
+    expands = _expand_nodes(gm)
+    assert clones and expands, engine
+    assert all(_is_algebraic_node(n, modules) for n in clones), engine
+    assert not any(_is_load_bearing_clone(n, modules) for n in clones), engine
+    identity_expands = [
+        n
+        for n in expands
+        if n.args
+        and isinstance(n.args[0], fx.Node)
+        and n.args[0].meta.get("markat_shape") == n.meta.get("markat_shape")
+    ]
+    assert identity_expands, engine
+    events, reference, output = _run_gm(monkeypatch, engine, gm, sample)
+    assert events, engine
+    assert "redundant_clone" in events[0].description, engine
+    assert "expand_identity" in events[0].description, engine
+    _assert_matches(output, reference)
+    assert _clone_nodes(gm) == [], engine
+    # Identity expands fold by rule; the per-layer true-broadcast weight
+    # expands are consumed by the post-splice Linear resynthesis (their
+    # values are materialized into the rebuilt Linear weights), so no
+    # expand spelling survives on this fixture.
+    assert _expand_nodes(gm) == [], engine
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize(
+    "module_type,sample,expect_contiguous_kwarg",
+    [
+        (_ClonePermuteRoundtrip, torch.randn(2, 3, 4), False),
+        (_CloneContiguousView, torch.randn(3, 4), True),
+    ],
+)
+def test_clone_emission_preserves_memory_format_when_rule_disabled(
+    monkeypatch: pytest.MonkeyPatch, engine, module_type, sample, expect_contiguous_kwarg
+) -> None:
+    """With ``redundant_clone`` filtered out, extraction re-emits the clone
+    e-node verbatim (kind 0 as plain ``torch.clone``, kind 1 with the
+    contiguous ``memory_format``) and values stay exact."""
+    import markat.egraph.pass_runner as pass_runner_module
+
+    original = pass_runner_module.build_standard_rules
+
+    def _without_redundant_clone():
+        return [r for r in original() if r.name != "redundant_clone"]
+
+    monkeypatch.setattr(
+        pass_runner_module, "build_standard_rules", _without_redundant_clone
+    )
+    gm, events, reference, output = _run(monkeypatch, engine, module_type(), sample)
+    assert events, engine
+    assert torch.equal(output, reference), engine
+    clones = _clone_nodes(gm)
+    assert len(clones) == 1, engine
+    if expect_contiguous_kwarg:
+        assert clones[0].kwargs.get("memory_format") is torch.contiguous_format, engine
+    else:
+        assert clones[0].kwargs == {}, engine
+
+
+def test_expand_identity_rule_guards() -> None:
+    """Identity fold fires only for concrete equal shapes (MKT-1349)."""
+    from markat.egraph.rules import _apply_expand_identity, _resolved_expand_shape
+
+    assert _resolved_expand_shape((2, 3, 4), (2, 3, 4)) == (2, 3, 4)
+    assert _resolved_expand_shape((2, 3, 4), (-1, 3, 4)) == (2, 3, 4)
+    assert _resolved_expand_shape((2, 3, 4), (3, 4)) == (2, 3, 4)
+    assert _resolved_expand_shape((4,), (5, 4)) == (5, 4)
+    assert _resolved_expand_shape((2, 3), (2, -2)) is None
+    assert _resolved_expand_shape((2, 3), (2, True)) is None
+
+    eg = EGraph()
+    x = _leaf(eg, "x", (2, 3, 4))
+    identity = eg.add(
+        ENode("expand", (x,), ((2, 3, 4),)),
+        ClassMeta(shape=(2, 3, 4), dtype=torch.float32),
+    )
+    assert _apply_expand_identity(eg, identity, {"x": x}) == eg.find(x)
+    broadcast = eg.add(
+        ENode("expand", (x,), ((5, 2, 3, 4),)),
+        ClassMeta(shape=(5, 2, 3, 4), dtype=torch.float32),
+    )
+    assert _apply_expand_identity(eg, broadcast, {"x": x}) is None
+    # Malformed attrs (no sizes tuple) decline instead of folding.
+    malformed = eg.add(
+        ENode("expand", (x,)),
+        ClassMeta(shape=(2, 3, 4), dtype=torch.float32),
+    )
+    assert _apply_expand_identity(eg, malformed, {"x": x}) is None
+    # Symbolic input shapes are not representable: decline.
+    symbolic = _leaf(eg, "s", ("B", 3, 4))
+    sym_expand = eg.add(
+        ENode("expand", (symbolic,), (("B", 3, 4),)),
+        ClassMeta(shape=("B", 3, 4), dtype=torch.float32),
+    )
+    assert _apply_expand_identity(eg, sym_expand, {"x": symbolic}) is None
+
+
+def test_expand_enode_cost_prices_broadcast_output() -> None:
+    """Expand prices as a view on its broadcast output extent (MKT-1349)."""
+    eg = EGraph()
+    x = _leaf(eg, "x", (1, 8))
+    expanded = eg.add(
+        ENode("expand", (x,), ((3, 1, 8),)),
+        ClassMeta(shape=(3, 1, 8), dtype=torch.float32),
+    )
+    bare = eg.add(
+        ENode("expand", (x,), ()),
+        ClassMeta(shape=(1, 8), dtype=torch.float32),
+    )
+    minus_one = eg.add(
+        ENode("expand", (x,), ((-1, 8),)),
+        ClassMeta(shape=(1, 8), dtype=torch.float32),
+    )
+    cost = _make_enode_cost_fn(RooflineCostModel(HardwareProfile()))
+    expanded_node = next(iter(eg.classes[expanded].nodes))
+    bare_node = next(iter(eg.classes[bare].nodes))
+    minus_node = next(iter(eg.classes[minus_one].nodes))
+    # 24 output elements at the 15% view rate, plus tiebreak.
+    assert cost(expanded_node, eg) == 24 * 4 * 0.15 * 1e-9 + 1e-5
+    assert cost(expanded_node, eg) == cost(expanded_node, eg)
+    assert cost(bare_node, eg) == 8 * 4 * 0.15 * 1e-9 + 1e-5
+    assert cost(minus_node, eg) == 8 * 4 * 0.15 * 1e-9 + 1e-5
+
+
+def test_expand_metadata_propagates_broadcast_shape() -> None:
+    """Symbolic/no-example metadata stamps the broadcast shape (MKT-1349)."""
+    from markat.frontend.metadata import propagate_metadata
+
+    class _ExpandMeta(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x.expand(-1, 8).expand(3, 2, 8)
+
+    gm = fx.symbolic_trace(_ExpandMeta().eval())
+    propagate_metadata(gm, (torch.randn(2, 8),))
+    expands = _expand_nodes(gm)
+    assert [n.meta.get("markat_shape") for n in expands] == [(2, 8), (3, 2, 8)]

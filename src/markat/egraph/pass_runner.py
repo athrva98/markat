@@ -52,7 +52,8 @@ from markat.report import RewriteEvent
 #: validates numeric 1, because any other value scales the second operand
 #: and is not the plain add/subtract the e-node denotes. MKT-1348 adds
 #: addmm ``beta``/``alpha`` under the same numeric-1 validation (see
-#: ``_addmm_beta_alpha_is_one``).
+#: ``_addmm_beta_alpha_is_one``). MKT-1349 adds clone ``memory_format``,
+#: validated to preserve/contiguous by ``_clone_memory_format_kind``.
 _ACCEPTED_KWARGS: dict[str, frozenset[str]] = {
     "cat": frozenset({"dim"}),
     "split": frozenset({"dim"}),
@@ -61,6 +62,7 @@ _ACCEPTED_KWARGS: dict[str, frozenset[str]] = {
     "add": frozenset({"alpha"}),
     "sub": frozenset({"alpha"}),
     "addmm": frozenset({"beta", "alpha"}),
+    "clone": frozenset({"memory_format"}),
 }
 
 
@@ -180,6 +182,48 @@ def _resolve_size_arg_reshape_dims(node: fx.Node) -> tuple[int, ...] | None:
     if input_numel != node_numel:
         return None
     return tuple(resolved)
+def _clone_memory_format_kind(node: fx.Node) -> int | None:
+    """Clone memory-format kind: 0 preserve (the default), 1 contiguous.
+
+    ``None`` declines every other spelling (MKT-1349): a positional second
+    argument, an unknown keyword, or a ``memory_format`` that is not exactly
+    ``torch.preserve_format`` / ``torch.contiguous_format`` (a node, string,
+    or int spelling carries no provable format). The kind rides on the
+    clone e-node so re-emission can preserve the spelling.
+    """
+    if len(node.args) != 1 or set(node.kwargs) - {"memory_format"}:
+        return None
+    memory_format: Any = node.kwargs.get("memory_format", torch.preserve_format)
+    if memory_format is torch.preserve_format:
+        return 0
+    if memory_format is torch.contiguous_format:
+        return 1
+    return None
+
+
+def _expand_sizes(node: fx.Node) -> tuple[int, ...] | None:
+    """Concrete expand sizes for *node*, or ``None`` when not liftable.
+
+    Accepted spellings (MKT-1349): the ATen ``(input, [sizes])`` form and
+    the method ``(input, *sizes)`` / ``(input, sizes)`` forms, with no
+    keywords and every size a non-bool int ``>= -1`` (``-1`` keeps the
+    input extent). Symbolic/node sizes decline: the e-node attrs must be
+    hashable concrete extents both engines can fold identity expands on.
+    """
+    if node.kwargs or len(node.args) < 2:
+        return None
+    if len(node.args) == 2 and isinstance(node.args[1], (tuple, list)):
+        sizes: tuple[Any, ...] = tuple(node.args[1])
+    else:
+        sizes = tuple(node.args[1:])
+    if not sizes:
+        return None
+    if any(
+        isinstance(size, bool) or not isinstance(size, int) or size < -1
+        for size in sizes
+    ):
+        return None
+    return tuple(int(size) for size in sizes)
 
 
 def _tensor_const_bounds(value: Any) -> tuple[float, float, bool] | None:
@@ -240,6 +284,58 @@ def _is_load_bearing_contiguous(node: fx.Node, modules: dict[str, nn.Module]) ->
     return any(not _is_algebraic_node(user, modules) for user in node.users)
 
 
+#: Contraction/kernel descriptors a clone directly feeding one is
+#: load-bearing for (MKT-1349): the copy is the kernel operand's layout
+#: preparation at that direct edge.
+_CLONE_CONTRACTION_USERS = frozenset(
+    {"matmul", "mm", "bmm", "addmm", "linear", "conv2d_functional", "einsum"}
+)
+
+
+def _is_load_bearing_clone(node: fx.Node, modules: dict[str, nn.Module]) -> bool:
+    """True when ``node`` is a ``clone`` whose materialization must survive.
+
+    ``clone`` is the second guarded materializer (MKT-1349): the rule set
+    folds ``clone(x) == x`` and extraction then drops the copy, exactly as
+    for ``contiguous``. That fold is value-preserving only at edges the
+    gate can see through, so a clone stays opaque when any direct consumer
+    is non-algebraic (an opaque plugin op, a cost-only op such as SDPA, or
+    the graph output -- the MKT-210 direct-consumer rule) or is a
+    contraction kernel (matmul/mm/bmm/addmm/linear/conv/einsum): at that
+    direct edge the clone's contiguous/preserved copy is the operand
+    preparation the kernel layout contract observes. A clone under a
+    layout or elementwise consumer is neither observably load-bearing nor
+    kernel-bound, and folds: preserve-format clones keep the input strides
+    outright, and contiguous-format clones under layout ops are re-emitted
+    by the canonical reshape/permute chain extraction chooses.
+
+    The input edge is guarded too: a clone is a snapshot, so when the
+    cloned tensor itself also feeds a non-algebraic consumer, that
+    consumer may mutate (or simply observe) the storage the clone copied,
+    and folding the clone to the input would re-read whatever storage
+    state the spliced consumer lands on. Such clones decline.
+    """
+    descriptor = lookup_op(node, modules if node.op == "call_module" else None)
+    if descriptor is None or descriptor.name != "clone":
+        return False
+    if node.args and isinstance(node.args[0], fx.Node):
+        for sibling in node.args[0].users:
+            if sibling is not node and not _is_algebraic_node(sibling, modules):
+                return True
+    for user in node.users:
+        if not _is_algebraic_node(user, modules):
+            return True
+        user_descriptor = lookup_op(
+            user, modules if user.op == "call_module" else None
+        )
+        if (
+            user_descriptor is not None
+            and user_descriptor.name in _CLONE_CONTRACTION_USERS
+        ):
+            return True
+    return False
+
+
 def _is_algebraic_node(node: fx.Node, modules: dict[str, nn.Module]) -> bool:
     """Return True when `node` lifts into a canonical algebraic e-graph op.
 
@@ -289,11 +385,22 @@ def _is_algebraic_node(node: fx.Node, modules: dict[str, nn.Module]) -> bool:
             return _alpha_is_one(node.kwargs.get("alpha", 1))
         if descriptor.name == "addmm":
             return _addmm_beta_alpha_is_one(node)
+        if descriptor.name == "clone":
+            # MKT-1349: only preserve/contiguous memory formats lift; the
+            # kind validation also decides load-bearing-contiguous
+            # consumers (a declined clone is an opaque consumer there).
+            return _clone_memory_format_kind(node) is not None
         return True
     if descriptor is not None and descriptor.name == "addmm":
         # No keywords: positional scales (five-argument form) or the omitted
         # numeric-1 defaults decide, under the same validation.
         return descriptor.liftable and _addmm_beta_alpha_is_one(node)
+    if descriptor is not None and descriptor.name == "clone":
+        # No keywords: the omitted format is preserve (kind 0); a positional
+        # second argument declines.
+        return descriptor.liftable and _clone_memory_format_kind(node) is not None
+    if descriptor is not None and descriptor.name == "expand":
+        return descriptor.liftable and _expand_sizes(node) is not None
     # Cost-only descriptors exist so the cost model can classify their
     # targets; the gate keeps them opaque so its accepted set is unchanged.
     return descriptor is not None and descriptor.liftable
@@ -662,6 +769,37 @@ def _make_enode_cost_fn(
             out_n = _numel_from_shape(arg_shapes[0], bindings=resolved)
             mem_bytes = len(steps) * float(out_n) * dt_bytes * 0.15
             return mem_bytes * work_scale + float(len(steps)) * op_tiebreak
+        elif enode.op == "expand":
+            # A broadcast view moves no data, priced at the view rate on
+            # the *output* (broadcast) extent, not the input's (MKT-1349):
+            # the report charges expand as a layout view.
+            in_shape = arg_shapes[0]
+            sizes = (
+                tuple(enode.attrs[0])
+                if enode.attrs and isinstance(enode.attrs[0], (tuple, list))
+                else ()
+            )
+            out_shape: tuple[Any, ...] = in_shape
+            if (
+                sizes
+                and all(isinstance(s, int) and not isinstance(s, bool) and s >= -1 for s in sizes)
+                and all(isinstance(s, int) and not isinstance(s, bool) for s in in_shape)
+            ):
+                if len(sizes) < len(in_shape):
+                    lead = in_shape[: len(in_shape) - len(sizes)]
+                    aligned = in_shape[len(in_shape) - len(sizes) :]
+                else:
+                    lead = ()
+                    aligned = (1,) * (len(sizes) - len(in_shape)) + in_shape
+                target_shape = tuple(
+                    int(size) if int(size) != -1 else int(aligned[i])
+                    for i, size in enumerate(sizes)
+                )
+                if all(dim >= 0 for dim in target_shape):
+                    out_shape = lead + target_shape
+            out_n = _numel_from_shape(out_shape, bindings=resolved)
+            flops = 0.0
+            mem_bytes = float(out_n) * dt_bytes * 0.15
         elif enode.op in (
             "flatten",
             "unsqueeze",
@@ -680,9 +818,9 @@ def _make_enode_cost_fn(
             out_n = _numel_from_shape(arg_shapes[0], bindings=resolved)
             flops = 0.0
             mem_bytes = float(out_n) * dt_bytes * 0.15
-        elif enode.op == "contiguous":
-            # The one materializing layout op (MKT-240): a dense read +
-            # write of every element, i.e. the report's in + out copy
+        elif enode.op in ("contiguous", "clone"):
+            # Materializing layout copies (MKT-240, MKT-1349): a dense read
+            # + write of every element, i.e. the report's in + out copy
             # basis -- not the 0.5*out view-ish rate priced before.
             out_n = _numel_from_shape(arg_shapes[0], bindings=resolved)
             flops = 0.0
@@ -1753,7 +1891,10 @@ def run_egraph_simplification(
             # A contiguous call feeding an opaque consumer is load-bearing:
             # lifting it would let ``contiguous(x) == x`` fold away the
             # materialization the consumer's layout contract depends on.
+            # MKT-1349: the same direct-edge gate for clone (opaque/output/
+            # direct-contraction consumers keep the copy opaque).
             or _is_load_bearing_contiguous(node, modules)
+            or _is_load_bearing_clone(node, modules)
             or (restrict_nodes is not None and node not in restrict_nodes)
         ):
             scalar_val: float | None = None
@@ -2070,6 +2211,33 @@ def run_egraph_simplification(
                 if c0 is not None:
                     lifted_cid = eg.add(
                         ENode("contiguous", (c0,)),
+                        ClassMeta(shape=shape, dtype=dtype, is_const=is_const),
+                    )
+            elif (
+                op_name == "clone"
+                and len(node.args) == 1
+                and _clone_memory_format_kind(node) is not None
+            ):
+                # MKT-1349: kind 0 = preserve (the default), 1 = contiguous;
+                # the gate already declined load-bearing clones, and the
+                # kind is re-validated in the branch condition so the
+                # lowering is sound on its own (as addmm does above).
+                kind = _clone_memory_format_kind(node)
+                c0 = _lift_arg(node.args[0])
+                if c0 is not None and kind is not None:
+                    lifted_cid = eg.add(
+                        ENode("clone", (c0,), (kind,)),
+                        ClassMeta(shape=shape, dtype=dtype, is_const=is_const),
+                    )
+            elif op_name == "expand" and _expand_sizes(node) is not None:
+                # MKT-1349: a broadcast view e-node over concrete sizes.
+                # Slot layouts stay rooted at the expand class (duplication
+                # is not representable); identity expands fold by rule.
+                sizes = _expand_sizes(node)
+                c0 = _lift_arg(node.args[0])
+                if c0 is not None and sizes is not None:
+                    lifted_cid = eg.add(
+                        ENode("expand", (c0,), (sizes,)),
                         ClassMeta(shape=shape, dtype=dtype, is_const=is_const),
                     )
             elif op_name == "flatten" and len(node.args) >= 1:
@@ -2404,6 +2572,24 @@ def run_egraph_simplification(
                 )
             elif enode.op == "contiguous":
                 fx_n = gm.graph.call_method("contiguous", (child_vals[0],))
+            elif enode.op == "clone":
+                if enode.attrs and enode.attrs[0] == 1:
+                    fx_n = gm.graph.call_function(
+                        torch.clone,
+                        (child_vals[0],),
+                        {"memory_format": torch.contiguous_format},
+                    )
+                else:
+                    fx_n = gm.graph.call_function(torch.clone, (child_vals[0],))
+            elif enode.op == "expand":
+                expand_sizes = (
+                    tuple(enode.attrs[0])
+                    if enode.attrs and isinstance(enode.attrs[0], (tuple, list))
+                    else ()
+                )
+                fx_n = gm.graph.call_method(
+                    "expand", (child_vals[0], *expand_sizes)
+                )
             elif enode.op == "layout":
                 layout = Layout.from_attrs(enode.attrs)
                 if layout is None:  # pragma: no cover - canonical nodes are well formed

@@ -643,6 +643,58 @@ def _is_complex_meta(meta: ClassMeta) -> bool:
     return _dtype_tag(meta.dtype) in ("complex64", "complex128")
 
 
+def _resolved_expand_shape(
+    input_shape: tuple[int, ...], sizes: tuple[Any, ...]
+) -> tuple[int, ...] | None:
+    """Target shape of ``expand(sizes)`` over a concrete *input_shape*.
+
+    PyTorch right-aligns ``sizes`` (a shorter list keeps the leading input
+    extents; a longer list pads the input with leading ones) and ``-1``
+    keeps the aligned input extent. Returns ``None`` for any size that is
+    not a non-bool int ``>= -1``.
+    """
+    if any(
+        isinstance(size, bool) or not isinstance(size, int) or size < -1
+        for size in sizes
+    ):
+        return None
+    if len(sizes) < len(input_shape):
+        lead = input_shape[: len(input_shape) - len(sizes)]
+        aligned = input_shape[len(input_shape) - len(sizes) :]
+    else:
+        lead = ()
+        aligned = (1,) * (len(sizes) - len(input_shape)) + tuple(input_shape)
+    return lead + tuple(
+        int(size) if int(size) != -1 else int(aligned[index])
+        for index, size in enumerate(sizes)
+    )
+
+
+def _apply_expand_identity(eg: Any, cid: int, subst: dict[str, int]) -> int | None:
+    """``expand(x) -> x`` when the broadcast target is exactly x's shape.
+
+    An expand to the input's own shape is a view with the input's shape and
+    strides (no extent grows, no stride-0 axis appears), so folding it is
+    value- and layout-identical and layout chains above it compose through
+    the producer (MKT-1349). Any true broadcast (a grown extent, or a new
+    leading axis) declines: duplication is not representable in the slot
+    algebra and the expand e-node stays the layout root.
+    """
+    input_shape = _concrete(eg, subst["x"])
+    if input_shape is None or _concrete(eg, cid) != input_shape:
+        return None
+    for node in eg.classes[cid].nodes:
+        if node.op != "expand" or len(node.args) != 1:
+            continue
+        if eg.find(node.args[0]) != eg.find(subst["x"]):
+            continue
+        if len(node.attrs) != 1 or not isinstance(node.attrs[0], (tuple, list)):
+            continue
+        if _resolved_expand_shape(input_shape, tuple(node.attrs[0])) == input_shape:
+            return eg.find(subst["x"])
+    return None
+
+
 # -- MKT-205: contraction, concat, slice, and conv algebraic helpers ----------
 
 #: ``slice`` e-node guard value: 1 marks a slice whose base is a single-use
@@ -1175,6 +1227,25 @@ def build_standard_rules() -> list[RewriteRule]:
             name="redundant_contiguous",
             lhs=PatOp("contiguous", (X,)),
             apply_fn=lambda eg, cid, s: s["x"],
+        )
+    )
+    # MKT-1349: clone folds exactly like contiguous -- value-identical for
+    # every lifted clone, because the load-bearing gate kept clones with a
+    # direct opaque/output/contraction consumer out of the e-graph. The
+    # fold is what makes layout rules see through clone chains
+    # (permute -> clone -> permute composes, elementwise pushdown matches).
+    rules.append(
+        RewriteRule(
+            name="redundant_clone",
+            lhs=PatOp("clone", (X,)),
+            apply_fn=lambda eg, cid, s: s["x"],
+        )
+    )
+    rules.append(
+        RewriteRule(
+            name="expand_identity",
+            lhs=PatOp("expand", (X,)),
+            apply_fn=_apply_expand_identity,
         )
     )
 

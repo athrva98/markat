@@ -1027,6 +1027,35 @@ def _propagate_shapes_from_seeds(
                 )
                 node.meta["markat_shape"] = reshape_shape if reshape_shape is not None else s0
                 _stamp_dtype(node, dt0)
+            elif op_name == "expand" and s0 is not None:
+                # MKT-1349: right-aligned broadcast sizes; -1 keeps the
+                # aligned extent. Non-concrete sizes keep the input shape
+                # (the symbolic fallback), matching the other branches.
+                if len(node.args) == 2 and isinstance(node.args[1], (tuple, list)):
+                    raw_sizes: tuple[Any, ...] = tuple(node.args[1])
+                elif len(node.args) >= 2:
+                    raw_sizes = tuple(node.args[1:])
+                else:
+                    raw_sizes = ()
+                if raw_sizes and all(
+                    isinstance(size, int)
+                    and not isinstance(size, bool)
+                    and size >= -1
+                    for size in raw_sizes
+                ):
+                    if len(raw_sizes) < len(s0):
+                        lead = tuple(s0[: len(s0) - len(raw_sizes)])
+                        aligned = tuple(s0[len(s0) - len(raw_sizes) :])
+                    else:
+                        lead = ()
+                        aligned = (1,) * (len(raw_sizes) - len(s0)) + tuple(s0)
+                    node.meta["markat_shape"] = lead + tuple(
+                        int(size) if int(size) != -1 else aligned[index]
+                        for index, size in enumerate(raw_sizes)
+                    )
+                else:
+                    node.meta["markat_shape"] = s0
+                _stamp_dtype(node, dt0)
             elif op_name == "cat" and s0 is not None:
                 tensors = node.args[0] if node.args and isinstance(node.args[0], (list, tuple)) else ()
                 in_shapes = [
