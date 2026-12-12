@@ -59,8 +59,10 @@ def _make_fused_linear(
     registered with ``gm.add_submodule`` by the caller, so they are reachable
     from ``state_dict`` exactly like the originals (MKT-1312: never bare
     buffers or orphaned top-level parameters). A missing bias in a mixed
-    group contributes zeros, matching the historical ``call_module`` path;
-    the functional matcher never mixes bias presence (it declines instead).
+    group contributes zeros, matching the historical ``call_module`` path.
+    The functional and cross-spelling matchers apply the same rule
+    (MKT-1323): ``F.linear(x, w, None)`` equals ``F.linear(x, w, 0)``, so a
+    zero-filled bias block is exact and one fused bias serves every sibling.
     """
     has_any_bias = any(bias is not None for bias in biases)
     fused_lin = nn.Linear(in_features, total_out, bias=has_any_bias, dtype=dtype, device=device)
@@ -116,6 +118,33 @@ def _tensor_arg(
     )
 
 
+def _weight_problem(weight: torch.Tensor) -> str | None:
+    """Decline reason for a linear weight tensor, or ``None`` if usable."""
+    if weight.is_meta:
+        return "weight tensor is a meta tensor with no concrete storage"
+    if weight.is_sparse:
+        return "weight tensor is sparse (expected a dense 2D weight)"
+    if weight.ndim != 2:
+        return f"weight is not 2D [out, in] (shape {tuple(weight.shape)})"
+    if weight.shape[0] == 0 or weight.shape[1] == 0:
+        return f"weight has a degenerate shape {tuple(weight.shape)}"
+    return None
+
+
+def _bias_problem(bias: torch.Tensor, weight: torch.Tensor) -> str | None:
+    """Decline reason for a linear bias tensor, or ``None`` if usable."""
+    if bias.is_meta:
+        return "bias tensor is a meta tensor with no concrete storage"
+    if bias.is_sparse:
+        return "bias tensor is sparse (expected a dense 1D bias)"
+    if bias.ndim != 1 or bias.shape[0] != weight.shape[0]:
+        return (
+            f"bias shape mismatch: bias shape {tuple(bias.shape)} "
+            f"vs weight out_features {int(weight.shape[0])}"
+        )
+    return None
+
+
 def _parse_functional_linear(
     gm: fx.GraphModule, node: fx.Node
 ) -> tuple[dict[str, Any] | None, str | None]:
@@ -130,57 +159,147 @@ def _parse_functional_linear(
     weight, weight_key, err = _tensor_arg(gm, node.args[1], "weight")
     if err is not None or weight is None or weight_key is None:
         return None, err or "unsupported weight form"
-    if weight.is_meta:
-        return None, "weight tensor is a meta tensor with no concrete storage"
-    if weight.is_sparse:
-        return None, "weight tensor is sparse (expected a dense 2D weight)"
-    if weight.ndim != 2:
-        return None, f"weight is not 2D [out, in] (shape {tuple(weight.shape)})"
-    if weight.shape[0] == 0 or weight.shape[1] == 0:
-        return None, f"weight has a degenerate shape {tuple(weight.shape)}"
+    problem = _weight_problem(weight)
+    if problem is not None:
+        return None, problem
     bias_arg = node.args[2] if len(node.args) == 3 else node.kwargs.get("bias")
     bias: torch.Tensor | None = None
     if bias_arg is not None:
         bias_tensor, _bias_key, err = _tensor_arg(gm, bias_arg, "bias")
         if err is not None or bias_tensor is None:
             return None, err or "unsupported bias form"
-        if bias_tensor.is_meta:
-            return None, "bias tensor is a meta tensor with no concrete storage"
-        if bias_tensor.is_sparse:
-            return None, "bias tensor is sparse (expected a dense 1D bias)"
-        if bias_tensor.ndim != 1 or bias_tensor.shape[0] != weight.shape[0]:
-            return None, (
-                f"bias shape mismatch: bias shape {tuple(bias_tensor.shape)} "
-                f"vs weight out_features {int(weight.shape[0])}"
-            )
+        problem = _bias_problem(bias_tensor, weight)
+        if problem is not None:
+            return None, problem
         bias = bias_tensor
     return {"weight": weight, "weight_key": weight_key, "bias": bias}, None
 
 
-def _functional_sibling_is_protected(node: fx.Node, patterns: Sequence[str]) -> bool:
-    """True when a functional sibling's weight/bias path is precision-locked.
+def _stack_candidate_names(stack: Any) -> list[str]:
+    """Candidate module names carried by a ``nn_module_stack`` meta value.
 
-    The lock is name-based (MKT-230): for the functional form the names the
-    planner can match are the ``get_attr`` targets (``gate_proj.weight``),
-    which contain the owning module's path as a substring.
+    Two spellings occur on real graphs: FX symbolic tracing records
+    ``OrderedDict({path: (path, module_type)})`` while ``torch.export``
+    records ``{f"L__self__{path}": (path, "qualname.ModuleType")}`` (with
+    ``""`` for the root module). The dict keys and the first element of each
+    tuple value are module paths in both forms, so both are candidates. The
+    class element is deliberately excluded so a protection pattern cannot
+    match a class name (e.g. ``Head``) for a module whose path is
+    unprotected. List/tuple stacks and plain-string values (hand-built
+    graphs) are handled the same way, and every candidate is stringified.
+    """
+    names: list[str] = []
+
+    def _add(value: Any) -> None:
+        text = str(value)
+        if text and text not in names:
+            names.append(text)
+
+    def _add_value(value: Any) -> None:
+        if isinstance(value, (tuple, list)):
+            if value:
+                _add(value[0])
+        elif isinstance(value, str):
+            _add(value)
+
+    if isinstance(stack, dict):
+        for key, value in stack.items():
+            _add(key)
+            _add_value(value)
+    elif isinstance(stack, (tuple, list)):
+        for item in stack:
+            if isinstance(item, (tuple, list)):
+                _add_value(item)
+            elif isinstance(item, str):
+                _add(item)
+    elif stack is not None:
+        _add(stack)
+    return names
+
+
+def _sibling_is_protected(node: fx.Node, patterns: Sequence[str]) -> bool:
+    """True when a sibling is precision-locked under any name it carries.
+
+    The lock is name-based (MKT-230). For ``call_module`` the name is the
+    target path; for the functional form the planner-matchable names are the
+    ``get_attr`` targets (``gate_proj.weight``), which contain the owning
+    module's path as a substring. Both spellings also consult
+    ``orig_module_name`` and the ``nn_module_stack`` meta (MKT-1323): a
+    decomposed sibling may carry its owning module only there, with direct
+    tensor weights and no ``get_attr`` path at all.
     """
     if not patterns:
         return False
     names: list[str] = []
-    candidates: list[Any] = []
-    if len(node.args) > 1:
-        candidates.append(node.args[1])
-    if len(node.args) > 2:
-        candidates.append(node.args[2])
-    if "bias" in node.kwargs:
-        candidates.append(node.kwargs["bias"])
-    for cand in candidates:
-        if isinstance(cand, fx.Node) and cand.op == "get_attr":
-            names.append(str(cand.target))
+    if node.op == "call_module":
+        names.append(str(node.target))
+    else:
+        candidates: list[Any] = []
+        if len(node.args) > 1:
+            candidates.append(node.args[1])
+        if len(node.args) > 2:
+            candidates.append(node.args[2])
+        if "bias" in node.kwargs:
+            candidates.append(node.kwargs["bias"])
+        for cand in candidates:
+            if isinstance(cand, fx.Node) and cand.op == "get_attr":
+                names.append(str(cand.target))
     orig = node.meta.get("orig_module_name")
     if orig is not None:
         names.append(str(orig))
+    names.extend(_stack_candidate_names(node.meta.get("nn_module_stack")))
     return any(is_protected_module(name, patterns) for name in names)
+
+
+def _validate_sibling_group(parsed: Sequence[dict[str, Any]]) -> str | None:
+    """Cross-sibling compatibility for parsed functional/mixed groups.
+
+    Returns a decline reason, or ``None`` when the group may fuse. Bias
+    *presence* is not a compatibility axis (MKT-1323): a missing bias
+    zero-fills in the fused module, matching the historical ``call_module``
+    path, so only a present bias with a mismatched dtype/device declines.
+    """
+    weight_keys = [info["weight_key"] for info in parsed]
+    weight_ids = [id(info["weight"]) for info in parsed]
+    if len(set(weight_keys)) != len(weight_keys) or len(set(weight_ids)) != len(weight_ids):
+        return "siblings must have distinct weight tensors (shared weight)"
+    in_features_list = [int(info["weight"].shape[1]) for info in parsed]
+    if len(set(in_features_list)) != 1:
+        return f"in_features mismatch: {in_features_list}"
+    dtype = parsed[0]["weight"].dtype
+    device = parsed[0]["weight"].device
+    if not all(info["weight"].dtype == dtype for info in parsed):
+        return f"weight dtype mismatch: {[str(info['weight'].dtype) for info in parsed]}"
+    if not all(info["weight"].device == device for info in parsed):
+        return f"weight device mismatch: {[str(info['weight'].device) for info in parsed]}"
+    for info in parsed:
+        bias = info["bias"]
+        if bias is not None and (bias.dtype != dtype or bias.device != device):
+            return "bias dtype/device mismatch with the sibling weights"
+    return None
+
+
+def _module_linear_descriptor(
+    mod: nn.Linear, node: fx.Node
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Descriptor for a ``call_module`` sibling in a cross-spelling group."""
+    weight = mod.weight
+    if not isinstance(weight, torch.Tensor):
+        return None, "unsupported weight form: module weight is not a tensor"
+    problem = _weight_problem(weight)
+    if problem is not None:
+        return None, problem
+    bias = mod.bias
+    if bias is not None:
+        if not isinstance(bias, torch.Tensor):
+            return None, "unsupported bias form: module bias is not a tensor"
+        problem = _bias_problem(bias, weight)
+        if problem is not None:
+            return None, problem
+    return (
+        {"weight": weight, "weight_key": ("call_module", str(node.target)), "bias": bias},
+        None,
+    )
 
 
 def fuse_horizontal_linears(
@@ -190,49 +309,208 @@ def fuse_horizontal_linears(
 ) -> list[RewriteEvent]:
     """Fuse 2+ sibling `nn.Linear` ops sharing the same input tensor into one GEMM + `torch.split`.
 
-    Two sibling spellings are matched, in this order so rewrite keys for the
-    historical spelling do not shift: ``call_module`` nodes targeting an
-    exact ``nn.Linear`` (mixed bias presence zero-fills, as before), and
+    Siblings are grouped by their single input FX node across spellings
+    (MKT-1323): ``call_module`` nodes targeting an exact ``nn.Linear``,
     ``call_function`` ``F.linear``/``aten.linear`` nodes as emitted by the
-    trace-auto and export frontends when a block is decomposed (MKT-1319).
-    The functional matcher is stricter: bias must be present on every
-    sibling or on none. A functional group that cannot fuse is left
+    trace-auto and export frontends when a block is decomposed (MKT-1319),
+    and cross-spelling mixtures of the two. A mixed group needs only 2+
+    siblings in total (at least one per spelling by construction); its
+    members must still agree on in-features, weight dtype/device, and
+    distinct weight tensors -- the same tensor reached through both
+    spellings (module weight vs ``get_attr`` vs direct tensor) declines.
+
+    Bias presence is unified across spellings: a sibling without a bias
+    contributes a zero block when any sibling has one, exactly as the
+    historical ``call_module`` path always did (``F.linear(x, w, None)``
+    equals ``F.linear(x, w, 0)``); a present bias with a mismatched
+    dtype/device still declines.
+
+    Processing order preserves the historical rewrite keys: effective
+    ``call_module``-only groups first (in their original group order,
+    silent skips included), then effective functional-only groups, then
+    mixed groups. Functional and mixed groups validate every sibling
+    before allocating a rewrite key or building anything, so declines
+    consume no key. A functional or mixed group that cannot fuse is left
     unchanged and reported as a ``sibling_linear_fusion_declined`` event
     carrying the reason -- never a silent skip.
 
-    A sibling whose module path matches ``protected_module_patterns`` is never
-    merged (MKT-230): the fused module's generated name matches no protection
-    pattern, so the name-based precision lock would silently stop applying to
-    its weights and the planner could plan INT8 for FP32/FP16/BF16-only heads.
+    A sibling whose module path matches ``protected_module_patterns`` is
+    never merged (MKT-230): the fused module's generated name matches no
+    protection pattern, so the name-based precision lock would silently stop
+    applying to its weights and the planner could plan INT8 for
+    FP32/FP16/BF16-only heads. Protection consults the ``call_module``
+    target, ``get_attr`` paths, ``orig_module_name``, and the
+    ``nn_module_stack`` meta for both spellings.
     """
     events: list[RewriteEvent] = []
     fused_any = False
     modules = dict(gm.named_modules())
     existing_names = {name for name, _ in gm.named_modules()}
+    fuse_idx = 0
+    # Sibling -> split chunk replacements made by earlier groups, so a later
+    # group whose shared input was itself a fused sibling reads the chunk
+    # (as the graph does after ``replace_all_uses_with``), not the dead node.
+    replacements: dict[fx.Node, fx.Node] = {}
 
-    # Group Linear call_module nodes by their single input FX node
-    groups: dict[fx.Node, list[fx.Node]] = defaultdict(list)
-    for node in gm.graph.nodes:
+    def _resolve(node: fx.Node) -> fx.Node:
+        seen: set[fx.Node] = set()
+        while node in replacements and node not in seen:
+            seen.add(node)
+            node = replacements[node]
+        return node
+
+    def _record_decline(
+        siblings_: list[fx.Node], reason: str, *, functional: bool
+    ) -> None:
+        kind = "F.linear" if functional else "linear"
+        events.append(
+            RewriteEvent(
+                phase="horizontal_fusion",
+                rule_name="sibling_linear_fusion_declined",
+                description=(
+                    f"Declined horizontal fusion of {len(siblings_)} {kind} "
+                    f"sibling(s) {[s.name for s in siblings_]}: {reason}; graph unchanged"
+                ),
+                target_nodes=tuple(s.name for s in siblings_),
+            )
+        )
+
+    def _emit_fusion(
+        src_node: fx.Node,
+        fuseable: list[fx.Node],
+        *,
+        key: str,
+        in_f: int,
+        split_sizes: list[int],
+        weights: Sequence[torch.Tensor],
+        biases: Sequence[torch.Tensor | None],
+        dtype: torch.dtype,
+        device: torch.device,
+        labels: list[str],
+        phrase: str,
+    ) -> None:
+        nonlocal fuse_idx, fused_any
+        total_out = sum(split_sizes)
+        fused_lin = _make_fused_linear(
+            in_features=in_f,
+            total_out=total_out,
+            dtype=dtype,
+            device=device,
+            weights=weights,
+            biases=biases,
+        )
+        while f"fused_horizontal_linear_{fuse_idx}" in existing_names or hasattr(
+            gm, f"fused_horizontal_linear_{fuse_idx}"
+        ):
+            fuse_idx += 1
+        fused_name = f"fused_horizontal_linear_{fuse_idx}"
+        existing_names.add(fused_name)
+        gm.add_submodule(fused_name, fused_lin)
+
+        carried = tuple(
+            lineage
+            for lineage in (s.meta.get("markat_lineage") for s in fuseable)
+            if lineage is not None
+        )
+        # Insert fused call right before the earliest sibling in topological order
+        anchor = fuseable[0]
+        with gm.graph.inserting_before(anchor):
+            fused_call = gm.graph.call_module(fused_name, (_resolve(src_node),))
+            split_call = gm.graph.call_function(torch.split, (fused_call, split_sizes), {"dim": -1})
+            for idx, sib in enumerate(fuseable):
+                chunk_node = gm.graph.call_function(operator.getitem, (split_call, idx))
+                chunk_node.meta.update(sib.meta)
+                sib.replace_all_uses_with(chunk_node)
+                replacements[sib] = chunk_node
+
+        events.append(
+            RewriteEvent(
+                phase="horizontal_fusion",
+                rule_name="sibling_linear_fusion",
+                description=(
+                    f"Fused {len(fuseable)} {phrase} ({labels}) -> "
+                    f"{fused_name} ({in_f} -> {total_out})"
+                ),
+                rewrite_id=key,
+                target_nodes=(fused_call.name,),
+                carried_lineage=carried,
+            )
+        )
+        fused_any = True
+
+    # Snapshot the unified sibling groups before any rewrite: one group per
+    # shared input node, members in graph order across both spellings.
+    # Dead-code cleanup stays deferred to the single pass at the end, so a
+    # weight reached through both spellings still resolves while later
+    # groups are validated.
+    graph_nodes = list(gm.graph.nodes)
+    position = {node: idx for idx, node in enumerate(graph_nodes)}
+    unified_groups: dict[fx.Node, list[fx.Node]] = defaultdict(list)
+    for node in graph_nodes:
         if node.op == "call_module" and len(node.args) == 1 and isinstance(node.args[0], fx.Node):
             mod = modules.get(str(node.target))
             if type(mod) is nn.Linear:
-                groups[node.args[0]].append(node)
+                unified_groups[node.args[0]].append(node)
+        elif (
+            node.op == "call_function"
+            and node.target in _LINEAR_FUNCTION_TARGETS
+            and node.args
+            and isinstance(node.args[0], fx.Node)
+        ):
+            unified_groups[node.args[0]].append(node)
 
-    fuse_idx = 0
-    for src_node, siblings in groups.items():
+    protected_reason = (
+        "protected sibling(s) excluded by protected_module_patterns; "
+        "fewer than 2 fuseable siblings remain"
+    )
+    records: list[dict[str, Any]] = []
+    for src_node, siblings in unified_groups.items():
         if len(siblings) < 2:
             continue
-        # Precision-locked members are excluded before any fusion decision:
-        # their weights must stay under module paths the planner still
-        # protects. The list preserves graph order, so [0] below remains the
-        # topologically earliest fuseable sibling.
         fuseable = [
-            sib
-            for sib in siblings
-            if not is_protected_module(str(sib.target), protected_module_patterns)
+            sib for sib in siblings if not _sibling_is_protected(sib, protected_module_patterns)
         ]
-        if len(fuseable) < 2:
+        module_positions = [position[s] for s in siblings if s.op == "call_module"]
+        functional_positions = [position[s] for s in siblings if s.op == "call_function"]
+        if len(fuseable) >= 2:
+            fuse_spellings = {s.op for s in fuseable}
+            if fuse_spellings == {"call_module"}:
+                category, order = "module", min(module_positions)
+            elif fuse_spellings == {"call_function"}:
+                category, order = "functional", min(functional_positions)
+            else:
+                category = "mixed"
+                order = min(position[s] for s in siblings)
+        elif module_positions and functional_positions:
+            category = "mixed"
+            order = min(position[s] for s in siblings)
+        elif functional_positions:
+            category, order = "functional", min(functional_positions)
+        else:
+            # call_module-only group with <2 fuseable siblings: the
+            # historical silent skip (no decline event, no key consumed).
             continue
+        records.append(
+            {
+                "category": category,
+                "order": order,
+                "src": src_node,
+                "siblings": siblings,
+                "fuseable": fuseable,
+            }
+        )
+
+    def _records(category: str) -> list[dict[str, Any]]:
+        return sorted(
+            (r for r in records if r["category"] == category), key=lambda r: r["order"]
+        )
+
+    # Effective call_module-only groups: the historical path, unchanged
+    # (silent protected/incompatibility skips, key allocated before the
+    # skip_rewrites check).
+    for rec in _records("module"):
+        src_node = rec["src"]
+        fuseable = rec["fuseable"]
         lin_mods = [modules[str(s.target)] for s in fuseable]
         assert all(isinstance(m, nn.Linear) for m in lin_mods)
 
@@ -245,100 +523,28 @@ def fuse_horizontal_linears(
         key = next_rewrite_key(gm, "horizontal_fusion", "sibling_linear_fusion")
         if skip_rewrites and key in skip_rewrites:
             continue
-        carried = tuple(
-            lineage
-            for lineage in (s.meta.get("markat_lineage") for s in fuseable)
-            if lineage is not None
-        )
-
-        split_sizes = [m.out_features for m in lin_mods]
-        total_out = sum(split_sizes)
-
-        fused_lin = _make_fused_linear(
-            in_features=in_f,
-            total_out=total_out,
-            dtype=dtype,
-            device=device,
+        _emit_fusion(
+            src_node,
+            fuseable,
+            key=key,
+            in_f=in_f,
+            split_sizes=[m.out_features for m in lin_mods],
             weights=[m.weight for m in lin_mods],
             biases=[m.bias for m in lin_mods],
+            dtype=dtype,
+            device=device,
+            labels=[str(s.target) for s in fuseable],
+            phrase="parallel Linear projections",
         )
 
-        while f"fused_horizontal_linear_{fuse_idx}" in existing_names or hasattr(
-            gm, f"fused_horizontal_linear_{fuse_idx}"
-        ):
-            fuse_idx += 1
-        fused_name = f"fused_horizontal_linear_{fuse_idx}"
-        existing_names.add(fused_name)
-        gm.add_submodule(fused_name, fused_lin)
-
-        # Insert fused call right before the earliest sibling in topological order
-        anchor = fuseable[0]
-        with gm.graph.inserting_before(anchor):
-            fused_call = gm.graph.call_module(fused_name, (src_node,))
-            split_call = gm.graph.call_function(torch.split, (fused_call, split_sizes), {"dim": -1})
-            for idx, sib in enumerate(fuseable):
-                chunk_node = gm.graph.call_function(operator.getitem, (split_call, idx))
-                chunk_node.meta.update(sib.meta)
-                sib.replace_all_uses_with(chunk_node)
-
-        events.append(
-            RewriteEvent(
-                phase="horizontal_fusion",
-                rule_name="sibling_linear_fusion",
-                description=(
-                    f"Fused {len(fuseable)} parallel Linear projections "
-                    f"({[str(s.target) for s in fuseable]}) -> {fused_name} ({in_f} -> {total_out})"
-                ),
-                rewrite_id=key,
-                target_nodes=(fused_call.name,),
-                carried_lineage=carried,
-            )
-        )
-        fused_any = True
-
-    # Functional siblings (MKT-1319): F.linear / aten.linear call_function
-    # nodes sharing one input, as the trace-auto and export frontends emit
-    # for decomposed blocks (e.g. SwiGLU gate/up). Grouping is computed
-    # after the call_module loop so the two spellings never claim the same
-    # node, and dead-code cleanup is deferred to the single pass below so a
-    # weight reached through both spellings still resolves here.
-    def _record_decline(siblings_: list[fx.Node], reason: str) -> None:
-        events.append(
-            RewriteEvent(
-                phase="horizontal_fusion",
-                rule_name="sibling_linear_fusion_declined",
-                description=(
-                    f"Declined horizontal fusion of {len(siblings_)} F.linear "
-                    f"sibling(s) {[s.name for s in siblings_]}: {reason}; graph unchanged"
-                ),
-                target_nodes=tuple(s.name for s in siblings_),
-            )
-        )
-
-    functional_groups: dict[fx.Node, list[fx.Node]] = defaultdict(list)
-    for node in gm.graph.nodes:
-        if (
-            node.op == "call_function"
-            and node.target in _LINEAR_FUNCTION_TARGETS
-            and node.args
-            and isinstance(node.args[0], fx.Node)
-        ):
-            functional_groups[node.args[0]].append(node)
-
-    for src_node, siblings in functional_groups.items():
-        if len(siblings) < 2:
-            continue
-        fuseable = [
-            sib
-            for sib in siblings
-            if not _functional_sibling_is_protected(sib, protected_module_patterns)
-        ]
+    # Effective functional-only groups (MKT-1319): validated as a whole
+    # before a key is allocated; declines are recorded, never silent.
+    for rec in _records("functional"):
+        src_node = rec["src"]
+        siblings = rec["siblings"]
+        fuseable = rec["fuseable"]
         if len(fuseable) < 2:
-            _record_decline(
-                siblings,
-                "protected sibling(s) excluded by protected_module_patterns; "
-                "fewer than 2 fuseable siblings remain",
-            )
+            _record_decline(siblings, protected_reason, functional=True)
             continue
         parsed: list[dict[str, Any]] = []
         decline_reason: str | None = None
@@ -349,92 +555,72 @@ def fuse_horizontal_linears(
                 break
             parsed.append(info)
         if decline_reason is None:
-            weight_keys = [info["weight_key"] for info in parsed]
-            weight_ids = [id(info["weight"]) for info in parsed]
-            if len(set(weight_keys)) != len(weight_keys) or len(set(weight_ids)) != len(weight_ids):
-                decline_reason = "siblings must have distinct weight tensors (shared weight)"
-        if decline_reason is None:
-            in_features_list = [int(info["weight"].shape[1]) for info in parsed]
-            if len(set(in_features_list)) != 1:
-                decline_reason = f"in_features mismatch: {in_features_list}"
-        if decline_reason is None:
-            dtype = parsed[0]["weight"].dtype
-            device = parsed[0]["weight"].device
-            if not all(info["weight"].dtype == dtype for info in parsed):
-                decline_reason = (
-                    f"weight dtype mismatch: {[str(info['weight'].dtype) for info in parsed]}"
-                )
-            elif not all(info["weight"].device == device for info in parsed):
-                decline_reason = (
-                    f"weight device mismatch: {[str(info['weight'].device) for info in parsed]}"
-                )
-        if decline_reason is None:
-            bias_presence = [info["bias"] is not None for info in parsed]
-            if any(bias_presence) and not all(bias_presence):
-                decline_reason = (
-                    f"bias presence mismatch: {[bool(p) for p in bias_presence]} "
-                    "(expected bias on every sibling or none)"
-                )
-            elif all(bias_presence) and parsed:
-                if not all(
-                    info["bias"].dtype == dtype and info["bias"].device == device
-                    for info in parsed
-                ):
-                    decline_reason = "bias dtype/device mismatch with the sibling weights"
+            decline_reason = _validate_sibling_group(parsed)
         if decline_reason is not None:
-            _record_decline(fuseable, decline_reason)
+            _record_decline(fuseable, decline_reason, functional=True)
             continue
 
         key = next_rewrite_key(gm, "horizontal_fusion", "sibling_linear_fusion")
         if skip_rewrites and key in skip_rewrites:
             continue
-        carried = tuple(
-            lineage
-            for lineage in (s.meta.get("markat_lineage") for s in fuseable)
-            if lineage is not None
-        )
-        in_f = int(parsed[0]["weight"].shape[1])
-        split_sizes = [int(info["weight"].shape[0]) for info in parsed]
-        total_out = sum(split_sizes)
-        fused_lin = _make_fused_linear(
-            in_features=in_f,
-            total_out=total_out,
-            dtype=dtype,
-            device=device,
+        _emit_fusion(
+            src_node,
+            fuseable,
+            key=key,
+            in_f=int(parsed[0]["weight"].shape[1]),
+            split_sizes=[int(info["weight"].shape[0]) for info in parsed],
             weights=[info["weight"] for info in parsed],
             biases=[info["bias"] for info in parsed],
+            dtype=parsed[0]["weight"].dtype,
+            device=parsed[0]["weight"].device,
+            labels=[s.name for s in fuseable],
+            phrase="parallel F.linear projections",
         )
-        while f"fused_horizontal_linear_{fuse_idx}" in existing_names or hasattr(
-            gm, f"fused_horizontal_linear_{fuse_idx}"
-        ):
-            fuse_idx += 1
-        fused_name = f"fused_horizontal_linear_{fuse_idx}"
-        existing_names.add(fused_name)
-        gm.add_submodule(fused_name, fused_lin)
 
-        anchor = fuseable[0]
-        with gm.graph.inserting_before(anchor):
-            fused_call = gm.graph.call_module(fused_name, (src_node,))
-            split_call = gm.graph.call_function(torch.split, (fused_call, split_sizes), {"dim": -1})
-            for idx, sib in enumerate(fuseable):
-                chunk_node = gm.graph.call_function(operator.getitem, (split_call, idx))
-                chunk_node.meta.update(sib.meta)
-                sib.replace_all_uses_with(chunk_node)
+    # Cross-spelling groups (MKT-1323): same validation as the functional
+    # path, with call_module siblings described by their module weights.
+    for rec in _records("mixed"):
+        src_node = rec["src"]
+        siblings = rec["siblings"]
+        fuseable = rec["fuseable"]
+        if len(fuseable) < 2:
+            _record_decline(siblings, protected_reason, functional=False)
+            continue
+        parsed: list[dict[str, Any]] = []
+        decline_reason: str | None = None
+        for sib in fuseable:
+            if sib.op == "call_module":
+                info, err = _module_linear_descriptor(modules[str(sib.target)], sib)
+            else:
+                info, err = _parse_functional_linear(gm, sib)
+            if err is not None or info is None:
+                decline_reason = f"{err or 'unsupported weight form'} (node {sib.name})"
+                break
+            parsed.append(info)
+        if decline_reason is None:
+            decline_reason = _validate_sibling_group(parsed)
+        if decline_reason is not None:
+            _record_decline(fuseable, decline_reason, functional=False)
+            continue
 
-        events.append(
-            RewriteEvent(
-                phase="horizontal_fusion",
-                rule_name="sibling_linear_fusion",
-                description=(
-                    f"Fused {len(fuseable)} parallel F.linear projections "
-                    f"({[s.name for s in fuseable]}) -> {fused_name} ({in_f} -> {total_out})"
-                ),
-                rewrite_id=key,
-                target_nodes=(fused_call.name,),
-                carried_lineage=carried,
-            )
+        key = next_rewrite_key(gm, "horizontal_fusion", "sibling_linear_fusion")
+        if skip_rewrites and key in skip_rewrites:
+            continue
+        _emit_fusion(
+            src_node,
+            fuseable,
+            key=key,
+            in_f=int(parsed[0]["weight"].shape[1]),
+            split_sizes=[int(info["weight"].shape[0]) for info in parsed],
+            weights=[info["weight"] for info in parsed],
+            biases=[info["bias"] for info in parsed],
+            dtype=parsed[0]["weight"].dtype,
+            device=parsed[0]["weight"].device,
+            labels=[
+                str(s.target) if s.op == "call_module" else s.name for s in fuseable
+            ],
+            phrase="parallel Linear projections",
         )
-        fused_any = True
 
     if fused_any:
         gm.graph.eliminate_dead_code()
