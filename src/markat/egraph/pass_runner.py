@@ -599,6 +599,21 @@ def resynthesize_linear_modules(
             return "permute"
         return None
 
+    def _transform_base_is_get_attr(node_: Any) -> bool:
+        """True when a transform node's operand is a ``get_attr`` node.
+
+        A transform of a computed or placeholder tensor (the attention
+        ``mm(q, t(computed_k))`` spelling) is not a static-weight linear
+        candidate at all, matching the computed-operand silence of the
+        legacy mm branch.
+        """
+        if _transform_kind(node_) is None or not isinstance(node_, fx.Node):
+            return False
+        if len(node_.args) < 1:
+            return False
+        base = node_.args[0]
+        return isinstance(base, fx.Node) and base.op == "get_attr"
+
     def _is_new_class_node(node_: fx.Node) -> bool:
         if _is_addmm_node(node_):
             return True
@@ -607,7 +622,7 @@ def resynthesize_linear_modules(
         ):
             if node_.target in aten_mm_targets:
                 return True
-            return len(node_.args) == 2 and _transform_kind(node_.args[1]) is not None
+            return len(node_.args) == 2 and _transform_base_is_get_attr(node_.args[1])
         return False
 
     def _resolve_mat2_weight(
@@ -880,18 +895,20 @@ def resynthesize_linear_modules(
         elif node.op == "call_function" and node.target in (
             legacy_mm_targets + aten_mm_targets
         ):
-            # New-class mm/matmul: aten targets, or a t/permute weight on a
-            # legacy target. Other mm nodes (attention scores etc.) are
-            # not linear candidates and stay silent.
+            # New-class mm/matmul: aten targets, or a t/permute-of-get_attr
+            # weight on a legacy target. Other mm nodes stay silent:
+            # computed/placeholder weight operands, and transforms of
+            # computed tensors (the attention mm(q, t(computed_k))
+            # spelling), are not linear candidates and record no decline.
             if len(node.args) != 2:
-                if len(node.args) >= 2 and _transform_kind(node.args[1]) is not None:
+                if len(node.args) >= 2 and _transform_base_is_get_attr(node.args[1]):
                     _record_decline(
                         node,
                         f"unsupported argument count {len(node.args)} (expected input, weight)",
                     )
                 continue
             cand_x_new, cand_w_new = node.args
-            is_candidate = _transform_kind(cand_w_new) is not None or (
+            is_candidate = _transform_base_is_get_attr(cand_w_new) or (
                 node.target in aten_mm_targets
                 and isinstance(cand_w_new, fx.Node)
                 and cand_w_new.op == "get_attr"
@@ -994,7 +1011,15 @@ def resynthesize_linear_modules(
         # live attribute to the rebuilt Linear's parameters. Exclude the
         # weight/bias ``get_attr`` nodes solely consumed by this call since
         # replacing ``target_replace_node`` makes them dead immediately.
-        consumed_nodes = {node, target_replace_node} | set(transform_nodes)
+        # A transform node counts as consumed only when this call is its
+        # sole remaining user (through the node / bias-add being replaced);
+        # a shared transform keeps the base get_attr live, so the owned
+        # module name must not be rebound below (MKT-1330 fix round 1).
+        consumed_nodes = {node, target_replace_node} | {
+            transform
+            for transform in transform_nodes
+            if set(transform.users.keys()) <= {node, target_replace_node}
+        }
         solely_consumed_attrs = {
             attr
             for attr in (w_node, b_node)

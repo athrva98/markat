@@ -1159,6 +1159,78 @@ def test_resynthesize_addmm_result_survives_deepcopy_and_state_dict_roundtrip() 
     gm.graph.lint()
 
 
+def test_resynthesize_addmm_shared_transform_does_not_rebind_owner() -> None:
+    # MKT-1330 fix round 1: a t()/permute() node shared with a non-linear
+    # user keeps the base gate.weight get_attr live, so the owning module
+    # must not be rebound — the rebuilt Linear takes a fresh name instead.
+    torch.manual_seed(1342)
+    root = nn.Module()
+    root.gate = nn.Linear(8, 16)
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    w_node = graph.get_attr("gate.weight")
+    t_node = graph.call_function(torch.ops.aten.t.default, (w_node,))
+    addmm_out = graph.call_function(
+        torch.ops.aten.addmm.default, (graph.get_attr("gate.bias"), x, t_node)
+    )
+    sum_out = graph.call_function(torch.sum, (t_node,))
+    graph.output((addmm_out, sum_out))
+    gm = fx.GraphModule(root, graph)
+    original_gate = gm.gate
+    original_weight = gm.gate.weight.detach().clone()
+    sample = torch.randn(4, 8)
+    with torch.no_grad():
+        ref_addmm, ref_sum = gm(sample)
+
+    assert resynthesize_linear_modules(gm) == 1
+
+    # The owning module object and its parameter identity are preserved.
+    assert gm.get_submodule("gate") is original_gate
+    assert torch.equal(gm.gate.weight.detach(), original_weight)
+    assert "gate.weight" in gm.state_dict()
+    # The rebuilt Linear took the fresh name, never rebinding "gate".
+    targets = [str(n.target) for n in gm.graph.nodes if n.op == "call_module"]
+    assert targets == ["gate_0"]
+    assert "gate_0.weight" in gm.state_dict()
+    gm.graph.lint()
+    with torch.no_grad():
+        out_addmm, out_sum = gm(sample)
+    assert float((out_addmm - ref_addmm).abs().max()) <= 1e-6
+    assert float((out_sum - ref_sum).abs().max()) <= 1e-6
+
+
+def test_resynthesize_mm_transform_of_computed_stays_silent() -> None:
+    # An attention-spelling mm over a transformed computed tensor
+    # (mm(q, t(computed_k))) is not a linear candidate: no conversion and
+    # no decline event, for both aten and legacy mm targets.
+    for target in (torch.ops.aten.mm.default, torch.mm):
+        root = nn.Module()
+        root.wg = nn.Parameter(torch.randn(16, 8))
+        graph = fx.Graph()
+        q = graph.placeholder("q")
+        computed_k = graph.call_function(
+            torch.ops.aten.unsqueeze.default, (graph.placeholder("k"), 0)
+        )
+        t_node = graph.call_function(torch.ops.aten.t.default, (computed_k,))
+        graph.output(graph.call_function(target, (q, t_node)))
+        gm = fx.GraphModule(root, graph)
+
+        declines: list[Any] = []
+        assert resynthesize_linear_modules(gm, declines=declines) == 0
+        assert declines == []
+
+    # A malformed transform node with no operand is likewise silent.
+    root = nn.Module()
+    graph = fx.Graph()
+    q = graph.placeholder("q")
+    empty_t = graph.call_function(torch.ops.aten.t.default, ())
+    graph.output(graph.call_function(torch.ops.aten.mm.default, (q, empty_t)))
+    gm = fx.GraphModule(root, graph)
+    declines = []
+    assert resynthesize_linear_modules(gm, declines=declines) == 0
+    assert declines == []
+
+
 def test_cleanup_removes_an_unreferenced_nested_subtree() -> None:
     root = nn.Module()
     root.parent = nn.Module()
