@@ -295,6 +295,19 @@ All notable changes to Markat are documented here. This project follows
   sequential form, matching torch. The guard mirrors in both e-graph engines
   and only applies when both constant scalar values are known; ordinary
   constants still reassociate.
+- MKT-1309 slice A: `mul_const_assoc` also refuses a folded constant product
+  that is nonzero-subnormal in the target dtype (below its smallest normal:
+  float16/bfloat16/float32/float64 and both float8 formats are tabulated).
+  `(x * 1e-22) * 1e-22` at `x = 1e30` previously reassociated to `x * 1e-44`
+  in float32, which keeps only about three mantissa bits and differed from
+  sequential eager by 1.91% relative; it now keeps the sequential form. A
+  nonzero operand that is itself subnormal in the target dtype, or beyond
+  the dtype's largest finite value, likewise refuses (measured bfloat16
+  `(x * 1e-40) * 1e35` vs `x * 1e-5`: 9.1% relative at `x = 1e20`). Products
+  exactly at the smallest normal and ordinary constants still reassociate.
+  The guard mirrors in both e-graph engines; `div_const_to_mul_recip` and
+  tensor-constant folding are audited in the ticket for follow-up slices
+  and are unchanged here.
 - MKT-239: ConvNeXt-Tiny no longer exports a 2x-slower ORT-CPU artifact
   after simplification (measured baseline 34.5 ms -> simplified 67.9 ms at
   114.8 MB -> 30.2 MB; reproduction on the MKT-401 host protocol measured

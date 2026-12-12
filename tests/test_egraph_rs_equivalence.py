@@ -884,6 +884,38 @@ def mul_const_assoc_refuses_underflowing_product_to_zero(eg: Any) -> None:
 
 
 @scenario(["mul_const_assoc"])
+def mul_const_assoc_refuses_subnormal_product(eg: Any) -> None:
+    # MKT-1309: 1e-22 * 1e-22 = 1e-44 is nonzero-subnormal in float32.
+    x = _leaf(eg, "x", (4, 8))
+    c1 = _scalar(eg, 1e-22)
+    c2 = _scalar(eg, 1e-22)
+    inner = eg.add(ENode("mul", (x, c1)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+    eg.add(ENode("mul", (inner, c2)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+
+
+@scenario(["mul_const_assoc"])
+def mul_const_assoc_fires_at_smallest_normal_product(eg: Any) -> None:
+    # MKT-1309 boundary: 2^-63 * 2^-63 = 2^-126 is exactly the float32
+    # smallest normal, so the fold still fires in both engines.
+    x = _leaf(eg, "x", (4, 8))
+    c1 = _scalar(eg, 2.0**-63)
+    c2 = _scalar(eg, 2.0**-63)
+    inner = eg.add(ENode("mul", (x, c1)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+    eg.add(ENode("mul", (inner, c2)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+
+
+@scenario(["mul_const_assoc"])
+def mul_const_assoc_refuses_subnormal_operand(eg: Any) -> None:
+    # MKT-1309 operand-side: 1e-40 is subnormal in float32 even though the
+    # folded product 1e-5 is a normal float32.
+    x = _leaf(eg, "x", (4, 8))
+    c1 = _scalar(eg, 1e-40)
+    c2 = _scalar(eg, 1e35)
+    inner = eg.add(ENode("mul", (x, c1)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+    eg.add(ENode("mul", (inner, c2)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+
+
+@scenario(["mul_const_assoc"])
 def mul_const_assoc_rejects_non_broadcastable(eg: Any) -> None:
     x = _leaf(eg, "x", (4, 8))
     c1 = _leaf(eg, "c1", (4, 1), const=True)

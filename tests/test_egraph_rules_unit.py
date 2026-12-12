@@ -330,6 +330,154 @@ def test_mul_const_assoc_fires_for_ordinary_constants_without_dtypes() -> None:
     assert merged.meta.scalar_val == 6.0
 
 
+def test_mul_const_assoc_refuses_subnormal_product_float32() -> None:
+    # MKT-1309 residual (1): 1e-22 * 1e-22 = 1e-44 is nonzero-subnormal in
+    # float32 (about 3 mantissa bits), so reassociating destroys precision
+    # the sequential form keeps. Measured counterexample (float32 eager):
+    # x = 1e30 sequential is 1.0000002e-14, reassociated x * 1e-44 is
+    # 9.809090e-15, a 1.91% relative difference.
+    x = torch.tensor([1e30], dtype=torch.float32)
+    c = torch.tensor([1e-22], dtype=torch.float32)
+    sequential = (x * c) * c
+    reassociated = x * torch.tensor([1e-44], dtype=torch.float32)
+    assert float(reassociated.item()) != float(sequential.item())
+    rel_diff = abs(float(reassociated.item()) - float(sequential.item())) / abs(
+        float(sequential.item())
+    )
+    assert rel_diff > 0.01
+
+    eg = EGraph()
+    outer, x_id = _mul_chain(eg, 1e-22, 1e-22, torch.float32, torch.float32)
+    assert _apply(eg, "mul_const_assoc") == []
+    assert _rewritten(eg, outer, x_id, "mul") == []
+
+
+def test_mul_const_assoc_refuses_subnormal_product_other_dtypes() -> None:
+    # Nonzero-subnormal folded products refuse in every float dtype whose
+    # smallest-normal boundary is tabulated, magnitudes chosen so the
+    # product lands strictly between the smallest subnormal and the
+    # smallest normal (operands themselves are normal in the dtype).
+    cases = [
+        (0.001, 0.001, torch.float16),  # 1e-6; min normal 2^-14 ~= 6.1e-5
+        (1e-20, 1e-20, torch.bfloat16),  # 1e-40; min normal 2^-126 ~= 1.18e-38
+        (1e-160, 1e-160, torch.float64),  # 1e-320 < min normal 2^-1022
+        (0.125, 0.0625, torch.float8_e4m3fn),  # 2^-7; min normal 2^-6
+        (0.0078125, 0.001953125, torch.float8_e5m2),  # 2^-16; min normal 2^-14
+    ]
+    for first, second, dtype in cases:
+        eg = EGraph()
+        outer, x_id = _mul_chain(eg, first, second, dtype, dtype)
+        assert _apply(eg, "mul_const_assoc") == [], (first, second, dtype)
+        assert _rewritten(eg, outer, x_id, "mul") == []
+
+
+def test_mul_const_assoc_fires_at_smallest_normal_product() -> None:
+    # Boundary pin: a folded product exactly at the dtype's smallest normal
+    # is representable at full precision and still reassociates.
+    cases = [
+        (2.0**-63, 2.0**-63, torch.float32, 2.0**-126),
+        (2.0**-63, 2.0**-63, torch.bfloat16, 2.0**-126),
+        (2.0**-7, 2.0**-7, torch.float16, 2.0**-14),
+        (2.0**-511, 2.0**-511, torch.float64, 2.0**-1022),
+        (0.125, 0.125, torch.float8_e4m3fn, 0.015625),
+        (2.0**-7, 2.0**-7, torch.float8_e5m2, 2.0**-14),
+        # Operand exactly at the smallest normal is not subnormal: fires.
+        (2.0**-126, 2.0, torch.float32, 2.0**-125),
+    ]
+    for first, second, dtype, expected in cases:
+        eg = EGraph()
+        outer, x_id = _mul_chain(eg, first, second, dtype, dtype)
+        assert _apply(eg, "mul_const_assoc") == ["mul_const_assoc"], (first, second, dtype)
+        rewritten = _rewritten(eg, outer, x_id, "mul")
+        assert rewritten
+        merged = eg.classes[eg.find(rewritten[0].args[1])]
+        assert merged.meta.scalar_val == expected
+
+
+def test_mul_const_assoc_refuses_just_below_smallest_normal_product() -> None:
+    # Boundary pin from below: products just under the smallest normal
+    # refuse even though they round to a nonzero subnormal (not zero).
+    cases = [
+        (1e-19, 1e-19, torch.float32),  # 1e-38 < 2^-126 ~= 1.175e-38
+        (1e-19, 1e-19, torch.bfloat16),
+        (1e-154, 1e-154, torch.float64),  # 1e-308 < 2^-1022 ~= 2.225e-308
+        (0.007, 0.008, torch.float16),  # 5.6e-5 < 2^-14 ~= 6.1e-5
+    ]
+    for first, second, dtype in cases:
+        eg = EGraph()
+        outer, x_id = _mul_chain(eg, first, second, dtype, dtype)
+        assert _apply(eg, "mul_const_assoc") == [], (first, second, dtype)
+        assert _rewritten(eg, outer, x_id, "mul") == []
+
+
+def test_mul_const_assoc_refuses_subnormal_operand() -> None:
+    # Operand-side case (MKT-1309 audit): a nonzero operand that is itself
+    # subnormal in the target dtype was already rounded onto the subnormal
+    # grid by the sequential form, with far fewer than eps-relative bits.
+    # Folding from the ideal Python values bypasses that rounding. Measured
+    # bfloat16 eager, x = 1e20: sequential (x * 1e-40) * 1e35 differs from
+    # x * (1e-40 * 1e35) by 9.1% relative. The folded products below are
+    # all normal, so only the operand-side guard refuses them.
+    x = torch.tensor([1e20], dtype=torch.bfloat16)
+    sequential = (
+        x * torch.tensor([1e-40], dtype=torch.bfloat16)
+    ) * torch.tensor([1e35], dtype=torch.bfloat16)
+    reassociated = x * torch.tensor([1e-5], dtype=torch.bfloat16)
+    rel_diff = abs(float(reassociated.item()) - float(sequential.item())) / abs(
+        float(sequential.item())
+    )
+    assert rel_diff > 0.05
+
+    cases = [
+        (1e-40, 1e35, torch.float32),
+        (1e35, 1e-40, torch.float32),
+        (1e-6, 1000.0, torch.float16),
+        (1e-40, 1e35, torch.bfloat16),
+        (1e-320, 1e300, torch.float64),
+    ]
+    for first, second, dtype in cases:
+        eg = EGraph()
+        outer, x_id = _mul_chain(eg, first, second, dtype, dtype)
+        assert _apply(eg, "mul_const_assoc") == [], (first, second, dtype)
+        assert _rewritten(eg, outer, x_id, "mul") == []
+
+
+def test_mul_const_assoc_refuses_overflowing_operand() -> None:
+    # Operand-side overflow (same audit): an operand beyond the dtype's
+    # largest finite value materialises as inf in the sequential form,
+    # while the folded normal product would silently bypass that. Measured
+    # float32 eager: (1.0 * 1e39) * 1e-39 is inf, 1.0 * (1e39 * 1e-39) is 1.
+    x = torch.tensor([1.0], dtype=torch.float32)
+    sequential = (
+        x * torch.tensor([1e39], dtype=torch.float32)
+    ) * torch.tensor([1e-39], dtype=torch.float32)
+    assert float(sequential.item()) == float("inf")
+
+    cases = [
+        (1e39, 1e-39, torch.float32),
+        (1e-39, 1e39, torch.float32),
+        (1e5, 1e-3, torch.float16),
+    ]
+    for first, second, dtype in cases:
+        eg = EGraph()
+        outer, x_id = _mul_chain(eg, first, second, dtype, dtype)
+        assert _apply(eg, "mul_const_assoc") == [], (first, second, dtype)
+        assert _rewritten(eg, outer, x_id, "mul") == []
+
+
+def test_mul_const_assoc_unknown_dtype_keeps_float64_only_guard() -> None:
+    # No dtype anywhere: the tabulated per-dtype boundaries do not apply
+    # (MKT-1303 pattern), so only the float64 nonfinite / underflow-to-zero
+    # checks refuse. A float64-subnormal product therefore still fires.
+    eg = EGraph()
+    outer, x_id = _mul_chain(eg, 1e-160, 1e-160, None, None)
+    assert _apply(eg, "mul_const_assoc") == ["mul_const_assoc"]
+    rewritten = _rewritten(eg, outer, x_id, "mul")
+    assert rewritten
+    merged = eg.classes[eg.find(rewritten[0].args[1])]
+    assert merged.meta.scalar_val == 1e-160 * 1e-160
+
+
 def test_scalar_scale_absorption_into_matmul() -> None:
     eg = EGraph()
     x = _leaf(eg, "x", (4, 8))
