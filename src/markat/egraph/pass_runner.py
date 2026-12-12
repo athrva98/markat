@@ -56,6 +56,45 @@ _ACCEPTED_KWARGS: dict[str, frozenset[str]] = {
 }
 
 
+def _tensor_const_bounds(value: Any) -> tuple[float, float, bool] | None:
+    """Per-element magnitude bounds of a lifted tensor constant (MKT-1331).
+
+    Returns ``(max_abs, min_nonzero_abs, has_zero)`` in float64, with
+    ``min_nonzero_abs == inf`` for an all-zero tensor and ``max_abs == inf``
+    when any element is NaN or infinite (conservative: downstream guards
+    refuse on an infinite bound). ``None`` when the value has no readable
+    elements (meta tensor, complex dtype, non-tensor): the tensor-constant
+    fold guards decline on unknown bounds. Non-floating dtypes are widened
+    to float64 first (exact below 2**53, nearest float64 above; integer
+    magnitudes are never subnormal and reach the overflow comparisons only
+    at float64 scale, so the rounding cannot hide a boundary crossing).
+    """
+    if not isinstance(value, torch.Tensor) or value.is_meta or value.is_complex():
+        return None
+    try:
+        flat = value.detach().reshape(-1)
+        if flat.numel() == 0:
+            return (0.0, math.inf, False)
+        if flat.dtype.is_floating_point:
+            magnitudes = flat.abs()
+            if bool(torch.isnan(flat).any()) or bool(torch.isinf(flat).any()):
+                finite_nonzero = magnitudes[(flat != 0) & torch.isfinite(flat)]
+                min_nonzero = (
+                    float(finite_nonzero.min()) if finite_nonzero.numel() else math.inf
+                )
+                return (math.inf, min_nonzero, bool((flat == 0).any()))
+            max_abs = float(magnitudes.max())
+        else:
+            widened = flat.to(torch.float64).abs()
+            max_abs = float(widened.max())
+            magnitudes = widened
+        nonzero = magnitudes[magnitudes > 0]
+        min_nonzero = float(nonzero.min()) if nonzero.numel() else math.inf
+        return (max_abs, min_nonzero, bool((flat == 0).any()))
+    except Exception:
+        return None
+
+
 def _is_load_bearing_contiguous(node: fx.Node, modules: dict[str, nn.Module]) -> bool:
     """True when ``node`` is a ``contiguous`` call an opaque consumer observes.
 
@@ -1164,13 +1203,22 @@ def run_egraph_simplification(
             or (restrict_nodes is not None and node not in restrict_nodes)
         ):
             scalar_val: float | None = None
+            const_bounds: tuple[float, float, bool] | None = None
             if node.op == "get_attr":
                 val = resolve_attr(gm, str(node.target))
                 if isinstance(val, torch.Tensor) and val.numel() == 1:
                     scalar_val = float(val.item())
+                elif is_const:
+                    const_bounds = _tensor_const_bounds(val)
             cid = eg.add(
                 ENode("leaf", (), (node.name,)),
-                ClassMeta(shape=shape, dtype=dtype, is_const=is_const, scalar_val=scalar_val),
+                ClassMeta(
+                    shape=shape,
+                    dtype=dtype,
+                    is_const=is_const,
+                    scalar_val=scalar_val,
+                    const_bounds=const_bounds,
+                ),
             )
             fx_to_cid[node] = cid
             cid_to_leaf_fx[cid] = node
@@ -1200,7 +1248,12 @@ def run_egraph_simplification(
                     wt_fx.meta["markat_template_weight"] = ("weight_t", node.name)
                 wt_cid = eg.add(
                     ENode("leaf", (), (wt_fx.name,)),
-                    ClassMeta(shape=tuple(wt_tensor.shape), dtype=wt_tensor.dtype, is_const=True),
+                    ClassMeta(
+                        shape=tuple(wt_tensor.shape),
+                        dtype=wt_tensor.dtype,
+                        is_const=True,
+                        const_bounds=_tensor_const_bounds(wt_tensor),
+                    ),
                 )
                 cid_to_leaf_fx[wt_cid] = wt_fx
                 mm_cid = eg.add(
@@ -1219,7 +1272,12 @@ def run_egraph_simplification(
                         b_fx.meta["markat_template_weight"] = ("bias", node.name)
                     b_cid = eg.add(
                         ENode("leaf", (), (b_fx.name,)),
-                        ClassMeta(shape=tuple(b_tensor.shape), dtype=b_tensor.dtype, is_const=True),
+                        ClassMeta(
+                            shape=tuple(b_tensor.shape),
+                            dtype=b_tensor.dtype,
+                            is_const=True,
+                            const_bounds=_tensor_const_bounds(b_tensor),
+                        ),
                     )
                     cid_to_leaf_fx[b_cid] = b_fx
                     lifted_cid = eg.add(
@@ -1481,10 +1539,29 @@ def run_egraph_simplification(
                     )
 
         if lifted_cid is None:
-            # Fallback to opaque leaf if arguments couldn't be lifted
+            # Fallback to opaque leaf if arguments couldn't be lifted. A
+            # static tensor constant still carries its element bounds so
+            # the tensor-constant fold guards can judge it (MKT-1331).
+            fallback_scalar: float | None = None
+            fallback_bounds: tuple[float, float, bool] | None = None
+            if node.op == "get_attr" and is_const:
+                try:
+                    fallback_val = resolve_attr(gm, str(node.target))
+                except Exception:
+                    fallback_val = None
+                if isinstance(fallback_val, torch.Tensor) and fallback_val.numel() == 1:
+                    fallback_scalar = float(fallback_val.item())
+                else:
+                    fallback_bounds = _tensor_const_bounds(fallback_val)
             cid = eg.add(
                 ENode("leaf", (), (node.name,)),
-                ClassMeta(shape=shape, dtype=dtype, is_const=is_const),
+                ClassMeta(
+                    shape=shape,
+                    dtype=dtype,
+                    is_const=is_const,
+                    scalar_val=fallback_scalar,
+                    const_bounds=fallback_bounds,
+                ),
             )
             fx_to_cid[node] = cid
             cid_to_leaf_fx[cid] = node

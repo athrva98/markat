@@ -73,6 +73,14 @@ class ClassMeta:
     dtype: Any = None
     is_const: bool = False
     scalar_val: float | int | None = None
+    #: Per-element magnitude bounds of a tensor constant (MKT-1331):
+    #: ``(max_abs, min_nonzero_abs, has_zero)`` over every element, with
+    #: ``min_nonzero_abs == inf`` when no element is nonzero and
+    #: ``max_abs == inf`` when any element is nonfinite. ``None`` means the
+    #: elements are unknown to the rule context (a non-constant class, a
+    #: synthetic constant whose tensor the lifter did not summarise, or a
+    #: constant combination whose bounds cannot be derived soundly).
+    const_bounds: tuple[float, float, bool] | None = None
 
     def merge_from(self, other: ClassMeta) -> None:
         if self.shape is None and other.shape is not None:
@@ -84,6 +92,19 @@ class ClassMeta:
             self.is_const = True
         if self.scalar_val is None and other.scalar_val is not None:
             self.scalar_val = other.scalar_val
+        # Bounds describe the union of both classes' constant elements, so
+        # two known summaries combine conservatively (widest max, smallest
+        # nonzero, zero-presence OR); a lone known summary is kept, exactly
+        # like ``scalar_val`` above.
+        if other.const_bounds is not None:
+            if self.const_bounds is None:
+                self.const_bounds = other.const_bounds
+            else:
+                self.const_bounds = (
+                    max(self.const_bounds[0], other.const_bounds[0]),
+                    min(self.const_bounds[1], other.const_bounds[1]),
+                    self.const_bounds[2] or other.const_bounds[2],
+                )
 
 
 class Pattern:
@@ -112,6 +133,34 @@ class RewriteRule:
     name: str
     lhs: Pattern
     apply_fn: Callable[[EGraph, int, dict[str, int]], int | None]
+
+
+#: Operators that preserve the element multiset of a single operand (layout
+#: moves plus negation), so a constant operand's magnitude bounds carry to
+#: the result class unchanged (MKT-1331).
+ELEMENT_PRESERVING_OPS: frozenset[str] = frozenset(
+    {
+        "reshape",
+        "permute",
+        "transpose",
+        "flatten",
+        "unflatten",
+        "unsqueeze",
+        "squeeze",
+        "layout",
+        "contiguous",
+        "neg",
+    }
+)
+
+
+def derived_const_bounds(meta: ClassMeta) -> tuple[float, float, bool] | None:
+    """Element bounds of a class: scalar-derived when the class denotes a
+    scalar literal, else its lifter-supplied ``const_bounds``."""
+    if meta.scalar_val is not None:
+        magnitude = abs(float(meta.scalar_val))
+        return (magnitude, magnitude if magnitude > 0.0 else float("inf"), magnitude == 0.0)
+    return meta.const_bounds
 
 
 @dataclass
@@ -250,6 +299,22 @@ class EGraph:
 
     def add(self, node: ENode, meta: ClassMeta | None = None) -> int:
         cnode = node.canonicalize(self.find)
+        # Element-preserving ops inherit the operand's magnitude bounds
+        # (MKT-1331): a layout view or negation of a tensor constant is
+        # summarised exactly like its base, so downstream tensor guards
+        # can judge it. The caller's metadata is never mutated.
+        if (
+            meta is not None
+            and meta.const_bounds is None
+            and cnode.op in ELEMENT_PRESERVING_OPS
+            and len(cnode.args) == 1
+        ):
+            child_bounds = derived_const_bounds(
+                self.classes[self.find(cnode.args[0])].meta
+            )
+            if child_bounds is not None:
+                meta = copy.copy(meta)
+                meta.const_bounds = child_bounds
         existing = self.hashcons.get(cnode)
         if existing is not None:
             cid = self.find(existing)

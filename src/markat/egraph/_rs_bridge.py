@@ -26,10 +26,20 @@ the same adapter against the real ``markat._egraph_rs``.
 
 from __future__ import annotations
 
+import copy
 import os
 from typing import Any
 
-from markat.egraph.core import ClassMeta, EGraph, ENode, PatOp, PatVar, Pattern
+from markat.egraph.core import (
+    ELEMENT_PRESERVING_OPS,
+    ClassMeta,
+    EGraph,
+    ENode,
+    PatOp,
+    PatVar,
+    Pattern,
+    derived_const_bounds,
+)
 from markat.egraph.rules import build_standard_rules, is_standard_rule_apply_fn
 from markat.egraph.slots import Layout
 
@@ -166,12 +176,17 @@ class EGraphEngine:
     def _sync_from_rust(self) -> None:
         """Rebuild the complete Python mirror from the Rust graph."""
         classes: dict[int, _ClassView] = {}
-        for cid, shape, dtype_tag, is_const, scalar_val, raw_nodes in self._graph.snapshot():
+        for entry in self._graph.snapshot():
+            cid, shape, dtype_tag, is_const, scalar_val = entry[:5]
+            bounds_max, bounds_min_nonzero, bounds_has_zero, raw_nodes = entry[5:]
             meta = ClassMeta(
                 shape=self._shape_from_tags(shape),
                 dtype=None if dtype_tag is None else self._dtypes.get(dtype_tag, dtype_tag),
                 is_const=is_const,
                 scalar_val=scalar_val,
+                const_bounds=None
+                if bounds_max is None
+                else (bounds_max, bounds_min_nonzero, bounds_has_zero),
             )
             nodes: dict[ENode, None] = {}
             for op, args, attrs in raw_nodes:
@@ -225,6 +240,18 @@ class EGraphEngine:
             if meta is not None and meta.dtype is not None
             else None
         )
+        bounds = meta.const_bounds if meta is not None else None
+        if (
+            bounds is None
+            and meta is not None
+            and node.op in ELEMENT_PRESERVING_OPS
+            and len(node.args) == 1
+        ):
+            # Mirror `EGraph.add` in the reference engine (MKT-1331): an
+            # element-preserving op inherits its operand's magnitude bounds.
+            child = self._classes.get(self.find(node.args[0]))
+            if child is not None:
+                bounds = derived_const_bounds(child.meta)
         cid = self._graph.add(
             node.op,
             list(node.args),
@@ -233,12 +260,20 @@ class EGraphEngine:
             dtype,
             bool(meta.is_const) if meta is not None else False,
             meta.scalar_val if meta is not None else None,
+            bounds[0] if bounds is not None else None,
+            bounds[1] if bounds is not None else None,
+            bounds[2] if bounds is not None else None,
         )
         canonical = ENode(node.op, canonical_args, node.attrs)
         existing = self._classes.get(cid)
         if existing is not None:
             if meta is not None:
-                existing.meta.merge_from(meta)
+                if bounds is not None and meta.const_bounds is None:
+                    merged = copy.copy(meta)
+                    merged.const_bounds = bounds
+                    existing.meta.merge_from(merged)
+                else:
+                    existing.meta.merge_from(meta)
             existing.nodes[canonical] = None
             return cid
 
@@ -247,6 +282,7 @@ class EGraphEngine:
             dtype=meta.dtype if meta is not None else None,
             is_const=meta.is_const if meta is not None else False,
             scalar_val=meta.scalar_val if meta is not None else None,
+            const_bounds=bounds,
         )
         if canonical.args and canonical.op != "var":
             if all(self._classes[self.find(arg)].meta.is_const for arg in canonical.args):
