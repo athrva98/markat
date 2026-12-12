@@ -191,6 +191,30 @@ All notable changes to Markat are documented here. This project follows
   (rows are independent dot products); the pinned fixture measures a max
   abs diff of 3.6e-07 against a 1e-6 tolerance. `call_module` fusion
   behavior, rewrite keys, and mixed-bias handling are unchanged.
+- MKT-1323 slice 2 (#254): horizontal Linear fusion now groups siblings
+  across spellings, so one `call_module` `nn.Linear` and one
+  `F.linear`/`aten.linear` on the same input fuse into a single fused
+  linear (previously each spelling needed two of its own and a 1+1
+  SwiGLU gate/up pair produced no fusion at all, output correct but
+  graph untouched). Processing stays single-spelling first --
+  effective `call_module`-only groups, then functional-only groups, then
+  mixed groups -- so historical rewrite keys and fused names are
+  unchanged for single-spelling graphs; functional and mixed groups
+  validate every sibling before allocating a key (declines consume
+  none) and decline a weight tensor shared across spellings (module
+  weight vs `get_attr` vs direct tensor), in-features or dtype/device
+  mismatches, and unusable module weights, with the reason recorded.
+  The bias rule is unified across spellings: a sibling without a bias
+  zero-fills in the fused module (measured `F.linear(x, w, None)` equal
+  to `F.linear(x, w, 0)`; mixed-bias fused chunks measured within
+  4.8e-07), replacing the slice-1 functional all-or-none decline and
+  matching the historical `call_module` path. Precision-lock protection
+  now also consults `nn_module_stack` meta for both spellings (the
+  export dict form and the symbolic-trace `OrderedDict` form were both
+  probed on real graphs; dict keys and tuple first elements are the
+  candidate paths, the class element is excluded so a class name cannot
+  false-positive), so a stack-only protected sibling with direct tensor
+  weights is excluded while the remaining siblings fuse.
 - MKT-1315: static INT8 QDQ output zero-points are now `int32` tensors (were
   `int64` in both `StaticINT8QDQLinear` and `StaticINT8QDQConv2d`), so
   `torch.fake_quantize_per_tensor_affine` no longer raises

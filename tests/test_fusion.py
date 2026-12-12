@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import operator
+from collections import OrderedDict
 from typing import Any
 
 import torch
@@ -488,13 +489,22 @@ def test_functional_linear_mismatched_in_features_declines() -> None:
     assert not any("fused_horizontal_linear" in name for name, _ in gm.named_modules())
 
 
-def test_functional_linear_bias_presence_mismatch_declines() -> None:
+def test_functional_linear_bias_presence_mismatch_fuses_zero_filled() -> None:
+    # MKT-1323: bias presence is unified with the historical call_module
+    # path instead of declining. A sibling without a bias zero-fills in the
+    # fused module (F.linear(x, w, None) == F.linear(x, w, 0) exactly), so a
+    # mixed-bias functional group fuses with a zero block for the missing
+    # bias. This replaces the slice-1 decline expectation for this case.
+    torch.manual_seed(1323)
+    gate_b = torch.randn(8) * 0.25
+    zeros = torch.zeros(8)
+
     class M(nn.Module):
         def __init__(self) -> None:
             super().__init__()
-            self.gate_w = nn.Parameter(torch.randn(8, 16))
-            self.up_w = nn.Parameter(torch.randn(8, 16))
-            self.gate_b = nn.Parameter(torch.randn(8))
+            self.gate_w = nn.Parameter(torch.randn(8, 16) * 0.25)
+            self.up_w = nn.Parameter(torch.randn(8, 16) * 0.25)
+            self.gate_b = nn.Parameter(gate_b.clone())
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
             return F.linear(x, self.gate_w, self.gate_b) + F.linear(x, self.up_w)
@@ -506,11 +516,14 @@ def test_functional_linear_bias_presence_mismatch_declines() -> None:
 
     events = fuse_horizontal_linears(gm)
 
-    assert [event.rule_name for event in events] == ["sibling_linear_fusion_declined"]
-    assert "bias presence mismatch" in events[0].description
-    assert len(_linear_call_nodes(gm)) == 2
+    assert [event.rule_name for event in events] == ["sibling_linear_fusion"]
+    assert len(_linear_call_nodes(gm)) == 0
+    fused = gm.fused_horizontal_linear_0
+    assert torch.equal(fused.bias.detach(), torch.cat([gate_b, zeros], dim=0))
     with torch.no_grad():
-        assert torch.equal(ref, gm(x))
+        actual = gm(x)
+    assert float((actual - ref).abs().max()) <= 1e-6
+    assert torch.allclose(ref, actual, atol=1e-6, rtol=1e-5)
 
 
 def test_functional_linears_with_different_inputs_do_not_fuse() -> None:
@@ -914,3 +927,600 @@ def test_functional_linear_orig_module_name_protection_declines() -> None:
 
     assert [event.rule_name for event in events] == ["sibling_linear_fusion_declined"]
     assert "protected" in events[0].description
+
+
+def test_mixed_spelling_linear_siblings_fuse_swiglu() -> None:
+    # MKT-1323: one call_module Linear and one F.linear on the same input
+    # (SwiGLU gate/up in the silu-mul shape) fuse into ONE fused linear,
+    # although neither spelling has 2 siblings of its own.
+    torch.manual_seed(1327)
+
+    class MixedSwiGLU(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.gate = nn.Linear(16, 8)
+            self.up_w = nn.Parameter(torch.randn(8, 16) * 0.25)
+            self.up_b = nn.Parameter(torch.randn(8) * 0.25)
+            self.down_w = nn.Parameter(torch.randn(16, 8) * 0.25)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            gate = self.gate(x)
+            up = F.linear(x, self.up_w, self.up_b)
+            return F.linear(F.silu(gate) * up, self.down_w)
+
+    model = MixedSwiGLU().eval()
+    gate_w = model.gate.weight.detach().clone()
+    gate_b = model.gate.bias.detach().clone()
+    up_w = model.up_w.detach().clone()
+    up_b = model.up_b.detach().clone()
+    gm = fx.symbolic_trace(model)
+    x = torch.randn(4, 16)
+    with torch.no_grad():
+        ref = gm(x)
+
+    events = fuse_horizontal_linears(gm)
+
+    assert [event.rule_name for event in events] == ["sibling_linear_fusion"]
+    assert events[0].rewrite_id == "horizontal_fusion:sibling_linear_fusion:0"
+    fused = gm.fused_horizontal_linear_0
+    assert torch.equal(fused.weight.detach(), torch.cat([gate_w, up_w], dim=0))
+    assert torch.equal(fused.bias.detach(), torch.cat([gate_b, up_b], dim=0))
+    assert not hasattr(gm, "gate")
+    # Only the down projection (different input) stays functional.
+    assert len(_linear_call_nodes(gm)) == 1
+    with torch.no_grad():
+        actual = gm(x)
+    assert float((actual - ref).abs().max()) <= 1e-6
+    assert torch.allclose(ref, actual, atol=1e-6, rtol=1e-5)
+
+
+def test_mixed_spelling_missing_bias_zero_fills_each_direction() -> None:
+    # Zero-fill is the unified bias rule: whichever sibling lacks a bias
+    # contributes zeros; with no bias anywhere the fused module has none.
+    for idx, (module_bias, func_bias) in enumerate(
+        [(True, False), (False, True), (False, False)]
+    ):
+
+        def make_model() -> nn.Module:
+            class M(nn.Module):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.gate = nn.Linear(16, 8, bias=module_bias)
+                    self.up_w = nn.Parameter(torch.randn(8, 16) * 0.25)
+                    if func_bias:
+                        self.up_b = nn.Parameter(torch.randn(8) * 0.25)
+
+                def forward(self, x: torch.Tensor) -> torch.Tensor:
+                    gated = self.gate(x)
+                    if func_bias:
+                        up = F.linear(x, self.up_w, self.up_b)
+                    else:
+                        up = F.linear(x, self.up_w)
+                    return gated + up
+
+            return M().eval()
+
+        torch.manual_seed(1400 + idx)
+        model = make_model()
+        gate_bias = (
+            model.gate.bias.detach().clone() if module_bias else torch.zeros(8)
+        )
+        up_bias = (
+            getattr(model, "up_b").detach().clone()
+            if func_bias
+            else torch.zeros(8)
+        )
+        gm = fx.symbolic_trace(model)
+        x = torch.randn(4, 16)
+        with torch.no_grad():
+            ref = gm(x)
+
+        events = fuse_horizontal_linears(gm)
+
+        assert [e.rule_name for e in events] == ["sibling_linear_fusion"], idx
+        fused = gm.fused_horizontal_linear_0
+        if module_bias or func_bias:
+            assert torch.equal(
+                fused.bias.detach(), torch.cat([gate_bias, up_bias], dim=0)
+            ), idx
+        else:
+            assert fused.bias is None, idx
+        with torch.no_grad():
+            actual = gm(x)
+        assert float((actual - ref).abs().max()) <= 1e-6, idx
+        assert torch.allclose(ref, actual, atol=1e-6, rtol=1e-5), idx
+
+
+def test_mixed_spelling_aten_sibling_fuses_with_call_module() -> None:
+    # aten.linear (export spelling) participates in cross-spelling groups:
+    # one call_module Linear + one aten.linear fused into a single module.
+    torch.manual_seed(1403)
+    root = nn.Module()
+    root.add_module("gate", nn.Linear(16, 8))
+    gate_w = root.gate.weight.detach().clone()
+    gate_b = root.gate.bias.detach().clone()
+    up_w = torch.randn(8, 16) * 0.25
+    up_b = torch.randn(8) * 0.25
+    root.register_buffer("up_w", up_w)
+    root.register_buffer("up_b", up_b)
+    graph = fx.Graph()
+    x_node = graph.placeholder("x")
+    gate = graph.call_module("gate", (x_node,))
+    up = graph.call_function(
+        torch.ops.aten.linear.default,
+        (x_node, graph.get_attr("up_w"), graph.get_attr("up_b")),
+    )
+    silu_gate = graph.call_function(F.silu, (gate,))
+    graph.output(graph.call_function(torch.cat, ((silu_gate, up),), {"dim": -1}))
+    gm = fx.GraphModule(root, graph)
+    x = torch.randn(4, 16)
+    with torch.no_grad():
+        ref = gm(x)
+
+    events = fuse_horizontal_linears(gm)
+
+    assert [e.rule_name for e in events] == ["sibling_linear_fusion"]
+    fused = gm.fused_horizontal_linear_0
+    assert torch.equal(fused.weight.detach(), torch.cat([gate_w, up_w], dim=0))
+    assert torch.equal(fused.bias.detach(), torch.cat([gate_b, up_b], dim=0))
+    assert len(_linear_call_nodes(gm)) == 0
+    with torch.no_grad():
+        actual = gm(x)
+    assert float((actual - ref).abs().max()) <= 1e-6
+    assert torch.allclose(ref, actual, atol=1e-6, rtol=1e-5)
+
+
+def test_cross_spelling_shared_weight_declines() -> None:
+    # The same tensor reached through both spellings is one shared weight,
+    # not distinct siblings: the mixed group declines unchanged.
+    cases: list[tuple[str, fx.GraphModule, int]] = []
+
+    root_a = nn.Module()
+    root_a.add_module("gate", nn.Linear(16, 8))
+    graph_a = fx.Graph()
+    x_a = graph_a.placeholder("x")
+    gate_a = graph_a.call_module("gate", (x_a,))
+    up_a = graph_a.call_function(F.linear, (x_a, root_a.gate.weight))
+    graph_a.output(graph_a.call_function(operator.add, (gate_a, up_a)))
+    cases.append(("module-weight-vs-direct", fx.GraphModule(root_a, graph_a), 2))
+
+    root_b = nn.Module()
+    root_b.add_module("gate", nn.Linear(16, 8))
+    shared = torch.randn(8, 16)
+    root_b.register_buffer("up_w", shared)
+    graph_b = fx.Graph()
+    x_b = graph_b.placeholder("x")
+    gate_b = graph_b.call_module("gate", (x_b,))
+    up_b = graph_b.call_function(F.linear, (x_b, graph_b.get_attr("up_w")))
+    down_b = graph_b.call_function(F.linear, (x_b, shared))
+    graph_b.output(graph_b.call_function(torch.cat, ((gate_b, up_b, down_b),), {"dim": -1}))
+    cases.append(("get_attr-vs-direct", fx.GraphModule(root_b, graph_b), 3))
+
+    for label, gm, sibling_count in cases:
+        events = fuse_horizontal_linears(gm)
+        assert [e.rule_name for e in events] == ["sibling_linear_fusion_declined"], label
+        assert "distinct" in events[0].description, label
+        assert not any("fused_horizontal_linear" in name for name, _ in gm.named_modules()), label
+        linear_count = len(_linear_call_nodes(gm)) + sum(
+            1 for n in gm.graph.nodes if n.op == "call_module" and str(n.target) == "gate"
+        )
+        assert linear_count == sibling_count, label
+
+
+def test_horizontal_fusion_key_order_module_then_functional_then_mixed() -> None:
+    # Historical keys are preserved: call_module-only groups allocate first
+    # and functional-only groups second (as in slice 1), even though the
+    # functional group appears first in the graph; mixed groups follow.
+    torch.manual_seed(2000)
+
+    class M(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.a = nn.Linear(16, 8)
+            self.b = nn.Linear(16, 8)
+            self.gw = nn.Parameter(torch.randn(8, 16) * 0.25)
+            self.uw = nn.Parameter(torch.randn(8, 16) * 0.25)
+            self.gate = nn.Linear(16, 8)
+            self.uw2 = nn.Parameter(torch.randn(8, 16) * 0.25)
+
+        def forward(
+            self, x: torch.Tensor, y: torch.Tensor, z: torch.Tensor
+        ) -> torch.Tensor:
+            f = F.linear(y, self.gw) + F.linear(y, self.uw)
+            m = self.a(x) + self.b(x)
+            mx = self.gate(z) + F.linear(z, self.uw2)
+            return f + m + mx
+
+    gm = fx.symbolic_trace(M().eval())
+    x, y, z = (torch.randn(4, 16) for _ in range(3))
+    with torch.no_grad():
+        ref = gm(x, y, z)
+
+    events = fuse_horizontal_linears(gm)
+
+    assert [e.rule_name for e in events] == ["sibling_linear_fusion"] * 3
+    assert [e.rewrite_id for e in events] == [
+        "horizontal_fusion:sibling_linear_fusion:0",
+        "horizontal_fusion:sibling_linear_fusion:1",
+        "horizontal_fusion:sibling_linear_fusion:2",
+    ]
+    assert "['a', 'b']" in events[0].description
+    assert "fused_horizontal_linear_0" in events[0].description
+    assert "fused_horizontal_linear_1" in events[1].description
+    assert "fused_horizontal_linear_2" in events[2].description
+    with torch.no_grad():
+        actual = gm(x, y, z)
+    assert float((actual - ref).abs().max()) <= 1e-6
+    assert torch.allclose(ref, actual, atol=1e-6, rtol=1e-5)
+
+
+def test_mixed_decline_consumes_no_rewrite_key() -> None:
+    # A declined mixed group (cross-spelling in_features mismatch) allocates
+    # no key: the next valid mixed group still gets the following index.
+    # The declined branch cannot execute (its siblings disagree on input
+    # width), so this pins events/keys/graph shape, as the slice-1
+    # mismatch tests do.
+    torch.manual_seed(2001)
+
+    class M(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.gw = nn.Parameter(torch.randn(8, 16) * 0.25)
+            self.uw = nn.Parameter(torch.randn(8, 16) * 0.25)
+            self.gate2 = nn.Linear(16, 8)
+            self.bad_w = nn.Parameter(torch.randn(8, 32))
+            self.gate3 = nn.Linear(16, 8)
+            self.uw2 = nn.Parameter(torch.randn(8, 16) * 0.25)
+
+        def forward(
+            self, x: torch.Tensor, y: torch.Tensor, z: torch.Tensor
+        ) -> torch.Tensor:
+            f = F.linear(x, self.gw) * F.linear(x, self.uw)
+            d = self.gate2(y) + F.linear(y, self.bad_w)
+            v = self.gate3(z) + F.linear(z, self.uw2)
+            return f + v + d
+
+    gm = fx.symbolic_trace(M().eval())
+
+    events = fuse_horizontal_linears(gm)
+
+    assert [e.rule_name for e in events] == [
+        "sibling_linear_fusion",
+        "sibling_linear_fusion_declined",
+        "sibling_linear_fusion",
+    ]
+    assert events[0].rewrite_id == "horizontal_fusion:sibling_linear_fusion:0"
+    assert "in_features mismatch: [16, 32]" in events[1].description
+    assert events[2].rewrite_id == "horizontal_fusion:sibling_linear_fusion:1"
+    assert "fused_horizontal_linear_1" in events[2].description
+    # The declined siblings survive untouched; only the bad functional remains.
+    assert hasattr(gm, "gate2")
+    assert len(_linear_call_nodes(gm)) == 1
+
+
+def test_mixed_chained_group_uses_fused_input_chunk() -> None:
+    # A mixed group whose shared input is itself a fused sibling must read
+    # the split chunk, not resurrect the dead original module node.
+    torch.manual_seed(2002)
+
+    class M(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.a = nn.Linear(16, 16)
+            self.b = nn.Linear(16, 16)
+            self.c = nn.Linear(16, 8)
+            self.up_w = nn.Parameter(torch.randn(8, 16) * 0.25)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            h1 = self.a(x)
+            h2 = self.b(x)
+            gate = self.c(h1)
+            up = F.linear(h1, self.up_w)
+            return F.silu(gate) * up + h2[:, :8]
+
+    gm = fx.symbolic_trace(M().eval())
+    x = torch.randn(4, 16)
+    with torch.no_grad():
+        ref = gm(x)
+
+    events = fuse_horizontal_linears(gm)
+
+    assert [e.rule_name for e in events] == ["sibling_linear_fusion"] * 2
+    assert [e.rewrite_id for e in events] == [
+        "horizontal_fusion:sibling_linear_fusion:0",
+        "horizontal_fusion:sibling_linear_fusion:1",
+    ]
+    assert not hasattr(gm, "a") and not hasattr(gm, "b") and not hasattr(gm, "c")
+    call_targets = [str(n.target) for n in gm.graph.nodes if n.op == "call_module"]
+    assert call_targets == ["fused_horizontal_linear_0", "fused_horizontal_linear_1"]
+    with torch.no_grad():
+        actual = gm(x)
+    assert float((actual - ref).abs().max()) <= 1e-6
+    assert torch.allclose(ref, actual, atol=1e-6, rtol=1e-5)
+
+
+def test_mixed_spelling_dtype_mismatch_declines() -> None:
+    torch.manual_seed(2007)
+
+    class M(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.gate = nn.Linear(16, 8)
+            self.up_w = nn.Parameter(torch.randn(8, 16).double())
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.gate(x) + F.linear(x, self.up_w)
+
+    gm = fx.symbolic_trace(M().eval())
+    events = fuse_horizontal_linears(gm)
+
+    assert [e.rule_name for e in events] == ["sibling_linear_fusion_declined"]
+    assert "weight dtype mismatch" in events[0].description
+    assert not any("fused_horizontal_linear" in name for name, _ in gm.named_modules())
+    assert hasattr(gm, "gate")
+    assert len(_linear_call_nodes(gm)) == 1
+
+
+def test_mixed_spelling_skip_rewrites_disables_fusion() -> None:
+    torch.manual_seed(2005)
+
+    class M(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.gate = nn.Linear(16, 8)
+            self.up_w = nn.Parameter(torch.randn(8, 16))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.gate(x) + F.linear(x, self.up_w)
+
+    gm = fx.symbolic_trace(M().eval())
+    events = fuse_horizontal_linears(
+        gm, skip_rewrites={"horizontal_fusion:sibling_linear_fusion:0"}
+    )
+    assert events == []
+    assert hasattr(gm, "gate")
+    assert not any("fused_horizontal_linear" in name for name, _ in gm.named_modules())
+    assert len(_linear_call_nodes(gm)) == 1
+
+
+def test_mixed_protected_module_sibling_excluded_rest_fuse() -> None:
+    # Protection is applied across spellings before grouping semantics: the
+    # locked call_module head stays, the remaining call_module + F.linear
+    # pair fuses as one mixed group.
+    torch.manual_seed(2004)
+
+    class M(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.action_head = nn.Linear(16, 8)
+            self.gate = nn.Linear(16, 8)
+            self.up_w = nn.Parameter(torch.randn(8, 16) * 0.25)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.action_head(x) + self.gate(x) + F.linear(x, self.up_w)
+
+    model = M().eval()
+    gate_w = model.gate.weight.detach().clone()
+    up_w = model.up_w.detach().clone()
+    gm = fx.symbolic_trace(model)
+    x = torch.randn(4, 16)
+    with torch.no_grad():
+        ref = gm(x)
+
+    events = fuse_horizontal_linears(gm, protected_module_patterns=("action_head",))
+
+    assert [e.rule_name for e in events] == ["sibling_linear_fusion"]
+    assert hasattr(gm, "action_head")
+    assert torch.equal(
+        gm.fused_horizontal_linear_0.weight.detach(), torch.cat([gate_w, up_w], dim=0)
+    )
+    with torch.no_grad():
+        actual = gm(x)
+    assert float((actual - ref).abs().max()) <= 1e-6
+    assert torch.allclose(ref, actual, atol=1e-6, rtol=1e-5)
+
+
+def _direct_stack_gm(stack: Any, weights: list[torch.Tensor]) -> fx.GraphModule:
+    """Three direct-tensor F.linear siblings; the first carries ``stack`` meta."""
+    graph = fx.Graph()
+    x_node = graph.placeholder("x")
+    protected = graph.call_function(F.linear, (x_node, weights[0]))
+    protected.meta["nn_module_stack"] = stack
+    others = [graph.call_function(F.linear, (x_node, w)) for w in weights[1:]]
+    graph.output(
+        graph.call_function(torch.cat, ((protected, *others),), {"dim": -1})
+    )
+    return fx.GraphModule(nn.Module(), graph)
+
+
+def test_stack_only_protected_sibling_excluded_direct_tensors() -> None:
+    # The protected sibling's only lock evidence is its nn_module_stack meta
+    # (export spelling) -- its weight is a bare tensor with no get_attr path.
+    # It is excluded while the remaining siblings fuse.
+    torch.manual_seed(1410)
+    weights = [torch.randn(8, 16) * 0.25 for _ in range(3)]
+    stack = {
+        "L__self__": ("", "__main__.M"),
+        "L__self__action_head": ("action_head", "__main__.Head"),
+    }
+    gm = _direct_stack_gm(stack, weights)
+    x = torch.randn(4, 16)
+
+    events = fuse_horizontal_linears(gm, protected_module_patterns=("action_head",))
+
+    assert [e.rule_name for e in events] == ["sibling_linear_fusion"]
+    assert "linear_1" in events[0].description and "linear_2" in events[0].description
+    fused = gm.fused_horizontal_linear_0
+    assert torch.equal(
+        fused.weight.detach(), torch.cat([weights[1], weights[2]], dim=0)
+    )
+    # The protected sibling node itself remains in the graph, unfused.
+    assert len(_linear_call_nodes(gm)) == 1
+    with torch.no_grad():
+        chunk = fused(x)
+        expected = torch.cat(
+            [F.linear(x, weights[1]), F.linear(x, weights[2])], dim=-1
+        )
+    assert float((chunk - expected).abs().max()) <= 1e-6
+
+
+def test_stack_meta_forms_exclude_protected_sibling() -> None:
+    # Every nn_module_stack spelling seen on real or hand-built graphs
+    # (export dict, symbolic-trace OrderedDict, dict-with-string-value,
+    # list/tuple stacks, plain string) contributes candidate names.
+    forms: list[tuple[str, Any]] = [
+        (
+            "export dict",
+            {
+                "L__self__": ("", "__main__.M"),
+                "L__self__action_head": ("action_head", "__main__.Head"),
+            },
+        ),
+        (
+            "trace OrderedDict",
+            OrderedDict([("action_head", ("action_head", nn.Module))]),
+        ),
+        ("dict string value", {"action_head": "action_head"}),
+        ("list of tuples", [("action_head", nn.Module)]),
+        ("list of strings", ["action_head"]),
+        ("tuple stack", (("action_head", nn.Module),)),
+        ("plain string", "action_head"),
+    ]
+    for idx, (label, stack) in enumerate(forms):
+        torch.manual_seed(1500 + idx)
+        weights = [torch.randn(8, 16) * 0.25 for _ in range(3)]
+        gm = _direct_stack_gm(stack, weights)
+
+        events = fuse_horizontal_linears(gm, protected_module_patterns=("action_head",))
+
+        assert [e.rule_name for e in events] == ["sibling_linear_fusion"], label
+        assert torch.equal(
+            gm.fused_horizontal_linear_0.weight.detach(),
+            torch.cat([weights[1], weights[2]], dim=0),
+        ), label
+        assert len(_linear_call_nodes(gm)) == 1, label
+
+
+def test_unprotected_stack_meta_sibling_still_fuses() -> None:
+    # Stack meta on an unprotected module is not a lock: the sibling fuses.
+    # The class element of the stack value is not a candidate, so even a
+    # bare "head" pattern (matching the class name ``Head``) does not lock a
+    # module whose path is gate_proj.
+    for patterns in [("action_head",), ("head",)]:
+        torch.manual_seed(1510)
+        weights = [torch.randn(8, 16) * 0.25 for _ in range(3)]
+        stack = {"L__self__gate_proj": ("gate_proj", "__main__.Head")}
+        gm = _direct_stack_gm(stack, weights)
+
+        events = fuse_horizontal_linears(gm, protected_module_patterns=patterns)
+
+        assert [e.rule_name for e in events] == ["sibling_linear_fusion"], patterns
+        assert torch.equal(
+            gm.fused_horizontal_linear_0.weight.detach(),
+            torch.cat(weights, dim=0),
+        ), patterns
+
+
+def test_stack_only_protected_decline_when_fewer_than_two_remain() -> None:
+    torch.manual_seed(1511)
+    weights = [torch.randn(8, 16) * 0.25, torch.randn(8, 16) * 0.25]
+    graph = fx.Graph()
+    x_node = graph.placeholder("x")
+    protected = graph.call_function(F.linear, (x_node, weights[0]))
+    protected.meta["nn_module_stack"] = {
+        "L__self__action_head": ("action_head", "__main__.Head")
+    }
+    other = graph.call_function(F.linear, (x_node, weights[1]))
+    graph.output(graph.call_function(operator.add, (protected, other)))
+    gm = fx.GraphModule(nn.Module(), graph)
+
+    events = fuse_horizontal_linears(gm, protected_module_patterns=("action_head",))
+
+    assert [e.rule_name for e in events] == ["sibling_linear_fusion_declined"]
+    assert "protected" in events[0].description
+    assert not any("fused_horizontal_linear" in name for name, _ in gm.named_modules())
+    assert len(_linear_call_nodes(gm)) == 2
+
+
+def test_stack_only_protected_call_module_sibling_excluded() -> None:
+    # Stack protection applies to the call_module spelling too: a module
+    # whose target name is unprotected but whose stack meta names the locked
+    # module is excluded, and the remaining mixed pair fuses.
+    torch.manual_seed(1512)
+    root = nn.Module()
+    root.add_module("gate", nn.Linear(16, 8))
+    root.add_module("up", nn.Linear(16, 8))
+    up_w = root.up.weight.detach().clone()
+    w3 = torch.randn(8, 16) * 0.25
+    root.register_buffer("w3", w3)
+    graph = fx.Graph()
+    x_node = graph.placeholder("x")
+    gate = graph.call_module("gate", (x_node,))
+    gate.meta["nn_module_stack"] = {
+        "L__self__action_head": ("action_head", "__main__.Head")
+    }
+    up = graph.call_module("up", (x_node,))
+    func = graph.call_function(F.linear, (x_node, graph.get_attr("w3")))
+    graph.output(graph.call_function(torch.cat, ((gate, up, func),), {"dim": -1}))
+    gm = fx.GraphModule(root, graph)
+    x = torch.randn(4, 16)
+    with torch.no_grad():
+        ref = gm(x)
+
+    events = fuse_horizontal_linears(gm, protected_module_patterns=("action_head",))
+
+    assert [e.rule_name for e in events] == ["sibling_linear_fusion"]
+    assert hasattr(gm, "gate")
+    assert torch.equal(
+        gm.fused_horizontal_linear_0.weight.detach(), torch.cat([up_w, w3], dim=0)
+    )
+    with torch.no_grad():
+        actual = gm(x)
+    assert float((actual - ref).abs().max()) <= 1e-6
+    assert torch.allclose(ref, actual, atol=1e-6, rtol=1e-5)
+
+
+def test_mixed_module_descriptor_bad_weight_or_bias_declines() -> None:
+    # A call_module sibling whose module tensors are unusable (cleared
+    # weight, meta weight, non-tensor bias) declines the mixed group with
+    # the reason recorded instead of raising out of the pass.
+
+    def make_gm(mutate: Any) -> fx.GraphModule:
+        root = nn.Module()
+        gate = nn.Linear(16, 8)
+        mutate(gate)
+        root.add_module("gate", gate)
+        graph = fx.Graph()
+        x_node = graph.placeholder("x")
+        g = graph.call_module("gate", (x_node,))
+        u = graph.call_function(F.linear, (x_node, torch.randn(8, 16)))
+        graph.output(graph.call_function(operator.add, (g, u)))
+        return fx.GraphModule(root, graph)
+
+    cases: list[tuple[str, Any, str]] = [
+        (
+            "weight cleared",
+            lambda gate: vars(gate)["_parameters"].__setitem__("weight", None),
+            "module weight is not a tensor",
+        ),
+        (
+            "meta weight",
+            lambda gate: setattr(
+                gate, "weight", nn.Parameter(torch.empty(8, 16, device="meta"))
+            ),
+            "meta tensor",
+        ),
+        (
+            "bias not a tensor",
+            lambda gate: gate.__dict__.__setitem__("bias", 3),
+            "module bias is not a tensor",
+        ),
+    ]
+    for label, mutate, reason in cases:
+        gm = make_gm(mutate)
+        events = fuse_horizontal_linears(gm)
+        assert [e.rule_name for e in events] == ["sibling_linear_fusion_declined"], label
+        assert reason in events[0].description, (label, events[0].description)
+        assert not any(
+            "fused_horizontal_linear" in name for name, _ in gm.named_modules()
+        ), label
