@@ -44,6 +44,7 @@ from markat.robotics.multistream import vectorize_isomorphic_streams
 from markat.structure.specializer import (
     _diagnose_unlowered_idioms,
     _try_rewrite_decomposed_rmsnorm,
+    _try_rewrite_eager_attention_to_sdpa,
     _try_rewrite_rope_slice_writes,
     _try_specialize_functional_sdpa,
     _try_specialize_mha,
@@ -221,6 +222,13 @@ class MarkatSimplifier:
                     gm, self.config.structural, observed_masks, report.structural_discoveries
                 )
             )
+            # MKT-1336 slice 2c: lower complete eager-attention chains to
+            # SDPA after the attention specializers above, before
+            # diagnostics so rewritten chains go silent; declines recorded.
+            eager_events, eager_declines = _try_rewrite_eager_attention_to_sdpa(
+                gm, report.structural_discoveries
+            )
+            phase_events.extend([*eager_events, *eager_declines])
             # MKT-1325 slice 2a: lower decomposed RMSNorm chains to fused
             # rms_norm nodes (declines recorded, graph unchanged for them),
             # before diagnostics so rewritten chains go silent.
