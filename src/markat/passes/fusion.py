@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+import math
 import operator
 from typing import Any, Sequence
 
@@ -17,6 +18,22 @@ from markat.diagnostics.provenance import next_rewrite_key
 from markat.egraph.pass_runner import _cleanup_unused_submodules_and_buffers
 from markat.quantization.protection import is_protected_module
 from markat.report import RewriteEvent
+
+
+def _cse_key_component(value: Any) -> Any:
+    """CSE key component that keeps ``-0.0`` distinct from ``+0.0``.
+
+    ``-0.0 == 0.0`` and their hashes agree, so a raw args tuple would merge
+    ``x + -0.0`` with ``x + 0.0`` and flip a negative-zero input's sign
+    (MKT-1306). Floats therefore key on (value, sign bit); tuples recurse.
+    Every other value (including unhashable containers, which the caller's
+    ``hash()`` guard then skips exactly as before) is passed through.
+    """
+    if isinstance(value, float):
+        return ("__cse_float__", value, math.copysign(1.0, value))
+    if isinstance(value, tuple):
+        return tuple(_cse_key_component(item) for item in value)
+    return value
 
 
 def fuse_horizontal_linears(
@@ -204,8 +221,11 @@ def eliminate_identities_and_cse(
                 expr_key = (
                     node.op,
                     node.target,
-                    node.args,
-                    tuple(sorted(node.kwargs.items())),
+                    _cse_key_component(node.args),
+                    tuple(
+                        (key, _cse_key_component(val))
+                        for key, val in sorted(node.kwargs.items())
+                    ),
                 )
                 hash(expr_key)
             except TypeError:

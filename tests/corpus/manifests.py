@@ -254,12 +254,13 @@ MANIFESTS: dict[str, Manifest] = {
             "affine_folding:layernorm_affine_absorption": 3,
             "canonicalize:flatten_to_function": 1,
             "canonicalize:transpose_to_function": 1,
-            "identity_folding:add_identity_elision": 1,
+            # No identity_folding:add_identity_elision: the generated
+            # +0.0 add is kept since MKT-1306 (eliding it flips -0.0).
             "structural_attention:mha_to_fast_sdpa": 3,
         },
         egraph_rule_multiset={},
-        node_delta=-8,
-        flops_delta=-1024.0,
+        node_delta=-6,
+        flops_delta=0.0,
         param_byte_delta=-768.0,
         template_props={
             "templates": 1,
@@ -742,12 +743,13 @@ MANIFESTS: dict[str, Manifest] = {
             "affine_folding:layernorm_affine_absorption": 24,
             "canonicalize:flatten_to_function": 1,
             "canonicalize:transpose_to_function": 1,
-            "identity_folding:add_identity_elision": 1,
+            # No identity_folding:add_identity_elision: see the note on
+            # attention_vit_mha_stack above (MKT-1306).
             "structural_attention:mha_to_fast_sdpa": 24,
         },
         egraph_rule_multiset={},
-        node_delta=-50,
-        flops_delta=-128.0,
+        node_delta=-48,
+        flops_delta=0.0,
         param_byte_delta=-3072.0,
         template_props={
             "templates": 1,

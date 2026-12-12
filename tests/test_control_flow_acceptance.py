@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import math
+
 import onnxruntime as ort
 import pytest
 import torch
@@ -44,6 +46,8 @@ class _CondScanModel(nn.Module):
         self, pred: torch.Tensor, xs: torch.Tensor, init: torch.Tensor
     ):
         final, stacked = scan(_combine, init, xs)
+        # D5 interaction (MKT-1306): ``t + 0`` is retained, not elided --
+        # ``+ (+0.0)`` flips a -0.0 input, so elision is refused by contract.
         selected = torch.cond(pred, lambda t: t + 0, lambda t: t * 1, (final,))
         return selected, stacked
 
@@ -81,7 +85,7 @@ class _CondOnlyModel(nn.Module):
     """A ``cond`` whose branches simplify to an alias-breaking clone."""
 
     def forward(self, pred: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
-        return torch.cond(pred, lambda t: t + 0, lambda t: t * 1, (x,))
+        return torch.cond(pred, lambda t: t + -0.0, lambda t: t * 1, (x,))
 
 
 def test_qnn_cond_export_strict_partition_refuses_if() -> None:
@@ -115,13 +119,35 @@ def test_cond_and_bounded_scan_simplify_and_export_single_partition() -> None:
 
     gm, report = _simplify(model, inputs, TargetBackendProfile.tensorrt_orin())
 
-    # 1. Both cond branches lost their ATen identity (the alias-safe clone is
-    #    allowed; an add/mul identity is not).
-    for branch in (gm.true_graph_0, gm.false_graph_0):
-        compute = _compute_targets(branch)
-        assert str(torch.ops.aten.add.Tensor) not in compute
-        assert str(torch.ops.aten.mul.Tensor) not in compute
-        assert len(compute) == 1
+    # 1. Cond branches post-D5 (MKT-1306): the false branch's ``t * 1``
+    #    identity is elided to the alias-breaking clone, but the true
+    #    branch's ``t + 0`` add is RETAINED. Pre-D5 both branches lost
+    #    their identity ops to clones; D5 refuses eliding ``x + (+0.0)``
+    #    by contract because it flips a -0.0 input to +0.0. The retained
+    #    add must be exactly that signed-zero add -- one aten.add.Tensor
+    #    on a (non-negative) zero scalar, matching eager ``t + 0``
+    #    including sign bits -- and no other identity op may remain.
+    true_compute = _compute_targets(gm.true_graph_0)
+    false_compute = _compute_targets(gm.false_graph_0)
+    assert true_compute == [str(torch.ops.aten.add.Tensor)]
+    assert str(torch.ops.aten.mul.Tensor) not in true_compute + false_compute
+    assert len(false_compute) == 1
+    assert "clone" in false_compute[0]
+    add_nodes = [
+        node
+        for node in gm.true_graph_0.graph.nodes
+        if node.op == "call_function"
+        and str(node.target) == str(torch.ops.aten.add.Tensor)
+    ]
+    assert len(add_nodes) == 1
+    scalar = add_nodes[0].args[1]
+    assert scalar == 0
+    assert not (isinstance(scalar, float) and math.copysign(1.0, scalar) < 0.0)
+    probe = torch.tensor([[-0.0, 0.0, 1.0, -1.0]])
+    branch_out = gm.true_graph_0(probe)
+    branch_out = branch_out[0] if isinstance(branch_out, tuple) else branch_out
+    assert torch.equal(branch_out, probe + 0)
+    assert torch.signbit(branch_out).tolist() == torch.signbit(probe + 0).tolist()
 
     # 2. The ten-step scan is unrolled and reported.
     assert _SCAN not in _targets(gm)

@@ -527,7 +527,8 @@ fn full_standard_ruleset_reaches_a_fixpoint() {
         ENode::new("matmul", vec![inner, z], Vec::new()),
         Some(meta(&[4, 32], false)),
     );
-    let zero = scalar(&mut eg, 0.0);
+    // -0.0 is the exact zero addend (MKT-1306); +0.0 must not fire.
+    let zero = scalar(&mut eg, -0.0);
     let one = scalar(&mut eg, 1.0);
     eg.add(
         ENode::new("add", vec![x, zero], Vec::new()),

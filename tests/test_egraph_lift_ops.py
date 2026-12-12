@@ -191,7 +191,8 @@ class _EinsumModule(nn.Module):
         self.register_buffer("w", torch.randn(8, 16))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return torch.einsum("bi,io->bo", x, self.w) + 0.0
+        # ``+ -0.0``: the exact zero spelling that stays elidable (MKT-1306).
+        return torch.einsum("bi,io->bo", x, self.w) + -0.0
 
 
 class _EinsumBatched(nn.Module):
@@ -200,7 +201,7 @@ class _EinsumBatched(nn.Module):
         self.register_buffer("w", torch.randn(2, 8, 16))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return torch.einsum("...ij,...jk->...ik", x, self.w) + 0.0
+        return torch.einsum("...ij,...jk->...ik", x, self.w) + -0.0
 
 
 class _EinsumPermuted(nn.Module):
@@ -209,7 +210,7 @@ class _EinsumPermuted(nn.Module):
         self.register_buffer("w", torch.randn(16, 4))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return torch.einsum("bi,jb->ij", x, self.w) + 0.0
+        return torch.einsum("bi,jb->ij", x, self.w) + -0.0
 
 
 @pytest.mark.parametrize("engine", ENGINES)

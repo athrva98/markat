@@ -442,6 +442,26 @@ def _add_const_refused(first: float, second: float, tag: str) -> bool:
     if extremes is None:
         return False
     return abs(total) > extremes[0]
+def _scalar_zero_sign(meta: ClassMeta) -> int:
+    """Sign of an exact-zero scalar: ``-1`` for ``-0.0``, ``+1`` for ``+0.0``.
+
+    Returns ``0`` for a missing or nonzero scalar value. ``float`` equality
+    alone cannot distinguish the two zero spellings, but the sign bit can:
+    ``x + (-0.0)`` is exact for every ``x`` while ``x + (+0.0)`` flips a
+    negative-zero input, and dually for subtraction (MKT-1306). The check
+    is exact (no tolerance): a tiny nonzero scalar is not a zero identity.
+    """
+    if meta.scalar_val is None:
+        return 0
+    value = float(meta.scalar_val)
+    if value != 0.0:
+        return 0
+    return -1 if math.copysign(1.0, value) < 0.0 else 1
+
+
+def _is_complex_meta(meta: ClassMeta) -> bool:
+    """Whether a class is known complex-typed (unknown dtype stays real)."""
+    return _dtype_tag(meta.dtype) in ("complex64", "complex128")
 
 
 # -- MKT-205: contraction, concat, slice, and conv algebraic helpers ----------
@@ -879,12 +899,17 @@ def build_standard_rules() -> list[RewriteRule]:
     # int32 + 0.0 elided the op and silently dropped torch's float32
     # promotion. div_one gains the shape half of the guard it lacked.
     # sub_self folds only for floating scalars (see _FLOAT_DTYPES).
+    # Signed zero (MKT-1306): add fires only for a -0.0 addend, sub only
+    # for a +0.0 subtrahend; the other spelling flips a -0.0 input. Complex
+    # classes are refused for every identity here: torch complex arithmetic
+    # does not preserve component zero signs even for ``* 1`` / ``/ 1``.
     rules.append(
         RewriteRule(
             name="add_zero_right",
             lhs=PatOp("add", (X, Y)),
             apply_fn=lambda eg, cid, s: s["x"]
-            if _is_scalar_close(eg.classes[s["y"]].meta, 0.0)
+            if _scalar_zero_sign(eg.classes[s["y"]].meta) == -1
+            and not _is_complex_meta(eg.classes[s["x"]].meta)
             and _identity_preserves_dtype(eg, cid, s["x"])
             else None,
         )
@@ -894,7 +919,8 @@ def build_standard_rules() -> list[RewriteRule]:
             name="add_zero_left",
             lhs=PatOp("add", (Y, X)),
             apply_fn=lambda eg, cid, s: s["x"]
-            if _is_scalar_close(eg.classes[s["y"]].meta, 0.0)
+            if _scalar_zero_sign(eg.classes[s["y"]].meta) == -1
+            and not _is_complex_meta(eg.classes[s["x"]].meta)
             and _identity_preserves_dtype(eg, cid, s["x"])
             else None,
         )
@@ -904,7 +930,8 @@ def build_standard_rules() -> list[RewriteRule]:
             name="sub_zero",
             lhs=PatOp("sub", (X, Y)),
             apply_fn=lambda eg, cid, s: s["x"]
-            if _is_scalar_close(eg.classes[s["y"]].meta, 0.0)
+            if _scalar_zero_sign(eg.classes[s["y"]].meta) == 1
+            and not _is_complex_meta(eg.classes[s["x"]].meta)
             and _identity_preserves_dtype(eg, cid, s["x"])
             else None,
         )
@@ -928,6 +955,7 @@ def build_standard_rules() -> list[RewriteRule]:
             lhs=PatOp("mul", (X, Y)),
             apply_fn=lambda eg, cid, s: s["x"]
             if _is_scalar_close(eg.classes[s["y"]].meta, 1.0)
+            and not _is_complex_meta(eg.classes[s["x"]].meta)
             and _identity_preserves_dtype(eg, cid, s["x"])
             else None,
         )
@@ -938,6 +966,7 @@ def build_standard_rules() -> list[RewriteRule]:
             lhs=PatOp("mul", (Y, X)),
             apply_fn=lambda eg, cid, s: s["x"]
             if _is_scalar_close(eg.classes[s["y"]].meta, 1.0)
+            and not _is_complex_meta(eg.classes[s["x"]].meta)
             and _identity_preserves_dtype(eg, cid, s["x"])
             else None,
         )
@@ -948,6 +977,7 @@ def build_standard_rules() -> list[RewriteRule]:
             lhs=PatOp("div", (X, Y)),
             apply_fn=lambda eg, cid, s: s["x"]
             if _is_scalar_close(eg.classes[s["y"]].meta, 1.0)
+            and not _is_complex_meta(eg.classes[s["x"]].meta)
             and _identity_preserves_dtype(eg, cid, s["x"])
             else None,
         )

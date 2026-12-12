@@ -6,17 +6,55 @@
 from __future__ import annotations
 
 import copy
+import math
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable
 
 
-@dataclass(frozen=True)
+def _attr_key(value: Any) -> Any:
+    """Hash/eq key for an e-node attribute, distinguishing ``-0.0``/``+0.0``.
+
+    Plain float equality conflates the two zero spellings (``-0.0 == 0.0``
+    and their hashes agree), which would hashcons a ``+0.0`` scalar onto a
+    ``-0.0`` scalar class and let a signed-zero rule read the wrong sign
+    (MKT-1306). Zero floats therefore key on their sign bit; every other
+    value keeps its plain Python equality/hash.
+    """
+    if isinstance(value, float):
+        if value == 0.0:
+            return ("_float_zero_", math.copysign(1.0, value))
+        return value
+    if isinstance(value, tuple):
+        return tuple(_attr_key(item) for item in value)
+    return value
+
+
+@dataclass(frozen=True, eq=False)
 class ENode:
-    """Canonical expression node whose children are canonical e-class IDs."""
+    """Canonical expression node whose children are canonical e-class IDs.
+
+    Equality and hashing are hand-written (``eq=False``) so attribute
+    comparison goes through :func:`_attr_key`: two nodes whose float
+    attributes differ only in the sign of a zero are *different* nodes.
+    """
 
     op: str
     args: tuple[int, ...] = ()
     attrs: tuple[Any, ...] = ()
+
+    def __eq__(self, other: Any) -> bool:
+        if self is other:
+            return True
+        if not isinstance(other, ENode):
+            return NotImplemented
+        return (
+            self.op == other.op
+            and self.args == other.args
+            and _attr_key(self.attrs) == _attr_key(other.attrs)
+        )
+
+    def __hash__(self) -> int:
+        return hash((self.op, self.args, _attr_key(self.attrs)))
 
     def canonicalize(self, find_fn: Callable[[int], int]) -> ENode:
         if not self.args:
