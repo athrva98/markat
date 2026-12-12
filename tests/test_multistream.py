@@ -19,7 +19,9 @@ from markat.robotics.multistream import (
     _concrete_shape,
     _grid_sample_group_key,
     _grid_sample_options,
+    _hoist_pure_slice_extractions,
     _is_mutating_node,
+    _zipper_stage_blocker,
     _sibling_slice_info,
     _target_op_name,
     _try_unwrap_split_sequence,
@@ -1815,4 +1817,625 @@ def test_submodule_streams_skip_unknown_module_target() -> None:
     graph.create_node("call_module", "missing", (x,), {})
     graph.create_node("call_module", "missing", (x,), {})
     assert vectorize_isomorphic_streams(gm) == []
+
+
+# ---------------------------------------------------------------------------
+# MKT-1332 (#256 slice 2): a plain (non-leaf) custom tower is decomposed by
+# the auto frontend into tower.conv -> tower.norm -> relu -> flatten ->
+# tower.fc, with the per-camera slice extractions interleaved between the
+# stages. The generic zipper's insertion guard (the batched stage must land
+# after its latest input but before its earliest consumer) therefore fires
+# only on the final Linear. Slice 2 hoists the pure slice-extraction nodes
+# to immediately after the stacked source (stable reschedule, mutation
+# window re-derived from the slice-1 guard) so every stage can zipper, and
+# re-derives the mutation/hook/training guards at stage level in the zipper.
+# ---------------------------------------------------------------------------
+
+
+class _PlainVisionTower(nn.Module):
+    def __init__(self, in_channels: int = 3, hidden: int = 8, side: int = 8, out_features: int = 16) -> None:
+        super().__init__()
+        self.conv = nn.Conv2d(in_channels, hidden, 3, padding=1)
+        self.norm = nn.GroupNorm(2, hidden)
+        self.fc = nn.Linear(hidden * side * side, out_features)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.conv(x)
+        x = F.relu(self.norm(x))
+        return self.fc(x.flatten(1))
+
+
+def _stage_module_calls(gm: fx.GraphModule, target: str) -> list[fx.Node]:
+    return [
+        n
+        for n in gm.graph.nodes
+        if n.op == "call_module" and str(n.target) == target
+    ]
+
+
+def _relu_calls(gm: fx.GraphModule) -> list[fx.Node]:
+    return [
+        n
+        for n in gm.graph.nodes
+        if n.op == "call_function" and n.target is F.relu
+    ]
+
+
+def _flatten_method_calls(gm: fx.GraphModule) -> list[fx.Node]:
+    return [
+        n
+        for n in gm.graph.nodes
+        if n.op == "call_method" and n.target == "flatten"
+    ]
+
+
+def _source_slice_positions(gm: fx.GraphModule) -> list[int]:
+    positions = []
+    for idx, node in enumerate(gm.graph.nodes):
+        info = _sibling_slice_info(node)
+        if info is not None and info[0].op == "placeholder":
+            positions.append(idx)
+    return positions
+
+
+def test_vectorize_decomposed_tower_on_getitem_slices() -> None:
+    torch.manual_seed(1332)
+
+    class Scene(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.tower = _PlainVisionTower()
+
+        def forward(self, images: torch.Tensor) -> tuple[torch.Tensor, ...]:
+            a = self.tower(images[:, 0])
+            b = self.tower(images[:, 1])
+            c = self.tower(images[:, 2])
+            return a, b, c
+
+    example = torch.randn(2, 3, 3, 8, 8)
+    gm = _ingested_leaf_scene(Scene(), example)
+    # Pre-fix census: no call_module[tower]; every decomposed stage x3.
+    assert len(_stage_module_calls(gm, "tower.conv")) == 3
+    assert len(_stage_module_calls(gm, "tower.norm")) == 3
+    assert len(_relu_calls(gm)) == 3
+    assert len(_flatten_method_calls(gm)) == 3
+    assert len(_stage_module_calls(gm, "tower.fc")) == 3
+    assert _source_slice_positions(gm) == [1, 7, 13]
+    snapshot = _state_dict_snapshot(gm)
+    with torch.no_grad():
+        ref = gm(example.clone())
+
+    events = vectorize_isomorphic_streams(gm)
+
+    assert [event.rule_name for event in events] == [
+        "isomorphic_stream_batch_vectorization"
+    ]
+    assert events[0].description == (
+        "Vectorized 5 parallel sensor/camera stage(s) (streams=[3]) "
+        "into single batched execution"
+    )
+    # Every stage batched once, at the 3x batch width.
+    assert len(_stage_module_calls(gm, "tower.conv")) == 1
+    assert len(_stage_module_calls(gm, "tower.norm")) == 1
+    assert len(_relu_calls(gm)) == 1
+    assert len(_flatten_method_calls(gm)) == 1
+    assert len(_stage_module_calls(gm, "tower.fc")) == 1
+    assert _stage_module_calls(gm, "tower.conv")[0].meta["markat_shape"] == (6, 8, 8, 8)
+    assert _stage_module_calls(gm, "tower.norm")[0].meta["markat_shape"] == (6, 8, 8, 8)
+    assert _stage_module_calls(gm, "tower.fc")[0].meta["markat_shape"] == (6, 16)
+    # Slices hoisted to immediately after the stacked source placeholder.
+    assert _source_slice_positions(gm) == [1, 2, 3]
+    with torch.no_grad():
+        out = gm(example.clone())
+    assert len(out) == 3
+    for expected, actual in zip(ref, out):
+        assert actual.shape == (2, 16)
+        assert actual.dtype == torch.float32
+        torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
+    _assert_state_dict_unchanged(gm, snapshot)
+    gm.graph.lint()
+
+
+def test_vectorize_decomposed_tower_on_select_slices() -> None:
+    torch.manual_seed(1333)
+
+    class Scene(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.tower = _PlainVisionTower()
+
+        def forward(self, images: torch.Tensor) -> torch.Tensor:
+            a = self.tower(torch.select(images, 1, 0))
+            b = self.tower(torch.select(images, 1, 1))
+            c = self.tower(torch.select(images, 1, 2))
+            return a + b + c
+
+    example = torch.randn(2, 3, 3, 8, 8)
+    gm = _ingested_leaf_scene(Scene(), example)
+    assert len(_stage_module_calls(gm, "tower.conv")) == 3
+    with torch.no_grad():
+        ref = gm(example.clone())
+    events = vectorize_isomorphic_streams(gm)
+    assert [event.rule_name for event in events] == [
+        "isomorphic_stream_batch_vectorization"
+    ]
+    assert len(_stage_module_calls(gm, "tower.conv")) == 1
+    assert len(_stage_module_calls(gm, "tower.fc")) == 1
+    with torch.no_grad():
+        torch.testing.assert_close(gm(example.clone()), ref, atol=1e-5, rtol=1e-5)
+    gm.graph.lint()
+
+
+def test_vectorize_decomposed_tower_on_narrow_squeeze_slices() -> None:
+    torch.manual_seed(1334)
+
+    class Scene(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.tower = _PlainVisionTower()
+
+        def forward(self, images: torch.Tensor) -> torch.Tensor:
+            a = self.tower(torch.narrow(images, 1, 0, 1).squeeze(1))
+            b = self.tower(torch.narrow(images, 1, 1, 1).squeeze(1))
+            c = self.tower(torch.narrow(images, 1, 2, 1).squeeze(1))
+            return a + b + c
+
+    example = torch.randn(2, 3, 3, 8, 8)
+    gm = _ingested_leaf_scene(Scene(), example)
+    assert len(_stage_module_calls(gm, "tower.conv")) == 3
+    with torch.no_grad():
+        ref = gm(example.clone())
+    events = vectorize_isomorphic_streams(gm)
+    assert [event.rule_name for event in events] == [
+        "isomorphic_stream_batch_vectorization"
+    ]
+    assert len(_stage_module_calls(gm, "tower.conv")) == 1
+    assert len(_stage_module_calls(gm, "tower.fc")) == 1
+    with torch.no_grad():
+        torch.testing.assert_close(gm(example.clone()), ref, atol=1e-5, rtol=1e-5)
+    gm.graph.lint()
+
+
+def test_vectorize_decomposed_tower_subset_of_cameras() -> None:
+    # Hoisting does not require the complete camera set: the zipper cats
+    # whichever slices feed the stage, so cameras 0 and 2 batch together.
+    torch.manual_seed(1335)
+
+    class Scene(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.tower = _PlainVisionTower()
+
+        def forward(self, images: torch.Tensor) -> torch.Tensor:
+            return self.tower(images[:, 0]) + self.tower(images[:, 2])
+
+    example = torch.randn(2, 3, 3, 8, 8)
+    gm = _ingested_leaf_scene(Scene(), example)
+    assert len(_stage_module_calls(gm, "tower.conv")) == 2
+    with torch.no_grad():
+        ref = gm(example.clone())
+    events = vectorize_isomorphic_streams(gm)
+    assert [event.rule_name for event in events] == [
+        "isomorphic_stream_batch_vectorization"
+    ]
+    assert "streams=[2]" in events[0].description
+    assert len(_stage_module_calls(gm, "tower.conv")) == 1
+    assert _stage_module_calls(gm, "tower.conv")[0].meta["markat_shape"] == (4, 8, 8, 8)
+    with torch.no_grad():
+        torch.testing.assert_close(gm(example.clone()), ref, atol=1e-5, rtol=1e-5)
+    gm.graph.lint()
+
+
+def test_decomposed_tower_declines_live_mutation_before_slices() -> None:
+    # ``images.mul_(0)`` sits between the stacked source and the slice
+    # extractions, and its result is live in the output. Hoisting the slices
+    # above it (and cat-ing them there) would snapshot pre-mutation values
+    # the original per-camera stages never see, so the hoist and the
+    # first-stage batching must decline, recorded in the declines meta.
+    # Downstream stages may still batch: their inputs are post-mutation
+    # conv intermediates, already materialized when their ``cat`` runs.
+    torch.manual_seed(1336)
+
+    class Scene(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.tower = _PlainVisionTower()
+
+        def forward(
+            self, images: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            zeroed = images.mul_(0)
+            a = self.tower(images[:, 0])
+            b = self.tower(images[:, 1])
+            c = self.tower(images[:, 2])
+            return a, b, c, zeroed[:, 0]
+
+    example = torch.randn(2, 3, 3, 8, 8)
+    # Ingest executes the model once; give it a clone so the live
+    # ``mul_`` cannot zero the pristine example used below.
+    gm = _ingested_leaf_scene(Scene(), example.clone())
+    assert len(_stage_module_calls(gm, "tower.conv")) == 3
+    with torch.no_grad():
+        ref = gm(example.clone())
+    events = vectorize_isomorphic_streams(gm)
+    # The slice-fed first stage declines; downstream stages batch on the
+    # post-mutation conv intermediates, which are already materialized.
+    assert len(_stage_module_calls(gm, "tower.conv")) == 3
+    assert any(
+        "in-place mutation of the stacked source" in d
+        for d in _submodule_declines(gm)
+    )
+    # No hoist past the mutation: the first source slice still sits after
+    # the ``mul_`` node in graph order.
+    mul_positions = [
+        idx
+        for idx, node in enumerate(gm.graph.nodes)
+        if node.op == "call_method" and node.target == "mul_"
+    ]
+    assert mul_positions
+    assert min(_source_slice_positions(gm)) > mul_positions[0]
+    with torch.no_grad():
+        out = gm(example.clone())
+    for expected, actual in zip(ref[:3], out[:3]):
+        torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
+    assert torch.equal(out[3], ref[3])
+    gm.graph.lint()
+
+
+def test_decomposed_tower_declines_live_mutation_after_slices() -> None:
+    # Slices are extracted first, then a live ``images.mul_(0)`` zeroes the
+    # shared storage before the tower stages read the slice views. A batched
+    # ``cat`` inserted after the last slice would snapshot pre-mutation
+    # values, so the first stage must decline even though no hoist is
+    # needed to group the slices.
+    torch.manual_seed(1337)
+
+    class Scene(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.tower = _PlainVisionTower()
+
+        def forward(
+            self, images: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            s0 = images[:, 0]
+            s1 = images[:, 1]
+            s2 = images[:, 2]
+            zeroed = images.mul_(0)
+            a = self.tower(s0)
+            b = self.tower(s1)
+            c = self.tower(s2)
+            return a, b, c, zeroed[:, 0]
+
+    example = torch.randn(2, 3, 3, 8, 8)
+    gm = _ingested_leaf_scene(Scene(), example.clone())
+    assert len(_stage_module_calls(gm, "tower.conv")) == 3
+    with torch.no_grad():
+        ref = gm(example.clone())
+    events = vectorize_isomorphic_streams(gm)
+    # The slice-fed first stage declines; downstream stages batch on the
+    # post-mutation conv intermediates, which are already materialized.
+    assert len(_stage_module_calls(gm, "tower.conv")) == 3
+    assert any(
+        "in-place mutation of the stacked source" in d
+        for d in _submodule_declines(gm)
+    )
+    with torch.no_grad():
+        out = gm(example.clone())
+    for expected, actual in zip(ref[:3], out[:3]):
+        torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
+    assert torch.equal(out[3], ref[3])
+    gm.graph.lint()
+
+
+def test_zipper_declines_hooked_stage_module() -> None:
+    # Stage-level hook guard: a forward hook on a whitelisted stage module
+    # fires once per stream call; batching the stage would fire it once.
+    torch.manual_seed(1338)
+
+    class ConvStreams(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.conv = nn.Conv2d(3, 3, 3, padding=1)
+
+        def forward(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            return self.conv(a) + self.conv(b)
+
+    gm = fx.symbolic_trace(ConvStreams().eval())
+    propagate_metadata(gm, (torch.randn(2, 3, 8, 8), torch.randn(2, 3, 8, 8)))
+    a = torch.randn(2, 3, 8, 8)
+    b = torch.randn(2, 3, 8, 8)
+    with torch.no_grad():
+        ref = gm(a, b)
+    hook_calls: list[int] = []
+
+    def counting_hook(module, args, output):
+        hook_calls.append(1)
+        return output
+
+    gm.conv.register_forward_hook(counting_hook)
+    events = vectorize_isomorphic_streams(gm)
+    assert events == []
+    assert len(_stage_module_calls(gm, "conv")) == 2
+    assert any("forward hooks" in d for d in _submodule_declines(gm))
+    hook_calls.clear()
+    with torch.no_grad():
+        out = gm(a, b)
+    assert len(hook_calls) == 2
+    torch.testing.assert_close(out, ref, atol=1e-6, rtol=1e-6)
+
+
+def test_vectorize_decomposed_tower_with_nonzippered_middle_stage() -> None:
+    # The softmax stage is not in the zipper whitelist, so the reverse
+    # cascade from the final Linear stalls at the softmax and cannot unlock
+    # the early stages by itself: only the slice hoist groups the conv
+    # inputs ahead of every consumer. Conv and norm batch; softmax stays
+    # per-camera on the split outputs.
+    torch.manual_seed(1342)
+
+    class SoftmaxTower(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.conv = nn.Conv2d(3, 8, 3, padding=1)
+            self.norm = nn.GroupNorm(2, 8)
+            self.fc = nn.Linear(8 * 8 * 8, 16)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            x = self.conv(x)
+            x = torch.softmax(self.norm(x), dim=1)
+            x = F.relu(x)
+            return self.fc(x.flatten(1))
+
+    class Scene(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.tower = SoftmaxTower()
+
+        def forward(self, images: torch.Tensor) -> torch.Tensor:
+            a = self.tower(images[:, 0])
+            b = self.tower(images[:, 1])
+            c = self.tower(images[:, 2])
+            return a + b + c
+
+    example = torch.randn(2, 3, 3, 8, 8)
+    gm = _ingested_leaf_scene(Scene(), example)
+    assert len(_stage_module_calls(gm, "tower.conv")) == 3
+    with torch.no_grad():
+        ref = gm(example.clone())
+    events = vectorize_isomorphic_streams(gm)
+    assert [event.rule_name for event in events] == [
+        "isomorphic_stream_batch_vectorization"
+    ]
+    assert len(_stage_module_calls(gm, "tower.conv")) == 1
+    assert len(_stage_module_calls(gm, "tower.norm")) == 1
+    assert (
+        sum(
+            1
+            for n in gm.graph.nodes
+            if n.op == "call_function" and n.target is torch.softmax
+        )
+        == 3
+    )
+    assert _source_slice_positions(gm) == [1, 2, 3]
+    with torch.no_grad():
+        torch.testing.assert_close(gm(example.clone()), ref, atol=1e-5, rtol=1e-5)
+    gm.graph.lint()
+
+
+def test_decomposed_tower_declines_impure_shared_narrow_chain() -> None:
+    # The narrow intermediate of camera 0's extraction also feeds an
+    # unrelated consumer, so its chain is not a pure private view chain:
+    # the whole hoist group declines (recorded). The tower's softmax stage
+    # is not zipper-whitelisted, so the reverse cascade from the final
+    # Linear stalls there and the first stage stays unbatched.
+    torch.manual_seed(1340)
+
+    class SoftmaxTower(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.conv = nn.Conv2d(3, 8, 3, padding=1)
+            self.norm = nn.GroupNorm(2, 8)
+            self.fc = nn.Linear(8 * 8 * 8, 16)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            x = self.conv(x)
+            x = torch.softmax(self.norm(x), dim=1)
+            x = F.relu(x)
+            return self.fc(x.flatten(1))
+
+    class Scene(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.tower = SoftmaxTower()
+
+        def forward(self, images: torch.Tensor) -> tuple[torch.Tensor, ...]:
+            narrow0 = torch.narrow(images, 1, 0, 1)
+            a = self.tower(narrow0.squeeze(1))
+            extra = narrow0.sum()
+            b = self.tower(images[:, 1])
+            c = self.tower(images[:, 2])
+            return a, b, c, extra
+
+    example = torch.randn(2, 3, 3, 8, 8)
+    gm = _ingested_leaf_scene(Scene(), example)
+    assert len(_stage_module_calls(gm, "tower.conv")) == 3
+    with torch.no_grad():
+        ref = gm(example.clone())
+    vectorize_isomorphic_streams(gm)
+    assert len(_stage_module_calls(gm, "tower.conv")) == 3
+    assert any("not a pure view chain" in d for d in _submodule_declines(gm))
+    with torch.no_grad():
+        out = gm(example.clone())
+    for expected, actual in zip(ref[:3], out[:3]):
+        torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
+    assert torch.equal(out[3], ref[3])
+    gm.graph.lint()
+
+
+def test_decomposed_tower_nested_slices_do_not_crash_hoist() -> None:
+    # Two-level slicing (manual graph, deterministic order): the
+    # first-level extracts (x[:, 0/1]) form one hoist group separated by an
+    # unrelated node, and the second-level extracts hang off the x[:, 0]
+    # node itself. Hoisting the first level recreates (erases) that node,
+    # so the second-level group holds a stale source reference and must be
+    # skipped -- never crash -- while its terminals keep reading the
+    # recreated first-level slice.
+    root = nn.Module()
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    x.meta["markat_shape"] = (2, 2, 3, 8)
+    x.meta["markat_dtype"] = torch.float32
+    a = graph.call_function(operator.getitem, (x, (slice(None), 0)))
+    a.meta["markat_shape"] = (2, 3, 8)
+    a.meta["markat_dtype"] = torch.float32
+    mid = graph.call_function(torch.add, (x, x))
+    mid.meta["markat_shape"] = (2, 2, 3, 8)
+    mid.meta["markat_dtype"] = torch.float32
+    b = graph.call_function(operator.getitem, (x, (slice(None), 1)))
+    b.meta["markat_shape"] = (2, 3, 8)
+    b.meta["markat_dtype"] = torch.float32
+    a0 = graph.call_function(operator.getitem, (a, (slice(None), 0)))
+    a0.meta["markat_shape"] = (2, 8)
+    a0.meta["markat_dtype"] = torch.float32
+    a1 = graph.call_function(operator.getitem, (a, (slice(None), 1)))
+    a1.meta["markat_shape"] = (2, 8)
+    a1.meta["markat_dtype"] = torch.float32
+    graph.output((a0, a1, b, mid))
+    gm = fx.GraphModule(root, graph)
+
+    _hoist_pure_slice_extractions(gm)
+
+    gm.graph.lint()
+    live = list(gm.graph.nodes)
+    assert a not in live and b not in live
+    # First-level slices recreated contiguously after the placeholder.
+    assert _sibling_slice_info(live[1]) == (x, 1, 0)
+    assert _sibling_slice_info(live[2]) == (x, 1, 1)
+    # Second-level terminals now read the recreated first-level slice.
+    assert a0.args[0] is live[1]
+    assert a1.args[0] is live[1]
+    example = torch.randn(2, 2, 3, 8)
+    with torch.no_grad():
+        out = gm(example)
+    assert torch.equal(out[0], example[:, 0, 0])
+    assert torch.equal(out[1], example[:, 0, 1])
+    assert torch.equal(out[2], example[:, 1])
+
+
+def test_vectorize_skips_method_flatten_on_batch_dim() -> None:
+    class FlattenMethodBatch(nn.Module):
+        def forward(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            return a.flatten(0) + b.flatten(0)
+
+    gm = fx.symbolic_trace(FlattenMethodBatch().eval())
+    propagate_metadata(gm, (torch.randn(2, 4), torch.randn(2, 4)))
+    assert vectorize_isomorphic_streams(gm) == []
+    assert len(_flatten_method_calls(gm)) == 2
+
+    class FlattenMethodDefault(nn.Module):
+        def forward(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            return a.flatten() + b.flatten()
+
+    # No explicit start_dim defaults to 0: still the whole tensor, declined.
+    gm_default = fx.symbolic_trace(FlattenMethodDefault().eval())
+    propagate_metadata(gm_default, (torch.randn(2, 4), torch.randn(2, 4)))
+    assert vectorize_isomorphic_streams(gm_default) == []
+
+    # Without shape metadata the method-flatten group is not formed.
+    class FlattenMethodOne(nn.Module):
+        def forward(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            return a.flatten(1) + b.flatten(1)
+
+    gm_bare = fx.symbolic_trace(FlattenMethodOne().eval())
+    assert vectorize_isomorphic_streams(gm_bare) == []
+    assert len(_flatten_method_calls(gm_bare)) == 2
+
+
+def test_zipper_declines_training_batchnorm_streams() -> None:
+    # Stage-level training guard: training-mode BatchNorm computes
+    # per-stream batch statistics; one batched call would compute joint
+    # statistics over the packed batch and change numerics.
+    torch.manual_seed(1339)
+
+    class BnStreams(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.bn = nn.BatchNorm2d(3)
+
+        def forward(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            return self.bn(a) + self.bn(b)
+
+    model = BnStreams()
+    model.train()
+    gm = fx.symbolic_trace(model)
+    propagate_metadata(gm, (torch.randn(2, 3, 8, 8), torch.randn(2, 3, 8, 8)))
+    a = torch.randn(2, 3, 8, 8)
+    b = torch.randn(2, 3, 8, 8)
+    with torch.no_grad():
+        ref = gm(a.clone(), b.clone())
+    events = vectorize_isomorphic_streams(gm)
+    assert events == []
+    assert len(_stage_module_calls(gm, "bn")) == 2
+    assert any("batch-norm" in d.lower() for d in _submodule_declines(gm))
+    with torch.no_grad():
+        torch.testing.assert_close(gm(a.clone(), b.clone()), ref, atol=1e-6, rtol=1e-6)
+
+
+def test_zipper_stage_blocker_covers_training_and_hook_forms() -> None:
+    # Mode-insensitive whitelisted ops batch in either mode.
+    assert _zipper_stage_blocker(nn.Conv2d(3, 3, 3).train()) is None
+    assert _zipper_stage_blocker(nn.GroupNorm(2, 4).train()) is None
+    assert _zipper_stage_blocker(nn.BatchNorm2d(3).eval()) is None
+    bn_reason = _zipper_stage_blocker(nn.BatchNorm2d(3).train())
+    assert bn_reason is not None and "batch-norm" in bn_reason
+    inst_tracked = nn.InstanceNorm2d(3, track_running_stats=True).train()
+    inst_reason = _zipper_stage_blocker(inst_tracked)
+    assert inst_reason is not None and "instance-norm" in inst_reason
+    assert _zipper_stage_blocker(nn.InstanceNorm2d(3).train()) is None
+    assert _zipper_stage_blocker(inst_tracked.eval()) is None
+    rng_reason = _zipper_stage_blocker(nn.Dropout(0.5).train())
+    assert rng_reason is not None and "RNG" in rng_reason
+    assert _zipper_stage_blocker(nn.Dropout(0.5).eval()) is None
+
+    hooked = nn.Conv2d(3, 3, 3).eval()
+    hooked.register_forward_hook(lambda module, args, output: output)
+    hook_reason = _zipper_stage_blocker(hooked)
+    assert hook_reason is not None and "forward hooks" in hook_reason
+
+    pre_hooked = nn.Conv2d(3, 3, 3).eval()
+    pre_hooked.register_forward_pre_hook(lambda module, args: args)
+    pre_reason = _zipper_stage_blocker(pre_hooked)
+    assert pre_reason is not None and "forward pre-hooks" in pre_reason
+
+
+def test_hoist_skips_duplicate_slice_indices() -> None:
+    # Two extractions of camera 0 plus one of camera 1 are not a distinct
+    # stream set; the hoist leaves the group untouched and silent.
+    root = nn.Module()
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    x.meta["markat_shape"] = (2, 3, 8)
+    x.meta["markat_dtype"] = torch.float32
+    first = graph.call_function(operator.getitem, (x, (slice(None), 0)))
+    first.meta["markat_shape"] = (2, 8)
+    first.meta["markat_dtype"] = torch.float32
+    mid = graph.call_function(torch.add, (x, x))
+    mid.meta["markat_shape"] = (2, 3, 8)
+    mid.meta["markat_dtype"] = torch.float32
+    dup = graph.call_function(operator.getitem, (x, (slice(None), 0)))
+    dup.meta["markat_shape"] = (2, 8)
+    dup.meta["markat_dtype"] = torch.float32
+    second = graph.call_function(operator.getitem, (x, (slice(None), 1)))
+    second.meta["markat_shape"] = (2, 8)
+    second.meta["markat_dtype"] = torch.float32
+    graph.output((first, dup, second, mid))
+    gm = fx.GraphModule(root, graph)
+    before = [node.name for node in gm.graph.nodes]
+
+    _hoist_pure_slice_extractions(gm)
+
+    assert [node.name for node in gm.graph.nodes] == before
+    assert _submodule_declines(gm) == []
+    gm.graph.lint()
+
 
