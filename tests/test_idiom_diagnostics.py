@@ -790,9 +790,10 @@ def test_recognizer_entrypoint_declines_unknown_dtype_on_raw_graph() -> None:
 class _DecomposedRMSNormCastBeforeGamma(nn.Module):
     """Normalized fp32 tensor cast to fp16 before the fp16 gamma multiply.
 
-    The gamma multiply is reached through a cast, so the recognizer must walk
+    The gamma multiply is reached through casts, so the recognizer must walk
     the cast path (not decline it as a multi-consumer chain) and then decline
-    on the gamma dtype mismatch (fp16 gamma under fp32 compute)."""
+    on the cast-before-gamma dtype check, which fires before the gamma dtype
+    check (fp16 gamma under fp32 compute)."""
 
     def __init__(self, dim: int = 16) -> None:
         super().__init__()
@@ -806,17 +807,78 @@ class _DecomposedRMSNormCastBeforeGamma(nn.Module):
         return (xf * torch.rsqrt(mean_square + 1e-6)).half().float() * self.weight
 
 
-def test_cast_before_gamma_walks_path_then_declines_on_weight_dtype() -> None:
+def test_cast_before_gamma_walks_path_then_declines_on_cast_dtype() -> None:
     torch.manual_seed(1343)
     model = _DecomposedRMSNormCastBeforeGamma().eval()
     x = torch.randn(2, 8, 16)
     gm, report = markat.simplify(model, example_inputs=(x,), config=_struct_only_config())
     declines = _by_rule(report, RMSNORM_DECLINE_RULE)
     assert len(declines) == 1
-    assert "weight dtype mismatch" in declines[0].description
+    assert "cast-before-gamma" in declines[0].description
     assert _fused_rmsnorm_nodes(gm) == []
+    assert len(_by_rule(report, RMSNORM_RULE)) == 1
     with torch.no_grad():
         assert torch.allclose(model(x), gm(x), atol=1e-6)
+
+
+class _DecomposedRMSNormLossyCastBeforeGamma(nn.Module):
+    """fp32 gamma reached through a lossy ``.half().float()`` cast.
+
+    Regression for the MKT-1325 round-1 review finding: the cast path to the
+    gamma multiply was successor-linked but never dtype-checked, so this
+    chain rewrote with the rounding silently deleted (max abs diff ~1.3e-03
+    on CPU). The cast-before-gamma casts must decline exactly like junction
+    casts, leaving the graph bitwise unchanged."""
+
+    def __init__(self, dim: int = 16) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.randn(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        xf = x.float()
+        mean_square = xf.pow(2).mean(dim=-1, keepdim=True)
+        return (xf * torch.rsqrt(mean_square + 1e-6)).half().float() * self.weight
+
+
+def test_lossy_cast_before_fp32_gamma_declines_and_preserves_outputs() -> None:
+    torch.manual_seed(1344)
+    model = _DecomposedRMSNormLossyCastBeforeGamma().eval()
+    x = torch.randn(2, 8, 16)
+    gm, report = markat.simplify(model, example_inputs=(x,), config=_struct_only_config())
+    declines = _by_rule(report, RMSNORM_DECLINE_RULE)
+    assert len(declines) == 1
+    assert "cast-before-gamma" in declines[0].description
+    assert _by_rule(report, RMSNORM_REWRITE_RULE) == []
+    assert _fused_rmsnorm_nodes(gm) == []
+    assert len(_by_rule(report, RMSNORM_RULE)) == 1
+    with torch.no_grad():
+        assert torch.equal(model(x), gm(x))
+
+
+def test_rewritten_rmsnorm_exports_to_same_onnx_form() -> None:
+    """Exporter pin: the rewritten graph exports to the identical decomposed
+    ONNX op list as the original decomposed model (the dynamo exporter
+    decomposes ``rms_norm``), and ORT execution matches the torch original."""
+    import tempfile
+
+    import onnxruntime as ort
+
+    torch.manual_seed(1345)
+    model = _DecomposedRMSNorm().eval()
+    x = torch.randn(2, 8, 16)
+    gm, report = markat.simplify(model, example_inputs=(x,), config=_struct_only_config())
+    assert len(_by_rule(report, RMSNORM_REWRITE_RULE)) == 1
+
+    with tempfile.TemporaryDirectory() as tmp:
+        orig_proto, _ = markat.export_onnx(model, (x,), output_path=f"{tmp}/orig.onnx", verify_ort=False)
+        fused_proto, _ = markat.export_onnx(gm, (x,), output_path=f"{tmp}/fused.onnx", verify_ort=False)
+        assert [n.op_type for n in fused_proto.graph.node] == [n.op_type for n in orig_proto.graph.node]
+        assert "Pow" in [n.op_type for n in fused_proto.graph.node]
+        sess = ort.InferenceSession(f"{tmp}/fused.onnx", providers=["CPUExecutionProvider"])
+        ort_out = sess.run(None, {sess.get_inputs()[0].name: x.numpy()})[0]
+    with torch.no_grad():
+        max_abs = float((torch.from_numpy(ort_out) - model(x)).abs().max())
+    assert max_abs <= 1e-5
 
 
 def test_detector_still_counts_raw_decomposed_chain() -> None:

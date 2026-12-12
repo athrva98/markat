@@ -1692,6 +1692,19 @@ def _evaluate_rmsnorm_chain(
                 None, eps, None, chain.mulback_node,
             )
 
+    # Casts on the path from the multiply-back to the gamma multiply are
+    # deleted together with the chain when the gamma multiply is consumed,
+    # so they get the same treatment as junction casts: a lossy cast there
+    # (e.g. ``.half().float()``) would silently drop its rounding.
+    if candidates:
+        for cast_node in cast_path:
+            if _cast_target_dtype(cast_node) != compute_dtype:
+                return (
+                    f"upcast mismatch: cast-before-gamma cast {cast_node.name} targets "
+                    f"{_cast_target_dtype(cast_node)}, not the compute dtype {compute_dtype}",
+                    None, eps, None, chain.mulback_node,
+                )
+
     # The squared operand must compute in the same dtype as the multiply-back.
     _, square_casts = _cast_chain(chain.square_base_operand)
     if square_casts:

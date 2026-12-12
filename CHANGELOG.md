@@ -23,8 +23,10 @@ All notable changes to Markat are documented here. This project follows
   Declines are recorded (`rmsnorm_recognizer_declined`) with the reason --
   tensor/negative/non-finite eps, inverse-RMS scale other than 1.0,
   non-keepdim mean, extra consumers of intermediate nodes, gamma
-  shape/dtype mismatch or computed gamma, and upcast/dtype mismatches --
-  and declined chains keep their slice-1 diagnostic. Exported ONNX is the
+  shape/dtype mismatch or computed gamma, and upcast/dtype mismatches.
+  Declined chains whose eps is absent or scalar keep their slice-1
+  diagnostic; tensor-eps chains decline without one (the detector has
+  never counted that form). Exported ONNX is the
   same decomposed Pow/ReduceMean/Add/Sqrt/Reciprocal/Mul form as before
   (the dynamo exporter decomposes `rms_norm`), with identical ORT parity.
   Mean-centered (LayerNorm-like) chains are untouched.
