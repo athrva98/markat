@@ -552,17 +552,29 @@ MANIFESTS: dict[str, Manifest] = {
         # fusion, collapsing its ``linear`` + weight/bias ``get_attr`` nodes
         # (3) into one ``call_module`` node -- the -15 pin encoded those
         # leftover get_attrs. FLOPs/params are unchanged.
-        node_delta=-17,
-        flops_delta=-12240.0,
+        # MKT-1335: the weightless ATen stages (relu, adaptive_avg_pool2d)
+        # now zipper-batch alongside flatten (conv/batch_norm stay
+        # per-stem: distinct weight nodes). Each batched stage replaces
+        # 3 nodes with cat + batched stage + split + 3 getitems (+3 net),
+        # so two more batched stages move the pin by +6.
+        node_delta=-11,
+        # MKT-1335: the two additional batched stages each insert a
+        # (6, 8, 16, 16) ``cat`` the cost model prices per element
+        # (2 x 12288 = 24576), moving the delta from -12240 to +12336;
+        # the conv/BN fusion savings underneath are unchanged.
+        flops_delta=12336.0,
         # MKT-1312: the 3 conv-BN fused weights/biases are now registered as
         # Parameters (were buffers, uncounted by parameter accounting):
         # 3 x (864.0 + 32.0) = +2688.0, so -2880.0 + 2688.0 = -192.0.
         # Rules, node_delta and flops_delta unchanged.
         param_byte_delta=-192.0,
+        # MKT-1335: with relu/adaptive_avg_pool2d zipper-batched, the
+        # three stems no longer survive as identical template instances
+        # for the block-template matcher to detect.
         template_props={
-            "templates": 1,
-            "instances": 3,
-            "saturated_templates": 1,
+            "templates": 0,
+            "instances": 0,
+            "saturated_templates": 0,
             "instantiated_instances": 0,
             "fallback_templates": 0,
             "fallback_instances": 0,
