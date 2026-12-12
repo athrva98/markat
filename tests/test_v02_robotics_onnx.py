@@ -277,7 +277,15 @@ def test_smoothquant_outlier_migration_and_qnn_asymmetric_qdq() -> None:
         target_backend=qnn,
         quantization=markat.QuantizationConfig(min_sqnr_db=25.0, protected_module_patterns=[]),
     )
-    gm_qnn, _ = markat.simplify(m, example_inputs=cal[0], calibration_data=cal, config=cfg_qnn)
+    gm_qnn, rep_qnn = markat.simplify(m, example_inputs=cal[0], calibration_data=cal, config=cfg_qnn)
+    # Pin the selection itself (MKT-1339 review): the SQNR floor below alone
+    # would also pass on an FP16 fallback, silently losing the INT8 QDQ
+    # coverage. Measured post-inflation on this fixture: fc still selects
+    # INT8_STATIC_QDQ (fidelity 36.9 dB), so no budget widening is needed.
+    assert any(
+        decision.scheme == markat.QuantScheme.INT8_STATIC_QDQ
+        for decision in rep_qnn.quantization_map.values()
+    ), f"QNN sub-arm no longer selects INT8_STATIC_QDQ: {rep_qnn.quantization_map}"
     _, qnn_onnx_rep = markat.export_onnx(gm_qnn, cal[0], target_backend=qnn, strict_single_partition=True)
     assert qnn_onnx_rep.is_zero_fallback_single_partition
     assert qnn_onnx_rep.ort_fidelity is not None

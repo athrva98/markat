@@ -159,14 +159,15 @@ def test_int8_distortion_inflation_matches_measured_rollout_ratio() -> None:
 
 
 def test_int8_rollout_ratio_multi_seed_and_oracle_decomposition() -> None:
-    # Measured ratios: 1338:125.4, 1339:33.0, 42:37.2, 7:10.5, 2024:142.0.
+    # Measured ratios: 1338:125.4, 1339:33.0, 42:37.2, 7:10.5, 2024:142.0,
+    # 123:91.9.
     # Every seed is materially above 1 (the >=2x decision threshold) and
     # oracle recalibration on the reference rollout states recovers at
     # least 34x of the rollout error -- drift past calibration, not
     # compounding, is the mechanism -- so the adopted factor must cover
     # the worst seed.
     ratios: list[float] = []
-    for seed in (1338, 1339, 42, 7, 2024):
+    for seed in (1338, 1339, 42, 7, 2024, 123):
         model, s0 = _seeded_fixture(seed)
         profile = _profile(model, s0)
         ref_traj = _rollout_states(model, s0)

@@ -506,7 +506,13 @@ All notable changes to Markat are documented here. This project follows
   path itself (ResNet fused-INT8 export, ORT execution gate, SmoothQuant
   fidelity comparison) now widen the planner budget through the
   established forcing idiom; their measured fidelity floors are
-  unchanged.
+  unchanged. The rotation-acceptance INT8 arms take the same widening
+  (INT4 arms and the INT4 planner-refusal measurement untouched): at a
+  fixed INT8 policy the ``rotation_fwht_nonlinear`` delta re-measures at
+  +4.911 dB FX / +3.696 dB ORT (previously acceptance-met at +7.6 / +8.5
+  dB under a planner-drift confound) and ``rotation_outlier_vit`` at
+  -3.001 / -2.695 dB, so both rows are re-pinned as <6 dB findings with
+  the 6.0 dB threshold unchanged.
 - MKT-1331 (MKT-1309 item 4): tensor-constant folds in the e-graph now
   carry per-element bounds. `mul_const_assoc`, `add_const_assoc`,
   `div_const_to_mul_recip` and `absorb_scale_into_matmul` previously

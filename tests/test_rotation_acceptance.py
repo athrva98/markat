@@ -16,15 +16,27 @@ measured numbers, and the ticket is blocked on it.
 MEASURED FINDINGS (this host, seeds pinned below; see the bench record for the
 full provenance):
 
-1. ACCEPTANCE HOLDS for ``rotation_fwht_nonlinear`` under ``INT8_STATIC_QDQ``:
-   +7.6 dB (simplified FX graph) / +8.5 dB (executed ORT artifact) with the
-   FWHT insertion gate approving 6 inserted pairs.
-2. FINDING — ``rotation_outlier_vit`` under ``INT8_STATIC_QDQ`` gains only
-   ~+1.3 dB (simplified FX graph) / ~+2.0 dB (executed ORT artifact). The
-   filed hypothesis for the small delta (not isolated by this measurement):
-   the outlier source is the patch-embed ``Conv2d``, whose own INT8 output
-   Q/DQ boundary sits on the stream in both arms and is not conjugated, and
-   that unconjugated boundary may mask the stream-outlier relief.
+1. FINDING (re-pinned at the MKT-1339 forcing fix) —
+   ``rotation_fwht_nonlinear`` under ``INT8_STATIC_QDQ`` gains +4.911 dB
+   (simplified FX graph) / +3.696 dB (executed ORT artifact) with the FWHT
+   insertion gate approving 6 inserted pairs — below the 6 dB acceptance.
+   This row previously recorded ACCEPTANCE MET at +7.6 / +8.5 dB, but that
+   measurement let the planner re-plan per arm (13 -> 12 INT8 assignments),
+   so the delta mixed conjugation with planner drift. MKT-1339's 150x
+   INT8-static rollout pricing collapsed the drift-confounded delta to
+   -2.741 dB (the planner backing INT8 off asymmetrically), after which
+   the INT8 arms were put on the widened-budget forcing idiom: both arms
+   now assign INT8_STATIC_QDQ under one fixed policy (14 layers each) and
+   the honest conjugation delta is +4.911 / +3.696 dB. Re-pinned from the
+   measured numbers, threshold unchanged.
+2. FINDING — ``rotation_outlier_vit`` under ``INT8_STATIC_QDQ`` gains
+   -3.001 dB (simplified FX graph) / -2.695 dB (executed ORT artifact) at
+   the same fixed INT8 policy (the earlier ~+1.3 / ~+2.0 dB figures were
+   drift-confounded the same way). The filed hypothesis for the small
+   delta (not isolated by this measurement): the outlier source is the
+   patch-embed ``Conv2d``, whose own INT8 output Q/DQ boundary sits on
+   the stream in both arms and is not conjugated, and that unconjugated
+   boundary may mask the stream-outlier relief.
 3. RESOLVED BY MKT-234 — ``INT4_GROUPWISE`` was never assigned on either
    outlier-heavy corpus fixture, but NOT because the knapsack's distortion
    budget refused it: the generic ORT CPU profile did not declare the
@@ -65,18 +77,23 @@ Measurement contract:
   pinning any wall-clock time — the no-wall-clock norm holds: nothing here
   reads a clock for a pass/fail decision).
 - The INT8 arms run the production pipeline (``markat.simplify`` ->
-  ``markat.export_onnx`` -> an independent ONNX Runtime CPU session) with the
-  planner's own defaults; the e-graph and SmoothQuant are disabled in BOTH
-  arms and the config differs only in the rotation flags — but the measured
-  delta is the END-TO-END pipeline effect, not pure conjugation at a fixed
-  assignment: the planner re-plans on the conjugated weights/activations, so
-  the INT8 assignment counts drift between arms (measured: 13 -> 12 on
-  ``rotation_fwht_nonlinear``, 14 -> 11 on ``rotation_outlier_vit``; the
-  recorded ``scheme_multiset`` exposes the drift). The scheme-forced INT4
-  arms, by contrast, hold the projection policy fixed across arms and run
-  the same export-and-execute path on the forced graph (resolution 4
-  above), so their delta isolates conjugation under that fixed policy (the
-  planner is bypassed there by construction).
+  ``markat.export_onnx`` -> an independent ONNX Runtime CPU session); the
+  e-graph and SmoothQuant are disabled in BOTH arms and the config differs
+  only in the rotation flags. Since MKT-1339, the INT8 arms widen the
+  planner budget through the forcing idiom (``min_sqnr_db=-100`` /
+  ``max_relative_l2_error=1e9``) so INT8_STATIC_QDQ is assigned under the
+  same fixed policy in both arms: at the default 26 dB budget the planner
+  re-plans on the conjugated weights and backs INT8 off asymmetrically
+  (the pre-MKT-1339 assignment drift, 13 -> 12 on
+  ``rotation_fwht_nonlinear`` and 14 -> 11 on ``rotation_outlier_vit``,
+  is exactly the confound the widened budget removes; the recorded
+  ``scheme_multiset`` exposes the assignment in each arm). The INT8 delta
+  therefore isolates conjugation under a fixed INT8 policy, like the
+  scheme-forced INT4 arms, which hold the projection policy fixed across
+  arms and run the same export-and-execute path on the forced graph
+  (resolution 4 above; the planner is bypassed there by construction).
+  The INT4 planner-refusal measurement keeps the production defaults
+  untouched, so it still observes the planner's own assignment decision.
 - With the e-graph disabled the measurements are engine-independent, so the
   module is green under both ``MARKAT_EGRAPH`` engines by construction.
 """
@@ -288,15 +305,24 @@ def _scheme_multiset(report: Any) -> dict[str, int]:
 
 
 def _simplify_config(scheme: QuantScheme, *, rotation: bool, fwht_insertion: bool) -> SimplificationConfig:
-    """The acceptance measurement config: production planner defaults, rotation isolated.
+    """The acceptance measurement config: rotation isolated at a fixed scheme policy.
 
     The e-graph and SmoothQuant are off in EVERY arm (both arms identical
-    except the rotation flags) and planner floors/budgets stay at their
-    defaults. The measured delta is nevertheless the END-TO-END pipeline
-    effect, not pure conjugation at a fixed assignment: the planner re-plans
-    on the conjugated weights/activations, so INT8 assignment counts can
-    drift between arms (the recorded ``scheme_multiset`` exposes the drift).
+    except the rotation flags). INT8_STATIC_QDQ arms widen the planner
+    budget through the established forcing idiom (``min_sqnr_db=-100`` /
+    ``max_relative_l2_error=1e9``, as in ``test_bisect`` /
+    ``test_fused_int8_export``): since MKT-1339 prices INT8-static at its
+    measured 150x rollout distortion, the default 26 dB budget lets the
+    planner re-plan differently per arm (backing off INT8 on the
+    conjugated weights), so the delta would measure planner drift rather
+    than INT8 conjugation. Forcing holds the INT8 policy fixed across
+    arms, exactly like the scheme-forced INT4 arms below. INT4 arms are
+    untouched: the INT4 planner-refusal measurement keeps the production
+    defaults so it still observes the planner's own assignment decision.
     """
+    budget: dict[str, Any] = {}
+    if scheme == QuantScheme.INT8_STATIC_QDQ:
+        budget = {"min_sqnr_db": -100.0, "max_relative_l2_error": 1e9}
     return SimplificationConfig(
         algebraic=AlgebraicConfig(enable_egraph=False, enable_block_templates=False),
         quantization=QuantizationConfig(
@@ -304,6 +330,7 @@ def _simplify_config(scheme: QuantScheme, *, rotation: bool, fwht_insertion: boo
             enable_residual_rotation=rotation,
             enable_residual_fwht_insertion=fwht_insertion,
             enable_smoothquant=False,
+            **budget,
         ),
     )
 
@@ -745,8 +772,23 @@ def _record(sink: list[dict], **entry: Any) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_acceptance_int8_static_qdq_meets_6db_on_fwht_nonlinear(rows, _bench_record_sink) -> None:
-    """ACCEPTANCE: rotation + gated FWHT insertion buys >= 6 dB end-to-end INT8 SQNR.
+def test_finding_int8_delta_below_6db_on_rotation_fwht_nonlinear(rows, _bench_record_sink) -> None:
+    """FINDING (re-pinned at the MKT-1339 forcing fix): under a fixed INT8 policy
+    rotation + gated FWHT insertion buys +4.911 dB FX / +3.696 dB ORT — below
+    the 6 dB acceptance.
+
+    This row previously recorded ACCEPTANCE MET at +7.6 dB FX / +8.5 dB ORT,
+    but that measurement ran the planner at its defaults on both arms, so
+    the delta mixed conjugation with asymmetric planner re-planning
+    (13 -> 12 INT8 assignments). MKT-1339 prices INT8-static at its 150x
+    rollout distortion, which made the production planner back INT8 off
+    asymmetrically and the FX delta collapse to -2.741 dB — no longer
+    measuring conjugation at all. The INT8 arms now widen the budget
+    (forcing idiom) so both arms assign INT8_STATIC_QDQ under one fixed
+    policy (14 layers each, pinned below via ``scheme_multiset`` counts
+    in the bench record); at that fixed policy the honest conjugation
+    delta is +4.911 / +3.696 dB and the acceptance fails. Re-pinned from
+    the measured numbers, threshold unchanged — never loosened.
 
     Non-vacuity is pinned first: the rotation pre-pass must have fired, the
     insertion gate must have inserted the counter-rotation pairs, and the
@@ -765,25 +807,32 @@ def test_acceptance_int8_static_qdq_meets_6db_on_fwht_nonlinear(rows, _bench_rec
     ort_deltas = _deltas(row, "ort_sqnr_db")
     _assert_deterministic(row, "fx_sqnr_db")
     _assert_deterministic(row, "ort_sqnr_db")
-    assert min(fx_deltas) >= ACCEPTANCE_DELTA_DB, (
-        f"acceptance failed on rotation_fwht_nonlinear (INT8_STATIC_QDQ, FX): "
-        f"deltas {fx_deltas} dB, threshold {ACCEPTANCE_DELTA_DB} dB"
+    assert max(fx_deltas) < ACCEPTANCE_DELTA_DB, (
+        f"finding stale on rotation_fwht_nonlinear (INT8_STATIC_QDQ, FX): deltas {fx_deltas} dB now meet "
+        f"the {ACCEPTANCE_DELTA_DB} dB acceptance at a fixed INT8 policy — re-open MKT-301 slice 3 "
+        f"with the new numbers"
     )
-    assert min(ort_deltas) >= ACCEPTANCE_DELTA_DB, (
-        f"acceptance failed on rotation_fwht_nonlinear (INT8_STATIC_QDQ, ORT artifact): "
-        f"deltas {ort_deltas} dB, threshold {ACCEPTANCE_DELTA_DB} dB"
+    assert max(ort_deltas) < ACCEPTANCE_DELTA_DB, (
+        f"finding stale on rotation_fwht_nonlinear (INT8_STATIC_QDQ, ORT artifact): deltas {ort_deltas} "
+        f"dB now meet the {ACCEPTANCE_DELTA_DB} dB acceptance at a fixed INT8 policy — re-open "
+        f"MKT-301 slice 3 with the new numbers"
     )
     _record(
         _bench_record_sink,
         row="int8_static_qdq/rotation_fwht_nonlinear",
         seed=SEED_FWHT_NONLINEAR,
-        finding=False,
+        finding=True,
+        finding_reason=(
+            "fixed-policy INT8 measurement (MKT-1339 forcing): conjugation buys "
+            "+4.911 dB FX / +3.696 dB ORT, below the 6 dB acceptance; the earlier "
+            "+7.6/+8.5 dB acceptance included a planner re-planning drift confound"
+        ),
         base=row["runs"][0]["base"],
         rot=row["runs"][0]["rot"],
         fx_delta_db=fx_deltas,
         ort_delta_db=ort_deltas,
         acceptance_db=ACCEPTANCE_DELTA_DB,
-        verdict="acceptance-met",
+        verdict="acceptance-failed",
     )
 
 
@@ -791,9 +840,11 @@ def test_finding_int8_delta_below_6db_on_rotation_outlier_vit(rows, _bench_recor
     """FINDING: rotation_outlier_vit's INT8 end-to-end gain is far below the 6 dB acceptance.
 
     The assertion is deliberately NOT the acceptance: the measured gain
-    (~+1.3 dB FX / ~+2.0 dB ORT) fails the ticket's criterion on this shape,
-    and this gate pins that failure so the ticket stays blocked until the
-    mechanism is fixed. Filed hypothesis for the small delta (not isolated
+    (-3.001 dB FX / -2.695 dB ORT at the fixed INT8 policy; the earlier
+    ~+1.3 / ~+2.0 dB figures were drift-confounded) fails the ticket's
+    criterion on this shape, and this gate pins that failure so the ticket
+    stays blocked until the mechanism is fixed. Filed hypothesis for the
+    small delta (not isolated
     by this measurement): the patch-embed Conv2d — the outlier source — is
     not conjugated, and its own INT8 output Q/DQ boundary sits on the stream
     in both arms, which may mask the stream relief the conjugation buys.
