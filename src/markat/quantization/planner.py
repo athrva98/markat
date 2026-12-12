@@ -42,6 +42,48 @@ from markat.report import FidelityMetrics, LayerQuantDecision, RewriteEvent
 _MEET_QUALITY = "meet_quality_maximize_speed"
 _MEET_LATENCY = "meet_latency_maximize_quality"
 
+# MKT-1338: FP8 (E4M3) QDQ activation scales are calibrated to the observed
+# activation range, so per-layer distortion is measured only on in-range
+# calibration inputs. On an iterative (rollout) consumer the state drifts
+# outside that range and clipped activations saturate: on the MKT-1338
+# fixture (multi-layer velocity model, 10-step Euler rollout, single-batch
+# calibration) measured rollout distortion energy exceeds the sum of
+# isolated estimates by 12.5x (FP8-all) and the planner-selected mixed
+# assignment's rollout SQNR sits 12.9 dB below its single-step SQNR
+# (19.5x energy), while FP16 (no calibrated activation clip) measures
+# 0.58x. The planner has no rollout semantics for arbitrary model
+# signatures, so single-step verification cannot observe this; instead
+# FP8 candidates are priced at 20x isolated distortion -- conservative
+# against both fixture measurements -- until calibration covers the
+# operating distribution.
+_FP8_DISTORTION_INFLATION = 20.0
+
+# MKT-1338: QDQ overhead sweeps over the activation tensors, counted from
+# the exported ONNX census of each scheme's Linear lowering (one Gemm plus
+# elementwise Cast/Div/Clip/Mul/QuantizeLinear/DequantizeLinear nodes;
+# weight-side Cast/Mul on static initializers fold at export and are not
+# priced). Each pass is one deterministic elementwise sweep (1 flop and
+# 4 bytes of FP32 traffic per element) added to the roofline latency.
+_QDQ_OVERHEAD_PASSES: dict[QuantScheme, tuple[int, int]] = {
+    QuantScheme.FP32: (0, 0),
+    QuantScheme.FP16: (1, 1),
+    QuantScheme.BF16: (1, 1),
+    QuantScheme.FP8_E4M3_QDQ: (5, 1),
+    QuantScheme.INT8_STATIC_QDQ: (1, 2),
+    QuantScheme.INT8_DYNAMIC: (5, 2),
+    QuantScheme.INT8_WEIGHT_ONLY: (0, 0),
+    QuantScheme.INT4_GROUPWISE: (1, 1),
+}
+
+
+def _qdq_overhead_work(
+    scheme: QuantScheme, in_elems: int, out_elems: int
+) -> tuple[float, float]:
+    """Deterministic (flops, bytes) of a scheme's QDQ activation sweeps."""
+    in_passes, out_passes = _QDQ_OVERHEAD_PASSES.get(scheme, (0, 0))
+    elems = in_passes * int(in_elems) + out_passes * int(out_elems)
+    return float(elems), float(elems * 4)
+
 
 @dataclass
 class _CandidateEval:
@@ -211,11 +253,20 @@ def _evaluate_layer_candidates(
                 sqnr = 10.0 * math.log10(max(ref_energy, 1e-12) / err_energy)
 
             est_global_distortion = err_energy * scale_to_batch * (amp ** 2)
+            if scheme == QuantScheme.FP8_E4M3_QDQ:
+                # MKT-1338: price FP8 at its measured rollout distortion,
+                # not its in-range isolated distortion (see the constant).
+                est_global_distortion *= _FP8_DISTORTION_INFLATION
+                if sqnr < 120.0:
+                    sqnr -= 10.0 * math.log10(_FP8_DISTORTION_INFLATION)
             bytes_saved = max(orig_bytes - qbytes, 0)
             # Benefit is deterministic byte savings only. A throughput multiplier
             # would be a fabricated speed claim: speed must be measured per target.
             benefit = float(bytes_saved)
 
+            ov_flops, ov_bytes = _qdq_overhead_work(
+                scheme, x_eval.numel(), y_ref.numel()
+            )
             candidates.append(
                 _CandidateEval(
                     scheme=scheme,
@@ -224,7 +275,9 @@ def _evaluate_layer_candidates(
                     distortion=est_global_distortion,
                     sqnr_db=sqnr,
                     latency_ms=_roofline_latency_ms(
-                        work_flops, qbytes + activation_bytes, hw
+                        work_flops + ov_flops,
+                        qbytes + activation_bytes + ov_bytes,
+                        hw,
                     ),
                 )
             )
