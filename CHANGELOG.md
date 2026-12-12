@@ -27,6 +27,37 @@ All notable changes to Markat are documented here. This project follows
   engines, matching the export spelling of the same module), while declared
   dynamic shapes and no-example propagation decline unchanged; corpus
   manifests unchanged.
+- MKT-1350: sigmoid e-graph lift + silu recombination for decomposed SwiGLU
+  (the MKT-1342 census's ranked #3 item). Census (auto FX, export raw,
+  export decomposed): raw export already carries ``aten.silu.default``
+  (lifted), but the decomposed form rewrites silu as
+  ``aten.mul.Tensor(x, aten.sigmoid.default(x))`` and the sigmoid node
+  resolved to no descriptor -- 6 nodes unlifted in the census fixture -- so
+  decomposed SwiGLU gates stayed opaque; auto graphs spell the same op
+  ``torch.sigmoid(x)`` / ``x.sigmoid()``, likewise unregistered. The new
+  ``sigmoid`` descriptor (``aten.sigmoid.default``, ``torch.sigmoid``, the
+  ``Tensor.sigmoid`` method; in-place ``sigmoid_`` and the ``out`` overload
+  stay unregistered) lifts to a canonical ``sigmoid`` e-node priced and
+  spliced like relu/gelu/silu, and the metadata seeder stamps sigmoid's
+  true result dtype (integral inputs promote to the default float). At
+  lift time -- the addmm-style placement, so both engines share one lift
+  and no new e-graph rule exists -- a mul whose operand is exactly that
+  sigmoid applied to the mul's other operand (same node, single-use
+  sigmoid, matching known real floating dtypes, either operand order)
+  canonicalizes to the fused ``silu`` e-node; every other shape (different
+  operand, multi-use sigmoid, integral/complex/unknown/mismatched dtypes)
+  keeps the decomposed mul+sigmoid. Measured parity of the recombination
+  (400k-point sweep, CPU kernels): fused silu is not bitwise equal to
+  ``x * sigmoid(x)`` in any dtype -- fp32 max rel diff 2.5e-07 (~2 ulp,
+  max abs 9.5e-07), fp64 2.2e-16 (1 ulp), bf16 max rel 2^-7, fp16 exceeds
+  2 ulp only in the sub-2e-4 output tail (abs diff below 2^-7) -- pinned
+  per dtype in `test_egraph_lift_ops` and accepted under the same
+  tolerance class as the existing canonical expansions (addmm ->
+  matmul+add, absorb-scale reassociation); integral inputs decline
+  outright because fused silu rejects them while sigmoid promotes.
+  Decomposed-census fixture: sigmoid lift coverage 0/3 -> 3/3 per tower,
+  each gate splices back as one fused ``F.silu``; corpus manifests
+  unchanged.
 - MKT-1346 (profiling slice 2a): structural recognition fused into shared
   sweeps. Phase 1A previously ran eight sequential whole-graph scans
   (fold, MHA, functional SDPA, decomposed baddbmm, eager-attention SDPA,

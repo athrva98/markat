@@ -741,6 +741,20 @@ def _promoted_binary_dtype(
     return result.dtype if isinstance(result, torch.Tensor) else None
 
 
+def _sigmoid_result_dtype(dtype: torch.dtype | None) -> torch.dtype | None:
+    """True ``torch.sigmoid`` result dtype for a known input dtype (MKT-1350).
+
+    Sigmoid preserves floating-point and complex dtypes and promotes
+    integral/bool inputs to the default float; an unknown input dtype stays
+    unknown rather than inheriting a fabricated stamp.
+    """
+    if dtype is None:
+        return None
+    if dtype.is_floating_point or dtype.is_complex:
+        return dtype
+    return torch.get_default_dtype()
+
+
 def _promoted_cat_dtype(tensors: Any) -> torch.dtype | None:
     """True torch result dtype of ``cat`` over tensor operands, or ``None``."""
     if not isinstance(tensors, (tuple, list)) or not tensors:
@@ -915,6 +929,13 @@ def _propagate_shapes_from_seeds(
             elif op_name in ("relu", "gelu", "silu"):
                 node.meta["markat_shape"] = s0
                 _stamp_dtype(node, dt0)
+            elif op_name == "sigmoid":
+                # MKT-1350: unlike the other activations, sigmoid promotes
+                # integral inputs, so the input dtype cannot be stamped
+                # verbatim (the generic fallback would tag an int32 result
+                # as int32 and license dtype-sensitive folds on a false tag).
+                node.meta["markat_shape"] = s0
+                _stamp_dtype(node, _sigmoid_result_dtype(dt0))
             elif op_name == "unsqueeze" and s0 is not None and len(node.args) >= 2:
                 dim = node.args[1]
                 if isinstance(dim, int) and not isinstance(dim, bool):
