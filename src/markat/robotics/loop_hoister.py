@@ -9,7 +9,7 @@ import copy
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 import operator
-from typing import Any, Sequence
+from typing import Any, Literal, Sequence
 
 import sympy
 import torch
@@ -25,6 +25,47 @@ from markat.frontend.metadata import _is_export_dim, propagate_metadata
 from markat.passes.folding import _set_submodule
 from markat.report import FidelityMetrics, SimplificationReport
 from markat.structure.specializer import _extract_qkv_linears_from_mha
+
+#: Euler rollout time convention. ``"noise_at_zero"`` integrates
+#: ``t: 0 -> 1`` with signed step ``dt = +1/K`` (the historical Markat
+#: behaviour and the default). ``"noise_at_one"`` integrates ``t: 1 -> 0``
+#: with signed step ``dt = -1/K`` for policies whose host integrator starts
+#: from noise at ``t = 1`` (the NOISE_AT_ONE convention). The update is
+#: ``x += dt * v_theta(x, t, scene)`` under both conventions, so the sign of
+#: ``dt`` and the starting time both flip: declaring the wrong convention
+#: silently produces wrong actions.
+RolloutConvention = Literal["noise_at_zero", "noise_at_one"]
+
+
+def _validate_rollout_convention(convention: RolloutConvention) -> RolloutConvention:
+    """Return ``convention`` unchanged, or fail loudly naming both valid values."""
+    if convention not in ("noise_at_zero", "noise_at_one"):
+        raise ValueError(
+            f"unknown rollout convention {convention!r}: expected 'noise_at_zero' or "
+            "'noise_at_one'. 'noise_at_zero' integrates t: 0 -> 1 with dt=+1/K; "
+            "'noise_at_one' integrates t: 1 -> 0 with dt=-1/K for NOISE_AT_ONE "
+            "host integrators. The declaration must match the host integrator: "
+            "a wrong convention silently produces wrong actions."
+        )
+    return convention
+
+
+def _rollout_time_grid(
+    num_steps: int, convention: RolloutConvention
+) -> tuple[float, float, float]:
+    """Return ``(t_start, t_end, dt_signed)`` for a ``num_steps`` Euler rollout.
+
+    ``dt_signed`` is ``+1/K`` under ``noise_at_zero`` and ``-1/K`` under
+    ``noise_at_one``; step ``k`` evaluates the velocity at
+    ``t_start + k * dt_signed``. The denominator follows the historical
+    ``max(num_steps, 1)`` guard, so a zero-step rollout reports
+    ``t_end == t_start`` and never divides by zero.
+    """
+    validated = _validate_rollout_convention(convention)
+    magnitude = 1.0 / max(num_steps, 1)
+    if validated == "noise_at_one":
+        return (1.0, 0.0 if num_steps > 0 else 1.0, -magnitude)
+    return (0.0, 1.0 if num_steps > 0 else 0.0, magnitude)
 
 
 @dataclass
@@ -63,7 +104,16 @@ class LoopHoistReport:
 
 
 class HoistedDiffusionRollout(nn.Module):
-    """Dual-rate Robotics/AV policy executing `scene_encoder` once per tick and `denoise_step` K times."""
+    """Dual-rate Robotics/AV policy executing `scene_encoder` once per tick and `denoise_step` K times.
+
+    Rollout time convention (``convention``): the default ``"noise_at_zero"``
+    integrates ``t: 0 -> 1`` with ``dt = +1/K``, which is the historical
+    Markat behaviour. Policies whose host integrator uses NOISE_AT_ONE --
+    starting from noise at ``t = 1`` and integrating ``t: 1 -> 0`` with a
+    negative step -- MUST pass ``convention="noise_at_one"`` (here or to
+    :meth:`rollout_euler`); Markat cannot infer the host convention, and
+    the wrong declaration silently produces wrong actions.
+    """
 
     def __init__(
         self,
@@ -72,6 +122,8 @@ class HoistedDiffusionRollout(nn.Module):
         varying_indices: tuple[int, ...],
         invariant_indices: tuple[int, ...],
         num_steps: int = 10,
+        *,
+        convention: RolloutConvention = "noise_at_zero",
     ) -> None:
         super().__init__()
         self.scene_encoder = scene_encoder
@@ -79,6 +131,7 @@ class HoistedDiffusionRollout(nn.Module):
         self.varying_indices = varying_indices
         self.invariant_indices = invariant_indices
         self.num_steps = num_steps
+        self.convention = _validate_rollout_convention(convention)
 
     def encode_scene(self, *invariant_inputs: torch.Tensor) -> tuple[torch.Tensor, ...]:
         cached = self.scene_encoder(*invariant_inputs)
@@ -103,16 +156,33 @@ class HoistedDiffusionRollout(nn.Module):
         init_action: torch.Tensor,
         *invariant_scene_inputs: torch.Tensor,
         num_steps: int | None = None,
+        convention: RolloutConvention | None = None,
     ) -> torch.Tensor:
-        """Execute a complete K-step Flow-Matching Euler ODE integration `x_{k+1} = x_k + dt * v_theta(x_k, t_k, C)`."""
+        """Execute a complete K-step Flow-Matching Euler ODE integration `x_{k+1} = x_k + dt * v_theta(x_k, t_k, C)`.
+
+        ``convention=None`` (default) uses this rollout's declared
+        :attr:`convention`, itself defaulting to ``"noise_at_zero"``
+        (``t: 0 -> 1``, ``dt = +1/K``). An explicit ``convention`` overrides
+        it for this call only and does not mutate the instance.
+        NOISE_AT_ONE host integrators (``t: 1 -> 0``, ``dt = -1/K``) must
+        select ``"noise_at_one"`` -- under the default the actions are
+        silently wrong for such policies.
+        """
         steps = num_steps if num_steps is not None else self.num_steps
-        dt = 1.0 / max(steps, 1)
+        resolved = (
+            _validate_rollout_convention(
+                getattr(self, "convention", "noise_at_zero")
+            )
+            if convention is None
+            else _validate_rollout_convention(convention)
+        )
+        t_start, _t_end, dt = _rollout_time_grid(steps, resolved)
         scene_cache = self.encode_scene(*invariant_scene_inputs)
 
         x = init_action
         bsz = x.shape[0]
         for k in range(steps):
-            t_val = float(k) * dt
+            t_val = t_start + float(k) * dt
             t_tensor = torch.full((bsz,), t_val, dtype=x.dtype, device=x.device)
             vel = self.denoise_step(x, t_tensor, *scene_cache)
             x = x + dt * vel
@@ -123,6 +193,7 @@ class HoistedDiffusionRollout(nn.Module):
         init_action: torch.Tensor,
         *invariant_scene_inputs: torch.Tensor,
     ) -> torch.Tensor:
+        """Roll out under this instance's declared convention (default ``noise_at_zero``)."""
         return self.rollout_euler(init_action, *invariant_scene_inputs)
 
 
@@ -410,6 +481,8 @@ def hoist_loop_invariant_conditioning(
     num_steps: int = 10,
     config: SimplificationConfig | None = None,
     dynamic_shapes: Any | None = None,
+    *,
+    convention: RolloutConvention = "noise_at_zero",
 ) -> tuple[HoistedDiffusionRollout, LoopHoistReport]:
     """Partition a K-step Diffusion / Flow-Matching / VLA step model into `scene_encoder` (1x) + `denoise_step` (Kx).
 
@@ -422,9 +495,19 @@ def hoist_loop_invariant_conditioning(
         dynamic_shapes: Optional `torch.export.Dim` specification forwarded to
             ingestion, every metadata pass, and both hoisted subgraphs, keeping
             declared axes symbolic in the emitted scene and step artifacts.
+        convention: Rollout time convention, stored on the returned
+            `HoistedDiffusionRollout` and used by its internal fidelity
+            rollout. The default ``"noise_at_zero"`` integrates ``t: 0 -> 1``
+            with ``dt = +1/K``. NOISE_AT_ONE policies, whose host integrator
+            runs ``t: 1 -> 0`` with ``dt = -1/K``, MUST pass
+            ``"noise_at_one"``: the wrong declaration silently produces
+            wrong actions, and the internal fidelity check -- exact-vs-hoisted
+            *under the declared convention* -- cannot detect a wrong
+            declaration. The host integrator is the oracle for this choice.
     """
     from markat.simplifier import MarkatSimplifier
 
+    validated_convention = _validate_rollout_convention(convention)
     cfg = config or SimplificationConfig()
     ex_tuple = tuple(example_step_inputs)
     gm = ingest_model(step_model, example_inputs=ex_tuple, frontend=cfg.frontend, dynamic_shapes=dynamic_shapes)
@@ -568,20 +651,27 @@ def hoist_loop_invariant_conditioning(
         varying_indices=tuple(varying_indices_list),
         invariant_indices=tuple(invariant_indices_list),
         num_steps=num_steps,
+        convention=validated_convention,
     ).eval()
 
     # Verify full K-step Euler rollout numerical parity against original `step_model`!
+    # The reference loop follows the DECLARED convention, so this fidelity is
+    # exact-vs-hoisted under that declaration: it proves the split preserves
+    # the declared rollout, and cannot detect a wrong declaration (the host
+    # integrator is the oracle for the convention choice).
     rollout_fid: FidelityMetrics | None = None
     if cfg.verify_numerics and len(varying_indices_list) == 2:
         orig_eval = copy.deepcopy(step_model).eval()
         init_act = ex_tuple[varying_indices_list[0]]
         with torch.no_grad():
-            # Ground-truth K-step Euler integration
-            dt = 1.0 / max(num_steps, 1)
+            # Ground-truth K-step Euler integration under the declared convention
+            t_start, _t_end, dt = _rollout_time_grid(num_steps, validated_convention)
             x_ref = init_act.clone()
             bsz = x_ref.shape[0]
             for k in range(num_steps):
-                t_k = torch.full((bsz,), float(k) * dt, dtype=x_ref.dtype, device=x_ref.device)
+                t_k = torch.full(
+                    (bsz,), t_start + float(k) * dt, dtype=x_ref.dtype, device=x_ref.device
+                )
                 # Reassemble full argument list in original placeholder order
                 full_args: list[Any] = [None] * len(ex_tuple)
                 full_args[varying_indices_list[0]] = x_ref
@@ -591,7 +681,9 @@ def hoist_loop_invariant_conditioning(
                 v_ref = orig_eval(*full_args)
                 x_ref = x_ref + dt * v_ref
 
-            x_opt = rollout_mod.rollout_euler(init_act.clone(), *inv_example, num_steps=num_steps)
+            x_opt = rollout_mod.rollout_euler(
+                init_act.clone(), *inv_example, num_steps=num_steps, convention=validated_convention
+            )
             rollout_fid = FidelityMetrics.compute(x_ref, x_opt)
 
     hoisted_rollout_flops = (
