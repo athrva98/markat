@@ -14,6 +14,7 @@ from typing import Any
 import torch
 import torch.fx as fx
 import torch.nn as nn
+import torch.nn.functional as F
 
 from markat.config import AlgebraicConfig, HardwareProfile
 from markat.diagnostics.provenance import next_rewrite_key
@@ -518,9 +519,10 @@ def _make_enode_cost_fn(
 
 
 def resynthesize_linear_modules(gm: fx.GraphModule) -> int:
-    """Convert `matmul(x, const_W) [+ const_b]` patterns into clean `nn.Linear` leaf modules."""
+    """Convert static-weight `matmul` and `F.linear`/`aten.linear` calls into `nn.Linear` leaf modules."""
     count = 0
     existing_names = {name for name, _ in gm.named_modules()}
+    linear_targets = (F.linear, torch.ops.aten.linear.default)
 
     def _fresh_name(base: str) -> str:
         idx = 0
@@ -535,65 +537,132 @@ def resynthesize_linear_modules(gm: fx.GraphModule) -> int:
             target == prefix or target.startswith(f"{prefix}.") for target in targets
         )
 
+    def _default_prefix(target_node: fx.Node, w_node: fx.Node) -> str:
+        orig = target_node.meta.get("orig_module_name")
+        if orig:
+            return str(orig).replace(".", "_")
+        w_target = str(w_node.target)
+        if w_target.endswith(".weight"):
+            return w_target[: -len(".weight")].replace(".", "_")
+        return "simplified_linear"
+
     for node in list(gm.graph.nodes):
-        if node.op != "call_function" or node.target not in (torch.matmul, operator.matmul, torch.mm):
-            continue
-        if len(node.args) != 2:
-            continue
-        x_node, w_node = node.args[0], node.args[1]
-        if not isinstance(x_node, fx.Node) or not isinstance(w_node, fx.Node):
-            continue
-        if x_node.meta.get("is_static_const", False) or w_node.op != "get_attr":
+        if node.op != "call_function":
             continue
 
-        w_tensor = resolve_attr(gm, str(w_node.target))
-        if not isinstance(w_tensor, torch.Tensor) or w_tensor.ndim != 2:
-            continue
-
-        in_features, out_features = w_tensor.shape
+        x_node: fx.Node
+        w_node: fx.Node
+        b_node: fx.Node | None = None
+        w_weight: torch.Tensor
         bias_tensor: torch.Tensor | None = None
         target_replace_node = node
 
-        # Check if sole user is `add(matmul_out, const_1d_bias)`
-        if len(node.users) == 1:
-            user = next(iter(node.users))
-            if (
-                user.op == "call_function"
-                and user.target in (operator.add, torch.add)
-                and len(user.args) == 2
-            ):
-                other = user.args[1] if user.args[0] is node else user.args[0]
-                if isinstance(other, fx.Node) and other.op == "get_attr":
-                    b_cand = resolve_attr(gm, str(other.target))
-                    if isinstance(b_cand, torch.Tensor) and b_cand.shape == (out_features,):
-                        bias_tensor = b_cand
-                        target_replace_node = user
+        if node.target in (torch.matmul, operator.matmul, torch.mm):
+            if len(node.args) != 2:
+                continue
+            cand_x, cand_w = node.args[0], node.args[1]
+            if not isinstance(cand_x, fx.Node) or not isinstance(cand_w, fx.Node):
+                continue
+            if cand_x.meta.get("is_static_const", False) or cand_w.op != "get_attr":
+                continue
+
+            w_tensor = resolve_attr(gm, str(cand_w.target))
+            if not isinstance(w_tensor, torch.Tensor) or w_tensor.ndim != 2 or w_tensor.is_meta:
+                continue
+
+            x_node, w_node = cand_x, cand_w
+            in_features, out_features = w_tensor.shape
+            w_weight = w_tensor.t().contiguous()
+
+            # Check if sole user is `add(matmul_out, const_1d_bias)`
+            if len(node.users) == 1:
+                user = next(iter(node.users))
+                if (
+                    user.op == "call_function"
+                    and user.target in (operator.add, torch.add)
+                    and len(user.args) == 2
+                ):
+                    other = user.args[1] if user.args[0] is node else user.args[0]
+                    if isinstance(other, fx.Node) and other.op == "get_attr":
+                        b_cand = resolve_attr(gm, str(other.target))
+                        if (
+                            isinstance(b_cand, torch.Tensor)
+                            and not b_cand.is_meta
+                            and b_cand.shape == (out_features,)
+                        ):
+                            bias_tensor = b_cand
+                            b_node = other
+                            target_replace_node = user
+        elif node.target in linear_targets:
+            if len(node.args) not in (2, 3) or set(node.kwargs) - {"bias"}:
+                continue
+            cand_x, cand_w = node.args[0], node.args[1]
+            b_arg = node.args[2] if len(node.args) == 3 else node.kwargs.get("bias")
+            if not isinstance(cand_x, fx.Node) or not isinstance(cand_w, fx.Node):
+                continue
+            if cand_x.meta.get("is_static_const", False) or cand_w.op != "get_attr":
+                continue
+
+            w_tensor = resolve_attr(gm, str(cand_w.target))
+            if not isinstance(w_tensor, torch.Tensor) or w_tensor.ndim != 2 or w_tensor.is_meta:
+                continue
+
+            out_features, in_features = w_tensor.shape
+            if b_arg is not None:
+                if not isinstance(b_arg, fx.Node) or b_arg.op != "get_attr":
+                    continue
+                b_cand = resolve_attr(gm, str(b_arg.target))
+                if (
+                    not isinstance(b_cand, torch.Tensor)
+                    or b_cand.is_meta
+                    or b_cand.shape != (out_features,)
+                ):
+                    continue
+                bias_tensor = b_cand
+                b_node = b_arg
+
+            x_node, w_node = cand_x, cand_w
+            w_weight = w_tensor.contiguous()
+        else:
+            continue
 
         lin = nn.Linear(
             in_features,
             out_features,
             bias=bias_tensor is not None,
-            dtype=w_tensor.dtype,
-            device=w_tensor.device,
+            dtype=w_weight.dtype,
+            device=w_weight.device,
         )
         with torch.no_grad():
-            lin.weight.copy_(w_tensor.t().contiguous())
+            lin.weight.copy_(w_weight)
             if bias_tensor is not None and lin.bias is not None:
                 lin.bias.copy_(bias_tensor.contiguous())
         lin.eval()
         for p in lin.parameters():
             p.requires_grad_(False)
 
-        mod_prefix = str(target_replace_node.meta.get("orig_module_name", "simplified_linear")).replace(".", "_")
+        mod_prefix = _default_prefix(target_replace_node, w_node)
         # A lifted ``nn.Linear`` may leave its original module attribute behind
         # after the splice. Reuse that name when the graph no longer references
         # the module or anything inside it: a safety-critical module pattern
         # (``action_head``) must keep the name the protection policy matches on.
         # The reference set must include ``get_attr`` targets under the prefix
         # (``a.weight``), otherwise overwriting ``gm.a`` would silently rebind a
-        # live attribute to the rebuilt Linear's parameters.
+        # live attribute to the rebuilt Linear's parameters. Exclude the
+        # weight/bias ``get_attr`` nodes solely consumed by this call since
+        # replacing ``target_replace_node`` makes them dead immediately.
+        consumed_nodes = {node, target_replace_node}
+        solely_consumed_attrs = {
+            attr
+            for attr in (w_node, b_node)
+            if attr is not None and set(attr.users.keys()) <= consumed_nodes
+        }
         used_modules = {str(n.target) for n in gm.graph.nodes if n.op == "call_module"}
-        used_attrs = {str(n.target) for n in gm.graph.nodes if n.op == "get_attr"}
+        used_attrs = {
+            str(n.target)
+            for n in gm.graph.nodes
+            if n.op == "get_attr" and n not in solely_consumed_attrs
+        }
 
         if mod_prefix not in existing_names and not hasattr(gm, mod_prefix):
             mod_name = mod_prefix

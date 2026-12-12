@@ -145,6 +145,16 @@ All notable changes to Markat are documented here. This project follows
   module prefix is recorded in `node.meta["orig_module_name"]` so
   protected-module checks (e.g. `action_head`) still match after folding.
   Emitted tensors are bit-identical; this corrects report accounting only.
+- MKT-1313: `resynthesize_linear_modules` now also converts static-weight
+  `F.linear` / `torch.ops.aten.linear.default` calls into `nn.Linear` modules
+  (preserving original/protected names such as `action_head`, and skipping
+  non-static or meta weights, bad bias shapes, and extra kwargs), and
+  `MarkatSimplifier.simplify` invokes it before horizontal fusion,
+  structured-weight specialization, and quantization — including the
+  algebraic-disabled path — so the `frontend="export"` graph reaches
+  `linear_bn_fusion`, `sibling_linear_fusion`, and INT8 quantization instead
+  of silently skipping the functional linears. Pinned in
+  `tests/test_pass_runner.py`.
 - MKT-1304: `FidelityMetrics.compute` no longer crashes `simplify()` when the
   simplified output overflows to inf. A non-finite diff made
   `ref_norm / diff_norm` exactly 0.0, so `math.log10` raised
