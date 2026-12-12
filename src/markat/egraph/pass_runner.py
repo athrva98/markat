@@ -47,13 +47,23 @@ from markat.report import RewriteEvent
 #: the kernel-default spellings torch.fx emits for the ops the tensor algebra
 #: now lowers: cat/split/chunk route ``dim`` as a keyword, and F.conv2d routes
 #: the four kernel parameters that way. Every value is validated during
-#: lowering; an unexpected key keeps the call opaque.
+#: lowering; an unexpected key keeps the call opaque. MKT-1342 adds add/sub
+#: ``alpha`` (the ATen schemas carry it as a keyword): the gate itself
+#: validates numeric 1, because any other value scales the second operand
+#: and is not the plain add/subtract the e-node denotes.
 _ACCEPTED_KWARGS: dict[str, frozenset[str]] = {
     "cat": frozenset({"dim"}),
     "split": frozenset({"dim"}),
     "chunk": frozenset({"dim"}),
     "conv2d_functional": frozenset({"stride", "padding", "dilation", "groups"}),
+    "add": frozenset({"alpha"}),
+    "sub": frozenset({"alpha"}),
 }
+
+
+def _alpha_is_one(value: Any) -> bool:
+    """True only for a non-bool int/float exactly equal to 1 (MKT-1342)."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and value == 1
 
 
 def _tensor_const_bounds(value: Any) -> tuple[float, float, bool] | None:
@@ -151,7 +161,14 @@ def _is_algebraic_node(node: fx.Node, modules: dict[str, nn.Module]) -> bool:
         if descriptor is None or not descriptor.liftable:
             return False
         allowed = _ACCEPTED_KWARGS.get(descriptor.name)
-        return allowed is not None and set(node.kwargs) <= allowed
+        if allowed is None or not set(node.kwargs) <= allowed:
+            return False
+        # ``alpha`` is validated here, not only at lowering: the gate also
+        # decides load-bearing-contiguous consumers, and a scaled add must
+        # stay opaque in both roles (MKT-1342).
+        if descriptor.name in ("add", "sub"):
+            return _alpha_is_one(node.kwargs.get("alpha", 1))
+        return True
     # Cost-only descriptors exist so the cost model can classify their
     # targets; the gate keeps them opaque so its accepted set is unchanged.
     return descriptor is not None and descriptor.liftable
@@ -697,7 +714,16 @@ def resynthesize_linear_modules(
         w_target = str(w_node.target)
         if w_target.endswith(".weight"):
             return w_target[: -len(".weight")].replace(".", "_")
-        return "simplified_linear"
+        # MKT-1342: an e-graph splice plus constant folding can replace the
+        # weight path with a folded buffer (``_folded_const_N``), losing the
+        # owning module's name and with it name-based precision protection
+        # (the default protected patterns include ``action_head``). Fall
+        # back to the owning-module identity the direct-tensor path above
+        # already trusts: orig/stack meta, then a ``*.bias`` get_attr path.
+        owner = (
+            _owner_identity(owner_node, bias_node) if owner_node is not None else None
+        ) or _owner_identity(target_node, bias_node)
+        return owner.replace(".", "_") if owner else "simplified_linear"
 
     def _record_decline(node_: fx.Node, reason: str) -> None:
         if declines is not None:

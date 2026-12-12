@@ -40,6 +40,28 @@ All notable changes to Markat are documented here. This project follows
   recorded and keep the diagnostic. Rewritten forms are silent, native
   slice-cat counts are unchanged, and all MKT-1320/1329/1336 pins stay
   green.
+- MKT-1342: e-graph firing census on decomposed graphs + ATen elementwise
+  lift. Census (6-block transformer fixture, 366 call nodes decomposed):
+  on the FX-traced form `div_const_to_mul_recip` matched 20x/7 fired and
+  `absorb_scale_into_matmul` 18x/6, but on raw/decomposed export both
+  matched 0 times because `aten.add.Tensor`/`aten.mul.Tensor`/
+  `aten.div.Tensor` resolved to no registry descriptor and every residual
+  add, SwiGLU mul and attention-scale div was an opaque leaf (category
+  (a)/(d) lift failure, not the cost gate: the gate passed on every form).
+  The Tensor/Scalar ATen overloads of add/sub/mul/div plus `neg.default`
+  now join the existing liftable elementwise descriptors (reviewed
+  liftable name set unchanged, in-place overloads still unregistered);
+  the lifting gate validates add/sub `alpha` as numeric 1 and keeps
+  rounding-mode/unknown-kwarg forms opaque. After: raw-export lift
+  coverage 108/174 -> 138/174 with div/absorb firing 20x/7 and 30x/6 and
+  `layout_pushdown_reshape_mul` 36x/6; decomposed 222/366 -> 258/366 with
+  div 20x/7 and pushdown 54x/12 (absorb stays blocked there by the
+  still-opaque `aten.addmm`, the next-ranked census item). Linear
+  resynthesis naming now falls back to the bias-path/stack owning-module
+  identity when an e-graph splice folds the weight into a
+  `_folded_const_N` buffer, so a rebuilt head keeps its name and its
+  default precision protection. No rule or threshold changes; corpus
+  manifests unchanged (full corpus file green in both engines).
 - MKT-1337 (#254 slice 4): addmm/mm resynthesis for the remaining real
   graph forms. Census (torch 2.13, real `torch.export` raw/decomposed,
   `make_fx`, and markat `auto`/`export` ingests, not only
