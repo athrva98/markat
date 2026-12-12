@@ -77,6 +77,15 @@ All notable changes to Markat are documented here. This project follows
   and `tests/test_control_flow_acceptance.py` pins the retained
   signed-zero `aten.add.Tensor` in its cond true branch (signbit parity
   against eager `t + 0`) instead of expecting the pre-D5 elision.
+- MKT-1312: fused functional weights from BatchNorm/LayerNorm folding are now
+  registered as non-grad `nn.Parameter`s instead of buffers, so
+  `RooflineCostModel` parameter accounting no longer loses them after folding
+  (previously an apparent 98.5% parameter-byte drop with quantization
+  disabled). Orphaned top-level `gm._parameters` are pruned alongside buffers
+  during cleanup (no double-counting), and the replaced weight's original
+  module prefix is recorded in `node.meta["orig_module_name"]` so
+  protected-module checks (e.g. `action_head`) still match after folding.
+  Emitted tensors are bit-identical; this corrects report accounting only.
 - MKT-1304: `FidelityMetrics.compute` no longer crashes `simplify()` when the
   simplified output overflows to inf. A non-finite diff made
   `ref_norm / diff_norm` exactly 0.0, so `math.log10` raised
