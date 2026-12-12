@@ -1,5 +1,7 @@
 """MKT-1320 slice 1 diagnostics + MKT-1325 slice 2a decomposed-RMSNorm recognizer
-+ MKT-1329 slice 2b RoPE slice-write recognizer.
++ MKT-1329 slice 2b RoPE slice-write recognizer + MKT-1336 slice 2c eager
+attention -> SDPA recognizer (fp32-compute chains only; measured parity pins
+per dtype in the slice-2c section below).
 
 The specializer recognizes ``nn.MultiheadAttention``, functional SDPA, and the
 decomposed ``baddbmm -> softmax -> bmm`` spelling. Eager HF-style attention
@@ -405,34 +407,38 @@ def _attn_inputs():
 # ---------------------------------------------------------------------------
 
 
-def test_eager_gqa_attention_emits_one_diagnostic_with_count() -> None:
+def test_eager_gqa_attention_detector_counts_raw_and_simplify_rewrites() -> None:
+    """Slice 2c: the raw ingested chain still counts once for the detector;
+    simplify now lowers it to SDPA (one rewrite event, diagnostic silent)."""
+    from markat.frontend.ingest import ingest_model
+
     torch.manual_seed(1320)
     model = _EagerGQAAttention().eval()
     inputs = _attn_inputs()
+    raw = ingest_model(model, example_inputs=inputs, frontend="auto")
+    raw_events = _diagnose_unlowered_idioms(raw)
+    assert [event.rule_name for event in raw_events] == [EAGER_RULE]
+    assert "1 eager-attention occurrence(s)" in raw_events[0].description
     gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
-    events = _by_rule(report, EAGER_RULE)
-    assert len(events) == 1
-    assert "1 eager-attention occurrence(s)" in events[0].description
-    # Zero graph change: outputs identical and the eager chain is still present.
+    _assert_eager_sdpa_rewritten(gm, report)
     with torch.no_grad():
-        assert torch.allclose(model(*inputs), gm(*inputs), atol=1e-6)
+        assert _sqnr_db(model(*inputs), gm(*inputs)) >= _SDPA_FP32_SQNR_PIN_DB
     lowered = {"DecomposedFastAttention", "BlockSparseAttention", "BlockSparseSDPAFunction"}
     assert not any(type(mod).__name__ in lowered for mod in gm.modules())
-    assert any("softmax" in str(node.target) for node in gm.graph.nodes)
 
 
-def test_eager_gqa_attention_export_frontend_emits_diagnostic() -> None:
-    """The aten (torch.export) spelling of the same idiom is diagnosed too."""
+def test_eager_gqa_attention_export_frontend_rewrites_to_sdpa() -> None:
+    """The aten (torch.export) spelling of the same idiom rewrites too."""
     torch.manual_seed(1321)
     model = _EagerGQAAttention().eval()
     inputs = _attn_inputs()
-    _, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config(frontend="export"))
-    events = _by_rule(report, EAGER_RULE)
-    assert len(events) == 1
-    assert "1 eager-attention occurrence(s)" in events[0].description
+    gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config(frontend="export"))
+    _assert_eager_sdpa_rewritten(gm, report)
+    with torch.no_grad():
+        assert _sqnr_db(model(*inputs), gm(*inputs)) >= _SDPA_FP32_SQNR_PIN_DB
 
 
-def test_eager_gqa_attention_count_two_occurrences() -> None:
+def test_eager_gqa_attention_two_occurrences_both_rewrite() -> None:
     torch.manual_seed(1322)
 
     class _TwoBranches(nn.Module):
@@ -444,14 +450,17 @@ def test_eager_gqa_attention_count_two_occurrences() -> None:
             return self.attn(q, k, v, mask) + self.attn(q, k, v, mask)
 
     model = _TwoBranches().eval()
-    _, report = markat.simplify(model, example_inputs=_attn_inputs(), config=_struct_only_config())
-    events = _by_rule(report, EAGER_RULE)
-    assert len(events) == 1
-    assert "2 eager-attention occurrence(s)" in events[0].description
+    inputs = _attn_inputs()
+    gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+    assert len(_by_rule(report, EAGER_SDPA_RULE)) == 2
+    assert _by_rule(report, EAGER_RULE) == []
+    assert len(_sdpa_nodes(gm)) == 2
+    with torch.no_grad():
+        assert _sqnr_db(model(*inputs), gm(*inputs)) >= _SDPA_FP32_SQNR_PIN_DB
 
 
-def test_eager_gqa_additive_mask_permute_variant_emits_diagnostic() -> None:
-    """Additive mask + permute-K + direct softmax->matmul spelling is the same idiom."""
+def test_eager_gqa_additive_mask_permute_variant_rewrites_to_sdpa() -> None:
+    """Additive mask + permute-K + direct softmax->matmul spelling rewrites too."""
     torch.manual_seed(1330)
     model = _EagerGQAAdditivePermute().eval()
     q, k, v, _mask = _attn_inputs()
@@ -459,11 +468,9 @@ def test_eager_gqa_additive_mask_permute_variant_emits_diagnostic() -> None:
     additive = torch.where(raw_mask, torch.zeros(2, 1, 8, 8), torch.full((2, 1, 8, 8), float("-inf")))
     inputs = (q, k, v, additive)
     gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
-    events = _by_rule(report, EAGER_RULE)
-    assert len(events) == 1
-    assert "1 eager-attention occurrence(s)" in events[0].description
+    _assert_eager_sdpa_rewritten(gm, report)
     with torch.no_grad():
-        assert torch.allclose(model(*inputs), gm(*inputs), atol=1e-6)
+        assert _sqnr_db(model(*inputs), gm(*inputs)) >= _SDPA_FP32_SQNR_PIN_DB
 
 
 def test_eager_attention_without_kv_expand_is_not_diagnosed() -> None:
@@ -1076,8 +1083,9 @@ def test_single_slice_write_is_not_diagnosed() -> None:
 
 
 def test_combined_block_emits_one_event_per_idiom() -> None:
-    """Slice 2a: the RMSNorm half of the combined block is now lowered (rewrite
-    event, diagnostic silent for it); eager attention and RoPE remain diagnosed."""
+    """Slice 2a/2c: the RMSNorm and eager-attention halves of the combined
+    block are now lowered (rewrite events, diagnostics silent for them);
+    only the rotate-half RoPE cat form remains diagnosed."""
     torch.manual_seed(1328)
     model = _EagerBlock().eval()
     x = torch.randn(2, 8, 16)
@@ -1088,11 +1096,12 @@ def test_combined_block_emits_one_event_per_idiom() -> None:
     gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
     assert len(_by_rule(report, RMSNORM_REWRITE_RULE)) == 1
     assert _by_rule(report, RMSNORM_RULE) == []
-    assert len(_diagnostics(report)) == 2
-    for rule in (EAGER_RULE, ROPE_RULE):
-        assert len(_by_rule(report, rule)) == 1, rule
+    assert len(_by_rule(report, EAGER_SDPA_RULE)) == 1
+    assert _by_rule(report, EAGER_RULE) == []
+    assert len(_diagnostics(report)) == 1
+    assert len(_by_rule(report, ROPE_RULE)) == 1
     with torch.no_grad():
-        assert torch.allclose(model(*inputs), gm(*inputs), atol=1e-6)
+        assert _sqnr_db(model(*inputs), gm(*inputs)) >= _SDPA_FP32_SQNR_PIN_DB
 
 
 def test_diagnostics_absent_when_structural_specialization_disabled() -> None:
@@ -1154,15 +1163,16 @@ def test_run_structural_specialization_returns_diagnostic_events() -> None:
     assert "1 eager-attention occurrence(s)" in diagnostics[0].description
 
 
-def test_diagnostics_also_fire_under_default_config() -> None:
-    """The full default pipeline reports the idiom diagnostics before e-graph work."""
+def test_eager_attention_also_rewrites_under_default_config() -> None:
+    """The full default pipeline lowers the chain before e-graph work."""
     torch.manual_seed(1329)
     model = _EagerGQAAttention().eval()
     inputs = _attn_inputs()
     gm, report = markat.simplify(model, example_inputs=inputs)
-    assert len(_by_rule(report, EAGER_RULE)) == 1
+    assert len(_by_rule(report, EAGER_SDPA_RULE)) == 1
+    assert _by_rule(report, EAGER_RULE) == []
     with torch.no_grad():
-        assert torch.allclose(model(*inputs), gm(*inputs), atol=1e-5)
+        assert _sqnr_db(model(*inputs), gm(*inputs)) >= 100.0
 
 
 # ---------------------------------------------------------------------------
@@ -2668,3 +2678,981 @@ def test_rope_manual_traced_spelling_graph_rewrites_to_cat() -> None:
     assert [event.rule_name for event in events] == [ROPE_REWRITE_RULE]
     assert not any("copy_" in str(node.target) for node in gm.graph.nodes)
     assert any("aten.cat" in str(node.target) for node in gm.graph.nodes)
+
+
+# ---------------------------------------------------------------------------
+# MKT-1336 slice 2c: eager GQA attention -> SDPA recognizer.
+#
+# Parity pins measured on this host (torch 2.13 CPU, eager reference vs the
+# fp32-preserved SDPA construction, randn*2 GQA shapes incl. chunked
+# L=50/S=241): fp32 SQNR ~130 dB, fp16-with-fp32-upcast ~69-71 dB, bf16-with-
+# fp32-upcast ~51-53 dB, stable across input scales 1x-8x. No-cast fp16/bf16
+# chains measure 58.9/40.6 dB against native SDPA because SDPA kernels upcast
+# the softmax internally while the eager chain rounds scores/weights in the
+# low-precision dtype, so those chains decline. Pins below sit under the
+# measured values with cross-host margin, not at them.
+# ---------------------------------------------------------------------------
+
+EAGER_SDPA_RULE = "eager_attention_to_sdpa"
+EAGER_SDPA_DECLINE_RULE = "eager_attention_to_sdpa_declined"
+_SDPA_FP32_SQNR_PIN_DB = 115.0
+_SDPA_FP16_SQNR_PIN_DB = 62.0
+_SDPA_BF16_SQNR_PIN_DB = 46.0
+
+
+def _sqnr_db(reference: torch.Tensor, candidate: torch.Tensor) -> float:
+    ref = reference.detach().float().reshape(-1)
+    cand = candidate.detach().float().reshape(-1)
+    noise = float(((ref - cand) ** 2).sum())
+    if noise == 0.0:
+        return float("inf")
+    return 10.0 * math.log10(float((ref**2).sum()) / noise)
+
+
+def _sdpa_nodes(gm) -> list:
+    return [
+        node
+        for node in gm.graph.nodes
+        if node.op == "call_function" and node.target is F.scaled_dot_product_attention
+    ]
+
+
+def _assert_eager_sdpa_rewritten(gm, report) -> None:
+    assert len(_by_rule(report, EAGER_SDPA_RULE)) == 1
+    assert _by_rule(report, EAGER_SDPA_DECLINE_RULE) == []
+    assert _by_rule(report, EAGER_RULE) == []
+    assert len(_sdpa_nodes(gm)) == 1
+    assert not any(
+        str(getattr(node.target, "__name__", node.target)).split(".")[0] == "softmax"
+        for node in gm.graph.nodes
+    )
+    assert _count_eager_attention_idioms(list(gm.graph.nodes)) == 0
+
+
+def _assert_eager_sdpa_declined(gm, report, fragment: str) -> None:
+    declines = _by_rule(report, EAGER_SDPA_DECLINE_RULE)
+    assert len(declines) == 1, [event.rule_name for event in report.rewrites]
+    assert fragment in declines[0].description, declines[0].description
+    assert _by_rule(report, EAGER_SDPA_RULE) == []
+    assert len(_by_rule(report, EAGER_RULE)) == 1
+    assert _sdpa_nodes(gm) == []
+    assert any(
+        str(getattr(node.target, "__name__", node.target)).split(".")[0] == "softmax"
+        for node in gm.graph.nodes
+    )
+
+
+class _NoCastEagerAttention(nn.Module):
+    """Manual softmax attention in the input dtype (no fp32 upcast anywhere)."""
+
+    def _repeat_kv(self, x: torch.Tensor) -> torch.Tensor:
+        batch, heads, seq, dim = x.shape
+        return x[:, :, None, :, :].expand(batch, heads, 2, seq, dim).reshape(batch, heads * 2, seq, dim)
+
+    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        k_rep = self._repeat_kv(k)
+        v_rep = self._repeat_kv(v)
+        scores = torch.matmul(q, k_rep.transpose(2, 3)) / math.sqrt(q.shape[-1])
+        scores = torch.where(mask, scores, torch.full_like(scores, float("-inf")))
+        attn = torch.softmax(scores, dim=-1)
+        return torch.matmul(attn, v_rep)
+
+
+class _EagerWhereInvertedAttention(nn.Module):
+    """``where(mask, -inf, scores)``: mask True means masked OUT (MHA-style)."""
+
+    def _repeat_kv(self, x: torch.Tensor) -> torch.Tensor:
+        batch, heads, seq, dim = x.shape
+        return x[:, :, None, :, :].expand(batch, heads, 2, seq, dim).reshape(batch, heads * 2, seq, dim)
+
+    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        scores = torch.matmul(q.float(), self._repeat_kv(k).float().transpose(2, 3)) / math.sqrt(q.shape[-1])
+        scores = torch.where(mask, torch.full_like(scores, float("-inf")), scores)
+        attn = torch.softmax(scores, dim=-1)
+        return torch.matmul(attn.to(v.dtype), self._repeat_kv(v))
+
+
+class _EagerWhereFiniteFillerAttention(nn.Module):
+    """``where(mask, scores, finfo.min)``: finite filler, not -inf."""
+
+    def _repeat_kv(self, x: torch.Tensor) -> torch.Tensor:
+        batch, heads, seq, dim = x.shape
+        return x[:, :, None, :, :].expand(batch, heads, 2, seq, dim).reshape(batch, heads * 2, seq, dim)
+
+    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        scores = torch.matmul(q.float(), self._repeat_kv(k).float().transpose(2, 3)) / math.sqrt(q.shape[-1])
+        scores = torch.where(mask, scores, torch.full_like(scores, torch.finfo(torch.float32).min))
+        attn = torch.softmax(scores, dim=-1)
+        return torch.matmul(attn.to(v.dtype), self._repeat_kv(v))
+
+
+class _EagerScaleAfterAdditiveAttention(nn.Module):
+    """Scale divides the already-masked scores: ``(scores + bias) / sqrt(d)``."""
+
+    def _repeat_kv(self, x: torch.Tensor) -> torch.Tensor:
+        batch, heads, seq, dim = x.shape
+        return x[:, :, None, :, :].expand(batch, heads, 2, seq, dim).reshape(batch, heads * 2, seq, dim)
+
+    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        scores = torch.matmul(q, self._repeat_kv(k).transpose(2, 3))
+        attn = torch.softmax((scores + mask) / math.sqrt(q.shape[-1]), dim=-1)
+        return torch.matmul(attn, self._repeat_kv(v))
+
+
+class _EagerSoftmaxMultiConsumerAttention(nn.Module):
+    """Softmax weights feed both the AV matmul and a downstream mean."""
+
+    def _repeat_kv(self, x: torch.Tensor) -> torch.Tensor:
+        batch, heads, seq, dim = x.shape
+        return x[:, :, None, :, :].expand(batch, heads, 2, seq, dim).reshape(batch, heads * 2, seq, dim)
+
+    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        scores = torch.matmul(q.float(), self._repeat_kv(k).float().transpose(2, 3)) / math.sqrt(q.shape[-1])
+        scores = torch.where(mask, scores, torch.full_like(scores, float("-inf")))
+        attn = torch.softmax(scores, dim=-1)
+        return torch.matmul(attn.to(v.dtype), self._repeat_kv(v)) + attn.mean(dim=-1, keepdim=True)
+
+
+class _EagerDropoutAttention(nn.Module):
+    """Attn dropout between softmax and the AV matmul (eval p=0 identity)."""
+
+    def _repeat_kv(self, x: torch.Tensor) -> torch.Tensor:
+        batch, heads, seq, dim = x.shape
+        return x[:, :, None, :, :].expand(batch, heads, 2, seq, dim).reshape(batch, heads * 2, seq, dim)
+
+    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        scores = torch.matmul(q.float(), self._repeat_kv(k).float().transpose(2, 3)) / math.sqrt(q.shape[-1])
+        scores = torch.where(mask, scores, torch.full_like(scores, float("-inf")))
+        attn = F.dropout(torch.softmax(scores, dim=-1), p=0.0)
+        return torch.matmul(attn.to(v.dtype), self._repeat_kv(v))
+
+
+def test_eager_gqa_rewrites_to_sdpa_auto_and_export() -> None:
+    """Slice 2c failing-first pin: detector-complete fp32 chain -> one SDPA node.
+
+    Pre-fix this emitted the slice-1 diagnostic and kept the matmul/where/
+    softmax chain. Auto spelling folds scale to the sqrt(shape) node (SDPA
+    default scale carries it); export folds it to the scalar 4.0 (explicit).
+    """
+    from markat.frontend.ingest import ingest_model
+
+    torch.manual_seed(1600)
+    model = _EagerGQAAttention().eval()
+    inputs = _attn_inputs()
+    raw = ingest_model(model, example_inputs=inputs, frontend="auto")
+    assert _count_eager_attention_idioms(list(raw.graph.nodes)) == 1
+    for frontend, expected_scale in (("auto", None), ("export", 0.25)):
+        gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config(frontend))
+        _assert_eager_sdpa_rewritten(gm, report)
+        node = _sdpa_nodes(gm)[0]
+        assert node.kwargs.get("scale") == expected_scale, (frontend, node.kwargs)
+        assert node.kwargs.get("enable_gqa", False) is False
+        with torch.no_grad():
+            out = gm(*inputs)
+            ref = model(*inputs)
+        assert _sqnr_db(ref, out) >= _SDPA_FP32_SQNR_PIN_DB, frontend
+
+
+def test_eager_gqa_fp16_bf16_upcast_chains_rewrite_within_measured_pins() -> None:
+    """fp16/bf16 inputs with explicit .float() upcast keep fp32 SDPA compute."""
+    torch.manual_seed(1601)
+    model = _EagerGQAAttention().eval()
+    q, k, v, mask = _attn_inputs()
+    for dtype, pin in ((torch.float16, _SDPA_FP16_SQNR_PIN_DB), (torch.bfloat16, _SDPA_BF16_SQNR_PIN_DB)):
+        inputs = (q.to(dtype), k.to(dtype), v.to(dtype), mask)
+        gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+        _assert_eager_sdpa_rewritten(gm, report)
+        with torch.no_grad():
+            out = gm(*inputs)
+            ref = model(*inputs)
+        assert out.dtype == dtype
+        assert _sqnr_db(ref, out) >= pin, (dtype, _sqnr_db(ref, out))
+
+
+def test_sdpa_semantics_match_eager_per_dtype() -> None:
+    """Direct torch pin of the slice-2c numerics contract (no simplify).
+
+    The fp32-preserved SDPA construction (cast Q/K/V to fp32, bool mask,
+    explicit scale, cast output back) tracks the fp32-upcast eager chain at
+    SQNR >= the pins on GQA-chunked shapes; the no-cast low-precision chains
+    fall below the same pins against native SDPA, which is exactly why the
+    recognizer declines them.
+    """
+    for dtype, pin in (
+        (torch.float32, _SDPA_FP32_SQNR_PIN_DB),
+        (torch.float16, _SDPA_FP16_SQNR_PIN_DB),
+        (torch.bfloat16, _SDPA_BF16_SQNR_PIN_DB),
+    ):
+        torch.manual_seed(1602)
+        q = (torch.randn(2, 8, 50, 16) * 2).to(dtype)
+        k0 = (torch.randn(2, 2, 241, 16) * 2).to(dtype)
+        v0 = (torch.randn(2, 2, 241, 16) * 2).to(dtype)
+        k = k0[:, :, None, :, :].expand(2, 2, 4, 241, 16).reshape(2, 8, 241, 16)
+        v = v0[:, :, None, :, :].expand(2, 2, 4, 241, 16).reshape(2, 8, 241, 16)
+        mask = torch.rand(2, 1, 50, 241) > 0.3
+        mask[..., 0] = True
+        scores = torch.matmul(q.float(), k.float().transpose(-2, -1)) / 4.0
+        scores = torch.where(mask, scores, torch.full_like(scores, float("-inf")))
+        eager = torch.matmul(torch.softmax(scores, dim=-1).to(dtype), v)
+        preserved = F.scaled_dot_product_attention(
+            q.float(), k.float(), v.float(), attn_mask=mask, scale=0.25
+        ).to(dtype)
+        assert _sqnr_db(eager, preserved) >= pin, (dtype, _sqnr_db(eager, preserved))
+
+        low_scores = torch.matmul(q, k.transpose(-2, -1)) / 4.0
+        low_scores = torch.where(mask, low_scores, torch.full_like(low_scores, float("-inf")))
+        low_eager = torch.matmul(torch.softmax(low_scores, dim=-1), v)
+        native = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, scale=0.25)
+        if dtype == torch.float32:
+            assert torch.equal(low_eager.float(), eager.float())
+        else:
+            assert _sqnr_db(low_eager, native) < pin, (dtype, _sqnr_db(low_eager, native))
+
+
+def test_nocast_fp16_bf16_chains_decline_upcast_mismatch() -> None:
+    torch.manual_seed(1603)
+    model = _NoCastEagerAttention().eval()
+    q, k, v, mask = _attn_inputs()
+    for dtype in (torch.float16, torch.bfloat16):
+        inputs = (q.to(dtype), k.to(dtype), v.to(dtype), mask)
+        gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+        _assert_eager_sdpa_declined(gm, report, "no-cast")
+        with torch.no_grad():
+            assert torch.equal(model(*inputs), gm(*inputs)), dtype
+
+
+def test_eager_where_inverted_mask_rewrites_with_logical_not() -> None:
+    torch.manual_seed(1604)
+    model = _EagerWhereInvertedAttention().eval()
+    q, k, v, _keep = _attn_inputs()
+    masked_out = torch.rand(2, 1, 8, 8) > 0.5
+    masked_out[..., 0] = False  # keep column 0 so no row is fully masked out
+    inputs = (q, k, v, masked_out)
+    gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+    _assert_eager_sdpa_rewritten(gm, report)
+    node = _sdpa_nodes(gm)[0]
+    mask_arg = node.kwargs.get("attn_mask")
+    assert mask_arg is not None and "logical_not" in str(mask_arg.target)
+    with torch.no_grad():
+        assert _sqnr_db(model(*inputs), gm(*inputs)) >= _SDPA_FP32_SQNR_PIN_DB
+
+
+def test_eager_where_finite_filler_declines() -> None:
+    torch.manual_seed(1605)
+    model = _EagerWhereFiniteFillerAttention().eval()
+    inputs = _attn_inputs()
+    gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+    _assert_eager_sdpa_declined(gm, report, "filler")
+    with torch.no_grad():
+        assert torch.equal(model(*inputs), gm(*inputs))
+
+
+def test_eager_scale_after_additive_mask_rewrites_scaled_mask() -> None:
+    """``(scores + bias) / sqrt(d)``: the SDPA mask must carry the scale too."""
+    torch.manual_seed(1606)
+    model = _EagerScaleAfterAdditiveAttention().eval()
+    q, k, v, _mask = _attn_inputs()
+    bias = torch.randn(2, 1, 8, 8) * 0.5
+    keep = torch.rand(2, 1, 8, 8) > 0.4
+    bias = torch.where(keep, bias, torch.full_like(bias, float("-inf")))
+    bias[..., 0] = 0.0
+    inputs = (q, k, v, bias)
+    gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+    _assert_eager_sdpa_rewritten(gm, report)
+    node = _sdpa_nodes(gm)[0]
+    # Auto spelling: /sqrt(shape) node -> SDPA default scale (omitted kwarg);
+    # the additive mask still carries the explicit above-mask factor 0.25.
+    assert node.kwargs.get("scale") is None
+    mask_arg = node.kwargs.get("attn_mask")
+    assert mask_arg is not None and "mul" in str(mask_arg.target)
+    with torch.no_grad():
+        assert _sqnr_db(model(*inputs), gm(*inputs)) >= _SDPA_FP32_SQNR_PIN_DB
+
+
+def test_eager_softmax_multi_consumer_declines() -> None:
+    torch.manual_seed(1607)
+    model = _EagerSoftmaxMultiConsumerAttention().eval()
+    inputs = _attn_inputs()
+    gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+    _assert_eager_sdpa_declined(gm, report, "consumers outside")
+    with torch.no_grad():
+        assert torch.equal(model(*inputs), gm(*inputs))
+
+
+def test_eager_dropout_chain_declines_and_is_diagnosed() -> None:
+    torch.manual_seed(1608)
+    model = _EagerDropoutAttention().eval()
+    inputs = _attn_inputs()
+    gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+    _assert_eager_sdpa_declined(gm, report, "dropout")
+    with torch.no_grad():
+        assert torch.equal(model(*inputs), gm(*inputs))
+
+
+class _EagerAttentionAnyRepeat(nn.Module):
+    """Eager attention whose kv repeat factor is ``q_heads // kv_heads``."""
+
+    def _repeat_kv(self, x: torch.Tensor, q: torch.Tensor) -> torch.Tensor:
+        batch, heads, seq, dim = x.shape
+        repeat = q.shape[1] // heads
+        return x[:, :, None, :, :].expand(batch, heads, repeat, seq, dim).reshape(
+            batch, heads * repeat, seq, dim
+        )
+
+    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        scores = torch.matmul(q.float(), self._repeat_kv(k, q).float().transpose(2, 3)) / math.sqrt(q.shape[-1])
+        scores = torch.where(mask, scores, torch.full_like(scores, float("-inf")))
+        attn = torch.softmax(scores, dim=-1)
+        return torch.matmul(attn.to(v.dtype), self._repeat_kv(v, q))
+
+
+def test_eager_gqa_chunked_and_equal_head_shapes_rewrite() -> None:
+    """GQA 8q/2kv chunked (L=50 vs S=241) and MHA 8q/8kv shapes rewrite."""
+    torch.manual_seed(1609)
+    model = _EagerAttentionAnyRepeat().eval()
+    for hkv in (2, 8):
+        q = torch.randn(2, 8, 50, 16) * 2
+        k = torch.randn(2, hkv, 241, 16) * 2
+        v = torch.randn(2, hkv, 241, 16) * 2
+        mask = torch.rand(2, 1, 50, 241) > 0.7
+        mask[..., 0] = True
+        inputs = (q, k, v, mask)
+        gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+        _assert_eager_sdpa_rewritten(gm, report)
+        with torch.no_grad():
+            assert _sqnr_db(model(*inputs), gm(*inputs)) >= _SDPA_FP32_SQNR_PIN_DB, hkv
+
+
+def test_eager_attention_raw_graph_declines_dtype_unknown() -> None:
+    """Raw ingested graph (no propagated metadata): decline, diagnostic stays."""
+    from markat.frontend.ingest import ingest_model
+    from markat.structure.specializer import run_structural_specialization
+
+    torch.manual_seed(1610)
+    model = _EagerGQAAttention().eval()
+    gm = ingest_model(model, example_inputs=_attn_inputs(), frontend="auto")
+    events = run_structural_specialization(gm, StructuralConfig(enabled=True), {}, {})
+    declines = [event for event in events if event.rule_name == EAGER_SDPA_DECLINE_RULE]
+    assert len(declines) == 1
+    assert "dtype unknown" in declines[0].description
+    assert [event.rule_name for event in events if event.rule_name == EAGER_RULE] == [EAGER_RULE]
+    assert _sdpa_nodes(gm) == []
+
+
+def test_eager_sdpa_rewritten_graph_exports_and_ort_matches() -> None:
+    """Export probe: rewritten graph exports (dynamo) and ORT tracks eager."""
+    import tempfile
+
+    import onnxruntime as ort
+
+    torch.manual_seed(1611)
+    model = _EagerGQAAttention().eval()
+    inputs = _attn_inputs()
+    gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+    _assert_eager_sdpa_rewritten(gm, report)
+    with tempfile.TemporaryDirectory() as tmp:
+        proto, export_report = markat.export_onnx(
+            gm, inputs, output_path=f"{tmp}/sdpa.onnx", verify_ort=False
+        )
+        assert export_report.onnx_checker_passed
+        assert [n.op_type for n in proto.graph.node]
+        sess = ort.InferenceSession(f"{tmp}/sdpa.onnx", providers=["CPUExecutionProvider"])
+        feed = {sess.get_inputs()[i].name: inputs[i].numpy() for i in range(len(inputs))}
+        ort_out = torch.from_numpy(sess.run(None, feed)[0])
+    with torch.no_grad():
+        ref = model(*inputs)
+    assert _sqnr_db(ref, ort_out) >= 100.0, _sqnr_db(ref, ort_out)
+
+
+# ---------------------------------------------------------------------------
+# MKT-1336 slice 2c: branch pins for the recognizer's decline gates and
+# scale/mask spellings. Each integration case drives one evaluator branch;
+# the manual-graph cases pin branches eager fixtures cannot execute (dtype
+# or shape mismatches the eager chain itself would reject at runtime).
+# ---------------------------------------------------------------------------
+
+
+def _repeat_kv_factor(x: torch.Tensor, q: torch.Tensor) -> torch.Tensor:
+    batch, heads, seq, dim = x.shape
+    repeat = q.shape[1] // heads
+    return x[:, :, None, :, :].expand(batch, heads, repeat, seq, dim).reshape(
+        batch, heads * repeat, seq, dim
+    )
+
+
+class _EagerSoftmaxDtypeAttention(nn.Module):
+    """Low-precision scores with a ``softmax(dtype=float32)`` override."""
+
+    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        scores = torch.matmul(q, _repeat_kv_factor(k, q).transpose(2, 3)) / math.sqrt(q.shape[-1])
+        scores = torch.where(mask, scores, torch.full_like(scores, float("-inf")))
+        attn = torch.softmax(scores, dim=-1, dtype=torch.float32)
+        return torch.matmul(attn.to(v.dtype), _repeat_kv_factor(v, q))
+
+
+class _EagerJunctionHalfCastAttention(nn.Module):
+    """Lossy half junction cast between the scaled scores and the mask."""
+
+    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        scores = torch.matmul(q, _repeat_kv_factor(k, q).transpose(2, 3)) / math.sqrt(q.shape[-1])
+        scores = scores.half().float()
+        scores = torch.where(mask, scores, torch.full_like(scores, float("-inf")))
+        attn = torch.softmax(scores, dim=-1)
+        return torch.matmul(attn, _repeat_kv_factor(v, q))
+
+
+class _EagerDoubleComputeAttention(nn.Module):
+    """Explicit fp64 compute chain (outside the measured parity set)."""
+
+    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        scores = torch.matmul(q.double(), _repeat_kv_factor(k, q).double().transpose(2, 3)) / math.sqrt(q.shape[-1])
+        scores = torch.where(mask, scores, torch.full_like(scores, float("-inf")))
+        attn = torch.softmax(scores, dim=-1)
+        return torch.matmul(attn.to(v.dtype), _repeat_kv_factor(v, q))
+
+
+class _EagerHalfComputeAttention(nn.Module):
+    """Explicit fp16 compute chain under fp32 inputs."""
+
+    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        scores = torch.matmul(q.half(), _repeat_kv_factor(k, q).half().transpose(2, 3)) / math.sqrt(q.shape[-1])
+        scores = torch.where(mask, scores, torch.full_like(scores, float("-inf")))
+        attn = torch.softmax(scores, dim=-1)
+        return torch.matmul(attn.to(v.dtype), _repeat_kv_factor(v, q))
+
+
+class _EagerTensorScaleAttention(nn.Module):
+    """Scale arrives as a runtime tensor, not a scalar constant."""
+
+    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor, scale_t: torch.Tensor) -> torch.Tensor:
+        scores = torch.matmul(q, _repeat_kv_factor(k, q).transpose(2, 3)) * scale_t
+        scores = torch.where(mask, scores, torch.full_like(scores, float("-inf")))
+        attn = torch.softmax(scores, dim=-1)
+        return torch.matmul(attn, _repeat_kv_factor(v, q))
+
+
+class _EagerNegativeScaleAttention(nn.Module):
+    """Negative explicit scale: masked -inf entries would flip sign."""
+
+    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        scores = torch.matmul(q, _repeat_kv_factor(k, q).transpose(2, 3)) * (-0.25)
+        scores = torch.where(mask, scores, torch.full_like(scores, float("-inf")))
+        attn = torch.softmax(scores, dim=-1)
+        return torch.matmul(attn, _repeat_kv_factor(v, q))
+
+
+class _EagerZeroScaleAttention(nn.Module):
+    """Division by a zero scalar scale."""
+
+    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        scores = torch.matmul(q, _repeat_kv_factor(k, q).transpose(2, 3)) / 0.0
+        scores = torch.where(mask, scores, torch.full_like(scores, float("-inf")))
+        attn = torch.softmax(scores, dim=-1)
+        return torch.matmul(attn, _repeat_kv_factor(v, q))
+
+
+class _EagerDenominatorScaleAttention(nn.Module):
+    """Scores tensor in the denominator of the scale division."""
+
+    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        scores = 4.0 / torch.matmul(q, _repeat_kv_factor(k, q).transpose(2, 3))
+        scores = torch.where(mask, scores, torch.full_like(scores, float("-inf")))
+        attn = torch.softmax(scores, dim=-1)
+        return torch.matmul(attn, _repeat_kv_factor(v, q))
+
+
+class _EagerDoubleMaskAttention(nn.Module):
+    """Additive mask followed by a where mask: two mask applications."""
+
+    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, add_mask: torch.Tensor, bool_mask: torch.Tensor) -> torch.Tensor:
+        scores = torch.matmul(q, _repeat_kv_factor(k, q).transpose(2, 3)) + add_mask
+        scores = torch.where(bool_mask, scores, torch.full_like(scores, float("-inf")))
+        scores = scores / math.sqrt(q.shape[-1])
+        attn = torch.softmax(scores, dim=-1)
+        return torch.matmul(attn, _repeat_kv_factor(v, q))
+
+
+class _EagerBoolAdditiveAttention(nn.Module):
+    """Bool tensor added to the scores (promotes to 0/1 in eager)."""
+
+    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        scores = torch.matmul(q, _repeat_kv_factor(k, q).transpose(2, 3)) / math.sqrt(q.shape[-1])
+        attn = torch.softmax(scores + mask, dim=-1)
+        return torch.matmul(attn, _repeat_kv_factor(v, q))
+
+
+class _EagerAttnLossyCastAttention(nn.Module):
+    """``attn.half().float()`` between softmax and AV loses attn rounding."""
+
+    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        scores = torch.matmul(q.float(), _repeat_kv_factor(k, q).float().transpose(2, 3)) / math.sqrt(q.shape[-1])
+        scores = torch.where(mask, scores, torch.full_like(scores, float("-inf")))
+        attn = torch.softmax(scores, dim=-1).half().float()
+        return torch.matmul(attn, _repeat_kv_factor(v, q))
+
+
+class _EagerMixedQCastAttention(nn.Module):
+    """Q operand cast ``double().float()``: mixed cast-chain targets."""
+
+    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        scores = torch.matmul(q.double().float(), _repeat_kv_factor(k, q).float().transpose(2, 3)) / math.sqrt(q.shape[-1])
+        scores = torch.where(mask, scores, torch.full_like(scores, float("-inf")))
+        attn = torch.softmax(scores, dim=-1)
+        return torch.matmul(attn.to(v.dtype), _repeat_kv_factor(v, q))
+
+
+class _EagerQScaledAttention(nn.Module):
+    """Query pre-scaled by a scalar: peel factor folds into the SDPA scale."""
+
+    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        scores = torch.matmul(q.float() * 0.25, _repeat_kv_factor(k, q).float().transpose(2, 3)) / math.sqrt(q.shape[-1])
+        scores = torch.where(mask, scores, torch.full_like(scores, float("-inf")))
+        attn = torch.softmax(scores, dim=-1)
+        return torch.matmul(attn.to(v.dtype), _repeat_kv_factor(v, q))
+
+
+class _EagerExplicitInverseSqrtScaleAttention(nn.Module):
+    """Scale spelled ``scores * (1.0 / sqrt(E))`` scalar mul."""
+
+    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        scores = torch.matmul(q.float(), _repeat_kv_factor(k, q).float().transpose(2, 3))
+        scores = scores * (1.0 / math.sqrt(q.shape[-1]))
+        scores = torch.where(mask, scores, torch.full_like(scores, float("-inf")))
+        attn = torch.softmax(scores, dim=-1)
+        return torch.matmul(attn.to(v.dtype), _repeat_kv_factor(v, q))
+
+
+class _EagerScaleAfterWhereAttention(nn.Module):
+    """Scale divides the where output: ``where(...) / sqrt(d)``."""
+
+    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        scores = torch.matmul(q, _repeat_kv_factor(k, q).transpose(2, 3))
+        scores = torch.where(mask, scores, torch.full_like(scores, float("-inf"))) / math.sqrt(q.shape[-1])
+        attn = torch.softmax(scores, dim=-1)
+        return torch.matmul(attn, _repeat_kv_factor(v, q))
+
+
+class _EagerWhereBothScoresAttention(nn.Module):
+    """Both where branches derive from the scores matmul: ambiguous mask."""
+
+    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        scores = torch.matmul(q, _repeat_kv_factor(k, q).transpose(2, 3)) / math.sqrt(q.shape[-1])
+        scores = torch.where(mask, scores, scores * 0.0)
+        attn = torch.softmax(scores, dim=-1)
+        return torch.matmul(attn, _repeat_kv_factor(v, q))
+
+
+def _assert_eager_variant_declined(model: nn.Module, inputs: tuple, fragment: str) -> None:
+    gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+    _assert_eager_sdpa_declined(gm, report, fragment)
+    with torch.no_grad():
+        assert torch.equal(model(*inputs), gm(*inputs)), fragment
+
+
+def test_eager_softmax_dtype_override_and_junction_cast_decline() -> None:
+    torch.manual_seed(1700)
+    q, k, v, mask = _attn_inputs()
+    low = (q.to(torch.bfloat16), k.to(torch.bfloat16), v.to(torch.bfloat16), mask)
+    _assert_eager_variant_declined(_EagerSoftmaxDtypeAttention().eval(), low, "softmax dtype override")
+    _assert_eager_variant_declined(_EagerJunctionHalfCastAttention().eval(), (q, k, v, mask), "junction cast")
+
+
+def test_eager_non_fp32_compute_chains_decline() -> None:
+    torch.manual_seed(1701)
+    q, k, v, mask = _attn_inputs()
+    doubled = (q.double(), k.double(), v.double(), mask)
+    _assert_eager_variant_declined(_EagerDoubleComputeAttention().eval(), doubled, "torch.float64")
+    _assert_eager_variant_declined(_EagerHalfComputeAttention().eval(), (q, k, v, mask), "explicitly computes in torch.float16")
+
+
+def test_eager_tensor_negative_and_zero_scales_decline() -> None:
+    torch.manual_seed(1702)
+    q, k, v, mask = _attn_inputs()
+    scale_t = torch.tensor(0.25)
+    _assert_eager_variant_declined(
+        _EagerTensorScaleAttention().eval(), (q, k, v, mask, scale_t), "computed tensor"
+    )
+    _assert_eager_variant_declined(_EagerNegativeScaleAttention().eval(), (q, k, v, mask), "not finite and positive")
+    model = _EagerZeroScaleAttention().eval()
+    gm, report = markat.simplify(model, example_inputs=(q, k, v, mask), config=_struct_only_config())
+    declines = _by_rule(report, EAGER_SDPA_DECLINE_RULE)
+    assert len(declines) == 1
+    assert "scale division by zero" in declines[0].description
+    assert _sdpa_nodes(gm) == []
+
+
+def test_eager_denominator_double_mask_and_both_scores_where_decline() -> None:
+    torch.manual_seed(1703)
+    q, k, v, mask = _attn_inputs()
+    _assert_eager_variant_declined(_EagerDenominatorScaleAttention().eval(), (q, k, v, mask), "denominator")
+    add_mask = torch.where(mask, torch.zeros(2, 1, 8, 8), torch.full((2, 1, 8, 8), float("-inf")))
+    _assert_eager_variant_declined(
+        _EagerDoubleMaskAttention().eval(), (q, k, v, add_mask, mask), "multiple mask"
+    )
+    _assert_eager_variant_declined(_EagerWhereBothScoresAttention().eval(), (q, k, v, mask), "does not isolate")
+
+
+def test_eager_bool_and_int_additive_masks_decline() -> None:
+    torch.manual_seed(1704)
+    q, k, v, mask = _attn_inputs()
+    _assert_eager_variant_declined(_EagerBoolAdditiveAttention().eval(), (q, k, v, mask), "torch.bool")
+    int_mask = torch.where(mask, torch.zeros(2, 1, 8, 8, dtype=torch.int64), torch.full((2, 1, 8, 8), -10**9, dtype=torch.int64))
+    _assert_eager_variant_declined(
+        _EagerGQAAdditivePermute().eval(), (q, k, v, int_mask), "does not match SDPA compute dtype"
+    )
+
+
+def test_eager_lossy_attn_cast_and_mixed_q_cast_decline() -> None:
+    torch.manual_seed(1705)
+    inputs = _attn_inputs()
+    _assert_eager_variant_declined(_EagerAttnLossyCastAttention().eval(), inputs, "lossy cast chain")
+    _assert_eager_variant_declined(_EagerMixedQCastAttention().eval(), inputs, "mixed dtypes")
+
+
+def test_eager_q_scaled_and_explicit_inverse_sqrt_scales_rewrite() -> None:
+    torch.manual_seed(1706)
+    inputs = _attn_inputs()
+    gm, report = markat.simplify(
+        _EagerQScaledAttention().eval(), example_inputs=inputs, config=_struct_only_config()
+    )
+    _assert_eager_sdpa_rewritten(gm, report)
+    assert _sdpa_nodes(gm)[0].kwargs.get("scale") == 0.0625
+    with torch.no_grad():
+        assert _sqnr_db(_EagerQScaledAttention()(*inputs), gm(*inputs)) >= _SDPA_FP32_SQNR_PIN_DB
+
+    gm, report = markat.simplify(
+        _EagerExplicitInverseSqrtScaleAttention().eval(), example_inputs=inputs, config=_struct_only_config()
+    )
+    _assert_eager_sdpa_rewritten(gm, report)
+    # ``1.0 / sqrt(E)`` resolves to the SDPA default scale (omitted kwarg).
+    assert _sdpa_nodes(gm)[0].kwargs.get("scale") is None
+
+
+def test_eager_scale_after_where_rewrites() -> None:
+    torch.manual_seed(1707)
+    model = _EagerScaleAfterWhereAttention().eval()
+    inputs = _attn_inputs()
+    gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+    _assert_eager_sdpa_rewritten(gm, report)
+    assert _sdpa_nodes(gm)[0].kwargs.get("scale") is None
+    with torch.no_grad():
+        assert _sqnr_db(model(*inputs), gm(*inputs)) >= _SDPA_FP32_SQNR_PIN_DB
+
+
+def test_eager_fp16_additive_mask_widens_to_compute() -> None:
+    torch.manual_seed(1708)
+    model = _EagerGQAAdditivePermute().eval()
+    q, k, v, _mask = _attn_inputs()
+    additive = torch.where(
+        torch.rand(2, 1, 8, 8) > 0.5,
+        torch.zeros(2, 1, 8, 8),
+        torch.full((2, 1, 8, 8), float("-inf")),
+    ).half()
+    additive[..., 0] = 0
+    inputs = (q, k, v, additive)
+    gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+    _assert_eager_sdpa_rewritten(gm, report)
+    mask_arg = _sdpa_nodes(gm)[0].kwargs.get("attn_mask")
+    assert mask_arg is not None and "_to_copy" in str(mask_arg.target)
+    with torch.no_grad():
+        assert _sqnr_db(model(*inputs), gm(*inputs)) >= _SDPA_FP32_SQNR_PIN_DB
+
+
+def _propagated_eager_gm(model: nn.Module, inputs: tuple, frontend: str = "auto"):
+    from markat.frontend.ingest import ingest_model
+    from markat.frontend.metadata import propagate_metadata
+
+    gm = ingest_model(model, example_inputs=inputs, frontend=frontend)
+    propagate_metadata(gm, inputs)
+    return gm
+
+
+def _evaluate_first_chain(gm):
+    from markat.structure.specializer import (
+        _evaluate_eager_attention_chain,
+        _find_eager_attention_chains,
+    )
+
+    chains = _find_eager_attention_chains(list(gm.graph.nodes))
+    assert len(chains) == 1
+    return _evaluate_eager_attention_chain(gm, chains[0])
+
+
+def _placeholder_named(gm, name: str):
+    return next(node for node in gm.graph.nodes if node.op == "placeholder" and node.name == name)
+
+
+def test_eager_manual_graph_shape_and_dtype_gates_decline() -> None:
+    """Tampered-metadata pins: head counts, mask broadcast, Q/K mixed dtype,
+    unknown operand shape, and softmax metadata dtype each decline."""
+    torch.manual_seed(1709)
+    inputs = _attn_inputs()
+
+    gm = _propagated_eager_gm(_EagerGQAAttention().eval(), inputs)
+    _placeholder_named(gm, "q").meta["markat_shape"] = (2, 7, 8, 16)
+    reason, plan = _evaluate_first_chain(gm)
+    assert plan is None and reason is not None and "head counts differ" in reason
+
+    gm = _propagated_eager_gm(_EagerGQAAttention().eval(), inputs)
+    _placeholder_named(gm, "mask").meta["markat_shape"] = (2, 1, 8, 7)
+    reason, plan = _evaluate_first_chain(gm)
+    assert plan is None and reason is not None and "not broadcastable" in reason
+
+    gm = _propagated_eager_gm(_EagerGQAAttention().eval(), inputs)
+    reason, plan = _evaluate_first_chain(gm)
+    assert reason is None and plan is not None  # control: untouched graph rewrites
+
+    gm = _propagated_eager_gm(_EagerGQAAttention().eval(), inputs)
+    q_node = _placeholder_named(gm, "q")
+    q_node.meta.pop("markat_shape", None)
+    q_node.meta["tensor_meta"] = SimpleNamespace(dtype=torch.float32, shape=None)
+    reason, plan = _evaluate_first_chain(gm)
+    assert plan is None and reason is not None and "operand shape unknown" in reason
+
+    gm = _propagated_eager_gm(_EagerGQAAttention().eval(), inputs)
+    softmax_node = next(
+        n for n in gm.graph.nodes if str(getattr(n.target, "__name__", n.target)).split(".")[0] == "softmax"
+    )
+    shape = softmax_node.meta.get("markat_shape")
+    softmax_node.meta["tensor_meta"] = SimpleNamespace(dtype=torch.float16, shape=shape)
+    reason, plan = _evaluate_first_chain(gm)
+    assert plan is None and reason is not None and "softmax dtype" in reason
+
+
+def test_eager_manual_graph_operand_and_condition_gates_decline() -> None:
+    """Tampered-operand pins: scalar Q operand and scalar/non-bool where
+    conditions decline with their reasons recorded by the evaluator."""
+    torch.manual_seed(1710)
+    inputs = _attn_inputs()
+
+    gm = _propagated_eager_gm(_EagerGQAAttention().eval(), inputs)
+    qk = next(
+        n
+        for n in gm.graph.nodes
+        if "matmul" in str(getattr(n.target, "__name__", n.target)) and n.name == "matmul"
+    )
+    qk.args = (2.0, qk.args[1])
+    reason, plan = _evaluate_first_chain(gm)
+    assert plan is None and reason is not None and "Q operand" in reason
+
+    gm = _propagated_eager_gm(_EagerGQAAttention().eval(), inputs)
+    where_node = next(n for n in gm.graph.nodes if "where" in str(getattr(n.target, "__name__", n.target)))
+    where_node.args = (True, where_node.args[1], where_node.args[2])
+    reason, plan = _evaluate_first_chain(gm)
+    assert plan is None and reason is not None and "where condition is not a tensor node" in reason
+
+    gm = _propagated_eager_gm(_EagerGQAAttention().eval(), inputs)
+    mask_node = _placeholder_named(gm, "mask")
+    mask_node.meta["tensor_meta"] = SimpleNamespace(dtype=torch.float32, shape=(2, 1, 8, 8))
+    reason, plan = _evaluate_first_chain(gm)
+    assert plan is None and reason is not None and "is not bool" in reason
+
+    q2, k2, v2, _m = _attn_inputs()
+    additive = torch.where(
+        torch.rand(2, 1, 8, 8) > 0.5,
+        torch.zeros(2, 1, 8, 8),
+        torch.full((2, 1, 8, 8), float("-inf")),
+    )
+    gm = _propagated_eager_gm(_EagerGQAAdditivePermute().eval(), (q2, k2, v2, additive))
+    mask_node = _placeholder_named(gm, "mask")
+    mask_node.meta["tensor_meta"] = SimpleNamespace(dtype=None, shape=(2, 1, 8, 8))
+    reason, plan = _evaluate_first_chain(gm)
+    assert plan is None and reason is not None and "additive mask dtype unknown" in reason
+
+
+def test_eager_peel_and_shape_helpers_return_exact_values() -> None:
+    """Direct pins for operand peeling and shape[-1] pattern helpers."""
+    from markat.structure.specializer import (
+        _is_inverse_sqrt_last_dim,
+        _is_sqrt_of_last_dim,
+        _peel_attention_operand,
+        _shape_last_index_node,
+    )
+
+    graph = fx.Graph()
+    x = _fx_placeholder(graph, "x", {"markat_shape": (2, 4, 8, 16)})
+    assert _peel_attention_operand(42, allow_scale=True)[3] == "operand is not a tensor node"
+    empty_cast = _fx_method(graph, "float", ())
+    assert "has no tensor operand" in (_peel_attention_operand(empty_cast, allow_scale=True)[3] or "")
+    floated = _fx_method(graph, "float", (x,))
+    core, targets, scale, reason = _peel_attention_operand(floated, allow_scale=True)
+    assert core is x and targets == [torch.float32] and scale is None and reason is None
+    scaled_right = _fx_function(graph, torch.mul, (floated, 0.5))
+    core, _t, scale, _r = _peel_attention_operand(scaled_right, allow_scale=True)
+    assert core is x and scale == 0.5
+    scaled_left = _fx_function(graph, torch.mul, (2.0, floated))
+    core, _t, scale, _r = _peel_attention_operand(scaled_left, allow_scale=True)
+    assert core is x and scale == 2.0
+    div_zero = _fx_function(graph, torch.div, (floated, 0.0))
+    assert "division by zero" in (_peel_attention_operand(div_zero, allow_scale=True)[3] or "")
+    tensor_mul = _fx_function(graph, torch.mul, (floated, floated))
+    core, _t, scale, _r = _peel_attention_operand(tensor_mul, allow_scale=True)
+    assert core is tensor_mul and scale is None
+
+    shape_node = _fx_function(graph, getattr, (x, "shape"))
+    get_last = _fx_function(graph, operator.getitem, (shape_node, -1))
+    get_rank_last = _fx_function(graph, operator.getitem, (shape_node, 3))
+    get_bad = _fx_function(graph, operator.getitem, (shape_node, True))
+    get_str = _fx_function(graph, operator.getitem, (shape_node, "bad"))
+    assert _shape_last_index_node(get_last, (x,)) is True
+    assert _shape_last_index_node(get_rank_last, (x,)) is True
+    assert _shape_last_index_node(get_bad, (x,)) is False
+    assert _shape_last_index_node(get_str, (x,)) is False
+    assert _shape_last_index_node(42, (x,)) is False
+    assert _shape_last_index_node(get_last, ()) is False
+    assert _is_sqrt_of_last_dim(_fx_function(graph, torch.sqrt, (get_last,)), (x,)) is True
+    assert _is_sqrt_of_last_dim("nope", (x,)) is False
+    rsqrt_node = _fx_function(graph, torch.rsqrt, (get_last,))
+    assert _is_sqrt_of_last_dim(rsqrt_node, (x,)) is False
+    assert _is_inverse_sqrt_last_dim(rsqrt_node, (x,)) is True
+    recip = _fx_function(graph, torch.reciprocal, (_fx_function(graph, torch.sqrt, (get_last,)),))
+    assert _is_inverse_sqrt_last_dim(recip, (x,)) is True
+    one_over = _fx_function(graph, torch.div, (1.0, _fx_function(graph, torch.sqrt, (get_last,))))
+    assert _is_inverse_sqrt_last_dim(one_over, (x,)) is True
+    plain = _fx_function(graph, torch.reciprocal, (x,))
+    assert _is_inverse_sqrt_last_dim(plain, (x,)) is False
+    assert _is_inverse_sqrt_last_dim("nope", (x,)) is False
+
+
+def test_eager_filler_and_scale_combo_helpers_return_exact_values() -> None:
+    """Direct pins for where-filler proof and scale-factor combination."""
+    from markat.structure.specializer import _combine_scale_factors, _where_filler_is_neg_inf
+
+    graph = fx.Graph()
+    x = _fx_placeholder(graph, "x")
+    graph.output(x)
+    gm = fx.GraphModule(nn.Module(), graph)
+    gm.register_buffer("neginf_buf", torch.full((2, 2), float("-inf")))
+    gm.register_buffer("mixed_buf", torch.tensor([[float("-inf"), 0.0], [0.0, float("-inf")]]))
+    gm.register_buffer("int_buf", torch.tensor([1, 2]))
+    assert _where_filler_is_neg_inf(gm, float("-inf")) is True
+    assert _where_filler_is_neg_inf(gm, -1e30) is False
+    assert _where_filler_is_neg_inf(gm, 42) is False
+    assert _where_filler_is_neg_inf(gm, "nope") is False
+    full_like = _fx_function(graph, torch.full_like, (x, float("-inf")))
+    assert _where_filler_is_neg_inf(gm, full_like) is True
+    full = _fx_function(graph, torch.full, ((2, 2), float("-inf")))
+    assert _where_filler_is_neg_inf(gm, full) is True
+    for target, expected in (
+        ("neginf_buf", True),
+        ("mixed_buf", False),
+        ("int_buf", False),
+        ("missing_buf", False),
+    ):
+        node = graph.create_node("get_attr", target, args=())
+        assert _where_filler_is_neg_inf(gm, node) is expected, target
+
+    assert _combine_scale_factors([], None) == (1.0, None)
+    assert _combine_scale_factors([("explicit", 0.5)], None) == (0.5, None)
+    assert _combine_scale_factors([("default", 1.0)], None) == (None, None)
+    value, reason = _combine_scale_factors([("default", 1.0), ("explicit", 2.0)], 16)
+    assert reason is None and value == 0.5
+    value, reason = _combine_scale_factors([("default", 1.0), ("explicit", 2.0)], None)
+    assert value is None and reason is not None and "not concrete" in reason
+    value, reason = _combine_scale_factors([("default", 1.0), ("default", 1.0)], 16)
+    assert reason is None and value == 0.0625
+
+
+# ---------------------------------------------------------------------------
+# MKT-1336 fix round 1: operand cast chains must be preserved exactly.
+#
+# Regression for the reviewer probe: feeding SDPA from peeled cores dropped
+# a lossy AV V-cast (fp32 V core downcast to fp16/bf16 at the AV matmul).
+# The fix feeds cast(as-written operand, compute_dtype) for Q/K/V, so the
+# widening to fp32 is exact and the cast rounding survives bit-for-bit.
+# ---------------------------------------------------------------------------
+
+
+class _EagerVDowncastAttention(nn.Module):
+    """fp32 chain whose AV operands downcast: ``attn.to(dt) @ v_rep.to(dt)``."""
+
+    def __init__(self, dtype: torch.dtype = torch.float16) -> None:
+        super().__init__()
+        self.dtype = dtype
+
+    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        scores = torch.matmul(q.float(), _repeat_kv_factor(k, q).float().transpose(2, 3)) / math.sqrt(q.shape[-1])
+        scores = torch.where(mask, scores, torch.full_like(scores, float("-inf")))
+        attn = torch.softmax(scores, dim=-1)
+        return torch.matmul(attn.to(self.dtype), _repeat_kv_factor(v, q).to(self.dtype))
+
+
+class _EagerLossyQCastAttention(nn.Module):
+    """Q operand cast ``float().half().float()`` at the scores matmul."""
+
+    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        scores = torch.matmul(
+            q.float().half().float(), _repeat_kv_factor(k, q).float().transpose(2, 3)
+        ) / math.sqrt(q.shape[-1])
+        scores = torch.where(mask, scores, torch.full_like(scores, float("-inf")))
+        attn = torch.softmax(scores, dim=-1)
+        return torch.matmul(attn.to(v.dtype), _repeat_kv_factor(v, q))
+
+
+class _EagerScaleInsideCastAttention(nn.Module):
+    """Q operand ``(q * 0.5).float()``: scalar scale inside the cast layer."""
+
+    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        scores = torch.matmul(
+            (q * 0.5).float(), _repeat_kv_factor(k, q).float().transpose(2, 3)
+        ) / math.sqrt(q.shape[-1])
+        scores = torch.where(mask, scores, torch.full_like(scores, float("-inf")))
+        attn = torch.softmax(scores, dim=-1)
+        return torch.matmul(attn.to(v.dtype), _repeat_kv_factor(v, q))
+
+
+def test_eager_v_downcast_at_av_rewrites_preserving_cast() -> None:
+    """fp32 inputs with a lossy V downcast at AV: SDPA must be fed the
+    as-written (already-rounded) V operand widened to fp32, not the fp32
+    core. Asserts the feed wiring plus the measured parity pins."""
+    torch.manual_seed(1800)
+    q, k, v, mask = _attn_inputs()
+    mask = mask.clone()
+    mask[..., 0] = True
+    inputs = (q, k, v, mask)
+    for dtype, pin in ((torch.float16, _SDPA_FP16_SQNR_PIN_DB), (torch.bfloat16, _SDPA_BF16_SQNR_PIN_DB)):
+        model = _EagerVDowncastAttention(dtype).eval()
+        gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+        _assert_eager_sdpa_rewritten(gm, report)
+        node = _sdpa_nodes(gm)[0]
+        # Q feed is the as-written .float() cast node, not the placeholder core.
+        assert "float" in str(node.args[0].target), node.args[0].target
+        # V feed is cast(as-written V operand): a _to_copy widening whose
+        # input is the original .to(dtype) AV cast node.
+        v_feed = node.args[2]
+        assert "_to_copy" in str(v_feed.target), v_feed.target
+        assert "to" in str(v_feed.args[0].target), v_feed.args[0].target
+        with torch.no_grad():
+            out = gm(*inputs)
+            ref = model(*inputs)
+        assert out.dtype == dtype
+        assert _sqnr_db(ref, out) >= pin, (dtype, _sqnr_db(ref, out))
+
+
+def test_eager_lossy_q_cast_and_scale_inside_cast_decline() -> None:
+    """Symmetric Q/K audit: a lossy Q cast chain declines as mixed targets,
+    and a scalar scale inside a cast layer declines instead of peeling the
+    scale through the cast's rounding."""
+    torch.manual_seed(1801)
+    inputs = _attn_inputs()
+    _assert_eager_variant_declined(_EagerLossyQCastAttention().eval(), inputs, "mixed dtypes")
+    _assert_eager_variant_declined(_EagerScaleInsideCastAttention().eval(), inputs, "inside a cast")
+
+
+def test_eager_peel_scalar_inside_cast_returns_reason() -> None:
+    """Direct pin: peeling ``(x * 0.5).float()`` declines; ``x.float() * 0.5``
+    peels the scalar and keeps the cast for the SDPA feed."""
+    from markat.structure.specializer import _leading_scalar_stripped_operand, _peel_attention_operand
+
+    graph = fx.Graph()
+    x = _fx_placeholder(graph, "x")
+    scaled = _fx_function(graph, torch.mul, (x, 0.5))
+    cast_outside = _fx_method(graph, "float", (scaled,))
+    core, _targets, _scale, reason = _peel_attention_operand(cast_outside, allow_scale=True)
+    assert core is None and reason is not None and "inside a cast" in reason
+    floated = _fx_method(graph, "float", (x,))
+    scaled_outside = _fx_function(graph, torch.mul, (floated, 0.5))
+    core, _targets, scale, reason = _peel_attention_operand(scaled_outside, allow_scale=True)
+    assert core is x and scale == 0.5 and reason is None
+    assert _leading_scalar_stripped_operand(scaled_outside) is floated
+    assert _leading_scalar_stripped_operand(floated) is floated
