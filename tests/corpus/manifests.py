@@ -261,11 +261,12 @@ MANIFESTS: dict[str, Manifest] = {
         egraph_rule_multiset={},
         node_delta=-6,
         flops_delta=0.0,
-        # MKT-1312: cleanup now prunes orphan top-level ``_parameters``; the
-        # unreferenced zero-valued ``pos`` (1, 16, 32) = 2048 B no longer
-        # lingers in the count: -768.0 - 2048.0 = -2816.0. Rule multiset,
-        # node_delta and flops_delta are unchanged (measured base vs HEAD).
-        param_byte_delta=-2816.0,
+        # MKT-1312 measured on current main: -768.0 (unchanged). The
+        # zero-valued ``pos`` (1, 16, 32) stays referenced here (its adds are
+        # retained post-MKT-1306), so orphan-parameter pruning does not fire
+        # for this entry; the -2816.0 measured on the pre-D5 base no longer
+        # applies. node_delta/flops_delta are the current-main values.
+        param_byte_delta=-768.0,
         template_props={
             "templates": 1,
             "instances": 3,
@@ -773,10 +774,11 @@ MANIFESTS: dict[str, Manifest] = {
         egraph_rule_multiset={},
         node_delta=-48,
         flops_delta=0.0,
-        # MKT-1312: orphan top-level ``_parameters`` pruning removes the
-        # unreferenced zero-valued ``pos`` (1, 4, 16) = 256 B:
-        # -3072.0 - 256.0 = -3328.0. Rules, node_delta, flops unchanged.
-        param_byte_delta=-3328.0,
+        # MKT-1312 measured on current main: -3072.0 (unchanged). The
+        # zero-valued ``pos`` (1, 4, 16) stays referenced here (adds retained
+        # post-MKT-1306), so orphan pruning does not fire for this entry;
+        # the -3328.0 measured on the pre-D5 base no longer applies.
+        param_byte_delta=-3072.0,
         template_props={
             "templates": 1,
             "instances": 24,
