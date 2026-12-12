@@ -415,6 +415,22 @@ All notable changes to Markat are documented here. This project follows
   against Python since MKT-201 and never executed the native rules); the
   rs-labelled runs now construct the Rust engine, pin its type, and fail
   loudly under `MARKAT_REQUIRE_RS=1` when the extension is unavailable.
+- MKT-1324 (MKT-1309 slice B): `div_const_to_mul_recip` now refuses to
+  rewrite `x / c` to `x * (1 / c)` when the reciprocal is nonfinite, zero,
+  subnormal, or overflowing in the target dtype (float16/bfloat16/
+  float32/float64 and both float8 formats tabulated), or when a nonzero
+  `c` is itself subnormal or beyond the largest finite value in that
+  dtype. Measured eager counterexamples that previously fired: bfloat16
+  `c = 3e38` at `x = 1e20` differed by 0.51% relative (subnormal
+  reciprocal); float16 `c = 1e-6` at `x = 0.001` folded to `inf` where
+  sequential division is 987.5 (reciprocal overflow); bfloat16 `c = 5e-39`
+  at `x = 1` differed by 1.32% relative (subnormal operand, normal
+  reciprocal). Reciprocals exactly at the smallest normal and ordinary
+  constants still rewrite; unknown dtypes keep the legacy `|c| > 1e-12`
+  gate, which the dtype check supplements rather than replaces. The guard
+  mirrors in both e-graph engines. Tensor constants without a scalar
+  value still rewrite unconditionally (MKT-1309 item (4) residual,
+  unchanged here).
 - MKT-239: ConvNeXt-Tiny no longer exports a 2x-slower ORT-CPU artifact
   after simplification (measured baseline 34.5 ms -> simplified 67.9 ms at
   114.8 MB -> 30.2 MB; reproduction on the MKT-401 host protocol measured

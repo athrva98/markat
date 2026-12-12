@@ -852,6 +852,63 @@ def div_by_zero_is_rejected(eg: Any) -> None:
     eg.add(ENode("div", (x, zero)), ClassMeta(shape=(4, 8), dtype=torch.float32))
 
 
+@scenario(["div_const_to_mul_recip"])
+def div_const_refuses_subnormal_reciprocal_bfloat16(eg: Any) -> None:
+    # MKT-1324: 1 / 3e38 is subnormal in bfloat16, so the rewrite refuses
+    # in both engines (eager rel diff 0.51% at x = 1e20, pinned in the
+    # Python unit tests).
+    x = _leaf(eg, "x", (4, 8))
+    c = _typed_leaf(eg, "c", (), torch.bfloat16, const=True, scalar_val=3e38)
+    eg.add(ENode("div", (x, c)), ClassMeta(shape=(4, 8), dtype=torch.bfloat16))
+
+
+@scenario(["div_const_to_mul_recip"])
+def div_const_refuses_reciprocal_overflow_float16(eg: Any) -> None:
+    # MKT-1324: 1 / 1e-6 overflows float16 (folded form is inf where
+    # sequential division is finite), so the rewrite refuses.
+    x = _leaf(eg, "x", (4, 8))
+    c = _typed_leaf(eg, "c", (), torch.float16, const=True, scalar_val=1e-6)
+    eg.add(ENode("div", (x, c)), ClassMeta(shape=(4, 8), dtype=torch.float16))
+
+
+@scenario(["div_const_to_mul_recip"])
+def div_const_refuses_subnormal_operand_bfloat16(eg: Any) -> None:
+    # MKT-1324 operand side: 5e-39 is subnormal in bfloat16 even though
+    # the reciprocal 2e38 is a normal bfloat16, so the rewrite refuses.
+    x = _leaf(eg, "x", (4, 8))
+    c = _typed_leaf(eg, "c", (), torch.bfloat16, const=True, scalar_val=5e-39)
+    eg.add(ENode("div", (x, c)), ClassMeta(shape=(4, 8), dtype=torch.bfloat16))
+
+
+@scenario(["div_const_to_mul_recip"])
+def div_const_fires_at_reciprocal_min_normal(eg: Any) -> None:
+    # MKT-1324 boundary: 1 / 2^126 is exactly the float32 smallest
+    # normal, so the rewrite still fires in both engines.
+    x = _leaf(eg, "x", (4, 8))
+    c = _scalar(eg, 2.0**126)
+    eg.add(ENode("div", (x, c)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+
+
+@scenario(["div_const_to_mul_recip"])
+def div_const_tensor_constant_still_fires(eg: Any) -> None:
+    # MKT-1309 item (4) residual, unchanged: a tensor constant carries no
+    # scalar_val to bound, so the rewrite fires exactly as before.
+    x = _leaf(eg, "x", (4, 8))
+    c = _typed_leaf(eg, "c", (), torch.float32, const=True, scalar_val=None)
+    eg.add(ENode("div", (x, c)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+
+
+@scenario(["div_const_to_mul_recip"])
+def div_const_unknown_dtype_keeps_legacy_gate(eg: Any) -> None:
+    # No dtype anywhere: only the legacy |c| > 1e-12 gate decides, in
+    # both engines (an ordinary constant fires; a tiny one refuses).
+    x = _typed_leaf(eg, "x", (4, 8), None)
+    c = _typed_leaf(eg, "c", (), None, const=True, scalar_val=2.0)
+    eg.add(ENode("div", (x, c)), ClassMeta(shape=(4, 8)))
+    tiny = _typed_leaf(eg, "tiny", (), None, const=True, scalar_val=1e-13)
+    eg.add(ENode("div", (x, tiny)), ClassMeta(shape=(4, 8)))
+
+
 @scenario(["absorb_scale_into_matmul"])
 def scalar_scale_absorption_into_matmul(eg: Any) -> None:
     x = _leaf(eg, "x", (4, 8))
