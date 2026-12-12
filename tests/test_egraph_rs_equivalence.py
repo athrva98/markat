@@ -980,6 +980,24 @@ def per_channel_scale_absorption_into_matmul(eg: Any) -> None:
 
 
 @scenario(["absorb_scale_into_matmul"])
+def addmm_expansion_absorb_scale_into_matmul(eg: Any) -> None:
+    # MKT-1348: an addmm(bias, mul(x, scale), w) node lifts to the canonical
+    # add(matmul(mul(x, scale), w), bias) expansion; absorption fires on the
+    # inner matmul in both engines, underneath the bias add.
+    x = _leaf(eg, "x", (4, 8))
+    scale = _scalar(eg, 2.0)
+    weight = _typed_leaf(
+        eg, "w", (8, 16), torch.float32, const=True, const_bounds=(0.5, 0.25, False)
+    )
+    bias = _typed_leaf(
+        eg, "bias", (16,), torch.float32, const=True, const_bounds=(0.5, 0.25, False)
+    )
+    scaled = eg.add(ENode("mul", (x, scale)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+    mm = eg.add(ENode("matmul", (scaled, weight)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+    eg.add(ENode("add", (mm, bias)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+
+
+@scenario(["absorb_scale_into_matmul"])
 def absorb_scale_refuses_overflowing_weight_product(eg: Any) -> None:
     # MKT-1331: scalar 1e20 times weight elements at 1e20 overflows float32
     # folded (measured finite-vs-inf eager): both engines refuse.
@@ -1986,6 +2004,68 @@ def test_end_to_end_pass_runner_is_engine_equivalent(monkeypatch: pytest.MonkeyP
     }
     reference_structure, reference_summaries, reference_output = results["python"]
     for name, (structure, summaries, output) in results.items():
+        assert structure == reference_structure, name
+        assert summaries == reference_summaries, name
+        assert torch.allclose(output, reference_output, atol=1e-6), name
+
+
+def _run_addmm_integration(
+    monkeypatch: pytest.MonkeyPatch, engine_name: str
+):
+    # MKT-1348: the addmm lift lives in the pass runner, so both engines
+    # receive the identical expanded e-graph; this runs the decomposed
+    # spelling end to end on each engine and compares structure, rule
+    # summaries, and values.
+    monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
+    monkeypatch.setenv("MARKAT_EGRAPH", "python" if engine_name == "python" else "rust")
+    torch.manual_seed(1348)
+    root = nn.Module()
+    root.register_buffer("w", torch.randn(16, 8))
+    root.register_buffer("b", torch.randn(16))
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    scaled = graph.call_function(torch.ops.aten.mul.Tensor, (x, 2.0))
+    wt = graph.call_function(
+        torch.ops.aten.permute.default, (graph.get_attr("w"), (1, 0))
+    )
+    out = graph.call_function(
+        torch.ops.aten.addmm.default, (graph.get_attr("b"), scaled, wt)
+    )
+    graph.output(out)
+    gm = fx.GraphModule(root, graph)
+    sample = torch.randn(4, 8)
+    with torch.no_grad():
+        reference = gm(sample)
+    events = run_egraph_simplification(
+        gm,
+        config=AlgebraicConfig(enabled=True),
+        hardware=HardwareProfile(),
+        example_inputs=(sample,),
+    )
+    with torch.no_grad():
+        output = gm(sample)
+    structure = [
+        (node.op, getattr(node.target, "__name__", str(node.target)), len(node.args))
+        for node in gm.graph.nodes
+    ]
+    summaries = [
+        (event.rule_name, event.nodes_before, event.nodes_after) for event in events
+    ]
+    return structure, summaries, reference, output
+
+
+def test_addmm_pass_runner_is_engine_equivalent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    results = {
+        name: _run_addmm_integration(monkeypatch, name) for name in ENGINE_NAMES
+    }
+    reference_structure, reference_summaries, reference_values, reference_output = (
+        results["python"]
+    )
+    assert reference_summaries and "absorb_scale_into_matmul" in reference_summaries[0][0]
+    assert torch.allclose(reference_output, reference_values, atol=1e-6)
+    for name, (structure, summaries, _values, output) in results.items():
         assert structure == reference_structure, name
         assert summaries == reference_summaries, name
         assert torch.allclose(output, reference_output, atol=1e-6), name

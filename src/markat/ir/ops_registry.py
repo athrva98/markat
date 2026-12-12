@@ -74,6 +74,13 @@ equivalent FX-traced graph fired ``div_const_to_mul_recip`` and
 ``absorb_scale_into_matmul``. The descriptor name set is unchanged (the
 overloads join reviewed liftable names); ``alpha`` on add/sub is validated
 to numeric 1 by the lifting gate, and in-place overloads stay unregistered.
+
+MKT-1348 addition: the ``addmm`` descriptor joins the liftable set. The
+passing gate validates ``beta``/``alpha`` to numeric 1 (positional or
+keyword, defaults 1) and the lifting pass lowers the call to the canonical
+``add(matmul(mat1, mat2), input)`` expansion -- the same canonical form
+``linear``/``nn.Linear`` lower to -- so no new e-node kind exists and both
+e-graph engines share the lift. Any other scale spelling stays opaque.
 """
 
 from __future__ import annotations
@@ -614,6 +621,20 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
         arity=(2, 3),
         batch_equivariant=True,
     ),
+    OpDescriptor(
+        # MKT-1348: torch.addmm(input, mat1, mat2[, beta, alpha]) and the
+        # Tensor.addmm method spelling (self + mat1 @ mat2) lift to the
+        # canonical ``add(matmul(mat1, mat2), input)`` expansion -- the same
+        # form ``linear`` lowers to -- when beta/alpha are numeric 1. The
+        # gate in ``pass_runner._is_algebraic_node`` owns that validation;
+        # arity records the accepted 3-arg and full-schema 5-arg positional
+        # spellings (the MKT-1337 resynthesis census forms).
+        name="addmm",
+        function_targets=_resolved_targets(torch.addmm, aten=(("addmm", "default"),)),
+        method_names=("addmm",),
+        arity=(3, 5),
+        flops_fn=_addmm_flops,
+    ),
     # ------------------------------------------------------------------
     # Cost-only descriptors (liftable=False): the Roofline cost model
     # classifies these targets, but they stay opaque to the e-graph
@@ -621,18 +642,6 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
     # set above. Intrinsic FLOP/memory metadata is attached only where
     # it is derivable from input shapes alone.
     # ------------------------------------------------------------------
-    OpDescriptor(
-        # torch.addmm(input, mat1, mat2) and the Tensor.addmm method
-        # spelling (self + mat1 @ mat2); the pre-registry cost model
-        # classified both by their shared "addmm" name, so both forms
-        # stay classified here.
-        name="addmm",
-        function_targets=_resolved_targets(torch.addmm, aten=(("addmm", "default"),)),
-        method_names=("addmm",),
-        arity=(3, 3),
-        liftable=False,
-        flops_fn=_addmm_flops,
-    ),
     OpDescriptor(
         # The causal factor depends on call kwargs, which the shape-only
         # FLOP signature cannot see, and fused kernels avoid materializing

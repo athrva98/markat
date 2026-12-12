@@ -22,6 +22,7 @@ from markat.egraph.core import ClassMeta, EGraph, ENode
 from markat.egraph.pass_runner import (
     _int_pairs,
     _is_algebraic_node,
+    _is_load_bearing_contiguous,
     _lower_cat,
     _lower_einsum,
     _matmul_single_use,
@@ -1068,5 +1069,399 @@ def test_aten_add_dtype_promotion_refuses_identity_fold(
     assert torch.equal(output, reference)
     assert any(
         node.op == "call_function" and node.target is torch.ops.aten.add.Tensor
+        for node in gm.graph.nodes
+    ), engine
+
+# ---------------------------------------------------------------------------
+# MKT-1348: aten.addmm lifts as add(matmul(mat1, mat2), input) when
+# beta/alpha are numeric 1. The MKT-1342 census showed
+# ``absorb_scale_into_matmul`` firing on export-raw mm forms but never on
+# decomposed forms, whose down-projections are ``aten.addmm`` nodes the
+# gate kept opaque (cost-only). The lift is a pass-runner canonical
+# expansion -- the same form ``linear`` lowers to -- so no new e-node kind
+# exists and both engines share it; splice re-emits matmul+add and the
+# post-splice resynthesis folds a static-weight island back into a Linear.
+# ---------------------------------------------------------------------------
+
+
+def test_addmm_spellings_resolve_and_pass_the_gate() -> None:
+    graph = fx.Graph()
+    b = graph.placeholder("b")
+    x = graph.placeholder("x")
+    w = graph.placeholder("w")
+    accepted = [
+        graph.call_function(torch.ops.aten.addmm.default, (b, x, w)),
+        graph.call_function(torch.addmm, (b, x, w)),
+        graph.call_function(
+            torch.ops.aten.addmm.default, (b, x, w), {"beta": 1, "alpha": 1.0}
+        ),
+        graph.call_function(torch.addmm, (b, x, w), {"beta": 1.0, "alpha": 1}),
+        graph.call_method("addmm", (b, x, w)),
+        graph.create_node("call_method", "addmm", (b, x, w), {"beta": 1}),
+        # Full-schema positional forms (MKT-1337 census): structural only,
+        # the ATen schema is keyword-only so these nodes cannot execute
+        # until a splice/resynthesis rewrites them.
+        graph.call_function(torch.addmm, (b, x, w, 1, 1)),
+        graph.call_function(torch.ops.aten.addmm.default, (b, x, w, 1, 1.0)),
+    ]
+    for node in accepted:
+        descriptor = lookup_op(node)
+        assert descriptor is not None and descriptor.name == "addmm", node.name
+        assert descriptor.liftable is True, node.name
+        assert _is_algebraic_node(node, {}) is True, (
+            node.op,
+            node.args[3:] if len(node.args) > 3 else node.args,
+            node.kwargs,
+        )
+    declined = [
+        graph.call_function(
+            torch.ops.aten.addmm.default, (b, x, w), {"alpha": 2}
+        ),
+        graph.call_function(
+            torch.ops.aten.addmm.default, (b, x, w), {"alpha": 0}
+        ),
+        graph.call_function(
+            torch.ops.aten.addmm.default, (b, x, w), {"beta": 0}
+        ),
+        graph.call_function(
+            torch.ops.aten.addmm.default, (b, x, w), {"beta": 0.0}
+        ),
+        graph.call_function(
+            torch.ops.aten.addmm.default, (b, x, w), {"beta": True}
+        ),
+        graph.call_function(
+            torch.ops.aten.addmm.default, (b, x, w), {"alpha": torch.tensor(1.0)}
+        ),
+        graph.call_function(
+            torch.ops.aten.addmm.default, (b, x, w), {"alpha": 1 + 0j}
+        ),
+        graph.call_function(
+            torch.ops.aten.addmm.default, (b, x, w), {"beta": x}
+        ),
+        graph.call_function(
+            torch.ops.aten.addmm.default, (b, x, w), {"beta": "1"}
+        ),
+        graph.call_function(torch.addmm, (b, x, w, 0, 1)),
+        graph.call_function(torch.addmm, (b, x, w, 1, 2.0)),
+        graph.call_function(torch.addmm, (b, x, w, 1)),
+        graph.call_function(torch.addmm, (b, x)),
+        graph.create_node(
+            "call_function",
+            torch.ops.aten.addmm.default,
+            (b, x, w, 1, 1),
+            {"beta": 1},
+        ),
+        graph.call_function(
+            torch.ops.aten.addmm.default, (b, x, w), {"beta": 1, "foo": 2}
+        ),
+        graph.call_function(
+            torch.ops.aten.addmm.default, (b, x, w), {"out": x}
+        ),
+    ]
+    for node in declined:
+        assert _is_algebraic_node(node, {}) is False, (node.args, node.kwargs)
+
+
+def test_addmm_gate_decides_load_bearing_contiguous() -> None:
+    """A lifted addmm is a layout-transparent contiguous consumer; a scaled
+    (opaque) addmm is load-bearing, so its contiguous copy must survive."""
+    for kwargs, expected_gate, expected_load_bearing in (
+        ({}, True, False),
+        ({"alpha": 2}, False, True),
+        ({"beta": 0}, False, True),
+    ):
+        graph = fx.Graph()
+        x = graph.placeholder("x")
+        contiguous = graph.call_method("contiguous", (x,))
+        if kwargs:
+            addmm = graph.create_node(
+                "call_function",
+                torch.ops.aten.addmm.default,
+                (contiguous, x, x),
+                kwargs,
+            )
+        else:
+            addmm = graph.call_function(
+                torch.ops.aten.addmm.default, (contiguous, x, x)
+            )
+        graph.output(addmm)
+        assert _is_algebraic_node(addmm, {}) is expected_gate, kwargs
+        assert _is_load_bearing_contiguous(contiguous, {}) is expected_load_bearing, kwargs
+
+
+def _addmm_scale_gm(spelling: str, wform: str) -> fx.GraphModule:
+    torch.manual_seed(1348)
+
+    def build(gm: fx.GraphModule, graph: fx.Graph) -> None:
+        if wform == "direct":
+            gm.register_buffer("w", torch.randn(8, 16))
+        else:
+            gm.register_buffer("w", torch.randn(16, 8))
+        gm.register_buffer("b", torch.randn(16))
+        x = graph.placeholder("x")
+        scaled = graph.call_function(torch.ops.aten.mul.Tensor, (x, 2.0))
+        w = graph.get_attr("w")
+        if wform == "permute":
+            wt = graph.call_function(torch.ops.aten.permute.default, (w, (1, 0)))
+        elif wform == "t":
+            wt = graph.call_function(torch.ops.aten.t.default, (w,))
+        elif wform == "contig_t":
+            transposed = graph.call_function(torch.ops.aten.t.default, (w,))
+            wt = graph.call_method("contiguous", (transposed,))
+        else:
+            wt = w
+        bias = graph.get_attr("b")
+        if spelling == "aten":
+            out = graph.call_function(torch.ops.aten.addmm.default, (bias, scaled, wt))
+        elif spelling == "aten_kw":
+            out = graph.create_node(
+                "call_function",
+                torch.ops.aten.addmm.default,
+                (bias, scaled, wt),
+                {"beta": 1, "alpha": 1.0},
+            )
+        elif spelling == "torch_kw":
+            out = graph.create_node(
+                "call_function",
+                torch.addmm,
+                (bias, scaled, wt),
+                {"beta": 1.0, "alpha": 1},
+            )
+        else:
+            out = graph.call_method("addmm", (bias, scaled, wt))
+        graph.output(out)
+
+    return _aten_gm(build)
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize("spelling", ["aten", "aten_kw", "torch_kw", "method"])
+def test_addmm_scale_absorption_fires_end_to_end(
+    monkeypatch: pytest.MonkeyPatch, engine, spelling
+) -> None:
+    """``addmm(bias, x * 2, permute(W))``: absorb fires through the lift."""
+    gm = _addmm_scale_gm(spelling, "permute")
+    sample = torch.randn(4, 8)
+    events, reference, output = _run_gm(monkeypatch, engine, gm, sample)
+    assert events, engine
+    assert "absorb_scale_into_matmul" in events[0].rule_name, engine
+    _assert_matches(output, reference)
+    assert events[0].nodes_after < events[0].nodes_before, engine
+    targets = {str(node.target) for node in gm.graph.nodes if node.op == "call_function"}
+    assert "aten.addmm.default" not in targets and "aten.mul.Tensor" not in targets, engine
+    # Splice + fold + resynthesis materializes the absorbed island as a
+    # static-weight Linear (the bias argument is preserved exactly).
+    assert any(node.op == "call_module" for node in gm.graph.nodes), engine
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize("wform", ["permute", "t", "direct", "contig_t"])
+def test_addmm_weight_transforms_absorb_end_to_end(
+    monkeypatch: pytest.MonkeyPatch, engine, wform
+) -> None:
+    """permute/t/direct/contiguous-t weights: existing layout transparency
+    lets absorb fire on the lifted matmul in both engines."""
+    gm = _addmm_scale_gm("aten", wform)
+    sample = torch.randn(4, 8)
+    events, reference, output = _run_gm(monkeypatch, engine, gm, sample)
+    assert events, engine
+    assert "absorb_scale_into_matmul" in events[0].rule_name, (engine, wform)
+    _assert_matches(output, reference)
+    assert events[0].nodes_after < events[0].nodes_before, (engine, wform)
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize(
+    "scale_kwargs", [{"alpha": 2}, {"alpha": 0}, {"beta": 2.0}]
+)
+def test_addmm_non_unit_scales_stay_opaque_end_to_end(
+    monkeypatch: pytest.MonkeyPatch, engine, scale_kwargs
+) -> None:
+    """Non-unit scales are a different computation: the node survives
+    verbatim (kwargs included) while a downstream identity may still fold."""
+
+    def build(gm: fx.GraphModule, graph: fx.Graph) -> None:
+        gm.register_buffer("w", torch.randn(8, 16))
+        gm.register_buffer("b", torch.randn(16))
+        x = graph.placeholder("x")
+        y = graph.create_node(
+            "call_function",
+            torch.ops.aten.addmm.default,
+            (graph.get_attr("b"), x, graph.get_attr("w")),
+            scale_kwargs,
+        )
+        out = graph.call_function(torch.ops.aten.mul.Scalar, (y, 1.0))
+        graph.output(out)
+
+    torch.manual_seed(1350)
+    gm = _aten_gm(build)
+    sample = torch.randn(4, 8)
+    events, reference, output = _run_gm(monkeypatch, engine, gm, sample)
+    _assert_matches(output, reference)
+    assert any(
+        node.op == "call_function"
+        and node.target is torch.ops.aten.addmm.default
+        and node.kwargs == scale_kwargs
+        for node in gm.graph.nodes
+    ), (engine, scale_kwargs)
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_addmm_beta_zero_preserves_nan_dropping_semantics(
+    monkeypatch: pytest.MonkeyPatch, engine
+) -> None:
+    """``beta == 0`` drops the bias (NaNs included) instead of computing
+    ``0 * bias``: the call stays opaque, so that behaviour is preserved."""
+
+    def build(gm: fx.GraphModule, graph: fx.Graph) -> None:
+        gm.register_buffer("w", torch.randn(8, 16))
+        bias = torch.randn(16)
+        bias[0] = float("nan")
+        gm.register_buffer("b", bias)
+        x = graph.placeholder("x")
+        y = graph.create_node(
+            "call_function",
+            torch.ops.aten.addmm.default,
+            (graph.get_attr("b"), x, graph.get_attr("w")),
+            {"beta": 0},
+        )
+        out = graph.call_function(torch.ops.aten.mul.Scalar, (y, 1.0))
+        graph.output(out)
+
+    torch.manual_seed(1351)
+    gm = _aten_gm(build)
+    sample = torch.randn(4, 8)
+    events, reference, output = _run_gm(monkeypatch, engine, gm, sample)
+    assert not bool(torch.isnan(reference).any())
+    assert torch.equal(output, reference), engine
+    assert any(
+        node.op == "call_function"
+        and node.target is torch.ops.aten.addmm.default
+        and node.kwargs.get("beta") == 0
+        for node in gm.graph.nodes
+    ), engine
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_addmm_computed_weight_splices_as_matmul_plus_add(
+    monkeypatch: pytest.MonkeyPatch, engine
+) -> None:
+    """A data-dependent mat2 cannot resynthesize to a Linear; the splice
+    re-emits the canonical ``torch.matmul + bias`` form (as ``mm`` splices
+    to ``torch.matmul``), with the bias as the add's second operand."""
+    torch.manual_seed(1352)
+    root = nn.Module()
+    root.register_buffer("b", torch.randn(16))
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    y = graph.placeholder("y")
+    wc = graph.call_function(torch.ops.aten.mul.Scalar, (y, 1.0))
+    out = graph.call_function(
+        torch.ops.aten.addmm.default, (graph.get_attr("b"), x, wc)
+    )
+    graph.output(out)
+    gm = fx.GraphModule(root, graph)
+    sample_x = torch.randn(4, 8)
+    sample_y = torch.randn(8, 16)
+    events, reference, output = _run_gm(
+        monkeypatch, engine, gm, sample_x, sample_y
+    )
+    assert events, engine
+    assert torch.equal(output, reference), engine
+    emitted = [node for node in gm.graph.nodes if node.op == "call_function"]
+    assert not any(
+        node.target is torch.ops.aten.addmm.default for node in emitted
+    ), engine
+    adds = [node for node in emitted if node.target is operator.add]
+    assert len(adds) == 1, engine
+    matmul_node, bias_node = adds[0].args
+    assert matmul_node.target is torch.matmul, engine
+    assert bias_node.op == "get_attr" and str(bias_node.target) == "b", engine
+    assert matmul_node.args[0] is x and matmul_node.args[1] is y, engine
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_addmm_unknown_shapes_do_not_raise(
+    monkeypatch: pytest.MonkeyPatch, engine
+) -> None:
+    """``simplify()`` with no example inputs: the lifted expansion prices
+    through the unknown-shape cost fallbacks without raising."""
+    gm = _addmm_scale_gm("aten", "permute")
+    monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
+    monkeypatch.setenv("MARKAT_EGRAPH", engine)
+    events = run_egraph_simplification(
+        gm,
+        config=AlgebraicConfig(enabled=True),
+        hardware=HardwareProfile(),
+        example_inputs=None,
+    )
+    assert isinstance(events, list), engine
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_addmm_decomposed_census_lifts_all_18_and_absorbs(
+    monkeypatch: pytest.MonkeyPatch, engine
+) -> None:
+    """Census (MKT-1342 ranked #1, MKT-1348): a decomposed 3-block tower
+    carries 18 aten.addmm nodes. Pre-fix 0/18 passed the lifting gate and
+    absorb never fired; post-fix 18/18 lift and the per-block scale muls
+    feeding the o-projections absorb into their weights."""
+
+    class _Block(nn.Module):
+        def __init__(self, d: int = 32) -> None:
+            super().__init__()
+            self.q = nn.Linear(d, d)
+            self.k = nn.Linear(d, d)
+            self.o = nn.Linear(d, d)
+            self.gate = nn.Linear(d, 64)
+            self.up = nn.Linear(d, 64)
+            self.down = nn.Linear(64, d)
+            self.scale = nn.Parameter(torch.randn(d))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            a = self.o(self.q(x) * self.scale)
+            b = self.down(F.silu(self.gate(a)) * self.up(a))
+            return b + self.k(a)
+
+    class _Net(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.b1 = _Block()
+            self.b2 = _Block()
+            self.b3 = _Block()
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.b3(self.b2(self.b1(x)))
+
+    torch.manual_seed(42)
+    model = _Net().eval()
+    sample = torch.randn(4, 32)
+    gm = torch.export.export(model, (sample,)).run_decompositions().module()
+    addmm_nodes = [
+        node
+        for node in gm.graph.nodes
+        if node.op == "call_function"
+        and node.target is torch.ops.aten.addmm.default
+    ]
+    assert len(addmm_nodes) == 18, engine
+    lifted = sum(
+        1 for node in addmm_nodes if _is_algebraic_node(node, dict(gm.named_modules()))
+    )
+    assert lifted == 18, engine
+    events, reference, output = _run_gm(monkeypatch, engine, gm, sample)
+    assert events, engine
+    assert "absorb_scale_into_matmul" in events[0].rule_name, engine
+    assert events[0].nodes_after < events[0].nodes_before, engine
+    _assert_matches(output, reference)
+    # Every scale mul feeding an o-projection addmm was absorbed.
+    assert not any(
+        node.op == "call_function"
+        and node.target is torch.ops.aten.mul.Tensor
+        and any(
+            isinstance(arg, fx.Node)
+            and arg.op == "get_attr"
+            and str(arg.target).endswith(".scale")
+            for arg in node.args
+        )
         for node in gm.graph.nodes
     ), engine
