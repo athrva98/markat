@@ -44,6 +44,7 @@ from markat.robotics.multistream import vectorize_isomorphic_streams
 from markat.structure.specializer import (
     _diagnose_unlowered_idioms,
     _try_rewrite_decomposed_rmsnorm,
+    _try_rewrite_rope_slice_writes,
     _try_specialize_functional_sdpa,
     _try_specialize_mha,
     _try_specialize_structured_weights,
@@ -227,6 +228,13 @@ class MarkatSimplifier:
                 gm, report.structural_discoveries
             )
             phase_events.extend([*rms_events, *rms_declines])
+            # MKT-1329 slice 2b: lower paired RoPE slice-writes to cat form
+            # (declines recorded, graph unchanged for them), before diagnostics
+            # so rewritten groups go silent.
+            rope_events, rope_declines = _try_rewrite_rope_slice_writes(
+                gm, report.structural_discoveries
+            )
+            phase_events.extend([*rope_events, *rope_declines])
             # MKT-1320 slice 1: record one diagnostic per idiom the
             # specializers above left unlowered (eager GQA attention,
             # decomposed RMSNorm, rotate-half RoPE). Read-only: the graph

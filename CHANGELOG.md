@@ -7,6 +7,27 @@ All notable changes to Markat are documented here. This project follows
 ## [Unreleased]
 
 ### Added
+- MKT-1329 slice 2b: RoPE slice-write elimination. The structural
+  specializer now rewrites paired computed slice-writes into a fresh
+  destination (complementary last-dim halves, or interleaved even/odd
+  strides) to cat form — `cat([lo, hi], dim=-1)`, or stack+flatten for
+  interleaved — sharing the slice-1 detector's slice-write matcher
+  (`rope_slice_writes_to_cat` /
+  `rope_interleaved_slice_writes_to_stack_flatten`). The writes are exact
+  assignments, so the rewrite is bitwise (`torch.equal` pinned on half and
+  interleaved fixtures) and exported ONNX loses the ScatterND nodes the
+  `copy_` writes produced (op-census + ORT parity pinned). The rewrite
+  declines and records the reason (`rope_slice_write_recognizer_declined`)
+  when the writes do not partition the last dim exactly, the destination is
+  not a fresh allocation or is mutated elsewhere, a computed value is not
+  single-use into its write, the destination is consumed before all writes
+  complete, or value/destination shapes or dtypes cannot prove exact tiling
+  without the broadcast/cast `copy_` would silently apply. Detector-complete
+  declines keep their slice-1 diagnostic; rewritten groups are silent
+  because neither the slice-write form nor the rotate-half cat form (whose
+  operands are negated slices, unlike this cat's computed rotated halves)
+  matches the lowered graph. The native rotate-half cat form is unchanged
+  and remains diagnosed as unlowered.
 - MKT-1325 slice 2a: decomposed RMSNorm recognizer. The structural
   specializer now lowers a complete decomposed RMSNorm chain (mean of
   squares over the last dim -> optional `+ eps` -> `rsqrt`/reciprocal-sqrt
