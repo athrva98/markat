@@ -77,6 +77,14 @@ All notable changes to Markat are documented here. This project follows
   and `tests/test_control_flow_acceptance.py` pins the retained
   signed-zero `aten.add.Tensor` in its cond true branch (signbit parity
   against eager `t + 0`) instead of expecting the pre-D5 elision.
+- MKT-1311: `DecomposedFastAttention` coerces its `is_causal` argument to a
+  Python bool (`bool(self.is_causal and sq == skv)`). Under `torch.jit.trace`
+  and legacy `torch.onnx.export(..., dynamo=False)`, `query.shape`/`key.shape`
+  yield traced 0-D tensors, making the comparison a 0-D bool tensor that
+  `F.scaled_dot_product_attention` rejects with TypeError; causal SDPA now
+  traces and exports cleanly under TorchScript/legacy ONNX and torch.export.
+  Pinned in `tests/test_structure_ops.py` (trace parity, legacy ONNX export,
+  torch.export parity).
 - MKT-1304: `FidelityMetrics.compute` no longer crashes `simplify()` when the
   simplified output overflows to inf. A non-finite diff made
   `ref_norm / diff_norm` exactly 0.0, so `math.log10` raised
