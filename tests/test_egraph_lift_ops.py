@@ -8,7 +8,6 @@ emission and pricing.
 from __future__ import annotations
 
 import operator
-from typing import Any
 
 import pytest
 import torch
@@ -21,6 +20,7 @@ from markat.cost_model import RooflineCostModel
 from markat.egraph import _rs_bridge
 from markat.egraph.core import ClassMeta, EGraph, ENode
 from markat.egraph.pass_runner import (
+    _resolve_size_arg_reshape_dims,
     _int_pairs,
     _is_algebraic_node,
     _is_load_bearing_contiguous,
@@ -28,7 +28,6 @@ from markat.egraph.pass_runner import (
     _lower_einsum,
     _matmul_single_use,
     _permuted,
-    _resolve_size_arg_reshape_dims,
     _split_component_bounds,
     _einsum_terms,
     _make_enode_cost_fn,
@@ -1467,6 +1466,469 @@ def test_addmm_decomposed_census_lifts_all_18_and_absorbs(
         )
         for node in gm.graph.nodes
     ), engine
+
+
+# ---------------------------------------------------------------------------
+# MKT-1350: sigmoid lift + silu recombination for decomposed SwiGLU.
+#
+# Census (MKT-1342 ranked #3): ``torch.export`` raw graphs carry
+# ``aten.silu.default`` (already lifted), but the decomposed form
+# (``run_decompositions`` / core-ATen ``make_fx``) rewrites silu as
+# ``aten.mul.Tensor(x, aten.sigmoid.default(x))``, and the sigmoid node
+# resolved to no descriptor, so it stayed an opaque leaf and the decomposed
+# SwiGLU gate could never recombine. Auto (FX-traced) graphs spell the same
+# op ``torch.sigmoid(x)`` (call_function) and ``x.sigmoid()`` (call_method),
+# likewise unregistered. These tests pin the sigmoid descriptor + gate, the
+# lift-time silu recombination (same operand, single-use sigmoid, matching
+# floating dtypes), and its declines.
+# ---------------------------------------------------------------------------
+
+
+def test_sigmoid_spellings_resolve_and_pass_the_gate() -> None:
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    cases = [
+        graph.call_function(torch.ops.aten.sigmoid.default, (x,)),
+        graph.call_function(torch.sigmoid, (x,)),
+        graph.call_method("sigmoid", (x,)),
+    ]
+    for node in cases:
+        descriptor = lookup_op(node)
+        assert descriptor is not None, node.name
+        assert descriptor.name == "sigmoid", node.name
+        assert descriptor.liftable is True, node.name
+        assert descriptor.batch_equivariant is True, node.name
+        assert _is_algebraic_node(node, {}) is True, node.name
+    # In-place and out-variant spellings are never registered, and a
+    # keyword-bearing sigmoid stays opaque (no keyword is assumed away).
+    declined = [
+        graph.call_function(torch.ops.aten.sigmoid_.default, (x,)),
+        graph.call_function(torch.ops.aten.sigmoid.out, (x,), {"out": x}),
+        graph.call_function(torch.sigmoid, (x,), {"bogus": 1}),
+        graph.call_function(torch.ops.aten.sigmoid.default, (x,), {"bogus": 1}),
+    ]
+    for node in declined:
+        assert _is_algebraic_node(node, {}) is False, node.kwargs
+
+
+def test_sigmoid_gate_decides_load_bearing_contiguous() -> None:
+    """A lifted sigmoid is a layout-transparent contiguous consumer; an
+    opaque (keyword-bearing) sigmoid is load-bearing, so its copy survives."""
+    for kwargs, expected_gate, expected_load_bearing in (
+        ({}, True, False),
+        ({"bogus": 1}, False, True),
+    ):
+        graph = fx.Graph()
+        x = graph.placeholder("x")
+        contiguous = graph.call_function(torch.ops.aten.contiguous.default, (x,))
+        sig = graph.create_node(
+            "call_function", torch.ops.aten.sigmoid.default, (contiguous,), kwargs
+        )
+        graph.output(sig)
+        assert _is_algebraic_node(sig, {}) is expected_gate, kwargs
+        assert _is_load_bearing_contiguous(contiguous, {}) is expected_load_bearing, kwargs
+
+
+def test_silu_recombination_operand_guards() -> None:
+    """Unit pins for the lift-time recombination guard (MKT-1350)."""
+    from markat.egraph.pass_runner import _silu_recombination_operand
+
+    def build(x_dtype, sig_dtype, mul_dtype, *, order="xsig", extra_user=False):
+        graph = fx.Graph()
+        x = graph.placeholder("x")
+        y = graph.placeholder("y")
+        for node_, dt in ((x, x_dtype), (y, x_dtype)):
+            if dt is not None:
+                node_.meta["markat_dtype"] = dt
+        sig = graph.create_node(
+            "call_function", torch.ops.aten.sigmoid.default, (x,)
+        )
+        if sig_dtype is not None:
+            sig.meta["markat_dtype"] = sig_dtype
+        mul_args = (x, sig) if order == "xsig" else (sig, x)
+        mul = graph.create_node(
+            "call_function", torch.ops.aten.mul.Tensor, mul_args
+        )
+        if mul_dtype is not None:
+            mul.meta["markat_dtype"] = mul_dtype
+        graph.output(mul)
+        if extra_user:
+            other = graph.create_node(
+                "call_function", torch.ops.aten.mul.Scalar, (sig, 1.0)
+            )
+            graph.output(other)
+        return graph, x, y, sig, mul
+
+    # Happy paths: both operand orders, fp32 -- the x node is returned.
+    for order in ("xsig", "sigx"):
+        _, x, _, sig, mul = build(
+            torch.float32, torch.float32, torch.float32, order=order
+        )
+        assert _silu_recombination_operand(mul, {sig}) is x, order
+    # Multi-use sigmoid declines (the other consumer would keep a copy the
+    # canonical silu form does not need, and duplication is not assumed free).
+    _, _, _, sig, mul = build(
+        torch.float32, torch.float32, torch.float32, extra_user=True
+    )
+    assert _silu_recombination_operand(mul, {sig}) is None
+    # Sigmoid not lifted algebraically (opaque leaf / restricted out) declines.
+    _, _, _, sig, mul = build(torch.float32, torch.float32, torch.float32)
+    assert _silu_recombination_operand(mul, set()) is None
+    # Integer input: sigmoid promotes to the default float and fused silu
+    # rejects integral tensors, so the decomposed mul must stay.
+    _, _, _, sig, mul = build(torch.int32, torch.float32, torch.float32)
+    assert _silu_recombination_operand(mul, {sig}) is None
+    # Reduced-precision float8 declines (only the four measured dtypes
+    # fp16/bf16/fp32/fp64 license recombination).
+    _, _, _, sig, mul = build(
+        torch.float8_e4m3fn, torch.float8_e4m3fn, torch.float8_e4m3fn
+    )
+    assert _silu_recombination_operand(mul, {sig}) is None
+    # Complex input declines (conservative: only real floating dtypes were
+    # measured; see the parity pin below).
+    _, _, _, sig, mul = build(
+        torch.complex64, torch.complex64, torch.complex64
+    )
+    assert _silu_recombination_operand(mul, {sig}) is None
+    # Unknown dtype declines: no fabricated float32 tag may license the swap.
+    _, _, _, sig, mul = build(None, None, None)
+    assert _silu_recombination_operand(mul, {sig}) is None
+    # Dtype mismatch between x and the mul result declines.
+    _, _, _, sig, mul = build(torch.float16, torch.float16, torch.float32)
+    assert _silu_recombination_operand(mul, {sig}) is None
+    # A sigmoid of a *different* operand is not silu of either mul operand.
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    y = graph.placeholder("y")
+    for node_ in (x, y):
+        node_.meta["markat_dtype"] = torch.float32
+    sig = graph.create_node("call_function", torch.ops.aten.sigmoid.default, (y,))
+    sig.meta["markat_dtype"] = torch.float32
+    mul = graph.create_node("call_function", torch.ops.aten.mul.Tensor, (x, sig))
+    mul.meta["markat_dtype"] = torch.float32
+    graph.output(mul)
+    assert _silu_recombination_operand(mul, {sig}) is None
+    # Degenerate mul shapes (scalar operand, wrong arity) decline.
+    scalar_mul = graph.create_node(
+        "call_function", torch.ops.aten.mul.Tensor, (x, 2.0)
+    )
+    assert _silu_recombination_operand(scalar_mul, {sig}) is None
+    unary_mul = graph.create_node(
+        "call_function", torch.ops.aten.mul.Tensor, (x,)
+    )
+    assert _silu_recombination_operand(unary_mul, {sig}) is None
+
+
+def test_silu_parity_measured_bounds_per_dtype() -> None:
+    """Direct pin of the recombination numerics contract (MKT-1350).
+
+    Measured on a 400k-point sweep (linspace -100..100 plus seeded normals)
+    with torch CPU kernels: fused ``silu`` is NOT bitwise equal to the
+    decomposed ``x * sigmoid(x)`` in any dtype (fp32 max rel diff
+    2.5e-07 ~ 2 ulp, fp64 2.2e-16 = 1 ulp, bf16 max rel 2^-7, fp16 exceeds
+    2 ulp only in the |output| < 2e-4 tail where the absolute diff stays
+    below 2^-7). The bounds below are the measured envelopes with margin,
+    following the decomposed-to-fused RMSNorm pin precedent; the e-graph
+    applies the same tolerance class it already accepts for canonical
+    expansions (addmm -> matmul+add, absorb-scale reassociation), while
+    integral/complex dtypes decline recombination outright.
+    """
+    torch.manual_seed(1350)
+    sweep = torch.cat(
+        [
+            torch.linspace(-20, 20, 100001),
+            torch.randn(200000) * 5,
+            torch.linspace(-100, 100, 100001),
+        ]
+    )
+    bounds = {
+        torch.float32: (1e-5, 1e-5),
+        torch.float64: (1e-12, 1e-12),
+        torch.float16: (2**-7, 2**-9),
+        torch.bfloat16: (0.0, 2**-6),
+    }
+    for dtype, (atol, rtol) in bounds.items():
+        x = sweep.to(dtype)
+        fused = F.silu(x)
+        decomposed = x * torch.sigmoid(x)
+        # Operand order is exact in IEEE multiplication (commutative
+        # rounding), verified bitwise here.
+        assert torch.equal(decomposed, torch.sigmoid(x) * x), dtype
+        assert torch.allclose(fused, decomposed, atol=atol, rtol=rtol), dtype
+        # Special values agree exactly on CPU kernels (both NaN at -inf and
+        # NaN input, both inf at +inf, both -0.0 at -0.0).
+        specials = torch.tensor(
+            [float("-inf"), float("inf"), float("nan"), -0.0, 0.0], dtype=dtype
+        )
+        assert torch.allclose(
+            F.silu(specials),
+            specials * torch.sigmoid(specials),
+            rtol=0.0,
+            atol=0.0,
+            equal_nan=True,
+        ), dtype
+        assert bool(torch.signbit(F.silu(specials)[3])), dtype
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize(
+    "variant",
+    ["aten_xsig", "aten_sigx", "auto_xsig", "auto_method_sigx"],
+)
+def test_silu_recombination_fires_end_to_end(
+    monkeypatch: pytest.MonkeyPatch, engine, variant
+) -> None:
+    """``mul(x, sigmoid(x))`` lifts as canonical ``silu(x)``; the splice
+    re-emits one fused silu and the sigmoid/mul pair is gone."""
+
+    def build(gm: fx.GraphModule, graph: fx.Graph) -> None:
+        x = graph.placeholder("x")
+        if variant.startswith("aten"):
+            sig = graph.call_function(torch.ops.aten.sigmoid.default, (x,))
+            args = (x, sig) if variant.endswith("xsig") else (sig, x)
+            mixed = graph.call_function(torch.ops.aten.mul.Tensor, args)
+        elif variant == "auto_xsig":
+            sig = graph.call_function(torch.sigmoid, (x,))
+            mixed = graph.call_function(operator.mul, (x, sig))
+        else:
+            sig = graph.call_method("sigmoid", (x,))
+            mixed = graph.call_function(operator.mul, (sig, x))
+        scaled = graph.call_function(torch.ops.aten.mul.Scalar, (mixed, 1.0))
+        graph.output(scaled)
+
+    torch.manual_seed(1350)
+    gm = _aten_gm(build)
+    sample = torch.randn(4, 16) * 3
+    events, reference, output = _run_gm(monkeypatch, engine, gm, sample)
+    assert events, engine
+    assert "mul_one_right" in events[0].rule_name, engine
+    _assert_matches(output, reference)
+    silu_nodes = [
+        node
+        for node in gm.graph.nodes
+        if node.op == "call_function" and node.target is F.silu
+    ]
+    assert len(silu_nodes) == 1, engine
+    assert silu_nodes[0].args[0].op == "placeholder", engine
+    targets = {
+        str(node.target) for node in gm.graph.nodes if node.op == "call_function"
+    }
+    assert "aten.sigmoid.default" not in targets, engine
+    assert not any(
+        node.op == "call_function"
+        and node.target in (torch.ops.aten.mul.Tensor, torch.sigmoid)
+        for node in gm.graph.nodes
+    ), engine
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_sigmoid_lifts_and_splices_without_recombination(
+    monkeypatch: pytest.MonkeyPatch, engine
+) -> None:
+    """A standalone sigmoid lifts as a sigmoid e-node and splices back as
+    ``torch.sigmoid`` (the *1.0 identity is the splice trigger)."""
+
+    def build(gm: fx.GraphModule, graph: fx.Graph) -> None:
+        x = graph.placeholder("x")
+        sig = graph.call_function(torch.ops.aten.sigmoid.default, (x,))
+        scaled = graph.call_function(torch.ops.aten.mul.Scalar, (sig, 1.0))
+        graph.output(scaled)
+
+    torch.manual_seed(1351)
+    gm = _aten_gm(build)
+    sample = torch.randn(4, 16)
+    events, reference, output = _run_gm(monkeypatch, engine, gm, sample)
+    assert events, engine
+    assert "mul_one_right" in events[0].rule_name, engine
+    _assert_matches(output, reference)
+    emitted = [node for node in gm.graph.nodes if node.op == "call_function"]
+    assert any(node.target is torch.sigmoid for node in emitted), engine
+    assert not any(node.target is torch.ops.aten.sigmoid.default for node in emitted), engine
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize(
+    "shape",
+    ["different_operand", "multi_use", "sigmoid_squared", "int_dtype"],
+)
+def test_silu_recombination_declines_stay_decomposed(
+    monkeypatch: pytest.MonkeyPatch, engine, shape
+) -> None:
+    """Guard failures keep the decomposed mul+sigmoid form (re-emitted in
+    canonical operator spellings by the splice), never a fused silu."""
+
+    def build(gm: fx.GraphModule, graph: fx.Graph) -> nn.Module:
+        x = graph.placeholder("x")
+        y = graph.placeholder("y")
+        if shape == "different_operand":
+            sig = graph.call_function(torch.ops.aten.sigmoid.default, (y,))
+            mixed = graph.call_function(torch.ops.aten.mul.Tensor, (x, sig))
+            graph.output(graph.call_function(torch.ops.aten.mul.Scalar, (mixed, 1.0)))
+        elif shape == "multi_use":
+            sig = graph.call_function(torch.ops.aten.sigmoid.default, (x,))
+            mixed = graph.call_function(torch.ops.aten.mul.Tensor, (x, sig))
+            scaled = graph.call_function(torch.ops.aten.mul.Scalar, (mixed, 1.0))
+            other = graph.call_function(torch.ops.aten.mul.Scalar, (sig, 1.0))
+            graph.output((scaled, other))
+        elif shape == "sigmoid_squared":
+            s1 = graph.call_function(torch.ops.aten.sigmoid.default, (x,))
+            s2 = graph.call_function(torch.ops.aten.sigmoid.default, (x,))
+            mixed = graph.call_function(torch.ops.aten.mul.Tensor, (s1, s2))
+            graph.output(graph.call_function(torch.ops.aten.mul.Scalar, (mixed, 1.0)))
+        else:  # int_dtype: x is integral; sigmoid promotes, silu would reject
+            sig = graph.call_function(torch.ops.aten.sigmoid.default, (x,))
+            mixed = graph.call_function(torch.ops.aten.mul.Tensor, (x, sig))
+            graph.output(graph.call_function(torch.ops.aten.mul.Scalar, (mixed, 1.0)))
+        return gm
+
+    torch.manual_seed(1352)
+    gm = _aten_gm(build)
+    if shape == "int_dtype":
+        sample_x = torch.randint(-5, 6, (4, 16), dtype=torch.int32)
+        sample_y = torch.randn(4, 16)
+    else:
+        sample_x = torch.randn(4, 16) * 3
+        sample_y = torch.randn(4, 16) * 3
+    events, reference, output = _run_gm(
+        monkeypatch, engine, gm, sample_x, sample_y
+    )
+    assert events, engine
+    _assert_matches(output, reference)
+    assert not any(
+        node.op == "call_function" and node.target is F.silu
+        for node in gm.graph.nodes
+    ), (engine, shape)
+    assert any(
+        node.op == "call_function" and node.target is torch.sigmoid
+        for node in gm.graph.nodes
+    ), (engine, shape)
+    assert any(
+        node.op == "call_function" and node.target is operator.mul
+        for node in gm.graph.nodes
+    ), (engine, shape)
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_silu_recombination_fp16_measured_tolerance(
+    monkeypatch: pytest.MonkeyPatch, engine
+) -> None:
+    """fp16 recombination fires and stays inside the measured envelope
+    (atol 2^-7, rtol 2^-9; see the parity pin)."""
+
+    def build(gm: fx.GraphModule, graph: fx.Graph) -> None:
+        x = graph.placeholder("x")
+        sig = graph.call_function(torch.ops.aten.sigmoid.default, (x,))
+        mixed = graph.call_function(torch.ops.aten.mul.Tensor, (x, sig))
+        scaled = graph.call_function(torch.ops.aten.mul.Scalar, (mixed, 1.0))
+        graph.output(scaled)
+
+    torch.manual_seed(1353)
+    gm = _aten_gm(build)
+    sample = (torch.randn(4, 16) * 3).to(torch.float16)
+    events, reference, output = _run_gm(monkeypatch, engine, gm, sample)
+    assert events, engine
+    assert output.dtype == torch.float16, engine
+    assert torch.allclose(output, reference, atol=2**-7, rtol=2**-9), engine
+    assert any(
+        node.op == "call_function" and node.target is F.silu
+        for node in gm.graph.nodes
+    ), engine
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_silu_recombination_unknown_dtype_does_not_raise(
+    monkeypatch: pytest.MonkeyPatch, engine
+) -> None:
+    """No example inputs: dtypes stay unknown, recombination declines, and
+    the pass returns without raising (mirrors the addmm unknown-shape pin)."""
+
+    def build(gm: fx.GraphModule, graph: fx.Graph) -> None:
+        x = graph.placeholder("x")
+        sig = graph.call_function(torch.ops.aten.sigmoid.default, (x,))
+        mixed = graph.call_function(torch.ops.aten.mul.Tensor, (x, sig))
+        scaled = graph.call_function(torch.ops.aten.mul.Scalar, (mixed, 1.0))
+        graph.output(scaled)
+
+    gm = _aten_gm(build)
+    monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
+    monkeypatch.setenv("MARKAT_EGRAPH", engine)
+    events = run_egraph_simplification(
+        gm,
+        config=AlgebraicConfig(enabled=True),
+        hardware=HardwareProfile(),
+        example_inputs=None,
+    )
+    assert isinstance(events, list), engine
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_sigmoid_decomposed_census_lifts_and_recombines(
+    monkeypatch: pytest.MonkeyPatch, engine
+) -> None:
+    """Census (MKT-1342 ranked #3, MKT-1350): the decomposed 3-block tower's
+    silu gates decompose to ``aten.sigmoid.default`` + mul. Pre-fix every
+    sigmoid node failed the lifting gate (0/3) and stayed opaque; post-fix
+    3/3 lift and each gate recombines to a fused silu at splice time."""
+
+    class _Block(nn.Module):
+        def __init__(self, d: int = 32) -> None:
+            super().__init__()
+            self.q = nn.Linear(d, d)
+            self.k = nn.Linear(d, d)
+            self.o = nn.Linear(d, d)
+            self.gate = nn.Linear(d, 64)
+            self.up = nn.Linear(d, 64)
+            self.down = nn.Linear(64, d)
+            self.scale = nn.Parameter(torch.randn(d))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            a = self.o(self.q(x) * self.scale)
+            b = self.down(F.silu(self.gate(a)) * self.up(a))
+            return b + self.k(a)
+
+    class _Net(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.b1 = _Block()
+            self.b2 = _Block()
+            self.b3 = _Block()
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.b3(self.b2(self.b1(x)))
+
+    torch.manual_seed(42)
+    model = _Net().eval()
+    sample = torch.randn(4, 32)
+    gm = torch.export.export(model, (sample,)).run_decompositions().module()
+    sigmoid_nodes = [
+        node
+        for node in gm.graph.nodes
+        if node.op == "call_function"
+        and node.target is torch.ops.aten.sigmoid.default
+    ]
+    assert len(sigmoid_nodes) == 3, engine
+    lifted = sum(
+        1 for node in sigmoid_nodes if _is_algebraic_node(node, dict(gm.named_modules()))
+    )
+    assert lifted == 3, engine
+    events, reference, output = _run_gm(monkeypatch, engine, gm, sample)
+    assert events, engine
+    _assert_matches(output, reference)
+    # Every decomposed gate recombined: no aten sigmoid survives, and one
+    # fused silu exists per block.
+    assert not any(
+        node.op == "call_function"
+        and node.target is torch.ops.aten.sigmoid.default
+        for node in gm.graph.nodes
+    ), engine
+    silu_count = sum(
+        1
+        for node in gm.graph.nodes
+        if node.op == "call_function" and node.target is F.silu
+    )
+    assert silu_count == 3, engine
+
+
 
 
 # ---------------------------------------------------------------------------

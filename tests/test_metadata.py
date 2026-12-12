@@ -1524,3 +1524,58 @@ def test_dynamic_propagation_preserves_shapeprop_result_dtype() -> None:
     )
     assert placeholder.meta["markat_dtype"] is torch.int32
     assert div.meta["markat_dtype"] is torch.float32
+
+
+def test_sigmoid_dtype_stamp_follows_torch_promotion() -> None:
+    """MKT-1350: sigmoid preserves floating/complex dtypes, promotes
+    integral inputs to the default float, and leaves an unknown input
+    dtype unknown (no manufactured float32)."""
+
+    class _Sigmoid(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return torch.sigmoid(x)
+
+    def _sigmoid_node(gm: fx.GraphModule) -> fx.Node:
+        return next(
+            n
+            for n in gm.graph.nodes
+            if n.op in ("call_function", "call_method")
+            and getattr(n.target, "__name__", n.target) == "sigmoid"
+        )
+
+    # Floating input: dtype and shape preserved.
+    gm = fx.symbolic_trace(_Sigmoid().eval())
+    propagate_metadata(gm, (torch.randn(4, 8, dtype=torch.float16),))
+    node = _sigmoid_node(gm)
+    assert node.meta["markat_dtype"] is torch.float16
+    assert node.meta["markat_shape"] == (4, 8)
+
+    # Integral input: torch promotes to the default float.
+    gm = fx.symbolic_trace(_Sigmoid().eval())
+    propagate_metadata(gm, (torch.tensor([[1, 2]], dtype=torch.int32),))
+    assert _sigmoid_node(gm).meta["markat_dtype"] is torch.get_default_dtype()
+
+    # Complex input: dtype preserved.
+    gm = fx.symbolic_trace(_Sigmoid().eval())
+    propagate_metadata(gm, (torch.randn(2, 2, dtype=torch.complex64),))
+    assert _sigmoid_node(gm).meta["markat_dtype"] is torch.complex64
+
+    # Unknown placeholder dtype stays absent.
+    gm = fx.symbolic_trace(_Sigmoid().eval())
+    propagate_symbolic_shapes(gm)
+    assert _sigmoid_node(gm).meta.get("markat_dtype") is None
+
+    # The shape seeder (no example run) applies the same promotion: an
+    # integral placeholder dtype must not be stamped verbatim on sigmoid.
+    root = nn.Module()
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    x.meta["markat_dtype"] = torch.int32
+    sig = graph.call_function(torch.sigmoid, (x,))
+    graph.output(sig)
+    seeded = fx.GraphModule(root, graph)
+    _propagate_shapes_from_seeds(
+        seeded, {x: (4, 8)}, placeholder_dtype_default=False
+    )
+    assert sig.meta["markat_dtype"] is torch.get_default_dtype()
+    assert sig.meta["markat_shape"] == (4, 8)
