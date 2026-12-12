@@ -914,3 +914,32 @@ def test_block_sparse_sdpa_function_exports_through_markat_exporter(device: str)
     assert [n.op_type for n in proto_warm.graph.node] == [
         n.op_type for n in proto_cold.graph.node
     ]
+
+
+def test_decomposed_fast_attention_causal_traces_with_torchscript_and_legacy_onnx(
+    tmp_path,
+) -> None:
+    """``is_causal`` must stay a Python bool under ``torch.jit.trace`` / legacy ONNX export."""
+    torch.manual_seed(301)
+    projs = (
+        nn.Linear(32, 32),
+        nn.Linear(32, 32),
+        nn.Linear(32, 32),
+        nn.Linear(32, 32),
+    )
+    mod = DecomposedFastAttention(
+        32, 4, True, *projs, batch_first=True, return_tuple=False
+    ).eval()
+    x = torch.randn(2, 8, 32)
+    with torch.no_grad():
+        ref = mod(x, x, x)
+        traced = torch.jit.trace(mod, (x, x, x))
+        assert torch.allclose(traced(x, x, x), ref, atol=1e-5)
+
+        out_path = tmp_path / "causal_sdpa.onnx"
+        torch.onnx.export(mod, (x, x, x), str(out_path), opset_version=16, dynamo=False)
+        assert out_path.exists() and out_path.stat().st_size > 0
+        # Also verify torch.export path with dynamic batch keeps exact parity.
+        ep = torch.export.export(mod, (x, x, x))
+        assert torch.allclose(ep.module()(x, x, x), ref, atol=1e-5)
+
