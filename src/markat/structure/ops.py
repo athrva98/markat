@@ -252,7 +252,9 @@ class DecomposedFastAttention(nn.Module):
         k = self.k_proj(key).view(bsz, skv, self.num_heads, self.head_dim).transpose(1, 2)
         v = self.v_proj(value).view(bsz, skv, self.num_heads, self.head_dim).transpose(1, 2)
 
-        attn_out = F.scaled_dot_product_attention(q, k, v, is_causal=self.is_causal and sq == skv)
+        attn_out = F.scaled_dot_product_attention(
+            q, k, v, is_causal=bool(self.is_causal and sq == skv)
+        )
         out = self.out_proj(attn_out.transpose(1, 2).reshape(bsz, sq, self.embed_dim))
         if not self.batch_first:
             out = out.transpose(0, 1)
