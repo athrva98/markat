@@ -917,22 +917,148 @@ def _mean_dim_is_last(mean_node: fx.Node) -> bool:
     return False
 
 
-def _count_decomposed_rmsnorm_idioms(nodes: list[fx.Node]) -> int:
-    """Complete decomposed RMSNorm chains, counted once per mean-of-squares.
+def _cast_chain(node: fx.Node) -> tuple[fx.Node, list[fx.Node]]:
+    """Strip a cast chain, returning ``(core, casts)`` outermost-cast first."""
+    casts: list[fx.Node] = []
+    current = node
+    while (
+        isinstance(current, fx.Node)
+        and _idiom_op_name(current) in _IDIOM_CAST_OPS
+        and current.args
+        and isinstance(current.args[0], fx.Node)
+    ):
+        casts.append(current)
+        current = current.args[0]
+    return current, casts
+
+
+_SIMPLE_CAST_DTYPES = {
+    "float": torch.float32,
+    "double": torch.float64,
+    "half": torch.float16,
+    "bfloat16": torch.bfloat16,
+    "int": torch.int32,
+    "long": torch.int64,
+    "short": torch.int16,
+    "char": torch.int8,
+    "byte": torch.uint8,
+    "bool": torch.bool,
+}
+
+
+def _cast_target_dtype(node: fx.Node) -> torch.dtype | None:
+    """Static result dtype of a cast node, or ``None`` when not provable."""
+    name = _idiom_op_name(node)
+    if name in _SIMPLE_CAST_DTYPES:
+        return _SIMPLE_CAST_DTYPES[name]
+    if name in ("to", "_to_copy"):
+        dtype_arg = node.kwargs.get("dtype")
+        if isinstance(dtype_arg, torch.dtype):
+            return dtype_arg
+        for arg in node.args[1:]:
+            if isinstance(arg, torch.dtype):
+                return arg
+        for value in node.kwargs.values():
+            if isinstance(value, torch.dtype):
+                return value
+    return None
+
+
+def _node_dtype(node: fx.Node) -> torch.dtype | None:
+    """Dtype from propagated/exported metadata, or ``None``."""
+    tensor_meta = node.meta.get("tensor_meta")
+    dtype = getattr(tensor_meta, "dtype", None)
+    if isinstance(dtype, torch.dtype):
+        return dtype
+    val = node.meta.get("val")
+    if isinstance(val, torch.Tensor):
+        return val.dtype
+    return None
+
+
+def _node_shape(node: fx.Node) -> tuple[Any, ...] | None:
+    """Shape from propagated/exported metadata (entries may be symbolic)."""
+    shape = node.meta.get("markat_shape")
+    if isinstance(shape, (tuple, list)) and shape:
+        return tuple(shape)
+    tensor_meta = node.meta.get("tensor_meta")
+    meta_shape = getattr(tensor_meta, "shape", None)
+    if meta_shape is not None:
+        return tuple(meta_shape)
+    val = node.meta.get("val")
+    if isinstance(val, torch.Tensor):
+        return tuple(val.shape)
+    return None
+
+
+def _concrete_last_dim(node: fx.Node) -> int | None:
+    shape = _node_shape(node)
+    if not shape:
+        return None
+    last = shape[-1]
+    return last if type(last) is int and last > 0 else None
+
+
+def _is_assert_node(node: fx.Node) -> bool:
+    return _idiom_op_name(node).startswith("_assert")
+
+
+def _mean_keepdim_is_true(mean_node: fx.Node) -> bool:
+    """True only when the mean node provably keeps the reduced dimension."""
+    keepdim = mean_node.kwargs.get("keepdim")
+    if keepdim is None and len(mean_node.args) > 2:
+        keepdim = mean_node.args[2]
+    return keepdim is True
+
+
+class _DecomposedRMSNormChain(NamedTuple):
+    """One matched decomposed RMSNorm chain (shared by detector and recognizer).
+
+    ``internal_nodes`` are the deletable chain ops in data-flow order (square
+    through the multiply-back), including junction casts between ops but not
+    the base-side input casts. ``successors`` maps ``id(node)`` to the ids of
+    its chain-internal consumers, for the recognizer's single-consumer gate.
+    """
+
+    mean_node: fx.Node
+    square_node: fx.Node
+    square_base_operand: fx.Node
+    base_core: fx.Node
+    eps_add_node: fx.Node | None
+    eps_kind: str  # "absent" | "scalar" | "tensor"
+    eps_value: float | None
+    sqrt_node: fx.Node | None
+    inv_node: fx.Node
+    effective_inv: fx.Node
+    inv_scale: float | None  # None when the scale operand is a tensor node
+    mulback_node: fx.Node
+    base_operand: fx.Node
+    internal_nodes: tuple[fx.Node, ...]
+    successors: dict[int, frozenset[int]]
+
+
+def _find_decomposed_rmsnorm_chains(nodes: list[fx.Node]) -> list[_DecomposedRMSNormChain]:
+    """Match complete decomposed RMSNorm chains, once per mean-of-squares.
 
     A chain is: ``mean`` over the last dim of a square (``pow(x, 2)`` or
     ``mul(x, x)``), an optional ``+ eps``, ``rsqrt`` or ``sqrt`` (+ reciprocal /
     ``1 / sqrt`` spelling), then a ``mul`` of the inverse RMS by the squared
     quantity's own (possibly cast) base. The base must not be a mean-centered
     quantity (``x - mean(x)``), which keeps a hand-decomposed LayerNorm from
-    matching.
+    matching. This matcher is the single pattern implementation shared by the
+    slice-1 detector (``_count_decomposed_rmsnorm_idioms``) and the slice-2a
+    recognizer; the detector counts only scalar/absent-eps chains, exactly as
+    the original counter did.
     """
-    count = 0
+    chains: list[_DecomposedRMSNormChain] = []
     counted_means: set[int] = set()
     for node in nodes:
         name = _idiom_op_name(node)
         inv: fx.Node | None = None
         mean_input: Any = None
+        sqrt_node: fx.Node | None = None
+        reciprocal_node: fx.Node | None = None
+        inv_scale: float | None = 1.0
         if name == "rsqrt" and node.args and isinstance(node.args[0], fx.Node):
             inv, mean_input = node, node.args[0]
         elif (
@@ -944,6 +1070,7 @@ def _count_decomposed_rmsnorm_idioms(nodes: list[fx.Node]) -> int:
             and isinstance(node.args[0].args[0], fx.Node)
         ):
             inv, mean_input = node, node.args[0].args[0]
+            sqrt_node, reciprocal_node = node.args[0], node
         elif (
             name in ("div", "truediv")
             and len(node.args) >= 2
@@ -953,6 +1080,9 @@ def _count_decomposed_rmsnorm_idioms(nodes: list[fx.Node]) -> int:
             and isinstance(node.args[1].args[0], fx.Node)
         ):
             inv, mean_input = node, node.args[1].args[0]
+            sqrt_node = node.args[1]
+            numerator = node.args[0]
+            inv_scale = float(numerator) if _is_idiom_scalar(numerator) else None
         elif name == "mul":
             for operand in node.args:
                 if (
@@ -965,17 +1095,48 @@ def _count_decomposed_rmsnorm_idioms(nodes: list[fx.Node]) -> int:
                     and isinstance(operand.args[0].args[0], fx.Node)
                 ):
                     inv, mean_input = node, operand.args[0].args[0]
+                    sqrt_node, reciprocal_node = operand.args[0], operand
+                    others = [arg for arg in node.args if arg is not operand]
+                    if len(others) == 1 and _is_idiom_scalar(others[0]):
+                        inv_scale = float(others[0])
+                    elif len(others) == 1 and isinstance(others[0], fx.Node):
+                        inv_scale = None
                     break
         if inv is None or not isinstance(mean_input, fx.Node):
             continue
 
-        mean_node = _strip_idiom_cast(mean_input)
-        if _idiom_op_name(mean_node) == "add":
-            node_operands = [arg for arg in mean_node.args if isinstance(arg, fx.Node)]
-            scalar_operands = [arg for arg in mean_node.args if _is_idiom_scalar(arg)]
-            if len(node_operands) != 1 or len(scalar_operands) != 1:
+        # Casts between the inverse-RMS op and the (add or mean) input.
+        pre_mean_core, pre_mean_casts = _cast_chain(mean_input)
+        eps_add: fx.Node | None = None
+        eps_kind = "absent"
+        eps_value: float | None = None
+        mean_node: fx.Node | None = None
+        mean_casts: list[fx.Node] = []
+        if _idiom_op_name(pre_mean_core) == "add":
+            node_operands = [arg for arg in pre_mean_core.args if isinstance(arg, fx.Node)]
+            scalar_operands = [arg for arg in pre_mean_core.args if _is_idiom_scalar(arg)]
+            if len(node_operands) == 1 and len(scalar_operands) == 1:
+                eps_add = pre_mean_core
+                eps_kind = "scalar"
+                eps_value = float(scalar_operands[0])
+                mean_node, mean_casts = _cast_chain(node_operands[0])
+            elif len(node_operands) == 2 and not scalar_operands:
+                # Tensor-eps spelling: one operand strips to the mean, the
+                # other is the eps tensor. The detector never counted this
+                # form; the recognizer records it as a decline candidate.
+                for cand in node_operands:
+                    cand_core, cand_casts = _cast_chain(cand)
+                    if _idiom_op_name(cand_core) == "mean":
+                        eps_add = pre_mean_core
+                        eps_kind = "tensor"
+                        mean_node, mean_casts = cand_core, cand_casts
+                        break
+                if mean_node is None:
+                    continue
+            else:
                 continue
-            mean_node = _strip_idiom_cast(node_operands[0])
+        else:
+            mean_node = pre_mean_core
         if _idiom_op_name(mean_node) != "mean" or id(mean_node) in counted_means:
             continue
         if not _mean_dim_is_last(mean_node):
@@ -983,7 +1144,7 @@ def _count_decomposed_rmsnorm_idioms(nodes: list[fx.Node]) -> int:
         if not mean_node.args or not isinstance(mean_node.args[0], fx.Node):
             continue
 
-        square = _strip_idiom_cast(mean_node.args[0])
+        square, square_casts = _cast_chain(mean_node.args[0])
         base: fx.Node | None = None
         if _idiom_op_name(square) == "pow" and len(square.args) >= 2 and isinstance(square.args[0], fx.Node):
             exponent = square.args[1]
@@ -1010,14 +1171,16 @@ def _count_decomposed_rmsnorm_idioms(nodes: list[fx.Node]) -> int:
 
         # The exported 1/sqrt spelling wraps the reciprocal in a scalar mul
         # (``mul(reciprocal, 1.0)``) before the multiply by the input.
-        candidates = [inv]
+        candidates: list[fx.Node] = [inv]
+        scales: dict[int, float | None] = {id(inv): inv_scale}
         for user in inv.users:
             if _idiom_op_name(user) == "mul" and len(user.args) >= 2:
                 others = [arg for arg in user.args if arg is not inv]
                 if len(others) == 1 and _is_idiom_scalar(others[0]):
                     candidates.append(user)
+                    scales[id(user)] = float(others[0])
 
-        matched = False
+        matched: tuple[fx.Node, fx.Node, fx.Node] | None = None
         for effective_inv in candidates:
             for user in effective_inv.users:
                 if _idiom_op_name(user) != "mul" or len(user.args) < 2:
@@ -1027,14 +1190,77 @@ def _count_decomposed_rmsnorm_idioms(nodes: list[fx.Node]) -> int:
                     continue
                 others = [arg for arg in operands if arg is not effective_inv]
                 if len(others) == 1 and _strip_idiom_cast(others[0]) is base_core:
-                    matched = True
+                    matched = (effective_inv, user, others[0])
                     break
-            if matched:
+            if matched is not None:
                 break
-        if matched:
-            counted_means.add(id(mean_node))
-            count += 1
-    return count
+        if matched is None:
+            continue
+        counted_means.add(id(mean_node))
+        effective_inv, mulback, base_operand = matched
+
+        # Chain-internal successor links (junction casts innermost-first).
+        succ: dict[int, set[int]] = {}
+        internal: list[fx.Node] = []
+
+        def _note(chain_node: fx.Node) -> None:
+            if chain_node not in internal:
+                internal.append(chain_node)
+
+        def _link(src: fx.Node, dst: fx.Node) -> None:
+            succ.setdefault(id(src), set()).add(id(dst))
+            _note(src)
+            _note(dst)
+
+        def _link_casts(src: fx.Node, casts: list[fx.Node], dst: fx.Node) -> None:
+            seq = [src, *reversed(casts), dst]
+            for first, second in zip(seq, seq[1:]):
+                _link(first, second)
+
+        _link_casts(square, square_casts, mean_node)
+        inv_side_start = sqrt_node if sqrt_node is not None else inv
+        if eps_add is not None:
+            _link_casts(mean_node, mean_casts, eps_add)
+            _link_casts(eps_add, pre_mean_casts, inv_side_start)
+        else:
+            _link_casts(mean_node, pre_mean_casts, inv_side_start)
+        if sqrt_node is not None:
+            _link(sqrt_node, reciprocal_node if reciprocal_node is not None else inv)
+        if reciprocal_node is not None and reciprocal_node is not inv:
+            _link(reciprocal_node, inv)
+        if effective_inv is not inv:
+            _link(inv, effective_inv)
+        _link(effective_inv, mulback)
+
+        chains.append(
+            _DecomposedRMSNormChain(
+                mean_node=mean_node,
+                square_node=square,
+                square_base_operand=base,
+                base_core=base_core,
+                eps_add_node=eps_add,
+                eps_kind=eps_kind,
+                eps_value=eps_value,
+                sqrt_node=sqrt_node,
+                inv_node=inv,
+                effective_inv=effective_inv,
+                inv_scale=scales.get(id(effective_inv)),
+                mulback_node=mulback,
+                base_operand=base_operand,
+                internal_nodes=tuple(internal),
+                successors={key: frozenset(val) for key, val in succ.items()},
+            )
+        )
+    return chains
+
+
+def _count_decomposed_rmsnorm_idioms(nodes: list[fx.Node]) -> int:
+    """Complete decomposed RMSNorm chains, counted once per mean-of-squares.
+
+    Slice-1 counting semantics over the shared matcher: only chains whose eps
+    is absent or a scalar constant count (tensor-eps chains never counted).
+    """
+    return sum(1 for chain in _find_decomposed_rmsnorm_chains(nodes) if chain.eps_kind in ("absent", "scalar"))
 
 
 class _SliceInfo(NamedTuple):
@@ -1284,7 +1510,7 @@ def _diagnose_unlowered_idioms(gm: fx.GraphModule) -> list[RewriteEvent]:
                 description=(
                     f"Diagnostic only, graph unchanged: found {rmsnorm_count} decomposed RMSNorm occurrence(s) "
                     "(mean of squares -> rsqrt/reciprocal-sqrt -> multiply by input); "
-                    "no specializer lowers the decomposed chain"
+                    "no specializer lowered the decomposed chain"
                 ),
             )
         )
@@ -1305,6 +1531,318 @@ def _diagnose_unlowered_idioms(gm: fx.GraphModule) -> list[RewriteEvent]:
         )
 
     return events
+
+
+#: MKT-1325 slice 2a: decomposed RMSNorm -> fused ``F.rms_norm`` recognizer.
+_RMSNORM_REWRITE_RULE = "decomposed_rmsnorm_to_fused_rms_norm"
+_RMSNORM_DECLINE_RULE = "rmsnorm_recognizer_declined"
+
+
+def _rmsnorm_weight_mul(
+    chain: _DecomposedRMSNormChain,
+) -> tuple[list[tuple[fx.Node, fx.Node]], list[fx.Node]]:
+    """Gamma-multiply candidates consuming the multiply-back node.
+
+    Returns ``(candidates, cast_path)`` where each candidate is
+    ``(weight_mul_node, weight_operand)`` and ``cast_path`` is the cast chain
+    from the multiply-back to the candidate's input side (empty when the
+    multiply consumes the multiply-back directly, or when no candidate was
+    reached through it). A scalar multiply is not a gamma candidate: it stays
+    downstream of the fused node untouched.
+    """
+    frontier: list[fx.Node] = [chain.mulback_node]
+    path: list[fx.Node] = []
+    for _ in range(4):
+        candidates: list[tuple[fx.Node, fx.Node]] = []
+        following: list[fx.Node] = []
+        for current in frontier:
+            for user in current.users:
+                if _is_assert_node(user):
+                    continue
+                if _idiom_op_name(user) in _IDIOM_CAST_OPS:
+                    following.append(user)
+                    continue
+                if _idiom_op_name(user) != "mul" or len(user.args) < 2:
+                    continue
+                node_operands = [arg for arg in user.args if isinstance(arg, fx.Node)]
+                if current not in node_operands or len(node_operands) != 2:
+                    continue
+                if any(_is_idiom_scalar(arg) for arg in user.args):
+                    continue
+                other = node_operands[0] if node_operands[1] is current else node_operands[1]
+                if _strip_idiom_cast(other) is chain.base_core:
+                    continue
+                candidates.append((user, other))
+        if candidates:
+            return candidates, path
+        if not following:
+            return [], path
+        path = [*path, *following]
+        frontier = following
+    return [], path
+
+
+def _evaluate_rmsnorm_chain(
+    gm: fx.GraphModule, chain: _DecomposedRMSNormChain
+) -> tuple[str | None, int | None, float, fx.Node | None, fx.Node]:
+    """Gate one matched chain for the fused rewrite.
+
+    Returns ``(decline_reason, dim, eps, weight_operand, terminal_node)``;
+    ``decline_reason`` is ``None`` exactly when the rewrite is safe. The fused
+    input is the multiply-back base operand *as written* (explicit cast nodes
+    stay in the graph feeding the fused op), so an fp32-upcast chain keeps its
+    fp32 compute by construction. A chain only rewrites when every dtype in
+    the chain provably equals that compute dtype and the compute dtype is
+    fp32: measured ``aten.rms_norm`` upcasts fp16/bf16 internally, so a
+    no-cast fp16 chain would change numerics (~1 ulp, SQNR ~68 dB on the
+    seeded probe) and must decline instead.
+    """
+    terminal = chain.mulback_node
+    if chain.eps_kind == "tensor":
+        return "eps is a tensor operand, not a scalar constant", None, 0.0, None, terminal
+    eps = chain.eps_value if chain.eps_kind == "scalar" else 0.0
+    if eps != eps or eps in (float("inf"), float("-inf")) or eps < 0:
+        return f"eps {eps!r} is not a finite non-negative scalar", None, eps, None, terminal
+    if chain.inv_scale is None or chain.inv_scale != 1.0:
+        return "inverse-RMS scale is not 1.0", None, eps, None, terminal
+    if not _mean_keepdim_is_true(chain.mean_node):
+        return "mean does not keepdim, so the inverse-RMS broadcast is not over the last dim only", None, eps, None, terminal
+
+    candidates, cast_path = _rmsnorm_weight_mul(chain)
+    if len(candidates) > 1:
+        return (
+            "multiply-back node has consumers outside the decomposed RMSNorm chain "
+            "(multiple candidate gamma multiplies)",
+            None, eps, None, terminal,
+        )
+    weight_operand: fx.Node | None = None
+    successors = dict(chain.successors)
+    if candidates:
+        weight_mul, weight_operand = candidates[0]
+        terminal = weight_mul
+        # The multiply-back and any casts toward it must feed only the gamma
+        # multiply; any other consumer needs the bare normalized tensor.
+        seq = [chain.mulback_node, *cast_path, weight_mul]
+        for src, dst in zip(seq, seq[1:]):
+            successors[id(src)] = successors.get(id(src), frozenset()) | {id(dst)}
+        for src in seq[:-1]:
+            allowed = successors.get(id(src), frozenset())
+            extra = [u for u in src.users if not _is_assert_node(u) and id(u) not in allowed]
+            if extra:
+                return (
+                    f"intermediate node {src.name} has consumers outside the decomposed "
+                    "RMSNorm chain; rewriting would fork its semantics",
+                    None, eps, None, chain.mulback_node,
+                )
+
+    # Single-consumer gate over the deletable chain ops and junction casts.
+    for src in chain.internal_nodes:
+        if src is chain.mulback_node:
+            continue
+        allowed = successors.get(id(src), frozenset())
+        extra = [u for u in src.users if not _is_assert_node(u) and id(u) not in allowed]
+        if extra:
+            return (
+                f"intermediate node {src.name} has consumers outside the decomposed "
+                "RMSNorm chain; rewriting would fork its semantics",
+                None, eps, None, chain.mulback_node,
+            )
+
+    # Junction casts must all target the compute dtype (checked below once the
+    # compute dtype is known); collect them now.
+    junction_casts = [
+        n for n in chain.internal_nodes if _idiom_op_name(n) in _IDIOM_CAST_OPS
+    ]
+
+    # Compute dtype from the multiply-back base operand as written.
+    _, base_casts = _cast_chain(chain.base_operand)
+    if base_casts:
+        base_cast_dtypes = [_cast_target_dtype(c) for c in base_casts]
+        compute_dtype = base_cast_dtypes[0]
+        if compute_dtype is None or any(d != compute_dtype for d in base_cast_dtypes):
+            return (
+                "upcast mismatch: multiply-back cast chain dtype is not provably constant",
+                None, eps, None, chain.mulback_node,
+            )
+        if compute_dtype != torch.float32:
+            return (
+                f"upcast mismatch: chain explicitly computes in {compute_dtype} while "
+                "fused rms_norm upcasts internally to fp32",
+                None, eps, None, chain.mulback_node,
+            )
+    else:
+        compute_dtype = _node_dtype(chain.base_operand)
+        if compute_dtype is None:
+            return (
+                "compute dtype unknown: no cast and no dtype metadata for the multiply-back operand",
+                None, eps, None, chain.mulback_node,
+            )
+        if compute_dtype != torch.float32:
+            return (
+                f"upcast mismatch: no-cast chain computes in {compute_dtype} while fused "
+                "rms_norm upcasts internally to fp32",
+                None, eps, None, chain.mulback_node,
+            )
+
+    for cast_node in junction_casts:
+        if _cast_target_dtype(cast_node) != compute_dtype:
+            return (
+                f"upcast mismatch: junction cast {cast_node.name} targets "
+                f"{_cast_target_dtype(cast_node)}, not the compute dtype {compute_dtype}",
+                None, eps, None, chain.mulback_node,
+            )
+
+    # The squared operand must compute in the same dtype as the multiply-back.
+    _, square_casts = _cast_chain(chain.square_base_operand)
+    if square_casts:
+        if any(_cast_target_dtype(c) != compute_dtype for c in square_casts):
+            return (
+                "upcast mismatch: squared operand cast dtype differs from the multiply-back dtype",
+                None, eps, None, chain.mulback_node,
+            )
+    else:
+        square_dtype = _node_dtype(chain.square_base_operand)
+        if square_dtype is None:
+            return (
+                "compute dtype unknown: squared operand has no cast and no dtype metadata",
+                None, eps, None, chain.mulback_node,
+            )
+        if square_dtype != compute_dtype:
+            return (
+                f"upcast mismatch: squared operand computes in {square_dtype}, "
+                f"multiply-back in {compute_dtype}",
+                None, eps, None, chain.mulback_node,
+            )
+
+    base_last_dim = _concrete_last_dim(chain.base_operand)
+    dim: int | None = None
+    if weight_operand is not None:
+        weight_core, weight_cast_list = _cast_chain(weight_operand)
+        if weight_core.op not in ("get_attr", "placeholder"):
+            return (
+                f"weight is a computed tensor ({weight_core.op} node {weight_core.name}), "
+                "not a parameter, buffer, or placeholder",
+                None, eps, None, chain.mulback_node,
+            )
+        weight_tensor: torch.Tensor | None = None
+        if weight_core.op == "get_attr":
+            try:
+                resolved = resolve_attr(gm, str(weight_core.target))
+            except (AttributeError, TypeError, KeyError):
+                resolved = None
+            if isinstance(resolved, torch.Tensor):
+                weight_tensor = resolved
+        weight_shape = tuple(weight_tensor.shape) if weight_tensor is not None else _node_shape(weight_core)
+        if weight_shape is None or any(type(d) is not int for d in weight_shape):
+            return "weight shape unknown (no concrete shape metadata)", None, eps, None, chain.mulback_node
+        if len(weight_shape) != 1:
+            return (
+                f"weight shape {weight_shape} mismatch: fused rms_norm gamma must be 1-D",
+                None, eps, None, chain.mulback_node,
+            )
+        dim = int(weight_shape[0])
+        if base_last_dim is not None and base_last_dim != dim:
+            return (
+                f"weight shape ({dim},) mismatch: normalized last dim is {base_last_dim}",
+                None, eps, None, chain.mulback_node,
+            )
+        if base_last_dim is None and dim == 1:
+            return (
+                "normalized shape unknown: unit gamma with no concrete last-dim metadata",
+                None, eps, None, chain.mulback_node,
+            )
+        if weight_cast_list:
+            if any(_cast_target_dtype(c) != compute_dtype for c in weight_cast_list):
+                return (
+                    "weight dtype mismatch: gamma cast targets a dtype other than the compute dtype",
+                    None, eps, None, chain.mulback_node,
+                )
+        else:
+            weight_dtype = weight_tensor.dtype if weight_tensor is not None else _node_dtype(weight_core)
+            if weight_dtype is None:
+                return "weight dtype unknown (no dtype metadata)", None, eps, None, chain.mulback_node
+            if weight_dtype != compute_dtype:
+                return (
+                    f"weight dtype mismatch: gamma dtype {weight_dtype} != compute dtype {compute_dtype}",
+                    None, eps, None, chain.mulback_node,
+                )
+    else:
+        dim = base_last_dim
+        if dim is None:
+            return "normalized shape unknown: no gamma and no concrete last-dim metadata", None, eps, None, terminal
+
+    return None, dim, float(eps), weight_operand, terminal
+
+
+def _try_rewrite_decomposed_rmsnorm(
+    gm: fx.GraphModule,
+    discoveries: dict[str, str] | None = None,
+) -> tuple[list[RewriteEvent], list[RewriteEvent]]:
+    """Rewrite complete decomposed RMSNorm chains to fused ``F.rms_norm`` nodes.
+
+    Returns ``(rewrite_events, decline_events)``. Declined chains stay in the
+    graph untouched and are recorded so the slice-1 diagnostic still fires
+    for them; rewritten chains are replaced by one ``F.rms_norm`` call whose
+    input is the multiply-back operand as written (explicit fp32 casts stay),
+    whose gamma is the original gamma node (parameter name and storage
+    preserved, MKT-1312), and whose eps is the chain's scalar eps (0.0 when
+    the chain had no eps add).
+    """
+    disc = discoveries if discoveries is not None else {}
+    events: list[RewriteEvent] = []
+    declines: list[RewriteEvent] = []
+    rewrote = False
+
+    for chain in _find_decomposed_rmsnorm_chains(list(gm.graph.nodes)):
+        reason, dim, eps, weight_operand, terminal = _evaluate_rmsnorm_chain(gm, chain)
+        if reason is not None:
+            declines.append(
+                RewriteEvent(
+                    phase="structural_norms",
+                    rule_name=_RMSNORM_DECLINE_RULE,
+                    description=(
+                        f"Declined decomposed RMSNorm rewrite at {chain.mulback_node.name}: {reason}; "
+                        "graph unchanged"
+                    ),
+                    target_nodes=(chain.mulback_node.name,),
+                )
+            )
+            continue
+        assert dim is not None
+        with gm.graph.inserting_before(terminal):
+            fused = gm.graph.call_function(
+                F.rms_norm,
+                (chain.base_operand, (dim,), weight_operand, eps),
+            )
+        fused.meta.update(terminal.meta)
+        carried = tuple(
+            lineage
+            for src in chain.internal_nodes
+            if (lineage := src.meta.get("markat_lineage")) is not None
+        )
+        terminal.replace_all_uses_with(fused)
+        disc[terminal.name] = (
+            f"Decomposed RMSNorm -> fused rms_norm (normalized_shape=({dim},), eps={eps:g})"
+        )
+        events.append(
+            RewriteEvent(
+                phase="structural_norms",
+                rule_name=_RMSNORM_REWRITE_RULE,
+                description=(
+                    f"Rewrote decomposed RMSNorm chain at {chain.mulback_node.name} -> fused "
+                    f"rms_norm (normalized_shape=({dim},), eps={eps:g}, "
+                    f"weight={'gamma' if weight_operand is not None else 'none'})"
+                ),
+                target_nodes=(fused.name,),
+                carried_lineage=carried,
+            )
+        )
+        rewrote = True
+
+    if rewrote:
+        gm.graph.eliminate_dead_code()
+        gm.recompile()
+    return events, declines
 
 
 def run_structural_specialization(
@@ -1329,12 +1867,18 @@ def run_structural_specialization(
         events.extend(_try_specialize_mha(gm, config, observed_masks, disc))
         events.extend(_try_specialize_functional_sdpa(gm, config, observed_masks, disc))
         events.extend(_try_specialize_decomposed_baddbmm_attention(gm, config, observed_masks, disc))
+        # MKT-1325 slice 2a: lower decomposed RMSNorm chains the attention
+        # specializers do not touch, before diagnostics so rewritten chains
+        # go silent. Declines ride with the diagnostics (they rewrote
+        # nothing, so they must not trigger the cleanup below by themselves).
+        rms_events, rms_declines = _try_rewrite_decomposed_rmsnorm(gm, disc)
+        events.extend(rms_events)
         # MKT-1320 slice 1: whatever the specializers left behind that matches
         # a known unlowered idiom gets one diagnostic event per idiom. Kept
         # out of `events` so a diagnostics-only run does not trigger the
         # dead-code cleanup below on the strength of events that rewrote
         # nothing.
-        diagnostic_events = _diagnose_unlowered_idioms(gm)
+        diagnostic_events = [*rms_declines, *_diagnose_unlowered_idioms(gm)]
 
     events.extend(_try_specialize_structured_weights(gm, config, disc))
 

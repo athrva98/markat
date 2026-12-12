@@ -1,4 +1,4 @@
-"""MKT-1320 slice 1: diagnostics for eager-attention / decomposed-RMSNorm / RoPE idioms.
+"""MKT-1320 slice 1 diagnostics + MKT-1325 slice 2a decomposed-RMSNorm recognizer.
 
 The specializer recognizes ``nn.MultiheadAttention``, functional SDPA, and the
 decomposed ``baddbmm -> softmax -> bmm`` spelling. Eager HF-style attention
@@ -8,6 +8,15 @@ slice writes) match none of those, so ``simplify`` used to report zero
 structural events on graphs full of them. These tests pin the slice-1
 contract: exactly one recorded diagnostic event per idiom present, with the
 occurrence count in its description, and zero graph change.
+
+Slice 2a (MKT-1325) teaches the specializer to rewrite a complete decomposed
+RMSNorm chain to a fused ``F.rms_norm`` node when the chain's dtype behaviour
+matches the fused op exactly (measured: ``aten.rms_norm`` computes in fp32
+internally, so a no-cast fp16/bf16 chain changes numerics and must decline).
+Rewritten chains emit one ``decomposed_rmsnorm_to_fused_rms_norm`` event and
+the slice-1 diagnostic goes silent for them; declined chains stay in the
+graph, are recorded with a ``rmsnorm_recognizer_declined`` event carrying the
+reason, and keep their diagnostic.
 """
 
 from __future__ import annotations
@@ -27,6 +36,8 @@ EAGER_RULE = "eager_attention_idiom_unlowered"
 RMSNORM_RULE = "rmsnorm_decomposed_idiom_unlowered"
 ROPE_RULE = "rope_rotate_half_idiom_unlowered"
 DIAGNOSTIC_RULES = (EAGER_RULE, RMSNORM_RULE, ROPE_RULE)
+RMSNORM_REWRITE_RULE = "decomposed_rmsnorm_to_fused_rms_norm"
+RMSNORM_DECLINE_RULE = "rmsnorm_recognizer_declined"
 
 
 def _struct_only_config(frontend: Literal["auto", "fx", "export"] = "auto") -> SimplificationConfig:
@@ -159,6 +170,79 @@ class _RMSNormChainNoMultiplyBack(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return torch.rsqrt(x.float().pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+
+
+class _DecomposedRMSNormNoWeight(nn.Module):
+    """Gemma spelling without the gamma multiply: fused form takes weight=None."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        xf = x.float()
+        mean_square = xf.pow(2).mean(dim=-1, keepdim=True)
+        return (xf * torch.rsqrt(mean_square + 1e-6)).to(x.dtype)
+
+
+class _DecomposedRMSNormNoEps(nn.Module):
+    """No eps add in the chain: the fused form must use eps=0.0, not a default."""
+
+    def __init__(self, dim: int = 16) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.randn(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        mean_square = (x * x).mean(dim=-1, keepdim=True)
+        return x * torch.rsqrt(mean_square) * self.weight
+
+
+class _DecomposedRMSNormMultiConsumer(nn.Module):
+    """The normalized tensor feeds both the gamma multiply and a residual add."""
+
+    def __init__(self, dim: int = 16) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.randn(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        xf = x.float()
+        mean_square = xf.pow(2).mean(dim=-1, keepdim=True)
+        normalized = xf * torch.rsqrt(mean_square + 1e-6)
+        return (normalized * self.weight + normalized).to(x.dtype)
+
+
+class _DecomposedRMSNormTensorEps(nn.Module):
+    """Eps arrives as a 0-dim tensor buffer, not a scalar: recognizer must decline."""
+
+    def __init__(self, dim: int = 16) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.randn(dim))
+        self.register_buffer("eps", torch.tensor(1e-6))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        mean_square = (x * x).mean(dim=-1, keepdim=True)
+        return x * torch.rsqrt(mean_square + self.eps) * self.weight
+
+
+class _NoCastDecomposedRMSNorm(nn.Module):
+    """No-cast chain whose weight/input dtypes are set by the fixture caller."""
+
+    def __init__(self, dim: int = 16, dtype: torch.dtype = torch.float32) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.randn(dim, dtype=dtype))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        mean_square = (x * x).mean(dim=-1, keepdim=True)
+        return x * torch.rsqrt(mean_square + 1e-6) * self.weight
+
+
+class _DecomposedRMSNormBroadcastWeight(nn.Module):
+    """Gamma stored as (1, dim): decomposed mul broadcasts, fused rms_norm cannot."""
+
+    def __init__(self, dim: int = 16) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.randn(1, dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        xf = x.float()
+        mean_square = xf.pow(2).mean(dim=-1, keepdim=True)
+        return (self.weight * (xf * torch.rsqrt(mean_square + 1e-6))).to(x.dtype)
 
 
 def _rotate_half(x: torch.Tensor) -> torch.Tensor:
@@ -375,36 +459,376 @@ def test_sdpa_graph_has_no_eager_attention_diagnostic() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_decomposed_rmsnorm_pow_rsqrt_emits_diagnostic() -> None:
+def _fused_rmsnorm_nodes(gm) -> list:
+    return [
+        node
+        for node in gm.graph.nodes
+        if node.op == "call_function" and getattr(node.target, "__name__", "") == "rms_norm"
+    ]
+
+
+def _chain_nodes_present(gm) -> bool:
+    names = {getattr(node.target, "__name__", str(node.target)) for node in gm.graph.nodes}
+    return bool(names & {"rsqrt", "pow", "mean", "sqrt", "reciprocal"})
+
+
+def test_decomposed_rmsnorm_pow_rsqrt_rewrites_to_fused() -> None:
+    """MKT-1325: the Gemma pow/rsqrt chain becomes one F.rms_norm node.
+
+    Failing-first pin for slice 2a: pre-recognizer this graph kept the chain
+    and emitted the slice-1 diagnostic instead of a rewrite event.
+    """
     torch.manual_seed(1323)
     model = _DecomposedRMSNorm().eval()
     x = torch.randn(2, 8, 16)
     gm, report = markat.simplify(model, example_inputs=(x,), config=_struct_only_config())
-    events = _by_rule(report, RMSNORM_RULE)
-    assert len(events) == 1
-    assert "1 decomposed RMSNorm occurrence(s)" in events[0].description
+    rewrites = _by_rule(report, RMSNORM_REWRITE_RULE)
+    assert len(rewrites) == 1
+    assert _by_rule(report, RMSNORM_RULE) == []
+    assert _by_rule(report, RMSNORM_DECLINE_RULE) == []
+    fused = _fused_rmsnorm_nodes(gm)
+    assert len(fused) == 1
+    # eps is carried into the fused call, never replaced by an op default.
+    assert fused[0].args[3] == 1e-6
+    assert not _chain_nodes_present(gm)
     with torch.no_grad():
-        assert torch.allclose(model(x), gm(x), atol=1e-6)
+        max_abs = float((model(x) - gm(x)).abs().max())
+    # Measured on CPU aten.rms_norm (fp32): bitwise 0.0; pin the measured bound.
+    assert max_abs <= 1e-6
+    # MKT-1312: the gamma Parameter stays reachable under its original name.
+    assert torch.equal(gm.state_dict()["weight"], model.state_dict()["weight"])
 
 
-def test_decomposed_rmsnorm_inv_sqrt_spelling_emits_diagnostic() -> None:
+def test_decomposed_rmsnorm_inv_sqrt_spelling_rewrites_to_fused() -> None:
     """The (x*x) -> mean -> sqrt -> 1/sqrt spelling, auto and export frontends."""
     torch.manual_seed(1324)
     model = _DecomposedRMSNormInvSqrt().eval()
     x = torch.randn(2, 8, 16)
     for frontend in ("auto", "export"):
-        _, report = markat.simplify(model, example_inputs=(x,), config=_struct_only_config(frontend))
-        events = _by_rule(report, RMSNORM_RULE)
-        assert len(events) == 1, frontend
-        assert "1 decomposed RMSNorm occurrence(s)" in events[0].description
+        gm, report = markat.simplify(model, example_inputs=(x,), config=_struct_only_config(frontend))
+        assert len(_by_rule(report, RMSNORM_REWRITE_RULE)) == 1, frontend
+        assert _by_rule(report, RMSNORM_RULE) == [], frontend
+        assert len(_fused_rmsnorm_nodes(gm)) == 1, frontend
+        with torch.no_grad():
+            assert torch.allclose(model(x), gm(x), atol=1e-6), frontend
 
 
-def test_decomposed_rmsnorm_positive_mean_dim_emits_diagnostic() -> None:
+def test_decomposed_rmsnorm_positive_mean_dim_rewrites_to_fused() -> None:
     torch.manual_seed(1331)
     model = _DecomposedRMSNormPositiveDim().eval()
     x = torch.randn(2, 8, 16)
-    _, report = markat.simplify(model, example_inputs=(x,), config=_struct_only_config())
+    gm, report = markat.simplify(model, example_inputs=(x,), config=_struct_only_config())
+    assert len(_by_rule(report, RMSNORM_REWRITE_RULE)) == 1
+    with torch.no_grad():
+        assert torch.allclose(model(x), gm(x), atol=1e-6)
+
+
+def test_decomposed_rmsnorm_no_weight_and_no_eps_rewrite() -> None:
+    """Weight-absent chains fuse with weight=None; eps-absent chains fuse with eps=0."""
+    torch.manual_seed(1333)
+    x = torch.randn(2, 8, 16)
+
+    model = _DecomposedRMSNormNoWeight().eval()
+    gm, report = markat.simplify(model, example_inputs=(x,), config=_struct_only_config())
+    assert len(_by_rule(report, RMSNORM_REWRITE_RULE)) == 1
+    fused = _fused_rmsnorm_nodes(gm)
+    assert len(fused) == 1
+    assert fused[0].args[2] is None
+    with torch.no_grad():
+        assert torch.allclose(model(x), gm(x), atol=1e-6)
+
+    model = _DecomposedRMSNormNoEps().eval()
+    gm, report = markat.simplify(model, example_inputs=(x,), config=_struct_only_config())
+    assert len(_by_rule(report, RMSNORM_REWRITE_RULE)) == 1
+    fused = _fused_rmsnorm_nodes(gm)
+    assert len(fused) == 1
+    assert fused[0].args[3] == 0.0
+    with torch.no_grad():
+        assert torch.allclose(model(x), gm(x), atol=1e-6)
+
+
+def test_fused_rmsnorm_semantics_match_decomposed_per_dtype() -> None:
+    """Direct torch pin of the slice-2a numerics contract (no simplify involved).
+
+    Measured (torch 2.13 CPU, dim=16, scale-3 inputs): aten.rms_norm computes
+    in fp32 internally. Against the fp32-upcast Gemma chain it is bitwise
+    equal in fp32, fp16 and bf16; against a no-cast fp16 chain it differs by
+    ~1 ulp (max abs 1.953e-03 at scale 3, SQNR ~68 dB) -- which is exactly
+    why the recognizer declines no-cast fp16/bf16 chains instead of rewriting
+    them.
+    """
+    dim, eps = 16, 1e-6
+    for dtype in (torch.float32, torch.float16, torch.bfloat16):
+        torch.manual_seed(42)
+        x = (torch.randn(2, 8, dim) * 3).to(dtype)
+        torch.manual_seed(43)
+        w = torch.randn(dim)  # fp32 gamma, as in a Gemma-style fp32 parameter
+
+        def _gemma(t: torch.Tensor) -> torch.Tensor:
+            xf = t.float()
+            return (w * (xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps))).to(t.dtype)
+
+        fused = F.rms_norm(x.float(), (dim,), w, eps).to(dtype)
+        assert torch.equal(_gemma(x), fused), dtype
+
+        def _nocast(t: torch.Tensor) -> torch.Tensor:
+            xf = t  # noqa: B023 - closure over loop dtype is intentional
+            return xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps) * w.to(t.dtype)
+
+        direct = F.rms_norm(x, (dim,), w.to(dtype), eps)
+        diff = float((_nocast(x).float() - direct.float()).abs().max())
+        if dtype == torch.float32:
+            assert diff == 0.0
+        else:
+            assert 0.0 < diff <= (2**-8 if dtype == torch.float16 else 2**-6), (dtype, diff)
+
+
+def test_decomposed_rmsnorm_fp16_upcast_chain_rewrites() -> None:
+    """Gemma spelling fed fp16: the explicit .float() upcast stays in the graph
+    as the fused op's input, so fp32 compute (and the fp16 cast-back) is kept."""
+    torch.manual_seed(1334)
+    model = _DecomposedRMSNorm().eval()  # fp32 weight parameter
+    x = torch.randn(2, 8, 16).half()
+    gm, report = markat.simplify(model, example_inputs=(x,), config=_struct_only_config())
+    assert len(_by_rule(report, RMSNORM_REWRITE_RULE)) == 1
+    assert _by_rule(report, RMSNORM_RULE) == []
+    with torch.no_grad():
+        assert torch.equal(model(x), gm(x))
+
+
+def test_nocast_fp16_chain_declines_upcast_mismatch() -> None:
+    """No-cast fp16 chain: fused rms_norm would upcast internally and change
+    numerics (see the semantics pin), so the recognizer declines, records the
+    reason, leaves the chain in place, and the diagnostic keeps firing."""
+    torch.manual_seed(1335)
+    model = _NoCastDecomposedRMSNorm(dtype=torch.float16).eval()
+    x = torch.randn(2, 8, 16).half()
+    gm, report = markat.simplify(model, example_inputs=(x,), config=_struct_only_config())
+    declines = _by_rule(report, RMSNORM_DECLINE_RULE)
+    assert len(declines) == 1
+    assert "upcast" in declines[0].description
+    assert _by_rule(report, RMSNORM_REWRITE_RULE) == []
     assert len(_by_rule(report, RMSNORM_RULE)) == 1
+    assert _chain_nodes_present(gm)
+    with torch.no_grad():
+        assert torch.equal(model(x), gm(x))
+
+
+def test_nocast_fp32_chain_rewrites() -> None:
+    """Same no-cast spelling in fp32: compute dtype already matches the fused op."""
+    torch.manual_seed(1336)
+    model = _NoCastDecomposedRMSNorm(dtype=torch.float32).eval()
+    x = torch.randn(2, 8, 16)
+    gm, report = markat.simplify(model, example_inputs=(x,), config=_struct_only_config())
+    assert len(_by_rule(report, RMSNORM_REWRITE_RULE)) == 1
+    with torch.no_grad():
+        assert torch.allclose(model(x), gm(x), atol=1e-6)
+
+
+def test_multi_consumer_intermediate_declines() -> None:
+    """Extra consumer of the normalized tensor: rewriting would fork semantics."""
+    torch.manual_seed(1337)
+    model = _DecomposedRMSNormMultiConsumer().eval()
+    x = torch.randn(2, 8, 16)
+    gm, report = markat.simplify(model, example_inputs=(x,), config=_struct_only_config())
+    declines = _by_rule(report, RMSNORM_DECLINE_RULE)
+    assert len(declines) == 1
+    assert "outside" in declines[0].description
+    assert _fused_rmsnorm_nodes(gm) == []
+    assert len(_by_rule(report, RMSNORM_RULE)) == 1
+    with torch.no_grad():
+        assert torch.allclose(model(x), gm(x), atol=1e-6)
+
+
+def test_tensor_eps_declines() -> None:
+    """Eps as a tensor operand is not a scalar constant the fused op can carry."""
+    torch.manual_seed(1338)
+    model = _DecomposedRMSNormTensorEps().eval()
+    x = torch.randn(2, 8, 16)
+    gm, report = markat.simplify(model, example_inputs=(x,), config=_struct_only_config())
+    declines = _by_rule(report, RMSNORM_DECLINE_RULE)
+    assert len(declines) == 1
+    assert "eps" in declines[0].description
+    assert _fused_rmsnorm_nodes(gm) == []
+    with torch.no_grad():
+        assert torch.allclose(model(x), gm(x), atol=1e-6)
+
+
+def test_weight_dtype_and_shape_mismatch_decline() -> None:
+    """fp16 gamma under an fp32-upcast chain, and a (1, dim) gamma, both decline."""
+    torch.manual_seed(1339)
+    x = torch.randn(2, 8, 16)
+
+    model = _DecomposedRMSNorm().eval()
+    model.weight = nn.Parameter(model.weight.detach().half())
+    gm, report = markat.simplify(model, example_inputs=(x,), config=_struct_only_config())
+    declines = _by_rule(report, RMSNORM_DECLINE_RULE)
+    assert len(declines) == 1
+    assert "weight dtype" in declines[0].description
+    assert _fused_rmsnorm_nodes(gm) == []
+    with torch.no_grad():
+        assert torch.allclose(model(x), gm(x), atol=1e-6)
+
+    model = _DecomposedRMSNormBroadcastWeight().eval()
+    gm, report = markat.simplify(model, example_inputs=(x,), config=_struct_only_config())
+    declines = _by_rule(report, RMSNORM_DECLINE_RULE)
+    assert len(declines) == 1
+    assert "weight shape" in declines[0].description
+    assert _fused_rmsnorm_nodes(gm) == []
+    with torch.no_grad():
+        assert torch.allclose(model(x), gm(x), atol=1e-6)
+
+
+class _DecomposedRMSNormScaledInv(nn.Module):
+    """2/sqrt spelling: detector counts it, recognizer declines (scale != 1)."""
+
+    def __init__(self, dim: int = 16) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.randn(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        mean_square = (x * x).mean(dim=-1, keepdim=True)
+        return x * (2.0 / torch.sqrt(mean_square + 1e-6)) * self.weight
+
+
+class _DecomposedRMSNormNoKeepdim(nn.Module):
+    """Mean without keepdim: inverse-RMS broadcast is not a last-dim norm."""
+
+    def __init__(self, dim: int = 16) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.randn(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        mean_square = (x * x).mean(dim=-1)
+        return x * torch.rsqrt(mean_square + 1e-6) * self.weight
+
+
+class _DecomposedRMSNormNegativeEps(nn.Module):
+    """Negative scalar eps: fused rms_norm cannot represent the chain."""
+
+    def __init__(self, dim: int = 16) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.randn(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        mean_square = (x * x).mean(dim=-1, keepdim=True)
+        return x * torch.rsqrt(mean_square + (-1e-7)) * self.weight
+
+
+class _DecomposedRMSNormComputedWeight(nn.Module):
+    """Gamma produced by a runtime multiply: not a parameter/placeholder node."""
+
+    def forward(self, x: torch.Tensor, gamma: torch.Tensor) -> torch.Tensor:
+        xf = x.float()
+        mean_square = xf.pow(2).mean(dim=-1, keepdim=True)
+        return ((gamma * 2.0) * (xf * torch.rsqrt(mean_square + 1e-6))).to(x.dtype)
+
+
+def test_scaled_inv_no_keepdim_and_negative_eps_decline() -> None:
+    """Scale, keepdim, and eps-value gates each decline with their reason recorded."""
+    torch.manual_seed(1340)
+    x = torch.randn(2, 8, 16)
+    cases = (
+        (_DecomposedRMSNormScaledInv().eval(), x, "scale is not 1.0"),
+        (_DecomposedRMSNormNegativeEps().eval(), x, "eps"),
+    )
+    for model, example, fragment in cases:
+        gm, report = markat.simplify(model, example_inputs=(example,), config=_struct_only_config())
+        declines = _by_rule(report, RMSNORM_DECLINE_RULE)
+        assert len(declines) == 1, fragment
+        assert fragment in declines[0].description, fragment
+        assert _fused_rmsnorm_nodes(gm) == []
+        with torch.no_grad():
+            assert torch.allclose(model(example), gm(example), atol=1e-6)
+
+    # Square input so the no-keepdim broadcast executes in the original model.
+    model = _DecomposedRMSNormNoKeepdim().eval()
+    square_x = torch.randn(16, 16)
+    gm, report = markat.simplify(model, example_inputs=(square_x,), config=_struct_only_config())
+    declines = _by_rule(report, RMSNORM_DECLINE_RULE)
+    assert len(declines) == 1
+    assert "keepdim" in declines[0].description
+    assert len(_by_rule(report, RMSNORM_RULE)) == 1
+    with torch.no_grad():
+        assert torch.allclose(model(square_x), gm(square_x), atol=1e-6)
+
+
+def test_computed_weight_declines() -> None:
+    """A gamma computed at runtime is not a parameter node the fused op can carry."""
+    torch.manual_seed(1341)
+    model = _DecomposedRMSNormComputedWeight().eval()
+    x = torch.randn(2, 8, 16)
+    gamma = torch.randn(16)
+    gm, report = markat.simplify(model, example_inputs=(x, gamma), config=_struct_only_config())
+    declines = _by_rule(report, RMSNORM_DECLINE_RULE)
+    assert len(declines) == 1
+    assert "computed tensor" in declines[0].description
+    assert _fused_rmsnorm_nodes(gm) == []
+    with torch.no_grad():
+        assert torch.allclose(model(x, gamma), gm(x, gamma), atol=1e-6)
+
+
+def test_recognizer_entrypoint_declines_unknown_dtype_on_raw_graph() -> None:
+    """Standalone specializer entrypoint on a raw traced graph (no propagated
+    dtype metadata): a no-cast chain declines as dtype-unknown rather than
+    guessing, and the detector diagnostic still fires for it."""
+    from markat.frontend.ingest import ingest_model
+    from markat.structure.specializer import run_structural_specialization
+
+    torch.manual_seed(1342)
+    model = _NoCastDecomposedRMSNorm().eval()
+    x = torch.randn(2, 8, 16)
+    gm = ingest_model(model, example_inputs=(x,), frontend="auto")
+    events = run_structural_specialization(gm, StructuralConfig(enabled=True), {}, {})
+    declines = [e for e in events if e.rule_name == RMSNORM_DECLINE_RULE]
+    assert len(declines) == 1
+    assert "dtype unknown" in declines[0].description
+    assert [e.rule_name for e in events if e.rule_name == RMSNORM_RULE] == [RMSNORM_RULE]
+    assert _fused_rmsnorm_nodes(gm) == []
+
+
+class _DecomposedRMSNormCastBeforeGamma(nn.Module):
+    """Normalized fp32 tensor cast to fp16 before the fp16 gamma multiply.
+
+    The gamma multiply is reached through a cast, so the recognizer must walk
+    the cast path (not decline it as a multi-consumer chain) and then decline
+    on the gamma dtype mismatch (fp16 gamma under fp32 compute)."""
+
+    def __init__(self, dim: int = 16) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.randn(dim, dtype=torch.float16))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        xf = x.float()
+        mean_square = xf.pow(2).mean(dim=-1, keepdim=True)
+        # Two casts on the path to the gamma multiply: the walk must not
+        # lose the first cast and misreport a multi-consumer decline.
+        return (xf * torch.rsqrt(mean_square + 1e-6)).half().float() * self.weight
+
+
+def test_cast_before_gamma_walks_path_then_declines_on_weight_dtype() -> None:
+    torch.manual_seed(1343)
+    model = _DecomposedRMSNormCastBeforeGamma().eval()
+    x = torch.randn(2, 8, 16)
+    gm, report = markat.simplify(model, example_inputs=(x,), config=_struct_only_config())
+    declines = _by_rule(report, RMSNORM_DECLINE_RULE)
+    assert len(declines) == 1
+    assert "weight dtype mismatch" in declines[0].description
+    assert _fused_rmsnorm_nodes(gm) == []
+    with torch.no_grad():
+        assert torch.allclose(model(x), gm(x), atol=1e-6)
+
+
+def test_detector_still_counts_raw_decomposed_chain() -> None:
+    """Detector standalone (no recognizer run): raw ingested chain still counts."""
+    from markat.frontend.ingest import ingest_model
+
+    model = _DecomposedRMSNorm().eval()
+    x = torch.randn(2, 8, 16)
+    gm = ingest_model(model, example_inputs=(x,), frontend="auto")
+    events = _diagnose_unlowered_idioms(gm)
+    assert [event.rule_name for event in events] == [RMSNORM_RULE]
+    assert "1 decomposed RMSNorm occurrence(s)" in events[0].description
 
 
 def test_layernorm_module_has_no_rmsnorm_diagnostic() -> None:
@@ -424,11 +848,17 @@ def test_rmsnorm_module_and_fused_op_have_no_diagnostic() -> None:
 
 
 def test_manual_layernorm_chain_has_no_rmsnorm_diagnostic() -> None:
-    """Boundary: mean-centered decomposed LayerNorm is a different idiom."""
+    """Boundary: mean-centered decomposed LayerNorm is a different idiom.
+
+    Slice-2a pin: the recognizer also leaves it untouched -- no rewrite and
+    no decline record (it is not an RMSNorm chain at all, not a declined one).
+    """
     model = _ManualLayerNorm().eval()
     x = torch.randn(2, 8, 16)
     gm, report = markat.simplify(model, example_inputs=(x,), config=_struct_only_config())
     assert _by_rule(report, RMSNORM_RULE) == []
+    assert _by_rule(report, RMSNORM_REWRITE_RULE) == []
+    assert _by_rule(report, RMSNORM_DECLINE_RULE) == []
     with torch.no_grad():
         assert torch.allclose(model(x), gm(x), atol=1e-6)
 
@@ -439,6 +869,8 @@ def test_rmsnorm_chain_without_multiply_back_is_not_diagnosed() -> None:
     x = torch.randn(2, 8, 16)
     _, report = markat.simplify(model, example_inputs=(x,), config=_struct_only_config())
     assert _by_rule(report, RMSNORM_RULE) == []
+    assert _by_rule(report, RMSNORM_REWRITE_RULE) == []
+    assert _by_rule(report, RMSNORM_DECLINE_RULE) == []
 
 
 # ---------------------------------------------------------------------------
@@ -520,6 +952,8 @@ def test_single_slice_write_is_not_diagnosed() -> None:
 
 
 def test_combined_block_emits_one_event_per_idiom() -> None:
+    """Slice 2a: the RMSNorm half of the combined block is now lowered (rewrite
+    event, diagnostic silent for it); eager attention and RoPE remain diagnosed."""
     torch.manual_seed(1328)
     model = _EagerBlock().eval()
     x = torch.randn(2, 8, 16)
@@ -528,8 +962,10 @@ def test_combined_block_emits_one_event_per_idiom() -> None:
     sin = torch.randn_like(cos)
     inputs = (x, mask, cos, sin)
     gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
-    assert len(_diagnostics(report)) == 3
-    for rule in DIAGNOSTIC_RULES:
+    assert len(_by_rule(report, RMSNORM_REWRITE_RULE)) == 1
+    assert _by_rule(report, RMSNORM_RULE) == []
+    assert len(_diagnostics(report)) == 2
+    for rule in (EAGER_RULE, ROPE_RULE):
         assert len(_by_rule(report, rule)) == 1, rule
     with torch.no_grad():
         assert torch.allclose(model(*inputs), gm(*inputs), atol=1e-6)
