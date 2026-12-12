@@ -172,8 +172,26 @@ def _try_specialize_mha(
                 )
             except ValueError:
                 continue
-        elif attn_mask_arg is not None and not is_causal_flag:
+        elif attn_mask_arg is not None:
             # Dynamic/unresolved mask without invariant calibration observation
+            continue
+
+        if (
+            is_causal_flag
+            and attn_mask_arg is not None
+            and (analysis is None or analysis.kind != MaskKind.CAUSAL)
+        ):
+            # A mask is present (unresolved masks already continued above).
+            # Torch defines `is_causal` as a hint that `attn_mask` *is* the
+            # causal mask; which operand governs the output depends on the
+            # mask dtype and `need_weights` (float mask with
+            # `need_weights=False` is causal-only, while bool/native and
+            # `need_weights=True` are mask-only), and the analysis erases the
+            # dtype. No rewrite is provably eager-equivalent for every legal
+            # call, so decline rather than silently drop either side. Only an
+            # exactly-causal mask, where both readings coincide, keeps the
+            # causal specialization below; with no mask at all the
+            # is_causal-only call keeps that specialization as before.
             continue
 
         q_proj, k_proj, v_proj, out_proj = _extract_qkv_linears_from_mha(mod)

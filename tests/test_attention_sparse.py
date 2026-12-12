@@ -74,6 +74,146 @@ def test_mha_block_diagonal_mask_specializes_to_block_sparse() -> None:
     assert report.after.estimated_flops < report.before.estimated_flops
 
 
+def _block_diagonal_mask(seq_len: int, block: int, dtype: str) -> torch.Tensor:
+    idx = torch.arange(seq_len) // block
+    keep = idx.unsqueeze(1) == idx.unsqueeze(0)
+    if dtype == "float":
+        return torch.where(keep, torch.zeros(seq_len, seq_len), torch.full((seq_len, seq_len), float("-inf")))
+    return ~keep  # bool MHA convention: True == masked out
+
+
+@pytest.mark.parametrize("mask_dtype", ["float", "bool"])
+@pytest.mark.parametrize("need_weights", [False, True])
+def test_mha_block_sparse_mask_with_is_causal_is_left_untouched(mask_dtype: str, need_weights: bool) -> None:
+    """MKT-1308: block-sparse mask + ``is_causal=True`` must not drop either side.
+
+    Torch treats ``is_causal`` as a hint that ``attn_mask`` *is* the causal
+    mask, and which operand actually governs the output depends on the mask
+    dtype and ``need_weights`` (measured on torch 2.13: float mask with
+    ``need_weights=False`` is causal-only, bool mask / ``need_weights=True``
+    is mask-only). Neither a block-sparse-only nor a causal-only rewrite is
+    therefore eager-equivalent for every legal call, so the specializer must
+    decline and leave the ``nn.MultiheadAttention`` node untouched.
+    """
+    torch.manual_seed(1308)
+    seq_len = 128
+    mask = _block_diagonal_mask(seq_len, 32, mask_dtype)
+
+    class ComboMHA(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.mha = nn.MultiheadAttention(embed_dim=64, num_heads=4, batch_first=True)
+            self.register_buffer("mask", mask)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            out, _ = self.mha(
+                x, x, x, attn_mask=self.mask, need_weights=need_weights, is_causal=True
+            )
+            return out
+
+    model = ComboMHA().eval()
+    x = torch.randn(2, seq_len, 64)
+    gm, report = markat.simplify(model, example_inputs=x, config=_struct_only_config())
+
+    with torch.no_grad():
+        assert torch.allclose(model(x), gm(x), atol=1e-5)
+    assert any(isinstance(mod, nn.MultiheadAttention) for mod in gm.modules())
+    assert not any(isinstance(mod, BlockSparseAttention) for mod in gm.modules())
+    assert not any(isinstance(mod, DecomposedFastAttention) for mod in gm.modules())
+    assert "mha_to_block_sparse_attention" not in {e.rule_name for e in report.rewrites}
+    assert "mha_to_causal_sdpa" not in {e.rule_name for e in report.rewrites}
+
+
+def test_mha_causal_mask_with_is_causal_still_specializes_to_causal_sdpa() -> None:
+    """MKT-1308: the documented hint usage (mask *is* causal) keeps the causal rewrite."""
+    torch.manual_seed(1309)
+    seq_len = 128
+    causal_float = torch.triu(torch.full((seq_len, seq_len), float("-inf")), diagonal=1)
+
+    class CausalHintMHA(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.mha = nn.MultiheadAttention(embed_dim=64, num_heads=4, batch_first=True)
+            self.register_buffer("mask", causal_float)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            out, _ = self.mha(x, x, x, attn_mask=self.mask, need_weights=False, is_causal=True)
+            return out
+
+    model = CausalHintMHA().eval()
+    x = torch.randn(2, seq_len, 64)
+    gm, report = markat.simplify(model, example_inputs=x, config=_struct_only_config())
+
+    with torch.no_grad():
+        assert torch.allclose(model(x), gm(x), atol=1e-5)
+    fast_mods = [mod for mod in gm.modules() if isinstance(mod, DecomposedFastAttention)]
+    assert len(fast_mods) == 1 and fast_mods[0].is_causal is True
+    assert not any(isinstance(mod, BlockSparseAttention) for mod in gm.modules())
+    assert "mha_to_causal_sdpa" in {e.rule_name for e in report.rewrites}
+
+
+def test_mha_is_causal_only_without_mask_specializes_to_causal_sdpa() -> None:
+    """MKT-1308 review: ``is_causal=True`` with no ``attn_mask`` keeps the causal rewrite.
+
+    The decline gate applies only when a mask is actually present; the
+    canonical is_causal-only call must still specialize to
+    ``DecomposedFastAttention(is_causal=True)``. Parity is pinned against the
+    same weights run with an explicit causal mask, which is the semantics
+    ``is_causal=True`` requests (plain eager no-mask ``is_causal=True`` is
+    unmasked via torch's native fastpath and never causal).
+    """
+    torch.manual_seed(1311)
+    seq_len = 128
+
+    class CausalOnlyMHA(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.mha = nn.MultiheadAttention(embed_dim=64, num_heads=4, batch_first=True)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            out, _ = self.mha(x, x, x, need_weights=False, is_causal=True)
+            return out
+
+    model = CausalOnlyMHA().eval()
+    x = torch.randn(2, seq_len, 64)
+    gm, report = markat.simplify(model, example_inputs=x, config=_struct_only_config())
+
+    fast_mods = [mod for mod in gm.modules() if isinstance(mod, DecomposedFastAttention)]
+    assert len(fast_mods) == 1 and fast_mods[0].is_causal is True
+    assert not any(isinstance(mod, BlockSparseAttention) for mod in gm.modules())
+    assert "mha_to_causal_sdpa" in {e.rule_name for e in report.rewrites}
+    causal_float = torch.triu(torch.full((seq_len, seq_len), float("-inf")), diagonal=1)
+    with torch.no_grad():
+        expected = model.mha(x, x, x, attn_mask=causal_float, need_weights=False)[0]
+        assert torch.allclose(gm(x), expected, atol=1e-5)
+
+
+def test_mha_block_sparse_mask_without_is_causal_still_specializes() -> None:
+    """MKT-1308: block-sparse-only MHA (no ``is_causal``) keeps the block-sparse rewrite."""
+    torch.manual_seed(1310)
+    seq_len = 128
+    mask = _block_diagonal_mask(seq_len, 32, "float")
+
+    class BlockSparseOnlyMHA(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.mha = nn.MultiheadAttention(embed_dim=64, num_heads=4, batch_first=True)
+            self.register_buffer("mask", mask)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            out, _ = self.mha(x, x, x, attn_mask=self.mask, need_weights=False)
+            return out
+
+    model = BlockSparseOnlyMHA().eval()
+    x = torch.randn(2, seq_len, 64)
+    gm, report = markat.simplify(model, example_inputs=x, config=_struct_only_config())
+
+    with torch.no_grad():
+        assert torch.allclose(model(x), gm(x), atol=1e-5)
+    assert any(isinstance(mod, BlockSparseAttention) for mod in gm.modules())
+    assert "mha_to_block_sparse_attention" in {e.rule_name for e in report.rewrites}
+
+
 def test_mha_sliding_window_additive_float_mask() -> None:
     torch.manual_seed(11)
     seq_len = 192
