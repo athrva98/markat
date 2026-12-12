@@ -56,6 +56,45 @@ _ACCEPTED_KWARGS: dict[str, frozenset[str]] = {
 }
 
 
+def _tensor_const_bounds(value: Any) -> tuple[float, float, bool] | None:
+    """Per-element magnitude bounds of a lifted tensor constant (MKT-1331).
+
+    Returns ``(max_abs, min_nonzero_abs, has_zero)`` in float64, with
+    ``min_nonzero_abs == inf`` for an all-zero tensor and ``max_abs == inf``
+    when any element is NaN or infinite (conservative: downstream guards
+    refuse on an infinite bound). ``None`` when the value has no readable
+    elements (meta tensor, complex dtype, non-tensor): the tensor-constant
+    fold guards decline on unknown bounds. Non-floating dtypes are widened
+    to float64 first (exact below 2**53, nearest float64 above; integer
+    magnitudes are never subnormal and reach the overflow comparisons only
+    at float64 scale, so the rounding cannot hide a boundary crossing).
+    """
+    if not isinstance(value, torch.Tensor) or value.is_meta or value.is_complex():
+        return None
+    try:
+        flat = value.detach().reshape(-1)
+        if flat.numel() == 0:
+            return (0.0, math.inf, False)
+        if flat.dtype.is_floating_point:
+            magnitudes = flat.abs()
+            if bool(torch.isnan(flat).any()) or bool(torch.isinf(flat).any()):
+                finite_nonzero = magnitudes[(flat != 0) & torch.isfinite(flat)]
+                min_nonzero = (
+                    float(finite_nonzero.min()) if finite_nonzero.numel() else math.inf
+                )
+                return (math.inf, min_nonzero, bool((flat == 0).any()))
+            max_abs = float(magnitudes.max())
+        else:
+            widened = flat.to(torch.float64).abs()
+            max_abs = float(widened.max())
+            magnitudes = widened
+        nonzero = magnitudes[magnitudes > 0]
+        min_nonzero = float(nonzero.min()) if nonzero.numel() else math.inf
+        return (max_abs, min_nonzero, bool((flat == 0).any()))
+    except Exception:
+        return None
+
+
 def _is_load_bearing_contiguous(node: fx.Node, modules: dict[str, nn.Module]) -> bool:
     """True when ``node`` is a ``contiguous`` call an opaque consumer observes.
 
@@ -518,11 +557,33 @@ def _make_enode_cost_fn(
     return cost_fn
 
 
-def resynthesize_linear_modules(gm: fx.GraphModule) -> int:
-    """Convert static-weight `matmul` and `F.linear`/`aten.linear` calls into `nn.Linear` leaf modules."""
+def resynthesize_linear_modules(
+    gm: fx.GraphModule, declines: list[RewriteEvent] | None = None
+) -> int:
+    """Convert static-weight `matmul` and `F.linear`/`aten.linear` calls into `nn.Linear` leaf modules.
+
+    MKT-1330 extends the class to the decomposed spellings
+    ``torch.export``/``torch.fx`` make_fx emit for a linear:
+    ``addmm(bias, x, t(w))`` / ``addmm(bias, x, permute(w, (1, 0)))`` and
+    ``mm(x, t(w))`` (bias-free, or followed by a sole-user add), across the
+    aten, torch-function, and FX method spellings. The weight is
+    materialized into the new module's ``nn.Linear`` Parameter (reachable
+    from ``state_dict``), transposing a direct ``[in, out]`` ``get_attr``
+    operand and undoing the ``t``/``permute`` otherwise. Legacy forms are
+    converted first (in graph order), then the new class, so generated
+    names for previously supported forms are unchanged. New-class nodes
+    that decline are appended to ``declines`` when the caller supplies the
+    list, with the reason; legacy declines stay silent as before.
+    """
     count = 0
     existing_names = {name for name, _ in gm.named_modules()}
     linear_targets = (F.linear, torch.ops.aten.linear.default)
+    legacy_mm_targets = (torch.matmul, operator.matmul, torch.mm)
+    aten_mm_targets = (torch.ops.aten.mm.default, torch.ops.aten.matmul.default)
+    addmm_targets = (torch.addmm, torch.ops.aten.addmm.default)
+    transpose_targets = (torch.ops.aten.t.default, torch.t)
+    permute_targets = (torch.ops.aten.permute.default, torch.permute)
+    add_targets = (operator.add, torch.add, torch.ops.aten.add.Tensor)
 
     def _fresh_name(base: str) -> str:
         idx = 0
@@ -546,8 +607,142 @@ def resynthesize_linear_modules(gm: fx.GraphModule) -> int:
             return w_target[: -len(".weight")].replace(".", "_")
         return "simplified_linear"
 
-    for node in list(gm.graph.nodes):
-        if node.op != "call_function":
+    def _record_decline(node_: fx.Node, reason: str) -> None:
+        if declines is not None:
+            declines.append(
+                RewriteEvent(
+                    phase="linear_resynthesis",
+                    rule_name="linear_resynthesis_declined",
+                    description=(
+                        f"Declined linear resynthesis of node {node_.name!r}: "
+                        f"{reason}; graph unchanged"
+                    ),
+                    target_nodes=(node_.name,),
+                )
+            )
+
+    def _is_addmm_node(node_: fx.Node) -> bool:
+        return (node_.op == "call_function" and node_.target in addmm_targets) or (
+            node_.op == "call_method" and node_.target == "addmm"
+        )
+
+    def _transform_kind(node_: Any) -> str | None:
+        """``"t"``/``"permute"`` when *node_* uses a weight-transform spelling."""
+        if not isinstance(node_, fx.Node):
+            return None
+        if node_.op == "call_function" and node_.target in transpose_targets:
+            return "t"
+        if node_.op == "call_method" and node_.target == "t":
+            return "t"
+        if node_.op == "call_function" and node_.target in permute_targets:
+            return "permute"
+        return None
+
+    def _transform_base_is_get_attr(node_: Any) -> bool:
+        """True when a transform node's operand is a ``get_attr`` node.
+
+        A transform of a computed or placeholder tensor (the attention
+        ``mm(q, t(computed_k))`` spelling) is not a static-weight linear
+        candidate at all, matching the computed-operand silence of the
+        legacy mm branch.
+        """
+        if _transform_kind(node_) is None or not isinstance(node_, fx.Node):
+            return False
+        if len(node_.args) < 1:
+            return False
+        base = node_.args[0]
+        return isinstance(base, fx.Node) and base.op == "get_attr"
+
+    def _is_new_class_node(node_: fx.Node) -> bool:
+        if _is_addmm_node(node_):
+            return True
+        if node_.op == "call_function" and node_.target in (
+            legacy_mm_targets + aten_mm_targets
+        ):
+            if node_.target in aten_mm_targets:
+                return True
+            return len(node_.args) == 2 and _transform_base_is_get_attr(node_.args[1])
+        return False
+
+    def _resolve_mat2_weight(
+        mat2: Any,
+    ) -> tuple[torch.Tensor | None, fx.Node | None, tuple[fx.Node, ...], int, int, str | None]:
+        """Resolve an addmm/mm weight operand to a materializable Linear weight.
+
+        Returns ``(weight, base_get_attr_node, transform_nodes, in_features,
+        out_features, decline_reason)``. A direct ``get_attr`` operand is
+        ``[in, out]`` (the addmm/mm layout), so the Linear weight is its
+        transpose; a ``t``/``permute(..., (1, 0))`` of a ``get_attr`` is
+        already ``[in, out]``, so the Linear weight is the base tensor.
+        """
+        fail: tuple[None, None, tuple[fx.Node, ...], int, int, str] = (
+            None,
+            None,
+            (),
+            0,
+            0,
+            "",
+        )
+        base_node: Any = None
+        transforms: tuple[fx.Node, ...] = ()
+        transposed = True
+        if not isinstance(mat2, fx.Node):
+            return (*fail[:5], f"unsupported weight form: {type(mat2).__name__} (expected a get_attr node or its transpose)")
+        kind = _transform_kind(mat2)
+        if kind == "t":
+            if len(mat2.args) != 1 or mat2.kwargs:
+                return (*fail[:5], f"unsupported weight form: transpose node {mat2.name!r} (expected a single get_attr operand)")
+            base_node = mat2.args[0]
+            transforms = (mat2,)
+            transposed = False
+        elif kind == "permute":
+            if set(mat2.kwargs) - {"dims"}:
+                return (*fail[:5], f"unsupported permute kwargs {sorted(mat2.kwargs)} on node {mat2.name!r} (expected at most 'dims')")
+            dims = mat2.args[1] if len(mat2.args) == 2 else mat2.kwargs.get("dims")
+            if len(mat2.args) not in (1, 2) or not isinstance(dims, (tuple, list)) or tuple(dims) != (1, 0):
+                return (*fail[:5], f"unsupported permute dims {dims!r} on node {mat2.name!r} (expected (1, 0))")
+            base_node = mat2.args[0]
+            transforms = (mat2,)
+            transposed = False
+        elif mat2.op == "get_attr":
+            base_node = mat2
+        else:
+            return (*fail[:5], f"unsupported weight form: {mat2.op} node {mat2.name!r} (expected a get_attr node or its transpose)")
+        if not isinstance(base_node, fx.Node) or base_node.op != "get_attr":
+            base_desc = (
+                f"{base_node.op} node {base_node.name!r}"
+                if isinstance(base_node, fx.Node)
+                else type(base_node).__name__
+            )
+            return (*fail[:5], f"unsupported weight form: transpose of {base_desc} (expected a get_attr node)")
+        try:
+            base = resolve_attr(gm, str(base_node.target))
+        except (AttributeError, TypeError) as exc:
+            return (*fail[:5], f"unresolvable weight get_attr {str(base_node.target)!r} ({type(exc).__name__}: {exc})")
+        if not isinstance(base, torch.Tensor):
+            return (*fail[:5], f"unsupported weight form: get_attr {str(base_node.target)!r} resolves to {type(base).__name__}, not a tensor")
+        if base.is_meta:
+            return (*fail[:5], "weight tensor is a meta tensor with no concrete storage")
+        if base.is_sparse:
+            return (*fail[:5], "weight tensor is sparse (expected a dense 2D weight)")
+        if base.ndim != 2:
+            return (*fail[:5], f"weight is not 2D (shape {tuple(base.shape)})")
+        if base.shape[0] == 0 or base.shape[1] == 0:
+            return (*fail[:5], f"weight has a degenerate shape {tuple(base.shape)}")
+        if transposed:
+            in_features, out_features = int(base.shape[0]), int(base.shape[1])
+            weight = base.t().contiguous()
+        else:
+            out_features, in_features = int(base.shape[0]), int(base.shape[1])
+            weight = base.contiguous()
+        return weight, base_node, transforms, in_features, out_features, None
+
+    _graph_nodes = list(gm.graph.nodes)
+    _ordered_nodes = [n for n in _graph_nodes if not _is_new_class_node(n)] + [
+        n for n in _graph_nodes if _is_new_class_node(n)
+    ]
+    for node in _ordered_nodes:
+        if node.op not in ("call_function", "call_method"):
             continue
 
         x_node: fx.Node
@@ -556,8 +751,13 @@ def resynthesize_linear_modules(gm: fx.GraphModule) -> int:
         w_weight: torch.Tensor
         bias_tensor: torch.Tensor | None = None
         target_replace_node = node
+        transform_nodes: tuple[fx.Node, ...] = ()
 
-        if node.target in (torch.matmul, operator.matmul, torch.mm):
+        if (
+            node.op == "call_function"
+            and node.target in legacy_mm_targets
+            and not _is_new_class_node(node)
+        ):
             if len(node.args) != 2:
                 continue
             cand_x, cand_w = node.args[0], node.args[1]
@@ -593,7 +793,7 @@ def resynthesize_linear_modules(gm: fx.GraphModule) -> int:
                             bias_tensor = b_cand
                             b_node = other
                             target_replace_node = user
-        elif node.target in linear_targets:
+        elif node.op == "call_function" and node.target in linear_targets:
             if len(node.args) not in (2, 3) or set(node.kwargs) - {"bias"}:
                 continue
             cand_x, cand_w = node.args[0], node.args[1]
@@ -623,6 +823,205 @@ def resynthesize_linear_modules(gm: fx.GraphModule) -> int:
 
             x_node, w_node = cand_x, cand_w
             w_weight = w_tensor.contiguous()
+        elif _is_addmm_node(node):
+            # addmm(input=bias, mat1=x, mat2=w) is beta*bias + alpha*(x @ w).
+            # Only beta == alpha == 1 (explicit or the implicit defaults)
+            # is a Linear: beta == 0 drops the input (including its NaNs),
+            # a different computation, and bias-free decompositions use mm.
+            if len(node.args) != 3:
+                _record_decline(
+                    node,
+                    f"unsupported argument count {len(node.args)} (expected input, mat1, mat2)",
+                )
+                continue
+            if set(node.kwargs) - {"beta", "alpha"}:
+                _record_decline(
+                    node,
+                    f"unsupported kwargs {sorted(set(node.kwargs) - {'beta', 'alpha'})} "
+                    f"(expected at most 'beta'/'alpha')",
+                )
+                continue
+            scale_reason: str | None = None
+            for scale_name in ("beta", "alpha"):
+                scale_value = node.kwargs.get(scale_name, 1)
+                if (
+                    isinstance(scale_value, bool)
+                    or not isinstance(scale_value, (int, float))
+                    or scale_value != 1
+                ):
+                    scale_reason = (
+                        f"unsupported {scale_name} value {scale_value!r} (expected 1)"
+                    )
+                    break
+            if scale_reason is not None:
+                _record_decline(node, scale_reason)
+                continue
+            bias_arg_new, cand_x_new, cand_w_new = node.args
+            if not isinstance(cand_x_new, fx.Node):
+                _record_decline(
+                    node,
+                    f"unsupported input form: {type(cand_x_new).__name__} (expected a node)",
+                )
+                continue
+            if cand_x_new.meta.get("is_static_const", False):
+                _record_decline(
+                    node, "input is a static constant, not a data-dependent activation"
+                )
+                continue
+            (
+                resolved_w,
+                resolved_base,
+                resolved_transforms,
+                in_features,
+                out_features,
+                weight_err,
+            ) = _resolve_mat2_weight(cand_w_new)
+            if weight_err is not None or resolved_w is None or resolved_base is None:
+                _record_decline(node, weight_err or "unsupported weight form")
+                continue
+            if not isinstance(bias_arg_new, fx.Node) or bias_arg_new.op != "get_attr":
+                bias_desc = (
+                    f"{bias_arg_new.op} node {bias_arg_new.name!r}"
+                    if isinstance(bias_arg_new, fx.Node)
+                    else type(bias_arg_new).__name__
+                )
+                _record_decline(
+                    node,
+                    f"unsupported bias form: {bias_desc} (expected a get_attr node)",
+                )
+                continue
+            try:
+                b_cand_new = resolve_attr(gm, str(bias_arg_new.target))
+            except (AttributeError, TypeError) as exc:
+                _record_decline(
+                    node,
+                    f"unresolvable bias get_attr {str(bias_arg_new.target)!r} "
+                    f"({type(exc).__name__}: {exc})",
+                )
+                continue
+            if not isinstance(b_cand_new, torch.Tensor):
+                _record_decline(
+                    node,
+                    f"unsupported bias form: get_attr {str(bias_arg_new.target)!r} "
+                    f"resolves to {type(b_cand_new).__name__}, not a tensor",
+                )
+                continue
+            if b_cand_new.is_meta:
+                _record_decline(
+                    node, "bias tensor is a meta tensor with no concrete storage"
+                )
+                continue
+            if b_cand_new.is_sparse:
+                _record_decline(
+                    node, "bias tensor is sparse (expected a dense 1D bias)"
+                )
+                continue
+            if b_cand_new.ndim != 1 or b_cand_new.shape != (out_features,):
+                _record_decline(
+                    node,
+                    f"bias shape mismatch: bias shape {tuple(b_cand_new.shape)} "
+                    f"vs weight out_features {out_features}",
+                )
+                continue
+            if b_cand_new.dtype != resolved_w.dtype or b_cand_new.device != resolved_w.device:
+                _record_decline(node, "bias dtype/device mismatch with the weight")
+                continue
+            x_node, w_node = cand_x_new, resolved_base
+            transform_nodes = resolved_transforms
+            w_weight = resolved_w
+            bias_tensor = b_cand_new
+            b_node = bias_arg_new
+        elif node.op == "call_function" and node.target in (
+            legacy_mm_targets + aten_mm_targets
+        ):
+            # New-class mm/matmul: aten targets, or a t/permute-of-get_attr
+            # weight on a legacy target. Other mm nodes stay silent:
+            # computed/placeholder weight operands, and transforms of
+            # computed tensors (the attention mm(q, t(computed_k))
+            # spelling), are not linear candidates and record no decline.
+            if len(node.args) != 2:
+                if len(node.args) >= 2 and _transform_base_is_get_attr(node.args[1]):
+                    _record_decline(
+                        node,
+                        f"unsupported argument count {len(node.args)} (expected input, weight)",
+                    )
+                continue
+            cand_x_new, cand_w_new = node.args
+            is_candidate = _transform_base_is_get_attr(cand_w_new) or (
+                node.target in aten_mm_targets
+                and isinstance(cand_w_new, fx.Node)
+                and cand_w_new.op == "get_attr"
+            )
+            if not is_candidate:
+                continue
+            if node.kwargs:
+                _record_decline(
+                    node, f"unsupported kwargs {sorted(node.kwargs)} (expected none)"
+                )
+                continue
+            if not isinstance(cand_x_new, fx.Node):
+                _record_decline(
+                    node,
+                    f"unsupported input form: {type(cand_x_new).__name__} (expected a node)",
+                )
+                continue
+            if cand_x_new.meta.get("is_static_const", False):
+                _record_decline(
+                    node, "input is a static constant, not a data-dependent activation"
+                )
+                continue
+            (
+                resolved_w,
+                resolved_base,
+                resolved_transforms,
+                in_features,
+                out_features,
+                weight_err,
+            ) = _resolve_mat2_weight(cand_w_new)
+            if weight_err is not None or resolved_w is None or resolved_base is None:
+                _record_decline(node, weight_err or "unsupported weight form")
+                continue
+            x_node, w_node = cand_x_new, resolved_base
+            transform_nodes = resolved_transforms
+            w_weight = resolved_w
+            # Consume a sole-user add(matmul_out, 1-D get_attr bias) only
+            # when it is exactly an alpha=1 bias add in the weight dtype;
+            # otherwise the mm converts bias-free and the add stays.
+            bias_unresolvable: str | None = None
+            if len(node.users) == 1:
+                user = next(iter(node.users))
+                if (
+                    user.op == "call_function"
+                    and user.target in add_targets
+                    and len(user.args) == 2
+                    and not (set(user.kwargs) - {"alpha"})
+                    and user.kwargs.get("alpha", 1) == 1
+                    and not isinstance(user.kwargs.get("alpha", 1), bool)
+                ):
+                    other = user.args[1] if user.args[0] is node else user.args[0]
+                    if isinstance(other, fx.Node) and other.op == "get_attr":
+                        try:
+                            b_cand_new = resolve_attr(gm, str(other.target))
+                        except (AttributeError, TypeError) as exc:
+                            bias_unresolvable = (
+                                f"unresolvable bias get_attr {str(other.target)!r} "
+                                f"({type(exc).__name__}: {exc})"
+                            )
+                            b_cand_new = None
+                        if (
+                            isinstance(b_cand_new, torch.Tensor)
+                            and not b_cand_new.is_meta
+                            and not b_cand_new.is_sparse
+                            and b_cand_new.shape == (out_features,)
+                            and b_cand_new.dtype == resolved_w.dtype
+                            and b_cand_new.device == resolved_w.device
+                        ):
+                            bias_tensor = b_cand_new
+                            b_node = other
+                            target_replace_node = user
+            if bias_unresolvable is not None:
+                _record_decline(node, bias_unresolvable)
+                continue
         else:
             continue
 
@@ -651,7 +1050,15 @@ def resynthesize_linear_modules(gm: fx.GraphModule) -> int:
         # live attribute to the rebuilt Linear's parameters. Exclude the
         # weight/bias ``get_attr`` nodes solely consumed by this call since
         # replacing ``target_replace_node`` makes them dead immediately.
-        consumed_nodes = {node, target_replace_node}
+        # A transform node counts as consumed only when this call is its
+        # sole remaining user (through the node / bias-add being replaced);
+        # a shared transform keeps the base get_attr live, so the owned
+        # module name must not be rebound below (MKT-1330 fix round 1).
+        consumed_nodes = {node, target_replace_node} | {
+            transform
+            for transform in transform_nodes
+            if set(transform.users.keys()) <= {node, target_replace_node}
+        }
         solely_consumed_attrs = {
             attr
             for attr in (w_node, b_node)
@@ -796,13 +1203,22 @@ def run_egraph_simplification(
             or (restrict_nodes is not None and node not in restrict_nodes)
         ):
             scalar_val: float | None = None
+            const_bounds: tuple[float, float, bool] | None = None
             if node.op == "get_attr":
                 val = resolve_attr(gm, str(node.target))
                 if isinstance(val, torch.Tensor) and val.numel() == 1:
                     scalar_val = float(val.item())
+                elif is_const:
+                    const_bounds = _tensor_const_bounds(val)
             cid = eg.add(
                 ENode("leaf", (), (node.name,)),
-                ClassMeta(shape=shape, dtype=dtype, is_const=is_const, scalar_val=scalar_val),
+                ClassMeta(
+                    shape=shape,
+                    dtype=dtype,
+                    is_const=is_const,
+                    scalar_val=scalar_val,
+                    const_bounds=const_bounds,
+                ),
             )
             fx_to_cid[node] = cid
             cid_to_leaf_fx[cid] = node
@@ -832,7 +1248,12 @@ def run_egraph_simplification(
                     wt_fx.meta["markat_template_weight"] = ("weight_t", node.name)
                 wt_cid = eg.add(
                     ENode("leaf", (), (wt_fx.name,)),
-                    ClassMeta(shape=tuple(wt_tensor.shape), dtype=wt_tensor.dtype, is_const=True),
+                    ClassMeta(
+                        shape=tuple(wt_tensor.shape),
+                        dtype=wt_tensor.dtype,
+                        is_const=True,
+                        const_bounds=_tensor_const_bounds(wt_tensor),
+                    ),
                 )
                 cid_to_leaf_fx[wt_cid] = wt_fx
                 mm_cid = eg.add(
@@ -851,7 +1272,12 @@ def run_egraph_simplification(
                         b_fx.meta["markat_template_weight"] = ("bias", node.name)
                     b_cid = eg.add(
                         ENode("leaf", (), (b_fx.name,)),
-                        ClassMeta(shape=tuple(b_tensor.shape), dtype=b_tensor.dtype, is_const=True),
+                        ClassMeta(
+                            shape=tuple(b_tensor.shape),
+                            dtype=b_tensor.dtype,
+                            is_const=True,
+                            const_bounds=_tensor_const_bounds(b_tensor),
+                        ),
                     )
                     cid_to_leaf_fx[b_cid] = b_fx
                     lifted_cid = eg.add(
@@ -1113,10 +1539,29 @@ def run_egraph_simplification(
                     )
 
         if lifted_cid is None:
-            # Fallback to opaque leaf if arguments couldn't be lifted
+            # Fallback to opaque leaf if arguments couldn't be lifted. A
+            # static tensor constant still carries its element bounds so
+            # the tensor-constant fold guards can judge it (MKT-1331).
+            fallback_scalar: float | None = None
+            fallback_bounds: tuple[float, float, bool] | None = None
+            if node.op == "get_attr" and is_const:
+                try:
+                    fallback_val = resolve_attr(gm, str(node.target))
+                except Exception:
+                    fallback_val = None
+                if isinstance(fallback_val, torch.Tensor) and fallback_val.numel() == 1:
+                    fallback_scalar = float(fallback_val.item())
+                else:
+                    fallback_bounds = _tensor_const_bounds(fallback_val)
             cid = eg.add(
                 ENode("leaf", (), (node.name,)),
-                ClassMeta(shape=shape, dtype=dtype, is_const=is_const),
+                ClassMeta(
+                    shape=shape,
+                    dtype=dtype,
+                    is_const=is_const,
+                    scalar_val=fallback_scalar,
+                    const_bounds=fallback_bounds,
+                ),
             )
             fx_to_cid[node] = cid
             cid_to_leaf_fx[cid] = node

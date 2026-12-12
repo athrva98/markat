@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import math
 import operator
 from collections import OrderedDict
@@ -14,7 +15,7 @@ import torch.nn.functional as F
 
 import markat
 from markat.backends.profiles import TargetBackendProfile
-from markat.config import QuantizationConfig, SimplificationConfig
+from markat.config import AlgebraicConfig, QuantizationConfig, SimplificationConfig
 from markat.frontend.ingest import ingest_model
 from markat.frontend.metadata import propagate_metadata
 from markat.passes.fusion import (
@@ -442,6 +443,153 @@ def test_functional_simplify_pipeline_fuses_one_gemm() -> None:
         actual = gm(x)
     assert float((actual - ref).abs().max()) <= 1e-6
     assert torch.allclose(ref, actual, atol=1e-6, rtol=1e-5)
+
+
+def test_export_decomposed_addmm_simplify_fuses_swiglu() -> None:
+    # MKT-1330: a fully decomposed export graph spells each Linear as
+    # aten.addmm.default(bias, x, aten.permute.default(weight, [1, 0])).
+    # Resynthesis materializes those as nn.Linear modules and the existing
+    # sibling fusion then merges gate/up into one GEMM.
+    torch.manual_seed(1330)
+
+    class SwiGLU(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.gate = nn.Linear(8, 16)
+            self.up = nn.Linear(8, 16)
+            self.down = nn.Linear(16, 8)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.down(F.silu(self.gate(x)) * self.up(x))
+
+    model = SwiGLU().eval()
+    x = torch.randn(4, 8)
+    with torch.no_grad():
+        ref = model(x)
+    decomposed = torch.export.export(model, (x,)).run_decompositions().module()
+    assert any(
+        node.op == "call_function" and node.target == torch.ops.aten.addmm.default
+        for node in decomposed.graph.nodes
+    )
+
+    config = SimplificationConfig(quantization=QuantizationConfig(enabled=False))
+    gm, report = markat.simplify(decomposed, example_inputs=(x,), config=config)
+
+    fusions = [e for e in report.rewrites if e.rule_name == "sibling_linear_fusion"]
+    assert len(fusions) == 1
+    assert hasattr(gm, "fused_horizontal_linear_0")
+    fused = gm.fused_horizontal_linear_0
+    assert fused.in_features == 8 and fused.out_features == 32
+    assert "fused_horizontal_linear_0.weight" in gm.state_dict()
+    assert "fused_horizontal_linear_0.bias" in gm.state_dict()
+    with torch.no_grad():
+        actual = gm(x)
+    actual_tensor = actual[0] if isinstance(actual, tuple) else actual
+    assert float((actual_tensor - ref).abs().max()) <= 1e-6
+    twin = copy.deepcopy(gm)
+    twin.load_state_dict(gm.state_dict())
+    with torch.no_grad():
+        twin_out = twin(x)
+    twin_tensor = twin_out[0] if isinstance(twin_out, tuple) else twin_out
+    assert float((twin_tensor - ref).abs().max()) <= 1e-6
+
+
+def test_simplify_records_addmm_resynthesis_decline() -> None:
+    # An addmm with alpha != 1 is not a Linear: simplify leaves it in place
+    # and records the decline reason in the report.
+    torch.manual_seed(1340)
+    root = nn.Module()
+    root.wg = nn.Parameter(torch.randn(16, 8))
+    root.bg = nn.Parameter(torch.randn(16))
+    graph = fx.Graph()
+    x_node = graph.placeholder("x")
+    w_node = graph.call_function(
+        torch.ops.aten.permute.default, (graph.get_attr("wg"), (1, 0))
+    )
+    out_node = graph.create_node(
+        "call_function",
+        torch.ops.aten.addmm.default,
+        (graph.get_attr("bg"), x_node, w_node),
+        {"beta": 1, "alpha": 2},
+    )
+    graph.output(out_node)
+    gm_in = fx.GraphModule(root, graph)
+    sample = torch.randn(4, 8)
+    with torch.no_grad():
+        ref = gm_in(sample)
+
+    config = SimplificationConfig(quantization=QuantizationConfig(enabled=False))
+    gm, report = markat.simplify(gm_in, example_inputs=(sample,), config=config)
+
+    declines = [e for e in report.rewrites if e.rule_name == "linear_resynthesis_declined"]
+    assert len(declines) == 1
+    assert "unsupported alpha value 2 (expected 1)" in declines[0].description
+    with torch.no_grad():
+        actual = gm(sample)
+    actual_tensor = actual[0] if isinstance(actual, tuple) else actual
+    assert float((actual_tensor - ref).abs().max()) <= 1e-6
+
+
+def test_simplify_without_algebraic_resynthesizes_addmm() -> None:
+    # With the algebraic pipeline off, the structural/quantization resynthesis
+    # site still materializes an addmm linear as a call_module nn.Linear.
+    torch.manual_seed(1341)
+    root = nn.Module()
+    root.wg = nn.Parameter(torch.randn(16, 8))
+    root.bg = nn.Parameter(torch.randn(16))
+    graph = fx.Graph()
+    x_node = graph.placeholder("x")
+    w_node = graph.call_function(
+        torch.ops.aten.permute.default, (graph.get_attr("wg"), (1, 0))
+    )
+    out_node = graph.call_function(
+        torch.ops.aten.addmm.default, (graph.get_attr("bg"), x_node, w_node)
+    )
+    graph.output(out_node)
+    gm_in = fx.GraphModule(root, graph)
+    sample = torch.randn(4, 8)
+    with torch.no_grad():
+        ref = gm_in(sample)
+
+    config = SimplificationConfig(
+        algebraic=AlgebraicConfig(enabled=False),
+        quantization=QuantizationConfig(enabled=False),
+    )
+    gm, _report = markat.simplify(gm_in, example_inputs=(sample,), config=config)
+
+    assert any(type(mod) is nn.Linear for mod in gm.modules())
+    with torch.no_grad():
+        actual = gm(sample)
+    actual_tensor = actual[0] if isinstance(actual, tuple) else actual
+    assert float((actual_tensor - ref).abs().max()) <= 1e-6
+
+    # The same site records declines (alpha != 1) in the report.
+    graph2 = fx.Graph()
+    x2 = graph2.placeholder("x")
+    w2 = graph2.call_function(
+        torch.ops.aten.permute.default, (graph2.get_attr("wg"), (1, 0))
+    )
+    out2 = graph2.create_node(
+        "call_function",
+        torch.ops.aten.addmm.default,
+        (graph2.get_attr("bg"), x2, w2),
+        {"beta": 1, "alpha": 2},
+    )
+    graph2.output(out2)
+    root2 = nn.Module()
+    root2.wg = nn.Parameter(torch.randn(16, 8))
+    root2.bg = nn.Parameter(torch.randn(16))
+    gm_in2 = fx.GraphModule(root2, graph2)
+    with torch.no_grad():
+        ref2 = gm_in2(sample)
+    gm2, report2 = markat.simplify(gm_in2, example_inputs=(sample,), config=config)
+    declines = [e for e in report2.rewrites if e.rule_name == "linear_resynthesis_declined"]
+    assert len(declines) == 1
+    assert "unsupported alpha value 2 (expected 1)" in declines[0].description
+    with torch.no_grad():
+        actual2 = gm2(sample)
+    actual2_tensor = actual2[0] if isinstance(actual2, tuple) else actual2
+    assert float((actual2_tensor - ref2).abs().max()) <= 1e-6
 
 
 def test_functional_linear_direct_tensor_weights_fuse() -> None:

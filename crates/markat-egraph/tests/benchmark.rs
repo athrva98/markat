@@ -21,6 +21,7 @@ fn meta(shape: &[i64]) -> ClassMeta {
         dtype: Some("torch.float32".to_string()),
         is_const: false,
         scalar_val: None,
+        const_bounds: None,
     }
 }
 

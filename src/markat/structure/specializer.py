@@ -677,7 +677,11 @@ def _try_specialize_structured_weights(
 # the graph exactly as the attention specializers left it and emits one
 # recorded diagnostic event per idiom present. It never mutates the graph:
 # lowering these idioms is a later slice, and the diagnostic events carry no
-# target nodes, so lineage recording folds them in as a no-op.
+# target nodes, so lineage recording folds them in as a no-op. Slice 2b
+# (MKT-1329) lowers the paired slice-write RoPE form to cat form before
+# diagnostics run, so rewritten groups count as neither form (the cat's
+# operands are computed rotated halves, not negated slices) while the native
+# rotate-half cat form remains diagnosed as unlowered.
 # ---------------------------------------------------------------------------
 
 #: Base op names (``aten.matmul.default`` -> ``matmul``, ``pow.Tensor_Scalar``
@@ -1367,6 +1371,90 @@ def _is_open_slice_start(value: Any) -> bool:
     return value is None or _bounds_equal(value, 0)
 
 
+#: Computed value ops a slice-write must carry to be a RoPE candidate (slice-1
+#: detector semantics, kept identical for the slice-2b recognizer's matcher).
+_ROPE_VALUE_OPS = frozenset({"mul", "add", "sub", "div", "truediv"})
+
+
+class _RopeSliceWrite(NamedTuple):
+    """One computed ``copy_`` slice-write (shared matcher output)."""
+
+    copy_node: fx.Node
+    dest_slice: fx.Node
+    info: _SliceInfo
+    value: fx.Node
+
+
+class _RopeSliceWriteGroup(NamedTuple):
+    """All computed slice-writes into one destination base on one dim spelling."""
+
+    base: fx.Node
+    dim: Any
+    writes: tuple[_RopeSliceWrite, ...]
+
+
+def _find_rope_slice_write_groups(nodes: list[fx.Node]) -> list[_RopeSliceWriteGroup]:
+    """Group computed ``copy_`` slice-writes by ``(destination base, dim)``.
+
+    This is the single pattern implementation shared by the slice-1 detector
+    (``_count_rope_idioms``) and the slice-2b recognizer: at least one computed
+    write (``mul``/``add``/``sub``/``div`` value) into a last-dim slice of a
+    base. Plain slice values and whole-tensor copies never form a group.
+    """
+    grouped: dict[tuple[int, Any], list[_RopeSliceWrite]] = {}
+    for node in nodes:
+        if _idiom_op_name(node) != "copy_" or len(node.args) < 2:
+            continue
+        dest, value = node.args[0], node.args[1]
+        if not isinstance(value, fx.Node) or _idiom_op_name(value) not in _ROPE_VALUE_OPS:
+            continue
+        info = _slice_info(dest)
+        if info is None or not _dim_is_last(info.dim, info.base):
+            continue
+        dim_key = info.dim if isinstance(info.dim, int) and not isinstance(info.dim, bool) else -1
+        grouped.setdefault((id(info.base), dim_key), []).append(
+            _RopeSliceWrite(copy_node=node, dest_slice=dest, info=info, value=value)
+        )
+    groups: list[_RopeSliceWriteGroup] = []
+    for (_base_id, dim_key), writes in grouped.items():
+        groups.append(
+            _RopeSliceWriteGroup(base=writes[0].info.base, dim=dim_key, writes=tuple(writes))
+        )
+    return groups
+
+
+def _rope_group_detector_complete(group: _RopeSliceWriteGroup) -> bool:
+    """Slice-1 detector predicate: a complementary or interleaved pair exists."""
+    infos = [write.info for write in group.writes]
+    if len(infos) < 2:
+        return False
+    for first in infos:
+        for second in infos:
+            if first is second:
+                continue
+            # Complementary halves: [0, h) and [h, end) at step 1.
+            if (
+                _is_idiom_int(first.step, 1)
+                and _is_idiom_int(second.step, 1)
+                and _is_open_slice_start(first.start)
+                and _bounds_equal(first.end, second.start)
+                and isinstance(first.end, int)
+                and not isinstance(first.end, bool)
+                and first.end > 0
+                and second.end is None
+            ):
+                return True
+            # Interleaved strides: 0::2 and 1::2.
+            if (
+                _is_idiom_int(first.step, 2)
+                and _is_idiom_int(second.step, 2)
+                and _bounds_equal(first.start, 0)
+                and _bounds_equal(second.start, 1)
+            ):
+                return True
+    return False
+
+
 def _count_rope_idioms(nodes: list[fx.Node]) -> tuple[int, int]:
     """(rotate-half cat count, paired slice-write base count) for RoPE forms.
 
@@ -1430,50 +1518,9 @@ def _count_rope_idioms(nodes: list[fx.Node]) -> tuple[int, int]:
         if matched_cat:
             cat_count += 1
 
-    groups: dict[tuple[int, Any], list[_SliceInfo]] = {}
-    for node in nodes:
-        if _idiom_op_name(node) != "copy_" or len(node.args) < 2:
-            continue
-        dest, value = node.args[0], node.args[1]
-        if not isinstance(value, fx.Node) or _idiom_op_name(value) not in ("mul", "add", "sub", "div", "truediv"):
-            continue
-        info = _slice_info(dest)
-        if info is None or not _dim_is_last(info.dim, info.base):
-            continue
-        dim_key = info.dim if isinstance(info.dim, int) and not isinstance(info.dim, bool) else -1
-        groups.setdefault((id(info.base), dim_key), []).append(info)
-
-    write_count = 0
-    for infos in groups.values():
-        if len(infos) < 2:
-            continue
-        complete = False
-        for first in infos:
-            for second in infos:
-                if first is second:
-                    continue
-                # Complementary halves: [0, h) and [h, end) at step 1.
-                if (
-                    _is_idiom_int(first.step, 1)
-                    and _is_idiom_int(second.step, 1)
-                    and _is_open_slice_start(first.start)
-                    and _bounds_equal(first.end, second.start)
-                    and isinstance(first.end, int)
-                    and not isinstance(first.end, bool)
-                    and first.end > 0
-                    and second.end is None
-                ):
-                    complete = True
-                # Interleaved strides: 0::2 and 1::2.
-                if (
-                    _is_idiom_int(first.step, 2)
-                    and _is_idiom_int(second.step, 2)
-                    and _bounds_equal(first.start, 0)
-                    and _bounds_equal(second.start, 1)
-                ):
-                    complete = True
-        if complete:
-            write_count += 1
+    write_count = sum(
+        1 for group in _find_rope_slice_write_groups(nodes) if _rope_group_detector_complete(group)
+    )
     return cat_count, write_count
 
 
@@ -1531,6 +1578,302 @@ def _diagnose_unlowered_idioms(gm: fx.GraphModule) -> list[RewriteEvent]:
         )
 
     return events
+
+
+#: MKT-1329 slice 2b: paired RoPE slice-writes -> cat / stack+flatten recognizer.
+_ROPE_REWRITE_RULE = "rope_slice_writes_to_cat"
+_ROPE_INTERLEAVED_RULE = "rope_interleaved_slice_writes_to_stack_flatten"
+_ROPE_DECLINE_RULE = "rope_slice_write_recognizer_declined"
+
+#: Destination ops that allocate a fresh tensor the writes fully overwrite.
+#: Anything else (placeholder, get_attr, view/reshape/detach results, casts)
+#: may alias storage other nodes observe, so the group declines as aliasing.
+_ROPE_FRESH_DEST_OPS = frozenset(
+    {"clone", "empty_like", "zeros_like", "ones_like", "full_like", "empty", "zeros", "ones", "full"}
+)
+
+
+def _classify_rope_group(
+    group: _RopeSliceWriteGroup,
+) -> tuple[str | None, tuple[_RopeSliceWrite, _RopeSliceWrite] | None, str | None]:
+    """Classify a group as exact half/interleaved partition, or decline reason.
+
+    Returns ``(kind, ordered_writes, reason)`` with exactly one of ``kind`` /
+    ``reason`` set. ``ordered_writes`` is ``(lo, hi)`` for complementary halves
+    and ``(even, odd)`` for interleaved strides. Interleaved additionally
+    requires both ranges open-ended (the detector counts bounded interleaved
+    pairs; the rewrite declines them as incomplete coverage).
+    """
+    if len(group.writes) != 2:
+        return (
+            None,
+            None,
+            f"group has {len(group.writes)} computed slice-writes; rewrite requires exactly 2 "
+            "writes partitioning the last dim",
+        )
+    first, second = group.writes
+    for lo, hi in ((first, second), (second, first)):
+        lo_info, hi_info = lo.info, hi.info
+        if (
+            _is_idiom_int(lo_info.step, 1)
+            and _is_idiom_int(hi_info.step, 1)
+            and _is_open_slice_start(lo_info.start)
+            and isinstance(lo_info.end, int)
+            and not isinstance(lo_info.end, bool)
+            and lo_info.end > 0
+            and _bounds_equal(lo_info.end, hi_info.start)
+            and hi_info.end is None
+        ):
+            return "halves", (lo, hi), None
+    for even, odd in ((first, second), (second, first)):
+        even_info, odd_info = even.info, odd.info
+        if (
+            _is_idiom_int(even_info.step, 2)
+            and _is_idiom_int(odd_info.step, 2)
+            and _bounds_equal(even_info.start, 0)
+            and _bounds_equal(odd_info.start, 1)
+            and even_info.end is None
+            and odd_info.end is None
+        ):
+            return "interleaved", (even, odd), None
+    return (
+        None,
+        None,
+        "slice ranges do not partition the last dim exactly (gap, overlap, bounded or "
+        "mismatched ranges)",
+    )
+
+
+def _rope_blocking_users(node: fx.Node) -> list[fx.Node]:
+    """Users that make ``node`` undeletable-by-rewire: non-assert users, plus
+    assert users that themselves have users (which cannot be erased away)."""
+    return [user for user in node.users if not _is_assert_node(user) or user.users]
+
+
+def _evaluate_rope_group(
+    group: _RopeSliceWriteGroup,
+    kind: str,
+    ordered: tuple[_RopeSliceWrite, _RopeSliceWrite],
+    positions: dict[int, int],
+    nodes: list[fx.Node],
+) -> str | None:
+    """Gate one classified group for the cat rewrite; ``None`` exactly when safe.
+
+    Writes are exact assignments, so the rewrite is sound only when the two
+    writes provably tile the whole destination with values of exactly the
+    destination's shape and dtype (``copy_`` would silently broadcast or cast
+    a mismatched value; ``cat``/``stack`` never do), the destination is a
+    fresh allocation nothing else mutates, both computed values feed only
+    their write, and every other destination consumer runs after the last
+    write (an earlier consumer would observe a partially written tensor the
+    cat form cannot reproduce).
+    """
+    base = group.base
+    if _idiom_op_name(base) not in _ROPE_FRESH_DEST_OPS:
+        return (
+            f"destination {base.name} is not a fresh clone/empty allocation "
+            f"({_idiom_op_name(base) or base.op} node {base.name}), so it may alias "
+            "storage other nodes observe"
+        )
+    pair_copies = {id(write.copy_node) for write in ordered}
+    for node in nodes:
+        if id(node) in pair_copies:
+            continue
+        name = _idiom_op_name(node)
+        if name == "copy_" and node.args and isinstance(node.args[0], fx.Node):
+            info = _slice_info(node.args[0])
+            mutated = info.base if info is not None else node.args[0]
+            if mutated is base:
+                return f"destination {base.name} is mutated elsewhere ({node.name})"
+        elif (
+            name.endswith("_")
+            and not name.startswith("_")
+            and node.args
+            and isinstance(node.args[0], fx.Node)
+        ):
+            target = node.args[0]
+            info = _slice_info(target)
+            if target is base or (info is not None and info.base is base):
+                return f"destination {base.name} is mutated elsewhere ({node.name})"
+    for write in ordered:
+        blocking = _rope_blocking_users(write.copy_node)
+        if blocking:
+            return f"copy_ result {write.copy_node.name} is consumed by {blocking[0].name}"
+        slice_blocking = [
+            user
+            for user in _rope_blocking_users(write.dest_slice)
+            if user is not write.copy_node
+        ]
+        if slice_blocking:
+            return f"destination slice {write.dest_slice.name} is also read by {slice_blocking[0].name}"
+    for write in ordered:
+        value_users = {id(user) for user in write.value.users if not _is_assert_node(user)}
+        if value_users != {id(write.copy_node)}:
+            return (
+                f"computed value {write.value.name} is not single-use into its "
+                f"slice-write ({write.copy_node.name})"
+            )
+    last_write_pos = max(positions[id(write.copy_node)] for write in ordered)
+    pair_slices = {id(write.dest_slice) for write in ordered}
+    for user in base.users:
+        if id(user) in pair_slices or _is_assert_node(user):
+            continue
+        if positions[id(user)] <= last_write_pos:
+            return (
+                f"destination {base.name} is consumed by {user.name} before all paired "
+                "writes complete (intermediate read)"
+            )
+    first_value, second_value = ordered[0].value, ordered[1].value
+    dtypes = (_node_dtype(first_value), _node_dtype(second_value), _node_dtype(base))
+    if None in dtypes or len(set(dtypes)) != 1:
+        return (
+            f"dtype proof failed for destination {base.name}: value/destination dtypes "
+            f"{dtypes} are not provably one dtype (copy_ would cast, cat/stack would not)"
+        )
+    shapes = (_node_shape(first_value), _node_shape(second_value), _node_shape(base))
+    if any(shape is None or any(type(dim) is not int for dim in shape) for shape in shapes):
+        return (
+            f"shape proof failed for destination {base.name}: value/destination shapes "
+            f"{shapes} are not all concrete, so exact tiling cannot be proven"
+        )
+    first_shape, second_shape, dest_shape = shapes
+    assert first_shape is not None and second_shape is not None and dest_shape is not None
+    if len(first_shape) != len(second_shape) or len(first_shape) != len(dest_shape):
+        return (
+            f"shape mismatch for destination {base.name}: value shapes {first_shape}/"
+            f"{second_shape} against destination shape {dest_shape}"
+        )
+    if kind == "halves":
+        if (
+            first_shape[:-1] != second_shape[:-1]
+            or first_shape[:-1] != dest_shape[:-1]
+            or first_shape[-1] + second_shape[-1] != dest_shape[-1]
+        ):
+            return (
+                f"shape mismatch: values {first_shape}/{second_shape} do not tile "
+                f"destination {dest_shape} exactly"
+            )
+    elif (
+        first_shape != second_shape
+        or first_shape[:-1] != dest_shape[:-1]
+        or dest_shape[-1] != 2 * first_shape[-1]
+    ):
+        return (
+            f"shape mismatch: values {first_shape}/{second_shape} do not interleave "
+            f"destination {dest_shape} exactly"
+        )
+    return None
+
+
+def _try_rewrite_rope_slice_writes(
+    gm: fx.GraphModule,
+    discoveries: dict[str, str] | None = None,
+) -> tuple[list[RewriteEvent], list[RewriteEvent]]:
+    """Rewrite paired slice-write RoPE groups to cat / stack+flatten form.
+
+    Returns ``(rewrite_events, decline_events)``. Rewritten groups emit one
+    event and their ``copy_`` writes are erased (``copy_`` is impure, so dead
+    code elimination alone would keep them); the destination is rewired to
+    the new node and removed when dead. Declined groups stay untouched and
+    are recorded with the reason, so detector-complete declines keep their
+    slice-1 diagnostic. New nodes always use the aten spellings: ingested
+    slice-write graphs are aten graphs (symbolic tracing cannot item-assign),
+    and aten ops execute unchanged in traced-style graphs too.
+    """
+    disc = discoveries if discoveries is not None else {}
+    events: list[RewriteEvent] = []
+    declines: list[RewriteEvent] = []
+    nodes = list(gm.graph.nodes)
+    positions = {id(node): index for index, node in enumerate(nodes)}
+    plans: list[tuple[_RopeSliceWriteGroup, str, tuple[_RopeSliceWrite, _RopeSliceWrite]]] = []
+    for group in _find_rope_slice_write_groups(nodes):
+        if len(group.writes) < 2:
+            continue
+        kind, ordered, reason = _classify_rope_group(group)
+        if reason is None:
+            assert kind is not None and ordered is not None
+            reason = _evaluate_rope_group(group, kind, ordered, positions, nodes)
+        if reason is not None or kind is None or ordered is None:
+            declines.append(
+                RewriteEvent(
+                    phase="structural_rope",
+                    rule_name=_ROPE_DECLINE_RULE,
+                    description=(
+                        f"Declined RoPE slice-write rewrite at {group.base.name}: {reason}; "
+                        "graph unchanged"
+                    ),
+                    target_nodes=(group.base.name,),
+                )
+            )
+            continue
+        plans.append((group, kind, ordered))
+
+    rewrote = False
+    for group, kind, ordered in plans:
+        anchor = ordered[0].copy_node
+        if positions[id(ordered[1].copy_node)] > positions[id(anchor)]:
+            anchor = ordered[1].copy_node
+        first_value, second_value = ordered[0].value, ordered[1].value
+        with gm.graph.inserting_before(anchor):
+            if kind == "halves":
+                final = gm.graph.call_function(
+                    torch.ops.aten.cat.default, ([first_value, second_value], -1)
+                )
+                form = "cat([lo, hi], dim=-1) (complementary halves)"
+                rule_name = _ROPE_REWRITE_RULE
+            else:
+                stacked = gm.graph.call_function(
+                    torch.ops.aten.stack.default, ([first_value, second_value], -1)
+                )
+                first_shape = _node_shape(first_value)
+                assert first_shape is not None
+                stacked.meta["markat_shape"] = tuple(first_shape[:-1]) + (first_shape[-1], 2)
+                final = gm.graph.call_function(
+                    torch.ops.aten.flatten.using_ints, (stacked, -2)
+                )
+                form = "stack+flatten (interleaved even/odd)"
+                rule_name = _ROPE_INTERLEAVED_RULE
+        final.meta.update(group.base.meta)
+        carried = tuple(
+            lineage
+            for src in (
+                group.base,
+                ordered[0].dest_slice,
+                ordered[1].dest_slice,
+                ordered[0].copy_node,
+                ordered[1].copy_node,
+            )
+            if (lineage := src.meta.get("markat_lineage")) is not None
+        )
+        group.base.replace_all_uses_with(final)
+        by_position_desc = sorted(ordered, key=lambda w: positions[id(w.copy_node)], reverse=True)
+        for write in by_position_desc:
+            for user in list(write.copy_node.users):
+                gm.graph.erase_node(user)
+            gm.graph.erase_node(write.copy_node)
+        for write in by_position_desc:
+            for user in list(write.dest_slice.users):
+                gm.graph.erase_node(user)
+            gm.graph.erase_node(write.dest_slice)
+        disc[group.base.name] = f"RoPE paired slice-writes -> {form}"
+        events.append(
+            RewriteEvent(
+                phase="structural_rope",
+                rule_name=rule_name,
+                description=(
+                    f"Rewrote paired RoPE slice-writes at {group.base.name} -> {form}; "
+                    "exact copy semantics, writes removed"
+                ),
+                target_nodes=(final.name,),
+                carried_lineage=carried,
+            )
+        )
+        rewrote = True
+
+    if rewrote:
+        gm.graph.eliminate_dead_code()
+        gm.recompile()
+    return events, declines
 
 
 #: MKT-1325 slice 2a: decomposed RMSNorm -> fused ``F.rms_norm`` recognizer.
@@ -1886,12 +2229,17 @@ def run_structural_specialization(
         # nothing, so they must not trigger the cleanup below by themselves).
         rms_events, rms_declines = _try_rewrite_decomposed_rmsnorm(gm, disc)
         events.extend(rms_events)
+        # MKT-1329 slice 2b: lower paired RoPE slice-writes to cat form with
+        # the same placement contract as RMSNorm (before diagnostics, so
+        # rewritten groups go silent; declines ride with the diagnostics).
+        rope_events, rope_declines = _try_rewrite_rope_slice_writes(gm, disc)
+        events.extend(rope_events)
         # MKT-1320 slice 1: whatever the specializers left behind that matches
         # a known unlowered idiom gets one diagnostic event per idiom. Kept
         # out of `events` so a diagnostics-only run does not trigger the
         # dead-code cleanup below on the strength of events that rewrote
         # nothing.
-        diagnostic_events = [*rms_declines, *_diagnose_unlowered_idioms(gm)]
+        diagnostic_events = [*rms_declines, *rope_declines, *_diagnose_unlowered_idioms(gm)]
 
     events.extend(_try_specialize_structured_weights(gm, config, disc))
 

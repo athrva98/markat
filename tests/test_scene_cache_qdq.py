@@ -538,6 +538,90 @@ def test_demo_cross_attention_bundle_int8_handoff(tmp_path: Path) -> None:
     assert bundle.ort_rollout_fidelity.sqnr_db >= _ROLLOUT_SQNR_FLOOR_DB
 
 
+class _PromotedConstantPolicy(nn.Module):
+    """Two constant tables plus one scene-derived feature (MKT-1328)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.scene = nn.Linear(4, 4)
+        self.register_buffer("freqs_a", torch.tensor([0.1, 0.2, 0.3, 0.4]))
+        self.register_buffer("freqs_c", torch.tensor([0.5, 0.6, 0.7, 0.8]))
+
+    def forward(
+        self, act: torch.Tensor, t: torch.Tensor, scene: torch.Tensor
+    ) -> torch.Tensor:
+        return (
+            act
+            + torch.cos(self.freqs_a)
+            + torch.sin(self.freqs_c)
+            + self.scene(scene)
+            + t.unsqueeze(1)
+        )
+
+
+def test_promoted_constants_excluded_from_int8_scene_cache_qdq(tmp_path: Path) -> None:
+    # Promoted constants are step initializers: they never cross the scene
+    # boundary, so calibration counts and QDQ alignment cover only the one
+    # crossed scene-derived tensor (MKT-1328).
+    torch.manual_seed(1328)
+    policy = _PromotedConstantPolicy().eval()
+    act = torch.randn(2, 4)
+    scene = torch.randn(2, 4)
+    cfg = markat.SimplificationConfig(
+        frontend="export",
+        algebraic=markat.AlgebraicConfig(
+            enabled=True, enable_egraph=False, enable_horizontal_fusion=False
+        ),
+        structural=markat.StructuralConfig(enabled=False),
+        quantization=markat.QuantizationConfig(enabled=False),
+        verify_numerics=False,
+    )
+    rollout, hoist_rep = markat.hoist_loop_invariant_conditioning(
+        policy,
+        example_step_inputs=(act, torch.zeros(2), scene),
+        varying_inputs=(0, 1),
+        num_steps=3,
+        config=cfg,
+    )
+    assert hoist_rep.boundary_promotion is not None
+    assert len(rollout.promoted_constant_tensors) == 2
+    with torch.no_grad():
+        assert len(rollout.encode_scene(scene)) == 1
+
+    quantization = calibrate_scene_cache_quantization(
+        rollout, [(scene,), (torch.randn(2, 4),)], scheme="int8"
+    )
+    assert quantization.cache_count == 1
+    assert len(quantization.scales) == 1
+
+    bundle = markat.export_hoisted_bundle(
+        rollout,
+        act.clone(),
+        [scene],
+        output_dir=tmp_path / "promoted_int8",
+        scene_cache_quantization="int8",
+        scene_cache_calibration_batches=[(scene,)],
+    )
+    assert bundle.scene_cache_quantization is not None
+    assert bundle.scene_cache_quantization.cache_count == 1
+    schedule = json.loads(bundle.schedule_json_path.read_text(encoding="utf-8"))
+    assert len(schedule["scene_cache_tensors"]) == 1
+    assert len(schedule["promoted_constant_tensors"]) == 2
+    assert len(schedule["scene_cache_quantization"]["scales"]) == 1
+
+    step_proto = onnx.load(str(bundle.step_onnx_path))
+    step_input_names = [value.name for value in step_proto.graph.input]
+    assert len(step_input_names) == 3
+    for name in rollout.promoted_constant_tensors:
+        assert name not in step_input_names
+    dequantize_count = sum(
+        1 for node in step_proto.graph.node if node.op_type == "DequantizeLinear"
+    )
+    assert dequantize_count == 1
+    assert bundle.ort_rollout_fidelity is not None
+    assert bundle.ort_rollout_fidelity.sqnr_db >= 40.0
+
+
 def test_bundle_rejects_unknown_scene_cache_scheme(tmp_path: Path) -> None:
     rollout = _rollout()
     with pytest.raises(ValueError, match="scheme"):

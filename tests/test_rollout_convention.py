@@ -303,6 +303,23 @@ def test_runner_header_legacy_schedules_and_inconsistent_fields() -> None:
     )
     constants = _runner_constants(legacy_zero)
     assert constants == {"kStartTime": 0.0, "kEndTime": 1.0, "kStepDt": 0.25}
+    assert "kNumSceneCacheBuffers = 1" in legacy_zero
+
+    # MKT-1328: promoted step-initializer entries are recorded distinctly in
+    # the schedule and never counted as scene-cache buffers; a schedule
+    # without the promoted field (legacy) keeps working unchanged.
+    promoted_header = _generate_cpp20_runner_header(
+        {
+            "num_steps": 4,
+            "dt": 0.25,
+            "scene_cache_tensors": [{}],
+            "promoted_constant_tensors": [
+                {"step_initializer": "cached_scene_0", "shape": [4], "source": "step_initializer"},
+                {"step_initializer": "cached_scene_2", "shape": [4], "source": "step_initializer"},
+            ],
+        }
+    )
+    assert "kNumSceneCacheBuffers = 1" in promoted_header
 
     legacy_one = _generate_cpp20_runner_header(
         {"num_steps": 4, "dt": -0.25, "scene_cache_tensors": [{}]}

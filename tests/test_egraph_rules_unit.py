@@ -18,6 +18,19 @@ def _leaf(eg: EGraph, name: str, shape: tuple[int, ...], const: bool = False) ->
     return eg.add(ENode("leaf", (), (name,)), ClassMeta(shape=shape, dtype=torch.float32, is_const=const))
 
 
+def _tensor_const(
+    eg: EGraph,
+    name: str,
+    shape: tuple[int, ...],
+    bounds: tuple[float, float, bool],
+    dtype: object = torch.float32,
+) -> int:
+    return eg.add(
+        ENode("leaf", (), (name,)),
+        ClassMeta(shape=shape, dtype=dtype, is_const=True, const_bounds=bounds),
+    )
+
+
 def _scalar(eg: EGraph, value: float) -> int:
     return eg.add(ENode("scalar", (), (value,)), ClassMeta(shape=(), is_const=True, scalar_val=value))
 
@@ -122,8 +135,8 @@ def test_div_const_becomes_mul_reciprocal() -> None:
 def test_per_channel_scale_absorption_into_matmul() -> None:
     eg = EGraph()
     x = _leaf(eg, "x", (4, 8))
-    scale = _leaf(eg, "scale", (8,), const=True)
-    weight = _leaf(eg, "w", (8, 16), const=True)
+    scale = _tensor_const(eg, "scale", (8,), (2.0, 2.0, False))
+    weight = _tensor_const(eg, "w", (8, 16), (0.5, 0.25, False))
     scaled = eg.add(ENode("mul", (x, scale)), ClassMeta(shape=(4, 8), dtype=torch.float32))
     mm = eg.add(ENode("matmul", (scaled, weight)), ClassMeta(shape=(4, 16), dtype=torch.float32))
 
@@ -676,23 +689,334 @@ def test_div_const_unknown_dtype_keeps_legacy_gate() -> None:
     assert _rewritten(eg, outer, x_id, "mul") == []
 
 
-def test_div_const_tensor_constant_without_scalar_still_fires() -> None:
-    # MKT-1309 item (4) residual, unchanged by this slice: a tensor
-    # constant has no ``scalar_val`` to bound, so the rule fires exactly
-    # as before. Per-element reciprocal bounds are out of scope here.
+def test_div_const_tensor_constant_bounds_guard() -> None:
+    # MKT-1331 (MKT-1309 item (4)): a tensor constant carries no
+    # ``scalar_val``; the lifter summarises its elements in
+    # ``const_bounds`` instead. Unknown bounds decline the fold (no element
+    # can be ruled out); safe bounds fire exactly as before.
     eg = EGraph()
     x = _leaf(eg, "x", (4, 8))
     c = _leaf(eg, "c", (), const=True)
     div = eg.add(ENode("div", (x, c)), ClassMeta(shape=(4, 8), dtype=torch.float32))
-    assert _apply(eg, "div_const_to_mul_recip") == ["div_const_to_mul_recip"]
-    assert _rewritten(eg, div, x, "mul")
+    assert _apply(eg, "div_const_to_mul_recip") == []
+    assert _rewritten(eg, div, x, "mul") == []
+
+    eg2 = EGraph()
+    x2 = _leaf(eg2, "x", (4, 8))
+    c2 = _tensor_const(eg2, "c", (8,), (4.0, 4.0, False))
+    div2 = eg2.add(ENode("div", (x2, c2)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+    assert _apply(eg2, "div_const_to_mul_recip") == ["div_const_to_mul_recip"]
+    assert _rewritten(eg2, div2, x2, "mul")
+
+
+def _tensor_mul_chain(eg, c1_bounds, c2_bounds, dtype=torch.float32):
+    x = _leaf(eg, "x", (4, 8))
+    c1 = _tensor_const(eg, "c1", (8,), c1_bounds, dtype)
+    c2 = _tensor_const(eg, "c2", (8,), c2_bounds, dtype)
+    inner = eg.add(ENode("mul", (x, c1)), ClassMeta(shape=(4, 8), dtype=dtype))
+    outer = eg.add(ENode("mul", (inner, c2)), ClassMeta(shape=(4, 8), dtype=dtype))
+    return outer, x
+
+
+def test_mul_tensor_const_refused_on_subnormal_or_overflowing_product() -> None:
+    # MKT-1331 (MKT-1309 item (4)): tensor-constant products materialise in
+    # the target dtype, so a subnormal or overflowing product element
+    # diverges from sequential eager mul. Measured: f32 1e-22*1e-22 at
+    # x=1e30 differs by 1.91% relative; f32 1e20*1e20 at x=1e-30 is finite
+    # sequentially (1e10) and inf folded; f16 1000*100 at x=0.001 is 100
+    # sequentially and inf folded.
+    eager = [
+        (torch.tensor([1e30], dtype=torch.float32), 1e-22, 1e-22, torch.float32, 0.01),
+        (torch.tensor([1e-30], dtype=torch.float32), 1e20, 1e20, torch.float32, None),
+        (torch.tensor([0.001], dtype=torch.float16), 1000.0, 100.0, torch.float16, None),
+    ]
+    for x, first, second, dtype, floor in eager:
+        c1 = torch.tensor([first], dtype=dtype)
+        c2 = torch.tensor([second], dtype=dtype)
+        sequential = (x * c1) * c2
+        folded = x * (c1 * c2)
+        if floor is None:
+            assert float(folded.item()) == float("inf")
+            assert float(sequential.item()) != float("inf")
+        else:
+            rel = abs(float(folded.item()) - float(sequential.item())) / abs(
+                float(sequential.item())
+            )
+            assert rel > floor, (rel, dtype)
+
+    cases = [
+        ((1e-22, 1e-22, False), (1e-22, 1e-22, False), torch.float32),
+        ((1e20, 1e20, False), (1e20, 1e20, False), torch.float32),
+        ((1000.0, 1000.0, False), (100.0, 100.0, False), torch.float16),
+        ((1e-20, 1e-20, False), (1e-20, 1e-20, False), torch.bfloat16),
+        ((1e-160, 1e-160, False), (1e-160, 1e-160, False), torch.float64),
+        ((1e-30, 1e-30, False), (1e-30, 1e-30, False), torch.float32),  # prod -> 0
+        ((1.0, 0.0, True), (2.0, 2.0, False), torch.float32),  # matmul sentinel min
+    ]
+    for c1_bounds, c2_bounds, dtype in cases:
+        eg = EGraph()
+        outer, x_id = _tensor_mul_chain(eg, c1_bounds, c2_bounds, dtype)
+        assert _apply(eg, "mul_const_assoc") == [], (c1_bounds, c2_bounds, dtype)
+        assert _rewritten(eg, outer, x_id, "mul") == []
+
+
+def test_mul_tensor_const_fires_at_min_normal_product_and_for_ordinary() -> None:
+    # Boundary pin: a product exactly at the dtype's smallest normal fires;
+    # ordinary tensor constants fire. Unknown bounds decline.
+    cases = [
+        ((2.0**-63, 2.0**-63, False), (2.0**-63, 2.0**-63, False), torch.float32),
+        ((2.0, 2.0, False), (3.0, 3.0, False), torch.float32),
+        ((2.0, 2.0, False), (3.0, 3.0, False), torch.bfloat16),
+        ((2.0, 0.0 + 0.5, True), (3.0, 3.0, False), torch.float32),  # zero element ok
+        ((0.0, float("inf"), True), (3.0, 3.0, False), torch.float32),  # all-zero tensor
+    ]
+    for c1_bounds, c2_bounds, dtype in cases:
+        eg = EGraph()
+        outer, x_id = _tensor_mul_chain(eg, c1_bounds, c2_bounds, dtype)
+        assert _apply(eg, "mul_const_assoc") == ["mul_const_assoc"], (c1_bounds, dtype)
+        assert _rewritten(eg, outer, x_id, "mul")
+
+    eg = EGraph()
+    x = _leaf(eg, "x", (4, 8))
+    c1 = _leaf(eg, "c1", (8,), const=True)
+    c2 = _tensor_const(eg, "c2", (8,), (3.0, 3.0, False))
+    inner = eg.add(ENode("mul", (x, c1)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+    eg.add(ENode("mul", (inner, c2)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+    assert _apply(eg, "mul_const_assoc") == [], "unknown element bounds must decline"
+
+    # Mixed scalar x tensor: a subnormal *scalar* operand still refuses
+    # (the scalar guard's operand side); an ordinary scalar fires.
+    eg = EGraph()
+    x = _leaf(eg, "x", (4, 8))
+    c1 = _typed_scalar(eg, 1e-40, torch.float32)
+    c2 = _tensor_const(eg, "c2", (8,), (1e35, 1e35, False))
+    inner = eg.add(ENode("mul", (x, c1)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+    outer = eg.add(ENode("mul", (inner, c2)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+    assert _apply(eg, "mul_const_assoc") == []
+    assert _rewritten(eg, outer, x, "mul") == []
+
+    eg = EGraph()
+    x = _leaf(eg, "x", (4, 8))
+    c1 = _typed_scalar(eg, 2.0, torch.float32)
+    c2 = _tensor_const(eg, "c2", (8,), (3.0, 3.0, False))
+    inner = eg.add(ENode("mul", (x, c1)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+    outer = eg.add(ENode("mul", (inner, c2)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+    assert _apply(eg, "mul_const_assoc") == ["mul_const_assoc"]
+    assert _rewritten(eg, outer, x, "mul")
+
+
+def test_add_tensor_const_refused_on_overflowing_sum() -> None:
+    # MKT-1331: tensor-constant sums materialise in the target dtype, so
+    # an overflowing sum element is inf folded where sequential eager adds
+    # stay finite (measured f32/f16/bf16/f64). A sum exactly at the
+    # largest finite value fires; unknown bounds decline.
+    eager = [
+        (-1e38, 2e38, 2e38, torch.float32),
+        (-60000.0, 30000.0, 40000.0, torch.float16),
+        (-2e38, 2e38, 2e38, torch.bfloat16),
+        (-1e308, 1e308, 1e308, torch.float64),
+    ]
+    for x_value, first, second, dtype in eager:
+        x = torch.tensor([x_value], dtype=dtype)
+        c1 = torch.tensor([first], dtype=dtype)
+        c2 = torch.tensor([second], dtype=dtype)
+        sequential = (x + c1) + c2
+        folded = x + (c1 + c2)
+        assert float(folded.item()) == float("inf"), dtype
+        assert float(sequential.item()) != float("inf"), dtype
+
+    def chain(c1_bounds, c2_bounds, dtype):
+        eg = EGraph()
+        x = _leaf(eg, "x", (4, 8))
+        c1 = _tensor_const(eg, "c1", (8,), c1_bounds, dtype)
+        c2 = _tensor_const(eg, "c2", (8,), c2_bounds, dtype)
+        inner = eg.add(ENode("add", (x, c1)), ClassMeta(shape=(4, 8), dtype=dtype))
+        outer = eg.add(ENode("add", (inner, c2)), ClassMeta(shape=(4, 8), dtype=dtype))
+        return eg, outer, x
+
+    for dtype, magnitude in (
+        (torch.float32, 2e38),
+        (torch.float16, 40000.0),
+        (torch.bfloat16, 2e38),
+        (torch.float64, 1e308),
+    ):
+        eg, outer, x_id = chain((magnitude, magnitude, False), (magnitude, magnitude, False), dtype)
+        assert _apply(eg, "add_const_assoc") == [], dtype
+        assert _rewritten(eg, outer, x_id, "add") == []
+
+    # Boundary: sum exactly at max finite (max + all-zero tensor) fires.
+    f32_max = 3.4028234663852886e38
+    eg, outer, x_id = chain((f32_max, f32_max, False), (0.0, float("inf"), True), torch.float32)
+    assert _apply(eg, "add_const_assoc") == ["add_const_assoc"]
+    assert _rewritten(eg, outer, x_id, "add")
+
+    # Matmul-derived sentinel bounds (min_nonzero 0.0, has_zero): the add
+    # guard reads only the max, so safe sums still fire.
+    eg, outer, x_id = chain((1.0, 0.0, True), (2.0, 2.0, False), torch.float32)
+    assert _apply(eg, "add_const_assoc") == ["add_const_assoc"]
+    assert _rewritten(eg, outer, x_id, "add")
+
+    eg = EGraph()
+    x = _leaf(eg, "x", (4, 8))
+    c1 = _leaf(eg, "c1", (8,), const=True)
+    c2 = _tensor_const(eg, "c2", (8,), (2.0, 2.0, False))
+    inner = eg.add(ENode("add", (x, c1)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+    eg.add(ENode("add", (inner, c2)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+    assert _apply(eg, "add_const_assoc") == [], "unknown element bounds must decline"
+
+
+def test_div_tensor_const_refused_on_dangerous_reciprocal() -> None:
+    # MKT-1331: per-element reciprocals materialise in the target dtype.
+    # Measured eager (sequential div vs mul-by-reciprocal): bf16 c=3e38
+    # 0.51% relative; f16 c=60000 0.11%; f32 c=3e38 3.3e-05; f64 c=1e308
+    # 9.5e-14; f16 c=1e-6 reciprocal overflow finite-vs-inf. A reciprocal
+    # exactly at the smallest normal fires; just below refuses.
+    eager = [
+        (torch.tensor([1e20], dtype=torch.bfloat16), 3e38, torch.bfloat16, 0.004),
+        (torch.tensor([100.0], dtype=torch.float16), 60000.0, torch.float16, 0.001),
+        (torch.tensor([0.012884309515357018], dtype=torch.float32), 3e38, torch.float32, 1e-05),
+        (torch.tensor([0.005181563917282089], dtype=torch.float64), 1e308, torch.float64, 1e-14),
+    ]
+    for x, const_value, dtype, floor in eager:
+        c = torch.tensor([const_value], dtype=dtype)
+        sequential = x / c
+        folded = x * (1.0 / c)
+        rel = abs(float(folded.item()) - float(sequential.item())) / abs(float(sequential.item()))
+        assert rel > floor, (const_value, dtype, rel)
+
+    def chain(bounds, dtype):
+        eg = EGraph()
+        x = _leaf(eg, "x", (4, 8))
+        c = _tensor_const(eg, "c", (8,), bounds, dtype)
+        div = eg.add(ENode("div", (x, c)), ClassMeta(shape=(4, 8), dtype=dtype))
+        return eg, div, x
+
+    refused = [
+        ((3e38, 3e38, False), torch.bfloat16),  # subnormal reciprocal
+        ((60000.0, 60000.0, False), torch.float16),  # subnormal reciprocal
+        ((3e38, 3e38, False), torch.float32),
+        ((1e308, 1e308, False), torch.float64),
+        ((1e-6, 1e-6, False), torch.float16),  # reciprocal overflow
+        ((1e-40, 1e-40, False), torch.float32),  # reciprocal overflow
+        ((2.0, 1.0, True), torch.float32),  # zero element -> reciprocal inf
+        ((32768.0, 32768.0, False), torch.float16),  # recip just below min normal
+        ((2.0**127, 2.0**127, False), torch.float32),
+        ((float("inf"), 1.0, False), torch.float32),  # inf element -> recip 0
+    ]
+    for bounds, dtype in refused:
+        eg, div, x_id = chain(bounds, dtype)
+        assert _apply(eg, "div_const_to_mul_recip") == [], (bounds, dtype)
+        assert _rewritten(eg, div, x_id, "mul") == []
+
+    fired = [
+        ((16384.0, 16384.0, False), torch.float16),  # recip exactly min normal
+        ((2.0**126, 2.0**126, False), torch.float32),
+        ((2.0**126, 2.0**126, False), torch.bfloat16),
+        ((2.0**1022, 2.0**1022, False), torch.float64),
+        ((4.0, 4.0, False), torch.float32),
+    ]
+    for bounds, dtype in fired:
+        eg, div, x_id = chain(bounds, dtype)
+        assert _apply(eg, "div_const_to_mul_recip") == ["div_const_to_mul_recip"], (bounds, dtype)
+        assert _rewritten(eg, div, x_id, "mul")
+
+
+def test_absorb_tensor_const_refused_on_overflowing_or_subnormal_scale_weight() -> None:
+    # MKT-1331: ``s * W`` materialises in the target dtype. Measured
+    # eager: f32 scale 1e20 x weight 1e20 sequential (x*s)@W is finite
+    # (2e20) while x@(s*W) is inf; subnormal s*W (1e-22 * 1e-22) differs
+    # by 1.9% relative in f32. A product exactly at max finite fires.
+    x = torch.tensor([[1e-20, 1e-20]], dtype=torch.float32)
+    s = torch.tensor([1e20], dtype=torch.float32)
+    w = torch.tensor([[1e20], [1e20]], dtype=torch.float32)
+    sequential = (x * s) @ w
+    folded = x @ (s * w)
+    assert float(folded.item()) == float("inf")
+    assert float(sequential.item()) != float("inf")
+
+    x2 = torch.tensor([[1e30, 1e30]], dtype=torch.float32)
+    s2 = torch.tensor([1e-22], dtype=torch.float32)
+    w2 = torch.tensor([[1e-22], [1e-22]], dtype=torch.float32)
+    seq2 = (x2 * s2) @ w2
+    fold2 = x2 @ (s2 * w2)
+    rel2 = abs(float(fold2.item()) - float(seq2.item())) / abs(float(seq2.item()))
+    assert rel2 > 0.01, rel2
+
+    def absorb(scale_maker, weight_bounds, dtype=torch.float32):
+        eg = EGraph()
+        x = _leaf(eg, "x", (4, 8))
+        scale = scale_maker(eg)
+        weight = _tensor_const(eg, "w", (8, 16), weight_bounds, dtype)
+        scaled = eg.add(ENode("mul", (x, scale)), ClassMeta(shape=(4, 8), dtype=dtype))
+        mm = eg.add(ENode("matmul", (scaled, weight)), ClassMeta(shape=(4, 16), dtype=dtype))
+        return eg, mm, x
+
+    def absorbed(eg, mm):
+        root = eg.classes[eg.find(mm)]
+        return any(
+            node.op == "matmul"
+            and any(child.op == "mul" for child in eg.classes[eg.find(node.args[1])].nodes)
+            for node in root.nodes
+        )
+
+    # Scalar scale overflowing the weight tensor.
+    eg, mm, _ = absorb(lambda e: _scalar(e, 1e20), (1e20, 1e20, False))
+    assert _apply(eg, "absorb_scale_into_matmul") == []
+    assert not absorbed(eg, mm)
+    # Scalar scale with subnormal product.
+    eg, mm, _ = absorb(lambda e: _scalar(e, 1e-22), (1e-22, 1e-22, False))
+    assert _apply(eg, "absorb_scale_into_matmul") == []
+    assert not absorbed(eg, mm)
+    # Per-channel tensor scale overflowing a weight element.
+    eg, mm, _ = absorb(
+        lambda e: _tensor_const(e, "scale", (8,), (1e20, 1e20, False)), (1e20, 1e20, False)
+    )
+    assert _apply(eg, "absorb_scale_into_matmul") == []
+    assert not absorbed(eg, mm)
+    # Boundary: scale * max weight exactly at f32 max finite fires.
+    half_max = 1.7014117331925683e38
+    eg, mm, _ = absorb(lambda e: _scalar(e, 2.0), (half_max, half_max, False))
+    assert _apply(eg, "absorb_scale_into_matmul") == ["absorb_scale_into_matmul"]
+    assert absorbed(eg, mm)
+    # Unknown weight bounds decline even with an ordinary scalar scale.
+    eg = EGraph()
+    x = _leaf(eg, "x", (4, 8))
+    scale = _scalar(eg, 2.0)
+    weight = _leaf(eg, "w", (8, 16), const=True)
+    scaled = eg.add(ENode("mul", (x, scale)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+    mm = eg.add(ENode("matmul", (scaled, weight)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+    assert _apply(eg, "absorb_scale_into_matmul") == []
+    assert not absorbed(eg, mm)
+
+
+def test_tensor_const_bounds_lifter_summary() -> None:
+    # The lifter summarises a tensor constant's elements for the guards.
+    from markat.egraph.pass_runner import _tensor_const_bounds
+
+    assert _tensor_const_bounds(torch.tensor([1.0, -2.0, 0.0])) == (2.0, 1.0, True)
+    assert _tensor_const_bounds(torch.tensor([0.0, 0.0])) == (0.0, float("inf"), True)
+    assert _tensor_const_bounds(torch.tensor([], dtype=torch.float32)) == (0.0, float("inf"), False)
+    assert _tensor_const_bounds(torch.tensor([float("inf"), 1.0])) == (
+        float("inf"),
+        1.0,
+        False,
+    )
+    assert _tensor_const_bounds(torch.tensor([float("nan"), 2.0])) == (
+        float("inf"),
+        2.0,
+        False,
+    )
+    assert _tensor_const_bounds(torch.tensor([3, -1])) == (3.0, 1.0, False)
+    assert _tensor_const_bounds(torch.empty(2, device="meta")) is None
+    assert _tensor_const_bounds(torch.tensor([1 + 2j])) is None
+    assert _tensor_const_bounds(None) is None
 
 
 def test_scalar_scale_absorption_into_matmul() -> None:
     eg = EGraph()
     x = _leaf(eg, "x", (4, 8))
     scale = _scalar(eg, 2.0)
-    weight = _leaf(eg, "w", (8, 16), const=True)
+    weight = _tensor_const(eg, "w", (8, 16), (0.5, 0.25, False))
     scaled = eg.add(ENode("mul", (x, scale)), ClassMeta(shape=(4, 8), dtype=torch.float32))
     mm = eg.add(ENode("matmul", (scaled, weight)), ClassMeta(shape=(4, 16), dtype=torch.float32))
 
@@ -818,8 +1142,8 @@ def test_transpose_involution_positive_and_negative_dims() -> None:
 def test_add_const_associativity() -> None:
     eg = EGraph()
     x = _leaf(eg, "x", (4, 8))
-    c1 = _leaf(eg, "c1", (), const=True)
-    c2 = _leaf(eg, "c2", (), const=True)
+    c1 = _tensor_const(eg, "c1", (), (1.0, 1.0, False))
+    c2 = _tensor_const(eg, "c2", (), (2.0, 2.0, False))
     inner = eg.add(ENode("add", (x, c1)), ClassMeta(shape=(4, 8), dtype=torch.float32))
     outer = eg.add(ENode("add", (inner, c2)), ClassMeta(shape=(4, 8), dtype=torch.float32))
 
@@ -1221,7 +1545,13 @@ def test_rule_metadata_is_snapshotted_at_rule_entry() -> None:
     x = _leaf(eg, "x", (4, 8))
     one = eg.add(
         ENode("scalar", (), (1.0,)),
-        ClassMeta(shape=(), dtype=torch.float32, is_const=True, scalar_val=None),
+        ClassMeta(
+            shape=(),
+            dtype=torch.float32,
+            is_const=True,
+            scalar_val=None,
+            const_bounds=(1.0, 1.0, False),
+        ),
     )
     eg.add(ENode("div", (x, one)), ClassMeta(shape=(4, 8), dtype=torch.float32))
     rule = {r.name: r for r in build_standard_rules()}["div_const_to_mul_recip"]

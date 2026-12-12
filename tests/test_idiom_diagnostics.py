@@ -1,4 +1,5 @@
-"""MKT-1320 slice 1 diagnostics + MKT-1325 slice 2a decomposed-RMSNorm recognizer.
+"""MKT-1320 slice 1 diagnostics + MKT-1325 slice 2a decomposed-RMSNorm recognizer
++ MKT-1329 slice 2b RoPE slice-write recognizer.
 
 The specializer recognizes ``nn.MultiheadAttention``, functional SDPA, and the
 decomposed ``baddbmm -> softmax -> bmm`` spelling. Eager HF-style attention
@@ -17,6 +18,18 @@ Rewritten chains emit one ``decomposed_rmsnorm_to_fused_rms_norm`` event and
 the slice-1 diagnostic goes silent for them; declined chains stay in the
 graph, are recorded with a ``rmsnorm_recognizer_declined`` event carrying the
 reason, and keep their diagnostic.
+
+Slice 2b (MKT-1329) teaches the specializer to rewrite paired slice-write
+RoPE (complementary halves or interleaved even/odd ``copy_`` writes of
+computed values into a fresh destination) to cat form (or stack+flatten for
+interleaved), which is an exact assignment: emits one
+``rope_slice_writes_to_cat`` / ``rope_interleaved_slice_writes_to_stack_flatten``
+event, removes the writes (no ScatterND at export), and the slice-1 diagnostic
+goes silent because neither the slice-write form nor the rotate-half cat form
+(the rewritten cat's operands are the computed rotated halves, not negated
+slices of one base) matches anymore. Declined groups stay in the graph,
+recorded with ``rope_slice_write_recognizer_declined``, and keep their
+diagnostic whenever the detector counts them.
 """
 
 from __future__ import annotations
@@ -61,6 +74,9 @@ ROPE_RULE = "rope_rotate_half_idiom_unlowered"
 DIAGNOSTIC_RULES = (EAGER_RULE, RMSNORM_RULE, ROPE_RULE)
 RMSNORM_REWRITE_RULE = "decomposed_rmsnorm_to_fused_rms_norm"
 RMSNORM_DECLINE_RULE = "rmsnorm_recognizer_declined"
+ROPE_REWRITE_RULE = "rope_slice_writes_to_cat"
+ROPE_INTERLEAVED_RULE = "rope_interleaved_slice_writes_to_stack_flatten"
+ROPE_DECLINE_RULE = "rope_slice_write_recognizer_declined"
 
 
 def _struct_only_config(frontend: Literal["auto", "fx", "export"] = "auto") -> SimplificationConfig:
@@ -979,35 +995,58 @@ def test_rope_rotate_half_cat_emits_diagnostic() -> None:
             assert torch.allclose(model(x, cos, sin), gm(x, cos, sin), atol=1e-6)
 
 
-def test_rope_paired_slice_writes_emit_diagnostic() -> None:
+def test_rope_paired_slice_writes_rewritten_to_cat() -> None:
+    """Slice 2b: paired half slice-writes become one cat; writes removed.
+
+    Failing-first pins: the raw ingested graph counts ``(0, 1)`` (slice-write
+    present) and simplify rewrites it -- afterwards no ``copy_`` nodes remain,
+    outputs are bitwise equal (exact assignment semantics), and the detector
+    counts ``(0, 0)``: neither the slice-write form nor the rotate-half cat
+    form (whose operands are negated/plain slices of one base, unlike the
+    computed rotated halves this cat joins) matches, so no diagnostic fires.
+    """
+    from markat.frontend.ingest import ingest_model
+
     torch.manual_seed(1326)
     model = _RoPESliceWrites().eval()
+    x = torch.randn(2, 4, 8, 16)
+    cos = torch.randn_like(x)
+    sin = torch.randn_like(x)
+    raw = ingest_model(model, example_inputs=(x, cos, sin), frontend="export")
+    assert _count_rope_idioms(list(raw.graph.nodes)) == (0, 1)
+    assert any("copy_" in str(node.target) for node in raw.graph.nodes)
+    for frontend in ("auto", "export"):
+        gm, report = markat.simplify(
+            model, example_inputs=(x, cos, sin), config=_struct_only_config(frontend=frontend)
+        )
+        assert len(_by_rule(report, ROPE_REWRITE_RULE)) == 1, frontend
+        assert _by_rule(report, ROPE_RULE) == [], frontend
+        assert _by_rule(report, ROPE_DECLINE_RULE) == [], frontend
+        assert not any("copy_" in str(node.target) for node in gm.graph.nodes), frontend
+        assert _count_rope_idioms(list(gm.graph.nodes)) == (0, 0), frontend
+        with torch.no_grad():
+            assert torch.equal(model(x, cos, sin), gm(x, cos, sin)), frontend
+
+
+def test_rope_interleaved_slice_writes_rewritten_to_stack_flatten() -> None:
+    """Slice 2b: interleaved even/odd writes become stack+flatten, exactly."""
+    torch.manual_seed(1327)
+    model = _RoPEInterleavedSliceWrites().eval()
     x = torch.randn(2, 4, 8, 16)
     cos = torch.randn_like(x)
     sin = torch.randn_like(x)
     gm, report = markat.simplify(
         model, example_inputs=(x, cos, sin), config=_struct_only_config(frontend="export")
     )
-    events = _by_rule(report, ROPE_RULE)
-    assert len(events) == 1
-    assert "1 RoPE occurrence(s)" in events[0].description
-    assert "1 paired slice-write" in events[0].description
+    assert len(_by_rule(report, ROPE_INTERLEAVED_RULE)) == 1
+    assert _by_rule(report, ROPE_RULE) == []
+    assert _by_rule(report, ROPE_DECLINE_RULE) == []
+    assert not any("copy_" in str(node.target) for node in gm.graph.nodes)
+    assert any("stack" in str(node.target) for node in gm.graph.nodes)
+    assert any("flatten" in str(node.target) for node in gm.graph.nodes)
+    assert _count_rope_idioms(list(gm.graph.nodes)) == (0, 0)
     with torch.no_grad():
-        assert torch.allclose(model(x, cos, sin), gm(x, cos, sin), atol=1e-6)
-
-
-def test_rope_interleaved_slice_writes_emit_diagnostic() -> None:
-    torch.manual_seed(1327)
-    model = _RoPEInterleavedSliceWrites().eval()
-    x = torch.randn(2, 4, 8, 16)
-    cos = torch.randn_like(x)
-    sin = torch.randn_like(x)
-    _, report = markat.simplify(
-        model, example_inputs=(x, cos, sin), config=_struct_only_config(frontend="export")
-    )
-    events = _by_rule(report, ROPE_RULE)
-    assert len(events) == 1
-    assert "1 RoPE occurrence(s)" in events[0].description
+        assert torch.equal(model(x, cos, sin), gm(x, cos, sin))
 
 
 def test_rope_chunk_spelling_is_not_diagnosed() -> None:
@@ -2192,3 +2231,440 @@ def test_rope_plain_and_whole_tensor_copies_are_not_slice_writes() -> None:
     assert _diagnose_unlowered_idioms(gm) == []
     with torch.no_grad():
         assert torch.allclose(whole(*inputs), gm(*inputs), atol=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# MKT-1329 slice 2b: RoPE slice-write -> cat recognizer (rewrite + declines)
+# ---------------------------------------------------------------------------
+
+
+class _RoPESliceWritesHiFirst(nn.Module):
+    """Paired half writes in reverse graph order (high half written first)."""
+
+    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        out = x.clone()
+        half = x.shape[-1] // 2
+        x1 = x[..., :half]
+        x2 = x[..., half:]
+        out[..., half:] = x2 * cos[..., half:] + x1 * sin[..., half:]
+        out[..., :half] = x1 * cos[..., :half] - x2 * sin[..., :half]
+        return out
+
+
+class _RoPEDoubleSliceWrites(nn.Module):
+    """Two independent paired-write destinations lowered in one graph."""
+
+    def forward(
+        self, x: torch.Tensor, y: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+    ) -> torch.Tensor:
+        half = x.shape[-1] // 2
+        out_x = x.clone()
+        x1, x2 = x[..., :half], x[..., half:]
+        out_x[..., :half] = x1 * cos[..., :half] - x2 * sin[..., :half]
+        out_x[..., half:] = x2 * cos[..., half:] + x1 * sin[..., half:]
+        out_y = y.clone()
+        y1, y2 = y[..., :half], y[..., half:]
+        out_y[..., :half] = y1 * cos[..., :half] - y2 * sin[..., :half]
+        out_y[..., half:] = y2 * cos[..., half:] + y1 * sin[..., half:]
+        return out_x + out_y
+
+
+class _RoPEGappedSliceWrites(nn.Module):
+    """Computed writes leaving a coverage gap in the last dim."""
+
+    def forward(self, x: torch.Tensor, cos: torch.Tensor) -> torch.Tensor:
+        out = x.clone()
+        out[..., :4] = x[..., :4] * cos[..., :4]
+        out[..., 6:] = x[..., 6:] * cos[..., 6:]
+        return out
+
+
+class _RoPEOverlappingSliceWrites(nn.Module):
+    """Computed writes overlapping in the last dim."""
+
+    def forward(self, x: torch.Tensor, cos: torch.Tensor) -> torch.Tensor:
+        out = x.clone()
+        out[..., :10] = x[..., :10] * cos[..., :10]
+        out[..., 8:] = x[..., 8:] * cos[..., 8:]
+        return out
+
+
+class _RoPEThreeSliceWrites(nn.Module):
+    """Three computed writes tiling the last dim in thirds."""
+
+    def forward(self, x: torch.Tensor, cos: torch.Tensor) -> torch.Tensor:
+        out = x.clone()
+        out[..., :4] = x[..., :4] * cos[..., :4]
+        out[..., 4:8] = x[..., 4:8] * cos[..., 4:8]
+        out[..., 8:] = x[..., 8:] * cos[..., 8:]
+        return out
+
+
+class _RoPEAliasedDestSliceWrites(nn.Module):
+    """Paired writes into the input placeholder itself (aliasing destination)."""
+
+    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        half = x.shape[-1] // 2
+        x1, x2 = x[..., :half].clone(), x[..., half:].clone()
+        x[..., :half] = x1 * cos[..., :half] - x2 * sin[..., :half]
+        x[..., half:] = x2 * cos[..., half:] + x1 * sin[..., half:]
+        return x
+
+
+class _RoPEExtraPlainWrite(nn.Module):
+    """Paired computed writes plus a later plain write mutating the destination."""
+
+    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        out = x.clone()
+        half = x.shape[-1] // 2
+        x1, x2 = x[..., :half], x[..., half:]
+        out[..., :half] = x1 * cos[..., :half] - x2 * sin[..., :half]
+        out[..., half:] = x2 * cos[..., half:] + x1 * sin[..., half:]
+        out[..., :2] = x[..., :2]
+        return out
+
+
+class _RoPEInPlaceAfterWrites(nn.Module):
+    """Paired computed writes followed by an in-place add on the destination."""
+
+    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        out = x.clone()
+        half = x.shape[-1] // 2
+        x1, x2 = x[..., :half], x[..., half:]
+        out[..., :half] = x1 * cos[..., :half] - x2 * sin[..., :half]
+        out[..., half:] = x2 * cos[..., half:] + x1 * sin[..., half:]
+        out.add_(1.0)
+        return out
+
+
+class _RoPESharedValueSliceWrites(nn.Module):
+    """First computed value also feeds the second write (not single-use)."""
+
+    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        out = x.clone()
+        half = x.shape[-1] // 2
+        x1, x2 = x[..., :half], x[..., half:]
+        first = x1 * cos[..., :half] - x2 * sin[..., :half]
+        out[..., :half] = first
+        out[..., half:] = x2 * cos[..., half:] + first * sin[..., half:]
+        return out
+
+
+class _RoPEIntermediateReadSliceWrites(nn.Module):
+    """Destination slice read between the writes sees a partial destination."""
+
+    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        out = x.clone()
+        half = x.shape[-1] // 2
+        x1, x2 = x[..., :half], x[..., half:]
+        out[..., :half] = x1 * cos[..., :half] - x2 * sin[..., :half]
+        mid = out[..., :half] * 2.0
+        out[..., half:] = x2 * cos[..., half:] + x1 * sin[..., half:]
+        return out + torch.cat((mid, mid), dim=-1)
+
+
+class _RoPEBroadcastSliceWrites(nn.Module):
+    """First value broadcasts into its slice instead of tiling it exactly.
+
+    Eager/canonicalized form only (the broadcast test below pins the decline
+    on a manual graph: ingest materializes the broadcast as expand+copy_, so
+    the eager form never reaches the recognizer as a computed write).
+    """
+
+    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        out = x.clone()
+        half = x.shape[-1] // 2
+        x1, x2 = x[..., :half], x[..., half:]
+        narrow = x[..., :1] * cos[..., :1] - x[..., 1:2] * sin[..., :1]
+        out[..., :half] = narrow
+        out[..., half:] = x2 * cos[..., half:] + x1 * sin[..., half:]
+        return out
+
+
+class _RoPEDtypeMismatchSliceWrites(nn.Module):
+    """Computed values in float64 written into a float32 destination."""
+
+    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        out = x.clone()
+        half = x.shape[-1] // 2
+        x1, x2 = x[..., :half], x[..., half:]
+        out[..., :half] = x1.double() * cos[..., :half].double() - x2.double() * sin[..., :half].double()
+        out[..., half:] = x2.double() * cos[..., half:].double() + x1.double() * sin[..., half:].double()
+        return out
+
+
+class _RoPEInterleavedOddDim(nn.Module):
+    """Interleaved writes on an odd last dim: even/odd values differ in size."""
+
+    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        out = torch.empty_like(x)
+        out[..., 0::2] = x[..., 0::2] * cos[..., 0::2] - x[..., 0::2] * sin[..., 0::2]
+        out[..., 1::2] = x[..., 1::2] * cos[..., 1::2] + x[..., 1::2] * sin[..., 1::2]
+        return out
+
+
+def _rope_inputs(seed: int, shape: tuple[int, ...] = (2, 4, 8, 16)):
+    torch.manual_seed(seed)
+    x = torch.randn(*shape)
+    return x, torch.randn_like(x), torch.randn_like(x)
+
+
+def _assert_rope_decline(model: nn.Module, inputs: tuple, reason_fragment: str) -> None:
+    gm, report = markat.simplify(
+        model, example_inputs=inputs, config=_struct_only_config(frontend="export")
+    )
+    declines = _by_rule(report, ROPE_DECLINE_RULE)
+    assert len(declines) == 1, [event.rule_name for event in report.rewrites]
+    assert reason_fragment in declines[0].description, declines[0].description
+    assert _by_rule(report, ROPE_REWRITE_RULE) == []
+    assert _by_rule(report, ROPE_INTERLEAVED_RULE) == []
+    assert any("copy_" in str(node.target) for node in gm.graph.nodes)
+    with torch.no_grad():
+        assert torch.equal(model(*[t.clone() for t in inputs]), gm(*inputs))
+
+
+def test_rope_slice_writes_hi_first_rewritten_to_cat() -> None:
+    model = _RoPESliceWritesHiFirst().eval()
+    inputs = _rope_inputs(1501)
+    gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+    assert len(_by_rule(report, ROPE_REWRITE_RULE)) == 1
+    assert not any("copy_" in str(node.target) for node in gm.graph.nodes)
+    with torch.no_grad():
+        assert torch.equal(model(*inputs), gm(*inputs))
+
+
+def test_rope_double_slice_writes_both_rewritten() -> None:
+    torch.manual_seed(1502)
+    model = _RoPEDoubleSliceWrites().eval()
+    x, cos, sin = _rope_inputs(1502)
+    y = torch.randn_like(x)
+    inputs = (x, y, cos, sin)
+    gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config(frontend="export"))
+    assert len(_by_rule(report, ROPE_REWRITE_RULE)) == 2
+    assert not any("copy_" in str(node.target) for node in gm.graph.nodes)
+    with torch.no_grad():
+        assert torch.equal(model(*inputs), gm(*inputs))
+
+
+def test_rope_gap_and_overlap_writes_decline_partition() -> None:
+    x, cos, _sin = _rope_inputs(1503)
+    for model in (_RoPEGappedSliceWrites().eval(), _RoPEOverlappingSliceWrites().eval()):
+        _assert_rope_decline(model, (x, cos), "do not partition")
+
+
+def test_rope_three_writes_decline_exactly_two() -> None:
+    x, cos, _sin = _rope_inputs(1504)
+    _assert_rope_decline(_RoPEThreeSliceWrites().eval(), (x, cos), "exactly 2")
+
+
+def test_rope_aliased_placeholder_dest_declines_fresh() -> None:
+    inputs = _rope_inputs(1505)
+    _assert_rope_decline(_RoPEAliasedDestSliceWrites().eval(), inputs, "fresh")
+
+
+def test_rope_extra_mutations_decline_destination_mutated_elsewhere() -> None:
+    inputs = _rope_inputs(1506)
+    for model in (_RoPEExtraPlainWrite().eval(), _RoPEInPlaceAfterWrites().eval()):
+        _assert_rope_decline(model, inputs, "mutated elsewhere")
+
+
+def test_rope_shared_value_declines_single_use() -> None:
+    _assert_rope_decline(_RoPESharedValueSliceWrites().eval(), _rope_inputs(1507), "single-use")
+
+
+def test_rope_intermediate_read_declines() -> None:
+    _assert_rope_decline(
+        _RoPEIntermediateReadSliceWrites().eval(), _rope_inputs(1508), "before all paired writes"
+    )
+
+
+def test_rope_broadcast_value_declines_shape_tiling() -> None:
+    """Manual pin: a value whose shape cannot tile its slice declines.
+
+    The eager broadcast form (``_RoPEBroadcastSliceWrites``) is materialized
+    by ingest as flatten+expand into the ``copy_``, so it never forms a
+    computed-write group; the recognizer's shape gate is pinned here on a
+    hand-built graph whose first value provably has the wrong last dim.
+    """
+    from markat.structure.specializer import _try_rewrite_rope_slice_writes
+
+    gm = _manual_rope_graph(with_shape_meta=True, first_value_shape=(2, 1))
+    events, declines = _try_rewrite_rope_slice_writes(gm, {})
+    assert events == []
+    assert len(declines) == 1
+    assert "do not tile" in declines[0].description
+
+    # Rank-mismatched value shapes decline on the shape-mismatch gate too.
+    gm = _manual_rope_graph(with_shape_meta=True, first_value_shape=(8,))
+    events, declines = _try_rewrite_rope_slice_writes(gm, {})
+    assert events == []
+    assert len(declines) == 1
+    assert "against destination shape" in declines[0].description
+
+
+def test_rope_dtype_mismatch_value_declines_dtype_proof() -> None:
+    _assert_rope_decline(_RoPEDtypeMismatchSliceWrites().eval(), _rope_inputs(1510), "dtype")
+
+
+def test_rope_interleaved_odd_dim_declines_shape_tiling() -> None:
+    _assert_rope_decline(_RoPEInterleavedOddDim().eval(), _rope_inputs(1511, (2, 4, 8, 15)), "interleave")
+
+
+def test_rope_plain_paired_writes_stay_silent_through_simplify() -> None:
+    """Plain (non-computed) paired writes are not candidates: no events."""
+    torch.manual_seed(1512)
+    model = _RoPEPlainSliceWrites().eval()
+    x = torch.randn(2, 4, 8, 16)
+    gm, report = markat.simplify(model, example_inputs=(x,), config=_struct_only_config(frontend="export"))
+    assert _by_rule(report, ROPE_REWRITE_RULE) == []
+    assert _by_rule(report, ROPE_INTERLEAVED_RULE) == []
+    assert _by_rule(report, ROPE_DECLINE_RULE) == []
+    assert _by_rule(report, ROPE_RULE) == []
+    with torch.no_grad():
+        assert torch.equal(model(x), gm(x))
+
+
+def test_rope_rewritten_graph_exports_without_scatternd() -> None:
+    """Export census pin: rewritten half/interleaved graphs have no ScatterND."""
+    import tempfile
+
+    import onnxruntime as ort
+
+    for model, seed in ((_RoPESliceWrites().eval(), 1513), (_RoPEInterleavedSliceWrites().eval(), 1514)):
+        inputs = _rope_inputs(seed)
+        gm, _report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+        with tempfile.TemporaryDirectory() as tmp:
+            proto, _ = markat.export_onnx(gm, inputs, output_path=f"{tmp}/rope.onnx", verify_ort=False)
+            op_types = [node.op_type for node in proto.graph.node]
+            assert "ScatterND" not in op_types, (type(model).__name__, op_types)
+            assert "Concat" in op_types, op_types
+            sess = ort.InferenceSession(f"{tmp}/rope.onnx", providers=["CPUExecutionProvider"])
+            feed = {
+                sess.get_inputs()[i].name: inputs[i].numpy() for i in range(len(inputs))
+            }
+            ort_out = sess.run(None, feed)[0]
+        with torch.no_grad():
+            max_abs = float((torch.from_numpy(ort_out) - model(*inputs)).abs().max())
+        assert max_abs <= 1e-5, type(model).__name__
+
+
+def _assert_rope_leaf(tensor: torch.Tensor) -> torch.Tensor:
+    """Fake assert consumer: name starts with ``_assert`` (detector convention)."""
+    return tensor
+
+
+def _manual_rope_meta(shape: tuple[int, ...] | None, with_dtype: bool = True) -> dict:
+    meta: dict = {}
+    if shape is not None:
+        meta["markat_shape"] = shape
+    if with_dtype:
+        meta["tensor_meta"] = SimpleNamespace(dtype=torch.float32, shape=shape)
+    return meta
+
+
+def _manual_rope_graph(
+    *,
+    with_shape_meta: bool,
+    with_dtype_meta: bool = True,
+    copy_result_user: bool = False,
+    slice_also_read: bool = False,
+    traced_spelling: bool = False,
+    first_value_shape: tuple[int, ...] | None = None,
+    assert_users: bool = False,
+) -> fx.GraphModule:
+    """Hand-built paired half-write graph for branch pins the eager forms miss."""
+    graph = fx.Graph()
+    x = _fx_placeholder(graph, "x")
+    dest_shape = (2, 16)
+    value_shape = (2, 8)
+    if traced_spelling:
+        dest = _fx_method(graph, "clone", (x,))
+    else:
+        dest = _fx_function(graph, torch.ops.aten.clone.default, (x,))
+    dest.meta.update(_manual_rope_meta(dest_shape if with_shape_meta else None, with_dtype_meta))
+    writes = []
+    for lo in (True, False):
+        if traced_spelling:
+            sl = slice(0, 8) if lo else slice(8, None)
+            dest_slice = _fx_function(graph, operator.getitem, (dest, (Ellipsis, sl)))
+            value_slice = _fx_function(graph, operator.getitem, (x, (Ellipsis, sl)))
+        else:
+            start, end = (0, 8) if lo else (8, 2**63 - 1)
+            dest_slice = _fx_function(graph, torch.ops.aten.slice.Tensor, (dest, -1, start, end))
+            value_slice = _fx_function(graph, torch.ops.aten.slice.Tensor, (x, -1, start, end))
+        dest_slice.meta.update(_manual_rope_meta(value_shape if with_shape_meta else None, with_dtype_meta))
+        if assert_users and lo:
+            _fx_function(graph, _assert_rope_leaf, (dest_slice,))
+        value_fn = operator.mul if traced_spelling else torch.ops.aten.mul.Tensor
+        value = _fx_function(graph, value_fn, (value_slice, value_slice))
+        write_value_shape = first_value_shape if (lo and first_value_shape is not None) else value_shape
+        value.meta.update(_manual_rope_meta(write_value_shape if with_shape_meta else None, with_dtype_meta))
+        if traced_spelling:
+            copy_node = _fx_method(graph, "copy_", (dest_slice, value))
+        else:
+            copy_node = _fx_function(graph, torch.ops.aten.copy_.default, (dest_slice, value))
+        writes.append((dest_slice, copy_node))
+        if assert_users and lo:
+            _fx_function(graph, _assert_rope_leaf, (copy_node,))
+        if slice_also_read and lo:
+            _fx_function(graph, value_fn, (dest_slice, value_slice))
+        if copy_result_user and lo:
+            extra_fn = operator.add if traced_spelling else torch.ops.aten.add.Tensor
+            _fx_function(graph, extra_fn, (copy_node, value))
+    graph.output(dest)
+    gm = fx.GraphModule(nn.Module(), graph)
+    gm.recompile()
+    return gm
+
+
+def test_rope_manual_graph_unknown_shapes_decline() -> None:
+    """Manual pin: dtype-known but shape-unknown groups decline on shape proof."""
+    from markat.structure.specializer import _try_rewrite_rope_slice_writes
+
+    gm = _manual_rope_graph(with_shape_meta=False, with_dtype_meta=True)
+    events, declines = _try_rewrite_rope_slice_writes(gm, {})
+    assert events == []
+    assert len(declines) == 1
+    assert declines[0].rule_name == ROPE_DECLINE_RULE
+    assert "concrete" in declines[0].description
+
+
+def test_rope_manual_graph_copy_result_and_slice_read_decline() -> None:
+    """Manual pins: consumed copy_ results and also-read dest slices decline."""
+    from markat.structure.specializer import _try_rewrite_rope_slice_writes
+
+    gm = _manual_rope_graph(with_shape_meta=True, copy_result_user=True)
+    events, declines = _try_rewrite_rope_slice_writes(gm, {})
+    assert events == []
+    assert len(declines) == 1
+    assert "copy_ result" in declines[0].description
+
+    gm = _manual_rope_graph(with_shape_meta=True, slice_also_read=True)
+    events, declines = _try_rewrite_rope_slice_writes(gm, {})
+    assert events == []
+    assert len(declines) == 1
+    assert "also read" in declines[0].description
+
+
+def test_rope_manual_graph_assert_users_erased_on_rewrite() -> None:
+    """Leaf assert consumers of the copy_/dest-slice are erased with them."""
+    from markat.structure.specializer import _try_rewrite_rope_slice_writes
+
+    gm = _manual_rope_graph(with_shape_meta=True, assert_users=True)
+    events, declines = _try_rewrite_rope_slice_writes(gm, {})
+    assert declines == []
+    assert [event.rule_name for event in events] == [ROPE_REWRITE_RULE]
+    assert not any("copy_" in str(node.target) for node in gm.graph.nodes)
+    assert not any("_assert_rope_leaf" in str(node.target) for node in gm.graph.nodes)
+
+
+def test_rope_manual_traced_spelling_graph_rewrites_to_cat() -> None:
+    """Traced spellings (getitem/call_method) rewrite to an aten cat node."""
+    from markat.structure.specializer import _try_rewrite_rope_slice_writes
+
+    gm = _manual_rope_graph(with_shape_meta=True, traced_spelling=True)
+    events, declines = _try_rewrite_rope_slice_writes(gm, {})
+    assert declines == []
+    assert [event.rule_name for event in events] == [ROPE_REWRITE_RULE]
+    assert not any("copy_" in str(node.target) for node in gm.graph.nodes)
+    assert any("aten.cat" in str(node.target) for node in gm.graph.nodes)
