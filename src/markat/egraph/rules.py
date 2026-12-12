@@ -397,14 +397,17 @@ def _sub_self_preserves_dtype(eg: Any, cid: int, x: int) -> bool:
     x_tag = _known_dtype_tag(eg.classes[x].meta.dtype)
     return result_tag in _FLOAT_DTYPES and result_tag == x_tag
 #: Finite range of the floating dtypes a precomputed constant combination is
-#: materialised in: ``(largest finite value, smallest positive subnormal)``.
-_FLOAT_EXTREMES: dict[str, tuple[float, float]] = {
-    "float16": (65504.0, 5.960464477539063e-08),
-    "bfloat16": (3.3895313892515355e+38, 9.183549615799121e-41),
-    "float32": (3.4028234663852886e+38, 1.401298464324817e-45),
-    "float64": (1.7976931348623157e+308, 4.9406564584124654e-324),
-    "float8_e4m3fn": (448.0, 0.001953125),
-    "float8_e5m2": (57344.0, 1.52587890625e-05),
+#: materialised in: ``(largest finite value, smallest positive subnormal,
+#: smallest positive normal)``. The smallest normal is the subnormal
+#: boundary (MKT-1309): bfloat16 shares float32's exponent range, so its
+#: smallest normal is 2^-126 while its smallest subnormal is 2^-133.
+_FLOAT_EXTREMES: dict[str, tuple[float, float, float]] = {
+    "float16": (65504.0, 5.960464477539063e-08, 6.103515625e-05),
+    "bfloat16": (3.3895313892515355e+38, 9.183549615799121e-41, 1.1754943508222875e-38),
+    "float32": (3.4028234663852886e+38, 1.401298464324817e-45, 1.1754943508222875e-38),
+    "float64": (1.7976931348623157e+308, 4.9406564584124654e-324, 2.2250738585072014e-308),
+    "float8_e4m3fn": (448.0, 0.001953125, 0.015625),
+    "float8_e5m2": (57344.0, 1.52587890625e-05, 6.103515625e-05),
 }
 
 
@@ -421,6 +424,19 @@ def _const_float_tag(primary: Any, fallback: Any) -> str:
 # products, underflows it to zero) changes finite/nonzero results the
 # sequential form preserves, so those combinations are refused. Integer
 # dtypes are ring-exact and unknown dtypes fall back to the float64 checks.
+#
+# Subnormal boundary (MKT-1309): a nonzero product below the dtype's
+# smallest normal is representable only with reduced mantissa bits (e.g.
+# float32 1e-22 * 1e-22 = 1e-44 keeps ~3 bits; sequential eager at x = 1e30
+# differs from the reassociated form by 1.91% relative), so it refuses too.
+# The same applies operand-side: a nonzero operand that is itself
+# subnormal in the target dtype has already been rounded onto the
+# subnormal grid by the sequential form (measured bfloat16: (x * 1e-40) *
+# 1e35 vs x * 1e-5 differ by 9.1% relative at x = 1e20), and an operand
+# beyond the largest finite value materialises as inf sequentially while
+# a normal folded product would bypass that. Both refuse; a product
+# exactly at the smallest normal, and operands at or inside the normal
+# range, still fire.
 def _mul_const_refused(first: float, second: float, tag: str) -> bool:
     product = first * second
     if not math.isfinite(product):
@@ -430,8 +446,16 @@ def _mul_const_refused(first: float, second: float, tag: str) -> bool:
     extremes = _FLOAT_EXTREMES.get(tag)
     if extremes is None:
         return False
-    max_finite, min_subnormal = extremes
-    return abs(product) > max_finite or abs(product) <= min_subnormal * 0.5
+    max_finite, min_subnormal, min_normal = extremes
+    if abs(product) > max_finite or abs(product) <= min_subnormal * 0.5:
+        return True
+    if abs(product) < min_normal:
+        return True
+    for operand in (first, second):
+        magnitude = abs(operand)
+        if magnitude > 0.0 and (magnitude < min_normal or magnitude > max_finite):
+            return True
+    return False
 
 
 def _add_const_refused(first: float, second: float, tag: str) -> bool:
