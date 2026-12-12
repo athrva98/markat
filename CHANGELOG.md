@@ -50,6 +50,26 @@ All notable changes to Markat are documented here. This project follows
   structure in CI with measured parity pins.
 
 ### Fixed
+- MKT-1310: residual-stream rotation no longer dispatches a raw BF16 GEMM on
+  CPU. The Householder writer construction in `rotate_residual_streams`
+  (`q.t() @ ones` and `(...) @ q.t()` in the embedder-parameter dtype) crashed
+  PR #225's windows leg with `STATUS_ILLEGAL_INSTRUCTION` (`0xc000001d`) on
+  hosts without the BF16 ISA — the sibling path PR #113's CPU BF16 emulation
+  did not cover (it lives only in `quantization/ops.py`'s eager
+  HalfPrecisionLinear/Conv forwards). The construction now reuses ops.py's
+  `_emulate_bf16_on_cpu`/`_bf16_round` (rotations already imports ops, so no
+  cycle): on CPU BF16 the operands round to exact BF16 values held in FP32,
+  the contractions run in FP32, and the finished `write` rounds back to BF16
+  before `_fold` (already FP32-floored) consumes it; CUDA BF16 and every
+  other dtype/device keep the native path bit-identical. Pinned in
+  `tests/test_fwht.py`: a dim-512 LayerNorm BF16 fixture whose folded writers
+  equal the FP32-compute-then-round reference bit-for-bit (the native BF16
+  write row 0 is exactly zero where the emulated row is
+  `bf16(9.417533874511719e-06)`, 512 differing entries), and a
+  `TorchDispatchMode` recorder asserting no CPU BF16 matmul-family dispatch
+  during rotation (pre-fix it captured `aten::mv` + `aten::mm`). The dev host
+  has BF16 ISA so the crash itself does not reproduce locally; the pins are
+  behavioral/dispatch-based.
 - MKT-1304: `FidelityMetrics.compute` no longer crashes `simplify()` when the
   simplified output overflows to inf. A non-finite diff made
   `ref_norm / diff_norm` exactly 0.0, so `math.log10` raised
