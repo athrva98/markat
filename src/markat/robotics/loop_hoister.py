@@ -494,13 +494,18 @@ _IMPURE_CONSTANT_NODE_NAMES = frozenset(
         "randn",
         "randint",
         "randperm",
+        "rand_like",
+        "randn_like",
+        "randint_like",
         "empty",
         "empty_like",
+        "new_empty",
         "bernoulli",
         "normal",
         "uniform",
         "normal_",
         "uniform_",
+        "dropout",
     }
 )
 
@@ -524,31 +529,129 @@ _INPLACE_ACTIVATION_NAMES = frozenset({"relu", "leaky_relu", "elu", "celu"})
 
 #: Ops whose result shares storage with their input, so mutating the result
 #: mutates the input. ``clone`` is deliberately absent: it copies storage.
+#: Membership was audited against this torch version's exported spellings
+#: (``aten.<op>.<overload>`` -> short name): ``unbind``/``chunk``/``split``/
+#: ``split_with_sizes`` return tuples consumed via ``getitem``, so the walk
+#: passes getitem -> tuple producer -> tensor arg. ``conj`` exports as
+#: ``aten._conj`` (fx spelling ``conj`` also listed); ``contiguous``/``to``
+#: may return the input itself, so they are included conservatively.
+#: Excluded as always-copying: ``clone``, ``flip``, ``repeat``, ``roll``.
+#: ``_sliced`` is absent from this torch version's aten namespace (the
+#: exported slicing spelling is ``slice.Tensor``, listed as ``slice``).
 _ALIAS_PRESERVING_NODE_NAMES = frozenset(
     {
         "__getitem__",
+        "_assert_tensor_metadata",
+        "_conj",
+        "_to_copy",
         "alias",
         "as_strided",
+        "broadcast_to",
         "chunk",
+        "conj",
+        "contiguous",
         "detach",
+        "diagonal",
         "expand",
         "expand_as",
         "flatten",
         "getitem",
+        "imag",
+        "movedim",
         "narrow",
         "permute",
+        "real",
         "reshape",
+        "resolve_conj",
         "select",
         "slice",
         "split",
         "split_with_sizes",
         "squeeze",
+        "swapaxes",
+        "swapdims",
         "t",
+        "to",
         "transpose",
+        "unbind",
         "unflatten",
+        "unfold",
         "unsqueeze",
         "view",
     }
+)
+
+#: Module types whose forward is a pure function of its inputs and frozen
+#: parameters (never mutates an input argument in eval). Cache tensors fed
+#: to any other ``call_module`` are opaque: the step graph cannot see inside
+#: the module, so its cache arguments are treated as mutated.
+_PURE_STEP_MODULE_TYPES = tuple(
+    module_type
+    for module_type in (
+        getattr(nn, name, None)
+        for name in (
+            "AdaptiveAvgPool1d",
+            "AdaptiveAvgPool2d",
+            "AdaptiveAvgPool3d",
+            "AdaptiveMaxPool1d",
+            "AdaptiveMaxPool2d",
+            "AdaptiveMaxPool3d",
+            "AvgPool1d",
+            "AvgPool2d",
+            "AvgPool3d",
+            "BatchNorm1d",
+            "BatchNorm2d",
+            "BatchNorm3d",
+            "CELU",
+            "ChannelShuffle",
+            "ConstantPad1d",
+            "ConstantPad2d",
+            "ConstantPad3d",
+            "Conv1d",
+            "Conv2d",
+            "Conv3d",
+            "ConvTranspose1d",
+            "ConvTranspose2d",
+            "ConvTranspose3d",
+            "Dropout",
+            "ELU",
+            "Embedding",
+            "Flatten",
+            "GELU",
+            "GroupNorm",
+            "Identity",
+            "LayerNorm",
+            "LeakyReLU",
+            "Linear",
+            "LogSoftmax",
+            "MaxPool1d",
+            "MaxPool2d",
+            "MaxPool3d",
+            "Mish",
+            "MultiheadAttention",
+            "PixelShuffle",
+            "PixelUnshuffle",
+            "ReflectionPad1d",
+            "ReflectionPad2d",
+            "ReflectionPad3d",
+            "ReLU",
+            "ReLU6",
+            "ReplicationPad1d",
+            "ReplicationPad2d",
+            "ReplicationPad3d",
+            "SiLU",
+            "Sigmoid",
+            "Softmax",
+            "Softplus",
+            "Tanh",
+            "Unflatten",
+            "Upsample",
+            "ZeroPad1d",
+            "ZeroPad2d",
+            "ZeroPad3d",
+        )
+    )
+    if isinstance(module_type, type)
 )
 
 
@@ -567,8 +670,25 @@ def _node_target_name(target: Any) -> str:
     return raw.rsplit(".", 1)[-1]
 
 
+def _out_mutated_nodes(node: fx.Node) -> list[fx.Node]:
+    """Nodes written through an ``out=`` keyword argument.
+
+    ``out`` is keyword-only in the ATen schemas (``aten.add.out`` exports
+    with the output tensor in ``kwargs`` and only the inputs positional),
+    so a positional last argument must never be read as the output.
+    """
+    out = node.kwargs.get("out")
+    return [out] if isinstance(out, fx.Node) else []
+
+
 def _is_mutating_function_node(node: fx.Node) -> bool:
-    """Whether a ``call_function``/``call_method`` node mutates its first input."""
+    """Whether a ``call_function``/``call_method`` node mutates an input.
+
+    Covers in-place spellings (``add_`` family, ``setitem``), ``inplace=True``
+    activations, and ``out=`` writes (see ``_out_mutated_nodes``).
+    """
+    if _out_mutated_nodes(node):
+        return True
     name = _node_target_name(node.target)
     if name in _INPLACE_NODE_NAMES:
         return True
@@ -651,17 +771,58 @@ def _constant_tensor_key(
     return (cpu.dtype, tuple(cpu.shape), raw)
 
 
+def _cache_indices_through_alias(
+    root: fx.Node,
+    cache_positions: Mapping[fx.Node, int],
+    modules: Mapping[str, nn.Module],
+) -> set[int]:
+    """Cache positions sharing storage with ``root`` through view ops.
+
+    Walks backwards through alias-preserving ops only; tuple-producing ops
+    (``unbind``/``chunk``/``split``) are reached the same way via their
+    ``getitem`` consumer. A non-view op (``clone``, arithmetic, a pure
+    module) breaks the chain: its result has fresh storage.
+    """
+    found: set[int] = set()
+    seen: set[fx.Node] = set()
+    stack = [root]
+    while stack:
+        current = stack.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        if current in cache_positions:
+            found.add(cache_positions[current])
+            continue
+        if current.op == "placeholder":
+            continue
+        if current.op == "call_module":
+            if (
+                isinstance(modules.get(str(current.target)), nn.Identity)
+                and current.args
+                and isinstance(current.args[0], fx.Node)
+            ):
+                stack.append(current.args[0])
+            continue
+        if (
+            current.op in ("call_function", "call_method")
+            and _node_target_name(current.target) in _ALIAS_PRESERVING_NODE_NAMES
+        ):
+            stack.extend(current.all_input_nodes)
+    return found
+
+
 def _mutated_cache_indices(
     step_gm: fx.GraphModule, varying_count: int, cache_count: int
 ) -> set[int]:
     """Cache positions mutated in place anywhere in the step graph.
 
     A cache placeholder is tainted when a mutating node (an ``add_``-family
-    op, a ``setitem``, an ``inplace=True`` activation, or a module with
-    ``inplace=True``) acts on it directly or through alias-preserving view
-    ops. Mutating a ``clone`` of a cache tensor does not taint it. A
-    placeholder-count mismatch taints every cache position: the boundary
-    cannot be mapped confidently, so nothing may be deduped.
+    op, a ``setitem``, an ``inplace=True`` activation/module, an ``out=``
+    write, or an opaque ``call_module``) acts on it directly or through
+    alias-preserving view ops. Mutating a ``clone`` of a cache tensor does
+    not taint it. A placeholder-count mismatch taints every cache position:
+    the boundary cannot be mapped confidently, so nothing may be deduped.
     """
     placeholders = [n for n in step_gm.graph.nodes if n.op == "placeholder"]
     if len(placeholders) != varying_count + cache_count:
@@ -672,7 +833,7 @@ def _mutated_cache_indices(
     modules = dict(step_gm.named_modules())
     tainted: set[int] = set()
     for node in step_gm.graph.nodes:
-        mutated_arg: fx.Node | None = None
+        mutated_roots: list[fx.Node] = []
         if node.op == "call_module":
             module = modules.get(str(node.target))
             if (
@@ -681,40 +842,76 @@ def _mutated_cache_indices(
                 and node.args
                 and isinstance(node.args[0], fx.Node)
             ):
-                mutated_arg = node.args[0]
-        elif node.op in ("call_function", "call_method") and _is_mutating_function_node(
-            node
-        ):
-            if node.args and isinstance(node.args[0], fx.Node):
-                mutated_arg = node.args[0]
-        if mutated_arg is None:
-            continue
-        seen: set[fx.Node] = set()
-        stack = [mutated_arg]
-        while stack:
-            current = stack.pop()
-            if current in seen:
-                continue
-            seen.add(current)
-            if current in cache_positions:
-                tainted.add(cache_positions[current])
-                continue
-            if current.op == "placeholder":
-                continue
-            if current.op == "call_module":
-                if (
-                    isinstance(modules.get(str(current.target)), nn.Identity)
-                    and current.args
-                    and isinstance(current.args[0], fx.Node)
-                ):
-                    stack.append(current.args[0])
-                continue
-            if (
-                current.op in ("call_function", "call_method")
-                and _node_target_name(current.target) in _ALIAS_PRESERVING_NODE_NAMES
-            ):
-                stack.extend(current.all_input_nodes)
+                mutated_roots = [node.args[0]]
+            elif module is None or not isinstance(module, _PURE_STEP_MODULE_TYPES):
+                # Opaque module: its forward could mutate any tensor argument.
+                mutated_roots = [
+                    arg for arg in node.args if isinstance(arg, fx.Node)
+                ]
+        elif node.op in ("call_function", "call_method"):
+            mutated_roots.extend(_out_mutated_nodes(node))
+            if _is_mutating_function_node(node) and node.args:
+                first = node.args[0]
+                if isinstance(first, fx.Node) and first not in mutated_roots:
+                    mutated_roots.append(first)
+        for root in mutated_roots:
+            tainted.update(_cache_indices_through_alias(root, cache_positions, modules))
     return tainted
+
+
+def _expand_mutation_through_scene_views(
+    scene_gm: fx.GraphModule,
+    scene_outputs: Sequence[Any],
+    mutated: set[int],
+) -> set[int]:
+    """Expand step-side mutation taint across scene outputs sharing storage.
+
+    Two scene outputs alias each other when walking backwards through
+    alias-preserving ops from both producers reaches a common terminal node
+    (e.g. a ``movedim``/``select`` cut that is a view of the ``cos`` cut):
+    mutating the view in the step graph mutates the base tensor returned in
+    the same encoding, so the base copy must keep its own boundary tensor.
+    """
+    if not mutated:
+        return mutated
+    modules = dict(scene_gm.named_modules())
+    terminals_by_output: list[set[fx.Node]] = []
+    for producer in scene_outputs:
+        terminals: set[fx.Node] = set()
+        if isinstance(producer, fx.Node):
+            seen: set[fx.Node] = set()
+            stack = [producer]
+            while stack:
+                current = stack.pop()
+                if current in seen:
+                    continue
+                seen.add(current)
+                if current.op == "call_module" and isinstance(
+                    modules.get(str(current.target)), nn.Identity
+                ):
+                    if current.args and isinstance(current.args[0], fx.Node):
+                        stack.append(current.args[0])
+                    continue
+                if (
+                    current.op in ("call_function", "call_method")
+                    and _node_target_name(current.target)
+                    in _ALIAS_PRESERVING_NODE_NAMES
+                ):
+                    stack.extend(current.all_input_nodes)
+                    continue
+                terminals.add(current)
+        terminals_by_output.append(terminals)
+    expanded = set(mutated)
+    for idx, terminals in enumerate(terminals_by_output):
+        if idx in mutated:
+            continue
+        if any(
+            terminals & terminals_by_output[other]
+            for other in mutated
+            if other != idx
+        ):
+            expanded.add(idx)
+    return expanded
 
 
 def _dedupe_identical_constant_cuts(
@@ -758,6 +955,7 @@ def _dedupe_identical_constant_cuts(
         return all_indices, None
 
     mutated = _mutated_cache_indices(step_gm, varying_count, before)
+    mutated = _expand_mutation_through_scene_views(scene_gm, scene_outputs, mutated)
     survivors: dict[tuple[torch.dtype, tuple[int, ...], bytes], int] = {}
     kept: list[int] = []
     removed_survivor: dict[int, int] = {}

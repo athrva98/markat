@@ -55,7 +55,10 @@ All notable changes to Markat are documented here. This project follows
   exporter schedule derived from them) so the exported scene-cache list
   shrinks consistently. Guards are conservative: input-dependent cuts never
   dedupe on example-value equality alone, non-tensor cuts are untouched, and
-  a constant copy mutated in place in the step graph keeps its own tensor.
+  a constant copy mutated in place in the step graph keeps its own tensor --
+  including mutation through alias views (`unbind`/`movedim`/`chunk`/
+  `broadcast_to`/`_conj` chains), `out=` writes, opaque modules, and
+  scene-side views of the mutated copy.
   Measured on the synthetic duplicate-table fixture (export frontend, folded
   and unfolded producers): boundary 4 -> 3 tensors with exact
   (`torch.equal`) hoisted-vs-joint rollout parity; promoting the surviving

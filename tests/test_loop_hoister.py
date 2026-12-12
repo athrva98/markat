@@ -768,6 +768,231 @@ def test_mutated_cache_indices_follows_views_but_not_clones() -> None:
     # ATen overloads name the operator in ``str``, not ``__name__``.
     assert _node_target_name(torch.ops.aten.add_.Tensor) == "add_"
     assert _node_target_name(torch.ops.aten.cos.default) == "cos"
+    assert _node_target_name(torch.ops.aten.unbind.int) == "unbind"
+    assert _node_target_name(torch.ops.aten.movedim.int) == "movedim"
+    assert _node_target_name(torch.ops.aten._conj.default) == "_conj"
+
+
+def test_mutated_cache_indices_follows_unbind_movedim_and_tuple_views() -> None:
+    # Reviewer traces (MKT-1322 round 1): mutating through
+    # ``cache.unbind(0)[0]`` (aten.unbind.int -> getitem -> aten.add_) and
+    # ``cache.movedim(0, 1)`` (aten.movedim.int) must taint the cache copy,
+    # as must the other tuple-producing views (chunk) and broadcast/conj.
+    graph = fx.Graph()
+    graph.placeholder("act")
+    cached = [graph.placeholder(f"cached_scene_{idx}") for idx in range(5)]
+
+    unbound = graph.call_function(torch.ops.aten.unbind.int, (cached[0], 0))
+    row = graph.call_function(operator.getitem, (unbound, 0))
+    graph.call_function(torch.Tensor.add_, (row, 1.0))
+
+    moved = graph.call_function(torch.ops.aten.movedim.int, (cached[1], 0, 1))
+    reshaped = graph.call_function(torch.reshape, (moved, (-1,)))
+    graph.call_function(torch.Tensor.add_, (reshaped, 1.0))
+
+    chunked = graph.call_function(torch.ops.aten.chunk.default, (cached[2], 2, 0))
+    first_chunk = graph.call_function(operator.getitem, (chunked, 0))
+    graph.call_function(torch.Tensor.add_, (first_chunk, 1.0))
+
+    broadcast = graph.call_function(
+        torch.ops.aten.broadcast_to.default, (cached[3], (2, 4))
+    )
+    graph.call_function(torch.Tensor.add_, (broadcast, 1.0))
+
+    conjugated = graph.call_function(torch.ops.aten._conj.default, (cached[4],))
+    graph.call_function(torch.Tensor.add_, (conjugated, 1.0))
+
+    graph.output((row, reshaped, first_chunk, broadcast, conjugated))
+    gm = fx.GraphModule(nn.Module(), graph)
+    assert _mutated_cache_indices(gm, varying_count=1, cache_count=5) == {0, 1, 2, 3, 4}
+
+
+def test_mutated_cache_indices_detects_out_writes_and_opaque_modules() -> None:
+    class _OpaqueMutator(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            x.add_(1.0)
+            return x
+
+    graph = fx.Graph()
+    act = graph.placeholder("act")
+    cached = [graph.placeholder(f"cached_scene_{idx}") for idx in range(4)]
+
+    # out= keyword on both the torch and exported aten.add.out spellings.
+    graph.call_function(torch.add, (act, act), {"out": cached[0]})
+    graph.call_function(torch.ops.aten.add.out, (act, act), {"out": cached[1]})
+    # An opaque module may mutate any tensor argument it receives.
+    graph.call_module("opaque", (cached[2],))
+    # A known-pure Linear neither mutates its input nor aliases its output.
+    linear_out = graph.call_module("head", (cached[3],))
+    graph.call_function(torch.Tensor.add_, (linear_out, 1.0))
+    graph.output((linear_out,))
+
+    root = nn.Module()
+    root.add_module("opaque", _OpaqueMutator())
+    root.add_module("head", nn.Linear(4, 4))
+    gm = fx.GraphModule(root, graph)
+    assert _mutated_cache_indices(gm, varying_count=1, cache_count=4) == {0, 1, 2}
+
+
+def test_dedupe_does_not_merge_base_of_mutated_scene_view() -> None:
+    # The movedim cut is a scene-side view of the cos_a cut: the step graph
+    # mutates only the moved placeholder, but that storage is the cos_a
+    # tensor returned in the same encoding, so cos_a must not merge with
+    # its identical copy cos_b.
+    root = nn.Module()
+    freqs = torch.tensor([0.1, 0.2, 0.3, 0.4])
+    root.register_buffer("freqs_a", freqs.clone())
+    root.register_buffer("freqs_b", freqs.clone())
+    scene_graph = fx.Graph()
+    cos_a = scene_graph.call_function(
+        torch.cos, (scene_graph.get_attr("freqs_a"),)
+    )
+    cos_b = scene_graph.call_function(
+        torch.cos, (scene_graph.get_attr("freqs_b"),)
+    )
+    moved = scene_graph.call_function(torch.ops.aten.movedim.int, (cos_a, 0, 0))
+    scene_graph.output((cos_a, cos_b, moved))
+    scene_gm = fx.GraphModule(root, scene_graph)
+
+    step_graph = fx.Graph()
+    step_graph.placeholder("act")
+    base = step_graph.placeholder("cached_scene_0")
+    duplicate = step_graph.placeholder("cached_scene_1")
+    moved_ph = step_graph.placeholder("cached_scene_2")
+    step_graph.call_function(torch.Tensor.add_, (moved_ph, 1.0))
+    step_graph.output((base, duplicate, moved_ph))
+    step_gm = fx.GraphModule(nn.Module(), step_graph)
+
+    table = torch.cos(freqs)
+    cache = (table.clone(), table.clone(), table.clone())
+    kept, event = _dedupe_identical_constant_cuts(
+        scene_gm, step_gm, cache, varying_count=1
+    )
+    assert kept == (0, 1, 2)
+    assert event is None
+
+
+class _UnbindMutatedConstantPolicy(nn.Module):
+    """Step mutates one row of a duplicated constant table via unbind."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.scene = nn.Linear(4, 4)
+        freqs = torch.tensor([0.1, 0.2, 0.3, 0.4])
+        self.register_buffer("freqs_a", freqs.clone())
+        self.register_buffer("freqs_b", freqs.clone())
+
+    def forward(
+        self, act: torch.Tensor, t: torch.Tensor, scene: torch.Tensor
+    ) -> torch.Tensor:
+        cos_a = torch.cos(self.freqs_a)
+        cos_b = torch.cos(self.freqs_b)
+        scene_feat = self.scene(scene)
+        row = cos_a.unbind(0)[0]
+        row.add_(t[0])
+        return act + cos_a + cos_b + row + scene_feat + t.unsqueeze(1)
+
+
+class _MovedimMutatedConstantPolicy(nn.Module):
+    """Step mutates a movedim view of a duplicated constant table."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.scene = nn.Linear(4, 4)
+        freqs = torch.tensor([[0.1, 0.2, 0.3, 0.4]])
+        self.register_buffer("freqs_a", freqs.clone())
+        self.register_buffer("freqs_b", freqs.clone())
+
+    def forward(
+        self, act: torch.Tensor, t: torch.Tensor, scene: torch.Tensor
+    ) -> torch.Tensor:
+        cos_a = torch.cos(self.freqs_a)
+        cos_b = torch.cos(self.freqs_b)
+        scene_feat = self.scene(scene)
+        moved = cos_a.movedim(0, 1)
+        moved.add_(t[0])
+        return act + cos_a + cos_b + moved.reshape(1, 4) + scene_feat + t.unsqueeze(1)
+
+
+@pytest.mark.parametrize(
+    "policy_cls", [_UnbindMutatedConstantPolicy, _MovedimMutatedConstantPolicy]
+)
+def test_hoist_does_not_dedupe_view_mutated_constant_cuts(
+    policy_cls: type[nn.Module],
+) -> None:
+    torch.manual_seed(1322)
+    policy = policy_cls().eval()
+    act = torch.randn(2, 4)
+    t = torch.full((2,), 0.25)
+    scene = torch.randn(2, 4)
+    rollout, report = hoist_loop_invariant_conditioning(
+        policy,
+        example_step_inputs=(act, t, scene),
+        varying_inputs=(0, 1),
+        num_steps=3,
+        config=_constant_cut_config(folded=False),
+    )
+
+    # The mutated view (row/moved) and both identical cos tables plus the
+    # scene feature cross the boundary: nothing may collapse, because the
+    # step mutation reaches the cos_a storage through the view. With
+    # folding disabled the scene producers are fresh tensors per encoding,
+    # so the single-step output still matches the joint model exactly.
+    assert report.boundary_cache_tensors_before == 4
+    assert report.boundary_cache_tensors_after == 4
+    assert report.boundary_dedupe is None
+    mutated = _mutated_cache_indices(
+        rollout.denoise_step, varying_count=2, cache_count=4
+    )
+    assert len(mutated) == 1
+    with torch.no_grad():
+        hoisted_single = rollout.forward_single_step(
+            act.clone(), t.clone(), scene.clone()
+        )
+        joint_single = policy(act.clone(), t.clone(), scene.clone())
+    assert torch.equal(hoisted_single, joint_single)
+
+
+class _OutMutatedConstantPolicy(nn.Module):
+    """Step writes ``act + cos_b`` into the cos_a cache tensor via ``out=``."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.scene = nn.Linear(4, 4)
+        freqs = torch.tensor([[0.1, 0.2, 0.3, 0.4], [0.5, 0.6, 0.7, 0.8]])
+        self.register_buffer("freqs_a", freqs.clone())
+        self.register_buffer("freqs_b", freqs.clone())
+
+    def forward(
+        self, act: torch.Tensor, t: torch.Tensor, scene: torch.Tensor
+    ) -> torch.Tensor:
+        cos_a = torch.cos(self.freqs_a)
+        cos_b = torch.cos(self.freqs_b)
+        scene_feat = self.scene(scene)
+        torch.add(act, cos_b, out=cos_a)
+        return cos_a + cos_b + scene_feat + t.unsqueeze(1)
+
+
+def test_hoist_does_not_dedupe_out_written_constant_cut() -> None:
+    torch.manual_seed(1322)
+    policy = _OutMutatedConstantPolicy().eval()
+    act = torch.randn(2, 4)
+    t = torch.full((2,), 0.25)
+    scene = torch.randn(2, 4)
+    rollout, report = hoist_loop_invariant_conditioning(
+        policy,
+        example_step_inputs=(act, t, scene),
+        varying_inputs=(0, 1),
+        num_steps=3,
+        config=_constant_cut_config(folded=True),
+    )
+    assert report.boundary_cache_tensors_before == 3
+    assert report.boundary_cache_tensors_after == 3
+    assert report.boundary_dedupe is None
+    mutated = _mutated_cache_indices(
+        rollout.denoise_step, varying_count=2, cache_count=3
+    )
+    assert len(mutated) == 1
 
 
 def test_dedupe_helper_skips_non_tensor_and_arity_mismatch() -> None:
