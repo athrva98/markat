@@ -877,6 +877,7 @@ pub fn canonical_slot_class(eg: &mut EGraph, base: usize, layout: &Layout) -> Op
     }
     let base_meta = eg.meta(base_root).clone();
     let meta = ClassMeta {
+        conflict: None,
         shape: Some(dims_of(&layout.shape)),
         dtype: base_meta.dtype,
         is_const: base_meta.is_const,
@@ -992,6 +993,7 @@ fn apply_layout_pushdown(
         let main_meta = eg.meta(main_root).clone();
         if !binary {
             let meta = ClassMeta {
+                conflict: None,
                 shape: Some(dims_of(&moved.shape)),
                 dtype: main_meta.dtype,
                 is_const: main_meta.is_const,
@@ -1018,6 +1020,7 @@ fn apply_layout_pushdown(
             vec![adjusted, moved_cid]
         };
         let meta = ClassMeta {
+            conflict: None,
             shape: moved_shape,
             dtype: main_meta.dtype,
             is_const: main_meta.is_const && other_meta.is_const,
@@ -1133,6 +1136,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                 && sub_self_preserves_dtype(eg, cid, x)
             {
                 let meta = ClassMeta {
+                    conflict: None,
                     shape: Some(Vec::new()),
                     dtype: None,
                     is_const: true,
@@ -1208,6 +1212,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                 "mul",
                 vec![y, z],
                 ClassMeta {
+                    conflict: None,
                     shape: comb_shape,
                     dtype: my.dtype,
                     is_const: true,
@@ -1245,6 +1250,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
             let one = eg.add(
                 ENode::new("scalar", Vec::new(), vec![Attr::float(1.0)]),
                 Some(ClassMeta {
+                    conflict: None,
                     shape: Some(Vec::new()),
                     dtype: None,
                     is_const: true,
@@ -1258,6 +1264,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                 "div",
                 vec![one, y],
                 ClassMeta {
+                    conflict: None,
                     shape: my.shape,
                     dtype: my.dtype,
                     is_const: true,
@@ -1297,6 +1304,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     "mul",
                     vec![z, y],
                     ClassMeta {
+                        conflict: None,
                         shape: Some(weight_shape),
                         dtype: mw.dtype,
                         is_const: true,
@@ -1314,6 +1322,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                         vec![y],
                         vec![tuple_attr_dims(vec![channel[0].clone(), Dim::Int(1)])],
                         ClassMeta {
+                            conflict: None,
                             shape: Some(vec![channel[0].clone(), Dim::Int(1)]),
                             dtype: ms.dtype,
                             is_const: true,
@@ -1326,6 +1335,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                         "mul",
                         vec![s_col, z],
                         ClassMeta {
+                            conflict: None,
                             shape: Some(weight_shape),
                             dtype: mw.dtype,
                             is_const: true,
@@ -1359,6 +1369,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     "matmul",
                     vec![y, z],
                     ClassMeta {
+                        conflict: None,
                         shape: Some(vec![sy[0].clone(), sz[1].clone()]),
                         dtype: my.dtype.clone(),
                         is_const: my.is_const && mz.is_const,
@@ -1407,6 +1418,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     "matmul",
                     vec![y, z],
                     ClassMeta {
+                        conflict: None,
                         shape: Some(yz_shape),
                         dtype: my.dtype.clone(),
                         is_const: my.is_const && mz.is_const,
@@ -1439,6 +1451,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     "matmul",
                     vec![x, y],
                     ClassMeta {
+                        conflict: None,
                         shape: Some(xy_shape),
                         dtype: mx.dtype.clone(),
                         is_const: mx.is_const && my.is_const,
@@ -1485,6 +1498,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     "matmul",
                     vec![x, y],
                     ClassMeta {
+                        conflict: None,
                         shape: Some(xy_shape),
                         dtype: mx.dtype.clone(),
                         is_const: mx.is_const && my.is_const,
@@ -1527,6 +1541,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                 "matmul",
                 vec![y, z],
                 ClassMeta {
+                    conflict: None,
                     shape: Some(vec![sa[0].clone(), sb[1].clone()]),
                     dtype: ma.dtype.clone(),
                     is_const: ma.is_const && mb.is_const,
@@ -1539,6 +1554,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                 "matmul",
                 vec![x, ab],
                 ClassMeta {
+                    conflict: None,
                     shape: cid_shape,
                     dtype: mx.dtype.clone(),
                     is_const: false,
@@ -1552,6 +1568,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                 vec![w],
                 vec![tuple_attr_dims(vec![Dim::Int(1), sb1[0].clone()])],
                 ClassMeta {
+                    conflict: None,
                     shape: Some(vec![Dim::Int(1), sb1[0].clone()]),
                     dtype: mb1.dtype.clone(),
                     is_const: mb1.is_const,
@@ -1564,6 +1581,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                 "matmul",
                 vec![b1_2d, z],
                 ClassMeta {
+                    conflict: None,
                     shape: Some(vec![Dim::Int(1), sb[1].clone()]),
                     dtype: mb1.dtype.clone(),
                     is_const: mb1.is_const && mb.is_const,
@@ -1577,6 +1595,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                 vec![b_prod_2d],
                 vec![tuple_attr_dims(vec![sb[1].clone()])],
                 ClassMeta {
+                    conflict: None,
                     shape: Some(vec![sb[1].clone()]),
                     dtype: mb1.dtype.clone(),
                     is_const: mb1.is_const && mb.is_const,
@@ -1605,6 +1624,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                         "add",
                         vec![y, z],
                         ClassMeta {
+                            conflict: None,
                             shape: Some(shape.clone()),
                             dtype: ma.dtype.clone(),
                             is_const: ma.is_const && mb.is_const,
@@ -1637,6 +1657,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                         "add",
                         vec![y, z],
                         ClassMeta {
+                            conflict: None,
                             shape: Some(shape.clone()),
                             dtype: ma.dtype.clone(),
                             is_const: ma.is_const && mb.is_const,
@@ -1649,6 +1670,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                         "matmul",
                         vec![x, apb],
                         ClassMeta {
+                            conflict: None,
                             shape: cid_shape,
                             dtype: ma.dtype.clone(),
                             is_const: false,
@@ -1693,6 +1715,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                 "add",
                 vec![y, z],
                 ClassMeta {
+                    conflict: None,
                     shape: Some(weight_shape),
                     dtype: ma.dtype.clone(),
                     is_const: ma.is_const && mb.is_const,
@@ -1705,6 +1728,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                 "add",
                 vec![w, b2],
                 ClassMeta {
+                    conflict: None,
                     shape: bias_shape,
                     dtype: mb1.dtype.clone(),
                     is_const: mb1.is_const && mb2.is_const,
@@ -1717,6 +1741,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                 "matmul",
                 vec![x, apb],
                 ClassMeta {
+                    conflict: None,
                     shape: cid_shape,
                     dtype: ma.dtype.clone(),
                     is_const: false,
@@ -1754,6 +1779,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                 "add",
                 vec![y, z],
                 ClassMeta {
+                    conflict: None,
                     shape: Some(comb_shape),
                     dtype: my.dtype.clone(),
                     is_const: true,
@@ -1990,6 +2016,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     vec![y],
                     vec![Attr::Int(ndim - 2), Attr::Int(ndim - 1)],
                     ClassMeta {
+                        conflict: None,
                         shape: Some(ty_shape),
                         dtype: my.dtype.clone(),
                         is_const: my.is_const,
@@ -2003,6 +2030,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     vec![x],
                     vec![Attr::Int(ndim - 2), Attr::Int(ndim - 1)],
                     ClassMeta {
+                        conflict: None,
                         shape: Some(tx_shape),
                         dtype: mx.dtype.clone(),
                         is_const: mx.is_const,
@@ -2062,6 +2090,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                 "matmul",
                 vec![x, wx],
                 ClassMeta {
+                    conflict: None,
                     shape: Some(out_shape.clone()),
                     dtype: mx.dtype.clone(),
                     is_const: mx.is_const && mwx.is_const,
@@ -2074,6 +2103,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                 "matmul",
                 vec![y, wy],
                 ClassMeta {
+                    conflict: None,
                     shape: Some(out_shape),
                     dtype: my.dtype.clone(),
                     is_const: my.is_const && mwy.is_const,
@@ -2113,6 +2143,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                 vec![x, y],
                 vec![Attr::Int((sx.len() - 1) as i64)],
                 ClassMeta {
+                    conflict: None,
                     shape: Some(cat_shape),
                     dtype: mx.dtype.clone(),
                     is_const: mx.is_const && my.is_const,
@@ -2126,6 +2157,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                 vec![wx, wy],
                 vec![Attr::Int(0)],
                 ClassMeta {
+                    conflict: None,
                     shape: Some(dims_of(&[swx[0] + swy[0], swx[1]])),
                     dtype: mwx.dtype.clone(),
                     is_const: mwx.is_const && mwy.is_const,
@@ -2176,6 +2208,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                 vec![w1, w2],
                 vec![Attr::Int(1)],
                 ClassMeta {
+                    conflict: None,
                     shape: Some(dims_of(&[sw1[0], sw1[1] + sw2[1]])),
                     dtype: mw1.dtype.clone(),
                     is_const: mw1.is_const && mw2.is_const,
@@ -2223,6 +2256,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                 vec![w],
                 vec![Attr::Int(1), Attr::Int(start), Attr::Int(end), Attr::Int(0)],
                 ClassMeta {
+                    conflict: None,
                     shape: Some(dims_of(&[sw[0], end - start])),
                     dtype: mw.dtype.clone(),
                     is_const: mw.is_const,
@@ -2235,6 +2269,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                 "matmul",
                 vec![x, sliced],
                 ClassMeta {
+                    conflict: None,
                     shape: cid_meta.shape,
                     dtype: mx.dtype.clone(),
                     is_const: false,
@@ -2312,6 +2347,7 @@ fn conv1x1_to_matmul(eg: &mut EGraph, cid: usize, subst: &Subst, biased: bool) -
         vec![x],
         vec![tuple_attr_dims(dims_of(&[batch, channels, spatial]))],
         ClassMeta {
+            conflict: None,
             shape: Some(dims_of(&[batch, channels, spatial])),
             dtype: mx.dtype.clone(),
             is_const: mx.is_const,
@@ -2325,6 +2361,7 @@ fn conv1x1_to_matmul(eg: &mut EGraph, cid: usize, subst: &Subst, biased: bool) -
         vec![x_rows],
         vec![Attr::Int(1), Attr::Int(2)],
         ClassMeta {
+            conflict: None,
             shape: Some(dims_of(&[batch, spatial, channels])),
             dtype: mx.dtype.clone(),
             is_const: mx.is_const,
@@ -2338,6 +2375,7 @@ fn conv1x1_to_matmul(eg: &mut EGraph, cid: usize, subst: &Subst, biased: bool) -
         vec![w],
         vec![tuple_attr_dims(dims_of(&[out_channels, in_channels]))],
         ClassMeta {
+            conflict: None,
             shape: Some(dims_of(&[out_channels, in_channels])),
             dtype: mw.dtype.clone(),
             is_const: mw.is_const,
@@ -2351,6 +2389,7 @@ fn conv1x1_to_matmul(eg: &mut EGraph, cid: usize, subst: &Subst, biased: bool) -
         vec![w_rows],
         vec![Attr::Int(0), Attr::Int(1)],
         ClassMeta {
+            conflict: None,
             shape: Some(dims_of(&[in_channels, out_channels])),
             dtype: mw.dtype.clone(),
             is_const: mw.is_const,
@@ -2363,6 +2402,7 @@ fn conv1x1_to_matmul(eg: &mut EGraph, cid: usize, subst: &Subst, biased: bool) -
         "matmul",
         vec![x_t, w_t],
         ClassMeta {
+            conflict: None,
             shape: Some(dims_of(&[batch, spatial, out_channels])),
             dtype: mx.dtype.clone(),
             is_const: combined_const,
@@ -2378,6 +2418,7 @@ fn conv1x1_to_matmul(eg: &mut EGraph, cid: usize, subst: &Subst, biased: bool) -
             "add",
             vec![mm, bias],
             ClassMeta {
+                conflict: None,
                 shape: Some(dims_of(&[batch, spatial, out_channels])),
                 dtype: mx.dtype.clone(),
                 is_const: combined_const,
@@ -2397,6 +2438,7 @@ fn conv1x1_to_matmul(eg: &mut EGraph, cid: usize, subst: &Subst, biased: bool) -
             out_channels,
         ]))],
         ClassMeta {
+            conflict: None,
             shape: Some(dims_of(&[batch, height, width, out_channels])),
             dtype: mx.dtype.clone(),
             is_const: combined_const,
@@ -2410,6 +2452,7 @@ fn conv1x1_to_matmul(eg: &mut EGraph, cid: usize, subst: &Subst, biased: bool) -
         vec![shaped],
         vec![tuple_attr(vec![0, 3, 1, 2])],
         ClassMeta {
+            conflict: None,
             shape: cid_meta.shape,
             dtype: cid_meta.dtype,
             is_const: cid_meta.is_const,

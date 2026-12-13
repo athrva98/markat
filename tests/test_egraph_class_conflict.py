@@ -1,0 +1,292 @@
+"""MKT-1381 slice 1 (#331): dtype/shape conflict lattice on ClassMeta.
+
+``ClassMeta.merge_from`` used to be first-wins: merging a float32 class
+with an int64 class (or a ``(2, 3)`` class with a ``(4, 3)`` class)
+silently discarded the later dtype/shape, so the merged class claimed a
+single concrete contract it did not have -- the merge-time twin of the
+#316 extraction flip MKT-1368 guards at splice. These tests pin:
+
+* conflicting concrete dtypes (and shapes) poison the merged class with
+  a recorded reason, on every merge path (``merge``, hashcons ``add``,
+  a dtype-blind custom rule under ``saturate``, and congruence
+  ``rebuild``), in both engines;
+* the poison is monotone: once poisoned, a class stays poisoned through
+  later merges and rebuilds;
+* benign joins are unchanged: unknown + concrete adopts the concrete
+  value in either order, and agreeing concrete values stay clean;
+* extraction composes with the MKT-1368 guard: a sink whose extracted
+  subtree contains a dtype-poisoned class is declined with a diagnostic
+  naming the conflict, while a clean sibling sink still rewrites;
+* shape conflicts are recorded with their reason but do not decline
+  extraction (shape stamps at current producers are provenance-
+  inconsistent -- measured on the corpus, see ``ClassMeta.conflict``).
+"""
+
+from __future__ import annotations
+
+import operator
+
+import pytest
+import torch
+import torch.fx as fx
+
+from markat.egraph import _rs_bridge
+from markat.egraph._rs_bridge import make_egraph
+from markat.egraph.core import ClassMeta, EGraph, ENode, PatOp, PatVar, RewriteRule
+from markat.egraph import pass_runner
+from markat.egraph.pass_runner import AlgebraicConfig, HardwareProfile, run_egraph_simplification
+
+HAVE_RS = _rs_bridge.rust_extension_available()
+ENGINES = ["python"] + (["rust"] if HAVE_RS else [])
+
+
+def _set_engine(monkeypatch: pytest.MonkeyPatch, engine: str):
+    monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
+    monkeypatch.setenv("MARKAT_EGRAPH", engine)
+    return make_egraph()
+
+
+def _meta_of(eg, cid):
+    return eg.classes[eg.find(cid)].meta
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_dtype_conflict_poisons_merged_class(engine, monkeypatch) -> None:
+    eg = _set_engine(monkeypatch, engine)
+    a = eg.add(ENode("leaf", (), ("fa",)), ClassMeta(shape=(4,), dtype=torch.float32))
+    b = eg.add(ENode("leaf", (), ("ib",)), ClassMeta(shape=(4,), dtype=torch.int64))
+    eg.merge(a, b)
+    meta = _meta_of(eg, a)
+    assert meta.conflict is not None
+    assert "dtype" in meta.conflict
+    assert "float32" in meta.conflict
+    assert "int64" in meta.conflict
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_dtype_conflict_poisons_via_hashcons_add(engine, monkeypatch) -> None:
+    eg = _set_engine(monkeypatch, engine)
+    node = ENode("leaf", (), ("x",))
+    a = eg.add(node, ClassMeta(shape=(4,), dtype=torch.float32))
+    again = eg.add(node, ClassMeta(shape=(4,), dtype=torch.int64))
+    assert eg.find(again) == eg.find(a)
+    meta = _meta_of(eg, a)
+    assert meta.conflict is not None
+    assert "float32" in meta.conflict and "int64" in meta.conflict
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_dtype_conflict_via_dtype_blind_rule(engine, monkeypatch) -> None:
+    """A rule that merges an int64 class into a float32 class poisons it
+    at merge time (the #316 class, caught by the lattice)."""
+
+    eg = _set_engine(monkeypatch, engine)
+    x = eg.add(ENode("leaf", (), ("x",)), ClassMeta(shape=(4,), dtype=torch.float32))
+    c = eg.add(
+        ENode("scalar", (), (2,)),
+        ClassMeta(shape=(), dtype=torch.int64, is_const=True, scalar_val=2),
+    )
+    matched = eg.add(ENode("mul", (x, c)), ClassMeta(shape=(4,), dtype=torch.float32))
+
+    def _blind(egraph, cid, subst):
+        other = egraph.add(
+            ENode("leaf", (), ("blind_int",)),
+            ClassMeta(shape=(4,), dtype=torch.int64),
+        )
+        return egraph.merge(cid, other)
+
+    rule = RewriteRule(
+        "blind_dtype_merge",
+        PatOp("mul", (PatVar("x"), PatVar("c"))),
+        _blind,
+    )
+    eg.saturate([rule])
+    meta = _meta_of(eg, matched)
+    assert meta.conflict is not None
+    assert "float32" in meta.conflict and "int64" in meta.conflict
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_shape_conflict_poisons_merged_class(engine, monkeypatch) -> None:
+    eg = _set_engine(monkeypatch, engine)
+    a = eg.add(ENode("leaf", (), ("a",)), ClassMeta(shape=(2, 3), dtype=torch.float32))
+    b = eg.add(ENode("leaf", (), ("b",)), ClassMeta(shape=(4, 3), dtype=torch.float32))
+    eg.merge(a, b)
+    meta = _meta_of(eg, a)
+    assert meta.conflict is not None
+    assert "shape" in meta.conflict
+    assert "(2, 3)" in meta.conflict
+    assert "(4, 3)" in meta.conflict
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_benign_joins_stay_clean(engine, monkeypatch) -> None:
+    eg = _set_engine(monkeypatch, engine)
+    # unknown + concrete adopts concrete (both orders), agreeing concrete
+    # values merge clean -- the pre-lattice behaviour, pinned.
+    cases = [
+        (None, torch.float32, torch.float32),
+        (torch.float32, None, torch.float32),
+        (torch.float32, torch.float32, torch.float32),
+    ]
+    for idx, (da, db, expected) in enumerate(cases):
+        a = eg.add(ENode("leaf", (), (f"a{idx}",)), ClassMeta(shape=(4,), dtype=da))
+        b = eg.add(ENode("leaf", (), (f"b{idx}",)), ClassMeta(shape=(4,), dtype=db))
+        eg.merge(a, b)
+        meta = _meta_of(eg, a)
+        assert meta.conflict is None, (da, db, meta.conflict)
+        assert meta.dtype == expected
+    # shape unknown + concrete, and all-unknown dtype.
+    a = eg.add(ENode("leaf", (), ("sa",)), ClassMeta(dtype=torch.float32))
+    b = eg.add(ENode("leaf", (), ("sb",)), ClassMeta(shape=(4,), dtype=torch.float32))
+    eg.merge(a, b)
+    meta = _meta_of(eg, a)
+    assert meta.conflict is None
+    assert meta.shape == (4,)
+    c = eg.add(ENode("leaf", (), ("na",)), ClassMeta(shape=(4,)))
+    d = eg.add(ENode("leaf", (), ("nb",)), ClassMeta(shape=(4,)))
+    eg.merge(c, d)
+    meta = _meta_of(eg, c)
+    assert meta.conflict is None
+    assert meta.dtype is None
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_poison_is_monotone_through_merge_and_rebuild(engine, monkeypatch) -> None:
+    eg = _set_engine(monkeypatch, engine)
+    a = eg.add(ENode("leaf", (), ("fa",)), ClassMeta(shape=(4,), dtype=torch.float32))
+    b = eg.add(ENode("leaf", (), ("ib",)), ClassMeta(shape=(4,), dtype=torch.int64))
+    pa = eg.add(ENode("add", (a, a)), ClassMeta(shape=(4,), dtype=torch.float32))
+    pb = eg.add(ENode("add", (b, b)), ClassMeta(shape=(4,), dtype=torch.int64))
+    eg.merge(a, b)
+    first_reason = _meta_of(eg, a).conflict
+    assert first_reason is not None
+    eg.rebuild()
+    # Congruence merged the parents; poison reached them via rebuild's
+    # merge path and the original class stayed poisoned.
+    assert _meta_of(eg, a).conflict == first_reason
+    assert _meta_of(eg, pa).conflict is not None
+    assert _meta_of(eg, pa).conflict == _meta_of(eg, pb).conflict
+    # A later clean merge does not clear the poison.
+    c = eg.add(ENode("leaf", (), ("fc",)), ClassMeta(shape=(4,), dtype=torch.float32))
+    eg.merge(a, c)
+    eg.rebuild()
+    assert _meta_of(eg, a).conflict == first_reason
+
+
+def _hand_graph_with_conflicting_duplicate(kind: str) -> fx.GraphModule:
+    """FX graph whose two identical ``mul(pos, 2)`` nodes carry conflicting
+    stamped metas (dtype twin: int64 vs float32; shape twin: (16,) vs
+    (32,)). Lift hashconns them onto one class, so the lattice poisons
+    that class at merge time. A clean float sibling chain still triggers
+    a standard rule so the splice path is reached."""
+    graph = fx.Graph()
+
+    def _meta(node, shape, dtype):
+        node.meta["markat_shape"] = shape
+        node.meta["markat_dtype"] = dtype
+        return node
+
+    pos = _meta(graph.placeholder("pos"), (16,), torch.int64)
+    mul_int = _meta(graph.call_function(operator.mul, (pos, 2)), (16,), torch.int64)
+    if kind == "dtype":
+        _meta(graph.call_function(operator.mul, (pos, 2)), (16,), torch.float32)
+    else:
+        _meta(graph.call_function(operator.mul, (pos, 2)), (32,), torch.int64)
+    fpos = _meta(graph.placeholder("fpos"), (16,), torch.float32)
+    fmul = _meta(graph.call_function(operator.mul, (fpos, 32)), (16,), torch.float32)
+    fmul2 = _meta(graph.call_function(operator.mul, (fmul, 2)), (16,), torch.float32)
+    graph.output((mul_int, fmul2))
+    return fx.GraphModule({}, graph)
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_extraction_declines_dtype_poisoned_sink(engine, monkeypatch) -> None:
+    _set_engine(monkeypatch, engine)
+    # Fixture premise (same hand-stamped liar metas as the MKT-1368 hand
+    # graph): propagate_metadata would overwrite the stamped metas with
+    # inferred ones, erasing the conflict before lift. The invariant
+    # under test is the lattice + splice decline, not propagation.
+    monkeypatch.setattr(
+        pass_runner,
+        "propagate_metadata",
+        lambda gm_, example_inputs=None, dynamic_shapes=None: gm_,
+    )
+    gm = _hand_graph_with_conflicting_duplicate("dtype")
+    events = run_egraph_simplification(
+        gm,
+        config=AlgebraicConfig(enabled=True),
+        hardware=HardwareProfile(),
+        example_inputs=None,
+    )
+    declines = [
+        e for e in events if e.rule_name == "egraph_extraction_declined_class_conflict"
+    ]
+    assert declines, [e.rule_name for e in events]
+    description = declines[0].description
+    assert "dtype" in description
+    assert "float32" in description and "int64" in description
+    # The clean sibling sink still rewrites (mul_const_assoc landed).
+    assert any("mul_const_assoc" in e.rule_name for e in events), [
+        e.rule_name for e in events
+    ]
+    # No dtype-mismatch decline fires for the poisoned sink: the lattice
+    # reason is the diagnostic.
+    assert not any(
+        e.rule_name == "egraph_extraction_declined_dtype_mismatch" for e in events
+    )
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_shape_conflict_recorded_but_extraction_not_declined(engine, monkeypatch) -> None:
+    """Boundary pin (MKT-1381 corpus evidence): a shape-only conflict is
+    recorded on the class but extraction still splices -- shape stamps
+    at current producers are provenance-inconsistent, so shape conflict
+    alone does not break the graph's dtype contract."""
+    _set_engine(monkeypatch, engine)
+    monkeypatch.setattr(
+        pass_runner,
+        "propagate_metadata",
+        lambda gm_, example_inputs=None, dynamic_shapes=None: gm_,
+    )
+    gm = _hand_graph_with_conflicting_duplicate("shape")
+    events = run_egraph_simplification(
+        gm,
+        config=AlgebraicConfig(enabled=True),
+        hardware=HardwareProfile(),
+        example_inputs=None,
+    )
+    assert not any(
+        e.rule_name == "egraph_extraction_declined_class_conflict" for e in events
+    ), [e.rule_name for e in events]
+    # The clean sibling sink still rewrites.
+    assert any("mul_const_assoc" in e.rule_name for e in events), [
+        e.rule_name for e in events
+    ]
+
+
+def test_pure_python_engine_classmeta_lattice_laws() -> None:
+    """Lattice algebra on the reference engine directly: join is
+    commutative on poison (either order poisons with both values named),
+    idempotent (re-merging the same value stays clean/poisoned alike),
+    and absorbing (poison + anything = poison)."""
+    eg = EGraph()
+    a = eg.add(ENode("leaf", (), ("a",)), ClassMeta(dtype=torch.int64))
+    b = eg.add(ENode("leaf", (), ("b",)), ClassMeta(dtype=torch.float32))
+    eg.merge(b, a)  # reversed order
+    conflict = _meta_of(eg, a).conflict
+    assert conflict is not None
+    assert "float32" in conflict and "int64" in conflict
+    # Idempotence: merging an equal-dtype class into a clean class and a
+    # poisoned class into itself changes neither.
+    eg2 = EGraph()
+    x = eg2.add(ENode("leaf", (), ("x",)), ClassMeta(dtype=torch.float32))
+    y = eg2.add(ENode("leaf", (), ("y",)), ClassMeta(dtype=torch.float32))
+    eg2.merge(x, y)
+    assert _meta_of(eg2, x).conflict is None
+    z = eg2.add(ENode("leaf", (), ("z",)), ClassMeta(dtype=torch.int64))
+    eg2.merge(x, z)
+    reason = _meta_of(eg2, x).conflict
+    assert reason is not None
+    eg2.merge(x, x)
+    assert _meta_of(eg2, x).conflict == reason
