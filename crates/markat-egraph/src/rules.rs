@@ -547,6 +547,40 @@ fn div_tensor_const_refused(bounds: ConstBounds, tag: &str) -> bool {
     }
 }
 
+/// Whether a synthesized matmul intermediate must be refused (MKT-1364):
+/// its sound `matmul_const_bounds` bound is non-finite or exceeds the target
+/// dtype maximum, or the whole bound lies below the smallest normal (every
+/// nonzero intermediate element is then subnormal). `None` bounds (runtime or
+/// unsummarised operands) keep the legacy fire. Mirrors
+/// `_matmul_intermediate_refused` in `rules.py`.
+fn matmul_intermediate_refused(bounds: Option<ConstBounds>, tag: &str) -> bool {
+    let Some(bounds) = bounds else {
+        return false;
+    };
+    let (max_finite, min_normal) = match float_extremes(tag) {
+        Some((max_finite, _, min_normal)) => (max_finite, Some(min_normal)),
+        None => (f64::MAX, None),
+    };
+    if !bounds.0.is_finite() || bounds.0 > max_finite {
+        return true;
+    }
+    match min_normal {
+        Some(min_normal) => bounds.0 > 0.0 && bounds.0 < min_normal,
+        None => false,
+    }
+}
+
+/// Whether a synthesized `A + B` branch-merge intermediate is refused when
+/// both summands carry const bounds and their max-magnitude sum crosses the
+/// dtype maximum (MKT-1364). Unknown bounds keep the legacy fire. Mirrors
+/// `_add_intermediate_refused` in `rules.py`.
+fn add_intermediate_refused(first: &ClassMeta, second: &ClassMeta, tag: &str) -> bool {
+    match tensor_bounds_or_none(first, second) {
+        Some(bounds) => add_tensor_const_refused(bounds, tag),
+        None => false,
+    }
+}
+
 /// Inverse-constant cancellation target (`(x + c) - c` / `(x - c) + c` -> `x`).
 ///
 /// Mirrors `_const_cancel` in `rules.py`: integer dtypes only (the Z/2^n ring
@@ -1314,6 +1348,12 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
             let (sy, sz) = (my.shape.as_ref()?, mz.shape.as_ref()?);
             if sy.len() == 2 && sz.len() == 2 && sy[1] == sz[0] {
                 let yz_bounds = matmul_const_bounds(&my, &mz, &sy[1]);
+                if matmul_intermediate_refused(
+                    yz_bounds,
+                    &const_float_tag(&cid_meta.dtype, &my.dtype),
+                ) {
+                    return None;
+                }
                 let yz = add_node(
                     eg,
                     "matmul",
@@ -1353,6 +1393,12 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     return None;
                 }
                 let yz_bounds = matmul_const_bounds(&my, &mz, &sy[sy.len() - 1]);
+                if matmul_intermediate_refused(
+                    yz_bounds,
+                    &const_float_tag(&cid_meta.dtype, &my.dtype),
+                ) {
+                    return None;
+                }
                 let mut yz_shape = sy[..sy.len() - 2].to_vec();
                 yz_shape.push(sy[sy.len() - 2].clone());
                 yz_shape.push(sz[sz.len() - 1].clone());
@@ -1380,6 +1426,12 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
             let (sx, sy, sz) = (mx.shape.as_ref()?, my.shape.as_ref()?, mz.shape.as_ref()?);
             if sx.len() >= 2 && sy.len() == 2 && sz.len() == 2 && sx[sx.len() - 1] == sy[0] {
                 let xy_bounds = matmul_const_bounds(&mx, &my, &sx[sx.len() - 1]);
+                if matmul_intermediate_refused(
+                    xy_bounds,
+                    &const_float_tag(&cid_meta.dtype, &mx.dtype),
+                ) {
+                    return None;
+                }
                 let mut xy_shape = sx[..sx.len() - 1].to_vec();
                 xy_shape.push(sy[1].clone());
                 let xy = add_node(
@@ -1419,6 +1471,12 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     return None;
                 }
                 let xy_bounds = matmul_const_bounds(&mx, &my, &sx[sx.len() - 1]);
+                if matmul_intermediate_refused(
+                    xy_bounds,
+                    &const_float_tag(&cid_meta.dtype, &mx.dtype),
+                ) {
+                    return None;
+                }
                 let mut xy_shape = sx[..sx.len() - 2].to_vec();
                 xy_shape.push(sx[sx.len() - 2].clone());
                 xy_shape.push(sy[sy.len() - 1].clone());
@@ -1455,6 +1513,15 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                 return None;
             }
             let ab_bounds = matmul_const_bounds(&ma, &mb, &sa[1]);
+            let b_prod_bounds = matmul_const_bounds(&mb1, &mb, &sb1[0]);
+            if matmul_intermediate_refused(ab_bounds, &const_float_tag(&cid_meta.dtype, &ma.dtype))
+                || matmul_intermediate_refused(
+                    b_prod_bounds,
+                    &const_float_tag(&cid_meta.dtype, &mb1.dtype),
+                )
+            {
+                return None;
+            }
             let ab = add_node(
                 eg,
                 "matmul",
@@ -1492,7 +1559,6 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     const_bounds: meta_const_bounds(&mb1),
                 },
             );
-            let b_prod_bounds = matmul_const_bounds(&mb1, &mb, &sb1[0]);
             let b_prod_2d = add_node(
                 eg,
                 "matmul",
@@ -1527,6 +1593,13 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
             let cid_meta = meta(eg, cid);
             match ma.shape.as_ref() {
                 Some(shape) if Some(shape) == mb.shape.as_ref() && shape.len() == 2 => {
+                    if add_intermediate_refused(
+                        &ma,
+                        &mb,
+                        &const_float_tag(&cid_meta.dtype, &ma.dtype),
+                    ) {
+                        return None;
+                    }
                     let apb = add_node(
                         eg,
                         "add",
@@ -1552,6 +1625,13 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
             let cid_shape = cid_meta.shape.clone();
             match ma.shape.as_ref() {
                 Some(shape) if Some(shape) == mb.shape.as_ref() && shape.len() == 2 => {
+                    if add_intermediate_refused(
+                        &ma,
+                        &mb,
+                        &const_float_tag(&cid_meta.dtype, &ma.dtype),
+                    ) {
+                        return None;
+                    }
                     let apb = add_node(
                         eg,
                         "add",
@@ -1596,6 +1676,15 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
             };
             let bias_shape = infer_broadcast_shape(&mb1.shape, &mb2.shape);
             if !(shapes_match && bias_shape.is_some()) {
+                return None;
+            }
+            if add_intermediate_refused(&ma, &mb, &const_float_tag(&cid_meta.dtype, &ma.dtype))
+                || add_intermediate_refused(
+                    &mb1,
+                    &mb2,
+                    &const_float_tag(&cid_meta.dtype, &mb1.dtype),
+                )
+            {
                 return None;
             }
             let weight_shape = ma.shape.clone().unwrap();

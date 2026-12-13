@@ -1300,6 +1300,165 @@ def branch_merge_rejects_shape_mismatch(eg: Any) -> None:
     eg.add(ENode("add", (m1, m2)), ClassMeta(shape=(4, 16), dtype=torch.float32))
 
 
+@scenario(["matmul_assoc_right"])
+def matmul_assoc_right_refuses_overflowing_const_intermediate(eg: Any) -> None:
+    # MKT-1364: Y @ Z bound 16 * 1e40 crosses float32 max; both engines refuse.
+    x = _leaf(eg, "x", (4, 8))
+    y = _typed_leaf(
+        eg, "y", (8, 16), torch.float32, const=True, const_bounds=(1e20, 1e20, False)
+    )
+    z = _typed_leaf(
+        eg, "z", (16, 32), torch.float32, const=True, const_bounds=(1e20, 1e20, False)
+    )
+    inner = eg.add(ENode("matmul", (x, y)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+    eg.add(ENode("matmul", (inner, z)), ClassMeta(shape=(4, 32), dtype=torch.float32))
+
+
+@scenario(["matmul_assoc_right"])
+def batched_matmul_assoc_right_refuses_overflowing_const_intermediate(eg: Any) -> None:
+    x = _leaf(eg, "x", (2, 3, 4, 8))
+    y = _typed_leaf(
+        eg, "y", (2, 3, 8, 16), torch.float32, const=True, const_bounds=(1e20, 1e20, False)
+    )
+    z = _typed_leaf(
+        eg, "z", (2, 3, 16, 32), torch.float32, const=True, const_bounds=(1e20, 1e20, False)
+    )
+    inner = eg.add(
+        ENode("matmul", (x, y)), ClassMeta(shape=(2, 3, 4, 16), dtype=torch.float32)
+    )
+    eg.add(ENode("matmul", (inner, z)), ClassMeta(shape=(2, 3, 4, 32), dtype=torch.float32))
+
+
+@scenario(["matmul_assoc_right"])
+def matmul_assoc_right_fires_at_max_finite_bound(eg: Any) -> None:
+    # Boundary: Y @ Z bound 16 * 2.0 * (f32 max / 32) is exactly float32 max.
+    x = _leaf(eg, "x", (4, 8))
+    y = _typed_leaf(
+        eg, "y", (8, 16), torch.float32, const=True, const_bounds=(2.0, 2.0, False)
+    )
+    z_max = 3.4028234663852886e38 / 32.0
+    z = _typed_leaf(
+        eg, "z", (16, 32), torch.float32, const=True, const_bounds=(z_max, z_max, False)
+    )
+    inner = eg.add(ENode("matmul", (x, y)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+    eg.add(ENode("matmul", (inner, z)), ClassMeta(shape=(4, 32), dtype=torch.float32))
+
+
+@scenario(["matmul_assoc_left"])
+def matmul_assoc_left_refuses_overflowing_const_intermediate(eg: Any) -> None:
+    x = _typed_leaf(
+        eg, "x", (4, 8), torch.float32, const=True, const_bounds=(1e20, 1e20, False)
+    )
+    y = _typed_leaf(
+        eg, "y", (8, 16), torch.float32, const=True, const_bounds=(1e20, 1e20, False)
+    )
+    z = _leaf(eg, "z", (16, 32))
+    inner = eg.add(ENode("matmul", (y, z)), ClassMeta(shape=(8, 32), dtype=torch.float32))
+    eg.add(ENode("matmul", (x, inner)), ClassMeta(shape=(4, 32), dtype=torch.float32))
+
+
+@scenario(["affine_matmul_collapse"])
+def affine_collapse_refuses_overflowing_weight_product(eg: Any) -> None:
+    x = _leaf(eg, "x", (4, 8))
+    a = _typed_leaf(
+        eg, "a", (8, 16), torch.float32, const=True, const_bounds=(1e20, 1e20, False)
+    )
+    b = _typed_leaf(
+        eg, "b", (16, 32), torch.float32, const=True, const_bounds=(1e20, 1e20, False)
+    )
+    bias = _typed_leaf(
+        eg, "bias", (16,), torch.float32, const=True, const_bounds=(1.0, 1.0, False)
+    )
+    inner = eg.add(ENode("matmul", (x, a)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+    affine = eg.add(ENode("add", (inner, bias)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+    eg.add(ENode("matmul", (affine, b)), ClassMeta(shape=(4, 32), dtype=torch.float32))
+
+
+@scenario(["affine_matmul_collapse"])
+def affine_collapse_refuses_overflowing_bias_product(eg: Any) -> None:
+    # Only b @ B overflows (A @ B bound is 16); the collapse still refuses.
+    x = _leaf(eg, "x", (4, 8))
+    a = _typed_leaf(
+        eg, "a", (8, 16), torch.float32, const=True, const_bounds=(1e-20, 1e-20, False)
+    )
+    b = _typed_leaf(
+        eg, "b", (16, 32), torch.float32, const=True, const_bounds=(1e20, 1e20, False)
+    )
+    bias = _typed_leaf(
+        eg, "bias", (16,), torch.float32, const=True, const_bounds=(1e20, 1e20, False)
+    )
+    inner = eg.add(ENode("matmul", (x, a)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+    affine = eg.add(ENode("add", (inner, bias)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+    eg.add(ENode("matmul", (affine, b)), ClassMeta(shape=(4, 32), dtype=torch.float32))
+
+
+@scenario(["matmul_branch_merge"])
+def branch_merge_refuses_overflowing_weight_sum(eg: Any) -> None:
+    x = _leaf(eg, "x", (4, 8))
+    a = _typed_leaf(
+        eg, "a", (8, 16), torch.float32, const=True, const_bounds=(2e38, 2e38, False)
+    )
+    b = _typed_leaf(
+        eg, "b", (8, 16), torch.float32, const=True, const_bounds=(2e38, 2e38, False)
+    )
+    m1 = eg.add(ENode("matmul", (x, a)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+    m2 = eg.add(ENode("matmul", (x, b)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+    eg.add(ENode("add", (m1, m2)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+
+
+@scenario(["affine_branch_lora_merge", "double_affine_branch_merge"])
+def affine_merges_refuse_overflowing_weight_sum(eg: Any) -> None:
+    x = _leaf(eg, "x", (4, 8))
+    a = _typed_leaf(
+        eg, "a", (8, 16), torch.float32, const=True, const_bounds=(2e38, 2e38, False)
+    )
+    b = _typed_leaf(
+        eg, "b", (8, 16), torch.float32, const=True, const_bounds=(2e38, 2e38, False)
+    )
+    bias = _typed_leaf(
+        eg, "bias", (16,), torch.float32, const=True, const_bounds=(1.0, 1.0, False)
+    )
+    m1 = eg.add(ENode("matmul", (x, a)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+    affine = eg.add(ENode("add", (m1, bias)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+    m2 = eg.add(ENode("matmul", (x, b)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+    eg.add(ENode("add", (affine, m2)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+
+
+@scenario(["double_affine_branch_merge"])
+def double_affine_refuses_overflowing_bias_sum(eg: Any) -> None:
+    x = _leaf(eg, "x", (4, 8))
+    a = _typed_leaf(
+        eg, "a", (8, 16), torch.float32, const=True, const_bounds=(0.5, 0.25, False)
+    )
+    b = _typed_leaf(
+        eg, "b", (8, 16), torch.float32, const=True, const_bounds=(0.5, 0.25, False)
+    )
+    b1 = _typed_leaf(
+        eg, "b1", (16,), torch.float32, const=True, const_bounds=(2e38, 2e38, False)
+    )
+    b2 = _typed_leaf(
+        eg, "b2", (16,), torch.float32, const=True, const_bounds=(2e38, 2e38, False)
+    )
+    m1 = eg.add(ENode("matmul", (x, a)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+    br1 = eg.add(ENode("add", (m1, b1)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+    m2 = eg.add(ENode("matmul", (x, b)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+    br2 = eg.add(ENode("add", (m2, b2)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+    eg.add(ENode("add", (br1, br2)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+
+
+@scenario(["absorb_scale_into_matmul"])
+def absorb_scale_declines_runtime_scale_with_bounded_weight(eg: Any) -> None:
+    # MKT-1364 audit pin: a runtime scale can never be absorbed into a constant
+    # weight (absorption requires both operands constant), in either engine.
+    x = _leaf(eg, "x", (4, 8))
+    scale = _leaf(eg, "scale", ())
+    weight = _typed_leaf(
+        eg, "w", (8, 16), torch.float32, const=True, const_bounds=(1e20, 1e20, False)
+    )
+    scaled = eg.add(ENode("mul", (x, scale)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+    eg.add(ENode("matmul", (scaled, weight)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+
+
 @scenario(["transpose_involution"])
 def transpose_involution_positive_and_negative_dims(eg: Any) -> None:
     for dims in ((1, 2), (-1, -2)):

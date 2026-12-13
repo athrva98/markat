@@ -621,6 +621,51 @@ def _div_tensor_const_refused(
     return extremes is not None and recip_min < extremes[2]
 
 
+def _matmul_intermediate_refused(
+    bounds: tuple[float, float, bool] | None, tag: str
+) -> bool:
+    """Whether a synthesized matmul intermediate must be refused (MKT-1364).
+
+    ``matmul_assoc_*`` and ``affine_matmul_collapse`` materialise a product of
+    two operands (``Y @ Z``, ``X @ Y``, ``A @ B``, ``b @ B``) in the target
+    dtype before the outer matmul consumes it, so an intermediate whose sound
+    ``_matmul_const_bounds`` bound crosses the dtype maximum overflows where
+    the sequential form stays finite (measured finite-vs-inf in float32 and
+    float16; see the MKT-1364 tests). A bound lying wholly below the smallest
+    normal likewise refuses: every nonzero intermediate element is then
+    subnormal with reduced mantissa (measured float32 reassociation differs
+    1.9% from sequential eager) while the sequential intermediates can stay
+    normal. ``bounds is None`` (a runtime operand, or a constant the lifter
+    never summarised) proves nothing either way and keeps the legacy fire:
+    no static guard can distinguish the overflowing runtime values from the
+    ordinary ones, and refusing every unbounded reassociation would retire
+    the rules. Unknown dtypes fall back to the float64 maximum with no
+    subnormal leg, mirroring the tensor mul guard.
+    """
+    if bounds is None:
+        return False
+    extremes = _FLOAT_EXTREMES.get(tag)
+    max_finite = extremes[0] if extremes is not None else 1.7976931348623157e308
+    if not math.isfinite(bounds[0]) or bounds[0] > max_finite:
+        return True
+    return extremes is not None and 0.0 < bounds[0] < extremes[2]
+
+
+def _add_intermediate_refused(first_meta: ClassMeta, second_meta: ClassMeta, tag: str) -> bool:
+    """Whether a synthesized ``A + B`` branch-merge intermediate is refused.
+
+    The merge rules materialise ``A + B`` (and ``b1 + b2``) in the target
+    dtype before the shared ``X @`` consumes it; when both summands carry
+    const bounds and their max-magnitude sum crosses the dtype maximum the
+    merged sum overflows where both sequential branches stay finite. Unknown
+    bounds keep the legacy fire (see `_matmul_intermediate_refused`).
+    """
+    bounds = _tensor_bounds_or_none(first_meta, second_meta)
+    if bounds is None:
+        return False
+    return _add_tensor_const_refused(bounds, tag)
+
+
 def _scalar_zero_sign(meta: ClassMeta) -> int:
     """Sign of an exact-zero scalar: ``-1`` for ``-0.0``, ``+1`` for ``+0.0``.
 
@@ -1421,13 +1466,20 @@ def build_standard_rules() -> list[RewriteRule]:
         # Valid when Y and Z are 2D matrices (or matching batch dims)
         if len(my.shape) == 2 and len(mz.shape) == 2 and my.shape[1] == mz.shape[0]:
             yz_shape = (my.shape[0], mz.shape[1])
+            yz_bounds = _matmul_const_bounds(my, mz, my.shape[1])
+            # MKT-1364: refuse when the Y @ Z intermediate bound crosses the
+            # target dtype range (unknown bounds keep the legacy fire).
+            if _matmul_intermediate_refused(
+                yz_bounds, _const_float_tag(eg.classes[cid].meta.dtype, my.dtype)
+            ):
+                return None
             yz = eg.add(
                 ENode("matmul", (s["y"], s["z"])),
                 ClassMeta(
                     shape=yz_shape,
                     dtype=my.dtype,
                     is_const=my.is_const and mz.is_const,
-                    const_bounds=_matmul_const_bounds(my, mz, my.shape[1]),
+                    const_bounds=yz_bounds,
                 ),
             )
             return eg.add(ENode("matmul", (s["x"], yz)), eg.classes[cid].meta)
@@ -1444,13 +1496,18 @@ def build_standard_rules() -> list[RewriteRule]:
             return None
         if _concrete(eg, cid) != sx[:-2] + (sx[-2], sz[-1]):
             return None
+        yz_bounds = _matmul_const_bounds(my, mz, sy[-1])
+        if _matmul_intermediate_refused(
+            yz_bounds, _const_float_tag(eg.classes[cid].meta.dtype, my.dtype)
+        ):
+            return None
         yz = eg.add(
             ENode("matmul", (s["y"], s["z"])),
             ClassMeta(
                 shape=sy[:-2] + (sy[-2], sz[-1]),
                 dtype=my.dtype,
                 is_const=my.is_const and mz.is_const,
-                const_bounds=_matmul_const_bounds(my, mz, sy[-1]),
+                const_bounds=yz_bounds,
             ),
         )
         return eg.add(ENode("matmul", (s["x"], yz)), eg.classes[cid].meta)
@@ -1461,13 +1518,18 @@ def build_standard_rules() -> list[RewriteRule]:
             return None
         if len(mx.shape) >= 2 and len(my.shape) == 2 and len(mz.shape) == 2 and mx.shape[-1] == my.shape[0]:
             xy_shape = tuple(mx.shape[:-1]) + (my.shape[1],)
+            xy_bounds = _matmul_const_bounds(mx, my, mx.shape[-1])
+            if _matmul_intermediate_refused(
+                xy_bounds, _const_float_tag(eg.classes[cid].meta.dtype, mx.dtype)
+            ):
+                return None
             xy = eg.add(
                 ENode("matmul", (s["x"], s["y"])),
                 ClassMeta(
                     shape=xy_shape,
                     dtype=mx.dtype,
                     is_const=mx.is_const and my.is_const,
-                    const_bounds=_matmul_const_bounds(mx, my, mx.shape[-1]),
+                    const_bounds=xy_bounds,
                 ),
             )
             return eg.add(ENode("matmul", (xy, s["z"])), eg.classes[cid].meta)
@@ -1484,13 +1546,18 @@ def build_standard_rules() -> list[RewriteRule]:
             return None
         if _concrete(eg, cid) != sx[:-2] + (sx[-2], sz[-1]):
             return None
+        xy_bounds = _matmul_const_bounds(mx, my, sx[-1])
+        if _matmul_intermediate_refused(
+            xy_bounds, _const_float_tag(eg.classes[cid].meta.dtype, mx.dtype)
+        ):
+            return None
         xy = eg.add(
             ENode("matmul", (s["x"], s["y"])),
             ClassMeta(
                 shape=sx[:-2] + (sx[-2], sy[-1]),
                 dtype=mx.dtype,
                 is_const=mx.is_const and my.is_const,
-                const_bounds=_matmul_const_bounds(mx, my, sx[-1]),
+                const_bounds=xy_bounds,
             ),
         )
         return eg.add(ENode("matmul", (xy, s["z"])), eg.classes[cid].meta)
@@ -1527,13 +1594,24 @@ def build_standard_rules() -> list[RewriteRule]:
             and ma.shape[1] == mb.shape[0]
             and mb1.shape[0] == mb.shape[0]
         ):
+            # MKT-1364: both synthesized intermediates (A @ B and b1 @ B) are
+            # range-checked before any node is added; either bound crossing
+            # the target dtype range refuses the collapse.
+            ab_bounds = _matmul_const_bounds(ma, mb, ma.shape[1])
+            b_prod_bounds = _matmul_const_bounds(mb1, mb, mb1.shape[0])
+            if _matmul_intermediate_refused(
+                ab_bounds, _const_float_tag(eg.classes[cid].meta.dtype, ma.dtype)
+            ) or _matmul_intermediate_refused(
+                b_prod_bounds, _const_float_tag(eg.classes[cid].meta.dtype, mb1.dtype)
+            ):
+                return None
             ab = eg.add(
                 ENode("matmul", (s["y"], s["z"])),
                 ClassMeta(
                     shape=(ma.shape[0], mb.shape[1]),
                     dtype=ma.dtype,
                     is_const=ma.is_const and mb.is_const,
-                    const_bounds=_matmul_const_bounds(ma, mb, ma.shape[1]),
+                    const_bounds=ab_bounds,
                 ),
             )
             x_ab = eg.add(
@@ -1556,7 +1634,7 @@ def build_standard_rules() -> list[RewriteRule]:
                     shape=(1, mb.shape[1]),
                     dtype=mb1.dtype,
                     is_const=mb1.is_const and mb.is_const,
-                    const_bounds=_matmul_const_bounds(mb1, mb, mb1.shape[0]),
+                    const_bounds=b_prod_bounds,
                 ),
             )
             b_prod = eg.add(
@@ -1583,6 +1661,12 @@ def build_standard_rules() -> list[RewriteRule]:
         ma = eg.classes[s["y"]].meta
         mb = eg.classes[s["z"]].meta
         if ma.shape is not None and ma.shape == mb.shape and len(ma.shape) == 2:
+            # MKT-1364: refuse when the materialized A + B sum bound crosses
+            # the target dtype maximum (unknown bounds keep the legacy fire).
+            if _add_intermediate_refused(
+                ma, mb, _const_float_tag(eg.classes[cid].meta.dtype, ma.dtype)
+            ):
+                return None
             apb = eg.add(
                 ENode("add", (s["y"], s["z"])),
                 ClassMeta(
@@ -1607,6 +1691,10 @@ def build_standard_rules() -> list[RewriteRule]:
         ma = eg.classes[s["y"]].meta
         mb = eg.classes[s["z"]].meta
         if ma.shape is not None and ma.shape == mb.shape and len(ma.shape) == 2:
+            if _add_intermediate_refused(
+                ma, mb, _const_float_tag(eg.classes[cid].meta.dtype, ma.dtype)
+            ):
+                return None
             apb = eg.add(
                 ENode("add", (s["y"], s["z"])),
                 ClassMeta(
@@ -1644,6 +1732,13 @@ def build_standard_rules() -> list[RewriteRule]:
             and len(ma.shape) == 2
             and _infer_broadcast_shape(mb1.shape, mb2.shape) is not None
         ):
+            # MKT-1364: both materialized sums (A + B and b1 + b2) are checked.
+            if _add_intermediate_refused(
+                ma, mb, _const_float_tag(eg.classes[cid].meta.dtype, ma.dtype)
+            ) or _add_intermediate_refused(
+                mb1, mb2, _const_float_tag(eg.classes[cid].meta.dtype, mb1.dtype)
+            ):
+                return None
             apb = eg.add(
                 ENode("add", (s["y"], s["z"])),
                 ClassMeta(shape=ma.shape, dtype=ma.dtype, is_const=ma.is_const and mb.is_const),

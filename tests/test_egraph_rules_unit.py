@@ -1121,6 +1121,259 @@ def test_matmul_associativity_both_directions() -> None:
     )
 
 
+def test_absorb_scale_declines_runtime_operands_and_synthesized_overflow() -> None:
+    """MKT-1364 audit pin: absorption fires only on constant scale x constant
+    weight (the MKT-1331 bounds guard), so a runtime scale or a runtime weight
+    can never be absorbed -- the eager overflow those combinations would create
+    (``x @ (s * W)`` with ``s * W`` overflowing while ``(x * s) @ W`` stays
+    finite) is unreachable through this rule."""
+
+    def absorb(scale_maker, weight_maker):
+        eg = EGraph()
+        x = _leaf(eg, "x", (4, 8))
+        scale = scale_maker(eg)
+        weight = weight_maker(eg)
+        scaled = eg.add(ENode("mul", (x, scale)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+        eg.add(ENode("matmul", (scaled, weight)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+        return eg
+
+    huge = (1e20, 1e20, False)
+    # Runtime scale against a bounded constant weight: declines.
+    eg = absorb(
+        lambda e: _leaf(e, "s", (), const=False),
+        lambda e: _tensor_const(e, "w", (8, 16), huge),
+    )
+    assert _apply(eg, "absorb_scale_into_matmul") == []
+    # Constant scale against a runtime weight: declines.
+    eg = absorb(
+        lambda e: _scalar(e, 1e20),
+        lambda e: _leaf(e, "w", (8, 16), const=False),
+    )
+    assert _apply(eg, "absorb_scale_into_matmul") == []
+    # Synthesized constant scale class (a mul-of-constants class carrying the
+    # MKT-1331 product bounds) against a bounded constant weight: the product
+    # bound crosses float32 max, so absorption declines.
+    def synthesized_scale(e: EGraph) -> int:
+        c1 = _tensor_const(e, "c1", (), (1e10, 1e10, False))
+        c2 = _tensor_const(e, "c2", (), (1e10, 1e10, False))
+        return e.add(
+            ENode("mul", (c1, c2)),
+            ClassMeta(shape=(), dtype=torch.float32, is_const=True, const_bounds=huge),
+        )
+
+    eg = absorb(synthesized_scale, lambda e: _tensor_const(e, "w", (8, 16), huge))
+    assert _apply(eg, "absorb_scale_into_matmul") == []
+
+
+def test_matmul_assoc_refuses_overflowing_const_intermediate() -> None:
+    """MKT-1364: ``(X @ Y) @ Z -> X @ (Y @ Z)`` materialises ``Y @ Z`` in the
+    target dtype. When Y and Z are bounded constants whose sound product bound
+    ``K * max|Y| * max|Z|`` crosses the dtype maximum (or the whole bound lies
+    below the smallest normal), the reassociation is refused; the sequential
+    form is exact where the reassociated intermediate overflows."""
+    # Measured eager counterexample (float32): sequential is finite, the
+    # reassociated intermediate is inf.
+    x_t = torch.full((2, 8), 1e-20, dtype=torch.float32)
+    y_t = torch.full((8, 8), 1e20, dtype=torch.float32)
+    z_t = torch.full((8, 4), 1e20, dtype=torch.float32)
+    assert torch.isfinite(((x_t @ y_t) @ z_t)).all()
+    assert not torch.isfinite(x_t @ (y_t @ z_t)).all()
+    # Subnormal intermediate (float32): Y @ Z lands subnormal and the
+    # reassociated result differs from sequential eager by ~1.9%.
+    xs = torch.full((1, 4), 1e30, dtype=torch.float32)
+    ys = torch.full((4, 4), 1e-22, dtype=torch.float32)
+    zs = torch.full((4, 1), 1e-22, dtype=torch.float32)
+    seq = float(((xs @ ys) @ zs)[0, 0])
+    rea = float((xs @ (ys @ zs))[0, 0])
+    assert abs(rea - seq) / abs(seq) > 0.01
+    # Float16 overflow: sequential finite, reassociated inf.
+    xh = torch.full((2, 8), 1e-3, dtype=torch.float16)
+    yh = torch.full((8, 8), 100.0, dtype=torch.float16)
+    zh = torch.full((8, 4), 100.0, dtype=torch.float16)
+    assert torch.isfinite(((xh @ yh) @ zh)).all()
+    assert not torch.isfinite(xh @ (yh @ zh)).all()
+
+    huge = (1e20, 1e20, False)
+
+    def assoc_right(y_bounds, z_bounds, dtype=torch.float32):
+        eg = EGraph()
+        x = _leaf(eg, "x", (4, 8))
+        y = _tensor_const(eg, "y", (8, 16), y_bounds, dtype)
+        z = _tensor_const(eg, "z", (16, 32), z_bounds, dtype)
+        inner = eg.add(
+            ENode("matmul", (x, y)), ClassMeta(shape=(4, 16), dtype=dtype)
+        )
+        eg.add(ENode("matmul", (inner, z)), ClassMeta(shape=(4, 32), dtype=dtype))
+        return eg
+
+    # Overflowing Y @ Z bound (16 * 1e40) refuses.
+    assert _apply(assoc_right(huge, huge), "matmul_assoc_right") == []
+    # All-subnormal Y @ Z bound (16 * 1e-44 < float32 smallest normal) refuses.
+    tiny = (1e-22, 1e-22, False)
+    assert _apply(assoc_right(tiny, tiny), "matmul_assoc_right") == []
+    # Float16: bound 16 * 1e3 * 1e3 = 1.6e7 exceeds the float16 maximum.
+    assert (
+        _apply(
+            assoc_right((1e3, 1e3, False), (1e3, 1e3, False), torch.float16),
+            "matmul_assoc_right",
+        )
+        == []
+    )
+    # Boundary: bound exactly at float32 max finite still fires.
+    z_max = 3.4028234663852886e38 / 32.0
+    assert _apply(assoc_right((2.0, 2.0, False), (z_max, z_max, False)), "matmul_assoc_right") == [
+        "matmul_assoc_right"
+    ]
+    # Ordinary bounded constants still fire.
+    assert _apply(assoc_right((0.5, 0.25, False), (0.5, 0.25, False)), "matmul_assoc_right") == [
+        "matmul_assoc_right"
+    ]
+
+    # Left direction: the synthesized X @ Y intermediate is guarded the same way.
+    eg = EGraph()
+    x = _tensor_const(eg, "x", (4, 8), huge)
+    y = _tensor_const(eg, "y", (8, 16), huge)
+    z = _leaf(eg, "z", (16, 32))
+    inner = eg.add(ENode("matmul", (y, z)), ClassMeta(shape=(8, 32), dtype=torch.float32))
+    eg.add(ENode("matmul", (x, inner)), ClassMeta(shape=(4, 32), dtype=torch.float32))
+    assert _apply(eg, "matmul_assoc_left") == []
+
+    # Runtime intermediate operand: no element bounds exist, so no overflow is
+    # provable statically and the legacy reassociation stands (documented
+    # residual, MKT-1364); the const-only bound above is what is guarded.
+    eg = EGraph()
+    x = _leaf(eg, "x", (4, 8))
+    y = _leaf(eg, "y", (8, 16))
+    z = _tensor_const(eg, "z", (16, 32), huge)
+    inner = eg.add(ENode("matmul", (x, y)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+    eg.add(ENode("matmul", (inner, z)), ClassMeta(shape=(4, 32), dtype=torch.float32))
+    assert _apply(eg, "matmul_assoc_right") == ["matmul_assoc_right"]
+
+    # Unknown dtypes fall back to the float64 maximum with no subnormal leg
+    # (mirrors the MKT-1331 tensor mul guard): a bound overflowing float64
+    # refuses, an ordinary bound fires.
+    def assoc_right_unknown_dtype(bounds):
+        eg = EGraph()
+        x = eg.add(
+            ENode("leaf", (), ("x",)), ClassMeta(shape=(4, 8), is_const=False)
+        )
+        y = _tensor_const(eg, "y", (8, 16), bounds, dtype=None)
+        z = _tensor_const(eg, "z", (16, 32), bounds, dtype=None)
+        inner = eg.add(ENode("matmul", (x, y)), ClassMeta(shape=(4, 16)))
+        eg.add(ENode("matmul", (inner, z)), ClassMeta(shape=(4, 32)))
+        return eg
+
+    assert _apply(assoc_right_unknown_dtype((1e200, 1e200, False)), "matmul_assoc_right") == []
+    assert _apply(assoc_right_unknown_dtype((0.5, 0.25, False)), "matmul_assoc_right") == [
+        "matmul_assoc_right"
+    ]
+
+
+def test_affine_matmul_collapse_refuses_overflowing_const_intermediates() -> None:
+    """MKT-1364: ``(X @ A + b) @ B -> X @ (A @ B) + (b @ B)`` materialises both
+    ``A @ B`` and ``b @ B``; either bounded product crossing the dtype maximum
+    refuses the collapse."""
+    # Measured eager counterexample: sequential finite, collapsed inf.
+    x_t = torch.full((2, 8), 1e-20, dtype=torch.float32)
+    a_t = torch.full((8, 8), 1e20, dtype=torch.float32)
+    b_t = torch.full((8, 8), 1e20, dtype=torch.float32)
+    bias_t = torch.full((8,), 1.0, dtype=torch.float32)
+    assert torch.isfinite(((x_t @ a_t + bias_t) @ b_t)).all()
+    assert not torch.isfinite(x_t @ (a_t @ b_t) + bias_t @ b_t).all()
+
+    huge = (1e20, 1e20, False)
+
+    def collapse(a_bounds, b_bounds, bias_bounds):
+        eg = EGraph()
+        x = _leaf(eg, "x", (4, 8))
+        a = _tensor_const(eg, "a", (8, 16), a_bounds)
+        b = _tensor_const(eg, "b", (16, 32), b_bounds)
+        bias = _tensor_const(eg, "bias", (16,), bias_bounds)
+        inner = eg.add(ENode("matmul", (x, a)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+        affine = eg.add(ENode("add", (inner, bias)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+        eg.add(ENode("matmul", (affine, b)), ClassMeta(shape=(4, 32), dtype=torch.float32))
+        return eg
+
+    small = (0.5, 0.25, False)
+    unit = (1.0, 1.0, False)
+    # A @ B bound overflows (16 * 1e40): refuses.
+    assert _apply(collapse(huge, huge, unit), "affine_matmul_collapse") == []
+    # Only b @ B overflows (A @ B bound is 16 * 1e-20 * 1e20 = 16): still refuses.
+    assert _apply(collapse((1e-20, 1e-20, False), huge, huge), "affine_matmul_collapse") == []
+    # Boundary: A @ B bound exactly at float32 max, b @ B bound at half max.
+    z_max = 3.4028234663852886e38 / 32.0
+    assert _apply(
+        collapse((2.0, 2.0, False), (z_max, z_max, False), unit), "affine_matmul_collapse"
+    ) == [
+        "affine_matmul_collapse"
+    ]
+    # Ordinary bounded constants still collapse.
+    assert _apply(collapse(small, small, small), "affine_matmul_collapse") == [
+        "affine_matmul_collapse"
+    ]
+
+
+def test_branch_merges_refuse_overflowing_const_sums() -> None:
+    """MKT-1364: the branch merges materialise ``A + B`` (and, for the double
+    affine merge, ``b1 + b2``) in the target dtype before the shared ``X @``
+    consumes it. When both summands are bounded constants and the sum of the
+    max magnitudes crosses the dtype maximum, the merge is refused: the
+    sequential branches stay finite where the merged sum is inf."""
+    # Measured eager counterexample: sequential finite, merged inf.
+    x_t = torch.full((2, 8), 1e-20, dtype=torch.float32)
+    a_t = torch.full((8, 4), 2e38, dtype=torch.float32)
+    b_t = torch.full((8, 4), 2e38, dtype=torch.float32)
+    assert torch.isfinite((x_t @ a_t) + (x_t @ b_t)).all()
+    assert not torch.isfinite(x_t @ (a_t + b_t)).all()
+
+    huge = (2e38, 2e38, False)
+    small = (0.5, 0.25, False)
+    unit = (1.0, 1.0, False)
+
+    def branch(a_bounds, b_bounds, with_bias: bool, double: bool):
+        eg = EGraph()
+        x = _leaf(eg, "x", (4, 8))
+        a = _tensor_const(eg, "a", (8, 16), a_bounds)
+        b = _tensor_const(eg, "b", (8, 16), b_bounds)
+        m1 = eg.add(ENode("matmul", (x, a)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+        m2 = eg.add(ENode("matmul", (x, b)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+        if double:
+            b1 = _tensor_const(eg, "b1", (16,), unit if not with_bias else huge)
+            b2 = _tensor_const(eg, "b2", (16,), unit if not with_bias else huge)
+            br1 = eg.add(ENode("add", (m1, b1)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+            br2 = eg.add(ENode("add", (m2, b2)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+            eg.add(ENode("add", (br1, br2)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+        elif with_bias:
+            bias = _tensor_const(eg, "bias", (16,), unit)
+            affine = eg.add(ENode("add", (m1, bias)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+            eg.add(ENode("add", (affine, m2)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+        else:
+            eg.add(ENode("add", (m1, m2)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+        return eg
+
+    # A + B bound 4e38 exceeds float32 max: every merge flavour refuses.
+    assert _apply(branch(huge, huge, False, False), "matmul_branch_merge") == []
+    assert _apply(branch(huge, huge, True, False), "affine_branch_lora_merge") == []
+    assert _apply(branch(huge, huge, False, True), "double_affine_branch_merge") == []
+    # Bias-sum-only overflow (weights ordinary, b1 + b2 bound 4e38) refuses too.
+    assert _apply(branch(small, small, True, True), "double_affine_branch_merge") == []
+    # Boundary: A + B bound exactly at float32 max finite still merges.
+    half_max = (1.7014117331925683e38, 1.7014117331925683e38, False)
+    assert _apply(branch(half_max, half_max, False, False), "matmul_branch_merge") == [
+        "matmul_branch_merge"
+    ]
+    # Ordinary bounded constants still merge in every flavour.
+    assert _apply(branch(small, small, False, False), "matmul_branch_merge") == [
+        "matmul_branch_merge"
+    ]
+    assert _apply(branch(small, small, True, False), "affine_branch_lora_merge") == [
+        "affine_branch_lora_merge"
+    ]
+    assert _apply(branch(small, small, False, True), "double_affine_branch_merge") == [
+        "double_affine_branch_merge"
+    ]
+
+
 def test_batched_matmul_associativity_both_directions() -> None:
     """MKT-1352: (X @ A) @ B <-> X @ (A @ B) with exactly equal batch prefixes
     on every operand (attention-style [B, H, ...] shapes)."""
