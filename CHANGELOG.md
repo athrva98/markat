@@ -7,6 +7,33 @@ All notable changes to Markat are documented here. This project follows
 ## [Unreleased]
 
 ### Added
+- MKT-1377: transpose/permute-operand matmul associativity in both e-graph
+  engines (depends on #322 / MKT-1368, whose dtype-guarded extraction this
+  composes with untouched). A transposed *operand* never blocked the bare
+  ``matmul_assoc_*`` rules -- the operand class binds as an ordinary
+  variable, now pinned by characterization fixtures -- the separator was a
+  transpose/permute of an inner *product* between two matmuls. Five new
+  rules span it: ``permute_matmul_duality`` (the permute spelling of the
+  transpose-of-product pushdown) and
+  ``matmul_transpose_assoc_{right,left}`` /
+  ``matmul_permute_assoc_{right,left}`` (``(X @ Y)^T @ Z -> Y^T @ (X^T @ Z)``
+  and its mirror, both spellings). Every guard is proven from meta or the
+  rule declines: concrete shapes with one rank and one exact batch prefix
+  (no guessed broadcasting), both contraction axes matching, the exact
+  reassociated result shape, one known equal dtype across operands and
+  result, the exact literal last-two-axes layout spelling, and the
+  MKT-1364 const-bounds refusal on the synthesized intermediate. Measured
+  on the real SmolVLA default config (pretrained, hoisted scene/step):
+  matmul-rule triggers remain 0 in both engines with e-node counts and
+  egraph events byte-identical to the #322 baseline (events=3, scene 1185 /
+  step 2542 call ops) -- the census shows the remaining separators are
+  semantic, not missing rules: GELU/SwiGLU activations between projections,
+  SDPA with head-split reshape/permute ahead of attention, RoPE cast/mul/add
+  chains, symbolic batch extents declining the concrete guards, and the
+  step island (3032 e-nodes) never saturating under the 2500 node limit
+  (MKT-1376's lane, untouched here). A pullout rule was deliberately not
+  added: it would match every functional-Linear lift for no associativity
+  gain over the spanning rules.
 - MKT-1376: per-island e-graph saturation + size-aware equal-cost
   acceptance. The saturation driver decomposes the lifted graph into
   connected islands at the non-lifted separators (direct FX edges, shared
