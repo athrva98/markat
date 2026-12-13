@@ -1206,6 +1206,54 @@ def matmul_associativity_rejects_unknown_shapes(eg: Any) -> None:
     eg.add(ENode("matmul", (inner3, z3)), ClassMeta(shape=None))
 
 
+@scenario(["matmul_assoc_right", "matmul_assoc_left"])
+def batched_matmul_associativity_both_directions(eg: Any) -> None:
+    # MKT-1352: equal batch prefixes on every operand fire in both directions.
+    x = _leaf(eg, "bx", (2, 3, 4, 8))
+    a = _leaf(eg, "ba", (2, 3, 8, 16), const=True)
+    b = _leaf(eg, "bb", (2, 3, 16, 32), const=True)
+    inner = eg.add(ENode("matmul", (x, a)), ClassMeta(shape=(2, 3, 4, 16), dtype=torch.float32))
+    eg.add(ENode("matmul", (inner, b)), ClassMeta(shape=(2, 3, 4, 32), dtype=torch.float32))
+    inner2 = eg.add(
+        ENode("matmul", (a, b)), ClassMeta(shape=(2, 3, 8, 32), dtype=torch.float32)
+    )
+    eg.add(ENode("matmul", (x, inner2)), ClassMeta(shape=(2, 3, 4, 32), dtype=torch.float32))
+
+
+@scenario(["matmul_assoc_right", "matmul_assoc_left"])
+def batched_matmul_associativity_rejects(eg: Any) -> None:
+    # Unequal (broadcastable) batch prefix on the middle operand.
+    x = _leaf(eg, "rx", (2, 3, 4, 8))
+    a = _leaf(eg, "ra", (1, 3, 8, 16), const=True)
+    b = _leaf(eg, "rb", (2, 3, 16, 32), const=True)
+    inner = eg.add(ENode("matmul", (x, a)), ClassMeta(shape=(2, 3, 4, 16), dtype=torch.float32))
+    eg.add(ENode("matmul", (inner, b)), ClassMeta(shape=(2, 3, 4, 32), dtype=torch.float32))
+    # Contraction mismatch on the second pair (left direction).
+    x2 = _leaf(eg, "lx", (2, 3, 4, 8))
+    a2 = _leaf(eg, "la", (2, 3, 8, 16), const=True)
+    b2 = _leaf(eg, "lb", (2, 3, 15, 32), const=True)
+    inner2 = eg.add(
+        ENode("matmul", (a2, b2)), ClassMeta(shape=(2, 3, 8, 32), dtype=torch.float32)
+    )
+    eg.add(ENode("matmul", (x2, inner2)), ClassMeta(shape=(2, 3, 4, 32), dtype=torch.float32))
+    # Symbolic extent is not concrete.
+    x3 = _leaf(eg, "sx3", (2, 3, 4, 8))
+    a3 = _leaf(eg, "sa3", ("B", 3, 8, 16), const=True)
+    b3 = _leaf(eg, "sb3", (2, 3, 16, 32), const=True)
+    inner3 = eg.add(
+        ENode("matmul", (x3, a3)), ClassMeta(shape=(2, 3, 4, 16), dtype=torch.float32)
+    )
+    eg.add(ENode("matmul", (inner3, b3)), ClassMeta(shape=(2, 3, 4, 32), dtype=torch.float32))
+    # Result class shape is not the reassociated shape.
+    x4 = _leaf(eg, "mx", (2, 3, 4, 8))
+    a4 = _leaf(eg, "ma", (2, 3, 8, 16), const=True)
+    b4 = _leaf(eg, "mb", (2, 3, 16, 32), const=True)
+    inner4 = eg.add(
+        ENode("matmul", (x4, a4)), ClassMeta(shape=(2, 3, 4, 16), dtype=torch.float32)
+    )
+    eg.add(ENode("matmul", (inner4, b4)), ClassMeta(shape=(2, 3, 4, 31), dtype=torch.float32))
+
+
 @scenario(["affine_matmul_collapse"])
 def affine_matmul_collapse_propagates_bias(eg: Any) -> None:
     x = _leaf(eg, "x", (4, 8))
@@ -1336,6 +1384,87 @@ def transpose_duality_rejects_non_matrix(eg: Any) -> None:
     y = _leaf(eg, "y", (2, 8, 16))
     mm = eg.add(ENode("matmul", (x, y)), ClassMeta(shape=(2, 4, 16), dtype=torch.float32))
     eg.add(ENode("transpose", (mm,), (0, 1)), ClassMeta(shape=(4, 2, 16), dtype=torch.float32))
+
+
+@scenario(["transpose_matmul_duality"])
+def batched_transpose_matmul_duality(eg: Any) -> None:
+    # MKT-1352: last-two-axes transpose of a batched matmul, both spellings.
+    for tag, dims in (("n", (-2, -1)), ("p", (2, 3))):
+        x = _leaf(eg, f"bx{tag}", (2, 3, 4, 8))
+        y = _leaf(eg, f"by{tag}", (2, 3, 8, 16))
+        mm = eg.add(
+            ENode("matmul", (x, y)), ClassMeta(shape=(2, 3, 4, 16), dtype=torch.float32)
+        )
+        eg.add(
+            ENode("transpose", (mm,), dims),
+            ClassMeta(shape=(2, 3, 16, 4), dtype=torch.float32),
+        )
+    # Attention-style: permute K over batch/head dims, matmul, transpose scores.
+    q = _leaf(eg, "aq", (2, 3, 5, 8))
+    k = _leaf(eg, "ak", (2, 3, 5, 8))
+    kp = eg.add(
+        ENode("permute", (k,), ((0, 1, 3, 2),)),
+        ClassMeta(shape=(2, 3, 8, 5), dtype=torch.float32),
+    )
+    scores = eg.add(
+        ENode("matmul", (q, kp)), ClassMeta(shape=(2, 3, 5, 5), dtype=torch.float32)
+    )
+    eg.add(
+        ENode("transpose", (scores,), (-2, -1)),
+        ClassMeta(shape=(2, 3, 5, 5), dtype=torch.float32),
+    )
+
+
+@scenario(["transpose_matmul_duality"])
+def batched_transpose_duality_rejects(eg: Any) -> None:
+    # Wrong axes on a rank-4 result (batch dims swapped, not matrix dims).
+    x = _leaf(eg, "wx", (2, 3, 4, 8))
+    y = _leaf(eg, "wy", (2, 3, 8, 16))
+    mm = eg.add(ENode("matmul", (x, y)), ClassMeta(shape=(2, 3, 4, 16), dtype=torch.float32))
+    eg.add(
+        ENode("transpose", (mm,), (0, 1)),
+        ClassMeta(shape=(3, 2, 4, 16), dtype=torch.float32),
+    )
+    # Unequal (broadcastable) batch prefix.
+    x2 = _leaf(eg, "ux", (2, 3, 4, 8))
+    y2 = _leaf(eg, "uy", (1, 3, 8, 16))
+    mm2 = eg.add(
+        ENode("matmul", (x2, y2)), ClassMeta(shape=(2, 3, 4, 16), dtype=torch.float32)
+    )
+    eg.add(
+        ENode("transpose", (mm2,), (-2, -1)),
+        ClassMeta(shape=(2, 3, 16, 4), dtype=torch.float32),
+    )
+    # Contraction axes disagree.
+    x3 = _leaf(eg, "cx", (2, 3, 4, 8))
+    y3 = _leaf(eg, "cy", (2, 3, 7, 16))
+    mm3 = eg.add(
+        ENode("matmul", (x3, y3)), ClassMeta(shape=(2, 3, 4, 16), dtype=torch.float32)
+    )
+    eg.add(
+        ENode("transpose", (mm3,), (-2, -1)),
+        ClassMeta(shape=(2, 3, 16, 4), dtype=torch.float32),
+    )
+    # Symbolic batch extent is not concrete.
+    x4 = _leaf(eg, "sx4", ("B", 3, 4, 8))
+    y4 = _leaf(eg, "sy4", ("B", 3, 8, 16))
+    mm4 = eg.add(
+        ENode("matmul", (x4, y4)), ClassMeta(shape=("B", 3, 4, 16), dtype=torch.float32)
+    )
+    eg.add(
+        ENode("transpose", (mm4,), (-2, -1)),
+        ClassMeta(shape=("B", 3, 16, 4), dtype=torch.float32),
+    )
+    # Result class does not carry the transposed shape.
+    x5 = _leaf(eg, "rx5", (2, 3, 4, 8))
+    y5 = _leaf(eg, "ry5", (2, 3, 8, 16))
+    mm5 = eg.add(
+        ENode("matmul", (x5, y5)), ClassMeta(shape=(2, 3, 4, 16), dtype=torch.float32)
+    )
+    eg.add(
+        ENode("transpose", (mm5,), (-2, -1)),
+        ClassMeta(shape=(2, 3, 4, 16), dtype=torch.float32),
+    )
 
 
 @scenario(["add_const_assoc"])

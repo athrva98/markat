@@ -31,6 +31,33 @@ All notable changes to Markat are documented here. This project follows
   and transpose/permute chains above the select canonicalize against the
   select-rooted layout. Outputs value-equal in both engines; corpus
   manifests unchanged.
+- MKT-1352: batched transpose-matmul duality + batched matmul assoc
+  (MKT-1342 census ranked #4). Census on ``dev`` (e-graph pattern matches vs
+  firings): batched ``transpose(matmul(...))`` matched 1x/fired 0x (the 2-D-only
+  guard), batched assoc in both directions matched 1x/fired 0x each, the
+  attention-style ``matmul(Q, permute(K))`` then ``matmul(scores, V)`` chain
+  matched the assoc/duality patterns 1x each and fired 0x, and assoc through a
+  reshape/permute between matmuls matched 0x (the layout e-node breaks the
+  nested-matmul pattern). ``transpose_matmul_duality`` now fires for batched
+  operands under exact guards -- concrete rank >= 2 shapes, exactly equal
+  batch prefixes (no broadcasting), matching contraction axis, the outer
+  transpose swapping exactly the last two result axes, and the exact
+  transposed result shape -- mirrored in ``rules.py``/``rules.rs``.
+  ``matmul_assoc_right``/``_left`` gain an equal-batch concrete tier in both
+  directions while the existing 2-D-weight tier is preserved exactly. No
+  see-through-layout assoc tier lands: an identity-shape reshape between
+  matmuls already composes through ``reshape_identity`` + assoc (verified),
+  a flatten-to-2-D reshape would need a new pattern emitting the reshape
+  around the reassociated product, and a permute swapping the last two axes
+  changes which axis the next matmul contracts, so straight reassociation is
+  shape-invalid there (a joint duality+assoc composite is out of scope).
+  Parity is measured, not bitwise (seed 1352, CPU): batched duality max abs
+  diff 6.0e-07, batched assoc 7.6e-06 at magnitudes up to ~40 (~2 ulp), pinned
+  at those envelopes with margin in ``test_egraph_rules_unit`` under the same
+  tolerance class the existing 2-D rules ship under. Corpus manifests
+  unchanged: the attention family, ``mixer_concat_matmul_horizontal`` and
+  ``diffusion_hoist_k8`` full-manifest checks and every corpus engine-parity
+  entry stay green in both engines.
 - MKT-1351: FX ``size()``-arg reshape/view lowering from propagated shapes
   (MKT-1342 census ranked #5). FX-traced transformer code spells reshapes as
   ``x.reshape(x.size(0), -1)`` / ``x.view(x.size(0), x.size(1), -1)``; the
