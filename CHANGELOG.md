@@ -664,6 +664,17 @@ All notable changes to Markat are documented here. This project follows
   structure in CI with measured parity pins.
 
 ### Fixed
+- MKT-1356: re-pin the pass-runner boundary-splicing expectation to the
+  MKT-1351 contract. The fixture's ``y.view(y.size(0), -1)`` now resolves
+  from concrete propagated shapes ``(2, -1)``, lifts as a reshape e-node,
+  and folds via ``reshape_identity`` to the ``y`` placeholder, so it no
+  longer survives splicing as an opaque ``view`` call (outputs remain
+  ``torch.equal``). The renamed test asserts the precise post-splice
+  ``call_method`` multiset and keeps verbatim pins for the genuinely
+  opaque boundary calls: a ``dim()``-arg view (non-``size`` node argument,
+  resolver declines) and a ``size()``-arg transpose (no transpose
+  size-arg resolver; literal-int dims only). Tests-only; no production
+  behaviour change.
 - MKT-1345: re-pin the corpus/example manifests to the planner selections
   MKT-1338 (FP8 x20 + QDQ-overhead pricing) and MKT-1339 (INT8-static x150
   rollout-distortion pricing) legitimately produce. Measured changes: the
