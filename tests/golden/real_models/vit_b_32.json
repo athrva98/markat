@@ -1,14 +1,14 @@
 {
   "after": {
-    "estimated_flops": 2978064384.0,
-    "estimated_memory_bytes": 373031590.4,
+    "estimated_flops": 2978063616.0,
+    "estimated_memory_bytes": 373025907.2,
     "num_call_ops": 157,
     "num_nodes": 161,
     "parameter_bytes": 352721824.0
   },
   "before": {
-    "estimated_flops": 2979017472.0,
-    "estimated_memory_bytes": 381502937.6,
+    "estimated_flops": 2979016704.0,
+    "estimated_memory_bytes": 381497254.4,
     "num_call_ops": 232,
     "num_nodes": 236,
     "parameter_bytes": 352795552.0
