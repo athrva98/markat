@@ -7,6 +7,25 @@ All notable changes to Markat are documented here. This project follows
 ## [Unreleased]
 
 ### Added
+- MKT-1363 (profiling, MKT-1346 remainder): the fused idiom sweep
+  materializes the ordered node list exactly once. The sweep now builds the
+  snapshot's position index alongside the snapshot that already fed the four
+  finders and hands both to the RoPE slice-write recognizer, which previously
+  rebuilt ``list(gm.graph.nodes)`` (plus its live-positions dict) internally
+  on every fused invocation -- the one duplicate whole-graph walk MKT-1346
+  left behind. Live-position semantics are preserved over the snapshot:
+  snapshot indices keep every surviving original node's relative order, the
+  mutation scan skips nodes an earlier recognizer erased, and a destination
+  consumer inserted by the eager/RMSNorm recognizers (e.g. a fused
+  ``rms_norm`` reading the slice-write destination) is interpolated to its
+  successor snapshot index minus a half by one iterator pass that
+  materializes no list, so its before/after-the-last-write comparison is
+  unchanged. The standalone recognizer still builds a fresh list + index
+  when called without the shared snapshot. Zero behavior change: event
+  sequences and graphs are identical on the idiom fixtures (including
+  RMSNorm-reads-destination interleavings in both orders, pinned new), and
+  attribution is untouched -- ``nodes_scanned`` still counts per-invocation
+  scans, so the MKT-1341 census pins (structural 1531) pass unchanged.
 - MKT-1357: transpose ``size()``-arg dim resolution in the e-graph lift
   (extends MKT-1351 from reshape/view to transpose). Census on FX-traced
   fixtures (both engines): ``x.transpose(0, x.size(0))``,

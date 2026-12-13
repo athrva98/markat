@@ -2008,7 +2008,7 @@ def _evaluate_rope_group(
     group: _RopeSliceWriteGroup,
     kind: str,
     ordered: tuple[_RopeSliceWrite, _RopeSliceWrite],
-    positions: dict[int, int],
+    positions: dict[int, float],
     nodes: list[fx.Node],
 ) -> str | None:
     """Gate one classified group for the cat rewrite; ``None`` exactly when safe.
@@ -2021,6 +2021,15 @@ def _evaluate_rope_group(
     their write, and every other destination consumer runs after the last
     write (an earlier consumer would observe a partially written tensor the
     cat form cannot reproduce).
+
+    ``nodes``/``positions`` may be the fused sweep's shared snapshot
+    (MKT-1363): snapshot nodes an earlier recognizer erased are skipped here
+    (their live args are fx-nulled, and the guard makes that explicit), and
+    snapshot indices preserve the relative order of every surviving original
+    node, so position comparisons against the writes are unchanged. A
+    destination consumer inserted by an earlier recognizer is interpolated
+    into ``positions`` by the caller before evaluation (see
+    ``_interpolate_missing_user_positions``).
     """
     base = group.base
     if _idiom_op_name(base) not in _ROPE_FRESH_DEST_OPS:
@@ -2031,7 +2040,7 @@ def _evaluate_rope_group(
         )
     pair_copies = {id(write.copy_node) for write in ordered}
     for node in nodes:
-        if id(node) in pair_copies:
+        if _node_erased(node) or id(node) in pair_copies:
             continue
         name = _idiom_op_name(node)
         if name == "copy_" and node.args and isinstance(node.args[0], fx.Node):
@@ -2119,11 +2128,52 @@ def _evaluate_rope_group(
     return None
 
 
+def _interpolate_missing_user_positions(
+    gm: fx.GraphModule,
+    positions: dict[int, float],
+    missing_ids: set[int],
+) -> None:
+    """Assign shared-snapshot positions to consumers inserted after it.
+
+    In the fused sweep ``positions`` indexes the finder snapshot taken before
+    the eager/RMSNorm recognizers ran; a consumer they inserted (e.g. a fused
+    ``rms_norm`` whose input is the slice-write destination) is a live
+    destination user with no snapshot index. Its live position sits between
+    the surviving snapshot nodes around its insertion point, so it is
+    assigned its successor snapshot index minus a half: against any snapshot
+    index (in particular the last paired write) the comparison then matches
+    the live-order comparison exactly, because the successor is the first
+    surviving snapshot node after it. A missing user encountered after every
+    snapshot node gets the snapshot length, past every snapshot index. One
+    iterator pass over the live graph, no node list is materialized; users
+    never encountered keep no entry, exactly as a fresh positions dict built
+    from a graph that lacks them would behave.
+    """
+    if not missing_ids:
+        return
+    original_count = sum(1 for value in positions.values() if type(value) is int)
+    pending: list[int] = []
+    for node in gm.graph.nodes:
+        node_id = id(node)
+        live = positions.get(node_id)
+        if type(live) is int:
+            successor = float(live) - 0.5
+            for pending_id in pending:
+                positions[pending_id] = successor
+            pending.clear()
+        elif node_id in missing_ids:
+            pending.append(node_id)
+    for pending_id in pending:
+        positions[pending_id] = float(original_count)
+
+
 def _try_rewrite_rope_slice_writes_impl(
     gm: fx.GraphModule,
     discoveries: dict[str, str] | None = None,
     *,
     groups: list[_RopeSliceWriteGroup] | None = None,
+    nodes: list[fx.Node] | None = None,
+    positions: dict[int, float] | None = None,
 ) -> tuple[list[RewriteEvent], list[RewriteEvent], set[int]]:
     """Rewrite paired slice-write RoPE groups to cat / stack+flatten form.
 
@@ -2134,14 +2184,23 @@ def _try_rewrite_rope_slice_writes_impl(
     are recorded with the reason, so detector-complete declines keep their
     slice-1 diagnostic. New nodes always use the aten spellings: ingested
     slice-write graphs are aten graphs (symbolic tracing cannot item-assign),
-    and aten ops execute unchanged in traced-style graphs too.
+    and aten ops execute unchanged in traced-style graphs too. Callers that
+    already hold an ordered node snapshot (the fused sweep) pass ``nodes``
+    and its ``positions`` index; standalone callers omit both and get a fresh
+    snapshot built here.
     """
     disc = discoveries if discoveries is not None else {}
     events: list[RewriteEvent] = []
     declines: list[RewriteEvent] = []
     rewrote_base_ids: set[int] = set()
-    nodes = list(gm.graph.nodes)
-    positions = {id(node): index for index, node in enumerate(nodes)}
+    # One ordered snapshot per invocation (MKT-1363): the fused sweep passes
+    # the finder snapshot and its position index it already built, so this
+    # recognizer no longer materializes the node list a second time; the
+    # standalone default builds a fresh list + index here, unchanged.
+    if nodes is None:
+        nodes = list(gm.graph.nodes)
+    if positions is None:
+        positions = {id(node): index for index, node in enumerate(nodes)}
     plans: list[tuple[_RopeSliceWriteGroup, str, tuple[_RopeSliceWrite, _RopeSliceWrite]]] = []
     # Shared groups (MKT-1346) are rebuilt from live ``copy_`` args at this
     # recognizer's turn; a fresh finder run is the standalone default. Gate
@@ -2150,6 +2209,19 @@ def _try_rewrite_rope_slice_writes_impl(
         _rebuild_rope_groups_from_shared(groups)
         if groups is not None
         else _find_rope_slice_write_groups(nodes)
+    )
+    # Destination consumers inserted by an earlier recognizer have no
+    # snapshot index; interpolate them before any gate reads ``positions``.
+    # The planning loop below mutates no graph, so the set is stable here.
+    _interpolate_missing_user_positions(
+        gm,
+        positions,
+        {
+            id(user)
+            for group in source_groups
+            for user in group.base.users
+            if id(user) not in positions
+        },
     )
     for group in source_groups:
         if len(group.writes) < 2:
@@ -4012,9 +4084,15 @@ def _recognize_idioms_with_shared_finders(
     and declined ones keep their diagnostic -- the pre-fusion placement
     contract. Each finder used to run twice (recognizer, then diagnostics)
     over eight sequential graph snapshots; now each runs once over one.
+    The snapshot's position index is built here once and handed to the
+    slice-write recognizer with the snapshot itself (MKT-1363), so the
+    fused sweep materializes the ordered node list exactly once; that
+    recognizer interpolates positions for consumers an earlier recognizer
+    inserted, preserving its live-order comparisons.
     """
     disc = discoveries if discoveries is not None else {}
     nodes = list(gm.graph.nodes)
+    positions = {id(node): index for index, node in enumerate(nodes)}
     eager_chains = _find_eager_attention_chains(nodes)
     rms_chains = _find_decomposed_rmsnorm_chains(nodes)
     rope_groups = _find_rope_slice_write_groups(nodes)
@@ -4027,7 +4105,7 @@ def _recognize_idioms_with_shared_finders(
         gm, disc, chains=rms_chains
     )
     rope_events, rope_declines, rewrote_rope = _try_rewrite_rope_slice_writes_impl(
-        gm, disc, groups=rope_groups
+        gm, disc, groups=rope_groups, nodes=nodes, positions=positions
     )
     chunk_events, chunk_declines, rewrote_chunk = _try_rewrite_rope_chunk_cat_impl(
         gm, disc, completions=rope_completions
