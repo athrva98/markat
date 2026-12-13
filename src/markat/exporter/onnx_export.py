@@ -174,12 +174,25 @@ def _decompose_rms_norm(
     return _decompose_fused_rms_norm(input, normalized_shape, weight, eps)[0]
 
 
+def _fused_rms_norm_op() -> Any | None:
+    """Resolve ``aten._fused_rms_norm.default``, or ``None`` where absent.
+
+    The op was added in torch 2.8, but the supported floor is
+    ``torch>=2.4.0`` and this module is imported eagerly by
+    ``markat/__init__``, so resolution must never raise: callers treat
+    ``None`` as "no fused RMSNorm op can appear on this torch version",
+    and registration/decomposition become no-ops for the fused key.
+    """
+    return getattr(getattr(torch.ops.aten, "_fused_rms_norm", None), "default", None)
+
+
 def _rms_norm_decomposition_table() -> dict[Any, Any]:
     """Markat's aten-to-aten decomposition table for the RMSNorm ops."""
-    return {
-        torch.ops.aten._fused_rms_norm.default: _decompose_fused_rms_norm,
-        torch.ops.aten.rms_norm.default: _decompose_rms_norm,
-    }
+    table: dict[Any, Any] = {torch.ops.aten.rms_norm.default: _decompose_rms_norm}
+    fused_op = _fused_rms_norm_op()
+    if fused_op is not None:
+        table[fused_op] = _decompose_fused_rms_norm
+    return table
 
 
 def _ensure_fused_rms_norm_decomposition_registered() -> None:
@@ -190,13 +203,15 @@ def _ensure_fused_rms_norm_decomposition_registered() -> None:
     verified) this is a no-op, and on versions where the entry is missing
     (2.11) the dynamo exporter's onnx-friendly decomposition table, built
     as ``default_decompositions()`` union ``decomposition_table``, picks the
-    Markat decomposition up.
+    Markat decomposition up. On torch < 2.8 the op does not exist, the
+    resolver returns ``None``, and registration is a no-op.
     """
+    fused_op = _fused_rms_norm_op()
+    if fused_op is None:
+        return
     from torch._decomp import decomposition_table
 
-    decomposition_table.setdefault(
-        torch.ops.aten._fused_rms_norm.default, _decompose_fused_rms_norm
-    )
+    decomposition_table.setdefault(fused_op, _decompose_fused_rms_norm)
 
 
 def _is_rms_norm_target(target: Any) -> bool:
@@ -246,7 +261,9 @@ def _pre_decompose_rms_norm(
         )
         return exported.run_decompositions(_rms_norm_decomposition_table())
     except Exception as exc:
-        if _model_contains_rms_norm(model, fused_only=True):
+        if _fused_rms_norm_op() is not None and _model_contains_rms_norm(
+            model, fused_only=True
+        ):
             raise RuntimeError(
                 "Markat could not decompose aten._fused_rms_norm for ONNX export; "
                 "the dynamo exporter has no ONNX function or decomposition for "
