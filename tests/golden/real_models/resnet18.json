@@ -1454,6 +1454,11 @@
       "count": 20,
       "phase": "affine_folding",
       "rule": "conv_bn_fusion"
+    },
+    {
+      "count": 1,
+      "phase": "algebraic_egraph",
+      "rule": "layout_canonical_flatten"
     }
   ]
 }
