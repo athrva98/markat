@@ -101,6 +101,44 @@ def _addmm_beta_alpha_is_one(node: fx.Node) -> bool:
     return _alpha_is_one(beta) and _alpha_is_one(alpha)
 
 
+def _size_arg_value(dim: Any) -> int | None:
+    """Literal extent of one ``size(i)`` node argument, or ``None``.
+
+    Shared by the reshape/view resolver (MKT-1351) and the transpose
+    resolver (MKT-1357) so the accepted spelling has exactly one owner:
+    a ``call_method`` ``size`` node with no keywords, exactly two
+    arguments, a node source, and a non-bool literal int index (negative
+    indices normalized against the source rank). The source shape must
+    be present and fully concrete (``extract_node_shape_dtype`` +
+    ``concrete_shape``); the returned extent is then exactly the runtime
+    ``size(i)`` under the static-shape contract ``propagate_metadata``
+    recorded. Every other spelling -- a non-size node (``x.shape``, a
+    getitem, an ``aten.sym_size`` export node), a keyword/no-index/
+    computed/bool-index ``size``, an out-of-range index, or a
+    missing/symbolic source shape -- returns ``None``.
+    """
+    if not (
+        isinstance(dim, fx.Node)
+        and dim.op == "call_method"
+        and dim.target == "size"
+        and not dim.kwargs
+        and len(dim.args) == 2
+        and isinstance(dim.args[0], fx.Node)
+        and isinstance(dim.args[1], int)
+        and not isinstance(dim.args[1], bool)
+    ):
+        return None
+    source_shape = concrete_shape(extract_node_shape_dtype(dim.args[0])[0])
+    if source_shape is None:
+        return None
+    index = int(dim.args[1])
+    if index < 0:
+        index += len(source_shape)
+    if not 0 <= index < len(source_shape):
+        return None
+    return source_shape[index]
+
+
 def _resolve_size_arg_reshape_dims(node: fx.Node) -> tuple[int, ...] | None:
     """Resolve ``size()``-arg reshape/view dims from propagated metadata.
 
@@ -144,27 +182,11 @@ def _resolve_size_arg_reshape_dims(node: fx.Node) -> tuple[int, ...] | None:
                 infer_count += 1
             resolved.append(int(dim))
             continue
-        if not (
-            isinstance(dim, fx.Node)
-            and dim.op == "call_method"
-            and dim.target == "size"
-            and not dim.kwargs
-            and len(dim.args) == 2
-            and isinstance(dim.args[0], fx.Node)
-            and isinstance(dim.args[1], int)
-            and not isinstance(dim.args[1], bool)
-        ):
+        value = _size_arg_value(dim)
+        if value is None:
             return None
         saw_size_arg = True
-        source_shape = concrete_shape(extract_node_shape_dtype(dim.args[0])[0])
-        if source_shape is None:
-            return None
-        index = int(dim.args[1])
-        if index < 0:
-            index += len(source_shape)
-        if not 0 <= index < len(source_shape):
-            return None
-        resolved.append(source_shape[index])
+        resolved.append(value)
     if not saw_size_arg or infer_count > 1:
         return None
     for dim, extent in zip(resolved, node_shape):
@@ -182,6 +204,79 @@ def _resolve_size_arg_reshape_dims(node: fx.Node) -> tuple[int, ...] | None:
     if input_numel != node_numel:
         return None
     return tuple(resolved)
+
+
+def _resolve_size_arg_transpose_dims(node: fx.Node) -> tuple[int, int] | None:
+    """Resolve ``size()``-arg transpose dims from propagated metadata.
+
+    MKT-1357 extends the MKT-1351 size-arg contract from reshape/view to
+    ``transpose``: FX-traced code spells transposes as
+    ``x.transpose(0, x.size(0))``, and the literal-only lowering left
+    every such node an opaque leaf even though the lifting gate already
+    admitted it. A dim argument may be a ``size()`` node resolved by the
+    shared ``_size_arg_value`` helper (literal int index, negative
+    indices normalized against the source rank, the size source may
+    differ from the transpose input) or a literal int (negative values
+    normalized against the transpose input rank), in either position,
+    but only when *every* shape the resolution needs is present, fully
+    concrete, and mutually consistent:
+
+    - the transpose node's own propagated output shape and its input
+      shape (via ``extract_node_shape_dtype`` + ``concrete_shape``) are
+      concrete int tuples of equal rank -- a symbolic dim declines;
+    - each size() source node's propagated shape is concrete, so the
+      substituted value is exactly the runtime ``size(i)``;
+    - each resolved dim lies in ``[0, rank)`` and swapping the two dims
+      in the input shape reproduces the output shape exactly.
+
+    Returns the normalized absolute ``(dim0, dim1)`` pair, so splice
+    re-emission carries literal dims (the MKT-1353 select precedent)
+    instead of the source spelling. At least one dim must be a
+    ``size()`` node: the literal-only lowering owns all-int spellings,
+    so the resolver declines them and the call site keeps exactly one
+    owner per spelling. Anything else -- a bool dim, a non-size node
+    argument, a keyword spelling on the transpose or the ``size()``
+    node, an out-of-range index or dim, or missing/symbolic/inconsistent
+    metadata -- returns ``None`` and the node stays an opaque leaf
+    verbatim.
+    """
+    if node.kwargs or len(node.args) != 3 or not isinstance(node.args[0], fx.Node):
+        return None
+    node_shape = concrete_shape(extract_node_shape_dtype(node)[0])
+    input_shape = concrete_shape(extract_node_shape_dtype(node.args[0])[0])
+    if node_shape is None or input_shape is None or len(node_shape) != len(input_shape):
+        return None
+    rank = len(input_shape)
+    resolved: list[int] = []
+    saw_size_arg = False
+    for dim in node.args[1:]:
+        if isinstance(dim, bool):
+            return None
+        if isinstance(dim, int):
+            normalized = int(dim) + rank if dim < 0 else int(dim)
+            if not 0 <= normalized < rank:
+                return None
+            resolved.append(normalized)
+            continue
+        value = _size_arg_value(dim)
+        if value is None:
+            return None
+        saw_size_arg = True
+        if not 0 <= value < rank:
+            return None
+        resolved.append(value)
+    if not saw_size_arg:
+        return None
+    expected = list(input_shape)
+    expected[resolved[0]], expected[resolved[1]] = (
+        expected[resolved[1]],
+        expected[resolved[0]],
+    )
+    if tuple(expected) != node_shape:
+        return None
+    return (resolved[0], resolved[1])
+
+
 def _clone_memory_format_kind(node: fx.Node) -> int | None:
     """Clone memory-format kind: 0 preserve (the default), 1 contiguous.
 
@@ -2259,6 +2354,19 @@ def run_egraph_simplification(
                         ENode("transpose", (c0,), (int(node.args[1]), int(node.args[2]))),
                         ClassMeta(shape=shape, dtype=dtype, is_const=is_const),
                     )
+                elif c0 is not None:
+                    # MKT-1357: size()-arg spellings resolve from propagated
+                    # metadata only under the concrete+consistent contract
+                    # in ``_resolve_size_arg_transpose_dims`` (the MKT-1351
+                    # reshape precedent); the resolved pair is normalized
+                    # absolute, so splice re-emission carries literal dims.
+                    # Every other spelling keeps the opaque-leaf fallback.
+                    dims = _resolve_size_arg_transpose_dims(node)
+                    if dims is not None:
+                        lifted_cid = eg.add(
+                            ENode("transpose", (c0,), dims),
+                            ClassMeta(shape=shape, dtype=dtype, is_const=is_const),
+                        )
             elif op_name == "t" and len(node.args) == 1:
                 c0 = _lift_arg(node.args[0])
                 if c0 is not None:
