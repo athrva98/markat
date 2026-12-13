@@ -44,3 +44,13 @@ regenerating them.
 
 The goldens intentionally exclude node names, weight values, and `gm.code`;
 they catch pass/graph regressions, not formatting.
+
+Regeneration log:
+
+- MKT-1359 (`vit_b_32.json` only): `before`/`after` `estimated_flops`
+  -768.0 and `estimated_memory_bytes` -5683.2, and nothing else. MKT-1349
+  registered `expand` as a layout-only descriptor, so the cost model prices
+  ViT's class-token `expand` (stamped `(1, 1, 768)`) at 0 FLOPs /
+  0.15 x out_bytes instead of the unknown-op fallback (768 FLOPs and
+  in+out bytes, 6144.0 -> 460.8). Node, module, and rewrite entries are
+  unchanged; parity is exact (relative L2 0.0, cosine 1.0).

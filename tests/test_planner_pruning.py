@@ -22,9 +22,14 @@ from markat.calibration.profiler import CalibrationProfile, LayerActivationStats
 from markat.config import HardwareProfile, QuantizationConfig, QuantScheme
 from markat.quantization.ops import _evaluate_quantized, build_quantized_module
 from markat.quantization.planner import (
+    _all_finite_bounded,
+    _all_zero_bounded,
     _CandidateEval,
     _DISTORTION_INFLATION,
     _emitted_lattice_distance,
+    _exact_zero_distortion_degenerate,
+    _PREDICATE_CHUNK_ELEMENTS,
+    _predicate_chunks,
     _evaluate_layer_candidates,
     _layer_work_flops,
     _qdq_overhead_work,
@@ -375,6 +380,110 @@ def test_degenerate_zero_weight_pruning_keeps_tied_candidates() -> None:
         assert cand.distortion == 0.0, scheme
     assert stats.forward_evals == 3  # reference + 2 evaluated candidates
     _assert_identity(stats)
+
+
+def test_bounded_predicates_match_full_tensor_semantics() -> None:
+    """MKT-1359: chunked finite/zero predicates equal the full-tensor forms.
+
+    Adversarial placements sit at chunk boundaries and tensor ends so an
+    off-by-one chunk walk (or a dropped tail chunk) flips an answer: inf in
+    the last element, NaN at the first element past the chunk budget,
+    a single nonzero in the final row, plus empty, 0-d, integer, complex,
+    and non-contiguous inputs.
+    """
+    # Per-row 1000 -> 262 rows per chunk, so 300 rows spans two chunks.
+    zeros = torch.zeros(300, 1000)
+    assert _all_finite_bounded(zeros) is True
+    assert _all_zero_bounded(zeros) is True
+    assert max(c.numel() for c in _predicate_chunks(zeros)) <= _PREDICATE_CHUNK_ELEMENTS
+    assert len(list(_predicate_chunks(zeros))) == 2
+
+    with_inf = zeros.clone()
+    with_inf[-1, -1] = float("inf")
+    assert _all_finite_bounded(with_inf) is False
+    assert _all_zero_bounded(with_inf) is False
+
+    with_nan = zeros.clone()
+    with_nan[262, 0] = float("nan")  # first row of the second chunk
+    assert _all_finite_bounded(with_nan) is False
+    assert _all_zero_bounded(with_nan) is False  # NaN counts as nonzero
+
+    one_nonzero = zeros.clone()
+    one_nonzero[-1, 0] = -0.0  # negative zero is still zero
+    assert _all_zero_bounded(one_nonzero) is True
+    one_nonzero[0, -1] = 1e-30
+    assert _all_zero_bounded(one_nonzero) is False
+    assert _all_finite_bounded(one_nonzero) is True
+
+    # A single-row contiguous tensor still bounds its chunk temporaries.
+    single_row = torch.zeros(1, 600_000)
+    single_row_chunks = list(_predicate_chunks(single_row))
+    assert len(single_row_chunks) >= 3
+    assert max(c.numel() for c in single_row_chunks) <= _PREDICATE_CHUNK_ELEMENTS
+    single_row[0, -1] = 1.0
+    assert _all_zero_bounded(single_row) is False
+
+    # Boundary inputs: empty (vacuous truth), 0-d, integer, complex.
+    empty = torch.empty(0, 5)
+    assert _all_finite_bounded(empty) is True
+    assert _all_zero_bounded(empty) is True
+    assert _all_finite_bounded(torch.tensor(0.0)) is True
+    assert _all_zero_bounded(torch.tensor(0.0)) is True
+    assert _all_finite_bounded(torch.tensor(float("inf"))) is False
+    assert _all_zero_bounded(torch.tensor(2.0)) is False
+    ints = torch.zeros(300, 1000, dtype=torch.int64)
+    assert _all_finite_bounded(ints) is True
+    ints[299, 999] = -1
+    assert _all_zero_bounded(ints) is False
+    cplx = torch.zeros(300, 1000, dtype=torch.complex64)
+    assert _all_finite_bounded(cplx) is True
+    cplx[0, 0] = complex(1.0, float("inf"))
+    assert _all_finite_bounded(cplx) is False
+
+    # Non-contiguous views chunk along dim 0 without a materializing copy.
+    base = torch.randn(1000, 300)
+    transposed = base.t()
+    assert not transposed.is_contiguous()
+    assert _all_finite_bounded(transposed) is True
+    assert _all_zero_bounded(transposed) is False
+    base.zero_()
+    assert _all_zero_bounded(transposed) is True
+
+
+def test_degenerate_gate_rejects_nonfinite_and_accepts_zero_paths() -> None:
+    """MKT-1359: the degenerate gate keeps its exact finiteness contract.
+
+    Zero weight or zero input admits the zero-distortion schemes only when
+    weight, input, and bias are all finite; a single NaN/Inf anywhere (or a
+    doubly-nonzero layer, or a non-Linear module) declines.
+    """
+    torch.manual_seed(17)
+    lin = nn.Linear(16, 8, bias=True)
+    x = torch.randn(4, 16)
+
+    with torch.no_grad():
+        lin.weight.zero_()
+    assert _exact_zero_distortion_degenerate(lin, x) is True
+    assert _exact_zero_distortion_degenerate(lin, torch.zeros(4, 16)) is True
+
+    bad_x = x.clone()
+    bad_x[0, 0] = float("inf")
+    assert _exact_zero_distortion_degenerate(lin, bad_x) is False
+
+    with torch.no_grad():
+        lin.weight[0, 0] = float("nan")
+    assert _exact_zero_distortion_degenerate(lin, torch.zeros(4, 16)) is False
+
+    with torch.no_grad():
+        lin.weight.zero_()
+        lin.bias[0] = float("-inf")  # type: ignore[union-attr]
+    assert _exact_zero_distortion_degenerate(lin, x) is False
+
+    with torch.no_grad():
+        lin.bias.zero_()  # type: ignore[union-attr]
+        lin.weight.fill_(0.5)
+    assert _exact_zero_distortion_degenerate(lin, x) is False
+    assert _exact_zero_distortion_degenerate(nn.Conv2d(3, 4, 3), x) is False
 
 
 def test_latency_unreachable_pruned_in_latency_mode() -> None:

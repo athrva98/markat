@@ -664,6 +664,26 @@ All notable changes to Markat are documented here. This project follows
   structure in CI with measured parity pins.
 
 ### Fixed
+- MKT-1359: restore the quantization peak-RSS gate and re-pin the ViT
+  golden cost stats. Root cause (bisected to MKT-1347): the degenerate
+  zero-distortion gate ran full-tensor ``torch.isfinite(weight)`` /
+  ``(weight == 0).all()`` over every eligible Linear, materializing a
+  weight-sized bool temporary -- measured +121 MB retained RSS for one
+  4096x4096 fp32 weight in a fresh subprocess (Windows), driving the
+  probe delta from the historical ~0.25-0.29x to 1.93x parameter bytes
+  (129.8 MB over the pre-simplify floor). The predicates now run chunked
+  along dim 0 (``_all_finite_bounded`` / ``_all_zero_bounded``, a
+  262,144-element budget, fused ``count_nonzero`` for the zero check)
+  with identical elementwise semantics, regression-tested at chunk
+  boundaries, for NaN/Inf placement, and on empty, 0-d, integer,
+  complex, and non-contiguous inputs. Measured probe growth after the
+  fix (Windows, three consecutive runs): 0.443x / 0.438x / 0.442x
+  parameter bytes (was 1.93x); the 1.25x budget is unchanged and no
+  numerical threshold moved. The ``vit_b_32`` golden delta is the
+  intended MKT-1349 ``expand`` pricing (cost fields only: -768.0 FLOPs
+  and -5683.2 estimated memory bytes in both ``before`` and ``after``;
+  nodes/modules/rewrites unchanged, parity exact) -- see
+  ``tests/golden/real_models/README.md``.
 - MKT-1356: re-pin the pass-runner boundary-splicing expectation to the
   MKT-1351 contract. The fixture's ``y.view(y.size(0), -1)`` now resolves
   from concrete propagated shapes ``(2, -1)``, lifts as a reshape e-node,

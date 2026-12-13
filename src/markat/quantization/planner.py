@@ -10,6 +10,7 @@ runtime and must be measured on it; this planner never assumes a speed factor.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 import math
 from typing import Any
@@ -505,6 +506,49 @@ def _static_grid_distortion_lower_bound(
     return lb_energy * scale_to_batch * (amp**2) * inflation
 
 
+# Element budget for the chunked all-finite / all-zero predicates below
+# (MKT-1359): a full-tensor ``torch.isfinite(w)`` materializes a bool tensor
+# of weight size before the reduction -- measured at +121 MB retained RSS for
+# a single 4096x4096 fp32 weight (Windows, fresh subprocess), which drove the
+# quantization peak-RSS gate to 1.93x parameter bytes. Chunking bounds the
+# bool temporary to this many elements with identical elementwise semantics.
+_PREDICATE_CHUNK_ELEMENTS = 262_144
+
+
+def _predicate_chunks(t: torch.Tensor) -> Iterator[torch.Tensor]:
+    """Yield views of ``t`` in bounded-element chunks.
+
+    Contiguous tensors flatten to a view and split by element budget (so a
+    single-row weight still bounds its temporaries); other tensors split
+    along dim 0 instead, since a flattened reshape could copy the whole
+    tensor -- their bound is one dim-0 slab of views.
+    """
+    if t.is_contiguous():
+        yield from t.reshape(-1).split(_PREDICATE_CHUNK_ELEMENTS)
+        return
+    if t.dim() == 0:
+        yield t
+        return
+    per_row = math.prod(t.shape[1:])
+    rows = max(1, _PREDICATE_CHUNK_ELEMENTS // max(per_row, 1))
+    yield from t.split(rows, dim=0)
+
+
+def _all_finite_bounded(t: torch.Tensor) -> bool:
+    """``torch.isfinite(t).all()`` without materializing a full-size bool."""
+    return all(
+        bool(torch.isfinite(chunk).all().item()) for chunk in _predicate_chunks(t)
+    )
+
+
+def _all_zero_bounded(t: torch.Tensor) -> bool:
+    """``(t == 0).all()`` via fused per-chunk counts (NaN counts nonzero)."""
+    return all(
+        int(torch.count_nonzero(chunk).item()) == 0
+        for chunk in _predicate_chunks(t)
+    )
+
+
 def _exact_zero_distortion_degenerate(mod: nn.Module, x_eval: torch.Tensor) -> bool:
     """True when ``_ZERO_DISTORTION_SCHEMES`` emit the reference exactly.
 
@@ -513,20 +557,22 @@ def _exact_zero_distortion_degenerate(mod: nn.Module, x_eval: torch.Tensor) -> b
     an all-zero weight dequantizes to zero under every zero-distortion
     scheme's round-to-nearest codes, and an all-zero input contributes
     zero through any dequantized weight; both leave only the clone-exact
-    bias, identical to the reference.
+    bias, identical to the reference. The finiteness/zero predicates run
+    chunked (MKT-1359) so a large weight never materializes a weight-sized
+    bool temporary here.
     """
     if not isinstance(mod, nn.Linear):
         return False
     bias = mod.bias
     with torch.no_grad():
-        if x_eval.numel() > 0 and not bool(torch.isfinite(x_eval).all().item()):
+        if x_eval.numel() > 0 and not _all_finite_bounded(x_eval):
             return False
-        if mod.weight.numel() > 0 and not bool(torch.isfinite(mod.weight).all().item()):
+        if mod.weight.numel() > 0 and not _all_finite_bounded(mod.weight):
             return False
-        if bias is not None and bias.numel() > 0 and not bool(torch.isfinite(bias).all().item()):
+        if bias is not None and bias.numel() > 0 and not _all_finite_bounded(bias):
             return False
-        x_zero = x_eval.numel() == 0 or bool((x_eval == 0).all().item())
-        w_zero = mod.weight.numel() == 0 or bool((mod.weight == 0).all().item())
+        x_zero = x_eval.numel() == 0 or _all_zero_bounded(x_eval)
+        w_zero = mod.weight.numel() == 0 or _all_zero_bounded(mod.weight)
     return x_zero or w_zero
 
 
