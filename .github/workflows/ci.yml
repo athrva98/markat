@@ -293,17 +293,27 @@ jobs:
           cache: pip
           cache-dependency-path: pyproject.toml
 
-      # cu128 torch (the #259 eval-proven stack): ships the CUDA runtime DLLs
-      # the CUDA-12 ORT build needs on the Windows GPU host.
-      - name: Install CUDA PyTorch
+      # Install order matters (learned from run 49073439460): the .[dev]
+      # extra pins torchvision==0.28.0, which replaces torch 2.11+cu128 with
+      # the CPU torch 2.13 wheel (gate then silently ran on CPU). So this
+      # job installs WITHOUT dev, pulls the harness deps, and installs the
+      # eval-proven cu128 pair LAST. cu128 torch also ships the CUDA runtime
+      # DLLs the CUDA-12 ORT build needs on the Windows GPU host.
+      - name: Install package (no dev extra) and GPU ONNX Runtime
         run: |
           python -m pip install --upgrade pip
-          python -m pip install torch==2.11.0+cu128 torchvision==0.26.0+cu128 --index-url https://download.pytorch.org/whl/cu128
-
-      - name: Install package and GPU ONNX Runtime
-        run: |
-          python -m pip install -e ".[dev]"
+          python -m pip install -e .
           python -m pip install "onnxruntime-gpu==1.23.2"
+
+      - name: Install real-model harness dependencies
+        run: >-
+          python -m pip install "lerobot[smolvla]==0.7.1"
+          "transformers>=5.22,<5.23" sentencepiece num2words huggingface_hub
+
+      - name: Install CUDA PyTorch (last, so nothing replaces it)
+        run: >-
+          python -m pip install torch==2.11.0+cu128 torchvision==0.26.0+cu128
+          --index-url https://download.pytorch.org/whl/cu128
 
       # Direct rustup instead of dtolnay/rust-toolchain: that composite
       # action runs every step with shell: bash, which on this host resolves
@@ -366,9 +376,6 @@ jobs:
           shutil.copy2(ext[0], os.path.join("src", "markat", os.path.basename(ext[0])))
           print(f"copied {ext[0]} into src/markat/")
 
-      - name: Install real-model harness dependencies
-        run: python -m pip install "lerobot==0.7.1" huggingface_hub
-
       - name: Cache Hugging Face hub (lerobot/smolvla_base)
         uses: actions/cache@v4
         with:
@@ -376,6 +383,21 @@ jobs:
           key: hf-hub-lerobot-smolvla_base-v2
           restore-keys: |
             hf-hub-lerobot-smolvla_base-
+
+      # Loud guard: on the GPU runner, CUDA must be visible to torch and
+      # ORT -- a CPU-only fallthrough here would silently void the gate.
+      - name: Verify CUDA visible to the runner
+        shell: python
+        run: |
+          import torch
+
+          assert torch.cuda.is_available(), "torch.cuda.is_available() is False on the GPU runner"
+          print(f"torch {torch.__version__} cuda device: {torch.cuda.get_device_name(0)}")
+          import onnxruntime as ort
+
+          providers = ort.get_available_providers()
+          print(f"onnxruntime {ort.__version__} providers: {providers}")
+          assert "CUDAExecutionProvider" in providers, providers
 
       - name: Run hard real-model gate
         run: python scripts/real_model_gate.py --model lerobot/smolvla_base --strict
