@@ -1056,6 +1056,23 @@ def _propagate_shapes_from_seeds(
                 else:
                     node.meta["markat_shape"] = s0
                 _stamp_dtype(node, dt0)
+            elif op_name == "select" and s0 is not None:
+                # MKT-1353: the output shape is the input shape minus the
+                # selected axis. Only a literal-int dim in range against
+                # the propagated rank stamps; every other spelling keeps
+                # the input-shape fallback (the e-graph lowering declines
+                # non-concrete shapes regardless).
+                dim = node.args[1] if len(node.args) >= 2 else None
+                if (
+                    isinstance(dim, int)
+                    and not isinstance(dim, bool)
+                    and -len(s0) <= dim < len(s0)
+                ):
+                    axis = dim + len(s0) if dim < 0 else dim
+                    node.meta["markat_shape"] = s0[:axis] + s0[axis + 1 :]
+                else:
+                    node.meta["markat_shape"] = s0
+                _stamp_dtype(node, dt0)
             elif op_name == "cat" and s0 is not None:
                 tensors = node.args[0] if node.args and isinstance(node.args[0], (list, tuple)) else ()
                 in_shapes = [

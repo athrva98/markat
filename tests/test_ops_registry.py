@@ -79,6 +79,9 @@ _ATEN_ADDMM_DEFAULT = _aten_overload("addmm", "default")
 _ATEN_CLONE_DEFAULT = _aten_overload("clone", "default")
 _ATEN_EXPAND_DEFAULT = _aten_overload("expand", "default")
 
+#: The ATen select.int overload (MKT-1353), likewise defensive.
+_ATEN_SELECT_INT = _aten_overload("select", "int")
+
 
 class _RegistryOps(nn.Module):
     """Traces one node for every registered call form plus unknown/kwargs/module ops."""
@@ -149,6 +152,9 @@ class _RegistryOps(nn.Module):
             torch.clone(x),
             x.clone(),
             x.expand(4, 8),
+            # MKT-1353: both select spellings lift (literal dim/index).
+            torch.select(x, 0, 0),
+            x.select(1, 0),
             # Registered targets carrying kwargs: the registry resolves them.
             # The tracer always materializes a ``dim`` kwarg for the
             # torch.split function form; MKT-1342 accepts the add ``alpha``
@@ -260,6 +266,19 @@ def _legacy_is_algebraic_node(node: fx.Node, modules: dict[str, nn.Module]) -> b
         return all(
             isinstance(size, int) and not isinstance(size, bool) and size >= -1
             for size in expand_sizes
+        )
+    # MKT-1353: select lifts only as the three-positional-argument form
+    # with literal non-bool int dim/index and no keywords.
+    if (
+        node.target is torch.select
+        or node.target is _ATEN_SELECT_INT
+        or (node.op == "call_method" and node.target == "select")
+    ):
+        if node.kwargs or len(node.args) != 3:
+            return False
+        return all(
+            isinstance(value, int) and not isinstance(value, bool)
+            for value in node.args[1:]
         )
     kwargs_allowed = (
         not node.kwargs
@@ -394,6 +413,7 @@ def test_liftable_descriptors_cover_the_canonical_gate_targets() -> None:
         torch.bmm,
         torch.addmm,
         torch.clone,
+        torch.select,
         torch.transpose,
         torch.t,
         torch.permute,
@@ -448,6 +468,8 @@ def test_liftable_descriptors_cover_the_canonical_gate_targets() -> None:
         # MKT-1349: aten.clone/expand join the liftable descriptors.
         ("clone", "default"),
         ("expand", "default"),
+        # MKT-1353: aten.select.int joins the liftable descriptors.
+        ("select", "int"),
         # MKT-1342: ATen elementwise spellings join the liftable descriptors.
         ("add", "Tensor"),
         ("add", "Scalar"),
@@ -470,6 +492,7 @@ def test_liftable_descriptors_cover_the_canonical_gate_targets() -> None:
         "sigmoid",
         "clone",
         "expand",
+        "select",
         "transpose",
         "t",
         "permute",
@@ -659,6 +682,9 @@ def test_equivalent_spellings_map_to_one_descriptor() -> None:
     assert lookup_op(function_nodes[torch.clone]) is lookup_op(
         method_nodes["clone"]
     )
+    assert lookup_op(function_nodes[torch.select]) is lookup_op(
+        method_nodes["select"]
+    )
     # The ATen default overload resolves to the same descriptor as the F.*
     # spelling: torch.export and eager graphs cost identically.
     assert lookup_op(function_nodes[F.scaled_dot_product_attention]) is lookup_op(
@@ -695,7 +721,8 @@ def test_atten_overloads_resolve_to_the_canonical_descriptors() -> None:
             k = x.chunk(2, dim=0)
             t = x.split([2, 2], dim=0)
             ex = x.expand(4, 8)
-            return a, b, c, d, e, f, g, h, s[0], k[0], t[1], ex
+            se = x.select(0, 1)
+            return a, b, c, d, e, f, g, h, s[0], k[0], t[1], ex, se
 
     x = torch.randn(4, 8)
     ep = torch.export.export(_AtenLayoutOps().eval(), (x,), strict=False)
@@ -715,6 +742,8 @@ def test_atten_overloads_resolve_to_the_canonical_descriptors() -> None:
         # MKT-1349: clone and expand are liftable (guarded for clone).
         (("clone", "default"), "clone", True),
         (("expand", "default"), "expand", True),
+        # MKT-1353: select.int is liftable.
+        (("select", "int"), "select", True),
     ]
     seen: set[str] = set()
     for (name, overload), descriptor_name, liftable in expected:
@@ -728,7 +757,7 @@ def test_atten_overloads_resolve_to_the_canonical_descriptors() -> None:
         assert _is_algebraic_node(node, modules) is liftable
         seen.add(descriptor_name)
     # The export graph exercises every overload group above.
-    assert {"reshape", "transpose", "permute", "contiguous", "split", "chunk", "clone", "expand"} <= seen
+    assert {"reshape", "transpose", "permute", "contiguous", "split", "chunk", "clone", "expand", "select"} <= seen
     # detach is elided by canonicalization before the gate sees it.
     detach = _aten_overload("detach", "default")
     if detach is not None:
@@ -879,6 +908,7 @@ def test_registry_descriptor_invariants() -> None:
         "linear",
         "addmm",
         "expand",
+        "select",
         "scaled_dot_product_attention",
         "getitem",
         "split",
@@ -941,6 +971,7 @@ def test_registry_semantic_flags() -> None:
         "view",
         "contiguous",
         "expand",
+        "select",
         "flatten",
         "unsqueeze",
         "squeeze",
@@ -962,6 +993,7 @@ def test_registry_semantic_flags() -> None:
         "addmm",
         "clone",
         "expand",
+        "select",
         "transpose",
         "t",
         "permute",
@@ -1017,7 +1049,7 @@ def test_registry_semantic_flags() -> None:
     # Exact-rank contractions and dim-indexed layout ops are not equivariant
     # under a prepended batch dimension.
     for name in ("mm", "bmm", "transpose", "t", "permute", "reshape", "view",
-                 "flatten", "unsqueeze", "squeeze", "unflatten", "expand", "multihead_attention"):
+                 "flatten", "unsqueeze", "squeeze", "unflatten", "expand", "select", "multihead_attention"):
         assert OP_REGISTRY[name].batch_equivariant is False
     # Metadata modelling boundaries: layout ops cost no arithmetic,
     # contiguous()/clone model their dense copy, linear defers to matmul+add,
@@ -1032,6 +1064,7 @@ def test_registry_semantic_flags() -> None:
         "contiguous",
         "clone",
         "expand",
+        "select",
         "getitem",
         "split",
         "chunk",
@@ -1039,6 +1072,7 @@ def test_registry_semantic_flags() -> None:
         assert OP_REGISTRY[name].flops_fn is not None
     assert OP_REGISTRY["view"].mem_bytes_fn is None
     assert OP_REGISTRY["expand"].mem_bytes_fn is None
+    assert OP_REGISTRY["select"].mem_bytes_fn is None
     assert OP_REGISTRY["contiguous"].mem_bytes_fn is not None
     assert OP_REGISTRY["clone"].mem_bytes_fn is not None
     assert OP_REGISTRY["linear"].flops_fn is None
@@ -1070,6 +1104,7 @@ _REVIEWED_LIFTABLE_NAMES = frozenset(
         "addmm",
         "clone",
         "expand",
+        "select",
         "transpose",
         "t",
         "permute",
@@ -1420,6 +1455,7 @@ def test_is_algebraic_node_expected_results() -> None:
         torch.bmm,
         torch.addmm,
         torch.clone,
+        torch.select,
         torch.transpose,
         torch.t,
         torch.permute,
@@ -1438,6 +1474,7 @@ def test_is_algebraic_node_expected_results() -> None:
         "sigmoid",
         "clone",
         "expand",
+        "select",
         "transpose",
         "t",
         "permute",

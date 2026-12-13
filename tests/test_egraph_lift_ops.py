@@ -27,6 +27,8 @@ from markat.egraph.pass_runner import (
     _is_load_bearing_contiguous,
     _lower_cat,
     _lower_einsum,
+    _normalize_select_dim_index,
+    _select_dim_index,
     _matmul_single_use,
     _permuted,
     _split_component_bounds,
@@ -2791,3 +2793,314 @@ def test_expand_metadata_propagates_broadcast_shape() -> None:
     propagate_metadata(gm, (torch.randn(2, 8),))
     expands = _expand_nodes(gm)
     assert [n.meta.get("markat_shape") for n in expands] == [(2, 8), (3, 2, 8)]
+
+
+# ---------------------------------------------------------------------------
+# MKT-1353: aten.select.int axis-dropping slice e-node
+# ---------------------------------------------------------------------------
+
+
+def _select_nodes(gm: fx.GraphModule) -> list[fx.Node]:
+    return [
+        node
+        for node in gm.graph.nodes
+        if (node.op == "call_method" and node.target == "select")
+        or (
+            node.op == "call_function"
+            and node.target in (torch.select, torch.ops.aten.select.int)
+        )
+    ]
+
+
+def _contiguous_nodes(gm: fx.GraphModule) -> list[fx.Node]:
+    return [
+        node
+        for node in gm.graph.nodes
+        if (node.op == "call_method" and node.target == "contiguous")
+        or (
+            node.op == "call_function"
+            and node.target is torch.ops.aten.contiguous.default
+        )
+    ]
+
+
+def test_select_spellings_resolve_and_pass_the_gate() -> None:
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    idx = graph.placeholder("idx")
+    accepted = [
+        graph.call_function(torch.ops.aten.select.int, (x, 0, 1)),
+        graph.call_function(torch.ops.aten.select.int, (x, -1, -1)),
+        graph.call_function(torch.select, (x, 0, 1)),
+        graph.call_method("select", (x, 0, 1)),
+    ]
+    for node in accepted:
+        descriptor = lookup_op(node)
+        assert descriptor is not None, (node.op, node.target)
+        assert descriptor.name == "select", (node.op, node.target)
+        assert descriptor.liftable is True, (node.op, node.target)
+        assert _is_algebraic_node(node, {}) is True, (node.args, node.kwargs)
+        assert _select_dim_index(node) is not None, (node.args, node.kwargs)
+    declined = [
+        graph.call_function(torch.ops.aten.select.int, (x, 0)),
+        graph.call_function(torch.ops.aten.select.int, (x, 0, 1, 2)),
+        graph.call_function(torch.ops.aten.select.int, (x, 0.0, 1)),
+        graph.call_function(torch.ops.aten.select.int, (x, 0, 1.5)),
+        graph.call_function(torch.ops.aten.select.int, (x, True, 1)),
+        graph.call_function(torch.ops.aten.select.int, (x, 0, False)),
+        graph.call_function(torch.ops.aten.select.int, (x, idx, 1)),
+        graph.call_function(torch.ops.aten.select.int, (x, 0, idx)),
+        graph.create_node(
+            "call_function", torch.ops.aten.select.int, (x, 0, 1), {"dim": 0}
+        ),
+        graph.call_function(torch.select, (x, 0, 1), {"bogus": 1}),
+    ]
+    for node in declined:
+        assert _is_algebraic_node(node, {}) is False, (node.args, node.kwargs)
+        assert _select_dim_index(node) is None, (node.args, node.kwargs)
+
+
+def test_select_normalized_dims_resolve_negative_spellings() -> None:
+    assert _normalize_select_dim_index((2, 4, 3), 0, 1) == (0, 1)
+    assert _normalize_select_dim_index((2, 4, 3), -1, -1) == (2, 2)
+    assert _normalize_select_dim_index((2, 4, 3), -3, 0) == (0, 0)
+    assert _normalize_select_dim_index((4,), 0, 3) == (0, 3)
+
+
+@pytest.mark.parametrize(
+    "shape,dim,index",
+    [
+        (None, 0, 0),
+        ((), 0, 0),
+        (("B", 4), 0, 0),
+        ((2, "S"), 1, 0),
+        ((2, True), 0, 0),
+        ((2, 4), 2, 0),
+        ((2, 4), -3, 0),
+        ((2, 4), 0, 2),
+        ((2, 4), 0, -3),
+        ((2, 4), 1, 4),
+        ((0, 4), 0, 0),
+        ((2, 4), True, 0),
+        ((2, 4), 0, False),
+        ((2, 4), 0.0, 0),
+        ((2, 4), 0, 1.0),
+    ],
+)
+def test_select_normalized_dims_reject_out_of_range_and_non_concrete(
+    shape, dim, index
+) -> None:
+    assert _normalize_select_dim_index(shape, dim, index) is None
+
+
+class _SelectTorchNegative(nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.select(x.permute(0, 2, 1), 1, -1) * 1.0
+
+
+class _SelectMethod(nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x.select(-1, 0) * 1.0
+
+
+class _SelectContiguousChain(nn.Module):
+    """select -> transpose -> matmul over a contiguous() input edge.
+
+    Before MKT-1353 the select was an opaque leaf, so the contiguous call
+    feeding it was load-bearing and could never fold: the permute below the
+    select and the transpose/matmul above it lived in disjoint islands.
+    """
+
+    def forward(self, x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        y = x.permute(0, 2, 1).contiguous()
+        z = torch.select(y, 1, -1)
+        return torch.matmul(z.transpose(0, 1), w) * 1.0
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize(
+    "module_type,sample",
+    [
+        (_SelectTorchNegative, torch.randn(2, 3, 4)),
+        (_SelectMethod, torch.randn(2, 3, 4)),
+    ],
+)
+def test_select_spellings_end_to_end_and_normalized_emission(
+    monkeypatch: pytest.MonkeyPatch, engine, module_type, sample
+) -> None:
+    torch.manual_seed(1353)
+    gm, events, reference, output = _run(monkeypatch, engine, module_type(), sample)
+    assert events, engine
+    assert torch.equal(output, reference), engine
+    selects = _select_nodes(gm)
+    assert len(selects) == 1, engine
+    # Canonical emission: the functional torch.select spelling with the
+    # normalized (non-negative) dim/index (slice precedent: absolute attrs).
+    assert selects[0].op == "call_function", engine
+    assert selects[0].target is torch.select, engine
+    if module_type is _SelectTorchNegative:
+        assert selects[0].args[1:] == (1, 3), engine
+    else:
+        assert selects[0].args[1:] == (2, 0), engine
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_select_unblocks_contiguous_layout_chain(
+    monkeypatch: pytest.MonkeyPatch, engine
+) -> None:
+    """Composition win: redundant_contiguous fires through the lifted select."""
+    torch.manual_seed(1354)
+    sample = (torch.randn(2, 3, 4), torch.randn(2, 5))
+    gm, events, reference, output = _run(
+        monkeypatch, engine, _SelectContiguousChain(), *sample
+    )
+    assert events, engine
+    assert "redundant_contiguous" in events[0].description, (engine, events)
+    assert torch.equal(output, reference), engine
+    assert _contiguous_nodes(gm) == [], engine
+    selects = _select_nodes(gm)
+    assert len(selects) == 1 and selects[0].target is torch.select, engine
+    assert selects[0].args[1:] == (1, 3), engine
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize(
+    "dim,index",
+    [(0, 7), (5, 0), (-3, 0), (0, -3)],
+)
+def test_select_out_of_range_declines_and_spelling_survives(
+    monkeypatch: pytest.MonkeyPatch, engine, dim, index
+) -> None:
+    """Out-of-range dim/index: the lowering declines, the ATen node stays."""
+    monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
+    monkeypatch.setenv("MARKAT_EGRAPH", engine)
+
+    def build(gm: fx.GraphModule, graph: fx.Graph) -> None:
+        x = graph.placeholder("x")
+        selected = graph.call_function(
+            torch.ops.aten.select.int, (x, dim, index)
+        )
+        graph.output(
+            graph.call_function(operator.mul, (selected, 1.0))
+        )
+
+    gm = _aten_gm(build)
+    events = run_egraph_simplification(
+        gm,
+        config=AlgebraicConfig(enabled=True),
+        hardware=HardwareProfile(),
+        example_inputs=(torch.randn(2, 4),),
+    )
+    assert isinstance(events, list), engine
+    selects = _select_nodes(gm)
+    assert len(selects) == 1, engine
+    assert selects[0].target is torch.ops.aten.select.int, engine
+    assert selects[0].args[1:] == (dim, index), engine
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_select_unknown_shapes_do_not_raise(
+    monkeypatch: pytest.MonkeyPatch, engine
+) -> None:
+    """No example inputs: the concrete-shape gate declines the lift."""
+    monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
+    monkeypatch.setenv("MARKAT_EGRAPH", engine)
+    gm = fx.symbolic_trace(_SelectContiguousChain().eval())
+    events = run_egraph_simplification(
+        gm,
+        config=AlgebraicConfig(enabled=True),
+        hardware=HardwareProfile(),
+        example_inputs=None,
+    )
+    assert isinstance(events, list), engine
+
+
+def test_select_enode_cost_prices_dropped_axis_output() -> None:
+    """Select prices as a view on its dropped-axis output extent (MKT-1353)."""
+    eg = EGraph()
+    x = _leaf(eg, "x", (2, 4, 3))
+    selected = eg.add(
+        ENode("select", (x,), (1, 3)),
+        ClassMeta(shape=(2, 3), dtype=torch.float32),
+    )
+    malformed = eg.add(
+        ENode("select", (x,), (9, 0)),
+        ClassMeta(shape=(2, 3), dtype=torch.float32),
+    )
+    cost = _make_enode_cost_fn(RooflineCostModel(HardwareProfile()))
+    selected_node = next(iter(eg.classes[selected].nodes))
+    malformed_node = next(iter(eg.classes[malformed].nodes))
+    # 6 output elements at the 15% view rate, plus tiebreak.
+    assert cost(selected_node, eg) == 6 * 4 * 0.15 * 1e-9 + 1e-5
+    assert cost(selected_node, eg) == cost(selected_node, eg)
+    # A malformed axis falls back to the input extent rather than raising.
+    assert cost(malformed_node, eg) == 24 * 4 * 0.15 * 1e-9 + 1e-5
+
+
+def test_select_metadata_stamps_dropped_axis() -> None:
+    """``select`` metadata is the input shape minus the selected dim."""
+    from markat.frontend.metadata import propagate_metadata
+
+    class _SelectMeta(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return torch.select(x, 0, 1).select(-1, 2)
+
+    gm = fx.symbolic_trace(_SelectMeta().eval())
+    propagate_metadata(gm, (torch.randn(2, 4, 3),))
+    selects = _select_nodes(gm)
+    assert [n.meta.get("markat_shape") for n in selects] == [(4, 3), (4,)]
+
+    def build(gm: fx.GraphModule, graph: fx.Graph) -> None:
+        x = graph.placeholder("x")
+        graph.output(
+            graph.call_function(torch.ops.aten.select.int, (x, -2, 0))
+        )
+
+    aten_gm = _aten_gm(build)
+    propagate_metadata(aten_gm, (torch.randn(2, 4, 3),))
+    assert _select_nodes(aten_gm)[0].meta.get("markat_shape") == (2, 3)
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_select_decomposed_census_lifts_and_unblocks_contiguous(
+    monkeypatch: pytest.MonkeyPatch, engine
+) -> None:
+    """Census (MKT-1353): the decomposed 3-layer TransformerEncoder carries
+    9 aten.select.int nodes (dim 0, indices 0/1/2 per layer), each fed by a
+    contiguous() whose only consumer is the select. Before the lift that
+    contiguous was load-bearing (opaque consumer), blocking the layout
+    chain; now every select passes the gate and the contiguous folds."""
+    from markat.frontend.metadata import propagate_metadata
+    from markat.ir import canonicalize_graph
+
+    torch.manual_seed(0)
+    layer = nn.TransformerEncoderLayer(
+        d_model=32, nhead=4, dim_feedforward=64, batch_first=True
+    )
+    model = nn.TransformerEncoder(layer, num_layers=3).eval()
+    sample = torch.randn(2, 4, 32)
+    gm = torch.export.export(model, (sample,), strict=False).run_decompositions().module()
+    propagate_metadata(gm, (sample,))
+    canonicalize_graph(gm)
+    propagate_metadata(gm, (sample,))
+    modules = dict(gm.named_modules())
+    selects = _select_nodes(gm)
+    assert len(selects) == 9, engine
+    assert {(n.args[1], n.args[2]) for n in selects} == {(0, 0), (0, 1), (0, 2)}
+    assert all(_is_algebraic_node(n, modules) for n in selects), engine
+    select_inputs = {n.args[0] for n in selects}
+    assert select_inputs <= set(_contiguous_nodes(gm)), engine
+    assert not any(
+        _is_load_bearing_contiguous(n, modules)
+        for n in _contiguous_nodes(gm)
+        if n in select_inputs
+    ), engine
+    events, reference, output = _run_gm(monkeypatch, engine, gm, sample)
+    assert events, engine
+    assert "redundant_contiguous" in events[0].description, (engine, events)
+    _assert_matches(output, reference)
+    post_selects = _select_nodes(gm)
+    assert len(post_selects) == 9, engine
+    assert all(
+        n.args[1] == 0 and n.args[2] in (0, 1, 2) for n in post_selects
+    ), engine

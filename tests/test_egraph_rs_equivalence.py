@@ -760,6 +760,41 @@ def clone_expand_transparency(eg: Any) -> None:
     )
 
 
+@scenario(
+    ["redundant_contiguous", "layout_canonical_transpose", "layout_canonical_permute"]
+)
+def select_congruence(eg: Any) -> None:
+    # MKT-1353: the select e-node itself matches no rule, but both engines
+    # hashcons it generically, so the contiguous fold below it and the
+    # double-transpose layout composition above it land identically. The
+    # permute pair around the select-rooted layout composes too.
+    x = _leaf(eg, "x", (2, 3, 4))
+    c = eg.add(
+        ENode("contiguous", (x,)),
+        ClassMeta(shape=(2, 3, 4), dtype=torch.float32),
+    )
+    s = eg.add(
+        ENode("select", (c,), (1, 2)),
+        ClassMeta(shape=(2, 4), dtype=torch.float32),
+    )
+    t = eg.add(
+        ENode("transpose", (s,), (0, 1)),
+        ClassMeta(shape=(4, 2), dtype=torch.float32),
+    )
+    eg.add(
+        ENode("transpose", (t,), (0, 1)),
+        ClassMeta(shape=(2, 4), dtype=torch.float32),
+    )
+    p = eg.add(
+        ENode("permute", (s,), ((1, 0),)),
+        ClassMeta(shape=(4, 2), dtype=torch.float32),
+    )
+    eg.add(
+        ENode("permute", (p,), ((1, 0),)),
+        ClassMeta(shape=(2, 4), dtype=torch.float32),
+    )
+
+
 @scenario(["mul_one_right", "mul_one_left", "div_one"])
 def multiplicative_identities(eg: Any) -> None:
     x = _leaf(eg, "x", (4, 8))
