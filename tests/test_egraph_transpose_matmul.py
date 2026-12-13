@@ -21,7 +21,11 @@ import pytest
 import torch
 
 from markat.egraph.core import ClassMeta, EGraph, ENode
-from markat.egraph.rules import _is_last_two_swap_layout, build_standard_rules
+from markat.egraph.rules import (
+    _is_last_two_swap_layout,
+    _matmul_intermediate_refused,
+    build_standard_rules,
+)
 
 
 def _leaf(
@@ -568,3 +572,26 @@ def test_permute_spanning_declines_non_last_two_permute() -> None:
     )
     eg.add(ENode("matmul", (perm, z)), ClassMeta(shape=(2, 4, 3, 32), dtype=torch.float32))
     assert _apply(eg, "matmul_permute_assoc_right") == []
+
+
+def test_matmul_intermediate_refused_mkt1364_semantics() -> None:
+    """Direct pin of the MKT-1364 guard the spanning rules compose with.
+
+    The helper is defined on this branch's dev lineage (1685a8f) and is the
+    verbatim transplant in integration commit f53a9b3; it is absent from
+    origin/main, where this branch's calls would otherwise have no
+    definition. Unknown bounds keep the legacy fire; known bounds refuse
+    exactly at overflow (> dtype max, non-finite) and wholly-subnormal
+    ranges, and fire at the dtype maximum boundary.
+    """
+    f32_max = 3.4028234663852886e38
+    assert _matmul_intermediate_refused(None, "float32") is False
+    assert _matmul_intermediate_refused((1e40, 0.0, True), "float32") is True
+    assert _matmul_intermediate_refused((float("inf"), 0.0, True), "float32") is True
+    assert _matmul_intermediate_refused((f32_max, 0.0, True), "float32") is False
+    assert _matmul_intermediate_refused((1e-40, 0.0, True), "float32") is True
+    assert _matmul_intermediate_refused((0.0, 0.0, True), "float32") is False
+    # Unknown dtype tags fall back to the float64 maximum, no subnormal leg.
+    assert _matmul_intermediate_refused((1e300, 0.0, True), "int64") is False
+    assert _matmul_intermediate_refused((1e-40, 0.0, True), "int64") is False
+    assert _matmul_intermediate_refused((float("inf"), 0.0, True), "int64") is True
