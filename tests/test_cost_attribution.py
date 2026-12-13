@@ -419,9 +419,19 @@ def test_census_structural_attention_scans_are_fused(
     # Fused (MKT-1346): fold scan (822) + shared-candidate attention scan
     # (709, MHA+SDPA+baddbmm from one snapshot) + shared-finder idiom scan
     # (709, eager/RMSNorm/RoPE recognizers + diagnostics from one sweep).
-    assert record.counters["pass_invocations"] == 3
-    assert record.nodes_scanned == 2240
-    # At least 40% below the pre-fusion baseline (5465 -> 2240 is -59%).
+    # MKT-1354 op-index gating then skips the attention scan on this census
+    # graph (zero call_module nodes, no functional SDPA, no bmm-named call)
+    # while the idiom scan stays because softmax/rsqrt triggers are present:
+    # 2240 - 709 = 1531 over 2 invocations, one skip recorded.
+    assert record.counters["pass_invocations"] == 2
+    assert record.nodes_scanned == 1531
+    assert record.counters["scans_skipped_no_candidates"] == 1
+    # One index build after the (always-run) fold invalidated the frontend
+    # snapshot, over the post-fold 709-node graph; the idiom gate reuses it
+    # because the skipped attention scan mutated nothing.
+    assert record.counters["op_index_builds"] == 1
+    assert record.counters["op_index_nodes_scanned"] == 709
+    # At least 40% below the pre-fusion baseline (5465 -> 1531 is -72%).
     assert record.nodes_scanned <= int(0.6 * _CENSUS_STRUCTURAL_BASELINE_NODES_SCANNED)
     assert _CENSUS_STRUCTURAL_BASELINE_INVOCATIONS == 8
     # Identity: the same structural events as the pre-fusion baseline --
@@ -432,6 +442,33 @@ def test_census_structural_attention_scans_are_fused(
         "decomposed_rmsnorm_to_fused_rms_norm": 32,
     }
     assert census_report.after.num_nodes == 387
+
+
+def test_census_entry_scans_index_gating_counters(
+    census_report: SimplificationReport,
+) -> None:
+    # MKT-1354 on the candidate-rich census graph: every entry scan whose
+    # trigger ops exist still runs and counts exactly as before (frontend
+    # canonicalize rewrites the 16 traced transpose methods; multistream
+    # sees repeated silu buckets), with each index build counted honestly
+    # in its own counter instead of ``nodes_scanned``.  Canonicalize ran,
+    # so its rewrites invalidated the frontend snapshot and the multistream
+    # gate rebuilt the index (second build) before running its scan.
+    frontend = census_report.cost_attribution["frontend"]
+    assert frontend.nodes_scanned == 822
+    assert frontend.counters["pass_invocations"] == 1
+    assert frontend.counters["op_index_builds"] == 1
+    assert frontend.counters["op_index_nodes_scanned"] == 822
+    assert frontend.counters.get("scans_skipped_no_candidates", 0) == 0
+    assert frontend.rewrites_by_rule == {"transpose_to_function": 16}
+
+    multistream = census_report.cost_attribution["multistream"]
+    assert multistream.nodes_scanned == 822
+    assert multistream.counters["pass_invocations"] == 1
+    assert multistream.counters["op_index_builds"] == 1
+    assert multistream.counters["op_index_nodes_scanned"] == 822
+    assert multistream.counters.get("scans_skipped_no_candidates", 0) == 0
+    assert multistream.rewrite_events == 0
 
 
 class _TinyPolicy(nn.Module):

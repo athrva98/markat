@@ -52,7 +52,10 @@ unregistered or unsafe form is likewise left untouched.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from markat.ir.op_index import OpTypeIndex
 
 import torch
 import torch.fx as fx
@@ -89,6 +92,57 @@ _ATEN_CHUNK = _aten_overload("chunk", "default")
 _ATEN_CONTIGUOUS = _aten_overload("contiguous", "default")
 _ATEN_CLONE = _aten_overload("clone", "default")
 _ATEN_DETACH = _aten_overload("detach", "default")
+
+#: ``call_method`` targets ``_canonicalize_method`` can rewrite or elide.
+_CANONICALIZE_METHOD_TARGETS = frozenset(
+    {
+        "view",
+        "reshape",
+        "transpose",
+        "permute",
+        "flatten",
+        "split",
+        "chunk",
+        "contiguous",
+        "clone",
+        "detach",
+    }
+)
+
+
+def canonicalize_has_candidates(index: OpTypeIndex) -> bool:
+    """True when ``canonicalize_graph`` could rewrite any node (MKT-1354).
+
+    Proof of the absence direction: ``_canonicalize_method`` acts only on
+    the method spellings in ``_CANONICALIZE_METHOD_TARGETS`` and
+    ``_canonicalize_function`` only on the ATen function targets below, so
+    a graph with neither contains zero candidates and the pass returns
+    ``[]`` without touching the graph.  Anything else -- any such method
+    or ATen layout node -- keeps the full scan.
+    """
+    if index.untrusted:
+        return True
+    if any(
+        index.method_count(name) > 0 for name in _CANONICALIZE_METHOD_TARGETS
+    ):
+        return True
+    aten_targets = (
+        _ATEN_VIEW,
+        _ATEN_RESHAPE,
+        _ATEN_TRANSPOSE_INT,
+        _ATEN_PERMUTE,
+        _ATEN_FLATTEN,
+        _ATEN_SPLIT,
+        _ATEN_SPLIT_WITH_SIZES,
+        _ATEN_CHUNK,
+        _ATEN_CONTIGUOUS,
+        _ATEN_CLONE,
+        _ATEN_DETACH,
+    )
+    return any(
+        target is not None and index.target_count("call_function", target) > 0
+        for target in aten_targets
+    )
 
 
 def _node_rank(node: fx.Node) -> int | None:

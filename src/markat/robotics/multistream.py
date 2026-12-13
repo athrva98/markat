@@ -46,7 +46,10 @@ from __future__ import annotations
 
 from collections import defaultdict
 import operator
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from markat.ir.op_index import OpTypeIndex
 
 import torch
 import torch.fx as fx
@@ -1584,6 +1587,54 @@ def _vectorize_submodule_streams(
         gm.graph.eliminate_dead_code()
 
     return total_stages, stream_widths, tuple(created_names), tuple(carried_lineages)
+
+
+def multistream_has_candidates(index: OpTypeIndex) -> bool:
+    """True when ``vectorize_isomorphic_streams`` could act or diagnose (MKT-1354).
+
+    Proof of the absence direction -- every sub-path needs one of:
+
+    - a *slice extraction*: the hoisted slice groups and the distinct-target
+      cluster declines key on ``_sibling_slice_info``, whose recognized
+      terminals are exactly the squeeze spellings, ``operator.getitem`` and
+      the select spellings counted below (method ``squeeze``/``select``,
+      ``torch.squeeze``/``torch.select``, ``aten.squeeze.dim``/``dims``,
+      ``aten.select.int``);
+    - a *repeated target bucket*: the grid-sample merge needs two nodes
+      whose targets are in ``GRID_SAMPLE_TARGETS`` (the group key omits the
+      target, so the combined count matters), the zipper, submodule-stream
+      and near-miss paths all group by ``(op, target)`` (near-miss by
+      ``(op, str(target))``) and only act on groups of two or more -- the
+      index's largest ``(op, str(target))`` bucket below two therefore
+      empties all of them, including the meta declines recorded only while
+      processing such a group and the near-miss diagnostic.
+
+    Placeholder-fed repeated zipper stages (no slice nodes at all) still
+    count through the repeated-bucket condition, so they are never gated.
+    """
+    if index.untrusted:
+        return True
+    if index.method_count("squeeze") > 0 or index.method_count("select") > 0:
+        return True
+    slice_function_targets = (
+        operator.getitem,
+        torch.select,
+        torch.squeeze,
+        _ATEN_SELECT_INT,
+        _ATEN_SQUEEZE_DIM,
+        _ATEN_SQUEEZE_DIMS,
+    )
+    if any(
+        target is not None and index.target_count("call_function", target) > 0
+        for target in slice_function_targets
+    ):
+        return True
+    grid_target_count = sum(
+        index.target_count("call_function", target) for target in GRID_SAMPLE_TARGETS
+    )
+    if grid_target_count >= 2:
+        return True
+    return index.max_str_target_bucket >= 2
 
 
 def vectorize_isomorphic_streams(
