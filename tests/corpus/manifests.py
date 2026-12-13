@@ -800,18 +800,26 @@ MANIFESTS: dict[str, Manifest] = {
     "egraph_slice_prune_1x1_conv": _manifest(
         "egraph_slice_prune_1x1_conv",
         "optimization_targets",
+        # MKT-1383: the factorised slot algebra now composes the canonical
+        # permute this entry's head-split-style layout previously declined
+        # on (straddling blocks), so layout_canonical_permute fires once
+        # alongside transpose/reshape in both engines; node_delta, flops
+        # and fidelity are unchanged.
         rule_multiset={
             "algebraic_egraph:slice_matmul+conv2d_1x1_bias_to_matmul"
-            "+layout_canonical_transpose+layout_canonical_reshape": 1,
+            "+layout_canonical_permute+layout_canonical_transpose"
+            "+layout_canonical_reshape": 1,
         },
         egraph_rule_multiset={
             "conv2d_1x1_bias_to_matmul": 1,
+            "layout_canonical_permute": 1,
             "layout_canonical_reshape": 1,
             "layout_canonical_transpose": 1,
             "slice_matmul": 1,
         },
         saturation_rule_multiset={
             "conv2d_1x1_bias_to_matmul": 1,
+            "layout_canonical_permute": 1,
             "layout_canonical_reshape": 1,
             "layout_canonical_transpose": 1,
             "slice_matmul": 1,
