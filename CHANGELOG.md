@@ -7,6 +7,30 @@ All notable changes to Markat are documented here. This project follows
 ## [Unreleased]
 
 ### Added
+- MKT-1353: ``aten.select.int`` axis-dropping slice e-node (the MKT-1342
+  census's ranked #6 item). Census on the decomposed 3-layer
+  TransformerEncoder fixture: 9 ``aten.select.int`` nodes (dim 0, indices
+  0/1/2 per layer), each fed by a ``contiguous()`` whose only consumer is
+  the select and consumed by a reshape. The select resolved to no
+  descriptor, so it stayed an opaque leaf -- which also made the feeding
+  contiguous load-bearing, splitting the layout chain into disjoint
+  islands. A new canonical ``select`` descriptor (``aten.select.int``,
+  ``torch.select``, the ``Tensor.select`` method) lifts to a ``select``
+  e-node priced as a view on the dropped-axis output extent; the gate
+  accepts only the three-positional literal-int spelling, and the lowering
+  re-validates dim/index against the concrete propagated input shape,
+  normalizing negative spellings to absolute attrs (the static ``slice``
+  precedent) and declining out-of-range coordinates, symbolic/non-concrete
+  shapes, and inconsistent output metadata to the opaque fallback.
+  Splice re-emits ``torch.select`` over the normalized attrs, matching the
+  slice -> ``narrow`` canonical emission. Metadata propagation stamps the
+  dropped-axis shape for literal dims. No new rewrite rule exists (``select``
+  stays a slot-algebra root, like slice/expand), so the lift is shared by
+  both engines; the composition win is that rules now compose *through*
+  the select: the feeding contiguous folds via ``redundant_contiguous``
+  and transpose/permute chains above the select canonicalize against the
+  select-rooted layout. Outputs value-equal in both engines; corpus
+  manifests unchanged.
 - MKT-1351: FX ``size()``-arg reshape/view lowering from propagated shapes
   (MKT-1342 census ranked #5). FX-traced transformer code spells reshapes as
   ``x.reshape(x.size(0), -1)`` / ``x.view(x.size(0), x.size(1), -1)``; the

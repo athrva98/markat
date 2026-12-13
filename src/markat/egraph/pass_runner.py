@@ -226,6 +226,67 @@ def _expand_sizes(node: fx.Node) -> tuple[int, ...] | None:
     return tuple(int(size) for size in sizes)
 
 
+def _select_dim_index(node: fx.Node) -> tuple[int, int] | None:
+    """Raw ``(dim, index)`` of a select node, or ``None`` when not liftable.
+
+    Accepted spellings (MKT-1353): exactly three positional arguments
+    ``(input, dim, index)`` with no keywords and non-bool int ``dim`` /
+    ``index`` (the ATen ``select.int`` schema carries a ``SymInt`` index,
+    so a node, symbolic, float, or bool spelling carries no provable
+    literal coordinate and declines here, in the gate). Range and
+    concreteness validation against the input shape is the lowering
+    pass's job (``_normalize_select_dim_index``), mirroring how the gate
+    accepts expand sizes syntactically and the fold re-checks them.
+    """
+    if node.kwargs or len(node.args) != 3:
+        return None
+    dim, index = node.args[1], node.args[2]
+    if (
+        isinstance(dim, bool)
+        or not isinstance(dim, int)
+        or isinstance(index, bool)
+        or not isinstance(index, int)
+    ):
+        return None
+    return (int(dim), int(index))
+
+
+def _normalize_select_dim_index(
+    shape: tuple[Any, ...] | None, dim: Any, index: Any
+) -> tuple[int, int] | None:
+    """Absolute ``(dim, index)`` for a select over a concrete *shape*.
+
+    Both spellings normalize against the concrete propagated input shape
+    (negative ``dim`` against the rank, negative ``index`` against the
+    selected extent) -- the same absolute-attr canonicalization the static
+    ``slice`` e-node applies to its ``(axis, start, end)`` bounds, so
+    ``select(x, -1, -1)`` and ``select(x, rank - 1, extent - 1)`` hashcons
+    onto one e-node. ``None`` declines: a missing/non-concrete shape (any
+    symbolic or bool extent), a rank-0 input, a non-int/bool coordinate,
+    an out-of-range ``dim``, or an ``index`` outside the selected extent
+    (an extent-0 axis has no valid index).
+    """
+    concrete = concrete_shape(shape)
+    if concrete is None or not concrete:
+        return None
+    if (
+        isinstance(dim, bool)
+        or not isinstance(dim, int)
+        or isinstance(index, bool)
+        or not isinstance(index, int)
+    ):
+        return None
+    rank = len(concrete)
+    dim_norm = int(dim) + rank if int(dim) < 0 else int(dim)
+    if not 0 <= dim_norm < rank:
+        return None
+    extent = concrete[dim_norm]
+    index_norm = int(index) + extent if int(index) < 0 else int(index)
+    if not 0 <= index_norm < extent:
+        return None
+    return (dim_norm, index_norm)
+
+
 def _tensor_const_bounds(value: Any) -> tuple[float, float, bool] | None:
     """Per-element magnitude bounds of a lifted tensor constant (MKT-1331).
 
@@ -390,6 +451,11 @@ def _is_algebraic_node(node: fx.Node, modules: dict[str, nn.Module]) -> bool:
             # kind validation also decides load-bearing-contiguous
             # consumers (a declined clone is an opaque consumer there).
             return _clone_memory_format_kind(node) is not None
+        if descriptor.name == "select":
+            # MKT-1353: no keyword spelling lifts (the helper requires the
+            # three-positional literal form), so a keyword-carrying select
+            # stays opaque in both gate roles.
+            return _select_dim_index(node) is not None
         return True
     if descriptor is not None and descriptor.name == "addmm":
         # No keywords: positional scales (five-argument form) or the omitted
@@ -401,6 +467,10 @@ def _is_algebraic_node(node: fx.Node, modules: dict[str, nn.Module]) -> bool:
         return descriptor.liftable and _clone_memory_format_kind(node) is not None
     if descriptor is not None and descriptor.name == "expand":
         return descriptor.liftable and _expand_sizes(node) is not None
+    if descriptor is not None and descriptor.name == "select":
+        # MKT-1353: literal positional dim/index only; range/concreteness
+        # against the concrete input shape is re-validated at lowering.
+        return descriptor.liftable and _select_dim_index(node) is not None
     # Cost-only descriptors exist so the cost model can classify their
     # targets; the gate keeps them opaque so its accepted set is unchanged.
     return descriptor is not None and descriptor.liftable
@@ -701,6 +771,21 @@ def _make_enode_cost_fn(
             source = list(arg_shapes[0])
             source[axis] = end - start
             out_n = _numel_from_shape(tuple(source), bindings=resolved)
+            flops = 0.0
+            mem_bytes = float(out_n) * dt_bytes * 0.15
+        elif enode.op == "select":
+            # An axis-dropping view (MKT-1353): priced like ``slice`` at the
+            # 15% view rate on the dropped-axis output extent, zero FLOPs.
+            # A malformed axis (only reachable from a hand-built e-node)
+            # falls back to the input extent instead of raising.
+            in_shape = arg_shapes[0]
+            dim = int(enode.attrs[0]) if enode.attrs else -1
+            out_shape = (
+                in_shape[:dim] + in_shape[dim + 1 :]
+                if 0 <= dim < len(in_shape)
+                else in_shape
+            )
+            out_n = _numel_from_shape(out_shape, bindings=resolved)
             flops = 0.0
             mem_bytes = float(out_n) * dt_bytes * 0.15
         elif enode.op == "conv2d":
@@ -2240,6 +2325,43 @@ def run_egraph_simplification(
                         ENode("expand", (c0,), (sizes,)),
                         ClassMeta(shape=shape, dtype=dtype, is_const=is_const),
                     )
+            elif op_name == "select" and _select_dim_index(node) is not None:
+                # MKT-1353: an axis-dropping view e-node over normalized
+                # absolute (dim, index) attrs. The lowering re-validates
+                # the gate's literal spelling against the concrete input
+                # class shape -- out-of-range coordinates, symbolic or
+                # missing shapes, and a node output shape inconsistent
+                # with dropping the selected axis all decline to the
+                # opaque-leaf fallback below. Slot layouts stay rooted at
+                # the select class (dropping elements is not bijective).
+                dim_index = _select_dim_index(node)
+                c0 = _lift_arg(node.args[0])
+                if c0 is not None and dim_index is not None:
+                    in_shape = concrete_shape(
+                        eg.classes[eg.find(c0)].meta.shape
+                    )
+                    normalized = (
+                        _normalize_select_dim_index(in_shape, *dim_index)
+                        if in_shape is not None
+                        else None
+                    )
+                    if normalized is not None:
+                        dim_norm, _index_norm = normalized
+                        expected_shape = (
+                            in_shape[:dim_norm] + in_shape[dim_norm + 1 :]
+                        )
+                        node_shape = concrete_shape(shape)
+                        if node_shape is None or node_shape == expected_shape:
+                            lifted_cid = eg.add(
+                                ENode("select", (c0,), normalized),
+                                ClassMeta(
+                                    shape=expected_shape
+                                    if node_shape is None
+                                    else shape,
+                                    dtype=dtype,
+                                    is_const=is_const,
+                                ),
+                            )
             elif op_name == "flatten" and len(node.args) >= 1:
                 c0 = _lift_arg(node.args[0])
                 start = node.args[1] if len(node.args) >= 2 else 0
@@ -2589,6 +2711,15 @@ def run_egraph_simplification(
                 )
                 fx_n = gm.graph.call_method(
                     "expand", (child_vals[0], *expand_sizes)
+                )
+            elif enode.op == "select":
+                # MKT-1353: canonical emission is the functional
+                # ``torch.select`` spelling over the normalized absolute
+                # (dim, index) attrs (the slice -> ``torch.narrow``
+                # precedent: the e-node attrs, not the source spelling,
+                # are re-emitted).
+                fx_n = gm.graph.call_function(
+                    torch.select, (child_vals[0], enode.attrs[0], enode.attrs[1])
                 )
             elif enode.op == "layout":
                 layout = Layout.from_attrs(enode.attrs)
