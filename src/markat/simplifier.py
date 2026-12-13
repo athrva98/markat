@@ -12,7 +12,7 @@ import torch
 import torch.fx as fx
 import torch.nn as nn
 
-from markat.calibration.profiler import CalibrationProfiler, _extract_primary_tensor
+from markat.calibration.profiler import CalibrationProfiler, _output_reference_tensor
 from markat.config import SimplificationConfig
 from markat.cost_model import RooflineCostModel
 from markat.diagnostics.provenance import (
@@ -262,7 +262,9 @@ class MarkatSimplifier:
                 for batch in cal_batches:
                     raw = gm(*batch)
                     report.add_phase_counters("frontend", {"baseline_forwards": 1})
-                    t = _extract_primary_tensor(raw)
+                    # MKT-1370: baseline covers every tensor output, matching
+                    # the profiler reference the quantization guardrail reads.
+                    t = _output_reference_tensor(raw)
                     if t is not None:
                         baseline_outputs.append(t.detach().clone())
         _phase_timer_stop(report, "frontend", frontend_timer)
@@ -581,7 +583,7 @@ class MarkatSimplifier:
                         report.add_phase_counters(
                             "final_verification", {"fidelity_forwards": 1}
                         )
-                        sim_t = _extract_primary_tensor(sim_raw)
+                        sim_t = _output_reference_tensor(sim_raw)
                         if sim_t is not None:
                             ref_vecs.append(ref_t.float().reshape(-1).cpu())
                             sim_vecs.append(sim_t.float().reshape(-1).cpu())
