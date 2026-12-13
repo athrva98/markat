@@ -1310,7 +1310,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
             let my = meta(eg, y);
             let mz = meta(eg, z);
             let cid_meta = meta(eg, cid);
-            mx.shape.as_ref()?;
+            let sx = mx.shape.as_ref()?;
             let (sy, sz) = (my.shape.as_ref()?, mz.shape.as_ref()?);
             if sy.len() == 2 && sz.len() == 2 && sy[1] == sz[0] {
                 let yz_bounds = matmul_const_bounds(&my, &mz, &sy[1]);
@@ -1328,7 +1328,47 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                 );
                 Some(add_node(eg, "matmul", vec![x, yz], cid_meta))
             } else {
-                None
+                // MKT-1352 batched tier: concrete rank >= 2 operands, exactly
+                // equal batch prefixes, matching contraction axes, and the
+                // exact reassociated result shape on the matched class.
+                if sx.len() < 2 || sy.len() < 2 || sz.len() < 2 {
+                    return None;
+                }
+                let concrete = |shape: &[Dim]| shape.iter().all(|dim| matches!(dim, Dim::Int(_)));
+                if !concrete(sx) || !concrete(sy) || !concrete(sz) {
+                    return None;
+                }
+                if sx[..sx.len() - 2] != sy[..sy.len() - 2]
+                    || sy[..sy.len() - 2] != sz[..sz.len() - 2]
+                {
+                    return None;
+                }
+                if sx[sx.len() - 1] != sy[sy.len() - 2] || sy[sy.len() - 1] != sz[sz.len() - 2] {
+                    return None;
+                }
+                let mut expected = sx[..sx.len() - 2].to_vec();
+                expected.push(sx[sx.len() - 2].clone());
+                expected.push(sz[sz.len() - 1].clone());
+                if cid_meta.shape != Some(expected) {
+                    return None;
+                }
+                let yz_bounds = matmul_const_bounds(&my, &mz, &sy[sy.len() - 1]);
+                let mut yz_shape = sy[..sy.len() - 2].to_vec();
+                yz_shape.push(sy[sy.len() - 2].clone());
+                yz_shape.push(sz[sz.len() - 1].clone());
+                let yz = add_node(
+                    eg,
+                    "matmul",
+                    vec![y, z],
+                    ClassMeta {
+                        shape: Some(yz_shape),
+                        dtype: my.dtype.clone(),
+                        is_const: my.is_const && mz.is_const,
+                        scalar_val: None,
+                        const_bounds: yz_bounds,
+                    },
+                );
+                Some(add_node(eg, "matmul", vec![x, yz], cid_meta))
             }
         }
         "matmul_assoc_left" => {
@@ -1356,7 +1396,45 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                 );
                 Some(add_node(eg, "matmul", vec![xy, z], cid_meta))
             } else {
-                None
+                // MKT-1352 batched tier (see matmul_assoc_right).
+                if sx.len() < 2 || sy.len() < 2 || sz.len() < 2 {
+                    return None;
+                }
+                let concrete = |shape: &[Dim]| shape.iter().all(|dim| matches!(dim, Dim::Int(_)));
+                if !concrete(sx) || !concrete(sy) || !concrete(sz) {
+                    return None;
+                }
+                if sx[..sx.len() - 2] != sy[..sy.len() - 2]
+                    || sy[..sy.len() - 2] != sz[..sz.len() - 2]
+                {
+                    return None;
+                }
+                if sx[sx.len() - 1] != sy[sy.len() - 2] || sy[sy.len() - 1] != sz[sz.len() - 2] {
+                    return None;
+                }
+                let mut expected = sx[..sx.len() - 2].to_vec();
+                expected.push(sx[sx.len() - 2].clone());
+                expected.push(sz[sz.len() - 1].clone());
+                if cid_meta.shape != Some(expected) {
+                    return None;
+                }
+                let xy_bounds = matmul_const_bounds(&mx, &my, &sx[sx.len() - 1]);
+                let mut xy_shape = sx[..sx.len() - 2].to_vec();
+                xy_shape.push(sx[sx.len() - 2].clone());
+                xy_shape.push(sy[sy.len() - 1].clone());
+                let xy = add_node(
+                    eg,
+                    "matmul",
+                    vec![x, y],
+                    ClassMeta {
+                        shape: Some(xy_shape),
+                        dtype: mx.dtype.clone(),
+                        is_const: mx.is_const && my.is_const,
+                        scalar_val: None,
+                        const_bounds: xy_bounds,
+                    },
+                );
+                Some(add_node(eg, "matmul", vec![xy, z], cid_meta))
             }
         }
         "affine_matmul_collapse" => {
@@ -1781,24 +1859,49 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                 let (Some(sx), Some(sy)) = (mx.shape.as_ref(), my.shape.as_ref()) else {
                     continue;
                 };
-                if sx.len() != 2 || sy.len() != 2 {
+                // MKT-1352: batched tier mirrors rules.py -- concrete rank
+                // >= 2 operands, exactly equal batch prefixes, matching
+                // contraction axis, and the outer transpose swapping exactly
+                // the last two result axes.
+                if sx.len() < 2 || sy.len() < 2 {
                     continue;
                 }
+                let concrete = |shape: &[Dim]| shape.iter().all(|dim| matches!(dim, Dim::Int(_)));
+                if !concrete(sx) || !concrete(sy) {
+                    continue;
+                }
+                if sx[..sx.len() - 2] != sy[..sy.len() - 2] || sx[sx.len() - 1] != sy[sy.len() - 2]
+                {
+                    continue;
+                }
+                let ndim = sx.len() as i64;
                 let axes = {
-                    let a = d0.rem_euclid(2);
-                    let b = d1.rem_euclid(2);
-                    (a == 0 && b == 1) || (a == 1 && b == 0)
+                    let a = d0.rem_euclid(ndim);
+                    let b = d1.rem_euclid(ndim);
+                    (a == ndim - 2 && b == ndim - 1) || (a == ndim - 1 && b == ndim - 2)
                 };
                 if !axes {
                     continue;
                 }
+                let mut expected = sx[..sx.len() - 2].to_vec();
+                expected.push(sy[sy.len() - 1].clone());
+                expected.push(sx[sx.len() - 2].clone());
+                if cid_meta.shape != Some(expected) {
+                    continue;
+                }
+                let mut ty_shape = sy[..sy.len() - 2].to_vec();
+                ty_shape.push(sy[sy.len() - 1].clone());
+                ty_shape.push(sy[sy.len() - 2].clone());
+                let mut tx_shape = sx[..sx.len() - 2].to_vec();
+                tx_shape.push(sx[sx.len() - 1].clone());
+                tx_shape.push(sx[sx.len() - 2].clone());
                 let ty = add_node_attrs(
                     eg,
                     "transpose",
                     vec![y],
-                    vec![Attr::Int(0), Attr::Int(1)],
+                    vec![Attr::Int(ndim - 2), Attr::Int(ndim - 1)],
                     ClassMeta {
-                        shape: Some(vec![sy[1].clone(), sy[0].clone()]),
+                        shape: Some(ty_shape),
                         dtype: my.dtype.clone(),
                         is_const: my.is_const,
                         scalar_val: None,
@@ -1809,9 +1912,9 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     eg,
                     "transpose",
                     vec![x],
-                    vec![Attr::Int(0), Attr::Int(1)],
+                    vec![Attr::Int(ndim - 2), Attr::Int(ndim - 1)],
                     ClassMeta {
-                        shape: Some(vec![sx[1].clone(), sx[0].clone()]),
+                        shape: Some(tx_shape),
                         dtype: mx.dtype.clone(),
                         is_const: mx.is_const,
                         scalar_val: None,

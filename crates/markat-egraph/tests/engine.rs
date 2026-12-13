@@ -301,6 +301,90 @@ fn matmul_associativity_rejects_unknown_shapes() {
 }
 
 #[test]
+fn batched_matmul_associativity() {
+    // MKT-1352: equal batch prefixes on every operand, both directions.
+    let mut eg = EGraph::new();
+    let x = leaf(&mut eg, "x", &[2, 3, 4, 8], false);
+    let a = leaf(&mut eg, "a", &[2, 3, 8, 16], true);
+    let b = leaf(&mut eg, "b", &[2, 3, 16, 32], true);
+    let inner = eg.add(
+        ENode::new("matmul", vec![x, a], Vec::new()),
+        Some(meta(&[2, 3, 4, 16], false)),
+    );
+    let outer = eg.add(
+        ENode::new("matmul", vec![inner, b], Vec::new()),
+        Some(meta(&[2, 3, 4, 32], false)),
+    );
+    assert_eq!(
+        apply(&mut eg, "matmul_assoc_right"),
+        vec!["matmul_assoc_right"]
+    );
+    assert!(node_ops(&mut eg, outer).contains(&"matmul".to_string()));
+
+    let mut eg2 = EGraph::new();
+    let x2 = leaf(&mut eg2, "x", &[2, 3, 4, 8], false);
+    let a2 = leaf(&mut eg2, "a", &[2, 3, 8, 16], true);
+    let b2 = leaf(&mut eg2, "b", &[2, 3, 16, 32], true);
+    let inner2 = eg2.add(
+        ENode::new("matmul", vec![a2, b2], Vec::new()),
+        Some(meta(&[2, 3, 8, 32], true)),
+    );
+    let outer2 = eg2.add(
+        ENode::new("matmul", vec![x2, inner2], Vec::new()),
+        Some(meta(&[2, 3, 4, 32], false)),
+    );
+    assert_eq!(
+        apply(&mut eg2, "matmul_assoc_left"),
+        vec!["matmul_assoc_left"]
+    );
+    assert!(node_ops(&mut eg2, outer2).contains(&"matmul".to_string()));
+
+    // Unequal batch prefix declines.
+    let mut uneven = EGraph::new();
+    let x3 = leaf(&mut uneven, "x", &[2, 3, 4, 8], false);
+    let a3 = leaf(&mut uneven, "a", &[1, 3, 8, 16], true);
+    let b3 = leaf(&mut uneven, "b", &[2, 3, 16, 32], true);
+    let inner3 = uneven.add(
+        ENode::new("matmul", vec![x3, a3], Vec::new()),
+        Some(meta(&[2, 3, 4, 16], false)),
+    );
+    uneven.add(
+        ENode::new("matmul", vec![inner3, b3], Vec::new()),
+        Some(meta(&[2, 3, 4, 32], false)),
+    );
+    assert!(apply(&mut uneven, "matmul_assoc_right").is_empty());
+
+    // Symbolic batch extent is not concrete and declines.
+    let mut symbolic = EGraph::new();
+    let x4 = leaf(&mut symbolic, "x", &[2, 3, 4, 8], false);
+    let a4 = symbolic.add(
+        ENode::new("leaf", Vec::new(), vec![Attr::Str("a".into())]),
+        Some(ClassMeta {
+            shape: Some(vec![
+                Dim::Other("B".into()),
+                Dim::Int(3),
+                Dim::Int(8),
+                Dim::Int(16),
+            ]),
+            dtype: Some("torch.float32".to_string()),
+            is_const: true,
+            scalar_val: None,
+            const_bounds: None,
+        }),
+    );
+    let b4 = leaf(&mut symbolic, "b", &[2, 3, 16, 32], true);
+    let inner4 = symbolic.add(
+        ENode::new("matmul", vec![x4, a4], Vec::new()),
+        Some(meta(&[2, 3, 4, 16], false)),
+    );
+    symbolic.add(
+        ENode::new("matmul", vec![inner4, b4], Vec::new()),
+        Some(meta(&[2, 3, 4, 32], false)),
+    );
+    assert!(apply(&mut symbolic, "matmul_assoc_right").is_empty());
+}
+
+#[test]
 fn branch_merges_and_shape_guards() {
     let mut eg = EGraph::new();
     let x = leaf(&mut eg, "x", &[4, 8], false);
@@ -515,6 +599,55 @@ fn transpose_matmul_duality() {
         vec!["transpose_matmul_duality"]
     );
     assert!(node_ops(&mut eg, tr).contains(&"matmul".to_string()));
+}
+
+#[test]
+fn batched_transpose_matmul_duality() {
+    // MKT-1352: rank-4 operands with equal batch prefixes, last-two transpose.
+    let mut eg = EGraph::new();
+    let x = leaf(&mut eg, "x", &[2, 3, 4, 8], false);
+    let y = leaf(&mut eg, "y", &[2, 3, 8, 16], false);
+    let mm = eg.add(
+        ENode::new("matmul", vec![x, y], Vec::new()),
+        Some(meta(&[2, 3, 4, 16], false)),
+    );
+    let tr = eg.add(
+        ENode::new("transpose", vec![mm], vec![Attr::Int(-2), Attr::Int(-1)]),
+        Some(meta(&[2, 3, 16, 4], false)),
+    );
+    assert_eq!(
+        apply(&mut eg, "transpose_matmul_duality"),
+        vec!["transpose_matmul_duality"]
+    );
+    assert!(node_ops(&mut eg, tr).contains(&"matmul".to_string()));
+
+    // Wrong axes (batch dims) decline.
+    let mut bad = EGraph::new();
+    let x2 = leaf(&mut bad, "x", &[2, 3, 4, 8], false);
+    let y2 = leaf(&mut bad, "y", &[2, 3, 8, 16], false);
+    let mm2 = bad.add(
+        ENode::new("matmul", vec![x2, y2], Vec::new()),
+        Some(meta(&[2, 3, 4, 16], false)),
+    );
+    bad.add(
+        ENode::new("transpose", vec![mm2], vec![Attr::Int(0), Attr::Int(1)]),
+        Some(meta(&[3, 2, 4, 16], false)),
+    );
+    assert!(apply(&mut bad, "transpose_matmul_duality").is_empty());
+
+    // Unequal (broadcastable) batch prefix declines.
+    let mut uneven = EGraph::new();
+    let x3 = leaf(&mut uneven, "x", &[2, 3, 4, 8], false);
+    let y3 = leaf(&mut uneven, "y", &[1, 3, 8, 16], false);
+    let mm3 = uneven.add(
+        ENode::new("matmul", vec![x3, y3], Vec::new()),
+        Some(meta(&[2, 3, 4, 16], false)),
+    );
+    uneven.add(
+        ENode::new("transpose", vec![mm3], vec![Attr::Int(-2), Attr::Int(-1)]),
+        Some(meta(&[2, 3, 16, 4], false)),
+    );
+    assert!(apply(&mut uneven, "transpose_matmul_duality").is_empty());
 }
 
 #[test]

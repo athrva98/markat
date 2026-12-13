@@ -1406,6 +1406,14 @@ def build_standard_rules() -> list[RewriteRule]:
     )
 
     # 5. MatMul Associativity (bidirectional!): (X @ Y) @ Z <-> X @ (Y @ Z)
+    # MKT-1352: the 2-D-weight tier is preserved exactly. The batched tier
+    # additionally fires when every operand is concrete rank >= 2, all three
+    # batch prefixes are exactly equal (no broadcasting between operands),
+    # both contraction axes match, and the result class carries the exact
+    # reassociated shape. Layout e-nodes between the matmuls keep the
+    # patterns from matching at all (identity reshapes still compose via
+    # ``reshape_identity`` first); see the CHANGELOG entry for why no
+    # see-through-layout tier lands here.
     def _matmul_assoc_right(eg: EGraph, cid: int, s: dict[str, int]) -> int | None:
         mx, my, mz = eg.classes[s["x"]].meta, eg.classes[s["y"]].meta, eg.classes[s["z"]].meta
         if mx.shape is None or my.shape is None or mz.shape is None:
@@ -1423,7 +1431,29 @@ def build_standard_rules() -> list[RewriteRule]:
                 ),
             )
             return eg.add(ENode("matmul", (s["x"], yz)), eg.classes[cid].meta)
-        return None
+        sx = _concrete(eg, s["x"])
+        sy = _concrete(eg, s["y"])
+        sz = _concrete(eg, s["z"])
+        if sx is None or sy is None or sz is None:
+            return None
+        if len(sx) < 2 or len(sy) < 2 or len(sz) < 2:
+            return None
+        if sx[:-2] != sy[:-2] or sy[:-2] != sz[:-2]:
+            return None
+        if sx[-1] != sy[-2] or sy[-1] != sz[-2]:
+            return None
+        if _concrete(eg, cid) != sx[:-2] + (sx[-2], sz[-1]):
+            return None
+        yz = eg.add(
+            ENode("matmul", (s["y"], s["z"])),
+            ClassMeta(
+                shape=sy[:-2] + (sy[-2], sz[-1]),
+                dtype=my.dtype,
+                is_const=my.is_const and mz.is_const,
+                const_bounds=_matmul_const_bounds(my, mz, sy[-1]),
+            ),
+        )
+        return eg.add(ENode("matmul", (s["x"], yz)), eg.classes[cid].meta)
 
     def _matmul_assoc_left(eg: EGraph, cid: int, s: dict[str, int]) -> int | None:
         mx, my, mz = eg.classes[s["x"]].meta, eg.classes[s["y"]].meta, eg.classes[s["z"]].meta
@@ -1441,7 +1471,29 @@ def build_standard_rules() -> list[RewriteRule]:
                 ),
             )
             return eg.add(ENode("matmul", (xy, s["z"])), eg.classes[cid].meta)
-        return None
+        sx = _concrete(eg, s["x"])
+        sy = _concrete(eg, s["y"])
+        sz = _concrete(eg, s["z"])
+        if sx is None or sy is None or sz is None:
+            return None
+        if len(sx) < 2 or len(sy) < 2 or len(sz) < 2:
+            return None
+        if sx[:-2] != sy[:-2] or sy[:-2] != sz[:-2]:
+            return None
+        if sx[-1] != sy[-2] or sy[-1] != sz[-2]:
+            return None
+        if _concrete(eg, cid) != sx[:-2] + (sx[-2], sz[-1]):
+            return None
+        xy = eg.add(
+            ENode("matmul", (s["x"], s["y"])),
+            ClassMeta(
+                shape=sx[:-2] + (sx[-2], sy[-1]),
+                dtype=mx.dtype,
+                is_const=mx.is_const and my.is_const,
+                const_bounds=_matmul_const_bounds(mx, my, sx[-1]),
+            ),
+        )
+        return eg.add(ENode("matmul", (xy, s["z"])), eg.classes[cid].meta)
 
     rules.append(
         RewriteRule(
@@ -1850,26 +1902,50 @@ def build_standard_rules() -> list[RewriteRule]:
         )
     )
 
-    # 9. Transpose-MatMul Duality for 2D matrices: transpose(A @ B, -2, -1) -> transpose(B) @ transpose(A)
+    # 9. Transpose-MatMul Duality: transpose(A @ B, -2, -1) -> transpose(B) @ transpose(A)
+    # MKT-1352: generalised from 2-D to batched operands. Guards: both
+    # operand shapes concrete rank >= 2, batch prefixes exactly equal (no
+    # broadcasting), contraction axes match, the outer transpose swaps
+    # exactly the last two axes of the result, and the result class carries
+    # the exact transposed shape. A permute on an operand (the attention
+    # ``K^T`` spelling) is not this pattern and never fires here.
     def _transpose_matmul_duality(eg: EGraph, cid: int, s: dict[str, int]) -> int | None:
         ec_outer = eg.classes[cid]
         for outer_n in ec_outer.nodes:
             if outer_n.op != "transpose":
                 continue
             d0, d1 = outer_n.attrs
+            if (
+                isinstance(d0, bool)
+                or isinstance(d1, bool)
+                or not isinstance(d0, int)
+                or not isinstance(d1, int)
+            ):
+                continue
             mx = eg.classes[s["x"]].meta
             my = eg.classes[s["y"]].meta
-            if mx.shape is None or my.shape is None or len(mx.shape) != 2 or len(my.shape) != 2:
+            sx = _concrete(eg, s["x"])
+            sy = _concrete(eg, s["y"])
+            if sx is None or sy is None or len(sx) < 2 or len(sy) < 2:
                 continue
-            if {d0 % 2, d1 % 2} != {0, 1}:
+            if sx[:-2] != sy[:-2] or sx[-1] != sy[-2]:
+                continue
+            ndim = len(sx)
+            if {d0 % ndim, d1 % ndim} != {ndim - 2, ndim - 1}:
+                continue
+            if _concrete(eg, cid) != sx[:-2] + (sy[-1], sx[-2]):
                 continue
             ty = eg.add(
-                ENode("transpose", (s["y"],), (0, 1)),
-                ClassMeta(shape=(my.shape[1], my.shape[0]), dtype=my.dtype, is_const=my.is_const),
+                ENode("transpose", (s["y"],), (ndim - 2, ndim - 1)),
+                ClassMeta(
+                    shape=sy[:-2] + (sy[-1], sy[-2]), dtype=my.dtype, is_const=my.is_const
+                ),
             )
             tx = eg.add(
-                ENode("transpose", (s["x"],), (0, 1)),
-                ClassMeta(shape=(mx.shape[1], mx.shape[0]), dtype=mx.dtype, is_const=mx.is_const),
+                ENode("transpose", (s["x"],), (ndim - 2, ndim - 1)),
+                ClassMeta(
+                    shape=sx[:-2] + (sx[-1], sx[-2]), dtype=mx.dtype, is_const=mx.is_const
+                ),
             )
             return eg.add(ENode("matmul", (ty, tx)), eg.classes[cid].meta)
         return None
