@@ -14,6 +14,7 @@ import torch.nn.functional as F
 from markat.config import StructuralConfig
 from markat.structure.ops import DecomposedFastAttention, LowRankLinear
 from markat.structure.specializer import (
+    _find_attention_candidate_nodes,
     _try_specialize_decomposed_baddbmm_attention,
     _try_specialize_functional_sdpa,
     _try_specialize_mha,
@@ -329,6 +330,47 @@ def test_mha_nonzero_tuple_index_keeps_tuple_return_mode() -> None:
     assert events
     mod = gm.get_submodule("mha")
     assert isinstance(mod, DecomposedFastAttention) and mod.return_tuple is True
+
+
+class _SharedMHATwice(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.attn = nn.MultiheadAttention(32, 4, batch_first=True)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        a, _ = self.attn(x, x, x, need_weights=False)
+        b, _ = self.attn(a, a, a, need_weights=False)
+        return b
+
+
+def test_mha_shared_module_candidate_snapshot_covers_every_site() -> None:
+    """MKT-1367/MKT-1346: the shared candidate bucket holds both tied-module
+    sites, and specializing from that snapshot converts both and executes
+    to eager parity."""
+    torch.manual_seed(1367)
+    model = _SharedMHATwice().eval()
+    x = torch.randn(2, 8, 32)
+    with torch.no_grad():
+        ref = model(x)
+
+    gm = fx.symbolic_trace(model)
+    from markat.frontend.metadata import propagate_metadata
+
+    propagate_metadata(gm, (x,))
+    mha_nodes, _, _ = _find_attention_candidate_nodes(list(gm.graph.nodes))
+    attn_nodes = [n for n in mha_nodes if str(n.target) == "attn"]
+    assert len(attn_nodes) == 2
+
+    events = _try_specialize_mha(gm, _config(), {}, {}, candidate_nodes=mha_nodes)
+    assert [e.rule_name for e in events] == ["mha_to_fast_sdpa", "mha_to_fast_sdpa"]
+    mod = gm.get_submodule("attn")
+    assert isinstance(mod, DecomposedFastAttention)
+
+    gm.graph.eliminate_dead_code()
+    gm.graph.lint()
+    gm.recompile()
+    with torch.no_grad():
+        assert torch.allclose(ref, gm(x), atol=1e-5)
 
 
 def _baddbmm_guard_graph(
