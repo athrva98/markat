@@ -747,9 +747,11 @@ def _is_load_bearing_contiguous(node: fx.Node, modules: dict[str, nn.Module]) ->
 
 
 #: Whole-block descriptors lifted as transparent e-nodes (MKT-1379): the
-#: functional SDPA and LayerNorm spellings. No rule matches their e-nodes by
-#: name, so lifting only merges islands (congruence); the block-template
-#: recipe probe below keeps them opaque (see ``run_egraph_simplification``).
+#: functional SDPA and LayerNorm spellings. Slice 1 lifting only merged
+#: islands (congruence); MKT-1391 adds the cross-wall layout rules that
+#: match these e-node names, and the block-template recipe probe maps
+#: emitted whole-block steps back to their originals (see
+#: ``run_egraph_simplification`` and ``passes.block_templates``).
 _WHOLE_BLOCK_DESCRIPTOR_NAMES = frozenset(
     {"scaled_dot_product_attention", "layer_norm_functional"}
 )
@@ -3058,9 +3060,14 @@ def run_egraph_simplification(
     The hierarchical template pass disables it on the representative clone so
     the emitted rewrite is a pure call graph that can be remapped onto every
     isomorphic instance; it is enabled again on the real graph afterwards.
-    Since MKT-1379 the flag also keeps whole-block SDPA/LayerNorm nodes
-    opaque on the probe (their emitted steps are not yet recipe-remappable);
-    unrestricted runs lift them.
+    Since MKT-1391 the probe (``resynthesize=False``) lifts whole-block
+    SDPA/LayerNorm nodes too, so saturation and congruence see across
+    them; the recipe builder in ``markat.passes.block_templates`` maps an
+    emitted whole-block step back to its original node only when the
+    canonical operands are unchanged, and rejects the recipe (deterministic
+    per-instance fallback) when they changed -- the probe opacity now
+    applies exactly where extraction would duplicate an instance's aten
+    original as dead graph weight.
 
     ``cost_stats`` (MKT-1341) optionally collects exact integer counters for
     this invocation: ``egraph_calls``, ``egraph_nodes_scanned`` (graph size
@@ -3149,18 +3156,20 @@ def run_egraph_simplification(
             or _is_load_bearing_contiguous(node, modules)
             or _is_load_bearing_clone(node, modules)
             or (restrict_nodes is not None and node not in restrict_nodes)
-            # MKT-1379: the block-template recipe probe (``resynthesize`` is
-            # False) keeps whole-block ops opaque leaves. Its contract is a
-            # pure call graph remappable onto every isomorphic instance: a
-            # lifted SDPA/LayerNorm would splice as a *new* emitted step on
-            # the representative, and recipe instantiation would insert that
-            # step into every instance while the instance's own aten node
-            # survives as a dead leaf (measured on the real SmolVLA scene:
-            # +225 dead call nodes, +12 duplicate SDPA/LN sites in graph
-            # accounting, reachable graph unchanged). Declarative recipe
-            # support for whole-block steps is slice-2 territory; the
-            # probe keeps the exact pre-lift recipes until then.
-            or (not resynthesize and _is_whole_block_node(node))
+            # MKT-1391: the block-template recipe probe (``resynthesize``
+            # is False) lifts whole-block ops like unrestricted runs. The
+            # slice-1 blanket opacity existed because a lifted
+            # SDPA/LayerNorm spliced as a *new* emitted step on the
+            # representative, and recipe instantiation inserted that step
+            # into every instance while the instance's own aten node
+            # survived as a dead leaf (measured on the real SmolVLA scene:
+            # +225 dead call nodes). The recipe builder now maps an
+            # emitted whole-block step back to the representative's own
+            # original node when its canonical operands are unchanged
+            # (instantiation reuses each instance's own node), and rejects
+            # the recipe -- deterministic per-instance fallback on the
+            # real graph -- when the operands changed, which is exactly
+            # where extraction would duplicate/erase wrongly.
         ):
             scalar_val: float | None = None
             const_bounds: tuple[float, float, bool] | None = None

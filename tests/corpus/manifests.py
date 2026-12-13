@@ -704,9 +704,15 @@ MANIFESTS: dict[str, Manifest] = {
             "layout_canonical_transpose": 9,
             "layout_canonical_unsqueeze": 3,
         },
+        # MKT-1391 re-pin (measured): the recipe probe now lifts SDPA/LN,
+        # so representative saturation runs as one merged island instead
+        # of split islands -- the per-call triggered-name accounting for
+        # layout_canonical_transpose drops 20 -> 11 while every shipped
+        # outcome (rule_multiset, node_delta -45, graph props, fidelity
+        # floors) is byte-identical.
         saturation_rule_multiset={
             "layout_canonical_flatten": 3,
-            "layout_canonical_transpose": 20,
+            "layout_canonical_transpose": 11,
             "layout_canonical_unsqueeze": 3,
         },
         node_delta=-45,

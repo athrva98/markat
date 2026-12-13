@@ -16,7 +16,7 @@ use crate::fastmap::FastSet;
 use crate::slots::{concrete_shape, symbolic_shape, Layout, SymDim};
 
 /// The standard rule names in their canonical application order.
-pub const RULE_NAMES: [&str; 64] = [
+pub const RULE_NAMES: [&str; 70] = [
     "add_zero_right",
     "add_zero_left",
     "sub_zero",
@@ -81,6 +81,12 @@ pub const RULE_NAMES: [&str; 64] = [
     "slice_matmul",
     "conv2d_1x1_to_matmul",
     "conv2d_1x1_bias_to_matmul",
+    "layer_norm_transpose_outer",
+    "sdpa_transpose_batch",
+    "layer_norm_permute_outer",
+    "sdpa_permute_batch",
+    "layer_norm_reshape_outer",
+    "sdpa_reshape_batch",
 ];
 
 /// Layout e-nodes the slot map composes.
@@ -251,6 +257,18 @@ pub fn pattern_for(name: &str) -> Option<Pattern> {
             "conv2d",
             vec![Pattern::var("x"), Pattern::var("w"), Pattern::var("b")],
         ),
+        // MKT-1391 consumer-side cross-wall patterns: the layout is the
+        // outer op and the whole-block class binds to `x`; the apply fn
+        // walks that class for the first `layer_norm`/`sdpa` e-node.
+        "layer_norm_transpose_outer" | "sdpa_transpose_batch" => {
+            Pattern::op("transpose", vec![Pattern::var("x")])
+        }
+        "layer_norm_permute_outer" | "sdpa_permute_batch" => {
+            Pattern::op("permute", vec![Pattern::var("x")])
+        }
+        "layer_norm_reshape_outer" | "sdpa_reshape_batch" => {
+            Pattern::op("reshape", vec![Pattern::var("x")])
+        }
         _ => return None,
     };
     Some(pattern)
@@ -1100,6 +1118,469 @@ fn apply_layout_pushdown(
     None
 }
 
+/// Canonical class of one layout e-node applied to `operand` (MKT-1391):
+/// compose onto the operand's slot layout when representable (mirrors
+/// `_compose_layout_over` in `rules.py`), else fall back to the direct
+/// layout e-node with the caller-computed expected shape. The slot
+/// algebra's reshape (flatten then split at axis 0) cannot represent
+/// every prefix regrouping such as `(2, 6, 8) -> (2, 3, 2, 8)`.
+fn compose_layout_over(
+    eg: &mut EGraph,
+    operand: usize,
+    template: &ENode,
+    expected_shape: &[i64],
+) -> usize {
+    if let Some((base, layout)) = class_layout(eg, operand) {
+        if let Some(moved) = apply_layout_node(&layout, template) {
+            if let Some(canonical) = canonical_slot_class(eg, base, &moved) {
+                return canonical;
+            }
+        }
+    }
+    let operand_root = eg.find(operand);
+    let operand_meta = meta(eg, operand_root);
+    add_node_attrs(
+        eg,
+        &template.op,
+        vec![operand_root],
+        template.attrs.clone(),
+        ClassMeta {
+            shape: Some(dims_of(expected_shape)),
+            dtype: operand_meta.dtype,
+            is_const: operand_meta.is_const,
+            scalar_val: None,
+            const_bounds: None,
+            conflict: None,
+        },
+    )
+}
+
+/// First `layout_op` e-node in `cid` whose child is `x` (MKT-1391).
+fn crosswall_first_outer(eg: &mut EGraph, cid: usize, x: usize, layout_op: &str) -> Option<ENode> {
+    nodes_of(eg, cid)
+        .into_iter()
+        .find(|node| node.op == layout_op && !node.args.is_empty() && eg.find(node.args[0]) == x)
+}
+
+/// Pushed operand shapes, pushed output shape, and the mask layout
+/// template/expected shape for one SDPA batch rule (MKT-1391).
+type CrosswallPushed = (Vec<Vec<i64>>, Vec<i64>, Option<ENode>, Option<Vec<i64>>);
+
+/// Checked product of concrete extents; `None` on overflow (decline).
+fn prod_extents(values: &[i64]) -> Option<i64> {
+    values
+        .iter()
+        .try_fold(1i64, |acc, value| acc.checked_mul(*value))
+}
+
+/// Resolve one `-1` in a reshape target against `total`. Mirrors
+/// `_resolve_target_shape` in `rules.py`; any other negative declines via
+/// the caller's extent checks (a second `-1` or a negative extent makes
+/// the product test fail -- checked explicitly here for parity).
+fn resolve_target_shape(target: &[i64], total: i64) -> Option<Vec<i64>> {
+    let mut resolved: Vec<i64> = Vec::with_capacity(target.len());
+    let mut inferred: Option<usize> = None;
+    let mut known: i64 = 1;
+    for &dim in target {
+        if dim == -1 {
+            if inferred.is_some() {
+                return None;
+            }
+            inferred = Some(resolved.len());
+            resolved.push(-1);
+            continue;
+        }
+        if dim < 0 {
+            return None;
+        }
+        known = known.checked_mul(dim)?;
+        resolved.push(dim);
+    }
+    match inferred {
+        None => {
+            if known == total {
+                Some(resolved)
+            } else {
+                None
+            }
+        }
+        Some(index) => {
+            if known == 0 || total % known != 0 {
+                return None;
+            }
+            resolved[index] = total / known;
+            Some(resolved)
+        }
+    }
+}
+
+/// Right-aligned broadcast of batch prefixes. Mirrors
+/// `_broadcast_batch_prefixes` in `rules.py`.
+fn broadcast_batch_prefixes(prefixes: &[Vec<i64>]) -> Option<Vec<i64>> {
+    let rank = prefixes.iter().map(Vec::len).max().unwrap_or(0);
+    let mut out = Vec::with_capacity(rank);
+    for i in 0..rank {
+        let extents: Vec<i64> = prefixes
+            .iter()
+            .map(|prefix| {
+                if i + prefix.len() >= rank {
+                    prefix[i + prefix.len() - rank]
+                } else {
+                    1
+                }
+            })
+            .collect();
+        let peak = extents.iter().copied().max().unwrap_or(1);
+        if extents.iter().any(|extent| *extent != 1 && *extent != peak) {
+            return None;
+        }
+        out.push(peak);
+    }
+    Some(out)
+}
+
+/// `layout(layer_norm(x)) -> layer_norm(layout(x))` for outer-only layouts
+/// (MKT-1391). Proof sketch and declining guards mirror
+/// `_apply_layer_norm_outer` in `rules.py`: normalization is per outer
+/// index over the trailing normalized suffix, so a layout re-indexing
+/// only outer axes (permute fixing normalized positions pointwise)
+/// moves whole normalized vectors intact and the affine lookup is
+/// unchanged. Declines: any normalized-axis contact, non-concrete or
+/// suffix-mismatched shapes, affine shape mismatch, `cudnn_enable`
+/// truthy (different kernel rounding), dtype tag mismatch/unknown, and
+/// a result class shape differing from the computed pushed shape.
+fn apply_layer_norm_outer(eg: &mut EGraph, cid: usize, x: usize, layout_op: &str) -> Option<usize> {
+    let x = eg.find(x);
+    let outer = crosswall_first_outer(eg, cid, x, layout_op)?;
+    let ln = nodes_of(eg, x)
+        .into_iter()
+        .find(|node| node.op == "layer_norm")?;
+    if !(1..=3).contains(&ln.args.len()) || ln.attrs.len() != 3 {
+        return None;
+    }
+    let normalized_shape = attr_int_tuple(&ln, 0)?;
+    if normalized_shape.is_empty() || attr_int(&ln, 2)? != 0 {
+        return None;
+    }
+    let in_cid = eg.find(ln.args[0]);
+    let in_shape = concrete(eg, in_cid)?;
+    let rank = in_shape.len();
+    let r = normalized_shape.len();
+    if r > rank || in_shape[rank - r..] != normalized_shape[..] {
+        return None;
+    }
+    for affine in &ln.args[1..] {
+        let affine_root = eg.find(*affine);
+        if concrete(eg, affine_root).as_deref() != Some(normalized_shape.as_slice()) {
+            return None;
+        }
+    }
+    let result_tag = dtype_tag_of(&meta(eg, cid).dtype).to_string();
+    let input_tag = dtype_tag_of(&meta(eg, in_cid).dtype).to_string();
+    let x_tag = dtype_tag_of(&meta(eg, x).dtype).to_string();
+    if result_tag.is_empty() || result_tag != input_tag || x_tag != input_tag {
+        return None;
+    }
+    let outer_rank = rank - r;
+    let pushed_shape: Vec<i64> = match layout_op {
+        "transpose" => {
+            if outer.attrs.len() != 2 {
+                return None;
+            }
+            let d0 = attr_int(&outer, 0)?;
+            let d1 = attr_int(&outer, 1)?;
+            let rank_i = rank as i64;
+            if !(-rank_i..rank_i).contains(&d0) || !(-rank_i..rank_i).contains(&d1) {
+                return None;
+            }
+            let p0 = d0.rem_euclid(rank_i) as usize;
+            let p1 = d1.rem_euclid(rank_i) as usize;
+            if p0.max(p1) >= outer_rank {
+                return None;
+            }
+            let mut shape = in_shape.clone();
+            shape.swap(p0, p1);
+            shape
+        }
+        "permute" => {
+            let raw = attr_int_tuple(&outer, 0)?;
+            if raw.len() != rank {
+                return None;
+            }
+            let rank_i = rank as i64;
+            if raw.iter().any(|d| !(-rank_i..rank_i).contains(d)) {
+                return None;
+            }
+            let perm: Vec<usize> = raw.iter().map(|d| d.rem_euclid(rank_i) as usize).collect();
+            let mut sorted = perm.clone();
+            sorted.sort_unstable();
+            if sorted != (0..rank).collect::<Vec<_>>() {
+                return None;
+            }
+            if perm[outer_rank..] != (outer_rank..rank).collect::<Vec<_>>()[..] {
+                return None;
+            }
+            perm.iter().map(|p| in_shape[*p]).collect()
+        }
+        _ => {
+            let target_raw = attr_int_tuple(&outer, 0)?;
+            let total = prod_extents(&in_shape)?;
+            let target = resolve_target_shape(&target_raw, total)?;
+            if target.len() < r || target[target.len() - r..] != normalized_shape[..] {
+                return None;
+            }
+            // No separate prefix-product check: resolving against the
+            // input total forces prod(target) == prod(in_shape), and the
+            // suffix equality forces the prefix products equal.
+            target
+        }
+    };
+    if concrete(eg, cid).as_deref() != Some(pushed_shape.as_slice()) {
+        return None;
+    }
+    let moved_in = compose_layout_over(eg, in_cid, &outer, &pushed_shape);
+    let mut args = vec![moved_in];
+    args.extend(ln.args[1..].iter().map(|arg| eg.find(*arg)));
+    let cid_meta = meta(eg, cid);
+    Some(add_node_attrs(
+        eg,
+        "layer_norm",
+        args,
+        ln.attrs.clone(),
+        cid_meta,
+    ))
+}
+
+/// `layout(sdpa(q, k, v[, mask])) -> sdpa(layout(q), layout(k), layout(v)
+/// [, layout(mask)])` for batch-only layouts (MKT-1391). Proof sketch
+/// and declining guards mirror `_apply_sdpa_batch` in `rules.py`:
+/// attention mixes only the seq axes independently per batch index, so
+/// a congruent batch relabelling changes nothing per (query, key) pair.
+/// Declines: causal SDPA (mask/causal interaction is not inherited),
+/// rank-mismatched operands, partial-rank batch masks, broadcast
+/// operands under batch reshape, seq/head-dim contact, dtype mismatch.
+fn apply_sdpa_batch(eg: &mut EGraph, cid: usize, x: usize, layout_op: &str) -> Option<usize> {
+    let x = eg.find(x);
+    let outer = crosswall_first_outer(eg, cid, x, layout_op)?;
+    let sdpa = nodes_of(eg, x).into_iter().find(|node| node.op == "sdpa")?;
+    if !(sdpa.args.len() == 3 || sdpa.args.len() == 4) || sdpa.attrs.len() != 3 {
+        return None;
+    }
+    if attr_int(&sdpa, 0)? != 0 {
+        return None;
+    }
+    let mut shapes: Vec<Vec<i64>> = Vec::with_capacity(3);
+    for arg in &sdpa.args[..3] {
+        let root = eg.find(*arg);
+        shapes.push(concrete(eg, root)?);
+    }
+    let (q_shape, k_shape, v_shape) = (&shapes[0], &shapes[1], &shapes[2]);
+    let rank = q_shape.len();
+    if rank < 2 || k_shape.len() != rank || v_shape.len() != rank {
+        return None;
+    }
+    if k_shape[rank - 1] != q_shape[rank - 1] || v_shape[rank - 2] != k_shape[rank - 2] {
+        return None;
+    }
+    let seq_q = q_shape[rank - 2];
+    let seq_k = k_shape[rank - 2];
+    let batch = broadcast_batch_prefixes(&[
+        q_shape[..rank - 2].to_vec(),
+        k_shape[..rank - 2].to_vec(),
+        v_shape[..rank - 2].to_vec(),
+    ])?;
+    let result_tag = dtype_tag_of(&meta(eg, cid).dtype).to_string();
+    let q_root = eg.find(sdpa.args[0]);
+    let q_tag = dtype_tag_of(&meta(eg, q_root).dtype).to_string();
+    let x_tag = dtype_tag_of(&meta(eg, x).dtype).to_string();
+    if result_tag.is_empty() || result_tag != q_tag || x_tag != q_tag {
+        return None;
+    }
+    let mask_cid = if sdpa.args.len() == 4 {
+        Some(eg.find(sdpa.args[3]))
+    } else {
+        None
+    };
+    let mask_shape: Option<Vec<i64>> = match mask_cid {
+        Some(mask) => Some(concrete(eg, mask)?),
+        None => None,
+    };
+    let mut mask_passthrough = false;
+    if let Some(mask) = &mask_shape {
+        if mask.len() <= 2 {
+            if mask.len() != 2
+                || !(mask[0] == 1 || mask[0] == seq_q)
+                || !(mask[1] == 1 || mask[1] == seq_k)
+            {
+                return None;
+            }
+            mask_passthrough = true;
+        }
+    }
+    let mut out_shape = batch.clone();
+    out_shape.push(seq_q);
+    out_shape.push(v_shape[rank - 1]);
+    let mask_seq_ok = |mask: &[i64]| -> bool {
+        (mask[rank - 2] == 1 || mask[rank - 2] == seq_q)
+            && (mask[rank - 1] == 1 || mask[rank - 1] == seq_k)
+    };
+    let (pushed_shapes, pushed_out, mask_template, mask_expected): CrosswallPushed = match layout_op
+    {
+        "transpose" => {
+            if outer.attrs.len() != 2 {
+                return None;
+            }
+            let d0 = attr_int(&outer, 0)?;
+            let d1 = attr_int(&outer, 1)?;
+            let rank_i = rank as i64;
+            if !(-rank_i..rank_i).contains(&d0) || !(-rank_i..rank_i).contains(&d1) {
+                return None;
+            }
+            let p0 = d0.rem_euclid(rank_i) as usize;
+            let p1 = d1.rem_euclid(rank_i) as usize;
+            if p0.max(p1) >= rank - 2 {
+                return None;
+            }
+            let swap = |shape: &[i64]| {
+                let mut out = shape.to_vec();
+                out.swap(p0, p1);
+                out
+            };
+            let mask_expected = match &mask_shape {
+                Some(mask) if !mask_passthrough => {
+                    if mask.len() != rank || !mask_seq_ok(mask) {
+                        return None;
+                    }
+                    Some(swap(mask))
+                }
+                _ => None,
+            };
+            (
+                shapes.iter().map(|s| swap(s)).collect(),
+                swap(&out_shape),
+                Some(outer.clone()),
+                mask_expected,
+            )
+        }
+        "permute" => {
+            let raw = attr_int_tuple(&outer, 0)?;
+            if raw.len() != rank {
+                return None;
+            }
+            let rank_i = rank as i64;
+            if raw.iter().any(|d| !(-rank_i..rank_i).contains(d)) {
+                return None;
+            }
+            let perm: Vec<usize> = raw.iter().map(|d| d.rem_euclid(rank_i) as usize).collect();
+            let mut sorted = perm.clone();
+            sorted.sort_unstable();
+            if sorted != (0..rank).collect::<Vec<_>>() {
+                return None;
+            }
+            if perm[rank - 2..] != [rank - 2, rank - 1] {
+                return None;
+            }
+            let permute_shape =
+                |shape: &[i64]| -> Vec<i64> { perm.iter().map(|p| shape[*p]).collect() };
+            let mask_expected = match &mask_shape {
+                Some(mask) if !mask_passthrough => {
+                    if mask.len() != rank || !mask_seq_ok(mask) {
+                        return None;
+                    }
+                    Some(permute_shape(mask))
+                }
+                _ => None,
+            };
+            (
+                shapes.iter().map(|s| permute_shape(s)).collect(),
+                permute_shape(&out_shape),
+                Some(outer.clone()),
+                mask_expected,
+            )
+        }
+        _ => {
+            let target_raw = attr_int_tuple(&outer, 0)?;
+            let total = prod_extents(&batch)? * seq_q * v_shape[rank - 1];
+            let target = resolve_target_shape(&target_raw, total)?;
+            if target.len() < 2 || target[target.len() - 2..] != [seq_q, v_shape[rank - 1]] {
+                return None;
+            }
+            // No separate prefix-product check: resolving against the
+            // broadcast total plus the trailing-pair equality force it.
+            if shapes.iter().any(|s| s[..rank - 2] != batch[..]) {
+                return None;
+            }
+            let pushed: Vec<Vec<i64>> = shapes
+                .iter()
+                .map(|s| {
+                    let mut out = target[..target.len() - 2].to_vec();
+                    out.extend_from_slice(&s[rank - 2..]);
+                    out
+                })
+                .collect();
+            let (mask_template, mask_expected) = match &mask_cid {
+                Some(mask_cid) if !mask_passthrough => {
+                    let mask = mask_shape.as_ref()?;
+                    if mask.len() != rank || mask[..rank - 2] != batch[..] || !mask_seq_ok(mask) {
+                        return None;
+                    }
+                    let mut expected = target[..target.len() - 2].to_vec();
+                    expected.extend_from_slice(&mask[rank - 2..]);
+                    (
+                        Some(ENode::new(
+                            "reshape",
+                            vec![*mask_cid],
+                            vec![tuple_attr(expected.clone())],
+                        )),
+                        Some(expected),
+                    )
+                }
+                _ => (None, None),
+            };
+            (pushed, target, mask_template, mask_expected)
+        }
+    };
+    if concrete(eg, cid).as_deref() != Some(pushed_out.as_slice()) {
+        return None;
+    }
+    let mut args: Vec<usize> = Vec::with_capacity(sdpa.args.len());
+    for (pos, arg) in sdpa.args[..3].iter().enumerate() {
+        let root = eg.find(*arg);
+        let template = if layout_op == "reshape" {
+            ENode::new(
+                "reshape",
+                vec![root],
+                vec![tuple_attr(pushed_shapes[pos].clone())],
+            )
+        } else {
+            outer.clone()
+        };
+        args.push(compose_layout_over(
+            eg,
+            root,
+            &template,
+            &pushed_shapes[pos],
+        ));
+    }
+    if let Some(mask) = mask_cid {
+        if mask_passthrough {
+            args.push(mask);
+        } else {
+            let template = mask_template?;
+            let expected = mask_expected?;
+            args.push(compose_layout_over(eg, mask, &template, &expected));
+        }
+    }
+    let cid_meta = meta(eg, cid);
+    Some(add_node_attrs(
+        eg,
+        "sdpa",
+        args,
+        sdpa.attrs.clone(),
+        cid_meta,
+    ))
+}
+
 /// Target shape of `expand(sizes)` over a concrete input shape, or `None`
 /// for any size below -1. Mirrors `_resolved_expand_shape` in `rules.py`:
 /// sizes right-align (shorter keeps leading input extents, longer pads
@@ -1458,6 +1939,24 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
         let (layout_op, ew_op) = rest.split_once('_')?;
         let binary = PUSHDOWN_BINARY.contains(&ew_op);
         return apply_layout_pushdown(eg, cid, subst, x, layout_op, ew_op, binary);
+    }
+    // MKT-1391 cross-wall rules (consumer-side patterns; see
+    // `apply_layer_norm_outer` / `apply_sdpa_batch` for the proof
+    // sketches and declining guards mirrored from `rules.py`).
+    match name {
+        "layer_norm_transpose_outer" => {
+            return apply_layer_norm_outer(eg, cid, x, "transpose");
+        }
+        "layer_norm_permute_outer" => {
+            return apply_layer_norm_outer(eg, cid, x, "permute");
+        }
+        "layer_norm_reshape_outer" => {
+            return apply_layer_norm_outer(eg, cid, x, "reshape");
+        }
+        "sdpa_transpose_batch" => return apply_sdpa_batch(eg, cid, x, "transpose"),
+        "sdpa_permute_batch" => return apply_sdpa_batch(eg, cid, x, "permute"),
+        "sdpa_reshape_batch" => return apply_sdpa_batch(eg, cid, x, "reshape"),
+        _ => {}
     }
 
     match name {
