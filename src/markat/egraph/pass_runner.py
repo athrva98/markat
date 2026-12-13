@@ -1226,7 +1226,10 @@ def _algebraic_islands(
             class_parent[current], current = root, class_parent[current]
         return root
 
-    for cid in internal:
+    # Ascending class-id order (MKT-1393): the union rule below keeps the
+    # minimum root regardless of visit order, and iterating the set sorted
+    # makes that independence explicit instead of incidental.
+    for cid in sorted(internal):
         for enode in eg.classes[cid].nodes:
             for arg in enode.args:
                 arg_root = eg.find(arg)

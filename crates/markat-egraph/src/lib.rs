@@ -508,7 +508,7 @@ mod python_api {
     /// (one e-node index per materialised class, `None` otherwise) together
     /// with the search provenance makes the two engines directly comparable.
     #[pyfunction]
-    #[pyo3(signature = (num_classes, node_classes, node_costs, node_children, node_refs, roots, max_exact_nodes, budget_seconds))]
+    #[pyo3(signature = (num_classes, node_classes, node_costs, node_children, node_refs, roots, max_exact_nodes, max_expansions))]
     #[allow(clippy::too_many_arguments)]
     fn extract_dag(
         py: Python<'_>,
@@ -519,7 +519,7 @@ mod python_api {
         node_refs: Vec<Vec<usize>>,
         roots: Vec<usize>,
         max_exact_nodes: usize,
-        budget_seconds: f64,
+        max_expansions: usize,
     ) -> PyResult<PyDagSolution> {
         let count = node_classes.len();
         if node_costs.len() != count || node_children.len() != count || node_refs.len() != count {
@@ -560,7 +560,7 @@ mod python_api {
         // The search never calls back into Python, so release the GIL for its
         // whole duration.
         let solution = py.allow_threads(move || {
-            crate::extract_dag::solve_island(&island, budget_seconds, max_exact_nodes)
+            crate::extract_dag::solve_island(&island, max_exact_nodes, max_expansions)
         });
         Ok((
             solution.selection,
