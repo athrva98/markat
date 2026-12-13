@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import copy
 import itertools
 import math
 import operator
@@ -787,17 +788,401 @@ def _rewrite_is_cost_monotone(
     pre_cost: dict[BindingKey, float],
     post_cost: dict[BindingKey, float],
     bounds: DimBounds,
+    pre_size: tuple[int, ...] | None = None,
+    post_size: tuple[int, ...] | None = None,
 ) -> bool:
-    """Accept only a strict typical improvement with no sampled endpoint regression."""
+    """Accept a strict typical improvement, or a size-tie improvement.
+
+    The legacy predicate is unchanged when no sizes are supplied: a strict
+    typical work-cost improvement (by more than ``1e-9``) with no sampled
+    endpoint regression. When both sizes are supplied (MKT-1376), a work
+    cost that ties at the typical binding (within ``1e-9``) and regresses
+    at no sampled endpoint also accepts iff the deterministic size tuple
+    ``(materialised e-node count, FX call-node count,
+    parameter/activation bytes)`` strictly improves lexicographically.
+    Equal cost AND equal size stays declined, so a tie can never churn
+    the graph; a worse work cost never accepts on size alone.
+    """
     typical_key = _binding_key(bindings_from_bounds(bounds, "typical"))
     if typical_key not in pre_cost or typical_key not in post_cost:
         return False
-    if post_cost[typical_key] >= pre_cost[typical_key] - 1e-9:
-        return False
     for key in _sample_binding_keys(bounds):
-        if key in pre_cost and key in post_cost and post_cost[key] > pre_cost[key] + 1e-9:
+        if (
+            key in pre_cost
+            and key in post_cost
+            and post_cost[key] > pre_cost[key] + 1e-9
+        ):
             return False
-    return True
+    if post_cost[typical_key] < pre_cost[typical_key] - 1e-9:
+        return True
+    if pre_size is None or post_size is None:
+        return False
+    # The endpoint loop above already bounds the typical gap to 1e-9 (the
+    # typical sample is always sampled), and the strict check failed, so
+    # the typical work costs tie here.
+    return tuple(post_size) < tuple(pre_size)
+
+
+def _selection_size(
+    selection: dict[int, tuple[float, ENode]],
+    root_classes: Iterable[int],
+    eg: EGraph,
+    bindings: DimBindings | None,
+) -> tuple[int, int]:
+    """Deterministic size of one extracted selection (MKT-1376).
+
+    Returns ``(node_count, bytes)`` over the single-payment closure of the
+    roots: ``node_count`` is the number of materialised e-classes whose
+    selected e-node is not a ``leaf``/``scalar`` (a ``layout`` e-node counts
+    once, however many realised steps it emits), and ``bytes`` sums
+    ``numel(shape) * dtype_bytes`` from class metadata over every
+    materialised class -- parameters (constant leaves) and activations --
+    resolving symbolic extents at *bindings* and counting a class with an
+    unknown shape as zero bytes. Both engines read the same class metadata,
+    so the tuple is engine-identical.
+    """
+    resolved = {str(name): int(value) for name, value in (bindings or {}).items()}
+    visited: set[int] = set()
+    stack = [eg.find(cid) for cid in root_classes]
+    node_count = 0
+    total_bytes = 0
+    while stack:
+        cid = stack.pop()
+        if cid in visited:
+            continue
+        visited.add(cid)
+        entry = selection.get(cid)
+        if entry is None:
+            continue
+        _, enode = entry
+        if enode.op not in ("leaf", "scalar"):
+            node_count += 1
+        meta = eg.classes[cid].meta
+        if meta.shape is not None:
+            total_bytes += _numel_from_shape(
+                meta.shape, bindings=resolved
+            ) * _dtype_bytes(meta.dtype)
+        stack.extend(eg.find(arg) for arg in enode.args)
+    return (node_count, total_bytes)
+
+
+def _nested_input_nodes(value: Any) -> list[fx.Node]:
+    """Every FX node nested in *value* (args/kwargs shapes), in walk order."""
+    found: list[fx.Node] = []
+    stack: list[Any] = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, fx.Node):
+            found.append(item)
+        elif isinstance(item, dict):
+            stack.extend(item.values())
+        elif isinstance(item, (tuple, list)):
+            stack.extend(item)
+    return found
+
+
+def _algebraic_islands(
+    eg: Any,
+    fx_to_cid: dict[fx.Node, int],
+    algebraic_nodes: set[fx.Node],
+    sink_nodes: list[fx.Node],
+    ordered_nodes: list[fx.Node],
+) -> list[tuple[list[fx.Node], list[fx.Node]]]:
+    """Decompose lifted algebraic nodes into connected islands (MKT-1376).
+
+    Two lifted nodes share an island when they meet through algebraic ops:
+    a direct FX data edge between them, the same lifted e-class, or e-class
+    connectivity through internal (non-leaf/scalar) e-nodes. Non-lifted ops
+    -- including constants and placeholders, which are leaves -- are
+    separators, so islands sharing a weight or an input stay separate.
+    Returns ``(members, sinks)`` per island, members and islands in graph
+    order (never set/hash order), so the decomposition is deterministic on
+    both engines.
+    """
+    topo = {node: index for index, node in enumerate(ordered_nodes)}
+    members = sorted(algebraic_nodes, key=lambda node: topo[node])
+    member_set = set(members)
+    parent: dict[fx.Node, fx.Node] = {node: node for node in members}
+
+    def find(node: fx.Node) -> fx.Node:
+        root = node
+        while parent[root] is not root:
+            root = parent[root]
+        current = node
+        while parent[current] is not root:
+            parent[current], current = root, parent[current]
+        return root
+
+    def union(left: fx.Node, right: fx.Node) -> None:
+        left_root, right_root = find(left), find(right)
+        if left_root is right_root:
+            return
+        if topo[right_root] < topo[left_root]:
+            left_root, right_root = right_root, left_root
+        parent[right_root] = left_root
+
+    # Same lifted e-class (hashconsed duplicates, single-operand lowerings
+    # that return their operand's class).
+    by_root: dict[int, fx.Node] = {}
+    for node in members:
+        root = eg.find(fx_to_cid[node])
+        if root in by_root:
+            union(node, by_root[root])
+        else:
+            by_root[root] = node
+
+    # E-class connectivity through internal e-nodes only: leaf/scalar
+    # classes are terminals and never join two islands.
+    closure: set[int] = set()
+    stack = [eg.find(fx_to_cid[node]) for node in members]
+    while stack:
+        cid = stack.pop()
+        if cid in closure:
+            continue
+        closure.add(cid)
+        for enode in eg.classes[cid].nodes:
+            stack.extend(eg.find(arg) for arg in enode.args)
+    internal = {
+        cid
+        for cid in closure
+        if any(enode.op not in ("leaf", "scalar") for enode in eg.classes[cid].nodes)
+    }
+    class_parent: dict[int, int] = {cid: cid for cid in internal}
+
+    def class_find(cid: int) -> int:
+        root = cid
+        while class_parent[root] != root:
+            root = class_parent[root]
+        current = cid
+        while class_parent[current] != root:
+            class_parent[current], current = root, class_parent[current]
+        return root
+
+    for cid in internal:
+        for enode in eg.classes[cid].nodes:
+            for arg in enode.args:
+                arg_root = eg.find(arg)
+                if arg_root in internal:
+                    left_root, right_root = class_find(cid), class_find(arg_root)
+                    if left_root != right_root:
+                        class_parent[max(left_root, right_root)] = min(
+                            left_root, right_root
+                        )
+    by_component: dict[int, fx.Node] = {}
+    for node in members:
+        root = eg.find(fx_to_cid[node])
+        if root not in internal:
+            continue
+        component = class_find(root)
+        if component in by_component:
+            union(node, by_component[component])
+        else:
+            by_component[component] = node
+
+    # Direct FX data edges between lifted nodes (covers leaf-rooted lifts
+    # whose class carries no internal connectivity).
+    for node in members:
+        for dependency in _nested_input_nodes((node.args, node.kwargs)):
+            if dependency in member_set:
+                union(node, dependency)
+
+    groups: dict[fx.Node, list[fx.Node]] = {}
+    for node in members:
+        groups.setdefault(find(node), []).append(node)
+    sink_set = set(sink_nodes)
+    islands: list[tuple[list[fx.Node], list[fx.Node]]] = []
+    for group in groups.values():
+        group_sorted = sorted(group, key=lambda node: topo[node])
+        islands.append(
+            (group_sorted, [node for node in group_sorted if node in sink_set])
+        )
+    islands.sort(key=lambda island: topo[island[0][0]])
+    return islands
+
+
+def _copy_island_egraph(eg: Any, root_classes: list[int]) -> tuple[Any, dict[int, int]]:
+    """Copy the sink closure of *root_classes* into a fresh e-graph.
+
+    Pre-saturation classes hold exactly one e-node (``add`` hashconses
+    duplicates onto the existing class and classes only gain nodes through
+    merges, which have not run yet), so the copy re-adds that one node per
+    class in dependency (post-)order with a copy of its metadata. Returns
+    the new graph and a map from whole-graph root class to island class.
+    The same engine backs both graphs, so saturation and extraction keep
+    engine parity.
+    """
+    order: list[int] = []
+    visited: set[int] = set()
+    for root in root_classes:
+        stack: list[tuple[int, bool]] = [(root, False)]
+        while stack:
+            cid, expanded = stack.pop()
+            if expanded:
+                order.append(cid)
+                continue
+            if cid in visited:
+                continue
+            visited.add(cid)
+            stack.append((cid, True))
+            enode = next(iter(eg.classes[cid].nodes))
+            for arg in reversed(enode.args):
+                arg_root = eg.find(arg)
+                if arg_root not in visited:
+                    stack.append((arg_root, False))
+    island_eg = make_egraph()
+    mapping: dict[int, int] = {}
+    for cid in order:
+        enode = next(iter(eg.classes[cid].nodes))
+        new_args = tuple(mapping[eg.find(arg)] for arg in enode.args)
+        mapping[cid] = island_eg.add(
+            ENode(enode.op, new_args, enode.attrs),
+            copy.copy(eg.classes[cid].meta),
+        )
+    return island_eg, mapping
+
+
+def _island_pre_fx_count(gm: fx.GraphModule, members: list[fx.Node]) -> int:
+    """FX call nodes attributable to an island's pre-lift form (MKT-1376).
+
+    The island members plus every call node outside the island whose users
+    are exclusively island members or other exclusive producers (the
+    ``size()`` producer feeding only a lifted transpose is the canonical
+    case): splicing the island away kills exactly those producers, so they
+    count toward the pre size a tie acceptance has to beat.
+    """
+    member_set = set(members)
+    ancestors: set[fx.Node] = set()
+    stack: list[fx.Node] = []
+    for member in members:
+        stack.extend(_nested_input_nodes((member.args, member.kwargs)))
+    while stack:
+        node = stack.pop()
+        if node in member_set or node in ancestors:
+            continue
+        ancestors.add(node)
+        stack.extend(_nested_input_nodes((node.args, node.kwargs)))
+    topo = {node: index for index, node in enumerate(gm.graph.nodes)}
+    exclusive: set[fx.Node] = set()
+    for node in sorted(ancestors, key=lambda ancestor: -topo[ancestor]):
+        users = set(node.users)
+        if users and users <= (member_set | exclusive):
+            exclusive.add(node)
+    call_ops = ("call_function", "call_method", "call_module")
+    return sum(1 for node in members if node.op in call_ops) + sum(
+        1 for node in exclusive if node.op in call_ops
+    )
+
+
+def _emitted_node_count(
+    selection: dict[int, tuple[float, ENode]],
+    root_classes: Iterable[int],
+    eg: EGraph,
+) -> int:
+    """FX call nodes a selection emits, mirroring the splicer (MKT-1376).
+
+    One per materialised non-leaf/scalar class, except a ``layout`` class
+    emits one node per realised step and a single-use ``cat`` class whose
+    sole parent is a same-dim ``cat`` is coalesced into that parent's
+    single emitted node (the splicer's flattening).
+    """
+    uses: dict[int, int] = {}
+    parents: dict[int, list[int]] = {}
+    visited: set[int] = set()
+    stack: list[int] = []
+    for root in root_classes:
+        root_id = eg.find(root)
+        uses[root_id] = uses.get(root_id, 0) + 1
+        stack.append(root_id)
+    closure: list[int] = []
+    while stack:
+        cid = stack.pop()
+        if cid in visited:
+            continue
+        visited.add(cid)
+        entry = selection.get(cid)
+        if entry is None:
+            continue
+        closure.append(cid)
+        _, enode = entry
+        for arg in enode.args:
+            arg_id = eg.find(arg)
+            uses[arg_id] = uses.get(arg_id, 0) + 1
+            parents.setdefault(arg_id, []).append(cid)
+            stack.append(arg_id)
+    count = 0
+    for cid in closure:
+        _, enode = selection[cid]
+        if enode.op in ("leaf", "scalar"):
+            continue
+        if enode.op == "layout":
+            layout = Layout.from_attrs(enode.attrs)
+            count += len(_layout_steps(layout)) if layout is not None else 1
+            continue
+        if enode.op == "cat":
+            parent_classes = parents.get(cid, [])
+            if uses.get(cid, 0) == 1 and len(parent_classes) == 1:
+                _, parent_enode = selection[parent_classes[0]]
+                if (
+                    parent_enode.op == "cat"
+                    and parent_enode.attrs
+                    and enode.attrs
+                    and parent_enode.attrs[0] == enode.attrs[0]
+                ):
+                    continue
+        count += 1
+    return count
+
+
+def _sink_conflict_reason(
+    eg: EGraph,
+    selection: dict[int, tuple[float, ENode]],
+    root: int,
+) -> str | None:
+    """First dtype lattice conflict reason in an extracted subtree (MKT-1381).
+
+    Walks *selection* (a class-to-chosen-e-node extraction) from *root*
+    with a seen set, so a shared class reached through two parents is
+    visited once and the first reason encountered in stack order is
+    returned -- the splicer's decline walk, shared with the island
+    driver so both paths name the same conflict. Shape-only conflicts
+    return ``None`` (``dtype_conflict`` gates the decline; see
+    ``ClassMeta.conflict``), and a class absent from *selection*
+    contributes nothing, mirroring ``_selection_size``: the walk stays
+    silent rather than guessing past the extracted form.
+    """
+    stack = [root]
+    seen: set[int] = set()
+    while stack:
+        cur = stack.pop()
+        if cur in seen:
+            continue
+        seen.add(cur)
+        meta = eg.classes[cur].meta
+        if meta.dtype_conflict:
+            return meta.conflict
+        entry = selection.get(cur)
+        if entry is None:
+            continue
+        _, node_ = entry
+        stack.extend(eg.find(arg) for arg in node_.args)
+    return None
+
+
+def _reachable_call_count(gm: fx.GraphModule) -> int:
+    """Call-op count reachable from the graph output (dead nodes excluded)."""
+    output = next(node for node in gm.graph.nodes if node.op == "output")
+    seen: set[fx.Node] = set()
+    stack = [output]
+    count = 0
+    while stack:
+        node = stack.pop()
+        if node in seen:
+            continue
+        seen.add(node)
+        if node.op in ("call_function", "call_method", "call_module"):
+            count += 1
+        stack.extend(_nested_input_nodes((node.args, node.kwargs)))
+    return count
 
 
 def _layout_steps(layout: Layout) -> list[tuple[Any, ...]]:
@@ -2294,6 +2679,21 @@ def run_egraph_simplification(
     at entry), ``egraph_lifted_nodes``, and -- only when saturation ran --
     ``egraph_iterations``, ``egraph_eclasses`` and ``egraph_enodes`` at
     saturation, plus ``egraph_triggered_rules``.
+
+    Saturation runs per connected island of lifted nodes (MKT-1376): the
+    lifted graph is decomposed at non-lifted separators and each island's
+    closure is copied into its own e-graph, saturated under
+    ``egraph_node_limit``, priced, and spliced independently, in graph
+    order. An island at or over the limit declines with a diagnostic while
+    sibling islands still land; the counters above sum over the saturated
+    islands. Acceptance is per island too: besides the legacy strict
+    work-cost improvement, an island whose work cost ties at the typical
+    binding (with no sampled endpoint regression) accepts when its
+    deterministic size (materialised e-node count, FX call count, then
+    parameter/activation bytes) strictly improves, and the size delta is
+    recorded on the island's event. The size-tie path is off when
+    ``resynthesize`` is false (representative clones; see the acceptance
+    site).
     """
     if not config.enable_egraph:
         return []
@@ -2868,374 +3268,622 @@ def run_egraph_simplification(
             if any(user not in algebraic_nodes for user in node.users):
                 sink_nodes.append(node)
 
-    # 3. Run Equality Saturation with interval-aware cost acceptance
+    if not sink_nodes:
+        gm.graph.eliminate_dead_code()
+        _cleanup_unused_submodules_and_buffers(gm)
+        gm.recompile()
+        return []
+
+    # 3. Saturation driver (MKT-1376): decompose the lifted graph into
+    # connected islands at the non-lifted separators, copy each island's
+    # sink closure into its own e-graph, and saturate / price / splice per
+    # island in graph order. An island at or over ``egraph_node_limit``
+    # declines individually with a diagnostic instead of skipping the whole
+    # graph, and acceptance is per island: strict work-cost improvement, or
+    # an equal-work-cost tie whose deterministic size strictly improves.
     rules = build_standard_rules()
     cost_model = RooflineCostModel(hardware)
     bounds = _collect_dim_bounds(gm)
     samples = _sample_bindings(bounds)
     typical_bindings = bindings_from_bounds(bounds, "typical")
     typical_key = _binding_key(typical_bindings)
-
-    # Extract the pre artifact once at the typical binding, then price that
-    # fixed selection (not a re-extracted endpoint optimum) at every sample.
-    # The sink classes are the extraction roots: only their closure is
-    # materialised, and shared e-classes inside it are paid once (MKT-203).
-    pre_sink_classes = [eg.find(fx_to_cid[sink]) for sink in sink_nodes]
-    pre_best = eg.extract_best(
-        _make_enode_cost_fn(cost_model, typical_bindings), roots=pre_sink_classes
-    )
-    pre_costs: dict[BindingKey, float] = {
-        key: _fixed_selection_cost(
-            pre_best,
-            pre_sink_classes,
-            _make_enode_cost_fn(cost_model, sample),
-            eg,
-        )
-        for key, sample in samples
-    }
-
-    triggered_rules = eg.saturate(
-        rules,
-        max_iterations=config.egraph_max_iterations,
-        node_limit=config.egraph_node_limit,
-    )
-    if cost_stats is not None:
-        cost_stats["egraph_iterations"] = cost_stats.get("egraph_iterations", 0) + int(
-            getattr(eg, "saturation_iterations", 0)
-        )
-        cost_stats["egraph_eclasses"] = cost_stats.get("egraph_eclasses", 0) + len(eg.classes)
-        cost_stats["egraph_enodes"] = cost_stats.get("egraph_enodes", 0) + int(eg.num_nodes)
-        cost_stats["egraph_triggered_rules"] = (
-            cost_stats.get("egraph_triggered_rules", 0) + len(triggered_rules)
-        )
-    if not triggered_rules:
-        # Clean up temporary buffers we added for Linear lifting
-        gm.graph.eliminate_dead_code()
-        _cleanup_unused_submodules_and_buffers(gm)
-        gm.recompile()
-        return []
-
-    # The post artifact is the single typical-optimal extraction that will be
-    # spliced; price exactly that selection at every sampled binding.
-    post_sink_classes = [eg.find(fx_to_cid[sink]) for sink in sink_nodes]
-    post_best = eg.extract_best(
-        _make_enode_cost_fn(cost_model, typical_bindings), roots=post_sink_classes
-    )
-    post_costs: dict[BindingKey, float] = {
-        key: _fixed_selection_cost(
-            post_best,
-            post_sink_classes,
-            _make_enode_cost_fn(cost_model, sample),
-            eg,
-        )
-        for key, sample in samples
-    }
-
-    # Splice only when the rewrite strictly improves at the typical point and
-    # never regresses at a sampled declared-interval endpoint.
-    if not _rewrite_is_cost_monotone(pre_costs, post_costs, bounds):
-        gm.graph.eliminate_dead_code()
-        _cleanup_unused_submodules_and_buffers(gm)
-        gm.recompile()
-        return []
-
-    pre_sink_cost = pre_costs[typical_key]
-    post_sink_cost = post_costs[typical_key]
-
-    # 4. Emit extracted optimal DAG back into FX graph in guaranteed topological order
-    nodes_before = len([n for n in gm.graph.nodes if n.op in ("call_function", "call_method", "call_module")])
-    name_to_leaf: dict[str, fx.Node] = {n.name: n for n in gm.graph.nodes}
-    emitted: dict[int, Any] = {}
-    target_names: set[str] = set()
-    # MKT-1368: runtime dtype of each emitted class's FX form, probed at
-    # emission (see ``_emitted_dtype``). A class whose probed dtype
-    # disagrees with its e-graph meta dtype is *poisoned*: extraction
-    # chose a form the graph's own dtype contract forbids (e.g. a float
-    # literal emitted over an integral operand, #316). A sink whose
-    # emitted subtree contains a poisoned class -- or whose root dtype
-    # differs from the sink node's graph dtype -- is declined below and
-    # keeps its pre-lift form, so only that island is affected.
-    emitted_dtype: dict[int, Any] = {}
-    poisoned_classes: set[int] = set()
-
-    def _note_emitted_dtype(rcid: int, inferred: Any) -> None:
-        emitted_dtype[rcid] = inferred
-        meta_dtype = _normalize_emitted_dtype(eg.classes[rcid].meta.dtype)
-        norm = _normalize_emitted_dtype(inferred)
-        if meta_dtype is not None and norm is not None and meta_dtype != norm:
-            poisoned_classes.add(rcid)
-
-    def _sink_dtype_declined(sink: fx.Node, root: int) -> bool:
-        stack = [root]
-        seen: set[int] = set()
-        while stack:
-            cur = stack.pop()
-            if cur in seen:
-                continue
-            seen.add(cur)
-            if cur in poisoned_classes:
-                return True
-            _, node_ = post_best[cur]
-            stack.extend(eg.find(arg) for arg in node_.args)
-        sink_dtype = _normalize_emitted_dtype(_lifted_node_dtype(sink))
-        root_dtype = _normalize_emitted_dtype(emitted_dtype.get(root))
-        return (
-            sink_dtype is not None
-            and root_dtype is not None
-            and sink_dtype != root_dtype
-        )
-
-    def _topo_index_map() -> dict[fx.Node, int]:
-        return {n: idx for idx, n in enumerate(gm.graph.nodes)}
-
-    first_non_placeholder = next(
-        (n for n in gm.graph.nodes if n.op != "placeholder"),
-        next(iter(gm.graph.nodes)),
+    islands = _algebraic_islands(
+        eg, fx_to_cid, algebraic_nodes, sink_nodes, list(gm.graph.nodes)
     )
 
-    # Count references to each e-class across the extracted DAG (plus sink
-    # outputs) so single-use nested same-dim binary `cat` nodes can be
-    # coalesced back into a single N-ary `torch.cat` without materialising
-    # intermediate buffers.
-    extracted_uses: dict[int, int] = {}
-    for sink_cid in post_sink_classes:
-        rs = eg.find(sink_cid)
-        extracted_uses[rs] = extracted_uses.get(rs, 0) + 1
-    visited_dag: set[int] = set()
-    dag_stack = [eg.find(s) for s in post_sink_classes]
-    while dag_stack:
-        cur = dag_stack.pop()
-        if cur in visited_dag:
-            continue
-        visited_dag.add(cur)
-        _, cur_enode = post_best[cur]
-        for arg in cur_enode.args:
-            ra = eg.find(arg)
-            extracted_uses[ra] = extracted_uses.get(ra, 0) + 1
-            if ra not in visited_dag:
-                dag_stack.append(ra)
+    def _splice_island(
+        eg_i: Any,
+        post_best_i: dict[int, tuple[float, ENode]],
+        island_sinks: list[fx.Node],
+        sink_cid_map: dict[fx.Node, int],
+    ) -> tuple[bool, list[RewriteEvent], tuple[str, ...]]:
+        """Emit one accepted island's extraction and rewire its sinks.
 
-    def _collect_cat_operands(cat_enode: ENode, dim: Any) -> list[Any]:
-        operands: list[Any] = []
-        for arg in cat_enode.args:
-            ra = eg.find(arg)
-            _, sub_enode = post_best[ra]
-            if (
-                ra not in emitted
-                and extracted_uses.get(ra, 0) == 1
-                and sub_enode.op == "cat"
-                and sub_enode.attrs[0] == dim
-            ):
-                operands.extend(_collect_cat_operands(sub_enode, dim))
-            else:
-                operands.append(_emit_class(ra))
-        return operands
+        The MKT-1368 dtype guard runs exactly as in the whole-graph driver:
+        every emitted class is probed through ``_emitted_dtype`` and a sink
+        whose subtree contains a poisoned class (or whose root dtype
+        disagrees with the sink node's graph dtype) keeps its pre-lift
+        form while sibling sinks of the same island still land.
+        """
+        name_to_leaf: dict[str, fx.Node] = {n.name: n for n in gm.graph.nodes}
+        emitted: dict[int, Any] = {}
+        # MKT-1368: runtime dtype of each emitted class's FX form, probed at
+        # emission (see ``_emitted_dtype``). A class whose probed dtype
+        # disagrees with its e-graph meta dtype is *poisoned*.
+        emitted_dtype: dict[int, Any] = {}
+        poisoned_classes: set[int] = set()
+        emitted_names: set[str] = set()
 
-    def _emit_class(cid: int) -> Any:
-        rcid = eg.find(cid)
-        if rcid in emitted:
-            return emitted[rcid]
+        def _note_emitted_dtype(rcid: int, inferred: Any) -> None:
+            emitted_dtype[rcid] = inferred
+            meta = eg_i.classes[rcid].meta
+            # MKT-1381: a class the dtype lattice already poisoned at merge
+            # time is declined through this same guard -- its stored dtype
+            # may match the emitted form (first-wins), but the class claims
+            # two concrete dtypes at once, so no form it contributes to may
+            # splice. Shape-only conflicts are recorded on the class but do
+            # not decline (see `ClassMeta.conflict` in `core.py`).
+            if meta.dtype_conflict:
+                poisoned_classes.add(rcid)
+            meta_dtype = _normalize_emitted_dtype(meta.dtype)
+            norm = _normalize_emitted_dtype(inferred)
+            if meta_dtype is not None and norm is not None and meta_dtype != norm:
+                poisoned_classes.add(rcid)
 
-        _, enode = post_best[rcid]
-        if enode.op == "leaf":
-            leaf_node = name_to_leaf[enode.attrs[0]]
-            emitted[rcid] = leaf_node
-            _note_emitted_dtype(rcid, _lifted_node_dtype(leaf_node))
-            return leaf_node
-        if enode.op == "scalar":
-            val = enode.attrs[0]
-            emitted[rcid] = val
-            _note_emitted_dtype(rcid, _emitted_dtype(enode, [], []))
-            return val
-
-        if enode.op == "cat":
-            child_vals = _collect_cat_operands(enode, enode.attrs[0])
-        else:
-            child_vals = [_emit_class(a) for a in enode.args]
-        _note_emitted_dtype(
-            rcid,
-            _emitted_dtype(
-                enode,
-                [emitted_dtype.get(eg.find(arg)) for arg in enode.args],
-                [eg.classes[eg.find(arg)].meta.shape for arg in enode.args],
-            ),
-        )
-        idx_map = _topo_index_map()
-        fx_deps = [v for v in child_vals if isinstance(v, fx.Node)]
-        if fx_deps:
-            anchor = max(fx_deps, key=lambda n: idx_map[n])
-            insert_ctx = gm.graph.inserting_after(anchor)
-        else:
-            insert_ctx = gm.graph.inserting_before(first_non_placeholder)
-
-        with insert_ctx:
-            if enode.op == "add":
-                fx_n = gm.graph.call_function(operator.add, (child_vals[0], child_vals[1]))
-            elif enode.op == "sub":
-                fx_n = gm.graph.call_function(operator.sub, (child_vals[0], child_vals[1]))
-            elif enode.op == "mul":
-                fx_n = gm.graph.call_function(operator.mul, (child_vals[0], child_vals[1]))
-            elif enode.op == "div":
-                fx_n = gm.graph.call_function(operator.truediv, (child_vals[0], child_vals[1]))
-            elif enode.op == "neg":
-                fx_n = gm.graph.call_function(operator.neg, (child_vals[0],))
-            elif enode.op == "relu":
-                fx_n = gm.graph.call_function(torch.relu, (child_vals[0],))
-            elif enode.op == "gelu":
-                fx_n = gm.graph.call_function(torch.nn.functional.gelu, (child_vals[0],))
-            elif enode.op == "silu":
-                fx_n = gm.graph.call_function(torch.nn.functional.silu, (child_vals[0],))
-            elif enode.op == "sigmoid":
-                fx_n = gm.graph.call_function(torch.sigmoid, (child_vals[0],))
-            elif enode.op == "matmul":
-                fx_n = gm.graph.call_function(torch.matmul, (child_vals[0], child_vals[1]))
-            elif enode.op == "cat":
-                fx_n = gm.graph.call_function(
-                    torch.cat, (tuple(child_vals), enode.attrs[0])
-                )
-            elif enode.op == "slice":
-                axis, start, end = enode.attrs[0], enode.attrs[1], enode.attrs[2]
-                fx_n = gm.graph.call_function(
-                    torch.narrow, (child_vals[0], axis, start, end - start)
-                )
-            elif enode.op == "conv2d":
-                stride = (enode.attrs[0], enode.attrs[1])
-                padding = (enode.attrs[2], enode.attrs[3])
-                dilation = (enode.attrs[4], enode.attrs[5])
-                fx_n = gm.graph.call_function(
-                    torch.nn.functional.conv2d,
-                    tuple(child_vals),
-                    {
-                        "stride": stride,
-                        "padding": padding,
-                        "dilation": dilation,
-                        "groups": enode.attrs[6],
-                    },
-                )
-            elif enode.op == "transpose":
-                fx_n = gm.graph.call_function(
-                    torch.transpose, (child_vals[0], enode.attrs[0], enode.attrs[1])
-                )
-            elif enode.op == "permute":
-                fx_n = gm.graph.call_function(torch.permute, (child_vals[0], enode.attrs[0]))
-            elif enode.op == "reshape":
-                fx_n = gm.graph.call_function(torch.reshape, (child_vals[0], enode.attrs[0]))
-            elif enode.op == "flatten":
-                fx_n = gm.graph.call_function(
-                    torch.flatten, (child_vals[0], enode.attrs[0], enode.attrs[1])
-                )
-            elif enode.op == "unsqueeze":
-                fx_n = gm.graph.call_function(torch.unsqueeze, (child_vals[0], enode.attrs[0]))
-            elif enode.op == "squeeze":
-                fx_n = gm.graph.call_function(torch.squeeze, (child_vals[0], *enode.attrs))
-            elif enode.op == "unflatten":
-                fx_n = gm.graph.call_function(
-                    torch.unflatten, (child_vals[0], enode.attrs[0], enode.attrs[1])
-                )
-            elif enode.op == "contiguous":
-                fx_n = gm.graph.call_method("contiguous", (child_vals[0],))
-            elif enode.op == "clone":
-                if enode.attrs and enode.attrs[0] == 1:
-                    fx_n = gm.graph.call_function(
-                        torch.clone,
-                        (child_vals[0],),
-                        {"memory_format": torch.contiguous_format},
-                    )
-                else:
-                    fx_n = gm.graph.call_function(torch.clone, (child_vals[0],))
-            elif enode.op == "expand":
-                expand_sizes = (
-                    tuple(enode.attrs[0])
-                    if enode.attrs and isinstance(enode.attrs[0], (tuple, list))
-                    else ()
-                )
-                fx_n = gm.graph.call_method(
-                    "expand", (child_vals[0], *expand_sizes)
-                )
-            elif enode.op == "select":
-                # MKT-1353: canonical emission is the functional
-                # ``torch.select`` spelling over the normalized absolute
-                # (dim, index) attrs (the slice -> ``torch.narrow``
-                # precedent: the e-node attrs, not the source spelling,
-                # are re-emitted).
-                fx_n = gm.graph.call_function(
-                    torch.select, (child_vals[0], enode.attrs[0], enode.attrs[1])
-                )
-            elif enode.op == "layout":
-                layout = Layout.from_attrs(enode.attrs)
-                if layout is None:  # pragma: no cover - canonical nodes are well formed
-                    raise RuntimeError("malformed layout e-node during extraction")
-                current = child_vals[0]
-                fx_n = current
-                for step in _layout_steps(layout):
-                    with gm.graph.inserting_after(current):
-                        if step[0] == "reshape":
-                            current = gm.graph.call_function(torch.reshape, (current, step[1]))
-                        else:
-                            current = gm.graph.call_function(torch.permute, (current, step[1]))
-                    fx_n = current
-            else:
-                raise RuntimeError(f"Unknown ENode op during extraction: {enode.op}")
-
-            ec_meta = eg.classes[rcid].meta
-            fx_n.meta["markat_shape"] = ec_meta.shape
-            fx_n.meta["markat_dtype"] = ec_meta.dtype
-            fx_n.meta["is_static_const"] = ec_meta.is_const
-
-        target_names.add(fx_n.name)
-        emitted[rcid] = fx_n
-        return fx_n
-
-    decline_events: list[RewriteEvent] = []
-    accepted_sink = False
-    for sink in sink_nodes:
-        replacement = _emit_class(fx_to_cid[sink])
-        sink_root = eg.find(fx_to_cid[sink])
-        if _sink_dtype_declined(sink, sink_root):
-            # MKT-1368: the extracted form mixes dtypes the graph forbids
-            # downstream (index_put-family consumers require matching
-            # destination/source dtypes). Decline only this sink -- its
-            # pre-lift FX node keeps feeding its consumers -- and record
-            # the decline instead of letting fidelity execution crash.
-            root_dtype = _normalize_emitted_dtype(emitted_dtype.get(sink_root))
+        def _sink_dtype_declined(sink: fx.Node, root: int) -> bool:
+            stack = [root]
+            seen: set[int] = set()
+            while stack:
+                cur = stack.pop()
+                if cur in seen:
+                    continue
+                seen.add(cur)
+                if cur in poisoned_classes:
+                    return True
+                _, node_ = post_best_i[cur]
+                stack.extend(eg_i.find(arg) for arg in node_.args)
             sink_dtype = _normalize_emitted_dtype(_lifted_node_dtype(sink))
-            decline_events.append(
+            root_dtype = _normalize_emitted_dtype(emitted_dtype.get(root))
+            return (
+                sink_dtype is not None
+                and root_dtype is not None
+                and sink_dtype != root_dtype
+            )
+
+        def _topo_index_map() -> dict[fx.Node, int]:
+            return {n: idx for idx, n in enumerate(gm.graph.nodes)}
+
+        first_non_placeholder = next(
+            (n for n in gm.graph.nodes if n.op != "placeholder"),
+            next(iter(gm.graph.nodes)),
+        )
+
+        # Count references to each e-class across the extracted DAG (plus sink
+        # outputs) so single-use nested same-dim binary `cat` nodes can be
+        # coalesced back into a single N-ary `torch.cat` without materialising
+        # intermediate buffers.
+        sink_classes_i = [eg_i.find(sink_cid_map[sink]) for sink in island_sinks]
+        extracted_uses: dict[int, int] = {}
+        for sink_cid in sink_classes_i:
+            rs = eg_i.find(sink_cid)
+            extracted_uses[rs] = extracted_uses.get(rs, 0) + 1
+        visited_dag: set[int] = set()
+        dag_stack = [eg_i.find(s) for s in sink_classes_i]
+        while dag_stack:
+            cur = dag_stack.pop()
+            if cur in visited_dag:
+                continue
+            visited_dag.add(cur)
+            _, cur_enode = post_best_i[cur]
+            for arg in cur_enode.args:
+                ra = eg_i.find(arg)
+                extracted_uses[ra] = extracted_uses.get(ra, 0) + 1
+                if ra not in visited_dag:
+                    dag_stack.append(ra)
+
+        def _collect_cat_operands(cat_enode: ENode, dim: Any) -> list[Any]:
+            operands: list[Any] = []
+            for arg in cat_enode.args:
+                ra = eg_i.find(arg)
+                _, sub_enode = post_best_i[ra]
+                if (
+                    ra not in emitted
+                    and extracted_uses.get(ra, 0) == 1
+                    and sub_enode.op == "cat"
+                    and sub_enode.attrs[0] == dim
+                ):
+                    operands.extend(_collect_cat_operands(sub_enode, dim))
+                else:
+                    operands.append(_emit_class(ra))
+            return operands
+
+        def _emit_class(cid: int) -> Any:
+            rcid = eg_i.find(cid)
+            if rcid in emitted:
+                return emitted[rcid]
+
+            _, enode = post_best_i[rcid]
+            if enode.op == "leaf":
+                leaf_node = name_to_leaf[enode.attrs[0]]
+                emitted[rcid] = leaf_node
+                _note_emitted_dtype(rcid, _lifted_node_dtype(leaf_node))
+                return leaf_node
+            if enode.op == "scalar":
+                val = enode.attrs[0]
+                emitted[rcid] = val
+                _note_emitted_dtype(rcid, _emitted_dtype(enode, [], []))
+                return val
+
+            if enode.op == "cat":
+                child_vals = _collect_cat_operands(enode, enode.attrs[0])
+            else:
+                child_vals = [_emit_class(a) for a in enode.args]
+            _note_emitted_dtype(
+                rcid,
+                _emitted_dtype(
+                    enode,
+                    [emitted_dtype.get(eg_i.find(arg)) for arg in enode.args],
+                    [eg_i.classes[eg_i.find(arg)].meta.shape for arg in enode.args],
+                ),
+            )
+            idx_map = _topo_index_map()
+            fx_deps = [v for v in child_vals if isinstance(v, fx.Node)]
+            if fx_deps:
+                anchor = max(fx_deps, key=lambda n: idx_map[n])
+                insert_ctx = gm.graph.inserting_after(anchor)
+            else:
+                insert_ctx = gm.graph.inserting_before(first_non_placeholder)
+
+            with insert_ctx:
+                if enode.op == "add":
+                    fx_n = gm.graph.call_function(
+                        operator.add, (child_vals[0], child_vals[1])
+                    )
+                elif enode.op == "sub":
+                    fx_n = gm.graph.call_function(
+                        operator.sub, (child_vals[0], child_vals[1])
+                    )
+                elif enode.op == "mul":
+                    fx_n = gm.graph.call_function(
+                        operator.mul, (child_vals[0], child_vals[1])
+                    )
+                elif enode.op == "div":
+                    fx_n = gm.graph.call_function(
+                        operator.truediv, (child_vals[0], child_vals[1])
+                    )
+                elif enode.op == "neg":
+                    fx_n = gm.graph.call_function(operator.neg, (child_vals[0],))
+                elif enode.op == "relu":
+                    fx_n = gm.graph.call_function(torch.relu, (child_vals[0],))
+                elif enode.op == "gelu":
+                    fx_n = gm.graph.call_function(
+                        torch.nn.functional.gelu, (child_vals[0],)
+                    )
+                elif enode.op == "silu":
+                    fx_n = gm.graph.call_function(
+                        torch.nn.functional.silu, (child_vals[0],)
+                    )
+                elif enode.op == "sigmoid":
+                    fx_n = gm.graph.call_function(torch.sigmoid, (child_vals[0],))
+                elif enode.op == "matmul":
+                    fx_n = gm.graph.call_function(
+                        torch.matmul, (child_vals[0], child_vals[1])
+                    )
+                elif enode.op == "cat":
+                    fx_n = gm.graph.call_function(
+                        torch.cat, (tuple(child_vals), enode.attrs[0])
+                    )
+                elif enode.op == "slice":
+                    axis, start, end = enode.attrs[0], enode.attrs[1], enode.attrs[2]
+                    fx_n = gm.graph.call_function(
+                        torch.narrow, (child_vals[0], axis, start, end - start)
+                    )
+                elif enode.op == "conv2d":
+                    stride = (enode.attrs[0], enode.attrs[1])
+                    padding = (enode.attrs[2], enode.attrs[3])
+                    dilation = (enode.attrs[4], enode.attrs[5])
+                    fx_n = gm.graph.call_function(
+                        torch.nn.functional.conv2d,
+                        tuple(child_vals),
+                        {
+                            "stride": stride,
+                            "padding": padding,
+                            "dilation": dilation,
+                            "groups": enode.attrs[6],
+                        },
+                    )
+                elif enode.op == "transpose":
+                    fx_n = gm.graph.call_function(
+                        torch.transpose, (child_vals[0], enode.attrs[0], enode.attrs[1])
+                    )
+                elif enode.op == "permute":
+                    fx_n = gm.graph.call_function(
+                        torch.permute, (child_vals[0], enode.attrs[0])
+                    )
+                elif enode.op == "reshape":
+                    fx_n = gm.graph.call_function(
+                        torch.reshape, (child_vals[0], enode.attrs[0])
+                    )
+                elif enode.op == "flatten":
+                    fx_n = gm.graph.call_function(
+                        torch.flatten, (child_vals[0], enode.attrs[0], enode.attrs[1])
+                    )
+                elif enode.op == "unsqueeze":
+                    fx_n = gm.graph.call_function(
+                        torch.unsqueeze, (child_vals[0], enode.attrs[0])
+                    )
+                elif enode.op == "squeeze":
+                    fx_n = gm.graph.call_function(
+                        torch.squeeze, (child_vals[0], *enode.attrs)
+                    )
+                elif enode.op == "unflatten":
+                    fx_n = gm.graph.call_function(
+                        torch.unflatten, (child_vals[0], enode.attrs[0], enode.attrs[1])
+                    )
+                elif enode.op == "contiguous":
+                    fx_n = gm.graph.call_method("contiguous", (child_vals[0],))
+                elif enode.op == "clone":
+                    if enode.attrs and enode.attrs[0] == 1:
+                        fx_n = gm.graph.call_function(
+                            torch.clone,
+                            (child_vals[0],),
+                            {"memory_format": torch.contiguous_format},
+                        )
+                    else:
+                        fx_n = gm.graph.call_function(torch.clone, (child_vals[0],))
+                elif enode.op == "expand":
+                    expand_sizes = (
+                        tuple(enode.attrs[0])
+                        if enode.attrs and isinstance(enode.attrs[0], (tuple, list))
+                        else ()
+                    )
+                    fx_n = gm.graph.call_method(
+                        "expand", (child_vals[0], *expand_sizes)
+                    )
+                elif enode.op == "select":
+                    # MKT-1353: canonical emission is the functional
+                    # ``torch.select`` spelling over the normalized absolute
+                    # (dim, index) attrs (the slice -> ``torch.narrow``
+                    # precedent: the e-node attrs, not the source spelling,
+                    # are re-emitted).
+                    fx_n = gm.graph.call_function(
+                        torch.select, (child_vals[0], enode.attrs[0], enode.attrs[1])
+                    )
+                elif enode.op == "layout":
+                    layout = Layout.from_attrs(enode.attrs)
+                    if (
+                        layout is None
+                    ):  # pragma: no cover - canonical nodes are well formed
+                        raise RuntimeError("malformed layout e-node during extraction")
+                    current = child_vals[0]
+                    fx_n = current
+                    for step in _layout_steps(layout):
+                        with gm.graph.inserting_after(current):
+                            if step[0] == "reshape":
+                                current = gm.graph.call_function(
+                                    torch.reshape, (current, step[1])
+                                )
+                            else:
+                                current = gm.graph.call_function(
+                                    torch.permute, (current, step[1])
+                                )
+                        fx_n = current
+                else:
+                    raise RuntimeError(
+                        f"Unknown ENode op during extraction: {enode.op}"
+                    )
+
+                ec_meta = eg_i.classes[rcid].meta
+                fx_n.meta["markat_shape"] = ec_meta.shape
+                fx_n.meta["markat_dtype"] = ec_meta.dtype
+                fx_n.meta["is_static_const"] = ec_meta.is_const
+
+            emitted_names.add(fx_n.name)
+            emitted[rcid] = fx_n
+            return fx_n
+
+        decline_events: list[RewriteEvent] = []
+        accepted_replacements: list[Any] = []
+        accepted_sink = False
+        for sink in island_sinks:
+            replacement = _emit_class(sink_cid_map[sink])
+            sink_root = eg_i.find(sink_cid_map[sink])
+            if _sink_dtype_declined(sink, sink_root):
+                # MKT-1368: the extracted form mixes dtypes the graph forbids
+                # downstream (index_put-family consumers require matching
+                # destination/source dtypes). Decline only this sink -- its
+                # pre-lift FX node keeps feeding its consumers -- and record
+                # the decline instead of letting fidelity execution crash.
+                # MKT-1381: when the decline is lattice poison (a merged
+                # class carrying conflicting concrete dtype claims), the
+                # diagnostic names that conflict instead of an
+                # emitted-vs-graph dtype pair, which may well agree.
+                conflict_reason = _sink_conflict_reason(eg_i, post_best_i, sink_root)
+                if conflict_reason is not None:
+                    decline_events.append(
+                        RewriteEvent(
+                            phase="algebraic_egraph",
+                            rule_name="egraph_extraction_declined_class_conflict",
+                            description=(
+                                f"Declined e-graph extraction for sink {sink.name!r}: "
+                                f"e-class metadata conflict ({conflict_reason}); "
+                                f"kept pre-lift form"
+                            ),
+                            rewrite_id=egraph_key,
+                            target_nodes=(sink.name,),
+                        )
+                    )
+                    continue
+                root_dtype = _normalize_emitted_dtype(emitted_dtype.get(sink_root))
+                sink_dtype = _normalize_emitted_dtype(_lifted_node_dtype(sink))
+                decline_events.append(
+                    RewriteEvent(
+                        phase="algebraic_egraph",
+                        rule_name="egraph_extraction_declined_dtype_mismatch",
+                        description=(
+                            f"Declined e-graph extraction for sink {sink.name!r}: "
+                            f"emitted dtype {root_dtype} does not match graph "
+                            f"dtype {sink_dtype}; kept pre-lift form"
+                        ),
+                        rewrite_id=egraph_key,
+                        target_nodes=(sink.name,),
+                    )
+                )
+                continue
+            accepted_sink = True
+            if not isinstance(replacement, fx.Node):
+                # Scalar constant result: wrap in tensor buffer if sink was a tensor
+                buf_name = f"_eg_scalar_out_{sink.name}"
+                s_shape = sink.meta.get("markat_shape") or ()
+                s_dtype = sink.meta.get("markat_dtype") or torch.float32
+                gm.register_buffer(
+                    buf_name, torch.full(s_shape, float(replacement), dtype=s_dtype)
+                )
+                with gm.graph.inserting_before(sink):
+                    replacement = gm.graph.get_attr(buf_name)
+            accepted_replacements.append(replacement)
+
+            for user in list(sink.users.keys()):
+                if user not in algebraic_nodes:
+                    if sink.op == "call_module" and isinstance(replacement, fx.Node):
+                        replacement.meta["orig_module_name"] = str(sink.target)
+                    user.replace_input_with(sink, replacement)
+
+        # Target names are only the emitted nodes reachable from accepted
+        # replacements, so a dtype-declined sink's dead emission never lands
+        # on the island's accepted event.
+        reachable_names: set[str] = set()
+        seen_nodes: set[fx.Node] = set()
+        walk_stack = [
+            replacement
+            for replacement in accepted_replacements
+            if isinstance(replacement, fx.Node)
+        ]
+        while walk_stack:
+            current_node = walk_stack.pop()
+            if current_node in seen_nodes:
+                continue
+            seen_nodes.add(current_node)
+            reachable_names.add(current_node.name)
+            walk_stack.extend(
+                _nested_input_nodes((current_node.args, current_node.kwargs))
+            )
+        target_names = tuple(
+            sorted(
+                (emitted_names & reachable_names)
+                | {
+                    replacement.name
+                    for replacement in accepted_replacements
+                    if isinstance(replacement, fx.Node)
+                }
+            )
+        )
+        return accepted_sink, decline_events, target_names
+
+    events_all: list[RewriteEvent] = []
+    accepted_events: list[RewriteEvent] = []
+    any_spliced = False
+    stat_iterations = 0
+    stat_eclasses = 0
+    stat_enodes = 0
+    stat_triggered = 0
+
+    for island_members, island_sinks in islands:
+        if not island_sinks:
+            continue
+        whole_roots = [eg.find(fx_to_cid[sink]) for sink in island_sinks]
+        eg_i, cid_map = _copy_island_egraph(eg, whole_roots)
+        sink_cid_map = {
+            sink: cid_map[eg.find(fx_to_cid[sink])] for sink in island_sinks
+        }
+        sink_classes_i = [eg_i.find(cid_map[root]) for root in whole_roots]
+
+        if int(eg_i.num_nodes) >= config.egraph_node_limit:
+            stat_eclasses += len(eg_i.classes)
+            stat_enodes += int(eg_i.num_nodes)
+            events_all.append(
                 RewriteEvent(
                     phase="algebraic_egraph",
-                    rule_name="egraph_extraction_declined_dtype_mismatch",
+                    rule_name="egraph_island_declined_node_limit",
                     description=(
-                        f"Declined e-graph extraction for sink {sink.name!r}: "
-                        f"emitted dtype {root_dtype} does not match graph "
-                        f"dtype {sink_dtype}; kept pre-lift form"
+                        f"Declined e-graph saturation for island headed by "
+                        f"{island_sinks[0].name!r}: {int(eg_i.num_nodes)} e-nodes "
+                        f"at or over egraph_node_limit="
+                        f"{config.egraph_node_limit}; island left unchanged"
                     ),
                     rewrite_id=egraph_key,
-                    target_nodes=(sink.name,),
+                    target_nodes=tuple(sink.name for sink in island_sinks),
                 )
             )
             continue
-        accepted_sink = True
-        if not isinstance(replacement, fx.Node):
-            # Scalar constant result: wrap in tensor buffer if sink was a tensor
-            buf_name = f"_eg_scalar_out_{sink.name}"
-            s_shape = sink.meta.get("markat_shape") or ()
-            s_dtype = sink.meta.get("markat_dtype") or torch.float32
-            gm.register_buffer(buf_name, torch.full(s_shape, float(replacement), dtype=s_dtype))
-            with gm.graph.inserting_before(sink):
-                replacement = gm.graph.get_attr(buf_name)
-        if isinstance(replacement, fx.Node):
-            target_names.add(replacement.name)
 
-        for user in list(sink.users.keys()):
-            if user not in algebraic_nodes:
-                if sink.op == "call_module" and isinstance(replacement, fx.Node):
-                    replacement.meta["orig_module_name"] = str(sink.target)
-                user.replace_input_with(sink, replacement)
+        # Extract the pre artifact once at the typical binding, then price
+        # that fixed selection (not a re-extracted endpoint optimum) at
+        # every sample. The sink classes are the extraction roots: only
+        # their closure is materialised, and shared e-classes inside it are
+        # paid once (MKT-203).
+        pre_best = eg_i.extract_best(
+            _make_enode_cost_fn(cost_model, typical_bindings), roots=sink_classes_i
+        )
+        pre_costs: dict[BindingKey, float] = {
+            key: _fixed_selection_cost(
+                pre_best,
+                sink_classes_i,
+                _make_enode_cost_fn(cost_model, sample),
+                eg_i,
+            )
+            for key, sample in samples
+        }
+        pre_size = _selection_size(pre_best, sink_classes_i, eg_i, typical_bindings)
+        pre_fx_count = _island_pre_fx_count(gm, island_members)
 
-    carried_lineage = tuple(
-        lineage
-        for lineage in (node.meta.get("markat_lineage") for node in algebraic_nodes)
-        if lineage is not None
-    )
+        triggered_rules = eg_i.saturate(
+            rules,
+            max_iterations=config.egraph_max_iterations,
+            node_limit=config.egraph_node_limit,
+        )
+        stat_iterations += int(getattr(eg_i, "saturation_iterations", 0))
+        stat_eclasses += len(eg_i.classes)
+        stat_enodes += int(eg_i.num_nodes)
+        stat_triggered += len(triggered_rules)
+        if not triggered_rules:
+            # MKT-1390: a zero-trigger island never reaches ``_splice_island``,
+            # so a dtype-poisoned sink here (a lattice-conflicted class from
+            # the lift's own hashcons merges) would keep its pre-lift form
+            # silently. Emit the class-conflict decline for it --
+            # identical fields to the splice path, one event per deduped
+            # reason per island (the first sink in graph order names it),
+            # and splice nothing. The walk runs over ``pre_best``: with zero
+            # triggered rules saturation merged and rebuilt nothing (both
+            # engines stop on the empty pending list), so the pre-saturation
+            # selection still describes this island's extracted form. No
+            # emission or dtype probe happens on this path, so the
+            # probe-exception-to-``None`` contract of ``_emitted_dtype`` is
+            # untouched, and ``target_names`` telemetry (accepted sinks
+            # only) is unaffected. Triggering islands keep the splice-path
+            # decline exactly as before.
+            seen_conflict_reasons: set[str] = set()
+            for sink in island_sinks:
+                conflict_reason = _sink_conflict_reason(
+                    eg_i, pre_best, eg_i.find(sink_cid_map[sink])
+                )
+                if conflict_reason is None or conflict_reason in seen_conflict_reasons:
+                    continue
+                seen_conflict_reasons.add(conflict_reason)
+                events_all.append(
+                    RewriteEvent(
+                        phase="algebraic_egraph",
+                        rule_name="egraph_extraction_declined_class_conflict",
+                        description=(
+                            f"Declined e-graph extraction for sink {sink.name!r}: "
+                            f"e-class metadata conflict ({conflict_reason}); "
+                            f"kept pre-lift form"
+                        ),
+                        rewrite_id=egraph_key,
+                        target_nodes=(sink.name,),
+                    )
+                )
+            continue
+
+        # The post artifact is the single typical-optimal extraction that
+        # will be spliced; price exactly that selection at every sample.
+        post_best = eg_i.extract_best(
+            _make_enode_cost_fn(cost_model, typical_bindings), roots=sink_classes_i
+        )
+        post_costs: dict[BindingKey, float] = {
+            key: _fixed_selection_cost(
+                post_best,
+                sink_classes_i,
+                _make_enode_cost_fn(cost_model, sample),
+                eg_i,
+            )
+            for key, sample in samples
+        }
+        post_size = _selection_size(post_best, sink_classes_i, eg_i, typical_bindings)
+        # The size tuple is (materialised e-node count, FX call-node count,
+        # parameter/activation bytes): a layout form materialises fewer
+        # e-nodes than the ops it replaces even when it emits as many
+        # steps, and the FX count (pre-lift island members plus exclusive
+        # boundary producers vs emitted nodes) breaks e-node ties -- the
+        # size()-producer elimination case.
+        post_fx_count = _emitted_node_count(post_best, sink_classes_i, eg_i)
+        pre_tuple = (pre_size[0], pre_fx_count, pre_size[1])
+        post_tuple = (post_size[0], post_fx_count, post_size[1])
+
+        # Splice only when the rewrite strictly improves at the typical
+        # point without regressing at a sampled endpoint, or when the work
+        # costs tie and the deterministic size strictly improves. The
+        # size-tie path is disabled on representative-clone runs
+        # (``resynthesize=False``, the block-template pass's recipe probe):
+        # a tie canonicalisation there becomes a recipe whose realised
+        # steps multiply across every instance without this invocation's
+        # fold/resynthesis on the real graph to amortise them, which
+        # measured strictly worse end-to-end (robotics_vla_flow_step
+        # node_delta -9 with clone ties accepted, -45 without, baseline
+        # strict-everywhere -36). The real-graph run keeps the size-tie.
+        if not _rewrite_is_cost_monotone(
+            pre_costs,
+            post_costs,
+            bounds,
+            pre_size=pre_tuple if resynthesize else None,
+            post_size=post_tuple if resynthesize else None,
+        ):
+            continue
+
+        any_spliced = True
+        nodes_before_i = _reachable_call_count(gm)
+        accepted_sink, decline_events_i, target_names_i = _splice_island(
+            eg_i, post_best, island_sinks, sink_cid_map
+        )
+        if accepted_sink:
+            pre_sink_cost = pre_costs[typical_key]
+            post_sink_cost = post_costs[typical_key]
+            carried_lineage = tuple(
+                lineage
+                for lineage in (
+                    node.meta.get("markat_lineage") for node in island_members
+                )
+                if lineage is not None
+            )
+            accepted_event = RewriteEvent(
+                phase="algebraic_egraph",
+                rule_name="+".join(triggered_rules[:5]),
+                description=(
+                    f"Equality saturation applied {len(triggered_rules)} rule(s) "
+                    f"({', '.join(triggered_rules)}), reducing subgraph cost "
+                    f"{pre_sink_cost * 1e3:.3f} us -> {post_sink_cost * 1e3:.3f} us; "
+                    f"size {pre_tuple[1]} -> {post_tuple[1]} fx nodes, "
+                    f"{pre_tuple[0]} -> {post_tuple[0]} e-nodes, "
+                    f"{pre_tuple[2]} -> {post_tuple[2]} bytes"
+                ),
+                nodes_before=nodes_before_i,
+                nodes_after=_reachable_call_count(gm),
+                rewrite_id=egraph_key,
+                target_nodes=target_names_i,
+                carried_lineage=carried_lineage,
+            )
+            accepted_events.append(accepted_event)
+            events_all.append(accepted_event)
+        events_all.extend(decline_events_i)
+
+    if cost_stats is not None:
+        cost_stats["egraph_iterations"] = (
+            cost_stats.get("egraph_iterations", 0) + stat_iterations
+        )
+        cost_stats["egraph_eclasses"] = (
+            cost_stats.get("egraph_eclasses", 0) + stat_eclasses
+        )
+        cost_stats["egraph_enodes"] = cost_stats.get("egraph_enodes", 0) + stat_enodes
+        cost_stats["egraph_triggered_rules"] = (
+            cost_stats.get("egraph_triggered_rules", 0) + stat_triggered
+        )
+
+    if not any_spliced:
+        gm.graph.eliminate_dead_code()
+        _cleanup_unused_submodules_and_buffers(gm)
+        gm.recompile()
+        return events_all
+
     gm.graph.eliminate_dead_code()
     gm.recompile()
 
@@ -3249,28 +3897,14 @@ def run_egraph_simplification(
     gm.graph.lint()
     gm.recompile()
     propagate_metadata(gm, example_inputs, dynamic_shapes=dynamic_shapes)
-
-    nodes_after = len([n for n in gm.graph.nodes if n.op in ("call_function", "call_method", "call_module")])
-    events: list[RewriteEvent] = []
-    if accepted_sink:
-        events.append(
-            RewriteEvent(
-                phase="algebraic_egraph",
-                rule_name="+".join(triggered_rules[:5]),
-                description=(
-                    f"Equality saturation applied {len(triggered_rules)} rule(s) "
-                    f"({', '.join(triggered_rules)}), reducing subgraph cost "
-                    f"{pre_sink_cost * 1e3:.3f} us -> {post_sink_cost * 1e3:.3f} us"
-                ),
-                nodes_before=nodes_before,
-                nodes_after=nodes_after,
-                rewrite_id=egraph_key,
-                target_nodes=tuple(sorted(target_names)),
-                carried_lineage=carried_lineage,
-            )
-        )
-    events.extend(decline_events)
-    return events
+    if accepted_events:
+        # Per-island ``nodes_after`` counts above are measured right after
+        # that island's splice, before the shared fold/resynthesis steps.
+        # Attribute those steps' net effect to the last accepted island so
+        # the event deltas telescope to the final graph (and a single-island
+        # event keeps its legacy post-fold value).
+        accepted_events[-1].nodes_after = _reachable_call_count(gm)
+    return events_all
 
 
 def _int_pairs(value: Any, rank: int) -> tuple[int, ...] | None:

@@ -76,6 +76,15 @@ class ENode:
         return ENode(self.op, new_args, self.attrs)
 
 
+def _dtype_join_key(dtype: Any) -> str:
+    """Join key for the dtype lattice (MKT-1381): the ``torch.``-stripped
+    textual dtype. ``torch.float32``, ``"torch.float32"`` and ``"float32"``
+    are the same concrete lattice element across the Python/Rust mirror
+    spellings; only their keys are compared, the stored value is kept
+    first-wins by :meth:`ClassMeta.merge_from`."""
+    return str(dtype).removeprefix("torch.")
+
+
 @dataclass
 class ClassMeta:
     """Domain metadata attached to an equivalence class."""
@@ -84,6 +93,23 @@ class ClassMeta:
     dtype: Any = None
     is_const: bool = False
     scalar_val: float | int | None = None
+    #: Lattice conflict poison (MKT-1381): ``None`` while the class's
+    #: concrete dtype/shape claims are mutually consistent, else a
+    #: human-readable reason naming the first conflicting pair (for
+    #: example ``"dtype conflict: torch.float32 vs torch.int64"`` or
+    #: ``"shape conflict: (2, 3) vs (4, 3)"``). Poison is monotone:
+    #: once set it is never cleared within a saturation, and every
+    #: later merge keeps it. Extraction declines any sink whose
+    #: extracted subtree contains a *dtype*-conflicted class
+    #: (:attr:`dtype_conflict`, composing with the MKT-1368 splice
+    #: guard in the pass runner); shape conflicts are recorded for
+    #: audit but do not decline, because shape stamps at the current
+    #: producers are provenance-inconsistent (measured on the corpus:
+    #: the template-run lift stamps a conv class with its input's
+    #: shape), so a shape conflict does not imply the extracted form
+    #: breaks the graph's dtype contract the way a dtype conflict
+    #: does.
+    conflict: str | None = None
     #: Per-element magnitude bounds of a tensor constant (MKT-1331):
     #: ``(max_abs, min_nonzero_abs, has_zero)`` over every element, with
     #: ``min_nonzero_abs == inf`` when no element is nonzero and
@@ -93,11 +119,45 @@ class ClassMeta:
     #: constant combination whose bounds cannot be derived soundly).
     const_bounds: tuple[float, float, bool] | None = None
 
+    @property
+    def dtype_conflict(self) -> bool:
+        """Whether this class carries a dtype lattice conflict (MKT-1381)."""
+        return self.conflict is not None and self.conflict.startswith("dtype conflict:")
+
     def merge_from(self, other: ClassMeta) -> None:
+        # Semilattice join (MKT-1381) over the flat dtype/shape domains
+        # {unknown} ∪ {concrete} ∪ {conflict}. Unknown adopts concrete in
+        # either direction and agreeing concrete values are unchanged --
+        # exactly the pre-lattice first-wins behaviour; two *different*
+        # concrete values instead of silently discarding one side set
+        # ``conflict`` (first reason wins) and keep the stored value
+        # first-wins so downstream rules observe the same metadata they
+        # always have. Poison already carried by either side propagates
+        # and is never cleared: once poisoned, always poisoned within
+        # the saturation. This order of checks (inherited poison, then
+        # shape, then dtype) is mirrored operation-for-operation in
+        # `ClassMeta::merge_from` in `egraph.rs`, including the reason
+        # strings.
+        if self.conflict is None and other.conflict is not None:
+            self.conflict = other.conflict
         if self.shape is None and other.shape is not None:
             self.shape = other.shape
+        elif (
+            self.conflict is None
+            and self.shape is not None
+            and other.shape is not None
+            and self.shape != other.shape
+        ):
+            self.conflict = f"shape conflict: {self.shape} vs {other.shape}"
         if self.dtype is None and other.dtype is not None:
             self.dtype = other.dtype
+        elif (
+            self.conflict is None
+            and self.dtype is not None
+            and other.dtype is not None
+            and _dtype_join_key(self.dtype) != _dtype_join_key(other.dtype)
+        ):
+            self.conflict = f"dtype conflict: {self.dtype} vs {other.dtype}"
         # If ANY representation in the equivalence class is constant, the value is constant!
         if other.is_const:
             self.is_const = True

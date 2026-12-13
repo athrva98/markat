@@ -6,6 +6,18 @@ All notable changes to Markat are documented here. This project follows
 
 ## [Unreleased]
 
+### Fixed
+- MKT-1390 (#339×#338 integration): a dtype-poisoned sink in a zero-trigger
+  e-graph island keeps its pre-lift form *with* its diagnostic. The
+  per-island driver continued before the splicer when an island fired no
+  rules, so the `egraph_extraction_declined_class_conflict` event (MKT-1381)
+  was lost for exactly the islands the island split (MKT-1376) separates
+  from a triggering sibling -- behaviour was already correct, the decline
+  was silent. The no-trigger branch now walks the pre-saturation selection
+  through the same `_sink_conflict_reason` the splicer uses and emits the
+  identical decline event once per deduped reason per island, splicing
+  nothing; triggering islands keep the splice-path decline unchanged.
+
 ### Added
 - MKT-1383 slice 1 (GH #333, EPIC 14 MKT-1401/1403-lite): symbolic monomial
   extents and factorised split/merge in the slot algebra, both engines.
@@ -24,6 +36,83 @@ All notable changes to Markat are documented here. This project follows
   follow-up slice), so emitted graphs keep the raw layout ops while canonical
   collapses and pushdowns fire on dynamic shapes. Full slotted union-find
   (MKT-1402) remains out of scope.
+- MKT-1381 slice 1 (#331, stacked on #322 / MKT-1368): semilattice
+  dtype/shape conflict lattice on e-class metadata. `ClassMeta` gains a
+  monotone `conflict` poison reason (identical semantics, check order,
+  and reason strings in the Python reference and the Rust engine):
+  merging two classes (or hashcons-adding metadata) with different
+  concrete dtypes records `dtype conflict: <a> vs <b>` instead of
+  silently discarding one side first-wins, and likewise for shapes.
+  Extraction declines a sink whose extracted subtree contains a
+  dtype-conflicted class, through the existing MKT-1368 splice guard,
+  with a new `egraph_extraction_declined_class_conflict` diagnostic;
+  shape-only conflicts are recorded for audit without declining,
+  because shape stamps at current producers are provenance-inconsistent
+  (measured on the corpus). The poison is carried across the Rust FFI
+  snapshot and the Python bridge mirror, is monotone through merge and
+  congruence rebuild, and is per-saturation (each run builds fresh
+  e-graphs). Corpus parity: no corpus graph fires a dtype conflict;
+  one shape conflict (recorded only) in `egraph_slice_prune_1x1_conv`.
+  SmolVLA default hoist smoke: zero conflicts of either kind.
+- MKT-1377: transpose/permute-operand matmul associativity in both e-graph
+  engines (depends on #322 / MKT-1368, whose dtype-guarded extraction this
+  composes with untouched). A transposed *operand* never blocked the bare
+  ``matmul_assoc_*`` rules -- the operand class binds as an ordinary
+  variable, now pinned by characterization fixtures -- the separator was a
+  transpose/permute of an inner *product* between two matmuls. Five new
+  rules span it: ``permute_matmul_duality`` (the permute spelling of the
+  transpose-of-product pushdown) and
+  ``matmul_transpose_assoc_{right,left}`` /
+  ``matmul_permute_assoc_{right,left}`` (``(X @ Y)^T @ Z -> Y^T @ (X^T @ Z)``
+  and its mirror, both spellings). Every guard is proven from meta or the
+  rule declines: concrete shapes with one rank and one exact batch prefix
+  (no guessed broadcasting), both contraction axes matching, the exact
+  reassociated result shape, one known equal dtype across operands and
+  result, the exact literal last-two-axes layout spelling, and the
+  MKT-1364 const-bounds refusal on the synthesized intermediate. Measured
+  on the real SmolVLA default config (pretrained, hoisted scene/step):
+  matmul-rule triggers remain 0 in both engines with e-node counts and
+  egraph events byte-identical to the #322 baseline (events=3, scene 1185 /
+  step 2542 call ops) -- the census shows the remaining separators are
+  semantic, not missing rules: GELU/SwiGLU activations between projections,
+  SDPA with head-split reshape/permute ahead of attention, RoPE cast/mul/add
+  chains, symbolic batch extents declining the concrete guards, and the
+  step island (3032 e-nodes) never saturating under the 2500 node limit
+  (MKT-1376's lane, untouched here). A pullout rule was deliberately not
+  added: it would match every functional-Linear lift for no associativity
+  gain over the spanning rules.
+- MKT-1376: per-island e-graph saturation + size-aware equal-cost
+  acceptance. The saturation driver decomposes the lifted graph into
+  connected islands at the non-lifted separators (direct FX edges, shared
+  lifted e-classes, and e-class connectivity through internal e-nodes;
+  constants/placeholders are terminals), copies each island's sink closure
+  into its own e-graph, and saturates/prices/splices per island in graph
+  order under `egraph_node_limit` -- an island at or over the limit declines
+  individually with a diagnostic event instead of the whole graph being
+  skipped (measured blocker on the real SmolVLA step: 2804 lifted e-nodes
+  > 2500 tripped the whole-graph limit and triggered zero rules). Acceptance
+  is per island: besides the legacy strict work-cost improvement, an island
+  whose work cost ties at the typical binding (no sampled endpoint
+  regression) accepts iff its deterministic size tuple -- materialised
+  e-node count, then FX call-node count (island members plus exclusive
+  boundary producers vs emitted nodes, layout steps and cat coalescing
+  accounted), then parameter/activation bytes from class meta -- strictly
+  improves, recorded on the island's event (per-island events with
+  telescoping nodes_before/after; the last accepted event absorbs the
+  shared fold/resynthesis delta). Equal cost AND equal size still declines.
+  The size-tie path is disabled on representative-clone runs
+  (`resynthesize=False`): a tie canonicalisation there becomes a per-instance
+  recipe (measured on `robotics_vla_flow_step`: node_delta -9 with clone
+  ties, -45 without, -36 strict-everywhere baseline; the real-graph run
+  keeps the size-tie). The MKT-1368 dtype probe guard runs unchanged inside
+  every island splice, and emission target names now exclude
+  dtype-declined sinks' dead nodes. Real SmolVLA (thor/noquant default
+  config, hoisted scene+step, eval venv): egraph accepted extractions
+  3 -> 87, triggered-rule sum 204, event node-delta sum 27, zero declines,
+  identical on both engines; scene 1185 -> 1185 call ops, step 2542 -> 2518.
+  No matmul-rule wins are claimed (still zero matmul rules triggered; that
+  is MKT-1377). Corpus manifests re-pinned where per-island events/sizes
+  legitimately moved (19 entries; fidelity floors unchanged and cleared).
 - MKT-1363 (profiling, MKT-1346 remainder): the fused idiom sweep
   materializes the ordered node list exactly once. The sweep now builds the
   snapshot's position index alongside the snapshot that already fed the four
@@ -791,6 +880,13 @@ All notable changes to Markat are documented here. This project follows
   `tests/test_examples_smoke.py` gates the module path and the notebook
   structure in CI with measured parity pins.
 
+### Changed
+- MKT-1392 (infra): CI `test` job `timeout-minutes` 45 -> 90. The dual-engine
+  suite (~2950 tests x Rust + Python-reference engines) now legitimately
+  exceeds 45 minutes on the larger matrix legs; the cap cancelled green
+  Python-reference steps at 45m13s/45m17s (#328 runs 49122956073 /
+  49106556925; #322 same pattern). No checks, thresholds, or other jobs
+  changed (cargo 20 / wheels 60 untouched).
 ### Fixed
 - MKT-1368 (#316): e-graph extraction no longer flips operand dtypes. Root
   cause measured on the real SmolVLA graph: the lift stamped every numeric
@@ -808,6 +904,49 @@ All notable changes to Markat are documented here. This project follows
   ``egraph_extraction_declined_dtype_mismatch`` diagnostic and keeps its
   pre-lift form, leaving sibling rewrites untouched. Both engines share
   the splice, so the guard is engine-agnostic.
+- MKT-1367: tied/shared `nn.MultiheadAttention` conversion no longer
+  corrupts later call sites. `mha_to_fast_sdpa` (and its causal/block-sparse
+  siblings) replaced the module object after rewriting only the first site
+  and then skipped every later site of the same module (the replacement no
+  longer passes the `isinstance(nn.MultiheadAttention)` gate), leaving them
+  calling `DecomposedFastAttention(return_tuple=False)` with their original
+  MHA kwargs and `getitem[0]` consumers -- batch-slicing the returned tensor
+  instead of extracting the attention output (measured pre-fix: simplify
+  raised shape/`need_weights` errors on a 2-call shared repro while a 1-call
+  control stayed at ~134 dB SQNR; MKT-1366 prototyping measured silent
+  corruption at 21.285 dB / 16.550 dB for 2 / 3 calls on its _ViTBlock-style
+  fixture). The conversion now plans every site of a tied module against
+  the original module before mutating anything, rewrites ALL sites (per-site
+  args, mask/causal/`need_weights` handling preserved), shares one
+  replacement when sites are compatible (unifying the tuple return when
+  sites differ only in tuple-vs-index0 consumption), clones per
+  compatibility group at fresh submodule names when masks/causal flags or
+  block-sparse schedules differ, and keeps the original module for a
+  declined site sibling to a conversion -- recorded as
+  `mha_specialization_declined`. Single-call behavior (module placement,
+  event text, counts) is unchanged. Sibling audit: functional-SDPA,
+  decomposed-baddbmm, eager-attention, RMSNorm and RoPE recognizers rewire
+  per node/chain with unique submodule names and have no first-site pattern;
+  structured-weight replacement is per unique module with an
+  interface-identical module, so tied `Linear` sites cannot diverge.
+- MKT-1371: the planner's degenerate zero-distortion scan no longer
+  materializes full-weight predicates. MKT-1347's
+  ``_exact_zero_distortion_degenerate`` ran unchunked
+  ``torch.isfinite(weight)`` / ``(weight == 0)`` over every eligible
+  Linear; measured locally, one unchunked ``isfinite`` over a
+  4096x4096 fp32 weight retains ~118 MB in allocator blocks (``== 0``
+  retains ~17 MB; the same scans in bounded row blocks retain ~2 MB),
+  which pushed the quantization-mode peak-RSS gate
+  (``test_simplify_peak_rss_stays_below_parameter_budget``) from
+  ~32 MB growth on the pre-1347 code to ~130 MB against an
+  83,948,480-byte cap (bisected: passes at f8cdbc9, fails at d483853).
+  The finite/zero scans now run in dim-0 blocks bounded by the same 1 MiB
+  construction budget ``ops.py`` applies to candidate builds (views on
+  any layout, identical results, early exit preserved), restoring
+  measured growth to ~31.7-32.1 MB across repeated local probes with no
+  threshold change. Semantics are pinned block-boundary-exact (defects
+  planted in first/last blocks, empty/scalar/3-D shapes) in
+  ``tests/test_planner_pruning.py``.
 - MKT-1364 (MKT-1309 item 3): range guards for the synthesized intermediates
   of the matmul/affine merge rules, via the MKT-1331 `const_bounds`
   summaries. Audit result: `absorb_scale_into_matmul` itself was already

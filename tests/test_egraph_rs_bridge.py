@@ -48,6 +48,7 @@ class _FakeRustEGraph:
         bounds_max: float | None = None,
         bounds_min_nonzero: float | None = None,
         bounds_has_zero: bool | None = None,
+        conflict: str | None = None,
     ) -> int:
         const_bounds = None
         if bounds_max is not None and bounds_min_nonzero is not None and bounds_has_zero is not None:
@@ -58,6 +59,7 @@ class _FakeRustEGraph:
             and not is_const
             and scalar_val is None
             and const_bounds is None
+            and conflict is None
         ):
             meta = None
         else:
@@ -67,6 +69,7 @@ class _FakeRustEGraph:
                 is_const=is_const,
                 scalar_val=scalar_val,
                 const_bounds=const_bounds,
+                conflict=conflict,
             )
         return self._graph.add(ENode(op, tuple(args), tuple(attrs)), meta)
 
@@ -106,6 +109,7 @@ class _FakeRustEGraph:
                     bounds[0] if bounds is not None else None,
                     bounds[1] if bounds is not None else None,
                     bounds[2] if bounds is not None else None,
+                    ec.meta.conflict,
                     nodes,
                 )
             )

@@ -11,6 +11,7 @@ fn shape(values: &[i64]) -> Option<Vec<Dim>> {
 
 fn meta(values: &[i64], is_const: bool) -> ClassMeta {
     ClassMeta {
+        conflict: None,
         shape: shape(values),
         dtype: Some("torch.float32".to_string()),
         is_const,
@@ -30,6 +31,7 @@ fn scalar(eg: &mut EGraph, value: f64) -> usize {
     eg.add(
         ENode::new("scalar", Vec::new(), vec![Attr::float(value)]),
         Some(ClassMeta {
+            conflict: None,
             shape: Some(Vec::new()),
             dtype: Some("torch.float32".to_string()),
             is_const: true,
@@ -108,6 +110,97 @@ fn rebuild_restores_constness_after_merges() {
     eg.merge(y, cy);
     eg.rebuild();
     assert!(eg.meta(add).is_const);
+}
+
+fn typed_meta(shape_values: &[i64], dtype: &str) -> ClassMeta {
+    ClassMeta {
+        shape: shape(shape_values),
+        dtype: Some(dtype.to_string()),
+        is_const: false,
+        scalar_val: None,
+        const_bounds: None,
+        conflict: None,
+    }
+}
+
+#[test]
+fn dtype_conflict_poisons_merged_class() {
+    // MKT-1381: merging float32 and int64 classes records the conflict
+    // instead of silently discarding one dtype (first-wins pre-fix).
+    let mut eg = EGraph::new();
+    let a = eg.add(
+        ENode::new("leaf", Vec::new(), vec![Attr::Str("fa".into())]),
+        Some(typed_meta(&[4], "torch.float32")),
+    );
+    let b = eg.add(
+        ENode::new("leaf", Vec::new(), vec![Attr::Str("ib".into())]),
+        Some(typed_meta(&[4], "torch.int64")),
+    );
+    eg.merge(a, b);
+    let conflict = eg.meta(a).conflict.clone().expect("dtype conflict");
+    assert!(conflict.contains("dtype"), "{conflict}");
+    assert!(conflict.contains("float32"), "{conflict}");
+    assert!(conflict.contains("int64"), "{conflict}");
+    // The stored dtype stays first-wins for downstream rules, and the
+    // poison is monotone through later merges and rebuilds.
+    assert_eq!(eg.meta(a).dtype.as_deref(), Some("torch.float32"));
+    let c = eg.add(
+        ENode::new("leaf", Vec::new(), vec![Attr::Str("fc".into())]),
+        Some(typed_meta(&[4], "torch.float32")),
+    );
+    eg.merge(a, c);
+    eg.rebuild();
+    assert_eq!(eg.meta(a).conflict.as_deref(), Some(conflict.as_str()));
+}
+
+#[test]
+fn shape_conflict_poisons_and_propagates_through_rebuild() {
+    let mut eg = EGraph::new();
+    let a = leaf(&mut eg, "a", &[2, 3], false);
+    let b = eg.add(
+        ENode::new("leaf", Vec::new(), vec![Attr::Str("b".into())]),
+        Some(typed_meta(&[4, 3], "torch.float32")),
+    );
+    let pa = eg.add(
+        ENode::new("neg", vec![a], Vec::new()),
+        Some(meta(&[2, 3], false)),
+    );
+    let pb = eg.add(
+        ENode::new("neg", vec![b], Vec::new()),
+        Some(typed_meta(&[4, 3], "torch.float32")),
+    );
+    eg.merge(a, b);
+    eg.rebuild();
+    assert_eq!(eg.find(pa), eg.find(pb));
+    let conflict = eg.meta(a).conflict.clone().expect("shape conflict");
+    assert!(conflict.contains("shape"), "{conflict}");
+    assert!(conflict.contains("(2, 3)"), "{conflict}");
+    assert!(conflict.contains("(4, 3)"), "{conflict}");
+    // Congruence merged the parents; the poison reached them too.
+    assert!(eg.meta(pa).conflict.is_some());
+}
+
+#[test]
+fn benign_joins_stay_clean() {
+    let mut eg = EGraph::new();
+    let unknown = eg.add(
+        ENode::new("leaf", Vec::new(), vec![Attr::Str("u".into())]),
+        Some(ClassMeta::default()),
+    );
+    let concrete = eg.add(
+        ENode::new("leaf", Vec::new(), vec![Attr::Str("c".into())]),
+        Some(typed_meta(&[4], "torch.float32")),
+    );
+    eg.merge(unknown, concrete);
+    assert!(eg.meta(unknown).conflict.is_none());
+    assert_eq!(eg.meta(unknown).dtype.as_deref(), Some("torch.float32"));
+    assert_eq!(eg.meta(unknown).shape, shape(&[4]));
+    let same = eg.add(
+        ENode::new("leaf", Vec::new(), vec![Attr::Str("s".into())]),
+        Some(typed_meta(&[4], "torch.float32")),
+    );
+    eg.merge(unknown, same);
+    assert!(eg.meta(unknown).conflict.is_none());
 }
 
 #[test]
@@ -194,6 +287,7 @@ fn per_channel_scale_absorption_reshares_scale() {
     let scale = eg.add(
         ENode::new("leaf", Vec::new(), vec![Attr::Str("scale".to_string())]),
         Some(ClassMeta {
+            conflict: None,
             shape: shape(&[8]),
             dtype: Some("torch.float32".to_string()),
             is_const: true,
@@ -204,6 +298,7 @@ fn per_channel_scale_absorption_reshares_scale() {
     let weight = eg.add(
         ENode::new("leaf", Vec::new(), vec![Attr::Str("w".to_string())]),
         Some(ClassMeta {
+            conflict: None,
             shape: shape(&[8, 16]),
             dtype: Some("torch.float32".to_string()),
             is_const: true,
@@ -360,6 +455,7 @@ fn batched_matmul_associativity() {
     let a4 = symbolic.add(
         ENode::new("leaf", Vec::new(), vec![Attr::Str("a".into())]),
         Some(ClassMeta {
+            conflict: None,
             shape: Some(vec![
                 Dim::Other("B".into()),
                 Dim::Int(3),
@@ -436,6 +532,7 @@ fn bounded_const(eg: &mut EGraph, name: &str, values: &[i64], bounds: (f64, f64,
     eg.add(
         ENode::new("leaf", Vec::new(), vec![Attr::Str(name.to_string())]),
         Some(ClassMeta {
+            conflict: None,
             shape: shape(values),
             dtype: Some("torch.float32".to_string()),
             is_const: true,
@@ -849,6 +946,7 @@ fn rule_metadata_is_snapshotted_at_rule_entry() {
     let one = eg.add(
         ENode::new("scalar", Vec::new(), vec![Attr::float(1.0)]),
         Some(ClassMeta {
+            conflict: None,
             shape: Some(Vec::new()),
             dtype: None,
             is_const: true,

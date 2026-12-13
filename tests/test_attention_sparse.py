@@ -382,3 +382,282 @@ def test_specialized_block_sparse_buffers_follow_module_device(device: str) -> N
             assert buf.device == param_dev
     with torch.no_grad():
         assert torch.allclose(model(x), gm(x), atol=1e-5)
+
+
+# ---------------------------------------------------------------------------
+# MKT-1367: tied/shared nn.MultiheadAttention conversion
+# ---------------------------------------------------------------------------
+
+
+class _SharedMHAModel(nn.Module):
+    """One `nn.MultiheadAttention` module called `calls` times per forward."""
+
+    def __init__(self, calls: int, need_weights_kwarg: bool = False) -> None:
+        super().__init__()
+        self.calls = calls
+        self.need_weights_kwarg = need_weights_kwarg
+        self.attn = nn.MultiheadAttention(embed_dim=64, num_heads=4, batch_first=True)
+        self.proj = nn.Linear(64, 64)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        for i in range(self.calls):
+            inp = x + float(i)  # distinct input per call site
+            if self.need_weights_kwarg:
+                out, _ = self.attn(inp, inp, inp, need_weights=False)
+            else:
+                out, _ = self.attn(inp, inp, inp)
+            x = out
+        return self.proj(x)
+
+
+@pytest.mark.parametrize("calls", [1, 2, 3])
+@pytest.mark.parametrize("need_weights_kwarg", [False, True])
+def test_mha_shared_module_every_call_site_converts(calls: int, need_weights_kwarg: bool) -> None:
+    """MKT-1367: every site of a tied MHA must convert, not just the first.
+
+    Pre-fix the conversion replaced the module object after the first site,
+    so later sites failed the `isinstance(nn.MultiheadAttention)` re-check,
+    kept their original MHA call (kwargs and `getitem[0]` consumer intact)
+    against the `DecomposedFastAttention(return_tuple=False)` replacement,
+    and corrupted every later output (or crashed simplify outright).
+    """
+    torch.manual_seed(1367)
+    model = _SharedMHAModel(calls, need_weights_kwarg=need_weights_kwarg).eval()
+    x = torch.randn(2, 16, 64)
+    gm, report = markat.simplify(model, example_inputs=x, config=_struct_only_config())
+
+    with torch.no_grad():
+        ref = model(x)
+        out = gm(x)
+    assert out.shape == ref.shape
+    assert torch.allclose(ref, out, atol=1e-5)
+    fast_mods = [mod for mod in gm.modules() if isinstance(mod, DecomposedFastAttention)]
+    assert len(fast_mods) == 1  # compatible sites share one replacement module
+    assert not any(isinstance(mod, nn.MultiheadAttention) for mod in gm.modules())
+    assert [e.rule_name for e in report.rewrites].count("mha_to_fast_sdpa") == calls
+
+
+def test_mha_shared_module_differing_causal_sites_clone() -> None:
+    """MKT-1367: an unmasked site and a causal-masked site of one tied module
+    need incompatible replacements; each must keep its own masking."""
+    torch.manual_seed(1368)
+    seq_len = 16
+    causal_float = torch.triu(torch.full((seq_len, seq_len), float("-inf")), diagonal=1)
+
+    class MixedMaskSharedMHA(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.attn = nn.MultiheadAttention(embed_dim=64, num_heads=4, batch_first=True)
+            self.register_buffer("causal_mask", causal_float)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            a, _ = self.attn(x, x, x)
+            b, _ = self.attn(a, a, a, attn_mask=self.causal_mask, need_weights=False)
+            return b
+
+    model = MixedMaskSharedMHA().eval()
+    x = torch.randn(2, seq_len, 64)
+    gm, report = markat.simplify(model, example_inputs=x, config=_struct_only_config())
+
+    with torch.no_grad():
+        assert torch.allclose(model(x), gm(x), atol=1e-5)
+    fast_mods = [mod for mod in gm.modules() if isinstance(mod, DecomposedFastAttention)]
+    assert len(fast_mods) == 2
+    assert sorted(mod.is_causal for mod in fast_mods) == [False, True]
+    assert not any(isinstance(mod, nn.MultiheadAttention) for mod in gm.modules())
+    rules = {e.rule_name for e in report.rewrites}
+    assert "mha_to_fast_sdpa" in rules and "mha_to_causal_sdpa" in rules
+
+
+def test_mha_shared_module_tuple_and_index0_sites_unify_return_tuple() -> None:
+    """MKT-1367: a whole-tuple site and an index0-only site of one tied
+    module share one replacement configured to return a tuple."""
+    torch.manual_seed(1369)
+
+    class TupleMixSharedMHA(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.attn = nn.MultiheadAttention(embed_dim=64, num_heads=4, batch_first=True)
+
+        def forward(self, x: torch.Tensor):
+            a, _ = self.attn(x, x, x, need_weights=False)
+            return self.attn(a, a, a, need_weights=False)
+
+    model = TupleMixSharedMHA().eval()
+    x = torch.randn(2, 16, 64)
+    gm, report = markat.simplify(model, example_inputs=x, config=_struct_only_config())
+
+    with torch.no_grad():
+        ref_out, ref_weights = model(x)
+        out, weights = gm(x)
+    assert out.shape == ref_out.shape
+    assert torch.allclose(ref_out, out, atol=1e-5)
+    assert weights is None and ref_weights is None
+    fast_mods = [mod for mod in gm.modules() if isinstance(mod, DecomposedFastAttention)]
+    assert len(fast_mods) == 1 and fast_mods[0].return_tuple is True
+    assert [e.rule_name for e in report.rewrites].count("mha_to_fast_sdpa") == 2
+
+
+@pytest.mark.parametrize("decline_kind", ["weights", "key_padding"])
+def test_mha_shared_module_declined_site_keeps_original_module(decline_kind: str) -> None:
+    """MKT-1367: a site that cannot convert (consumed weights / key padding
+    mask) keeps the original `nn.MultiheadAttention` while its sibling
+    converts to a clone, and the decline is recorded -- never dropped."""
+    torch.manual_seed(1370)
+
+    class DecliningSharedMHA(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.attn = nn.MultiheadAttention(embed_dim=64, num_heads=4, batch_first=True)
+            self.register_buffer("kp_mask", torch.zeros(2, 16, dtype=torch.bool))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            if decline_kind == "weights":
+                out, w = self.attn(x, x, x)
+                a, _ = self.attn(out, out, out, need_weights=False)
+                return a + w.mean()
+            a, _ = self.attn(x, x, x, key_padding_mask=self.kp_mask, need_weights=False)
+            b, _ = self.attn(a, a, a, need_weights=False)
+            return b
+
+    model = DecliningSharedMHA().eval()
+    x = torch.randn(2, 16, 64)
+    gm, report = markat.simplify(model, example_inputs=x, config=_struct_only_config())
+
+    with torch.no_grad():
+        assert torch.allclose(model(x), gm(x), atol=1e-5)
+    # The declined site still calls the original module; the sibling site
+    # converted to a separate clone at a fresh name.
+    assert any(isinstance(mod, nn.MultiheadAttention) for mod in gm.modules())
+    assert any(isinstance(mod, DecomposedFastAttention) for mod in gm.modules())
+    rules = [e.rule_name for e in report.rewrites]
+    assert rules.count("mha_specialization_declined") == 1
+    assert rules.count("mha_to_fast_sdpa") == 1
+
+
+def _block_diag_float_mask(seq_len: int, block: int) -> torch.Tensor:
+    idx = torch.arange(seq_len) // block
+    keep = idx.unsqueeze(1) == idx.unsqueeze(0)
+    return torch.where(keep, torch.zeros(seq_len, seq_len), torch.full((seq_len, seq_len), float("-inf")))
+
+
+@pytest.mark.parametrize("differing_masks", [False, True])
+def test_mha_shared_module_block_sparse_sites(differing_masks: bool) -> None:
+    """MKT-1367: block-sparse sites of one tied module share a replacement
+    only when their mask schedules are identical; differing schedules clone."""
+    torch.manual_seed(1371)
+    seq_len = 128
+    mask_a = _block_diag_float_mask(seq_len, 32)
+    # Second schedule: 64-wide diagonal blocks -- a different tile schedule.
+    mask_b = _block_diag_float_mask(seq_len, 64) if differing_masks else mask_a
+
+    class BlockSparseSharedMHA(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.attn = nn.MultiheadAttention(embed_dim=64, num_heads=4, batch_first=True)
+            self.register_buffer("mask_a", mask_a)
+            self.register_buffer("mask_b", mask_b)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            a, _ = self.attn(x, x, x, attn_mask=self.mask_a, need_weights=False)
+            b, _ = self.attn(a, a, a, attn_mask=self.mask_b, need_weights=False)
+            return b
+
+    model = BlockSparseSharedMHA().eval()
+    x = torch.randn(2, seq_len, 64)
+    gm, report = markat.simplify(model, example_inputs=x, config=_struct_only_config())
+
+    with torch.no_grad():
+        assert torch.allclose(model(x), gm(x), atol=1e-5)
+    bs_mods = [mod for mod in gm.modules() if isinstance(mod, BlockSparseAttention)]
+    assert len(bs_mods) == (2 if differing_masks else 1)
+    assert not any(isinstance(mod, nn.MultiheadAttention) for mod in gm.modules())
+    assert [e.rule_name for e in report.rewrites].count("mha_to_block_sparse_attention") == 2
+
+
+def test_mha_shared_module_batch_first_false() -> None:
+    """MKT-1367 reviewer pin: a tied seq-first (`batch_first=False`) MHA
+    converts every site to one shared replacement with the layout propagated."""
+    torch.manual_seed(1372)
+
+    class SeqFirstSharedMHA(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.attn = nn.MultiheadAttention(embed_dim=64, num_heads=4, batch_first=False)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            a, _ = self.attn(x, x, x, need_weights=False)
+            b, _ = self.attn(a, a, a, need_weights=False)
+            return b
+
+    model = SeqFirstSharedMHA().eval()
+    x = torch.randn(16, 2, 64)  # [S, B, E]
+    gm, report = markat.simplify(model, example_inputs=x, config=_struct_only_config())
+
+    with torch.no_grad():
+        assert torch.allclose(model(x), gm(x), atol=1e-5)
+    fast_mods = [mod for mod in gm.modules() if isinstance(mod, DecomposedFastAttention)]
+    assert len(fast_mods) == 1 and fast_mods[0].batch_first is False
+    assert not any(isinstance(mod, nn.MultiheadAttention) for mod in gm.modules())
+    assert [e.rule_name for e in report.rewrites].count("mha_to_fast_sdpa") == 2
+
+
+def test_mha_shared_module_across_two_parent_modules() -> None:
+    """MKT-1367 reviewer pin: one MHA object shared by two different parent
+    modules converts once and serves both parents' call sites."""
+    torch.manual_seed(1373)
+
+    class AttnParent(nn.Module):
+        def __init__(self, attn: nn.MultiheadAttention) -> None:
+            super().__init__()
+            self.attn = attn
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            a, _ = self.attn(x, x, x, need_weights=False)
+            return a
+
+    class TwoParentSharedMHA(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            shared = nn.MultiheadAttention(embed_dim=64, num_heads=4, batch_first=True)
+            self.left = AttnParent(shared)
+            self.right = AttnParent(shared)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.right(self.left(x))
+
+    model = TwoParentSharedMHA().eval()
+    x = torch.randn(2, 16, 64)
+    gm, report = markat.simplify(model, example_inputs=x, config=_struct_only_config())
+
+    with torch.no_grad():
+        assert torch.allclose(model(x), gm(x), atol=1e-5)
+    fast_mods = [mod for mod in gm.modules() if isinstance(mod, DecomposedFastAttention)]
+    assert len(fast_mods) == 1
+    assert not any(isinstance(mod, nn.MultiheadAttention) for mod in gm.modules())
+    assert [e.rule_name for e in report.rewrites].count("mha_to_fast_sdpa") == 2
+
+
+def test_mha_shared_module_converted_graph_exports_to_onnx_and_ort_matches(tmp_path) -> None:
+    """MKT-1367 reviewer pin (#286 pattern): the tied-converted graph exports
+    to ONNX and ORT execution matches the eager module at the file's
+    existing atol=1e-5 MHA parity precedent."""
+    import onnxruntime as ort
+
+    torch.manual_seed(1374)
+    model = _SharedMHAModel(2).eval()
+    x = torch.randn(2, 16, 64)
+    gm, report = markat.simplify(model, example_inputs=x, config=_struct_only_config())
+    assert [e.rule_name for e in report.rewrites].count("mha_to_fast_sdpa") == 2
+    assert any(isinstance(mod, DecomposedFastAttention) for mod in gm.modules())
+
+    out_path = str(tmp_path / "shared_mha.onnx")
+    markat.export_onnx(gm, (x,), output_path=out_path, verify_ort=False)
+    sess = ort.InferenceSession(out_path, providers=["CPUExecutionProvider"])
+    feed = {sess.get_inputs()[i].name: x.numpy() for i in range(len(sess.get_inputs()))}
+    ort_out = torch.from_numpy(sess.run(None, feed)[0])
+
+    with torch.no_grad():
+        ref = model(x)
+    assert ort_out.shape == ref.shape
+    assert torch.allclose(ref, ort_out, atol=1e-5)
