@@ -100,6 +100,14 @@ opaque when a direct consumer is opaque, the graph output, or a contraction
 kernel -- and a new ``expand`` descriptor (a broadcast view) joins as
 liftable layout-only. Identity-size expands fold in the rule set; true
 broadcasts stay expand e-nodes and never enter the slot layout algebra.
+
+MKT-1353 addition: ``select`` (``aten.select.int`` / ``torch.select`` / the
+``Tensor.select`` method) joins as a liftable axis-dropping view. The gate
+accepts only the three-positional-argument spelling with literal int
+``dim``/``index``; the lowering pass re-validates both against the concrete
+propagated input shape (negative spellings normalize to absolute attrs,
+like the static ``slice`` bounds) and declines symbolic/non-concrete
+shapes, so no new rule exists and both engines share the one lift.
 """
 
 from __future__ import annotations
@@ -647,6 +655,27 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
         function_targets=_resolved_targets(aten=(("expand", "default"),)),
         method_names=("expand",),
         arity=(2, None),
+        layout_only=True,
+        flops_fn=_zero_flops,
+    ),
+    OpDescriptor(
+        # Axis-dropping selection view (MKT-1353): ``x.select(dim, index)``
+        # fixes one coordinate and removes that axis. Like ``expand`` it
+        # stays outside the slot layout algebra (the map is not bijective:
+        # elements are dropped and the surviving coordinates shift by the
+        # fixed index) and re-emits verbatim under its normalized attrs.
+        # ``dim``/``index`` are absolute positions in the tensor being
+        # indexed, so a prepended batch axis changes their meaning
+        # (``batch_equivariant=False``). The gate in
+        # ``pass_runner._is_algebraic_node`` accepts only literal-int
+        # positional spellings; range/concreteness validation against the
+        # propagated input shape lives in the lowering pass.
+        name="select",
+        function_targets=_resolved_targets(
+            torch.select, aten=(("select", "int"),)
+        ),
+        method_names=("select",),
+        arity=(3, 3),
         layout_only=True,
         flops_fn=_zero_flops,
     ),
