@@ -6,6 +6,37 @@ All notable changes to Markat are documented here. This project follows
 
 ## [Unreleased]
 
+### Fixed
+- MKT-1373: INT8-static (and every scheme) exported graphs failed ORT CPU
+  verification when a bf16/float64 island reached a float elementwise op —
+  the SmolVLA denoise-step failure
+  (`NOT_IMPLEMENTED ... Cos(7) node 'node_cos'`). Measured root cause
+  (identical in the INT8, FP8 and no-quant SmolVLA denoise artifacts, so not
+  quantization-specific): an fp16 timestep is promoted against an fp64
+  frequency buffer, producing an fp64 Cast/Mul/Sin/Cos/Cast island. At opset
+  19 bf16 is excluded from the Cos/Sin/Elu/... type constraints entirely
+  (spec-invalid on every EP), and ORT's CPU EP has no float64 kernel for
+  Cos/Erf/LeakyRelu/Elu/Selu/Softplus/Softsign/HardSigmoid/Mish/Sinh/Cosh/
+  Asin/Acos/Atan (measured on ORT 1.23.2 and 1.32.0) nor bf16 kernels for the
+  wider elementwise family. The exporter now enforces an FP32-compute
+  contract (`_upcast_fp32_elementwise` in `exporter/onnx_export.py`):
+  candidate ops cast bf16/float64 inputs to float32, compute, and cast back
+  to the boundary dtype, recursively in subgraphs, with control-flow output
+  dtypes seeded from body declarations. The schema-invalid bf16 set and the
+  float64 set rewrite on every profile; the remaining bf16 elementwise
+  family (binary ops included) rewrites only on profiles declaring no bf16
+  matmul support, so accelerator bf16 graphs stay byte-identical outside the
+  schema-invalid set and fp16/fp32 graphs are never touched. Counts land on
+  `ONNXExportReport` (`num_fp32_compute_upcasts`/`num_fp32_compute_declined`);
+  an op whose input dtype cannot be resolved is declined with a
+  `RuntimeWarning`, never silently. Measured: the real SmolVLA INT8/FP8/
+  no-quant denoise graphs each gain exactly one rewritten op (Cos) and load
+  on CPU ORT 1.23.2 + 1.32.0; scene graphs are unchanged (0 rewrites);
+  minimal INT8/FP8 sinusoidal-step graphs execute on CPU (and CUDA where
+  available) with parity vs eager (max abs 0.0–6e-8). The MKT-1318 bundle
+  bf16-Mul pins are superseded for the generic CPU profile: verification now
+  executes with fidelity instead of recording an op_not_implemented skip.
+
 ### Added
 - MKT-1340 (#255 extensions): repeat_interleave KV + chunk-spelling RoPE.
   Census (torch 2.13, auto + export ingests): pure
