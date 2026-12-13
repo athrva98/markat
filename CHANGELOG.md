@@ -452,6 +452,18 @@ All notable changes to Markat are documented here. This project follows
   structure in CI with measured parity pins.
 
 ### Fixed
+- MKT-1375: the FWHT insertion gate now measures every graph output
+  (batch-flattened concatenation) instead of only the primary output, so a
+  rotation that helps output 0 but degrades a later output no longer
+  certifies silently. Measured fixture: a two-head heavy-outlier stream net
+  whose second head is a uniform row gained +9.59 dB on output 0 and
+  -5.62 dB on output 1; the pre-fix gate inserted its 6 FWHT ops, the
+  all-output gate declines (concatenated gain -4.86 dB, recorded as
+  ``fwht_gain_below_threshold``). Output count/shape mismatches between a
+  probe arm and the reference decline at -inf instead of comparing
+  misaligned flattened vectors. Single-output measurements are unchanged
+  (pinned: without/with 27.002/36.178 dB on the heavy fixture before and
+  after). No threshold moved.
 - MKT-1345: re-pin the corpus/example manifests to the planner selections
   MKT-1338 (FP8 x20 + QDQ-overhead pricing) and MKT-1339 (INT8-static x150
   rollout-distortion pricing) legitimately produce. Measured changes: the
