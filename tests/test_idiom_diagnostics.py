@@ -5185,3 +5185,359 @@ def test_eager_evaluator_isolation_mask_and_dropout_gates() -> None:
     reason, plan = _evaluate_chain(gm, chain)
     assert plan is None and reason is not None and "dropout node" in reason, reason
     assert "in the eager-attention chain" in reason, reason
+
+
+# ---------------------------------------------------------------------------
+# MKT-1360: patch-coverage pins for the MKT-1346 shared-finder helpers
+# (still-present validators, shared-group rebuild, chunk/RMS re-resolvers,
+# and the standalone eager/RMSNorm wrapper entrypoints). Integration cases
+# drive real modules through simplify-equivalent propagated graphs; manual
+# cases tamper one live link of a finder-produced chain/completion/group --
+# the same pattern as the tampered-metadata pins above -- simulating what
+# an earlier recognizer in the fused sweep does to a later recognizer's
+# shared results (erasing a pivotal node, or rewiring its operand to a
+# replacement). The contract under test is the documented one: shared
+# diagnostics count a chain exactly when its pivotal links are still live
+# and agree with a fresh finder run on rewired (non-erased) graphs, while
+# re-resolvers return None for erased chains and re-read rewired endpoint
+# operands by identity.
+# ---------------------------------------------------------------------------
+
+
+def _shared_diagnostic_events(gm, **overrides):
+    from markat.structure.specializer import _SharedIdiomResults, _diagnose_unlowered_idioms
+
+    fields = {
+        "eager_chains": [],
+        "rms_chains": [],
+        "rope_groups": [],
+        "rope_completions": [],
+        "rewrote_eager_av_ids": frozenset(),
+        "rewrote_rms_mulback_ids": frozenset(),
+        "rewrote_rope_base_ids": frozenset(),
+        "rewrote_chunk_add_ids": frozenset(),
+    }
+    fields.update(overrides)
+    return _diagnose_unlowered_idioms(gm, shared=_SharedIdiomResults(**fields))
+
+
+def _fresh_eager_chain():
+    model = _EagerGQAAttention().eval()
+    inputs = _attn_inputs()
+    gm = _propagated_eager_gm(model, inputs)
+    return model, inputs, gm, _finder_chain(gm)
+
+
+def _fresh_rms_chain():
+    from markat.structure.specializer import _find_decomposed_rmsnorm_chains
+
+    model = _DecomposedRMSNorm().eval()
+    x = torch.randn(2, 8, 16)
+    gm = _propagated_eager_gm(model, (x,))
+    chains = _find_decomposed_rmsnorm_chains(list(gm.graph.nodes))
+    assert len(chains) == 1
+    return model, x, gm, chains[0]
+
+
+def _fresh_chunk_completion():
+    from markat.structure.specializer import _find_rope_cat_completions
+
+    gm = _manual_rope_chunk_graph()
+    completions = _find_rope_cat_completions(list(gm.graph.nodes))
+    assert len(completions) == 1 and completions[0].form == "chunk"
+    return gm, completions[0]
+
+
+def test_eager_chain_still_present_tamper_pins() -> None:
+    """MKT-1360: erased pivotal, missing/scalar softmax input, and a maskless
+    scores rewire each make the shared eager chain vanish from diagnostics,
+    exactly as a fresh finder counts the rewired graphs (erased-flag case
+    excluded: a real predecessor erase also drops the node from the graph,
+    which the flag alone does not simulate)."""
+    from markat.structure.specializer import _eager_chain_still_present
+
+    torch.manual_seed(1360)
+    model, inputs, gm, chain = _fresh_eager_chain()
+    assert _eager_chain_still_present(chain)
+    control = _shared_diagnostic_events(gm, eager_chains=[chain])
+    assert [event.rule_name for event in control] == [EAGER_RULE]
+    assert "1 eager-attention occurrence(s)" in control[0].description
+    with torch.no_grad():
+        assert torch.allclose(model(*inputs), gm(*inputs), atol=1e-6)
+
+    def _assert_gone(tamper, *, fresh_agrees: bool) -> None:
+        _model, _inputs, tampered_gm, fresh_chain = _fresh_eager_chain()
+        tamper(fresh_chain)
+        assert not _eager_chain_still_present(fresh_chain)
+        assert _shared_diagnostic_events(tampered_gm, eager_chains=[fresh_chain]) == []
+        if fresh_agrees:
+            assert _diagnose_unlowered_idioms(tampered_gm) == []
+
+    _assert_gone(lambda ch: setattr(ch.walk_nodes[0], "_erased", True), fresh_agrees=False)
+    _assert_gone(lambda ch: setattr(ch.softmax_node, "args", ()), fresh_agrees=True)
+    _assert_gone(lambda ch: setattr(ch.softmax_node, "args", (1.0,)), fresh_agrees=True)
+    _assert_gone(lambda ch: setattr(ch.softmax_node, "args", (ch.qk_matmul,)), fresh_agrees=True)
+
+
+def test_rms_chain_still_present_tamper_pins() -> None:
+    """MKT-1360: an erased internal node, a missing/rewired mean input, a
+    missing square input, and a multiply-back missing its inverse operand
+    each drop the shared RMSNorm chain from diagnostics."""
+    from markat.structure.specializer import _rms_chain_still_present
+
+    torch.manual_seed(1361)
+    model, x, gm, chain = _fresh_rms_chain()
+    assert _rms_chain_still_present(chain)
+    control = _shared_diagnostic_events(gm, rms_chains=[chain])
+    assert [event.rule_name for event in control] == [RMSNORM_RULE]
+    assert "1 decomposed RMSNorm occurrence(s)" in control[0].description
+    with torch.no_grad():
+        assert torch.allclose(model(x), gm(x), atol=1e-6)
+
+    def _assert_gone(tamper, *, fresh_agrees: bool) -> None:
+        _model, _x, tampered_gm, fresh_chain = _fresh_rms_chain()
+        tamper(fresh_chain)
+        assert not _rms_chain_still_present(fresh_chain)
+        assert _shared_diagnostic_events(tampered_gm, rms_chains=[fresh_chain]) == []
+        if fresh_agrees:
+            assert _diagnose_unlowered_idioms(tampered_gm) == []
+
+    _assert_gone(lambda ch: setattr(ch.inv_node, "_erased", True), fresh_agrees=False)
+    _assert_gone(lambda ch: setattr(ch.mean_node, "args", ()), fresh_agrees=True)
+    _assert_gone(lambda ch: setattr(ch.mean_node, "args", (ch.base_operand,)), fresh_agrees=True)
+    _assert_gone(lambda ch: setattr(ch.square_node, "args", ()), fresh_agrees=True)
+
+    _model, _x, tampered_gm, fresh_chain = _fresh_rms_chain()
+    fresh_chain.mulback_node.args = (fresh_chain.base_operand, fresh_chain.base_operand)
+    assert not _rms_chain_still_present(fresh_chain)
+    assert _shared_diagnostic_events(tampered_gm, rms_chains=[fresh_chain]) == []
+    assert _diagnose_unlowered_idioms(tampered_gm) == []
+
+
+def test_rope_completion_still_present_and_live_base_pins() -> None:
+    """MKT-1360: each broken link of a shared chunk completion (erased
+    pivotal, non-list cat operands, neg missing from the cat, cat missing
+    from the sin multiply, either add operand missing, no live base) drops
+    it from shared diagnostics; the live-base fallback returns the stored
+    base only while that base itself is live."""
+    from markat.structure.specializer import (
+        _rope_completion_live_base,
+        _rope_completion_still_present,
+    )
+
+    torch.manual_seed(1362)
+    gm, completion = _fresh_chunk_completion()
+    assert _rope_completion_still_present(completion)
+    assert _rope_completion_live_base(completion) is completion.base
+    control = _shared_diagnostic_events(gm, rope_completions=[completion])
+    assert [event.rule_name for event in control] == [ROPE_RULE]
+    assert "1 RoPE occurrence(s) (1 rotate-half cat, 0 paired slice-write)" in control[0].description
+
+    def _assert_gone(tamper, *, fresh_agrees: bool) -> None:
+        tampered_gm, fresh_completion = _fresh_chunk_completion()
+        tamper(fresh_completion)
+        assert not _rope_completion_still_present(fresh_completion)
+        assert _shared_diagnostic_events(tampered_gm, rope_completions=[fresh_completion]) == []
+        if fresh_agrees:
+            assert _diagnose_unlowered_idioms(tampered_gm) == []
+
+    _assert_gone(lambda c: setattr(c.neg_node, "_erased", True), fresh_agrees=False)
+    _assert_gone(lambda c: setattr(c.cat_node, "args", (c.neg_node, -1)), fresh_agrees=True)
+    _assert_gone(
+        lambda c: setattr(c.cat_node, "args", ([c.lo_part, c.hi_part], -1)), fresh_agrees=True
+    )
+    _assert_gone(lambda c: setattr(c.mul_sin_node, "args", (c.base, c.base)), fresh_agrees=True)
+    _assert_gone(
+        lambda c: setattr(c.add_node, "args", (c.mul_cos_node, c.mul_cos_node)), fresh_agrees=True
+    )
+    _assert_gone(
+        lambda c: setattr(c.add_node, "args", (c.mul_sin_node, c.mul_sin_node)), fresh_agrees=True
+    )
+
+    tampered_gm, dead_base = _fresh_chunk_completion()
+    dead_base.lo_part.args = (dead_base.base, 0)
+    dead_base.base._erased = True
+    assert _rope_completion_live_base(dead_base) is None
+    assert not _rope_completion_still_present(dead_base)
+    assert _shared_diagnostic_events(tampered_gm, rope_completions=[dead_base]) == []
+
+    _gm, plain_part = _fresh_chunk_completion()
+    stored = plain_part._replace(lo_part=plain_part.base)
+    assert _rope_completion_live_base(stored) is plain_part.base
+    plain_part.base._erased = True
+    assert _rope_completion_live_base(stored) is None
+
+
+def test_rebuild_rope_groups_from_shared_tamper_pins() -> None:
+    """MKT-1360: a shared slice-write whose live copy_ value became a scalar
+    or a non-computed node, whose destination stopped being a last-dim
+    slice, is dropped by the rebuild while its surviving paired write is
+    kept by identity -- and the pair no longer counts as a detector group."""
+    from markat.structure.specializer import (
+        _dim_is_last,
+        _find_rope_slice_write_groups,
+        _rebuild_rope_groups_from_shared,
+        _rope_group_detector_complete,
+    )
+
+    torch.manual_seed(1363)
+
+    def _fresh_group():
+        manual_gm = _manual_rope_graph(with_shape_meta=True)
+        groups = _find_rope_slice_write_groups(list(manual_gm.graph.nodes))
+        assert len(groups) == 1 and len(groups[0].writes) == 2
+        return manual_gm, groups[0]
+
+    gm, group = _fresh_group()
+    rebuilt = _rebuild_rope_groups_from_shared([group])
+    assert len(rebuilt) == 1 and rebuilt[0].base is group.base
+    assert [write.copy_node for write in rebuilt[0].writes] == [
+        write.copy_node for write in group.writes
+    ]
+    assert _rope_group_detector_complete(rebuilt[0])
+    control = _shared_diagnostic_events(gm, rope_groups=[group])
+    assert [event.rule_name for event in control] == [ROPE_RULE]
+    assert "(0 rotate-half cat, 1 paired slice-write)" in control[0].description
+    assert _count_rope_idioms(list(gm.graph.nodes)) == (0, 1)
+
+    def _assert_write_dropped(tamper) -> None:
+        tampered_gm, fresh_group = _fresh_group()
+        survivor = fresh_group.writes[1]
+        tamper(fresh_group.writes[0])
+        rebuilt_group = _rebuild_rope_groups_from_shared([fresh_group])
+        assert len(rebuilt_group) == 1 and rebuilt_group[0].base is fresh_group.base
+        assert [write.copy_node for write in rebuilt_group[0].writes] == [survivor.copy_node]
+        assert rebuilt_group[0].writes[0].value is survivor.value
+        assert not _rope_group_detector_complete(rebuilt_group[0])
+        assert _shared_diagnostic_events(tampered_gm, rope_groups=[fresh_group]) == []
+        assert _count_rope_idioms(list(tampered_gm.graph.nodes)) == (0, 0)
+
+    _assert_write_dropped(lambda w: setattr(w.copy_node, "args", (w.dest_slice, 1.0)))
+    _assert_write_dropped(
+        lambda w: setattr(w.copy_node, "args", (w.dest_slice, w.info.base))
+    )
+    _assert_write_dropped(lambda w: setattr(w.copy_node, "args", (w.info.base, w.value)))
+
+    def _dim_zero(write) -> None:
+        assert not _dim_is_last(0, write.info.base)
+        write.dest_slice.args = (write.dest_slice.args[0], 0) + tuple(write.dest_slice.args[2:])
+
+    _assert_write_dropped(_dim_zero)
+
+
+def test_reresolve_rope_chunk_completion_pins() -> None:
+    """MKT-1360: erased or baseless shared chunk completions re-resolve to
+    None (the chunk recognizer then skips them silently, graph untouched);
+    a completion whose chunk source was rewired re-resolves to the live
+    base by identity with every other feed unchanged."""
+    from markat.structure.specializer import (
+        _rope_completion_live_base,
+        _reresolve_rope_chunk_completion,
+        _try_rewrite_rope_chunk_cat_impl,
+    )
+
+    torch.manual_seed(1364)
+    gm, completion = _fresh_chunk_completion()
+    assert _reresolve_rope_chunk_completion(completion) is completion
+
+    erased_gm, erased = _fresh_chunk_completion()
+    erased.neg_node._erased = True
+    assert _reresolve_rope_chunk_completion(erased) is None
+    targets_before = [str(node.target) for node in erased_gm.graph.nodes]
+    events, declines, rewrote = _try_rewrite_rope_chunk_cat_impl(erased_gm, {}, completions=[erased])
+    assert events == [] and declines == [] and rewrote == set()
+    assert [str(node.target) for node in erased_gm.graph.nodes] == targets_before
+
+    baseless_gm, baseless = _fresh_chunk_completion()
+    baseless.lo_part.args = (baseless.base, 0)
+    baseless.base._erased = True
+    assert _reresolve_rope_chunk_completion(baseless) is None
+    events, declines, rewrote = _try_rewrite_rope_chunk_cat_impl(
+        baseless_gm, {}, completions=[baseless]
+    )
+    assert events == [] and declines == [] and rewrote == set()
+
+    rewired_gm, rewired = _fresh_chunk_completion()
+    new_base = rewired_gm.graph.placeholder("rewired_base")
+    rewired.chunk_node.args = (new_base,) + tuple(rewired.chunk_node.args[1:])
+    resolved = _reresolve_rope_chunk_completion(rewired)
+    assert resolved is not None and resolved is not rewired
+    assert resolved.base is new_base
+    assert _rope_completion_live_base(resolved) is new_base
+    assert resolved.cat_node is rewired.cat_node and resolved.add_node is rewired.add_node
+    assert resolved.mul_cos_node is rewired.mul_cos_node
+
+
+def test_reresolve_rmsnorm_chain_pins() -> None:
+    """MKT-1360: erased, multiply-back-rewired, and square-input-less shared
+    RMSNorm chains re-resolve to None (the recognizer then skips them
+    silently, graph untouched); a chain whose base operands were rewired
+    to a replacement node re-resolves with exactly those feeds replaced."""
+    from markat.structure.specializer import (
+        _reresolve_rmsnorm_chain,
+        _try_rewrite_decomposed_rmsnorm_impl,
+    )
+
+    torch.manual_seed(1365)
+    _model, _x, _gm, chain = _fresh_rms_chain()
+    assert _reresolve_rmsnorm_chain(chain) is chain
+
+    erased_gm, erased = _fresh_rms_chain()[2:]
+    erased.inv_node._erased = True
+    assert _reresolve_rmsnorm_chain(erased) is None
+    targets_before = [str(node.target) for node in erased_gm.graph.nodes]
+    events, declines, rewrote = _try_rewrite_decomposed_rmsnorm_impl(
+        erased_gm, {}, chains=[erased]
+    )
+    assert events == [] and declines == [] and rewrote == set()
+    assert [str(node.target) for node in erased_gm.graph.nodes] == targets_before
+
+    _m, _x, _g, no_base = _fresh_rms_chain()
+    no_base.mulback_node.args = (no_base.effective_inv, no_base.effective_inv)
+    assert _reresolve_rmsnorm_chain(no_base) is None
+
+    _m, _x, _g, no_square = _fresh_rms_chain()
+    no_square.square_node.args = (2,)
+    assert _reresolve_rmsnorm_chain(no_square) is None
+
+    _m, _x, rewired_gm, rewired = _fresh_rms_chain()
+    placeholder = next(node for node in rewired_gm.graph.nodes if node.op == "placeholder")
+    rewired.mulback_node.args = tuple(
+        placeholder if arg is rewired.base_operand else arg for arg in rewired.mulback_node.args
+    )
+    rewired.square_node.args = (placeholder,)
+    resolved = _reresolve_rmsnorm_chain(rewired)
+    assert resolved is not None and resolved is not rewired
+    assert resolved.base_operand is placeholder
+    assert resolved.square_base_operand is placeholder
+    assert resolved.base_core is placeholder
+    assert resolved.mulback_node is rewired.mulback_node
+    assert resolved.mean_node is rewired.mean_node
+
+
+def test_standalone_eager_and_rmsnorm_wrappers_rewrite() -> None:
+    """MKT-1360: the standalone (non-shared) eager/RMSNorm wrapper
+    entrypoints rewrite exactly like their impl counterparts -- one SDPA /
+    fused rms_norm event, no declines, outputs preserved."""
+    from markat.structure.specializer import (
+        _try_rewrite_decomposed_rmsnorm,
+        _try_rewrite_eager_attention_to_sdpa,
+    )
+
+    torch.manual_seed(1366)
+    model, inputs, gm, _chain = _fresh_eager_chain()
+    events, declines = _try_rewrite_eager_attention_to_sdpa(gm, {})
+    assert [event.rule_name for event in events] == [EAGER_SDPA_RULE]
+    assert declines == []
+    assert len(_sdpa_nodes(gm)) == 1
+    with torch.no_grad():
+        assert _sqnr_db(model(*inputs), gm(*inputs)) >= _SDPA_FP32_SQNR_PIN_DB
+
+    rms_model, x, rms_gm, _rms_chain = _fresh_rms_chain()
+    events, declines = _try_rewrite_decomposed_rmsnorm(rms_gm, {})
+    assert [event.rule_name for event in events] == [RMSNORM_REWRITE_RULE]
+    assert declines == []
+    fused = _fused_rmsnorm_nodes(rms_gm)
+    assert len(fused) == 1 and fused[0].args[3] == 1e-6
+    with torch.no_grad():
+        assert torch.equal(rms_model(x), rms_gm(x))
