@@ -14,7 +14,11 @@ import pytest
 from markat.config import AlgebraicConfig, HardwareProfile
 from markat.egraph import _rs_bridge
 from markat.egraph.core import ClassMeta, EGraph, ENode, RewriteRule
-from markat.egraph.pass_runner import _layout_steps, run_egraph_simplification
+from markat.egraph.pass_runner import (
+    _layout_has_symbolic_steps,
+    _layout_steps,
+    run_egraph_simplification,
+)
 from markat.frontend.metadata import propagate_metadata
 from markat.egraph.rules import (
     LAYOUT_OPS,
@@ -26,7 +30,7 @@ from markat.egraph.rules import (
     class_layout,
     slot_algebra_enabled,
 )
-from markat.egraph.slots import Block, Layout
+from markat.egraph.slots import Block, Layout, symbolic_shape
 
 
 def _leaf(eg: EGraph, name: str, shape, const: bool = False) -> int:
@@ -106,14 +110,29 @@ def test_class_layout_root_layout_node_and_raw_nodes() -> None:
     assert canonical is not None
     assert class_layout(eg, canonical) == (eg.find(x), layout)
 
-    # Symbolic shapes are not representable.
+    # Monomial symbolic shapes are representable (MKT-1383): named factors
+    # canonicalise instead of disabling the layout algebra.
     symbolic = _leaf(eg, "s", ("B", 3))
-    assert class_layout(eg, symbolic) is None
+    symbolic_layout = class_layout(eg, symbolic)
+    assert symbolic_layout is not None
+    assert symbolic_layout[0] == eg.find(symbolic)
+    assert symbolic_layout[1].is_identity()
     permuted_symbolic = eg.add(
         ENode("permute", (symbolic,), ((1, 0),)),
         ClassMeta(shape=(3, "B"), dtype=torch.float32),
     )
-    assert class_layout(eg, permuted_symbolic) is None
+    permuted_layout = class_layout(eg, permuted_symbolic)
+    assert permuted_layout is not None
+    assert permuted_layout[1].permutation() == (1, 0)
+
+    # Non-monomial shapes are not representable and decline.
+    non_monomial = _leaf(eg, "nm", ("B+C", 3))
+    assert class_layout(eg, non_monomial) is None
+    permuted_non_monomial = eg.add(
+        ENode("permute", (non_monomial,), ((1, 0),)),
+        ClassMeta(shape=(3, "B+C"), dtype=torch.float32),
+    )
+    assert class_layout(eg, permuted_non_monomial) is None
 
     # A self-referential class does not recurse forever.
     loop = eg.add(ENode("permute", (x,), ((0, 1, 2),)), ClassMeta(shape=(2, 3, 4)))
@@ -934,6 +953,141 @@ def test_layout_op_symbolic_metadata_branches() -> None:
             seen[name] = node.meta.get("markat_shape")
     assert set(seen) >= {"unsqueeze", "squeeze", "unflatten"}
     assert all(shape is not None for shape in seen.values())
+
+
+# -- MKT-1383 slice 1: dynamic-shape layout rules ---------------------------
+
+
+def test_dynamic_head_split_layout_census() -> None:
+    """Canonical + pushdown layout rules fire on a dynamic head-split."""
+    eg = EGraph()
+    x = _leaf(eg, "x", ("B", "S", 768))
+    u = eg.add(
+        ENode("unflatten", (x,), (2, (12, 64))),
+        ClassMeta(shape=("B", "S", 12, 64), dtype=torch.float32),
+    )
+    g = eg.add(ENode("gelu", (u,)), ClassMeta(shape=("B", "S", 12, 64), dtype=torch.float32))
+    t = eg.add(
+        ENode("transpose", (g,), (1, 2)),
+        ClassMeta(shape=("B", 12, "S", 64), dtype=torch.float32),
+    )
+    t2 = eg.add(
+        ENode("transpose", (t,), (1, 2)),
+        ClassMeta(shape=("B", "S", 12, 64), dtype=torch.float32),
+    )
+    f = eg.add(
+        ENode("flatten", (t2,), (2, 3)),
+        ClassMeta(shape=("B", "S", 768), dtype=torch.float32),
+    )
+    triggered = _saturate(eg, _layout_rules())
+    assert "layout_canonical_unflatten" in triggered
+    assert "layout_canonical_transpose" in triggered
+    assert "layout_canonical_flatten" in triggered
+    assert "layout_pushdown_transpose_gelu" in triggered
+    composed = class_layout(eg, f)
+    assert composed is not None
+    assert symbolic_shape(composed[1].shape) == symbolic_shape(("B", "S", 768))
+
+
+def test_unprovable_symbolic_reshape_declines_composition() -> None:
+    """An inexact ``-1`` inference declines loudly (no composition), never guesses."""
+    eg = EGraph()
+    x = _leaf(eg, "x", ("B", "S", 768))
+    bad = eg.add(
+        ENode("reshape", (x,), ((-1, 7),)),
+        ClassMeta(shape=("B*S", 110), dtype=torch.float32),
+    )
+    triggered = _saturate(eg, _layout_rules())
+    assert "layout_canonical_reshape" not in triggered
+    composed = class_layout(eg, bad)
+    assert composed is not None
+    # The reshape class stays its own layout root: nothing was composed onto x.
+    assert composed[0] == eg.find(bad)
+    assert composed[1].is_identity()
+
+
+class _DynamicHeadSplit(nn.Module):
+    """Synthetic transformer head-split block with dynamic batch/sequence."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        y = x.unflatten(2, (12, 64)).transpose(1, 2)
+        y = torch.nn.functional.gelu(y)
+        return y.transpose(1, 2).flatten(2, 3)
+
+
+@pytest.mark.parametrize("engine", _engines())
+def test_dynamic_head_split_fires_and_matches_at_every_shape(
+    monkeypatch: pytest.MonkeyPatch, engine: str
+) -> None:
+    from torch.export import Dim
+
+    monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
+    monkeypatch.setenv("MARKAT_EGRAPH", engine)
+    torch.manual_seed(11)
+    module = _DynamicHeadSplit().eval()
+    gm = torch.fx.symbolic_trace(module)
+    sample = torch.randn(2, 5, 768)
+    events = run_egraph_simplification(
+        gm,
+        config=AlgebraicConfig(enabled=True),
+        hardware=HardwareProfile(),
+        example_inputs=(sample,),
+        dynamic_shapes={
+            "x": {0: Dim("B", min=1, max=8), 1: Dim("S", min=1, max=16)}
+        },
+    )
+    assert events, engine
+    assert "layout_" in events[0].rule_name, (engine, events[0].rule_name)
+    transposes = [
+        node
+        for node in gm.graph.nodes
+        if node.op == "call_method" and node.target == "transpose"
+    ]
+    assert not transposes, engine
+    for shape in [(2, 5, 768), (3, 7, 768), (1, 1, 768), (4, 16, 768)]:
+        probe = torch.randn(shape)
+        with torch.no_grad():
+            reference = module(probe)
+            output = gm(probe)
+        assert output.shape == reference.shape, (engine, shape)
+        assert torch.allclose(output, reference, atol=1e-6), (engine, shape)
+
+
+def test_layout_steps_head_split_materialisation_pin() -> None:
+    """Static materialisation of the straddled layout is unchanged."""
+    moved = Layout.identity((2, 5, 768))
+    assert moved is not None
+    moved = moved.unflatten(2, (12, 64))
+    assert moved is not None
+    moved = moved.transpose(1, 2)
+    assert moved is not None
+    assert _layout_steps(moved) == [
+        ("reshape", (2, 5, 12, 64)),
+        ("permute", (0, 2, 1, 3)),
+    ]
+    assert torch.equal(_apply_layout_steps(moved), _layout_reference(moved))
+
+
+def test_symbolic_layout_extraction_guard() -> None:
+    """Slice 1: symbolic layout nodes compose but never extract (raw ops do)."""
+    concrete = Layout.identity((2, 5, 768))
+    assert concrete is not None
+    concrete_moved = concrete.unflatten(2, (12, 64))
+    assert concrete_moved is not None
+    concrete_moved = concrete_moved.transpose(1, 2)
+    assert concrete_moved is not None
+    assert not _layout_has_symbolic_steps(concrete_moved)
+    symbolic = Layout.identity(("B", "S", 768))
+    assert symbolic is not None
+    # The identity needs no materialisation step at all.
+    assert not _layout_has_symbolic_steps(symbolic)
+    split = symbolic.unflatten(2, (12, 64))
+    assert split is not None and _layout_has_symbolic_steps(split)
+    moved = split.transpose(1, 2)
+    assert moved is not None and _layout_has_symbolic_steps(moved)
+    # A pure symbolic permutation has no reshape step, so it stays concrete.
+    permuted = symbolic.permute((2, 0, 1))
+    assert permuted is not None and not _layout_has_symbolic_steps(permuted)
 
 
 def test_gate_accepts_default_activation_kwargs_only() -> None:

@@ -10,6 +10,8 @@ import math
 import os
 from typing import Any, Callable
 
+import sympy
+
 from markat.egraph.core import (
     ClassMeta,
     EGraph,
@@ -20,7 +22,7 @@ from markat.egraph.core import (
     RewriteRule,
     freeze_match,
 )
-from markat.egraph.slots import Layout, concrete_shape
+from markat.egraph.slots import Layout, SymDim, concrete_shape, symbolic_shape
 
 # Layout e-nodes the slot map composes. ``transpose``/``permute`` reorder axes;
 # the rest only move axis boundaries. ``t`` lowers to ``transpose`` at lift time.
@@ -50,6 +52,31 @@ def slot_algebra_enabled() -> bool:
 
 def _concrete(eg: Any, cid: int) -> tuple[int, ...] | None:
     return concrete_shape(eg.classes[eg.find(cid)].meta.shape)
+
+
+def _symbolic(eg: Any, cid: int) -> tuple[int | SymDim, ...] | None:
+    """Canonical monomial shape of a class (MKT-1383), or ``None``.
+
+    Unlike :func:`_concrete`, symbolic extents (``sympy`` symbols and
+    monomials, ``SymInt`` values, plain strings) canonicalise to
+    :class:`SymDim` factors instead of disabling the layout algebra.
+    Non-monomial extents still decline.
+    """
+    return symbolic_shape(eg.classes[eg.find(cid)].meta.shape)
+
+
+def _meta_shape(shape: tuple[int | SymDim, ...]) -> tuple[Any, ...]:
+    """Class-meta spelling of a layout shape: monomials become ``sympy``."""
+    out: list[Any] = []
+    for dim in shape:
+        if isinstance(dim, SymDim):
+            expr: Any = sympy.Integer(dim.coeff)
+            for name, exponent in dim.factors:
+                expr = expr * sympy.Symbol(name) ** exponent
+            out.append(expr)
+        else:
+            out.append(dim)
+    return tuple(out)
 
 
 def apply_layout_node(layout: Layout, node: ENode) -> Layout | None:
@@ -89,8 +116,11 @@ def class_layout(eg: Any, cid: int, _visiting: set[int] | None = None) -> tuple[
     slot identities and its layout is the identity. A class that contains a
     canonical ``layout`` e-node reports that value; otherwise the first raw
     layout e-node whose composition succeeds is composed onto its child's
-    layout. Classes with symbolic or unknown shapes -- and cyclic references --
-    are not representable and return ``None``.
+    layout. Classes with non-monomial or unknown shapes -- and cyclic
+    references -- are not representable and return ``None``. Monomial
+    symbolic shapes (MKT-1383) are representable: the slot algebra operates
+    on their named factors and declines only where a needed equality is not
+    provable from those factors.
 
     Node order and scan order are the engine's insertion order on both sides, so
     the two engines consume the same first successful representation.
@@ -99,7 +129,7 @@ def class_layout(eg: Any, cid: int, _visiting: set[int] | None = None) -> tuple[
     root = eg.find(cid)
     if root in visiting:
         return None
-    shape = _concrete(eg, root)
+    shape = _symbolic(eg, root)
     if shape is None:
         return None
     visiting.add(root)
@@ -112,7 +142,7 @@ def class_layout(eg: Any, cid: int, _visiting: set[int] | None = None) -> tuple[
             if layout is None or layout.shape != shape:
                 continue
             base = eg.find(node.args[0])
-            if _concrete(eg, base) != layout.base_shape:
+            if _symbolic(eg, base) != layout.base_shape:
                 continue
             return base, layout
         for node in class_nodes:
@@ -139,12 +169,12 @@ def canonical_slot_class(eg: Any, base: int, layout: Layout) -> int | None:
     with the same effect therefore hashcons onto the same node.
     """
     base_meta = eg.classes[eg.find(base)].meta
-    if concrete_shape(base_meta.shape) != layout.base_shape:
+    if symbolic_shape(base_meta.shape) != layout.base_shape:
         return None
     if layout.is_identity():
         return eg.find(base)
     meta = ClassMeta(
-        shape=layout.shape,
+        shape=_meta_shape(layout.shape),
         dtype=base_meta.dtype,
         is_const=base_meta.is_const,
         # A layout only reorders/resizes axes: the element multiset (and
@@ -271,7 +301,7 @@ def _apply_layout_pushdown(
         if not binary:
             main_meta = eg.classes[eg.find(main)].meta
             meta = ClassMeta(
-                shape=moved.shape,
+                shape=_meta_shape(moved.shape),
                 dtype=main_meta.dtype,
                 is_const=main_meta.is_const,
             )
@@ -279,13 +309,13 @@ def _apply_layout_pushdown(
         adjusted = _adjusted_broadcast(eg, other, moved)
         if adjusted is None:
             continue
-        if _infer_broadcast_shape(moved.shape, _concrete(eg, adjusted)) != moved.shape:
+        if _infer_broadcast_shape(moved.shape, _symbolic(eg, adjusted)) != moved.shape:
             continue
         main_meta = eg.classes[eg.find(main)].meta
         other_meta = eg.classes[eg.find(other)].meta
         args = (moved_cid, adjusted) if main_first else (adjusted, moved_cid)
         meta = ClassMeta(
-            shape=moved.shape,
+            shape=_meta_shape(moved.shape),
             dtype=main_meta.dtype,
             is_const=bool(main_meta.is_const and other_meta.is_const),
         )

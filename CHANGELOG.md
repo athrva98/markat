@@ -7,6 +7,23 @@ All notable changes to Markat are documented here. This project follows
 ## [Unreleased]
 
 ### Added
+- MKT-1383 slice 1 (GH #333, EPIC 14 MKT-1401/1403-lite): symbolic monomial
+  extents and factorised split/merge in the slot algebra, both engines.
+  Extents canonicalise to monomials (`coeff * prod(symbol ** exp)`; concrete
+  extents stay plain ints with byte-identical serialised attrs) instead of
+  `concrete_shape()` disabling every layout rule on dynamic exports, and
+  `Layout.build` no longer rejects a root axis whose blocks straddle another
+  axis (the MHA head-split `reshape(B,S,H,Dh).transpose(1,2)` and Swin window
+  partitions now compose), provided the per-axis block order is preserved and
+  every split is an exact monomial factorisation. `unflatten`/`reshape` gain
+  factor refinement across multi-block groups (e.g. `(B,S,768) -> (-1,12,64)`),
+  unprovable equalities/divisions decline with `Layout.decline_diagnostic` /
+  `dim_decline_reason` reasons, and the layout rule guards in both engines
+  operate on monomial shapes. Symbolic layout nodes are priced `inf` at
+  extraction in this slice (the symbolic FX materialiser is the EPIC 14
+  follow-up slice), so emitted graphs keep the raw layout ops while canonical
+  collapses and pushdowns fire on dynamic shapes. Full slotted union-find
+  (MKT-1402) remains out of scope.
 - MKT-1363 (profiling, MKT-1346 remainder): the fused idiom sweep
   materializes the ordered node list exactly once. The sweep now builds the
   snapshot's position index alongside the snapshot that already fed the four

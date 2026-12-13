@@ -13,7 +13,7 @@
 use crate::egraph::{dim_to_attr, Attr, ClassMeta, Dim, EGraph, ENode};
 use crate::ematching::{subst_get, Pattern, Subst};
 use crate::fastmap::FastSet;
-use crate::slots::{concrete_shape, Layout};
+use crate::slots::{concrete_shape, symbolic_shape, Layout, SymDim};
 
 /// The standard rule names in their canonical application order.
 pub const RULE_NAMES: [&str; 59] = [
@@ -726,8 +726,37 @@ fn concrete(eg: &mut EGraph, cid: usize) -> Option<Vec<i64>> {
     concrete_shape(&shape)
 }
 
+/// Canonical monomial shape of a class (MKT-1383), or `None`.
+///
+/// Unlike [`concrete`], symbolic extents canonicalise to [`SymDim`] factors
+/// instead of disabling the layout algebra. Non-monomial extents decline.
+fn symbolic(eg: &mut EGraph, cid: usize) -> Option<Vec<SymDim>> {
+    let shape = eg.meta(cid).shape.clone();
+    symbolic_shape(&shape)
+}
+
 fn dims_of(values: &[i64]) -> Vec<Dim> {
     values.iter().map(|value| Dim::Int(*value)).collect()
+}
+
+/// `egraph::Dim` spelling of monomial extents (class-meta boundary).
+fn dims_of_sym(values: &[SymDim]) -> Vec<Dim> {
+    values.iter().map(SymDim::to_dim).collect()
+}
+
+/// Positional monomial-dimension attributes of an e-node tuple, or `None`.
+fn attr_dim_tuple(node: &ENode, index: usize) -> Option<Vec<SymDim>> {
+    match node.attrs.get(index)? {
+        Attr::Tuple(items) => items
+            .iter()
+            .map(|item| match item {
+                Attr::Int(value) => Some(SymDim::Int(*value)),
+                Attr::Str(text) => SymDim::parse(text),
+                _ => None,
+            })
+            .collect(),
+        _ => None,
+    }
 }
 
 /// Compose one layout e-node on top of `layout`.
@@ -743,7 +772,7 @@ pub fn apply_layout_node(layout: &Layout, node: &ENode) -> Option<Layout> {
             }
             layout.transpose(attr_int(node, 0)?, attr_int(node, 1)?)
         }
-        "reshape" => layout.reshape(&attr_int_tuple(node, 0)?),
+        "reshape" => layout.reshape(&attr_dim_tuple(node, 0)?),
         "flatten" => match node.attrs.len() {
             0 => layout.flatten(0, -1),
             1 => layout.flatten(attr_int(node, 0)?, -1),
@@ -751,7 +780,7 @@ pub fn apply_layout_node(layout: &Layout, node: &ENode) -> Option<Layout> {
         },
         "unflatten" => {
             let dim = attr_int(node, 0)?;
-            layout.unflatten(dim, &attr_int_tuple(node, 1)?)
+            layout.unflatten(dim, &attr_dim_tuple(node, 1)?)
         }
         "unsqueeze" => layout.unsqueeze(attr_int(node, 0)?),
         "squeeze" => {
@@ -829,7 +858,7 @@ fn class_layout_inner(
     if !visiting.insert(root) {
         return None;
     }
-    let shape = concrete(eg, root);
+    let shape = symbolic(eg, root);
     let result = (|| {
         let shape = shape?;
         let nodes: Vec<ENode> = eg
@@ -845,7 +874,7 @@ fn class_layout_inner(
                     continue;
                 }
                 let base = eg.find(node.args[0]);
-                if concrete(eg, base).as_deref() == Some(layout.base_shape.as_slice()) {
+                if symbolic(eg, base).as_deref() == Some(layout.base_shape.as_slice()) {
                     return Some((base, layout));
                 }
             }
@@ -869,7 +898,7 @@ fn class_layout_inner(
 /// Add or look up the canonical e-class representing `layout` over `base`.
 pub fn canonical_slot_class(eg: &mut EGraph, base: usize, layout: &Layout) -> Option<usize> {
     let base_root = eg.find(base);
-    if concrete(eg, base_root).as_deref() != Some(layout.base_shape.as_slice()) {
+    if symbolic(eg, base_root).as_deref() != Some(layout.base_shape.as_slice()) {
         return None;
     }
     if layout.is_identity() {
@@ -877,7 +906,7 @@ pub fn canonical_slot_class(eg: &mut EGraph, base: usize, layout: &Layout) -> Op
     }
     let base_meta = eg.meta(base_root).clone();
     let meta = ClassMeta {
-        shape: Some(dims_of(&layout.shape)),
+        shape: Some(dims_of_sym(&layout.shape)),
         dtype: base_meta.dtype,
         is_const: base_meta.is_const,
         scalar_val: None,
@@ -910,8 +939,13 @@ fn adjusted_broadcast(eg: &mut EGraph, other: usize, moved: &Layout) -> Option<u
     }
     let mut padded = vec![1i64; rank - other_shape.len()];
     padded.extend_from_slice(&other_shape);
-    let identity = Layout::identity(&other_shape)?;
-    let resized = identity.reshape(&padded)?;
+    let other_sym: Vec<SymDim> = other_shape
+        .iter()
+        .map(|value| SymDim::Int(*value))
+        .collect();
+    let identity = Layout::identity(&other_sym)?;
+    let padded_sym: Vec<SymDim> = padded.iter().map(|value| SymDim::Int(*value)).collect();
+    let resized = identity.reshape(&padded_sym)?;
     let adjusted = resized.permute(&permutation)?;
     canonical_slot_class(eg, other_root, &adjusted)
 }
@@ -992,7 +1026,7 @@ fn apply_layout_pushdown(
         let main_meta = eg.meta(main_root).clone();
         if !binary {
             let meta = ClassMeta {
-                shape: Some(dims_of(&moved.shape)),
+                shape: Some(dims_of_sym(&moved.shape)),
                 dtype: main_meta.dtype,
                 is_const: main_meta.is_const,
                 scalar_val: None,
@@ -1005,7 +1039,7 @@ fn apply_layout_pushdown(
         };
         let other_root = eg.find(other);
         let other_meta = eg.meta(other_root).clone();
-        let moved_shape = Some(dims_of(&moved.shape));
+        let moved_shape = Some(dims_of_sym(&moved.shape));
         let Some(adjusted_shape) = concrete(eg, adjusted) else {
             continue;
         };
