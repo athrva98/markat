@@ -19,11 +19,12 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from markat.calibration.profiler import _sample_activation_stats
-from markat.config import SimplificationConfig
+from markat.config import QuantizationConfig, SimplificationConfig
 from markat.cost_model import RooflineCostModel
 from markat.diagnostics.provenance import next_rewrite_key
 from markat.frontend.ingest import ingest_model
 from markat.frontend.metadata import _is_export_dim, propagate_metadata, resolve_attr
+from markat.ir.weight_store import cow_clone
 from markat.passes.folding import _set_submodule
 from markat.report import FidelityMetrics, RewriteEvent, SimplificationReport
 from markat.structure.specializer import _extract_qkv_linears_from_mha
@@ -102,10 +103,19 @@ class LoopHoistReport:
     #: Tensor elements copied by those deepcopies (state-dict numel sum).
     deepcopy_elements: int = 0
     #: Model forwards executed by the internal fidelity check: the K-step
-    #: reference rollout on the deepcopied original plus the hoisted rollout
-    #: (one scene encode + K denoise-step forwards). Zero when the fidelity
+    #: reference rollout on the deepcopied original (once) plus every
+    #: evaluated hoisted rollout (one scene encode + K denoise-step
+    #: forwards each, including guardrail rungs). Zero when the fidelity
     #: check did not run.
     fidelity_rollout_forwards: int = 0
+    #: MKT-1378: one diagnostic event per matched-rollout guardrail rung
+    #: evaluated (``bundle_rollout_guardrail`` phase), each recording the
+    #: rung's scene/step effective-floor settings and its measured rollout
+    #: SQNR against the bundle floor. Empty when the guardrail did not run
+    #: (quantization disabled, fewer than two error-contributing graphs,
+    #: numerics verification off, or a non-Euler varying signature), in
+    #: which case planning is exactly the historical single-pass path.
+    bundle_rollout_guardrail_events: tuple[RewriteEvent, ...] = ()
 
     @property
     def rollout_flop_reduction_ratio(self) -> float:
@@ -147,6 +157,13 @@ class LoopHoistReport:
                 f"({self.deepcopy_elements} tensor elements), "
                 f"fidelity rollout forwards={self.fidelity_rollout_forwards}"
             )
+        if self.bundle_rollout_guardrail_events:
+            lines.append(
+                f"Bundle Rollout Guardrail:    {len(self.bundle_rollout_guardrail_events)} "
+                f"matched rung(s) evaluated"
+            )
+            for event in self.bundle_rollout_guardrail_events:
+                lines.append(f"  {event.description}")
         return "\n".join(lines)
 
 
@@ -1839,6 +1856,131 @@ def _promote_constant_cuts_to_step_initializers(
     return crossed, event, tuple(promoted_names[idx] for idx in candidates)
 
 
+_MATMUL_TARGET_TOKENS = ("addmm", "matmul", "bmm", ".mm.", "linear")
+
+
+def _graph_may_contribute_quantization_error(
+    gm: fx.GraphModule, qconfig: QuantizationConfig
+) -> bool:
+    """Whether ``gm`` can carry planner-priced quantization error.
+
+    Traced graphs carry eligible ``nn.Linear``/``nn.Conv2d`` leaves
+    directly. Exported/decomposed graphs carry the same weights as
+    floating tensors feeding matmul-family nodes instead (linear
+    resynthesis inside ``simplify`` materializes the leaves later), so a
+    graph also counts when such a weight tensor of at least
+    ``min_weight_elements`` elements feeds a matmul-family node.
+    (Pattern carried over from the MKT-1372 budget-split design.)
+    """
+    if not qconfig.enabled:
+        return False
+    for mod in gm.modules():
+        if type(mod) is nn.Linear and mod.weight.numel() >= qconfig.min_weight_elements:
+            return True
+        if (
+            qconfig.quantize_conv2d
+            and type(mod) is nn.Conv2d
+            and mod.weight.numel() >= qconfig.min_weight_elements
+        ):
+            return True
+    has_matmul = any(
+        any(token in str(node.target).lower() for token in _MATMUL_TARGET_TOKENS)
+        for node in gm.graph.nodes
+    )
+    if not has_matmul:
+        return False
+    tensors = [t for _, t in gm.named_parameters()] + [t for _, t in gm.named_buffers()]
+    return any(
+        t.is_floating_point() and t.numel() >= qconfig.min_weight_elements
+        for t in tensors
+    )
+
+
+def _derive_bundle_error_graph_count(
+    scene_gm: fx.GraphModule,
+    step_gm: fx.GraphModule,
+    qconfig: QuantizationConfig,
+) -> int:
+    """Number of bundle graphs that may carry quantization error.
+
+    The split's products are the bundle's graphs -- the scene encoder run
+    once per tick and the denoise step run every step. Both are
+    simplified, and hence quantized, independently, so each product that
+    may carry planner-priced quantization error contributes one. A
+    product with no eligible layer consumes no planner budget, so
+    counting products -- never a hardcoded constant -- is the whole
+    derivation. (Pattern carried over from the MKT-1372 design.)
+    """
+    return sum(
+        1
+        for gm in (scene_gm, step_gm)
+        if _graph_may_contribute_quantization_error(gm, qconfig)
+    )
+
+
+#: MKT-1378 bundle-level rollout guardrail ladder. Each rung is
+#: ``(scene_delta_db, step_delta_db)``: the effective per-graph SQNR floor
+#: is the caller's configured ``min_sqnr_db`` plus the delta (and the
+#: relative-L2 cap divided by ``10 ** (delta / 20)``, the same energy
+#: scaling), applied on a config *copy* -- the planner's existing floor
+#: channel, never a mutation of the caller's config. ``None`` plans that
+#: graph with quantization disabled (FP32/no-quant). Rungs escalate one
+#: graph's target at a time in fixed scene-then-step order; whenever the
+#: scene target changes the step is replanned afterwards at its current
+#: target against the finalized scene outputs, so every evaluated bundle
+#: is the matched pair (step activation scales calibrated on the exact
+#: scene cache it rolls out with). The ladder is bounded: at most
+#: ``len(_BUNDLE_ROLLOUT_GUARDRAIL_LADDER)`` matched evaluations (rung 0
+#: plus six escalations), terminating at FP32/no-quant for both graphs.
+#: The FP32 terminal rung supersedes a latency-mode cap: the bundle
+#: rollout floor is the hard acceptance, and no rung may certify a
+#: bundle it measured below floor.
+_BUNDLE_ROLLOUT_GUARDRAIL_LADDER: tuple[tuple[float | None, float | None], ...] = (
+    (0.0, 0.0),
+    (3.0, 0.0),
+    (3.0, 3.0),
+    (10.0, 3.0),
+    (10.0, 10.0),
+    (None, 10.0),
+    (None, None),
+)
+
+
+def _bundle_rung_config(
+    base: SimplificationConfig, delta_db: float | None
+) -> SimplificationConfig:
+    """Config copy for one guardrail rung of one graph (MKT-1378).
+
+    ``delta_db == 0`` returns ``base`` itself (the historical object);
+    ``None`` returns a copy with quantization disabled; any other delta
+    returns a copy whose quantization floors are raised by exactly that
+    many dB of energy (``min_sqnr_db + delta`` and
+    ``max_relative_l2_error / 10 ** (delta / 20)``), read live from
+    ``base``. The caller's config is never mutated.
+    """
+    if delta_db is None:
+        if not base.quantization.enabled:
+            return base
+        copied = copy.deepcopy(base)
+        copied.quantization.enabled = False
+        return copied
+    if delta_db == 0.0:
+        return base
+    copied = copy.deepcopy(base)
+    copied.quantization.min_sqnr_db = base.quantization.min_sqnr_db + delta_db
+    copied.quantization.max_relative_l2_error = (
+        base.quantization.max_relative_l2_error * (10.0 ** (-delta_db / 20.0))
+    )
+    return copied
+
+
+def _rung_label(delta_db: float | None) -> str:
+    """Stable rung-target label for guardrail diagnostics (MKT-1378)."""
+    if delta_db is None:
+        return "FP32/no-quant"
+    return f"+{delta_db:.1f}dB"
+
+
 def hoist_loop_invariant_conditioning(
     step_model: nn.Module,
     example_step_inputs: Sequence[torch.Tensor],
@@ -1983,7 +2125,6 @@ def hoist_loop_invariant_conditioning(
         if not isinstance(example_cache, tuple):
             example_cache = (example_cache,)
 
-    simplifier = MarkatSimplifier(config=cfg)
     # The declaration keys must be exactly the argument names of the graph
     # handed to `torch.export`, so read them off the rebuilt subgraphs rather
     # than assuming the split preserved every original placeholder.
@@ -1993,172 +2134,318 @@ def hoist_loop_invariant_conditioning(
     step_names = tuple(
         node.name for node in raw_step_gm.graph.nodes if node.op == "placeholder"
     )
-    opt_scene_gm, scene_rep = simplifier.simplify(
-        raw_scene_gm,
-        example_inputs=inv_example,
-        dynamic_shapes=_subgraph_dynamic_shapes(dynamic_shapes, scene_names),
-    )
-
-    with torch.no_grad():
-        opt_cache = opt_scene_gm(*inv_example)
-        if not isinstance(opt_cache, tuple):
-            opt_cache = (opt_cache,)
-
     # Cache inputs are invariant across steps but follow the declared extents of
     # the inputs they were computed from, so they inherit those symbols.
     cache_shapes = _inherited_cache_shapes(
         cut_nodes, _declared_dims_by_symbol(dynamic_shapes)
     )
-    opt_step_gm, step_rep = simplifier.simplify(
-        raw_step_gm,
-        example_inputs=(*var_example, *opt_cache),
-        dynamic_shapes=_subgraph_dynamic_shapes(
-            dynamic_shapes, step_names, cache_shapes
-        ),
-    )
 
-    # 4. Post-split boundary dedupe on the SIMPLIFIED subgraphs: identical
-    # constants only become visible once scene simplification has folded
-    # each cut's producer into materialized buffers, and the executed step
-    # graph (not the raw split) is the authority for in-place mutation.
-    # The exporter derives its cache list from these two graphs, so
-    # rewriting them here keeps every downstream name/count consistent.
-    # Structural-expression dedupe (MKT-1334) then runs on what survives:
-    # its duplicate producers are already visible on these simplified
-    # graphs (scene CSE may have merged them to one node, or left distinct
-    # identical trees), while the boundary placeholders are still the
-    # pre-simplify cut-set's -- the placement this slice needs.
-    #
-    # 5. Constant promotion (MKT-1328): each dedupe survivor that is
-    # provably input-independent and unmutated in the step graph leaves the
-    # boundary entirely and becomes a buffer (export initializer) on the
-    # step module. Same simplified-graph authority and guards as dedupe;
-    # the crossed cache the step still consumes shrinks accordingly.
-    # Structural survivors are input-dependent by construction here, so
-    # promotion still only ever fires on constants.
-    boundary_before = len(opt_cache)
-    constant_kept_indices, constant_dedupe_event = _dedupe_identical_constant_cuts(
-        opt_scene_gm,
-        opt_step_gm,
-        tuple(opt_cache),
-        varying_count=len(varying_indices_list),
-    )
-    constant_deduped_cache = tuple(opt_cache[i] for i in constant_kept_indices)
-    expression_kept_indices, expression_dedupe_event = (
-        _dedupe_identical_expression_cuts(
-            opt_scene_gm,
-            opt_step_gm,
-            constant_deduped_cache,
-            varying_count=len(varying_indices_list),
-        )
-    )
-    kept_cache_indices = tuple(
-        constant_kept_indices[i] for i in expression_kept_indices
-    )
-    boundary_dedupe_event = _combine_boundary_dedupe_events(
-        opt_scene_gm, constant_dedupe_event, expression_dedupe_event
-    )
-    deduped_cache = tuple(constant_deduped_cache[i] for i in expression_kept_indices)
-    crossed_cache_indices, boundary_promotion_event, promoted_names = (
-        _promote_constant_cuts_to_step_initializers(
-            opt_scene_gm,
-            opt_step_gm,
-            deduped_cache,
-            varying_count=len(varying_indices_list),
-        )
-    )
-    if boundary_dedupe_event is not None or boundary_promotion_event is not None:
-        from markat.egraph.pass_runner import _cleanup_unused_submodules_and_buffers
+    # MKT-1378: bundle planning is a closure over the raw split so a
+    # guardrail rung can replan one graph at a time (the step always after
+    # the scene, calibrated on the finalized scene outputs) without
+    # duplicating the simplify/boundary sequence below. cow_clone gives
+    # each rung an independent module tree over the same read-only storage,
+    # exactly as simplify's own ingestion clones its input; the raw split
+    # graphs are never mutated by a rung. A scene plan is cached by its
+    # ladder key: rungs that only raise the step target reuse it, and the
+    # boundary surgery runs on a fresh clone of it every rung.
+    _scene_plan_cache: dict[str, Any] = {}
 
-        _cleanup_unused_submodules_and_buffers(opt_scene_gm)
-        _cleanup_unused_submodules_and_buffers(opt_step_gm)
-        crossed_cache = tuple(deduped_cache[i] for i in crossed_cache_indices)
-        scene_names_after = tuple(
-            node.name for node in opt_scene_gm.graph.nodes if node.op == "placeholder"
+    def _planned_scene(scene_key: float | None, scene_cfg: SimplificationConfig):
+        if "key" not in _scene_plan_cache or _scene_plan_cache["key"] != scene_key:
+            scene_simplifier = MarkatSimplifier(config=scene_cfg)
+            opt_scene_pre, scene_rep_pre = scene_simplifier.simplify(
+                cow_clone(raw_scene_gm),
+                example_inputs=inv_example,
+                dynamic_shapes=_subgraph_dynamic_shapes(dynamic_shapes, scene_names),
+            )
+            with torch.no_grad():
+                planned_cache = opt_scene_pre(*inv_example)
+                if not isinstance(planned_cache, tuple):
+                    planned_cache = (planned_cache,)
+            _scene_plan_cache.update(
+                key=scene_key,
+                simplifier=scene_simplifier,
+                gm=opt_scene_pre,
+                report=scene_rep_pre,
+                cache=tuple(planned_cache),
+            )
+        return _scene_plan_cache
+
+    def _plan_rung(
+        scene_key: float | None,
+        scene_cfg: SimplificationConfig,
+        step_cfg: SimplificationConfig,
+    ):
+        planned = _planned_scene(scene_key, scene_cfg)
+        opt_scene_gm = cow_clone(planned["gm"])
+        scene_rep = copy.copy(planned["report"])
+        cache_tensors = planned["cache"]
+        step_simplifier = (
+            planned["simplifier"]
+            if step_cfg is scene_cfg
+            else MarkatSimplifier(config=step_cfg)
         )
-        propagate_metadata(
-            opt_scene_gm,
-            inv_example,
-            dynamic_shapes=_subgraph_dynamic_shapes(dynamic_shapes, scene_names_after),
-        )
-        step_names_after = tuple(
-            node.name for node in opt_step_gm.graph.nodes if node.op == "placeholder"
-        )
-        inherited_all = _inherited_cache_shapes(
-            cut_nodes, _declared_dims_by_symbol(dynamic_shapes)
-        )
-        inherited_after: dict[str, Any] = {}
-        for position, deduped_idx in enumerate(crossed_cache_indices):
-            original_idx = kept_cache_indices[deduped_idx]
-            axes = inherited_all.get(f"cached_scene_{original_idx}")
-            if axes:
-                inherited_after[
-                    step_names_after[len(varying_indices_list) + position]
-                ] = axes
-        propagate_metadata(
-            opt_step_gm,
-            (*var_example, *crossed_cache),
+        opt_step_gm, step_rep = step_simplifier.simplify(
+            cow_clone(raw_step_gm),
+            example_inputs=(*var_example, *cache_tensors),
             dynamic_shapes=_subgraph_dynamic_shapes(
-                dynamic_shapes, step_names_after, inherited_after
+                dynamic_shapes, step_names, cache_shapes
             ),
         )
-        scene_rep.after = cost_model.evaluate_graph(opt_scene_gm)
-        step_rep.after = cost_model.evaluate_graph(opt_step_gm)
 
-    rollout_mod = HoistedDiffusionRollout(
-        scene_encoder=opt_scene_gm,
-        denoise_step=opt_step_gm,
-        varying_indices=tuple(varying_indices_list),
-        invariant_indices=tuple(invariant_indices_list),
-        num_steps=num_steps,
-        convention=validated_convention,
-        promoted_constant_tensors=promoted_names,
-    ).eval()
+        # 4. Post-split boundary dedupe on the SIMPLIFIED subgraphs: identical
+        # constants only become visible once scene simplification has folded
+        # each cut's producer into materialized buffers, and the executed step
+        # graph (not the raw split) is the authority for in-place mutation.
+        # The exporter derives its cache list from these two graphs, so
+        # rewriting them here keeps every downstream name/count consistent.
+        # Structural-expression dedupe (MKT-1334) then runs on what survives:
+        # its duplicate producers are already visible on these simplified
+        # graphs (scene CSE may have merged them to one node, or left distinct
+        # identical trees), while the boundary placeholders are still the
+        # pre-simplify cut-set's -- the placement this slice needs.
+        #
+        # 5. Constant promotion (MKT-1328): each dedupe survivor that is
+        # provably input-independent and unmutated in the step graph leaves the
+        # boundary entirely and becomes a buffer (export initializer) on the
+        # step module. Same simplified-graph authority and guards as dedupe;
+        # the crossed cache the step still consumes shrinks accordingly.
+        # Structural survivors are input-dependent by construction here, so
+        # promotion still only ever fires on constants.
+        boundary_before = len(cache_tensors)
+        constant_kept_indices, constant_dedupe_event = _dedupe_identical_constant_cuts(
+            opt_scene_gm,
+            opt_step_gm,
+            tuple(cache_tensors),
+            varying_count=len(varying_indices_list),
+        )
+        constant_deduped_cache = tuple(cache_tensors[i] for i in constant_kept_indices)
+        expression_kept_indices, expression_dedupe_event = (
+            _dedupe_identical_expression_cuts(
+                opt_scene_gm,
+                opt_step_gm,
+                constant_deduped_cache,
+                varying_count=len(varying_indices_list),
+            )
+        )
+        kept_cache_indices = tuple(
+            constant_kept_indices[i] for i in expression_kept_indices
+        )
+        boundary_dedupe_event = _combine_boundary_dedupe_events(
+            opt_scene_gm, constant_dedupe_event, expression_dedupe_event
+        )
+        deduped_cache = tuple(constant_deduped_cache[i] for i in expression_kept_indices)
+        crossed_cache_indices, boundary_promotion_event, promoted_names = (
+            _promote_constant_cuts_to_step_initializers(
+                opt_scene_gm,
+                opt_step_gm,
+                deduped_cache,
+                varying_count=len(varying_indices_list),
+            )
+        )
+        if boundary_dedupe_event is not None or boundary_promotion_event is not None:
+            from markat.egraph.pass_runner import _cleanup_unused_submodules_and_buffers
+
+            _cleanup_unused_submodules_and_buffers(opt_scene_gm)
+            _cleanup_unused_submodules_and_buffers(opt_step_gm)
+            crossed_cache = tuple(deduped_cache[i] for i in crossed_cache_indices)
+            scene_names_after = tuple(
+                node.name for node in opt_scene_gm.graph.nodes if node.op == "placeholder"
+            )
+            propagate_metadata(
+                opt_scene_gm,
+                inv_example,
+                dynamic_shapes=_subgraph_dynamic_shapes(dynamic_shapes, scene_names_after),
+            )
+            step_names_after = tuple(
+                node.name for node in opt_step_gm.graph.nodes if node.op == "placeholder"
+            )
+            inherited_all = _inherited_cache_shapes(
+                cut_nodes, _declared_dims_by_symbol(dynamic_shapes)
+            )
+            inherited_after: dict[str, Any] = {}
+            for position, deduped_idx in enumerate(crossed_cache_indices):
+                original_idx = kept_cache_indices[deduped_idx]
+                axes = inherited_all.get(f"cached_scene_{original_idx}")
+                if axes:
+                    inherited_after[
+                        step_names_after[len(varying_indices_list) + position]
+                    ] = axes
+            propagate_metadata(
+                opt_step_gm,
+                (*var_example, *crossed_cache),
+                dynamic_shapes=_subgraph_dynamic_shapes(
+                    dynamic_shapes, step_names_after, inherited_after
+                ),
+            )
+            scene_rep.after = cost_model.evaluate_graph(opt_scene_gm)
+            step_rep.after = cost_model.evaluate_graph(opt_step_gm)
+
+
+        return (
+            opt_scene_gm,
+            opt_step_gm,
+            scene_rep,
+            step_rep,
+            boundary_before,
+            crossed_cache_indices,
+            boundary_dedupe_event,
+            boundary_promotion_event,
+            promoted_names,
+        )
 
     # Verify full K-step Euler rollout numerical parity against original `step_model`!
     # The reference loop follows the DECLARED convention, so this fidelity is
     # exact-vs-hoisted under that declaration: it proves the split preserves
     # the declared rollout, and cannot detect a wrong declaration (the host
     # integrator is the oracle for the convention choice).
-    rollout_fid: FidelityMetrics | None = None
-    fidelity_rollout_forwards = 0
-    if cfg.verify_numerics and len(varying_indices_list) == 2:
-        orig_eval = copy.deepcopy(step_model).eval()
-        _note_deepcopy(deepcopy_counter, orig_eval)
+    _reference_cache: dict[str, Any] = {}
+
+    def _eager_reference_rollout() -> tuple[torch.Tensor, int]:
+        """Ground-truth K-step Euler rollout on the joint model, computed once."""
+        if "x_ref" not in _reference_cache:
+            orig_eval = copy.deepcopy(step_model).eval()
+            _note_deepcopy(deepcopy_counter, orig_eval)
+            init_act = ex_tuple[varying_indices_list[0]]
+            with torch.no_grad():
+                # Ground-truth K-step Euler integration under the declared convention
+                t_start, _t_end, dt = _rollout_time_grid(num_steps, validated_convention)
+                x_ref = init_act.clone()
+                init_dtype = x_ref.dtype
+                bsz = x_ref.shape[0]
+                ref_forwards = 0
+                for k in range(num_steps):
+                    ref_forwards += 1
+                    t_k = torch.full(
+                        (bsz,), t_start + float(k) * dt, dtype=x_ref.dtype, device=x_ref.device
+                    )
+                    # Reassemble full argument list in original placeholder order
+                    full_args: list[Any] = [None] * len(ex_tuple)
+                    full_args[varying_indices_list[0]] = x_ref
+                    full_args[varying_indices_list[1]] = t_k
+                    for i_pos, orig_i in enumerate(invariant_indices_list):
+                        full_args[orig_i] = inv_example[i_pos]
+                    v_ref = orig_eval(*full_args)
+                    # Same host-contract cast as `rollout_euler` (velocity to the
+                    # init-action dtype each step) so fidelity compares the hoisted
+                    # and joint models under identical Euler semantics.
+                    x_ref = x_ref + dt * v_ref.to(dtype=init_dtype)
+
+            _reference_cache.update(x_ref=x_ref, ref_forwards=ref_forwards)
+        return _reference_cache["x_ref"], _reference_cache["ref_forwards"]
+
+    def _evaluate_matched_rollout(
+        candidate: HoistedDiffusionRollout,
+    ) -> FidelityMetrics:
+        """Matched-pair rollout fidelity: candidate bundle vs the eager joint reference."""
+        x_ref, _ref_forwards = _eager_reference_rollout()
         init_act = ex_tuple[varying_indices_list[0]]
         with torch.no_grad():
-            # Ground-truth K-step Euler integration under the declared convention
-            t_start, _t_end, dt = _rollout_time_grid(num_steps, validated_convention)
-            x_ref = init_act.clone()
-            init_dtype = x_ref.dtype
-            bsz = x_ref.shape[0]
-            ref_forwards = 0
-            for k in range(num_steps):
-                ref_forwards += 1
-                t_k = torch.full(
-                    (bsz,), t_start + float(k) * dt, dtype=x_ref.dtype, device=x_ref.device
-                )
-                # Reassemble full argument list in original placeholder order
-                full_args: list[Any] = [None] * len(ex_tuple)
-                full_args[varying_indices_list[0]] = x_ref
-                full_args[varying_indices_list[1]] = t_k
-                for i_pos, orig_i in enumerate(invariant_indices_list):
-                    full_args[orig_i] = inv_example[i_pos]
-                v_ref = orig_eval(*full_args)
-                # Same host-contract cast as `rollout_euler` (velocity to the
-                # init-action dtype each step) so fidelity compares the hoisted
-                # and joint models under identical Euler semantics.
-                x_ref = x_ref + dt * v_ref.to(dtype=init_dtype)
+            x_opt = candidate.rollout_euler(
+                init_act.clone(),
+                *inv_example,
+                num_steps=num_steps,
+                convention=validated_convention,
+            )
+        return FidelityMetrics.compute(x_ref, x_opt)
 
-            x_opt = rollout_mod.rollout_euler(
-                init_act.clone(), *inv_example, num_steps=num_steps, convention=validated_convention
-            )
-            # Reference forwards executed above, plus the hoisted rollout:
-            # one scene encode and one denoise-step forward per executed step.
-            fidelity_rollout_forwards = (
-                ref_forwards + 1 + len(range(num_steps))
-            )
-            rollout_fid = FidelityMetrics.compute(x_ref, x_opt)
+    # MKT-1378 bundle-level rollout guardrail. The per-graph planner
+    # acceptance already ran inside each rung's simplify; what it cannot
+    # see is the matched composition (step scales calibrated on the
+    # post-quant scene cache, rollout ill-conditioned to perturbation
+    # direction), so acceptance of the bundle belongs here, where the
+    # rollout machinery lives. The floor is the caller's configured
+    # ``min_sqnr_db`` read live; no number is invented. The guardrail is
+    # inert unless quantization is enabled, numerics verification is on,
+    # the varying signature is the Euler (action, t) pair the fidelity
+    # rollout understands, and at least two bundle graphs may carry
+    # quantization error -- otherwise planning below is the historical
+    # single pass, byte-for-byte.
+    guardrail_floor_db = cfg.quantization.min_sqnr_db
+    bundle_error_graphs = (
+        _derive_bundle_error_graph_count(raw_scene_gm, raw_step_gm, cfg.quantization)
+        if cfg.quantization.enabled
+        else 0
+    )
+    guardrail_applicable = bool(
+        cfg.quantization.enabled
+        and cfg.verify_numerics
+        and len(varying_indices_list) == 2
+        and bundle_error_graphs >= 2
+    )
+    ladder = (
+        _BUNDLE_ROLLOUT_GUARDRAIL_LADDER if guardrail_applicable else ((0.0, 0.0),)
+    )
+
+    rollout_fid: FidelityMetrics | None = None
+    fidelity_rollout_forwards = 0
+    guardrail_events: list[RewriteEvent] = []
+    rollout_mod: HoistedDiffusionRollout | None = None
+    opt_scene_gm = opt_step_gm = None
+    scene_rep = step_rep = None
+    boundary_before = 0
+    crossed_cache_indices: tuple[int, ...] = ()
+    boundary_dedupe_event = boundary_promotion_event = None
+    promoted_names: tuple[str, ...] = ()
+
+    for rung_idx, (scene_delta, step_delta) in enumerate(ladder):
+        scene_cfg = _bundle_rung_config(cfg, scene_delta)
+        step_cfg = _bundle_rung_config(cfg, step_delta)
+        (
+            opt_scene_gm,
+            opt_step_gm,
+            scene_rep,
+            step_rep,
+            boundary_before,
+            crossed_cache_indices,
+            boundary_dedupe_event,
+            boundary_promotion_event,
+            promoted_names,
+        ) = _plan_rung(scene_delta, scene_cfg, step_cfg)
+        rollout_mod = HoistedDiffusionRollout(
+            scene_encoder=opt_scene_gm,
+            denoise_step=opt_step_gm,
+            varying_indices=tuple(varying_indices_list),
+            invariant_indices=tuple(invariant_indices_list),
+            num_steps=num_steps,
+            convention=validated_convention,
+            promoted_constant_tensors=promoted_names,
+        ).eval()
+        if cfg.verify_numerics and len(varying_indices_list) == 2:
+            rollout_fid = _evaluate_matched_rollout(rollout_mod)
+            if rung_idx == 0:
+                fidelity_rollout_forwards += _reference_cache["ref_forwards"]
+            # Each evaluated rung executes one scene encode plus one
+            # denoise-step forward per step.
+            fidelity_rollout_forwards += 1 + num_steps
+            if guardrail_applicable:
+                passed = rollout_fid.sqnr_db >= guardrail_floor_db
+                guardrail_events.append(
+                    RewriteEvent(
+                        phase="bundle_rollout_guardrail",
+                        rule_name="matched_rollout_rung_evaluation",
+                        description=(
+                            f"Matched rollout rung {rung_idx} "
+                            f"(scene {_rung_label(scene_delta)}, "
+                            f"step {_rung_label(step_delta)}): "
+                            f"SQNR={rollout_fid.sqnr_db:.2f} dB, "
+                            f"rel-L2={rollout_fid.relative_l2_error:.4f} "
+                            f"vs floor {guardrail_floor_db:.2f} dB -> "
+                            f"{'pass' if passed else 'miss'}"
+                        ),
+                        rewrite_id=next_rewrite_key(
+                            opt_scene_gm,
+                            "bundle_rollout_guardrail",
+                            "matched_rollout_rung_evaluation",
+                        ),
+                        target_nodes=("scene_encoder", "denoise_step"),
+                    )
+                )
+                if passed:
+                    break
+
+    assert rollout_mod is not None and scene_rep is not None and step_rep is not None
 
     hoisted_rollout_flops = (
         scene_rep.after.estimated_flops + num_steps * step_rep.after.estimated_flops
@@ -2180,5 +2467,6 @@ def hoist_loop_invariant_conditioning(
         deepcopy_count=deepcopy_counter["deepcopy_count"],
         deepcopy_elements=deepcopy_counter["deepcopy_elements"],
         fidelity_rollout_forwards=fidelity_rollout_forwards,
+        bundle_rollout_guardrail_events=tuple(guardrail_events),
     )
     return rollout_mod, hoist_report
