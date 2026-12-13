@@ -37,7 +37,7 @@ from markat.egraph.rules import (
     build_standard_rules,
     static_slice_bounds,
 )
-from markat.egraph.slots import Layout, concrete_shape
+from markat.egraph.slots import Layout, SymDim, concrete_shape
 from markat.frontend.metadata import propagate_metadata, resolve_attr
 from markat.ir.ops_registry import lookup_op
 from markat.report import RewriteEvent
@@ -1264,6 +1264,25 @@ def _layout_steps(layout: Layout) -> list[tuple[Any, ...]]:
     return steps
 
 
+def _layout_has_symbolic_steps(layout: Layout) -> bool:
+    """Whether any materialisation step of ``layout`` carries a symbolic extent.
+
+    MKT-1383 slice 1: symbolic layout *nodes* compose and merge during
+    saturation (canonical identity collapses and pushdowns fire), but a
+    layout node whose reshape steps contain symbolic extents is priced
+    ``inf`` at extraction -- the symbolic FX materialiser that spells such
+    steps at runtime is EPIC 14 slice 2, and until it lands the extracted
+    form must keep the raw layout ops, which are correct at every declared
+    size. Concrete layouts are unaffected.
+    """
+    return any(
+        isinstance(dim, SymDim)
+        for step in _layout_steps(layout)
+        if step[0] == "reshape"
+        for dim in step[1]
+    )
+
+
 #: Emitted-dtype markers for literal scalar classes (MKT-1368): an int
 #: literal operand is a *weak int* and a float literal a *weak float* in
 #: torch's promotion rules, so neither carries a tensor dtype of its own.
@@ -1573,6 +1592,12 @@ def _make_enode_cost_fn(
             layout = Layout.from_attrs(enode.attrs)
             if layout is None:  # pragma: no cover - canonical nodes are well formed
                 return op_tiebreak
+            if _layout_has_symbolic_steps(layout):
+                # MKT-1383 slice 1: symbolic layout nodes compose during
+                # saturation but are never the extracted form (see
+                # _layout_has_symbolic_steps); the raw ops in the same class
+                # remain the selectable, correctly-shaped spelling.
+                return math.inf
             # A layout e-node is *realised* as its reshape/permute steps, so
             # price exactly those steps at the same rate as the raw op e-nodes
             # they replace. Pricing only the step count let the monotonicity
