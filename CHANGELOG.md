@@ -775,6 +775,22 @@ All notable changes to Markat are documented here. This project follows
   structure in CI with measured parity pins.
 
 ### Fixed
+- MKT-1368 (#316): e-graph extraction no longer flips operand dtypes. Root
+  cause measured on the real SmolVLA graph: the lift stamped every numeric
+  literal as a float32 scalar e-node, so an integral chain such as
+  ``bucket_h * 32`` was re-emitted as ``mul(..., 32.0)`` whose runtime
+  result promotes to Float32 under an Int64 class meta; the post-splice
+  constant fold then materialised a Float source for a Long
+  ``index_put_`` destination and fidelity execution crashed. Two
+  producer-side fixes: integer literals now lift as int scalar e-nodes
+  (``_attr_key`` tags numeric kinds so int/float scalars hashcons apart,
+  matching the native ``Attr::Int``/``Attr::Float`` split), and extraction
+  probes every emitted node's runtime dtype with dummy tensors through
+  the same torch call splice would emit -- a sink whose emitted subtree
+  disagrees with its class/graph dtype is declined with an
+  ``egraph_extraction_declined_dtype_mismatch`` diagnostic and keeps its
+  pre-lift form, leaving sibling rewrites untouched. Both engines share
+  the splice, so the guard is engine-agnostic.
 - MKT-1364 (MKT-1309 item 3): range guards for the synthesized intermediates
   of the matmul/affine merge rules, via the MKT-1331 `const_bounds`
   summaries. Audit result: `absorb_scale_into_matmul` itself was already
