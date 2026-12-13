@@ -640,6 +640,103 @@ MANIFESTS: dict[str, Manifest] = {
         },
         hoist_sqnr_floor_db=60.0,
     ),
+    # MKT-1366: reduced-scale multicam flow-matching step at production
+    # topology (shared vision tower x3 cameras, 25-token prefix, eager
+    # GQA expert with RoPE/RMSNorm/SwiGLU). All values measured through
+    # the full pipeline on the pinned session: joint simplify fidelity
+    # 134.123 dB FX / 135.562 dB ORT (floors pinned at 90.0 dB, a
+    # measured-margin pin), hoist rollout 143.194 dB over boundary
+    # 9 -> 7 (identical-constant dedupe) -> 4 (3 promoted constants).
+    # The scheme map is the INT8 re-plan (precision_lock): 25 INT8 +
+    # 1 FP16 layers; the velocity head falls below the planner's
+    # candidate threshold at this scale and is absent from the map, so
+    # protected_schemes is the measured empty dict.
+    "robotics_vla_flow_step": _manifest(
+        "robotics_vla_flow_step",
+        "robotics",
+        rule_multiset={
+            "affine_folding:conv_bn_fusion": 1,
+            "canonicalize:chunk_to_split": 6,
+            "canonicalize:flatten_to_function": 9,
+            "canonicalize:reshape_to_function": 6,
+            "canonicalize:transpose_to_function": 41,
+            "canonicalize:view_to_reshape": 28,
+            "cleanup:identity_and_cse": 1,
+            "constant_folding:compile_time_const_eval": 1,
+            "horizontal_fusion:sibling_linear_fusion": 12,
+            "robotics_multistream:isomorphic_stream_batch_vectorization": 1,
+            "structural_attention:eager_attention_to_sdpa": 2,
+            "structural_norms:decomposed_rmsnorm_to_fused_rms_norm": 7,
+            "structural_rope:rope_chunk_cat_to_computed_cat": 6,
+        },
+        egraph_rule_multiset={},
+        saturation_rule_multiset={
+            "layout_canonical_flatten": 3,
+            "layout_canonical_transpose": 3,
+            "layout_canonical_unsqueeze": 1,
+        },
+        node_delta=-36,
+        flops_delta=-61692.0,
+        mem_byte_delta=-428243.2,
+        param_byte_delta=12928.0,
+        sqnr_floor_db=90.0,
+        cosine_floor=0.99999,
+        ort_sqnr_floor_db=90.0,
+        ort_cosine_floor=0.99999,
+        template_props={
+            "templates": 2,
+            "instances": 8,
+            "saturated_templates": 2,
+            "instantiated_instances": 0,
+            "fallback_templates": 0,
+            "fallback_instances": 0,
+        },
+        graph_props={"num_nodes_after": 495, "num_call_ops_after": 455},
+        hoist_props={
+            "num_steps": 4,
+            "hoisted_call_ops": 206,
+            "step_call_ops": 157,
+            "rollout_flop_reduction_ratio": 0.382947,
+            "boundary_cache_tensors_before": 9,
+            "boundary_cache_tensors_after": 4,
+            "boundary_promoted_count": 3,
+            "boundary_dedupe_rule": "identical_constant_cut",
+            "boundary_promotion_rule": "constant_cut_to_step_initializer",
+        },
+        hoist_sqnr_floor_db=90.0,
+        precision_props={
+            "scheme_multiset": {"fp16": 1, "int8_static_qdq": 25},
+            "layer_schemes": {
+                "blocks.0.down_proj": "int8_static_qdq",
+                "blocks.0.out_proj": "int8_static_qdq",
+                "blocks.1.down_proj": "int8_static_qdq",
+                "blocks.1.out_proj": "int8_static_qdq",
+                "fused_horizontal_linear_0": "int8_static_qdq",
+                "fused_horizontal_linear_1": "int8_static_qdq",
+                "fused_horizontal_linear_10": "int8_static_qdq",
+                "fused_horizontal_linear_11": "int8_static_qdq",
+                "fused_horizontal_linear_2": "int8_static_qdq",
+                "fused_horizontal_linear_3": "int8_static_qdq",
+                "fused_horizontal_linear_4": "int8_static_qdq",
+                "fused_horizontal_linear_5": "int8_static_qdq",
+                "fused_horizontal_linear_6": "int8_static_qdq",
+                "fused_horizontal_linear_7": "int8_static_qdq",
+                "fused_horizontal_linear_8": "int8_static_qdq",
+                "fused_horizontal_linear_9": "int8_static_qdq",
+                "time_mlp_in": "int8_static_qdq",
+                "time_mlp_out": "fp16",
+                "vision_tower.blocks.0.fc1": "int8_static_qdq",
+                "vision_tower.blocks.0.fc2": "int8_static_qdq",
+                "vision_tower.blocks.0.out_proj": "int8_static_qdq",
+                "vision_tower.blocks.1.fc1": "int8_static_qdq",
+                "vision_tower.blocks.1.fc2": "int8_static_qdq",
+                "vision_tower.blocks.1.out_proj": "int8_static_qdq",
+                "vision_tower.connector": "int8_static_qdq",
+                "vision_tower.stem_conv": "int8_static_qdq",
+            },
+            "protected_schemes": {},
+        },
+    ),
     # ------------------------------------------------------------------
     # Family: optimization-target shapes
     # ------------------------------------------------------------------

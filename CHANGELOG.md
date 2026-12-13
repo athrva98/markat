@@ -26,6 +26,19 @@ All notable changes to Markat are documented here. This project follows
   RMSNorm-reads-destination interleavings in both orders, pinned new), and
   attribution is untouched -- ``nodes_scanned`` still counts per-invocation
   scans, so the MKT-1341 census pins (structural 1531) pass unchanged.
+- MKT-1366: SmolVLA-shaped golden corpus entry (``robotics_vla_flow_step``):
+  a reduced-scale multicam flow-matching step at production topology --
+  shared vision tower (conv stem + 2 blocks + connector) called per
+  camera on stacked slices, 25-token state/camera prefix, and a flow
+  expert with sinusoidal time MLP, eager GQA attention (kv-expand, fp32
+  softmax chain, mask), chunk(2) rotate-half RoPE, decomposed RMSNorm,
+  and SwiGLU gate/up -- pinned at two levels (joint-simplify manifest
+  and exported hoisted bundle) so the fusion / SDPA-lowering / RoPE /
+  RMSNorm / dedupe-promotion passes carry a realistic-topology golden
+  instead of only synthetic unit pins. Measured: joint fidelity
+  134.123 dB FX / 135.562 dB ORT, boundary 9 -> 4 tensors (3 constants
+  promoted), bundle ORT rollout 142.006 dB, zero ScatterND in the
+  exported step graph.
 - MKT-1357: transpose ``size()``-arg dim resolution in the e-graph lift
   (extends MKT-1351 from reshape/view to transpose). Census on FX-traced
   fixtures (both engines): ``x.transpose(0, x.size(0))``,
