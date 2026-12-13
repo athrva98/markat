@@ -105,7 +105,10 @@ INTERNAL_SQNR_FLOOR_DB = 50.0
 #: the MKT-306 boundary nodes spliced after export, the files do not.
 #: MKT-1345: scene counts drop 51 -> 41 (off) / 53 -> 43 (int8) under the
 #: MKT-1338/1339 pricing above; step counts are unchanged.
-MEASURED_NODES = {"off": (41, 81), "int8": (43, 83)}
+#: MKT-1376 re-pin (measured): per-island acceptance declines the
+#: whole-graph gate's piggyback canonicalisations, so the written scene
+#: graph carries 6 more nodes and the step graph 2 more (off mode).
+MEASURED_NODES = {"off": (47, 83), "int8": (49, 85)}
 #: Measured artifact bytes per mode (scene, step); pins keep a +/-10% band.
 MEASURED_BYTES = {"off": (77_579, 127_612), "int8": (78_053, 128_094)}
 #: Measured exact cache footprints from graph elem types/shapes.
@@ -586,9 +589,9 @@ def test_render_summary_table_reports_measured_fields() -> None:
     assert "| Stand-in fixture | aloha_dit_standin_scaled |" in table
     assert "| K (rollout steps) | 10 |" in table
     assert "| Cache calibration batches | 8 |" in table
-    assert "| FP32 scene cache (off) | 205,191 | 41 | 81 | 16,384 | 47.11 |" in table
+    assert "| FP32 scene cache (off) | 205,191 | 47 | 83 | 16,384 | 47.11 |" in table
     assert "0.999991" in table
-    assert "| INT8 scene cache" in table and "206,147 | 43 | 83 | 4,096 | 47.11 |" in table
+    assert "| INT8 scene cache" in table and "206,147 | 49 | 85 | 4,096 | 47.11 |" in table
     # Honesty labeling travels into the rendered table verbatim.
     assert "randomly initialized" in table
     assert "no closed-loop task success" in table

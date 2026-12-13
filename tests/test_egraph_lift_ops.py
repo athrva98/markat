@@ -651,8 +651,10 @@ def test_chunk_projection_lift_keeps_values_and_the_full_matmul(
     The slice e-node exists in the island (pinned by the equivalence suite's
     slice_matmul scenario); this end-to-end pin keeps the lift from silently
     rotting through the public pipeline: the projection stays correct and the
-    full matmul is retained while the split still consumes it (documented
-    no-prune behaviour).
+    full matmul is retained. MKT-1376's size-aware tie acceptance splices
+    the slice form (equal work cost, fewer FX nodes once the dead
+    chunk/getitem outputs die), so the chunk itself no longer survives --
+    but the matmul is still computed in full and merely narrowed.
     """
 
     class _ChunkProj(nn.Module):
@@ -681,11 +683,14 @@ def test_chunk_projection_lift_keeps_values_and_the_full_matmul(
     with torch.no_grad():
         output = gm(sample)
     _assert_matches(output, reference)
-    # The chunk projection stayed a chunk of the matmul output (no pruning
-    # while the split tuple consumes the matmul).
-    assert any(
+    # The slice form spliced over the retained full matmul: no chunk node,
+    # and the resynthesized Linear still carries all 256 output features
+    # (the narrow, not a pruned matmul, selects the first chunk).
+    assert not any(
         node.op == "call_method" and node.target == "chunk" for node in gm.graph.nodes
     )
+    linears = [mod for mod in gm.modules() if type(mod) is nn.Linear]
+    assert [tuple(mod.weight.shape) for mod in linears] == [(256, 128)]
 
 
 def test_conv2d_cost_never_raises_on_unknown_shapes(monkeypatch) -> None:

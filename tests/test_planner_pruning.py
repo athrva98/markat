@@ -24,7 +24,10 @@ from markat.quantization.ops import _evaluate_quantized, build_quantized_module
 from markat.quantization.planner import (
     _CandidateEval,
     _DISTORTION_INFLATION,
+    _chunked_all_finite,
+    _chunked_all_zero,
     _emitted_lattice_distance,
+    _exact_zero_distortion_degenerate,
     _evaluate_layer_candidates,
     _layer_work_flops,
     _qdq_overhead_work,
@@ -529,3 +532,84 @@ def test_guardrail_still_upgrades_to_fp32_with_static_pruned() -> None:
     # FP32 always evaluated, so the upgrade target was never starved.
     assert stats.candidate_evals >= 1
     _assert_identity(stats)
+
+
+def test_chunked_scan_predicates_match_unchunked_oracle() -> None:
+    """MKT-1371: blocked scans equal the unchunked predicates on every block.
+
+    A 3000x1024 tensor spans many construction-budget blocks; defects are
+    planted in the first and last blocks so an off-by-one at a block
+    boundary (or an early-exit bug) changes the answer.
+    """
+    torch.manual_seed(21)
+    base = torch.randn(3000, 1024)
+    assert _chunked_all_finite(base) is True
+    assert _chunked_all_zero(base) is False
+
+    first_bad = base.clone()
+    first_bad[0, 0] = float("inf")
+    assert _chunked_all_finite(first_bad) is False
+
+    last_bad = base.clone()
+    last_bad[-1, -1] = float("nan")
+    assert _chunked_all_finite(last_bad) is False
+
+    zeros = torch.zeros(3000, 1024)
+    assert _chunked_all_zero(zeros) is True
+    assert _chunked_all_finite(zeros) is True
+
+    last_nonzero = zeros.clone()
+    last_nonzero[-1, -1] = 1.0
+    assert _chunked_all_zero(last_nonzero) is False
+
+    # Boundary shapes: 1-D, 3-D, scalar, and empty tensors.
+    assert _chunked_all_finite(torch.tensor([1.0, float("nan")])) is False
+    assert _chunked_all_zero(torch.zeros(2, 3, 4)) is True
+    assert _chunked_all_finite(torch.tensor(2.5)) is True
+    assert _chunked_all_finite(torch.tensor(float("inf"))) is False
+    assert _chunked_all_zero(torch.tensor(0.0)) is True
+    assert _chunked_all_zero(torch.tensor(1.0)) is False
+    assert _chunked_all_finite(torch.empty(0, 4)) is True
+    assert _chunked_all_zero(torch.empty(0, 4)) is True
+
+
+def test_exact_zero_distortion_degenerate_chunked_boundaries() -> None:
+    """MKT-1371: the degenerate guard keeps its exact semantics, blockwise.
+
+    The 1024x1024 weight spans several scan blocks; a non-zero or
+    non-finite entry planted in the final block must still be seen, and
+    the zero-weight / zero-input shortcuts must still fire.
+    """
+    torch.manual_seed(22)
+    lin = nn.Linear(1024, 1024, bias=True)
+    x = torch.randn(4, 1024)
+
+    with torch.no_grad():
+        lin.weight.fill_(1.0)
+    assert _exact_zero_distortion_degenerate(lin, x) is False
+    assert _exact_zero_distortion_degenerate(lin, torch.zeros(4, 1024)) is True
+
+    with torch.no_grad():
+        lin.weight.zero_()
+    assert _exact_zero_distortion_degenerate(lin, x) is True
+
+    with torch.no_grad():
+        lin.weight.zero_()
+        lin.weight[-1, -1] = 1.0
+    assert _exact_zero_distortion_degenerate(lin, x) is False
+
+    with torch.no_grad():
+        lin.weight[-1, -1] = float("nan")
+    assert _exact_zero_distortion_degenerate(lin, x) is False
+
+    with torch.no_grad():
+        lin.weight.fill_(1.0)
+        lin.bias[0] = float("inf")
+    assert _exact_zero_distortion_degenerate(lin, x) is False
+
+    with torch.no_grad():
+        lin.bias.zero_()
+    assert _exact_zero_distortion_degenerate(lin, torch.full((4, 1024), float("nan"))) is False
+
+    conv = nn.Conv2d(4, 4, 3)
+    assert _exact_zero_distortion_degenerate(conv, torch.randn(2, 4, 8, 8)) is False

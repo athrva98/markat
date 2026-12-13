@@ -124,11 +124,12 @@ class _MethodSpellings(nn.Module):
     ) -> tuple[torch.Tensor, ...]:
         # x.matmul/x.mm lift as "matmul" e-classes and merge into x @ (w1 + w2).
         merged = x.matmul(self.w1) + x.mm(self.w2)
-        # x.bmm lifts as "matmul" too and must be re-emitted as torch.matmul.
+        # x.bmm lifts as "matmul" too; standalone it is an equal-cost,
+        # equal-size island and declines unchanged (MKT-1376).
         batched = x3.bmm(self.wb)
         # x.view lifts as "reshape" in both spellings; the chain collapses to x.
         view_chain = x.view((2, 16)).view(4, 8)
-        # A non-collapsing view survives as a canonical torch.reshape node.
+        # A non-collapsing view fires no rule and survives verbatim.
         flattened = x3.view(4, 16)
         return merged, batched, view_chain, flattened
 
@@ -148,24 +149,31 @@ def test_method_spellings_lift_and_rewrite() -> None:
         hardware=HardwareProfile(),
         example_inputs=(x, x3),
     )
-    # The rewrite only happens because every method node was lifted.
+    # The rewrite only happens because the method nodes were lifted.
     assert isinstance(events, list) and events
-    method_targets = {"matmul", "mm", "bmm", "view"}
+    # MKT-1376 per-island acceptance: the merged matmul/mm island and the
+    # collapsing view chain rewrite, while the standalone bmm island (equal
+    # work cost and size -- its lifted matmul form is the pre form) and the
+    # non-collapsing flattened view (no rule fires) decline independently
+    # instead of piggybacking on the whole-graph gate.
     assert not any(
-        n.op == "call_method" and n.target in method_targets for n in gm.graph.nodes
-    )
-    # The lifted x.bmm came back in canonical torch.matmul call_function form...
-    canonical_mm = [
-        n for n in gm.graph.nodes if n.op == "call_function" and n.target is torch.matmul
-    ]
-    assert len(canonical_mm) == 1
-    # ...and the lifted x.view in canonical torch.reshape form.
-    canonical_reshape = [
-        n
+        n.op == "call_method" and n.target in ("matmul", "mm")
         for n in gm.graph.nodes
-        if n.op == "call_function" and n.target is torch.reshape
-    ]
-    assert len(canonical_reshape) == 1
+    )
+    assert any(
+        n.op == "call_method" and n.target == "bmm" for n in gm.graph.nodes
+    )
+    assert [
+        n.target for n in gm.graph.nodes if n.op == "call_method" and n.target == "view"
+    ] == ["view"]
+    assert not any(
+        n.op == "call_function" and n.target is torch.matmul
+        for n in gm.graph.nodes
+    )
+    assert not any(
+        n.op == "call_function" and n.target is torch.reshape
+        for n in gm.graph.nodes
+    )
     # The merged x.matmul + x.mm pair resynthesized into one nn.Linear.
     assert sum(1 for mod in gm.modules() if type(mod) is nn.Linear) == 1
 
