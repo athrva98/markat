@@ -37,9 +37,13 @@ their results are comparable:
   cycle-reachability checks on the partial selection, and a disaggregated
   Lagrangian-relaxation lower bound warm-started by bottom-up dual ascent and
   tightened via projected Polyak subgradient ascent. Exhaustive search territory
-  is bounded by ``max_exact_nodes`` and a CPU-time budget; when either is
-  exhausted the greedy fallback is returned instead and the result is reported
-  as inexact.
+  is bounded by ``max_exact_nodes`` and a work-unit budget
+  (``max_expansions`` branch-and-bound expansions); when either is exhausted
+  the greedy fallback is returned instead and the result is reported as
+  inexact. The budget is counted in expansions, never wall-clock or CPU
+  time (MKT-1393): a clock-measured fallback flips equal-cost selections
+  run-to-run with host load, scheduler ticks, and clock granularity, so the
+  fallback switch must be a deterministic function of the island alone.
 * :func:`_greedy` - the deterministic single-payment heuristic: start from the
   tree selection, then repeatedly re-price e-node choices with the shared
   e-classes' costs amortised, keep the best acyclic selection seen. It refuses
@@ -62,18 +66,15 @@ the DAG solver.
 
 The Rust engine implements the same algorithm in ``extract_dag.rs`` and is
 authoritative when the compiled extension is active; it receives exactly the
-island built here (candidate sets, costs, children, roots) so a completed exact
-search selects the same e-nodes. The native solver measures its fallback budget
-with a wall clock while this reference measures CPU time, so under host load
-the native search can fall back to the deterministic greedy heuristic earlier;
-that result is reported as inexact and may differ from the reference selection.
+island built here (candidate sets, costs, children, roots) and the same
+work-unit budget, so both engines select the same e-nodes on every island —
+completed exact searches and budget fallbacks alike (MKT-1393).
 """
 
 from __future__ import annotations
 
 import math
 import struct
-import time
 from collections import deque
 from dataclasses import dataclass
 from typing import Any, Callable, Protocol, Sequence
@@ -92,15 +93,17 @@ TIE_EPS = 1e-12
 # from spending its whole budget before falling back.
 MAX_EXACT_NODES = 500
 
-# CPU-time budget for one island (seconds). Measured with ``process_time``-style
-# thread CPU time, matching the MKT-201 benchmark gate: wall time would let a
-# co-scheduled process turn an exact solve into a fallback.
-EXACT_BUDGET_SECONDS = 0.020
-
-# Deterministic work cap for the exact search, independent of the clock. It is
-# the primary exactness/fallback switch; the time budget is a safety valve for
-# a host that is much slower than the calibration host. Both are reported.
-MAX_EXACT_EXPANSIONS = 250_000
+# Deterministic work budget for the exact search of one island, counted in
+# branch-and-bound expansions (MKT-1393). This is the only exactness/fallback
+# switch besides the ``max_exact_nodes`` size gate: the count is a pure
+# function of the island, so the same island selects the same e-nodes on
+# every host, run, and load level. A zero budget falls back to greedy
+# immediately; a budget of one evaluates only the root relaxation. The count
+# actually spent is reported on :class:`Solution`. Calibrated on the suite:
+# every exact close measured needs at most ~1.5k expansions, so 8192 keeps
+# >5x headroom while bounding the pure-Python worst-case island (a search
+# that never closes) to seconds instead of minutes.
+MAX_EXACT_EXPANSIONS = 8192
 
 
 class _ClassView(Protocol):
@@ -176,7 +179,7 @@ class Solution:
 
 
 CostFn = Callable[[ENode, Any], float]
-Solver = Callable[[Island, float, int], Solution]
+Solver = Callable[[Island, int, int], Solution]
 
 
 # ---------------------------------------------------------------------------
@@ -656,10 +659,7 @@ def _branch_and_bound(
     island: Island,
     incumbent: list[int | None],
     incumbent_total: float,
-    deadline: float,
     max_expansions: int,
-    *,
-    zero_budget: bool = False,
 ) -> tuple[list[int | None] | None, float, bool, int, float]:
     """Exact single-payment search with Lagrangian-relaxation bounding.
 
@@ -1012,9 +1012,6 @@ def _branch_and_bound(
         nonlocal cost, frontier_lower, undecided, best_total, best_selection
         nonlocal expansions, timed_out, root_bound
         expansions += 1
-        if expansions > max_expansions:
-            timed_out = True
-            return
         if undecided == 0:
             frontier_lower = 0.0
         fast_lower = (
@@ -1022,9 +1019,12 @@ def _branch_and_bound(
         )
         if expansions == 1:
             root_bound = fast_lower
-        if zero_budget:
-            # A zero budget means greedy immediately (documented contract):
-            # there is no budget to evaluate even the root relaxation.
+        # The budget is counted in expansions (MKT-1393) and checked at every
+        # expansion, root included: a zero budget falls back to greedy
+        # immediately (the documented contract, with the fast root bound
+        # still reported), and a pathologically large search stops exactly
+        # at the cap. The count depends only on the island, never on a clock.
+        if expansions > max_expansions:
             timed_out = True
             return
         if fast_lower >= best_total - TIE_EPS:
@@ -1038,17 +1038,6 @@ def _branch_and_bound(
         if expansions == 1:
             root_bound = lower
         if lower >= best_total - TIE_EPS:
-            return
-        # The budget gates EXPANSIONS, never the root relaxation: the root
-        # Lagrangian bound is deterministic, decisive, and O(nodes + edges),
-        # so it must run before any fallback is considered — on a slower host
-        # the setup may have consumed the budget, but the root bound still
-        # closes these islands exactly. From the second expansion on, the
-        # deadline is checked EVERY expansion: the Lagrangian evaluation is
-        # ~50x costlier than the old depth-1 bound, and a 256-expansion
-        # cadence let a 20 ms budget overshoot to 500 ms.
-        if expansions > 1 and time.process_time() > deadline:
-            timed_out = True
             return
         owner = choose_class(eff_cost)
         if owner < 0:  # pragma: no cover - undecided > 0 guarantees a class
@@ -1206,8 +1195,8 @@ def _root_lower_bound(island: Island) -> float:
 
 def _solve_single(
     island: Island,
-    budget_seconds: float,
     max_exact_nodes: int,
+    max_expansions: int,
 ) -> Solution:
     """Solve one connected island: tree fast path, exact DAG, greedy fallback."""
     tree_selection, _ = _tree_extract(island)
@@ -1245,14 +1234,11 @@ def _solve_single(
     else:
         incumbent, incumbent_total = tree_selection, tree_total
 
-    deadline = time.process_time() + max(0.0, budget_seconds)
     selection, total, exact, expansions, root_bound = _branch_and_bound(
         island,
         incumbent,
         incumbent_total,
-        deadline,
-        MAX_EXACT_EXPANSIONS,
-        zero_budget=budget_seconds <= 0.0,
+        max_expansions,
     )
     if selection is None:
         projected = _project(island, incumbent)
@@ -1278,8 +1264,8 @@ def _solve_single(
 
 def solve_island(
     island: Island,
-    budget_seconds: float = EXACT_BUDGET_SECONDS,
     max_exact_nodes: int = MAX_EXACT_NODES,
+    max_expansions: int = MAX_EXACT_EXPANSIONS,
 ) -> Solution:
     """Solve an island: split it into independent components, then solve each.
 
@@ -1292,7 +1278,7 @@ def solve_island(
         return Solution((), "tree", True, 0.0, 0.0, 0.0)
     components = _components(island)
     if len(components) <= 1:
-        return _solve_single(island, budget_seconds, max_exact_nodes)
+        return _solve_single(island, max_exact_nodes, max_expansions)
 
     combined: list[int | None] = [None] * island.num_classes
     expansions = 0
@@ -1308,7 +1294,7 @@ def solve_island(
             # Skip it in both engines so a disconnected class can never turn a
             # proven result into a reported fallback or change the mode.
             continue
-        solution = _solve_single(sub, budget_seconds, max_exact_nodes)
+        solution = _solve_single(sub, max_exact_nodes, max_expansions)
         for local_owner, node_index in enumerate(solution.selection):
             combined[classes[local_owner]] = (
                 None if node_index is None else origin[node_index]
@@ -1429,15 +1415,15 @@ def extract_best(
     roots: Sequence[int] | None = None,
     *,
     solver: Solver | None = None,
-    budget_seconds: float = EXACT_BUDGET_SECONDS,
     max_exact_nodes: int = MAX_EXACT_NODES,
+    max_expansions: int = MAX_EXACT_EXPANSIONS,
 ) -> dict[int, tuple[float, ENode]]:
     """Extract the minimum-cost acyclic DAG for ``roots`` (see module docstring)."""
     island = build_island(graph, node_cost_fn, roots)
     if not island.nodes:
         return {}
     engine = solve_island if solver is None else solver
-    solution = engine(island, budget_seconds, max_exact_nodes)
+    solution = engine(island, max_exact_nodes, max_expansions)
     return annotation(island, solution.selection)
 
 
@@ -1447,8 +1433,8 @@ def extract_best_with_stats(
     roots: Sequence[int] | None = None,
     *,
     solver: Solver | None = None,
-    budget_seconds: float = EXACT_BUDGET_SECONDS,
     max_exact_nodes: int = MAX_EXACT_NODES,
+    max_expansions: int = MAX_EXACT_EXPANSIONS,
 ) -> tuple[dict[int, tuple[float, ENode]], Solution]:
     """Like :func:`extract_best`, also returning the solver's provenance.
 
@@ -1459,12 +1445,11 @@ def extract_best_with_stats(
     if not island.nodes:
         return {}, Solution((), "tree", True, 0.0, 0.0, 0.0)
     engine = solve_island if solver is None else solver
-    solution = engine(island, budget_seconds, max_exact_nodes)
+    solution = engine(island, max_exact_nodes, max_expansions)
     return annotation(island, solution.selection), solution
 
 
 __all__ = [
-    "EXACT_BUDGET_SECONDS",
     "Island",
     "MAX_EXACT_NODES",
     "MAX_EXACT_EXPANSIONS",

@@ -17,6 +17,23 @@ All notable changes to Markat are documented here. This project follows
   through the same `_sink_conflict_reason` the splicer uses and emits the
   identical decline event once per deduped reason per island, splicing
   nothing; triggering islands keep the splice-path decline unchanged.
+- MKT-1393: deterministic extraction budget — the exact/greedy fallback
+  switch in both e-graph engines now counts branch-and-bound expansions
+  (``max_expansions``, default 8,192 per component), never wall-clock or
+  CPU time. The previous 20 ms clock budget (process time in Python, wall
+  clock in Rust) let a loaded host demote an exact search to the greedy
+  incumbent mid-search, flipping equal-cost selections run-to-run: on
+  Windows CI the chunk-projection island intermittently kept its ``chunk``
+  node because the exact slice selection (9 expansions) was discarded when
+  the budget expired at expansion 4. ``budget_seconds`` /
+  ``EXACT_BUDGET_SECONDS`` are removed from the Python API, the Rust
+  solver, and the ``extract_dag`` FFI (now ``max_expansions``); a zero
+  budget still falls back to greedy immediately and a budget of one still
+  evaluates only the root relaxation, so both documented contracts hold in
+  work units. The island driver's e-class union loop now also iterates in
+  explicit ascending class-id order. Proven by a forced-expiry repro of
+  the chunk test (greedy fallback, ``chunk`` survives pre-fix) and pinned
+  by ``test_expansion_budget_switches_selection_deterministically``.
 
 ### Added
 - MKT-1383 slice 1 (GH #333, EPIC 14 MKT-1401/1403-lite): symbolic monomial
