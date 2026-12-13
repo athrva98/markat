@@ -421,6 +421,50 @@ def _tensor_const_bounds(value: Any) -> tuple[float, float, bool] | None:
         return None
 
 
+def _snapshot_input_tainted(node: fx.Node, modules: dict[str, nn.Module]) -> bool:
+    """True when ``node``'s input alias-component reaches a non-algebraic consumer.
+
+    The component is every node sharing storage with the materializer's
+    input: its alias ancestors (the shared backward walk
+    ``_alias_source_nodes`` in ``markat.robotics.loop_hoister``) plus every
+    view reachable forward from any of those ancestors through
+    alias-preserving ops -- the shared ``_ALIAS_PRESERVING_NODE_NAMES`` set
+    and short-name resolver from the same module (imported lazily: it
+    imports this one transitively, so a module-level import would cycle).
+    Any non-algebraic consumer of any component member -- an in-place op on
+    a view, an opaque observer, or the graph output -- taints the input
+    (MKT-1365): folding the materializer to its input would re-read storage
+    that consumer may have mutated after the snapshot point, whether the
+    consumer sits on the input itself, on a descendant view, or on a
+    sibling view of a shared ancestor.
+    """
+    if not node.args or not isinstance(node.args[0], fx.Node):
+        return False
+    from markat.robotics.loop_hoister import (
+        _ALIAS_PRESERVING_NODE_NAMES,
+        _alias_source_nodes,
+        _node_target_name,
+    )
+
+    component = _alias_source_nodes(node.args[0], modules)
+    stack = list(component)
+    while stack:
+        current = stack.pop()
+        for user in current.users:
+            if user in component:
+                continue
+            if user.op in ("call_function", "call_method") and (
+                _node_target_name(user.target) in _ALIAS_PRESERVING_NODE_NAMES
+            ):
+                component.add(user)
+                stack.append(user)
+    for member in component:
+        for user in member.users:
+            if user is not node and not _is_algebraic_node(user, modules):
+                return True
+    return False
+
+
 def _is_load_bearing_contiguous(node: fx.Node, modules: dict[str, nn.Module]) -> bool:
     """True when ``node`` is a ``contiguous`` call an opaque consumer observes.
 
@@ -433,10 +477,20 @@ def _is_load_bearing_contiguous(node: fx.Node, modules: dict[str, nn.Module]) ->
     reading raw pointers or calling ``.view`` -- observes the input's memory
     layout, so the materialization is load-bearing and the node must never be
     lifted into the e-graph, where it would be folded away (MKT-210).
+
+    The input edge is guarded transitively too (MKT-1365, the same helper
+    as clone's snapshot guard): when the input is non-contiguous,
+    ``contiguous`` materializes a snapshot copy, and a non-algebraic
+    consumer of any tensor sharing the input's storage may mutate that
+    storage after the snapshot point. The gate carries no stride metadata,
+    so it cannot tell the copy case from the identity
+    (already-contiguous) case and declines conservatively in both.
     """
     descriptor = lookup_op(node, modules if node.op == "call_module" else None)
     if descriptor is None or descriptor.name != "contiguous":
         return False
+    if _snapshot_input_tainted(node, modules):
+        return True
     return any(not _is_algebraic_node(user, modules) for user in node.users)
 
 
@@ -465,19 +519,20 @@ def _is_load_bearing_clone(node: fx.Node, modules: dict[str, nn.Module]) -> bool
     outright, and contiguous-format clones under layout ops are re-emitted
     by the canonical reshape/permute chain extraction chooses.
 
-    The input edge is guarded too: a clone is a snapshot, so when the
-    cloned tensor itself also feeds a non-algebraic consumer, that
-    consumer may mutate (or simply observe) the storage the clone copied,
-    and folding the clone to the input would re-read whatever storage
-    state the spliced consumer lands on. Such clones decline.
+    The input edge is guarded too, transitively (MKT-1365): a clone is a
+    snapshot, so when any tensor sharing storage with the cloned tensor --
+    the input itself, a view of it, or a sibling view of a shared ancestor
+    -- also feeds a non-algebraic consumer, that consumer may mutate (or
+    simply observe) the storage the clone copied, and folding the clone to
+    the input would re-read whatever storage state the spliced consumer
+    lands on. Such clones decline; the direct-sibling cases decline exactly
+    as before.
     """
     descriptor = lookup_op(node, modules if node.op == "call_module" else None)
     if descriptor is None or descriptor.name != "clone":
         return False
-    if node.args and isinstance(node.args[0], fx.Node):
-        for sibling in node.args[0].users:
-            if sibling is not node and not _is_algebraic_node(sibling, modules):
-                return True
+    if _snapshot_input_tainted(node, modules):
+        return True
     for user in node.users:
         if not _is_algebraic_node(user, modules):
             return True

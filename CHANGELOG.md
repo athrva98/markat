@@ -39,6 +39,28 @@ All notable changes to Markat are documented here. This project follows
   134.123 dB FX / 135.562 dB ORT, boundary 9 -> 4 tensors (3 constants
   promoted), bundle ORT rollout 142.006 dB, zero ScatterND in the
   exported step graph.
+- MKT-1365: transitive snapshot guard for the clone/contiguous load-bearing
+  gates. ``_is_load_bearing_clone``'s snapshot edge was direct-only: a clone
+  whose input fed an algebraic view (reshape/permute/select/split+getitem)
+  that in turn fed an in-place op passed the gate, folded to the input, and
+  its spliced consumer could then read post-mutation storage. The new shared
+  ``pass_runner._snapshot_input_tainted`` helper computes the input's full
+  alias component -- ancestors through the loop hoister's
+  ``_alias_source_nodes`` backward walk plus forward alias-preserving
+  descendants of every ancestor (the shared
+  ``_ALIAS_PRESERVING_NODE_NAMES`` set, imported lazily to avoid the
+  loop-hoister -> specializer -> pass-runner import cycle) -- and declines
+  the materializer when any component member feeds a non-algebraic consumer;
+  direct-sibling behavior is unchanged. The contiguous gate gains the same
+  helper (one-line reuse): a non-contiguous input makes ``contiguous``
+  materialize the same snapshot copy, and the gate carries no stride
+  metadata to distinguish that case from the identity. Both bypasses were
+  reproduced end to end pre-fix (``redundant_clone`` /
+  ``redundant_contiguous`` firing, outputs diverging by the mutation) and
+  decline post-fix with the copy retained and values exact in both engines.
+  Census parity: on the decomposed 3-layer TransformerEncoder fixture the
+  gate flags 0 of 9 clones and 0 of 6 contiguous nodes before and after, and
+  the optimization corpus is unchanged (111 passed).
 - MKT-1357: transpose ``size()``-arg dim resolution in the e-graph lift
   (extends MKT-1351 from reshape/view to transpose). Census on FX-traced
   fixtures (both engines): ``x.transpose(0, x.size(0))``,
