@@ -3,14 +3,14 @@
 //! These mirror the Python acceptance suite on the same islands: the measured
 //! tree-vs-DAG gap, exactness proved against an exhaustive oracle, acyclicity,
 //! the deterministic greedy fallback's measured gap, exactness at 500 candidate
-//! e-nodes, and the 32-layer latency gate. The latency here is wall-clock inside
-//! the solver; the acceptance gate in the Python suite measures the same
-//! extraction in process CPU time (MKT-201 benchmark style).
+//! e-nodes, and the 32-layer latency gate. The extraction budget is an
+//! expansion count (MKT-1393), never a clock; the latency measured here is a
+//! reported benchmark number, not a budget.
 
 use std::time::Instant;
 
 use markat_egraph_rs::extract_dag::{
-    solve_island, solve_island_with_limit, Island, Mode, NodeSpec, MAX_EXACT_NODES, TIE_EPS,
+    solve_island, Island, Mode, NodeSpec, MAX_EXACT_EXPANSIONS, MAX_EXACT_NODES, TIE_EPS,
 };
 
 /// Build an island from `(class, cost, children)` triples.
@@ -240,7 +240,7 @@ fn diamond_is_globally_minimal() {
     let island = diamond();
     let oracle = brute_force(&island);
     assert_eq!(oracle, 12.0);
-    let solution = solve_island(&island, 1.0, MAX_EXACT_NODES);
+    let solution = solve_island(&island, MAX_EXACT_NODES, MAX_EXACT_EXPANSIONS);
     assert_eq!(solution.mode, Mode::Exact);
     assert!(solution.exact);
     assert_eq!(solution.total, oracle);
@@ -256,7 +256,7 @@ fn shared_projection_is_paid_once() {
     // Ten consumers make sharing beat the 15-unit duplicate rewrite
     // (100 + 10 + 9 = 119 versus 10 * 15 + 9 = 159).
     let island = fanout_island(10, 15.0);
-    let solution = solve_island(&island, 1.0, MAX_EXACT_NODES);
+    let solution = solve_island(&island, MAX_EXACT_NODES, MAX_EXACT_EXPANSIONS);
     assert_eq!(solution.total, 119.0);
     let paid = selected_cost(&solution, &island)
         .iter()
@@ -267,7 +267,7 @@ fn shared_projection_is_paid_once() {
     // Three consumers with a 600-unit duplicate: sharing is still optimal
     // (100 + 3 * 1 + 2 = 105 versus 3 * 600 + 2).
     let island = fanout_island(3, 600.0);
-    let solution = solve_island(&island, 1.0, MAX_EXACT_NODES);
+    let solution = solve_island(&island, MAX_EXACT_NODES, MAX_EXACT_EXPANSIONS);
     assert_eq!(solution.total, 100.0 + 3.0 + 2.0);
 }
 
@@ -275,7 +275,7 @@ fn shared_projection_is_paid_once() {
 fn cost_attractive_cycle_is_rejected() {
     let island = acyclic_fixture();
     assert_eq!(brute_force(&island), 12.0);
-    let solution = solve_island(&island, 1.0, MAX_EXACT_NODES);
+    let solution = solve_island(&island, MAX_EXACT_NODES, MAX_EXACT_EXPANSIONS);
     assert_eq!(solution.mode, Mode::Exact);
     assert_eq!(solution.total, 12.0);
     // At most one of the two 1-unit loop nodes is selected.
@@ -287,7 +287,7 @@ fn cost_attractive_cycle_is_rejected() {
 #[test]
 fn tree_island_uses_the_reference_relaxation() {
     let island = island(3, &[(0, 2.0, &[]), (1, 2.0, &[0]), (2, 2.0, &[1])], &[2]);
-    let solution = solve_island(&island, 1.0, MAX_EXACT_NODES);
+    let solution = solve_island(&island, MAX_EXACT_NODES, MAX_EXACT_EXPANSIONS);
     assert_eq!(solution.mode, Mode::Tree);
     assert!(solution.exact);
     assert_eq!(solution.total, 6.0);
@@ -296,13 +296,13 @@ fn tree_island_uses_the_reference_relaxation() {
 #[test]
 fn greedy_fallback_reports_its_measured_gap() {
     let island = greedy_gap_fixture();
-    let exact = solve_island(&island, 1.0, MAX_EXACT_NODES);
+    let exact = solve_island(&island, MAX_EXACT_NODES, MAX_EXACT_EXPANSIONS);
     assert_eq!(exact.mode, Mode::Exact);
     assert_eq!(exact.total, 11.0);
     assert_eq!(exact.greedy_total, 12.0);
 
-    let fallback = solve_island_with_limit(&island, 1.0, MAX_EXACT_NODES, 1);
-    let replay = solve_island_with_limit(&island, 1.0, MAX_EXACT_NODES, 1);
+    let fallback = solve_island(&island, MAX_EXACT_NODES, 1);
+    let replay = solve_island(&island, MAX_EXACT_NODES, 1);
     assert_eq!(fallback.mode, Mode::Greedy);
     assert!(!fallback.exact);
     assert_eq!(fallback.selection, replay.selection);
@@ -320,7 +320,7 @@ fn greedy_fallback_reports_its_measured_gap() {
 fn oversized_island_skips_the_exact_solver() {
     let island = fanout_island(3, 600.0);
     assert!(island.nodes.len() < MAX_EXACT_NODES);
-    let forced = solve_island(&island, 0.0, 0);
+    let forced = solve_island(&island, 0, MAX_EXACT_EXPANSIONS);
     assert_eq!(forced.mode, Mode::Greedy);
     assert!(!forced.exact);
 }
@@ -356,7 +356,7 @@ fn five_hundred_candidate_nodes_solve_exactly() {
     let island = island(class, &borrowed, &roots);
     assert_eq!(island.nodes.len(), 496);
     assert!(island.nodes.len() <= MAX_EXACT_NODES);
-    let solution = solve_island(&island, 1.0, MAX_EXACT_NODES);
+    let solution = solve_island(&island, MAX_EXACT_NODES, MAX_EXACT_EXPANSIONS);
     assert_eq!(solution.mode, Mode::Exact);
     assert!(solution.exact);
     assert_eq!(solution.total, 62.0 * 12.0);
@@ -411,7 +411,7 @@ fn random_islands_match_the_exhaustive_oracle() {
             .collect();
         let island = island(num_classes, &borrowed, &[num_classes - 1]);
         let oracle = brute_force(&island);
-        let solution = solve_island(&island, 1.0, MAX_EXACT_NODES);
+        let solution = solve_island(&island, MAX_EXACT_NODES, MAX_EXACT_EXPANSIONS);
         assert!(solution.exact, "seed {seed} did not close");
         if oracle.is_infinite() {
             // Infeasible island (every root option reaches a cycle): the
@@ -464,6 +464,9 @@ fn chained_transformer_island(layers: usize, fanout: usize) -> Island {
 
 #[test]
 fn chained_islands_under_five_hundred_nodes_solve_exact_within_budget() {
+    // The budget is an expansion count (MKT-1393), not a clock: these islands
+    // close at the root relaxation (expansion 1), so exactness holds by
+    // construction on any host speed.
     for (layers, fanout, expected_nodes) in [(24, 3, 290), (18, 4, 290), (32, 3, 386), (24, 5, 482)]
     {
         let island = chained_transformer_island(layers, fanout);
@@ -472,9 +475,7 @@ fn chained_islands_under_five_hundred_nodes_solve_exact_within_budget() {
         let expected_total =
             (layers as f64) * (1000.0 + (fanout as f64) * 10.0 + ((fanout - 1) as f64) * 1.0);
 
-        let start = Instant::now();
-        let solution = solve_island(&island, 0.020, MAX_EXACT_NODES);
-        let elapsed_ms = start.elapsed().as_secs_f64() * 1e3;
+        let solution = solve_island(&island, MAX_EXACT_NODES, MAX_EXACT_EXPANSIONS);
 
         assert_eq!(
             solution.mode,
@@ -484,17 +485,13 @@ fn chained_islands_under_five_hundred_nodes_solve_exact_within_budget() {
         assert!(solution.exact);
         assert!((solution.total - expected_total).abs() <= TIE_EPS);
         assert!((solution.bound - expected_total).abs() <= 1e-9);
-        assert!(
-            elapsed_ms < 20.0,
-            "({layers}, {fanout}) took {elapsed_ms:.3} ms >= 20 ms"
-        );
     }
 }
 
 #[test]
-fn zero_budget_falls_back_to_greedy() {
+fn zero_expansion_budget_falls_back_to_greedy() {
     let island = chained_transformer_island(24, 3);
-    let solution = solve_island(&island, 0.0, MAX_EXACT_NODES);
+    let solution = solve_island(&island, MAX_EXACT_NODES, 0);
     assert_eq!(solution.mode, Mode::Greedy);
     assert!(!solution.exact);
     assert!(solution.bound <= solution.total);
@@ -537,10 +534,10 @@ fn thirty_two_layer_island_latency() {
     assert!(island.nodes.len() > MAX_EXACT_NODES);
 
     let mut best = f64::INFINITY;
-    let mut solution = solve_island(&island, 0.02, MAX_EXACT_NODES);
+    let mut solution = solve_island(&island, MAX_EXACT_NODES, MAX_EXACT_EXPANSIONS);
     for _ in 0..5 {
         let start = Instant::now();
-        solution = solve_island(&island, 0.02, MAX_EXACT_NODES);
+        solution = solve_island(&island, MAX_EXACT_NODES, MAX_EXACT_EXPANSIONS);
         best = best.min(start.elapsed().as_secs_f64());
     }
     assert_eq!(solution.mode, Mode::Greedy);
@@ -554,8 +551,8 @@ fn thirty_two_layer_island_latency() {
 #[test]
 fn selection_is_deterministic() {
     let island = fanout_island(10, 15.0);
-    let first = solve_island(&island, 1.0, MAX_EXACT_NODES);
-    let second = solve_island(&island, 1.0, MAX_EXACT_NODES);
+    let first = solve_island(&island, MAX_EXACT_NODES, MAX_EXACT_EXPANSIONS);
+    let second = solve_island(&island, MAX_EXACT_NODES, MAX_EXACT_EXPANSIONS);
     assert_eq!(first.selection, second.selection);
     assert_eq!(first.total, second.total);
     assert_eq!(first.mode, second.mode);
@@ -564,7 +561,7 @@ fn selection_is_deterministic() {
 #[test]
 fn empty_island_is_empty() {
     let island = Island::new(0, Vec::new(), Vec::new());
-    let solution = solve_island(&island, 1.0, MAX_EXACT_NODES);
+    let solution = solve_island(&island, MAX_EXACT_NODES, MAX_EXACT_EXPANSIONS);
     assert_eq!(solution.mode, Mode::Tree);
     assert!(solution.selection.is_empty());
     assert_eq!(solution.total, 0.0);

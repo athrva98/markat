@@ -167,10 +167,18 @@ def test_sdpa_adjacent_layout_chain_simplifies(monkeypatch, engine) -> None:
     sdpa = _sdpa_nodes(gm)
     assert len(sdpa) == 1
     # The below-SDPA transpose involution is gone: q reaches SDPA through the
-    # single head transpose over the reshape (shape still (1, 2, 3, 4)).
+    # single head layout op over the reshape (shape still (1, 2, 3, 4)). The
+    # merged dev splice emits the canonical layout form (permute), where the
+    # pre-merge island emitted the raw transpose -- either spelling proves
+    # the involution pair collapsed to one layout op.
     q_arg = sdpa[0].args[0]
     assert q_arg.op == "call_function"
-    assert q_arg.target in (torch.transpose, torch.ops.aten.transpose.int)
+    assert q_arg.target in (
+        torch.transpose,
+        torch.ops.aten.transpose.int,
+        torch.permute,
+        torch.ops.aten.permute.default,
+    ) or str(q_arg.target).endswith("permute")
     assert tuple(q_arg.meta.get("markat_shape") or ()) == (1, 2, 3, 4)
     # Scale/mask fidelity: the emitted call keeps the census spelling's attrs.
     assert "scale" in sdpa[0].kwargs or len(sdpa[0].args) >= 4

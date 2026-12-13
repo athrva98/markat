@@ -10,6 +10,8 @@ import math
 import os
 from typing import Any, Callable
 
+import sympy
+
 from markat.egraph.core import (
     ClassMeta,
     EGraph,
@@ -20,7 +22,7 @@ from markat.egraph.core import (
     RewriteRule,
     freeze_match,
 )
-from markat.egraph.slots import Layout, concrete_shape
+from markat.egraph.slots import Layout, SymDim, concrete_shape, symbolic_shape
 
 # Layout e-nodes the slot map composes. ``transpose``/``permute`` reorder axes;
 # the rest only move axis boundaries. ``t`` lowers to ``transpose`` at lift time.
@@ -50,6 +52,31 @@ def slot_algebra_enabled() -> bool:
 
 def _concrete(eg: Any, cid: int) -> tuple[int, ...] | None:
     return concrete_shape(eg.classes[eg.find(cid)].meta.shape)
+
+
+def _symbolic(eg: Any, cid: int) -> tuple[int | SymDim, ...] | None:
+    """Canonical monomial shape of a class (MKT-1383), or ``None``.
+
+    Unlike :func:`_concrete`, symbolic extents (``sympy`` symbols and
+    monomials, ``SymInt`` values, plain strings) canonicalise to
+    :class:`SymDim` factors instead of disabling the layout algebra.
+    Non-monomial extents still decline.
+    """
+    return symbolic_shape(eg.classes[eg.find(cid)].meta.shape)
+
+
+def _meta_shape(shape: tuple[int | SymDim, ...]) -> tuple[Any, ...]:
+    """Class-meta spelling of a layout shape: monomials become ``sympy``."""
+    out: list[Any] = []
+    for dim in shape:
+        if isinstance(dim, SymDim):
+            expr: Any = sympy.Integer(dim.coeff)
+            for name, exponent in dim.factors:
+                expr = expr * sympy.Symbol(name) ** exponent
+            out.append(expr)
+        else:
+            out.append(dim)
+    return tuple(out)
 
 
 def apply_layout_node(layout: Layout, node: ENode) -> Layout | None:
@@ -89,8 +116,11 @@ def class_layout(eg: Any, cid: int, _visiting: set[int] | None = None) -> tuple[
     slot identities and its layout is the identity. A class that contains a
     canonical ``layout`` e-node reports that value; otherwise the first raw
     layout e-node whose composition succeeds is composed onto its child's
-    layout. Classes with symbolic or unknown shapes -- and cyclic references --
-    are not representable and return ``None``.
+    layout. Classes with non-monomial or unknown shapes -- and cyclic
+    references -- are not representable and return ``None``. Monomial
+    symbolic shapes (MKT-1383) are representable: the slot algebra operates
+    on their named factors and declines only where a needed equality is not
+    provable from those factors.
 
     Node order and scan order are the engine's insertion order on both sides, so
     the two engines consume the same first successful representation.
@@ -99,7 +129,7 @@ def class_layout(eg: Any, cid: int, _visiting: set[int] | None = None) -> tuple[
     root = eg.find(cid)
     if root in visiting:
         return None
-    shape = _concrete(eg, root)
+    shape = _symbolic(eg, root)
     if shape is None:
         return None
     visiting.add(root)
@@ -112,7 +142,7 @@ def class_layout(eg: Any, cid: int, _visiting: set[int] | None = None) -> tuple[
             if layout is None or layout.shape != shape:
                 continue
             base = eg.find(node.args[0])
-            if _concrete(eg, base) != layout.base_shape:
+            if _symbolic(eg, base) != layout.base_shape:
                 continue
             return base, layout
         for node in class_nodes:
@@ -139,12 +169,12 @@ def canonical_slot_class(eg: Any, base: int, layout: Layout) -> int | None:
     with the same effect therefore hashcons onto the same node.
     """
     base_meta = eg.classes[eg.find(base)].meta
-    if concrete_shape(base_meta.shape) != layout.base_shape:
+    if symbolic_shape(base_meta.shape) != layout.base_shape:
         return None
     if layout.is_identity():
         return eg.find(base)
     meta = ClassMeta(
-        shape=layout.shape,
+        shape=_meta_shape(layout.shape),
         dtype=base_meta.dtype,
         is_const=base_meta.is_const,
         # A layout only reorders/resizes axes: the element multiset (and
@@ -271,7 +301,7 @@ def _apply_layout_pushdown(
         if not binary:
             main_meta = eg.classes[eg.find(main)].meta
             meta = ClassMeta(
-                shape=moved.shape,
+                shape=_meta_shape(moved.shape),
                 dtype=main_meta.dtype,
                 is_const=main_meta.is_const,
             )
@@ -279,13 +309,13 @@ def _apply_layout_pushdown(
         adjusted = _adjusted_broadcast(eg, other, moved)
         if adjusted is None:
             continue
-        if _infer_broadcast_shape(moved.shape, _concrete(eg, adjusted)) != moved.shape:
+        if _infer_broadcast_shape(moved.shape, _symbolic(eg, adjusted)) != moved.shape:
             continue
         main_meta = eg.classes[eg.find(main)].meta
         other_meta = eg.classes[eg.find(other)].meta
         args = (moved_cid, adjusted) if main_first else (adjusted, moved_cid)
         meta = ClassMeta(
-            shape=moved.shape,
+            shape=_meta_shape(moved.shape),
             dtype=main_meta.dtype,
             is_const=bool(main_meta.is_const and other_meta.is_const),
         )
@@ -1519,6 +1549,198 @@ def _conv1x1_to_matmul(eg: Any, cid: int, subst: dict[str, int], biased: bool) -
 
 
 
+def _matmul_dtypes_proven(eg: Any, cid: int, cids: tuple[int, ...]) -> bool:
+    """Whether every operand class and the result class share one known dtype.
+
+    The MKT-1377 spanning rules decline on unknown or mixed dtype tags: the
+    meta must prove the file's operands are one matmul dtype family before a
+    reassociation may be added (the MKT-1368 extraction guard stays the
+    second line of defence and is untouched).
+    """
+    tags = {_known_dtype_tag(eg.classes[eg.find(c)].meta.dtype) for c in (cid, *cids)}
+    return len(tags) == 1 and "" not in tags
+
+
+def _last_two_swap_perm(rank: int) -> tuple[int, ...]:
+    return tuple(range(rank - 2)) + (rank - 1, rank - 2)
+
+
+def _is_last_two_swap_layout(node: ENode, layout_op: str, rank: int) -> bool:
+    """Whether a ``transpose``/``permute`` node swaps exactly the last two axes."""
+    if rank < 2 or len(node.args) != 1:
+        return False
+    if layout_op == "transpose":
+        if len(node.attrs) != 2:
+            return False
+        d0, d1 = node.attrs
+        if (
+            isinstance(d0, bool)
+            or isinstance(d1, bool)
+            or not isinstance(d0, int)
+            or not isinstance(d1, int)
+        ):
+            return False
+        return {d0 % rank, d1 % rank} == {rank - 2, rank - 1}
+    if layout_op == "permute":
+        if len(node.attrs) != 1 or not isinstance(node.attrs[0], (tuple, list)):
+            return False
+        dims = tuple(node.attrs[0])
+        if any(isinstance(d, bool) or not isinstance(d, int) for d in dims):
+            return False
+        return dims == _last_two_swap_perm(rank)
+    return False
+
+
+def _layout_matmul_node(
+    eg: Any, operand: int, meta: ClassMeta, shape: tuple[int, ...], layout_op: str, rank: int
+) -> int:
+    if layout_op == "transpose":
+        attrs: tuple[Any, ...] = (rank - 2, rank - 1)
+    else:
+        attrs = (_last_two_swap_perm(rank),)
+    return eg.add(
+        ENode(layout_op, (operand,), attrs),
+        ClassMeta(shape=shape, dtype=meta.dtype, is_const=meta.is_const),
+    )
+
+
+def _permute_matmul_duality(eg: Any, cid: int, subst: dict[str, int]) -> int | None:
+    """``permute(A @ B, last-two-swap) -> permute(B) @ permute(A)`` (MKT-1377).
+
+    The permute spelling of the transpose-of-product pushdown: the attention
+    ``K^T``/scores idioms spell the swap as ``permute(..., (0, 2, 1))``-style
+    literal tuples, which the transpose-spelling duality never matches.
+    Guards mirror that rule and additionally require one proven dtype:
+    concrete equal-rank operands, exactly equal batch prefixes, matching
+    contraction, the exact literal last-two-swap permutation (negative or
+    batch-swapping spellings decline), and the exact permuted result shape.
+    """
+    x, y = eg.find(subst["x"]), eg.find(subst["y"])
+    for node in eg.classes[cid].nodes:
+        if node.op != "permute" or len(node.args) != 1:
+            continue
+        if _first_matmul(eg, eg.find(node.args[0]), x, y) is None:
+            continue
+        sx = _concrete(eg, x)
+        sy = _concrete(eg, y)
+        if sx is None or sy is None or len(sx) < 2 or len(sx) != len(sy):
+            continue
+        if not _is_last_two_swap_layout(node, "permute", len(sx)):
+            continue
+        if sx[:-2] != sy[:-2] or sx[-1] != sy[-2]:
+            continue
+        if _concrete(eg, cid) != sx[:-2] + (sy[-1], sx[-2]):
+            continue
+        if not _matmul_dtypes_proven(eg, cid, (x, y)):
+            continue
+        mx, my = eg.classes[x].meta, eg.classes[y].meta
+        perm = _last_two_swap_perm(len(sx))
+        py = _layout_matmul_node(eg, y, my, sy[:-2] + (sy[-1], sy[-2]), "permute", len(sx))
+        px = _layout_matmul_node(eg, x, mx, sx[:-2] + (sx[-1], sx[-2]), "permute", len(sx))
+        return eg.add(ENode("matmul", (py, px)), eg.classes[cid].meta)
+    return None
+
+
+def _matmul_layout_assoc(
+    eg: Any, cid: int, subst: dict[str, int], layout_op: str, right: bool
+) -> int | None:
+    """Associativity spanning a transpose/permute of an inner product (MKT-1377).
+
+    Right: ``layout(X @ Y) @ Z -> layout(Y) @ (layout(X) @ Z)``.
+    Left: ``X @ layout(Y @ Z) -> (X @ layout(Z)) @ layout(Y)``.
+    ``layout`` is a last-two-axes transpose or the exact literal permute
+    spelling of that swap. Guards: concrete shapes, one rank and one exact
+    batch prefix across all three operands (no broadcasting is guessed),
+    both contraction axes matching, the exact reassociated result shape on
+    the matched class, one proven dtype across operands and result, and the
+    MKT-1364 synthesized-intermediate const-bounds refusal for the new
+    inner product. The layout node is tied to the matched inner matmul, so a
+    class holding several layout spellings cannot fire on the wrong pair.
+    """
+    x, y, z = eg.find(subst["x"]), eg.find(subst["y"]), eg.find(subst["z"])
+    sx, sy, sz = _concrete(eg, x), _concrete(eg, y), _concrete(eg, z)
+    if sx is None or sy is None or sz is None:
+        return None
+    if len(sx) < 2 or len(sy) != len(sx) or len(sz) != len(sx):
+        return None
+    if sx[:-2] != sy[:-2] or sy[:-2] != sz[:-2]:
+        return None
+    batch = sx[:-2]
+    if right:
+        if sx[-1] != sy[-2] or sx[-2] != sz[-2]:
+            return None
+        if _concrete(eg, cid) != batch + (sy[-1], sz[-1]):
+            return None
+        inner_pair = (x, y)
+    else:
+        if sy[-1] != sz[-2] or sz[-1] != sx[-1]:
+            return None
+        if _concrete(eg, cid) != batch + (sx[-2], sy[-2]):
+            return None
+        inner_pair = (y, z)
+    if not _matmul_dtypes_proven(eg, cid, (x, y, z)):
+        return None
+    rank = len(sx)
+    matched = False
+    for outer in eg.classes[cid].nodes:
+        if outer.op != "matmul" or len(outer.args) != 2:
+            continue
+        if right:
+            if eg.find(outer.args[1]) != z:
+                continue
+            layout_root = eg.find(outer.args[0])
+        else:
+            if eg.find(outer.args[0]) != x:
+                continue
+            layout_root = eg.find(outer.args[1])
+        for layout_node in eg.classes[layout_root].nodes:
+            if layout_node.op != layout_op or len(layout_node.args) != 1:
+                continue
+            if not _is_last_two_swap_layout(layout_node, layout_op, rank):
+                continue
+            if _first_matmul(eg, eg.find(layout_node.args[0]), *inner_pair) is None:
+                continue
+            matched = True
+            break
+        if matched:
+            break
+    if not matched:
+        return None
+    mx, my, mz = eg.classes[x].meta, eg.classes[y].meta, eg.classes[z].meta
+    cid_meta = eg.classes[cid].meta
+    if right:
+        bounds = _matmul_const_bounds(mx, mz, sx[-2])
+        if _matmul_intermediate_refused(bounds, _const_float_tag(cid_meta.dtype, mx.dtype)):
+            return None
+        lx = _layout_matmul_node(eg, x, mx, batch + (sx[-1], sx[-2]), layout_op, rank)
+        inner = eg.add(
+            ENode("matmul", (lx, z)),
+            ClassMeta(
+                shape=batch + (sx[-1], sz[-1]),
+                dtype=mx.dtype,
+                is_const=mx.is_const and mz.is_const,
+                const_bounds=bounds,
+            ),
+        )
+        ly = _layout_matmul_node(eg, y, my, batch + (sy[-1], sy[-2]), layout_op, rank)
+        return eg.add(ENode("matmul", (ly, inner)), cid_meta)
+    bounds = _matmul_const_bounds(mx, mz, sx[-1])
+    if _matmul_intermediate_refused(bounds, _const_float_tag(cid_meta.dtype, mx.dtype)):
+        return None
+    lz = _layout_matmul_node(eg, z, mz, batch + (sz[-1], sz[-2]), layout_op, rank)
+    inner = eg.add(
+        ENode("matmul", (x, lz)),
+        ClassMeta(
+            shape=batch + (sx[-2], sz[-2]),
+            dtype=mx.dtype,
+            is_const=mx.is_const and mz.is_const,
+            const_bounds=bounds,
+        ),
+    )
+    ly = _layout_matmul_node(eg, y, my, batch + (sy[-1], sy[-2]), layout_op, rank)
+    return eg.add(ENode("matmul", (inner, ly)), cid_meta)
+
+
 # Identity of the apply wrapper created by :func:`_frozen`. The bridge uses it
 # to decide whether a rule is the canonical standard rule: a caller can keep a
 # standard rule's name and pattern while supplying a different ``apply_fn``, and
@@ -2443,6 +2665,64 @@ def build_standard_rules() -> list[RewriteRule]:
             name="transpose_matmul_duality",
             lhs=PatOp("transpose", (PatOp("matmul", (X, Y)),)),
             apply_fn=_transpose_matmul_duality,
+        )
+    )
+
+    # 9b. Transpose/permute-operand matmul associativity (MKT-1377). A
+    # transposed *operand* never blocked the bare assoc rules above (the
+    # operand class binds as an ordinary variable); the separator was a
+    # transpose/permute of an inner *product* between two matmuls, in the
+    # permute spelling the duality above cannot match. The permute duality
+    # is the pushdown twin; the four spanning rules reassociate across the
+    # layout-of-product in one step. Deliberately no pullout rule
+    # (``matmul(transpose(X), Y) -> transpose(...)``): it matches every
+    # functional-Linear lift on the real graph and buys no associativity
+    # the spanning rules do not already provide.
+    rules.append(
+        RewriteRule(
+            name="permute_matmul_duality",
+            lhs=PatOp("permute", (PatOp("matmul", (X, Y)),)),
+            apply_fn=_permute_matmul_duality,
+        )
+    )
+    rules.append(
+        RewriteRule(
+            name="matmul_transpose_assoc_right",
+            lhs=PatOp(
+                "matmul",
+                (PatOp("transpose", (PatOp("matmul", (X, Y)),)), Z),
+            ),
+            apply_fn=lambda eg, cid, s: _matmul_layout_assoc(eg, cid, s, "transpose", True),
+        )
+    )
+    rules.append(
+        RewriteRule(
+            name="matmul_transpose_assoc_left",
+            lhs=PatOp(
+                "matmul",
+                (X, PatOp("transpose", (PatOp("matmul", (Y, Z)),))),
+            ),
+            apply_fn=lambda eg, cid, s: _matmul_layout_assoc(eg, cid, s, "transpose", False),
+        )
+    )
+    rules.append(
+        RewriteRule(
+            name="matmul_permute_assoc_right",
+            lhs=PatOp(
+                "matmul",
+                (PatOp("permute", (PatOp("matmul", (X, Y)),)), Z),
+            ),
+            apply_fn=lambda eg, cid, s: _matmul_layout_assoc(eg, cid, s, "permute", True),
+        )
+    )
+    rules.append(
+        RewriteRule(
+            name="matmul_permute_assoc_left",
+            lhs=PatOp(
+                "matmul",
+                (X, PatOp("permute", (PatOp("matmul", (Y, Z)),))),
+            ),
+            apply_fn=lambda eg, cid, s: _matmul_layout_assoc(eg, cid, s, "permute", False),
         )
     )
 

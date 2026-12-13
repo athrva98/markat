@@ -182,7 +182,13 @@ class EGraphEngine:
         classes: dict[int, _ClassView] = {}
         for entry in self._graph.snapshot():
             cid, shape, dtype_tag, is_const, scalar_val = entry[:5]
-            bounds_max, bounds_min_nonzero, bounds_has_zero, raw_nodes = entry[5:]
+            (
+                bounds_max,
+                bounds_min_nonzero,
+                bounds_has_zero,
+                conflict,
+                raw_nodes,
+            ) = entry[5:]
             meta = ClassMeta(
                 shape=self._shape_from_tags(shape),
                 dtype=None if dtype_tag is None else self._dtypes.get(dtype_tag, dtype_tag),
@@ -191,6 +197,7 @@ class EGraphEngine:
                 const_bounds=None
                 if bounds_max is None
                 else (bounds_max, bounds_min_nonzero, bounds_has_zero),
+                conflict=conflict,
             )
             nodes: dict[ENode, None] = {}
             for op, args, attrs in raw_nodes:
@@ -267,6 +274,7 @@ class EGraphEngine:
             bounds[0] if bounds is not None else None,
             bounds[1] if bounds is not None else None,
             bounds[2] if bounds is not None else None,
+            meta.conflict if meta is not None else None,
         )
         canonical = ENode(node.op, canonical_args, node.attrs)
         existing = self._classes.get(cid)
@@ -287,6 +295,7 @@ class EGraphEngine:
             is_const=meta.is_const if meta is not None else False,
             scalar_val=meta.scalar_val if meta is not None else None,
             const_bounds=bounds,
+            conflict=meta.conflict if meta is not None else None,
         )
         if canonical.args and canonical.op != "var":
             if all(self._classes[self.find(arg)].meta.is_const for arg in canonical.args):
@@ -461,7 +470,7 @@ class EGraphEngine:
         self,
         node_cost_fn: Any,
         roots: Any = None,
-        budget_seconds: float | None = None,
+        max_expansions: int | None = None,
     ) -> dict[int, tuple[float, ENode]]:
         """Extract the minimum-cost acyclic DAG (MKT-203).
 
@@ -470,21 +479,17 @@ class EGraphEngine:
         is computed by the native single-payment solver, which is authoritative
         when the extension is active. Annotation is shared with the reference
         engine and the tree fast path is mirrored; both engines run the same
-        deterministic algorithm over the same island, so a completed exact
-        search selects the same e-nodes. ``budget_seconds=None`` keeps the
-        product default; tests pin an explicit budget so a loaded host can
-        never starve the exact search into the greedy fallback (MKT-217). The
-        native solver's fallback budget is wall-clock while the reference uses
-        process CPU time, so under host load the native search can fall back to
-        the deterministic greedy heuristic earlier and report
-        ``mode="greedy"``/``exact=False``; that result is valid but can differ
-        from the reference selection.
+        deterministic algorithm over the same island under the same work-unit
+        budget (MKT-1393), so exact searches and budget fallbacks select the
+        same e-nodes in both engines. ``max_expansions=None`` keeps the
+        product default; the fallback switch counts expansions, never time,
+        so host load cannot starve the exact search into the greedy fallback.
         """
-        from markat.egraph.extract import EXACT_BUDGET_SECONDS, Solution, extract_best
+        from markat.egraph.extract import MAX_EXACT_EXPANSIONS, Solution, extract_best
 
         self._ensure_synced()
 
-        def solver(island: Any, budget: float, max_exact_nodes: int) -> Solution:
+        def solver(island: Any, max_exact_nodes: int, expansions_cap: int) -> Solution:
             selection, mode, exact, total, bound, greedy_total = self._rs.extract_dag(
                 island.num_classes,
                 [node.owner for node in island.nodes],
@@ -493,7 +498,7 @@ class EGraphEngine:
                 [list(node.refs) for node in island.nodes],
                 list(island.roots),
                 max_exact_nodes,
-                budget,
+                expansions_cap,
             )
             return Solution(
                 tuple(selection), mode, bool(exact), total, bound, greedy_total,
@@ -508,7 +513,7 @@ class EGraphEngine:
             node_cost_fn,
             roots,
             solver=solver,
-            budget_seconds=EXACT_BUDGET_SECONDS if budget_seconds is None else budget_seconds,
+            max_expansions=MAX_EXACT_EXPANSIONS if max_expansions is None else max_expansions,
         )
 
 

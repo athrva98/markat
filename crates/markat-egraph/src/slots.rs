@@ -34,13 +34,18 @@
 //!
 //! # Modelled class (scope)
 //!
-//! The algebra is total on the class `C` in which every root axis's blocks are
-//! contiguous in the flat sequence and keep their relative order under a
-//! reordering. `C` contains every `unsqueeze`/`squeeze`, every non-empty
-//! `flatten`, the `unflatten`/`reshape` operations whose boundaries align with
-//! whole blocks or split a single block, and a `permute`/`transpose` only when
-//! the new flat order keeps every root axis's own blocks in their original
-//! relative order.
+//! The algebra is total on the class in which every root axis's blocks keep
+//! their relative order in the flat sequence ([`Layout::permute`] enforces
+//! this by comparing original flat indices) and multiply to that root axis's
+//! extent (`build` enforces this per root axis). A root axis's blocks may
+//! *straddle* other root axes' blocks — the MHA head-split
+//! `[B, S, D=H*Dh] -> reshape(B, S, H, Dh) -> transpose(1, 2)` pattern, whose
+//! flat blocks are `[B, H, S, Dh]`, is representable — as long as the split
+//! parts of one axis are never reordered relative to each other. The class
+//! contains every `unsqueeze`/`squeeze`, every non-empty `flatten`, the
+//! `unflatten`/`reshape` operations whose boundaries align with whole blocks
+//! or split a single block, and a `permute`/`transpose` only when the new flat
+//! order keeps every root axis's own blocks in their original relative order.
 //!
 //! That last restriction is a soundness requirement. A split base axis owns
 //! several blocks; permuting them apart changes the index map, but when the
@@ -50,14 +55,269 @@
 //! flat index in the new order and returns `None` unless every root axis's
 //! blocks are increasing.
 //!
-//! An operation that would leave `C` — permuting apart the parts of a split
-//! base axis, crossing two base axes' digits, or a `flatten` whose `start_dim`
-//! is after its `end_dim` (PyTorch raises there) — returns `None`; the rewrite
-//! engines then keep the un-composed e-node for that step. See
-//! `src/markat/egraph/slots.py` for the reasoning; the two implementations are
-//! line-for-line equivalent.
+//! An operation that would leave the modelled class — permuting apart the
+//! parts of a split base axis, a regrouping boundary that cuts through a
+//! block it cannot split exactly, or a `flatten` whose `start_dim` is after
+//! its `end_dim` (PyTorch raises there) — returns `None`; the rewrite engines
+//! then keep the un-composed e-node for that step.
+//! [`Layout::decline_diagnostic`] reports the exact reason validation declined
+//! a candidate value.
+//!
+//! # Symbolic extents (MKT-1383 slice 1)
+//!
+//! Extents are *monomials*: a concrete positive integer ([`SymDim::Int`]) or
+//! [`SymDim::Mono`] `coeff * prod(symbol ** exp)` over named symbols.
+//! Concrete extents stay plain integers everywhere (serialised attrs are
+//! byte-identical to the pre-symbolic form). Non-monomial extents (adds,
+//! floor divisions, rationals) are not representable and decline. Every
+//! equality the algebra needs — group radix products, per-root-axis products,
+//! `-1` reshape inference, split boundaries — is decided by exact monomial
+//! equality or exact monomial division ([`SymDim::exact_divide`]). A split
+//! records its factorisation by construction: splitting a root extent `D`
+//! into blocks `H` and `Dh` is accepted exactly when `H * Dh == D` as
+//! monomials. When the facts do not prove an equality the operation returns
+//! `None` instead of guessing.
+//!
+//! See `src/markat/egraph/slots.py` for the reasoning; the two implementations
+//! are line-for-line equivalent.
 
 use crate::egraph::{Attr, Dim};
+use std::fmt;
+
+/// A single extent: a concrete integer or a symbolic monomial
+/// `coeff * prod(symbol ** exp)`.
+///
+/// Canonical instances have `coeff >= 1`, factors sorted by symbol name with
+/// exponents `>= 1`, and at least one factor; a factor-free monomial
+/// canonicalises to [`SymDim::Int`], so a stored layout extent is either an
+/// [`SymDim::Int`] or a factor-bearing [`SymDim::Mono`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum SymDim {
+    /// A concrete integer extent.
+    Int(i64),
+    /// A symbolic monomial extent.
+    Mono {
+        /// Positive integer coefficient.
+        coeff: i64,
+        /// `(symbol, exponent)` factors sorted by symbol, exponents `>= 1`.
+        factors: Vec<(String, u32)>,
+    },
+}
+
+fn valid_symbol_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() || first == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+impl SymDim {
+    /// Build a canonical extent from a coefficient and `(symbol, exp)` factors.
+    ///
+    /// Returns `None` for a non-positive coefficient or an invalid symbol.
+    pub fn from_mono(coeff: i64, factors: Vec<(String, u32)>) -> Option<Self> {
+        if coeff <= 0 {
+            return None;
+        }
+        let mut merged: Vec<(String, u32)> = Vec::new();
+        for (name, exponent) in factors {
+            if !valid_symbol_name(&name) {
+                return None;
+            }
+            if exponent == 0 {
+                continue;
+            }
+            match merged.iter_mut().find(|(n, _)| *n == name) {
+                Some((_, exp)) => *exp += exponent,
+                None => merged.push((name, exponent)),
+            }
+        }
+        merged.sort_by(|a, b| a.0.cmp(&b.0));
+        if merged.is_empty() {
+            Some(SymDim::Int(coeff))
+        } else {
+            Some(SymDim::Mono {
+                coeff,
+                factors: merged,
+            })
+        }
+    }
+
+    /// Parse monomial text (`"B"`, `"12*B*S"`, `"B**2"`) into a canonical extent.
+    pub fn parse(text: &str) -> Option<Self> {
+        let cleaned: String = text
+            .trim()
+            .replace("**", "^")
+            .chars()
+            .filter(|c| *c != ' ')
+            .collect();
+        if cleaned.is_empty() {
+            return None;
+        }
+        let mut coeff: i64 = 1;
+        let mut factors: Vec<(String, u32)> = Vec::new();
+        for token in cleaned.split('*') {
+            if token.is_empty() {
+                return None;
+            }
+            if let Some((name, exponent_text)) = token.split_once('^') {
+                if !valid_symbol_name(name)
+                    || exponent_text.is_empty()
+                    || !exponent_text.chars().all(|c| c.is_ascii_digit())
+                {
+                    return None;
+                }
+                let exponent: u32 = exponent_text.parse().ok()?;
+                if exponent > 0 {
+                    factors.push((name.to_string(), exponent));
+                }
+            } else if token.chars().all(|c| c.is_ascii_digit()) {
+                let value: i64 = token.parse().ok()?;
+                coeff = coeff.checked_mul(value)?;
+            } else if valid_symbol_name(token) {
+                factors.push((token.to_string(), 1));
+            } else {
+                return None;
+            }
+        }
+        SymDim::from_mono(coeff, factors)
+    }
+
+    /// The `egraph::Dim` spelling of this extent.
+    pub fn to_dim(&self) -> Dim {
+        match self {
+            SymDim::Int(value) => Dim::Int(*value),
+            SymDim::Mono { .. } => Dim::Other(self.to_string()),
+        }
+    }
+
+    /// The `egraph::Dim` spelling, when this extent is a symbolic monomial.
+    pub fn from_dim(dim: &Dim) -> Option<Self> {
+        match dim {
+            Dim::Int(value) => Some(SymDim::Int(*value)),
+            Dim::Other(text) => SymDim::parse(text),
+        }
+    }
+
+    /// The concrete integer value, when this extent is concrete.
+    pub fn concrete(&self) -> Option<i64> {
+        match self {
+            SymDim::Int(value) => Some(*value),
+            SymDim::Mono { .. } => None,
+        }
+    }
+
+    /// Whether this extent is provably the unit extent one.
+    pub fn is_unit(&self) -> bool {
+        matches!(self, SymDim::Int(1))
+            || matches!(self, SymDim::Mono { coeff: 1, factors } if factors.is_empty())
+    }
+
+    fn coeff_factors(&self) -> (i64, &[(String, u32)]) {
+        match self {
+            SymDim::Int(value) => (*value, &[]),
+            SymDim::Mono { coeff, factors } => (*coeff, factors),
+        }
+    }
+
+    /// Exact monomial product, or `None` on overflow / a negative factor.
+    pub fn mul(&self, other: &Self) -> Option<Self> {
+        let (coeff_a, factors_a) = self.coeff_factors();
+        let (coeff_b, factors_b) = other.coeff_factors();
+        if coeff_a < 0 || coeff_b < 0 {
+            return None;
+        }
+        if coeff_a == 0 || coeff_b == 0 {
+            return Some(SymDim::Int(0));
+        }
+        let coeff = coeff_a.checked_mul(coeff_b)?;
+        let mut factors: Vec<(String, u32)> = factors_a.to_vec();
+        for (name, exponent) in factors_b {
+            match factors.iter_mut().find(|(n, _)| n == name) {
+                Some((_, exp)) => *exp += *exponent,
+                None => factors.push((name.clone(), *exponent)),
+            }
+        }
+        SymDim::from_mono(coeff, factors)
+    }
+
+    /// Exact monomial quotient `self / denominator`, or `None` when unprovable.
+    pub fn exact_divide(&self, denominator: &Self) -> Option<Self> {
+        let (num_coeff, num_factors) = self.coeff_factors();
+        let (den_coeff, den_factors) = denominator.coeff_factors();
+        if den_coeff <= 0 || num_coeff < 0 || num_coeff % den_coeff != 0 {
+            return None;
+        }
+        let mut remaining: Vec<(String, u32)> = num_factors.to_vec();
+        for (name, exponent) in den_factors {
+            match remaining.iter_mut().find(|(n, _)| n == name) {
+                Some((_, exp)) if *exp >= *exponent => *exp -= *exponent,
+                _ => return None,
+            }
+        }
+        SymDim::from_mono(num_coeff / den_coeff, remaining)
+    }
+}
+
+impl fmt::Display for SymDim {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SymDim::Int(value) => write!(f, "{value}"),
+            SymDim::Mono { coeff, factors } => {
+                let mut parts: Vec<String> = Vec::new();
+                if *coeff != 1 || factors.is_empty() {
+                    parts.push(coeff.to_string());
+                }
+                for (name, exponent) in factors {
+                    if *exponent == 1 {
+                        parts.push(name.clone());
+                    } else {
+                        parts.push(format!("{name}**{exponent}"));
+                    }
+                }
+                write!(f, "{}", parts.join("*"))
+            }
+        }
+    }
+}
+
+impl From<i64> for SymDim {
+    fn from(value: i64) -> Self {
+        SymDim::Int(value)
+    }
+}
+
+/// Exact monomial product of extents; `None` when any is unusable or overflows.
+///
+/// A zero factor makes the product zero (mirroring the reference), a negative
+/// factor declines.
+pub fn dim_product(dims: &[SymDim]) -> Option<SymDim> {
+    let mut total = SymDim::Int(1);
+    let mut seen_zero = false;
+    for dim in dims {
+        match dim {
+            SymDim::Int(value) if *value < 0 => return None,
+            SymDim::Mono { coeff, .. } if *coeff < 0 => return None,
+            SymDim::Int(0) => seen_zero = true,
+            _ => {}
+        }
+        if matches!(dim, SymDim::Mono { coeff: 0, .. }) {
+            seen_zero = true;
+            continue;
+        }
+        if seen_zero {
+            continue;
+        }
+        total = total.mul(dim)?;
+    }
+    if seen_zero {
+        Some(SymDim::Int(0))
+    } else {
+        Some(total)
+    }
+}
 
 /// One mixed-radix digit block of a root axis.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -65,16 +325,16 @@ pub struct Block {
     /// Root axis this block belongs to.
     pub base: usize,
     /// Radix (number of distinct coordinates) of the block.
-    pub extent: i64,
+    pub extent: SymDim,
 }
 
 /// Canonical axis layout relative to the root tensor's axes.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Layout {
     /// Extents of the current logical axes.
-    pub shape: Vec<i64>,
+    pub shape: Vec<SymDim>,
     /// Extents of the root tensor's axes.
-    pub base_shape: Vec<i64>,
+    pub base_shape: Vec<SymDim>,
     /// Flat digit sequence in output iteration order.
     pub blocks: Vec<Block>,
     /// Number of consecutive blocks owned by each current axis.
@@ -94,27 +354,44 @@ pub fn concrete_shape(shape: &Option<Vec<Dim>>) -> Option<Vec<i64>> {
     Some(out)
 }
 
-fn product(values: &[i64]) -> i64 {
-    let mut total: i64 = 1;
-    for value in values {
-        total *= *value;
+/// Return `shape` as canonical monomial extents, or `None` when any extent is
+/// not a representable monomial.
+pub fn symbolic_shape(shape: &Option<Vec<Dim>>) -> Option<Vec<SymDim>> {
+    let dims = shape.as_ref()?;
+    dims.iter().map(SymDim::from_dim).collect()
+}
+
+fn dim_to_attr(dim: &SymDim) -> Attr {
+    match dim {
+        SymDim::Int(value) => Attr::Int(*value),
+        SymDim::Mono { .. } => Attr::Str(dim.to_string()),
     }
-    total
+}
+
+fn attr_to_dim(attr: &Attr) -> Option<SymDim> {
+    match attr {
+        Attr::Int(value) => Some(SymDim::Int(*value)),
+        Attr::Str(text) => SymDim::parse(text),
+        _ => None,
+    }
 }
 
 impl Layout {
-    /// Identity layout of a root tensor with concrete `shape`.
-    pub fn identity(shape: &[i64]) -> Option<Self> {
-        if shape.iter().any(|dim| *dim <= 0) {
+    /// Identity layout of a root tensor with monomial `shape`.
+    pub fn identity(shape: &[SymDim]) -> Option<Self> {
+        if shape
+            .iter()
+            .any(|dim| matches!(dim, SymDim::Int(value) if *value <= 0))
+        {
             return None;
         }
         let mut blocks = Vec::new();
         let mut groups = Vec::with_capacity(shape.len());
         for (index, dim) in shape.iter().enumerate() {
-            if *dim > 1 {
+            if !dim.is_unit() {
                 blocks.push(Block {
                     base: index,
-                    extent: *dim,
+                    extent: dim.clone(),
                 });
                 groups.push(1);
             } else {
@@ -129,21 +406,49 @@ impl Layout {
         })
     }
 
-    /// Normalise and validate a layout, returning `None` when invalid.
-    pub fn build(
-        shape: Vec<i64>,
-        base_shape: Vec<i64>,
+    fn build_checked(
+        shape: Vec<SymDim>,
+        base_shape: Vec<SymDim>,
         blocks: Vec<Block>,
         groups: Vec<usize>,
-    ) -> Option<Self> {
-        if shape.iter().any(|dim| *dim < 0) || base_shape.iter().any(|dim| *dim <= 0) {
-            return None;
+    ) -> (Option<Self>, Option<String>) {
+        if shape
+            .iter()
+            .any(|dim| matches!(dim, SymDim::Int(value) if *value < 0))
+        {
+            return (None, Some("negative shape extent".to_string()));
+        }
+        if shape.iter().any(|dim| matches!(dim, SymDim::Int(0))) {
+            return (
+                None,
+                Some("zero shape extent is not representable".to_string()),
+            );
+        }
+        if base_shape
+            .iter()
+            .any(|dim| matches!(dim, SymDim::Int(value) if *value <= 0))
+        {
+            return (None, Some("non-positive base extent".to_string()));
         }
         if groups.len() != shape.len() {
-            return None;
+            return (
+                None,
+                Some(format!(
+                    "group count {} does not match rank {}",
+                    groups.len(),
+                    shape.len()
+                )),
+            );
         }
         if groups.iter().sum::<usize>() != blocks.len() {
-            return None;
+            return (
+                None,
+                Some(format!(
+                    "groups sum to {} blocks, got {}",
+                    groups.iter().sum::<usize>(),
+                    blocks.len()
+                )),
+            );
         }
 
         // Canonicalise: merge adjacent same-base blocks inside each group, then
@@ -154,18 +459,26 @@ impl Layout {
         for count in &groups {
             let mut group: Vec<Block> = Vec::new();
             for block in &blocks[position..position + count] {
-                if block.extent <= 0 {
-                    return None;
+                if matches!(block.extent, SymDim::Int(value) if value <= 0)
+                    || matches!(block.extent, SymDim::Mono { coeff, .. } if coeff <= 0)
+                {
+                    return (
+                        None,
+                        Some(format!("non-positive block extent {}", block.extent)),
+                    );
                 }
                 match group.last_mut() {
                     Some(last) if last.base == block.base => {
-                        last.extent *= block.extent;
+                        let Some(merged) = last.extent.mul(&block.extent) else {
+                            return (None, Some("block extent product overflow".to_string()));
+                        };
+                        last.extent = merged;
                     }
                     _ => group.push(block.clone()),
                 }
             }
             position += count;
-            group.retain(|block| block.extent != 1);
+            group.retain(|block| !block.extent.is_unit());
             merged_groups.push(group.len());
             merged_blocks.extend(group);
         }
@@ -174,45 +487,91 @@ impl Layout {
         position = 0;
         for (extent, count) in shape.iter().zip(merged_groups.iter()) {
             let group = &merged_blocks[position..position + count];
-            let radix: Vec<i64> = group.iter().map(|block| block.extent).collect();
-            if product(&radix) != *extent {
-                return None;
+            let extents: Vec<SymDim> = group.iter().map(|block| block.extent.clone()).collect();
+            let product = dim_product(&extents);
+            if product.as_ref() != Some(extent) {
+                return (
+                    None,
+                    Some(format!(
+                        "group radix product {} does not equal extent {}",
+                        product
+                            .as_ref()
+                            .map(|dim| dim.to_string())
+                            .unwrap_or_else(|| "None".to_string()),
+                        extent
+                    )),
+                );
             }
             position += count;
         }
 
-        // Every root axis's blocks must be contiguous, in root order, and their
-        // radixes must multiply to its extent. Unit root axes own no blocks.
-        let mut seen = vec![false; base_shape.len()];
-        let mut index = 0usize;
-        while index < merged_blocks.len() {
-            let base = merged_blocks[index].base;
-            if base >= base_shape.len() || seen[base] || base_shape[base] <= 1 {
-                return None;
-            }
-            let mut run = 1usize;
-            let mut radix = merged_blocks[index].extent;
-            while index + run < merged_blocks.len() && merged_blocks[index + run].base == base {
-                radix *= merged_blocks[index + run].extent;
-                run += 1;
-            }
-            if radix != base_shape[base] {
-                return None;
-            }
-            seen[base] = true;
-            index += run;
-        }
+        // Every root axis's blocks must multiply to its extent. Blocks of one
+        // root axis may straddle other root axes (the head-split pattern), so
+        // contiguity is NOT required; the per-axis product is the provable
+        // factorisation fact. Relative order inside one axis is a producer
+        // invariant enforced by Layout::permute's origin check.
         for (base, extent) in base_shape.iter().enumerate() {
-            if (*extent > 1) != seen[base] {
-                return None;
+            let extents: Vec<SymDim> = merged_blocks
+                .iter()
+                .filter(|block| block.base == base)
+                .map(|block| block.extent.clone())
+                .collect();
+            let product = dim_product(&extents);
+            if product.as_ref() != Some(extent) {
+                return (
+                    None,
+                    Some(format!(
+                        "root axis {base} blocks multiply to {}, not its extent {extent}",
+                        product
+                            .as_ref()
+                            .map(|dim| dim.to_string())
+                            .unwrap_or_else(|| "None".to_string())
+                    )),
+                );
             }
         }
-        Some(Self {
-            shape,
-            base_shape,
-            blocks: merged_blocks,
-            groups: merged_groups,
-        })
+        if let Some(bad) = merged_blocks
+            .iter()
+            .find(|block| block.base >= base_shape.len())
+        {
+            return (
+                None,
+                Some(format!(
+                    "block base {} out of range for rank {}",
+                    bad.base,
+                    base_shape.len()
+                )),
+            );
+        }
+        (
+            Some(Self {
+                shape,
+                base_shape,
+                blocks: merged_blocks,
+                groups: merged_groups,
+            }),
+            None,
+        )
+    }
+
+    /// Normalise and validate a layout, returning `None` when invalid.
+    pub fn build(
+        shape: Vec<SymDim>,
+        base_shape: Vec<SymDim>,
+        blocks: Vec<Block>,
+        groups: Vec<usize>,
+    ) -> Option<Self> {
+        Layout::build_checked(shape, base_shape, blocks, groups).0
+    }
+
+    /// Why [`Layout::build`] declines this value, or `None` when it accepts.
+    pub fn decline_diagnostic(
+        shape: Vec<SymDim>,
+        base_shape: Vec<SymDim>,
+        blocks: Vec<Block>,
+        groups: Vec<usize>,
+    ) -> Option<String> {
+        Layout::build_checked(shape, base_shape, blocks, groups).1
     }
 
     /// Whether this layout leaves the root tensor's axes and order intact.
@@ -233,7 +592,11 @@ impl Layout {
     /// `permutation()[i]`. A layout with unit root axes, a merge, a split, or a
     /// rank change returns `None`.
     pub fn permutation(&self) -> Option<Vec<i64>> {
-        if self.base_shape.iter().any(|extent| *extent <= 1) {
+        if self
+            .base_shape
+            .iter()
+            .any(|dim| matches!(dim, SymDim::Int(value) if *value <= 1))
+        {
             return None;
         }
         if self.blocks.len() != self.base_shape.len() || self.groups.len() != self.shape.len() {
@@ -241,11 +604,11 @@ impl Layout {
         }
         let mut permutation = Vec::with_capacity(self.groups.len());
         for (position, count) in self.groups.iter().enumerate() {
-            if *count != 1 {
+            if *count != 1 || position >= self.blocks.len() {
                 return None;
             }
             let block = &self.blocks[position];
-            if block.extent != self.base_shape[block.base] {
+            if block.base >= self.base_shape.len() || block.extent != self.base_shape[block.base] {
                 return None;
             }
             permutation.push(block.base as i64);
@@ -275,6 +638,8 @@ impl Layout {
     /// blocks relative to each other (for example a reshape that split the
     /// axis and a later transpose of the resulting halves): the block
     /// extents alone cannot distinguish that map from the unpermuted one.
+    /// Moving a whole split axis across other axes — straddling them with
+    /// its parts in their original relative order — is representable.
     pub fn permute(&self, dims: &[i64]) -> Option<Self> {
         let rank = self.shape.len();
         if dims.len() != rank {
@@ -305,7 +670,7 @@ impl Layout {
                 origin.push(start + offset);
             }
             groups.push(self.groups[position]);
-            shape.push(self.shape[position]);
+            shape.push(self.shape[position].clone());
         }
         // Reordering groups must not reorder one root axis's own blocks: that
         // would silently change the mapping instead of composing the layout.
@@ -351,7 +716,7 @@ impl Layout {
             (rank + 1 + dim) as usize
         };
         let mut shape = self.shape.clone();
-        shape.insert(position, 1);
+        shape.insert(position, SymDim::Int(1));
         let mut groups = self.groups.clone();
         groups.insert(position, 0);
         Layout::build(shape, self.base_shape.clone(), self.blocks.clone(), groups)
@@ -359,13 +724,14 @@ impl Layout {
 
     /// Remove a unit axis (PyTorch `squeeze` semantics).
     ///
-    /// `None` removes every unit axis. A named dimension that is not a unit is
-    /// a no-op in PyTorch, so it returns the unchanged layout rather than
-    /// `None`; an out-of-range dimension is rejected.
+    /// `None` removes every unit axis. A named dimension that is not a provable
+    /// unit is a no-op in PyTorch, so it returns the unchanged layout rather
+    /// than `None`; an out-of-range dimension is rejected. A symbolic extent
+    /// is never a provable unit, so it is kept.
     pub fn squeeze(&self, dim: Option<i64>) -> Option<Self> {
         let keep: Vec<usize> = match dim {
             None => (0..self.shape.len())
-                .filter(|index| self.shape[*index] != 1)
+                .filter(|index| !self.shape[*index].is_unit())
                 .collect(),
             Some(value) => {
                 let rank = self.shape.len() as i64;
@@ -373,7 +739,7 @@ impl Layout {
                     return None;
                 }
                 let position = value.rem_euclid(rank) as usize;
-                if self.shape[position] != 1 {
+                if !self.shape[position].is_unit() {
                     return Some(self.clone());
                 }
                 (0..self.shape.len())
@@ -381,7 +747,10 @@ impl Layout {
                     .collect()
             }
         };
-        let shape = keep.iter().map(|index| self.shape[*index]).collect();
+        let shape = keep
+            .iter()
+            .map(|index| self.shape[*index].clone())
+            .collect();
         let groups = keep.iter().map(|index| self.groups[*index]).collect();
         Layout::build(shape, self.base_shape.clone(), self.blocks.clone(), groups)
     }
@@ -401,7 +770,7 @@ impl Layout {
         if start > end {
             return None;
         }
-        let merged = product(&self.shape[start..=end]);
+        let merged = dim_product(&self.shape[start..=end])?;
         let mut shape = self.shape[..start].to_vec();
         shape.push(merged);
         shape.extend_from_slice(&self.shape[end + 1..]);
@@ -412,13 +781,19 @@ impl Layout {
     }
 
     /// Split one axis into `sizes` (PyTorch `unflatten` semantics).
-    pub fn unflatten(&self, dim: i64, sizes: &[i64]) -> Option<Self> {
+    pub fn unflatten(&self, dim: i64, sizes: &[SymDim]) -> Option<Self> {
         let rank = self.shape.len() as i64;
-        if dim < -rank || dim >= rank || sizes.iter().any(|size| *size < 0) {
+        if dim < -rank || dim >= rank {
+            return None;
+        }
+        if sizes
+            .iter()
+            .any(|size| matches!(size, SymDim::Int(value) if *value <= 0))
+        {
             return None;
         }
         let position = dim.rem_euclid(rank) as usize;
-        if product(sizes) != self.shape[position] {
+        if dim_product(sizes).as_ref() != Some(&self.shape[position]) {
             return None;
         }
         let starts = self.group_starts();
@@ -426,50 +801,62 @@ impl Layout {
         let count = self.groups[position];
         let mut blocks = self.blocks.clone();
         let mut pieces: Vec<usize> = Vec::with_capacity(sizes.len());
-        if count <= 1 {
-            if count == 0 {
-                if sizes.iter().any(|size| *size != 1) {
-                    return None;
-                }
-                pieces = vec![0; sizes.len()];
-            } else {
-                let block = self.blocks[start].clone();
-                let replacement: Vec<Block> = sizes
-                    .iter()
-                    .filter(|size| **size > 1)
-                    .map(|size| Block {
-                        base: block.base,
-                        extent: *size,
-                    })
-                    .collect();
-                blocks.splice(start..start + 1, replacement);
-                pieces = sizes
-                    .iter()
-                    .map(|size| if *size > 1 { 1 } else { 0 })
-                    .collect();
+        if count == 0 {
+            if sizes.iter().any(|size| !size.is_unit()) {
+                return None;
             }
+            pieces = vec![0; sizes.len()];
         } else {
-            let mut index = start;
+            // Factor refinement (MKT-1383): walk the group's blocks once,
+            // splitting a block exactly when a piece boundary falls inside
+            // it. Every split is an exact monomial division, so the pieces
+            // record their factorisation of each block. A piece that neither
+            // divides nor is divided by the remaining block tail declines.
             let end = start + count;
+            let mut index = start;
+            let mut remaining = self.blocks[index].extent.clone();
+            let mut refined: Vec<Block> = Vec::new();
             for size in sizes {
-                if *size == 1 {
+                if size.is_unit() {
                     pieces.push(0);
                     continue;
                 }
-                let piece_start = index;
-                let mut radix: i64 = 1;
-                while index < end && radix < *size {
-                    radix *= self.blocks[index].extent;
-                    index += 1;
+                let mut need = size.clone();
+                let mut piece_blocks = 0usize;
+                while !need.is_unit() {
+                    if index >= end {
+                        return None;
+                    }
+                    if let Some(whole) = need.exact_divide(&remaining) {
+                        refined.push(Block {
+                            base: self.blocks[index].base,
+                            extent: remaining.clone(),
+                        });
+                        piece_blocks += 1;
+                        need = whole;
+                        index += 1;
+                        if index < end {
+                            remaining = self.blocks[index].extent.clone();
+                        } else {
+                            remaining = SymDim::Int(1);
+                        }
+                        continue;
+                    }
+                    let rest = remaining.exact_divide(&need)?;
+                    refined.push(Block {
+                        base: self.blocks[index].base,
+                        extent: need.clone(),
+                    });
+                    piece_blocks += 1;
+                    remaining = rest;
+                    need = SymDim::Int(1);
                 }
-                if radix != *size {
-                    return None;
-                }
-                pieces.push(index - piece_start);
+                pieces.push(piece_blocks);
             }
-            if index != end {
+            if index != end || !remaining.is_unit() {
                 return None;
             }
+            blocks.splice(start..end, refined);
         }
         let mut shape = self.shape[..position].to_vec();
         shape.extend_from_slice(sizes);
@@ -480,27 +867,28 @@ impl Layout {
         Layout::build(shape, self.base_shape.clone(), blocks, groups)
     }
 
-    /// Regroup axes row-major into `target` (PyTorch `reshape`).
-    pub fn reshape(&self, target: &[i64]) -> Option<Self> {
-        let total = product(&self.shape);
-        let mut resolved: Vec<i64> = Vec::with_capacity(target.len());
+    /// Regroup axes row-major into `target` (PyTorch `reshape` semantics).
+    pub fn reshape(&self, target: &[SymDim]) -> Option<Self> {
+        let total = dim_product(&self.shape)?;
+        let mut resolved: Vec<SymDim> = Vec::with_capacity(target.len());
         let mut inferred: Option<usize> = None;
-        let mut known: i64 = 1;
+        let mut known_dims: Vec<SymDim> = Vec::new();
         for dim in target {
-            if *dim == -1 {
+            if matches!(dim, SymDim::Int(-1)) {
                 if inferred.is_some() {
                     return None;
                 }
                 inferred = Some(resolved.len());
-                resolved.push(-1);
+                resolved.push(SymDim::Int(-1));
                 continue;
             }
-            if *dim < 0 {
+            if matches!(dim, SymDim::Int(value) if *value < 0) {
                 return None;
             }
-            known *= *dim;
-            resolved.push(*dim);
+            known_dims.push(dim.clone());
+            resolved.push(dim.clone());
         }
+        let known = dim_product(&known_dims)?;
         match inferred {
             None => {
                 if known != total {
@@ -508,10 +896,7 @@ impl Layout {
                 }
             }
             Some(index) => {
-                if known == 0 || total % known != 0 {
-                    return None;
-                }
-                resolved[index] = total / known;
+                resolved[index] = total.exact_divide(&known)?;
             }
         }
         if self.shape.is_empty() {
@@ -529,12 +914,16 @@ impl Layout {
 
     /// Encode as e-node attributes (hashable and FFI-stable).
     pub fn to_attrs(&self) -> Vec<Attr> {
-        let ints =
-            |values: &[i64]| Attr::Tuple(values.iter().map(|value| Attr::Int(*value)).collect());
+        let dims = |values: &[SymDim]| Attr::Tuple(values.iter().map(dim_to_attr).collect());
         let blocks = self
             .blocks
             .iter()
-            .map(|block| Attr::Tuple(vec![Attr::Int(block.base as i64), Attr::Int(block.extent)]))
+            .map(|block| {
+                Attr::Tuple(vec![
+                    Attr::Int(block.base as i64),
+                    dim_to_attr(&block.extent),
+                ])
+            })
             .collect();
         let groups = self
             .groups
@@ -542,8 +931,8 @@ impl Layout {
             .map(|count| Attr::Int(*count as i64))
             .collect();
         vec![
-            ints(&self.shape),
-            ints(&self.base_shape),
+            dims(&self.shape),
+            dims(&self.base_shape),
             Attr::Tuple(blocks),
             Attr::Tuple(groups),
         ]
@@ -554,31 +943,38 @@ impl Layout {
         if attrs.len() != 4 {
             return None;
         }
-        let shape = attrs[0].as_int_tuple()?;
-        let base_shape = attrs[1].as_int_tuple()?;
+        let shape = match &attrs[0] {
+            Attr::Tuple(items) => items.iter().map(attr_to_dim).collect::<Option<Vec<_>>>()?,
+            _ => return None,
+        };
+        let base_shape = match &attrs[1] {
+            Attr::Tuple(items) => items.iter().map(attr_to_dim).collect::<Option<Vec<_>>>()?,
+            _ => return None,
+        };
         let raw_blocks = match &attrs[2] {
             Attr::Tuple(items) => items,
             _ => return None,
         };
         let raw_groups = attrs[3].as_int_tuple()?;
+        if raw_groups.iter().any(|value| *value < 0) {
+            return None;
+        }
         let mut blocks = Vec::with_capacity(raw_blocks.len());
         for entry in raw_blocks {
-            let values = entry.as_int_tuple()?;
-            if values.len() != 2 || values[0] < 0 {
+            let values = match entry {
+                Attr::Tuple(items) if items.len() == 2 => items,
+                _ => return None,
+            };
+            let base = values[0].as_int()?;
+            if base < 0 {
                 return None;
             }
             blocks.push(Block {
-                base: values[0] as usize,
-                extent: values[1],
+                base: base as usize,
+                extent: attr_to_dim(&values[1])?,
             });
         }
-        let mut groups = Vec::with_capacity(raw_groups.len());
-        for value in raw_groups {
-            if value < 0 {
-                return None;
-            }
-            groups.push(value as usize);
-        }
+        let groups = raw_groups.iter().map(|value| *value as usize).collect();
         Layout::build(shape, base_shape, blocks, groups)
     }
 }

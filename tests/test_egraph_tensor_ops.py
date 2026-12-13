@@ -14,7 +14,7 @@ from markat.config import HardwareProfile
 from markat.cost_model import RooflineCostModel
 from markat.egraph import _rs_bridge
 from markat.egraph.core import ClassMeta, EGraph, ENode
-from markat.egraph.extract import extract_best_with_stats
+from markat.egraph.extract import MAX_EXACT_EXPANSIONS, extract_best_with_stats
 from markat.egraph.pass_runner import _make_enode_cost_fn, _split_component_bounds
 from markat.egraph.rules import build_standard_rules
 
@@ -40,10 +40,10 @@ def _leaf(eg, name: str, shape, const: bool = False) -> int:
 
 
 def _considered_ops(eg, cost_fn, roots) -> list[str]:
-    # Pin the exact solver's budget so a loaded host can never fall back to the
-    # greedy heuristic and make the choice assertion flaky.
+    # Pin the exact solver's work-unit budget (MKT-1393) so the choice
+    # assertion can never flake into the greedy fallback under host load.
     best, solution = extract_best_with_stats(
-        eg, cost_fn, roots, budget_seconds=5.0, max_exact_nodes=10_000
+        eg, cost_fn, roots, max_exact_nodes=10_000, max_expansions=MAX_EXACT_EXPANSIONS
     )
     assert solution.exact
     return [best[cid][1].op for cid in best if cid in best]
