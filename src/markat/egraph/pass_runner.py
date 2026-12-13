@@ -1133,6 +1133,41 @@ def _emitted_node_count(
     return count
 
 
+def _sink_conflict_reason(
+    eg: EGraph,
+    selection: dict[int, tuple[float, ENode]],
+    root: int,
+) -> str | None:
+    """First dtype lattice conflict reason in an extracted subtree (MKT-1381).
+
+    Walks *selection* (a class-to-chosen-e-node extraction) from *root*
+    with a seen set, so a shared class reached through two parents is
+    visited once and the first reason encountered in stack order is
+    returned -- the splicer's decline walk, shared with the island
+    driver so both paths name the same conflict. Shape-only conflicts
+    return ``None`` (``dtype_conflict`` gates the decline; see
+    ``ClassMeta.conflict``), and a class absent from *selection*
+    contributes nothing, mirroring ``_selection_size``: the walk stays
+    silent rather than guessing past the extracted form.
+    """
+    stack = [root]
+    seen: set[int] = set()
+    while stack:
+        cur = stack.pop()
+        if cur in seen:
+            continue
+        seen.add(cur)
+        meta = eg.classes[cur].meta
+        if meta.dtype_conflict:
+            return meta.conflict
+        entry = selection.get(cur)
+        if entry is None:
+            continue
+        _, node_ = entry
+        stack.extend(eg.find(arg) for arg in node_.args)
+    return None
+
+
 def _reachable_call_count(gm: fx.GraphModule) -> int:
     """Call-op count reachable from the graph output (dead nodes excluded)."""
     output = next(node for node in gm.graph.nodes if node.op == "output")
@@ -3270,22 +3305,6 @@ def run_egraph_simplification(
             if meta_dtype is not None and norm is not None and meta_dtype != norm:
                 poisoned_classes.add(rcid)
 
-        def _sink_conflict_reason(root: int) -> str | None:
-            """First dtype lattice conflict reason in the extracted subtree."""
-            stack = [root]
-            seen: set[int] = set()
-            while stack:
-                cur = stack.pop()
-                if cur in seen:
-                    continue
-                seen.add(cur)
-                meta = eg_i.classes[cur].meta
-                if meta.dtype_conflict:
-                    return meta.conflict
-                _, node_ = post_best_i[cur]
-                stack.extend(eg_i.find(arg) for arg in node_.args)
-            return None
-
         def _sink_dtype_declined(sink: fx.Node, root: int) -> bool:
             stack = [root]
             seen: set[int] = set()
@@ -3554,7 +3573,7 @@ def run_egraph_simplification(
                 # class carrying conflicting concrete dtype claims), the
                 # diagnostic names that conflict instead of an
                 # emitted-vs-graph dtype pair, which may well agree.
-                conflict_reason = _sink_conflict_reason(sink_root)
+                conflict_reason = _sink_conflict_reason(eg_i, post_best_i, sink_root)
                 if conflict_reason is not None:
                     decline_events.append(
                         RewriteEvent(
@@ -3703,6 +3722,42 @@ def run_egraph_simplification(
         stat_enodes += int(eg_i.num_nodes)
         stat_triggered += len(triggered_rules)
         if not triggered_rules:
+            # MKT-1390: a zero-trigger island never reaches ``_splice_island``,
+            # so a dtype-poisoned sink here (a lattice-conflicted class from
+            # the lift's own hashcons merges) would keep its pre-lift form
+            # silently. Emit the class-conflict decline for it --
+            # identical fields to the splice path, one event per deduped
+            # reason per island (the first sink in graph order names it),
+            # and splice nothing. The walk runs over ``pre_best``: with zero
+            # triggered rules saturation merged and rebuilt nothing (both
+            # engines stop on the empty pending list), so the pre-saturation
+            # selection still describes this island's extracted form. No
+            # emission or dtype probe happens on this path, so the
+            # probe-exception-to-``None`` contract of ``_emitted_dtype`` is
+            # untouched, and ``target_names`` telemetry (accepted sinks
+            # only) is unaffected. Triggering islands keep the splice-path
+            # decline exactly as before.
+            seen_conflict_reasons: set[str] = set()
+            for sink in island_sinks:
+                conflict_reason = _sink_conflict_reason(
+                    eg_i, pre_best, eg_i.find(sink_cid_map[sink])
+                )
+                if conflict_reason is None or conflict_reason in seen_conflict_reasons:
+                    continue
+                seen_conflict_reasons.add(conflict_reason)
+                events_all.append(
+                    RewriteEvent(
+                        phase="algebraic_egraph",
+                        rule_name="egraph_extraction_declined_class_conflict",
+                        description=(
+                            f"Declined e-graph extraction for sink {sink.name!r}: "
+                            f"e-class metadata conflict ({conflict_reason}); "
+                            f"kept pre-lift form"
+                        ),
+                        rewrite_id=egraph_key,
+                        target_nodes=(sink.name,),
+                    )
+                )
             continue
 
         # The post artifact is the single typical-optimal extraction that

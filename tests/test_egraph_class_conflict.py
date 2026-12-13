@@ -287,6 +287,120 @@ def test_dtype_poisoned_shared_subtree_declines_once(engine, monkeypatch) -> Non
     assert "int64" in declines[0].description
 
 
+def _hand_graph_zero_trigger_shared_poisoned_sinks() -> fx.GraphModule:
+    """Zero-trigger island with two sinks over one poisoned class.
+
+    ``add``/``add_1`` are both graph outputs, so both are sinks of the
+    single island containing the duplicate-mul class, and ``add_1``
+    reaches the poisoned class twice (directly and through ``add``).
+    No standard rule fires anywhere in the island -- a lone
+    ``mul(pos, 2)`` beside ``add``\\ s over a leaf -- so the island never
+    reaches the splicer (the MKT-1390 gap, where the pre-island
+    whole-graph driver still saw the clean sibling's rule fire and
+    declined this sink through the splice guard)."""
+    graph = fx.Graph()
+
+    def _meta(node, shape, dtype):
+        node.meta["markat_shape"] = shape
+        node.meta["markat_dtype"] = dtype
+        return node
+
+    pos = _meta(graph.placeholder("pos"), (16,), torch.int64)
+    mul_int = _meta(graph.call_function(operator.mul, (pos, 2)), (16,), torch.int64)
+    _meta(graph.call_function(operator.mul, (pos, 2)), (16,), torch.float32)
+    q = _meta(graph.placeholder("q"), (16,), torch.int64)
+    a = _meta(graph.call_function(operator.add, (mul_int, q)), (16,), torch.int64)
+    b = _meta(graph.call_function(operator.add, (a, mul_int)), (16,), torch.int64)
+    graph.output((a, b))
+    return fx.GraphModule({}, graph)
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_zero_trigger_island_poisoned_sinks_decline_once(engine, monkeypatch) -> None:
+    """A dtype-poisoned sink in an island that triggers zero rules keeps
+    its pre-lift form *with* the class-conflict diagnostic (previously
+    lost at the island driver's no-trigger ``continue``): exactly one
+    event for the deduped reason, naming the first sink in graph order,
+    and the island's graph is unchanged and executes identically."""
+    _set_engine(monkeypatch, engine)
+    monkeypatch.setattr(
+        pass_runner,
+        "propagate_metadata",
+        lambda gm_, example_inputs=None, dynamic_shapes=None: gm_,
+    )
+    gm = _hand_graph_zero_trigger_shared_poisoned_sinks()
+    pos = torch.arange(16, dtype=torch.int64)
+    q = torch.ones(16, dtype=torch.int64)
+    with torch.no_grad():
+        expected = [t.clone() for t in gm(pos, q)]
+
+    events = run_egraph_simplification(
+        gm,
+        config=AlgebraicConfig(enabled=True),
+        hardware=HardwareProfile(),
+        example_inputs=None,
+    )
+
+    # Exactly one diagnostic in total: no accepted rewrite, no
+    # dtype-mismatch decline -- the lattice reason is the diagnostic.
+    assert [e.rule_name for e in events] == [
+        "egraph_extraction_declined_class_conflict"
+    ], [e.rule_name for e in events]
+    decline = events[0]
+    assert decline.target_nodes == ("add",)
+    assert "Declined e-graph extraction for sink 'add'" in decline.description
+    assert "dtype conflict" in decline.description
+    assert "torch.int64" in decline.description
+    assert "torch.float32" in decline.description
+    assert decline.description.endswith("kept pre-lift form")
+    # The island is spliced nowhere: every pre-lift call node still
+    # feeds the output exactly as built (the dead duplicate mul is the
+    # only node dead-code elimination removes), and values are exact.
+    call_names = [
+        n.name
+        for n in gm.graph.nodes
+        if n.op in ("call_function", "call_method", "call_module")
+    ]
+    assert call_names == ["mul", "add", "add_1"]
+    by_name = {n.name: n for n in gm.graph.nodes}
+    assert [a.name for a in by_name["add_1"].args] == ["add", "mul"]
+    output_args = by_name["output"].args[0]
+    assert [a.name for a in output_args] == ["add", "add_1"]
+    with torch.no_grad():
+        produced = gm(pos, q)
+    assert torch.equal(produced[0], expected[0])
+    assert torch.equal(produced[1], expected[1])
+
+
+def test_sink_conflict_reason_missing_selection_stays_silent() -> None:
+    """Boundary (selection-walk contract, as in ``_selection_size``): a
+    clean class absent from the selection yields ``None`` -- never a
+    guessed decline -- a poisoned root names its reason regardless of
+    the selection, and a shape-only conflict is not a dtype decline."""
+    eg = EGraph()
+    clean = eg.add(
+        ENode("leaf", (), ("x",)), ClassMeta(shape=(4,), dtype=torch.float32)
+    )
+    assert pass_runner._sink_conflict_reason(eg, {}, eg.find(clean)) is None
+
+    a = eg.add(ENode("leaf", (), ("fa",)), ClassMeta(dtype=torch.float32))
+    b = eg.add(ENode("leaf", (), ("ib",)), ClassMeta(dtype=torch.int64))
+    eg.merge(a, b)
+    reason = pass_runner._sink_conflict_reason(eg, {}, eg.find(a))
+    assert reason is not None
+    assert "dtype conflict" in reason
+    assert "float32" in reason and "int64" in reason
+
+    shape_a = eg.add(
+        ENode("leaf", (), ("sa",)), ClassMeta(shape=(2, 3), dtype=torch.float32)
+    )
+    shape_b = eg.add(
+        ENode("leaf", (), ("sb",)), ClassMeta(shape=(4, 3), dtype=torch.float32)
+    )
+    eg.merge(shape_a, shape_b)
+    assert pass_runner._sink_conflict_reason(eg, {}, eg.find(shape_a)) is None
+
+
 @pytest.mark.parametrize("engine", ENGINES)
 def test_shape_conflict_recorded_but_extraction_not_declined(engine, monkeypatch) -> None:
     """Boundary pin (MKT-1381 corpus evidence): a shape-only conflict is

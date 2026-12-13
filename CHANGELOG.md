@@ -6,6 +6,18 @@ All notable changes to Markat are documented here. This project follows
 
 ## [Unreleased]
 
+### Fixed
+- MKT-1390 (#339×#338 integration): a dtype-poisoned sink in a zero-trigger
+  e-graph island keeps its pre-lift form *with* its diagnostic. The
+  per-island driver continued before the splicer when an island fired no
+  rules, so the `egraph_extraction_declined_class_conflict` event (MKT-1381)
+  was lost for exactly the islands the island split (MKT-1376) separates
+  from a triggering sibling -- behaviour was already correct, the decline
+  was silent. The no-trigger branch now walks the pre-saturation selection
+  through the same `_sink_conflict_reason` the splicer uses and emits the
+  identical decline event once per deduped reason per island, splicing
+  nothing; triggering islands keep the splice-path decline unchanged.
+
 ### Added
 - MKT-1381 slice 1 (#331, stacked on #322 / MKT-1368): semilattice
   dtype/shape conflict lattice on e-class metadata. `ClassMeta` gains a
