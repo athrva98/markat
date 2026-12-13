@@ -20,6 +20,7 @@ from markat.frontend.metadata import (
     _min_optional,
     _parse_dynamic_shapes,
     _propagate_shapes_from_seeds,
+    _sigmoid_result_dtype,
     _typical_value,
     propagate_metadata,
     propagate_symbolic_shapes,
@@ -1579,3 +1580,73 @@ def test_sigmoid_dtype_stamp_follows_torch_promotion() -> None:
     )
     assert sig.meta["markat_dtype"] is torch.get_default_dtype()
     assert sig.meta["markat_shape"] == (4, 8)
+
+
+def test_seeded_sigmoid_preserves_float_and_complex_dtype() -> None:
+    """MKT-1361: the seeded sigmoid branch keeps floating/complex dtypes.
+
+    ``propagate_metadata`` stamps the example-run dtype through a
+    different path; the seed-only propagation must return the input dtype
+    itself for floating/complex inputs (and the default float for
+    integral/bool, ``None`` for unknown), never a fabricated stamp.
+    """
+    assert _sigmoid_result_dtype(torch.float16) is torch.float16
+    assert _sigmoid_result_dtype(torch.float32) is torch.float32
+    assert _sigmoid_result_dtype(torch.bfloat16) is torch.bfloat16
+    assert _sigmoid_result_dtype(torch.complex128) is torch.complex128
+    assert _sigmoid_result_dtype(torch.int64) is torch.get_default_dtype()
+    assert _sigmoid_result_dtype(torch.bool) is torch.get_default_dtype()
+    assert _sigmoid_result_dtype(None) is None
+
+    for dtype in (torch.float16, torch.complex64):
+        root = nn.Module()
+        graph = fx.Graph()
+        x = graph.placeholder("x")
+        x.meta["markat_dtype"] = dtype
+        sig = graph.call_function(torch.sigmoid, (x,))
+        graph.output(sig)
+        seeded = fx.GraphModule(root, graph)
+        _propagate_shapes_from_seeds(
+            seeded, {x: (4, 8)}, placeholder_dtype_default=False
+        )
+        assert sig.meta["markat_dtype"] is dtype
+        assert sig.meta["markat_shape"] == (4, 8)
+
+
+def test_seeded_expand_shapes_tuple_varargs_and_missing_sizes() -> None:
+    """MKT-1361: seeded expand resolves right-aligned sizes in all spellings.
+
+    The tuple spelling ``expand((8, 4))`` and the varargs spelling
+    ``expand(8, 4)`` must agree; shorter size lists keep the leading
+    input extents, longer lists pad with leading ones, ``-1`` keeps the
+    aligned extent, and a missing/non-concrete size list falls back to
+    the input shape instead of crashing.
+    """
+
+    def _seeded_expand(args: tuple, seed_shape: tuple) -> fx.Node:
+        root = nn.Module()
+        graph = fx.Graph()
+        x = graph.placeholder("x")
+        x.meta["markat_dtype"] = torch.float32
+        node = graph.call_method("expand", (x, *args))
+        graph.output(node)
+        seeded = fx.GraphModule(root, graph)
+        _propagate_shapes_from_seeds(
+            seeded, {x: seed_shape}, placeholder_dtype_default=False
+        )
+        return node
+
+    shorter_tuple = _seeded_expand(((8, 4),), (2, 3, 4))
+    assert shorter_tuple.meta["markat_shape"] == (2, 8, 4)
+    assert shorter_tuple.meta["markat_dtype"] is torch.float32
+    assert _seeded_expand((8, 4), (2, 3, 4)).meta["markat_shape"] == (2, 8, 4)
+    assert _seeded_expand(((-1, 4),), (2, 3, 4)).meta["markat_shape"] == (2, 3, 4)
+
+    longer_tuple = _seeded_expand(((2, 3, 4),), (3, 4))
+    assert longer_tuple.meta["markat_shape"] == (2, 3, 4)
+    assert _seeded_expand(((2, -1, 4),), (3, 4)).meta["markat_shape"] == (2, 3, 4)
+    assert _seeded_expand((2, -1), (3, 4)).meta["markat_shape"] == (2, 4)
+
+    # No size argument at all, and a non-concrete size: keep the input shape.
+    assert _seeded_expand((), (2, 3, 4)).meta["markat_shape"] == (2, 3, 4)
+    assert _seeded_expand((("B", 4),), (2, 3, 4)).meta["markat_shape"] == (2, 3, 4)

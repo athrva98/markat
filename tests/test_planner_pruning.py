@@ -13,17 +13,24 @@ is asserted in each scenario. No wall-clock value is asserted.
 from __future__ import annotations
 
 import math
+from typing import cast
 
+import pytest
 import torch
 import torch.fx as fx
 import torch.nn as nn
 
 from markat.calibration.profiler import CalibrationProfile, LayerActivationStats
 from markat.config import HardwareProfile, QuantizationConfig, QuantScheme
-from markat.quantization.ops import _evaluate_quantized, build_quantized_module
+from markat.quantization.ops import (
+    _calibrated_activation_grid,
+    _evaluate_quantized,
+    build_quantized_module,
+)
 from markat.quantization.planner import (
     _all_finite_bounded,
     _all_zero_bounded,
+    _analytic_output_numel,
     _CandidateEval,
     _DISTORTION_INFLATION,
     _emitted_lattice_distance,
@@ -35,6 +42,7 @@ from markat.quantization.planner import (
     _qdq_overhead_work,
     _quantized_bytes_lower_bound,
     _roofline_latency_ms,
+    _scheme_supported_on,
     _solve_multiple_choice_knapsack,
     _static_grid_distortion_lower_bound,
     _static_output_scale,
@@ -638,3 +646,466 @@ def test_guardrail_still_upgrades_to_fp32_with_static_pruned() -> None:
     # FP32 always evaluated, so the upgrade target was never starved.
     assert stats.candidate_evals >= 1
     _assert_identity(stats)
+
+
+class _WeightBiasStub(nn.Module):
+    """A weight/bias carrier that is neither Linear nor Conv2d."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.randn(4, 8))
+        self.bias = nn.Parameter(torch.randn(4))
+
+
+def test_scheme_support_and_bytes_bound_guard_returns() -> None:
+    """MKT-1361: support dispatch and byte-bound guards return exact values.
+
+    ``_evaluate_layer_candidates`` only ever passes Linear/Conv2d modules
+    and skips FP32 in its byte-bound table, so the non-module, FP32, and
+    shape-degenerate INT4 guards are pinned at the helper boundary with
+    values: unsupported modules are never supported, FP32 has no bound,
+    and a non-positive INT4 extent/group (or an unknown scheme spelling)
+    yields ``None`` (callers then do not prune on bytes) rather than a
+    fabricated bound.
+    """
+    lin = nn.Linear(8, 4)
+    conv = nn.Conv2d(3, 4, 3)
+    assert _scheme_supported_on(lin, QuantScheme.INT4_GROUPWISE) is True
+    assert _scheme_supported_on(conv, QuantScheme.FP16) is True
+    assert _scheme_supported_on(conv, QuantScheme.INT8_DYNAMIC) is False
+    assert _scheme_supported_on(conv, QuantScheme.INT4_GROUPWISE) is False
+    assert _scheme_supported_on(nn.ReLU(), QuantScheme.FP32) is False
+    assert _scheme_supported_on(nn.ReLU(), QuantScheme.FP16) is False
+
+    assert _quantized_bytes_lower_bound(lin, QuantScheme.FP32, 64) is None
+    assert _quantized_bytes_lower_bound(_WeightBiasStub(), QuantScheme.FP16, 64) is None
+    assert (
+        _quantized_bytes_lower_bound(nn.Linear(0, 4), QuantScheme.INT4_GROUPWISE, 64)
+        is None
+    )
+    assert _quantized_bytes_lower_bound(lin, QuantScheme.INT4_GROUPWISE, 0) is None
+    assert _quantized_bytes_lower_bound(lin, QuantScheme.INT4_GROUPWISE, -3) is None
+    assert _quantized_bytes_lower_bound(lin, cast(QuantScheme, "bogus"), 64) is None
+    # Positive control with the exact INT4 payload arithmetic: in=8, out=4,
+    # group=4 -> 2 groups, padded 8, so 4*4 packed + 4*2*2 scales + 4 bias.
+    assert _quantized_bytes_lower_bound(lin, QuantScheme.INT4_GROUPWISE, 4) == 48
+
+
+def test_analytic_output_numel_guard_returns() -> None:
+    """MKT-1361: shape-degenerate analytic numels are ``None``, not numbers.
+
+    A 0-d Linear input, a non-4D Conv input, a Conv window larger than its
+    input (non-positive extent), and a non-Linear/Conv module all decline
+    analytic accounting, while well-formed shapes keep exact numels.
+    """
+    lin = nn.Linear(8, 4)
+    assert _analytic_output_numel(lin, torch.tensor(1.0)) is None
+    assert _analytic_output_numel(lin, torch.randn(2, 3, 8)) == 24
+
+    conv = nn.Conv2d(3, 6, 5)
+    assert _analytic_output_numel(conv, torch.randn(2, 3, 8)) is None
+    assert _analytic_output_numel(conv, torch.randn(1, 3, 2, 2)) is None
+    good_conv = nn.Conv2d(3, 6, 3, padding=1)
+    assert _analytic_output_numel(good_conv, torch.randn(2, 3, 8, 8)) == 768
+
+    assert _analytic_output_numel(nn.ReLU(), torch.randn(2, 2)) is None
+
+
+def test_static_output_scale_default_grid_and_nonfinite() -> None:
+    """MKT-1361: absent/zero stats take the default +/-4 grid (line 431).
+
+    ``None`` stats and stats whose observed maximum is zero both fall back
+    to the documented default grid, bit-identical to the constructors'
+    scale; an infinite percentile makes the scale non-finite, which the
+    helper reports as ``None`` so lattice bounds decline instead of
+    pruning on a fabricated grid.
+    """
+    sym_default, _, _, _ = _calibrated_activation_grid(4.0, 4.0, -4.0, 4.0, False)
+    asym_default, _, _, _ = _calibrated_activation_grid(4.0, 4.0, -4.0, 4.0, True)
+    sym_expected = float(torch.tensor(sym_default, dtype=torch.float32).item())
+    asym_expected = float(torch.tensor(asym_default, dtype=torch.float32).item())
+    assert _static_output_scale(None, False) == sym_expected
+    assert _static_output_scale(None, True) == asym_expected
+
+    zero_stats = _stats(torch.zeros(2, 4))
+    assert zero_stats.max_abs_activation == 0.0
+    assert _static_output_scale(zero_stats, False) == sym_expected
+
+    inf_stats = _stats(torch.randn(2, 4))
+    inf_stats.percentile_999_abs = float("inf")
+    assert _static_output_scale(inf_stats, False) is None
+
+
+def test_unknown_scheme_pruned_at_build_with_unsupported_reason() -> None:
+    """MKT-1361: a scheme outside the enum never becomes a candidate.
+
+    ``_scheme_supported_on`` mirrors the build dispatch, which answers
+    ``True`` for every scheme on a Linear, so an unknown spelling survives
+    analytic pruning (it has no byte bound) and is pruned only when the
+    builder returns ``None`` -- recorded as ``unsupported_scheme`` with
+    FP32 the sole candidate, never as a candidate failure.
+    """
+    torch.manual_seed(31)
+    lin = nn.Linear(16, 8)
+    config = QuantizationConfig(
+        candidate_schemes=[QuantScheme.FP32, cast(QuantScheme, "bogus")],
+        min_weight_elements=0,
+        protected_module_patterns=[],
+    )
+    stats = PlannerCostStats()
+    failures: list = []
+    _, candidates = _evaluate_layer_candidates(
+        "fc", lin, config, None, cost_stats=stats, failures=failures
+    )
+    assert [c.scheme for c in candidates] == [QuantScheme.FP32]
+    assert stats.pruned_before_eval_by_reason == {"unsupported_scheme": 1}
+    assert stats.candidate_attempts == 2
+    assert stats.candidate_evals == 1
+    assert failures == []
+    _assert_identity(stats)
+
+
+def _zero_weight_fixture(
+    seed: int, bias: bool = True, dtype: torch.dtype = torch.float32
+) -> tuple[nn.Linear, CalibrationProfile]:
+    torch.manual_seed(seed)
+    lin = nn.Linear(16, 8, bias=bias, dtype=dtype)
+    with torch.no_grad():
+        lin.weight.zero_()
+    x = torch.randn(8, 16).to(dtype)
+    profile = CalibrationProfile(layer_stats={"fc": _stats(x.float())})
+    return lin, profile
+
+
+_DEGENERATE_SCHEMES = [
+    QuantScheme.FP32,
+    QuantScheme.BF16,
+    QuantScheme.INT8_STATIC_QDQ,
+    QuantScheme.INT8_DYNAMIC,
+    QuantScheme.INT8_WEIGHT_ONLY,
+    QuantScheme.FP8_E4M3_QDQ,
+]
+
+
+def test_degenerate_bias_free_strictness_by_solver_mode() -> None:
+    """MKT-1361: with no bias, distortion-positive is False for every scheme.
+
+    Weight-only ties static on benefit (352 bytes) and beats it on latency
+    only, so the operative solver's strictness edge decides static's fate:
+    direct-call mode (one edge of three) and quality mode (benefit or
+    distortion edge -- neither holds) retain static at exactly zero
+    distortion, while latency mode (latency edge holds) prunes it as
+    ``degenerate_dominated``. This pins both mode branches against the
+    same measured candidates.
+    """
+    outcomes = {}
+    for mode, kwargs in (
+        ("direct", {}),
+        ("quality", {"distortion_budget": 10.0}),
+        ("latency", {"latency_cap_ms": 1e9}),
+    ):
+        lin, profile = _zero_weight_fixture(13, bias=False)
+        config = QuantizationConfig(
+            candidate_schemes=list(_DEGENERATE_SCHEMES),
+            min_weight_elements=0,
+            protected_module_patterns=[],
+        )
+        stats = PlannerCostStats()
+        _, candidates = _evaluate_layer_candidates(
+            "fc", lin, config, profile, cost_stats=stats, **kwargs
+        )
+        outcomes[mode] = (candidates, stats)
+
+    direct_cands, direct_stats = outcomes["direct"]
+    assert [c.scheme for c in direct_cands] == [
+        QuantScheme.FP32,
+        QuantScheme.INT8_STATIC_QDQ,
+        QuantScheme.INT8_WEIGHT_ONLY,
+        QuantScheme.FP8_E4M3_QDQ,
+    ]
+    assert direct_stats.pruned_before_eval_by_reason == {"degenerate_dominated": 2}
+    static_cand = next(
+        c for c in direct_cands if c.scheme == QuantScheme.INT8_STATIC_QDQ
+    )
+    wo_cand = next(c for c in direct_cands if c.scheme == QuantScheme.INT8_WEIGHT_ONLY)
+    assert static_cand.distortion == 0.0
+    assert static_cand.benefit_score == wo_cand.benefit_score == 352.0
+    assert wo_cand.latency_ms < static_cand.latency_ms
+    _assert_identity(direct_stats)
+
+    quality_cands, quality_stats = outcomes["quality"]
+    assert [c.scheme for c in quality_cands] == [c.scheme for c in direct_cands]
+    assert quality_stats.pruned_before_eval_by_reason == {"degenerate_dominated": 2}
+    _assert_identity(quality_stats)
+
+    latency_cands, latency_stats = outcomes["latency"]
+    assert [c.scheme for c in latency_cands] == [
+        QuantScheme.FP32,
+        QuantScheme.INT8_WEIGHT_ONLY,
+        QuantScheme.FP8_E4M3_QDQ,
+    ]
+    assert latency_stats.pruned_before_eval_by_reason == {"degenerate_dominated": 3}
+    _assert_identity(latency_stats)
+
+
+def test_degenerate_fp16_layer_static_distortion_not_positive_pruned() -> None:
+    """MKT-1361: on a float16 layer static's grid distance declines.
+
+    The degenerate distortion-positive check is only defined for float32
+    static output on the emitted lattice; a float16 weight takes the
+    dtype guard and reports not-positive, so static (tied with
+    weight-only on benefit, beaten only on latency) is retained with its
+    measured distortion instead of being degenerate-pruned, while BF16
+    (no bytes saved) and dynamic (strictly dominated) are pruned.
+    """
+    lin, profile = _zero_weight_fixture(13, dtype=torch.float16)
+    config = QuantizationConfig(
+        candidate_schemes=list(_DEGENERATE_SCHEMES),
+        min_weight_elements=0,
+        protected_module_patterns=[],
+    )
+    stats = PlannerCostStats()
+    _, candidates = _evaluate_layer_candidates(
+        "fc", lin, config, profile, cost_stats=stats
+    )
+    assert [c.scheme for c in candidates] == [
+        QuantScheme.FP32,
+        QuantScheme.INT8_STATIC_QDQ,
+        QuantScheme.INT8_WEIGHT_ONLY,
+        QuantScheme.FP8_E4M3_QDQ,
+    ]
+    assert stats.pruned_before_eval_by_reason == {
+        "no_bytes_saved": 1,
+        "degenerate_dominated": 1,
+    }
+    static_cand = next(
+        c for c in candidates if c.scheme == QuantScheme.INT8_STATIC_QDQ
+    )
+    assert static_cand.distortion > 0.0
+    assert static_cand.sqnr_db < 120.0
+    for scheme in (QuantScheme.INT8_WEIGHT_ONLY, QuantScheme.FP8_E4M3_QDQ):
+        assert next(c for c in candidates if c.scheme == scheme).distortion == 0.0
+    _assert_identity(stats)
+
+
+def test_degenerate_nonfinite_output_scale_declines_static_prune() -> None:
+    """MKT-1361: an unusable output scale makes static not-positive.
+
+    With an infinite calibration percentile the static output scale is
+    ``None``; the degenerate check then reports no positive distortion
+    (whereas the finite-scale baseline of
+    ``test_degenerate_zero_weight_pruning_keeps_tied_candidates`` prunes
+    static), so static survives analytic pruning and is attempted -- and
+    recorded as a candidate failure when its forward cannot be priced --
+    instead of being degenerate-pruned.
+    """
+    lin, _profile = _zero_weight_fixture(13, bias=True)
+    # Same seeded input as the fixture, with an infinite percentile.
+    torch.manual_seed(13)
+    _ = nn.Linear(16, 8, bias=True)
+    x = torch.randn(8, 16)
+    stats_in = _stats(x)
+    stats_in.percentile_999_abs = float("inf")
+    assert _static_output_scale(stats_in, False) is None
+    profile = CalibrationProfile(layer_stats={"fc": stats_in})
+    config = QuantizationConfig(
+        candidate_schemes=list(_DEGENERATE_SCHEMES),
+        min_weight_elements=0,
+        protected_module_patterns=[],
+    )
+    stats = PlannerCostStats()
+    failures: list = []
+    _, candidates = _evaluate_layer_candidates(
+        "fc", lin, config, profile, cost_stats=stats, failures=failures
+    )
+    assert [c.scheme for c in candidates] == [
+        QuantScheme.FP32,
+        QuantScheme.INT8_WEIGHT_ONLY,
+        QuantScheme.FP8_E4M3_QDQ,
+    ]
+    assert stats.pruned_before_eval_by_reason == {"degenerate_dominated": 2}
+    assert len(failures) == 1
+    assert failures[0].scheme == QuantScheme.INT8_STATIC_QDQ
+    assert failures[0].error.startswith("ValueError")
+    _assert_identity(stats)
+
+
+def test_degenerate_scheme_without_byte_bound_survives_to_build() -> None:
+    """MKT-1361: a scheme with no byte bound is not degenerate-pruned.
+
+    The degenerate loop skips schemes absent from the byte-bound table
+    (there is no benefit/latency bound to dominate with); an unknown
+    spelling therefore survives that loop and is pruned only at build
+    time as ``unsupported_scheme``, leaving the zero-distortion FP8
+    candidate evaluated at exactly zero distortion.
+    """
+    lin, profile = _zero_weight_fixture(13, bias=True)
+    config = QuantizationConfig(
+        candidate_schemes=[
+            QuantScheme.FP32,
+            QuantScheme.FP8_E4M3_QDQ,
+            cast(QuantScheme, "bogus"),
+        ],
+        min_weight_elements=0,
+        protected_module_patterns=[],
+    )
+    stats = PlannerCostStats()
+    failures: list = []
+    _, candidates = _evaluate_layer_candidates(
+        "fc", lin, config, profile, cost_stats=stats, failures=failures
+    )
+    assert [c.scheme for c in candidates] == [
+        QuantScheme.FP32,
+        QuantScheme.FP8_E4M3_QDQ,
+    ]
+    fp8_cand = next(c for c in candidates if c.scheme == QuantScheme.FP8_E4M3_QDQ)
+    assert fp8_cand.distortion == 0.0
+    assert stats.pruned_before_eval_by_reason == {"unsupported_scheme": 1}
+    assert failures == []
+    _assert_identity(stats)
+
+
+def test_static_grid_dominated_pruned_in_latency_mode() -> None:
+    """MKT-1361: latency-mode strictness edge for the static grid prune.
+
+    Same dominated-static fixture as the quality-mode test, driven with
+    a latency cap and no distortion budget: static is built, its forward
+    is skipped, and the reason is ``static_grid_dominated`` because a
+    measured candidate beats it on latency or on distortion below the
+    grid lower bound.
+    """
+    torch.manual_seed(11)
+    lin = nn.Linear(32, 32)
+    x = torch.randn(8, 32)
+    profile = CalibrationProfile(layer_stats={"fc": _stats(x)})
+    config = QuantizationConfig(
+        candidate_schemes=[
+            QuantScheme.FP32,
+            QuantScheme.INT8_STATIC_QDQ,
+            QuantScheme.INT8_DYNAMIC,
+            QuantScheme.INT8_WEIGHT_ONLY,
+        ],
+        min_weight_elements=0,
+        protected_module_patterns=[],
+    )
+    stats = PlannerCostStats()
+    orig_bytes, candidates = _evaluate_layer_candidates(
+        "fc", lin, config, profile, cost_stats=stats, latency_cap_ms=1e9
+    )
+    assert [c.scheme for c in candidates] == [
+        QuantScheme.FP32,
+        QuantScheme.INT8_DYNAMIC,
+        QuantScheme.INT8_WEIGHT_ONLY,
+    ]
+    assert stats.pruned_before_eval_by_reason == {"static_grid_dominated": 1}
+    assert stats.candidate_attempts == 4
+    assert stats.candidate_evals == 3
+    assert stats.forward_evals == 3
+    _assert_identity(stats)
+
+    oracle = _oracle_static_candidate(lin, _stats(x), orig_bytes)
+    qmod = build_quantized_module(lin, QuantScheme.INT8_STATIC_QDQ, stats=_stats(x))
+    assert qmod is not None
+    out_scale = float(qmod.out_scale.item())  # type: ignore[attr-defined]
+    x_eval = _stats(x).sample_inputs
+    with torch.no_grad():
+        y_ref = lin(x_eval).float()
+    dlb = _static_grid_distortion_lower_bound(
+        y_ref,
+        out_scale,
+        1.0 / max(x_eval.shape[0], 1),
+        1.0,
+        _DISTORTION_INFLATION[QuantScheme.INT8_STATIC_QDQ],
+    )
+    assert 0.0 < dlb <= oracle.distortion
+    assert any(
+        c.benefit_score >= oracle.benefit_score
+        and c.latency_ms <= oracle.latency_ms
+        and c.distortion <= dlb
+        and (c.latency_ms < oracle.latency_ms or c.distortion < dlb)
+        for c in candidates
+    )
+
+
+def test_static_nonfinite_grid_bound_cannot_prune() -> None:
+    """MKT-1361: a non-finite distortion lower bound declines to prune.
+
+    An infinite weight makes the reference output non-finite, so the
+    grid lower bound is not finite; the planner must not prune on it and
+    instead spends the static forward, yielding a retained candidate
+    whose priced distortion is infinite.
+    """
+    torch.manual_seed(12)
+    lin = nn.Linear(32, 32)
+    with torch.no_grad():
+        lin.weight[0, 0] = float("inf")
+    x = torch.randn(8, 32)
+    stats_in = _stats(x)
+    profile = CalibrationProfile(layer_stats={"fc": stats_in})
+    config = QuantizationConfig(
+        candidate_schemes=[QuantScheme.FP32, QuantScheme.INT8_STATIC_QDQ],
+        min_weight_elements=0,
+        protected_module_patterns=[],
+    )
+    qmod = build_quantized_module(lin, QuantScheme.INT8_STATIC_QDQ, stats=stats_in)
+    assert qmod is not None
+    out_scale = _static_output_scale(stats_in, False)
+    assert out_scale is not None
+    with torch.no_grad():
+        y_ref = lin(x).float()
+    dlb = _static_grid_distortion_lower_bound(
+        y_ref,
+        out_scale,
+        1.0 / max(x.shape[0], 1),
+        stats_in.amplification_factor,
+        _DISTORTION_INFLATION[QuantScheme.INT8_STATIC_QDQ],
+    )
+    assert not math.isfinite(dlb)
+
+    stats = PlannerCostStats()
+    _, candidates = _evaluate_layer_candidates(
+        "fc", lin, config, profile, cost_stats=stats
+    )
+    assert [c.scheme for c in candidates] == [
+        QuantScheme.FP32,
+        QuantScheme.INT8_STATIC_QDQ,
+    ]
+    assert stats.pruned_before_eval == 0
+    static_cand = candidates[1]
+    assert math.isinf(static_cand.distortion)
+    assert math.isnan(static_cand.sqnr_db)
+    _assert_identity(stats)
+
+
+def test_static_grid_bound_overflow_falls_through_then_propagates() -> None:
+    """MKT-1361: an overflowing grid bound falls through to the forward.
+
+    ``amp ** 2`` inside the grid-bound computation overflows for an
+    absurd amplification factor; the bound attempt is caught and the
+    planner falls through to the ordinary static forward, whose own
+    pricing overflow propagates (it is not one of the recorded
+    candidate-failure types). The attempt/forward counters pin that the
+    fallback forward was actually started.
+    """
+    torch.manual_seed(12)
+    lin = nn.Linear(32, 32)
+    x = torch.randn(8, 32)
+    stats_in = _stats(x)
+    stats_in.amplification_factor = 1e200
+    profile = CalibrationProfile(layer_stats={"fc": stats_in})
+    config = QuantizationConfig(
+        candidate_schemes=[QuantScheme.FP32, QuantScheme.INT8_STATIC_QDQ],
+        min_weight_elements=0,
+        protected_module_patterns=[],
+    )
+    stats = PlannerCostStats()
+    failures: list = []
+    with pytest.raises(OverflowError, match="Result too large"):
+        _evaluate_layer_candidates(
+            "fc", lin, config, profile, cost_stats=stats, failures=failures
+        )
+    assert stats.candidate_attempts == 2
+    assert stats.forward_evals == 2
+    assert stats.candidate_evals == 1
+    assert stats.candidate_failures == 0
+    assert failures == []

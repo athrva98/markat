@@ -451,11 +451,6 @@ def _is_algebraic_node(node: fx.Node, modules: dict[str, nn.Module]) -> bool:
             # kind validation also decides load-bearing-contiguous
             # consumers (a declined clone is an opaque consumer there).
             return _clone_memory_format_kind(node) is not None
-        if descriptor.name == "select":
-            # MKT-1353: no keyword spelling lifts (the helper requires the
-            # three-positional literal form), so a keyword-carrying select
-            # stays opaque in both gate roles.
-            return _select_dim_index(node) is not None
         return True
     if descriptor is not None and descriptor.name == "addmm":
         # No keywords: positional scales (five-argument form) or the omitted

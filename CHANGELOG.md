@@ -664,6 +664,19 @@ All notable changes to Markat are documented here. This project follows
   structure in CI with measured parity pins.
 
 ### Fixed
+- MKT-1361: remove four provably unreachable guards left by the
+  promotion-4 series and pin the surrounding branches with behavioral
+  tests. The byte-bound fallthrough return (the ``QuantScheme`` enum is
+  exhaustive over the handled schemes, and falling off the end returns
+  ``None`` identically), the 0-d branch of ``_predicate_chunks`` (a 0-d
+  tensor has an empty stride tuple and is always contiguous, so the
+  contiguous path already yields it), the deferred-static
+  build-``None`` arm (the scheme is hardcoded to INT8-static, which the
+  builder constructs for both Linear and Conv2d), and the
+  keyword-carrying ``select`` arm of the lifting gate (``select`` has no
+  accepted-kwargs entry, so the gate already declines it there) were
+  unreachable; removing them changes no emitted artifact, selection, or
+  counter on any reachable input.
 - MKT-1359: restore the quantization peak-RSS gate and re-pin the ViT
   golden cost stats. Root cause (bisected to MKT-1347): the degenerate
   zero-distortion gate ran full-tensor ``torch.isfinite(weight)`` /

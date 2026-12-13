@@ -20,6 +20,7 @@ from markat.cost_model import RooflineCostModel
 from markat.egraph import _rs_bridge
 from markat.egraph.core import ClassMeta, EGraph, ENode
 from markat.egraph.pass_runner import (
+    _addmm_beta_alpha_is_one,
     _resolve_size_arg_reshape_dims,
     _int_pairs,
     _is_algebraic_node,
@@ -1164,6 +1165,41 @@ def test_addmm_spellings_resolve_and_pass_the_gate() -> None:
     ]
     for node in declined:
         assert _is_algebraic_node(node, {}) is False, (node.args, node.kwargs)
+
+
+def test_addmm_helper_declines_foreign_keywords_on_its_own() -> None:
+    """MKT-1361: the scale validator declines foreign kwargs standalone.
+
+    The lifting gate pre-filters keywords through its accepted-kwargs
+    table, but the lowering pass re-validates addmm nodes through
+    ``_addmm_beta_alpha_is_one`` on its own; its contract accepts only
+    the three-/five-positional forms with beta/alpha either omitted,
+    keyworded, or positional, and declines any other keyword (including
+    ``out``), a duplicated positional+keyword spelling, and a
+    four-argument call.
+    """
+    graph = fx.Graph()
+    b = graph.placeholder("b")
+    x = graph.placeholder("x")
+    w = graph.placeholder("w")
+    accepted = [
+        graph.call_function(torch.ops.aten.addmm.default, (b, x, w)),
+        graph.call_function(torch.ops.aten.addmm.default, (b, x, w), {"beta": 1, "alpha": 1.0}),
+        graph.call_function(torch.addmm, (b, x, w, 1, 1.0)),
+    ]
+    for node in accepted:
+        assert _addmm_beta_alpha_is_one(node) is True, (node.args, node.kwargs)
+    declined = [
+        graph.call_function(
+            torch.ops.aten.addmm.default, (b, x, w), {"beta": 1, "foo": 2}
+        ),
+        graph.call_function(torch.ops.aten.addmm.default, (b, x, w), {"out": x}),
+        graph.call_function(torch.ops.aten.addmm.default, (b, x, w), {"beta": 0}),
+        graph.call_function(torch.addmm, (b, x, w, 1, 1), {"alpha": 1}),
+        graph.call_function(torch.addmm, (b, x, w, 1)),
+    ]
+    for node in declined:
+        assert _addmm_beta_alpha_is_one(node) is False, (node.args, node.kwargs)
 
 
 def test_addmm_gate_decides_load_bearing_contiguous() -> None:
@@ -2752,6 +2788,15 @@ def test_expand_identity_rule_guards() -> None:
         ClassMeta(shape=("B", 3, 4), dtype=torch.float32),
     )
     assert _apply_expand_identity(eg, sym_expand, {"x": symbolic}) is None
+    # An identity expand of a *different* same-shape leaf must not fold to
+    # x: shapes coincide, but folding would change the operand's identity.
+    other = _leaf(eg, "y", (2, 3, 4))
+    foreign = eg.add(
+        ENode("expand", (other,), ((2, 3, 4),)),
+        ClassMeta(shape=(2, 3, 4), dtype=torch.float32),
+    )
+    assert _apply_expand_identity(eg, foreign, {"x": x}) is None
+    assert _apply_expand_identity(eg, foreign, {"x": other}) == eg.find(other)
 
 
 def test_expand_enode_cost_prices_broadcast_output() -> None:
@@ -2779,6 +2824,35 @@ def test_expand_enode_cost_prices_broadcast_output() -> None:
     assert cost(expanded_node, eg) == cost(expanded_node, eg)
     assert cost(bare_node, eg) == 8 * 4 * 0.15 * 1e-9 + 1e-5
     assert cost(minus_node, eg) == 8 * 4 * 0.15 * 1e-9 + 1e-5
+
+
+def test_expand_enode_cost_prices_shorter_size_lists() -> None:
+    """MKT-1361: right-aligned shorter expand sizes price the kept lead.
+
+    PyTorch right-aligns ``expand`` sizes, so ``(8, -1)`` over a
+    ``(2, 3, 4)`` input broadcasts to ``(2, 8, 4)`` (leading extent kept)
+    and ``(4,)`` is an identity broadcast to ``(2, 3, 4)``; the e-node
+    cost must price exactly those output extents at the view rate.
+    """
+    eg = EGraph()
+    x = _leaf(eg, "x", (2, 3, 4))
+    shorter = eg.add(
+        ENode("expand", (x,), ((8, -1),)),
+        ClassMeta(shape=(2, 8, 4), dtype=torch.float32),
+    )
+    single = eg.add(
+        ENode("expand", (x,), ((4,),)),
+        ClassMeta(shape=(2, 3, 4), dtype=torch.float32),
+    )
+    equal = eg.add(
+        ENode("expand", (x,), ((2, 3, 4),)),
+        ClassMeta(shape=(2, 3, 4), dtype=torch.float32),
+    )
+    cost = _make_enode_cost_fn(RooflineCostModel(HardwareProfile()))
+    # 64 output elements (2*8*4) and 24 (2*3*4) at the 15% view rate.
+    assert cost(next(iter(eg.classes[shorter].nodes)), eg) == 64 * 4 * 0.15 * 1e-9 + 1e-5
+    assert cost(next(iter(eg.classes[single].nodes)), eg) == 24 * 4 * 0.15 * 1e-9 + 1e-5
+    assert cost(next(iter(eg.classes[equal].nodes)), eg) == 24 * 4 * 0.15 * 1e-9 + 1e-5
 
 
 def test_expand_metadata_propagates_broadcast_shape() -> None:

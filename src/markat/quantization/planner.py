@@ -330,7 +330,6 @@ def _quantized_bytes_lower_bound(
             + mod.out_features * num_groups * 2
             + bias_orig_bytes
         )
-    return None
 
 
 def _analytic_output_numel(mod: nn.Module, x_eval: torch.Tensor) -> int | None:
@@ -525,9 +524,6 @@ def _predicate_chunks(t: torch.Tensor) -> Iterator[torch.Tensor]:
     """
     if t.is_contiguous():
         yield from t.reshape(-1).split(_PREDICATE_CHUNK_ELEMENTS)
-        return
-    if t.dim() == 0:
-        yield t
         return
     per_row = math.prod(t.shape[1:])
     rows = max(1, _PREDICATE_CHUNK_ELEMENTS // max(per_row, 1))
@@ -975,10 +971,7 @@ def _evaluate_layer_candidates(
                 gptq_block_size=config.gptq_block_size,
                 gptq_act_order=config.gptq_act_order,
             )
-            if qmod is None:
-                if cost_stats is not None:
-                    cost_stats.record_prune(_PRUNE_UNSUPPORTED_SCHEME)
-            else:
+            if qmod is not None:
                 qbytes = (
                     qmod.effective_parameter_bytes()
                     if hasattr(qmod, "effective_parameter_bytes")
