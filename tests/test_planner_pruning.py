@@ -13,6 +13,7 @@ is asserted in each scenario. No wall-clock value is asserted.
 from __future__ import annotations
 
 import math
+import re
 from typing import cast
 
 import pytest
@@ -1100,7 +1101,15 @@ def test_static_grid_bound_overflow_falls_through_then_propagates() -> None:
     )
     stats = PlannerCostStats()
     failures: list = []
-    with pytest.raises(OverflowError, match="Result too large"):
+    # CPython float-pow overflow wording is platform/libc dependent:
+    # Windows reports "(34, 'Result too large')" while Linux/glibc reports
+    # ERANGE as "(34, 'Numerical result out of range')". Pin both wordings
+    # so the pattern cannot silently narrow to one platform; the raised
+    # type (OverflowError) is the platform-independent assertion.
+    overflow_pattern = "Result too large|Numerical result out of range"
+    assert re.search(overflow_pattern, "(34, 'Result too large')")
+    assert re.search(overflow_pattern, "(34, 'Numerical result out of range')")
+    with pytest.raises(OverflowError, match=overflow_pattern):
         _evaluate_layer_candidates(
             "fc", lin, config, profile, cost_stats=stats, failures=failures
         )

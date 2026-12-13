@@ -664,6 +664,10 @@ All notable changes to Markat are documented here. This project follows
   structure in CI with measured parity pins.
 
 ### Fixed
+- MKT-1362: make the planner-pruning overflow test platform-agnostic --
+  match either CPython float-pow overflow wording ("Result too large" on
+  Windows, "Numerical result out of range" on Linux/glibc) instead of the
+  Windows-only string; tests-only, no production change.
 - MKT-1361: remove four provably unreachable guards left by the
   promotion-4 series and pin the surrounding branches with behavioral
   tests. The byte-bound fallthrough return (the ``QuantScheme`` enum is
