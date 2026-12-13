@@ -223,13 +223,14 @@ def test_wrapped_free_function_collisions_stay_opaque() -> None:
 
 
 class _BoundaryOps(nn.Module):
-    """Boundary method spellings under splicing (MKT-1351/MKT-1356).
+    """Boundary method spellings under splicing (MKT-1351/MKT-1356/MKT-1357).
 
     ``dyn`` carries a ``size()`` dim argument that resolves from concrete
     propagated shapes and therefore lifts; ``opaque_dyn`` carries a
-    non-``size`` node argument (``dim()``) that the resolver declines;
-    ``tdim`` carries a ``size()`` dim argument to ``transpose``, for which
-    no size-arg resolver exists. The latter two must stay opaque.
+    non-``size`` node argument (``dim()``) that the resolver declines and
+    stays opaque; ``tdim`` carries a ``size()`` dim argument to
+    ``transpose``, which resolves under the same concrete contract since
+    MKT-1357 and therefore lifts.
     """
 
     def forward(
@@ -238,7 +239,7 @@ class _BoundaryOps(nn.Module):
         trigger = -(-x)  # lifts and splices, so behaviour is tested under rewriting
         dyn = y.view(y.size(0), -1)  # concrete size() arg: resolves and lifts
         opaque_dyn = y.view(y.dim(), -1)  # dim() arg: resolver declines, opaque
-        tdim = sq.transpose(0, sq.size(0))  # no transpose size-arg resolver: opaque
+        tdim = sq.transpose(0, sq.size(0))  # concrete size() arg: resolves and lifts
         return trigger, dyn, opaque_dyn, tdim
 
 
@@ -259,21 +260,37 @@ def test_boundary_method_calls_lift_only_when_dims_resolve_under_splicing() -> N
     )
     # double_neg rewrote the island, so the lift path definitely ran...
     assert isinstance(events, list) and events
-    # ...and the lift gate admitted only the resolvable boundary call: the
+    # ...and the lift gate admitted only the resolvable boundary calls: the
     # size()-arg view resolved to dims (2, -1) on the concrete (2, 16) input,
     # lifted as a reshape e-node, and folded by reshape_identity back to the
     # ``y`` placeholder itself -- so neither it nor its size() producer
-    # survives, and no canonical torch.reshape is emitted for it either. The
-    # precise post-splice call_method multiset is therefore exactly the two
-    # genuinely opaque calls with their still-live producers.
+    # survives, and no canonical torch.reshape is emitted for it either.
+    # The precise post-splice call_method multiset is therefore exactly the
+    # one genuinely opaque call with its still-live producer.
+    #
+    # MKT-1357 deliberate pin flip (measured, both engines): the census
+    # showed transpose size()-arg nodes passed the lifting gate yet 0/6
+    # spellings lifted pre-fix (method, function, and aten forms all
+    # survived verbatim), because transpose lowering accepted only literal
+    # int dims. ``tdim``'s ``sq.size(0)`` is 1 on the concrete (1, 1)
+    # input, so dims (0, 1) satisfy the same concrete+consistent contract
+    # as the view case and the transpose now lifts; on a (1, 1) shape the
+    # (0, 1) swap is a layout identity, so extraction folds it back to the
+    # ``sq`` placeholder (measured post-splice graph: placeholders, the
+    # dim()/view pair, output -- no transpose or size node at all). The
+    # genuinely opaque remainder is the dim()-arg view alone.
     assert sorted(
         (n.target, len(n.args)) for n in gm.graph.nodes if n.op == "call_method"
     ) == [
         ("dim", 1),
-        ("size", 2),
-        ("transpose", 3),
         ("view", 3),
     ]
+    assert not any(
+        n.op == "call_method" and n.target == "transpose" for n in gm.graph.nodes
+    )
+    assert not any(
+        n.op == "call_method" and n.target == "size" for n in gm.graph.nodes
+    )
     assert not any(
         n.op == "call_function" and n.target is torch.reshape for n in gm.graph.nodes
     )
@@ -289,30 +306,83 @@ def test_boundary_method_calls_lift_only_when_dims_resolve_under_splicing() -> N
     assert isinstance(dim_node, fx.Node)
     assert dim_node.op == "call_method" and dim_node.target == "dim"
     assert len(dim_node.args) == 1 and dim_node.args[0] is placeholders["y"]
-    # The still-opaque transpose survives verbatim, size() producer included:
-    # transpose lowering accepts only literal-int dim arguments and has no
-    # size-arg resolver, unlike view/reshape (MKT-1351).
-    (transpose,) = [
-        n for n in gm.graph.nodes if n.op == "call_method" and n.target == "transpose"
-    ]
-    assert transpose.args[0] is placeholders["sq"]
-    assert transpose.args[1] == 0
-    size_node = transpose.args[2]
-    assert isinstance(size_node, fx.Node)
-    assert size_node.op == "call_method" and size_node.target == "size"
-    assert len(size_node.args) == 2
-    assert size_node.args[0] is placeholders["sq"] and size_node.args[1] == 0
+    # The resolvable transpose folded to the ``sq`` placeholder itself: its
+    # size() producer is gone with it (asserted above), and no canonical
+    # torch.transpose is emitted for an identity layout on a (1, 1) shape.
+    assert not any(
+        n.op == "call_function" and n.target is torch.transpose
+        for n in gm.graph.nodes
+    )
     # Splice wiring: the trigger folded to ``x`` (double_neg), the resolvable
-    # view folded to ``y`` (reshape_identity), opaque calls passed through.
+    # view folded to ``y`` (reshape_identity), the resolvable transpose
+    # folded to ``sq``, and the opaque view passed through verbatim.
     output_node = next(n for n in gm.graph.nodes if n.op == "output")
     out_args = output_node.args[0]
     assert out_args[0] is placeholders["x"]
     assert out_args[1] is placeholders["y"]
     assert out_args[2] is opaque_view
-    assert out_args[3] is transpose
+    assert out_args[3] is placeholders["sq"]
 
     with torch.no_grad():
         out = gm(x, y, sq)
+    assert isinstance(out, tuple) and len(out) == len(ref)
+    for ref_t, out_t in zip(ref, out):
+        assert torch.equal(ref_t, out_t)
+
+
+class _UnresolvableTranspose(nn.Module):
+    """Transpose with a non-``size()`` node dim argument under splicing.
+
+    ``x.shape[0]`` is a getitem node, not a ``size()`` node, so the
+    MKT-1357 resolver declines it exactly as the MKT-1351 reshape resolver
+    declines non-size node arguments: the transpose must stay opaque
+    verbatim even though the neighbouring trigger island lifts and
+    splices around it.
+    """
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        trigger = -(-x)  # lifts and splices, so behaviour is tested under rewriting
+        tdim = x.transpose(0, x.shape[0])  # shape-getitem arg: resolver declines
+        return trigger, tdim
+
+
+def test_transpose_with_unresolvable_dim_arg_stays_opaque_under_splicing() -> None:
+    torch.manual_seed(1357)
+    x = torch.randn(1, 3)
+    gm = fx.symbolic_trace(_UnresolvableTranspose())
+    with torch.no_grad():
+        ref = gm(x)
+
+    events = run_egraph_simplification(
+        gm,
+        config=AlgebraicConfig(enabled=True),
+        hardware=HardwareProfile(),
+        example_inputs=(x,),
+    )
+    # The -(-x) island lifted and spliced, so the lift path definitely ran...
+    assert isinstance(events, list) and events
+    # ...yet the transpose survived verbatim with its shape-getitem producer:
+    # no canonical torch.transpose is emitted for it.
+    (transpose,) = [
+        n for n in gm.graph.nodes if n.op == "call_method" and n.target == "transpose"
+    ]
+    placeholders = {n.target: n for n in gm.graph.nodes if n.op == "placeholder"}
+    assert transpose.args[0] is placeholders["x"]
+    assert transpose.args[1] == 0
+    dim_arg = transpose.args[2]
+    assert isinstance(dim_arg, fx.Node)
+    assert dim_arg.op == "call_function" and dim_arg.target is operator.getitem
+    assert not any(
+        n.op == "call_function" and n.target is torch.transpose
+        for n in gm.graph.nodes
+    )
+    output_node = next(n for n in gm.graph.nodes if n.op == "output")
+    out_args = output_node.args[0]
+    assert out_args[0] is placeholders["x"]
+    assert out_args[1] is transpose
+
+    with torch.no_grad():
+        out = gm(x)
     assert isinstance(out, tuple) and len(out) == len(ref)
     for ref_t, out_t in zip(ref, out):
         assert torch.equal(ref_t, out_t)

@@ -7,6 +7,35 @@ All notable changes to Markat are documented here. This project follows
 ## [Unreleased]
 
 ### Added
+- MKT-1357: transpose ``size()``-arg dim resolution in the e-graph lift
+  (extends MKT-1351 from reshape/view to transpose). Census on FX-traced
+  fixtures (both engines): ``x.transpose(0, x.size(0))``,
+  ``x.transpose(x.size(0), -1)``, the negative-index ``x.size(-3)``
+  spelling, a different-source ``y.size(0)``, ``torch.transpose(x, 0,
+  x.size(0))``, and ``aten.transpose.int`` all passed the lifting gate
+  yet 0 lifted -- transpose lowering accepted only literal int dims, so
+  every size()-arg transpose survived verbatim with its size() producer.
+  The shared ``_size_arg_value`` helper (extracted from the MKT-1351
+  reshape resolver, which is behavior-identical) resolves a ``size(i)``
+  node argument in either dim position -- literal int index, negative
+  indices normalized against the source rank, size source may differ
+  from the transpose input -- only when the input, output, and size
+  source shapes are all present, concrete, and consistent (swapping the
+  resolved dims in the input shape reproduces the output shape exactly);
+  symbolic/missing/inconsistent metadata, bool/node/kwarg spellings, and
+  out-of-range dims decline to the opaque-leaf fallback verbatim.
+  Resolved pairs are normalized absolute, so splice re-emission carries
+  literal dims (the MKT-1353 select precedent). Two latent crashes in
+  metadata propagation on size()-arg transpose dims are fixed at the
+  producer (the placeholder-hint scan and the seed shape propagation
+  now skip non-literal dims, mirroring the reshape fallback, instead of
+  ``int()``-ing a Node under dynamic shapes / no example inputs).
+  MKT-1356's boundary pin flips deliberately: its ``(1, 1)``
+  ``sq.transpose(0, sq.size(0))`` case now resolves to dims (0, 1) and
+  folds to the ``sq`` placeholder under splicing in both engines, while
+  a new decline pin keeps a ``shape[0]`` getitem-arg transpose opaque
+  verbatim. Outputs value-equal (``torch.equal``) in both engines on
+  every covered spelling.
 - MKT-1353: ``aten.select.int`` axis-dropping slice e-node (the MKT-1342
   census's ranked #6 item). Census on the decomposed 3-layer
   TransformerEncoder fixture: 9 ``aten.select.int`` nodes (dim 0, indices
