@@ -58,6 +58,29 @@ All notable changes to Markat are documented here. This project follows
   unchanged: the attention family, ``mixer_concat_matmul_horizontal`` and
   ``diffusion_hoist_k8`` full-manifest checks and every corpus engine-parity
   entry stay green in both engines.
+- MKT-1354 (profiling slice 2c): op-type index gating for the entry phase
+  scans. A one-pass ``OpTypeIndex`` (op-kind, exact-target, method-name,
+  idiom-base-name, raw function-name and ``(op, str(target))`` bucket counts)
+  now lets the simplifier skip provably-empty scans: frontend
+  canonicalization (no layout method/ATen layout nodes), multistream
+  vectorization (no slice-extraction triggers, fewer than two grid-sampler
+  nodes, and no repeated ``(op, str(target))`` bucket -- placeholder-fed
+  repeated zipper stages still run), the shared attention-specializer scan
+  (no ``call_module``, functional SDPA, or bmm-named call), and the shared
+  idiom finder sweep (no softmax/rsqrt/reciprocal/div-of-sqrt/copy_/cat
+  triggers). ``fold_constants`` stays ungated (its candidates are any pure
+  nodes over an all-constant closure, which op presence cannot prove absent)
+  and the frontend phase itself (ingest, metadata, baseline reference
+  forwards) always runs. The index is rebuilt lazily at each gate boundary
+  after any pass invocation invalidates it and every build is counted
+  (``op_index_builds`` / ``op_index_nodes_scanned``; skips are counted as
+  ``scans_skipped_no_candidates``), so a stale snapshot can never skip a scan
+  over nodes a rewrite inserted. Zero behavior change: event sequences and
+  output graphs are identical everywhere. On the 822-node MKT-1341 census
+  fixture the structural-attention attribution drops 2240 -> 1531 nodes
+  scanned (the attention scan is gated; fold and idiom scans unchanged
+  where candidates exist), and on a no-op fixture the frontend and
+  multistream scans drop to zero with the single index build counted.
 - MKT-1351: FX ``size()``-arg reshape/view lowering from propagated shapes
   (MKT-1342 census ranked #5). FX-traced transformer code spells reshapes as
   ``x.reshape(x.size(0), -1)`` / ``x.view(x.size(0), x.size(1), -1)``; the

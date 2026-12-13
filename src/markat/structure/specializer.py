@@ -7,7 +7,10 @@ from __future__ import annotations
 
 import math
 import operator
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
+
+if TYPE_CHECKING:
+    from markat.ir.op_index import OpTypeIndex
 
 import torch
 import torch.fx as fx
@@ -3896,6 +3899,58 @@ def _find_attention_candidate_nodes(
             if "bmm" in getattr(node.target, "__name__", str(node.target)):
                 baddbmm_nodes.append(node)
     return mha_nodes, sdpa_nodes, baddbmm_nodes
+
+
+def attention_specialization_has_candidates(index: OpTypeIndex) -> bool:
+    """True when the attention specializers could find a candidate (MKT-1354).
+
+    Proof of the absence direction: ``_find_attention_candidate_nodes``
+    buckets nodes into MHA candidates (every ``call_module`` node -- module
+    types are only resolved live, so any call_module keeps the scan),
+    functional-SDPA candidates (``target is F.scaled_dot_product_attention``
+    exactly; the ATen SDPA overload is *not* collected there either), and
+    decomposed-baddbmm candidates (``call_function`` targets whose raw name
+    contains ``bmm``).  With all three buckets empty each specializer
+    iterates an empty list and returns no events or discoveries.
+    """
+    if index.untrusted:
+        return True
+    if index.op_count("call_module") > 0:
+        return True
+    if index.target_count("call_function", F.scaled_dot_product_attention) > 0:
+        return True
+    return index.has_function_name_containing("bmm")
+
+
+def idiom_recognition_has_candidates(index: OpTypeIndex) -> bool:
+    """True when any shared idiom finder could match (MKT-1354).
+
+    Proof of the absence direction, per finder in
+    ``_recognize_idioms_with_shared_finders``: the eager-attention finder
+    only starts a chain at a ``softmax`` node; the decomposed-RMSNorm
+    finder only starts a chain at an inverse-RMS node -- ``rsqrt``, a
+    ``reciprocal`` (of sqrt, or the operand of the mul spelling), or a
+    ``div``/``truediv`` *of a sqrt node*, so a chain needs ``rsqrt``,
+    ``reciprocal``, or both a division and a ``sqrt`` present; the RoPE
+    slice-write finder only starts at a ``copy_`` node; the RoPE cat
+    finder only starts at a ``cat`` node.  With none of those triggers
+    every finder returns empty, every recognizer loop is a no-op, and the
+    shared diagnostics count zero.
+    """
+    if index.untrusted:
+        return True
+    if (
+        index.idiom_name_count("softmax") > 0
+        or index.idiom_name_count("rsqrt") > 0
+        or index.idiom_name_count("reciprocal") > 0
+        or index.idiom_name_count("copy_") > 0
+        or index.idiom_name_count("cat") > 0
+    ):
+        return True
+    return bool(
+        (index.idiom_name_count("div") > 0 or index.idiom_name_count("truediv") > 0)
+        and index.idiom_name_count("sqrt") > 0
+    )
 
 
 def _specialize_attention_candidates(
