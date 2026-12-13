@@ -20,6 +20,16 @@ never skip a scan over an op type a rewrite introduced later.  Metadata-only
 changes (shape/dtype propagation) and forward execution do not alter node
 op/target structure and do not affect the snapshot's soundness for its
 node-target queries.
+
+MKT-1358 extends the snapshot with per-node dependency structure
+(``node_structure``: node, op, call target, and the call node's input
+nodes, in build order).  The fold-constants gate
+(``passes.folding.fold_constants_has_candidates``) reads only that frozen
+record -- never the live graph -- to decide whether any node could enter
+the folder's compile-time environment.  The same invalidation contract
+covers it: an args/target mutation after the build makes the snapshot
+stale for every predicate, fold included, which is why the simplifier
+invalidates after every pass invocation.
 """
 
 from __future__ import annotations
@@ -48,11 +58,23 @@ class OpTypeIndex:
         self._idiom_name_counts: Counter[str] = Counter()
         self._function_name_counts: Counter[str] = Counter()
         str_target_counts: Counter[tuple[str, str]] = Counter()
+        structure: list[tuple[Any, str, Any, tuple[Any, ...]]] = []
         for node in nodes:
             self.total_nodes += 1
             self._op_counts[node.op] += 1
             if node.op not in ("call_function", "call_method", "call_module"):
+                structure.append((node, node.op, None, ()))
                 continue
+            try:
+                inputs = tuple(node.all_input_nodes)
+            except Exception:
+                # A call node whose input structure cannot even be read
+                # (foreign/fake node objects) stays untrusted: every gate
+                # then keeps its scan, exactly as the folder would have
+                # kept (and possibly raised in) its own pass.
+                self.untrusted = True
+                inputs = ()
+            structure.append((node, node.op, node.target, inputs))
             str_target_counts[(node.op, str(node.target))] += 1
             try:
                 hash(node.target)
@@ -82,6 +104,24 @@ class OpTypeIndex:
         #: Largest bucket of nodes sharing ``(op, str(target))`` -- the
         #: coarsest grouping every repeated-target pass refines.
         self.max_str_target_bucket = max(str_target_counts.values(), default=0)
+        self._structure = tuple(structure)
+
+    @property
+    def node_structure(self) -> tuple[tuple[Any, str, Any, tuple[Any, ...]], ...]:
+        """Frozen per-node snapshot in build order (MKT-1358).
+
+        Each entry is ``(node, op, target, input_nodes)``: for call nodes
+        ``target`` is the node target captured at build time and
+        ``input_nodes`` is ``tuple(node.all_input_nodes)`` captured then
+        (deduplicated, in FX's input order; literal arguments contribute
+        no entries, so a zero-input call -- a literal-only op or a factory
+        such as ``torch.full`` -- has an empty tuple).  Non-call entries
+        carry ``target is None`` and empty inputs; predicates must not
+        read a target there.  Node/target/input references are the
+        build-time objects: discarding the index after any graph mutation
+        (the invalidation contract above) is part of using this snapshot.
+        """
+        return self._structure
 
     @classmethod
     def from_graph(cls, gm: fx.GraphModule) -> OpTypeIndex:

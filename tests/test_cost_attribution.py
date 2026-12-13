@@ -423,14 +423,20 @@ def test_census_structural_attention_scans_are_fused(
     # graph (zero call_module nodes, no functional SDPA, no bmm-named call)
     # while the idiom scan stays because softmax/rsqrt triggers are present:
     # 2240 - 709 = 1531 over 2 invocations, one skip recorded.
+    # MKT-1358 gates the fold scan on constant-closure candidate presence:
+    # this graph is fold-rich (get_attr-seeded transposes), so the fold scan
+    # and its counters are unchanged -- 1531 over 2 invocations, one skip.
     assert record.counters["pass_invocations"] == 2
     assert record.nodes_scanned == 1531
     assert record.counters["scans_skipped_no_candidates"] == 1
-    # One index build after the (always-run) fold invalidated the frontend
-    # snapshot, over the post-fold 709-node graph; the idiom gate reuses it
-    # because the skipped attention scan mutated nothing.
-    assert record.counters["op_index_builds"] == 1
-    assert record.counters["op_index_nodes_scanned"] == 709
+    # Two structural index builds: the fold gate's fresh snapshot over the
+    # 822-node graph (canonicalize and multistream both ran and invalidated
+    # the frontend snapshot), then -- after the fold ran and invalidated
+    # again -- the post-fold 709-node snapshot shared by the attention and
+    # idiom gates (the idiom gate reuses it because the skipped attention
+    # scan mutated nothing).
+    assert record.counters["op_index_builds"] == 2
+    assert record.counters["op_index_nodes_scanned"] == 1531
     # At least 40% below the pre-fusion baseline (5465 -> 1531 is -72%).
     assert record.nodes_scanned <= int(0.6 * _CENSUS_STRUCTURAL_BASELINE_NODES_SCANNED)
     assert _CENSUS_STRUCTURAL_BASELINE_INVOCATIONS == 8

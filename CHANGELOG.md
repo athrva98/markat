@@ -36,6 +36,28 @@ All notable changes to Markat are documented here. This project follows
   a new decline pin keeps a ``shape[0]`` getitem-arg transpose opaque
   verbatim. Outputs value-equal (``torch.equal``) in both engines on
   every covered spelling.
+- MKT-1358 (profiling slice 2d): fold-constants scan gating via
+  constant-closure candidate presence. ``OpTypeIndex`` now snapshots each
+  call node's target and input nodes alongside its op/target counts, and
+  ``fold_constants_has_candidates`` (sharing the folder's impure test
+  verbatim) proves absence the way the folder's single in-order pass
+  defines candidates: no non-impure call whose node inputs are all
+  earlier ``get_attr`` seeds -- and not the vacuous zero-node-input case
+  (literal-only ops, ``torch.full`` factories) either -- means no node can
+  enter the folder's compile-time environment, so the folder would
+  evaluate nothing and return ``[]`` untouched. Unresolvable ``get_attr``
+  roots, execution failures, and untrusted targets stay conservative
+  (scan runs). The structural and algebraic fold scans in the simplifier
+  are gated on this predicate (the algebraic gate forces a fresh snapshot,
+  its predecessors having run since any earlier build; region folds gate
+  on a local snapshot), with skips counted as
+  ``scans_skipped_no_candidates`` and every build counted as before. Zero
+  behavior change: fold events and graphs are identical on fold-rich
+  fixtures (the 822-node census graph stays fold-rich via its
+  ``get_attr``-seeded transposes -- structural ``nodes_scanned`` unchanged
+  at 1531 over 2 invocations, one extra counted gate build), while
+  no-fold fixtures drop the fold scan entirely (the no-op fixture's
+  structural scan falls 10 -> 5 nodes).
 - MKT-1353: ``aten.select.int`` axis-dropping slice e-node (the MKT-1342
   census's ranked #6 item). Census on the decomposed 3-layer
   TransformerEncoder fixture: 9 ``aten.select.int`` nodes (dim 0, indices

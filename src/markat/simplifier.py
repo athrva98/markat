@@ -37,7 +37,11 @@ from markat.passes.block_templates import (
     HierarchicalStats,
     run_hierarchical_egraph_simplification,
 )
-from markat.passes.folding import fold_affine_norms, fold_constants
+from markat.passes.folding import (
+    fold_affine_norms,
+    fold_constants,
+    fold_constants_has_candidates,
+)
 from markat.passes.fusion import eliminate_identities_and_cse, fuse_horizontal_linears
 from markat.passes.identities import eliminate_aten_scalar_identities
 from markat.quantization.planner import PlannerCostStats, run_mixed_precision_quantization
@@ -188,7 +192,12 @@ class MarkatSimplifier:
             eliminate_aten_scalar_identities(sub_gm, skip_rewrites=skip_rewrites)
         )
         if self.config.algebraic.enable_constant_folding:
-            events.extend(fold_constants(sub_gm, skip_rewrites=skip_rewrites))
+            # MKT-1358: regions have no shared index lifecycle (the caller
+            # counts one scan for the whole region transform), so the gate
+            # snapshot is built locally here; the predicate's proof (see
+            # passes.folding) makes skipping the folder a no-op.
+            if fold_constants_has_candidates(OpTypeIndex.from_graph(sub_gm)):
+                events.extend(fold_constants(sub_gm, skip_rewrites=skip_rewrites))
         if self.config.algebraic.enable_affine_folding:
             events.extend(fold_affine_norms(sub_gm, skip_rewrites=skip_rewrites))
         record_rewrites_from_events(sub_gm, events)
@@ -340,13 +349,21 @@ class MarkatSimplifier:
                 report, "structural_attention", self.config.record_phase_wall_time
             )
             phase_events: list[RewriteEvent] = []
-            # fold_constants stays ungated (MKT-1354 audit): its candidates
-            # are any pure nodes over an all-constant dependency closure
-            # (including zero-input calls), which op-type presence cannot
-            # prove absent.  It always runs and always invalidates the index.
-            _scan("structural_attention", gm)
-            phase_events.extend(fold_constants(gm, skip_rewrites=skip_rewrites))
-            _invalidate_op_index()
+            # MKT-1358: fold_constants is gated on candidate presence in
+            # the dependency closure, not op-type presence (which cannot
+            # prove absence -- pure placeholder-fed ops are ubiquitous).
+            # The predicate (passes.folding) proves: no non-impure call
+            # whose input nodes are all earlier get_attr seeds or empty
+            # means no node can enter the folder's environment, so the
+            # folder would evaluate nothing and return [].  A skipped fold
+            # mutates nothing and leaves the snapshot valid for the
+            # attention/idiom gates below; a fold that runs invalidates it.
+            if fold_constants_has_candidates(_index_for("structural_attention")):
+                _scan("structural_attention", gm)
+                phase_events.extend(fold_constants(gm, skip_rewrites=skip_rewrites))
+                _invalidate_op_index()
+            else:
+                _note_scan_skipped("structural_attention")
             # MKT-1346 profiling slice 2a: the three attention specializers
             # (MHA, functional SDPA, decomposed baddbmm) now share one
             # candidate snapshot instead of three sequential whole-graph
@@ -438,8 +455,20 @@ class MarkatSimplifier:
                 eliminate_aten_scalar_identities(gm, skip_rewrites=skip_rewrites)
             )
             if self.config.algebraic.enable_constant_folding:
-                _scan("algebraic", gm)
-                algebraic_batches.append(fold_constants(gm, skip_rewrites=skip_rewrites))
+                # MKT-1358: the region transform, CSE, and scalar-identity
+                # passes above ran since any structural snapshot was built,
+                # so force a fresh build at this gate rather than ever
+                # trusting a stale one; the build is counted under
+                # "algebraic" like every other gate build.
+                _invalidate_op_index()
+                if fold_constants_has_candidates(_index_for("algebraic")):
+                    _scan("algebraic", gm)
+                    algebraic_batches.append(
+                        fold_constants(gm, skip_rewrites=skip_rewrites)
+                    )
+                    _invalidate_op_index()
+                else:
+                    _note_scan_skipped("algebraic")
             if self.config.algebraic.enable_affine_folding:
                 _scan("algebraic", gm)
                 algebraic_batches.append(fold_affine_norms(gm, skip_rewrites=skip_rewrites))

@@ -23,6 +23,7 @@ from torch.nn.utils.fusion import (
 from markat.diagnostics.provenance import next_rewrite_key
 from markat.egraph.pass_runner import _cleanup_unused_submodules_and_buffers
 from markat.frontend.metadata import resolve_attr
+from markat.ir.op_index import OpTypeIndex
 from markat.report import RewriteEvent
 
 _AFFINE_MUL_TARGETS = frozenset({operator.mul, torch.mul})
@@ -51,6 +52,82 @@ _FUNC_LAYER_NORM_TARGETS = frozenset(
     t for t in (F.layer_norm, _ATEN_LAYER_NORM) if t is not None
 )
 
+#: ``fold_constants`` exclusions, shared verbatim by the folder and its
+#: MKT-1358 gate predicate so the two can never drift apart.
+_FOLD_IMPURE_TARGETS = frozenset(
+    {
+        torch.rand,
+        torch.randn,
+        torch.randint,
+        torch.empty,
+        torch.bernoulli,
+        torch.normal,
+    }
+)
+_FOLD_IMPURE_NAMES = frozenset(
+    {"rand", "randn", "randint", "empty", "bernoulli", "normal", "normal_", "uniform_"}
+)
+
+
+def _fold_target_is_impure(target: Any) -> bool:
+    """The folder's impure test, in its original short-circuit order."""
+    tname = getattr(target, "__name__", str(target))
+    return (
+        target in _FOLD_IMPURE_TARGETS
+        or tname in _FOLD_IMPURE_NAMES
+        or tname.endswith("_")
+    )
+
+
+def fold_constants_has_candidates(index: OpTypeIndex) -> bool:
+    """True when ``fold_constants`` could fold any node (MKT-1358).
+
+    Exact candidate definition (the folder's single in-order pass): a
+    ``call_function``/``call_method``/``call_module`` node that is not
+    impure (``_fold_target_is_impure``), whose ``all_input_nodes`` are all
+    already in the compile-time environment when reached, whose execution
+    succeeds, and whose result is a tensor/int/float/bool.  The environment
+    admits only ``get_attr`` nodes (when ``resolve_attr`` succeeds) and
+    previously folded calls; placeholders/outputs never enter it.
+
+    Absence proof: suppose a scan is skipped (this returns ``False``) yet
+    the folder would fold something, and take the earliest folded call in
+    iteration order.  Its inputs were all in the environment before it;
+    by earliness none of those inputs is a folded call, so every input is
+    a resolved ``get_attr`` -- hence an earlier seed in the
+    snapshot, including the vacuous case of a call with no node inputs at
+    all (literal-only ops such as ``operator.mul(2, 3)`` and zero-input
+    factories such as ``torch.full(...)``).  The impure test is the
+    folder's own, so this predicate returns ``True`` at that node --
+    contradiction.  With no folded node the folder returns ``[]`` before
+    any graph mutation, and it evaluates no call at all (evaluation is
+    reachable only past the all-inputs-in-environment check), so skipping
+    it is behavior-identical, side effects included.
+
+    Over-approximations kept deliberately (each only makes the scan run):
+    every ``get_attr`` seeds regardless of resolvability, execution
+    success and result type are not predicted, a ``call_module`` target is
+    not resolved, and an untrusted index answers ``True`` outright.  The
+    scan therefore still runs whenever a constant-rooted chain *might*
+    exist -- a pure op over placeholder-derived inputs alone (the common
+    no-fold graph) is what gets skipped, which op-type presence could
+    never prove.
+    """
+    if index.untrusted:
+        return True
+    seeds: set[Any] = set()
+    for node, op, target, inputs in index.node_structure:
+        if op == "get_attr":
+            seeds.add(node)
+            continue
+        if op not in ("call_function", "call_method", "call_module"):
+            continue
+        if _fold_target_is_impure(target):
+            continue
+        if all(inp in seeds for inp in inputs):
+            return True
+    return False
+
 
 def fold_constants(
     gm: fx.GraphModule, skip_rewrites: set[str] | None = None
@@ -60,16 +137,6 @@ def fold_constants(
     modules = dict(gm.named_modules())
     env: dict[fx.Node, Any] = {}
     folded_nodes: list[fx.Node] = []
-
-    impure_targets = {
-        torch.rand,
-        torch.randn,
-        torch.randint,
-        torch.empty,
-        torch.bernoulli,
-        torch.normal,
-    }
-    impure_names = {"rand", "randn", "randint", "empty", "bernoulli", "normal", "normal_", "uniform_"}
 
     for node in list(gm.graph.nodes):
         if node.op == "placeholder" or node.op == "output":
@@ -81,8 +148,7 @@ def fold_constants(
                 pass
             continue
 
-        tname = getattr(node.target, "__name__", str(node.target))
-        if node.target in impure_targets or tname in impure_names or tname.endswith("_"):
+        if _fold_target_is_impure(node.target):
             continue
 
         # Check if every Node dependency is already evaluated as a compile-time constant
