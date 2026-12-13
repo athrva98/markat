@@ -2949,6 +2949,114 @@ def test_rope_manual_traced_spelling_graph_rewrites_to_cat() -> None:
     assert any("aten.cat" in str(node.target) for node in gm.graph.nodes)
 
 
+class _RoPEWritesThenRMSNorm(nn.Module):
+    """Paired slice-writes, then a no-cast decomposed RMSNorm of the destination.
+
+    The fused RMSNorm node takes the destination itself as its input, so at
+    the slice-write recognizer's turn the destination has a consumer the
+    fused finder snapshot never contained (MKT-1363).
+    """
+
+    def __init__(self, dim: int = 16) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.randn(dim))
+
+    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        out = x.clone()
+        half = x.shape[-1] // 2
+        x1 = x[..., :half]
+        x2 = x[..., half:]
+        out[..., :half] = x1 * cos[..., :half] - x2 * sin[..., :half]
+        out[..., half:] = x2 * cos[..., half:] + x1 * sin[..., half:]
+        mean_square = (out * out).mean(dim=-1, keepdim=True)
+        return out * torch.rsqrt(mean_square + 1e-6) * self.weight
+
+
+class _RoPEWritesWithRMSNormReadBetween(nn.Module):
+    """No-cast decomposed RMSNorm reads the destination between the writes."""
+
+    def __init__(self, dim: int = 16) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.randn(dim))
+
+    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        out = x.clone()
+        half = x.shape[-1] // 2
+        x1 = x[..., :half]
+        x2 = x[..., half:]
+        out[..., :half] = x1 * cos[..., :half] - x2 * sin[..., :half]
+        mean_square = (out * out).mean(dim=-1, keepdim=True)
+        mid = out * torch.rsqrt(mean_square + 1e-6) * self.weight
+        out[..., half:] = x2 * cos[..., half:] + x1 * sin[..., half:]
+        return mid + out
+
+
+def test_rope_writes_then_rmsnorm_both_rewrite_over_shared_snapshot() -> None:
+    """MKT-1363: the inserted fused-RMSNorm consumer sits after both writes.
+
+    Over the fused sweep's single snapshot the destination's fused consumer
+    has no snapshot index; its interpolated live position is after the last
+    write, so the slice-write group still rewrites to cat (and the RMSNorm
+    chain still fuses), exactly as the fresh live-positions list did.
+    """
+    model = _RoPEWritesThenRMSNorm().eval()
+    inputs = _rope_inputs(1363)
+    gm, report = markat.simplify(
+        model, example_inputs=inputs, config=_struct_only_config(frontend="export")
+    )
+    assert len(_by_rule(report, RMSNORM_REWRITE_RULE)) == 1
+    assert len(_by_rule(report, ROPE_REWRITE_RULE)) == 1
+    assert _by_rule(report, ROPE_DECLINE_RULE) == []
+    assert _by_rule(report, ROPE_RULE) == []
+    assert not any("copy_" in str(node.target) for node in gm.graph.nodes)
+    with torch.no_grad():
+        assert torch.equal(model(*inputs), gm(*inputs))
+
+
+def test_rmsnorm_read_between_rope_writes_declines_intermediate_read() -> None:
+    """MKT-1363: the inserted fused-RMSNorm consumer sits between the writes.
+
+    Its interpolated live position is at or before the last write, so the
+    group declines as an intermediate read (keeping its diagnostic), exactly
+    as the fresh live-positions list decided.
+    """
+    model = _RoPEWritesWithRMSNormReadBetween().eval()
+    inputs = _rope_inputs(1364)
+    gm, report = markat.simplify(
+        model, example_inputs=inputs, config=_struct_only_config(frontend="export")
+    )
+    assert len(_by_rule(report, RMSNORM_REWRITE_RULE)) == 1
+    assert _by_rule(report, ROPE_REWRITE_RULE) == []
+    declines = _by_rule(report, ROPE_DECLINE_RULE)
+    assert len(declines) == 1
+    assert "before all paired writes" in declines[0].description
+    assert len(_by_rule(report, ROPE_RULE)) == 1
+    assert any("copy_" in str(node.target) for node in gm.graph.nodes)
+    with torch.no_grad():
+        assert torch.equal(model(*inputs), gm(*inputs))
+
+
+def test_interpolate_missing_user_positions_successor_and_trailing() -> None:
+    """MKT-1363 helper pin: successor-minus-a-half, and past-the-end trailing.
+
+    A sparse snapshot (live indices of nodes 0/2/4 only) interpolates the
+    skipped live nodes 1/3 to 1.5/3.5 -- on the correct side of every
+    snapshot index -- and the final node, encountered after every snapshot
+    node, to the snapshot length.
+    """
+    from markat.structure.specializer import _interpolate_missing_user_positions
+
+    gm = _manual_rope_graph(with_shape_meta=True)
+    live = list(gm.graph.nodes)
+    positions: dict[int, float] = {id(live[index]): index for index in (0, 2, 4)}
+    _interpolate_missing_user_positions(
+        gm, positions, {id(live[1]), id(live[3]), id(live[-1])}
+    )
+    assert positions[id(live[1])] == 1.5
+    assert positions[id(live[3])] == 3.5
+    assert positions[id(live[-1])] == 3.0
+
+
 # ---------------------------------------------------------------------------
 # MKT-1336 slice 2c: eager GQA attention -> SDPA recognizer.
 #
