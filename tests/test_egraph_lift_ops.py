@@ -21,6 +21,7 @@ from markat.egraph import _rs_bridge
 from markat.egraph.core import ClassMeta, EGraph, ENode
 from markat.egraph.pass_runner import (
     _resolve_size_arg_reshape_dims,
+    _resolve_size_arg_transpose_dims,
     _int_pairs,
     _is_algebraic_node,
     _is_load_bearing_clone,
@@ -2287,6 +2288,392 @@ def test_size_arg_resolver_declines_unsafe_spellings(stamps, make_args) -> None:
     }
     node = _case_reshape_node(stamps, make_args)
     assert _resolve_size_arg_reshape_dims(node) is None
+
+
+# ---------------------------------------------------------------------------
+# MKT-1357: transpose nodes whose dim arguments are ``size()`` calls lift
+# from propagated metadata under the MKT-1351 concrete+consistent contract.
+# Census before the fix (FX-traced, both engines): the method spelling
+# ``x.transpose(0, x.size(0))``, ``x.transpose(x.size(0), -1)``, the
+# negative-index ``x.size(-3)`` spelling, a different-source ``y.size(0)``,
+# the ``torch.transpose`` function spelling, and the ``aten.transpose.int``
+# spelling all passed the lifting gate yet 0 lifted -- every one survived
+# verbatim with its size() producer, because transpose lowering accepted
+# only literal int dims. Literal-dim spellings lifted in both forms.
+# ---------------------------------------------------------------------------
+
+
+class _SizeArgTransposeNet(nn.Module):
+    """Five size()-arg transpose spellings, runtime-valid on (2, 3, 4, 5)/(1, 7).
+
+    ``x.size(0)`` is 2, so the resolved dim pairs are (0, 2), (2, 3),
+    (1, 2), (0, 1) and (0, 2) -- four distinct unordered dim pairs.
+    """
+
+    def forward(
+        self, x: torch.Tensor, y: torch.Tensor
+    ) -> tuple[torch.Tensor, ...]:
+        trigger = -(-x)  # lifts and splices, so behaviour is tested under rewriting
+        a = x.transpose(0, x.size(0))  # dims (0, 2)
+        b = x.transpose(x.size(0), -1)  # dims (2, 3) after -1 normalization
+        c = torch.transpose(x, 1, x.size(0))  # dims (1, 2)
+        d = x.transpose(0, y.size(0))  # size source differs from input: dims (0, 1)
+        e = torch.ops.aten.transpose.int(x, 0, x.size(0))  # dims (0, 2)
+        return trigger, a, b, c, d, e
+
+
+def _transpose_census(gm: fx.GraphModule) -> list[fx.Node]:
+    nodes: list[fx.Node] = []
+    for node in gm.graph.nodes:
+        descriptor = lookup_op(node)
+        if descriptor is not None and descriptor.name == "transpose":
+            nodes.append(node)
+    return nodes
+
+
+def _size_nodes(gm: fx.GraphModule) -> list[fx.Node]:
+    return [
+        node
+        for node in gm.graph.nodes
+        if node.op == "call_method" and node.target == "size"
+    ]
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_size_arg_transposes_census_lift_end_to_end(
+    monkeypatch: pytest.MonkeyPatch, engine
+) -> None:
+    """All five size()-arg spellings passed the gate pre-fix yet 0 lifted;
+    post-fix each resolves to normalized literal dims and splices to the
+    canonical ``torch.transpose`` emission in both engines."""
+    monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
+    monkeypatch.setenv("MARKAT_EGRAPH", engine)
+    torch.manual_seed(1357)
+    x = torch.randn(2, 3, 4, 5)
+    y = torch.randn(1, 7)
+    gm = fx.symbolic_trace(_SizeArgTransposeNet().eval())
+    transpose_nodes = _transpose_census(gm)
+    assert len(transpose_nodes) == 5, engine
+    assert len(_size_nodes(gm)) == 5, engine
+    modules = dict(gm.named_modules())
+    assert all(_is_algebraic_node(n, modules) for n in transpose_nodes), engine
+    assert all(
+        any(isinstance(arg, fx.Node) for arg in n.args[1:]) for n in transpose_nodes
+    ), engine
+    with torch.no_grad():
+        reference = gm(x, y)
+    events = run_egraph_simplification(
+        gm,
+        config=AlgebraicConfig(enabled=True),
+        hardware=HardwareProfile(),
+        example_inputs=(x, y),
+    )
+    assert events, engine
+    with torch.no_grad():
+        output = gm(x, y)
+    assert all(torch.equal(ref, out) for ref, out in zip(reference, output)), engine
+    # No size() producer and no method/aten transpose spelling survives: the
+    # splice re-emits canonical torch.transpose over normalized literal dims
+    # (a/e share dims (0, 2) on the same input, so they emit once). Dim pairs
+    # are unordered -- transpose(d0, d1) always swaps the same two axes --
+    # so compare them as frozensets.
+    assert not _size_nodes(gm), engine
+    remaining = _transpose_census(gm)
+    assert remaining, engine
+    assert all(
+        n.op == "call_function" and n.target is torch.transpose for n in remaining
+    ), engine
+    assert {frozenset((n.args[1], n.args[2])) for n in remaining} == {
+        frozenset((0, 2)),
+        frozenset((2, 3)),
+        frozenset((1, 2)),
+        frozenset((0, 1)),
+    }, engine
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_size_arg_transposes_decline_under_declared_dynamic_shapes(
+    monkeypatch: pytest.MonkeyPatch, engine
+) -> None:
+    """A declared dynamic axis makes the propagated shapes symbolic, so the
+    size() substitution must decline exactly as before: the original
+    transpose nodes and their size() producers survive verbatim."""
+    from torch.export import Dim
+
+    monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
+    monkeypatch.setenv("MARKAT_EGRAPH", engine)
+    torch.manual_seed(1357)
+    x = torch.randn(2, 3, 4, 5)
+    y = torch.randn(1, 7)
+    gm = fx.symbolic_trace(_SizeArgTransposeNet().eval())
+    with torch.no_grad():
+        reference = gm(x, y)
+    run_egraph_simplification(
+        gm,
+        config=AlgebraicConfig(enabled=True),
+        hardware=HardwareProfile(),
+        example_inputs=(x, y),
+        dynamic_shapes={"x": {0: Dim("B", min=1, max=8)}},
+    )
+    with torch.no_grad():
+        output = gm(x, y)
+    assert all(torch.equal(ref, out) for ref, out in zip(reference, output)), engine
+    assert len(_transpose_census(gm)) == 5, engine
+    assert len(_size_nodes(gm)) == 5, engine
+    assert all(
+        any(isinstance(arg, fx.Node) for arg in n.args[1:])
+        for n in _transpose_census(gm)
+    ), engine
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_size_arg_transposes_decline_without_example_inputs(
+    monkeypatch: pytest.MonkeyPatch, engine
+) -> None:
+    """With no example inputs the propagated shapes carry fresh symbols, so
+    the substitution declines (never guesses) and does not raise. This path
+    also exercises the metadata placeholder-hint scan, which must skip
+    size()-arg transpose dims instead of int()-ing a Node (MKT-1357)."""
+    monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
+    monkeypatch.setenv("MARKAT_EGRAPH", engine)
+    torch.manual_seed(1357)
+    x = torch.randn(2, 3, 4, 5)
+    y = torch.randn(1, 7)
+    gm = fx.symbolic_trace(_SizeArgTransposeNet().eval())
+    with torch.no_grad():
+        reference = gm(x, y)
+    events = run_egraph_simplification(
+        gm,
+        config=AlgebraicConfig(enabled=True),
+        hardware=HardwareProfile(),
+        example_inputs=None,
+    )
+    assert isinstance(events, list), engine
+    with torch.no_grad():
+        output = gm(x, y)
+    assert all(torch.equal(ref, out) for ref, out in zip(reference, output)), engine
+    assert len(_transpose_census(gm)) == 5, engine
+    assert len(_size_nodes(gm)) == 5, engine
+    assert all(
+        any(isinstance(arg, fx.Node) for arg in n.args[1:])
+        for n in _transpose_census(gm)
+    ), engine
+
+
+def _case_transpose_node(stamps: dict[str, Any], make_args, aten: bool = False) -> fx.Node:
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    y = graph.placeholder("y")
+    if "x" in stamps:
+        x.meta["markat_shape"] = stamps["x"]
+    if "y" in stamps:
+        y.meta["markat_shape"] = stamps["y"]
+    if aten:
+        node = graph.call_function(torch.ops.aten.transpose.int, make_args(graph, x, y))
+    else:
+        node = graph.call_method("transpose", make_args(graph, x, y))
+    if "node" in stamps:
+        node.meta["markat_shape"] = stamps["node"]
+    return node
+
+
+def test_size_arg_transpose_resolver_accepts_concrete_spellings() -> None:
+    # Size arg in the second position, positive index.
+    node = _case_transpose_node(
+        {"x": (1, 4, 5), "node": (4, 1, 5)},
+        lambda g, x, y: (x, 0, _size(g, x, 0)),
+    )
+    assert _resolve_size_arg_transpose_dims(node) == (0, 1)
+    # Size arg in the first position; the literal -1 normalizes against the
+    # input rank, so the pair is absolute.
+    node = _case_transpose_node(
+        {"x": (1, 4, 5), "node": (1, 5, 4)},
+        lambda g, x, y: (x, _size(g, x, 0), -1),
+    )
+    assert _resolve_size_arg_transpose_dims(node) == (1, 2)
+    # Negative size() indices normalize against the source rank.
+    node = _case_transpose_node(
+        {"x": (1, 4, 5), "node": (4, 1, 5)},
+        lambda g, x, y: (x, _size(g, x, -3), 0),
+    )
+    assert _resolve_size_arg_transpose_dims(node) == (1, 0)
+    # The size() source need not be the transpose input.
+    node = _case_transpose_node(
+        {"x": (1, 4, 5), "y": (1, 7), "node": (4, 1, 5)},
+        lambda g, x, y: (x, 0, _size(g, y, 0)),
+    )
+    assert _resolve_size_arg_transpose_dims(node) == (0, 1)
+    # Both dims from size() args, resolving to the same axis (identity swap).
+    node = _case_transpose_node(
+        {"x": (1, 4, 5), "node": (1, 4, 5)},
+        lambda g, x, y: (x, _size(g, x, 0), _size(g, x, -3)),
+    )
+    assert _resolve_size_arg_transpose_dims(node) == (1, 1)
+    # A zero extent in the size source resolves like any other concrete dim.
+    node = _case_transpose_node(
+        {"x": (0, 4, 5), "node": (4, 0, 5)},
+        lambda g, x, y: (x, _size(g, x, 0), 1),
+    )
+    assert _resolve_size_arg_transpose_dims(node) == (0, 1)
+    # The aten.transpose.int spelling resolves identically (same args shape).
+    node = _case_transpose_node(
+        {"x": (1, 4, 5), "node": (4, 1, 5)},
+        lambda g, x, y: (x, 0, _size(g, x, 0)),
+        aten=True,
+    )
+    assert _resolve_size_arg_transpose_dims(node) == (0, 1)
+
+
+def test_size_arg_transpose_resolver_declines_malformed_and_literal_nodes() -> None:
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    x.meta["markat_shape"] = (1, 4, 5)
+    # The literal-only path owns all-int dims; the resolver declines them so
+    # the call site keeps exactly one owner per spelling.
+    literal = graph.call_method("transpose", (x, 0, 1))
+    literal.meta["markat_shape"] = (4, 1, 5)
+    assert _resolve_size_arg_transpose_dims(literal) is None
+    # Arity and a non-node input carry no dims to resolve.
+    assert _resolve_size_arg_transpose_dims(graph.call_method("transpose", (x, _size(graph, x, 0)))) is None
+    assert _resolve_size_arg_transpose_dims(graph.call_method("transpose", (5, 0, _size(graph, x, 0)))) is None
+    # A keyword spelling on the transpose node itself declines.
+    kwarg_node = graph.create_node(
+        "call_method", "transpose", (x, 0, _size(graph, x, 0)), {"dim1": 1}
+    )
+    kwarg_node.meta["markat_shape"] = (4, 1, 5)
+    assert _resolve_size_arg_transpose_dims(kwarg_node) is None
+
+
+@pytest.mark.parametrize(
+    "stamps,make_args",
+    [
+        # Symbolic size source shape (declared dynamic axis).
+        (
+            {"x": (1, 4, 5), "y": ("B", 7), "node": (4, 1, 5)},
+            lambda g, x, y: (x, 0, _size(g, y, 0)),
+        ),
+        # Symbolic transpose-node output shape.
+        (
+            {"x": (1, 4, 5), "node": ("B", 1, 5)},
+            lambda g, x, y: (x, 0, _size(g, x, 0)),
+        ),
+        # Symbolic transpose input shape.
+        (
+            {"x": ("B", 4, 5), "node": (4, 1, 5)},
+            lambda g, x, y: (x, 0, _size(g, x, 0)),
+        ),
+        # Missing size-source metadata.
+        (
+            {"x": (1, 4, 5), "node": (4, 1, 5)},
+            lambda g, x, y: (x, 0, _size(g, y, 0)),
+        ),
+        # Missing transpose-node metadata.
+        (
+            {"x": (1, 4, 5), "y": (1, 7)},
+            lambda g, x, y: (x, 0, _size(g, y, 0)),
+        ),
+        # Missing transpose-input metadata.
+        (
+            {"y": (1, 7), "node": (4, 1, 5)},
+            lambda g, x, y: (x, 0, _size(g, y, 0)),
+        ),
+        # Inconsistent metadata: dims (0, 1) swap (1,4,5) to (4,1,5), not (1,4,5).
+        (
+            {"x": (1, 4, 5), "node": (1, 4, 5)},
+            lambda g, x, y: (x, 0, _size(g, x, 0)),
+        ),
+        # Rank mismatch between input and output shapes.
+        (
+            {"x": (1, 4, 5), "node": (4, 1)},
+            lambda g, x, y: (x, 0, _size(g, x, 0)),
+        ),
+        # Resolved size() value is not a valid dim of the input (5 >= rank 3).
+        (
+            {"x": (1, 4, 5), "y": (5, 7), "node": (4, 1, 5)},
+            lambda g, x, y: (x, 0, _size(g, y, 0)),
+        ),
+        # Literal dim out of range, both directions.
+        (
+            {"x": (1, 4, 5), "node": (4, 1, 5)},
+            lambda g, x, y: (x, _size(g, x, 0), 5),
+        ),
+        (
+            {"x": (1, 4, 5), "node": (4, 1, 5)},
+            lambda g, x, y: (x, _size(g, x, 0), -4),
+        ),
+        # size() index out of range, both directions.
+        (
+            {"x": (1, 4, 5), "node": (4, 1, 5)},
+            lambda g, x, y: (x, 0, _size(g, x, 5)),
+        ),
+        (
+            {"x": (1, 4, 5), "node": (4, 1, 5)},
+            lambda g, x, y: (x, 0, _size(g, x, -4)),
+        ),
+        # size() with no index returns a tuple, not a dim.
+        (
+            {"x": (1, 4, 5), "node": (4, 1, 5)},
+            lambda g, x, y: (x, 0, g.call_method("size", (x,))),
+        ),
+        # Keyword spelling of the size() index declines.
+        (
+            {"x": (1, 4, 5), "node": (4, 1, 5)},
+            lambda g, x, y: (x, 0, g.create_node("call_method", "size", (x,), {"dim": 0})),
+        ),
+        # Computed (node), bool, and float dim spellings decline.
+        (
+            {"x": (1, 4, 5), "node": (4, 1, 5)},
+            lambda g, x, y: (x, 0, _size(g, x, x)),
+        ),
+        (
+            {"x": (1, 4, 5), "node": (4, 1, 5)},
+            lambda g, x, y: (x, 0, _size(g, x, True)),
+        ),
+        (
+            {"x": (1, 4, 5), "node": (4, 1, 5)},
+            lambda g, x, y: (x, True, _size(g, x, 0)),
+        ),
+        (
+            {"x": (1, 4, 5), "node": (4, 1, 5)},
+            lambda g, x, y: (x, 0.0, _size(g, x, 0)),
+        ),
+        # Non-size node arguments decline: x.shape getattr, the export
+        # aten.sym_size.int spelling, and a dim() call.
+        (
+            {"x": (1, 4, 5), "node": (4, 1, 5)},
+            lambda g, x, y: (x, 0, g.call_function(getattr, (x, "shape"))),
+        ),
+        (
+            {"x": (1, 4, 5), "node": (4, 1, 5)},
+            lambda g, x, y: (
+                x,
+                0,
+                g.call_function(torch.ops.aten.sym_size.int, (x, 0)),
+            ),
+        ),
+        (
+            {"x": (1, 4, 5), "node": (4, 1, 5)},
+            lambda g, x, y: (x, 0, g.call_method("dim", (x,))),
+        ),
+        # size() on a non-node source carries no propagated shape.
+        (
+            {"x": (1, 4, 5), "node": (4, 1, 5)},
+            lambda g, x, y: (x, 0, g.call_method("size", (5, 0))),
+        ),
+    ],
+)
+def test_size_arg_transpose_resolver_declines_unsafe_spellings(stamps, make_args) -> None:
+    import sympy
+
+    # String dims stand in for sympy symbols, the shape the dynamic
+    # propagation actually stamps; resolve them before building the case.
+    stamps = {
+        key: tuple(sympy.Symbol(d) if isinstance(d, str) else d for d in shape)
+        for key, shape in stamps.items()
+    }
+    node = _case_transpose_node(stamps, make_args)
+    assert _resolve_size_arg_transpose_dims(node) is None
+
 
 
 

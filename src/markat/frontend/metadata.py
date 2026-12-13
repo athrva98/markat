@@ -616,9 +616,20 @@ def _infer_placeholder_hints(
                 descriptor = lookup_op(node)
                 op_name = descriptor.name if descriptor is not None else None
                 if op_name == "transpose" and len(node.args) >= 3:
-                    d0, d1 = int(node.args[1]), int(node.args[2])
-                    req = max(d0 + 1 if d0 >= 0 else abs(d0), d1 + 1 if d1 >= 0 else abs(d1))
-                    min_rank[root_p] = max(min_rank[root_p], req)
+                    # MKT-1357: size()-arg dims are nodes, not literals, and
+                    # carry no literal rank hint -- skip them rather than
+                    # int() a Node (non-literal reshape dims decline the
+                    # same way in ``_reshape_target_dims``).
+                    d0_raw, d1_raw = node.args[1], node.args[2]
+                    if (
+                        isinstance(d0_raw, int)
+                        and not isinstance(d0_raw, bool)
+                        and isinstance(d1_raw, int)
+                        and not isinstance(d1_raw, bool)
+                    ):
+                        d0, d1 = int(d0_raw), int(d1_raw)
+                        req = max(d0 + 1 if d0 >= 0 else abs(d0), d1 + 1 if d1 >= 0 else abs(d1))
+                        min_rank[root_p] = max(min_rank[root_p], req)
                 elif op_name == "permute" and len(node.args) >= 2:
                     dims = node.args[1] if isinstance(node.args[1], (tuple, list)) else node.args[1:]
                     min_rank[root_p] = max(min_rank[root_p], len(dims))
@@ -991,10 +1002,23 @@ def _propagate_shapes_from_seeds(
                 node.meta["markat_shape"] = tuple(shape)
                 _stamp_dtype(node, dt0)
             elif op_name == "transpose" and s0 is not None and len(node.args) >= 3:
-                d0, d1 = int(node.args[1]), int(node.args[2])
+                # MKT-1357: only literal int dims swap here. A size()-arg dim
+                # is a Node whose value this pass does not resolve, so the
+                # node keeps the input-shape fallback (the reshape/view
+                # precedent in ``_reshape_output_shape``'s caller); the
+                # e-graph lift re-derives the swap from concrete metadata
+                # or declines. int() on a Node would crash propagation.
                 lst = list(s0)
-                if -len(lst) <= d0 < len(lst) and -len(lst) <= d1 < len(lst):
-                    lst[d0], lst[d1] = lst[d1], lst[d0]
+                d0_raw, d1_raw = node.args[1], node.args[2]
+                if (
+                    isinstance(d0_raw, int)
+                    and not isinstance(d0_raw, bool)
+                    and isinstance(d1_raw, int)
+                    and not isinstance(d1_raw, bool)
+                ):
+                    d0, d1 = int(d0_raw), int(d1_raw)
+                    if -len(lst) <= d0 < len(lst) and -len(lst) <= d1 < len(lst):
+                        lst[d0], lst[d1] = lst[d1], lst[d0]
                 node.meta["markat_shape"] = tuple(lst)
                 _stamp_dtype(node, dt0)
             elif op_name == "t" and s0 is not None and len(s0) == 2:
