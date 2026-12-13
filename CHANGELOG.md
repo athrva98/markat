@@ -775,6 +775,31 @@ All notable changes to Markat are documented here. This project follows
   structure in CI with measured parity pins.
 
 ### Fixed
+- MKT-1367: tied/shared `nn.MultiheadAttention` conversion no longer
+  corrupts later call sites. `mha_to_fast_sdpa` (and its causal/block-sparse
+  siblings) replaced the module object after rewriting only the first site
+  and then skipped every later site of the same module (the replacement no
+  longer passes the `isinstance(nn.MultiheadAttention)` gate), leaving them
+  calling `DecomposedFastAttention(return_tuple=False)` with their original
+  MHA kwargs and `getitem[0]` consumers -- batch-slicing the returned tensor
+  instead of extracting the attention output (measured pre-fix: simplify
+  raised shape/`need_weights` errors on a 2-call shared repro while a 1-call
+  control stayed at ~134 dB SQNR; MKT-1366 prototyping measured silent
+  corruption at 21.285 dB / 16.550 dB for 2 / 3 calls on its _ViTBlock-style
+  fixture). The conversion now plans every site of a tied module against
+  the original module before mutating anything, rewrites ALL sites (per-site
+  args, mask/causal/`need_weights` handling preserved), shares one
+  replacement when sites are compatible (unifying the tuple return when
+  sites differ only in tuple-vs-index0 consumption), clones per
+  compatibility group at fresh submodule names when masks/causal flags or
+  block-sparse schedules differ, and keeps the original module for a
+  declined site sibling to a conversion -- recorded as
+  `mha_specialization_declined`. Single-call behavior (module placement,
+  event text, counts) is unchanged. Sibling audit: functional-SDPA,
+  decomposed-baddbmm, eager-attention, RMSNorm and RoPE recognizers rewire
+  per node/chain with unique submodule names and have no first-site pattern;
+  structured-weight replacement is per unique module with an
+  interface-identical module, so tied `Linear` sites cannot diverge.
 - MKT-1364 (MKT-1309 item 3): range guards for the synthesized intermediates
   of the matmul/affine merge rules, via the MKT-1331 `const_bounds`
   summaries. Audit result: `absorb_scale_into_matmul` itself was already
