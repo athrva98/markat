@@ -16,9 +16,15 @@ All notable changes to Markat are documented here. This project follows
   `allowed_schemes` (no-quant baseline plus every admitted scheme).
   Per cell it asserts exception-free completion, ONNX checker validity,
   ORT-vs-torch fidelity SQNR at or above the config's own default floor, and
-  the verified-pristine census (step-graph `ScatterND` == 0, fusion events
-  > 0); a failing cell records its traceback, the matrix continues, and the
-  process exits nonzero. No fallback configuration is ever substituted.
+  the verified-pristine census (step-graph `ScatterND` == 0, structural
+  horizontal-fusion events > 0, and algebraic e-graph extraction work --
+  extractions, triggered rules, summed node delta -- beyond the documented
+  trivial-3 baseline as an interim floor; final e-graph floors are pinned by
+  the post-#316 measurement slice); a failing cell records its traceback, the
+  matrix continues, and the process exits nonzero. No fallback configuration
+  is ever substituted. The `smolvla-gate` job runs on the owner's registered
+  self-hosted GPU runner `markat-gpu` (`[self-hosted, gpu, windows]`, online):
+  GitHub-hosted CPU runners cannot verify the BF16/FP8 cells (#246).
   On today's code the gate is RED by design: the default pipeline crashes in
   the algebraic phase on this graph (#316) and FP8 fidelity sits below the
   SQNR floor (#259 V4) -- the job stays red until those root causes land.

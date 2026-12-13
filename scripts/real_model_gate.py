@@ -24,10 +24,14 @@ untouched. No phase is ever disabled as a fallback.
 Per cell the gate asserts: the cell completes with no exception; both exported
 ONNX graphs pass ``onnx.checker``; ORT-vs-torch rollout fidelity SQNR reaches
 the config's own default floor (``QuantizationConfig().min_sqnr_db``, read at
-runtime, never a looser local number); and the structural census is pristine
-on the items verified fixed during the #259 evaluation -- step-graph
-``ScatterND`` count is 0 (RoPE slice-writes eliminated) and horizontal-fusion
-rewrite events fire (> 0). Verification uses ``export_hoisted_bundle``'s
+runtime, never a looser local number); the structural census is pristine on
+the items verified fixed during the #259 evaluation (step-graph ``ScatterND``
+count is 0, RoPE slice-writes eliminated; horizontal -- i.e. structural --
+fusion events fire, > 0; fusion is NOT e-graph evidence); and the algebraic
+e-graph demonstrably does work beyond the trivial baseline (see the INTERIM
+floor note on ``egraph_census`` -- final floors are pinned by the post-#316
+measurement slice, not invented here). Verification uses
+``export_hoisted_bundle``'s
 default provider resolution for the Thor profile (CUDA EP preferred when the
 runtime provides it, then CPU); the providers actually used are recorded per
 cell. Skipped verification (no fidelity metrics) is a cell failure, never a
@@ -42,6 +46,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import time
 import traceback
@@ -63,6 +68,17 @@ from markat.config import QuantizationConfig, QuantScheme, SimplificationConfig
 
 PROMPT = "Pick up the cube and place it in the basket."
 SEED = 7
+DEFAULT_MODEL = "lerobot/smolvla_base"
+# Pinned checkpoint revision (snapshot present in the local HF cache during
+# the #259 evaluation); bump deliberately, never chase a moving main. The pin
+# applies only to the default model -- other CLI-selected checkpoints resolve
+# at their own HEAD.
+CHECKPOINT_REVISION = "5e8d12a6e2975b0e5e5fce7c8caf47c371d257b6"
+
+
+def revision_for_model(model_id: str) -> str | None:
+    """Pinned revision for the default checkpoint; None (unpinned) otherwise."""
+    return CHECKPOINT_REVISION if model_id == DEFAULT_MODEL else None
 
 
 class JointStep(nn.Module):
@@ -180,7 +196,12 @@ def build_cell_config(cell: MatrixCell, profile: TargetBackendProfile) -> Simpli
 
 
 def fusion_event_count(hoist_report: Any) -> int:
-    """Count rewrite events whose phase/rule names a fusion (scene + step reports)."""
+    """Count STRUCTURAL horizontal-fusion events (scene + step reports).
+
+    This counts ``horizontal_fusion`` structural rewrites. It is evidence that
+    structural fusion fired on the real graph; it is NOT algebraic/e-graph
+    evidence (see ``egraph_census``).
+    """
     total = 0
     for report in (hoist_report.scene_encoder_report, hoist_report.denoise_step_report):
         for event in report.rewrites or []:
@@ -188,6 +209,101 @@ def fusion_event_count(hoist_report: Any) -> int:
             if "fusion" in names:
                 total += 1
     return total
+
+
+# INTERIM e-graph floor (MKT-1369 fix round 1). The #259/#316 record shows
+# the e-graph firing only 3 trivial events on this graph -- that is the
+# documented trivial baseline. Until the post-#316 measurement slice pins
+# final floors from measured runs, each cell must exceed that baseline in
+# every dimension: > 3 extraction events, > 3 triggered rules in total, and
+# a strictly positive summed node delta. A no-op extraction cannot game
+# this: pass_runner emits no event at all when no rule triggered, and an
+# identity extraction has nodes_before == nodes_after (zero delta), so
+# splitting trivial renames across many extractions still fails on delta.
+INTERIM_MIN_EGRAPH_EXTRACTIONS = 3
+INTERIM_MIN_EGRAPH_TRIGGERED = 3
+
+_EXTRACTION_RE = re.compile(
+    r"Equality saturation applied (\d+) rule\(s\) \((.*)\), reducing subgraph cost"
+)
+
+
+def parse_triggered_rules(description: str) -> tuple[int, list[str]] | None:
+    """Parse (total, [rules]) from an extraction event description, or None."""
+    match = _EXTRACTION_RE.search(description or "")
+    if match is None:
+        return None
+    total = int(match.group(1))
+    body = match.group(2).strip()
+    rules = [part.strip() for part in body.split(",")] if body else []
+    return total, [rule for rule in rules if rule]
+
+
+def egraph_census(hoist_report: Any) -> dict[str, Any]:
+    """Algebraic e-graph work census from scene + step simplify reports.
+
+    Counts every ``phase="algebraic_egraph"`` event, then aggregates the
+    pass_runner extraction events (identifiable by their ``Equality
+    saturation applied N rule(s) (...)`` description, which carries the full
+    triggered-rule list and per-extraction ``nodes_before``/``nodes_after``):
+    extraction count, summed triggered-rule total, distinct rules, and
+    ``sum(nodes_before - nodes_after)`` over extraction events only.
+    Block-template events repeat whole-graph before/after counts per group,
+    so including them in the sum would double-count; they contribute to the
+    total event count but not to the extraction aggregates.
+    """
+    total_events = 0
+    extractions = 0
+    triggered_total = 0
+    distinct: set[str] = set()
+    node_delta = 0
+    for report in (hoist_report.scene_encoder_report, hoist_report.denoise_step_report):
+        for event in report.rewrites or []:
+            if getattr(event, "phase", "") != "algebraic_egraph":
+                continue
+            total_events += 1
+            parsed = parse_triggered_rules(getattr(event, "description", "") or "")
+            if parsed is None:
+                continue
+            extractions += 1
+            total, rules = parsed
+            triggered_total += total
+            distinct.update(rules)
+            node_delta += int(getattr(event, "nodes_before", 0)) - int(
+                getattr(event, "nodes_after", 0)
+            )
+    return {
+        "events": total_events,
+        "extractions": extractions,
+        "triggered_total": triggered_total,
+        "distinct_rules": sorted(distinct),
+        "distinct_rule_count": len(distinct),
+        "node_delta": node_delta,
+    }
+
+
+def current_egraph_engine() -> str:
+    """Engine that will run in this process, mirroring the bridge's selection."""
+    from markat.egraph._rs_bridge import requested_engine, rust_extension_available
+
+    if requested_engine() == "python":
+        return "python"
+    return "rust" if rust_extension_available() else "python"
+
+
+def egraph_parity_record(
+    census: dict[str, Any], engine: str, is_baseline: bool
+) -> dict[str, Any]:
+    """Both-engines parity record for the baseline cell (values filled by the
+    post-#316 measurement slice; today only the running engine's census is
+    present, the other engine stays None -- never fabricated)."""
+    record: dict[str, Any] = {
+        "is_baseline_cell": bool(is_baseline),
+        "rust": census if engine == "rust" else None,
+        "python": census if engine == "python" else None,
+        "status": "awaiting post-#316 measurement slice (both engines)",
+    }
+    return record
 
 
 def census_onnx_proto(proto: onnx.ModelProto) -> dict[str, int]:
@@ -212,6 +328,12 @@ def evaluate_cell(label: str, raw: dict[str, Any] | None, floor_db: float) -> di
         "step_scatternd": None,
         "scene_scatternd": None,
         "fusion_events": None,
+        "egraph_events": None,
+        "egraph_extractions": None,
+        "egraph_triggered_total": None,
+        "egraph_distinct_rules": None,
+        "egraph_node_delta": None,
+        "egraph_parity": None,
         "ep": [],
         "ort_skip_reason": None,
         "exception": None,
@@ -227,6 +349,12 @@ def evaluate_cell(label: str, raw: dict[str, Any] | None, floor_db: float) -> di
         "step_scatternd",
         "scene_scatternd",
         "fusion_events",
+        "egraph_events",
+        "egraph_extractions",
+        "egraph_triggered_total",
+        "egraph_distinct_rules",
+        "egraph_node_delta",
+        "egraph_parity",
         "ep",
         "ort_skip_reason",
         "exception",
@@ -257,9 +385,37 @@ def evaluate_cell(label: str, raw: dict[str, Any] | None, floor_db: float) -> di
         reasons.append(f"step ONNX ScatterND count {int(scatternd)} != 0")
     fusion = result["fusion_events"]
     if fusion is None:
-        reasons.append("fusion-event census unavailable")
+        reasons.append("structural horizontal-fusion census unavailable")
     elif int(fusion) <= 0:
-        reasons.append("fusion rewrite events == 0 (expected > 0)")
+        reasons.append(
+            "structural horizontal-fusion rewrite events == 0 (expected > 0; "
+            "structural evidence only, not e-graph evidence)"
+        )
+    # INTERIM e-graph floor: exceed the documented trivial-3 baseline in
+    # every dimension (see INTERIM_* note). Final floors are pinned by the
+    # post-#316 measurement slice; nothing here invents them.
+    extractions = result["egraph_extractions"]
+    triggered = result["egraph_triggered_total"]
+    node_delta = result["egraph_node_delta"]
+    if extractions is None or triggered is None or node_delta is None:
+        reasons.append("algebraic e-graph census unavailable")
+    else:
+        if int(extractions) <= INTERIM_MIN_EGRAPH_EXTRACTIONS:
+            reasons.append(
+                f"algebraic e-graph extractions {int(extractions)} <= interim floor "
+                f"(must exceed trivial-3 baseline {INTERIM_MIN_EGRAPH_EXTRACTIONS})"
+            )
+        if int(triggered) <= INTERIM_MIN_EGRAPH_TRIGGERED:
+            reasons.append(
+                f"algebraic e-graph triggered-rule total {int(triggered)} <= interim "
+                f"floor (must exceed trivial-3 baseline {INTERIM_MIN_EGRAPH_TRIGGERED})"
+            )
+        if int(node_delta) <= 0:
+            reasons.append(
+                f"algebraic e-graph summed node delta {int(node_delta)} <= 0 "
+                "(interim floor: extraction must actually shrink the graph; "
+                "no-op extractions have zero delta and cannot pass)"
+            )
     result["reasons"] = reasons
     result["passed"] = not reasons
     return result
@@ -309,18 +465,25 @@ def aggregate_exit_code(results: Sequence[dict[str, Any]]) -> int:
 def format_table(results: Sequence[dict[str, Any]]) -> str:
     """Human-readable per-cell summary table."""
     lines = [
-        f"{'cell':<24} {'result':<8} {'SQNR dB':>10} {'floor':>8} {'ScatterND':>10} {'fusion':>7}  EP / reasons",
-        "-" * 110,
+        f"{'cell':<24} {'result':<8} {'SQNR dB':>10} {'floor':>8} {'ScatterND':>10} {'fusion':>7} {'egraph ex/trig/delta':>22}  EP / reasons",
+        "-" * 140,
     ]
     for r in results:
         sqnr = "n/a" if r.get("sqnr_db") is None else f"{float(r['sqnr_db']):.2f}"
         scatter = "n/a" if r.get("step_scatternd") is None else str(r["step_scatternd"])
         fusion = "n/a" if r.get("fusion_events") is None else str(r["fusion_events"])
+        if r.get("egraph_extractions") is None:
+            egraph = "n/a"
+        else:
+            egraph = (
+                f"{r['egraph_extractions']}/{r['egraph_triggered_total']}"
+                f"/{r['egraph_node_delta']}"
+            )
         detail = ",".join(r.get("ep") or []) or (r.get("ort_skip_reason") or "")
         reasons = " | ".join(r.get("reasons") or [])
         lines.append(
             f"{r['cell']:<24} {'PASS' if r.get('passed') else 'FAIL':<8} {sqnr:>10} "
-            f"{float(r.get('floor_db') or 0.0):>8.2f} {scatter:>10} {fusion:>7}  {detail}"
+            f"{float(r.get('floor_db') or 0.0):>8.2f} {scatter:>10} {fusion:>7} {egraph:>22}  {detail}"
             + (f" :: {reasons}" if reasons else "")
         )
     passed = sum(1 for r in results if r.get("passed"))
@@ -333,8 +496,9 @@ def _load_policy_inputs(model_id: str, device: str) -> dict[str, Any]:
     from huggingface_hub import snapshot_download
     from lerobot.policies.smolvla.modeling_smolvla import SmolVLAPolicy
 
-    snapshot_download(model_id)
-    policy = SmolVLAPolicy.from_pretrained(model_id)
+    revision = revision_for_model(model_id)
+    snapshot_download(model_id, revision=revision)
+    policy = SmolVLAPolicy.from_pretrained(model_id, revision=revision)
     flow = policy.model.to(device).eval()
     cfg = flow.config
 
@@ -418,6 +582,8 @@ def run_real_cell(
     step_ok, step_err, step_census = _check_and_census(Path(bundle.step_onnx_path))
     checker_ok = bool(scene_ok and step_ok)
     fidelity = bundle.ort_rollout_fidelity
+    egraph = egraph_census(hoist_report)
+    is_baseline = cell.scheme is None
     return {
         "sqnr_db": float(fidelity.sqnr_db) if fidelity is not None else None,
         "checker_ok": checker_ok,
@@ -425,6 +591,16 @@ def run_real_cell(
         "step_scatternd": step_census["scatternd"],
         "scene_scatternd": scene_census["scatternd"],
         "fusion_events": fusion_event_count(hoist_report),
+        "egraph_events": egraph["events"],
+        "egraph_extractions": egraph["extractions"],
+        "egraph_triggered_total": egraph["triggered_total"],
+        "egraph_distinct_rules": egraph["distinct_rules"],
+        "egraph_node_delta": egraph["node_delta"],
+        "egraph_parity": (
+            egraph_parity_record(egraph, current_egraph_engine(), True)
+            if is_baseline
+            else None
+        ),
         "ep": list(bundle.ort_rollout_providers or ()),
         "ort_skip_reason": bundle.ort_rollout_skip_reason,
         "exception": None,
@@ -434,7 +610,7 @@ def run_real_cell(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="MKT-1369 hard real-model CI gate.")
-    parser.add_argument("--model", default="lerobot/smolvla_base", help="HF model id (CLI-selected)")
+    parser.add_argument("--model", default=DEFAULT_MODEL, help="HF model id (CLI-selected)")
     parser.add_argument("--out-dir", default="artifacts/real_model_gate")
     parser.add_argument("--num-steps", type=int, default=10)
     parser.add_argument(

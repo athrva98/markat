@@ -14,6 +14,7 @@ import importlib.util
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -36,6 +37,12 @@ def _passing_raw(floor_db: float) -> dict:
         "step_scatternd": 0,
         "scene_scatternd": 0,
         "fusion_events": 92,
+        "egraph_events": 14,
+        "egraph_extractions": 12,
+        "egraph_triggered_total": 40,
+        "egraph_distinct_rules": ["div_const_to_mul_recip", "layout_pushdown_reshape_mul"],
+        "egraph_node_delta": 25,
+        "egraph_parity": None,
         "ep": ["CPUExecutionProvider"],
         "ort_skip_reason": None,
         "exception": None,
@@ -187,6 +194,8 @@ def test_evaluate_cell_census_and_checker_reasons():
     result = gate.evaluate_cell("fp16", raw, floor)
     assert result["passed"] is False
     assert any("fusion" in reason for reason in result["reasons"])
+    # Fusion is structural evidence, never presented as e-graph evidence.
+    assert any("structural" in reason for reason in result["reasons"])
 
     raw = _passing_raw(floor)
     raw["checker_ok"] = False
@@ -242,3 +251,121 @@ def test_census_counts_zero_scatternd_on_synthetic_clean_proto():
 
 def test_aggregate_exit_code_empty_results_is_one():
     assert gate.aggregate_exit_code([]) == 1
+
+
+def _report_with_rewrites(scene_events, step_events):
+    return SimpleNamespace(
+        scene_encoder_report=SimpleNamespace(rewrites=list(scene_events)),
+        denoise_step_report=SimpleNamespace(rewrites=list(step_events)),
+    )
+
+
+def _extraction_event(total, rules, nodes_before, nodes_after):
+    return SimpleNamespace(
+        phase="algebraic_egraph",
+        rule_name="+".join(rules[:5]),
+        description=(
+            f"Equality saturation applied {total} rule(s) ({', '.join(rules)}), "
+            f"reducing subgraph cost 1.000 us -> 0.500 us"
+        ),
+        nodes_before=nodes_before,
+        nodes_after=nodes_after,
+    )
+
+
+def test_egraph_census_parses_extractions_and_excludes_template_delta():
+    template_event = SimpleNamespace(
+        phase="algebraic_egraph",
+        rule_name="block_template_instantiation",
+        description=(
+            "Saturated structural template abcdef012345 once and instantiated "
+            "its rewrite recipe across 4 isomorphic instance(s) (3 op step(s))"
+        ),
+        nodes_before=100,
+        nodes_after=90,
+    )
+    other_event = SimpleNamespace(
+        phase="horizontal_fusion",
+        rule_name="sibling_linear_fusion",
+        description="fused",
+        nodes_before=50,
+        nodes_after=40,
+    )
+    report = _report_with_rewrites(
+        [
+            _extraction_event(3, ["rule_a", "rule_b", "rule_a"], 10, 7),
+            template_event,
+            other_event,
+        ],
+        [_extraction_event(2, ["rule_b", "rule_c"], 20, 18)],
+    )
+    census = gate.egraph_census(report)
+    assert census["events"] == 3
+    assert census["extractions"] == 2
+    assert census["triggered_total"] == 5
+    assert census["distinct_rules"] == ["rule_a", "rule_b", "rule_c"]
+    assert census["distinct_rule_count"] == 3
+    # Extraction deltas only: (10-7) + (20-18); the template event's
+    # whole-graph 100->90 repeat must not be summed in.
+    assert census["node_delta"] == 5
+
+
+def test_parse_triggered_rules_non_extraction_returns_none():
+    assert gate.parse_triggered_rules("Saturated structural template x") is None
+    assert gate.parse_triggered_rules("") is None
+
+
+def test_interim_egraph_floor_noop_extraction_cannot_pass():
+    floor = gate.default_sqnr_floor_db()
+
+    raw = _passing_raw(floor)
+    raw["egraph_extractions"] = 9
+    raw["egraph_triggered_total"] = 9
+    raw["egraph_node_delta"] = 0
+    result = gate.evaluate_cell("fp16", raw, floor)
+    assert result["passed"] is False
+    assert any("node delta" in reason for reason in result["reasons"])
+
+    raw = _passing_raw(floor)
+    raw["egraph_extractions"] = gate.INTERIM_MIN_EGRAPH_EXTRACTIONS
+    result = gate.evaluate_cell("fp16", raw, floor)
+    assert result["passed"] is False
+    assert any("extractions" in reason for reason in result["reasons"])
+
+    raw = _passing_raw(floor)
+    raw["egraph_triggered_total"] = gate.INTERIM_MIN_EGRAPH_TRIGGERED
+    result = gate.evaluate_cell("fp16", raw, floor)
+    assert result["passed"] is False
+    assert any("triggered-rule total" in reason for reason in result["reasons"])
+
+    raw = _passing_raw(floor)
+    raw["egraph_extractions"] = None
+    result = gate.evaluate_cell("fp16", raw, floor)
+    assert result["passed"] is False
+    assert any("e-graph census unavailable" in reason for reason in result["reasons"])
+
+
+def test_egraph_parity_record_structure_for_baseline_cell():
+    census = {
+        "events": 3,
+        "extractions": 2,
+        "triggered_total": 5,
+        "distinct_rules": ["rule_a"],
+        "distinct_rule_count": 1,
+        "node_delta": 4,
+    }
+    rust_record = gate.egraph_parity_record(census, "rust", True)
+    assert rust_record["is_baseline_cell"] is True
+    assert rust_record["rust"] == census
+    assert rust_record["python"] is None
+    assert "post-#316 measurement slice" in rust_record["status"]
+
+    python_record = gate.egraph_parity_record(census, "python", True)
+    assert python_record["python"] == census
+    assert python_record["rust"] is None
+
+
+def test_checkpoint_revision_is_pinned():
+    assert gate.CHECKPOINT_REVISION == "5e8d12a6e2975b0e5e5fce7c8caf47c371d257b6"
+    assert gate.revision_for_model(gate.DEFAULT_MODEL) == gate.CHECKPOINT_REVISION
+    assert gate.revision_for_model("some/other-checkpoint") is None

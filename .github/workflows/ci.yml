@@ -272,15 +272,20 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  # Hard real-model gate (MKT-1369). Runs on the owner's self-hosted GPU
+  # runner (Windows, RTX 5060): ubuntu-latest CPU ORT can never verify the
+  # BF16/FP8 cells (#246), so a GitHub-hosted CPU job could never go green.
+  # The runner "markat-gpu" is REGISTERED AND ONLINE (labels: self-hosted,
+  # Windows, X64, gpu; repo Settings -> Actions -> Runners).
   smolvla-gate:
     needs: policy
     name: smolvla-gate
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, gpu, windows]
     timeout-minutes: 300
+    env:
+      HF_HOME: ${{ github.workspace }}/.hf-cache
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
       - uses: actions/setup-python@v5
         with:
@@ -288,39 +293,52 @@ jobs:
           cache: pip
           cache-dependency-path: pyproject.toml
 
-      - name: Install CPU-only PyTorch
+      # cu128 torch (the #259 eval-proven stack): ships the CUDA runtime DLLs
+      # the CUDA-12 ORT build needs on the Windows GPU host.
+      - name: Install CUDA PyTorch
         run: |
           python -m pip install --upgrade pip
-          python -m pip install torch==2.13.0 torchvision==0.28.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install torch==2.11.0+cu128 torchvision==0.26.0+cu128 --index-url https://download.pytorch.org/whl/cu128
 
-      - name: Install package
-        run: python -m pip install -e ".[dev]"
+      - name: Install package and GPU ONNX Runtime
+        run: |
+          python -m pip install -e ".[dev]"
+          python -m pip install "onnxruntime-gpu==1.23.2"
 
       - uses: dtolnay/rust-toolchain@1.90.0
 
       - name: Install build tooling
         run: python -m pip install maturin
 
+      # maturin build assumes MSVC build tools present on the self-hosted Windows host.
       - name: Build the Rust extension
         run: maturin build --release --out dist
 
-      - name: Install the built extension into the editable checkout
-        shell: bash
+      # Glob resolved inside Python via subprocess: PowerShell would pass a
+      # literal "dist/markat_compiler-*.whl" to pip, which rejects it.
+      - name: Install and copy the built extension into src/markat
+        shell: python
         run: |
-          python -m pip install --force-reinstall --no-deps dist/markat_compiler-*.whl
-          python - <<'PY'
           import glob
           import os
           import shutil
+          import subprocess
+          import sys
           import sysconfig
 
+          wheels = sorted(glob.glob(os.path.join("dist", "markat_compiler-*.whl")))
+          if len(wheels) != 1:
+              sys.exit(f"expected exactly one built wheel, found {wheels}")
+          subprocess.run(
+              [sys.executable, "-m", "pip", "install", "--force-reinstall", "--no-deps", wheels[0]],
+              check=True,
+          )
           site = sysconfig.get_paths()["purelib"]
           ext = glob.glob(os.path.join(site, "markat", "_egraph_rs*"))
           if not ext:
-              sys.exit(f"built wheel contains no _egraph_rs extension")
+              sys.exit("built wheel contains no _egraph_rs extension")
           shutil.copy2(ext[0], os.path.join("src", "markat", os.path.basename(ext[0])))
           print(f"copied {ext[0]} into src/markat/")
-          PY
 
       - name: Install real-model harness dependencies
         run: python -m pip install "lerobot==0.7.1" huggingface_hub
@@ -328,8 +346,8 @@ jobs:
       - name: Cache Hugging Face hub (lerobot/smolvla_base)
         uses: actions/cache@v4
         with:
-          path: ~/.cache/huggingface/hub
-          key: hf-hub-lerobot-smolvla_base-v1
+          path: .hf-cache/hub
+          key: hf-hub-lerobot-smolvla_base-v2
           restore-keys: |
             hf-hub-lerobot-smolvla_base-
 
