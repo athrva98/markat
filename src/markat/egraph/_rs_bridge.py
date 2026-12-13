@@ -182,7 +182,13 @@ class EGraphEngine:
         classes: dict[int, _ClassView] = {}
         for entry in self._graph.snapshot():
             cid, shape, dtype_tag, is_const, scalar_val = entry[:5]
-            bounds_max, bounds_min_nonzero, bounds_has_zero, raw_nodes = entry[5:]
+            (
+                bounds_max,
+                bounds_min_nonzero,
+                bounds_has_zero,
+                conflict,
+                raw_nodes,
+            ) = entry[5:]
             meta = ClassMeta(
                 shape=self._shape_from_tags(shape),
                 dtype=None if dtype_tag is None else self._dtypes.get(dtype_tag, dtype_tag),
@@ -191,6 +197,7 @@ class EGraphEngine:
                 const_bounds=None
                 if bounds_max is None
                 else (bounds_max, bounds_min_nonzero, bounds_has_zero),
+                conflict=conflict,
             )
             nodes: dict[ENode, None] = {}
             for op, args, attrs in raw_nodes:
@@ -267,6 +274,7 @@ class EGraphEngine:
             bounds[0] if bounds is not None else None,
             bounds[1] if bounds is not None else None,
             bounds[2] if bounds is not None else None,
+            meta.conflict if meta is not None else None,
         )
         canonical = ENode(node.op, canonical_args, node.attrs)
         existing = self._classes.get(cid)
@@ -287,6 +295,7 @@ class EGraphEngine:
             is_const=meta.is_const if meta is not None else False,
             scalar_val=meta.scalar_val if meta is not None else None,
             const_bounds=bounds,
+            conflict=meta.conflict if meta is not None else None,
         )
         if canonical.args and canonical.op != "var":
             if all(self._classes[self.find(arg)].meta.is_const for arg in canonical.args):

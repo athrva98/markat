@@ -2,7 +2,19 @@
 
 from __future__ import annotations
 
-from markat.egraph.slots import Block, Layout, concrete_shape
+import sympy
+
+from markat.egraph.slots import (
+    Block,
+    Layout,
+    SymDim,
+    canonical_dim,
+    concrete_shape,
+    dim_decline_reason,
+    dim_product,
+    exact_divide,
+    symbolic_shape,
+)
 
 
 def _identity(shape: tuple[int, ...]) -> Layout:
@@ -247,3 +259,245 @@ def test_guard_branches() -> None:
     # from_attrs: non-sequence shape/base/blocks groups.
     assert Layout.from_attrs(((2,), "x", (), ())) is None
     assert Layout.from_attrs(((2,), (2,), "x", ())) is None
+
+
+# -- MKT-1383 slice 1: symbolic monomial extents + straddling splits ---------
+
+
+def test_canonical_dim_spellings_and_declines() -> None:
+    b = sympy.Symbol("B", positive=True)
+    s = sympy.Symbol("S", positive=True)
+    assert canonical_dim(12) == 12
+    assert canonical_dim("12") == 12
+    assert canonical_dim("B") == SymDim(1, (("B", 1),))
+    assert canonical_dim("12*B*S**2") == SymDim(12, (("B", 1), ("S", 2)))
+    assert canonical_dim("3*B^2") == SymDim(3, (("B", 2),))
+    assert canonical_dim(b) == SymDim(1, (("B", 1),))
+    assert canonical_dim(2 * b * s) == SymDim(2, (("B", 1), ("S", 1)))
+    assert canonical_dim(sympy.Integer(7)) == 7
+    assert canonical_dim(SymDim(5, ())) == 5
+    assert canonical_dim(SymDim(2, (("B", 1),))) == SymDim(2, (("B", 1),))
+    # Declines: bools, floats, non-monomials, malformed text, other objects.
+    assert canonical_dim(True) is None
+    assert canonical_dim(2.0) is None
+    assert canonical_dim(None) is None
+    assert canonical_dim(object()) is None
+    assert canonical_dim("B+C") is None
+    assert canonical_dim("B/2") is None
+    assert canonical_dim("") is None
+    assert canonical_dim("2**B") is None
+    assert canonical_dim("B//2") is None
+    assert canonical_dim(b + 1) is None
+    assert canonical_dim(sympy.Rational(1, 2) * b) is None
+    assert canonical_dim(SymDim(0, (("B", 1),))) is None
+    assert canonical_dim(SymDim(1, (("1B", 1),))) is None
+    # Diagnostics name the reason category.
+    assert dim_decline_reason(12) is None
+    assert "boolean" in str(dim_decline_reason(True))
+    assert "non-integer" in str(dim_decline_reason(2.0))
+    assert "not a monomial" in str(dim_decline_reason("B+C"))
+    assert "not a monomial" in str(dim_decline_reason(b + 1))
+    assert "unsupported" in str(dim_decline_reason(object()))
+
+
+def test_exact_divide_and_dim_product() -> None:
+    assert exact_divide("B*S*768", "B*S*12") == 64
+    assert exact_divide("8*W", "W") == 8
+    assert exact_divide(12, 4) == 3
+    assert exact_divide("B**2", "B") == SymDim(1, (("B", 1),))
+    # Unprovable divisions decline, never guess.
+    assert exact_divide("7*B", "2*B") is None
+    assert exact_divide("B", "B*S") is None
+    assert exact_divide(6, 0) is None
+    assert exact_divide(-6, 2) is None
+    assert exact_divide("B+C", 2) is None
+    assert dim_product(("B", 2, "S")) == SymDim(2, (("B", 1), ("S", 1)))
+    assert dim_product(()) == 1
+    assert dim_product((0, 5)) == 0
+    assert dim_product((-2, 5)) is None
+    assert dim_product(("B+C",)) is None
+    assert symbolic_shape(("B", 3)) == (SymDim(1, (("B", 1),)), 3)
+    assert symbolic_shape(None) is None
+    assert symbolic_shape(("B+C", 3)) is None
+
+
+def test_symbolic_identity_and_permutation() -> None:
+    layout = Layout.identity(("B", "S", 768))
+    assert layout is not None
+    assert layout.is_identity()
+    assert layout.shape == (SymDim(1, (("B", 1),)), SymDim(1, (("S", 1),)), 768)
+    assert layout.blocks[0].extent == SymDim(1, (("B", 1),))
+    permuted = layout.permute((2, 0, 1))
+    assert permuted is not None
+    assert permuted.shape == (768, SymDim(1, (("B", 1),)), SymDim(1, (("S", 1),)))
+    assert permuted.permutation() == (2, 0, 1)
+    assert permuted.permute((1, 2, 0)) == layout
+    transposed = layout.transpose(0, 2)
+    assert transposed is not None and transposed.permutation() == (2, 1, 0)
+    # Non-representable extents are layout roots (None), never approximations.
+    assert Layout.identity(("B+C",)) is None
+    assert Layout.identity((2, 2.5)) is None
+    assert Layout.identity((True,)) is None
+
+
+def test_head_split_straddle_concrete_and_symbolic() -> None:
+    # Canonical MHA fixture: [B, S, D=H*Dh] -> reshape -> transpose(1, 2).
+    for shape in ((2, 5, 768), ("B", "S", 768)):
+        base = Layout.identity(shape)  # type: ignore[arg-type]
+        assert base is not None
+        split = base.unflatten(2, (12, 64))
+        assert split is not None
+        moved = split.transpose(1, 2)
+        assert moved is not None
+        # Base 2's digits straddle base 1's digit in flat order.
+        assert [block.base for block in moved.blocks] == [0, 2, 1, 2]
+        assert [block.extent for block in moved.blocks][1:] == [
+            12,
+            canonical_dim(shape[1]),
+            64,
+        ]
+        # Round trip: transpose back and merge the split returns the root.
+        back = moved.transpose(1, 2)
+        assert back == split
+        assert back is not None and back.flatten(2, 3) == base
+        # Reordering the split's own parts is still a barrier.
+        assert split.permute((0, 1, 3, 2)) is None
+
+
+def test_window_partition_straddle() -> None:
+    for shape in ((2, 56, 56, 96), ("B", 56, 56, 96)):
+        base = Layout.identity(shape)  # type: ignore[arg-type]
+        assert base is not None
+        split = base.unflatten(1, (4, 14))
+        assert split is not None
+        split = split.unflatten(3, (4, 14))
+        assert split is not None
+        assert split.shape[1:] == (4, 14, 4, 14, 96)
+        moved = split.permute((0, 1, 3, 2, 4, 5))
+        assert moved is not None
+        assert [block.base for block in moved.blocks] == [0, 1, 2, 1, 2, 3]
+        assert moved.permute((0, 1, 3, 2, 4, 5)) == split
+
+
+def test_symbolic_split_of_monomial_base() -> None:
+    mono = Layout.identity(("H*Dh",))
+    assert mono is not None
+    split = mono.unflatten(0, ("H", "Dh"))
+    assert split is not None
+    assert split.shape == (SymDim(1, (("H", 1),)), SymDim(1, (("Dh", 1),)))
+    # 64 is not a provable factor of H*Dh: decline.
+    assert mono.unflatten(0, ("H", 64)) is None
+    assert split.permute((1, 0)) is None
+    assert split.permute((0, 1)) == split
+
+
+def test_reshape_symbolic_inference_and_refinement() -> None:
+    base = Layout.identity(("B", "S", 768))
+    assert base is not None
+    inferred = base.reshape((-1, 12, 64))
+    assert inferred is not None
+    assert inferred.shape == (SymDim(1, (("B", 1), ("S", 1))), 12, 64)
+    assert [block.base for block in inferred.blocks] == [0, 1, 2, 2]
+    assert inferred.groups == (2, 1, 1)
+    # 7 does not divide 768: the -1 extent is unprovable, decline.
+    assert base.reshape((-1, 7)) is None
+    # A boundary inside the B block cannot be proven from its extent.
+    assert base.reshape((12, 64, -1)) is None
+    # Concrete refinement across whole blocks plus a split block.
+    concrete = _identity((2, 5, 768)).reshape((10, 12, 64))
+    assert concrete is not None
+    assert concrete.shape == (10, 12, 64)
+    assert [block.base for block in concrete.blocks] == [0, 1, 2, 2]
+    assert concrete.groups == (2, 1, 1)
+
+
+def test_symbolic_squeeze_flatten_unsqueeze() -> None:
+    layout = Layout.identity(("B", 1, 3))
+    assert layout is not None
+    squeezed = layout.squeeze()
+    assert squeezed is not None
+    assert squeezed.shape == (SymDim(1, (("B", 1),)), 3)
+    # A named symbolic extent is not a provable unit: squeeze is a no-op.
+    assert layout.squeeze(0) == layout
+    flat = Layout.identity(("B", "S", 768))
+    assert flat is not None
+    merged = flat.flatten(0, 1)
+    assert merged is not None
+    assert merged.shape == (SymDim(1, (("B", 1), ("S", 1))), 768)
+    assert merged.groups == (2, 1)
+    unsqueezed = flat.unsqueeze(1)
+    assert unsqueezed is not None and unsqueezed.shape[1] == 1
+
+
+def test_build_diagnostic_reasons() -> None:
+    # A straddling value builds and has no diagnostic.
+    straddled = (
+        (2, 12, 5, 64),
+        (2, 5, 768),
+        (Block(0, 2), Block(2, 12), Block(1, 5), Block(2, 64)),
+        (1, 1, 1, 1),
+    )
+    assert Layout.build(*straddled) is not None
+    assert Layout.decline_diagnostic(*straddled) is None
+    # Group product mismatch.
+    reason = Layout.decline_diagnostic((6,), (6,), (Block(0, 5),), (1,))
+    assert reason is not None and "group radix product" in reason
+    # Per-root-axis product mismatch.
+    reason = Layout.decline_diagnostic((2,), (6,), (Block(0, 2),), (1,))
+    assert reason is not None and "root axis 0" in reason
+    # Unrepresentable extents decline with their dim reason.
+    reason = Layout.decline_diagnostic(("B+C",), (1,), (), (0,))
+    assert reason is not None and "shape extent" in reason
+    reason = Layout.decline_diagnostic((1,), ("B+C",), (), (0,))
+    assert reason is not None and "base extent" in reason
+    reason = Layout.decline_diagnostic((1,), (1,), (Block(0, "B+C"),), (1,))
+    assert reason is not None and "block extent" in reason
+    # Structural declines.
+    assert Layout.decline_diagnostic((-1,), (1,), (), (0,)) is not None
+    assert Layout.decline_diagnostic((1,), (0,), (), (0,)) is not None
+    assert Layout.decline_diagnostic((1,), (1,), (), (1,)) is not None
+    assert Layout.decline_diagnostic((1,), (1,), (), (0, 0)) is not None
+    assert Layout.decline_diagnostic((1,), (1,), (), (True,)) is not None
+    assert Layout.decline_diagnostic((1,), (1,), (Block(-1, 1),), (1,)) is not None
+    assert Layout.decline_diagnostic((1,), (1,), (), 3) is not None  # type: ignore[arg-type]
+    # A block for a nonexistent root axis (empty base) reaches the range check.
+    reason = Layout.decline_diagnostic((6,), (), (Block(0, 6),), (1,))
+    assert reason is not None and "out of range" in reason
+    assert Layout.build((6,), (), (Block(0, 6),), (1,)) is None
+
+
+def test_attrs_symbolic_round_trip_and_static_pin() -> None:
+    # Static encodings are byte-identical to the pre-symbolic form.
+    assert _identity((2, 3)).to_attrs() == ((2, 3), (2, 3), ((0, 2), (1, 3)), (1, 1))
+    layout = Layout.identity(("B", "S", 768))
+    assert layout is not None
+    attrs = layout.to_attrs()
+    assert attrs[0] == ("B", "S", 768)
+    assert Layout.from_attrs(attrs) == layout
+    merged = layout.flatten(0, 1)
+    assert merged is not None and Layout.from_attrs(merged.to_attrs()) == merged
+    # Malformed symbolic extents decline at decode.
+    assert Layout.from_attrs((("B",), ("B", 3), ((0, "B+C"), (1, 3)), (1, 1))) is None
+    assert Layout.from_attrs((("B+C",), (1,), (), (0,))) is None
+
+
+def test_unflatten_and_reshape_edge_guards() -> None:
+    # Zero-block group guard on a directly constructed value.
+    assert Layout((2,), (2,), (), (0,)).unflatten(0, (2,)) is None
+    # Leftover unit block: consumption stops before the group end.
+    leftover = Layout((6,), (6,), (Block(0, 6), Block(0, 1)), (2,))
+    assert leftover.unflatten(0, (6,)) is None
+    # Pieces exhaust the blocks with extent still needed.
+    short = Layout((12,), (12,), (Block(0, 6),), (1,))
+    assert short.unflatten(0, (12,)) is None
+    # Garbage block extents decline in refinement.
+    garbage = Layout((6,), (6,), (Block(0, "B+C"),), (1,))  # type: ignore[arg-type]
+    assert garbage.unflatten(0, (6,)) is None
+    garbage_tail = Layout((12,), (12,), (Block(0, 2), Block(0, "B+C")), (2,))  # type: ignore[arg-type]
+    assert garbage_tail.unflatten(0, (12,)) is None
+    # A reshape whose flatten step cannot build declines.
+    broken = Layout((2, 3), (6,), (Block(0, 2),), (1,))
+    assert broken.reshape((6,)) is None
+    # permutation() refuses a group stream longer than the block stream.
+    over = Layout((2, 2, 2), (2, 2), (Block(0, 2), Block(1, 2)), (1, 1, 1))
+    assert over.permutation() is None
