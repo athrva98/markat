@@ -452,6 +452,30 @@ All notable changes to Markat are documented here. This project follows
   structure in CI with measured parity pins.
 
 ### Fixed
+- MKT-1370: quantization sensitivity, distortion budget, and the end-to-end
+  guardrail now cover *every* tensor output of a graph, not only the primary
+  (first) one. ``CalibrationProfiler`` measured amplification against the
+  primary output alone, so a layer feeding only a later output (e.g. a
+  hoisted scene encoder's cache tensors, 107 of 108 outputs on the SmolVLA
+  bundle) recorded ``amplification_factor`` at the 1e-6 floor, priced at
+  ~zero distortion (measured planner sum for the real scene graph:
+  1.4e-08 FP8 / 7.2e-07 INT8-static after MKT-1338/1339 inflation), and was
+  freely assigned the lowest-precision candidate while the primary output
+  certified the guardrail (real bundle: first output 27.35 dB vs all-output
+  18.18 dB; rollout 21.7 dB vs the 26.0 dB floor). References are now stored
+  as the batch-flattened concatenation of all tensor outputs (single-output
+  graphs flatten identically to before, so existing decisions are unchanged:
+  full suite and corpus pins green), amplification (legacy and Hutchinson,
+  channel weights applied per output segment) differences against every
+  output, and the planner/simplifier fidelity paths compare the same
+  all-output vectors. Two-head regression fixture: branch amplification
+  1e-6 -> 13.7, selection FP8 -> FP16, all-output SQNR 24.9 -> 51.5 dB.
+  No SQNR/cosine/relative-L2 floor moved. Residual (measured, tracked as
+  MKT-1372): the post-fix default rollout on the SmolVLA bundle measures
+  25.54 dB vs eager, still below the 26.0 dB floor -- each subgraph now
+  spends its own budget accurately, but both budgets compose (error
+  energies add across the scene/step graphs), and the cross-graph
+  budget split is MKT-1372's slice, not this one.
 - MKT-1345: re-pin the corpus/example manifests to the planner selections
   MKT-1338 (FP8 x20 + QDQ-overhead pricing) and MKT-1339 (INT8-static x150
   rollout-distortion pricing) legitimately produce. Measured changes: the

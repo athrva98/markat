@@ -465,6 +465,51 @@ def _extract_primary_tensor(out: Any) -> torch.Tensor | None:
     return None
 
 
+def _extract_output_tensors(out: Any) -> list[torch.Tensor]:
+    """Every tensor leaf of a graph output, depth-first in container order."""
+    if isinstance(out, torch.Tensor):
+        return [out]
+    if isinstance(out, (tuple, list)):
+        tensors: list[torch.Tensor] = []
+        for item in out:
+            tensors.extend(_extract_output_tensors(item))
+        return tensors
+    if isinstance(out, dict):
+        tensors = []
+        for item in out.values():
+            tensors.extend(_extract_output_tensors(item))
+        return tensors
+    return []
+
+
+def _output_reference_tensor(out: Any) -> torch.Tensor | None:
+    """Per-batch flattened concatenation of every tensor output.
+
+    Returns shape ``(batch, total_numel)`` when the outputs share a leading
+    batch dim (scalar outputs broadcast on it), so existing consumers that
+    average energy over ``shape[0]`` and flatten with ``reshape(-1)`` keep
+    their exact single-output semantics. Outputs with disagreeing leading
+    dims fall back to one flattened per-forward vector of shape ``(1, N)``.
+    ``None`` when the output carries no tensor at all.
+    """
+    tensors = _extract_output_tensors(out)
+    if not tensors:
+        return None
+    detached = [t.detach() for t in tensors]
+    batch = next((t.shape[0] for t in detached if t.ndim >= 1), None)
+    if batch is not None and all(
+        t.ndim == 0 or t.shape[0] == batch for t in detached
+    ):
+        parts = [
+            t.reshape(1, 1).expand(batch, 1)
+            if t.ndim == 0
+            else t.reshape(batch, -1)
+            for t in detached
+        ]
+        return torch.cat(parts, dim=1)
+    return torch.cat([t.reshape(-1) for t in detached]).unsqueeze(0)
+
+
 def _sample_activation_stats(
     chunks: list[torch.Tensor],
 ) -> tuple[torch.Tensor | None, float, float, float, float]:
@@ -726,12 +771,21 @@ class CalibrationProfiler:
 
         ref_outputs: list[torch.Tensor] = []
         out_energies: list[float] = []
+        # MKT-1370: sensitivity and reference energy cover *every* tensor
+        # output of the graph, not only the primary one. A layer feeding
+        # only a later output otherwise measures zero downstream effect.
+        base_out_tensors: list[torch.Tensor] | None = None
         try:
             with torch.no_grad():
-                for batch in batches:
+                for batch_idx, batch in enumerate(batches):
                     raw_out = gm(*batch)
-                    t_out = _extract_primary_tensor(raw_out)
+                    t_out = _output_reference_tensor(raw_out)
                     if t_out is not None:
+                        if batch_idx == 0:
+                            base_out_tensors = [
+                                t.detach().clone()
+                                for t in _extract_output_tensors(raw_out)
+                            ]
                         ref_outputs.append(t_out.detach().clone())
                         out_energies.append(float(t_out.detach().float().pow(2).sum().item()))
         finally:
@@ -742,13 +796,13 @@ class CalibrationProfiler:
         profile.mean_output_energy = sum(out_energies) / max(len(out_energies), 1)
 
         first_batch = batches[0]
-        base_out = ref_outputs[0].float() if ref_outputs else None
         chan_w_tensor: torch.Tensor | None = None
-        if base_out is not None and output_channel_weights is not None:
-            if len(output_channel_weights) == base_out.shape[-1]:
-                chan_w_tensor = torch.tensor(
-                    output_channel_weights, dtype=torch.float32, device=base_out.device
-                )
+        if base_out_tensors is not None and output_channel_weights is not None:
+            chan_w_tensor = torch.tensor(
+                output_channel_weights,
+                dtype=torch.float32,
+                device=base_out_tensors[0].device,
+            )
 
         for name, mod in target_modules.items():
             chunks = captured_inputs.get(name, [])
@@ -783,7 +837,7 @@ class CalibrationProfiler:
 
             amp = 1.0
             task_trace = 0.0
-            if base_out is not None and self.sensitivity_estimator == "hutchinson":
+            if base_out_tensors is not None and self.sensitivity_estimator == "hutchinson":
                 # MKT-305: Hutchinson Rademacher trace estimator. Each probe
                 # injects eps * v (v entries +-1) at this layer's output via
                 # a forward hook and finite-differences the task output,
@@ -810,23 +864,48 @@ class CalibrationProfiler:
                     holder["eps"] = 0.0
                     with torch.no_grad():
                         pert_raw = gm(*first_batch)
-                    pert_t = _extract_primary_tensor(pert_raw)
-                    if pert_t is None or float(holder["eps"]) <= 0.0:
+                    pert_tensors = _extract_output_tensors(pert_raw)
+                    if (
+                        len(pert_tensors) != len(base_out_tensors)
+                        or float(holder["eps"]) <= 0.0
+                    ):
                         raise RuntimeError("sensitivity hook did not fire for a probe")
-                    return (pert_t.float() - base_out) / float(holder["eps"])
+                    eps = float(holder["eps"])
+                    diffs = [
+                        (p.float() - b.float()) / eps
+                        for p, b in zip(pert_tensors, base_out_tensors)
+                    ]
+                    if len(diffs) == 1:
+                        return diffs[0]
+                    # Multi-output: weights apply per output segment whose
+                    # last dim matches, inside the tangent (the estimator's
+                    # own weighting keys on the flattened tangent instead).
+                    if chan_w_tensor is not None:
+                        diffs = [
+                            d * chan_w_tensor
+                            if d.ndim >= 1 and d.shape[-1] == chan_w_tensor.numel()
+                            else d
+                            for d in diffs
+                        ]
+                    return torch.cat([d.reshape(-1) for d in diffs])
 
                 ph = mod.register_forward_hook(_perturb_hook)
                 try:
                     with torch.no_grad():
+                        single_weighted = (
+                            len(base_out_tensors) == 1
+                            and chan_w_tensor is not None
+                            and base_out_tensors[0].ndim >= 1
+                            and len(output_channel_weights or ())
+                            == base_out_tensors[0].shape[-1]
+                        )
                         trace = estimate_hutchinson_trace(
                             _jvp,
                             tuple(out_shape),
                             num_probes=self.hutchinson_probes,
                             seed=self.hutchinson_seed,
                             channel_weights=(
-                                output_channel_weights
-                                if chan_w_tensor is not None
-                                else None
+                                output_channel_weights if single_weighted else None
                             ),
                         )
                     task_trace = trace / max(math.prod(out_shape), 1)
@@ -836,7 +915,7 @@ class CalibrationProfiler:
                     task_trace = 0.0
                 finally:
                     ph.remove()
-            elif base_out is not None:
+            elif base_out_tensors is not None:
                 # Legacy single-draw estimator (default): one Gaussian
                 # perturbation seeded 1337 per hook, exactly as pre-MKT-305,
                 # so default amplification factors are unchanged.
@@ -857,12 +936,21 @@ class CalibrationProfiler:
                 try:
                     with torch.no_grad():
                         pert_raw = gm(*first_batch)
-                    pert_t = _extract_primary_tensor(pert_raw)
-                    if pert_t is not None and noise_norm_sq > 0:
-                        diff = pert_t.float() - base_out
-                        if chan_w_tensor is not None:
-                            diff = diff * chan_w_tensor
-                        out_diff_sq = float(diff.pow(2).sum().item())
+                    pert_tensors = _extract_output_tensors(pert_raw)
+                    if (
+                        len(pert_tensors) == len(base_out_tensors)
+                        and noise_norm_sq > 0
+                    ):
+                        out_diff_sq = 0.0
+                        for pert_t, base_t in zip(pert_tensors, base_out_tensors):
+                            diff = pert_t.float() - base_t.float()
+                            if (
+                                chan_w_tensor is not None
+                                and diff.ndim >= 1
+                                and diff.shape[-1] == chan_w_tensor.numel()
+                            ):
+                                diff = diff * chan_w_tensor
+                            out_diff_sq += float(diff.pow(2).sum().item())
                         amp = (out_diff_sq / noise_norm_sq) ** 0.5
                 except Exception:
                     amp = 1.0

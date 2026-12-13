@@ -19,7 +19,7 @@ import torch.fx as fx
 import torch.nn as nn
 
 from markat.backends.profiles import QDQDialect, TargetBackendProfile
-from markat.calibration.profiler import CalibrationProfile, _extract_primary_tensor
+from markat.calibration.profiler import CalibrationProfile, _output_reference_tensor
 from markat.config import HardwareProfile, QuantScheme, QuantizationConfig
 from markat.cost_model import _dtype_bytes
 from markat.passes.folding import _set_submodule
@@ -515,8 +515,13 @@ def _measure_end_to_end_fidelity(
     with chunked_quantized_forwards(gm), torch.no_grad():
         for batch, ref_t in zip(verification_batches, reference_outputs):
             raw = gm(*batch)
-            app_t = _extract_primary_tensor(raw)
+            # MKT-1370: compare *every* tensor output (reference tensors are
+            # stored batch-flattened by the profiler/simplifier); a primary
+            # output that still passes must not certify the others.
+            app_t = _output_reference_tensor(raw)
             if app_t is not None:
+                if app_t.numel() != ref_t.numel():
+                    return None
                 ref_cat.append(ref_t.detach().float().reshape(-1).cpu())
                 approx_cat.append(app_t.detach().float().reshape(-1).cpu())
     if not ref_cat:
