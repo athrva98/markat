@@ -734,6 +734,34 @@ All notable changes to Markat are documented here. This project follows
   structure in CI with measured parity pins.
 
 ### Fixed
+- MKT-1364 (MKT-1309 item 3): range guards for the synthesized intermediates
+  of the matmul/affine merge rules, via the MKT-1331 `const_bounds`
+  summaries. Audit result: `absorb_scale_into_matmul` itself was already
+  safe -- it fires only on a constant scale times a constant weight, refuses
+  unknown bounds, and applies the tensor mul guard to the scale*weight
+  product (runtime scale x constant weight and constant scale x runtime
+  weight never fire in either engine; pinned). The residual overflow class
+  sat in the merges that materialise a new intermediate in the target dtype
+  with no range check at all: `matmul_assoc_right`/`matmul_assoc_left`
+  (`Y @ Z` / `X @ Y`), `affine_matmul_collapse` (`A @ B` and `b @ B`), and
+  the branch merges (`A + B`, plus `b1 + b2` in the double-affine merge).
+  Measured eager counterexamples (finite sequential vs inf reassociated):
+  float32 assoc/affine at 1e20 operands, float16 assoc at 1e2 operands with
+  a 1e-3 activation, float32 branch merge at 2e38 weights, and a float32
+  subnormal assoc intermediate (1e-22 operands, 1.9% relative against
+  sequential). All six rules now refuse exactly where the operands'
+  const_bounds prove the intermediate bound crosses the dtype maximum (or,
+  for matmul intermediates, lies wholly below the smallest normal); bounds
+  exactly at the dtype maximum still fire, and unknown/runtime bounds keep
+  the legacy fire -- that residual is unprovable statically (no element
+  bounds exist for runtime operands, and refusing every unbounded
+  reassociation would retire the rules), documented at the guard helpers.
+  Both engines mirror the guards; equivalence scenarios, Python unit tests
+  (per op/dtype, boundary, unknown-dtype fallback), and a native Rust engine
+  test pin them. Corpus saturation counts are unchanged on the entries
+  exercising these rules (`mixer_concat_matmul_horizontal` assoc_right 1,
+  `optimization_wide_fanout` double_affine 1, `diffusion_hoist_k8`
+  affine_collapse 1 + assoc_left 1).
 - MKT-1356: re-pin the pass-runner boundary-splicing expectation to the
   MKT-1351 contract. The fixture's ``y.view(y.size(0), -1)`` now resolves
   from concrete propagated shapes ``(2, -1)``, lifts as a reshape e-node,

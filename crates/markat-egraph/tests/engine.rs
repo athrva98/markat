@@ -432,6 +432,97 @@ fn branch_merges_and_shape_guards() {
     assert!(apply(&mut bad, "matmul_branch_merge").is_empty());
 }
 
+fn bounded_const(eg: &mut EGraph, name: &str, values: &[i64], bounds: (f64, f64, bool)) -> usize {
+    eg.add(
+        ENode::new("leaf", Vec::new(), vec![Attr::Str(name.to_string())]),
+        Some(ClassMeta {
+            shape: shape(values),
+            dtype: Some("torch.float32".to_string()),
+            is_const: true,
+            scalar_val: None,
+            const_bounds: Some(bounds),
+        }),
+    )
+}
+
+/// MKT-1364: synthesized matmul/add intermediates (assoc `Y @ Z`, affine
+/// collapse `A @ B` / `b @ B`, branch merge `A + B`) are refused when their
+/// MKT-1331 const_bounds cross the float32 maximum; a bound exactly at the
+/// maximum still fires.
+#[test]
+fn merges_refuse_overflowing_const_intermediates() {
+    let huge = (1e20, 1e20, false);
+    let mut eg = EGraph::new();
+    let x = leaf(&mut eg, "x", &[4, 8], false);
+    let y = bounded_const(&mut eg, "y", &[8, 16], huge);
+    let z = bounded_const(&mut eg, "z", &[16, 32], huge);
+    let inner = eg.add(
+        ENode::new("matmul", vec![x, y], Vec::new()),
+        Some(meta(&[4, 16], false)),
+    );
+    eg.add(
+        ENode::new("matmul", vec![inner, z], Vec::new()),
+        Some(meta(&[4, 32], false)),
+    );
+    assert!(apply(&mut eg, "matmul_assoc_right").is_empty());
+
+    let mut boundary = EGraph::new();
+    let x = leaf(&mut boundary, "x", &[4, 8], false);
+    let y = bounded_const(&mut boundary, "y", &[8, 16], (2.0, 2.0, false));
+    let z_max = 3.4028234663852886e38 / 32.0;
+    let z = bounded_const(&mut boundary, "z", &[16, 32], (z_max, z_max, false));
+    let inner = boundary.add(
+        ENode::new("matmul", vec![x, y], Vec::new()),
+        Some(meta(&[4, 16], false)),
+    );
+    boundary.add(
+        ENode::new("matmul", vec![inner, z], Vec::new()),
+        Some(meta(&[4, 32], false)),
+    );
+    assert_eq!(
+        apply(&mut boundary, "matmul_assoc_right"),
+        vec!["matmul_assoc_right"]
+    );
+
+    let mut branches = EGraph::new();
+    let x = leaf(&mut branches, "x", &[4, 8], false);
+    let a = bounded_const(&mut branches, "a", &[8, 16], (2e38, 2e38, false));
+    let b = bounded_const(&mut branches, "b", &[8, 16], (2e38, 2e38, false));
+    let m1 = branches.add(
+        ENode::new("matmul", vec![x, a], Vec::new()),
+        Some(meta(&[4, 16], false)),
+    );
+    let m2 = branches.add(
+        ENode::new("matmul", vec![x, b], Vec::new()),
+        Some(meta(&[4, 16], false)),
+    );
+    branches.add(
+        ENode::new("add", vec![m1, m2], Vec::new()),
+        Some(meta(&[4, 16], false)),
+    );
+    assert!(apply(&mut branches, "matmul_branch_merge").is_empty());
+
+    // Affine collapse: only the b @ B intermediate overflows (A @ B bound = 16).
+    let mut collapse = EGraph::new();
+    let x = leaf(&mut collapse, "x", &[4, 8], false);
+    let a = bounded_const(&mut collapse, "a", &[8, 16], (1e-20, 1e-20, false));
+    let b = bounded_const(&mut collapse, "b", &[16, 32], huge);
+    let bias = bounded_const(&mut collapse, "bias", &[16], huge);
+    let inner = collapse.add(
+        ENode::new("matmul", vec![x, a], Vec::new()),
+        Some(meta(&[4, 16], false)),
+    );
+    let affine = collapse.add(
+        ENode::new("add", vec![inner, bias], Vec::new()),
+        Some(meta(&[4, 16], false)),
+    );
+    collapse.add(
+        ENode::new("matmul", vec![affine, b], Vec::new()),
+        Some(meta(&[4, 32], false)),
+    );
+    assert!(apply(&mut collapse, "affine_matmul_collapse").is_empty());
+}
+
 #[test]
 fn transpose_involution_positive_and_negative_dims() {
     for dims in [(1i64, 2i64), (-1, -2)] {
