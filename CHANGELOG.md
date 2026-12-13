@@ -588,7 +588,9 @@ All notable changes to Markat are documented here. This project follows
   (`ExportedProgram.run_decompositions`; `torch.onnx.export` has no
   `decompositions` kwarg on 2.11/2.13) and gap-fills torch's global
   decomposition table (never overwriting a torch-provided entry), so the
-  exporter never sees the fused op. The decomposition matches the aten
+  exporter never sees the fused op. Op resolution is getattr-guarded for
+  torch 2.4-2.7, where `aten._fused_rms_norm` does not exist (added in
+  2.8), so import-time registration no-ops there. The decomposition matches the aten
   kernel bitwise on torch 2.13 (fp32/fp16/bf16/fp64, with/without gamma,
   eps given/None, including the `(out, inv_rms)` tuple) and exports the
   same Pow/ReduceMean/Add/Sqrt/Reciprocal/Mul ONNX form as the decomposed
