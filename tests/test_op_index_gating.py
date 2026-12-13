@@ -23,6 +23,7 @@ from markat.config import QuantizationConfig, SimplificationConfig
 from markat.ir.canonicalize import canonicalize_has_candidates
 from markat.ir.op_index import OpTypeIndex
 from markat.ir.ops_registry import GRID_SAMPLE_TARGETS
+from markat.passes.folding import fold_constants_has_candidates
 from markat.robotics.multistream import multistream_has_candidates
 from markat.structure.specializer import (
     attention_specialization_has_candidates,
@@ -118,6 +119,7 @@ def test_op_index_untrusted_targets_stay_conservative() -> None:
         assert multistream_has_candidates(index) is True
         assert attention_specialization_has_candidates(index) is True
         assert idiom_recognition_has_candidates(index) is True
+        assert fold_constants_has_candidates(index) is True
 
 
 def test_canonicalize_gate_triggers() -> None:
@@ -274,15 +276,17 @@ def test_noop_fixture_scans_drop_to_index_only() -> None:
     assert multistream.counters.get("pass_invocations", 0) == 0
 
     structural = report.cost_attribution["structural_attention"]
-    # fold_constants is ungated (always scans); attention still scans
-    # because call_module nodes exist (module types are not in the index);
-    # only the idiom sweep is skipped.  Two rebuilds: after fold ran, and
-    # after the attention scan ran.
-    assert structural.nodes_scanned == 2 * num_nodes
-    assert structural.counters["pass_invocations"] == 2
-    assert structural.counters["scans_skipped_no_candidates"] == 1
-    assert structural.counters["op_index_builds"] == 2
-    assert structural.counters["op_index_nodes_scanned"] == 2 * num_nodes
+    # MKT-1358: the fold scan is gated too -- every node here is
+    # placeholder-fed through call_module nodes, with no get_attr seed and
+    # no zero-input call, so no constant closure can exist.  The fold gate
+    # reuses the frontend snapshot; attention still scans because
+    # call_module nodes exist (module types are not in the index), and the
+    # idiom gate rebuilds after that scan ran: one build, two skips.
+    assert structural.nodes_scanned == num_nodes
+    assert structural.counters["pass_invocations"] == 1
+    assert structural.counters["scans_skipped_no_candidates"] == 2
+    assert structural.counters["op_index_builds"] == 1
+    assert structural.counters["op_index_nodes_scanned"] == num_nodes
 
 
 class _TwoInputSilu(nn.Module):
@@ -311,11 +315,14 @@ def test_placeholder_fed_zipper_is_not_gated() -> None:
     assert multistream.counters.get("scans_skipped_no_candidates", 0) == 0
     torch.testing.assert_close(gm(a, b), F.silu(a) + F.silu(b))
     # The batched graph contains a cat node created by the zipper; the
-    # structural gate rebuild (after fold) therefore sees the cat trigger
-    # and runs the idiom sweep instead of skipping it on a stale snapshot.
+    # structural gate rebuild therefore sees the cat trigger and runs the
+    # idiom sweep instead of skipping it on a stale snapshot.  The fold
+    # scan is gated on that same rebuild (MKT-1358): zipper output is
+    # still placeholder-derived throughout, with no get_attr seed or
+    # zero-input call, so no constant closure can exist there either.
     structural = report.cost_attribution["structural_attention"]
-    assert structural.counters["scans_skipped_no_candidates"] == 1  # attention
-    assert structural.counters["pass_invocations"] == 2  # fold + idiom sweep
+    assert structural.counters["scans_skipped_no_candidates"] == 2  # fold + attention
+    assert structural.counters["pass_invocations"] == 1  # idiom sweep only
 
 
 class _DecomposedRms(nn.Module):
@@ -345,9 +352,11 @@ def test_idiom_candidates_keep_the_sweep_and_events() -> None:
         actual = gm(x)
     torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-5)
     structural = report.cost_attribution["structural_attention"]
-    # Attention gated (no call_module/SDPA/bmm), idiom sweep kept (rsqrt).
-    assert structural.counters["scans_skipped_no_candidates"] == 1
-    assert structural.counters["pass_invocations"] == 2
+    # Fold gated (MKT-1358: every call here is placeholder-derived; the
+    # lone get_attr gain only feeds placeholder-derived muls), attention
+    # gated (no call_module/SDPA/bmm), idiom sweep kept (rsqrt).
+    assert structural.counters["scans_skipped_no_candidates"] == 2
+    assert structural.counters["pass_invocations"] == 1
     # Frontend canonicalize is gated on this graph (pow/mean methods are
     # not canonicalize triggers) yet the reference forward still ran.
     frontend = report.cost_attribution["frontend"]
@@ -408,12 +417,13 @@ def test_minimal_graph_gates_every_entry_scan() -> None:
     assert report.cost_attribution["frontend"].nodes_scanned == 0
     assert report.cost_attribution["multistream"].nodes_scanned == 0
     structural = report.cost_attribution["structural_attention"]
-    # Only the ungated fold scan remains; attention and idiom sweeps skip
-    # on the single post-fold snapshot.
-    assert structural.nodes_scanned == 2
-    assert structural.counters["pass_invocations"] == 1
-    assert structural.counters["scans_skipped_no_candidates"] == 2
-    assert structural.counters["op_index_builds"] == 1
+    # Every structural scan gates on the single frontend snapshot (no pass
+    # ever ran to invalidate it): fold, attention, and idiom all skip, and
+    # no structural build is counted at all.
+    assert structural.nodes_scanned == 0
+    assert structural.counters.get("pass_invocations", 0) == 0
+    assert structural.counters["scans_skipped_no_candidates"] == 3
+    assert structural.counters.get("op_index_builds", 0) == 0
     torch.testing.assert_close(gm(x), x)
 
 
