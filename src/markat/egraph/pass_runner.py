@@ -421,6 +421,20 @@ def _tensor_const_bounds(value: Any) -> tuple[float, float, bool] | None:
         return None
 
 
+#: View-module types whose output shares storage with their tensor input
+#: (MKT-1365 round 1). The snapshot guard follows these ``call_module``
+#: terminals backward locally; every other module terminal stops the
+#: component, since its output has fresh storage.
+_SNAPSHOT_VIEW_MODULE_TYPES = (
+    nn.Flatten,
+    nn.Unflatten,
+    nn.ChannelShuffle,
+    nn.PixelShuffle,
+    nn.PixelUnshuffle,
+    nn.Identity,
+)
+
+
 def _snapshot_input_tainted(node: fx.Node, modules: dict[str, nn.Module]) -> bool:
     """True when ``node``'s input alias-component reaches a non-algebraic consumer.
 
@@ -431,12 +445,18 @@ def _snapshot_input_tainted(node: fx.Node, modules: dict[str, nn.Module]) -> boo
     alias-preserving ops -- the shared ``_ALIAS_PRESERVING_NODE_NAMES`` set
     and short-name resolver from the same module (imported lazily: it
     imports this one transitively, so a module-level import would cycle).
-    Any non-algebraic consumer of any component member -- an in-place op on
-    a view, an opaque observer, or the graph output -- taints the input
-    (MKT-1365): folding the materializer to its input would re-read storage
-    that consumer may have mutated after the snapshot point, whether the
-    consumer sits on the input itself, on a descendant view, or on a
-    sibling view of a shared ancestor.
+    ``call_module`` terminals are followed backward locally through the
+    known view-module types only (``_SNAPSHOT_VIEW_MODULE_TYPES``; the
+    loop hoister's walk semantics for its other callers are unchanged), so
+    a materializer over e.g. an ``nn.Flatten`` output aliases the module's
+    input storage, while a non-view terminal such as ``nn.Linear`` stops
+    the component at its fresh output storage. Any non-algebraic consumer
+    of any component member -- an in-place op on a view, an opaque
+    observer, or the graph output -- taints the input (MKT-1365): folding
+    the materializer to its input would re-read storage that consumer may
+    have mutated after the snapshot point, whether the consumer sits on
+    the input itself, on a descendant view, or on a sibling view of a
+    shared ancestor.
     """
     if not node.args or not isinstance(node.args[0], fx.Node):
         return False
@@ -450,6 +470,18 @@ def _snapshot_input_tainted(node: fx.Node, modules: dict[str, nn.Module]) -> boo
     stack = list(component)
     while stack:
         current = stack.pop()
+        if (
+            current.op == "call_module"
+            and isinstance(
+                modules.get(str(current.target)), _SNAPSHOT_VIEW_MODULE_TYPES
+            )
+            and current.args
+            and isinstance(current.args[0], fx.Node)
+        ):
+            for ancestor in _alias_source_nodes(current.args[0], modules):
+                if ancestor not in component:
+                    component.add(ancestor)
+                    stack.append(ancestor)
         for user in current.users:
             if user in component:
                 continue

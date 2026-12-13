@@ -2949,6 +2949,40 @@ def test_load_bearing_clone_gate_snapshot_edge_cases() -> None:
     assert _is_load_bearing_clone(clone, {}) is False
 
 
+def test_load_bearing_materializer_gate_view_module_ancestor() -> None:
+    """Round-1: a materializer over a view-module output (nn.Flatten) aliases
+    the module's input storage, so a sibling-view mutation of that input
+    taints it. A non-view terminal (nn.Linear) has fresh output storage, so
+    the same sibling mutation does not taint a clone of its output."""
+
+    def _build(kind: str, materializer: str):
+        graph = fx.Graph()
+        x = graph.placeholder("x")
+        if kind == "flatten":
+            src = graph.call_module("flat", (x,))
+            modules = {"flat": nn.Flatten()}
+        else:
+            src = graph.call_module("lin", (x,))
+            modules = {"lin": nn.Linear(2, 2)}
+        sibling = graph.call_method("reshape", (x, -1))
+        mut = graph.call_method("add_", (sibling, 1.0))
+        node = graph.call_method(materializer, (src,))
+        out = graph.call_function(operator.mul, (node, 2.0))
+        graph.output((out, mut))
+        return node, modules
+
+    clone, modules = _build("flatten", "clone")
+    assert _is_load_bearing_clone(clone, modules) is True
+    contiguous, modules = _build("flatten", "contiguous")
+    assert _is_load_bearing_contiguous(contiguous, modules) is True
+    # Negative control: Linear output storage is fresh, so mutating ``x``
+    # through a sibling view cannot alias (or have aliased) the clone copy.
+    clone, modules = _build("linear", "clone")
+    assert _is_load_bearing_clone(clone, modules) is False
+    contiguous, modules = _build("linear", "contiguous")
+    assert _is_load_bearing_contiguous(contiguous, modules) is False
+
+
 class _ClonePermuteRoundtrip(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return x.permute(0, 2, 1).clone().permute(0, 2, 1) * 1.0
@@ -3098,6 +3132,30 @@ class _ContiguousSnapshotMutation(nn.Module):
         return w.t() + c * 1.0
 
 
+class _CloneFlattenSnapshotMutation(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.flat = nn.Flatten()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        c = self.flat(x).clone()
+        v = x.reshape(-1)
+        w = v.add_(1.0)
+        return w.reshape(2, 2) + c * 1.0
+
+
+class _ContiguousFlattenSnapshotMutation(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.flat = nn.Flatten()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        c = self.flat(x).contiguous()
+        v = x.reshape(-1)
+        w = v.add_(1.0)
+        return w.reshape(2, 2) + c * 1.0
+
+
 def _run_mutating_gm(monkeypatch: pytest.MonkeyPatch, engine: str, gm, sample):
     # The traced graph mutates its input through the view, so every
     # execution (reference, example inputs, post-pass output) runs on a
@@ -3148,6 +3206,30 @@ def test_contiguous_snapshot_through_view_mutation_declines(
     gm = fx.symbolic_trace(_ContiguousSnapshotMutation().eval())
     sample = torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]).t()
     assert not sample.is_contiguous()
+    events, reference, output = _run_mutating_gm(monkeypatch, engine, gm, sample)
+    assert torch.equal(output, reference), engine
+    assert len(_contiguous_nodes(gm)) == 1, engine
+    assert all("redundant_contiguous" not in e.description for e in events), engine
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_clone_flatten_snapshot_through_sibling_mutation_declines(
+    monkeypatch: pytest.MonkeyPatch, engine
+) -> None:
+    gm = fx.symbolic_trace(_CloneFlattenSnapshotMutation().eval())
+    sample = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+    events, reference, output = _run_mutating_gm(monkeypatch, engine, gm, sample)
+    assert torch.equal(output, reference), engine
+    assert len(_clone_nodes(gm)) == 1, engine
+    assert all("redundant_clone" not in e.description for e in events), engine
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_contiguous_flatten_snapshot_through_sibling_mutation_declines(
+    monkeypatch: pytest.MonkeyPatch, engine
+) -> None:
+    gm = fx.symbolic_trace(_ContiguousFlattenSnapshotMutation().eval())
+    sample = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
     events, reference, output = _run_mutating_gm(monkeypatch, engine, gm, sample)
     assert torch.equal(output, reference), engine
     assert len(_contiguous_nodes(gm)) == 1, engine

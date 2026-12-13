@@ -51,7 +51,13 @@ All notable changes to Markat are documented here. This project follows
   ``_ALIAS_PRESERVING_NODE_NAMES`` set, imported lazily to avoid the
   loop-hoister -> specializer -> pass-runner import cycle) -- and declines
   the materializer when any component member feeds a non-algebraic consumer;
-  direct-sibling behavior is unchanged. The contiguous gate gains the same
+  direct-sibling behavior is unchanged. ``call_module`` terminals are
+  followed backward locally through the known view-module types
+  (Flatten/Unflatten/ChannelShuffle/PixelShuffle/PixelUnshuffle/Identity)
+  only, so a materializer over a view-module output aliases the module's
+  input storage while a non-view terminal (e.g. Linear, fresh output
+  storage) stops the component; loop-hoister walk semantics are unchanged
+  for its other callers. The contiguous gate gains the same
   helper (one-line reuse): a non-contiguous input makes ``contiguous``
   materialize the same snapshot copy, and the gate carries no stride
   metadata to distinguish that case from the identity. Both bypasses were
