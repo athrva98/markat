@@ -52,6 +52,7 @@ pub mod egraph;
 pub mod ematching;
 pub mod extract_dag;
 pub mod fastmap;
+pub mod generated_rules;
 pub mod rules;
 pub mod saturation;
 pub mod slots;

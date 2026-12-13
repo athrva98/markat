@@ -7,6 +7,22 @@ All notable changes to Markat are documented here. This project follows
 ## [Unreleased]
 
 ### Added
+- MKT-1386 (GH#336, SPIKE — no production wiring): declarative e-graph
+  rule DSL (`theory_dsl.py`, typed `RuleSpec` with soundness tier, LHS
+  conjunct, registered meta guards, attribute scans, transforms, and
+  RHS actions, plus a validator that rejects untranslatable specs) and
+  an AOT dual code generator (`scripts/generate_egraph_rules.py`,
+  requires `rustfmt` for the Rust target's checked-in formatting) that
+  compiles 15 scalar/identity/attribute-scan rules into both
+  `generated_rules.py` and `generated_rules.rs`. The hand-written rules
+  are untouched and remain authoritative; generated-vs-handwritten
+  exact-state equivalence, malformed-attribute decline parity (the
+  generated Python declines nodes the hand-written reference raises
+  on, matching the generated Rust), and generator idempotence/drift
+  are pinned by tests. This is go/no-go evidence for MKT-1302 only:
+  the remaining 42 rules (slot-algebra layout rules, tensor-constant
+  bounds folds, slice/conv/concat scans, affine chains) are not yet
+  expressible and are documented as deferred in `theory_dsl.py`.
 - MKT-1340 (#255 extensions): repeat_interleave KV + chunk-spelling RoPE.
   Census (torch 2.13, auto + export ingests): pure
   ``k.repeat_interleave(n_rep, dim=1)`` eager GQA chains counted 0 (the
