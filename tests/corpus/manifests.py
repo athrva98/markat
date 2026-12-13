@@ -732,7 +732,13 @@ MANIFESTS: dict[str, Manifest] = {
             "boundary_dedupe_rule": "identical_constant_cut",
             "boundary_promoted_count": 3,
             "boundary_promotion_rule": "constant_cut_to_step_initializer",
-            "hoisted_call_ops": 203,
+            # MKT-1383 re-pin (measured): the factorised slot algebra
+            # composes two layout ops in the hoisted step graph that the
+            # Class-C barrier previously declined (straddling blocks now
+            # compose), so hoisted_call_ops drops 203 -> 201 in both
+            # engines; step_call_ops, flop ratio, boundary props and all
+            # fidelity floors are unchanged.
+            "hoisted_call_ops": 201,
             "num_steps": 4,
             "rollout_flop_reduction_ratio": 0.383194,
             "step_call_ops": 157,
