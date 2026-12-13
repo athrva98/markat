@@ -7,6 +7,38 @@ All notable changes to Markat are documented here. This project follows
 ## [Unreleased]
 
 ### Added
+- MKT-1376: per-island e-graph saturation + size-aware equal-cost
+  acceptance. The saturation driver decomposes the lifted graph into
+  connected islands at the non-lifted separators (direct FX edges, shared
+  lifted e-classes, and e-class connectivity through internal e-nodes;
+  constants/placeholders are terminals), copies each island's sink closure
+  into its own e-graph, and saturates/prices/splices per island in graph
+  order under `egraph_node_limit` -- an island at or over the limit declines
+  individually with a diagnostic event instead of the whole graph being
+  skipped (measured blocker on the real SmolVLA step: 2804 lifted e-nodes
+  > 2500 tripped the whole-graph limit and triggered zero rules). Acceptance
+  is per island: besides the legacy strict work-cost improvement, an island
+  whose work cost ties at the typical binding (no sampled endpoint
+  regression) accepts iff its deterministic size tuple -- materialised
+  e-node count, then FX call-node count (island members plus exclusive
+  boundary producers vs emitted nodes, layout steps and cat coalescing
+  accounted), then parameter/activation bytes from class meta -- strictly
+  improves, recorded on the island's event (per-island events with
+  telescoping nodes_before/after; the last accepted event absorbs the
+  shared fold/resynthesis delta). Equal cost AND equal size still declines.
+  The size-tie path is disabled on representative-clone runs
+  (`resynthesize=False`): a tie canonicalisation there becomes a per-instance
+  recipe (measured on `robotics_vla_flow_step`: node_delta -9 with clone
+  ties, -45 without, -36 strict-everywhere baseline; the real-graph run
+  keeps the size-tie). The MKT-1368 dtype probe guard runs unchanged inside
+  every island splice, and emission target names now exclude
+  dtype-declined sinks' dead nodes. Real SmolVLA (thor/noquant default
+  config, hoisted scene+step, eval venv): egraph accepted extractions
+  3 -> 87, triggered-rule sum 204, event node-delta sum 27, zero declines,
+  identical on both engines; scene 1185 -> 1185 call ops, step 2542 -> 2518.
+  No matmul-rule wins are claimed (still zero matmul rules triggered; that
+  is MKT-1377). Corpus manifests re-pinned where per-island events/sizes
+  legitimately moved (19 entries; fidelity floors unchanged and cleared).
 - MKT-1363 (profiling, MKT-1346 remainder): the fused idiom sweep
   materializes the ordered node list exactly once. The sweep now builds the
   snapshot's position index alongside the snapshot that already fed the four

@@ -2191,6 +2191,11 @@
     },
     {
       "count": 1,
+      "phase": "algebraic_egraph",
+      "rule": "layout_canonical_permute"
+    },
+    {
+      "count": 1,
       "phase": "canonicalize",
       "rule": "permute_to_function"
     },
