@@ -573,3 +573,91 @@ def test_mha_shared_module_block_sparse_sites(differing_masks: bool) -> None:
     assert len(bs_mods) == (2 if differing_masks else 1)
     assert not any(isinstance(mod, nn.MultiheadAttention) for mod in gm.modules())
     assert [e.rule_name for e in report.rewrites].count("mha_to_block_sparse_attention") == 2
+
+
+def test_mha_shared_module_batch_first_false() -> None:
+    """MKT-1367 reviewer pin: a tied seq-first (`batch_first=False`) MHA
+    converts every site to one shared replacement with the layout propagated."""
+    torch.manual_seed(1372)
+
+    class SeqFirstSharedMHA(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.attn = nn.MultiheadAttention(embed_dim=64, num_heads=4, batch_first=False)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            a, _ = self.attn(x, x, x, need_weights=False)
+            b, _ = self.attn(a, a, a, need_weights=False)
+            return b
+
+    model = SeqFirstSharedMHA().eval()
+    x = torch.randn(16, 2, 64)  # [S, B, E]
+    gm, report = markat.simplify(model, example_inputs=x, config=_struct_only_config())
+
+    with torch.no_grad():
+        assert torch.allclose(model(x), gm(x), atol=1e-5)
+    fast_mods = [mod for mod in gm.modules() if isinstance(mod, DecomposedFastAttention)]
+    assert len(fast_mods) == 1 and fast_mods[0].batch_first is False
+    assert not any(isinstance(mod, nn.MultiheadAttention) for mod in gm.modules())
+    assert [e.rule_name for e in report.rewrites].count("mha_to_fast_sdpa") == 2
+
+
+def test_mha_shared_module_across_two_parent_modules() -> None:
+    """MKT-1367 reviewer pin: one MHA object shared by two different parent
+    modules converts once and serves both parents' call sites."""
+    torch.manual_seed(1373)
+
+    class AttnParent(nn.Module):
+        def __init__(self, attn: nn.MultiheadAttention) -> None:
+            super().__init__()
+            self.attn = attn
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            a, _ = self.attn(x, x, x, need_weights=False)
+            return a
+
+    class TwoParentSharedMHA(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            shared = nn.MultiheadAttention(embed_dim=64, num_heads=4, batch_first=True)
+            self.left = AttnParent(shared)
+            self.right = AttnParent(shared)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.right(self.left(x))
+
+    model = TwoParentSharedMHA().eval()
+    x = torch.randn(2, 16, 64)
+    gm, report = markat.simplify(model, example_inputs=x, config=_struct_only_config())
+
+    with torch.no_grad():
+        assert torch.allclose(model(x), gm(x), atol=1e-5)
+    fast_mods = [mod for mod in gm.modules() if isinstance(mod, DecomposedFastAttention)]
+    assert len(fast_mods) == 1
+    assert not any(isinstance(mod, nn.MultiheadAttention) for mod in gm.modules())
+    assert [e.rule_name for e in report.rewrites].count("mha_to_fast_sdpa") == 2
+
+
+def test_mha_shared_module_converted_graph_exports_to_onnx_and_ort_matches(tmp_path) -> None:
+    """MKT-1367 reviewer pin (#286 pattern): the tied-converted graph exports
+    to ONNX and ORT execution matches the eager module at the file's
+    existing atol=1e-5 MHA parity precedent."""
+    import onnxruntime as ort
+
+    torch.manual_seed(1374)
+    model = _SharedMHAModel(2).eval()
+    x = torch.randn(2, 16, 64)
+    gm, report = markat.simplify(model, example_inputs=x, config=_struct_only_config())
+    assert [e.rule_name for e in report.rewrites].count("mha_to_fast_sdpa") == 2
+    assert any(isinstance(mod, DecomposedFastAttention) for mod in gm.modules())
+
+    out_path = str(tmp_path / "shared_mha.onnx")
+    markat.export_onnx(gm, (x,), output_path=out_path, verify_ort=False)
+    sess = ort.InferenceSession(out_path, providers=["CPUExecutionProvider"])
+    feed = {sess.get_inputs()[i].name: x.numpy() for i in range(len(sess.get_inputs()))}
+    ort_out = torch.from_numpy(sess.run(None, feed)[0])
+
+    with torch.no_grad():
+        ref = model(x)
+    assert ort_out.shape == ref.shape
+    assert torch.allclose(ref, ort_out, atol=1e-5)
