@@ -20,10 +20,21 @@ def _attr_key(value: Any) -> Any:
     (MKT-1306). Zero floats therefore key on their sign bit; every other
     value keeps its plain Python equality/hash.
     """
+    # Numeric kinds are tagged (MKT-1368): Python ``32 == 32.0`` and the
+    # hashes agree, so an untagged key hashconses an int scalar onto a float
+    # scalar class, while the native engine keeps ``Attr::Int`` and
+    # ``Attr::Float`` distinct -- the two engines would then diverge, and
+    # extraction could emit a float literal where the graph carried an int
+    # literal (flipping tensor promotion on integral operands). Bool is
+    # checked before int because ``bool`` subclasses it.
+    if isinstance(value, bool):
+        return ("_bool_", value)
+    if isinstance(value, int):
+        return ("_int_", value)
     if isinstance(value, float):
         if value == 0.0:
             return ("_float_zero_", math.copysign(1.0, value))
-        return value
+        return ("_float_", value)
     if isinstance(value, tuple):
         return tuple(_attr_key(item) for item in value)
     return value

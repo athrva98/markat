@@ -879,6 +879,166 @@ def _layout_steps(layout: Layout) -> list[tuple[Any, ...]]:
     return steps
 
 
+#: Emitted-dtype markers for literal scalar classes (MKT-1368): an int
+#: literal operand is a *weak int* and a float literal a *weak float* in
+#: torch's promotion rules, so neither carries a tensor dtype of its own.
+_WEAK_INT = "weak_int"
+_WEAK_FLOAT = "weak_float"
+
+#: Operand shapes above this numel probe as 0-dim instead (the probe only
+#: reads result dtypes; an oversized dummy would waste allocation).
+_PROBE_MAX_NUMEL = 1_000_000
+
+_BINARY_EMITTED_OPS: dict[str, Callable[..., Any]] = {
+    "add": operator.add,
+    "sub": operator.sub,
+    "mul": operator.mul,
+    "div": operator.truediv,
+}
+_UNARY_EMITTED_OPS: dict[str, Callable[..., Any]] = {
+    "neg": operator.neg,
+    "relu": torch.relu,
+    "gelu": F.gelu,
+    "silu": F.silu,
+    "sigmoid": torch.sigmoid,
+}
+
+
+def _probe_dummy(dtype: Any, shape: Any) -> torch.Tensor:
+    """Tiny CPU tensor of *dtype* at the operand's concrete shape (or 0-dim)."""
+    concrete = concrete_shape(shape)
+    if concrete is not None:
+        numel = 1
+        for extent in concrete:
+            numel *= extent
+            if numel > _PROBE_MAX_NUMEL:
+                concrete = ()
+                break
+    return torch.empty(concrete or (), dtype=dtype)
+
+
+def _emitted_dtype(
+    enode: ENode, child_dtypes: list[Any], child_shapes: list[Any]
+) -> Any | None:
+    """Runtime dtype of the FX form *enode* would emit (MKT-1368).
+
+    The dtype is *probed*: tiny dummy tensors (and Python literals for
+    weak scalar operands, selected by the ``_WEAK_INT``/``_WEAK_FLOAT``
+    markers) are run through the same torch call splice would emit, so
+    the running torch version's own promotion rules decide -- including
+    the weak-float-promotes-integral rule behind #316. Returns a
+    ``torch.dtype``, a weak marker, or ``None`` when the dtype is
+    unknowable (unknown operand dtype, unknown op, or the probe call
+    itself refuses, e.g. ``gelu`` over an integral tensor); ``None``
+    never declines.
+    """
+    if enode.op == "layout":
+        return child_dtypes[0] if child_dtypes else None
+    if enode.op == "scalar":
+        if not enode.attrs:
+            return None
+        value = enode.attrs[0]
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, int):
+            return _WEAK_INT
+        if isinstance(value, float):
+            return _WEAK_FLOAT
+        return None
+    if any(dtype is None for dtype in child_dtypes):
+        return None
+    args: list[Any] = []
+    for dtype, shape in zip(child_dtypes, child_shapes):
+        if dtype == _WEAK_INT:
+            args.append(1)
+        elif dtype == _WEAK_FLOAT:
+            args.append(1.0)
+        else:
+            args.append(_probe_dummy(dtype, shape))
+    attrs = enode.attrs
+    try:
+        with torch.no_grad():
+            if enode.op in _BINARY_EMITTED_OPS:
+                result = _BINARY_EMITTED_OPS[enode.op](args[0], args[1])
+            elif enode.op in _UNARY_EMITTED_OPS:
+                result = _UNARY_EMITTED_OPS[enode.op](args[0])
+            elif enode.op == "matmul":
+                result = torch.matmul(args[0], args[1])
+            elif enode.op == "cat":
+                result = torch.cat(args, attrs[0])
+            elif enode.op == "slice":
+                result = torch.narrow(args[0], attrs[0], attrs[1], attrs[2] - attrs[1])
+            elif enode.op == "conv2d":
+                result = F.conv2d(
+                    *args,
+                    stride=(attrs[0], attrs[1]),
+                    padding=(attrs[2], attrs[3]),
+                    dilation=(attrs[4], attrs[5]),
+                    groups=attrs[6],
+                )
+            elif enode.op == "transpose":
+                result = torch.transpose(args[0], attrs[0], attrs[1])
+            elif enode.op == "permute":
+                result = torch.permute(args[0], attrs[0])
+            elif enode.op == "reshape":
+                result = torch.reshape(args[0], attrs[0])
+            elif enode.op == "flatten":
+                result = torch.flatten(args[0], attrs[0], attrs[1])
+            elif enode.op == "unsqueeze":
+                result = torch.unsqueeze(args[0], attrs[0])
+            elif enode.op == "squeeze":
+                result = torch.squeeze(args[0], *attrs)
+            elif enode.op == "unflatten":
+                result = torch.unflatten(args[0], attrs[0], attrs[1])
+            elif enode.op == "contiguous":
+                result = args[0].contiguous()
+            elif enode.op == "clone":
+                fmt = torch.contiguous_format if attrs and attrs[0] == 1 else torch.preserve_format
+                result = torch.clone(args[0], memory_format=fmt)
+            elif enode.op == "expand":
+                sizes = (
+                    tuple(attrs[0])
+                    if attrs and isinstance(attrs[0], (tuple, list))
+                    else tuple(attrs)
+                )
+                result = args[0].expand(*sizes)
+            elif enode.op == "select":
+                result = torch.select(args[0], attrs[0], attrs[1])
+            else:
+                return None
+    except Exception:
+        return None
+    if isinstance(result, torch.Tensor):
+        return result.dtype
+    if isinstance(result, bool):
+        return None
+    if isinstance(result, int):
+        return _WEAK_INT
+    if isinstance(result, float):
+        return _WEAK_FLOAT
+    return None
+
+
+def _normalize_emitted_dtype(dtype: Any) -> torch.dtype | None:
+    """Map an emitted/class dtype to a comparable ``torch.dtype`` (MKT-1368).
+
+    Weak markers normalize to the dtypes a literal-only splice
+    materialises (int64 / float32); Rust-mirror dtype strings
+    (``"torch.int64"``) resolve through ``torch``. Anything else is
+    unknowable and returns ``None`` (the guard stays silent).
+    """
+    if dtype == _WEAK_INT:
+        return torch.int64
+    if dtype == _WEAK_FLOAT:
+        return torch.float32
+    if isinstance(dtype, torch.dtype):
+        return dtype
+    if isinstance(dtype, str):
+        candidate = getattr(torch, dtype.removeprefix("torch."), None)
+        return candidate if isinstance(candidate, torch.dtype) else None
+    return None
+
+
 def _make_enode_cost_fn(
     cost_model: RooflineCostModel, bindings: DimBindings | None = None
 ):
@@ -2135,7 +2295,20 @@ def run_egraph_simplification(
     def _lift_arg(arg: Any) -> int | None:
         if isinstance(arg, fx.Node):
             return fx_to_cid.get(arg)
-        if isinstance(arg, (int, float)) and not isinstance(arg, bool):
+        if isinstance(arg, bool):
+            return None
+        if isinstance(arg, int):
+            # MKT-1368: an int literal stays an int scalar e-node. Stamping
+            # it float (the old behaviour) made splice re-emit ``32.0`` for
+            # an original ``32``, and torch promotes an integral tensor by a
+            # weak float literal to Float32 -- flipping the result dtype
+            # under an Int64 class meta (#316).
+            ival = int(arg)
+            return eg.add(
+                ENode("scalar", (), (ival,)),
+                ClassMeta(shape=(), dtype=torch.int64, is_const=True, scalar_val=ival),
+            )
+        if isinstance(arg, float):
             fval = float(arg)
             return eg.add(
                 ENode("scalar", (), (fval,)),
@@ -2749,6 +2922,43 @@ def run_egraph_simplification(
     name_to_leaf: dict[str, fx.Node] = {n.name: n for n in gm.graph.nodes}
     emitted: dict[int, Any] = {}
     target_names: set[str] = set()
+    # MKT-1368: runtime dtype of each emitted class's FX form, probed at
+    # emission (see ``_emitted_dtype``). A class whose probed dtype
+    # disagrees with its e-graph meta dtype is *poisoned*: extraction
+    # chose a form the graph's own dtype contract forbids (e.g. a float
+    # literal emitted over an integral operand, #316). A sink whose
+    # emitted subtree contains a poisoned class -- or whose root dtype
+    # differs from the sink node's graph dtype -- is declined below and
+    # keeps its pre-lift form, so only that island is affected.
+    emitted_dtype: dict[int, Any] = {}
+    poisoned_classes: set[int] = set()
+
+    def _note_emitted_dtype(rcid: int, inferred: Any) -> None:
+        emitted_dtype[rcid] = inferred
+        meta_dtype = _normalize_emitted_dtype(eg.classes[rcid].meta.dtype)
+        norm = _normalize_emitted_dtype(inferred)
+        if meta_dtype is not None and norm is not None and meta_dtype != norm:
+            poisoned_classes.add(rcid)
+
+    def _sink_dtype_declined(sink: fx.Node, root: int) -> bool:
+        stack = [root]
+        seen: set[int] = set()
+        while stack:
+            cur = stack.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            if cur in poisoned_classes:
+                return True
+            _, node_ = post_best[cur]
+            stack.extend(eg.find(arg) for arg in node_.args)
+        sink_dtype = _normalize_emitted_dtype(_lifted_node_dtype(sink))
+        root_dtype = _normalize_emitted_dtype(emitted_dtype.get(root))
+        return (
+            sink_dtype is not None
+            and root_dtype is not None
+            and sink_dtype != root_dtype
+        )
 
     def _topo_index_map() -> dict[fx.Node, int]:
         return {n: idx for idx, n in enumerate(gm.graph.nodes)}
@@ -2805,16 +3015,26 @@ def run_egraph_simplification(
         if enode.op == "leaf":
             leaf_node = name_to_leaf[enode.attrs[0]]
             emitted[rcid] = leaf_node
+            _note_emitted_dtype(rcid, _lifted_node_dtype(leaf_node))
             return leaf_node
         if enode.op == "scalar":
             val = enode.attrs[0]
             emitted[rcid] = val
+            _note_emitted_dtype(rcid, _emitted_dtype(enode, [], []))
             return val
 
         if enode.op == "cat":
             child_vals = _collect_cat_operands(enode, enode.attrs[0])
         else:
             child_vals = [_emit_class(a) for a in enode.args]
+        _note_emitted_dtype(
+            rcid,
+            _emitted_dtype(
+                enode,
+                [emitted_dtype.get(eg.find(arg)) for arg in enode.args],
+                [eg.classes[eg.find(arg)].meta.shape for arg in enode.args],
+            ),
+        )
         idx_map = _topo_index_map()
         fx_deps = [v for v in child_vals if isinstance(v, fx.Node)]
         if fx_deps:
@@ -2941,8 +3161,34 @@ def run_egraph_simplification(
         emitted[rcid] = fx_n
         return fx_n
 
+    decline_events: list[RewriteEvent] = []
+    accepted_sink = False
     for sink in sink_nodes:
         replacement = _emit_class(fx_to_cid[sink])
+        sink_root = eg.find(fx_to_cid[sink])
+        if _sink_dtype_declined(sink, sink_root):
+            # MKT-1368: the extracted form mixes dtypes the graph forbids
+            # downstream (index_put-family consumers require matching
+            # destination/source dtypes). Decline only this sink -- its
+            # pre-lift FX node keeps feeding its consumers -- and record
+            # the decline instead of letting fidelity execution crash.
+            root_dtype = _normalize_emitted_dtype(emitted_dtype.get(sink_root))
+            sink_dtype = _normalize_emitted_dtype(_lifted_node_dtype(sink))
+            decline_events.append(
+                RewriteEvent(
+                    phase="algebraic_egraph",
+                    rule_name="egraph_extraction_declined_dtype_mismatch",
+                    description=(
+                        f"Declined e-graph extraction for sink {sink.name!r}: "
+                        f"emitted dtype {root_dtype} does not match graph "
+                        f"dtype {sink_dtype}; kept pre-lift form"
+                    ),
+                    rewrite_id=egraph_key,
+                    target_nodes=(sink.name,),
+                )
+            )
+            continue
+        accepted_sink = True
         if not isinstance(replacement, fx.Node):
             # Scalar constant result: wrap in tensor buffer if sink was a tensor
             buf_name = f"_eg_scalar_out_{sink.name}"
@@ -2980,22 +3226,26 @@ def run_egraph_simplification(
     propagate_metadata(gm, example_inputs, dynamic_shapes=dynamic_shapes)
 
     nodes_after = len([n for n in gm.graph.nodes if n.op in ("call_function", "call_method", "call_module")])
-    return [
-        RewriteEvent(
-            phase="algebraic_egraph",
-            rule_name="+".join(triggered_rules[:5]),
-            description=(
-                f"Equality saturation applied {len(triggered_rules)} rule(s) "
-                f"({', '.join(triggered_rules)}), reducing subgraph cost "
-                f"{pre_sink_cost * 1e3:.3f} us -> {post_sink_cost * 1e3:.3f} us"
-            ),
-            nodes_before=nodes_before,
-            nodes_after=nodes_after,
-            rewrite_id=egraph_key,
-            target_nodes=tuple(sorted(target_names)),
-            carried_lineage=carried_lineage,
+    events: list[RewriteEvent] = []
+    if accepted_sink:
+        events.append(
+            RewriteEvent(
+                phase="algebraic_egraph",
+                rule_name="+".join(triggered_rules[:5]),
+                description=(
+                    f"Equality saturation applied {len(triggered_rules)} rule(s) "
+                    f"({', '.join(triggered_rules)}), reducing subgraph cost "
+                    f"{pre_sink_cost * 1e3:.3f} us -> {post_sink_cost * 1e3:.3f} us"
+                ),
+                nodes_before=nodes_before,
+                nodes_after=nodes_after,
+                rewrite_id=egraph_key,
+                target_nodes=tuple(sorted(target_names)),
+                carried_lineage=carried_lineage,
+            )
         )
-    ]
+    events.extend(decline_events)
+    return events
 
 
 def _int_pairs(value: Any, rank: int) -> tuple[int, ...] | None:
