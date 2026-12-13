@@ -36,6 +36,38 @@ All notable changes to Markat are documented here. This project follows
   by ``test_expansion_budget_switches_selection_deterministically``.
 
 ### Added
+- MKT-1379 (GH#329 slice 1): whole-block lifting of functional SDPA and
+  LayerNorm as transparent e-graph citizens. Census of the real SmolVLA
+  e-graph entry graphs drove the form choice: `aten.layer_norm.default`
+  x75 (weight/bias `None`, `eps=1e-06`, `cudnn_enable=False`) and
+  `aten.scaled_dot_product_attention.default` x36 (bool mask operand,
+  `scale=0.125` kwarg), while module spellings (`nn.LayerNorm`/`nn.RMSNorm`)
+  never reach the e-graph on the export path and stay cost-only (the
+  `conv2d`/`conv2d_functional` precedent: new `layer_norm_functional`
+  descriptor; the SDPA descriptor flips to liftable). Lifting is guarded
+  end-to-end: the gate validates spellings syntactically (numeric-0
+  dropout, bool causal with GQA off, numeric-or-None scale; literal
+  positive `normalized_shape`, finite non-negative `eps`, bool
+  `cudnn_enable`) and the lowering re-validates provable concrete
+  shapes/dtypes (SDPA output-shape contract incl. mask broadcast and
+  square-only causal; LayerNorm suffix/affine/dtype equality) or declines
+  to the opaque leaf. No rule matches the new `sdpa`/`layer_norm` e-nodes,
+  so existing rules refuse to rewrite across them while congruence merges
+  the islands on both sides; clone/contiguous feeding either kernel stay
+  load-bearing. Two measured integration guards: the block-template
+  recipe probe (`resynthesize=False`) keeps whole-block ops opaque
+  (emitted steps are not yet recipe-remappable), and the splice tail
+  erases spliced-away aten SDPA originals explicitly (FX marks that
+  overload impure, so DCE stranded ~19 producer nodes per SDPA as dead
+  graph weight). Both engines share the Python lift (no Rust change;
+  saturation operates on the lifted enodes generically) and agree
+  exactly. Real SmolVLA (thor/noquant, hoisted scene+step, eval venv,
+  both engines identical): egraph events 88 -> 87, accepted extractions
+  87 -> 86, triggered-rule sum 204 -> 202, node-delta sum 27 unchanged,
+  scene 1185 -> 1185 call ops, step 2518 -> 2518, FLOPs identical -- the
+  lift alone fires no new rules on this pipeline (still zero matmul
+  rules; cross-block rules are the MKT-1377 follow-up), and no outcome
+  regresses. SDPA-internal rewrites are slice 2 (GH#329).
 - MKT-1383 slice 1 (GH #333, EPIC 14 MKT-1401/1403-lite): symbolic monomial
   extents and factorised split/merge in the slot algebra, both engines.
   Extents canonicalise to monomials (`coeff * prod(symbol ** exp)`; concrete

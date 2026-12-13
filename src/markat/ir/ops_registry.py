@@ -93,6 +93,21 @@ operand is exactly that sigmoid applied to the mul's other operand
 (single-use, matching real floating dtypes), canonicalizes the mul to the
 fused ``silu`` e-node at lift time -- the same lift-time placement as the
 addmm expansion, so both engines share one lift and no new rule exists.
+MKT-1379 addition: the functional ``scaled_dot_product_attention`` and
+``layer_norm`` spellings (``F.*`` and the ATen default overloads ``torch.export``
+emits) join the liftable set as transparent whole-block e-nodes (``sdpa`` /
+``layer_norm``). A census of the real SmolVLA e-graph entry graphs showed
+``aten.scaled_dot_product_attention.default`` x36 (bool mask operand,
+``scale`` kwarg) and ``aten.layer_norm.default`` x75 (weight/bias ``None``)
+splitting every attention block into disconnected islands, while the module
+spellings (``nn.LayerNorm`` etc.) never reach the e-graph on the export path
+and stay cost-only, mirroring the ``conv2d``/``conv2d_functional`` split. The
+lifting gate validates each spelling syntactically and the lowering pass
+re-validates concrete shapes/dtypes before lifting (see
+``pass_runner._sdpa_spelling`` / ``_layer_norm_spelling``); no rule matches the
+new e-nodes by name, so existing rules refuse to rewrite across them while
+congruence merges the islands on both sides.
+
 MKT-1349 addition: ``clone`` joins the liftable set as the second guarded
 materializer beside ``contiguous`` -- the gate accepts only the preserve and
 contiguous memory formats, and ``_is_load_bearing_clone`` keeps a clone
@@ -735,28 +750,52 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
         flops_fn=_addmm_flops,
     ),
     # ------------------------------------------------------------------
-    # Cost-only descriptors (liftable=False): the Roofline cost model
-    # classifies these targets, but they stay opaque to the e-graph
-    # lifting gate, so the gate's accepted set is exactly the slice-1
-    # set above. Intrinsic FLOP/memory metadata is attached only where
-    # it is derivable from input shapes alone.
+    # Whole-block descriptors (MKT-1379): functional SDPA and LayerNorm lift
+    # as transparent e-nodes so the algebraic islands on both sides of an
+    # attention/norm wall merge into one connected island. No rewrite rule
+    # matches these e-nodes by name (rules refuse to cross them); congruence
+    # through them is the deliverable of this slice. The lifting gate owns
+    # spelling validation and the lowering pass re-validates concrete
+    # shapes/dtypes (``pass_runner._sdpa_spelling`` /
+    # ``_layer_norm_spelling``); every other spelling stays an opaque leaf.
+    # Intrinsic FLOP metadata stays ``None`` on the descriptor: the causal
+    # factor depends on call kwargs, which the shape-only FLOP signature
+    # cannot see, and the cost model keeps its own SDPA accounting.
     # ------------------------------------------------------------------
     OpDescriptor(
-        # The causal factor depends on call kwargs, which the shape-only
-        # FLOP signature cannot see, and fused kernels avoid materializing
-        # the score matrix: the cost model keeps both decisions. The ATen
-        # default overload is registered alongside the F.* form because
-        # torch.export graphs carry it as the call_function target; it is
-        # resolved defensively so builds without it register the F.* form
-        # alone.
+        # The ATen default overload is registered alongside the F.* form
+        # because torch.export graphs carry it as the call_function target;
+        # it is resolved defensively so builds without it register the F.*
+        # form alone.
         name="scaled_dot_product_attention",
         function_targets=_resolved_targets(
             F.scaled_dot_product_attention,
             aten=(("scaled_dot_product_attention", "default"),),
         ),
         arity=(3, None),
-        liftable=False,
     ),
+    OpDescriptor(
+        # The functional spelling of LayerNorm. It is the only norm form with
+        # an e-graph lowering (a ``layer_norm`` e-node); the ``nn.LayerNorm``
+        # module spelling below stays cost-only because a lifted module would
+        # have to reconstruct its parameters inside the e-graph, and the
+        # export path already decomposes modules to this ATen form (census:
+        # x75 at e-graph entry, module spelling x0). Mirrors the
+        # ``conv2d``/``conv2d_functional`` split.
+        name="layer_norm_functional",
+        function_targets=_resolved_targets(
+            F.layer_norm,
+            aten=(("layer_norm", "default"),),
+        ),
+        arity=(2, 6),
+        batch_equivariant=True,
+    ),
+    # ------------------------------------------------------------------
+    # Cost-only descriptors (liftable=False): the Roofline cost model
+    # classifies these targets, but they stay opaque to the e-graph
+    # lifting gate. Intrinsic FLOP/memory metadata is attached only where
+    # it is derivable from input shapes alone.
+    # ------------------------------------------------------------------
     OpDescriptor(
         # Selection by index: no arithmetic, and the output shape depends
         # on the index argument, not on the input shape alone. Liftable only
