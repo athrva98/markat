@@ -306,6 +306,14 @@ class ONNXExportReport:
     #: :func:`_audit_quantized_fusion`). Empty when the audit is not applicable
     #: (custom-domain graph, external-data artifact, or no Q/DQ nodes).
     fusion_audit: dict[str, int] = field(default_factory=dict)
+    #: Elementwise ops recomputed in FP32 by the MKT-1373 bf16/float64
+    #: contract (see :func:`_upcast_fp32_elementwise`); 0 when no bf16 or
+    #: float64 tensor reached such an op.
+    num_fp32_compute_upcasts: int = 0
+    #: Candidate ops left untouched because an input dtype could not be
+    #: resolved from the exported graph (never silent: also a RuntimeWarning
+    #: at export time).
+    num_fp32_compute_declined: int = 0
 
     @property
     def is_zero_fallback_single_partition(self) -> bool:
@@ -329,6 +337,16 @@ class ONNXExportReport:
             )
         if self.external_data_path is not None:
             lines.insert(2, f"External Weights:    {self.external_data_path.name}")
+        if self.num_fp32_compute_upcasts:
+            lines.append(
+                f"FP32-Compute Upcasts: {self.num_fp32_compute_upcasts} elementwise op(s) "
+                "recomputed in FP32 (bf16/float64 contract, MKT-1373)"
+            )
+        if self.num_fp32_compute_declined:
+            lines.append(
+                f"FP32-Compute Declined: {self.num_fp32_compute_declined} op(s) left "
+                "untouched (unresolved input dtype, MKT-1373)"
+            )
         if self.ort_fidelity is not None:
             lines.append(
                 f"ORT Parity vs Torch: SQNR={self.ort_fidelity.sqnr_db:.2f} dB, "
@@ -766,6 +784,342 @@ def _materialize_per_consumer_qdq(graph: onnx.GraphProto) -> int:
     return duplicated
 
 
+# ---------------------------------------------------------------------------
+# MKT-1373: FP32-compute contract for float elementwise ops
+# ---------------------------------------------------------------------------
+# Torch type promotion routinely produces small bf16/float64 "islands" in an
+# otherwise fp16/fp32 graph (an fp16 timestep multiplied by an fp64 frequency
+# buffer, for example). The dynamo exporter faithfully emits those dtypes into
+# the following elementwise ops, but several of them cannot execute there:
+#
+# - At opset 19 the ONNX type constraint of Cos/Sin/Elu/Selu/Softplus/
+#   Softsign/HardSigmoid/Mish/Sinh/Cosh/Asin/Acos/Atan excludes bfloat16, so a
+#   bf16 tensor reaching one makes the graph spec-invalid on every EP
+#   (ORT: ``INVALID_GRAPH ... Type 'tensor(bfloat16)' ... is invalid``).
+# - ORT's CPU EP has no float64 kernel for Cos/Erf/LeakyRelu/Elu/Selu/
+#   Softplus/Softsign/HardSigmoid/Mish/Sinh/Cosh/Asin/Acos/Atan (measured on
+#   ORT 1.23.2 and 1.32.0; e.g. ``NOT_IMPLEMENTED ... Cos(7)``), and no bf16
+#   kernel for the wider elementwise family (Exp/Log/Tanh/Sigmoid/Erf/Abs/
+#   Neg/Reciprocal/Sqrt/Relu/LeakyRelu/Softmax/Mul/Add/Sub/Div/Pow/Max/Min).
+#
+# The producer-side contract enforced here: those ops never compute in bf16
+# or float64. A bf16/float64 input is cast to float32, the op runs in
+# float32, and the result is cast back to the original element type, so graph
+# boundaries and numerics (correctly rounded at the boundary dtype) are
+# preserved while the graph becomes executable on every EP. The schema-invalid
+# bf16 set and the float64 set are rewritten on every profile. The remaining
+# bf16 elementwise ops are rewritten only when the resolved profile declares
+# no bf16 matmul support (the generic/OpenVINO CPU and QNN descriptors): an
+# accelerator profile that declares bf16 matmul is taken to declare bf16
+# elementwise kernels as well, and its graphs stay byte-identical. fp16/fp32
+# tensors are never touched (both are schema-valid and CPU-executable), and
+# Concat is exempt (bf16/float64 Concat kernels exist on the CPU EP).
+#: Unary ops whose opset-19 type constraint ``T`` excludes ``tensor(bfloat16)``.
+_BF16_SCHEMA_INVALID_OPS = frozenset(
+    {
+        "Cos",
+        "Sin",
+        "Elu",
+        "Selu",
+        "Softplus",
+        "Softsign",
+        "HardSigmoid",
+        "Mish",
+        "Sinh",
+        "Cosh",
+        "Asin",
+        "Acos",
+        "Atan",
+    }
+)
+#: Unary ops with no ORT CPU float64 kernel (measured on ORT 1.23.2/1.32.0).
+_FP64_NO_CPU_KERNEL_OPS = frozenset(
+    {
+        "Cos",
+        "Erf",
+        "LeakyRelu",
+        "Elu",
+        "Selu",
+        "Softplus",
+        "Softsign",
+        "HardSigmoid",
+        "Mish",
+        "Sinh",
+        "Cosh",
+        "Asin",
+        "Acos",
+        "Atan",
+    }
+)
+#: Elementwise ops with no ORT CPU bf16 kernel (measured on ORT 1.23.2/1.32.0).
+_BF16_NO_CPU_KERNEL_OPS = frozenset(
+    {
+        "Exp",
+        "Log",
+        "Tanh",
+        "Sigmoid",
+        "Erf",
+        "Abs",
+        "Neg",
+        "Reciprocal",
+        "Sqrt",
+        "Relu",
+        "LeakyRelu",
+        "Softmax",
+        "Gelu",
+        "Mul",
+        "Add",
+        "Sub",
+        "Div",
+        "Pow",
+        "Max",
+        "Min",
+    }
+)
+_FP32_COMPUTE_CANDIDATE_OPS = (
+    _BF16_SCHEMA_INVALID_OPS | _FP64_NO_CPU_KERNEL_OPS | _BF16_NO_CPU_KERNEL_OPS
+)
+#: Ops whose outputs carry their first input's element type; used to resolve
+#: tensor dtypes the exporter left without ``value_info``.
+_DTYPE_PRESERVING_OPS = _FP32_COMPUTE_CANDIDATE_OPS | frozenset(
+    {
+        "Clip",
+        "Concat",
+        "Identity",
+        "Reshape",
+        "Transpose",
+        "Squeeze",
+        "Unsqueeze",
+        "Expand",
+        "Flatten",
+        "Slice",
+        "Split",
+        "Gather",
+        "Pad",
+        "Gemm",
+        "MatMul",
+        "Conv",
+        "ConvTranspose",
+        "BatchNormalization",
+        "LayerNormalization",
+        "InstanceNormalization",
+        "GroupNormalization",
+        "ReduceMean",
+        "ReduceSum",
+        "ReduceMax",
+        "ReduceMin",
+        "GlobalAveragePool",
+        "GlobalMaxPool",
+        "MaxPool",
+        "AveragePool",
+    }
+)
+_FP32_COMPUTE_FLOAT_ELEMS = frozenset(
+    {
+        onnx.TensorProto.FLOAT16,
+        onnx.TensorProto.FLOAT,
+        onnx.TensorProto.DOUBLE,
+        onnx.TensorProto.BFLOAT16,
+    }
+)
+
+
+def _graph_elem_types(
+    graph: onnx.GraphProto, outer: dict[str, int] | None = None
+) -> dict[str, int]:
+    """Resolve element types from declarations, ``Cast.to``, and propagation.
+
+    Sources, strongest first as they are seeded: outer-scope captures,
+    initializers, graph inputs/outputs, ``value_info``, and ``Cast`` ``to``
+    attributes. Dtype-preserving ops then propagate their first input's type
+    to outputs that have no declaration yet, to a fixpoint.
+    """
+    elems: dict[str, int] = dict(outer or {})
+    for tensor in graph.initializer:
+        elems[tensor.name] = tensor.data_type
+    for value in (*graph.input, *graph.output, *graph.value_info):
+        if value.type.HasField("tensor_type"):
+            elems[value.name] = value.type.tensor_type.elem_type
+    for node in graph.node:
+        if node.op_type == "Cast" and node.output:
+            for attribute in node.attribute:
+                if attribute.name == "to":
+                    elems[node.output[0]] = attribute.i
+    changed = True
+    while changed:
+        changed = False
+        for node in graph.node:
+            if node.op_type in ("If", "Loop", "Scan") and node.output:
+                # Seed control-flow outputs from the body/branch graph
+                # declarations: the exporter frequently leaves Loop/Scan
+                # outputs without value_info. If branches are parallel
+                # (same output index); Loop bodies prepend a bool condition
+                # output that the Loop node does not emit; Scan emits only
+                # the trailing scan outputs of its body.
+                for subgraph in _graph_attributes(node):
+                    sub_elems = _graph_elem_types(subgraph, elems)
+                    if node.op_type == "If":
+                        pairs = list(zip(node.output, subgraph.output))
+                    elif node.op_type == "Loop":
+                        pairs = list(
+                            zip(node.output[1:], subgraph.output[1:])
+                        )
+                    else:
+                        carried = len(subgraph.output) - len(node.output)
+                        pairs = list(
+                            zip(node.output, subgraph.output[max(carried, 0) :])
+                        )
+                    for node_output, sub_output in pairs:
+                        elem = sub_elems.get(sub_output.name)
+                        if elem is not None and node_output not in elems:
+                            elems[node_output] = elem
+                            changed = True
+                continue
+            if (
+                node.op_type not in _DTYPE_PRESERVING_OPS
+                or not node.input
+                or not node.output
+            ):
+                continue
+            source = elems.get(node.input[0])
+            if source is None:
+                continue
+            for output_name in node.output:
+                if output_name not in elems:
+                    elems[output_name] = source
+                    changed = True
+    return elems
+
+
+def _upcast_fp32_elementwise(
+    graph: onnx.GraphProto,
+    *,
+    cpu_full_family: bool,
+    outer_elems: dict[str, int] | None = None,
+) -> tuple[int, list[str]]:
+    """Rewrite bf16/float64 elementwise compute to fp32 (MKT-1373 contract).
+
+    See the contract comment above ``_BF16_SCHEMA_INVALID_OPS``. Returns
+    ``(rewritten_op_count, declined_node_labels)``: an op is declined (left
+    untouched and reported by the caller, never silently) when a candidate
+    op's input element type cannot be resolved from the graph. Subgraphs in
+    ``If``/``Loop``/``Scan`` attributes are rewritten recursively with
+    outer-scope captures visible.
+    """
+    elems = _graph_elem_types(graph, outer_elems)
+    taken: set[str] = set(elems)
+    for node in graph.node:
+        taken.update(node.input)
+        taken.update(node.output)
+    value_infos = {value.name: value for value in graph.value_info}
+
+    def fresh_name(base: str) -> str:
+        candidate = base
+        suffix = 0
+        while candidate in taken:
+            suffix += 1
+            candidate = f"{base}_{suffix}"
+        taken.add(candidate)
+        return candidate
+
+    rewritten = 0
+    declined: list[str] = []
+
+    def fp32_value_info(name: str, source_name: str) -> None:
+        source = value_infos.get(source_name)
+        if source is None:
+            return
+        shape = [dim.dim_value for dim in source.type.tensor_type.shape.dim]
+        graph.value_info.append(
+            helper.make_tensor_value_info(name, onnx.TensorProto.FLOAT, shape)
+        )
+
+    ordered: list[onnx.NodeProto] = []
+    for node in list(graph.node):
+        for subgraph in _graph_attributes(node):
+            sub_rewritten, sub_declined = _upcast_fp32_elementwise(
+                subgraph, cpu_full_family=cpu_full_family, outer_elems=elems
+            )
+            rewritten += sub_rewritten
+            declined.extend(sub_declined)
+        if node.op_type not in _FP32_COMPUTE_CANDIDATE_OPS or not node.input:
+            ordered.append(node)
+            continue
+        input_elems = [elems.get(name) if name else None for name in node.input]
+        if any(
+            elem is None for name, elem in zip(node.input, input_elems) if name
+        ):
+            declined.append(node.name or node.op_type)
+            ordered.append(node)
+            continue
+        float_elems = [
+            elem for elem in input_elems if elem in _FP32_COMPUTE_FLOAT_ELEMS
+        ]
+        if onnx.TensorProto.BFLOAT16 in float_elems:
+            output_elem = onnx.TensorProto.BFLOAT16
+            triggered = node.op_type in _BF16_SCHEMA_INVALID_OPS or (
+                cpu_full_family and node.op_type in _BF16_NO_CPU_KERNEL_OPS
+            )
+        elif onnx.TensorProto.DOUBLE in float_elems:
+            output_elem = onnx.TensorProto.DOUBLE
+            triggered = node.op_type in _FP64_NO_CPU_KERNEL_OPS
+        else:
+            triggered = False
+        if not triggered:
+            ordered.append(node)
+            continue
+        base_label = node.name or f"{node.op_type}_{len(ordered)}"
+        original_inputs = list(node.input)
+        original_outputs = list(node.output)
+        for index, (name, elem) in enumerate(zip(original_inputs, input_elems)):
+            if (
+                not name
+                or elem == onnx.TensorProto.FLOAT
+                or elem not in _FP32_COMPUTE_FLOAT_ELEMS
+            ):
+                continue
+            f32_name = fresh_name(f"{name}_f32")
+            node.input[index] = f32_name
+            ordered.append(
+                helper.make_node(
+                    "Cast",
+                    [name],
+                    [f32_name],
+                    name=f"markat_fp32_{base_label}_in{index}",
+                    to=onnx.TensorProto.FLOAT,
+                )
+            )
+            fp32_value_info(f32_name, name)
+        for index, output_name in enumerate(original_outputs):
+            node.output[index] = fresh_name(f"{output_name}_f32")
+            fp32_value_info(node.output[index], output_name)
+        ordered.append(node)
+        for index, output_name in enumerate(original_outputs):
+            ordered.append(
+                helper.make_node(
+                    "Cast",
+                    [node.output[index]],
+                    [output_name],
+                    name=f"markat_fp32_{base_label}_out{index}",
+                    to=output_elem,
+                )
+            )
+        rewritten += 1
+    graph.ClearField("node")
+    graph.node.extend(ordered)
+    if declined:
+        warnings.warn(
+            "MKT-1373 FP32-compute contract declined "
+            f"{len(declined)} elementwise op(s) whose input dtype could not "
+            f"be resolved from the exported graph: {declined}; those ops are "
+            "emitted untouched and may fail on execution providers without a "
+            "kernel for their dtype",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+    return rewritten, declined
+
+
 def _proto_byte_size(proto: onnx.ModelProto) -> int:
     """Return the materialized protobuf size without serializing a copy.
 
@@ -841,6 +1195,16 @@ def export_onnx(
     edge so a provider can fuse each quantized op independently; boundaries
     feeding only plain float consumers stay shared so the producer op itself
     remains fusable (MKT-239).
+
+    The MKT-1373 FP32-compute contract is enforced on the produced graph
+    before serialization: elementwise ops that are spec-invalid in bfloat16
+    (opset-19 type constraints) or have no ORT CPU kernel in bfloat16/float64
+    never compute in those dtypes — inputs are cast to float32, the op runs
+    in float32, and outputs are cast back, preserving boundary dtypes. The
+    full bf16 elementwise family (binary ops included) is rewritten only on
+    profiles declaring no bf16 matmul support; fp16/fp32 graphs are never
+    rewritten. Rewritten and declined counts are reported on
+    ``ONNXExportReport``; a decline (unresolvable input dtype) also warns.
     """
     ex_tuple = (example_inputs,) if isinstance(example_inputs, torch.Tensor) else tuple(example_inputs)
     if not dynamic_shapes and any(
@@ -927,6 +1291,23 @@ def export_onnx(
     # (created directly or restored from a checkpoint) would otherwise reach
     # ORT and fail at load. Run on the produced proto before anything is written.
     _audit_graph_dtypes(proto.graph, profile)
+
+    # Enforce the MKT-1373 dtype contract before serialization: bf16/float64
+    # tensors must never reach elementwise ops that are spec-invalid in bf16
+    # or have no CPU kernel in bf16/float64 (see ``_upcast_fp32_elementwise``).
+    # This runs before per-consumer QDQ materialization so the casts consume
+    # the shared tensors the exporter emitted. The full bf16 family (binary
+    # ops included) is rewritten only on profiles that declare no bf16 matmul
+    # support; accelerator profiles declaring bf16 matmul keep their bf16
+    # elementwise compute byte-identical outside the schema-invalid set.
+    num_fp32_upcasts = 0
+    num_fp32_declined = 0
+    if not has_markat_domain:
+        num_fp32_upcasts, fp32_declined = _upcast_fp32_elementwise(
+            proto.graph,
+            cpu_full_family=torch.bfloat16 not in profile.matmul_dtypes,
+        )
+        num_fp32_declined = len(fp32_declined)
 
     # Give every quantizable consumer of a shared activation its own Q/DQ
     # pair before the artifact is written: runtimes require a
@@ -1087,6 +1468,8 @@ def export_onnx(
         external_data_path=external_path,
         ort_fidelity=ort_fid,
         fusion_audit=fusion_audit,
+        num_fp32_compute_upcasts=num_fp32_upcasts,
+        num_fp32_compute_declined=num_fp32_declined,
     )
     return proto, report
 
