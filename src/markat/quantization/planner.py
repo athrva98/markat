@@ -25,8 +25,10 @@ from markat.cost_model import _dtype_bytes
 from markat.passes.folding import _set_submodule
 from markat.quantization.ops import (
     _calibrated_activation_grid,
+    _chunk_rows,
     _conv2d_spatial_extent,
     _evaluate_quantized,
+    _quant_budget,
     build_quantized_module,
     chunked_quantized_forwards,
 )
@@ -505,6 +507,46 @@ def _static_grid_distortion_lower_bound(
     return lb_energy * scale_to_batch * (amp**2) * inflation
 
 
+def _scan_block_rows(t: torch.Tensor) -> int:
+    """Dim-0 block height keeping one scan temporary in the construction budget."""
+    return _chunk_rows(
+        t.shape[0], t.numel() // t.shape[0], t.element_size(), budget=_quant_budget()
+    )
+
+
+def _chunked_all_finite(t: torch.Tensor) -> bool:
+    """``torch.isfinite(t).all()`` in bounded dim-0 blocks (MKT-1371).
+
+    An unchunked scan of a large weight materializes a full-size predicate
+    tensor (and, for ``isfinite`` on CPU float tensors, several times that
+    in retained allocator blocks), which by itself exceeded the planner's
+    peak-memory budget. Dim-0 slicing is a view on any layout, results are
+    identical, and the scan exits at the first non-finite block.
+    """
+    if t.numel() == 0:
+        return True
+    if t.dim() == 0:
+        return bool(torch.isfinite(t).all().item())
+    rows = _scan_block_rows(t)
+    return all(
+        bool(torch.isfinite(t[start : start + rows]).all().item())
+        for start in range(0, t.shape[0], rows)
+    )
+
+
+def _chunked_all_zero(t: torch.Tensor) -> bool:
+    """``(t == 0).all()`` in bounded dim-0 blocks (MKT-1371)."""
+    if t.numel() == 0:
+        return True
+    if t.dim() == 0:
+        return bool((t == 0).all().item())
+    rows = _scan_block_rows(t)
+    return all(
+        bool((t[start : start + rows] == 0).all().item())
+        for start in range(0, t.shape[0], rows)
+    )
+
+
 def _exact_zero_distortion_degenerate(mod: nn.Module, x_eval: torch.Tensor) -> bool:
     """True when ``_ZERO_DISTORTION_SCHEMES`` emit the reference exactly.
 
@@ -519,14 +561,14 @@ def _exact_zero_distortion_degenerate(mod: nn.Module, x_eval: torch.Tensor) -> b
         return False
     bias = mod.bias
     with torch.no_grad():
-        if x_eval.numel() > 0 and not bool(torch.isfinite(x_eval).all().item()):
+        if x_eval.numel() > 0 and not _chunked_all_finite(x_eval):
             return False
-        if mod.weight.numel() > 0 and not bool(torch.isfinite(mod.weight).all().item()):
+        if mod.weight.numel() > 0 and not _chunked_all_finite(mod.weight):
             return False
-        if bias is not None and bias.numel() > 0 and not bool(torch.isfinite(bias).all().item()):
+        if bias is not None and bias.numel() > 0 and not _chunked_all_finite(bias):
             return False
-        x_zero = x_eval.numel() == 0 or bool((x_eval == 0).all().item())
-        w_zero = mod.weight.numel() == 0 or bool((mod.weight == 0).all().item())
+        x_zero = _chunked_all_zero(x_eval)
+        w_zero = _chunked_all_zero(mod.weight)
     return x_zero or w_zero
 
 
