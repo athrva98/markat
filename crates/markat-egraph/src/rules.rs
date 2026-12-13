@@ -16,7 +16,7 @@ use crate::fastmap::FastSet;
 use crate::slots::{concrete_shape, Layout};
 
 /// The standard rule names in their canonical application order.
-pub const RULE_NAMES: [&str; 59] = [
+pub const RULE_NAMES: [&str; 64] = [
     "add_zero_right",
     "add_zero_left",
     "sub_zero",
@@ -45,6 +45,11 @@ pub const RULE_NAMES: [&str; 59] = [
     "reshape_collapse",
     "reshape_identity",
     "transpose_matmul_duality",
+    "permute_matmul_duality",
+    "matmul_transpose_assoc_right",
+    "matmul_transpose_assoc_left",
+    "matmul_permute_assoc_right",
+    "matmul_permute_assoc_left",
     "layout_canonical_permute",
     "layout_canonical_transpose",
     "layout_canonical_reshape",
@@ -184,6 +189,35 @@ pub fn pattern_for(name: &str) -> Option<Pattern> {
         "transpose_matmul_duality" => {
             Pattern::op("transpose", vec![Pattern::op("matmul", vec![x, y])])
         }
+        "permute_matmul_duality" => Pattern::op("permute", vec![Pattern::op("matmul", vec![x, y])]),
+        "matmul_transpose_assoc_right" => Pattern::op(
+            "matmul",
+            vec![
+                Pattern::op("transpose", vec![Pattern::op("matmul", vec![x, y])]),
+                z,
+            ],
+        ),
+        "matmul_transpose_assoc_left" => Pattern::op(
+            "matmul",
+            vec![
+                x,
+                Pattern::op("transpose", vec![Pattern::op("matmul", vec![y, z])]),
+            ],
+        ),
+        "matmul_permute_assoc_right" => Pattern::op(
+            "matmul",
+            vec![
+                Pattern::op("permute", vec![Pattern::op("matmul", vec![x, y])]),
+                z,
+            ],
+        ),
+        "matmul_permute_assoc_left" => Pattern::op(
+            "matmul",
+            vec![
+                x,
+                Pattern::op("permute", vec![Pattern::op("matmul", vec![y, z])]),
+            ],
+        ),
         "concat_matmul_fuse" => Pattern::op(
             "matmul",
             vec![
@@ -1077,6 +1111,303 @@ fn expand_identity(eg: &mut EGraph, cid: usize, x: usize) -> Option<usize> {
         }
     }
     None
+}
+
+/// Whether every operand class and the result class share one known dtype.
+/// Mirrors `_matmul_dtypes_proven` in `rules.py` (MKT-1377).
+fn dtypes_proven(eg: &mut EGraph, cid: usize, ids: &[usize]) -> bool {
+    let mut tag: Option<String> = None;
+    for id in std::iter::once(&cid).chain(ids.iter()) {
+        let current = dtype_tag_of(&meta(eg, *id).dtype).to_string();
+        if current.is_empty() {
+            return false;
+        }
+        match &tag {
+            None => tag = Some(current),
+            Some(existing) if *existing != current => return false,
+            _ => {}
+        }
+    }
+    tag.is_some()
+}
+
+fn last_two_swap_perm(rank: usize) -> Vec<i64> {
+    let mut perm: Vec<i64> = (0..rank.saturating_sub(2)).map(|i| i as i64).collect();
+    perm.push(rank as i64 - 1);
+    perm.push(rank as i64 - 2);
+    perm
+}
+
+/// Whether a `transpose`/`permute` node swaps exactly the last two axes.
+/// Mirrors `_is_last_two_swap_layout` in `rules.py`.
+fn is_last_two_swap_layout(node: &ENode, layout_op: &str, rank: usize) -> bool {
+    if rank < 2 || node.args.len() != 1 {
+        return false;
+    }
+    match layout_op {
+        "transpose" => {
+            let (Some(d0), Some(d1)) = (attr_int(node, 0), attr_int(node, 1)) else {
+                return false;
+            };
+            let rank_i = rank as i64;
+            let (a, b) = (d0.rem_euclid(rank_i), d1.rem_euclid(rank_i));
+            (a == rank_i - 2 && b == rank_i - 1) || (a == rank_i - 1 && b == rank_i - 2)
+        }
+        "permute" => {
+            attr_int_tuple(node, 0).as_deref() == Some(last_two_swap_perm(rank).as_slice())
+        }
+        _ => false,
+    }
+}
+
+fn layout_matmul_node(
+    eg: &mut EGraph,
+    operand: usize,
+    operand_meta: &ClassMeta,
+    shape: &[i64],
+    layout_op: &str,
+    rank: usize,
+) -> usize {
+    let meta = ClassMeta {
+        conflict: None,
+        shape: Some(dims_of(shape)),
+        dtype: operand_meta.dtype.clone(),
+        is_const: operand_meta.is_const,
+        scalar_val: None,
+        const_bounds: None,
+    };
+    if layout_op == "transpose" {
+        add_node_attrs(
+            eg,
+            layout_op,
+            vec![operand],
+            vec![Attr::Int(rank as i64 - 2), Attr::Int(rank as i64 - 1)],
+            meta,
+        )
+    } else {
+        add_node_attrs(
+            eg,
+            layout_op,
+            vec![operand],
+            vec![tuple_attr(last_two_swap_perm(rank))],
+            meta,
+        )
+    }
+}
+
+fn batch_shape(batch: &[i64], last: i64, second_last: i64) -> Vec<i64> {
+    let mut shape = batch.to_vec();
+    shape.push(last);
+    shape.push(second_last);
+    shape
+}
+
+/// `permute(A @ B, last-two-swap) -> permute(B) @ permute(A)` (MKT-1377).
+/// Mirrors `_permute_matmul_duality` in `rules.py`.
+fn permute_matmul_duality(eg: &mut EGraph, cid: usize, x: usize, y: usize) -> Option<usize> {
+    let (x, y) = (eg.find(x), eg.find(y));
+    for node in nodes_of(eg, cid) {
+        if node.op != "permute" || node.args.len() != 1 {
+            continue;
+        }
+        let inner_root = eg.find(node.args[0]);
+        if first_matmul(eg, inner_root, x, y).is_none() {
+            continue;
+        }
+        let (Some(sx), Some(sy)) = (concrete(eg, x), concrete(eg, y)) else {
+            continue;
+        };
+        if sx.len() < 2 || sx.len() != sy.len() {
+            continue;
+        }
+        if !is_last_two_swap_layout(&node, "permute", sx.len()) {
+            continue;
+        }
+        let batch = &sx[..sx.len() - 2];
+        if batch != &sy[..sy.len() - 2] || sx[sx.len() - 1] != sy[sy.len() - 2] {
+            continue;
+        }
+        if concrete(eg, cid) != Some(batch_shape(batch, sy[sy.len() - 1], sx[sx.len() - 2])) {
+            continue;
+        }
+        if !dtypes_proven(eg, cid, &[x, y]) {
+            continue;
+        }
+        let (mx, my) = (meta(eg, x), meta(eg, y));
+        let rank = sx.len();
+        let py = layout_matmul_node(
+            eg,
+            y,
+            &my,
+            &batch_shape(batch, sy[sy.len() - 1], sy[sy.len() - 2]),
+            "permute",
+            rank,
+        );
+        let px = layout_matmul_node(
+            eg,
+            x,
+            &mx,
+            &batch_shape(batch, sx[sx.len() - 1], sx[sx.len() - 2]),
+            "permute",
+            rank,
+        );
+        let cid_meta = meta(eg, cid);
+        return Some(add_node(eg, "matmul", vec![py, px], cid_meta));
+    }
+    None
+}
+
+/// Associativity spanning a transpose/permute of an inner product (MKT-1377).
+/// Mirrors `_matmul_layout_assoc` in `rules.py`: right is
+/// `layout(X @ Y) @ Z -> layout(Y) @ (layout(X) @ Z)`, left is
+/// `X @ layout(Y @ Z) -> (X @ layout(Z)) @ layout(Y)`.
+fn matmul_layout_assoc(
+    eg: &mut EGraph,
+    cid: usize,
+    x: usize,
+    y: usize,
+    z: usize,
+    layout_op: &str,
+    right: bool,
+) -> Option<usize> {
+    let (x, y, z) = (eg.find(x), eg.find(y), eg.find(z));
+    let sx = concrete(eg, x)?;
+    let sy = concrete(eg, y)?;
+    let sz = concrete(eg, z)?;
+    if sx.len() < 2 || sy.len() != sx.len() || sz.len() != sx.len() {
+        return None;
+    }
+    let rank = sx.len();
+    let batch = &sx[..rank - 2];
+    if batch != &sy[..rank - 2] || batch != &sz[..rank - 2] {
+        return None;
+    }
+    let (inner_a, inner_b, expected) = if right {
+        if sx[rank - 1] != sy[rank - 2] || sx[rank - 2] != sz[rank - 2] {
+            return None;
+        }
+        (x, y, batch_shape(batch, sy[rank - 1], sz[rank - 1]))
+    } else {
+        if sy[rank - 1] != sz[rank - 2] || sz[rank - 1] != sx[rank - 1] {
+            return None;
+        }
+        (y, z, batch_shape(batch, sx[rank - 2], sy[rank - 2]))
+    };
+    if concrete(eg, cid) != Some(expected) {
+        return None;
+    }
+    if !dtypes_proven(eg, cid, &[x, y, z]) {
+        return None;
+    }
+    let mut matched = false;
+    for outer in nodes_of(eg, cid) {
+        if outer.op != "matmul" || outer.args.len() != 2 {
+            continue;
+        }
+        let layout_root = if right {
+            if eg.find(outer.args[1]) != z {
+                continue;
+            }
+            eg.find(outer.args[0])
+        } else {
+            if eg.find(outer.args[0]) != x {
+                continue;
+            }
+            eg.find(outer.args[1])
+        };
+        for layout_node in nodes_of(eg, layout_root) {
+            if layout_node.op != layout_op || layout_node.args.len() != 1 {
+                continue;
+            }
+            if !is_last_two_swap_layout(&layout_node, layout_op, rank) {
+                continue;
+            }
+            let inner_root = eg.find(layout_node.args[0]);
+            if first_matmul(eg, inner_root, inner_a, inner_b).is_some() {
+                matched = true;
+                break;
+            }
+        }
+        if matched {
+            break;
+        }
+    }
+    if !matched {
+        return None;
+    }
+    let (mx, my, mz) = (meta(eg, x), meta(eg, y), meta(eg, z));
+    let cid_meta = meta(eg, cid);
+    if right {
+        let bounds = matmul_const_bounds(&mx, &mz, &Dim::Int(sx[rank - 2]));
+        if matmul_intermediate_refused(bounds, &const_float_tag(&cid_meta.dtype, &mx.dtype)) {
+            return None;
+        }
+        let lx = layout_matmul_node(
+            eg,
+            x,
+            &mx,
+            &batch_shape(batch, sx[rank - 1], sx[rank - 2]),
+            layout_op,
+            rank,
+        );
+        let inner = add_node(
+            eg,
+            "matmul",
+            vec![lx, z],
+            ClassMeta {
+                conflict: None,
+                shape: Some(dims_of(&batch_shape(batch, sx[rank - 1], sz[rank - 1]))),
+                dtype: mx.dtype.clone(),
+                is_const: mx.is_const && mz.is_const,
+                scalar_val: None,
+                const_bounds: bounds,
+            },
+        );
+        let ly = layout_matmul_node(
+            eg,
+            y,
+            &my,
+            &batch_shape(batch, sy[rank - 1], sy[rank - 2]),
+            layout_op,
+            rank,
+        );
+        Some(add_node(eg, "matmul", vec![ly, inner], cid_meta))
+    } else {
+        let bounds = matmul_const_bounds(&mx, &mz, &Dim::Int(sx[rank - 1]));
+        if matmul_intermediate_refused(bounds, &const_float_tag(&cid_meta.dtype, &mx.dtype)) {
+            return None;
+        }
+        let lz = layout_matmul_node(
+            eg,
+            z,
+            &mz,
+            &batch_shape(batch, sz[rank - 1], sz[rank - 2]),
+            layout_op,
+            rank,
+        );
+        let inner = add_node(
+            eg,
+            "matmul",
+            vec![x, lz],
+            ClassMeta {
+                conflict: None,
+                shape: Some(dims_of(&batch_shape(batch, sx[rank - 2], sz[rank - 2]))),
+                dtype: mx.dtype.clone(),
+                is_const: mx.is_const && mz.is_const,
+                scalar_val: None,
+                const_bounds: bounds,
+            },
+        );
+        let ly = layout_matmul_node(
+            eg,
+            y,
+            &my,
+            &batch_shape(batch, sy[rank - 1], sy[rank - 2]),
+            layout_op,
+            rank,
+        );
+        Some(add_node(eg, "matmul", vec![inner, ly], cid_meta))
+    }
 }
 
 /// Apply a rule to a match, returning the equivalent class when the rule fires.
@@ -2041,6 +2372,26 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                 return Some(add_node(eg, "matmul", vec![ty, tx], cid_meta));
             }
             None
+        }
+        "permute_matmul_duality" => {
+            let y = y?;
+            permute_matmul_duality(eg, cid, x, y)
+        }
+        "matmul_transpose_assoc_right" => {
+            let (y, z) = (y?, z?);
+            matmul_layout_assoc(eg, cid, x, y, z, "transpose", true)
+        }
+        "matmul_transpose_assoc_left" => {
+            let (y, z) = (y?, z?);
+            matmul_layout_assoc(eg, cid, x, y, z, "transpose", false)
+        }
+        "matmul_permute_assoc_right" => {
+            let (y, z) = (y?, z?);
+            matmul_layout_assoc(eg, cid, x, y, z, "permute", true)
+        }
+        "matmul_permute_assoc_left" => {
+            let (y, z) = (y?, z?);
+            matmul_layout_assoc(eg, cid, x, y, z, "permute", false)
         }
         "concat_matmul_fuse" => {
             let (y, wx, wy) = (
