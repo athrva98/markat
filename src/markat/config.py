@@ -142,6 +142,20 @@ class QuantizationConfig:
     )
     min_sqnr_db: float = 26.0
     max_relative_l2_error: float = 0.05
+    # MKT-1372: number of error-contributing graphs in the bundle whose
+    # quantization errors add in energy into the bundle's single output
+    # (e.g. the scene + step graphs of a hoisted rollout). The planner
+    # prices this graph against the split floor
+    # ``min_sqnr_db + 10*log10(cross_graph_count)`` (and the matching
+    # ``max_relative_l2_error / sqrt(cross_graph_count)``), so the combined
+    # energy meets the bundle floor instead of each graph merely meeting
+    # it alone. ``None`` (the default) means single-graph pricing -- the
+    # value is 1 -- which preserves the historical behaviour of every
+    # direct ``simplify()`` call byte-for-byte. The loop hoister derives
+    # the count from the split it built when this is unset; callers who
+    # compose bundles from independently simplified graphs set it
+    # explicitly on each graph's config.
+    cross_graph_count: int | None = None
     int4_group_size: int = 64
     min_weight_elements: int = 256
     quantize_conv2d: bool = True
@@ -194,6 +208,17 @@ class QuantizationConfig:
     # K-probe trace estimator stored in ``task_jacobian_trace``.
     sensitivity_estimator: str = "legacy"
     verify_end_to_end: bool = True
+
+    def __post_init__(self) -> None:
+        if self.cross_graph_count is not None and (
+            isinstance(self.cross_graph_count, bool)
+            or not isinstance(self.cross_graph_count, int)
+            or self.cross_graph_count < 1
+        ):
+            raise ValueError(
+                "cross_graph_count must be a positive int or None, "
+                f"got {self.cross_graph_count!r}"
+            )
 
 
 @dataclass

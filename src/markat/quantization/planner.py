@@ -100,6 +100,36 @@ _QDQ_OVERHEAD_PASSES: dict[QuantScheme, tuple[int, int]] = {
 }
 
 
+def _effective_floors(config: QuantizationConfig) -> tuple[float, float, int]:
+    """MKT-1372: per-graph floors after the cross-graph energy split.
+
+    When a bundle's output is composed serially from ``G`` independently
+    quantized graphs (scene cache feeding every denoise step), the error
+    energies add while the signal energy does not, so pricing every graph
+    at the full bundle floor lets the composition miss it by up to
+    ``10*log10(G)`` dB. Each graph is therefore priced at
+    ``min_sqnr_db + 10*log10(G)`` with the matching relative-L2 cap
+    ``max_relative_l2_error / sqrt(G)`` -- both energy budgets scale by
+    exactly ``1/G``. ``G = 1`` (unset, the single-graph default) returns
+    the configured floors unchanged. This is pricing only: no rollout is
+    ever evaluated inside the planner.
+    """
+    count = config.cross_graph_count
+    if count is None:
+        count = 1
+    if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+        raise ValueError(
+            f"cross_graph_count must be a positive int or None, got {count!r}"
+        )
+    if count == 1:
+        return config.min_sqnr_db, config.max_relative_l2_error, 1
+    return (
+        config.min_sqnr_db + 10.0 * math.log10(count),
+        config.max_relative_l2_error / math.sqrt(count),
+        count,
+    )
+
+
 def _qdq_overhead_work(
     scheme: QuantScheme, in_elems: int, out_elems: int
 ) -> tuple[float, float]:
@@ -554,6 +584,12 @@ def run_mixed_precision_quantization(
     if not config.enabled:
         return []
 
+    # MKT-1372: resolve the split floors once. The knapsack budget below
+    # and the end-to-end guardrail acceptance both price against these
+    # effective floors; in latency mode the knapsack trades on the latency
+    # cap instead, so the split bites through the guardrail there.
+    eff_min_sqnr_db, eff_max_relative_l2, graph_count = _effective_floors(config)
+
     if config.planner_mode not in (_MEET_QUALITY, _MEET_LATENCY):
         raise ValueError(
             f"planner_mode must be {_MEET_QUALITY!r} or {_MEET_LATENCY!r}, "
@@ -661,8 +697,8 @@ def run_mixed_precision_quantization(
             for m in eligible_mods.values()
         )
 
-    sqnr_ratio = 10.0 ** (-config.min_sqnr_db / 10.0)
-    l2_ratio = config.max_relative_l2_error ** 2
+    sqnr_ratio = 10.0 ** (-eff_min_sqnr_db / 10.0)
+    l2_ratio = eff_max_relative_l2 ** 2
     allowed_noise_ratio = min(sqnr_ratio, l2_ratio)
     distortion_budget = max(sample_ref_energy * allowed_noise_ratio, 1e-12)
 
@@ -712,8 +748,8 @@ def run_mixed_precision_quantization(
             if fid is None:
                 break
             if (
-                fid.sqnr_db >= config.min_sqnr_db - 0.25
-                and fid.relative_l2_error <= config.max_relative_l2_error * 1.02
+                fid.sqnr_db >= eff_min_sqnr_db - 0.25
+                and fid.relative_l2_error <= eff_max_relative_l2 * 1.02
             ):
                 break
 
@@ -823,6 +859,13 @@ def run_mixed_precision_quantization(
 
     if any(c.scheme != QuantScheme.FP32 for c in selected.values()) or protected_count > 0:
         prot_note = f", {protected_count} safety-protected head(s)" if protected_count else ""
+        if graph_count > 1:
+            target_note = (
+                f"target min_sqnr={eff_min_sqnr_db:.1f} dB "
+                f"(bundle floor {config.min_sqnr_db:.1f} dB split across {graph_count} graph(s))"
+            )
+        else:
+            target_note = f"target min_sqnr={config.min_sqnr_db:.1f} dB"
         events.append(
             RewriteEvent(
                 phase="quantization",
@@ -831,7 +874,7 @@ def run_mixed_precision_quantization(
                     f"Assigned mixed precision across {len(layer_names)} Linear/Conv2d op(s){prot_note}: "
                     f"{scheme_counts}, compressing weights "
                     f"{total_before / 1024:.1f} KB -> {total_after / 1024:.1f} KB "
-                    f"(target min_sqnr={config.min_sqnr_db:.1f} dB)"
+                    f"({target_note})"
                 ),
                 bytes_delta=float(total_after - total_before),
             )

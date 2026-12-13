@@ -19,7 +19,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from markat.calibration.profiler import _sample_activation_stats
-from markat.config import SimplificationConfig
+from markat.config import QuantizationConfig, SimplificationConfig
 from markat.cost_model import RooflineCostModel
 from markat.diagnostics.provenance import next_rewrite_key
 from markat.frontend.ingest import ingest_model
@@ -1839,6 +1839,68 @@ def _promote_constant_cuts_to_step_initializers(
     return crossed, event, tuple(promoted_names[idx] for idx in candidates)
 
 
+_MATMUL_TARGET_TOKENS = ("addmm", "matmul", "bmm", ".mm.", "linear")
+
+
+def _graph_may_contribute_quantization_error(
+    gm: fx.GraphModule, qconfig: QuantizationConfig
+) -> bool:
+    """Whether ``gm`` can carry planner-priced quantization error.
+
+    Traced graphs carry eligible ``nn.Linear``/``nn.Conv2d`` leaves
+    directly. Exported/decomposed graphs carry the same weights as
+    floating tensors feeding matmul-family nodes instead (linear
+    resynthesis inside ``simplify`` materializes the leaves later), so a
+    graph also counts when such a weight tensor of at least
+    ``min_weight_elements`` elements feeds a matmul-family node.
+    """
+    if not qconfig.enabled:
+        return False
+    for mod in gm.modules():
+        if type(mod) is nn.Linear and mod.weight.numel() >= qconfig.min_weight_elements:
+            return True
+        if (
+            qconfig.quantize_conv2d
+            and type(mod) is nn.Conv2d
+            and mod.weight.numel() >= qconfig.min_weight_elements
+        ):
+            return True
+    has_matmul = any(
+        any(token in str(node.target).lower() for token in _MATMUL_TARGET_TOKENS)
+        for node in gm.graph.nodes
+    )
+    if not has_matmul:
+        return False
+    tensors = [t for _, t in gm.named_parameters()] + [t for _, t in gm.named_buffers()]
+    return any(
+        t.is_floating_point() and t.numel() >= qconfig.min_weight_elements
+        for t in tensors
+    )
+
+
+def _derive_bundle_error_graph_count(
+    scene_gm: fx.GraphModule,
+    step_gm: fx.GraphModule,
+    qconfig: QuantizationConfig,
+) -> int:
+    """MKT-1372: ``G``, the number of error-contributing graphs in the bundle.
+
+    The split's products are the bundle's graphs -- the scene encoder run
+    once per tick and the denoise step run every step. Both are
+    simplified, and hence quantized, independently, and both errors
+    compose serially into the one rollout output, so each product that
+    may carry planner-priced quantization error contributes one to
+    ``G``. A product with no eligible layer consumes none of its split
+    budget (the planner early-returns before pricing), so counting
+    products -- never a hardcoded constant -- is the whole derivation.
+    """
+    return sum(
+        1
+        for gm in (scene_gm, step_gm)
+        if _graph_may_contribute_quantization_error(gm, qconfig)
+    )
+
+
 def hoist_loop_invariant_conditioning(
     step_model: nn.Module,
     example_step_inputs: Sequence[torch.Tensor],
@@ -1863,6 +1925,10 @@ def hoist_loop_invariant_conditioning(
         varying_inputs: Indices or parameter names of inputs that change across ODE steps (default `(0, 1)` for `action, t`).
         num_steps: Number of ODE denoising steps $K$ per control tick.
         config: SimplificationConfig applied to optimize both resulting subgraphs.
+            When ``config.quantization.cross_graph_count`` is unset, the
+            cross-graph budget split (MKT-1372) derives the count from the
+            split's products before either subgraph is simplified; an
+            explicitly set count is honoured as-is.
         dynamic_shapes: Optional `torch.export.Dim` specification forwarded to
             ingestion, every metadata pass, and both hoisted subgraphs, keeping
             declared axes symbolic in the emitted scene and step artifacts.
@@ -1983,7 +2049,30 @@ def hoist_loop_invariant_conditioning(
         if not isinstance(example_cache, tuple):
             example_cache = (example_cache,)
 
-    simplifier = MarkatSimplifier(config=cfg)
+    # MKT-1372: apply the cross-graph budget split before *both* simplifies
+    # so each subgraph is priced at ``floor + 10*log10(G)``. The scene ->
+    # step planning order below is unchanged (the step is still replanned
+    # against the finalized scene cache); only the per-graph target moves.
+    # The caller's config is never mutated: the split rides on a copy, and
+    # a count of 1 keeps the caller's exact config object on the
+    # historical single-graph path.
+    simplifier_config = cfg
+    if cfg.quantization.enabled:
+        explicit_count = cfg.quantization.cross_graph_count
+        if explicit_count is None:
+            graph_count = max(
+                _derive_bundle_error_graph_count(
+                    raw_scene_gm, raw_step_gm, cfg.quantization
+                ),
+                1,
+            )
+        else:
+            graph_count = explicit_count
+        if graph_count != 1:
+            simplifier_config = copy.deepcopy(cfg)
+            simplifier_config.quantization.cross_graph_count = graph_count
+
+    simplifier = MarkatSimplifier(config=simplifier_config)
     # The declaration keys must be exactly the argument names of the graph
     # handed to `torch.export`, so read them off the rebuilt subgraphs rather
     # than assuming the split preserved every original placeholder.

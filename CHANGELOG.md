@@ -452,6 +452,31 @@ All notable changes to Markat are documented here. This project follows
   structure in CI with measured parity pins.
 
 ### Fixed
+- MKT-1372: cross-graph budget-split pricing for hoisted bundles. Graphs in
+  a bundle compose serially (scene cache feeds every denoise step), so
+  their quantization errors add in energy into the one rollout output
+  while each graph was priced against the full bundle floor: on the real
+  SmolVLA bundle post-MKT-1370, scene measured 25.95 dB and the step
+  contribution ~26.6 dB against the 26.0 dB floor, yet the combined
+  rollout landed at 25.54 dB (energy-additive sqrt(0.037^2+0.042^2)).
+  ``QuantizationConfig.cross_graph_count`` (default unset = single-graph
+  pricing, byte-identical to before) now prices a graph at
+  ``min_sqnr_db + 10*log10(G)`` with the matching relative-L2 cap divided
+  by ``sqrt(G)``, in both the knapsack distortion budget and the
+  end-to-end guardrail; the loop hoister derives ``G`` from the split's
+  products (scene + step, never a hardcoded constant) before either
+  subgraph is simplified, preserving scene -> step planning order, and
+  never mutates the caller's config. Measured on the real bundle
+  (e-graph-off oracle): budgets halve exactly (scene 8,738,138.88 ->
+  4,369,069.44; step 13.8527 -> 6.9247), scene FP8 40 -> 21 (guardrail
+  accepts at 29.13 dB vs the 29.01 dB split floor), step FP8 88 -> 75.
+  The SmolVLA rollout criterion (>= 26.0 dB vs eager) is NOT met by this
+  pricing on that bundle (21.39 dB measured; decomposition in the PR):
+  per-graph energies improve while the rollout worsens, because the
+  step's FP8 scales are calibrated on the quantized scene cache and the
+  rollout is ill-conditioned to cache perturbation direction -- the
+  energy-additive independence assumption fails there. No floor moved;
+  single-graph behaviour and corpus pins are unchanged.
 - MKT-1370: quantization sensitivity, distortion budget, and the end-to-end
   guardrail now cover *every* tensor output of a graph, not only the primary
   (first) one. ``CalibrationProfiler`` measured amplification against the
