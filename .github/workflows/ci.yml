@@ -272,6 +272,70 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  smolvla-gate:
+    needs: policy
+    name: smolvla-gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install CPU-only PyTorch
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install torch==2.13.0 torchvision==0.28.0 --index-url https://download.pytorch.org/whl/cpu
+
+      - name: Install package
+        run: python -m pip install -e ".[dev]"
+
+      - uses: dtolnay/rust-toolchain@1.90.0
+
+      - name: Install build tooling
+        run: python -m pip install maturin
+
+      - name: Build the Rust extension
+        run: maturin build --release --out dist
+
+      - name: Install the built extension into the editable checkout
+        shell: bash
+        run: |
+          python -m pip install --force-reinstall --no-deps dist/markat_compiler-*.whl
+          python - <<'PY'
+          import glob
+          import os
+          import shutil
+          import sysconfig
+
+          site = sysconfig.get_paths()["purelib"]
+          ext = glob.glob(os.path.join(site, "markat", "_egraph_rs*"))
+          if not ext:
+              sys.exit(f"built wheel contains no _egraph_rs extension")
+          shutil.copy2(ext[0], os.path.join("src", "markat", os.path.basename(ext[0])))
+          print(f"copied {ext[0]} into src/markat/")
+          PY
+
+      - name: Install real-model harness dependencies
+        run: python -m pip install "lerobot==0.7.1" huggingface_hub
+
+      - name: Cache Hugging Face hub (lerobot/smolvla_base)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface/hub
+          key: hf-hub-lerobot-smolvla_base-v1
+          restore-keys: |
+            hf-hub-lerobot-smolvla_base-
+
+      - name: Run hard real-model gate
+        run: python scripts/real_model_gate.py --model lerobot/smolvla_base --strict
+
   policy:
     name: policy
     runs-on: ubuntu-latest
