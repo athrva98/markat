@@ -7,6 +7,55 @@ All notable changes to Markat are documented here. This project follows
 ## [Unreleased]
 
 ### Added
+- MKT-1391 (GH#329 slice 2): cross-wall layout commutation rules for the
+  lifted SDPA/LayerNorm e-nodes, plus block-template recipe-probe support
+  for whole-block ops. Census of the real SmolVLA e-graph entry graphs
+  (1379 numbers re-measured with neighbour structure): LayerNorm x75 all
+  weight/bias-free ``[768]`` with ``add`` producers and ``linear``/``reshape``
+  consumers; SDPA x36 (``scale=0.125``, bool mask) with ``transpose[1, 2]``
+  producers on q/k/v and ``transpose[1, 2]``/``permute(0, 2, 1, 3)``
+  consumers -- every SDPA boundary swaps head<->seq. Six rules land
+  identically in both engines (``rules.py`` + ``rules.rs``), each with a
+  proof sketch and declining guards in code: ``layer_norm_{transpose,
+  permute,reshape}_outer`` (a layout re-indexing only non-normalized axes
+  commutes with LayerNorm; suffix-touching layouts, ``cudnn_enable``,
+  non-concrete shapes, and dtype mismatches decline) and
+  ``sdpa_{transpose,permute,reshape}_batch`` (a congruent batch-only
+  relabelling of q/k/v and a full-rank mask commutes with SDPA; causal
+  SDPA declines outright -- the mask/causal interaction is re-derived,
+  not inherited from the slice-1 pass-through -- as do partial-rank
+  masks, rank-mismatched operands, broadcast operands under batch
+  reshape, and any seq/head-dim contact). The recipe probe
+  (``resynthesize=False``) now lifts whole-block ops instead of keeping
+  them opaque: the recipe builder maps an emitted whole-block step back
+  to the representative's own original node when its canonical
+  (spelling-independent) operands and attrs are unchanged, and rejects
+  the recipe -- deterministic per-instance fallback -- when a cross-wall
+  rewrite changed them, which is exactly where extraction would
+  duplicate an instance aten original as dead impure weight (the +225
+  dead-node failure of slice 1). Real SmolVLA (thor/noquant, hoisted
+  scene+step, eval venv, both engines identical): egraph events 87,
+  accepted extractions 86, triggered-rule sum 202 -> 203
+  (``layer_norm_reshape_outer`` fires once, on a prefix-only
+  ``(1, 1024, 768) -> (1, 32, 32, 768)`` consumer reshape; the
+  suffix-merging ``(1, 32, 8, 3072)`` consumer declines), node-delta sum
+  27 unchanged, scene 1185 / step 2518 call ops unchanged, FLOPs
+  identical -- the pushed form ties on extraction at this binding, so
+  no node win is claimed. The SDPA batch rules fire zero times on this
+  graph and the LayerNorm transpose/permute-outer rules fire zero times
+  (no layout touches a LayerNorm directly; ``add``/``linear`` are its
+  neighbours and the census carries no affine operands): the exact
+  remaining separator is the head<->seq transpose/permute at every SDPA
+  boundary (36/36 producers and consumers), which provably does not
+  commute with SDPA -- attention mixes the seq axis per head, the
+  swapped form mixes heads per seq position (value-level
+  counterexample pinned in tests). Head-split/merge-aware SDPA
+  restructuring is slice-3 scope. Block-template corpus effect: the
+  probe's merged representative islands move the
+  ``robotics_vla_flow_step`` per-call saturation accounting
+  (``layout_canonical_transpose`` 20 -> 11 fires) while every shipped
+  outcome (rule multisets, node delta -45, graph props, SQNR/cosine
+  floors) is byte-identical; the manifest is re-pinned with that note.
 - MKT-1379 (GH#329 slice 1): whole-block lifting of functional SDPA and
   LayerNorm as transparent e-graph citizens. Census of the real SmolVLA
   e-graph entry graphs drove the form choice: `aten.layer_norm.default`

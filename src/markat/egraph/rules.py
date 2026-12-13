@@ -293,6 +293,399 @@ def _apply_layout_pushdown(
     return None
 
 
+# ---------------------------------------------------------------------------
+# MKT-1391 cross-wall rules: layout commutation with LayerNorm / SDPA
+#
+# Proof sketches and declining guards (both engines implement exactly this).
+#
+# LayerNorm (`layer_norm` enode, attrs ``(normalized_shape, eps,
+# cudnn_enable)``) normalizes each vector over the trailing
+# ``len(normalized_shape)`` axes independently per outer index, then applies
+# the optional affine weight/bias indexed by the normalized coordinates.
+# A layout that only re-indexes the OUTER axes (positions
+# ``< rank - len(normalized_shape)``) bijectively -- and, for permute,
+# fixes every normalized position pointwise -- moves whole normalized
+# vectors intact, in their original internal order, to a new outer index.
+# The per-vector mean/variance and the affine lookup are therefore
+# unchanged element by element, so
+# ``layout(layer_norm(x)) == layer_norm(layout(x))`` exactly, with the
+# affine operands and attrs carried over untouched. Declining guards:
+# concrete shapes only; the input shape must end with ``normalized_shape``
+# exactly; affine operand shapes must equal it; any layout touching a
+# normalized axis declines (a permute of normalized axes would need the
+# affine operands permuted with it, and a reshape regrouping normalized
+# coordinates changes the normalization itself); ``cudnn_enable`` truthy
+# declines because it selects a different kernel whose rounding is not
+# the reference kernel's; the result class shape must equal the computed
+# pushed shape and its dtype tag must equal the input's (both known).
+#
+# SDPA (`sdpa` enode, attrs ``(is_causal, has_scale, scale)``) computes,
+# independently per batch index, ``softmax(scale * q.k^T + mask) . v``
+# over the seq axes (the last two axes), with q/k/v batch axes broadcast
+# together. A layout that only re-indexes BATCH axes (< rank - 2),
+# applied congruently to q, k, v and to a full-rank mask (whose batch
+# axes then correspond 1:1), merely relabels which independent attention
+# problem lands at which output batch index; the seq mixing, the scale
+# and the mask values per (query, key) pair are unchanged, so
+# ``layout(sdpa(...)) == sdpa(layout(q), layout(k), layout(v),
+# layout(mask))`` exactly. Declining guards, all required: causal SDPA
+# declines outright -- slice 2 re-derives the mask/causal interaction
+# instead of inheriting the slice-1 pass-through assumption, and no
+# census graph needs it; q/k/v must share one rank (batch axes then
+# correspond positionally); a mask of rank <= 2 (pure seq mask) rides
+# unchanged after a broadcast-compatibility check against (Lq, Lk), a
+# full-rank mask reshapes/permutes with the batch, and any partial-rank
+# batch mask declines (its axes cannot be aligned from shape alone);
+# batch reshape additionally requires every operand's batch prefix to
+# equal the broadcast batch exactly (no broadcast operand to re-derive);
+# a transpose/permute/reshape touching a seq or head-dim axis declines
+# (the measured census separator: every SDPA neighbour swaps head<->seq,
+# which mixes seq positions where the original mixes heads -- a
+# different function, pinned by a value-level counterexample test).
+# GQA spellings never reach an ``sdpa`` enode (the lift declines
+# ``enable_gqa=True``); broadcast batch prefixes with extent 1 (the
+# GQA-shaped spelling the lift does admit) are handled by the congruent
+# batch relabelling above.
+#
+# Candidate selection follows the first-layout-node / first-kernel-node
+# policy of ``_apply_layout_pushdown``: one candidate per (class, rule)
+# per saturation iteration, which keeps dense layout chains linear.
+# Every other equivalent representation is reachable from the merges
+# this fires. Only the consumer-side pattern (layout over the
+# whole-block op) is implemented; a graph carrying the layout only
+# below the wall gets no merged form from these rules (slice-3 scope).
+# ---------------------------------------------------------------------------
+
+
+def _compose_layout_over(
+    eg: Any, operand: int, layout_node: ENode, expected_shape: tuple[int, ...]
+) -> int:
+    """Canonical class of ``layout_node`` applied to ``operand`` (pushdown
+    construction): compose onto the operand's slot layout when one exists.
+
+    The slot algebra cannot represent every reshape regrouping (its
+    reshape flattens then splits at axis 0, so a prefix split such as
+    ``(2, 6, 8) -> (2, 3, 2, 8)`` declines), while a direct layout e-node
+    over the operand is always well formed -- fall back to it with the
+    caller-computed expected shape. Both forms denote the same tensor;
+    extraction prices either. The fallback always succeeds, so descent
+    never declines here: every guard lives in the callers."""
+    child = class_layout(eg, operand)
+    if child is not None:
+        base, layout = child
+        moved = apply_layout_node(layout, layout_node)
+        if moved is not None:
+            canonical = canonical_slot_class(eg, base, moved)
+            if canonical is not None:
+                return canonical
+    operand_root = eg.find(operand)
+    operand_meta = eg.classes[operand_root].meta
+    return eg.add(
+        ENode(layout_node.op, (operand_root,), layout_node.attrs),
+        ClassMeta(
+            shape=expected_shape,
+            dtype=operand_meta.dtype,
+            is_const=operand_meta.is_const,
+        ),
+    )
+
+
+def _crosswall_first_outer(eg: Any, cid: int, x: int, layout_op: str) -> ENode | None:
+    for node in eg.classes[cid].nodes:
+        if node.op == layout_op and node.args and eg.find(node.args[0]) == x:
+            return node
+    return None
+
+
+def _resolve_target_shape(target: Any, total: int) -> tuple[int, ...] | None:
+    """Resolve one ``-1`` in a reshape target against ``total``; decline
+    on any other negative, non-int, or a second ``-1``."""
+    if not isinstance(target, (tuple, list)):
+        return None
+    resolved: list[int] = []
+    inferred: int | None = None
+    known = 1
+    for dim in target:
+        if isinstance(dim, bool) or not isinstance(dim, int):
+            return None
+        value = int(dim)
+        if value == -1:
+            if inferred is not None:
+                return None
+            inferred = len(resolved)
+            resolved.append(-1)
+            continue
+        if value < 0:
+            return None
+        known *= value
+        resolved.append(value)
+    if inferred is None:
+        return tuple(resolved) if known == total else None
+    if known == 0 or total % known != 0:
+        return None
+    resolved[inferred] = total // known
+    return tuple(resolved)
+
+
+def _prod(values: tuple[int, ...]) -> int:
+    result = 1
+    for value in values:
+        result *= value
+    return result
+
+
+def _apply_layer_norm_outer(eg: Any, cid: int, subst: dict[str, int], layout_op: str) -> int | None:
+    x = eg.find(subst["x"])
+    outer = _crosswall_first_outer(eg, cid, x, layout_op)
+    if outer is None:
+        return None
+    ln = _first_node(eg.classes[x].nodes, "layer_norm")
+    if ln is None or not (1 <= len(ln.args) <= 3) or len(ln.attrs) != 3:
+        return None
+    normalized_raw, _eps, cudnn = ln.attrs
+    if (
+        not isinstance(normalized_raw, (tuple, list))
+        or not normalized_raw
+        or any(isinstance(d, bool) or not isinstance(d, int) for d in normalized_raw)
+        or cudnn not in (0, False)
+    ):
+        return None
+    normalized_shape = tuple(int(d) for d in normalized_raw)
+    in_cid = eg.find(ln.args[0])
+    in_shape = _concrete(eg, in_cid)
+    if in_shape is None or len(normalized_shape) > len(in_shape):
+        return None
+    if in_shape[-len(normalized_shape) :] != normalized_shape:
+        return None
+    for affine in ln.args[1:]:
+        if _concrete(eg, eg.find(affine)) != normalized_shape:
+            return None
+    result_tag = _known_dtype_tag(eg.classes[cid].meta.dtype)
+    input_tag = _known_dtype_tag(eg.classes[in_cid].meta.dtype)
+    if (
+        not result_tag
+        or result_tag != input_tag
+        or _known_dtype_tag(eg.classes[x].meta.dtype) != input_tag
+    ):
+        return None
+    rank = len(in_shape)
+    r = len(normalized_shape)
+    outer_rank = rank - r
+    if layout_op == "transpose":
+        if len(outer.attrs) != 2 or any(
+            isinstance(d, bool) or not isinstance(d, int) for d in outer.attrs
+        ):
+            return None
+        d0, d1 = (int(outer.attrs[0]), int(outer.attrs[1]))
+        if not (-rank <= d0 < rank and -rank <= d1 < rank):
+            return None
+        p0, p1 = d0 % rank, d1 % rank
+        if max(p0, p1) >= outer_rank:
+            return None
+        out_shape = list(in_shape)
+        out_shape[p0], out_shape[p1] = out_shape[p1], out_shape[p0]
+        pushed_shape = tuple(out_shape)
+    elif layout_op == "permute":
+        if len(outer.attrs) != 1 or not isinstance(outer.attrs[0], (tuple, list)):
+            return None
+        raw = outer.attrs[0]
+        if len(raw) != rank or any(
+            isinstance(d, bool) or not isinstance(d, int) for d in raw
+        ):
+            return None
+        if any(not (-rank <= int(d) < rank) for d in raw):
+            return None
+        perm = tuple(int(d) % rank for d in raw)
+        if sorted(perm) != list(range(rank)):
+            return None
+        # Normalized positions are fixed pointwise; only outer axes move.
+        if perm[outer_rank:] != tuple(range(outer_rank, rank)):
+            return None
+        pushed_shape = tuple(in_shape[perm[i]] for i in range(rank))
+    else:  # reshape
+        if len(outer.attrs) != 1:
+            return None
+        target = _resolve_target_shape(outer.attrs[0], _prod(in_shape))
+        if target is None or len(target) < r:
+            return None
+        if target[-r:] != normalized_shape:
+            return None
+        # No separate prefix-product check: resolving against the input
+        # total already forces prod(target) == prod(in_shape), and the
+        # suffix equality above then forces the prefix products equal.
+        pushed_shape = target
+    if _concrete(eg, cid) != pushed_shape:
+        return None
+    moved_in = _compose_layout_over(eg, in_cid, outer, pushed_shape)
+    new_args = (moved_in,) + tuple(eg.find(a) for a in ln.args[1:])
+    return eg.add(ENode("layer_norm", new_args, ln.attrs), eg.classes[cid].meta)
+
+
+def _broadcast_batch_prefixes(prefixes: list[tuple[int, ...]]) -> tuple[int, ...] | None:
+    rank = max((len(p) for p in prefixes), default=0)
+    out: list[int] = []
+    for i in range(rank):
+        extents = [
+            p[i - (rank - len(p))] if i >= rank - len(p) else 1 for p in prefixes
+        ]
+        merged = max(extents)
+        if any(e not in (1, merged) for e in extents):
+            return None
+        out.append(merged)
+    return tuple(out)
+
+
+def _apply_sdpa_batch(eg: Any, cid: int, subst: dict[str, int], layout_op: str) -> int | None:
+    x = eg.find(subst["x"])
+    outer = _crosswall_first_outer(eg, cid, x, layout_op)
+    if outer is None:
+        return None
+    sdpa = _first_node(eg.classes[x].nodes, "sdpa")
+    if sdpa is None or len(sdpa.args) not in (3, 4) or len(sdpa.attrs) != 3:
+        return None
+    causal = sdpa.attrs[0]
+    if causal != 0:
+        # Causal spellings decline: the triangle mask's interaction with a
+        # batch relabelling is not inherited from the slice-1 lift.
+        return None
+    shapes = [_concrete(eg, eg.find(a)) for a in sdpa.args[:3]]
+    if any(s is None for s in shapes):
+        return None
+    q_shape, k_shape, v_shape = shapes  # type: ignore[misc]
+    rank = len(q_shape)
+    if rank < 2 or len(k_shape) != rank or len(v_shape) != rank:
+        return None
+    if k_shape[-1] != q_shape[-1] or v_shape[-2] != k_shape[-2]:
+        return None
+    seq_q, seq_k = q_shape[-2], k_shape[-2]
+    batch = _broadcast_batch_prefixes([s[:-2] for s in shapes])
+    if batch is None:
+        return None
+    result_tag = _known_dtype_tag(eg.classes[cid].meta.dtype)
+    q_tag = _known_dtype_tag(eg.classes[eg.find(sdpa.args[0])].meta.dtype)
+    if (
+        not result_tag
+        or result_tag != q_tag
+        or _known_dtype_tag(eg.classes[x].meta.dtype) != q_tag
+    ):
+        return None
+    mask_cid = eg.find(sdpa.args[3]) if len(sdpa.args) == 4 else None
+    mask_shape = _concrete(eg, mask_cid) if mask_cid is not None else None
+    if mask_cid is not None and mask_shape is None:
+        return None
+    # A rank<=2 mask is a pure (seq_q, seq_k) mask: batch relabelling
+    # passes it through after a broadcast-compatibility check.
+    mask_passthrough = False
+    if mask_shape is not None and len(mask_shape) <= 2:
+        if len(mask_shape) != 2:
+            return None
+        if mask_shape[0] not in (1, seq_q) or mask_shape[1] not in (1, seq_k):
+            return None
+        mask_passthrough = True
+    out_shape = batch + (seq_q, v_shape[-1])
+    if layout_op == "transpose":
+        if len(outer.attrs) != 2 or any(
+            isinstance(d, bool) or not isinstance(d, int) for d in outer.attrs
+        ):
+            return None
+        d0, d1 = (int(outer.attrs[0]), int(outer.attrs[1]))
+        if not (-rank <= d0 < rank and -rank <= d1 < rank):
+            return None
+        p0, p1 = d0 % rank, d1 % rank
+        if max(p0, p1) >= rank - 2:
+            return None
+
+        def _swap(shape: tuple[int, ...]) -> tuple[int, ...]:
+            lst = list(shape)
+            lst[p0], lst[p1] = lst[p1], lst[p0]
+            return tuple(lst)
+
+        pushed_shapes = [_swap(s) for s in shapes]
+        pushed_out = _swap(out_shape)
+        mask_template: ENode | None = outer
+        mask_expected: tuple[int, ...] | None = None
+        if mask_shape is not None and not mask_passthrough:
+            if len(mask_shape) != rank:
+                return None
+            if mask_shape[-2] not in (1, seq_q) or mask_shape[-1] not in (1, seq_k):
+                return None
+            mask_expected = _swap(mask_shape)
+    elif layout_op == "permute":
+        if len(outer.attrs) != 1 or not isinstance(outer.attrs[0], (tuple, list)):
+            return None
+        raw = outer.attrs[0]
+        if len(raw) != rank or any(
+            isinstance(d, bool) or not isinstance(d, int) for d in raw
+        ):
+            return None
+        if any(not (-rank <= int(d) < rank) for d in raw):
+            return None
+        perm = tuple(int(d) % rank for d in raw)
+        if sorted(perm) != list(range(rank)):
+            return None
+        if perm[-2:] != (rank - 2, rank - 1):
+            return None
+
+        def _permute(shape: tuple[int, ...]) -> tuple[int, ...]:
+            return tuple(shape[perm[i]] for i in range(rank))
+
+        pushed_shapes = [_permute(s) for s in shapes]
+        pushed_out = _permute(out_shape)
+        mask_template = outer
+        mask_expected = None
+        if mask_shape is not None and not mask_passthrough:
+            if len(mask_shape) != rank:
+                return None
+            if mask_shape[-2] not in (1, seq_q) or mask_shape[-1] not in (1, seq_k):
+                return None
+            mask_expected = _permute(mask_shape)
+    else:  # reshape
+        if len(outer.attrs) != 1:
+            return None
+        target = _resolve_target_shape(
+            outer.attrs[0], _prod(batch) * seq_q * v_shape[-1]
+        )
+        if target is None or len(target) < 2:
+            return None
+        if target[-2:] != (seq_q, v_shape[-1]):
+            return None
+        # No separate prefix-product check: resolving against
+        # prod(batch) * seq_q * dim forces prod(target) to that total,
+        # and the trailing-pair equality forces the prefix products
+        # equal. No broadcast operand may be reshaped: every batch prefix must
+        # already equal the broadcast batch.
+        if any(s[:-2] != batch for s in shapes):
+            return None
+        pushed_shapes = [target[:-2] + s[-2:] for s in shapes]
+        pushed_out = target
+        mask_template = None
+        mask_expected = None
+        if mask_shape is not None and not mask_passthrough:
+            if len(mask_shape) != rank or mask_shape[:-2] != batch:
+                return None
+            if mask_shape[-2] not in (1, seq_q) or mask_shape[-1] not in (1, seq_k):
+                return None
+            mask_expected = target[:-2] + mask_shape[-2:]
+            mask_template = ENode("reshape", (mask_cid,), (mask_expected,))
+    if _concrete(eg, cid) != pushed_out:
+        return None
+    new_args: list[int] = []
+    for pos, arg in enumerate(sdpa.args[:3]):
+        template = outer
+        if layout_op == "reshape":
+            template = ENode("reshape", (eg.find(arg),), (pushed_shapes[pos],))
+        new_args.append(
+            _compose_layout_over(eg, eg.find(arg), template, pushed_shapes[pos])
+        )
+    if mask_cid is not None:
+        if mask_passthrough:
+            new_args.append(mask_cid)
+        else:
+            assert mask_template is not None and mask_expected is not None
+            new_args.append(
+                _compose_layout_over(eg, mask_cid, mask_template, mask_expected)
+            )
+    return eg.add(ENode("sdpa", tuple(new_args), sdpa.attrs), eg.classes[cid].meta)
 
 
 def _infer_matmul_shape(
@@ -2159,6 +2552,34 @@ def build_standard_rules() -> list[RewriteRule]:
             apply_fn=lambda eg, cid, subst: _conv1x1_to_matmul(eg, cid, subst, True),
         )
     )
+
+    # 12. Cross-wall layout commutation with whole-block ops (MKT-1391).
+    # Consumer-side patterns only: ``layout(whole_block(...))`` gains the
+    # pushed ``whole_block(layout(...))`` form. Proof sketches and the
+    # declining guards live with ``_apply_layer_norm_outer`` /
+    # ``_apply_sdpa_batch`` above; the native engine mirrors them in
+    # ``crates/markat-egraph/src/rules.rs`` under the same names.
+    for layout_op in ("transpose", "permute", "reshape"):
+        rules.append(
+            RewriteRule(
+                name=f"layer_norm_{layout_op}_outer",
+                lhs=PatOp(layout_op, (X,)),
+                apply_fn=(
+                    lambda eg, cid, s, op=layout_op: _apply_layer_norm_outer(
+                        eg, cid, s, op
+                    )
+                ),
+            )
+        )
+        rules.append(
+            RewriteRule(
+                name=f"sdpa_{layout_op}_batch",
+                lhs=PatOp(layout_op, (X,)),
+                apply_fn=(
+                    lambda eg, cid, s, op=layout_op: _apply_sdpa_batch(eg, cid, s, op)
+                ),
+            )
+        )
 
     return [
         RewriteRule(name=rule.name, lhs=rule.lhs, apply_fn=_frozen(rule.apply_fn))

@@ -17,7 +17,8 @@ through their e-nodes lets the islands on both sides merge. These tests pin:
   a single emitted call (the island-merging deliverable);
 * a layout chain adjacent to SDPA simplifies across the lifted op with exact
   value parity on both engines;
-* layout pushdown never rewrites *through* SDPA/LayerNorm operands;
+* layout pushdown never rewrites *through* SDPA/LayerNorm operands (the
+  guarded cross-wall commutations live in ``test_egraph_crosswall_rules``);
 * gate declines: dropout, GQA, non-square causal, symbolic shapes, dtype or
   head-dim mismatches, non-literal LayerNorm parameters;
 * cost and emitted-dtype probes price/probe the new e-nodes.
@@ -592,11 +593,14 @@ def test_aten_sdpa_originals_do_not_strand_as_dead_weight(monkeypatch, engine) -
 
 
 @pytest.mark.parametrize("engine", ENGINES)
-def test_template_probe_keeps_whole_block_ops_opaque(monkeypatch, engine) -> None:
-    """``resynthesize=False`` (the block-template recipe probe) declines the
-    whole-block lift: recipes stay byte-identical to the pre-lift form, so
-    instantiation cannot insert emitted SDPA steps next to instance aten
-    originals (measured dead-node duplication on the real SmolVLA scene)."""
+def test_template_probe_lifts_whole_block_ops(monkeypatch, engine) -> None:
+    """``resynthesize=False`` (the block-template recipe probe) lifts
+    whole-block ops since MKT-1391: saturation sees across them, and the
+    recipe builder -- not lifting opacity -- is what prevents duplication
+    (an emitted whole-block step with unchanged operands encodes as the
+    instance's own node; changed operands reject the recipe to the
+    per-instance fallback). On the representative itself the duplicate
+    SDPA calls now hashcons to one shared emitted call, values exact."""
     _set_engine(monkeypatch, engine)
     torch.manual_seed(3)
     q = torch.randn(1, 2, 4, 8)
@@ -613,7 +617,7 @@ def test_template_probe_keeps_whole_block_ops_opaque(monkeypatch, engine) -> Non
     )
     with torch.no_grad():
         assert torch.equal(gm(q, q, q, mask), reference)
-    assert len(_sdpa_nodes(gm)) == 2
+    assert len(_sdpa_nodes(gm)) == 1
 
 
 @pytest.mark.parametrize("engine", ENGINES)
