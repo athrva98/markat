@@ -7,6 +7,26 @@ All notable changes to Markat are documented here. This project follows
 ## [Unreleased]
 
 ### Fixed
+- MKT-1374: exporter ORT verification now certifies *every* exported
+  output, not only output 0. `export_onnx(verify_ort=True)` compared
+  `ort_outs[0]` against the primary torch tensor, so a multi-output
+  export (e.g. a hoisted scene encoder's 108 cache tensors) with a
+  corrupt second-or-later output certified a perfect score while the
+  divergent output shipped unchecked. Measured on a real tampered
+  artifact (graph output 1 scaled x100 in ONNX): output 1 lands at
+  -39.91 dB / max-abs 6.19e+02 while the old verifier reported 120.00 dB
+  from output 0 alone. Verification now extracts every tensor output
+  (depth-first, graph-output order), computes `FidelityMetrics` per
+  output, and reports the per-field worst aggregate as `ort_fidelity`
+  (byte-identical for single-output exports) plus new
+  `ONNXExportReport` fields `ort_fidelity_per_output`,
+  `ort_fidelity_worst_output_index`, and `ort_fidelity_mismatches`.
+  Output-count, shape, and dtype-conversion mismatches are recorded as
+  failing-sentinel entries instead of silent truncation; dtype
+  promotion with equal values still certifies through the existing
+  float-cast comparison. The bundle rollout verifier's single-velocity
+  extraction likewise fails loudly on any output count other than one.
+  No SQNR/cosine/relative-L2 floor moved.
 - MKT-1373: INT8-static (and every scheme) exported graphs failed ORT CPU
   verification when a bf16/float64 island reached a float elementwise op —
   the SmolVLA denoise-step failure

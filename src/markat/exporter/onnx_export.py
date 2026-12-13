@@ -24,7 +24,6 @@ import torch
 import torch.nn as nn
 
 from markat.backends.profiles import TargetBackendProfile
-from markat.calibration.profiler import _extract_primary_tensor
 from markat.exporter.dtype_gating import assert_exportable_dtypes
 from markat.ir.regions import unroll_scan_regions
 from markat.ir.weight_store import cow_clone
@@ -314,6 +313,25 @@ class ONNXExportReport:
     #: resolved from the exported graph (never silent: also a RuntimeWarning
     #: at export time).
     num_fp32_compute_declined: int = 0
+    #: Per-output ORT fidelity (MKT-1374): one entry per certified output
+    #: index, in graph-output order, covering *every* exported output --
+    #: never only output 0. Empty when ORT verification did not run, or
+    #: when neither side produced any tensor output.
+    #: ``ort_fidelity`` is the per-field worst aggregate over these entries
+    #: (max of errors, min of SQNR/cosine), so existing consumers reading
+    #: ``ort_fidelity`` certify all outputs without a schema change; for a
+    #: single output the aggregate is that output's metrics unchanged.
+    ort_fidelity_per_output: tuple[FidelityMetrics, ...] = ()
+    #: Index of the worst per-output entry (lowest SQNR, then highest
+    #: relative-L2, then highest max-abs error, then lowest index), or
+    #: ``None`` when there are no per-output entries.
+    ort_fidelity_worst_output_index: int | None = None
+    #: Structural ORT-verification mismatches recorded instead of silently
+    #: truncating: output-count differences, per-output shape mismatches,
+    #: and outputs that cannot be converted compared as tensors. Any entry
+    #: here forces the affected per-output (and therefore aggregate)
+    #: fidelity to the failing sentinel.
+    ort_fidelity_mismatches: tuple[str, ...] = ()
 
     @property
     def is_zero_fallback_single_partition(self) -> bool:
@@ -351,6 +369,15 @@ class ONNXExportReport:
             lines.append(
                 f"ORT Parity vs Torch: SQNR={self.ort_fidelity.sqnr_db:.2f} dB, "
                 f"MaxAbs={self.ort_fidelity.max_abs_error:.2e}"
+            )
+        if len(self.ort_fidelity_per_output) > 1:
+            lines.append(
+                f"ORT Outputs Certified: {len(self.ort_fidelity_per_output)} "
+                f"(worst output {self.ort_fidelity_worst_output_index})"
+            )
+        if self.ort_fidelity_mismatches:
+            lines.append(
+                "ORT Fidelity Mismatches: " + "; ".join(self.ort_fidelity_mismatches)
             )
         return "\n".join(lines)
 
@@ -1168,6 +1195,174 @@ def _proto_byte_size(proto: onnx.ModelProto) -> int:
         return _PROTOBUF_LIMIT_BYTES
 
 
+def _extract_output_tensors(out: Any) -> list[torch.Tensor]:
+    """Every tensor leaf of a torch graph output, depth-first in container
+    order (dict values in insertion order) -- the order ONNX graph outputs
+    are emitted in, so index ``i`` aligns with ORT output ``i``."""
+    if isinstance(out, torch.Tensor):
+        return [out]
+    if isinstance(out, (tuple, list)):
+        tensors: list[torch.Tensor] = []
+        for item in out:
+            tensors.extend(_extract_output_tensors(item))
+        return tensors
+    if isinstance(out, dict):
+        dict_tensors: list[torch.Tensor] = []
+        for item in out.values():
+            dict_tensors.extend(_extract_output_tensors(item))
+        return dict_tensors
+    return []
+
+
+def _ort_fidelity_failure() -> FidelityMetrics:
+    """Failing sentinel for an output that could not be certified at all.
+
+    Unbounded errors and no similarity: a structural mismatch must fail
+    every downstream ``sqnr_db`` / ``relative_l2_error`` / cosine floor,
+    never pass as a NaN or a vacuous perfect score.
+    """
+    return FidelityMetrics(
+        max_abs_error=float("inf"),
+        mean_abs_error=float("inf"),
+        relative_l2_error=float("inf"),
+        cosine_similarity=0.0,
+        sqnr_db=float("-inf"),
+    )
+
+
+def _worst_ort_output_index(
+    per_output: Sequence[FidelityMetrics],
+) -> int | None:
+    """Index of the worst output: lowest SQNR, then highest relative-L2,
+    then highest max-abs error, then lowest index."""
+    if not per_output:
+        return None
+    return min(
+        range(len(per_output)),
+        key=lambda i: (
+            per_output[i].sqnr_db,
+            -per_output[i].relative_l2_error,
+            -per_output[i].max_abs_error,
+            i,
+        ),
+    )
+
+
+def _aggregate_ort_fidelity(
+    per_output: Sequence[FidelityMetrics],
+) -> FidelityMetrics | None:
+    """Per-field worst aggregate over per-output fidelity entries.
+
+    A single entry is returned unchanged, so single-output reports are
+    byte-identical to computing that output's metrics directly. For
+    multiple outputs the aggregate takes the worst value of every field
+    (max errors, min SQNR/cosine), so one divergent later output fails
+    the aggregate however large the other outputs are.
+    """
+    if not per_output:
+        return None
+    if len(per_output) == 1:
+        return per_output[0]
+    return FidelityMetrics(
+        max_abs_error=max(m.max_abs_error for m in per_output),
+        mean_abs_error=max(m.mean_abs_error for m in per_output),
+        relative_l2_error=max(m.relative_l2_error for m in per_output),
+        cosine_similarity=min(m.cosine_similarity for m in per_output),
+        sqnr_db=min(m.sqnr_db for m in per_output),
+    )
+
+
+def _ort_all_output_fidelity(
+    pt_tensors: Sequence[torch.Tensor],
+    ort_outs: Sequence[Any],
+) -> tuple[
+    FidelityMetrics | None,
+    tuple[FidelityMetrics, ...],
+    int | None,
+    tuple[str, ...],
+]:
+    """Certify *every* ORT output against its torch counterpart (MKT-1374).
+
+    Returns ``(aggregate, per_output, worst_index, mismatches)`` where
+    ``per_output[i]`` corresponds to output ``i`` in graph-output order.
+    Output-count, shape, and dtype-conversion mismatches are recorded in
+    ``mismatches`` and force the affected entries to the failing sentinel
+    -- the comparison is never silently truncated to a common prefix.
+    Dtype *promotion* (e.g. torch float64 vs ORT float32 with equal
+    values) is not a mismatch: comparison reuses
+    :meth:`FidelityMetrics.compute`, which casts both sides to float,
+    exactly as the single-output path always did. When neither side
+    produced any output there is nothing to certify and the aggregate is
+    ``None`` with empty per-output entries, as before.
+    """
+    mismatches: list[str] = []
+    if len(pt_tensors) != len(ort_outs):
+        mismatches.append(
+            f"output count mismatch: torch produced {len(pt_tensors)} tensor "
+            f"output(s), ORT returned {len(ort_outs)} output(s)"
+        )
+    per_output: list[FidelityMetrics] = []
+    for idx in range(max(len(pt_tensors), len(ort_outs))):
+        if idx >= len(pt_tensors) or idx >= len(ort_outs):
+            per_output.append(_ort_fidelity_failure())
+            continue
+        pt_t = pt_tensors[idx]
+        ort_raw = ort_outs[idx]
+        try:
+            if isinstance(ort_raw, torch.Tensor):
+                ort_t = ort_raw.detach().cpu()
+            else:
+                ort_t = torch.from_numpy(np.asarray(ort_raw))
+        except Exception as exc:  # recorded failure, never a silent pass
+            mismatches.append(
+                f"output {idx}: ORT output cannot be converted to a tensor "
+                f"({type(exc).__name__}: {exc})"
+            )
+            per_output.append(_ort_fidelity_failure())
+            continue
+        if tuple(pt_t.shape) != tuple(ort_t.shape):
+            mismatches.append(
+                f"output {idx}: shape mismatch torch={tuple(pt_t.shape)} "
+                f"ORT={tuple(ort_t.shape)}"
+            )
+            per_output.append(_ort_fidelity_failure())
+            continue
+        try:
+            per_output.append(
+                FidelityMetrics.compute(pt_t.detach().cpu(), ort_t)
+            )
+        except Exception as exc:  # recorded failure, never a silent pass
+            mismatches.append(
+                f"output {idx}: outputs cannot be compared as float tensors "
+                f"({type(exc).__name__}: {exc})"
+            )
+            per_output.append(_ort_fidelity_failure())
+    per_output_tuple = tuple(per_output)
+    return (
+        _aggregate_ort_fidelity(per_output_tuple),
+        per_output_tuple,
+        _worst_ort_output_index(per_output_tuple),
+        tuple(mismatches),
+    )
+
+
+def _ort_step_velocity(step_outs: Sequence[Any]) -> Any:
+    """Return the single velocity output of a bundle denoise-step run.
+
+    The rollout contract is a single tensor velocity (see
+    ``HoistedDiffusionRollout.rollout_euler``, which casts it to the
+    init-action dtype); any other ORT output count is a structural
+    mismatch and fails loudly instead of silently certifying output 0
+    (MKT-1374).
+    """
+    if len(step_outs) != 1:
+        raise ValueError(
+            f"denoise_step ORT session returned {len(step_outs)} output(s); "
+            "expected exactly 1 velocity tensor"
+        )
+    return step_outs[0]
+
+
 def export_onnx(
     model: nn.Module,
     example_inputs: tuple[Any, ...] | torch.Tensor,
@@ -1466,6 +1661,9 @@ def export_onnx(
             )
 
     ort_fid: FidelityMetrics | None = None
+    ort_per_output: tuple[FidelityMetrics, ...] = ()
+    ort_worst_index: int | None = None
+    ort_mismatches: tuple[str, ...] = ()
     if verify_ort and not has_markat_domain:
         # Verify the artifact that was written: ORT resolves the ``.onnx.data``
         # sidecar relative to the model path, not from an in-memory copy.
@@ -1482,9 +1680,12 @@ def export_onnx(
         ort_outs = sess.run(None, ort_inputs)
         with torch.no_grad():
             pt_raw = export_mod(*ex_tuple)
-            pt_t = _extract_primary_tensor(pt_raw)
-        if pt_t is not None and len(ort_outs) > 0:
-            ort_fid = FidelityMetrics.compute(pt_t.cpu(), torch.from_numpy(ort_outs[0]))
+        # MKT-1374: certify *every* exported output, not only output 0 --
+        # a corrupt later output must fail the reported fidelity.
+        pt_tensors = _extract_output_tensors(pt_raw)
+        ort_fid, ort_per_output, ort_worst_index, ort_mismatches = (
+            _ort_all_output_fidelity(pt_tensors, ort_outs)
+        )
 
     report = ONNXExportReport(
         onnx_path=out_path_obj,
@@ -1503,6 +1704,9 @@ def export_onnx(
         fusion_audit=fusion_audit,
         num_fp32_compute_upcasts=num_fp32_upcasts,
         num_fp32_compute_declined=num_fp32_declined,
+        ort_fidelity_per_output=ort_per_output,
+        ort_fidelity_worst_output_index=ort_worst_index,
+        ort_fidelity_mismatches=ort_mismatches,
     )
     return proto, report
 
@@ -2147,7 +2351,7 @@ def export_hoisted_bundle(
                     # the scene outputs and these inputs, so nothing to feed.
                     for c_idx, c_arr in enumerate(ort_cache):
                         step_feed[step_in_metas[2 + c_idx].name] = c_arr
-                    vel_np = sess_step.run(None, step_feed)[0]
+                    vel_np = _ort_step_velocity(sess_step.run(None, step_feed))
                     # Host-contract cast: velocity back to the init-action
                     # dtype each step, so a mixed-dtype step graph cannot
                     # promote the state re-fed into the next step.
