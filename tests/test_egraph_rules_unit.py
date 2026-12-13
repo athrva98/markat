@@ -258,6 +258,64 @@ def test_transpose_matmul_duality() -> None:
     assert any(node.op == "transpose" and node.args[0] == eg.find(x) for node in right.nodes)
 
 
+def test_batched_transpose_matmul_duality() -> None:
+    """MKT-1352: transpose(A @ B, -2, -1) -> transpose(B) @ transpose(A) for
+    batched operands whose batch prefixes are exactly equal."""
+    for dims in ((-2, -1), (2, 3), (3, 2)):
+        eg = EGraph()
+        x = _leaf(eg, "x", (2, 3, 4, 8))
+        y = _leaf(eg, "y", (2, 3, 8, 16))
+        mm = eg.add(
+            ENode("matmul", (x, y)), ClassMeta(shape=(2, 3, 4, 16), dtype=torch.float32)
+        )
+        tr = eg.add(
+            ENode("transpose", (mm,), dims),
+            ClassMeta(shape=(2, 3, 16, 4), dtype=torch.float32),
+        )
+
+        assert _apply(eg, "transpose_matmul_duality") == ["transpose_matmul_duality"], dims
+        root = eg.classes[eg.find(tr)]
+        dual = next(node for node in root.nodes if node.op == "matmul")
+        left = eg.classes[eg.find(dual.args[0])]
+        right = eg.classes[eg.find(dual.args[1])]
+        assert left.meta.shape == (2, 3, 16, 8), dims
+        assert right.meta.shape == (2, 3, 8, 4), dims
+        assert any(
+            node.op == "transpose" and node.attrs == (2, 3) and node.args[0] == eg.find(y)
+            for node in left.nodes
+        ), dims
+        assert any(
+            node.op == "transpose" and node.attrs == (2, 3) and node.args[0] == eg.find(x)
+            for node in right.nodes
+        ), dims
+
+
+def test_batched_duality_and_assoc_parity_measured() -> None:
+    """MKT-1352 parity pin: batched duality/assoc are reassociations, not
+    bitwise identities in floating point. Measured on seed 1352 (CPU):
+    duality max abs diff 6.0e-07, assoc max abs diff 7.6e-06 at magnitudes
+    up to ~40 (about 2 ulp). The bounds below are those measured envelopes
+    with margin, in the same tolerance class the existing 2-D assoc and
+    duality rules already ship under; no bitwise claim is made."""
+    torch.manual_seed(1352)
+    x = torch.randn(2, 3, 4, 8)
+    y = torch.randn(2, 3, 8, 16)
+    a = torch.randn(2, 3, 8, 16)
+    b = torch.randn(2, 3, 16, 32)
+
+    dual_lhs = torch.transpose(x @ y, -2, -1)
+    dual_rhs = torch.transpose(y, -2, -1) @ torch.transpose(x, -2, -1)
+    assert dual_lhs.shape == dual_rhs.shape == (2, 3, 16, 4)
+    assert (dual_lhs - dual_rhs).abs().max().item() <= 2e-6
+    assert torch.allclose(dual_lhs, dual_rhs, atol=2e-5, rtol=1e-5)
+
+    assoc_lhs = (x @ a) @ b
+    assoc_rhs = x @ (a @ b)
+    assert assoc_lhs.shape == assoc_rhs.shape == (2, 3, 4, 32)
+    assert (assoc_lhs - assoc_rhs).abs().max().item() <= 2e-5
+    assert torch.allclose(assoc_lhs, assoc_rhs, atol=2e-5, rtol=1e-5)
+
+
 def test_scalar_const_chain_folding() -> None:
     eg = EGraph()
     x = _leaf(eg, "x", (4, 8))
@@ -1061,6 +1119,56 @@ def test_matmul_associativity_both_directions() -> None:
         )
         for node in root2.nodes
     )
+
+
+def test_batched_matmul_associativity_both_directions() -> None:
+    """MKT-1352: (X @ A) @ B <-> X @ (A @ B) with exactly equal batch prefixes
+    on every operand (attention-style [B, H, ...] shapes)."""
+    eg = EGraph()
+    x = _leaf(eg, "x", (2, 3, 4, 8))
+    a = _leaf(eg, "a", (2, 3, 8, 16), const=True)
+    b = _leaf(eg, "b", (2, 3, 16, 32), const=True)
+    inner = eg.add(
+        ENode("matmul", (x, a)), ClassMeta(shape=(2, 3, 4, 16), dtype=torch.float32)
+    )
+    outer = eg.add(
+        ENode("matmul", (inner, b)), ClassMeta(shape=(2, 3, 4, 32), dtype=torch.float32)
+    )
+
+    assert _apply(eg, "matmul_assoc_right") == ["matmul_assoc_right"]
+    root = eg.classes[eg.find(outer)]
+    reassoc = [
+        node
+        for node in root.nodes
+        if node.op == "matmul" and eg.find(node.args[0]) == eg.find(x)
+    ]
+    assert reassoc
+    yz_class = eg.classes[eg.find(reassoc[0].args[1])]
+    assert yz_class.meta.shape == (2, 3, 8, 32)
+    assert any(child.op == "matmul" for child in yz_class.nodes)
+
+    eg2 = EGraph()
+    x2 = _leaf(eg2, "x", (2, 3, 4, 8))
+    a2 = _leaf(eg2, "a", (2, 3, 8, 16), const=True)
+    b2 = _leaf(eg2, "b", (2, 3, 16, 32), const=True)
+    inner2 = eg2.add(
+        ENode("matmul", (a2, b2)), ClassMeta(shape=(2, 3, 8, 32), dtype=torch.float32)
+    )
+    outer2 = eg2.add(
+        ENode("matmul", (x2, inner2)), ClassMeta(shape=(2, 3, 4, 32), dtype=torch.float32)
+    )
+
+    assert _apply(eg2, "matmul_assoc_left") == ["matmul_assoc_left"]
+    root2 = eg2.classes[eg2.find(outer2)]
+    reassoc2 = [
+        node
+        for node in root2.nodes
+        if node.op == "matmul" and eg2.find(node.args[1]) == eg2.find(b2)
+    ]
+    assert reassoc2
+    xy_class = eg2.classes[eg2.find(reassoc2[0].args[0])]
+    assert xy_class.meta.shape == (2, 3, 4, 16)
+    assert any(child.op == "matmul" for child in xy_class.nodes)
 
 
 def test_affine_and_double_affine_branch_merges() -> None:
