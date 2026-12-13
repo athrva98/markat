@@ -349,8 +349,8 @@ def test_estimate_node_cost_for_aten_sdpa_overload() -> None:
 
     ``torch.export`` graphs carry the ATen overload as the ``call_function``
     target; the pre-registry cost model classified it through the substring
-    heuristic, so the registry must resolve it to the same cost-only
-    descriptor and keep the exact formula.
+    heuristic, so the registry must resolve it to the same descriptor
+    and keep the exact formula.
     """
     model = RooflineCostModel()
     from markat.egraph.pass_runner import _is_algebraic_node
@@ -411,16 +411,20 @@ def test_estimate_node_cost_for_aten_sdpa_overload() -> None:
     # Default read-inputs + write-output memory for the dense spelling.
     assert model.estimate_node_cost(dense, {})[1] == (3 * 64 + 64) * 4
 
-    # The overload resolves to the same cost-only descriptor as the F.*
-    # spelling: classified by the cost model, opaque to the e-graph gate.
+    # The overload resolves to the same descriptor as the F.* spelling:
+    # classified by the cost model, and (since MKT-1379) liftable by the
+    # e-graph gate under its validated spelling contract. The gate is
+    # syntactic (shape provability is the lowering pass's job), so all
+    # three spellings pass it; the 3-D ranked form still lifts at lowering
+    # (SDPA accepts rank >= 2) while costing zero FLOPs above.
     descriptor = lookup_op(dense)
     assert descriptor is lookup_op(causal) is lookup_op(fn_dense)
     assert descriptor is not None
     assert descriptor.name == "scaled_dot_product_attention"
-    assert descriptor.liftable is False
-    assert _is_algebraic_node(dense, {}) is False
-    assert _is_algebraic_node(causal, {}) is False
-    assert _is_algebraic_node(ranked, {}) is False
+    assert descriptor.liftable is True
+    assert _is_algebraic_node(dense, {}) is True
+    assert _is_algebraic_node(causal, {}) is True
+    assert _is_algebraic_node(ranked, {}) is True
 
 
 def test_estimate_node_cost_sdpa_guards() -> None:

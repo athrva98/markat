@@ -55,6 +55,9 @@ from markat.report import RewriteEvent
 #: addmm ``beta``/``alpha`` under the same numeric-1 validation (see
 #: ``_addmm_beta_alpha_is_one``). MKT-1349 adds clone ``memory_format``,
 #: validated to preserve/contiguous by ``_clone_memory_format_kind``.
+#: MKT-1379 adds the whole-block SDPA/LayerNorm keyword sets, validated by
+#: ``_sdpa_spelling`` / ``_layer_norm_spelling`` (dropout must be numeric 0,
+#: ``enable_gqa`` must be False, LayerNorm ``eps`` a finite numeric literal).
 _ACCEPTED_KWARGS: dict[str, frozenset[str]] = {
     "cat": frozenset({"dim"}),
     "split": frozenset({"dim"}),
@@ -64,6 +67,10 @@ _ACCEPTED_KWARGS: dict[str, frozenset[str]] = {
     "sub": frozenset({"alpha"}),
     "addmm": frozenset({"beta", "alpha"}),
     "clone": frozenset({"memory_format"}),
+    "scaled_dot_product_attention": frozenset(
+        {"attn_mask", "dropout_p", "is_causal", "scale", "enable_gqa"}
+    ),
+    "layer_norm_functional": frozenset({"weight", "bias", "eps", "cudnn_enable"}),
 }
 
 
@@ -347,6 +354,210 @@ def _select_dim_index(node: fx.Node) -> tuple[int, int] | None:
     return (int(dim), int(index))
 
 
+def _numeric_literal(value: Any) -> float | None:
+    """Finite float value of a non-bool int/float literal, else ``None``."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    result = float(value)
+    return result if math.isfinite(result) else None
+
+
+#: Real floating dtypes the whole-block lowering guards accept (MKT-1379):
+#: the four measured dtypes of the MKT-1350 silu precedent. Integral,
+#: complex, and reduced-precision inputs stay opaque.
+_MEASURED_FLOAT_DTYPES = frozenset(
+    {torch.float16, torch.bfloat16, torch.float32, torch.float64}
+)
+
+
+def _sdpa_spelling(
+    node: fx.Node,
+) -> tuple[fx.Node | None, tuple[int, int, float]] | None:
+    """Accepted SDPA spelling plus canonical attrs, or ``None`` (MKT-1379).
+
+    Returns ``(mask_node_or_None, (is_causal, has_scale, scale))`` with the
+    flag attrs as ints (0/1) so both engines hashcons identical spellings
+    identically (the Rust attr bridge maps Python bools onto ints
+    non-injectively, so bools never ride in attrs). Accepted spellings:
+    three to six positional arguments ``(query, key, value[, attn_mask[
+    , dropout_p[, is_causal]]])`` -- the exported ATen form carries the mask
+    positionally and ``scale`` as a keyword -- plus any of the keyword-only
+    parameters ``attn_mask``/``dropout_p``/``is_causal``/``scale``/
+    ``enable_gqa``, never both spellings of one parameter. ``dropout_p``
+    must be the numeric literal 0 (a stochastic call is not the pure
+    function the e-node denotes, and re-emission would re-roll it),
+    ``is_causal``/``enable_gqa`` must be bool literals (``enable_gqa=True``
+    declines in this slice: head-ratio broadcasting is not yet modelled),
+    and ``scale`` must be ``None`` or a finite numeric literal. Shape and
+    dtype *provability* is the lowering pass's job, mirroring ``select``:
+    the gate decides only the syntactic contract above, which is also what
+    the load-bearing contiguous/clone consumer checks consult.
+    """
+    if not 3 <= len(node.args) <= 6:
+        return None
+    if any(not isinstance(arg, fx.Node) for arg in node.args[:3]):
+        return None
+    if set(node.kwargs) - {
+        "attn_mask",
+        "dropout_p",
+        "is_causal",
+        "scale",
+        "enable_gqa",
+    }:
+        return None
+    positional_names = ("attn_mask", "dropout_p", "is_causal")
+    for offset, name in enumerate(positional_names):
+        if len(node.args) > 3 + offset and name in node.kwargs:
+            return None
+
+    def _resolved(name: str, position: int, default: Any) -> Any:
+        if len(node.args) > position:
+            return node.args[position]
+        return node.kwargs.get(name, default)
+
+    mask = _resolved("attn_mask", 3, None)
+    if mask is not None and not isinstance(mask, fx.Node):
+        return None
+    dropout = _numeric_literal(_resolved("dropout_p", 4, 0))
+    if dropout is None or dropout != 0.0:
+        return None
+    is_causal = _resolved("is_causal", 5, False)
+    if not isinstance(is_causal, bool):
+        return None
+    enable_gqa = node.kwargs.get("enable_gqa", False)
+    if not isinstance(enable_gqa, bool) or enable_gqa:
+        return None
+    scale_value = node.kwargs.get("scale", None)
+    if scale_value is None:
+        scale_attrs: tuple[int, int, float] = (int(is_causal), 0, 0.0)
+    else:
+        scale = _numeric_literal(scale_value)
+        if scale is None:
+            return None
+        scale_attrs = (int(is_causal), 1, scale)
+    return mask, scale_attrs
+
+
+def _layer_norm_spelling(
+    node: fx.Node,
+) -> tuple[fx.Node, fx.Node | None, fx.Node | None, tuple[tuple[int, ...], float, int]] | None:
+    """Accepted LayerNorm spelling plus canonical attrs, or ``None`` (MKT-1379).
+
+    Returns ``(input, weight_or_None, bias_or_None, (normalized_shape, eps,
+    cudnn_enable))`` with ``cudnn_enable`` as an int (see ``_sdpa_spelling``
+    for why bools never ride in attrs). Accepted spellings: the functional
+    ``F.layer_norm(input, normalized_shape[, weight[, bias[, eps]]]])`` and
+    the ATen ``layer_norm(input, normalized_shape, weight, bias, eps,
+    cudnn_enable)`` forms, with ``weight``/``bias``/``eps``/``cudnn_enable``
+    alternatively by keyword and never both spellings of one parameter.
+    ``normalized_shape`` must be a non-empty tuple/list of positive non-bool
+    int literals (a symbolic or node extent carries no provable suffix),
+    ``eps`` a finite non-negative numeric literal, and ``cudnn_enable`` a
+    bool literal (default True, the ATen schema default the functional form
+    forwards). Weight/bias must be ``None`` or FX nodes. Shape/dtype
+    suffix provability against the concrete input is the lowering pass's job.
+    """
+    if not 2 <= len(node.args) <= 6:
+        return None
+    if not isinstance(node.args[0], fx.Node):
+        return None
+    if set(node.kwargs) - {"weight", "bias", "eps", "cudnn_enable"}:
+        return None
+    positional_names = ("weight", "bias", "eps", "cudnn_enable")
+    for offset, name in enumerate(positional_names):
+        if len(node.args) > 2 + offset and name in node.kwargs:
+            return None
+    raw_shape = node.args[1]
+    if not isinstance(raw_shape, (tuple, list)) or not raw_shape:
+        return None
+    if any(
+        isinstance(dim, bool) or not isinstance(dim, int) or dim <= 0
+        for dim in raw_shape
+    ):
+        return None
+    normalized_shape = tuple(int(dim) for dim in raw_shape)
+
+    def _resolved_node(name: str, position: int) -> fx.Node | None | object:
+        value = node.args[position] if len(node.args) > position else node.kwargs.get(name)
+        if value is None or isinstance(value, fx.Node):
+            return value
+        return object()
+
+    weight = _resolved_node("weight", 2)
+    bias = _resolved_node("bias", 3)
+    if not (weight is None or isinstance(weight, fx.Node)):
+        return None
+    if not (bias is None or isinstance(bias, fx.Node)):
+        return None
+    eps_value = node.args[4] if len(node.args) > 4 else node.kwargs.get("eps", 1e-5)
+    eps = _numeric_literal(eps_value)
+    if eps is None or eps < 0.0:
+        return None
+    cudnn_value = (
+        node.args[5] if len(node.args) > 5 else node.kwargs.get("cudnn_enable", True)
+    )
+    if not isinstance(cudnn_value, bool):
+        return None
+    return (
+        node.args[0],
+        weight,
+        bias,
+        (normalized_shape, eps, int(cudnn_value)),
+    )
+
+
+def _broadcast_batch_extents(
+    shapes: list[tuple[int, ...]],
+) -> tuple[int, ...] | None:
+    """Right-aligned broadcast of batch *shapes*, or ``None`` when illegal."""
+    rank = max((len(shape) for shape in shapes), default=0)
+    padded = [(1,) * (rank - len(shape)) + shape for shape in shapes]
+    result: list[int] = []
+    for dims in zip(*padded):
+        extent = max(dims)
+        if any(dim not in (1, extent) for dim in dims):
+            return None
+        result.append(extent)
+    return tuple(result)
+
+
+def _sdpa_expected_shape(
+    q_shape: tuple[int, ...],
+    k_shape: tuple[int, ...],
+    v_shape: tuple[int, ...],
+    mask_shape: tuple[int, ...] | None,
+    is_causal: bool,
+) -> tuple[int, ...] | None:
+    """Provable SDPA output shape from concrete operand shapes, or ``None``.
+
+    The contract checked here is exactly the one the e-node's class metadata
+    must satisfy for downstream rules to trust it: ranks at least 2 (the
+    trailing ``(seq, head_dim)`` axes), a shared head dimension
+    (``q[-1] == k[-1]``), a shared key sequence (``k[-2] == v[-2]``),
+    broadcast-compatible batch axes, a mask right-aligned-broadcastable
+    against ``(batch, seq_q, seq_k)``, and square inputs for the causal
+    form. Anything symbolic or inconsistent declines to the opaque leaf.
+    """
+    if len(q_shape) < 2 or len(k_shape) < 2 or len(v_shape) < 2:
+        return None
+    if q_shape[-1] != k_shape[-1] or k_shape[-2] != v_shape[-2]:
+        return None
+    if is_causal and q_shape[-2] != k_shape[-2]:
+        return None
+    batch = _broadcast_batch_extents([q_shape[:-2], k_shape[:-2], v_shape[:-2]])
+    if batch is None:
+        return None
+    output = batch + (q_shape[-2], v_shape[-1])
+    if mask_shape is not None:
+        full = batch + (q_shape[-2], k_shape[-2])
+        if len(mask_shape) > len(full):
+            return None
+        padded = (1,) * (len(full) - len(mask_shape)) + mask_shape
+        if any(dim not in (1, extent) for dim, extent in zip(padded, full)):
+            return None
+    return output
+
+
 def _normalize_select_dim_index(
     shape: tuple[Any, ...] | None, dim: Any, index: Any
 ) -> tuple[int, int] | None:
@@ -524,14 +735,54 @@ def _is_load_bearing_contiguous(node: fx.Node, modules: dict[str, nn.Module]) ->
         return False
     if _snapshot_input_tainted(node, modules):
         return True
+    # MKT-1379: a contiguous feeding a lifted whole-block kernel stays
+    # load-bearing -- SDPA/LayerNorm kernels have their own layout fast
+    # paths (contiguous head dims, cudnn norms), so folding the copy under
+    # the lifted op could swap the kernel the graph compiled against. The
+    # node stays an opaque leaf exactly as it did while SDPA was cost-only.
+    for user in node.users:
+        if _is_whole_block_node(user):
+            return True
     return any(not _is_algebraic_node(user, modules) for user in node.users)
+
+
+#: Whole-block descriptors lifted as transparent e-nodes (MKT-1379): the
+#: functional SDPA and LayerNorm spellings. No rule matches their e-nodes by
+#: name, so lifting only merges islands (congruence); the block-template
+#: recipe probe below keeps them opaque (see ``run_egraph_simplification``).
+_WHOLE_BLOCK_DESCRIPTOR_NAMES = frozenset(
+    {"scaled_dot_product_attention", "layer_norm_functional"}
+)
+
+
+def _is_whole_block_node(node: fx.Node) -> bool:
+    """True when *node* resolves to a whole-block (SDPA/LayerNorm) descriptor."""
+    if node.op not in ("call_function", "call_method"):
+        return False
+    descriptor = lookup_op(node)
+    return (
+        descriptor is not None and descriptor.name in _WHOLE_BLOCK_DESCRIPTOR_NAMES
+    )
 
 
 #: Contraction/kernel descriptors a clone directly feeding one is
 #: load-bearing for (MKT-1349): the copy is the kernel operand's layout
-#: preparation at that direct edge.
+#: preparation at that direct edge. MKT-1379 adds the whole-block kernels:
+#: a clone feeding SDPA/LayerNorm stays opaque exactly as it did while those
+#: ops were cost-only separators, so lifting them cannot fold away a copy a
+#: fused kernel's layout contract observes.
 _CLONE_CONTRACTION_USERS = frozenset(
-    {"matmul", "mm", "bmm", "addmm", "linear", "conv2d_functional", "einsum"}
+    {
+        "matmul",
+        "mm",
+        "bmm",
+        "addmm",
+        "linear",
+        "conv2d_functional",
+        "einsum",
+        "scaled_dot_product_attention",
+        "layer_norm_functional",
+    }
 )
 
 
@@ -542,9 +793,10 @@ def _is_load_bearing_clone(node: fx.Node, modules: dict[str, nn.Module]) -> bool
     folds ``clone(x) == x`` and extraction then drops the copy, exactly as
     for ``contiguous``. That fold is value-preserving only at edges the
     gate can see through, so a clone stays opaque when any direct consumer
-    is non-algebraic (an opaque plugin op, a cost-only op such as SDPA, or
+    is non-algebraic (an opaque plugin op, a cost-only op, or
     the graph output -- the MKT-210 direct-consumer rule) or is a
-    contraction kernel (matmul/mm/bmm/addmm/linear/conv/einsum): at that
+    contraction/kernel op (matmul/mm/bmm/addmm/linear/conv/einsum and, since
+    MKT-1379, the lifted SDPA/LayerNorm kernels): at that
     direct edge the clone's contiguous/preserved copy is the operand
     preparation the kernel layout contract observes. A clone under a
     layout or elementwise consumer is neither observably load-bearing nor
@@ -639,6 +891,15 @@ def _is_algebraic_node(node: fx.Node, modules: dict[str, nn.Module]) -> bool:
             # three-positional literal form), so a keyword-carrying select
             # stays opaque in both gate roles.
             return _select_dim_index(node) is not None
+        if descriptor.name == "scaled_dot_product_attention":
+            # MKT-1379: keyword-bearing SDPA spellings (the exported
+            # ``scale=`` form) lift only under the validated spelling
+            # contract; shape/dtype provability is re-checked at lowering.
+            return _sdpa_spelling(node) is not None
+        if descriptor.name == "layer_norm_functional":
+            # MKT-1379: keyword weight/bias/eps spellings under the same
+            # validated contract as positional ones.
+            return _layer_norm_spelling(node) is not None
         return True
     if descriptor is not None and descriptor.name == "addmm":
         # No keywords: positional scales (five-argument form) or the omitted
@@ -654,6 +915,13 @@ def _is_algebraic_node(node: fx.Node, modules: dict[str, nn.Module]) -> bool:
         # MKT-1353: literal positional dim/index only; range/concreteness
         # against the concrete input shape is re-validated at lowering.
         return descriptor.liftable and _select_dim_index(node) is not None
+    if descriptor is not None and descriptor.name == "scaled_dot_product_attention":
+        # MKT-1379: the positional spelling contract (numeric-0 dropout,
+        # bool causal/GQA flags, numeric-or-None scale); concrete shape and
+        # dtype provability is re-validated at lowering, mirroring select.
+        return descriptor.liftable and _sdpa_spelling(node) is not None
+    if descriptor is not None and descriptor.name == "layer_norm_functional":
+        return descriptor.liftable and _layer_norm_spelling(node) is not None
     # Cost-only descriptors exist so the cost model can classify their
     # targets; the gate keeps them opaque so its accepted set is unchanged.
     return descriptor is not None and descriptor.liftable
@@ -1150,6 +1418,46 @@ def _reachable_call_count(gm: fx.GraphModule) -> int:
     return count
 
 
+def _erase_dead_impure_whole_block_nodes(gm: fx.GraphModule) -> None:
+    """Erase spliced-away whole-block originals FX DCE cannot remove (MKT-1379).
+
+    ``torch.fx`` marks the ATen SDPA overload impure (its schema carries
+    ``dropout_p``), so ``eliminate_dead_code`` never erases an original aten
+    SDPA node a splice replaced, and the node's producer chain (reshape /
+    transpose / getitem feeding q/k/v) stays alive through it as dead graph
+    weight: on the real SmolVLA scene each orphaned SDPA stranded ~19
+    producer nodes (12 blocks in the residual island alone). The F.* and
+    LayerNorm spellings are pure and DCE handles them. Erase every
+    unreachable, userless, impure whole-block node explicitly, then let DCE
+    cascade the producers it was rooting.
+    """
+    output = next(node for node in gm.graph.nodes if node.op == "output")
+    reachable: set[fx.Node] = set()
+    stack = [output]
+    while stack:
+        current = stack.pop()
+        if current in reachable:
+            continue
+        reachable.add(current)
+        stack.extend(_nested_input_nodes((current.args, current.kwargs)))
+    # Reverse-topological sweep: downstream dead nodes erase first, so an
+    # impure SDPA original is userless by the time the sweep reaches it and
+    # its producer chain erases behind it in the same pass. Impure nodes
+    # that are not whole-block originals (the export ``_assert_*`` checks)
+    # keep the baseline semantics and are never erased here; a whole-block
+    # node still having such a user is skipped conservatively.
+    erased = False
+    for node in reversed(list(gm.graph.nodes)):
+        if node in reachable or node.users:
+            continue
+        if node.is_impure() and not _is_whole_block_node(node):
+            continue
+        gm.graph.erase_node(node)
+        erased = True
+    if erased:
+        gm.graph.eliminate_dead_code()
+
+
 def _layout_steps(layout: Layout) -> list[tuple[Any, ...]]:
     """Concrete ``reshape``/``permute`` steps that materialise a slot layout.
 
@@ -1354,6 +1662,25 @@ def _emitted_dtype(
                 result = args[0].expand(*sizes)
             elif enode.op == "select":
                 result = torch.select(args[0], attrs[0], attrs[1])
+            elif enode.op == "sdpa":
+                # MKT-1379: probe the exact call splice emits (dropout is
+                # the declined-zero spelling, so it never probes stochastic).
+                sdpa_kwargs: dict[str, Any] = {
+                    "dropout_p": 0.0,
+                    "is_causal": bool(attrs[0]) if attrs else False,
+                }
+                if attrs and attrs[1]:
+                    sdpa_kwargs["scale"] = attrs[2]
+                result = F.scaled_dot_product_attention(*args, **sdpa_kwargs)
+            elif enode.op == "layer_norm":
+                result = torch.ops.aten.layer_norm.default(
+                    args[0],
+                    list(attrs[0]),
+                    args[1] if len(args) > 1 else None,
+                    args[2] if len(args) > 2 else None,
+                    float(attrs[1]),
+                    bool(attrs[2]),
+                )
             else:
                 return None
     except Exception:
@@ -1526,6 +1853,61 @@ def _make_enode_cost_fn(
             mem_bytes = (
                 float(
                     sum(_numel_from_shape(s, bindings=resolved) for s in arg_shapes)
+                    + out_n
+                )
+                * dt_bytes
+            )
+        elif enode.op == "sdpa":
+            # MKT-1379: QK^T (2*B*Lq*Lk*E) + softmax (~5*B*Lq*Lk) + AV
+            # (2*B*Lq*Lk*Ev) FLOPs over the broadcast batch; traffic is every
+            # operand (mask included) plus the output. Ranks below 2 or
+            # non-int extents (hand-built enodes) keep the conv-style
+            # zero-work fallback instead of raising.
+            q_shape, k_shape, v_shape = arg_shapes[0], arg_shapes[1], arg_shapes[2]
+            if (
+                len(q_shape) >= 2
+                and len(k_shape) >= 2
+                and len(v_shape) >= 2
+                and all(
+                    isinstance(dim, int) and not isinstance(dim, bool)
+                    for shape in (q_shape, k_shape, v_shape)
+                    for dim in shape
+                )
+            ):
+                batch = _broadcast_batch_extents(
+                    [tuple(q_shape[:-2]), tuple(k_shape[:-2]), tuple(v_shape[:-2])]
+                )
+                batch_n = 1
+                for extent in batch or ():
+                    batch_n *= extent
+                scores = float(batch_n * q_shape[-2] * k_shape[-2])
+                flops = scores * (2.0 * q_shape[-1] + 5.0 + 2.0 * v_shape[-1])
+                out_shape = (batch or ()) + (q_shape[-2], v_shape[-1])
+                mem_bytes = (
+                    float(
+                        sum(
+                            _numel_from_shape(shape, bindings=resolved)
+                            for shape in arg_shapes
+                        )
+                        + _numel_from_shape(out_shape, bindings=resolved)
+                    )
+                    * dt_bytes
+                )
+            else:
+                flops = 0.0
+                mem_bytes = 0.0
+        elif enode.op == "layer_norm":
+            # MKT-1379: ~5 FLOPs per element (mean, variance, normalise,
+            # affine) -- the norm rate the cost model charges module norms;
+            # traffic is every operand (weight/bias included) plus output.
+            out_n = _numel_from_shape(arg_shapes[0], bindings=resolved)
+            flops = 5.0 * float(out_n)
+            mem_bytes = (
+                float(
+                    sum(
+                        _numel_from_shape(shape, bindings=resolved)
+                        for shape in arg_shapes
+                    )
                     + out_n
                 )
                 * dt_bytes
@@ -2613,6 +2995,9 @@ def run_egraph_simplification(
     The hierarchical template pass disables it on the representative clone so
     the emitted rewrite is a pure call graph that can be remapped onto every
     isomorphic instance; it is enabled again on the real graph afterwards.
+    Since MKT-1379 the flag also keeps whole-block SDPA/LayerNorm nodes
+    opaque on the probe (their emitted steps are not yet recipe-remappable);
+    unrestricted runs lift them.
 
     ``cost_stats`` (MKT-1341) optionally collects exact integer counters for
     this invocation: ``egraph_calls``, ``egraph_nodes_scanned`` (graph size
@@ -2701,6 +3086,18 @@ def run_egraph_simplification(
             or _is_load_bearing_contiguous(node, modules)
             or _is_load_bearing_clone(node, modules)
             or (restrict_nodes is not None and node not in restrict_nodes)
+            # MKT-1379: the block-template recipe probe (``resynthesize`` is
+            # False) keeps whole-block ops opaque leaves. Its contract is a
+            # pure call graph remappable onto every isomorphic instance: a
+            # lifted SDPA/LayerNorm would splice as a *new* emitted step on
+            # the representative, and recipe instantiation would insert that
+            # step into every instance while the instance's own aten node
+            # survives as a dead leaf (measured on the real SmolVLA scene:
+            # +225 dead call nodes, +12 duplicate SDPA/LN sites in graph
+            # accounting, reachable graph unchanged). Declarative recipe
+            # support for whole-block steps is slice-2 territory; the
+            # probe keeps the exact pre-lift recipes until then.
+            or (not resynthesize and _is_whole_block_node(node))
         ):
             scalar_val: float | None = None
             const_bounds: tuple[float, float, bool] | None = None
@@ -2945,6 +3342,170 @@ def run_egraph_simplification(
                         ENode("conv2d", conv_args, attrs),
                         ClassMeta(shape=shape, dtype=dtype, is_const=is_const),
                     )
+            elif op_name == "scaled_dot_product_attention":
+                # MKT-1379: transparent whole-block lift. The gate validated
+                # the spelling; lifting additionally requires PROVABLE
+                # concrete operand shapes/dtypes here: q/k/v (and a present
+                # mask) classes carry concrete shapes satisfying the SDPA
+                # contract (``_sdpa_expected_shape``), one shared measured
+                # float dtype, and a node dtype (when known) equal to it.
+                # Canonical attrs are (is_causal, has_scale, scale) ints/
+                # float -- dropout is the declined-zero spelling and GQA
+                # declines, so neither rides in attrs. Splice re-emits the
+                # F.* call with exactly these attrs.
+                spelling = _sdpa_spelling(node)
+                if spelling is not None:
+                    mask_node, sdpa_attrs = spelling
+                    q_node, k_node, v_node = node.args[0], node.args[1], node.args[2]
+                    c_q = _lift_arg(q_node)
+                    c_k = _lift_arg(k_node)
+                    c_v = _lift_arg(v_node)
+                    c_mask = _lift_arg(mask_node) if mask_node is not None else None
+                    if (
+                        c_q is not None
+                        and c_k is not None
+                        and c_v is not None
+                        and (mask_node is None or c_mask is not None)
+                    ):
+                        operand_dtypes = [
+                            _lifted_node_dtype(q_node),
+                            _lifted_node_dtype(k_node),
+                            _lifted_node_dtype(v_node),
+                        ]
+                        mask_dtype = (
+                            _lifted_node_dtype(mask_node)
+                            if mask_node is not None
+                            else None
+                        )
+                        q_shape = concrete_shape(
+                            eg.classes[eg.find(c_q)].meta.shape
+                        )
+                        k_shape = concrete_shape(
+                            eg.classes[eg.find(c_k)].meta.shape
+                        )
+                        v_shape = concrete_shape(
+                            eg.classes[eg.find(c_v)].meta.shape
+                        )
+                        mask_shape = (
+                            concrete_shape(eg.classes[eg.find(c_mask)].meta.shape)
+                            if c_mask is not None
+                            else None
+                        )
+                        expected_shape = (
+                            _sdpa_expected_shape(
+                                q_shape,
+                                k_shape,
+                                v_shape,
+                                mask_shape,
+                                bool(sdpa_attrs[0]),
+                            )
+                            if q_shape is not None
+                            and k_shape is not None
+                            and v_shape is not None
+                            and (mask_node is None or mask_shape is not None)
+                            else None
+                        )
+                        node_dtype = _lifted_node_dtype(node)
+                        if (
+                            expected_shape is not None
+                            and operand_dtypes[0] in _MEASURED_FLOAT_DTYPES
+                            and operand_dtypes[0] == operand_dtypes[1] == operand_dtypes[2]
+                            and (node_dtype is None or node_dtype == operand_dtypes[0])
+                            and (
+                                mask_node is None
+                                or mask_dtype is torch.bool
+                                or mask_dtype in _MEASURED_FLOAT_DTYPES
+                            )
+                        ):
+                            sdpa_args = (c_q, c_k, c_v) + (
+                                (c_mask,) if c_mask is not None else ()
+                            )
+                            lifted_cid = eg.add(
+                                ENode("sdpa", sdpa_args, sdpa_attrs),
+                                ClassMeta(
+                                    shape=expected_shape,
+                                    dtype=operand_dtypes[0],
+                                    is_const=is_const,
+                                ),
+                            )
+            elif op_name == "layer_norm_functional":
+                # MKT-1379: transparent whole-block lift, the norm twin of
+                # the SDPA branch. The gate validated the spelling; lifting
+                # additionally requires PROVABLE concrete metadata: the
+                # input class shape ends with normalized_shape exactly,
+                # weight/bias classes (when present) match it, one shared
+                # measured float dtype holds across input/affine/node, and
+                # the output is the input shape. Canonical attrs are
+                # (normalized_shape, eps, cudnn_enable); splice re-emits the
+                # ATen default overload with exactly these attrs.
+                spelling_ln = _layer_norm_spelling(node)
+                if spelling_ln is not None:
+                    x_node, w_node, b_node, ln_attrs = spelling_ln
+                    normalized_shape = ln_attrs[0]
+                    c_x = _lift_arg(x_node)
+                    c_w = _lift_arg(w_node) if w_node is not None else None
+                    c_b = _lift_arg(b_node) if b_node is not None else None
+                    if (
+                        c_x is not None
+                        and (w_node is None or c_w is not None)
+                        and (b_node is None or c_b is not None)
+                    ):
+                        x_shape = concrete_shape(
+                            eg.classes[eg.find(c_x)].meta.shape
+                        )
+                        w_shape = (
+                            concrete_shape(eg.classes[eg.find(c_w)].meta.shape)
+                            if c_w is not None
+                            else None
+                        )
+                        b_shape = (
+                            concrete_shape(eg.classes[eg.find(c_b)].meta.shape)
+                            if c_b is not None
+                            else None
+                        )
+                        x_dtype = _lifted_node_dtype(x_node)
+                        node_dtype_ln = _lifted_node_dtype(node)
+                        suffix = (
+                            x_shape[-len(normalized_shape):]
+                            if x_shape is not None and len(normalized_shape) <= len(x_shape)
+                            else None
+                        )
+                        if (
+                            x_shape is not None
+                            and suffix == normalized_shape
+                            and (w_node is None or w_shape == normalized_shape)
+                            and (b_node is None or b_shape == normalized_shape)
+                            and x_dtype in _MEASURED_FLOAT_DTYPES
+                            and (
+                                w_node is None
+                                or _lifted_node_dtype(w_node) == x_dtype
+                            )
+                            and (
+                                b_node is None
+                                or _lifted_node_dtype(b_node) == x_dtype
+                            )
+                            and (node_dtype_ln is None or node_dtype_ln == x_dtype)
+                        ):
+                            # (x,) / (x, w) / (x, w, b); a lone bias (kwarg
+                            # spelling with weight=None) has no unambiguous
+                            # arg tuple and declines to the opaque leaf.
+                            if c_w is None and c_b is not None:
+                                ln_args = ()
+                            elif c_w is not None and c_b is not None:
+                                ln_args = (c_x, c_w, c_b)
+                            elif c_w is not None:
+                                ln_args = (c_x, c_w)
+                            else:
+                                ln_args = (c_x,)
+                            if ln_args:
+                                lifted_cid = eg.add(
+                                    ENode("layer_norm", ln_args, ln_attrs),
+                                    ClassMeta(
+                                        shape=x_shape,
+                                        dtype=x_dtype,
+                                        is_const=is_const,
+                                    ),
+                                )
             elif op_name == "linear" and len(node.args) in (2, 3):
                 c_x = _lift_arg(node.args[0])
                 c_w = _lift_arg(node.args[1])
@@ -3480,6 +4041,37 @@ def run_egraph_simplification(
                     fx_n = gm.graph.call_function(
                         torch.select, (child_vals[0], enode.attrs[0], enode.attrs[1])
                     )
+                elif enode.op == "sdpa":
+                    # MKT-1379: canonical emission is the functional spelling
+                    # over the canonical attrs -- numeric-0 dropout (the
+                    # gate declined every other value), the encoded causal
+                    # flag and scale, GQA off (declined True spellings).
+                    sdpa_kwargs: dict[str, Any] = {
+                        "dropout_p": 0.0,
+                        "is_causal": bool(enode.attrs[0]),
+                    }
+                    if enode.attrs[1]:
+                        sdpa_kwargs["scale"] = enode.attrs[2]
+                    fx_n = gm.graph.call_function(
+                        F.scaled_dot_product_attention,
+                        tuple(child_vals),
+                        sdpa_kwargs,
+                    )
+                elif enode.op == "layer_norm":
+                    # MKT-1379: canonical emission is the ATen default
+                    # overload over the canonical attrs (both spellings
+                    # lower to it; the census form carries it natively).
+                    fx_n = gm.graph.call_function(
+                        torch.ops.aten.layer_norm.default,
+                        (
+                            child_vals[0],
+                            list(enode.attrs[0]),
+                            child_vals[1] if len(child_vals) > 1 else None,
+                            child_vals[2] if len(child_vals) > 2 else None,
+                            float(enode.attrs[1]),
+                            bool(enode.attrs[2]),
+                        ),
+                    )
                 elif enode.op == "layout":
                     layout = Layout.from_attrs(enode.attrs)
                     if (
@@ -3769,6 +4361,9 @@ def run_egraph_simplification(
     if resynthesize:
         resynthesize_linear_modules(gm)
     _cleanup_unused_submodules_and_buffers(gm)
+    # MKT-1379: spliced-away aten SDPA originals are impure to FX and would
+    # otherwise survive as dead roots for their producer chains.
+    _erase_dead_impure_whole_block_nodes(gm)
     gm.graph.lint()
     gm.recompile()
     propagate_metadata(gm, example_inputs, dynamic_shapes=dynamic_shapes)
