@@ -833,6 +833,13 @@ All notable changes to Markat are documented here. This project follows
   `tests/test_examples_smoke.py` gates the module path and the notebook
   structure in CI with measured parity pins.
 
+### Changed
+- MKT-1392 (infra): CI `test` job `timeout-minutes` 45 -> 90. The dual-engine
+  suite (~2950 tests x Rust + Python-reference engines) now legitimately
+  exceeds 45 minutes on the larger matrix legs; the cap cancelled green
+  Python-reference steps at 45m13s/45m17s (#328 runs 49122956073 /
+  49106556925; #322 same pattern). No checks, thresholds, or other jobs
+  changed (cargo 20 / wheels 60 untouched).
 ### Fixed
 - MKT-1368 (#316): e-graph extraction no longer flips operand dtypes. Root
   cause measured on the real SmolVLA graph: the lift stamped every numeric
