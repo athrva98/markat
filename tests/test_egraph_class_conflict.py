@@ -200,6 +200,30 @@ def _hand_graph_with_conflicting_duplicate(kind: str) -> fx.GraphModule:
     return fx.GraphModule({}, graph)
 
 
+def _hand_graph_shared_clean_and_poisoned() -> fx.GraphModule:
+    """Sink subtree sharing one clean class twice beside the poisoned
+    duplicate-mul class: ``add(add(P, S), S)`` with ``S`` a clean float
+    chain. The decline walk visits ``S`` twice (dedupe branch) before
+    reaching ``P`` and must still emit exactly one diagnostic."""
+    graph = fx.Graph()
+
+    def _meta(node, shape, dtype):
+        node.meta["markat_shape"] = shape
+        node.meta["markat_dtype"] = dtype
+        return node
+
+    pos = _meta(graph.placeholder("pos"), (16,), torch.int64)
+    mul_int = _meta(graph.call_function(operator.mul, (pos, 2)), (16,), torch.int64)
+    _meta(graph.call_function(operator.mul, (pos, 2)), (16,), torch.float32)
+    fpos = _meta(graph.placeholder("fpos"), (16,), torch.float32)
+    fmul = _meta(graph.call_function(operator.mul, (fpos, 32)), (16,), torch.float32)
+    s = _meta(graph.call_function(operator.mul, (fmul, 2)), (16,), torch.float32)
+    b = _meta(graph.call_function(operator.add, (mul_int, s)), (16,), torch.float32)
+    sink = _meta(graph.call_function(operator.add, (b, s)), (16,), torch.float32)
+    graph.output((sink,))
+    return fx.GraphModule({}, graph)
+
+
 @pytest.mark.parametrize("engine", ENGINES)
 def test_extraction_declines_dtype_poisoned_sink(engine, monkeypatch) -> None:
     _set_engine(monkeypatch, engine)
@@ -235,6 +259,32 @@ def test_extraction_declines_dtype_poisoned_sink(engine, monkeypatch) -> None:
     assert not any(
         e.rule_name == "egraph_extraction_declined_dtype_mismatch" for e in events
     )
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_dtype_poisoned_shared_subtree_declines_once(engine, monkeypatch) -> None:
+    """The conflict-reason walk dedupes shared classes (a clean sibling
+    class visited twice must not shadow the poisoned class deeper in
+    the subtree) and the sink gets exactly one diagnostic."""
+    _set_engine(monkeypatch, engine)
+    monkeypatch.setattr(
+        pass_runner,
+        "propagate_metadata",
+        lambda gm_, example_inputs=None, dynamic_shapes=None: gm_,
+    )
+    gm = _hand_graph_shared_clean_and_poisoned()
+    events = run_egraph_simplification(
+        gm,
+        config=AlgebraicConfig(enabled=True),
+        hardware=HardwareProfile(),
+        example_inputs=None,
+    )
+    declines = [
+        e for e in events if e.rule_name == "egraph_extraction_declined_class_conflict"
+    ]
+    assert len(declines) == 1, [e.rule_name for e in events]
+    assert "float32" in declines[0].description
+    assert "int64" in declines[0].description
 
 
 @pytest.mark.parametrize("engine", ENGINES)
