@@ -6,7 +6,37 @@ All notable changes to Markat are documented here. This project follows
 
 ## [Unreleased]
 
+### Fixed
+- MKT-1390 (#339×#338 integration): a dtype-poisoned sink in a zero-trigger
+  e-graph island keeps its pre-lift form *with* its diagnostic. The
+  per-island driver continued before the splicer when an island fired no
+  rules, so the `egraph_extraction_declined_class_conflict` event (MKT-1381)
+  was lost for exactly the islands the island split (MKT-1376) separates
+  from a triggering sibling -- behaviour was already correct, the decline
+  was silent. The no-trigger branch now walks the pre-saturation selection
+  through the same `_sink_conflict_reason` the splicer uses and emits the
+  identical decline event once per deduped reason per island, splicing
+  nothing; triggering islands keep the splice-path decline unchanged.
+
 ### Added
+- MKT-1381 slice 1 (#331, stacked on #322 / MKT-1368): semilattice
+  dtype/shape conflict lattice on e-class metadata. `ClassMeta` gains a
+  monotone `conflict` poison reason (identical semantics, check order,
+  and reason strings in the Python reference and the Rust engine):
+  merging two classes (or hashcons-adding metadata) with different
+  concrete dtypes records `dtype conflict: <a> vs <b>` instead of
+  silently discarding one side first-wins, and likewise for shapes.
+  Extraction declines a sink whose extracted subtree contains a
+  dtype-conflicted class, through the existing MKT-1368 splice guard,
+  with a new `egraph_extraction_declined_class_conflict` diagnostic;
+  shape-only conflicts are recorded for audit without declining,
+  because shape stamps at current producers are provenance-inconsistent
+  (measured on the corpus). The poison is carried across the Rust FFI
+  snapshot and the Python bridge mirror, is monotone through merge and
+  congruence rebuild, and is per-saturation (each run builds fresh
+  e-graphs). Corpus parity: no corpus graph fires a dtype conflict;
+  one shape conflict (recorded only) in `egraph_slice_prune_1x1_conv`.
+  SmolVLA default hoist smoke: zero conflicts of either kind.
 - MKT-1377: transpose/permute-operand matmul associativity in both e-graph
   engines (depends on #322 / MKT-1368, whose dtype-guarded extraction this
   composes with untouched). A transposed *operand* never blocked the bare

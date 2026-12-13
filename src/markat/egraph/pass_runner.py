@@ -1133,6 +1133,41 @@ def _emitted_node_count(
     return count
 
 
+def _sink_conflict_reason(
+    eg: EGraph,
+    selection: dict[int, tuple[float, ENode]],
+    root: int,
+) -> str | None:
+    """First dtype lattice conflict reason in an extracted subtree (MKT-1381).
+
+    Walks *selection* (a class-to-chosen-e-node extraction) from *root*
+    with a seen set, so a shared class reached through two parents is
+    visited once and the first reason encountered in stack order is
+    returned -- the splicer's decline walk, shared with the island
+    driver so both paths name the same conflict. Shape-only conflicts
+    return ``None`` (``dtype_conflict`` gates the decline; see
+    ``ClassMeta.conflict``), and a class absent from *selection*
+    contributes nothing, mirroring ``_selection_size``: the walk stays
+    silent rather than guessing past the extracted form.
+    """
+    stack = [root]
+    seen: set[int] = set()
+    while stack:
+        cur = stack.pop()
+        if cur in seen:
+            continue
+        seen.add(cur)
+        meta = eg.classes[cur].meta
+        if meta.dtype_conflict:
+            return meta.conflict
+        entry = selection.get(cur)
+        if entry is None:
+            continue
+        _, node_ = entry
+        stack.extend(eg.find(arg) for arg in node_.args)
+    return None
+
+
 def _reachable_call_count(gm: fx.GraphModule) -> int:
     """Call-op count reachable from the graph output (dead nodes excluded)."""
     output = next(node for node in gm.graph.nodes if node.op == "output")
@@ -3256,7 +3291,16 @@ def run_egraph_simplification(
 
         def _note_emitted_dtype(rcid: int, inferred: Any) -> None:
             emitted_dtype[rcid] = inferred
-            meta_dtype = _normalize_emitted_dtype(eg_i.classes[rcid].meta.dtype)
+            meta = eg_i.classes[rcid].meta
+            # MKT-1381: a class the dtype lattice already poisoned at merge
+            # time is declined through this same guard -- its stored dtype
+            # may match the emitted form (first-wins), but the class claims
+            # two concrete dtypes at once, so no form it contributes to may
+            # splice. Shape-only conflicts are recorded on the class but do
+            # not decline (see `ClassMeta.conflict` in `core.py`).
+            if meta.dtype_conflict:
+                poisoned_classes.add(rcid)
+            meta_dtype = _normalize_emitted_dtype(meta.dtype)
             norm = _normalize_emitted_dtype(inferred)
             if meta_dtype is not None and norm is not None and meta_dtype != norm:
                 poisoned_classes.add(rcid)
@@ -3525,6 +3569,26 @@ def run_egraph_simplification(
                 # destination/source dtypes). Decline only this sink -- its
                 # pre-lift FX node keeps feeding its consumers -- and record
                 # the decline instead of letting fidelity execution crash.
+                # MKT-1381: when the decline is lattice poison (a merged
+                # class carrying conflicting concrete dtype claims), the
+                # diagnostic names that conflict instead of an
+                # emitted-vs-graph dtype pair, which may well agree.
+                conflict_reason = _sink_conflict_reason(eg_i, post_best_i, sink_root)
+                if conflict_reason is not None:
+                    decline_events.append(
+                        RewriteEvent(
+                            phase="algebraic_egraph",
+                            rule_name="egraph_extraction_declined_class_conflict",
+                            description=(
+                                f"Declined e-graph extraction for sink {sink.name!r}: "
+                                f"e-class metadata conflict ({conflict_reason}); "
+                                f"kept pre-lift form"
+                            ),
+                            rewrite_id=egraph_key,
+                            target_nodes=(sink.name,),
+                        )
+                    )
+                    continue
                 root_dtype = _normalize_emitted_dtype(emitted_dtype.get(sink_root))
                 sink_dtype = _normalize_emitted_dtype(_lifted_node_dtype(sink))
                 decline_events.append(
@@ -3658,6 +3722,42 @@ def run_egraph_simplification(
         stat_enodes += int(eg_i.num_nodes)
         stat_triggered += len(triggered_rules)
         if not triggered_rules:
+            # MKT-1390: a zero-trigger island never reaches ``_splice_island``,
+            # so a dtype-poisoned sink here (a lattice-conflicted class from
+            # the lift's own hashcons merges) would keep its pre-lift form
+            # silently. Emit the class-conflict decline for it --
+            # identical fields to the splice path, one event per deduped
+            # reason per island (the first sink in graph order names it),
+            # and splice nothing. The walk runs over ``pre_best``: with zero
+            # triggered rules saturation merged and rebuilt nothing (both
+            # engines stop on the empty pending list), so the pre-saturation
+            # selection still describes this island's extracted form. No
+            # emission or dtype probe happens on this path, so the
+            # probe-exception-to-``None`` contract of ``_emitted_dtype`` is
+            # untouched, and ``target_names`` telemetry (accepted sinks
+            # only) is unaffected. Triggering islands keep the splice-path
+            # decline exactly as before.
+            seen_conflict_reasons: set[str] = set()
+            for sink in island_sinks:
+                conflict_reason = _sink_conflict_reason(
+                    eg_i, pre_best, eg_i.find(sink_cid_map[sink])
+                )
+                if conflict_reason is None or conflict_reason in seen_conflict_reasons:
+                    continue
+                seen_conflict_reasons.add(conflict_reason)
+                events_all.append(
+                    RewriteEvent(
+                        phase="algebraic_egraph",
+                        rule_name="egraph_extraction_declined_class_conflict",
+                        description=(
+                            f"Declined e-graph extraction for sink {sink.name!r}: "
+                            f"e-class metadata conflict ({conflict_reason}); "
+                            f"kept pre-lift form"
+                        ),
+                        rewrite_id=egraph_key,
+                        target_nodes=(sink.name,),
+                    )
+                )
             continue
 
         # The post artifact is the single typical-optimal extraction that
