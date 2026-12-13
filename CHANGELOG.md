@@ -775,6 +775,24 @@ All notable changes to Markat are documented here. This project follows
   structure in CI with measured parity pins.
 
 ### Fixed
+- MKT-1371: the planner's degenerate zero-distortion scan no longer
+  materializes full-weight predicates. MKT-1347's
+  ``_exact_zero_distortion_degenerate`` ran unchunked
+  ``torch.isfinite(weight)`` / ``(weight == 0)`` over every eligible
+  Linear; measured locally, one unchunked ``isfinite`` over a
+  4096x4096 fp32 weight retains ~118 MB in allocator blocks (``== 0``
+  retains ~17 MB; the same scans in bounded row blocks retain ~2 MB),
+  which pushed the quantization-mode peak-RSS gate
+  (``test_simplify_peak_rss_stays_below_parameter_budget``) from
+  ~32 MB growth on the pre-1347 code to ~130 MB against an
+  83,948,480-byte cap (bisected: passes at f8cdbc9, fails at d483853).
+  The finite/zero scans now run in dim-0 blocks bounded by the same 1 MiB
+  construction budget ``ops.py`` applies to candidate builds (views on
+  any layout, identical results, early exit preserved), restoring
+  measured growth to ~31.7-32.1 MB across repeated local probes with no
+  threshold change. Semantics are pinned block-boundary-exact (defects
+  planted in first/last blocks, empty/scalar/3-D shapes) in
+  ``tests/test_planner_pruning.py``.
 - MKT-1364 (MKT-1309 item 3): range guards for the synthesized intermediates
   of the matmul/affine merge rules, via the MKT-1331 `const_bounds`
   summaries. Audit result: `absorb_scale_into_matmul` itself was already
