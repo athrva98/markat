@@ -328,6 +328,52 @@ def test_mixed_bf16_fp16_binary_promotes_all_float_inputs() -> None:
     assert _cast_targets(graph)[-1] == TensorProto.BFLOAT16
 
 
+def test_mixed_bf16_fp64_mul_casts_back_to_fp64_and_executes() -> None:
+    # Reviewer pin (PR #324): torch promotion ranks float64 above bf16, so a
+    # hypothetical mixed bf16+fp64 Mul (unreachable via the dynamo exporter
+    # today, whose promotion casts materialize upstream) must cast back to
+    # DOUBLE, not BF16, and execute with the correct promoted result.
+    bits = np.array([0x3FC0, 0xC000], dtype=np.uint16)  # bf16 1.5, -2.0
+    a_init = onnx.numpy_helper.from_array(bits, "a")
+    a_init.data_type = TensorProto.BFLOAT16
+    graph = helper.make_graph(
+        [helper.make_node("Mul", ["a", "b"], ["y"], name="mul")],
+        "g",
+        [helper.make_tensor_value_info("b", TensorProto.DOUBLE, [2])],
+        [helper.make_tensor_value_info("y", TensorProto.DOUBLE, [2])],
+    )
+    graph.initializer.append(a_init)
+
+    rewritten, declined = _upcast_fp32_elementwise(
+        graph, cpu_full_family=True
+    )
+    assert (rewritten, declined) == (1, [])
+    assert [n.op_type for n in graph.node] == [
+        "Cast",
+        "Cast",
+        "Mul",
+        "Cast",
+    ]
+    assert _cast_targets(graph) == [
+        TensorProto.FLOAT,
+        TensorProto.FLOAT,
+        TensorProto.DOUBLE,
+    ]
+
+    model = helper.make_model(
+        graph, opset_imports=[helper.make_opsetid("", 19)]
+    )
+    model.ir_version = 8
+    sess = ort.InferenceSession(
+        model.SerializeToString(), providers=["CPUExecutionProvider"]
+    )
+    got = sess.run(None, {"b": np.array([2.0, 0.25], dtype=np.float64)})[0]
+    a_fp64 = (bits.astype(np.uint32) << 16).view(np.float32).astype(np.float64)
+    expected = a_fp64 * np.array([2.0, 0.25], dtype=np.float64)
+    assert got.dtype == np.float64
+    np.testing.assert_array_equal(got, expected)  # [3.0, -0.5], exact
+
+
 def test_unresolved_dtype_is_declined_and_warned() -> None:
     graph = helper.make_graph(
         [

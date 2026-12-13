@@ -800,11 +800,13 @@ def _materialize_per_consumer_qdq(graph: onnx.GraphProto) -> int:
 #   Softplus/Softsign/HardSigmoid/Mish/Sinh/Cosh/Asin/Acos/Atan (measured on
 #   ORT 1.23.2 and 1.32.0; e.g. ``NOT_IMPLEMENTED ... Cos(7)``), and no bf16
 #   kernel for the wider elementwise family (Exp/Log/Tanh/Sigmoid/Erf/Abs/
-#   Neg/Reciprocal/Sqrt/Relu/LeakyRelu/Softmax/Mul/Add/Sub/Div/Pow/Max/Min).
+#   Neg/Reciprocal/Sqrt/Relu/LeakyRelu/Softmax/Gelu/Mul/Add/Sub/Div/Pow/
+#   Max/Min).
 #
 # The producer-side contract enforced here: those ops never compute in bf16
 # or float64. A bf16/float64 input is cast to float32, the op runs in
-# float32, and the result is cast back to the original element type, so graph
+# float32, and the result is cast back to the promoted boundary dtype
+# (torch promotion rank: float64 above bf16/fp32), so graph
 # boundaries and numerics (correctly rounded at the boundary dtype) are
 # preserved while the graph becomes executable on every EP. The schema-invalid
 # bf16 set and the float64 set are rewritten on every profile. The remaining
@@ -981,7 +983,23 @@ def _graph_elem_types(
                 or not node.output
             ):
                 continue
-            source = elems.get(node.input[0])
+            float_sources = [
+                elems[name]
+                for name in node.input
+                if name and elems.get(name) in _FP32_COMPUTE_FLOAT_ELEMS
+            ]
+            if not float_sources:
+                continue
+            # Float64 outranks every other float input under torch type
+            # promotion, so a mixed bf16+float64 op's output seeds as
+            # float64 (matching the cast-back choice in
+            # ``_upcast_fp32_elementwise``); otherwise the first input's
+            # type carries (single-input and same-T ops).
+            source = (
+                onnx.TensorProto.DOUBLE
+                if onnx.TensorProto.DOUBLE in float_sources
+                else elems.get(node.input[0])
+            )
             if source is None:
                 continue
             for output_name in node.output:
@@ -1055,16 +1073,31 @@ def _upcast_fp32_elementwise(
         float_elems = [
             elem for elem in input_elems if elem in _FP32_COMPUTE_FLOAT_ELEMS
         ]
-        if onnx.TensorProto.BFLOAT16 in float_elems:
-            output_elem = onnx.TensorProto.BFLOAT16
-            triggered = node.op_type in _BF16_SCHEMA_INVALID_OPS or (
-                cpu_full_family and node.op_type in _BF16_NO_CPU_KERNEL_OPS
-            )
-        elif onnx.TensorProto.DOUBLE in float_elems:
+        has_bf16 = onnx.TensorProto.BFLOAT16 in float_elems
+        has_double = onnx.TensorProto.DOUBLE in float_elems
+        # The cast-back dtype follows torch type-promotion rank (float64
+        # above bf16/fp32): a mixed bf16+float64 binary op promotes to
+        # float64, so its result casts back to DOUBLE even when bf16 was
+        # the dtype that triggered the rewrite. Either dtype's trigger
+        # condition suffices.
+        if has_double:
             output_elem = onnx.TensorProto.DOUBLE
-            triggered = node.op_type in _FP64_NO_CPU_KERNEL_OPS
+        elif has_bf16:
+            output_elem = onnx.TensorProto.BFLOAT16
         else:
-            triggered = False
+            output_elem = onnx.TensorProto.FLOAT
+        triggered = (
+            has_double and node.op_type in _FP64_NO_CPU_KERNEL_OPS
+        ) or (
+            has_bf16
+            and (
+                node.op_type in _BF16_SCHEMA_INVALID_OPS
+                or (
+                    cpu_full_family
+                    and node.op_type in _BF16_NO_CPU_KERNEL_OPS
+                )
+            )
+        )
         if not triggered:
             ordered.append(node)
             continue
