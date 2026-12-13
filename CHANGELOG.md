@@ -452,6 +452,47 @@ All notable changes to Markat are documented here. This project follows
   structure in CI with measured parity pins.
 
 ### Fixed
+- MKT-1378: bundle-level matched-rollout guardrail in the loop hoister.
+  Per-graph planner acceptance cannot see the matched composition: the
+  step graph's activation scales are calibrated on the post-quant scene
+  cache, so cross-mixes are out of calibration and per-graph energies do
+  not add independently into the rollout (MKT-1372 measured both graphs
+  improving per-graph while the matched SmolVLA rollout degraded
+  25.54 -> 21.39 dB; no rollout evaluation runs inside the planner). After
+  both graphs are planned, the hoister now evaluates the matched bundle
+  rollout against the eager joint reference (same convention, dtypes,
+  and examples as the existing hoist fidelity check; the reference
+  rollout is computed once and reused across rungs). On a miss against
+  the live configured ``min_sqnr_db`` floor, a bounded ladder (rung 0
+  plus six escalations, seven matched evaluations maximum) replans one
+  graph at a time in fixed scene-then-step order -- scene target first,
+  the step always replanned afterwards against the finalized scene
+  outputs -- raising that graph's effective floor on a config copy
+  (+3 dB, then +10 dB, relative-L2 cap scaled by the same energy) and
+  terminating at FP32/no-quant for both graphs. Every rung records a
+  ``bundle_rollout_guardrail`` diagnostic event with its measured
+  rollout SQNR on ``LoopHoistReport.bundle_rollout_guardrail_events``.
+  The caller's config is never mutated. Quantization-disabled,
+  single-error-graph (G < 2), numerics-verification-off, and
+  non-Euler-signature bundles take the historical single pass unchanged,
+  and direct single-graph ``simplify()`` is untouched. Numerics-changing
+  for multi-graph hoisted bundles only: an escalated bundle emits
+  higher-precision assignments than the pre-guardrail single pass.
+  Fixture (tuned serial two-Linear bundle): per-graph 26.89/27.23 dB at
+  rung 0 with matched rollout 25.23 dB; rung 1 (scene +3 dB, step
+  replanned on the new cache) measures 27.23 dB and passes. Real-graph
+  validation (pretrained ``lerobot/smolvla_base``, shipped thor config
+  with the e-graph-off #316 workaround as in MKT-1370/1372 -- the default
+  e-graph-on config crashes on this base with the #316 ``index_put``
+  dtype mismatch before planning): matched torch rollout per rung
+  21.77 / 20.27 / 20.77 / 23.41 / 30.02 dB, passing at rung 4 (+10 dB
+  effective floors on both graphs; scene FP8 7 of 149 layers, step FP8
+  29 of 147); exported bundle ORT-CUDA rollout vs the FP16 eager joint
+  reference 26.81 dB (rel-L2 0.0457), export-verify ORT-vs-torch rollout
+  34.26 dB; bytes scene 678,259,158 / step 405,695,964. The ladder is
+  non-monotone on this graph (rung 1 worsens rung 0), which is the
+  perturbation-direction ill-conditioning the measurement guards
+  against. No floor moved anywhere.
 - MKT-1370: quantization sensitivity, distortion budget, and the end-to-end
   guardrail now cover *every* tensor output of a graph, not only the primary
   (first) one. ``CalibrationProfiler`` measured amplification against the
