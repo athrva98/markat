@@ -114,6 +114,34 @@ def _resolve_mask_tensor(
     return None
 
 
+def _mha_analysis_compatible(a: AttentionMaskAnalysis, b: AttentionMaskAnalysis) -> bool:
+    """True when two block-sparse analyses produce the same `BlockSparseAttention` schedule.
+
+    Compatibility is defined on exactly the fields the replacement module
+    encodes (sequence/block geometry, pure-block flag, block sparsity, the
+    gathered KV-tile indices and the local additive mask); two sites whose
+    analyses differ in any of them cannot share one replacement module.
+    """
+    if (a.seq_q, a.seq_kv, a.block_q, a.block_kv, a.block_sparsity, a.is_pure_full_blocks) != (
+        b.seq_q,
+        b.seq_kv,
+        b.block_q,
+        b.block_kv,
+        b.block_sparsity,
+        b.is_pure_full_blocks,
+    ):
+        return False
+    for ta, tb in (
+        (a.kv_block_indices, b.kv_block_indices),
+        (a.local_additive_mask, b.local_additive_mask),
+    ):
+        if (ta is None) != (tb is None):
+            return False
+        if ta is not None and tb is not None and not torch.equal(ta, tb):
+            return False
+    return True
+
+
 def _try_specialize_mha(
     gm: fx.GraphModule,
     config: StructuralConfig,
@@ -123,173 +151,334 @@ def _try_specialize_mha(
     candidate_nodes: list[fx.Node] | None = None,
 ) -> list[RewriteEvent]:
     events: list[RewriteEvent] = []
+    # Snapshot of the ORIGINAL modules. This dict is never updated with
+    # replacements (MKT-1367): a tied/shared `nn.MultiheadAttention` called
+    # from several sites must stay visible as the original module to every
+    # site's gate evaluation. The previous code rewrote ``modules[target]``
+    # after converting the first site, so every later site of the same
+    # module failed the ``isinstance(nn.MultiheadAttention)`` check and was
+    # silently skipped -- leaving it calling the first site's replacement
+    # (`DecomposedFastAttention(return_tuple=False)`) with its original
+    # MHA arguments, kwargs and ``getitem[0]`` consumer intact.
     modules = dict(gm.named_modules())
 
     # ``candidate_nodes`` (MKT-1346 fused sweep) supplies node identities
     # only: module lookup and every gate below still re-read live state, so
-    # applying a shared candidate list is identical to scanning here.
-    for node in candidate_nodes if candidate_nodes is not None else list(gm.graph.nodes):
+    # applying a shared candidate list is identical to scanning here. The
+    # bucket holds every tied-module site (bucketed by node identity), so
+    # grouping by target below sees all of them.
+    candidates = candidate_nodes if candidate_nodes is not None else list(gm.graph.nodes)
+
+    # Group candidate call sites by module target, in first-appearance
+    # order. Every site is planned against the original module BEFORE any
+    # graph mutation, so site order and live gates are unaffected by the
+    # application of a sibling site.
+    targets_order: list[str] = []
+    sites_by_target: dict[str, list[fx.Node]] = {}
+    for node in candidates:
         if node.op != "call_module":
             continue
-        mod = modules.get(str(node.target))
-        if not isinstance(mod, nn.MultiheadAttention):
+        if not isinstance(modules.get(str(node.target)), nn.MultiheadAttention):
             continue
-        if mod.add_zero_attn or mod.bias_k is not None or mod.bias_v is not None:
-            continue
+        target = str(node.target)
+        if target not in sites_by_target:
+            sites_by_target[target] = []
+            targets_order.append(target)
+        sites_by_target[target].append(node)
 
-        # Check if attention weights (tuple index 1) are actually used downstream!
-        weights_used = False
-        only_index0_getters = True
-        for u in node.users:
-            if u.op == "call_function" and u.target is operator.getitem and len(u.args) == 2:
-                if u.args[1] == 1 and len(u.users) > 0:
-                    weights_used = True
-                elif u.args[1] != 0 and len(u.users) > 0:
-                    only_index0_getters = False
+    existing_names = set(modules)
+    fresh_idx = 0
+    # Producer-node substitutions recorded while applying conversions.
+    # Plans capture arg nodes before any mutation; when a sibling site is
+    # applied first, its `getitem[0]` consumers (or the node itself) are
+    # rewired to the new call, so a later site whose input is that getitem
+    # must be re-pointed at the new call instead of the dead original
+    # producer (which now calls the replacement module and would slice a
+    # tensor result). Producer-before-consumer graph order guarantees the
+    # substitution exists by the time a consumer site is applied.
+    arg_subst: dict[fx.Node, fx.Node] = {}
+
+    def _resolve_arg(arg: Any) -> Any:
+        if isinstance(arg, fx.Node):
+            return arg_subst.get(arg, arg)
+        if isinstance(arg, tuple):
+            return tuple(_resolve_arg(a) for a in arg)
+        if isinstance(arg, list):
+            return [_resolve_arg(a) for a in arg]
+        return arg
+
+    for target in targets_order:
+        mod = modules[target]
+        assert isinstance(mod, nn.MultiheadAttention)
+        sites = sites_by_target[target]
+
+        # ---- Plan phase: evaluate every gate per site against the
+        # original module and the site's own args/kwargs/users.
+        plans: list[dict[str, Any] | None] = []
+        reasons: list[str] = []
+        for node in sites:
+            decline: str | None = None
+            plan: dict[str, Any] | None = None
+            if mod.add_zero_attn or mod.bias_k is not None or mod.bias_v is not None:
+                decline = "nn.MultiheadAttention uses add_zero_attn/bias_k/bias_v"
             else:
-                only_index0_getters = False
-                # If caller directly returns the 2-tuple, check `need_weights` kwarg
-                if node.kwargs.get("need_weights", True) is not False:
-                    weights_used = True
+                # Check if attention weights (tuple index 1) are actually used downstream!
+                weights_used = False
+                only_index0_getters = True
+                for u in node.users:
+                    if u.op == "call_function" and u.target is operator.getitem and len(u.args) == 2:
+                        if u.args[1] == 1 and len(u.users) > 0:
+                            weights_used = True
+                        elif u.args[1] != 0 and len(u.users) > 0:
+                            only_index0_getters = False
+                    else:
+                        only_index0_getters = False
+                        # If caller directly returns the 2-tuple, check `need_weights` kwarg
+                        if node.kwargs.get("need_weights", True) is not False:
+                            weights_used = True
 
-        if weights_used:
-            # Cannot elide explicit full SxS attention weight return if downstream consumes it
-            continue
+                if weights_used:
+                    # Cannot elide explicit full SxS attention weight return if downstream consumes it
+                    decline = "attention weights are consumed downstream"
+                else:
+                    # Parse positional/keyword arguments of MultiheadAttention.forward:
+                    # (query, key, value, key_padding_mask=None, need_weights=True, attn_mask=None, average_attn_weights=True, is_causal=False)
+                    q_arg = node.args[0] if len(node.args) >= 1 else node.kwargs.get("query")
+                    k_arg = node.args[1] if len(node.args) >= 2 else node.kwargs.get("key", q_arg)
+                    v_arg = node.args[2] if len(node.args) >= 3 else node.kwargs.get("value", k_arg)
+                    kp_mask = node.args[3] if len(node.args) >= 4 else node.kwargs.get("key_padding_mask")
+                    attn_mask_arg = node.args[5] if len(node.args) >= 6 else node.kwargs.get("attn_mask")
+                    is_causal_flag = bool(node.args[7] if len(node.args) >= 8 else node.kwargs.get("is_causal", False))
 
-        # Parse positional/keyword arguments of MultiheadAttention.forward:
-        # (query, key, value, key_padding_mask=None, need_weights=True, attn_mask=None, average_attn_weights=True, is_causal=False)
-        q_arg = node.args[0] if len(node.args) >= 1 else node.kwargs.get("query")
-        k_arg = node.args[1] if len(node.args) >= 2 else node.kwargs.get("key", q_arg)
-        v_arg = node.args[2] if len(node.args) >= 3 else node.kwargs.get("value", k_arg)
-        kp_mask = node.args[3] if len(node.args) >= 4 else node.kwargs.get("key_padding_mask")
-        attn_mask_arg = node.args[5] if len(node.args) >= 6 else node.kwargs.get("attn_mask")
-        is_causal_flag = bool(node.args[7] if len(node.args) >= 8 else node.kwargs.get("is_causal", False))
+                    if kp_mask is not None:
+                        decline = "key_padding_mask is present"
+                    else:
+                        mask_tensor = _resolve_mask_tensor(gm, attn_mask_arg, observed_masks, node.name)
+                        analysis: AttentionMaskAnalysis | None = None
+                        if mask_tensor is not None:
+                            try:
+                                analysis = analyze_attention_mask(
+                                    mask_tensor,
+                                    source="mha",
+                                    block_size_q=config.block_size_q,
+                                    block_size_kv=config.block_size_kv,
+                                    min_block_sparsity=config.min_block_sparsity,
+                                )
+                            except ValueError:
+                                decline = "attn_mask analysis failed"
+                        elif attn_mask_arg is not None:
+                            # Dynamic/unresolved mask without invariant calibration observation
+                            decline = "attn_mask is dynamic/unresolved"
 
-        if kp_mask is not None:
-            continue
+                        if decline is None and (
+                            is_causal_flag
+                            and attn_mask_arg is not None
+                            and (analysis is None or analysis.kind != MaskKind.CAUSAL)
+                        ):
+                            # A mask is present (unresolved masks already declined above).
+                            # Torch defines `is_causal` as a hint that `attn_mask` *is* the
+                            # causal mask; which operand governs the output depends on the
+                            # mask dtype and `need_weights` (float mask with
+                            # `need_weights=False` is causal-only, while bool/native and
+                            # `need_weights=True` are mask-only), and the analysis erases the
+                            # dtype. No rewrite is provably eager-equivalent for every legal
+                            # call, so decline rather than silently drop either side. Only an
+                            # exactly-causal mask, where both readings coincide, keeps the
+                            # causal specialization below; with no mask at all the
+                            # is_causal-only call keeps that specialization as before.
+                            decline = "is_causal=True with a non-causal attn_mask"
 
-        mask_tensor = _resolve_mask_tensor(gm, attn_mask_arg, observed_masks, node.name)
-        analysis: AttentionMaskAnalysis | None = None
-        if mask_tensor is not None:
-            try:
-                analysis = analyze_attention_mask(
-                    mask_tensor,
-                    source="mha",
-                    block_size_q=config.block_size_q,
-                    block_size_kv=config.block_size_kv,
-                    min_block_sparsity=config.min_block_sparsity,
-                )
-            except ValueError:
+                        if decline is None:
+                            if analysis is not None and analysis.kind == MaskKind.BLOCK_SPARSE:
+                                kind = "block_sparse"
+                                rule_name = "mha_to_block_sparse_attention"
+                            elif is_causal_flag or (analysis is not None and analysis.kind == MaskKind.CAUSAL):
+                                kind = "causal"
+                                rule_name = "mha_to_causal_sdpa"
+                            elif attn_mask_arg is None or (analysis is not None and analysis.kind == MaskKind.UNMASKED):
+                                kind = "unmasked"
+                                rule_name = "mha_to_fast_sdpa"
+                            else:
+                                kind = ""
+                                rule_name = ""
+                                decline = (
+                                    f"attn_mask kind {analysis.kind.value if analysis is not None else 'unresolved'}"
+                                    " is not supported"
+                                )
+                            if decline is None:
+                                plan = {
+                                    "kind": kind,
+                                    "analysis": analysis,
+                                    "only_index0": only_index0_getters,
+                                    "tuple_site": not only_index0_getters,
+                                    "q": q_arg,
+                                    "k": k_arg,
+                                    "v": v_arg,
+                                    "rule_name": rule_name,
+                                }
+            plans.append(plan)
+            reasons.append(decline or "")
+
+        # Compatibility groups among converting sites: kind encodes the
+        # causal flag for decomposed modules; block-sparse sites also need
+        # an identical mask schedule. `return_tuple` is unified per group
+        # (any tuple-shaped site forces a tuple return; index0-only sites
+        # then keep their getitem consumer), so it is not part of the key.
+        compat_reps: list[dict[str, Any]] = []
+        for plan in plans:
+            if plan is None:
                 continue
-        elif attn_mask_arg is not None:
-            # Dynamic/unresolved mask without invariant calibration observation
-            continue
+            for ci, rep in enumerate(compat_reps):
+                if rep["kind"] != plan["kind"]:
+                    continue
+                if plan["kind"] == "block_sparse" and not _mha_analysis_compatible(
+                    rep["analysis"], plan["analysis"]
+                ):
+                    continue
+                plan["compat"] = ci
+                break
+            else:
+                plan["compat"] = len(compat_reps)
+                compat_reps.append(plan)
 
-        if (
-            is_causal_flag
-            and attn_mask_arg is not None
-            and (analysis is None or analysis.kind != MaskKind.CAUSAL)
-        ):
-            # A mask is present (unresolved masks already continued above).
-            # Torch defines `is_causal` as a hint that `attn_mask` *is* the
-            # causal mask; which operand governs the output depends on the
-            # mask dtype and `need_weights` (float mask with
-            # `need_weights=False` is causal-only, while bool/native and
-            # `need_weights=True` are mask-only), and the analysis erases the
-            # dtype. No rewrite is provably eager-equivalent for every legal
-            # call, so decline rather than silently drop either side. Only an
-            # exactly-causal mask, where both readings coincide, keeps the
-            # causal specialization below; with no mask at all the
-            # is_causal-only call keeps that specialization as before.
-            continue
+        any_convert = any(plan is not None for plan in plans)
+        has_decline = any(plan is None for plan in plans)
+        multi_site = len(sites) > 1
 
-        q_proj, k_proj, v_proj, out_proj = _extract_qkv_linears_from_mha(mod)
-        return_tuple = not only_index0_getters
+        # ---- Apply phase, in original site order.
+        placed: dict[int, tuple[str, str]] = {}  # compat index -> (placement target, desc)
+        for node, plan, decline in zip(sites, plans, reasons):
+            if plan is None:
+                # A declined site of a partially converted tied module is
+                # recorded (single-site and all-declined groups keep the
+                # legacy silent decline). The site itself is untouched and
+                # keeps calling the original module at `target`.
+                if multi_site and any_convert:
+                    events.append(
+                        RewriteEvent(
+                            phase="structural_attention",
+                            rule_name="mha_specialization_declined",
+                            description=(
+                                f"Declined nn.MultiheadAttention specialization at {node.name} ({target}): "
+                                f"{decline}; shared-module site left unchanged while sibling site(s) specialize"
+                            ),
+                        )
+                    )
+                continue
 
-        new_mod: nn.Module | None = None
-        rule_name = ""
-        desc = ""
+            ci = int(plan["compat"])
+            if ci not in placed:
+                rep = compat_reps[ci]
+                return_tuple = any(
+                    p is not None and p["compat"] == ci and p["tuple_site"] for p in plans
+                )
+                q_proj, k_proj, v_proj, out_proj = _extract_qkv_linears_from_mha(mod)
+                rep_analysis = rep["analysis"]
+                if rep["kind"] == "block_sparse":
+                    new_mod: nn.Module = BlockSparseAttention(
+                        embed_dim=mod.embed_dim,
+                        num_heads=mod.num_heads,
+                        analysis=rep_analysis,
+                        q_proj=q_proj,
+                        k_proj=k_proj,
+                        v_proj=v_proj,
+                        out_proj=out_proj,
+                        batch_first=mod.batch_first,
+                        return_tuple=return_tuple,
+                    )
+                    desc = (
+                        f"Specialized {target} (nn.MultiheadAttention) -> BlockSparseAttention "
+                        f"(tile={rep_analysis.block_q}x{rep_analysis.block_kv}, "
+                        f"block_sparsity={rep_analysis.block_sparsity * 100:.1f}%, "
+                        f"active_kv_blocks<={new_mod.k_max}/{new_mod.nkv})"
+                    )
+                    discovery = (
+                        f"Block-sparse attention ({rep_analysis.block_sparsity * 100:.1f}% tile sparsity, "
+                        f"{new_mod.k_max}/{new_mod.nkv} active KV tiles/row)"
+                    )
+                elif rep["kind"] == "causal":
+                    new_mod = DecomposedFastAttention(
+                        embed_dim=mod.embed_dim,
+                        num_heads=mod.num_heads,
+                        is_causal=True,
+                        q_proj=q_proj,
+                        k_proj=k_proj,
+                        v_proj=v_proj,
+                        out_proj=out_proj,
+                        batch_first=mod.batch_first,
+                        return_tuple=return_tuple,
+                    )
+                    desc = f"Specialized {target} (nn.MultiheadAttention) -> DecomposedFastAttention(is_causal=True), eliding O(S^2) mask"
+                    discovery = "Causal lower-triangular attention (50% FLOPs & zero mask memory)"
+                else:
+                    new_mod = DecomposedFastAttention(
+                        embed_dim=mod.embed_dim,
+                        num_heads=mod.num_heads,
+                        is_causal=False,
+                        q_proj=q_proj,
+                        k_proj=k_proj,
+                        v_proj=v_proj,
+                        out_proj=out_proj,
+                        batch_first=mod.batch_first,
+                        return_tuple=return_tuple,
+                    )
+                    desc = f"Specialized {target} (nn.MultiheadAttention) -> DecomposedFastAttention(unmasked SDPA), eliding unused attention weights"
+                    discovery = "Unmasked fast-path SDPA (unused weight materialization eliminated)"
 
-        if analysis is not None and analysis.kind == MaskKind.BLOCK_SPARSE:
-            new_mod = BlockSparseAttention(
-                embed_dim=mod.embed_dim,
-                num_heads=mod.num_heads,
-                analysis=analysis,
-                q_proj=q_proj,
-                k_proj=k_proj,
-                v_proj=v_proj,
-                out_proj=out_proj,
-                batch_first=mod.batch_first,
-                return_tuple=return_tuple,
+                # Placement: the original target slot is reused only when
+                # no site of this tied module declines (a declined site
+                # must keep calling the original `nn.MultiheadAttention`
+                # there) and only for the first compatibility group.
+                # Every other group is a fresh clone at a new root name,
+                # mirroring the functional-SDPA block-sparse naming.
+                if not has_decline and ci == 0:
+                    placement = target
+                    _set_submodule(gm, target, new_mod)
+                else:
+                    leaf = target.rsplit(".", 1)[-1]
+                    while True:
+                        fresh_name = f"{leaf}_fast_{fresh_idx}"
+                        fresh_idx += 1
+                        if fresh_name not in existing_names and not hasattr(gm, fresh_name):
+                            break
+                    existing_names.add(fresh_name)
+                    gm.add_submodule(fresh_name, new_mod)
+                    placement = fresh_name
+                discoveries[placement] = discovery
+                placed[ci] = (placement, desc)
+            else:
+                placement, desc = placed[ci]
+                return_tuple = any(
+                    p is not None and p["compat"] == ci and p["tuple_site"] for p in plans
+                )
+
+            q_arg = _resolve_arg(plan["q"])
+            k_arg = _resolve_arg(plan["k"])
+            v_arg = _resolve_arg(plan["v"])
+            call_args = (q_arg,) if (k_arg is q_arg and v_arg is q_arg) else (q_arg, k_arg, v_arg)
+            with gm.graph.inserting_before(node):
+                new_call = gm.graph.call_module(placement, call_args)
+                new_call.meta.update(node.meta)
+
+            arg_subst[node] = new_call
+            if not return_tuple:
+                # Every site in this compatibility group is index0-only:
+                # rewire its getitem[0] consumers to the tensor result.
+                for u in list(node.users.keys()):
+                    if u.op == "call_function" and u.target is operator.getitem:
+                        if u.args[1] == 0:
+                            arg_subst[u] = new_call
+                            u.replace_all_uses_with(new_call)
+            else:
+                node.replace_all_uses_with(new_call)
+
+            events.append(
+                RewriteEvent(
+                    phase="structural_attention",
+                    rule_name=str(plan["rule_name"]),
+                    description=desc,
+                )
             )
-            rule_name = "mha_to_block_sparse_attention"
-            desc = (
-                f"Specialized {node.target} (nn.MultiheadAttention) -> BlockSparseAttention "
-                f"(tile={analysis.block_q}x{analysis.block_kv}, "
-                f"block_sparsity={analysis.block_sparsity * 100:.1f}%, "
-                f"active_kv_blocks<={new_mod.k_max}/{new_mod.nkv})"
-            )
-            discoveries[str(node.target)] = (
-                f"Block-sparse attention ({analysis.block_sparsity * 100:.1f}% tile sparsity, "
-                f"{new_mod.k_max}/{new_mod.nkv} active KV tiles/row)"
-            )
-        elif is_causal_flag or (analysis is not None and analysis.kind == MaskKind.CAUSAL):
-            new_mod = DecomposedFastAttention(
-                embed_dim=mod.embed_dim,
-                num_heads=mod.num_heads,
-                is_causal=True,
-                q_proj=q_proj,
-                k_proj=k_proj,
-                v_proj=v_proj,
-                out_proj=out_proj,
-                batch_first=mod.batch_first,
-                return_tuple=return_tuple,
-            )
-            rule_name = "mha_to_causal_sdpa"
-            desc = f"Specialized {node.target} (nn.MultiheadAttention) -> DecomposedFastAttention(is_causal=True), eliding O(S^2) mask"
-            discoveries[str(node.target)] = "Causal lower-triangular attention (50% FLOPs & zero mask memory)"
-        elif attn_mask_arg is None or (analysis is not None and analysis.kind == MaskKind.UNMASKED):
-            new_mod = DecomposedFastAttention(
-                embed_dim=mod.embed_dim,
-                num_heads=mod.num_heads,
-                is_causal=False,
-                q_proj=q_proj,
-                k_proj=k_proj,
-                v_proj=v_proj,
-                out_proj=out_proj,
-                batch_first=mod.batch_first,
-                return_tuple=return_tuple,
-            )
-            rule_name = "mha_to_fast_sdpa"
-            desc = f"Specialized {node.target} (nn.MultiheadAttention) -> DecomposedFastAttention(unmasked SDPA), eliding unused attention weights"
-            discoveries[str(node.target)] = "Unmasked fast-path SDPA (unused weight materialization eliminated)"
-
-        if new_mod is None:
-            continue
-
-        _set_submodule(gm, str(node.target), new_mod)
-        modules[str(node.target)] = new_mod
-
-        call_args = (q_arg,) if (k_arg is q_arg and v_arg is q_arg) else (q_arg, k_arg, v_arg)
-        with gm.graph.inserting_before(node):
-            new_call = gm.graph.call_module(str(node.target), call_args)
-            new_call.meta.update(node.meta)
-
-        if only_index0_getters:
-            for u in list(node.users.keys()):
-                if u.op == "call_function" and u.target is operator.getitem:
-                    if u.args[1] == 0:
-                        u.replace_all_uses_with(new_call)
-        else:
-            node.replace_all_uses_with(new_call)
-
-        events.append(
-            RewriteEvent(
-                phase="structural_attention",
-                rule_name=rule_name,
-                description=desc,
-            )
-        )
 
     return events
 
