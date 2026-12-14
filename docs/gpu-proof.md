@@ -33,9 +33,10 @@ GPU-affecting paths are:
 - `.github/workflows/ci.yml`
 
 This list has one source of truth, `scripts/gpu_scope.py`
-(`GPU_AFFECTING_PATTERNS`), shared by `gpu-proof-check` (imported from
-the base ref) and the `graph-pin-check` job below (imported from the PR
-head). `scripts/gpu_scope.py` and the golden tooling/`tests/goldens/`
+(`GPU_AFFECTING_PATTERNS`), shared by `gpu-proof-check` and the
+`graph-pin-check` job below -- both import it from the base ref for
+the scope decision, so neither gate can be skipped by shrinking the
+list in the PR head. `scripts/gpu_scope.py` and the golden tooling/`tests/goldens/`
 are in scope deliberately: editing the scope or the verifier must not
 be able to silently skip either gate, and a golden update is by
 definition an intentional production-graph change.
@@ -161,16 +162,28 @@ metrics such as SQNR; see `scripts/graph_signature.py` for the
 canonicalization contract). The `graph-pin-check` CI job
 (ubuntu-latest, 30 minutes) recomputes the pinned cells on CPU with
 `scripts/verify_model_goldens.py` and fails when production structure
-diverges from the golden for any reason. That replaces per-PR GPU gate
-runs: ordinary GPU-affecting changes are now verified cheaply and
-bit-exactly on GitHub-hosted runners, needing no GPU proof as long as
-the produced graph is unchanged.
+diverges from the golden for any reason. This check is **additive**:
+it does not replace or exempt the GPU proof. `gpu-proof-check` still
+requires a head-SHA-bound proof on every GPU-affecting PR, and
+`test`/`cargo`/`wheels` need both jobs -- a passing pin never waives
+the proof, and a passing proof never waives the pin. (One
+qualification: the checked-in golden was captured on a Windows CPU
+host, so bit-exact reproduction on GitHub-hosted ubuntu runners is
+pending this PR's own `graph-pin-check` run as evidence --
+cross-host determinism is unproven until that run passes.)
 
 The split is deliberate: **CPU-captured goldens pin CPU production**
 (the graphs are computed by the same hoist+simplify+export code on
-CPU, with fixed torch threads and seeds); **GPU execution proof covers
-executed fidelity**, and is required only when a golden intentionally
-changes.
+CPU, with fixed torch threads and seeds), giving CI-executed
+structural drift detection on every later PR; **GPU execution proof
+covers executed fidelity** and remains required on every
+GPU-affecting PR, unchanged. Exempting the proof when the pin passes
+was considered and deliberately not implemented: the pin covers the
+baseline cell's structure only (fp8/int8 scale production is not
+CPU-recomputed -- see the measured limitation below), and reproduced
+structure is not executed fidelity, so an exemption would reopen the
+quantized-path hole. That tradeoff needs explicit owner design
+sign-off before any exemption exists.
 
 ### Updating a golden (intentional graph change)
 
@@ -200,7 +213,7 @@ to baseline, and the fp8 cell took ~8832 s. No second cell fits the
 30-minute CI verify budget alongside installs, so CI recomputes the
 baseline cell exactly; the fp8 signature captured in the same golden
 remains a recorded (unpinned) reference whose executed fidelity is
-covered by the GPU proof at golden-update time. This is a known,
+covered by the GPU proof required on every GPU-affecting PR. This is a known,
 measured limitation, not a silent gap: quantization-scale production
 for fp8/int8 is not CPU-recomputed by `graph-pin-check`.
 
@@ -213,9 +226,12 @@ proof. A PR that modifies the parser therefore cannot weaken its own
 gate -- the previous (base) rules judge its proof. Scope determination
 likewise imports `scripts/gpu_scope.py` from the base checkout, so a PR
 cannot shrink its own scope either; no PR-head code runs in this job at
-all. (`graph-pin-check`, by contrast, executes PR code on a
-GitHub-hosted runner -- the normal CI trust model, same as the `test`
-job -- and its scope import comes from the head checkout.) The workflow file itself is the one
+all. (`graph-pin-check` executes the verify tool from the PR head
+checkout on a GitHub-hosted runner -- the normal CI trust model, same
+as the `test` job -- but its scope *decision* imports
+`scripts/gpu_scope.py` from the base checkout, mirroring
+`gpu-proof-check`, so shrinking the scope list in a PR cannot skip
+either gate.) The workflow file itself is the one
 exception inherent to GitHub `pull_request` runs (the PR's workflow
 definition is what executes), which is why `.github/workflows/ci.yml`
 is itself a GPU-affecting path requiring a proof and careful review.

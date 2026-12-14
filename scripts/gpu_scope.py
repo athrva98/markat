@@ -6,8 +6,10 @@ scope from a PR's changed-file list:
 
 - ``gpu-proof-check`` imports it from the BASE ref checkout (the proof
   parser trust boundary: a PR cannot shrink its own scope), and
-- ``graph-pin-check`` imports it from the PR head checkout (normal CI
-  trust model: the job executes PR code on a GitHub-hosted runner).
+- ``graph-pin-check`` likewise imports it from the BASE ref checkout
+  for the scope decision (the verify tool itself still executes from
+  the PR head checkout on the GitHub-hosted runner -- normal CI trust
+  model for execution, base-ref trust for the decision).
 
 A pattern ending in ``/`` is a directory prefix; any other pattern is an
 exact path. The list is the original MKT-1396 scope plus, deliberately:

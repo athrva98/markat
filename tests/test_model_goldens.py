@@ -108,6 +108,15 @@ def test_producer_docstring_and_node_names_are_not_structure():
     )
 
 
+def test_initializer_name_collision_after_normalization_fails_loudly():
+    tensor_a = _tensor("w_0x1111", np.asarray([1.0], dtype=np.float32))
+    tensor_b = _tensor("w_0x2222", np.asarray([2.0], dtype=np.float32))
+    node = helper.make_node("Add", ["x", "w_0x1111"], ["y"])
+    proto = _proto([node], initializers=[tensor_a, tensor_b])
+    with pytest.raises(ValueError, match="collision"):
+        sig.graph_signature(proto)
+
+
 def test_memory_address_tokens_in_tensor_names_are_normalized():
     tensor_a = _tensor("w_0x7f2a1b", np.asarray([1.0], dtype=np.float32))
     tensor_b = _tensor("w_0x9abc77", np.asarray([1.0], dtype=np.float32))
@@ -402,6 +411,10 @@ def test_ci_uses_single_scope_source_in_both_jobs():
     assert "timeout-minutes: 30" in pin_job
     assert "scripts/verify_model_goldens.py" in pin_job
     assert "actions/cache" in pin_job
+    # Scope DECISION comes from the base checkout in both gate jobs;
+    # only the verify execution runs head code.
+    assert ".base-check/scripts/gpu_scope.py" in pin_job
+    assert "python scripts/gpu_scope.py" not in pin_job
 
 
 # --- capture conventions -----------------------------------------------------------

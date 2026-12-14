@@ -77,24 +77,34 @@ jobs:
           gh api "repos/${{ github.repository }}/pulls/${PR_NUMBER}" --jq .body > pr-body.txt
           python .base-check/scripts/parse_gpu_proof.py --pr-body pr-body.txt --expected-sha "$EXPECTED_SHA"
 
-  # Golden-graph pin check (MKT-1400). Replaces the per-PR GPU gate runs
-  # with a cheap CPU check on GitHub-hosted runners: recomputes the pinned
-  # cells' production structure (scripts/verify_model_goldens.py) and
-  # requires it to reproduce the checked-in golden EXACTLY
-  # (tests/goldens/models/<model>.json). Scope is the same single-source
-  # list as gpu-proof-check (scripts/gpu_scope.py), imported here from the
-  # PR head checkout -- normal CI trust model (this job executes PR code
-  # on a GitHub-hosted runner, like the test job). Non-GPU-scope PRs and
-  # push/workflow_dispatch events skip instantly, mirroring gpu-proof-check.
-  # GPU execution proof is required only when a golden intentionally
-  # changes; that change touches production paths and/or tests/goldens/,
-  # both in scope, so gpu-proof-check fails fast until a valid proof lands.
+  # Golden-graph pin check (MKT-1400). ADDITIVE to gpu-proof-check --
+  # it does not replace or exempt the GPU proof: gpu-proof-check still
+  # requires a head-SHA-bound proof on every GPU-affecting PR, and
+  # test/cargo/wheels need both jobs. This job adds CI-executed CPU
+  # structural drift detection: it recomputes the pinned cells'
+  # production structure (scripts/verify_model_goldens.py, executed
+  # from the PR head checkout on a GitHub-hosted runner -- normal CI
+  # trust model, like the test job) and requires it to reproduce the
+  # checked-in golden EXACTLY (tests/goldens/models/<model>.json).
+  # The scope DECISION imports the single-source list
+  # (scripts/gpu_scope.py) from the BASE ref checkout (.base-check),
+  # mirroring gpu-proof-check, so a PR cannot shrink its own scope.
+  # Non-GPU-scope PRs and push/workflow_dispatch events skip instantly,
+  # mirroring gpu-proof-check. Cross-host bit-exactness (golden
+  # captured on a Windows CPU host) is pending this job's own ubuntu
+  # run as evidence.
   graph-pin-check:
     name: graph-pin-check
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+
+      - name: Check out the base-ref scope list
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.base_ref }}
+          path: .base-check
 
       - uses: actions/setup-python@v5
         with:
@@ -116,7 +126,7 @@ jobs:
           fi
           gh api --paginate "repos/${{ github.repository }}/pulls/${PR_NUMBER}/files" --jq '.[].filename' > changed-files.txt
           cat changed-files.txt
-          python scripts/gpu_scope.py --files changed-files.txt > scope-out.txt
+          python .base-check/scripts/gpu_scope.py --files changed-files.txt > scope-out.txt
           cat scope-out.txt
           grep '^gpu_affecting=' scope-out.txt >> "$GITHUB_OUTPUT"
           if grep -q '^gpu_affecting=true' scope-out.txt; then

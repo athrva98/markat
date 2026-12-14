@@ -258,10 +258,16 @@ def graph_signature(proto, base_dir: Path | None = None) -> dict[str, Any]:
     for node in graph.node:
         key = f"{node.domain}:{node.op_type}"
         census[key] = census.get(key, 0) + 1
-    initializers = {
-        canonical_tensor_name(tensor.name): initializer_content(tensor, base_dir)
-        for tensor in graph.initializer
-    }
+    initializers: dict[str, Any] = {}
+    for tensor in graph.initializer:
+        key = canonical_tensor_name(tensor.name)
+        if key in initializers:
+            raise ValueError(
+                f"initializer name collision after normalization: {tensor.name!r} "
+                f"normalizes to {key!r}, which is already present; refusing to "
+                "silently overwrite a weight hash"
+            )
+        initializers[key] = initializer_content(tensor, base_dir)
     return {
         "op_census": census,
         "nodes": [node_signature(node) for node in graph.node],

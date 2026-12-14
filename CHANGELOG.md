@@ -23,14 +23,18 @@ All notable changes to Markat are documented here. This project follows
   `scripts/verify_model_goldens.py` recomputes the pinned cells and
   diffs them against the golden with first-divergence reporting. The
   new `graph-pin-check` CI job (ubuntu-latest, 30 min, HF checkpoint
-  cached) gates `test`/`cargo`/`wheels` alongside `gpu-proof-check`,
-  so ordinary GPU-affecting changes are verified bit-exactly on
-  GitHub-hosted CPU runners instead of per-PR GPU runs; GPU execution
-  proof is required only when a golden intentionally changes.
+  cached) gates `test`/`cargo`/`wheels` alongside `gpu-proof-check`
+  as an additive CI-executed CPU structural drift check; it does not
+  replace or exempt the GPU proof, which remains required on every
+  GPU-affecting PR (an exemption on pin-pass was deliberately not
+  implemented -- the pin covers baseline structure only, and
+  structure is not executed fidelity). Bit-exact reproduction on
+  GitHub-hosted ubuntu runners from the Windows-captured golden is
+  pending this PR's own `graph-pin-check` run as evidence.
   Scope is now single-sourced in `scripts/gpu_scope.py` (the MKT-1396
   list plus `gpu_scope.py` itself, the golden tooling, and
-  `tests/goldens/`), imported by `gpu-proof-check` from the base ref
-  and by `graph-pin-check` from the head checkout. No `src/markat`
+  `tests/goldens/`), imported by both jobs from the base ref for the
+  scope decision. No `src/markat`
   code, thresholds, or emitted-graph semantics change. See
   `docs/gpu-proof.md` ("Golden graph pinning").
 
