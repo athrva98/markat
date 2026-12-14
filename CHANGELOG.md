@@ -31,6 +31,19 @@ All notable changes to Markat are documented here. This project follows
   finishes; it is not deregistered by this PR.
 
 ### Fixed
+- MKT-1398: the GPU proof parser rejected every legitimately generated
+  proof. `scripts/parse_gpu_proof.py` required header profile
+  `tensorrt_thor`, but `scripts/real_model_gate.py` emits
+  `TargetBackendProfile.tensorrt_thor().name` (`tensorrt_thor_sm100`),
+  so no `--proof-out` proof could ever pass `gpu-proof-check`; parser
+  tests masked this with hand-written short-name fixtures. The parser
+  now mirrors the emitted name (generated proofs are the contract) and
+  pins the header `sqnr_floor_db` to the live config default
+  (`QuantizationConfig().min_sqnr_db`, 26.0) the generator reads, so a
+  lowered-floor proof fails even with matching cell floors and SHA.
+  Tests pin both mirrors against the live profile/config values and
+  round-trip a `write_proof`-generated proof through the parser. Gate
+  assertions, emitted artifacts, and `ci.yml` are unchanged.
 - MKT-1395: the self-hosted `smolvla-gate` CI job now runs only on trusted
   code. The job checks out the PR head and runs `pip install -e .` (build
   backend included) plus the gate script from that tree on the owner's
