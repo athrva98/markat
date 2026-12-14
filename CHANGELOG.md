@@ -7,6 +7,21 @@ All notable changes to Markat are documented here. This project follows
 ## [Unreleased]
 
 ### Changed
+- MKT-1402 (dual-engine collapse, slice 3 of 3; delete the Python
+  saturation engine): following slice 2's Rust-only production path, the
+  unreachable Python stack is deleted — `egraph/core.py` keeps only the
+  mirror data types (`ENode`, `ClassMeta` with its lattice `merge_from`,
+  `ELEMENT_PRESERVING_OPS`, `derived_const_bounds`), `egraph/rules.py` and
+  the `Pattern`/`PatVar`/`PatOp`/`RewriteRule` custom-rule API are gone
+  (the Rust `RULE_NAMES` registry, name-identical 70/70 with the deleted
+  Python rule set, is the sole rule registry), and the bridge's generic
+  Python-driven saturation path (`ematch`, `_pending_generic`,
+  `_saturate_generic`) is removed so `saturate`/`saturate_step` accept
+  rule-name strings only. Production behavior is unchanged (the pass has
+  run Rust-only since slice 2); tests that drove the Python engine
+  directly are deleted or rerouted to saturate-by-name on the Rust
+  engine, and every engine parametrization collapses to the single Rust
+  engine.
 - MKT-1401 (dual-engine collapse, slice 2 of 3; driver reroute to
   Rust-only): `make_egraph()` always returns the Rust-backed engine and
   the environment no longer selects an engine — `MARKAT_EGRAPH=python`

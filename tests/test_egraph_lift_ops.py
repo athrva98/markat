@@ -18,7 +18,7 @@ import torch.nn.functional as F
 from markat.config import AlgebraicConfig, HardwareProfile
 from markat.cost_model import RooflineCostModel
 from markat.egraph import _rs_bridge
-from markat.egraph.core import ClassMeta, EGraph, ENode
+from markat.egraph.core import ClassMeta, ENode
 from markat.egraph.pass_runner import (
     _resolve_size_arg_reshape_dims,
     _resolve_size_arg_transpose_dims,
@@ -37,22 +37,17 @@ from markat.egraph.pass_runner import (
     _make_enode_cost_fn,
     run_egraph_simplification,
 )
-from markat.egraph.rules import build_standard_rules
 from markat.egraph.slots import static_slice_bounds
 from markat.ir.ops_registry import lookup_op
 
-RULES = {rule.name: rule for rule in build_standard_rules()}
-
 HAVE_RS = _rs_bridge.rust_extension_available()
-ENGINES = ["python"] + (["rust"] if HAVE_RS else [])
+ENGINES = ["rust"] if HAVE_RS else []
 
 
-def _engine(name: str):
-    if name == "rust":
-        if not HAVE_RS:  # pragma: no cover - parametrization skips it
-            raise RuntimeError("the Rust engine was requested but is not installed")
-        return _rs_bridge.EGraphEngine()
-    return EGraph()
+def _engine(name: str = "rust"):
+    if not HAVE_RS:  # pragma: no cover - parametrization skips it
+        raise RuntimeError("the Rust engine was requested but is not installed")
+    return _rs_bridge.EGraphEngine()
 
 
 def _leaf(eg, name: str, shape, const: bool = False) -> int:
@@ -272,18 +267,18 @@ def test_unsupported_einsum_forms_stay_opaque(
 
 
 def test_lower_einsum_rejects_unknown_and_mismatched_extents() -> None:
-    eg = EGraph()
+    eg = _engine("rust")
     x = eg.add(ENode("leaf", (), ("x",)), ClassMeta(shape=None))
     w = _leaf(eg, "w", (8, 16), const=True)
     assert _lower_einsum(eg, "bi,io->bo", x, w, (4, 16)) is None
 
-    eg2 = EGraph()
+    eg2 = _engine("rust")
     a = _leaf(eg2, "a", (2, 4, 8))
     b = _leaf(eg2, "b", (3, 8, 16))
     # A shared batch label with different extents is not a matmul broadcast.
     assert _lower_einsum(eg2, "...ij,...jk->...ik", a, b, (2, 4, 16)) is None
 
-    eg3 = EGraph()
+    eg3 = _engine("rust")
     a3 = _leaf(eg3, "a3", (4, 8))
     b3 = _leaf(eg3, "b3", (8, 16), const=True)
     # The declared output shape must match the contraction.
@@ -292,7 +287,7 @@ def test_lower_einsum_rejects_unknown_and_mismatched_extents() -> None:
 
 
 def test_permuted_returns_the_operand_for_an_identity_order() -> None:
-    eg = EGraph()
+    eg = _engine("rust")
     x = _leaf(eg, "x", (4, 8))
     assert _permuted(eg, x, ["a", "b"], ["a", "b"], (4, 8)) == x
     permuted = _permuted(eg, x, ["a", "b"], ["b", "a"], (8, 4))
@@ -301,7 +296,7 @@ def test_permuted_returns_the_operand_for_an_identity_order() -> None:
 
 
 def test_lower_cat_builds_a_left_associated_chain() -> None:
-    eg = EGraph()
+    eg = _engine("rust")
     a = _leaf(eg, "a", (2, 4))
     b = _leaf(eg, "b", (2, 8))
     c = _leaf(eg, "c", (2, 16))
@@ -318,7 +313,7 @@ def test_lower_cat_builds_a_left_associated_chain() -> None:
 
 
 def test_lower_cat_rejects_malformed_requests() -> None:
-    eg = EGraph()
+    eg = _engine("rust")
     a = _leaf(eg, "a", (2, 4))
     b = _leaf(eg, "b", (3, 4))
     assert _lower_cat(eg, [], 0, None) is None
@@ -543,7 +538,7 @@ def test_matmul_single_use_requires_a_matmul_with_one_user() -> None:
 
 
 def test_cost_function_prices_the_new_e_nodes_deterministically() -> None:
-    eg = EGraph()
+    eg = _engine("rust")
     x = _leaf(eg, "x", (4, 8))
     y = _leaf(eg, "y", (4, 8))
     w = _leaf(eg, "w", (8, 16), const=True)
@@ -578,7 +573,7 @@ def test_slice_enode_cost_matches_report_view_pricing() -> None:
     selections from 3 x 614 B to 3 x 16,384 B in the printed report. The
     guard must evaluate the same view basis the report prints.
     """
-    eg = EGraph()
+    eg = _engine("rust")
     src = eg.add(
         ENode("leaf", (), ("qkv",)),
         ClassMeta(shape=(2, 16, 96), dtype=torch.float32),
@@ -636,7 +631,7 @@ def test_conv2d_e_node_is_emitted_by_a_splice(
 
 
 def test_lower_einsum_rejects_term_rank_mismatch() -> None:
-    eg = EGraph()
+    eg = _engine("rust")
     a = _leaf(eg, "a", (2, 4, 8))
     b = _leaf(eg, "b", (3, 8, 16), const=True)
     # The equation spells two-index terms but the operands are rank 3.
@@ -3399,46 +3394,43 @@ def test_clone_emission_preserves_memory_format_when_rule_disabled(
 
 
 def test_expand_identity_rule_guards() -> None:
-    """Identity fold fires only for concrete equal shapes (MKT-1349)."""
-    from markat.egraph.rules import _apply_expand_identity, _resolved_expand_shape
+    """Identity fold fires only for concrete equal shapes (MKT-1349).
 
-    assert _resolved_expand_shape((2, 3, 4), (2, 3, 4)) == (2, 3, 4)
-    assert _resolved_expand_shape((2, 3, 4), (-1, 3, 4)) == (2, 3, 4)
-    assert _resolved_expand_shape((2, 3, 4), (3, 4)) == (2, 3, 4)
-    assert _resolved_expand_shape((4,), (5, 4)) == (5, 4)
-    assert _resolved_expand_shape((2, 3), (2, -2)) is None
-    assert _resolved_expand_shape((2, 3), (2, True)) is None
-
-    eg = EGraph()
+    Saturate-by-name form of the deleted ``_apply_expand_identity`` /
+    ``_resolved_expand_shape`` probes; the same cases run as scenarios in
+    ``test_egraph_rs_equivalence`` (``clone_expand_transparency``).
+    """
+    eg = _engine("rust")
     x = _leaf(eg, "x", (2, 3, 4))
     identity = eg.add(
         ENode("expand", (x,), ((2, 3, 4),)),
         ClassMeta(shape=(2, 3, 4), dtype=torch.float32),
     )
-    assert _apply_expand_identity(eg, identity, {"x": x}) == eg.find(x)
-    broadcast = eg.add(
+    assert eg.saturate(["expand_identity"], max_iterations=3) == ["expand_identity"]
+    assert eg.find(identity) == eg.find(x)
+    eg.add(
         ENode("expand", (x,), ((5, 2, 3, 4),)),
         ClassMeta(shape=(5, 2, 3, 4), dtype=torch.float32),
     )
-    assert _apply_expand_identity(eg, broadcast, {"x": x}) is None
+    assert eg.saturate(["expand_identity"], max_iterations=3) == []
     # Malformed attrs (no sizes tuple) decline instead of folding.
-    malformed = eg.add(
+    eg.add(
         ENode("expand", (x,)),
         ClassMeta(shape=(2, 3, 4), dtype=torch.float32),
     )
-    assert _apply_expand_identity(eg, malformed, {"x": x}) is None
+    assert eg.saturate(["expand_identity"], max_iterations=3) == []
     # Symbolic input shapes are not representable: decline.
     symbolic = _leaf(eg, "s", ("B", 3, 4))
-    sym_expand = eg.add(
+    eg.add(
         ENode("expand", (symbolic,), (("B", 3, 4),)),
         ClassMeta(shape=("B", 3, 4), dtype=torch.float32),
     )
-    assert _apply_expand_identity(eg, sym_expand, {"x": symbolic}) is None
+    assert eg.saturate(["expand_identity"], max_iterations=3) == []
 
 
 def test_expand_enode_cost_prices_broadcast_output() -> None:
     """Expand prices as a view on its broadcast output extent (MKT-1349)."""
-    eg = EGraph()
+    eg = _engine("rust")
     x = _leaf(eg, "x", (1, 8))
     expanded = eg.add(
         ENode("expand", (x,), ((3, 1, 8),)),
@@ -3699,7 +3691,7 @@ def test_select_unknown_shapes_do_not_raise(
 
 def test_select_enode_cost_prices_dropped_axis_output() -> None:
     """Select prices as a view on its dropped-axis output extent (MKT-1353)."""
-    eg = EGraph()
+    eg = _engine("rust")
     x = _leaf(eg, "x", (2, 4, 3))
     selected = eg.add(
         ENode("select", (x,), (1, 3)),

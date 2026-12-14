@@ -15,7 +15,8 @@ import torch.nn.functional as F
 import markat.egraph.pass_runner as pass_runner_module
 from markat.config import AlgebraicConfig, HardwareProfile
 from markat.cost_model import RooflineCostModel
-from markat.egraph.core import ClassMeta, EGraph, ENode, PatOp, PatVar, RewriteRule
+from markat.egraph._rs_bridge import make_egraph
+from markat.egraph.core import ClassMeta, ENode
 from markat.egraph.pass_runner import (
     _cleanup_unused_submodules_and_buffers,
     _layout_steps,
@@ -438,7 +439,7 @@ def test_cost_only_registered_ops_stay_opaque_under_splicing() -> None:
 
 def test_enode_cost_function_branches() -> None:
     cost_fn = _make_enode_cost_fn(RooflineCostModel())
-    eg = EGraph()
+    eg = make_egraph()
 
     def leaf(shape: tuple[int, ...], const: bool = False) -> int:
         return eg.add(
@@ -488,7 +489,7 @@ def test_enode_cost_is_hardware_independent_work_units() -> None:
         )
     )
 
-    eg = EGraph()
+    eg = make_egraph()
 
     def leaf(shape: tuple[int, ...]) -> int:
         return eg.add(
@@ -517,7 +518,7 @@ def test_layout_enode_cost_is_priced_by_its_realised_steps() -> None:
     e-node it materialises costs.
     """
     cost_fn = _make_enode_cost_fn(RooflineCostModel())
-    eg = EGraph()
+    eg = make_egraph()
     x = eg.add(
         ENode("leaf", (), ("x",)),
         ClassMeta(shape=(4, 3), dtype=torch.float32),

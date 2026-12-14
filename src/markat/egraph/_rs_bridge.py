@@ -34,30 +34,13 @@ import os
 import warnings
 from typing import Any
 
-from markat.egraph.core import (
-    ELEMENT_PRESERVING_OPS,
-    ClassMeta,
-    ENode,
-    PatOp,
-    PatVar,
-    Pattern,
-    derived_const_bounds,
-)
-from markat.egraph.rules import build_standard_rules, is_standard_rule_apply_fn
+from markat.egraph.core import ELEMENT_PRESERVING_OPS, ClassMeta, ENode, derived_const_bounds
 from markat.egraph.slots import Layout, slot_algebra_enabled
 
 try:  # optional compiled acceleration
     from markat import _egraph_rs as _rs
 except ImportError:
     _rs = None
-
-# Pattern identities of the reference rule set. A rule is eligible for the
-# native loop only when both its name and its left-hand-side pattern match the
-# canonical rule; a caller that monkeypatches a rule with the same name but a
-# different pattern keeps the generic Python-driven path.
-_STANDARD_PATTERNS: dict[str, Pattern] = {
-    rule.name: rule.lhs for rule in build_standard_rules()
-}
 
 _TRUTHY = {"1", "true", "yes", "on"}
 
@@ -79,8 +62,7 @@ def standard_rule_names(backend: Any = None) -> list[str]:
 
     The names come from ``RustEGraph.standard_rule_names``; when the slot
     algebra is disabled the 25 layout canonicalisation/pushdown names are
-    excluded, reproducing exactly the set :func:`build_standard_rules`
-    returns under the same environment.
+    excluded.
     """
     module = _rs if backend is None else backend
     if module is None:
@@ -110,40 +92,16 @@ def require_rust_extension() -> bool:
 _python_engine_warned = False
 
 
-def _native_rule_names(rules: list[Any]) -> list[str] | None:
-    """Return native rule names when every rule is a canonical standard rule.
+def _rule_names(rules: list[Any]) -> list[str]:
+    """Rule-name strings for the native saturation loop.
 
-    Eligibility requires the canonical name, left-hand-side pattern, and
-    ``apply_fn``. Checking only the first two would let a caller replace a
-    standard rule's behaviour while keeping its name and pattern, and the
-    native loop would silently run the built-in rule instead of the caller's.
-    Such a rule stays on the Python-driven loop, where its own ``apply_fn`` is
-    executed.
-    """
-    names: list[str] = []
-    for rule in rules:
-        expected = _STANDARD_PATTERNS.get(rule.name)
-        if (
-            expected is None
-            or rule.lhs != expected
-            or not is_standard_rule_apply_fn(rule.apply_fn)
-        ):
-            return None
-        names.append(rule.name)
-    return names
-
-
-def _rule_names(rules: list[Any]) -> list[str] | None:
-    """Native rule names for a rule-object list or a rule-name list.
-
-    A list of strings drives the native loop directly by name. A mixed list
-    is rejected rather than silently dropping either kind.
+    Saturation is name-driven only: the Rust loop is the sole rule
+    registry, so a list of rule objects (the deleted custom-rule API) is
+    rejected rather than silently dropped or driven through Python.
     """
     if all(isinstance(rule, str) for rule in rules):
         return list(rules)
-    if any(isinstance(rule, str) for rule in rules):
-        raise TypeError("rules must be all rule objects or all rule-name strings")
-    return _native_rule_names(rules)
+    raise TypeError("rules must be rule-name strings")
 
 
 class _ClassView:
@@ -179,8 +137,7 @@ class EGraphEngine:
         self._identity = True
         self._stale = False
         #: Saturation passes performed by :meth:`saturate` (MKT-1341), counted
-        #: per step pass entered after the node-limit check -- the same
-        #: definition as the reference engine in ``core.py``.
+        #: per step pass entered after the node-limit check.
         self.saturation_iterations: int = 0
         self._dtypes: dict[str, Any] = {}
         self._dims: dict[str, Any] = {}
@@ -293,7 +250,7 @@ class EGraphEngine:
             and node.op in ELEMENT_PRESERVING_OPS
             and len(node.args) == 1
         ):
-            # Mirror `EGraph.add` in the reference engine (MKT-1331): an
+            # Mirror the Rust engine's `add` (MKT-1331): an
             # element-preserving op inherits its operand's magnitude bounds.
             child = self._classes.get(self.find(node.args[0]))
             if child is not None:
@@ -360,48 +317,6 @@ class EGraphEngine:
         self._graph.rebuild()
         self._sync_from_rust()
 
-    def ematch(self, pat: Pattern) -> list[tuple[int, dict[str, int]]]:
-        self._ensure_synced()
-        matches: list[tuple[int, dict[str, int]]] = []
-        for cid in list(self._classes.keys()):
-            root = self.find(cid)
-            if root != cid:  # pragma: no cover - the mirror holds only live roots
-                continue
-            for subst in self._match_pattern_in_class(pat, root, {}):
-                matches.append((root, subst))
-        return matches
-
-    def _match_pattern_in_class(
-        self, pat: Pattern, cid: int, subst: dict[str, int]
-    ) -> list[dict[str, int]]:
-        cid = self.find(cid)
-        if isinstance(pat, PatVar):
-            bound = subst.get(pat.name)
-            if bound is not None:
-                return [subst] if self.find(bound) == cid else []
-            new_subst = dict(subst)
-            new_subst[pat.name] = cid
-            return [new_subst]
-        if isinstance(pat, PatOp):
-            view = self._classes[cid]
-            results: list[dict[str, int]] = []
-            for enode in view.nodes:
-                if enode.op != pat.op or len(enode.args) != len(pat.args):
-                    continue
-                partial: list[dict[str, int]] = [subst]
-                for child_pat, child_cid in zip(pat.args, enode.args):
-                    next_partial: list[dict[str, int]] = []
-                    for candidate in partial:
-                        next_partial.extend(
-                            self._match_pattern_in_class(child_pat, child_cid, candidate)
-                        )
-                    partial = next_partial
-                    if not partial:
-                        break
-                results.extend(partial)
-            return results
-        return []
-
     def saturate(
         self,
         rules: list[Any],
@@ -409,29 +324,27 @@ class EGraphEngine:
         node_limit: int = 2500,
     ) -> list[str]:
         names = _rule_names(rules)
-        if names is not None:
-            # Drive saturation one native step at a time so the iteration
-            # count is exact. ``saturate_step`` is the Rust ``saturate``
-            # loop body verbatim (see ``crates/markat-egraph/src/
-            # saturation.rs``): same node-limit stop, same pending-merge
-            # collection, same merge/rebuild, so stepping to exhaustion
-            # yields the identical triggered-rule order the one-shot call
-            # returned, while counting each entered pass.
-            triggered: list[str] = []
-            for _ in range(max_iterations):
-                if self.num_nodes >= node_limit:
-                    break
-                self.saturation_iterations += 1
-                step_rules = self._graph.saturate_step(names, node_limit)
-                if step_rules is None:
-                    break
-                for rule_name in step_rules:
-                    if rule_name not in triggered:
-                        triggered.append(rule_name)
-            self._identity = False
-            self._stale = True
-            return triggered
-        return self._saturate_generic(rules, max_iterations, node_limit)
+        # Drive saturation one native step at a time so the iteration
+        # count is exact. ``saturate_step`` is the Rust ``saturate``
+        # loop body verbatim (see ``crates/markat-egraph/src/
+        # saturation.rs``): same node-limit stop, same pending-merge
+        # collection, same merge/rebuild, so stepping to exhaustion
+        # yields the identical triggered-rule order the one-shot call
+        # returned, while counting each entered pass.
+        triggered: list[str] = []
+        for _ in range(max_iterations):
+            if self.num_nodes >= node_limit:
+                break
+            self.saturation_iterations += 1
+            step_rules = self._graph.saturate_step(names, node_limit)
+            if step_rules is None:
+                break
+            for rule_name in step_rules:
+                if rule_name not in triggered:
+                    triggered.append(rule_name)
+        self._identity = False
+        self._stale = True
+        return triggered
 
     def saturate_step(
         self,
@@ -439,66 +352,9 @@ class EGraphEngine:
         node_limit: int = 2500,
     ) -> list[str] | None:
         names = _rule_names(rules)
-        if names is not None:
-            triggered = self._graph.saturate_step(names, node_limit)
-            self._identity = False
-            self._stale = True
-            return triggered
-        pending = self._pending_generic(rules, node_limit)
-        if pending is None:
-            return None
-        any_merged = False
-        triggered_generic: list[str] = []
-        for class1, class2, rule_name in pending:
-            if self.find(class1) != self.find(class2):
-                self.merge(class1, class2)
-                any_merged = True
-                if rule_name not in triggered_generic:
-                    triggered_generic.append(rule_name)
-        self.rebuild()
-        return triggered_generic if any_merged else None
-
-    def _pending_generic(
-        self, rules: list[Any], node_limit: int
-    ) -> list[tuple[int, int, str]] | None:
-        if self.num_nodes >= node_limit:
-            return None
-        pending: list[tuple[int, int, str]] = []
-        for rule in rules:
-            for cid, subst in self.ematch(rule.lhs):
-                new_cid = rule.apply_fn(self, cid, subst)
-                if new_cid is not None and self.find(new_cid) != self.find(cid):
-                    pending.append((cid, new_cid, rule.name))
-                    if self.num_nodes + len(pending) >= node_limit:
-                        break
-            if self.num_nodes + len(pending) >= node_limit:
-                break
-        return pending
-
-    def _saturate_generic(
-        self,
-        rules: list[Any],
-        max_iterations: int,
-        node_limit: int,
-    ) -> list[str]:
-        triggered: list[str] = []
-        for _ in range(max_iterations):
-            pending = self._pending_generic(rules, node_limit)
-            if pending is None:
-                break
-            self.saturation_iterations += 1
-            if not pending:
-                break
-            any_merged = False
-            for class1, class2, rule_name in pending:
-                if self.find(class1) != self.find(class2):
-                    self.merge(class1, class2)
-                    any_merged = True
-                    if rule_name not in triggered:
-                        triggered.append(rule_name)
-            self.rebuild()
-            if not any_merged:
-                break
+        triggered = self._graph.saturate_step(names, node_limit)
+        self._identity = False
+        self._stale = True
         return triggered
 
     def extract_best(
@@ -512,11 +368,7 @@ class EGraphEngine:
         The island is built in Python from the mirror (candidate e-nodes, their
         costs through ``node_cost_fn``, children, and roots) and the selection
         is computed by the native single-payment solver, which is authoritative
-        when the extension is active. Annotation is shared with the reference
-        engine and the tree fast path is mirrored; both engines run the same
-        deterministic algorithm over the same island under the same work-unit
-        budget (MKT-1393), so exact searches and budget fallbacks select the
-        same e-nodes in both engines. ``max_expansions=None`` keeps the
+        when the extension is active. ``max_expansions=None`` keeps the
         product default; the fallback switch counts expansions, never time,
         so host load cannot starve the exact search into the greedy fallback.
         """

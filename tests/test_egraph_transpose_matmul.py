@@ -20,16 +20,12 @@ from __future__ import annotations
 import pytest
 import torch
 
-from markat.egraph.core import ClassMeta, EGraph, ENode
-from markat.egraph.rules import (
-    _is_last_two_swap_layout,
-    _matmul_intermediate_refused,
-    build_standard_rules,
-)
+from markat.egraph._rs_bridge import make_egraph, standard_rule_names
+from markat.egraph.core import ClassMeta, ENode
 
 
 def _leaf(
-    eg: EGraph,
+    eg,
     name: str,
     shape: tuple[int, ...] | None,
     dtype: object = torch.float32,
@@ -42,17 +38,15 @@ def _leaf(
     )
 
 
-def _rule(name: str):
-    rules = {r.name: r for r in build_standard_rules()}
-    assert name in rules, f"standard rule {name} is not registered"
-    return rules[name]
+_RULE_NAMES = standard_rule_names()
 
 
-def _apply(eg: EGraph, name: str) -> list[str]:
-    return eg.saturate([_rule(name)], max_iterations=3)
+def _apply(eg, name: str) -> list[str]:
+    assert name in _RULE_NAMES, f"standard rule {name} is not registered"
+    return eg.saturate([name], max_iterations=3)
 
 
-def _find_node(eg: EGraph, cid: int, op: str, arg_shapes: tuple | None = None) -> ENode:
+def _find_node(eg, cid: int, op: str, arg_shapes: tuple | None = None) -> ENode:
     root = eg.classes[eg.find(cid)]
     for node in root.nodes:
         if node.op != op:
@@ -108,7 +102,7 @@ def test_transpose_spanning_float_envelope() -> None:
 
 def test_existing_assoc_spans_transposed_and_permuted_operands() -> None:
     # (X @ Y^T) @ Z already reassociates through matmul_assoc_right.
-    eg = EGraph()
+    eg = make_egraph()
     x = _leaf(eg, "x", (4, 8))
     y = _leaf(eg, "y", (16, 8))
     yt = eg.add(ENode("transpose", (y,), (0, 1)), ClassMeta(shape=(8, 16), dtype=torch.float32))
@@ -118,7 +112,7 @@ def test_existing_assoc_spans_transposed_and_permuted_operands() -> None:
     assert _apply(eg, "matmul_assoc_right") == ["matmul_assoc_right"]
 
     # X @ (Y @ Z^T) already reassociates through matmul_assoc_left.
-    eg2 = EGraph()
+    eg2 = make_egraph()
     x2 = _leaf(eg2, "x2", (4, 8))
     y2 = _leaf(eg2, "y2", (8, 16))
     z2 = _leaf(eg2, "z2", (16, 24))
@@ -127,7 +121,7 @@ def test_existing_assoc_spans_transposed_and_permuted_operands() -> None:
     )
     inner2 = eg2.add(ENode("matmul", (y2, zp)), ClassMeta(shape=(8, 16), dtype=torch.float32))
     # inner2 @ ... use explicit left form instead: X @ (Y @ Z^T) needs (8,16)@(16,24)^T
-    eg3 = EGraph()
+    eg3 = make_egraph()
     gx = _leaf(eg3, "gx", (4, 8))
     gy = _leaf(eg3, "gy", (8, 16))
     gz = _leaf(eg3, "gz", (24, 16))
@@ -144,7 +138,7 @@ def test_existing_assoc_spans_transposed_and_permuted_operands() -> None:
 
 
 def test_permute_matmul_duality_2d_and_batched() -> None:
-    eg = EGraph()
+    eg = make_egraph()
     x = _leaf(eg, "x", (4, 8))
     y = _leaf(eg, "y", (8, 16))
     mm = eg.add(ENode("matmul", (x, y)), ClassMeta(shape=(4, 16), dtype=torch.float32))
@@ -157,7 +151,7 @@ def test_permute_matmul_duality_2d_and_batched() -> None:
     assert any(n.op == "permute" and n.args[0] == eg.find(y) for n in left.nodes)
     assert any(n.op == "permute" and n.args[0] == eg.find(x) for n in right.nodes)
 
-    eg2 = EGraph()
+    eg2 = make_egraph()
     bx = _leaf(eg2, "bx", (2, 3, 4, 8))
     by = _leaf(eg2, "by", (2, 3, 8, 16))
     bmm = eg2.add(ENode("matmul", (bx, by)), ClassMeta(shape=(2, 3, 4, 16), dtype=torch.float32))
@@ -189,7 +183,7 @@ def test_permute_matmul_duality_2d_and_batched() -> None:
     ],
 )
 def test_permute_matmul_duality_declines(build: str) -> None:
-    eg = EGraph()
+    eg = make_egraph()
     if build == "batch_swap":
         x, y, perm_dims, out_shape = _leaf(eg, "x", (2, 3, 4, 8)), _leaf(eg, "y", (2, 3, 8, 16)), (0, 2, 1, 3), (2, 4, 3, 16)
     elif build == "negative_dims":
@@ -217,7 +211,7 @@ def test_permute_matmul_duality_declines(build: str) -> None:
 
 def test_permute_matmul_duality_declines_unknown_or_mixed_dtype() -> None:
     for y_dtype in (None, torch.float16):
-        eg = EGraph()
+        eg = make_egraph()
         x = _leaf(eg, "x", (4, 8), dtype=torch.float32)
         y = _leaf(eg, "y", (8, 16), dtype=y_dtype)
         mm = eg.add(ENode("matmul", (x, y)), ClassMeta(shape=(4, 16), dtype=torch.float32))
@@ -230,7 +224,7 @@ def test_permute_matmul_duality_declines_unknown_or_mixed_dtype() -> None:
 # -- matmul_transpose_assoc_right / _left --------------------------------------
 
 
-def _transpose_assoc_right_graph(eg: EGraph, dims=(4, 8, 16, 32), batch: tuple = ()) -> int:
+def _transpose_assoc_right_graph(eg, dims=(4, 8, 16, 32), batch: tuple = ()) -> int:
     m, k, n, p = dims
     x = _leaf(eg, "x", batch + (m, k))
     y = _leaf(eg, "y", batch + (k, n))
@@ -249,20 +243,20 @@ def _transpose_assoc_right_graph(eg: EGraph, dims=(4, 8, 16, 32), batch: tuple =
 
 
 def test_matmul_transpose_assoc_right_2d_and_batched() -> None:
-    eg = EGraph()
+    eg = make_egraph()
     outer = _transpose_assoc_right_graph(eg)
     assert _apply(eg, "matmul_transpose_assoc_right") == ["matmul_transpose_assoc_right"]
     # RHS: Y^T (16,8) @ (X^T (8,4) @ Z (4,32) = (8,32))
     _find_node(eg, outer, "matmul", ((16, 8), (8, 32)))
 
-    eg2 = EGraph()
+    eg2 = make_egraph()
     outer2 = _transpose_assoc_right_graph(eg2, batch=(2, 3))
     assert _apply(eg2, "matmul_transpose_assoc_right") == ["matmul_transpose_assoc_right"]
     _find_node(eg2, outer2, "matmul", ((2, 3, 16, 8), (2, 3, 8, 32)))
 
 
 def test_matmul_transpose_assoc_left_2d_and_batched() -> None:
-    eg = EGraph()
+    eg = make_egraph()
     # X (4,32) @ (Y (8,16) @ Z (16,32))^T (32,8) = (4,8); RHS (X@Z^T)@Y^T
     x = _leaf(eg, "x", (4, 32))
     y = _leaf(eg, "y", (8, 16))
@@ -275,7 +269,7 @@ def test_matmul_transpose_assoc_left_2d_and_batched() -> None:
     assert _apply(eg, "matmul_transpose_assoc_left") == ["matmul_transpose_assoc_left"]
     _find_node(eg, outer, "matmul", ((4, 16), (16, 8)))
 
-    eg2 = EGraph()
+    eg2 = make_egraph()
     bx = _leaf(eg2, "bx", (2, 4, 32))
     by = _leaf(eg2, "by", (2, 8, 16))
     bz = _leaf(eg2, "bz", (2, 16, 32))
@@ -292,7 +286,7 @@ def test_matmul_transpose_assoc_left_2d_and_batched() -> None:
 
 def test_matmul_permute_assoc_both_directions() -> None:
     # Right: permute(X@Y,(1,0)) @ Z -> Y^p @ (X^p @ Z)
-    eg = EGraph()
+    eg = make_egraph()
     x = _leaf(eg, "x", (4, 8))
     y = _leaf(eg, "y", (8, 16))
     z = _leaf(eg, "z", (4, 32))
@@ -305,7 +299,7 @@ def test_matmul_permute_assoc_both_directions() -> None:
     _find_node(eg, outer, "matmul", ((16, 8), (8, 32)))
 
     # Left: A @ permute(B@C,(1,0)) -> (A @ C^p) @ B^p
-    eg2 = EGraph()
+    eg2 = make_egraph()
     a = _leaf(eg2, "a", (4, 32))
     b = _leaf(eg2, "b", (8, 16))
     c = _leaf(eg2, "c", (16, 32))
@@ -318,7 +312,7 @@ def test_matmul_permute_assoc_both_directions() -> None:
     _find_node(eg2, outer2, "matmul", ((4, 16), (16, 8)))
 
     # Batched right with a two-axis batch prefix.
-    eg3 = EGraph()
+    eg3 = make_egraph()
     bx = _leaf(eg3, "bx", (2, 3, 4, 8))
     by = _leaf(eg3, "by", (2, 3, 8, 16))
     bz = _leaf(eg3, "bz", (2, 3, 4, 32))
@@ -338,7 +332,7 @@ def test_matmul_permute_assoc_both_directions() -> None:
 
 def test_spanning_assoc_spans_mixed_transposed_inner_operand() -> None:
     # ((X @ W^T)^T @ Z): the inner product's right operand is itself transposed.
-    eg = EGraph()
+    eg = make_egraph()
     x = _leaf(eg, "x", (4, 8))
     w = _leaf(eg, "w", (16, 8))
     wt = eg.add(ENode("transpose", (w,), (0, 1)), ClassMeta(shape=(8, 16), dtype=torch.float32))
@@ -357,7 +351,7 @@ def test_spanning_assoc_spans_mixed_transposed_inner_operand() -> None:
 
 def test_spanning_assoc_declines_wrong_transpose_axes() -> None:
     # Transpose swaps batch/row axes (0,1) on a rank-3 product, not (-2,-1).
-    eg = EGraph()
+    eg = make_egraph()
     x = _leaf(eg, "x", (2, 4, 8))
     y = _leaf(eg, "y", (2, 8, 16))
     z = _leaf(eg, "z", (4, 32))
@@ -371,7 +365,7 @@ def test_spanning_assoc_declines_wrong_transpose_axes() -> None:
 
 def test_spanning_assoc_declines_unequal_batch_and_contraction() -> None:
     # Z batch disagrees with X/Y batch.
-    eg = EGraph()
+    eg = make_egraph()
     x = _leaf(eg, "x", (2, 4, 8))
     y = _leaf(eg, "y", (2, 8, 16))
     z = _leaf(eg, "z", (3, 4, 32))
@@ -383,7 +377,7 @@ def test_spanning_assoc_declines_unequal_batch_and_contraction() -> None:
     assert _apply(eg, "matmul_transpose_assoc_right") == []
 
     # Outer contraction disagrees: (X@Y)^T is (16,4), Z rows are 9.
-    eg2 = EGraph()
+    eg2 = make_egraph()
     x2 = _leaf(eg2, "x2", (4, 8))
     y2 = _leaf(eg2, "y2", (8, 16))
     z2 = _leaf(eg2, "z2", (9, 32))
@@ -396,7 +390,7 @@ def test_spanning_assoc_declines_unequal_batch_and_contraction() -> None:
 
 
 def test_spanning_assoc_declines_symbolic_and_unknown_dtype() -> None:
-    eg = EGraph()
+    eg = make_egraph()
     x = _leaf(eg, "x", ("B", 4, 8))
     y = _leaf(eg, "y", ("B", 8, 16))
     z = _leaf(eg, "z", ("B", 4, 32))
@@ -409,7 +403,7 @@ def test_spanning_assoc_declines_symbolic_and_unknown_dtype() -> None:
     eg.add(ENode("matmul", (tr, z)), ClassMeta(shape=("B", 16, 32), dtype=torch.float32))
     assert _apply(eg, "matmul_transpose_assoc_right") == []
 
-    eg2 = EGraph()
+    eg2 = make_egraph()
     x2 = _leaf(eg2, "x2", (4, 8), dtype=None)
     y2 = _leaf(eg2, "y2", (8, 16))
     z2 = _leaf(eg2, "z2", (4, 32))
@@ -423,7 +417,7 @@ def test_spanning_assoc_declines_symbolic_and_unknown_dtype() -> None:
 
 def test_spanning_assoc_refuses_overflowing_and_subnormal_intermediates() -> None:
     # X^T @ Z bound 4 * 1e20 * 1e20 crosses float32 max: refuse (MKT-1364 guard).
-    eg = EGraph()
+    eg = make_egraph()
     x = _leaf(eg, "x", (4, 8), const=True, bounds=(1e20, 1e20, False))
     y = _leaf(eg, "y", (8, 16))
     z = _leaf(eg, "z", (4, 32), const=True, bounds=(1e20, 1e20, False))
@@ -435,7 +429,7 @@ def test_spanning_assoc_refuses_overflowing_and_subnormal_intermediates() -> Non
     assert _apply(eg, "matmul_transpose_assoc_right") == []
 
     # Whole intermediate bound below float32 smallest normal: refuse.
-    eg2 = EGraph()
+    eg2 = make_egraph()
     x2 = _leaf(eg2, "x2", (4, 8), const=True, bounds=(1e-20, 1e-20, False))
     y2 = _leaf(eg2, "y2", (8, 16))
     z2 = _leaf(eg2, "z2", (4, 32), const=True, bounds=(1e-20, 1e-20, False))
@@ -447,33 +441,36 @@ def test_spanning_assoc_refuses_overflowing_and_subnormal_intermediates() -> Non
     assert _apply(eg2, "matmul_transpose_assoc_right") == []
 
     # Unknown bounds keep the legacy fire (runtime operands).
-    eg3 = EGraph()
+    eg3 = make_egraph()
     outer3 = _transpose_assoc_right_graph(eg3)
     assert _apply(eg3, "matmul_transpose_assoc_right") == ["matmul_transpose_assoc_right"]
     assert outer3 is not None
 
 
-def test_last_two_swap_layout_helper_declines_malformed_nodes() -> None:
-    eg = EGraph()
-    x = _leaf(eg, "x", (4, 8))
-    y = _leaf(eg, "y", (8, 4))
-    # Rank below 2 and multi-arg nodes are never a last-two swap.
-    assert _is_last_two_swap_layout(ENode("transpose", (x,), (0, 1)), "transpose", 1) is False
-    assert _is_last_two_swap_layout(ENode("transpose", (x, y), (0, 1)), "transpose", 2) is False
-    # Malformed transpose attrs: wrong arity, bool dims.
-    assert _is_last_two_swap_layout(ENode("transpose", (x,), (0,)), "transpose", 2) is False
-    assert _is_last_two_swap_layout(ENode("transpose", (x,), (True, 1)), "transpose", 2) is False
-    assert _is_last_two_swap_layout(ENode("transpose", (x,), (0, 1)), "transpose", 2) is True
-    # Malformed permute attrs: missing tuple attr, non-int dims.
-    assert _is_last_two_swap_layout(ENode("permute", (x,), (5,)), "permute", 2) is False
-    assert _is_last_two_swap_layout(ENode("permute", (x,), ((0, "a"),)), "permute", 2) is False
-    assert _is_last_two_swap_layout(ENode("permute", (x,), ((1, 0),)), "permute", 2) is True
-    # Any other layout op is out of scope for this helper.
-    assert _is_last_two_swap_layout(ENode("reshape", (x,), ((8, 4),)), "reshape", 2) is False
+def test_spanning_assoc_declines_malformed_layout_attrs_without_raising() -> None:
+    # Malformed transpose/permute attrs (wrong arity, non-int dims)
+    # decline the spanning rule instead of raising; the
+    # native engine is the sole implementation of the layout guard now
+    # (cf. engine.rs ``malformed_permute_attributes_are_skipped_not_raised``).
+    for op, attrs in (
+        ("transpose", (0,)),
+        ("transpose", (True, 1)),
+        ("permute", (5,)),
+        ("permute", ((0, "a"),)),
+    ):
+        eg = make_egraph()
+        x = _leaf(eg, "x", (4, 8))
+        y = _leaf(eg, "y", (8, 16))
+        z = _leaf(eg, "z", (4, 32))
+        inner = eg.add(ENode("matmul", (x, y)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+        layout = eg.add(ENode(op, (inner,), attrs), ClassMeta(shape=(16, 4), dtype=torch.float32))
+        eg.add(ENode("matmul", (layout, z)), ClassMeta(shape=(16, 32), dtype=torch.float32))
+        rule = "matmul_permute_assoc_right" if op == "permute" else "matmul_transpose_assoc_right"
+        assert _apply(eg, rule) == [], (op, attrs)
 
 
 def test_permute_duality_skips_permute_over_non_matmul_in_same_class() -> None:
-    eg = EGraph()
+    eg = make_egraph()
     x = _leaf(eg, "x", (4, 8))
     y = _leaf(eg, "y", (8, 16))
     mm = eg.add(ENode("matmul", (x, y)), ClassMeta(shape=(4, 16), dtype=torch.float32))
@@ -491,7 +488,7 @@ def test_permute_duality_skips_permute_over_non_matmul_in_same_class() -> None:
 
 def test_transpose_assoc_left_declines_contraction_and_result_shape() -> None:
     # Outer contraction disagrees: sz[-1]=99 != sx[-1]=32.
-    eg = EGraph()
+    eg = make_egraph()
     a = _leaf(eg, "a", (4, 32))
     b = _leaf(eg, "b", (8, 16))
     c = _leaf(eg, "c", (16, 99))
@@ -503,7 +500,7 @@ def test_transpose_assoc_left_declines_contraction_and_result_shape() -> None:
     assert _apply(eg, "matmul_transpose_assoc_left") == []
 
     # Result class does not carry the reassociated shape (expected (4, 8)).
-    eg2 = EGraph()
+    eg2 = make_egraph()
     a2 = _leaf(eg2, "a2", (4, 32))
     b2 = _leaf(eg2, "b2", (8, 16))
     c2 = _leaf(eg2, "c2", (16, 32))
@@ -519,7 +516,7 @@ def test_spanning_assoc_search_skips_wrong_layout_and_wrong_pair() -> None:
     # The layout class also holds a non-swap transpose and a swap transpose
     # over a different product; the search must skip both and fire on the
     # tied pair.
-    eg = EGraph()
+    eg = make_egraph()
     x = _leaf(eg, "x", (2, 4, 8))
     y = _leaf(eg, "y", (2, 8, 16))
     z = _leaf(eg, "z", (2, 4, 32))
@@ -546,7 +543,7 @@ def test_spanning_assoc_search_skips_wrong_layout_and_wrong_pair() -> None:
 def test_spanning_assoc_declines_when_no_tied_layout_node_matches() -> None:
     # Shape/dtype guards pass, but the only transpose over the inner product
     # swaps axes (0, 2) on a rank-3 product: no tied last-two-swap node.
-    eg = EGraph()
+    eg = make_egraph()
     x = _leaf(eg, "x", (2, 4, 8))
     y = _leaf(eg, "y", (2, 8, 16))
     z = _leaf(eg, "z", (2, 4, 32))
@@ -559,7 +556,7 @@ def test_spanning_assoc_declines_when_no_tied_layout_node_matches() -> None:
 
 
 def test_permute_spanning_declines_non_last_two_permute() -> None:
-    eg = EGraph()
+    eg = make_egraph()
     x = _leaf(eg, "x", (2, 3, 4, 8))
     y = _leaf(eg, "y", (2, 3, 8, 16))
     z = _leaf(eg, "z", (2, 3, 4, 32))
@@ -572,26 +569,3 @@ def test_permute_spanning_declines_non_last_two_permute() -> None:
     )
     eg.add(ENode("matmul", (perm, z)), ClassMeta(shape=(2, 4, 3, 32), dtype=torch.float32))
     assert _apply(eg, "matmul_permute_assoc_right") == []
-
-
-def test_matmul_intermediate_refused_mkt1364_semantics() -> None:
-    """Direct pin of the MKT-1364 guard the spanning rules compose with.
-
-    The helper is defined on this branch's dev lineage (1685a8f) and is the
-    verbatim transplant in integration commit f53a9b3; it is absent from
-    origin/main, where this branch's calls would otherwise have no
-    definition. Unknown bounds keep the legacy fire; known bounds refuse
-    exactly at overflow (> dtype max, non-finite) and wholly-subnormal
-    ranges, and fire at the dtype maximum boundary.
-    """
-    f32_max = 3.4028234663852886e38
-    assert _matmul_intermediate_refused(None, "float32") is False
-    assert _matmul_intermediate_refused((1e40, 0.0, True), "float32") is True
-    assert _matmul_intermediate_refused((float("inf"), 0.0, True), "float32") is True
-    assert _matmul_intermediate_refused((f32_max, 0.0, True), "float32") is False
-    assert _matmul_intermediate_refused((1e-40, 0.0, True), "float32") is True
-    assert _matmul_intermediate_refused((0.0, 0.0, True), "float32") is False
-    # Unknown dtype tags fall back to the float64 maximum, no subnormal leg.
-    assert _matmul_intermediate_refused((1e300, 0.0, True), "int64") is False
-    assert _matmul_intermediate_refused((1e-40, 0.0, True), "int64") is False
-    assert _matmul_intermediate_refused((float("inf"), 0.0, True), "int64") is True

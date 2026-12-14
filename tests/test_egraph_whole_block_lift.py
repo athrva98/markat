@@ -35,7 +35,7 @@ import torch.nn.functional as F
 
 from markat.config import AlgebraicConfig, HardwareProfile
 from markat.egraph import _rs_bridge
-from markat.egraph.core import ClassMeta, EGraph, ENode
+from markat.egraph.core import ClassMeta, ENode
 from markat.egraph.pass_runner import (
     _broadcast_batch_extents,
     _emitted_dtype,
@@ -48,11 +48,10 @@ from markat.egraph.pass_runner import (
     _sdpa_spelling,
     run_egraph_simplification,
 )
-from markat.egraph.rules import build_standard_rules
 from markat.ir.ops_registry import lookup_op
 
 HAVE_RS = _rs_bridge.rust_extension_available()
-ENGINES = ["python"] + (["rust"] if HAVE_RS else [])
+ENGINES = ["rust"] if HAVE_RS else []
 
 _ATEN_SDPA = torch.ops.aten.scaled_dot_product_attention.default
 _ATEN_LAYER_NORM = torch.ops.aten.layer_norm.default
@@ -188,7 +187,7 @@ def test_sdpa_adjacent_layout_chain_simplifies(monkeypatch, engine) -> None:
 def test_layout_pushdown_refuses_to_cross_sdpa(monkeypatch, engine) -> None:
     """Saturation must never produce sdpa(permute(q), ...) equivalents."""
 
-    eg = _rs_bridge.EGraphEngine() if engine == "rust" else EGraph()
+    eg = _rs_bridge.EGraphEngine()
 
     def leaf(name, shape, dtype=torch.float32):
         return eg.add(
@@ -215,7 +214,7 @@ def test_layout_pushdown_refuses_to_cross_sdpa(monkeypatch, engine) -> None:
         ENode("transpose", (ln,), (2, 3)),
         ClassMeta(shape=(1, 2, 8, 4)),
     )
-    triggered = eg.saturate(build_standard_rules())
+    triggered = eg.saturate(_rs_bridge.standard_rule_names())
     assert isinstance(triggered, list)
     sdpa_enodes = [
         node
@@ -459,7 +458,7 @@ def test_sdpa_dropout_graph_stays_opaque_end_to_end(monkeypatch, engine) -> None
 
 
 def test_cost_and_dtype_probes_for_new_enodes() -> None:
-    eg = EGraph()
+    eg = _rs_bridge.EGraphEngine()
     from markat.cost_model import RooflineCostModel
 
     cost_fn = _make_enode_cost_fn(RooflineCostModel())

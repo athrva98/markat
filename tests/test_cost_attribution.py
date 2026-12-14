@@ -22,9 +22,9 @@ from markat.config import (
     QuantScheme,
     SimplificationConfig,
 )
-from markat.egraph.core import EGraph, ENode
+from markat.egraph._rs_bridge import standard_rule_names
+from markat.egraph.core import ENode
 from markat.egraph.pass_runner import run_egraph_simplification
-from markat.egraph.rules import build_standard_rules
 from markat.quantization import planner as planner_module
 from markat.quantization.planner import (
     PlannerCostStats,
@@ -140,19 +140,6 @@ def test_wall_time_is_opt_in_and_counters_stay_deterministic() -> None:
     assert stripped(timed_report) == stripped(default_report)
 
 
-def test_egraph_core_counts_saturation_iterations() -> None:
-    graph = EGraph()
-    leaf = graph.add(ENode("leaf", (), ("x",)))
-    inner = graph.add(ENode("neg", (leaf,)))
-    graph.add(ENode("neg", (inner,)))
-    triggered = graph.saturate(
-        build_standard_rules(), max_iterations=8, node_limit=2500
-    )
-    assert triggered == ["double_neg"]
-    # One merging pass plus the terminating no-merge pass.
-    assert graph.saturation_iterations == 2
-
-
 def test_make_egraph_counts_saturation_iterations() -> None:
     from markat.egraph._rs_bridge import make_egraph
 
@@ -160,7 +147,7 @@ def test_make_egraph_counts_saturation_iterations() -> None:
     leaf = graph.add(ENode("leaf", (), ("x",)))
     inner = graph.add(ENode("neg", (leaf,)))
     graph.add(ENode("neg", (inner,)))
-    assert graph.saturate(build_standard_rules(), max_iterations=8, node_limit=2500) == [
+    assert graph.saturate(standard_rule_names(), max_iterations=8, node_limit=2500) == [
         "double_neg"
     ]
     assert graph.saturation_iterations == 2

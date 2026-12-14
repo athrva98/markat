@@ -29,8 +29,8 @@ from markat.cost_model import (
     bindings_from_bounds,
     extract_node_shape_dtype,
 )
-from markat.egraph._rs_bridge import make_egraph, standard_rule_names
-from markat.egraph.core import ClassMeta, EGraph, ENode
+from markat.egraph._rs_bridge import EGraphEngine, make_egraph, standard_rule_names
+from markat.egraph.core import ClassMeta, ENode
 from markat.egraph.slots import (
     PLAIN_SLICE,
     PRUNABLE_SLICE,
@@ -1022,8 +1022,8 @@ def _sample_binding_keys(bounds: DimBounds, cap: int = 64) -> list[BindingKey]:
 def _fixed_selection_cost(
     selection: dict[int, tuple[float, ENode]],
     sink_classes: Iterable[int],
-    cost_fn: Callable[[ENode, EGraph], float],
-    eg: EGraph,
+    cost_fn: Callable[[ENode, EGraphEngine], float],
+    eg: EGraphEngine,
 ) -> float:
     """Price a fixed `extract_best` selection under an arbitrary binding.
 
@@ -1097,7 +1097,7 @@ def _rewrite_is_cost_monotone(
 def _selection_size(
     selection: dict[int, tuple[float, ENode]],
     root_classes: Iterable[int],
-    eg: EGraph,
+    eg: EGraphEngine,
     bindings: DimBindings | None,
 ) -> tuple[int, int]:
     """Deterministic size of one extracted selection (MKT-1376).
@@ -1350,7 +1350,7 @@ def _island_pre_fx_count(gm: fx.GraphModule, members: list[fx.Node]) -> int:
 def _emitted_node_count(
     selection: dict[int, tuple[float, ENode]],
     root_classes: Iterable[int],
-    eg: EGraph,
+    eg: EGraphEngine,
 ) -> int:
     """FX call nodes a selection emits, mirroring the splicer (MKT-1376).
 
@@ -1408,7 +1408,7 @@ def _emitted_node_count(
 
 
 def _sink_conflict_reason(
-    eg: EGraph,
+    eg: EGraphEngine,
     selection: dict[int, tuple[float, ENode]],
     root: int,
 ) -> str | None:
@@ -1794,7 +1794,7 @@ def _make_enode_cost_fn(
     op_tiebreak = 1e-5
     const_op_cost = 1e-7
 
-    def cost_fn(enode: ENode, eg: EGraph) -> float:
+    def cost_fn(enode: ENode, eg: EGraphEngine) -> float:
         if enode.op in ("leaf", "scalar"):
             return 0.0
 

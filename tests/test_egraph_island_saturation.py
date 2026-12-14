@@ -28,7 +28,7 @@ import torch.nn as nn
 
 from markat.config import AlgebraicConfig, HardwareProfile
 from markat.egraph import _rs_bridge
-from markat.egraph.core import ClassMeta, EGraph, ENode
+from markat.egraph.core import ClassMeta, ENode
 from markat.egraph.pass_runner import (
     _emitted_node_count,
     _rewrite_is_cost_monotone,
@@ -38,7 +38,7 @@ from markat.egraph.pass_runner import (
 from test_egraph_dtype_guard import _hand_graph_with_liar_meta
 
 HAVE_RS = _rs_bridge.rust_extension_available()
-ENGINES = ["python"] + (["rust"] if HAVE_RS else [])
+ENGINES = ["rust"] if HAVE_RS else []
 
 
 def _set_engine(monkeypatch: pytest.MonkeyPatch, engine: str) -> None:
@@ -383,7 +383,7 @@ def test_single_island_under_limit_graph_bytes_unchanged(
 def test_selection_helpers_missing_selection_contributes_nothing() -> None:
     """Boundary: a root with no selection entry sizes to zero (the
     ``_fixed_selection_cost`` missing-class contract, for both counters)."""
-    eg = EGraph()
+    eg = _rs_bridge.EGraphEngine()
     leaf = eg.add(
         ENode("leaf", (), ("x",)),
         ClassMeta(shape=(4,), dtype=torch.float32),

@@ -335,8 +335,6 @@ jobs:
           tests/test_egraph_rs_benchmark.py
           tests/test_egraph_rs_bridge.py
           tests/test_egraph_version.py
-          tests/test_egraph_core_extra.py
-          tests/test_egraph_rules_unit.py
           tests/test_egraph_algebra.py
           tests/test_rules_guards.py
           tests/test_optimization_corpus.py
