@@ -52,7 +52,7 @@ class _MaskedAttention(nn.Module):
         return self.out(context.transpose(1, 2).reshape(batch, seq, self.dim))
 
 
-_ENGINES = ["python"] + (["rust"] if _rs_bridge.rust_extension_available() else [])
+_ENGINES = ["rust"] if _rs_bridge.rust_extension_available() else []
 
 
 @pytest.mark.parametrize("engine", _ENGINES)

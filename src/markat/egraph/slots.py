@@ -365,9 +365,9 @@ def slot_algebra_enabled() -> bool:
     """Whether the slot-algebra rule set is active (``MARKAT_SLOT_ALGEBRA=0`` off).
 
     The switch exists so the linear-growth test can measure the pre-slot rule
-    set on the identical graphs. It only gates the rules built by
-    :func:`build_standard_rules`; the native engine runs whatever rule names the
-    caller supplies.
+    set on the identical graphs. It only gates the names returned by
+    :func:`markat.egraph._rs_bridge.standard_rule_names`; the native engine
+    runs whatever rule names the caller supplies.
     """
     value = os.environ.get("MARKAT_SLOT_ALGEBRA", "1").strip().lower()
     return value not in ("0", "false", "no", "off")

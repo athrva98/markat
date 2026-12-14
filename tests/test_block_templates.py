@@ -27,25 +27,14 @@ import torchvision.ops
 
 import markat.passes.block_templates as block_templates
 from markat.config import AlgebraicConfig, HardwareProfile
-from markat.egraph._rs_bridge import (
-    require_rust_extension,
-    rust_extension_available,
-)
+from markat.egraph._rs_bridge import rust_extension_available
 
 
 def _engine_params() -> list[str]:
-    """Engines this suite may parametrize over.
+    """The single engine this suite parametrizes over (Rust only)."""
+    return ["rust"] if rust_extension_available() else []
 
-    ``MARKAT_REQUIRE_RS=1`` forbids the ``MARKAT_EGRAPH=python`` combination
-    (``make_egraph`` raises on it by design), so the python parametrization is
-    only meaningful when the run does not require the compiled engine. Under
-    the requirement the rust engine carries the suite; without the requirement
-    both engines run, the rust one only when the extension is installed.
-    """
-    engines = [] if require_rust_extension() else ["python"]
-    if rust_extension_available():
-        engines.append("rust")
-    return engines
+
 from markat.egraph.pass_runner import _collect_dim_bounds, run_egraph_simplification
 from markat.frontend.ingest import ingest_model
 from markat.frontend.metadata import propagate_metadata

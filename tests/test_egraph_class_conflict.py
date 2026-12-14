@@ -36,12 +36,12 @@ import torch.fx as fx
 
 from markat.egraph import _rs_bridge
 from markat.egraph._rs_bridge import make_egraph
-from markat.egraph.core import ClassMeta, EGraph, ENode, PatOp, PatVar, RewriteRule
+from markat.egraph.core import ClassMeta, ENode, derived_const_bounds
 from markat.egraph import pass_runner
 from markat.egraph.pass_runner import AlgebraicConfig, HardwareProfile, run_egraph_simplification
 
 HAVE_RS = _rs_bridge.rust_extension_available()
-ENGINES = ["python"] + (["rust"] if HAVE_RS else [])
+ENGINES = ["rust"] if HAVE_RS else []
 
 
 def _set_engine(monkeypatch: pytest.MonkeyPatch, engine: str):
@@ -81,30 +81,21 @@ def test_dtype_conflict_poisons_via_hashcons_add(engine, monkeypatch) -> None:
 
 @pytest.mark.parametrize("engine", ENGINES)
 def test_dtype_conflict_via_dtype_blind_rule(engine, monkeypatch) -> None:
-    """A rule that merges an int64 class into a float32 class poisons it
-    at merge time (the #316 class, caught by the lattice)."""
+    """Merging an int64 class into a float32 class poisons it at merge
+    time (the #316 class, caught by the lattice).
 
+    The custom-rule API that originally drove this is deleted; the merge
+    is driven directly here, which is the same lattice entry point the
+    saturate pending-merge pass uses.
+    """
     eg = _set_engine(monkeypatch, engine)
     x = eg.add(ENode("leaf", (), ("x",)), ClassMeta(shape=(4,), dtype=torch.float32))
-    c = eg.add(
-        ENode("scalar", (), (2,)),
-        ClassMeta(shape=(), dtype=torch.int64, is_const=True, scalar_val=2),
+    matched = eg.add(ENode("mul", (x, x)), ClassMeta(shape=(4,), dtype=torch.float32))
+    other = eg.add(
+        ENode("leaf", (), ("blind_int",)),
+        ClassMeta(shape=(4,), dtype=torch.int64),
     )
-    matched = eg.add(ENode("mul", (x, c)), ClassMeta(shape=(4,), dtype=torch.float32))
-
-    def _blind(egraph, cid, subst):
-        other = egraph.add(
-            ENode("leaf", (), ("blind_int",)),
-            ClassMeta(shape=(4,), dtype=torch.int64),
-        )
-        return egraph.merge(cid, other)
-
-    rule = RewriteRule(
-        "blind_dtype_merge",
-        PatOp("mul", (PatVar("x"), PatVar("c"))),
-        _blind,
-    )
-    eg.saturate([rule])
+    eg.merge(matched, other)
     meta = _meta_of(eg, matched)
     assert meta.conflict is not None
     assert "float32" in meta.conflict and "int64" in meta.conflict
@@ -557,7 +548,7 @@ def test_sink_conflict_reason_double_conflict() -> None:
     reason for a double-conflicted class -- the stored reason itself is
     the dtype reason under dominance, so the prefix gate in
     ``dtype_conflict`` and the returned string stay consistent."""
-    eg = EGraph()
+    eg = make_egraph()
     a = eg.add(
         ENode("leaf", (), ("fa",)), ClassMeta(shape=(2, 3), dtype=torch.float32)
     )
@@ -576,7 +567,7 @@ def test_sink_conflict_reason_missing_selection_stays_silent() -> None:
     clean class absent from the selection yields ``None`` -- never a
     guessed decline -- a poisoned root names its reason regardless of
     the selection, and a shape-only conflict is not a dtype decline."""
-    eg = EGraph()
+    eg = make_egraph()
     clean = eg.add(
         ENode("leaf", (), ("x",)), ClassMeta(shape=(4,), dtype=torch.float32)
     )
@@ -628,12 +619,12 @@ def test_shape_conflict_recorded_but_extraction_not_declined(engine, monkeypatch
     ]
 
 
-def test_pure_python_engine_classmeta_lattice_laws() -> None:
-    """Lattice algebra on the reference engine directly: join is
+def test_bridge_engine_classmeta_lattice_laws() -> None:
+    """Lattice algebra on the bridge engine directly: join is
     commutative on poison (either order poisons with both values named),
     idempotent (re-merging the same value stays clean/poisoned alike),
     and absorbing (poison + anything = poison)."""
-    eg = EGraph()
+    eg = make_egraph()
     a = eg.add(ENode("leaf", (), ("a",)), ClassMeta(dtype=torch.int64))
     b = eg.add(ENode("leaf", (), ("b",)), ClassMeta(dtype=torch.float32))
     eg.merge(b, a)  # reversed order
@@ -642,7 +633,7 @@ def test_pure_python_engine_classmeta_lattice_laws() -> None:
     assert "float32" in conflict and "int64" in conflict
     # Idempotence: merging an equal-dtype class into a clean class and a
     # poisoned class into itself changes neither.
-    eg2 = EGraph()
+    eg2 = make_egraph()
     x = eg2.add(ENode("leaf", (), ("x",)), ClassMeta(dtype=torch.float32))
     y = eg2.add(ENode("leaf", (), ("y",)), ClassMeta(dtype=torch.float32))
     eg2.merge(x, y)
@@ -653,3 +644,50 @@ def test_pure_python_engine_classmeta_lattice_laws() -> None:
     assert reason is not None
     eg2.merge(x, x)
     assert _meta_of(eg2, x).conflict == reason
+
+
+def test_classmeta_merge_from_inherits_shape_poison_and_combines_bounds() -> None:
+    """Direct lattice joins the engine paths delegate to ``merge_from``."""
+    # Shape-only poison is inherited by a clean class (no dtype candidate).
+    clean = ClassMeta(shape=(2, 3), dtype=torch.float32)
+    poisoned = ClassMeta(
+        shape=(4, 3), dtype=torch.float32, conflict="shape conflict: (4, 3) vs (2, 3)"
+    )
+    clean.merge_from(poisoned)
+    assert clean.conflict == "shape conflict: (4, 3) vs (2, 3)"
+    assert not clean.dtype_conflict
+    # Two known const-bounds summaries combine conservatively: widest max,
+    # smallest nonzero, zero-presence OR; scalar/const adopt from other.
+    left = ClassMeta(const_bounds=(2.0, 1.0, False))
+    right = ClassMeta(
+        is_const=True, scalar_val=3.0, const_bounds=(5.0, 0.5, True)
+    )
+    left.merge_from(right)
+    assert left.const_bounds == (5.0, 0.5, True)
+    assert left.scalar_val == 3.0
+    assert left.is_const is True
+    # A lone known summary is kept when the other side has none.
+    keeper = ClassMeta(const_bounds=(1.0, 1.0, False))
+    keeper.merge_from(ClassMeta())
+    assert keeper.const_bounds == (1.0, 1.0, False)
+
+
+def test_enode_equality_contract_and_derived_const_bounds() -> None:
+    node = ENode("scalar", (), (0.0,))
+    assert node == node
+    assert node == ENode("scalar", (), (0.0,))
+    assert node != "scalar"
+    assert node != ENode("scalar", (), (-0.0,))
+    assert node != ENode("scalar", (), (0,))
+    assert derived_const_bounds(ClassMeta(scalar_val=-2.5)) == (2.5, 2.5, False)
+    assert derived_const_bounds(ClassMeta(scalar_val=0.0)) == (
+        0.0,
+        float("inf"),
+        True,
+    )
+    assert derived_const_bounds(ClassMeta(const_bounds=(1.0, 2.0, True))) == (
+        1.0,
+        2.0,
+        True,
+    )
+    assert derived_const_bounds(ClassMeta()) is None

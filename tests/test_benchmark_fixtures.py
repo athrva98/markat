@@ -71,8 +71,7 @@ import markat
 from corpus.builders import _SharedQKVDeep, _ViTBlock, fp32_config
 from corpus.runner import _rule_multiset, _run_extract_stats
 from markat.egraph import _rs_bridge
-from markat.egraph.core import ClassMeta, EGraph, ENode
-from markat.egraph.rules import build_standard_rules
+from markat.egraph.core import ClassMeta, ENode
 from test_egraph_rs_benchmark import _CPU_SECONDS
 
 _AXIS_A_BLOCKS = (1, 4, 12, 24)
@@ -85,7 +84,7 @@ _SEED_AXIS_A = 2290
 _SEED_AXIS_B = 2291
 _SEED_AXIS_C = 2292
 
-_AXIS_D_RULES = build_standard_rules()
+_AXIS_D_RULES = ["double_neg"]
 
 
 # ---------------------------------------------------------------------------
@@ -340,9 +339,8 @@ def test_axis_b_extraction_budget_pressure(consumers, tmp_path, _bench_record_si
         dynamic_shapes=None,
     )
     # The extractor's Solution provenance is a deterministic observable of the
-    # search (corpus precedent). The capture forces the reference engine,
-    # whose B&B search is fully deterministic; the native solver does not
-    # report an expansion counter.
+    # search (corpus precedent), captured on the Rust engine whose B&B
+    # search is fully deterministic and reports its expansion counter.
     extract_props = _run_extract_stats(entry, config)
 
     model = entry.build()
@@ -378,7 +376,7 @@ def test_axis_b_extraction_budget_pressure(consumers, tmp_path, _bench_record_si
         parameters={"consumers": consumers},
         measurement=measurement,
         extra={
-            "extract_engine": "python",
+            "extract_engine": "rust",
             "extract_props": extract_props,
             "qkv_projection_calls": len(qkv_calls),
         },
@@ -560,25 +558,17 @@ def _measure_saturation(factory, total: int, trials: int):
 
 @pytest.mark.parametrize("total", _AXIS_D_TOTALS)
 def test_axis_d_enode_scale(total, _bench_record_sink) -> None:
-    """E-node scale axis: both engines recorded; deterministic contract pinned."""
-    python_seconds, python_fired, python_nodes = _measure_saturation(
-        EGraph, total, _AXIS_D_TRIALS
-    )
-    assert python_fired == ["double_neg"]
-    assert python_nodes == total
-
-    times = {"python": round(python_seconds, 6)}
-    counts = {"nodes": python_nodes}
+    """E-node scale axis: Rust engine recorded; deterministic contract pinned."""
+    times: dict = {"rust": None}
+    counts: dict = {"nodes": None, "rust_nodes": None}
     if not _rs_bridge.rust_extension_available():
         if _rs_bridge.require_rust_extension():
             raise AssertionError(
                 "MARKAT_REQUIRE_RS is set but markat._egraph_rs is not importable; "
                 "the Rust benchmark would silently measure nothing"
             )
-        # Without the optional extension there is no Rust engine to measure;
+        # Without the optional extension there is no engine to measure;
         # the wheels CI job installs it and records this entry for real.
-        times["rust"] = None
-        counts["rust_nodes"] = None
     else:
         rust_seconds, rust_fired, rust_nodes = _measure_saturation(
             _rs_bridge.EGraphEngine, total, _AXIS_D_TRIALS
@@ -586,7 +576,7 @@ def test_axis_d_enode_scale(total, _bench_record_sink) -> None:
         assert rust_fired == ["double_neg"]
         assert rust_nodes == total
         times["rust"] = round(rust_seconds, 6)
-        counts["rust_nodes"] = rust_nodes
+        counts = {"nodes": rust_nodes, "rust_nodes": rust_nodes}
 
     _record(
         _bench_record_sink,

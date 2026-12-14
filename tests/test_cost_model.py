@@ -1015,7 +1015,8 @@ def test_guard_and_report_price_view_ops_identically_on_huge_tensor() -> None:
     regression. Both sides must evaluate the one view basis (the MKT-236
     slice precedent): 0 FLOPs + 15% of the output bytes.
     """
-    from markat.egraph.core import ClassMeta, EGraph, ENode
+    from markat.egraph._rs_bridge import make_egraph
+    from markat.egraph.core import ClassMeta, ENode
     from markat.egraph.pass_runner import _make_enode_cost_fn
 
     model = RooflineCostModel()
@@ -1032,7 +1033,7 @@ def test_guard_and_report_price_view_ops_identically_on_huge_tensor() -> None:
         ("reshape", torch.reshape, huge, (16, 1048576), ((16, 1048576),), ((16, 1048576),)),
     ]
     for op, target, in_shape, out_shape, extra, attrs in cases:
-        eg = EGraph()
+        eg = make_egraph()
         src = eg.add(
             ENode("leaf", (), ("x",)),
             ClassMeta(shape=in_shape, dtype=torch.float32),
@@ -1055,13 +1056,14 @@ def test_guard_and_report_price_contiguous_as_full_copy_on_huge_tensor() -> None
     registry's ``_copy_mem_bytes``) prices a dense read + write of every
     element: input bytes + output bytes, zero FLOPs.
     """
-    from markat.egraph.core import ClassMeta, EGraph, ENode
+    from markat.egraph._rs_bridge import make_egraph
+    from markat.egraph.core import ClassMeta, ENode
     from markat.egraph.pass_runner import _make_enode_cost_fn
 
     model = RooflineCostModel()
     cost_fn = _make_enode_cost_fn(model)
     huge = (16, 1024, 1024)
-    eg = EGraph()
+    eg = make_egraph()
     src = eg.add(
         ENode("leaf", (), ("x",)),
         ClassMeta(shape=huge, dtype=torch.float32),
@@ -1086,14 +1088,15 @@ def test_guard_and_report_price_functional_conv2d_with_real_macs() -> None:
     Bias bytes are part of both sides' input traffic. Unknown-rank
     operands keep the guard's zero-work fallback on both sides.
     """
-    from markat.egraph.core import ClassMeta, EGraph, ENode
+    from markat.egraph._rs_bridge import make_egraph
+    from markat.egraph.core import ClassMeta, ENode
     from markat.egraph.pass_runner import _make_enode_cost_fn
 
     model = RooflineCostModel()
     cost_fn = _make_enode_cost_fn(model)
 
     def _guard_conv(in_shape, weight_shape, out_shape, groups, bias_shape=None):
-        eg = EGraph()
+        eg = make_egraph()
         args = []
         for name, shape in (("x", in_shape), ("w", weight_shape)):
             args.append(

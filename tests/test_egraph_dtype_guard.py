@@ -27,7 +27,7 @@ import torch.nn as nn
 import markat
 from markat.config import AlgebraicConfig, HardwareProfile
 from markat.egraph import _rs_bridge
-from markat.egraph.core import EGraph, ENode
+from markat.egraph.core import ENode
 from markat.egraph.pass_runner import (
     _WEAK_FLOAT,
     _WEAK_INT,
@@ -38,7 +38,7 @@ from markat.egraph.pass_runner import (
 from markat.frontend.ingest import ingest_model
 
 HAVE_RS = _rs_bridge.rust_extension_available()
-ENGINES = ["python"] + (["rust"] if HAVE_RS else [])
+ENGINES = ["rust"] if HAVE_RS else []
 
 
 def _set_engine(monkeypatch: pytest.MonkeyPatch, engine: str) -> None:
@@ -322,7 +322,7 @@ def test_normalize_emitted_dtype_forms() -> None:
 
 
 def test_scalar_nodes_distinguish_int_and_float_literals() -> None:
-    eg = EGraph()
+    eg = _rs_bridge.EGraphEngine()
     from markat.egraph.core import ClassMeta
 
     int_cid = eg.add(

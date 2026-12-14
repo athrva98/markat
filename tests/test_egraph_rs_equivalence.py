@@ -1,32 +1,17 @@
-"""Equivalence of the Rust-backed engine and the pure-Python reference.
+"""Rust e-graph engine scenario and fuzz pins (post dual-engine collapse).
 
-Every scenario is built twice from identical operations and then saturated in
-lockstep. Two comparisons run after every saturation iteration:
+Every scenario is built on the single Rust-backed engine and saturated
+step-by-step; the stepped sequence must match the one-shot ``saturate``
+result exactly (triggered order and final exact state). The checked-in
+golden signatures in ``test_egraph_rs_golden.py`` pin the same scenarios'
+final states against the pre-collapse reference oracle, so collapsing the
+two-engine comparison here loses no coverage.
 
-* the **exact state** — class identifier, metadata, and the ordered e-node list
-  of every live class. Both engines construct the graph from the same operation
-  sequence, and the reference semantics fixes allocation, merge survivor choice,
-  and e-node order, so the exact state must be bit-identical. This is strictly
-  stronger than graph-isomorphism comparison and is the primary assertion.
-* the **canonical signature** — metadata-aware colour refinement of the class
-  graph. It is identifier-free, so it still detects divergence if an engine's
-  identifiers ever differ while the partition is isomorphic. Metadata is part of
-  every colour, because every rule guard and extraction reads shape, dtype,
-  constness, and scalar value.
-
-The triggered rule sequence is compared too, because it encodes the order in
-which rewrites enqueued merges.
-
-A seeded property test builds random well-formed tensor graphs — matmul chains,
-same-shape elementwise ops, and scalar mul/div — at production saturation
-defaults and compares both engines step by step. That closes the gap that pure
-colour refinement leaves on symmetric hypergraphs, and it is the permanent form
-of the fuzz that found the metadata-aliasing divergence.
-
-The tests run with the compiled extension when it is importable and always run
-against the reference engine. Setting ``MARKAT_REQUIRE_RS=1`` makes a missing
-extension a hard failure rather than a silent reduction in coverage; the wheels
-CI job sets it and executes this file against the built wheel.
+A seeded property test builds random well-formed tensor graphs \u2014 matmul
+chains, same-shape elementwise ops, and scalar mul/div \u2014 at production
+saturation defaults and replays each script twice to pin determinism.
+Setting ``MARKAT_REQUIRE_RS=1`` makes a missing extension a hard failure;
+the wheels CI job sets it and executes this file against the built wheel.
 """
 
 from __future__ import annotations
@@ -43,34 +28,30 @@ import torch.nn as nn
 from markat.config import AlgebraicConfig, HardwareProfile
 from markat.egraph import _rs_bridge
 from markat.egraph.pass_runner import run_egraph_simplification
-from markat.egraph.core import ClassMeta, EGraph, ENode, PatOp, PatVar, RewriteRule
-from markat.egraph.rules import build_standard_rules
+from markat.egraph._rs_bridge import standard_rule_names
+from markat.egraph.core import ClassMeta, ENode
 
-RuleBuilder = Callable[[EGraph | Any], None]
-
-RULES = {rule.name: rule for rule in build_standard_rules()}
-ALL_RULE_NAMES = [rule.name for rule in build_standard_rules()]
+RuleBuilder = Callable[[Any], None]
 
 HAVE_RS = _rs_bridge.rust_extension_available()
+ALL_RULE_NAMES = standard_rule_names() if HAVE_RS else []
 if _rs_bridge.require_rust_extension() and not HAVE_RS:
     raise RuntimeError(
         "MARKAT_REQUIRE_RS is set but markat._egraph_rs is not importable: the "
         "Rust-engine parameterizations would silently degrade to the reference "
         "engine. Install the built wheel or unset MARKAT_REQUIRE_RS."
     )
-ENGINE_NAMES = ["python"] + (["rust"] if HAVE_RS else [])
+ENGINE_NAMES = ["rust"] if HAVE_RS else []
 
 _PROD_ITERATIONS = 8
 _PROD_NODE_LIMIT = 2500
 RANDOM_SEEDS = 150
 
 
-def _engine(name: str) -> EGraph | Any:
-    if name == "rust":
-        if not HAVE_RS:
-            raise RuntimeError("the Rust engine was requested but is not installed")
-        return _rs_bridge.EGraphEngine()
-    return EGraph()
+def _engine(name: str = "rust") -> Any:
+    if not HAVE_RS:
+        raise RuntimeError("the Rust engine was requested but is not installed")
+    return _rs_bridge.EGraphEngine()
 
 
 def _leaf(eg: Any, name: str, shape: tuple[int, ...] | None, const: bool = False) -> int:
@@ -206,37 +187,8 @@ def _partition_signature(engine: Any) -> tuple[Any, ...]:
     )
 
 
-def _python_step(engine: EGraph, rules: list[RewriteRule], node_limit: int) -> list[str] | None:
-    if engine.num_nodes >= node_limit:
-        return None
-    pending: list[tuple[int, int, str]] = []
-    for rule in rules:
-        for cid, subst in engine.ematch(rule.lhs):
-            new_cid = rule.apply_fn(engine, cid, subst)
-            if new_cid is not None and engine.find(new_cid) != engine.find(cid):
-                pending.append((cid, new_cid, rule.name))
-                if engine.num_nodes + len(pending) >= node_limit:
-                    break
-        if engine.num_nodes + len(pending) >= node_limit:
-            break
-    if not pending:
-        return None
-    any_merged = False
-    triggered: list[str] = []
-    for class1, class2, rule_name in pending:
-        if engine.find(class1) != engine.find(class2):
-            engine.merge(class1, class2)
-            any_merged = True
-            if rule_name not in triggered:
-                triggered.append(rule_name)
-    engine.rebuild()
-    return triggered if any_merged else None
-
-
-def _step(engine: Any, rules: list[RewriteRule], node_limit: int) -> list[str] | None:
-    if hasattr(engine, "saturate_step"):
-        return engine.saturate_step(rules, node_limit)
-    return _python_step(engine, rules, node_limit)
+def _step(engine: Any, rule_names: list[str], node_limit: int) -> list[str] | None:
+    return engine.saturate_step(rule_names, node_limit)
 
 
 def _run_sequence(
@@ -248,7 +200,7 @@ def _run_sequence(
 ) -> tuple[list[list[str] | None], list[tuple[Any, ...]], list[tuple[Any, ...]], Any]:
     engine = _engine(engine_name)
     builder(engine)
-    rules = [RULES[rule_name] for rule_name in rule_names]
+    rules = list(rule_names)
     triggered: list[list[str] | None] = []
     states: list[tuple[Any, ...]] = []
     signatures: list[tuple[Any, ...]] = []
@@ -270,48 +222,33 @@ def _assert_equivalent(
     max_iterations: int = 3,
     node_limit: int = 2500,
 ) -> None:
-    # ``name`` is the scenario name (assertion messages only); ``engine_name``
-    # selects the engine construction. These were conflated until MKT-1309
-    # slice A fix round 1: the scenario name was passed to ``_engine``, which
-    # returns the Rust engine only for the literal ``"rust"``, so every
-    # scenario's "rs" run silently compared Python against Python. The
-    # isinstance pins below fail loudly if that threading ever regresses.
-    py_triggered, py_states, py_signatures, py_engine = _run_sequence(
-        builder, rule_names, max_iterations, node_limit, "python"
+    # Single-engine form: the stepped run is pinned against the one-shot
+    # ``saturate`` run on a second identically-built engine (triggered
+    # order and final exact state), and ``test_egraph_rs_golden`` pins the
+    # final state against the pre-collapse oracle signatures.
+    triggered, states, signatures, engine = _run_sequence(
+        builder, rule_names, max_iterations, node_limit, "rust"
     )
-    rs_triggered, rs_states, rs_signatures, rs_engine = _run_sequence(
-        builder, rule_names, max_iterations, node_limit, engine_name
+    assert isinstance(engine, _rs_bridge.EGraphEngine), (
+        f"{name}: run did not construct the Rust engine"
     )
-    assert isinstance(py_engine, EGraph), f"{name}: python run is not the reference engine"
-    if engine_name == "rust":
-        assert isinstance(rs_engine, _rs_bridge.EGraphEngine), (
-            f"{name}: rs run did not construct the Rust engine"
-        )
-    assert rs_triggered == py_triggered, f"{name}: triggered rule sequence differs"
-    for step, (py_state, rs_state) in enumerate(zip(py_states, rs_states)):
-        assert rs_state == py_state, f"{name}: exact state differs after step {step}"
-    assert rs_states == py_states, f"{name}: saturation ended at different steps"
-    assert rs_signatures == py_signatures, f"{name}: equivalence-class partition differs"
-
-    py_full = _engine("python")
-    builder(py_full)
-    rs_full = _engine(engine_name)
-    if engine_name == "rust":
-        assert isinstance(rs_full, _rs_bridge.EGraphEngine), (
-            f"{name}: rs saturate run did not construct the Rust engine"
-        )
-    builder(rs_full)
-
-    def _saturate(engine: Any) -> list[str]:
-        return engine.saturate(
-            [RULES[rule_name] for rule_name in rule_names],
-            max_iterations=max_iterations,
-            node_limit=node_limit,
-        )
-
-    assert _saturate(rs_full) == _saturate(py_full)
-    assert _exact_state(rs_full) == _exact_state(py_full)
-    assert _partition_signature(rs_full) == _partition_signature(py_full)
+    full = _engine("rust")
+    builder(full)
+    deduped: list[str] = []
+    for step in triggered:
+        for rule_name in step or []:
+            if rule_name not in deduped:
+                deduped.append(rule_name)
+    assert (
+        full.saturate(list(rule_names), max_iterations=max_iterations, node_limit=node_limit)
+        == deduped
+    ), f"{name}: one-shot triggered sequence differs from stepped"
+    expected_state = states[-1] if states else _exact_state(engine)
+    expected_signature = signatures[-1] if signatures else _partition_signature(engine)
+    assert _exact_state(full) == expected_state, f"{name}: one-shot exact state differs"
+    assert _partition_signature(full) == expected_signature, (
+        f"{name}: one-shot partition differs"
+    )
 
 
 # -- seeded random well-formed tensor graphs ---------------------------------
@@ -691,7 +628,7 @@ def _build_from_script(engine: Any, ops: list[tuple[Any, ...]]) -> list[int]:
 
 def _run_random(engine: Any, ops: list[tuple[Any, ...]], steps: int) -> tuple[list[Any], list[Any]]:
     _build_from_script(engine, ops)
-    rules = [RULES[name] for name in ALL_RULE_NAMES]
+    rules = list(ALL_RULE_NAMES)
     triggered: list[Any] = []
     states: list[Any] = []
     for _ in range(steps):
@@ -2513,23 +2450,6 @@ def test_rebuild_restores_constness(engine_name: str) -> None:
     assert eg.classes[eg.find(add)].meta.is_const is True
 
 
-def test_generic_custom_rule_saturation_is_equivalent() -> None:
-    """A non-standard rule uses the Python-driven path on both engines."""
-
-    def _apply(graph: Any, cid: int, subst: dict[str, int]) -> int:
-        return graph.add(ENode("mystery", ()), graph.classes[cid].meta)
-
-    rule = RewriteRule("mystery_rule", PatOp("neg", (PatVar("x"),)), _apply)
-
-    for name in ENGINE_NAMES:
-        eg = _engine(name)
-        x = _leaf(eg, "x", (4, 8))
-        neg = eg.add(ENode("neg", (x,)), ClassMeta(shape=(4, 8), dtype=torch.float32))
-        assert eg.saturate([rule], max_iterations=3) == ["mystery_rule"]
-        assert eg.find(neg) != eg.find(x)
-        assert any(node.op == "mystery" for node in eg.classes[eg.find(neg)].nodes)
-
-
 def test_extract_best_is_engine_equivalent() -> None:
     def _build(engine: Any) -> int:
         post_leaf = _leaf(engine, "post_leaf", (4,))
@@ -2544,34 +2464,25 @@ def test_extract_best_is_engine_equivalent() -> None:
     def cost(enode: ENode, graph: Any) -> float:
         return {"cheap_typical": 1.0, "cheap_endpoint": 10.0}.get(enode.op, 0.0)
 
-    selections = {}
-    for name in ENGINE_NAMES:
-        eg = _engine(name)
-        root = _build(eg)
-        best = eg.extract_best(cost)
-        selections[name] = (best[eg.find(root)][0], best[eg.find(root)][1].op)
-    reference = selections["python"]
-    for name, value in selections.items():
-        assert value == reference, name
+    eg = _engine("rust")
+    root = _build(eg)
+    best = eg.extract_best(cost)
+    assert best[eg.find(root)][0] == 1.0
+    assert best[eg.find(root)][1].op == "cheap_typical"
 
 
 @pytest.mark.parametrize("seed", range(RANDOM_SEEDS))
 def test_seeded_random_graph_equivalence(seed: int) -> None:
-    """Seeded well-formed graphs must produce identical engines at production defaults."""
-    ops = _random_script(seed)
-    py_triggered, py_states = _run_random(EGraph(), ops, _PROD_ITERATIONS)
-
-    # The reference must itself be deterministic: replaying the same script is
-    # the same graph, which is what makes a divergence blameable on the engine.
-    replay_triggered, replay_states = _run_random(EGraph(), ops, _PROD_ITERATIONS)
-    assert replay_triggered == py_triggered, f"seed {seed}: reference is not deterministic"
-    assert replay_states == py_states, f"seed {seed}: reference is not deterministic"
-
+    """Seeded well-formed graphs are deterministic at production defaults."""
     if not HAVE_RS:
         return
-    rs_triggered, rs_states = _run_random(_rs_bridge.EGraphEngine(), ops, _PROD_ITERATIONS)
-    assert rs_triggered == py_triggered, f"seed {seed}: triggered sequence differs"
-    assert rs_states == py_states, f"seed {seed}: exact state differs"
+    ops = _random_script(seed)
+    triggered, states = _run_random(_rs_bridge.EGraphEngine(), ops, _PROD_ITERATIONS)
+    replay_triggered, replay_states = _run_random(
+        _rs_bridge.EGraphEngine(), ops, _PROD_ITERATIONS
+    )
+    assert replay_triggered == triggered, f"seed {seed}: engine is not deterministic"
+    assert replay_states == states, f"seed {seed}: engine is not deterministic"
 
 
 class _IntegrationModel(nn.Module):
@@ -2614,7 +2525,8 @@ def test_end_to_end_pass_runner_is_engine_equivalent(monkeypatch: pytest.MonkeyP
     results = {
         name: _run_integration(monkeypatch, name) for name in ENGINE_NAMES
     }
-    reference_structure, reference_summaries, reference_output = results["python"]
+    reference_structure, reference_summaries, reference_output = results["rust"]
+    assert reference_summaries
     for name, (structure, summaries, output) in results.items():
         assert structure == reference_structure, name
         assert summaries == reference_summaries, name
@@ -2673,7 +2585,7 @@ def test_addmm_pass_runner_is_engine_equivalent(
         name: _run_addmm_integration(monkeypatch, name) for name in ENGINE_NAMES
     }
     reference_structure, reference_summaries, reference_values, reference_output = (
-        results["python"]
+        results["rust"]
     )
     assert reference_summaries and "absorb_scale_into_matmul" in reference_summaries[0][0]
     assert torch.allclose(reference_output, reference_values, atol=1e-6)
@@ -2819,7 +2731,7 @@ def test_signed_zero_identity_rules_both_engines(
         ENode(op, args), ClassMeta(shape=(4, 8), dtype=torch.float32)
     )
 
-    triggered = eg.saturate([RULES[rule_name]], max_iterations=1)
+    triggered = eg.saturate([rule_name], max_iterations=1)
 
     assert (rule_name in triggered) is should_fire, (engine_name, rule_name, scalar_value)
     assert (eg.find(node) == eg.find(x)) is should_fire, (
@@ -2848,7 +2760,7 @@ def test_signed_zero_scalars_do_not_hashcons_together(engine_name) -> None:
         ENode("add", (y, neg_zero)), ClassMeta(shape=(4, 8), dtype=torch.float32)
     )
 
-    triggered = eg.saturate([RULES["add_zero_right"]], max_iterations=1)
+    triggered = eg.saturate(["add_zero_right"], max_iterations=1)
 
     assert "add_zero_right" in triggered, engine_name
     assert eg.find(add_neg) == eg.find(y), engine_name
@@ -2883,7 +2795,7 @@ def test_signed_zero_identity_rules_refuse_complex(engine_name, rule_name, op) -
         ENode(op, (x, const)), ClassMeta(shape=(4, 8), dtype=torch.complex64)
     )
 
-    triggered = eg.saturate([RULES[rule_name]], max_iterations=1)
+    triggered = eg.saturate([rule_name], max_iterations=1)
 
     assert rule_name not in triggered, (engine_name, rule_name)
     assert eg.find(node) != eg.find(x), (engine_name, rule_name)
@@ -3178,28 +3090,6 @@ def test_default_selection_is_rust_when_available(monkeypatch: pytest.MonkeyPatc
             _rs_bridge.make_egraph()
 
 
-def test_rust_names_path_matches_objects_path() -> None:
-    """Real Rust engine: standard rule names saturate exactly like objects."""
-    if not HAVE_RS:
-        return
-    by_name = _rs_bridge.EGraphEngine()
-    by_object = _rs_bridge.EGraphEngine()
-    for engine in (by_name, by_object):
-        x = _leaf(engine, "x", (4,))
-        zero = _scalar(engine, 0.0)
-        inner = engine.add(ENode("neg", (x,)), ClassMeta(shape=(4,), dtype=torch.float32))
-        engine.add(ENode("neg", (inner,)), ClassMeta(shape=(4,), dtype=torch.float32))
-        engine.add(ENode("sub", (x, zero)), ClassMeta(shape=(4,), dtype=torch.float32))
-    names = [name for name in _rs_bridge.standard_rule_names() if name in ("double_neg", "sub_zero")]
-    triggered_by_name = by_name.saturate(names, max_iterations=3)
-    triggered_by_object = by_object.saturate(
-        [RULES[name] for name in names], max_iterations=3
-    )
-    assert triggered_by_name == triggered_by_object
-    assert set(triggered_by_name) == {"double_neg", "sub_zero"}
-    assert _partition_signature(by_name) == _partition_signature(by_object)
-
-
 def test_rust_extension_rejects_unknown_class_ids() -> None:
     """Ids that were never allocated raise ``ValueError``, never a panic."""
     if not HAVE_RS:
@@ -3224,11 +3114,10 @@ def test_rust_extension_rejects_unknown_class_ids() -> None:
 
 
 def test_seeded_fuzz_exercises_every_new_rule() -> None:
-    """The generated tail must actually fire each MKT-205 rule on both engines.
+    """The generated tail must actually fire each MKT-205 rule.
 
-    Without this, a regression in the generator or a rule guard could silently
-    turn the seeded fuzz into a no-op for one of the new rules while both
-    engines stay trivially equal.
+    Without this, a regression in the generator or a rule guard could
+    silently turn the seeded fuzz into a no-op for one of the new rules.
     """
     new_rules = {
         "concat_matmul_fuse",
@@ -3238,16 +3127,17 @@ def test_seeded_fuzz_exercises_every_new_rule() -> None:
         "conv2d_1x1_to_matmul",
         "conv2d_1x1_bias_to_matmul",
     }
-    fired = {name: set() for name in ["python"] + (["rust"] if HAVE_RS else [])}
+    if not HAVE_RS:
+        return
+    fired: set[str] = set()
     for seed in range(12):
         ops = _random_script(seed)
-        for name in fired:
-            engine = _engine(name)
-            _build_from_script(engine, ops)
-            rules = [RULES[rule_name] for rule_name in ALL_RULE_NAMES]
-            triggered = engine.saturate(
-                rules, max_iterations=_PROD_ITERATIONS, node_limit=_PROD_NODE_LIMIT
-            )
-            fired[name].update(rule for rule in triggered if rule in new_rules)
-    for name, rules in fired.items():
-        assert rules == new_rules, (name, sorted(new_rules - rules))
+        engine = _engine("rust")
+        _build_from_script(engine, ops)
+        triggered = engine.saturate(
+            list(ALL_RULE_NAMES),
+            max_iterations=_PROD_ITERATIONS,
+            node_limit=_PROD_NODE_LIMIT,
+        )
+        fired.update(rule for rule in triggered if rule in new_rules)
+    assert fired == new_rules, sorted(new_rules - fired)
