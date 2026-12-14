@@ -97,7 +97,11 @@ class ClassMeta:
     #: concrete dtype/shape claims are mutually consistent, else a
     #: human-readable reason naming the first conflicting pair (for
     #: example ``"dtype conflict: torch.float32 vs torch.int64"`` or
-    #: ``"shape conflict: (2, 3) vs (4, 3)"``). Poison is monotone:
+    #: ``"shape conflict: (2, 3) vs (4, 3)"``). Dtype poison dominates
+    #: shape poison in the stored reason (MKT-1397): whenever the
+    #: class's history contains a dtype conflict the stored reason is
+    #: a dtype reason, so :attr:`dtype_conflict` reads True exactly
+    #: when any dtype conflict was ever seen. Poison is monotone:
     #: once set it is never cleared within a saturation, and every
     #: later merge keeps it. Extraction declines any sink whose
     #: extracted subtree contains a *dtype*-conflicted class
@@ -130,15 +134,37 @@ class ClassMeta:
         # either direction and agreeing concrete values are unchanged --
         # exactly the pre-lattice first-wins behaviour; two *different*
         # concrete values instead of silently discarding one side set
-        # ``conflict`` (first reason wins) and keep the stored value
-        # first-wins so downstream rules observe the same metadata they
-        # always have. Poison already carried by either side propagates
-        # and is never cleared: once poisoned, always poisoned within
-        # the saturation. This order of checks (inherited poison, then
-        # shape, then dtype) is mirrored operation-for-operation in
+        # ``conflict`` (first reason wins within a kind) and keep the
+        # stored value first-wins so downstream rules observe the same
+        # metadata they always have. Poison already carried by either
+        # side propagates and is never cleared: once poisoned, always
+        # poisoned within the saturation. MKT-1397: dtype poison
+        # dominates shape poison in the stored reason, so the dtype
+        # candidate is resolved first -- own dtype reason, then an
+        # inherited dtype reason, then a newly discovered concrete
+        # dtype disagreement -- and it overrides any non-dtype reason
+        # (own or inherited shape poison, or a shape disagreement in
+        # this same merge) while never replacing an earlier dtype
+        # reason. With no dtype candidate the inherited-then-shape
+        # order below is the exact pre-MKT-1397 behaviour, so
+        # single-kind reasons are byte-identical. This order of checks
+        # is mirrored operation-for-operation in
         # `ClassMeta::merge_from` in `egraph.rs`, including the reason
         # strings.
-        if self.conflict is None and other.conflict is not None:
+        dtype_reason: str | None = None
+        if self.conflict is not None and self.conflict.startswith("dtype conflict:"):
+            dtype_reason = self.conflict
+        elif other.conflict is not None and other.conflict.startswith("dtype conflict:"):
+            dtype_reason = other.conflict
+        elif (
+            self.dtype is not None
+            and other.dtype is not None
+            and _dtype_join_key(self.dtype) != _dtype_join_key(other.dtype)
+        ):
+            dtype_reason = f"dtype conflict: {self.dtype} vs {other.dtype}"
+        if dtype_reason is not None:
+            self.conflict = dtype_reason
+        elif self.conflict is None and other.conflict is not None:
             self.conflict = other.conflict
         if self.shape is None and other.shape is not None:
             self.shape = other.shape
@@ -151,13 +177,6 @@ class ClassMeta:
             self.conflict = f"shape conflict: {self.shape} vs {other.shape}"
         if self.dtype is None and other.dtype is not None:
             self.dtype = other.dtype
-        elif (
-            self.conflict is None
-            and self.dtype is not None
-            and other.dtype is not None
-            and _dtype_join_key(self.dtype) != _dtype_join_key(other.dtype)
-        ):
-            self.conflict = f"dtype conflict: {self.dtype} vs {other.dtype}"
         # If ANY representation in the equivalence class is constant, the value is constant!
         if other.is_const:
             self.is_const = True

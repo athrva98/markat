@@ -181,6 +181,127 @@ fn shape_conflict_poisons_and_propagates_through_rebuild() {
 }
 
 #[test]
+fn single_kind_conflict_reasons_are_byte_identical() {
+    // MKT-1397 boundary pin: single-kind reason formats are unchanged.
+    let mut eg = EGraph::new();
+    let a = eg.add(
+        ENode::new("leaf", Vec::new(), vec![Attr::Str("da".into())]),
+        Some(typed_meta(&[4], "torch.float32")),
+    );
+    let b = eg.add(
+        ENode::new("leaf", Vec::new(), vec![Attr::Str("db".into())]),
+        Some(typed_meta(&[4], "torch.int64")),
+    );
+    eg.merge(a, b);
+    assert_eq!(
+        eg.meta(a).conflict.as_deref(),
+        Some("dtype conflict: torch.float32 vs torch.int64")
+    );
+    let c = eg.add(
+        ENode::new("leaf", Vec::new(), vec![Attr::Str("dc".into())]),
+        Some(typed_meta(&[2, 3], "torch.float32")),
+    );
+    let d = eg.add(
+        ENode::new("leaf", Vec::new(), vec![Attr::Str("dd".into())]),
+        Some(typed_meta(&[4, 3], "torch.float32")),
+    );
+    eg.merge(c, d);
+    assert_eq!(
+        eg.meta(c).conflict.as_deref(),
+        Some("shape conflict: (2, 3) vs (4, 3)")
+    );
+}
+
+#[test]
+fn double_conflict_dtype_dominates_shape() {
+    // MKT-1397: a merge conflicting on BOTH shape and dtype records the
+    // dtype reason; pre-fix the shape check ran first and masked it.
+    let typed_leaf = |eg: &mut EGraph, name: &str, dims: &[i64], dtype: &str| {
+        eg.add(
+            ENode::new("leaf", Vec::new(), vec![Attr::Str(name.into())]),
+            Some(typed_meta(dims, dtype)),
+        )
+    };
+    let mut eg = EGraph::new();
+    let a = typed_leaf(&mut eg, "da", &[2, 3], "torch.float32");
+    let b = typed_leaf(&mut eg, "ib", &[4, 3], "torch.int64");
+    eg.merge(a, b);
+    assert_eq!(
+        eg.meta(a).conflict.as_deref(),
+        Some("dtype conflict: torch.float32 vs torch.int64")
+    );
+    // Stored values stay first-wins.
+    assert_eq!(eg.meta(a).shape, shape(&[2, 3]));
+    assert_eq!(eg.meta(a).dtype.as_deref(), Some("torch.float32"));
+    // Reverse merge order still records the dtype reason.
+    let mut eg = EGraph::new();
+    let c = typed_leaf(&mut eg, "dc", &[4, 3], "torch.int64");
+    let d = typed_leaf(&mut eg, "fd", &[2, 3], "torch.float32");
+    eg.merge(c, d);
+    assert_eq!(
+        eg.meta(c).conflict.as_deref(),
+        Some("dtype conflict: torch.int64 vs torch.float32")
+    );
+}
+
+#[test]
+fn double_conflict_sequential_and_inherited_dtype_dominates() {
+    let typed_leaf = |eg: &mut EGraph, name: &str, dims: &[i64], dtype: &str| {
+        eg.add(
+            ENode::new("leaf", Vec::new(), vec![Attr::Str(name.into())]),
+            Some(typed_meta(dims, dtype)),
+        )
+    };
+    // Shape poison first, then a dtype conflict upgrades the reason.
+    let mut eg = EGraph::new();
+    let a = typed_leaf(&mut eg, "sa", &[2, 3], "torch.float32");
+    let b = typed_leaf(&mut eg, "sb", &[4, 3], "torch.float32");
+    eg.merge(a, b);
+    assert_eq!(
+        eg.meta(a).conflict.as_deref(),
+        Some("shape conflict: (2, 3) vs (4, 3)")
+    );
+    let c = typed_leaf(&mut eg, "sc", &[2, 3], "torch.int64");
+    eg.merge(a, c);
+    assert_eq!(
+        eg.meta(a).conflict.as_deref(),
+        Some("dtype conflict: torch.float32 vs torch.int64")
+    );
+    // Dtype poison first, then a shape conflict keeps the dtype reason.
+    let mut eg = EGraph::new();
+    let x = typed_leaf(&mut eg, "xa", &[2, 3], "torch.float32");
+    let y = typed_leaf(&mut eg, "yb", &[2, 3], "torch.int64");
+    eg.merge(x, y);
+    let z = typed_leaf(&mut eg, "za", &[4, 3], "torch.float32");
+    eg.merge(x, z);
+    assert_eq!(
+        eg.meta(x).conflict.as_deref(),
+        Some("dtype conflict: torch.float32 vs torch.int64")
+    );
+    // Inherited: shape-poisoned class merged with dtype-poisoned class
+    // (concrete values agreeing) records the dtype reason, both orders.
+    for shape_first in [true, false] {
+        let mut eg = EGraph::new();
+        let sa = typed_leaf(&mut eg, "sa", &[2, 3], "torch.float32");
+        let sb = typed_leaf(&mut eg, "sb", &[4, 3], "torch.float32");
+        eg.merge(sa, sb);
+        let da = typed_leaf(&mut eg, "da", &[2, 3], "torch.float32");
+        let db = typed_leaf(&mut eg, "db", &[2, 3], "torch.int64");
+        eg.merge(da, db);
+        if shape_first {
+            eg.merge(sa, da);
+        } else {
+            eg.merge(da, sa);
+        }
+        assert_eq!(
+            eg.meta(sa).conflict.as_deref(),
+            Some("dtype conflict: torch.float32 vs torch.int64"),
+            "shape_first={shape_first}"
+        );
+    }
+}
+
+#[test]
 fn benign_joins_stay_clean() {
     let mut eg = EGraph::new();
     let unknown = eg.add(

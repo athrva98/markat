@@ -165,11 +165,14 @@ pub struct ClassMeta {
     /// concrete dtype/shape claims are mutually consistent, else a
     /// reason naming the first conflicting pair (for example
     /// `"dtype conflict: torch.float32 vs torch.int64"` or
-    /// `"shape conflict: (2, 3) vs (4, 3)"`). Poison is monotone: once
-    /// set it is never cleared within a saturation. Extraction
-    /// declines only dtype conflicts; shape conflicts are recorded
-    /// for audit (see `ClassMeta.conflict` in `core.py` for the
-    /// measured rationale). Mirrors `ClassMeta.conflict` in `core.py`.
+    /// `"shape conflict: (2, 3) vs (4, 3)"`). Dtype poison dominates
+    /// shape poison in the stored reason (MKT-1397): whenever the
+    /// class's history contains a dtype conflict the stored reason is
+    /// a dtype reason. Poison is monotone: once set it is never
+    /// cleared within a saturation. Extraction declines only dtype
+    /// conflicts; shape conflicts are recorded for audit (see
+    /// `ClassMeta.conflict` in `core.py` for the measured rationale).
+    /// Mirrors `ClassMeta.conflict` in `core.py`.
     pub conflict: Option<String>,
 }
 
@@ -212,16 +215,37 @@ impl ClassMeta {
     /// Semilattice join (MKT-1381) over the flat dtype/shape domains
     /// `{unknown} ∪ {concrete} ∪ {conflict}`, mirroring
     /// `ClassMeta.merge_from` in the reference engine operation for
-    /// operation, including the check order (inherited poison, then
-    /// shape, then dtype) and the reason strings: unknown adopts
-    /// concrete, agreeing concrete values are unchanged, two different
-    /// concrete values set `conflict` (first reason wins) while the
-    /// stored value stays first-wins, and poison already carried by
-    /// either side propagates and is never cleared. Constantness is
-    /// monotone (any constant representation makes the whole class
-    /// constant).
+    /// operation, including the check order and the reason strings:
+    /// unknown adopts concrete, agreeing concrete values are unchanged,
+    /// two different concrete values set `conflict` (first reason wins
+    /// within a kind) while the stored value stays first-wins, and
+    /// poison already carried by either side propagates and is never
+    /// cleared. Dtype poison dominates shape poison in the stored
+    /// reason (MKT-1397): the dtype candidate -- own dtype reason, then
+    /// an inherited dtype reason, then a newly discovered concrete
+    /// dtype disagreement -- is resolved first and overrides any
+    /// non-dtype reason, while never replacing an earlier dtype reason;
+    /// with no dtype candidate the inherited-then-shape order is the
+    /// exact pre-MKT-1397 behaviour. Constantness is monotone (any
+    /// constant representation makes the whole class constant).
     pub fn merge_from(&mut self, other: &ClassMeta) {
-        if self.conflict.is_none() && other.conflict.is_some() {
+        let dtype_reason = if matches!(&self.conflict, Some(reason) if reason.starts_with("dtype conflict:"))
+        {
+            self.conflict.clone()
+        } else if matches!(&other.conflict, Some(reason) if reason.starts_with("dtype conflict:")) {
+            other.conflict.clone()
+        } else if let (Some(dtype), Some(other_dtype)) = (&self.dtype, &other.dtype) {
+            if dtype_join_key(dtype) != dtype_join_key(other_dtype) {
+                Some(format!("dtype conflict: {dtype} vs {other_dtype}"))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if dtype_reason.is_some() {
+            self.conflict = dtype_reason;
+        } else if self.conflict.is_none() && other.conflict.is_some() {
             self.conflict = other.conflict.clone();
         }
         if self.shape.is_none() && other.shape.is_some() {
@@ -239,12 +263,6 @@ impl ClassMeta {
         }
         if self.dtype.is_none() && other.dtype.is_some() {
             self.dtype = other.dtype.clone();
-        } else if self.conflict.is_none() {
-            if let (Some(dtype), Some(other_dtype)) = (&self.dtype, &other.dtype) {
-                if dtype_join_key(dtype) != dtype_join_key(other_dtype) {
-                    self.conflict = Some(format!("dtype conflict: {dtype} vs {other_dtype}"));
-                }
-            }
         }
         if other.is_const {
             self.is_const = true;

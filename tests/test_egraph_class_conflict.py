@@ -19,7 +19,11 @@ single concrete contract it did not have -- the merge-time twin of the
   naming the conflict, while a clean sibling sink still rewrites;
 * shape conflicts are recorded with their reason but do not decline
   extraction (shape stamps at current producers are provenance-
-  inconsistent -- measured on the corpus, see ``ClassMeta.conflict``).
+  inconsistent -- measured on the corpus, see ``ClassMeta.conflict``);
+* a class conflicting on BOTH shape and dtype (in one merge, in either
+  sequential order, or by inheriting one poison and discovering the
+  other) records the dtype reason: dtype poison dominates shape poison
+  (MKT-1397), while single-kind reasons stay byte-identical.
 """
 
 from __future__ import annotations
@@ -120,6 +124,145 @@ def test_shape_conflict_poisons_merged_class(engine, monkeypatch) -> None:
 
 
 @pytest.mark.parametrize("engine", ENGINES)
+def test_single_kind_conflict_reasons_byte_identical(engine, monkeypatch) -> None:
+    """MKT-1397 boundary pin: single-kind reasons keep their pre-fix
+    byte-identical formats (and operand order follows the survivor) in
+    both engines, so corpus pins and diagnostics do not shift."""
+    eg = _set_engine(monkeypatch, engine)
+    a = eg.add(ENode("leaf", (), ("da",)), ClassMeta(shape=(4,), dtype=torch.float32))
+    b = eg.add(ENode("leaf", (), ("db",)), ClassMeta(shape=(4,), dtype=torch.int64))
+    eg.merge(a, b)
+    meta = _meta_of(eg, a)
+    assert meta.conflict == "dtype conflict: torch.float32 vs torch.int64"
+    assert meta.dtype_conflict
+    c = eg.add(ENode("leaf", (), ("dc",)), ClassMeta(shape=(2, 3), dtype=torch.float32))
+    d = eg.add(ENode("leaf", (), ("dd",)), ClassMeta(shape=(4, 3), dtype=torch.float32))
+    eg.merge(c, d)
+    meta = _meta_of(eg, c)
+    assert meta.conflict == "shape conflict: (2, 3) vs (4, 3)"
+    assert not meta.dtype_conflict
+    # Reversed survivor order swaps the named operands, nothing else.
+    e = eg.add(ENode("leaf", (), ("de",)), ClassMeta(shape=(4,), dtype=torch.int64))
+    f = eg.add(ENode("leaf", (), ("df",)), ClassMeta(shape=(4,), dtype=torch.float32))
+    eg.merge(e, f)
+    assert _meta_of(eg, e).conflict == "dtype conflict: torch.int64 vs torch.float32"
+    g = eg.add(ENode("leaf", (), ("dg",)), ClassMeta(shape=(4, 3), dtype=torch.float32))
+    h = eg.add(ENode("leaf", (), ("dh",)), ClassMeta(shape=(2, 3), dtype=torch.float32))
+    eg.merge(g, h)
+    assert _meta_of(eg, g).conflict == "shape conflict: (4, 3) vs (2, 3)"
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_double_conflict_dtype_dominates_shape(engine, monkeypatch) -> None:
+    """MKT-1397: one merge conflicting on BOTH shape and dtype records
+    the dtype reason (pre-fix the shape check ran first and masked the
+    dtype poison, so ``dtype_conflict`` read False and the extraction
+    decline never fired). Stored shape/dtype stay first-wins."""
+    eg = _set_engine(monkeypatch, engine)
+    a = eg.add(ENode("leaf", (), ("da",)), ClassMeta(shape=(2, 3), dtype=torch.float32))
+    b = eg.add(ENode("leaf", (), ("ib",)), ClassMeta(shape=(4, 3), dtype=torch.int64))
+    eg.merge(a, b)
+    meta = _meta_of(eg, a)
+    assert meta.conflict == "dtype conflict: torch.float32 vs torch.int64"
+    assert meta.dtype_conflict
+    assert meta.shape == (2, 3)
+    assert meta.dtype == torch.float32
+    # Reverse merge order: the dtype reason still dominates.
+    c = eg.add(ENode("leaf", (), ("dc",)), ClassMeta(shape=(4, 3), dtype=torch.int64))
+    d = eg.add(ENode("leaf", (), ("fd",)), ClassMeta(shape=(2, 3), dtype=torch.float32))
+    eg.merge(c, d)
+    meta = _meta_of(eg, c)
+    assert meta.conflict == "dtype conflict: torch.int64 vs torch.float32"
+    assert meta.dtype_conflict
+    assert meta.shape == (4, 3)
+    assert meta.dtype == torch.int64
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_double_conflict_sequential_both_orders(engine, monkeypatch) -> None:
+    """MKT-1397 sequential double conflict: shape poison first, then a
+    dtype conflict against the stored dtype must upgrade the stored
+    reason to the dtype reason; dtype poison first, then a shape
+    conflict must leave the dtype reason byte-identical (first dtype
+    reason wins, never downgraded to shape)."""
+    eg = _set_engine(monkeypatch, engine)
+    a = eg.add(ENode("leaf", (), ("sa",)), ClassMeta(shape=(2, 3), dtype=torch.float32))
+    b = eg.add(ENode("leaf", (), ("sb",)), ClassMeta(shape=(4, 3), dtype=torch.float32))
+    eg.merge(a, b)
+    meta = _meta_of(eg, a)
+    assert meta.conflict == "shape conflict: (2, 3) vs (4, 3)"
+    assert not meta.dtype_conflict
+    c = eg.add(ENode("leaf", (), ("sc",)), ClassMeta(shape=(2, 3), dtype=torch.int64))
+    eg.merge(a, c)
+    meta = _meta_of(eg, a)
+    assert meta.conflict == "dtype conflict: torch.float32 vs torch.int64"
+    assert meta.dtype_conflict
+    # Reverse order.
+    x = eg.add(ENode("leaf", (), ("xa",)), ClassMeta(shape=(2, 3), dtype=torch.float32))
+    y = eg.add(ENode("leaf", (), ("yb",)), ClassMeta(shape=(2, 3), dtype=torch.int64))
+    eg.merge(x, y)
+    assert _meta_of(eg, x).conflict == "dtype conflict: torch.float32 vs torch.int64"
+    z = eg.add(ENode("leaf", (), ("za",)), ClassMeta(shape=(4, 3), dtype=torch.float32))
+    eg.merge(x, z)
+    meta = _meta_of(eg, x)
+    assert meta.conflict == "dtype conflict: torch.float32 vs torch.int64"
+    assert meta.dtype_conflict
+    assert meta.shape == (2, 3)
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_double_conflict_inherited_dtype_dominates(engine, monkeypatch) -> None:
+    """MKT-1397 inheritance: merging a shape-poisoned class with a
+    dtype-poisoned class (concrete values agreeing, so only the
+    inherited reasons compete) records the dtype reason in both merge
+    orders; inheriting a shape reason while a concrete dtype conflict
+    is discovered in the same merge likewise records the dtype reason."""
+    for shape_survivor_first in (True, False):
+        eg = _set_engine(monkeypatch, engine)
+        sa = eg.add(
+            ENode("leaf", (), ("sa",)), ClassMeta(shape=(2, 3), dtype=torch.float32)
+        )
+        sb = eg.add(
+            ENode("leaf", (), ("sb",)), ClassMeta(shape=(4, 3), dtype=torch.float32)
+        )
+        eg.merge(sa, sb)
+        assert _meta_of(eg, sa).conflict == "shape conflict: (2, 3) vs (4, 3)"
+        da = eg.add(
+            ENode("leaf", (), ("da",)), ClassMeta(shape=(2, 3), dtype=torch.float32)
+        )
+        db = eg.add(
+            ENode("leaf", (), ("db",)), ClassMeta(shape=(2, 3), dtype=torch.int64)
+        )
+        eg.merge(da, db)
+        dtype_reason = _meta_of(eg, da).conflict
+        assert dtype_reason == "dtype conflict: torch.float32 vs torch.int64"
+        if shape_survivor_first:
+            eg.merge(sa, da)
+        else:
+            eg.merge(da, sa)
+        meta = _meta_of(eg, sa)
+        assert meta.conflict == dtype_reason, shape_survivor_first
+        assert meta.dtype_conflict
+    # Inherited shape poison + concrete dtype disagreement, one merge.
+    eg = _set_engine(monkeypatch, engine)
+    clean = eg.add(
+        ENode("leaf", (), ("ca",)), ClassMeta(shape=(2, 3), dtype=torch.int64)
+    )
+    sa = eg.add(
+        ENode("leaf", (), ("sa2",)), ClassMeta(shape=(4, 3), dtype=torch.float32)
+    )
+    sb = eg.add(
+        ENode("leaf", (), ("sb2",)), ClassMeta(shape=(2, 3), dtype=torch.float32)
+    )
+    eg.merge(sa, sb)
+    assert _meta_of(eg, sa).conflict == "shape conflict: (4, 3) vs (2, 3)"
+    eg.merge(clean, sa)
+    meta = _meta_of(eg, clean)
+    assert meta.conflict == "dtype conflict: torch.int64 vs torch.float32"
+    assert meta.dtype_conflict
+
+
+@pytest.mark.parametrize("engine", ENGINES)
 def test_benign_joins_stay_clean(engine, monkeypatch) -> None:
     eg = _set_engine(monkeypatch, engine)
     # unknown + concrete adopts concrete (both orders), agreeing concrete
@@ -177,9 +320,10 @@ def test_poison_is_monotone_through_merge_and_rebuild(engine, monkeypatch) -> No
 def _hand_graph_with_conflicting_duplicate(kind: str) -> fx.GraphModule:
     """FX graph whose two identical ``mul(pos, 2)`` nodes carry conflicting
     stamped metas (dtype twin: int64 vs float32; shape twin: (16,) vs
-    (32,)). Lift hashconns them onto one class, so the lattice poisons
-    that class at merge time. A clean float sibling chain still triggers
-    a standard rule so the splice path is reached."""
+    (32,); double twin: (32,) AND float32). Lift hashconns them onto one
+    class, so the lattice poisons that class at merge time. A clean float
+    sibling chain still triggers a standard rule so the splice path is
+    reached."""
     graph = fx.Graph()
 
     def _meta(node, shape, dtype):
@@ -191,6 +335,8 @@ def _hand_graph_with_conflicting_duplicate(kind: str) -> fx.GraphModule:
     mul_int = _meta(graph.call_function(operator.mul, (pos, 2)), (16,), torch.int64)
     if kind == "dtype":
         _meta(graph.call_function(operator.mul, (pos, 2)), (16,), torch.float32)
+    elif kind == "double":
+        _meta(graph.call_function(operator.mul, (pos, 2)), (32,), torch.float32)
     else:
         _meta(graph.call_function(operator.mul, (pos, 2)), (32,), torch.int64)
     fpos = _meta(graph.placeholder("fpos"), (16,), torch.float32)
@@ -370,6 +516,59 @@ def test_zero_trigger_island_poisoned_sinks_decline_once(engine, monkeypatch) ->
         produced = gm(pos, q)
     assert torch.equal(produced[0], expected[0])
     assert torch.equal(produced[1], expected[1])
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_double_conflict_sink_declines_extraction(engine, monkeypatch) -> None:
+    """MKT-1397: a sink whose class conflicts on BOTH shape and dtype is
+    declined with the dtype diagnostic (pre-fix only the shape reason
+    was stored, ``dtype_conflict`` read False, and the sink spliced
+    silently on this path). The clean sibling sink still rewrites."""
+    _set_engine(monkeypatch, engine)
+    monkeypatch.setattr(
+        pass_runner,
+        "propagate_metadata",
+        lambda gm_, example_inputs=None, dynamic_shapes=None: gm_,
+    )
+    gm = _hand_graph_with_conflicting_duplicate("double")
+    events = run_egraph_simplification(
+        gm,
+        config=AlgebraicConfig(enabled=True),
+        hardware=HardwareProfile(),
+        example_inputs=None,
+    )
+    declines = [
+        e for e in events if e.rule_name == "egraph_extraction_declined_class_conflict"
+    ]
+    assert declines, [e.rule_name for e in events]
+    description = declines[0].description
+    assert "dtype conflict" in description
+    assert "float32" in description and "int64" in description
+    assert any("mul_const_assoc" in e.rule_name for e in events), [
+        e.rule_name for e in events
+    ]
+    assert not any(
+        e.rule_name == "egraph_extraction_declined_dtype_mismatch" for e in events
+    )
+
+
+def test_sink_conflict_reason_double_conflict() -> None:
+    """Consumer pin (MKT-1397): ``_sink_conflict_reason`` names the dtype
+    reason for a double-conflicted class -- the stored reason itself is
+    the dtype reason under dominance, so the prefix gate in
+    ``dtype_conflict`` and the returned string stay consistent."""
+    eg = EGraph()
+    a = eg.add(
+        ENode("leaf", (), ("fa",)), ClassMeta(shape=(2, 3), dtype=torch.float32)
+    )
+    b = eg.add(
+        ENode("leaf", (), ("ib",)), ClassMeta(shape=(4, 3), dtype=torch.int64)
+    )
+    eg.merge(a, b)
+    reason = pass_runner._sink_conflict_reason(eg, {}, eg.find(a))
+    assert reason is not None
+    assert reason.startswith("dtype conflict:")
+    assert "float32" in reason and "int64" in reason
 
 
 def test_sink_conflict_reason_missing_selection_stays_silent() -> None:
