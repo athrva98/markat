@@ -7,6 +7,18 @@ All notable changes to Markat are documented here. This project follows
 ## [Unreleased]
 
 ### Fixed
+- MKT-1395: the self-hosted `smolvla-gate` CI job now runs only on trusted
+  code. The job checks out the PR head and runs `pip install -e .` (build
+  backend included) plus the gate script from that tree on the owner's
+  Windows GPU runner, so with an unfiltered `pull_request` trigger on this
+  public repo a fork PR could execute arbitrary fork code as the owner on
+  the owner's host. The job gains a same-repo condition
+  (`github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository`):
+  push, `workflow_dispatch`, and same-repo PRs run it unchanged, fork PRs
+  skip it. `smolvla-gate` is not a branch-protection required context and
+  no other job needs it, so skipping it on fork PRs blocks no required
+  check. Audit: it is the only self-hosted job in `ci.yml`/`release.yml`
+  and no workflow uses `pull_request_target`.
 - MKT-1390 (#339×#338 integration): a dtype-poisoned sink in a zero-trigger
   e-graph island keeps its pre-lift form *with* its diagnostic. The
   per-island driver continued before the splicer when an island fired no
