@@ -62,9 +62,6 @@ def test_masked_attention_simplify_never_raises_estimated_cost(
     """Report cost is monotone across simplify on the masked-attention graph."""
     monkeypatch.setenv("MARKAT_EGRAPH", engine)
     monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
-    from markat.egraph import _rs_bridge as bridge
-
-    assert bridge.requested_engine() == engine
 
     torch.manual_seed(0)
     model = _MaskedAttention().eval()

@@ -392,15 +392,14 @@ def _observed_lift_skips(entry: CorpusEntry, gm: Any) -> dict[str, str]:
 
 
 def _run_extract_stats(entry: CorpusEntry, config: Any) -> dict[str, Any]:
-    """Capture the extractor's Solution provenance on the reference engine.
+    """Capture the extractor's Solution provenance on the Rust engine.
 
     The expansion count is a deterministic observable of the exact search's
     effort (MKT-217: a pass/fail may never hang off a wall-clock measurement).
-    The measurement forces the reference engine, whose B&B search is fully
-    deterministic; the native solver reports the same expansion counter over
-    the FFI (MKT-1399), and cross-engine parity of the shipped rewrite events
-    is the separate parity gate. The config is the caller's (possibly
-    perturbed) pipeline config, so a mutated run reports the same
+    The native solver reports the expansion counter over the FFI (MKT-1399),
+    which the bridge carries into the Solution, so the single production
+    engine's provenance is the pinned one. The config is the caller's
+    (possibly perturbed) pipeline config, so a mutated run reports the same
     empty-provenance shape a user would get.
     """
     import markat.egraph.extract as extract_mod
@@ -415,38 +414,19 @@ def _run_extract_stats(entry: CorpusEntry, config: Any) -> dict[str, Any]:
         solutions.append(solution)
         return selection
 
-    previous = os.environ.get("MARKAT_EGRAPH")
-    previous_require = os.environ.get("MARKAT_REQUIRE_RS")
+    extract_mod.extract_best = capturing_extract
     try:
-        os.environ["MARKAT_EGRAPH"] = "python"
-        # Forcing the reference engine while the outer environment requires the
-        # extension is a selection contradiction; this measurement pins the
-        # reference engine's provenance and must be able to force it.
-        if previous_require is not None:
-            os.environ.pop("MARKAT_REQUIRE_RS", None)
-        from markat.egraph import _rs_bridge
-
-        assert _rs_bridge.requested_engine() == "python"
-        extract_mod.extract_best = capturing_extract
-        try:
-            torch.manual_seed(entry.seed)
-            model = entry.build()
-            inputs = _entry_inputs(entry)
-            _gm, _report = markat.simplify(
-                model,
-                example_inputs=inputs,
-                config=config,
-                dynamic_shapes=entry.dynamic_shapes,
-            )
-        finally:
-            extract_mod.extract_best = real_extract
+        torch.manual_seed(entry.seed)
+        model = entry.build()
+        inputs = _entry_inputs(entry)
+        _gm, _report = markat.simplify(
+            model,
+            example_inputs=inputs,
+            config=config,
+            dynamic_shapes=entry.dynamic_shapes,
+        )
     finally:
-        if previous is None:
-            os.environ.pop("MARKAT_EGRAPH", None)
-        else:
-            os.environ["MARKAT_EGRAPH"] = previous
-        if previous_require is not None:
-            os.environ["MARKAT_REQUIRE_RS"] = previous_require
+        extract_mod.extract_best = real_extract
 
     return {
         "modes": [solution.mode for solution in solutions],
@@ -927,32 +907,14 @@ def measure_full(
     return measured
 
 
-def measure_engine_events(entry: CorpusEntry, engine: str) -> list[tuple[Any, ...]]:
-    """Re-run the pipeline under one e-graph engine and return event signatures."""
-    previous = os.environ.get("MARKAT_EGRAPH")
-    previous_require = os.environ.get("MARKAT_REQUIRE_RS")
-    try:
-        os.environ["MARKAT_EGRAPH"] = engine
-        # Forcing the reference engine while the outer environment requires the
-        # extension is a selection contradiction; a parity run must be able to
-        # force either engine regardless of the outer request.
-        if previous_require is not None:
-            os.environ.pop("MARKAT_REQUIRE_RS", None)
-        from markat.egraph import _rs_bridge
-
-        assert _rs_bridge.requested_engine() == engine
-        torch.manual_seed(entry.seed)
-        model = entry.build()
-        inputs = _entry_inputs(entry)
-        _gm, report = simplify_entry(entry, model, inputs)
-        return _event_signature(report.rewrites)
-    finally:
-        if previous is None:
-            os.environ.pop("MARKAT_EGRAPH", None)
-        else:
-            os.environ["MARKAT_EGRAPH"] = previous
-        if previous_require is not None:
-            os.environ["MARKAT_REQUIRE_RS"] = previous_require
+def measure_engine_events(entry: CorpusEntry) -> list[tuple[Any, ...]]:
+    """Re-run the pipeline (the single Rust e-graph engine) and return
+    event signatures."""
+    torch.manual_seed(entry.seed)
+    model = entry.build()
+    inputs = _entry_inputs(entry)
+    _gm, report = simplify_entry(entry, model, inputs)
+    return _event_signature(report.rewrites)
 
 
 # ---------------------------------------------------------------------------

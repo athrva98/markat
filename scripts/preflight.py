@@ -20,10 +20,9 @@ starts:
    ancestor.
 
 With ``--gates`` the CI-identical sequence runs after the checks: the
-Rust-engine pytest run with branch coverage into ``coverage.xml``, the Python
-reference engine appended into the same file, ``scripts/policy_check.py``,
-and ``diff_cover`` at the 95% patch floor. Any failing gate is named and the
-script exits non-zero.
+single (Rust-engine) pytest run with branch coverage into ``coverage.xml``,
+``scripts/policy_check.py``, and ``diff_cover`` at the 95% patch floor. Any
+failing gate is named and the script exits non-zero.
 
 Standard library only; works on Windows, Linux and macOS.
 """
@@ -272,12 +271,6 @@ def gate_commands(
             {"MARKAT_REQUIRE_RS": "1"},
             ("MARKAT_EGRAPH",),
             "MARKAT_REQUIRE_RS=1 python -m pytest " + " ".join(cov),
-        ),
-        Gate(
-            [python, "-m", "pytest", *cov, "--cov-append"],
-            {"MARKAT_EGRAPH": "python"},
-            ("MARKAT_REQUIRE_RS",),
-            "MARKAT_EGRAPH=python python -m pytest " + " ".join(cov) + " --cov-append",
         ),
         Gate(
             [python, str(root / "scripts" / "policy_check.py"), "--base-ref", "origin/main"],

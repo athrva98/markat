@@ -16,9 +16,9 @@ Three layers of tests:
    fusion counts, Q/DQ pairs, node/FLOP/byte deltas, fidelity floors,
    template/DAG properties, loop-hoisting telemetry) plus the ORT execution
    gate.
-2. ``test_corpus_engine_parity``: the pipeline's rewrite events must be
-   identical under every installed e-graph engine (``MARKAT_EGRAPH=python``
-   reference and the Rust extension when present).
+2. ``test_corpus_engine_parity``: the pipeline's rewrite events on the
+   (single) Rust e-graph engine must reproduce the manifest's pinned
+   rule multiset.
 3. Mutation tests: perturbing one fusion through a test-local config must
    fail the corpus with the named expectation — proof the gate bites.
 """
@@ -85,35 +85,20 @@ def test_corpus_manifest(name: str, tmp_path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 2. Both e-graph engines produce identical events
+# 2. The single Rust engine reproduces the pinned rule multiset
 # ---------------------------------------------------------------------------
 
 
-def _available_engines() -> list[str]:
-    from markat.egraph import _rs_bridge
-
-    engines = ["python"]
-    if _rs_bridge.rust_extension_available():
-        engines.append("rust")
-    return engines
-
-
-_ENGINES = _available_engines()
-
-
-@pytest.mark.parametrize("engine", _ENGINES)
 @pytest.mark.parametrize("name", sorted(CORPUS))
-def test_corpus_engine_parity(name: str, engine: str) -> None:
-    """Every engine must emit the same rewrite-event signature for a model."""
+def test_corpus_engine_parity(name: str) -> None:
+    """The Rust engine must emit the manifest's pinned rule multiset."""
     from collections import Counter
 
     entry = CORPUS[name]
     manifest = MANIFESTS[name]
     with _expected_ingest_fallback(name):
-        events = measure_engine_events(entry, engine)
+        events = measure_engine_events(entry)
 
-    # The engine run must also reproduce the manifest's pinned rule multiset:
-    # parity between engines alone would not catch a shared drift.
     counts = Counter((phase, rule) for phase, rule, *_ in events)
     rule_multiset = {
         f"{phase}:{rule}": count for (phase, rule), count in sorted(counts.items())
@@ -122,18 +107,9 @@ def test_corpus_engine_parity(name: str, engine: str) -> None:
         actual_count = rule_multiset.get(key, 0)
         if actual_count != expected_count:
             pytest.fail(
-                f"[{name} :: rule_multiset] engine={engine}: {key} expected "
+                f"[{name} :: rule_multiset] engine=rust: {key} expected "
                 f"{expected_count}, measured {actual_count}"
             )
-
-    # Cross-engine identity: compare against every other installed engine.
-    for other in (candidate for candidate in _ENGINES if candidate != engine):
-        with _expected_ingest_fallback(name):
-            other_events = measure_engine_events(entry, other)
-        assert events == other_events, (
-            f"[{name} :: engine_parity] {engine} and {other} engines disagree: "
-            f"{len(events)} vs {len(other_events)} events"
-        )
 
 
 # ---------------------------------------------------------------------------

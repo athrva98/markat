@@ -411,11 +411,10 @@ def test_gate_decision_invariant_to_ambient_rng_and_threads() -> None:
 #: Subprocess probe for the CPU-dispatch invariance test: runs the production
 #: pipeline arm of the slice-3 outlier-light control (the measurement whose
 #: float32 statistic sat within host noise of the gate threshold) and prints
-#: the gate's measured gain. ``MARKAT_EGRAPH=python`` pins the engine; the
-#: acceptance config disables the e-graph in both arms regardless.
+#: the gate's measured gain. The acceptance config disables the e-graph in
+#: both arms regardless, so the engine selection is irrelevant here.
 _GATE_DISPATCH_PROBE = """
 import os, sys
-os.environ["MARKAT_EGRAPH"] = "python"
 root = os.getcwd()
 sys.path.insert(0, os.path.join(root, "src"))
 sys.path.insert(0, os.path.join(root, "tests"))

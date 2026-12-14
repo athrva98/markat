@@ -709,14 +709,7 @@ def rows(tmp_path_factory) -> dict[str, Any]:
 
 
 def _engine_name() -> str:
-    from markat.egraph import _rs_bridge
-
-    requested = _rs_bridge.requested_engine()
-    if requested == "python":
-        return "python"
-    if requested == "rust" or _rs_bridge.require_rust_extension():
-        return "rust"
-    return "rust" if _rs_bridge.rust_extension_available() else "python"
+    return "rust"
 
 
 def _provenance() -> dict[str, str]:

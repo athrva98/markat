@@ -701,6 +701,58 @@ def test_resynthesized_linear_keeps_the_protected_module_name(
     assert torch.allclose(output[1], reference[1], atol=1e-6)
 
 
+def test_missing_extension_declines_pass_and_leaves_graph_unchanged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No ``markat._egraph_rs``: decline diagnostic, no raise, same graph."""
+    from markat.egraph import _rs_bridge as bridge_module
+
+    monkeypatch.setattr(bridge_module, "_rs", None)
+    torch.manual_seed(97)
+    sample = torch.randn(4, 8)
+    gm = fx.symbolic_trace(nn.Sequential(nn.Linear(8, 4), nn.ReLU()).eval())
+    with torch.no_grad():
+        reference = gm(sample)
+    nodes_before = [(node.name, node.op, str(node.target)) for node in gm.graph.nodes]
+
+    events = run_egraph_simplification(
+        gm,
+        config=AlgebraicConfig(enabled=True),
+        hardware=HardwareProfile(),
+        example_inputs=(sample,),
+    )
+
+    assert len(events) == 1
+    event = events[0]
+    assert event.phase == "algebraic_egraph"
+    assert event.rule_name == "egraph_declined_missing_extension"
+    assert "markat._egraph_rs is not installed" in event.description
+    assert "graph left unchanged" in event.description
+    assert event.rewrite_id
+    assert [(node.name, node.op, str(node.target)) for node in gm.graph.nodes] == nodes_before
+    with torch.no_grad():
+        output = gm(sample)
+    assert torch.equal(output, reference)
+
+
+def test_unrelated_engine_construction_error_still_bubbles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only the missing-extension error declines; other errors propagate."""
+    def boom() -> None:
+        raise RuntimeError("unrelated engine boom")
+
+    monkeypatch.setattr(pass_runner_module, "make_egraph", boom)
+    gm = fx.symbolic_trace(nn.Sequential(nn.Linear(8, 4)).eval())
+    with pytest.raises(RuntimeError, match="unrelated engine boom"):
+        run_egraph_simplification(
+            gm,
+            config=AlgebraicConfig(enabled=True),
+            hardware=HardwareProfile(),
+            example_inputs=(torch.randn(4, 8),),
+        )
+
+
 def test_resynthesize_linear_uses_fresh_name_when_name_is_still_called() -> None:
     """A live ``call_module`` under the prefix forbids reusing that name."""
     torch.manual_seed(97)
@@ -1993,16 +2045,19 @@ def test_egraph_reemits_surviving_contiguous_call(
     """A contiguous e-node that no rule eliminates is spliced back as a method.
 
     The standard rule set folds every ``contiguous`` into its input, so this
-    emitter branch can only be reached by a pluggable rule set that keeps it.
+    emitter branch can only be reached by a rule set that keeps it (the
+    names seam: every standard name except ``redundant_contiguous``).
     The contiguous feeds a registry-known consumer: since MKT-210 a contiguous
     with an opaque consumer never reaches the e-graph at all.
     """
-    rules = [
-        rule
-        for rule in pass_runner_module.build_standard_rules()
-        if rule.name != "redundant_contiguous"
+    from markat.egraph import _rs_bridge as bridge_module
+
+    names = [
+        name
+        for name in bridge_module.standard_rule_names()
+        if name != "redundant_contiguous"
     ]
-    monkeypatch.setattr(pass_runner_module, "build_standard_rules", lambda: rules)
+    monkeypatch.setattr(pass_runner_module, "standard_rule_names", lambda: names)
 
     root = nn.Module()
     graph = fx.Graph()
@@ -2040,16 +2095,27 @@ def test_egraph_emission_rejects_unknown_enode_op(
     """An extraction result outside the canonical op set fails loudly.
 
     A rule set that introduces an op the emitter does not know must never be
-    silently dropped or mis-emitted.
+    silently dropped or mis-emitted. The names-driven pass cannot inject a
+    custom rule any more, so the seam is an engine whose ``saturate``
+    merges a ``mystery`` node into the neg class (the old custom rule's
+    exact effect) and reports it as triggered.
     """
+    from markat.egraph._rs_bridge import EGraphEngine
 
-    def _custom_rules() -> list[RewriteRule]:
-        def _apply(eg: EGraph, cid: int, subst: dict[str, int]) -> int:
-            return eg.add(ENode("mystery", ()), eg.classes[cid].meta)
+    class _MysteryEngine(EGraphEngine):
+        def saturate(self, rules, max_iterations=8, node_limit=2500):
+            triggered = super().saturate(
+                rules, max_iterations=max_iterations, node_limit=node_limit
+            )
+            for cid, view in list(self.classes.items()):
+                if any(node.op == "neg" for node in view.nodes):
+                    mystery = self.add(ENode("mystery", ()), view.meta)
+                    self.merge(cid, mystery)
+                    self.rebuild()
+                    break
+            return [*triggered, "mystery_rule"]
 
-        return [RewriteRule("mystery_rule", PatOp("neg", (PatVar("x"),)), _apply)]
-
-    monkeypatch.setattr(pass_runner_module, "build_standard_rules", _custom_rules)
+    monkeypatch.setattr(pass_runner_module, "make_egraph", _MysteryEngine)
 
     root = nn.Module()
     graph = fx.Graph()

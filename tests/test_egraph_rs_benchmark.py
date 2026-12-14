@@ -164,9 +164,12 @@ def test_rust_engine_matches_the_reference_and_reports_the_speedup() -> None:
                 "MARKAT_REQUIRE_RS is set but markat._egraph_rs is not importable; "
                 "the Rust benchmark would silently measure nothing"
             )
-        # Without the optional extension there is no Rust engine to measure.
-        # The wheels CI job installs it and reports this number for real.
-        assert type(_rs_bridge.make_egraph()) is EGraph
+        # Without the optional extension there is no Rust engine to measure
+        # (and no Python fallback any more): construction raises the
+        # missing-install error the pass runner declines on. The wheels CI
+        # job installs it and reports this number for real.
+        with pytest.raises(RuntimeError, match="markat._egraph_rs is not installed"):
+            _rs_bridge.make_egraph()
         return
 
     python_elapsed, python_triggered, python_nodes = _python_measurement()

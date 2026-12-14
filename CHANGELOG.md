@@ -7,6 +7,24 @@ All notable changes to Markat are documented here. This project follows
 ## [Unreleased]
 
 ### Changed
+- MKT-1401 (dual-engine collapse, slice 2 of 3; driver reroute to
+  Rust-only): `make_egraph()` always returns the Rust-backed engine and
+  the environment no longer selects an engine — `MARKAT_EGRAPH=python`
+  warns once per process and is ignored, `requested_engine()` is deleted,
+  and `MARKAT_REQUIRE_RS` survives only as the test/CI harness predicate.
+  Without `markat._egraph_rs` the e-graph pass now declines with an
+  `egraph_declined_missing_extension` diagnostic and leaves the graph
+  unchanged instead of raising out of `simplify()` or falling back to the
+  Python engine. The pass runner feeds `standard_rule_names()` (already
+  filtered by `MARKAT_SLOT_ALGEBRA`) into `saturate` instead of building
+  Python rule objects (the Python rules remain present but unreachable in
+  production until slice 3 deletes them). CI drops the second,
+  Python-engine pytest pass and its `--cov-append` merge (test wall time
+  roughly halves), `scripts/preflight.py --gates` runs the single
+  `MARKAT_REQUIRE_RS=1` gate, and the benchmark/real-model-gate/corpus
+  engine branches collapse to the one Rust engine (proof format
+  unchanged). Rust-path outputs are unchanged, pinned by the slice-1
+  golden signatures.
 - MKT-1399 (dual-engine collapse, slice 1 of 3; behavior-preserving prep):
   the driver-side slice helpers (`static_slice_bounds`, `PLAIN_SLICE`,
   `PRUNABLE_SLICE`, `_int_attrs`) and `slot_algebra_enabled` move from

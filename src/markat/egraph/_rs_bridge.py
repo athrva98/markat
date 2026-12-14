@@ -1,17 +1,20 @@
 # Copyright 2026 Athrva Pandhare
 # SPDX-License-Identifier: Apache-2.0
 
-"""Engine selection between the optional Rust extension and the Python reference.
+"""The Rust-backed e-graph engine and its Python adapter.
 
-The pure-Python :class:`markat.egraph.core.EGraph` is the reference
-implementation and always remains available. When the compiled extension
-``markat._egraph_rs`` is installed, :func:`make_egraph` returns the Rust-backed
-adapter instead. Setting ``MARKAT_EGRAPH=python`` forces the reference engine and
-``MARKAT_EGRAPH=rust`` requires the extension; ``MARKAT_REQUIRE_RS=1`` makes the
-extension mandatory without changing which engine is selected when present.
-Because requiring the extension and forcing the Python reference contradict
-each other, ``MARKAT_REQUIRE_RS=1`` together with ``MARKAT_EGRAPH=python`` is a
-selection error rather than a silent downgrade.
+:func:`make_egraph` always returns the Rust-backed adapter; there is no
+environment-based engine selection any more. ``MARKAT_EGRAPH=python`` is
+deprecated: it warns once per process and is ignored (the Rust engine runs).
+A value other than ``""``/``"python"``/``"rust"`` is a ``ValueError``.
+``MARKAT_REQUIRE_RS`` no longer selects an engine either; the
+:func:`require_rust_extension` predicate remains only so the test/CI harness
+can fail loudly when the extension is missing under its gate.
+
+When ``markat._egraph_rs`` is not installed, constructing the adapter
+(:func:`make_egraph` / :class:`EGraphEngine`) raises ``RuntimeError``; the
+pass runner converts that at its boundary into a decline diagnostic (the
+graph is left unchanged) instead of letting it bubble out of ``simplify()``.
 
 The extension is optional at install time: a source install of ``markat`` never
 imports it eagerly through the package ``__init__``, so a missing extension can
@@ -28,12 +31,12 @@ from __future__ import annotations
 
 import copy
 import os
+import warnings
 from typing import Any
 
 from markat.egraph.core import (
     ELEMENT_PRESERVING_OPS,
     ClassMeta,
-    EGraph,
     ENode,
     PatOp,
     PatVar,
@@ -82,8 +85,8 @@ def standard_rule_names(backend: Any = None) -> list[str]:
     module = _rs if backend is None else backend
     if module is None:
         raise RuntimeError(
-            "markat._egraph_rs is not installed; import markat.egraph.core "
-            "for the pure-Python reference engine"
+            "markat._egraph_rs is not installed; build it with "
+            "`maturin develop --release` to use the e-graph engine"
         )
     names = list(module.RustEGraph.standard_rule_names())
     if slot_algebra_enabled():
@@ -92,27 +95,19 @@ def standard_rule_names(backend: Any = None) -> list[str]:
 
 
 def require_rust_extension() -> bool:
-    """Return whether the environment makes the extension mandatory."""
+    """Return whether the test/CI harness requires the extension.
+
+    Harness predicate only (``MARKAT_REQUIRE_RS=1`` in the CI rust gate and
+    the wheels job): engine selection no longer consults it. Test guards
+    combine it with :func:`rust_extension_available` to fail loudly instead
+    of silently measuring nothing when the extension is missing.
+    """
     return os.environ.get("MARKAT_REQUIRE_RS", "").strip().lower() in _TRUTHY
 
 
-def requested_engine() -> str:
-    """Return the engine requested through ``MARKAT_EGRAPH`` (``""`` when unset)."""
-    return os.environ.get("MARKAT_EGRAPH", "").strip().lower()
-
-
-def _miss(requested: str) -> RuntimeError:
-    if requested == "rust":
-        trigger = "MARKAT_EGRAPH=rust requested the compiled e-graph engine"
-        remedy = "unset MARKAT_EGRAPH"
-    else:
-        trigger = "MARKAT_REQUIRE_RS requires the compiled e-graph engine"
-        remedy = "unset MARKAT_REQUIRE_RS"
-    return RuntimeError(
-        f"{trigger}, but markat._egraph_rs is not installed. Build it with "
-        f"`maturin develop --release` or {remedy} to use the Python reference "
-        "engine."
-    )
+#: Whether the ``MARKAT_EGRAPH=python`` deprecation warning has fired in this
+#: process (warn-once; tests reset it through ``monkeypatch``).
+_python_engine_warned = False
 
 
 def _native_rule_names(rules: list[Any]) -> list[str] | None:
@@ -175,8 +170,8 @@ class EGraphEngine:
         backend = _rs if module is None else module
         if backend is None:
             raise RuntimeError(
-                "markat._egraph_rs is not installed; import markat.egraph.core "
-                "for the pure-Python reference engine"
+                "markat._egraph_rs is not installed; build it with "
+                "`maturin develop --release` to use the e-graph engine"
             )
         self._rs = backend
         self._graph = backend.RustEGraph()
@@ -562,43 +557,40 @@ class EGraphEngine:
         )
 
 
-def make_egraph() -> EGraph | EGraphEngine:
-    """Return the configured engine: Rust when installed, Python otherwise.
+def make_egraph() -> EGraphEngine:
+    """Return the Rust-backed engine, unconditionally.
 
-    ``MARKAT_EGRAPH=python`` forces the reference engine, ``MARKAT_EGRAPH=rust``
-    requires the extension, and ``MARKAT_REQUIRE_RS=1`` requires it regardless
-    of ``MARKAT_EGRAPH``. Requiring the extension without it installed raises
-    instead of silently selecting the reference engine, and combining
-    ``MARKAT_REQUIRE_RS=1`` with ``MARKAT_EGRAPH=python`` raises because the two
-    requests contradict each other.
+    ``MARKAT_EGRAPH=python`` is deprecated: the first call in a process that
+    sees it emits one ``RuntimeWarning`` and ignores it (the Rust engine
+    runs). ``MARKAT_EGRAPH=rust`` and an unset variable behave identically;
+    any other value raises ``ValueError``. ``MARKAT_REQUIRE_RS`` plays no
+    part in selection.
+
+    When the extension is not installed this raises the ``RuntimeError``
+    from :class:`EGraphEngine` construction; callers that must not fail
+    (the pass runner) catch it at their boundary and decline.
     """
-    requested = requested_engine()
+    global _python_engine_warned
+    requested = os.environ.get("MARKAT_EGRAPH", "").strip().lower()
     if requested not in ("", "python", "rust"):
         raise ValueError(
             f"MARKAT_EGRAPH={requested!r} is not a supported engine; use 'python' or 'rust'"
         )
-    required = require_rust_extension()
-    if requested == "python":
-        if required:
-            raise RuntimeError(
-                "MARKAT_REQUIRE_RS requires the compiled e-graph engine, but "
-                "MARKAT_EGRAPH=python forces the Python reference engine; unset "
-                "one of them"
-            )
-        return EGraph()
-    if requested == "rust" or required:
-        if _rs is None:
-            raise _miss(requested)
-        return EGraphEngine(_rs)
-    if _rs is None:
-        return EGraph()
+    if requested == "python" and not _python_engine_warned:
+        _python_engine_warned = True
+        warnings.warn(
+            "MARKAT_EGRAPH=python is deprecated and ignored: the Rust "
+            "e-graph engine always runs (the pass declines if "
+            "markat._egraph_rs is not installed); unset MARKAT_EGRAPH",
+            RuntimeWarning,
+            stacklevel=2,
+        )
     return EGraphEngine(_rs)
 
 
 __all__ = [
     "EGraphEngine",
     "make_egraph",
-    "requested_engine",
     "require_rust_extension",
     "rust_extension_available",
     "standard_rule_names",

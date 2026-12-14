@@ -13,6 +13,7 @@ extension. The wheels CI job runs the same adapter against the real extension.
 from __future__ import annotations
 
 import types
+import warnings
 from typing import Any
 
 import pytest
@@ -381,6 +382,32 @@ def test_adapter_saturate_accepts_rule_names() -> None:
     assert stepping.saturate_step(names, node_limit=1) is None
 
 
+def test_adapter_saturate_names_match_objects_multi_rule() -> None:
+    """Names vs objects over several rules: identical triggered order + state.
+
+    Pins the production pass-runner contract (``standard_rule_names()`` into
+    ``saturate``) against the object list it replaced, on a graph where
+    ``double_neg`` and ``sub_zero`` both fire.
+    """
+
+    def build(engine) -> None:
+        x = _leaf(engine, "x", (4,))
+        zero = _scalar(engine, 0.0)
+        inner = engine.add(ENode("neg", (x,)), ClassMeta(shape=(4,), dtype=torch.float32))
+        engine.add(ENode("neg", (inner,)), ClassMeta(shape=(4,), dtype=torch.float32))
+        engine.add(ENode("sub", (x, zero)), ClassMeta(shape=(4,), dtype=torch.float32))
+
+    names = ["double_neg", "sub_zero"]
+    by_name = _engine()
+    build(by_name)
+    by_object = _engine()
+    build(by_object)
+    assert by_name.saturate(names, max_iterations=3) == by_object.saturate(
+        [RULES_BY_NAME[name] for name in names], max_iterations=3
+    ) == ["double_neg", "sub_zero"]
+    assert _state(by_name) == _state(by_object)
+
+
 def test_adapter_saturate_unknown_rule_name_is_inert() -> None:
     """An unknown native name matches nothing, as in the Rust loop."""
     engine = _engine()
@@ -551,11 +578,50 @@ def test_make_egraph_uses_injected_backend(monkeypatch: pytest.MonkeyPatch) -> N
     assert isinstance(_rs_bridge.make_egraph(), EGraphEngine)
 
 
-def test_make_egraph_require_rs_with_backend(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_make_egraph_require_rs_no_longer_selects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`MARKAT_REQUIRE_RS` is a harness predicate only, not selection."""
     monkeypatch.setattr(_rs_bridge, "_rs", _fake_module())
     monkeypatch.setenv("MARKAT_REQUIRE_RS", "yes")
     monkeypatch.delenv("MARKAT_EGRAPH", raising=False)
+    assert _rs_bridge.require_rust_extension() is True
     assert isinstance(_rs_bridge.make_egraph(), EGraphEngine)
+
+    monkeypatch.setattr(_rs_bridge, "_rs", None)
+    with pytest.raises(RuntimeError, match="markat._egraph_rs is not installed"):
+        _rs_bridge.make_egraph()
+
+
+def test_make_egraph_python_env_warns_once_and_runs_rust(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`MARKAT_EGRAPH=python` warns once per process and is ignored."""
+    monkeypatch.setattr(_rs_bridge, "_rs", _fake_module())
+    monkeypatch.setattr(_rs_bridge, "_python_engine_warned", False)
+    monkeypatch.setenv("MARKAT_EGRAPH", "python")
+    monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        first = _rs_bridge.make_egraph()
+        second = _rs_bridge.make_egraph()
+    assert isinstance(first, EGraphEngine)
+    assert isinstance(second, EGraphEngine)
+    assert len(caught) == 1
+    assert issubclass(caught[0].category, RuntimeWarning)
+    assert "MARKAT_EGRAPH=python is deprecated and ignored" in str(caught[0].message)
+
+
+def test_make_egraph_python_env_with_require_rs_runs_rust(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The old python/REQUIRE_RS contradiction is gone: warn + Rust."""
+    monkeypatch.setattr(_rs_bridge, "_rs", _fake_module())
+    monkeypatch.setattr(_rs_bridge, "_python_engine_warned", False)
+    monkeypatch.setenv("MARKAT_EGRAPH", "python")
+    monkeypatch.setenv("MARKAT_REQUIRE_RS", "1")
+    with pytest.warns(RuntimeWarning, match="MARKAT_EGRAPH=python is deprecated"):
+        assert isinstance(_rs_bridge.make_egraph(), EGraphEngine)
 
 
 def test_make_egraph_rejects_unknown_engine(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -565,39 +631,24 @@ def test_make_egraph_rejects_unknown_engine(monkeypatch: pytest.MonkeyPatch) -> 
         _rs_bridge.make_egraph()
 
 
-def test_make_egraph_rejects_require_rs_with_python_engine(
+def test_make_egraph_missing_backend_raises_regardless_of_env(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """`MARKAT_REQUIRE_RS=1` and `MARKAT_EGRAPH=python` contradict each other."""
-    monkeypatch.setattr(_rs_bridge, "_rs", _fake_module())
-    monkeypatch.setenv("MARKAT_EGRAPH", "python")
-    monkeypatch.setenv("MARKAT_REQUIRE_RS", "1")
-    with pytest.raises(RuntimeError, match="MARKAT_EGRAPH=python"):
-        _rs_bridge.make_egraph()
-
-    # The conflict is a selection error even when the extension is absent.
+    """No extension: every env spelling raises the same missing-install error
+    (the pass runner converts this into its decline diagnostic)."""
     monkeypatch.setattr(_rs_bridge, "_rs", None)
-    with pytest.raises(RuntimeError, match="MARKAT_EGRAPH=python"):
-        _rs_bridge.make_egraph()
-
-
-def test_make_egraph_miss_message_names_the_actual_trigger(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(_rs_bridge, "_rs", None)
-    monkeypatch.delenv("MARKAT_EGRAPH", raising=False)
-    monkeypatch.setenv("MARKAT_REQUIRE_RS", "1")
-    with pytest.raises(RuntimeError) as required:
-        _rs_bridge.make_egraph()
-    assert "MARKAT_REQUIRE_RS requires" in str(required.value)
-    assert "MARKAT_EGRAPH=rust" not in str(required.value)
-
-    monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
-    monkeypatch.setenv("MARKAT_EGRAPH", "rust")
-    with pytest.raises(RuntimeError) as requested:
-        _rs_bridge.make_egraph()
-    assert "MARKAT_EGRAPH=rust requested" in str(requested.value)
-    assert "MARKAT_REQUIRE_RS requires" not in str(requested.value)
+    monkeypatch.setattr(_rs_bridge, "_python_engine_warned", True)
+    for egraph_env, require_env in ((None, None), ("rust", None), (None, "1")):
+        if egraph_env is None:
+            monkeypatch.delenv("MARKAT_EGRAPH", raising=False)
+        else:
+            monkeypatch.setenv("MARKAT_EGRAPH", egraph_env)
+        if require_env is None:
+            monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
+        else:
+            monkeypatch.setenv("MARKAT_REQUIRE_RS", require_env)
+        with pytest.raises(RuntimeError, match="markat._egraph_rs is not installed"):
+            _rs_bridge.make_egraph()
 
 
 def test_adapter_add_existing_node_without_meta() -> None:
@@ -743,11 +794,12 @@ def test_adapter_extract_best_skips_self_loops_and_unresolved_children() -> None
     assert best[engine.find(parent)][0] == 2.0
 
 
-def test_make_egraph_defaults_to_python_without_backend(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_make_egraph_without_backend_raises(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_rs_bridge, "_rs", None)
     monkeypatch.delenv("MARKAT_EGRAPH", raising=False)
     monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
-    assert type(_rs_bridge.make_egraph()) is EGraph
+    with pytest.raises(RuntimeError, match="markat._egraph_rs is not installed"):
+        _rs_bridge.make_egraph()
 
 
 def test_adapter_generic_multiple_pairs_same_rule() -> None:
