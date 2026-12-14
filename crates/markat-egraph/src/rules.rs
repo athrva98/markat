@@ -2447,7 +2447,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
             let y = y?;
             let my = meta(eg, y);
             let cid_meta = meta(eg, cid);
-            if !(my.is_const && (my.scalar_val.is_none() || my.scalar_val.unwrap().abs() > 1e-12)) {
+            if !my.is_const || my.scalar_val.is_some_and(|v| v.abs() <= 1e-12) {
                 return None;
             }
             let mut recip_bounds = None;
@@ -2930,7 +2930,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
             {
                 return None;
             }
-            let weight_shape = ma.shape.clone().unwrap();
+            let weight_shape = ma.shape.clone()?;
             let apb = add_node(
                 eg,
                 "add",

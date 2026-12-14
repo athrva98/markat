@@ -318,9 +318,9 @@ jobs:
 
   cargo:
     needs: [policy, graph-pin-check]
-    name: cargo (format, clippy, test)
+    name: rust-ci (fmt, clippy, test, coverage)
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - name: Skip cargo checks for non-Rust PRs
         if: needs.policy.outputs.run_cargo != 'true'
@@ -328,28 +328,134 @@ jobs:
 
       - uses: actions/checkout@v4
         if: needs.policy.outputs.run_cargo == 'true'
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        if: needs.policy.outputs.run_cargo == 'true'
+        with:
+          python-version: "3.12"
 
       - uses: dtolnay/rust-toolchain@1.90.0
         if: needs.policy.outputs.run_cargo == 'true'
         with:
           components: rustfmt, clippy, llvm-tools-preview
 
+      - uses: taiki-e/install-action@cargo-llvm-cov
+        if: needs.policy.outputs.run_cargo == 'true'
+
+      - name: Install diff-cover
+        if: needs.policy.outputs.run_cargo == 'true'
+        run: python -m pip install diff-cover>=9.0.0
+
       - name: Format
         if: needs.policy.outputs.run_cargo == 'true'
         run: cargo fmt --manifest-path crates/markat-egraph/Cargo.toml --all -- --check
 
-      - name: Clippy
+      - name: Strict Clippy (production lib panic-free + all-targets warnings)
         if: needs.policy.outputs.run_cargo == 'true'
-        run: >-
-          cargo clippy
-          --manifest-path crates/markat-egraph/Cargo.toml
-          --all-targets
-          --features extension-module
-          -- -D warnings
+        run: |
+          cargo clippy \
+            --manifest-path crates/markat-egraph/Cargo.toml \
+            --lib \
+            --features extension-module \
+            -- -D warnings \
+            -D clippy::unwrap_used \
+            -D clippy::expect_used \
+            -D clippy::panic \
+            -D clippy::todo \
+            -D clippy::unimplemented \
+            -D clippy::dbg_macro
+          cargo clippy \
+            --manifest-path crates/markat-egraph/Cargo.toml \
+            --all-targets \
+            --features extension-module \
+            -- -D warnings
 
-      - name: Test
+      - name: Rust tests with 95% line & region coverage floor
         if: needs.policy.outputs.run_cargo == 'true'
-        run: cargo test --manifest-path crates/markat-egraph/Cargo.toml
+        run: |
+          cargo llvm-cov \
+            --manifest-path crates/markat-egraph/Cargo.toml \
+            --lcov --output-path rust-coverage.lcov \
+            --fail-under-lines 95 \
+            --fail-under-regions 95
+          cargo llvm-cov report \
+            --manifest-path crates/markat-egraph/Cargo.toml \
+            --json --output-path rust-coverage.json
+
+      - name: Enforce Rust patch coverage (>= 95%)
+        if: needs.policy.outputs.run_cargo == 'true'
+        env:
+          BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || 'HEAD^' }}
+        run: |
+          sed -i "s|^SF:$PWD/|SF:|" rust-coverage.lcov
+          diff-cover rust-coverage.lcov --compare-branch "$BASE_REF" --fail-under=95
+
+      - name: Upload Rust coverage report
+        if: needs.policy.outputs.run_cargo == 'true' && always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-coverage
+          path: |
+            rust-coverage.json
+            rust-coverage.lcov
+          if-no-files-found: warn
+          retention-days: 30
+
+  coverage-ratchet:
+    needs: [policy, test, cargo]
+    name: coverage-ratchet
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Skip coverage ratchet when test or cargo was skipped
+        if: needs.policy.outputs.run_test != 'true' || needs.policy.outputs.run_cargo != 'true'
+        run: echo "Test or cargo skipped for this PR; passing coverage-ratchet."
+
+      - uses: actions/checkout@v4
+        if: needs.policy.outputs.run_test == 'true' && needs.policy.outputs.run_cargo == 'true'
+
+      - name: Check out base ref for trusted baseline and ratchet script
+        if: needs.policy.outputs.run_test == 'true' && needs.policy.outputs.run_cargo == 'true' && github.event_name == 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.base_ref }}
+          path: .base-check
+
+      - uses: actions/setup-python@v5
+        if: needs.policy.outputs.run_test == 'true' && needs.policy.outputs.run_cargo == 'true'
+        with:
+          python-version: "3.12"
+
+      - uses: actions/download-artifact@v4
+        if: needs.policy.outputs.run_test == 'true' && needs.policy.outputs.run_cargo == 'true'
+        with:
+          name: coverage-ubuntu-latest-py3.12
+          path: _cov_artifacts/python
+
+      - uses: actions/download-artifact@v4
+        if: needs.policy.outputs.run_test == 'true' && needs.policy.outputs.run_cargo == 'true'
+        with:
+          name: rust-coverage
+          path: _cov_artifacts/rust
+
+      - name: Enforce monotonic Python & Rust coverage ratchet vs origin/main
+        if: needs.policy.outputs.run_test == 'true' && needs.policy.outputs.run_cargo == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f .base-check/scripts/coverage_ratchet.py ] && [ -f .base-check/coverage_baseline.json ]; then
+            RATCHET=".base-check/scripts/coverage_ratchet.py"
+            BASELINE=".base-check/coverage_baseline.json"
+          else
+            RATCHET="scripts/coverage_ratchet.py"
+            BASELINE="coverage_baseline.json"
+          fi
+          python "$RATCHET" \
+            --baseline "$BASELINE" \
+            --python-xml _cov_artifacts/python/coverage.xml \
+            --rust-json _cov_artifacts/rust/rust-coverage.json
 
       # Rust line-coverage gate (MKT-1408). Floor 73 is the measured
       # Rust-only baseline -- 73.08% total lines (4367/5976) over the

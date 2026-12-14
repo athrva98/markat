@@ -283,7 +283,9 @@ fn is_acyclic(island: &Island, selection: &[Option<usize>]) -> bool {
                 stack.pop();
                 continue;
             }
-            stack.last_mut().expect("stack is non-empty").1 = cursor + 1;
+            if let Some(top) = stack.last_mut() {
+                top.1 = cursor + 1;
+            }
             let child = children[cursor];
             if state[child] == 1 {
                 return false;
@@ -693,11 +695,11 @@ impl<'a> Search<'a> {
                 node_edges[n] = island.nodes[n]
                     .children
                     .iter()
-                    .map(|&d| {
-                        let pos = distinct_children
+                    .filter_map(|&d| {
+                        distinct_children
                             .binary_search(&d)
-                            .expect("child collected above");
-                        (d, base_eid + pos)
+                            .ok()
+                            .map(|pos| (d, base_eid + pos))
                     })
                     .collect();
             }
