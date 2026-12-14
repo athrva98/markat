@@ -447,8 +447,31 @@ def _fake_extract_dag(
     return (list(selection), "exact", True, total, total, total, 1)
 
 
+def _fake_price_enodes(
+    classes: list,
+    nodes: list,
+    bindings: list,
+    work_scale: float,
+    op_tiebreak: float,
+    const_op_cost: float,
+) -> list[float]:
+    """Native ``price_enodes`` stand-in: every candidate costs exactly 1.0.
+
+    The real extension prices the standard model in Rust (``cost.rs``);
+    this stand-in keeps the adapter's native batch path exercisable
+    without the compiled module. Any selection priced through it totals
+    one unit per materialised e-node, which the tests pin.
+    """
+    _ = (classes, bindings, work_scale, op_tiebreak, const_op_cost)
+    return [1.0] * len(nodes)
+
+
 def _fake_module() -> types.SimpleNamespace:
-    return types.SimpleNamespace(RustEGraph=_FakeRustEGraph, extract_dag=_fake_extract_dag)
+    return types.SimpleNamespace(
+        RustEGraph=_FakeRustEGraph,
+        extract_dag=_fake_extract_dag,
+        price_enodes=_fake_price_enodes,
+    )
 
 
 def _engine() -> EGraphEngine:
@@ -837,3 +860,216 @@ def test_make_egraph_without_backend_raises(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
     with pytest.raises(RuntimeError, match="markat._egraph_rs is not installed"):
         _rs_bridge.make_egraph()
+
+
+def _standard_fn(bindings: Any = None) -> Any:
+    from markat.cost_model import RooflineCostModel
+    from markat.egraph.pass_runner import _make_enode_cost_fn
+
+    return _make_enode_cost_fn(RooflineCostModel(), bindings)
+
+
+def _unmarked(fn: Any) -> Any:
+    """The same standard pricing with its native marker removed."""
+
+    def wrapper(enode: ENode, graph: Any) -> float:
+        return fn(enode, graph)
+
+    return wrapper
+
+
+def test_adapter_extract_prices_standard_model_natively() -> None:
+    """A marked standard fn prices through the backend batch, not Python.
+
+    The fake backend prices every candidate at 1.0, so the extracted total
+    is exactly the materialised e-node count — a total Python standard
+    pricing of this graph (a 4x4 matmul) cannot produce.
+    """
+    engine = _engine()
+    x = _leaf(engine, "x", (4, 4))
+    root = engine.add(ENode("matmul", (x, x)), ClassMeta(shape=(4, 4), dtype=torch.float32))
+    engine.rebuild()
+    fn = _standard_fn({})
+    assert getattr(fn, "_markat_cost_params", None) is not None
+    entries = engine.extract_best(fn, roots=[root])
+    assert entries[engine.find(root)][1].op == "matmul"
+    assert entries[engine.find(root)][0] == float(len(entries)) == 2.0
+    # The Python oracle prices the same selection differently.
+    python_entries = engine.extract_best(_unmarked(fn), roots=[root])
+    assert python_entries[engine.find(root)][0] != entries[engine.find(root)][0]
+
+
+def test_adapter_extract_backend_decline_falls_back_to_python_pricing() -> None:
+    """A native pricing decline re-prices the island in Python, identically."""
+
+    def declining(*args: Any) -> Any:
+        raise ValueError("native pricing fallback: test decline")
+
+    module = types.SimpleNamespace(
+        RustEGraph=_FakeRustEGraph,
+        extract_dag=_fake_extract_dag,
+        price_enodes=declining,
+    )
+    engine = EGraphEngine(module)
+    x = _leaf(engine, "x", (4, 4))
+    root = engine.add(ENode("matmul", (x, x)), ClassMeta(shape=(4, 4), dtype=torch.float32))
+    engine.rebuild()
+    fn = _standard_fn({})
+    native = engine.extract_best(fn, roots=[root])
+    python_priced = engine.extract_best(_unmarked(fn), roots=[root])
+    assert native == python_priced
+
+
+def test_adapter_extract_backend_without_price_enodes_uses_python_pricing() -> None:
+    """An older extension without ``price_enodes`` keeps Python pricing."""
+    module = types.SimpleNamespace(RustEGraph=_FakeRustEGraph, extract_dag=_fake_extract_dag)
+    engine = EGraphEngine(module)
+    x = _leaf(engine, "x", (4, 4))
+    root = engine.add(ENode("matmul", (x, x)), ClassMeta(shape=(4, 4), dtype=torch.float32))
+    engine.rebuild()
+    fn = _standard_fn({})
+    assert engine.extract_best(fn, roots=[root]) == engine.extract_best(
+        _unmarked(fn), roots=[root]
+    )
+
+
+def test_adapter_extract_backend_pricing_error_propagates() -> None:
+    """A non-decline backend ValueError is a bug signal, not a fallback."""
+
+    def broken(*args: Any) -> Any:
+        raise ValueError("descriptor boom")
+
+    module = types.SimpleNamespace(
+        RustEGraph=_FakeRustEGraph,
+        extract_dag=_fake_extract_dag,
+        price_enodes=broken,
+    )
+    engine = EGraphEngine(module)
+    x = _leaf(engine, "x", (4, 4))
+    root = engine.add(ENode("matmul", (x, x)), ClassMeta(shape=(4, 4), dtype=torch.float32))
+    engine.rebuild()
+    with pytest.raises(ValueError, match="descriptor boom"):
+        engine.extract_best(_standard_fn({}), roots=[root])
+
+
+def test_adapter_extract_native_encoding_exotic_metas() -> None:
+    """Exotic dims/dtypes/attrs encode exactly and price through the fake.
+
+    Covers the encoder branches the production shapes rarely reach:
+    sympy symbols/expressions/constants, SymDim and string/float/None
+    extents, a mirror-string dtype, and every attribute tag. With the
+    unit-pricing fake backend the extracted total is the node count.
+    """
+    import sympy
+
+    from markat.egraph.slots import SymDim
+
+    engine = _engine()
+    B = sympy.Symbol("B")
+    exotic_shapes = [
+        (B, 8),
+        (2 * B, 8),
+        (sympy.Integer(7), 8),
+        (sympy.Float(2.5), 8),
+        (sympy.pi, 8),
+        (sympy.oo, 8),
+        (sympy.floor(B / 2), 8),
+        (SymDim(2, (("B", 1),)), 8),
+        ("B", 8),
+        (3.7, 8),
+        (None, 8),
+    ]
+    leaves = []
+    for index, shape in enumerate(exotic_shapes):
+        leaves.append(
+            engine.add(
+                ENode("leaf", (), (f"x{index}",)),
+                ClassMeta(shape=shape, dtype=torch.float32),
+            )
+        )
+    string_dtype_leaf = engine.add(
+        ENode("leaf", (), ("strdt",)),
+        ClassMeta(shape=(8,), dtype="torch.float64"),  # type: ignore[arg-type]
+    )
+    no_dtype_leaf = engine.add(ENode("leaf", (), ("nodt",)), ClassMeta(shape=(8,)))
+    weird = engine.add(
+        ENode(
+            "frobnicate",
+            (*leaves, string_dtype_leaf),
+            (True, 1.5, "s", (1, 2), SymDim(2, (("B", 1),)), object()),
+        ),
+        ClassMeta(shape=(8,), dtype=torch.float32),
+    )
+    root = engine.add(ENode("add", (weird, no_dtype_leaf)), ClassMeta(shape=(8,)))
+    engine.rebuild()
+    fn = _standard_fn({})  # B unbound: floor extent encodes as the 64 default
+    entries = engine.extract_best(fn, roots=[root])
+    assert entries[engine.find(root)][0] == float(len(entries))
+
+
+def test_adapter_extract_native_encoding_declines_fall_back() -> None:
+    """Unencodable extents decline the batch; Python pricing then applies.
+
+    Each graph below must extract byte-identically through the marked
+    (native-attempting) path and the unmarked (pure Python) path.
+    """
+    import sympy
+
+    B = sympy.Symbol("B")
+    scenarios: list[tuple[Any, Any]] = [
+        # Bound non-monomial extent.
+        ((sympy.floor(B / 2), 8), {"B": 8}),
+        # Bool extent.
+        ((True, 8), {}),
+        # Out-of-i64 concrete extent.
+        ((2**70, 8), {}),
+        # Out-of-i64 monomial coefficient.
+        (((2**70) * B, 8), {"B": 2}),
+        # Out-of-i64 binding value.
+        ((B, 8), {"B": 2**70}),
+        # Out-of-i64 constant sympy extent.
+        ((sympy.Float(1e30), 8), {}),
+        # Out-of-i64 float extent through the general int() path.
+        ((1e30, 8), {}),
+    ]
+    for shape, bindings in scenarios:
+        engine = _engine()
+        x = engine.add(
+            ENode("leaf", (), ("x",)),
+            ClassMeta(shape=shape, dtype=torch.float32),
+        )
+        root = engine.add(ENode("neg", (x,)), ClassMeta(shape=(8,), dtype=torch.float32))
+        engine.rebuild()
+        fn = _standard_fn(bindings)
+        assert engine.extract_best(fn, roots=[root]) == engine.extract_best(
+            _unmarked(fn), roots=[root]
+        ), shape
+
+    # An int-subclass extent outside i64 (not the exact-int fast path)
+    # declines in the per-dimension encoder.
+    class _HugeInt(int):
+        pass
+
+    engine = _engine()
+    x = engine.add(
+        ENode("leaf", (), ("x",)),
+        ClassMeta(shape=(_HugeInt(2**70), 8), dtype=torch.float32),
+    )
+    root = engine.add(ENode("neg", (x,)), ClassMeta(shape=(8,), dtype=torch.float32))
+    fn = _standard_fn({})
+    assert engine.extract_best(fn, roots=[root]) == engine.extract_best(
+        _unmarked(fn), roots=[root]
+    )
+
+    # An out-of-i64 attribute declines the batch the same way.
+    engine = _engine()
+    x = _leaf(engine, "x", (8,))
+    root = engine.add(
+        ENode("frobnicate", (x,), (2**70,)),
+        ClassMeta(shape=(8,), dtype=torch.float32),
+    )
+    engine.rebuild()
+    fn = _standard_fn({})
+    assert engine.extract_best(fn, roots=[root]) == engine.extract_best(
+        _unmarked(fn), roots=[root]
+    )
