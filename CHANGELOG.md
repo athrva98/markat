@@ -6,6 +6,30 @@ All notable changes to Markat are documented here. This project follows
 
 ## [Unreleased]
 
+### Changed
+- MKT-1396 (owner-directed 2026-12-13, "no CI, proof txt"): the
+  self-hosted `smolvla-gate` job is removed from `.github/workflows/ci.yml`
+  entirely -- nothing GPU-related runs automatically from GitHub, on any
+  runner. GPU verification is now manual proof evidence, auto-parsed in
+  CI: `scripts/real_model_gate.py --proof-out PATH` writes a deterministic
+  proof text (header with git SHA, versions, GPU/compute capability,
+  profile and SQNR floor; per-cell PASS/FAIL, SQNR, ScatterND, fusion and
+  e-graph census lines; `cells passed: X/Y` and `exit_code=N`), which
+  contributors paste under `## GPU Proof` in the PR body. The new
+  `gpu-proof-check` job (ubuntu-latest) fails fast before test/cargo/
+  wheels run when a GPU-affecting PR (egraph, quantization, loop
+  hoister, exporter, structure, calibration, simplifier, gate/parser
+  scripts, `ci.yml`) carries no valid proof bound to its head SHA.
+  Scope comes from the PR file list via the GitHub API with no PR-head
+  checkout, and `scripts/parse_gpu_proof.py` (stdlib only) is executed
+  from the BASE ref checkout, never the PR head, so a PR cannot weaken
+  its own gate. Push/workflow_dispatch pass the check (proofs bind to
+  PR head SHAs); there is deliberately no `workflow_dispatch` GPU job.
+  Gate assertions, matrix and exit codes are unchanged. See
+  `docs/gpu-proof.md`. The `markat-gpu` runner is deregistered
+  orchestrator-side after this lands and the in-flight `main` run
+  finishes; it is not deregistered by this PR.
+
 ### Fixed
 - MKT-1395: the self-hosted `smolvla-gate` CI job now runs only on trusted
   code. The job checks out the PR head and runs `pip install -e .` (build

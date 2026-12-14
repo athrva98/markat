@@ -369,3 +369,160 @@ def test_checkpoint_revision_is_pinned():
     assert gate.CHECKPOINT_REVISION == "5e8d12a6e2975b0e5e5fce7c8caf47c371d257b6"
     assert gate.revision_for_model(gate.DEFAULT_MODEL) == gate.CHECKPOINT_REVISION
     assert gate.revision_for_model("some/other-checkpoint") is None
+
+
+# --- MKT-1396 GPU proof text (--proof-out) ---------------------------------
+
+_PROOF_SHA = "0123456789abcdef0123456789abcdef01234567"
+
+
+def _proof_results(specs):
+    """Evaluate synthetic cells at floor 40.0 dB from (label, overrides) specs."""
+    results = []
+    for label, overrides in specs:
+        raw = _passing_raw(40.0)
+        raw.update(overrides)
+        results.append(gate.evaluate_cell(label, raw, 40.0))
+    return results
+
+
+def _format_proof(results, exit_code, **header):
+    defaults = {
+        "git_sha": _PROOF_SHA,
+        "model": gate.DEFAULT_MODEL,
+        "checkpoint_revision": gate.CHECKPOINT_REVISION,
+        "profile": "tensorrt_thor",
+        "device": "CUDA",
+        "gpu_name": "NVIDIA GeForce RTX 5060 Laptop GPU",
+        "compute_capability": "12.0",
+        "python_version": "3.12.7",
+        "torch_version": "2.11.0+cu128",
+        "onnxruntime_version": "1.23.2",
+        "sqnr_floor_db": 40.0,
+    }
+    defaults.update(header)
+    return gate.format_proof(results, exit_code, **defaults)
+
+
+def test_proof_format_exact_text_pass_cuda():
+    results = _proof_results([("baseline_noquant", {}), ("fp16", {})])
+    expected = (
+        "markat-gpu-proof/v1\n"
+        "git_sha: 0123456789abcdef0123456789abcdef01234567\n"
+        "model: lerobot/smolvla_base\n"
+        "checkpoint_revision: 5e8d12a6e2975b0e5e5fce7c8caf47c371d257b6\n"
+        "profile: tensorrt_thor\n"
+        "device: CUDA\n"
+        "gpu_name: NVIDIA GeForce RTX 5060 Laptop GPU\n"
+        "compute_capability: 12.0\n"
+        "python_version: 3.12.7\n"
+        "torch_version: 2.11.0+cu128\n"
+        "onnxruntime_version: 1.23.2\n"
+        "sqnr_floor_db: 40.00\n"
+        "cell: baseline_noquant result: PASS sqnr_db=50.00 floor_db=40.00 "
+        "scatternd_step=0 scatternd_scene=0 fusion_events=92 "
+        "egraph_extractions=12 egraph_triggered_total=40 egraph_node_delta=25\n"
+        "cell: fp16 result: PASS sqnr_db=50.00 floor_db=40.00 "
+        "scatternd_step=0 scatternd_scene=0 fusion_events=92 "
+        "egraph_extractions=12 egraph_triggered_total=40 egraph_node_delta=25\n"
+        "cells passed: 2/2\n"
+        "exit_code=0\n"
+    )
+    assert _format_proof(results, 0) == expected
+    # Deterministic: formatting the same results again is byte-identical.
+    assert _format_proof(results, 0) == expected
+
+
+def test_proof_format_exact_text_fail_cpu():
+    results = _proof_results([("baseline_noquant", {"sqnr_db": 20.0})])
+    assert results[0]["passed"] is False
+    expected = (
+        "markat-gpu-proof/v1\n"
+        "git_sha: 0123456789abcdef0123456789abcdef01234567\n"
+        "model: lerobot/smolvla_base\n"
+        "checkpoint_revision: 5e8d12a6e2975b0e5e5fce7c8caf47c371d257b6\n"
+        "profile: tensorrt_thor\n"
+        "device: CPU\n"
+        "gpu_name: n/a\n"
+        "compute_capability: n/a\n"
+        "python_version: 3.12.7\n"
+        "torch_version: 2.11.0+cu128\n"
+        "onnxruntime_version: 1.23.2\n"
+        "sqnr_floor_db: 40.00\n"
+        "cell: baseline_noquant result: FAIL sqnr_db=20.00 floor_db=40.00 "
+        "scatternd_step=0 scatternd_scene=0 fusion_events=92 "
+        "egraph_extractions=12 egraph_triggered_total=40 egraph_node_delta=25\n"
+        "cells passed: 0/1\n"
+        "exit_code=1\n"
+    )
+    text = _format_proof(
+        results,
+        1,
+        device="CPU",
+        gpu_name="n/a",
+        compute_capability=None,
+    )
+    assert text == expected
+
+
+def test_proof_format_empty_results_boundary():
+    text = _format_proof([], 1)
+    assert text.endswith("cells passed: 0/0\nexit_code=1\n")
+    assert "cell:" not in text
+
+
+def test_proof_git_sha_resolution_precedence():
+    # git output wins; env is the fallback; neither means unknown.
+    assert gate._git_sha_from("  abc123  ", "envsha") == "abc123"
+    assert gate._git_sha_from(None, "envsha") == "envsha"
+    assert gate._git_sha_from("  ", "envsha") == "envsha"
+    assert gate._git_sha_from(None, None) == "unknown"
+    assert gate._git_sha_from("", "") == "unknown"
+
+
+def test_proof_device_info_cpu_branch():
+    assert gate._proof_device_info("cpu") == ("CPU", "n/a", None)
+
+
+def test_proof_onnxruntime_version_matches_installed():
+    import onnxruntime as ort
+
+    assert gate._onnxruntime_proof_version() == ort.__version__
+
+
+def test_write_proof_writes_cpu_proof_file(tmp_path):
+    results = _proof_results([("baseline_noquant", {})])
+    path = tmp_path / "nested" / "proof.txt"
+    written = gate.write_proof(
+        path,
+        results,
+        0,
+        model=gate.DEFAULT_MODEL,
+        profile_name="tensorrt_thor",
+        sqnr_floor_db=40.0,
+        device="cpu",
+    )
+    assert written is True
+    text = path.read_text(encoding="utf-8")
+    assert text.startswith("markat-gpu-proof/v1\n")
+    assert f"git_sha: {gate._probe_git_sha()}\n" in text
+    assert "device: CPU\n" in text
+    assert "cells passed: 1/1\n" in text
+    assert text.endswith("exit_code=0\n")
+
+
+def test_write_proof_oserror_warns_and_returns_false(tmp_path, capsys):
+    blocker = tmp_path / "blocker"
+    blocker.write_text("not a directory", encoding="utf-8")
+    results = _proof_results([("baseline_noquant", {})])
+    written = gate.write_proof(
+        blocker / "proof.txt",
+        results,
+        0,
+        model=gate.DEFAULT_MODEL,
+        profile_name="tensorrt_thor",
+        sqnr_floor_db=40.0,
+        device="cpu",
+    )
+    assert written is False
+    assert "WARNING: could not write GPU proof" in capsys.readouterr().out

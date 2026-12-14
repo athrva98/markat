@@ -56,6 +56,16 @@ Python 3.10+ and PyTorch 2.2+ are required. ONNX Runtime is used by the export p
 
 The repository merge policy in [AGENTS.md](AGENTS.md) describes the exact conditions under which a pull request can be merged.
 
+## GPU proof (manual gate evidence)
+
+No GPU gate runs automatically in CI. If your PR touches a GPU-affecting path (e-graph, quantization, loop hoister, exporter, structure, calibration, simplifier, the gate or parser scripts, or `ci.yml`), run the real-model gate on your own GPU machine and paste the proof into the PR body:
+
+```shell
+python scripts/real_model_gate.py --model lerobot/smolvla_base --strict --proof-out proof.txt
+```
+
+Paste the full contents of `proof.txt` under a `## GPU Proof` heading in a fenced `text` block. The `gpu-proof-check` CI job parses it (from the base ref, never your head) and fails fast -- before the test jobs run -- if it is absent, invalid, or bound to a different commit SHA than your PR head. See [docs/gpu-proof.md](docs/gpu-proof.md) for the full rules, and regenerate the proof after every further commit.
+
 ## Licensing of contributions
 
 Markat is licensed under the Apache License, Version 2.0. By submitting a contribution, you agree that it is provided under the terms of that license, consistent with Section 5 of the license. No separate contributor license agreement is required.
