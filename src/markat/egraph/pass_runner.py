@@ -31,13 +31,15 @@ from markat.cost_model import (
 )
 from markat.egraph._rs_bridge import make_egraph
 from markat.egraph.core import ClassMeta, EGraph, ENode
-from markat.egraph.rules import (
+from markat.egraph.rules import build_standard_rules
+from markat.egraph.slots import (
     PLAIN_SLICE,
     PRUNABLE_SLICE,
-    build_standard_rules,
+    Layout,
+    SymDim,
+    concrete_shape,
     static_slice_bounds,
 )
-from markat.egraph.slots import Layout, SymDim, concrete_shape
 from markat.frontend.metadata import propagate_metadata, resolve_attr
 from markat.ir.ops_registry import lookup_op
 from markat.report import RewriteEvent

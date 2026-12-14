@@ -174,6 +174,9 @@ pub struct Solution {
     pub bound: f64,
     /// Cost of the deterministic greedy fallback, for gap reporting.
     pub greedy_total: f64,
+    /// Number of branch-and-bound expansions the search used; ``0`` on the
+    /// tree and oversize-greedy paths, which never enter the search.
+    pub expansions: usize,
 }
 
 impl Island {
@@ -1276,6 +1279,7 @@ fn solve_island_components(
             total: 0.0,
             bound: 0.0,
             greedy_total: 0.0,
+            expansions: 0,
         };
     }
     let groups = components(island);
@@ -1288,6 +1292,7 @@ fn solve_island_components(
     let mut total = 0.0;
     let mut bound = 0.0;
     let mut greedy_total = 0.0;
+    let mut expansions = 0usize;
     for classes in &groups {
         let (sub, origin) = sub_island(island, classes);
         if sub.roots.is_empty() {
@@ -1303,6 +1308,7 @@ fn solve_island_components(
         total += solution.total;
         bound += solution.bound;
         greedy_total += solution.greedy_total;
+        expansions += solution.expansions;
         exact = exact && solution.exact;
         match solution.mode {
             Mode::Greedy => mode = Mode::Greedy,
@@ -1317,6 +1323,7 @@ fn solve_island_components(
         total,
         bound,
         greedy_total,
+        expansions,
     }
 }
 
@@ -1329,6 +1336,7 @@ fn solve_single(island: &Island, max_exact_nodes: usize, max_expansions: usize) 
             total: 0.0,
             bound: 0.0,
             greedy_total: 0.0,
+            expansions: 0,
         };
     }
     let nodes_of = island.nodes_of();
@@ -1360,6 +1368,7 @@ fn solve_single(island: &Island, max_exact_nodes: usize, max_expansions: usize) 
             total: tree_total,
             bound: tree_total,
             greedy_total: tree_total,
+            expansions: 0,
         };
     }
     if island.nodes.len() > max_exact_nodes {
@@ -1380,6 +1389,7 @@ fn solve_single(island: &Island, max_exact_nodes: usize, max_expansions: usize) 
             total: greedy_total,
             bound: root_bound,
             greedy_total,
+            expansions: 0,
         };
     }
     let (incumbent, incumbent_total) = if greedy_total < tree_total - TIE_EPS {
@@ -1407,6 +1417,7 @@ fn solve_single(island: &Island, max_exact_nodes: usize, max_expansions: usize) 
             total: incumbent_total,
             bound: search.root_bound,
             greedy_total,
+            expansions: search.expansions,
         };
     }
     let selection = project(island, &search.best_selection);
@@ -1417,6 +1428,7 @@ fn solve_single(island: &Island, max_exact_nodes: usize, max_expansions: usize) 
         total: search.best_total,
         bound: search.root_bound,
         greedy_total,
+        expansions: search.expansions,
     }
 }
 

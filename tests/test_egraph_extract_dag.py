@@ -518,7 +518,7 @@ def _rust_solve(
     island: Island,
     max_exact_nodes: int,
     max_expansions: int = MAX_EXACT_EXPANSIONS,
-) -> tuple[list[int | None], str, bool, float, float, float]:
+) -> tuple[list[int | None], str, bool, float, float, float, int]:
     """Run the native solver directly on an island built by the reference."""
     module = _rs_bridge._rs
     assert module is not None
@@ -545,7 +545,7 @@ def test_random_cyclic_islands_agree_across_engines(seed: int) -> None:
     assert reference.bound <= reference.total + 1e-12
     if not HAVE_RS:
         return
-    selection, mode, exact, total, bound, greedy_total = _rust_solve(
+    selection, mode, exact, total, bound, greedy_total, expansions = _rust_solve(
         island, 10**6
     )
     assert tuple(selection) == reference.selection
@@ -554,6 +554,7 @@ def test_random_cyclic_islands_agree_across_engines(seed: int) -> None:
     assert total == pytest.approx(reference.total, abs=1e-12)
     assert bound == pytest.approx(reference.bound, abs=1e-12)
     assert greedy_total == pytest.approx(reference.greedy_total, abs=1e-12)
+    assert expansions == reference.expansions
 
 
 @pytest.mark.parametrize("seed", range(40))
@@ -563,13 +564,14 @@ def test_random_islands_agree_on_the_greedy_fallback(seed: int) -> None:
     reference = solve_island(island, max_exact_nodes=0)
     if not HAVE_RS:
         return
-    selection, mode, exact, total, bound, greedy_total = _rust_solve(island, 0)
+    selection, mode, exact, total, bound, greedy_total, expansions = _rust_solve(island, 0)
     assert tuple(selection) == reference.selection
     assert mode == reference.mode
     assert exact is reference.exact
     assert total == pytest.approx(reference.total, abs=1e-12)
     assert bound == pytest.approx(reference.bound, abs=1e-12)
     assert greedy_total == pytest.approx(reference.greedy_total, abs=1e-12)
+    assert expansions == reference.expansions
 
 
 def test_greedy_fallback_is_deterministic_and_reports_its_gap() -> None:
@@ -771,11 +773,12 @@ def test_chained_islands_under_five_hundred_nodes_solve_exact(
     expected_total = float(layers * (1000.0 + fanout * 10.0 + (fanout - 1) * 1.0))
 
     if engine == "rust":
-        selection, mode, exact, total, bound, greedy_total = _rust_solve(
+        selection, mode, exact, total, bound, greedy_total, expansions = _rust_solve(
             island, MAX_EXACT_NODES
         )
         ref = solve_island(island)
         assert tuple(selection) == ref.selection
+        assert expansions == ref.expansions == 1
     else:
         solution = solve_island(island)
         mode = solution.mode
@@ -844,7 +847,7 @@ def test_fano_island_with_exhausted_budget_reports_greedy_not_exact(engine: str)
     island = _island_from_nodes(next_cls, nodes, (prev_root,))
 
     if engine == "rust":
-        _selection, mode, exact, total, _bound, _greedy = _rust_solve(
+        _selection, mode, exact, total, _bound, _greedy, _expansions = _rust_solve(
             island, MAX_EXACT_NODES, 1
         )
     else:
@@ -884,10 +887,11 @@ def test_disjoint_chained_or_branches_solve_exact_via_lagrangian_bound(
     assert ref.bound <= ref.total + 1e-12
 
     if engine == "rust":
-        selection, mode, exact, total, bound, _ = _rust_solve(
+        selection, mode, exact, total, bound, _, expansions = _rust_solve(
             island, MAX_EXACT_NODES
         )
         assert tuple(selection) == ref.selection
+        assert expansions == ref.expansions
         assert mode == "exact"
         assert exact is True
         assert total == pytest.approx(ref.total, abs=1e-12)
@@ -941,10 +945,11 @@ def test_partial_sharing_chained_island_redistributes_multipliers(
     assert ref.bound == pytest.approx(expected, abs=1e-9)
 
     if engine == "rust":
-        selection, mode, exact, total, bound, _ = _rust_solve(
+        selection, mode, exact, total, bound, _, expansions = _rust_solve(
             island, MAX_EXACT_NODES
         )
         assert tuple(selection) == ref.selection
+        assert expansions == ref.expansions
         assert mode == "exact"
         assert exact is True
         assert total == pytest.approx(expected, abs=1e-12)
@@ -1007,10 +1012,11 @@ def test_fano_steiner_integrality_gap_island_and_boundary_costs(
     assert ref.bound <= ref.total
 
     if engine == "rust":
-        selection, mode, exact, total, bound, _ = _rust_solve(
+        selection, mode, exact, total, bound, _, expansions = _rust_solve(
             island, MAX_EXACT_NODES
         )
         assert tuple(selection) == ref.selection
+        assert expansions == ref.expansions
         assert mode == "exact"
         assert exact is True
         assert total == pytest.approx(ref.total, abs=1e-12)
@@ -1278,18 +1284,19 @@ def test_root_without_a_candidate_contributes_nothing(engine: str) -> None:
     """A root with no resolvable derivation is not materialised, cost stays 0."""
     island = _island_from_nodes(2, [(0, 1.0, ())], (1,))
     if engine == "rust":
-        selection, mode, exact, total, bound, greedy_total = _rust_solve(
+        selection, mode, exact, total, bound, greedy_total, expansions = _rust_solve(
             island, MAX_EXACT_NODES
         )
     else:
         solution = solve_island(island)
-        selection, mode, exact, total, bound, greedy_total = (
+        selection, mode, exact, total, bound, greedy_total, expansions = (
             list(solution.selection),
             solution.mode,
             solution.exact,
             solution.total,
             solution.bound,
             solution.greedy_total,
+            solution.expansions,
         )
     assert selection == [None, None]
     assert mode == "tree"
@@ -1297,6 +1304,7 @@ def test_root_without_a_candidate_contributes_nothing(engine: str) -> None:
     assert total == 0.0
     assert bound == 0.0
     assert greedy_total == 0.0
+    assert expansions == 0
 
 
 def test_components_aggregate_modes() -> None:
@@ -1544,9 +1552,10 @@ def test_root_relaxation_runs_before_any_fallback(engine: str) -> None:
     expected_total = 24 * (1000.0 + 3 * 10.0 + 2.0)
 
     if engine == "rust":
-        selection, mode, exact, total, bound, _greedy = _rust_solve(
+        selection, mode, exact, total, bound, _greedy, expansions = _rust_solve(
             island, MAX_EXACT_NODES, 1
         )
+        assert expansions == 1
         assert mode == "exact"
         assert exact is True
         assert total == pytest.approx(expected_total, abs=1e-12)
@@ -1570,7 +1579,7 @@ def test_zero_expansion_budget_still_falls_back_to_greedy_immediately(engine: st
     expected_total = 24 * (1000.0 + 3 * 10.0 + 2.0)
 
     if engine == "rust":
-        _selection, mode, exact, total, _bound, _greedy = _rust_solve(
+        _selection, mode, exact, total, _bound, _greedy, _expansions = _rust_solve(
             island, MAX_EXACT_NODES, 0
         )
         assert mode == "greedy"
