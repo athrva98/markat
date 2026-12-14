@@ -354,15 +354,15 @@ def test_egraph_parity_record_structure_for_baseline_cell():
         "distinct_rule_count": 1,
         "node_delta": 4,
     }
-    rust_record = gate.egraph_parity_record(census, "rust", True)
+    rust_record = gate.egraph_parity_record(census, True)
     assert rust_record["is_baseline_cell"] is True
     assert rust_record["rust"] == census
     assert rust_record["python"] is None
-    assert "post-#316 measurement slice" in rust_record["status"]
+    assert "rust-only" in rust_record["status"]
 
-    python_record = gate.egraph_parity_record(census, "python", True)
-    assert python_record["python"] == census
-    assert python_record["rust"] is None
+    non_baseline_record = gate.egraph_parity_record(census, False)
+    assert non_baseline_record["is_baseline_cell"] is False
+    assert non_baseline_record["rust"] == census
 
 
 def test_checkpoint_revision_is_pinned():

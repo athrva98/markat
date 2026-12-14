@@ -224,22 +224,19 @@ def test_gates_run_the_ci_identical_sequence(tmp_path: Path, monkeypatch) -> Non
     )
 
     assert code == 0
-    assert len(calls) == 4
+    assert len(calls) == 3
     argv1, env1, cwd1 = calls[0]
     assert argv1[:3] == ["python-x", "-m", "pytest"]
     for flag in ("-q", "--cov=markat", "--cov-branch", "--cov-report=xml"):
         assert flag in argv1
+    assert "--cov-append" not in argv1
     assert env1["MARKAT_REQUIRE_RS"] == "1"
     assert "MARKAT_EGRAPH" not in env1
-    argv2, env2, _ = calls[1]
-    assert "--cov-append" in argv2
-    assert env2["MARKAT_EGRAPH"] == "python"
-    assert "MARKAT_REQUIRE_RS" not in env2
+    argv2, _env2, _ = calls[1]
+    assert argv2[1].endswith("policy_check.py")
+    assert argv2[2:] == ["--base-ref", "origin/main"]
     argv3, _env3, _ = calls[2]
-    assert argv3[1].endswith("policy_check.py")
-    assert argv3[2:] == ["--base-ref", "origin/main"]
-    argv4, _env4, _ = calls[3]
-    assert argv4 == [
+    assert argv3 == [
         "diff-cover",
         "coverage.xml",
         "--compare-branch",
@@ -268,7 +265,7 @@ def test_gates_name_the_failing_command(tmp_path: Path, capsys) -> None:
     assert "FAIL: gate failed: python scripts/policy_check.py" in output
     assert "exit 1" in output
     # Fail-fast: diff_cover never ran after the policy gate failed.
-    assert len(ran) == 3
+    assert len(ran) == 2
 
 
 def test_gates_report_the_first_failure(tmp_path: Path) -> None:

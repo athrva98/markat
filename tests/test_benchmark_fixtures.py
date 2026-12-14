@@ -140,13 +140,8 @@ def _record(
 
 
 def _engine_name() -> str:
-    """Name the e-graph engine the pipeline selected (mirrors ``make_egraph``)."""
-    requested = _rs_bridge.requested_engine()
-    if requested == "python":
-        return "python"
-    if requested == "rust" or _rs_bridge.require_rust_extension():
-        return "rust"
-    return "rust" if _rs_bridge.rust_extension_available() else "python"
+    """Name the e-graph engine the pipeline selected (always Rust now)."""
+    return "rust"
 
 
 def _provenance() -> dict:
