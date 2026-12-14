@@ -43,6 +43,14 @@
 //! `RooflineCostModel.matmul_flops`; the bridge only marks a cost function
 //! as standard when the model class is exactly `RooflineCostModel`, so a
 //! subclass overriding `matmul_flops` keeps Python pricing.
+//!
+//! MKT-1382 epilogue terms: when the context carries a target profile's
+//! declarations, a consumer e-node is rebated the declared intermediate
+//! copies for each child class whose candidate ops are all declared
+//! producers and which has exactly one consumer owner, and a contraction
+//! is charged the declared reformat copies for each child class whose
+//! candidates are all layout materialisers. Eligibility is a class-edge
+//! property folded into the consumer cost, exactly like the Python twin.
 
 use std::collections::HashMap;
 
@@ -88,6 +96,14 @@ pub struct CostClass {
     pub dtype_known: bool,
     /// Whether every representation in the class is compile-time constant.
     pub is_const: bool,
+    /// Sorted candidate op names of this class (MKT-1382 epilogue
+    /// eligibility). Empty when the descriptor predates the summary fields,
+    /// which disables every epilogue/reformat term for the edge.
+    pub candidate_ops: Vec<String>,
+    /// Number of distinct consumer owner classes referencing this class in
+    /// the graph (MKT-1382): the epilogue rebate requires exactly one, so
+    /// the intermediate is never shared with another materialised consumer.
+    pub consumer_owners: usize,
 }
 
 /// One candidate e-node to price: op, argument class indices, attributes.
@@ -112,10 +128,24 @@ pub struct CostContext {
     pub op_tiebreak: f64,
     /// Cost of an op whose arguments are all compile-time constants (1e-7).
     pub const_op_cost: f64,
+    /// Producer ops the target fuses into an epilogue (MKT-1382).
+    pub epilogue_producers: Vec<String>,
+    /// Consumer ops that can absorb a declared producer (MKT-1382).
+    pub epilogue_consumers: Vec<String>,
+    /// Intermediate-tensor copies rebated per eligible epilogue edge.
+    pub epilogue_rebate_copies: f64,
+    /// Layout-materialiser ops forcing a reformat copy (MKT-1382).
+    pub reformat_producers: Vec<String>,
+    /// Contraction ops charged per reformat edge (MKT-1382).
+    pub reformat_consumers: Vec<String>,
+    /// Tensor copies charged per eligible reformat edge.
+    pub reformat_edge_copies: f64,
 }
 
 impl CostContext {
-    /// Build a context from `(name, value)` binding pairs.
+    /// Build a context from `(name, value)` binding pairs. The epilogue /
+    /// reformat terms start disabled; [`CostContext::with_fusion`] enables
+    /// them from a target profile's declarations.
     pub fn new(
         bindings: Vec<(String, i64)>,
         work_scale: f64,
@@ -127,7 +157,34 @@ impl CostContext {
             work_scale,
             op_tiebreak,
             const_op_cost,
+            epilogue_producers: Vec::new(),
+            epilogue_consumers: Vec::new(),
+            epilogue_rebate_copies: 0.0,
+            reformat_producers: Vec::new(),
+            reformat_consumers: Vec::new(),
+            reformat_edge_copies: 0.0,
         }
+    }
+
+    /// Attach the MKT-1382 epilogue/reformat declarations from a target
+    /// profile (see `TargetBackendProfile` in `backends/profiles.py`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_fusion(
+        mut self,
+        epilogue_producers: Vec<String>,
+        epilogue_consumers: Vec<String>,
+        epilogue_rebate_copies: f64,
+        reformat_producers: Vec<String>,
+        reformat_consumers: Vec<String>,
+        reformat_edge_copies: f64,
+    ) -> Self {
+        self.epilogue_producers = epilogue_producers;
+        self.epilogue_consumers = epilogue_consumers;
+        self.epilogue_rebate_copies = epilogue_rebate_copies;
+        self.reformat_producers = reformat_producers;
+        self.reformat_consumers = reformat_consumers;
+        self.reformat_edge_copies = reformat_edge_copies;
+        self
     }
 }
 
@@ -800,6 +857,46 @@ fn price_one(node: &CostNode, classes: &[CostClass], ctx: &CostContext) -> Resul
         _ => {}
     }
 
+    // MKT-1382 pairwise epilogue terms, folded into this consumer's cost
+    // per distinct child class (see the module docs and the Python twin in
+    // `pass_runner._make_enode_cost_fn`). Arithmetic order mirrors the
+    // oracle: copies * numel * dtype bytes, distinct arguments in order.
+    let want_rebate =
+        ctx.epilogue_rebate_copies != 0.0 && ctx.epilogue_consumers.iter().any(|op| op == &node.op);
+    let want_reformat =
+        ctx.reformat_edge_copies != 0.0 && ctx.reformat_consumers.iter().any(|op| op == &node.op);
+    if want_rebate || want_reformat {
+        let mut seen: Vec<usize> = Vec::new();
+        for (position, &class_index) in node.args.iter().enumerate() {
+            if seen.contains(&class_index) {
+                continue;
+            }
+            seen.push(class_index);
+            let child = arg_classes[position];
+            if child.candidate_ops.is_empty() {
+                continue;
+            }
+            let child_numel = numel(&arg_shapes[position])? as f64;
+            if want_rebate
+                && child.consumer_owners == 1
+                && child
+                    .candidate_ops
+                    .iter()
+                    .all(|op| ctx.epilogue_producers.contains(op))
+            {
+                mem_bytes -= ctx.epilogue_rebate_copies * child_numel * dt;
+            }
+            if want_reformat
+                && child
+                    .candidate_ops
+                    .iter()
+                    .all(|op| ctx.reformat_producers.contains(op))
+            {
+                mem_bytes += ctx.reformat_edge_copies * child_numel * dt;
+            }
+        }
+    }
+
     Ok((flops + mem_bytes) * ctx.work_scale + ctx.op_tiebreak)
 }
 
@@ -839,6 +936,47 @@ mod tests {
             dtype_tag: dtype.map(str::to_string),
             dtype_known: dtype.is_some(),
             is_const,
+            candidate_ops: Vec::new(),
+            consumer_owners: 0,
+        }
+    }
+
+    fn fusion_ctx() -> CostContext {
+        ctx().with_fusion(
+            vec!["matmul".to_string(), "conv2d".to_string()],
+            vec![
+                "add".to_string(),
+                "relu".to_string(),
+                "gelu".to_string(),
+                "silu".to_string(),
+                "sigmoid".to_string(),
+                "sub".to_string(),
+            ],
+            2.0,
+            vec![
+                "layout".to_string(),
+                "permute".to_string(),
+                "transpose".to_string(),
+                "contiguous".to_string(),
+                "clone".to_string(),
+            ],
+            vec![
+                "matmul".to_string(),
+                "conv2d".to_string(),
+                "sdpa".to_string(),
+            ],
+            2.0,
+        )
+    }
+
+    fn summary_class(shape: &[i64], candidate_ops: &[&str], consumer_owners: usize) -> CostClass {
+        CostClass {
+            shape: Some(shape.iter().map(|v| CostDim::Int(*v)).collect()),
+            dtype_tag: Some("torch.float32".to_string()),
+            dtype_known: true,
+            is_const: false,
+            candidate_ops: candidate_ops.iter().map(|op| op.to_string()).collect(),
+            consumer_owners,
         }
     }
 
@@ -1220,5 +1358,88 @@ mod tests {
         assert!(int_value(&Attr::Tuple(vec![])).is_err());
         assert!(int_value(&Attr::Other("True".to_string())).is_err());
         assert!(int_value(&Attr::Float(f64::INFINITY.to_bits())).is_err());
+    }
+
+    #[test]
+    fn epilogue_rebate_on_eligible_and_ineligible_edges() {
+        let context = fusion_ctx();
+        // Producer class (4,16) with a single matmul candidate and one
+        // consumer owner: relu is rebated 2 copies of the intermediate.
+        let eligible = vec![
+            summary_class(&[4, 16], &["matmul"], 1),
+            class(ints(&[16]), Some("torch.float32"), false),
+        ];
+        let relu = node("relu", &[0], vec![]);
+        let legacy = price_nodes(std::slice::from_ref(&relu), &eligible, &ctx()).unwrap();
+        let rebated = price_nodes(std::slice::from_ref(&relu), &eligible, &context).unwrap();
+        assert_eq!(legacy, vec![(64.0 + 512.0) * 1e-9 + 1e-5]);
+        assert_eq!(
+            rebated,
+            vec![(64.0 + (512.0 - 2.0 * 64.0 * 4.0)) * 1e-9 + 1e-5]
+        );
+
+        // Mixed producer candidates: no rebate.
+        let mixed = vec![summary_class(&[4, 16], &["matmul", "neg"], 1)];
+        assert_eq!(
+            price_nodes(std::slice::from_ref(&relu), &mixed, &context).unwrap(),
+            legacy
+        );
+        // Two consumer owners: the intermediate materialises, no rebate.
+        let shared = vec![summary_class(&[4, 16], &["matmul"], 2)];
+        assert_eq!(
+            price_nodes(std::slice::from_ref(&relu), &shared, &context).unwrap(),
+            legacy
+        );
+        // A non-epilogue consumer never rebates.
+        let mul = node("mul", &[0, 1], vec![]);
+        let mul_legacy = price_nodes(std::slice::from_ref(&mul), &eligible, &ctx()).unwrap();
+        assert_eq!(
+            price_nodes(std::slice::from_ref(&mul), &eligible, &context).unwrap(),
+            mul_legacy
+        );
+        // Add with the producer as its first operand rebates once per
+        // distinct child class even when the operand repeats.
+        let add = node("add", &[0, 0], vec![]);
+        let add_priced = price_nodes(std::slice::from_ref(&add), &eligible, &context).unwrap();
+        // add: flops 64, mem (64 + 64 + 64) * 4 = 768, rebate 512.
+        assert_eq!(add_priced, vec![(64.0 + (768.0 - 512.0)) * 1e-9 + 1e-5]);
+    }
+
+    #[test]
+    fn reformat_charge_on_materialiser_edges() {
+        let context = fusion_ctx();
+        // Contraction reading a transpose-materialised (8,1024) child.
+        let classes = vec![
+            summary_class(&[8, 1024], &["transpose"], 1),
+            class(ints(&[1024, 8]), Some("torch.float32"), false),
+        ];
+        let matmul = node("matmul", &[0, 1], vec![]);
+        let legacy = price_nodes(std::slice::from_ref(&matmul), &classes, &ctx()).unwrap();
+        let charged = price_nodes(std::slice::from_ref(&matmul), &classes, &context).unwrap();
+        // matmul: flops 2*8*8*1024 = 131072; mem (8192+8192+64)*4 = 65792.
+        assert_eq!(legacy, vec![(131072.0 + 65792.0) * 1e-9 + 1e-5]);
+        assert_eq!(
+            charged,
+            vec![(131072.0 + (65792.0 + 2.0 * 8192.0 * 4.0)) * 1e-9 + 1e-5]
+        );
+
+        // Mixed child candidates (transpose or leaf): no charge.
+        let mixed = vec![
+            summary_class(&[8, 1024], &["leaf", "transpose"], 1),
+            class(ints(&[1024, 8]), Some("torch.float32"), false),
+        ];
+        assert_eq!(
+            price_nodes(std::slice::from_ref(&matmul), &mixed, &context).unwrap(),
+            legacy
+        );
+        // No summary fields (legacy descriptors): no charge.
+        let bare = vec![
+            class(ints(&[8, 1024]), Some("torch.float32"), false),
+            class(ints(&[1024, 8]), Some("torch.float32"), false),
+        ];
+        assert_eq!(
+            price_nodes(std::slice::from_ref(&matmul), &bare, &context).unwrap(),
+            legacy
+        );
     }
 }

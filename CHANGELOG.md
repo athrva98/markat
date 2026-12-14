@@ -6,6 +6,44 @@ All notable changes to Markat are documented here. This project follows
 
 ## [Unreleased]
 
+### Added
+- MKT-1382 (epilogue-fusion-aware extraction costing): extraction pricing
+  now credits producer-consumer epilogue fusions the target execution
+  provider actually performs and charges layout-reformat edges, instead
+  of pricing every e-node purely additively. `TargetBackendProfile`
+  declares the fusible producer/consumer op sets, the intermediate
+  traffic copies rebated per epilogue edge (write + read = 2, a
+  deterministic per-profile constant), and the reformat copies charged
+  per layout-materialiser edge feeding a contraction (TensorRT declares
+  a full copy; CPU EPs keep the legacy view rate). Eligibility is a
+  class-edge property -- every candidate of the producer class is a
+  declared producer and the class has exactly one consumer owner -- so
+  folding the pairwise term into the consumer e-node cost is exact for
+  every selection. The term is implemented identically in the Python
+  `_make_enode_cost_fn` closure and the native Rust pricer (`cost.rs`,
+  MKT-1380 batch path), threaded from `SimplificationConfig.target_backend`
+  through the block-template pass into every extraction pricing site.
+  Measured first on this host: the 35-entry corpus carries 264 eligible
+  epilogue edges (263 matmul->add, 1 matmul->relu; no conv2d-producer or
+  QDQ-sandwich edges exist in e-graph islands -- the lift vocabulary has
+  no quantize ops) and 79 reformat edges across 219 captured islands,
+  and zero of those island selections flip under the new pricing
+  (checked for consumer-side, producer-side, and unconditioned variants).
+  End to end the monotonicity gate flips twice: the convnext
+  layout-pushdown splice is now declined (the pushed form loses the
+  matmul->add rebate the kept form earns) and the VLA hoisted step graph
+  returns two layout ops (hoisted_call_ops 201 -> 203); both entries are
+  re-pinned with measured diffs at unchanged fidelity floors (convnext
+  120.0 dB FX / 137.480 dB ORT vs 60.0 dB floors; VLA rollout 143.194 dB
+  unchanged). The real SmolVLA golden graphs carry 462 MatMul->Add
+  edges, so the value lands for real-graph extraction where the
+  alternatives actually differ; synthetic graphs pin both flips with
+  exact cost arithmetic. Peak-memory bounding stays
+  with the MKT-1605 solver slice (it is a selection constraint, not a
+  pricing term) and the QDQ-sandwich rebate waits for quantize ops in
+  the lift vocabulary; neither is exercised by this slice.
+
+
 ## [0.5.0] - 2026-12-14
 
 ### Release highlights

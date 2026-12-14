@@ -66,6 +66,7 @@ import torch
 import torch.fx as fx
 import torch.nn as nn
 
+from markat.backends.profiles import TargetBackendProfile
 from markat.config import AlgebraicConfig, HardwareProfile
 from markat.cost_model import extract_node_shape_dtype
 from markat.diagnostics.provenance import ALLOCATOR_META, next_rewrite_key
@@ -1157,6 +1158,7 @@ def _saturate_representative(
     hardware: HardwareProfile,
     skip_rewrites: set[str] | None = None,
     egraph_stats: dict[str, int] | None = None,
+    target_backend: TargetBackendProfile | None = None,
 ) -> tuple[RewriteRecipe | _NoRewrite | None, float, list[RewriteEvent]]:
     """Run equality saturation + DAG extraction exactly once for a template.
 
@@ -1182,6 +1184,7 @@ def _saturate_representative(
             skip_rewrites=skip_rewrites,
             resynthesize=False,
             cost_stats=egraph_stats,
+            target_backend=target_backend,
         )
     ]
     elapsed = time.perf_counter() - started
@@ -1557,6 +1560,7 @@ def _fallback_instances(
     skip_rewrites: set[str] | None,
     stats: HierarchicalStats,
     protected_module_patterns: Sequence[str],
+    target_backend: TargetBackendProfile | None = None,
 ) -> list[RewriteEvent]:
     """Deterministically saturate every failed template instance in one island.
 
@@ -1593,6 +1597,7 @@ def _fallback_instances(
         skip_rewrites=skip_rewrites,
         restrict_nodes=nodes,
         cost_stats=fallback_stats,
+        target_backend=target_backend,
     )
     _accumulate_egraph_stats(stats, fallback_stats)
     stats.fallback_instances += len(resolved)
@@ -1609,6 +1614,7 @@ def run_hierarchical_egraph_simplification(
     verification_batches: Sequence[tuple[Any, ...]] | None = None,
     protected_module_patterns: Sequence[str] = (),
     stats: HierarchicalStats | None = None,
+    target_backend: TargetBackendProfile | None = None,
 ) -> list[RewriteEvent]:
     """Saturate one representative per block template and instantiate its recipe.
 
@@ -1654,6 +1660,7 @@ def run_hierarchical_egraph_simplification(
             dynamic_shapes=dynamic_shapes,
             skip_rewrites=skip_rewrites,
             cost_stats=eg_stats,
+            target_backend=target_backend,
         )
         _accumulate_egraph_stats(telemetry, eg_stats)
         telemetry.phase_seconds = time.perf_counter() - pass_started
@@ -1670,6 +1677,7 @@ def run_hierarchical_egraph_simplification(
             dynamic_shapes=dynamic_shapes,
             skip_rewrites=skip_rewrites,
             cost_stats=skip_stats,
+            target_backend=target_backend,
         )
         _accumulate_egraph_stats(telemetry, skip_stats)
         telemetry.phase_seconds = time.perf_counter() - pass_started
@@ -1693,6 +1701,7 @@ def run_hierarchical_egraph_simplification(
             dynamic_shapes=dynamic_shapes,
             skip_rewrites=skip_rewrites,
             cost_stats=residual_stats,
+            target_backend=target_backend,
         )
         _accumulate_egraph_stats(telemetry, residual_stats)
         telemetry.phase_seconds = time.perf_counter() - pass_started
@@ -1722,6 +1731,7 @@ def run_hierarchical_egraph_simplification(
             skip_rewrites=skip_rewrites,
             restrict_nodes=residual,
             cost_stats=residual_call_stats,
+            target_backend=target_backend,
         )
         _accumulate_egraph_stats(telemetry, residual_call_stats)
         telemetry.residual_seconds = time.perf_counter() - started
@@ -1789,6 +1799,7 @@ def run_hierarchical_egraph_simplification(
                 hardware,
                 skip_rewrites,
                 egraph_stats=rep_stats,
+                target_backend=target_backend,
             )
             _accumulate_egraph_stats(telemetry, rep_stats)
             telemetry.saturation_seconds += elapsed
@@ -1997,6 +2008,7 @@ def run_hierarchical_egraph_simplification(
                         skip_rewrites,
                         telemetry,
                         protected_module_patterns,
+                        target_backend=target_backend,
                     )
                 )
         elif prepared:
@@ -2026,6 +2038,7 @@ def run_hierarchical_egraph_simplification(
                     skip_rewrites,
                     telemetry,
                     protected_module_patterns,
+                    target_backend=target_backend,
                 )
             )
             events.append(
@@ -2062,6 +2075,7 @@ def run_hierarchical_egraph_simplification(
                         skip_rewrites,
                         telemetry,
                         protected_module_patterns,
+                        target_backend=target_backend,
                     )
                 )
 

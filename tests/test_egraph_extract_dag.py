@@ -1916,8 +1916,8 @@ def test_corpus_extract_selections_match_with_marker_stripped() -> None:
 
     real_make = pass_runner._make_enode_cost_fn
 
-    def unmarked(cost_model: Any, bindings: Any = None) -> Any:
-        fn = real_make(cost_model, bindings)
+    def unmarked(cost_model: Any, bindings: Any = None, *args: Any, **kwargs: Any) -> Any:
+        fn = real_make(cost_model, bindings, *args, **kwargs)
         fn.__dict__.pop("_markat_cost_params", None)
         return fn
 
