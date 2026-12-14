@@ -2,7 +2,7 @@
 
 Nothing GPU-related runs automatically from GitHub. There is no
 self-hosted runner job, no `workflow_dispatch` GPU job, and no hosted GPU
-job in CI (MKT-1396, owner directive 2026-12-13: "no CI, proof txt").
+job in CI (MKT-1396, 2026-12-13: "no CI, proof txt").
 Instead, a contributor runs the real-model gate manually on their own
 GPU machine, and CI **auto-parses the resulting proof text and fails
 fast** when a GPU-affecting PR does not carry a valid one. The gate
@@ -182,7 +182,7 @@ was considered and deliberately not implemented: the pin covers the
 baseline cell's structure only (fp8/int8 scale production is not
 CPU-recomputed -- see the measured limitation below), and reproduced
 structure is not executed fidelity, so an exemption would reopen the
-quantized-path hole. That tradeoff needs explicit owner design
+quantized-path hole. That tradeoff needs explicit design
 sign-off before any exemption exists.
 
 ### Updating a golden (intentional graph change)
