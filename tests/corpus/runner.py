@@ -213,7 +213,7 @@ class Measurement:
     graph_props: dict[str, Any] = field(default_factory=dict)
     #: Named lift-refusal skips observed on the final artifact graph.
     lift_skips: dict[str, str] = field(default_factory=dict)
-    #: Extractor Solution provenance captured on the reference engine.
+    #: Extractor Solution provenance captured on the Rust engine.
     extract_props: dict[str, Any] = field(default_factory=dict)
     #: Dynamic-axis facts: declared dim bounds, artifact axis names, and the
     #: deterministic cost-model FLOPs evaluated at the min/typ/max points.

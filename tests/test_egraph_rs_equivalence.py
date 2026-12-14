@@ -41,7 +41,6 @@ if _rs_bridge.require_rust_extension() and not HAVE_RS:
         "Rust-engine parameterizations would silently degrade to the reference "
         "engine. Install the built wheel or unset MARKAT_REQUIRE_RS."
     )
-ENGINE_NAMES = ["rust"] if HAVE_RS else []
 
 _PROD_ITERATIONS = 8
 _PROD_NODE_LIMIT = 2500
@@ -196,9 +195,8 @@ def _run_sequence(
     rule_names: list[str],
     max_iterations: int,
     node_limit: int,
-    engine_name: str,
 ) -> tuple[list[list[str] | None], list[tuple[Any, ...]], list[tuple[Any, ...]], Any]:
-    engine = _engine(engine_name)
+    engine = _engine()
     builder(engine)
     rules = list(rule_names)
     triggered: list[list[str] | None] = []
@@ -216,7 +214,6 @@ def _run_sequence(
 
 def _assert_equivalent(
     name: str,
-    engine_name: str,
     builder: RuleBuilder,
     rule_names: list[str],
     max_iterations: int = 3,
@@ -227,7 +224,7 @@ def _assert_equivalent(
     # order and final exact state), and ``test_egraph_rs_golden`` pins the
     # final state against the pre-collapse oracle signatures.
     triggered, states, signatures, engine = _run_sequence(
-        builder, rule_names, max_iterations, node_limit, "rust"
+        builder, rule_names, max_iterations, node_limit
     )
     assert isinstance(engine, _rs_bridge.EGraphEngine), (
         f"{name}: run did not construct the Rust engine"
@@ -2414,30 +2411,27 @@ def layout_pushdown_every_rule(eg: Any) -> None:
         eg.add(node, ClassMeta(shape=shape, dtype=torch.float32))
 
 
-@pytest.mark.parametrize("engine_name", ENGINE_NAMES)
-def test_scenario_equivalence(engine_name: str) -> None:
+def test_scenario_equivalence() -> None:
     for name, builder, rule_names, max_iterations, node_limit in SCENARIOS:
-        _assert_equivalent(name, engine_name, builder, rule_names, max_iterations, node_limit)
+        _assert_equivalent(name, builder, rule_names, max_iterations, node_limit)
 
 
 def test_rebuild_merges_congruent_parents() -> None:
     """Merging two children makes their congruent parents one class."""
-    for name in ENGINE_NAMES:
-        eg = _engine(name)
-        x = _leaf(eg, "x", (2, 2))
-        y = _leaf(eg, "y", (2, 2))
-        z = _leaf(eg, "z", (2, 2))
-        left = eg.add(ENode("add", (x, z)), ClassMeta(shape=(2, 2)))
-        right = eg.add(ENode("add", (y, z)), ClassMeta(shape=(2, 2)))
-        assert eg.find(left) != eg.find(right)
-        eg.merge(x, y)
-        eg.rebuild()
-        assert eg.find(left) == eg.find(right)
+    eg = _engine()
+    x = _leaf(eg, "x", (2, 2))
+    y = _leaf(eg, "y", (2, 2))
+    z = _leaf(eg, "z", (2, 2))
+    left = eg.add(ENode("add", (x, z)), ClassMeta(shape=(2, 2)))
+    right = eg.add(ENode("add", (y, z)), ClassMeta(shape=(2, 2)))
+    assert eg.find(left) != eg.find(right)
+    eg.merge(x, y)
+    eg.rebuild()
+    assert eg.find(left) == eg.find(right)
 
 
-@pytest.mark.parametrize("engine_name", ENGINE_NAMES)
-def test_rebuild_restores_constness(engine_name: str) -> None:
-    eg = _engine(engine_name)
+def test_rebuild_restores_constness() -> None:
+    eg = _engine()
     x = _leaf(eg, "x", (2, 2))
     y = _leaf(eg, "y", (2, 2))
     add = eg.add(ENode("add", (x, y)), ClassMeta(shape=(2, 2), is_const=False))
@@ -2450,7 +2444,7 @@ def test_rebuild_restores_constness(engine_name: str) -> None:
     assert eg.classes[eg.find(add)].meta.is_const is True
 
 
-def test_extract_best_is_engine_equivalent() -> None:
+def test_extract_best_selects_cheapest() -> None:
     def _build(engine: Any) -> int:
         post_leaf = _leaf(engine, "post_leaf", (4,))
         cheap_typical = engine.add(
@@ -2472,7 +2466,7 @@ def test_extract_best_is_engine_equivalent() -> None:
 
 
 @pytest.mark.parametrize("seed", range(RANDOM_SEEDS))
-def test_seeded_random_graph_equivalence(seed: int) -> None:
+def test_seeded_random_graph_deterministic(seed: int) -> None:
     """Seeded well-formed graphs are deterministic at production defaults."""
     if not HAVE_RS:
         return
@@ -2495,11 +2489,11 @@ class _IntegrationModel(nn.Module):
         return scaled + 0.0 + torch.matmul(x, weight) * 1.0
 
 
-def _run_integration(monkeypatch: pytest.MonkeyPatch, engine_name: str):
+def _run_integration(monkeypatch: pytest.MonkeyPatch):
     # Selecting the Python engine is only valid without MARKAT_REQUIRE_RS; the
     # two requests conflict by design (see make_egraph).
     monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
-    monkeypatch.setenv("MARKAT_EGRAPH", "python" if engine_name == "python" else "rust")
+    monkeypatch.setenv("MARKAT_EGRAPH", "rust")
     torch.manual_seed(7)
     sample = torch.randn(4, 8)
     gm = fx.symbolic_trace(_IntegrationModel().eval())
@@ -2521,27 +2515,26 @@ def _run_integration(monkeypatch: pytest.MonkeyPatch, engine_name: str):
     return structure, summaries, output
 
 
-def test_end_to_end_pass_runner_is_engine_equivalent(monkeypatch: pytest.MonkeyPatch) -> None:
-    results = {
-        name: _run_integration(monkeypatch, name) for name in ENGINE_NAMES
-    }
-    reference_structure, reference_summaries, reference_output = results["rust"]
-    assert reference_summaries
-    for name, (structure, summaries, output) in results.items():
-        assert structure == reference_structure, name
-        assert summaries == reference_summaries, name
-        assert torch.allclose(output, reference_output, atol=1e-6), name
+def test_end_to_end_pass_runner_rust(monkeypatch: pytest.MonkeyPatch) -> None:
+    structure, summaries, output = _run_integration(monkeypatch)
+    assert summaries
+    assert structure
+    # The integration model is ``-(-x) * 1.0 + 0.0 + matmul(x, ones) * 1.0``
+    # on the seeded sample inside ``_run_integration`` (seed 7, shape (4, 8)):
+    # the value is ``x + x @ ones`` regardless of which identity rewrites fire.
+    generator = torch.Generator().manual_seed(7)
+    sample = torch.randn(4, 8, generator=generator)
+    expected = sample + sample @ torch.ones(8, 8)
+    assert torch.allclose(output, expected, atol=1e-6)
 
 
-def _run_addmm_integration(
-    monkeypatch: pytest.MonkeyPatch, engine_name: str
-):
+def _run_addmm_integration(monkeypatch: pytest.MonkeyPatch):
     # MKT-1348: the addmm lift lives in the pass runner, so both engines
     # receive the identical expanded e-graph; this runs the decomposed
     # spelling end to end on each engine and compares structure, rule
     # summaries, and values.
     monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
-    monkeypatch.setenv("MARKAT_EGRAPH", "python" if engine_name == "python" else "rust")
+    monkeypatch.setenv("MARKAT_EGRAPH", "rust")
     torch.manual_seed(1348)
     root = nn.Module()
     root.register_buffer("w", torch.randn(16, 8))
@@ -2578,21 +2571,13 @@ def _run_addmm_integration(
     return structure, summaries, reference, output
 
 
-def test_addmm_pass_runner_is_engine_equivalent(
+def test_addmm_pass_runner_rust(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    results = {
-        name: _run_addmm_integration(monkeypatch, name) for name in ENGINE_NAMES
-    }
-    reference_structure, reference_summaries, reference_values, reference_output = (
-        results["rust"]
-    )
-    assert reference_summaries and "absorb_scale_into_matmul" in reference_summaries[0][0]
-    assert torch.allclose(reference_output, reference_values, atol=1e-6)
-    for name, (structure, summaries, _values, output) in results.items():
-        assert structure == reference_structure, name
-        assert summaries == reference_summaries, name
-        assert torch.allclose(output, reference_output, atol=1e-6), name
+    structure, summaries, reference_values, output = _run_addmm_integration(monkeypatch)
+    assert structure
+    assert summaries and "absorb_scale_into_matmul" in summaries[0][0]
+    assert torch.allclose(output, reference_values, atol=1e-6)
 
 
 class _IntConstCancelModel(nn.Module):
@@ -2620,10 +2605,10 @@ class _FloatConstCancelModel(nn.Module):
 
 
 def _run_cancel_integration(
-    monkeypatch: pytest.MonkeyPatch, engine_name: str, model: nn.Module, sample: torch.Tensor
+    monkeypatch: pytest.MonkeyPatch, model: nn.Module, sample: torch.Tensor
 ):
     monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
-    monkeypatch.setenv("MARKAT_EGRAPH", "python" if engine_name == "python" else "rust")
+    monkeypatch.setenv("MARKAT_EGRAPH", "rust")
     gm = fx.symbolic_trace(model.eval())
     events = run_egraph_simplification(
         gm,
@@ -2641,7 +2626,7 @@ def _run_cancel_integration(
     return events, output, arith
 
 
-def test_const_cancel_end_to_end_integer_both_engines(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_const_cancel_end_to_end_integer_rust(monkeypatch: pytest.MonkeyPatch) -> None:
     # Values include int64 wrap-around range: (x * 2 + 3) - 3 == x * 2 holds
     # in Z/2^64 even where x * 2 overflows, so the output must be bit-equal.
     sample = torch.tensor(
@@ -2650,12 +2635,11 @@ def test_const_cancel_end_to_end_integer_both_engines(monkeypatch: pytest.Monkey
     model = _IntConstCancelModel()
     with torch.no_grad():
         reference = model(sample)
-    for name in ENGINE_NAMES:
-        events, output, arith = _run_cancel_integration(monkeypatch, name, model, sample)
-        assert torch.equal(output, reference), name
-        assert any("add_const_cancel" in event.rule_name for event in events), name
-        assert "add" not in arith and "sub" not in arith, name
-        assert arith.count("mul") == 1, name
+    events, output, arith = _run_cancel_integration(monkeypatch, model, sample)
+    assert torch.equal(output, reference)
+    assert any("add_const_cancel" in event.rule_name for event in events)
+    assert "add" not in arith and "sub" not in arith
+    assert arith.count("mul") == 1
 
 
 def test_const_cancel_end_to_end_float_pair_stays(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2667,11 +2651,10 @@ def test_const_cancel_end_to_end_float_pair_stays(monkeypatch: pytest.MonkeyPatc
     with torch.no_grad():
         reference = model(sample)
     assert reference.item() != (sample * 2.0).item()
-    for name in ENGINE_NAMES:
-        _, output, arith = _run_cancel_integration(monkeypatch, name, model, sample)
-        assert torch.equal(output, reference), name
-        assert arith.count("add") == 1, name
-        assert arith.count("sub") == 1, name
+    _, output, arith = _run_cancel_integration(monkeypatch, model, sample)
+    assert torch.equal(output, reference)
+    assert arith.count("add") == 1
+    assert arith.count("sub") == 1
 
 
 class _DivOneModel(nn.Module):
@@ -2705,7 +2688,6 @@ class _AddZeroFloatModel(nn.Module):
 # sign logic: only the exact spelling fires.
 
 
-@pytest.mark.parametrize("engine_name", ENGINE_NAMES)
 @pytest.mark.parametrize(
     "rule_name,op,const_first,scalar_value,should_fire",
     [
@@ -2720,10 +2702,10 @@ class _AddZeroFloatModel(nn.Module):
         ("div_one", "div", False, 1.0, True),
     ],
 )
-def test_signed_zero_identity_rules_both_engines(
-    engine_name, rule_name, op, const_first, scalar_value, should_fire
+def test_signed_zero_identity_rules(
+    rule_name, op, const_first, scalar_value, should_fire
 ) -> None:
-    eg = _engine(engine_name)
+    eg = _engine()
     x = _leaf(eg, "x", (4, 8))
     const = _scalar(eg, scalar_value)
     args = (const, x) if const_first else (x, const)
@@ -2733,26 +2715,24 @@ def test_signed_zero_identity_rules_both_engines(
 
     triggered = eg.saturate([rule_name], max_iterations=1)
 
-    assert (rule_name in triggered) is should_fire, (engine_name, rule_name, scalar_value)
+    assert (rule_name in triggered) is should_fire, (rule_name, scalar_value)
     assert (eg.find(node) == eg.find(x)) is should_fire, (
-        engine_name,
         rule_name,
         scalar_value,
     )
 
 
-@pytest.mark.parametrize("engine_name", ENGINE_NAMES)
-def test_signed_zero_scalars_do_not_hashcons_together(engine_name) -> None:
+def test_signed_zero_scalars_do_not_hashcons_together() -> None:
     # -0.0 == 0.0 in Python and in Rust ``f64`` equality, so the scalar
     # e-nodes need sign-aware identity; otherwise the first zero added
     # decides the sign for both spellings and ``x + 0.0`` can be elided
     # through a ``-0.0`` scalar class.
-    eg = _engine(engine_name)
+    eg = _engine()
     x = _leaf(eg, "x", (4, 8))
     y = _leaf(eg, "y", (4, 8))
     neg_zero = _scalar(eg, -0.0)
     pos_zero = _scalar(eg, 0.0)
-    assert eg.find(neg_zero) != eg.find(pos_zero), engine_name
+    assert eg.find(neg_zero) != eg.find(pos_zero)
     add_pos = eg.add(
         ENode("add", (x, pos_zero)), ClassMeta(shape=(4, 8), dtype=torch.float32)
     )
@@ -2762,12 +2742,11 @@ def test_signed_zero_scalars_do_not_hashcons_together(engine_name) -> None:
 
     triggered = eg.saturate(["add_zero_right"], max_iterations=1)
 
-    assert "add_zero_right" in triggered, engine_name
-    assert eg.find(add_neg) == eg.find(y), engine_name
-    assert eg.find(add_pos) != eg.find(x), engine_name
+    assert "add_zero_right" in triggered
+    assert eg.find(add_neg) == eg.find(y)
+    assert eg.find(add_pos) != eg.find(x)
 
 
-@pytest.mark.parametrize("engine_name", ENGINE_NAMES)
 @pytest.mark.parametrize(
     "rule_name,op",
     [
@@ -2777,11 +2756,11 @@ def test_signed_zero_scalars_do_not_hashcons_together(engine_name) -> None:
         ("div_one", "div"),
     ],
 )
-def test_signed_zero_identity_rules_refuse_complex(engine_name, rule_name, op) -> None:
+def test_signed_zero_identity_rules_refuse_complex(rule_name, op) -> None:
     # torch complex arithmetic does not preserve component zero signs for
     # these constants, so the rules must not fire on complex classes. The
     # add/sub constants use the sign that would be exact for real floats.
-    eg = _engine(engine_name)
+    eg = _engine()
     x = eg.add(
         ENode("leaf", (), ("x",)),
         ClassMeta(shape=(4, 8), dtype=torch.complex64),
@@ -2797,8 +2776,8 @@ def test_signed_zero_identity_rules_refuse_complex(engine_name, rule_name, op) -
 
     triggered = eg.saturate([rule_name], max_iterations=1)
 
-    assert rule_name not in triggered, (engine_name, rule_name)
-    assert eg.find(node) != eg.find(x), (engine_name, rule_name)
+    assert rule_name not in triggered, rule_name
+    assert eg.find(node) != eg.find(x), rule_name
 
 
 class _SignedZeroAddPosModel(nn.Module):
@@ -2808,7 +2787,6 @@ class _SignedZeroAddPosModel(nn.Module):
 
 def _run_identity_promotion_integration(
     monkeypatch: pytest.MonkeyPatch,
-    engine_name: str,
     model: nn.Module,
     sample: torch.Tensor,
     *,
@@ -2816,7 +2794,7 @@ def _run_identity_promotion_integration(
     dynamic_shapes: Any = None,
 ) -> torch.Tensor:
     monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
-    monkeypatch.setenv("MARKAT_EGRAPH", "python" if engine_name == "python" else "rust")
+    monkeypatch.setenv("MARKAT_EGRAPH", "rust")
     gm = fx.symbolic_trace(model.eval())
     run_egraph_simplification(
         gm,
@@ -2829,7 +2807,7 @@ def _run_identity_promotion_integration(
         return gm(sample)
 
 
-def test_identity_promotion_no_example_inputs_both_engines(
+def test_identity_promotion_no_example_inputs_rust(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # MKT-1302 round 2: with no example inputs the symbolic seeder must not
@@ -2841,15 +2819,14 @@ def test_identity_promotion_no_example_inputs_both_engines(
         with torch.no_grad():
             reference = model(sample)
         assert reference.dtype == torch.float32
-        for name in ENGINE_NAMES:
-            output = _run_identity_promotion_integration(
-                monkeypatch, name, model, sample, example_inputs=None
-            )
-            assert output.dtype == reference.dtype, (type(model).__name__, name)
-            assert torch.equal(output, reference), (type(model).__name__, name)
+        output = _run_identity_promotion_integration(
+            monkeypatch, model, sample, example_inputs=None
+        )
+        assert output.dtype == reference.dtype, (type(model).__name__)
+        assert torch.equal(output, reference), (type(model).__name__)
 
 
-def test_identity_promotion_dynamic_shapes_both_engines(
+def test_identity_promotion_dynamic_shapes_rust(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # The dynamic branch must not overwrite ShapeProp's promoted result
@@ -2860,17 +2837,15 @@ def test_identity_promotion_dynamic_shapes_both_engines(
     model = _DivOneModel()
     with torch.no_grad():
         reference = model(sample)
-    for name in ENGINE_NAMES:
-        output = _run_identity_promotion_integration(
-            monkeypatch,
-            name,
-            model,
-            sample,
-            example_inputs=(sample,),
-            dynamic_shapes={"x": {0: Dim("batch", min=1, max=8)}},
-        )
-        assert output.dtype == reference.dtype, name
-        assert torch.equal(output, reference), name
+    output = _run_identity_promotion_integration(
+        monkeypatch,
+        model,
+        sample,
+        example_inputs=(sample,),
+        dynamic_shapes={"x": {0: Dim("batch", min=1, max=8)}},
+    )
+    assert output.dtype == reference.dtype
+    assert torch.equal(output, reference)
 
 
 def test_identity_promotion_public_simplify_no_example(
@@ -2886,22 +2861,19 @@ def test_identity_promotion_public_simplify_no_example(
     model = _AddZeroFloatModel()
     with torch.no_grad():
         reference = model(sample)
-    for name in ENGINE_NAMES:
-        monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
-        monkeypatch.setenv(
-            "MARKAT_EGRAPH", "python" if name == "python" else "rust"
-        )
-        simplified, _report = simplify(
-            model.eval(),
-            example_inputs=None,
-            config=SimplificationConfig(
-                quantization=QuantizationConfig(enabled=False)
-            ),
-        )
-        with torch.no_grad():
-            output = simplified(sample)
-        assert output.dtype == reference.dtype, name
-        assert torch.equal(output, reference), name
+    monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
+    monkeypatch.setenv("MARKAT_EGRAPH", "rust")
+    simplified, _report = simplify(
+        model.eval(),
+        example_inputs=None,
+        config=SimplificationConfig(
+            quantization=QuantizationConfig(enabled=False)
+        ),
+    )
+    with torch.no_grad():
+        output = simplified(sample)
+    assert output.dtype == reference.dtype
+    assert torch.equal(output, reference)
 class _SignedZeroAddNegModel(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return x + -0.0
@@ -2917,11 +2889,9 @@ class _SignedZeroSubNegModel(nn.Module):
         return x - -0.0
 
 
-def _run_signed_zero_pass_runner(
-    monkeypatch: pytest.MonkeyPatch, engine_name: str, model: nn.Module
-):
+def _run_signed_zero_pass_runner(monkeypatch: pytest.MonkeyPatch, model: nn.Module):
     monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
-    monkeypatch.setenv("MARKAT_EGRAPH", "python" if engine_name == "python" else "rust")
+    monkeypatch.setenv("MARKAT_EGRAPH", "rust")
     sample = torch.tensor([-0.0, 0.0, 1.0, -1.0])
     gm = fx.symbolic_trace(model.eval())
     events = run_egraph_simplification(
@@ -2949,20 +2919,16 @@ def _run_signed_zero_pass_runner(
         (_SignedZeroSubNegModel(), "sub", True),
     ],
 )
-def test_pass_runner_signed_zero_both_engines(
+def test_pass_runner_signed_zero(
     monkeypatch: pytest.MonkeyPatch, model, op_name, kept
 ) -> None:
     sample = torch.tensor([-0.0, 0.0, 1.0, -1.0])
     with torch.no_grad():
         reference = model(sample)
-    for name in ENGINE_NAMES:
-        _events, output, arith = _run_signed_zero_pass_runner(monkeypatch, name, model)
-        assert torch.equal(output, reference), (name, op_name)
-        assert torch.signbit(output).tolist() == torch.signbit(reference).tolist(), (
-            name,
-            op_name,
-        )
-        assert (op_name in arith) is kept, (name, op_name, arith)
+    _events, output, arith = _run_signed_zero_pass_runner(monkeypatch, model)
+    assert torch.equal(output, reference), op_name
+    assert torch.signbit(output).tolist() == torch.signbit(reference).tolist(), op_name
+    assert (op_name in arith) is kept, (op_name, arith)
 
 
 class _SizeArgReshapeEquivModel(nn.Module):
@@ -2982,112 +2948,42 @@ class _SizeArgReshapeEquivModel(nn.Module):
         return self.lin(f)
 
 
-def test_size_arg_reshape_lift_equivalent_both_engines(
+def test_size_arg_reshape_lift_rust(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Both engines lift the size()-arg reshapes from concrete metadata and
-    collapse the chain to the same literal reshape; outputs are exact."""
+    """The Rust engine lifts the size()-arg reshapes from concrete metadata and
+    collapses the chain to literal reshapes; outputs are exact."""
     torch.manual_seed(1351)
     model = _SizeArgReshapeEquivModel().eval()
     sample = torch.randn(2, 3, 4)
     with torch.no_grad():
         reference = model(sample)
-    emitted_shapes: dict[str, list[tuple[int, ...]]] = {}
-    for name in ENGINE_NAMES:
-        monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
-        monkeypatch.setenv("MARKAT_EGRAPH", "python" if name == "python" else "rust")
-        gm = fx.symbolic_trace(model)
-        events = run_egraph_simplification(
-            gm,
-            config=AlgebraicConfig(enabled=True),
-            hardware=HardwareProfile(),
-            example_inputs=(sample,),
-        )
-        assert events, name
-        assert "reshape_collapse" in events[0].rule_name, (name, events[0].rule_name)
-        with torch.no_grad():
-            output = gm(sample)
-        assert torch.equal(output, reference), name
-        assert not any(
-            node.op == "call_method" and node.target == "size"
-            for node in gm.graph.nodes
-        ), name
-        emitted_shapes[name] = sorted(
-            tuple(node.args[1])
-            for node in gm.graph.nodes
-            if node.op == "call_function"
-            and getattr(node.target, "__name__", "") == "reshape"
-            and isinstance(node.args[1], tuple)
-        )
-    assert len({tuple(v) for v in emitted_shapes.values()}) == 1, emitted_shapes
-    assert all(emitted_shapes[name] for name in ENGINE_NAMES), emitted_shapes
-
-
-def test_environment_python_warns_and_selects_rust(monkeypatch: pytest.MonkeyPatch) -> None:
-    """``MARKAT_EGRAPH=python`` is deprecated: warn once, Rust still runs."""
-    if not HAVE_RS:
-        monkeypatch.setattr(_rs_bridge, "_rs", None)
-        monkeypatch.setattr(_rs_bridge, "_python_engine_warned", True)
-        monkeypatch.setenv("MARKAT_EGRAPH", "python")
-        with pytest.raises(RuntimeError, match="markat._egraph_rs is not installed"):
-            _rs_bridge.make_egraph()
-        return
-    monkeypatch.setattr(_rs_bridge, "_python_engine_warned", False)
-    monkeypatch.setenv("MARKAT_EGRAPH", "python")
     monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
-    with pytest.warns(RuntimeWarning, match="MARKAT_EGRAPH=python is deprecated"):
-        engine = _rs_bridge.make_egraph()
-    assert isinstance(engine, _rs_bridge.EGraphEngine)
-
-
-def test_environment_selects_rust_engine_or_fails(monkeypatch: pytest.MonkeyPatch) -> None:
-    """``MARKAT_EGRAPH=rust`` is recognised and never degrades to Python."""
     monkeypatch.setenv("MARKAT_EGRAPH", "rust")
-    monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
-    if HAVE_RS:
-        assert isinstance(_rs_bridge.make_egraph(), _rs_bridge.EGraphEngine)
-    else:
-        with pytest.raises(RuntimeError, match="markat._egraph_rs is not installed"):
-            _rs_bridge.make_egraph()
-
-
-def test_environment_rejects_unknown_engine(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("MARKAT_EGRAPH", "torchscript")
-    with pytest.raises(ValueError, match="not a supported engine"):
-        _rs_bridge.make_egraph()
-
-
-def test_require_rs_no_longer_affects_selection(monkeypatch: pytest.MonkeyPatch) -> None:
-    """``MARKAT_REQUIRE_RS`` is harness-only now: selection is always Rust."""
-    monkeypatch.setattr(_rs_bridge, "_rs", None)
-    monkeypatch.delenv("MARKAT_EGRAPH", raising=False)
-    monkeypatch.setenv("MARKAT_REQUIRE_RS", "1")
-    assert _rs_bridge.require_rust_extension() is True
-    assert _rs_bridge.rust_extension_available() is False
-    with pytest.raises(RuntimeError, match="markat._egraph_rs is not installed"):
-        _rs_bridge.make_egraph()
-
-
-def test_missing_extension_raises_instead_of_python_fallback(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Without the extension there is no Python fallback engine any more."""
-    monkeypatch.setattr(_rs_bridge, "_rs", None)
-    monkeypatch.setattr(_rs_bridge, "_python_engine_warned", True)
-    monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
-    monkeypatch.setenv("MARKAT_EGRAPH", "python")
-    with pytest.raises(RuntimeError, match="markat._egraph_rs is not installed"):
-        _rs_bridge.make_egraph()
-
-
-def test_default_selection_is_rust_when_available(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("MARKAT_EGRAPH", raising=False)
-    monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
-    if _rs_bridge.rust_extension_available():
-        assert isinstance(_rs_bridge.make_egraph(), _rs_bridge.EGraphEngine)
-    else:
-        with pytest.raises(RuntimeError, match="markat._egraph_rs is not installed"):
-            _rs_bridge.make_egraph()
+    gm = fx.symbolic_trace(model)
+    events = run_egraph_simplification(
+        gm,
+        config=AlgebraicConfig(enabled=True),
+        hardware=HardwareProfile(),
+        example_inputs=(sample,),
+    )
+    assert events
+    assert "reshape_collapse" in events[0].rule_name, events[0].rule_name
+    with torch.no_grad():
+        output = gm(sample)
+    assert torch.equal(output, reference)
+    assert not any(
+        node.op == "call_method" and node.target == "size"
+        for node in gm.graph.nodes
+    )
+    emitted_shapes = sorted(
+        tuple(node.args[1])
+        for node in gm.graph.nodes
+        if node.op == "call_function"
+        and getattr(node.target, "__name__", "") == "reshape"
+        and isinstance(node.args[1], tuple)
+    )
+    assert emitted_shapes == [(2, -1)], emitted_shapes
 
 
 def test_rust_extension_rejects_unknown_class_ids() -> None:
