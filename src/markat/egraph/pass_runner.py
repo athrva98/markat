@@ -2059,6 +2059,24 @@ def _make_enode_cost_fn(
         # bottlenecks.
         return (flops + mem_bytes) * work_scale + op_tiebreak
 
+    # MKT-1380: mark the closure as the standard cost model so the bridge
+    # extract path can price it natively in Rust (``cost.rs``) instead of
+    # calling this closure per candidate e-node. The marker is attached
+    # only for the exact ``RooflineCostModel`` class: a subclass overriding
+    # ``matmul_flops`` (the closure's only model-dependent term) keeps
+    # Python pricing, because the native twin ports the base formula. An
+    # instance-attribute override shadows the class method the same way,
+    # so it also keeps Python pricing (``__dict__`` read defensively for
+    # slots-based models).
+    if type(cost_model).matmul_flops is RooflineCostModel.matmul_flops and (
+        "matmul_flops" not in getattr(cost_model, "__dict__", {})
+    ):
+        cost_fn._markat_cost_params = {
+            "bindings": resolved,
+            "work_scale": work_scale,
+            "op_tiebreak": op_tiebreak,
+            "const_op_cost": const_op_cost,
+        }
     return cost_fn
 
 

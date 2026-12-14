@@ -142,6 +142,8 @@ def build_island(
     graph: _GraphLike,
     node_cost_fn: CostFn,
     roots: Sequence[int] | None = None,
+    *,
+    pricing: Callable[[list[ENode]], Sequence[float] | None] | None = None,
 ) -> Island:
     """Collect the extraction problem for ``roots`` into an :class:`Island`.
 
@@ -150,6 +152,12 @@ def build_island(
     acyclic derivation. Classes are then filtered to those with a well-founded
     derivation (some e-node whose children are all well founded); a class whose
     every e-node needs an unresolvable class has no value and is not extractable.
+
+    Node costs come from ``pricing`` when supplied — one batch call over
+    the island's e-nodes in island order, with ``None`` declining the whole
+    batch to the per-node ``node_cost_fn`` — and from ``node_cost_fn``
+    per node otherwise. Both routes price the same e-nodes in the same
+    order.
 
     When ``roots`` is omitted the roots are the derivations' sources under the
     well-founded rank: a class is a root unless a strictly deeper class's
@@ -269,24 +277,48 @@ def build_island(
     local_of_global = {index: local for local, index in enumerate(island_classes)}
     class_ids = tuple(live[index] for index in island_classes)
 
-    nodes: list[_Node] = []
-    nodes_of_lists: list[list[int]] = [[] for _ in island_classes]
+    # Pending candidate rows in island order. Pricing is either the
+    # per-node ``node_cost_fn`` calls in that order (the reference path) or
+    # one batch ``pricing`` call over the same order (the bridge's native
+    # standard-cost path, MKT-1380); a batch that declines (``None``) falls
+    # back to the per-node calls for the whole island, so one island is
+    # never priced by two models.
+    pending: list[tuple[int, tuple[int, ...], ENode]] = []
     for owner in island_classes:
         local_owner = local_of_global[owner]
         for position in by_owner[owner]:
             _, children, enode = raw[position]
-            local_children = tuple(local_of_global[child] for child in children)
-            node_index = len(nodes)
-            nodes.append(
-                _Node(
-                    owner=local_owner,
-                    cost=float(node_cost_fn(enode, graph)),
-                    refs=local_children,
-                    children=tuple(sorted(set(local_children))),
-                    enode=enode,
+            pending.append(
+                (
+                    local_owner,
+                    tuple(local_of_global[child] for child in children),
+                    enode,
                 )
             )
-            nodes_of_lists[local_owner].append(node_index)
+    costs: Sequence[float] | None = None
+    if pricing is not None:
+        priced = pricing([enode for _, _, enode in pending])
+        if priced is not None:
+            costs = [float(cost) for cost in priced]
+            if len(costs) != len(pending):
+                raise ValueError("pricing batch length does not match island nodes")
+    if costs is None:
+        costs = [float(node_cost_fn(enode, graph)) for _, _, enode in pending]
+
+    nodes: list[_Node] = []
+    nodes_of_lists: list[list[int]] = [[] for _ in island_classes]
+    for (local_owner, local_children, enode), cost in zip(pending, costs, strict=True):
+        node_index = len(nodes)
+        nodes.append(
+            _Node(
+                owner=local_owner,
+                cost=cost,
+                refs=local_children,
+                children=tuple(sorted(set(local_children))),
+                enode=enode,
+            )
+        )
+        nodes_of_lists[local_owner].append(node_index)
 
     # Sharing is a property of the *candidate* graph as consumed by the roots.
     # An e-class referenced by two e-nodes, or twice by one e-node, has more
@@ -466,14 +498,17 @@ def extract_best(
     solver: Solver | None = None,
     max_exact_nodes: int = MAX_EXACT_NODES,
     max_expansions: int = MAX_EXACT_EXPANSIONS,
+    pricing: Callable[[list[ENode]], Sequence[float] | None] | None = None,
 ) -> dict[int, tuple[float, ENode]]:
     """Extract the minimum-cost acyclic DAG for ``roots`` (see module docstring).
 
     Without an explicit ``solver`` the selection always comes from the
     native Rust solver; an empty island (no candidate e-nodes) returns
-    ``{}`` without invoking any solver.
+    ``{}`` without invoking any solver. ``pricing`` optionally supplies
+    batch node costs (see :func:`build_island`); ``None`` prices per node
+    through ``node_cost_fn``.
     """
-    island = build_island(graph, node_cost_fn, roots)
+    island = build_island(graph, node_cost_fn, roots, pricing=pricing)
     if not island.nodes:
         return {}
     engine = _rust_solver if solver is None else solver
@@ -489,13 +524,15 @@ def extract_best_with_stats(
     solver: Solver | None = None,
     max_exact_nodes: int = MAX_EXACT_NODES,
     max_expansions: int = MAX_EXACT_EXPANSIONS,
+    pricing: Callable[[list[ENode]], Sequence[float] | None] | None = None,
 ) -> tuple[dict[int, tuple[float, ENode]], Solution]:
     """Like :func:`extract_best`, also returning the solver's provenance.
 
     Used by the corpus runner and the pass-runner diagnostics to report the
     extraction mode, the proven lower bound, and the greedy fallback's cost.
+    ``pricing`` has the same meaning as in :func:`extract_best`.
     """
-    island = build_island(graph, node_cost_fn, roots)
+    island = build_island(graph, node_cost_fn, roots, pricing=pricing)
     if not island.nodes:
         return {}, Solution((), "tree", True, 0.0, 0.0, 0.0)
     engine = _rust_solver if solver is None else solver

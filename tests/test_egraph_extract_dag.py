@@ -1570,3 +1570,386 @@ def test_missing_extension_declines_extraction(monkeypatch: pytest.MonkeyPatch) 
     entries, solution = extract_best_with_stats(eg, _fanout_costs, roots=[])
     assert entries == {}
     assert solution.selection == ()
+
+
+# ---------------------------------------------------------------------------
+# native standard-cost pricing parity (MKT-1380 slice 1)
+# ---------------------------------------------------------------------------
+#
+# The bridge extract path prices the standard cost model in Rust
+# (``crates/markat-egraph/src/cost.rs``) instead of calling the Python
+# ``_make_enode_cost_fn`` closure per candidate e-node. These tests pin the
+# Rust prices byte-for-byte against that Python oracle for every pricing
+# branch, pin the explicit fallbacks (bound non-monomial symbolic extents,
+# malformed arities, subclassed cost models), and pin end-to-end selection
+# parity on corpus entries with the marker stripped vs present.
+
+
+def _standard_fn(bindings: Any = None) -> Any:
+    from markat.cost_model import RooflineCostModel
+    from markat.egraph.pass_runner import _make_enode_cost_fn
+
+    return _make_enode_cost_fn(RooflineCostModel(), bindings)
+
+
+def _native_batch(eg: Any, fn: Any, enodes: list[ENode]) -> Any:
+    params = getattr(fn, "_markat_cost_params", None)
+    assert params is not None, "standard cost fn must carry its native params"
+    return eg._price_standard_batch(list(enodes), params)
+
+
+def _parity_engine() -> Any:
+    """One engine whose classes exercise every pricing branch's inputs."""
+    import sympy
+
+    from markat.egraph.slots import SymDim
+
+    eg = _engine()
+    B = sympy.Symbol("B")
+
+    def leaf(name: str, shape: Any, dtype: Any = torch.float32, const: bool = False) -> int:
+        return eg.add(
+            ENode("leaf", (), (name,)),
+            ClassMeta(shape=shape, dtype=dtype, is_const=const),
+        )
+
+    ids: dict[str, int] = {}
+    ids["a"] = leaf("a", (4, 8))
+    ids["b"] = leaf("b", (8, 16), torch.float64)
+    ids["c"] = leaf("c", (16,), torch.float16)
+    ids["none"] = leaf("none", None, None)
+    ids["sym"] = leaf("sym", (B, 8))
+    ids["mono"] = leaf("mono", (2 * B, 8))
+    ids["symdim"] = leaf("symdim", (SymDim(2, (("B", 1),)), 8))
+    ids["strdim"] = leaf("strdim", ("B", 8))
+    ids["floordim"] = leaf("floordim", (sympy.floor(B / 2), 8))
+    ids["const"] = leaf("const", (4,), const=True)
+    ids["v1"] = leaf("v1", (8,))
+    ids["v2"] = leaf("v2", (8,))
+    ids["batch"] = leaf("batch", (2, 4, 8))
+    ids["img"] = leaf("img", (2, 3, 8, 8))
+    ids["weight"] = leaf("weight", (16, 3, 3, 3))
+    ids["bias"] = leaf("bias", (16,))
+    ids["q"] = leaf("q", (2, 4, 8, 16))
+    ids["k"] = leaf("k", (2, 4, 8, 16))
+    ids["v"] = leaf("v", (2, 4, 8, 8))
+    ids["mask"] = leaf("mask", (2, 4, 8, 8), torch.bool)
+    ids["lnw"] = leaf("lnw", (8,))
+    ids["empty"] = leaf("empty", ())
+    ids["floatdim"] = leaf("floatdim", (3.7, 8))
+    ids["nonedim"] = leaf("nonedim", (None, 8))
+    ids["pidim"] = leaf("pidim", (sympy.pi, 8))
+    ids["floatconst"] = leaf("floatconst", (sympy.Float(2.5), 8))
+    ids["oodim"] = leaf("oodim", (sympy.oo, 8))
+    ids["hugevec"] = leaf("hugevec", (9007199254740993, 8))
+    ids["v3"] = leaf("v3", (3,))
+    eg.rebuild()
+    return eg, ids
+
+
+def _parity_cases(eg: Any, ids: dict[str, int]) -> list[ENode]:
+    from markat.egraph.slots import Layout
+
+    a, b, c = ids["a"], ids["b"], ids["c"]
+    img, weight, bias = ids["img"], ids["weight"], ids["bias"]
+    q, k, v, mask = ids["q"], ids["k"], ids["v"], ids["mask"]
+    lnw = ids["lnw"]
+    cases: list[ENode] = [
+        ENode("leaf", (), ("a",)),
+        ENode("scalar", (), (1.5,)),
+        ENode("matmul", (a, b)),
+        ENode("matmul", (ids["v1"], ids["v2"])),
+        ENode("matmul", (a, c)),
+        ENode("matmul", (ids["batch"], b)),
+        # Vector branch at m = 2^53 + 1: stepwise float rounding (reviewer fix).
+        ENode("matmul", (ids["hugevec"], ids["v3"])),
+        ENode("cat", (a, a), (1,)),
+        ENode("cat", (a, a), (-1,)),
+        ENode("slice", (a,), (0, 1, 3)),
+        ENode("slice", (a,), (1, 5, 2)),
+        ENode("select", (a,), (1, 2)),
+        ENode("select", (a,), (9, 0)),
+        ENode("select", (a,), ()),
+        ENode("conv2d", (img, weight, bias), (1, 1, 1, 1, 1, 1, 1)),
+        ENode("conv2d", (img, weight), (2, 1, 0, 2, 1, 1, 3)),
+        ENode("conv2d", (a, b), (1, 1, 1, 1, 1, 1, 1)),
+        ENode("add", (a, b)),
+        ENode("sub", (a, b)),
+        ENode("mul", (a, b)),
+        ENode("div", (a, b)),
+        ENode("neg", (a,)),
+        ENode("add", ()),
+        ENode("sdpa", (q, k, v, mask)),
+        ENode("sdpa", (q, k, v)),
+        ENode("sdpa", (c, c, c)),
+        ENode("layer_norm", (ids["sym"], lnw, lnw), ((8,), 1e-5, 1)),
+        ENode("relu", (a,)),
+        ENode("gelu", (a,)),
+        ENode("silu", (a,)),
+        ENode("sigmoid", (a,)),
+        ENode("expand", (a,), (((4, 16),),)),
+        ENode("expand", (a,), (((-1, 8),),)),
+        ENode("expand", (a,), ((("B", 8),),)),
+        ENode("expand", (a,), (4, 16)),
+        ENode("flatten", (a,), (0, 1)),
+        ENode("unsqueeze", (a,), (0,)),
+        ENode("squeeze", (a,), ()),
+        ENode("unflatten", (a,), (0, ((2, 4),))),
+        ENode("transpose", (a,), (0, 1)),
+        ENode("permute", (a,), ((1, 0),)),
+        ENode("reshape", (a,), ((8, 4),)),
+        ENode("contiguous", (a,)),
+        ENode("clone", (a,), (1,)),
+        ENode("frobnicate", (a, b)),
+        ENode("frobnicate", ()),
+        ENode("add", (ids["const"], ids["const"])),
+        ENode("unsqueeze", (ids["none"],), (0,)),
+        ENode("add", (ids["sym"], a)),
+        ENode("add", (ids["mono"], a)),
+        ENode("add", (ids["symdim"], a)),
+        ENode("add", (ids["strdim"], a)),
+        ENode("add", (ids["floatdim"], a)),
+        ENode("add", (ids["nonedim"], a)),
+        ENode("add", (ids["pidim"], a)),
+        ENode("add", (ids["floatconst"], a)),
+        ENode("add", (ids["oodim"], a)),
+        ENode("relu", (ids["floordim"],)),
+    ]
+    identity = Layout.identity((4, 8))
+    assert identity is not None
+    cases.append(ENode("layout", (a,), identity.to_attrs()))
+    permuted = identity.permute((1, 0))
+    assert permuted is not None
+    cases.append(ENode("layout", (a,), permuted.to_attrs()))
+    from markat.egraph.slots import SymDim
+
+    sym_identity = Layout.identity((SymDim(1, (("B", 1),)), 8))
+    assert sym_identity is not None
+    flattened = sym_identity.flatten(0, 1)
+    assert flattened is not None
+    cases.append(ENode("layout", (a,), flattened.to_attrs()))
+    cases.append(ENode("layout", (a,), (1, 2)))
+    return cases
+
+
+def test_native_standard_pricing_matches_python_branch_by_branch() -> None:
+    """Every ``_make_enode_cost_fn`` branch prices identically in Rust."""
+    eg, ids = _parity_engine()
+    fn = _standard_fn({"B": 3})
+    cases = _parity_cases(eg, ids)
+    expected = [fn(enode, eg) for enode in cases]
+    # The bound floor() extent is the one explicit fallback: it prices the
+    # whole batch through Python, so drop that case from the native batch
+    # and pin its fallback separately below.
+    floor_index = next(
+        index
+        for index, enode in enumerate(cases)
+        if enode.op == "relu" and ids["floordim"] in enode.args
+    )
+    native_cases = cases[:floor_index] + cases[floor_index + 1 :]
+    native_expected = expected[:floor_index] + expected[floor_index + 1 :]
+    got = _native_batch(eg, fn, native_cases)
+    assert got is not None
+    assert got == native_expected
+    # Per-node batches agree too (no cross-node state in pricing).
+    for enode, want in zip(native_cases, native_expected, strict=True):
+        assert _native_batch(eg, fn, [enode]) == [want]
+    # Bound non-monomial symbolic extent -> explicit fallback (None).
+    assert _native_batch(eg, fn, [cases[floor_index]]) is None
+    # Unbound: the Python oracle prices the floor extent at the 64 default;
+    # the native encoder must agree without falling back.
+    fn_unbound = _standard_fn({})
+    assert _native_batch(eg, fn_unbound, [cases[floor_index]]) == [
+        fn_unbound(cases[floor_index], eg)
+    ]
+
+
+def test_native_monomial_expr_dim_pricing() -> None:
+    """A sympy monomial extent encodes as a native monomial (tag 2).
+
+    Kept in a fresh engine: the mirror keys symbolic dims by their text,
+    so a SymDim with the same spelling in the same engine would shadow
+    the sympy expression (the documented textual-identity collapse).
+    """
+    import sympy
+
+    eg = _engine()
+    B = sympy.Symbol("B")
+    x = eg.add(
+        ENode("leaf", (), ("x",)),
+        ClassMeta(shape=(2 * B, 8), dtype=torch.float32),
+    )
+    a = eg.add(ENode("leaf", (), ("a",)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+    eg.rebuild()
+    mirror_shape = eg.classes[eg.find(x)].meta.shape
+    assert isinstance(mirror_shape[0], sympy.Expr)
+    enode = ENode("add", (x, a))
+    fn = _standard_fn({"B": 3})
+    params = fn._markat_cost_params
+    classes, _nodes = eg._standard_cost_descriptors([enode], params["bindings"])
+    assert (2, 2, (("B", 1),)) in classes[0][0]
+    assert _native_batch(eg, fn, [enode]) == [fn(enode, eg)]
+    # Unbound monomial: both pricings fall back to the 64 default extent.
+    fn_unbound = _standard_fn({})
+    assert _native_batch(eg, fn_unbound, [enode]) == [fn_unbound(enode, eg)]
+
+
+def test_native_standard_pricing_fallbacks_are_explicit() -> None:
+    """Malformed arities the Python oracle raises on fall back, then raise."""
+    eg, ids = _parity_engine()
+    fn = _standard_fn({"B": 3})
+    malformed = [
+        ENode("matmul", (ids["a"],)),
+        ENode("matmul", (ids["a"], ids["empty"])),
+        ENode("relu", ()),
+        ENode("cat", (ids["a"], ids["c"]), (1,)),
+        ENode("slice", (ids["a"],), (7, 0, 1)),
+        ENode("conv2d", (ids["img"], ids["weight"]), (0, 1, 1, 1, 1, 1, 1)),
+        ENode("conv2d", (ids["img"], ids["weight"]), (1, 1)),
+        ENode("sdpa", (ids["q"], ids["k"])),
+    ]
+    for enode in malformed:
+        assert _native_batch(eg, fn, [enode]) is None, enode.op
+        with pytest.raises(Exception):
+            fn(enode, eg)
+
+
+def test_bridge_extract_with_standard_fn_matches_python_priced_oracle() -> None:
+    """Selection + costs byte-identical: bridge (Rust-priced) vs oracle."""
+    import sympy
+
+    eg = _engine()
+    B = sympy.Symbol("B")
+    x = eg.add(
+        ENode("leaf", (), ("x",)),
+        ClassMeta(shape=(B, 8), dtype=torch.float32),
+    )
+    w = eg.add(
+        ENode("leaf", (), ("w",)),
+        ClassMeta(shape=(8, 16), dtype=torch.float64, is_const=True),
+    )
+    shared = eg.add(ENode("matmul", (x, w)), ClassMeta(shape=(B, 16), dtype=torch.float32))
+    reuse = eg.add(ENode("relu", (shared,)), ClassMeta(shape=(B, 16)))
+    dup = eg.add(ENode("gelu", (shared,)), ClassMeta(shape=(B, 16)))
+    consumer = eg.merge(reuse, dup)
+    other = eg.add(ENode("sigmoid", (shared,)), ClassMeta(shape=(B, 16)))
+    root = eg.add(ENode("add", (consumer, other)), ClassMeta(shape=(B, 16)))
+    eg.rebuild()
+
+    fn = _standard_fn({"B": 5})
+    oracle_entries, oracle_solution = extract_best_with_stats(eg, fn, roots=[root])
+    native_entries = eg.extract_best(fn, roots=[root])
+    assert native_entries == oracle_entries
+    assert oracle_solution.total > 0.0
+    # The island costs themselves are identical, node for node.
+    island = build_island(eg, fn, [root])
+    assert _native_batch(eg, fn, [node.enode for node in island.nodes]) == [
+        node.cost for node in island.nodes
+    ]
+
+
+def test_instance_overridden_matmul_flops_stays_on_python_pricing() -> None:
+    """An instance-attribute ``matmul_flops`` override keeps Python pricing."""
+    from markat.cost_model import RooflineCostModel
+    from markat.egraph.pass_runner import _make_enode_cost_fn
+
+    eg = _engine()
+    x = _leaf(eg, "x")
+    w = _leaf(eg, "w")
+    root = eg.add(ENode("matmul", (x, w)), _meta())
+    eg.rebuild()
+    model = RooflineCostModel()
+    calls: list[tuple[Any, Any]] = []
+
+    def counting(shape_a: Any, shape_b: Any) -> float:
+        calls.append((shape_a, shape_b))
+        return 123.0
+
+    model.matmul_flops = counting  # type: ignore[method-assign]
+    fn = _make_enode_cost_fn(model, {})
+    assert getattr(fn, "_markat_cost_params", None) is None
+    entries = eg.extract_best(fn, roots=[root])
+    assert calls
+    assert entries[eg.find(root)][1].op == "matmul"
+
+
+def test_pricing_batch_length_mismatch_is_rejected() -> None:
+    """A batch pricing that returns the wrong count fails the island build."""
+    eg = _engine()
+    root, _, _ = _fanout_graph(eg, 3)
+    with pytest.raises(ValueError, match="pricing batch length"):
+        build_island(eg, _fanout_costs, [root], pricing=lambda enodes: [1.0])
+
+
+def test_subclassed_cost_model_stays_on_python_pricing() -> None:
+    """A ``matmul_flops`` override must not be priced by the native twin."""
+    from markat.cost_model import RooflineCostModel
+    from markat.egraph.pass_runner import _make_enode_cost_fn
+
+    class _CountingModel(RooflineCostModel):
+        def __init__(self) -> None:
+            super().__init__()
+            self.matmul_calls = 0
+
+        def matmul_flops(self, shape_a: Any, shape_b: Any) -> float:
+            self.matmul_calls += 1
+            return super().matmul_flops(shape_a, shape_b)
+
+    eg = _engine()
+    x = _leaf(eg, "x")
+    w = _leaf(eg, "w")
+    root = eg.add(ENode("matmul", (x, w)), _meta())
+    eg.rebuild()
+    model = _CountingModel()
+    fn = _make_enode_cost_fn(model, {})
+    assert getattr(fn, "_markat_cost_params", None) is None
+    entries = eg.extract_best(fn, roots=[root])
+    assert model.matmul_calls >= 1
+    assert entries[eg.find(root)][1].op == "matmul"
+
+
+def test_corpus_extract_selections_match_with_marker_stripped() -> None:
+    """End-to-end: simplify() agrees with/without native standard pricing."""
+    import markat
+    import markat.egraph.pass_runner as pass_runner
+    from corpus.builders import CORPUS, fp32_config
+
+    real_make = pass_runner._make_enode_cost_fn
+
+    def unmarked(cost_model: Any, bindings: Any = None) -> Any:
+        fn = real_make(cost_model, bindings)
+        fn.__dict__.pop("_markat_cost_params", None)
+        return fn
+
+    def run(entry_name: str, strip_marker: bool) -> Any:
+        entry = CORPUS[entry_name]
+        if strip_marker:
+            pass_runner._make_enode_cost_fn = unmarked
+        try:
+            torch.manual_seed(entry.seed)
+            model = entry.build()
+            inputs = tuple(
+                torch.randn(shape, generator=torch.Generator().manual_seed(entry.seed))
+                for shape in entry.input_shapes
+            )
+            gm, report = markat.simplify(
+                model,
+                example_inputs=inputs,
+                config=fp32_config(),
+                dynamic_shapes=entry.dynamic_shapes,
+            )
+        finally:
+            pass_runner._make_enode_cost_fn = real_make
+        signature = (
+            tuple((node.op, str(node.target)) for node in gm.graph.nodes),
+            tuple(
+                (event.phase, event.rule_name, event.nodes_before, event.nodes_after)
+                for event in report.rewrites
+            ),
+        )
+        return signature
+
+    for entry_name in ("shared_qkv_deep_dag", "dynamic_shapes_mlp_vit"):
+        assert run(entry_name, strip_marker=False) == run(entry_name, strip_marker=True), (
+            entry_name
+        )

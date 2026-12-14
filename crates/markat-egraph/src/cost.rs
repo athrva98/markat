@@ -1,0 +1,1224 @@
+//! Native standard-cost pricing for extraction (MKT-1380 slice 1).
+//!
+//! This module is the Rust twin of the Python `_make_enode_cost_fn` closure
+//! in `src/markat/egraph/pass_runner.py`: given each candidate e-node's op,
+//! argument classes (shape/dtype/const metadata), and attributes, plus the
+//! symbol bindings and the three scalar parameters the closure captures
+//! (work scale, per-op tiebreak, const-op cost), it returns the exact same
+//! work-unit cost the Python oracle computes, branch for branch. The bridge
+//! (`EGraphEngine.extract_best`) prices a whole island with one batch call
+//! here instead of invoking the Python closure once per e-node; the Python
+//! closure stays as the parity oracle in tests and as the explicit fallback
+//! for custom cost functions and for the inputs this module declines.
+//!
+//! # Declines (explicit fallback, never approximation)
+//!
+//! [`price_nodes`] returns `Err(reason)` — and the caller must price in
+//! Python — for every input whose Python cost is not reproduced exactly:
+//!
+//! * an attribute an op branch reads via Python `int(...)` that is neither
+//!   an integer, a finite in-range float, nor a decimal string (bools ride
+//!   in attrs as the bridge's "other" encoding, tuples, symbolic text);
+//! * an op whose Python branch indexes an operand the e-node does not have
+//!   (the oracle raises `IndexError`/`ZeroDivisionError` there, and the
+//!   fallback reproduces that raise);
+//! * an axis/length the oracle would index out of range;
+//! * an integer intermediate that overflows the exact `i128` accumulators
+//!   (the oracle's arbitrary-precision ints have no bound), or a conv
+//!   stride of zero (the oracle raises `ZeroDivisionError`);
+//! * a layout whose materialisation steps cannot be mirrored (the oracle
+//!   raises while listing them).
+//!
+//! Dimension resolution mirrors `cost_model._resolve_dim_value` exactly for
+//! the encodings the bridge produces: concrete ints clamp at 1, named
+//! symbols resolve through the bindings (else the 64 default), monomial
+//! expressions (`12*B*S`, `B**2`) evaluate when every factor is bound
+//! (else 64), and the bridge encodes everything else — `SymDim` objects,
+//! unbound or non-monomial symbolic extents, opaque objects — either as the
+//! 64 default (when the oracle provably returns it) or as a whole-batch
+//! fallback signal (bound non-monomial expressions such as `floor(B/2)`,
+//! whose `sympy.simplify` evaluation this module does not reproduce).
+//!
+//! The `matmul_flops` formula is the parameter-free branch of
+//! `RooflineCostModel.matmul_flops`; the bridge only marks a cost function
+//! as standard when the model class is exactly `RooflineCostModel`, so a
+//! subclass overriding `matmul_flops` keeps Python pricing.
+
+use std::collections::HashMap;
+
+use crate::egraph::Attr;
+use crate::slots::{Layout, SymDim};
+
+/// One shape dimension as encoded by the Python bridge.
+///
+/// The variants mirror the dispatch in `cost_model._resolve_dim_value`:
+/// plain ints, named symbols, monomial expressions, and the conservative
+/// 64 default for everything the oracle resolves to `default_sym`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CostDim {
+    /// A concrete integer extent (clamped to at least 1 on resolution).
+    Int(i64),
+    /// A named symbol, resolved through the bindings when present.
+    Symbol(String),
+    /// A monomial `coeff * prod(symbol ** exp)` (e.g. `12*B*S`).
+    Mono {
+        /// Positive integer coefficient as written (may be any i64 the
+        /// bridge could encode; evaluation is exact or declines).
+        coeff: i64,
+        /// `(symbol, exponent)` factors.
+        factors: Vec<(String, u32)>,
+    },
+    /// The oracle's conservative default extent (64).
+    Default,
+}
+
+/// Per-class metadata the pricing branches read: shape, dtype, constness.
+#[derive(Clone, Debug)]
+pub struct CostClass {
+    /// Inferred shape, or `None` when unknown (the oracle prices a missing
+    /// shape as `(64, 64)`).
+    pub shape: Option<Vec<CostDim>>,
+    /// Torch dtype tag (`"torch.float32"`), when the class carries one.
+    pub dtype_tag: Option<String>,
+    /// Whether the Python mirror held an actual `torch.dtype` object.
+    ///
+    /// `_dtype_bytes` keys its table on `torch.dtype` objects, so a mirror
+    /// string spelling prices at the 4-byte default even when it names
+    /// `torch.float64`; the bridge encodes that distinction here.
+    pub dtype_known: bool,
+    /// Whether every representation in the class is compile-time constant.
+    pub is_const: bool,
+}
+
+/// One candidate e-node to price: op, argument class indices, attributes.
+#[derive(Clone, Debug)]
+pub struct CostNode {
+    /// Operator name.
+    pub op: String,
+    /// Indices into the `classes` slice passed to [`price_nodes`].
+    pub args: Vec<usize>,
+    /// Positional attributes in the bridge's tagged encoding.
+    pub attrs: Vec<Attr>,
+}
+
+/// The scalar parameters the Python closure captures, passed once per batch.
+#[derive(Clone, Debug)]
+pub struct CostContext {
+    /// Symbol bindings for dynamic extents (`str(name) -> int(value)`).
+    pub bindings: HashMap<String, i64>,
+    /// Scale applied to `(flops + mem_bytes)` (1e-9 in the oracle).
+    pub work_scale: f64,
+    /// Fixed per-op tiebreak added to every priced op (1e-5).
+    pub op_tiebreak: f64,
+    /// Cost of an op whose arguments are all compile-time constants (1e-7).
+    pub const_op_cost: f64,
+}
+
+impl CostContext {
+    /// Build a context from `(name, value)` binding pairs.
+    pub fn new(
+        bindings: Vec<(String, i64)>,
+        work_scale: f64,
+        op_tiebreak: f64,
+        const_op_cost: f64,
+    ) -> Self {
+        Self {
+            bindings: bindings.into_iter().collect(),
+            work_scale,
+            op_tiebreak,
+            const_op_cost,
+        }
+    }
+}
+
+/// Bytes per element for a dtype tag, mirroring `cost_model._dtype_bytes`.
+///
+/// Only an actual `torch.dtype` mirror value (`known`) hits the table;
+/// `None`, mirror strings, and unknown spellings price at the 4-byte
+/// default, exactly like the oracle's `mapping.get(dtype, 4)`.
+pub fn dtype_bytes(tag: Option<&str>, known: bool) -> i64 {
+    if !known {
+        return 4;
+    }
+    match tag.map(|tag| tag.strip_prefix("torch.").unwrap_or(tag)) {
+        Some("float64") => 8,
+        Some("float32") => 4,
+        Some("float16") | Some("bfloat16") => 2,
+        Some("int64") => 8,
+        Some("int32") => 4,
+        Some("int16") => 2,
+        Some("int8") | Some("uint8") | Some("bool") => 1,
+        _ => 4,
+    }
+}
+
+/// Resolve one encoded dimension exactly like `_resolve_dim_value` does for
+/// the object the bridge encoded it from (see the module docs).
+fn resolve_dim(dim: &CostDim, ctx: &CostContext) -> Result<i64, String> {
+    match dim {
+        CostDim::Int(value) => Ok((*value).max(1)),
+        CostDim::Default => Ok(64),
+        CostDim::Symbol(name) => Ok(match ctx.bindings.get(name) {
+            Some(value) => (*value).max(1),
+            None => 64,
+        }),
+        CostDim::Mono { coeff, factors } => {
+            let mut total: i128 = i128::from(*coeff);
+            for (name, exponent) in factors {
+                let Some(value) = ctx.bindings.get(name) else {
+                    return Ok(64);
+                };
+                let power = i128::from(*value)
+                    .checked_pow(*exponent)
+                    .ok_or_else(|| "monomial overflow".to_string())?;
+                total = total
+                    .checked_mul(power)
+                    .ok_or_else(|| "monomial overflow".to_string())?;
+            }
+            let clamped = total.max(1);
+            i64::try_from(clamped).map_err(|_| "monomial overflow".to_string())
+        }
+    }
+}
+
+/// Element count of a resolved shape, re-resolving derived extents through
+/// the oracle's clamp (`_numel_from_shape` maps every dim through
+/// `_resolve_dim_value`, so a derived 0 or negative extent counts as 1).
+fn numel(shape: &[i64]) -> Result<i128, String> {
+    let mut total: i128 = 1;
+    for &dim in shape {
+        total = total
+            .checked_mul(i128::from(dim.max(1)))
+            .ok_or_else(|| "numel overflow".to_string())?;
+    }
+    Ok(total)
+}
+
+fn sum_numel(shapes: &[Vec<i64>]) -> Result<i128, String> {
+    let mut total: i128 = 0;
+    for shape in shapes {
+        total = total
+            .checked_add(numel(shape)?)
+            .ok_or_else(|| "numel overflow".to_string())?;
+    }
+    Ok(total)
+}
+
+fn checked_product(values: &[i128]) -> Result<i128, String> {
+    let mut total: i128 = 1;
+    for &value in values {
+        total = total
+            .checked_mul(value)
+            .ok_or_else(|| "product overflow".to_string())?;
+    }
+    Ok(total)
+}
+
+/// Exact port of `RooflineCostModel.matmul_flops` over resolved shapes.
+fn matmul_flops(a: &[i64], b: &[i64]) -> Result<f64, String> {
+    if a.is_empty() || b.is_empty() {
+        return Ok(0.0);
+    }
+    if a.len() == 1 && b.len() == 1 {
+        return Ok(2.0 * a[0] as f64);
+    }
+    if b.len() == 1 {
+        let k = i128::from(b[0]);
+        let m = if a.len() > 1 {
+            checked_product(
+                &a[..a.len() - 1]
+                    .iter()
+                    .map(|&d| i128::from(d))
+                    .collect::<Vec<_>>(),
+            )?
+        } else {
+            1
+        };
+        // The oracle computes `2.0 * m * k` stepwise (float(m) rounds
+        // first, then the float multiply by float(k)), which differs by
+        // ulps from rounding the exact product once when m >= 2^53.
+        // Mirror the oracle's operation order exactly.
+        return Ok(2.0 * m as f64 * k as f64);
+    }
+    let k = i128::from(a[a.len() - 1]);
+    let m = if a.len() >= 2 {
+        i128::from(a[a.len() - 2])
+    } else {
+        1
+    };
+    let n = i128::from(b[b.len() - 1]);
+    let prefix_a = &a[..a.len().saturating_sub(2)];
+    let prefix_b = &b[..b.len().saturating_sub(2)];
+    let mut batch: i128 = 1;
+    for (da, db) in prefix_a.iter().rev().zip(prefix_b.iter().rev()) {
+        batch = batch
+            .checked_mul(i128::from((*da).max(*db)))
+            .ok_or_else(|| "matmul batch overflow".to_string())?;
+    }
+    if prefix_a.len() > prefix_b.len() {
+        for &d in &prefix_a[..prefix_a.len() - prefix_b.len()] {
+            batch = batch
+                .checked_mul(i128::from(d))
+                .ok_or_else(|| "matmul batch overflow".to_string())?;
+        }
+    } else if prefix_b.len() > prefix_a.len() {
+        for &d in &prefix_b[..prefix_b.len() - prefix_a.len()] {
+            batch = batch
+                .checked_mul(i128::from(d))
+                .ok_or_else(|| "matmul batch overflow".to_string())?;
+        }
+    }
+    Ok((2 * batch * m * n * k) as f64)
+}
+
+/// Right-aligned broadcast of batch shapes (`_broadcast_batch_extents`).
+fn broadcast_batch_extents(shapes: &[&[i64]]) -> Option<Vec<i64>> {
+    let rank = shapes.iter().map(|shape| shape.len()).max().unwrap_or(0);
+    let mut result = Vec::with_capacity(rank);
+    for column in 0..rank {
+        let mut extent: i64 = 1;
+        for shape in shapes {
+            let offset = rank - shape.len();
+            let dim = if column < offset {
+                1
+            } else {
+                shape[column - offset]
+            };
+            if dim > extent {
+                extent = dim;
+            }
+        }
+        for shape in shapes {
+            let offset = rank - shape.len();
+            let dim = if column < offset {
+                1
+            } else {
+                shape[column - offset]
+            };
+            if dim != 1 && dim != extent {
+                return None;
+            }
+        }
+        result.push(extent);
+    }
+    Some(result)
+}
+
+/// Normalise a Python-style axis (negative wraps) or decline.
+fn norm_axis(axis: i64, len: usize) -> Result<usize, String> {
+    let normalized = if axis < 0 { axis + len as i64 } else { axis };
+    if normalized < 0 || normalized >= len as i64 {
+        return Err(format!("axis {axis} out of range for rank {len}"));
+    }
+    Ok(normalized as usize)
+}
+
+/// Python `int(attr)` for the bridge's tagged encodings, or decline.
+///
+/// Ints pass through, finite in-range floats truncate toward zero (Python
+/// `int()` semantics), and decimal strings parse (surrounding whitespace
+/// and digit-group underscores included, matching Python `int(str)`).
+/// Everything else declines to the Python fallback.
+fn int_value(attr: &Attr) -> Result<i64, String> {
+    match attr {
+        Attr::Int(value) => Ok(*value),
+        Attr::Float(bits) => {
+            let value = f64::from_bits(*bits);
+            if !value.is_finite()
+                || !(-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&value)
+            {
+                return Err("non-finite or out-of-range float attribute".to_string());
+            }
+            Ok(value as i64)
+        }
+        Attr::Str(text) => {
+            let cleaned: String = text.trim().chars().filter(|c| *c != '_').collect();
+            cleaned
+                .parse::<i64>()
+                .map_err(|_| format!("attribute {text:?} is not an integer"))
+        }
+        Attr::Tuple(_) => Err("tuple attribute is not an integer".to_string()),
+        Attr::Other(_) => Err("opaque attribute is not an integer".to_string()),
+    }
+}
+
+fn int_attr(attrs: &[Attr], index: usize) -> Result<i64, String> {
+    match attrs.get(index) {
+        Some(attr) => int_value(attr),
+        None => Err(format!("missing attribute {index}")),
+    }
+}
+
+fn first_ints(attrs: &[Attr], count: usize) -> Result<Vec<i64>, String> {
+    if attrs.len() < count {
+        return Err(format!(
+            "expected at least {count} attributes, got {}",
+            attrs.len()
+        ));
+    }
+    attrs[..count].iter().map(int_value).collect()
+}
+
+/// Floor division matching Python `//` for possibly negative operands.
+fn floor_div(a: i128, b: i128) -> i128 {
+    let quotient = a / b;
+    let remainder = a % b;
+    if remainder != 0 && ((remainder < 0) != (b < 0)) {
+        quotient - 1
+    } else {
+        quotient
+    }
+}
+
+/// One materialisation step of a layout (`_layout_steps` output rows). Only
+/// reshape payloads are inspected (for symbolic extents); permute steps
+/// carry no extents, so they are recorded by kind alone.
+enum Step {
+    Reshape(Vec<SymDim>),
+    Permute,
+}
+
+/// Exact port of `pass_runner._layout_steps`: the concrete
+/// reshape/permute steps that materialise `layout`.
+fn layout_steps(layout: &Layout) -> Result<Vec<Step>, String> {
+    let blocks = &layout.blocks;
+    let mut base_entries: Vec<Option<usize>> = Vec::new();
+    for base in 0..layout.base_shape.len() {
+        let indices: Vec<usize> = blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, block)| block.base == base)
+            .map(|(index, _)| index)
+            .collect();
+        if indices.is_empty() {
+            base_entries.push(None);
+        } else {
+            base_entries.extend(indices.into_iter().map(Some));
+        }
+    }
+    let base_sizes: Vec<SymDim> = base_entries
+        .iter()
+        .map(|entry| match entry {
+            None => SymDim::Int(1),
+            Some(index) => blocks[*index].extent.clone(),
+        })
+        .collect();
+
+    let mut iteration_entries: Vec<Option<usize>> = Vec::new();
+    let mut position = 0usize;
+    for &count in &layout.groups {
+        if count == 0 {
+            iteration_entries.push(None);
+        } else {
+            for _ in 0..count {
+                iteration_entries.push(Some(position));
+                position += 1;
+            }
+        }
+    }
+    let iteration_sizes: Vec<SymDim> = iteration_entries
+        .iter()
+        .map(|entry| match entry {
+            None => SymDim::Int(1),
+            Some(index) => blocks[*index].extent.clone(),
+        })
+        .collect();
+
+    let mut steps: Vec<Step> = Vec::new();
+    if iteration_entries.len() == base_entries.len() {
+        let mut current: Vec<SymDim> = layout.base_shape.clone();
+        if base_sizes != layout.base_shape {
+            steps.push(Step::Reshape(base_sizes.clone()));
+            current = base_sizes;
+        }
+        let units: Vec<usize> = base_entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.is_none())
+            .map(|(index, _)| index)
+            .collect();
+        let mut filled: Vec<usize> = Vec::with_capacity(iteration_entries.len());
+        let mut unit_cursor = 0usize;
+        for entry in &iteration_entries {
+            match entry {
+                None => {
+                    let unit = units
+                        .get(unit_cursor)
+                        .ok_or_else(|| "layout unit cursor out of range".to_string())?;
+                    filled.push(*unit);
+                    unit_cursor += 1;
+                }
+                Some(index) => {
+                    let found = base_entries
+                        .iter()
+                        .position(|candidate| candidate == &Some(*index))
+                        .ok_or_else(|| "layout block missing from base entries".to_string())?;
+                    filled.push(found);
+                }
+            }
+        }
+        let identity: Vec<usize> = (0..filled.len()).collect();
+        if filled != identity {
+            steps.push(Step::Permute);
+            current = iteration_sizes;
+        }
+        if layout.shape != current {
+            steps.push(Step::Reshape(layout.shape.clone()));
+        }
+    } else {
+        let mut base_order: Vec<usize> = (0..blocks.len()).collect();
+        base_order.sort_by_key(|&index| (blocks[index].base, index));
+        let block_base_sizes: Vec<SymDim> = base_order
+            .iter()
+            .map(|&index| blocks[index].extent.clone())
+            .collect();
+        let mut position_of = vec![0usize; blocks.len()];
+        for (rank, &index) in base_order.iter().enumerate() {
+            position_of[index] = rank;
+        }
+        let permutation: Vec<usize> = (0..blocks.len()).map(|index| position_of[index]).collect();
+        let mut current: Vec<SymDim> = layout.base_shape.clone();
+        if block_base_sizes != current {
+            steps.push(Step::Reshape(block_base_sizes.clone()));
+            current = block_base_sizes;
+        }
+        let identity: Vec<usize> = (0..permutation.len()).collect();
+        if permutation != identity {
+            steps.push(Step::Permute);
+            current = blocks.iter().map(|block| block.extent.clone()).collect();
+        }
+        if layout.shape != current {
+            steps.push(Step::Reshape(layout.shape.clone()));
+        }
+    }
+    Ok(steps)
+}
+
+fn price_one(node: &CostNode, classes: &[CostClass], ctx: &CostContext) -> Result<f64, String> {
+    if node.op == "leaf" || node.op == "scalar" {
+        return Ok(0.0);
+    }
+    let mut arg_classes: Vec<&CostClass> = Vec::with_capacity(node.args.len());
+    for &index in &node.args {
+        let class = classes
+            .get(index)
+            .ok_or_else(|| format!("argument class {index} out of range"))?;
+        arg_classes.push(class);
+    }
+    if !arg_classes.is_empty() && arg_classes.iter().all(|class| class.is_const) {
+        return Ok(ctx.const_op_cost);
+    }
+    let mut arg_shapes: Vec<Vec<i64>> = Vec::with_capacity(arg_classes.len());
+    for class in &arg_classes {
+        match &class.shape {
+            Some(dims) => {
+                let mut resolved = Vec::with_capacity(dims.len());
+                for dim in dims {
+                    resolved.push(resolve_dim(dim, ctx)?);
+                }
+                arg_shapes.push(resolved);
+            }
+            None => arg_shapes.push(vec![64, 64]),
+        }
+    }
+    let dt_bytes = match arg_classes.first() {
+        Some(class) => dtype_bytes(class.dtype_tag.as_deref(), class.dtype_known),
+        None => dtype_bytes(Some("torch.float32"), true),
+    };
+    let dt = dt_bytes as f64;
+    let shape_at = |index: usize| -> Result<&Vec<i64>, String> {
+        arg_shapes
+            .get(index)
+            .ok_or_else(|| format!("missing operand shape {index}"))
+    };
+
+    let mut flops = 0.0f64;
+    let mut mem_bytes = 0.0f64;
+
+    match node.op.as_str() {
+        "matmul" => {
+            let s0 = shape_at(0)?.clone();
+            let s1 = shape_at(1)?.clone();
+            flops = matmul_flops(&s0, &s1)?;
+            let last = *s1
+                .last()
+                .ok_or_else(|| "matmul second operand has empty shape".to_string())?;
+            let mut out_s: Vec<i64> = s0[..s0.len().saturating_sub(1)].to_vec();
+            out_s.push(last);
+            let mut total = numel(&s0)?;
+            total = total
+                .checked_add(numel(&s1)?)
+                .ok_or_else(|| "matmul traffic overflow".to_string())?;
+            total = total
+                .checked_add(numel(&out_s)?)
+                .ok_or_else(|| "matmul traffic overflow".to_string())?;
+            mem_bytes = total as f64 * dt;
+        }
+        "cat" => {
+            let axis = int_attr(&node.attrs, 0)?;
+            let first = shape_at(0)?.clone();
+            let base_axis = norm_axis(axis, first.len())?;
+            let mut axis_sum: i128 = 0;
+            for shape in &arg_shapes {
+                let at = norm_axis(axis, shape.len())?;
+                axis_sum = axis_sum
+                    .checked_add(i128::from(shape[at]))
+                    .ok_or_else(|| "cat axis sum overflow".to_string())?;
+            }
+            let mut base = first;
+            base[base_axis] =
+                i64::try_from(axis_sum).map_err(|_| "cat axis overflow".to_string())?;
+            let out_n = numel(&base)?;
+            flops = out_n as f64;
+            let total = sum_numel(&arg_shapes)?
+                .checked_add(out_n)
+                .ok_or_else(|| "cat traffic overflow".to_string())?;
+            mem_bytes = total as f64 * dt;
+        }
+        "slice" => {
+            let values = first_ints(&node.attrs, 3)?;
+            let (axis, start, end) = (values[0], values[1], values[2]);
+            let mut source = shape_at(0)?.clone();
+            let at = norm_axis(axis, source.len())?;
+            source[at] = end
+                .checked_sub(start)
+                .ok_or_else(|| "slice extent overflow".to_string())?;
+            let out_n = numel(&source)?;
+            mem_bytes = out_n as f64 * dt * 0.15;
+        }
+        "select" => {
+            let in_shape = shape_at(0)?.clone();
+            let dim = if node.attrs.is_empty() {
+                -1
+            } else {
+                int_attr(&node.attrs, 0)?
+            };
+            let out_shape: Vec<i64> = if dim >= 0 && (dim as usize) < in_shape.len() {
+                let at = dim as usize;
+                let mut out = in_shape[..at].to_vec();
+                out.extend_from_slice(&in_shape[at + 1..]);
+                out
+            } else {
+                in_shape
+            };
+            let out_n = numel(&out_shape)?;
+            mem_bytes = out_n as f64 * dt * 0.15;
+        }
+        "conv2d" => {
+            let values = first_ints(&node.attrs, 7)?;
+            let in_s = shape_at(0)?.clone();
+            let weight_s = shape_at(1)?.clone();
+            if in_s.len() != 4 || weight_s.len() != 4 {
+                flops = 0.0;
+                mem_bytes = 0.0;
+            } else {
+                let (stride_h, stride_w, pad_h, pad_w, dil_h, dil_w, groups) = (
+                    i128::from(values[0]),
+                    i128::from(values[1]),
+                    i128::from(values[2]),
+                    i128::from(values[3]),
+                    i128::from(values[4]),
+                    i128::from(values[5]),
+                    i128::from(values[6]),
+                );
+                if stride_h == 0 || stride_w == 0 {
+                    return Err("conv2d stride is zero".to_string());
+                }
+                let (batch, channels) = (i128::from(in_s[0]), i128::from(in_s[1]));
+                let (out_channels, kernel_h, kernel_w) = (
+                    i128::from(weight_s[0]),
+                    i128::from(weight_s[2]),
+                    i128::from(weight_s[3]),
+                );
+                let out_h_raw = floor_div(
+                    i128::from(in_s[2]) + 2 * pad_h - dil_h * (kernel_h - 1) - 1,
+                    stride_h,
+                ) + 1;
+                let out_w_raw = floor_div(
+                    i128::from(in_s[3]) + 2 * pad_w - dil_w * (kernel_w - 1) - 1,
+                    stride_w,
+                ) + 1;
+                let out_h = out_h_raw.max(0);
+                let out_w = out_w_raw.max(0);
+                let grouped_channels = channels / groups.max(1);
+                flops = checked_product(&[
+                    2,
+                    batch,
+                    out_channels,
+                    out_h,
+                    out_w,
+                    grouped_channels,
+                    kernel_h,
+                    kernel_w,
+                ])? as f64;
+                let out_s: Vec<i64> = vec![
+                    in_s[0],
+                    weight_s[0],
+                    i64::try_from(out_h).map_err(|_| "conv output overflow".to_string())?,
+                    i64::try_from(out_w).map_err(|_| "conv output overflow".to_string())?,
+                ];
+                let total = sum_numel(&arg_shapes)?
+                    .checked_add(numel(&out_s)?)
+                    .ok_or_else(|| "conv traffic overflow".to_string())?;
+                mem_bytes = total as f64 * dt;
+            }
+        }
+        "add" | "sub" | "mul" | "div" | "neg" => {
+            let mut out_n: i128 = 64;
+            let mut seen = false;
+            for shape in &arg_shapes {
+                let n = numel(shape)?;
+                if !seen || n > out_n {
+                    out_n = n;
+                }
+                seen = true;
+            }
+            flops = out_n as f64;
+            let total = sum_numel(&arg_shapes)?
+                .checked_add(out_n)
+                .ok_or_else(|| "elementwise traffic overflow".to_string())?;
+            mem_bytes = total as f64 * dt;
+        }
+        "sdpa" => {
+            let q_shape = shape_at(0)?.clone();
+            let k_shape = shape_at(1)?.clone();
+            let v_shape = shape_at(2)?.clone();
+            if q_shape.len() >= 2 && k_shape.len() >= 2 && v_shape.len() >= 2 {
+                let batch = broadcast_batch_extents(&[
+                    &q_shape[..q_shape.len() - 2],
+                    &k_shape[..k_shape.len() - 2],
+                    &v_shape[..v_shape.len() - 2],
+                ]);
+                let mut batch_n: i128 = 1;
+                if let Some(extents) = &batch {
+                    for &extent in extents {
+                        batch_n = batch_n
+                            .checked_mul(i128::from(extent))
+                            .ok_or_else(|| "sdpa batch overflow".to_string())?;
+                    }
+                }
+                let scores = batch_n
+                    .checked_mul(i128::from(q_shape[q_shape.len() - 2]))
+                    .and_then(|value| value.checked_mul(i128::from(k_shape[k_shape.len() - 2])))
+                    .ok_or_else(|| "sdpa scores overflow".to_string())?;
+                flops = scores as f64
+                    * (2.0 * q_shape[q_shape.len() - 1] as f64
+                        + 5.0
+                        + 2.0 * v_shape[v_shape.len() - 1] as f64);
+                let mut out_shape: Vec<i64> = batch.clone().unwrap_or_default();
+                out_shape.push(q_shape[q_shape.len() - 2]);
+                out_shape.push(v_shape[v_shape.len() - 1]);
+                let total = sum_numel(&arg_shapes)?
+                    .checked_add(numel(&out_shape)?)
+                    .ok_or_else(|| "sdpa traffic overflow".to_string())?;
+                mem_bytes = total as f64 * dt;
+            } else {
+                flops = 0.0;
+                mem_bytes = 0.0;
+            }
+        }
+        "layer_norm" => {
+            let out_n = numel(shape_at(0)?)?;
+            flops = 5.0 * out_n as f64;
+            let total = sum_numel(&arg_shapes)?
+                .checked_add(out_n)
+                .ok_or_else(|| "layer_norm traffic overflow".to_string())?;
+            mem_bytes = total as f64 * dt;
+        }
+        "relu" | "gelu" | "silu" | "sigmoid" => {
+            let out_n = numel(shape_at(0)?)?;
+            flops = out_n as f64;
+            mem_bytes = 2.0 * out_n as f64 * dt;
+        }
+        "layout" => {
+            let Some(layout) = Layout::from_attrs(&node.attrs) else {
+                return Ok(ctx.op_tiebreak);
+            };
+            let steps = layout_steps(&layout)?;
+            let symbolic = steps.iter().any(|step| {
+                matches!(step, Step::Reshape(dims) if dims.iter().any(|dim| matches!(dim, SymDim::Mono{..})))
+            });
+            if symbolic {
+                return Ok(f64::INFINITY);
+            }
+            let out_n = numel(shape_at(0)?)?;
+            let step_count = steps.len() as f64;
+            let mem = step_count * out_n as f64 * dt * 0.15;
+            return Ok(mem * ctx.work_scale + step_count * ctx.op_tiebreak);
+        }
+        "expand" => {
+            let in_shape = shape_at(0)?.clone();
+            let sizes: Vec<Attr> = match node.attrs.first() {
+                Some(Attr::Tuple(items)) => items.clone(),
+                _ => Vec::new(),
+            };
+            let mut out_shape = in_shape.clone();
+            let sizes_are_ints = !sizes.is_empty()
+                && sizes
+                    .iter()
+                    .all(|item| matches!(item, Attr::Int(value) if *value >= -1));
+            if sizes_are_ints {
+                let size_values: Vec<i64> = sizes
+                    .iter()
+                    .map(|item| match item {
+                        Attr::Int(value) => *value,
+                        _ => unreachable!("checked above"),
+                    })
+                    .collect();
+                let (lead, aligned): (Vec<i64>, Vec<i64>) = if size_values.len() < in_shape.len() {
+                    let split = in_shape.len() - size_values.len();
+                    (in_shape[..split].to_vec(), in_shape[split..].to_vec())
+                } else {
+                    let mut aligned = vec![1i64; size_values.len() - in_shape.len()];
+                    aligned.extend_from_slice(&in_shape);
+                    (Vec::new(), aligned)
+                };
+                let target: Vec<i64> = size_values
+                    .iter()
+                    .enumerate()
+                    .map(|(index, size)| if *size == -1 { aligned[index] } else { *size })
+                    .collect();
+                if target.iter().all(|dim| *dim >= 0) {
+                    out_shape = lead;
+                    out_shape.extend_from_slice(&target);
+                }
+            }
+            let out_n = numel(&out_shape)?;
+            mem_bytes = out_n as f64 * dt * 0.15;
+        }
+        "flatten" | "unsqueeze" | "squeeze" | "unflatten" | "transpose" | "permute" | "reshape" => {
+            let out_n = numel(shape_at(0)?)?;
+            mem_bytes = out_n as f64 * dt * 0.15;
+        }
+        "contiguous" | "clone" => {
+            let out_n = numel(shape_at(0)?)?;
+            let total = numel(shape_at(0)?)?
+                .checked_add(out_n)
+                .ok_or_else(|| "copy traffic overflow".to_string())?;
+            mem_bytes = total as f64 * dt;
+        }
+        _ => {}
+    }
+
+    Ok((flops + mem_bytes) * ctx.work_scale + ctx.op_tiebreak)
+}
+
+/// Price every node, or decline the whole batch with the first reason.
+///
+/// The batch is all-or-nothing mirroring the oracle: the bridge either
+/// prices the entire island natively or re-prices it in Python, so a single
+/// declined node never mixes two pricings inside one extraction.
+pub fn price_nodes(
+    nodes: &[CostNode],
+    classes: &[CostClass],
+    ctx: &CostContext,
+) -> Result<Vec<f64>, String> {
+    let mut prices = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        prices.push(price_one(node, classes, ctx)?);
+    }
+    Ok(prices)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ctx() -> CostContext {
+        CostContext::new(
+            vec![("B".to_string(), 3), ("S".to_string(), 5)],
+            1e-9,
+            1e-5,
+            1e-7,
+        )
+    }
+
+    fn class(shape: Option<Vec<CostDim>>, dtype: Option<&str>, is_const: bool) -> CostClass {
+        CostClass {
+            shape,
+            dtype_tag: dtype.map(str::to_string),
+            dtype_known: dtype.is_some(),
+            is_const,
+        }
+    }
+
+    fn ints(values: &[i64]) -> Option<Vec<CostDim>> {
+        Some(values.iter().map(|value| CostDim::Int(*value)).collect())
+    }
+
+    fn node(op: &str, args: &[usize], attrs: Vec<Attr>) -> CostNode {
+        CostNode {
+            op: op.to_string(),
+            args: args.to_vec(),
+            attrs,
+        }
+    }
+
+    #[test]
+    fn dtype_table_matches_oracle() {
+        assert_eq!(dtype_bytes(Some("torch.float64"), true), 8);
+        assert_eq!(dtype_bytes(Some("torch.float32"), true), 4);
+        assert_eq!(dtype_bytes(Some("float16"), true), 2);
+        assert_eq!(dtype_bytes(Some("torch.bfloat16"), true), 2);
+        assert_eq!(dtype_bytes(Some("torch.int64"), true), 8);
+        assert_eq!(dtype_bytes(Some("torch.bool"), true), 1);
+        assert_eq!(dtype_bytes(Some("torch.float8_e4m3fn"), true), 4);
+        // Mirror strings never hit the table in the oracle.
+        assert_eq!(dtype_bytes(Some("torch.float64"), false), 4);
+        assert_eq!(dtype_bytes(None, true), 4);
+        assert_eq!(dtype_bytes(None, false), 4);
+    }
+
+    #[test]
+    fn resolve_dim_matches_oracle() {
+        let context = ctx();
+        assert_eq!(resolve_dim(&CostDim::Int(0), &context).unwrap(), 1);
+        assert_eq!(resolve_dim(&CostDim::Int(-3), &context).unwrap(), 1);
+        assert_eq!(resolve_dim(&CostDim::Int(7), &context).unwrap(), 7);
+        assert_eq!(
+            resolve_dim(&CostDim::Symbol("B".to_string()), &context).unwrap(),
+            3
+        );
+        assert_eq!(
+            resolve_dim(&CostDim::Symbol("unbound".to_string()), &context).unwrap(),
+            64
+        );
+        assert_eq!(
+            resolve_dim(
+                &CostDim::Mono {
+                    coeff: 2,
+                    factors: vec![("B".to_string(), 1), ("S".to_string(), 1)],
+                },
+                &context
+            )
+            .unwrap(),
+            30
+        );
+        assert_eq!(
+            resolve_dim(
+                &CostDim::Mono {
+                    coeff: 2,
+                    factors: vec![("B".to_string(), 1), ("unbound".to_string(), 1)],
+                },
+                &context
+            )
+            .unwrap(),
+            64
+        );
+        assert_eq!(resolve_dim(&CostDim::Default, &context).unwrap(), 64);
+    }
+
+    #[test]
+    fn matmul_flops_port_matches_oracle() {
+        assert_eq!(matmul_flops(&[], &[1]).unwrap(), 0.0);
+        assert_eq!(matmul_flops(&[8], &[8]).unwrap(), 16.0);
+        assert_eq!(matmul_flops(&[4, 8], &[8]).unwrap(), 2.0 * 4.0 * 8.0);
+        // Batched: batch 2x3 broadcast, m=4, n=16, k=8.
+        assert_eq!(
+            matmul_flops(&[2, 1, 4, 8], &[3, 8, 16]).unwrap(),
+            2.0 * 6.0 * 4.0 * 16.0 * 8.0
+        );
+        assert_eq!(
+            matmul_flops(&[4, 8], &[8, 16]).unwrap(),
+            2.0 * 4.0 * 16.0 * 8.0
+        );
+        // Vector branch (len(b) == 1): the oracle's stepwise `2.0 * m * k`
+        // rounds float(m) first. For m = 2^53 + 1 and k = 3 that lands one
+        // ulp below the exact product's single rounding — pin the stepwise
+        // value (and that it is not the exact-product value).
+        let huge = 9_007_199_254_740_993i64; // 2^53 + 1
+        let stepwise = matmul_flops(&[huge, 8], &[3]).unwrap();
+        assert_eq!(stepwise, 54_043_195_528_445_952.0f64);
+        assert_ne!(stepwise, (2 * i128::from(huge) * 3) as f64);
+    }
+
+    #[test]
+    fn leaf_scalar_and_const_short_circuits() {
+        let context = ctx();
+        let classes = vec![
+            class(ints(&[4]), Some("torch.float32"), true),
+            class(ints(&[4]), Some("torch.float32"), false),
+        ];
+        assert_eq!(
+            price_nodes(&[node("leaf", &[], vec![])], &classes, &context).unwrap(),
+            vec![0.0]
+        );
+        assert_eq!(
+            price_nodes(
+                &[node("scalar", &[], vec![Attr::Float(1.5f64.to_bits())])],
+                &classes,
+                &context
+            )
+            .unwrap(),
+            vec![0.0]
+        );
+        // All-constant args fold to the const-op cost, even for unknown ops.
+        assert_eq!(
+            price_nodes(&[node("matmul", &[0, 0], vec![])], &classes, &context).unwrap(),
+            vec![1e-7]
+        );
+        // One non-const arg prices normally.
+        let priced = price_nodes(&[node("neg", &[1], vec![])], &classes, &context).unwrap();
+        assert_eq!(priced, vec![(4.0 + 8.0 * 4.0) * 1e-9 + 1e-5]);
+    }
+
+    #[test]
+    fn representative_branch_prices() {
+        let context = ctx();
+        let classes = vec![
+            class(ints(&[4, 8]), Some("torch.float32"), false), // 0: a
+            class(ints(&[8, 16]), Some("torch.float64"), false), // 1: b (dt from arg0)
+            class(ints(&[16]), Some("torch.float16"), false),   // 2: c
+            class(None, None, false),                           // 3: unknown shape
+        ];
+        let tie = 1e-5;
+        let cases: Vec<(CostNode, f64)> = vec![
+            // matmul (4,8)x(8,16): flops 2*4*16*8=1024; mem (32+128+64)*4=896
+            (
+                node("matmul", &[0, 1], vec![]),
+                (1024.0 + 896.0) * 1e-9 + tie,
+            ),
+            // cat axis1: out (4,16)=64 flops; mem (32+32+64)*4=512
+            (
+                node("cat", &[0, 0], vec![Attr::Int(1)]),
+                (64.0 + 512.0) * 1e-9 + tie,
+            ),
+            // slice (1,0,2): source (4,2)=8; mem 8*4*0.15
+            (
+                node(
+                    "slice",
+                    &[0],
+                    vec![Attr::Int(1), Attr::Int(0), Attr::Int(2)],
+                ),
+                8.0 * 4.0 * 0.15 * 1e-9 + tie,
+            ),
+            // select axis 9 out of range: full input at view rate
+            (
+                node("select", &[0], vec![Attr::Int(9)]),
+                32.0 * 4.0 * 0.15 * 1e-9 + tie,
+            ),
+            // unknown-shape operand: (64,64) default in elementwise traffic
+            (
+                node("add", &[3, 0], vec![]),
+                (4096.0 + (4096.0 + 32.0 + 4096.0) * 4.0) * 1e-9 + tie,
+            ),
+            // flatten family at view rate on arg0 numel
+            (
+                node("reshape", &[0], vec![Attr::Tuple(vec![Attr::Int(8)])]),
+                32.0 * 4.0 * 0.15 * 1e-9 + tie,
+            ),
+            // contiguous: in+out copy
+            (node("clone", &[0], vec![]), (64.0 * 4.0) * 1e-9 + tie),
+            // unknown op: tiebreak only
+            (node("frobnicate", &[0], vec![]), tie),
+            // add with no args: default extent 64
+            (node("add", &[], vec![]), (64.0 + 64.0 * 4.0) * 1e-9 + tie),
+        ];
+        for (case, want) in cases {
+            let got = price_nodes(std::slice::from_ref(&case), &classes, &context).unwrap();
+            assert_eq!(got, vec![want], "op {}", case.op);
+        }
+    }
+
+    #[test]
+    fn conv_and_sdpa_and_layer_norm_prices() {
+        let context = ctx();
+        let classes = vec![
+            class(ints(&[2, 3, 8, 8]), Some("torch.float32"), false), // img
+            class(ints(&[16, 3, 3, 3]), Some("torch.float32"), false), // weight
+            class(ints(&[16]), Some("torch.float32"), false),         // bias
+            class(ints(&[2, 4, 8, 16]), Some("torch.float32"), false), // q
+            class(ints(&[2, 4, 8, 16]), Some("torch.float32"), false), // k
+            class(ints(&[2, 4, 8, 8]), Some("torch.float32"), false), // v
+            class(ints(&[8]), Some("torch.float32"), false),          // lnw
+            class(ints(&[16]), Some("torch.float32"), false),         // rank1
+        ];
+        let tie = 1e-5;
+        // conv 1x1/s1/p1: out (2,16,8,8); flops 2*2*16*64*3*9; mem in+out.
+        let conv_attrs: Vec<Attr> = vec![1, 1, 1, 1, 1, 1, 1]
+            .into_iter()
+            .map(Attr::Int)
+            .collect();
+        let conv = node("conv2d", &[0, 1, 2], conv_attrs);
+        let want_flops = 2.0 * 2.0 * 16.0 * 64.0 * 3.0 * 9.0;
+        let want_mem = (384.0 + 432.0 + 16.0 + 2048.0) * 4.0;
+        assert_eq!(
+            price_nodes(std::slice::from_ref(&conv), &classes, &context).unwrap(),
+            vec![(want_flops + want_mem) * 1e-9 + tie]
+        );
+        // Rank-mismatched conv: zero work + tiebreak.
+        let bad = node("conv2d", &[7, 7], (0..7).map(Attr::Int).collect());
+        assert_eq!(
+            price_nodes(std::slice::from_ref(&bad), &classes, &context).unwrap(),
+            vec![tie]
+        );
+        // sdpa: batch 2*4=8, scores 8*8*8=512; flops 512*(32+5+16)
+        let sdpa = node("sdpa", &[3, 4, 5], vec![]);
+        let sdpa_flops = 512.0 * (2.0 * 16.0 + 5.0 + 2.0 * 8.0);
+        let sdpa_mem = (1024.0 + 1024.0 + 512.0 + 512.0) * 4.0;
+        assert_eq!(
+            price_nodes(std::slice::from_ref(&sdpa), &classes, &context).unwrap(),
+            vec![(sdpa_flops + sdpa_mem) * 1e-9 + tie]
+        );
+        // Rank-1 sdpa: zero work fallback.
+        let sdpa1 = node("sdpa", &[7, 7, 7], vec![]);
+        assert_eq!(
+            price_nodes(std::slice::from_ref(&sdpa1), &classes, &context).unwrap(),
+            vec![tie]
+        );
+        // layer_norm over (2,4,8,16) with weight: 5*1024 flops.
+        let ln = node("layer_norm", &[3, 6, 6], vec![]);
+        let ln_flops = 5.0 * 1024.0;
+        let ln_mem = (1024.0 + 8.0 + 8.0 + 1024.0) * 4.0;
+        assert_eq!(
+            price_nodes(std::slice::from_ref(&ln), &classes, &context).unwrap(),
+            vec![(ln_flops + ln_mem) * 1e-9 + tie]
+        );
+    }
+
+    #[test]
+    fn expand_prices() {
+        let context = ctx();
+        let classes = vec![class(ints(&[4, 8]), Some("torch.float32"), false)];
+        let tie = 1e-5;
+        // Tuple sizes (4,16): output extent 64 at view rate.
+        let wide = node(
+            "expand",
+            &[0],
+            vec![Attr::Tuple(vec![Attr::Int(4), Attr::Int(16)])],
+        );
+        assert_eq!(
+            price_nodes(std::slice::from_ref(&wide), &classes, &context).unwrap(),
+            vec![64.0 * 4.0 * 0.15 * 1e-9 + tie]
+        );
+        // -1 keeps the input extent.
+        let inferred = node(
+            "expand",
+            &[0],
+            vec![Attr::Tuple(vec![Attr::Int(-1), Attr::Int(8)])],
+        );
+        assert_eq!(
+            price_nodes(std::slice::from_ref(&inferred), &classes, &context).unwrap(),
+            vec![32.0 * 4.0 * 0.15 * 1e-9 + tie]
+        );
+        // Symbolic size: condition fails, input extent priced.
+        let symbolic = node(
+            "expand",
+            &[0],
+            vec![Attr::Tuple(vec![Attr::Str("B".to_string()), Attr::Int(8)])],
+        );
+        assert_eq!(
+            price_nodes(std::slice::from_ref(&symbolic), &classes, &context).unwrap(),
+            vec![32.0 * 4.0 * 0.15 * 1e-9 + tie]
+        );
+        // Flat (non-tuple) sizes: oracle reads no sizes, input priced.
+        let flat = node("expand", &[0], vec![Attr::Int(4), Attr::Int(16)]);
+        assert_eq!(
+            price_nodes(std::slice::from_ref(&flat), &classes, &context).unwrap(),
+            vec![32.0 * 4.0 * 0.15 * 1e-9 + tie]
+        );
+    }
+
+    #[test]
+    fn layout_prices_and_declines() {
+        let context = ctx();
+        let classes = vec![class(ints(&[4, 8]), Some("torch.float32"), false)];
+        let identity = Layout::identity(&[SymDim::Int(4), SymDim::Int(8)]).unwrap();
+        let priced = price_nodes(
+            &[node("layout", &[0], identity.to_attrs())],
+            &classes,
+            &context,
+        )
+        .unwrap();
+        // Identity layout materialises zero steps: tiebreak-free zero.
+        assert_eq!(priced, vec![0.0]);
+
+        let permuted = identity.permute(&[1, 0]).unwrap();
+        let priced = price_nodes(
+            &[node("layout", &[0], permuted.to_attrs())],
+            &classes,
+            &context,
+        )
+        .unwrap();
+        // One permute step at the view rate.
+        assert_eq!(priced, vec![1.0 * 32.0 * 4.0 * 0.15 * 1e-9 + 1.0 * 1e-5]);
+
+        // Malformed attrs decode to no layout: bare tiebreak.
+        let priced = price_nodes(
+            &[node("layout", &[0], vec![Attr::Int(1), Attr::Int(2)])],
+            &classes,
+            &context,
+        )
+        .unwrap();
+        assert_eq!(priced, vec![1e-5]);
+
+        // Symbolic reshape step: priced infinite, never selected.
+        let sym = Layout::identity(&[
+            SymDim::Mono {
+                coeff: 1,
+                factors: vec![("B".to_string(), 1)],
+            },
+            SymDim::Int(8),
+        ])
+        .unwrap();
+        let flat = sym.flatten(0, 1).unwrap();
+        let priced =
+            price_nodes(&[node("layout", &[0], flat.to_attrs())], &classes, &context).unwrap();
+        assert_eq!(priced, vec![f64::INFINITY]);
+    }
+
+    #[test]
+    fn declines_are_explicit() {
+        let context = ctx();
+        let classes = vec![
+            class(ints(&[4, 8]), Some("torch.float32"), false),
+            class(ints(&[16]), Some("torch.float32"), false),
+            class(ints(&[2, 3, 8, 8]), Some("torch.float32"), false),
+            class(ints(&[16, 3, 3, 3]), Some("torch.float32"), false),
+        ];
+        let stride_zero = vec![
+            Attr::Int(0),
+            Attr::Int(1),
+            Attr::Int(1),
+            Attr::Int(1),
+            Attr::Int(1),
+            Attr::Int(1),
+            Attr::Int(1),
+        ];
+        let declined: Vec<CostNode> = vec![
+            node("matmul", &[0], vec![]),
+            node("relu", &[], vec![]),
+            node("cat", &[0, 1], vec![Attr::Int(1)]),
+            node(
+                "slice",
+                &[0],
+                vec![Attr::Int(7), Attr::Int(0), Attr::Int(1)],
+            ),
+            node("slice", &[0], vec![Attr::Int(0)]),
+            node("conv2d", &[2, 3], stride_zero),
+            node("sdpa", &[0, 0], vec![]),
+        ];
+        for case in &declined {
+            assert!(
+                price_nodes(std::slice::from_ref(case), &classes, &context).is_err(),
+                "op {} must decline",
+                case.op
+            );
+        }
+        // Batch decline is all-or-nothing.
+        assert!(price_nodes(&declined, &classes, &context).is_err());
+    }
+
+    #[test]
+    fn int_attribute_decoding() {
+        assert_eq!(int_value(&Attr::Int(-2)).unwrap(), -2);
+        assert_eq!(int_value(&Attr::Float(3.7f64.to_bits())).unwrap(), 3);
+        assert_eq!(int_value(&Attr::Float((-2.9f64).to_bits())).unwrap(), -2);
+        assert_eq!(int_value(&Attr::Str(" 42 ".to_string())).unwrap(), 42);
+        assert_eq!(int_value(&Attr::Str("1_0".to_string())).unwrap(), 10);
+        assert!(int_value(&Attr::Str("B".to_string())).is_err());
+        assert!(int_value(&Attr::Tuple(vec![])).is_err());
+        assert!(int_value(&Attr::Other("True".to_string())).is_err());
+        assert!(int_value(&Attr::Float(f64::INFINITY.to_bits())).is_err());
+    }
+}

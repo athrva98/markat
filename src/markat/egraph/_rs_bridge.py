@@ -35,7 +35,7 @@ import warnings
 from typing import Any
 
 from markat.egraph.core import ELEMENT_PRESERVING_OPS, ClassMeta, ENode, derived_const_bounds
-from markat.egraph.slots import Layout, slot_algebra_enabled
+from markat.egraph.slots import Layout, SymDim, canonical_dim, slot_algebra_enabled
 
 try:  # optional compiled acceleration
     from markat import _egraph_rs as _rs
@@ -102,6 +102,163 @@ def _rule_names(rules: list[Any]) -> list[str]:
     if all(isinstance(rule, str) for rule in rules):
         return list(rules)
     raise TypeError("rules must be rule-name strings")
+
+
+class _NativePricingFallback(Exception):
+    """Signal that native standard pricing declines this batch.
+
+    Raised by the descriptor encoders below for inputs whose Python cost
+    the Rust twin does not reproduce exactly (see ``cost.rs``); the bridge
+    catches it and prices the island with the Python cost function. It
+    never escapes :meth:`EGraphEngine._price_standard_batch`.
+    """
+
+
+_I64_MIN = -(2**63)
+_I64_MAX = 2**63 - 1
+
+#: Lazily imported sympy module (the bridge otherwise stays sympy-free):
+#: the dimension encoder mirrors ``cost_model._resolve_dim_value``'s
+#: sympy dispatch, which needs the real classes for ``isinstance`` checks.
+_sympy_module: Any = None
+
+
+def _sympy() -> Any:
+    global _sympy_module
+    if _sympy_module is None:
+        import sympy
+
+        _sympy_module = sympy
+    return _sympy_module
+
+
+def _encode_cost_dim(dim: Any, bindings: dict[str, int]) -> tuple:
+    """Encode one mirror shape dimension for the native pricer.
+
+    Tags: ``(0, value)`` concrete int, ``(1, name)`` symbol, ``(2, coeff,
+    factors)`` monomial, ``(3,)`` the oracle's 64 default. The dispatch
+    mirrors ``_resolve_dim_value`` branch for branch; inputs it cannot
+    encode exactly (bound non-monomial sympy expressions, bool extents,
+    out-of-i64 integers) raise :class:`_NativePricingFallback`.
+    """
+    if isinstance(dim, bool):
+        # The oracle returns the bool itself from its int branch, which
+        # leaks into its sdpa int-check; no i64 encoding reproduces both
+        # effects, so bool extents decline the batch (malformed input).
+        raise _NativePricingFallback("bool shape extent")
+    if isinstance(dim, int):
+        if not _I64_MIN <= dim <= _I64_MAX:
+            raise _NativePricingFallback("shape extent outside i64")
+        return (0, int(dim))
+    if isinstance(dim, SymDim):
+        # _resolve_dim_value declines SymDim objects to the 64 default.
+        return (3,)
+    sympy = _sympy()
+    if isinstance(dim, sympy.Symbol):
+        return (1, dim.name)
+    if isinstance(dim, sympy.Expr):
+        free_names = {symbol.name for symbol in dim.free_symbols}
+        if not free_names:
+            try:
+                value = int(dim)
+            except (TypeError, ValueError):
+                return (3,)
+            if not _I64_MIN <= value <= _I64_MAX:
+                raise _NativePricingFallback("shape extent outside i64")
+            return (0, value)
+        canonical = canonical_dim(str(dim))
+        if isinstance(canonical, SymDim):
+            if not _I64_MIN <= canonical.coeff <= _I64_MAX:
+                raise _NativePricingFallback("monomial coefficient outside i64")
+            return (2, canonical.coeff, canonical.factors)
+        # Non-monomial text (a factor-free canonical form cannot occur
+        # here: a constant str carries no free symbols and took the
+        # int path above): unbound symbols price at the oracle's 64
+        # default; fully bound ones need sympy evaluation the native
+        # twin does not reproduce, so the batch declines to Python.
+        if free_names <= bindings.keys():
+            raise _NativePricingFallback("bound non-monomial symbolic extent")
+        return (3,)
+    try:
+        value = int(dim)
+    except (TypeError, ValueError):
+        return (3,)
+    if not _I64_MIN <= value <= _I64_MAX:
+        raise _NativePricingFallback("shape extent outside i64")
+    return (0, value)
+
+
+def _encode_cost_attr(value: Any) -> tuple:
+    """Encode one e-node attribute for the native pricer.
+
+    Tags: ``(0, int)``, ``(1, str)``, ``(2, float)``, ``(3, [attrs])`` for
+    nested tuples/lists, ``(4, str)`` for opaque values (bools included:
+    their Python-int and bool-exclusion semantics differ per branch, so
+    the native int decoding declines them to the Python fallback).
+    """
+    if isinstance(value, bool):
+        return (4, str(value))
+    if isinstance(value, int):
+        if not _I64_MIN <= value <= _I64_MAX:
+            raise _NativePricingFallback("attribute outside i64")
+        return (0, int(value))
+    if isinstance(value, float):
+        return (2, float(value))
+    if isinstance(value, str):
+        return (1, value)
+    if isinstance(value, SymDim):
+        return (1, str(value))
+    if isinstance(value, (tuple, list)):
+        return (3, [_encode_cost_attr(item) for item in value])
+    return (4, str(value))
+
+
+def _encode_cost_shape(
+    shape: tuple[Any, ...], bindings: dict[str, int], cache: dict[tuple, tuple]
+) -> tuple:
+    """Encode a class shape, caching all-concrete-int shapes per batch.
+
+    The cache is keyed on the shape tuple and populated only after every
+    extent is verified ``type(dim) is int`` (bools excluded), so a bool
+    extent can never alias an int shape's cached encoding.
+    """
+    if all(type(dim) is int for dim in shape):
+        cached = cache.get(shape)
+        if cached is not None:
+            return cached
+        encoded_list: list[tuple] = []
+        for dim in shape:
+            if not _I64_MIN <= dim <= _I64_MAX:
+                raise _NativePricingFallback("shape extent outside i64")
+            encoded_list.append((0, int(dim)))
+        encoded = tuple(encoded_list)
+        cache[shape] = encoded
+        return encoded
+    return tuple(_encode_cost_dim(dim, bindings) for dim in shape)
+
+
+def _encode_cost_class(
+    meta: ClassMeta, bindings: dict[str, int], shape_cache: dict[tuple, tuple]
+) -> tuple:
+    """Encode one class meta as ``(shape, dtype_tag, dtype_known, is_const)``.
+
+    ``dtype_known`` records whether the mirror held a real ``torch.dtype``
+    (the only values ``_dtype_bytes``'s table matches); it is recognised
+    structurally so the bridge does not need to import torch.
+    """
+    shape = (
+        None
+        if meta.shape is None
+        else _encode_cost_shape(tuple(meta.shape), bindings, shape_cache)
+    )
+    dtype = meta.dtype
+    dtype_type = type(dtype) if dtype is not None else None
+    known = (
+        dtype_type is not None
+        and dtype_type.__module__ == "torch"
+        and dtype_type.__name__ == "dtype"
+    )
+    return (shape, None if dtype is None else str(dtype), known, bool(meta.is_const))
 
 
 class _ClassView:
@@ -357,6 +514,85 @@ class EGraphEngine:
         self._stale = True
         return triggered
 
+    def _standard_cost_descriptors(
+        self, enodes: list[ENode], bindings: dict[str, int]
+    ) -> tuple[list[tuple], list[tuple]]:
+        """Encode ``enodes`` and their argument classes for ``price_enodes``.
+
+        Class descriptors are built once per referenced argument class (in
+        first-reference order); node descriptors reference them by index.
+        Raises :class:`_NativePricingFallback` for unencodable inputs.
+        """
+        self._ensure_synced()
+        class_index: dict[int, int] = {}
+        classes: list[tuple] = []
+        shape_cache: dict[tuple, tuple] = {}
+        mirror = self._classes
+        find = self.find
+        nodes: list[tuple] = []
+        for enode in enodes:
+            args: list[int] = []
+            for arg in enode.args:
+                # Island e-nodes already carry canonical (root) argument
+                # ids, and the mirror holds exactly the live roots, so a
+                # mirror hit needs no FFI find round-trip; anything else
+                # resolves through the graph union-find.
+                root = arg if arg in mirror else find(arg)
+                position = class_index.get(root)
+                if position is None:
+                    position = len(classes)
+                    class_index[root] = position
+                    classes.append(
+                        _encode_cost_class(mirror[root].meta, bindings, shape_cache)
+                    )
+                args.append(position)
+            nodes.append(
+                (
+                    enode.op,
+                    args,
+                    [_encode_cost_attr(attr) for attr in enode.attrs],
+                )
+            )
+        return classes, nodes
+
+    def _price_standard_batch(
+        self, enodes: list[ENode], params: dict[str, Any]
+    ) -> list[float] | None:
+        """Price ``enodes`` with the native standard cost model, or decline.
+
+        ``params`` is the ``_markat_cost_params`` marker the standard
+        ``_make_enode_cost_fn`` closure carries. Returns ``None`` — the
+        caller's signal to price in Python — when the backend has no
+        ``price_enodes`` entry point (older extension or a test stand-in),
+        when a binding falls outside i64, when the descriptors decline, or
+        when the native pricer declines the batch. Any other backend error
+        propagates: it is a programming error, not a pricing decline.
+        """
+        backend = getattr(self._rs, "price_enodes", None)
+        if backend is None:
+            return None
+        bindings: dict[str, int] = params["bindings"]
+        if any(not _I64_MIN <= value <= _I64_MAX for value in bindings.values()):
+            return None
+        try:
+            classes, nodes = self._standard_cost_descriptors(enodes, bindings)
+        except _NativePricingFallback:
+            return None
+        try:
+            priced = backend(
+                classes,
+                nodes,
+                list(bindings.items()),
+                params["work_scale"],
+                params["op_tiebreak"],
+                params["const_op_cost"],
+            )
+        except ValueError as exc:
+            if str(exc).startswith("native pricing fallback:"):
+                return None
+            raise
+        return [float(cost) for cost in priced]
+
     def extract_best(
         self,
         node_cost_fn: Any,
@@ -368,9 +604,15 @@ class EGraphEngine:
         The island is built in Python from the mirror (candidate e-nodes, their
         costs through ``node_cost_fn``, children, and roots) and the selection
         is computed by the native single-payment solver, which is authoritative
-        when the extension is active. ``max_expansions=None`` keeps the
-        product default; the fallback switch counts expansions, never time,
-        so host load cannot starve the exact search into the greedy fallback.
+        when the extension is active. When ``node_cost_fn`` is the standard
+        cost model (it carries the ``_markat_cost_params`` marker), the
+        island's node costs are priced in one native batch instead of one
+        Python closure call per e-node (MKT-1380); the batch declines to
+        per-node Python pricing for custom cost functions and for inputs
+        the native pricer does not reproduce exactly. ``max_expansions=None``
+        keeps the product default; the fallback switch counts expansions,
+        never time, so host load cannot starve the exact search into the
+        greedy fallback.
         """
         from markat.egraph.extract import MAX_EXACT_EXPANSIONS, Solution, extract_best
 
@@ -400,12 +642,19 @@ class EGraphEngine:
                 int(expansions),
             )
 
+        params = getattr(node_cost_fn, "_markat_cost_params", None)
+        pricing = (
+            None
+            if params is None
+            else lambda enodes: self._price_standard_batch(enodes, params)
+        )
         return extract_best(
             self,
             node_cost_fn,
             roots,
             solver=solver,
             max_expansions=MAX_EXACT_EXPANSIONS if max_expansions is None else max_expansions,
+            pricing=pricing,
         )
 
 
