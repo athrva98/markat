@@ -40,7 +40,7 @@ def _entry(
     builder: Any, rule_names: list[str], max_iterations: int, node_limit: int
 ) -> dict[str, Any]:
     triggered, _states, signatures, engine = _run_sequence(
-        builder, rule_names, max_iterations, node_limit, "rust"
+        builder, rule_names, max_iterations, node_limit
     )
     assert isinstance(engine, _rs_bridge.EGraphEngine)
     return {

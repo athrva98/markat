@@ -38,7 +38,7 @@ Every corpus builder has one :class:`Manifest`. A manifest pins, per model:
   value documents the mechanism, and the runner must observe the refusal's
   structural evidence on the artifact;
 - ``extract_props`` (MKT-228): the DAG extractor's Solution provenance (mode,
-  exactness, B&B expansion counts) captured on the reference engine — a
+  exactness, B&B expansion counts) captured on the Rust engine — a
   deterministic observable of search effort, never a wall-clock pin;
 - ``dynamic_props`` (MKT-228): declared dim bounds, the named symbolic axes
   serialized into the artifact, cost-model FLOPs at the declared min/typ/max
@@ -47,8 +47,9 @@ Every corpus builder has one :class:`Manifest`. A manifest pins, per model:
   planner's quantization map (assignment multiset, per-layer schemes, and the
   schemes of protection-pattern matches — the precision lock).
 
-Both e-graph engines must produce identical events for every entry; that
-property is asserted per builder by ``tests/test_optimization_corpus.py``.
+The single Rust e-graph engine must reproduce the pinned events for every
+entry; that property is asserted per builder by
+``tests/test_optimization_corpus.py``.
 
 All numbers were measured through the full production pipeline
 (``markat.simplify`` + ``export_onnx(verify_ort=True)`` + an ORT CPU session
@@ -125,7 +126,7 @@ class Manifest:
     #: artifact, so a future lift that starts accepting the refused shape is
     #: caught here.
     lift_skips: dict[str, str] | None = None
-    #: Extractor Solution provenance captured on the reference engine during
+    #: Extractor Solution provenance captured on the Rust engine during
     #: the full measurement: modes, exactness flags, and B&B expansion counts
     #: (a deterministic observable of search effort — never a wall-clock pin).
     extract_props: dict[str, Any] | None = None
@@ -978,7 +979,7 @@ MANIFESTS: dict[str, Manifest] = {
         param_byte_delta=0.0,
         # Single payment across the 8-site deep DAG: one QKV projection call
         # survives, and the extractor proved the island optimal at expansion 1
-        # (reference-engine provenance, deterministic — never a timing pin).
+        # (Rust-engine provenance, deterministic — never a timing pin).
         graph_props={
             "qkv_projection_calls": 1,
             "linear_call_nodes": 10,
