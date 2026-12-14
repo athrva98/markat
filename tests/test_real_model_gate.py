@@ -377,28 +377,37 @@ _PROOF_SHA = "0123456789abcdef0123456789abcdef01234567"
 
 
 def _proof_results(specs):
-    """Evaluate synthetic cells at floor 40.0 dB from (label, overrides) specs."""
+    """Evaluate synthetic cells at the live config-default floor.
+
+    The floor is read from ``gate.default_sqnr_floor_db()`` (which reads
+    ``QuantizationConfig().min_sqnr_db``) rather than a hand-written
+    number, so these fixtures track the generator contract (MKT-1398).
+    """
+    floor = gate.default_sqnr_floor_db()
     results = []
     for label, overrides in specs:
-        raw = _passing_raw(40.0)
+        raw = _passing_raw(floor)
         raw.update(overrides)
-        results.append(gate.evaluate_cell(label, raw, 40.0))
+        results.append(gate.evaluate_cell(label, raw, floor))
     return results
 
 
 def _format_proof(results, exit_code, **header):
+    # Real emitted values, read live: the profile NAME the gate emits is
+    # TargetBackendProfile.tensorrt_thor().name (not the factory name),
+    # and the floor is the config default (MKT-1398).
     defaults = {
         "git_sha": _PROOF_SHA,
         "model": gate.DEFAULT_MODEL,
         "checkpoint_revision": gate.CHECKPOINT_REVISION,
-        "profile": "tensorrt_thor",
+        "profile": TargetBackendProfile.tensorrt_thor().name,
         "device": "CUDA",
         "gpu_name": "NVIDIA GeForce RTX 5060 Laptop GPU",
         "compute_capability": "12.0",
         "python_version": "3.12.7",
         "torch_version": "2.11.0+cu128",
         "onnxruntime_version": "1.23.2",
-        "sqnr_floor_db": 40.0,
+        "sqnr_floor_db": gate.default_sqnr_floor_db(),
     }
     defaults.update(header)
     return gate.format_proof(results, exit_code, **defaults)
@@ -411,18 +420,18 @@ def test_proof_format_exact_text_pass_cuda():
         "git_sha: 0123456789abcdef0123456789abcdef01234567\n"
         "model: lerobot/smolvla_base\n"
         "checkpoint_revision: 5e8d12a6e2975b0e5e5fce7c8caf47c371d257b6\n"
-        "profile: tensorrt_thor\n"
+        "profile: tensorrt_thor_sm100\n"
         "device: CUDA\n"
         "gpu_name: NVIDIA GeForce RTX 5060 Laptop GPU\n"
         "compute_capability: 12.0\n"
         "python_version: 3.12.7\n"
         "torch_version: 2.11.0+cu128\n"
         "onnxruntime_version: 1.23.2\n"
-        "sqnr_floor_db: 40.00\n"
-        "cell: baseline_noquant result: PASS sqnr_db=50.00 floor_db=40.00 "
+        "sqnr_floor_db: 26.00\n"
+        "cell: baseline_noquant result: PASS sqnr_db=36.00 floor_db=26.00 "
         "scatternd_step=0 scatternd_scene=0 fusion_events=92 "
         "egraph_extractions=12 egraph_triggered_total=40 egraph_node_delta=25\n"
-        "cell: fp16 result: PASS sqnr_db=50.00 floor_db=40.00 "
+        "cell: fp16 result: PASS sqnr_db=36.00 floor_db=26.00 "
         "scatternd_step=0 scatternd_scene=0 fusion_events=92 "
         "egraph_extractions=12 egraph_triggered_total=40 egraph_node_delta=25\n"
         "cells passed: 2/2\n"
@@ -441,15 +450,15 @@ def test_proof_format_exact_text_fail_cpu():
         "git_sha: 0123456789abcdef0123456789abcdef01234567\n"
         "model: lerobot/smolvla_base\n"
         "checkpoint_revision: 5e8d12a6e2975b0e5e5fce7c8caf47c371d257b6\n"
-        "profile: tensorrt_thor\n"
+        "profile: tensorrt_thor_sm100\n"
         "device: CPU\n"
         "gpu_name: n/a\n"
         "compute_capability: n/a\n"
         "python_version: 3.12.7\n"
         "torch_version: 2.11.0+cu128\n"
         "onnxruntime_version: 1.23.2\n"
-        "sqnr_floor_db: 40.00\n"
-        "cell: baseline_noquant result: FAIL sqnr_db=20.00 floor_db=40.00 "
+        "sqnr_floor_db: 26.00\n"
+        "cell: baseline_noquant result: FAIL sqnr_db=20.00 floor_db=26.00 "
         "scatternd_step=0 scatternd_scene=0 fusion_events=92 "
         "egraph_extractions=12 egraph_triggered_total=40 egraph_node_delta=25\n"
         "cells passed: 0/1\n"
@@ -498,14 +507,16 @@ def test_write_proof_writes_cpu_proof_file(tmp_path):
         results,
         0,
         model=gate.DEFAULT_MODEL,
-        profile_name="tensorrt_thor",
-        sqnr_floor_db=40.0,
+        profile_name=TargetBackendProfile.tensorrt_thor().name,
+        sqnr_floor_db=gate.default_sqnr_floor_db(),
         device="cpu",
     )
     assert written is True
     text = path.read_text(encoding="utf-8")
     assert text.startswith("markat-gpu-proof/v1\n")
     assert f"git_sha: {gate._probe_git_sha()}\n" in text
+    assert f"profile: {TargetBackendProfile.tensorrt_thor().name}\n" in text
+    assert f"sqnr_floor_db: {gate.default_sqnr_floor_db():.2f}\n" in text
     assert "device: CPU\n" in text
     assert "cells passed: 1/1\n" in text
     assert text.endswith("exit_code=0\n")
@@ -520,9 +531,59 @@ def test_write_proof_oserror_warns_and_returns_false(tmp_path, capsys):
         results,
         0,
         model=gate.DEFAULT_MODEL,
-        profile_name="tensorrt_thor",
-        sqnr_floor_db=40.0,
+        profile_name=TargetBackendProfile.tensorrt_thor().name,
+        sqnr_floor_db=gate.default_sqnr_floor_db(),
         device="cpu",
     )
     assert written is False
     assert "WARNING: could not write GPU proof" in capsys.readouterr().out
+
+
+def test_write_proof_round_trip_through_parser_passes(tmp_path):
+    # MKT-1398 round trip: a proof built by the REAL generator path
+    # (write_proof with the real emitted profile name and the live
+    # config-default floor, synthetic passing cells) must be ACCEPTED
+    # by the CI parser. Before the fix the parser rejected every such
+    # proof ("unexpected profile 'tensorrt_thor_sm100' (expected
+    # 'tensorrt_thor')"); hand-written fixtures masked the mismatch.
+    parser_script = (
+        Path(__file__).resolve().parents[1] / "scripts" / "parse_gpu_proof.py"
+    )
+    parser_spec = importlib.util.spec_from_file_location(
+        "parse_gpu_proof_rt", parser_script
+    )
+    assert parser_spec is not None and parser_spec.loader is not None
+    proof_parser = importlib.util.module_from_spec(parser_spec)
+    sys.modules[parser_spec.name] = proof_parser
+    parser_spec.loader.exec_module(proof_parser)
+
+    profile = TargetBackendProfile.tensorrt_thor()
+    floor = gate.default_sqnr_floor_db()
+    assert floor == QuantizationConfig().min_sqnr_db
+    assert proof_parser.EXPECTED_PROFILE == profile.name
+    assert proof_parser.EXPECTED_SQNR_FLOOR_DB == floor
+
+    results = _proof_results([("baseline_noquant", {}), ("fp16", {})])
+    assert all(result["passed"] for result in results)
+    path = tmp_path / "proof.txt"
+    written = gate.write_proof(
+        path,
+        results,
+        0,
+        model=gate.DEFAULT_MODEL,
+        profile_name=profile.name,
+        sqnr_floor_db=floor,
+        device="cpu",
+    )
+    assert written is True
+    text = path.read_text(encoding="utf-8")
+    assert f"profile: {profile.name}\n" in text
+    parsed = proof_parser.parse_proof(text, expected_sha=gate._probe_git_sha())
+    assert parsed.profile == profile.name
+    assert parsed.sqnr_floor_db == floor
+    assert parsed.git_sha == gate._probe_git_sha()
+    assert parsed.cells_passed == 2
+    assert parsed.exit_code == 0
+    assert [cell.cell for cell in parsed.cells] == ["baseline_noquant", "fp16"]
+    assert all(cell.result == "PASS" for cell in parsed.cells)
+    assert all(cell.floor_db == floor for cell in parsed.cells)

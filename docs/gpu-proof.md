@@ -52,9 +52,11 @@ python scripts/real_model_gate.py --model lerobot/smolvla_base --strict --proof-
 
 `--proof-out` writes a deterministic proof text after the matrix run:
 a `markat-gpu-proof/v1` header (git SHA, model and checkpoint revision,
-`tensorrt_thor` profile, CUDA device name and compute capability or
-`CPU`/`n/a`, Python/torch/ONNX Runtime versions, SQNR floor), one line
-per matrix cell (PASS/FAIL, SQNR, floor, ScatterND step/scene counts,
+`tensorrt_thor_sm100` profile -- the emitted
+`TargetBackendProfile.tensorrt_thor().name`, CUDA device name and compute
+capability or `CPU`/`n/a`, Python/torch/ONNX Runtime versions, SQNR floor
+-- the live `QuantizationConfig().min_sqnr_db` default the gate reads),
+one line per matrix cell (PASS/FAIL, SQNR, floor, ScatterND step/scene counts,
 fusion events, e-graph extractions/triggered/node-delta), and the
 `cells passed: X/Y` plus `exit_code=N` summary. Proof writing never
 changes the gate's assertions or exit code. The gate exits 1 if any
@@ -68,15 +70,15 @@ markat-gpu-proof/v1
 git_sha: 0123456789abcdef0123456789abcdef01234567
 model: lerobot/smolvla_base
 checkpoint_revision: 5e8d12a6e2975b0e5e5fce7c8caf47c371d257b6
-profile: tensorrt_thor
+profile: tensorrt_thor_sm100
 device: CUDA
 gpu_name: NVIDIA GeForce RTX 5060 Laptop GPU
 compute_capability: 12.0
 python_version: 3.12.7
 torch_version: 2.11.0+cu128
 onnxruntime_version: 1.23.2
-sqnr_floor_db: 40.00
-cell: baseline_noquant result: PASS sqnr_db=50.00 floor_db=40.00 scatternd_step=0 scatternd_scene=0 fusion_events=92 egraph_extractions=12 egraph_triggered_total=40 egraph_node_delta=25
+sqnr_floor_db: 26.00
+cell: baseline_noquant result: PASS sqnr_db=36.00 floor_db=26.00 scatternd_step=0 scatternd_scene=0 fusion_events=92 egraph_extractions=12 egraph_triggered_total=40 egraph_node_delta=25
 cells passed: 1/1
 exit_code=0
 ```
@@ -117,15 +119,19 @@ fails loudly, with a named reason per failure, on:
 - `exit_code != 0`;
 - any cell labelled FAIL, or `cells passed` disagreeing with the cell
   lines / not equal to the total;
-- any cell SQNR below its floor, or a cell floor that disagrees with
-  the header floor;
+- any cell SQNR below its floor, a cell floor that disagrees with
+  the header floor, or a header `sqnr_floor_db` other than the config
+  default the generator emits (`QuantizationConfig().min_sqnr_db`,
+  `26.00` at time of writing -- a lowered-floor proof fails even when
+  its cell floors and SHA match);
 - step-graph ScatterND count != 0;
 - fusion events <= 0 (the gate fails such a cell, so a PASS-labelled
   proof may not claim it);
 - e-graph extractions <= 3, triggered rules <= 3, or node delta <= 0
   (the same interim trivial-baseline floor the gate asserts);
 - a git SHA that is malformed or does not equal the PR head SHA;
-- an unexpected profile (only `tensorrt_thor` is a valid gate proof),
+- an unexpected profile (only `tensorrt_thor_sm100`, the emitted
+  `TargetBackendProfile.tensorrt_thor().name`, is a valid gate proof),
   or an inconsistent device header (CUDA proofs name the GPU and its
   compute capability; CPU proofs carry `n/a` for both).
 
@@ -145,11 +151,16 @@ exception inherent to GitHub `pull_request` runs (the PR's workflow
 definition is what executes), which is why `.github/workflows/ci.yml`
 is itself a GPU-affecting path requiring a proof and careful review.
 
-The parser duplicates the gate's interim e-graph floors and profile
-name instead of importing `real_model_gate`: importing it would pull
-torch and markat into a standard-library-only check that must run
-before any checkout of PR code. The mirrored constants are documented
-in the parser header; change both together.
+The parser duplicates the gate's interim e-graph floors, the emitted
+profile name, and the default SQNR floor instead of importing
+`real_model_gate`: importing it would pull torch and markat into a
+standard-library-only check that must run before any checkout of PR
+code. The mirrored constants are documented in the parser header;
+change both together. Tests pin the mirrors against the live values
+(`TargetBackendProfile.tensorrt_thor().name` and
+`QuantizationConfig().min_sqnr_db`) and round-trip a proof written by
+`write_proof` through the parser, so a generator-side rename or floor
+change fails in tests instead of silently rejecting every real proof.
 
 Proofs are evidence, not execution. Maintainers may re-run
 `python scripts/real_model_gate.py --model lerobot/smolvla_base
