@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import copy
 import itertools
 import math
 import operator
@@ -36,7 +37,7 @@ from markat.egraph.rules import (
     build_standard_rules,
     static_slice_bounds,
 )
-from markat.egraph.slots import Layout, concrete_shape
+from markat.egraph.slots import Layout, SymDim, concrete_shape
 from markat.frontend.metadata import propagate_metadata, resolve_attr
 from markat.ir.ops_registry import lookup_op
 from markat.report import RewriteEvent
@@ -50,7 +51,13 @@ from markat.report import RewriteEvent
 #: lowering; an unexpected key keeps the call opaque. MKT-1342 adds add/sub
 #: ``alpha`` (the ATen schemas carry it as a keyword): the gate itself
 #: validates numeric 1, because any other value scales the second operand
-#: and is not the plain add/subtract the e-node denotes.
+#: and is not the plain add/subtract the e-node denotes. MKT-1348 adds
+#: addmm ``beta``/``alpha`` under the same numeric-1 validation (see
+#: ``_addmm_beta_alpha_is_one``). MKT-1349 adds clone ``memory_format``,
+#: validated to preserve/contiguous by ``_clone_memory_format_kind``.
+#: MKT-1379 adds the whole-block SDPA/LayerNorm keyword sets, validated by
+#: ``_sdpa_spelling`` / ``_layer_norm_spelling`` (dropout must be numeric 0,
+#: ``enable_gqa`` must be False, LayerNorm ``eps`` a finite numeric literal).
 _ACCEPTED_KWARGS: dict[str, frozenset[str]] = {
     "cat": frozenset({"dim"}),
     "split": frozenset({"dim"}),
@@ -58,12 +65,533 @@ _ACCEPTED_KWARGS: dict[str, frozenset[str]] = {
     "conv2d_functional": frozenset({"stride", "padding", "dilation", "groups"}),
     "add": frozenset({"alpha"}),
     "sub": frozenset({"alpha"}),
+    "addmm": frozenset({"beta", "alpha"}),
+    "clone": frozenset({"memory_format"}),
+    "scaled_dot_product_attention": frozenset(
+        {"attn_mask", "dropout_p", "is_causal", "scale", "enable_gqa"}
+    ),
+    "layer_norm_functional": frozenset({"weight", "bias", "eps", "cudnn_enable"}),
 }
 
 
 def _alpha_is_one(value: Any) -> bool:
-    """True only for a non-bool int/float exactly equal to 1 (MKT-1342)."""
+    """True only for a non-bool int/float exactly equal to 1 (MKT-1342).
+
+    Tensor, complex, bool, string, and node values are not the numeric 1
+    this gate requires, so every such spelling stays opaque; the same
+    predicate validates addmm's ``beta``/``alpha`` scales (MKT-1348).
+    """
     return isinstance(value, (int, float)) and not isinstance(value, bool) and value == 1
+
+
+def _addmm_beta_alpha_is_one(node: fx.Node) -> bool:
+    """True only for the addmm spellings whose scales are both numeric 1.
+
+    ``addmm(input, mat1, mat2, beta=1, alpha=1)`` denotes
+    ``input + mat1 @ mat2`` -- the canonical ``add(matmul(...), input)``
+    expansion the e-graph lifts to. Every other scale is a different
+    computation (``beta == 0`` drops the input operand entirely, including
+    its NaNs, which is not ``0 * input``), so those calls stay opaque.
+    Accepted spellings mirror the MKT-1337 resynthesis census: three
+    positional arguments (the exported decomposed form, scales omitted or
+    by keyword), or the full five-positional form; beta/alpha carried both
+    positionally and by keyword, any other argument count (including the
+    four-argument dtype overload), and any other keyword decline.
+    """
+    if len(node.args) not in (3, 5):
+        return False
+    if set(node.kwargs) - {"beta", "alpha"}:
+        return False
+    if len(node.args) == 5 and {"beta", "alpha"} & set(node.kwargs):
+        return False
+    beta: Any = node.args[3] if len(node.args) == 5 else node.kwargs.get("beta", 1)
+    alpha: Any = node.args[4] if len(node.args) == 5 else node.kwargs.get("alpha", 1)
+    return _alpha_is_one(beta) and _alpha_is_one(alpha)
+
+
+def _size_arg_value(dim: Any) -> int | None:
+    """Literal extent of one ``size(i)`` node argument, or ``None``.
+
+    Shared by the reshape/view resolver (MKT-1351) and the transpose
+    resolver (MKT-1357) so the accepted spelling has exactly one owner:
+    a ``call_method`` ``size`` node with no keywords, exactly two
+    arguments, a node source, and a non-bool literal int index (negative
+    indices normalized against the source rank). The source shape must
+    be present and fully concrete (``extract_node_shape_dtype`` +
+    ``concrete_shape``); the returned extent is then exactly the runtime
+    ``size(i)`` under the static-shape contract ``propagate_metadata``
+    recorded. Every other spelling -- a non-size node (``x.shape``, a
+    getitem, an ``aten.sym_size`` export node), a keyword/no-index/
+    computed/bool-index ``size``, an out-of-range index, or a
+    missing/symbolic source shape -- returns ``None``.
+    """
+    if not (
+        isinstance(dim, fx.Node)
+        and dim.op == "call_method"
+        and dim.target == "size"
+        and not dim.kwargs
+        and len(dim.args) == 2
+        and isinstance(dim.args[0], fx.Node)
+        and isinstance(dim.args[1], int)
+        and not isinstance(dim.args[1], bool)
+    ):
+        return None
+    source_shape = concrete_shape(extract_node_shape_dtype(dim.args[0])[0])
+    if source_shape is None:
+        return None
+    index = int(dim.args[1])
+    if index < 0:
+        index += len(source_shape)
+    if not 0 <= index < len(source_shape):
+        return None
+    return source_shape[index]
+
+
+def _resolve_size_arg_reshape_dims(node: fx.Node) -> tuple[int, ...] | None:
+    """Resolve ``size()``-arg reshape/view dims from propagated metadata.
+
+    FX-traced transformer code spells reshapes as
+    ``x.reshape(x.size(0), -1)``: the shape arguments are ``call_method``
+    ``size`` nodes, not literal ints, so the literal-only lowering left
+    every such node opaque (MKT-1351). This resolver substitutes a literal
+    for each ``size(i)`` argument (``i`` a literal int, negative indices
+    normalized against the source rank) only when *every* shape it needs
+    is present, fully concrete, and mutually consistent:
+
+    - the reshape node's own propagated output shape and its input shape
+      (via ``extract_node_shape_dtype``: exact ``tensor_meta``/``val``, else
+      ``markat_shape``) are concrete int tuples -- a symbolic dim (sympy
+      ``Symbol`` from a declared dynamic axis, or a ``SymInt``) declines;
+    - each size() source node's propagated shape is concrete, so the
+      substituted extent is exactly the runtime ``size(i)`` value under
+      the static-shape contract ``propagate_metadata`` recorded;
+    - the resolved tuple matches the output shape positionally (every
+      non-``-1`` dim equal), carries at most one ``-1`` (preserved as-is,
+      never resolved), and its numel agrees with the input numel.
+
+    Anything else -- a non-size node argument (``x.shape``, a getitem, an
+    ``aten.sym_size`` export node), a keyword/no-index/computed ``size``
+    spelling, an out-of-range index, or missing/symbolic/inconsistent
+    metadata -- returns ``None`` and the node stays an opaque leaf.
+    """
+    if len(node.args) < 2 or not isinstance(node.args[0], fx.Node):
+        return None
+    raw_dims = node.args[1] if isinstance(node.args[1], (tuple, list)) else node.args[1:]
+    node_shape = concrete_shape(extract_node_shape_dtype(node)[0])
+    input_shape = concrete_shape(extract_node_shape_dtype(node.args[0])[0])
+    if node_shape is None or input_shape is None or len(raw_dims) != len(node_shape):
+        return None
+    resolved: list[int] = []
+    saw_size_arg = False
+    infer_count = 0
+    for dim in raw_dims:
+        if isinstance(dim, int) and not isinstance(dim, bool):
+            if dim == -1:
+                infer_count += 1
+            resolved.append(int(dim))
+            continue
+        value = _size_arg_value(dim)
+        if value is None:
+            return None
+        saw_size_arg = True
+        resolved.append(value)
+    if not saw_size_arg or infer_count > 1:
+        return None
+    for dim, extent in zip(resolved, node_shape):
+        if dim != -1 and dim != extent:
+            return None
+    input_numel = 1
+    for extent in input_shape:
+        input_numel *= extent
+    node_numel = 1
+    for extent in node_shape:
+        node_numel *= extent
+    # Numel equality plus the positional checks above also pin the ``-1``
+    # extent: known dims already equal the output extents, so the inferred
+    # extent (the output shape at the ``-1`` position) is forced.
+    if input_numel != node_numel:
+        return None
+    return tuple(resolved)
+
+
+def _resolve_size_arg_transpose_dims(node: fx.Node) -> tuple[int, int] | None:
+    """Resolve ``size()``-arg transpose dims from propagated metadata.
+
+    MKT-1357 extends the MKT-1351 size-arg contract from reshape/view to
+    ``transpose``: FX-traced code spells transposes as
+    ``x.transpose(0, x.size(0))``, and the literal-only lowering left
+    every such node an opaque leaf even though the lifting gate already
+    admitted it. A dim argument may be a ``size()`` node resolved by the
+    shared ``_size_arg_value`` helper (literal int index, negative
+    indices normalized against the source rank, the size source may
+    differ from the transpose input) or a literal int (negative values
+    normalized against the transpose input rank), in either position,
+    but only when *every* shape the resolution needs is present, fully
+    concrete, and mutually consistent:
+
+    - the transpose node's own propagated output shape and its input
+      shape (via ``extract_node_shape_dtype`` + ``concrete_shape``) are
+      concrete int tuples of equal rank -- a symbolic dim declines;
+    - each size() source node's propagated shape is concrete, so the
+      substituted value is exactly the runtime ``size(i)``;
+    - each resolved dim lies in ``[0, rank)`` and swapping the two dims
+      in the input shape reproduces the output shape exactly.
+
+    Returns the normalized absolute ``(dim0, dim1)`` pair, so splice
+    re-emission carries literal dims (the MKT-1353 select precedent)
+    instead of the source spelling. At least one dim must be a
+    ``size()`` node: the literal-only lowering owns all-int spellings,
+    so the resolver declines them and the call site keeps exactly one
+    owner per spelling. Anything else -- a bool dim, a non-size node
+    argument, a keyword spelling on the transpose or the ``size()``
+    node, an out-of-range index or dim, or missing/symbolic/inconsistent
+    metadata -- returns ``None`` and the node stays an opaque leaf
+    verbatim.
+    """
+    if node.kwargs or len(node.args) != 3 or not isinstance(node.args[0], fx.Node):
+        return None
+    node_shape = concrete_shape(extract_node_shape_dtype(node)[0])
+    input_shape = concrete_shape(extract_node_shape_dtype(node.args[0])[0])
+    if node_shape is None or input_shape is None or len(node_shape) != len(input_shape):
+        return None
+    rank = len(input_shape)
+    resolved: list[int] = []
+    saw_size_arg = False
+    for dim in node.args[1:]:
+        if isinstance(dim, bool):
+            return None
+        if isinstance(dim, int):
+            normalized = int(dim) + rank if dim < 0 else int(dim)
+            if not 0 <= normalized < rank:
+                return None
+            resolved.append(normalized)
+            continue
+        value = _size_arg_value(dim)
+        if value is None:
+            return None
+        saw_size_arg = True
+        if not 0 <= value < rank:
+            return None
+        resolved.append(value)
+    if not saw_size_arg:
+        return None
+    expected = list(input_shape)
+    expected[resolved[0]], expected[resolved[1]] = (
+        expected[resolved[1]],
+        expected[resolved[0]],
+    )
+    if tuple(expected) != node_shape:
+        return None
+    return (resolved[0], resolved[1])
+
+
+def _clone_memory_format_kind(node: fx.Node) -> int | None:
+    """Clone memory-format kind: 0 preserve (the default), 1 contiguous.
+
+    ``None`` declines every other spelling (MKT-1349): a positional second
+    argument, an unknown keyword, or a ``memory_format`` that is not exactly
+    ``torch.preserve_format`` / ``torch.contiguous_format`` (a node, string,
+    or int spelling carries no provable format). The kind rides on the
+    clone e-node so re-emission can preserve the spelling.
+    """
+    if len(node.args) != 1 or set(node.kwargs) - {"memory_format"}:
+        return None
+    memory_format: Any = node.kwargs.get("memory_format", torch.preserve_format)
+    if memory_format is torch.preserve_format:
+        return 0
+    if memory_format is torch.contiguous_format:
+        return 1
+    return None
+
+
+def _expand_sizes(node: fx.Node) -> tuple[int, ...] | None:
+    """Concrete expand sizes for *node*, or ``None`` when not liftable.
+
+    Accepted spellings (MKT-1349): the ATen ``(input, [sizes])`` form and
+    the method ``(input, *sizes)`` / ``(input, sizes)`` forms, with no
+    keywords and every size a non-bool int ``>= -1`` (``-1`` keeps the
+    input extent). Symbolic/node sizes decline: the e-node attrs must be
+    hashable concrete extents both engines can fold identity expands on.
+    """
+    if node.kwargs or len(node.args) < 2:
+        return None
+    if len(node.args) == 2 and isinstance(node.args[1], (tuple, list)):
+        sizes: tuple[Any, ...] = tuple(node.args[1])
+    else:
+        sizes = tuple(node.args[1:])
+    if not sizes:
+        return None
+    if any(
+        isinstance(size, bool) or not isinstance(size, int) or size < -1
+        for size in sizes
+    ):
+        return None
+    return tuple(int(size) for size in sizes)
+
+
+def _select_dim_index(node: fx.Node) -> tuple[int, int] | None:
+    """Raw ``(dim, index)`` of a select node, or ``None`` when not liftable.
+
+    Accepted spellings (MKT-1353): exactly three positional arguments
+    ``(input, dim, index)`` with no keywords and non-bool int ``dim`` /
+    ``index`` (the ATen ``select.int`` schema carries a ``SymInt`` index,
+    so a node, symbolic, float, or bool spelling carries no provable
+    literal coordinate and declines here, in the gate). Range and
+    concreteness validation against the input shape is the lowering
+    pass's job (``_normalize_select_dim_index``), mirroring how the gate
+    accepts expand sizes syntactically and the fold re-checks them.
+    """
+    if node.kwargs or len(node.args) != 3:
+        return None
+    dim, index = node.args[1], node.args[2]
+    if (
+        isinstance(dim, bool)
+        or not isinstance(dim, int)
+        or isinstance(index, bool)
+        or not isinstance(index, int)
+    ):
+        return None
+    return (int(dim), int(index))
+
+
+def _numeric_literal(value: Any) -> float | None:
+    """Finite float value of a non-bool int/float literal, else ``None``."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    result = float(value)
+    return result if math.isfinite(result) else None
+
+
+#: Real floating dtypes the whole-block lowering guards accept (MKT-1379):
+#: the four measured dtypes of the MKT-1350 silu precedent. Integral,
+#: complex, and reduced-precision inputs stay opaque.
+_MEASURED_FLOAT_DTYPES = frozenset(
+    {torch.float16, torch.bfloat16, torch.float32, torch.float64}
+)
+
+
+def _sdpa_spelling(
+    node: fx.Node,
+) -> tuple[fx.Node | None, tuple[int, int, float]] | None:
+    """Accepted SDPA spelling plus canonical attrs, or ``None`` (MKT-1379).
+
+    Returns ``(mask_node_or_None, (is_causal, has_scale, scale))`` with the
+    flag attrs as ints (0/1) so both engines hashcons identical spellings
+    identically (the Rust attr bridge maps Python bools onto ints
+    non-injectively, so bools never ride in attrs). Accepted spellings:
+    three to six positional arguments ``(query, key, value[, attn_mask[
+    , dropout_p[, is_causal]]])`` -- the exported ATen form carries the mask
+    positionally and ``scale`` as a keyword -- plus any of the keyword-only
+    parameters ``attn_mask``/``dropout_p``/``is_causal``/``scale``/
+    ``enable_gqa``, never both spellings of one parameter. ``dropout_p``
+    must be the numeric literal 0 (a stochastic call is not the pure
+    function the e-node denotes, and re-emission would re-roll it),
+    ``is_causal``/``enable_gqa`` must be bool literals (``enable_gqa=True``
+    declines in this slice: head-ratio broadcasting is not yet modelled),
+    and ``scale`` must be ``None`` or a finite numeric literal. Shape and
+    dtype *provability* is the lowering pass's job, mirroring ``select``:
+    the gate decides only the syntactic contract above, which is also what
+    the load-bearing contiguous/clone consumer checks consult.
+    """
+    if not 3 <= len(node.args) <= 6:
+        return None
+    if any(not isinstance(arg, fx.Node) for arg in node.args[:3]):
+        return None
+    if set(node.kwargs) - {
+        "attn_mask",
+        "dropout_p",
+        "is_causal",
+        "scale",
+        "enable_gqa",
+    }:
+        return None
+    positional_names = ("attn_mask", "dropout_p", "is_causal")
+    for offset, name in enumerate(positional_names):
+        if len(node.args) > 3 + offset and name in node.kwargs:
+            return None
+
+    def _resolved(name: str, position: int, default: Any) -> Any:
+        if len(node.args) > position:
+            return node.args[position]
+        return node.kwargs.get(name, default)
+
+    mask = _resolved("attn_mask", 3, None)
+    if mask is not None and not isinstance(mask, fx.Node):
+        return None
+    dropout = _numeric_literal(_resolved("dropout_p", 4, 0))
+    if dropout is None or dropout != 0.0:
+        return None
+    is_causal = _resolved("is_causal", 5, False)
+    if not isinstance(is_causal, bool):
+        return None
+    enable_gqa = node.kwargs.get("enable_gqa", False)
+    if not isinstance(enable_gqa, bool) or enable_gqa:
+        return None
+    scale_value = node.kwargs.get("scale", None)
+    if scale_value is None:
+        scale_attrs: tuple[int, int, float] = (int(is_causal), 0, 0.0)
+    else:
+        scale = _numeric_literal(scale_value)
+        if scale is None:
+            return None
+        scale_attrs = (int(is_causal), 1, scale)
+    return mask, scale_attrs
+
+
+def _layer_norm_spelling(
+    node: fx.Node,
+) -> tuple[fx.Node, fx.Node | None, fx.Node | None, tuple[tuple[int, ...], float, int]] | None:
+    """Accepted LayerNorm spelling plus canonical attrs, or ``None`` (MKT-1379).
+
+    Returns ``(input, weight_or_None, bias_or_None, (normalized_shape, eps,
+    cudnn_enable))`` with ``cudnn_enable`` as an int (see ``_sdpa_spelling``
+    for why bools never ride in attrs). Accepted spellings: the functional
+    ``F.layer_norm(input, normalized_shape[, weight[, bias[, eps]]]])`` and
+    the ATen ``layer_norm(input, normalized_shape, weight, bias, eps,
+    cudnn_enable)`` forms, with ``weight``/``bias``/``eps``/``cudnn_enable``
+    alternatively by keyword and never both spellings of one parameter.
+    ``normalized_shape`` must be a non-empty tuple/list of positive non-bool
+    int literals (a symbolic or node extent carries no provable suffix),
+    ``eps`` a finite non-negative numeric literal, and ``cudnn_enable`` a
+    bool literal (default True, the ATen schema default the functional form
+    forwards). Weight/bias must be ``None`` or FX nodes. Shape/dtype
+    suffix provability against the concrete input is the lowering pass's job.
+    """
+    if not 2 <= len(node.args) <= 6:
+        return None
+    if not isinstance(node.args[0], fx.Node):
+        return None
+    if set(node.kwargs) - {"weight", "bias", "eps", "cudnn_enable"}:
+        return None
+    positional_names = ("weight", "bias", "eps", "cudnn_enable")
+    for offset, name in enumerate(positional_names):
+        if len(node.args) > 2 + offset and name in node.kwargs:
+            return None
+    raw_shape = node.args[1]
+    if not isinstance(raw_shape, (tuple, list)) or not raw_shape:
+        return None
+    if any(
+        isinstance(dim, bool) or not isinstance(dim, int) or dim <= 0
+        for dim in raw_shape
+    ):
+        return None
+    normalized_shape = tuple(int(dim) for dim in raw_shape)
+
+    def _resolved_node(name: str, position: int) -> fx.Node | None | object:
+        value = node.args[position] if len(node.args) > position else node.kwargs.get(name)
+        if value is None or isinstance(value, fx.Node):
+            return value
+        return object()
+
+    weight = _resolved_node("weight", 2)
+    bias = _resolved_node("bias", 3)
+    if not (weight is None or isinstance(weight, fx.Node)):
+        return None
+    if not (bias is None or isinstance(bias, fx.Node)):
+        return None
+    eps_value = node.args[4] if len(node.args) > 4 else node.kwargs.get("eps", 1e-5)
+    eps = _numeric_literal(eps_value)
+    if eps is None or eps < 0.0:
+        return None
+    cudnn_value = (
+        node.args[5] if len(node.args) > 5 else node.kwargs.get("cudnn_enable", True)
+    )
+    if not isinstance(cudnn_value, bool):
+        return None
+    return (
+        node.args[0],
+        weight,
+        bias,
+        (normalized_shape, eps, int(cudnn_value)),
+    )
+
+
+def _broadcast_batch_extents(
+    shapes: list[tuple[int, ...]],
+) -> tuple[int, ...] | None:
+    """Right-aligned broadcast of batch *shapes*, or ``None`` when illegal."""
+    rank = max((len(shape) for shape in shapes), default=0)
+    padded = [(1,) * (rank - len(shape)) + shape for shape in shapes]
+    result: list[int] = []
+    for dims in zip(*padded):
+        extent = max(dims)
+        if any(dim not in (1, extent) for dim in dims):
+            return None
+        result.append(extent)
+    return tuple(result)
+
+
+def _sdpa_expected_shape(
+    q_shape: tuple[int, ...],
+    k_shape: tuple[int, ...],
+    v_shape: tuple[int, ...],
+    mask_shape: tuple[int, ...] | None,
+    is_causal: bool,
+) -> tuple[int, ...] | None:
+    """Provable SDPA output shape from concrete operand shapes, or ``None``.
+
+    The contract checked here is exactly the one the e-node's class metadata
+    must satisfy for downstream rules to trust it: ranks at least 2 (the
+    trailing ``(seq, head_dim)`` axes), a shared head dimension
+    (``q[-1] == k[-1]``), a shared key sequence (``k[-2] == v[-2]``),
+    broadcast-compatible batch axes, a mask right-aligned-broadcastable
+    against ``(batch, seq_q, seq_k)``, and square inputs for the causal
+    form. Anything symbolic or inconsistent declines to the opaque leaf.
+    """
+    if len(q_shape) < 2 or len(k_shape) < 2 or len(v_shape) < 2:
+        return None
+    if q_shape[-1] != k_shape[-1] or k_shape[-2] != v_shape[-2]:
+        return None
+    if is_causal and q_shape[-2] != k_shape[-2]:
+        return None
+    batch = _broadcast_batch_extents([q_shape[:-2], k_shape[:-2], v_shape[:-2]])
+    if batch is None:
+        return None
+    output = batch + (q_shape[-2], v_shape[-1])
+    if mask_shape is not None:
+        full = batch + (q_shape[-2], k_shape[-2])
+        if len(mask_shape) > len(full):
+            return None
+        padded = (1,) * (len(full) - len(mask_shape)) + mask_shape
+        if any(dim not in (1, extent) for dim, extent in zip(padded, full)):
+            return None
+    return output
+
+
+def _normalize_select_dim_index(
+    shape: tuple[Any, ...] | None, dim: Any, index: Any
+) -> tuple[int, int] | None:
+    """Absolute ``(dim, index)`` for a select over a concrete *shape*.
+
+    Both spellings normalize against the concrete propagated input shape
+    (negative ``dim`` against the rank, negative ``index`` against the
+    selected extent) -- the same absolute-attr canonicalization the static
+    ``slice`` e-node applies to its ``(axis, start, end)`` bounds, so
+    ``select(x, -1, -1)`` and ``select(x, rank - 1, extent - 1)`` hashcons
+    onto one e-node. ``None`` declines: a missing/non-concrete shape (any
+    symbolic or bool extent), a rank-0 input, a non-int/bool coordinate,
+    an out-of-range ``dim``, or an ``index`` outside the selected extent
+    (an extent-0 axis has no valid index).
+    """
+    concrete = concrete_shape(shape)
+    if concrete is None or not concrete:
+        return None
+    if (
+        isinstance(dim, bool)
+        or not isinstance(dim, int)
+        or isinstance(index, bool)
+        or not isinstance(index, int)
+    ):
+        return None
+    rank = len(concrete)
+    dim_norm = int(dim) + rank if int(dim) < 0 else int(dim)
+    if not 0 <= dim_norm < rank:
+        return None
+    extent = concrete[dim_norm]
+    index_norm = int(index) + extent if int(index) < 0 else int(index)
+    if not 0 <= index_norm < extent:
+        return None
+    return (dim_norm, index_norm)
 
 
 def _tensor_const_bounds(value: Any) -> tuple[float, float, bool] | None:
@@ -105,6 +633,82 @@ def _tensor_const_bounds(value: Any) -> tuple[float, float, bool] | None:
         return None
 
 
+#: View-module types whose output shares storage with their tensor input
+#: (MKT-1365 round 1). The snapshot guard follows these ``call_module``
+#: terminals backward locally; every other module terminal stops the
+#: component, since its output has fresh storage.
+_SNAPSHOT_VIEW_MODULE_TYPES = (
+    nn.Flatten,
+    nn.Unflatten,
+    nn.ChannelShuffle,
+    nn.PixelShuffle,
+    nn.PixelUnshuffle,
+    nn.Identity,
+)
+
+
+def _snapshot_input_tainted(node: fx.Node, modules: dict[str, nn.Module]) -> bool:
+    """True when ``node``'s input alias-component reaches a non-algebraic consumer.
+
+    The component is every node sharing storage with the materializer's
+    input: its alias ancestors (the shared backward walk
+    ``_alias_source_nodes`` in ``markat.robotics.loop_hoister``) plus every
+    view reachable forward from any of those ancestors through
+    alias-preserving ops -- the shared ``_ALIAS_PRESERVING_NODE_NAMES`` set
+    and short-name resolver from the same module (imported lazily: it
+    imports this one transitively, so a module-level import would cycle).
+    ``call_module`` terminals are followed backward locally through the
+    known view-module types only (``_SNAPSHOT_VIEW_MODULE_TYPES``; the
+    loop hoister's walk semantics for its other callers are unchanged), so
+    a materializer over e.g. an ``nn.Flatten`` output aliases the module's
+    input storage, while a non-view terminal such as ``nn.Linear`` stops
+    the component at its fresh output storage. Any non-algebraic consumer
+    of any component member -- an in-place op on a view, an opaque
+    observer, or the graph output -- taints the input (MKT-1365): folding
+    the materializer to its input would re-read storage that consumer may
+    have mutated after the snapshot point, whether the consumer sits on
+    the input itself, on a descendant view, or on a sibling view of a
+    shared ancestor.
+    """
+    if not node.args or not isinstance(node.args[0], fx.Node):
+        return False
+    from markat.robotics.loop_hoister import (
+        _ALIAS_PRESERVING_NODE_NAMES,
+        _alias_source_nodes,
+        _node_target_name,
+    )
+
+    component = _alias_source_nodes(node.args[0], modules)
+    stack = list(component)
+    while stack:
+        current = stack.pop()
+        if (
+            current.op == "call_module"
+            and isinstance(
+                modules.get(str(current.target)), _SNAPSHOT_VIEW_MODULE_TYPES
+            )
+            and current.args
+            and isinstance(current.args[0], fx.Node)
+        ):
+            for ancestor in _alias_source_nodes(current.args[0], modules):
+                if ancestor not in component:
+                    component.add(ancestor)
+                    stack.append(ancestor)
+        for user in current.users:
+            if user in component:
+                continue
+            if user.op in ("call_function", "call_method") and (
+                _node_target_name(user.target) in _ALIAS_PRESERVING_NODE_NAMES
+            ):
+                component.add(user)
+                stack.append(user)
+    for member in component:
+        for user in member.users:
+            if user is not node and not _is_algebraic_node(user, modules):
+                return True
+    return False
+
+
 def _is_load_bearing_contiguous(node: fx.Node, modules: dict[str, nn.Module]) -> bool:
     """True when ``node`` is a ``contiguous`` call an opaque consumer observes.
 
@@ -117,11 +721,117 @@ def _is_load_bearing_contiguous(node: fx.Node, modules: dict[str, nn.Module]) ->
     reading raw pointers or calling ``.view`` -- observes the input's memory
     layout, so the materialization is load-bearing and the node must never be
     lifted into the e-graph, where it would be folded away (MKT-210).
+
+    The input edge is guarded transitively too (MKT-1365, the same helper
+    as clone's snapshot guard): when the input is non-contiguous,
+    ``contiguous`` materializes a snapshot copy, and a non-algebraic
+    consumer of any tensor sharing the input's storage may mutate that
+    storage after the snapshot point. The gate carries no stride metadata,
+    so it cannot tell the copy case from the identity
+    (already-contiguous) case and declines conservatively in both.
     """
     descriptor = lookup_op(node, modules if node.op == "call_module" else None)
     if descriptor is None or descriptor.name != "contiguous":
         return False
+    if _snapshot_input_tainted(node, modules):
+        return True
+    # MKT-1379: a contiguous feeding a lifted whole-block kernel stays
+    # load-bearing -- SDPA/LayerNorm kernels have their own layout fast
+    # paths (contiguous head dims, cudnn norms), so folding the copy under
+    # the lifted op could swap the kernel the graph compiled against. The
+    # node stays an opaque leaf exactly as it did while SDPA was cost-only.
+    for user in node.users:
+        if _is_whole_block_node(user):
+            return True
     return any(not _is_algebraic_node(user, modules) for user in node.users)
+
+
+#: Whole-block descriptors lifted as transparent e-nodes (MKT-1379): the
+#: functional SDPA and LayerNorm spellings. Slice 1 lifting only merged
+#: islands (congruence); MKT-1391 adds the cross-wall layout rules that
+#: match these e-node names, and the block-template recipe probe maps
+#: emitted whole-block steps back to their originals (see
+#: ``run_egraph_simplification`` and ``passes.block_templates``).
+_WHOLE_BLOCK_DESCRIPTOR_NAMES = frozenset(
+    {"scaled_dot_product_attention", "layer_norm_functional"}
+)
+
+
+def _is_whole_block_node(node: fx.Node) -> bool:
+    """True when *node* resolves to a whole-block (SDPA/LayerNorm) descriptor."""
+    if node.op not in ("call_function", "call_method"):
+        return False
+    descriptor = lookup_op(node)
+    return (
+        descriptor is not None and descriptor.name in _WHOLE_BLOCK_DESCRIPTOR_NAMES
+    )
+
+
+#: Contraction/kernel descriptors a clone directly feeding one is
+#: load-bearing for (MKT-1349): the copy is the kernel operand's layout
+#: preparation at that direct edge. MKT-1379 adds the whole-block kernels:
+#: a clone feeding SDPA/LayerNorm stays opaque exactly as it did while those
+#: ops were cost-only separators, so lifting them cannot fold away a copy a
+#: fused kernel's layout contract observes.
+_CLONE_CONTRACTION_USERS = frozenset(
+    {
+        "matmul",
+        "mm",
+        "bmm",
+        "addmm",
+        "linear",
+        "conv2d_functional",
+        "einsum",
+        "scaled_dot_product_attention",
+        "layer_norm_functional",
+    }
+)
+
+
+def _is_load_bearing_clone(node: fx.Node, modules: dict[str, nn.Module]) -> bool:
+    """True when ``node`` is a ``clone`` whose materialization must survive.
+
+    ``clone`` is the second guarded materializer (MKT-1349): the rule set
+    folds ``clone(x) == x`` and extraction then drops the copy, exactly as
+    for ``contiguous``. That fold is value-preserving only at edges the
+    gate can see through, so a clone stays opaque when any direct consumer
+    is non-algebraic (an opaque plugin op, a cost-only op, or
+    the graph output -- the MKT-210 direct-consumer rule) or is a
+    contraction/kernel op (matmul/mm/bmm/addmm/linear/conv/einsum and, since
+    MKT-1379, the lifted SDPA/LayerNorm kernels): at that
+    direct edge the clone's contiguous/preserved copy is the operand
+    preparation the kernel layout contract observes. A clone under a
+    layout or elementwise consumer is neither observably load-bearing nor
+    kernel-bound, and folds: preserve-format clones keep the input strides
+    outright, and contiguous-format clones under layout ops are re-emitted
+    by the canonical reshape/permute chain extraction chooses.
+
+    The input edge is guarded too, transitively (MKT-1365): a clone is a
+    snapshot, so when any tensor sharing storage with the cloned tensor --
+    the input itself, a view of it, or a sibling view of a shared ancestor
+    -- also feeds a non-algebraic consumer, that consumer may mutate (or
+    simply observe) the storage the clone copied, and folding the clone to
+    the input would re-read whatever storage state the spliced consumer
+    lands on. Such clones decline; the direct-sibling cases decline exactly
+    as before.
+    """
+    descriptor = lookup_op(node, modules if node.op == "call_module" else None)
+    if descriptor is None or descriptor.name != "clone":
+        return False
+    if _snapshot_input_tainted(node, modules):
+        return True
+    for user in node.users:
+        if not _is_algebraic_node(user, modules):
+            return True
+        user_descriptor = lookup_op(
+            user, modules if user.op == "call_module" else None
+        )
+        if (
+            user_descriptor is not None
+            and user_descriptor.name in _CLONE_CONTRACTION_USERS
+        ):
+            return True
+    return False
 
 
 def _is_algebraic_node(node: fx.Node, modules: dict[str, nn.Module]) -> bool:
@@ -165,10 +875,55 @@ def _is_algebraic_node(node: fx.Node, modules: dict[str, nn.Module]) -> bool:
             return False
         # ``alpha`` is validated here, not only at lowering: the gate also
         # decides load-bearing-contiguous consumers, and a scaled add must
-        # stay opaque in both roles (MKT-1342).
+        # stay opaque in both roles (MKT-1342). MKT-1348: addmm beta/alpha
+        # get the same in-gate validation (the expansion denotes the plain
+        # ``input + mat1 @ mat2``); the helper also resolves any positional
+        # scales and rejects duplicate positional+keyword spellings.
         if descriptor.name in ("add", "sub"):
             return _alpha_is_one(node.kwargs.get("alpha", 1))
+        if descriptor.name == "addmm":
+            return _addmm_beta_alpha_is_one(node)
+        if descriptor.name == "clone":
+            # MKT-1349: only preserve/contiguous memory formats lift; the
+            # kind validation also decides load-bearing-contiguous
+            # consumers (a declined clone is an opaque consumer there).
+            return _clone_memory_format_kind(node) is not None
+        if descriptor.name == "select":
+            # MKT-1353: no keyword spelling lifts (the helper requires the
+            # three-positional literal form), so a keyword-carrying select
+            # stays opaque in both gate roles.
+            return _select_dim_index(node) is not None
+        if descriptor.name == "scaled_dot_product_attention":
+            # MKT-1379: keyword-bearing SDPA spellings (the exported
+            # ``scale=`` form) lift only under the validated spelling
+            # contract; shape/dtype provability is re-checked at lowering.
+            return _sdpa_spelling(node) is not None
+        if descriptor.name == "layer_norm_functional":
+            # MKT-1379: keyword weight/bias/eps spellings under the same
+            # validated contract as positional ones.
+            return _layer_norm_spelling(node) is not None
         return True
+    if descriptor is not None and descriptor.name == "addmm":
+        # No keywords: positional scales (five-argument form) or the omitted
+        # numeric-1 defaults decide, under the same validation.
+        return descriptor.liftable and _addmm_beta_alpha_is_one(node)
+    if descriptor is not None and descriptor.name == "clone":
+        # No keywords: the omitted format is preserve (kind 0); a positional
+        # second argument declines.
+        return descriptor.liftable and _clone_memory_format_kind(node) is not None
+    if descriptor is not None and descriptor.name == "expand":
+        return descriptor.liftable and _expand_sizes(node) is not None
+    if descriptor is not None and descriptor.name == "select":
+        # MKT-1353: literal positional dim/index only; range/concreteness
+        # against the concrete input shape is re-validated at lowering.
+        return descriptor.liftable and _select_dim_index(node) is not None
+    if descriptor is not None and descriptor.name == "scaled_dot_product_attention":
+        # MKT-1379: the positional spelling contract (numeric-0 dropout,
+        # bool causal/GQA flags, numeric-or-None scale); concrete shape and
+        # dtype provability is re-validated at lowering, mirroring select.
+        return descriptor.liftable and _sdpa_spelling(node) is not None
+    if descriptor is not None and descriptor.name == "layer_norm_functional":
+        return descriptor.liftable and _layer_norm_spelling(node) is not None
     # Cost-only descriptors exist so the cost model can classify their
     # targets; the gate keeps them opaque so its accepted set is unchanged.
     return descriptor is not None and descriptor.liftable
@@ -303,17 +1058,444 @@ def _rewrite_is_cost_monotone(
     pre_cost: dict[BindingKey, float],
     post_cost: dict[BindingKey, float],
     bounds: DimBounds,
+    pre_size: tuple[int, ...] | None = None,
+    post_size: tuple[int, ...] | None = None,
 ) -> bool:
-    """Accept only a strict typical improvement with no sampled endpoint regression."""
+    """Accept a strict typical improvement, or a size-tie improvement.
+
+    The legacy predicate is unchanged when no sizes are supplied: a strict
+    typical work-cost improvement (by more than ``1e-9``) with no sampled
+    endpoint regression. When both sizes are supplied (MKT-1376), a work
+    cost that ties at the typical binding (within ``1e-9``) and regresses
+    at no sampled endpoint also accepts iff the deterministic size tuple
+    ``(materialised e-node count, FX call-node count,
+    parameter/activation bytes)`` strictly improves lexicographically.
+    Equal cost AND equal size stays declined, so a tie can never churn
+    the graph; a worse work cost never accepts on size alone.
+    """
     typical_key = _binding_key(bindings_from_bounds(bounds, "typical"))
     if typical_key not in pre_cost or typical_key not in post_cost:
         return False
-    if post_cost[typical_key] >= pre_cost[typical_key] - 1e-9:
-        return False
     for key in _sample_binding_keys(bounds):
-        if key in pre_cost and key in post_cost and post_cost[key] > pre_cost[key] + 1e-9:
+        if (
+            key in pre_cost
+            and key in post_cost
+            and post_cost[key] > pre_cost[key] + 1e-9
+        ):
             return False
-    return True
+    if post_cost[typical_key] < pre_cost[typical_key] - 1e-9:
+        return True
+    if pre_size is None or post_size is None:
+        return False
+    # The endpoint loop above already bounds the typical gap to 1e-9 (the
+    # typical sample is always sampled), and the strict check failed, so
+    # the typical work costs tie here.
+    return tuple(post_size) < tuple(pre_size)
+
+
+def _selection_size(
+    selection: dict[int, tuple[float, ENode]],
+    root_classes: Iterable[int],
+    eg: EGraph,
+    bindings: DimBindings | None,
+) -> tuple[int, int]:
+    """Deterministic size of one extracted selection (MKT-1376).
+
+    Returns ``(node_count, bytes)`` over the single-payment closure of the
+    roots: ``node_count`` is the number of materialised e-classes whose
+    selected e-node is not a ``leaf``/``scalar`` (a ``layout`` e-node counts
+    once, however many realised steps it emits), and ``bytes`` sums
+    ``numel(shape) * dtype_bytes`` from class metadata over every
+    materialised class -- parameters (constant leaves) and activations --
+    resolving symbolic extents at *bindings* and counting a class with an
+    unknown shape as zero bytes. Both engines read the same class metadata,
+    so the tuple is engine-identical.
+    """
+    resolved = {str(name): int(value) for name, value in (bindings or {}).items()}
+    visited: set[int] = set()
+    stack = [eg.find(cid) for cid in root_classes]
+    node_count = 0
+    total_bytes = 0
+    while stack:
+        cid = stack.pop()
+        if cid in visited:
+            continue
+        visited.add(cid)
+        entry = selection.get(cid)
+        if entry is None:
+            continue
+        _, enode = entry
+        if enode.op not in ("leaf", "scalar"):
+            node_count += 1
+        meta = eg.classes[cid].meta
+        if meta.shape is not None:
+            total_bytes += _numel_from_shape(
+                meta.shape, bindings=resolved
+            ) * _dtype_bytes(meta.dtype)
+        stack.extend(eg.find(arg) for arg in enode.args)
+    return (node_count, total_bytes)
+
+
+def _nested_input_nodes(value: Any) -> list[fx.Node]:
+    """Every FX node nested in *value* (args/kwargs shapes), in walk order."""
+    found: list[fx.Node] = []
+    stack: list[Any] = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, fx.Node):
+            found.append(item)
+        elif isinstance(item, dict):
+            stack.extend(item.values())
+        elif isinstance(item, (tuple, list)):
+            stack.extend(item)
+    return found
+
+
+def _algebraic_islands(
+    eg: Any,
+    fx_to_cid: dict[fx.Node, int],
+    algebraic_nodes: set[fx.Node],
+    sink_nodes: list[fx.Node],
+    ordered_nodes: list[fx.Node],
+) -> list[tuple[list[fx.Node], list[fx.Node]]]:
+    """Decompose lifted algebraic nodes into connected islands (MKT-1376).
+
+    Two lifted nodes share an island when they meet through algebraic ops:
+    a direct FX data edge between them, the same lifted e-class, or e-class
+    connectivity through internal (non-leaf/scalar) e-nodes. Non-lifted ops
+    -- including constants and placeholders, which are leaves -- are
+    separators, so islands sharing a weight or an input stay separate.
+    Returns ``(members, sinks)`` per island, members and islands in graph
+    order (never set/hash order), so the decomposition is deterministic on
+    both engines.
+    """
+    topo = {node: index for index, node in enumerate(ordered_nodes)}
+    members = sorted(algebraic_nodes, key=lambda node: topo[node])
+    member_set = set(members)
+    parent: dict[fx.Node, fx.Node] = {node: node for node in members}
+
+    def find(node: fx.Node) -> fx.Node:
+        root = node
+        while parent[root] is not root:
+            root = parent[root]
+        current = node
+        while parent[current] is not root:
+            parent[current], current = root, parent[current]
+        return root
+
+    def union(left: fx.Node, right: fx.Node) -> None:
+        left_root, right_root = find(left), find(right)
+        if left_root is right_root:
+            return
+        if topo[right_root] < topo[left_root]:
+            left_root, right_root = right_root, left_root
+        parent[right_root] = left_root
+
+    # Same lifted e-class (hashconsed duplicates, single-operand lowerings
+    # that return their operand's class).
+    by_root: dict[int, fx.Node] = {}
+    for node in members:
+        root = eg.find(fx_to_cid[node])
+        if root in by_root:
+            union(node, by_root[root])
+        else:
+            by_root[root] = node
+
+    # E-class connectivity through internal e-nodes only: leaf/scalar
+    # classes are terminals and never join two islands.
+    closure: set[int] = set()
+    stack = [eg.find(fx_to_cid[node]) for node in members]
+    while stack:
+        cid = stack.pop()
+        if cid in closure:
+            continue
+        closure.add(cid)
+        for enode in eg.classes[cid].nodes:
+            stack.extend(eg.find(arg) for arg in enode.args)
+    internal = {
+        cid
+        for cid in closure
+        if any(enode.op not in ("leaf", "scalar") for enode in eg.classes[cid].nodes)
+    }
+    class_parent: dict[int, int] = {cid: cid for cid in internal}
+
+    def class_find(cid: int) -> int:
+        root = cid
+        while class_parent[root] != root:
+            root = class_parent[root]
+        current = cid
+        while class_parent[current] != root:
+            class_parent[current], current = root, class_parent[current]
+        return root
+
+    # Ascending class-id order (MKT-1393): the union rule below keeps the
+    # minimum root regardless of visit order, and iterating the set sorted
+    # makes that independence explicit instead of incidental.
+    for cid in sorted(internal):
+        for enode in eg.classes[cid].nodes:
+            for arg in enode.args:
+                arg_root = eg.find(arg)
+                if arg_root in internal:
+                    left_root, right_root = class_find(cid), class_find(arg_root)
+                    if left_root != right_root:
+                        class_parent[max(left_root, right_root)] = min(
+                            left_root, right_root
+                        )
+    by_component: dict[int, fx.Node] = {}
+    for node in members:
+        root = eg.find(fx_to_cid[node])
+        if root not in internal:
+            continue
+        component = class_find(root)
+        if component in by_component:
+            union(node, by_component[component])
+        else:
+            by_component[component] = node
+
+    # Direct FX data edges between lifted nodes (covers leaf-rooted lifts
+    # whose class carries no internal connectivity).
+    for node in members:
+        for dependency in _nested_input_nodes((node.args, node.kwargs)):
+            if dependency in member_set:
+                union(node, dependency)
+
+    groups: dict[fx.Node, list[fx.Node]] = {}
+    for node in members:
+        groups.setdefault(find(node), []).append(node)
+    sink_set = set(sink_nodes)
+    islands: list[tuple[list[fx.Node], list[fx.Node]]] = []
+    for group in groups.values():
+        group_sorted = sorted(group, key=lambda node: topo[node])
+        islands.append(
+            (group_sorted, [node for node in group_sorted if node in sink_set])
+        )
+    islands.sort(key=lambda island: topo[island[0][0]])
+    return islands
+
+
+def _copy_island_egraph(eg: Any, root_classes: list[int]) -> tuple[Any, dict[int, int]]:
+    """Copy the sink closure of *root_classes* into a fresh e-graph.
+
+    Pre-saturation classes hold exactly one e-node (``add`` hashconses
+    duplicates onto the existing class and classes only gain nodes through
+    merges, which have not run yet), so the copy re-adds that one node per
+    class in dependency (post-)order with a copy of its metadata. Returns
+    the new graph and a map from whole-graph root class to island class.
+    The same engine backs both graphs, so saturation and extraction keep
+    engine parity.
+    """
+    order: list[int] = []
+    visited: set[int] = set()
+    for root in root_classes:
+        stack: list[tuple[int, bool]] = [(root, False)]
+        while stack:
+            cid, expanded = stack.pop()
+            if expanded:
+                order.append(cid)
+                continue
+            if cid in visited:
+                continue
+            visited.add(cid)
+            stack.append((cid, True))
+            enode = next(iter(eg.classes[cid].nodes))
+            for arg in reversed(enode.args):
+                arg_root = eg.find(arg)
+                if arg_root not in visited:
+                    stack.append((arg_root, False))
+    island_eg = make_egraph()
+    mapping: dict[int, int] = {}
+    for cid in order:
+        enode = next(iter(eg.classes[cid].nodes))
+        new_args = tuple(mapping[eg.find(arg)] for arg in enode.args)
+        mapping[cid] = island_eg.add(
+            ENode(enode.op, new_args, enode.attrs),
+            copy.copy(eg.classes[cid].meta),
+        )
+    return island_eg, mapping
+
+
+def _island_pre_fx_count(gm: fx.GraphModule, members: list[fx.Node]) -> int:
+    """FX call nodes attributable to an island's pre-lift form (MKT-1376).
+
+    The island members plus every call node outside the island whose users
+    are exclusively island members or other exclusive producers (the
+    ``size()`` producer feeding only a lifted transpose is the canonical
+    case): splicing the island away kills exactly those producers, so they
+    count toward the pre size a tie acceptance has to beat.
+    """
+    member_set = set(members)
+    ancestors: set[fx.Node] = set()
+    stack: list[fx.Node] = []
+    for member in members:
+        stack.extend(_nested_input_nodes((member.args, member.kwargs)))
+    while stack:
+        node = stack.pop()
+        if node in member_set or node in ancestors:
+            continue
+        ancestors.add(node)
+        stack.extend(_nested_input_nodes((node.args, node.kwargs)))
+    topo = {node: index for index, node in enumerate(gm.graph.nodes)}
+    exclusive: set[fx.Node] = set()
+    for node in sorted(ancestors, key=lambda ancestor: -topo[ancestor]):
+        users = set(node.users)
+        if users and users <= (member_set | exclusive):
+            exclusive.add(node)
+    call_ops = ("call_function", "call_method", "call_module")
+    return sum(1 for node in members if node.op in call_ops) + sum(
+        1 for node in exclusive if node.op in call_ops
+    )
+
+
+def _emitted_node_count(
+    selection: dict[int, tuple[float, ENode]],
+    root_classes: Iterable[int],
+    eg: EGraph,
+) -> int:
+    """FX call nodes a selection emits, mirroring the splicer (MKT-1376).
+
+    One per materialised non-leaf/scalar class, except a ``layout`` class
+    emits one node per realised step and a single-use ``cat`` class whose
+    sole parent is a same-dim ``cat`` is coalesced into that parent's
+    single emitted node (the splicer's flattening).
+    """
+    uses: dict[int, int] = {}
+    parents: dict[int, list[int]] = {}
+    visited: set[int] = set()
+    stack: list[int] = []
+    for root in root_classes:
+        root_id = eg.find(root)
+        uses[root_id] = uses.get(root_id, 0) + 1
+        stack.append(root_id)
+    closure: list[int] = []
+    while stack:
+        cid = stack.pop()
+        if cid in visited:
+            continue
+        visited.add(cid)
+        entry = selection.get(cid)
+        if entry is None:
+            continue
+        closure.append(cid)
+        _, enode = entry
+        for arg in enode.args:
+            arg_id = eg.find(arg)
+            uses[arg_id] = uses.get(arg_id, 0) + 1
+            parents.setdefault(arg_id, []).append(cid)
+            stack.append(arg_id)
+    count = 0
+    for cid in closure:
+        _, enode = selection[cid]
+        if enode.op in ("leaf", "scalar"):
+            continue
+        if enode.op == "layout":
+            layout = Layout.from_attrs(enode.attrs)
+            count += len(_layout_steps(layout)) if layout is not None else 1
+            continue
+        if enode.op == "cat":
+            parent_classes = parents.get(cid, [])
+            if uses.get(cid, 0) == 1 and len(parent_classes) == 1:
+                _, parent_enode = selection[parent_classes[0]]
+                if (
+                    parent_enode.op == "cat"
+                    and parent_enode.attrs
+                    and enode.attrs
+                    and parent_enode.attrs[0] == enode.attrs[0]
+                ):
+                    continue
+        count += 1
+    return count
+
+
+def _sink_conflict_reason(
+    eg: EGraph,
+    selection: dict[int, tuple[float, ENode]],
+    root: int,
+) -> str | None:
+    """First dtype lattice conflict reason in an extracted subtree (MKT-1381).
+
+    Walks *selection* (a class-to-chosen-e-node extraction) from *root*
+    with a seen set, so a shared class reached through two parents is
+    visited once and the first reason encountered in stack order is
+    returned -- the splicer's decline walk, shared with the island
+    driver so both paths name the same conflict. Shape-only conflicts
+    return ``None`` (``dtype_conflict`` gates the decline; see
+    ``ClassMeta.conflict``), and a class absent from *selection*
+    contributes nothing, mirroring ``_selection_size``: the walk stays
+    silent rather than guessing past the extracted form.
+    """
+    stack = [root]
+    seen: set[int] = set()
+    while stack:
+        cur = stack.pop()
+        if cur in seen:
+            continue
+        seen.add(cur)
+        meta = eg.classes[cur].meta
+        if meta.dtype_conflict:
+            return meta.conflict
+        entry = selection.get(cur)
+        if entry is None:
+            continue
+        _, node_ = entry
+        stack.extend(eg.find(arg) for arg in node_.args)
+    return None
+
+
+def _reachable_call_count(gm: fx.GraphModule) -> int:
+    """Call-op count reachable from the graph output (dead nodes excluded)."""
+    output = next(node for node in gm.graph.nodes if node.op == "output")
+    seen: set[fx.Node] = set()
+    stack = [output]
+    count = 0
+    while stack:
+        node = stack.pop()
+        if node in seen:
+            continue
+        seen.add(node)
+        if node.op in ("call_function", "call_method", "call_module"):
+            count += 1
+        stack.extend(_nested_input_nodes((node.args, node.kwargs)))
+    return count
+
+
+def _erase_dead_impure_whole_block_nodes(gm: fx.GraphModule) -> None:
+    """Erase spliced-away whole-block originals FX DCE cannot remove (MKT-1379).
+
+    ``torch.fx`` marks the ATen SDPA overload impure (its schema carries
+    ``dropout_p``), so ``eliminate_dead_code`` never erases an original aten
+    SDPA node a splice replaced, and the node's producer chain (reshape /
+    transpose / getitem feeding q/k/v) stays alive through it as dead graph
+    weight: on the real SmolVLA scene each orphaned SDPA stranded ~19
+    producer nodes (12 blocks in the residual island alone). The F.* and
+    LayerNorm spellings are pure and DCE handles them. Erase every
+    unreachable, userless, impure whole-block node explicitly, then let DCE
+    cascade the producers it was rooting.
+    """
+    output = next(node for node in gm.graph.nodes if node.op == "output")
+    reachable: set[fx.Node] = set()
+    stack = [output]
+    while stack:
+        current = stack.pop()
+        if current in reachable:
+            continue
+        reachable.add(current)
+        stack.extend(_nested_input_nodes((current.args, current.kwargs)))
+    # Reverse-topological sweep: downstream dead nodes erase first, so an
+    # impure SDPA original is userless by the time the sweep reaches it and
+    # its producer chain erases behind it in the same pass. Impure nodes
+    # that are not whole-block originals (the export ``_assert_*`` checks)
+    # keep the baseline semantics and are never erased here; a whole-block
+    # node still having such a user is skipped conservatively.
+    erased = False
+    for node in reversed(list(gm.graph.nodes)):
+        if node in reachable or node.users:
+            continue
+        if node.is_impure() and not _is_whole_block_node(node):
+            continue
+        gm.graph.erase_node(node)
+        erased = True
+    if erased:
+        gm.graph.eliminate_dead_code()
 
 
 def _layout_steps(layout: Layout) -> list[tuple[Any, ...]]:
@@ -395,6 +1577,204 @@ def _layout_steps(layout: Layout) -> list[tuple[Any, ...]]:
     return steps
 
 
+def _layout_has_symbolic_steps(layout: Layout) -> bool:
+    """Whether any materialisation step of ``layout`` carries a symbolic extent.
+
+    MKT-1383 slice 1: symbolic layout *nodes* compose and merge during
+    saturation (canonical identity collapses and pushdowns fire), but a
+    layout node whose reshape steps contain symbolic extents is priced
+    ``inf`` at extraction -- the symbolic FX materialiser that spells such
+    steps at runtime is EPIC 14 slice 2, and until it lands the extracted
+    form must keep the raw layout ops, which are correct at every declared
+    size. Concrete layouts are unaffected.
+    """
+    return any(
+        isinstance(dim, SymDim)
+        for step in _layout_steps(layout)
+        if step[0] == "reshape"
+        for dim in step[1]
+    )
+
+
+#: Emitted-dtype markers for literal scalar classes (MKT-1368): an int
+#: literal operand is a *weak int* and a float literal a *weak float* in
+#: torch's promotion rules, so neither carries a tensor dtype of its own.
+_WEAK_INT = "weak_int"
+_WEAK_FLOAT = "weak_float"
+
+#: Operand shapes above this numel probe as 0-dim instead (the probe only
+#: reads result dtypes; an oversized dummy would waste allocation).
+_PROBE_MAX_NUMEL = 1_000_000
+
+_BINARY_EMITTED_OPS: dict[str, Callable[..., Any]] = {
+    "add": operator.add,
+    "sub": operator.sub,
+    "mul": operator.mul,
+    "div": operator.truediv,
+}
+_UNARY_EMITTED_OPS: dict[str, Callable[..., Any]] = {
+    "neg": operator.neg,
+    "relu": torch.relu,
+    "gelu": F.gelu,
+    "silu": F.silu,
+    "sigmoid": torch.sigmoid,
+}
+
+
+def _probe_dummy(dtype: Any, shape: Any) -> torch.Tensor:
+    """Tiny CPU tensor of *dtype* at the operand's concrete shape (or 0-dim)."""
+    concrete = concrete_shape(shape)
+    if concrete is not None:
+        numel = 1
+        for extent in concrete:
+            numel *= extent
+            if numel > _PROBE_MAX_NUMEL:
+                concrete = ()
+                break
+    return torch.empty(concrete or (), dtype=dtype)
+
+
+def _emitted_dtype(
+    enode: ENode, child_dtypes: list[Any], child_shapes: list[Any]
+) -> Any | None:
+    """Runtime dtype of the FX form *enode* would emit (MKT-1368).
+
+    The dtype is *probed*: tiny dummy tensors (and Python literals for
+    weak scalar operands, selected by the ``_WEAK_INT``/``_WEAK_FLOAT``
+    markers) are run through the same torch call splice would emit, so
+    the running torch version's own promotion rules decide -- including
+    the weak-float-promotes-integral rule behind #316. Returns a
+    ``torch.dtype``, a weak marker, or ``None`` when the dtype is
+    unknowable (unknown operand dtype, unknown op, or the probe call
+    itself refuses, e.g. ``gelu`` over an integral tensor); ``None``
+    never declines.
+    """
+    if enode.op == "layout":
+        return child_dtypes[0] if child_dtypes else None
+    if enode.op == "scalar":
+        if not enode.attrs:
+            return None
+        value = enode.attrs[0]
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, int):
+            return _WEAK_INT
+        if isinstance(value, float):
+            return _WEAK_FLOAT
+        return None
+    if any(dtype is None for dtype in child_dtypes):
+        return None
+    args: list[Any] = []
+    for dtype, shape in zip(child_dtypes, child_shapes):
+        if dtype == _WEAK_INT:
+            args.append(1)
+        elif dtype == _WEAK_FLOAT:
+            args.append(1.0)
+        else:
+            args.append(_probe_dummy(dtype, shape))
+    attrs = enode.attrs
+    try:
+        with torch.no_grad():
+            if enode.op in _BINARY_EMITTED_OPS:
+                result = _BINARY_EMITTED_OPS[enode.op](args[0], args[1])
+            elif enode.op in _UNARY_EMITTED_OPS:
+                result = _UNARY_EMITTED_OPS[enode.op](args[0])
+            elif enode.op == "matmul":
+                result = torch.matmul(args[0], args[1])
+            elif enode.op == "cat":
+                result = torch.cat(args, attrs[0])
+            elif enode.op == "slice":
+                result = torch.narrow(args[0], attrs[0], attrs[1], attrs[2] - attrs[1])
+            elif enode.op == "conv2d":
+                result = F.conv2d(
+                    *args,
+                    stride=(attrs[0], attrs[1]),
+                    padding=(attrs[2], attrs[3]),
+                    dilation=(attrs[4], attrs[5]),
+                    groups=attrs[6],
+                )
+            elif enode.op == "transpose":
+                result = torch.transpose(args[0], attrs[0], attrs[1])
+            elif enode.op == "permute":
+                result = torch.permute(args[0], attrs[0])
+            elif enode.op == "reshape":
+                result = torch.reshape(args[0], attrs[0])
+            elif enode.op == "flatten":
+                result = torch.flatten(args[0], attrs[0], attrs[1])
+            elif enode.op == "unsqueeze":
+                result = torch.unsqueeze(args[0], attrs[0])
+            elif enode.op == "squeeze":
+                result = torch.squeeze(args[0], *attrs)
+            elif enode.op == "unflatten":
+                result = torch.unflatten(args[0], attrs[0], attrs[1])
+            elif enode.op == "contiguous":
+                result = args[0].contiguous()
+            elif enode.op == "clone":
+                fmt = torch.contiguous_format if attrs and attrs[0] == 1 else torch.preserve_format
+                result = torch.clone(args[0], memory_format=fmt)
+            elif enode.op == "expand":
+                sizes = (
+                    tuple(attrs[0])
+                    if attrs and isinstance(attrs[0], (tuple, list))
+                    else tuple(attrs)
+                )
+                result = args[0].expand(*sizes)
+            elif enode.op == "select":
+                result = torch.select(args[0], attrs[0], attrs[1])
+            elif enode.op == "sdpa":
+                # MKT-1379: probe the exact call splice emits (dropout is
+                # the declined-zero spelling, so it never probes stochastic).
+                sdpa_kwargs: dict[str, Any] = {
+                    "dropout_p": 0.0,
+                    "is_causal": bool(attrs[0]) if attrs else False,
+                }
+                if attrs and attrs[1]:
+                    sdpa_kwargs["scale"] = attrs[2]
+                result = F.scaled_dot_product_attention(*args, **sdpa_kwargs)
+            elif enode.op == "layer_norm":
+                result = torch.ops.aten.layer_norm.default(
+                    args[0],
+                    list(attrs[0]),
+                    args[1] if len(args) > 1 else None,
+                    args[2] if len(args) > 2 else None,
+                    float(attrs[1]),
+                    bool(attrs[2]),
+                )
+            else:
+                return None
+    except Exception:
+        return None
+    if isinstance(result, torch.Tensor):
+        return result.dtype
+    if isinstance(result, bool):
+        return None
+    if isinstance(result, int):
+        return _WEAK_INT
+    if isinstance(result, float):
+        return _WEAK_FLOAT
+    return None
+
+
+def _normalize_emitted_dtype(dtype: Any) -> torch.dtype | None:
+    """Map an emitted/class dtype to a comparable ``torch.dtype`` (MKT-1368).
+
+    Weak markers normalize to the dtypes a literal-only splice
+    materialises (int64 / float32); Rust-mirror dtype strings
+    (``"torch.int64"``) resolve through ``torch``. Anything else is
+    unknowable and returns ``None`` (the guard stays silent).
+    """
+    if dtype == _WEAK_INT:
+        return torch.int64
+    if dtype == _WEAK_FLOAT:
+        return torch.float32
+    if isinstance(dtype, torch.dtype):
+        return dtype
+    if isinstance(dtype, str):
+        candidate = getattr(torch, dtype.removeprefix("torch."), None)
+        return candidate if isinstance(candidate, torch.dtype) else None
+    return None
+
+
 def _make_enode_cost_fn(
     cost_model: RooflineCostModel, bindings: DimBindings | None = None
 ):
@@ -471,6 +1851,21 @@ def _make_enode_cost_fn(
             out_n = _numel_from_shape(tuple(source), bindings=resolved)
             flops = 0.0
             mem_bytes = float(out_n) * dt_bytes * 0.15
+        elif enode.op == "select":
+            # An axis-dropping view (MKT-1353): priced like ``slice`` at the
+            # 15% view rate on the dropped-axis output extent, zero FLOPs.
+            # A malformed axis (only reachable from a hand-built e-node)
+            # falls back to the input extent instead of raising.
+            in_shape = arg_shapes[0]
+            dim = int(enode.attrs[0]) if enode.attrs else -1
+            out_shape = (
+                in_shape[:dim] + in_shape[dim + 1 :]
+                if 0 <= dim < len(in_shape)
+                else in_shape
+            )
+            out_n = _numel_from_shape(out_shape, bindings=resolved)
+            flops = 0.0
+            mem_bytes = float(out_n) * dt_bytes * 0.15
         elif enode.op == "conv2d":
             in_s, weight_s = arg_shapes[0], arg_shapes[1]
             stride_h, stride_w, pad_h, pad_w, dil_h, dil_w, groups = (
@@ -521,7 +1916,62 @@ def _make_enode_cost_fn(
                 )
                 * dt_bytes
             )
-        elif enode.op in ("relu", "gelu", "silu"):
+        elif enode.op == "sdpa":
+            # MKT-1379: QK^T (2*B*Lq*Lk*E) + softmax (~5*B*Lq*Lk) + AV
+            # (2*B*Lq*Lk*Ev) FLOPs over the broadcast batch; traffic is every
+            # operand (mask included) plus the output. Ranks below 2 or
+            # non-int extents (hand-built enodes) keep the conv-style
+            # zero-work fallback instead of raising.
+            q_shape, k_shape, v_shape = arg_shapes[0], arg_shapes[1], arg_shapes[2]
+            if (
+                len(q_shape) >= 2
+                and len(k_shape) >= 2
+                and len(v_shape) >= 2
+                and all(
+                    isinstance(dim, int) and not isinstance(dim, bool)
+                    for shape in (q_shape, k_shape, v_shape)
+                    for dim in shape
+                )
+            ):
+                batch = _broadcast_batch_extents(
+                    [tuple(q_shape[:-2]), tuple(k_shape[:-2]), tuple(v_shape[:-2])]
+                )
+                batch_n = 1
+                for extent in batch or ():
+                    batch_n *= extent
+                scores = float(batch_n * q_shape[-2] * k_shape[-2])
+                flops = scores * (2.0 * q_shape[-1] + 5.0 + 2.0 * v_shape[-1])
+                out_shape = (batch or ()) + (q_shape[-2], v_shape[-1])
+                mem_bytes = (
+                    float(
+                        sum(
+                            _numel_from_shape(shape, bindings=resolved)
+                            for shape in arg_shapes
+                        )
+                        + _numel_from_shape(out_shape, bindings=resolved)
+                    )
+                    * dt_bytes
+                )
+            else:
+                flops = 0.0
+                mem_bytes = 0.0
+        elif enode.op == "layer_norm":
+            # MKT-1379: ~5 FLOPs per element (mean, variance, normalise,
+            # affine) -- the norm rate the cost model charges module norms;
+            # traffic is every operand (weight/bias included) plus output.
+            out_n = _numel_from_shape(arg_shapes[0], bindings=resolved)
+            flops = 5.0 * float(out_n)
+            mem_bytes = (
+                float(
+                    sum(
+                        _numel_from_shape(shape, bindings=resolved)
+                        for shape in arg_shapes
+                    )
+                    + out_n
+                )
+                * dt_bytes
+            )
+        elif enode.op in ("relu", "gelu", "silu", "sigmoid"):
             out_n = _numel_from_shape(arg_shapes[0], bindings=resolved)
             flops = float(out_n)
             mem_bytes = 2.0 * float(out_n) * dt_bytes
@@ -529,6 +1979,12 @@ def _make_enode_cost_fn(
             layout = Layout.from_attrs(enode.attrs)
             if layout is None:  # pragma: no cover - canonical nodes are well formed
                 return op_tiebreak
+            if _layout_has_symbolic_steps(layout):
+                # MKT-1383 slice 1: symbolic layout nodes compose during
+                # saturation but are never the extracted form (see
+                # _layout_has_symbolic_steps); the raw ops in the same class
+                # remain the selectable, correctly-shaped spelling.
+                return math.inf
             # A layout e-node is *realised* as its reshape/permute steps, so
             # price exactly those steps at the same rate as the raw op e-nodes
             # they replace. Pricing only the step count let the monotonicity
@@ -537,6 +1993,37 @@ def _make_enode_cost_fn(
             out_n = _numel_from_shape(arg_shapes[0], bindings=resolved)
             mem_bytes = len(steps) * float(out_n) * dt_bytes * 0.15
             return mem_bytes * work_scale + float(len(steps)) * op_tiebreak
+        elif enode.op == "expand":
+            # A broadcast view moves no data, priced at the view rate on
+            # the *output* (broadcast) extent, not the input's (MKT-1349):
+            # the report charges expand as a layout view.
+            in_shape = arg_shapes[0]
+            sizes = (
+                tuple(enode.attrs[0])
+                if enode.attrs and isinstance(enode.attrs[0], (tuple, list))
+                else ()
+            )
+            out_shape: tuple[Any, ...] = in_shape
+            if (
+                sizes
+                and all(isinstance(s, int) and not isinstance(s, bool) and s >= -1 for s in sizes)
+                and all(isinstance(s, int) and not isinstance(s, bool) for s in in_shape)
+            ):
+                if len(sizes) < len(in_shape):
+                    lead = in_shape[: len(in_shape) - len(sizes)]
+                    aligned = in_shape[len(in_shape) - len(sizes) :]
+                else:
+                    lead = ()
+                    aligned = (1,) * (len(sizes) - len(in_shape)) + in_shape
+                target_shape = tuple(
+                    int(size) if int(size) != -1 else int(aligned[i])
+                    for i, size in enumerate(sizes)
+                )
+                if all(dim >= 0 for dim in target_shape):
+                    out_shape = lead + target_shape
+            out_n = _numel_from_shape(out_shape, bindings=resolved)
+            flops = 0.0
+            mem_bytes = float(out_n) * dt_bytes * 0.15
         elif enode.op in (
             "flatten",
             "unsqueeze",
@@ -555,9 +2042,9 @@ def _make_enode_cost_fn(
             out_n = _numel_from_shape(arg_shapes[0], bindings=resolved)
             flops = 0.0
             mem_bytes = float(out_n) * dt_bytes * 0.15
-        elif enode.op == "contiguous":
-            # The one materializing layout op (MKT-240): a dense read +
-            # write of every element, i.e. the report's in + out copy
+        elif enode.op in ("contiguous", "clone"):
+            # Materializing layout copies (MKT-240, MKT-1349): a dense read
+            # + write of every element, i.e. the report's in + out copy
             # basis -- not the 0.5*out view-ish rate priced before.
             out_n = _numel_from_shape(arg_shapes[0], bindings=resolved)
             flops = 0.0
@@ -1495,6 +2982,52 @@ def _lifted_node_dtype(node: fx.Node) -> Any:
     return node.meta.get("markat_dtype")
 
 
+def _silu_recombination_operand(
+    mul_node: fx.Node, algebraic_nodes: set[fx.Node]
+) -> fx.Node | None:
+    """The ``x`` node when ``mul_node`` is exactly ``mul(x, sigmoid(x))``.
+
+    MKT-1350 lift-time silu recombination (the decomposed-export spelling
+    of silu). Guards, all required: one mul operand is a sigmoid node that
+    itself lifted algebraically (keyword/opaque or restricted-out sigmoids
+    decline), the sigmoid's sole argument is the mul's other operand node
+    (identity, so ``mul(sig(x), sig(x))`` and ``mul(x, sig(y))`` decline),
+    the sigmoid is single-use with this mul as its only user, and ``x``,
+    the sigmoid result, and the mul result all carry the same known dtype
+    among the four measured real floating dtypes (fp16/bf16/fp32/fp64).
+    Integral inputs promote under sigmoid but fused silu rejects them,
+    complex and reduced-precision floats were not measured, and unknown
+    dtypes must not license the rewrite -- all decline and keep the
+    decomposed form.
+    Operand order does not matter: IEEE multiplication is commutative
+    under rounding, so ``mul(sig(x), x)`` is the same decomposition.
+    Returns ``None`` for every non-matching shape.
+    """
+    if len(mul_node.args) != 2:
+        return None
+    left, right = mul_node.args
+    if not isinstance(left, fx.Node) or not isinstance(right, fx.Node):
+        return None
+    mul_dtype = _lifted_node_dtype(mul_node)
+    for sig_node, x_node in ((left, right), (right, left)):
+        if sig_node not in algebraic_nodes:
+            continue
+        descriptor = lookup_op(sig_node)
+        if descriptor is None or descriptor.name != "sigmoid":
+            continue
+        if len(sig_node.args) != 1 or sig_node.args[0] is not x_node:
+            continue
+        if set(sig_node.users) != {mul_node}:
+            continue
+        x_dtype = _lifted_node_dtype(x_node)
+        if x_dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
+            continue
+        if _lifted_node_dtype(sig_node) != x_dtype or mul_dtype != x_dtype:
+            continue
+        return x_node
+    return None
+
+
 def run_egraph_simplification(
     gm: fx.GraphModule,
     config: AlgebraicConfig,
@@ -1527,12 +3060,35 @@ def run_egraph_simplification(
     The hierarchical template pass disables it on the representative clone so
     the emitted rewrite is a pure call graph that can be remapped onto every
     isomorphic instance; it is enabled again on the real graph afterwards.
+    Since MKT-1391 the probe (``resynthesize=False``) lifts whole-block
+    SDPA/LayerNorm nodes too, so saturation and congruence see across
+    them; the recipe builder in ``markat.passes.block_templates`` maps an
+    emitted whole-block step back to its original node only when the
+    canonical operands are unchanged, and rejects the recipe (deterministic
+    per-instance fallback) when they changed -- the probe opacity now
+    applies exactly where extraction would duplicate an instance's aten
+    original as dead graph weight.
 
     ``cost_stats`` (MKT-1341) optionally collects exact integer counters for
     this invocation: ``egraph_calls``, ``egraph_nodes_scanned`` (graph size
     at entry), ``egraph_lifted_nodes``, and -- only when saturation ran --
     ``egraph_iterations``, ``egraph_eclasses`` and ``egraph_enodes`` at
     saturation, plus ``egraph_triggered_rules``.
+
+    Saturation runs per connected island of lifted nodes (MKT-1376): the
+    lifted graph is decomposed at non-lifted separators and each island's
+    closure is copied into its own e-graph, saturated under
+    ``egraph_node_limit``, priced, and spliced independently, in graph
+    order. An island at or over the limit declines with a diagnostic while
+    sibling islands still land; the counters above sum over the saturated
+    islands. Acceptance is per island too: besides the legacy strict
+    work-cost improvement, an island whose work cost ties at the typical
+    binding (with no sampled endpoint regression) accepts when its
+    deterministic size (materialised e-node count, FX call count, then
+    parameter/activation bytes) strictly improves, and the size delta is
+    recorded on the island's event. The size-tie path is off when
+    ``resynthesize`` is false (representative clones; see the acceptance
+    site).
     """
     if not config.enable_egraph:
         return []
@@ -1559,7 +3115,20 @@ def run_egraph_simplification(
     def _lift_arg(arg: Any) -> int | None:
         if isinstance(arg, fx.Node):
             return fx_to_cid.get(arg)
-        if isinstance(arg, (int, float)) and not isinstance(arg, bool):
+        if isinstance(arg, bool):
+            return None
+        if isinstance(arg, int):
+            # MKT-1368: an int literal stays an int scalar e-node. Stamping
+            # it float (the old behaviour) made splice re-emit ``32.0`` for
+            # an original ``32``, and torch promotes an integral tensor by a
+            # weak float literal to Float32 -- flipping the result dtype
+            # under an Int64 class meta (#316).
+            ival = int(arg)
+            return eg.add(
+                ENode("scalar", (), (ival,)),
+                ClassMeta(shape=(), dtype=torch.int64, is_const=True, scalar_val=ival),
+            )
+        if isinstance(arg, float):
             fval = float(arg)
             return eg.add(
                 ENode("scalar", (), (fval,)),
@@ -1582,8 +3151,25 @@ def run_egraph_simplification(
             # A contiguous call feeding an opaque consumer is load-bearing:
             # lifting it would let ``contiguous(x) == x`` fold away the
             # materialization the consumer's layout contract depends on.
+            # MKT-1349: the same direct-edge gate for clone (opaque/output/
+            # direct-contraction consumers keep the copy opaque).
             or _is_load_bearing_contiguous(node, modules)
+            or _is_load_bearing_clone(node, modules)
             or (restrict_nodes is not None and node not in restrict_nodes)
+            # MKT-1391: the block-template recipe probe (``resynthesize``
+            # is False) lifts whole-block ops like unrestricted runs. The
+            # slice-1 blanket opacity existed because a lifted
+            # SDPA/LayerNorm spliced as a *new* emitted step on the
+            # representative, and recipe instantiation inserted that step
+            # into every instance while the instance's own aten node
+            # survived as a dead leaf (measured on the real SmolVLA scene:
+            # +225 dead call nodes). The recipe builder now maps an
+            # emitted whole-block step back to the representative's own
+            # original node when its canonical operands are unchanged
+            # (instantiation reuses each instance's own node), and rejects
+            # the recipe -- deterministic per-instance fallback on the
+            # real graph -- when the operands changed, which is exactly
+            # where extraction would duplicate/erase wrongly.
         ):
             scalar_val: float | None = None
             const_bounds: tuple[float, float, bool] | None = None
@@ -1692,9 +3278,19 @@ def run_egraph_simplification(
                 if c0 is not None and c1 is not None:
                     lifted_cid = eg.add(ENode("sub", (c0, c1)), ClassMeta(shape=shape, dtype=dtype, is_const=is_const))
             elif op_name == "mul" and len(node.args) == 2:
-                c0, c1 = _lift_arg(node.args[0]), _lift_arg(node.args[1])
-                if c0 is not None and c1 is not None:
-                    lifted_cid = eg.add(ENode("mul", (c0, c1)), ClassMeta(shape=shape, dtype=dtype, is_const=is_const))
+                # MKT-1350: a decomposed silu ``mul(x, sigmoid(x))`` lifts
+                # directly to the canonical fused ``silu(x)`` e-node (the
+                # addmm-style lift-time placement, so both engines share
+                # the lift and the single-use sigmoid needs no separate
+                # extraction). Every guard failure keeps the plain mul.
+                silu_x = _silu_recombination_operand(node, algebraic_nodes)
+                silu_cid = _lift_arg(silu_x) if silu_x is not None else None
+                if silu_x is not None and silu_cid is not None:
+                    lifted_cid = eg.add(ENode("silu", (silu_cid,)), ClassMeta(shape=shape, dtype=dtype, is_const=is_const))
+                else:
+                    c0, c1 = _lift_arg(node.args[0]), _lift_arg(node.args[1])
+                    if c0 is not None and c1 is not None:
+                        lifted_cid = eg.add(ENode("mul", (c0, c1)), ClassMeta(shape=shape, dtype=dtype, is_const=is_const))
             elif op_name == "div" and len(node.args) == 2:
                 c0, c1 = _lift_arg(node.args[0]), _lift_arg(node.args[1])
                 if c0 is not None and c1 is not None:
@@ -1703,7 +3299,7 @@ def run_egraph_simplification(
                 c0 = _lift_arg(node.args[0])
                 if c0 is not None:
                     lifted_cid = eg.add(ENode("neg", (c0,)), ClassMeta(shape=shape, dtype=dtype, is_const=is_const))
-            elif op_name in ("relu", "gelu", "silu") and len(node.args) == 1:
+            elif op_name in ("relu", "gelu", "silu", "sigmoid") and len(node.args) == 1:
                 c0 = _lift_arg(node.args[0])
                 if c0 is not None:
                     lifted_cid = eg.add(ENode(op_name, (c0,)), ClassMeta(shape=shape, dtype=dtype, is_const=is_const))
@@ -1711,6 +3307,32 @@ def run_egraph_simplification(
                 c0, c1 = _lift_arg(node.args[0]), _lift_arg(node.args[1])
                 if c0 is not None and c1 is not None:
                     lifted_cid = eg.add(ENode("matmul", (c0, c1)), ClassMeta(shape=shape, dtype=dtype, is_const=is_const))
+            elif (
+                op_name == "addmm"
+                and len(node.args) in (3, 5)
+                and _addmm_beta_alpha_is_one(node)
+            ):
+                # MKT-1348: canonical expansion to ``add(matmul(mat1, mat2),
+                # input)`` -- the same form ``linear``/``nn.Linear`` lift to
+                # below, so the existing matmul rules (absorb, assoc,
+                # affine) match across the bias add and no new e-node kind
+                # (or per-engine rule copy) is needed. The gate already
+                # validated beta/alpha == numeric 1; re-validating here
+                # keeps the lowering sound on its own. Splice re-emits the
+                # canonical matmul+add (exactly how ``mm`` splices to
+                # ``torch.matmul``), and the post-splice resynthesis folds
+                # a static-weight matmul+ bias-add back into ``nn.Linear``.
+                c_in = _lift_arg(node.args[0])
+                c1, c2 = _lift_arg(node.args[1]), _lift_arg(node.args[2])
+                if c_in is not None and c1 is not None and c2 is not None:
+                    mm_cid = eg.add(
+                        ENode("matmul", (c1, c2)),
+                        ClassMeta(shape=shape, dtype=dtype, is_const=is_const),
+                    )
+                    lifted_cid = eg.add(
+                        ENode("add", (mm_cid, c_in)),
+                        ClassMeta(shape=shape, dtype=dtype, is_const=is_const),
+                    )
             elif op_name == "einsum" and len(node.args) >= 3:
                 equation = node.args[0]
                 raw_operands = node.args[1:]
@@ -1792,6 +3414,170 @@ def run_egraph_simplification(
                         ENode("conv2d", conv_args, attrs),
                         ClassMeta(shape=shape, dtype=dtype, is_const=is_const),
                     )
+            elif op_name == "scaled_dot_product_attention":
+                # MKT-1379: transparent whole-block lift. The gate validated
+                # the spelling; lifting additionally requires PROVABLE
+                # concrete operand shapes/dtypes here: q/k/v (and a present
+                # mask) classes carry concrete shapes satisfying the SDPA
+                # contract (``_sdpa_expected_shape``), one shared measured
+                # float dtype, and a node dtype (when known) equal to it.
+                # Canonical attrs are (is_causal, has_scale, scale) ints/
+                # float -- dropout is the declined-zero spelling and GQA
+                # declines, so neither rides in attrs. Splice re-emits the
+                # F.* call with exactly these attrs.
+                spelling = _sdpa_spelling(node)
+                if spelling is not None:
+                    mask_node, sdpa_attrs = spelling
+                    q_node, k_node, v_node = node.args[0], node.args[1], node.args[2]
+                    c_q = _lift_arg(q_node)
+                    c_k = _lift_arg(k_node)
+                    c_v = _lift_arg(v_node)
+                    c_mask = _lift_arg(mask_node) if mask_node is not None else None
+                    if (
+                        c_q is not None
+                        and c_k is not None
+                        and c_v is not None
+                        and (mask_node is None or c_mask is not None)
+                    ):
+                        operand_dtypes = [
+                            _lifted_node_dtype(q_node),
+                            _lifted_node_dtype(k_node),
+                            _lifted_node_dtype(v_node),
+                        ]
+                        mask_dtype = (
+                            _lifted_node_dtype(mask_node)
+                            if mask_node is not None
+                            else None
+                        )
+                        q_shape = concrete_shape(
+                            eg.classes[eg.find(c_q)].meta.shape
+                        )
+                        k_shape = concrete_shape(
+                            eg.classes[eg.find(c_k)].meta.shape
+                        )
+                        v_shape = concrete_shape(
+                            eg.classes[eg.find(c_v)].meta.shape
+                        )
+                        mask_shape = (
+                            concrete_shape(eg.classes[eg.find(c_mask)].meta.shape)
+                            if c_mask is not None
+                            else None
+                        )
+                        expected_shape = (
+                            _sdpa_expected_shape(
+                                q_shape,
+                                k_shape,
+                                v_shape,
+                                mask_shape,
+                                bool(sdpa_attrs[0]),
+                            )
+                            if q_shape is not None
+                            and k_shape is not None
+                            and v_shape is not None
+                            and (mask_node is None or mask_shape is not None)
+                            else None
+                        )
+                        node_dtype = _lifted_node_dtype(node)
+                        if (
+                            expected_shape is not None
+                            and operand_dtypes[0] in _MEASURED_FLOAT_DTYPES
+                            and operand_dtypes[0] == operand_dtypes[1] == operand_dtypes[2]
+                            and (node_dtype is None or node_dtype == operand_dtypes[0])
+                            and (
+                                mask_node is None
+                                or mask_dtype is torch.bool
+                                or mask_dtype in _MEASURED_FLOAT_DTYPES
+                            )
+                        ):
+                            sdpa_args = (c_q, c_k, c_v) + (
+                                (c_mask,) if c_mask is not None else ()
+                            )
+                            lifted_cid = eg.add(
+                                ENode("sdpa", sdpa_args, sdpa_attrs),
+                                ClassMeta(
+                                    shape=expected_shape,
+                                    dtype=operand_dtypes[0],
+                                    is_const=is_const,
+                                ),
+                            )
+            elif op_name == "layer_norm_functional":
+                # MKT-1379: transparent whole-block lift, the norm twin of
+                # the SDPA branch. The gate validated the spelling; lifting
+                # additionally requires PROVABLE concrete metadata: the
+                # input class shape ends with normalized_shape exactly,
+                # weight/bias classes (when present) match it, one shared
+                # measured float dtype holds across input/affine/node, and
+                # the output is the input shape. Canonical attrs are
+                # (normalized_shape, eps, cudnn_enable); splice re-emits the
+                # ATen default overload with exactly these attrs.
+                spelling_ln = _layer_norm_spelling(node)
+                if spelling_ln is not None:
+                    x_node, w_node, b_node, ln_attrs = spelling_ln
+                    normalized_shape = ln_attrs[0]
+                    c_x = _lift_arg(x_node)
+                    c_w = _lift_arg(w_node) if w_node is not None else None
+                    c_b = _lift_arg(b_node) if b_node is not None else None
+                    if (
+                        c_x is not None
+                        and (w_node is None or c_w is not None)
+                        and (b_node is None or c_b is not None)
+                    ):
+                        x_shape = concrete_shape(
+                            eg.classes[eg.find(c_x)].meta.shape
+                        )
+                        w_shape = (
+                            concrete_shape(eg.classes[eg.find(c_w)].meta.shape)
+                            if c_w is not None
+                            else None
+                        )
+                        b_shape = (
+                            concrete_shape(eg.classes[eg.find(c_b)].meta.shape)
+                            if c_b is not None
+                            else None
+                        )
+                        x_dtype = _lifted_node_dtype(x_node)
+                        node_dtype_ln = _lifted_node_dtype(node)
+                        suffix = (
+                            x_shape[-len(normalized_shape):]
+                            if x_shape is not None and len(normalized_shape) <= len(x_shape)
+                            else None
+                        )
+                        if (
+                            x_shape is not None
+                            and suffix == normalized_shape
+                            and (w_node is None or w_shape == normalized_shape)
+                            and (b_node is None or b_shape == normalized_shape)
+                            and x_dtype in _MEASURED_FLOAT_DTYPES
+                            and (
+                                w_node is None
+                                or _lifted_node_dtype(w_node) == x_dtype
+                            )
+                            and (
+                                b_node is None
+                                or _lifted_node_dtype(b_node) == x_dtype
+                            )
+                            and (node_dtype_ln is None or node_dtype_ln == x_dtype)
+                        ):
+                            # (x,) / (x, w) / (x, w, b); a lone bias (kwarg
+                            # spelling with weight=None) has no unambiguous
+                            # arg tuple and declines to the opaque leaf.
+                            if c_w is None and c_b is not None:
+                                ln_args = ()
+                            elif c_w is not None and c_b is not None:
+                                ln_args = (c_x, c_w, c_b)
+                            elif c_w is not None:
+                                ln_args = (c_x, c_w)
+                            else:
+                                ln_args = (c_x,)
+                            if ln_args:
+                                lifted_cid = eg.add(
+                                    ENode("layer_norm", ln_args, ln_attrs),
+                                    ClassMeta(
+                                        shape=x_shape,
+                                        dtype=x_dtype,
+                                        is_const=is_const,
+                                    ),
+                                )
             elif op_name == "linear" and len(node.args) in (2, 3):
                 c_x = _lift_arg(node.args[0])
                 c_w = _lift_arg(node.args[1])
@@ -1826,6 +3612,19 @@ def run_egraph_simplification(
                         ENode("transpose", (c0,), (int(node.args[1]), int(node.args[2]))),
                         ClassMeta(shape=shape, dtype=dtype, is_const=is_const),
                     )
+                elif c0 is not None:
+                    # MKT-1357: size()-arg spellings resolve from propagated
+                    # metadata only under the concrete+consistent contract
+                    # in ``_resolve_size_arg_transpose_dims`` (the MKT-1351
+                    # reshape precedent); the resolved pair is normalized
+                    # absolute, so splice re-emission carries literal dims.
+                    # Every other spelling keeps the opaque-leaf fallback.
+                    dims = _resolve_size_arg_transpose_dims(node)
+                    if dims is not None:
+                        lifted_cid = eg.add(
+                            ENode("transpose", (c0,), dims),
+                            ClassMeta(shape=shape, dtype=dtype, is_const=is_const),
+                        )
             elif op_name == "t" and len(node.args) == 1:
                 c0 = _lift_arg(node.args[0])
                 if c0 is not None:
@@ -1844,9 +3643,18 @@ def run_egraph_simplification(
             elif op_name in ("reshape", "view") and len(node.args) >= 2:
                 c0 = _lift_arg(node.args[0])
                 raw_dims = node.args[1] if isinstance(node.args[1], (tuple, list)) else node.args[1:]
-                if c0 is not None and all(isinstance(d, int) for d in raw_dims):
+                resolved_dims: tuple[int, ...] | None = None
+                if all(isinstance(d, int) for d in raw_dims):
+                    resolved_dims = tuple(int(d) for d in raw_dims)
+                elif c0 is not None:
+                    # MKT-1351: size()-arg spellings resolve from propagated
+                    # metadata only under the concrete+consistent contract
+                    # in ``_resolve_size_arg_reshape_dims``; every other
+                    # spelling keeps the opaque-leaf fallback below.
+                    resolved_dims = _resolve_size_arg_reshape_dims(node)
+                if c0 is not None and resolved_dims is not None:
                     lifted_cid = eg.add(
-                        ENode("reshape", (c0,), (tuple(int(d) for d in raw_dims),)),
+                        ENode("reshape", (c0,), (resolved_dims,)),
                         ClassMeta(shape=shape, dtype=dtype, is_const=is_const),
                     )
             elif op_name == "contiguous" and len(node.args) == 1:
@@ -1856,6 +3664,70 @@ def run_egraph_simplification(
                         ENode("contiguous", (c0,)),
                         ClassMeta(shape=shape, dtype=dtype, is_const=is_const),
                     )
+            elif (
+                op_name == "clone"
+                and len(node.args) == 1
+                and _clone_memory_format_kind(node) is not None
+            ):
+                # MKT-1349: kind 0 = preserve (the default), 1 = contiguous;
+                # the gate already declined load-bearing clones, and the
+                # kind is re-validated in the branch condition so the
+                # lowering is sound on its own (as addmm does above).
+                kind = _clone_memory_format_kind(node)
+                c0 = _lift_arg(node.args[0])
+                if c0 is not None and kind is not None:
+                    lifted_cid = eg.add(
+                        ENode("clone", (c0,), (kind,)),
+                        ClassMeta(shape=shape, dtype=dtype, is_const=is_const),
+                    )
+            elif op_name == "expand" and _expand_sizes(node) is not None:
+                # MKT-1349: a broadcast view e-node over concrete sizes.
+                # Slot layouts stay rooted at the expand class (duplication
+                # is not representable); identity expands fold by rule.
+                sizes = _expand_sizes(node)
+                c0 = _lift_arg(node.args[0])
+                if c0 is not None and sizes is not None:
+                    lifted_cid = eg.add(
+                        ENode("expand", (c0,), (sizes,)),
+                        ClassMeta(shape=shape, dtype=dtype, is_const=is_const),
+                    )
+            elif op_name == "select" and _select_dim_index(node) is not None:
+                # MKT-1353: an axis-dropping view e-node over normalized
+                # absolute (dim, index) attrs. The lowering re-validates
+                # the gate's literal spelling against the concrete input
+                # class shape -- out-of-range coordinates, symbolic or
+                # missing shapes, and a node output shape inconsistent
+                # with dropping the selected axis all decline to the
+                # opaque-leaf fallback below. Slot layouts stay rooted at
+                # the select class (dropping elements is not bijective).
+                dim_index = _select_dim_index(node)
+                c0 = _lift_arg(node.args[0])
+                if c0 is not None and dim_index is not None:
+                    in_shape = concrete_shape(
+                        eg.classes[eg.find(c0)].meta.shape
+                    )
+                    normalized = (
+                        _normalize_select_dim_index(in_shape, *dim_index)
+                        if in_shape is not None
+                        else None
+                    )
+                    if normalized is not None:
+                        dim_norm, _index_norm = normalized
+                        expected_shape = (
+                            in_shape[:dim_norm] + in_shape[dim_norm + 1 :]
+                        )
+                        node_shape = concrete_shape(shape)
+                        if node_shape is None or node_shape == expected_shape:
+                            lifted_cid = eg.add(
+                                ENode("select", (c0,), normalized),
+                                ClassMeta(
+                                    shape=expected_shape
+                                    if node_shape is None
+                                    else shape,
+                                    dtype=dtype,
+                                    is_const=is_const,
+                                ),
+                            )
             elif op_name == "flatten" and len(node.args) >= 1:
                 c0 = _lift_arg(node.args[0])
                 start = node.args[1] if len(node.args) >= 2 else 0
@@ -1969,272 +3841,653 @@ def run_egraph_simplification(
             if any(user not in algebraic_nodes for user in node.users):
                 sink_nodes.append(node)
 
-    # 3. Run Equality Saturation with interval-aware cost acceptance
+    if not sink_nodes:
+        gm.graph.eliminate_dead_code()
+        _cleanup_unused_submodules_and_buffers(gm)
+        gm.recompile()
+        return []
+
+    # 3. Saturation driver (MKT-1376): decompose the lifted graph into
+    # connected islands at the non-lifted separators, copy each island's
+    # sink closure into its own e-graph, and saturate / price / splice per
+    # island in graph order. An island at or over ``egraph_node_limit``
+    # declines individually with a diagnostic instead of skipping the whole
+    # graph, and acceptance is per island: strict work-cost improvement, or
+    # an equal-work-cost tie whose deterministic size strictly improves.
     rules = build_standard_rules()
     cost_model = RooflineCostModel(hardware)
     bounds = _collect_dim_bounds(gm)
     samples = _sample_bindings(bounds)
     typical_bindings = bindings_from_bounds(bounds, "typical")
     typical_key = _binding_key(typical_bindings)
-
-    # Extract the pre artifact once at the typical binding, then price that
-    # fixed selection (not a re-extracted endpoint optimum) at every sample.
-    # The sink classes are the extraction roots: only their closure is
-    # materialised, and shared e-classes inside it are paid once (MKT-203).
-    pre_sink_classes = [eg.find(fx_to_cid[sink]) for sink in sink_nodes]
-    pre_best = eg.extract_best(
-        _make_enode_cost_fn(cost_model, typical_bindings), roots=pre_sink_classes
-    )
-    pre_costs: dict[BindingKey, float] = {
-        key: _fixed_selection_cost(
-            pre_best,
-            pre_sink_classes,
-            _make_enode_cost_fn(cost_model, sample),
-            eg,
-        )
-        for key, sample in samples
-    }
-
-    triggered_rules = eg.saturate(
-        rules,
-        max_iterations=config.egraph_max_iterations,
-        node_limit=config.egraph_node_limit,
-    )
-    if cost_stats is not None:
-        cost_stats["egraph_iterations"] = cost_stats.get("egraph_iterations", 0) + int(
-            getattr(eg, "saturation_iterations", 0)
-        )
-        cost_stats["egraph_eclasses"] = cost_stats.get("egraph_eclasses", 0) + len(eg.classes)
-        cost_stats["egraph_enodes"] = cost_stats.get("egraph_enodes", 0) + int(eg.num_nodes)
-        cost_stats["egraph_triggered_rules"] = (
-            cost_stats.get("egraph_triggered_rules", 0) + len(triggered_rules)
-        )
-    if not triggered_rules:
-        # Clean up temporary buffers we added for Linear lifting
-        gm.graph.eliminate_dead_code()
-        _cleanup_unused_submodules_and_buffers(gm)
-        gm.recompile()
-        return []
-
-    # The post artifact is the single typical-optimal extraction that will be
-    # spliced; price exactly that selection at every sampled binding.
-    post_sink_classes = [eg.find(fx_to_cid[sink]) for sink in sink_nodes]
-    post_best = eg.extract_best(
-        _make_enode_cost_fn(cost_model, typical_bindings), roots=post_sink_classes
-    )
-    post_costs: dict[BindingKey, float] = {
-        key: _fixed_selection_cost(
-            post_best,
-            post_sink_classes,
-            _make_enode_cost_fn(cost_model, sample),
-            eg,
-        )
-        for key, sample in samples
-    }
-
-    # Splice only when the rewrite strictly improves at the typical point and
-    # never regresses at a sampled declared-interval endpoint.
-    if not _rewrite_is_cost_monotone(pre_costs, post_costs, bounds):
-        gm.graph.eliminate_dead_code()
-        _cleanup_unused_submodules_and_buffers(gm)
-        gm.recompile()
-        return []
-
-    pre_sink_cost = pre_costs[typical_key]
-    post_sink_cost = post_costs[typical_key]
-
-    # 4. Emit extracted optimal DAG back into FX graph in guaranteed topological order
-    nodes_before = len([n for n in gm.graph.nodes if n.op in ("call_function", "call_method", "call_module")])
-    name_to_leaf: dict[str, fx.Node] = {n.name: n for n in gm.graph.nodes}
-    emitted: dict[int, Any] = {}
-    target_names: set[str] = set()
-
-    def _topo_index_map() -> dict[fx.Node, int]:
-        return {n: idx for idx, n in enumerate(gm.graph.nodes)}
-
-    first_non_placeholder = next(
-        (n for n in gm.graph.nodes if n.op != "placeholder"),
-        next(iter(gm.graph.nodes)),
+    islands = _algebraic_islands(
+        eg, fx_to_cid, algebraic_nodes, sink_nodes, list(gm.graph.nodes)
     )
 
-    # Count references to each e-class across the extracted DAG (plus sink
-    # outputs) so single-use nested same-dim binary `cat` nodes can be
-    # coalesced back into a single N-ary `torch.cat` without materialising
-    # intermediate buffers.
-    extracted_uses: dict[int, int] = {}
-    for sink_cid in post_sink_classes:
-        rs = eg.find(sink_cid)
-        extracted_uses[rs] = extracted_uses.get(rs, 0) + 1
-    visited_dag: set[int] = set()
-    dag_stack = [eg.find(s) for s in post_sink_classes]
-    while dag_stack:
-        cur = dag_stack.pop()
-        if cur in visited_dag:
-            continue
-        visited_dag.add(cur)
-        _, cur_enode = post_best[cur]
-        for arg in cur_enode.args:
-            ra = eg.find(arg)
-            extracted_uses[ra] = extracted_uses.get(ra, 0) + 1
-            if ra not in visited_dag:
-                dag_stack.append(ra)
+    def _splice_island(
+        eg_i: Any,
+        post_best_i: dict[int, tuple[float, ENode]],
+        island_sinks: list[fx.Node],
+        sink_cid_map: dict[fx.Node, int],
+    ) -> tuple[bool, list[RewriteEvent], tuple[str, ...]]:
+        """Emit one accepted island's extraction and rewire its sinks.
 
-    def _collect_cat_operands(cat_enode: ENode, dim: Any) -> list[Any]:
-        operands: list[Any] = []
-        for arg in cat_enode.args:
-            ra = eg.find(arg)
-            _, sub_enode = post_best[ra]
-            if (
-                ra not in emitted
-                and extracted_uses.get(ra, 0) == 1
-                and sub_enode.op == "cat"
-                and sub_enode.attrs[0] == dim
-            ):
-                operands.extend(_collect_cat_operands(sub_enode, dim))
+        The MKT-1368 dtype guard runs exactly as in the whole-graph driver:
+        every emitted class is probed through ``_emitted_dtype`` and a sink
+        whose subtree contains a poisoned class (or whose root dtype
+        disagrees with the sink node's graph dtype) keeps its pre-lift
+        form while sibling sinks of the same island still land.
+        """
+        name_to_leaf: dict[str, fx.Node] = {n.name: n for n in gm.graph.nodes}
+        emitted: dict[int, Any] = {}
+        # MKT-1368: runtime dtype of each emitted class's FX form, probed at
+        # emission (see ``_emitted_dtype``). A class whose probed dtype
+        # disagrees with its e-graph meta dtype is *poisoned*.
+        emitted_dtype: dict[int, Any] = {}
+        poisoned_classes: set[int] = set()
+        emitted_names: set[str] = set()
+
+        def _note_emitted_dtype(rcid: int, inferred: Any) -> None:
+            emitted_dtype[rcid] = inferred
+            meta = eg_i.classes[rcid].meta
+            # MKT-1381: a class the dtype lattice already poisoned at merge
+            # time is declined through this same guard -- its stored dtype
+            # may match the emitted form (first-wins), but the class claims
+            # two concrete dtypes at once, so no form it contributes to may
+            # splice. Shape-only conflicts are recorded on the class but do
+            # not decline (see `ClassMeta.conflict` in `core.py`).
+            if meta.dtype_conflict:
+                poisoned_classes.add(rcid)
+            meta_dtype = _normalize_emitted_dtype(meta.dtype)
+            norm = _normalize_emitted_dtype(inferred)
+            if meta_dtype is not None and norm is not None and meta_dtype != norm:
+                poisoned_classes.add(rcid)
+
+        def _sink_dtype_declined(sink: fx.Node, root: int) -> bool:
+            stack = [root]
+            seen: set[int] = set()
+            while stack:
+                cur = stack.pop()
+                if cur in seen:
+                    continue
+                seen.add(cur)
+                if cur in poisoned_classes:
+                    return True
+                _, node_ = post_best_i[cur]
+                stack.extend(eg_i.find(arg) for arg in node_.args)
+            sink_dtype = _normalize_emitted_dtype(_lifted_node_dtype(sink))
+            root_dtype = _normalize_emitted_dtype(emitted_dtype.get(root))
+            return (
+                sink_dtype is not None
+                and root_dtype is not None
+                and sink_dtype != root_dtype
+            )
+
+        def _topo_index_map() -> dict[fx.Node, int]:
+            return {n: idx for idx, n in enumerate(gm.graph.nodes)}
+
+        first_non_placeholder = next(
+            (n for n in gm.graph.nodes if n.op != "placeholder"),
+            next(iter(gm.graph.nodes)),
+        )
+
+        # Count references to each e-class across the extracted DAG (plus sink
+        # outputs) so single-use nested same-dim binary `cat` nodes can be
+        # coalesced back into a single N-ary `torch.cat` without materialising
+        # intermediate buffers.
+        sink_classes_i = [eg_i.find(sink_cid_map[sink]) for sink in island_sinks]
+        extracted_uses: dict[int, int] = {}
+        for sink_cid in sink_classes_i:
+            rs = eg_i.find(sink_cid)
+            extracted_uses[rs] = extracted_uses.get(rs, 0) + 1
+        visited_dag: set[int] = set()
+        dag_stack = [eg_i.find(s) for s in sink_classes_i]
+        while dag_stack:
+            cur = dag_stack.pop()
+            if cur in visited_dag:
+                continue
+            visited_dag.add(cur)
+            _, cur_enode = post_best_i[cur]
+            for arg in cur_enode.args:
+                ra = eg_i.find(arg)
+                extracted_uses[ra] = extracted_uses.get(ra, 0) + 1
+                if ra not in visited_dag:
+                    dag_stack.append(ra)
+
+        def _collect_cat_operands(cat_enode: ENode, dim: Any) -> list[Any]:
+            operands: list[Any] = []
+            for arg in cat_enode.args:
+                ra = eg_i.find(arg)
+                _, sub_enode = post_best_i[ra]
+                if (
+                    ra not in emitted
+                    and extracted_uses.get(ra, 0) == 1
+                    and sub_enode.op == "cat"
+                    and sub_enode.attrs[0] == dim
+                ):
+                    operands.extend(_collect_cat_operands(sub_enode, dim))
+                else:
+                    operands.append(_emit_class(ra))
+            return operands
+
+        def _emit_class(cid: int) -> Any:
+            rcid = eg_i.find(cid)
+            if rcid in emitted:
+                return emitted[rcid]
+
+            _, enode = post_best_i[rcid]
+            if enode.op == "leaf":
+                leaf_node = name_to_leaf[enode.attrs[0]]
+                emitted[rcid] = leaf_node
+                _note_emitted_dtype(rcid, _lifted_node_dtype(leaf_node))
+                return leaf_node
+            if enode.op == "scalar":
+                val = enode.attrs[0]
+                emitted[rcid] = val
+                _note_emitted_dtype(rcid, _emitted_dtype(enode, [], []))
+                return val
+
+            if enode.op == "cat":
+                child_vals = _collect_cat_operands(enode, enode.attrs[0])
             else:
-                operands.append(_emit_class(ra))
-        return operands
+                child_vals = [_emit_class(a) for a in enode.args]
+            _note_emitted_dtype(
+                rcid,
+                _emitted_dtype(
+                    enode,
+                    [emitted_dtype.get(eg_i.find(arg)) for arg in enode.args],
+                    [eg_i.classes[eg_i.find(arg)].meta.shape for arg in enode.args],
+                ),
+            )
+            idx_map = _topo_index_map()
+            fx_deps = [v for v in child_vals if isinstance(v, fx.Node)]
+            if fx_deps:
+                anchor = max(fx_deps, key=lambda n: idx_map[n])
+                insert_ctx = gm.graph.inserting_after(anchor)
+            else:
+                insert_ctx = gm.graph.inserting_before(first_non_placeholder)
 
-    def _emit_class(cid: int) -> Any:
-        rcid = eg.find(cid)
-        if rcid in emitted:
-            return emitted[rcid]
-
-        _, enode = post_best[rcid]
-        if enode.op == "leaf":
-            leaf_node = name_to_leaf[enode.attrs[0]]
-            emitted[rcid] = leaf_node
-            return leaf_node
-        if enode.op == "scalar":
-            val = enode.attrs[0]
-            emitted[rcid] = val
-            return val
-
-        if enode.op == "cat":
-            child_vals = _collect_cat_operands(enode, enode.attrs[0])
-        else:
-            child_vals = [_emit_class(a) for a in enode.args]
-        idx_map = _topo_index_map()
-        fx_deps = [v for v in child_vals if isinstance(v, fx.Node)]
-        if fx_deps:
-            anchor = max(fx_deps, key=lambda n: idx_map[n])
-            insert_ctx = gm.graph.inserting_after(anchor)
-        else:
-            insert_ctx = gm.graph.inserting_before(first_non_placeholder)
-
-        with insert_ctx:
-            if enode.op == "add":
-                fx_n = gm.graph.call_function(operator.add, (child_vals[0], child_vals[1]))
-            elif enode.op == "sub":
-                fx_n = gm.graph.call_function(operator.sub, (child_vals[0], child_vals[1]))
-            elif enode.op == "mul":
-                fx_n = gm.graph.call_function(operator.mul, (child_vals[0], child_vals[1]))
-            elif enode.op == "div":
-                fx_n = gm.graph.call_function(operator.truediv, (child_vals[0], child_vals[1]))
-            elif enode.op == "neg":
-                fx_n = gm.graph.call_function(operator.neg, (child_vals[0],))
-            elif enode.op == "relu":
-                fx_n = gm.graph.call_function(torch.relu, (child_vals[0],))
-            elif enode.op == "gelu":
-                fx_n = gm.graph.call_function(torch.nn.functional.gelu, (child_vals[0],))
-            elif enode.op == "silu":
-                fx_n = gm.graph.call_function(torch.nn.functional.silu, (child_vals[0],))
-            elif enode.op == "matmul":
-                fx_n = gm.graph.call_function(torch.matmul, (child_vals[0], child_vals[1]))
-            elif enode.op == "cat":
-                fx_n = gm.graph.call_function(
-                    torch.cat, (tuple(child_vals), enode.attrs[0])
-                )
-            elif enode.op == "slice":
-                axis, start, end = enode.attrs[0], enode.attrs[1], enode.attrs[2]
-                fx_n = gm.graph.call_function(
-                    torch.narrow, (child_vals[0], axis, start, end - start)
-                )
-            elif enode.op == "conv2d":
-                stride = (enode.attrs[0], enode.attrs[1])
-                padding = (enode.attrs[2], enode.attrs[3])
-                dilation = (enode.attrs[4], enode.attrs[5])
-                fx_n = gm.graph.call_function(
-                    torch.nn.functional.conv2d,
-                    tuple(child_vals),
-                    {
-                        "stride": stride,
-                        "padding": padding,
-                        "dilation": dilation,
-                        "groups": enode.attrs[6],
-                    },
-                )
-            elif enode.op == "transpose":
-                fx_n = gm.graph.call_function(
-                    torch.transpose, (child_vals[0], enode.attrs[0], enode.attrs[1])
-                )
-            elif enode.op == "permute":
-                fx_n = gm.graph.call_function(torch.permute, (child_vals[0], enode.attrs[0]))
-            elif enode.op == "reshape":
-                fx_n = gm.graph.call_function(torch.reshape, (child_vals[0], enode.attrs[0]))
-            elif enode.op == "flatten":
-                fx_n = gm.graph.call_function(
-                    torch.flatten, (child_vals[0], enode.attrs[0], enode.attrs[1])
-                )
-            elif enode.op == "unsqueeze":
-                fx_n = gm.graph.call_function(torch.unsqueeze, (child_vals[0], enode.attrs[0]))
-            elif enode.op == "squeeze":
-                fx_n = gm.graph.call_function(torch.squeeze, (child_vals[0], *enode.attrs))
-            elif enode.op == "unflatten":
-                fx_n = gm.graph.call_function(
-                    torch.unflatten, (child_vals[0], enode.attrs[0], enode.attrs[1])
-                )
-            elif enode.op == "contiguous":
-                fx_n = gm.graph.call_method("contiguous", (child_vals[0],))
-            elif enode.op == "layout":
-                layout = Layout.from_attrs(enode.attrs)
-                if layout is None:  # pragma: no cover - canonical nodes are well formed
-                    raise RuntimeError("malformed layout e-node during extraction")
-                current = child_vals[0]
-                fx_n = current
-                for step in _layout_steps(layout):
-                    with gm.graph.inserting_after(current):
-                        if step[0] == "reshape":
-                            current = gm.graph.call_function(torch.reshape, (current, step[1]))
-                        else:
-                            current = gm.graph.call_function(torch.permute, (current, step[1]))
+            with insert_ctx:
+                if enode.op == "add":
+                    fx_n = gm.graph.call_function(
+                        operator.add, (child_vals[0], child_vals[1])
+                    )
+                elif enode.op == "sub":
+                    fx_n = gm.graph.call_function(
+                        operator.sub, (child_vals[0], child_vals[1])
+                    )
+                elif enode.op == "mul":
+                    fx_n = gm.graph.call_function(
+                        operator.mul, (child_vals[0], child_vals[1])
+                    )
+                elif enode.op == "div":
+                    fx_n = gm.graph.call_function(
+                        operator.truediv, (child_vals[0], child_vals[1])
+                    )
+                elif enode.op == "neg":
+                    fx_n = gm.graph.call_function(operator.neg, (child_vals[0],))
+                elif enode.op == "relu":
+                    fx_n = gm.graph.call_function(torch.relu, (child_vals[0],))
+                elif enode.op == "gelu":
+                    fx_n = gm.graph.call_function(
+                        torch.nn.functional.gelu, (child_vals[0],)
+                    )
+                elif enode.op == "silu":
+                    fx_n = gm.graph.call_function(
+                        torch.nn.functional.silu, (child_vals[0],)
+                    )
+                elif enode.op == "sigmoid":
+                    fx_n = gm.graph.call_function(torch.sigmoid, (child_vals[0],))
+                elif enode.op == "matmul":
+                    fx_n = gm.graph.call_function(
+                        torch.matmul, (child_vals[0], child_vals[1])
+                    )
+                elif enode.op == "cat":
+                    fx_n = gm.graph.call_function(
+                        torch.cat, (tuple(child_vals), enode.attrs[0])
+                    )
+                elif enode.op == "slice":
+                    axis, start, end = enode.attrs[0], enode.attrs[1], enode.attrs[2]
+                    fx_n = gm.graph.call_function(
+                        torch.narrow, (child_vals[0], axis, start, end - start)
+                    )
+                elif enode.op == "conv2d":
+                    stride = (enode.attrs[0], enode.attrs[1])
+                    padding = (enode.attrs[2], enode.attrs[3])
+                    dilation = (enode.attrs[4], enode.attrs[5])
+                    fx_n = gm.graph.call_function(
+                        torch.nn.functional.conv2d,
+                        tuple(child_vals),
+                        {
+                            "stride": stride,
+                            "padding": padding,
+                            "dilation": dilation,
+                            "groups": enode.attrs[6],
+                        },
+                    )
+                elif enode.op == "transpose":
+                    fx_n = gm.graph.call_function(
+                        torch.transpose, (child_vals[0], enode.attrs[0], enode.attrs[1])
+                    )
+                elif enode.op == "permute":
+                    fx_n = gm.graph.call_function(
+                        torch.permute, (child_vals[0], enode.attrs[0])
+                    )
+                elif enode.op == "reshape":
+                    fx_n = gm.graph.call_function(
+                        torch.reshape, (child_vals[0], enode.attrs[0])
+                    )
+                elif enode.op == "flatten":
+                    fx_n = gm.graph.call_function(
+                        torch.flatten, (child_vals[0], enode.attrs[0], enode.attrs[1])
+                    )
+                elif enode.op == "unsqueeze":
+                    fx_n = gm.graph.call_function(
+                        torch.unsqueeze, (child_vals[0], enode.attrs[0])
+                    )
+                elif enode.op == "squeeze":
+                    fx_n = gm.graph.call_function(
+                        torch.squeeze, (child_vals[0], *enode.attrs)
+                    )
+                elif enode.op == "unflatten":
+                    fx_n = gm.graph.call_function(
+                        torch.unflatten, (child_vals[0], enode.attrs[0], enode.attrs[1])
+                    )
+                elif enode.op == "contiguous":
+                    fx_n = gm.graph.call_method("contiguous", (child_vals[0],))
+                elif enode.op == "clone":
+                    if enode.attrs and enode.attrs[0] == 1:
+                        fx_n = gm.graph.call_function(
+                            torch.clone,
+                            (child_vals[0],),
+                            {"memory_format": torch.contiguous_format},
+                        )
+                    else:
+                        fx_n = gm.graph.call_function(torch.clone, (child_vals[0],))
+                elif enode.op == "expand":
+                    expand_sizes = (
+                        tuple(enode.attrs[0])
+                        if enode.attrs and isinstance(enode.attrs[0], (tuple, list))
+                        else ()
+                    )
+                    fx_n = gm.graph.call_method(
+                        "expand", (child_vals[0], *expand_sizes)
+                    )
+                elif enode.op == "select":
+                    # MKT-1353: canonical emission is the functional
+                    # ``torch.select`` spelling over the normalized absolute
+                    # (dim, index) attrs (the slice -> ``torch.narrow``
+                    # precedent: the e-node attrs, not the source spelling,
+                    # are re-emitted).
+                    fx_n = gm.graph.call_function(
+                        torch.select, (child_vals[0], enode.attrs[0], enode.attrs[1])
+                    )
+                elif enode.op == "sdpa":
+                    # MKT-1379: canonical emission is the functional spelling
+                    # over the canonical attrs -- numeric-0 dropout (the
+                    # gate declined every other value), the encoded causal
+                    # flag and scale, GQA off (declined True spellings).
+                    sdpa_kwargs: dict[str, Any] = {
+                        "dropout_p": 0.0,
+                        "is_causal": bool(enode.attrs[0]),
+                    }
+                    if enode.attrs[1]:
+                        sdpa_kwargs["scale"] = enode.attrs[2]
+                    fx_n = gm.graph.call_function(
+                        F.scaled_dot_product_attention,
+                        tuple(child_vals),
+                        sdpa_kwargs,
+                    )
+                elif enode.op == "layer_norm":
+                    # MKT-1379: canonical emission is the ATen default
+                    # overload over the canonical attrs (both spellings
+                    # lower to it; the census form carries it natively).
+                    fx_n = gm.graph.call_function(
+                        torch.ops.aten.layer_norm.default,
+                        (
+                            child_vals[0],
+                            list(enode.attrs[0]),
+                            child_vals[1] if len(child_vals) > 1 else None,
+                            child_vals[2] if len(child_vals) > 2 else None,
+                            float(enode.attrs[1]),
+                            bool(enode.attrs[2]),
+                        ),
+                    )
+                elif enode.op == "layout":
+                    layout = Layout.from_attrs(enode.attrs)
+                    if (
+                        layout is None
+                    ):  # pragma: no cover - canonical nodes are well formed
+                        raise RuntimeError("malformed layout e-node during extraction")
+                    current = child_vals[0]
                     fx_n = current
-            else:
-                raise RuntimeError(f"Unknown ENode op during extraction: {enode.op}")
+                    for step in _layout_steps(layout):
+                        with gm.graph.inserting_after(current):
+                            if step[0] == "reshape":
+                                current = gm.graph.call_function(
+                                    torch.reshape, (current, step[1])
+                                )
+                            else:
+                                current = gm.graph.call_function(
+                                    torch.permute, (current, step[1])
+                                )
+                        fx_n = current
+                else:
+                    raise RuntimeError(
+                        f"Unknown ENode op during extraction: {enode.op}"
+                    )
 
-            ec_meta = eg.classes[rcid].meta
-            fx_n.meta["markat_shape"] = ec_meta.shape
-            fx_n.meta["markat_dtype"] = ec_meta.dtype
-            fx_n.meta["is_static_const"] = ec_meta.is_const
+                ec_meta = eg_i.classes[rcid].meta
+                fx_n.meta["markat_shape"] = ec_meta.shape
+                fx_n.meta["markat_dtype"] = ec_meta.dtype
+                fx_n.meta["is_static_const"] = ec_meta.is_const
 
-        target_names.add(fx_n.name)
-        emitted[rcid] = fx_n
-        return fx_n
+            emitted_names.add(fx_n.name)
+            emitted[rcid] = fx_n
+            return fx_n
 
-    for sink in sink_nodes:
-        replacement = _emit_class(fx_to_cid[sink])
-        if not isinstance(replacement, fx.Node):
-            # Scalar constant result: wrap in tensor buffer if sink was a tensor
-            buf_name = f"_eg_scalar_out_{sink.name}"
-            s_shape = sink.meta.get("markat_shape") or ()
-            s_dtype = sink.meta.get("markat_dtype") or torch.float32
-            gm.register_buffer(buf_name, torch.full(s_shape, float(replacement), dtype=s_dtype))
-            with gm.graph.inserting_before(sink):
-                replacement = gm.graph.get_attr(buf_name)
-        if isinstance(replacement, fx.Node):
-            target_names.add(replacement.name)
+        decline_events: list[RewriteEvent] = []
+        accepted_replacements: list[Any] = []
+        accepted_sink = False
+        for sink in island_sinks:
+            replacement = _emit_class(sink_cid_map[sink])
+            sink_root = eg_i.find(sink_cid_map[sink])
+            if _sink_dtype_declined(sink, sink_root):
+                # MKT-1368: the extracted form mixes dtypes the graph forbids
+                # downstream (index_put-family consumers require matching
+                # destination/source dtypes). Decline only this sink -- its
+                # pre-lift FX node keeps feeding its consumers -- and record
+                # the decline instead of letting fidelity execution crash.
+                # MKT-1381: when the decline is lattice poison (a merged
+                # class carrying conflicting concrete dtype claims), the
+                # diagnostic names that conflict instead of an
+                # emitted-vs-graph dtype pair, which may well agree.
+                conflict_reason = _sink_conflict_reason(eg_i, post_best_i, sink_root)
+                if conflict_reason is not None:
+                    decline_events.append(
+                        RewriteEvent(
+                            phase="algebraic_egraph",
+                            rule_name="egraph_extraction_declined_class_conflict",
+                            description=(
+                                f"Declined e-graph extraction for sink {sink.name!r}: "
+                                f"e-class metadata conflict ({conflict_reason}); "
+                                f"kept pre-lift form"
+                            ),
+                            rewrite_id=egraph_key,
+                            target_nodes=(sink.name,),
+                        )
+                    )
+                    continue
+                root_dtype = _normalize_emitted_dtype(emitted_dtype.get(sink_root))
+                sink_dtype = _normalize_emitted_dtype(_lifted_node_dtype(sink))
+                decline_events.append(
+                    RewriteEvent(
+                        phase="algebraic_egraph",
+                        rule_name="egraph_extraction_declined_dtype_mismatch",
+                        description=(
+                            f"Declined e-graph extraction for sink {sink.name!r}: "
+                            f"emitted dtype {root_dtype} does not match graph "
+                            f"dtype {sink_dtype}; kept pre-lift form"
+                        ),
+                        rewrite_id=egraph_key,
+                        target_nodes=(sink.name,),
+                    )
+                )
+                continue
+            accepted_sink = True
+            if not isinstance(replacement, fx.Node):
+                # Scalar constant result: wrap in tensor buffer if sink was a tensor
+                buf_name = f"_eg_scalar_out_{sink.name}"
+                s_shape = sink.meta.get("markat_shape") or ()
+                s_dtype = sink.meta.get("markat_dtype") or torch.float32
+                gm.register_buffer(
+                    buf_name, torch.full(s_shape, float(replacement), dtype=s_dtype)
+                )
+                with gm.graph.inserting_before(sink):
+                    replacement = gm.graph.get_attr(buf_name)
+            accepted_replacements.append(replacement)
 
-        for user in list(sink.users.keys()):
-            if user not in algebraic_nodes:
-                if sink.op == "call_module" and isinstance(replacement, fx.Node):
-                    replacement.meta["orig_module_name"] = str(sink.target)
-                user.replace_input_with(sink, replacement)
+            for user in list(sink.users.keys()):
+                if user not in algebraic_nodes:
+                    if sink.op == "call_module" and isinstance(replacement, fx.Node):
+                        replacement.meta["orig_module_name"] = str(sink.target)
+                    user.replace_input_with(sink, replacement)
 
-    carried_lineage = tuple(
-        lineage
-        for lineage in (node.meta.get("markat_lineage") for node in algebraic_nodes)
-        if lineage is not None
-    )
+        # Target names are only the emitted nodes reachable from accepted
+        # replacements, so a dtype-declined sink's dead emission never lands
+        # on the island's accepted event.
+        reachable_names: set[str] = set()
+        seen_nodes: set[fx.Node] = set()
+        walk_stack = [
+            replacement
+            for replacement in accepted_replacements
+            if isinstance(replacement, fx.Node)
+        ]
+        while walk_stack:
+            current_node = walk_stack.pop()
+            if current_node in seen_nodes:
+                continue
+            seen_nodes.add(current_node)
+            reachable_names.add(current_node.name)
+            walk_stack.extend(
+                _nested_input_nodes((current_node.args, current_node.kwargs))
+            )
+        target_names = tuple(
+            sorted(
+                (emitted_names & reachable_names)
+                | {
+                    replacement.name
+                    for replacement in accepted_replacements
+                    if isinstance(replacement, fx.Node)
+                }
+            )
+        )
+        return accepted_sink, decline_events, target_names
+
+    events_all: list[RewriteEvent] = []
+    accepted_events: list[RewriteEvent] = []
+    any_spliced = False
+    stat_iterations = 0
+    stat_eclasses = 0
+    stat_enodes = 0
+    stat_triggered = 0
+
+    for island_members, island_sinks in islands:
+        if not island_sinks:
+            continue
+        whole_roots = [eg.find(fx_to_cid[sink]) for sink in island_sinks]
+        eg_i, cid_map = _copy_island_egraph(eg, whole_roots)
+        sink_cid_map = {
+            sink: cid_map[eg.find(fx_to_cid[sink])] for sink in island_sinks
+        }
+        sink_classes_i = [eg_i.find(cid_map[root]) for root in whole_roots]
+
+        if int(eg_i.num_nodes) >= config.egraph_node_limit:
+            stat_eclasses += len(eg_i.classes)
+            stat_enodes += int(eg_i.num_nodes)
+            events_all.append(
+                RewriteEvent(
+                    phase="algebraic_egraph",
+                    rule_name="egraph_island_declined_node_limit",
+                    description=(
+                        f"Declined e-graph saturation for island headed by "
+                        f"{island_sinks[0].name!r}: {int(eg_i.num_nodes)} e-nodes "
+                        f"at or over egraph_node_limit="
+                        f"{config.egraph_node_limit}; island left unchanged"
+                    ),
+                    rewrite_id=egraph_key,
+                    target_nodes=tuple(sink.name for sink in island_sinks),
+                )
+            )
+            continue
+
+        # Extract the pre artifact once at the typical binding, then price
+        # that fixed selection (not a re-extracted endpoint optimum) at
+        # every sample. The sink classes are the extraction roots: only
+        # their closure is materialised, and shared e-classes inside it are
+        # paid once (MKT-203).
+        pre_best = eg_i.extract_best(
+            _make_enode_cost_fn(cost_model, typical_bindings), roots=sink_classes_i
+        )
+        pre_costs: dict[BindingKey, float] = {
+            key: _fixed_selection_cost(
+                pre_best,
+                sink_classes_i,
+                _make_enode_cost_fn(cost_model, sample),
+                eg_i,
+            )
+            for key, sample in samples
+        }
+        pre_size = _selection_size(pre_best, sink_classes_i, eg_i, typical_bindings)
+        pre_fx_count = _island_pre_fx_count(gm, island_members)
+
+        triggered_rules = eg_i.saturate(
+            rules,
+            max_iterations=config.egraph_max_iterations,
+            node_limit=config.egraph_node_limit,
+        )
+        stat_iterations += int(getattr(eg_i, "saturation_iterations", 0))
+        stat_eclasses += len(eg_i.classes)
+        stat_enodes += int(eg_i.num_nodes)
+        stat_triggered += len(triggered_rules)
+        if not triggered_rules:
+            # MKT-1390: a zero-trigger island never reaches ``_splice_island``,
+            # so a dtype-poisoned sink here (a lattice-conflicted class from
+            # the lift's own hashcons merges) would keep its pre-lift form
+            # silently. Emit the class-conflict decline for it --
+            # identical fields to the splice path, one event per deduped
+            # reason per island (the first sink in graph order names it),
+            # and splice nothing. The walk runs over ``pre_best``: with zero
+            # triggered rules saturation merged and rebuilt nothing (both
+            # engines stop on the empty pending list), so the pre-saturation
+            # selection still describes this island's extracted form. No
+            # emission or dtype probe happens on this path, so the
+            # probe-exception-to-``None`` contract of ``_emitted_dtype`` is
+            # untouched, and ``target_names`` telemetry (accepted sinks
+            # only) is unaffected. Triggering islands keep the splice-path
+            # decline exactly as before.
+            seen_conflict_reasons: set[str] = set()
+            for sink in island_sinks:
+                conflict_reason = _sink_conflict_reason(
+                    eg_i, pre_best, eg_i.find(sink_cid_map[sink])
+                )
+                if conflict_reason is None or conflict_reason in seen_conflict_reasons:
+                    continue
+                seen_conflict_reasons.add(conflict_reason)
+                events_all.append(
+                    RewriteEvent(
+                        phase="algebraic_egraph",
+                        rule_name="egraph_extraction_declined_class_conflict",
+                        description=(
+                            f"Declined e-graph extraction for sink {sink.name!r}: "
+                            f"e-class metadata conflict ({conflict_reason}); "
+                            f"kept pre-lift form"
+                        ),
+                        rewrite_id=egraph_key,
+                        target_nodes=(sink.name,),
+                    )
+                )
+            continue
+
+        # The post artifact is the single typical-optimal extraction that
+        # will be spliced; price exactly that selection at every sample.
+        post_best = eg_i.extract_best(
+            _make_enode_cost_fn(cost_model, typical_bindings), roots=sink_classes_i
+        )
+        post_costs: dict[BindingKey, float] = {
+            key: _fixed_selection_cost(
+                post_best,
+                sink_classes_i,
+                _make_enode_cost_fn(cost_model, sample),
+                eg_i,
+            )
+            for key, sample in samples
+        }
+        post_size = _selection_size(post_best, sink_classes_i, eg_i, typical_bindings)
+        # The size tuple is (materialised e-node count, FX call-node count,
+        # parameter/activation bytes): a layout form materialises fewer
+        # e-nodes than the ops it replaces even when it emits as many
+        # steps, and the FX count (pre-lift island members plus exclusive
+        # boundary producers vs emitted nodes) breaks e-node ties -- the
+        # size()-producer elimination case.
+        post_fx_count = _emitted_node_count(post_best, sink_classes_i, eg_i)
+        pre_tuple = (pre_size[0], pre_fx_count, pre_size[1])
+        post_tuple = (post_size[0], post_fx_count, post_size[1])
+
+        # Splice only when the rewrite strictly improves at the typical
+        # point without regressing at a sampled endpoint, or when the work
+        # costs tie and the deterministic size strictly improves. The
+        # size-tie path is disabled on representative-clone runs
+        # (``resynthesize=False``, the block-template pass's recipe probe):
+        # a tie canonicalisation there becomes a recipe whose realised
+        # steps multiply across every instance without this invocation's
+        # fold/resynthesis on the real graph to amortise them, which
+        # measured strictly worse end-to-end (robotics_vla_flow_step
+        # node_delta -9 with clone ties accepted, -45 without, baseline
+        # strict-everywhere -36). The real-graph run keeps the size-tie.
+        if not _rewrite_is_cost_monotone(
+            pre_costs,
+            post_costs,
+            bounds,
+            pre_size=pre_tuple if resynthesize else None,
+            post_size=post_tuple if resynthesize else None,
+        ):
+            continue
+
+        any_spliced = True
+        nodes_before_i = _reachable_call_count(gm)
+        accepted_sink, decline_events_i, target_names_i = _splice_island(
+            eg_i, post_best, island_sinks, sink_cid_map
+        )
+        if accepted_sink:
+            pre_sink_cost = pre_costs[typical_key]
+            post_sink_cost = post_costs[typical_key]
+            carried_lineage = tuple(
+                lineage
+                for lineage in (
+                    node.meta.get("markat_lineage") for node in island_members
+                )
+                if lineage is not None
+            )
+            accepted_event = RewriteEvent(
+                phase="algebraic_egraph",
+                rule_name="+".join(triggered_rules[:5]),
+                description=(
+                    f"Equality saturation applied {len(triggered_rules)} rule(s) "
+                    f"({', '.join(triggered_rules)}), reducing subgraph cost "
+                    f"{pre_sink_cost * 1e3:.3f} us -> {post_sink_cost * 1e3:.3f} us; "
+                    f"size {pre_tuple[1]} -> {post_tuple[1]} fx nodes, "
+                    f"{pre_tuple[0]} -> {post_tuple[0]} e-nodes, "
+                    f"{pre_tuple[2]} -> {post_tuple[2]} bytes"
+                ),
+                nodes_before=nodes_before_i,
+                nodes_after=_reachable_call_count(gm),
+                rewrite_id=egraph_key,
+                target_nodes=target_names_i,
+                carried_lineage=carried_lineage,
+            )
+            accepted_events.append(accepted_event)
+            events_all.append(accepted_event)
+        events_all.extend(decline_events_i)
+
+    if cost_stats is not None:
+        cost_stats["egraph_iterations"] = (
+            cost_stats.get("egraph_iterations", 0) + stat_iterations
+        )
+        cost_stats["egraph_eclasses"] = (
+            cost_stats.get("egraph_eclasses", 0) + stat_eclasses
+        )
+        cost_stats["egraph_enodes"] = cost_stats.get("egraph_enodes", 0) + stat_enodes
+        cost_stats["egraph_triggered_rules"] = (
+            cost_stats.get("egraph_triggered_rules", 0) + stat_triggered
+        )
+
+    if not any_spliced:
+        gm.graph.eliminate_dead_code()
+        _cleanup_unused_submodules_and_buffers(gm)
+        gm.recompile()
+        return events_all
+
     gm.graph.eliminate_dead_code()
     gm.recompile()
 
@@ -2245,27 +4498,20 @@ def run_egraph_simplification(
     if resynthesize:
         resynthesize_linear_modules(gm)
     _cleanup_unused_submodules_and_buffers(gm)
+    # MKT-1379: spliced-away aten SDPA originals are impure to FX and would
+    # otherwise survive as dead roots for their producer chains.
+    _erase_dead_impure_whole_block_nodes(gm)
     gm.graph.lint()
     gm.recompile()
     propagate_metadata(gm, example_inputs, dynamic_shapes=dynamic_shapes)
-
-    nodes_after = len([n for n in gm.graph.nodes if n.op in ("call_function", "call_method", "call_module")])
-    return [
-        RewriteEvent(
-            phase="algebraic_egraph",
-            rule_name="+".join(triggered_rules[:5]),
-            description=(
-                f"Equality saturation applied {len(triggered_rules)} rule(s) "
-                f"({', '.join(triggered_rules)}), reducing subgraph cost "
-                f"{pre_sink_cost * 1e3:.3f} us -> {post_sink_cost * 1e3:.3f} us"
-            ),
-            nodes_before=nodes_before,
-            nodes_after=nodes_after,
-            rewrite_id=egraph_key,
-            target_nodes=tuple(sorted(target_names)),
-            carried_lineage=carried_lineage,
-        )
-    ]
+    if accepted_events:
+        # Per-island ``nodes_after`` counts above are measured right after
+        # that island's splice, before the shared fold/resynthesis steps.
+        # Attribute those steps' net effect to the last accepted island so
+        # the event deltas telescope to the final graph (and a single-island
+        # event keeps its legacy post-fold value).
+        accepted_events[-1].nodes_after = _reachable_call_count(gm)
+    return events_all
 
 
 def _int_pairs(value: Any, rank: int) -> tuple[int, ...] | None:

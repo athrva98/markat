@@ -773,6 +773,265 @@ class _TinyDiffusionPolicy(nn.Module):
 
 
 # ---------------------------------------------------------------------------
+# Family: multicam flow-matching expert (MKT-1366)
+# ---------------------------------------------------------------------------
+
+
+class _DecomposedRMSNorm(nn.Module):
+    """Hand-decomposed RMSNorm: fp32 pow/mean/rsqrt chain times gamma.
+
+    The spelling the field flow-matching models ship (``x.float()`` ->
+    ``pow(2).mean(-1)`` -> ``rsqrt(mean + eps)`` -> gamma multiply ->
+    cast back), which the decomposed-RMSNorm recognizer rewrites to the
+    fused form. ``nn.RMSNorm`` would not exercise that recognizer.
+    """
+
+    def __init__(self, dim: int) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.randn(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        xf = x.float()
+        mean_square = xf.pow(2).mean(dim=-1, keepdim=True)
+        xf = xf * torch.rsqrt(mean_square + 1e-6)
+        return (self.weight * xf).to(x.dtype)
+
+
+class _VisionTowerBlock(nn.Module):
+    """SigLIP-style tower block: explicit Q/K/V Linears + functional SDPA.
+
+    The real vision tower spells attention with separate q/k/v
+    projections and ``F.scaled_dot_product_attention`` (not an
+    ``nn.MultiheadAttention`` module), so the block does the same.
+    """
+
+    def __init__(self, dim: int, heads: int) -> None:
+        super().__init__()
+        self.heads = heads
+        self.head_dim = dim // heads
+        self.norm1 = nn.LayerNorm(dim)
+        self.q_proj = nn.Linear(dim, dim)
+        self.k_proj = nn.Linear(dim, dim)
+        self.v_proj = nn.Linear(dim, dim)
+        self.out_proj = nn.Linear(dim, dim)
+        self.norm2 = nn.LayerNorm(dim)
+        self.fc1 = nn.Linear(dim, dim * 2)
+        self.fc2 = nn.Linear(dim * 2, dim)
+
+    def _split_heads(self, x: torch.Tensor) -> torch.Tensor:
+        batch, seq, _ = x.shape
+        return x.view(batch, seq, self.heads, self.head_dim).transpose(1, 2)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.norm1(x)
+        q = self._split_heads(self.q_proj(h))
+        k = self._split_heads(self.k_proj(h))
+        v = self._split_heads(self.v_proj(h))
+        attended = F.scaled_dot_product_attention(q, k, v)
+        x = x + self.out_proj(attended.transpose(1, 2).flatten(2))
+        return x + self.fc2(F.gelu(self.fc1(self.norm2(x))))
+
+
+class _SharedCameraVisionTower(nn.Module):
+    """One vision tower shared across cameras: conv stem -> 2 blocks -> connector.
+
+    Conv+BN stem (foldable), adaptive pooling to 8 tokens per camera,
+    two transformer blocks, then the connector projection into the
+    expert width. The same module instance is called once per camera
+    slice by the owning model.
+    """
+
+    def __init__(self, vision_dim: int = 16, d_model: int = 32, tokens: int = 8) -> None:
+        super().__init__()
+        self.stem_conv = nn.Conv2d(3, vision_dim, 3, stride=2, padding=1)
+        self.stem_bn = nn.BatchNorm2d(vision_dim)
+        self.pool = nn.AdaptiveAvgPool2d((2, 4))
+        self.pos = nn.Parameter(torch.randn(1, tokens, vision_dim) * 0.02)
+        self.blocks = nn.ModuleList([_VisionTowerBlock(vision_dim, 2) for _ in range(2)])
+        self.connector = nn.Linear(vision_dim, d_model)
+
+    def forward(self, img: torch.Tensor) -> torch.Tensor:
+        h = F.relu(self.stem_bn(self.stem_conv(img)))
+        tokens = self.pool(h).flatten(2).transpose(1, 2) + self.pos
+        for block in self.blocks:
+            tokens = block(tokens)
+        return self.connector(tokens)
+
+
+class _FlowExpertBlock(nn.Module):
+    """One flow-matching expert block over (action tokens, prefix tokens).
+
+    Queries and the action-side keys/values are step-varying; the prefix
+    keys/values are tick-invariant, so a hoist cuts exactly those (plus
+    the per-block RoPE tables, recomputed from the shared inverse-
+    frequency buffer in every block -- the duplicate constant cuts the
+    hoist boundary dedupe/promotion must collapse). Attention is the
+    eager GQA spelling: kv-expand/repeat, fp32-upcast scores, a bool
+    mask applied with ``where``, softmax, then the AV matmul. RoPE is
+    the chunk(2) rotate-half cat form. The MLP is SwiGLU with separate
+    gate/up Linears.
+    """
+
+    def __init__(self, d_model: int, prefix_len: int, chunk: int) -> None:
+        super().__init__()
+        self.d_model = d_model
+        self.q_heads = 4
+        self.kv_heads = 2
+        self.head_dim = d_model // self.q_heads
+        self.chunk = chunk
+        self.prefix_len = prefix_len
+        self.norm_attn = _DecomposedRMSNorm(d_model)
+        self.norm_prefix = _DecomposedRMSNorm(d_model)
+        self.q_proj = nn.Linear(d_model, d_model)
+        self.k_proj = nn.Linear(d_model, self.kv_heads * self.head_dim)
+        self.v_proj = nn.Linear(d_model, self.kv_heads * self.head_dim)
+        self.k_prefix_proj = nn.Linear(d_model, self.kv_heads * self.head_dim)
+        self.v_prefix_proj = nn.Linear(d_model, self.kv_heads * self.head_dim)
+        self.out_proj = nn.Linear(d_model, d_model)
+        self.norm_mlp = _DecomposedRMSNorm(d_model)
+        self.gate_proj = nn.Linear(d_model, d_model * 2)
+        self.up_proj = nn.Linear(d_model, d_model * 2)
+        self.down_proj = nn.Linear(d_model * 2, d_model)
+        inv_freq = 10000.0 ** (
+            -torch.arange(0, self.head_dim, 2, dtype=torch.float32) / self.head_dim
+        )
+        self.register_buffer("inv_freq", inv_freq)
+        self.register_buffer("pos_action", torch.arange(chunk))
+        self.register_buffer("pos_prefix", torch.arange(prefix_len))
+        # Action tokens attend to every prefix/action token except the
+        # final (padding) camera token of each camera slice: prefix
+        # layout is [state, cam0 x8, cam1 x8, cam2 x8], so the masked
+        # columns are 8, 16, 24 of the joint sequence.
+        mask = torch.ones(1, 1, chunk, prefix_len + chunk, dtype=torch.bool)
+        for column in (8, 16, 24):
+            mask[..., column] = False
+        self.register_buffer("attn_mask", mask)
+
+    def _rope_tables(self, positions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        freqs = positions.float().unsqueeze(1) * self.inv_freq.unsqueeze(0)
+        emb = torch.cat((freqs, freqs), dim=-1)
+        cos = emb.cos().reshape(1, 1, positions.shape[0], self.head_dim)
+        sin = emb.sin().reshape(1, 1, positions.shape[0], self.head_dim)
+        return cos, sin
+
+    @staticmethod
+    def _apply_rope(
+        x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+    ) -> torch.Tensor:
+        x1, x2 = x.chunk(2, dim=-1)
+        rotated = torch.cat((-x2, x1), dim=-1)
+        return (x * cos) + (rotated * sin)
+
+    def _repeat_kv(self, x: torch.Tensor) -> torch.Tensor:
+        batch, heads, seq, dim = x.shape
+        repeats = self.q_heads // self.kv_heads
+        return x[:, :, None, :, :].expand(batch, heads, repeats, seq, dim).reshape(
+            batch, heads * repeats, seq, dim
+        )
+
+    def _split_heads(self, x: torch.Tensor, heads: int) -> torch.Tensor:
+        batch, seq, _ = x.shape
+        return x.view(batch, seq, heads, self.head_dim).transpose(1, 2)
+
+    def forward(self, x: torch.Tensor, prefix: torch.Tensor) -> torch.Tensor:
+        batch = x.shape[0]
+        h = self.norm_attn(x)
+        q = self._split_heads(self.q_proj(h), self.q_heads)
+        k_act = self._split_heads(self.k_proj(h), self.kv_heads)
+        v_act = self._split_heads(self.v_proj(h), self.kv_heads)
+        h_prefix = self.norm_prefix(prefix)
+        k_prefix = self._split_heads(self.k_prefix_proj(h_prefix), self.kv_heads)
+        v_prefix = self._split_heads(self.v_prefix_proj(h_prefix), self.kv_heads)
+        cos_q, sin_q = self._rope_tables(self.pos_action)
+        cos_prefix, sin_prefix = self._rope_tables(self.pos_prefix)
+        q = self._apply_rope(q, cos_q, sin_q)
+        k_act = self._apply_rope(k_act, cos_q, sin_q)
+        k_prefix = self._apply_rope(k_prefix, cos_prefix, sin_prefix)
+        k_full = self._repeat_kv(torch.cat([k_prefix, k_act], dim=2))
+        v_full = self._repeat_kv(torch.cat([v_prefix, v_act], dim=2))
+        scores = torch.matmul(q.float(), k_full.float().transpose(2, 3)) * (
+            self.head_dim**-0.5
+        )
+        scores = torch.where(
+            self.attn_mask, scores, torch.full_like(scores, float("-inf"))
+        )
+        attn = torch.softmax(scores, dim=-1)
+        context = torch.matmul(attn.to(v_full.dtype), v_full)
+        x = x + self.out_proj(
+            context.transpose(1, 2).reshape(batch, self.chunk, self.d_model)
+        )
+        h_mlp = self.norm_mlp(x)
+        x = x + self.down_proj(F.silu(self.gate_proj(h_mlp)) * self.up_proj(h_mlp))
+        return x
+
+
+class _MulticamFlowExpert(nn.Module):
+    """Reduced-scale multicam flow-matching step (joint unsplit step model).
+
+    Three camera slices of one stacked input run through the shared
+    vision tower; the prefix sequence is the state token followed by
+    the 24 camera tokens; the flow expert consumes the noisy action
+    chunk (conditioned on a sinusoidal time embedding through an MLP)
+    and the prefix, and emits the velocity prediction. Forward
+    signature ``(noisy_actions, timestep, camera_images,
+    proprio_state)`` matches the hoist API's varying ``(0, 1)`` /
+    invariant ``(2, 3)`` split used by the robotics fixtures.
+    """
+
+    def __init__(
+        self,
+        d_model: int = 32,
+        action_dim: int = 6,
+        chunk: int = 8,
+        cameras: int = 3,
+        tokens_per_camera: int = 8,
+    ) -> None:
+        super().__init__()
+        self.d_model = d_model
+        self.chunk = chunk
+        self.cameras = cameras
+        self.prefix_len = 1 + cameras * tokens_per_camera
+        self.vision_tower = _SharedCameraVisionTower(d_model=d_model, tokens=tokens_per_camera)
+        self.state_proj = nn.Linear(action_dim, d_model)
+        self.action_in = nn.Linear(action_dim, d_model)
+        time_freqs = 10000.0 ** (
+            -torch.arange(0, 16, 2, dtype=torch.float32) / 16.0
+        )
+        self.register_buffer("time_inv_freq", time_freqs)
+        self.time_mlp_in = nn.Linear(16, d_model)
+        self.time_mlp_out = nn.Linear(d_model, d_model)
+        self.blocks = nn.ModuleList(
+            [_FlowExpertBlock(d_model, self.prefix_len, chunk) for _ in range(2)]
+        )
+        self.final_norm = _DecomposedRMSNorm(d_model)
+        self.action_head = nn.Linear(d_model, action_dim)
+
+    def forward(
+        self,
+        noisy_actions: torch.Tensor,
+        timestep: torch.Tensor,
+        camera_images: torch.Tensor,
+        proprio_state: torch.Tensor,
+    ) -> torch.Tensor:
+        camera_tokens = torch.cat(
+            [
+                self.vision_tower(camera_images[:, camera])
+                for camera in range(self.cameras)
+            ],
+            dim=1,
+        )
+        state_token = self.state_proj(proprio_state).unsqueeze(1)
+        prefix = torch.cat([state_token, camera_tokens], dim=1)
+        angles = timestep.float().unsqueeze(1) * self.time_inv_freq.unsqueeze(0)
+        time_emb = torch.cat((angles.sin(), angles.cos()), dim=-1)
+        time_emb = self.time_mlp_out(F.silu(self.time_mlp_in(time_emb)))
+        x = self.action_in(noisy_actions) + time_emb.unsqueeze(1)
+        for block in self.blocks:
+            x = block(x, prefix)
+        return self.action_head(self.final_norm(x))
+
+
+# ---------------------------------------------------------------------------
 # Family: optimization-target shapes
 # ---------------------------------------------------------------------------
 
@@ -1485,6 +1744,27 @@ def _entries() -> dict[str, CorpusEntry]:
             config_kind="fp32",
             seed=20644,
             hoist={"varying": (0, 1), "invariant": (2,), "num_steps": 4},
+        ),
+        "robotics_vla_flow_step": CorpusEntry(
+            name="robotics_vla_flow_step",
+            family="robotics",
+            build=lambda: _MulticamFlowExpert().eval(),
+            input_shapes=((2, 8, 6), (2,), (2, 3, 3, 16, 16), (2, 6)),
+            config_kind="fp32",
+            seed=20681,
+            # Export-frontend hoisting: buffer-derived RoPE tables stay
+            # graph cuts (the FX tracer folds them step-side), so the
+            # boundary dedupe/promotion counts are the field-path ones.
+            hoist={
+                "varying": (0, 1),
+                "invariant": (2, 3),
+                "num_steps": 4,
+                "frontend": "export",
+            },
+            # The velocity (action) head is precision-locked under INT8
+            # re-planning, as on the K8 fixture; the rollout pipeline
+            # itself runs FP32.
+            precision_lock={"min_sqnr_db": 24.0},
         ),
         # --- optimization-target shapes ------------------------------------
         "optimization_slice_of_matmul": CorpusEntry(

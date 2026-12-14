@@ -47,16 +47,25 @@ two different op sequences with the same effect produce equal values.
 Modelled class (scope)
 ----------------------
 
-The algebra is total on the class ``C`` in which every root axis's blocks are
-contiguous in the flat sequence and keep their relative order under a
-reordering. ``C`` contains:
+The algebra is total on the class in which every root axis's blocks keep
+their relative order in the flat sequence (``permute`` enforces this by
+comparing original flat indices) and multiply to that root axis's extent
+(``build`` enforces this per root axis). A root axis's blocks may *straddle*
+other root axes' blocks -- the MHA head-split
+``[B, S, D=H*Dh] -> reshape(B, S, H, Dh) -> transpose(1, 2)`` pattern, whose
+flat blocks are ``[B, H, S, Dh]``, is representable -- as long as the split
+parts of one axis are never reordered relative to each other. The class
+contains:
 
 * every ``unsqueeze``/``squeeze`` (unit output axes own zero blocks);
 * every ``flatten`` whose range is non-empty (it only removes a group
   boundary);
-* ``unflatten``/``reshape`` whose boundaries either align with whole blocks, or
-  split a *single* block (a base axis) into the requested extents. The latter
-  covers ``x.reshape(2, 3)`` on a ``(6,)`` tensor; and
+* ``unflatten``/``reshape`` whose piece boundaries align with whole blocks
+  or split a block exactly (an exact monomial division of the block's
+  remaining tail). The latter covers ``x.reshape(2, 3)`` on a ``(6,)`` tensor,
+  the head splits above, and reshapes like ``(B, S, 768) -> (-1, 12, 64)``
+  whose first piece spans whole blocks while a later boundary splits the
+  ``768`` block into ``12 * 64``; and
 * a ``permute``/``transpose`` of a representable layout only when the new flat
   order keeps every root axis's own blocks in their original relative order.
 
@@ -68,27 +77,52 @@ hash-cons the permuted node onto the unpermuted class and materialise the wrong
 graph. Block identity, not extent, decides composition: :meth:`Layout.permute`
 compares the original flat index of every block in the new order and refuses
 when a root axis's blocks are not increasing. A split is therefore reordered as
-one unit at most.
+one unit at most, and its parts may straddle other axes only as whole digits of
+the flat sequence, never swapped among themselves.
 
-An operation that would leave ``C`` -- reordering the parts of a base axis that
-an earlier reshape split, regrouping so that a base axis's digits straddle
-another base axis's digits, or a ``flatten`` whose ``start_dim`` is after its
-``end_dim`` (PyTorch raises for that call, so it must stay a barrier) -- returns
-``None``. ``None`` means "the slot map cannot represent this sequence"; the
-rewrite engines then keep the original e-node for that step instead of composing
-it. This is the one documented simplification: it is impossible to represent
-arbitrary reshape/permute interleavings in bounded space (a reshape can produce
-a non-separable index map such as ``a = (4*i + j) // 3``), so the algebra is
-closed on ``C`` and honest about the boundary.
+An operation that would leave the modelled class -- reordering the parts of a
+base axis that an earlier reshape split, a regrouping whose boundary cuts
+through the middle of a block it cannot split exactly, or a ``flatten`` whose
+``start_dim`` is after its ``end_dim`` (PyTorch raises for that call, so it
+must stay a barrier) -- returns ``None``. ``None`` means "the slot map cannot
+represent this sequence"; the rewrite engines then keep the original e-node
+for that step instead of composing it. This is the one documented
+simplification: it is impossible to represent arbitrary reshape/permute
+interleavings in bounded space (a reshape can produce a non-separable index
+map such as ``a = (4*i + j) // 3``), so the algebra is closed on its class and
+honest about the boundary. :meth:`Layout.decline_diagnostic` reports, for a
+candidate ``build`` value, the exact reason validation declined it.
 
-The algebra is defined for tensors whose extents are positive concrete
-integers. Symbolic or zero extents are treated as layout roots. The mirror
-lives in ``crates/markat-egraph/src/slots.rs``; the two are line-for-line
-equivalent and the cross-engine suite replays the same scripts through both.
+Symbolic extents (MKT-1383 slice 1)
+-----------------------------------
+
+Extents are *monomials*: a concrete positive integer, or a :class:`SymDim`
+``coeff * prod(symbol ** exp)`` over named symbols. Concrete extents stay
+plain ``int`` values everywhere (serialised attrs are byte-identical to the
+pre-symbolic form). :func:`canonical_dim` accepts ints, ``SymDim`` values,
+monomial strings (``"B"``, ``"12*B*S"``, ``"B**2"``), ``sympy`` monomial
+expressions and torch ``SymInt`` values, and declines everything else.
+Non-monomial extents (adds, floor divisions, rationals) are not representable
+and decline with a diagnostic from :func:`dim_decline_reason`; they are never
+approximated.
+
+Every equality the algebra needs -- group radix products, per-root-axis
+products, ``-1`` reshape inference, split boundaries -- is decided by exact
+monomial equality or exact monomial division (:func:`exact_divide`). A split
+records its factorisation by construction: splitting a root extent ``D`` into
+blocks ``H`` and ``Dh`` is accepted exactly when ``H * Dh == D`` as monomials,
+which is the provable divisibility fact the straddle validation then relies
+on. When the facts do not prove an equality the operation returns ``None``
+instead of guessing.
+
+The mirror lives in ``crates/markat-egraph/src/slots.rs``; the two are
+line-for-line equivalent and the cross-engine suite replays the same scripts
+through both.
 """
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Any, Iterable, Sequence
 
@@ -110,11 +144,224 @@ def concrete_shape(shape: Sequence[Any] | None) -> tuple[int, ...] | None:
     return tuple(out)
 
 
-def _product(values: Iterable[int]) -> int:
-    total = 1
-    for value in values:
-        total *= value
-    return total
+_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+@dataclass(frozen=True)
+class SymDim:
+    """A symbolic monomial extent: ``coeff * prod(symbol ** exp)``.
+
+    Canonical instances have ``coeff >= 1``, factors sorted by symbol name
+    with exponents ``>= 1``, and at least one factor; a factor-free monomial
+    canonicalises to a plain ``int`` (see :func:`canonical_dim`), so a stored
+    layout extent is either an ``int`` or a factor-bearing ``SymDim``.
+    """
+
+    coeff: int = 1
+    factors: tuple[tuple[str, int], ...] = ()
+
+    def __post_init__(self) -> None:
+        merged: dict[str, int] = {}
+        for name, exponent in self.factors:
+            if exponent:
+                merged[name] = merged.get(name, 0) + int(exponent)
+        object.__setattr__(
+            self,
+            "factors",
+            tuple(sorted((name, exp) for name, exp in merged.items() if exp > 0)),
+        )
+
+    def __str__(self) -> str:
+        parts: list[str] = []
+        if self.coeff != 1 or not self.factors:
+            parts.append(str(self.coeff))
+        for name, exponent in self.factors:
+            parts.append(name if exponent == 1 else f"{name}**{exponent}")
+        return "*".join(parts)
+
+
+def _parse_monomial_text(text: str) -> tuple[int, tuple[tuple[str, int], ...]] | None:
+    """Parse ``coeff * prod(symbol ** exp)`` text, or ``None`` when not a monomial."""
+    cleaned = text.strip().replace("**", "^").replace(" ", "")
+    if not cleaned:
+        return None
+    coeff = 1
+    factors: dict[str, int] = {}
+    for token in cleaned.split("*"):
+        if not token:
+            return None
+        if "^" in token:
+            name, _, exponent_text = token.partition("^")
+            if not _NAME_RE.fullmatch(name) or not exponent_text.isdigit():
+                return None
+            exponent = int(exponent_text)
+            if exponent:
+                factors[name] = factors.get(name, 0) + exponent
+        elif token.isdigit():
+            coeff *= int(token)
+        elif _NAME_RE.fullmatch(token):
+            factors[token] = factors.get(token, 0) + 1
+        else:
+            return None
+    if coeff <= 0:
+        return None
+    return coeff, tuple(sorted(factors.items()))
+
+
+def canonical_dim(value: Any) -> int | SymDim | None:
+    """Canonicalise one extent to ``int`` or :class:`SymDim`, or ``None``.
+
+    Accepts concrete ints, ``SymDim`` values, monomial strings, ``sympy``
+    monomial expressions (``Symbol``, ``Mul``, ``Pow``, ``Integer``) and
+    torch ``SymInt`` values -- the spellings a dynamic-shape export carries.
+    Everything else (bools, floats, non-monomial expressions, malformed
+    text) declines; see :func:`dim_decline_reason`.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return int(value)
+    if isinstance(value, SymDim):
+        if value.coeff <= 0:
+            return None
+        for name, exponent in value.factors:
+            if exponent < 1 or not _NAME_RE.fullmatch(name):
+                return None
+        if not value.factors:
+            return int(value.coeff)
+        return value
+    if isinstance(value, str):
+        parsed = _parse_monomial_text(value)
+        if parsed is None:
+            return None
+        coeff, factors = parsed
+        return coeff if not factors else SymDim(coeff, factors)
+    module = type(value).__module__
+    if module.startswith("sympy") or (
+        module == "torch" and type(value).__name__ == "SymInt"
+    ):
+        parsed = _parse_monomial_text(str(value))
+        if parsed is None:
+            return None
+        coeff, factors = parsed
+        return coeff if not factors else SymDim(coeff, factors)
+    return None
+
+
+def dim_decline_reason(value: Any) -> str | None:
+    """Why ``value`` is not a representable extent, or ``None`` when it is."""
+    if canonical_dim(value) is not None:
+        return None
+    if isinstance(value, bool):
+        return "boolean extents are not dimensions"
+    if isinstance(value, float):
+        return f"non-integer extent {value!r} is not a monomial dimension"
+    if isinstance(value, str):
+        return (
+            f"extent {value!r} is not a monomial "
+            "(coeff * prod(symbol ** exp))"
+        )
+    module = type(value).__module__
+    if module.startswith("sympy") or (
+        module == "torch" and type(value).__name__ == "SymInt"
+    ):
+        return f"extent {value!r} is not a monomial dimension"
+    return f"unsupported dimension type {type(value).__name__}"
+
+
+def _mono(dim: Any) -> tuple[int, tuple[tuple[str, int], ...]] | None:
+    """The ``(coeff, factors)`` monomial of a canonicalisable extent."""
+    canonical = canonical_dim(dim)
+    if canonical is None:
+        return None
+    if isinstance(canonical, int):
+        return canonical, ()
+    return canonical.coeff, canonical.factors
+
+
+def _from_mono(coeff: int, factors: Iterable[tuple[str, int]]) -> int | SymDim:
+    items = tuple(sorted((name, exp) for name, exp in factors if exp > 0))
+    if not items:
+        return int(coeff)
+    return SymDim(int(coeff), items)
+
+
+def _is_unit(dim: Any) -> bool:
+    """Whether ``dim`` is provably the unit extent one."""
+    return _mono(dim) == (1, ())
+
+
+def dim_product(dims: Iterable[Any]) -> int | SymDim | None:
+    """Exact monomial product of extents, or ``None`` when any is unusable."""
+    coeff = 1
+    factors: dict[str, int] = {}
+    seen_zero = False
+    for dim in dims:
+        mono = _mono(dim)
+        if mono is None:
+            return None
+        part_coeff, part_factors = mono
+        if part_coeff == 0:
+            seen_zero = True
+            continue
+        if part_coeff < 0:
+            return None
+        coeff *= part_coeff
+        for name, exponent in part_factors:
+            factors[name] = factors.get(name, 0) + exponent
+    if seen_zero:
+        return 0
+    return _from_mono(coeff, factors.items())
+
+
+def exact_divide(numerator: Any, denominator: Any) -> int | SymDim | None:
+    """Exact monomial quotient ``numerator / denominator``, or ``None``.
+
+    ``None`` means the division is not provable from the monomials alone:
+    a zero divisor, a non-divisible coefficient, or a factor the numerator
+    does not carry with sufficient exponent. Callers decline on ``None``
+    rather than guessing an extent.
+    """
+    num = _mono(numerator)
+    den = _mono(denominator)
+    if num is None or den is None:
+        return None
+    num_coeff, num_factors = num
+    den_coeff, den_factors = den
+    if den_coeff == 0 or den_coeff < 0 or num_coeff < 0:
+        return None
+    if num_coeff % den_coeff != 0:
+        return None
+    remaining = dict(num_factors)
+    for name, exponent in den_factors:
+        if remaining.get(name, 0) < exponent:
+            return None
+        remaining[name] -= exponent
+    return _from_mono(num_coeff // den_coeff, remaining.items())
+
+
+def symbolic_shape(shape: Sequence[Any] | None) -> tuple[int | SymDim, ...] | None:
+    """Return ``shape`` as canonical monomial extents, or ``None``.
+
+    ``None`` when the shape is missing or any extent is not a representable
+    monomial (see :func:`canonical_dim`).
+    """
+    if shape is None:
+        return None
+    out: list[int | SymDim] = []
+    for dim in shape:
+        canonical = canonical_dim(dim)
+        if canonical is None:
+            return None
+        out.append(canonical)
+    return tuple(out)
+
+
+def _dim_to_attr(dim: Any) -> int | str:
+    """Serialise one canonical extent: ints stay ints, monomials become text."""
+    if isinstance(dim, SymDim):
+        return str(dim)
+    return int(dim)  # type: ignore[arg-type]
 
 
 @dataclass(frozen=True)
@@ -122,30 +369,36 @@ class Block:
     """One mixed-radix digit block of a root axis."""
 
     base: int
-    extent: int
+    extent: int | SymDim
 
 
 @dataclass(frozen=True)
 class Layout:
     """Canonical axis layout relative to the root tensor's axes."""
 
-    shape: tuple[int, ...]
-    base_shape: tuple[int, ...]
+    shape: tuple[int | SymDim, ...]
+    base_shape: tuple[int | SymDim, ...]
     blocks: tuple[Block, ...]
     groups: tuple[int, ...]
 
     # -- construction -------------------------------------------------------
 
     @classmethod
-    def identity(cls, shape: Sequence[int]) -> "Layout | None":
-        """Identity layout of a root tensor with concrete ``shape``."""
-        base = tuple(int(dim) for dim in shape)
-        if any(dim <= 0 for dim in base):
+    def identity(cls, shape: Sequence[Any]) -> "Layout | None":
+        """Identity layout of a root tensor with monomial ``shape``."""
+        base_list: list[int | SymDim] = []
+        for dim in shape:
+            canonical = canonical_dim(dim)
+            if canonical is None:
+                return None
+            base_list.append(canonical)
+        base = tuple(base_list)
+        if any(isinstance(dim, int) and dim <= 0 for dim in base):
             return None
         blocks: list[Block] = []
         groups: list[int] = []
         for index, dim in enumerate(base):
-            if dim > 1:
+            if not _is_unit(dim):
                 blocks.append(Block(index, dim))
                 groups.append(1)
             else:
@@ -153,26 +406,52 @@ class Layout:
         return cls(base, base, tuple(blocks), tuple(groups))
 
     @classmethod
-    def build(
+    def _build_checked(
         cls,
-        shape: Sequence[int],
-        base_shape: Sequence[int],
+        shape: Sequence[Any],
+        base_shape: Sequence[Any],
         blocks: Iterable[Block],
-        groups: Sequence[int],
-    ) -> "Layout | None":
-        """Normalise and validate a layout, returning ``None`` when invalid."""
-        shape_t = tuple(int(dim) for dim in shape)
-        base_t = tuple(int(dim) for dim in base_shape)
-        blocks_l = list(blocks)
-        if any(dim < 0 for dim in shape_t):
-            return None
-        if any(dim <= 0 for dim in base_t):
-            return None
-        groups_t = tuple(int(count) for count in groups)
-        if len(groups_t) != len(shape_t) or any(count < 0 for count in groups_t):
-            return None
+        groups: Sequence[Any],
+    ) -> tuple["Layout | None", str | None]:
+        """Normalise and validate, returning ``(layout, None)`` or ``(None, reason)``."""
+        try:
+            raw_shape = list(shape)
+            raw_base = list(base_shape)
+            blocks_l = list(blocks)
+            raw_groups = list(groups)
+        except TypeError:
+            return None, "shape, base_shape, blocks and groups must be sequences"
+        shape_t: list[int | SymDim] = []
+        for dim in raw_shape:
+            canonical = canonical_dim(dim)
+            if canonical is None:
+                return None, f"shape extent declined: {dim_decline_reason(dim)}"
+            if isinstance(canonical, int) and canonical < 0:
+                return None, f"negative shape extent {canonical}"
+            if isinstance(canonical, int) and canonical == 0:
+                return None, "zero shape extent is not representable"
+            shape_t.append(canonical)
+        base_t: list[int | SymDim] = []
+        for dim in raw_base:
+            canonical = canonical_dim(dim)
+            if canonical is None:
+                return None, f"base extent declined: {dim_decline_reason(dim)}"
+            if isinstance(canonical, int) and canonical <= 0:
+                return None, f"non-positive base extent {canonical}"
+            base_t.append(canonical)
+        groups_t: list[int] = []
+        for count in raw_groups:
+            if not _is_dim(count) or int(count) < 0:
+                return None, f"invalid group count {count!r}"
+            groups_t.append(int(count))
+        if len(groups_t) != len(shape_t):
+            return None, (
+                f"group count {len(groups_t)} does not match rank {len(shape_t)}"
+            )
         if sum(groups_t) != len(blocks_l):
-            return None
+            return None, (
+                f"groups sum to {sum(groups_t)} blocks, got {len(blocks_l)}"
+            )
 
         # Canonicalise: merge adjacent same-base blocks inside each group, then
         # drop radix-1 blocks. Both steps preserve the index map exactly.
@@ -182,47 +461,88 @@ class Layout:
         for count in groups_t:
             group: list[Block] = []
             for block in blocks_l[position : position + count]:
-                if not _is_dim(block.base) or not _is_dim(block.extent) or block.extent <= 0:
-                    return None
-                if group and group[-1].base == block.base:
-                    group[-1] = Block(block.base, group[-1].extent * block.extent)
+                base_index = getattr(block, "base", None)
+                raw_extent = getattr(block, "extent", None)
+                if not _is_dim(base_index) or int(base_index) < 0:
+                    return None, f"block base {base_index!r} is not a root axis index"
+                extent = canonical_dim(raw_extent)
+                if extent is None:
+                    return None, (
+                        f"block extent declined: {dim_decline_reason(raw_extent)}"
+                    )
+                if isinstance(extent, int) and extent <= 0:
+                    return None, f"non-positive block extent {extent}"
+                if group and group[-1].base == int(base_index):
+                    merged_extent = dim_product([group[-1].extent, extent])
+                    # Both extents canonicalised above, so the product exists.
+                    assert merged_extent is not None
+                    group[-1] = Block(int(base_index), merged_extent)
                 else:
-                    group.append(block)
+                    group.append(Block(int(base_index), extent))
             position += count
-            group = [block for block in group if block.extent != 1]
+            group = [block for block in group if not _is_unit(block.extent)]
             merged_groups.append(len(group))
             merged_blocks.extend(group)
-        if sum(merged_groups) != len(merged_blocks):  # pragma: no cover - by construction
-            return None
 
         # Each group's radix product must equal the current axis extent.
         position = 0
         for extent, count in zip(shape_t, merged_groups):
-            if _product(block.extent for block in merged_blocks[position : position + count]) != extent:
-                return None
+            product = dim_product(
+                block.extent for block in merged_blocks[position : position + count]
+            )
+            if product is None or _mono(product) != _mono(extent):
+                return None, (
+                    f"group radix product {product} does not equal extent {extent}"
+                )
             position += count
 
-        # Every root axis's blocks must be contiguous, in root order, and their
-        # radixes must multiply to its extent. Unit root axes own no blocks.
-        seen: set[int] = set()
-        index = 0
-        while index < len(merged_blocks):
-            base = merged_blocks[index].base
-            if base < 0 or base >= len(base_t) or base in seen:
-                return None
-            run = 1
-            product = merged_blocks[index].extent
-            while index + run < len(merged_blocks) and merged_blocks[index + run].base == base:
-                product *= merged_blocks[index + run].extent
-                run += 1
-            if product != base_t[base]:
-                return None
-            seen.add(base)
-            index += run
+        # Every root axis's blocks must multiply to its extent. Blocks of one
+        # root axis may straddle other root axes (the head-split pattern), so
+        # contiguity is NOT required; the per-axis product is the provable
+        # factorisation fact. Relative order inside one axis is a producer
+        # invariant enforced by Layout.permute's origin check, not decidable
+        # from extents alone. Unit root axes own no blocks (their product,
+        # the empty product 1, must equal the unit extent).
         for base, extent in enumerate(base_t):
-            if (extent > 1) != (base in seen):
-                return None
-        return cls(shape_t, base_t, tuple(merged_blocks), tuple(merged_groups))
+            product = dim_product(
+                block.extent for block in merged_blocks if block.base == base
+            )
+            if product is None or _mono(product) != _mono(extent):
+                return None, (
+                    f"root axis {base} blocks multiply to {product}, "
+                    f"not its extent {extent}"
+                )
+        if any(block.base >= len(base_t) for block in merged_blocks):
+            bad = next(block for block in merged_blocks if block.base >= len(base_t))
+            return None, f"block base {bad.base} out of range for rank {len(base_t)}"
+        layout = cls(
+            tuple(shape_t), tuple(base_t), tuple(merged_blocks), tuple(merged_groups)
+        )
+        return layout, None
+
+    @classmethod
+    def build(
+        cls,
+        shape: Sequence[Any],
+        base_shape: Sequence[Any],
+        blocks: Iterable[Block],
+        groups: Sequence[Any],
+    ) -> "Layout | None":
+        """Normalise and validate a layout, returning ``None`` when invalid."""
+        layout, _reason = cls._build_checked(shape, base_shape, blocks, groups)
+        return layout
+
+    @classmethod
+    def decline_diagnostic(
+        cls,
+        shape: Sequence[Any],
+        base_shape: Sequence[Any],
+        blocks: Iterable[Block],
+        groups: Sequence[Any],
+    ) -> str | None:
+        """Why :meth:`build` declines this value, or ``None`` when it accepts."""
+        _layout, reason = cls._build_checked(shape, base_shape, blocks, groups)
+        return reason
 
     # -- queries ------------------------------------------------------------
 
@@ -243,19 +563,21 @@ class Layout:
         ``permutation()[i]``. A layout with unit root axes, a merge, a split, or
         a rank change returns ``None``.
         """
-        if any(extent <= 1 for extent in self.base_shape):
+        if any(isinstance(dim, int) and dim <= 1 for dim in self.base_shape):
             return None
         if len(self.blocks) != len(self.base_shape) or len(self.groups) != len(self.shape):
             return None
         position = 0
         permutation: list[int] = []
         for count in self.groups:
-            if count != 1:
+            if count != 1 or position >= len(self.blocks):
                 return None
             block = self.blocks[position]
-            if block.extent != self.base_shape[block.base]:
+            if not _is_dim(block.base) or block.base >= len(self.base_shape):
                 return None
-            permutation.append(block.base)
+            if _mono(block.extent) != _mono(self.base_shape[block.base]):
+                return None
+            permutation.append(int(block.base))
             position += 1
         if sorted(permutation) != list(range(len(self.base_shape))):
             return None
@@ -278,6 +600,8 @@ class Layout:
         blocks relative to each other (for example a reshape that split the
         axis and a later transpose of the resulting halves): the block
         extents alone cannot distinguish that map from the unpermuted one.
+        Moving a whole split axis across other axes -- straddling them with
+        its parts in their original relative order -- is representable.
         """
         rank = len(self.shape)
         if len(dims) != rank:
@@ -296,7 +620,7 @@ class Layout:
         blocks: list[Block] = []
         origin: list[int] = []
         groups: list[int] = []
-        shape: list[int] = []
+        shape: list[Any] = []
         for position in positions:
             start = starts[position]
             blocks.extend(self.blocks[start : start + self.groups[position]])
@@ -345,12 +669,13 @@ class Layout:
         """Remove a unit axis (PyTorch ``squeeze`` semantics).
 
         ``dim=None`` removes every unit axis. A named dimension that is not a
-        unit is a no-op in PyTorch, so it returns the unchanged layout rather
-        than ``None``; an out-of-range dimension is rejected.
+        provable unit is a no-op in PyTorch, so it returns the unchanged layout
+        rather than ``None``; an out-of-range dimension is rejected. A symbolic
+        extent is never a provable unit, so it is kept.
         """
         rank = len(self.shape)
         if dim is None:
-            keep = [index for index, extent in enumerate(self.shape) if extent != 1]
+            keep = [index for index, extent in enumerate(self.shape) if not _is_unit(extent)]
         else:
             if not _is_dim(dim):
                 return None
@@ -358,7 +683,7 @@ class Layout:
             if value < -rank or value >= rank:
                 return None
             position = value % rank
-            if self.shape[position] != 1:
+            if not _is_unit(self.shape[position]):
                 return self
             keep = [index for index in range(rank) if index != position]
         shape = tuple(self.shape[index] for index in keep)
@@ -382,7 +707,9 @@ class Layout:
         end %= rank
         if start > end:
             return None
-        merged = _product(self.shape[start : end + 1])
+        merged = dim_product(self.shape[start : end + 1])
+        if merged is None:
+            return None
         shape = self.shape[:start] + (merged,) + self.shape[end + 1 :]
         groups = (
             self.groups[:start]
@@ -400,47 +727,73 @@ class Layout:
         if value < -rank or value >= rank:
             return None
         position = value % rank
-        resolved: list[int] = []
+        resolved: list[int | SymDim] = []
         for size in sizes:
-            if not _is_dim(size) or int(size) < 0:
+            canonical = canonical_dim(size)
+            if canonical is None or (isinstance(canonical, int) and canonical <= 0):
                 return None
-            resolved.append(int(size))
-        if _product(resolved) != self.shape[position]:
+            resolved.append(canonical)
+        if _mono(dim_product(resolved)) != _mono(self.shape[position]):
             return None
         starts = self._group_starts()
         start = starts[position]
         count = self.groups[position]
         blocks = list(self.blocks)
         pieces: list[int] = []
-        if count <= 1:
-            if count == 0:
-                # A zero-block (unit) group's extents multiply to one, so every
-                # requested size is already one; kept as a defensive guard.
-                if any(size != 1 for size in resolved):  # pragma: no cover
-                    return None
-                pieces = [0] * len(resolved)
-            else:
-                block = self.blocks[start]
-                replacement = [Block(block.base, size) for size in resolved if size > 1]
-                blocks[start : start + 1] = replacement
-                pieces = [1 if size > 1 else 0 for size in resolved]
+        if count == 0:
+            # A zero-block (unit) group's extents multiply to one, so every
+            # requested size is already one; kept as a defensive guard.
+            if any(not _is_unit(size) for size in resolved):
+                return None
+            pieces = [0] * len(resolved)
         else:
-            index = start
+            # Factor refinement (MKT-1383): walk the group's blocks once,
+            # splitting a block exactly when a piece boundary falls inside
+            # it. Every split is an exact monomial division, so the pieces
+            # record their factorisation of each block (``768 = 12 * 64``
+            # inside a multi-block group, ``B*S`` spanning two blocks, ...).
+            # A piece that neither divides nor is divided by the remaining
+            # block tail is unprovable and declines.
             end = start + count
+            index = start
+            remaining = canonical_dim(self.blocks[index].extent)
+            if remaining is None:
+                return None
+            refined: list[Block] = []
             for size in resolved:
-                if size == 1:
+                if _is_unit(size):
                     pieces.append(0)
                     continue
-                piece_start = index
-                product = 1
-                while index < end and product < size:
-                    product *= self.blocks[index].extent
-                    index += 1
-                if product != size:
-                    return None
-                pieces.append(index - piece_start)
-            if index != end:  # pragma: no cover - sizes multiply to the extent
+                need: int | SymDim = size
+                piece_blocks = 0
+                while not _is_unit(need):
+                    if index >= end:
+                        return None
+                    whole = exact_divide(need, remaining)
+                    if whole is not None:
+                        refined.append(Block(self.blocks[index].base, remaining))
+                        piece_blocks += 1
+                        need = whole
+                        index += 1
+                        if index < end:
+                            next_remaining = canonical_dim(self.blocks[index].extent)
+                            if next_remaining is None:
+                                return None
+                            remaining = next_remaining
+                        else:
+                            remaining = 1
+                        continue
+                    rest = exact_divide(remaining, need)
+                    if rest is None:
+                        return None
+                    refined.append(Block(self.blocks[index].base, need))
+                    piece_blocks += 1
+                    remaining = rest
+                    need = 1
+                pieces.append(piece_blocks)
+            if index != end or not _is_unit(remaining):
                 return None
+            blocks[start:end] = refined
         groups = self.groups[:position] + tuple(pieces) + self.groups[position + 1 :]
         return Layout.build(
             self.shape[:position] + tuple(resolved) + self.shape[position + 1 :],
@@ -451,36 +804,40 @@ class Layout:
 
     def reshape(self, target: Sequence[Any]) -> "Layout | None":
         """Regroup axes row-major into ``target`` (PyTorch ``reshape``)."""
-        total = _product(self.shape)
-        resolved: list[int] = []
+        total = dim_product(self.shape)
+        if total is None:
+            return None
+        resolved: list[int | SymDim] = []
         inferred: int | None = None
-        known = 1
+        known_dims: list[int | SymDim] = []
         for dim in target:
-            if not _is_dim(dim):
-                return None
-            value = int(dim)
-            if value == -1:
+            if _is_dim(dim) and int(dim) == -1:
                 if inferred is not None:
                     return None
                 inferred = len(resolved)
                 resolved.append(-1)
                 continue
-            if value < 0:
+            canonical = canonical_dim(dim)
+            if canonical is None or (isinstance(canonical, int) and canonical < 0):
                 return None
-            known *= value
-            resolved.append(value)
+            known_dims.append(canonical)
+            resolved.append(canonical)
+        known = dim_product(known_dims)
+        if known is None:
+            return None
         if inferred is None:
-            if known != total:
+            if _mono(known) != _mono(total):
                 return None
         else:
-            if known == 0 or total % known != 0:
+            quotient = exact_divide(total, known)
+            if quotient is None:
                 return None
-            resolved[inferred] = total // known
+            resolved[inferred] = quotient
         if not self.shape:
             groups = (0,) * len(resolved)
             return Layout.build(resolved, self.base_shape, self.blocks, groups)
         flattened = self.flatten(0, len(self.shape) - 1)
-        if flattened is None:  # pragma: no cover - flatten always succeeds on C
+        if flattened is None:
             return None
         return flattened.unflatten(0, resolved)
 
@@ -489,9 +846,9 @@ class Layout:
     def to_attrs(self) -> tuple[Any, ...]:
         """Encode as an e-node attribute tuple (hashable, FFI-stable)."""
         return (
-            tuple(self.shape),
-            tuple(self.base_shape),
-            tuple((block.base, block.extent) for block in self.blocks),
+            tuple(_dim_to_attr(dim) for dim in self.shape),
+            tuple(_dim_to_attr(dim) for dim in self.base_shape),
+            tuple((block.base, _dim_to_attr(block.extent)) for block in self.blocks),
             tuple(self.groups),
         )
 
@@ -503,31 +860,30 @@ class Layout:
         raw_shape, raw_base, raw_blocks, raw_groups = attrs
         if not isinstance(raw_shape, (tuple, list)) or not isinstance(raw_base, (tuple, list)):
             return None
-        if not isinstance(raw_blocks, (tuple, list)) or not isinstance(raw_groups, (tuple, list)):
+        if not isinstance(raw_blocks, (tuple, list)):
             return None
-        shape: list[int] = []
-        base: list[int] = []
         blocks: list[Block] = []
-        groups: list[int] = []
-        for value in raw_shape:
-            if not _is_dim(value):
-                return None
-            shape.append(int(value))
-        for value in raw_base:
-            if not _is_dim(value):
-                return None
-            base.append(int(value))
         for entry in raw_blocks:
             if not isinstance(entry, (tuple, list)) or len(entry) != 2:
                 return None
-            if not all(_is_dim(value) for value in entry):
+            base_value, extent_value = entry
+            if not _is_dim(base_value):
                 return None
-            blocks.append(Block(int(entry[0]), int(entry[1])))
-        for value in raw_groups:
-            if not _is_dim(value):
+            extent = canonical_dim(extent_value)
+            if extent is None:
                 return None
-            groups.append(int(value))
-        return cls.build(shape, base, blocks, groups)
+            blocks.append(Block(int(base_value), extent))
+        return cls.build(raw_shape, raw_base, blocks, raw_groups)
 
 
-__all__ = ["Block", "Layout", "concrete_shape"]
+__all__ = [
+    "Block",
+    "Layout",
+    "SymDim",
+    "canonical_dim",
+    "concrete_shape",
+    "dim_decline_reason",
+    "dim_product",
+    "exact_divide",
+    "symbolic_shape",
+]

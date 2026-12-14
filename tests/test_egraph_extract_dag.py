@@ -12,16 +12,15 @@ behaviour of the size gate and of the solver's budget mechanism on a 32-layer
 Transformer-shaped island.
 
 No test here asserts on a measured duration (MKT-217): a single-shot pass/fail
-against a real clock is banned. The budget mechanism is exercised through its
-deterministic semantics instead — a zero budget, and fake or step clocks — so a
-budget-exhausted branch is reached by construction, never by timing.
+against a real clock is banned. The budget mechanism itself is a work-unit
+count (MKT-1393) — expansions, never time — so a budget-exhausted branch is
+reached by construction (a zero or one expansion budget), never by timing.
 """
 
 from __future__ import annotations
 
 import itertools
 import random
-import time
 from typing import Any, Callable
 
 import pytest
@@ -30,6 +29,7 @@ import torch
 from markat.egraph import _rs_bridge
 from markat.egraph.core import ClassMeta, EGraph, ENode
 from markat.egraph.extract import (
+    MAX_EXACT_EXPANSIONS,
     MAX_EXACT_NODES,
     Island,
     _Node,
@@ -306,7 +306,7 @@ def test_tree_extraction_double_counts_a_shared_projection() -> None:
     }
 
     entries, solution = extract_best_with_stats(
-        eg, _fanout_costs, roots=[root], budget_seconds=1.0
+        eg, _fanout_costs, roots=[root]
     )
     assert solution.mode == "exact"
     assert solution.exact is True
@@ -323,7 +323,7 @@ def test_shared_e_class_is_costed_once() -> None:
     eg = EGraph()
     root, shared, consumers = _fanout_graph(eg, 10)
     entries, solution = extract_best_with_stats(
-        eg, _fanout_costs, roots=[root], budget_seconds=1.0
+        eg, _fanout_costs, roots=[root]
     )
 
     emitted = sum(_fanout_costs(enode, eg) for _, enode in entries.values())
@@ -369,7 +369,7 @@ def test_nested_root_is_shared_and_solved_as_a_dag(engine: str) -> None:
     }
 
     entries, solution = extract_best_with_stats(
-        eg, _nested_root_costs, roots=[a, s], budget_seconds=1.0
+        eg, _nested_root_costs, roots=[a, s]
     )
     assert solution.mode != "tree"
     assert solution.exact is True
@@ -396,13 +396,13 @@ def test_engine_extract_best_method_threads_an_explicit_budget(engine: str) -> N
     a, s = _nested_root_graph(eg)
 
     generous = eg.extract_best(
-        _nested_root_costs, roots=[a, s], budget_seconds=1.0
+        _nested_root_costs, roots=[a, s]
     )
     assert generous[eg.find(a)][0] == 3.0
     assert generous[eg.find(a)][1].op == "inner"
 
     starved_solution = solve_island(
-        build_island(eg, _nested_root_costs, [a, s]), budget_seconds=0.0
+        build_island(eg, _nested_root_costs, [a, s]), max_expansions=0
     )
     assert starved_solution.mode == "greedy"
     assert starved_solution.exact is False
@@ -417,7 +417,7 @@ def test_diamond_is_globally_minimal_and_proved_by_exhaustion(engine: str) -> No
     assert oracle == 12.0
 
     entries, solution = extract_best_with_stats(
-        eg, _diamond_costs, roots=[root], budget_seconds=1.0
+        eg, _diamond_costs, roots=[root]
     )
     assert solution.mode == "exact" and solution.exact is True
     assert solution.total == oracle
@@ -435,15 +435,14 @@ def test_diamond_is_globally_minimal_and_proved_by_exhaustion(engine: str) -> No
     assert _selected_artifact_cost(eg, tree_selection, root, _diamond_costs) == 13.0
 
 
-def test_cost_attractive_cycle_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cost_attractive_cycle_is_rejected() -> None:
     """A 1 + 1 + 1 cycle beats every acyclic option and must be rejected.
 
-    The default ``solve_island`` budget reads the real process clock, and a
-    mis-calibrated host clock inflated that reading by up to 19.7x, exhausting
-    the 20 ms budget and demoting this island to greedy on CI (MKT-217). The
-    budget is now consumed through a step clock, so the exact search can never
-    be starved by host speed, and the outcome itself — selection, cost, and
-    expansion count — is pinned as the regression contract.
+    The budget is an expansion count (MKT-1393), so the exact search can
+    never be starved by host speed, scheduler ticks, or clock granularity —
+    the failure that once demoted this island to greedy on CI (MKT-217) —
+    and the outcome itself — selection, cost, and expansion count — is
+    pinned as the regression contract.
     """
     island = _island_from_nodes(
         4,
@@ -462,18 +461,8 @@ def test_cost_attractive_cycle_is_rejected(monkeypatch: pytest.MonkeyPatch) -> N
     # one loop plus the other class's leaf: 1 + 10 + 1 = 12.
     assert oracle == 12.0
 
-    import markat.egraph.extract as extract_module
+    solution = solve_island(island)
 
-    calls = [0]
-
-    def step_clock() -> float:
-        calls[0] += 1
-        return calls[0] * 0.001
-
-    monkeypatch.setattr(extract_module.time, "process_time", step_clock)
-    solution = solve_island(island, budget_seconds=1.0)
-
-    assert calls[0] > 0, "the solver must consult its budget clock"
     assert solution.mode == "exact"
     assert solution.exact is True
     assert solution.total == oracle
@@ -490,7 +479,7 @@ def test_exact_solver_matches_exhaustive_oracle(seed: int) -> None:
     """Random small islands: the exact cost equals brute force over all selections."""
     island = _random_island(seed)
     oracle = _brute_force_cost(island)
-    solution = _solve_single(island, 1.0, 10**6)
+    solution = _solve_single(island, 10**6, MAX_EXACT_EXPANSIONS)
     assert solution.exact is True
     assert solution.mode in ("tree", "exact")
     assert solution.total == pytest.approx(oracle, abs=1e-12)
@@ -526,7 +515,9 @@ def _random_island(seed: int) -> Island:
 
 
 def _rust_solve(
-    island: Island, budget: float, max_exact_nodes: int
+    island: Island,
+    max_exact_nodes: int,
+    max_expansions: int = MAX_EXACT_EXPANSIONS,
 ) -> tuple[list[int | None], str, bool, float, float, float]:
     """Run the native solver directly on an island built by the reference."""
     module = _rs_bridge._rs
@@ -539,7 +530,7 @@ def _rust_solve(
         [list(node.refs) for node in island.nodes],
         list(island.roots),
         max_exact_nodes,
-        budget,
+        max_expansions,
     )
 
 
@@ -548,14 +539,14 @@ def test_random_cyclic_islands_agree_across_engines(seed: int) -> None:
     """Fuzz cycles, self-loops, and duplicate refs; both engines prove the oracle."""
     island = _random_island(seed)
     oracle = _brute_force_cost(island)
-    reference = solve_island(island, budget_seconds=1.0, max_exact_nodes=10**6)
+    reference = solve_island(island, max_exact_nodes=10**6)
     assert reference.exact is True
     assert reference.total == pytest.approx(oracle, abs=1e-12)
     assert reference.bound <= reference.total + 1e-12
     if not HAVE_RS:
         return
     selection, mode, exact, total, bound, greedy_total = _rust_solve(
-        island, 1.0, 10**6
+        island, 10**6
     )
     assert tuple(selection) == reference.selection
     assert mode == reference.mode
@@ -569,10 +560,10 @@ def test_random_cyclic_islands_agree_across_engines(seed: int) -> None:
 def test_random_islands_agree_on_the_greedy_fallback(seed: int) -> None:
     """The native greedy evaluates exactly the reference's two rounds."""
     island = _random_island(seed)
-    reference = solve_island(island, budget_seconds=1.0, max_exact_nodes=0)
+    reference = solve_island(island, max_exact_nodes=0)
     if not HAVE_RS:
         return
-    selection, mode, exact, total, bound, greedy_total = _rust_solve(island, 1.0, 0)
+    selection, mode, exact, total, bound, greedy_total = _rust_solve(island, 0)
     assert tuple(selection) == reference.selection
     assert mode == reference.mode
     assert exact is reference.exact
@@ -595,7 +586,7 @@ def test_greedy_fallback_is_deterministic_and_reports_its_gap() -> None:
         ],
         (3,),
     )
-    exact = solve_island(island, budget_seconds=1.0)
+    exact = solve_island(island)
     assert exact.mode == "exact"
     assert exact.total == 11.0
     assert exact.greedy_total == 12.0
@@ -632,20 +623,70 @@ def test_greedy_cycle_refusal_keeps_the_tree_selection() -> None:
     solution = solve_island(island, max_exact_nodes=0)
     assert solution.mode == "greedy"
     assert solution.total == solution.greedy_total == 21.0
-    exact = solve_island(island, budget_seconds=1.0)
+    exact = solve_island(island)
     assert exact.total == 12.0
     assert exact.total < solution.total
 
 
 def test_budget_exhaustion_falls_back_to_greedy() -> None:
-    """A zero CPU budget forces the fallback without waiting for the clock."""
+    """A zero expansion budget forces the fallback without any search."""
     eg = EGraph()
     root = _chained_transformer_graph(eg, layers=32, fanout=3)
     island = build_island(eg, _layer_costs, [root])
     assert len(island.nodes) <= MAX_EXACT_NODES
-    exhausted = solve_island(island, budget_seconds=0.0)
+    exhausted = solve_island(island, max_expansions=0)
     assert exhausted.mode == "greedy"
     assert exhausted.exact is False
+
+
+def test_expansion_budget_switches_selection_deterministically() -> None:
+    """MKT-1393: the fallback switch is a work-unit budget, never a clock.
+
+    The same island must select the greedy incumbent under a zero expansion
+    budget and the proved optimum under the product budget, with the
+    root-only budget in between still falling back. Every seeded knob here
+    is an expansion count, so the selections cannot flip with host speed,
+    scheduler ticks, or co-scheduled load — the wall-clock budget this
+    replaces let a loaded Windows CI host demote the chunk-projection
+    island to greedy and keep the ``chunk`` node (PR #339 run).
+    """
+    island = _island_from_nodes(
+        4,
+        [
+            (0, 0.0, ()),
+            (1, 1.0, (2,)),
+            (1, 10.0, (0,)),
+            (2, 1.0, (1,)),
+            (2, 10.0, (0,)),
+            (3, 1.0, (1, 2)),
+        ],
+        (3,),
+    )
+
+    starved = solve_island(island, max_expansions=0)
+    assert starved.mode == "greedy"
+    assert starved.exact is False
+    assert starved.selection == (0, 2, 4, 5)
+    assert starved.total == 21.0
+    assert starved.expansions == 1
+
+    root_only = solve_island(island, max_expansions=1)
+    assert root_only.mode == "greedy"
+    assert root_only.exact is False
+    assert root_only.selection == starved.selection
+    assert root_only.expansions == 2
+
+    exact = solve_island(island, max_expansions=MAX_EXACT_EXPANSIONS)
+    assert exact.mode == "exact"
+    assert exact.exact is True
+    assert exact.selection == (0, 1, 4, 5)
+    assert exact.total == 12.0
+    assert exact.selection != starved.selection
+
+    repeated = solve_island(island)
+    assert repeated.selection == exact.selection
+    assert repeated.mode == exact.mode
+    assert repeated.expansions == exact.expansions
 
 
 # ---------------------------------------------------------------------------
@@ -685,7 +726,7 @@ def test_five_hundred_candidate_nodes_solve_exactly() -> None:
     island = build_island(eg, _indexed_diamond_costs, roots)
     assert len(island.nodes) == 496
     assert len(island.nodes) <= MAX_EXACT_NODES
-    solution = solve_island(island, budget_seconds=1.0)
+    solution = solve_island(island)
     assert solution.mode == "exact"
     assert solution.exact is True
     assert solution.total == 62.0 * 12.0
@@ -699,7 +740,7 @@ def test_single_connected_component_above_the_size_gate_uses_greedy() -> None:
     assert len(island.nodes) == 502
     assert len(_components(island)) == 1
 
-    solution = solve_island(island, budget_seconds=1.0)
+    solution = solve_island(island)
     assert solution.mode == "greedy"
     assert solution.exact is False
     assert solution.total == solution.greedy_total
@@ -731,12 +772,12 @@ def test_chained_islands_under_five_hundred_nodes_solve_exact(
 
     if engine == "rust":
         selection, mode, exact, total, bound, greedy_total = _rust_solve(
-            island, 1.0, MAX_EXACT_NODES
+            island, MAX_EXACT_NODES
         )
-        ref = solve_island(island, budget_seconds=1.0)
+        ref = solve_island(island)
         assert tuple(selection) == ref.selection
     else:
-        solution = solve_island(island, budget_seconds=1.0)
+        solution = solve_island(island)
         mode = solution.mode
         exact = solution.exact
         total = solution.total
@@ -755,88 +796,68 @@ def test_chained_islands_under_five_hundred_nodes_solve_exact(
         assert solution.expansions == 1
 
 
-_fake_clock_origin = [0.0]
-
-
 @pytest.mark.parametrize("engine", ENGINE_NAMES)
 def test_fano_island_with_exhausted_budget_reports_greedy_not_exact(engine: str) -> None:
-    """A budget-exhausted search takes the timed-out branch: greedy, exact=False.
+    """A budget-exhausted search takes the capped branch: greedy, exact=False.
 
     The Fano-plane island's Lagrangian relaxation is non-integral, so the root
-    bound cannot close it and the search must branch. With a budget of 1e-9 s
-    the check after the root relaxation fires at the second expansion — this
-    pins the timed-out branch deterministically on every OS and host speed.
+    bound cannot close it and the search must branch. With an expansion
+    budget of one, the cap fires at the second expansion — this pins the
+    exhausted-budget branch deterministically on every OS and host speed
+    (MKT-1393: the budget counts expansions, never time).
     """
-    import time as time_module
+    eg = _engine(engine)
+    triples = [
+        (0, 1, 3),
+        (1, 2, 4),
+        (2, 3, 5),
+        (3, 4, 6),
+        (4, 5, 0),
+        (5, 6, 1),
+        (6, 0, 2),
+    ]
+    fac_cost = 10.0 + 1.0 / 3.0
+    nodes: list[tuple[int, float, tuple[int, ...]]] = [(0, 0.0, ())]
+    next_cls = 1
+    prev_root = 0
+    for _stage in range(2):
+        facs = []
+        for _ in range(7):
+            facs.append(next_cls)
+            nodes.append((next_cls, fac_cost, (prev_root,)))
+            next_cls += 1
+        elems = []
+        for elem_idx in range(7):
+            cls_e = next_cls
+            next_cls += 1
+            for t_idx, triple in enumerate(triples):
+                if elem_idx in triple:
+                    nodes.append((cls_e, 0.1, (facs[t_idx],)))
+            elems.append(cls_e)
+        cur = elems[0]
+        for el in elems[1:]:
+            comb = next_cls
+            next_cls += 1
+            nodes.append((comb, 0.5, (cur, el)))
+            cur = comb
+        prev_root = cur
+    island = _island_from_nodes(next_cls, nodes, (prev_root,))
 
-    import markat.egraph.extract as extract_module
-
-    real_clock = time_module.perf_counter
-    monkey = pytest.MonkeyPatch()
-    monkey.setattr(
-        extract_module.time,
-        "process_time",
-        lambda: (real_clock() - _fano_clock_origin[0]) * 100.0,
-    )
-    try:
-        eg = _engine(engine)
-        triples = [
-            (0, 1, 3),
-            (1, 2, 4),
-            (2, 3, 5),
-            (3, 4, 6),
-            (4, 5, 0),
-            (5, 6, 1),
-            (6, 0, 2),
-        ]
-        fac_cost = 10.0 + 1.0 / 3.0
-        nodes: list[tuple[int, float, tuple[int, ...]]] = [(0, 0.0, ())]
-        next_cls = 1
-        prev_root = 0
-        for _stage in range(2):
-            facs = []
-            for _ in range(7):
-                facs.append(next_cls)
-                nodes.append((next_cls, fac_cost, (prev_root,)))
-                next_cls += 1
-            elems = []
-            for elem_idx in range(7):
-                cls_e = next_cls
-                next_cls += 1
-                for t_idx, triple in enumerate(triples):
-                    if elem_idx in triple:
-                        nodes.append((cls_e, 0.1, (facs[t_idx],)))
-                elems.append(cls_e)
-            cur = elems[0]
-            for el in elems[1:]:
-                comb = next_cls
-                next_cls += 1
-                nodes.append((comb, 0.5, (cur, el)))
-                cur = comb
-            prev_root = cur
-        island = _island_from_nodes(next_cls, nodes, (prev_root,))
-
-        _fano_clock_origin[0] = real_clock()
-        if engine == "rust":
-            _selection, mode, exact, total, _bound, _greedy = _rust_solve(
-                island, 1e-9, MAX_EXACT_NODES
-            )
-        else:
-            solution = solve_island(island, budget_seconds=1e-9)
-            mode, exact, total = (
-                solution.mode,
-                solution.exact,
-                solution.total,
-            )
-        assert mode == "greedy"
-        assert exact is False
-        # The greedy fallback is bounded by the tree artifact: never worse.
-        assert total <= 2.0 * (7.0 * fac_cost + 7.0 * 0.1 + 6.0 * 0.5) + 1e-9
-    finally:
-        monkey.undo()
-
-
-_fano_clock_origin = [0.0]
+    if engine == "rust":
+        _selection, mode, exact, total, _bound, _greedy = _rust_solve(
+            island, MAX_EXACT_NODES, 1
+        )
+    else:
+        solution = solve_island(island, max_expansions=1)
+        mode, exact, total = (
+            solution.mode,
+            solution.exact,
+            solution.total,
+        )
+    assert mode == "greedy"
+    assert exact is False
+    # The greedy fallback is bounded by the tree artifact: never worse.
+    assert total <= 2.0 * (7.0 * fac_cost + 7.0 * 0.1 + 6.0 * 0.5) + 1e-9
 
 
 @pytest.mark.parametrize("engine", ENGINE_NAMES)
@@ -856,7 +877,7 @@ def test_disjoint_chained_or_branches_solve_exact_via_lagrangian_bound(
     assert len(island.nodes) <= MAX_EXACT_NODES
     expected = 1.0 + 10.0 * (1000.0 + 3.0 * 10.0 + 2.0 * 1.0)
 
-    ref = solve_island(island, budget_seconds=1.0)
+    ref = solve_island(island)
     assert ref.mode == "exact"
     assert ref.exact is True
     assert ref.total == pytest.approx(expected, abs=1e-12)
@@ -864,7 +885,7 @@ def test_disjoint_chained_or_branches_solve_exact_via_lagrangian_bound(
 
     if engine == "rust":
         selection, mode, exact, total, bound, _ = _rust_solve(
-            island, 1.0, MAX_EXACT_NODES
+            island, MAX_EXACT_NODES
         )
         assert tuple(selection) == ref.selection
         assert mode == "exact"
@@ -913,7 +934,7 @@ def test_partial_sharing_chained_island_redistributes_multipliers(
     assert len(island.nodes) == 242
     expected = 12.0 * (1000.0 + 3.0 * 10.0 + 2.0 * 5.0 + 4.0 * 1.0)
 
-    ref = solve_island(island, budget_seconds=1.0)
+    ref = solve_island(island)
     assert ref.mode == "exact"
     assert ref.exact is True
     assert ref.total == pytest.approx(expected, abs=1e-12)
@@ -921,7 +942,7 @@ def test_partial_sharing_chained_island_redistributes_multipliers(
 
     if engine == "rust":
         selection, mode, exact, total, bound, _ = _rust_solve(
-            island, 1.0, MAX_EXACT_NODES
+            island, MAX_EXACT_NODES
         )
         assert tuple(selection) == ref.selection
         assert mode == "exact"
@@ -979,7 +1000,7 @@ def test_fano_steiner_integrality_gap_island_and_boundary_costs(
     # expansions / 0.07-0.11 s on a fast host; the generous budget keeps the
     # exactness assertion stable on the slowest CI cores without asserting
     # anything about time).
-    ref = solve_island(island, budget_seconds=4.0)
+    ref = solve_island(island)
     assert ref.mode == "exact"
     assert ref.exact is True
     assert ref.total == pytest.approx(expected, abs=1e-11)
@@ -987,7 +1008,7 @@ def test_fano_steiner_integrality_gap_island_and_boundary_costs(
 
     if engine == "rust":
         selection, mode, exact, total, bound, _ = _rust_solve(
-            island, 1.0, MAX_EXACT_NODES
+            island, MAX_EXACT_NODES
         )
         assert tuple(selection) == ref.selection
         assert mode == "exact"
@@ -1009,11 +1030,11 @@ def test_fano_steiner_integrality_gap_island_and_boundary_costs(
         ],
         (4,),
     )
-    sol_b = solve_island(boundary, budget_seconds=1.0)
+    sol_b = solve_island(boundary)
     assert sol_b.exact is True
     assert sol_b.total == 6.0
     sel_b, best_b, exact_b, _, _ = _branch_and_bound(
-        boundary, [0, None, 0, 2, 3], 10.0, time.process_time() + 1.0, 100
+        boundary, [0, None, 0, 2, 3], 10.0, 100
     )
     assert exact_b is True
     assert best_b == 6.0
@@ -1030,7 +1051,7 @@ def test_fano_steiner_integrality_gap_island_and_boundary_costs(
         (2,),
     )
     sel_inf, best_inf, exact_inf, _, bound_inf = _branch_and_bound(
-        inf_req, [0, 1, 2], float("inf"), time.process_time() + 1.0, 100
+        inf_req, [0, 1, 2], float("inf"), 100
     )
     assert exact_inf is True
     assert best_inf == float("inf")
@@ -1094,7 +1115,7 @@ def test_thirty_two_layer_island_above_the_size_gate_is_deterministically_greedy
     assert len(island.nodes) > MAX_EXACT_NODES
     expected = 32.0 * (1000.0 + 5.0 * 10.0 + 4.0 * 1.0)
 
-    entries = eg.extract_best(_layer_costs, roots=[root], budget_seconds=1.0)
+    entries = eg.extract_best(_layer_costs, roots=[root])
     assert _selected_artifact_cost(eg, entries, root, _layer_costs) == pytest.approx(
         expected, abs=1e-9
     )
@@ -1104,7 +1125,7 @@ def test_thirty_two_layer_island_above_the_size_gate_is_deterministically_greedy
     assert sum(1 for _, enode in entries.values() if enode.op.startswith("reuse")) == 160
     assert sum(1 for _, enode in entries.values() if enode.op.startswith("dup")) == 0
 
-    solution = solve_island(island, budget_seconds=1.0)
+    solution = solve_island(island)
     assert solution.mode == "greedy"
     assert solution.exact is False
     assert solution.total == expected
@@ -1126,7 +1147,7 @@ def test_default_roots_tolerate_a_rank_increasing_edge() -> None:
         eg.find(cid) for cid in (x, deeper, shallow, root)
     }
     assert [island.class_ids[r] for r in island.roots] == [eg.find(root)]
-    entries, solution = extract_best_with_stats(eg, lambda enode, graph: 1.0, budget_seconds=1.0)
+    entries, solution = extract_best_with_stats(eg, lambda enode, graph: 1.0)
     assert eg.find(root) in entries
     assert solution.total > 0.0
 
@@ -1148,7 +1169,7 @@ def test_explicit_roots_drop_merged_away_ids() -> None:
 def test_island_with_an_unconnected_empty_class() -> None:
     """A class with no candidate e-node is priced at infinity, never selected."""
     island = _island_from_nodes(3, [(0, 1.0, ()), (2, 2.0, (0,))], (2,))
-    solution = solve_island(island, budget_seconds=1.0)
+    solution = solve_island(island)
     assert solution.selection == (0, None, 1)
     assert solution.total == 3.0
 
@@ -1174,7 +1195,7 @@ def test_nested_roots_annotate_once() -> None:
         eg.find(root),
         eg.find(other),
     ]
-    entries, solution = extract_best_with_stats(eg, cost, budget_seconds=1.0)
+    entries, solution = extract_best_with_stats(eg, cost)
     # The roots' closures overlap, so the shared inner class is paid once.
     assert solution.total == 2.0
     assert entries[eg.find(root)][0] == 2.0
@@ -1187,13 +1208,12 @@ def test_expansion_cap_marks_the_result_inexact() -> None:
     island = build_island(eg, _fanout_costs, [root])
     tree_selection, _ = _tree_extract(island)
     incumbent, total = _greedy(island, tree_selection)
-    import time as _time
 
     # With Lagrangian relaxation, the 10-way fanout closes at expansion 1; a
     # zero expansion cap forces immediate fallback, and a suboptimal-incumbent
     # island with max_expansions=1 stops at expansion 2.
     closed_sel, closed_best, closed_exact, closed_exp, _ = _branch_and_bound(
-        island, incumbent, total, _time.process_time() + 1.0, 1
+        island, incumbent, total, 1
     )
     assert closed_sel is not None
     assert closed_exact is True
@@ -1215,7 +1235,7 @@ def test_expansion_cap_marks_the_result_inexact() -> None:
     gap_tree, _ = _tree_extract(gap_island)
     gap_inc, gap_tot = _greedy(gap_island, gap_tree)
     selection, best, exact, expansions, bound = _branch_and_bound(
-        gap_island, gap_inc, gap_tot, _time.process_time() + 1.0, 1
+        gap_island, gap_inc, gap_tot, 1
     )
     assert selection is None
     assert exact is False
@@ -1259,10 +1279,10 @@ def test_root_without_a_candidate_contributes_nothing(engine: str) -> None:
     island = _island_from_nodes(2, [(0, 1.0, ())], (1,))
     if engine == "rust":
         selection, mode, exact, total, bound, greedy_total = _rust_solve(
-            island, 0.02, MAX_EXACT_NODES
+            island, MAX_EXACT_NODES
         )
     else:
-        solution = solve_island(island, budget_seconds=1.0)
+        solution = solve_island(island)
         selection, mode, exact, total, bound, greedy_total = (
             list(solution.selection),
             solution.mode,
@@ -1299,7 +1319,7 @@ def test_components_aggregate_modes() -> None:
         ],
         (1, 7),
     )
-    solution = solve_island(island, budget_seconds=1.0)
+    solution = solve_island(island)
     assert solution.mode == "exact"
     assert solution.exact is True
     assert solution.total == 3.0 + 12.0
@@ -1313,15 +1333,15 @@ def test_components_aggregate_modes() -> None:
 def test_extract_best_without_stats_matches_the_stats_call() -> None:
     eg = EGraph()
     root, _, _ = _fanout_graph(eg, 10)
-    plain = extract_best(eg, _fanout_costs, roots=[root], budget_seconds=1.0)
+    plain = extract_best(eg, _fanout_costs, roots=[root])
     detailed, solution = extract_best_with_stats(
-        eg, _fanout_costs, roots=[root], budget_seconds=1.0
+        eg, _fanout_costs, roots=[root]
     )
     assert {key: value[1].op for key, value in plain.items()} == {
         key: value[1].op for key, value in detailed.items()
     }
     assert solution.total == 119.0
-    assert extract_best(EGraph(), _fanout_costs, budget_seconds=1.0) == {}
+    assert extract_best(EGraph(), _fanout_costs) == {}
 
 
 def test_annotation_covers_full_cost_blocks() -> None:
@@ -1329,7 +1349,7 @@ def test_annotation_covers_full_cost_blocks() -> None:
     eg = EGraph()
     root = _chained_transformer_graph(eg, layers=32, fanout=5)
     entries, solution = extract_best_with_stats(
-        eg, _layer_costs, roots=[root], budget_seconds=1.0
+        eg, _layer_costs, roots=[root]
     )
     assert solution.mode == "greedy"
     assert solution.total == 32.0 * (1000.0 + 5.0 * 10.0 + 4.0 * 1.0)
@@ -1343,7 +1363,7 @@ def test_tree_island_keeps_the_reference_result() -> None:
     inner = eg.add(ENode("a", (leaf,)), _meta())
     root = eg.add(ENode("b", (inner,)), _meta())
     entries, solution = extract_best_with_stats(
-        eg, lambda enode, graph: 2.0, roots=[root], budget_seconds=1.0
+        eg, lambda enode, graph: 2.0, roots=[root]
     )
     assert solution.mode == "tree"
     assert solution.total == 6.0
@@ -1376,7 +1396,7 @@ def test_explicit_roots_exclude_unreachable_classes() -> None:
     island = build_island(eg, lambda enode, graph: 1.0, [live])
     assert eg.find(dead) not in island.class_ids
     entries, solution = extract_best_with_stats(
-        eg, lambda enode, graph: 1.0, roots=[live], budget_seconds=1.0
+        eg, lambda enode, graph: 1.0, roots=[live]
     )
     assert solution.total == 2.0
     assert eg.find(dead) not in entries
@@ -1393,7 +1413,7 @@ def test_self_looping_node_is_omitted() -> None:
     island = build_island(eg, lambda enode, graph: 1.0)
     assert len(island.nodes) == 1
     assert island.nodes[0].enode.op == "leaf"
-    entries, solution = extract_best_with_stats(eg, lambda enode, graph: 1.0, budget_seconds=1.0)
+    entries, solution = extract_best_with_stats(eg, lambda enode, graph: 1.0)
     assert solution.total == 1.0
     assert {entry[1].op for entry in entries.values()} == {"leaf"}
 
@@ -1421,7 +1441,7 @@ def test_unresolvable_classes_are_omitted() -> None:
     island = build_island(stub, lambda enode, graph: 1.0)
     assert island.class_ids == ()
     assert island.nodes == ()
-    assert solve_island(island, budget_seconds=1.0).selection == ()
+    assert solve_island(island).selection == ()
     # An explicit root that cannot be resolved is dropped, not priced at
     # infinity.
     explicit = build_island(stub, lambda enode, graph: 1.0, [0, 1])
@@ -1431,7 +1451,7 @@ def test_unresolvable_classes_are_omitted() -> None:
 def test_empty_graph_and_empty_roots() -> None:
     eg = EGraph()
     entries, solution = extract_best_with_stats(
-        eg, lambda enode, graph: 1.0, budget_seconds=1.0
+        eg, lambda enode, graph: 1.0
     )
     assert entries == {}
     assert solution.selection == ()
@@ -1439,14 +1459,14 @@ def test_empty_graph_and_empty_roots() -> None:
     _leaf(eg, "x")
     island = build_island(eg, lambda enode, graph: 1.0, [])
     assert island.nodes == ()
-    assert solve_island(island, budget_seconds=1.0).selection == ()
+    assert solve_island(island).selection == ()
 
 
 def test_annotation_reports_single_payment_subtree_costs() -> None:
     eg = EGraph()
     root, shared, consumers = _fanout_graph(eg, 10)
     entries, solution = extract_best_with_stats(
-        eg, _fanout_costs, roots=[root], budget_seconds=1.0
+        eg, _fanout_costs, roots=[root]
     )
     assert solution.total == 119.0
     # Each consumer's closure is the shared projection plus its own reuse.
@@ -1475,7 +1495,7 @@ def test_engines_produce_identical_extraction(
         built = builder(eg)
         root = built[0]
         entries, solution = extract_best_with_stats(
-            eg, costs, roots=[root], budget_seconds=1.0
+            eg, costs, roots=[root]
         )
         results[name] = (
             {cid: (round(cost, 12), enode.op) for cid, (cost, enode) in entries.items()},
@@ -1497,58 +1517,41 @@ def test_rust_marshalling_rejects_malformed_islands() -> None:
         return
     module = _rs_bridge._rs
     with pytest.raises(ValueError, match="equal length"):
-        module.extract_dag(2, [0], [], [[1]], [[1]], [1], 500, 0.02)
+        module.extract_dag(2, [0], [], [[1]], [[1]], [1], 500, MAX_EXACT_EXPANSIONS)
     with pytest.raises(ValueError, match="unknown e-class 7"):
-        module.extract_dag(2, [7], [1.0], [[]], [[]], [1], 500, 0.02)
+        module.extract_dag(2, [7], [1.0], [[]], [[]], [1], 500, MAX_EXACT_EXPANSIONS)
     with pytest.raises(ValueError, match="unknown e-class 7"):
-        module.extract_dag(2, [0], [1.0], [[7]], [[7]], [1], 500, 0.02)
+        module.extract_dag(2, [0], [1.0], [[7]], [[7]], [1], 500, MAX_EXACT_EXPANSIONS)
     with pytest.raises(ValueError, match="root references unknown e-class 9"):
-        module.extract_dag(2, [0], [1.0], [[]], [[]], [9], 500, 0.02)
+        module.extract_dag(2, [0], [1.0], [[]], [[]], [9], 500, MAX_EXACT_EXPANSIONS)
 
 
 @pytest.mark.parametrize("engine", ENGINE_NAMES)
-def test_root_relaxation_runs_before_any_fallback(engine: str, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_root_relaxation_runs_before_any_fallback(engine: str) -> None:
     """A positive budget must always evaluate the root Lagrangian relaxation.
 
-    The CI runner that motivated this test runs slower cores: setup (the
-    dominator fixpoint and dominance pruning on a 482-class island) consumed
-    the whole 20 ms budget before the old expansion-1 budget check fired, so
-    the solver returned greedy without ever evaluating the root bound that
-    closes these islands exactly. The budget gates EXPANSIONS — the root
-    relaxation always runs when any positive budget remains.
-
-    The slow host is simulated by a monotonic high-resolution clock that
-    advances 100x real time (a fine-grained process clock on a CPU where the
-    solver's setup costs 100x more) — deterministic on any OS, unlike relying
-    on clock granularity: ``time.process_time`` ticks at 15.6 ms on Windows,
-    which let the pre-fix code pass locally.
+    Regression: setup (the dominator fixpoint and dominance pruning on a
+    482-class island) once consumed a clock-measured budget before the old
+    expansion-1 check fired, so the solver returned greedy without ever
+    evaluating the root bound that closes these islands exactly. The budget
+    now gates EXPANSIONS (MKT-1393): with a budget of one, exactly the root
+    relaxation runs — and it closes this island exactly, at expansion 1, on
+    any host speed.
     """
-    import time as time_module
-
-    import markat.egraph.extract as extract_module
-
-    real_clock = time_module.perf_counter
-    monkeypatch.setattr(
-        extract_module.time,
-        "process_time",
-        lambda: (real_clock() - _fake_clock_origin[0]) * 100.0,
-    )
-
     eg = _engine(engine)
     root = _chained_transformer_graph(eg, layers=24, fanout=3)
     island = build_island(eg, _layer_costs, [root])
-    _fake_clock_origin[0] = real_clock()
     expected_total = 24 * (1000.0 + 3 * 10.0 + 2.0)
 
     if engine == "rust":
         selection, mode, exact, total, bound, _greedy = _rust_solve(
-            island, 1e-9, MAX_EXACT_NODES
+            island, MAX_EXACT_NODES, 1
         )
         assert mode == "exact"
         assert exact is True
         assert total == pytest.approx(expected_total, abs=1e-12)
     else:
-        solution = solve_island(island, budget_seconds=1e-9)
+        solution = solve_island(island, max_expansions=1)
         assert solution.mode == "exact"
         assert solution.exact is True
         assert solution.total == pytest.approx(expected_total, abs=1e-12)
@@ -1559,8 +1562,8 @@ def test_root_relaxation_runs_before_any_fallback(engine: str, monkeypatch: pyte
 
 
 @pytest.mark.parametrize("engine", ENGINE_NAMES)
-def test_zero_budget_still_falls_back_to_greedy_immediately(engine: str) -> None:
-    """budget_seconds == 0 means greedy immediately (documented contract)."""
+def test_zero_expansion_budget_still_falls_back_to_greedy_immediately(engine: str) -> None:
+    """An expansion budget of zero means greedy immediately (documented contract)."""
     eg = _engine(engine)
     root = _chained_transformer_graph(eg, layers=24, fanout=3)
     island = build_island(eg, _layer_costs, [root])
@@ -1568,87 +1571,68 @@ def test_zero_budget_still_falls_back_to_greedy_immediately(engine: str) -> None
 
     if engine == "rust":
         _selection, mode, exact, total, _bound, _greedy = _rust_solve(
-            island, 0.0, MAX_EXACT_NODES
+            island, MAX_EXACT_NODES, 0
         )
         assert mode == "greedy"
         assert exact is False
         assert total == pytest.approx(expected_total, abs=1e-12)
     else:
-        solution = solve_island(island, budget_seconds=0.0)
+        solution = solve_island(island, max_expansions=0)
         assert solution.mode == "greedy"
         assert solution.exact is False
         assert solution.total == pytest.approx(expected_total, abs=1e-12)
 
 
-def test_budget_cadence_gates_expansions_with_a_step_clock() -> None:
-    """The deadline must be consulted every expansion after the root.
+def test_expansion_budget_caps_the_search_every_expansion() -> None:
+    """The expansion budget is consulted at every expansion, root included.
 
-    Regression for the review-measured overshoot: with the deadline consulted
-    only every 256 expansions, a 20 ms budget overshot to 151-501 ms on Fano
-    islands because each expansion's Lagrangian evaluation is ~50x costlier
-    than the old depth-1 bound. The step clock advances a fixed 0.01 s per
-    ``process_time`` CALL, so expansion counts are deterministic: the 0.02 s
-    budget allows exactly two clock calls, and the fallback must fire within
-    a handful of expansions (1281 pre-fix).
+    MKT-1393 regression: the fallback used to be gated by a clock deadline,
+    so a loaded host (or a coarse 15.6 ms process-clock tick on Windows)
+    demoted exact searches to greedy run-to-run. The budget now counts
+    expansions: a cap of 8 spends exactly expansions 1..8 and the ninth
+    expansion entry trips the cap, deterministically, on any host.
     """
-    import time as time_module
+    eg = _engine("python")
+    triples = [
+        (0, 1, 3),
+        (1, 2, 4),
+        (2, 3, 5),
+        (3, 4, 6),
+        (4, 5, 0),
+        (5, 6, 1),
+        (6, 0, 2),
+    ]
+    fac_cost = 10.0 + 1.0 / 3.0
+    nodes: list[tuple[int, float, tuple[int, ...]]] = [(0, 0.0, ())]
+    next_cls = 1
+    prev_root = 0
+    for _stage in range(5):
+        facs = []
+        for _ in range(7):
+            facs.append(next_cls)
+            nodes.append((next_cls, fac_cost, (prev_root,)))
+            next_cls += 1
+        elems = []
+        for elem_idx in range(7):
+            cls_e = next_cls
+            next_cls += 1
+            for t_idx, triple in enumerate(triples):
+                if elem_idx in triple:
+                    nodes.append((cls_e, 0.1, (facs[t_idx],)))
+            elems.append(cls_e)
+        cur = elems[0]
+        for el in elems[1:]:
+            comb = next_cls
+            next_cls += 1
+            nodes.append((comb, 0.5, (cur, el)))
+            cur = comb
+        prev_root = cur
+    island = _island_from_nodes(next_cls, nodes, (prev_root,))
 
-    import markat.egraph.extract as extract_module
-
-    calls = [0]
-
-    def step_clock() -> float:
-        calls[0] += 1
-        return calls[0] * 0.01
-
-    monkey = pytest.MonkeyPatch()
-    monkey.setattr(extract_module.time, "process_time", step_clock)
-    try:
-        eg = _engine("python")
-        triples = [
-            (0, 1, 3),
-            (1, 2, 4),
-            (2, 3, 5),
-            (3, 4, 6),
-            (4, 5, 0),
-            (5, 6, 1),
-            (6, 0, 2),
-        ]
-        fac_cost = 10.0 + 1.0 / 3.0
-        nodes: list[tuple[int, float, tuple[int, ...]]] = [(0, 0.0, ())]
-        next_cls = 1
-        prev_root = 0
-        for _stage in range(5):
-            facs = []
-            for _ in range(7):
-                facs.append(next_cls)
-                nodes.append((next_cls, fac_cost, (prev_root,)))
-                next_cls += 1
-            elems = []
-            for elem_idx in range(7):
-                cls_e = next_cls
-                next_cls += 1
-                for t_idx, triple in enumerate(triples):
-                    if elem_idx in triple:
-                        nodes.append((cls_e, 0.1, (facs[t_idx],)))
-                elems.append(cls_e)
-            cur = elems[0]
-            for el in elems[1:]:
-                comb = next_cls
-                next_cls += 1
-                nodes.append((comb, 0.5, (cur, el)))
-                cur = comb
-            prev_root = cur
-        island = _island_from_nodes(next_cls, nodes, (prev_root,))
-
-        solution = solve_island(island, budget_seconds=0.02)
-        assert solution.mode == "greedy"
-        assert solution.exact is False
-        assert solution.expansions < 256, (
-            f"the budget fired at expansion {solution.expansions}; the "
-            "every-expansion cadence must stop the search within a few "
-            "expansions of a 0.02 s step-clock budget"
-        )
-        assert calls[0] > 0
-    finally:
-        monkey.undo()
+    solution = solve_island(island, max_expansions=8)
+    assert solution.mode == "greedy"
+    assert solution.exact is False
+    assert solution.expansions == 9, (
+        f"the budget fired at expansion {solution.expansions}; a cap of 8 "
+        "must stop the search at the ninth expansion entry"
+    )

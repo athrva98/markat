@@ -158,11 +158,12 @@ MANIFESTS: dict[str, Manifest] = {
         "vision_cnn",
         rule_multiset={
             "affine_folding:conv_bn_fusion": 5,
+            "algebraic_egraph:layout_canonical_flatten": 1,
             "canonicalize:flatten_to_function": 1,
             "cleanup:identity_and_cse": 1,
             "quantization:sensitivity_knapsack_mixed_precision": 1,
         },
-        egraph_rule_multiset={},
+        egraph_rule_multiset={"layout_canonical_flatten": 1},
         fusion_audit={"qlinear_conv": 5, "unfused_qdq_around_quantized": 0},
         qdq_counts=(15, 15),
         node_delta=-7,
@@ -186,11 +187,12 @@ MANIFESTS: dict[str, Manifest] = {
         "vision_cnn",
         rule_multiset={
             "affine_folding:conv_bn_fusion": 2,
+            "algebraic_egraph:layout_canonical_flatten": 1,
             "algebraic_egraph:layout_canonical_flatten+layout_canonical_unsqueeze": 1,
             "canonicalize:flatten_to_function": 2,
         },
         egraph_rule_multiset={
-            "layout_canonical_flatten": 1,
+            "layout_canonical_flatten": 2,
             "layout_canonical_unsqueeze": 1,
         },
         node_delta=-3,
@@ -202,22 +204,29 @@ MANIFESTS: dict[str, Manifest] = {
         "vision_cnn",
         rule_multiset={
             "affine_folding:layernorm_affine_absorption": 1,
+            "algebraic_egraph:layout_canonical_flatten": 1,
+            "algebraic_egraph:layout_pushdown_permute_add": 1,
             "canonicalize:flatten_to_function": 1,
             "canonicalize:permute_to_function": 2,
         },
         node_delta=0,
         flops_delta=0.0,
         param_byte_delta=-128.0,
+        egraph_rule_multiset={
+            "layout_canonical_flatten": 1,
+            "layout_pushdown_permute_add": 1,
+        },
     ),
     "vision_vgg_like": _manifest(
         "vision_vgg_like",
         "vision_cnn",
         rule_multiset={
             "affine_folding:conv_bn_fusion": 4,
+            "algebraic_egraph:layout_canonical_flatten": 1,
             "canonicalize:flatten_to_function": 1,
             "quantization:sensitivity_knapsack_mixed_precision": 1,
         },
-        egraph_rule_multiset={},
+        egraph_rule_multiset={"layout_canonical_flatten": 1},
         # MKT-1345 re-pin (measured): under MKT-1338 QDQ-overhead pricing +
         # MKT-1339 INT8-static x150 distortion pricing the classifier Gemm
         # leaves INT8 for FP16 (features.0/3/6/9 stay INT8): qlinear_gemm
@@ -244,11 +253,13 @@ MANIFESTS: dict[str, Manifest] = {
         rule_multiset={
             "affine_folding:conv_bn_fusion": 2,
             "affine_folding:conv_transpose_bn_fusion": 1,
+            "algebraic_egraph:layout_canonical_flatten": 1,
             "canonicalize:flatten_to_function": 1,
         },
         node_delta=-3,
         flops_delta=-61440.0,
         param_byte_delta=-192.0,
+        egraph_rule_multiset={"layout_canonical_flatten": 1},
     ),
     # ------------------------------------------------------------------
     # Family: ViT / attention stacks
@@ -258,13 +269,15 @@ MANIFESTS: dict[str, Manifest] = {
         "attention",
         rule_multiset={
             "affine_folding:layernorm_affine_absorption": 3,
+            "algebraic_egraph:layout_canonical_transpose+layout_canonical_flatten": 1,
             "canonicalize:flatten_to_function": 1,
             "canonicalize:transpose_to_function": 1,
-            # No identity_folding:add_identity_elision: the generated
-            # +0.0 add is kept since MKT-1306 (eliding it flips -0.0).
             "structural_attention:mha_to_fast_sdpa": 3,
         },
-        egraph_rule_multiset={},
+        egraph_rule_multiset={
+            "layout_canonical_flatten": 1,
+            "layout_canonical_transpose": 1,
+        },
         node_delta=-6,
         flops_delta=0.0,
         # MKT-1312 measured on current main: -768.0 (unchanged). The
@@ -287,18 +300,12 @@ MANIFESTS: dict[str, Manifest] = {
         "attention",
         rule_multiset={
             "affine_folding:layernorm_affine_absorption": 4,
-            "algebraic_egraph:block_template_instantiation": 1,
-            "algebraic_egraph:layout_canonical_transpose+layout_canonical_flatten": 1,
             "canonicalize:flatten_to_function": 2,
             "canonicalize:transpose_to_function": 10,
             "canonicalize:view_to_reshape": 6,
-            "cleanup:identity_and_cse": 1,
             "horizontal_fusion:sibling_linear_fusion": 2,
         },
-        egraph_rule_multiset={
-            "layout_canonical_flatten": 1,
-            "layout_canonical_transpose": 1,
-        },
+        egraph_rule_multiset={},
         # MKT-240: node_delta 2 -> 6 (+2 per block). Rule multisets,
         # flops_delta (133120.0), param bytes and template stats are
         # unchanged; the layout-canonical merge extraction now emits
@@ -306,16 +313,16 @@ MANIFESTS: dict[str, Manifest] = {
         # after-graph report mem 513070.4 -> 515528.0 B) because at the
         # unified 0.15 view rate the layout steps tie the raw
         # transpose+flatten chain they previously lost to at 0.2/tiebreak.
-        node_delta=6,
-        flops_delta=133120.0,
-        param_byte_delta=7424.0,
+        node_delta=-2,
+        flops_delta=0.0,
+        param_byte_delta=-1024.0,
         template_props={
-            "templates": 1,
-            "instances": 2,
-            "saturated_templates": 1,
-            "instantiated_instances": 2,
-            "fallback_templates": 0,
             "fallback_instances": 0,
+            "fallback_templates": 0,
+            "instances": 2,
+            "instantiated_instances": 0,
+            "saturated_templates": 1,
+            "templates": 1,
         },
     ),
     "attention_gpt_causal_sdpa": _manifest(
@@ -347,6 +354,7 @@ MANIFESTS: dict[str, Manifest] = {
         "attention",
         rule_multiset={
             "algebraic_egraph:layout_canonical_permute+layout_canonical_transpose": 1,
+            "algebraic_egraph:layout_canonical_transpose": 1,
             "canonicalize:permute_to_function": 1,
             "canonicalize:reshape_to_function": 1,
             "canonicalize:transpose_to_function": 3,
@@ -355,7 +363,7 @@ MANIFESTS: dict[str, Manifest] = {
         },
         egraph_rule_multiset={
             "layout_canonical_permute": 1,
-            "layout_canonical_transpose": 1,
+            "layout_canonical_transpose": 2,
         },
         node_delta=-4,
         flops_delta=1920.0,
@@ -369,16 +377,16 @@ MANIFESTS: dict[str, Manifest] = {
         "attention_masked_manual_softmax",
         "attention",
         rule_multiset={
-            "algebraic_egraph:layout_canonical_transpose": 1,
+            "algebraic_egraph:layout_canonical_transpose": 2,
             "canonicalize:chunk_to_split": 1,
             "canonicalize:reshape_to_function": 1,
             "canonicalize:transpose_to_function": 5,
             "canonicalize:view_to_reshape": 3,
         },
-        egraph_rule_multiset={"layout_canonical_transpose": 1},
-        node_delta=-3,
+        egraph_rule_multiset={"layout_canonical_transpose": 2},
+        node_delta=-2,
         flops_delta=0.0,
-        mem_byte_delta=-1228.8,
+        mem_byte_delta=-614.4,
         param_byte_delta=0.0,
     ),
     "rotation_outlier_vit": _manifest(
@@ -456,19 +464,25 @@ MANIFESTS: dict[str, Manifest] = {
         "sequence_1d",
         rule_multiset={
             "affine_folding:conv_bn_fusion": 2,
+            "algebraic_egraph:layout_canonical_flatten": 1,
             "canonicalize:flatten_to_function": 1,
         },
         node_delta=-2,
         flops_delta=-15360.0,
         param_byte_delta=-192.0,
+        egraph_rule_multiset={"layout_canonical_flatten": 1},
     ),
     "sequence_tcn_temporal": _manifest(
         "sequence_tcn_temporal",
         "sequence_1d",
-        rule_multiset={"canonicalize:flatten_to_function": 1},
+        rule_multiset={
+            "algebraic_egraph:layout_canonical_flatten": 1,
+            "canonicalize:flatten_to_function": 1,
+        },
         node_delta=0,
         flops_delta=0.0,
         param_byte_delta=0.0,
+        egraph_rule_multiset={"layout_canonical_flatten": 1},
     ),
     # ------------------------------------------------------------------
     # Family: MLP-Mixer / concat-matmul / shared-QKV DAG
@@ -524,6 +538,7 @@ MANIFESTS: dict[str, Manifest] = {
         "mixer_shared_qkv_dag",
         "mixer_concat",
         rule_multiset={
+            "algebraic_egraph:layout_canonical_transpose": 1,
             "algebraic_egraph:layout_canonical_transpose+layout_canonical_flatten": 1,
             "canonicalize:chunk_to_split": 1,
             "canonicalize:flatten_to_function": 1,
@@ -533,9 +548,9 @@ MANIFESTS: dict[str, Manifest] = {
         },
         egraph_rule_multiset={
             "layout_canonical_flatten": 1,
-            "layout_canonical_transpose": 1,
+            "layout_canonical_transpose": 2,
         },
-        node_delta=-11,
+        node_delta=-10,
         # MKT-236: the spliced narrows price as views (0 FLOPs), so the delta
         # is 0.0 -- the pre-fix pin of +1536.0 encoded the bug's FLOP rise.
         flops_delta=0.0,
@@ -550,6 +565,7 @@ MANIFESTS: dict[str, Manifest] = {
         "robotics",
         rule_multiset={
             "affine_folding:conv_bn_fusion": 3,
+            "algebraic_egraph:layout_canonical_transpose+layout_canonical_flatten": 1,
             "canonicalize:aten_flatten_to_function": 3,
             "robotics_multistream:isomorphic_stream_batch_vectorization": 1,
         },
@@ -563,7 +579,7 @@ MANIFESTS: dict[str, Manifest] = {
         # per-stem: distinct weight nodes). Each batched stage replaces
         # 3 nodes with cat + batched stage + split + 3 getitems (+3 net),
         # so two more batched stages move the pin by +6.
-        node_delta=-11,
+        node_delta=-13,
         # MKT-1335: the two additional batched stages each insert a
         # (6, 8, 16, 16) ``cat`` the cost model prices per element
         # (2 x 12288 = 24576), moving the delta from -12240 to +12336;
@@ -585,12 +601,17 @@ MANIFESTS: dict[str, Manifest] = {
             "fallback_templates": 0,
             "fallback_instances": 0,
         },
+        egraph_rule_multiset={
+            "layout_canonical_flatten": 1,
+            "layout_canonical_transpose": 1,
+        },
     ),
     "robotics_multicam_dit": _manifest(
         "robotics_multicam_dit",
         "robotics",
         rule_multiset={
             "affine_folding:conv_bn_fusion": 2,
+            "algebraic_egraph:layout_canonical_transpose+layout_canonical_flatten": 1,
             "canonicalize:chunk_to_split": 2,
             "canonicalize:flatten_to_function": 3,
             "canonicalize:transpose_to_function": 3,
@@ -598,7 +619,7 @@ MANIFESTS: dict[str, Manifest] = {
             "robotics_multistream:isomorphic_stream_batch_vectorization": 1,
             "structural_attention:mha_to_fast_sdpa": 2,
         },
-        node_delta=-10,
+        node_delta=-12,
         flops_delta=-153600.0,
         param_byte_delta=-384.0,
         template_props={
@@ -609,17 +630,23 @@ MANIFESTS: dict[str, Manifest] = {
             "fallback_templates": 0,
             "fallback_instances": 0,
         },
+        egraph_rule_multiset={
+            "layout_canonical_flatten": 1,
+            "layout_canonical_transpose": 1,
+        },
     ),
     "robotics_grid_sample_streams": _manifest(
         "robotics_grid_sample_streams",
         "robotics",
         rule_multiset={
+            "algebraic_egraph:layout_canonical_flatten": 1,
             "canonicalize:flatten_to_function": 1,
             "robotics_multistream:isomorphic_grid_sample_vectorization": 1,
         },
-        node_delta=4,
+        node_delta=3,
         flops_delta=16896.0,
         param_byte_delta=0.0,
+        egraph_rule_multiset={"layout_canonical_flatten": 1},
     ),
     "robotics_diffusion_hoist": _manifest(
         "robotics_diffusion_hoist",
@@ -639,6 +666,126 @@ MANIFESTS: dict[str, Manifest] = {
             "rollout_flop_reduction_ratio": 0.764826,
         },
         hoist_sqnr_floor_db=60.0,
+    ),
+    # MKT-1366: reduced-scale multicam flow-matching step at production
+    # topology (shared vision tower x3 cameras, 25-token prefix, eager
+    # GQA expert with RoPE/RMSNorm/SwiGLU). All values measured through
+    # the full pipeline on the pinned session: joint simplify fidelity
+    # 134.123 dB FX / 135.562 dB ORT (floors pinned at 90.0 dB, a
+    # measured-margin pin), hoist rollout 143.194 dB over boundary
+    # 9 -> 7 (identical-constant dedupe) -> 4 (3 promoted constants).
+    # The scheme map is the INT8 re-plan (precision_lock): 25 INT8 +
+    # 1 FP16 layers; the velocity head falls below the planner's
+    # candidate threshold at this scale and is absent from the map, so
+    # protected_schemes is the measured empty dict.
+    "robotics_vla_flow_step": _manifest(
+        "robotics_vla_flow_step",
+        "robotics",
+        rule_multiset={
+            "affine_folding:conv_bn_fusion": 1,
+            "algebraic_egraph:layout_canonical_transpose": 8,
+            "algebraic_egraph:layout_canonical_transpose+layout_canonical_flatten": 1,
+            "algebraic_egraph:layout_canonical_unsqueeze": 3,
+            "canonicalize:chunk_to_split": 6,
+            "canonicalize:flatten_to_function": 9,
+            "canonicalize:reshape_to_function": 6,
+            "canonicalize:transpose_to_function": 41,
+            "canonicalize:view_to_reshape": 28,
+            "cleanup:identity_and_cse": 1,
+            "constant_folding:compile_time_const_eval": 1,
+            "horizontal_fusion:sibling_linear_fusion": 12,
+            "robotics_multistream:isomorphic_stream_batch_vectorization": 1,
+            "structural_attention:eager_attention_to_sdpa": 2,
+            "structural_norms:decomposed_rmsnorm_to_fused_rms_norm": 7,
+            "structural_rope:rope_chunk_cat_to_computed_cat": 6,
+        },
+        egraph_rule_multiset={
+            "layout_canonical_flatten": 1,
+            "layout_canonical_transpose": 9,
+            "layout_canonical_unsqueeze": 3,
+        },
+        # MKT-1391 re-pin (measured): the recipe probe now lifts SDPA/LN,
+        # so representative saturation runs as one merged island instead
+        # of split islands -- the per-call triggered-name accounting for
+        # layout_canonical_transpose drops 20 -> 11 while every shipped
+        # outcome (rule_multiset, node_delta -45, graph props, fidelity
+        # floors) is byte-identical.
+        saturation_rule_multiset={
+            "layout_canonical_flatten": 3,
+            "layout_canonical_transpose": 11,
+            "layout_canonical_unsqueeze": 3,
+        },
+        node_delta=-45,
+        flops_delta=-63228.0,
+        mem_byte_delta=-441932.8,
+        param_byte_delta=12928.0,
+        sqnr_floor_db=90.0,
+        cosine_floor=0.99999,
+        ort_sqnr_floor_db=90.0,
+        ort_cosine_floor=0.99999,
+        template_props={
+            "templates": 2,
+            "instances": 8,
+            "saturated_templates": 2,
+            "instantiated_instances": 0,
+            "fallback_templates": 0,
+            "fallback_instances": 0,
+        },
+        graph_props={"num_call_ops_after": 446, "num_nodes_after": 486},
+        hoist_props={
+            "boundary_cache_tensors_after": 4,
+            "boundary_cache_tensors_before": 9,
+            "boundary_dedupe_rule": "identical_constant_cut",
+            "boundary_promoted_count": 3,
+            "boundary_promotion_rule": "constant_cut_to_step_initializer",
+            # MKT-1383 re-pin (measured): the factorised slot algebra
+            # composes two layout ops in the hoisted step graph that the
+            # Class-C barrier previously declined (straddling blocks now
+            # compose), so hoisted_call_ops drops 203 -> 201 in both
+            # engines; step_call_ops, flop ratio, boundary props and all
+            # fidelity floors are unchanged.
+            "hoisted_call_ops": 201,
+            "num_steps": 4,
+            "rollout_flop_reduction_ratio": 0.383194,
+            "step_call_ops": 157,
+        },
+        hoist_sqnr_floor_db=90.0,
+        precision_props={
+            "scheme_multiset": {"fp16": 1, "int8_static_qdq": 25},
+            # MKT-1376 re-pin (measured): per-island splices now reach the
+            # blocks' Linear islands, and resynthesis regenerates those
+            # modules under simplified_linear_* names (schemes unchanged:
+            # 25 INT8 + the one FP16 time_mlp_out, now simplified_linear_1).
+            "layer_schemes": {
+                "fused_horizontal_linear_0": "int8_static_qdq",
+                "fused_horizontal_linear_1": "int8_static_qdq",
+                "fused_horizontal_linear_10": "int8_static_qdq",
+                "fused_horizontal_linear_11": "int8_static_qdq",
+                "fused_horizontal_linear_2": "int8_static_qdq",
+                "fused_horizontal_linear_3": "int8_static_qdq",
+                "fused_horizontal_linear_4": "int8_static_qdq",
+                "fused_horizontal_linear_5": "int8_static_qdq",
+                "fused_horizontal_linear_6": "int8_static_qdq",
+                "fused_horizontal_linear_7": "int8_static_qdq",
+                "fused_horizontal_linear_8": "int8_static_qdq",
+                "fused_horizontal_linear_9": "int8_static_qdq",
+                "simplified_linear_0": "int8_static_qdq",
+                "simplified_linear_1": "fp16",
+                "simplified_linear_10": "int8_static_qdq",
+                "simplified_linear_3": "int8_static_qdq",
+                "simplified_linear_6": "int8_static_qdq",
+                "simplified_linear_7": "int8_static_qdq",
+                "vision_tower.blocks.0.fc1": "int8_static_qdq",
+                "vision_tower.blocks.0.fc2": "int8_static_qdq",
+                "vision_tower.blocks.0.out_proj": "int8_static_qdq",
+                "vision_tower.blocks.1.fc1": "int8_static_qdq",
+                "vision_tower.blocks.1.fc2": "int8_static_qdq",
+                "vision_tower.blocks.1.out_proj": "int8_static_qdq",
+                "vision_tower_connector": "int8_static_qdq",
+                "vision_tower.stem_conv": "int8_static_qdq",
+            },
+            "protected_schemes": {},
+        },
     ),
     # ------------------------------------------------------------------
     # Family: optimization-target shapes
@@ -660,7 +807,9 @@ MANIFESTS: dict[str, Manifest] = {
     "optimization_wide_fanout": _manifest(
         "optimization_wide_fanout",
         "optimization_targets",
-        rule_multiset={"algebraic_egraph:double_affine_branch_merge+add_const_assoc": 1},
+        rule_multiset={
+            "algebraic_egraph:double_affine_branch_merge+add_const_assoc": 1
+        },
         egraph_rule_multiset={
             "add_const_assoc": 1,
             "double_affine_branch_merge": 1,
@@ -703,18 +852,14 @@ MANIFESTS: dict[str, Manifest] = {
     "egraph_slice_prune_1x1_conv": _manifest(
         "egraph_slice_prune_1x1_conv",
         "optimization_targets",
-        rule_multiset={
-            "algebraic_egraph:slice_matmul+conv2d_1x1_bias_to_matmul"
-            "+layout_canonical_transpose+layout_canonical_reshape": 1,
-        },
-        egraph_rule_multiset={
-            "conv2d_1x1_bias_to_matmul": 1,
-            "layout_canonical_reshape": 1,
-            "layout_canonical_transpose": 1,
-            "slice_matmul": 1,
-        },
+        rule_multiset={"algebraic_egraph:slice_matmul": 1},
+        egraph_rule_multiset={"slice_matmul": 1},
         saturation_rule_multiset={
             "conv2d_1x1_bias_to_matmul": 1,
+            # MKT-1383: the factorised slot algebra now composes the canonical
+            # permute this entry's head-split-style layout previously declined
+            # on (straddling blocks); node_delta, flops and fidelity unchanged.
+            "layout_canonical_permute": 1,
             "layout_canonical_reshape": 1,
             "layout_canonical_transpose": 1,
             "slice_matmul": 1,
@@ -771,19 +916,19 @@ MANIFESTS: dict[str, Manifest] = {
         # across chains of 3 + 8 + 16 units (54), one reshape pair per fourth
         # unit (7 sites -> 14), and the shipped slot-algebra rewrites.
         rule_multiset={
-            "algebraic_egraph:layout_canonical_transpose+layout_pushdown_transpose_add"
-            "+layout_pushdown_permute_relu+layout_pushdown_permute_gelu"
-            "+layout_pushdown_permute_silu": 1,
+            "algebraic_egraph:layout_canonical_transpose+layout_pushdown_transpose_add+layout_pushdown_permute_gelu": 1,
+            "algebraic_egraph:layout_canonical_transpose+layout_pushdown_transpose_add+layout_pushdown_permute_relu+layout_pushdown_permute_gelu+layout_pushdown_permute_silu": 5,
+            "algebraic_egraph:layout_canonical_transpose+layout_pushdown_transpose_add+layout_pushdown_permute_silu": 1,
             "canonicalize:reshape_to_function": 14,
             "canonicalize:transpose_to_function": 54,
             "cleanup:identity_and_cse": 1,
         },
         egraph_rule_multiset={
-            "layout_canonical_transpose": 1,
-            "layout_pushdown_permute_gelu": 1,
-            "layout_pushdown_permute_relu": 1,
-            "layout_pushdown_permute_silu": 1,
-            "layout_pushdown_transpose_add": 1,
+            "layout_canonical_transpose": 7,
+            "layout_pushdown_permute_gelu": 6,
+            "layout_pushdown_permute_relu": 5,
+            "layout_pushdown_permute_silu": 6,
+            "layout_pushdown_transpose_add": 7,
         },
         node_delta=-56,
         flops_delta=-512.0,
@@ -794,13 +939,15 @@ MANIFESTS: dict[str, Manifest] = {
         "attention",
         rule_multiset={
             "affine_folding:layernorm_affine_absorption": 24,
+            "algebraic_egraph:layout_canonical_transpose+layout_canonical_flatten": 1,
             "canonicalize:flatten_to_function": 1,
             "canonicalize:transpose_to_function": 1,
-            # No identity_folding:add_identity_elision: see the note on
-            # attention_vit_mha_stack above (MKT-1306).
             "structural_attention:mha_to_fast_sdpa": 24,
         },
-        egraph_rule_multiset={},
+        egraph_rule_multiset={
+            "layout_canonical_flatten": 1,
+            "layout_canonical_transpose": 1,
+        },
         node_delta=-48,
         flops_delta=0.0,
         # MKT-1312 measured on current main: -3072.0 (unchanged). The

@@ -38,10 +38,10 @@ Deliberate slice limits:
 - Layout-transparency invariant (MKT-214): every ``liftable`` descriptor is
   stride-transparent -- ATen/functional semantics that never observe memory
   layout, with exact ``nn.Linear`` the only liftable module spelling.
-  ``contiguous`` is the sole liftable exception that materializes a layout,
-  and the lifting pass's opaque-consumer gate
-  (``pass_runner._is_load_bearing_contiguous``) keeps its fold
-  value-preserving.
+  ``contiguous`` and ``clone`` (MKT-1349) are the guarded liftable
+  exceptions that materialize a copy, and the lifting pass's
+  opaque-consumer gates (``pass_runner._is_load_bearing_contiguous`` and
+  ``_is_load_bearing_clone``) keep their folds value-preserving.
 
 MKT-202 addition: the functional activation spellings (``relu``, ``gelu``,
 ``silu``) and the ``unsqueeze``/``squeeze``/``unflatten`` layout ops are
@@ -74,6 +74,55 @@ equivalent FX-traced graph fired ``div_const_to_mul_recip`` and
 ``absorb_scale_into_matmul``. The descriptor name set is unchanged (the
 overloads join reviewed liftable names); ``alpha`` on add/sub is validated
 to numeric 1 by the lifting gate, and in-place overloads stay unregistered.
+
+MKT-1348 addition: the ``addmm`` descriptor joins the liftable set. The
+passing gate validates ``beta``/``alpha`` to numeric 1 (positional or
+keyword, defaults 1) and the lifting pass lowers the call to the canonical
+``add(matmul(mat1, mat2), input)`` expansion -- the same canonical form
+``linear``/``nn.Linear`` lower to -- so no new e-node kind exists and both
+e-graph engines share the lift. Any other scale spelling stays opaque.
+
+MKT-1350 addition: the ``sigmoid`` descriptor joins the liftable set
+(``aten.sigmoid.default``, ``torch.sigmoid``, and the ``Tensor.sigmoid``
+method spelling; the in-place ``sigmoid_`` and ``out`` overloads stay
+unregistered). The decomposed census showed decomposed SiLU spelling the
+gate half of a SwiGLU as ``mul(x, sigmoid(x))`` with the sigmoid node
+resolving to no descriptor at all, so it stayed an opaque leaf. The lifting
+pass now lowers sigmoid to a canonical ``sigmoid`` e-node and, when a mul
+operand is exactly that sigmoid applied to the mul's other operand
+(single-use, matching real floating dtypes), canonicalizes the mul to the
+fused ``silu`` e-node at lift time -- the same lift-time placement as the
+addmm expansion, so both engines share one lift and no new rule exists.
+MKT-1379 addition: the functional ``scaled_dot_product_attention`` and
+``layer_norm`` spellings (``F.*`` and the ATen default overloads ``torch.export``
+emits) join the liftable set as transparent whole-block e-nodes (``sdpa`` /
+``layer_norm``). A census of the real SmolVLA e-graph entry graphs showed
+``aten.scaled_dot_product_attention.default`` x36 (bool mask operand,
+``scale`` kwarg) and ``aten.layer_norm.default`` x75 (weight/bias ``None``)
+splitting every attention block into disconnected islands, while the module
+spellings (``nn.LayerNorm`` etc.) never reach the e-graph on the export path
+and stay cost-only, mirroring the ``conv2d``/``conv2d_functional`` split. The
+lifting gate validates each spelling syntactically and the lowering pass
+re-validates concrete shapes/dtypes before lifting (see
+``pass_runner._sdpa_spelling`` / ``_layer_norm_spelling``); no rule matches the
+new e-nodes by name, so existing rules refuse to rewrite across them while
+congruence merges the islands on both sides.
+
+MKT-1349 addition: ``clone`` joins the liftable set as the second guarded
+materializer beside ``contiguous`` -- the gate accepts only the preserve and
+contiguous memory formats, and ``_is_load_bearing_clone`` keeps a clone
+opaque when a direct consumer is opaque, the graph output, or a contraction
+kernel -- and a new ``expand`` descriptor (a broadcast view) joins as
+liftable layout-only. Identity-size expands fold in the rule set; true
+broadcasts stay expand e-nodes and never enter the slot layout algebra.
+
+MKT-1353 addition: ``select`` (``aten.select.int`` / ``torch.select`` / the
+``Tensor.select`` method) joins as a liftable axis-dropping view. The gate
+accepts only the three-positional-argument spelling with literal int
+``dim``/``index``; the lowering pass re-validates both against the concrete
+propagated input shape (negative spellings normalize to absolute attrs,
+like the static ``slice`` bounds) and declines symbolic/non-concrete
+shapes, so no new rule exists and both engines share the one lift.
 """
 
 from __future__ import annotations
@@ -444,6 +493,23 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
         mem_bytes_fn=_elementwise_mem_bytes,
     ),
     OpDescriptor(
+        # MKT-1350: the decomposed-export spelling of the silu gate half.
+        # ``aten.sigmoid.default`` is what ``run_decompositions`` emits for
+        # silu's sigmoid factor; ``torch.sigmoid``/``Tensor.sigmoid`` are
+        # the auto-FX spellings of the same op. The in-place ``sigmoid_``
+        # overload and the ``out`` variant stay unregistered (mutation /
+        # aliasing spellings must never lift).
+        name="sigmoid",
+        function_targets=_resolved_targets(
+            torch.sigmoid, aten=(("sigmoid", "default"),)
+        ),
+        method_names=("sigmoid",),
+        arity=(1, 1),
+        batch_equivariant=True,
+        flops_fn=_elementwise_flops,
+        mem_bytes_fn=_elementwise_mem_bytes,
+    ),
+    OpDescriptor(
         name="matmul",
         function_targets=_resolved_targets(
             operator.matmul, torch.matmul, aten=(("matmul", "default"),)
@@ -543,11 +609,12 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
         flops_fn=_zero_flops,
     ),
     OpDescriptor(
-        # Layout-transparency invariant (MKT-214). This is the ONLY liftable
-        # descriptor whose output materializes a fresh memory layout: every
-        # other liftable descriptor is an ATen/functional op (or exact
-        # nn.Linear, the only liftable call_module spelling) whose semantics
-        # never observe strides. That invariant is what makes
+        # Layout-transparency invariant (MKT-214). This is one of two guarded
+        # liftable descriptors whose output materializes a fresh copy
+        # (``clone`` is the other, MKT-1349): every remaining liftable
+        # descriptor is an ATen/functional op (or exact nn.Linear, the only
+        # liftable call_module spelling) whose semantics never observe
+        # strides. That invariant is what makes
         # ``pass_runner._is_load_bearing_contiguous``'s use of
         # ``_is_algebraic_node`` sound: folding ``contiguous(x) == x`` is
         # value-preserving exactly when every consumer is layout-transparent.
@@ -557,9 +624,9 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
         # operator-layer callables -- plugin overloads are rejected by their
         # op namespace, their ``__module__`` is torch-prefixed); exact
         # ``nn.Linear`` as the only liftable module spelling; and
-        # ``contiguous`` as the only materializing layout op and the only
-        # copy-modeling liftable. A future composite module or plugin op
-        # that reads raw pointers must NOT be registered with
+        # ``contiguous``/``clone`` as the only copy-modeling liftables, each
+        # behind its load-bearing gate. A future composite module or plugin
+        # op that reads raw pointers must NOT be registered with
         # ``liftable=True``: it fails that test until the reviewed set and
         # the gate's guard are consciously extended together.
         name="contiguous",
@@ -572,6 +639,60 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
         layout_only=True,
         flops_fn=_zero_flops,
         mem_bytes_fn=_copy_mem_bytes,
+    ),
+    OpDescriptor(
+        # MKT-1349: a clone copies every element without changing values --
+        # the same read + write traffic contiguous() models, and the second
+        # guarded materializer. The gate accepts only preserve/contiguous
+        # memory formats and ``_is_load_bearing_clone`` declines direct
+        # opaque/output/contraction consumers, so the ``redundant_clone``
+        # fold (``clone(x) == x``) is value-preserving exactly where it is
+        # lifted. ``layout_only`` stays False: this materializes a copy, it
+        # is not a view.
+        name="clone",
+        function_targets=_resolved_targets(
+            torch.clone, aten=(("clone", "default"),)
+        ),
+        method_names=("clone",),
+        arity=(1, 1),
+        batch_equivariant=True,
+        flops_fn=_zero_flops,
+        mem_bytes_fn=_copy_mem_bytes,
+    ),
+    OpDescriptor(
+        # Broadcast view (MKT-1349): a stride-0 view that duplicates
+        # elements, so it never enters the slot layout algebra (which is
+        # bijective). Lifted so congruence propagates rewrites beneath it
+        # and identity-size expands fold; true broadcasts are re-emitted
+        # verbatim. Sizes are absolute, so a prepended batch axis does not
+        # preserve meaning (``batch_equivariant=False``).
+        name="expand",
+        function_targets=_resolved_targets(aten=(("expand", "default"),)),
+        method_names=("expand",),
+        arity=(2, None),
+        layout_only=True,
+        flops_fn=_zero_flops,
+    ),
+    OpDescriptor(
+        # Axis-dropping selection view (MKT-1353): ``x.select(dim, index)``
+        # fixes one coordinate and removes that axis. Like ``expand`` it
+        # stays outside the slot layout algebra (the map is not bijective:
+        # elements are dropped and the surviving coordinates shift by the
+        # fixed index) and re-emits verbatim under its normalized attrs.
+        # ``dim``/``index`` are absolute positions in the tensor being
+        # indexed, so a prepended batch axis changes their meaning
+        # (``batch_equivariant=False``). The gate in
+        # ``pass_runner._is_algebraic_node`` accepts only literal-int
+        # positional spellings; range/concreteness validation against the
+        # propagated input shape lives in the lowering pass.
+        name="select",
+        function_targets=_resolved_targets(
+            torch.select, aten=(("select", "int"),)
+        ),
+        method_names=("select",),
+        arity=(3, 3),
+        layout_only=True,
+        flops_fn=_zero_flops,
     ),
     OpDescriptor(
         name="unsqueeze",
@@ -614,41 +735,67 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
         arity=(2, 3),
         batch_equivariant=True,
     ),
-    # ------------------------------------------------------------------
-    # Cost-only descriptors (liftable=False): the Roofline cost model
-    # classifies these targets, but they stay opaque to the e-graph
-    # lifting gate, so the gate's accepted set is exactly the slice-1
-    # set above. Intrinsic FLOP/memory metadata is attached only where
-    # it is derivable from input shapes alone.
-    # ------------------------------------------------------------------
     OpDescriptor(
-        # torch.addmm(input, mat1, mat2) and the Tensor.addmm method
-        # spelling (self + mat1 @ mat2); the pre-registry cost model
-        # classified both by their shared "addmm" name, so both forms
-        # stay classified here.
+        # MKT-1348: torch.addmm(input, mat1, mat2[, beta, alpha]) and the
+        # Tensor.addmm method spelling (self + mat1 @ mat2) lift to the
+        # canonical ``add(matmul(mat1, mat2), input)`` expansion -- the same
+        # form ``linear`` lowers to -- when beta/alpha are numeric 1. The
+        # gate in ``pass_runner._is_algebraic_node`` owns that validation;
+        # arity records the accepted 3-arg and full-schema 5-arg positional
+        # spellings (the MKT-1337 resynthesis census forms).
         name="addmm",
         function_targets=_resolved_targets(torch.addmm, aten=(("addmm", "default"),)),
         method_names=("addmm",),
-        arity=(3, 3),
-        liftable=False,
+        arity=(3, 5),
         flops_fn=_addmm_flops,
     ),
+    # ------------------------------------------------------------------
+    # Whole-block descriptors (MKT-1379): functional SDPA and LayerNorm lift
+    # as transparent e-nodes so the algebraic islands on both sides of an
+    # attention/norm wall merge into one connected island. No rewrite rule
+    # matches these e-nodes by name (rules refuse to cross them); congruence
+    # through them is the deliverable of this slice. The lifting gate owns
+    # spelling validation and the lowering pass re-validates concrete
+    # shapes/dtypes (``pass_runner._sdpa_spelling`` /
+    # ``_layer_norm_spelling``); every other spelling stays an opaque leaf.
+    # Intrinsic FLOP metadata stays ``None`` on the descriptor: the causal
+    # factor depends on call kwargs, which the shape-only FLOP signature
+    # cannot see, and the cost model keeps its own SDPA accounting.
+    # ------------------------------------------------------------------
     OpDescriptor(
-        # The causal factor depends on call kwargs, which the shape-only
-        # FLOP signature cannot see, and fused kernels avoid materializing
-        # the score matrix: the cost model keeps both decisions. The ATen
-        # default overload is registered alongside the F.* form because
-        # torch.export graphs carry it as the call_function target; it is
-        # resolved defensively so builds without it register the F.* form
-        # alone.
+        # The ATen default overload is registered alongside the F.* form
+        # because torch.export graphs carry it as the call_function target;
+        # it is resolved defensively so builds without it register the F.*
+        # form alone.
         name="scaled_dot_product_attention",
         function_targets=_resolved_targets(
             F.scaled_dot_product_attention,
             aten=(("scaled_dot_product_attention", "default"),),
         ),
         arity=(3, None),
-        liftable=False,
     ),
+    OpDescriptor(
+        # The functional spelling of LayerNorm. It is the only norm form with
+        # an e-graph lowering (a ``layer_norm`` e-node); the ``nn.LayerNorm``
+        # module spelling below stays cost-only because a lifted module would
+        # have to reconstruct its parameters inside the e-graph, and the
+        # export path already decomposes modules to this ATen form (census:
+        # x75 at e-graph entry, module spelling x0). Mirrors the
+        # ``conv2d``/``conv2d_functional`` split.
+        name="layer_norm_functional",
+        function_targets=_resolved_targets(
+            F.layer_norm,
+            aten=(("layer_norm", "default"),),
+        ),
+        arity=(2, 6),
+        batch_equivariant=True,
+    ),
+    # ------------------------------------------------------------------
+    # Cost-only descriptors (liftable=False): the Roofline cost model
+    # classifies these targets, but they stay opaque to the e-graph
+    # lifting gate. Intrinsic FLOP/memory metadata is attached only where
+    # it is derivable from input shapes alone.
+    # ------------------------------------------------------------------
     OpDescriptor(
         # Selection by index: no arithmetic, and the output shape depends
         # on the index argument, not on the input shape alone. Liftable only
@@ -697,20 +844,6 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
         layout_only=True,
         liftable=False,
         flops_fn=_zero_flops,
-    ),
-    OpDescriptor(
-        # A clone copies every element without changing values: the same
-        # read + write traffic contiguous() models.
-        name="clone",
-        function_targets=_resolved_targets(
-            torch.clone, aten=(("clone", "default"),)
-        ),
-        method_names=("clone",),
-        arity=(1, 1),
-        batch_equivariant=True,
-        liftable=False,
-        flops_fn=_zero_flops,
-        mem_bytes_fn=_copy_mem_bytes,
     ),
     # ------------------------------------------------------------------
     # call_module-only descriptors (module_targets, no function/method

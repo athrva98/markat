@@ -71,6 +71,17 @@ def view(x: Any, shape: Any) -> Any:
 #: defensively so builds without it register the F.* form alone.
 _ATEN_SDPA = torch.ops.aten.scaled_dot_product_attention.default
 
+#: The ATen addmm default overload (MKT-1348), resolved defensively like the
+#: registry does; ``None`` on a build without it.
+_ATEN_ADDMM_DEFAULT = _aten_overload("addmm", "default")
+
+#: The ATen clone/expand default overloads (MKT-1349), likewise defensive.
+_ATEN_CLONE_DEFAULT = _aten_overload("clone", "default")
+_ATEN_EXPAND_DEFAULT = _aten_overload("expand", "default")
+
+#: The ATen select.int overload (MKT-1353), likewise defensive.
+_ATEN_SELECT_INT = _aten_overload("select", "int")
+
 
 class _RegistryOps(nn.Module):
     """Traces one node for every registered call form plus unknown/kwargs/module ops."""
@@ -126,12 +137,15 @@ class _RegistryOps(nn.Module):
             x.reshape(2, 16),
             x.view(2, 16),
             x.contiguous(),
-            # Cost-only registered forms (liftable=False): the cost model
-            # classifies them, the lifting gate keeps them opaque.
+            # Registered forms: addmm lifts since MKT-1348 (beta/alpha are
+            # the omitted numeric-1 defaults in both spellings); the SDPA
+            # and functional LayerNorm forms lift since MKT-1379 (numeric-0
+            # dropout / omitted defaults in both spellings).
             torch.addmm(self.b, x, self.wt),
             proj.addmm(x, self.wt),
             F.scaled_dot_product_attention(q, k, v),
             _ATEN_SDPA(q, k, v),
+            F.layer_norm(x, (8,)),
             (x @ self.wt)[0],
             torch.split(x3, 2),
             x3.split(2, 1),
@@ -139,6 +153,10 @@ class _RegistryOps(nn.Module):
             x3.chunk(2),
             torch.clone(x),
             x.clone(),
+            x.expand(4, 8),
+            # MKT-1353: both select spellings lift (literal dim/index).
+            torch.select(x, 0, 0),
+            x.select(1, 0),
             # Registered targets carrying kwargs: the registry resolves them.
             # The tracer always materializes a ``dim`` kwarg for the
             # torch.split function form; MKT-1342 accepts the add ``alpha``
@@ -148,7 +166,10 @@ class _RegistryOps(nn.Module):
             x.transpose(dim0=0, dim1=1),
             # Unknown ops: unknown function/method targets, and method
             # spellings of elementwise ops that were never registered.
+            # (MKT-1350 registers the ``x.sigmoid()`` method spelling below.)
             torch.relu(x),
+            # MKT-1350: both sigmoid spellings lift (function and method).
+            torch.sigmoid(x),
             x.sigmoid(),
             x.add(y),
             x.sub(y),
@@ -188,6 +209,168 @@ def _legacy_is_algebraic_node(node: fx.Node, modules: dict[str, nn.Module]) -> b
         return type(mod) is nn.Linear
     if node.op not in ("call_function", "call_method"):
         return False
+    # MKT-1379: SDPA lifts only under the validated spelling contract
+    # (3-6 positional args with node q/k/v, keyword whitelist, no duplicate
+    # positional+keyword spellings, numeric-0 dropout, bool causal/GQA
+    # flags with GQA off, scale None or a finite numeric literal). Shape
+    # and dtype provability is the lowering pass's job, as for select.
+    if node.target is F.scaled_dot_product_attention or node.target is _ATEN_SDPA:
+        if not 3 <= len(node.args) <= 6:
+            return False
+        if any(not isinstance(arg, fx.Node) for arg in node.args[:3]):
+            return False
+        if set(node.kwargs) - {
+            "attn_mask",
+            "dropout_p",
+            "is_causal",
+            "scale",
+            "enable_gqa",
+        }:
+            return False
+        for offset, pname in enumerate(("attn_mask", "dropout_p", "is_causal")):
+            if len(node.args) > 3 + offset and pname in node.kwargs:
+                return False
+
+        def _sdpa_resolved(pname: str, position: int, default: Any) -> Any:
+            if len(node.args) > position:
+                return node.args[position]
+            return node.kwargs.get(pname, default)
+
+        def _is_finite_number(value: Any) -> bool:
+            return (
+                isinstance(value, (int, float))
+                and not isinstance(value, bool)
+                and value == value
+                and value not in (float("inf"), float("-inf"))
+            )
+
+        mask_value = _sdpa_resolved("attn_mask", 3, None)
+        if mask_value is not None and not isinstance(mask_value, fx.Node):
+            return False
+        dropout_value = _sdpa_resolved("dropout_p", 4, 0)
+        if not _is_finite_number(dropout_value) or dropout_value != 0:
+            return False
+        causal_value = _sdpa_resolved("is_causal", 5, False)
+        if not isinstance(causal_value, bool):
+            return False
+        gqa_value = node.kwargs.get("enable_gqa", False)
+        if not isinstance(gqa_value, bool) or gqa_value:
+            return False
+        scale_value = node.kwargs.get("scale", None)
+        return scale_value is None or _is_finite_number(scale_value)
+    # MKT-1379: functional LayerNorm lifts under the parallel contract
+    # (literal positive normalized_shape, node-or-None affine operands,
+    # finite non-negative eps, bool cudnn_enable, no duplicate spellings).
+    if node.target is F.layer_norm or node.target is _aten_overload(
+        "layer_norm", "default"
+    ):
+        if not 2 <= len(node.args) <= 6:
+            return False
+        if not isinstance(node.args[0], fx.Node):
+            return False
+        if set(node.kwargs) - {"weight", "bias", "eps", "cudnn_enable"}:
+            return False
+        for offset, pname in enumerate(("weight", "bias", "eps", "cudnn_enable")):
+            if len(node.args) > 2 + offset and pname in node.kwargs:
+                return False
+        raw_shape = node.args[1]
+        if not isinstance(raw_shape, (tuple, list)) or not raw_shape:
+            return False
+        if any(
+            isinstance(dim, bool) or not isinstance(dim, int) or dim <= 0
+            for dim in raw_shape
+        ):
+            return False
+        for position, pname in ((2, "weight"), (3, "bias")):
+            aff = node.args[position] if len(node.args) > position else node.kwargs.get(pname)
+            if aff is not None and not isinstance(aff, fx.Node):
+                return False
+        eps_value = node.args[4] if len(node.args) > 4 else node.kwargs.get("eps", 1e-5)
+        if (
+            isinstance(eps_value, bool)
+            or not isinstance(eps_value, (int, float))
+            or eps_value != eps_value
+            or eps_value in (float("inf"), float("-inf"))
+            or eps_value < 0
+        ):
+            return False
+        cudnn_value = (
+            node.args[5] if len(node.args) > 5 else node.kwargs.get("cudnn_enable", True)
+        )
+        return isinstance(cudnn_value, bool)
+    # MKT-1350: ``torch.sigmoid`` (function) and the ``sigmoid`` method join
+    # the accepted set alongside ``aten.sigmoid.default``; the in-place
+    # ``sigmoid_`` overload is never registered.
+    if (
+        node.target is torch.sigmoid
+        or node.target is _aten_overload("sigmoid", "default")
+        or (node.op == "call_method" and node.target == "sigmoid")
+    ):
+        return not node.kwargs
+    # MKT-1348: addmm lifts only as the plain ``input + mat1 @ mat2`` the
+    # canonical expansion denotes: three or five positional arguments,
+    # beta/alpha numeric 1 (positional, keyword, or omitted), no other
+    # keyword, and never both spellings of a scale.
+    if (
+        node.target is torch.addmm
+        or node.target is _ATEN_ADDMM_DEFAULT
+        or (node.op == "call_method" and node.target == "addmm")
+    ):
+        if len(node.args) not in (3, 5):
+            return False
+        if set(node.kwargs) - {"beta", "alpha"}:
+            return False
+        if len(node.args) == 5 and {"beta", "alpha"} & set(node.kwargs):
+            return False
+        beta_value = node.args[3] if len(node.args) == 5 else node.kwargs.get("beta", 1)
+        alpha_value = node.args[4] if len(node.args) == 5 else node.kwargs.get("alpha", 1)
+
+        def _is_numeric_one(value: Any) -> bool:
+            return (
+                isinstance(value, (int, float))
+                and not isinstance(value, bool)
+                and value == 1
+            )
+
+        return _is_numeric_one(beta_value) and _is_numeric_one(alpha_value)
+    # MKT-1349: clone lifts only as preserve/contiguous memory-format
+    # copies (one positional arg, no other keyword); expand lifts only
+    # with concrete int sizes >= -1 and no keywords.
+    if (
+        node.target is torch.clone
+        or node.target is _ATEN_CLONE_DEFAULT
+        or (node.op == "call_method" and node.target == "clone")
+    ):
+        if len(node.args) != 1 or set(node.kwargs) - {"memory_format"}:
+            return False
+        fmt_value = node.kwargs.get("memory_format", torch.preserve_format)
+        return fmt_value is torch.preserve_format or fmt_value is torch.contiguous_format
+    if node.target is _ATEN_EXPAND_DEFAULT or (
+        node.op == "call_method" and node.target == "expand"
+    ):
+        if node.kwargs or len(node.args) < 2:
+            return False
+        if len(node.args) == 2 and isinstance(node.args[1], (tuple, list)):
+            expand_sizes: tuple[Any, ...] = tuple(node.args[1])
+        else:
+            expand_sizes = tuple(node.args[1:])
+        return all(
+            isinstance(size, int) and not isinstance(size, bool) and size >= -1
+            for size in expand_sizes
+        )
+    # MKT-1353: select lifts only as the three-positional-argument form
+    # with literal non-bool int dim/index and no keywords.
+    if (
+        node.target is torch.select
+        or node.target is _ATEN_SELECT_INT
+        or (node.op == "call_method" and node.target == "select")
+    ):
+        if node.kwargs or len(node.args) != 3:
+            return False
+        return all(
+            isinstance(value, int) and not isinstance(value, bool)
+            for value in node.args[1:]
+        )
     kwargs_allowed = (
         not node.kwargs
         or (
@@ -241,6 +424,7 @@ def _legacy_is_algebraic_node(node: fx.Node, modules: dict[str, nn.Module]) -> b
         torch.relu,
         F.gelu,
         F.silu,
+        torch.sigmoid,
         torch.unsqueeze,
         torch.squeeze,
         torch.unflatten,
@@ -267,6 +451,7 @@ def _legacy_is_algebraic_node(node: fx.Node, modules: dict[str, nn.Module]) -> b
         "unflatten",
         "split",
         "chunk",
+        "sigmoid",
     ):
         return True
     return False
@@ -317,6 +502,9 @@ def test_liftable_descriptors_cover_the_canonical_gate_targets() -> None:
         torch.matmul,
         torch.mm,
         torch.bmm,
+        torch.addmm,
+        torch.clone,
+        torch.select,
         torch.transpose,
         torch.t,
         torch.permute,
@@ -327,6 +515,7 @@ def test_liftable_descriptors_cover_the_canonical_gate_targets() -> None:
         torch.relu,
         F.gelu,
         F.silu,
+        torch.sigmoid,
         torch.unsqueeze,
         torch.squeeze,
         torch.unflatten,
@@ -336,6 +525,9 @@ def test_liftable_descriptors_cover_the_canonical_gate_targets() -> None:
         torch.chunk,
         torch.einsum,
         F.conv2d,
+        # MKT-1379: whole-block functional forms join the liftable set.
+        F.scaled_dot_product_attention,
+        F.layer_norm,
     }
     # ``torch.export`` graphs carry ATen overloads as their call_function
     # targets; the layout overloads resolve to the same liftable descriptors.
@@ -354,6 +546,8 @@ def test_liftable_descriptors_cover_the_canonical_gate_targets() -> None:
         ("relu", "default"),
         ("gelu", "default"),
         ("silu", "default"),
+        # MKT-1350: aten.sigmoid joins the liftable descriptors.
+        ("sigmoid", "default"),
         ("unsqueeze", "default"),
         ("squeeze", "default"),
         ("squeeze", "dim"),
@@ -363,6 +557,16 @@ def test_liftable_descriptors_cover_the_canonical_gate_targets() -> None:
         ("split", "Tensor"),
         ("split_with_sizes", "default"),
         ("chunk", "default"),
+        # MKT-1348: aten.addmm joins the liftable descriptors.
+        ("addmm", "default"),
+        # MKT-1349: aten.clone/expand join the liftable descriptors.
+        ("clone", "default"),
+        ("expand", "default"),
+        # MKT-1353: aten.select.int joins the liftable descriptors.
+        ("select", "int"),
+        # MKT-1379: aten SDPA / layer_norm overloads join the liftable set.
+        ("scaled_dot_product_attention", "default"),
+        ("layer_norm", "default"),
         # MKT-1342: ATen elementwise spellings join the liftable descriptors.
         ("add", "Tensor"),
         ("add", "Scalar"),
@@ -381,6 +585,11 @@ def test_liftable_descriptors_cover_the_canonical_gate_targets() -> None:
         "matmul",
         "bmm",
         "mm",
+        "addmm",
+        "sigmoid",
+        "clone",
+        "expand",
+        "select",
         "transpose",
         "t",
         "permute",
@@ -409,9 +618,7 @@ def test_cost_only_descriptors_cover_the_cost_model_targets() -> None:
     """Cost-only descriptors describe exactly the targets the cost model classifies."""
     cost_only = [descriptor for descriptor in OP_REGISTRY.values() if not descriptor.liftable]
     assert {descriptor.name for descriptor in cost_only} == {
-        "addmm",
-        "scaled_dot_product_attention",
-        "clone",
+        # MKT-1379: SDPA and functional LayerNorm left the cost-only set;
         # call_module-only descriptors: shaped by the metadata propagator and
         # priced by the cost model's dedicated module branches, but opaque to
         # the lifting gate.
@@ -445,9 +652,6 @@ def test_cost_only_descriptors_cover_the_cost_model_targets() -> None:
         name for descriptor in cost_only for name in descriptor.method_names
     }
     expected_functions = {
-        torch.addmm,
-        F.scaled_dot_product_attention,
-        torch.clone,
         torch.mean,
         torch.sum,
         torch.narrow,
@@ -456,9 +660,6 @@ def test_cost_only_descriptors_cover_the_cost_model_targets() -> None:
     # them: torch.export graphs carry them as call_function targets, and the
     # registry resolves them defensively.
     for name, overload in (
-        ("addmm", "default"),
-        ("scaled_dot_product_attention", "default"),
-        ("clone", "default"),
         ("mean", "dim"),
         ("sum", "dim_IntList"),
         ("narrow", "default"),
@@ -467,9 +668,7 @@ def test_cost_only_descriptors_cover_the_cost_model_targets() -> None:
         if target is not None:
             expected_functions.add(target)
     assert registered_functions == expected_functions
-    # The Tensor.addmm method spelling was classified by the pre-registry
-    # "addmm" name match, so it stays classified.
-    assert registered_methods == {"addmm", "clone", "mean", "sum", "narrow"}
+    assert registered_methods == {"mean", "sum", "narrow"}
 
 
 def test_call_targets_are_unique_across_descriptors() -> None:
@@ -578,6 +777,9 @@ def test_equivalent_spellings_map_to_one_descriptor() -> None:
     assert lookup_op(function_nodes[torch.clone]) is lookup_op(
         method_nodes["clone"]
     )
+    assert lookup_op(function_nodes[torch.select]) is lookup_op(
+        method_nodes["select"]
+    )
     # The ATen default overload resolves to the same descriptor as the F.*
     # spelling: torch.export and eager graphs cost identically.
     assert lookup_op(function_nodes[F.scaled_dot_product_attention]) is lookup_op(
@@ -613,7 +815,9 @@ def test_atten_overloads_resolve_to_the_canonical_descriptors() -> None:
             s = x.split(2, dim=0)
             k = x.chunk(2, dim=0)
             t = x.split([2, 2], dim=0)
-            return a, b, c, d, e, f, g, h, s[0], k[0], t[1]
+            ex = x.expand(4, 8)
+            se = x.select(0, 1)
+            return a, b, c, d, e, f, g, h, s[0], k[0], t[1], ex, se
 
     x = torch.randn(4, 8)
     ep = torch.export.export(_AtenLayoutOps().eval(), (x,), strict=False)
@@ -630,7 +834,11 @@ def test_atten_overloads_resolve_to_the_canonical_descriptors() -> None:
         (("split", "Tensor"), "split", True),
         (("split_with_sizes", "default"), "split", True),
         (("chunk", "default"), "chunk", True),
-        (("clone", "default"), "clone", False),
+        # MKT-1349: clone and expand are liftable (guarded for clone).
+        (("clone", "default"), "clone", True),
+        (("expand", "default"), "expand", True),
+        # MKT-1353: select.int is liftable.
+        (("select", "int"), "select", True),
     ]
     seen: set[str] = set()
     for (name, overload), descriptor_name, liftable in expected:
@@ -644,7 +852,7 @@ def test_atten_overloads_resolve_to_the_canonical_descriptors() -> None:
         assert _is_algebraic_node(node, modules) is liftable
         seen.add(descriptor_name)
     # The export graph exercises every overload group above.
-    assert {"reshape", "transpose", "permute", "contiguous", "split", "chunk", "clone"} <= seen
+    assert {"reshape", "transpose", "permute", "contiguous", "split", "chunk", "clone", "expand", "select"} <= seen
     # detach is elided by canonicalization before the gate sees it.
     detach = _aten_overload("detach", "default")
     if detach is not None:
@@ -662,8 +870,10 @@ def test_lookup_op_unknown_targets_return_none() -> None:
     assert lookup_op(function_nodes[view]) is None
     # Unknown methods, including elementwise method spellings that were never
     # registered (x.add(y) was not algebraic before the registry either).
-    for name in ("sigmoid", "add", "sub", "mul", "div", "neg"):
+    # MKT-1350 registers the sigmoid method spelling.
+    for name in ("add", "sub", "mul", "div", "neg"):
         assert lookup_op(method_nodes[name]) is None
+    assert lookup_op(method_nodes["sigmoid"]) is not None
     assert lookup_op(method_nodes["transpose"]) is not None  # method space works
     # Every non-call node kind resolves to None (placeholder, get_attr,
     # call_module, output).
@@ -758,17 +968,23 @@ def test_keyword_bearing_nodes_are_gated_by_the_pass_not_the_registry() -> None:
         ("call_function", "add"),
         ("call_method", "transpose"),
         ("call_function", "split"),
+        # MKT-1379: the fx tracer materialises F.layer_norm's default
+        # weight/bias/eps as keywords; the validated spelling accepts them.
+        ("call_function", "layer_norm"),
     }
     for node in kwarg_nodes:
         # The registry still resolves the target...
         assert lookup_op(node) is not None
         # ...and the lifting gate accepts exactly the documented keyword
         # whitelist: cat/split/chunk route ``dim`` as a keyword, an add
-        # routes ``alpha`` (accepted only at numeric 1, MKT-1342), and
-        # everything else (a keyword transpose) stays opaque.
+        # routes ``alpha`` (accepted only at numeric 1, MKT-1342), the
+        # traced LayerNorm defaults pass the MKT-1379 spelling contract,
+        # and everything else (a keyword transpose) stays opaque.
         kind = (node.op, getattr(node.target, "__name__", node.target))
-        expected = kind == ("call_function", "split") or (
-            kind == ("call_function", "add") and node.kwargs.get("alpha") == 1
+        expected = (
+            kind == ("call_function", "split")
+            or kind == ("call_function", "layer_norm")
+            or (kind == ("call_function", "add") and node.kwargs.get("alpha") == 1)
         )
         assert _is_algebraic_node(node, modules) is expected
         assert _legacy_is_algebraic_node(node, modules) is expected
@@ -792,6 +1008,8 @@ def test_registry_descriptor_invariants() -> None:
         "contiguous",
         "linear",
         "addmm",
+        "expand",
+        "select",
         "scaled_dot_product_attention",
         "getitem",
         "split",
@@ -804,6 +1022,7 @@ def test_registry_descriptor_invariants() -> None:
         "conv3d",
         "conv_transpose2d",
         "layer_norm",
+        "layer_norm_functional",
         "group_norm",
         "instance_norm",
         "rms_norm",
@@ -814,6 +1033,7 @@ def test_registry_descriptor_invariants() -> None:
         "relu",
         "gelu",
         "silu",
+        "sigmoid",
         "unsqueeze",
         "squeeze",
         "unflatten",
@@ -852,6 +1072,8 @@ def test_registry_semantic_flags() -> None:
         "reshape",
         "view",
         "contiguous",
+        "expand",
+        "select",
         "flatten",
         "unsqueeze",
         "squeeze",
@@ -870,6 +1092,10 @@ def test_registry_semantic_flags() -> None:
         "matmul",
         "mm",
         "bmm",
+        "addmm",
+        "clone",
+        "expand",
+        "select",
         "transpose",
         "t",
         "permute",
@@ -881,6 +1107,7 @@ def test_registry_semantic_flags() -> None:
         "relu",
         "gelu",
         "silu",
+        "sigmoid",
         "unsqueeze",
         "squeeze",
         "unflatten",
@@ -890,6 +1117,9 @@ def test_registry_semantic_flags() -> None:
         "split",
         "chunk",
         "conv2d_functional",
+        # MKT-1379: whole-block functional forms are liftable citizens.
+        "scaled_dot_product_attention",
+        "layer_norm_functional",
     }
     batch_equivariant = {name for name, d in OP_REGISTRY.items() if d.batch_equivariant}
     assert batch_equivariant == {
@@ -904,6 +1134,7 @@ def test_registry_semantic_flags() -> None:
         "relu",
         "gelu",
         "silu",
+        "sigmoid",
         "clone",
         # The call_module descriptors keep their per-sample meaning under a
         # prepended batch axis (eval-mode norms use running statistics);
@@ -915,6 +1146,7 @@ def test_registry_semantic_flags() -> None:
         "conv_transpose2d",
         "fwht",  # the FWHT acts on the last axis only: per-sample meaning survives a prepended batch axis
         "layer_norm",
+        "layer_norm_functional",
         "group_norm",
         "instance_norm",
         "rms_norm",
@@ -923,7 +1155,7 @@ def test_registry_semantic_flags() -> None:
     # Exact-rank contractions and dim-indexed layout ops are not equivariant
     # under a prepended batch dimension.
     for name in ("mm", "bmm", "transpose", "t", "permute", "reshape", "view",
-                 "flatten", "unsqueeze", "squeeze", "unflatten", "multihead_attention"):
+                 "flatten", "unsqueeze", "squeeze", "unflatten", "expand", "select", "multihead_attention"):
         assert OP_REGISTRY[name].batch_equivariant is False
     # Metadata modelling boundaries: layout ops cost no arithmetic,
     # contiguous()/clone model their dense copy, linear defers to matmul+add,
@@ -937,12 +1169,16 @@ def test_registry_semantic_flags() -> None:
         "view",
         "contiguous",
         "clone",
+        "expand",
+        "select",
         "getitem",
         "split",
         "chunk",
     ):
         assert OP_REGISTRY[name].flops_fn is not None
     assert OP_REGISTRY["view"].mem_bytes_fn is None
+    assert OP_REGISTRY["expand"].mem_bytes_fn is None
+    assert OP_REGISTRY["select"].mem_bytes_fn is None
     assert OP_REGISTRY["contiguous"].mem_bytes_fn is not None
     assert OP_REGISTRY["clone"].mem_bytes_fn is not None
     assert OP_REGISTRY["linear"].flops_fn is None
@@ -971,6 +1207,10 @@ _REVIEWED_LIFTABLE_NAMES = frozenset(
         "matmul",
         "mm",
         "bmm",
+        "addmm",
+        "clone",
+        "expand",
+        "select",
         "transpose",
         "t",
         "permute",
@@ -982,6 +1222,7 @@ _REVIEWED_LIFTABLE_NAMES = frozenset(
         "relu",
         "gelu",
         "silu",
+        "sigmoid",
         "unsqueeze",
         "squeeze",
         "unflatten",
@@ -991,6 +1232,12 @@ _REVIEWED_LIFTABLE_NAMES = frozenset(
         "split",
         "chunk",
         "conv2d_functional",
+        # MKT-1379: whole-block functional forms enter the reviewed set
+        # consciously -- both are ATen/functional stride-transparent ops
+        # (values only, never raw pointers), and neither models a dense
+        # copy or carries a call_module spelling.
+        "scaled_dot_product_attention",
+        "layer_norm_functional",
     }
 )
 
@@ -1028,8 +1275,9 @@ def _liftable_transparency_violations(
       module), it carries no second liftable module spelling;
     - every ``call_function`` target is an ATen-namespace overload or a
       ``torch``/``torch.*``/operator-layer callable (never a plugin overload);
-    - it models no dense-copy traffic unless it is ``contiguous`` (the only
-      materializing layout op, guarded by the opaque-consumer gate).
+    - it models no dense-copy traffic unless it is ``contiguous`` or
+      ``clone`` (the guarded materializers, each behind its
+      opaque-consumer gate).
     """
     violations: list[str] = []
     for name, descriptor in entries:
@@ -1049,9 +1297,13 @@ def _liftable_transparency_violations(
                     f"{name}: liftable function target {target!r} is not an "
                     "ATen/functional spelling"
                 )
-        if descriptor.layout_only and descriptor.mem_bytes_fn is not None and name != "contiguous":
+        if (
+            descriptor.layout_only
+            and descriptor.mem_bytes_fn is not None
+            and name not in ("contiguous", "clone")
+        ):
             violations.append(f"{name}: second materializing layout op")
-        if descriptor.mem_bytes_fn is _copy_mem_bytes and name != "contiguous":
+        if descriptor.mem_bytes_fn is _copy_mem_bytes and name not in ("contiguous", "clone"):
             violations.append(f"{name}: liftable descriptor models a dense copy")
     return violations
 
@@ -1313,18 +1565,28 @@ def test_is_algebraic_node_expected_results() -> None:
         torch.matmul,
         torch.mm,
         torch.bmm,
+        torch.addmm,
+        torch.clone,
+        torch.select,
         torch.transpose,
         torch.t,
         torch.permute,
         torch.reshape,
         F.linear,
         torch.relu,
+        torch.sigmoid,
     ):
         assert _is_algebraic_node(function_nodes[target], modules) is True
+        assert _legacy_is_algebraic_node(function_nodes[target], modules) is True
     for name in (
         "matmul",
         "bmm",
         "mm",
+        "addmm",
+        "sigmoid",
+        "clone",
+        "expand",
+        "select",
         "transpose",
         "t",
         "permute",
@@ -1333,30 +1595,27 @@ def test_is_algebraic_node_expected_results() -> None:
         "contiguous",
     ):
         assert _is_algebraic_node(method_nodes[name], modules) is True
-    # Method spellings of elementwise ops were never algebraic and stay so.
-    for name in ("add", "sub", "mul", "div", "neg", "sigmoid"):
+    # Method spellings of elementwise ops were never algebraic and stay so
+    # (the sigmoid method spelling lifts since MKT-1350, asserted above).
+    for name in ("add", "sub", "mul", "div", "neg"):
         assert _is_algebraic_node(method_nodes[name], modules) is False
-    # Cost-only descriptors resolve in the registry but stay opaque to the
-    # gate: the accepted set is exactly the liftable subset, for both the
-    # registry-wired gate and the independent contract copy.
+    # MKT-1379: the whole-block SDPA spellings and functional LayerNorm
+    # resolve to liftable descriptors and pass the gate under the validated
+    # spelling contract (the traced nodes carry only omitted defaults).
     for target in (
-        torch.addmm,
         F.scaled_dot_product_attention,
-        torch.clone,
         _ATEN_SDPA,
+        F.layer_norm,
     ):
         assert lookup_op(function_nodes[target]) is not None
-        assert _is_algebraic_node(function_nodes[target], modules) is False
-        assert _legacy_is_algebraic_node(function_nodes[target], modules) is False
+        assert lookup_op(function_nodes[target]).liftable is True
+        assert _is_algebraic_node(function_nodes[target], modules) is True
+        assert _legacy_is_algebraic_node(function_nodes[target], modules) is True
     # Selection and tuple-value forms lower into the e-graph (MKT-205).
     for target in (operator.getitem, torch.split, torch.chunk):
         assert lookup_op(function_nodes[target]) is not None
         assert _is_algebraic_node(function_nodes[target], modules) is True
         assert _legacy_is_algebraic_node(function_nodes[target], modules) is True
-    for name in ("addmm", "clone"):
-        assert lookup_op(method_nodes[name]) is not None
-        assert _is_algebraic_node(method_nodes[name], modules) is False
-        assert _legacy_is_algebraic_node(method_nodes[name], modules) is False
     for name in ("split", "chunk"):
         assert lookup_op(method_nodes[name]) is not None
         assert _is_algebraic_node(method_nodes[name], modules) is True

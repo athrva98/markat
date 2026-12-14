@@ -13,10 +13,10 @@
 use crate::egraph::{dim_to_attr, Attr, ClassMeta, Dim, EGraph, ENode};
 use crate::ematching::{subst_get, Pattern, Subst};
 use crate::fastmap::FastSet;
-use crate::slots::{concrete_shape, Layout};
+use crate::slots::{concrete_shape, symbolic_shape, Layout, SymDim};
 
 /// The standard rule names in their canonical application order.
-pub const RULE_NAMES: [&str; 57] = [
+pub const RULE_NAMES: [&str; 70] = [
     "add_zero_right",
     "add_zero_left",
     "sub_zero",
@@ -26,6 +26,8 @@ pub const RULE_NAMES: [&str; 57] = [
     "div_one",
     "double_neg",
     "redundant_contiguous",
+    "redundant_clone",
+    "expand_identity",
     "mul_const_assoc",
     "div_const_to_mul_recip",
     "absorb_scale_into_matmul",
@@ -43,6 +45,11 @@ pub const RULE_NAMES: [&str; 57] = [
     "reshape_collapse",
     "reshape_identity",
     "transpose_matmul_duality",
+    "permute_matmul_duality",
+    "matmul_transpose_assoc_right",
+    "matmul_transpose_assoc_left",
+    "matmul_permute_assoc_right",
+    "matmul_permute_assoc_left",
     "layout_canonical_permute",
     "layout_canonical_transpose",
     "layout_canonical_reshape",
@@ -74,6 +81,12 @@ pub const RULE_NAMES: [&str; 57] = [
     "slice_matmul",
     "conv2d_1x1_to_matmul",
     "conv2d_1x1_bias_to_matmul",
+    "layer_norm_transpose_outer",
+    "sdpa_transpose_batch",
+    "layer_norm_permute_outer",
+    "sdpa_permute_batch",
+    "layer_norm_reshape_outer",
+    "sdpa_reshape_batch",
 ];
 
 /// Layout e-nodes the slot map composes.
@@ -132,6 +145,8 @@ pub fn pattern_for(name: &str) -> Option<Pattern> {
         "div_one" => Pattern::op("div", vec![x, y]),
         "double_neg" => Pattern::op("neg", vec![Pattern::op("neg", vec![x])]),
         "redundant_contiguous" => Pattern::op("contiguous", vec![x]),
+        "redundant_clone" => Pattern::op("clone", vec![x]),
+        "expand_identity" => Pattern::op("expand", vec![x]),
         "mul_const_assoc" => Pattern::op("mul", vec![Pattern::op("mul", vec![x, y]), z]),
         "div_const_to_mul_recip" => Pattern::op("div", vec![x, y]),
         "absorb_scale_into_matmul" => {
@@ -180,6 +195,35 @@ pub fn pattern_for(name: &str) -> Option<Pattern> {
         "transpose_matmul_duality" => {
             Pattern::op("transpose", vec![Pattern::op("matmul", vec![x, y])])
         }
+        "permute_matmul_duality" => Pattern::op("permute", vec![Pattern::op("matmul", vec![x, y])]),
+        "matmul_transpose_assoc_right" => Pattern::op(
+            "matmul",
+            vec![
+                Pattern::op("transpose", vec![Pattern::op("matmul", vec![x, y])]),
+                z,
+            ],
+        ),
+        "matmul_transpose_assoc_left" => Pattern::op(
+            "matmul",
+            vec![
+                x,
+                Pattern::op("transpose", vec![Pattern::op("matmul", vec![y, z])]),
+            ],
+        ),
+        "matmul_permute_assoc_right" => Pattern::op(
+            "matmul",
+            vec![
+                Pattern::op("permute", vec![Pattern::op("matmul", vec![x, y])]),
+                z,
+            ],
+        ),
+        "matmul_permute_assoc_left" => Pattern::op(
+            "matmul",
+            vec![
+                x,
+                Pattern::op("permute", vec![Pattern::op("matmul", vec![y, z])]),
+            ],
+        ),
         "concat_matmul_fuse" => Pattern::op(
             "matmul",
             vec![
@@ -213,6 +257,18 @@ pub fn pattern_for(name: &str) -> Option<Pattern> {
             "conv2d",
             vec![Pattern::var("x"), Pattern::var("w"), Pattern::var("b")],
         ),
+        // MKT-1391 consumer-side cross-wall patterns: the layout is the
+        // outer op and the whole-block class binds to `x`; the apply fn
+        // walks that class for the first `layer_norm`/`sdpa` e-node.
+        "layer_norm_transpose_outer" | "sdpa_transpose_batch" => {
+            Pattern::op("transpose", vec![Pattern::var("x")])
+        }
+        "layer_norm_permute_outer" | "sdpa_permute_batch" => {
+            Pattern::op("permute", vec![Pattern::var("x")])
+        }
+        "layer_norm_reshape_outer" | "sdpa_reshape_batch" => {
+            Pattern::op("reshape", vec![Pattern::var("x")])
+        }
         _ => return None,
     };
     Some(pattern)
@@ -543,6 +599,40 @@ fn div_tensor_const_refused(bounds: ConstBounds, tag: &str) -> bool {
     }
 }
 
+/// Whether a synthesized matmul intermediate must be refused (MKT-1364):
+/// its sound `matmul_const_bounds` bound is non-finite or exceeds the target
+/// dtype maximum, or the whole bound lies below the smallest normal (every
+/// nonzero intermediate element is then subnormal). `None` bounds (runtime or
+/// unsummarised operands) keep the legacy fire. Mirrors
+/// `_matmul_intermediate_refused` in `rules.py`.
+fn matmul_intermediate_refused(bounds: Option<ConstBounds>, tag: &str) -> bool {
+    let Some(bounds) = bounds else {
+        return false;
+    };
+    let (max_finite, min_normal) = match float_extremes(tag) {
+        Some((max_finite, _, min_normal)) => (max_finite, Some(min_normal)),
+        None => (f64::MAX, None),
+    };
+    if !bounds.0.is_finite() || bounds.0 > max_finite {
+        return true;
+    }
+    match min_normal {
+        Some(min_normal) => bounds.0 > 0.0 && bounds.0 < min_normal,
+        None => false,
+    }
+}
+
+/// Whether a synthesized `A + B` branch-merge intermediate is refused when
+/// both summands carry const bounds and their max-magnitude sum crosses the
+/// dtype maximum (MKT-1364). Unknown bounds keep the legacy fire. Mirrors
+/// `_add_intermediate_refused` in `rules.py`.
+fn add_intermediate_refused(first: &ClassMeta, second: &ClassMeta, tag: &str) -> bool {
+    match tensor_bounds_or_none(first, second) {
+        Some(bounds) => add_tensor_const_refused(bounds, tag),
+        None => false,
+    }
+}
+
 /// Inverse-constant cancellation target (`(x + c) - c` / `(x - c) + c` -> `x`).
 ///
 /// Mirrors `_const_cancel` in `rules.py`: integer dtypes only (the Z/2^n ring
@@ -692,6 +782,35 @@ fn dims_of(values: &[i64]) -> Vec<Dim> {
     values.iter().map(|value| Dim::Int(*value)).collect()
 }
 
+/// Canonical monomial shape of a class (MKT-1383), or `None`.
+///
+/// Unlike [`concrete`], symbolic extents canonicalise to [`SymDim`] factors
+/// instead of disabling the layout algebra. Non-monomial extents decline.
+fn symbolic(eg: &mut EGraph, cid: usize) -> Option<Vec<SymDim>> {
+    let shape = eg.meta(cid).shape.clone();
+    symbolic_shape(&shape)
+}
+
+/// `egraph::Dim` spelling of monomial extents (class-meta boundary).
+fn dims_of_sym(values: &[SymDim]) -> Vec<Dim> {
+    values.iter().map(SymDim::to_dim).collect()
+}
+
+/// Positional monomial-dimension attributes of an e-node tuple, or `None`.
+fn attr_dim_tuple(node: &ENode, index: usize) -> Option<Vec<SymDim>> {
+    match node.attrs.get(index)? {
+        Attr::Tuple(items) => items
+            .iter()
+            .map(|item| match item {
+                Attr::Int(value) => Some(SymDim::Int(*value)),
+                Attr::Str(text) => SymDim::parse(text),
+                _ => None,
+            })
+            .collect(),
+        _ => None,
+    }
+}
+
 /// Compose one layout e-node on top of `layout`.
 ///
 /// Malformed attributes are skipped, matching the crate-level divergence note;
@@ -705,7 +824,7 @@ pub fn apply_layout_node(layout: &Layout, node: &ENode) -> Option<Layout> {
             }
             layout.transpose(attr_int(node, 0)?, attr_int(node, 1)?)
         }
-        "reshape" => layout.reshape(&attr_int_tuple(node, 0)?),
+        "reshape" => layout.reshape(&attr_dim_tuple(node, 0)?),
         "flatten" => match node.attrs.len() {
             0 => layout.flatten(0, -1),
             1 => layout.flatten(attr_int(node, 0)?, -1),
@@ -713,7 +832,7 @@ pub fn apply_layout_node(layout: &Layout, node: &ENode) -> Option<Layout> {
         },
         "unflatten" => {
             let dim = attr_int(node, 0)?;
-            layout.unflatten(dim, &attr_int_tuple(node, 1)?)
+            layout.unflatten(dim, &attr_dim_tuple(node, 1)?)
         }
         "unsqueeze" => layout.unsqueeze(attr_int(node, 0)?),
         "squeeze" => {
@@ -791,7 +910,7 @@ fn class_layout_inner(
     if !visiting.insert(root) {
         return None;
     }
-    let shape = concrete(eg, root);
+    let shape = symbolic(eg, root);
     let result = (|| {
         let shape = shape?;
         let nodes: Vec<ENode> = eg
@@ -807,7 +926,7 @@ fn class_layout_inner(
                     continue;
                 }
                 let base = eg.find(node.args[0]);
-                if concrete(eg, base).as_deref() == Some(layout.base_shape.as_slice()) {
+                if symbolic(eg, base).as_deref() == Some(layout.base_shape.as_slice()) {
                     return Some((base, layout));
                 }
             }
@@ -831,7 +950,7 @@ fn class_layout_inner(
 /// Add or look up the canonical e-class representing `layout` over `base`.
 pub fn canonical_slot_class(eg: &mut EGraph, base: usize, layout: &Layout) -> Option<usize> {
     let base_root = eg.find(base);
-    if concrete(eg, base_root).as_deref() != Some(layout.base_shape.as_slice()) {
+    if symbolic(eg, base_root).as_deref() != Some(layout.base_shape.as_slice()) {
         return None;
     }
     if layout.is_identity() {
@@ -839,7 +958,8 @@ pub fn canonical_slot_class(eg: &mut EGraph, base: usize, layout: &Layout) -> Op
     }
     let base_meta = eg.meta(base_root).clone();
     let meta = ClassMeta {
-        shape: Some(dims_of(&layout.shape)),
+        conflict: None,
+        shape: Some(dims_of_sym(&layout.shape)),
         dtype: base_meta.dtype,
         is_const: base_meta.is_const,
         scalar_val: None,
@@ -872,8 +992,13 @@ fn adjusted_broadcast(eg: &mut EGraph, other: usize, moved: &Layout) -> Option<u
     }
     let mut padded = vec![1i64; rank - other_shape.len()];
     padded.extend_from_slice(&other_shape);
-    let identity = Layout::identity(&other_shape)?;
-    let resized = identity.reshape(&padded)?;
+    let other_sym: Vec<SymDim> = other_shape
+        .iter()
+        .map(|value| SymDim::Int(*value))
+        .collect();
+    let identity = Layout::identity(&other_sym)?;
+    let padded_sym: Vec<SymDim> = padded.iter().map(|value| SymDim::Int(*value)).collect();
+    let resized = identity.reshape(&padded_sym)?;
     let adjusted = resized.permute(&permutation)?;
     canonical_slot_class(eg, other_root, &adjusted)
 }
@@ -954,7 +1079,8 @@ fn apply_layout_pushdown(
         let main_meta = eg.meta(main_root).clone();
         if !binary {
             let meta = ClassMeta {
-                shape: Some(dims_of(&moved.shape)),
+                conflict: None,
+                shape: Some(dims_of_sym(&moved.shape)),
                 dtype: main_meta.dtype,
                 is_const: main_meta.is_const,
                 scalar_val: None,
@@ -967,7 +1093,7 @@ fn apply_layout_pushdown(
         };
         let other_root = eg.find(other);
         let other_meta = eg.meta(other_root).clone();
-        let moved_shape = Some(dims_of(&moved.shape));
+        let moved_shape = Some(dims_of_sym(&moved.shape));
         let Some(adjusted_shape) = concrete(eg, adjusted) else {
             continue;
         };
@@ -980,6 +1106,7 @@ fn apply_layout_pushdown(
             vec![adjusted, moved_cid]
         };
         let meta = ClassMeta {
+            conflict: None,
             shape: moved_shape,
             dtype: main_meta.dtype,
             is_const: main_meta.is_const && other_meta.is_const,
@@ -989,6 +1116,813 @@ fn apply_layout_pushdown(
         return Some(eg.add(ENode::new(ew_op, args, Vec::new()), Some(meta)));
     }
     None
+}
+
+/// Canonical class of one layout e-node applied to `operand` (MKT-1391):
+/// compose onto the operand's slot layout when representable (mirrors
+/// `_compose_layout_over` in `rules.py`), else fall back to the direct
+/// layout e-node with the caller-computed expected shape. The slot
+/// algebra's reshape (flatten then split at axis 0) cannot represent
+/// every prefix regrouping such as `(2, 6, 8) -> (2, 3, 2, 8)`.
+fn compose_layout_over(
+    eg: &mut EGraph,
+    operand: usize,
+    template: &ENode,
+    expected_shape: &[i64],
+) -> usize {
+    if let Some((base, layout)) = class_layout(eg, operand) {
+        if let Some(moved) = apply_layout_node(&layout, template) {
+            if let Some(canonical) = canonical_slot_class(eg, base, &moved) {
+                return canonical;
+            }
+        }
+    }
+    let operand_root = eg.find(operand);
+    let operand_meta = meta(eg, operand_root);
+    add_node_attrs(
+        eg,
+        &template.op,
+        vec![operand_root],
+        template.attrs.clone(),
+        ClassMeta {
+            shape: Some(dims_of(expected_shape)),
+            dtype: operand_meta.dtype,
+            is_const: operand_meta.is_const,
+            scalar_val: None,
+            const_bounds: None,
+            conflict: None,
+        },
+    )
+}
+
+/// First `layout_op` e-node in `cid` whose child is `x` (MKT-1391).
+fn crosswall_first_outer(eg: &mut EGraph, cid: usize, x: usize, layout_op: &str) -> Option<ENode> {
+    nodes_of(eg, cid)
+        .into_iter()
+        .find(|node| node.op == layout_op && !node.args.is_empty() && eg.find(node.args[0]) == x)
+}
+
+/// Pushed operand shapes, pushed output shape, and the mask layout
+/// template/expected shape for one SDPA batch rule (MKT-1391).
+type CrosswallPushed = (Vec<Vec<i64>>, Vec<i64>, Option<ENode>, Option<Vec<i64>>);
+
+/// Checked product of concrete extents; `None` on overflow (decline).
+fn prod_extents(values: &[i64]) -> Option<i64> {
+    values
+        .iter()
+        .try_fold(1i64, |acc, value| acc.checked_mul(*value))
+}
+
+/// Resolve one `-1` in a reshape target against `total`. Mirrors
+/// `_resolve_target_shape` in `rules.py`; any other negative declines via
+/// the caller's extent checks (a second `-1` or a negative extent makes
+/// the product test fail -- checked explicitly here for parity).
+fn resolve_target_shape(target: &[i64], total: i64) -> Option<Vec<i64>> {
+    let mut resolved: Vec<i64> = Vec::with_capacity(target.len());
+    let mut inferred: Option<usize> = None;
+    let mut known: i64 = 1;
+    for &dim in target {
+        if dim == -1 {
+            if inferred.is_some() {
+                return None;
+            }
+            inferred = Some(resolved.len());
+            resolved.push(-1);
+            continue;
+        }
+        if dim < 0 {
+            return None;
+        }
+        known = known.checked_mul(dim)?;
+        resolved.push(dim);
+    }
+    match inferred {
+        None => {
+            if known == total {
+                Some(resolved)
+            } else {
+                None
+            }
+        }
+        Some(index) => {
+            if known == 0 || total % known != 0 {
+                return None;
+            }
+            resolved[index] = total / known;
+            Some(resolved)
+        }
+    }
+}
+
+/// Right-aligned broadcast of batch prefixes. Mirrors
+/// `_broadcast_batch_prefixes` in `rules.py`.
+fn broadcast_batch_prefixes(prefixes: &[Vec<i64>]) -> Option<Vec<i64>> {
+    let rank = prefixes.iter().map(Vec::len).max().unwrap_or(0);
+    let mut out = Vec::with_capacity(rank);
+    for i in 0..rank {
+        let extents: Vec<i64> = prefixes
+            .iter()
+            .map(|prefix| {
+                if i + prefix.len() >= rank {
+                    prefix[i + prefix.len() - rank]
+                } else {
+                    1
+                }
+            })
+            .collect();
+        let peak = extents.iter().copied().max().unwrap_or(1);
+        if extents.iter().any(|extent| *extent != 1 && *extent != peak) {
+            return None;
+        }
+        out.push(peak);
+    }
+    Some(out)
+}
+
+/// `layout(layer_norm(x)) -> layer_norm(layout(x))` for outer-only layouts
+/// (MKT-1391). Proof sketch and declining guards mirror
+/// `_apply_layer_norm_outer` in `rules.py`: normalization is per outer
+/// index over the trailing normalized suffix, so a layout re-indexing
+/// only outer axes (permute fixing normalized positions pointwise)
+/// moves whole normalized vectors intact and the affine lookup is
+/// unchanged. Declines: any normalized-axis contact, non-concrete or
+/// suffix-mismatched shapes, affine shape mismatch, `cudnn_enable`
+/// truthy (different kernel rounding), dtype tag mismatch/unknown, and
+/// a result class shape differing from the computed pushed shape.
+fn apply_layer_norm_outer(eg: &mut EGraph, cid: usize, x: usize, layout_op: &str) -> Option<usize> {
+    let x = eg.find(x);
+    let outer = crosswall_first_outer(eg, cid, x, layout_op)?;
+    let ln = nodes_of(eg, x)
+        .into_iter()
+        .find(|node| node.op == "layer_norm")?;
+    if !(1..=3).contains(&ln.args.len()) || ln.attrs.len() != 3 {
+        return None;
+    }
+    let normalized_shape = attr_int_tuple(&ln, 0)?;
+    if normalized_shape.is_empty() || attr_int(&ln, 2)? != 0 {
+        return None;
+    }
+    let in_cid = eg.find(ln.args[0]);
+    let in_shape = concrete(eg, in_cid)?;
+    let rank = in_shape.len();
+    let r = normalized_shape.len();
+    if r > rank || in_shape[rank - r..] != normalized_shape[..] {
+        return None;
+    }
+    for affine in &ln.args[1..] {
+        let affine_root = eg.find(*affine);
+        if concrete(eg, affine_root).as_deref() != Some(normalized_shape.as_slice()) {
+            return None;
+        }
+    }
+    let result_tag = dtype_tag_of(&meta(eg, cid).dtype).to_string();
+    let input_tag = dtype_tag_of(&meta(eg, in_cid).dtype).to_string();
+    let x_tag = dtype_tag_of(&meta(eg, x).dtype).to_string();
+    if result_tag.is_empty() || result_tag != input_tag || x_tag != input_tag {
+        return None;
+    }
+    let outer_rank = rank - r;
+    let pushed_shape: Vec<i64> = match layout_op {
+        "transpose" => {
+            if outer.attrs.len() != 2 {
+                return None;
+            }
+            let d0 = attr_int(&outer, 0)?;
+            let d1 = attr_int(&outer, 1)?;
+            let rank_i = rank as i64;
+            if !(-rank_i..rank_i).contains(&d0) || !(-rank_i..rank_i).contains(&d1) {
+                return None;
+            }
+            let p0 = d0.rem_euclid(rank_i) as usize;
+            let p1 = d1.rem_euclid(rank_i) as usize;
+            if p0.max(p1) >= outer_rank {
+                return None;
+            }
+            let mut shape = in_shape.clone();
+            shape.swap(p0, p1);
+            shape
+        }
+        "permute" => {
+            let raw = attr_int_tuple(&outer, 0)?;
+            if raw.len() != rank {
+                return None;
+            }
+            let rank_i = rank as i64;
+            if raw.iter().any(|d| !(-rank_i..rank_i).contains(d)) {
+                return None;
+            }
+            let perm: Vec<usize> = raw.iter().map(|d| d.rem_euclid(rank_i) as usize).collect();
+            let mut sorted = perm.clone();
+            sorted.sort_unstable();
+            if sorted != (0..rank).collect::<Vec<_>>() {
+                return None;
+            }
+            if perm[outer_rank..] != (outer_rank..rank).collect::<Vec<_>>()[..] {
+                return None;
+            }
+            perm.iter().map(|p| in_shape[*p]).collect()
+        }
+        _ => {
+            let target_raw = attr_int_tuple(&outer, 0)?;
+            let total = prod_extents(&in_shape)?;
+            let target = resolve_target_shape(&target_raw, total)?;
+            if target.len() < r || target[target.len() - r..] != normalized_shape[..] {
+                return None;
+            }
+            // No separate prefix-product check: resolving against the
+            // input total forces prod(target) == prod(in_shape), and the
+            // suffix equality forces the prefix products equal.
+            target
+        }
+    };
+    if concrete(eg, cid).as_deref() != Some(pushed_shape.as_slice()) {
+        return None;
+    }
+    let moved_in = compose_layout_over(eg, in_cid, &outer, &pushed_shape);
+    let mut args = vec![moved_in];
+    args.extend(ln.args[1..].iter().map(|arg| eg.find(*arg)));
+    let cid_meta = meta(eg, cid);
+    Some(add_node_attrs(
+        eg,
+        "layer_norm",
+        args,
+        ln.attrs.clone(),
+        cid_meta,
+    ))
+}
+
+/// `layout(sdpa(q, k, v[, mask])) -> sdpa(layout(q), layout(k), layout(v)
+/// [, layout(mask)])` for batch-only layouts (MKT-1391). Proof sketch
+/// and declining guards mirror `_apply_sdpa_batch` in `rules.py`:
+/// attention mixes only the seq axes independently per batch index, so
+/// a congruent batch relabelling changes nothing per (query, key) pair.
+/// Declines: causal SDPA (mask/causal interaction is not inherited),
+/// rank-mismatched operands, partial-rank batch masks, broadcast
+/// operands under batch reshape, seq/head-dim contact, dtype mismatch.
+fn apply_sdpa_batch(eg: &mut EGraph, cid: usize, x: usize, layout_op: &str) -> Option<usize> {
+    let x = eg.find(x);
+    let outer = crosswall_first_outer(eg, cid, x, layout_op)?;
+    let sdpa = nodes_of(eg, x).into_iter().find(|node| node.op == "sdpa")?;
+    if !(sdpa.args.len() == 3 || sdpa.args.len() == 4) || sdpa.attrs.len() != 3 {
+        return None;
+    }
+    if attr_int(&sdpa, 0)? != 0 {
+        return None;
+    }
+    let mut shapes: Vec<Vec<i64>> = Vec::with_capacity(3);
+    for arg in &sdpa.args[..3] {
+        let root = eg.find(*arg);
+        shapes.push(concrete(eg, root)?);
+    }
+    let (q_shape, k_shape, v_shape) = (&shapes[0], &shapes[1], &shapes[2]);
+    let rank = q_shape.len();
+    if rank < 2 || k_shape.len() != rank || v_shape.len() != rank {
+        return None;
+    }
+    if k_shape[rank - 1] != q_shape[rank - 1] || v_shape[rank - 2] != k_shape[rank - 2] {
+        return None;
+    }
+    let seq_q = q_shape[rank - 2];
+    let seq_k = k_shape[rank - 2];
+    let batch = broadcast_batch_prefixes(&[
+        q_shape[..rank - 2].to_vec(),
+        k_shape[..rank - 2].to_vec(),
+        v_shape[..rank - 2].to_vec(),
+    ])?;
+    let result_tag = dtype_tag_of(&meta(eg, cid).dtype).to_string();
+    let q_root = eg.find(sdpa.args[0]);
+    let q_tag = dtype_tag_of(&meta(eg, q_root).dtype).to_string();
+    let x_tag = dtype_tag_of(&meta(eg, x).dtype).to_string();
+    if result_tag.is_empty() || result_tag != q_tag || x_tag != q_tag {
+        return None;
+    }
+    let mask_cid = if sdpa.args.len() == 4 {
+        Some(eg.find(sdpa.args[3]))
+    } else {
+        None
+    };
+    let mask_shape: Option<Vec<i64>> = match mask_cid {
+        Some(mask) => Some(concrete(eg, mask)?),
+        None => None,
+    };
+    let mut mask_passthrough = false;
+    if let Some(mask) = &mask_shape {
+        if mask.len() <= 2 {
+            if mask.len() != 2
+                || !(mask[0] == 1 || mask[0] == seq_q)
+                || !(mask[1] == 1 || mask[1] == seq_k)
+            {
+                return None;
+            }
+            mask_passthrough = true;
+        }
+    }
+    let mut out_shape = batch.clone();
+    out_shape.push(seq_q);
+    out_shape.push(v_shape[rank - 1]);
+    let mask_seq_ok = |mask: &[i64]| -> bool {
+        (mask[rank - 2] == 1 || mask[rank - 2] == seq_q)
+            && (mask[rank - 1] == 1 || mask[rank - 1] == seq_k)
+    };
+    let (pushed_shapes, pushed_out, mask_template, mask_expected): CrosswallPushed = match layout_op
+    {
+        "transpose" => {
+            if outer.attrs.len() != 2 {
+                return None;
+            }
+            let d0 = attr_int(&outer, 0)?;
+            let d1 = attr_int(&outer, 1)?;
+            let rank_i = rank as i64;
+            if !(-rank_i..rank_i).contains(&d0) || !(-rank_i..rank_i).contains(&d1) {
+                return None;
+            }
+            let p0 = d0.rem_euclid(rank_i) as usize;
+            let p1 = d1.rem_euclid(rank_i) as usize;
+            if p0.max(p1) >= rank - 2 {
+                return None;
+            }
+            let swap = |shape: &[i64]| {
+                let mut out = shape.to_vec();
+                out.swap(p0, p1);
+                out
+            };
+            let mask_expected = match &mask_shape {
+                Some(mask) if !mask_passthrough => {
+                    if mask.len() != rank || !mask_seq_ok(mask) {
+                        return None;
+                    }
+                    Some(swap(mask))
+                }
+                _ => None,
+            };
+            (
+                shapes.iter().map(|s| swap(s)).collect(),
+                swap(&out_shape),
+                Some(outer.clone()),
+                mask_expected,
+            )
+        }
+        "permute" => {
+            let raw = attr_int_tuple(&outer, 0)?;
+            if raw.len() != rank {
+                return None;
+            }
+            let rank_i = rank as i64;
+            if raw.iter().any(|d| !(-rank_i..rank_i).contains(d)) {
+                return None;
+            }
+            let perm: Vec<usize> = raw.iter().map(|d| d.rem_euclid(rank_i) as usize).collect();
+            let mut sorted = perm.clone();
+            sorted.sort_unstable();
+            if sorted != (0..rank).collect::<Vec<_>>() {
+                return None;
+            }
+            if perm[rank - 2..] != [rank - 2, rank - 1] {
+                return None;
+            }
+            let permute_shape =
+                |shape: &[i64]| -> Vec<i64> { perm.iter().map(|p| shape[*p]).collect() };
+            let mask_expected = match &mask_shape {
+                Some(mask) if !mask_passthrough => {
+                    if mask.len() != rank || !mask_seq_ok(mask) {
+                        return None;
+                    }
+                    Some(permute_shape(mask))
+                }
+                _ => None,
+            };
+            (
+                shapes.iter().map(|s| permute_shape(s)).collect(),
+                permute_shape(&out_shape),
+                Some(outer.clone()),
+                mask_expected,
+            )
+        }
+        _ => {
+            let target_raw = attr_int_tuple(&outer, 0)?;
+            let total = prod_extents(&batch)? * seq_q * v_shape[rank - 1];
+            let target = resolve_target_shape(&target_raw, total)?;
+            if target.len() < 2 || target[target.len() - 2..] != [seq_q, v_shape[rank - 1]] {
+                return None;
+            }
+            // No separate prefix-product check: resolving against the
+            // broadcast total plus the trailing-pair equality force it.
+            if shapes.iter().any(|s| s[..rank - 2] != batch[..]) {
+                return None;
+            }
+            let pushed: Vec<Vec<i64>> = shapes
+                .iter()
+                .map(|s| {
+                    let mut out = target[..target.len() - 2].to_vec();
+                    out.extend_from_slice(&s[rank - 2..]);
+                    out
+                })
+                .collect();
+            let (mask_template, mask_expected) = match &mask_cid {
+                Some(mask_cid) if !mask_passthrough => {
+                    let mask = mask_shape.as_ref()?;
+                    if mask.len() != rank || mask[..rank - 2] != batch[..] || !mask_seq_ok(mask) {
+                        return None;
+                    }
+                    let mut expected = target[..target.len() - 2].to_vec();
+                    expected.extend_from_slice(&mask[rank - 2..]);
+                    (
+                        Some(ENode::new(
+                            "reshape",
+                            vec![*mask_cid],
+                            vec![tuple_attr(expected.clone())],
+                        )),
+                        Some(expected),
+                    )
+                }
+                _ => (None, None),
+            };
+            (pushed, target, mask_template, mask_expected)
+        }
+    };
+    if concrete(eg, cid).as_deref() != Some(pushed_out.as_slice()) {
+        return None;
+    }
+    let mut args: Vec<usize> = Vec::with_capacity(sdpa.args.len());
+    for (pos, arg) in sdpa.args[..3].iter().enumerate() {
+        let root = eg.find(*arg);
+        let template = if layout_op == "reshape" {
+            ENode::new(
+                "reshape",
+                vec![root],
+                vec![tuple_attr(pushed_shapes[pos].clone())],
+            )
+        } else {
+            outer.clone()
+        };
+        args.push(compose_layout_over(
+            eg,
+            root,
+            &template,
+            &pushed_shapes[pos],
+        ));
+    }
+    if let Some(mask) = mask_cid {
+        if mask_passthrough {
+            args.push(mask);
+        } else {
+            let template = mask_template?;
+            let expected = mask_expected?;
+            args.push(compose_layout_over(eg, mask, &template, &expected));
+        }
+    }
+    let cid_meta = meta(eg, cid);
+    Some(add_node_attrs(
+        eg,
+        "sdpa",
+        args,
+        sdpa.attrs.clone(),
+        cid_meta,
+    ))
+}
+
+/// Target shape of `expand(sizes)` over a concrete input shape, or `None`
+/// for any size below -1. Mirrors `_resolved_expand_shape` in `rules.py`:
+/// sizes right-align (shorter keeps leading input extents, longer pads
+/// leading ones) and `-1` keeps the aligned extent.
+fn resolved_expand_shape(input_shape: &[i64], sizes: &[i64]) -> Option<Vec<i64>> {
+    if sizes.iter().any(|size| *size < -1) {
+        return None;
+    }
+    let (lead, aligned): (Vec<i64>, Vec<i64>) = if sizes.len() < input_shape.len() {
+        let cut = input_shape.len() - sizes.len();
+        (input_shape[..cut].to_vec(), input_shape[cut..].to_vec())
+    } else {
+        let mut aligned = vec![1i64; sizes.len() - input_shape.len()];
+        aligned.extend_from_slice(input_shape);
+        (Vec::new(), aligned)
+    };
+    let mut resolved = lead;
+    for (index, size) in sizes.iter().enumerate() {
+        resolved.push(if *size == -1 { aligned[index] } else { *size });
+    }
+    Some(resolved)
+}
+
+/// `expand(x) -> x` when the broadcast target is exactly x's shape (and
+/// the matched class's shape). Mirrors `_apply_expand_identity` in
+/// `rules.py` (MKT-1349); any true broadcast declines.
+fn expand_identity(eg: &mut EGraph, cid: usize, x: usize) -> Option<usize> {
+    let input_shape = concrete(eg, x)?;
+    if concrete(eg, cid)? != input_shape {
+        return None;
+    }
+    let x_root = eg.find(x);
+    for node in nodes_of(eg, cid) {
+        if node.op != "expand" || node.args.len() != 1 {
+            continue;
+        }
+        if eg.find(node.args[0]) != x_root {
+            continue;
+        }
+        let sizes = attr_int_tuple(&node, 0)?;
+        if resolved_expand_shape(&input_shape, &sizes).as_deref() == Some(input_shape.as_slice()) {
+            return Some(x_root);
+        }
+    }
+    None
+}
+
+/// Whether every operand class and the result class share one known dtype.
+/// Mirrors `_matmul_dtypes_proven` in `rules.py` (MKT-1377).
+fn dtypes_proven(eg: &mut EGraph, cid: usize, ids: &[usize]) -> bool {
+    let mut tag: Option<String> = None;
+    for id in std::iter::once(&cid).chain(ids.iter()) {
+        let current = dtype_tag_of(&meta(eg, *id).dtype).to_string();
+        if current.is_empty() {
+            return false;
+        }
+        match &tag {
+            None => tag = Some(current),
+            Some(existing) if *existing != current => return false,
+            _ => {}
+        }
+    }
+    tag.is_some()
+}
+
+fn last_two_swap_perm(rank: usize) -> Vec<i64> {
+    let mut perm: Vec<i64> = (0..rank.saturating_sub(2)).map(|i| i as i64).collect();
+    perm.push(rank as i64 - 1);
+    perm.push(rank as i64 - 2);
+    perm
+}
+
+/// Whether a `transpose`/`permute` node swaps exactly the last two axes.
+/// Mirrors `_is_last_two_swap_layout` in `rules.py`.
+fn is_last_two_swap_layout(node: &ENode, layout_op: &str, rank: usize) -> bool {
+    if rank < 2 || node.args.len() != 1 {
+        return false;
+    }
+    match layout_op {
+        "transpose" => {
+            let (Some(d0), Some(d1)) = (attr_int(node, 0), attr_int(node, 1)) else {
+                return false;
+            };
+            let rank_i = rank as i64;
+            let (a, b) = (d0.rem_euclid(rank_i), d1.rem_euclid(rank_i));
+            (a == rank_i - 2 && b == rank_i - 1) || (a == rank_i - 1 && b == rank_i - 2)
+        }
+        "permute" => {
+            attr_int_tuple(node, 0).as_deref() == Some(last_two_swap_perm(rank).as_slice())
+        }
+        _ => false,
+    }
+}
+
+fn layout_matmul_node(
+    eg: &mut EGraph,
+    operand: usize,
+    operand_meta: &ClassMeta,
+    shape: &[i64],
+    layout_op: &str,
+    rank: usize,
+) -> usize {
+    let meta = ClassMeta {
+        conflict: None,
+        shape: Some(dims_of(shape)),
+        dtype: operand_meta.dtype.clone(),
+        is_const: operand_meta.is_const,
+        scalar_val: None,
+        const_bounds: None,
+    };
+    if layout_op == "transpose" {
+        add_node_attrs(
+            eg,
+            layout_op,
+            vec![operand],
+            vec![Attr::Int(rank as i64 - 2), Attr::Int(rank as i64 - 1)],
+            meta,
+        )
+    } else {
+        add_node_attrs(
+            eg,
+            layout_op,
+            vec![operand],
+            vec![tuple_attr(last_two_swap_perm(rank))],
+            meta,
+        )
+    }
+}
+
+fn batch_shape(batch: &[i64], last: i64, second_last: i64) -> Vec<i64> {
+    let mut shape = batch.to_vec();
+    shape.push(last);
+    shape.push(second_last);
+    shape
+}
+
+/// `permute(A @ B, last-two-swap) -> permute(B) @ permute(A)` (MKT-1377).
+/// Mirrors `_permute_matmul_duality` in `rules.py`.
+fn permute_matmul_duality(eg: &mut EGraph, cid: usize, x: usize, y: usize) -> Option<usize> {
+    let (x, y) = (eg.find(x), eg.find(y));
+    for node in nodes_of(eg, cid) {
+        if node.op != "permute" || node.args.len() != 1 {
+            continue;
+        }
+        let inner_root = eg.find(node.args[0]);
+        if first_matmul(eg, inner_root, x, y).is_none() {
+            continue;
+        }
+        let (Some(sx), Some(sy)) = (concrete(eg, x), concrete(eg, y)) else {
+            continue;
+        };
+        if sx.len() < 2 || sx.len() != sy.len() {
+            continue;
+        }
+        if !is_last_two_swap_layout(&node, "permute", sx.len()) {
+            continue;
+        }
+        let batch = &sx[..sx.len() - 2];
+        if batch != &sy[..sy.len() - 2] || sx[sx.len() - 1] != sy[sy.len() - 2] {
+            continue;
+        }
+        if concrete(eg, cid) != Some(batch_shape(batch, sy[sy.len() - 1], sx[sx.len() - 2])) {
+            continue;
+        }
+        if !dtypes_proven(eg, cid, &[x, y]) {
+            continue;
+        }
+        let (mx, my) = (meta(eg, x), meta(eg, y));
+        let rank = sx.len();
+        let py = layout_matmul_node(
+            eg,
+            y,
+            &my,
+            &batch_shape(batch, sy[sy.len() - 1], sy[sy.len() - 2]),
+            "permute",
+            rank,
+        );
+        let px = layout_matmul_node(
+            eg,
+            x,
+            &mx,
+            &batch_shape(batch, sx[sx.len() - 1], sx[sx.len() - 2]),
+            "permute",
+            rank,
+        );
+        let cid_meta = meta(eg, cid);
+        return Some(add_node(eg, "matmul", vec![py, px], cid_meta));
+    }
+    None
+}
+
+/// Associativity spanning a transpose/permute of an inner product (MKT-1377).
+/// Mirrors `_matmul_layout_assoc` in `rules.py`: right is
+/// `layout(X @ Y) @ Z -> layout(Y) @ (layout(X) @ Z)`, left is
+/// `X @ layout(Y @ Z) -> (X @ layout(Z)) @ layout(Y)`.
+fn matmul_layout_assoc(
+    eg: &mut EGraph,
+    cid: usize,
+    x: usize,
+    y: usize,
+    z: usize,
+    layout_op: &str,
+    right: bool,
+) -> Option<usize> {
+    let (x, y, z) = (eg.find(x), eg.find(y), eg.find(z));
+    let sx = concrete(eg, x)?;
+    let sy = concrete(eg, y)?;
+    let sz = concrete(eg, z)?;
+    if sx.len() < 2 || sy.len() != sx.len() || sz.len() != sx.len() {
+        return None;
+    }
+    let rank = sx.len();
+    let batch = &sx[..rank - 2];
+    if batch != &sy[..rank - 2] || batch != &sz[..rank - 2] {
+        return None;
+    }
+    let (inner_a, inner_b, expected) = if right {
+        if sx[rank - 1] != sy[rank - 2] || sx[rank - 2] != sz[rank - 2] {
+            return None;
+        }
+        (x, y, batch_shape(batch, sy[rank - 1], sz[rank - 1]))
+    } else {
+        if sy[rank - 1] != sz[rank - 2] || sz[rank - 1] != sx[rank - 1] {
+            return None;
+        }
+        (y, z, batch_shape(batch, sx[rank - 2], sy[rank - 2]))
+    };
+    if concrete(eg, cid) != Some(expected) {
+        return None;
+    }
+    if !dtypes_proven(eg, cid, &[x, y, z]) {
+        return None;
+    }
+    let mut matched = false;
+    for outer in nodes_of(eg, cid) {
+        if outer.op != "matmul" || outer.args.len() != 2 {
+            continue;
+        }
+        let layout_root = if right {
+            if eg.find(outer.args[1]) != z {
+                continue;
+            }
+            eg.find(outer.args[0])
+        } else {
+            if eg.find(outer.args[0]) != x {
+                continue;
+            }
+            eg.find(outer.args[1])
+        };
+        for layout_node in nodes_of(eg, layout_root) {
+            if layout_node.op != layout_op || layout_node.args.len() != 1 {
+                continue;
+            }
+            if !is_last_two_swap_layout(&layout_node, layout_op, rank) {
+                continue;
+            }
+            let inner_root = eg.find(layout_node.args[0]);
+            if first_matmul(eg, inner_root, inner_a, inner_b).is_some() {
+                matched = true;
+                break;
+            }
+        }
+        if matched {
+            break;
+        }
+    }
+    if !matched {
+        return None;
+    }
+    let (mx, my, mz) = (meta(eg, x), meta(eg, y), meta(eg, z));
+    let cid_meta = meta(eg, cid);
+    if right {
+        let bounds = matmul_const_bounds(&mx, &mz, &Dim::Int(sx[rank - 2]));
+        if matmul_intermediate_refused(bounds, &const_float_tag(&cid_meta.dtype, &mx.dtype)) {
+            return None;
+        }
+        let lx = layout_matmul_node(
+            eg,
+            x,
+            &mx,
+            &batch_shape(batch, sx[rank - 1], sx[rank - 2]),
+            layout_op,
+            rank,
+        );
+        let inner = add_node(
+            eg,
+            "matmul",
+            vec![lx, z],
+            ClassMeta {
+                conflict: None,
+                shape: Some(dims_of(&batch_shape(batch, sx[rank - 1], sz[rank - 1]))),
+                dtype: mx.dtype.clone(),
+                is_const: mx.is_const && mz.is_const,
+                scalar_val: None,
+                const_bounds: bounds,
+            },
+        );
+        let ly = layout_matmul_node(
+            eg,
+            y,
+            &my,
+            &batch_shape(batch, sy[rank - 1], sy[rank - 2]),
+            layout_op,
+            rank,
+        );
+        Some(add_node(eg, "matmul", vec![ly, inner], cid_meta))
+    } else {
+        let bounds = matmul_const_bounds(&mx, &mz, &Dim::Int(sx[rank - 1]));
+        if matmul_intermediate_refused(bounds, &const_float_tag(&cid_meta.dtype, &mx.dtype)) {
+            return None;
+        }
+        let lz = layout_matmul_node(
+            eg,
+            z,
+            &mz,
+            &batch_shape(batch, sz[rank - 1], sz[rank - 2]),
+            layout_op,
+            rank,
+        );
+        let inner = add_node(
+            eg,
+            "matmul",
+            vec![x, lz],
+            ClassMeta {
+                conflict: None,
+                shape: Some(dims_of(&batch_shape(batch, sx[rank - 2], sz[rank - 2]))),
+                dtype: mx.dtype.clone(),
+                is_const: mx.is_const && mz.is_const,
+                scalar_val: None,
+                const_bounds: bounds,
+            },
+        );
+        let ly = layout_matmul_node(
+            eg,
+            y,
+            &my,
+            &batch_shape(batch, sy[rank - 1], sy[rank - 2]),
+            layout_op,
+            rank,
+        );
+        Some(add_node(eg, "matmul", vec![inner, ly], cid_meta))
+    }
 }
 
 /// Apply a rule to a match, returning the equivalent class when the rule fires.
@@ -1005,6 +1939,24 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
         let (layout_op, ew_op) = rest.split_once('_')?;
         let binary = PUSHDOWN_BINARY.contains(&ew_op);
         return apply_layout_pushdown(eg, cid, subst, x, layout_op, ew_op, binary);
+    }
+    // MKT-1391 cross-wall rules (consumer-side patterns; see
+    // `apply_layer_norm_outer` / `apply_sdpa_batch` for the proof
+    // sketches and declining guards mirrored from `rules.py`).
+    match name {
+        "layer_norm_transpose_outer" => {
+            return apply_layer_norm_outer(eg, cid, x, "transpose");
+        }
+        "layer_norm_permute_outer" => {
+            return apply_layer_norm_outer(eg, cid, x, "permute");
+        }
+        "layer_norm_reshape_outer" => {
+            return apply_layer_norm_outer(eg, cid, x, "reshape");
+        }
+        "sdpa_transpose_batch" => return apply_sdpa_batch(eg, cid, x, "transpose"),
+        "sdpa_permute_batch" => return apply_sdpa_batch(eg, cid, x, "permute"),
+        "sdpa_reshape_batch" => return apply_sdpa_batch(eg, cid, x, "reshape"),
+        _ => {}
     }
 
     match name {
@@ -1048,6 +2000,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                 && sub_self_preserves_dtype(eg, cid, x)
             {
                 let meta = ClassMeta {
+                    conflict: None,
                     shape: Some(Vec::new()),
                     dtype: None,
                     is_const: true,
@@ -1084,7 +2037,8 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                 None
             }
         }
-        "double_neg" | "redundant_contiguous" => Some(x),
+        "double_neg" | "redundant_contiguous" | "redundant_clone" => Some(x),
+        "expand_identity" => expand_identity(eg, cid, x),
         "mul_const_assoc" => {
             let (y, z) = (y?, z?);
             let my = meta(eg, y);
@@ -1122,6 +2076,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                 "mul",
                 vec![y, z],
                 ClassMeta {
+                    conflict: None,
                     shape: comb_shape,
                     dtype: my.dtype,
                     is_const: true,
@@ -1159,6 +2114,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
             let one = eg.add(
                 ENode::new("scalar", Vec::new(), vec![Attr::float(1.0)]),
                 Some(ClassMeta {
+                    conflict: None,
                     shape: Some(Vec::new()),
                     dtype: None,
                     is_const: true,
@@ -1172,6 +2128,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                 "div",
                 vec![one, y],
                 ClassMeta {
+                    conflict: None,
                     shape: my.shape,
                     dtype: my.dtype,
                     is_const: true,
@@ -1211,6 +2168,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     "mul",
                     vec![z, y],
                     ClassMeta {
+                        conflict: None,
                         shape: Some(weight_shape),
                         dtype: mw.dtype,
                         is_const: true,
@@ -1228,6 +2186,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                         vec![y],
                         vec![tuple_attr_dims(vec![channel[0].clone(), Dim::Int(1)])],
                         ClassMeta {
+                            conflict: None,
                             shape: Some(vec![channel[0].clone(), Dim::Int(1)]),
                             dtype: ms.dtype,
                             is_const: true,
@@ -1240,6 +2199,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                         "mul",
                         vec![s_col, z],
                         ClassMeta {
+                            conflict: None,
                             shape: Some(weight_shape),
                             dtype: mw.dtype,
                             is_const: true,
@@ -1258,15 +2218,22 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
             let my = meta(eg, y);
             let mz = meta(eg, z);
             let cid_meta = meta(eg, cid);
-            mx.shape.as_ref()?;
+            let sx = mx.shape.as_ref()?;
             let (sy, sz) = (my.shape.as_ref()?, mz.shape.as_ref()?);
             if sy.len() == 2 && sz.len() == 2 && sy[1] == sz[0] {
                 let yz_bounds = matmul_const_bounds(&my, &mz, &sy[1]);
+                if matmul_intermediate_refused(
+                    yz_bounds,
+                    &const_float_tag(&cid_meta.dtype, &my.dtype),
+                ) {
+                    return None;
+                }
                 let yz = add_node(
                     eg,
                     "matmul",
                     vec![y, z],
                     ClassMeta {
+                        conflict: None,
                         shape: Some(vec![sy[0].clone(), sz[1].clone()]),
                         dtype: my.dtype.clone(),
                         is_const: my.is_const && mz.is_const,
@@ -1276,7 +2243,54 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                 );
                 Some(add_node(eg, "matmul", vec![x, yz], cid_meta))
             } else {
-                None
+                // MKT-1352 batched tier: concrete rank >= 2 operands, exactly
+                // equal batch prefixes, matching contraction axes, and the
+                // exact reassociated result shape on the matched class.
+                if sx.len() < 2 || sy.len() < 2 || sz.len() < 2 {
+                    return None;
+                }
+                let concrete = |shape: &[Dim]| shape.iter().all(|dim| matches!(dim, Dim::Int(_)));
+                if !concrete(sx) || !concrete(sy) || !concrete(sz) {
+                    return None;
+                }
+                if sx[..sx.len() - 2] != sy[..sy.len() - 2]
+                    || sy[..sy.len() - 2] != sz[..sz.len() - 2]
+                {
+                    return None;
+                }
+                if sx[sx.len() - 1] != sy[sy.len() - 2] || sy[sy.len() - 1] != sz[sz.len() - 2] {
+                    return None;
+                }
+                let mut expected = sx[..sx.len() - 2].to_vec();
+                expected.push(sx[sx.len() - 2].clone());
+                expected.push(sz[sz.len() - 1].clone());
+                if cid_meta.shape != Some(expected) {
+                    return None;
+                }
+                let yz_bounds = matmul_const_bounds(&my, &mz, &sy[sy.len() - 1]);
+                if matmul_intermediate_refused(
+                    yz_bounds,
+                    &const_float_tag(&cid_meta.dtype, &my.dtype),
+                ) {
+                    return None;
+                }
+                let mut yz_shape = sy[..sy.len() - 2].to_vec();
+                yz_shape.push(sy[sy.len() - 2].clone());
+                yz_shape.push(sz[sz.len() - 1].clone());
+                let yz = add_node(
+                    eg,
+                    "matmul",
+                    vec![y, z],
+                    ClassMeta {
+                        conflict: None,
+                        shape: Some(yz_shape),
+                        dtype: my.dtype.clone(),
+                        is_const: my.is_const && mz.is_const,
+                        scalar_val: None,
+                        const_bounds: yz_bounds,
+                    },
+                );
+                Some(add_node(eg, "matmul", vec![x, yz], cid_meta))
             }
         }
         "matmul_assoc_left" => {
@@ -1288,6 +2302,12 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
             let (sx, sy, sz) = (mx.shape.as_ref()?, my.shape.as_ref()?, mz.shape.as_ref()?);
             if sx.len() >= 2 && sy.len() == 2 && sz.len() == 2 && sx[sx.len() - 1] == sy[0] {
                 let xy_bounds = matmul_const_bounds(&mx, &my, &sx[sx.len() - 1]);
+                if matmul_intermediate_refused(
+                    xy_bounds,
+                    &const_float_tag(&cid_meta.dtype, &mx.dtype),
+                ) {
+                    return None;
+                }
                 let mut xy_shape = sx[..sx.len() - 1].to_vec();
                 xy_shape.push(sy[1].clone());
                 let xy = add_node(
@@ -1295,6 +2315,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     "matmul",
                     vec![x, y],
                     ClassMeta {
+                        conflict: None,
                         shape: Some(xy_shape),
                         dtype: mx.dtype.clone(),
                         is_const: mx.is_const && my.is_const,
@@ -1304,7 +2325,52 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                 );
                 Some(add_node(eg, "matmul", vec![xy, z], cid_meta))
             } else {
-                None
+                // MKT-1352 batched tier (see matmul_assoc_right).
+                if sx.len() < 2 || sy.len() < 2 || sz.len() < 2 {
+                    return None;
+                }
+                let concrete = |shape: &[Dim]| shape.iter().all(|dim| matches!(dim, Dim::Int(_)));
+                if !concrete(sx) || !concrete(sy) || !concrete(sz) {
+                    return None;
+                }
+                if sx[..sx.len() - 2] != sy[..sy.len() - 2]
+                    || sy[..sy.len() - 2] != sz[..sz.len() - 2]
+                {
+                    return None;
+                }
+                if sx[sx.len() - 1] != sy[sy.len() - 2] || sy[sy.len() - 1] != sz[sz.len() - 2] {
+                    return None;
+                }
+                let mut expected = sx[..sx.len() - 2].to_vec();
+                expected.push(sx[sx.len() - 2].clone());
+                expected.push(sz[sz.len() - 1].clone());
+                if cid_meta.shape != Some(expected) {
+                    return None;
+                }
+                let xy_bounds = matmul_const_bounds(&mx, &my, &sx[sx.len() - 1]);
+                if matmul_intermediate_refused(
+                    xy_bounds,
+                    &const_float_tag(&cid_meta.dtype, &mx.dtype),
+                ) {
+                    return None;
+                }
+                let mut xy_shape = sx[..sx.len() - 2].to_vec();
+                xy_shape.push(sx[sx.len() - 2].clone());
+                xy_shape.push(sy[sy.len() - 1].clone());
+                let xy = add_node(
+                    eg,
+                    "matmul",
+                    vec![x, y],
+                    ClassMeta {
+                        conflict: None,
+                        shape: Some(xy_shape),
+                        dtype: mx.dtype.clone(),
+                        is_const: mx.is_const && my.is_const,
+                        scalar_val: None,
+                        const_bounds: xy_bounds,
+                    },
+                );
+                Some(add_node(eg, "matmul", vec![xy, z], cid_meta))
             }
         }
         "affine_matmul_collapse" => {
@@ -1325,11 +2391,21 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                 return None;
             }
             let ab_bounds = matmul_const_bounds(&ma, &mb, &sa[1]);
+            let b_prod_bounds = matmul_const_bounds(&mb1, &mb, &sb1[0]);
+            if matmul_intermediate_refused(ab_bounds, &const_float_tag(&cid_meta.dtype, &ma.dtype))
+                || matmul_intermediate_refused(
+                    b_prod_bounds,
+                    &const_float_tag(&cid_meta.dtype, &mb1.dtype),
+                )
+            {
+                return None;
+            }
             let ab = add_node(
                 eg,
                 "matmul",
                 vec![y, z],
                 ClassMeta {
+                    conflict: None,
                     shape: Some(vec![sa[0].clone(), sb[1].clone()]),
                     dtype: ma.dtype.clone(),
                     is_const: ma.is_const && mb.is_const,
@@ -1342,6 +2418,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                 "matmul",
                 vec![x, ab],
                 ClassMeta {
+                    conflict: None,
                     shape: cid_shape,
                     dtype: mx.dtype.clone(),
                     is_const: false,
@@ -1355,6 +2432,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                 vec![w],
                 vec![tuple_attr_dims(vec![Dim::Int(1), sb1[0].clone()])],
                 ClassMeta {
+                    conflict: None,
                     shape: Some(vec![Dim::Int(1), sb1[0].clone()]),
                     dtype: mb1.dtype.clone(),
                     is_const: mb1.is_const,
@@ -1362,12 +2440,12 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     const_bounds: meta_const_bounds(&mb1),
                 },
             );
-            let b_prod_bounds = matmul_const_bounds(&mb1, &mb, &sb1[0]);
             let b_prod_2d = add_node(
                 eg,
                 "matmul",
                 vec![b1_2d, z],
                 ClassMeta {
+                    conflict: None,
                     shape: Some(vec![Dim::Int(1), sb[1].clone()]),
                     dtype: mb1.dtype.clone(),
                     is_const: mb1.is_const && mb.is_const,
@@ -1381,6 +2459,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                 vec![b_prod_2d],
                 vec![tuple_attr_dims(vec![sb[1].clone()])],
                 ClassMeta {
+                    conflict: None,
                     shape: Some(vec![sb[1].clone()]),
                     dtype: mb1.dtype.clone(),
                     is_const: mb1.is_const && mb.is_const,
@@ -1397,11 +2476,19 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
             let cid_meta = meta(eg, cid);
             match ma.shape.as_ref() {
                 Some(shape) if Some(shape) == mb.shape.as_ref() && shape.len() == 2 => {
+                    if add_intermediate_refused(
+                        &ma,
+                        &mb,
+                        &const_float_tag(&cid_meta.dtype, &ma.dtype),
+                    ) {
+                        return None;
+                    }
                     let apb = add_node(
                         eg,
                         "add",
                         vec![y, z],
                         ClassMeta {
+                            conflict: None,
                             shape: Some(shape.clone()),
                             dtype: ma.dtype.clone(),
                             is_const: ma.is_const && mb.is_const,
@@ -1422,11 +2509,19 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
             let cid_shape = cid_meta.shape.clone();
             match ma.shape.as_ref() {
                 Some(shape) if Some(shape) == mb.shape.as_ref() && shape.len() == 2 => {
+                    if add_intermediate_refused(
+                        &ma,
+                        &mb,
+                        &const_float_tag(&cid_meta.dtype, &ma.dtype),
+                    ) {
+                        return None;
+                    }
                     let apb = add_node(
                         eg,
                         "add",
                         vec![y, z],
                         ClassMeta {
+                            conflict: None,
                             shape: Some(shape.clone()),
                             dtype: ma.dtype.clone(),
                             is_const: ma.is_const && mb.is_const,
@@ -1439,6 +2534,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                         "matmul",
                         vec![x, apb],
                         ClassMeta {
+                            conflict: None,
                             shape: cid_shape,
                             dtype: ma.dtype.clone(),
                             is_const: false,
@@ -1468,12 +2564,22 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
             if !(shapes_match && bias_shape.is_some()) {
                 return None;
             }
+            if add_intermediate_refused(&ma, &mb, &const_float_tag(&cid_meta.dtype, &ma.dtype))
+                || add_intermediate_refused(
+                    &mb1,
+                    &mb2,
+                    &const_float_tag(&cid_meta.dtype, &mb1.dtype),
+                )
+            {
+                return None;
+            }
             let weight_shape = ma.shape.clone().unwrap();
             let apb = add_node(
                 eg,
                 "add",
                 vec![y, z],
                 ClassMeta {
+                    conflict: None,
                     shape: Some(weight_shape),
                     dtype: ma.dtype.clone(),
                     is_const: ma.is_const && mb.is_const,
@@ -1486,6 +2592,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                 "add",
                 vec![w, b2],
                 ClassMeta {
+                    conflict: None,
                     shape: bias_shape,
                     dtype: mb1.dtype.clone(),
                     is_const: mb1.is_const && mb2.is_const,
@@ -1498,6 +2605,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                 "matmul",
                 vec![x, apb],
                 ClassMeta {
+                    conflict: None,
                     shape: cid_shape,
                     dtype: ma.dtype.clone(),
                     is_const: false,
@@ -1535,6 +2643,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                 "add",
                 vec![y, z],
                 ClassMeta {
+                    conflict: None,
                     shape: Some(comb_shape),
                     dtype: my.dtype.clone(),
                     is_const: true,
@@ -1729,24 +2838,50 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                 let (Some(sx), Some(sy)) = (mx.shape.as_ref(), my.shape.as_ref()) else {
                     continue;
                 };
-                if sx.len() != 2 || sy.len() != 2 {
+                // MKT-1352: batched tier mirrors rules.py -- concrete rank
+                // >= 2 operands, exactly equal batch prefixes, matching
+                // contraction axis, and the outer transpose swapping exactly
+                // the last two result axes.
+                if sx.len() < 2 || sy.len() < 2 {
                     continue;
                 }
+                let concrete = |shape: &[Dim]| shape.iter().all(|dim| matches!(dim, Dim::Int(_)));
+                if !concrete(sx) || !concrete(sy) {
+                    continue;
+                }
+                if sx[..sx.len() - 2] != sy[..sy.len() - 2] || sx[sx.len() - 1] != sy[sy.len() - 2]
+                {
+                    continue;
+                }
+                let ndim = sx.len() as i64;
                 let axes = {
-                    let a = d0.rem_euclid(2);
-                    let b = d1.rem_euclid(2);
-                    (a == 0 && b == 1) || (a == 1 && b == 0)
+                    let a = d0.rem_euclid(ndim);
+                    let b = d1.rem_euclid(ndim);
+                    (a == ndim - 2 && b == ndim - 1) || (a == ndim - 1 && b == ndim - 2)
                 };
                 if !axes {
                     continue;
                 }
+                let mut expected = sx[..sx.len() - 2].to_vec();
+                expected.push(sy[sy.len() - 1].clone());
+                expected.push(sx[sx.len() - 2].clone());
+                if cid_meta.shape != Some(expected) {
+                    continue;
+                }
+                let mut ty_shape = sy[..sy.len() - 2].to_vec();
+                ty_shape.push(sy[sy.len() - 1].clone());
+                ty_shape.push(sy[sy.len() - 2].clone());
+                let mut tx_shape = sx[..sx.len() - 2].to_vec();
+                tx_shape.push(sx[sx.len() - 1].clone());
+                tx_shape.push(sx[sx.len() - 2].clone());
                 let ty = add_node_attrs(
                     eg,
                     "transpose",
                     vec![y],
-                    vec![Attr::Int(0), Attr::Int(1)],
+                    vec![Attr::Int(ndim - 2), Attr::Int(ndim - 1)],
                     ClassMeta {
-                        shape: Some(vec![sy[1].clone(), sy[0].clone()]),
+                        conflict: None,
+                        shape: Some(ty_shape),
                         dtype: my.dtype.clone(),
                         is_const: my.is_const,
                         scalar_val: None,
@@ -1757,9 +2892,10 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     eg,
                     "transpose",
                     vec![x],
-                    vec![Attr::Int(0), Attr::Int(1)],
+                    vec![Attr::Int(ndim - 2), Attr::Int(ndim - 1)],
                     ClassMeta {
-                        shape: Some(vec![sx[1].clone(), sx[0].clone()]),
+                        conflict: None,
+                        shape: Some(tx_shape),
                         dtype: mx.dtype.clone(),
                         is_const: mx.is_const,
                         scalar_val: None,
@@ -1769,6 +2905,26 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                 return Some(add_node(eg, "matmul", vec![ty, tx], cid_meta));
             }
             None
+        }
+        "permute_matmul_duality" => {
+            let y = y?;
+            permute_matmul_duality(eg, cid, x, y)
+        }
+        "matmul_transpose_assoc_right" => {
+            let (y, z) = (y?, z?);
+            matmul_layout_assoc(eg, cid, x, y, z, "transpose", true)
+        }
+        "matmul_transpose_assoc_left" => {
+            let (y, z) = (y?, z?);
+            matmul_layout_assoc(eg, cid, x, y, z, "transpose", false)
+        }
+        "matmul_permute_assoc_right" => {
+            let (y, z) = (y?, z?);
+            matmul_layout_assoc(eg, cid, x, y, z, "permute", true)
+        }
+        "matmul_permute_assoc_left" => {
+            let (y, z) = (y?, z?);
+            matmul_layout_assoc(eg, cid, x, y, z, "permute", false)
         }
         "concat_matmul_fuse" => {
             let (y, wx, wy) = (
@@ -1818,6 +2974,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                 "matmul",
                 vec![x, wx],
                 ClassMeta {
+                    conflict: None,
                     shape: Some(out_shape.clone()),
                     dtype: mx.dtype.clone(),
                     is_const: mx.is_const && mwx.is_const,
@@ -1830,6 +2987,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                 "matmul",
                 vec![y, wy],
                 ClassMeta {
+                    conflict: None,
                     shape: Some(out_shape),
                     dtype: my.dtype.clone(),
                     is_const: my.is_const && mwy.is_const,
@@ -1869,6 +3027,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                 vec![x, y],
                 vec![Attr::Int((sx.len() - 1) as i64)],
                 ClassMeta {
+                    conflict: None,
                     shape: Some(cat_shape),
                     dtype: mx.dtype.clone(),
                     is_const: mx.is_const && my.is_const,
@@ -1882,6 +3041,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                 vec![wx, wy],
                 vec![Attr::Int(0)],
                 ClassMeta {
+                    conflict: None,
                     shape: Some(dims_of(&[swx[0] + swy[0], swx[1]])),
                     dtype: mwx.dtype.clone(),
                     is_const: mwx.is_const && mwy.is_const,
@@ -1932,6 +3092,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                 vec![w1, w2],
                 vec![Attr::Int(1)],
                 ClassMeta {
+                    conflict: None,
                     shape: Some(dims_of(&[sw1[0], sw1[1] + sw2[1]])),
                     dtype: mw1.dtype.clone(),
                     is_const: mw1.is_const && mw2.is_const,
@@ -1979,6 +3140,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                 vec![w],
                 vec![Attr::Int(1), Attr::Int(start), Attr::Int(end), Attr::Int(0)],
                 ClassMeta {
+                    conflict: None,
                     shape: Some(dims_of(&[sw[0], end - start])),
                     dtype: mw.dtype.clone(),
                     is_const: mw.is_const,
@@ -1991,6 +3153,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                 "matmul",
                 vec![x, sliced],
                 ClassMeta {
+                    conflict: None,
                     shape: cid_meta.shape,
                     dtype: mx.dtype.clone(),
                     is_const: false,
@@ -2068,6 +3231,7 @@ fn conv1x1_to_matmul(eg: &mut EGraph, cid: usize, subst: &Subst, biased: bool) -
         vec![x],
         vec![tuple_attr_dims(dims_of(&[batch, channels, spatial]))],
         ClassMeta {
+            conflict: None,
             shape: Some(dims_of(&[batch, channels, spatial])),
             dtype: mx.dtype.clone(),
             is_const: mx.is_const,
@@ -2081,6 +3245,7 @@ fn conv1x1_to_matmul(eg: &mut EGraph, cid: usize, subst: &Subst, biased: bool) -
         vec![x_rows],
         vec![Attr::Int(1), Attr::Int(2)],
         ClassMeta {
+            conflict: None,
             shape: Some(dims_of(&[batch, spatial, channels])),
             dtype: mx.dtype.clone(),
             is_const: mx.is_const,
@@ -2094,6 +3259,7 @@ fn conv1x1_to_matmul(eg: &mut EGraph, cid: usize, subst: &Subst, biased: bool) -
         vec![w],
         vec![tuple_attr_dims(dims_of(&[out_channels, in_channels]))],
         ClassMeta {
+            conflict: None,
             shape: Some(dims_of(&[out_channels, in_channels])),
             dtype: mw.dtype.clone(),
             is_const: mw.is_const,
@@ -2107,6 +3273,7 @@ fn conv1x1_to_matmul(eg: &mut EGraph, cid: usize, subst: &Subst, biased: bool) -
         vec![w_rows],
         vec![Attr::Int(0), Attr::Int(1)],
         ClassMeta {
+            conflict: None,
             shape: Some(dims_of(&[in_channels, out_channels])),
             dtype: mw.dtype.clone(),
             is_const: mw.is_const,
@@ -2119,6 +3286,7 @@ fn conv1x1_to_matmul(eg: &mut EGraph, cid: usize, subst: &Subst, biased: bool) -
         "matmul",
         vec![x_t, w_t],
         ClassMeta {
+            conflict: None,
             shape: Some(dims_of(&[batch, spatial, out_channels])),
             dtype: mx.dtype.clone(),
             is_const: combined_const,
@@ -2134,6 +3302,7 @@ fn conv1x1_to_matmul(eg: &mut EGraph, cid: usize, subst: &Subst, biased: bool) -
             "add",
             vec![mm, bias],
             ClassMeta {
+                conflict: None,
                 shape: Some(dims_of(&[batch, spatial, out_channels])),
                 dtype: mx.dtype.clone(),
                 is_const: combined_const,
@@ -2153,6 +3322,7 @@ fn conv1x1_to_matmul(eg: &mut EGraph, cid: usize, subst: &Subst, biased: bool) -
             out_channels,
         ]))],
         ClassMeta {
+            conflict: None,
             shape: Some(dims_of(&[batch, height, width, out_channels])),
             dtype: mx.dtype.clone(),
             is_const: combined_const,
@@ -2166,6 +3336,7 @@ fn conv1x1_to_matmul(eg: &mut EGraph, cid: usize, subst: &Subst, biased: bool) -
         vec![shaped],
         vec![tuple_attr(vec![0, 3, 1, 2])],
         ClassMeta {
+            conflict: None,
             shape: cid_meta.shape,
             dtype: cid_meta.dtype,
             is_const: cid_meta.is_const,
