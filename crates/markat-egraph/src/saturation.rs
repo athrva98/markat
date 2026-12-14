@@ -15,36 +15,48 @@
 //! independent of the order in which the rules run.
 
 use crate::egraph::EGraph;
-use crate::ematching::ematch;
+use crate::ematching::ematch_delta;
 use crate::rules::{apply_rule, pattern_for};
 
-/// Collect the merges one saturation iteration would perform.
+/// Collect the merges one saturation iteration would perform using semi-naive
+/// delta matching.
 pub fn pending_merges(
     eg: &mut EGraph,
     names: &[String],
     node_limit: usize,
 ) -> Vec<(usize, usize, String)> {
-    let mut pending: Vec<(usize, usize, String)> = Vec::new();
-    for name in names {
+    let match_epoch = eg.advance_epoch();
+    let mut pending: Vec<(usize, usize, usize)> = Vec::new();
+    for (rule_idx, name) in names.iter().enumerate() {
         let Some(pattern) = pattern_for(name) else {
             continue;
         };
-        for (cid, subst) in ematch(eg, &pattern) {
+        let since_epoch = eg.rule_last_epoch(name);
+        let (matches, _inspected) = ematch_delta(eg, &pattern, since_epoch);
+        let mut hit_limit = false;
+        for (cid, subst) in matches {
             let Some(new_cid) = apply_rule(eg, name, cid, &subst) else {
                 continue;
             };
             if eg.find(new_cid) != eg.find(cid) {
-                pending.push((cid, new_cid, name.clone()));
+                pending.push((cid, new_cid, rule_idx));
                 if eg.num_nodes() + pending.len() >= node_limit {
+                    hit_limit = true;
                     break;
                 }
             }
+        }
+        if !hit_limit {
+            eg.set_rule_last_epoch(name, match_epoch);
         }
         if eg.num_nodes() + pending.len() >= node_limit {
             break;
         }
     }
     pending
+        .into_iter()
+        .map(|(c1, c2, idx)| (c1, c2, names[idx].clone()))
+        .collect()
 }
 
 /// Merge a pending list and rebuild, returning the rules that actually merged.

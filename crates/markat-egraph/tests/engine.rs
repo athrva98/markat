@@ -8044,3 +8044,271 @@ fn quarot_equational_conjugation_commutes_and_telescopes() {
     assert_eq!(eg.find(sdpa_rot), eg.find(sdpa_orig));
     let _ = mm;
 }
+
+#[test]
+fn eager_intern_simplifies_orientable_identities_and_scalars() {
+    let mut eg = EGraph::new().with_eager_simplify(true);
+    let x = leaf(&mut eg, "x", &[2, 4], false);
+    let neg_zero = scalar(&mut eg, -0.0);
+    let pos_zero = scalar(&mut eg, 0.0);
+    let one = scalar(&mut eg, 1.0);
+
+    assert_eq!(
+        eg.add(
+            ENode::new("add", vec![x, neg_zero], Vec::new()),
+            Some(meta(&[2, 4], false))
+        ),
+        x
+    );
+    assert_eq!(
+        eg.add(
+            ENode::new("add", vec![neg_zero, x], Vec::new()),
+            Some(meta(&[2, 4], false))
+        ),
+        x
+    );
+    assert_eq!(
+        eg.add(
+            ENode::new("sub", vec![x, pos_zero], Vec::new()),
+            Some(meta(&[2, 4], false))
+        ),
+        x
+    );
+    assert_eq!(
+        eg.add(
+            ENode::new("mul", vec![x, one], Vec::new()),
+            Some(meta(&[2, 4], false))
+        ),
+        x
+    );
+    assert_eq!(
+        eg.add(
+            ENode::new("mul", vec![one, x], Vec::new()),
+            Some(meta(&[2, 4], false))
+        ),
+        x
+    );
+    assert_eq!(
+        eg.add(
+            ENode::new("div", vec![x, one], Vec::new()),
+            Some(meta(&[2, 4], false))
+        ),
+        x
+    );
+
+    let nx = eg.add(
+        ENode::new("neg", vec![x], Vec::new()),
+        Some(meta(&[2, 4], false)),
+    );
+    assert_ne!(nx, x);
+    assert_eq!(
+        eg.add(
+            ENode::new("neg", vec![nx], Vec::new()),
+            Some(meta(&[2, 4], false))
+        ),
+        x
+    );
+
+    assert_eq!(
+        eg.add(
+            ENode::new(
+                "reshape",
+                vec![x],
+                vec![Attr::Tuple(vec![Attr::Int(2), Attr::Int(4)])],
+            ),
+            Some(meta(&[2, 4], false)),
+        ),
+        x
+    );
+
+    // Scalar literal arithmetic.
+    let two = scalar(&mut eg, 2.0);
+    let three = scalar(&mut eg, 3.0);
+    let s_meta = ClassMeta {
+        conflict: None,
+        shape: Some(Vec::new()),
+        dtype: Some("torch.float32".to_string()),
+        is_const: true,
+        scalar_val: None,
+        const_bounds: None,
+    };
+    let five = eg.add(
+        ENode::new("add", vec![two, three], Vec::new()),
+        Some(s_meta.clone()),
+    );
+    assert_eq!(eg.meta(five).scalar_val, Some(5.0));
+    let sub_c = eg.add(
+        ENode::new("sub", vec![five, two], Vec::new()),
+        Some(s_meta.clone()),
+    );
+    assert_eq!(eg.meta(sub_c).scalar_val, Some(3.0));
+    let mul_c = eg.add(
+        ENode::new("mul", vec![two, three], Vec::new()),
+        Some(s_meta.clone()),
+    );
+    assert_eq!(eg.meta(mul_c).scalar_val, Some(6.0));
+    let div_c = eg.add(
+        ENode::new("div", vec![mul_c, two], Vec::new()),
+        Some(s_meta.clone()),
+    );
+    assert_eq!(eg.meta(div_c).scalar_val, Some(3.0));
+    let neg_c = eg.add(
+        ENode::new("neg", vec![two], Vec::new()),
+        Some(s_meta.clone()),
+    );
+    assert_eq!(eg.meta(neg_c).scalar_val, Some(-2.0));
+
+    // Guards: +0.0 on add, dtype mismatch, shape mismatch, div by 0 must not fold.
+    assert_ne!(
+        eg.add(
+            ENode::new("add", vec![x, pos_zero], Vec::new()),
+            Some(meta(&[2, 4], false))
+        ),
+        x
+    );
+    let xi = eg.add(
+        ENode::new("leaf", Vec::new(), vec![Attr::Str("xi".to_string())]),
+        Some(ClassMeta {
+            conflict: None,
+            shape: shape(&[2, 4]),
+            dtype: Some("torch.int32".to_string()),
+            is_const: false,
+            scalar_val: None,
+            const_bounds: None,
+        }),
+    );
+    assert_ne!(
+        eg.add(
+            ENode::new("mul", vec![xi, one], Vec::new()),
+            Some(meta(&[2, 4], false)),
+        ),
+        xi
+    );
+    assert_ne!(
+        eg.add(
+            ENode::new("reshape", vec![x], vec![Attr::Tuple(vec![Attr::Int(8)])],),
+            Some(meta(&[8], false)),
+        ),
+        x
+    );
+    let div_zero = eg.add(
+        ENode::new("div", vec![two, pos_zero], Vec::new()),
+        Some(s_meta),
+    );
+    assert_eq!(eg.meta(div_zero).scalar_val, None);
+}
+
+#[test]
+fn semi_naive_delta_matching_examines_only_delta_on_subsequent_iterations() {
+    use markat_egraph_rs::ematching::ematch_delta;
+    use markat_egraph_rs::saturation::saturate_step;
+
+    let mut eg = EGraph::new();
+    for i in 0..200 {
+        let a = leaf(&mut eg, &format!("a{i}"), &[4], false);
+        eg.add(
+            ENode::new("add", vec![a, a], Vec::new()),
+            Some(meta(&[4], false)),
+        );
+    }
+    let x = leaf(&mut eg, "x", &[4], false);
+    let n1 = eg.add(
+        ENode::new("neg", vec![x], Vec::new()),
+        Some(meta(&[4], false)),
+    );
+    let n2 = eg.add(
+        ENode::new("neg", vec![n1], Vec::new()),
+        Some(meta(&[4], false)),
+    );
+
+    let rules = vec!["double_neg".to_string(), "add_zero_right".to_string()];
+    let step1 = saturate_step(&mut eg, &rules, 10_000);
+    assert_eq!(step1, Some(vec!["double_neg".to_string()]));
+    assert_eq!(eg.find(n2), eg.find(x));
+
+    // After step 1, add_zero_right has no delta nodes -> 0 inspected nodes.
+    let add_pat = pattern_for("add_zero_right").unwrap();
+    let since = eg.rule_last_epoch("add_zero_right");
+    let (matches, inspected) = ematch_delta(&mut eg, &add_pat, since);
+    assert!(matches.is_empty());
+    assert_eq!(inspected, 0);
+}
+
+#[test]
+fn flat_ac_const_cancel_collapses_twelve_term_chain() {
+    let int_meta = || ClassMeta {
+        conflict: None,
+        shape: shape(&[4]),
+        dtype: Some("torch.int32".to_string()),
+        is_const: false,
+        scalar_val: None,
+        const_bounds: None,
+    };
+    let int_const = |eg: &mut EGraph, v: f64| {
+        eg.add(
+            ENode::new("scalar", Vec::new(), vec![Attr::float(v)]),
+            Some(ClassMeta {
+                conflict: None,
+                shape: Some(Vec::new()),
+                dtype: Some("torch.int32".to_string()),
+                is_const: true,
+                scalar_val: Some(v),
+                const_bounds: None,
+            }),
+        )
+    };
+    let mut eg = EGraph::new();
+    let x = eg.add(
+        ENode::new("leaf", Vec::new(), vec![Attr::Str("x".to_string())]),
+        Some(int_meta()),
+    );
+    let consts: Vec<usize> = (1..=6).map(|k| int_const(&mut eg, k as f64)).collect();
+    let mut cur = x;
+    for &c in &consts {
+        cur = eg.add(
+            ENode::new("add", vec![cur, c], Vec::new()),
+            Some(int_meta()),
+        );
+    }
+    for &c in consts.iter().rev() {
+        cur = eg.add(
+            ENode::new("sub", vec![cur, c], Vec::new()),
+            Some(int_meta()),
+        );
+    }
+    let nodes_before = eg.num_nodes();
+    let rules = vec![
+        "add_const_cancel".to_string(),
+        "sub_const_cancel".to_string(),
+    ];
+    let triggered = saturate(&mut eg, &rules, 2, 500);
+    assert!(!triggered.is_empty());
+    assert_eq!(eg.find(cur), eg.find(x));
+    assert!(eg.num_nodes() <= nodes_before + 12);
+}
+
+#[test]
+fn flat_ac_eight_way_concat_matmul_fuses_in_at_most_two_iterations() {
+    let mut eg = EGraph::new();
+    let xs: Vec<usize> = (0..8)
+        .map(|i| leaf(&mut eg, &format!("x{i}"), &[2, 4], false))
+        .collect();
+    let ws: Vec<usize> = (0..8)
+        .map(|i| leaf(&mut eg, &format!("w{i}"), &[4, 8], true))
+        .collect();
+    let cat_x = eg.add(
+        ENode::new("cat", xs, vec![Attr::Int(1)]),
+        Some(meta(&[2, 32], false)),
+    );
+    let cat_w = eg.add(
+        ENode::new("cat", ws, vec![Attr::Int(0)]),
+        Some(meta(&[32, 8], true)),
+    );
+    let mm = eg.add(
+        ENode::new("matmul", vec![cat_x, cat_w], Vec::new()),
+        Some(meta(&[2, 8], false)),
+    );
+    let triggered = saturate(&mut eg, &["concat_matmul_fuse".to_string()], 2, 500);
+    assert_eq!(triggered, vec!["concat_matmul_fuse".to_string()]);
+    assert!(node_ops(&mut eg, mm).contains(&"add".to_string()));
+}

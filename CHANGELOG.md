@@ -7,6 +7,14 @@ All notable changes to Markat are documented here. This project follows
 ## [Unreleased]
 
 ### Added
+- MKT-1384 (GH#334): semi-naive delta e-matching (`ematch_delta` with per-class
+  epoch tracking and upward parent propagation in `crates/markat-egraph`),
+  opt-in `aegraph`-style eager intern-time simplification (`EGraph::add_eager` /
+  `with_eager_simplify`) for orientable identities and scalar literal
+  arithmetic, and flat AC/canonical views for N-way equal-axis `cat` matmul
+  fusion (`concat_matmul_fuse`) and multi-term `add`/`sub` constant
+  gathering/cancellation (`add_const_assoc`, `add_const_cancel`,
+  `sub_const_cancel`).
 - MKT-1387 (GH#337): equational QuaRot / SpinQuant conjugation in the Rust
   e-graph (`ortho_mul_cancel`, `ortho_mul_add`, `ortho_mul_rms_norm`,
   `ortho_mul_conv2d`, `ortho_mul_matmul`, `ortho_mul_sdpa` in
