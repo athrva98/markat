@@ -6,6 +6,17 @@ All notable changes to Markat are documented here. This project follows
 
 ## [Unreleased]
 
+### Fixed
+
+- CI `graph-pin-check` push failure (MKT-1406): removed the
+  `cache: pip` / `cache-dependency-path` configuration from that job's
+  `actions/setup-python` step. On push (and non-GPU-scope PR) events the
+  job passes through without installing anything, so the pip cache
+  directory never exists and the post-job cache save failed with
+  "Cache folder path is retrieved for pip but doesn't exist on disk",
+  marking the job failed and skipping `test`/`cargo`/`wheels`. Jobs that
+  always pip-install keep their pip cache unchanged.
+
 ## [0.5.0] - 2026-12-14
 
 ### Release highlights
