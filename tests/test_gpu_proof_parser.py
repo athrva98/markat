@@ -32,18 +32,18 @@ _VALID_PROOF = (
     "git_sha: 0123456789abcdef0123456789abcdef01234567\n"
     "model: lerobot/smolvla_base\n"
     "checkpoint_revision: 5e8d12a6e2975b0e5e5fce7c8caf47c371d257b6\n"
-    "profile: tensorrt_thor\n"
+    "profile: tensorrt_thor_sm100\n"
     "device: CUDA\n"
     "gpu_name: NVIDIA GeForce RTX 5060 Laptop GPU\n"
     "compute_capability: 12.0\n"
     "python_version: 3.12.7\n"
     "torch_version: 2.11.0+cu128\n"
     "onnxruntime_version: 1.23.2\n"
-    "sqnr_floor_db: 40.00\n"
-    "cell: baseline_noquant result: PASS sqnr_db=50.00 floor_db=40.00 "
+    "sqnr_floor_db: 26.00\n"
+    "cell: baseline_noquant result: PASS sqnr_db=36.00 floor_db=26.00 "
     "scatternd_step=0 scatternd_scene=0 fusion_events=92 "
     "egraph_extractions=12 egraph_triggered_total=40 egraph_node_delta=25\n"
-    "cell: fp16 result: PASS sqnr_db=50.00 floor_db=40.00 "
+    "cell: fp16 result: PASS sqnr_db=36.00 floor_db=26.00 "
     "scatternd_step=0 scatternd_scene=0 fusion_events=92 "
     "egraph_extractions=12 egraph_triggered_total=40 egraph_node_delta=25\n"
     "cells passed: 2/2\n"
@@ -73,18 +73,18 @@ def test_valid_proof_parses_with_expected_fields():
     assert proof.git_sha == _SHA
     assert proof.model == "lerobot/smolvla_base"
     assert proof.checkpoint_revision == "5e8d12a6e2975b0e5e5fce7c8caf47c371d257b6"
-    assert proof.profile == "tensorrt_thor"
+    assert proof.profile == "tensorrt_thor_sm100"
     assert proof.device == "CUDA"
     assert proof.gpu_name == "NVIDIA GeForce RTX 5060 Laptop GPU"
     assert proof.compute_capability == "12.0"
-    assert proof.sqnr_floor_db == 40.0
+    assert proof.sqnr_floor_db == 26.0
     assert proof.cells_passed == 2
     assert proof.exit_code == 0
     assert [cell.cell for cell in proof.cells] == ["baseline_noquant", "fp16"]
     first = proof.cells[0]
     assert first.result == "PASS"
-    assert first.sqnr_db == 50.0
-    assert first.floor_db == 40.0
+    assert first.sqnr_db == 36.0
+    assert first.floor_db == 26.0
     assert first.scatternd_step == 0
     assert first.scatternd_scene == 0
     assert first.fusion_events == 92
@@ -115,7 +115,7 @@ def test_valid_cpu_proof_parses():
     # Single-cell CPU proof: drop the fp16 line and fix the summary.
     text = _mutate(
         text,
-        "cell: fp16 result: PASS sqnr_db=50.00 floor_db=40.00 "
+        "cell: fp16 result: PASS sqnr_db=36.00 floor_db=26.00 "
         "scatternd_step=0 scatternd_scene=0 fusion_events=92 "
         "egraph_extractions=12 egraph_triggered_total=40 egraph_node_delta=25\n",
         "",
@@ -151,7 +151,11 @@ def test_missing_header_field_fails():
 
 def test_unknown_header_field_fails():
     _assert_proof_error(
-        _mutate(_VALID_PROOF, "profile: tensorrt_thor\n", "profile: tensorrt_thor\nbogus: x\n"),
+        _mutate(
+            _VALID_PROOF,
+            "profile: tensorrt_thor_sm100\n",
+            "profile: tensorrt_thor_sm100\nbogus: x\n",
+        ),
         "unknown header field 'bogus'",
     )
 
@@ -217,15 +221,15 @@ def test_summary_pass_count_mismatch_fails():
 
 def test_sqnr_below_floor_fails():
     _assert_proof_error(
-        _mutate(_VALID_PROOF, "sqnr_db=50.00", "sqnr_db=39.99"),
-        "cell baseline_noquant: sqnr_db 39.99 below floor 40.00",
+        _mutate(_VALID_PROOF, "sqnr_db=36.00", "sqnr_db=25.99"),
+        "cell baseline_noquant: sqnr_db 25.99 below floor 26.00",
     )
 
 
 def test_cell_floor_mismatch_header_fails():
     _assert_proof_error(
-        _mutate(_VALID_PROOF, "floor_db=40.00", "floor_db=41.00"),
-        "floor_db 41.00 != header sqnr_floor_db 40.00",
+        _mutate(_VALID_PROOF, "floor_db=26.00", "floor_db=27.00"),
+        "floor_db 27.00 != header sqnr_floor_db 26.00",
     )
 
 
@@ -259,22 +263,55 @@ def test_egraph_interim_floors_fail_each_dimension():
 
 def test_sqnr_non_finite_fails():
     _assert_proof_error(
-        _mutate(_VALID_PROOF, "sqnr_db=50.00", "sqnr_db=nan"),
+        _mutate(_VALID_PROOF, "sqnr_db=36.00", "sqnr_db=nan"),
         "cell baseline_noquant field sqnr_db='nan' is not a finite number",
     )
 
 
 def test_sqnr_unavailable_fails():
     _assert_proof_error(
-        _mutate(_VALID_PROOF, "sqnr_db=50.00", "sqnr_db=n/a"),
+        _mutate(_VALID_PROOF, "sqnr_db=36.00", "sqnr_db=n/a"),
         "cell baseline_noquant: sqnr_db unavailable (n/a)",
     )
 
 
 def test_unexpected_profile_fails():
     _assert_proof_error(
-        _mutate(_VALID_PROOF, "profile: tensorrt_thor", "profile: onnx_cpu"),
-        "unexpected profile 'onnx_cpu'",
+        _mutate(_VALID_PROOF, "profile: tensorrt_thor_sm100", "profile: onnx_cpu"),
+        "unexpected profile 'onnx_cpu' (expected 'tensorrt_thor_sm100')",
+    )
+
+
+def test_expected_profile_matches_real_thor_profile_name():
+    # Dynamic pin (MKT-1398): read the emitted name live from profiles.py
+    # so a future rename breaks here loudly instead of silently rejecting
+    # every legitimately generated proof in CI.
+    from markat.backends.profiles import TargetBackendProfile
+
+    real_name = TargetBackendProfile.tensorrt_thor().name
+    assert parser.EXPECTED_PROFILE == real_name
+    assert parser.parse_proof(_VALID_PROOF, expected_sha=_SHA).profile == real_name
+
+
+def test_expected_sqnr_floor_matches_config_default():
+    # Dynamic pin (MKT-1398): the parser mirror must equal the live
+    # QuantizationConfig default the generator reads at runtime.
+    from markat.config import QuantizationConfig
+
+    assert parser.EXPECTED_SQNR_FLOOR_DB == QuantizationConfig().min_sqnr_db
+
+
+def test_lowered_header_sqnr_floor_fails_with_matching_sha():
+    # A hand-written proof that lowers the header floor AND every cell
+    # floor to match (so cell-vs-header checks pass) and carries the
+    # expected SHA must still fail: the header floor is pinned to the
+    # config default the generator actually emits.
+    text = _VALID_PROOF.replace("sqnr_floor_db: 26.00", "sqnr_floor_db: 10.00")
+    text = text.replace("floor_db=26.00", "floor_db=10.00")
+    _assert_proof_error(
+        text,
+        "unexpected sqnr_floor_db 10.00 (expected 26.00)",
+        expected_sha=_SHA,
     )
 
 
@@ -376,8 +413,8 @@ def test_pr_body_main_wrong_sha_exit_one(tmp_path, capsys):
 
 
 def test_pr_body_main_sqnr_below_floor_exit_one(tmp_path, capsys):
-    body_text = _body_with_proof("```text").replace("sqnr_db=50.00", "sqnr_db=10.00", 1)
+    body_text = _body_with_proof("```text").replace("sqnr_db=36.00", "sqnr_db=10.00", 1)
     body = tmp_path / "pr-body.txt"
     body.write_text(body_text, encoding="utf-8")
     assert parser.main(["--pr-body", str(body), "--expected-sha", _SHA]) == 1
-    assert "sqnr_db 10.00 below floor 40.00" in capsys.readouterr().err
+    assert "sqnr_db 10.00 below floor 26.00" in capsys.readouterr().err

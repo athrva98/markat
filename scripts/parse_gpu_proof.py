@@ -11,11 +11,15 @@ of the PR *base* ref (see docs/gpu-proof.md), so it must verify a proof
 before any PR-head code runs and without the torch/markat stack installed.
 For the same reason the thresholds below are a documented mirror of the
 gate's own constants (``INTERIM_MIN_EGRAPH_EXTRACTIONS`` /
-``INTERIM_MIN_EGRAPH_TRIGGERED`` in ``real_model_gate.py``, the
-``tensorrt_thor`` profile, and the ScatterND-zero structural census)
+``INTERIM_MIN_EGRAPH_TRIGGERED`` in ``real_model_gate.py``, the emitted
+profile name ``TargetBackendProfile.tensorrt_thor().name``, the SQNR
+floor ``QuantizationConfig().min_sqnr_db`` read live by the gate's
+``default_sqnr_floor_db``, and the ScatterND-zero structural census)
 rather than an import of the gate module; importing the gate would drag
 torch and markat into the pre-checkout trust boundary. If the gate's
-interim floors ever change, change the mirror here in the same PR.
+interim floors, profile name, or default SQNR floor ever change, change
+the mirrors here in the same PR (tests pin both mirrors against the
+live profile/config values so a rename fails loudly in tests).
 """
 
 from __future__ import annotations
@@ -28,7 +32,18 @@ from dataclasses import dataclass
 from pathlib import Path
 
 PROOF_MAGIC = "markat-gpu-proof/v1"
-EXPECTED_PROFILE = "tensorrt_thor"
+# Mirror of TargetBackendProfile.tensorrt_thor().name
+# (src/markat/backends/profiles.py): the gate emits profile.name verbatim
+# (scripts/real_model_gate.py write_proof call), so generated proofs are
+# the contract and this parser mirrors the emitted string -- it must
+# never be the shorter factory name "tensorrt_thor".
+EXPECTED_PROFILE = "tensorrt_thor_sm100"
+# Mirror of QuantizationConfig().min_sqnr_db (src/markat/config.py),
+# read live by real_model_gate.default_sqnr_floor_db(): the gate always
+# evaluates and emits this default floor, so a proof header claiming any
+# other floor (in particular a lowered one, even with cell floors edited
+# to match and a matching SHA) is not a legitimately generated proof.
+EXPECTED_SQNR_FLOOR_DB = 26.0
 # Mirror of real_model_gate.INTERIM_MIN_EGRAPH_EXTRACTIONS / _TRIGGERED:
 # a cell must exceed the trivial-3 e-graph baseline in every dimension.
 INTERIM_MIN_EGRAPH_EXTRACTIONS = 3
@@ -350,6 +365,11 @@ def parse_proof(text: str, *, expected_sha: str | None = None) -> Proof:
         )
     else:
         header_floor = parsed_floor
+        if header_floor != EXPECTED_SQNR_FLOOR_DB:
+            errors.append(
+                f"unexpected sqnr_floor_db {header_floor:.2f} "
+                f"(expected {EXPECTED_SQNR_FLOOR_DB:.2f})"
+            )
 
     device = header["device"]
     if device not in ("CUDA", "CPU"):
