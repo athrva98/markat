@@ -277,7 +277,13 @@ jobs:
   # BF16/FP8 cells (#246), so a GitHub-hosted CPU job could never go green.
   # The runner "markat-gpu" is REGISTERED AND ONLINE (labels: self-hosted,
   # Windows, X64, gpu; repo Settings -> Actions -> Runners).
+  # TRUSTED CODE ONLY (MKT-1395): this job checks out the PR head and runs
+  # `pip install -e .` (build backend) plus the gate script from that tree,
+  # so on a public repo an unfiltered pull_request would execute fork code
+  # as the repo owner on the owner's host. Skip fork PRs; push,
+  # workflow_dispatch, and same-repo PRs run exactly as before.
   smolvla-gate:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     needs: policy
     name: smolvla-gate
     runs-on: [self-hosted, gpu, windows]
