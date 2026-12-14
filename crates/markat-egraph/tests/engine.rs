@@ -11,6 +11,7 @@ fn shape(values: &[i64]) -> Option<Vec<Dim>> {
 
 fn meta(values: &[i64], is_const: bool) -> ClassMeta {
     ClassMeta {
+        conflict: None,
         shape: shape(values),
         dtype: Some("torch.float32".to_string()),
         is_const,
@@ -30,6 +31,7 @@ fn scalar(eg: &mut EGraph, value: f64) -> usize {
     eg.add(
         ENode::new("scalar", Vec::new(), vec![Attr::float(value)]),
         Some(ClassMeta {
+            conflict: None,
             shape: Some(Vec::new()),
             dtype: Some("torch.float32".to_string()),
             is_const: true,
@@ -108,6 +110,97 @@ fn rebuild_restores_constness_after_merges() {
     eg.merge(y, cy);
     eg.rebuild();
     assert!(eg.meta(add).is_const);
+}
+
+fn typed_meta(shape_values: &[i64], dtype: &str) -> ClassMeta {
+    ClassMeta {
+        shape: shape(shape_values),
+        dtype: Some(dtype.to_string()),
+        is_const: false,
+        scalar_val: None,
+        const_bounds: None,
+        conflict: None,
+    }
+}
+
+#[test]
+fn dtype_conflict_poisons_merged_class() {
+    // MKT-1381: merging float32 and int64 classes records the conflict
+    // instead of silently discarding one dtype (first-wins pre-fix).
+    let mut eg = EGraph::new();
+    let a = eg.add(
+        ENode::new("leaf", Vec::new(), vec![Attr::Str("fa".into())]),
+        Some(typed_meta(&[4], "torch.float32")),
+    );
+    let b = eg.add(
+        ENode::new("leaf", Vec::new(), vec![Attr::Str("ib".into())]),
+        Some(typed_meta(&[4], "torch.int64")),
+    );
+    eg.merge(a, b);
+    let conflict = eg.meta(a).conflict.clone().expect("dtype conflict");
+    assert!(conflict.contains("dtype"), "{conflict}");
+    assert!(conflict.contains("float32"), "{conflict}");
+    assert!(conflict.contains("int64"), "{conflict}");
+    // The stored dtype stays first-wins for downstream rules, and the
+    // poison is monotone through later merges and rebuilds.
+    assert_eq!(eg.meta(a).dtype.as_deref(), Some("torch.float32"));
+    let c = eg.add(
+        ENode::new("leaf", Vec::new(), vec![Attr::Str("fc".into())]),
+        Some(typed_meta(&[4], "torch.float32")),
+    );
+    eg.merge(a, c);
+    eg.rebuild();
+    assert_eq!(eg.meta(a).conflict.as_deref(), Some(conflict.as_str()));
+}
+
+#[test]
+fn shape_conflict_poisons_and_propagates_through_rebuild() {
+    let mut eg = EGraph::new();
+    let a = leaf(&mut eg, "a", &[2, 3], false);
+    let b = eg.add(
+        ENode::new("leaf", Vec::new(), vec![Attr::Str("b".into())]),
+        Some(typed_meta(&[4, 3], "torch.float32")),
+    );
+    let pa = eg.add(
+        ENode::new("neg", vec![a], Vec::new()),
+        Some(meta(&[2, 3], false)),
+    );
+    let pb = eg.add(
+        ENode::new("neg", vec![b], Vec::new()),
+        Some(typed_meta(&[4, 3], "torch.float32")),
+    );
+    eg.merge(a, b);
+    eg.rebuild();
+    assert_eq!(eg.find(pa), eg.find(pb));
+    let conflict = eg.meta(a).conflict.clone().expect("shape conflict");
+    assert!(conflict.contains("shape"), "{conflict}");
+    assert!(conflict.contains("(2, 3)"), "{conflict}");
+    assert!(conflict.contains("(4, 3)"), "{conflict}");
+    // Congruence merged the parents; the poison reached them too.
+    assert!(eg.meta(pa).conflict.is_some());
+}
+
+#[test]
+fn benign_joins_stay_clean() {
+    let mut eg = EGraph::new();
+    let unknown = eg.add(
+        ENode::new("leaf", Vec::new(), vec![Attr::Str("u".into())]),
+        Some(ClassMeta::default()),
+    );
+    let concrete = eg.add(
+        ENode::new("leaf", Vec::new(), vec![Attr::Str("c".into())]),
+        Some(typed_meta(&[4], "torch.float32")),
+    );
+    eg.merge(unknown, concrete);
+    assert!(eg.meta(unknown).conflict.is_none());
+    assert_eq!(eg.meta(unknown).dtype.as_deref(), Some("torch.float32"));
+    assert_eq!(eg.meta(unknown).shape, shape(&[4]));
+    let same = eg.add(
+        ENode::new("leaf", Vec::new(), vec![Attr::Str("s".into())]),
+        Some(typed_meta(&[4], "torch.float32")),
+    );
+    eg.merge(unknown, same);
+    assert!(eg.meta(unknown).conflict.is_none());
 }
 
 #[test]
@@ -194,6 +287,7 @@ fn per_channel_scale_absorption_reshares_scale() {
     let scale = eg.add(
         ENode::new("leaf", Vec::new(), vec![Attr::Str("scale".to_string())]),
         Some(ClassMeta {
+            conflict: None,
             shape: shape(&[8]),
             dtype: Some("torch.float32".to_string()),
             is_const: true,
@@ -204,6 +298,7 @@ fn per_channel_scale_absorption_reshares_scale() {
     let weight = eg.add(
         ENode::new("leaf", Vec::new(), vec![Attr::Str("w".to_string())]),
         Some(ClassMeta {
+            conflict: None,
             shape: shape(&[8, 16]),
             dtype: Some("torch.float32".to_string()),
             is_const: true,
@@ -301,6 +396,91 @@ fn matmul_associativity_rejects_unknown_shapes() {
 }
 
 #[test]
+fn batched_matmul_associativity() {
+    // MKT-1352: equal batch prefixes on every operand, both directions.
+    let mut eg = EGraph::new();
+    let x = leaf(&mut eg, "x", &[2, 3, 4, 8], false);
+    let a = leaf(&mut eg, "a", &[2, 3, 8, 16], true);
+    let b = leaf(&mut eg, "b", &[2, 3, 16, 32], true);
+    let inner = eg.add(
+        ENode::new("matmul", vec![x, a], Vec::new()),
+        Some(meta(&[2, 3, 4, 16], false)),
+    );
+    let outer = eg.add(
+        ENode::new("matmul", vec![inner, b], Vec::new()),
+        Some(meta(&[2, 3, 4, 32], false)),
+    );
+    assert_eq!(
+        apply(&mut eg, "matmul_assoc_right"),
+        vec!["matmul_assoc_right"]
+    );
+    assert!(node_ops(&mut eg, outer).contains(&"matmul".to_string()));
+
+    let mut eg2 = EGraph::new();
+    let x2 = leaf(&mut eg2, "x", &[2, 3, 4, 8], false);
+    let a2 = leaf(&mut eg2, "a", &[2, 3, 8, 16], true);
+    let b2 = leaf(&mut eg2, "b", &[2, 3, 16, 32], true);
+    let inner2 = eg2.add(
+        ENode::new("matmul", vec![a2, b2], Vec::new()),
+        Some(meta(&[2, 3, 8, 32], true)),
+    );
+    let outer2 = eg2.add(
+        ENode::new("matmul", vec![x2, inner2], Vec::new()),
+        Some(meta(&[2, 3, 4, 32], false)),
+    );
+    assert_eq!(
+        apply(&mut eg2, "matmul_assoc_left"),
+        vec!["matmul_assoc_left"]
+    );
+    assert!(node_ops(&mut eg2, outer2).contains(&"matmul".to_string()));
+
+    // Unequal batch prefix declines.
+    let mut uneven = EGraph::new();
+    let x3 = leaf(&mut uneven, "x", &[2, 3, 4, 8], false);
+    let a3 = leaf(&mut uneven, "a", &[1, 3, 8, 16], true);
+    let b3 = leaf(&mut uneven, "b", &[2, 3, 16, 32], true);
+    let inner3 = uneven.add(
+        ENode::new("matmul", vec![x3, a3], Vec::new()),
+        Some(meta(&[2, 3, 4, 16], false)),
+    );
+    uneven.add(
+        ENode::new("matmul", vec![inner3, b3], Vec::new()),
+        Some(meta(&[2, 3, 4, 32], false)),
+    );
+    assert!(apply(&mut uneven, "matmul_assoc_right").is_empty());
+
+    // Symbolic batch extent is not concrete and declines.
+    let mut symbolic = EGraph::new();
+    let x4 = leaf(&mut symbolic, "x", &[2, 3, 4, 8], false);
+    let a4 = symbolic.add(
+        ENode::new("leaf", Vec::new(), vec![Attr::Str("a".into())]),
+        Some(ClassMeta {
+            conflict: None,
+            shape: Some(vec![
+                Dim::Other("B".into()),
+                Dim::Int(3),
+                Dim::Int(8),
+                Dim::Int(16),
+            ]),
+            dtype: Some("torch.float32".to_string()),
+            is_const: true,
+            scalar_val: None,
+            const_bounds: None,
+        }),
+    );
+    let b4 = leaf(&mut symbolic, "b", &[2, 3, 16, 32], true);
+    let inner4 = symbolic.add(
+        ENode::new("matmul", vec![x4, a4], Vec::new()),
+        Some(meta(&[2, 3, 4, 16], false)),
+    );
+    symbolic.add(
+        ENode::new("matmul", vec![inner4, b4], Vec::new()),
+        Some(meta(&[2, 3, 4, 32], false)),
+    );
+    assert!(apply(&mut symbolic, "matmul_assoc_right").is_empty());
+}
+
+#[test]
 fn branch_merges_and_shape_guards() {
     let mut eg = EGraph::new();
     let x = leaf(&mut eg, "x", &[4, 8], false);
@@ -346,6 +526,98 @@ fn branch_merges_and_shape_guards() {
         Some(meta(&[4, 16], false)),
     );
     assert!(apply(&mut bad, "matmul_branch_merge").is_empty());
+}
+
+fn bounded_const(eg: &mut EGraph, name: &str, values: &[i64], bounds: (f64, f64, bool)) -> usize {
+    eg.add(
+        ENode::new("leaf", Vec::new(), vec![Attr::Str(name.to_string())]),
+        Some(ClassMeta {
+            conflict: None,
+            shape: shape(values),
+            dtype: Some("torch.float32".to_string()),
+            is_const: true,
+            scalar_val: None,
+            const_bounds: Some(bounds),
+        }),
+    )
+}
+
+/// MKT-1364: synthesized matmul/add intermediates (assoc `Y @ Z`, affine
+/// collapse `A @ B` / `b @ B`, branch merge `A + B`) are refused when their
+/// MKT-1331 const_bounds cross the float32 maximum; a bound exactly at the
+/// maximum still fires.
+#[test]
+fn merges_refuse_overflowing_const_intermediates() {
+    let huge = (1e20, 1e20, false);
+    let mut eg = EGraph::new();
+    let x = leaf(&mut eg, "x", &[4, 8], false);
+    let y = bounded_const(&mut eg, "y", &[8, 16], huge);
+    let z = bounded_const(&mut eg, "z", &[16, 32], huge);
+    let inner = eg.add(
+        ENode::new("matmul", vec![x, y], Vec::new()),
+        Some(meta(&[4, 16], false)),
+    );
+    eg.add(
+        ENode::new("matmul", vec![inner, z], Vec::new()),
+        Some(meta(&[4, 32], false)),
+    );
+    assert!(apply(&mut eg, "matmul_assoc_right").is_empty());
+
+    let mut boundary = EGraph::new();
+    let x = leaf(&mut boundary, "x", &[4, 8], false);
+    let y = bounded_const(&mut boundary, "y", &[8, 16], (2.0, 2.0, false));
+    let z_max = 3.4028234663852886e38 / 32.0;
+    let z = bounded_const(&mut boundary, "z", &[16, 32], (z_max, z_max, false));
+    let inner = boundary.add(
+        ENode::new("matmul", vec![x, y], Vec::new()),
+        Some(meta(&[4, 16], false)),
+    );
+    boundary.add(
+        ENode::new("matmul", vec![inner, z], Vec::new()),
+        Some(meta(&[4, 32], false)),
+    );
+    assert_eq!(
+        apply(&mut boundary, "matmul_assoc_right"),
+        vec!["matmul_assoc_right"]
+    );
+
+    let mut branches = EGraph::new();
+    let x = leaf(&mut branches, "x", &[4, 8], false);
+    let a = bounded_const(&mut branches, "a", &[8, 16], (2e38, 2e38, false));
+    let b = bounded_const(&mut branches, "b", &[8, 16], (2e38, 2e38, false));
+    let m1 = branches.add(
+        ENode::new("matmul", vec![x, a], Vec::new()),
+        Some(meta(&[4, 16], false)),
+    );
+    let m2 = branches.add(
+        ENode::new("matmul", vec![x, b], Vec::new()),
+        Some(meta(&[4, 16], false)),
+    );
+    branches.add(
+        ENode::new("add", vec![m1, m2], Vec::new()),
+        Some(meta(&[4, 16], false)),
+    );
+    assert!(apply(&mut branches, "matmul_branch_merge").is_empty());
+
+    // Affine collapse: only the b @ B intermediate overflows (A @ B bound = 16).
+    let mut collapse = EGraph::new();
+    let x = leaf(&mut collapse, "x", &[4, 8], false);
+    let a = bounded_const(&mut collapse, "a", &[8, 16], (1e-20, 1e-20, false));
+    let b = bounded_const(&mut collapse, "b", &[16, 32], huge);
+    let bias = bounded_const(&mut collapse, "bias", &[16], huge);
+    let inner = collapse.add(
+        ENode::new("matmul", vec![x, a], Vec::new()),
+        Some(meta(&[4, 16], false)),
+    );
+    let affine = collapse.add(
+        ENode::new("add", vec![inner, bias], Vec::new()),
+        Some(meta(&[4, 16], false)),
+    );
+    collapse.add(
+        ENode::new("matmul", vec![affine, b], Vec::new()),
+        Some(meta(&[4, 32], false)),
+    );
+    assert!(apply(&mut collapse, "affine_matmul_collapse").is_empty());
 }
 
 #[test]
@@ -518,6 +790,55 @@ fn transpose_matmul_duality() {
 }
 
 #[test]
+fn batched_transpose_matmul_duality() {
+    // MKT-1352: rank-4 operands with equal batch prefixes, last-two transpose.
+    let mut eg = EGraph::new();
+    let x = leaf(&mut eg, "x", &[2, 3, 4, 8], false);
+    let y = leaf(&mut eg, "y", &[2, 3, 8, 16], false);
+    let mm = eg.add(
+        ENode::new("matmul", vec![x, y], Vec::new()),
+        Some(meta(&[2, 3, 4, 16], false)),
+    );
+    let tr = eg.add(
+        ENode::new("transpose", vec![mm], vec![Attr::Int(-2), Attr::Int(-1)]),
+        Some(meta(&[2, 3, 16, 4], false)),
+    );
+    assert_eq!(
+        apply(&mut eg, "transpose_matmul_duality"),
+        vec!["transpose_matmul_duality"]
+    );
+    assert!(node_ops(&mut eg, tr).contains(&"matmul".to_string()));
+
+    // Wrong axes (batch dims) decline.
+    let mut bad = EGraph::new();
+    let x2 = leaf(&mut bad, "x", &[2, 3, 4, 8], false);
+    let y2 = leaf(&mut bad, "y", &[2, 3, 8, 16], false);
+    let mm2 = bad.add(
+        ENode::new("matmul", vec![x2, y2], Vec::new()),
+        Some(meta(&[2, 3, 4, 16], false)),
+    );
+    bad.add(
+        ENode::new("transpose", vec![mm2], vec![Attr::Int(0), Attr::Int(1)]),
+        Some(meta(&[3, 2, 4, 16], false)),
+    );
+    assert!(apply(&mut bad, "transpose_matmul_duality").is_empty());
+
+    // Unequal (broadcastable) batch prefix declines.
+    let mut uneven = EGraph::new();
+    let x3 = leaf(&mut uneven, "x", &[2, 3, 4, 8], false);
+    let y3 = leaf(&mut uneven, "y", &[1, 3, 8, 16], false);
+    let mm3 = uneven.add(
+        ENode::new("matmul", vec![x3, y3], Vec::new()),
+        Some(meta(&[2, 3, 4, 16], false)),
+    );
+    uneven.add(
+        ENode::new("transpose", vec![mm3], vec![Attr::Int(-2), Attr::Int(-1)]),
+        Some(meta(&[2, 3, 16, 4], false)),
+    );
+    assert!(apply(&mut uneven, "transpose_matmul_duality").is_empty());
+}
+
+#[test]
 fn saturate_zero_iterations_and_node_limit() {
     let mut eg = EGraph::new();
     let x = leaf(&mut eg, "x", &[4, 8], false);
@@ -625,6 +946,7 @@ fn rule_metadata_is_snapshotted_at_rule_entry() {
     let one = eg.add(
         ENode::new("scalar", Vec::new(), vec![Attr::float(1.0)]),
         Some(ClassMeta {
+            conflict: None,
             shape: Some(Vec::new()),
             dtype: None,
             is_const: true,

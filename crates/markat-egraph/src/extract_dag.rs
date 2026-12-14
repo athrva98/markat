@@ -69,30 +69,25 @@
 //! # Fallback
 //!
 //! The search is exponential. An island above [`MAX_EXACT_NODES`] candidate
-//! e-nodes, or one whose search exceeds the caller's time budget or expansion
-//! cap, is answered by [`greedy`]: a deterministic single-payment heuristic
-//! that seeds with the tree selection, then re-prices choices with shared
-//! classes amortised (all shared classes, then only the shared classes the
-//! previous round materialised), keeps the best acyclic selection seen, and
-//! refuses any selection that would close a cycle. The fallback is bounded by
-//! the tree artifact's cost because the tree selection is acyclic and is always
+//! e-nodes, or one whose search exceeds the caller's expansion budget, is
+//! answered by [`greedy`]: a deterministic single-payment heuristic that seeds
+//! with the tree selection, then re-prices choices with shared classes
+//! amortised (all shared classes, then only the shared classes the previous
+//! round materialised), keeps the best acyclic selection seen, and refuses
+//! any selection that would close a cycle. The fallback is bounded by the
+//! tree artifact's cost because the tree selection is acyclic and is always
 //! a candidate.
 //!
-//! The native budget is wall-clock ([`Instant`]) because portable thread-CPU
-//! time is not available without `unsafe` or a platform crate; the Python
-//! reference measures process CPU time. Under host load the native safety valve
-//! can therefore trigger earlier and return the deterministic greedy result
-//! (`Mode::Greedy`, `exact = false`) where the reference would complete its
-//! exact search. The clock-independent [`MAX_EXACT_EXPANSIONS`] cap is the
-//! primary switch; the time budget only guards against a pathologically slow
-//! host, and every fallback is reported rather than claimed exact.
+//! The budget is counted in expansions ([`MAX_EXACT_EXPANSIONS`]), never in
+//! wall-clock or CPU time (MKT-1393): a clock-measured fallback flips
+//! equal-cost selections run-to-run with host load and clock granularity.
+//! The expansion count is a pure function of the island, and every fallback
+//! is reported rather than claimed exact.
 //!
 //! The algorithms here are mirrored one-for-one by the pure-Python reference in
 //! `markat.egraph.extract`; both consume the same island (candidate e-nodes,
-//! costs, children, roots), so a completed exact search selects the same
-//! e-nodes. The wall-clock caveat above is the only source of divergence.
-
-use std::time::Instant;
+//! costs, children, roots) and the same work-unit budget, so exact searches
+//! and budget fallbacks select the same e-nodes in both engines.
 
 /// Absolute tolerance for "strictly better". Matches the reference extractor's
 /// improvement comparison; costs are work units of order 1e-5.
@@ -101,18 +96,16 @@ pub const TIE_EPS: f64 = 1e-12;
 /// Islands above this many candidate e-nodes always use the greedy fallback.
 pub const MAX_EXACT_NODES: usize = 500;
 
-/// Default time budget for one exact search.
-///
-/// The native solver measures the budget with a monotonic clock
-/// ([`Instant`]): reading thread CPU time portably without `unsafe` or a
-/// platform crate is not possible, and both are excluded here. The budget is a
-/// safety valve on *work*; the clock-independent [`MAX_EXACT_EXPANSIONS`] cap is
-/// the primary switch, and the acceptance gate measures the extraction's process
-/// CPU time from Python (MKT-201 benchmark style).
-pub const EXACT_BUDGET_SECONDS: f64 = 0.020;
-
-/// Deterministic expansion cap for the exact search (clock-independent switch).
-pub const MAX_EXACT_EXPANSIONS: usize = 250_000;
+/// Deterministic work budget for one exact search, counted in
+/// branch-and-bound expansions (MKT-1393). This is the only
+/// exactness/fallback switch besides the [`MAX_EXACT_NODES`] size gate: the
+/// count is a pure function of the island, so the same island selects the
+/// same e-nodes on every host, run, and load level. A zero budget falls back
+/// to greedy immediately; a budget of one evaluates only the root relaxation.
+/// Calibrated on the mirrored Python suite: every exact close measured needs
+/// at most ~1.5k expansions, so 8192 keeps >5x headroom while bounding the
+/// pure-Python worst-case island (a search that never closes) to seconds.
+pub const MAX_EXACT_EXPANSIONS: usize = 8192;
 
 /// One candidate e-node.
 #[derive(Clone, Debug)]
@@ -607,8 +600,6 @@ struct Search<'a> {
     best_total: f64,
     expansions: usize,
     max_expansions: usize,
-    zero_budget: bool,
-    deadline: Instant,
     timed_out: bool,
     root_bound: f64,
     visit_stamp: Vec<u32>,
@@ -621,8 +612,6 @@ impl<'a> Search<'a> {
         nodes_of: &'a [Vec<usize>],
         incumbent: &[Option<usize>],
         incumbent_total: f64,
-        budget_seconds: f64,
-        deadline: Instant,
         max_expansions: usize,
     ) -> Self {
         let node_cost: Vec<f64> = island.nodes.iter().map(|node| node.cost).collect();
@@ -731,8 +720,6 @@ impl<'a> Search<'a> {
             best_total: incumbent_total,
             expansions: 0,
             max_expansions,
-            zero_budget: budget_seconds <= 0.0,
-            deadline,
             timed_out: false,
             root_bound: 0.0,
             visit_stamp: vec![0; island.num_classes],
@@ -1103,10 +1090,6 @@ impl<'a> Search<'a> {
 
     fn search(&mut self) {
         self.expansions += 1;
-        if self.expansions > self.max_expansions {
-            self.timed_out = true;
-            return;
-        }
         if self.undecided == 0 {
             self.frontier_lower = 0.0;
         }
@@ -1118,9 +1101,12 @@ impl<'a> Search<'a> {
         if self.expansions == 1 {
             self.root_bound = fast_lower;
         }
-        if self.zero_budget {
-            // A zero budget means greedy immediately (documented contract):
-            // there is no budget to evaluate even the root relaxation.
+        // The budget is counted in expansions (MKT-1393) and checked at every
+        // expansion, root included: a zero budget falls back to greedy
+        // immediately (the documented contract, with the fast root bound
+        // still reported), and a pathologically large search stops exactly
+        // at the cap. The count depends only on the island, never on a clock.
+        if self.expansions > self.max_expansions {
             self.timed_out = true;
             return;
         }
@@ -1144,18 +1130,6 @@ impl<'a> Search<'a> {
             self.root_bound = lower;
         }
         if lower >= self.best_total - TIE_EPS {
-            return;
-        }
-        // The budget gates EXPANSIONS, never the root relaxation: the root
-        // Lagrangian bound is deterministic, decisive, and O(nodes + edges),
-        // so it must run before any fallback is considered — on a slower host
-        // the setup may have consumed the budget, but the root bound still
-        // closes these islands exactly. From the second expansion on, the
-        // deadline is checked EVERY expansion: the Lagrangian evaluation is
-        // ~50x costlier than the old depth-1 bound, and a 256-expansion
-        // cadence let a 20 ms budget overshoot to 500 ms.
-        if self.expansions > 1 && Instant::now() >= self.deadline {
-            self.timed_out = true;
             return;
         }
         let Some(owner) = self.choose_class(&eff_cost) else {
@@ -1194,27 +1168,13 @@ impl<'a> Search<'a> {
 }
 
 /// Solve one island: tree fast path, exact branch-and-bound, greedy fallback.
-pub fn solve_island(island: &Island, budget_seconds: f64, max_exact_nodes: usize) -> Solution {
-    solve_island_components(
-        island,
-        budget_seconds,
-        max_exact_nodes,
-        MAX_EXACT_EXPANSIONS,
-    )
-}
-
-/// Like [`solve_island`] with an explicit exact-search expansion cap.
 ///
-/// The cap is the clock-independent fallback switch; `budget_seconds` is the
-/// CPU-time safety valve. Exposed so tests can exercise the fallback
+/// `max_expansions` is the deterministic work budget (MKT-1393): a zero
+/// budget falls back to greedy immediately, one evaluates only the root
+/// relaxation. Exposed explicitly so tests can exercise the fallback
 /// deterministically on a host of any speed.
-pub fn solve_island_with_limit(
-    island: &Island,
-    budget_seconds: f64,
-    max_exact_nodes: usize,
-    max_expansions: usize,
-) -> Solution {
-    solve_island_components(island, budget_seconds, max_exact_nodes, max_expansions)
+pub fn solve_island(island: &Island, max_exact_nodes: usize, max_expansions: usize) -> Solution {
+    solve_island_components(island, max_exact_nodes, max_expansions)
 }
 
 /// Independent decision components, ordered by their smallest class index.
@@ -1305,7 +1265,6 @@ fn sub_island(island: &Island, classes: &[usize]) -> (Island, Vec<usize>) {
 
 fn solve_island_components(
     island: &Island,
-    budget_seconds: f64,
     max_exact_nodes: usize,
     max_expansions: usize,
 ) -> Solution {
@@ -1321,7 +1280,7 @@ fn solve_island_components(
     }
     let groups = components(island);
     if groups.len() <= 1 {
-        return solve_single(island, budget_seconds, max_exact_nodes, max_expansions);
+        return solve_single(island, max_exact_nodes, max_expansions);
     }
     let mut combined: Vec<Option<usize>> = vec![None; island.num_classes];
     let mut mode = Mode::Tree;
@@ -1337,7 +1296,7 @@ fn solve_island_components(
             // the reported mode; the Python reference does the same.
             continue;
         }
-        let solution = solve_single(&sub, budget_seconds, max_exact_nodes, max_expansions);
+        let solution = solve_single(&sub, max_exact_nodes, max_expansions);
         for (local_owner, node_index) in solution.selection.iter().enumerate() {
             combined[classes[local_owner]] = node_index.map(|index| origin[index]);
         }
@@ -1361,12 +1320,7 @@ fn solve_island_components(
     }
 }
 
-fn solve_single(
-    island: &Island,
-    budget_seconds: f64,
-    max_exact_nodes: usize,
-    max_expansions: usize,
-) -> Solution {
+fn solve_single(island: &Island, max_exact_nodes: usize, max_expansions: usize) -> Solution {
     if island.nodes.is_empty() {
         return Solution {
             selection: vec![None; island.num_classes],
@@ -1433,14 +1387,11 @@ fn solve_single(
     } else {
         (tree_selection, tree_total)
     };
-    let deadline = Instant::now() + std::time::Duration::from_secs_f64(budget_seconds.max(0.0));
     let mut search = Search::new(
         island,
         &nodes_of,
         &incumbent,
         incumbent_total,
-        budget_seconds,
-        deadline,
         max_expansions,
     );
     let mut initial_required: Vec<usize> = Vec::new();
@@ -1472,7 +1423,6 @@ fn solve_single(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
 
     fn node(class: usize, cost: f64, children: Vec<usize>) -> NodeSpec {
         NodeSpec {
@@ -1495,7 +1445,7 @@ mod tests {
             ],
             vec![0, 1],
         );
-        let solution = solve_island(&island, 1.0, MAX_EXACT_NODES);
+        let solution = solve_island(&island, MAX_EXACT_NODES, MAX_EXACT_EXPANSIONS);
         assert_eq!(solution.mode, Mode::Exact);
         assert!(solution.exact);
         assert_eq!(solution.total, 3.0);
@@ -1511,15 +1461,7 @@ mod tests {
             vec![0, 1],
         );
         let nodes_of = island.nodes_of();
-        let mut search = Search::new(
-            &island,
-            &nodes_of,
-            &[None; 2],
-            0.0,
-            1.0,
-            Instant::now() + Duration::from_secs(1),
-            1000,
-        );
+        let mut search = Search::new(&island, &nodes_of, &[None; 2], 0.0, 1000);
         assert!(search.require(0));
         assert!(search.require(1));
         let eff_cost = search.min_cost.clone();
@@ -1544,7 +1486,7 @@ mod tests {
             ],
             vec![1],
         );
-        let solution = solve_island_with_limit(&island, 1.0, 0, MAX_EXACT_EXPANSIONS);
+        let solution = solve_island(&island, 0, MAX_EXACT_EXPANSIONS);
         assert_eq!(solution.mode, Mode::Tree);
         assert!(solution.exact);
         assert_eq!(solution.total, 3.0);
@@ -1566,7 +1508,7 @@ mod tests {
             ],
             vec![0, 1],
         );
-        let solution = solve_island_with_limit(&island, 1.0, 0, MAX_EXACT_EXPANSIONS);
+        let solution = solve_island(&island, 0, MAX_EXACT_EXPANSIONS);
         assert_eq!(solution.mode, Mode::Greedy);
         assert!(!solution.exact);
         assert!(solution.bound <= solution.total);
@@ -1576,7 +1518,7 @@ mod tests {
     #[test]
     fn root_without_a_candidate_is_not_materialised() {
         let island = Island::new(2, vec![node(0, 1.0, vec![])], vec![1]);
-        let solution = solve_island(&island, 1.0, MAX_EXACT_NODES);
+        let solution = solve_island(&island, MAX_EXACT_NODES, MAX_EXACT_EXPANSIONS);
         assert_eq!(solution.mode, Mode::Tree);
         assert!(solution.exact);
         assert_eq!(solution.total, 0.0);

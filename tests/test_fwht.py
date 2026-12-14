@@ -1140,8 +1140,8 @@ def test_aux_linear_tap_on_absorbed_nonlinearity_refuses() -> None:
     assert torch.equal(out_aux, ref_aux)  # byte-identical: no silent rotation of the tap
 
 
-def test_gate_refuses_when_the_model_has_no_primary_tensor_output(monkeypatch) -> None:
-    """A model whose outputs yield no primary tensor cannot be measured: refuse by name."""
+def test_gate_refuses_when_the_model_has_no_output_tensor(monkeypatch) -> None:
+    """A model whose outputs yield no output tensor cannot be measured: refuse by name."""
     import markat.quantization.rotations as rotations
 
     torch.manual_seed(302)
@@ -1151,7 +1151,7 @@ def test_gate_refuses_when_the_model_has_no_primary_tensor_output(monkeypatch) -
     with torch.no_grad():
         reference = gm(x)
 
-    monkeypatch.setattr(rotations, "_extract_primary_tensor", lambda *_a, **_k: None)
+    monkeypatch.setattr(rotations, "_output_reference_tensor", lambda *_a, **_k: None)
     components, skips = rotate_residual_streams(
         gm,
         enable_fwht_insertion=True,
@@ -1165,7 +1165,7 @@ def test_gate_refuses_when_the_model_has_no_primary_tensor_output(monkeypatch) -
 
 
 def test_gate_refuses_when_only_the_rotated_arm_is_unmeasurable(monkeypatch) -> None:
-    """The with-rotation arm failing to produce a primary output measures as -inf: refuse."""
+    """The with-rotation arm failing to produce an output reference measures as -inf: refuse."""
     import markat.quantization.rotations as rotations
 
     torch.manual_seed(302)
@@ -1173,7 +1173,7 @@ def test_gate_refuses_when_only_the_rotated_arm_is_unmeasurable(monkeypatch) -> 
     torch.manual_seed(2)
     x = torch.randn(2, 16, 8)
 
-    real = rotations._extract_primary_tensor
+    real = rotations._output_reference_tensor
     calls = {"n": 0}
 
     def none_on_rotated_arm(*args: object, **kwargs: object):
@@ -1182,7 +1182,7 @@ def test_gate_refuses_when_only_the_rotated_arm_is_unmeasurable(monkeypatch) -> 
             return None
         return real(*args, **kwargs)
 
-    monkeypatch.setattr(rotations, "_extract_primary_tensor", none_on_rotated_arm)
+    monkeypatch.setattr(rotations, "_output_reference_tensor", none_on_rotated_arm)
     components, skips = rotate_residual_streams(
         gm,
         enable_fwht_insertion=True,
@@ -1191,6 +1191,244 @@ def test_gate_refuses_when_only_the_rotated_arm_is_unmeasurable(monkeypatch) -> 
     )
     assert components == []
     assert ("norm", "fwht_gain_below_threshold") in skips
+
+
+# ---------------------------------------------------------------------------
+# MKT-1375: the insertion gate must measure EVERY graph output
+# ---------------------------------------------------------------------------
+
+
+class _MultiOutputStreamNet(nn.Module):
+    """Heavy-outlier stream net returning two heads off the final norm.
+
+    ``second_head="uniform_row"`` plants the adversarial later output: row 0
+    of head2 is uniformly 1.0 (the all-ones direction a Hadamard fold
+    concentrates into a single rotated channel), the remaining rows scaled
+    by 0.01. Folding head2 therefore inflates the per-tensor INT8 weight
+    grid for the small rows: measured on this fixture (seed below) the
+    rotation gains +9.59 dB on output 0 but -5.62 dB on output 1, so an
+    all-output (concatenated) measurement declines while a primary-only
+    measurement accepts. ``second_head="random"`` is the happy control
+    (both outputs gain: +9.59 dB / +11.77 dB measured).
+    """
+
+    def __init__(self, dim: int = 32, second_head: str = "uniform_row") -> None:
+        super().__init__()
+        self.embed = nn.Linear(8, dim)
+        self.blocks = nn.ModuleList(_NonlinearBlock(dim, 4) for _ in range(3))
+        self.norm = nn.RMSNorm(dim)
+        self.head = nn.Linear(dim, 6)
+        self.head2 = nn.Linear(dim, 6)
+        with torch.no_grad():
+            rows = [3, 11]
+            self.embed.weight[rows[0]] *= 100.0
+            self.embed.weight[rows[1]] *= 70.0
+            for block in self.blocks:
+                block.ln1.weight[rows[0]] *= 3.0
+            self.norm.weight[rows[0]] *= 3.0
+            if second_head == "uniform_row":
+                self.head2.weight.mul_(0.01)
+                self.head2.weight[0, :] = 1.0
+            elif second_head != "random":
+                raise ValueError(second_head)
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        tokens = self.embed(x)
+        for block in self.blocks:
+            tokens = F.gelu(block(tokens))
+        features = self.norm(tokens).mean(dim=1)
+        return self.head(features), self.head2(features)
+
+
+def _multi_output_batches() -> list[tuple[torch.Tensor, ...]]:
+    x = torch.randn(2, 16, 8, generator=torch.Generator().manual_seed(2))
+    return _batches(x)
+
+
+def test_gate_declines_when_rotation_degrades_a_later_output() -> None:
+    """MKT-1375 failing-first: output 0 gains, a later output loses: decline.
+
+    Pre-fix the gate measured only the primary output and ACCEPTED this
+    fixture (approved, +9.59 dB primary gain, 6 FWHT ops inserted) while
+    output 1 lost -5.62 dB. Post-fix the all-output concatenated gain is
+    negative, so insertion is refused by name and the graph is untouched.
+    """
+    torch.manual_seed(303)
+    gm = _traced(_MultiOutputStreamNet(second_head="uniform_row"))
+    batches = _multi_output_batches()
+    with torch.no_grad():
+        ref_main, ref_second = gm(batches[0][0])
+
+    components, skips = rotate_residual_streams(
+        gm,
+        enable_fwht_insertion=True,
+        fwht_min_sqnr_gain_db=DEFAULT_GATE_DB,
+        calibration_batches=batches,
+    )
+    assert components == []
+    assert ("norm", "fwht_gain_below_threshold") in skips
+    assert _fwht_submodules(gm) == []
+    with torch.no_grad():
+        out_main, out_second = gm(batches[0][0])
+    assert torch.equal(out_main, ref_main)
+    assert torch.equal(out_second, ref_second)  # byte-identical: no silent insertion
+
+
+def test_gate_accepts_when_all_outputs_gain() -> None:
+    """Happy multi-output control: both heads gain, insertion is approved."""
+    torch.manual_seed(303)
+    gm = _traced(_MultiOutputStreamNet(second_head="random"))
+    batches = _multi_output_batches()
+    with torch.no_grad():
+        ref_main, ref_second = gm(batches[0][0])
+
+    components, skips = rotate_residual_streams(
+        gm,
+        enable_fwht_insertion=True,
+        fwht_min_sqnr_gain_db=DEFAULT_GATE_DB,
+        calibration_batches=batches,
+    )
+    assert skips == [], skips
+    assert len(components) == 1
+    assert components[0]["inserted_fwht"] == 6
+    assert components[0]["sqnr_with_db"] - components[0]["sqnr_without_db"] > DEFAULT_GATE_DB
+    with torch.no_grad():
+        out_main, out_second = gm(batches[0][0])
+    _assert_stream_invariance(ref_main, out_main, components[0]["anchor"])
+    _assert_stream_invariance(ref_second, out_second, components[0]["anchor"])
+
+
+def test_all_output_reference_single_output_is_byte_identical() -> None:
+    """Single-output flattening must equal the legacy primary flattening exactly."""
+    from markat.quantization.rotations import _output_reference_tensor
+
+    t = torch.arange(24, dtype=torch.float32).reshape(2, 3, 4)
+    ref = _output_reference_tensor(t)
+    assert ref is not None
+    assert torch.equal(ref, t.reshape(2, -1))  # same batch rows, same element order
+    assert torch.equal(ref.reshape(-1), t.double().reshape(-1).float().reshape(-1))
+    scalar = _output_reference_tensor(torch.tensor(9.0))
+    assert scalar is not None and scalar.shape == (1, 1)
+    assert float(scalar[0, 0]) == 9.0
+    assert _output_reference_tensor((None, 42)) is None
+
+
+def test_all_output_reference_scalar_and_dtype_mix() -> None:
+    """Scalar outputs broadcast on the batch dim; mixed dtypes concatenate."""
+    from markat.quantization.rotations import _extract_output_tensors, _output_reference_tensor
+
+    t1 = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+    t2 = torch.arange(6, dtype=torch.int64).reshape(2, 3)
+    mask = torch.tensor([True, False])
+    assert _extract_output_tensors((t1, None, (t2, mask))) == [t1, t2, mask]
+    assert _extract_output_tensors({"a": t1, "b": {"c": t2}}) == [t1, t2]
+    dict_ref = _output_reference_tensor({"a": t1, "b": {"c": t2}})
+    assert dict_ref is not None and dict_ref.shape == (2, 6)
+    assert torch.equal(dict_ref[:, :3].float(), t1)
+    assert torch.equal(dict_ref[:, 3:].float(), t2.float())
+    ref = _output_reference_tensor((t1, torch.tensor(9.0), t2, mask))
+    assert ref is not None
+    assert ref.shape == (2, 8)  # 3 (float) + 1 (scalar broadcast) + 3 (int) + 1 (bool)
+    assert torch.equal(ref[:, :3].float(), t1)
+    assert torch.equal(ref[:, 3], torch.full((2,), 9.0))
+    assert torch.equal(ref[:, 4:7].float(), t2.float())
+    assert torch.equal(ref[:, 7].float(), mask.float())
+
+
+class _MixedOutputNet(nn.Module):
+    """Gate-level boundary net: float, integer-index, and scalar outputs."""
+
+    def __init__(self, dim: int = 8) -> None:
+        super().__init__()
+        self.lin = nn.Linear(dim, 4)
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        y = self.lin(x)
+        return y, y.argmax(dim=1), y.sum()
+
+
+def test_gate_measures_scalar_and_dtype_mixed_outputs() -> None:
+    """A (float, int64, scalar) output triple must reach a finite gate measurement."""
+    torch.manual_seed(314)
+    gm = _traced(_MixedOutputNet())
+    x = torch.randn(2, 8, generator=torch.Generator().manual_seed(4))
+    comp = {"emb": "lin", "heads": [], "blocks": []}
+    approved, without_db, with_db = _fwht_insertion_gate(gm, comp, DEFAULT_GATE_DB, [(x,)])
+    assert math.isfinite(without_db), without_db
+    assert math.isfinite(with_db), with_db
+    assert approved == (with_db - without_db > DEFAULT_GATE_DB)
+
+
+def test_gate_declines_on_output_shape_mismatch(monkeypatch) -> None:
+    """An arm whose output shapes/count differ from the reference declines (-inf).
+
+    Never a silent zip/flatten comparison of misaligned outputs.
+    """
+    import markat.quantization.rotations as rotations
+
+    torch.manual_seed(303)
+    gm = _traced(_MultiOutputStreamNet(second_head="random"))
+    modules = dict(gm.named_modules())
+    anchors, _rejected = rotations._anchored_heads(gm, modules)
+    anchor, heads = anchors[0]
+    comp = rotations._identify_component(gm, anchor, modules, heads, accept_nonlinear=True)
+    assert isinstance(comp, dict), comp
+
+    real_signature = rotations._output_signature
+    calls = {"n": 0}
+    mode = {"arm": "with"}  # which arm's signature to corrupt
+
+    def mismatched_on_arms(out):
+        calls["n"] += 1
+        signature = real_signature(out)
+        # reference pass is the first 2 calls (2 batches); calls 3-4 are the
+        # without arm, calls 5-6 the with arm
+        if (mode["arm"] == "without" and 2 < calls["n"] <= 4) or (
+            mode["arm"] == "with" and calls["n"] > 4
+        ):
+            return signature + ((999,),)
+        return signature
+
+    monkeypatch.setattr(rotations, "_output_signature", mismatched_on_arms)
+    approved, without_db, with_db = _fwht_insertion_gate(
+        gm, comp, DEFAULT_GATE_DB, _multi_output_batches()
+    )
+    assert approved is False
+    assert math.isfinite(without_db), without_db
+    assert with_db == float("-inf")
+
+    # A mismatched WITHOUT arm must also decline: -inf there would otherwise
+    # manufacture infinite gain and approve blind.
+    mode["arm"] = "without"
+    calls["n"] = 0
+    approved, without_db, with_db = _fwht_insertion_gate(
+        gm, comp, DEFAULT_GATE_DB, _multi_output_batches()
+    )
+    assert approved is False
+    assert without_db == float("-inf")
+    assert math.isfinite(with_db), with_db
+
+
+def test_single_output_gate_numbers_unchanged() -> None:
+    """Pin: the heavy single-output fixture's gate numbers are pre-MKT-1375 values.
+
+    Measured before the fix on this fixture (seed 302): without
+    27.00228416340641 dB, with 36.17808338182472 dB. Tolerance matches the
+    CPU-dispatch bound already pinned by ``test_gate_gain_is_cpu_dispatch_invariant``
+    (the float64 statistic moves <0.05 dB across kernel dispatches).
+    """
+    torch.manual_seed(302)
+    gm = _traced(_NonlinearStreamNet(heavy=True))
+    x = torch.randn(2, 16, 8, generator=torch.Generator().manual_seed(2))
+    components, skips = rotate_residual_streams(
+        gm,
+        enable_fwht_insertion=True,
+        fwht_min_sqnr_gain_db=DEFAULT_GATE_DB,
+        calibration_batches=_batches(x),
+    )
+    assert skips == [] and len(components) == 1
+    assert components[0]["sqnr_without_db"] == pytest.approx(27.00228416340641, abs=0.05)
+    assert components[0]["sqnr_with_db"] == pytest.approx(36.17808338182472, abs=0.05)
 
 
 def test_layernorm_component_with_boundaries_skips_by_name() -> None:

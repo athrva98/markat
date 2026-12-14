@@ -10,6 +10,8 @@ import math
 import os
 from typing import Any, Callable
 
+import sympy
+
 from markat.egraph.core import (
     ClassMeta,
     EGraph,
@@ -20,7 +22,7 @@ from markat.egraph.core import (
     RewriteRule,
     freeze_match,
 )
-from markat.egraph.slots import Layout, concrete_shape
+from markat.egraph.slots import Layout, SymDim, concrete_shape, symbolic_shape
 
 # Layout e-nodes the slot map composes. ``transpose``/``permute`` reorder axes;
 # the rest only move axis boundaries. ``t`` lowers to ``transpose`` at lift time.
@@ -50,6 +52,31 @@ def slot_algebra_enabled() -> bool:
 
 def _concrete(eg: Any, cid: int) -> tuple[int, ...] | None:
     return concrete_shape(eg.classes[eg.find(cid)].meta.shape)
+
+
+def _symbolic(eg: Any, cid: int) -> tuple[int | SymDim, ...] | None:
+    """Canonical monomial shape of a class (MKT-1383), or ``None``.
+
+    Unlike :func:`_concrete`, symbolic extents (``sympy`` symbols and
+    monomials, ``SymInt`` values, plain strings) canonicalise to
+    :class:`SymDim` factors instead of disabling the layout algebra.
+    Non-monomial extents still decline.
+    """
+    return symbolic_shape(eg.classes[eg.find(cid)].meta.shape)
+
+
+def _meta_shape(shape: tuple[int | SymDim, ...]) -> tuple[Any, ...]:
+    """Class-meta spelling of a layout shape: monomials become ``sympy``."""
+    out: list[Any] = []
+    for dim in shape:
+        if isinstance(dim, SymDim):
+            expr: Any = sympy.Integer(dim.coeff)
+            for name, exponent in dim.factors:
+                expr = expr * sympy.Symbol(name) ** exponent
+            out.append(expr)
+        else:
+            out.append(dim)
+    return tuple(out)
 
 
 def apply_layout_node(layout: Layout, node: ENode) -> Layout | None:
@@ -89,8 +116,11 @@ def class_layout(eg: Any, cid: int, _visiting: set[int] | None = None) -> tuple[
     slot identities and its layout is the identity. A class that contains a
     canonical ``layout`` e-node reports that value; otherwise the first raw
     layout e-node whose composition succeeds is composed onto its child's
-    layout. Classes with symbolic or unknown shapes -- and cyclic references --
-    are not representable and return ``None``.
+    layout. Classes with non-monomial or unknown shapes -- and cyclic
+    references -- are not representable and return ``None``. Monomial
+    symbolic shapes (MKT-1383) are representable: the slot algebra operates
+    on their named factors and declines only where a needed equality is not
+    provable from those factors.
 
     Node order and scan order are the engine's insertion order on both sides, so
     the two engines consume the same first successful representation.
@@ -99,7 +129,7 @@ def class_layout(eg: Any, cid: int, _visiting: set[int] | None = None) -> tuple[
     root = eg.find(cid)
     if root in visiting:
         return None
-    shape = _concrete(eg, root)
+    shape = _symbolic(eg, root)
     if shape is None:
         return None
     visiting.add(root)
@@ -112,7 +142,7 @@ def class_layout(eg: Any, cid: int, _visiting: set[int] | None = None) -> tuple[
             if layout is None or layout.shape != shape:
                 continue
             base = eg.find(node.args[0])
-            if _concrete(eg, base) != layout.base_shape:
+            if _symbolic(eg, base) != layout.base_shape:
                 continue
             return base, layout
         for node in class_nodes:
@@ -139,12 +169,12 @@ def canonical_slot_class(eg: Any, base: int, layout: Layout) -> int | None:
     with the same effect therefore hashcons onto the same node.
     """
     base_meta = eg.classes[eg.find(base)].meta
-    if concrete_shape(base_meta.shape) != layout.base_shape:
+    if symbolic_shape(base_meta.shape) != layout.base_shape:
         return None
     if layout.is_identity():
         return eg.find(base)
     meta = ClassMeta(
-        shape=layout.shape,
+        shape=_meta_shape(layout.shape),
         dtype=base_meta.dtype,
         is_const=base_meta.is_const,
         # A layout only reorders/resizes axes: the element multiset (and
@@ -271,7 +301,7 @@ def _apply_layout_pushdown(
         if not binary:
             main_meta = eg.classes[eg.find(main)].meta
             meta = ClassMeta(
-                shape=moved.shape,
+                shape=_meta_shape(moved.shape),
                 dtype=main_meta.dtype,
                 is_const=main_meta.is_const,
             )
@@ -279,13 +309,13 @@ def _apply_layout_pushdown(
         adjusted = _adjusted_broadcast(eg, other, moved)
         if adjusted is None:
             continue
-        if _infer_broadcast_shape(moved.shape, _concrete(eg, adjusted)) != moved.shape:
+        if _infer_broadcast_shape(moved.shape, _symbolic(eg, adjusted)) != moved.shape:
             continue
         main_meta = eg.classes[eg.find(main)].meta
         other_meta = eg.classes[eg.find(other)].meta
         args = (moved_cid, adjusted) if main_first else (adjusted, moved_cid)
         meta = ClassMeta(
-            shape=moved.shape,
+            shape=_meta_shape(moved.shape),
             dtype=main_meta.dtype,
             is_const=bool(main_meta.is_const and other_meta.is_const),
         )
@@ -293,6 +323,399 @@ def _apply_layout_pushdown(
     return None
 
 
+# ---------------------------------------------------------------------------
+# MKT-1391 cross-wall rules: layout commutation with LayerNorm / SDPA
+#
+# Proof sketches and declining guards (both engines implement exactly this).
+#
+# LayerNorm (`layer_norm` enode, attrs ``(normalized_shape, eps,
+# cudnn_enable)``) normalizes each vector over the trailing
+# ``len(normalized_shape)`` axes independently per outer index, then applies
+# the optional affine weight/bias indexed by the normalized coordinates.
+# A layout that only re-indexes the OUTER axes (positions
+# ``< rank - len(normalized_shape)``) bijectively -- and, for permute,
+# fixes every normalized position pointwise -- moves whole normalized
+# vectors intact, in their original internal order, to a new outer index.
+# The per-vector mean/variance and the affine lookup are therefore
+# unchanged element by element, so
+# ``layout(layer_norm(x)) == layer_norm(layout(x))`` exactly, with the
+# affine operands and attrs carried over untouched. Declining guards:
+# concrete shapes only; the input shape must end with ``normalized_shape``
+# exactly; affine operand shapes must equal it; any layout touching a
+# normalized axis declines (a permute of normalized axes would need the
+# affine operands permuted with it, and a reshape regrouping normalized
+# coordinates changes the normalization itself); ``cudnn_enable`` truthy
+# declines because it selects a different kernel whose rounding is not
+# the reference kernel's; the result class shape must equal the computed
+# pushed shape and its dtype tag must equal the input's (both known).
+#
+# SDPA (`sdpa` enode, attrs ``(is_causal, has_scale, scale)``) computes,
+# independently per batch index, ``softmax(scale * q.k^T + mask) . v``
+# over the seq axes (the last two axes), with q/k/v batch axes broadcast
+# together. A layout that only re-indexes BATCH axes (< rank - 2),
+# applied congruently to q, k, v and to a full-rank mask (whose batch
+# axes then correspond 1:1), merely relabels which independent attention
+# problem lands at which output batch index; the seq mixing, the scale
+# and the mask values per (query, key) pair are unchanged, so
+# ``layout(sdpa(...)) == sdpa(layout(q), layout(k), layout(v),
+# layout(mask))`` exactly. Declining guards, all required: causal SDPA
+# declines outright -- slice 2 re-derives the mask/causal interaction
+# instead of inheriting the slice-1 pass-through assumption, and no
+# census graph needs it; q/k/v must share one rank (batch axes then
+# correspond positionally); a mask of rank <= 2 (pure seq mask) rides
+# unchanged after a broadcast-compatibility check against (Lq, Lk), a
+# full-rank mask reshapes/permutes with the batch, and any partial-rank
+# batch mask declines (its axes cannot be aligned from shape alone);
+# batch reshape additionally requires every operand's batch prefix to
+# equal the broadcast batch exactly (no broadcast operand to re-derive);
+# a transpose/permute/reshape touching a seq or head-dim axis declines
+# (the measured census separator: every SDPA neighbour swaps head<->seq,
+# which mixes seq positions where the original mixes heads -- a
+# different function, pinned by a value-level counterexample test).
+# GQA spellings never reach an ``sdpa`` enode (the lift declines
+# ``enable_gqa=True``); broadcast batch prefixes with extent 1 (the
+# GQA-shaped spelling the lift does admit) are handled by the congruent
+# batch relabelling above.
+#
+# Candidate selection follows the first-layout-node / first-kernel-node
+# policy of ``_apply_layout_pushdown``: one candidate per (class, rule)
+# per saturation iteration, which keeps dense layout chains linear.
+# Every other equivalent representation is reachable from the merges
+# this fires. Only the consumer-side pattern (layout over the
+# whole-block op) is implemented; a graph carrying the layout only
+# below the wall gets no merged form from these rules (slice-3 scope).
+# ---------------------------------------------------------------------------
+
+
+def _compose_layout_over(
+    eg: Any, operand: int, layout_node: ENode, expected_shape: tuple[int, ...]
+) -> int:
+    """Canonical class of ``layout_node`` applied to ``operand`` (pushdown
+    construction): compose onto the operand's slot layout when one exists.
+
+    The slot algebra cannot represent every reshape regrouping (its
+    reshape flattens then splits at axis 0, so a prefix split such as
+    ``(2, 6, 8) -> (2, 3, 2, 8)`` declines), while a direct layout e-node
+    over the operand is always well formed -- fall back to it with the
+    caller-computed expected shape. Both forms denote the same tensor;
+    extraction prices either. The fallback always succeeds, so descent
+    never declines here: every guard lives in the callers."""
+    child = class_layout(eg, operand)
+    if child is not None:
+        base, layout = child
+        moved = apply_layout_node(layout, layout_node)
+        if moved is not None:
+            canonical = canonical_slot_class(eg, base, moved)
+            if canonical is not None:
+                return canonical
+    operand_root = eg.find(operand)
+    operand_meta = eg.classes[operand_root].meta
+    return eg.add(
+        ENode(layout_node.op, (operand_root,), layout_node.attrs),
+        ClassMeta(
+            shape=expected_shape,
+            dtype=operand_meta.dtype,
+            is_const=operand_meta.is_const,
+        ),
+    )
+
+
+def _crosswall_first_outer(eg: Any, cid: int, x: int, layout_op: str) -> ENode | None:
+    for node in eg.classes[cid].nodes:
+        if node.op == layout_op and node.args and eg.find(node.args[0]) == x:
+            return node
+    return None
+
+
+def _resolve_target_shape(target: Any, total: int) -> tuple[int, ...] | None:
+    """Resolve one ``-1`` in a reshape target against ``total``; decline
+    on any other negative, non-int, or a second ``-1``."""
+    if not isinstance(target, (tuple, list)):
+        return None
+    resolved: list[int] = []
+    inferred: int | None = None
+    known = 1
+    for dim in target:
+        if isinstance(dim, bool) or not isinstance(dim, int):
+            return None
+        value = int(dim)
+        if value == -1:
+            if inferred is not None:
+                return None
+            inferred = len(resolved)
+            resolved.append(-1)
+            continue
+        if value < 0:
+            return None
+        known *= value
+        resolved.append(value)
+    if inferred is None:
+        return tuple(resolved) if known == total else None
+    if known == 0 or total % known != 0:
+        return None
+    resolved[inferred] = total // known
+    return tuple(resolved)
+
+
+def _prod(values: tuple[int, ...]) -> int:
+    result = 1
+    for value in values:
+        result *= value
+    return result
+
+
+def _apply_layer_norm_outer(eg: Any, cid: int, subst: dict[str, int], layout_op: str) -> int | None:
+    x = eg.find(subst["x"])
+    outer = _crosswall_first_outer(eg, cid, x, layout_op)
+    if outer is None:
+        return None
+    ln = _first_node(eg.classes[x].nodes, "layer_norm")
+    if ln is None or not (1 <= len(ln.args) <= 3) or len(ln.attrs) != 3:
+        return None
+    normalized_raw, _eps, cudnn = ln.attrs
+    if (
+        not isinstance(normalized_raw, (tuple, list))
+        or not normalized_raw
+        or any(isinstance(d, bool) or not isinstance(d, int) for d in normalized_raw)
+        or cudnn not in (0, False)
+    ):
+        return None
+    normalized_shape = tuple(int(d) for d in normalized_raw)
+    in_cid = eg.find(ln.args[0])
+    in_shape = _concrete(eg, in_cid)
+    if in_shape is None or len(normalized_shape) > len(in_shape):
+        return None
+    if in_shape[-len(normalized_shape) :] != normalized_shape:
+        return None
+    for affine in ln.args[1:]:
+        if _concrete(eg, eg.find(affine)) != normalized_shape:
+            return None
+    result_tag = _known_dtype_tag(eg.classes[cid].meta.dtype)
+    input_tag = _known_dtype_tag(eg.classes[in_cid].meta.dtype)
+    if (
+        not result_tag
+        or result_tag != input_tag
+        or _known_dtype_tag(eg.classes[x].meta.dtype) != input_tag
+    ):
+        return None
+    rank = len(in_shape)
+    r = len(normalized_shape)
+    outer_rank = rank - r
+    if layout_op == "transpose":
+        if len(outer.attrs) != 2 or any(
+            isinstance(d, bool) or not isinstance(d, int) for d in outer.attrs
+        ):
+            return None
+        d0, d1 = (int(outer.attrs[0]), int(outer.attrs[1]))
+        if not (-rank <= d0 < rank and -rank <= d1 < rank):
+            return None
+        p0, p1 = d0 % rank, d1 % rank
+        if max(p0, p1) >= outer_rank:
+            return None
+        out_shape = list(in_shape)
+        out_shape[p0], out_shape[p1] = out_shape[p1], out_shape[p0]
+        pushed_shape = tuple(out_shape)
+    elif layout_op == "permute":
+        if len(outer.attrs) != 1 or not isinstance(outer.attrs[0], (tuple, list)):
+            return None
+        raw = outer.attrs[0]
+        if len(raw) != rank or any(
+            isinstance(d, bool) or not isinstance(d, int) for d in raw
+        ):
+            return None
+        if any(not (-rank <= int(d) < rank) for d in raw):
+            return None
+        perm = tuple(int(d) % rank for d in raw)
+        if sorted(perm) != list(range(rank)):
+            return None
+        # Normalized positions are fixed pointwise; only outer axes move.
+        if perm[outer_rank:] != tuple(range(outer_rank, rank)):
+            return None
+        pushed_shape = tuple(in_shape[perm[i]] for i in range(rank))
+    else:  # reshape
+        if len(outer.attrs) != 1:
+            return None
+        target = _resolve_target_shape(outer.attrs[0], _prod(in_shape))
+        if target is None or len(target) < r:
+            return None
+        if target[-r:] != normalized_shape:
+            return None
+        # No separate prefix-product check: resolving against the input
+        # total already forces prod(target) == prod(in_shape), and the
+        # suffix equality above then forces the prefix products equal.
+        pushed_shape = target
+    if _concrete(eg, cid) != pushed_shape:
+        return None
+    moved_in = _compose_layout_over(eg, in_cid, outer, pushed_shape)
+    new_args = (moved_in,) + tuple(eg.find(a) for a in ln.args[1:])
+    return eg.add(ENode("layer_norm", new_args, ln.attrs), eg.classes[cid].meta)
+
+
+def _broadcast_batch_prefixes(prefixes: list[tuple[int, ...]]) -> tuple[int, ...] | None:
+    rank = max((len(p) for p in prefixes), default=0)
+    out: list[int] = []
+    for i in range(rank):
+        extents = [
+            p[i - (rank - len(p))] if i >= rank - len(p) else 1 for p in prefixes
+        ]
+        merged = max(extents)
+        if any(e not in (1, merged) for e in extents):
+            return None
+        out.append(merged)
+    return tuple(out)
+
+
+def _apply_sdpa_batch(eg: Any, cid: int, subst: dict[str, int], layout_op: str) -> int | None:
+    x = eg.find(subst["x"])
+    outer = _crosswall_first_outer(eg, cid, x, layout_op)
+    if outer is None:
+        return None
+    sdpa = _first_node(eg.classes[x].nodes, "sdpa")
+    if sdpa is None or len(sdpa.args) not in (3, 4) or len(sdpa.attrs) != 3:
+        return None
+    causal = sdpa.attrs[0]
+    if causal != 0:
+        # Causal spellings decline: the triangle mask's interaction with a
+        # batch relabelling is not inherited from the slice-1 lift.
+        return None
+    shapes = [_concrete(eg, eg.find(a)) for a in sdpa.args[:3]]
+    if any(s is None for s in shapes):
+        return None
+    q_shape, k_shape, v_shape = shapes  # type: ignore[misc]
+    rank = len(q_shape)
+    if rank < 2 or len(k_shape) != rank or len(v_shape) != rank:
+        return None
+    if k_shape[-1] != q_shape[-1] or v_shape[-2] != k_shape[-2]:
+        return None
+    seq_q, seq_k = q_shape[-2], k_shape[-2]
+    batch = _broadcast_batch_prefixes([s[:-2] for s in shapes])
+    if batch is None:
+        return None
+    result_tag = _known_dtype_tag(eg.classes[cid].meta.dtype)
+    q_tag = _known_dtype_tag(eg.classes[eg.find(sdpa.args[0])].meta.dtype)
+    if (
+        not result_tag
+        or result_tag != q_tag
+        or _known_dtype_tag(eg.classes[x].meta.dtype) != q_tag
+    ):
+        return None
+    mask_cid = eg.find(sdpa.args[3]) if len(sdpa.args) == 4 else None
+    mask_shape = _concrete(eg, mask_cid) if mask_cid is not None else None
+    if mask_cid is not None and mask_shape is None:
+        return None
+    # A rank<=2 mask is a pure (seq_q, seq_k) mask: batch relabelling
+    # passes it through after a broadcast-compatibility check.
+    mask_passthrough = False
+    if mask_shape is not None and len(mask_shape) <= 2:
+        if len(mask_shape) != 2:
+            return None
+        if mask_shape[0] not in (1, seq_q) or mask_shape[1] not in (1, seq_k):
+            return None
+        mask_passthrough = True
+    out_shape = batch + (seq_q, v_shape[-1])
+    if layout_op == "transpose":
+        if len(outer.attrs) != 2 or any(
+            isinstance(d, bool) or not isinstance(d, int) for d in outer.attrs
+        ):
+            return None
+        d0, d1 = (int(outer.attrs[0]), int(outer.attrs[1]))
+        if not (-rank <= d0 < rank and -rank <= d1 < rank):
+            return None
+        p0, p1 = d0 % rank, d1 % rank
+        if max(p0, p1) >= rank - 2:
+            return None
+
+        def _swap(shape: tuple[int, ...]) -> tuple[int, ...]:
+            lst = list(shape)
+            lst[p0], lst[p1] = lst[p1], lst[p0]
+            return tuple(lst)
+
+        pushed_shapes = [_swap(s) for s in shapes]
+        pushed_out = _swap(out_shape)
+        mask_template: ENode | None = outer
+        mask_expected: tuple[int, ...] | None = None
+        if mask_shape is not None and not mask_passthrough:
+            if len(mask_shape) != rank:
+                return None
+            if mask_shape[-2] not in (1, seq_q) or mask_shape[-1] not in (1, seq_k):
+                return None
+            mask_expected = _swap(mask_shape)
+    elif layout_op == "permute":
+        if len(outer.attrs) != 1 or not isinstance(outer.attrs[0], (tuple, list)):
+            return None
+        raw = outer.attrs[0]
+        if len(raw) != rank or any(
+            isinstance(d, bool) or not isinstance(d, int) for d in raw
+        ):
+            return None
+        if any(not (-rank <= int(d) < rank) for d in raw):
+            return None
+        perm = tuple(int(d) % rank for d in raw)
+        if sorted(perm) != list(range(rank)):
+            return None
+        if perm[-2:] != (rank - 2, rank - 1):
+            return None
+
+        def _permute(shape: tuple[int, ...]) -> tuple[int, ...]:
+            return tuple(shape[perm[i]] for i in range(rank))
+
+        pushed_shapes = [_permute(s) for s in shapes]
+        pushed_out = _permute(out_shape)
+        mask_template = outer
+        mask_expected = None
+        if mask_shape is not None and not mask_passthrough:
+            if len(mask_shape) != rank:
+                return None
+            if mask_shape[-2] not in (1, seq_q) or mask_shape[-1] not in (1, seq_k):
+                return None
+            mask_expected = _permute(mask_shape)
+    else:  # reshape
+        if len(outer.attrs) != 1:
+            return None
+        target = _resolve_target_shape(
+            outer.attrs[0], _prod(batch) * seq_q * v_shape[-1]
+        )
+        if target is None or len(target) < 2:
+            return None
+        if target[-2:] != (seq_q, v_shape[-1]):
+            return None
+        # No separate prefix-product check: resolving against
+        # prod(batch) * seq_q * dim forces prod(target) to that total,
+        # and the trailing-pair equality forces the prefix products
+        # equal. No broadcast operand may be reshaped: every batch prefix must
+        # already equal the broadcast batch.
+        if any(s[:-2] != batch for s in shapes):
+            return None
+        pushed_shapes = [target[:-2] + s[-2:] for s in shapes]
+        pushed_out = target
+        mask_template = None
+        mask_expected = None
+        if mask_shape is not None and not mask_passthrough:
+            if len(mask_shape) != rank or mask_shape[:-2] != batch:
+                return None
+            if mask_shape[-2] not in (1, seq_q) or mask_shape[-1] not in (1, seq_k):
+                return None
+            mask_expected = target[:-2] + mask_shape[-2:]
+            mask_template = ENode("reshape", (mask_cid,), (mask_expected,))
+    if _concrete(eg, cid) != pushed_out:
+        return None
+    new_args: list[int] = []
+    for pos, arg in enumerate(sdpa.args[:3]):
+        template = outer
+        if layout_op == "reshape":
+            template = ENode("reshape", (eg.find(arg),), (pushed_shapes[pos],))
+        new_args.append(
+            _compose_layout_over(eg, eg.find(arg), template, pushed_shapes[pos])
+        )
+    if mask_cid is not None:
+        if mask_passthrough:
+            new_args.append(mask_cid)
+        else:
+            assert mask_template is not None and mask_expected is not None
+            new_args.append(
+                _compose_layout_over(eg, mask_cid, mask_template, mask_expected)
+            )
+    return eg.add(ENode("sdpa", tuple(new_args), sdpa.attrs), eg.classes[cid].meta)
 
 
 def _infer_matmul_shape(
@@ -621,6 +1044,51 @@ def _div_tensor_const_refused(
     return extremes is not None and recip_min < extremes[2]
 
 
+def _matmul_intermediate_refused(
+    bounds: tuple[float, float, bool] | None, tag: str
+) -> bool:
+    """Whether a synthesized matmul intermediate must be refused (MKT-1364).
+
+    ``matmul_assoc_*`` and ``affine_matmul_collapse`` materialise a product of
+    two operands (``Y @ Z``, ``X @ Y``, ``A @ B``, ``b @ B``) in the target
+    dtype before the outer matmul consumes it, so an intermediate whose sound
+    ``_matmul_const_bounds`` bound crosses the dtype maximum overflows where
+    the sequential form stays finite (measured finite-vs-inf in float32 and
+    float16; see the MKT-1364 tests). A bound lying wholly below the smallest
+    normal likewise refuses: every nonzero intermediate element is then
+    subnormal with reduced mantissa (measured float32 reassociation differs
+    1.9% from sequential eager) while the sequential intermediates can stay
+    normal. ``bounds is None`` (a runtime operand, or a constant the lifter
+    never summarised) proves nothing either way and keeps the legacy fire:
+    no static guard can distinguish the overflowing runtime values from the
+    ordinary ones, and refusing every unbounded reassociation would retire
+    the rules. Unknown dtypes fall back to the float64 maximum with no
+    subnormal leg, mirroring the tensor mul guard.
+    """
+    if bounds is None:
+        return False
+    extremes = _FLOAT_EXTREMES.get(tag)
+    max_finite = extremes[0] if extremes is not None else 1.7976931348623157e308
+    if not math.isfinite(bounds[0]) or bounds[0] > max_finite:
+        return True
+    return extremes is not None and 0.0 < bounds[0] < extremes[2]
+
+
+def _add_intermediate_refused(first_meta: ClassMeta, second_meta: ClassMeta, tag: str) -> bool:
+    """Whether a synthesized ``A + B`` branch-merge intermediate is refused.
+
+    The merge rules materialise ``A + B`` (and ``b1 + b2``) in the target
+    dtype before the shared ``X @`` consumes it; when both summands carry
+    const bounds and their max-magnitude sum crosses the dtype maximum the
+    merged sum overflows where both sequential branches stay finite. Unknown
+    bounds keep the legacy fire (see `_matmul_intermediate_refused`).
+    """
+    bounds = _tensor_bounds_or_none(first_meta, second_meta)
+    if bounds is None:
+        return False
+    return _add_tensor_const_refused(bounds, tag)
+
+
 def _scalar_zero_sign(meta: ClassMeta) -> int:
     """Sign of an exact-zero scalar: ``-1`` for ``-0.0``, ``+1`` for ``+0.0``.
 
@@ -641,6 +1109,58 @@ def _scalar_zero_sign(meta: ClassMeta) -> int:
 def _is_complex_meta(meta: ClassMeta) -> bool:
     """Whether a class is known complex-typed (unknown dtype stays real)."""
     return _dtype_tag(meta.dtype) in ("complex64", "complex128")
+
+
+def _resolved_expand_shape(
+    input_shape: tuple[int, ...], sizes: tuple[Any, ...]
+) -> tuple[int, ...] | None:
+    """Target shape of ``expand(sizes)`` over a concrete *input_shape*.
+
+    PyTorch right-aligns ``sizes`` (a shorter list keeps the leading input
+    extents; a longer list pads the input with leading ones) and ``-1``
+    keeps the aligned input extent. Returns ``None`` for any size that is
+    not a non-bool int ``>= -1``.
+    """
+    if any(
+        isinstance(size, bool) or not isinstance(size, int) or size < -1
+        for size in sizes
+    ):
+        return None
+    if len(sizes) < len(input_shape):
+        lead = input_shape[: len(input_shape) - len(sizes)]
+        aligned = input_shape[len(input_shape) - len(sizes) :]
+    else:
+        lead = ()
+        aligned = (1,) * (len(sizes) - len(input_shape)) + tuple(input_shape)
+    return lead + tuple(
+        int(size) if int(size) != -1 else int(aligned[index])
+        for index, size in enumerate(sizes)
+    )
+
+
+def _apply_expand_identity(eg: Any, cid: int, subst: dict[str, int]) -> int | None:
+    """``expand(x) -> x`` when the broadcast target is exactly x's shape.
+
+    An expand to the input's own shape is a view with the input's shape and
+    strides (no extent grows, no stride-0 axis appears), so folding it is
+    value- and layout-identical and layout chains above it compose through
+    the producer (MKT-1349). Any true broadcast (a grown extent, or a new
+    leading axis) declines: duplication is not representable in the slot
+    algebra and the expand e-node stays the layout root.
+    """
+    input_shape = _concrete(eg, subst["x"])
+    if input_shape is None or _concrete(eg, cid) != input_shape:
+        return None
+    for node in eg.classes[cid].nodes:
+        if node.op != "expand" or len(node.args) != 1:
+            continue
+        if eg.find(node.args[0]) != eg.find(subst["x"]):
+            continue
+        if len(node.attrs) != 1 or not isinstance(node.attrs[0], (tuple, list)):
+            continue
+        if _resolved_expand_shape(input_shape, tuple(node.attrs[0])) == input_shape:
+            return eg.find(subst["x"])
+    return None
 
 
 # -- MKT-205: contraction, concat, slice, and conv algebraic helpers ----------
@@ -1029,6 +1549,198 @@ def _conv1x1_to_matmul(eg: Any, cid: int, subst: dict[str, int], biased: bool) -
 
 
 
+def _matmul_dtypes_proven(eg: Any, cid: int, cids: tuple[int, ...]) -> bool:
+    """Whether every operand class and the result class share one known dtype.
+
+    The MKT-1377 spanning rules decline on unknown or mixed dtype tags: the
+    meta must prove the file's operands are one matmul dtype family before a
+    reassociation may be added (the MKT-1368 extraction guard stays the
+    second line of defence and is untouched).
+    """
+    tags = {_known_dtype_tag(eg.classes[eg.find(c)].meta.dtype) for c in (cid, *cids)}
+    return len(tags) == 1 and "" not in tags
+
+
+def _last_two_swap_perm(rank: int) -> tuple[int, ...]:
+    return tuple(range(rank - 2)) + (rank - 1, rank - 2)
+
+
+def _is_last_two_swap_layout(node: ENode, layout_op: str, rank: int) -> bool:
+    """Whether a ``transpose``/``permute`` node swaps exactly the last two axes."""
+    if rank < 2 or len(node.args) != 1:
+        return False
+    if layout_op == "transpose":
+        if len(node.attrs) != 2:
+            return False
+        d0, d1 = node.attrs
+        if (
+            isinstance(d0, bool)
+            or isinstance(d1, bool)
+            or not isinstance(d0, int)
+            or not isinstance(d1, int)
+        ):
+            return False
+        return {d0 % rank, d1 % rank} == {rank - 2, rank - 1}
+    if layout_op == "permute":
+        if len(node.attrs) != 1 or not isinstance(node.attrs[0], (tuple, list)):
+            return False
+        dims = tuple(node.attrs[0])
+        if any(isinstance(d, bool) or not isinstance(d, int) for d in dims):
+            return False
+        return dims == _last_two_swap_perm(rank)
+    return False
+
+
+def _layout_matmul_node(
+    eg: Any, operand: int, meta: ClassMeta, shape: tuple[int, ...], layout_op: str, rank: int
+) -> int:
+    if layout_op == "transpose":
+        attrs: tuple[Any, ...] = (rank - 2, rank - 1)
+    else:
+        attrs = (_last_two_swap_perm(rank),)
+    return eg.add(
+        ENode(layout_op, (operand,), attrs),
+        ClassMeta(shape=shape, dtype=meta.dtype, is_const=meta.is_const),
+    )
+
+
+def _permute_matmul_duality(eg: Any, cid: int, subst: dict[str, int]) -> int | None:
+    """``permute(A @ B, last-two-swap) -> permute(B) @ permute(A)`` (MKT-1377).
+
+    The permute spelling of the transpose-of-product pushdown: the attention
+    ``K^T``/scores idioms spell the swap as ``permute(..., (0, 2, 1))``-style
+    literal tuples, which the transpose-spelling duality never matches.
+    Guards mirror that rule and additionally require one proven dtype:
+    concrete equal-rank operands, exactly equal batch prefixes, matching
+    contraction, the exact literal last-two-swap permutation (negative or
+    batch-swapping spellings decline), and the exact permuted result shape.
+    """
+    x, y = eg.find(subst["x"]), eg.find(subst["y"])
+    for node in eg.classes[cid].nodes:
+        if node.op != "permute" or len(node.args) != 1:
+            continue
+        if _first_matmul(eg, eg.find(node.args[0]), x, y) is None:
+            continue
+        sx = _concrete(eg, x)
+        sy = _concrete(eg, y)
+        if sx is None or sy is None or len(sx) < 2 or len(sx) != len(sy):
+            continue
+        if not _is_last_two_swap_layout(node, "permute", len(sx)):
+            continue
+        if sx[:-2] != sy[:-2] or sx[-1] != sy[-2]:
+            continue
+        if _concrete(eg, cid) != sx[:-2] + (sy[-1], sx[-2]):
+            continue
+        if not _matmul_dtypes_proven(eg, cid, (x, y)):
+            continue
+        mx, my = eg.classes[x].meta, eg.classes[y].meta
+        perm = _last_two_swap_perm(len(sx))
+        py = _layout_matmul_node(eg, y, my, sy[:-2] + (sy[-1], sy[-2]), "permute", len(sx))
+        px = _layout_matmul_node(eg, x, mx, sx[:-2] + (sx[-1], sx[-2]), "permute", len(sx))
+        return eg.add(ENode("matmul", (py, px)), eg.classes[cid].meta)
+    return None
+
+
+def _matmul_layout_assoc(
+    eg: Any, cid: int, subst: dict[str, int], layout_op: str, right: bool
+) -> int | None:
+    """Associativity spanning a transpose/permute of an inner product (MKT-1377).
+
+    Right: ``layout(X @ Y) @ Z -> layout(Y) @ (layout(X) @ Z)``.
+    Left: ``X @ layout(Y @ Z) -> (X @ layout(Z)) @ layout(Y)``.
+    ``layout`` is a last-two-axes transpose or the exact literal permute
+    spelling of that swap. Guards: concrete shapes, one rank and one exact
+    batch prefix across all three operands (no broadcasting is guessed),
+    both contraction axes matching, the exact reassociated result shape on
+    the matched class, one proven dtype across operands and result, and the
+    MKT-1364 synthesized-intermediate const-bounds refusal for the new
+    inner product. The layout node is tied to the matched inner matmul, so a
+    class holding several layout spellings cannot fire on the wrong pair.
+    """
+    x, y, z = eg.find(subst["x"]), eg.find(subst["y"]), eg.find(subst["z"])
+    sx, sy, sz = _concrete(eg, x), _concrete(eg, y), _concrete(eg, z)
+    if sx is None or sy is None or sz is None:
+        return None
+    if len(sx) < 2 or len(sy) != len(sx) or len(sz) != len(sx):
+        return None
+    if sx[:-2] != sy[:-2] or sy[:-2] != sz[:-2]:
+        return None
+    batch = sx[:-2]
+    if right:
+        if sx[-1] != sy[-2] or sx[-2] != sz[-2]:
+            return None
+        if _concrete(eg, cid) != batch + (sy[-1], sz[-1]):
+            return None
+        inner_pair = (x, y)
+    else:
+        if sy[-1] != sz[-2] or sz[-1] != sx[-1]:
+            return None
+        if _concrete(eg, cid) != batch + (sx[-2], sy[-2]):
+            return None
+        inner_pair = (y, z)
+    if not _matmul_dtypes_proven(eg, cid, (x, y, z)):
+        return None
+    rank = len(sx)
+    matched = False
+    for outer in eg.classes[cid].nodes:
+        if outer.op != "matmul" or len(outer.args) != 2:
+            continue
+        if right:
+            if eg.find(outer.args[1]) != z:
+                continue
+            layout_root = eg.find(outer.args[0])
+        else:
+            if eg.find(outer.args[0]) != x:
+                continue
+            layout_root = eg.find(outer.args[1])
+        for layout_node in eg.classes[layout_root].nodes:
+            if layout_node.op != layout_op or len(layout_node.args) != 1:
+                continue
+            if not _is_last_two_swap_layout(layout_node, layout_op, rank):
+                continue
+            if _first_matmul(eg, eg.find(layout_node.args[0]), *inner_pair) is None:
+                continue
+            matched = True
+            break
+        if matched:
+            break
+    if not matched:
+        return None
+    mx, my, mz = eg.classes[x].meta, eg.classes[y].meta, eg.classes[z].meta
+    cid_meta = eg.classes[cid].meta
+    if right:
+        bounds = _matmul_const_bounds(mx, mz, sx[-2])
+        if _matmul_intermediate_refused(bounds, _const_float_tag(cid_meta.dtype, mx.dtype)):
+            return None
+        lx = _layout_matmul_node(eg, x, mx, batch + (sx[-1], sx[-2]), layout_op, rank)
+        inner = eg.add(
+            ENode("matmul", (lx, z)),
+            ClassMeta(
+                shape=batch + (sx[-1], sz[-1]),
+                dtype=mx.dtype,
+                is_const=mx.is_const and mz.is_const,
+                const_bounds=bounds,
+            ),
+        )
+        ly = _layout_matmul_node(eg, y, my, batch + (sy[-1], sy[-2]), layout_op, rank)
+        return eg.add(ENode("matmul", (ly, inner)), cid_meta)
+    bounds = _matmul_const_bounds(mx, mz, sx[-1])
+    if _matmul_intermediate_refused(bounds, _const_float_tag(cid_meta.dtype, mx.dtype)):
+        return None
+    lz = _layout_matmul_node(eg, z, mz, batch + (sz[-1], sz[-2]), layout_op, rank)
+    inner = eg.add(
+        ENode("matmul", (x, lz)),
+        ClassMeta(
+            shape=batch + (sx[-2], sz[-2]),
+            dtype=mx.dtype,
+            is_const=mx.is_const and mz.is_const,
+            const_bounds=bounds,
+        ),
+    )
+    ly = _layout_matmul_node(eg, y, my, batch + (sy[-1], sy[-2]), layout_op, rank)
+    return eg.add(ENode("matmul", (inner, ly)), cid_meta)
+
+
 # Identity of the apply wrapper created by :func:`_frozen`. The bridge uses it
 # to decide whether a rule is the canonical standard rule: a caller can keep a
 # standard rule's name and pattern while supplying a different ``apply_fn``, and
@@ -1175,6 +1887,25 @@ def build_standard_rules() -> list[RewriteRule]:
             name="redundant_contiguous",
             lhs=PatOp("contiguous", (X,)),
             apply_fn=lambda eg, cid, s: s["x"],
+        )
+    )
+    # MKT-1349: clone folds exactly like contiguous -- value-identical for
+    # every lifted clone, because the load-bearing gate kept clones with a
+    # direct opaque/output/contraction consumer out of the e-graph. The
+    # fold is what makes layout rules see through clone chains
+    # (permute -> clone -> permute composes, elementwise pushdown matches).
+    rules.append(
+        RewriteRule(
+            name="redundant_clone",
+            lhs=PatOp("clone", (X,)),
+            apply_fn=lambda eg, cid, s: s["x"],
+        )
+    )
+    rules.append(
+        RewriteRule(
+            name="expand_identity",
+            lhs=PatOp("expand", (X,)),
+            apply_fn=_apply_expand_identity,
         )
     )
 
@@ -1335,6 +2066,14 @@ def build_standard_rules() -> list[RewriteRule]:
     )
 
     # 5. MatMul Associativity (bidirectional!): (X @ Y) @ Z <-> X @ (Y @ Z)
+    # MKT-1352: the 2-D-weight tier is preserved exactly. The batched tier
+    # additionally fires when every operand is concrete rank >= 2, all three
+    # batch prefixes are exactly equal (no broadcasting between operands),
+    # both contraction axes match, and the result class carries the exact
+    # reassociated shape. Layout e-nodes between the matmuls keep the
+    # patterns from matching at all (identity reshapes still compose via
+    # ``reshape_identity`` first); see the CHANGELOG entry for why no
+    # see-through-layout tier lands here.
     def _matmul_assoc_right(eg: EGraph, cid: int, s: dict[str, int]) -> int | None:
         mx, my, mz = eg.classes[s["x"]].meta, eg.classes[s["y"]].meta, eg.classes[s["z"]].meta
         if mx.shape is None or my.shape is None or mz.shape is None:
@@ -1342,17 +2081,51 @@ def build_standard_rules() -> list[RewriteRule]:
         # Valid when Y and Z are 2D matrices (or matching batch dims)
         if len(my.shape) == 2 and len(mz.shape) == 2 and my.shape[1] == mz.shape[0]:
             yz_shape = (my.shape[0], mz.shape[1])
+            yz_bounds = _matmul_const_bounds(my, mz, my.shape[1])
+            # MKT-1364: refuse when the Y @ Z intermediate bound crosses the
+            # target dtype range (unknown bounds keep the legacy fire).
+            if _matmul_intermediate_refused(
+                yz_bounds, _const_float_tag(eg.classes[cid].meta.dtype, my.dtype)
+            ):
+                return None
             yz = eg.add(
                 ENode("matmul", (s["y"], s["z"])),
                 ClassMeta(
                     shape=yz_shape,
                     dtype=my.dtype,
                     is_const=my.is_const and mz.is_const,
-                    const_bounds=_matmul_const_bounds(my, mz, my.shape[1]),
+                    const_bounds=yz_bounds,
                 ),
             )
             return eg.add(ENode("matmul", (s["x"], yz)), eg.classes[cid].meta)
-        return None
+        sx = _concrete(eg, s["x"])
+        sy = _concrete(eg, s["y"])
+        sz = _concrete(eg, s["z"])
+        if sx is None or sy is None or sz is None:
+            return None
+        if len(sx) < 2 or len(sy) < 2 or len(sz) < 2:
+            return None
+        if sx[:-2] != sy[:-2] or sy[:-2] != sz[:-2]:
+            return None
+        if sx[-1] != sy[-2] or sy[-1] != sz[-2]:
+            return None
+        if _concrete(eg, cid) != sx[:-2] + (sx[-2], sz[-1]):
+            return None
+        yz_bounds = _matmul_const_bounds(my, mz, sy[-1])
+        if _matmul_intermediate_refused(
+            yz_bounds, _const_float_tag(eg.classes[cid].meta.dtype, my.dtype)
+        ):
+            return None
+        yz = eg.add(
+            ENode("matmul", (s["y"], s["z"])),
+            ClassMeta(
+                shape=sy[:-2] + (sy[-2], sz[-1]),
+                dtype=my.dtype,
+                is_const=my.is_const and mz.is_const,
+                const_bounds=yz_bounds,
+            ),
+        )
+        return eg.add(ENode("matmul", (s["x"], yz)), eg.classes[cid].meta)
 
     def _matmul_assoc_left(eg: EGraph, cid: int, s: dict[str, int]) -> int | None:
         mx, my, mz = eg.classes[s["x"]].meta, eg.classes[s["y"]].meta, eg.classes[s["z"]].meta
@@ -1360,17 +2133,49 @@ def build_standard_rules() -> list[RewriteRule]:
             return None
         if len(mx.shape) >= 2 and len(my.shape) == 2 and len(mz.shape) == 2 and mx.shape[-1] == my.shape[0]:
             xy_shape = tuple(mx.shape[:-1]) + (my.shape[1],)
+            xy_bounds = _matmul_const_bounds(mx, my, mx.shape[-1])
+            if _matmul_intermediate_refused(
+                xy_bounds, _const_float_tag(eg.classes[cid].meta.dtype, mx.dtype)
+            ):
+                return None
             xy = eg.add(
                 ENode("matmul", (s["x"], s["y"])),
                 ClassMeta(
                     shape=xy_shape,
                     dtype=mx.dtype,
                     is_const=mx.is_const and my.is_const,
-                    const_bounds=_matmul_const_bounds(mx, my, mx.shape[-1]),
+                    const_bounds=xy_bounds,
                 ),
             )
             return eg.add(ENode("matmul", (xy, s["z"])), eg.classes[cid].meta)
-        return None
+        sx = _concrete(eg, s["x"])
+        sy = _concrete(eg, s["y"])
+        sz = _concrete(eg, s["z"])
+        if sx is None or sy is None or sz is None:
+            return None
+        if len(sx) < 2 or len(sy) < 2 or len(sz) < 2:
+            return None
+        if sx[:-2] != sy[:-2] or sy[:-2] != sz[:-2]:
+            return None
+        if sx[-1] != sy[-2] or sy[-1] != sz[-2]:
+            return None
+        if _concrete(eg, cid) != sx[:-2] + (sx[-2], sz[-1]):
+            return None
+        xy_bounds = _matmul_const_bounds(mx, my, sx[-1])
+        if _matmul_intermediate_refused(
+            xy_bounds, _const_float_tag(eg.classes[cid].meta.dtype, mx.dtype)
+        ):
+            return None
+        xy = eg.add(
+            ENode("matmul", (s["x"], s["y"])),
+            ClassMeta(
+                shape=sx[:-2] + (sx[-2], sy[-1]),
+                dtype=mx.dtype,
+                is_const=mx.is_const and my.is_const,
+                const_bounds=xy_bounds,
+            ),
+        )
+        return eg.add(ENode("matmul", (xy, s["z"])), eg.classes[cid].meta)
 
     rules.append(
         RewriteRule(
@@ -1404,13 +2209,24 @@ def build_standard_rules() -> list[RewriteRule]:
             and ma.shape[1] == mb.shape[0]
             and mb1.shape[0] == mb.shape[0]
         ):
+            # MKT-1364: both synthesized intermediates (A @ B and b1 @ B) are
+            # range-checked before any node is added; either bound crossing
+            # the target dtype range refuses the collapse.
+            ab_bounds = _matmul_const_bounds(ma, mb, ma.shape[1])
+            b_prod_bounds = _matmul_const_bounds(mb1, mb, mb1.shape[0])
+            if _matmul_intermediate_refused(
+                ab_bounds, _const_float_tag(eg.classes[cid].meta.dtype, ma.dtype)
+            ) or _matmul_intermediate_refused(
+                b_prod_bounds, _const_float_tag(eg.classes[cid].meta.dtype, mb1.dtype)
+            ):
+                return None
             ab = eg.add(
                 ENode("matmul", (s["y"], s["z"])),
                 ClassMeta(
                     shape=(ma.shape[0], mb.shape[1]),
                     dtype=ma.dtype,
                     is_const=ma.is_const and mb.is_const,
-                    const_bounds=_matmul_const_bounds(ma, mb, ma.shape[1]),
+                    const_bounds=ab_bounds,
                 ),
             )
             x_ab = eg.add(
@@ -1433,7 +2249,7 @@ def build_standard_rules() -> list[RewriteRule]:
                     shape=(1, mb.shape[1]),
                     dtype=mb1.dtype,
                     is_const=mb1.is_const and mb.is_const,
-                    const_bounds=_matmul_const_bounds(mb1, mb, mb1.shape[0]),
+                    const_bounds=b_prod_bounds,
                 ),
             )
             b_prod = eg.add(
@@ -1460,6 +2276,12 @@ def build_standard_rules() -> list[RewriteRule]:
         ma = eg.classes[s["y"]].meta
         mb = eg.classes[s["z"]].meta
         if ma.shape is not None and ma.shape == mb.shape and len(ma.shape) == 2:
+            # MKT-1364: refuse when the materialized A + B sum bound crosses
+            # the target dtype maximum (unknown bounds keep the legacy fire).
+            if _add_intermediate_refused(
+                ma, mb, _const_float_tag(eg.classes[cid].meta.dtype, ma.dtype)
+            ):
+                return None
             apb = eg.add(
                 ENode("add", (s["y"], s["z"])),
                 ClassMeta(
@@ -1484,6 +2306,10 @@ def build_standard_rules() -> list[RewriteRule]:
         ma = eg.classes[s["y"]].meta
         mb = eg.classes[s["z"]].meta
         if ma.shape is not None and ma.shape == mb.shape and len(ma.shape) == 2:
+            if _add_intermediate_refused(
+                ma, mb, _const_float_tag(eg.classes[cid].meta.dtype, ma.dtype)
+            ):
+                return None
             apb = eg.add(
                 ENode("add", (s["y"], s["z"])),
                 ClassMeta(
@@ -1521,6 +2347,13 @@ def build_standard_rules() -> list[RewriteRule]:
             and len(ma.shape) == 2
             and _infer_broadcast_shape(mb1.shape, mb2.shape) is not None
         ):
+            # MKT-1364: both materialized sums (A + B and b1 + b2) are checked.
+            if _add_intermediate_refused(
+                ma, mb, _const_float_tag(eg.classes[cid].meta.dtype, ma.dtype)
+            ) or _add_intermediate_refused(
+                mb1, mb2, _const_float_tag(eg.classes[cid].meta.dtype, mb1.dtype)
+            ):
+                return None
             apb = eg.add(
                 ENode("add", (s["y"], s["z"])),
                 ClassMeta(shape=ma.shape, dtype=ma.dtype, is_const=ma.is_const and mb.is_const),
@@ -1779,26 +2612,50 @@ def build_standard_rules() -> list[RewriteRule]:
         )
     )
 
-    # 9. Transpose-MatMul Duality for 2D matrices: transpose(A @ B, -2, -1) -> transpose(B) @ transpose(A)
+    # 9. Transpose-MatMul Duality: transpose(A @ B, -2, -1) -> transpose(B) @ transpose(A)
+    # MKT-1352: generalised from 2-D to batched operands. Guards: both
+    # operand shapes concrete rank >= 2, batch prefixes exactly equal (no
+    # broadcasting), contraction axes match, the outer transpose swaps
+    # exactly the last two axes of the result, and the result class carries
+    # the exact transposed shape. A permute on an operand (the attention
+    # ``K^T`` spelling) is not this pattern and never fires here.
     def _transpose_matmul_duality(eg: EGraph, cid: int, s: dict[str, int]) -> int | None:
         ec_outer = eg.classes[cid]
         for outer_n in ec_outer.nodes:
             if outer_n.op != "transpose":
                 continue
             d0, d1 = outer_n.attrs
+            if (
+                isinstance(d0, bool)
+                or isinstance(d1, bool)
+                or not isinstance(d0, int)
+                or not isinstance(d1, int)
+            ):
+                continue
             mx = eg.classes[s["x"]].meta
             my = eg.classes[s["y"]].meta
-            if mx.shape is None or my.shape is None or len(mx.shape) != 2 or len(my.shape) != 2:
+            sx = _concrete(eg, s["x"])
+            sy = _concrete(eg, s["y"])
+            if sx is None or sy is None or len(sx) < 2 or len(sy) < 2:
                 continue
-            if {d0 % 2, d1 % 2} != {0, 1}:
+            if sx[:-2] != sy[:-2] or sx[-1] != sy[-2]:
+                continue
+            ndim = len(sx)
+            if {d0 % ndim, d1 % ndim} != {ndim - 2, ndim - 1}:
+                continue
+            if _concrete(eg, cid) != sx[:-2] + (sy[-1], sx[-2]):
                 continue
             ty = eg.add(
-                ENode("transpose", (s["y"],), (0, 1)),
-                ClassMeta(shape=(my.shape[1], my.shape[0]), dtype=my.dtype, is_const=my.is_const),
+                ENode("transpose", (s["y"],), (ndim - 2, ndim - 1)),
+                ClassMeta(
+                    shape=sy[:-2] + (sy[-1], sy[-2]), dtype=my.dtype, is_const=my.is_const
+                ),
             )
             tx = eg.add(
-                ENode("transpose", (s["x"],), (0, 1)),
-                ClassMeta(shape=(mx.shape[1], mx.shape[0]), dtype=mx.dtype, is_const=mx.is_const),
+                ENode("transpose", (s["x"],), (ndim - 2, ndim - 1)),
+                ClassMeta(
+                    shape=sx[:-2] + (sx[-1], sx[-2]), dtype=mx.dtype, is_const=mx.is_const
+                ),
             )
             return eg.add(ENode("matmul", (ty, tx)), eg.classes[cid].meta)
         return None
@@ -1808,6 +2665,64 @@ def build_standard_rules() -> list[RewriteRule]:
             name="transpose_matmul_duality",
             lhs=PatOp("transpose", (PatOp("matmul", (X, Y)),)),
             apply_fn=_transpose_matmul_duality,
+        )
+    )
+
+    # 9b. Transpose/permute-operand matmul associativity (MKT-1377). A
+    # transposed *operand* never blocked the bare assoc rules above (the
+    # operand class binds as an ordinary variable); the separator was a
+    # transpose/permute of an inner *product* between two matmuls, in the
+    # permute spelling the duality above cannot match. The permute duality
+    # is the pushdown twin; the four spanning rules reassociate across the
+    # layout-of-product in one step. Deliberately no pullout rule
+    # (``matmul(transpose(X), Y) -> transpose(...)``): it matches every
+    # functional-Linear lift on the real graph and buys no associativity
+    # the spanning rules do not already provide.
+    rules.append(
+        RewriteRule(
+            name="permute_matmul_duality",
+            lhs=PatOp("permute", (PatOp("matmul", (X, Y)),)),
+            apply_fn=_permute_matmul_duality,
+        )
+    )
+    rules.append(
+        RewriteRule(
+            name="matmul_transpose_assoc_right",
+            lhs=PatOp(
+                "matmul",
+                (PatOp("transpose", (PatOp("matmul", (X, Y)),)), Z),
+            ),
+            apply_fn=lambda eg, cid, s: _matmul_layout_assoc(eg, cid, s, "transpose", True),
+        )
+    )
+    rules.append(
+        RewriteRule(
+            name="matmul_transpose_assoc_left",
+            lhs=PatOp(
+                "matmul",
+                (X, PatOp("transpose", (PatOp("matmul", (Y, Z)),))),
+            ),
+            apply_fn=lambda eg, cid, s: _matmul_layout_assoc(eg, cid, s, "transpose", False),
+        )
+    )
+    rules.append(
+        RewriteRule(
+            name="matmul_permute_assoc_right",
+            lhs=PatOp(
+                "matmul",
+                (PatOp("permute", (PatOp("matmul", (X, Y)),)), Z),
+            ),
+            apply_fn=lambda eg, cid, s: _matmul_layout_assoc(eg, cid, s, "permute", True),
+        )
+    )
+    rules.append(
+        RewriteRule(
+            name="matmul_permute_assoc_left",
+            lhs=PatOp(
+                "matmul",
+                (X, PatOp("permute", (PatOp("matmul", (Y, Z)),))),
+            ),
+            apply_fn=lambda eg, cid, s: _matmul_layout_assoc(eg, cid, s, "permute", False),
         )
     )
 
@@ -1917,6 +2832,34 @@ def build_standard_rules() -> list[RewriteRule]:
             apply_fn=lambda eg, cid, subst: _conv1x1_to_matmul(eg, cid, subst, True),
         )
     )
+
+    # 12. Cross-wall layout commutation with whole-block ops (MKT-1391).
+    # Consumer-side patterns only: ``layout(whole_block(...))`` gains the
+    # pushed ``whole_block(layout(...))`` form. Proof sketches and the
+    # declining guards live with ``_apply_layer_norm_outer`` /
+    # ``_apply_sdpa_batch`` above; the native engine mirrors them in
+    # ``crates/markat-egraph/src/rules.rs`` under the same names.
+    for layout_op in ("transpose", "permute", "reshape"):
+        rules.append(
+            RewriteRule(
+                name=f"layer_norm_{layout_op}_outer",
+                lhs=PatOp(layout_op, (X,)),
+                apply_fn=(
+                    lambda eg, cid, s, op=layout_op: _apply_layer_norm_outer(
+                        eg, cid, s, op
+                    )
+                ),
+            )
+        )
+        rules.append(
+            RewriteRule(
+                name=f"sdpa_{layout_op}_batch",
+                lhs=PatOp(layout_op, (X,)),
+                apply_fn=(
+                    lambda eg, cid, s, op=layout_op: _apply_sdpa_batch(eg, cid, s, op)
+                ),
+            )
+        )
 
     return [
         RewriteRule(name=rule.name, lhs=rule.lhs, apply_fn=_frozen(rule.apply_fn))

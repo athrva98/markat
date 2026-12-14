@@ -30,27 +30,33 @@ from markat.egraph.pass_runner import (
 from markat.frontend.ingest import ingest_model
 from markat.frontend.metadata import propagate_metadata, propagate_region_metadata
 from markat.ir import canonicalize_graph
+from markat.ir.canonicalize import canonicalize_has_candidates
+from markat.ir.op_index import OpTypeIndex
 from markat.ir.regions import transform_regions, unroll_scan_regions
 from markat.passes.block_templates import (
     HierarchicalStats,
     run_hierarchical_egraph_simplification,
 )
-from markat.passes.folding import fold_affine_norms, fold_constants
+from markat.passes.folding import (
+    fold_affine_norms,
+    fold_constants,
+    fold_constants_has_candidates,
+)
 from markat.passes.fusion import eliminate_identities_and_cse, fuse_horizontal_linears
 from markat.passes.identities import eliminate_aten_scalar_identities
 from markat.quantization.planner import PlannerCostStats, run_mixed_precision_quantization
 from markat.quantization.ops import chunked_quantized_forwards
 from markat.report import FidelityMetrics, RewriteEvent, SimplificationReport
-from markat.robotics.multistream import vectorize_isomorphic_streams
+from markat.robotics.multistream import (
+    multistream_has_candidates,
+    vectorize_isomorphic_streams,
+)
 from markat.structure.specializer import (
-    _diagnose_unlowered_idioms,
-    _try_rewrite_decomposed_rmsnorm,
-    _try_rewrite_eager_attention_to_sdpa,
-    _try_rewrite_rope_chunk_cat,
-    _try_rewrite_rope_slice_writes,
-    _try_specialize_functional_sdpa,
-    _try_specialize_mha,
+    _recognize_idioms_with_shared_finders,
+    _specialize_attention_candidates,
     _try_specialize_structured_weights,
+    attention_specialization_has_candidates,
+    idiom_recognition_has_candidates,
 )
 
 
@@ -186,7 +192,12 @@ class MarkatSimplifier:
             eliminate_aten_scalar_identities(sub_gm, skip_rewrites=skip_rewrites)
         )
         if self.config.algebraic.enable_constant_folding:
-            events.extend(fold_constants(sub_gm, skip_rewrites=skip_rewrites))
+            # MKT-1358: regions have no shared index lifecycle (the caller
+            # counts one scan for the whole region transform), so the gate
+            # snapshot is built locally here; the predicate's proof (see
+            # passes.folding) makes skipping the folder a no-op.
+            if fold_constants_has_candidates(OpTypeIndex.from_graph(sub_gm)):
+                events.extend(fold_constants(sub_gm, skip_rewrites=skip_rewrites))
         if self.config.algebraic.enable_affine_folding:
             events.extend(fold_affine_norms(sub_gm, skip_rewrites=skip_rewrites))
         record_rewrites_from_events(sub_gm, events)
@@ -228,6 +239,41 @@ class MarkatSimplifier:
                 record_rewrites_from_events(gm, events)
             report.note_phase_events(phase, events)
 
+        # MKT-1354 op-type index gating for the entry scans.  The snapshot is
+        # built lazily at the first gate that needs it and is reused only
+        # while no pass has run since the build: every pass invocation below
+        # invalidates it (a pass that ran may have inserted/erased/re-targeted
+        # nodes even when it emitted no events -- e.g. the multistream slice
+        # hoist), so the next gate rebuilds from the live graph and counts the
+        # rebuild under that phase.  A gated (skipped) pass does not mutate
+        # the graph and leaves the snapshot valid for the next gate; the
+        # always-run frontend work between gates (ingest, metadata
+        # propagation, cost evaluation, baseline forwards) touches no node
+        # op/target structure.  When in doubt the gates scan.
+        op_index: OpTypeIndex | None = None
+        op_index_valid = False
+
+        def _index_for(phase: str) -> OpTypeIndex:
+            nonlocal op_index, op_index_valid
+            if op_index is None or not op_index_valid:
+                op_index = OpTypeIndex.from_graph(gm)
+                op_index_valid = True
+                report.add_phase_counters(
+                    phase,
+                    {
+                        "op_index_builds": 1,
+                        "op_index_nodes_scanned": op_index.total_nodes,
+                    },
+                )
+            return op_index
+
+        def _invalidate_op_index() -> None:
+            nonlocal op_index_valid
+            op_index_valid = False
+
+        def _note_scan_skipped(phase: str) -> None:
+            report.add_phase_counters(phase, {"scans_skipped_no_candidates": 1})
+
         skip_rewrites = set(
             getattr(bisect_selection, "skip_rewrites", None) or ()
         )
@@ -248,8 +294,16 @@ class MarkatSimplifier:
         )
         seed_lineage(gm, allocator=allocator)
         propagate_metadata(gm, norm_example, dynamic_shapes=dynamic_shapes)
-        _scan("frontend", gm)
-        canonical_events = canonicalize_graph(gm, skip_rewrites=skip_rewrites)
+        # Only the canonicalize sub-scan is gated (MKT-1354): ingest,
+        # metadata propagation, cost evaluation and the baseline reference
+        # forwards below always run.
+        if canonicalize_has_candidates(_index_for("frontend")):
+            _scan("frontend", gm)
+            canonical_events = canonicalize_graph(gm, skip_rewrites=skip_rewrites)
+            _invalidate_op_index()
+        else:
+            canonical_events = []
+            _note_scan_skipped("frontend")
         _record("frontend", canonical_events)
         if canonical_events:
             propagate_metadata(gm, norm_example, dynamic_shapes=dynamic_shapes)
@@ -274,8 +328,13 @@ class MarkatSimplifier:
             ms_timer = _phase_timer_start(
                 report, "multistream", self.config.record_phase_wall_time
             )
-            _scan("multistream", gm)
-            ms_events = vectorize_isomorphic_streams(gm, skip_rewrites=skip_rewrites)
+            if multistream_has_candidates(_index_for("multistream")):
+                _scan("multistream", gm)
+                ms_events = vectorize_isomorphic_streams(gm, skip_rewrites=skip_rewrites)
+                _invalidate_op_index()
+            else:
+                ms_events = []
+                _note_scan_skipped("multistream")
             _record("multistream", ms_events)
             if ms_events:
                 propagate_metadata(gm, norm_example, dynamic_shapes=dynamic_shapes)
@@ -292,63 +351,71 @@ class MarkatSimplifier:
                 report, "structural_attention", self.config.record_phase_wall_time
             )
             phase_events: list[RewriteEvent] = []
-            _scan("structural_attention", gm)
-            phase_events.extend(fold_constants(gm, skip_rewrites=skip_rewrites))
-            _scan("structural_attention", gm)
-            phase_events.extend(
-                _try_specialize_mha(gm, self.config.structural, observed_masks, report.structural_discoveries)
-            )
-            _scan("structural_attention", gm)
-            phase_events.extend(
-                _try_specialize_functional_sdpa(
-                    gm, self.config.structural, observed_masks, report.structural_discoveries
+            # MKT-1358: fold_constants is gated on candidate presence in
+            # the dependency closure, not op-type presence (which cannot
+            # prove absence -- pure placeholder-fed ops are ubiquitous).
+            # The predicate (passes.folding) proves: no non-impure call
+            # whose input nodes are all earlier get_attr seeds or empty
+            # means no node can enter the folder's environment, so the
+            # folder would evaluate nothing and return [].  A skipped fold
+            # mutates nothing and leaves the snapshot valid for the
+            # attention/idiom gates below; a fold that runs invalidates it.
+            if fold_constants_has_candidates(_index_for("structural_attention")):
+                _scan("structural_attention", gm)
+                phase_events.extend(fold_constants(gm, skip_rewrites=skip_rewrites))
+                _invalidate_op_index()
+            else:
+                _note_scan_skipped("structural_attention")
+            # MKT-1346 profiling slice 2a: the three attention specializers
+            # (MHA, functional SDPA, decomposed baddbmm) now share one
+            # candidate snapshot instead of three sequential whole-graph
+            # scans; they still apply in the original order, re-reading live
+            # graph state per candidate.  MKT-1354: that shared scan is
+            # skipped when the index proves all three candidate buckets empty.
+            if attention_specialization_has_candidates(
+                _index_for("structural_attention")
+            ):
+                _scan("structural_attention", gm)
+                phase_events.extend(
+                    _specialize_attention_candidates(
+                        gm,
+                        self.config.structural,
+                        observed_masks,
+                        report.structural_discoveries,
+                    )
                 )
-            )
-            from markat.structure.specializer import _try_specialize_decomposed_baddbmm_attention
-
-            _scan("structural_attention", gm)
-            phase_events.extend(
-                _try_specialize_decomposed_baddbmm_attention(
-                    gm, self.config.structural, observed_masks, report.structural_discoveries
+                _invalidate_op_index()
+            else:
+                _note_scan_skipped("structural_attention")
+            # MKT-1346: the idiom recognizers (MKT-1336 eager SDPA, MKT-1325
+            # RMSNorm, MKT-1329 RoPE slice-writes, MKT-1340 RoPE chunk-cat)
+            # and the MKT-1320 diagnostics now share one finder sweep
+            # instead of eight sequential scans (five recognizer/diagnostic
+            # snapshots plus the chunk recognizer's uncounted one). Order is
+            # unchanged: recognizers before diagnostics, declines recorded
+            # before diagnostics, rewritten idioms silent.  MKT-1354: the
+            # sweep is skipped when no finder trigger op is present.
+            if idiom_recognition_has_candidates(_index_for("structural_attention")):
+                _scan("structural_attention", gm)
+                outcome = _recognize_idioms_with_shared_finders(
+                    gm, report.structural_discoveries
                 )
-            )
-            # MKT-1336 slice 2c: lower complete eager-attention chains to
-            # SDPA after the attention specializers above, before
-            # diagnostics so rewritten chains go silent; declines recorded.
-            _scan("structural_attention", gm)
-            eager_events, eager_declines = _try_rewrite_eager_attention_to_sdpa(
-                gm, report.structural_discoveries
-            )
-            phase_events.extend([*eager_events, *eager_declines])
-            # MKT-1325 slice 2a: lower decomposed RMSNorm chains to fused
-            # rms_norm nodes (declines recorded, graph unchanged for them),
-            # before diagnostics so rewritten chains go silent.
-            _scan("structural_attention", gm)
-            rms_events, rms_declines = _try_rewrite_decomposed_rmsnorm(
-                gm, report.structural_discoveries
-            )
-            phase_events.extend([*rms_events, *rms_declines])
-            # MKT-1329 slice 2b: lower paired RoPE slice-writes to cat form
-            # (declines recorded, graph unchanged for them), before diagnostics
-            # so rewritten groups go silent.
-            _scan("structural_attention", gm)
-            rope_events, rope_declines = _try_rewrite_rope_slice_writes(
-                gm, report.structural_discoveries
-            )
-            phase_events.extend([*rope_events, *rope_declines])
-            # MKT-1340: lower chunk-spelling rotate-half RoPE completions to
-            # computed-halves cat form (declines recorded), before
-            # diagnostics so rewritten completions go silent.
-            chunk_rope_events, chunk_rope_declines = _try_rewrite_rope_chunk_cat(
-                gm, report.structural_discoveries
-            )
-            phase_events.extend([*chunk_rope_events, *chunk_rope_declines])
-            # MKT-1320 slice 1: record one diagnostic per idiom the
-            # specializers above left unlowered (eager GQA attention,
-            # decomposed RMSNorm, rotate-half RoPE). Read-only: the graph
-            # passes through unchanged, matching run_structural_specialization.
-            _scan("structural_attention", gm)
-            phase_events.extend(_diagnose_unlowered_idioms(gm))
+                phase_events.extend(
+                    [
+                        *outcome.eager_events,
+                        *outcome.eager_declines,
+                        *outcome.rms_events,
+                        *outcome.rms_declines,
+                        *outcome.rope_events,
+                        *outcome.rope_declines,
+                        *outcome.chunk_events,
+                        *outcome.chunk_declines,
+                        *outcome.diagnostic_events,
+                    ]
+                )
+                _invalidate_op_index()
+            else:
+                _note_scan_skipped("structural_attention")
             _record("structural_attention", phase_events)
             gm.graph.eliminate_dead_code()
             _cleanup_unused_submodules_and_buffers(gm)
@@ -390,8 +457,20 @@ class MarkatSimplifier:
                 eliminate_aten_scalar_identities(gm, skip_rewrites=skip_rewrites)
             )
             if self.config.algebraic.enable_constant_folding:
-                _scan("algebraic", gm)
-                algebraic_batches.append(fold_constants(gm, skip_rewrites=skip_rewrites))
+                # MKT-1358: the region transform, CSE, and scalar-identity
+                # passes above ran since any structural snapshot was built,
+                # so force a fresh build at this gate rather than ever
+                # trusting a stale one; the build is counted under
+                # "algebraic" like every other gate build.
+                _invalidate_op_index()
+                if fold_constants_has_candidates(_index_for("algebraic")):
+                    _scan("algebraic", gm)
+                    algebraic_batches.append(
+                        fold_constants(gm, skip_rewrites=skip_rewrites)
+                    )
+                    _invalidate_op_index()
+                else:
+                    _note_scan_skipped("algebraic")
             if self.config.algebraic.enable_affine_folding:
                 _scan("algebraic", gm)
                 algebraic_batches.append(fold_affine_norms(gm, skip_rewrites=skip_rewrites))

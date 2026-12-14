@@ -7,7 +7,10 @@ from __future__ import annotations
 
 import math
 import operator
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
+
+if TYPE_CHECKING:
+    from markat.ir.op_index import OpTypeIndex
 
 import torch
 import torch.fx as fx
@@ -111,177 +114,371 @@ def _resolve_mask_tensor(
     return None
 
 
+def _mha_analysis_compatible(a: AttentionMaskAnalysis, b: AttentionMaskAnalysis) -> bool:
+    """True when two block-sparse analyses produce the same `BlockSparseAttention` schedule.
+
+    Compatibility is defined on exactly the fields the replacement module
+    encodes (sequence/block geometry, pure-block flag, block sparsity, the
+    gathered KV-tile indices and the local additive mask); two sites whose
+    analyses differ in any of them cannot share one replacement module.
+    """
+    if (a.seq_q, a.seq_kv, a.block_q, a.block_kv, a.block_sparsity, a.is_pure_full_blocks) != (
+        b.seq_q,
+        b.seq_kv,
+        b.block_q,
+        b.block_kv,
+        b.block_sparsity,
+        b.is_pure_full_blocks,
+    ):
+        return False
+    for ta, tb in (
+        (a.kv_block_indices, b.kv_block_indices),
+        (a.local_additive_mask, b.local_additive_mask),
+    ):
+        if (ta is None) != (tb is None):
+            return False
+        if ta is not None and tb is not None and not torch.equal(ta, tb):
+            return False
+    return True
+
+
 def _try_specialize_mha(
     gm: fx.GraphModule,
     config: StructuralConfig,
     observed_masks: dict[str, torch.Tensor] | None,
     discoveries: dict[str, str],
+    *,
+    candidate_nodes: list[fx.Node] | None = None,
 ) -> list[RewriteEvent]:
     events: list[RewriteEvent] = []
+    # Snapshot of the ORIGINAL modules. This dict is never updated with
+    # replacements (MKT-1367): a tied/shared `nn.MultiheadAttention` called
+    # from several sites must stay visible as the original module to every
+    # site's gate evaluation. The previous code rewrote ``modules[target]``
+    # after converting the first site, so every later site of the same
+    # module failed the ``isinstance(nn.MultiheadAttention)`` check and was
+    # silently skipped -- leaving it calling the first site's replacement
+    # (`DecomposedFastAttention(return_tuple=False)`) with its original
+    # MHA arguments, kwargs and ``getitem[0]`` consumer intact.
     modules = dict(gm.named_modules())
 
-    for node in list(gm.graph.nodes):
+    # ``candidate_nodes`` (MKT-1346 fused sweep) supplies node identities
+    # only: module lookup and every gate below still re-read live state, so
+    # applying a shared candidate list is identical to scanning here. The
+    # bucket holds every tied-module site (bucketed by node identity), so
+    # grouping by target below sees all of them.
+    candidates = candidate_nodes if candidate_nodes is not None else list(gm.graph.nodes)
+
+    # Group candidate call sites by module target, in first-appearance
+    # order. Every site is planned against the original module BEFORE any
+    # graph mutation, so site order and live gates are unaffected by the
+    # application of a sibling site.
+    targets_order: list[str] = []
+    sites_by_target: dict[str, list[fx.Node]] = {}
+    for node in candidates:
         if node.op != "call_module":
             continue
-        mod = modules.get(str(node.target))
-        if not isinstance(mod, nn.MultiheadAttention):
+        if not isinstance(modules.get(str(node.target)), nn.MultiheadAttention):
             continue
-        if mod.add_zero_attn or mod.bias_k is not None or mod.bias_v is not None:
-            continue
+        target = str(node.target)
+        if target not in sites_by_target:
+            sites_by_target[target] = []
+            targets_order.append(target)
+        sites_by_target[target].append(node)
 
-        # Check if attention weights (tuple index 1) are actually used downstream!
-        weights_used = False
-        only_index0_getters = True
-        for u in node.users:
-            if u.op == "call_function" and u.target is operator.getitem and len(u.args) == 2:
-                if u.args[1] == 1 and len(u.users) > 0:
-                    weights_used = True
-                elif u.args[1] != 0 and len(u.users) > 0:
-                    only_index0_getters = False
+    existing_names = set(modules)
+    fresh_idx = 0
+    # Producer-node substitutions recorded while applying conversions.
+    # Plans capture arg nodes before any mutation; when a sibling site is
+    # applied first, its `getitem[0]` consumers (or the node itself) are
+    # rewired to the new call, so a later site whose input is that getitem
+    # must be re-pointed at the new call instead of the dead original
+    # producer (which now calls the replacement module and would slice a
+    # tensor result). Producer-before-consumer graph order guarantees the
+    # substitution exists by the time a consumer site is applied.
+    arg_subst: dict[fx.Node, fx.Node] = {}
+
+    def _resolve_arg(arg: Any) -> Any:
+        if isinstance(arg, fx.Node):
+            return arg_subst.get(arg, arg)
+        if isinstance(arg, tuple):
+            return tuple(_resolve_arg(a) for a in arg)
+        if isinstance(arg, list):
+            return [_resolve_arg(a) for a in arg]
+        return arg
+
+    for target in targets_order:
+        mod = modules[target]
+        assert isinstance(mod, nn.MultiheadAttention)
+        sites = sites_by_target[target]
+
+        # ---- Plan phase: evaluate every gate per site against the
+        # original module and the site's own args/kwargs/users.
+        plans: list[dict[str, Any] | None] = []
+        reasons: list[str] = []
+        for node in sites:
+            decline: str | None = None
+            plan: dict[str, Any] | None = None
+            if mod.add_zero_attn or mod.bias_k is not None or mod.bias_v is not None:
+                decline = "nn.MultiheadAttention uses add_zero_attn/bias_k/bias_v"
             else:
-                only_index0_getters = False
-                # If caller directly returns the 2-tuple, check `need_weights` kwarg
-                if node.kwargs.get("need_weights", True) is not False:
-                    weights_used = True
+                # Check if attention weights (tuple index 1) are actually used downstream!
+                weights_used = False
+                only_index0_getters = True
+                for u in node.users:
+                    if u.op == "call_function" and u.target is operator.getitem and len(u.args) == 2:
+                        if u.args[1] == 1 and len(u.users) > 0:
+                            weights_used = True
+                        elif u.args[1] != 0 and len(u.users) > 0:
+                            only_index0_getters = False
+                    else:
+                        only_index0_getters = False
+                        # If caller directly returns the 2-tuple, check `need_weights` kwarg
+                        if node.kwargs.get("need_weights", True) is not False:
+                            weights_used = True
 
-        if weights_used:
-            # Cannot elide explicit full SxS attention weight return if downstream consumes it
-            continue
+                if weights_used:
+                    # Cannot elide explicit full SxS attention weight return if downstream consumes it
+                    decline = "attention weights are consumed downstream"
+                else:
+                    # Parse positional/keyword arguments of MultiheadAttention.forward:
+                    # (query, key, value, key_padding_mask=None, need_weights=True, attn_mask=None, average_attn_weights=True, is_causal=False)
+                    q_arg = node.args[0] if len(node.args) >= 1 else node.kwargs.get("query")
+                    k_arg = node.args[1] if len(node.args) >= 2 else node.kwargs.get("key", q_arg)
+                    v_arg = node.args[2] if len(node.args) >= 3 else node.kwargs.get("value", k_arg)
+                    kp_mask = node.args[3] if len(node.args) >= 4 else node.kwargs.get("key_padding_mask")
+                    attn_mask_arg = node.args[5] if len(node.args) >= 6 else node.kwargs.get("attn_mask")
+                    is_causal_flag = bool(node.args[7] if len(node.args) >= 8 else node.kwargs.get("is_causal", False))
 
-        # Parse positional/keyword arguments of MultiheadAttention.forward:
-        # (query, key, value, key_padding_mask=None, need_weights=True, attn_mask=None, average_attn_weights=True, is_causal=False)
-        q_arg = node.args[0] if len(node.args) >= 1 else node.kwargs.get("query")
-        k_arg = node.args[1] if len(node.args) >= 2 else node.kwargs.get("key", q_arg)
-        v_arg = node.args[2] if len(node.args) >= 3 else node.kwargs.get("value", k_arg)
-        kp_mask = node.args[3] if len(node.args) >= 4 else node.kwargs.get("key_padding_mask")
-        attn_mask_arg = node.args[5] if len(node.args) >= 6 else node.kwargs.get("attn_mask")
-        is_causal_flag = bool(node.args[7] if len(node.args) >= 8 else node.kwargs.get("is_causal", False))
+                    if kp_mask is not None:
+                        decline = "key_padding_mask is present"
+                    else:
+                        mask_tensor = _resolve_mask_tensor(gm, attn_mask_arg, observed_masks, node.name)
+                        analysis: AttentionMaskAnalysis | None = None
+                        if mask_tensor is not None:
+                            try:
+                                analysis = analyze_attention_mask(
+                                    mask_tensor,
+                                    source="mha",
+                                    block_size_q=config.block_size_q,
+                                    block_size_kv=config.block_size_kv,
+                                    min_block_sparsity=config.min_block_sparsity,
+                                )
+                            except ValueError:
+                                decline = "attn_mask analysis failed"
+                        elif attn_mask_arg is not None:
+                            # Dynamic/unresolved mask without invariant calibration observation
+                            decline = "attn_mask is dynamic/unresolved"
 
-        if kp_mask is not None:
-            continue
+                        if decline is None and (
+                            is_causal_flag
+                            and attn_mask_arg is not None
+                            and (analysis is None or analysis.kind != MaskKind.CAUSAL)
+                        ):
+                            # A mask is present (unresolved masks already declined above).
+                            # Torch defines `is_causal` as a hint that `attn_mask` *is* the
+                            # causal mask; which operand governs the output depends on the
+                            # mask dtype and `need_weights` (float mask with
+                            # `need_weights=False` is causal-only, while bool/native and
+                            # `need_weights=True` are mask-only), and the analysis erases the
+                            # dtype. No rewrite is provably eager-equivalent for every legal
+                            # call, so decline rather than silently drop either side. Only an
+                            # exactly-causal mask, where both readings coincide, keeps the
+                            # causal specialization below; with no mask at all the
+                            # is_causal-only call keeps that specialization as before.
+                            decline = "is_causal=True with a non-causal attn_mask"
 
-        mask_tensor = _resolve_mask_tensor(gm, attn_mask_arg, observed_masks, node.name)
-        analysis: AttentionMaskAnalysis | None = None
-        if mask_tensor is not None:
-            try:
-                analysis = analyze_attention_mask(
-                    mask_tensor,
-                    source="mha",
-                    block_size_q=config.block_size_q,
-                    block_size_kv=config.block_size_kv,
-                    min_block_sparsity=config.min_block_sparsity,
-                )
-            except ValueError:
+                        if decline is None:
+                            if analysis is not None and analysis.kind == MaskKind.BLOCK_SPARSE:
+                                kind = "block_sparse"
+                                rule_name = "mha_to_block_sparse_attention"
+                            elif is_causal_flag or (analysis is not None and analysis.kind == MaskKind.CAUSAL):
+                                kind = "causal"
+                                rule_name = "mha_to_causal_sdpa"
+                            elif attn_mask_arg is None or (analysis is not None and analysis.kind == MaskKind.UNMASKED):
+                                kind = "unmasked"
+                                rule_name = "mha_to_fast_sdpa"
+                            else:
+                                kind = ""
+                                rule_name = ""
+                                decline = (
+                                    f"attn_mask kind {analysis.kind.value if analysis is not None else 'unresolved'}"
+                                    " is not supported"
+                                )
+                            if decline is None:
+                                plan = {
+                                    "kind": kind,
+                                    "analysis": analysis,
+                                    "only_index0": only_index0_getters,
+                                    "tuple_site": not only_index0_getters,
+                                    "q": q_arg,
+                                    "k": k_arg,
+                                    "v": v_arg,
+                                    "rule_name": rule_name,
+                                }
+            plans.append(plan)
+            reasons.append(decline or "")
+
+        # Compatibility groups among converting sites: kind encodes the
+        # causal flag for decomposed modules; block-sparse sites also need
+        # an identical mask schedule. `return_tuple` is unified per group
+        # (any tuple-shaped site forces a tuple return; index0-only sites
+        # then keep their getitem consumer), so it is not part of the key.
+        compat_reps: list[dict[str, Any]] = []
+        for plan in plans:
+            if plan is None:
                 continue
-        elif attn_mask_arg is not None:
-            # Dynamic/unresolved mask without invariant calibration observation
-            continue
+            for ci, rep in enumerate(compat_reps):
+                if rep["kind"] != plan["kind"]:
+                    continue
+                if plan["kind"] == "block_sparse" and not _mha_analysis_compatible(
+                    rep["analysis"], plan["analysis"]
+                ):
+                    continue
+                plan["compat"] = ci
+                break
+            else:
+                plan["compat"] = len(compat_reps)
+                compat_reps.append(plan)
 
-        if (
-            is_causal_flag
-            and attn_mask_arg is not None
-            and (analysis is None or analysis.kind != MaskKind.CAUSAL)
-        ):
-            # A mask is present (unresolved masks already continued above).
-            # Torch defines `is_causal` as a hint that `attn_mask` *is* the
-            # causal mask; which operand governs the output depends on the
-            # mask dtype and `need_weights` (float mask with
-            # `need_weights=False` is causal-only, while bool/native and
-            # `need_weights=True` are mask-only), and the analysis erases the
-            # dtype. No rewrite is provably eager-equivalent for every legal
-            # call, so decline rather than silently drop either side. Only an
-            # exactly-causal mask, where both readings coincide, keeps the
-            # causal specialization below; with no mask at all the
-            # is_causal-only call keeps that specialization as before.
-            continue
+        any_convert = any(plan is not None for plan in plans)
+        has_decline = any(plan is None for plan in plans)
+        multi_site = len(sites) > 1
 
-        q_proj, k_proj, v_proj, out_proj = _extract_qkv_linears_from_mha(mod)
-        return_tuple = not only_index0_getters
+        # ---- Apply phase, in original site order.
+        placed: dict[int, tuple[str, str]] = {}  # compat index -> (placement target, desc)
+        for node, plan, decline in zip(sites, plans, reasons):
+            if plan is None:
+                # A declined site of a partially converted tied module is
+                # recorded (single-site and all-declined groups keep the
+                # legacy silent decline). The site itself is untouched and
+                # keeps calling the original module at `target`.
+                if multi_site and any_convert:
+                    events.append(
+                        RewriteEvent(
+                            phase="structural_attention",
+                            rule_name="mha_specialization_declined",
+                            description=(
+                                f"Declined nn.MultiheadAttention specialization at {node.name} ({target}): "
+                                f"{decline}; shared-module site left unchanged while sibling site(s) specialize"
+                            ),
+                        )
+                    )
+                continue
 
-        new_mod: nn.Module | None = None
-        rule_name = ""
-        desc = ""
+            ci = int(plan["compat"])
+            if ci not in placed:
+                rep = compat_reps[ci]
+                return_tuple = any(
+                    p is not None and p["compat"] == ci and p["tuple_site"] for p in plans
+                )
+                q_proj, k_proj, v_proj, out_proj = _extract_qkv_linears_from_mha(mod)
+                rep_analysis = rep["analysis"]
+                if rep["kind"] == "block_sparse":
+                    new_mod: nn.Module = BlockSparseAttention(
+                        embed_dim=mod.embed_dim,
+                        num_heads=mod.num_heads,
+                        analysis=rep_analysis,
+                        q_proj=q_proj,
+                        k_proj=k_proj,
+                        v_proj=v_proj,
+                        out_proj=out_proj,
+                        batch_first=mod.batch_first,
+                        return_tuple=return_tuple,
+                    )
+                    desc = (
+                        f"Specialized {target} (nn.MultiheadAttention) -> BlockSparseAttention "
+                        f"(tile={rep_analysis.block_q}x{rep_analysis.block_kv}, "
+                        f"block_sparsity={rep_analysis.block_sparsity * 100:.1f}%, "
+                        f"active_kv_blocks<={new_mod.k_max}/{new_mod.nkv})"
+                    )
+                    discovery = (
+                        f"Block-sparse attention ({rep_analysis.block_sparsity * 100:.1f}% tile sparsity, "
+                        f"{new_mod.k_max}/{new_mod.nkv} active KV tiles/row)"
+                    )
+                elif rep["kind"] == "causal":
+                    new_mod = DecomposedFastAttention(
+                        embed_dim=mod.embed_dim,
+                        num_heads=mod.num_heads,
+                        is_causal=True,
+                        q_proj=q_proj,
+                        k_proj=k_proj,
+                        v_proj=v_proj,
+                        out_proj=out_proj,
+                        batch_first=mod.batch_first,
+                        return_tuple=return_tuple,
+                    )
+                    desc = f"Specialized {target} (nn.MultiheadAttention) -> DecomposedFastAttention(is_causal=True), eliding O(S^2) mask"
+                    discovery = "Causal lower-triangular attention (50% FLOPs & zero mask memory)"
+                else:
+                    new_mod = DecomposedFastAttention(
+                        embed_dim=mod.embed_dim,
+                        num_heads=mod.num_heads,
+                        is_causal=False,
+                        q_proj=q_proj,
+                        k_proj=k_proj,
+                        v_proj=v_proj,
+                        out_proj=out_proj,
+                        batch_first=mod.batch_first,
+                        return_tuple=return_tuple,
+                    )
+                    desc = f"Specialized {target} (nn.MultiheadAttention) -> DecomposedFastAttention(unmasked SDPA), eliding unused attention weights"
+                    discovery = "Unmasked fast-path SDPA (unused weight materialization eliminated)"
 
-        if analysis is not None and analysis.kind == MaskKind.BLOCK_SPARSE:
-            new_mod = BlockSparseAttention(
-                embed_dim=mod.embed_dim,
-                num_heads=mod.num_heads,
-                analysis=analysis,
-                q_proj=q_proj,
-                k_proj=k_proj,
-                v_proj=v_proj,
-                out_proj=out_proj,
-                batch_first=mod.batch_first,
-                return_tuple=return_tuple,
+                # Placement: the original target slot is reused only when
+                # no site of this tied module declines (a declined site
+                # must keep calling the original `nn.MultiheadAttention`
+                # there) and only for the first compatibility group.
+                # Every other group is a fresh clone at a new root name,
+                # mirroring the functional-SDPA block-sparse naming.
+                if not has_decline and ci == 0:
+                    placement = target
+                    _set_submodule(gm, target, new_mod)
+                else:
+                    leaf = target.rsplit(".", 1)[-1]
+                    while True:
+                        fresh_name = f"{leaf}_fast_{fresh_idx}"
+                        fresh_idx += 1
+                        if fresh_name not in existing_names and not hasattr(gm, fresh_name):
+                            break
+                    existing_names.add(fresh_name)
+                    gm.add_submodule(fresh_name, new_mod)
+                    placement = fresh_name
+                discoveries[placement] = discovery
+                placed[ci] = (placement, desc)
+            else:
+                placement, desc = placed[ci]
+                return_tuple = any(
+                    p is not None and p["compat"] == ci and p["tuple_site"] for p in plans
+                )
+
+            q_arg = _resolve_arg(plan["q"])
+            k_arg = _resolve_arg(plan["k"])
+            v_arg = _resolve_arg(plan["v"])
+            call_args = (q_arg,) if (k_arg is q_arg and v_arg is q_arg) else (q_arg, k_arg, v_arg)
+            with gm.graph.inserting_before(node):
+                new_call = gm.graph.call_module(placement, call_args)
+                new_call.meta.update(node.meta)
+
+            arg_subst[node] = new_call
+            if not return_tuple:
+                # Every site in this compatibility group is index0-only:
+                # rewire its getitem[0] consumers to the tensor result.
+                for u in list(node.users.keys()):
+                    if u.op == "call_function" and u.target is operator.getitem:
+                        if u.args[1] == 0:
+                            arg_subst[u] = new_call
+                            u.replace_all_uses_with(new_call)
+            else:
+                node.replace_all_uses_with(new_call)
+
+            events.append(
+                RewriteEvent(
+                    phase="structural_attention",
+                    rule_name=str(plan["rule_name"]),
+                    description=desc,
+                )
             )
-            rule_name = "mha_to_block_sparse_attention"
-            desc = (
-                f"Specialized {node.target} (nn.MultiheadAttention) -> BlockSparseAttention "
-                f"(tile={analysis.block_q}x{analysis.block_kv}, "
-                f"block_sparsity={analysis.block_sparsity * 100:.1f}%, "
-                f"active_kv_blocks<={new_mod.k_max}/{new_mod.nkv})"
-            )
-            discoveries[str(node.target)] = (
-                f"Block-sparse attention ({analysis.block_sparsity * 100:.1f}% tile sparsity, "
-                f"{new_mod.k_max}/{new_mod.nkv} active KV tiles/row)"
-            )
-        elif is_causal_flag or (analysis is not None and analysis.kind == MaskKind.CAUSAL):
-            new_mod = DecomposedFastAttention(
-                embed_dim=mod.embed_dim,
-                num_heads=mod.num_heads,
-                is_causal=True,
-                q_proj=q_proj,
-                k_proj=k_proj,
-                v_proj=v_proj,
-                out_proj=out_proj,
-                batch_first=mod.batch_first,
-                return_tuple=return_tuple,
-            )
-            rule_name = "mha_to_causal_sdpa"
-            desc = f"Specialized {node.target} (nn.MultiheadAttention) -> DecomposedFastAttention(is_causal=True), eliding O(S^2) mask"
-            discoveries[str(node.target)] = "Causal lower-triangular attention (50% FLOPs & zero mask memory)"
-        elif attn_mask_arg is None or (analysis is not None and analysis.kind == MaskKind.UNMASKED):
-            new_mod = DecomposedFastAttention(
-                embed_dim=mod.embed_dim,
-                num_heads=mod.num_heads,
-                is_causal=False,
-                q_proj=q_proj,
-                k_proj=k_proj,
-                v_proj=v_proj,
-                out_proj=out_proj,
-                batch_first=mod.batch_first,
-                return_tuple=return_tuple,
-            )
-            rule_name = "mha_to_fast_sdpa"
-            desc = f"Specialized {node.target} (nn.MultiheadAttention) -> DecomposedFastAttention(unmasked SDPA), eliding unused attention weights"
-            discoveries[str(node.target)] = "Unmasked fast-path SDPA (unused weight materialization eliminated)"
-
-        if new_mod is None:
-            continue
-
-        _set_submodule(gm, str(node.target), new_mod)
-        modules[str(node.target)] = new_mod
-
-        call_args = (q_arg,) if (k_arg is q_arg and v_arg is q_arg) else (q_arg, k_arg, v_arg)
-        with gm.graph.inserting_before(node):
-            new_call = gm.graph.call_module(str(node.target), call_args)
-            new_call.meta.update(node.meta)
-
-        if only_index0_getters:
-            for u in list(node.users.keys()):
-                if u.op == "call_function" and u.target is operator.getitem:
-                    if u.args[1] == 0:
-                        u.replace_all_uses_with(new_call)
-        else:
-            node.replace_all_uses_with(new_call)
-
-        events.append(
-            RewriteEvent(
-                phase="structural_attention",
-                rule_name=rule_name,
-                description=desc,
-            )
-        )
 
     return events
 
@@ -291,13 +488,15 @@ def _try_specialize_decomposed_baddbmm_attention(
     config: StructuralConfig,
     observed_masks: dict[str, torch.Tensor] | None,
     discoveries: dict[str, str],
+    *,
+    candidate_nodes: list[fx.Node] | None = None,
 ) -> list[RewriteEvent]:
     """Recognize decomposed ATen attention `baddbmm(mask, q_scaled, transpose(k, -2, -1)) -> softmax -> bmm(..., v)`."""
     events: list[RewriteEvent] = []
     existing_names = {name for name, _ in gm.named_modules()}
     idx = 0
 
-    for node in list(gm.graph.nodes):
+    for node in candidate_nodes if candidate_nodes is not None else list(gm.graph.nodes):
         if node.op != "call_function" or "bmm" not in getattr(node.target, "__name__", str(node.target)):
             continue
         if "baddbmm" in getattr(node.target, "__name__", str(node.target)) or len(node.args) != 2:
@@ -425,13 +624,15 @@ def _try_specialize_functional_sdpa(
     config: StructuralConfig,
     observed_masks: dict[str, torch.Tensor] | None,
     discoveries: dict[str, str],
+    *,
+    candidate_nodes: list[fx.Node] | None = None,
 ) -> list[RewriteEvent]:
     """Specialize `F.scaled_dot_product_attention(q, k, v, attn_mask=...)` calls."""
     events: list[RewriteEvent] = []
     existing_names = {name for name, _ in gm.named_modules()}
     idx = 0
 
-    for node in list(gm.graph.nodes):
+    for node in candidate_nodes if candidate_nodes is not None else list(gm.graph.nodes):
         if node.op != "call_function" or node.target is not F.scaled_dot_product_attention:
             continue
         if len(node.args) < 3:
@@ -1003,6 +1204,20 @@ def _concrete_last_dim(node: fx.Node) -> int | None:
 
 def _is_assert_node(node: fx.Node) -> bool:
     return _idiom_op_name(node).startswith("_assert")
+
+
+def _node_erased(node: fx.Node) -> bool:
+    """True when fx has erased ``node`` (``erase_node``/dead-code elimination).
+
+    The fused recognition sweep (MKT-1346) computes finder results once and
+    then applies recognizers in sequence; a chain whose pivotal node an
+    earlier recognizer erased is gone exactly as a fresh finder run on the
+    mutated graph would (not) find it, so recognizers skip it silently
+    instead of evaluating gates against an erased node (whose args fx has
+    nulled). ``getattr`` keeps this a no-op filter on fx versions without
+    the flag, where gates simply see the stale node as before fusion.
+    """
+    return bool(getattr(node, "_erased", False))
 
 
 def _mean_keepdim_is_true(mean_node: fx.Node) -> bool:
@@ -1664,17 +1879,207 @@ def _count_rope_idioms(nodes: list[fx.Node]) -> tuple[int, int]:
     return cat_count, write_count
 
 
-def _diagnose_unlowered_idioms(gm: fx.GraphModule) -> list[RewriteEvent]:
+class _SharedIdiomResults(NamedTuple):
+    """Finder results computed once by the fused sweep (MKT-1346), shared by
+    the recognizers that consume them and by diagnostics afterwards.
+
+    ``rewrote_*`` hold ``id()`` of each rewritten chain's stable pivotal
+    node (eager AV matmul, RMSNorm multiply-back, RoPE slice-write
+    destination base, chunk completion add): diagnostics counts a shared
+    chain exactly when its own recognizer did not rewrite it and the chain
+    is still present in the graph (see the ``_still_present`` validators),
+    which is the same set a fresh diagnostic finder run would count on the
+    post-recognizer graph for disjoint idiom families.
+    """
+
+    eager_chains: list[_EagerAttentionChain]
+    rms_chains: list[_DecomposedRMSNormChain]
+    rope_groups: list[_RopeSliceWriteGroup]
+    rope_completions: list[_RopeCatCompletion]
+    rewrote_eager_av_ids: frozenset[int]
+    rewrote_rms_mulback_ids: frozenset[int]
+    rewrote_rope_base_ids: frozenset[int]
+    rewrote_chunk_add_ids: frozenset[int]
+
+
+def _arg_is(node: fx.Node, target: fx.Node) -> bool:
+    return any(arg is target for arg in node.args)
+
+
+def _eager_chain_still_present(chain: _EagerAttentionChain) -> bool:
+    """Live-link revalidation of a shared eager chain (diagnostics only)."""
+    pivotal = [
+        chain.softmax_node,
+        chain.qk_matmul,
+        chain.av_matmul,
+        *chain.walk_nodes,
+        *chain.attn_cast_nodes,
+    ]
+    if chain.k_transpose_node is not None:
+        pivotal.append(chain.k_transpose_node)
+    if any(_node_erased(node) for node in pivotal):
+        return False
+    if not chain.softmax_node.args or not isinstance(chain.softmax_node.args[0], fx.Node):
+        return False
+    qk_matmul, saw_mask = _find_scores_matmul(chain.softmax_node.args[0])
+    if qk_matmul is not chain.qk_matmul or not saw_mask:
+        return False
+    av_matmul, _casts, _via_dropout = _av_matmul_through_passthrough(chain.softmax_node)
+    return av_matmul is chain.av_matmul
+
+
+def _rms_chain_still_present(chain: _DecomposedRMSNormChain) -> bool:
+    """Live-link revalidation of a shared RMSNorm chain (diagnostics only)."""
+    if any(_node_erased(node) for node in chain.internal_nodes):
+        return False
+    if not chain.mean_node.args or not isinstance(chain.mean_node.args[0], fx.Node):
+        return False
+    square_core, _casts = _cast_chain(chain.mean_node.args[0])
+    if square_core is not chain.square_node:
+        return False
+    if not chain.square_node.args or not isinstance(chain.square_node.args[0], fx.Node):
+        return False
+    live_base_core = _strip_idiom_cast(chain.square_node.args[0])
+    operands = [arg for arg in chain.mulback_node.args if isinstance(arg, fx.Node)]
+    if not any(operand is chain.effective_inv for operand in operands):
+        return False
+    return any(
+        _strip_idiom_cast(operand) is live_base_core
+        for operand in operands
+        if operand is not chain.effective_inv
+    )
+
+
+def _rope_completion_live_base(completion: _RopeCatCompletion) -> fx.Node | None:
+    """Base tensor a shared completion's lo part slices/chunks, re-read live.
+
+    An earlier recognizer may have rewired the lo part's source to its
+    replacement node; the stored base is stale then, the live source is not.
+    """
+    part_info = _rope_chunk_part_info(completion.lo_part)
+    if part_info is not None:
+        return part_info.base
+    info = _slice_info(completion.lo_part)
+    if info is not None:
+        return info.base
+    return None if _node_erased(completion.base) else completion.base
+
+
+def _rope_completion_still_present(completion: _RopeCatCompletion) -> bool:
+    """Live-link revalidation of a shared RoPE completion (diagnostics only)."""
+    pivotal = [
+        completion.cat_node,
+        completion.neg_node,
+        completion.mul_sin_node,
+        completion.mul_cos_node,
+        completion.add_node,
+        completion.lo_part,
+        completion.hi_part,
+    ]
+    if any(_node_erased(node) for node in pivotal):
+        return False
+    if not completion.cat_node.args or not isinstance(
+        completion.cat_node.args[0], (list, tuple)
+    ):
+        return False
+    if not any(item is completion.neg_node for item in completion.cat_node.args[0]):
+        return False
+    if not _arg_is(completion.mul_sin_node, completion.cat_node):
+        return False
+    if not _arg_is(completion.add_node, completion.mul_sin_node):
+        return False
+    if not _arg_is(completion.add_node, completion.mul_cos_node):
+        return False
+    live_base = _rope_completion_live_base(completion)
+    if live_base is None:
+        return False
+    return _arg_is(completion.mul_cos_node, live_base)
+
+
+def _rebuild_rope_groups_from_shared(
+    groups: list[_RopeSliceWriteGroup],
+) -> list[_RopeSliceWriteGroup]:
+    """Re-derive slice-write groups from shared results against live ``copy_`` args.
+
+    Mirrors ``_find_rope_slice_write_groups`` over the surviving writes: an
+    earlier recognizer may have erased a write or rewired its value (dropping
+    it out of the computed-value ops), and grouping by the live destination
+    base/dim preserves the finder's groups and their order (predecessor
+    rewrites never insert ``copy_`` nodes or reorder existing ones).
+    """
+    rebuilt: dict[tuple[int, Any], list[_RopeSliceWrite]] = {}
+    for group in groups:
+        for write in group.writes:
+            copy_node = write.copy_node
+            if _node_erased(copy_node) or len(copy_node.args) < 2:
+                continue
+            dest, value = copy_node.args[0], copy_node.args[1]
+            if not isinstance(dest, fx.Node) or not isinstance(value, fx.Node):
+                continue
+            if _idiom_op_name(value) not in _ROPE_VALUE_OPS:
+                continue
+            info = _slice_info(dest)
+            if info is None or not _dim_is_last(info.dim, info.base):
+                continue
+            dim_key = info.dim if isinstance(info.dim, int) and not isinstance(info.dim, bool) else -1
+            rebuilt.setdefault((id(info.base), dim_key), []).append(
+                _RopeSliceWrite(copy_node=copy_node, dest_slice=dest, info=info, value=value)
+            )
+    return [
+        _RopeSliceWriteGroup(base=writes[0].info.base, dim=dim_key, writes=tuple(writes))
+        for (_base_id, dim_key), writes in rebuilt.items()
+    ]
+
+
+def _diagnose_unlowered_idioms(
+    gm: fx.GraphModule,
+    *,
+    shared: _SharedIdiomResults | None = None,
+) -> list[RewriteEvent]:
     """Emit one diagnostic event per unlowered idiom present in ``gm`` (MKT-1320).
 
     Pure read-only scan: the graph, its modules, and every node's metadata
     are left untouched, so callers fold the events in exactly like any other
     specializer event. Counts are complete-pattern occurrences per idiom.
+
+    With ``shared`` (MKT-1346 fused sweep) the counts come from the finder
+    results the recognizers already consumed, minus the chains they rewrote
+    and minus chains no longer present in the graph -- no finder re-runs.
+    Without it the original fresh finder counts run unchanged.
     """
-    nodes = list(gm.graph.nodes)
     events: list[RewriteEvent] = []
 
-    eager_count = _count_eager_attention_idioms(nodes)
+    if shared is None:
+        nodes = list(gm.graph.nodes)
+        eager_count = _count_eager_attention_idioms(nodes)
+        rmsnorm_count = _count_decomposed_rmsnorm_idioms(nodes)
+        rope_cat_count, rope_write_count = _count_rope_idioms(nodes)
+    else:
+        eager_count = sum(
+            1
+            for chain in shared.eager_chains
+            if id(chain.av_matmul) not in shared.rewrote_eager_av_ids
+            and _eager_chain_still_present(chain)
+        )
+        rmsnorm_count = sum(
+            1
+            for chain in shared.rms_chains
+            if chain.eps_kind in ("absent", "scalar")
+            and id(chain.mulback_node) not in shared.rewrote_rms_mulback_ids
+            and _rms_chain_still_present(chain)
+        )
+        rope_cat_count = sum(
+            1
+            for completion in shared.rope_completions
+            if id(completion.add_node) not in shared.rewrote_chunk_add_ids
+            and _rope_completion_still_present(completion)
+        )
+        rope_write_count = sum(
+            1
+            for group in _rebuild_rope_groups_from_shared(shared.rope_groups)
+            if id(group.base) not in shared.rewrote_rope_base_ids
+            and _rope_group_detector_complete(group)
+        )
     if eager_count:
         events.append(
             RewriteEvent(
@@ -1688,7 +2093,6 @@ def _diagnose_unlowered_idioms(gm: fx.GraphModule) -> list[RewriteEvent]:
             )
         )
 
-    rmsnorm_count = _count_decomposed_rmsnorm_idioms(nodes)
     if rmsnorm_count:
         events.append(
             RewriteEvent(
@@ -1702,7 +2106,6 @@ def _diagnose_unlowered_idioms(gm: fx.GraphModule) -> list[RewriteEvent]:
             )
         )
 
-    rope_cat_count, rope_write_count = _count_rope_idioms(nodes)
     rope_total = rope_cat_count + rope_write_count
     if rope_total:
         events.append(
@@ -1794,7 +2197,7 @@ def _evaluate_rope_group(
     group: _RopeSliceWriteGroup,
     kind: str,
     ordered: tuple[_RopeSliceWrite, _RopeSliceWrite],
-    positions: dict[int, int],
+    positions: dict[int, float],
     nodes: list[fx.Node],
 ) -> str | None:
     """Gate one classified group for the cat rewrite; ``None`` exactly when safe.
@@ -1807,6 +2210,15 @@ def _evaluate_rope_group(
     their write, and every other destination consumer runs after the last
     write (an earlier consumer would observe a partially written tensor the
     cat form cannot reproduce).
+
+    ``nodes``/``positions`` may be the fused sweep's shared snapshot
+    (MKT-1363): snapshot nodes an earlier recognizer erased are skipped here
+    (their live args are fx-nulled, and the guard makes that explicit), and
+    snapshot indices preserve the relative order of every surviving original
+    node, so position comparisons against the writes are unchanged. A
+    destination consumer inserted by an earlier recognizer is interpolated
+    into ``positions`` by the caller before evaluation (see
+    ``_interpolate_missing_user_positions``).
     """
     base = group.base
     if _idiom_op_name(base) not in _ROPE_FRESH_DEST_OPS:
@@ -1817,7 +2229,7 @@ def _evaluate_rope_group(
         )
     pair_copies = {id(write.copy_node) for write in ordered}
     for node in nodes:
-        if id(node) in pair_copies:
+        if _node_erased(node) or id(node) in pair_copies:
             continue
         name = _idiom_op_name(node)
         if name == "copy_" and node.args and isinstance(node.args[0], fx.Node):
@@ -1905,10 +2317,53 @@ def _evaluate_rope_group(
     return None
 
 
-def _try_rewrite_rope_slice_writes(
+def _interpolate_missing_user_positions(
+    gm: fx.GraphModule,
+    positions: dict[int, float],
+    missing_ids: set[int],
+) -> None:
+    """Assign shared-snapshot positions to consumers inserted after it.
+
+    In the fused sweep ``positions`` indexes the finder snapshot taken before
+    the eager/RMSNorm recognizers ran; a consumer they inserted (e.g. a fused
+    ``rms_norm`` whose input is the slice-write destination) is a live
+    destination user with no snapshot index. Its live position sits between
+    the surviving snapshot nodes around its insertion point, so it is
+    assigned its successor snapshot index minus a half: against any snapshot
+    index (in particular the last paired write) the comparison then matches
+    the live-order comparison exactly, because the successor is the first
+    surviving snapshot node after it. A missing user encountered after every
+    snapshot node gets the snapshot length, past every snapshot index. One
+    iterator pass over the live graph, no node list is materialized; users
+    never encountered keep no entry, exactly as a fresh positions dict built
+    from a graph that lacks them would behave.
+    """
+    if not missing_ids:
+        return
+    original_count = sum(1 for value in positions.values() if type(value) is int)
+    pending: list[int] = []
+    for node in gm.graph.nodes:
+        node_id = id(node)
+        live = positions.get(node_id)
+        if type(live) is int:
+            successor = float(live) - 0.5
+            for pending_id in pending:
+                positions[pending_id] = successor
+            pending.clear()
+        elif node_id in missing_ids:
+            pending.append(node_id)
+    for pending_id in pending:
+        positions[pending_id] = float(original_count)
+
+
+def _try_rewrite_rope_slice_writes_impl(
     gm: fx.GraphModule,
     discoveries: dict[str, str] | None = None,
-) -> tuple[list[RewriteEvent], list[RewriteEvent]]:
+    *,
+    groups: list[_RopeSliceWriteGroup] | None = None,
+    nodes: list[fx.Node] | None = None,
+    positions: dict[int, float] | None = None,
+) -> tuple[list[RewriteEvent], list[RewriteEvent], set[int]]:
     """Rewrite paired slice-write RoPE groups to cat / stack+flatten form.
 
     Returns ``(rewrite_events, decline_events)``. Rewritten groups emit one
@@ -1918,15 +2373,46 @@ def _try_rewrite_rope_slice_writes(
     are recorded with the reason, so detector-complete declines keep their
     slice-1 diagnostic. New nodes always use the aten spellings: ingested
     slice-write graphs are aten graphs (symbolic tracing cannot item-assign),
-    and aten ops execute unchanged in traced-style graphs too.
+    and aten ops execute unchanged in traced-style graphs too. Callers that
+    already hold an ordered node snapshot (the fused sweep) pass ``nodes``
+    and its ``positions`` index; standalone callers omit both and get a fresh
+    snapshot built here.
     """
     disc = discoveries if discoveries is not None else {}
     events: list[RewriteEvent] = []
     declines: list[RewriteEvent] = []
-    nodes = list(gm.graph.nodes)
-    positions = {id(node): index for index, node in enumerate(nodes)}
+    rewrote_base_ids: set[int] = set()
+    # One ordered snapshot per invocation (MKT-1363): the fused sweep passes
+    # the finder snapshot and its position index it already built, so this
+    # recognizer no longer materializes the node list a second time; the
+    # standalone default builds a fresh list + index here, unchanged.
+    if nodes is None:
+        nodes = list(gm.graph.nodes)
+    if positions is None:
+        positions = {id(node): index for index, node in enumerate(nodes)}
     plans: list[tuple[_RopeSliceWriteGroup, str, tuple[_RopeSliceWrite, _RopeSliceWrite]]] = []
-    for group in _find_rope_slice_write_groups(nodes):
+    # Shared groups (MKT-1346) are rebuilt from live ``copy_`` args at this
+    # recognizer's turn; a fresh finder run is the standalone default. Gate
+    # evaluation and application below are identical either way.
+    source_groups = (
+        _rebuild_rope_groups_from_shared(groups)
+        if groups is not None
+        else _find_rope_slice_write_groups(nodes)
+    )
+    # Destination consumers inserted by an earlier recognizer have no
+    # snapshot index; interpolate them before any gate reads ``positions``.
+    # The planning loop below mutates no graph, so the set is stable here.
+    _interpolate_missing_user_positions(
+        gm,
+        positions,
+        {
+            id(user)
+            for group in source_groups
+            for user in group.base.users
+            if id(user) not in positions
+        },
+    )
+    for group in source_groups:
         if len(group.writes) < 2:
             continue
         kind, ordered, reason = _classify_rope_group(group)
@@ -2008,11 +2494,20 @@ def _try_rewrite_rope_slice_writes(
                 carried_lineage=carried,
             )
         )
+        rewrote_base_ids.add(id(group.base))
         rewrote = True
 
     if rewrote:
         gm.graph.eliminate_dead_code()
         gm.recompile()
+    return events, declines, rewrote_base_ids
+
+
+def _try_rewrite_rope_slice_writes(
+    gm: fx.GraphModule,
+    discoveries: dict[str, str] | None = None,
+) -> tuple[list[RewriteEvent], list[RewriteEvent]]:
+    events, declines, _rewrote = _try_rewrite_rope_slice_writes_impl(gm, discoveries)
     return events, declines
 
 
@@ -2136,10 +2631,42 @@ def _evaluate_rope_chunk_completion(completion: _RopeCatCompletion) -> str | Non
     return None
 
 
-def _try_rewrite_rope_chunk_cat(
+def _reresolve_rope_chunk_completion(
+    completion: _RopeCatCompletion,
+) -> _RopeCatCompletion | None:
+    """Re-read a shared chunk completion's base from its live lo part.
+
+    Returns ``None`` when a pivotal node was erased by an earlier recognizer
+    (a fresh finder would not report the completion). The base itself is an
+    endpoint operand: an earlier rewrite may have rewired the lo part's
+    source (and the cos multiply's operand) to a replacement node, so the
+    live source -- not the stored base -- is what the gate must see.
+    """
+    pivotal = [
+        completion.cat_node,
+        completion.neg_node,
+        completion.mul_sin_node,
+        completion.mul_cos_node,
+        completion.add_node,
+        completion.lo_part,
+        completion.hi_part,
+    ]
+    if any(_node_erased(node) for node in pivotal):
+        return None
+    live_base = _rope_completion_live_base(completion)
+    if live_base is None:
+        return None
+    if live_base is completion.base:
+        return completion
+    return completion._replace(base=live_base)
+
+
+def _try_rewrite_rope_chunk_cat_impl(
     gm: fx.GraphModule,
     discoveries: dict[str, str] | None = None,
-) -> tuple[list[RewriteEvent], list[RewriteEvent]]:
+    *,
+    completions: list[_RopeCatCompletion] | None = None,
+) -> tuple[list[RewriteEvent], list[RewriteEvent], set[int]]:
     """Rewrite chunk-cat RoPE completions to cat of computed rotated halves.
 
     Returns ``(rewrite_events, decline_events)``. The chosen path is the
@@ -2158,10 +2685,21 @@ def _try_rewrite_rope_chunk_cat(
     disc = discoveries if discoveries is not None else {}
     events: list[RewriteEvent] = []
     declines: list[RewriteEvent] = []
+    rewrote_add_ids: set[int] = set()
     plans: list[_RopeCatCompletion] = []
-    for completion in _find_rope_cat_completions(list(gm.graph.nodes)):
+    source_completions = (
+        completions
+        if completions is not None
+        else _find_rope_cat_completions(list(gm.graph.nodes))
+    )
+    for completion in source_completions:
         if completion.form != "chunk":
             continue
+        if completions is not None:
+            live_completion = _reresolve_rope_chunk_completion(completion)
+            if live_completion is None:
+                continue
+            completion = live_completion
         reason = _evaluate_rope_chunk_completion(completion)
         if reason is not None:
             declines.append(
@@ -2266,11 +2804,20 @@ def _try_rewrite_rope_chunk_cat(
                 carried_lineage=carried,
             )
         )
+        rewrote_add_ids.add(id(completion.add_node))
         rewrote = True
 
     if rewrote:
         gm.graph.eliminate_dead_code()
         gm.recompile()
+    return events, declines, rewrote_add_ids
+
+
+def _try_rewrite_rope_chunk_cat(
+    gm: fx.GraphModule,
+    discoveries: dict[str, str] | None = None,
+) -> tuple[list[RewriteEvent], list[RewriteEvent]]:
+    events, declines, _rewrote = _try_rewrite_rope_chunk_cat_impl(gm, discoveries)
     return events, declines
 
 
@@ -3043,10 +3590,12 @@ def _evaluate_eager_attention_chain(
     )
 
 
-def _try_rewrite_eager_attention_to_sdpa(
+def _try_rewrite_eager_attention_to_sdpa_impl(
     gm: fx.GraphModule,
     discoveries: dict[str, str] | None = None,
-) -> tuple[list[RewriteEvent], list[RewriteEvent]]:
+    *,
+    chains: list[_EagerAttentionChain] | None = None,
+) -> tuple[list[RewriteEvent], list[RewriteEvent], set[int]]:
     """Rewrite complete eager-attention chains to functional SDPA nodes.
 
     Returns ``(rewrite_events, decline_events)``. Rewritten chains become
@@ -3064,8 +3613,12 @@ def _try_rewrite_eager_attention_to_sdpa(
     disc = discoveries if discoveries is not None else {}
     events: list[RewriteEvent] = []
     declines: list[RewriteEvent] = []
+    rewrote_av_ids: set[int] = set()
     plans: list[tuple[_EagerAttentionChain, _EagerSDPAPlan]] = []
-    for chain in _find_eager_attention_chains(list(gm.graph.nodes)):
+    source_chains = (
+        chains if chains is not None else _find_eager_attention_chains(list(gm.graph.nodes))
+    )
+    for chain in source_chains:
         reason, plan = _evaluate_eager_attention_chain(gm, chain)
         if reason is not None or plan is None:
             declines.append(
@@ -3183,11 +3736,20 @@ def _try_rewrite_eager_attention_to_sdpa(
                 carried_lineage=carried,
             )
         )
+        rewrote_av_ids.add(id(av))
         rewrote = True
 
     if rewrote:
         gm.graph.eliminate_dead_code()
         gm.recompile()
+    return events, declines, rewrote_av_ids
+
+
+def _try_rewrite_eager_attention_to_sdpa(
+    gm: fx.GraphModule,
+    discoveries: dict[str, str] | None = None,
+) -> tuple[list[RewriteEvent], list[RewriteEvent]]:
+    events, declines, _rewrote = _try_rewrite_eager_attention_to_sdpa_impl(gm, discoveries)
     return events, declines
 
 
@@ -3445,10 +4007,48 @@ def _evaluate_rmsnorm_chain(
     return None, dim, float(eps), weight_operand, terminal
 
 
-def _try_rewrite_decomposed_rmsnorm(
+def _reresolve_rmsnorm_chain(
+    chain: _DecomposedRMSNormChain,
+) -> _DecomposedRMSNormChain | None:
+    """Re-read a shared RMSNorm chain's base operands from live parents.
+
+    Returns ``None`` when a chain-internal node was erased by an earlier
+    recognizer (a fresh finder would not report the chain). The base
+    operands are endpoint references: an earlier rewrite (e.g. eager
+    attention lowering) may have rewired the multiply-back's and the
+    square's base operand to its replacement node -- possibly erasing the
+    stored operand -- so the gate and the fused input must see the live
+    operands, exactly as a fresh finder result would carry them.
+    """
+    if any(_node_erased(node) for node in chain.internal_nodes):
+        return None
+    operands = [arg for arg in chain.mulback_node.args if isinstance(arg, fx.Node)]
+    others = [arg for arg in operands if arg is not chain.effective_inv]
+    if len(others) != 1:
+        return None
+    if not chain.square_node.args or not isinstance(chain.square_node.args[0], fx.Node):
+        return None
+    live_square_base = chain.square_node.args[0]
+    live_base_core = _strip_idiom_cast(live_square_base)
+    if (
+        others[0] is chain.base_operand
+        and live_square_base is chain.square_base_operand
+        and live_base_core is chain.base_core
+    ):
+        return chain
+    return chain._replace(
+        base_operand=others[0],
+        square_base_operand=live_square_base,
+        base_core=live_base_core,
+    )
+
+
+def _try_rewrite_decomposed_rmsnorm_impl(
     gm: fx.GraphModule,
     discoveries: dict[str, str] | None = None,
-) -> tuple[list[RewriteEvent], list[RewriteEvent]]:
+    *,
+    chains: list[_DecomposedRMSNormChain] | None = None,
+) -> tuple[list[RewriteEvent], list[RewriteEvent], set[int]]:
     """Rewrite complete decomposed RMSNorm chains to fused ``F.rms_norm`` nodes.
 
     Returns ``(rewrite_events, decline_events)``. Declined chains stay in the
@@ -3462,9 +4062,20 @@ def _try_rewrite_decomposed_rmsnorm(
     disc = discoveries if discoveries is not None else {}
     events: list[RewriteEvent] = []
     declines: list[RewriteEvent] = []
+    rewrote_mulback_ids: set[int] = set()
     rewrote = False
 
-    for chain in _find_decomposed_rmsnorm_chains(list(gm.graph.nodes)):
+    source_chains = (
+        chains
+        if chains is not None
+        else _find_decomposed_rmsnorm_chains(list(gm.graph.nodes))
+    )
+    for chain in source_chains:
+        if chains is not None:
+            live_chain = _reresolve_rmsnorm_chain(chain)
+            if live_chain is None:
+                continue
+            chain = live_chain
         reason, dim, eps, weight_operand, terminal = _evaluate_rmsnorm_chain(gm, chain)
         if reason is not None:
             declines.append(
@@ -3508,12 +4119,209 @@ def _try_rewrite_decomposed_rmsnorm(
                 carried_lineage=carried,
             )
         )
+        rewrote_mulback_ids.add(id(chain.mulback_node))
         rewrote = True
 
     if rewrote:
         gm.graph.eliminate_dead_code()
         gm.recompile()
+    return events, declines, rewrote_mulback_ids
+
+
+def _try_rewrite_decomposed_rmsnorm(
+    gm: fx.GraphModule,
+    discoveries: dict[str, str] | None = None,
+) -> tuple[list[RewriteEvent], list[RewriteEvent]]:
+    events, declines, _rewrote = _try_rewrite_decomposed_rmsnorm_impl(gm, discoveries)
     return events, declines
+
+
+def _find_attention_candidate_nodes(
+    nodes: list[fx.Node],
+) -> tuple[list[fx.Node], list[fx.Node], list[fx.Node]]:
+    """Bucket one nodes snapshot into MHA / SDPA / baddbmm candidate nodes.
+
+    MKT-1346 fused sweep: node identities only. The three specializers
+    apply in their original order and re-read live module state, args, and
+    users for every candidate, exactly as their standalone scans did; a
+    predecessor specializer inserts only ``call_module``/SDPA nodes (never
+    a new candidate for a later one), and its own scan snapshot likewise
+    excluded nodes it inserted, so the candidate sets are identical.
+    """
+    mha_nodes: list[fx.Node] = []
+    sdpa_nodes: list[fx.Node] = []
+    baddbmm_nodes: list[fx.Node] = []
+    for node in nodes:
+        if node.op == "call_module":
+            mha_nodes.append(node)
+        elif node.op == "call_function":
+            if node.target is F.scaled_dot_product_attention:
+                sdpa_nodes.append(node)
+            if "bmm" in getattr(node.target, "__name__", str(node.target)):
+                baddbmm_nodes.append(node)
+    return mha_nodes, sdpa_nodes, baddbmm_nodes
+
+
+def attention_specialization_has_candidates(index: OpTypeIndex) -> bool:
+    """True when the attention specializers could find a candidate (MKT-1354).
+
+    Proof of the absence direction: ``_find_attention_candidate_nodes``
+    buckets nodes into MHA candidates (every ``call_module`` node -- module
+    types are only resolved live, so any call_module keeps the scan),
+    functional-SDPA candidates (``target is F.scaled_dot_product_attention``
+    exactly; the ATen SDPA overload is *not* collected there either), and
+    decomposed-baddbmm candidates (``call_function`` targets whose raw name
+    contains ``bmm``).  With all three buckets empty each specializer
+    iterates an empty list and returns no events or discoveries.
+    """
+    if index.untrusted:
+        return True
+    if index.op_count("call_module") > 0:
+        return True
+    if index.target_count("call_function", F.scaled_dot_product_attention) > 0:
+        return True
+    return index.has_function_name_containing("bmm")
+
+
+def idiom_recognition_has_candidates(index: OpTypeIndex) -> bool:
+    """True when any shared idiom finder could match (MKT-1354).
+
+    Proof of the absence direction, per finder in
+    ``_recognize_idioms_with_shared_finders``: the eager-attention finder
+    only starts a chain at a ``softmax`` node; the decomposed-RMSNorm
+    finder only starts a chain at an inverse-RMS node -- ``rsqrt``, a
+    ``reciprocal`` (of sqrt, or the operand of the mul spelling), or a
+    ``div``/``truediv`` *of a sqrt node*, so a chain needs ``rsqrt``,
+    ``reciprocal``, or both a division and a ``sqrt`` present; the RoPE
+    slice-write finder only starts at a ``copy_`` node; the RoPE cat
+    finder only starts at a ``cat`` node.  With none of those triggers
+    every finder returns empty, every recognizer loop is a no-op, and the
+    shared diagnostics count zero.
+    """
+    if index.untrusted:
+        return True
+    if (
+        index.idiom_name_count("softmax") > 0
+        or index.idiom_name_count("rsqrt") > 0
+        or index.idiom_name_count("reciprocal") > 0
+        or index.idiom_name_count("copy_") > 0
+        or index.idiom_name_count("cat") > 0
+    ):
+        return True
+    return bool(
+        (index.idiom_name_count("div") > 0 or index.idiom_name_count("truediv") > 0)
+        and index.idiom_name_count("sqrt") > 0
+    )
+
+
+def _specialize_attention_candidates(
+    gm: fx.GraphModule,
+    config: StructuralConfig,
+    observed_masks: dict[str, torch.Tensor] | None,
+    discoveries: dict[str, str],
+) -> list[RewriteEvent]:
+    """Run MHA, functional-SDPA, and decomposed-baddbmm specialization from
+    one shared candidate snapshot (MKT-1346), in the original order."""
+    mha_nodes, sdpa_nodes, baddbmm_nodes = _find_attention_candidate_nodes(
+        list(gm.graph.nodes)
+    )
+    events: list[RewriteEvent] = []
+    events.extend(
+        _try_specialize_mha(gm, config, observed_masks, discoveries, candidate_nodes=mha_nodes)
+    )
+    events.extend(
+        _try_specialize_functional_sdpa(
+            gm, config, observed_masks, discoveries, candidate_nodes=sdpa_nodes
+        )
+    )
+    events.extend(
+        _try_specialize_decomposed_baddbmm_attention(
+            gm, config, observed_masks, discoveries, candidate_nodes=baddbmm_nodes
+        )
+    )
+    return events
+
+
+class _IdiomRecognitionOutcome(NamedTuple):
+    """One fused idiom-recognition pass's events, grouped for the callers'
+    original assembly orders (MKT-1346)."""
+
+    eager_events: list[RewriteEvent]
+    eager_declines: list[RewriteEvent]
+    rms_events: list[RewriteEvent]
+    rms_declines: list[RewriteEvent]
+    rope_events: list[RewriteEvent]
+    rope_declines: list[RewriteEvent]
+    chunk_events: list[RewriteEvent]
+    chunk_declines: list[RewriteEvent]
+    diagnostic_events: list[RewriteEvent]
+
+
+def _recognize_idioms_with_shared_finders(
+    gm: fx.GraphModule,
+    discoveries: dict[str, str] | None = None,
+) -> _IdiomRecognitionOutcome:
+    """Run the four idiom recognizers and diagnostics over shared finders.
+
+    One finder sweep over a single nodes snapshot computes each idiom
+    family's chains/groups/completions once; the recognizers then apply in
+    their original order (eager SDPA, RMSNorm, RoPE slice-writes, RoPE
+    chunk-cat), each evaluating its gates live at its turn and skipping
+    results an earlier recognizer erased or rewired away from (see the
+    ``_reresolve_*``/``_rebuild_*`` helpers). Diagnostics run last, from
+    the same results minus rewrote chains, so rewritten idioms go silent
+    and declined ones keep their diagnostic -- the pre-fusion placement
+    contract. Each finder used to run twice (recognizer, then diagnostics)
+    over eight sequential graph snapshots; now each runs once over one.
+    The snapshot's position index is built here once and handed to the
+    slice-write recognizer with the snapshot itself (MKT-1363), so the
+    fused sweep materializes the ordered node list exactly once; that
+    recognizer interpolates positions for consumers an earlier recognizer
+    inserted, preserving its live-order comparisons.
+    """
+    disc = discoveries if discoveries is not None else {}
+    nodes = list(gm.graph.nodes)
+    positions = {id(node): index for index, node in enumerate(nodes)}
+    eager_chains = _find_eager_attention_chains(nodes)
+    rms_chains = _find_decomposed_rmsnorm_chains(nodes)
+    rope_groups = _find_rope_slice_write_groups(nodes)
+    rope_completions = _find_rope_cat_completions(nodes)
+
+    eager_events, eager_declines, rewrote_eager = _try_rewrite_eager_attention_to_sdpa_impl(
+        gm, disc, chains=eager_chains
+    )
+    rms_events, rms_declines, rewrote_rms = _try_rewrite_decomposed_rmsnorm_impl(
+        gm, disc, chains=rms_chains
+    )
+    rope_events, rope_declines, rewrote_rope = _try_rewrite_rope_slice_writes_impl(
+        gm, disc, groups=rope_groups, nodes=nodes, positions=positions
+    )
+    chunk_events, chunk_declines, rewrote_chunk = _try_rewrite_rope_chunk_cat_impl(
+        gm, disc, completions=rope_completions
+    )
+
+    shared = _SharedIdiomResults(
+        eager_chains=eager_chains,
+        rms_chains=rms_chains,
+        rope_groups=rope_groups,
+        rope_completions=rope_completions,
+        rewrote_eager_av_ids=frozenset(rewrote_eager),
+        rewrote_rms_mulback_ids=frozenset(rewrote_rms),
+        rewrote_rope_base_ids=frozenset(rewrote_rope),
+        rewrote_chunk_add_ids=frozenset(rewrote_chunk),
+    )
+    diagnostic_events = _diagnose_unlowered_idioms(gm, shared=shared)
+    return _IdiomRecognitionOutcome(
+        eager_events=eager_events,
+        eager_declines=eager_declines,
+        rms_events=rms_events,
+        rms_declines=rms_declines,
+        rope_events=rope_events,
+        rope_declines=rope_declines,
+        chunk_events=chunk_events,
+        chunk_declines=chunk_declines,
+        diagnostic_events=diagnostic_events,
+    )
 
 
 def run_structural_specialization(
@@ -3535,42 +4343,26 @@ def run_structural_specialization(
         from markat.passes.folding import fold_constants
 
         events.extend(fold_constants(gm))
-        events.extend(_try_specialize_mha(gm, config, observed_masks, disc))
-        events.extend(_try_specialize_functional_sdpa(gm, config, observed_masks, disc))
-        events.extend(_try_specialize_decomposed_baddbmm_attention(gm, config, observed_masks, disc))
-        # MKT-1336 slice 2c: lower complete eager-attention chains to SDPA
-        # after the attention specializers above, before diagnostics so
-        # rewritten chains go silent. Declines ride with the diagnostics.
-        eager_events, eager_declines = _try_rewrite_eager_attention_to_sdpa(gm, disc)
-        events.extend(eager_events)
-        # MKT-1325 slice 2a: lower decomposed RMSNorm chains the attention
-        # specializers do not touch, before diagnostics so rewritten chains
-        # go silent. Declines ride with the diagnostics (they rewrote
-        # nothing, so they must not trigger the cleanup below by themselves).
-        rms_events, rms_declines = _try_rewrite_decomposed_rmsnorm(gm, disc)
-        events.extend(rms_events)
-        # MKT-1329 slice 2b: lower paired RoPE slice-writes to cat form with
-        # the same placement contract as RMSNorm (before diagnostics, so
-        # rewritten groups go silent; declines ride with the diagnostics).
-        rope_events, rope_declines = _try_rewrite_rope_slice_writes(gm, disc)
-        events.extend(rope_events)
-        # MKT-1340: lower chunk-spelling rotate-half RoPE completions to
-        # computed-halves cat form with the same placement contract as the
-        # slice-write recognizer (before diagnostics, so rewritten
-        # completions go silent; declines ride with the diagnostics).
-        chunk_rope_events, chunk_rope_declines = _try_rewrite_rope_chunk_cat(gm, disc)
-        events.extend(chunk_rope_events)
-        # MKT-1320 slice 1: whatever the specializers left behind that matches
-        # a known unlowered idiom gets one diagnostic event per idiom. Kept
-        # out of `events` so a diagnostics-only run does not trigger the
-        # dead-code cleanup below on the strength of events that rewrote
-        # nothing.
+        events.extend(_specialize_attention_candidates(gm, config, observed_masks, disc))
+        # MKT-1336/1325/1329/1340 recognizers (eager SDPA, RMSNorm, RoPE
+        # slice-writes, RoPE chunk-cat) run over finder results computed
+        # once (MKT-1346), after the attention specializers above and before
+        # diagnostics so rewritten idioms go silent. Declines ride with the
+        # diagnostics (they rewrote nothing, so they must not trigger the
+        # cleanup below by themselves); whatever the recognizers left
+        # behind that matches a known unlowered idiom gets one diagnostic
+        # event per idiom, kept out of `events` for the same reason.
+        outcome = _recognize_idioms_with_shared_finders(gm, disc)
+        events.extend(outcome.eager_events)
+        events.extend(outcome.rms_events)
+        events.extend(outcome.rope_events)
+        events.extend(outcome.chunk_events)
         diagnostic_events = [
-            *eager_declines,
-            *rms_declines,
-            *rope_declines,
-            *chunk_rope_declines,
-            *_diagnose_unlowered_idioms(gm),
+            *outcome.eager_declines,
+            *outcome.rms_declines,
+            *outcome.rope_declines,
+            *outcome.chunk_declines,
+            *outcome.diagnostic_events,
         ]
 
     events.extend(_try_specialize_structured_weights(gm, config, disc))

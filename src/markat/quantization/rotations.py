@@ -39,7 +39,7 @@ import torch.fx as fx
 import torch.nn as nn
 import torch.nn.functional as F
 
-from markat.calibration.profiler import CalibrationProfiler, _extract_primary_tensor
+from markat.calibration.profiler import CalibrationProfiler
 from markat.config import QuantScheme
 from markat.diagnostics.provenance import next_rewrite_key
 from markat.fwht import FastWalshHadamard
@@ -418,6 +418,54 @@ def _component_linear_paths(comp: dict) -> list[str]:
     return list(dict.fromkeys(paths))
 
 
+def _extract_output_tensors(out: Any) -> list[torch.Tensor]:
+    """Every tensor leaf of a graph output, depth-first in container order."""
+    if isinstance(out, torch.Tensor):
+        return [out]
+    if isinstance(out, (tuple, list)):
+        tensors: list[torch.Tensor] = []
+        for item in out:
+            tensors.extend(_extract_output_tensors(item))
+        return tensors
+    if isinstance(out, dict):
+        tensors = []
+        for item in out.values():
+            tensors.extend(_extract_output_tensors(item))
+        return tensors
+    return []
+
+
+def _output_reference_tensor(out: Any) -> torch.Tensor | None:
+    """Per-batch flattened concatenation of every tensor output.
+
+    Returns shape ``(batch, total_numel)`` when the outputs share a leading
+    batch dim (scalar outputs broadcast on it), so the gate's per-batch
+    ``reshape(-1)`` flattening keeps its exact single-output semantics.
+    Outputs with disagreeing leading dims fall back to one flattened
+    per-forward vector of shape ``(1, N)``. ``None`` when the output carries
+    no tensor at all. Mirrors the profiler's all-output reference with
+    identical semantics; duplicated here because this base predates that
+    helper -- unify to a shared import when it lands.
+    """
+    tensors = _extract_output_tensors(out)
+    if not tensors:
+        return None
+    detached = [t.detach() for t in tensors]
+    batch = next((t.shape[0] for t in detached if t.ndim >= 1), None)
+    if batch is not None and all(t.ndim == 0 or t.shape[0] == batch for t in detached):
+        parts = [
+            t.reshape(1, 1).expand(batch, 1) if t.ndim == 0 else t.reshape(batch, -1)
+            for t in detached
+        ]
+        return torch.cat(parts, dim=1)
+    return torch.cat([t.reshape(-1) for t in detached]).unsqueeze(0)
+
+
+def _output_signature(out: Any) -> tuple[tuple[int, ...], ...]:
+    """Per-output tensor shapes in extraction order (count + shape identity)."""
+    return tuple(tuple(t.shape) for t in _extract_output_tensors(out))
+
+
 def _fwht_insertion_gate(
     gm: fx.GraphModule,
     comp: dict,
@@ -433,8 +481,13 @@ def _fwht_insertion_gate(
     batches. The measured quantity is the WHOLE-MODEL output SQNR against the
     unmodified FP32 model (the aggregate distortion the artifact would deploy with,
     not the component's marginal distortion), without the rotation and with the
-    rotation + inserted pairs. Approved only when the measured gain strictly exceeds
-    ``min_gain_db``. Deterministic; no wall-clock enters the decision.
+    rotation + inserted pairs. Every tensor output of the graph enters the
+    measurement (batch-flattened concatenation, MKT-1375): a rotation that
+    helps the primary output but degrades a later one must not certify. An
+    arm whose output count or shapes differ from the reference declines
+    (-inf) instead of comparing misaligned flattened vectors. Approved only
+    when the measured gain strictly exceeds ``min_gain_db``. Deterministic;
+    no wall-clock enters the decision.
 
     Both arms are measured in float64 on deep-copied probes. The float32 statistic
     this gate used previously is discontinuous under kernel-level rounding
@@ -445,17 +498,22 @@ def _fwht_insertion_gate(
     <1e-3 dB (pinned by ``test_gate_gain_is_cpu_dispatch_invariant``), making the
     recorded decision reproducible across hosts by construction. A probe graph that
     cannot evaluate in float64 at all is unmeasurable by this gate and refuses,
-    exactly like the existing no-primary-output path — refusal never inserts.
+    exactly like the existing no-output-tensor path — refusal never inserts.
     """
-    def primary_outputs(graph: fx.GraphModule, probe_batches: list[tuple[Any, ...]]) -> torch.Tensor | None:
+    def all_outputs(
+        graph: fx.GraphModule, probe_batches: list[tuple[Any, ...]]
+    ) -> tuple[torch.Tensor, list[tuple[tuple[int, ...], ...]]] | None:
         flattened: list[torch.Tensor] = []
+        signatures: list[tuple[tuple[int, ...], ...]] = []
         with torch.no_grad():
             for batch in probe_batches:
-                primary = _extract_primary_tensor(graph(*batch))
-                if primary is None:
+                out = graph(*batch)
+                reference = _output_reference_tensor(out)
+                if reference is None:
                     return None
-                flattened.append(primary.detach().double().reshape(-1).cpu())
-        return torch.cat(flattened)
+                flattened.append(reference.detach().double().reshape(-1).cpu())
+                signatures.append(_output_signature(out))
+        return torch.cat(flattened), signatures
 
     def sqnr_db(reference: torch.Tensor, approximated: torch.Tensor) -> float:
         # float64 sums with the same caps as FidelityMetrics: diff_norm <= 1e-12 -> 120 dB,
@@ -489,9 +547,10 @@ def _fwht_insertion_gate(
     try:
         probe_gm = copy.deepcopy(gm).double()  # the caller's model is never touched
         probe_batches = double_batches()
-        references = primary_outputs(probe_gm, probe_batches)
-        if references is None:
+        measured = all_outputs(probe_gm, probe_batches)
+        if measured is None:
             return False, float("-inf"), float("-inf")
+        references, reference_signatures = measured
 
         def arm(with_rotation: bool) -> float:
             probe = copy.deepcopy(probe_gm)
@@ -506,10 +565,20 @@ def _fwht_insertion_gate(
                 quantized = build_quantized_module(probe.get_submodule(path), QuantScheme.INT8_STATIC_QDQ, stats=stats.get(path))
                 if quantized is not None:
                     _set_submodule(probe, path, quantized)
-            approximated = primary_outputs(probe, probe_batches)
-            return float("-inf") if approximated is None else sqnr_db(references, approximated)
+            measured_arm = all_outputs(probe, probe_batches)
+            if measured_arm is None:
+                return float("-inf")
+            approximated, signatures = measured_arm
+            if signatures != reference_signatures:
+                return float("-inf")  # output count/shape mismatch: never compare misaligned
+            return sqnr_db(references, approximated)
 
         without_db, with_db = arm(False), arm(True)
+        if without_db == float("-inf") or with_db == float("-inf"):
+            # An arm that cannot be measured (no output tensor, or output
+            # count/shape mismatch against the reference) never approves:
+            # a -inf without-arm would otherwise manufacture infinite gain.
+            return False, without_db, with_db
     except Exception:
         # A graph that cannot be probed in float64 is unmeasurable here: refuse by
         # name upstream (fwht_gain_below_threshold) rather than inserting blind.

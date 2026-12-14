@@ -366,11 +366,22 @@ def test_census_fixture_attribution_identities(census_report: SimplificationRepo
         {QuantScheme.FP32, *SimplificationConfig().quantization.candidate_schemes}
     )
     assert quant["planner_layers"] > 0
-    assert quant["planner_candidate_evals"] == quant["planner_layers"] * schemes_per_layer
-    assert quant["planner_scheme_slots"] == quant["planner_candidate_evals"]
-    assert quant["planner_candidate_attempts"] == quant["planner_candidate_evals"]
+    assert quant["planner_scheme_slots"] == quant["planner_layers"] * schemes_per_layer
+    # MKT-1347: every layer's INT8-static candidate is built, then pruned
+    # before its forward by the output-grid distortion lower bound (the
+    # measured weight-only candidate dominates it on benefit/latency/
+    # distortion), so evals drop by exactly the pruned count while attempts
+    # (builds) are unchanged and selections are identical.
+    assert quant["planner_pruned_before_eval"] == quant["planner_layers"]
+    assert quant["planner_pruned_static_grid_dominated"] == quant["planner_layers"]
+    assert quant["planner_candidate_evals"] == (
+        quant["planner_scheme_slots"] - quant["planner_pruned_before_eval"]
+    )
+    assert quant["planner_candidate_attempts"] == quant["planner_scheme_slots"]
     assert quant["planner_candidate_failures"] == 0
-    # One reference forward per layer + one forward per non-FP32 candidate.
+    # One reference forward per layer + one forward per non-FP32 candidate;
+    # the reference replaces the FP32 candidate's (trivial) slot, so the
+    # forward count still equals the candidate-eval count.
     assert quant["planner_forward_evals"] == quant["planner_candidate_evals"]
     assert quant["calibration_batches"] == 1
 
@@ -389,6 +400,81 @@ def test_census_attribution_is_deterministic(census_report: SimplificationReport
     assert [ev.rule_name for ev in again.rewrites] == [
         ev.rule_name for ev in census_report.rewrites
     ]
+
+
+# MKT-1346 (profiling slice 2a) baseline, measured pre-fusion on this exact
+# _CensusNet fixture (822 nodes before simplification): structural_attention
+# scanned 5465 nodes over 8 pass invocations -- per-scan graph sizes
+# 822 (fold), 709 (MHA), 709 (SDPA), 709 (baddbmm), 709 (eager), 709 (RMSNorm),
+# 549 (RoPE slice-writes), 549 (diagnostics); the RoPE chunk-cat recognizer
+# additionally ran an uncounted finder sweep over the 549-node graph.
+_CENSUS_STRUCTURAL_BASELINE_NODES_SCANNED = 5465
+_CENSUS_STRUCTURAL_BASELINE_INVOCATIONS = 8
+
+
+def test_census_structural_attention_scans_are_fused(
+    census_report: SimplificationReport,
+) -> None:
+    record = census_report.cost_attribution["structural_attention"]
+    # Fused (MKT-1346): fold scan (822) + shared-candidate attention scan
+    # (709, MHA+SDPA+baddbmm from one snapshot) + shared-finder idiom scan
+    # (709, eager/RMSNorm/RoPE recognizers + diagnostics from one sweep).
+    # MKT-1354 op-index gating then skips the attention scan on this census
+    # graph (zero call_module nodes, no functional SDPA, no bmm-named call)
+    # while the idiom scan stays because softmax/rsqrt triggers are present:
+    # 2240 - 709 = 1531 over 2 invocations, one skip recorded.
+    # MKT-1358 gates the fold scan on constant-closure candidate presence:
+    # this graph is fold-rich (get_attr-seeded transposes), so the fold scan
+    # and its counters are unchanged -- 1531 over 2 invocations, one skip.
+    assert record.counters["pass_invocations"] == 2
+    assert record.nodes_scanned == 1531
+    assert record.counters["scans_skipped_no_candidates"] == 1
+    # Two structural index builds: the fold gate's fresh snapshot over the
+    # 822-node graph (canonicalize and multistream both ran and invalidated
+    # the frontend snapshot), then -- after the fold ran and invalidated
+    # again -- the post-fold 709-node snapshot shared by the attention and
+    # idiom gates (the idiom gate reuses it because the skipped attention
+    # scan mutated nothing).
+    assert record.counters["op_index_builds"] == 2
+    assert record.counters["op_index_nodes_scanned"] == 1531
+    # At least 40% below the pre-fusion baseline (5465 -> 1531 is -72%).
+    assert record.nodes_scanned <= int(0.6 * _CENSUS_STRUCTURAL_BASELINE_NODES_SCANNED)
+    assert _CENSUS_STRUCTURAL_BASELINE_INVOCATIONS == 8
+    # Identity: the same structural events as the pre-fusion baseline --
+    # one fold event and 32 RMSNorm rewrites, no declines, and no
+    # diagnostics (rewritten chains go silent, exactly as before).
+    assert record.rewrites_by_rule == {
+        "compile_time_const_eval": 1,
+        "decomposed_rmsnorm_to_fused_rms_norm": 32,
+    }
+    assert census_report.after.num_nodes == 387
+
+
+def test_census_entry_scans_index_gating_counters(
+    census_report: SimplificationReport,
+) -> None:
+    # MKT-1354 on the candidate-rich census graph: every entry scan whose
+    # trigger ops exist still runs and counts exactly as before (frontend
+    # canonicalize rewrites the 16 traced transpose methods; multistream
+    # sees repeated silu buckets), with each index build counted honestly
+    # in its own counter instead of ``nodes_scanned``.  Canonicalize ran,
+    # so its rewrites invalidated the frontend snapshot and the multistream
+    # gate rebuilt the index (second build) before running its scan.
+    frontend = census_report.cost_attribution["frontend"]
+    assert frontend.nodes_scanned == 822
+    assert frontend.counters["pass_invocations"] == 1
+    assert frontend.counters["op_index_builds"] == 1
+    assert frontend.counters["op_index_nodes_scanned"] == 822
+    assert frontend.counters.get("scans_skipped_no_candidates", 0) == 0
+    assert frontend.rewrites_by_rule == {"transpose_to_function": 16}
+
+    multistream = census_report.cost_attribution["multistream"]
+    assert multistream.nodes_scanned == 822
+    assert multistream.counters["pass_invocations"] == 1
+    assert multistream.counters["op_index_builds"] == 1
+    assert multistream.counters["op_index_nodes_scanned"] == 822
+    assert multistream.counters.get("scans_skipped_no_candidates", 0) == 0
+    assert multistream.rewrite_events == 0
 
 
 class _TinyPolicy(nn.Module):

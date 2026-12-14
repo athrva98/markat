@@ -17,6 +17,7 @@ const LIMIT_SECONDS: f64 = 0.015;
 
 fn meta(shape: &[i64]) -> ClassMeta {
     ClassMeta {
+        conflict: None,
         shape: Some(shape.iter().map(|value| Dim::Int(*value)).collect()),
         dtype: Some("torch.float32".to_string()),
         is_const: false,

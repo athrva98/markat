@@ -78,10 +78,14 @@ def test_masked_attention_simplify_never_raises_estimated_cost(
     )
 
     # The fixture really exercises the reported path: chunk canonicalised to
-    # split, and the e-graph splice materialised the selections as narrows.
+    # split. MKT-1376: the split/getitem slice island triggers no rule on
+    # its own (the slice over the Linear add-class has no cheaper form), so
+    # per-island acceptance declines it instead of piggybacking on the
+    # whole-graph gate that used to splice it as narrows; the contract
+    # below (reported cost never rises) is unchanged.
     rule_names = {(event.phase, event.rule_name) for event in report.rewrites}
     assert ("canonicalize", "chunk_to_split") in rule_names
-    assert any(
+    assert not any(
         node.op == "call_function" and node.target is torch.narrow
         for node in simplified.graph.nodes
     )

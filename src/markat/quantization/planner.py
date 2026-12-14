@@ -10,7 +10,7 @@ runtime and must be measured on it; this planner never assumes a speed factor.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 from typing import Any
 
@@ -24,7 +24,11 @@ from markat.config import HardwareProfile, QuantScheme, QuantizationConfig
 from markat.cost_model import _dtype_bytes
 from markat.passes.folding import _set_submodule
 from markat.quantization.ops import (
+    _calibrated_activation_grid,
+    _chunk_rows,
+    _conv2d_spatial_extent,
     _evaluate_quantized,
+    _quant_budget,
     build_quantized_module,
     chunked_quantized_forwards,
 )
@@ -123,18 +127,27 @@ class _CandidateEval:
 
 @dataclass
 class PlannerCostStats:
-    """Exact deterministic planner work counters (MKT-1341).
+    """Exact deterministic planner work counters (MKT-1341, MKT-1347).
 
     ``layers`` is the eligible Linear/Conv2d count. ``scheme_slots`` sums the
     per-layer scheme list lengths (FP32 always included, protected layers
     restricted). ``candidate_attempts`` counts scheme-loop iterations that
-    reached build/evaluation (the static-QDQ-without-stats skip excluded).
-    ``candidate_evals`` counts candidates actually appended (FP32 included).
-    ``forward_evals`` counts module forwards started: one reference forward
-    per layer plus one quantized forward per non-FP32 candidate whose build
-    succeeded. ``candidate_failures`` counts build/evaluation exceptions.
-    ``end_to_end_measures`` counts guardrail verification rounds and
-    ``guardrail_upgrades`` the upgrades they applied.
+    reached build/evaluation: FP32 plus every scheme not removed by analytic
+    pre-forward pruning (the static-QDQ-without-stats skip excluded, as
+    before). ``candidate_evals`` counts candidates actually appended (FP32
+    included). ``forward_evals`` counts module forwards started: one
+    reference forward per layer that evaluates at least one non-FP32
+    candidate (skipped when FP32 is the sole survivor and the output shape
+    is analytic) plus one quantized forward per non-FP32 candidate whose
+    build succeeded and that was not pruned before its forward.
+    ``candidate_failures`` counts build/evaluation exceptions.
+    ``pruned_before_eval`` counts schemes removed before their forward by
+    the MKT-1347 sound pruning rules, broken down by reason in
+    ``pruned_before_eval_by_reason``; the identity
+    ``scheme_slots == candidate_evals + candidate_failures +
+    pruned_before_eval`` holds (a build returning ``None`` counts as pruned
+    unsupported). ``end_to_end_measures`` counts guardrail verification
+    rounds and ``guardrail_upgrades`` the upgrades they applied.
     """
 
     layers: int = 0
@@ -143,21 +156,34 @@ class PlannerCostStats:
     candidate_evals: int = 0
     forward_evals: int = 0
     candidate_failures: int = 0
+    pruned_before_eval: int = 0
+    pruned_before_eval_by_reason: dict[str, int] = field(default_factory=dict)
     end_to_end_measures: int = 0
     guardrail_upgrades: int = 0
 
+    def record_prune(self, reason: str) -> None:
+        """Record one scheme pruned before its forward eval (MKT-1347)."""
+        self.pruned_before_eval += 1
+        self.pruned_before_eval_by_reason[reason] = (
+            self.pruned_before_eval_by_reason.get(reason, 0) + 1
+        )
+
     def to_counters(self) -> dict[str, int]:
         """Plain ``planner_*`` counter dict for report attribution."""
-        return {
+        counters = {
             "planner_layers": self.layers,
             "planner_scheme_slots": self.scheme_slots,
             "planner_candidate_attempts": self.candidate_attempts,
             "planner_candidate_evals": self.candidate_evals,
             "planner_forward_evals": self.forward_evals,
             "planner_candidate_failures": self.candidate_failures,
+            "planner_pruned_before_eval": self.pruned_before_eval,
             "planner_end_to_end_measures": self.end_to_end_measures,
             "planner_guardrail_upgrades": self.guardrail_upgrades,
         }
+        for reason in sorted(self.pruned_before_eval_by_reason):
+            counters[f"planner_pruned_{reason}"] = self.pruned_before_eval_by_reason[reason]
+        return counters
 
 
 @dataclass
@@ -204,6 +230,348 @@ def _layer_work_flops(mod: nn.Module, x_eval: torch.Tensor, y_ref: torch.Tensor)
     )
 
 
+# MKT-1347: pre-forward pruning reasons recorded in PlannerCostStats.
+_PRUNE_NO_CALIBRATION_STATS = "no_calibration_stats"
+_PRUNE_UNSUPPORTED_SCHEME = "unsupported_scheme"
+_PRUNE_NO_BYTES_SAVED = "no_bytes_saved"
+_PRUNE_LATENCY_UNREACHABLE = "latency_unreachable"
+_PRUNE_DEGENERATE_DOMINATED = "degenerate_dominated"
+_PRUNE_STATIC_GRID_DOMINATED = "static_grid_dominated"
+_PRUNE_STATIC_GRID_OVER_BUDGET = "static_grid_over_budget"
+
+# Conservative shrink for float grid-distance lower bounds (MKT-1347 fix):
+# the distance itself is now computed to the float32-emitted set
+# {fl32(k*s)} (see ``_emitted_lattice_distance``), so the bound is exact
+# elementwise in real arithmetic. The (1 - eps) shrink is retained only
+# against float64 rounding in the distance computation itself (the f64
+# quotient y/s locating k0, and the f64 subtraction of two fp32 values),
+# which is relative ~1e-16 -- far inside this margin. It is NOT what makes
+# the bound sound: a value on the emitted set has distance exactly 0 here,
+# whereas a real-arithmetic lattice distance can be > 0 there (the
+# MKT-1347 review-round-1 adversarial case, regression-tested).
+_GRID_LB_SHRINK = 1.0 - 1e-6
+
+# Linear schemes whose output is *exactly* the reference output when the
+# layer weight is all zero or the evaluation input is all zero (finite
+# inputs/weights, round-to-nearest builds; see
+# ``_exact_zero_distortion_degenerate``): their quantized weights dequantize
+# to zero (zero weight) or are multiplied by a zero input, and their bias is
+# stored unrounded, so y_q == y_ref elementwise and distortion is exactly 0.
+_ZERO_DISTORTION_SCHEMES = frozenset(
+    {
+        QuantScheme.INT8_WEIGHT_ONLY,
+        QuantScheme.INT8_DYNAMIC,
+        QuantScheme.FP8_E4M3_QDQ,
+        QuantScheme.INT4_GROUPWISE,
+    }
+)
+
+
+def _scheme_supported_on(mod: nn.Module, scheme: QuantScheme) -> bool:
+    """Mirror ``build_quantized_module`` dispatch (MKT-1347 pre-pruning)."""
+    if isinstance(mod, nn.Linear):
+        return True
+    if isinstance(mod, nn.Conv2d):
+        return scheme in (
+            QuantScheme.FP32,
+            QuantScheme.FP16,
+            QuantScheme.BF16,
+            QuantScheme.INT8_STATIC_QDQ,
+        )
+    return False
+
+
+def _quantized_bytes_lower_bound(
+    mod: nn.Module, scheme: QuantScheme, int4_group_size: int
+) -> int | None:
+    """Lower bound on the built module's ``effective_parameter_bytes()``.
+
+    Mirrors each constructor's stored buffers in ``ops.py`` (pinned by
+    ``test_quantized_bytes_lower_bound_matches_built_modules``, which asserts
+    equality with the built modules): quantized payload bytes plus the
+    scale buffers and cloned-bias bytes the constructors register. Equality
+    holds today; as a lower bound the no-bytes-saved prune stays sound if a
+    constructor ever stores more. ``None`` when no bound is derivable
+    (unsupported combo or shape-degenerate INT4), in which case callers do
+    not prune on bytes.
+    """
+    if scheme == QuantScheme.FP32:
+        return None
+    weight_numel = mod.weight.numel()  # type: ignore[union-attr]
+    bias = mod.bias  # type: ignore[union-attr]
+    bias_orig_bytes = bias.numel() * _dtype_bytes(bias.dtype) if bias is not None else 0
+    if isinstance(mod, nn.Linear):
+        out_features = mod.out_features
+    elif isinstance(mod, nn.Conv2d):
+        out_features = mod.out_channels
+    else:
+        return None
+    if scheme in (QuantScheme.FP16, QuantScheme.BF16):
+        return weight_numel * 2 + (bias.numel() * 2 if bias is not None else 0)
+    if scheme == QuantScheme.INT8_STATIC_QDQ:
+        return weight_numel + out_features * 4 + bias_orig_bytes
+    if not isinstance(mod, nn.Linear):
+        return None
+    if scheme in (QuantScheme.INT8_WEIGHT_ONLY, QuantScheme.INT8_DYNAMIC):
+        return weight_numel + out_features * 4 + bias_orig_bytes
+    if scheme == QuantScheme.FP8_E4M3_QDQ:
+        return weight_numel + 8 + bias_orig_bytes
+    if scheme == QuantScheme.INT4_GROUPWISE:
+        if mod.in_features <= 0:
+            return None
+        group_size = min(int4_group_size, mod.in_features)
+        if group_size <= 0:
+            return None
+        num_groups = math.ceil(mod.in_features / group_size)
+        padded_in = num_groups * group_size
+        if padded_in % 2 != 0:
+            padded_in += 1
+        return (
+            mod.out_features * (padded_in // 2)
+            + mod.out_features * num_groups * 2
+            + bias_orig_bytes
+        )
+    return None
+
+
+def _analytic_output_numel(mod: nn.Module, x_eval: torch.Tensor) -> int | None:
+    """Output numel of ``mod(x_eval)`` derived from shapes alone (MKT-1347).
+
+    ``None`` when the shape is not derivable (non-4D Conv input, unknown
+    Conv padding spelling, non-positive extent); callers then fall back to
+    the reference forward for work accounting and skip latency-based
+    pruning.
+    """
+    if isinstance(mod, nn.Linear):
+        if x_eval.dim() < 1:
+            return None
+        return math.prod(x_eval.shape[:-1]) * mod.out_features
+    if isinstance(mod, nn.Conv2d):
+        if x_eval.dim() != 4:
+            return None
+
+        def _pair(v: Any) -> tuple[Any, Any]:
+            return v if isinstance(v, tuple) else (v, v)
+
+        kernel = _pair(mod.kernel_size)
+        stride = _pair(mod.stride)
+        dilation = _pair(mod.dilation)
+        padding = mod.padding
+        paddings = padding if isinstance(padding, tuple) else (padding, padding)
+        hout = _conv2d_spatial_extent(
+            x_eval.shape[2], kernel[0], stride[0], paddings[0], dilation[0]
+        )
+        wout = _conv2d_spatial_extent(
+            x_eval.shape[3], kernel[1], stride[1], paddings[1], dilation[1]
+        )
+        if hout is None or wout is None or hout <= 0 or wout <= 0:
+            return None
+        return x_eval.shape[0] * mod.out_channels * hout * wout
+    return None
+
+
+def _analytic_work_bytes(
+    mod: nn.Module, x_eval: torch.Tensor, y_numel: int
+) -> tuple[float, int]:
+    """``(_layer_work_flops, activation_bytes)`` from numels alone (MKT-1347).
+
+    Identical expressions to the reference-forward path in
+    ``_evaluate_layer_candidates``, so analytic latencies match the
+    evaluated candidates' latencies bit-for-bit given the same numels.
+    """
+    assert isinstance(mod, (nn.Linear, nn.Conv2d))
+    if isinstance(mod, nn.Linear):
+        work_flops = 2.0 * x_eval.numel() * mod.out_features
+    else:
+        work_flops = (
+            2.0 * y_numel * (mod.in_channels // mod.groups) * math.prod(mod.kernel_size)
+        )
+    activation_bytes = (x_eval.numel() + y_numel) * _dtype_bytes(mod.weight.dtype)  # type: ignore[union-attr]
+    return work_flops, activation_bytes
+
+
+def _analytic_latency_ms(
+    scheme: QuantScheme,
+    qbytes: int,
+    work_flops: float,
+    activation_bytes: int,
+    in_elems: int,
+    out_elems: int,
+    hardware: HardwareProfile,
+) -> float:
+    """Roofline latency a candidate with ``qbytes`` would be assigned."""
+    ov_flops, ov_bytes = _qdq_overhead_work(scheme, in_elems, out_elems)
+    return _roofline_latency_ms(
+        work_flops + ov_flops, qbytes + activation_bytes + ov_bytes, hardware
+    )
+
+
+def _static_output_scale(
+    stats: Any, asymmetric_activation: bool
+) -> float | None:
+    """Output Q/DQ scale the static-QDQ constructors would register.
+
+    Mirrors ``StaticINT8QDQLinear``/``StaticINT8QDQConv2d`` calibration in
+    ``ops.py`` (input grid mirrored when output stats are absent, default
+    +/-4 grid when no input stats); pinned against the built modules'
+    ``out_scale`` buffers by ``tests/test_planner_pruning.py``.
+    """
+    if stats is not None and stats.max_abs_activation > 0:
+        act_scale, _act_zp, _, _ = _calibrated_activation_grid(
+            stats.percentile_999_abs,
+            stats.max_abs_activation,
+            stats.min_activation,
+            stats.max_activation,
+            asymmetric_activation,
+            calibrated_amax=stats.calibrated_amax_activation,
+            calibrated_asym_min=stats.calibrated_asym_min_activation,
+            calibrated_asym_max=stats.calibrated_asym_max_activation,
+            calibrator=stats.calibrator,
+        )
+    else:
+        act_scale, _act_zp, _, _ = _calibrated_activation_grid(
+            4.0, 4.0, -4.0, 4.0, asymmetric_activation
+        )
+    if stats is not None and stats.out_max_abs_activation > 0:
+        out_scale, _, _, _ = _calibrated_activation_grid(
+            stats.out_percentile_999_abs,
+            stats.out_max_abs_activation,
+            stats.out_min_activation,
+            stats.out_max_activation,
+            asymmetric_activation,
+            calibrated_amax=stats.out_calibrated_amax_activation,
+            calibrated_asym_min=stats.out_calibrated_asym_min_activation,
+            calibrated_asym_max=stats.out_calibrated_asym_max_activation,
+            calibrator=stats.calibrator,
+        )
+    else:
+        out_scale = act_scale
+    # The constructors register the scale as a float32 tensor; round through
+    # float32 so the lattice here is bit-identical to the module's.
+    out_scale = float(torch.tensor(float(out_scale), dtype=torch.float32).item())
+    return out_scale if math.isfinite(out_scale) and out_scale > 0 else None
+
+
+def _emitted_lattice_distance(y: torch.Tensor, out_scale: float) -> torch.Tensor:
+    """Elementwise float64 distance from ``y`` to the emitted set ``{fl32(k*s)}``.
+
+    The static module's output fake-quantizer emits
+    ``fl32((clamp(round(z/s) + zp) - zp) * s)`` for its (unknown without a
+    forward) intermediate ``z``: an fp32 multiply of an integer-valued
+    fp32 by the fp32 scale. Parametrizing over all integers ``k`` covers
+    every zero-point shift (``k = q - zp``) and the clamp only shrinks the
+    emitted set to ``k in [qmin - zp, qmax - zp]``, so the emitted value
+    is always in ``{fl32(k*s) : k in Z}`` and
+    ``|y - y_q| >= dist(y, emitted superset)`` elementwise regardless of
+    ``z``, the zero point, or the clamp range. The nearest superset point
+    lies at ``k0 = round(y/s)`` (computed in float64) up to the neighbours
+    the fp32 rounding of ``k*s`` can shift, so the distance is the minimum
+    over ``fl32((k0 + d)*s)`` for ``d in (-1, 0, 1)``, each evaluated with
+    the same fp32 multiply the fake-quantizer emits; differences are taken
+    in float64. A value that is itself an emitted point (e.g. a bias entry
+    ``fl32(k*s)``) therefore has distance exactly 0, as the module's
+    emitted output requires.
+    """
+    y64 = y.detach().double()
+    scale32 = torch.tensor(out_scale, dtype=torch.float32, device=y.device)
+    k0 = torch.round(y64 / out_scale)
+    dist: torch.Tensor | None = None
+    for offset in (-1, 0, 1):
+        cand64 = ((k0 + offset).to(torch.float32) * scale32).double()
+        d = (y64 - cand64).abs()
+        dist = d if dist is None else torch.minimum(dist, d)
+    assert dist is not None
+    return dist
+
+
+def _static_grid_distortion_lower_bound(
+    y_ref: torch.Tensor,
+    out_scale: float,
+    scale_to_batch: float,
+    amp: float,
+    inflation: float,
+) -> float:
+    """Priced distortion lower bound for INT8-static QDQ (MKT-1347).
+
+    Every emitted static output lies in the float32-emitted set of
+    ``_emitted_lattice_distance`` (zero-point shifts and clamping only
+    shrink that set), so elementwise ``|y_ref - y_q| >= dist(y_ref,
+    emitted set)`` -- regardless of the intermediate activations a
+    forward would compute, the weight rounding (including GPTQ), or the
+    input quantization. Only applied to FP32 layers: other weight dtypes
+    round the emitted output once more (``.to(orig_dtype)`` at the module
+    boundary), off the emitted set by up to half an ulp of that dtype.
+    """
+    dist = _emitted_lattice_distance(y_ref, out_scale)
+    lb_energy = float((dist * dist).sum().item()) * _GRID_LB_SHRINK
+    return lb_energy * scale_to_batch * (amp**2) * inflation
+
+
+def _scan_block_rows(t: torch.Tensor) -> int:
+    """Dim-0 block height keeping one scan temporary in the construction budget."""
+    return _chunk_rows(
+        t.shape[0], t.numel() // t.shape[0], t.element_size(), budget=_quant_budget()
+    )
+
+
+def _chunked_all_finite(t: torch.Tensor) -> bool:
+    """``torch.isfinite(t).all()`` in bounded dim-0 blocks (MKT-1371).
+
+    An unchunked scan of a large weight materializes a full-size predicate
+    tensor (and, for ``isfinite`` on CPU float tensors, several times that
+    in retained allocator blocks), which by itself exceeded the planner's
+    peak-memory budget. Dim-0 slicing is a view on any layout, results are
+    identical, and the scan exits at the first non-finite block.
+    """
+    if t.numel() == 0:
+        return True
+    if t.dim() == 0:
+        return bool(torch.isfinite(t).all().item())
+    rows = _scan_block_rows(t)
+    return all(
+        bool(torch.isfinite(t[start : start + rows]).all().item())
+        for start in range(0, t.shape[0], rows)
+    )
+
+
+def _chunked_all_zero(t: torch.Tensor) -> bool:
+    """``(t == 0).all()`` in bounded dim-0 blocks (MKT-1371)."""
+    if t.numel() == 0:
+        return True
+    if t.dim() == 0:
+        return bool((t == 0).all().item())
+    rows = _scan_block_rows(t)
+    return all(
+        bool((t[start : start + rows] == 0).all().item())
+        for start in range(0, t.shape[0], rows)
+    )
+
+
+def _exact_zero_distortion_degenerate(mod: nn.Module, x_eval: torch.Tensor) -> bool:
+    """True when ``_ZERO_DISTORTION_SCHEMES`` emit the reference exactly.
+
+    Linear-only, finite weight/input/bias (a zero weight times a non-finite
+    input is NaN in both outputs' matmul sums, so finiteness is required):
+    an all-zero weight dequantizes to zero under every zero-distortion
+    scheme's round-to-nearest codes, and an all-zero input contributes
+    zero through any dequantized weight; both leave only the clone-exact
+    bias, identical to the reference.
+    """
+    if not isinstance(mod, nn.Linear):
+        return False
+    bias = mod.bias
+    with torch.no_grad():
+        if x_eval.numel() > 0 and not _chunked_all_finite(x_eval):
+            return False
+        if mod.weight.numel() > 0 and not _chunked_all_finite(mod.weight):
+            return False
+        if bias is not None and bias.numel() > 0 and not _chunked_all_finite(bias):
+            return False
+        x_zero = _chunked_all_zero(x_eval)
+        w_zero = _chunked_all_zero(mod.weight)
+    return x_zero or w_zero
+
+
 def _evaluate_layer_candidates(
     name: str,
     mod: nn.Module,
@@ -213,6 +581,8 @@ def _evaluate_layer_candidates(
     hardware: HardwareProfile | None = None,
     failures: list[_CandidateEvalFailure] | None = None,
     cost_stats: PlannerCostStats | None = None,
+    latency_cap_ms: float | None = None,
+    distortion_budget: float | None = None,
 ) -> tuple[int, list[_CandidateEval]]:
     """Measure byte savings and activation-aware distortion across Linear or Conv2d candidates.
 
@@ -222,6 +592,21 @@ def _evaluate_layer_candidates(
     FP32 is always evaluated first — still decide the layer (MKT-1315).
     Failures in the shared setup before the scheme loop (reference output,
     work accounting) are not candidate failures and still propagate.
+
+    MKT-1347: schemes are pruned before their forward eval only under
+    bounds that dominate them in every consumer (quality/latency knapsack
+    and the end-to-end guardrail), so selections are unchanged: the
+    no-calibration-stats and unsupported-scheme skips (never candidates),
+    no-bytes-saved (FP32 dominates: benefit 0, distortion 0, latency no
+    greater), latency-unreachable in latency mode (latency above the cap
+    and no lower than FP32's, so neither the feasible DP, its fallback,
+    nor a guardrail upgrade within slack can reach it), degenerate
+    domination (a retained scheme with provably zero distortion, no less
+    benefit and no greater latency), and -- for INT8-static, built but
+    evaluated last -- domination/over-budget via the output-grid
+    distortion lower bound against an already-measured candidate. FP32 is
+    always evaluated, and every pruned scheme's dominator stays in the
+    candidate list, so the guardrail upgrade path is preserved.
     """
     assert isinstance(mod, (nn.Linear, nn.Conv2d))
     orig_bytes = mod.weight.numel() * _dtype_bytes(mod.weight.dtype)
@@ -249,16 +634,7 @@ def _evaluate_layer_candidates(
                 device=mod.weight.device, dtype=mod.weight.dtype
             )
 
-    if cost_stats is not None:
-        cost_stats.forward_evals += 1
-    with torch.no_grad():
-        y_ref = mod(x_eval).float()
-        ref_energy = float(y_ref.pow(2).sum().item())
-        scale_to_batch = 1.0 / max(x_eval.shape[0], 1)
-
     hw = hardware if hardware is not None else HardwareProfile()
-    work_flops = _layer_work_flops(mod, x_eval, y_ref)
-    activation_bytes = (x_eval.numel() + y_ref.numel()) * _dtype_bytes(mod.weight.dtype)
 
     is_protected = is_protected_module(name, config.protected_module_patterns)
     allowed_for_layer = (
@@ -270,15 +646,203 @@ def _evaluate_layer_candidates(
     if cost_stats is not None:
         cost_stats.scheme_slots += len(schemes)
 
-    candidates: list[_CandidateEval] = []
-    for scheme in schemes:
-        # Static QDQ requires real calibration stats unless explicitly allowed without stats
-        if scheme == QuantScheme.INT8_STATIC_QDQ and stats is None:
-            continue
+    # --- MKT-1347 analytic pre-forward pruning (no forwards spent here) ---
+    pruned_schemes: set[QuantScheme] = set()
 
+    def _record_prune(scheme: QuantScheme, reason: str) -> None:
+        pruned_schemes.add(scheme)
         if cost_stats is not None:
-            cost_stats.candidate_attempts += 1
+            cost_stats.record_prune(reason)
+
+    bytes_lb: dict[QuantScheme, int] = {}
+    for scheme in schemes:
         if scheme == QuantScheme.FP32:
+            continue
+        lb = _quantized_bytes_lower_bound(mod, scheme, config.int4_group_size)
+        if lb is not None:
+            bytes_lb[scheme] = lb
+
+    y_numel_analytic = _analytic_output_numel(mod, x_eval)
+    analytic_work: float | None = None
+    analytic_activation: int | None = None
+    fp32_latency_analytic: float | None = None
+    if y_numel_analytic is not None:
+        analytic_work, analytic_activation = _analytic_work_bytes(
+            mod, x_eval, y_numel_analytic
+        )
+        fp32_latency_analytic = _analytic_latency_ms(
+            QuantScheme.FP32,
+            orig_bytes,
+            analytic_work,
+            analytic_activation,
+            x_eval.numel(),
+            y_numel_analytic,
+            hw,
+        )
+
+    def _latency_of(scheme: QuantScheme, qbytes: int) -> float:
+        assert analytic_work is not None and analytic_activation is not None
+        assert y_numel_analytic is not None
+        return _analytic_latency_ms(
+            scheme,
+            qbytes,
+            analytic_work,
+            analytic_activation,
+            x_eval.numel(),
+            y_numel_analytic,
+            hw,
+        )
+
+    for scheme in schemes:
+        if scheme == QuantScheme.FP32:
+            continue
+        # Static QDQ requires real calibration stats unless explicitly allowed
+        if scheme == QuantScheme.INT8_STATIC_QDQ and stats is None:
+            _record_prune(scheme, _PRUNE_NO_CALIBRATION_STATS)
+            continue
+        if not _scheme_supported_on(mod, scheme):
+            # build_quantized_module returns None for these (Conv2d carries
+            # no dynamic/weight-only/FP8/INT4 lowering): never a candidate.
+            _record_prune(scheme, _PRUNE_UNSUPPORTED_SCHEME)
+            continue
+        lb = bytes_lb.get(scheme)
+        if lb is not None and lb >= orig_bytes:
+            # Benefit upper bound is 0 (actual benefit is clamped at 0);
+            # FP32 dominates on benefit (tied 0), distortion (0) and latency
+            # (no greater: qbytes and overhead work are both no smaller).
+            _record_prune(scheme, _PRUNE_NO_BYTES_SAVED)
+            continue
+        if latency_cap_ms is not None and lb is not None and fp32_latency_analytic is not None:
+            lat_b = _latency_of(scheme, lb)
+            if lat_b > latency_cap_ms and lat_b >= fp32_latency_analytic:
+                _record_prune(scheme, _PRUNE_LATENCY_UNREACHABLE)
+                continue
+
+    # Degenerate domination: retained zero-distortion schemes (maximal ones,
+    # so a retained dominator always survives) prune every scheme they beat
+    # on benefit and latency, with a strictness edge in at least the
+    # dimension the operative solver tie-breaks on (quality DP: benefit or
+    # a positive/distortion-bin edge; latency DP: latency or distortion;
+    # unknown direct-call mode: at least two of benefit/latency/distortion).
+    # Distortion of a pruned scheme is >= 0 in all cases, so a
+    # zero-distortion dominator never loses distortion; equality on every
+    # dimension would let DP order pick the pruned scheme, so it is kept.
+    if (
+        isinstance(mod, nn.Linear)
+        and layer_hessian is None
+        and analytic_work is not None
+        and y_numel_analytic is not None
+    ):
+        zero_schemes = [
+            s
+            for s in schemes
+            if s in _ZERO_DISTORTION_SCHEMES and s not in pruned_schemes and s in bytes_lb
+        ]
+        if zero_schemes and _exact_zero_distortion_degenerate(mod, x_eval):
+
+            def _benefit_ub(s: QuantScheme) -> float:
+                return float(max(orig_bytes - bytes_lb[s], 0))
+
+            def _degenerate_distortion_positive(s: QuantScheme) -> bool:
+                # Exact-distortion positivity in the degenerate case: static
+                # emits Qout(bias) (grid-lattice distance of the bias), half
+                # schemes emit the half-rounded bias; zero schemes emit the
+                # reference exactly (distortion 0, never positive).
+                if y_numel_analytic == 0 or mod.bias is None:
+                    return False
+                if s == QuantScheme.INT8_STATIC_QDQ:
+                    if mod.weight.dtype is not torch.float32:
+                        return False
+                    out_scale = _static_output_scale(stats, asymmetric_activation)
+                    if out_scale is None:
+                        return False
+                    # Emitted-set distance (review round 1): a bias entry
+                    # equal to fl32(k*s) is emitted unchanged by Qout, so
+                    # its exact degenerate distortion is 0 -- a
+                    # real-arithmetic lattice distance would falsely
+                    # report it positive. dist > 0 here implies the
+                    # emitted (clamped) value differs, hence exact
+                    # distortion > 0; dist == 0 is conservative (clamped
+                    # out-of-range lattice points still report False).
+                    dist = _emitted_lattice_distance(mod.bias, out_scale)
+                    return float((dist * dist).sum().item()) > 0.0
+                if s in (QuantScheme.FP16, QuantScheme.BF16):
+                    half_dtype = (
+                        torch.float16 if s == QuantScheme.FP16 else torch.bfloat16
+                    )
+                    rounded = mod.bias.detach().to(half_dtype).float()
+                    return bool((mod.bias.detach().float() != rounded).any().item())
+                return False
+
+            def _dominates(a: QuantScheme, b: QuantScheme) -> bool:
+                if _benefit_ub(a) < _benefit_ub(b):
+                    return False
+                lat_a = _latency_of(a, bytes_lb[a])
+                lat_b = _latency_of(b, bytes_lb[b])
+                if lat_a > lat_b:
+                    return False
+                ben_gt = _benefit_ub(a) > _benefit_ub(b)
+                lat_lt = lat_a < lat_b
+                dist_pos = _degenerate_distortion_positive(b)
+                if distortion_budget is not None:
+                    strict = ben_gt or dist_pos
+                elif latency_cap_ms is not None:
+                    strict = lat_lt or dist_pos
+                else:
+                    strict = (ben_gt + lat_lt + dist_pos) >= 2
+                return bool(strict)
+
+            maximal = [
+                d
+                for d in zero_schemes
+                if not any(o != d and _dominates(o, d) for o in zero_schemes)
+            ]
+            if maximal:
+                for scheme in schemes:
+                    if (
+                        scheme == QuantScheme.FP32
+                        or scheme in pruned_schemes
+                        or scheme in zero_schemes
+                    ):
+                        continue
+                    if scheme not in bytes_lb:
+                        continue
+                    if any(_dominates(d, scheme) for d in maximal):
+                        _record_prune(scheme, _PRUNE_DEGENERATE_DOMINATED)
+                for scheme in zero_schemes:
+                    if scheme not in maximal and any(
+                        _dominates(d, scheme) for d in maximal
+                    ):
+                        _record_prune(scheme, _PRUNE_DEGENERATE_DOMINATED)
+
+    retained_schemes = [s for s in schemes if s not in pruned_schemes]
+    # Reference forward: skipped only when FP32 is the sole survivor and the
+    # output shape is analytic (work/activation accounting is shape-only).
+    # A deferred static candidate is a non-FP32 survivor, so its lower-bound
+    # path always has y_ref.
+    y_ref: torch.Tensor | None = None
+    scale_to_batch = 1.0 / max(x_eval.shape[0], 1)
+    if any(s != QuantScheme.FP32 for s in retained_schemes) or y_numel_analytic is None:
+        if cost_stats is not None:
+            cost_stats.forward_evals += 1
+        with torch.no_grad():
+            y_ref = mod(x_eval).float()
+            ref_energy = float(y_ref.pow(2).sum().item())
+            scale_to_batch = 1.0 / max(x_eval.shape[0], 1)
+        work_flops = _layer_work_flops(mod, x_eval, y_ref)
+        activation_bytes = (x_eval.numel() + y_ref.numel()) * _dtype_bytes(mod.weight.dtype)
+    else:
+        assert analytic_work is not None and analytic_activation is not None
+        work_flops = analytic_work
+        activation_bytes = analytic_activation
+        ref_energy = 0.0
+
+    candidates: list[_CandidateEval] = []
+    deferred_static = False
+    for scheme in retained_schemes:
+        if scheme == QuantScheme.FP32:
+            if cost_stats is not None:
+                cost_stats.candidate_attempts += 1
             candidates.append(
                 _CandidateEval(
                     scheme=QuantScheme.FP32,
@@ -294,7 +858,17 @@ def _evaluate_layer_candidates(
             if cost_stats is not None:
                 cost_stats.candidate_evals += 1
             continue
+        if scheme == QuantScheme.INT8_STATIC_QDQ:
+            # MKT-1347: static QDQ is built and evaluated last, after every
+            # other retained scheme has a measured candidate, so the
+            # output-grid distortion lower bound can dominate it (or prove
+            # it over the quality budget) before its forward is spent. The
+            # candidate list is restored to scheme order below.
+            deferred_static = True
+            continue
 
+        if cost_stats is not None:
+            cost_stats.candidate_attempts += 1
         try:
             qmod = build_quantized_module(
                 mod,
@@ -308,6 +882,8 @@ def _evaluate_layer_candidates(
                 gptq_act_order=config.gptq_act_order,
             )
             if qmod is None:
+                if cost_stats is not None:
+                    cost_stats.record_prune(_PRUNE_UNSUPPORTED_SCHEME)
                 continue
 
             qbytes = (
@@ -379,6 +955,182 @@ def _evaluate_layer_candidates(
         # one full quantized copy stays alive through the next construction.
         del y_q, qmod
 
+    if deferred_static:
+        scheme = QuantScheme.INT8_STATIC_QDQ
+        if cost_stats is not None:
+            cost_stats.candidate_attempts += 1
+        try:
+            qmod = build_quantized_module(
+                mod,
+                scheme,
+                int4_group_size=config.int4_group_size,
+                stats=stats,
+                asymmetric_activation=asymmetric_activation,
+                hessian=layer_hessian,
+                gptq_damp_percent=config.gptq_damp_percent,
+                gptq_block_size=config.gptq_block_size,
+                gptq_act_order=config.gptq_act_order,
+            )
+            if qmod is None:
+                if cost_stats is not None:
+                    cost_stats.record_prune(_PRUNE_UNSUPPORTED_SCHEME)
+            else:
+                qbytes = (
+                    qmod.effective_parameter_bytes()
+                    if hasattr(qmod, "effective_parameter_bytes")
+                    else orig_bytes
+                )
+                benefit_b = float(max(orig_bytes - qbytes, 0))
+                assert y_ref is not None
+                latency_b = _analytic_latency_ms(
+                    scheme,
+                    qbytes,
+                    work_flops,
+                    activation_bytes,
+                    x_eval.numel(),
+                    y_ref.numel(),
+                    hw,
+                )
+                dlb: float | None = None
+                if mod.weight.dtype is torch.float32:
+                    try:
+                        out_scale = _static_output_scale(stats, asymmetric_activation)
+                        if out_scale is not None:
+                            dlb = _static_grid_distortion_lower_bound(
+                                y_ref,
+                                out_scale,
+                                scale_to_batch,
+                                amp,
+                                _DISTORTION_INFLATION.get(scheme, 1.0),
+                            )
+                    except (RuntimeError, TypeError, ValueError, OverflowError):
+                        # A bound that cannot be computed cannot prune: fall
+                        # through to the ordinary forward evaluation below.
+                        dlb = None
+                    if dlb is not None and not math.isfinite(dlb):
+                        dlb = None
+                prune_reason: str | None = None
+                if dlb is not None and distortion_budget is not None and dlb > distortion_budget:
+                    # Quality-mode DP can never admit a candidate whose
+                    # distortion alone exceeds the total budget (its bucket
+                    # count exceeds the DP width), and the guardrail only
+                    # upgrades to strictly safer candidates, so this scheme
+                    # is unreachable in both consumers. Latency mode passes
+                    # no distortion budget (its objective ignores it).
+                    prune_reason = _PRUNE_STATIC_GRID_OVER_BUDGET
+                elif dlb is not None:
+                    # Strictness (MKT-1347): weak dominance alone is not
+                    # enough for bit-identical selections, because both
+                    # solvers break exact ties by candidate order (bucketed
+                    # DP strict-> updates; latency Pareto pruning keeps the
+                    # first state). Require a strict edge on the dimension
+                    # the operative solver breaks ties with: quality mode
+                    # (benefit, or strictly fewer distortion bins than the
+                    # lower bound -- hence than static's actual distortion);
+                    # latency mode (latency, or distortion below the bound);
+                    # unknown direct-call mode (benefit plus one of those).
+                    def _strictly_dominates(c: _CandidateEval) -> bool:
+                        if not (
+                            c.benefit_score >= benefit_b
+                            and c.latency_ms <= latency_b
+                            and c.distortion <= dlb
+                        ):
+                            return False
+                        assert dlb is not None
+                        if distortion_budget is not None:
+
+                            def _bins(d: float) -> int:
+                                return (
+                                    0
+                                    if d == 0.0
+                                    else int(
+                                        math.ceil(
+                                            (d / max(distortion_budget, 1e-18)) * 400
+                                        )
+                                    )
+                                )
+
+                            return c.benefit_score > benefit_b or _bins(
+                                c.distortion
+                            ) < _bins(dlb)
+                        if latency_cap_ms is not None:
+                            return c.latency_ms < latency_b or c.distortion < dlb
+                        return c.benefit_score > benefit_b and (
+                            c.latency_ms < latency_b or c.distortion < dlb
+                        )
+
+                    if any(_strictly_dominates(c) for c in candidates):
+                        # A measured candidate dominates static on benefit and
+                        # latency with distortion at or below static's priced
+                        # lower bound, hence at or below its actual priced
+                        # distortion, with a solver-visible strict edge:
+                        # swapping static for it never worsens (and strictly
+                        # improves the tie-broken reconstruction of) the
+                        # knapsack objective/feasibility, the latency DP, or
+                        # a guardrail upgrade (benefit loss and distortion
+                        # relief both improve), and it stays in the list.
+                        prune_reason = _PRUNE_STATIC_GRID_DOMINATED
+                if prune_reason is not None:
+                    if cost_stats is not None:
+                        cost_stats.record_prune(prune_reason)
+                else:
+                    if cost_stats is not None:
+                        cost_stats.forward_evals += 1
+                    with torch.no_grad():
+                        y_q = _evaluate_quantized(qmod, x_eval).float()
+                        err_energy = float((y_ref - y_q).pow(2).sum().item())
+
+                    if err_energy <= 1e-18:
+                        sqnr = 120.0
+                    else:
+                        sqnr = 10.0 * math.log10(max(ref_energy, 1e-12) / err_energy)
+
+                    est_global_distortion = err_energy * scale_to_batch * (amp ** 2)
+                    inflation = _DISTORTION_INFLATION.get(scheme, 1.0)
+                    if inflation != 1.0:
+                        est_global_distortion *= inflation
+                        if sqnr < 120.0:
+                            sqnr -= 10.0 * math.log10(inflation)
+                    bytes_saved = max(orig_bytes - qbytes, 0)
+                    benefit = float(bytes_saved)
+                    ov_flops, ov_bytes = _qdq_overhead_work(
+                        scheme, x_eval.numel(), y_ref.numel()
+                    )
+                    candidates.append(
+                        _CandidateEval(
+                            scheme=scheme,
+                            quantized_bytes=qbytes,
+                            benefit_score=benefit,
+                            distortion=est_global_distortion,
+                            sqnr_db=sqnr,
+                            latency_ms=_roofline_latency_ms(
+                                work_flops + ov_flops,
+                                qbytes + activation_bytes + ov_bytes,
+                                hw,
+                            ),
+                        )
+                    )
+                    if cost_stats is not None:
+                        cost_stats.candidate_evals += 1
+                    del y_q
+                del qmod
+        except (RuntimeError, TypeError, ValueError) as exc:
+            if cost_stats is not None:
+                cost_stats.candidate_failures += 1
+            if failures is not None:
+                failures.append(
+                    _CandidateEvalFailure(
+                        layer_name=name,
+                        scheme=scheme,
+                        error=f"{type(exc).__name__}: {exc}",
+                    )
+                )
+            qmod = None
+
+    # Restore scheme order: the deferred static candidate was appended last,
+    # and knapsack tie-breaking depends on candidate order.
+    scheme_order = {s: idx for idx, s in enumerate(schemes)}
+    candidates.sort(key=lambda c: scheme_order[c.scheme])
     return orig_bytes, candidates
 
 
@@ -624,6 +1376,26 @@ def run_mixed_precision_quantization(
         else (target_backend.hardware if target_backend is not None else HardwareProfile())
     )
 
+    # MKT-1347: the distortion budget depends only on reference outputs /
+    # eligible weights, so it is computed before candidate evaluation and
+    # handed to the per-layer evaluator (quality mode only) for the
+    # static-grid over-budget prune; latency mode passes its cap instead.
+    if profile is not None and profile.reference_outputs:
+        sample_ref_energy = sum(
+            float(t.float().pow(2).sum().item()) / max(t.shape[0], 1)
+            for t in profile.reference_outputs
+        ) / len(profile.reference_outputs)
+    else:
+        sample_ref_energy = sum(
+            float(m.weight.detach().float().pow(2).sum().item())  # type: ignore[union-attr]
+            for m in eligible_mods.values()
+        )
+
+    sqnr_ratio = 10.0 ** (-config.min_sqnr_db / 10.0)
+    l2_ratio = config.max_relative_l2_error ** 2
+    allowed_noise_ratio = min(sqnr_ratio, l2_ratio)
+    distortion_budget = max(sample_ref_energy * allowed_noise_ratio, 1e-12)
+
     orig_bytes_map: dict[str, int] = {}
     candidates_map: dict[str, list[_CandidateEval]] = {}
     candidate_failures: list[_CandidateEvalFailure] = []
@@ -632,6 +1404,12 @@ def run_mixed_precision_quantization(
             name, mod, config, profile, asymmetric_activation=asymmetric_act,
             hardware=resolved_hardware, failures=candidate_failures,
             cost_stats=cost_stats,
+            latency_cap_ms=(
+                float(config.max_latency_ms)
+                if latency_mode and config.max_latency_ms is not None
+                else None
+            ),
+            distortion_budget=None if latency_mode else distortion_budget,
         )
         orig_bytes_map[name] = obytes
         candidates_map[name] = cands
@@ -649,22 +1427,6 @@ def run_mixed_precision_quantization(
                 target_nodes=(failure.layer_name,),
             )
         )
-
-    if profile is not None and profile.reference_outputs:
-        sample_ref_energy = sum(
-            float(t.float().pow(2).sum().item()) / max(t.shape[0], 1)
-            for t in profile.reference_outputs
-        ) / len(profile.reference_outputs)
-    else:
-        sample_ref_energy = sum(
-            float(m.weight.detach().float().pow(2).sum().item())  # type: ignore[union-attr]
-            for m in eligible_mods.values()
-        )
-
-    sqnr_ratio = 10.0 ** (-config.min_sqnr_db / 10.0)
-    l2_ratio = config.max_relative_l2_error ** 2
-    allowed_noise_ratio = min(sqnr_ratio, l2_ratio)
-    distortion_budget = max(sample_ref_energy * allowed_noise_ratio, 1e-12)
 
     layer_names = list(eligible_mods.keys())
     if latency_mode:

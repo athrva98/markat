@@ -616,9 +616,20 @@ def _infer_placeholder_hints(
                 descriptor = lookup_op(node)
                 op_name = descriptor.name if descriptor is not None else None
                 if op_name == "transpose" and len(node.args) >= 3:
-                    d0, d1 = int(node.args[1]), int(node.args[2])
-                    req = max(d0 + 1 if d0 >= 0 else abs(d0), d1 + 1 if d1 >= 0 else abs(d1))
-                    min_rank[root_p] = max(min_rank[root_p], req)
+                    # MKT-1357: size()-arg dims are nodes, not literals, and
+                    # carry no literal rank hint -- skip them rather than
+                    # int() a Node (non-literal reshape dims decline the
+                    # same way in ``_reshape_target_dims``).
+                    d0_raw, d1_raw = node.args[1], node.args[2]
+                    if (
+                        isinstance(d0_raw, int)
+                        and not isinstance(d0_raw, bool)
+                        and isinstance(d1_raw, int)
+                        and not isinstance(d1_raw, bool)
+                    ):
+                        d0, d1 = int(d0_raw), int(d1_raw)
+                        req = max(d0 + 1 if d0 >= 0 else abs(d0), d1 + 1 if d1 >= 0 else abs(d1))
+                        min_rank[root_p] = max(min_rank[root_p], req)
                 elif op_name == "permute" and len(node.args) >= 2:
                     dims = node.args[1] if isinstance(node.args[1], (tuple, list)) else node.args[1:]
                     min_rank[root_p] = max(min_rank[root_p], len(dims))
@@ -739,6 +750,20 @@ def _promoted_binary_dtype(
     except Exception:
         return None
     return result.dtype if isinstance(result, torch.Tensor) else None
+
+
+def _sigmoid_result_dtype(dtype: torch.dtype | None) -> torch.dtype | None:
+    """True ``torch.sigmoid`` result dtype for a known input dtype (MKT-1350).
+
+    Sigmoid preserves floating-point and complex dtypes and promotes
+    integral/bool inputs to the default float; an unknown input dtype stays
+    unknown rather than inheriting a fabricated stamp.
+    """
+    if dtype is None:
+        return None
+    if dtype.is_floating_point or dtype.is_complex:
+        return dtype
+    return torch.get_default_dtype()
 
 
 def _promoted_cat_dtype(tensors: Any) -> torch.dtype | None:
@@ -915,6 +940,13 @@ def _propagate_shapes_from_seeds(
             elif op_name in ("relu", "gelu", "silu"):
                 node.meta["markat_shape"] = s0
                 _stamp_dtype(node, dt0)
+            elif op_name == "sigmoid":
+                # MKT-1350: unlike the other activations, sigmoid promotes
+                # integral inputs, so the input dtype cannot be stamped
+                # verbatim (the generic fallback would tag an int32 result
+                # as int32 and license dtype-sensitive folds on a false tag).
+                node.meta["markat_shape"] = s0
+                _stamp_dtype(node, _sigmoid_result_dtype(dt0))
             elif op_name == "unsqueeze" and s0 is not None and len(node.args) >= 2:
                 dim = node.args[1]
                 if isinstance(dim, int) and not isinstance(dim, bool):
@@ -970,10 +1002,23 @@ def _propagate_shapes_from_seeds(
                 node.meta["markat_shape"] = tuple(shape)
                 _stamp_dtype(node, dt0)
             elif op_name == "transpose" and s0 is not None and len(node.args) >= 3:
-                d0, d1 = int(node.args[1]), int(node.args[2])
+                # MKT-1357: only literal int dims swap here. A size()-arg dim
+                # is a Node whose value this pass does not resolve, so the
+                # node keeps the input-shape fallback (the reshape/view
+                # precedent in ``_reshape_output_shape``'s caller); the
+                # e-graph lift re-derives the swap from concrete metadata
+                # or declines. int() on a Node would crash propagation.
                 lst = list(s0)
-                if -len(lst) <= d0 < len(lst) and -len(lst) <= d1 < len(lst):
-                    lst[d0], lst[d1] = lst[d1], lst[d0]
+                d0_raw, d1_raw = node.args[1], node.args[2]
+                if (
+                    isinstance(d0_raw, int)
+                    and not isinstance(d0_raw, bool)
+                    and isinstance(d1_raw, int)
+                    and not isinstance(d1_raw, bool)
+                ):
+                    d0, d1 = int(d0_raw), int(d1_raw)
+                    if -len(lst) <= d0 < len(lst) and -len(lst) <= d1 < len(lst):
+                        lst[d0], lst[d1] = lst[d1], lst[d0]
                 node.meta["markat_shape"] = tuple(lst)
                 _stamp_dtype(node, dt0)
             elif op_name == "t" and s0 is not None and len(s0) == 2:
@@ -1005,6 +1050,52 @@ def _propagate_shapes_from_seeds(
                     else None
                 )
                 node.meta["markat_shape"] = reshape_shape if reshape_shape is not None else s0
+                _stamp_dtype(node, dt0)
+            elif op_name == "expand" and s0 is not None:
+                # MKT-1349: right-aligned broadcast sizes; -1 keeps the
+                # aligned extent. Non-concrete sizes keep the input shape
+                # (the symbolic fallback), matching the other branches.
+                if len(node.args) == 2 and isinstance(node.args[1], (tuple, list)):
+                    raw_sizes: tuple[Any, ...] = tuple(node.args[1])
+                elif len(node.args) >= 2:
+                    raw_sizes = tuple(node.args[1:])
+                else:
+                    raw_sizes = ()
+                if raw_sizes and all(
+                    isinstance(size, int)
+                    and not isinstance(size, bool)
+                    and size >= -1
+                    for size in raw_sizes
+                ):
+                    if len(raw_sizes) < len(s0):
+                        lead = tuple(s0[: len(s0) - len(raw_sizes)])
+                        aligned = tuple(s0[len(s0) - len(raw_sizes) :])
+                    else:
+                        lead = ()
+                        aligned = (1,) * (len(raw_sizes) - len(s0)) + tuple(s0)
+                    node.meta["markat_shape"] = lead + tuple(
+                        int(size) if int(size) != -1 else aligned[index]
+                        for index, size in enumerate(raw_sizes)
+                    )
+                else:
+                    node.meta["markat_shape"] = s0
+                _stamp_dtype(node, dt0)
+            elif op_name == "select" and s0 is not None:
+                # MKT-1353: the output shape is the input shape minus the
+                # selected axis. Only a literal-int dim in range against
+                # the propagated rank stamps; every other spelling keeps
+                # the input-shape fallback (the e-graph lowering declines
+                # non-concrete shapes regardless).
+                dim = node.args[1] if len(node.args) >= 2 else None
+                if (
+                    isinstance(dim, int)
+                    and not isinstance(dim, bool)
+                    and -len(s0) <= dim < len(s0)
+                ):
+                    axis = dim + len(s0) if dim < 0 else dim
+                    node.meta["markat_shape"] = s0[:axis] + s0[axis + 1 :]
+                else:
+                    node.meta["markat_shape"] = s0
                 _stamp_dtype(node, dt0)
             elif op_name == "cat" and s0 is not None:
                 tensors = node.args[0] if node.args and isinstance(node.args[0], (list, tuple)) else ()

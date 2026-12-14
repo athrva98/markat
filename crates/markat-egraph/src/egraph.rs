@@ -161,20 +161,90 @@ pub struct ClassMeta {
     /// when no element is nonzero and `max_abs == inf` when any element is
     /// nonfinite. Mirrors `ClassMeta.const_bounds` in `core.py`.
     pub const_bounds: Option<(f64, f64, bool)>,
+    /// Lattice conflict poison (MKT-1381): `None` while the class's
+    /// concrete dtype/shape claims are mutually consistent, else a
+    /// reason naming the first conflicting pair (for example
+    /// `"dtype conflict: torch.float32 vs torch.int64"` or
+    /// `"shape conflict: (2, 3) vs (4, 3)"`). Poison is monotone: once
+    /// set it is never cleared within a saturation. Extraction
+    /// declines only dtype conflicts; shape conflicts are recorded
+    /// for audit (see `ClassMeta.conflict` in `core.py` for the
+    /// measured rationale). Mirrors `ClassMeta.conflict` in `core.py`.
+    pub conflict: Option<String>,
+}
+
+/// Format a shape the way Python's `str(tuple)` renders it, so conflict
+/// reasons are byte-identical across engines: concrete extents print as
+/// integers, symbolic extents as quoted text, a 1-tuple gains a trailing
+/// comma, and the empty shape prints as `()`.
+fn format_shape(shape: &[Dim]) -> String {
+    let mut out = String::from("(");
+    for (index, dim) in shape.iter().enumerate() {
+        if index > 0 {
+            out.push_str(", ");
+        }
+        match dim {
+            Dim::Int(value) => out.push_str(&value.to_string()),
+            Dim::Other(text) => {
+                out.push('\'');
+                out.push_str(text);
+                out.push('\'');
+            }
+        }
+    }
+    if shape.len() == 1 {
+        out.push(',');
+    }
+    out.push(')');
+    out
+}
+
+/// Dtype join key: the `torch.`-stripped tag, mirroring
+/// `_dtype_join_key` in `core.py` so bare and prefixed spellings of the
+/// same concrete dtype join clean in both engines.
+fn dtype_join_key(tag: &str) -> &str {
+    tag.strip_prefix("torch.").unwrap_or(tag)
 }
 
 impl ClassMeta {
     /// Merge another class's metadata into this one.
     ///
-    /// Existing non-empty fields win; constantness is monotone (any constant
-    /// representation makes the whole class constant). This is the exact order
-    /// of operations of `ClassMeta.merge_from` in the reference engine.
+    /// Semilattice join (MKT-1381) over the flat dtype/shape domains
+    /// `{unknown} ∪ {concrete} ∪ {conflict}`, mirroring
+    /// `ClassMeta.merge_from` in the reference engine operation for
+    /// operation, including the check order (inherited poison, then
+    /// shape, then dtype) and the reason strings: unknown adopts
+    /// concrete, agreeing concrete values are unchanged, two different
+    /// concrete values set `conflict` (first reason wins) while the
+    /// stored value stays first-wins, and poison already carried by
+    /// either side propagates and is never cleared. Constantness is
+    /// monotone (any constant representation makes the whole class
+    /// constant).
     pub fn merge_from(&mut self, other: &ClassMeta) {
+        if self.conflict.is_none() && other.conflict.is_some() {
+            self.conflict = other.conflict.clone();
+        }
         if self.shape.is_none() && other.shape.is_some() {
             self.shape = other.shape.clone();
+        } else if self.conflict.is_none() {
+            if let (Some(shape), Some(other_shape)) = (&self.shape, &other.shape) {
+                if shape != other_shape {
+                    self.conflict = Some(format!(
+                        "shape conflict: {} vs {}",
+                        format_shape(shape),
+                        format_shape(other_shape)
+                    ));
+                }
+            }
         }
         if self.dtype.is_none() && other.dtype.is_some() {
             self.dtype = other.dtype.clone();
+        } else if self.conflict.is_none() {
+            if let (Some(dtype), Some(other_dtype)) = (&self.dtype, &other.dtype) {
+                if dtype_join_key(dtype) != dtype_join_key(other_dtype) {
+                    self.conflict = Some(format!("dtype conflict: {dtype} vs {other_dtype}"));
+                }
+            }
         }
         if other.is_const {
             self.is_const = true;

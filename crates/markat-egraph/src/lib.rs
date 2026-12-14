@@ -73,7 +73,8 @@ mod python_api {
     use crate::saturation::{saturate, saturate_step};
 
     /// Python-facing class metadata tuple: `(shape, dtype, is_const,
-    /// scalar_val, bounds_max, bounds_min_nonzero, bounds_has_zero)`.
+    /// scalar_val, bounds_max, bounds_min_nonzero, bounds_has_zero,
+    /// conflict)`.
     type PyClassMeta = (
         Option<PyObject>,
         Option<String>,
@@ -82,13 +83,15 @@ mod python_api {
         Option<f64>,
         Option<f64>,
         Option<bool>,
+        Option<String>,
     );
     /// Python-facing e-node tuple: `(op, canonical child ids, attrs)`.
     type PyNode = (String, Vec<usize>, Vec<PyObject>);
     /// Python-facing DAG-extraction result: selection, mode, exactness, cost,
     /// root bound, and the greedy fallback's cost.
     type PyDagSolution = (Vec<Option<usize>>, String, bool, f64, f64, f64);
-    /// Python-facing snapshot entry: class id, metadata, bounds, and e-nodes.
+    /// Python-facing snapshot entry: class id, metadata, bounds, conflict
+    /// poison (MKT-1381), and e-nodes.
     type PyClassSnapshot = (
         usize,
         Option<PyObject>,
@@ -98,6 +101,7 @@ mod python_api {
         Option<f64>,
         Option<f64>,
         Option<bool>,
+        Option<String>,
         Vec<PyNode>,
     );
 
@@ -212,7 +216,7 @@ mod python_api {
 
         /// Insert an e-node and return its canonical e-class id.
         #[allow(clippy::too_many_arguments)]
-        #[pyo3(signature = (op, args, attrs, shape=None, dtype=None, is_const=false, scalar_val=None, bounds_max=None, bounds_min_nonzero=None, bounds_has_zero=None))]
+        #[pyo3(signature = (op, args, attrs, shape=None, dtype=None, is_const=false, scalar_val=None, bounds_max=None, bounds_min_nonzero=None, bounds_has_zero=None, conflict=None))]
         fn add(
             &mut self,
             op: &str,
@@ -225,6 +229,7 @@ mod python_api {
             bounds_max: Option<f64>,
             bounds_min_nonzero: Option<f64>,
             bounds_has_zero: Option<bool>,
+            conflict: Option<String>,
         ) -> PyResult<usize> {
             let mut converted_attrs = Vec::new();
             for item in attrs.try_iter()? {
@@ -243,8 +248,13 @@ mod python_api {
                     is_const,
                     scalar_val,
                     const_bounds,
+                    conflict,
                 })
-            } else if dtype.is_some() || is_const || scalar_val.is_some() || const_bounds.is_some()
+            } else if dtype.is_some()
+                || is_const
+                || scalar_val.is_some()
+                || const_bounds.is_some()
+                || conflict.is_some()
             {
                 Some(ClassMeta {
                     shape: None,
@@ -252,6 +262,7 @@ mod python_api {
                     is_const,
                     scalar_val,
                     const_bounds,
+                    conflict,
                 })
             } else {
                 None
@@ -301,7 +312,7 @@ mod python_api {
         }
 
         /// Metadata of a class as `(shape, dtype, is_const, scalar_val,
-        /// bounds_max, bounds_min_nonzero, bounds_has_zero)`.
+        /// bounds_max, bounds_min_nonzero, bounds_has_zero, conflict)`.
         fn class_meta(&mut self, py: Python<'_>, cid: usize) -> PyResult<PyClassMeta> {
             self.validate_id(cid)?;
             let root = self.inner.find(cid);
@@ -325,13 +336,15 @@ mod python_api {
                 bounds_max,
                 bounds_min_nonzero,
                 bounds_has_zero,
+                meta.conflict,
             ))
         }
 
         /// Snapshot every live class in one call.
         ///
         /// Each entry is `(class, shape, dtype, is_const, scalar_val,
-        /// bounds_max, bounds_min_nonzero, bounds_has_zero, nodes)` and
+        /// bounds_max, bounds_min_nonzero, bounds_has_zero, conflict,
+        /// nodes)` and
         /// each node is `(op, canonical child ids, attrs)`. The bridge uses this
         /// to refresh its Python mirror without one FFI call per class.
         fn snapshot(&mut self, py: Python<'_>) -> PyResult<Vec<PyClassSnapshot>> {
@@ -366,6 +379,7 @@ mod python_api {
                     bounds_max,
                     bounds_min_nonzero,
                     bounds_has_zero,
+                    meta.conflict,
                     nodes,
                 ));
             }
@@ -494,7 +508,7 @@ mod python_api {
     /// (one e-node index per materialised class, `None` otherwise) together
     /// with the search provenance makes the two engines directly comparable.
     #[pyfunction]
-    #[pyo3(signature = (num_classes, node_classes, node_costs, node_children, node_refs, roots, max_exact_nodes, budget_seconds))]
+    #[pyo3(signature = (num_classes, node_classes, node_costs, node_children, node_refs, roots, max_exact_nodes, max_expansions))]
     #[allow(clippy::too_many_arguments)]
     fn extract_dag(
         py: Python<'_>,
@@ -505,7 +519,7 @@ mod python_api {
         node_refs: Vec<Vec<usize>>,
         roots: Vec<usize>,
         max_exact_nodes: usize,
-        budget_seconds: f64,
+        max_expansions: usize,
     ) -> PyResult<PyDagSolution> {
         let count = node_classes.len();
         if node_costs.len() != count || node_children.len() != count || node_refs.len() != count {
@@ -546,7 +560,7 @@ mod python_api {
         // The search never calls back into Python, so release the GIL for its
         // whole duration.
         let solution = py.allow_threads(move || {
-            crate::extract_dag::solve_island(&island, budget_seconds, max_exact_nodes)
+            crate::extract_dag::solve_island(&island, max_exact_nodes, max_expansions)
         });
         Ok((
             solution.selection,

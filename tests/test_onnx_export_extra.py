@@ -228,9 +228,11 @@ class _BF16MulStep(nn.Module):
     """Step graph containing a BF16 ``Mul`` between FP32 graph inputs/outputs.
 
     The exported inputs/outputs stay FP32 (so the generic CPU profile's graph
-    dtype audit admits the graph), but the BF16 multiply has no CPU EP kernel:
-    ORT session creation raises NOT_IMPLEMENTED, exactly the MKT-1318 repro
-    class produced by BF16 graphs admitted by a GPU target profile.
+    dtype audit admits the graph). The BF16 multiply has no CPU EP kernel;
+    under the MKT-1318 contract ORT verification skipped (default providers)
+    or raised (explicit CPU). Since MKT-1373 the exporter recomputes bf16
+    elementwise ops in FP32 on profiles declaring no bf16 matmul support, so
+    this graph now verifies on the CPU EP instead of skipping.
     """
 
     def __init__(self) -> None:
@@ -276,51 +278,52 @@ def _tiny_bundle_rollout(
     ).eval()
 
 
-def test_bundle_bf16_mul_default_verification_skips_with_recorded_reason(
+def test_bundle_bf16_mul_default_verification_executes_on_cpu(
     tmp_path: Path,
 ) -> None:
+    # MKT-1373 supersedes the MKT-1318 skip expectation for the generic CPU
+    # profile: the bf16 Mul is recomputed in FP32 at export, so the default
+    # CPU verification runs to completion with parity instead of recording
+    # an op_not_implemented skip.
     torch.manual_seed(1318)
     rollout = _tiny_bundle_rollout(_BF16MulStep())
     init = torch.randn(1, 4)
     scene_in = torch.randn(1, 4)
 
-    with pytest.warns(RuntimeWarning, match="op_not_implemented"):
-        report = export_hoisted_bundle(
-            rollout, init, [scene_in], output_dir=tmp_path / "bf16_default"
-        )
+    report = export_hoisted_bundle(
+        rollout, init, [scene_in], output_dir=tmp_path / "bf16_default"
+    )
 
-    # Artifacts are still written and checker-valid; only verification skips.
     assert report.scene_onnx_path.exists()
     assert report.step_onnx_path.exists()
     assert report.schedule_json_path.exists()
     onnx.checker.check_model(str(report.scene_onnx_path))
     onnx.checker.check_model(str(report.step_onnx_path))
-    assert report.ort_rollout_fidelity is None
-    assert report.ort_rollout_skip_reason is not None
-    assert "op_not_implemented" in report.ort_rollout_skip_reason
-    assert "NOT_IMPLEMENTED" in report.ort_rollout_skip_reason
-    assert "CPUExecutionProvider" in report.ort_rollout_skip_reason
+    assert report.ort_rollout_skip_reason is None
+    assert report.ort_rollout_fidelity is not None
+    assert report.ort_rollout_fidelity.sqnr_db > 60.0
+    assert report.ort_rollout_fidelity.cosine_similarity > 0.999999
     assert report.ort_rollout_providers == ("CPUExecutionProvider",)
+    assert report.step_export_report.num_fp32_compute_upcasts >= 1
 
 
-def test_bundle_bf16_mul_explicit_cpu_provider_raises(tmp_path: Path) -> None:
+def test_bundle_bf16_mul_explicit_cpu_provider_verifies(tmp_path: Path) -> None:
     torch.manual_seed(1318)
     rollout = _tiny_bundle_rollout(_BF16MulStep())
     out_dir = tmp_path / "bf16_explicit"
 
-    with pytest.raises(Exception, match="NOT_IMPLEMENTED"):
-        export_hoisted_bundle(
-            rollout,
-            torch.randn(1, 4),
-            [torch.randn(1, 4)],
-            output_dir=out_dir,
-            providers=["CPUExecutionProvider"],
-        )
-    # The explicit contract propagates the failure, but the artifacts and
-    # schedule written before verification remain on disk.
+    report = export_hoisted_bundle(
+        rollout,
+        torch.randn(1, 4),
+        [torch.randn(1, 4)],
+        output_dir=out_dir,
+        providers=["CPUExecutionProvider"],
+    )
     assert (out_dir / "scene_encoder.onnx").exists()
     assert (out_dir / "denoise_step.onnx").exists()
     assert (out_dir / "markat_schedule.json").exists()
+    assert report.ort_rollout_fidelity is not None
+    assert report.ort_rollout_skip_reason is None
 
 
 def test_bundle_bf16_thor_profile_default_skips_or_verifies_on_cuda(

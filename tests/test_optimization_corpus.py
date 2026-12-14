@@ -26,17 +26,22 @@ Three layers of tests:
 from __future__ import annotations
 
 import dataclasses
+import json
 import math
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
 
 import pytest
+import torch
 
+import markat
 from corpus.builders import CORPUS
 from corpus.manifests import MANIFESTS
 from corpus.runner import (
     _entry_config,
+    _entry_inputs,
+    _hoist_config,
     check_manifest,
     measure_engine_events,
     measure_full,
@@ -129,6 +134,141 @@ def test_corpus_engine_parity(name: str, engine: str) -> None:
             f"[{name} :: engine_parity] {engine} and {other} engines disagree: "
             f"{len(events)} vs {len(other_events)} events"
         )
+
+
+# ---------------------------------------------------------------------------
+# 2b. Hoisted-bundle golden for the multicam flow-step entry (MKT-1366)
+# ---------------------------------------------------------------------------
+
+
+def test_vla_flow_step_hoisted_bundle_golden(tmp_path) -> None:
+    """Bundle-level golden for ``robotics_vla_flow_step`` at production topology.
+
+    The manifest gate pins the joint simplify; this pin covers the second
+    level the field passes (fusion, eager-SDPA lowering, RoPE cat,
+    fused RMSNorm, hoist dedupe/promotion) actually ship through: the
+    exported dual-rate bundle. Every signature value below was measured
+    on the pinned session (PYTHONHASHSEED=0, this builder at seed
+    20681): boundary 9 -> 7 (identical-constant dedupe) -> 4 (3 RoPE-table
+    constants promoted to step initializers), step graph with 2 SDPA
+    nodes (one per expert block), 5 fused RMSNorm nodes (2 per block +
+    final), 4 fused-horizontal Linear calls of which 2 are the SwiGLU
+    gate/up fusions, and a step ONNX census with Gemm 2 / MatMul 14 /
+    Softmax 2 / Pow 5 (the fused RMSNorms export decomposed) and zero
+    ScatterND (no slice-write RoPE remains). Rollout parity measured
+    143.194 dB (hoist report) and 142.006 dB (bundle ORT rollout); both
+    are floored at 100 dB, a measured-margin pin in the existing style.
+    """
+    name = "robotics_vla_flow_step"
+    entry = CORPUS[name]
+    torch.manual_seed(entry.seed)
+    model = entry.build()
+    inputs = _entry_inputs(entry)
+
+    rollout, hoist_rep = markat.hoist_loop_invariant_conditioning(
+        model,
+        example_step_inputs=list(inputs),
+        varying_inputs=entry.hoist["varying"],
+        num_steps=entry.hoist["num_steps"],
+        config=_hoist_config(entry),
+    )
+    bundle = markat.export_hoisted_bundle(
+        rollout,
+        init_action=inputs[0].clone(),
+        invariant_scene_inputs=list(inputs[2:]),
+        output_dir=tmp_path / "vla_bundle",
+    )
+    schedule = json.loads(bundle.schedule_json_path.read_text(encoding="utf-8"))
+
+    step_gm = rollout.denoise_step
+    modules = dict(step_gm.named_modules())
+    fused_targets = {
+        str(node.target)
+        for node in step_gm.graph.nodes
+        if node.op == "call_module" and "fused_horizontal" in str(node.target)
+    }
+    # The SwiGLU gate/up fusion is the fused Linear whose output width is
+    # gate+up (2x one projection); the Q/K/V fusion is narrower.
+    gate_up_width = 2 * model.blocks[0].gate_proj.out_features
+    gate_up_fused = sum(
+        1
+        for target in fused_targets
+        if tuple(modules[target].weight.shape)[0] == gate_up_width
+    )
+    fused_calls = sum(
+        1
+        for node in step_gm.graph.nodes
+        if node.op == "call_module" and "fused_horizontal" in str(node.target)
+    )
+    ops = bundle.step_export_report.op_histogram
+    signature = {
+        "boundary_cache_tensors_before": hoist_rep.boundary_cache_tensors_before,
+        "boundary_cache_tensors_after": hoist_rep.boundary_cache_tensors_after,
+        "boundary_promoted_count": hoist_rep.boundary_promoted_count,
+        "boundary_dedupe_rule": (
+            hoist_rep.boundary_dedupe.rule_name
+            if hoist_rep.boundary_dedupe is not None
+            else None
+        ),
+        "schedule_scene_cache_tensors": len(schedule["scene_cache_tensors"]),
+        "schedule_scene_cache_shapes": [
+            cached["shape"] for cached in schedule["scene_cache_tensors"]
+        ],
+        "schedule_promoted_constant_tensors": len(
+            schedule.get("promoted_constant_tensors", [])
+        ),
+        "step_sdpa_nodes": sum(
+            1
+            for node in step_gm.graph.nodes
+            if "scaled_dot_product_attention" in str(getattr(node, "target", ""))
+        ),
+        "step_fused_rmsnorm_nodes": sum(
+            1
+            for node in step_gm.graph.nodes
+            if "rms_norm" in str(getattr(node, "target", ""))
+        ),
+        "step_fused_horizontal_linear_calls": fused_calls,
+        "step_gate_up_fused_modules": gate_up_fused,
+        "step_onnx_scatternd": ops.get("ScatterND", 0),
+        "step_onnx_gemm": ops.get("Gemm", 0),
+        "step_onnx_matmul": ops.get("MatMul", 0),
+        "step_onnx_softmax": ops.get("Softmax", 0),
+        "step_onnx_rmsnorm_pow_chains": ops.get("Pow", 0),
+    }
+    expected = {
+        "boundary_cache_tensors_before": 9,
+        "boundary_cache_tensors_after": 4,
+        "boundary_promoted_count": 3,
+        "boundary_dedupe_rule": "identical_constant_cut",
+        "schedule_scene_cache_tensors": 4,
+        "schedule_scene_cache_shapes": [[2, 2, 25, 8]] * 4,
+        "schedule_promoted_constant_tensors": 3,
+        "step_sdpa_nodes": 2,
+        "step_fused_rmsnorm_nodes": 5,
+        "step_fused_horizontal_linear_calls": 4,
+        "step_gate_up_fused_modules": 2,
+        "step_onnx_scatternd": 0,
+        "step_onnx_gemm": 2,
+        "step_onnx_matmul": 14,
+        "step_onnx_softmax": 2,
+        "step_onnx_rmsnorm_pow_chains": 5,
+    }
+    assert signature == expected, (
+        f"[{name} :: hoisted_bundle_golden] signature drift:\n"
+        f"expected {expected}\nmeasured {signature}"
+    )
+    assert hoist_rep.rollout_fidelity is not None
+    assert hoist_rep.rollout_fidelity.sqnr_db >= 100.0, (
+        f"[{name} :: hoisted_bundle_golden] hoist rollout SQNR "
+        f"{hoist_rep.rollout_fidelity.sqnr_db} dB < 100 dB floor "
+        f"(measured 143.194 dB on the pinned session)"
+    )
+    assert bundle.ort_rollout_fidelity is not None
+    assert bundle.ort_rollout_fidelity.sqnr_db >= 100.0, (
+        f"[{name} :: hoisted_bundle_golden] bundle ORT rollout SQNR "
+        f"{bundle.ort_rollout_fidelity.sqnr_db} dB < 100 dB floor "
+        f"(measured 142.006 dB on the pinned session)"
+    )
 
 
 # ---------------------------------------------------------------------------
