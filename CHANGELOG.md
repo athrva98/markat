@@ -31,6 +31,25 @@ All notable changes to Markat are documented here. This project follows
   finishes; it is not deregistered by this PR.
 
 ### Fixed
+- MKT-1397 (retro-review of #339, blocking): dtype poison now dominates
+  shape poison in the `ClassMeta` conflict lattice, in both e-graph
+  engines operation-for-operation. The merge checked inherited poison,
+  then shape, then dtype with first-reason-wins, so a class conflicting
+  on BOTH shape and dtype -- in one merge, in either sequential order,
+  or by inheriting a shape reason while a dtype conflict was present --
+  recorded only `shape conflict: ...`, `dtype_conflict` read False, and
+  the extraction decline for dtype-conflicted classes silently did not
+  fire (backstopped on emitted-vs-stored flips only by the MKT-1368
+  probe guard; shape-only conflicts still record without declining).
+  The merge now resolves the dtype candidate first (own dtype reason,
+  then inherited dtype reason, then a newly discovered concrete dtype
+  disagreement) and stores it over any non-dtype reason, never
+  replacing an earlier dtype reason; single-kind reason strings are
+  byte-identical to before. Numerics impact: none -- no thresholds,
+  weights, scales, or graph topology change for any graph without a
+  double-conflict class (the corpus has no dtype conflicts), and for
+  such a class the change only routes it to the existing
+  pre-lift-form decline.
 - MKT-1395: the self-hosted `smolvla-gate` CI job now runs only on trusted
   code. The job checks out the PR head and runs `pip install -e .` (build
   backend included) plus the gate script from that tree on the owner's
