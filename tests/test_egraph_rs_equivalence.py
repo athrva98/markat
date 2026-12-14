@@ -727,6 +727,74 @@ def identity_and_involution(eg: Any) -> None:
     eg.add(ENode("add", (x, zero)), ClassMeta(shape=(4, 8), dtype=torch.float32))
 
 
+@scenario(["redundant_clone", "expand_identity", "layout_canonical_permute"])
+def clone_expand_transparency(eg: Any) -> None:
+    # MKT-1349: clone folds to its operand (the lift gate is what keeps
+    # load-bearing clones out), identity expand folds, and a true-broadcast
+    # expand (new leading extent) stays. The permute/clone/permute chain
+    # then composes to the identity layout through the clone fold.
+    x = _leaf(eg, "x", (2, 3, 4))
+    p = eg.add(
+        ENode("permute", (x,), ((0, 2, 1),)),
+        ClassMeta(shape=(2, 4, 3), dtype=torch.float32),
+    )
+    c = eg.add(
+        ENode("clone", (p,), (0,)),
+        ClassMeta(shape=(2, 4, 3), dtype=torch.float32),
+    )
+    eg.add(
+        ENode("permute", (c,), ((0, 2, 1),)),
+        ClassMeta(shape=(2, 3, 4), dtype=torch.float32),
+    )
+    eg.add(
+        ENode("expand", (x,), ((2, 3, 4),)),
+        ClassMeta(shape=(2, 3, 4), dtype=torch.float32),
+    )
+    eg.add(
+        ENode("expand", (x,), ((5, 2, 3, 4),)),
+        ClassMeta(shape=(5, 2, 3, 4), dtype=torch.float32),
+    )
+    eg.add(
+        ENode("expand", (x,), ((-1, 3, 4),)),
+        ClassMeta(shape=(2, 3, 4), dtype=torch.float32),
+    )
+
+
+@scenario(
+    ["redundant_contiguous", "layout_canonical_transpose", "layout_canonical_permute"]
+)
+def select_congruence(eg: Any) -> None:
+    # MKT-1353: the select e-node itself matches no rule, but both engines
+    # hashcons it generically, so the contiguous fold below it and the
+    # double-transpose layout composition above it land identically. The
+    # permute pair around the select-rooted layout composes too.
+    x = _leaf(eg, "x", (2, 3, 4))
+    c = eg.add(
+        ENode("contiguous", (x,)),
+        ClassMeta(shape=(2, 3, 4), dtype=torch.float32),
+    )
+    s = eg.add(
+        ENode("select", (c,), (1, 2)),
+        ClassMeta(shape=(2, 4), dtype=torch.float32),
+    )
+    t = eg.add(
+        ENode("transpose", (s,), (0, 1)),
+        ClassMeta(shape=(4, 2), dtype=torch.float32),
+    )
+    eg.add(
+        ENode("transpose", (t,), (0, 1)),
+        ClassMeta(shape=(2, 4), dtype=torch.float32),
+    )
+    p = eg.add(
+        ENode("permute", (s,), ((1, 0),)),
+        ClassMeta(shape=(4, 2), dtype=torch.float32),
+    )
+    eg.add(
+        ENode("permute", (p,), ((1, 0),)),
+        ClassMeta(shape=(2, 4), dtype=torch.float32),
+    )
+
+
 @scenario(["mul_one_right", "mul_one_left", "div_one"])
 def multiplicative_identities(eg: Any) -> None:
     x = _leaf(eg, "x", (4, 8))
@@ -980,6 +1048,24 @@ def per_channel_scale_absorption_into_matmul(eg: Any) -> None:
 
 
 @scenario(["absorb_scale_into_matmul"])
+def addmm_expansion_absorb_scale_into_matmul(eg: Any) -> None:
+    # MKT-1348: an addmm(bias, mul(x, scale), w) node lifts to the canonical
+    # add(matmul(mul(x, scale), w), bias) expansion; absorption fires on the
+    # inner matmul in both engines, underneath the bias add.
+    x = _leaf(eg, "x", (4, 8))
+    scale = _scalar(eg, 2.0)
+    weight = _typed_leaf(
+        eg, "w", (8, 16), torch.float32, const=True, const_bounds=(0.5, 0.25, False)
+    )
+    bias = _typed_leaf(
+        eg, "bias", (16,), torch.float32, const=True, const_bounds=(0.5, 0.25, False)
+    )
+    scaled = eg.add(ENode("mul", (x, scale)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+    mm = eg.add(ENode("matmul", (scaled, weight)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+    eg.add(ENode("add", (mm, bias)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+
+
+@scenario(["absorb_scale_into_matmul"])
 def absorb_scale_refuses_overflowing_weight_product(eg: Any) -> None:
     # MKT-1331: scalar 1e20 times weight elements at 1e20 overflows float32
     # folded (measured finite-vs-inf eager): both engines refuse.
@@ -1120,6 +1206,54 @@ def matmul_associativity_rejects_unknown_shapes(eg: Any) -> None:
     eg.add(ENode("matmul", (inner3, z3)), ClassMeta(shape=None))
 
 
+@scenario(["matmul_assoc_right", "matmul_assoc_left"])
+def batched_matmul_associativity_both_directions(eg: Any) -> None:
+    # MKT-1352: equal batch prefixes on every operand fire in both directions.
+    x = _leaf(eg, "bx", (2, 3, 4, 8))
+    a = _leaf(eg, "ba", (2, 3, 8, 16), const=True)
+    b = _leaf(eg, "bb", (2, 3, 16, 32), const=True)
+    inner = eg.add(ENode("matmul", (x, a)), ClassMeta(shape=(2, 3, 4, 16), dtype=torch.float32))
+    eg.add(ENode("matmul", (inner, b)), ClassMeta(shape=(2, 3, 4, 32), dtype=torch.float32))
+    inner2 = eg.add(
+        ENode("matmul", (a, b)), ClassMeta(shape=(2, 3, 8, 32), dtype=torch.float32)
+    )
+    eg.add(ENode("matmul", (x, inner2)), ClassMeta(shape=(2, 3, 4, 32), dtype=torch.float32))
+
+
+@scenario(["matmul_assoc_right", "matmul_assoc_left"])
+def batched_matmul_associativity_rejects(eg: Any) -> None:
+    # Unequal (broadcastable) batch prefix on the middle operand.
+    x = _leaf(eg, "rx", (2, 3, 4, 8))
+    a = _leaf(eg, "ra", (1, 3, 8, 16), const=True)
+    b = _leaf(eg, "rb", (2, 3, 16, 32), const=True)
+    inner = eg.add(ENode("matmul", (x, a)), ClassMeta(shape=(2, 3, 4, 16), dtype=torch.float32))
+    eg.add(ENode("matmul", (inner, b)), ClassMeta(shape=(2, 3, 4, 32), dtype=torch.float32))
+    # Contraction mismatch on the second pair (left direction).
+    x2 = _leaf(eg, "lx", (2, 3, 4, 8))
+    a2 = _leaf(eg, "la", (2, 3, 8, 16), const=True)
+    b2 = _leaf(eg, "lb", (2, 3, 15, 32), const=True)
+    inner2 = eg.add(
+        ENode("matmul", (a2, b2)), ClassMeta(shape=(2, 3, 8, 32), dtype=torch.float32)
+    )
+    eg.add(ENode("matmul", (x2, inner2)), ClassMeta(shape=(2, 3, 4, 32), dtype=torch.float32))
+    # Symbolic extent is not concrete.
+    x3 = _leaf(eg, "sx3", (2, 3, 4, 8))
+    a3 = _leaf(eg, "sa3", ("B", 3, 8, 16), const=True)
+    b3 = _leaf(eg, "sb3", (2, 3, 16, 32), const=True)
+    inner3 = eg.add(
+        ENode("matmul", (x3, a3)), ClassMeta(shape=(2, 3, 4, 16), dtype=torch.float32)
+    )
+    eg.add(ENode("matmul", (inner3, b3)), ClassMeta(shape=(2, 3, 4, 32), dtype=torch.float32))
+    # Result class shape is not the reassociated shape.
+    x4 = _leaf(eg, "mx", (2, 3, 4, 8))
+    a4 = _leaf(eg, "ma", (2, 3, 8, 16), const=True)
+    b4 = _leaf(eg, "mb", (2, 3, 16, 32), const=True)
+    inner4 = eg.add(
+        ENode("matmul", (x4, a4)), ClassMeta(shape=(2, 3, 4, 16), dtype=torch.float32)
+    )
+    eg.add(ENode("matmul", (inner4, b4)), ClassMeta(shape=(2, 3, 4, 31), dtype=torch.float32))
+
+
 @scenario(["affine_matmul_collapse"])
 def affine_matmul_collapse_propagates_bias(eg: Any) -> None:
     x = _leaf(eg, "x", (4, 8))
@@ -1164,6 +1298,165 @@ def branch_merge_rejects_shape_mismatch(eg: Any) -> None:
     m1 = eg.add(ENode("matmul", (x, a)), ClassMeta(shape=(4, 16), dtype=torch.float32))
     m2 = eg.add(ENode("matmul", (x, b)), ClassMeta(shape=(4, 17), dtype=torch.float32))
     eg.add(ENode("add", (m1, m2)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+
+
+@scenario(["matmul_assoc_right"])
+def matmul_assoc_right_refuses_overflowing_const_intermediate(eg: Any) -> None:
+    # MKT-1364: Y @ Z bound 16 * 1e40 crosses float32 max; both engines refuse.
+    x = _leaf(eg, "x", (4, 8))
+    y = _typed_leaf(
+        eg, "y", (8, 16), torch.float32, const=True, const_bounds=(1e20, 1e20, False)
+    )
+    z = _typed_leaf(
+        eg, "z", (16, 32), torch.float32, const=True, const_bounds=(1e20, 1e20, False)
+    )
+    inner = eg.add(ENode("matmul", (x, y)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+    eg.add(ENode("matmul", (inner, z)), ClassMeta(shape=(4, 32), dtype=torch.float32))
+
+
+@scenario(["matmul_assoc_right"])
+def batched_matmul_assoc_right_refuses_overflowing_const_intermediate(eg: Any) -> None:
+    x = _leaf(eg, "x", (2, 3, 4, 8))
+    y = _typed_leaf(
+        eg, "y", (2, 3, 8, 16), torch.float32, const=True, const_bounds=(1e20, 1e20, False)
+    )
+    z = _typed_leaf(
+        eg, "z", (2, 3, 16, 32), torch.float32, const=True, const_bounds=(1e20, 1e20, False)
+    )
+    inner = eg.add(
+        ENode("matmul", (x, y)), ClassMeta(shape=(2, 3, 4, 16), dtype=torch.float32)
+    )
+    eg.add(ENode("matmul", (inner, z)), ClassMeta(shape=(2, 3, 4, 32), dtype=torch.float32))
+
+
+@scenario(["matmul_assoc_right"])
+def matmul_assoc_right_fires_at_max_finite_bound(eg: Any) -> None:
+    # Boundary: Y @ Z bound 16 * 2.0 * (f32 max / 32) is exactly float32 max.
+    x = _leaf(eg, "x", (4, 8))
+    y = _typed_leaf(
+        eg, "y", (8, 16), torch.float32, const=True, const_bounds=(2.0, 2.0, False)
+    )
+    z_max = 3.4028234663852886e38 / 32.0
+    z = _typed_leaf(
+        eg, "z", (16, 32), torch.float32, const=True, const_bounds=(z_max, z_max, False)
+    )
+    inner = eg.add(ENode("matmul", (x, y)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+    eg.add(ENode("matmul", (inner, z)), ClassMeta(shape=(4, 32), dtype=torch.float32))
+
+
+@scenario(["matmul_assoc_left"])
+def matmul_assoc_left_refuses_overflowing_const_intermediate(eg: Any) -> None:
+    x = _typed_leaf(
+        eg, "x", (4, 8), torch.float32, const=True, const_bounds=(1e20, 1e20, False)
+    )
+    y = _typed_leaf(
+        eg, "y", (8, 16), torch.float32, const=True, const_bounds=(1e20, 1e20, False)
+    )
+    z = _leaf(eg, "z", (16, 32))
+    inner = eg.add(ENode("matmul", (y, z)), ClassMeta(shape=(8, 32), dtype=torch.float32))
+    eg.add(ENode("matmul", (x, inner)), ClassMeta(shape=(4, 32), dtype=torch.float32))
+
+
+@scenario(["affine_matmul_collapse"])
+def affine_collapse_refuses_overflowing_weight_product(eg: Any) -> None:
+    x = _leaf(eg, "x", (4, 8))
+    a = _typed_leaf(
+        eg, "a", (8, 16), torch.float32, const=True, const_bounds=(1e20, 1e20, False)
+    )
+    b = _typed_leaf(
+        eg, "b", (16, 32), torch.float32, const=True, const_bounds=(1e20, 1e20, False)
+    )
+    bias = _typed_leaf(
+        eg, "bias", (16,), torch.float32, const=True, const_bounds=(1.0, 1.0, False)
+    )
+    inner = eg.add(ENode("matmul", (x, a)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+    affine = eg.add(ENode("add", (inner, bias)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+    eg.add(ENode("matmul", (affine, b)), ClassMeta(shape=(4, 32), dtype=torch.float32))
+
+
+@scenario(["affine_matmul_collapse"])
+def affine_collapse_refuses_overflowing_bias_product(eg: Any) -> None:
+    # Only b @ B overflows (A @ B bound is 16); the collapse still refuses.
+    x = _leaf(eg, "x", (4, 8))
+    a = _typed_leaf(
+        eg, "a", (8, 16), torch.float32, const=True, const_bounds=(1e-20, 1e-20, False)
+    )
+    b = _typed_leaf(
+        eg, "b", (16, 32), torch.float32, const=True, const_bounds=(1e20, 1e20, False)
+    )
+    bias = _typed_leaf(
+        eg, "bias", (16,), torch.float32, const=True, const_bounds=(1e20, 1e20, False)
+    )
+    inner = eg.add(ENode("matmul", (x, a)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+    affine = eg.add(ENode("add", (inner, bias)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+    eg.add(ENode("matmul", (affine, b)), ClassMeta(shape=(4, 32), dtype=torch.float32))
+
+
+@scenario(["matmul_branch_merge"])
+def branch_merge_refuses_overflowing_weight_sum(eg: Any) -> None:
+    x = _leaf(eg, "x", (4, 8))
+    a = _typed_leaf(
+        eg, "a", (8, 16), torch.float32, const=True, const_bounds=(2e38, 2e38, False)
+    )
+    b = _typed_leaf(
+        eg, "b", (8, 16), torch.float32, const=True, const_bounds=(2e38, 2e38, False)
+    )
+    m1 = eg.add(ENode("matmul", (x, a)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+    m2 = eg.add(ENode("matmul", (x, b)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+    eg.add(ENode("add", (m1, m2)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+
+
+@scenario(["affine_branch_lora_merge", "double_affine_branch_merge"])
+def affine_merges_refuse_overflowing_weight_sum(eg: Any) -> None:
+    x = _leaf(eg, "x", (4, 8))
+    a = _typed_leaf(
+        eg, "a", (8, 16), torch.float32, const=True, const_bounds=(2e38, 2e38, False)
+    )
+    b = _typed_leaf(
+        eg, "b", (8, 16), torch.float32, const=True, const_bounds=(2e38, 2e38, False)
+    )
+    bias = _typed_leaf(
+        eg, "bias", (16,), torch.float32, const=True, const_bounds=(1.0, 1.0, False)
+    )
+    m1 = eg.add(ENode("matmul", (x, a)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+    affine = eg.add(ENode("add", (m1, bias)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+    m2 = eg.add(ENode("matmul", (x, b)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+    eg.add(ENode("add", (affine, m2)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+
+
+@scenario(["double_affine_branch_merge"])
+def double_affine_refuses_overflowing_bias_sum(eg: Any) -> None:
+    x = _leaf(eg, "x", (4, 8))
+    a = _typed_leaf(
+        eg, "a", (8, 16), torch.float32, const=True, const_bounds=(0.5, 0.25, False)
+    )
+    b = _typed_leaf(
+        eg, "b", (8, 16), torch.float32, const=True, const_bounds=(0.5, 0.25, False)
+    )
+    b1 = _typed_leaf(
+        eg, "b1", (16,), torch.float32, const=True, const_bounds=(2e38, 2e38, False)
+    )
+    b2 = _typed_leaf(
+        eg, "b2", (16,), torch.float32, const=True, const_bounds=(2e38, 2e38, False)
+    )
+    m1 = eg.add(ENode("matmul", (x, a)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+    br1 = eg.add(ENode("add", (m1, b1)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+    m2 = eg.add(ENode("matmul", (x, b)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+    br2 = eg.add(ENode("add", (m2, b2)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+    eg.add(ENode("add", (br1, br2)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+
+
+@scenario(["absorb_scale_into_matmul"])
+def absorb_scale_declines_runtime_scale_with_bounded_weight(eg: Any) -> None:
+    # MKT-1364 audit pin: a runtime scale can never be absorbed into a constant
+    # weight (absorption requires both operands constant), in either engine.
+    x = _leaf(eg, "x", (4, 8))
+    scale = _leaf(eg, "scale", ())
+    weight = _typed_leaf(
+        eg, "w", (8, 16), torch.float32, const=True, const_bounds=(1e20, 1e20, False)
+    )
+    scaled = eg.add(ENode("mul", (x, scale)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+    eg.add(ENode("matmul", (scaled, weight)), ClassMeta(shape=(4, 16), dtype=torch.float32))
 
 
 @scenario(["transpose_involution"])
@@ -1250,6 +1543,343 @@ def transpose_duality_rejects_non_matrix(eg: Any) -> None:
     y = _leaf(eg, "y", (2, 8, 16))
     mm = eg.add(ENode("matmul", (x, y)), ClassMeta(shape=(2, 4, 16), dtype=torch.float32))
     eg.add(ENode("transpose", (mm,), (0, 1)), ClassMeta(shape=(4, 2, 16), dtype=torch.float32))
+
+
+@scenario(["transpose_matmul_duality"])
+def batched_transpose_matmul_duality(eg: Any) -> None:
+    # MKT-1352: last-two-axes transpose of a batched matmul, both spellings.
+    for tag, dims in (("n", (-2, -1)), ("p", (2, 3))):
+        x = _leaf(eg, f"bx{tag}", (2, 3, 4, 8))
+        y = _leaf(eg, f"by{tag}", (2, 3, 8, 16))
+        mm = eg.add(
+            ENode("matmul", (x, y)), ClassMeta(shape=(2, 3, 4, 16), dtype=torch.float32)
+        )
+        eg.add(
+            ENode("transpose", (mm,), dims),
+            ClassMeta(shape=(2, 3, 16, 4), dtype=torch.float32),
+        )
+    # Attention-style: permute K over batch/head dims, matmul, transpose scores.
+    q = _leaf(eg, "aq", (2, 3, 5, 8))
+    k = _leaf(eg, "ak", (2, 3, 5, 8))
+    kp = eg.add(
+        ENode("permute", (k,), ((0, 1, 3, 2),)),
+        ClassMeta(shape=(2, 3, 8, 5), dtype=torch.float32),
+    )
+    scores = eg.add(
+        ENode("matmul", (q, kp)), ClassMeta(shape=(2, 3, 5, 5), dtype=torch.float32)
+    )
+    eg.add(
+        ENode("transpose", (scores,), (-2, -1)),
+        ClassMeta(shape=(2, 3, 5, 5), dtype=torch.float32),
+    )
+
+
+@scenario(["transpose_matmul_duality"])
+def batched_transpose_duality_rejects(eg: Any) -> None:
+    # Wrong axes on a rank-4 result (batch dims swapped, not matrix dims).
+    x = _leaf(eg, "wx", (2, 3, 4, 8))
+    y = _leaf(eg, "wy", (2, 3, 8, 16))
+    mm = eg.add(ENode("matmul", (x, y)), ClassMeta(shape=(2, 3, 4, 16), dtype=torch.float32))
+    eg.add(
+        ENode("transpose", (mm,), (0, 1)),
+        ClassMeta(shape=(3, 2, 4, 16), dtype=torch.float32),
+    )
+    # Unequal (broadcastable) batch prefix.
+    x2 = _leaf(eg, "ux", (2, 3, 4, 8))
+    y2 = _leaf(eg, "uy", (1, 3, 8, 16))
+    mm2 = eg.add(
+        ENode("matmul", (x2, y2)), ClassMeta(shape=(2, 3, 4, 16), dtype=torch.float32)
+    )
+    eg.add(
+        ENode("transpose", (mm2,), (-2, -1)),
+        ClassMeta(shape=(2, 3, 16, 4), dtype=torch.float32),
+    )
+    # Contraction axes disagree.
+    x3 = _leaf(eg, "cx", (2, 3, 4, 8))
+    y3 = _leaf(eg, "cy", (2, 3, 7, 16))
+    mm3 = eg.add(
+        ENode("matmul", (x3, y3)), ClassMeta(shape=(2, 3, 4, 16), dtype=torch.float32)
+    )
+    eg.add(
+        ENode("transpose", (mm3,), (-2, -1)),
+        ClassMeta(shape=(2, 3, 16, 4), dtype=torch.float32),
+    )
+    # Symbolic batch extent is not concrete.
+    x4 = _leaf(eg, "sx4", ("B", 3, 4, 8))
+    y4 = _leaf(eg, "sy4", ("B", 3, 8, 16))
+    mm4 = eg.add(
+        ENode("matmul", (x4, y4)), ClassMeta(shape=("B", 3, 4, 16), dtype=torch.float32)
+    )
+    eg.add(
+        ENode("transpose", (mm4,), (-2, -1)),
+        ClassMeta(shape=("B", 3, 16, 4), dtype=torch.float32),
+    )
+    # Result class does not carry the transposed shape.
+    x5 = _leaf(eg, "rx5", (2, 3, 4, 8))
+    y5 = _leaf(eg, "ry5", (2, 3, 8, 16))
+    mm5 = eg.add(
+        ENode("matmul", (x5, y5)), ClassMeta(shape=(2, 3, 4, 16), dtype=torch.float32)
+    )
+    eg.add(
+        ENode("transpose", (mm5,), (-2, -1)),
+        ClassMeta(shape=(2, 3, 4, 16), dtype=torch.float32),
+    )
+
+
+@scenario(["permute_matmul_duality"])
+def permute_matmul_duality(eg: Any) -> None:
+    # MKT-1377: the permute spelling of transpose-of-product pushdown.
+    x = _leaf(eg, "x", (4, 8))
+    y = _leaf(eg, "y", (8, 16))
+    mm = eg.add(ENode("matmul", (x, y)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+    eg.add(
+        ENode("permute", (mm,), ((1, 0),)), ClassMeta(shape=(16, 4), dtype=torch.float32)
+    )
+    bx = _leaf(eg, "bx", (2, 3, 4, 8))
+    by = _leaf(eg, "by", (2, 3, 8, 16))
+    bmm = eg.add(ENode("matmul", (bx, by)), ClassMeta(shape=(2, 3, 4, 16), dtype=torch.float32))
+    eg.add(
+        ENode("permute", (bmm,), ((0, 1, 3, 2),)),
+        ClassMeta(shape=(2, 3, 16, 4), dtype=torch.float32),
+    )
+    # A permute of a non-matmul class never fires.
+    add = eg.add(ENode("add", (x, x)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+    eg.add(
+        ENode("permute", (add,), ((1, 0),)), ClassMeta(shape=(8, 4), dtype=torch.float32)
+    )
+
+
+@scenario(["permute_matmul_duality"])
+def permute_matmul_duality_rejects(eg: Any) -> None:
+    # Batch axes swapped, not the last two matrix axes.
+    x = _leaf(eg, "wx", (2, 3, 4, 8))
+    y = _leaf(eg, "wy", (2, 3, 8, 16))
+    mm = eg.add(ENode("matmul", (x, y)), ClassMeta(shape=(2, 3, 4, 16), dtype=torch.float32))
+    eg.add(
+        ENode("permute", (mm,), ((0, 2, 1, 3),)),
+        ClassMeta(shape=(2, 4, 3, 16), dtype=torch.float32),
+    )
+    # Negative permute dims are not the exact literal swap.
+    x2 = _leaf(eg, "nx", (4, 8))
+    y2 = _leaf(eg, "ny", (8, 16))
+    mm2 = eg.add(ENode("matmul", (x2, y2)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+    eg.add(
+        ENode("permute", (mm2,), ((-1, -2),)), ClassMeta(shape=(16, 4), dtype=torch.float32)
+    )
+    # Unequal (broadcastable) batch prefix.
+    x3 = _leaf(eg, "ux", (2, 3, 4, 8))
+    y3 = _leaf(eg, "uy", (1, 3, 8, 16))
+    mm3 = eg.add(ENode("matmul", (x3, y3)), ClassMeta(shape=(2, 3, 4, 16), dtype=torch.float32))
+    eg.add(
+        ENode("permute", (mm3,), ((0, 1, 3, 2),)),
+        ClassMeta(shape=(2, 3, 16, 4), dtype=torch.float32),
+    )
+    # Symbolic batch extent is not concrete.
+    x4 = _leaf(eg, "sx4", ("B", 4, 8))
+    y4 = _leaf(eg, "sy4", ("B", 8, 16))
+    mm4 = eg.add(
+        ENode("matmul", (x4, y4)), ClassMeta(shape=("B", 4, 16), dtype=torch.float32)
+    )
+    eg.add(
+        ENode("permute", (mm4,), ((0, 2, 1),)),
+        ClassMeta(shape=("B", 16, 4), dtype=torch.float32),
+    )
+    # Mixed operand dtypes are not proven.
+    x5 = _leaf(eg, "mx5", (4, 8))
+    y5 = _typed_leaf(eg, "my5", (8, 16), torch.float16)
+    mm5 = eg.add(ENode("matmul", (x5, y5)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+    eg.add(
+        ENode("permute", (mm5,), ((1, 0),)), ClassMeta(shape=(16, 4), dtype=torch.float32)
+    )
+    # Unknown operand dtype is not proven.
+    x6 = _typed_leaf(eg, "ux6", (4, 8), None)
+    y6 = _leaf(eg, "uy6", (8, 16))
+    mm6 = eg.add(ENode("matmul", (x6, y6)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+    eg.add(
+        ENode("permute", (mm6,), ((1, 0),)), ClassMeta(shape=(16, 4), dtype=torch.float32)
+    )
+
+
+@scenario(["matmul_transpose_assoc_right", "matmul_transpose_assoc_left"])
+def matmul_transpose_assoc_both_directions(eg: Any) -> None:
+    # Right: (X @ Y)^T @ Z -> Y^T @ (X^T @ Z)
+    x = _leaf(eg, "x", (4, 8))
+    y = _leaf(eg, "y", (8, 16))
+    z = _leaf(eg, "z", (4, 32))
+    inner = eg.add(ENode("matmul", (x, y)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+    tr = eg.add(
+        ENode("transpose", (inner,), (0, 1)), ClassMeta(shape=(16, 4), dtype=torch.float32)
+    )
+    eg.add(ENode("matmul", (tr, z)), ClassMeta(shape=(16, 32), dtype=torch.float32))
+    # Left: A @ (B @ C)^T -> (A @ C^T) @ B^T
+    a = _leaf(eg, "a", (4, 32))
+    b = _leaf(eg, "b", (8, 16))
+    c = _leaf(eg, "c", (16, 32))
+    inner2 = eg.add(ENode("matmul", (b, c)), ClassMeta(shape=(8, 32), dtype=torch.float32))
+    tr2 = eg.add(
+        ENode("transpose", (inner2,), (0, 1)), ClassMeta(shape=(32, 8), dtype=torch.float32)
+    )
+    eg.add(ENode("matmul", (a, tr2)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+
+
+@scenario(["matmul_transpose_assoc_right", "matmul_transpose_assoc_left"])
+def batched_matmul_transpose_assoc_both_directions(eg: Any) -> None:
+    x = _leaf(eg, "bx", (2, 3, 4, 8))
+    y = _leaf(eg, "by", (2, 3, 8, 16))
+    z = _leaf(eg, "bz", (2, 3, 4, 32))
+    inner = eg.add(ENode("matmul", (x, y)), ClassMeta(shape=(2, 3, 4, 16), dtype=torch.float32))
+    tr = eg.add(
+        ENode("transpose", (inner,), (-2, -1)),
+        ClassMeta(shape=(2, 3, 16, 4), dtype=torch.float32),
+    )
+    eg.add(ENode("matmul", (tr, z)), ClassMeta(shape=(2, 3, 16, 32), dtype=torch.float32))
+    a = _leaf(eg, "ba", (2, 3, 4, 32))
+    b = _leaf(eg, "bb", (2, 3, 8, 16))
+    c = _leaf(eg, "bc", (2, 3, 16, 32))
+    inner2 = eg.add(ENode("matmul", (b, c)), ClassMeta(shape=(2, 3, 8, 32), dtype=torch.float32))
+    tr2 = eg.add(
+        ENode("transpose", (inner2,), (2, 3)),
+        ClassMeta(shape=(2, 3, 32, 8), dtype=torch.float32),
+    )
+    eg.add(ENode("matmul", (a, tr2)), ClassMeta(shape=(2, 3, 4, 8), dtype=torch.float32))
+
+
+@scenario(["matmul_permute_assoc_right", "matmul_permute_assoc_left"])
+def matmul_permute_assoc_both_directions(eg: Any) -> None:
+    x = _leaf(eg, "x", (4, 8))
+    y = _leaf(eg, "y", (8, 16))
+    z = _leaf(eg, "z", (4, 32))
+    inner = eg.add(ENode("matmul", (x, y)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+    perm = eg.add(
+        ENode("permute", (inner,), ((1, 0),)), ClassMeta(shape=(16, 4), dtype=torch.float32)
+    )
+    eg.add(ENode("matmul", (perm, z)), ClassMeta(shape=(16, 32), dtype=torch.float32))
+    a = _leaf(eg, "a", (4, 32))
+    b = _leaf(eg, "b", (8, 16))
+    c = _leaf(eg, "c", (16, 32))
+    inner2 = eg.add(ENode("matmul", (b, c)), ClassMeta(shape=(8, 32), dtype=torch.float32))
+    perm2 = eg.add(
+        ENode("permute", (inner2,), ((1, 0),)), ClassMeta(shape=(32, 8), dtype=torch.float32)
+    )
+    eg.add(ENode("matmul", (a, perm2)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+    # Batched right with a two-axis batch prefix.
+    bx = _leaf(eg, "bx", (2, 3, 4, 8))
+    by = _leaf(eg, "by", (2, 3, 8, 16))
+    bz = _leaf(eg, "bz", (2, 3, 4, 32))
+    binner = eg.add(ENode("matmul", (bx, by)), ClassMeta(shape=(2, 3, 4, 16), dtype=torch.float32))
+    bperm = eg.add(
+        ENode("permute", (binner,), ((0, 1, 3, 2),)),
+        ClassMeta(shape=(2, 3, 16, 4), dtype=torch.float32),
+    )
+    eg.add(ENode("matmul", (bperm, bz)), ClassMeta(shape=(2, 3, 16, 32), dtype=torch.float32))
+
+
+@scenario(["matmul_transpose_assoc_right", "matmul_transpose_assoc_left"])
+def matmul_transpose_assoc_rejects(eg: Any) -> None:
+    # Transpose swaps batch/row axes (0,1) on a rank-3 product.
+    x = _leaf(eg, "wx", (2, 4, 8))
+    y = _leaf(eg, "wy", (2, 8, 16))
+    z = _leaf(eg, "wz", (2, 4, 32))
+    inner = eg.add(ENode("matmul", (x, y)), ClassMeta(shape=(2, 4, 16), dtype=torch.float32))
+    tr = eg.add(
+        ENode("transpose", (inner,), (0, 1)), ClassMeta(shape=(4, 2, 16), dtype=torch.float32)
+    )
+    eg.add(ENode("matmul", (tr, z)), ClassMeta(shape=(4, 2, 32), dtype=torch.float32))
+    # Unequal batch prefix on Z.
+    x2 = _leaf(eg, "ux2", (2, 4, 8))
+    y2 = _leaf(eg, "uy2", (2, 8, 16))
+    z2 = _leaf(eg, "uz2", (3, 4, 32))
+    inner2 = eg.add(ENode("matmul", (x2, y2)), ClassMeta(shape=(2, 4, 16), dtype=torch.float32))
+    tr2 = eg.add(
+        ENode("transpose", (inner2,), (1, 2)), ClassMeta(shape=(2, 16, 4), dtype=torch.float32)
+    )
+    eg.add(ENode("matmul", (tr2, z2)), ClassMeta(shape=(2, 16, 32), dtype=torch.float32))
+    # Outer contraction disagrees.
+    x3 = _leaf(eg, "cx3", (4, 8))
+    y3 = _leaf(eg, "cy3", (8, 16))
+    z3 = _leaf(eg, "cz3", (9, 32))
+    inner3 = eg.add(ENode("matmul", (x3, y3)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+    tr3 = eg.add(
+        ENode("transpose", (inner3,), (0, 1)), ClassMeta(shape=(16, 4), dtype=torch.float32)
+    )
+    eg.add(ENode("matmul", (tr3, z3)), ClassMeta(shape=(16, 32), dtype=torch.float32))
+    # Symbolic batch extent is not concrete.
+    x4 = _leaf(eg, "sx4", ("B", 4, 8))
+    y4 = _leaf(eg, "sy4", ("B", 8, 16))
+    z4 = _leaf(eg, "sz4", ("B", 4, 32))
+    inner4 = eg.add(
+        ENode("matmul", (x4, y4)), ClassMeta(shape=("B", 4, 16), dtype=torch.float32)
+    )
+    tr4 = eg.add(
+        ENode("transpose", (inner4,), (1, 2)), ClassMeta(shape=("B", 16, 4), dtype=torch.float32)
+    )
+    eg.add(ENode("matmul", (tr4, z4)), ClassMeta(shape=("B", 16, 32), dtype=torch.float32))
+    # Result class does not carry the reassociated shape.
+    x5 = _leaf(eg, "rx5", (4, 8))
+    y5 = _leaf(eg, "ry5", (8, 16))
+    z5 = _leaf(eg, "rz5", (4, 32))
+    inner5 = eg.add(ENode("matmul", (x5, y5)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+    tr5 = eg.add(
+        ENode("transpose", (inner5,), (0, 1)), ClassMeta(shape=(16, 4), dtype=torch.float32)
+    )
+    eg.add(ENode("matmul", (tr5, z5)), ClassMeta(shape=(16, 31), dtype=torch.float32))
+    # Mixed operand dtype is not proven (left direction).
+    a6 = _leaf(eg, "ma6", (4, 32))
+    b6 = _leaf(eg, "mb6", (8, 16))
+    c6 = _typed_leaf(eg, "mc6", (16, 32), torch.float16)
+    inner6 = eg.add(ENode("matmul", (b6, c6)), ClassMeta(shape=(8, 32), dtype=torch.float32))
+    tr6 = eg.add(
+        ENode("transpose", (inner6,), (0, 1)), ClassMeta(shape=(32, 8), dtype=torch.float32)
+    )
+    eg.add(ENode("matmul", (a6, tr6)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+
+
+@scenario(["matmul_transpose_assoc_right"])
+def matmul_transpose_assoc_right_refuses_overflowing_intermediate(eg: Any) -> None:
+    # MKT-1364 guard on the synthesized X^T @ Z intermediate: bound crosses f32 max.
+    x = _typed_leaf(
+        eg, "x", (4, 8), torch.float32, const=True, const_bounds=(1e20, 1e20, False)
+    )
+    y = _leaf(eg, "y", (8, 16))
+    z = _typed_leaf(
+        eg, "z", (4, 32), torch.float32, const=True, const_bounds=(1e20, 1e20, False)
+    )
+    inner = eg.add(ENode("matmul", (x, y)), ClassMeta(shape=(4, 16), dtype=torch.float32))
+    tr = eg.add(
+        ENode("transpose", (inner,), (0, 1)), ClassMeta(shape=(16, 4), dtype=torch.float32)
+    )
+    eg.add(ENode("matmul", (tr, z)), ClassMeta(shape=(16, 32), dtype=torch.float32))
+
+
+@scenario(["matmul_transpose_assoc_left"])
+def matmul_transpose_assoc_left_refuses_subnormal_intermediate(eg: Any) -> None:
+    # Whole X @ Z^T bound lies below the float32 smallest normal: refuse.
+    x = _typed_leaf(
+        eg, "x", (4, 32), torch.float32, const=True, const_bounds=(1e-20, 1e-20, False)
+    )
+    y = _leaf(eg, "y", (8, 16))
+    z = _typed_leaf(
+        eg, "z", (16, 32), torch.float32, const=True, const_bounds=(1e-20, 1e-20, False)
+    )
+    inner = eg.add(ENode("matmul", (y, z)), ClassMeta(shape=(8, 32), dtype=torch.float32))
+    tr = eg.add(
+        ENode("transpose", (inner,), (0, 1)), ClassMeta(shape=(32, 8), dtype=torch.float32)
+    )
+    eg.add(ENode("matmul", (x, tr)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+
+
+@scenario(["matmul_permute_assoc_right", "matmul_permute_assoc_left"])
+def matmul_permute_assoc_rejects(eg: Any) -> None:
+    # Permute swaps batch/head axes, not the last two matrix axes.
+    x = _leaf(eg, "px", (2, 3, 4, 8))
+    y = _leaf(eg, "py", (2, 3, 8, 16))
+    z = _leaf(eg, "pz", (2, 3, 4, 32))
+    inner = eg.add(ENode("matmul", (x, y)), ClassMeta(shape=(2, 3, 4, 16), dtype=torch.float32))
+    perm = eg.add(
+        ENode("permute", (inner,), ((0, 2, 1, 3),)),
+        ClassMeta(shape=(2, 4, 3, 16), dtype=torch.float32),
+    )
+    eg.add(ENode("matmul", (perm, z)), ClassMeta(shape=(2, 4, 3, 32), dtype=torch.float32))
 
 
 @scenario(["add_const_assoc"])
@@ -1918,7 +2548,7 @@ def test_extract_best_is_engine_equivalent() -> None:
     for name in ENGINE_NAMES:
         eg = _engine(name)
         root = _build(eg)
-        best = eg.extract_best(cost, budget_seconds=1.0)
+        best = eg.extract_best(cost)
         selections[name] = (best[eg.find(root)][0], best[eg.find(root)][1].op)
     reference = selections["python"]
     for name, value in selections.items():
@@ -1986,6 +2616,68 @@ def test_end_to_end_pass_runner_is_engine_equivalent(monkeypatch: pytest.MonkeyP
     }
     reference_structure, reference_summaries, reference_output = results["python"]
     for name, (structure, summaries, output) in results.items():
+        assert structure == reference_structure, name
+        assert summaries == reference_summaries, name
+        assert torch.allclose(output, reference_output, atol=1e-6), name
+
+
+def _run_addmm_integration(
+    monkeypatch: pytest.MonkeyPatch, engine_name: str
+):
+    # MKT-1348: the addmm lift lives in the pass runner, so both engines
+    # receive the identical expanded e-graph; this runs the decomposed
+    # spelling end to end on each engine and compares structure, rule
+    # summaries, and values.
+    monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
+    monkeypatch.setenv("MARKAT_EGRAPH", "python" if engine_name == "python" else "rust")
+    torch.manual_seed(1348)
+    root = nn.Module()
+    root.register_buffer("w", torch.randn(16, 8))
+    root.register_buffer("b", torch.randn(16))
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    scaled = graph.call_function(torch.ops.aten.mul.Tensor, (x, 2.0))
+    wt = graph.call_function(
+        torch.ops.aten.permute.default, (graph.get_attr("w"), (1, 0))
+    )
+    out = graph.call_function(
+        torch.ops.aten.addmm.default, (graph.get_attr("b"), scaled, wt)
+    )
+    graph.output(out)
+    gm = fx.GraphModule(root, graph)
+    sample = torch.randn(4, 8)
+    with torch.no_grad():
+        reference = gm(sample)
+    events = run_egraph_simplification(
+        gm,
+        config=AlgebraicConfig(enabled=True),
+        hardware=HardwareProfile(),
+        example_inputs=(sample,),
+    )
+    with torch.no_grad():
+        output = gm(sample)
+    structure = [
+        (node.op, getattr(node.target, "__name__", str(node.target)), len(node.args))
+        for node in gm.graph.nodes
+    ]
+    summaries = [
+        (event.rule_name, event.nodes_before, event.nodes_after) for event in events
+    ]
+    return structure, summaries, reference, output
+
+
+def test_addmm_pass_runner_is_engine_equivalent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    results = {
+        name: _run_addmm_integration(monkeypatch, name) for name in ENGINE_NAMES
+    }
+    reference_structure, reference_summaries, reference_values, reference_output = (
+        results["python"]
+    )
+    assert reference_summaries and "absorb_scale_into_matmul" in reference_summaries[0][0]
+    assert torch.allclose(reference_output, reference_values, atol=1e-6)
+    for name, (structure, summaries, _values, output) in results.items():
         assert structure == reference_structure, name
         assert summaries == reference_summaries, name
         assert torch.allclose(output, reference_output, atol=1e-6), name
@@ -2359,6 +3051,64 @@ def test_pass_runner_signed_zero_both_engines(
             op_name,
         )
         assert (op_name in arith) is kept, (name, op_name, arith)
+
+
+class _SizeArgReshapeEquivModel(nn.Module):
+    """MKT-1351: ``size()``-arg reshape chain ending in a Linear."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.lin = nn.Linear(12, 12)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        a = x.reshape(x.size(0), -1)
+        b = a.view(a.size(0), a.size(1), 1)
+        c = b.reshape(b.size(0), -1)
+        d = torch.reshape(c, (c.size(0), -1))
+        e = d.view((d.size(0), d.size(-1)))
+        f = e.reshape(e.size(-2), e.size(-1))
+        return self.lin(f)
+
+
+def test_size_arg_reshape_lift_equivalent_both_engines(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both engines lift the size()-arg reshapes from concrete metadata and
+    collapse the chain to the same literal reshape; outputs are exact."""
+    torch.manual_seed(1351)
+    model = _SizeArgReshapeEquivModel().eval()
+    sample = torch.randn(2, 3, 4)
+    with torch.no_grad():
+        reference = model(sample)
+    emitted_shapes: dict[str, list[tuple[int, ...]]] = {}
+    for name in ENGINE_NAMES:
+        monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
+        monkeypatch.setenv("MARKAT_EGRAPH", "python" if name == "python" else "rust")
+        gm = fx.symbolic_trace(model)
+        events = run_egraph_simplification(
+            gm,
+            config=AlgebraicConfig(enabled=True),
+            hardware=HardwareProfile(),
+            example_inputs=(sample,),
+        )
+        assert events, name
+        assert "reshape_collapse" in events[0].rule_name, (name, events[0].rule_name)
+        with torch.no_grad():
+            output = gm(sample)
+        assert torch.equal(output, reference), name
+        assert not any(
+            node.op == "call_method" and node.target == "size"
+            for node in gm.graph.nodes
+        ), name
+        emitted_shapes[name] = sorted(
+            tuple(node.args[1])
+            for node in gm.graph.nodes
+            if node.op == "call_function"
+            and getattr(node.target, "__name__", "") == "reshape"
+            and isinstance(node.args[1], tuple)
+        )
+    assert len({tuple(v) for v in emitted_shapes.values()}) == 1, emitted_shapes
+    assert all(emitted_shapes[name] for name in ENGINE_NAMES), emitted_shapes
 
 
 def test_environment_selects_python_engine(monkeypatch: pytest.MonkeyPatch) -> None:

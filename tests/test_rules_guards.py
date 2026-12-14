@@ -272,3 +272,114 @@ def test_transpose_matmul_duality_skips_non_transpose_and_bad_axes() -> None:
     eg.merge(outer, noise)
 
     assert _apply(eg, "transpose_matmul_duality") == []
+
+
+def test_batched_duality_rejects_wrong_axes_batch_and_contraction() -> None:
+    """MKT-1352: the batched tier requires the last-two axes, exactly equal
+    batch prefixes, a matching contraction axis, concrete shapes, and the
+    exact transposed result shape; every deviation declines."""
+
+    def _graph(x_shape, y_shape, out_shape, mm_shape, dims):
+        eg = EGraph()
+        x = _leaf(eg, "x", x_shape)
+        y = _leaf(eg, "y", y_shape)
+        mm = eg.add(ENode("matmul", (x, y)), ClassMeta(shape=mm_shape, dtype=torch.float32))
+        eg.add(ENode("transpose", (mm,), dims), ClassMeta(shape=out_shape, dtype=torch.float32))
+        return eg
+
+    # Wrong axes on a rank-4 result: (0, 1) swaps batch dims, not matrix dims.
+    eg = _graph((2, 3, 4, 8), (2, 3, 8, 16), (3, 2, 4, 16), (2, 3, 4, 16), (0, 1))
+    assert _apply(eg, "transpose_matmul_duality") == []
+
+    # Broadcastable but unequal batch prefixes decline (equal-batch guard).
+    eg = _graph((2, 3, 4, 8), (1, 3, 8, 16), (2, 3, 16, 4), (2, 3, 4, 16), (-2, -1))
+    assert _apply(eg, "transpose_matmul_duality") == []
+
+    # Contraction axes disagree.
+    eg = _graph((2, 3, 4, 8), (2, 3, 7, 16), (2, 3, 16, 4), (2, 3, 4, 16), (-2, -1))
+    assert _apply(eg, "transpose_matmul_duality") == []
+
+    # Symbolic batch extents are not concrete.
+    eg = _graph(("B", 3, 4, 8), ("B", 3, 8, 16), ("B", 3, 16, 4), ("B", 3, 4, 16), (-2, -1))
+    assert _apply(eg, "transpose_matmul_duality") == []
+
+    # Result class does not carry the transposed shape.
+    eg = _graph((2, 3, 4, 8), (2, 3, 8, 16), (2, 3, 4, 16), (2, 3, 4, 16), (-2, -1))
+    assert _apply(eg, "transpose_matmul_duality") == []
+
+    # Bool / non-int axes decline instead of being read as extents.
+    eg = _graph((2, 3, 4, 8), (2, 3, 8, 16), (2, 3, 16, 4), (2, 3, 4, 16), (True, 3))
+    assert _apply(eg, "transpose_matmul_duality") == []
+    eg = _graph((2, 3, 4, 8), (2, 3, 8, 16), (2, 3, 16, 4), (2, 3, 4, 16), ("a", 3))
+    assert _apply(eg, "transpose_matmul_duality") == []
+
+    # Rank-1 operand: there are no last-two matrix axes to swap.
+    eg = _graph((8,), (8, 16), (16,), (16,), (0, 0))
+    assert _apply(eg, "transpose_matmul_duality") == []
+
+
+def test_batched_matmul_assoc_rejects_unequal_batch_and_bad_shapes() -> None:
+    """MKT-1352: batched assoc requires equal batch prefixes, both
+    contractions matching, concrete shapes, and the exact result shape."""
+
+    def _right(x_shape, a_shape, b_shape, out_shape):
+        eg = EGraph()
+        x = _leaf(eg, "x", x_shape)
+        a = _leaf(eg, "a", a_shape, const=True)
+        b = _leaf(eg, "b", b_shape, const=True)
+        inner = eg.add(
+            ENode("matmul", (x, a)), ClassMeta(shape=out_shape, dtype=torch.float32)
+        )
+        eg.add(ENode("matmul", (inner, b)), ClassMeta(shape=out_shape, dtype=torch.float32))
+        return eg
+
+    # Unequal (broadcastable) batch prefix on the middle operand.
+    eg = _right((2, 3, 4, 8), (1, 3, 8, 16), (2, 3, 16, 32), (2, 3, 4, 32))
+    assert _apply(eg, "matmul_assoc_right") == []
+
+    # First contraction disagrees.
+    eg = _right((2, 3, 4, 8), (2, 3, 7, 16), (2, 3, 16, 32), (2, 3, 4, 32))
+    assert _apply(eg, "matmul_assoc_right") == []
+
+    # Second contraction disagrees.
+    eg = _right((2, 3, 4, 8), (2, 3, 8, 16), (2, 3, 15, 32), (2, 3, 4, 32))
+    assert _apply(eg, "matmul_assoc_right") == []
+
+    # Symbolic batch extent is not concrete.
+    eg = _right((2, 3, 4, 8), ("B", 3, 8, 16), (2, 3, 16, 32), (2, 3, 4, 32))
+    assert _apply(eg, "matmul_assoc_right") == []
+
+    # Result class shape is not the reassociated shape.
+    eg = _right((2, 3, 4, 8), (2, 3, 8, 16), (2, 3, 16, 32), (2, 3, 4, 31))
+    assert _apply(eg, "matmul_assoc_right") == []
+
+    # Rank-1 right operand has no contraction axis pair for the batched tier.
+    eg = _right((2, 3, 4, 8), (2, 3, 8, 16), (16,), (2, 3, 4, 16))
+    assert _apply(eg, "matmul_assoc_right") == []
+
+    def _left(x_shape, a_shape, b_shape, out_shape):
+        eg = EGraph()
+        x = _leaf(eg, "x", x_shape)
+        a = _leaf(eg, "a", a_shape, const=True)
+        b = _leaf(eg, "b", b_shape, const=True)
+        inner = eg.add(
+            ENode("matmul", (a, b)), ClassMeta(shape=out_shape, dtype=torch.float32)
+        )
+        eg.add(ENode("matmul", (x, inner)), ClassMeta(shape=out_shape, dtype=torch.float32))
+        return eg
+
+    # Left direction: unequal batch prefix declines.
+    eg = _left((2, 3, 4, 8), (2, 1, 8, 16), (2, 3, 16, 32), (2, 3, 4, 32))
+    assert _apply(eg, "matmul_assoc_left") == []
+
+    # Left direction: symbolic extent declines.
+    eg = _left((2, 3, 4, 8), (2, 3, 8, 16), (2, 3, 16, "N"), (2, 3, 4, 32))
+    assert _apply(eg, "matmul_assoc_left") == []
+
+    # Left direction: result shape mismatch declines.
+    eg = _left((2, 3, 4, 8), (2, 3, 8, 16), (2, 3, 16, 32), (2, 3, 5, 32))
+    assert _apply(eg, "matmul_assoc_left") == []
+
+    # Left direction: rank-1 right operand declines.
+    eg = _left((2, 3, 4, 8), (2, 3, 8, 16), (16,), (2, 3, 4, 16))
+    assert _apply(eg, "matmul_assoc_left") == []

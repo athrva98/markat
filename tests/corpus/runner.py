@@ -14,7 +14,7 @@ the original PyTorch model. The measurement feeds the pinned manifest in
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import itertools
 import math
 import operator
@@ -329,6 +329,17 @@ def _graph_properties(entry: CorpusEntry, gm: Any) -> dict[str, Any]:
         ]
         baseline = entry.baseline_linear_calls
         return {"linear_call_nodes": len(linear_calls), "baseline_linear_calls": baseline}
+    if entry.name == "robotics_vla_flow_step":
+        # Absolute after-graph signature (nodes / call ops); the deltas
+        # against the baseline graph are pinned separately by the
+        # manifest's node/flops/byte deltas.
+        nodes = list(gm.graph.nodes)
+        return {
+            "num_nodes_after": len(nodes),
+            "num_call_ops_after": sum(
+                1 for node in nodes if node.op in ("call_module", "call_function", "call_method")
+            ),
+        }
     return {}
 
 
@@ -596,6 +607,21 @@ def _corner_inputs(
     return tuple(corner)
 
 
+def _hoist_config(entry: CorpusEntry) -> Any:
+    """FP32 hoist config for an entry, honouring an optional frontend override.
+
+    The export frontend keeps buffer-derived constant computations (RoPE
+    tables) as graph cuts instead of eager-tracer folding them into the
+    step side, which is the ingestion path under which boundary
+    dedupe/promotion fires -- the multicam flow-step entry pins it.
+    """
+    config = fp32_config()
+    frontend = entry.hoist.get("frontend") if entry.hoist else None
+    if frontend is not None:
+        config = replace(config, frontend=frontend)
+    return config
+
+
 def _run_hoist(entry: CorpusEntry, model: nn.Module, inputs: tuple[torch.Tensor, ...]) -> dict[str, Any]:
     from markat.robotics.loop_hoister import hoist_loop_invariant_conditioning
 
@@ -604,7 +630,7 @@ def _run_hoist(entry: CorpusEntry, model: nn.Module, inputs: tuple[torch.Tensor,
         example_step_inputs=list(inputs),
         varying_inputs=entry.hoist["varying"],
         num_steps=entry.hoist["num_steps"],
-        config=fp32_config(),
+        config=_hoist_config(entry),
     )
     return {
         "num_steps": report.num_steps,
@@ -613,6 +639,17 @@ def _run_hoist(entry: CorpusEntry, model: nn.Module, inputs: tuple[torch.Tensor,
         "step_call_ops": report.step_call_ops,
         "rollout_sqnr_db": (
             round(report.rollout_fidelity.sqnr_db, 3) if report.rollout_fidelity else None
+        ),
+        "boundary_cache_tensors_before": report.boundary_cache_tensors_before,
+        "boundary_cache_tensors_after": report.boundary_cache_tensors_after,
+        "boundary_promoted_count": report.boundary_promoted_count,
+        "boundary_dedupe_rule": (
+            report.boundary_dedupe.rule_name if report.boundary_dedupe is not None else None
+        ),
+        "boundary_promotion_rule": (
+            report.boundary_promotion.rule_name
+            if report.boundary_promotion is not None
+            else None
         ),
     }
 

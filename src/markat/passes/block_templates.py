@@ -71,9 +71,13 @@ from markat.cost_model import extract_node_shape_dtype
 from markat.diagnostics.provenance import ALLOCATOR_META, next_rewrite_key
 from markat.egraph.pass_runner import (
     _cleanup_unused_submodules_and_buffers,
+    _is_whole_block_node,
+    _layer_norm_spelling,
+    _sdpa_spelling,
     resynthesize_linear_modules,
     run_egraph_simplification,
 )
+from markat.ir.ops_registry import lookup_op
 from markat.report import RewriteEvent
 
 __all__ = [
@@ -990,6 +994,54 @@ def _build_recipe(
     step_index: dict[fx.Node, int] = {}
     unsupported = False
 
+    def _ref_key(ref: Any) -> Any:
+        """Hashable identity key for one encoded operand reference.
+
+        Recipe references are unhashable dataclasses keyed by node identity
+        in the recipe lists; within one ``_build_recipe`` call every entity
+        stays alive, so ``id`` is a sound identity key for signatures."""
+        if isinstance(ref, _LeafRef):
+            return ("leaf", ref.kind, id(ref.entity))
+        # Signature operands are spelling-validated tensor nodes, which
+        # encode only to leaves or steps -- never to a scalar reference.
+        return ("op", ref.index)
+
+    def _whole_block_signature(value: fx.Node) -> Any:
+        """Canonical (descriptor, encoded operands, attrs) of a whole-block
+        call, spelling-independent (MKT-1391): both the aten and functional
+        spellings canonicalise through the lift's own spelling helpers, so
+        an emitted ``F.scaled_dot_product_attention`` step signatures equal
+        to its aten original when (and only when) every operand encodes to
+        the same leaf and the attrs match exactly."""
+        # Callers gate on ``_is_whole_block_node``, so the descriptor is
+        # one of the two whole-block names and never ``None`` here.
+        descriptor = lookup_op(value)
+        assert descriptor is not None
+        if descriptor.name == "scaled_dot_product_attention":
+            spelling = _sdpa_spelling(value)
+            if spelling is None or len(value.args) < 3:
+                return None
+            mask_node, sdpa_attrs = spelling
+            return (
+                "sdpa",
+                _ref_key(build(value.args[0])),
+                _ref_key(build(value.args[1])),
+                _ref_key(build(value.args[2])),
+                _ref_key(build(mask_node)) if mask_node is not None else None,
+                sdpa_attrs,
+            )
+        spelling = _layer_norm_spelling(value)
+        if spelling is None:
+            return None
+        x_node, w_node, b_node, ln_attrs = spelling
+        return (
+            "layer_norm",
+            _ref_key(build(x_node)),
+            _ref_key(build(w_node)) if w_node is not None else None,
+            _ref_key(build(b_node)) if b_node is not None else None,
+            ln_attrs,
+        )
+
     def build(value: Any) -> Any:
         nonlocal unsupported
         if isinstance(value, fx.Node):
@@ -1014,6 +1066,37 @@ def _build_recipe(
                 return _ScalarRef(None)
             if value in step_index:
                 return _OpRef(step_index[value])
+            if _is_whole_block_node(value):
+                # MKT-1391: an emitted whole-block step whose canonical
+                # operands match a pre-saturation original IS that
+                # original -- encode it as a leaf so instantiation reuses
+                # each instance's own SDPA/LayerNorm node instead of
+                # inserting a duplicate step next to it. A step whose
+                # operands changed (a cross-wall rewrite moved a layout
+                # inside the kernel) has no matching original: reject the
+                # recipe so the deterministic per-instance fallback lands
+                # it on the real graph, where the splice erases the aten
+                # original correctly. Encoding operands that produced
+                # steps can never match an original (whose operands all
+                # encode to leaves), so the step-count check is a guard,
+                # not the discriminator.
+                steps_before = len(steps)
+                signature = _whole_block_signature(value)
+                original = (
+                    _whole_block_originals.get(signature)
+                    if signature is not None and len(steps) == steps_before
+                    else None
+                )
+                if original is None:
+                    unsupported = True
+                    return _ScalarRef(None)
+                # The matched original is an internal call node, never a
+                # boundary port, so its origin is the instance node.
+                origin = origins.get(original.name, original)
+                if origin not in originals:
+                    unsupported = True
+                    return _ScalarRef(None)
+                return _LeafRef("node", origin)
             args = tuple(build(arg) for arg in value.args)
             kwargs = {key: build(item) for key, item in value.kwargs.items()}
             if unsupported:
@@ -1034,6 +1117,21 @@ def _build_recipe(
         if isinstance(value, dict):
             return {key: build(item) for key, item in value.items()}
         return _ScalarRef(value)
+
+    # Canonical signatures of the representative's own whole-block
+    # originals, first in graph order (MKT-1391). Encoding an original's
+    # operands yields leaves only -- they are all pre-saturation nodes --
+    # so this precompute adds no steps. Duplicate identical originals
+    # share the first signature entry; values are identical by
+    # construction, so mapping the emitted step to the first is sound
+    # (a later duplicate in an instance may survive as dead weight, the
+    # documented impure-aten limitation).
+    _whole_block_originals: dict[Any, fx.Node] = {}
+    for node in sub_gm.graph.nodes:
+        if node in pre_nodes and _is_whole_block_node(node):
+            signature = _whole_block_signature(node)
+            if signature is not None and signature not in _whole_block_originals:
+                _whole_block_originals[signature] = node
 
     output = next(node for node in sub_gm.graph.nodes if node.op == "output")
     sinks = build(output.args[0])

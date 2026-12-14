@@ -1264,6 +1264,52 @@ def test_placeholder_hints_cover_conv_and_rank_preserving_norms() -> None:
     assert len(hints[w]) == 4
 
 
+def test_transpose_size_arg_dims_skip_literal_guards_in_metadata() -> None:
+    """MKT-1357: size()-arg transpose dims are Node arguments, so the
+    placeholder-hint scan contributes no literal rank hint for them and
+    seed propagation keeps the input-shape fallback (the reshape
+    precedent) instead of int()-ing a Node. Literal dims still swap."""
+    from markat.frontend.metadata import _infer_placeholder_hints
+
+    root = nn.Module()
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    y = graph.placeholder("y")
+    graph.call_method("transpose", (x, 0, 2))
+    size_node = graph.call_method("size", (y, 0))
+    graph.call_method("transpose", (y, 0, size_node))
+    graph.output((x, y))
+    gm = fx.GraphModule(root, graph)
+
+    hints = _infer_placeholder_hints(gm)
+    # Literal transpose(0, 2) raises the rank hint to 3; the size()-arg
+    # transpose contributes nothing and keeps the default rank 2.
+    assert len(hints[x]) == 3
+    assert len(hints[y]) == 2
+
+    graph = fx.Graph()
+    a = graph.placeholder("a")
+    b = graph.placeholder("b")
+    literal = graph.call_method("transpose", (a, 0, 2))
+    size_arg = graph.call_method(
+        "transpose", (a, 0, graph.call_method("size", (a, 0)))
+    )
+    bool_dim = graph.call_method("transpose", (b, True, 1))
+    graph.output((literal, size_arg, bool_dim))
+    gm = fx.GraphModule(root, graph)
+
+    _propagate_shapes_from_seeds(
+        gm,
+        {a: (2, 3, 4), b: (5, 6)},
+        placeholder_dtype_default=True,
+    )
+    assert literal.meta["markat_shape"] == (4, 3, 2)
+    # Non-literal dims keep the input shape, exactly like an undecidable
+    # reshape target; the e-graph lift re-derives or declines from here.
+    assert size_arg.meta["markat_shape"] == (2, 3, 4)
+    assert bool_dim.meta["markat_shape"] == (5, 6)
+
+
 def test_pool_module_propagation_uses_exact_shape_and_rank_fallback() -> None:
     """Pool modules propagate the exact window arithmetic; rank mismatch keeps input."""
     from markat.frontend.metadata import _propagate_shapes_from_seeds
@@ -1524,3 +1570,58 @@ def test_dynamic_propagation_preserves_shapeprop_result_dtype() -> None:
     )
     assert placeholder.meta["markat_dtype"] is torch.int32
     assert div.meta["markat_dtype"] is torch.float32
+
+
+def test_sigmoid_dtype_stamp_follows_torch_promotion() -> None:
+    """MKT-1350: sigmoid preserves floating/complex dtypes, promotes
+    integral inputs to the default float, and leaves an unknown input
+    dtype unknown (no manufactured float32)."""
+
+    class _Sigmoid(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return torch.sigmoid(x)
+
+    def _sigmoid_node(gm: fx.GraphModule) -> fx.Node:
+        return next(
+            n
+            for n in gm.graph.nodes
+            if n.op in ("call_function", "call_method")
+            and getattr(n.target, "__name__", n.target) == "sigmoid"
+        )
+
+    # Floating input: dtype and shape preserved.
+    gm = fx.symbolic_trace(_Sigmoid().eval())
+    propagate_metadata(gm, (torch.randn(4, 8, dtype=torch.float16),))
+    node = _sigmoid_node(gm)
+    assert node.meta["markat_dtype"] is torch.float16
+    assert node.meta["markat_shape"] == (4, 8)
+
+    # Integral input: torch promotes to the default float.
+    gm = fx.symbolic_trace(_Sigmoid().eval())
+    propagate_metadata(gm, (torch.tensor([[1, 2]], dtype=torch.int32),))
+    assert _sigmoid_node(gm).meta["markat_dtype"] is torch.get_default_dtype()
+
+    # Complex input: dtype preserved.
+    gm = fx.symbolic_trace(_Sigmoid().eval())
+    propagate_metadata(gm, (torch.randn(2, 2, dtype=torch.complex64),))
+    assert _sigmoid_node(gm).meta["markat_dtype"] is torch.complex64
+
+    # Unknown placeholder dtype stays absent.
+    gm = fx.symbolic_trace(_Sigmoid().eval())
+    propagate_symbolic_shapes(gm)
+    assert _sigmoid_node(gm).meta.get("markat_dtype") is None
+
+    # The shape seeder (no example run) applies the same promotion: an
+    # integral placeholder dtype must not be stamped verbatim on sigmoid.
+    root = nn.Module()
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    x.meta["markat_dtype"] = torch.int32
+    sig = graph.call_function(torch.sigmoid, (x,))
+    graph.output(sig)
+    seeded = fx.GraphModule(root, graph)
+    _propagate_shapes_from_seeds(
+        seeded, {x: (4, 8)}, placeholder_dtype_default=False
+    )
+    assert sig.meta["markat_dtype"] is torch.get_default_dtype()
+    assert sig.meta["markat_shape"] == (4, 8)
