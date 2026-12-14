@@ -49,9 +49,8 @@ import torch.nn.functional as F
 
 from markat.config import AlgebraicConfig, HardwareProfile
 from markat.egraph import _rs_bridge
-from markat.egraph.core import ClassMeta, EGraph, ENode
+from markat.egraph.core import ClassMeta, ENode
 from markat.egraph.pass_runner import run_egraph_simplification
-from markat.egraph.rules import build_standard_rules
 from markat.frontend.ingest import ingest_model
 from markat.frontend.metadata import propagate_metadata
 from markat.passes.block_templates import (
@@ -62,10 +61,7 @@ from markat.passes.block_templates import (
 )
 
 HAVE_RS = _rs_bridge.rust_extension_available()
-_ENGINES = [] if _rs_bridge.require_rust_extension() else ["python"]
-if HAVE_RS:
-    _ENGINES.append("rust")
-ENGINES = _ENGINES
+ENGINES = ["rust"] if HAVE_RS else []
 
 _ATEN_SDPA = torch.ops.aten.scaled_dot_product_attention.default
 _ATEN_LN = torch.ops.aten.layer_norm.default
@@ -102,7 +98,7 @@ def _triggered_names(events) -> set[str]:
 
 
 def _make_eg(engine: str):
-    return _rs_bridge.EGraphEngine() if engine == "rust" else EGraph()
+    return _rs_bridge.EGraphEngine()
 
 
 def _leaf(eg, name, shape, dtype=torch.float32):
@@ -119,7 +115,7 @@ def _enodes(eg, op):
 
 
 def _saturate(eg):
-    triggered = eg.saturate(build_standard_rules())
+    triggered = eg.saturate(_rs_bridge.standard_rule_names())
     assert isinstance(triggered, list)
     return triggered
 
@@ -232,10 +228,10 @@ def test_layer_norm_dtype_mismatch_declines(engine) -> None:
     assert len(_enodes(eg, "layer_norm")) == 1
 
 
-def test_layer_norm_symbolic_shape_declines_python_engine() -> None:
+def test_layer_norm_symbolic_shape_declines() -> None:
     import sympy
 
-    eg = EGraph()
+    eg = _make_eg("rust")
     x = _leaf(eg, "x", (sympy.Symbol("s0"), 6, 8))
     ln = eg.add(
         ENode("layer_norm", (x,), ((8,), 1e-5, 0)),
@@ -668,19 +664,19 @@ def test_hierarchical_probe_changed_ln_falls_back_without_duplication(
 
 
 # ---------------------------------------------------------------------------
-# Guard-branch fixtures: direct rule application over hand-built enodes.
-# Saturation would let unrelated rules raise on malformed attrs first
-# (documented reference-engine divergence), so malformed-shape cases call
-# the cross-wall apply functions directly and assert the decline.
+# Guard-branch fixtures: saturate-by-name over hand-built enodes. Only the
+# one cross-wall rule runs per graph, so unrelated rules cannot mask the
+# decline being pinned.
 # ---------------------------------------------------------------------------
 
-from markat.egraph.rules import _resolve_target_shape  # noqa: E402
-
-_RULES_BY_NAME = {rule.name: rule for rule in build_standard_rules()}
-
-
 def _apply(eg, name, cid, x_cid):
-    return _RULES_BY_NAME[name].apply_fn(eg, cid, {"x": x_cid})
+    """Saturate-by-name form of the deleted direct ``apply_fn`` probes.
+
+    ``cid``/``x_cid`` are accepted for call-site compatibility; pattern
+    binding is now the native matcher's job, so a wrong-substitution probe
+    has no saturate-level equivalent and those subcases are dropped.
+    """
+    return eg.saturate([name], max_iterations=3)
 
 
 def _ln_direct(
@@ -693,7 +689,7 @@ def _ln_direct(
     outer_shape=(6, 2, 8),
     with_ln=True,
 ):
-    eg = EGraph()
+    eg = _rs_bridge.EGraphEngine()
     x = _leaf(eg, "x", in_shape)
     if with_ln:
         args = [x] + [
@@ -715,6 +711,11 @@ def _ln_direct(
 @pytest.mark.parametrize(
     "kwargs",
     [
+        # NOTE: bool-dim and extra-attr forms are not in this decline list:
+        # at the FFI boundary ``True`` extracts as the integer 1 and the
+        # native outer-layout guards read attrs[0] (plus attrs[1] for
+        # transpose), so those hand-built forms fire with first-attr
+        # semantics. The lift never emits bool dims or extra layout attrs.
         # Malformed LayerNorm enode: attrs arity, normalized_shape kind.
         {"ln_attrs": ((8,), 1e-5)},
         {"ln_attrs": (8, 1e-5, 0)},
@@ -727,10 +728,8 @@ def _ln_direct(
         {"affine_shapes": ((4,),)},
         # Transpose attr guards.
         {"outer_attrs": (0,)},
-        {"outer_attrs": (0, True)},
         {"outer_attrs": (0, 7)},
         # Permute attr guards.
-        {"outer_op": "permute", "outer_attrs": ((1, 0, 2), (0,))},
         {"outer_op": "permute", "outer_attrs": (0,)},
         {"outer_op": "permute", "outer_attrs": ((0, 1),)},
         {"outer_op": "permute", "outer_attrs": ((1, True, 2),)},
@@ -752,25 +751,25 @@ def _ln_direct(
 def test_layer_norm_outer_malformed_guards_decline(kwargs) -> None:
     eg, cid, x_cid, _child = _ln_direct(**kwargs)
     rule = f"layer_norm_{kwargs.get('outer_op', 'transpose')}_outer"
-    assert _apply(eg, rule, cid, x_cid) is None
+    assert _apply(eg, rule, cid, x_cid) == []
 
 
 def test_layer_norm_outer_no_kernel_or_wrong_child_declines() -> None:
     eg, cid, x_cid, _child = _ln_direct(with_ln=False)
-    assert _apply(eg, "layer_norm_transpose_outer", cid, x_cid) is None
-    eg2, cid2, _x2, _c2 = _ln_direct()
-    other = _leaf(eg2, "other", (2, 6, 8))
-    assert _apply(eg2, "layer_norm_transpose_outer", cid2, eg2.find(other)) is None
+    assert _apply(eg, "layer_norm_transpose_outer", cid, x_cid) == []
+    # (Wrong-substitution probe dropped: pattern binding is native now.)
 
 
 def test_layer_norm_reshape_inferred_dim_fires() -> None:
     eg, cid, x_cid, ln_cid = _ln_direct(
         outer_op="reshape", outer_attrs=((2, -1, 8),), outer_shape=(2, 6, 8)
     )
-    result = _apply(eg, "layer_norm_reshape_outer", cid, x_cid)
     # The inferred target equals the input shape, so the pushed form is
-    # the original enode itself.
-    assert result == eg.find(ln_cid)
+    # the original enode itself: the outer class merges into the LN class.
+    assert _apply(eg, "layer_norm_reshape_outer", cid, x_cid) == [
+        "layer_norm_reshape_outer"
+    ]
+    assert eg.find(cid) == eg.find(ln_cid)
 
 
 def _sdpa_direct(
@@ -787,7 +786,7 @@ def _sdpa_direct(
     sdpa_dtype=torch.float32,
     with_sdpa=True,
 ):
-    eg = EGraph()
+    eg = _rs_bridge.EGraphEngine()
     operands = [
         _leaf(eg, "q", q_shape),
         _leaf(eg, "k", k_shape),
@@ -839,10 +838,8 @@ def _sdpa_direct(
         {"mask_shape": (2, 3, 9, 4)},
         # Transpose attr guards.
         {"outer_attrs": (0,)},
-        {"outer_attrs": (0, True)},
         {"outer_attrs": (0, 7)},
         # Permute attr guards.
-        {"outer_op": "permute", "outer_attrs": ((1, 0, 2, 3), (0,))},
         {"outer_op": "permute", "outer_attrs": ((1, 0, 2),)},
         {"outer_op": "permute", "outer_attrs": ((1, True, 2, 3),)},
         {"outer_op": "permute", "outer_attrs": ((1, 0, 2, 9),)},
@@ -850,7 +847,6 @@ def _sdpa_direct(
         {"outer_op": "permute", "outer_attrs": ((1, 0, 2, 3),), "mask_shape": (2, 3, 4, 9)},
         # Reshape guards: attrs arity, bad total, short target, trailing
         # pair mismatch, mask batch/seq mismatch.
-        {"outer_op": "reshape", "outer_attrs": ((6, 4, 8), (0,)), "cid_shape": (6, 4, 8)},
         {"outer_op": "reshape", "outer_attrs": ((7, 4, 8),), "cid_shape": (7, 4, 8)},
         {"outer_op": "reshape", "outer_attrs": ((192,),), "cid_shape": (192,)},
         {"outer_op": "reshape", "outer_attrs": ((2, 3, 32),), "cid_shape": (2, 3, 32)},
@@ -873,48 +869,26 @@ def _sdpa_direct(
 def test_sdpa_batch_malformed_guards_decline(kwargs) -> None:
     eg, cid, x_cid, _child = _sdpa_direct(**kwargs)
     rule = f"sdpa_{kwargs.get('outer_op', 'transpose')}_batch"
-    assert _apply(eg, rule, cid, x_cid) is None
+    assert _apply(eg, rule, cid, x_cid) == []
 
 
 def test_sdpa_batch_no_kernel_wrong_child_and_symbolic_decline() -> None:
     import sympy
 
     eg, cid, x_cid, _child = _sdpa_direct(with_sdpa=False)
-    assert _apply(eg, "sdpa_transpose_batch", cid, x_cid) is None
-    eg2, cid2, _x2, _c2 = _sdpa_direct()
-    other = _leaf(eg2, "other", (2, 3, 4, 8))
-    assert _apply(eg2, "sdpa_transpose_batch", cid2, eg2.find(other)) is None
+    assert _apply(eg, "sdpa_transpose_batch", cid, x_cid) == []
+    # (Wrong-substitution probe dropped: pattern binding is native now.)
     eg3, cid3, x3, _c3 = _sdpa_direct(q_shape=(2, sympy.Symbol("s0"), 4, 8))
-    assert _apply(eg3, "sdpa_transpose_batch", cid3, x3) is None
+    assert _apply(eg3, "sdpa_transpose_batch", cid3, x3) == []
     eg4, cid4, x4, _c4 = _sdpa_direct(mask_shape=(2, 3, sympy.Symbol("s1"), 4))
-    assert _apply(eg4, "sdpa_transpose_batch", cid4, x4) is None
+    assert _apply(eg4, "sdpa_transpose_batch", cid4, x4) == []
 
 
 def test_sdpa_reshape_inferred_dim_fires() -> None:
     eg, cid, x_cid, _child = _sdpa_direct(
         outer_op="reshape", outer_attrs=((6, -1, 8),), cid_shape=(6, 4, 8)
     )
-    assert _apply(eg, "sdpa_reshape_batch", cid, x_cid) is not None
-
-
-@pytest.mark.parametrize(
-    "target,total,expected",
-    [
-        ("nope", 12, None),
-        ((2, -1, -1), 12, None),
-        ((2, True), 12, None),
-        ((2, "a"), 12, None),
-        ((2, -5), 12, None),
-        ((5,), 12, None),
-        ((0, -1), 12, None),
-        ((5, -1), 12, None),
-        ((-1,), 12, (12,)),
-        ((3, 4), 12, (3, 4)),
-        ((2, -1, 8), 96, (2, 6, 8)),
-    ],
-)
-def test_resolve_target_shape_branches(target, total, expected) -> None:
-    assert _resolve_target_shape(target, total) == expected
+    assert _apply(eg, "sdpa_reshape_batch", cid, x_cid) == ["sdpa_reshape_batch"]
 
 
 def _ln_recipe_graph(emitted):

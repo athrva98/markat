@@ -22,7 +22,7 @@ from markat.egraph.pass_runner import run_egraph_simplification
 from markat.frontend.metadata import propagate_metadata, resolve_attr
 
 HAVE_RS = _rs_bridge.rust_extension_available()
-ENGINES = ["python"] + (["rust"] if HAVE_RS else [])
+ENGINES = ["rust"] if HAVE_RS else []
 
 ROWS, IN_FEATURES, OUT_FEATURES, KEEP = 8, 128, 256, 32
 

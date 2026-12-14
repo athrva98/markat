@@ -8,7 +8,8 @@ import torch.nn as nn
 from torch.export import Dim
 
 from markat.config import AlgebraicConfig, HardwareProfile
-from markat.egraph.core import ClassMeta, EGraph, ENode
+from markat.egraph._rs_bridge import make_egraph
+from markat.egraph.core import ClassMeta, ENode
 from markat.egraph.pass_runner import (
     _binding_key,
     _collect_dim_bounds,
@@ -71,7 +72,7 @@ def test_monotone_gate_handles_empty_bounds_and_missing_typical() -> None:
 
 
 def test_fixed_selection_cost_prices_the_spliced_artifact_at_endpoints() -> None:
-    eg = EGraph()
+    eg = make_egraph()
     post_leaf = eg.add(
         ENode("leaf", (), ("post_leaf",)),
         ClassMeta(shape=(4,), dtype=torch.float32),
@@ -144,7 +145,7 @@ def test_fixed_selection_cost_prices_the_spliced_artifact_at_endpoints() -> None
     def cost_at(binding: int):
         costs = costs_by_binding[binding]
 
-        def cost_fn(enode: ENode, graph: EGraph) -> float:
+        def cost_fn(enode: ENode, graph) -> float:
             return costs.get(enode.op, 0.0)
 
         return cost_fn

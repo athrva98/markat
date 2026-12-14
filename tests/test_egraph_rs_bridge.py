@@ -1,17 +1,22 @@
 """Adapter coverage for the optional Rust e-graph bridge.
 
-The compiled extension is not installed in the coverage job, so this file
-exercises :class:`markat.egraph._rs_bridge.EGraphEngine` against a structural
-stand-in for the native module. The stand-in implements exactly the native
-surface the adapter calls (``RustEGraph.add/find/merge/rebuild/num_nodes/
-snapshot/saturate/saturate_step``) and delegates the algebra to the Python
-reference engine, so every adapter path — metadata tagging, mirror maintenance,
-native and generic saturation, and extraction — is measured without the
-extension. The wheels CI job runs the same adapter against the real extension.
+The compiled extension is not installed in a pure-Python coverage run, so
+this file exercises :class:`markat.egraph._rs_bridge.EGraphEngine` against a
+structural stand-in for the native module. The stand-in implements exactly
+the native surface the adapter calls (``RustEGraph.add/find/merge/rebuild/
+num_nodes/snapshot/saturate_step/slot_map``) with its own small union-find /
+hashcons store and tiny native-style implementations of the few standard
+rules the adapter tests drive by name (``double_neg``, ``sub_zero``,
+``div_const_to_mul_recip``), so every adapter path \u2014 metadata tagging,
+mirror maintenance, name-driven saturation, and extraction \u2014 is measured
+without the extension. The wheels CI job runs the same adapter against the
+real extension, and the full rule guards are pinned there and in the
+Rust-backed suites.
 """
 
 from __future__ import annotations
 
+import copy
 import types
 import warnings
 from typing import Any
@@ -21,22 +26,83 @@ import torch
 
 from markat.egraph import _rs_bridge
 from markat.egraph._rs_bridge import EGraphEngine
-from markat.egraph.core import ClassMeta, EGraph, ENode, PatOp, PatVar, Pattern, RewriteRule
-from markat.egraph.rules import build_standard_rules
+from markat.egraph.core import ClassMeta, ENode
+from markat.egraph.slots import Layout, symbolic_shape
 
-RULES = build_standard_rules()
-RULES_BY_NAME = {rule.name: rule for rule in RULES}
+#: The fake native registry: the three rules its ``saturate_step`` applies
+#: plus two layout names so the slot-algebra filter has something to exclude.
+FAKE_RULE_NAMES = [
+    "double_neg",
+    "sub_zero",
+    "div_const_to_mul_recip",
+    "layout_canonical_permute",
+    "layout_pushdown_transpose_relu",
+]
+
+_LAYOUT_OPS = ("permute", "transpose", "reshape", "flatten", "unflatten", "unsqueeze", "squeeze")
+
+
+class _FakeClass:
+    __slots__ = ("nodes", "parents", "meta")
+
+    def __init__(self, node: ENode, meta: ClassMeta) -> None:
+        self.nodes: dict[ENode, None] = {node: None}
+        self.parents: list[tuple[ENode, int]] = []
+        self.meta = meta
+
+
+def _fake_apply_layout_node(layout: Layout, node: ENode) -> Layout | None:
+    """Compose one layout node, skipping malformed attrs like the native engine."""
+    try:
+        if node.op == "permute":
+            return layout.permute(node.attrs[0])
+        if node.op == "transpose":
+            return layout.transpose(node.attrs[0], node.attrs[1])
+        if node.op == "reshape":
+            return layout.reshape(node.attrs[0])
+        if node.op == "flatten":
+            if len(node.attrs) >= 2:
+                return layout.flatten(node.attrs[0], node.attrs[1])
+            if len(node.attrs) == 1:
+                return layout.flatten(node.attrs[0], -1)
+            return layout.flatten()
+        if node.op == "unflatten":
+            return layout.unflatten(node.attrs[0], node.attrs[1])
+        if node.op == "unsqueeze":
+            return layout.unsqueeze(node.attrs[0])
+        if node.op == "squeeze":
+            return layout.squeeze(node.attrs[0] if node.attrs else None)
+    except (IndexError, TypeError, ValueError):
+        return None
+    return None
 
 
 class _FakeRustEGraph:
     """Python stand-in with the exact method surface of the PyO3 class."""
 
     def __init__(self) -> None:
-        self._graph = EGraph()
+        self._uf: list[int] = []
+        self.classes: dict[int, _FakeClass] = {}
+        self.hashcons: dict[ENode, int] = {}
+        self._worklist: list[int] = []
 
     @property
     def num_nodes(self) -> int:
-        return self._graph.num_nodes
+        return len(self.hashcons)
+
+    def find(self, cid: int) -> int:
+        root = cid
+        while self._uf[root] != root:
+            root = self._uf[root]
+        curr = cid
+        while curr != root:
+            nxt = self._uf[curr]
+            self._uf[curr] = root
+            curr = nxt
+        return root
+
+    def _meta_of(self, cid: int) -> ClassMeta:
+        return self.classes[self.find(cid)].meta
 
     def add(
         self,
@@ -73,31 +139,124 @@ class _FakeRustEGraph:
                 const_bounds=const_bounds,
                 conflict=conflict,
             )
-        return self._graph.add(ENode(op, tuple(args), tuple(attrs)), meta)
-
-    def find(self, cid: int) -> int:
-        return self._graph.find(cid)
-
-    def slot_map(self, cid: int):
-        result = self._graph.slot_map(cid)
-        if result is None:
-            return None
-        base, layout = result
-        return (base, layout.to_attrs())
+        node = ENode(op, tuple(args), tuple(attrs))
+        cnode = node.canonicalize(self.find)
+        existing = self.hashcons.get(cnode)
+        if existing is not None:
+            cid = self.find(existing)
+            if meta is not None:
+                self.classes[cid].meta.merge_from(meta)
+            return cid
+        cid = len(self._uf)
+        self._uf.append(cid)
+        ec = _FakeClass(cnode, copy.copy(meta) if meta is not None else ClassMeta())
+        if cnode.args and cnode.op != "var":
+            if all(self.classes[self.find(a)].meta.is_const for a in cnode.args):
+                ec.meta.is_const = True
+        self.classes[cid] = ec
+        self.hashcons[cnode] = cid
+        for child_id in cnode.args:
+            self.classes[self.find(child_id)].parents.append((cnode, cid))
+        return cid
 
     def merge(self, id1: int, id2: int) -> int:
-        return self._graph.merge(id1, id2)
+        r1, r2 = self.find(id1), self.find(id2)
+        if r1 == r2:
+            return r1
+        if len(self.classes[r1].parents) < len(self.classes[r2].parents):
+            r1, r2 = r2, r1
+        self._uf[r2] = r1
+        ec1 = self.classes[r1]
+        ec2 = self.classes.pop(r2)
+        ec1.nodes.update(ec2.nodes)
+        ec1.parents.extend(ec2.parents)
+        ec1.meta.merge_from(ec2.meta)
+        self._worklist.append(r1)
+        return r1
 
     def rebuild(self) -> None:
-        self._graph.rebuild()
+        while True:
+            merged_any = False
+            owner: dict[ENode, int] = {}
+            for cid in list(self.classes):
+                ec = self.classes.get(cid)
+                if ec is None:
+                    continue
+                new_nodes: dict[ENode, None] = {}
+                for n in ec.nodes:
+                    cn = n.canonicalize(self.find)
+                    new_nodes[cn] = None
+                    if cn in owner and owner[cn] != cid:
+                        self.merge(cid, owner[cn])
+                        merged_any = True
+                    else:
+                        owner[cn] = self.find(cid)
+                ec.nodes = new_nodes
+            self.hashcons = dict(owner)
+            changed = True
+            while changed:
+                changed = False
+                for ec in self.classes.values():
+                    if ec.meta.is_const:
+                        continue
+                    for n in ec.nodes:
+                        if n.op not in ("var",) and n.args and all(
+                            self.classes[self.find(a)].meta.is_const for a in n.args
+                        ):
+                            ec.meta.is_const = True
+                            changed = True
+                            break
+            self._worklist.clear()
+            if not merged_any:
+                break
+
+    def slot_map(self, cid: int):
+        def rec(target: int, visiting: set[int]):
+            root = self.find(target)
+            if root in visiting:
+                return None
+            shape = symbolic_shape(self.classes[root].meta.shape)
+            if shape is None:
+                return None
+            visiting.add(root)
+            try:
+                class_nodes = list(self.classes[root].nodes)
+                for node in class_nodes:
+                    if node.op != "layout" or not node.args:
+                        continue
+                    layout = Layout.from_attrs(node.attrs)
+                    if layout is None or layout.shape != shape:
+                        continue
+                    base = self.find(node.args[0])
+                    if symbolic_shape(self.classes[base].meta.shape) != layout.base_shape:
+                        continue
+                    return (base, layout.to_attrs())
+                for node in class_nodes:
+                    if node.op not in _LAYOUT_OPS or not node.args:
+                        continue
+                    child = rec(node.args[0], visiting)
+                    if child is None:
+                        continue
+                    child_layout = Layout.from_attrs(child[1])
+                    if child_layout is None:
+                        continue
+                    composed = _fake_apply_layout_node(child_layout, node)
+                    if composed is not None:
+                        return (child[0], composed.to_attrs())
+            finally:
+                visiting.discard(root)
+            identity = Layout.identity(shape)
+            return (root, identity.to_attrs()) if identity is not None else None
+
+        return rec(cid, set())
 
     def snapshot(self) -> list[tuple]:
         result = []
-        for cid in self._graph.classes:
-            root = self._graph.find(cid)
+        for cid in self.classes:
+            root = self.find(cid)
             if root != cid:
                 continue
-            ec = self._graph.classes[root]
+            ec = self.classes[root]
             shape = None if ec.meta.shape is None else list(ec.meta.shape)
             nodes = [(n.op, list(n.args), list(n.attrs)) for n in ec.nodes]
             bounds = ec.meta.const_bounds
@@ -119,42 +278,89 @@ class _FakeRustEGraph:
 
     @staticmethod
     def standard_rule_names() -> list[str]:
-        return [rule.name for rule in RULES]
+        return list(FAKE_RULE_NAMES)
 
-    def saturate(self, names: list[str], max_iterations: int, node_limit: int) -> list[str]:
-        return self._graph.saturate(
-            [RULES_BY_NAME[name] for name in names if name in RULES_BY_NAME],
-            max_iterations,
-            node_limit,
-        )
+    def _roots(self) -> list[int]:
+        return [cid for cid in self.classes if self.find(cid) == cid]
+
+    def _scalar_val(self, cid: int) -> float | None:
+        meta = self._meta_of(cid)
+        if meta.scalar_val is not None:
+            return meta.scalar_val
+        for node in self.classes[self.find(cid)].nodes:
+            if node.op == "scalar" and node.attrs:
+                return node.attrs[0]
+        return None
+
+    def _fake_rule_matches(self, name: str) -> list[tuple[int, int]]:
+        """(matched cid, new cid) pairs for the fake's tiny rule set."""
+        pairs: list[tuple[int, int]] = []
+        if name == "double_neg":
+            for cid in self._roots():
+                for node in list(self.classes[cid].nodes):
+                    if node.op != "neg" or len(node.args) != 1:
+                        continue
+                    for inner in list(self.classes[self.find(node.args[0])].nodes):
+                        if inner.op == "neg" and len(inner.args) == 1:
+                            pairs.append((cid, self.find(inner.args[0])))
+        elif name == "sub_zero":
+            for cid in self._roots():
+                for node in list(self.classes[cid].nodes):
+                    if node.op == "sub" and len(node.args) == 2 and self._scalar_val(node.args[1]) == 0.0:
+                        pairs.append((cid, self.find(node.args[0])))
+        elif name == "div_const_to_mul_recip":
+            for cid in list(self._roots()):
+                for node in list(self.classes[cid].nodes):
+                    if node.op != "div" or len(node.args) != 2:
+                        continue
+                    value = self._scalar_val(node.args[1])
+                    if value is None or value == 0.0:
+                        continue
+                    cid_meta = self._meta_of(cid)
+                    one = self.add("scalar", [], (1.0,), [], None, True, 1.0)
+                    recip_meta = self._meta_of(node.args[1])
+                    recip = self.add(
+                        "div", [one, node.args[1]], (), None, recip_meta.dtype, True, 1.0 / float(value)
+                    )
+                    new_cid = self.add("mul", [node.args[0], recip], (), None, cid_meta.dtype, False, None)
+                    pairs.append((cid, new_cid))
+        return pairs
 
     def saturate_step(self, names: list[str], node_limit: int) -> list[str] | None:
-        engine = self._graph
-        rules = [RULES_BY_NAME[name] for name in names if name in RULES_BY_NAME]
-        if engine.num_nodes >= node_limit:
+        if self.num_nodes >= node_limit:
             return None
         pending: list[tuple[int, int, str]] = []
-        for rule in rules:
-            for cid, subst in engine.ematch(rule.lhs):
-                new_cid = rule.apply_fn(engine, cid, subst)
-                if new_cid is not None and engine.find(new_cid) != engine.find(cid):
-                    pending.append((cid, new_cid, rule.name))
-                    if engine.num_nodes + len(pending) >= node_limit:
+        for name in names:
+            for cid, new_cid in self._fake_rule_matches(name):
+                if self.find(new_cid) != self.find(cid):
+                    pending.append((cid, new_cid, name))
+                    if self.num_nodes + len(pending) >= node_limit:
                         break
-            if engine.num_nodes + len(pending) >= node_limit:
+            if self.num_nodes + len(pending) >= node_limit:
                 break
         if not pending:
             return None
         any_merged = False
         triggered: list[str] = []
         for class1, class2, rule_name in pending:
-            if engine.find(class1) != engine.find(class2):
-                engine.merge(class1, class2)
+            if self.find(class1) != self.find(class2):
+                self.merge(class1, class2)
                 any_merged = True
                 if rule_name not in triggered:
                     triggered.append(rule_name)
-        engine.rebuild()
+        self.rebuild()
         return triggered if any_merged else None
+
+    def saturate(self, names: list[str], max_iterations: int, node_limit: int) -> list[str]:
+        triggered: list[str] = []
+        for _ in range(max_iterations):
+            step = self.saturate_step(names, node_limit)
+            if step is None:
+                break
+            for name in step:
+                if name not in triggered:
+                    triggered.append(name)
+        return triggered
 
 
 def _fake_extract_dag(
@@ -232,24 +438,6 @@ def _scalar(engine: EGraphEngine, value: float) -> int:
     return engine.add(
         ENode("scalar", (), (value,)),
         ClassMeta(shape=(), dtype=torch.float32, is_const=True, scalar_val=value),
-    )
-
-
-def _state(engine) -> tuple:
-    roots = sorted(cid for cid in engine.classes if engine.find(cid) == cid)
-    return tuple(
-        (
-            cid,
-            repr(engine.classes[cid].meta.shape),
-            engine.classes[cid].meta.dtype,
-            engine.classes[cid].meta.is_const,
-            engine.classes[cid].meta.scalar_val,
-            tuple(
-                (node.op, repr(node.attrs), tuple(engine.find(arg) for arg in node.args))
-                for node in engine.classes[cid].nodes
-            ),
-        )
-        for cid in roots
     )
 
 
@@ -332,20 +520,16 @@ def test_adapter_merge_identity_and_mirror() -> None:
     assert any(node.op == "leaf" for node in engine.classes[survivor].nodes)
 
 
-def test_adapter_native_saturation_matches_reference() -> None:
-    def build(engine) -> None:
-        x = _leaf(engine, "x", (4, 8))
-        two = _scalar(engine, 2.0)
-        engine.add(ENode("div", (x, two)), ClassMeta(shape=(4, 8), dtype=torch.float32))
-
-    reference = EGraph()
-    build(reference)
-    adapter = _engine()
-    build(adapter)
-    assert adapter.saturate(RULES, max_iterations=8, node_limit=2500) == reference.saturate(
-        RULES, max_iterations=8, node_limit=2500
-    )
-    assert _state(adapter) == _state(reference)
+def test_adapter_native_saturation_by_name() -> None:
+    engine = _engine()
+    x = _leaf(engine, "x", (4, 8))
+    two = _scalar(engine, 2.0)
+    div = engine.add(ENode("div", (x, two)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+    assert engine.saturate(["div_const_to_mul_recip"], max_iterations=8, node_limit=2500) == [
+        "div_const_to_mul_recip"
+    ]
+    ops = {node.op for node in engine.classes[engine.find(div)].nodes}
+    assert "mul" in ops and "div" in ops
 
 
 def test_adapter_native_step_and_budget() -> None:
@@ -353,13 +537,13 @@ def test_adapter_native_step_and_budget() -> None:
     x = _leaf(engine, "x", (4,))
     inner = engine.add(ENode("neg", (x,)), ClassMeta(shape=(4,), dtype=torch.float32))
     engine.add(ENode("neg", (inner,)), ClassMeta(shape=(4,), dtype=torch.float32))
-    assert engine.saturate_step(RULES, node_limit=2500) == ["double_neg"]
-    assert engine.saturate_step(RULES, node_limit=2500) is None
-    assert engine.saturate_step(RULES, node_limit=1) is None
+    assert engine.saturate_step(["double_neg"], node_limit=2500) == ["double_neg"]
+    assert engine.saturate_step(["double_neg"], node_limit=2500) is None
+    assert engine.saturate_step(["double_neg"], node_limit=1) is None
 
 
 def test_adapter_saturate_accepts_rule_names() -> None:
-    """A rule-name list drives the native loop exactly like the objects."""
+    """A rule-name list drives the native loop (the only accepted form)."""
 
     def build(engine) -> None:
         x = _leaf(engine, "x", (4,))
@@ -370,10 +554,6 @@ def test_adapter_saturate_accepts_rule_names() -> None:
     by_name = _engine()
     build(by_name)
     assert by_name.saturate(names, max_iterations=3) == ["double_neg"]
-    by_object = _engine()
-    build(by_object)
-    assert by_object.saturate([RULES_BY_NAME["double_neg"]], max_iterations=3) == ["double_neg"]
-    assert _state(by_name) == _state(by_object)
 
     stepping = _engine()
     build(stepping)
@@ -382,30 +562,24 @@ def test_adapter_saturate_accepts_rule_names() -> None:
     assert stepping.saturate_step(names, node_limit=1) is None
 
 
-def test_adapter_saturate_names_match_objects_multi_rule() -> None:
-    """Names vs objects over several rules: identical triggered order + state.
+def test_adapter_saturate_names_multi_rule_triggered_order() -> None:
+    """Several names in one call: triggered order follows the name order."""
 
-    Pins the production pass-runner contract (``standard_rule_names()`` into
-    ``saturate``) against the object list it replaced, on a graph where
-    ``double_neg`` and ``sub_zero`` both fire.
-    """
-
-    def build(engine) -> None:
+    def build(engine):
         x = _leaf(engine, "x", (4,))
         zero = _scalar(engine, 0.0)
         inner = engine.add(ENode("neg", (x,)), ClassMeta(shape=(4,), dtype=torch.float32))
         engine.add(ENode("neg", (inner,)), ClassMeta(shape=(4,), dtype=torch.float32))
         engine.add(ENode("sub", (x, zero)), ClassMeta(shape=(4,), dtype=torch.float32))
+        return x
 
-    names = ["double_neg", "sub_zero"]
-    by_name = _engine()
-    build(by_name)
-    by_object = _engine()
-    build(by_object)
-    assert by_name.saturate(names, max_iterations=3) == by_object.saturate(
-        [RULES_BY_NAME[name] for name in names], max_iterations=3
-    ) == ["double_neg", "sub_zero"]
-    assert _state(by_name) == _state(by_object)
+    engine = _engine()
+    x = build(engine)
+    assert engine.saturate(["double_neg", "sub_zero"], max_iterations=3) == [
+        "double_neg",
+        "sub_zero",
+    ]
+    assert engine.find(x) is not None
 
 
 def test_adapter_saturate_unknown_rule_name_is_inert() -> None:
@@ -417,28 +591,27 @@ def test_adapter_saturate_unknown_rule_name_is_inert() -> None:
     assert engine.saturate_step(["no_such_rule"], node_limit=2500) is None
 
 
-def test_adapter_saturate_rejects_mixed_rule_lists() -> None:
+def test_adapter_saturate_rejects_non_string_rule_lists() -> None:
     engine = _engine()
     _leaf(engine, "x", (4,))
-    mixed = ["double_neg", RULES_BY_NAME["double_neg"]]
-    with pytest.raises(TypeError, match="all rule objects or all rule-name strings"):
-        engine.saturate(mixed, max_iterations=3)
-    with pytest.raises(TypeError, match="all rule objects or all rule-name strings"):
-        engine.saturate_step(mixed, node_limit=2500)
+    for bad in (["double_neg", object()], [object()], [None]):
+        with pytest.raises(TypeError, match="rule-name strings"):
+            engine.saturate(bad, max_iterations=3)
+        with pytest.raises(TypeError, match="rule-name strings"):
+            engine.saturate_step(bad, node_limit=2500)
 
 
-def test_standard_rule_names_matches_python_names_under_both_envs(
+def test_standard_rule_names_filters_slot_algebra_under_both_envs(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("MARKAT_SLOT_ALGEBRA", raising=False)
     enabled = _rs_bridge.standard_rule_names(backend=_fake_module())
-    assert enabled == [rule.name for rule in build_standard_rules()]
-    assert len(enabled) == 70
+    assert enabled == FAKE_RULE_NAMES
 
     monkeypatch.setenv("MARKAT_SLOT_ALGEBRA", "0")
     disabled = _rs_bridge.standard_rule_names(backend=_fake_module())
-    assert disabled == [rule.name for rule in build_standard_rules()]
-    assert len(enabled) - len(disabled) == 25
+    assert disabled == ["double_neg", "sub_zero", "div_const_to_mul_recip"]
+    assert len(enabled) - len(disabled) == 2
     assert all(
         name.startswith(("layout_canonical_", "layout_pushdown_"))
         for name in enabled
@@ -485,72 +658,14 @@ def test_adapter_extract_best_reports_real_expansions(monkeypatch: pytest.Monkey
     assert [solution.expansions for solution in captured] == [1]
 
 
-def test_adapter_generic_rule_path_matches_reference() -> None:
-    def build(engine) -> None:
-        x = _leaf(engine, "x", (4, 8))
-        engine.add(ENode("neg", (x,)), ClassMeta(shape=(4, 8), dtype=torch.float32))
-
-    def apply(graph, cid: int, subst: dict[str, int]) -> int:
-        return graph.add(ENode("mystery", ()), graph.classes[cid].meta)
-
-    rule = RewriteRule("mystery_rule", PatOp("neg", (PatVar("x"),)), apply)
-    reference = EGraph()
-    build(reference)
-    adapter = _engine()
-    build(adapter)
-    assert adapter.saturate([rule], max_iterations=3) == reference.saturate(
-        [rule], max_iterations=3
-    )
-    assert _state(adapter) == _state(reference)
-
-    stepping = _engine()
-    build(stepping)
-    assert stepping.saturate_step([rule], node_limit=2500) == ["mystery_rule"]
-    assert stepping.saturate_step([rule], node_limit=2500) is None
-    assert stepping.saturate_step([rule], node_limit=1) is None
-
-
-def test_adapter_generic_rule_without_pending_merges() -> None:
-    """A rule that returns the matched class itself enqueues nothing."""
-
-    def apply(graph, cid: int, subst: dict[str, int]) -> int:
-        return cid
-
-    rule = RewriteRule("noop_rule", PatOp("neg", (PatVar("x"),)), apply)
-    engine = _engine()
-    x = _leaf(engine, "x", (4,))
-    engine.add(ENode("neg", (x,)), ClassMeta(shape=(4,)))
-    assert engine.saturate([rule], max_iterations=3) == []
-    assert engine.saturate_step([rule], node_limit=2500) is None
-
-
 def test_adapter_saturate_node_limit_counts_no_iterations() -> None:
     """MKT-1341: a budget-exhausted ``saturate`` enters zero counted passes."""
     engine = _engine()
     x = _leaf(engine, "x", (4,))
-    engine.add(ENode("neg", (x,)), ClassMeta(shape=(4,)))
-    assert engine.saturate(RULES, max_iterations=8, node_limit=1) == []
+    inner = engine.add(ENode("neg", (x,)), ClassMeta(shape=(4,)))
+    engine.add(ENode("neg", (inner,)), ClassMeta(shape=(4,)))
+    assert engine.saturate(["double_neg"], max_iterations=8, node_limit=1) == []
     assert engine.saturation_iterations == 0
-
-    def apply(graph, cid: int, subst: dict[str, int]) -> int:
-        return graph.add(ENode("mystery", ()), graph.classes[cid].meta)
-
-    rule = RewriteRule("mystery_rule", PatOp("neg", (PatVar("x"),)), apply)
-    generic = _engine()
-    gx = _leaf(generic, "x", (4,))
-    generic.add(ENode("neg", (gx,)), ClassMeta(shape=(4,)))
-    assert generic.saturate([rule], max_iterations=3, node_limit=1) == []
-    assert generic.saturation_iterations == 0
-
-
-def test_adapter_ematch_shapes() -> None:
-    engine = _engine()
-    x = _leaf(engine, "x", (4,))
-    neg = engine.add(ENode("neg", (x,)), ClassMeta(shape=(4,)))
-    matches = engine.ematch(PatOp("neg", (PatVar("x"),)))
-    assert any(cid == engine.find(neg) and subst["x"] == engine.find(x) for cid, subst in matches)
-    assert engine.ematch(PatVar("x"))
-    assert engine.ematch(Pattern()) == []
 
 
 def test_adapter_extract_best() -> None:
@@ -659,112 +774,6 @@ def test_adapter_add_existing_node_without_meta() -> None:
     assert engine.num_nodes == 1
 
 
-def test_adapter_ematch_backbinding_and_failed_child() -> None:
-    engine = _engine()
-    a = _leaf(engine, "a", (4,))
-    b = _leaf(engine, "b", (4,))
-    engine.add(ENode("add", (a, b)), ClassMeta(shape=(4,)))
-    # Repeated variable: x is bound to `a` and cannot match `b`.
-    assert engine.ematch(PatOp("add", (PatVar("x"), PatVar("x")))) == []
-    # The first child of the matmul is a leaf, so the nested mul child fails.
-    engine.add(ENode("matmul", (b, a)), ClassMeta(shape=(4,)))
-    nested = PatOp("matmul", (PatOp("mul", (PatVar("x"), PatVar("y"))), PatVar("z")))
-    assert engine.ematch(nested) == []
-
-
-def test_adapter_generic_budget_breaks_pending_collection() -> None:
-    def grow(graph, cid: int, subst: dict[str, int]) -> int:
-        return graph.add(ENode("mystery", ()), None)
-
-    rule = RewriteRule("grow", PatOp("neg", (PatVar("x"),)), grow)
-    engine = _engine()
-    x = _leaf(engine, "x", (4,))
-    engine.add(ENode("neg", (x,)), ClassMeta(shape=(4,)))
-    assert engine.num_nodes == 2
-    # 2 nodes + 1 pending reaches the limit during collection.
-    assert engine.saturate_step([rule], node_limit=3) == ["grow"]
-    assert engine.saturate([rule], max_iterations=0) == []
-
-
-def test_adapter_generic_repeated_pending_pairs() -> None:
-    """A duplicate pending pair merges once and is a no-op afterwards."""
-    rule = RewriteRule(
-        "pick_x", PatOp("add", (PatVar("x"), PatVar("y"))), lambda graph, cid, subst: subst["x"]
-    )
-    engine = _engine()
-    a = _leaf(engine, "a", (4,))
-    b = _leaf(engine, "b", (4,))
-    c = _leaf(engine, "c", (4,))
-    first = engine.add(ENode("add", (a, b)), ClassMeta(shape=(4,)))
-    second = engine.add(ENode("add", (a, c)), ClassMeta(shape=(4,)))
-    engine.merge(first, second)
-    engine.rebuild()
-    assert engine.saturate([rule], max_iterations=3) == ["pick_x"]
-
-
-def test_adapter_generic_all_pending_pairs_become_noops() -> None:
-    """A rule that pre-merges its own pending pair leaves nothing to merge."""
-    engine = _engine()
-    a = _leaf(engine, "a", (4,))
-    b = _leaf(engine, "b", (4,))
-    c = _leaf(engine, "c", (4,))
-    first = engine.add(ENode("add", (a, b)), ClassMeta(shape=(4,)))
-    engine.add(ENode("add", (b, c)), ClassMeta(shape=(4,)))
-    merged: dict[str, tuple[int, int]] = {}
-
-    def apply(graph, cid: int, subst: dict[str, int]) -> int:
-        if "pair" not in merged:
-            merged["pair"] = (cid, subst["x"])
-            return subst["x"]
-        graph.merge(*merged["pair"])
-        return cid
-
-    rule = RewriteRule(
-        "side_effect", PatOp("add", (PatVar("x"), PatVar("y"))), apply
-    )
-    assert engine.saturate([rule], max_iterations=3) == []
-    assert engine.find(merged["pair"][0]) == engine.find(a)
-    assert engine.saturate_step([rule], node_limit=2500) is None
-
-
-def test_adapter_generic_rule_with_changed_standard_pattern() -> None:
-    """A same-name rule with a different pattern stays on the generic path."""
-    engine = _engine()
-    x = _leaf(engine, "x", (4,))
-    neg = engine.add(ENode("neg", (x,)), ClassMeta(shape=(4,)))
-    rule = RewriteRule(
-        "double_neg",
-        PatOp("neg", (PatVar("x"),)),
-        lambda graph, cid, subst: graph.add(ENode("mystery", ()), graph.classes[cid].meta),
-    )
-    assert engine.saturate([rule], max_iterations=3) == ["double_neg"]
-    assert any(node.op == "mystery" for node in engine.classes[engine.find(neg)].nodes)
-
-
-def test_adapter_custom_apply_fn_under_a_standard_name_uses_the_python_loop() -> None:
-    """Eligibility must include ``apply_fn``, not just name and pattern.
-
-    A caller can reuse a standard rule's name and left-hand side while supplying
-    a different implementation. The native loop would silently run the built-in
-    rule, so such a rule must take the Python-driven path and execute its own
-    ``apply_fn``.
-    """
-    engine = _engine()
-    x = _leaf(engine, "x", (4,))
-    inner = engine.add(ENode("neg", (x,)), ClassMeta(shape=(4,)))
-    outer = engine.add(ENode("neg", (inner,)), ClassMeta(shape=(4,)))
-    called: list[int] = []
-
-    def apply(graph, cid: int, subst: dict[str, int]) -> int:
-        called.append(cid)
-        return graph.add(ENode("mystery", ()), graph.classes[cid].meta)
-
-    rule = RewriteRule("double_neg", RULES_BY_NAME["double_neg"].lhs, apply)
-    assert engine.saturate([rule], max_iterations=3) == ["double_neg"]
-    assert called
-    assert any(node.op == "mystery" for node in engine.classes[engine.find(outer)].nodes)
-
-
 def test_adapter_extract_best_skips_self_loops_and_unresolved_children() -> None:
     engine = _engine()
     x = _leaf(engine, "x", (4,))
@@ -800,29 +809,3 @@ def test_make_egraph_without_backend_raises(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
     with pytest.raises(RuntimeError, match="markat._egraph_rs is not installed"):
         _rs_bridge.make_egraph()
-
-
-def test_adapter_generic_multiple_pairs_same_rule() -> None:
-    """Two distinct pairs from one rule both merge; the rule is recorded once."""
-    rule = RewriteRule(
-        "pick_x", PatOp("add", (PatVar("x"), PatVar("y"))), lambda graph, cid, subst: subst["x"]
-    )
-    engine = _engine()
-    a = _leaf(engine, "a", (4,))
-    b = _leaf(engine, "b", (4,))
-    c = _leaf(engine, "c", (4,))
-    d = _leaf(engine, "d", (4,))
-    first = engine.add(ENode("add", (a, b)), ClassMeta(shape=(4,)))
-    second = engine.add(ENode("add", (c, d)), ClassMeta(shape=(4,)))
-    assert engine.saturate([rule], max_iterations=3) == ["pick_x"]
-    assert engine.find(first) == engine.find(a)
-    assert engine.find(second) == engine.find(c)
-
-    stepping = _engine()
-    sa = _leaf(stepping, "a", (4,))
-    sb = _leaf(stepping, "b", (4,))
-    sc = _leaf(stepping, "c", (4,))
-    sd = _leaf(stepping, "d", (4,))
-    stepping.add(ENode("add", (sa, sb)), ClassMeta(shape=(4,)))
-    stepping.add(ENode("add", (sc, sd)), ClassMeta(shape=(4,)))
-    assert stepping.saturate_step([rule], node_limit=2500) == ["pick_x"]

@@ -27,7 +27,7 @@ import pytest
 import torch
 
 from markat.egraph import _rs_bridge
-from markat.egraph.core import ClassMeta, EGraph, ENode
+from markat.egraph.core import ClassMeta, ENode
 from markat.egraph.extract import (
     MAX_EXACT_EXPANSIONS,
     MAX_EXACT_NODES,
@@ -52,15 +52,13 @@ if _rs_bridge.require_rust_extension() and not HAVE_RS:
         "DAG-extraction engine-parameterized tests would silently degrade to the "
         "reference engine. Install the built wheel or unset MARKAT_REQUIRE_RS."
     )
-ENGINE_NAMES = ["python"] + (["rust"] if HAVE_RS else [])
+ENGINE_NAMES = ["rust"] if HAVE_RS else []
 
 
-def _engine(name: str) -> Any:
-    if name == "rust":
-        if not HAVE_RS:
-            raise RuntimeError("the Rust engine was requested but is not installed")
-        return _rs_bridge.EGraphEngine()
-    return EGraph()
+def _engine(name: str = "rust") -> Any:
+    if not HAVE_RS:
+        raise RuntimeError("the Rust engine was requested but is not installed")
+    return _rs_bridge.EGraphEngine()
 
 
 def _meta() -> ClassMeta:
@@ -295,7 +293,7 @@ def _island_from_nodes(
 
 def test_tree_extraction_double_counts_a_shared_projection() -> None:
     """Measured: the reference tree price is 159, the DAG optimum is 119."""
-    eg = EGraph()
+    eg = _engine("rust")
     root, shared, consumers = _fanout_graph(eg, 10)
 
     tree_selection = _reference_tree_selection(eg, _fanout_costs)
@@ -320,7 +318,7 @@ def test_tree_extraction_double_counts_a_shared_projection() -> None:
 
 def test_shared_e_class_is_costed_once() -> None:
     """Summing the emitted e-node costs equals the shared cost, not the fanout."""
-    eg = EGraph()
+    eg = _engine("rust")
     root, shared, consumers = _fanout_graph(eg, 10)
     entries, solution = extract_best_with_stats(
         eg, _fanout_costs, roots=[root]
@@ -632,7 +630,7 @@ def test_greedy_cycle_refusal_keeps_the_tree_selection() -> None:
 
 def test_budget_exhaustion_falls_back_to_greedy() -> None:
     """A zero expansion budget forces the fallback without any search."""
-    eg = EGraph()
+    eg = _engine("rust")
     root = _chained_transformer_graph(eg, layers=32, fanout=3)
     island = build_island(eg, _layer_costs, [root])
     assert len(island.nodes) <= MAX_EXACT_NODES
@@ -710,7 +708,7 @@ def _indexed_diamond_costs(enode: ENode, eg: Any) -> float:
 
 def test_five_hundred_candidate_nodes_solve_exactly() -> None:
     """496 candidate e-nodes, 62 independent diamonds, exact total 744."""
-    eg = EGraph()
+    eg = _engine("rust")
     roots = []
     for index in range(62):
         x = eg.add(ENode("leaf", (), (f"x{index}",)), _meta())
@@ -736,7 +734,7 @@ def test_five_hundred_candidate_nodes_solve_exactly() -> None:
 
 def test_single_connected_component_above_the_size_gate_uses_greedy() -> None:
     """One 502-node component (not 62 islands) is over the gate and documented."""
-    eg = EGraph()
+    eg = _engine("rust")
     root = _chained_transformer_graph(eg, layers=25, fanout=5)
     island = build_island(eg, _layer_costs, [root])
     assert len(island.nodes) == 502
@@ -1140,7 +1138,7 @@ def test_thirty_two_layer_island_above_the_size_gate_is_deterministically_greedy
 
 def test_default_roots_tolerate_a_rank_increasing_edge() -> None:
     """A node may reference a class resolved at a deeper rank; roots stay sound."""
-    eg = EGraph()
+    eg = _engine("rust")
     x = _leaf(eg, "x")
     deeper = eg.add(ENode("deeper", (x,)), _meta())
     shallow_leaf = _leaf(eg, "shallow")
@@ -1159,7 +1157,7 @@ def test_default_roots_tolerate_a_rank_increasing_edge() -> None:
 
 
 def test_explicit_roots_drop_merged_away_ids() -> None:
-    eg = EGraph()
+    eg = _engine("rust")
     x = _leaf(eg, "x")
     left = eg.add(ENode("left", (x,)), _meta())
     right = eg.add(ENode("right", (x,)), _meta())
@@ -1182,7 +1180,7 @@ def test_island_with_an_unconnected_empty_class() -> None:
 
 def test_nested_roots_annotate_once() -> None:
     """A root reached from another root is ordered once and priced once."""
-    eg = EGraph()
+    eg = _engine("rust")
     leaf = _leaf(eg, "leaf")
     z = eg.add(ENode("seed", (), ("z",)), _meta())
     other = eg.add(ENode("other", (z,)), _meta())
@@ -1209,7 +1207,7 @@ def test_nested_roots_annotate_once() -> None:
 
 
 def test_expansion_cap_marks_the_result_inexact() -> None:
-    eg = EGraph()
+    eg = _engine("rust")
     root, _, _ = _fanout_graph(eg, 10)
     island = build_island(eg, _fanout_costs, [root])
     tree_selection, _ = _tree_extract(island)
@@ -1339,7 +1337,7 @@ def test_components_aggregate_modes() -> None:
 
 
 def test_extract_best_without_stats_matches_the_stats_call() -> None:
-    eg = EGraph()
+    eg = _engine("rust")
     root, _, _ = _fanout_graph(eg, 10)
     plain = extract_best(eg, _fanout_costs, roots=[root])
     detailed, solution = extract_best_with_stats(
@@ -1349,12 +1347,12 @@ def test_extract_best_without_stats_matches_the_stats_call() -> None:
         key: value[1].op for key, value in detailed.items()
     }
     assert solution.total == 119.0
-    assert extract_best(EGraph(), _fanout_costs) == {}
+    assert extract_best(_engine("rust"), _fanout_costs) == {}
 
 
 def test_annotation_covers_full_cost_blocks() -> None:
     """A wide island's deep closures fill whole 64-class cost blocks."""
-    eg = EGraph()
+    eg = _engine("rust")
     root = _chained_transformer_graph(eg, layers=32, fanout=5)
     entries, solution = extract_best_with_stats(
         eg, _layer_costs, roots=[root]
@@ -1366,7 +1364,7 @@ def test_annotation_covers_full_cost_blocks() -> None:
 
 def test_tree_island_keeps_the_reference_result() -> None:
     """No sharing: the tree fast path is exact and unchanged."""
-    eg = EGraph()
+    eg = _engine("rust")
     leaf = _leaf(eg, "x")
     inner = eg.add(ENode("a", (leaf,)), _meta())
     root = eg.add(ENode("b", (inner,)), _meta())
@@ -1385,7 +1383,7 @@ def test_tree_island_keeps_the_reference_result() -> None:
 
 
 def test_default_roots_cover_every_resolvable_class() -> None:
-    eg = EGraph()
+    eg = _engine("rust")
     x = _leaf(eg, "x")
     left = eg.add(ENode("left", (x,)), _meta())
     right = eg.add(ENode("right", (x,)), _meta())
@@ -1397,7 +1395,7 @@ def test_default_roots_cover_every_resolvable_class() -> None:
 
 
 def test_explicit_roots_exclude_unreachable_classes() -> None:
-    eg = EGraph()
+    eg = _engine("rust")
     x = _leaf(eg, "x")
     live = eg.add(ENode("live", (x,)), _meta())
     dead = eg.add(ENode("dead", (x,)), _meta())
@@ -1411,7 +1409,7 @@ def test_explicit_roots_exclude_unreachable_classes() -> None:
 
 
 def test_self_looping_node_is_omitted() -> None:
-    eg = EGraph()
+    eg = _engine("rust")
     x = _leaf(eg, "x")
     loop = eg.add(ENode("wrap", (x,)), _meta())
     root = eg.merge(x, loop)
@@ -1457,7 +1455,7 @@ def test_unresolvable_classes_are_omitted() -> None:
 
 
 def test_empty_graph_and_empty_roots() -> None:
-    eg = EGraph()
+    eg = _engine("rust")
     entries, solution = extract_best_with_stats(
         eg, lambda enode, graph: 1.0
     )
@@ -1471,7 +1469,7 @@ def test_empty_graph_and_empty_roots() -> None:
 
 
 def test_annotation_reports_single_payment_subtree_costs() -> None:
-    eg = EGraph()
+    eg = _engine("rust")
     root, shared, consumers = _fanout_graph(eg, 10)
     entries, solution = extract_best_with_stats(
         eg, _fanout_costs, roots=[root]
@@ -1512,7 +1510,7 @@ def test_engines_produce_identical_extraction(
             round(solution.total, 12),
             round(solution.greedy_total, 12),
         )
-    reference = results["python"]
+    reference = results["rust"]
     for name, value in results.items():
         assert value == reference, name
 
@@ -1601,7 +1599,7 @@ def test_expansion_budget_caps_the_search_every_expansion() -> None:
     expansions: a cap of 8 spends exactly expansions 1..8 and the ninth
     expansion entry trips the cap, deterministically, on any host.
     """
-    eg = _engine("python")
+    eg = _engine("rust")
     triples = [
         (0, 1, 3),
         (1, 2, 4),

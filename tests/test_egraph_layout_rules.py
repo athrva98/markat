@@ -13,54 +13,44 @@ import pytest
 
 from markat.config import AlgebraicConfig, HardwareProfile
 from markat.egraph import _rs_bridge
-from markat.egraph.core import ClassMeta, EGraph, ENode, RewriteRule
+from markat.egraph._rs_bridge import make_egraph, standard_rule_names
+from markat.egraph.core import ClassMeta, ENode
 from markat.egraph.pass_runner import (
     _layout_has_symbolic_steps,
     _layout_steps,
     run_egraph_simplification,
 )
 from markat.frontend.metadata import propagate_metadata
-from markat.egraph.rules import (
-    LAYOUT_OPS,
-    _adjusted_broadcast,
-    _apply_layout_pushdown,
-    apply_layout_node,
-    build_standard_rules,
-    canonical_slot_class,
-    class_layout,
-    slot_algebra_enabled,
-)
-from markat.egraph.slots import Block, Layout, symbolic_shape
+from markat.egraph.slots import Block, Layout, slot_algebra_enabled, symbolic_shape
 
 
-def _leaf(eg: EGraph, name: str, shape, const: bool = False) -> int:
+def _leaf(eg, name: str, shape, const: bool = False) -> int:
     return eg.add(
         ENode("leaf", (), (name,)),
         ClassMeta(shape=shape, dtype=torch.float32, is_const=const),
     )
 
 
-def _scalar(eg: EGraph, value: float) -> int:
+def _scalar(eg, value: float) -> int:
     return eg.add(
         ENode("scalar", (), (value,)),
         ClassMeta(shape=(), dtype=torch.float32, is_const=True, scalar_val=value),
     )
 
 
-def _rule(name: str) -> RewriteRule:
-    return {rule.name: rule for rule in build_standard_rules()}[name]
+LAYOUT_OPS = ("permute", "transpose", "reshape", "flatten", "unflatten", "unsqueeze", "squeeze")
 
 
-def _layout_rules() -> list[RewriteRule]:
-    return [rule for rule in build_standard_rules() if rule.name.startswith("layout_")]
+def _layout_rules() -> list[str]:
+    return [name for name in standard_rule_names() if name.startswith("layout_")]
 
 
-def _saturate(eg: EGraph, rules: list[RewriteRule] | None = None, iterations: int = 8):
-    return eg.saturate(rules if rules is not None else build_standard_rules(), max_iterations=iterations)
+def _saturate(eg, rules: list[str] | None = None, iterations: int = 8):
+    return eg.saturate(rules if rules is not None else standard_rule_names(), max_iterations=iterations)
 
 
 def test_rule_set_includes_every_layout_rule() -> None:
-    names = {rule.name for rule in build_standard_rules()}
+    names = set(standard_rule_names())
     for op in LAYOUT_OPS:
         assert f"layout_canonical_{op}" in names
     for layout_op in ("transpose", "permute", "reshape"):
@@ -72,48 +62,37 @@ def test_rule_set_includes_every_layout_rule() -> None:
 def test_slot_algebra_flag(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("MARKAT_SLOT_ALGEBRA", "0")
     assert slot_algebra_enabled() is False
-    assert not any(rule.name.startswith("layout_") for rule in build_standard_rules())
+    assert not any(name.startswith("layout_") for name in standard_rule_names())
     monkeypatch.setenv("MARKAT_SLOT_ALGEBRA", "off")
     assert slot_algebra_enabled() is False
     monkeypatch.delenv("MARKAT_SLOT_ALGEBRA")
     assert slot_algebra_enabled() is True
-    assert any(rule.name.startswith("layout_") for rule in build_standard_rules())
-
-
-def test_apply_layout_node_malformed_and_unknown() -> None:
-    identity = Layout.identity((2, 3))
-    assert identity is not None
-    with pytest.raises(IndexError):
-        apply_layout_node(identity, ENode("permute", (0,), ()))
-    with pytest.raises(ValueError):
-        apply_layout_node(identity, ENode("transpose", (0,), (0, 1, 2)))
-    assert apply_layout_node(identity, ENode("mystery", (0,), ())) is None
-    assert apply_layout_node(identity, ENode("flatten", (0,), ())) is not None
-    assert apply_layout_node(identity, ENode("flatten", (0,), (1,))) is not None
+    assert any(name.startswith("layout_") for name in standard_rule_names())
 
 
 def test_class_layout_root_layout_node_and_raw_nodes() -> None:
-    eg = EGraph()
+    # Saturate/bridge form of the deleted ``class_layout`` helper probes:
+    # ``EGraphEngine.slot_map`` is the Rust-backed composition surface.
+    eg = make_egraph()
     x = _leaf(eg, "x", (2, 3, 4))
-    assert class_layout(eg, x) == (x, Layout.identity((2, 3, 4)))
+    assert eg.slot_map(x) == (x, Layout.identity((2, 3, 4)))
 
     permuted = eg.add(
         ENode("permute", (x,), ((2, 0, 1),)),
         ClassMeta(shape=(4, 2, 3), dtype=torch.float32),
     )
-    base, layout = class_layout(eg, permuted)
+    base, layout = eg.slot_map(permuted)
     assert base == eg.find(x)
     assert layout.permutation() == (2, 0, 1)
 
-    # A canonical layout node is preferred over raw op nodes.
-    canonical = canonical_slot_class(eg, x, layout)
-    assert canonical is not None
-    assert class_layout(eg, canonical) == (eg.find(x), layout)
+    # The canonical rule keeps the same slot map (canonical node preferred).
+    _saturate(eg, ["layout_canonical_permute"])
+    assert eg.slot_map(permuted) == (eg.find(x), layout)
 
     # Monomial symbolic shapes are representable (MKT-1383): named factors
     # canonicalise instead of disabling the layout algebra.
     symbolic = _leaf(eg, "s", ("B", 3))
-    symbolic_layout = class_layout(eg, symbolic)
+    symbolic_layout = eg.slot_map(symbolic)
     assert symbolic_layout is not None
     assert symbolic_layout[0] == eg.find(symbolic)
     assert symbolic_layout[1].is_identity()
@@ -121,52 +100,28 @@ def test_class_layout_root_layout_node_and_raw_nodes() -> None:
         ENode("permute", (symbolic,), ((1, 0),)),
         ClassMeta(shape=(3, "B"), dtype=torch.float32),
     )
-    permuted_layout = class_layout(eg, permuted_symbolic)
+    permuted_layout = eg.slot_map(permuted_symbolic)
     assert permuted_layout is not None
     assert permuted_layout[1].permutation() == (1, 0)
 
     # Non-monomial shapes are not representable and decline.
     non_monomial = _leaf(eg, "nm", ("B+C", 3))
-    assert class_layout(eg, non_monomial) is None
+    assert eg.slot_map(non_monomial) is None
     permuted_non_monomial = eg.add(
         ENode("permute", (non_monomial,), ((1, 0),)),
         ClassMeta(shape=(3, "B+C"), dtype=torch.float32),
     )
-    assert class_layout(eg, permuted_non_monomial) is None
+    assert eg.slot_map(permuted_non_monomial) is None
 
     # A self-referential class does not recurse forever.
     loop = eg.add(ENode("permute", (x,), ((0, 1, 2),)), ClassMeta(shape=(2, 3, 4)))
     eg.merge(loop, x)
     eg.rebuild()
-    assert class_layout(eg, x) is not None
-
-
-def test_canonical_slot_class_branches() -> None:
-    eg = EGraph()
-    x = _leaf(eg, "x", (2, 3, 4))
-    identity = Layout.identity((2, 3, 4))
-    assert identity is not None
-    assert canonical_slot_class(eg, x, identity) == eg.find(x)
-
-    wrong_base = Layout.identity((2, 3))
-    assert wrong_base is not None
-    assert canonical_slot_class(eg, x, wrong_base) is None
-
-    permuted = Layout.identity((2, 3, 4)).permute((2, 0, 1))
-    assert permuted is not None
-    node = canonical_slot_class(eg, x, permuted)
-    assert node is not None
-    assert any(n.op == "permute" for n in eg.classes[eg.find(node)].nodes)
-
-    merged = Layout.identity((2, 3, 4)).flatten(0, 1)
-    assert merged is not None
-    node = canonical_slot_class(eg, x, merged)
-    assert node is not None
-    assert any(n.op == "layout" for n in eg.classes[eg.find(node)].nodes)
+    assert eg.slot_map(x) is not None
 
 
 def test_canonical_rules_compose_chains_to_the_identity() -> None:
-    eg = EGraph()
+    eg = make_egraph()
     x = _leaf(eg, "x", (2, 3, 4))
     p1 = eg.add(
         ENode("permute", (x,), ((1, 2, 0),)),
@@ -207,7 +162,7 @@ def test_canonical_rules_compose_chains_to_the_identity() -> None:
 
 
 def test_canonical_rule_creates_a_layout_node_for_a_split() -> None:
-    eg = EGraph()
+    eg = make_egraph()
     x = _leaf(eg, "x", (6,))
     split = eg.add(
         ENode("reshape", (x,), ((2, 3),)),
@@ -235,7 +190,7 @@ def test_pushdown_unary_activations_across_every_layout() -> None:
         ),
     ):
         for ew_op in ("relu", "gelu", "silu", "neg"):
-            eg = EGraph()
+            eg = make_egraph()
             x = _leaf(eg, "x", (2, 3, 4))
             active = eg.add(
                 ENode(ew_op, (x,)),
@@ -270,7 +225,7 @@ PUSHDOWN_ELEMENTWISE_OPS = ("relu", "gelu", "silu", "neg", "mul", "add")
 @pytest.mark.parametrize("ew_op", PUSHDOWN_ELEMENTWISE_OPS)
 def test_every_layout_pushdown_rule_fires(layout_op: str, ew_op: str) -> None:
     """Every one of the 18 pushdown rules fires and materialises the pushed op."""
-    eg = EGraph()
+    eg = make_egraph()
     x = _leaf(eg, "x", (2, 3, 4))
     if ew_op in ("mul", "add"):
         combined = eg.add(
@@ -290,7 +245,7 @@ def test_every_layout_pushdown_rule_fires(layout_op: str, ew_op: str) -> None:
 @pytest.mark.parametrize("ew_op", ("mul", "add"))
 def test_pushdown_binary_scalar_both_orders(layout_op: str, ew_op: str) -> None:
     for layout_operand_first in (True, False):
-        eg = EGraph()
+        eg = make_egraph()
         x = _leaf(eg, "x", (2, 3, 4))
         scalar = _scalar(eg, 2.0)
         args = (x, scalar) if layout_operand_first else (scalar, x)
@@ -311,7 +266,7 @@ def test_pushdown_binary_broadcast_constant_fires(
     layout_op: str, bias_shape: tuple[int, ...]
 ) -> None:
     """A right-aligned broadcast operand is permuted with the layout operand."""
-    eg = EGraph()
+    eg = make_egraph()
     x = _leaf(eg, "x", (2, 3, 4))
     bias = _leaf(eg, "bias", bias_shape, const=True)
     combined = eg.add(
@@ -331,7 +286,7 @@ def test_pushdown_binary_broadcast_constant_fires(
 
 def test_pushdown_reshape_broadcast_non_scalar_declines() -> None:
     """A reshape-moved operand has no permutation to apply to a real broadcast."""
-    eg = EGraph()
+    eg = make_egraph()
     x = _leaf(eg, "x", (2, 3, 4))
     bias = _leaf(eg, "bias", (4,), const=True)
     combined = eg.add(
@@ -347,14 +302,14 @@ def test_pushdown_reshape_broadcast_non_scalar_declines() -> None:
 
 def test_pushdown_declines_unrepresentable_cases() -> None:
     # Symbolic shapes cannot be composed.
-    eg = EGraph()
+    eg = make_egraph()
     symbolic = _leaf(eg, "s", ("B", 3))
     active = eg.add(ENode("relu", (symbolic,)), ClassMeta(shape=("B", 3)))
     eg.add(ENode("transpose", (active,), (0, 1)), ClassMeta(shape=(3, "B")))
     _saturate(eg, _layout_rules())
 
     # A non-scalar broadcast operand cannot be adjusted for a reshape layout.
-    eg = EGraph()
+    eg = make_egraph()
     x = _leaf(eg, "x", (2, 3, 4))
     reshaped = eg.add(
         ENode("reshape", (x,), ((6, 4),)),
@@ -369,7 +324,7 @@ def test_pushdown_declines_unrepresentable_cases() -> None:
     _saturate(eg, _layout_rules())
 
     # The layout operand's shape must broadcast to the elementwise result.
-    eg = EGraph()
+    eg = make_egraph()
     x = _leaf(eg, "x", (2, 3, 4))
     p = eg.add(
         ENode("permute", (x,), ((2, 0, 1),)),
@@ -381,9 +336,9 @@ def test_pushdown_declines_unrepresentable_cases() -> None:
     _saturate(eg, _layout_rules())
 
 
-def _build_layout_chain(k: int) -> tuple[EGraph, int]:
+def _build_layout_chain(k: int):
     """k-deep 4-D layout chain: interleaved permutes/transposes and activations."""
-    eg = EGraph()
+    eg = make_egraph()
     x = _leaf(eg, "x", (2, 3, 4, 5))
     current = x
     shape = (2, 3, 4, 5)
@@ -585,9 +540,7 @@ def _run_gelu_case(
 def test_gelu_permute_roundtrip_eliminates_every_layout_op(
     monkeypatch: pytest.MonkeyPatch, module_type: type[nn.Module]
 ) -> None:
-    engines = ["python"]
-    if _rs_bridge.rust_extension_available():
-        engines.append("rust")
+    engines = _engines()
     for engine in engines:
         layout_ops, output, reference, events = _run_gelu_case(monkeypatch, engine, module_type)
         assert events, engine
@@ -597,7 +550,7 @@ def test_gelu_permute_roundtrip_eliminates_every_layout_op(
 
 
 def test_class_layout_skips_a_mismatched_layout_node() -> None:
-    eg = EGraph()
+    eg = make_egraph()
     x = _leaf(eg, "x", (2, 3))
     wrong = Layout.identity((6,))
     assert wrong is not None
@@ -605,54 +558,9 @@ def test_class_layout_skips_a_mismatched_layout_node() -> None:
         ENode("layout", (x,), wrong.to_attrs()),
         ClassMeta(shape=(6,), dtype=torch.float32),
     )
-    base, layout = class_layout(eg, node)
+    base, layout = eg.slot_map(node)
     assert base == eg.find(node)  # falls back to the class as a layout root
     assert layout.is_identity()
-
-
-def test_pushdown_helper_guards() -> None:
-    # No matching layout node in the class.
-    eg = EGraph()
-    x = _leaf(eg, "x", (2, 3))
-    active = eg.add(ENode("relu", (x,)), ClassMeta(shape=(2, 3), dtype=torch.float32))
-    assert _apply_layout_pushdown(eg, active, {"x": x}, "permute", "relu", False) is None
-    # Binary elementwise node with the wrong arity.
-    outer = eg.add(
-        ENode("permute", (active,), ((1, 0),)),
-        ClassMeta(shape=(3, 2), dtype=torch.float32),
-    )
-    broken = eg.add(ENode("mul", (x,)), ClassMeta(shape=(2, 3), dtype=torch.float32))
-    broken_outer = eg.add(
-        ENode("permute", (broken,), ((1, 0),)),
-        ClassMeta(shape=(3, 2), dtype=torch.float32),
-    )
-    assert (
-        _apply_layout_pushdown(eg, broken_outer, {"x": x, "y": x}, "permute", "mul", True)
-        is None
-    )
-    # Binary pushdown without the second substitution binding.
-    mul = eg.add(ENode("mul", (x, x)), ClassMeta(shape=(2, 3), dtype=torch.float32))
-    mul_outer = eg.add(
-        ENode("permute", (mul,), ((1, 0),)),
-        ClassMeta(shape=(3, 2), dtype=torch.float32),
-    )
-    assert _apply_layout_pushdown(eg, mul_outer, {"x": x}, "permute", "mul", True) is None
-    # The substitution operand must belong to the first matched elementwise node.
-    assert (
-        _apply_layout_pushdown(eg, outer, {"x": active, "y": active}, "permute", "relu", False)
-        is None
-    )
-
-
-def test_adjusted_broadcast_guards() -> None:
-    eg = EGraph()
-    x = _leaf(eg, "x", (2, 3, 4))
-    moved = class_layout(eg, x)
-    assert moved is not None
-    symbolic = _leaf(eg, "s", ("B", 3))
-    assert _adjusted_broadcast(eg, symbolic, moved[1]) is None
-    empty = _leaf(eg, "e", (0,), const=True)
-    assert _adjusted_broadcast(eg, empty, moved[1]) is None
 
 
 class _LayoutOpIsland(nn.Module):
@@ -670,7 +578,7 @@ class _LayoutOpIsland(nn.Module):
 
 def test_layout_op_lifting_and_emission(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
-    monkeypatch.setenv("MARKAT_EGRAPH", "python")
+    monkeypatch.setenv("MARKAT_EGRAPH", "rust")
     torch.manual_seed(31)
     sample = torch.randn(2, 3, 4)
     gm = torch.fx.symbolic_trace(_LayoutOpIsland().eval())
@@ -689,10 +597,7 @@ def test_layout_op_lifting_and_emission(monkeypatch: pytest.MonkeyPatch) -> None
 
 
 def _engines() -> list[str]:
-    engines = ["python"]
-    if _rs_bridge.rust_extension_available():
-        engines.append("rust")
-    return engines
+    return ["rust"] if _rs_bridge.rust_extension_available() else []
 
 
 class _SplitTranspose(nn.Module):
@@ -960,7 +865,7 @@ def test_layout_op_symbolic_metadata_branches() -> None:
 
 def test_dynamic_head_split_layout_census() -> None:
     """Canonical + pushdown layout rules fire on a dynamic head-split."""
-    eg = EGraph()
+    eg = make_egraph()
     x = _leaf(eg, "x", ("B", "S", 768))
     u = eg.add(
         ENode("unflatten", (x,), (2, (12, 64))),
@@ -984,14 +889,14 @@ def test_dynamic_head_split_layout_census() -> None:
     assert "layout_canonical_transpose" in triggered
     assert "layout_canonical_flatten" in triggered
     assert "layout_pushdown_transpose_gelu" in triggered
-    composed = class_layout(eg, f)
+    composed = eg.slot_map(f)
     assert composed is not None
     assert symbolic_shape(composed[1].shape) == symbolic_shape(("B", "S", 768))
 
 
 def test_unprovable_symbolic_reshape_declines_composition() -> None:
     """An inexact ``-1`` inference declines loudly (no composition), never guesses."""
-    eg = EGraph()
+    eg = make_egraph()
     x = _leaf(eg, "x", ("B", "S", 768))
     bad = eg.add(
         ENode("reshape", (x,), ((-1, 7),)),
@@ -999,7 +904,7 @@ def test_unprovable_symbolic_reshape_declines_composition() -> None:
     )
     triggered = _saturate(eg, _layout_rules())
     assert "layout_canonical_reshape" not in triggered
-    composed = class_layout(eg, bad)
+    composed = eg.slot_map(bad)
     assert composed is not None
     # The reshape class stays its own layout root: nothing was composed onto x.
     assert composed[0] == eg.find(bad)
