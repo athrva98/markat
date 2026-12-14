@@ -29,9 +29,8 @@ from markat.cost_model import (
     bindings_from_bounds,
     extract_node_shape_dtype,
 )
-from markat.egraph._rs_bridge import make_egraph
+from markat.egraph._rs_bridge import make_egraph, standard_rule_names
 from markat.egraph.core import ClassMeta, EGraph, ENode
-from markat.egraph.rules import build_standard_rules
 from markat.egraph.slots import (
     PLAIN_SLICE,
     PRUNABLE_SLICE,
@@ -3101,6 +3100,31 @@ def run_egraph_simplification(
     if skip_rewrites and egraph_key in skip_rewrites:
         return []
 
+    # Missing-extension decline (dual-engine collapse S2): the Rust engine
+    # is the only engine, so without ``markat._egraph_rs`` this pass cannot
+    # run. Decline the whole pass with a diagnostic — mirroring the
+    # per-island node-limit decline — instead of letting the construction
+    # ``RuntimeError`` bubble out of ``simplify()``. The graph has not been
+    # touched yet (no lift, no metadata propagation), so it is returned
+    # exactly as entered. Every later ``make_egraph()`` in this pass
+    # (``_copy_island_egraph``) is unreachable on this path.
+    try:
+        eg = make_egraph()
+    except RuntimeError as err:
+        if "markat._egraph_rs is not installed" not in str(err):
+            raise
+        return [
+            RewriteEvent(
+                phase="algebraic_egraph",
+                rule_name="egraph_declined_missing_extension",
+                description=(
+                    f"Declined e-graph saturation: {err}; "
+                    f"graph left unchanged"
+                ),
+                rewrite_id=egraph_key,
+            )
+        ]
+
     if cost_stats is not None:
         cost_stats["egraph_calls"] = cost_stats.get("egraph_calls", 0) + 1
         cost_stats["egraph_nodes_scanned"] = (
@@ -3109,7 +3133,6 @@ def run_egraph_simplification(
 
     propagate_metadata(gm, example_inputs, dynamic_shapes=dynamic_shapes)
     modules = dict(gm.named_modules())
-    eg = make_egraph()
     fx_to_cid: dict[fx.Node, int] = {}
     cid_to_leaf_fx: dict[int, fx.Node] = {}
     algebraic_nodes: set[fx.Node] = set()
@@ -3856,7 +3879,11 @@ def run_egraph_simplification(
     # declines individually with a diagnostic instead of skipping the whole
     # graph, and acceptance is per island: strict work-cost improvement, or
     # an equal-work-cost tie whose deterministic size strictly improves.
-    rules = build_standard_rules()
+    # Rule names, not rule objects: the Rust loop is name-driven, and
+    # ``standard_rule_names`` already applies the ``MARKAT_SLOT_ALGEBRA``
+    # filter. Equality with the old object list (order included) is pinned
+    # by the bridge tests and the Rust golden signatures.
+    rules = standard_rule_names()
     cost_model = RooflineCostModel(hardware)
     bounds = _collect_dim_bounds(gm)
     samples = _sample_bindings(bounds)

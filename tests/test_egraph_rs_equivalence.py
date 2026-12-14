@@ -3111,12 +3111,21 @@ def test_size_arg_reshape_lift_equivalent_both_engines(
     assert all(emitted_shapes[name] for name in ENGINE_NAMES), emitted_shapes
 
 
-def test_environment_selects_python_engine(monkeypatch: pytest.MonkeyPatch) -> None:
-    # The suite may run with MARKAT_REQUIRE_RS=1; forcing Python conflicts with
-    # it by design, so this test clears the requirement before selecting.
-    monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
+def test_environment_python_warns_and_selects_rust(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``MARKAT_EGRAPH=python`` is deprecated: warn once, Rust still runs."""
+    if not HAVE_RS:
+        monkeypatch.setattr(_rs_bridge, "_rs", None)
+        monkeypatch.setattr(_rs_bridge, "_python_engine_warned", True)
+        monkeypatch.setenv("MARKAT_EGRAPH", "python")
+        with pytest.raises(RuntimeError, match="markat._egraph_rs is not installed"):
+            _rs_bridge.make_egraph()
+        return
+    monkeypatch.setattr(_rs_bridge, "_python_engine_warned", False)
     monkeypatch.setenv("MARKAT_EGRAPH", "python")
-    assert type(_rs_bridge.make_egraph()) is EGraph
+    monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
+    with pytest.warns(RuntimeWarning, match="MARKAT_EGRAPH=python is deprecated"):
+        engine = _rs_bridge.make_egraph()
+    assert isinstance(engine, _rs_bridge.EGraphEngine)
 
 
 def test_environment_selects_rust_engine_or_fails(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -3136,31 +3145,59 @@ def test_environment_rejects_unknown_engine(monkeypatch: pytest.MonkeyPatch) -> 
         _rs_bridge.make_egraph()
 
 
-def test_require_rs_fails_instead_of_degrading(monkeypatch: pytest.MonkeyPatch) -> None:
-    """``MARKAT_REQUIRE_RS`` turns a missing extension into a failure."""
+def test_require_rs_no_longer_affects_selection(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``MARKAT_REQUIRE_RS`` is harness-only now: selection is always Rust."""
     monkeypatch.setattr(_rs_bridge, "_rs", None)
     monkeypatch.delenv("MARKAT_EGRAPH", raising=False)
     monkeypatch.setenv("MARKAT_REQUIRE_RS", "1")
+    assert _rs_bridge.require_rust_extension() is True
     assert _rs_bridge.rust_extension_available() is False
     with pytest.raises(RuntimeError, match="markat._egraph_rs is not installed"):
         _rs_bridge.make_egraph()
 
 
-def test_python_engine_works_without_extension(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_missing_extension_raises_instead_of_python_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without the extension there is no Python fallback engine any more."""
     monkeypatch.setattr(_rs_bridge, "_rs", None)
+    monkeypatch.setattr(_rs_bridge, "_python_engine_warned", True)
     monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
     monkeypatch.setenv("MARKAT_EGRAPH", "python")
-    assert type(_rs_bridge.make_egraph()) is EGraph
+    with pytest.raises(RuntimeError, match="markat._egraph_rs is not installed"):
+        _rs_bridge.make_egraph()
 
 
-def test_default_selection_uses_extension_when_available(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_default_selection_is_rust_when_available(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("MARKAT_EGRAPH", raising=False)
     monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
-    engine = _rs_bridge.make_egraph()
     if _rs_bridge.rust_extension_available():
-        assert isinstance(engine, _rs_bridge.EGraphEngine)
+        assert isinstance(_rs_bridge.make_egraph(), _rs_bridge.EGraphEngine)
     else:
-        assert type(engine) is EGraph
+        with pytest.raises(RuntimeError, match="markat._egraph_rs is not installed"):
+            _rs_bridge.make_egraph()
+
+
+def test_rust_names_path_matches_objects_path() -> None:
+    """Real Rust engine: standard rule names saturate exactly like objects."""
+    if not HAVE_RS:
+        return
+    by_name = _rs_bridge.EGraphEngine()
+    by_object = _rs_bridge.EGraphEngine()
+    for engine in (by_name, by_object):
+        x = _leaf(engine, "x", (4,))
+        zero = _scalar(engine, 0.0)
+        inner = engine.add(ENode("neg", (x,)), ClassMeta(shape=(4,), dtype=torch.float32))
+        engine.add(ENode("neg", (inner,)), ClassMeta(shape=(4,), dtype=torch.float32))
+        engine.add(ENode("sub", (x, zero)), ClassMeta(shape=(4,), dtype=torch.float32))
+    names = [name for name in _rs_bridge.standard_rule_names() if name in ("double_neg", "sub_zero")]
+    triggered_by_name = by_name.saturate(names, max_iterations=3)
+    triggered_by_object = by_object.saturate(
+        [RULES[name] for name in names], max_iterations=3
+    )
+    assert triggered_by_name == triggered_by_object
+    assert set(triggered_by_name) == {"double_neg", "sub_zero"}
+    assert _partition_signature(by_name) == _partition_signature(by_object)
 
 
 def test_rust_extension_rejects_unknown_class_ids() -> None:

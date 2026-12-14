@@ -139,8 +139,8 @@ jobs:
       - name: Install package
         run: python -m pip install -e ".[dev]"
 
-      # Build the compiled e-graph engine (the production path) so the suite
-      # below cannot silently fall back to the Python reference engine.
+      # Build the compiled e-graph engine (the only engine; the pass
+      # declines without it) so the suite below measures the production path.
       - uses: dtolnay/rust-toolchain@1.90.0
 
       - name: Install build tooling
@@ -175,18 +175,6 @@ jobs:
           python -m pytest -q
           --cov=markat
           --cov-branch
-          --cov-report=term-missing
-          --cov-report=xml
-
-      - name: Run tests on the Python reference engine
-        env:
-          MARKAT_EGRAPH: python
-          MARKAT_DEBUG_DUMP: _debug_dump
-        run: >
-          python -m pytest -q
-          --cov=markat
-          --cov-branch
-          --cov-append
           --cov-report=term-missing
           --cov-report=xml
 

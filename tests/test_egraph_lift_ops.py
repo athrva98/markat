@@ -3379,13 +3379,13 @@ def test_clone_emission_preserves_memory_format_when_rule_disabled(
     contiguous ``memory_format``) and values stay exact."""
     import markat.egraph.pass_runner as pass_runner_module
 
-    original = pass_runner_module.build_standard_rules
+    original = pass_runner_module.standard_rule_names
 
     def _without_redundant_clone():
-        return [r for r in original() if r.name != "redundant_clone"]
+        return [name for name in original() if name != "redundant_clone"]
 
     monkeypatch.setattr(
-        pass_runner_module, "build_standard_rules", _without_redundant_clone
+        pass_runner_module, "standard_rule_names", _without_redundant_clone
     )
     gm, events, reference, output = _run(monkeypatch, engine, module_type(), sample)
     assert events, engine

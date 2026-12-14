@@ -294,28 +294,20 @@ def egraph_census(hoist_report: Any) -> dict[str, Any]:
     }
 
 
-def current_egraph_engine() -> str:
-    """Engine that will run in this process, mirroring the bridge's selection."""
-    from markat.egraph._rs_bridge import requested_engine, rust_extension_available
+def egraph_parity_record(census: dict[str, Any], is_baseline: bool) -> dict[str, Any]:
+    """Rust-only parity record for the baseline cell.
 
-    if requested_engine() == "python":
-        return "python"
-    return "rust" if rust_extension_available() else "python"
-
-
-def egraph_parity_record(
-    census: dict[str, Any], engine: str, is_baseline: bool
-) -> dict[str, Any]:
-    """Both-engines parity record for the baseline cell (values filled by the
-    post-#316 measurement slice; today only the running engine's census is
-    present, the other engine stays None -- never fabricated)."""
-    record: dict[str, Any] = {
+    The dual-engine collapse left a single engine, so the record carries
+    the running (Rust) census under ``rust`` and keeps ``python`` as None
+    so the record shape is unchanged for downstream readers (the GPU
+    proof parser does not read the engine field).
+    """
+    return {
         "is_baseline_cell": bool(is_baseline),
-        "rust": census if engine == "rust" else None,
-        "python": census if engine == "python" else None,
-        "status": "awaiting post-#316 measurement slice (both engines)",
+        "rust": census,
+        "python": None,
+        "status": "rust-only engine (dual-engine collapse)",
     }
-    return record
 
 
 def census_onnx_proto(proto: onnx.ModelProto) -> dict[str, int]:
@@ -771,9 +763,7 @@ def run_real_cell(
         "egraph_distinct_rules": egraph["distinct_rules"],
         "egraph_node_delta": egraph["node_delta"],
         "egraph_parity": (
-            egraph_parity_record(egraph, current_egraph_engine(), True)
-            if is_baseline
-            else None
+            egraph_parity_record(egraph, True) if is_baseline else None
         ),
         "ep": list(bundle.ort_rollout_providers or ()),
         "ort_skip_reason": bundle.ort_rollout_skip_reason,
