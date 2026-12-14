@@ -48,6 +48,7 @@
 //! unique textual forms for the native engine to distinguish them; the
 //! equivalence tests use concrete integer extents for the same reason.
 
+pub mod cost;
 pub mod egraph;
 pub mod ematching;
 pub mod extract_dag;
@@ -66,6 +67,7 @@ mod python_api {
     use pyo3::prelude::*;
     use pyo3::types::{PyAny, PyList, PyTuple};
 
+    use crate::cost::{CostClass, CostContext, CostDim, CostNode};
     use crate::egraph::{Attr, ClassMeta, Dim, EGraph, ENode};
     use crate::ematching::{ematch, Pattern, Subst};
     use crate::extract_dag::{Island, NodeSpec};
@@ -573,11 +575,132 @@ mod python_api {
         ))
     }
 
+    /// Message prefix marking a pricing decline: the bridge catches exactly
+    /// this prefix and re-prices the island with the Python cost function.
+    /// Descriptor-shape errors use a different message and propagate.
+    const PRICING_FALLBACK_PREFIX: &str = "native pricing fallback: ";
+
+    fn cost_dim_from_python(value: &Bound<'_, PyAny>) -> PyResult<CostDim> {
+        let tuple = value.downcast::<PyTuple>().map_err(|_| {
+            PyValueError::new_err("price_enodes dimension descriptor must be a tuple")
+        })?;
+        let tag: i64 = tuple.get_item(0)?.extract()?;
+        match tag {
+            0 => Ok(CostDim::Int(tuple.get_item(1)?.extract()?)),
+            1 => Ok(CostDim::Symbol(tuple.get_item(1)?.extract()?)),
+            2 => Ok(CostDim::Mono {
+                coeff: tuple.get_item(1)?.extract()?,
+                factors: tuple.get_item(2)?.extract()?,
+            }),
+            3 => Ok(CostDim::Default),
+            other => Err(PyValueError::new_err(format!(
+                "price_enodes unknown dimension tag {other}"
+            ))),
+        }
+    }
+
+    fn cost_attr_from_python(value: &Bound<'_, PyAny>) -> PyResult<Attr> {
+        let tuple = value.downcast::<PyTuple>().map_err(|_| {
+            PyValueError::new_err("price_enodes attribute descriptor must be a tuple")
+        })?;
+        let tag: i64 = tuple.get_item(0)?.extract()?;
+        match tag {
+            0 => Ok(Attr::Int(tuple.get_item(1)?.extract()?)),
+            1 => Ok(Attr::Str(tuple.get_item(1)?.extract()?)),
+            2 => Ok(Attr::float(tuple.get_item(1)?.extract()?)),
+            3 => {
+                let mut items = Vec::new();
+                for item in tuple.get_item(1)?.try_iter()? {
+                    items.push(cost_attr_from_python(&item?)?);
+                }
+                Ok(Attr::Tuple(items))
+            }
+            4 => Ok(Attr::Other(tuple.get_item(1)?.extract()?)),
+            other => Err(PyValueError::new_err(format!(
+                "price_enodes unknown attribute tag {other}"
+            ))),
+        }
+    }
+
+    fn cost_class_from_python(value: &Bound<'_, PyAny>) -> PyResult<CostClass> {
+        let tuple = value
+            .downcast::<PyTuple>()
+            .map_err(|_| PyValueError::new_err("price_enodes class descriptor must be a tuple"))?;
+        let shape_value = tuple.get_item(0)?;
+        let shape = if shape_value.is_none() {
+            None
+        } else {
+            let mut dims = Vec::new();
+            for item in shape_value.try_iter()? {
+                dims.push(cost_dim_from_python(&item?)?);
+            }
+            Some(dims)
+        };
+        let dtype_value = tuple.get_item(1)?;
+        Ok(CostClass {
+            shape,
+            dtype_tag: if dtype_value.is_none() {
+                None
+            } else {
+                Some(dtype_value.extract()?)
+            },
+            dtype_known: tuple.get_item(2)?.extract()?,
+            is_const: tuple.get_item(3)?.extract()?,
+        })
+    }
+
+    /// Price candidate e-nodes with the native standard cost model.
+    ///
+    /// Descriptors are the bridge's tagged encodings (see `cost.rs`):
+    /// `classes` holds `(shape, dtype_tag, dtype_known, is_const)` tuples,
+    /// `nodes` holds `(op, arg class indices, attrs)` tuples, and
+    /// `bindings` holds `(name, value)` symbol pairs. Any input the native
+    /// pricing declines raises `ValueError` with the
+    /// [`PRICING_FALLBACK_PREFIX`] so the bridge re-prices in Python.
+    #[pyfunction]
+    #[pyo3(signature = (classes, nodes, bindings, work_scale, op_tiebreak, const_op_cost))]
+    fn price_enodes(
+        py: Python<'_>,
+        classes: &Bound<'_, PyAny>,
+        nodes: &Bound<'_, PyAny>,
+        bindings: &Bound<'_, PyAny>,
+        work_scale: f64,
+        op_tiebreak: f64,
+        const_op_cost: f64,
+    ) -> PyResult<Vec<f64>> {
+        let mut decoded_classes = Vec::new();
+        for item in classes.try_iter()? {
+            decoded_classes.push(cost_class_from_python(&item?)?);
+        }
+        let mut decoded_nodes = Vec::new();
+        for item in nodes.try_iter()? {
+            let item = item?;
+            let tuple = item.downcast::<PyTuple>().map_err(|_| {
+                PyValueError::new_err("price_enodes node descriptor must be a tuple")
+            })?;
+            let op: String = tuple.get_item(0)?.extract()?;
+            let args: Vec<usize> = tuple.get_item(1)?.extract()?;
+            let mut attrs = Vec::new();
+            for attr in tuple.get_item(2)?.try_iter()? {
+                attrs.push(cost_attr_from_python(&attr?)?);
+            }
+            decoded_nodes.push(CostNode { op, args, attrs });
+        }
+        let decoded_bindings: Vec<(String, i64)> = bindings.extract()?;
+        let context = CostContext::new(decoded_bindings, work_scale, op_tiebreak, const_op_cost);
+        // Pricing never calls back into Python, so release the GIL.
+        let priced = py.allow_threads(move || {
+            crate::cost::price_nodes(&decoded_nodes, &decoded_classes, &context)
+        });
+        priced.map_err(|reason| PyValueError::new_err(format!("{PRICING_FALLBACK_PREFIX}{reason}")))
+    }
+
     /// Python extension module entry point.
     #[pymodule]
     fn _egraph_rs(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.add_class::<RustEGraph>()?;
         module.add_function(wrap_pyfunction!(extract_dag, module)?)?;
+        module.add_function(wrap_pyfunction!(price_enodes, module)?)?;
         module.add("__version__", env!("CARGO_PKG_VERSION"))?;
         Ok(())
     }

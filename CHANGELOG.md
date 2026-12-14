@@ -39,6 +39,26 @@ All notable changes to Markat are documented here. This project follows
   `docs/gpu-proof.md` ("Golden graph pinning").
 
 ### Changed
+- MKT-1380 slice 1 (native Rust cost evaluation for extraction): the
+  standard `_make_enode_cost_fn` pricing is ported branch-for-branch to
+  `crates/markat-egraph/src/cost.rs` and priced for a whole island in one
+  `price_enodes` batch (bindings and the three scalar parameters passed
+  once) instead of one Python closure call per candidate e-node on the
+  bridge extract path. The closure now carries a `_markat_cost_params`
+  marker (only for the exact `RooflineCostModel` class, so a subclass
+  overriding `matmul_flops` keeps Python pricing); custom cost functions
+  are unchanged, and any input the native pricer does not reproduce
+  exactly (bound non-monomial symbolic extents, malformed arities, bool
+  extents, out-of-i64 values) declines the whole batch to Python pricing
+  rather than approximating. Selections, costs, and expansion counts are
+  byte-identical to the Python oracle across the extract_dag corpus and
+  the corpus entries (`shared_qkv_deep_dag`, `dynamic_shapes_mlp_vit`
+  pinned marked-vs-unmarked). Measured before/after on this host
+  (recorded, not asserted): at 7,502 candidate e-nodes the pricing step
+  drops from 53.8 ms (Python closures) to 20.7 ms (descriptor encode +
+  Rust), with snapshot sync at 16.7% of the post-saturation extract path
+  on the same island — snapshot reduction is therefore deferred to the
+  zero-snapshot slice, per the measured threshold.
 - MKT-1403 (dual-engine collapse, slice 4 of 4; delete the Python extract
   solver, completing the collapse): `egraph/extract.py` keeps island
   construction, annotation, and the `Island`/`Solution` types, but the
