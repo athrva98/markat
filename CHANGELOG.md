@@ -6,6 +6,34 @@ All notable changes to Markat are documented here. This project follows
 
 ## [Unreleased]
 
+### Added
+- MKT-1400 (owner-directed): golden-graph pinning for real models. The
+  gate-passing production graph per model is pinned by a checked-in
+  canonical signature (`tests/goldens/models/smolvla_base.json`:
+  baseline cell CI-pinned -- measured CPU production ~266 s vs fp32
+  ~1862 s (bundle identical to baseline) and fp8 ~8832 s, so no second
+  cell fits the 30-minute verify budget; the fp8 signature is recorded
+  in the same golden as an unpinned reference -- op census, node signatures,
+  tensor metadata, initializer content hashes including quantization
+  scales, whitelisted schedule facts -- execution metrics excluded by
+  design, see `scripts/graph_signature.py` for the canonicalization
+  contract). `scripts/capture_model_goldens.py` captures the golden on
+  CPU through the gate's exact production path (fixed torch threads,
+  gate-seeded examples, pinned checkpoint revision);
+  `scripts/verify_model_goldens.py` recomputes the pinned cells and
+  diffs them against the golden with first-divergence reporting. The
+  new `graph-pin-check` CI job (ubuntu-latest, 30 min, HF checkpoint
+  cached) gates `test`/`cargo`/`wheels` alongside `gpu-proof-check`,
+  so ordinary GPU-affecting changes are verified bit-exactly on
+  GitHub-hosted CPU runners instead of per-PR GPU runs; GPU execution
+  proof is required only when a golden intentionally changes.
+  Scope is now single-sourced in `scripts/gpu_scope.py` (the MKT-1396
+  list plus `gpu_scope.py` itself, the golden tooling, and
+  `tests/goldens/`), imported by `gpu-proof-check` from the base ref
+  and by `graph-pin-check` from the head checkout. No `src/markat`
+  code, thresholds, or emitted-graph semantics change. See
+  `docs/gpu-proof.md` ("Golden graph pinning").
+
 ### Changed
 - MKT-1402 (dual-engine collapse, slice 3 of 3; delete the Python
   saturation engine): following slice 2's Rust-only production path, the
