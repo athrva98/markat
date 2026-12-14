@@ -234,7 +234,11 @@ fn matmul_flops(a: &[i64], b: &[i64]) -> Result<f64, String> {
         } else {
             1
         };
-        return Ok((2 * m * k) as f64);
+        // The oracle computes `2.0 * m * k` stepwise (float(m) rounds
+        // first, then the float multiply by float(k)), which differs by
+        // ulps from rounding the exact product once when m >= 2^53.
+        // Mirror the oracle's operation order exactly.
+        return Ok(2.0 * m as f64 * k as f64);
     }
     let k = i128::from(a[a.len() - 1]);
     let m = if a.len() >= 2 {
@@ -918,6 +922,14 @@ mod tests {
             matmul_flops(&[4, 8], &[8, 16]).unwrap(),
             2.0 * 4.0 * 16.0 * 8.0
         );
+        // Vector branch (len(b) == 1): the oracle's stepwise `2.0 * m * k`
+        // rounds float(m) first. For m = 2^53 + 1 and k = 3 that lands one
+        // ulp below the exact product's single rounding — pin the stepwise
+        // value (and that it is not the exact-product value).
+        let huge = 9_007_199_254_740_993i64; // 2^53 + 1
+        let stepwise = matmul_flops(&[huge, 8], &[3]).unwrap();
+        assert_eq!(stepwise, 54_043_195_528_445_952.0f64);
+        assert_ne!(stepwise, (2 * i128::from(huge) * 3) as f64);
     }
 
     #[test]

@@ -1641,6 +1641,8 @@ def _parity_engine() -> Any:
     ids["pidim"] = leaf("pidim", (sympy.pi, 8))
     ids["floatconst"] = leaf("floatconst", (sympy.Float(2.5), 8))
     ids["oodim"] = leaf("oodim", (sympy.oo, 8))
+    ids["hugevec"] = leaf("hugevec", (9007199254740993, 8))
+    ids["v3"] = leaf("v3", (3,))
     eg.rebuild()
     return eg, ids
 
@@ -1659,6 +1661,8 @@ def _parity_cases(eg: Any, ids: dict[str, int]) -> list[ENode]:
         ENode("matmul", (ids["v1"], ids["v2"])),
         ENode("matmul", (a, c)),
         ENode("matmul", (ids["batch"], b)),
+        # Vector branch at m = 2^53 + 1: stepwise float rounding (reviewer fix).
+        ENode("matmul", (ids["hugevec"], ids["v3"])),
         ENode("cat", (a, a), (1,)),
         ENode("cat", (a, a), (-1,)),
         ENode("slice", (a,), (0, 1, 3)),
@@ -1842,6 +1846,31 @@ def test_bridge_extract_with_standard_fn_matches_python_priced_oracle() -> None:
     assert _native_batch(eg, fn, [node.enode for node in island.nodes]) == [
         node.cost for node in island.nodes
     ]
+
+
+def test_instance_overridden_matmul_flops_stays_on_python_pricing() -> None:
+    """An instance-attribute ``matmul_flops`` override keeps Python pricing."""
+    from markat.cost_model import RooflineCostModel
+    from markat.egraph.pass_runner import _make_enode_cost_fn
+
+    eg = _engine()
+    x = _leaf(eg, "x")
+    w = _leaf(eg, "w")
+    root = eg.add(ENode("matmul", (x, w)), _meta())
+    eg.rebuild()
+    model = RooflineCostModel()
+    calls: list[tuple[Any, Any]] = []
+
+    def counting(shape_a: Any, shape_b: Any) -> float:
+        calls.append((shape_a, shape_b))
+        return 123.0
+
+    model.matmul_flops = counting  # type: ignore[method-assign]
+    fn = _make_enode_cost_fn(model, {})
+    assert getattr(fn, "_markat_cost_params", None) is None
+    entries = eg.extract_best(fn, roots=[root])
+    assert calls
+    assert entries[eg.find(root)][1].op == "matmul"
 
 
 def test_pricing_batch_length_mismatch_is_rejected() -> None:
