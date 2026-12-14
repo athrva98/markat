@@ -7,6 +7,20 @@ All notable changes to Markat are documented here. This project follows
 ## [Unreleased]
 
 ### Changed
+- MKT-1399 (dual-engine collapse, slice 1 of 3; behavior-preserving prep):
+  the driver-side slice helpers (`static_slice_bounds`, `PLAIN_SLICE`,
+  `PRUNABLE_SLICE`, `_int_attrs`) and `slot_algebra_enabled` move from
+  `egraph/rules.py` to their canonical home in `egraph/slots.py` (rules.py
+  imports them back, so existing import paths keep working); the Rust bridge
+  now also accepts rule-name strings in `saturate`/`saturate_step` alongside
+  rule objects and exposes `standard_rule_names()` filtered by
+  `MARKAT_SLOT_ALGEBRA` (70 names, 45 with the slot algebra off);
+  `extract_dag` reports its real branch-and-bound expansion count over the
+  FFI instead of a fabricated 0, preserving the corpus expansion pin; and
+  Rust golden triggered/partition signatures for every equivalence scenario
+  are checked in under `tests/golden/` as the post-collapse oracle. No
+  behavior change: the pass runner still passes rule objects and both
+  engines stay green.
 - MKT-1396 (owner-directed 2026-12-13, "no CI, proof txt"): the
   self-hosted `smolvla-gate` job is removed from `.github/workflows/ci.yml`
   entirely -- nothing GPU-related runs automatically from GitHub, on any

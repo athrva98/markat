@@ -13,6 +13,7 @@ extension. The wheels CI job runs the same adapter against the real extension.
 from __future__ import annotations
 
 import types
+from typing import Any
 
 import pytest
 import torch
@@ -115,14 +116,20 @@ class _FakeRustEGraph:
             )
         return result
 
+    @staticmethod
+    def standard_rule_names() -> list[str]:
+        return [rule.name for rule in RULES]
+
     def saturate(self, names: list[str], max_iterations: int, node_limit: int) -> list[str]:
         return self._graph.saturate(
-            [RULES_BY_NAME[name] for name in names], max_iterations, node_limit
+            [RULES_BY_NAME[name] for name in names if name in RULES_BY_NAME],
+            max_iterations,
+            node_limit,
         )
 
     def saturate_step(self, names: list[str], node_limit: int) -> list[str] | None:
         engine = self._graph
-        rules = [RULES_BY_NAME[name] for name in names]
+        rules = [RULES_BY_NAME[name] for name in names if name in RULES_BY_NAME]
         if engine.num_nodes >= node_limit:
             return None
         pending: list[tuple[int, int, str]] = []
@@ -201,6 +208,7 @@ def _fake_extract_dag(
         solution.total,
         solution.bound,
         solution.greedy_total,
+        solution.expansions,
     )
 
 
@@ -347,6 +355,107 @@ def test_adapter_native_step_and_budget() -> None:
     assert engine.saturate_step(RULES, node_limit=2500) == ["double_neg"]
     assert engine.saturate_step(RULES, node_limit=2500) is None
     assert engine.saturate_step(RULES, node_limit=1) is None
+
+
+def test_adapter_saturate_accepts_rule_names() -> None:
+    """A rule-name list drives the native loop exactly like the objects."""
+
+    def build(engine) -> None:
+        x = _leaf(engine, "x", (4,))
+        inner = engine.add(ENode("neg", (x,)), ClassMeta(shape=(4,), dtype=torch.float32))
+        engine.add(ENode("neg", (inner,)), ClassMeta(shape=(4,), dtype=torch.float32))
+
+    names = ["double_neg"]
+    by_name = _engine()
+    build(by_name)
+    assert by_name.saturate(names, max_iterations=3) == ["double_neg"]
+    by_object = _engine()
+    build(by_object)
+    assert by_object.saturate([RULES_BY_NAME["double_neg"]], max_iterations=3) == ["double_neg"]
+    assert _state(by_name) == _state(by_object)
+
+    stepping = _engine()
+    build(stepping)
+    assert stepping.saturate_step(names, node_limit=2500) == ["double_neg"]
+    assert stepping.saturate_step(names, node_limit=2500) is None
+    assert stepping.saturate_step(names, node_limit=1) is None
+
+
+def test_adapter_saturate_unknown_rule_name_is_inert() -> None:
+    """An unknown native name matches nothing, as in the Rust loop."""
+    engine = _engine()
+    x = _leaf(engine, "x", (4,))
+    engine.add(ENode("neg", (x,)), ClassMeta(shape=(4,), dtype=torch.float32))
+    assert engine.saturate(["no_such_rule"], max_iterations=3) == []
+    assert engine.saturate_step(["no_such_rule"], node_limit=2500) is None
+
+
+def test_adapter_saturate_rejects_mixed_rule_lists() -> None:
+    engine = _engine()
+    _leaf(engine, "x", (4,))
+    mixed = ["double_neg", RULES_BY_NAME["double_neg"]]
+    with pytest.raises(TypeError, match="all rule objects or all rule-name strings"):
+        engine.saturate(mixed, max_iterations=3)
+    with pytest.raises(TypeError, match="all rule objects or all rule-name strings"):
+        engine.saturate_step(mixed, node_limit=2500)
+
+
+def test_standard_rule_names_matches_python_names_under_both_envs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("MARKAT_SLOT_ALGEBRA", raising=False)
+    enabled = _rs_bridge.standard_rule_names(backend=_fake_module())
+    assert enabled == [rule.name for rule in build_standard_rules()]
+    assert len(enabled) == 70
+
+    monkeypatch.setenv("MARKAT_SLOT_ALGEBRA", "0")
+    disabled = _rs_bridge.standard_rule_names(backend=_fake_module())
+    assert disabled == [rule.name for rule in build_standard_rules()]
+    assert len(enabled) - len(disabled) == 25
+    assert all(
+        name.startswith(("layout_canonical_", "layout_pushdown_"))
+        for name in enabled
+        if name not in disabled
+    )
+
+
+def test_standard_rule_names_requires_extension(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_rs_bridge, "_rs", None)
+    with pytest.raises(RuntimeError, match="not installed"):
+        _rs_bridge.standard_rule_names()
+
+
+def test_adapter_extract_best_reports_real_expansions(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The bridge Solution carries the native expansion count, not a 0."""
+    import markat.egraph.extract as extract_mod
+
+    engine = _engine()
+    leaf = _leaf(engine, "post_leaf", (4,))
+    cheap = engine.add(ENode("cheap", (leaf,)), ClassMeta(shape=(4,)))
+    expensive = engine.add(ENode("expensive", (leaf,)), ClassMeta(shape=(4,)))
+    root = engine.merge(cheap, expensive)
+    engine.rebuild()
+
+    def cost(enode: ENode, graph) -> float:
+        return {"cheap": 1.0, "expensive": 10.0}.get(enode.op, 0.0)
+
+    captured: list[Any] = []
+    real_extract = extract_mod.extract_best
+
+    def capturing(graph, node_cost_fn, roots=None, **kwargs):
+        selection, solution = extract_mod.extract_best_with_stats(
+            graph, node_cost_fn, roots, **kwargs
+        )
+        captured.append(solution)
+        return selection
+
+    extract_mod.extract_best = capturing
+    try:
+        best = engine.extract_best(cost)
+    finally:
+        extract_mod.extract_best = real_extract
+    assert best[engine.find(root)][1].op == "cheap"
+    assert [solution.expansions for solution in captured] == [1]
 
 
 def test_adapter_generic_rule_path_matches_reference() -> None:
