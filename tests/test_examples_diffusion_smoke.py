@@ -650,9 +650,10 @@ def test_notebook_structure_mirrors_demo_api() -> None:
     assert "randomly initialized" in markdown.lower()
     assert "closed-loop" in markdown.lower()
     assert "external" in markdown.lower()
-    # Version framing: the INT8 cache row needs MKT-306 (post-0.4.1) and
-    # degrades to an explicit unavailable row (never a mid-run crash).
-    assert "0.4.1" in markdown
+    # Version framing: the INT8 cache row needs markat 0.5.0 or newer
+    # (MKT-306 first shipped in 0.5.0) and degrades to an explicit
+    # unavailable row on older installs (never a mid-run crash).
+    assert "0.5.0" in markdown
     assert "unavailable" in markdown.lower()
     assert "scene_cache_quantization" in markdown
     # Library from PyPI, never an editable/dev install; demo module via clone.
