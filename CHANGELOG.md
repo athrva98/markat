@@ -583,6 +583,30 @@ All notable changes to Markat are documented here. This project follows
   per layer), attempts unchanged, and the per-layer scheme map is identical
   before/after; planner/quant/305/1338/1339/corpus suites pin the identical
   selections.
+- MKT-1369: hard real-model CI gate (`scripts/real_model_gate.py` + the
+  `smolvla-gate` job in `.github/workflows/ci.yml`). The gate runs a real
+  pretrained checkpoint (CLI-selected, default `lerobot/smolvla_base`) through
+  the default pipeline -- `hoist_loop_invariant_conditioning` +
+  `export_hoisted_bundle` on the `tensorrt_thor` profile -- across a
+  quantization matrix enumerated programmatically from the profile's
+  `allowed_schemes` (no-quant baseline plus every admitted scheme).
+  Per cell it asserts exception-free completion, ONNX checker validity,
+  ORT-vs-torch fidelity SQNR at or above the config's own default floor, and
+  the verified-pristine census (step-graph `ScatterND` == 0, structural
+  horizontal-fusion events > 0, and algebraic e-graph extraction work --
+  extractions, triggered rules, summed node delta -- beyond the documented
+  trivial-3 baseline as an interim floor; final e-graph floors are pinned by
+  the post-#316 measurement slice); a failing cell records its traceback, the
+  matrix continues, and the process exits nonzero. No fallback configuration
+  is ever substituted. The `smolvla-gate` job runs on the owner's registered
+  self-hosted GPU runner `markat-gpu` (`[self-hosted, gpu, windows]`, online):
+  GitHub-hosted CPU runners cannot verify the BF16/FP8 cells (#246).
+  On today's code the gate is RED by design: the default pipeline crashes in
+  the algebraic phase on this graph (#316) and FP8 fidelity sits below the
+  SQNR floor (#259 V4) -- the job stays red until those root causes land.
+  Unit tests for matrix enumeration, census, and failure aggregation live in
+  `tests/test_real_model_gate.py`. No `src/markat` code changed.
+
 - MKT-1340 (#255 extensions): repeat_interleave KV + chunk-spelling RoPE.
   Census (torch 2.13, auto + export ingests): pure
   ``k.repeat_interleave(n_rep, dim=1)`` eager GQA chains counted 0 (the
