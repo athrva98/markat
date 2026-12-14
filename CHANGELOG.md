@@ -6,6 +6,118 @@ All notable changes to Markat are documented here. This project follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-14
+
+### Release highlights
+
+#### New features
+
+- Per-island e-graph saturation with size-aware equal-cost acceptance
+  (MKT-1376, #338): each connected island saturates, prices, and splices
+  individually under the node limit instead of the whole graph being
+  skipped when it exceeds the limit; on the real SmolVLA graphs accepted
+  extractions went 3 -> 87 with both engines identical.
+- Whole-block lifting of functional SDPA and LayerNorm into the e-graph
+  (MKT-1379, #342), plus cross-wall layout commutation rules for the
+  lifted nodes and block-template recipe-probe support for whole-block
+  ops (MKT-1391, #343).
+- Transpose/permute-operand matmul associativity and duality rules in
+  both engines (MKT-1377, #328), including the batched tiers
+  (MKT-1352, #307).
+- SymDim symbolic slot extents (MKT-1383, #340): extents canonicalise to
+  monomials and split/merge factorises in the slot algebra, so layout
+  rules fire on dynamic shapes instead of declining every symbolic axis.
+- Opt-in quantization paths that landed after 0.4.1 and first ship in
+  0.5.0: AWQ activation-aware scaling (MKT-303, #185), GPTQ
+  Hessian-compensated rounding (MKT-302, #210), scene-cache QDQ
+  compression for hoisted bundles (MKT-306, #200), INT4 groupwise export
+  (MKT-235, #190; plannable on the generic profile, MKT-234, #195), and
+  streaming histogram calibration (MKT-304, #183). Three Colab examples
+  exercise the ResNet-18 INT8, ViT AWQ/GPTQ, and diffusion-bundle paths
+  (MKT-1301, #214/#215/#240).
+
+#### Fixes
+
+- Semilattice dtype/shape conflict lattice on e-class metadata
+  (MKT-1381, #339): conflicting merges record a monotone poison reason
+  instead of silently discarding one side, and extraction declines
+  dtype-conflicted sinks. Double conflicts (shape and dtype together)
+  now record the dtype reason, which dominates shape poison
+  (MKT-1397, #350).
+- Quantization sensitivity blindness fix (MKT-1370, #320): calibration
+  sensitivity, the distortion budget, and the end-to-end guardrail now
+  cover every tensor output of a graph, not only the primary one --
+  107 of 108 outputs on the real SmolVLA scene graph were previously
+  priced at ~zero distortion and could be assigned the
+  lowest-precision candidate while output 0 certified the guardrail.
+- Bundle-level matched-rollout guardrail in the loop hoister
+  (MKT-1378, #325): the matched scene+step rollout is evaluated after
+  planning and escalated per graph on a miss, instead of trusting
+  per-graph acceptance that cannot see cross-graph composition.
+- FP32 compute contract at ONNX export (MKT-1373, #346): bf16/float64
+  elementwise ops that ORT CPU cannot execute (or that are
+  schema-invalid in bf16) are recomputed in FP32 and cast back to the
+  boundary dtype, so INT8/FP8/no-quant SmolVLA denoise graphs load and
+  execute on CPU ORT instead of failing at runtime.
+- Exporter ORT verification now certifies every exported output, not
+  only output 0 (MKT-1374, #346); a corrupt second-or-later output no
+  longer ships behind a perfect output-0 score.
+- The FWHT insertion gate measures every graph output instead of only
+  the primary output (MKT-1375, #346), so a rotation that helps output
+  0 while harming a later output is declined.
+- Tied/shared `nn.MultiheadAttention` conversion rewrites every call
+  site of the tied module (MKT-1367, #318) instead of corrupting later
+  sites after replacing the first.
+- #316 crash fix (MKT-1368, #322): e-graph extraction no longer flips
+  operand dtypes; the dtype-mismatched `index_put` crash on the real
+  SmolVLA graph is declined by the extraction guard instead.
+
+#### Performance and determinism
+
+- Deterministic extraction budget (MKT-1393, #345): the exact/greedy
+  fallback switch counts branch-and-bound expansions, never wall-clock
+  or CPU time, so equal-cost tie selections no longer flip run-to-run
+  on a loaded host (the chunk-projection CI flake) and island class
+  iteration is in explicit ascending order.
+- FWHT gate determinism (#206): both SQNR arms of the insertion gate
+  measure in float64, so quantizer tie-flips under CPU dispatch
+  rounding (measured 1.48 dB of float32 movement) no longer flip the
+  approve/refuse decision across CI hosts.
+- Native Rust cost evaluation for extraction (MKT-1380, #356): a whole
+  island is priced in one batched native call instead of one Python
+  closure call per candidate e-node; selections are byte-identical to
+  the Python oracle.
+- RSS planner fix (MKT-1371, #321): the degenerate zero-distortion scan
+  runs in bounded row blocks instead of materializing full-weight
+  predicates, restoring the quantization-mode peak-RSS gate (measured
+  growth ~130 MB pre-fix against the cap, ~31.7-32.1 MB post-fix, no
+  threshold change).
+
+#### CI, infrastructure, and behavior changes
+
+- Manual GPU proof gate (MKT-1396, #348): the self-hosted `smolvla-gate`
+  CI job is removed; GPU verification is a deterministic proof text
+  auto-parsed in CI and bound to the PR head SHA, with the parser
+  aligned to the emitted profile and SQNR floor (MKT-1398, #349) and
+  the self-hosted job restricted to same-repo code before its removal
+  (MKT-1395, #347).
+- Golden-graph pinning for real models (MKT-1400, #354): the
+  gate-passing production graph per model is pinned by a checked-in
+  canonical signature and recomputed by the additive `graph-pin-check`
+  CPU CI job; it does not replace or exempt the GPU proof.
+- CI `test` job timeout raised 45 -> 90 minutes (MKT-1392, #344).
+- **Behavior change -- dual-engine collapse: the e-graph engine is
+  Rust-only** (MKT-1399 #351, MKT-1401 #352, MKT-1402 #353, MKT-1403
+  #355). `MARKAT_EGRAPH=python` is ignored (it warns once per process),
+  the Python saturation and extract engines are deleted, and without
+  `markat._egraph_rs` a direct extraction call raises the
+  missing-extension diagnostic while the pass runner declines at engine
+  construction with an `egraph_declined_missing_extension` diagnostic
+  and leaves the graph unchanged -- there is no Python-engine fallback
+  any more. Rust-path production outputs are unchanged.
+
+The detailed entries folded from `[Unreleased]` follow.
+
 ### Added
 - MKT-1400 (owner-directed): golden-graph pinning for real models. The
   gate-passing production graph per model is pinned by a checked-in

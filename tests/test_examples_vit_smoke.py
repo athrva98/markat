@@ -574,9 +574,10 @@ def test_notebook_structure_mirrors_demo_api() -> None:
     )
     # Honest-scope framing: random init, mechanics demo, no accuracy claim.
     assert "randomly initialized" in markdown.lower()
-    # Version framing: AWQ/GPTQ rows need a post-0.4.1 release and
-    # degrade to explicit unavailable rows (never a mid-run crash).
-    assert "0.4.1" in markdown
+    # Version framing: AWQ/GPTQ rows need markat 0.5.0 or newer (the
+    # first release containing them) and degrade to explicit unavailable
+    # rows on older installs (never a mid-run crash).
+    assert "0.5.0" in markdown
     assert "unavailable" in markdown.lower()
     # Library from PyPI, never an editable/dev install; demo module via clone.
     assert "!pip install markat" in code
