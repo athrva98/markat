@@ -6,6 +6,38 @@ All notable changes to Markat are documented here. This project follows
 
 ## [Unreleased]
 
+### Added
+- MKT-1400 (owner-directed): golden-graph pinning for real models. The
+  gate-passing production graph per model is pinned by a checked-in
+  canonical signature (`tests/goldens/models/smolvla_base.json`:
+  baseline cell CI-pinned -- measured CPU production ~266 s vs fp32
+  ~1862 s (bundle identical to baseline) and fp8 ~8832 s, so no second
+  cell fits the 30-minute verify budget; the fp8 signature is recorded
+  in the same golden as an unpinned reference -- op census, node signatures,
+  tensor metadata, initializer content hashes including quantization
+  scales, whitelisted schedule facts -- execution metrics excluded by
+  design, see `scripts/graph_signature.py` for the canonicalization
+  contract). `scripts/capture_model_goldens.py` captures the golden on
+  CPU through the gate's exact production path (fixed torch threads,
+  gate-seeded examples, pinned checkpoint revision);
+  `scripts/verify_model_goldens.py` recomputes the pinned cells and
+  diffs them against the golden with first-divergence reporting. The
+  new `graph-pin-check` CI job (ubuntu-latest, 30 min, HF checkpoint
+  cached) gates `test`/`cargo`/`wheels` alongside `gpu-proof-check`
+  as an additive CI-executed CPU structural drift check; it does not
+  replace or exempt the GPU proof, which remains required on every
+  GPU-affecting PR (an exemption on pin-pass was deliberately not
+  implemented -- the pin covers baseline structure only, and
+  structure is not executed fidelity). Bit-exact reproduction on
+  GitHub-hosted ubuntu runners from the Windows-captured golden is
+  pending this PR's own `graph-pin-check` run as evidence.
+  Scope is now single-sourced in `scripts/gpu_scope.py` (the MKT-1396
+  list plus `gpu_scope.py` itself, the golden tooling, and
+  `tests/goldens/`), imported by both jobs from the base ref for the
+  scope decision. No `src/markat`
+  code, thresholds, or emitted-graph semantics change. See
+  `docs/gpu-proof.md` ("Golden graph pinning").
+
 ### Changed
 - MKT-1403 (dual-engine collapse, slice 4 of 4; delete the Python extract
   solver, completing the collapse): `egraph/extract.py` keeps island
