@@ -38,15 +38,27 @@ cell. Skipped verification (no fidelity metrics) is a cell failure, never a
 pass. Latency is recorded per cell only; nothing is asserted on wall time.
 
 A failing cell records its traceback and the matrix continues; the process
-exits 1 if any cell fails. ``--strict`` is accepted so the CI invocation is
+exits 1 if any cell fails. ``--strict`` is accepted so the invocation is
 explicit -- the gate has no lax mode.
+
+There is no automatic CI execution of this gate (MKT-1396): contributors run
+it manually on their own GPU machines and attach evidence to their PR.
+``--proof-out PATH`` additionally writes a deterministic proof text (see
+``format_proof``) after the matrix run; the proof contract is parsed by
+``scripts/parse_gpu_proof.py`` in CI. Proof writing never changes gate
+assertions or the exit code, and no proof is written on the early-return
+paths (matrix enumeration or checkpoint load failure), which exit 1 with
+their traceback exactly as before.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
+import platform
 import re
+import subprocess
 import sys
 import time
 import traceback
@@ -491,6 +503,168 @@ def format_table(results: Sequence[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+PROOF_MAGIC = "markat-gpu-proof/v1"
+
+
+def _fmt_db(value: Any) -> str:
+    """Fixed two-decimal dB rendering; ``n/a`` when the measurement is absent."""
+    return "n/a" if value is None else f"{float(value):.2f}"
+
+
+def _fmt_count(value: Any) -> str:
+    """Integer rendering; ``n/a`` when the count is absent."""
+    return "n/a" if value is None else str(int(value))
+
+
+def format_proof(
+    results: Sequence[dict[str, Any]],
+    exit_code: int,
+    *,
+    git_sha: str,
+    model: str,
+    checkpoint_revision: str | None,
+    profile: str,
+    device: str,
+    gpu_name: str,
+    compute_capability: str | None,
+    python_version: str,
+    torch_version: str,
+    onnxruntime_version: str,
+    sqnr_floor_db: float,
+) -> str:
+    """Deterministic proof text for one completed matrix run (MKT-1396).
+
+    This text is the contract ``scripts/parse_gpu_proof.py`` validates in
+    CI: a fixed ``markat-gpu-proof/v1`` magic line, fixed-order header
+    fields, one line per cell in matrix enumeration order, then the
+    ``cells passed: X/Y`` and ``exit_code=N`` summary lines. Field order,
+    labels and two-decimal rendering are canonical so two runs of the same
+    commit produce byte-identical proofs that maintainers can diff.
+    """
+    lines = [
+        PROOF_MAGIC,
+        f"git_sha: {git_sha}",
+        f"model: {model}",
+        f"checkpoint_revision: {checkpoint_revision if checkpoint_revision is not None else 'unpinned'}",
+        f"profile: {profile}",
+        f"device: {device}",
+        f"gpu_name: {gpu_name}",
+        f"compute_capability: {compute_capability if compute_capability is not None else 'n/a'}",
+        f"python_version: {python_version}",
+        f"torch_version: {torch_version}",
+        f"onnxruntime_version: {onnxruntime_version}",
+        f"sqnr_floor_db: {float(sqnr_floor_db):.2f}",
+    ]
+    passed = 0
+    for result in results:
+        passed += 1 if result.get("passed") else 0
+        lines.append(
+            f"cell: {result.get('cell')} "
+            f"result: {'PASS' if result.get('passed') else 'FAIL'} "
+            f"sqnr_db={_fmt_db(result.get('sqnr_db'))} "
+            f"floor_db={_fmt_db(result.get('floor_db'))} "
+            f"scatternd_step={_fmt_count(result.get('step_scatternd'))} "
+            f"scatternd_scene={_fmt_count(result.get('scene_scatternd'))} "
+            f"fusion_events={_fmt_count(result.get('fusion_events'))} "
+            f"egraph_extractions={_fmt_count(result.get('egraph_extractions'))} "
+            f"egraph_triggered_total={_fmt_count(result.get('egraph_triggered_total'))} "
+            f"egraph_node_delta={_fmt_count(result.get('egraph_node_delta'))}"
+        )
+    lines.append(f"cells passed: {passed}/{len(results)}")
+    lines.append(f"exit_code={int(exit_code)}")
+    return "\n".join(lines) + "\n"
+
+
+def _git_sha_from(git_stdout: str | None, env_value: str | None) -> str:
+    """Proof SHA: ``git rev-parse HEAD`` output, else ``MARKAT_GIT_SHA``, else unknown."""
+    if git_stdout is not None and git_stdout.strip():
+        return git_stdout.strip()
+    if env_value is not None and env_value.strip():
+        return env_value.strip()
+    return "unknown"
+
+
+def _probe_git_sha() -> str:
+    """Resolve the proof SHA from the checkout, falling back to the env override."""
+    git_stdout: str | None = None
+    try:
+        completed = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        completed = None
+    if completed is not None and completed.returncode == 0:
+        git_stdout = completed.stdout
+    return _git_sha_from(git_stdout, os.environ.get("MARKAT_GIT_SHA"))
+
+
+def _proof_device_info(device: str) -> tuple[str, str, str | None]:
+    """(device label, GPU name, compute capability) for the proof header."""
+    if device != "cuda":
+        return "CPU", "n/a", None
+    try:
+        capability = torch.cuda.get_device_capability(0)
+        return "CUDA", torch.cuda.get_device_name(0), f"{capability[0]}.{capability[1]}"
+    except Exception:
+        return "CUDA", "unknown", "unknown"
+
+
+def _onnxruntime_proof_version() -> str:
+    """ONNX Runtime version for the proof header, or ``unavailable`` if unimportable."""
+    try:
+        import onnxruntime as ort
+
+        return str(ort.__version__)
+    except Exception:
+        return "unavailable"
+
+
+def write_proof(
+    path: Path,
+    results: Sequence[dict[str, Any]],
+    exit_code: int,
+    *,
+    model: str,
+    profile_name: str,
+    sqnr_floor_db: float,
+    device: str,
+) -> bool:
+    """Write ``format_proof`` output to *path*; False (with a warning) on failure.
+
+    Proof writing is evidence production, never a gate cell: a failure to
+    write the proof file is reported on stderr but never changes the gate
+    exit code computed from the matrix results.
+    """
+    device_label, gpu_name, capability = _proof_device_info(device)
+    text = format_proof(
+        results,
+        exit_code,
+        git_sha=_probe_git_sha(),
+        model=model,
+        checkpoint_revision=revision_for_model(model),
+        profile=profile_name,
+        device=device_label,
+        gpu_name=gpu_name,
+        compute_capability=capability,
+        python_version=platform.python_version(),
+        torch_version=str(torch.__version__),
+        onnxruntime_version=_onnxruntime_proof_version(),
+        sqnr_floor_db=sqnr_floor_db,
+    )
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    except OSError as exc:
+        print(f"real_model_gate: WARNING: could not write GPU proof to {path}: {exc}", flush=True)
+        return False
+    print(f"real_model_gate: wrote GPU proof to {path}", flush=True)
+    return True
+
+
 def _load_policy_inputs(model_id: str, device: str) -> dict[str, Any]:
     """Load the pretrained policy and build harness examples from its observation spec."""
     from huggingface_hub import snapshot_download
@@ -618,6 +792,15 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="exit 1 if any cell fails (always the behavior; no lax mode exists)",
     )
+    parser.add_argument(
+        "--proof-out",
+        default=None,
+        help=(
+            "after the matrix run, write the deterministic GPU proof text "
+            "accepted by scripts/parse_gpu_proof.py to this path "
+            "(evidence only; never changes the exit code)"
+        ),
+    )
     args = parser.parse_args(argv)
 
     profile = TargetBackendProfile.tensorrt_thor()
@@ -661,6 +844,16 @@ def main(argv: list[str] | None = None) -> int:
     )
     print(format_table(results), flush=True)
     exit_code = aggregate_exit_code(results)
+    if args.proof_out:
+        write_proof(
+            Path(args.proof_out),
+            results,
+            exit_code,
+            model=args.model,
+            profile_name=profile.name,
+            sqnr_floor_db=floor,
+            device=device,
+        )
     summary = {
         "model": args.model,
         "profile": profile.name,

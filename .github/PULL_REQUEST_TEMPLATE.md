@@ -6,6 +6,13 @@
 
 <!-- Explain the problem, the expected behaviour, and any relevant target constraints. -->
 
+## GPU Proof
+
+<!-- GPU-affecting PRs only (see docs/gpu-proof.md): paste the proof.txt from
+`python scripts/real_model_gate.py --model lerobot/smolvla_base --strict --proof-out proof.txt`
+here in a fenced text block. CI parses it from the base ref and fails fast
+if it is absent, invalid, or bound to a different SHA than the PR head. -->
+
 ## Coverage
 
 Before (base commit): <!-- tests, total branch coverage, statements/branches -->
