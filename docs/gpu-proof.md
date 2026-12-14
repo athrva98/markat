@@ -26,7 +26,20 @@ GPU-affecting paths are:
 - `src/markat/simplifier.py`
 - `scripts/real_model_gate.py`
 - `scripts/parse_gpu_proof.py`
+- `scripts/gpu_scope.py`
+- `scripts/capture_model_goldens.py`
+- `scripts/verify_model_goldens.py`
+- `tests/goldens/`
 - `.github/workflows/ci.yml`
+
+This list has one source of truth, `scripts/gpu_scope.py`
+(`GPU_AFFECTING_PATTERNS`), shared by `gpu-proof-check` and the
+`graph-pin-check` job below -- both import it from the base ref for
+the scope decision, so neither gate can be skipped by shrinking the
+list in the PR head. `scripts/gpu_scope.py` and the golden tooling/`tests/goldens/`
+are in scope deliberately: editing the scope or the verifier must not
+be able to silently skip either gate, and a golden update is by
+definition an intentional production-graph change.
 
 If none of these paths changed, `gpu-proof-check` passes immediately.
 For `push` and `workflow_dispatch` events the job also passes: proofs
@@ -138,6 +151,72 @@ fails loudly, with a named reason per failure, on:
 You can run the same parser locally before pushing:
 `python scripts/parse_gpu_proof.py proof.txt --expected-sha <head-sha>`.
 
+## Golden graph pinning (CPU CI check)
+
+Since MKT-1400 the gate-passing graph per real model is also pinned as a
+checked-in **golden**: `tests/goldens/models/<model>.json` holds a
+canonical production-structure signature per pinned cell (op census,
+node signatures, tensor metadata, initializer content hashes including
+quantization scales, and whitelisted schedule facts -- never execution
+metrics such as SQNR; see `scripts/graph_signature.py` for the
+canonicalization contract). The `graph-pin-check` CI job
+(ubuntu-latest, 30 minutes) recomputes the pinned cells on CPU with
+`scripts/verify_model_goldens.py` and fails when production structure
+diverges from the golden for any reason. This check is **additive**:
+it does not replace or exempt the GPU proof. `gpu-proof-check` still
+requires a head-SHA-bound proof on every GPU-affecting PR, and
+`test`/`cargo`/`wheels` need both jobs -- a passing pin never waives
+the proof, and a passing proof never waives the pin. (One
+qualification: the checked-in golden was captured on a Windows CPU
+host, so bit-exact reproduction on GitHub-hosted ubuntu runners is
+pending this PR's own `graph-pin-check` run as evidence --
+cross-host determinism is unproven until that run passes.)
+
+The split is deliberate: **CPU-captured goldens pin CPU production**
+(the graphs are computed by the same hoist+simplify+export code on
+CPU, with fixed torch threads and seeds), giving CI-executed
+structural drift detection on every later PR; **GPU execution proof
+covers executed fidelity** and remains required on every
+GPU-affecting PR, unchanged. Exempting the proof when the pin passes
+was considered and deliberately not implemented: the pin covers the
+baseline cell's structure only (fp8/int8 scale production is not
+CPU-recomputed -- see the measured limitation below), and reproduced
+structure is not executed fidelity, so an exemption would reopen the
+quantized-path hole. That tradeoff needs explicit owner design
+sign-off before any exemption exists.
+
+### Updating a golden (intentional graph change)
+
+1. Recapture on CPU:
+   `python scripts/capture_model_goldens.py --model lerobot/smolvla_base`
+   (pinned subset by default; `--cells all` captures the full matrix).
+   Review the golden diff in the PR and explain the intended graph
+   change in the PR body.
+2. Attach a fresh GPU proof (above). A golden update touches
+   production paths and/or `tests/goldens/`, both in GPU scope, so
+   `gpu-proof-check` fails fast until a valid proof bound to the head
+   SHA is present -- the proof requirement cannot be bypassed by
+   changing only the golden.
+3. `graph-pin-check` must pass against the new golden on the same head.
+
+### Multi-model convention
+
+One golden file per model: `tests/goldens/models/<model>.json` (model
+short name). `capture_model_goldens.py --model <id>` and
+`verify_model_goldens.py --model <id>` are generic over the model id;
+SmolVLA (`lerobot/smolvla_base`) is the first pinned model. The pinned
+subset recorded in the golden's `pinned_cells` is the unquantized
+baseline cell, chosen from measured CPU production times on the
+capture host (torch CPU, 4 threads): baseline ~266 s, while the
+planner-driven fp32 cell took ~1862 s and produced a bundle identical
+to baseline, and the fp8 cell took ~8832 s. No second cell fits the
+30-minute CI verify budget alongside installs, so CI recomputes the
+baseline cell exactly; the fp8 signature captured in the same golden
+remains a recorded (unpinned) reference whose executed fidelity is
+covered by the GPU proof required on every GPU-affecting PR. This is a known,
+measured limitation, not a silent gap: quantization-scale production
+for fp8/int8 is not CPU-recomputed by `graph-pin-check`.
+
 ## Trust boundary
 
 The parser is executed from the **base ref**, never from the PR head:
@@ -145,8 +224,14 @@ The parser is executed from the **base ref**, never from the PR head:
 runs `.base-check/scripts/parse_gpu_proof.py` against the extracted
 proof. A PR that modifies the parser therefore cannot weaken its own
 gate -- the previous (base) rules judge its proof. Scope determination
-needs no checkout at all (API file list only), and no PR-head code runs
-before the proof gate passes. The workflow file itself is the one
+likewise imports `scripts/gpu_scope.py` from the base checkout, so a PR
+cannot shrink its own scope either; no PR-head code runs in this job at
+all. (`graph-pin-check` executes the verify tool from the PR head
+checkout on a GitHub-hosted runner -- the normal CI trust model, same
+as the `test` job -- but its scope *decision* imports
+`scripts/gpu_scope.py` from the base checkout, mirroring
+`gpu-proof-check`, so shrinking the scope list in a PR cannot skip
+either gate.) The workflow file itself is the one
 exception inherent to GitHub `pull_request` runs (the PR's workflow
 definition is what executes), which is why `.github/workflows/ci.yml`
 is itself a GPU-affecting path requiring a proof and careful review.
