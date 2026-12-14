@@ -397,10 +397,11 @@ def _run_extract_stats(entry: CorpusEntry, config: Any) -> dict[str, Any]:
     The expansion count is a deterministic observable of the exact search's
     effort (MKT-217: a pass/fail may never hang off a wall-clock measurement).
     The measurement forces the reference engine, whose B&B search is fully
-    deterministic; the native solver does not report an expansion counter, and
-    cross-engine parity of the shipped rewrite events is the separate parity
-    gate. The config is the caller's (possibly perturbed) pipeline config, so
-    a mutated run reports the same empty-provenance shape a user would get.
+    deterministic; the native solver reports the same expansion counter over
+    the FFI (MKT-1399), and cross-engine parity of the shipped rewrite events
+    is the separate parity gate. The config is the caller's (possibly
+    perturbed) pipeline config, so a mutated run reports the same
+    empty-provenance shape a user would get.
     """
     import markat.egraph.extract as extract_mod
 

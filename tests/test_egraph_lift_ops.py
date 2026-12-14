@@ -37,7 +37,8 @@ from markat.egraph.pass_runner import (
     _make_enode_cost_fn,
     run_egraph_simplification,
 )
-from markat.egraph.rules import build_standard_rules, static_slice_bounds
+from markat.egraph.rules import build_standard_rules
+from markat.egraph.slots import static_slice_bounds
 from markat.ir.ops_registry import lookup_op
 
 RULES = {rule.name: rule for rule in build_standard_rules()}

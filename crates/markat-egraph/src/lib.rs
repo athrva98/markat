@@ -88,8 +88,8 @@ mod python_api {
     /// Python-facing e-node tuple: `(op, canonical child ids, attrs)`.
     type PyNode = (String, Vec<usize>, Vec<PyObject>);
     /// Python-facing DAG-extraction result: selection, mode, exactness, cost,
-    /// root bound, and the greedy fallback's cost.
-    type PyDagSolution = (Vec<Option<usize>>, String, bool, f64, f64, f64);
+    /// root bound, the greedy fallback's cost, and the expansion count.
+    type PyDagSolution = (Vec<Option<usize>>, String, bool, f64, f64, f64, usize);
     /// Python-facing snapshot entry: class id, metadata, bounds, conflict
     /// poison (MKT-1381), and e-nodes.
     type PyClassSnapshot = (
@@ -569,6 +569,7 @@ mod python_api {
             solution.total,
             solution.bound,
             solution.greedy_total,
+            solution.expansions,
         ))
     }
 

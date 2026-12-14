@@ -41,7 +41,7 @@ from markat.egraph.core import (
     derived_const_bounds,
 )
 from markat.egraph.rules import build_standard_rules, is_standard_rule_apply_fn
-from markat.egraph.slots import Layout
+from markat.egraph.slots import Layout, slot_algebra_enabled
 
 try:  # optional compiled acceleration
     from markat import _egraph_rs as _rs
@@ -62,6 +62,33 @@ _TRUTHY = {"1", "true", "yes", "on"}
 def rust_extension_available() -> bool:
     """Return whether the compiled Rust extension was imported."""
     return _rs is not None
+
+
+# Name prefixes of the slot-algebra rule families (section 10 of the standard
+# rule set: seven ``layout_canonical_*`` rules and eighteen
+# ``layout_pushdown_*`` rules). ``MARKAT_SLOT_ALGEBRA=0`` excludes exactly
+# these 25 names from :func:`standard_rule_names`.
+_SLOT_ALGEBRA_RULE_PREFIXES = ("layout_canonical_", "layout_pushdown_")
+
+
+def standard_rule_names(backend: Any = None) -> list[str]:
+    """Names of the native standard rules, filtered by ``MARKAT_SLOT_ALGEBRA``.
+
+    The names come from ``RustEGraph.standard_rule_names``; when the slot
+    algebra is disabled the 25 layout canonicalisation/pushdown names are
+    excluded, reproducing exactly the set :func:`build_standard_rules`
+    returns under the same environment.
+    """
+    module = _rs if backend is None else backend
+    if module is None:
+        raise RuntimeError(
+            "markat._egraph_rs is not installed; import markat.egraph.core "
+            "for the pure-Python reference engine"
+        )
+    names = list(module.RustEGraph.standard_rule_names())
+    if slot_algebra_enabled():
+        return names
+    return [name for name in names if not name.startswith(_SLOT_ALGEBRA_RULE_PREFIXES)]
 
 
 def require_rust_extension() -> bool:
@@ -109,6 +136,19 @@ def _native_rule_names(rules: list[Any]) -> list[str] | None:
             return None
         names.append(rule.name)
     return names
+
+
+def _rule_names(rules: list[Any]) -> list[str] | None:
+    """Native rule names for a rule-object list or a rule-name list.
+
+    A list of strings drives the native loop directly by name. A mixed list
+    is rejected rather than silently dropping either kind.
+    """
+    if all(isinstance(rule, str) for rule in rules):
+        return list(rules)
+    if any(isinstance(rule, str) for rule in rules):
+        raise TypeError("rules must be all rule objects or all rule-name strings")
+    return _native_rule_names(rules)
 
 
 class _ClassView:
@@ -373,7 +413,7 @@ class EGraphEngine:
         max_iterations: int = 8,
         node_limit: int = 2500,
     ) -> list[str]:
-        names = _native_rule_names(rules)
+        names = _rule_names(rules)
         if names is not None:
             # Drive saturation one native step at a time so the iteration
             # count is exact. ``saturate_step`` is the Rust ``saturate``
@@ -403,7 +443,7 @@ class EGraphEngine:
         rules: list[Any],
         node_limit: int = 2500,
     ) -> list[str] | None:
-        names = _native_rule_names(rules)
+        names = _rule_names(rules)
         if names is not None:
             triggered = self._graph.saturate_step(names, node_limit)
             self._identity = False
@@ -490,7 +530,15 @@ class EGraphEngine:
         self._ensure_synced()
 
         def solver(island: Any, max_exact_nodes: int, expansions_cap: int) -> Solution:
-            selection, mode, exact, total, bound, greedy_total = self._rs.extract_dag(
+            (
+                selection,
+                mode,
+                exact,
+                total,
+                bound,
+                greedy_total,
+                expansions,
+            ) = self._rs.extract_dag(
                 island.num_classes,
                 [node.owner for node in island.nodes],
                 [node.cost for node in island.nodes],
@@ -502,10 +550,7 @@ class EGraphEngine:
             )
             return Solution(
                 tuple(selection), mode, bool(exact), total, bound, greedy_total,
-                # The native Rust solution tuple does not carry an expansion
-                # counter (mirroring it is pending); 0 means "not reported"
-                # for this bridge path, not a real expansion count.
-                0,
+                int(expansions),
             )
 
         return extract_best(
@@ -556,4 +601,5 @@ __all__ = [
     "requested_engine",
     "require_rust_extension",
     "rust_extension_available",
+    "standard_rule_names",
 ]
