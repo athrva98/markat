@@ -373,50 +373,78 @@ def _fake_extract_dag(
     max_exact_nodes: int,
     max_expansions: int,
 ) -> tuple:
-    """Native ``extract_dag`` stand-in backed by the Python reference solver.
+    """Native ``extract_dag`` stand-in: exhaustive search over tiny islands.
 
-    The real extension runs the same algorithm in Rust; delegating to the
-    reference here keeps the adapter test able to exercise its marshalling
-    without the compiled module. The wheel job runs the adapter against the
-    real extension.
+    The real extension runs the single-payment solver in Rust; this
+    brute-force stand-in keeps the adapter test able to exercise its
+    marshalling without the compiled module. It enumerates every closed,
+    acyclic selection and returns the cheapest (ties broken by the
+    lexicographically smallest selection), reporting one expansion. The
+    wheel job runs the adapter against the real extension.
     """
-    from markat.egraph.extract import Island, Solution, _Node, solve_island
+    import itertools
 
-    nodes = tuple(
-        _Node(
-            owner=node_classes[index],
-            cost=float(node_costs[index]),
-            refs=tuple(node_refs[index]),
-            children=tuple(node_children[index]),
-            enode=ENode("fake", ()),
-        )
-        for index in range(len(node_classes))
-    )
-    nodes_of = tuple(
-        tuple(index for index, node in enumerate(nodes) if node.owner == owner)
-        for owner in range(num_classes)
-    )
-    indegree = [0] * num_classes
-    for node in nodes:
-        for child in node.refs:
-            indegree[child] += 1
-    island = Island(
-        class_ids=tuple(range(num_classes)),
-        nodes=nodes,
-        nodes_of=nodes_of,
-        roots=tuple(roots),
-        shared=any(count > 1 for count in indegree),
-    )
-    solution: Solution = solve_island(island, max_exact_nodes, max_expansions)
-    return (
-        list(solution.selection),
-        solution.mode,
-        solution.exact,
-        solution.total,
-        solution.bound,
-        solution.greedy_total,
-        solution.expansions,
-    )
+    _ = (max_exact_nodes, max_expansions)  # the stand-in always closes exactly
+    nodes_of = [
+        [index for index, owner in enumerate(node_classes) if owner == cls]
+        for cls in range(num_classes)
+    ]
+    best: tuple[float, tuple] | None = None
+    for combination in itertools.product(
+        *[entries + [None] for entries in nodes_of]
+    ):
+        selection = list(combination)
+        if any(selection[root] is None for root in roots):
+            continue
+        total = 0.0
+        valid = True
+        for owner, node_index in enumerate(selection):
+            if node_index is None:
+                continue
+            total += float(node_costs[node_index])
+            if any(selection[child] is None for child in node_children[node_index]):
+                valid = False
+                break
+        if not valid:
+            continue
+        # Acyclicity of the selected graph, checked independently.
+        state = [0] * num_classes
+
+        def _visit(start: int) -> bool:
+            stack = [(start, 0)]
+            state[start] = 1
+            while stack:
+                owner, cursor = stack[-1]
+                node_index = selection[owner]
+                if node_index is None:
+                    state[owner] = 2
+                    stack.pop()
+                    continue
+                children = node_children[node_index]
+                if cursor >= len(children):
+                    state[owner] = 2
+                    stack.pop()
+                    continue
+                stack[-1] = (owner, cursor + 1)
+                child = children[cursor]
+                if state[child] == 1:
+                    return False
+                if state[child] == 0:
+                    state[child] = 1
+                    stack.append((child, 0))
+            return True
+
+        if any(
+            selection[owner] is not None and state[owner] == 0 and not _visit(owner)
+            for owner in range(num_classes)
+        ):
+            continue
+        key = tuple(-1 if chosen is None else chosen for chosen in selection)
+        if best is None or (total, key) < best:
+            best = (total, tuple(selection))
+    assert best is not None
+    total, selection = best
+    return (list(selection), "exact", True, total, total, total, 1)
 
 
 def _fake_module() -> types.SimpleNamespace:

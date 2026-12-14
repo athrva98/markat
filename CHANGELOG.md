@@ -7,6 +7,22 @@ All notable changes to Markat are documented here. This project follows
 ## [Unreleased]
 
 ### Changed
+- MKT-1403 (dual-engine collapse, slice 4 of 4; delete the Python extract
+  solver, completing the collapse): `egraph/extract.py` keeps island
+  construction, annotation, and the `Island`/`Solution` types, but the
+  Python selection engines (`_tree_extract`, `_greedy`,
+  `_branch_and_bound`, `_solve_single`, and the Python branch of
+  `solve_island`, plus their closure/must/component helpers) are deleted.
+  `extract_best`/`extract_best_with_stats` now always delegate to the
+  native Rust single-payment solver (the same entry point the bridge's
+  `EGraphEngine.extract_best` uses); without `markat._egraph_rs` a direct
+  extraction call raises the missing-extension diagnostic instead of
+  falling back, and the pass runner continues to decline at engine
+  construction. The equivalence suite is Rust-only (scenario builders and
+  the golden signatures are unchanged), the DAG-extraction tests exercise
+  the Rust solver directly, and the corpus expansion pin (`[1, 1]`) is
+  carried by the Rust counter over the FFI. Production behavior is
+  unchanged: extraction has run in Rust since slice 1.
 - MKT-1402 (dual-engine collapse, slice 3 of 3; delete the Python
   saturation engine): following slice 2's Rust-only production path, the
   unreachable Python stack is deleted — `egraph/core.py` keeps only the
