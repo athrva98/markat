@@ -33,6 +33,15 @@ All notable changes to Markat are documented here. This project follows
 
 ### Fixed
 
+- Rust `cost.rs` line coverage 89.91% -> 97.48% under the MKT-1408
+  llvm-cov measurement (`cargo-llvm-cov` 0.8.7, method (a); MKT-1416,
+  #410): added public-API tests in `crates/markat-egraph/tests/cost.rs`
+  for the remaining pricing branches (matmul batch prefixes and overflow
+  declines, sdpa batch broadcast/incompatibility, conv2d floor division,
+  select/expand/activation pricing, layout steps with unit axes, and
+  missing-argument/operand declines). Test-only change; no production
+  behaviour changes.
+
 - Rust test wall-clock panics on CI (`wheels (windows-x86_64)`) and under
   `cargo-llvm-cov` instrumentation (MKT-1414, #504): replaced the MKT-217
   wall-clock assertions in `crates/markat-egraph/tests/extract_dag.rs` and
