@@ -58,7 +58,11 @@ jobs:
           fi
           gh api --paginate "repos/${{ github.repository }}/pulls/${PR_NUMBER}/files" --jq '.[].filename' > changed-files.txt
           cat changed-files.txt
-          python .base-check/scripts/gpu_scope.py --files changed-files.txt > scope-out.txt
+          if grep -q -- '--mode' .base-check/scripts/gpu_scope.py; then
+            python .base-check/scripts/gpu_scope.py --mode proof --files changed-files.txt > scope-out.txt
+          else
+            python .base-check/scripts/gpu_scope.py --files changed-files.txt > scope-out.txt
+          fi
           cat scope-out.txt
           grep '^gpu_affecting=' scope-out.txt >> "$GITHUB_OUTPUT"
           if grep -q '^gpu_affecting=true' scope-out.txt; then
@@ -190,7 +194,7 @@ jobs:
         run: python scripts/verify_model_goldens.py --model lerobot/smolvla_base
 
   test:
-    needs: [policy, gpu-proof-check, graph-pin-check]
+    needs: [policy, graph-pin-check]
     name: test (${{ matrix.os }}, Python ${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
@@ -299,7 +303,7 @@ jobs:
           retention-days: 30
 
   cargo:
-    needs: [policy, gpu-proof-check, graph-pin-check]
+    needs: [policy, graph-pin-check]
     name: cargo (format, clippy, test)
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -325,7 +329,7 @@ jobs:
         run: cargo test --manifest-path crates/markat-egraph/Cargo.toml
 
   wheels:
-    needs: [policy, gpu-proof-check, graph-pin-check]
+    needs: [policy, graph-pin-check]
     name: wheels (${{ matrix.platform }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60

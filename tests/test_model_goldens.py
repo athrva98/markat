@@ -396,6 +396,10 @@ def test_gpu_scope_includes_gate_machinery_and_goldens():
     assert scope.is_gpu_affecting_path("scripts/capture_model_goldens.py")
     assert scope.is_gpu_affecting_path("scripts/verify_model_goldens.py")
     assert scope.is_gpu_affecting_path("tests/goldens/models/smolvla_base.json")
+    assert scope.is_gpu_proof_path("tests/goldens/models/smolvla_base.json")
+    assert scope.is_gpu_proof_path("scripts/real_model_gate.py")
+    assert not scope.is_gpu_proof_path(".github/workflows/ci.yml")
+    assert not scope.is_gpu_proof_path("src/markat/egraph/pass_runner.py")
 
 
 def test_gpu_scope_main_reports_verdict(tmp_path, capsys):
@@ -416,8 +420,9 @@ def test_ci_uses_single_scope_source_in_both_jobs():
     assert ".base-check/scripts/gpu_scope.py" in ci
     assert '"src/markat/egraph/"' not in ci
     assert '"src/markat/quantization/"' not in ci
-    # graph-pin-check gates test/cargo/wheels alongside gpu-proof-check.
-    assert ci.count("needs: [policy, gpu-proof-check, graph-pin-check]") == 3
+    # graph-pin-check gates test/cargo/wheels automatically in CI (MKT-1418);
+    # manual gpu-proof-check runs independently on golden updates/gate scripts.
+    assert ci.count("needs: [policy, graph-pin-check]") == 3
     pin_start = ci.index("  graph-pin-check:")
     pin_end = ci.index("\n  test:", pin_start)
     pin_job = ci[pin_start:pin_end]
