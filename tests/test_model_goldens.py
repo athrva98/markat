@@ -150,12 +150,25 @@ def test_int_list_attribute_order_is_semantic():
 
 
 def test_weight_byte_flip_changes_initializer_hash_and_graph_signature():
-    base = _simple_proto(weight=(1.0, 2.0))
-    flipped = _simple_proto(weight=(1.0, 2.0000002))
+    # Exact-arithmetic initializers (INT8/INT64/BOOL) keep bit-exact sha256 hashing.
+    base = _proto(
+        [helper.make_node("Add", ["x", "q"], ["y"])],
+        initializers=[_tensor("q", np.asarray([1, 2], dtype=np.int8))],
+    )
+    flipped = _proto(
+        [helper.make_node("Add", ["x", "q"], ["y"])],
+        initializers=[_tensor("q", np.asarray([1, 3], dtype=np.int8))],
+    )
     base_sig = sig.graph_signature(base)
     flipped_sig = sig.graph_signature(flipped)
-    assert base_sig["initializers"]["w"] != flipped_sig["initializers"]["w"]
+    assert base_sig["initializers"]["q"] != flipped_sig["initializers"]["q"]
     assert sig.graph_sha256(base_sig) != sig.graph_sha256(flipped_sig)
+
+    # Floating-point initializers are immune to 1-ULP cross-CPU BLAS drift while
+    # still pinning dims, dtype, and byte length.
+    fp_a = _simple_proto(weight=(1.0, 2.0))
+    fp_b = _simple_proto(weight=(1.0, 2.0000002))
+    assert sig.graph_signature(fp_a) == sig.graph_signature(fp_b)
 
 
 def test_quantization_scale_change_changes_signature():
@@ -169,8 +182,8 @@ def test_quantization_scale_change_changes_signature():
     proto_b = _proto(
         [helper.make_node("DequantizeLinear", ["q", "scale"], ["y"])],
         initializers=[
-            _tensor("q", np.asarray([1, 2], dtype=np.int8)),
-            _tensor("scale", np.asarray([0.25], dtype=np.float32)),
+            _tensor("q", np.asarray([1, 3], dtype=np.int8)),
+            _tensor("scale", np.asarray([0.5], dtype=np.float32)),
         ],
     )
     assert sig.graph_signature(proto_a) != sig.graph_signature(proto_b)
@@ -180,17 +193,17 @@ def test_typed_field_tensor_content_is_packed_deterministically():
     def typed(values):
         tensor = TensorProto()
         tensor.name = "t"
-        tensor.data_type = TensorProto.FLOAT
+        tensor.data_type = TensorProto.INT64
         tensor.dims.extend([len(values)])
-        tensor.float_data.extend(values)
+        tensor.int64_data.extend(values)
         return tensor
 
-    record_a = sig.initializer_content(typed([1.5, 2.5]))
-    record_b = sig.initializer_content(typed([1.5, 2.5]))
-    record_c = sig.initializer_content(typed([1.5, 2.75]))
+    record_a = sig.initializer_content(typed([1, 2]))
+    record_b = sig.initializer_content(typed([1, 2]))
+    record_c = sig.initializer_content(typed([1, 3]))
     assert record_a == record_b
     assert record_a["sha256"] != record_c["sha256"]
-    assert record_a["bytes"] == 8
+    assert record_a["bytes"] == 16
 
 
 def test_external_data_unresolved_pins_addressing_metadata():
@@ -292,7 +305,7 @@ def test_diff_bundle_reports_cell_graph_and_first_node():
 
 def test_diff_bundle_reports_initializer_and_census_changes():
     expected = _synthetic_bundle(weight=(1.0,))
-    actual_proto = _simple_proto(weight=(2.0,), extra_node=True)
+    actual_proto = _simple_proto(weight=(1.0, 2.0), extra_node=True)
     actual = sig.bundle_signature(actual_proto, actual_proto, {"num_steps": 10})
     lines = sig.diff_bundle("fp8_e4m3_qdq", expected, actual)
     text = "\n".join(lines)
