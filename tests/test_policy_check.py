@@ -142,6 +142,8 @@ def _fake_git(changed: list[str]):
             return _completed(0, "b" * 40)
         if args[0] == "show":
             return _completed(1, "")
+        if args[0] == "log":
+            return _completed(0, "")
         if args[0] == "diff" and "--name-only" in args:
             return _completed(0, "\n".join(changed) + "\n")
         if args[0] == "diff":
@@ -170,3 +172,138 @@ def test_main_passes_when_changelog_is_edited(monkeypatch, capsys) -> None:
     output = capsys.readouterr().out
     assert "policy: OK" in output
     assert "FAIL:" not in output
+
+
+def test_forbidden_local_planning_paths() -> None:
+    errs = policy.check_forbidden_paths(
+        ["plan/queue.json", "scripts/.preflight_base_stamp", "src/markat/cli.py"]
+    )
+    assert len(errs) == 2
+    assert any("plan/queue.json" in e for e in errs)
+    assert any(".preflight_base_stamp" in e for e in errs)
+    assert policy.check_forbidden_paths(["src/markat/cli.py", "CHANGELOG.md"]) == []
+
+
+def test_banned_wording_and_ai_trailers() -> None:
+    bad_owner = "Implemented per " + "own" + "er directive."
+    bad_trailer = "Co-authored-" + "by: Cla" + "ude <noreply@anthropic.com>"
+    bad_gen = "Generated " + "by A" + "I assistant"
+    assert len(policy.check_banned_wording(bad_owner, context="diff")) == 1
+    assert len(policy.check_banned_wording(bad_trailer, context="commit")) == 1
+    assert len(policy.check_banned_wording(bad_gen, context="PR body")) == 1
+    assert policy.check_banned_wording("Authored by Athrva Pandhare", context="commit") == []
+
+
+def test_python_suppressions_and_stubs() -> None:
+    pragma = "+x = 1  # " + "pragma: no cover\n"
+    bare_noqa = "+x = 1  # " + "noqa\n"
+    coded_noqa = "+x = 1  # " + "noqa: E402\n"
+    bare_ti = "+x = 1  # " + "type: ignore\n"
+    coded_ti = "+x = 1  # " + "type: ignore[arg-type]\n"
+    pylint_dis = "+x = 1  # " + "pylint: disable=all\n"
+    warn_ign = "+warnings." + 'filterwarnings("ignore")\n'
+
+    assert len(policy.check_python_suppressions(pragma, path="src/markat/a.py")) == 1
+    assert len(policy.check_python_suppressions(bare_noqa, path="src/markat/a.py")) == 1
+    assert policy.check_python_suppressions(coded_noqa, path="src/markat/a.py") == []
+    assert len(policy.check_python_suppressions(bare_ti, path="src/markat/a.py")) == 1
+    assert policy.check_python_suppressions(coded_ti, path="src/markat/a.py") == []
+    assert len(policy.check_python_suppressions(pylint_dis, path="src/markat/a.py")) == 1
+    assert len(policy.check_python_suppressions(warn_ign, path="src/markat/a.py")) == 1
+
+    stub_todo = "+# " + "TODO: revisit\n"
+    stub_nie = "+raise " + "NotImplementedError()\n"
+    assert len(policy.check_python_stubs(stub_todo, path="src/markat/a.py")) == 1
+    assert len(policy.check_python_stubs(stub_nie, path="src/markat/a.py")) == 1
+    assert policy.check_python_stubs("+return 42\n", path="src/markat/a.py") == []
+
+
+def test_rust_parity_checks() -> None:
+    rs_ignore = "+#[" + "ignore]\n"
+    rs_cov = "+#[" + "coverage(off)]\n"
+    rs_todo = "+let x = " + "todo!();\n"
+    rs_allow = "+#[" + "allow(dead_code)]\n"
+    rs_unsafe = "+" + "unsafe { ptr::read(p) }\n"
+    rs_clock = "+assert!(Instant::" + "now().elapsed() < limit);\n"
+
+    assert len(policy.check_rust_diff(rs_ignore, path="crates/x/tests/t.rs", is_prod=False)) == 1
+    assert len(policy.check_rust_diff(rs_clock, path="crates/x/tests/t.rs", is_prod=False)) == 1
+    assert policy.check_rust_diff(rs_clock, path="crates/x/tests/benchmark.rs", is_prod=False) == []
+    assert len(policy.check_rust_diff(rs_cov, path="crates/x/src/lib.rs", is_prod=True)) == 1
+    assert len(policy.check_rust_diff(rs_todo, path="crates/x/src/lib.rs", is_prod=True)) == 1
+    assert len(policy.check_rust_diff(rs_allow, path="crates/x/src/lib.rs", is_prod=True)) == 1
+    assert len(policy.check_rust_diff(rs_unsafe, path="crates/x/src/lib.rs", is_prod=True)) == 1
+    assert policy.check_rust_diff("+let x = 1 + 2;\n", path="crates/x/src/lib.rs", is_prod=True) == []
+
+
+def test_ast_test_quality_gate() -> None:
+    good = "def test_real():\n    assert 1 + 1 == 2\n"
+    good_raises = "def test_err():\n    with pytest.raises(ValueError):\n        int('x')\n"
+    no_assert = "def test_empty():\n    x = 1 + 1\n"
+    taut = "def test_taut():\n    assert True\n"
+    not_none = "def test_crash_only():\n    x = object()\n    assert x is not None\n"
+    swallowed = "def test_swallow():\n    try:\n        x = 1\n    except Exception:\n        pass\n    assert x == 1\n"
+
+    assert policy.check_test_file_ast(good, path="tests/t.py") == []
+    assert policy.check_test_file_ast(good_raises, path="tests/t.py") == []
+    assert any("assertionless" in e for e in policy.check_test_file_ast(no_assert, path="tests/t.py"))
+    assert any("tautological" in e for e in policy.check_test_file_ast(taut, path="tests/t.py"))
+    assert any("crash-only" in e for e in policy.check_test_file_ast(not_none, path="tests/t.py"))
+    assert any("swallowed" in e for e in policy.check_test_file_ast(swallowed, path="tests/t.py"))
+    assert any("syntax error" in e for e in policy.check_test_file_ast("def test_bad(:\n", path="tests/t.py"))
+
+
+def _valid_pr_body() -> str:
+    return (
+        "## Change Summary\n"
+        "- **Type:** feature\n"
+        "- **What changed:** Added strict check.\n"
+        "- **Why:** Enforces AGENTS.md mechanically.\n\n"
+        "## Scope & Blast Radius\n"
+        "- **Files modified:** scripts/policy_check.py\n"
+        "- **Callers / error paths checked:** CI policy job.\n"
+        "- **Numerics impact:** none\n\n"
+        "## RCA Proof\n"
+        "- **Plan ticket:** MKT-1412 (Fixes #492)\n"
+        "- N/A - not a bugfix\n\n"
+        "## Local Verification Output\n"
+        "```text\n100 passed\n```\n\n"
+        "## Coverage Delta\n"
+        "- **Base:** 98.31%\n"
+        "- **PR:** 98.31%\n\n"
+        "## Governance Checklist\n"
+        "- [x] Zero HALT conditions\n"
+    )
+
+
+def test_pr_body_validation_and_live_issue_verification() -> None:
+    def ok_fetcher(repo: str, num: int, token: str) -> dict[str, object]:
+        assert repo == "athrva98/markat" and num == 492 and token == "tok"
+        return {"number": 492, "title": "MKT-1412: Strict policy check", "body": ""}
+
+    assert policy.validate_pr_body(_valid_pr_body(), repo="athrva98/markat", token="tok", issue_fetcher=ok_fetcher) == []
+
+    # Linking a PR instead of an issue must fail.
+    def pr_fetcher(_repo: str, _num: int, _token: str) -> dict[str, object]:
+        return {"number": 492, "title": "MKT-1412", "pull_request": {}}
+
+    errs = policy.validate_pr_body(_valid_pr_body(), repo="athrva98/markat", token="tok", issue_fetcher=pr_fetcher)
+    assert any("pull request, not a GitHub issue" in e for e in errs)
+
+    # Ticket mismatch must fail.
+    def wrong_ticket_fetcher(_repo: str, _num: int, _token: str) -> dict[str, object]:
+        return {"number": 492, "title": "MKT-9999: Unrelated", "body": ""}
+
+    errs = policy.validate_pr_body(_valid_pr_body(), repo="athrva98/markat", token="tok", issue_fetcher=wrong_ticket_fetcher)
+    assert any("does not reference MKT-1412" in e for e in errs)
+
+    # Unchecked checklist item and missing headers must fail.
+    bad_body = _valid_pr_body().replace("- [x]", "- [ ]").replace("## Coverage Delta", "## Other")
+    errs = policy.validate_pr_body(bad_body)
+    assert any("unchecked item" in e for e in errs)
+    assert any("## Coverage Delta" in e for e in errs)
+
+    # Bugfix PR cannot mark RCA as N/A.
+    bugfix_na = _valid_pr_body().replace("**Type:** feature", "**Type:** bugfix")
+    errs = policy.validate_pr_body(bugfix_na)
+    assert any("bugfix PR cannot mark" in e for e in errs)
