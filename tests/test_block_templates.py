@@ -2387,3 +2387,22 @@ def test_residual_rewrites_refresh_the_view_cache() -> None:
     assert stats.residual_events > 0
     assert stats.instantiated_instances == 2
     assert _close(reference, graph(sample))
+
+
+def test_outputs_match_respects_dtype_ulp_for_fp16_while_keeping_fp32_strict() -> None:
+    # FP16: 1 ULP near 1.0 (~9.77e-4) must be accepted across CPU BLAS rounding,
+    # while a genuine numerical error (1e-1) must still be rejected.
+    ref_fp16 = torch.tensor([1.0, -2.0], dtype=torch.float16)
+    one_ulp_fp16 = torch.nextafter(ref_fp16, torch.tensor([2.0, -1.0], dtype=torch.float16))
+    bad_fp16 = ref_fp16 + torch.tensor([0.1, 0.0], dtype=torch.float16)
+    assert block_templates._outputs_match(ref_fp16, one_ulp_fp16) is True
+    assert block_templates._outputs_match(ref_fp16, bad_fp16) is False
+
+    # FP32: strict _VERIFY_ATOL (1e-5) / _VERIFY_RTOL (1e-4) stays untouched.
+    ref_fp32 = torch.tensor([1.0], dtype=torch.float32)
+    assert block_templates._outputs_match(ref_fp32, torch.tensor([1.0005], dtype=torch.float32)) is False
+
+    # Integer tensors: exact equality required.
+    ref_int = torch.tensor([1, 2], dtype=torch.int64)
+    assert block_templates._outputs_match(ref_int, torch.tensor([1, 2], dtype=torch.int64)) is True
+    assert block_templates._outputs_match(ref_int, torch.tensor([1, 3], dtype=torch.int64)) is False
