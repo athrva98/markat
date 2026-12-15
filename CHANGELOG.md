@@ -89,6 +89,15 @@ All notable changes to Markat are documented here. This project follows
   `--unblock`, `--list`, `--status`) with no local state file. The
   local queue files are removed.
 
+- Rust rule-coverage closure (MKT-1408, #415): added 54 integration tests
+  in `crates/markat-egraph/tests/engine.rs` covering the remaining
+  `rules.rs` branches (signed-zero and identity rules, constant-fold
+  dtype/tensor guards, layout canonicalisation and pushdown, LayerNorm/
+  SDPA cross-wall commutation, matmul layout associativity and duality,
+  and the concat/slice/conv guards). `rules.rs` line coverage under the
+  Rust-only llvm-cov gate invocation rises from 49.14% to 99.54%;
+  test-only change, no production code modified.
+
 ## [0.5.0] - 2026-12-14
 
 ### Release highlights
