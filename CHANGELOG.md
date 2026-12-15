@@ -17,6 +17,13 @@ All notable changes to Markat are documented here. This project follows
   marking the job failed and skipping `test`/`cargo`/`wheels`. Jobs that
   always pip-install keep their pip cache unchanged.
 
+- CI `graph-pin-check` cross-CPU determinism (MKT-1406): omit raw-byte
+  `sha256` hashes on floating-point initializers in `scripts/graph_signature.py`
+  (keeping exact dims, dtype, byte length, topology, attributes, and exact
+  raw-byte `sha256` on integer/bool/quantized initializers) and refreshed
+  `tests/goldens/models/smolvla_base.json` from the Linux `torch==2.13.0` CPU
+  capture so `ubuntu-latest` CI verifies deterministically across CPU SKUs.
+
 ## [0.5.0] - 2026-12-14
 
 ### Release highlights
