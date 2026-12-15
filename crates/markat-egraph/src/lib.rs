@@ -638,6 +638,18 @@ mod python_api {
             Some(dims)
         };
         let dtype_value = tuple.get_item(1)?;
+        // MKT-1382 summary fields ride at positions 4/5; legacy descriptors
+        // stop at position 3 and price with no epilogue eligibility.
+        let candidate_ops: Vec<String> = if tuple.len() > 4 {
+            tuple.get_item(4)?.extract()?
+        } else {
+            Vec::new()
+        };
+        let consumer_owners: usize = if tuple.len() > 5 {
+            tuple.get_item(5)?.extract()?
+        } else {
+            0
+        };
         Ok(CostClass {
             shape,
             dtype_tag: if dtype_value.is_none() {
@@ -647,6 +659,8 @@ mod python_api {
             },
             dtype_known: tuple.get_item(2)?.extract()?,
             is_const: tuple.get_item(3)?.extract()?,
+            candidate_ops,
+            consumer_owners,
         })
     }
 
@@ -659,7 +673,8 @@ mod python_api {
     /// pricing declines raises `ValueError` with the
     /// [`PRICING_FALLBACK_PREFIX`] so the bridge re-prices in Python.
     #[pyfunction]
-    #[pyo3(signature = (classes, nodes, bindings, work_scale, op_tiebreak, const_op_cost))]
+    #[pyo3(signature = (classes, nodes, bindings, work_scale, op_tiebreak, const_op_cost, epilogue_producers=None, epilogue_consumers=None, epilogue_rebate_copies=None, reformat_producers=None, reformat_consumers=None, reformat_edge_copies=None))]
+    #[allow(clippy::too_many_arguments)]
     fn price_enodes(
         py: Python<'_>,
         classes: &Bound<'_, PyAny>,
@@ -668,6 +683,12 @@ mod python_api {
         work_scale: f64,
         op_tiebreak: f64,
         const_op_cost: f64,
+        epilogue_producers: Option<Vec<String>>,
+        epilogue_consumers: Option<Vec<String>>,
+        epilogue_rebate_copies: Option<f64>,
+        reformat_producers: Option<Vec<String>>,
+        reformat_consumers: Option<Vec<String>>,
+        reformat_edge_copies: Option<f64>,
     ) -> PyResult<Vec<f64>> {
         let mut decoded_classes = Vec::new();
         for item in classes.try_iter()? {
@@ -688,7 +709,15 @@ mod python_api {
             decoded_nodes.push(CostNode { op, args, attrs });
         }
         let decoded_bindings: Vec<(String, i64)> = bindings.extract()?;
-        let context = CostContext::new(decoded_bindings, work_scale, op_tiebreak, const_op_cost);
+        let context = CostContext::new(decoded_bindings, work_scale, op_tiebreak, const_op_cost)
+            .with_fusion(
+                epilogue_producers.unwrap_or_default(),
+                epilogue_consumers.unwrap_or_default(),
+                epilogue_rebate_copies.unwrap_or(0.0),
+                reformat_producers.unwrap_or_default(),
+                reformat_consumers.unwrap_or_default(),
+                reformat_edge_copies.unwrap_or(0.0),
+            );
         // Pricing never calls back into Python, so release the GIL.
         let priced = py.allow_threads(move || {
             crate::cost::price_nodes(&decoded_nodes, &decoded_classes, &context)

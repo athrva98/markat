@@ -97,6 +97,24 @@ _STANDARD_ACCELERATOR_ONNX_OPS_WITH_IF: frozenset[str] = (
     _STANDARD_ACCELERATOR_ONNX_OPS | {"If"}
 )
 
+# E-graph epilogue-fusion declarations (MKT-1382). Op names are the e-graph
+# canonical spellings (``matmul``/``conv2d`` producers; ``add``/``sub`` and
+# activation consumers), not ONNX names. A producer/consumer pair is priced
+# as fused only when every candidate of the producer class is a declared
+# producer and the class has exactly one consumer owner class, so the
+# rebate is exact for every selection the extractor can make (see
+# ``pass_runner._make_enode_cost_fn``).
+_EPILOGUE_PRODUCER_OPS: frozenset[str] = frozenset({"matmul", "conv2d"})
+_EPILOGUE_CONSUMER_OPS: frozenset[str] = frozenset(
+    {"add", "sub", "relu", "gelu", "silu", "sigmoid"}
+)
+#: Layout-materialiser e-nodes whose output a contraction must re-read in a
+#: different layout (MKT-1382 reformat edges).
+_REFORMAT_PRODUCER_OPS: frozenset[str] = frozenset(
+    {"layout", "permute", "transpose", "contiguous", "clone"}
+)
+_REFORMAT_CONSUMER_OPS: frozenset[str] = frozenset({"matmul", "conv2d", "sdpa"})
+
 # Strict NVDLA (Orin Deep Learning Accelerator) legal vision-stem subset
 _NVDLA_LEGAL_ONNX_OPS: frozenset[str] = frozenset(
     {
@@ -171,6 +189,28 @@ class TargetBackendProfile:
     #: Whether the provider documents INT8 Conv/MatMul kernels. Exports stay in
     #: QDQ form regardless; the fusion audit reports whether they lowered.
     int8_kernels: bool = False
+    #: E-graph producer ops (``matmul``/``conv2d`` spellings) the provider
+    #: fuses into a consumer epilogue without materialising the intermediate
+    #: (MKT-1382). Empty disables the epilogue rebate entirely.
+    epilogue_producers: frozenset[str] = frozenset()
+    #: E-graph consumer ops that can absorb a declared producer as their
+    #: epilogue (bias/residual adds and pointwise activations).
+    epilogue_consumers: frozenset[str] = frozenset()
+    #: Intermediate-tensor copies (write + read = 2) rebated from the
+    #: consumer e-node cost per eligible epilogue edge, in the same
+    #: deterministic work units as every other cost term (MKT-107: a
+    #: declared constant per profile, never a measured latency). ``0.0``
+    #: disables the rebate.
+    epilogue_rebate_copies: float = 0.0
+    #: Layout-materialiser e-nodes (``layout``/``permute``/``transpose``/
+    #: ``contiguous``/``clone``) that force a reformat copy when they feed a
+    #: declared contraction consumer.
+    reformat_producers: frozenset[str] = frozenset()
+    reformat_consumers: frozenset[str] = frozenset()
+    #: Tensor copies charged per eligible reformat edge (dense read + write
+    #: = 2 on TensorRT, whose ``Reformat`` kernels are real copies;
+    #: ``0.0`` keeps the legacy view-rate pricing on CPU EPs).
+    reformat_edge_copies: float = 0.0
 
     @classmethod
     def tensorrt_orin(cls, enable_nvdla_stems: bool = False) -> TargetBackendProfile:
@@ -206,6 +246,15 @@ class TargetBackendProfile:
             matmul_dtypes=frozenset({torch.float32, torch.float16, torch.bfloat16}),
             quant_format="qdq",
             int8_kernels=True,
+            # Myelin/Cask fuses MatMul/Conv epilogues in SRAM, and a layout
+            # mix (e.g. an NCHW conv feeding an NLC linear) lowers to a real
+            # Reformat copy kernel: charge the full read + write per edge.
+            epilogue_producers=_EPILOGUE_PRODUCER_OPS,
+            epilogue_consumers=_EPILOGUE_CONSUMER_OPS,
+            epilogue_rebate_copies=2.0,
+            reformat_producers=_REFORMAT_PRODUCER_OPS,
+            reformat_consumers=_REFORMAT_CONSUMER_OPS,
+            reformat_edge_copies=2.0,
         )
 
     @classmethod
@@ -244,6 +293,12 @@ class TargetBackendProfile:
             matmul_dtypes=frozenset({torch.float32, torch.float16, torch.bfloat16}),
             quant_format="qdq",
             int8_kernels=True,
+            epilogue_producers=_EPILOGUE_PRODUCER_OPS,
+            epilogue_consumers=_EPILOGUE_CONSUMER_OPS,
+            epilogue_rebate_copies=2.0,
+            reformat_producers=_REFORMAT_PRODUCER_OPS,
+            reformat_consumers=_REFORMAT_CONSUMER_OPS,
+            reformat_edge_copies=2.0,
         )
 
     @classmethod
@@ -276,6 +331,15 @@ class TargetBackendProfile:
             matmul_dtypes=frozenset({torch.float32, torch.float16}),
             quant_format="qdq",
             int8_kernels=True,
+            # HTP fuses Conv/Bias/activation epilogues natively; no separate
+            # reformat edge charge is declared (layout views stay at the
+            # legacy view rate).
+            epilogue_producers=_EPILOGUE_PRODUCER_OPS,
+            epilogue_consumers=_EPILOGUE_CONSUMER_OPS,
+            epilogue_rebate_copies=2.0,
+            reformat_producers=_REFORMAT_PRODUCER_OPS,
+            reformat_consumers=_REFORMAT_CONSUMER_OPS,
+            reformat_edge_copies=0.0,
         )
 
     @classmethod
@@ -307,6 +371,14 @@ class TargetBackendProfile:
             matmul_dtypes=frozenset({torch.float32, torch.float16}),
             quant_format="qdq",
             int8_kernels=True,
+            # ORT/OpenVINO fuse MatMul+Bias into Gemm and Conv+Bias+activation
+            # epilogues; layout views keep the legacy view-rate pricing.
+            epilogue_producers=_EPILOGUE_PRODUCER_OPS,
+            epilogue_consumers=_EPILOGUE_CONSUMER_OPS,
+            epilogue_rebate_copies=2.0,
+            reformat_producers=_REFORMAT_PRODUCER_OPS,
+            reformat_consumers=_REFORMAT_CONSUMER_OPS,
+            reformat_edge_copies=0.0,
         )
 
 
@@ -328,6 +400,16 @@ _GENERIC_ORT_CPU_PROFILE = TargetBackendProfile(
     matmul_dtypes=frozenset({torch.float32, torch.float16}),
     quant_format="qdq",
     int8_kernels=False,
+    # ORT CPU fuses MatMul + 1D Bias Add into Gemm and Conv + Bias +
+    # {Relu, Clip} epilogues without materialising the intermediate; the
+    # rebate is the intermediate write + read the unfused form pays.
+    # Layout views keep the legacy view-rate pricing (no reformat charge).
+    epilogue_producers=_EPILOGUE_PRODUCER_OPS,
+    epilogue_consumers=_EPILOGUE_CONSUMER_OPS,
+    epilogue_rebate_copies=2.0,
+    reformat_producers=_REFORMAT_PRODUCER_OPS,
+    reformat_consumers=_REFORMAT_CONSUMER_OPS,
+    reformat_edge_copies=0.0,
     # INT4_GROUPWISE is declared (MKT-234): it is weight-only, dequantizes to
     # a plain FP32 Gemm over uint8 packed initializers, and the export dtype
     # gate already permits it on this QDQ-format profile. It stays an
