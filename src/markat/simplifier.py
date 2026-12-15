@@ -495,6 +495,7 @@ class MarkatSimplifier:
                             self.config.quantization.protected_module_patterns
                         ),
                         stats=template_stats,
+                        target_backend=self.config.target_backend,
                     )
                 )
             for phase_events in algebraic_batches:

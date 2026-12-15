@@ -200,13 +200,22 @@ MANIFESTS: dict[str, Manifest] = {
         flops_delta=-327680.0,
         param_byte_delta=-128.0,
     ),
+    # MKT-1382 re-pin (measured): under epilogue-aware pricing the
+    # layout_pushdown_permute_add splice is declined at the monotonicity
+    # gate (the pushed form no longer earns the matmul->add epilogue
+    # rebate the kept form does), so the shipped graph keeps the original
+    # pointwise modules instead of the resynthesised simplified_linear
+    # pair. The rule still fires in saturation (measured saturation
+    # multiset: layout_canonical_flatten 1, layout_pushdown_permute_add
+    # 1); node/flops/param deltas are unchanged (0 / 0.0 / -128.0) and
+    # measured fidelity 120.0 dB FX / 137.480 dB ORT clears the unchanged
+    # 60.0 dB floors.
     "vision_convnext_like": _manifest(
         "vision_convnext_like",
         "vision_cnn",
         rule_multiset={
             "affine_folding:layernorm_affine_absorption": 1,
             "algebraic_egraph:layout_canonical_flatten": 1,
-            "algebraic_egraph:layout_pushdown_permute_add": 1,
             "canonicalize:flatten_to_function": 1,
             "canonicalize:permute_to_function": 2,
         },
@@ -215,7 +224,6 @@ MANIFESTS: dict[str, Manifest] = {
         param_byte_delta=-128.0,
         egraph_rule_multiset={
             "layout_canonical_flatten": 1,
-            "layout_pushdown_permute_add": 1,
         },
     ),
     "vision_vgg_like": _manifest(
@@ -745,7 +753,13 @@ MANIFESTS: dict[str, Manifest] = {
             # compose), so hoisted_call_ops drops 203 -> 201 in both
             # engines; step_call_ops, flop ratio, boundary props and all
             # fidelity floors are unchanged.
-            "hoisted_call_ops": 201,
+            # MKT-1382 re-pin (measured): epilogue-aware pricing in the
+            # hoist step-graph re-simplification returns hoisted_call_ops
+            # to 203 (two layout ops the MKT-1383 composition admitted no
+            # longer survive extraction there); step_call_ops 157, the
+            # flop ratio, boundary props, rollout SQNR 143.194 dB and all
+            # fidelity floors are unchanged.
+            "hoisted_call_ops": 203,
             "num_steps": 4,
             "rollout_flop_reduction_ratio": 0.383194,
             "step_call_ops": 157,
