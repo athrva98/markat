@@ -6,6 +6,27 @@ All notable changes to Markat are documented here. This project follows
 
 ## [Unreleased]
 
+### Added
+
+- CERES deterministic saturation scheduler, slice 1 (MKT-1385, #470): rules
+  are classified Shrinking/Bridge/Expansive in mirrored Rust
+  (`crates/markat-egraph/src/scheduler.rs`) and Python
+  (`src/markat/egraph/scheduler.py`) cores. Under node-budget pressure the
+  Rust saturation driver runs the stable scheduled order, caps each
+  expansive rule at a utility-top match quota per iteration
+  (const-constant unlocks score first), and bans deferred `(rule, class)`
+  pairs for `2**e` scheduled iterations with quota halving per exceed --
+  all integer-deterministic, no wall-clock. With a generous budget the
+  legacy caller order runs unchanged (golden/equivalence signatures
+  byte-identical). Measured on an 8-matrix chain plus a double negation at
+  a tight 40-node cap: legacy order triggers only `matmul_assoc_right`,
+  pins at 40 e-nodes, and never merges the double negation; scheduled
+  order triggers `double_neg` first and fixpoints at 38 e-nodes. Default
+  e-graph limits are raised benchmark-gated from 8 iterations / 2,500 nodes
+  to 16 / 25,000, gated on the deterministic 10,000-e-node Rust benchmark
+  fixture saturating identically at the production defaults. Remainder of
+  #470: corpus-scale memory/quality trend recording for the raised cap.
+
 ### Fixed
 
 - Rust test wall-clock panics on CI (`wheels (windows-x86_64)`) and under

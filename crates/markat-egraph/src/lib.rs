@@ -55,6 +55,7 @@ pub mod extract_dag;
 pub mod fastmap;
 pub mod rules;
 pub mod saturation;
+pub mod scheduler;
 pub mod slots;
 pub mod unionfind;
 
@@ -434,7 +435,7 @@ mod python_api {
         }
 
         /// Run the native saturation loop over the named rules.
-        #[pyo3(signature = (names, max_iterations=8, node_limit=2500))]
+        #[pyo3(signature = (names, max_iterations=16, node_limit=25_000))]
         fn saturate(
             &mut self,
             py: Python<'_>,

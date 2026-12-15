@@ -86,8 +86,17 @@ class AlgebraicConfig:
 
     enabled: bool = True
     enable_egraph: bool = True
-    egraph_max_iterations: int = 8
-    egraph_node_limit: int = 2500
+    # MKT-1385 slice 1: benchmark-gated raise from 8 iterations / 2_500 nodes
+    # to 16 / 25_000. The gate is the deterministic Rust-engine benchmark
+    # fixture (tests/test_egraph_rs_benchmark.py): 600 double-negation towers
+    # among 10_000 e-nodes must saturate with exactly the double_neg rule
+    # triggered and exactly 10_000 e-nodes at these production defaults --
+    # a workload the old cap declined unread. Per-island saturation
+    # (MKT-1376) bounds the blast radius: each island is capped and declines
+    # individually at this limit, and the CERES scheduler engages under
+    # node-budget pressure to spend the envelope on shrinking rules first.
+    egraph_max_iterations: int = 16
+    egraph_node_limit: int = 25_000
     enable_affine_folding: bool = True
     enable_constant_folding: bool = True
     enable_horizontal_fusion: bool = True

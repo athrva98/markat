@@ -381,6 +381,11 @@ pub struct EGraph {
     /// by live classes; matching still checks candidates against the live
     /// representative so a caller that merges without rebuilding is safe.
     op_index: FastMap<String, FastSet<usize>>,
+    /// CERES scheduler backoff state (MKT-1385): scheduled-iteration count
+    /// plus per-(rule, class) bans and per-rule quota exponents. Consulted
+    /// only by pressured saturation iterations (see `scheduler.rs`); lives
+    /// on the graph so `saturate_step` and the one-shot loop share it.
+    pub(crate) scheduler: crate::scheduler::SchedulerState,
 }
 
 impl Default for EGraph {
@@ -398,6 +403,7 @@ impl EGraph {
             hashcons: FastMap::default(),
             worklist: Vec::new(),
             op_index: FastMap::default(),
+            scheduler: crate::scheduler::SchedulerState::new(),
         }
     }
 

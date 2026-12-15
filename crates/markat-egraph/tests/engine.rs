@@ -1293,3 +1293,145 @@ fn conv2d_1x1_rewrites_but_strided_or_large_kernels_do_not() {
     assert!(apply(&mut guarded, "conv2d_1x1_to_matmul").is_empty());
     assert_eq!(node_ops(&mut guarded, gconv), vec!["conv2d".to_string()]);
 }
+
+// --- MKT-1385 CERES scheduler -------------------------------------------------
+
+#[test]
+fn scheduler_classification_partitions_standard_rules() {
+    use markat_egraph_rs::scheduler::{classify_rule, RuleClass};
+    let mut expansive = Vec::new();
+    for name in RULE_NAMES {
+        match classify_rule(name) {
+            RuleClass::Expansive => expansive.push(name),
+            RuleClass::Shrinking | RuleClass::Bridge => {}
+        }
+    }
+    expansive.sort_unstable();
+    assert_eq!(
+        expansive,
+        vec![
+            "affine_matmul_collapse",
+            "concat_matmul_split",
+            "matmul_assoc_left",
+            "matmul_assoc_right",
+            "matmul_concat_fuse",
+            "matmul_permute_assoc_left",
+            "matmul_permute_assoc_right",
+            "matmul_transpose_assoc_left",
+            "matmul_transpose_assoc_right",
+        ]
+    );
+    assert_eq!(classify_rule("double_neg"), RuleClass::Shrinking);
+    assert_eq!(
+        classify_rule("layout_canonical_reshape"),
+        RuleClass::Shrinking
+    );
+    assert_eq!(classify_rule("transpose_matmul_duality"), RuleClass::Bridge);
+    assert_eq!(
+        classify_rule("layout_pushdown_transpose_relu"),
+        RuleClass::Bridge
+    );
+    assert_eq!(classify_rule("no_such_rule"), RuleClass::Bridge);
+    assert_eq!(classify_rule(""), RuleClass::Bridge);
+    assert_eq!(classify_rule("layout_canonical_nope"), RuleClass::Bridge);
+}
+
+#[test]
+fn scheduler_order_is_stable_partition_and_pressure_boundary_is_exact() {
+    use markat_egraph_rs::scheduler::{is_pressured, scheduled_rule_names};
+    let names: Vec<String> = [
+        "matmul_assoc_left",
+        "double_neg",
+        "transpose_matmul_duality",
+        "matmul_assoc_right",
+        "sub_zero",
+        "double_neg",
+        "no_such_rule",
+    ]
+    .iter()
+    .map(|name| name.to_string())
+    .collect();
+    assert_eq!(
+        scheduled_rule_names(&names),
+        vec![
+            "double_neg",
+            "sub_zero",
+            "double_neg",
+            "transpose_matmul_duality",
+            "no_such_rule",
+            "matmul_assoc_left",
+            "matmul_assoc_right",
+        ]
+    );
+    assert!(is_pressured(20, 40));
+    assert!(!is_pressured(19, 40));
+    assert!(!is_pressured(0, 10));
+    assert!(!is_pressured(10, 0));
+}
+
+#[test]
+fn scheduler_backoff_ban_window_and_quota() {
+    use markat_egraph_rs::scheduler::{expansive_quota, SchedulerState, BASE_EXPANSIVE_QUOTA};
+    assert_eq!(expansive_quota(0), BASE_EXPANSIVE_QUOTA);
+    assert_eq!(expansive_quota(1), BASE_EXPANSIVE_QUOTA / 2);
+    assert_eq!(expansive_quota(30), 1);
+    let mut state = SchedulerState::new();
+    assert_eq!(state.begin_iteration(), 1);
+    state.record_exceed("matmul_assoc_right", &[7]);
+    assert!(state.is_banned("matmul_assoc_right", 7));
+    assert!(!state.is_banned("matmul_assoc_right", 8));
+    assert_eq!(state.ban_exponent("matmul_assoc_right", 7), 1);
+    assert_eq!(state.banned_until("matmul_assoc_right", 7), Some(3));
+    assert_eq!(state.quota("matmul_assoc_right"), BASE_EXPANSIVE_QUOTA / 2);
+    assert_eq!(state.begin_iteration(), 2);
+    assert!(state.is_banned("matmul_assoc_right", 7));
+    assert_eq!(state.begin_iteration(), 3);
+    assert!(state.is_banned("matmul_assoc_right", 7));
+    assert_eq!(state.begin_iteration(), 4);
+    assert!(!state.is_banned("matmul_assoc_right", 7));
+    state.record_exceed("matmul_assoc_right", &[]);
+    assert_eq!(state.rule_exponent("matmul_assoc_right"), 1);
+}
+
+#[test]
+fn pressured_saturation_runs_shrinking_before_expansive() {
+    // 8-matrix left-nested chain + a double negation: 20 e-nodes at the
+    // start, so a 40-node cap pressures the budget (2 * 20 >= 40). The
+    // caller lists the expansive assoc rule first; legacy flat order
+    // exhausts the cap on it and double_neg never fires, while the
+    // scheduled order merges the double negation in iteration 1.
+    let mut eg = EGraph::new();
+    let mut current = leaf(&mut eg, "X", &[8, 8], false);
+    for index in 0..8 {
+        let factor = leaf(&mut eg, &format!("M{index}"), &[8, 8], false);
+        current = eg.add(
+            ENode::new("matmul", vec![current, factor], Vec::new()),
+            Some(meta(&[8, 8], false)),
+        );
+    }
+    let neg_leaf = leaf(&mut eg, "dnx", &[8, 8], false);
+    let inner = eg.add(
+        ENode::new("neg", vec![neg_leaf], Vec::new()),
+        Some(meta(&[8, 8], false)),
+    );
+    let top = eg.add(
+        ENode::new("neg", vec![inner], Vec::new()),
+        Some(meta(&[8, 8], false)),
+    );
+    assert_eq!(eg.num_nodes(), 20);
+    let triggered = saturate(
+        &mut eg,
+        &[
+            "matmul_assoc_right".to_string(),
+            "matmul_assoc_left".to_string(),
+            "double_neg".to_string(),
+        ],
+        8,
+        40,
+    );
+    assert_eq!(triggered.first().map(String::as_str), Some("double_neg"));
+    assert_eq!(eg.find(top), eg.find(neg_leaf));
+    // Scheduled saturation runs to a fixpoint at 38 e-nodes, under the cap;
+    // the legacy order pins at the 40 cap with the chain unexplored.
+    assert_eq!(eg.num_nodes(), 38);
+}

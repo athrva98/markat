@@ -477,8 +477,8 @@ class EGraphEngine:
     def saturate(
         self,
         rules: list[Any],
-        max_iterations: int = 8,
-        node_limit: int = 2500,
+        max_iterations: int = 16,
+        node_limit: int = 25_000,
     ) -> list[str]:
         names = _rule_names(rules)
         # Drive saturation one native step at a time so the iteration
@@ -506,7 +506,7 @@ class EGraphEngine:
     def saturate_step(
         self,
         rules: list[Any],
-        node_limit: int = 2500,
+        node_limit: int = 25_000,
     ) -> list[str] | None:
         names = _rule_names(rules)
         triggered = self._graph.saturate_step(names, node_limit)
