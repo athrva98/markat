@@ -3,7 +3,7 @@
 
 """MKT-301 slice 3: the ticket's SQNR acceptance criterion, measured and recorded.
 
-Ticket acceptance (plan/queue.json ``tickets[MKT-301]``): "Improves
+Ticket acceptance (GitHub issue ``MKT-301``, label ``mkt``): "Improves
 ``INT8_STATIC_QDQ`` and ``INT4_GROUPWISE`` end-to-end SQNR by >= 6 dB on
 outlier-heavy ViT/VLA blocks" (with rotation + FWHT insertion on). This module
 measures that criterion end to end through the production pipeline, records
