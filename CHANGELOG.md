@@ -30,7 +30,11 @@ All notable changes to Markat are documented here. This project follows
   over cats becomes `add(matmul, matmul)`) is Expansive, while
   `concat_matmul_split` and `matmul_concat_fuse` (two matmuls collapse to
   one) are Shrinking; duplicate deferred classes count once per exceed.
-
+- Strict mechanical enforcement in `scripts/policy_check.py` (MKT-1412, #492):
+  live GitHub API verification of linked issues, full Section-4 PR body schema
+  validation, banned attribution/AI-trailer scanning across diffs/commits/PRs,
+  Python AST test-quality gate, coverage/linter suppression bans, `plan/`
+  commit ban, and Rust parity checks.
 ### Fixed
 
 - Rust `cost.rs` line coverage 89.91% -> 97.48% under the MKT-1408
