@@ -51,6 +51,13 @@ All notable changes to Markat are documented here. This project follows
 
 ### Fixed
 
+- CI `gpu-proof-check` rebase loop (MKT-1418, #514): decoupled `test`, `cargo`,
+  and `wheels` in `.github/workflows/ci.yml` from manual `gpu-proof-check`
+  (keeping automated `graph-pin-check` as the CI structural gate on all
+  compiler paths) and added `--mode proof` to `scripts/gpu_scope.py` so manual
+  GPU proofs are only required when `tests/goldens/` or the GPU gate scripts
+  change.
+
 - Rust `cost.rs` line coverage 89.91% -> 97.48% under the MKT-1408
   llvm-cov measurement (`cargo-llvm-cov` 0.8.7, method (a); MKT-1416,
   #410): added public-API tests in `crates/markat-egraph/tests/cost.rs`
