@@ -6,6 +6,31 @@ All notable changes to Markat are documented here. This project follows
 
 ## [Unreleased]
 
+### Fixed
+
+- CI `graph-pin-check` push failure (MKT-1406): removed the
+  `cache: pip` / `cache-dependency-path` configuration from that job's
+  `actions/setup-python` step. On push (and non-GPU-scope PR) events the
+  job passes through without installing anything, so the pip cache
+  directory never exists and the post-job cache save failed with
+  "Cache folder path is retrieved for pip but doesn't exist on disk",
+  marking the job failed and skipping `test`/`cargo`/`wheels`. Jobs that
+  always pip-install keep their pip cache unchanged.
+
+- CI `graph-pin-check` cross-CPU determinism (MKT-1406): omit raw-byte
+  `sha256` hashes on floating-point initializers in `scripts/graph_signature.py`
+  (keeping exact dims, dtype, byte length, topology, attributes, and exact
+  raw-byte `sha256` on integer/bool/quantized initializers) and refreshed
+  `tests/goldens/models/smolvla_base.json` from the Linux `torch==2.13.0` CPU
+  capture so `ubuntu-latest` CI verifies deterministically across CPU SKUs.
+
+- Block-template output verification on low-precision (`float16`/`bfloat16`)
+  models (MKT-1406): floor `_outputs_match` tolerance in
+  `src/markat/passes/block_templates.py` at `2 * torch.finfo(dtype).eps` for
+  floating-point tensors (leaving `float32`/`float64` strict bounds untouched)
+  so 1-ULP CPU rounding differences across x86_64 runners do not spuriously
+  reject valid template instantiations and trigger an 8x-slower fallback.
+
 ## [0.5.0] - 2026-12-14
 
 ### Release highlights
