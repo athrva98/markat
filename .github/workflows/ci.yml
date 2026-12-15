@@ -365,7 +365,7 @@ jobs:
             platform: linux-aarch64
           - os: windows-latest
             platform: windows-x86_64
-          - os: macos-15
+          - os: macos-14
             platform: macos-arm64
     steps:
       - name: Skip wheel build for non-wheel PRs

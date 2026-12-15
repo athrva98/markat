@@ -113,6 +113,11 @@ All notable changes to Markat are documented here. This project follows
 
 ### Fixed
 
+- CI `wheels (macos-arm64)` runner starvation (MKT-1417, #512): switched the
+  macOS wheel job in `.github/workflows/ci.yml` from `macos-15` (which
+  repeatedly cancelled after 15m queued with `runner_id: 0`) to `macos-14`
+  (Apple Silicon arm64).
+
 - CI `wheels (macos-arm64)` job dying during the cold PyPI `torch` download
   (MKT-1419, Refs #510): unified the `wheels` job torch install on the PyTorch
   CPU index (`https://download.pytorch.org/whl/cpu`) for all platforms,
