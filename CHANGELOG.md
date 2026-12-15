@@ -33,6 +33,15 @@ All notable changes to Markat are documented here. This project follows
 
 - Removed third-party attribution wording from changelog/docs; author of record is Athrva Pandhare.
 
+### Changed
+
+- Planning migrated to GitHub issues (MKT-1410): tickets are issues
+  titled `MKT-<nnnn>: <name>` carrying the `mkt` label, and
+  `scripts/plan_queue.py` now queries GitHub via the `gh` CLI
+  (`--next`, `--start`, `--record`, `--complete`, `--block`,
+  `--unblock`, `--list`, `--status`) with no local state file. The
+  local queue files are removed.
+
 ## [0.5.0] - 2026-12-14
 
 ### Release highlights
