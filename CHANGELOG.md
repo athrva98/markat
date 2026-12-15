@@ -17,6 +17,12 @@ All notable changes to Markat are documented here. This project follows
   missing-argument/operand declines). Test-only change; no production
   behaviour changes.
 
+- Rust test wall-clock panics on CI (`wheels (windows-x86_64)`) and under
+  `cargo-llvm-cov` instrumentation (MKT-1414, #504): replaced the MKT-217
+  wall-clock assertions in `crates/markat-egraph/tests/extract_dag.rs` and
+  `crates/markat-egraph/tests/benchmark.rs` with deterministic mode/expansion/
+  cost/rule assertions while keeping timing prints for observability.
+
 - CI `graph-pin-check` push failure (MKT-1406): removed the
   `cache: pip` / `cache-dependency-path` configuration from that job's
   `actions/setup-python` step. On push (and non-GPU-scope PR) events the
