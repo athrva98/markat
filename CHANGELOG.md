@@ -50,6 +50,19 @@ All notable changes to Markat are documented here. This project follows
 
 ### Changed
 
+- Island merging for piggyback canonicalisations (MKT-1388, #473):
+  per-island e-graph evaluation now lands per separator-adjacent
+  cluster; a mixed cluster (some islands accepted, some declined) gets
+  one joint saturation/extraction attempt over the merged sink closure,
+  spliced only when the joint form is cost-monotone and emits strictly
+  fewer FX nodes than the standalone baseline, with every decline path
+  (joint node limit included) landing the standalone outcome unchanged.
+  Measured on the corpus census: masked-attention narrows are restored
+  (node_delta -2 -> -3, mem_byte_delta -614.4 -> -1228.8, back to the
+  pre-MKT-1376 values) and multicam stems drop one more node
+  (-13 -> -14); six further entries consolidate island events into one
+  joint event at identical deltas. Representative-clone saturation
+  (`resynthesize=False`) never merges, so recipe semantics are unchanged.
 - Planning migrated to GitHub issues (MKT-1410): tickets are issues
   titled `MKT-<nnnn>: <name>` carrying the `mkt` label, and
   `scripts/plan_queue.py` now queries GitHub via the `gh` CLI

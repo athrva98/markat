@@ -186,14 +186,15 @@ MANIFESTS: dict[str, Manifest] = {
     "vision_mobilenet_dw_se": _manifest(
         "vision_mobilenet_dw_se",
         "vision_cnn",
+        # MKT-1388 re-pin (measured): the mixed separator-adjacent cluster
+        # merges into one joint event; node/flop deltas unchanged.
         rule_multiset={
             "affine_folding:conv_bn_fusion": 2,
-            "algebraic_egraph:layout_canonical_flatten": 1,
             "algebraic_egraph:layout_canonical_flatten+layout_canonical_unsqueeze": 1,
             "canonicalize:flatten_to_function": 2,
         },
         egraph_rule_multiset={
-            "layout_canonical_flatten": 2,
+            "layout_canonical_flatten": 1,
             "layout_canonical_unsqueeze": 1,
         },
         node_delta=-3,
@@ -203,10 +204,11 @@ MANIFESTS: dict[str, Manifest] = {
     "vision_convnext_like": _manifest(
         "vision_convnext_like",
         "vision_cnn",
+        # MKT-1388 re-pin (measured): one joint event replaces the two
+        # standalone island events; all deltas unchanged.
         rule_multiset={
             "affine_folding:layernorm_affine_absorption": 1,
-            "algebraic_egraph:layout_canonical_flatten": 1,
-            "algebraic_egraph:layout_pushdown_permute_add": 1,
+            "algebraic_egraph:layout_canonical_flatten+layout_pushdown_permute_add": 1,
             "canonicalize:flatten_to_function": 1,
             "canonicalize:permute_to_function": 2,
         },
@@ -353,9 +355,10 @@ MANIFESTS: dict[str, Manifest] = {
     "attention_einsum_variant": _manifest(
         "attention_einsum_variant",
         "attention",
+        # MKT-1388 re-pin (measured): the mixed cluster merges into the
+        # single joint event; node/flop deltas unchanged.
         rule_multiset={
             "algebraic_egraph:layout_canonical_permute+layout_canonical_transpose": 1,
-            "algebraic_egraph:layout_canonical_transpose": 1,
             "canonicalize:permute_to_function": 1,
             "canonicalize:reshape_to_function": 1,
             "canonicalize:transpose_to_function": 3,
@@ -364,7 +367,7 @@ MANIFESTS: dict[str, Manifest] = {
         },
         egraph_rule_multiset={
             "layout_canonical_permute": 1,
-            "layout_canonical_transpose": 2,
+            "layout_canonical_transpose": 1,
         },
         node_delta=-4,
         flops_delta=1920.0,
@@ -377,17 +380,21 @@ MANIFESTS: dict[str, Manifest] = {
     "attention_masked_manual_softmax": _manifest(
         "attention_masked_manual_softmax",
         "attention",
+        # MKT-1388 re-pin (measured): the mixed cluster merges, the slice
+        # island piggybacks as narrows, and the entry returns to its
+        # pre-MKT-1376 measured deltas (node_delta -2 -> -3,
+        # mem_byte_delta -614.4 -> -1228.8); flops unchanged.
         rule_multiset={
-            "algebraic_egraph:layout_canonical_transpose": 2,
+            "algebraic_egraph:layout_canonical_transpose": 1,
             "canonicalize:chunk_to_split": 1,
             "canonicalize:reshape_to_function": 1,
             "canonicalize:transpose_to_function": 5,
             "canonicalize:view_to_reshape": 3,
         },
-        egraph_rule_multiset={"layout_canonical_transpose": 2},
-        node_delta=-2,
+        egraph_rule_multiset={"layout_canonical_transpose": 1},
+        node_delta=-3,
         flops_delta=0.0,
-        mem_byte_delta=-614.4,
+        mem_byte_delta=-1228.8,
         param_byte_delta=0.0,
     ),
     "rotation_outlier_vit": _manifest(
@@ -580,7 +587,9 @@ MANIFESTS: dict[str, Manifest] = {
         # per-stem: distinct weight nodes). Each batched stage replaces
         # 3 nodes with cat + batched stage + split + 3 getitems (+3 net),
         # so two more batched stages move the pin by +6.
-        node_delta=-13,
+        # MKT-1388 re-pin (measured): the joint cluster splice emits one
+        # fewer FX node (-13 -> -14); flops/params unchanged.
+        node_delta=-14,
         # MKT-1335: the two additional batched stages each insert a
         # (6, 8, 16, 16) ``cat`` the cost model prices per element
         # (2 x 12288 = 24576), moving the delta from -12240 to +12336;
@@ -610,9 +619,12 @@ MANIFESTS: dict[str, Manifest] = {
     "robotics_multicam_dit": _manifest(
         "robotics_multicam_dit",
         "robotics",
+        # MKT-1388 re-pin (measured): the joint event also names
+        # layout_canonical_unsqueeze (fired only in the merged
+        # saturation); all deltas unchanged.
         rule_multiset={
             "affine_folding:conv_bn_fusion": 2,
-            "algebraic_egraph:layout_canonical_transpose+layout_canonical_flatten": 1,
+            "algebraic_egraph:layout_canonical_transpose+layout_canonical_flatten+layout_canonical_unsqueeze": 1,
             "canonicalize:chunk_to_split": 2,
             "canonicalize:flatten_to_function": 3,
             "canonicalize:transpose_to_function": 3,
@@ -634,6 +646,7 @@ MANIFESTS: dict[str, Manifest] = {
         egraph_rule_multiset={
             "layout_canonical_flatten": 1,
             "layout_canonical_transpose": 1,
+            "layout_canonical_unsqueeze": 1,
         },
     ),
     "robotics_grid_sample_streams": _manifest(
@@ -682,11 +695,12 @@ MANIFESTS: dict[str, Manifest] = {
     "robotics_vla_flow_step": _manifest(
         "robotics_vla_flow_step",
         "robotics",
+        # MKT-1388 re-pin (measured): the mixed residual cluster merges
+        # into one joint event (12 standalone island events -> 1);
+        # node_delta -45, flops/mem deltas and graph props unchanged.
         rule_multiset={
             "affine_folding:conv_bn_fusion": 1,
-            "algebraic_egraph:layout_canonical_transpose": 8,
-            "algebraic_egraph:layout_canonical_transpose+layout_canonical_flatten": 1,
-            "algebraic_egraph:layout_canonical_unsqueeze": 3,
+            "algebraic_egraph:layout_canonical_transpose+layout_canonical_flatten+layout_canonical_unsqueeze": 1,
             "canonicalize:chunk_to_split": 6,
             "canonicalize:flatten_to_function": 9,
             "canonicalize:reshape_to_function": 6,
@@ -702,8 +716,8 @@ MANIFESTS: dict[str, Manifest] = {
         },
         egraph_rule_multiset={
             "layout_canonical_flatten": 1,
-            "layout_canonical_transpose": 9,
-            "layout_canonical_unsqueeze": 3,
+            "layout_canonical_transpose": 1,
+            "layout_canonical_unsqueeze": 1,
         },
         # MKT-1391 re-pin (measured): the recipe probe now lifts SDPA/LN,
         # so representative saturation runs as one merged island instead
@@ -711,10 +725,14 @@ MANIFESTS: dict[str, Manifest] = {
         # layout_canonical_transpose drops 20 -> 11 while every shipped
         # outcome (rule_multiset, node_delta -45, graph props, fidelity
         # floors) is byte-identical.
+        # MKT-1388 re-pin (measured): the joint attempt saturates the
+        # merged cluster once more, so each layout rule fires +1 across
+        # all saturation calls (flatten 3 -> 4, transpose 11 -> 12,
+        # unsqueeze 3 -> 4); shipped outcomes unchanged.
         saturation_rule_multiset={
-            "layout_canonical_flatten": 3,
-            "layout_canonical_transpose": 11,
-            "layout_canonical_unsqueeze": 3,
+            "layout_canonical_flatten": 4,
+            "layout_canonical_transpose": 12,
+            "layout_canonical_unsqueeze": 4,
         },
         node_delta=-45,
         flops_delta=-63228.0,
@@ -916,20 +934,21 @@ MANIFESTS: dict[str, Manifest] = {
         # Linearity made observable: 2 transpose canonicalisations per unit
         # across chains of 3 + 8 + 16 units (54), one reshape pair per fourth
         # unit (7 sites -> 14), and the shipped slot-algebra rewrites.
+        # MKT-1388 re-pin (measured): the mixed cluster merges into one
+        # joint event (7 standalone events -> 1); node/flop deltas
+        # unchanged.
         rule_multiset={
-            "algebraic_egraph:layout_canonical_transpose+layout_pushdown_transpose_add+layout_pushdown_permute_gelu": 1,
-            "algebraic_egraph:layout_canonical_transpose+layout_pushdown_transpose_add+layout_pushdown_permute_relu+layout_pushdown_permute_gelu+layout_pushdown_permute_silu": 5,
-            "algebraic_egraph:layout_canonical_transpose+layout_pushdown_transpose_add+layout_pushdown_permute_silu": 1,
+            "algebraic_egraph:layout_canonical_transpose+layout_pushdown_transpose_add+layout_pushdown_permute_relu+layout_pushdown_permute_gelu+layout_pushdown_permute_silu": 1,
             "canonicalize:reshape_to_function": 14,
             "canonicalize:transpose_to_function": 54,
             "cleanup:identity_and_cse": 1,
         },
         egraph_rule_multiset={
-            "layout_canonical_transpose": 7,
-            "layout_pushdown_permute_gelu": 6,
-            "layout_pushdown_permute_relu": 5,
-            "layout_pushdown_permute_silu": 6,
-            "layout_pushdown_transpose_add": 7,
+            "layout_canonical_transpose": 1,
+            "layout_pushdown_permute_gelu": 1,
+            "layout_pushdown_permute_relu": 1,
+            "layout_pushdown_permute_silu": 1,
+            "layout_pushdown_transpose_add": 1,
         },
         node_delta=-56,
         flops_delta=-512.0,
