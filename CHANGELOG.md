@@ -30,6 +30,7 @@ All notable changes to Markat are documented here. This project follows
   floating-point tensors (leaving `float32`/`float64` strict bounds untouched)
   so 1-ULP CPU rounding differences across x86_64 runners do not spuriously
   reject valid template instantiations and trigger an 8x-slower fallback.
+
 - Removed third-party attribution wording from changelog/docs; author of record is Athrva Pandhare.
 
 ## [0.5.0] - 2026-12-14
