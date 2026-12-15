@@ -89,7 +89,8 @@ pub fn classify_rule(name: &str) -> RuleClass {
         | "permute_composition"
         | "reshape_collapse"
         | "reshape_identity"
-        | "concat_matmul_fuse" => RuleClass::Shrinking,
+        | "concat_matmul_split"
+        | "matmul_concat_fuse" => RuleClass::Shrinking,
         "matmul_assoc_right"
         | "matmul_assoc_left"
         | "affine_matmul_collapse"
@@ -97,8 +98,7 @@ pub fn classify_rule(name: &str) -> RuleClass {
         | "matmul_transpose_assoc_left"
         | "matmul_permute_assoc_right"
         | "matmul_permute_assoc_left"
-        | "concat_matmul_split"
-        | "matmul_concat_fuse" => RuleClass::Expansive,
+        | "concat_matmul_fuse" => RuleClass::Expansive,
         "div_const_to_mul_recip"
         | "transpose_matmul_duality"
         | "permute_matmul_duality"
@@ -238,9 +238,15 @@ impl SchedulerState {
         if deferred_cids.is_empty() {
             return;
         }
+        // Several deferred matches can share one root class in an
+        // iteration; that is one exceed for the pair, so duplicates
+        // collapse before any exponent rises.
+        let mut deferred: Vec<usize> = deferred_cids.to_vec();
+        deferred.sort_unstable();
+        deferred.dedup();
         let rule_exponent = self.rule_exponents.entry(rule.to_string()).or_insert(0);
         *rule_exponent = (*rule_exponent + 1).min(MAX_BACKOFF_EXPONENT);
-        for &cid in deferred_cids {
+        for &cid in &deferred {
             let key = (rule.to_string(), cid);
             let exponent = self.ban_exponents.entry(key.clone()).or_insert(0);
             *exponent = (*exponent + 1).min(MAX_BACKOFF_EXPONENT);

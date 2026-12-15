@@ -26,6 +26,10 @@ All notable changes to Markat are documented here. This project follows
   to 16 / 25,000, gated on the deterministic 10,000-e-node Rust benchmark
   fixture saturating identically at the production defaults. Remainder of
   #470: corpus-scale memory/quality trend recording for the raised cap.
+  Classification is by rewrite, not name: `concat_matmul_fuse` (one matmul
+  over cats becomes `add(matmul, matmul)`) is Expansive, while
+  `concat_matmul_split` and `matmul_concat_fuse` (two matmuls collapse to
+  one) are Shrinking; duplicate deferred classes count once per exceed.
 
 ### Fixed
 

@@ -94,7 +94,8 @@ _SHRINKING_RULES = frozenset(
         "permute_composition",
         "reshape_collapse",
         "reshape_identity",
-        "concat_matmul_fuse",
+        "concat_matmul_split",
+        "matmul_concat_fuse",
     }
 )
 
@@ -107,8 +108,7 @@ _EXPANSIVE_RULES = frozenset(
         "matmul_transpose_assoc_left",
         "matmul_permute_assoc_right",
         "matmul_permute_assoc_left",
-        "concat_matmul_split",
-        "matmul_concat_fuse",
+        "concat_matmul_fuse",
     }
 )
 
@@ -304,7 +304,11 @@ class SchedulerState:
         set is a no-op (no exceed happened).
         """
         _require_str(rule, "rule name")
-        deferred = [_require_int(cid, "cid") for cid in deferred_cids]
+        # Several deferred matches can share one root class in an iteration;
+        # that is one exceed for the pair, so duplicates collapse first.
+        deferred = list(
+            dict.fromkeys(_require_int(cid, "cid") for cid in deferred_cids)
+        )
         for cid in deferred:
             if cid < 0:
                 raise ValueError("cid must be non-negative")

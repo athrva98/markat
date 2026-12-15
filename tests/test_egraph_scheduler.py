@@ -51,6 +51,12 @@ def test_classification_covers_every_standard_rule_exactly_once() -> None:
     assert classify_rule("transpose_matmul_duality") is RuleClass.BRIDGE
     assert classify_rule("layout_pushdown_transpose_relu") is RuleClass.BRIDGE
     assert classify_rule("layout_canonical_reshape") is RuleClass.SHRINKING
+    # Per-rewrite reads (rules.rs): concat_matmul_fuse turns one matmul over
+    # cats into add(matmul, matmul) -- expansive; concat_matmul_split and
+    # matmul_concat_fuse each collapse two matmuls into one -- shrinking.
+    assert classify_rule("concat_matmul_fuse") is RuleClass.EXPANSIVE
+    assert classify_rule("concat_matmul_split") is RuleClass.SHRINKING
+    assert classify_rule("matmul_concat_fuse") is RuleClass.SHRINKING
     if HAVE_RS:
         names = _rs_bridge.standard_rule_names()
         assert len(names) == 70
@@ -65,8 +71,16 @@ def test_classification_covers_every_standard_rule_exactly_once() -> None:
             "matmul_transpose_assoc_left",
             "matmul_permute_assoc_right",
             "matmul_permute_assoc_left",
-            "concat_matmul_split",
-            "matmul_concat_fuse",
+            "concat_matmul_fuse",
+        }
+        counts = {
+            rule_class: sum(1 for c in classes.values() if c is rule_class)
+            for rule_class in RuleClass
+        }
+        assert counts == {
+            RuleClass.SHRINKING: 32,
+            RuleClass.BRIDGE: 30,
+            RuleClass.EXPANSIVE: 8,
         }
 
 
@@ -205,6 +219,11 @@ def test_record_exceed_empty_and_invalid_inputs() -> None:
     state.begin_iteration()
     state.record_exceed("matmul_assoc_right", [])  # no-op, quota untouched
     assert state.quota("matmul_assoc_right") == BASE_EXPANSIVE_QUOTA
+    # Duplicate deferred classes are one exceed for that pair, not two:
+    # several deferred matches can share a root class in one iteration.
+    state.record_exceed("matmul_assoc_right", [7, 7, 7])
+    assert state.ban_exponent("matmul_assoc_right", 7) == 1
+    assert state.rule_exponent("matmul_assoc_right") == 1
     with pytest.raises(ValueError):
         state.record_exceed("r", [-1])
     with pytest.raises(TypeError):

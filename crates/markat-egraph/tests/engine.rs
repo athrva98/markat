@@ -1311,16 +1311,21 @@ fn scheduler_classification_partitions_standard_rules() {
         expansive,
         vec![
             "affine_matmul_collapse",
-            "concat_matmul_split",
+            "concat_matmul_fuse",
             "matmul_assoc_left",
             "matmul_assoc_right",
-            "matmul_concat_fuse",
             "matmul_permute_assoc_left",
             "matmul_permute_assoc_right",
             "matmul_transpose_assoc_left",
             "matmul_transpose_assoc_right",
         ]
     );
+    // Per-rewrite reads (rules.rs): concat_matmul_fuse turns one matmul
+    // over cats into add(matmul, matmul) -- expansive; the other two
+    // collapse two matmuls into one -- shrinking.
+    assert_eq!(classify_rule("concat_matmul_fuse"), RuleClass::Expansive);
+    assert_eq!(classify_rule("concat_matmul_split"), RuleClass::Shrinking);
+    assert_eq!(classify_rule("matmul_concat_fuse"), RuleClass::Shrinking);
     assert_eq!(classify_rule("double_neg"), RuleClass::Shrinking);
     assert_eq!(
         classify_rule("layout_canonical_reshape"),
@@ -1391,6 +1396,10 @@ fn scheduler_backoff_ban_window_and_quota() {
     assert!(!state.is_banned("matmul_assoc_right", 7));
     state.record_exceed("matmul_assoc_right", &[]);
     assert_eq!(state.rule_exponent("matmul_assoc_right"), 1);
+    // Duplicate deferred classes are one exceed for that pair, not two.
+    state.record_exceed("matmul_assoc_right", &[8, 8, 8]);
+    assert_eq!(state.ban_exponent("matmul_assoc_right", 8), 1);
+    assert_eq!(state.rule_exponent("matmul_assoc_right"), 2);
 }
 
 #[test]
