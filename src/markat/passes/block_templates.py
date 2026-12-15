@@ -1218,9 +1218,14 @@ def _outputs_match(reference: Any, candidate: Any) -> bool:
     for ref_tensor, actual_tensor in zip(expected, actual):
         if ref_tensor.shape != actual_tensor.shape:
             return False
-        if not torch.allclose(
-            ref_tensor, actual_tensor, atol=_VERIFY_ATOL, rtol=_VERIFY_RTOL
-        ):
+        if ref_tensor.is_floating_point():
+            two_ulp = 2.0 * torch.finfo(ref_tensor.dtype).eps
+            atol = max(_VERIFY_ATOL, two_ulp)
+            rtol = max(_VERIFY_RTOL, two_ulp)
+        else:
+            atol = _VERIFY_ATOL
+            rtol = _VERIFY_RTOL
+        if not torch.allclose(ref_tensor, actual_tensor, atol=atol, rtol=rtol):
             return False
     return True
 

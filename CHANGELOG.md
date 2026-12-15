@@ -43,6 +43,41 @@ All notable changes to Markat are documented here. This project follows
   pricing term) and the QDQ-sandwich rebate waits for quantize ops in
   the lift vocabulary; neither is exercised by this slice.
 
+### Fixed
+
+- CI `graph-pin-check` push failure (MKT-1406): removed the
+  `cache: pip` / `cache-dependency-path` configuration from that job's
+  `actions/setup-python` step. On push (and non-GPU-scope PR) events the
+  job passes through without installing anything, so the pip cache
+  directory never exists and the post-job cache save failed with
+  "Cache folder path is retrieved for pip but doesn't exist on disk",
+  marking the job failed and skipping `test`/`cargo`/`wheels`. Jobs that
+  always pip-install keep their pip cache unchanged.
+
+- CI `graph-pin-check` cross-CPU determinism (MKT-1406): omit raw-byte
+  `sha256` hashes on floating-point initializers in `scripts/graph_signature.py`
+  (keeping exact dims, dtype, byte length, topology, attributes, and exact
+  raw-byte `sha256` on integer/bool/quantized initializers) and refreshed
+  `tests/goldens/models/smolvla_base.json` from the Linux `torch==2.13.0` CPU
+  capture so `ubuntu-latest` CI verifies deterministically across CPU SKUs.
+
+- Block-template output verification on low-precision (`float16`/`bfloat16`)
+  models (MKT-1406): floor `_outputs_match` tolerance in
+  `src/markat/passes/block_templates.py` at `2 * torch.finfo(dtype).eps` for
+  floating-point tensors (leaving `float32`/`float64` strict bounds untouched)
+  so 1-ULP CPU rounding differences across x86_64 runners do not spuriously
+  reject valid template instantiations and trigger an 8x-slower fallback.
+
+- Removed third-party attribution wording from changelog/docs; author of record is Athrva Pandhare.
+
+### Changed
+
+- Planning migrated to GitHub issues (MKT-1410): tickets are issues
+  titled `MKT-<nnnn>: <name>` carrying the `mkt` label, and
+  `scripts/plan_queue.py` now queries GitHub via the `gh` CLI
+  (`--next`, `--start`, `--record`, `--complete`, `--block`,
+  `--unblock`, `--list`, `--status`) with no local state file. The
+  local queue files are removed.
 
 ## [0.5.0] - 2026-12-14
 
@@ -157,7 +192,7 @@ All notable changes to Markat are documented here. This project follows
 The detailed entries folded from `[Unreleased]` follow.
 
 ### Added
-- MKT-1400 (owner-directed): golden-graph pinning for real models. The
+- MKT-1400: golden-graph pinning for real models. The
   gate-passing production graph per model is pinned by a checked-in
   canonical signature (`tests/goldens/models/smolvla_base.json`:
   baseline cell CI-pinned -- measured CPU production ~266 s vs fp32
@@ -272,7 +307,7 @@ The detailed entries folded from `[Unreleased]` follow.
   are checked in under `tests/golden/` as the post-collapse oracle. No
   behavior change: the pass runner still passes rule objects and both
   engines stay green.
-- MKT-1396 (owner-directed 2026-12-13, "no CI, proof txt"): the
+- MKT-1396 (2026-12-13, "no CI, proof txt"): the
   self-hosted `smolvla-gate` job is removed from `.github/workflows/ci.yml`
   entirely -- nothing GPU-related runs automatically from GitHub, on any
   runner. GPU verification is now manual proof evidence, auto-parsed in
