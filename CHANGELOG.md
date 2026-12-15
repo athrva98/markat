@@ -43,6 +43,12 @@ All notable changes to Markat are documented here. This project follows
   pricing term) and the QDQ-sandwich rebate waits for quantize ops in
   the lift vocabulary; neither is exercised by this slice.
 
+- Strict mechanical enforcement in `scripts/policy_check.py` (MKT-1412, #492):
+  live GitHub API verification of linked issues, full Section-4 PR body schema
+  validation, banned attribution/AI-trailer scanning across diffs/commits/PRs,
+  Python AST test-quality gate, coverage/linter suppression bans, `plan/`
+  commit ban, and Rust parity checks.
+
 ### Fixed
 
 - Rust `cost.rs` line coverage 89.91% -> 97.48% under the MKT-1408
@@ -93,6 +99,15 @@ All notable changes to Markat are documented here. This project follows
   (`--next`, `--start`, `--record`, `--complete`, `--block`,
   `--unblock`, `--list`, `--status`) with no local state file. The
   local queue files are removed.
+
+- Rust rule-coverage closure (MKT-1408, #415): added 54 integration tests
+  in `crates/markat-egraph/tests/engine.rs` covering the remaining
+  `rules.rs` branches (signed-zero and identity rules, constant-fold
+  dtype/tensor guards, layout canonicalisation and pushdown, LayerNorm/
+  SDPA cross-wall commutation, matmul layout associativity and duality,
+  and the concat/slice/conv guards). `rules.rs` line coverage under the
+  Rust-only llvm-cov gate invocation rises from 49.14% to 99.54%;
+  test-only change, no production code modified.
 
 ## [0.5.0] - 2026-12-14
 

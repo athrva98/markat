@@ -1,41 +1,49 @@
 #!/usr/bin/env python3
 """Enforce the repository merge policy described in AGENTS.md.
 
-The check runs in CI and locally. It uses only the Python standard library.
+The check runs in CI (from the base ref checkout so a PR cannot weaken its own
+policy gate) and locally. It uses only the Python standard library.
 
-The policy's "NEVER CUT CORNERS" rule is the principle behind every check
-below: a silently weakened gate is a corner cut. The checks that can be applied
-mechanically are:
-
-1. Branch coverage is enabled and ``fail_under`` is at least 95 and not lower
-   than the base commit's floor. A lowered floor would hide lost coverage, so
-   the ratchet is enforced rather than trusted.
-2. No skip or xfail marker is added to tests or source files. A skipped check
-   is a corner cut, and none is permitted by AGENTS.md.
-3. No workflow gains ``continue-on-error: true`` or an ``if: false`` guard.
-4. Executable changes under ``src/markat`` include a test-file change.
-5. No wall-clock/time-budget assertion is added to a correctness test: a
-   bound or ratio over a real clock as pass/fail has failed CI repeatedly
-   through scheduler and spin-wait noise (MKT-217). Deterministic pins (node
-   counts, expansion counts, rule-fire multisets) make time checks
-   unnecessary; measurements belong only in benchmark files, which record
-   per-run artifacts for the MKT-406 tracked trend without pass/fail.
-6. Every PR diff edits ``CHANGELOG.md`` -- governance changes included -- so
-   the human-facing change history never skips a change.
-
-Rules that need judgment (root-caused fixes, measured thresholds, real-runtime
-measurements) cannot be machine-checked and stay a review obligation.
+Mechanically enforced invariants:
+1. Branch coverage is enabled and ``fail_under`` is >= 95.0 and not lower than
+   the base commit's floor.
+2. No skip/xfail marker is added to Python tests/src or ``#[ignore]`` to Rust.
+3. No coverage/linter suppression is added (``# pragma: no cover``, bare
+   ``# noqa`` or ``# type: ignore``, ``# pylint: disable``, unfiltered
+   ``warnings.filterwarnings("ignore")``, Rust ``#[coverage(off)]`` /
+   ``#[allow(warnings|clippy::all|dead_code|unused)]``).
+4. No deferral/stub markers (``TODO``, ``FIXME``, ``HACK``, ``XXX``,
+   ``NotImplementedError``, Rust ``todo!()`` / ``unimplemented!()`` /
+   ``dbg!()``) or ``unsafe`` blocks in production source.
+5. Python test AST integrity: every added/modified ``def test_*`` function must
+   contain a real assertion (no assertionless tests, no tautological
+   ``assert True`` / sole ``assert x is not None``, no ``except ...: pass``).
+6. No wall-clock/time-budget assertions in non-benchmark Python or Rust tests.
+7. No workflow bypasses (``continue-on-error: true``, ``if: false``,
+   ``--deselect``, ``--ignore``, ``--runxfail``).
+8. Executable changes under ``src/markat/`` or ``crates/**/src/`` require a
+   corresponding test-file change.
+9. Every PR edits ``CHANGELOG.md`` with a substantive entry.
+10. No local planning files (``plan/``, ``.preflight_base_stamp``) in commits.
+11. No banned attribution wording (``owner-directed``, ``per owner``, etc.) or
+    AI tool / co-author trailers in diffs, commit messages, PR title, or body.
+12. Complete Section-4 PR body schema + ``Plan ticket: MKT-<n>`` + real GitHub
+    issue link (verified against the GitHub API when ``GITHUB_TOKEN`` is set).
 """
 
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import os
 import re
 import subprocess
 import sys
+import urllib.error
+import urllib.request
 from pathlib import Path
+from typing import Callable
 
 try:
     import tomllib
@@ -45,8 +53,7 @@ except ModuleNotFoundError:  # Python 3.10
 ROOT = Path(__file__).resolve().parents[1]
 MIN_TOTAL_COVERAGE = 95.0
 
-# Diff budget (AGENTS.md Phase 3): the maximum number of changed lines outside
-# test files in one PR.
+# Diff budget (AGENTS.md Phase 3): review-tractability guideline for non-test lines.
 MAX_NON_TEST_DIFF_LINES = 500
 
 SKIP_PATTERNS = (
@@ -69,19 +76,109 @@ WORKFLOW_BYPASS_PATTERNS = (
     r"--ignore\b",
 )
 
-# MKT-217: a wall-clock bound or ratio must never be a test's pass/fail.
-# Deliberately simple and low-false-positive: flag an added test line only
-# when a clock-call name AND a comparison operator share the line.
+# Banned coverage and linter suppressions in Python (AGENTS.md Section 3).
+PYTHON_SUPPRESSION_PATTERNS = (
+    (r"#\s*pragma\s*:\s*no\s+cover\b", "pragma: no cover added"),
+    (r"#\s*noqa\b(?!\s*:\s*[A-Z0-9,\s]+)", "bare # noqa without rule code added"),
+    (r"#\s*type\s*:\s*ignore\b(?!\s*\[[^\]]+\])", "bare # type: ignore without rule code added"),
+    (r"#\s*pylint\s*:\s*disable\b", "pylint: disable added"),
+    (
+        r"warnings\.filterwarnings\(\s*[\"']ignore[\"']\s*\)",
+        "unfiltered warnings.filterwarnings('ignore') added",
+    ),
+)
+
+# Banned deferral / stub markers in production Python source (src/markat/).
+PYTHON_STUB_PATTERNS = (
+    r"\b(?:TODO|FIXME|HACK|XXX)\b",
+    r"\bNotImplementedError\b",
+)
+
+# Banned Rust patterns in crates/**/src/**/*.rs.
+RUST_PROD_BANNED_PATTERNS = (
+    (r"#\[\s*coverage\s*\(\s*off\s*\)\s*\]", "Rust #[coverage(off)] added"),
+    (r"tarpaulin_include|LCOV_EXCL|grcov-excl", "Rust coverage exclusion added"),
+    (r"\b(?:todo|unimplemented|dbg)!\s*\(", "Rust todo!/unimplemented!/dbg! added"),
+    (r"//.*\b(?:TODO|FIXME|HACK|XXX)\b", "Rust TODO/FIXME/HACK/XXX added"),
+    (
+        r"#!?\s*\[\s*allow\s*\(\s*(?:warnings|clippy::all|dead_code|unused[a-z_]*)\s*\)\s*\]",
+        "Rust blanket #[allow(...)] suppression added",
+    ),
+    (r"\bunsafe\s*(?:\{|fn\b|impl\b|trait\b)", "Rust unsafe block/item added"),
+)
+
+RUST_TEST_SKIP_RE = re.compile(r"#\[\s*ignore(?:\s*=\s*\"[^\"]*\")?\s*\]")
+RUST_TIMING_CLOCK_RE = re.compile(r"\b(?:Instant|SystemTime)::now\b|\.elapsed\(\)")
+
+# MKT-217: wall-clock bound or ratio must never be a test's pass/fail.
 TIMING_CLOCK_CALLS = re.compile(r"process_time|perf_counter|time\.time|monotonic")
 TIMING_COMPARISON_OPS = ("<=", ">=", "<", ">")
 
-# CHANGELOG discipline: the human-facing history must record every change,
-# governance changes included, so no PR can silently alter the contract.
+# Banned attribution wording and AI tool trailers (AGENTS.md Phase 3).
+BANNED_WORDING_PATTERNS = (
+    (
+        r"\b(?:owner[- ]directed|per owner|owner directive|owner decision|"
+        r"owner flags|owner approved|by owner)\b",
+        "banned 'owner-directed' / third-party owner wording",
+    ),
+    (
+        r"co-authored-by\s*:.*\b(?:claude|chatgpt|gpt-?4|gpt-?5|gemini|copilot|"
+        r"cursor|openai|anthropic|antigravity|aider|muse\s*ember|opencode)\b",
+        "banned AI Co-authored-by trailer",
+    ),
+    (
+        r"\b(?:generated by|authored by)\s+(?:ai|claude|chatgpt|gemini|copilot|cursor|antigravity)\b",
+        "banned AI generation note",
+    ),
+)
+
+# Local-only planning paths forbidden in commits.
+FORBIDDEN_COMMIT_PATHS = (
+    "plan/",
+    ".preflight_base_stamp",
+    "scripts/.preflight_base_stamp",
+)
+
+# CHANGELOG discipline.
 CHANGELOG_PATH = "CHANGELOG.md"
 CHANGELOG_RULE_MESSAGE = (
     "CHANGELOG.md is not among the changed paths: every PR must edit "
     "CHANGELOG.md - add an entry under [Unreleased] describing the change; "
     "no exceptions (governance changes included)"
+)
+
+# Mandatory Section-4 PR body headers (AGENTS.md Section 4).
+REQUIRED_PR_HEADERS = (
+    "## Change Summary",
+    "## Scope & Blast Radius",
+    "## RCA Proof",
+    "## Local Verification Output",
+    "## Coverage Delta",
+    "## Governance Checklist",
+)
+
+PR_PLACEHOLDER_PATTERNS = (
+    r"<paste raw output",
+    r"<1-3 concrete sentences>",
+    r"<list of files>",
+    r"XX\.XX%",
+    r"MKT-<xxx>",
+)
+
+ISSUE_LINK_RE = re.compile(r"\b(?:Fixes|Closes|Resolves|Refs)\s+#(\d+)\b", re.IGNORECASE)
+TICKET_RE = re.compile(r"Plan ticket:[*\s]*(MKT-\d+)", re.IGNORECASE)
+
+ASSERT_HELPER_NAMES = frozenset(
+    {
+        "raises",
+        "warns",
+        "assert_close",
+        "assert_allclose",
+        "assert_array_equal",
+        "assert_array_almost_equal",
+        "assert_almost_equal",
+        "assert_equal",
+    }
 )
 
 
@@ -155,6 +252,12 @@ def is_ignorable(line: str) -> bool:
     return False
 
 
+def is_rust_ignorable(line: str) -> bool:
+    """True for blank or comment-only Rust lines."""
+    stripped = line.strip()
+    return not stripped or stripped.startswith("//") or stripped.startswith("/*") or stripped.startswith("*")
+
+
 def matches_skip(line: str) -> bool:
     return any(re.search(pattern, line) for pattern in SKIP_PATTERNS)
 
@@ -165,16 +268,266 @@ def is_benchmark_test_path(path: str) -> bool:
 
 
 def matches_timing_assertion(line: str) -> bool:
-    """True when a test line reads a real clock and compares the reading.
-
-    Both must appear on the same line so measurement scaffolding (a clock
-    call, or a comparison far from any clock) never trips the scan alone;
-    ``->`` is stripped first so return annotations are not read as ``>``.
-    """
+    """True when a test line reads a real clock and compares the reading."""
     scanned = line.replace("->", "")
     if not TIMING_CLOCK_CALLS.search(scanned):
         return False
     return any(op in scanned for op in TIMING_COMPARISON_OPS)
+
+
+def matches_rust_timing_assertion(line: str) -> bool:
+    """True when a Rust test line reads a wall clock and compares it."""
+    scanned = line.replace("->", "")
+    if not RUST_TIMING_CLOCK_RE.search(scanned):
+        return False
+    return any(op in scanned for op in TIMING_COMPARISON_OPS)
+
+
+def check_forbidden_paths(changed: list[str]) -> list[str]:
+    """Reject local-only planning artifacts from being committed."""
+    errors: list[str] = []
+    for path in changed:
+        norm = path.replace("\\", "/")
+        for forbidden in FORBIDDEN_COMMIT_PATHS:
+            if forbidden.endswith("/"):
+                if norm.startswith(forbidden):
+                    errors.append(f"forbidden local planning artifact committed: {path}")
+                    break
+            elif norm == forbidden:
+                errors.append(f"forbidden local state file committed: {path}")
+                break
+    return errors
+
+
+def check_banned_wording(text: str, *, context: str) -> list[str]:
+    """Scan *text* for banned attribution wording or AI tool trailers."""
+    errors: list[str] = []
+    for line in text.splitlines():
+        for pattern, label in BANNED_WORDING_PATTERNS:
+            if re.search(pattern, line, re.IGNORECASE):
+                errors.append(f"{label} in {context}: {line.strip()[:120]}")
+                break
+    return errors
+
+
+def check_python_suppressions(diff_text: str, *, path: str) -> list[str]:
+    """Detect banned coverage/linter suppressions added in Python files."""
+    errors: list[str] = []
+    for line in added_lines(diff_text):
+        for pattern, label in PYTHON_SUPPRESSION_PATTERNS:
+            if re.search(pattern, line, re.IGNORECASE):
+                errors.append(f"{label} in {path}: {line.strip()}")
+                break
+    return errors
+
+
+def check_python_stubs(diff_text: str, *, path: str) -> list[str]:
+    """Detect TODO/FIXME/HACK/XXX or NotImplementedError added in src/markat/."""
+    errors: list[str] = []
+    for line in added_lines(diff_text):
+        for pattern in PYTHON_STUB_PATTERNS:
+            if re.search(pattern, line):
+                errors.append(f"stub/deferral marker added in {path}: {line.strip()}")
+                break
+    return errors
+
+
+def check_rust_diff(diff_text: str, *, path: str, is_prod: bool) -> list[str]:
+    """Enforce Rust parity rules on added lines."""
+    errors: list[str] = []
+    for line in added_lines(diff_text):
+        if RUST_TEST_SKIP_RE.search(line):
+            errors.append(f"Rust #[ignore] marker added in {path}: {line.strip()}")
+        if not is_benchmark_test_path(path) and matches_rust_timing_assertion(line):
+            errors.append(f"Rust wall-clock assertion added in {path}: {line.strip()}")
+        if is_prod:
+            for pattern, label in RUST_PROD_BANNED_PATTERNS:
+                if re.search(pattern, line):
+                    errors.append(f"{label} in {path}: {line.strip()}")
+                    break
+    return errors
+
+
+def _is_tautological_assert(node: ast.Assert) -> bool:
+    test = node.test
+    if isinstance(test, ast.Constant) and bool(test.value) is True:
+        return True
+    return False
+
+
+def _is_not_none_only_assert(node: ast.Assert) -> bool:
+    test = node.test
+    return (
+        isinstance(test, ast.Compare)
+        and len(test.ops) == 1
+        and isinstance(test.ops[0], ast.IsNot)
+        and len(test.comparators) == 1
+        and isinstance(test.comparators[0], ast.Constant)
+        and test.comparators[0].value is None
+    )
+
+
+def _has_assert_helper_call(func: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    for node in ast.walk(func):
+        if isinstance(node, ast.Call):
+            target = node.func
+            name = (
+                target.attr
+                if isinstance(target, ast.Attribute)
+                else target.id
+                if isinstance(target, ast.Name)
+                else ""
+            )
+            if name in ASSERT_HELPER_NAMES or name.startswith("assert_"):
+                return True
+    return False
+
+
+def _is_swallowed_except(handler: ast.ExceptHandler) -> bool:
+    # Bare except: or except (Exception|BaseException): with only pass/...
+    is_broad = handler.type is None or (
+        isinstance(handler.type, ast.Name) and handler.type.id in {"Exception", "BaseException"}
+    )
+    if not is_broad:
+        return False
+    if len(handler.body) == 1:
+        stmt = handler.body[0]
+        if isinstance(stmt, ast.Pass):
+            return True
+        if (
+            isinstance(stmt, ast.Expr)
+            and isinstance(stmt.value, ast.Constant)
+            and stmt.value.value is Ellipsis
+        ):
+            return True
+    return False
+
+
+def check_test_file_ast(source: str, *, path: str) -> list[str]:
+    """Validate Python test functions via AST for real assertions and no swallowed exceptions."""
+    errors: list[str] = []
+    try:
+        tree = ast.parse(source, filename=path)
+    except SyntaxError as exc:
+        return [f"syntax error parsing test file {path}: {exc}"]
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ExceptHandler) and _is_swallowed_except(node):
+            errors.append(
+                f"swallowed exception in test {path}:{node.lineno} (bare except or except Exception: pass)"
+            )
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"):
+            asserts = [child for child in ast.walk(node) if isinstance(child, ast.Assert)]
+            has_helper = _has_assert_helper_call(node)
+            if not asserts and not has_helper:
+                errors.append(f"assertionless test function {path}:{node.lineno} ({node.name})")
+                continue
+            for assertion in asserts:
+                if _is_tautological_assert(assertion):
+                    errors.append(
+                        f"tautological assertion in {path}:{assertion.lineno} ({node.name})"
+                    )
+            if asserts and not has_helper and all(_is_not_none_only_assert(a) for a in asserts):
+                errors.append(
+                    f"crash-only 'assert x is not None' test in {path}:{node.lineno} ({node.name})"
+                )
+    return errors
+
+
+def _extract_section(body: str, header: str) -> str | None:
+    pattern = re.compile(rf"^{re.escape(header)}[^\n]*\n(.*?)(?=^## |\Z)", re.MULTILINE | re.DOTALL)
+    match = pattern.search(body)
+    return match.group(1).strip() if match else None
+
+
+def fetch_github_issue(repo: str, issue_number: int, token: str) -> dict[str, object]:
+    """Fetch a GitHub issue payload via REST API (stdlib only)."""
+    url = f"https://api.github.com/repos/{repo}/issues/{issue_number}"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {token}",
+            "User-Agent": "markat-policy-check",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def validate_pr_body(
+    body: str,
+    *,
+    repo: str | None = None,
+    token: str | None = None,
+    issue_fetcher: Callable[[str, int, str], dict[str, object]] = fetch_github_issue,
+) -> list[str]:
+    """Validate AGENTS.md Section-4 PR body schema, ticket link, and live GitHub issue."""
+    errors: list[str] = []
+
+    ticket_match = TICKET_RE.search(body)
+    if not ticket_match:
+        errors.append(
+            "PR body is missing its plan-ticket reference: add a line like "
+            "'Plan ticket: MKT-xxx' (and a Fixes/link to the tracking issue)"
+        )
+    ticket_id = ticket_match.group(1).upper() if ticket_match else None
+
+    issue_match = ISSUE_LINK_RE.search(body)
+    if not issue_match:
+        errors.append(
+            "PR body is missing a GitHub issue link (e.g. 'Fixes #123' or 'Refs #123')"
+        )
+    issue_number = int(issue_match.group(1)) if issue_match else None
+
+    for header in REQUIRED_PR_HEADERS:
+        section = _extract_section(body, header)
+        if not section:
+            errors.append(f"PR body is missing or has empty required section: '{header}'")
+
+    for pattern in PR_PLACEHOLDER_PATTERNS:
+        if re.search(pattern, body, re.IGNORECASE):
+            errors.append(f"PR body still contains unedited template placeholder matching '{pattern}'")
+
+    checklist = _extract_section(body, "## Governance Checklist")
+    if checklist and re.search(r"^\s*-\s*\[\s*\]", checklist, re.MULTILINE):
+        errors.append("PR body has unchecked item(s) in '## Governance Checklist'")
+
+    summary = _extract_section(body, "## Change Summary") or ""
+    rca = _extract_section(body, "## RCA Proof") or ""
+    if re.search(r"Type:[*\s]*bugfix\b", summary, re.IGNORECASE):
+        if re.search(r"N/A\s*-\s*not a bugfix", rca, re.IGNORECASE):
+            errors.append("bugfix PR cannot mark '## RCA Proof' as 'N/A - not a bugfix'")
+        for field in (
+            "Reproduction command:",
+            "Observed failure before fix:",
+            "Executed-form inspection:",
+            "Adversarial worst-case probe:",
+        ):
+            if field.lower() not in rca.lower():
+                errors.append(f"bugfix PR is missing required RCA field '{field}'")
+
+    errors.extend(check_banned_wording(body, context="PR body"))
+
+    # Live GitHub API issue verification when running in CI with token + repo.
+    if issue_number is not None and repo and token:
+        try:
+            payload = issue_fetcher(repo, issue_number, token)
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            errors.append(f"failed to verify linked GitHub issue #{issue_number} via API: {exc}")
+        else:
+            if "pull_request" in payload:
+                errors.append(
+                    f"linked reference #{issue_number} is a pull request, not a GitHub issue"
+                )
+            title = str(payload.get("title") or "")
+            issue_body = str(payload.get("body") or "")
+            if ticket_id and ticket_id not in f"{title}\n{issue_body}".upper():
+                errors.append(
+                    f"linked GitHub issue #{issue_number} ('{title}') does not reference {ticket_id}"
+                )
+
+    return errors
 
 
 def _diff(base: str, head: str, paths: list[str]) -> str:
@@ -182,11 +535,7 @@ def _diff(base: str, head: str, paths: list[str]) -> str:
 
 
 def pr_body() -> str | None:
-    """Return the PR body when running in a pull-request context, else None.
-
-    `PR_BODY` overrides (tests/local); otherwise the GitHub Actions event
-    payload carries the pull request for `pull_request` runs.
-    """
+    """Return the PR body when running in a pull-request context, else None."""
     override = os.environ.get("PR_BODY")
     if override:
         return override
@@ -198,6 +547,17 @@ def pr_body() -> str | None:
     except (OSError, ValueError):
         return None
     return (payload.get("pull_request") or {}).get("body") or None
+
+
+def pr_title() -> str | None:
+    event = os.environ.get("GITHUB_EVENT_PATH")
+    if not event:
+        return None
+    try:
+        payload = json.loads(Path(event).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return (payload.get("pull_request") or {}).get("title") or None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -213,9 +573,6 @@ def main(argv: list[str] | None = None) -> int:
 
     current_text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
     floor, branch = parse_coverage_settings(current_text)
-    # Coverage floor: AGENTS.md forbids lowering it (a relaxed floor is a
-    # diagnosis, never a remedy) and requires at least 95%, so both the
-    # absolute minimum and the base-commit ratchet are enforced here.
     if floor is None:
         errors.append("pyproject.toml does not set [tool.coverage.report] fail_under")
     elif floor < MIN_TOTAL_COVERAGE:
@@ -232,30 +589,47 @@ def main(argv: list[str] | None = None) -> int:
                     f"coverage floor was lowered from {base_floor:.1f} to {floor:.1f}"
                 )
 
+        changed = [
+            path
+            for path in _git("diff", "--name-only", base, head).stdout.splitlines()
+            if path
+        ]
+
+        # Forbidden local planning / scratch state.
+        errors.extend(check_forbidden_paths(changed))
+
+        # Python skip/xfail markers.
         skip_diff = _diff(base, head, ["tests", "src"])
         for line in added_lines(skip_diff):
             if not is_ignorable(line) and matches_skip(line):
                 errors.append(f"skip/xfail marker added: {line.strip()}")
 
-        # MKT-217 (AGENTS.md Section 3, Test Integrity): a wall-clock bound or
-        # ratio may not be a correctness test's pass/fail. Benchmark files are
-        # the exception by design: they record per-run measurements for the
-        # MKT-406 tracked trend without gating on them.
-        test_paths = [
-            path
-            for path in _git("diff", "--name-only", base, head).stdout.splitlines()
-            if path.startswith("tests/") and path.endswith(".py")
-        ]
-        for path in test_paths:
-            if is_benchmark_test_path(path):
-                continue
-            path_diff = _diff(base, head, [path])
-            for line in added_lines(path_diff):
-                if not is_ignorable(line) and matches_timing_assertion(line):
-                    errors.append(
-                        f"wall-clock assertion added in {path}: {line.strip()}"
+        # Python timing assertions, suppressions, stubs, and AST test integrity.
+        for path in changed:
+            if path.startswith("tests/") and path.endswith(".py"):
+                path_diff = _diff(base, head, [path])
+                if not is_benchmark_test_path(path):
+                    for line in added_lines(path_diff):
+                        if not is_ignorable(line) and matches_timing_assertion(line):
+                            errors.append(
+                                f"wall-clock assertion added in {path}: {line.strip()}"
+                            )
+                errors.extend(check_python_suppressions(path_diff, path=path))
+                test_file = ROOT / path
+                if test_file.is_file():
+                    errors.extend(
+                        check_test_file_ast(test_file.read_text(encoding="utf-8"), path=path)
                     )
+            elif path.startswith("src/markat/") and path.endswith(".py"):
+                path_diff = _diff(base, head, [path])
+                errors.extend(check_python_suppressions(path_diff, path=path))
+                errors.extend(check_python_stubs(path_diff, path=path))
+            elif path.startswith("crates/") and path.endswith(".rs"):
+                path_diff = _diff(base, head, [path])
+                is_prod_rs = "/src/" in path.replace("\\", "/")
+                errors.extend(check_rust_diff(path_diff, path=path, is_prod=is_prod_rs))
 
+        # Workflow bypass patterns.
         workflow_diff = _diff(base, head, [".github/workflows"])
         for line in added_lines(workflow_diff):
             if is_ignorable(line):
@@ -265,21 +639,32 @@ def main(argv: list[str] | None = None) -> int:
                     errors.append(f"workflow bypass added: {line.strip()}")
                     break
 
-        changed = [
-            path
-            for path in _git("diff", "--name-only", base, head).stdout.splitlines()
-            if path
-        ]
-        # CHANGELOG discipline (AGENTS.md Section 3): every PR must edit
-        # CHANGELOG.md, governance changes included, so the human-facing
-        # history never skips a change.
+        # Banned wording / AI attribution scan on added diff lines (excluding policy_check.py itself).
+        wording_paths = [p for p in changed if p != "scripts/policy_check.py"]
+        if wording_paths:
+            wording_diff = _diff(base, head, wording_paths)
+            added_text = "\n".join(added_lines(wording_diff))
+            errors.extend(check_banned_wording(added_text, context="diff"))
+
+        # Banned wording / AI trailers in commit messages.
+        log_proc = _git("log", "--format=%B", f"{base}..{head}", check=False)
+        if log_proc.returncode == 0 and log_proc.stdout.strip():
+            errors.extend(check_banned_wording(log_proc.stdout, context="commit messages"))
+
+        # CHANGELOG discipline.
         changelog = changelog_error(changed)
         if changelog is not None:
             errors.append(changelog)
-        # Single-concern guidance (AGENTS.md Phase 3): the non-test diff size is
-        # measured and reported; ~500 lines is a review-tractability guideline,
-        # not a hard cap — features that cannot be decomposed may exceed it.
-        # Test files are uncapped. Workflows and governance files count.
+        else:
+            cl_diff = _diff(base, head, [CHANGELOG_PATH])
+            if cl_diff.strip() and not any(
+                line.lstrip().startswith(("-", "*")) for line in added_lines(cl_diff)
+            ):
+                errors.append(
+                    "CHANGELOG.md diff contains no added bullet entry under [Unreleased]"
+                )
+
+        # Non-test diff guideline note.
         non_test_paths = [
             path
             for path in changed
@@ -287,6 +672,7 @@ def main(argv: list[str] | None = None) -> int:
             and not path.endswith("test")
             and not path.endswith("_test.py")
             and not path.endswith("test.py")
+            and "/tests/" not in path.replace("\\", "/")
         ]
         non_test_lines = sum(
             sum(1 for _ in changed_lines(_diff(base, head, [path])))
@@ -298,6 +684,8 @@ def main(argv: list[str] | None = None) -> int:
                 f"exceeds the ~{MAX_NON_TEST_DIFF_LINES}-line review guideline "
                 f"(fine when the PR is single-concern)"
             )
+
+        # Executable Python source changes require a test change.
         source_paths = [
             path
             for path in changed
@@ -317,18 +705,47 @@ def main(argv: list[str] | None = None) -> int:
                 joined = ", ".join(executable_sources)
                 errors.append(f"executable source changes without a test change: {joined}")
 
+        # Executable Rust source changes require a Rust or Python test change.
+        rust_sources = [
+            path
+            for path in changed
+            if path.startswith("crates/")
+            and "/src/" in path.replace("\\", "/")
+            and path.endswith(".rs")
+        ]
+        executable_rust: list[str] = []
+        for path in rust_sources:
+            path_diff = _diff(base, head, [path])
+            if any(not is_rust_ignorable(line) for line in changed_lines(path_diff)):
+                executable_rust.append(path)
+
+        if executable_rust:
+            rust_tests_changed = any(
+                (path.startswith("crates/") and "/tests/" in path.replace("\\", "/") and path.endswith(".rs"))
+                or (path.startswith("tests/") and path.endswith(".py"))
+                for path in changed
+            )
+            inline_rust_tests = any(
+                "#[test]" in _diff(base, head, [path]) or "#[cfg(test)]" in _diff(base, head, [path])
+                for path in executable_rust
+            )
+            if not rust_tests_changed and not inline_rust_tests:
+                joined = ", ".join(executable_rust)
+                errors.append(f"executable Rust changes without a test change: {joined}")
+
     print(f"policy: base={base or 'none'} head={head}")
     print(f"policy: floor={floor if floor is not None else 'missing'} branch={branch}")
-    # Traceability (AGENTS.md Section 4): every PR names its plan ticket and
-    # links the tracking issue, so the epic's Delivered-in ledger links
-    # automatically. Checked only where a PR body exists (CI pull_request run
-    # or PR_BODY override); local diff-only runs cannot.
+
+    title = pr_title()
+    if title:
+        errors.extend(check_banned_wording(title, context="PR title"))
+
     body = pr_body()
-    if body is not None and not re.search(r"Plan ticket:[*\s]*MKT-\d+", body, re.IGNORECASE):
-        errors.append(
-            "PR body is missing its plan-ticket reference: add a line like "
-            "'Plan ticket: MKT-xxx' (and a Fixes/link to the tracking issue)"
-        )
+    if body is not None:
+        token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+        repo = os.environ.get("GITHUB_REPOSITORY")
+        errors.extend(validate_pr_body(body, repo=repo, token=token))
+
     for note in notes:
         print(f"policy note: {note}")
     if errors:
