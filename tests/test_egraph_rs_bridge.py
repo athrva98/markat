@@ -981,6 +981,29 @@ def test_adapter_extract_legacy_backend_with_fusion_declines_to_python() -> None
     )
 
 
+def test_adapter_extract_backend_type_error_without_fusion_propagates() -> None:
+    """A backend ``TypeError`` on the legacy signature is a bug, not a decline.
+
+    Without a fusion marker there is no extended-signature explanation for
+    the error, so it propagates like any other programming error.
+    """
+
+    def broken(*args: Any) -> Any:
+        raise TypeError("unexpected keyword argument")
+
+    module = types.SimpleNamespace(
+        RustEGraph=_FakeRustEGraph,
+        extract_dag=_fake_extract_dag,
+        price_enodes=broken,
+    )
+    engine = EGraphEngine(module)
+    x = _leaf(engine, "x", (4, 4))
+    root = engine.add(ENode("matmul", (x, x)), ClassMeta(shape=(4, 4), dtype=torch.float32))
+    engine.rebuild()
+    with pytest.raises(TypeError, match="unexpected keyword argument"):
+        engine.extract_best(_standard_fn({}), roots=[root])
+
+
 def test_standard_cost_descriptors_skip_corrupt_mirror_edge(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
