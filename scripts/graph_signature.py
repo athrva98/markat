@@ -62,6 +62,20 @@ from onnx import TensorProto
 
 _ADDRESS_RE = re.compile(r"0x[0-9a-fA-F]+")
 
+# Floating-point tensor dtypes whose CPU-folded values can differ by 1 ULP across
+# x86_64 microarchitectures (AVX2 vs AVX-512 BLAS/FMA). Their structural metadata
+# (dims, data_type, bytes) is pinned here while gpu-proof-check pins numerical
+# fidelity (SQNR/L2). Exact-arithmetic dtypes (INT*, UINT*, BOOL, STRING) keep
+# bit-exact raw-byte sha256 hashing.
+_FLOAT_DTYPES = frozenset(
+    {
+        TensorProto.FLOAT,
+        TensorProto.DOUBLE,
+        TensorProto.FLOAT16,
+        TensorProto.BFLOAT16,
+    }
+)
+
 
 def canonical_json(payload: Any) -> str:
     """The one canonical JSON serialization used for every hash."""
@@ -139,7 +153,8 @@ def initializer_content(tensor: TensorProto, base_dir: Path | None = None) -> di
         payload = bytes(tensor.raw_data)
     else:
         payload = _packed_typed_fields(tensor)
-    record["sha256"] = sha256_hex(payload)
+    if int(tensor.data_type) not in _FLOAT_DTYPES:
+        record["sha256"] = sha256_hex(payload)
     record["bytes"] = len(payload)
     return record
 
