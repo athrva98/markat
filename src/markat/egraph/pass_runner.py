@@ -3175,8 +3175,10 @@ def run_egraph_simplification(
     closure is copied into its own e-graph, saturated under
     ``egraph_node_limit``, priced, and spliced independently, in graph
     order. An island at or over the limit declines with a diagnostic while
-    sibling islands still land; the counters above sum over the saturated
-    islands. Acceptance is per island too: besides the legacy strict
+    sibling islands still land; the counters above sum over the landed
+    saturations (a landed joint merge replaces its members' counters, and
+    a declined joint attempt contributes nothing). Acceptance is per
+    island too: besides the legacy strict
     work-cost improvement, an island whose work cost ties at the typical
     binding (with no sampled endpoint regression) accepts when its
     deterministic size (materialised e-node count, FX call count, then
@@ -3186,15 +3188,17 @@ def run_egraph_simplification(
     site).
 
     MKT-1388: islands are evaluated standalone first, then landed per
-    separator-adjacent cluster (``_adjacent_island_clusters``). A mixed
-    cluster (some islands accepted, some declined) gets one joint
-    saturation/extraction attempt over the merged sink closure, spliced
-    only when the joint form is cost-monotone against the joint pre-lift
-    form and emits strictly fewer FX nodes than the standalone baseline
-    (accepted post counts plus declined pre counts); every other outcome
-    -- the joint copy at/over the node limit included -- lands the
-    standalone islands unchanged. Merging is off when ``resynthesize``
-    is false, so representative-clone recipes keep standalone semantics.
+    separator-adjacent cluster (``_adjacent_island_clusters``). A cluster
+    with any declined island (all-accepted clusters keep their standalone
+    events) gets one joint saturation/extraction attempt over the merged
+    sink closure, spliced only when the joint form is cost-monotone
+    against the joint pre-lift form, emits strictly fewer FX nodes than
+    the standalone baseline (accepted post counts plus declined pre
+    counts), and no sink dtype-declines under the joint selection; every
+    other outcome -- the joint copy at/over the node limit included --
+    lands the standalone islands unchanged. Merging is off when
+    ``resynthesize`` is false, so representative-clone recipes keep
+    standalone semantics.
     """
     if not config.enable_egraph:
         return []
@@ -4428,15 +4432,16 @@ def run_egraph_simplification(
 
     # Saturation driver (MKT-1376 + MKT-1388): first evaluate every island
     # standalone without touching the graph, then land the outcome per
-    # separator-adjacent cluster. A cluster with mixed standalone outcomes
-    # (at least one accepted island and at least one declined: zero
-    # triggered rules, cost-monotone refusal, or node-limit decline) gets
+    # separator-adjacent cluster. A cluster with any declined island
+    # (zero triggered rules, cost-monotone refusal, or node-limit
+    # decline; all-accepted clusters keep their standalone events) gets
     # one joint attempt: the merged sink closure is copied, saturated and
     # extracted as a single island, and spliced only when the joint
-    # extraction is cost-monotone against the joint pre-lift form AND its
+    # extraction is cost-monotone against the joint pre-lift form, its
     # emitted FX node count strictly beats the standalone baseline (the
     # accepted islands' post counts plus the declined islands' pre
-    # counts). That second condition is the measured piggyback currency
+    # counts), and no sink dtype-declines under the joint selection.
+    # That FX condition is the measured piggyback currency
     # (corpus census: the masked-attention narrow splice and the
     # multicam-stems node): a joint form that merely ties the baseline FX count
     # churns spellings for no emitted-graph gain and declines, landing
@@ -4769,6 +4774,77 @@ def run_egraph_simplification(
         )
         if not post_fx_j < baseline_fx:
             return None
+        # The joint FX gate above was computed on the full hypothetical
+        # emission, so a joint splice that dtype-declines any sink would
+        # land partially and could silently lose a standalone-accepted
+        # island's splice. Probe every sink's emitted dtype over the
+        # joint selection exactly as ``_splice_island`` would (same
+        # ``_emitted_dtype`` calls, same poison rules); any declined
+        # sink declines the whole merge and the standalone outcomes land.
+        name_to_leaf_j = {n.name: n for n in gm.graph.nodes}
+        emitted_j: dict[int, Any] = {}
+        poisoned_j: set[int] = set()
+
+        def _joint_emitted_dtype(cid: int) -> Any:
+            rcid = eg_j.find(cid)
+            if rcid in emitted_j:
+                return emitted_j[rcid]
+            _, enode_j = post_best_j[rcid]
+            if enode_j.op == "leaf":
+                inferred_j = _lifted_node_dtype(name_to_leaf_j[enode_j.attrs[0]])
+            elif enode_j.op == "scalar":
+                inferred_j = _emitted_dtype(enode_j, [], [])
+            else:
+                inferred_j = _emitted_dtype(
+                    enode_j,
+                    [_joint_emitted_dtype(arg) for arg in enode_j.args],
+                    [
+                        eg_j.classes[eg_j.find(arg)].meta.shape
+                        for arg in enode_j.args
+                    ],
+                )
+            emitted_j[rcid] = inferred_j
+            meta_j = eg_j.classes[rcid].meta
+            if meta_j.dtype_conflict:
+                poisoned_j.add(rcid)
+            meta_dtype_j = _normalize_emitted_dtype(meta_j.dtype)
+            norm_j = _normalize_emitted_dtype(inferred_j)
+            if (
+                meta_dtype_j is not None
+                and norm_j is not None
+                and meta_dtype_j != norm_j
+            ):
+                poisoned_j.add(rcid)
+            return inferred_j
+
+        for sink_j in sinks:
+            root_j = eg_j.find(sink_cid_map_j[sink_j])
+            _joint_emitted_dtype(root_j)
+            stack_j = [root_j]
+            seen_j: set[int] = set()
+            declined_j = False
+            while stack_j and not declined_j:
+                cur_j = stack_j.pop()
+                if cur_j in seen_j:
+                    continue
+                seen_j.add(cur_j)
+                if cur_j in poisoned_j:
+                    declined_j = True
+                    break
+                entry_j = post_best_j.get(cur_j)
+                if entry_j is None:
+                    continue
+                stack_j.extend(eg_j.find(arg) for arg in entry_j[1].args)
+            if declined_j:
+                return None
+            sink_dtype_j = _normalize_emitted_dtype(_lifted_node_dtype(sink_j))
+            root_dtype_j = _normalize_emitted_dtype(emitted_j.get(root_j))
+            if (
+                sink_dtype_j is not None
+                and root_dtype_j is not None
+                and sink_dtype_j != root_dtype_j
+            ):
+                return None
         return {
             "members": members,
             "sinks": sinks,
@@ -4791,10 +4867,12 @@ def run_egraph_simplification(
     def _land_joint_merge(joint: dict[str, Any]) -> bool:
         """Splice a merged cluster; ``False`` falls back to standalone.
 
-        A joint splice whose every sink dtype-declines rewires nothing,
-        so the standalone outcomes (whose selections the dtype guard
-        already vetted per island) land instead and the joint attempt's
-        stats and decline events are discarded with it.
+        ``_try_joint_merge`` already probed every sink dtype-clean under
+        the joint selection, so a splice here accepts every sink; the
+        ``accepted_sink`` check is the defensive backstop (a joint
+        splice whose every sink declined would rewire nothing, and the
+        standalone outcomes then land instead, discarding the joint
+        attempt's stats and decline events with it).
         """
         nonlocal any_spliced
         nodes_before_i = _reachable_call_count(gm)
@@ -4834,7 +4912,6 @@ def run_egraph_simplification(
         if (
             resynthesize
             and len(records) > 1
-            and any(record["outcome"] == "accepted" for record in records)
             and any(record["outcome"] != "accepted" for record in records)
         ):
             joint = _try_joint_merge(records)

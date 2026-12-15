@@ -24,9 +24,19 @@ declines). These tests pin the merged path:
   unchanged;
 * the adjacency clustering partitions islands deterministically through
   shared separators and leaves disconnected islands separate.
+* a joint extraction with any dtype-declined sink declines the WHOLE
+  merge (the FX gate was computed on the full hypothetical emission, so
+  a partial joint landing can silently lose a standalone-accepted
+  island's splice); the standalone outcomes land instead;
+* joint zero-trigger and joint cost-monotone-refusal declines land the
+  standalone outcomes;
+* a sink-free algebraic fragment blocks adjacency clustering instead of
+  being bridged.
 """
 
 from __future__ import annotations
+
+import operator
 
 import pytest
 import torch
@@ -289,3 +299,197 @@ def test_adjacent_clusters_shared_separator_and_disconnected() -> None:
     algebraic2 = {n for members, _ in islands2 for n in members}
 
     assert _adjacent_island_clusters(islands2, algebraic2) == [[0], [1]]
+
+
+def test_adjacent_clusters_blocked_by_sink_free_algebraic_fragment() -> None:
+    """Boundary: an algebraic fragment that is not a listed island blocks
+    the adjacency walk (its downstream member is not reached through it),
+    so the two listed islands stay separate clusters."""
+    gm = fx.symbolic_trace(_Disconnected().eval())
+    by_name = _islands_by_sink_name(gm)
+    island_first = ([by_name["neg"]], [by_name["neg"]])
+    island_last = ([by_name["mul"]], [by_name["mul"]])
+    islands = [island_first, island_last]
+    # neg_1 sits on the FX path neg -> neg_1 -> mul but belongs to no
+    # listed island; as a sink-free algebraic node it must block.
+    algebraic = {by_name["neg"], by_name["neg_1"], by_name["mul"]}
+
+    assert _adjacent_island_clusters(islands, algebraic) == [[0], [1]]
+
+
+class _SepNorm(nn.Module):
+    def __init__(self, dim: int = 8) -> None:
+        super().__init__()
+        self.norm = nn.LayerNorm(dim)
+
+
+def _hand_graph_dtype_partial_cluster() -> fx.GraphModule:
+    """Strict-saving upstream island, liar-meta mul/reshape island
+    (Int64 metas over a Float runtime chain), and a zero-trigger
+    chunk/getitem island downstream of a maximum separator.
+
+    Standalone outcomes: upstream island accepted, liar island
+    cost-accepted but splice-declined (dtype flip), chunk island
+    zero-trigger declined. A joint extraction that splices the honest
+    sinks while declining the liar sink would land partially.
+    """
+    graph = fx.Graph()
+
+    def _meta(node, shape, dtype):
+        node.meta["markat_shape"] = shape
+        node.meta["markat_dtype"] = dtype
+        return node
+
+    x = _meta(graph.placeholder("x"), (2, 8), torch.float32)
+    n1 = _meta(graph.call_function(operator.neg, (x,)), (2, 8), torch.float32)
+    n2 = _meta(graph.call_function(operator.neg, (n1,)), (2, 8), torch.float32)
+    src = _meta(graph.call_function(operator.mul, (n2, 1.0)), (2, 8), torch.float32)
+    b = _meta(graph.call_module("norm", (src,)), (2, 8), torch.float32)
+    b1 = _meta(graph.call_function(operator.mul, (b, 32)), (2, 8), torch.int64)
+    b2 = _meta(graph.call_function(operator.mul, (b1, 2.0)), (2, 8), torch.int64)
+    r = _meta(graph.call_function(torch.reshape, (b2, (16,))), (16,), torch.int64)
+    y = _meta(graph.placeholder("y"), (16,), torch.float32)
+    mx = _meta(graph.call_function(torch.maximum, (r, y)), (16,), torch.float32)
+    cy = _meta(graph.call_method("chunk", (mx, 2), {"dim": -1}), (8,), torch.float32)
+    part = _meta(
+        graph.call_function(operator.getitem, (cy, 0)), (8,), torch.float32
+    )
+    graph.output((part,))
+    return fx.GraphModule(_SepNorm(), graph)
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_joint_merge_declines_fully_on_any_dtype_declined_sink(
+    monkeypatch: pytest.MonkeyPatch, engine: str
+) -> None:
+    """Blocking pin: the joint FX gate is computed on the full joint
+    emission, so a joint splice that declines any sink (here the liar
+    reshape) must not land partially. The whole merge declines and the
+    standalone outcomes land: upstream island spliced standalone, liar
+    chain kept raw with its dtype-decline diagnostic, chunk island kept
+    as chunk+getitem (no narrow)."""
+    _set_engine(monkeypatch, engine)
+    torch.manual_seed(0)
+    inputs = (torch.randn(2, 8), torch.randn(16))
+    gm = _hand_graph_dtype_partial_cluster()
+    with torch.no_grad():
+        reference = gm(*inputs)
+
+    events = run_egraph_simplification(
+        gm,
+        config=AlgebraicConfig(enabled=True),
+        hardware=HardwareProfile(),
+        example_inputs=None,
+    )
+
+    accepted = [e for e in events if "double_neg" in e.rule_name]
+    declines = [
+        e for e in events if e.rule_name == "egraph_extraction_declined_dtype_mismatch"
+    ]
+    assert len(accepted) == 1, [e.rule_name for e in events]
+    # Standalone upstream size tuple, not the joint one: the accepted
+    # event prices only the upstream island (3 fx nodes -> 0).
+    assert "size 3 -> 0 fx nodes" in accepted[0].description, accepted[0].description
+    assert len(declines) == 1, [e.rule_name for e in events]
+    assert declines[0].target_nodes == ("reshape",)
+    targets = _call_targets(gm)
+    assert not any("narrow" in target for target in targets), targets
+    assert any("chunk" in target for target in targets), targets
+    # Liar chain kept pre-lift: two muls feeding the raw reshape.
+    assert sum("reshape" in target for target in targets) >= 1, targets
+    assert sum("mul" in target for target in targets) == 2, targets
+    with torch.no_grad():
+        produced = gm(*inputs)
+    assert torch.equal(produced[0], reference[0])
+
+
+class _TwoChunkIslands(nn.Module):
+    """Two zero-trigger chunk islands chained through a LayerNorm."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.norm = nn.LayerNorm(4)
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        a = x.chunk(2, dim=-1)[0]
+        b = self.norm(a)
+        return a, b.chunk(2, dim=-1)[0]
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_joint_zero_trigger_cluster_lands_standalone(
+    monkeypatch: pytest.MonkeyPatch, engine: str
+) -> None:
+    """Both islands decline standalone (zero triggered rules); the joint
+    attempt also triggers nothing and declines, landing the standalone
+    graph unchanged (no events, exact call sequence)."""
+    _set_engine(monkeypatch, engine)
+    torch.manual_seed(0)
+    sample = torch.randn(2, 8)
+    gm = fx.symbolic_trace(_TwoChunkIslands().eval())
+    with torch.no_grad():
+        reference = gm(sample)
+    before = _call_targets(gm)
+
+    events = run_egraph_simplification(
+        gm,
+        config=AlgebraicConfig(enabled=True),
+        hardware=HardwareProfile(),
+        example_inputs=(sample,),
+    )
+
+    assert events == [], [e.rule_name for e in events]
+    assert _call_targets(gm) == before
+    with torch.no_grad():
+        out = gm(sample)
+    assert torch.equal(out[0], reference[0])
+    assert torch.equal(out[1], reference[1])
+
+
+class _JointMonoDecline(nn.Module):
+    """Two layout islands (each equal-cost/equal-size declined) chained
+    through a maximum separator whose output is also returned, so the
+    separator is never an exclusive producer in either size tuple."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.dummy = nn.Parameter(torch.zeros(1))
+
+    def forward(self, x: torch.Tensor, y: torch.Tensor):
+        a = x.reshape(4, 6).transpose(0, 1).reshape(24)
+        mx = torch.maximum(a, y)
+        b = mx.reshape(4, 6).transpose(0, 1).reshape(24)
+        return b, mx
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_joint_cost_monotone_refusal_lands_standalone(
+    monkeypatch: pytest.MonkeyPatch, engine: str
+) -> None:
+    """Both layout islands decline standalone on the equal-cost/equal-size
+    tie; the joint extraction ties on work and size too, so the joint
+    cost-monotone gate refuses and both islands keep their raw chains."""
+    _set_engine(monkeypatch, engine)
+    torch.manual_seed(13)
+    sample = (torch.randn(24), torch.randn(24))
+    gm = fx.symbolic_trace(_JointMonoDecline().eval())
+    with torch.no_grad():
+        reference = gm(sample[0], sample[1])
+    before_counts = _call_count(gm)
+
+    events = run_egraph_simplification(
+        gm,
+        config=AlgebraicConfig(enabled=True),
+        hardware=HardwareProfile(),
+        example_inputs=sample,
+    )
+
+    assert events == [], [e.rule_name for e in events]
+    assert _call_count(gm) == before_counts
+    targets = _call_targets(gm)
+    assert sum("reshape" in target for target in targets) == 4, targets
+    assert sum("transpose" in target for target in targets) == 2, targets
+    with torch.no_grad():
+        out = gm(sample[0], sample[1])
+    assert torch.equal(out[0], reference[0])
+    assert torch.equal(out[1], reference[1])
