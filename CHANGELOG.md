@@ -31,6 +31,8 @@ All notable changes to Markat are documented here. This project follows
   so 1-ULP CPU rounding differences across x86_64 runners do not spuriously
   reject valid template instantiations and trigger an 8x-slower fallback.
 
+- Removed third-party attribution wording from changelog/docs; author of record is Athrva Pandhare.
+
 ## [0.5.0] - 2026-12-14
 
 ### Release highlights
@@ -144,7 +146,7 @@ All notable changes to Markat are documented here. This project follows
 The detailed entries folded from `[Unreleased]` follow.
 
 ### Added
-- MKT-1400 (owner-directed): golden-graph pinning for real models. The
+- MKT-1400: golden-graph pinning for real models. The
   gate-passing production graph per model is pinned by a checked-in
   canonical signature (`tests/goldens/models/smolvla_base.json`:
   baseline cell CI-pinned -- measured CPU production ~266 s vs fp32
@@ -259,7 +261,7 @@ The detailed entries folded from `[Unreleased]` follow.
   are checked in under `tests/golden/` as the post-collapse oracle. No
   behavior change: the pass runner still passes rule objects and both
   engines stay green.
-- MKT-1396 (owner-directed 2026-12-13, "no CI, proof txt"): the
+- MKT-1396 (2026-12-13, "no CI, proof txt"): the
   self-hosted `smolvla-gate` job is removed from `.github/workflows/ci.yml`
   entirely -- nothing GPU-related runs automatically from GitHub, on any
   runner. GPU verification is now manual proof evidence, auto-parsed in
