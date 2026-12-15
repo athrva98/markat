@@ -15,6 +15,13 @@ All notable changes to Markat are documented here. This project follows
 
 ### Fixed
 
+- CI `wheels (macos-arm64)` job dying during the cold PyPI `torch` download
+  (MKT-1419, Refs #510): unified the `wheels` job torch install on the PyTorch
+  CPU index (`https://download.pytorch.org/whl/cpu`) for all platforms,
+  replacing the separate non-macOS CPU-index step and macOS PyPI step. The CPU
+  index serves macOS arm64 wheels (e.g. `torch-2.13.0-cp312-cp312-macosx_14_0_arm64.whl`),
+  so macOS now uses the same CPU-only install path as the other runners.
+
 - CI `gpu-proof-check` rebase loop (MKT-1418, #514): decoupled `test`, `cargo`,
   and `wheels` in `.github/workflows/ci.yml` from manual `gpu-proof-check`
   (keeping automated `graph-pin-check` as the CI structural gate on all
