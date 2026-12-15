@@ -8,6 +8,15 @@ All notable changes to Markat are documented here. This project follows
 
 ### Fixed
 
+- Rust `cost.rs` line coverage 89.91% -> 97.48% under the MKT-1408
+  llvm-cov measurement (`cargo-llvm-cov` 0.8.7, method (a); MKT-1416,
+  #410): added public-API tests in `crates/markat-egraph/tests/cost.rs`
+  for the remaining pricing branches (matmul batch prefixes and overflow
+  declines, sdpa batch broadcast/incompatibility, conv2d floor division,
+  select/expand/activation pricing, layout steps with unit axes, and
+  missing-argument/operand declines). Test-only change; no production
+  behaviour changes.
+
 - CI `graph-pin-check` push failure (MKT-1406): removed the
   `cache: pip` / `cache-dependency-path` configuration from that job's
   `actions/setup-python` step. On push (and non-GPU-scope PR) events the
