@@ -202,6 +202,24 @@ def test_no_rebate_when_producer_class_has_mixed_candidates() -> None:
     assert generic(relu_p, eg) == legacy(relu_p, eg)
 
 
+def test_no_rebate_when_producer_class_has_no_candidates() -> None:
+    eg = _engine()
+    x = _leaf(eg, "x", (4, 8))
+    w = _leaf(eg, "w", (8, 16))
+    p = _add(eg, ENode("matmul", (x, w)), (4, 16))
+    relu_p = ENode("relu", (p,))
+    _add(eg, relu_p, (4, 16))
+    eg.rebuild()
+    # Boundary input for the eligibility summary: a child class whose
+    # candidate set is empty (here cleared through the mirror view before
+    # any pricing call on this engine) earns no rebate and no charge --
+    # with no candidate ops there is no fusible producer to credit.
+    eg.classes[eg.find(p)].nodes = []
+    legacy = _make_enode_cost_fn(_roofline(), {})
+    generic = _make_enode_cost_fn(_roofline(), {}, target_profile=resolve_profile(None))
+    assert generic(relu_p, eg) == legacy(relu_p, eg)
+
+
 def test_no_rebate_when_producer_has_second_consumer_owner() -> None:
     eg = _engine()
     x = _leaf(eg, "x", (4, 8))

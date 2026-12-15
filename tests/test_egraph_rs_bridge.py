@@ -952,6 +952,63 @@ def test_adapter_extract_backend_pricing_error_propagates() -> None:
         engine.extract_best(_standard_fn({}), roots=[root])
 
 
+def test_adapter_extract_legacy_backend_with_fusion_declines_to_python() -> None:
+    """A pre-MKT-1382 backend (six-argument ``price_enodes``) declines.
+
+    The fusion marker makes the adapter call the extended twelve-argument
+    signature; the legacy backend raises ``TypeError`` and the adapter must
+    fall back to Python pricing with an identical selection, not propagate.
+    """
+    from markat.backends.profiles import resolve_profile
+    from markat.cost_model import RooflineCostModel
+    from markat.egraph.pass_runner import _make_enode_cost_fn
+
+    module = types.SimpleNamespace(
+        RustEGraph=_FakeRustEGraph,
+        extract_dag=_fake_extract_dag,
+        price_enodes=_fake_price_enodes,
+    )
+    engine = EGraphEngine(module)
+    x = _leaf(engine, "x", (4, 4))
+    root = engine.add(ENode("matmul", (x, x)), ClassMeta(shape=(4, 4), dtype=torch.float32))
+    engine.rebuild()
+    fn = _make_enode_cost_fn(
+        RooflineCostModel(), {}, target_profile=resolve_profile(None)
+    )
+    assert getattr(fn, "_markat_cost_params", {}).get("fusion") is not None
+    assert engine.extract_best(fn, roots=[root]) == engine.extract_best(
+        _unmarked(fn), roots=[root]
+    )
+
+
+def test_standard_cost_descriptors_skip_corrupt_mirror_edge(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A mirror arg whose ``find`` raises drops only that consumer edge.
+
+    The class summaries feeding the native epilogue terms must tolerate a
+    corrupt mirror entry: descriptors still encode, and the affected child
+    class reports zero consumer owners instead of the intact count of one.
+    """
+    engine = _engine()
+    x = _leaf(engine, "x", (4, 4))
+    engine.add(ENode("matmul", (x, x)), ClassMeta(shape=(4, 4), dtype=torch.float32))
+    engine.rebuild()
+    enodes = [ENode("matmul", (engine.find(x), engine.find(x)))]
+    intact, _nodes = engine._standard_cost_descriptors(enodes, {})
+    assert intact[0][-1] == 1
+    orig_find = engine.find
+
+    def raising_find(arg: int) -> int:
+        if arg == orig_find(x):
+            raise KeyError("corrupt mirror entry")
+        return orig_find(arg)
+
+    monkeypatch.setattr(engine, "find", raising_find)
+    corrupt, _nodes = engine._standard_cost_descriptors(enodes, {})
+    assert corrupt[0][-1] == 0
+
+
 def test_adapter_extract_native_encoding_exotic_metas() -> None:
     """Exotic dims/dtypes/attrs encode exactly and price through the fake.
 
