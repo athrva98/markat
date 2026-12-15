@@ -403,6 +403,82 @@ def test_joint_merge_declines_fully_on_any_dtype_declined_sink(
     assert torch.equal(produced[0], reference[0])
 
 
+def _hand_graph_joint_conflict_cluster() -> fx.GraphModule:
+    """Accepted upstream island, dtype-conflicting duplicate-mul island
+    (two identical ``mul(mx, 2)`` nodes stamped int64 vs float32, one
+    lattice-poisoned class), and a zero-trigger chunk island, chained
+    through maximum separators. Propagation is stubbed identity in the
+    test so the stamped conflicting metas reach the lift (the MKT-1381
+    hand-fixture premise)."""
+    graph = fx.Graph()
+
+    def _meta(node, shape, dtype):
+        node.meta["markat_shape"] = shape
+        node.meta["markat_dtype"] = dtype
+        return node
+
+    x = _meta(graph.placeholder("x"), (16,), torch.float32)
+    y = _meta(graph.placeholder("y"), (16,), torch.float32)
+    z = _meta(graph.placeholder("z"), (16,), torch.float32)
+    n1 = _meta(graph.call_function(operator.neg, (x,)), (16,), torch.float32)
+    n2 = _meta(graph.call_function(operator.neg, (n1,)), (16,), torch.float32)
+    a = _meta(graph.call_function(operator.mul, (n2, 1.0)), (16,), torch.float32)
+    mx1 = _meta(graph.call_function(torch.maximum, (a, y)), (16,), torch.float32)
+    dup1 = _meta(graph.call_function(operator.mul, (mx1, 2)), (16,), torch.int64)
+    _meta(graph.call_function(operator.mul, (mx1, 2)), (16,), torch.float32)
+    mx2 = _meta(graph.call_function(torch.maximum, (dup1, z)), (16,), torch.float32)
+    cy = _meta(graph.call_method("chunk", (mx2, 2), {"dim": -1}), (8,), torch.float32)
+    part = _meta(
+        graph.call_function(operator.getitem, (cy, 0)), (8,), torch.float32
+    )
+    graph.output((part,))
+    return fx.GraphModule({}, graph)
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_joint_merge_declines_on_lattice_conflict_class(
+    monkeypatch: pytest.MonkeyPatch, engine: str
+) -> None:
+    """The joint pre-probe poisons on the lattice-conflicted duplicate
+    class inside a sink subtree and declines the whole merge: the
+    upstream island splices standalone, the conflict island keeps its
+    pre-lift form with the class-conflict diagnostic, and the chunk
+    island stays raw (no narrow)."""
+    _set_engine(monkeypatch, engine)
+    monkeypatch.setattr(
+        "markat.egraph.pass_runner.propagate_metadata",
+        lambda gm_, example_inputs=None, dynamic_shapes=None: gm_,
+    )
+    torch.manual_seed(0)
+    inputs = (torch.randn(16), torch.randn(16), torch.randn(16))
+    gm = _hand_graph_joint_conflict_cluster()
+    with torch.no_grad():
+        reference = gm(*inputs)
+
+    events = run_egraph_simplification(
+        gm,
+        config=AlgebraicConfig(enabled=True),
+        hardware=HardwareProfile(),
+        example_inputs=None,
+    )
+
+    accepted = [e for e in events if "double_neg" in e.rule_name]
+    conflicts = [
+        e
+        for e in events
+        if e.rule_name == "egraph_extraction_declined_class_conflict"
+    ]
+    assert len(accepted) == 1, [e.rule_name for e in events]
+    assert len(conflicts) == 1, [e.rule_name for e in events]
+    assert "dtype conflict" in conflicts[0].description
+    targets = _call_targets(gm)
+    assert not any("narrow" in target for target in targets), targets
+    assert any("chunk" in target for target in targets), targets
+    with torch.no_grad():
+        produced = gm(*inputs)
+    assert torch.equal(produced[0], reference[0])
+
+
 class _TwoChunkIslands(nn.Module):
     """Two zero-trigger chunk islands chained through a LayerNorm."""
 
