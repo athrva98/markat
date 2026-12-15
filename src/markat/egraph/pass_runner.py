@@ -4834,14 +4834,18 @@ def run_egraph_simplification(
             sink: cid_map_j[eg.find(fx_to_cid[sink])] for sink in sinks
         }
         sink_classes_j = [eg_j.find(cid_map_j[root]) for root in whole_roots]
+        # MKT-1382: joint pricing threads the same fusion profile as the
+        # standalone evaluations above, so joint and standalone costs are
+        # comparable on the epilogue/reformat edge terms.
         pre_best_j = eg_j.extract_best(
-            _make_enode_cost_fn(cost_model, typical_bindings), roots=sink_classes_j
+            _make_enode_cost_fn(cost_model, typical_bindings, fusion_profile),
+            roots=sink_classes_j,
         )
         pre_costs_j: dict[BindingKey, float] = {
             key: _fixed_selection_cost(
                 pre_best_j,
                 sink_classes_j,
-                _make_enode_cost_fn(cost_model, sample),
+                _make_enode_cost_fn(cost_model, sample, fusion_profile),
                 eg_j,
             )
             for key, sample in samples
@@ -4856,13 +4860,14 @@ def run_egraph_simplification(
         if not triggered_j:
             return None
         post_best_j = eg_j.extract_best(
-            _make_enode_cost_fn(cost_model, typical_bindings), roots=sink_classes_j
+            _make_enode_cost_fn(cost_model, typical_bindings, fusion_profile),
+            roots=sink_classes_j,
         )
         post_costs_j: dict[BindingKey, float] = {
             key: _fixed_selection_cost(
                 post_best_j,
                 sink_classes_j,
-                _make_enode_cost_fn(cost_model, sample),
+                _make_enode_cost_fn(cost_model, sample, fusion_profile),
                 eg_j,
             )
             for key, sample in samples
