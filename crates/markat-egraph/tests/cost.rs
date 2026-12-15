@@ -26,6 +26,10 @@ fn class(shape: Option<Vec<CostDim>>, dtype: Option<&str>, is_const: bool) -> Co
         dtype_tag: dtype.map(str::to_string),
         dtype_known: dtype.is_some(),
         is_const,
+        // MKT-1382 summary fields: empty candidates disable every
+        // epilogue/reformat term, preserving the legacy expected values.
+        candidate_ops: Vec::new(),
+        consumer_owners: 0,
     }
 }
 

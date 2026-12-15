@@ -17,6 +17,7 @@ import torch.fx as fx
 import torch.nn as nn
 import torch.nn.functional as F
 
+from markat.backends.profiles import TargetBackendProfile, resolve_profile
 from markat.config import AlgebraicConfig, HardwareProfile
 from markat.diagnostics.provenance import next_rewrite_key
 from markat.cost_model import (
@@ -1853,7 +1854,9 @@ def _normalize_emitted_dtype(dtype: Any) -> torch.dtype | None:
 
 
 def _make_enode_cost_fn(
-    cost_model: RooflineCostModel, bindings: DimBindings | None = None
+    cost_model: RooflineCostModel,
+    bindings: DimBindings | None = None,
+    target_profile: TargetBackendProfile | None = None,
 ):
     """Build a deterministic per-e-node work cost.
 
@@ -1862,6 +1865,21 @@ def _make_enode_cost_fn(
     kernel-launch constant, so equality-saturation extraction depends only on
     the graph's deterministic FLOP and byte counts, never on a hardware speed
     assumption.
+
+    ``target_profile`` (MKT-1382) optionally declares epilogue-fusion and
+    layout-reformat edge terms on the profile. ``None`` (the default for
+    direct callers) prices exactly the legacy additive model. When a
+    profile is supplied, a consumer e-node whose child class has only
+    declared-producer candidates and exactly one consumer owner class is
+    rebated the profile's intermediate-traffic copies for that edge (the
+    runtime fuses the pair, so the intermediate is never materialised),
+    and a contraction e-node whose child class has only
+    declared-materialiser candidates is charged the profile's reformat
+    copies for that edge. Eligibility is a class-edge property, so folding
+    the pairwise term into the consumer cost is exact for every selection
+    the extractor can make: selecting the consumer materialises the child,
+    and every candidate for the child is a fusible producer. The native
+    twin in ``cost.rs`` mirrors this branch for branch.
     """
     resolved = {str(name): int(value) for name, value in (bindings or {}).items()}
     # Deterministic scale for FLOPs and bytes. The absolute scale is arbitrary;
@@ -1869,6 +1887,35 @@ def _make_enode_cost_fn(
     work_scale = 1e-9
     op_tiebreak = 1e-5
     const_op_cost = 1e-7
+
+    fusion_active = target_profile is not None and (
+        target_profile.epilogue_rebate_copies != 0.0
+        or target_profile.reformat_edge_copies != 0.0
+    )
+    # One-pass class summaries (candidate ops per class, consumer owner
+    # classes per class), cached per e-graph fingerprint: pricing never
+    # mutates the graph, and every mutation path (add/merge/saturate)
+    # changes ``num_nodes`` or the class count, invalidating the entry.
+    _summary_state: dict[str, Any] = {}
+
+    def _class_summaries(eg: EGraphEngine) -> tuple[dict[int, frozenset[str]], dict[int, int]]:
+        fingerprint = (id(eg), len(eg.classes), getattr(eg, "num_nodes", None))
+        if _summary_state.get("fp") != fingerprint:
+            cand_ops: dict[int, set[str]] = {}
+            owners: dict[int, set[int]] = {}
+            for owner_id, view in eg.classes.items():
+                ops = cand_ops.setdefault(owner_id, set())
+                for node in view.nodes:
+                    ops.add(node.op)
+                    for arg in node.args:
+                        owners.setdefault(eg.find(arg), set()).add(owner_id)
+            _summary_state.clear()
+            _summary_state.update(
+                fp=fingerprint,
+                cand={cid: frozenset(ops) for cid, ops in cand_ops.items()},
+                owners={cid: len(seen) for cid, seen in owners.items()},
+            )
+        return _summary_state["cand"], _summary_state["owners"]
 
     def cost_fn(enode: ENode, eg: EGraphEngine) -> float:
         if enode.op in ("leaf", "scalar"):
@@ -2130,6 +2177,54 @@ def _make_enode_cost_fn(
                 * dt_bytes
             )
 
+        if fusion_active:
+            # MKT-1382 pairwise epilogue terms, folded into this consumer's
+            # cost per distinct child class (see the docstring). Rebate:
+            # the intermediate write + read the unfused producer/consumer
+            # pair pays is never materialised when the runtime fuses them.
+            # Reformat: a contraction reading a layout-materialised child
+            # pays the profile's reformat copies for that edge. Arithmetic
+            # order (copies * numel * dt, distinct args in order) mirrors
+            # the native twin in cost.rs exactly.
+            assert target_profile is not None
+            want_rebate = (
+                target_profile.epilogue_rebate_copies != 0.0
+                and enode.op in target_profile.epilogue_consumers
+            )
+            want_reformat = (
+                target_profile.reformat_edge_copies != 0.0
+                and enode.op in target_profile.reformat_consumers
+            )
+            if want_rebate or want_reformat:
+                cand_ops, consumer_owners = _class_summaries(eg)
+                seen_children: set[int] = set()
+                for arg in enode.args:
+                    child_root = eg.find(arg)
+                    if child_root in seen_children:
+                        continue
+                    seen_children.add(child_root)
+                    child_ops = cand_ops.get(child_root, frozenset())
+                    if not child_ops:
+                        continue
+                    child_index = enode.args.index(arg)
+                    child_numel = float(
+                        _numel_from_shape(arg_shapes[child_index], bindings=resolved)
+                    )
+                    if (
+                        want_rebate
+                        and child_ops <= target_profile.epilogue_producers
+                        and consumer_owners.get(child_root, 0) == 1
+                    ):
+                        mem_bytes -= (
+                            target_profile.epilogue_rebate_copies
+                            * child_numel
+                            * dt_bytes
+                        )
+                    if want_reformat and child_ops <= target_profile.reformat_producers:
+                        mem_bytes += (
+                            target_profile.reformat_edge_copies * child_numel * dt_bytes
+                        )
+
         # Work-proportional cost plus a tiny per-op tiebreak so equality
         # saturation never inflates asymptotic FLOPs/parameters on low-rank
         # bottlenecks.
@@ -2153,6 +2248,20 @@ def _make_enode_cost_fn(
             "op_tiebreak": op_tiebreak,
             "const_op_cost": const_op_cost,
         }
+        if fusion_active:
+            assert target_profile is not None
+            # MKT-1382: the epilogue/reformat declarations ride the marker
+            # so the bridge can hand them to the native pricer (cost.rs);
+            # a profile with both copy counts at zero keeps the legacy
+            # six-argument native call.
+            cost_fn._markat_cost_params["fusion"] = {
+                "epilogue_producers": sorted(target_profile.epilogue_producers),
+                "epilogue_consumers": sorted(target_profile.epilogue_consumers),
+                "epilogue_rebate_copies": float(target_profile.epilogue_rebate_copies),
+                "reformat_producers": sorted(target_profile.reformat_producers),
+                "reformat_consumers": sorted(target_profile.reformat_consumers),
+                "reformat_edge_copies": float(target_profile.reformat_edge_copies),
+            }
     return cost_fn
 
 
@@ -3133,6 +3242,7 @@ def run_egraph_simplification(
     restrict_nodes: set[fx.Node] | None = None,
     resynthesize: bool = True,
     cost_stats: dict[str, int] | None = None,
+    target_backend: TargetBackendProfile | None = None,
 ) -> list[RewriteEvent]:
     """Run local equality saturation over algebraic tensor subgraphs in `gm`.
 
@@ -3994,6 +4104,9 @@ def run_egraph_simplification(
     # by the bridge tests and the Rust golden signatures.
     rules = standard_rule_names()
     cost_model = RooflineCostModel(hardware)
+    # MKT-1382: extraction prices epilogue/reformat edge terms from the
+    # target profile's declarations (generic ORT CPU when none is given).
+    fusion_profile = resolve_profile(target_backend)
     bounds = _collect_dim_bounds(gm)
     samples = _sample_bindings(bounds)
     typical_bindings = bindings_from_bounds(bounds, "typical")
@@ -4484,13 +4597,14 @@ def run_egraph_simplification(
         # their closure is materialised, and shared e-classes inside it are
         # paid once (MKT-203).
         pre_best = eg_i.extract_best(
-            _make_enode_cost_fn(cost_model, typical_bindings), roots=sink_classes_i
+            _make_enode_cost_fn(cost_model, typical_bindings, fusion_profile),
+            roots=sink_classes_i,
         )
         pre_costs: dict[BindingKey, float] = {
             key: _fixed_selection_cost(
                 pre_best,
                 sink_classes_i,
-                _make_enode_cost_fn(cost_model, sample),
+                _make_enode_cost_fn(cost_model, sample, fusion_profile),
                 eg_i,
             )
             for key, sample in samples
@@ -4529,13 +4643,14 @@ def run_egraph_simplification(
         # The post artifact is the single typical-optimal extraction that
         # will be spliced; price exactly that selection at every sample.
         post_best = eg_i.extract_best(
-            _make_enode_cost_fn(cost_model, typical_bindings), roots=sink_classes_i
+            _make_enode_cost_fn(cost_model, typical_bindings, fusion_profile),
+            roots=sink_classes_i,
         )
         post_costs: dict[BindingKey, float] = {
             key: _fixed_selection_cost(
                 post_best,
                 sink_classes_i,
-                _make_enode_cost_fn(cost_model, sample),
+                _make_enode_cost_fn(cost_model, sample, fusion_profile),
                 eg_i,
             )
             for key, sample in samples

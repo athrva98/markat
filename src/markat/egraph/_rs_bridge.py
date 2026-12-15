@@ -529,6 +529,23 @@ class EGraphEngine:
         shape_cache: dict[tuple, tuple] = {}
         mirror = self._classes
         find = self.find
+        # MKT-1382 class summaries for the native epilogue terms: candidate
+        # ops per class and distinct consumer owner classes per class,
+        # computed in one pass over the mirror -- the same summaries the
+        # Python cost function derives from ``eg.classes`` so both pricing
+        # paths agree edge for edge.
+        cand_ops: dict[int, set[str]] = {}
+        consumer_owners: dict[int, set[int]] = {}
+        for owner_id, view in mirror.items():
+            ops = cand_ops.setdefault(owner_id, set())
+            for node in view.nodes:
+                ops.add(node.op)
+                for arg in node.args:
+                    try:
+                        root = find(arg)
+                    except Exception:  # corrupt mirror entry: skip edge
+                        continue
+                    consumer_owners.setdefault(root, set()).add(owner_id)
         nodes: list[tuple] = []
         for enode in enodes:
             args: list[int] = []
@@ -543,7 +560,13 @@ class EGraphEngine:
                     position = len(classes)
                     class_index[root] = position
                     classes.append(
-                        _encode_cost_class(mirror[root].meta, bindings, shape_cache)
+                        (
+                            *_encode_cost_class(
+                                mirror[root].meta, bindings, shape_cache
+                            ),
+                            tuple(sorted(cand_ops.get(root, ()))),
+                            len(consumer_owners.get(root, ())),
+                        )
                     )
                 args.append(position)
             nodes.append(
@@ -578,15 +601,40 @@ class EGraphEngine:
             classes, nodes = self._standard_cost_descriptors(enodes, bindings)
         except _NativePricingFallback:
             return None
+        fusion = params.get("fusion")
         try:
-            priced = backend(
-                classes,
-                nodes,
-                list(bindings.items()),
-                params["work_scale"],
-                params["op_tiebreak"],
-                params["const_op_cost"],
-            )
+            if fusion:
+                # MKT-1382: epilogue/reformat declarations ride the batch.
+                # An older extension (or stand-in) without the extended
+                # signature declines to Python pricing via the TypeError
+                # path below -- correct selections, just slower.
+                priced = backend(
+                    classes,
+                    nodes,
+                    list(bindings.items()),
+                    params["work_scale"],
+                    params["op_tiebreak"],
+                    params["const_op_cost"],
+                    fusion["epilogue_producers"],
+                    fusion["epilogue_consumers"],
+                    fusion["epilogue_rebate_copies"],
+                    fusion["reformat_producers"],
+                    fusion["reformat_consumers"],
+                    fusion["reformat_edge_copies"],
+                )
+            else:
+                priced = backend(
+                    classes,
+                    nodes,
+                    list(bindings.items()),
+                    params["work_scale"],
+                    params["op_tiebreak"],
+                    params["const_op_cost"],
+                )
+        except TypeError:
+            if fusion:
+                return None
+            raise
         except ValueError as exc:
             if str(exc).startswith("native pricing fallback:"):
                 return None
