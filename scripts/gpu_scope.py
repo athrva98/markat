@@ -52,12 +52,23 @@ GPU_AFFECTING_PATTERNS = (
 )
 
 
-def is_gpu_affecting_path(path: str) -> bool:
-    """True when *path* (repo-relative, forward slashes) is GPU-affecting."""
+# Paths requiring a manual SHA-bound GPU proof (MKT-1418).
+# Compiler paths remain gated automatically by `graph-pin-check` in CI; only
+# golden updates (actual production-graph changes) or edits to the GPU proof
+# gate scripts themselves require a fresh manual GPU proof.
+GPU_PROOF_PATTERNS = (
+    "tests/goldens/",
+    "scripts/real_model_gate.py",
+    "scripts/parse_gpu_proof.py",
+    "scripts/gpu_scope.py",
+)
+
+
+def _matches_any(path: str, patterns: tuple[str, ...]) -> bool:
     normalized = path.replace("\\", "/")
     while normalized.startswith("./"):
         normalized = normalized[2:]
-    for pattern in GPU_AFFECTING_PATTERNS:
+    for pattern in patterns:
         if pattern.endswith("/"):
             if normalized.startswith(pattern):
                 return True
@@ -66,19 +77,40 @@ def is_gpu_affecting_path(path: str) -> bool:
     return False
 
 
+def is_gpu_affecting_path(path: str) -> bool:
+    """True when *path* (repo-relative, forward slashes) is GPU-affecting."""
+    return _matches_any(path, GPU_AFFECTING_PATTERNS)
+
+
+def is_gpu_proof_path(path: str) -> bool:
+    """True when *path* requires a fresh manual GPU proof (MKT-1418)."""
+    return _matches_any(path, GPU_PROOF_PATTERNS)
+
+
 def gpu_affecting_paths(paths) -> list[str]:
     """The GPU-affecting subset of *paths*, in input order."""
     return [path for path in paths if is_gpu_affecting_path(path)]
 
 
+def gpu_proof_paths(paths) -> list[str]:
+    """The manual-GPU-proof subset of *paths*, in input order."""
+    return [path for path in paths if is_gpu_proof_path(path)]
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Decide GPU scope from a changed-files list (MKT-1400)."
+        description="Decide GPU scope from a changed-files list (MKT-1400 / MKT-1418)."
     )
     parser.add_argument(
         "--files",
         default=None,
         help="file with one changed path per line (default: stdin)",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=("graph-pin", "proof"),
+        default="graph-pin",
+        help="graph-pin (all compiler/golden paths) or proof (golden updates and gate scripts only)",
     )
     args = parser.parse_args(argv)
     if args.files is not None:
@@ -86,7 +118,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         text = sys.stdin.read()
     paths = [line.strip() for line in text.splitlines() if line.strip()]
-    hits = gpu_affecting_paths(paths)
+    hits = gpu_proof_paths(paths) if args.mode == "proof" else gpu_affecting_paths(paths)
     for path in hits:
         print(f"gpu-affecting: {path}")
     print(f"gpu_affecting={'true' if hits else 'false'}")
