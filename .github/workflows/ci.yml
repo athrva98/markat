@@ -332,7 +332,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.90.0
         if: needs.policy.outputs.run_cargo == 'true'
         with:
-          components: rustfmt, clippy
+          components: rustfmt, clippy, llvm-tools-preview
 
       - name: Format
         if: needs.policy.outputs.run_cargo == 'true'
@@ -350,6 +350,59 @@ jobs:
       - name: Test
         if: needs.policy.outputs.run_cargo == 'true'
         run: cargo test --manifest-path crates/markat-egraph/Cargo.toml
+
+      # Rust line-coverage gate (MKT-1408). Floor 73 is the measured
+      # Rust-only baseline -- 73.08% total lines (4367/5976) over the
+      # crate's Rust tests, rounded DOWN to the nearest integer -- so
+      # the gate blocks regressions from today's coverage without
+      # requiring coverage that does not exist yet. Per-file closure
+      # to the Python-parity 95% is tracked per src file in #410,
+      # #412, #413, #415, #416, #418, #419, #421; the floor ratchets
+      # up as those land. The instrumented run selects the lib unit
+      # tests plus the engine, extract_dag and slots integration
+      # tests explicitly and excludes tests/benchmark.rs: its 15 ms
+      # assertion is a wall-clock threshold that coverage
+      # instrumentation invalidates, and it remains gated by the
+      # plain Test step above. Measured 2026-12-14, excluding it
+      # changes the baseline by zero lines (4367/5976 either way;
+      # every line it covers is covered by the selected targets).
+      # Residual, stated plainly:
+      # this measures Rust tests only. The merged Rust+Python
+      # coverage (89.05% by a local lcov line-union over an
+      # instrumented-extension run, measured 2026-12-14) is NOT
+      # reproduced here -- CI would need an instrumented maturin
+      # build plus profraw merging on every cargo run -- so FFI-only
+      # lines (lib.rs python_api) count only through Rust-side tests
+      # that compile them, of which there are currently none under
+      # default features.
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@v2
+        with:
+          # Pinned to exactly the 0.8.7 used for the baseline
+          # measurement (`tool: <name>@<version>` syntax).
+          tool: cargo-llvm-cov@0.8.7
+
+      - name: Rust line coverage gate
+        run: >-
+          cargo llvm-cov
+          --manifest-path crates/markat-egraph/Cargo.toml
+          --lib
+          --test engine
+          --test extract_dag
+          --test slots
+          --no-fail-fast
+          --fail-under-lines 73
+          --text
+          --output-path rust-coverage.txt
+
+      - name: Upload Rust coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-coverage
+          path: rust-coverage.txt
+          if-no-files-found: warn
+          retention-days: 30
 
   wheels:
     needs: [policy, graph-pin-check]
