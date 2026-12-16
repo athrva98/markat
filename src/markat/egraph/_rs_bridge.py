@@ -716,10 +716,48 @@ class EGraphEngine:
         """
         from markat.egraph.extract import (
             MAX_EXACT_EXPANSIONS,
+            MAX_EXACT_NODES,
             Solution,
             class_activation_bytes,
             extract_best,
         )
+
+        params = getattr(node_cost_fn, "_markat_cost_params", None)
+        if (
+            params is not None
+            and max_peak_memory_bytes is None
+            and class_bytes is None
+            and hasattr(self._graph, "extract_best_native")
+        ):
+            bindings_map: dict[str, int] = params["bindings"]
+            if all(_I64_MIN <= value <= _I64_MAX for value in bindings_map.values()):
+                fusion = params.get("fusion") or {}
+                known_dtypes = [
+                    tag
+                    for tag, dtype_obj in self._dtypes.items()
+                    if not isinstance(dtype_obj, str)
+                ]
+                native_result = self._graph.extract_best_native(
+                    None if roots is None else list(roots),
+                    list(bindings_map.items()),
+                    params["work_scale"],
+                    params["op_tiebreak"],
+                    params["const_op_cost"],
+                    known_dtypes,
+                    fusion.get("epilogue_producers"),
+                    fusion.get("epilogue_consumers"),
+                    fusion.get("epilogue_rebate_copies"),
+                    fusion.get("reformat_producers"),
+                    fusion.get("reformat_consumers"),
+                    fusion.get("reformat_edge_copies"),
+                    MAX_EXACT_NODES,
+                    MAX_EXACT_EXPANSIONS if max_expansions is None else max_expansions,
+                )
+                if native_result is not None:
+                    return {
+                        cid: (float(cost), ENode(op, tuple(args), tuple(attrs)))
+                        for cid, cost, op, args, attrs in native_result
+                    }
 
         self._ensure_synced()
 

@@ -1160,3 +1160,40 @@ def test_adapter_extract_native_encoding_declines_fall_back() -> None:
     assert engine.extract_best(fn, roots=[root]) == engine.extract_best(
         _unmarked(fn), roots=[root]
     )
+
+
+def test_extract_best_skips_snapshot_on_native_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    """EGraphEngine.extract_best must not call snapshot() when native extraction succeeds."""
+    engine = EGraphEngine()
+    x = _leaf(engine, "x", (4, 8))
+    n1 = engine.add(ENode("neg", (x,)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+    n2 = engine.add(ENode("neg", (n1,)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+    engine.saturate(["double_neg"], 4, 1000)
+    assert engine._stale is True
+
+    sync_calls = 0
+    real_sync = engine._sync_from_rust
+
+    def counting_sync(*args: Any, **kwargs: Any) -> Any:
+        nonlocal sync_calls
+        sync_calls += 1
+        return real_sync(*args, **kwargs)
+
+    monkeypatch.setattr(engine, "_sync_from_rust", counting_sync)
+    fn = _standard_fn({})
+    native_sel = engine.extract_best(fn, roots=[n2])
+    assert sync_calls == 0
+    assert engine._stale is True
+
+    # Parity check against the unmarked (Python-priced) path.
+    oracle_sel = engine.extract_best(_unmarked(fn), roots=[n2])
+    assert native_sel == oracle_sel
+    assert sync_calls == 1
+
+    # Fake module without extract_best_native falls back to the mirror path cleanly.
+    fake_engine = _engine()
+    fx = _leaf(fake_engine, "x", (4, 8))
+    fn_fake = _standard_fn({})
+    fake_sel = fake_engine.extract_best(fn_fake, roots=[fx])
+    assert fake_sel[fx][1] == ENode("leaf", (), ("x",))
+

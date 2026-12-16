@@ -110,6 +110,7 @@ mod python_api {
     );
     /// Python-facing snapshot entry: class id, metadata, bounds, conflict
     /// poison (MKT-1381), and e-nodes.
+    type PyNativeSelection = Vec<(usize, f64, String, Vec<usize>, Vec<PyObject>)>;
     type PyClassSnapshot = (
         usize,
         Option<PyObject>,
@@ -531,6 +532,308 @@ mod python_api {
                 attrs.push(attr_to_python(py, &attr)?);
             }
             Ok(Some((base, attrs)))
+        }
+
+        /// Build, natively price, and extract the minimum-cost DAG without
+        /// materialising a full Python `snapshot()` (MKT-1602).
+        ///
+        /// Returns `None` when the native pricer declines (for example,
+        /// symbolic shape expressions or unsupported ops) so the caller falls
+        /// back to Python pricing cleanly.
+        #[pyo3(signature = (roots, bindings, work_scale, op_tiebreak, const_op_cost, known_dtypes, epilogue_producers=None, epilogue_consumers=None, epilogue_rebate_copies=None, reformat_producers=None, reformat_consumers=None, reformat_edge_copies=None, max_exact_nodes=500, max_expansions=8192))]
+        #[allow(clippy::too_many_arguments)]
+        fn extract_best_native(
+            &mut self,
+            py: Python<'_>,
+            roots: Option<Vec<usize>>,
+            bindings: Vec<(String, i64)>,
+            work_scale: f64,
+            op_tiebreak: f64,
+            const_op_cost: f64,
+            known_dtypes: Vec<String>,
+            epilogue_producers: Option<Vec<String>>,
+            epilogue_consumers: Option<Vec<String>>,
+            epilogue_rebate_copies: Option<f64>,
+            reformat_producers: Option<Vec<String>>,
+            reformat_consumers: Option<Vec<String>>,
+            reformat_edge_copies: Option<f64>,
+            max_exact_nodes: usize,
+            max_expansions: usize,
+        ) -> PyResult<Option<PyNativeSelection>> {
+            if let Some(ref req_roots) = roots {
+                for &cid in req_roots {
+                    self.validate_id(cid)?;
+                }
+            }
+            let live = self.inner.root_ids();
+            if live.is_empty() {
+                return Ok(Some(Vec::new()));
+            }
+            let index_of: HashMap<usize, usize> =
+                live.iter().enumerate().map(|(i, &cid)| (cid, i)).collect();
+
+            struct RawNode {
+                owner: usize,
+                children: Vec<usize>,
+                op: String,
+                canonical_args: Vec<usize>,
+                attrs: Vec<Attr>,
+            }
+
+            let mut raw: Vec<RawNode> = Vec::new();
+            let mut cand_ops: Vec<std::collections::BTreeSet<String>> =
+                vec![std::collections::BTreeSet::new(); live.len()];
+            let mut consumer_owners: Vec<std::collections::HashSet<usize>> =
+                vec![std::collections::HashSet::new(); live.len()];
+
+            for (owner, &cid) in live.iter().enumerate() {
+                let Some(nodes) = self
+                    .inner
+                    .class(cid)
+                    .map(|class| class.nodes.iter().cloned().collect::<Vec<_>>())
+                else {
+                    continue;
+                };
+                for node in nodes {
+                    cand_ops[owner].insert(node.op.clone());
+                    let canonical_args: Vec<usize> =
+                        node.args.iter().map(|&arg| self.inner.find(arg)).collect();
+                    for &root in &canonical_args {
+                        if let Some(&target_idx) = index_of.get(&root) {
+                            consumer_owners[target_idx].insert(owner);
+                        }
+                    }
+                    if canonical_args.contains(&cid) {
+                        continue;
+                    }
+                    let mut child_indices = Vec::with_capacity(canonical_args.len());
+                    let mut all_live = true;
+                    for &arg in &canonical_args {
+                        if let Some(&idx) = index_of.get(&arg) {
+                            child_indices.push(idx);
+                        } else {
+                            all_live = false;
+                            break;
+                        }
+                    }
+                    if !all_live {
+                        continue;
+                    }
+                    raw.push(RawNode {
+                        owner,
+                        children: child_indices,
+                        op: node.op.clone(),
+                        canonical_args,
+                        attrs: node.attrs.clone(),
+                    });
+                }
+            }
+
+            let mut nodes_by_owner: Vec<Vec<usize>> = vec![Vec::new(); live.len()];
+            let mut parents_of: Vec<Vec<(usize, usize)>> = vec![Vec::new(); live.len()];
+            let mut unresolved: Vec<usize> = Vec::with_capacity(raw.len());
+            for (node_id, entry) in raw.iter().enumerate() {
+                nodes_by_owner[entry.owner].push(node_id);
+                let mut distinct: Vec<usize> = Vec::with_capacity(entry.children.len());
+                for &ch in &entry.children {
+                    if !distinct.contains(&ch) {
+                        distinct.push(ch);
+                    }
+                }
+                unresolved.push(distinct.len());
+                for ch in distinct {
+                    parents_of[ch].push((node_id, entry.owner));
+                }
+            }
+
+            let mut resolvable = vec![false; live.len()];
+            let mut rank = vec![-1isize; live.len()];
+            let mut queue = std::collections::VecDeque::new();
+            for (owner, entries) in nodes_by_owner.iter().enumerate() {
+                if entries.iter().any(|&nid| unresolved[nid] == 0) {
+                    queue.push_back(owner);
+                }
+            }
+            while let Some(owner) = queue.pop_front() {
+                if resolvable[owner] {
+                    continue;
+                }
+                let resolving = nodes_by_owner[owner]
+                    .iter()
+                    .copied()
+                    .find(|&nid| unresolved[nid] == 0)
+                    .unwrap();
+                resolvable[owner] = true;
+                rank[owner] = 1 + raw[resolving]
+                    .children
+                    .iter()
+                    .map(|&ch| rank[ch])
+                    .max()
+                    .unwrap_or(0);
+                for &(nid, parent_owner) in &parents_of[owner] {
+                    unresolved[nid] -= 1;
+                    if unresolved[nid] == 0 && !resolvable[parent_owner] {
+                        queue.push_back(parent_owner);
+                    }
+                }
+            }
+
+            let resolvable_index: Vec<usize> = (0..live.len()).filter(|&i| resolvable[i]).collect();
+            let root_set: Vec<usize> = match roots {
+                None => {
+                    let mut has_rank_dec = vec![false; live.len()];
+                    for entry in &raw {
+                        if !resolvable[entry.owner] {
+                            continue;
+                        }
+                        for &ch in &entry.children {
+                            if rank[entry.owner] > rank[ch] {
+                                has_rank_dec[ch] = true;
+                            }
+                        }
+                    }
+                    resolvable_index
+                        .iter()
+                        .copied()
+                        .filter(|&idx| !has_rank_dec[idx])
+                        .collect()
+                }
+                Some(req_roots) => {
+                    let mut seen = std::collections::HashSet::new();
+                    let mut out = Vec::new();
+                    for cid in req_roots {
+                        let root = self.inner.find(cid);
+                        if let Some(&idx) = index_of.get(&root) {
+                            if resolvable[idx] && seen.insert(idx) {
+                                out.push(idx);
+                            }
+                        }
+                    }
+                    out
+                }
+            };
+
+            let mut remap: Vec<Option<usize>> = vec![None; live.len()];
+            let mut island_class_ids: Vec<usize> = Vec::with_capacity(resolvable_index.len());
+            for (new_idx, &orig_idx) in resolvable_index.iter().enumerate() {
+                remap[orig_idx] = Some(new_idx);
+                island_class_ids.push(live[orig_idx]);
+            }
+
+            let mut island_nodes: Vec<NodeSpec> = Vec::new();
+            let mut cost_nodes: Vec<CostNode> = Vec::new();
+            let mut raw_indices: Vec<usize> = Vec::new();
+            for &orig_owner in &resolvable_index {
+                let new_owner = remap[orig_owner].unwrap();
+                for &raw_id in &nodes_by_owner[orig_owner] {
+                    let entry = &raw[raw_id];
+                    if !entry.children.iter().all(|&ch| resolvable[ch]) {
+                        continue;
+                    }
+                    let refs: Vec<usize> = entry
+                        .children
+                        .iter()
+                        .map(|&ch| remap[ch].unwrap())
+                        .collect();
+                    let mut children = refs.clone();
+                    children.sort_unstable();
+                    children.dedup();
+                    island_nodes.push(NodeSpec {
+                        class: new_owner,
+                        cost: 0.0,
+                        children,
+                        refs,
+                    });
+                    cost_nodes.push(CostNode {
+                        op: entry.op.clone(),
+                        args: entry.children.clone(),
+                        attrs: entry.attrs.clone(),
+                    });
+                    raw_indices.push(raw_id);
+                }
+            }
+
+            if island_nodes.is_empty() {
+                return Ok(Some(Vec::new()));
+            }
+
+            let known_set: std::collections::HashSet<String> = known_dtypes.into_iter().collect();
+            let mut cost_classes: Vec<CostClass> = Vec::with_capacity(live.len());
+            for (idx, &cid) in live.iter().enumerate() {
+                let meta = &self.inner.class(cid).unwrap().meta;
+                let shape = match &meta.shape {
+                    None => None,
+                    Some(dims) => {
+                        let mut out = Vec::with_capacity(dims.len());
+                        for dim in dims {
+                            match dim {
+                                Dim::Int(v) => out.push(CostDim::Int(*v)),
+                                Dim::Other(_) => return Ok(None),
+                            }
+                        }
+                        Some(out)
+                    }
+                };
+                let dtype_known = meta
+                    .dtype
+                    .as_ref()
+                    .is_some_and(|tag| known_set.contains(tag));
+                cost_classes.push(CostClass {
+                    shape,
+                    dtype_tag: meta.dtype.clone(),
+                    dtype_known,
+                    is_const: meta.is_const,
+                    candidate_ops: cand_ops[idx].iter().cloned().collect(),
+                    consumer_owners: consumer_owners[idx].len(),
+                });
+            }
+
+            let island_roots: Vec<usize> =
+                root_set.iter().map(|&idx| remap[idx].unwrap()).collect();
+            let context = CostContext::new(bindings, work_scale, op_tiebreak, const_op_cost)
+                .with_fusion(
+                    epilogue_producers.unwrap_or_default(),
+                    epilogue_consumers.unwrap_or_default(),
+                    epilogue_rebate_copies.unwrap_or(0.0),
+                    reformat_producers.unwrap_or_default(),
+                    reformat_consumers.unwrap_or_default(),
+                    reformat_edge_copies.unwrap_or(0.0),
+                );
+            let num_island_classes = island_class_ids.len();
+
+            let solved = py.allow_threads(move || {
+                let costs = crate::cost::price_nodes(&cost_nodes, &cost_classes, &context).ok()?;
+                for (node, cost) in island_nodes.iter_mut().zip(costs.into_iter()) {
+                    node.cost = cost;
+                }
+                let island = Island::new(num_island_classes, island_nodes, island_roots);
+                let solution =
+                    crate::extract_dag::solve_island(&island, max_exact_nodes, max_expansions);
+                Some((island, solution))
+            });
+
+            let Some((island, solution)) = solved else {
+                return Ok(None);
+            };
+            let mut result: PyNativeSelection = Vec::new();
+            for (local_cls, opt_node_idx) in solution.selection.iter().enumerate() {
+                let Some(node_idx) = opt_node_idx else {
+                    continue;
+                };
+                let entry = &raw[raw_indices[*node_idx]];
+                let mut py_attrs = Vec::with_capacity(entry.attrs.len());
+                for attr in &entry.attrs {
+                    py_attrs.push(attr_to_python(py, attr)?);
+                }
+                result.push((
+                    island_class_ids[local_cls],
+                    island.nodes[*node_idx].cost,
+                    entry.op.clone(),
+                    entry.canonical_args.clone(),
+                    py_attrs,
+                ));
+            }
+            Ok(Some(result))
         }
     }
 
@@ -1551,6 +1854,169 @@ mod python_api {
                         .unwrap(),
                     env!("CARGO_PKG_VERSION")
                 );
+            });
+        }
+
+        #[test]
+        fn extract_best_native_avoids_snapshot_and_declines_symbolic_shapes() {
+            with_py(|py| {
+                let mut eg = RustEGraph::new();
+                // Empty graph returns Some([]) cleanly.
+                let empty = eg
+                    .extract_best_native(
+                        py,
+                        None,
+                        vec![],
+                        1.0,
+                        0.0,
+                        0.0,
+                        vec!["torch.float32".to_string()],
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        500,
+                        8192,
+                    )
+                    .unwrap();
+                assert!(empty.unwrap().is_empty());
+
+                // Build x -> neg(x) -> neg(neg(x)), saturate double_neg, then extract natively.
+                let shape_x = PyTuple::new(py, [4i64, 8i64]).unwrap();
+                let x_attrs = PyTuple::new(py, ["x"]).unwrap();
+                let x = eg
+                    .add(
+                        "leaf",
+                        vec![],
+                        x_attrs.as_any(),
+                        Some(shape_x.as_any()),
+                        Some("torch.float32".to_string()),
+                        false,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                let empty_attrs = PyTuple::empty(py);
+                let n1 = eg
+                    .add(
+                        "neg",
+                        vec![x],
+                        empty_attrs.as_any(),
+                        Some(shape_x.as_any()),
+                        Some("torch.float32".to_string()),
+                        false,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                let n2 = eg
+                    .add(
+                        "neg",
+                        vec![n1],
+                        empty_attrs.as_any(),
+                        Some(shape_x.as_any()),
+                        Some("torch.float32".to_string()),
+                        false,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                eg.saturate(py, vec!["double_neg".to_string()], 4, 1000);
+
+                // Invalid root raises ValueError.
+                assert!(eg
+                    .extract_best_native(
+                        py,
+                        Some(vec![9999]),
+                        vec![],
+                        1.0,
+                        0.0,
+                        0.0,
+                        vec!["torch.float32".to_string()],
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        500,
+                        8192,
+                    )
+                    .is_err());
+
+                let native = eg
+                    .extract_best_native(
+                        py,
+                        Some(vec![n2]),
+                        vec![],
+                        1.0,
+                        0.0,
+                        0.0,
+                        vec!["torch.float32".to_string()],
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        500,
+                        8192,
+                    )
+                    .unwrap()
+                    .expect("concrete shapes should extract natively");
+                assert_eq!(native.len(), 1);
+                assert_eq!(native[0].0, eg.find(x).unwrap());
+                assert_eq!(native[0].2, "leaf");
+
+                // Symbolic Dim::Other declines to Python (returns None).
+                let sym_shape = PyTuple::new(py, ["B", "8"]).unwrap();
+                let s_attrs = PyTuple::new(py, ["s"]).unwrap();
+                let s = eg
+                    .add(
+                        "leaf",
+                        vec![],
+                        s_attrs.as_any(),
+                        Some(sym_shape.as_any()),
+                        Some("torch.float32".to_string()),
+                        false,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                let declined = eg
+                    .extract_best_native(
+                        py,
+                        Some(vec![s]),
+                        vec![],
+                        1.0,
+                        0.0,
+                        0.0,
+                        vec!["torch.float32".to_string()],
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        500,
+                        8192,
+                    )
+                    .unwrap();
+                assert!(declined.is_none());
             });
         }
     }
