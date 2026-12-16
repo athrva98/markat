@@ -365,6 +365,8 @@ pub struct EClass {
     pub parents: Vec<(ENode, usize)>,
     /// Domain metadata.
     pub meta: ClassMeta,
+    /// Highest epoch at which any node or metadata in this class changed.
+    pub max_epoch: u64,
 }
 
 /// Compact equality-saturation graph with congruence closure.
@@ -386,6 +388,12 @@ pub struct EGraph {
     /// only by pressured saturation iterations (see `scheduler.rs`); lives
     /// on the graph so `saturate_step` and the one-shot loop share it.
     pub(crate) scheduler: crate::scheduler::SchedulerState,
+    /// Monotonic epoch counter for semi-naive delta matching.
+    epoch: u64,
+    /// Last matched epoch per rule name.
+    rule_epochs: FastMap<String, u64>,
+    /// Whether `add` performs aegraph-style eager intern-time simplification.
+    eager_simplify: bool,
 }
 
 impl Default for EGraph {
@@ -404,7 +412,43 @@ impl EGraph {
             worklist: Vec::new(),
             op_index: FastMap::default(),
             scheduler: crate::scheduler::SchedulerState::new(),
+            epoch: 1,
+            rule_epochs: FastMap::default(),
+            eager_simplify: false,
         }
+    }
+
+    /// Configure eager intern-time simplification (`aegraph`-style).
+    pub fn with_eager_simplify(mut self, enabled: bool) -> Self {
+        self.eager_simplify = enabled;
+        self
+    }
+
+    /// Enable or disable eager intern-time simplification.
+    pub fn set_eager_simplify(&mut self, enabled: bool) {
+        self.eager_simplify = enabled;
+    }
+
+    /// Current monotonic epoch.
+    pub fn current_epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Advance the epoch counter and return the previous epoch.
+    pub fn advance_epoch(&mut self) -> u64 {
+        let prev = self.epoch;
+        self.epoch += 1;
+        prev
+    }
+
+    /// Last epoch at which `rule_name` was matched, or `0` if never matched.
+    pub fn rule_last_epoch(&self, rule_name: &str) -> u64 {
+        self.rule_epochs.get(rule_name).copied().unwrap_or(0)
+    }
+
+    /// Record the epoch at which `rule_name` was matched.
+    pub fn set_rule_last_epoch(&mut self, rule_name: &str, epoch: u64) {
+        self.rule_epochs.insert(rule_name.to_string(), epoch);
     }
 
     /// Number of hashconsed e-nodes.
@@ -446,12 +490,215 @@ impl EGraph {
             .meta
     }
 
+    /// Insert an e-node with eager intern-time simplification enabled for this call.
+    pub fn add_eager(&mut self, node: ENode, meta: Option<ClassMeta>) -> usize {
+        let prev = self.eager_simplify;
+        self.eager_simplify = true;
+        let cid = self.add(node, meta);
+        self.eager_simplify = prev;
+        cid
+    }
+
+    fn eager_dtype_tag(dtype: &Option<String>) -> &str {
+        dtype
+            .as_deref()
+            .map(|d| d.strip_prefix("torch.").unwrap_or(d))
+            .unwrap_or("")
+    }
+
+    fn eager_identity_ok(&mut self, out_meta: Option<&ClassMeta>, x: usize) -> bool {
+        let Some(out) = out_meta else {
+            return false;
+        };
+        let x_root = self.uf.find(x);
+        let Some(x_class) = self.classes.get(x_root).and_then(Option::as_ref) else {
+            return false;
+        };
+        let out_tag = Self::eager_dtype_tag(&out.dtype);
+        let x_tag = Self::eager_dtype_tag(&x_class.meta.dtype);
+        if out_tag.is_empty() || out_tag != x_tag || matches!(x_tag, "complex64" | "complex128") {
+            return false;
+        }
+        out.shape.is_some() && out.shape == x_class.meta.shape
+    }
+
+    fn try_eager_fold(&mut self, canonical: &ENode, meta: Option<&ClassMeta>) -> Option<usize> {
+        match (canonical.op.as_str(), canonical.args.as_slice()) {
+            ("neg", &[inner]) => {
+                let inner_root = self.uf.find(inner);
+                let (scalar_val, inner_dtype, inner_shape, neg_child) = {
+                    let cls = self.classes.get(inner_root).and_then(Option::as_ref)?;
+                    let neg_child = cls
+                        .nodes
+                        .iter()
+                        .find(|n| n.op == "neg" && n.args.len() == 1)
+                        .map(|n| self.uf.find(n.args[0]));
+                    (
+                        cls.meta.scalar_val,
+                        cls.meta.dtype.clone(),
+                        cls.meta.shape.clone(),
+                        neg_child,
+                    )
+                };
+                if let Some(x) = neg_child {
+                    if meta.is_none() || self.eager_identity_ok(meta, x) {
+                        return Some(x);
+                    }
+                }
+                if let (Some(v), Some(sh)) = (scalar_val, inner_shape) {
+                    if sh.is_empty() && (-v).is_finite() {
+                        let out_dtype = meta.and_then(|m| m.dtype.clone()).or(inner_dtype);
+                        return Some(self.add_raw(
+                            ENode::new("scalar", Vec::new(), vec![Attr::float(-v)]),
+                            Some(ClassMeta {
+                                conflict: None,
+                                shape: Some(Vec::new()),
+                                dtype: out_dtype,
+                                is_const: true,
+                                scalar_val: Some(-v),
+                                const_bounds: None,
+                            }),
+                        ));
+                    }
+                }
+                None
+            }
+            ("reshape", &[x]) => {
+                let target_attr = canonical.attrs.first()?;
+                let Attr::Tuple(dims) = target_attr else {
+                    return None;
+                };
+                let target_dims: Option<Vec<Dim>> = dims
+                    .iter()
+                    .map(|a| match a {
+                        Attr::Int(v) => Some(Dim::Int(*v)),
+                        Attr::Str(s) => Some(Dim::Other(s.clone())),
+                        _ => None,
+                    })
+                    .collect();
+                let target_dims = target_dims?;
+                let x_root = self.uf.find(x);
+                let x_cls = self.classes.get(x_root).and_then(Option::as_ref)?;
+                if x_cls.meta.shape.as_ref() == Some(&target_dims)
+                    && (meta.is_none() || self.eager_identity_ok(meta, x_root))
+                {
+                    return Some(x_root);
+                }
+                None
+            }
+            (op @ ("add" | "sub" | "mul" | "div"), &[lhs, rhs]) => {
+                let l_root = self.uf.find(lhs);
+                let r_root = self.uf.find(rhs);
+                let (l_val, l_shape, l_dtype) = {
+                    let c = self.classes.get(l_root).and_then(Option::as_ref)?;
+                    (
+                        c.meta.scalar_val,
+                        c.meta.shape.clone(),
+                        c.meta.dtype.clone(),
+                    )
+                };
+                let (r_val, r_shape, r_dtype) = {
+                    let c = self.classes.get(r_root).and_then(Option::as_ref)?;
+                    (
+                        c.meta.scalar_val,
+                        c.meta.shape.clone(),
+                        c.meta.dtype.clone(),
+                    )
+                };
+                // Scalar literal arithmetic when both operands are scalar literals.
+                if let (Some(a), Some(b)) = (l_val, r_val) {
+                    if l_shape.as_deref() == Some(&[] as &[Dim])
+                        && r_shape.as_deref() == Some(&[] as &[Dim])
+                    {
+                        let l_tag = Self::eager_dtype_tag(&l_dtype);
+                        let r_tag = Self::eager_dtype_tag(&r_dtype);
+                        if !l_tag.is_empty() && l_tag == r_tag {
+                            let res = match op {
+                                "add" => Some(a + b),
+                                "sub" => Some(a - b),
+                                "mul" => Some(a * b),
+                                "div" if b != 0.0 => Some(a / b),
+                                _ => None,
+                            };
+                            if let Some(val) = res.filter(|v| v.is_finite()) {
+                                let out_dtype = meta.and_then(|m| m.dtype.clone()).or(l_dtype);
+                                return Some(self.add_raw(
+                                    ENode::new("scalar", Vec::new(), vec![Attr::float(val)]),
+                                    Some(ClassMeta {
+                                        conflict: None,
+                                        shape: Some(Vec::new()),
+                                        dtype: out_dtype,
+                                        is_const: true,
+                                        scalar_val: Some(val),
+                                        const_bounds: None,
+                                    }),
+                                ));
+                            }
+                        }
+                    }
+                }
+                match op {
+                    "add" => {
+                        if matches!(r_val, Some(v) if v == 0.0 && v.is_sign_negative())
+                            && self.eager_identity_ok(meta, l_root)
+                        {
+                            return Some(l_root);
+                        }
+                        if matches!(l_val, Some(v) if v == 0.0 && v.is_sign_negative())
+                            && self.eager_identity_ok(meta, r_root)
+                        {
+                            return Some(r_root);
+                        }
+                    }
+                    "sub" => {
+                        if matches!(r_val, Some(v) if v == 0.0 && !v.is_sign_negative())
+                            && self.eager_identity_ok(meta, l_root)
+                        {
+                            return Some(l_root);
+                        }
+                    }
+                    "mul" => {
+                        if matches!(r_val, Some(v) if (v - 1.0).abs() <= 1e-9)
+                            && self.eager_identity_ok(meta, l_root)
+                        {
+                            return Some(l_root);
+                        }
+                        if matches!(l_val, Some(v) if (v - 1.0).abs() <= 1e-9)
+                            && self.eager_identity_ok(meta, r_root)
+                        {
+                            return Some(r_root);
+                        }
+                    }
+                    "div" => {
+                        if matches!(r_val, Some(v) if (v - 1.0).abs() <= 1e-9)
+                            && self.eager_identity_ok(meta, l_root)
+                        {
+                            return Some(l_root);
+                        }
+                    }
+                    _ => {}
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
     /// Insert an e-node, hashconsing it against existing canonical nodes.
     ///
     /// Mirrors `EGraph.add` in the reference engine, including bottom-up
     /// constant propagation for pure operators with constant children.
     pub fn add(&mut self, node: ENode, meta: Option<ClassMeta>) -> usize {
         let canonical = node.canonicalize(|arg| self.uf.find(arg));
+        if self.eager_simplify {
+            if let Some(folded) = self.try_eager_fold(&canonical, meta.as_ref()) {
+                return folded;
+            }
+        }
+        self.add_raw(canonical, meta)
+    }
+
+    fn add_raw(&mut self, canonical: ENode, meta: Option<ClassMeta>) -> usize {
         // Element-preserving ops inherit the operand's magnitude bounds
         // (MKT-1331). Mirrors `EGraph.add` in the reference engine.
         let mut meta = meta;
@@ -494,9 +741,27 @@ impl EGraph {
         }
         if let Some(&existing) = self.hashcons.get(&canonical) {
             let cid = self.uf.find(existing);
+            let mut meta_changed = false;
             if let Some(meta) = meta {
                 if let Some(class) = self.classes[cid].as_mut() {
+                    let before = class.meta.clone();
                     class.meta.merge_from(&meta);
+                    meta_changed = class.meta != before;
+                }
+            }
+            if meta_changed {
+                let epoch = self.epoch;
+                let parents: Vec<usize> = if let Some(class) = self.classes[cid].as_mut() {
+                    class.max_epoch = class.max_epoch.max(epoch);
+                    class.parents.iter().map(|(_, p)| *p).collect()
+                } else {
+                    Vec::new()
+                };
+                for parent_cid in parents {
+                    let p_root = self.uf.find(parent_cid);
+                    if let Some(p_class) = self.classes[p_root].as_mut() {
+                        p_class.max_epoch = p_class.max_epoch.max(epoch);
+                    }
                 }
             }
             self.op_index
@@ -507,11 +772,13 @@ impl EGraph {
         }
 
         let cid = self.uf.push();
+        let epoch = self.epoch;
         let mut class = EClass {
             id: cid,
             nodes: NodeSet::singleton(canonical.clone()),
             parents: Vec::new(),
             meta: meta.unwrap_or_default(),
+            max_epoch: epoch,
         };
         if !canonical.args.is_empty() && canonical.op != "var" {
             let all_const = canonical.args.iter().all(|arg| {
@@ -574,15 +841,23 @@ impl EGraph {
             Some(class) => class,
             None => return r1,
         };
+        let epoch = self.epoch;
         let ec1 = self.classes[r1]
             .as_mut()
             .expect("representative class must exist");
+        for node in &ec2.nodes {
+            if let Some(set) = self.op_index.get_mut(&node.op) {
+                set.insert(r1);
+            } else {
+                let mut set = FastSet::default();
+                set.insert(r1);
+                self.op_index.insert(node.op.clone(), set);
+            }
+        }
         ec1.nodes.extend(ec2.nodes);
+        ec1.max_epoch = ec1.max_epoch.max(epoch);
         ec1.parents.append(&mut ec2.parents);
         ec1.meta.merge_from(&ec2.meta);
-        for node in &ec1.nodes {
-            self.op_index.entry(node.op.clone()).or_default().insert(r1);
-        }
         self.worklist.push(r1);
         r1
     }
@@ -614,17 +889,25 @@ impl EGraph {
                     None => NodeSet::new(),
                 };
 
+                let epoch = self.epoch;
                 let mut new_nodes = NodeSet::new();
                 for node in &old_nodes {
-                    self.hashcons.remove(node);
+                    if node.args.is_empty() {
+                        new_nodes.insert(node.clone());
+                        continue;
+                    }
                     let canonical = node.canonicalize(|arg| self.uf.find(arg));
+                    if canonical != *node {
+                        self.hashcons.remove(node);
+                        self.hashcons.insert(canonical.clone(), cid);
+                    } else if let Some(slot) = self.hashcons.get_mut(&canonical) {
+                        *slot = cid;
+                    }
                     new_nodes.insert(canonical);
-                }
-                for node in &new_nodes {
-                    self.hashcons.insert(node.clone(), cid);
                 }
                 if let Some(class) = self.classes[cid].as_mut() {
                     class.nodes = new_nodes;
+                    class.max_epoch = class.max_epoch.max(epoch);
                 }
 
                 // Repair parent links from the live list, exactly like the
@@ -632,8 +915,16 @@ impl EGraph {
                 // other class's links, and they are repaired in this pass. If
                 // this class loses the merge, it disappears and the survivor
                 // (already queued) owns the remaining links.
-                let mut unique: Vec<(ENode, usize)> = Vec::new();
-                let mut positions: FastMap<ENode, usize> = FastMap::default();
+                let parents_len = self.classes[cid]
+                    .as_ref()
+                    .map(|c| c.parents.len())
+                    .unwrap_or(0);
+                let mut unique: Vec<(ENode, usize)> = Vec::with_capacity(parents_len);
+                let mut positions: FastMap<ENode, usize> = if parents_len > 1 {
+                    FastMap::default()
+                } else {
+                    FastMap::with_capacity_and_hasher(0, Default::default())
+                };
                 let mut index = 0usize;
                 // Two exit conditions (class merged away, parents exhausted)
                 // plus interior mutation of `self` in the body, so the
@@ -655,6 +946,9 @@ impl EGraph {
                     }
                     let root = self.uf.find(canonical_parent);
                     self.hashcons.insert(canonical.clone(), root);
+                    if let Some(parent_class) = self.classes[root].as_mut() {
+                        parent_class.max_epoch = parent_class.max_epoch.max(epoch);
+                    }
                     if let Some(&position) = positions.get(&canonical) {
                         unique[position].1 = root;
                     } else {
@@ -676,41 +970,60 @@ impl EGraph {
         // every merge.
         self.prune_op_index();
 
-        loop {
-            let mut changed = false;
-            for index in 0..self.classes.len() {
-                let Some(class) = self.classes[index].as_ref() else {
-                    continue;
-                };
+        // Only classes reachable upward from `is_const` classes can newly
+        // become constant; scanning the whole class table is O(|V|) per rebuild.
+        let mut const_queue: Vec<usize> = Vec::new();
+        for index in 0..self.classes.len() {
+            if let Some(class) = self.classes[index].as_ref() {
                 if class.meta.is_const {
-                    continue;
-                }
-                let mut became_const = false;
-                for node in &class.nodes {
-                    if node.op == "var" || node.args.is_empty() {
-                        continue;
-                    }
-                    let all_const = node.args.iter().all(|arg| {
-                        let root = self.uf.find(*arg);
-                        self.classes[root]
-                            .as_ref()
-                            .map(|child| child.meta.is_const)
-                            .unwrap_or(false)
-                    });
-                    if all_const {
-                        became_const = true;
-                        break;
-                    }
-                }
-                if became_const {
-                    if let Some(class) = self.classes[index].as_mut() {
-                        class.meta.is_const = true;
-                    }
-                    changed = true;
+                    const_queue.push(index);
                 }
             }
-            if !changed {
-                break;
+        }
+        let mut cursor = 0usize;
+        while cursor < const_queue.len() {
+            let cid = self.uf.find(const_queue[cursor]);
+            cursor += 1;
+            let parents: Vec<usize> = match self.classes.get(cid).and_then(Option::as_ref) {
+                Some(class) if class.meta.is_const => {
+                    class.parents.iter().map(|(_, p)| *p).collect()
+                }
+                _ => continue,
+            };
+            for parent_cid in parents {
+                let p_root = self.uf.find(parent_cid);
+                let became_const = match self.classes.get(p_root).and_then(Option::as_ref) {
+                    Some(p_class) if !p_class.meta.is_const => p_class.nodes.iter().any(|node| {
+                        node.op != "var"
+                            && !node.args.is_empty()
+                            && node.args.iter().all(|arg| {
+                                let root = self.uf.find(*arg);
+                                self.classes[root]
+                                    .as_ref()
+                                    .map(|child| child.meta.is_const)
+                                    .unwrap_or(false)
+                            })
+                    }),
+                    _ => false,
+                };
+                if became_const {
+                    let epoch = self.epoch;
+                    let p_parents: Vec<usize> = if let Some(p_class) = self.classes[p_root].as_mut()
+                    {
+                        p_class.meta.is_const = true;
+                        p_class.max_epoch = p_class.max_epoch.max(epoch);
+                        p_class.parents.iter().map(|(_, p)| *p).collect()
+                    } else {
+                        Vec::new()
+                    };
+                    for gp_cid in p_parents {
+                        let gp_root = self.uf.find(gp_cid);
+                        if let Some(gp_class) = self.classes[gp_root].as_mut() {
+                            gp_class.max_epoch = gp_class.max_epoch.max(epoch);
+                        }
+                    }
+                    const_queue.push(p_root);
+                }
             }
         }
     }
@@ -722,12 +1035,9 @@ impl EGraph {
     /// its own representative cannot lose a match: the live representative is
     /// already in the same operator set.
     fn prune_op_index(&mut self) {
-        let uf = &mut self.uf;
         let classes = &self.classes;
         self.op_index.retain(|_, ids| {
-            ids.retain(|id| {
-                classes.get(*id).and_then(Option::as_ref).is_some() && uf.find(*id) == *id
-            });
+            ids.retain(|id| classes.get(*id).and_then(Option::as_ref).is_some());
             !ids.is_empty()
         });
     }
@@ -753,6 +1063,26 @@ impl EGraph {
             .get(op)
             .map(|ids| ids.iter().copied().collect())
             .unwrap_or_default();
+        candidates.sort_unstable();
+        candidates
+    }
+
+    /// Live class ids containing `op` whose `max_epoch > since_epoch`, ascending.
+    pub fn delta_classes_for_op(&self, op: &str, since_epoch: u64) -> Vec<usize> {
+        let Some(ids) = self.op_index.get(op) else {
+            return Vec::new();
+        };
+        let mut candidates: Vec<usize> = ids
+            .iter()
+            .copied()
+            .filter(|&cid| {
+                self.classes
+                    .get(cid)
+                    .and_then(Option::as_ref)
+                    .map(|cls| cls.max_epoch > since_epoch)
+                    .unwrap_or(false)
+            })
+            .collect();
         candidates.sort_unstable();
         candidates
     }

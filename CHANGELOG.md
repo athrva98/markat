@@ -7,7 +7,6 @@ All notable changes to Markat are documented here. This project follows
 ## [Unreleased]
 
 ### Added
-
 - CERES deterministic saturation scheduler, slice 1 (MKT-1385, #470): rules
   are classified Shrinking/Bridge/Expansive in mirrored Rust
   (`crates/markat-egraph/src/scheduler.rs`) and Python
@@ -34,10 +33,14 @@ All notable changes to Markat are documented here. This project follows
   2,310-node island that previously truncated at 2,500 mid-saturation now
   fixpoints (step nodes 1919 -> 1903, Unsqueeze 48 -> 32; scene unchanged),
   with SQNR/checker/ScatterND parity identical to main.
-
-
-
-- MKT-1387 (GH#337): equational QuaRot / SpinQuant conjugation in the Rust
+- MKT-1384 (GH#334): semi-naive delta e-matching (`ematch_delta` with per-class
+  epoch tracking and upward parent propagation in `crates/markat-egraph`),
+  opt-in `aegraph`-style eager intern-time simplification (`EGraph::add_eager` /
+  `with_eager_simplify`) for orientable identities and scalar literal
+  arithmetic, and flat AC/canonical views for N-way equal-axis `cat` matmul
+  fusion (`concat_matmul_fuse`) and multi-term `add`/`sub` constant
+  gathering/cancellation (`add_const_assoc`, `add_const_cancel`,
+  `sub_const_cancel`).- MKT-1387 (GH#337): equational QuaRot / SpinQuant conjugation in the Rust
   e-graph (`ortho_mul_cancel`, `ortho_mul_add`, `ortho_mul_rms_norm`,
   `ortho_mul_conv2d`, `ortho_mul_matmul`, `ortho_mul_sdpa` in
   `crates/markat-egraph/src/rules.rs`), calibration-distortion-aware pricing in
