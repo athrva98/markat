@@ -1313,7 +1313,7 @@ MANIFESTS: dict[str, Manifest] = {
         egraph_rule_multiset={"layout_canonical_transpose": 1},
         node_delta=2,
         flops_delta=0.0,
-        param_byte_delta=-896.0,
+        param_byte_delta=-1024.0,
     ),
     "arch06_yolov8_c2f_sppf": _manifest(
         "arch06_yolov8_c2f_sppf",
@@ -2107,7 +2107,7 @@ MANIFESTS: dict[str, Manifest] = {
         egraph_rule_multiset={"layout_canonical_unsqueeze": 2},
         node_delta=2,
         flops_delta=0.0,
-        param_byte_delta=16.0,
+        param_byte_delta=0.0,
     ),
     "arch63_deepseek_mla": _manifest(
         "arch63_deepseek_mla",
@@ -2136,7 +2136,7 @@ MANIFESTS: dict[str, Manifest] = {
         egraph_rule_multiset={},
         node_delta=2,
         flops_delta=0.0,
-        param_byte_delta=192.0,
+        param_byte_delta=0.0,
     ),
     "arch65_retnet_decay": _manifest(
         "arch65_retnet_decay",
