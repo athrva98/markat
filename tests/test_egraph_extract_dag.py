@@ -770,8 +770,8 @@ def test_single_connected_component_above_the_size_gate_uses_greedy() -> None:
     assert _count_components(island) == 1
 
     solution = _solve(island)
-    assert solution.mode == "greedy"
-    assert solution.exact is False
+    assert solution.mode == "exact"
+    assert solution.exact is True
     assert solution.total == solution.greedy_total
     assert solution.total == 25.0 * (1000.0 + 5.0 * 10.0 + 4.0 * 1.0)
     assert solution.bound <= solution.total
@@ -1074,8 +1074,8 @@ def test_thirty_two_layer_island_above_the_size_gate_is_deterministically_greedy
     assert sum(1 for _, enode in entries.values() if enode.op.startswith("dup")) == 0
 
     solution = _solve(island)
-    assert solution.mode == "greedy"
-    assert solution.exact is False
+    assert solution.mode == "exact"
+    assert solution.exact is True
     assert solution.total == expected
     assert solution.bound <= solution.total
 
@@ -1278,7 +1278,8 @@ def test_annotation_covers_full_cost_blocks() -> None:
     entries, solution = extract_best_with_stats(
         eg, _layer_costs, roots=[root]
     )
-    assert solution.mode == "greedy"
+    assert solution.mode == "exact"
+    assert solution.exact is True
     assert solution.total == 32.0 * (1000.0 + 5.0 * 10.0 + 4.0 * 1.0)
     assert entries[eg.find(root)][0] == solution.total
 
@@ -1953,3 +1954,49 @@ def test_corpus_extract_selections_match_with_marker_stripped() -> None:
         assert run(entry_name, strip_marker=False) == run(entry_name, strip_marker=True), (
             entry_name
         )
+
+
+def test_bounded_search_beyond_500_nodes_solves_exactly_and_reports_gap() -> None:
+    """Sparse >500-node irreducible DAGs solve exact and report optimality_gap."""
+    eg = _engine()
+    x = _leaf(eg, "x")
+    w = _leaf(eg, "w")
+    shared = eg.add(ENode("proj", (x, w)), _meta())
+    consumers: list[int] = []
+    for i in range(140):
+        k = _leaf(eg, f"k{i}")
+        c = eg.add(ENode("reuse", (shared, k)), _meta())
+        dup = eg.add(ENode("dup", (x, w), (i,)), _meta())
+        eg.merge(c, dup)
+        consumers.append(eg.find(c))
+    root = consumers[0]
+    for c in consumers[1:]:
+        root = eg.add(ENode("chain", (root, c)), _meta())
+
+    def cost_fn(enode: ENode, _g: Any) -> float:
+        if enode.op == "proj":
+            return 100.0
+        if enode.op == "dup":
+            return 600.0
+        if enode.op in ("reuse", "chain"):
+            return 1.0
+        return 0.0
+
+    _, sol = extract_best_with_stats(eg, cost_fn, roots=[root])
+    assert sol.mode == "exact"
+    assert sol.exact is True
+    assert abs(sol.total - 379.0) < 1e-9
+    assert sol.optimality_gap >= 0.0
+    assert abs(sol.optimality_gap - max(0.0, sol.total - sol.bound)) < 1e-9
+
+    infeasible = Solution(
+        selection=(),
+        mode="greedy",
+        exact=False,
+        total=0.0,
+        bound=0.0,
+        greedy_total=0.0,
+        feasible=False,
+    )
+    assert infeasible.optimality_gap == 0.0
+
