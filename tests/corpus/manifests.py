@@ -1484,16 +1484,20 @@ MANIFESTS: dict[str, Manifest] = {
     "arch19_mamba_ssm_scan": _manifest(
         "arch19_mamba_ssm_scan",
         "sequence_1d",
+        # MKT-256 re-pin (measured): _compute_stream_origins stops falsely
+        # batching single-stream silu(x_c) with silu(z) from chunk(dim=-1)
+        # (node_delta 1 -> -1, flops_delta 128 -> 0); the unbatched -dt[:, t]
+        # scan slice emits near_miss_stream_batching_not_applied.
         rule_multiset={
             "affine_folding:rmsnorm_affine_absorption": 1,
             "algebraic_egraph:layout_canonical_transpose": 1,
             "canonicalize:chunk_to_split": 1,
             "canonicalize:transpose_to_function": 2,
-            "robotics_multistream:isomorphic_stream_batch_vectorization": 1,
+            "multistream_diagnostics:near_miss_stream_batching_not_applied": 1,
         },
         egraph_rule_multiset={"layout_canonical_transpose": 1},
-        node_delta=1,
-        flops_delta=128.0,
+        node_delta=-1,
+        flops_delta=0.0,
         param_byte_delta=-64.0,
     ),
     "arch20_phi35_prefused_qkv": _manifest(
@@ -1531,11 +1535,13 @@ MANIFESTS: dict[str, Manifest] = {
     "arch22_alphafold_tri_mul": _manifest(
         "arch22_alphafold_tri_mul",
         "optimization_targets",
+        # MKT-256 re-pin (measured): operator.mul is now batch-equivariant
+        # (so not a near-miss unrecognized op) and single-stream z branches
+        # share one origin, eliminating the false near_miss diagnostic.
         rule_multiset={
             "affine_folding:layernorm_affine_absorption": 1,
             "cleanup:identity_and_cse": 1,
             "horizontal_fusion:sibling_linear_fusion": 1,
-            "multistream_diagnostics:near_miss_stream_batching_not_applied": 1,
         },
         egraph_rule_multiset={},
         node_delta=0,
@@ -1849,24 +1855,26 @@ MANIFESTS: dict[str, Manifest] = {
     "arch47_unimatch_cross": _manifest(
         "arch47_unimatch_cross",
         "vision_cnn",
+        # MKT-256 re-pin (measured): multistream now batches transpose(1, 2)
+        # on f1/f2 alongside enc and flatten(2), merging the downstream
+        # layout e-graph rewrite into one combined rule.
         rule_multiset={
             "affine_folding:conv_bn_fusion": 1,
-            "algebraic_egraph:layout_canonical_transpose": 1,
-            "algebraic_egraph:layout_canonical_transpose+layout_canonical_flatten": 1,
+            "algebraic_egraph:layout_canonical_transpose+layout_canonical_reshape+layout_canonical_flatten": 1,
             "canonicalize:flatten_to_function": 2,
             "canonicalize:reshape_to_function": 1,
             "canonicalize:transpose_to_function": 6,
             "canonicalize:view_to_reshape": 3,
-            "cleanup:identity_and_cse": 1,
             "horizontal_fusion:sibling_linear_fusion": 1,
             "robotics_multistream:isomorphic_stream_batch_vectorization": 1,
         },
         egraph_rule_multiset={
             "layout_canonical_flatten": 1,
-            "layout_canonical_transpose": 2,
+            "layout_canonical_reshape": 1,
+            "layout_canonical_transpose": 1,
         },
-        node_delta=-2,
-        flops_delta=-2464.0,
+        node_delta=1,
+        flops_delta=-1440.0,
         param_byte_delta=-64.0,
     ),
     "arch48_instant_ngp_mlp": _manifest(
@@ -1951,7 +1959,9 @@ MANIFESTS: dict[str, Manifest] = {
             "layout_canonical_flatten": 1,
             "layout_canonical_transpose": 1,
         },
-        node_delta=-3,
+        # MKT-256 re-pin (measured): multistream now batches transpose(1, 2)
+        # on f0/f1 alongside cam and flatten(2) (node_delta -3 -> -4).
+        node_delta=-4,
         flops_delta=-2464.0,
         param_byte_delta=-64.0,
     ),
