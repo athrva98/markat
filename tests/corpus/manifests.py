@@ -639,8 +639,11 @@ MANIFESTS: dict[str, Manifest] = {
             "robotics_multistream:isomorphic_stream_batch_vectorization": 1,
             "structural_attention:mha_to_fast_sdpa": 2,
         },
-        node_delta=-12,
-        flops_delta=-153600.0,
+        # MKT-256 re-pin (measured): multistream now batches downstream
+        # transpose + scene_proj across the 3 cameras (node_delta -12 -> -18,
+        # flops_delta -153600 -> -165888).
+        node_delta=-18,
+        flops_delta=-165888.0,
         param_byte_delta=-384.0,
         template_props={
             "templates": 1,
@@ -707,8 +710,12 @@ MANIFESTS: dict[str, Manifest] = {
         # standalone island events -> 1); node_delta -45, flops/mem
         # deltas, hoist props (203 under MKT-1382 pricing) and graph
         # props unchanged.
+        # MKT-256 re-pin (measured): multistream now batches the 3-camera
+        # vision tower stages (adding layernorm_affine_absorption: 1, reducing
+        # sibling_linear_fusion 12 -> 10, node_delta -45 -> -52).
         rule_multiset={
             "affine_folding:conv_bn_fusion": 1,
+            "affine_folding:layernorm_affine_absorption": 1,
             "algebraic_egraph:layout_canonical_transpose+layout_canonical_flatten+layout_canonical_unsqueeze": 1,
             "canonicalize:chunk_to_split": 6,
             "canonicalize:flatten_to_function": 9,
@@ -717,7 +724,7 @@ MANIFESTS: dict[str, Manifest] = {
             "canonicalize:view_to_reshape": 28,
             "cleanup:identity_and_cse": 1,
             "constant_folding:compile_time_const_eval": 1,
-            "horizontal_fusion:sibling_linear_fusion": 12,
+            "horizontal_fusion:sibling_linear_fusion": 10,
             "robotics_multistream:isomorphic_stream_batch_vectorization": 1,
             "structural_attention:eager_attention_to_sdpa": 2,
             "structural_norms:decomposed_rmsnorm_to_fused_rms_norm": 7,
@@ -739,27 +746,27 @@ MANIFESTS: dict[str, Manifest] = {
         # fires +1 across all saturation calls (flatten 3 -> 4,
         # transpose 11 -> 12, unsqueeze 3 -> 4).
         saturation_rule_multiset={
-            "layout_canonical_flatten": 4,
-            "layout_canonical_transpose": 12,
+            "layout_canonical_flatten": 5,
+            "layout_canonical_transpose": 13,
             "layout_canonical_unsqueeze": 4,
         },
-        node_delta=-45,
+        node_delta=-52,
         flops_delta=-63228.0,
-        mem_byte_delta=-441932.8,
-        param_byte_delta=12928.0,
+        mem_byte_delta=-448486.4,
+        param_byte_delta=6272.0,
         sqnr_floor_db=90.0,
         cosine_floor=0.99999,
         ort_sqnr_floor_db=90.0,
         ort_cosine_floor=0.99999,
         template_props={
-            "templates": 2,
+            "templates": 3,
             "instances": 8,
-            "saturated_templates": 2,
+            "saturated_templates": 3,
             "instantiated_instances": 0,
             "fallback_templates": 0,
             "fallback_instances": 0,
         },
-        graph_props={"num_call_ops_after": 446, "num_nodes_after": 486},
+        graph_props={"num_call_ops_after": 439, "num_nodes_after": 479},
         hoist_props={
             "boundary_cache_tensors_after": 4,
             "boundary_cache_tensors_before": 9,
@@ -778,23 +785,23 @@ MANIFESTS: dict[str, Manifest] = {
             # longer survive extraction there); step_call_ops 157, the
             # flop ratio, boundary props, rollout SQNR 143.194 dB and all
             # fidelity floors are unchanged.
-            "hoisted_call_ops": 203,
+            # MKT-256 re-pin (measured): multistream batching of the 3-camera
+            # vision tower cuts hoisted scene-graph call ops nearly in half
+            # (203 -> 109); step_call_ops 157 and all fidelity floors unchanged.
+            "hoisted_call_ops": 109,
             "num_steps": 4,
-            "rollout_flop_reduction_ratio": 0.383194,
+            "rollout_flop_reduction_ratio": 0.383071,
             "step_call_ops": 157,
         },
         hoist_sqnr_floor_db=90.0,
         precision_props={
-            "scheme_multiset": {"fp16": 1, "int8_static_qdq": 25},
-            # MKT-1376 re-pin (measured): per-island splices now reach the
-            # blocks' Linear islands, and resynthesis regenerates those
-            # modules under simplified_linear_* names (schemes unchanged:
-            # 25 INT8 + the one FP16 time_mlp_out, now simplified_linear_1).
+            "scheme_multiset": {"fp16": 1, "int8_static_qdq": 23},
+            # MKT-256 re-pin (measured): multistream batching of the 3-camera
+            # vision tower removes the 2 vision-tower sibling_linear_fusion
+            # wrappers (fused_horizontal_linear_10, fused_horizontal_linear_11).
             "layer_schemes": {
                 "fused_horizontal_linear_0": "int8_static_qdq",
                 "fused_horizontal_linear_1": "int8_static_qdq",
-                "fused_horizontal_linear_10": "int8_static_qdq",
-                "fused_horizontal_linear_11": "int8_static_qdq",
                 "fused_horizontal_linear_2": "int8_static_qdq",
                 "fused_horizontal_linear_3": "int8_static_qdq",
                 "fused_horizontal_linear_4": "int8_static_qdq",
@@ -1477,16 +1484,20 @@ MANIFESTS: dict[str, Manifest] = {
     "arch19_mamba_ssm_scan": _manifest(
         "arch19_mamba_ssm_scan",
         "sequence_1d",
+        # MKT-256 re-pin (measured): _compute_stream_origins stops falsely
+        # batching single-stream silu(x_c) with silu(z) from chunk(dim=-1)
+        # (node_delta 1 -> -1, flops_delta 128 -> 0); the unbatched -dt[:, t]
+        # scan slice emits near_miss_stream_batching_not_applied.
         rule_multiset={
             "affine_folding:rmsnorm_affine_absorption": 1,
             "algebraic_egraph:layout_canonical_transpose": 1,
             "canonicalize:chunk_to_split": 1,
             "canonicalize:transpose_to_function": 2,
-            "robotics_multistream:isomorphic_stream_batch_vectorization": 1,
+            "multistream_diagnostics:near_miss_stream_batching_not_applied": 1,
         },
         egraph_rule_multiset={"layout_canonical_transpose": 1},
-        node_delta=1,
-        flops_delta=128.0,
+        node_delta=-1,
+        flops_delta=0.0,
         param_byte_delta=-64.0,
     ),
     "arch20_phi35_prefused_qkv": _manifest(
@@ -1524,11 +1535,13 @@ MANIFESTS: dict[str, Manifest] = {
     "arch22_alphafold_tri_mul": _manifest(
         "arch22_alphafold_tri_mul",
         "optimization_targets",
+        # MKT-256 re-pin (measured): operator.mul is now batch-equivariant
+        # (so not a near-miss unrecognized op) and single-stream z branches
+        # share one origin, eliminating the false near_miss diagnostic.
         rule_multiset={
             "affine_folding:layernorm_affine_absorption": 1,
             "cleanup:identity_and_cse": 1,
             "horizontal_fusion:sibling_linear_fusion": 1,
-            "multistream_diagnostics:near_miss_stream_batching_not_applied": 1,
         },
         egraph_rule_multiset={},
         node_delta=0,
@@ -1842,24 +1855,26 @@ MANIFESTS: dict[str, Manifest] = {
     "arch47_unimatch_cross": _manifest(
         "arch47_unimatch_cross",
         "vision_cnn",
+        # MKT-256 re-pin (measured): multistream now batches transpose(1, 2)
+        # on f1/f2 alongside enc and flatten(2), merging the downstream
+        # layout e-graph rewrite into one combined rule.
         rule_multiset={
             "affine_folding:conv_bn_fusion": 1,
-            "algebraic_egraph:layout_canonical_transpose": 1,
-            "algebraic_egraph:layout_canonical_transpose+layout_canonical_flatten": 1,
+            "algebraic_egraph:layout_canonical_transpose+layout_canonical_reshape+layout_canonical_flatten": 1,
             "canonicalize:flatten_to_function": 2,
             "canonicalize:reshape_to_function": 1,
             "canonicalize:transpose_to_function": 6,
             "canonicalize:view_to_reshape": 3,
-            "cleanup:identity_and_cse": 1,
             "horizontal_fusion:sibling_linear_fusion": 1,
             "robotics_multistream:isomorphic_stream_batch_vectorization": 1,
         },
         egraph_rule_multiset={
             "layout_canonical_flatten": 1,
-            "layout_canonical_transpose": 2,
+            "layout_canonical_reshape": 1,
+            "layout_canonical_transpose": 1,
         },
-        node_delta=-2,
-        flops_delta=-2464.0,
+        node_delta=1,
+        flops_delta=-1440.0,
         param_byte_delta=-64.0,
     ),
     "arch48_instant_ngp_mlp": _manifest(
@@ -1944,7 +1959,9 @@ MANIFESTS: dict[str, Manifest] = {
             "layout_canonical_flatten": 1,
             "layout_canonical_transpose": 1,
         },
-        node_delta=-3,
+        # MKT-256 re-pin (measured): multistream now batches transpose(1, 2)
+        # on f0/f1 alongside cam and flatten(2) (node_delta -3 -> -4).
+        node_delta=-4,
         flops_delta=-2464.0,
         param_byte_delta=-64.0,
     ),
