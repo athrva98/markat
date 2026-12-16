@@ -1906,3 +1906,45 @@ def test_mixed_protected_sibling_declines_when_fewer_than_two_remain() -> None:
     assert hasattr(gm, "gate")
     with torch.no_grad():
         assert torch.equal(ref, gm(x))
+
+
+def test_fuse_horizontal_linears_deduplicates_repeated_module_calls() -> None:
+    torch.manual_seed(1328)
+
+    class _RepeatedSibling(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.a = nn.Linear(8, 8)
+            self.g = nn.Linear(8, 8)
+            self.b = nn.Linear(8, 8)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.a(x) * torch.sigmoid(self.g(x)) + self.b(x) * torch.sigmoid(self.g(x))
+
+    gm = fx.symbolic_trace(_RepeatedSibling().eval())
+    x = torch.randn(2, 8)
+    with torch.no_grad():
+        ref = gm(x)
+    events = fuse_horizontal_linears(gm)
+    assert [e.rule_name for e in events] == ["sibling_linear_fusion"]
+    fused = dict(gm.named_modules())["fused_horizontal_linear_0"]
+    assert fused.out_features == 24
+    with torch.no_grad():
+        assert torch.allclose(gm(x), ref, atol=1e-5)
+
+    # When only one unique Linear is called twice on the same input, deduplicate without fusing.
+    class _SingleRepeated(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.g = nn.Linear(8, 8)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.g(x) + torch.relu(self.g(x))
+
+    gm_single = fx.symbolic_trace(_SingleRepeated().eval())
+    with torch.no_grad():
+        ref_single = gm_single(x)
+    assert fuse_horizontal_linears(gm_single) == []
+    assert sum(1 for n in gm_single.graph.nodes if n.op == "call_module") == 1
+    with torch.no_grad():
+        assert torch.allclose(gm_single(x), ref_single, atol=1e-5)
