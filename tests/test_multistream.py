@@ -3298,3 +3298,316 @@ def test_slice_chain_root_walks_and_stops() -> None:
     graph2.output(bogus)
     fx.GraphModule(nn.Module(), graph2)
     assert _slice_chain_root(bogus) is None
+
+
+class _SigLIPVisionTower(nn.Module):
+    """Minimal ViT/SigLIP-style vision tower: Conv2d patch embed + LN + SDPA + MLP."""
+
+    def __init__(self, d: int = 32, patch: int = 4, n_heads: int = 4, img_size: int = 16) -> None:
+        super().__init__()
+        n_patches = (img_size // patch) ** 2
+        self.patch_embed = nn.Conv2d(3, d, kernel_size=patch, stride=patch)
+        self.pos_embed = nn.Parameter(torch.randn(1, n_patches, d) * 0.02)
+        self.ln1 = nn.LayerNorm(d)
+        self.q_proj = nn.Linear(d, d)
+        self.k_proj = nn.Linear(d, d)
+        self.v_proj = nn.Linear(d, d)
+        self.out_proj = nn.Linear(d, d)
+        self.ln2 = nn.LayerNorm(d)
+        self.fc1 = nn.Linear(d, d * 2)
+        self.fc2 = nn.Linear(d * 2, d)
+        self.n_heads = n_heads
+        self.head_dim = d // n_heads
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.patch_embed(x).flatten(2).transpose(1, 2) + self.pos_embed
+        h = self.ln1(x)
+        bsz, seq_len, dim = h.shape
+        q = self.q_proj(h).view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
+        k = self.k_proj(h).view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(h).view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
+        attn = F.scaled_dot_product_attention(q, k, v)
+        attn = attn.transpose(1, 2).reshape(bsz, seq_len, dim)
+        x = x + self.out_proj(attn)
+        x = x + self.fc2(F.gelu(self.fc1(self.ln2(x))))
+        return x.mean(dim=1)
+
+
+def _count_conv2d_ops(gm: fx.GraphModule) -> int:
+    aten_conv = _aten_op("conv2d", "default")
+    return sum(
+        1
+        for n in gm.graph.nodes
+        if (n.op == "call_module" and isinstance(gm.get_submodule(str(n.target)), nn.Conv2d))
+        or (n.op == "call_function" and (n.target is aten_conv or n.target is F.conv2d))
+    )
+
+
+def _count_layernorm_ops(gm: fx.GraphModule) -> int:
+    aten_ln = _aten_op("layer_norm", "default")
+    return sum(
+        1
+        for n in gm.graph.nodes
+        if (n.op == "call_module" and isinstance(gm.get_submodule(str(n.target)), nn.LayerNorm))
+        or (n.op == "call_function" and (n.target is aten_ln or n.target is F.layer_norm))
+    )
+
+
+def _count_linear_ops(gm: fx.GraphModule) -> int:
+    aten_lin = _aten_op("linear", "default")
+    return sum(
+        1
+        for n in gm.graph.nodes
+        if (n.op == "call_module" and isinstance(gm.get_submodule(str(n.target)), nn.Linear))
+        or (n.op == "call_function" and (n.target is aten_lin or n.target is F.linear))
+    )
+
+
+def _count_sdpa_ops(gm: fx.GraphModule) -> int:
+    aten_sdpa = _aten_op("scaled_dot_product_attention", "default")
+    return sum(
+        1
+        for n in gm.graph.nodes
+        if n.op == "call_function"
+        and (
+            n.target is F.scaled_dot_product_attention
+            or (aten_sdpa is not None and n.target is aten_sdpa)
+        )
+    )
+
+
+@pytest.mark.parametrize("frontend", ["auto", "export"])
+def test_vectorize_3cam_siglip_vision_tower_nhwc(frontend: str) -> None:
+    torch.manual_seed(256)
+
+    class MultiCamNHWCPolicy(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.vision = _SigLIPVisionTower()
+
+        def forward(self, images: torch.Tensor) -> torch.Tensor:
+            feats = [self.vision(images[:, i].permute(0, 3, 1, 2)) for i in range(3)]
+            return torch.stack(feats, dim=1)
+
+    model = MultiCamNHWCPolicy().eval()
+    example = torch.randn(2, 3, 16, 16, 3)
+    gm = ingest_model(model, (example,), frontend=frontend)
+    if frontend == "auto":
+        propagate_metadata(gm, (example,))
+
+    with torch.no_grad():
+        ref = gm(example.clone())
+
+    events = vectorize_isomorphic_streams(gm)
+    assert any(e.rule_name == "isomorphic_stream_batch_vectorization" for e in events)
+    assert _count_conv2d_ops(gm) == 1
+    assert _count_layernorm_ops(gm) == 2
+    assert _count_linear_ops(gm) == 6
+    assert _count_sdpa_ops(gm) == 1
+
+    with torch.no_grad():
+        torch.testing.assert_close(gm(example.clone()), ref, atol=1e-5, rtol=1e-5)
+    gm.graph.lint()
+
+
+@pytest.mark.parametrize("frontend", ["auto", "export"])
+def test_vectorize_3cam_siglip_vision_tower_nchw(frontend: str) -> None:
+    torch.manual_seed(256)
+
+    class MultiCamNCHWPolicy(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.vision = _SigLIPVisionTower()
+
+        def forward(self, images: torch.Tensor) -> torch.Tensor:
+            feats = [self.vision(images[:, i]) for i in range(3)]
+            return torch.stack(feats, dim=1)
+
+    model = MultiCamNCHWPolicy().eval()
+    example = torch.randn(2, 3, 3, 16, 16)
+    gm = ingest_model(model, (example,), frontend=frontend)
+    if frontend == "auto":
+        propagate_metadata(gm, (example,))
+
+    with torch.no_grad():
+        ref = gm(example.clone())
+
+    events = vectorize_isomorphic_streams(gm)
+    assert any(e.rule_name == "isomorphic_stream_batch_vectorization" for e in events)
+    assert _count_conv2d_ops(gm) == 1
+    assert _count_layernorm_ops(gm) == 2
+    assert _count_linear_ops(gm) == 6
+    assert _count_sdpa_ops(gm) == 1
+
+    with torch.no_grad():
+        torch.testing.assert_close(gm(example.clone()), ref, atol=1e-5, rtol=1e-5)
+    gm.graph.lint()
+
+
+def test_vectorize_2block_vit_exceeding_32_stages() -> None:
+    torch.manual_seed(256)
+
+    class TwoBlockViT(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.patch_embed = nn.Conv2d(3, 16, kernel_size=4, stride=4)
+            self.ln1 = nn.ModuleList([nn.LayerNorm(16) for _ in range(2)])
+            self.q = nn.ModuleList([nn.Linear(16, 16) for _ in range(2)])
+            self.k = nn.ModuleList([nn.Linear(16, 16) for _ in range(2)])
+            self.v = nn.ModuleList([nn.Linear(16, 16) for _ in range(2)])
+            self.o = nn.ModuleList([nn.Linear(16, 16) for _ in range(2)])
+            self.ln2 = nn.ModuleList([nn.LayerNorm(16) for _ in range(2)])
+            self.fc1 = nn.ModuleList([nn.Linear(16, 32) for _ in range(2)])
+            self.fc2 = nn.ModuleList([nn.Linear(32, 16) for _ in range(2)])
+
+        def forward_one(self, x: torch.Tensor) -> torch.Tensor:
+            x = self.patch_embed(x).flatten(2).transpose(1, 2)
+            bsz, seq_len, dim = x.shape
+            for i in range(2):
+                h = self.ln1[i](x)
+                q = self.q[i](h).view(bsz, seq_len, 2, 8).transpose(1, 2)
+                k = self.k[i](h).view(bsz, seq_len, 2, 8).transpose(1, 2)
+                v = self.v[i](h).view(bsz, seq_len, 2, 8).transpose(1, 2)
+                attn = F.scaled_dot_product_attention(q, k, v).transpose(1, 2).reshape(bsz, seq_len, dim)
+                x = x + self.o[i](attn)
+                x = x + self.fc2[i](F.gelu(self.fc1[i](self.ln2[i](x))))
+            return x.mean(dim=1)
+
+        def forward(self, images: torch.Tensor) -> torch.Tensor:
+            return torch.stack([self.forward_one(images[:, i]) for i in range(3)], dim=1)
+
+    model = TwoBlockViT().eval()
+    example = torch.randn(2, 3, 3, 16, 16)
+    gm = ingest_model(model, (example,), frontend="export")
+    with torch.no_grad():
+        ref = gm(example.clone())
+    events = vectorize_isomorphic_streams(gm)
+    assert any(e.rule_name == "isomorphic_stream_batch_vectorization" for e in events)
+    assert _count_conv2d_ops(gm) == 1
+    assert _count_layernorm_ops(gm) == 4
+    assert _count_linear_ops(gm) == 12
+    assert _count_sdpa_ops(gm) == 2
+    with torch.no_grad():
+        torch.testing.assert_close(gm(example.clone()), ref, atol=1e-5, rtol=1e-5)
+    gm.graph.lint()
+
+
+def test_vectorize_rejects_batch_axis_layout_reduction_and_sdpa_dropout() -> None:
+    torch.manual_seed(256)
+
+    class BadTranspose(nn.Module):
+        def forward(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            return a.transpose(0, 1) + b.transpose(0, 1)
+
+    gm_t = fx.symbolic_trace(BadTranspose().eval())
+    propagate_metadata(gm_t, (torch.randn(2, 3, 4), torch.randn(2, 3, 4)))
+    assert vectorize_isomorphic_streams(gm_t) == []
+
+    class BadPermute(nn.Module):
+        def forward(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            return a.permute(1, 0, 2) + b.permute(1, 0, 2)
+
+    gm_p = fx.symbolic_trace(BadPermute().eval())
+    propagate_metadata(gm_p, (torch.randn(2, 3, 4), torch.randn(2, 3, 4)))
+    assert vectorize_isomorphic_streams(gm_p) == []
+
+    class BadMean(nn.Module):
+        def forward(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            return a.mean(dim=0) + b.mean(dim=0)
+
+    gm_m = fx.symbolic_trace(BadMean().eval())
+    propagate_metadata(gm_m, (torch.randn(2, 3, 4), torch.randn(2, 3, 4)))
+    assert vectorize_isomorphic_streams(gm_m) == []
+
+    class BadSDPA(nn.Module):
+        def forward(self, q0: torch.Tensor, q1: torch.Tensor) -> torch.Tensor:
+            o0 = F.scaled_dot_product_attention(q0, q0, q0, dropout_p=0.1)
+            o1 = F.scaled_dot_product_attention(q1, q1, q1, dropout_p=0.1)
+            return o0 + o1
+
+    gm_s = fx.symbolic_trace(BadSDPA().eval())
+    propagate_metadata(gm_s, (torch.randn(2, 2, 4, 8), torch.randn(2, 2, 4, 8)))
+    assert vectorize_isomorphic_streams(gm_s) == []
+
+
+def test_vectorize_ignores_single_stream_multilayer_transformer() -> None:
+    torch.manual_seed(256)
+
+    class SingleStreamTransformer(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.ln1 = nn.LayerNorm(16)
+            self.qkv = nn.Linear(16, 48)
+            self.proj = nn.Linear(16, 16)
+            self.ln2 = nn.LayerNorm(16)
+            self.fc1 = nn.Linear(16, 32)
+            self.fc2 = nn.Linear(32, 16)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            h = self.ln1(x)
+            bsz, seq_len, dim = h.shape
+            q, k, v = self.qkv(h).chunk(3, dim=-1)
+            q = q.view(bsz, seq_len, 2, 8).transpose(1, 2)
+            k = k.view(bsz, seq_len, 2, 8).transpose(1, 2)
+            v = v.view(bsz, seq_len, 2, 8).transpose(1, 2)
+            attn = F.scaled_dot_product_attention(q, k, v).transpose(1, 2).reshape(bsz, seq_len, dim)
+            x = x + self.proj(attn)
+            return x + self.fc2(F.gelu(self.fc1(self.ln2(x))))
+
+    model = SingleStreamTransformer().eval()
+    example = torch.randn(2, 8, 16)
+    for frontend in ("auto", "export"):
+        gm = ingest_model(model, (example,), frontend=frontend)
+        if frontend == "auto":
+            propagate_metadata(gm, (example,))
+        canonicalize_graph(gm)
+        assert vectorize_isomorphic_streams(gm) == []
+
+
+def test_zipper_and_stream_arg_boundary_cases() -> None:
+    from markat.robotics.multistream import (
+        _batch_equivariant_op_valid,
+        _classify_group_args,
+        _is_zipper_layout_node,
+        _pack_stream_column,
+    )
+
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    y = graph.placeholder("y")
+    t_bad = graph.call_method("transpose", (x,))
+    p_short = graph.call_method("permute", (x,))
+    p_rank = graph.call_method("permute", (x, (0, 1)))
+    m_all = graph.call_method("mean", (x,))
+    r1 = graph.call_method("reshape", (x, (2, 4)))
+    r2 = graph.call_method("reshape", (x, (2, 4)))
+    r3 = graph.call_method("reshape", (y, (2, 4)))
+    a1 = graph.call_function(torch.add, (x, 1.0))
+    a2 = graph.call_function(torch.add, (y, 2.0))
+    graph.output((t_bad, p_short, p_rank, m_all, r1, r2, r3, a1, a2))
+    gm = fx.GraphModule(nn.Module(), graph)
+    x.meta["markat_shape"] = (2, 2, 2)
+    x.meta["markat_dtype"] = torch.float32
+    y.meta["markat_shape"] = (2, 2, 2)
+    y.meta["markat_dtype"] = torch.float32
+
+    assert _is_zipper_layout_node(x) is False
+    assert _batch_equivariant_op_valid(t_bad, (2, 2, 2), (2, 2, 2)) is False
+    assert _batch_equivariant_op_valid(p_short, (2, 2, 2), (2, 2, 2)) is False
+    assert _batch_equivariant_op_valid(p_rank, (2, 2, 2), (2, 2, 2)) is False
+    assert _batch_equivariant_op_valid(m_all, (2, 2, 2), (1,)) is False
+    assert _classify_group_args([r1, r2], 2) is None
+    assert _classify_group_args([a1, a2], 2) is None
+
+    x.meta["markat_shape"] = (2,)
+    assert _classify_group_args([r1, r3], 2) is None
+
+    x.meta["markat_shape"] = (2, 4)
+    y.meta["markat_shape"] = (2, 4)
+    cache: dict[tuple[fx.Node, ...], fx.Node] = {}
+    packed_first = _pack_stream_column(gm, (x, y), (2, 4), torch.float32, 2, 2, cache)
+    packed_second = _pack_stream_column(gm, (x, y), (2, 4), torch.float32, 2, 2, cache)
+    assert packed_first is packed_second
+
+
+
