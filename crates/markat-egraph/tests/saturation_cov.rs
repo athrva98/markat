@@ -16,6 +16,8 @@ fn meta(values: &[i64], is_const: bool) -> ClassMeta {
         scalar_val: None,
         const_bounds: None,
         interval: None,
+        contiguity: None,
+        fanout: 0,
     }
 }
 
@@ -37,6 +39,8 @@ fn scalar(eg: &mut EGraph, value: f64) -> usize {
             scalar_val: Some(value),
             const_bounds: None,
             interval: None,
+            contiguity: None,
+            fanout: 0,
         }),
     )
 }
