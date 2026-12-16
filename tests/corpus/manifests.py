@@ -1461,12 +1461,12 @@ MANIFESTS: dict[str, Manifest] = {
         "arch16_bevformer_multicam",
         "robotics",
         rule_multiset={
-            "cleanup:identity_and_cse": 1,
-            "multistream_diagnostics:near_miss_stream_batching_not_applied": 1,
+            "constant_folding:compile_time_const_eval": 1,
+            "robotics_multistream:isomorphic_grid_sample_vectorization": 1,
         },
         egraph_rule_multiset={},
-        node_delta=-3,
-        flops_delta=0.0,
+        node_delta=0,
+        flops_delta=4096.0,
         param_byte_delta=0.0,
     ),
     "arch17_psmnet_stereo": _manifest(
@@ -2104,11 +2104,12 @@ MANIFESTS: dict[str, Manifest] = {
         rule_multiset={
             "algebraic_egraph:layout_canonical_unsqueeze": 2,
             "horizontal_fusion:sibling_linear_fusion": 1,
+            "robotics_multistream:isomorphic_stream_batch_vectorization": 1,
         },
         egraph_rule_multiset={"layout_canonical_unsqueeze": 2},
-        node_delta=2,
-        flops_delta=0.0,
-        param_byte_delta=0.0,
+        node_delta=10,
+        flops_delta=832.0,
+        param_byte_delta=-8448.0,
     ),
     "arch63_deepseek_mla": _manifest(
         "arch63_deepseek_mla",

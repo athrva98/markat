@@ -45,6 +45,7 @@ collects it as an applied item.
 from __future__ import annotations
 
 from collections import defaultdict
+import math
 import operator
 from typing import TYPE_CHECKING, Any
 
@@ -227,7 +228,31 @@ _BATCH_EQUIVARIANT_MODULES = (
     nn.Flatten,
 )
 
-# `F.grid_sample` is handled by `_vectorize_grid_sample_streams`, which packs
+_STATELESS_ACTIVATION_MODULES = (
+    nn.ReLU,
+    nn.GELU,
+    nn.SiLU,
+    nn.Sigmoid,
+    nn.Tanh,
+)
+
+
+def _stateless_module_key(mod: nn.Module) -> tuple[Any, ...]:
+    """Return a hashable equivalence key for a parameterless activation module."""
+    return (
+        type(mod),
+        getattr(mod, "inplace", False),
+        getattr(mod, "approximate", None),
+    )
+
+
+def _next_unique_buffer_name(gm: fx.GraphModule, prefix: str) -> str:
+    """Return a buffer name not yet present on ``gm``."""
+    existing = {name for name, _ in gm.named_buffers()}
+    idx = 0
+    while f"{prefix}_{idx}" in existing or hasattr(gm, f"{prefix}_{idx}"):
+        idx += 1
+    return f"{prefix}_{idx}"
 # both its `input` and `grid` tensors together. Adding it here would batch only
 # `input` and silently pair one stream's samples with another stream's grid.
 _BATCH_EQUIVARIANT_FUNCTIONS = {
@@ -1027,7 +1052,12 @@ def _try_merge_grid_sample_group(
     """Pack a group of isomorphic ``F.grid_sample`` calls into one batched call."""
     in_nodes = [n.args[0] for n in group]
     grid_nodes = [n.args[1] for n in group]
-    if len(set(in_nodes)) != len(in_nodes) or len(set(grid_nodes)) != len(grid_nodes):
+    shared_grid_attr = len(grid_nodes) > 0 and all(
+        g.op == "get_attr" and g.target == grid_nodes[0].target for g in grid_nodes
+    )
+    if len(set(in_nodes)) != len(in_nodes):
+        return None
+    if not shared_grid_attr and len(set(grid_nodes)) != len(grid_nodes):
         return None
     if set(in_nodes) & set(grid_nodes):
         return None
@@ -1041,7 +1071,8 @@ def _try_merge_grid_sample_group(
     grid_shape = tuple(ref_grid_shape)
 
     idx_map = {n: i for i, n in enumerate(gm.graph.nodes)}
-    latest_dep = max(in_nodes + grid_nodes, key=lambda n: idx_map[n])
+    dep_nodes = in_nodes if shared_grid_attr else in_nodes + grid_nodes
+    latest_dep = max(dep_nodes, key=lambda n: idx_map[n])
     latest_dep_idx = idx_map[latest_dep]
     use_indices = [idx_map[user] for node in group for user in node.users]
     if not use_indices or latest_dep_idx >= min(use_indices):
@@ -1067,7 +1098,7 @@ def _try_merge_grid_sample_group(
     # (or grid) is one complete dim-0 split, so `cat(split(batched))` cancels
     # across consecutive sampling stages instead of round-tripping the batch axis.
     unwrapped_in = _try_unwrap_split_sequence(in_nodes)
-    unwrapped_grid = _try_unwrap_split_sequence(grid_nodes)
+    unwrapped_grid = None if shared_grid_attr else _try_unwrap_split_sequence(grid_nodes)
 
     with gm.graph.inserting_before(latest_dep.next):
         if unwrapped_in is not None:
@@ -1077,7 +1108,17 @@ def _try_merge_grid_sample_group(
             batched_in.meta["markat_shape"] = batched_shape
             batched_in.meta["markat_dtype"] = in_dtype
 
-        if unwrapped_grid is not None:
+        grid_attr_node: fx.Node | None = None
+        if shared_grid_attr:
+            grid_attr_node = gm.graph.get_attr(str(grid_nodes[0].target))
+            grid_attr_node.meta["markat_shape"] = grid_shape
+            grid_attr_node.meta["markat_dtype"] = grid_dtype
+            batched_grid = gm.graph.call_function(
+                torch.cat, (tuple([grid_attr_node] * num_streams),), {"dim": 0}
+            )
+            batched_grid.meta["markat_shape"] = batched_grid_shape
+            batched_grid.meta["markat_dtype"] = grid_dtype
+        elif unwrapped_grid is not None:
             batched_grid = unwrapped_grid
         else:
             batched_grid = gm.graph.call_function(torch.cat, (tuple(grid_nodes),), {"dim": 0})
@@ -1104,6 +1145,8 @@ def _try_merge_grid_sample_group(
         created: list[str] = []
         if unwrapped_in is None:
             created.append(batched_in.name)
+        if grid_attr_node is not None:
+            created.append(grid_attr_node.name)
         if unwrapped_grid is None:
             created.append(batched_grid.name)
         created.extend([batched_out.name, split_node.name])
@@ -2098,6 +2141,71 @@ def vectorize_isomorphic_streams(
                     continue
                 key = ("call_module", str(node.target), in_shape, in_dtype)
                 candidates[key].append(node)
+                split_info = _is_split_or_chunk_getitem(node.args[0])
+                tail_src: Any = split_info[0] if split_info is not None else None
+                if tail_src is None and isinstance(mod, nn.Linear):
+                    act_node = node.args[0]
+                    act_mod = (
+                        modules.get(str(act_node.target))
+                        if act_node.op == "call_module"
+                        else None
+                    )
+                    if (
+                        isinstance(act_mod, _STATELESS_ACTIVATION_MODULES)
+                        and len(act_node.args) == 1
+                        and isinstance(act_node.args[0], fx.Node)
+                    ):
+                        lin_node = act_node.args[0]
+                        act_split = _is_split_or_chunk_getitem(lin_node)
+                        if act_split is not None:
+                            tail_src = (
+                                "act_split_fanout",
+                                type(act_mod),
+                                act_split[0],
+                            )
+                        else:
+                            lin_mod = (
+                                modules.get(str(lin_node.target))
+                                if lin_node.op == "call_module"
+                                else None
+                            )
+                            if (
+                                isinstance(lin_mod, nn.Linear)
+                                and len(lin_node.args) == 1
+                                and isinstance(lin_node.args[0], fx.Node)
+                            ):
+                                tail_src = (
+                                    "act_linear_fanout",
+                                    type(act_mod),
+                                    lin_node.args[0],
+                                )
+                if tail_src is not None:
+                    if isinstance(mod, _STATELESS_ACTIVATION_MODULES):
+                        tail_key: tuple[Any, ...] | None = (
+                            "split_tail_stateless",
+                            tail_src,
+                            _stateless_module_key(mod),
+                            in_shape,
+                            in_dtype,
+                        )
+                    elif isinstance(mod, nn.Linear) and not any(
+                        p.is_meta for p in mod.parameters()
+                    ):
+                        tail_key = (
+                            "split_tail_linear",
+                            tail_src,
+                            in_shape,
+                            in_dtype,
+                            mod.in_features,
+                            mod.out_features,
+                            mod.bias is not None,
+                            mod.weight.dtype,
+                            mod.weight.device,
+                        )
+                    else:
+                        tail_key = None
+                    if tail_key is not None:
+                        candidates[tail_key].append(node)
 
             elif (
                 node.op == "call_function"
@@ -2184,14 +2292,26 @@ def vectorize_isomorphic_streams(
         for key, group in candidates.items():
             if len(group) < 2:
                 continue
-            by_origin: dict[Any, list[fx.Node]] = defaultdict(list)
-            for node in group:
-                orig = origins.get(node)
-                if orig is not None:
-                    by_origin[orig].append(node)
-            if len(by_origin) < 2:
-                continue
-            group = [nodes[0] for nodes in by_origin.values()]
+            is_split_tail = isinstance(key, tuple) and key[0] in (
+                "split_tail_stateless",
+                "split_tail_linear",
+            )
+            if is_split_tail:
+                if (
+                    len({str(n.target) for n in group}) != len(group)
+                    or len({n.args[0] for n in group}) != len(group)
+                    or not _are_independent_nodes(group, anc)
+                ):
+                    continue
+            else:
+                by_origin: dict[Any, list[fx.Node]] = defaultdict(list)
+                for node in group:
+                    orig = origins.get(node)
+                    if orig is not None:
+                        by_origin[orig].append(node)
+                if len(by_origin) < 2:
+                    continue
+                group = [nodes[0] for nodes in by_origin.values()]
             if not _are_independent_nodes(group, anc):
                 group_set = set(group)
                 group = [n for n in group if not (anc[n] & group_set)]
@@ -2225,10 +2345,16 @@ def vectorize_isomorphic_streams(
                 else _target_op_name(group[0].target)
             )
             if group[0].op == "call_module":
-                stage_mod = modules.get(str(group[0].target))
-                blocker = (
-                    _zipper_stage_blocker(stage_mod) if stage_mod is not None else None
-                )
+                blocker = None
+                for gnode in group:
+                    stage_mod = modules.get(str(gnode.target))
+                    blocker = (
+                        _zipper_stage_blocker(stage_mod)
+                        if stage_mod is not None
+                        else None
+                    )
+                    if blocker is not None:
+                        break
                 if blocker is not None:
                     _record_submodule_decline(gm, f"{group_label}: {blocker}")
                     continue
@@ -2281,52 +2407,143 @@ def vectorize_isomorphic_streams(
                 continue
 
             packed_cache: dict[tuple[fx.Node, ...], fx.Node] = {}
+            rep = group[0]
+            distinct_linear_group = (
+                rep.op == "call_module"
+                and isinstance(modules.get(str(rep.target)), nn.Linear)
+                and len({str(n.target) for n in group}) > 1
+            )
             with gm.graph.inserting_before(latest_input.next):
-                rep = group[0]
-                batched_args: list[Any] = []
-                for item in classified:
-                    if item[0] == "stream":
-                        _kind, col, s_each, dt_each = item
-                        batched_args.append(
-                            _pack_stream_column(
-                                gm, col, s_each, dt_each, b_each, num_streams, packed_cache
-                            )
+                if distinct_linear_group:
+                    _kind, col, s_each, dt_each = stream_cols[0]
+                    in_features = int(s_each[-1])
+                    out_features = int(out_shape_each[-1])
+                    m_rows = math.prod(s_each[:-1])
+                    linear_mods = [modules[str(n.target)] for n in group]
+                    assert all(isinstance(m, nn.Linear) for m in linear_mods)
+                    with torch.no_grad():
+                        w_stack = torch.stack(
+                            [m.weight.detach().t().contiguous() for m in linear_mods],  # type: ignore[union-attr]
+                            dim=0,
                         )
-                    elif item[0] == "reshape_shape":
-                        new_shape = (b_each * num_streams, *out_shape_each[1:])
-                        if rep.op == "call_method":
-                            batched_args.extend(new_shape)
-                        elif rep.target is torch.reshape:
-                            batched_args.append(new_shape)
-                        else:
-                            batched_args.append(list(new_shape))
+                    w_name = _next_unique_buffer_name(gm, "batched_linear_weight")
+                    gm.register_buffer(w_name, w_stack)
+
+                    stacked = gm.graph.call_function(torch.stack, (col,), {"dim": 0})
+                    stacked.meta["markat_shape"] = (num_streams, *s_each)
+                    stacked.meta["markat_dtype"] = dt_each
+                    if len(s_each) > 2:
+                        flat_in = gm.graph.call_function(
+                            torch.reshape, (stacked, (num_streams, m_rows, in_features))
+                        )
+                        flat_in.meta["markat_shape"] = (num_streams, m_rows, in_features)
+                        flat_in.meta["markat_dtype"] = dt_each
                     else:
-                        batched_args.append(item[1])
+                        flat_in = stacked
 
-                if rep.op == "call_module":
-                    batched_out = gm.graph.call_module(rep.target, tuple(batched_args))
-                elif rep.op == "call_method":
-                    batched_out = gm.graph.call_method(
-                        str(rep.target), tuple(batched_args), dict(rep.kwargs)
+                    w_node = gm.graph.get_attr(w_name)
+                    w_node.meta["markat_shape"] = tuple(w_stack.shape)
+                    w_node.meta["markat_dtype"] = w_stack.dtype
+                    bmm_out = gm.graph.call_function(torch.bmm, (flat_in, w_node))
+                    bmm_out.meta["markat_shape"] = (num_streams, m_rows, out_features)
+                    bmm_out.meta["markat_dtype"] = out_dtype
+                    batch_targets.extend([stacked.name, w_node.name, bmm_out.name])
+                    if flat_in is not stacked:
+                        batch_targets.append(flat_in.name)
+
+                    has_bias = any(m.bias is not None for m in linear_mods)  # type: ignore[union-attr]
+                    if has_bias:
+                        with torch.no_grad():
+                            b_stack = torch.stack(
+                                [
+                                    m.bias.detach()  # type: ignore[union-attr]
+                                    if m.bias is not None  # type: ignore[union-attr]
+                                    else torch.zeros(
+                                        out_features,
+                                        dtype=w_stack.dtype,
+                                        device=w_stack.device,
+                                    )
+                                    for m in linear_mods
+                                ],
+                                dim=0,
+                            ).unsqueeze(1)
+                        b_name = _next_unique_buffer_name(gm, "batched_linear_bias")
+                        gm.register_buffer(b_name, b_stack)
+                        b_node = gm.graph.get_attr(b_name)
+                        b_node.meta["markat_shape"] = tuple(b_stack.shape)
+                        b_node.meta["markat_dtype"] = b_stack.dtype
+                        bmm_out = gm.graph.call_function(operator.add, (bmm_out, b_node))
+                        bmm_out.meta["markat_shape"] = (num_streams, m_rows, out_features)
+                        bmm_out.meta["markat_dtype"] = out_dtype
+                        batch_targets.extend([b_node.name, bmm_out.name])
+
+                    if len(out_shape_each) > 2:
+                        unflat = gm.graph.call_function(
+                            torch.reshape, (bmm_out, (num_streams, *out_shape_each))
+                        )
+                        unflat.meta["markat_shape"] = (num_streams, *out_shape_each)
+                        unflat.meta["markat_dtype"] = out_dtype
+                        batch_targets.append(unflat.name)
+                    else:
+                        unflat = bmm_out
+
+                    unbind_node = gm.graph.call_function(
+                        torch.unbind, (unflat,), {"dim": 0}
                     )
+                    batch_targets.append(unbind_node.name)
+                    for s_idx, orig_node in enumerate(group):
+                        item_node = gm.graph.call_function(
+                            operator.getitem, (unbind_node, s_idx)
+                        )
+                        item_node.meta["markat_shape"] = out_shape_each
+                        item_node.meta["markat_dtype"] = out_dtype
+                        orig_node.replace_all_uses_with(item_node)
+                        batch_targets.append(item_node.name)
                 else:
-                    batched_out = gm.graph.call_function(
-                        rep.target, tuple(batched_args), dict(rep.kwargs)
-                    )
-                batched_out.meta["markat_shape"] = (b_each * num_streams,) + tuple(out_shape_each[1:])
-                batched_out.meta["markat_dtype"] = out_dtype
+                    batched_args: list[Any] = []
+                    for item in classified:
+                        if item[0] == "stream":
+                            _kind, col, s_each, dt_each = item
+                            batched_args.append(
+                                _pack_stream_column(
+                                    gm, col, s_each, dt_each, b_each, num_streams, packed_cache
+                                )
+                            )
+                        elif item[0] == "reshape_shape":
+                            new_shape = (b_each * num_streams, *out_shape_each[1:])
+                            if rep.op == "call_method":
+                                batched_args.extend(new_shape)
+                            elif rep.target is torch.reshape:
+                                batched_args.append(new_shape)
+                            else:
+                                batched_args.append(list(new_shape))
+                        else:
+                            batched_args.append(item[1])
 
-                split_sizes = [b_each] * num_streams
-                split_node = gm.graph.call_function(
-                    torch.split, (batched_out, split_sizes), {"dim": 0}
-                )
-                batch_targets.extend([batched_out.name, split_node.name])
-                for s_idx, orig_node in enumerate(group):
-                    item_node = gm.graph.call_function(operator.getitem, (split_node, s_idx))
-                    item_node.meta["markat_shape"] = out_shape_each
-                    item_node.meta["markat_dtype"] = out_dtype
-                    orig_node.replace_all_uses_with(item_node)
-                    batch_targets.append(item_node.name)
+                    if rep.op == "call_module":
+                        batched_out = gm.graph.call_module(rep.target, tuple(batched_args))
+                    elif rep.op == "call_method":
+                        batched_out = gm.graph.call_method(
+                            str(rep.target), tuple(batched_args), dict(rep.kwargs)
+                        )
+                    else:
+                        batched_out = gm.graph.call_function(
+                            rep.target, tuple(batched_args), dict(rep.kwargs)
+                        )
+                    batched_out.meta["markat_shape"] = (b_each * num_streams,) + tuple(out_shape_each[1:])
+                    batched_out.meta["markat_dtype"] = out_dtype
+
+                    split_sizes = [b_each] * num_streams
+                    split_node = gm.graph.call_function(
+                        torch.split, (batched_out, split_sizes), {"dim": 0}
+                    )
+                    batch_targets.extend([batched_out.name, split_node.name])
+                    for s_idx, orig_node in enumerate(group):
+                        item_node = gm.graph.call_function(operator.getitem, (split_node, s_idx))
+                        item_node.meta["markat_shape"] = out_shape_each
+                        item_node.meta["markat_dtype"] = out_dtype
+                        orig_node.replace_all_uses_with(item_node)
+                        batch_targets.append(item_node.name)
 
             for orig_node in group:
                 if not orig_node.users:
