@@ -743,4 +743,645 @@ mod python_api {
         module.add("__version__", env!("CARGO_PKG_VERSION"))?;
         Ok(())
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use pyo3::types::{PyDict, PyList, PyModule, PyNone, PyTuple};
+        use std::ffi::CString;
+
+        fn with_py<F, R>(f: F) -> R
+        where
+            F: FnOnce(Python<'_>) -> R,
+        {
+            pyo3::prepare_freethreaded_python();
+            Python::with_gil(f)
+        }
+
+        #[test]
+        fn attr_and_dim_roundtrips_cover_all_variants() {
+            with_py(|py| {
+                let list = PyList::new(
+                    py,
+                    [
+                        "hello".into_py_any(py).unwrap(),
+                        42i64.into_py_any(py).unwrap(),
+                        3.5f64.into_py_any(py).unwrap(),
+                        PyNone::get(py).into_py_any(py).unwrap(),
+                        PyDict::new(py).into_py_any(py).unwrap(),
+                    ],
+                )
+                .unwrap();
+                let tuple = PyTuple::new(
+                    py,
+                    [
+                        "nested".into_py_any(py).unwrap(),
+                        list.into_py_any(py).unwrap(),
+                    ],
+                )
+                .unwrap();
+
+                let converted = attr_from_python(tuple.as_any()).unwrap();
+                assert_eq!(
+                    converted,
+                    Attr::Tuple(vec![
+                        Attr::Str("nested".to_string()),
+                        Attr::Tuple(vec![
+                            Attr::Str("hello".to_string()),
+                            Attr::Int(42),
+                            Attr::float(3.5),
+                            Attr::Other(String::new()),
+                            Attr::Other("{}".to_string()),
+                        ]),
+                    ])
+                );
+
+                let py_obj = attr_to_python(py, &converted).unwrap();
+                let bound = py_obj.bind(py);
+                let back_tuple = bound.downcast::<PyTuple>().unwrap();
+                assert_eq!(back_tuple.len(), 2);
+                assert_eq!(
+                    back_tuple.get_item(0).unwrap().extract::<String>().unwrap(),
+                    "nested"
+                );
+                let inner_item = back_tuple.get_item(1).unwrap();
+                let inner = inner_item.downcast::<PyTuple>().unwrap();
+                assert_eq!(
+                    inner.get_item(0).unwrap().extract::<String>().unwrap(),
+                    "hello"
+                );
+                assert_eq!(inner.get_item(1).unwrap().extract::<i64>().unwrap(), 42);
+                assert_eq!(inner.get_item(2).unwrap().extract::<f64>().unwrap(), 3.5);
+                assert_eq!(inner.get_item(3).unwrap().extract::<String>().unwrap(), "");
+                assert_eq!(
+                    inner.get_item(4).unwrap().extract::<String>().unwrap(),
+                    "{}"
+                );
+
+                let dims_py = PyList::new(
+                    py,
+                    [8i64.into_py_any(py).unwrap(), "B".into_py_any(py).unwrap()],
+                )
+                .unwrap();
+                let dims = dims_from_python(dims_py.as_any()).unwrap();
+                assert_eq!(dims, vec![Dim::Int(8), Dim::Other("B".to_string())]);
+
+                assert!(shape_to_python(py, &None).unwrap().is_none());
+                let shape_obj = shape_to_python(py, &Some(dims)).unwrap().unwrap();
+                let shape_list = shape_obj.bind(py).downcast::<PyList>().unwrap();
+                assert_eq!(shape_list.get_item(0).unwrap().extract::<i64>().unwrap(), 8);
+                assert_eq!(
+                    shape_list.get_item(1).unwrap().extract::<String>().unwrap(),
+                    "B"
+                );
+            });
+        }
+
+        #[test]
+        fn rust_egraph_core_methods_and_validation() {
+            with_py(|py| {
+                let mut eg = RustEGraph::new();
+                let empty_attrs = PyTuple::empty(py);
+                let shape = PyList::new(py, [2i64, 4i64]).unwrap();
+
+                let x = eg
+                    .add(
+                        "input",
+                        vec![],
+                        empty_attrs.as_any(),
+                        Some(shape.as_any()),
+                        Some("float32".to_string()),
+                        false,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .unwrap();
+
+                let c_attrs = PyTuple::new(py, ["tag"]).unwrap();
+                let c = eg
+                    .add(
+                        "const",
+                        vec![],
+                        c_attrs.as_any(),
+                        None,
+                        Some("float32".to_string()),
+                        true,
+                        Some(1.0),
+                        Some(1.0),
+                        Some(1.0),
+                        Some(false),
+                        Some("conflict_a".to_string()),
+                    )
+                    .unwrap();
+
+                let bare = eg
+                    .add(
+                        "neg",
+                        vec![x],
+                        empty_attrs.as_any(),
+                        None,
+                        None,
+                        false,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .unwrap();
+
+                assert_eq!(eg.find(x).unwrap(), x);
+                assert_eq!(eg.canonical(c).unwrap(), c);
+                assert!(eg.find(999).is_err());
+                assert!(eg.canonical(999).is_err());
+                assert!(eg.merge(999, x).is_err());
+                assert!(eg.merge(x, 999).is_err());
+
+                let merged = eg.merge(x, bare).unwrap();
+                assert_eq!(eg.find(x).unwrap(), merged);
+                eg.rebuild();
+
+                assert_eq!(eg.num_nodes(), 3);
+                assert_eq!(eg.num_classes(), 2);
+                assert_eq!(eg.class_ids().len(), 2);
+
+                let (m_shape, m_dtype, m_const, m_val, b_max, b_min, b_zero, m_conf) =
+                    eg.class_meta(py, c).unwrap();
+                assert!(m_shape.is_none());
+                assert_eq!(m_dtype.as_deref(), Some("float32"));
+                assert!(m_const);
+                assert_eq!(m_val, Some(1.0));
+                assert_eq!(b_max, Some(1.0));
+                assert_eq!(b_min, Some(1.0));
+                assert_eq!(b_zero, Some(false));
+                assert_eq!(m_conf.as_deref(), Some("conflict_a"));
+
+                let (_, _, _, _, b_max2, b_min2, b_zero2, _) = eg.class_meta(py, x).unwrap();
+                assert_eq!((b_max2, b_min2, b_zero2), (None, None, None));
+                assert!(eg.class_meta(py, 999).is_err());
+
+                let snap = eg.snapshot(py).unwrap();
+                assert_eq!(snap.len(), 2);
+
+                let nodes = eg.class_nodes(py, c).unwrap();
+                assert_eq!(nodes.len(), 1);
+                assert_eq!(nodes[0].0, "const");
+                assert!(eg.class_nodes(py, 999).is_err());
+
+                // slot_map: None when no layout/shape, Some when layout node exists.
+                let no_shape = eg
+                    .add(
+                        "opaque",
+                        vec![],
+                        empty_attrs.as_any(),
+                        None,
+                        None,
+                        false,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                assert!(eg.slot_map(py, no_shape).unwrap().is_none());
+                assert!(eg.slot_map(py, 999).is_err());
+                let sm = eg.slot_map(py, x).unwrap();
+                assert!(sm.is_some());
+                let (base_cid, sm_attrs) = sm.unwrap();
+                assert_eq!(base_cid, eg.find(x).unwrap());
+                assert_eq!(sm_attrs.len(), 4);
+            });
+        }
+
+        #[test]
+        fn rust_egraph_ematch_saturate_and_rule_names() {
+            with_py(|py| {
+                let mut eg = RustEGraph::new();
+                let empty_attrs = PyTuple::empty(py);
+                let x = eg
+                    .add(
+                        "input",
+                        vec![],
+                        empty_attrs.as_any(),
+                        None,
+                        None,
+                        false,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                let neg = eg
+                    .add(
+                        "neg",
+                        vec![x],
+                        empty_attrs.as_any(),
+                        None,
+                        None,
+                        false,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                let dneg = eg
+                    .add(
+                        "neg",
+                        vec![neg],
+                        empty_attrs.as_any(),
+                        None,
+                        None,
+                        false,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                let contig = eg
+                    .add(
+                        "contiguous",
+                        vec![x],
+                        empty_attrs.as_any(),
+                        None,
+                        None,
+                        false,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .unwrap();
+
+                let code = CString::new(
+                    "class Var:\n    def __init__(self, name): self.name = name\nclass Op:\n    def __init__(self, op, args): self.op = op; self.args = args\npat_ok = Op('neg', [Var('x')])\npat_bad = Op('neg', [object()])\npat_none = object()\n",
+                )
+                .unwrap();
+                let module = PyModule::from_code(py, &code, c"pat_mod.py", c"pat_mod").unwrap();
+                let pat_ok = module.getattr("pat_ok").unwrap();
+                let pat_bad = module.getattr("pat_bad").unwrap();
+                let pat_none = module.getattr("pat_none").unwrap();
+
+                let matches = eg.ematch(&pat_ok).unwrap();
+                assert_eq!(matches.len(), 2);
+                assert!(matches
+                    .iter()
+                    .any(|(cid, s)| *cid == neg && s.get("x") == Some(&x)));
+
+                assert!(eg.ematch(&pat_bad).unwrap().is_empty());
+                assert!(eg.ematch(&pat_none).unwrap().is_empty());
+
+                assert!(eg.ematch_rule("unknown_rule_xyz").is_err());
+                let rule_names = RustEGraph::standard_rule_names();
+                assert!(rule_names.contains(&"double_neg".to_string()));
+                let dneg_matches = eg.ematch_rule("double_neg").unwrap();
+                assert_eq!(dneg_matches.len(), 1);
+                assert_eq!(dneg_matches[0].0, dneg);
+                assert_eq!(dneg_matches[0].1.get("x"), Some(&x));
+
+                let sdpa_names = RustEGraph::sdpa_head_rule_names();
+                assert!(!sdpa_names.is_empty());
+
+                let step_fired = eg.saturate_step(py, vec!["double_neg".to_string()], 1000);
+                assert_eq!(step_fired, Some(vec!["double_neg".to_string()]));
+                assert_eq!(eg.find(dneg).unwrap(), eg.find(x).unwrap());
+
+                let fired = eg.saturate(py, vec!["redundant_contiguous".to_string()], 4, 1000);
+                assert_eq!(fired, vec!["redundant_contiguous".to_string()]);
+                assert_eq!(eg.find(contig).unwrap(), eg.find(x).unwrap());
+            });
+        }
+
+        #[test]
+        fn extract_dag_validation_and_solution() {
+            with_py(|py| {
+                // Valid 2-node island.
+                let (sel, mode, exact, total, _bound, _greedy, _exp) = extract_dag(
+                    py,
+                    2,
+                    vec![0, 1],
+                    vec![1.0, 2.0],
+                    vec![vec![], vec![0]],
+                    vec![vec![], vec![0]],
+                    vec![1],
+                    64,
+                    1000,
+                )
+                .unwrap();
+                assert_eq!(sel, vec![Some(0), Some(1)]);
+                assert!(!mode.is_empty());
+                assert!(exact);
+                assert!((total - 3.0).abs() < 1e-9);
+
+                // Mismatched lengths.
+                assert!(extract_dag(
+                    py,
+                    1,
+                    vec![0],
+                    vec![],
+                    vec![vec![]],
+                    vec![vec![]],
+                    vec![0],
+                    10,
+                    10,
+                )
+                .is_err());
+
+                // Out-of-range node class.
+                assert!(extract_dag(
+                    py,
+                    1,
+                    vec![2],
+                    vec![1.0],
+                    vec![vec![]],
+                    vec![vec![]],
+                    vec![0],
+                    10,
+                    10,
+                )
+                .is_err());
+
+                // Out-of-range child.
+                assert!(extract_dag(
+                    py,
+                    1,
+                    vec![0],
+                    vec![1.0],
+                    vec![vec![5]],
+                    vec![vec![5]],
+                    vec![0],
+                    10,
+                    10,
+                )
+                .is_err());
+
+                // Out-of-range root.
+                assert!(extract_dag(
+                    py,
+                    1,
+                    vec![0],
+                    vec![1.0],
+                    vec![vec![]],
+                    vec![vec![]],
+                    vec![3],
+                    10,
+                    10,
+                )
+                .is_err());
+            });
+        }
+
+        #[test]
+        fn price_enodes_decoders_and_fallback() {
+            with_py(|py| {
+                // Direct decoder error coverage.
+                assert!(cost_dim_from_python(py.None().bind(py)).is_err());
+                let bad_dim = PyTuple::new(py, [99i64]).unwrap();
+                assert!(cost_dim_from_python(bad_dim.as_any()).is_err());
+
+                assert!(cost_attr_from_python(py.None().bind(py)).is_err());
+                let bad_attr = PyTuple::new(py, [99i64]).unwrap();
+                assert!(cost_attr_from_python(bad_attr.as_any()).is_err());
+
+                assert!(cost_class_from_python(py.None().bind(py)).is_err());
+
+                // Build classes covering all dim tags (0=Int, 1=Symbol, 2=Mono, 3=Default)
+                // and both legacy 4-tuple and extended 6-tuple.
+                let dim_int = PyTuple::new(py, [0i64, 4i64]).unwrap();
+                let dim_sym = PyTuple::new(
+                    py,
+                    [1i64.into_py_any(py).unwrap(), "N".into_py_any(py).unwrap()],
+                )
+                .unwrap();
+                let dim_mono = PyTuple::new(
+                    py,
+                    [
+                        2i64.into_py_any(py).unwrap(),
+                        1i64.into_py_any(py).unwrap(),
+                        PyList::new(
+                            py,
+                            [PyTuple::new(
+                                py,
+                                ["B".into_py_any(py).unwrap(), 1i64.into_py_any(py).unwrap()],
+                            )
+                            .unwrap()],
+                        )
+                        .unwrap()
+                        .into_py_any(py)
+                        .unwrap(),
+                    ],
+                )
+                .unwrap();
+                let dim_def = PyTuple::new(py, [3i64]).unwrap();
+
+                // Verify direct cost_dim_from_python on all 4 tags.
+                assert!(matches!(
+                    cost_dim_from_python(dim_int.as_any()).unwrap(),
+                    CostDim::Int(4)
+                ));
+                assert!(matches!(
+                    cost_dim_from_python(dim_sym.as_any()).unwrap(),
+                    CostDim::Symbol(_)
+                ));
+                assert!(matches!(
+                    cost_dim_from_python(dim_mono.as_any()).unwrap(),
+                    CostDim::Mono { .. }
+                ));
+                assert!(matches!(
+                    cost_dim_from_python(dim_def.as_any()).unwrap(),
+                    CostDim::Default
+                ));
+
+                // Verify direct cost_attr_from_python on all 5 tags (0..=4).
+                let a0 = PyTuple::new(py, [0i64, 1i64]).unwrap();
+                let a1 = PyTuple::new(
+                    py,
+                    [1i64.into_py_any(py).unwrap(), "s".into_py_any(py).unwrap()],
+                )
+                .unwrap();
+                let a2 = PyTuple::new(
+                    py,
+                    [
+                        2i64.into_py_any(py).unwrap(),
+                        1.5f64.into_py_any(py).unwrap(),
+                    ],
+                )
+                .unwrap();
+                let a3 = PyTuple::new(
+                    py,
+                    [
+                        3i64.into_py_any(py).unwrap(),
+                        PyList::new(py, [&a0]).unwrap().into_py_any(py).unwrap(),
+                    ],
+                )
+                .unwrap();
+                let a4 = PyTuple::new(
+                    py,
+                    [
+                        4i64.into_py_any(py).unwrap(),
+                        "other".into_py_any(py).unwrap(),
+                    ],
+                )
+                .unwrap();
+                assert_eq!(cost_attr_from_python(a0.as_any()).unwrap(), Attr::Int(1));
+                assert_eq!(
+                    cost_attr_from_python(a1.as_any()).unwrap(),
+                    Attr::Str("s".to_string())
+                );
+                assert_eq!(
+                    cost_attr_from_python(a2.as_any()).unwrap(),
+                    Attr::float(1.5)
+                );
+                assert_eq!(
+                    cost_attr_from_python(a3.as_any()).unwrap(),
+                    Attr::Tuple(vec![Attr::Int(1)])
+                );
+                assert_eq!(
+                    cost_attr_from_python(a4.as_any()).unwrap(),
+                    Attr::Other("other".to_string())
+                );
+
+                // Classes: 0 is 6-tuple with concrete shape & dtype; 1 is 4-tuple with None shape/dtype.
+                let shape0 = PyList::new(py, [&dim_int, &dim_int]).unwrap();
+                let cls0 = PyTuple::new(
+                    py,
+                    [
+                        shape0.into_py_any(py).unwrap(),
+                        "float32".into_py_any(py).unwrap(),
+                        true.into_py_any(py).unwrap(),
+                        false.into_py_any(py).unwrap(),
+                        PyList::new(py, ["input"]).unwrap().into_py_any(py).unwrap(),
+                        1usize.into_py_any(py).unwrap(),
+                    ],
+                )
+                .unwrap();
+                let cls1 = PyTuple::new(
+                    py,
+                    [
+                        py.None(),
+                        py.None(),
+                        false.into_py_any(py).unwrap(),
+                        false.into_py_any(py).unwrap(),
+                    ],
+                )
+                .unwrap();
+                let classes = PyList::new(py, [&cls0, &cls1]).unwrap();
+
+                let node0 = PyTuple::new(
+                    py,
+                    [
+                        "input".into_py_any(py).unwrap(),
+                        PyList::empty(py).into_py_any(py).unwrap(),
+                        PyList::new(py, [&a0]).unwrap().into_py_any(py).unwrap(),
+                    ],
+                )
+                .unwrap();
+                let nodes = PyList::new(py, [&node0]).unwrap();
+                let bindings = PyList::new(
+                    py,
+                    [PyTuple::new(
+                        py,
+                        ["N".into_py_any(py).unwrap(), 4i64.into_py_any(py).unwrap()],
+                    )
+                    .unwrap()],
+                )
+                .unwrap();
+
+                let costs = price_enodes(
+                    py,
+                    classes.as_any(),
+                    nodes.as_any(),
+                    bindings.as_any(),
+                    1.0,
+                    0.0,
+                    0.0,
+                    Some(vec![]),
+                    Some(vec![]),
+                    Some(0.0),
+                    Some(vec![]),
+                    Some(vec![]),
+                    Some(0.0),
+                )
+                .unwrap();
+                assert_eq!(costs.len(), 1);
+
+                // Non-tuple node descriptor triggers error.
+                let bad_nodes = PyList::new(py, [py.None()]).unwrap();
+                assert!(price_enodes(
+                    py,
+                    classes.as_any(),
+                    bad_nodes.as_any(),
+                    bindings.as_any(),
+                    1.0,
+                    0.0,
+                    0.0,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .is_err());
+
+                // Arity-mismatched matmul triggers native pricing fallback prefix.
+                let fallback_node = PyTuple::new(
+                    py,
+                    [
+                        "matmul".into_py_any(py).unwrap(),
+                        PyList::new(py, [0usize]).unwrap().into_py_any(py).unwrap(),
+                        PyList::empty(py).into_py_any(py).unwrap(),
+                    ],
+                )
+                .unwrap();
+                let fallback_nodes = PyList::new(py, [&fallback_node]).unwrap();
+                let err = price_enodes(
+                    py,
+                    classes.as_any(),
+                    fallback_nodes.as_any(),
+                    bindings.as_any(),
+                    1.0,
+                    0.0,
+                    0.0,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap_err();
+                assert!(err.to_string().contains(PRICING_FALLBACK_PREFIX));
+            });
+        }
+
+        #[test]
+        fn pymodule_registers_expected_symbols() {
+            with_py(|py| {
+                let module = PyModule::new(py, "_egraph_rs").unwrap();
+                _egraph_rs(&module).unwrap();
+                assert!(module.hasattr("RustEGraph").unwrap());
+                assert!(module.hasattr("extract_dag").unwrap());
+                assert!(module.hasattr("price_enodes").unwrap());
+                assert_eq!(
+                    module
+                        .getattr("__version__")
+                        .unwrap()
+                        .extract::<String>()
+                        .unwrap(),
+                    env!("CARGO_PKG_VERSION")
+                );
+            });
+        }
+    }
 }
