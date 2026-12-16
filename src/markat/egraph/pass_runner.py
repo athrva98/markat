@@ -12,9 +12,13 @@ import operator
 from collections.abc import Callable, Iterable
 from typing import Any
 
+import os
 import torch
+import os
 import torch.fx as fx
+import os
 import torch.nn as nn
+import os
 import torch.nn.functional as F
 
 from markat.backends.profiles import TargetBackendProfile, resolve_profile
@@ -30,7 +34,7 @@ from markat.cost_model import (
     bindings_from_bounds,
     extract_node_shape_dtype,
 )
-from markat.egraph._rs_bridge import EGraphEngine, make_egraph, standard_rule_names
+from markat.egraph._rs_bridge import EGraphEngine, make_egraph, sdpa_head_rule_names, standard_rule_names
 from markat.egraph.core import ClassMeta, ENode
 from markat.egraph.slots import (
     PLAIN_SLICE,
@@ -427,7 +431,8 @@ def _sdpa_spelling(
     if not isinstance(is_causal, bool):
         return None
     enable_gqa = node.kwargs.get("enable_gqa", False)
-    if not isinstance(enable_gqa, bool) or enable_gqa:
+    allow_gqa = os.environ.get("MARKAT_SDPA_HEAD_RESTRUCTURE", "").strip().lower() in {"1", "true", "yes", "on"}
+    if not isinstance(enable_gqa, bool) or (enable_gqa and not allow_gqa):
         return None
     scale_value = node.kwargs.get("scale", None)
     if scale_value is None:
@@ -547,6 +552,18 @@ def _sdpa_expected_shape(
     if is_causal and q_shape[-2] != k_shape[-2]:
         return None
     batch = _broadcast_batch_extents([q_shape[:-2], k_shape[:-2], v_shape[:-2]])
+    if batch is None:
+        if (
+            len(q_shape) >= 3
+            and len(k_shape) == len(q_shape)
+            and len(v_shape) == len(q_shape)
+            and k_shape[-3] == v_shape[-3]
+            and k_shape[-3] > 0
+            and q_shape[-3] % k_shape[-3] == 0
+        ):
+            prefix = _broadcast_batch_extents([q_shape[:-3], k_shape[:-3], v_shape[:-3]])
+            if prefix is not None:
+                batch = prefix + (q_shape[-3],)
     if batch is None:
         return None
     output = batch + (q_shape[-2], v_shape[-1])
@@ -1809,6 +1826,20 @@ def _emitted_dtype(
                 if attrs and attrs[1]:
                     sdpa_kwargs["scale"] = attrs[2]
                 result = F.scaled_dot_product_attention(*args, **sdpa_kwargs)
+            elif enode.op == "sdpa_bshd":
+                sdpa_kwargs = {
+                    "dropout_p": 0.0,
+                    "is_causal": bool(attrs[0]) if attrs else False,
+                }
+                if attrs and attrs[1]:
+                    sdpa_kwargs["scale"] = attrs[2]
+                q_bh = args[0].transpose(1, 2)
+                k_bh = args[1].transpose(1, 2)
+                v_bh = args[2].transpose(1, 2)
+                if q_bh.shape[1] != k_bh.shape[1]:
+                    sdpa_kwargs["enable_gqa"] = True
+                rest = (args[3],) if len(args) > 3 else ()
+                result = F.scaled_dot_product_attention(q_bh, k_bh, v_bh, *rest, **sdpa_kwargs).transpose(1, 2)
             elif enode.op == "layer_norm":
                 result = torch.ops.aten.layer_norm.default(
                     args[0],
@@ -2066,6 +2097,34 @@ def _make_enode_cost_fn(
                 scores = float(batch_n * q_shape[-2] * k_shape[-2])
                 flops = scores * (2.0 * q_shape[-1] + 5.0 + 2.0 * v_shape[-1])
                 out_shape = (batch or ()) + (q_shape[-2], v_shape[-1])
+                mem_bytes = (
+                    float(
+                        sum(
+                            _numel_from_shape(shape, bindings=resolved)
+                            for shape in arg_shapes
+                        )
+                        + _numel_from_shape(out_shape, bindings=resolved)
+                    )
+                    * dt_bytes
+                )
+            else:
+                flops = 0.0
+                mem_bytes = 0.0
+        elif enode.op == "sdpa_bshd":
+            q_shape, k_shape, v_shape = arg_shapes[0], arg_shapes[1], arg_shapes[2]
+            if (
+                len(q_shape) == 4
+                and len(k_shape) == 4
+                and len(v_shape) == 4
+                and all(
+                    isinstance(dim, int) and not isinstance(dim, bool)
+                    for shape in (q_shape, k_shape, v_shape)
+                    for dim in shape
+                )
+            ):
+                scores = float(q_shape[0] * q_shape[2] * q_shape[1] * k_shape[1])
+                flops = scores * (2.0 * q_shape[3] + 5.0 + 2.0 * v_shape[3])
+                out_shape = (q_shape[0], q_shape[1], q_shape[2], v_shape[3])
                 mem_bytes = (
                     float(
                         sum(
@@ -4103,6 +4162,8 @@ def run_egraph_simplification(
     # filter. Equality with the old object list (order included) is pinned
     # by the bridge tests and the Rust golden signatures.
     rules = standard_rule_names()
+    if os.environ.get("MARKAT_SDPA_HEAD_RESTRUCTURE", "").strip().lower() in {"1", "true", "yes", "on"}:
+        rules.extend(sdpa_head_rule_names())
     cost_model = RooflineCostModel(hardware)
     # MKT-1382: extraction prices epilogue/reformat edge terms from the
     # target profile's declarations (generic ORT CPU when none is given).
@@ -4389,6 +4450,31 @@ def run_egraph_simplification(
                         tuple(child_vals),
                         sdpa_kwargs,
                     )
+                elif enode.op == "sdpa_bshd":
+                    sdpa_kwargs = {
+                        "dropout_p": 0.0,
+                        "is_causal": bool(enode.attrs[0]),
+                    }
+                    if enode.attrs[1]:
+                        sdpa_kwargs["scale"] = enode.attrs[2]
+                    q_meta = eg_i.classes[eg_i.find(enode.args[0])].meta
+                    k_meta = eg_i.classes[eg_i.find(enode.args[1])].meta
+                    if q_meta.shape and k_meta.shape and len(q_meta.shape) == 4 and len(k_meta.shape) == 4 and q_meta.shape[2] != k_meta.shape[2]:
+                        sdpa_kwargs["enable_gqa"] = True
+                    q_t = gm.graph.call_function(torch.transpose, (child_vals[0], 1, 2))
+                    with gm.graph.inserting_after(q_t):
+                        k_t = gm.graph.call_function(torch.transpose, (child_vals[1], 1, 2))
+                    with gm.graph.inserting_after(k_t):
+                        v_t = gm.graph.call_function(torch.transpose, (child_vals[2], 1, 2))
+                    sdpa_args = (q_t, k_t, v_t) + ((child_vals[3],) if len(child_vals) > 3 else ())
+                    with gm.graph.inserting_after(v_t):
+                        sdpa_out = gm.graph.call_function(
+                            F.scaled_dot_product_attention,
+                            sdpa_args,
+                            sdpa_kwargs,
+                        )
+                    with gm.graph.inserting_after(sdpa_out):
+                        fx_n = gm.graph.call_function(torch.transpose, (sdpa_out, 1, 2))
                 elif enode.op == "layer_norm":
                     # MKT-1379: canonical emission is the ATen default
                     # overload over the canonical attrs (both spellings

@@ -774,6 +774,29 @@ fn price_one(node: &CostNode, classes: &[CostClass], ctx: &CostContext) -> Resul
                 mem_bytes = 0.0;
             }
         }
+        "sdpa_bshd" => {
+            let q_shape = shape_at(0)?.clone();
+            let k_shape = shape_at(1)?.clone();
+            let v_shape = shape_at(2)?.clone();
+            if q_shape.len() == 4 && k_shape.len() == 4 && v_shape.len() == 4 {
+                let batch_n = i128::from(q_shape[0])
+                    .checked_mul(i128::from(q_shape[2]))
+                    .ok_or_else(|| "sdpa_bshd batch overflow".to_string())?;
+                let scores = batch_n
+                    .checked_mul(i128::from(q_shape[1]))
+                    .and_then(|value| value.checked_mul(i128::from(k_shape[1])))
+                    .ok_or_else(|| "sdpa_bshd scores overflow".to_string())?;
+                flops = scores as f64 * (2.0 * q_shape[3] as f64 + 5.0 + 2.0 * v_shape[3] as f64);
+                let out_shape = vec![q_shape[0], q_shape[1], q_shape[2], v_shape[3]];
+                let total = sum_numel(&arg_shapes)?
+                    .checked_add(numel(&out_shape)?)
+                    .ok_or_else(|| "sdpa_bshd traffic overflow".to_string())?;
+                mem_bytes = total as f64 * dt;
+            } else {
+                flops = 0.0;
+                mem_bytes = 0.0;
+            }
+        }
         "layer_norm" => {
             let out_n = numel(shape_at(0)?)?;
             flops = 5.0 * out_n as f64;
