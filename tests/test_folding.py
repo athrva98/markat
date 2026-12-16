@@ -786,6 +786,45 @@ def test_collapse_parallel_conv2d_rejects_mismatched_branches() -> None:
     gm = fx.symbolic_trace(_MismatchStride().eval())
     assert fold_affine_norms(gm) == []
 
+    # Reject string padding ("same"), misaligned dilated padding, and non-eval/no-stats BN.
+    class _GuardCases(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.c_same = nn.Conv2d(8, 8, 3, padding="same")
+            self.c_valid = nn.Conv2d(8, 8, 3, padding=1)
+            self.c_d5 = nn.Conv2d(8, 8, 5, padding=4, dilation=2)
+            self.c_d3_bad = nn.Conv2d(8, 8, 3, padding=3, dilation=2)
+            self.c_p = nn.Conv2d(8, 8, 3, padding=1)
+            self.bn_nostats = nn.BatchNorm2d(8, track_running_stats=False)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            a = self.c_same(x) + self.c_valid(x)
+            b = self.c_d5(x) + self.c_d3_bad(x)
+            c = self.c_p(x) + self.bn_nostats(x)
+            return a + b + c
+
+    gm_guards = fx.symbolic_trace(_GuardCases().eval())
+    assert fold_affine_norms(gm_guards) == []
+
+    # Valid dilated collapse: 5x5 d=2 pad=4 + 3x3 d=2 pad=2 -> exact parity.
+    class _DilatedValid(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.c5 = nn.Conv2d(4, 4, 5, padding=4, dilation=2)
+            self.c3 = nn.Conv2d(4, 4, 3, padding=2, dilation=2)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.c5(x) + self.c3(x)
+
+    x_dil = torch.randn(1, 4, 8, 8)
+    gm_dil = fx.symbolic_trace(_DilatedValid().eval())
+    with torch.no_grad():
+        ref_dil = gm_dil(x_dil)
+    events_dil = fold_affine_norms(gm_dil)
+    assert [e.rule_name for e in events_dil] == ["parallel_conv2d_collapse"]
+    with torch.no_grad():
+        assert torch.allclose(gm_dil(x_dil), ref_dil, atol=1e-5)
+
 
 def test_fold_per_channel_scale_layerscale() -> None:
     torch.manual_seed(203)

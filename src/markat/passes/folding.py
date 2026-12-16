@@ -638,13 +638,17 @@ def _collapse_parallel_conv2d(
             if not isinstance(shared_in, fx.Node):
                 continue
 
+            if not isinstance(prim_mod.padding, tuple):
+                continue
             kh_p, kw_p = prim_mod.kernel_size
-            pad_h_p, pad_w_p = prim_mod.padding if isinstance(prim_mod.padding, tuple) else (0, 0)
+            pad_h_p, pad_w_p = prim_mod.padding
             w_p = prim_mod.weight.detach()
             b_p = prim_mod.bias.detach() if prim_mod.bias is not None else None
 
             if sec_mod is not None:
                 if len(sec_node.args) != 1 or sec_node.args[0] is not shared_in:
+                    continue
+                if not isinstance(sec_mod.padding, tuple):
                     continue
                 if (
                     prim_mod.in_channels != sec_mod.in_channels
@@ -655,14 +659,14 @@ def _collapse_parallel_conv2d(
                 ):
                     continue
                 kh_s, kw_s = sec_mod.kernel_size
-                pad_h_s, pad_w_s = sec_mod.padding if isinstance(sec_mod.padding, tuple) else (0, 0)
+                pad_h_s, pad_w_s = sec_mod.padding
                 if (
                     kh_s > kh_p
                     or kw_s > kw_p
                     or (kh_p - kh_s) % 2 != 0
                     or (kw_p - kw_s) % 2 != 0
-                    or pad_h_p - pad_h_s != (kh_p - kh_s) // 2
-                    or pad_w_p - pad_w_s != (kw_p - kw_s) // 2
+                    or pad_h_p - pad_h_s != prim_mod.dilation[0] * ((kh_p - kh_s) // 2)
+                    or pad_w_p - pad_w_s != prim_mod.dilation[1] * ((kw_p - kw_s) // 2)
                 ):
                     continue
                 w_s = sec_mod.weight.detach()
@@ -696,6 +700,13 @@ def _collapse_parallel_conv2d(
                 ):
                     bn_mod = modules[str(sec_node.target)]
                     assert isinstance(bn_mod, nn.BatchNorm2d)
+                    if (
+                        bn_mod.training
+                        or bn_mod.running_mean is None
+                        or bn_mod.running_var is None
+                        or bn_mod.num_features != prim_mod.out_channels
+                    ):
+                        continue
                     if bn_mod.weight is not None and (
                         bn_mod.weight.dtype != w_p.dtype or bn_mod.weight.device != w_p.device
                     ):
