@@ -3564,3 +3564,50 @@ def test_vectorize_ignores_single_stream_multilayer_transformer() -> None:
         assert vectorize_isomorphic_streams(gm) == []
 
 
+def test_zipper_and_stream_arg_boundary_cases() -> None:
+    from markat.robotics.multistream import (
+        _batch_equivariant_op_valid,
+        _classify_group_args,
+        _is_zipper_layout_node,
+        _pack_stream_column,
+    )
+
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    y = graph.placeholder("y")
+    t_bad = graph.call_method("transpose", (x,))
+    p_short = graph.call_method("permute", (x,))
+    p_rank = graph.call_method("permute", (x, (0, 1)))
+    m_all = graph.call_method("mean", (x,))
+    r1 = graph.call_method("reshape", (x, (2, 4)))
+    r2 = graph.call_method("reshape", (x, (2, 4)))
+    r3 = graph.call_method("reshape", (y, (2, 4)))
+    a1 = graph.call_function(torch.add, (x, 1.0))
+    a2 = graph.call_function(torch.add, (y, 2.0))
+    graph.output((t_bad, p_short, p_rank, m_all, r1, r2, r3, a1, a2))
+    gm = fx.GraphModule(nn.Module(), graph)
+    x.meta["markat_shape"] = (2, 2, 2)
+    x.meta["markat_dtype"] = torch.float32
+    y.meta["markat_shape"] = (2, 2, 2)
+    y.meta["markat_dtype"] = torch.float32
+
+    assert _is_zipper_layout_node(x) is False
+    assert _batch_equivariant_op_valid(t_bad, (2, 2, 2), (2, 2, 2)) is False
+    assert _batch_equivariant_op_valid(p_short, (2, 2, 2), (2, 2, 2)) is False
+    assert _batch_equivariant_op_valid(p_rank, (2, 2, 2), (2, 2, 2)) is False
+    assert _batch_equivariant_op_valid(m_all, (2, 2, 2), (1,)) is False
+    assert _classify_group_args([r1, r2], 2) is None
+    assert _classify_group_args([a1, a2], 2) is None
+
+    x.meta["markat_shape"] = (2,)
+    assert _classify_group_args([r1, r3], 2) is None
+
+    x.meta["markat_shape"] = (2, 4)
+    y.meta["markat_shape"] = (2, 4)
+    cache: dict[tuple[fx.Node, ...], fx.Node] = {}
+    packed_first = _pack_stream_column(gm, (x, y), (2, 4), torch.float32, 2, 2, cache)
+    packed_second = _pack_stream_column(gm, (x, y), (2, 4), torch.float32, 2, 2, cache)
+    assert packed_first is packed_second
+
+
+
