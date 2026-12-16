@@ -1946,6 +1946,24 @@ _BUNDLE_ROLLOUT_GUARDRAIL_LADDER: tuple[tuple[float | None, float | None], ...] 
 )
 
 
+def _budget_split_delta_db(base: SimplificationConfig, error_graph_count: int) -> float:
+    """Energy-additive per-graph floor uplift ``10 * log10(G)`` (MKT-1372).
+
+    When ``G >= 2`` hoisted subgraphs can each contribute quantization error
+    to the combined rollout, splitting the noise-energy budget evenly across
+    all ``G`` graphs raises each subgraph's SQNR floor by ``10 * log10(G)`` dB
+    (and tightens ``max_relative_l2_error`` by ``1 / sqrt(G)``). Returns
+    ``0.0`` when quantization is disabled, ``G <= 1``, or ``min_sqnr_db`` is
+    non-positive / non-finite.
+    """
+    if not base.quantization.enabled or error_graph_count <= 1:
+        return 0.0
+    floor_db = base.quantization.min_sqnr_db
+    if not math.isfinite(floor_db) or floor_db <= 0.0:
+        return 0.0
+    return 10.0 * math.log10(float(error_graph_count))
+
+
 def _bundle_rung_config(
     base: SimplificationConfig, delta_db: float | None
 ) -> SimplificationConfig:
@@ -1968,9 +1986,13 @@ def _bundle_rung_config(
         return base
     copied = copy.deepcopy(base)
     copied.quantization.min_sqnr_db = base.quantization.min_sqnr_db + delta_db
-    copied.quantization.max_relative_l2_error = (
-        base.quantization.max_relative_l2_error * (10.0 ** (-delta_db / 20.0))
-    )
+    if (
+        math.isfinite(base.quantization.max_relative_l2_error)
+        and base.quantization.max_relative_l2_error > 0.0
+    ):
+        copied.quantization.max_relative_l2_error = (
+            base.quantization.max_relative_l2_error * (10.0 ** (-delta_db / 20.0))
+        )
     return copied
 
 
@@ -2410,6 +2432,11 @@ def hoist_loop_invariant_conditioning(
     ladder = (
         _BUNDLE_ROLLOUT_GUARDRAIL_LADDER if guardrail_applicable else ((0.0, 0.0),)
     )
+    # MKT-1372: energy-additive budget split across G error-contributing
+    # subgraphs in planner pricing only (preserving scene -> step order,
+    # no rollout evaluation in planner).
+    split_delta_db = _budget_split_delta_db(cfg, bundle_error_graphs)
+    base_rung_cfg = _bundle_rung_config(cfg, split_delta_db)
 
     rollout_fid: FidelityMetrics | None = None
     fidelity_rollout_forwards = 0
@@ -2425,8 +2452,8 @@ def hoist_loop_invariant_conditioning(
     rung_idx = 0
     while rung_idx < len(ladder):
         scene_delta, step_delta = ladder[rung_idx]
-        scene_cfg = _bundle_rung_config(cfg, scene_delta)
-        step_cfg = _bundle_rung_config(cfg, step_delta)
+        scene_cfg = _bundle_rung_config(base_rung_cfg, scene_delta)
+        step_cfg = _bundle_rung_config(base_rung_cfg, step_delta)
         (
             opt_scene_gm,
             opt_step_gm,
