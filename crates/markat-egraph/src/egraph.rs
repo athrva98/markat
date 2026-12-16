@@ -483,11 +483,18 @@ impl EGraph {
 
     /// Metadata of the representative class for `id`.
     pub fn meta(&mut self, id: usize) -> &ClassMeta {
+        static EMPTY_META: ClassMeta = ClassMeta {
+            shape: None,
+            dtype: None,
+            is_const: false,
+            scalar_val: None,
+            const_bounds: None,
+            conflict: None,
+        };
         let root = self.find(id);
-        &self.classes[root]
+        self.classes[root]
             .as_ref()
-            .expect("representative class must exist")
-            .meta
+            .map_or(&EMPTY_META, |cls| &cls.meta)
     }
 
     /// Insert an e-node with eager intern-time simplification enabled for this call.
@@ -842,9 +849,6 @@ impl EGraph {
             None => return r1,
         };
         let epoch = self.epoch;
-        let ec1 = self.classes[r1]
-            .as_mut()
-            .expect("representative class must exist");
         for node in &ec2.nodes {
             if let Some(set) = self.op_index.get_mut(&node.op) {
                 set.insert(r1);
@@ -854,10 +858,12 @@ impl EGraph {
                 self.op_index.insert(node.op.clone(), set);
             }
         }
-        ec1.nodes.extend(ec2.nodes);
-        ec1.max_epoch = ec1.max_epoch.max(epoch);
-        ec1.parents.append(&mut ec2.parents);
-        ec1.meta.merge_from(&ec2.meta);
+        if let Some(ec1) = self.classes[r1].as_mut() {
+            ec1.nodes.extend(ec2.nodes);
+            ec1.max_epoch = ec1.max_epoch.max(epoch);
+            ec1.parents.append(&mut ec2.parents);
+            ec1.meta.merge_from(&ec2.meta);
+        }
         self.worklist.push(r1);
         r1
     }

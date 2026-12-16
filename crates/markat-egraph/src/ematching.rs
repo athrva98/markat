@@ -141,13 +141,11 @@ pub fn ematch_delta(
                         .map(|c| c.parents.len())
                         .unwrap_or(0);
                     for i in 0..len {
-                        let (is_match_op, p_cid) = {
-                            let cls = eg.classes[root].as_ref().unwrap();
+                        if let Some(cls) = eg.classes[root].as_ref() {
                             let (ref p_node, p_cid) = cls.parents[i];
-                            (!is_last || p_node.op == root_op, p_cid)
-                        };
-                        if is_match_op {
-                            next_frontier.insert(eg.uf.find(p_cid));
+                            if !is_last || p_node.op == root_op {
+                                next_frontier.insert(eg.uf.find(p_cid));
+                            }
                         }
                     }
                 }
