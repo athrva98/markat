@@ -96,6 +96,8 @@ _SHRINKING_RULES = frozenset(
         "reshape_identity",
         "concat_matmul_split",
         "matmul_concat_fuse",
+        "ortho_mul_cancel",
+        "ortho_mul_sdpa",
     }
 )
 
@@ -126,6 +128,12 @@ _BRIDGE_RULES = frozenset(
         "sdpa_permute_batch",
         "layer_norm_reshape_outer",
         "sdpa_reshape_batch",
+        "ortho_mul_add",
+        "ortho_mul_rms_norm",
+        "ortho_mul_conv2d",
+        "ortho_mul_matmul",
+        "sdpa_head_split_transpose",
+        "sdpa_head_split_permute",
     }
 )
 

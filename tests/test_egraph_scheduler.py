@@ -57,9 +57,21 @@ def test_classification_covers_every_standard_rule_exactly_once() -> None:
     assert classify_rule("concat_matmul_fuse") is RuleClass.EXPANSIVE
     assert classify_rule("concat_matmul_split") is RuleClass.SHRINKING
     assert classify_rule("matmul_concat_fuse") is RuleClass.SHRINKING
+    # MKT-1387 ortho rewrites, by behavior: cancel and sdpa-boundary drop
+    # collapse orthos away (Shrinking); add/rms_norm/conv2d/matmul are
+    # pushdown/form changes (Bridge). MKT-1405 head-split folds are Bridge
+    # form changes, like the sdpa batch rules.
+    assert classify_rule("ortho_mul_cancel") is RuleClass.SHRINKING
+    assert classify_rule("ortho_mul_sdpa") is RuleClass.SHRINKING
+    assert classify_rule("ortho_mul_add") is RuleClass.BRIDGE
+    assert classify_rule("ortho_mul_rms_norm") is RuleClass.BRIDGE
+    assert classify_rule("ortho_mul_conv2d") is RuleClass.BRIDGE
+    assert classify_rule("ortho_mul_matmul") is RuleClass.BRIDGE
+    assert classify_rule("sdpa_head_split_transpose") is RuleClass.BRIDGE
+    assert classify_rule("sdpa_head_split_permute") is RuleClass.BRIDGE
     if HAVE_RS:
         names = _rs_bridge.standard_rule_names()
-        assert len(names) == 70
+        assert len(names) == 76
         classes = {name: classify_rule(name) for name in names}
         assert set(classes.values()) == set(RuleClass)
         expansive = {n for n, c in classes.items() if c is RuleClass.EXPANSIVE}
@@ -78,8 +90,8 @@ def test_classification_covers_every_standard_rule_exactly_once() -> None:
             for rule_class in RuleClass
         }
         assert counts == {
-            RuleClass.SHRINKING: 32,
-            RuleClass.BRIDGE: 30,
+            RuleClass.SHRINKING: 34,
+            RuleClass.BRIDGE: 34,
             RuleClass.EXPANSIVE: 8,
         }
 

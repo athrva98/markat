@@ -90,7 +90,9 @@ pub fn classify_rule(name: &str) -> RuleClass {
         | "reshape_collapse"
         | "reshape_identity"
         | "concat_matmul_split"
-        | "matmul_concat_fuse" => RuleClass::Shrinking,
+        | "matmul_concat_fuse"
+        | "ortho_mul_cancel"
+        | "ortho_mul_sdpa" => RuleClass::Shrinking,
         "matmul_assoc_right"
         | "matmul_assoc_left"
         | "affine_matmul_collapse"
@@ -110,7 +112,13 @@ pub fn classify_rule(name: &str) -> RuleClass {
         | "layer_norm_permute_outer"
         | "sdpa_permute_batch"
         | "layer_norm_reshape_outer"
-        | "sdpa_reshape_batch" => RuleClass::Bridge,
+        | "sdpa_reshape_batch"
+        | "ortho_mul_add"
+        | "ortho_mul_rms_norm"
+        | "ortho_mul_conv2d"
+        | "ortho_mul_matmul"
+        | "sdpa_head_split_transpose"
+        | "sdpa_head_split_permute" => RuleClass::Bridge,
         _ => match name.strip_prefix("layout_canonical_") {
             Some(op) if LAYOUT_CANONICAL_OPS.contains(&op) => RuleClass::Shrinking,
             _ => RuleClass::Bridge,

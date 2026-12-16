@@ -8345,6 +8345,17 @@ fn scheduler_classification_partitions_standard_rules() {
     assert_eq!(classify_rule("concat_matmul_fuse"), RuleClass::Expansive);
     assert_eq!(classify_rule("concat_matmul_split"), RuleClass::Shrinking);
     assert_eq!(classify_rule("matmul_concat_fuse"), RuleClass::Shrinking);
+    assert_eq!(classify_rule("ortho_mul_cancel"), RuleClass::Shrinking);
+    assert_eq!(classify_rule("ortho_mul_sdpa"), RuleClass::Shrinking);
+    assert_eq!(classify_rule("ortho_mul_add"), RuleClass::Bridge);
+    assert_eq!(classify_rule("ortho_mul_rms_norm"), RuleClass::Bridge);
+    assert_eq!(classify_rule("ortho_mul_conv2d"), RuleClass::Bridge);
+    assert_eq!(classify_rule("ortho_mul_matmul"), RuleClass::Bridge);
+    assert_eq!(
+        classify_rule("sdpa_head_split_transpose"),
+        RuleClass::Bridge
+    );
+    assert_eq!(classify_rule("sdpa_head_split_permute"), RuleClass::Bridge);
     assert_eq!(classify_rule("double_neg"), RuleClass::Shrinking);
     assert_eq!(
         classify_rule("layout_canonical_reshape"),

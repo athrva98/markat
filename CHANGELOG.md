@@ -32,7 +32,10 @@ All notable changes to Markat are documented here. This project follows
   The SmolVLA step golden is recaptured for the raised cap: the one
   2,310-node island that previously truncated at 2,500 mid-saturation now
   fixpoints (step nodes 1919 -> 1903, Unsqueeze 48 -> 32; scene unchanged),
-  with SQNR/checker/ScatterND parity identical to main.
+  with SQNR/checker/ScatterND parity identical to main. Rules added by
+  later merges are classified by rewrite as they land (`ortho_mul_cancel` /
+  `ortho_mul_sdpa` Shrinking; the other ortho pushdowns and the
+  `sdpa_head_split_*` folds Bridge -- 76 rules: 34/34/8).
 - MKT-1384 (GH#334): semi-naive delta e-matching (`ematch_delta` with per-class
   epoch tracking and upward parent propagation in `crates/markat-egraph`),
   opt-in `aegraph`-style eager intern-time simplification (`EGraph::add_eager` /
