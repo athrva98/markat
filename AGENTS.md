@@ -212,7 +212,7 @@ not after review.
 An automated agent may squash-merge a PR autonomously once **ALL** of the following hold simultaneously:
 
 1. **Zero HALT conditions** (Section 0) are triggered.
-2. **All required CI checks** (`ubuntu-latest Py3.10`, `ubuntu-latest Py3.12`, `windows-latest Py3.12`, `policy`, plus `cargo` / `wheels` / `governance-guard` when triggered) have status `SUCCESS`. Skipped, cancelled, neutral, or pending checks are NOT passes.
+2. **All required CI checks** (`ubuntu-latest Py3.10`, `ubuntu-latest Py3.12`, `windows-latest Py3.12`, `policy`, plus `cargo` / `wheels` / `governance-guard` when triggered) have status `SUCCESS`. Every `wheels` matrix check (including `wheels (macos-arm64)`, `wheels (linux-aarch64)`, `wheels (linux-x86_64)`, and `wheels (windows-x86_64)`) is merge-blocking — a failing `wheels` check blocks merge. Skipped, cancelled, neutral, or pending checks are NOT passes.
 3. **Branch coverage** is greater than or equal to both `origin/main` and `95.0%`.
 4. **Patch coverage** is greater than or equal to `95.0%` on changed executable lines.
 5. **PR Body Schema** (Section 4) is complete with raw, unedited command outputs.
