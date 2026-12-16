@@ -85,6 +85,13 @@ _ATEN_BATCH_NORM_DEFAULT = _aten_overload("batch_norm", "default")
 _ATEN_INSTANCE_NORM_DEFAULT = _aten_overload("instance_norm", "default")
 _ATEN_MAX_POOL2D_DEFAULT = _aten_overload("max_pool2d", "default")
 _ATEN_ADDMM_DEFAULT = _aten_overload("addmm", "default")
+_ATEN_TRANSPOSE_INT = _aten_overload("transpose", "int")
+_ATEN_PERMUTE_DEFAULT = _aten_overload("permute", "default")
+_ATEN_VIEW_DEFAULT = _aten_overload("view", "default")
+_ATEN_RESHAPE_DEFAULT = _aten_overload("reshape", "default")
+_ATEN_CONTIGUOUS_DEFAULT = _aten_overload("contiguous", "default")
+_ATEN_SDPA_DEFAULT = _aten_overload("scaled_dot_product_attention", "default")
+_ATEN_MEAN_DIM = _aten_overload("mean", "dim")
 
 # ATen stage overloads whose batch-equivariance the existing guards cover:
 # the call_module whitelist mapped onto its decomposed forms (conv /
@@ -130,6 +137,19 @@ _ATEN_BATCH_EQUIVARIANT_FUNCTIONS = {
             ("upsample_linear1d", "vec"),
             ("upsample_trilinear3d", "default"),
             ("upsample_trilinear3d", "vec"),
+            ("scaled_dot_product_attention", "default"),
+            ("add", "Tensor"),
+            ("sub", "Tensor"),
+            ("mul", "Tensor"),
+            ("div", "Tensor"),
+            ("mean", "dim"),
+            ("bmm", "default"),
+            ("matmul", "default"),
+            ("transpose", "int"),
+            ("permute", "default"),
+            ("view", "default"),
+            ("reshape", "default"),
+            ("contiguous", "default"),
         )
     )
     if op is not None
@@ -219,6 +239,62 @@ _BATCH_EQUIVARIANT_FUNCTIONS = {
     torch.tanh,
     torch.flatten,
     F.interpolate,
+    F.conv2d,
+    torch.conv2d,
+    F.linear,
+    F.layer_norm,
+    torch.layer_norm,
+    F.group_norm,
+    torch.group_norm,
+    F.scaled_dot_product_attention,
+    operator.add,
+    torch.add,
+    operator.sub,
+    torch.sub,
+    operator.mul,
+    torch.mul,
+    operator.truediv,
+    torch.div,
+    torch.bmm,
+    torch.matmul,
+    operator.matmul,
+    torch.mean,
+    torch.transpose,
+    torch.permute,
+    torch.reshape,
+}
+
+_ZIPPER_BATCH_EQUIVARIANT_METHODS = {
+    "flatten",
+    "transpose",
+    "permute",
+    "reshape",
+    "view",
+    "contiguous",
+    "mean",
+}
+
+_ZIPPER_LAYOUT_FUNCTIONS = {
+    op
+    for op in (
+        torch.transpose,
+        torch.permute,
+        torch.reshape,
+        _ATEN_TRANSPOSE_INT,
+        _ATEN_PERMUTE_DEFAULT,
+        _ATEN_VIEW_DEFAULT,
+        _ATEN_RESHAPE_DEFAULT,
+        _ATEN_CONTIGUOUS_DEFAULT,
+    )
+    if op is not None
+}
+
+_ZIPPER_LAYOUT_METHODS = {
+    "transpose",
+    "permute",
+    "reshape",
+    "view",
+    "contiguous",
 }
 
 _RNG_MODULES = (
@@ -1366,7 +1442,7 @@ def _near_miss_stream_reasons(
                 or rep.target in _ATEN_BATCH_EQUIVARIANT_FUNCTIONS
             ):
                 continue
-            if rep.op == "call_method" and rep.target == "flatten":
+            if rep.op == "call_method" and rep.target in _ZIPPER_BATCH_EQUIVARIANT_METHODS:
                 continue
 
         if label in _LAYOUT_OPS:
@@ -1637,6 +1713,315 @@ def multistream_has_candidates(index: OpTypeIndex) -> bool:
     return index.max_str_target_bucket >= 2
 
 
+def _normalize_dim(dim: Any, rank: int) -> int | None:
+    """Normalize an integer dim against ``rank``, or return ``None``."""
+    if not _is_plain_int(dim):
+        return None
+    d = int(dim)
+    if d < 0:
+        d += rank
+    return d if 0 <= d < rank else None
+
+
+def _is_reshape_or_view_node(node: fx.Node) -> bool:
+    """True for reshape/view ops whose batch dim can be scaled by stream count."""
+    if node.op == "call_method":
+        return node.target in ("reshape", "view")
+    if node.op == "call_function":
+        return (
+            node.target is torch.reshape
+            or (_ATEN_RESHAPE_DEFAULT is not None and node.target is _ATEN_RESHAPE_DEFAULT)
+            or (_ATEN_VIEW_DEFAULT is not None and node.target is _ATEN_VIEW_DEFAULT)
+        )
+    return False
+
+
+def _is_zipper_layout_node(node: fx.Node) -> bool:
+    """True for layout-only ops gated on having a repeated compute stage."""
+    if node.op == "call_method":
+        return str(node.target) in _ZIPPER_LAYOUT_METHODS
+    if node.op == "call_function":
+        return node.target in _ZIPPER_LAYOUT_FUNCTIONS
+    return False
+
+
+def _is_split_or_chunk_getitem(node: fx.Node) -> tuple[fx.Node, int, Any] | None:
+    """Return ``(src, index, dim)`` if ``node`` indexes a ``split``/``chunk``."""
+    if (
+        node.op == "call_function"
+        and node.target is operator.getitem
+        and len(node.args) == 2
+        and isinstance(node.args[0], fx.Node)
+        and _is_plain_int(node.args[1])
+    ):
+        src = node.args[0]
+        if src.op == "call_function" and (
+            src.target is torch.split
+            or src.target is torch.chunk
+            or _target_op_name(src.target) in ("split", "split_with_sizes", "chunk")
+        ):
+            dim = src.args[2] if len(src.args) >= 3 else src.kwargs.get("dim", 0)
+            return src, int(node.args[1]), dim
+    return None
+
+
+def _is_unbind_getitem(node: fx.Node) -> tuple[fx.Node, int] | None:
+    """Return ``(unbind_node, index)`` if ``node`` indexes an ``unbind``."""
+    if (
+        node.op == "call_function"
+        and node.target is operator.getitem
+        and len(node.args) == 2
+        and isinstance(node.args[0], fx.Node)
+        and _is_plain_int(node.args[1])
+    ):
+        src = node.args[0]
+        if (src.op == "call_function" and _target_op_name(src.target) == "unbind") or (
+            src.op == "call_method" and src.target == "unbind"
+        ):
+            return src, int(node.args[1])
+    return None
+
+
+def _split0_slot_origins(
+    split_node: fx.Node, origin: dict[fx.Node, Any]
+) -> tuple[Any, ...] | None:
+    """Recover per-slot origins when ``split_node`` unwraps a batched ``cat(..., dim=0)``."""
+    cur: fx.Node | None = split_node.args[0] if split_node.args else None
+    for _ in range(len(origin) + 1):
+        if cur is None or not isinstance(cur, fx.Node):
+            return None
+        if cur.op == "call_function" and cur.target is torch.cat and cur.args:
+            seq = cur.args[0]
+            if isinstance(seq, (tuple, list)) and all(isinstance(n, fx.Node) for n in seq):
+                slots = tuple(origin.get(n) for n in seq)
+                return slots if all(s is not None for s in slots) else None
+            return None
+        stream_inputs = [
+            inp
+            for inp in cur.all_input_nodes
+            if inp.op != "get_attr" and origin.get(inp) in (None, ("merged_stream",))
+        ]
+        if stream_inputs:
+            cur = stream_inputs[0]
+        else:
+            return None
+    return None
+
+
+def _compute_stream_origins(gm: fx.GraphModule) -> dict[fx.Node, Any]:
+    """Map each graph node to its stream origin token, or ``None`` for constants.
+
+    Distinct origins arise only from distinct placeholders, sibling slices of a
+    stacked tensor, ``dim=0`` ``torch.split`` pieces, or ``unbind`` pieces.
+    Single-stream models (including QKV ``chunk``/``split`` along feature dims)
+    share one origin across all branches and are never treated as multi-stream.
+    """
+    origin: dict[fx.Node, Any] = {}
+    split_slots_cache: dict[fx.Node, tuple[Any, ...] | None] = {}
+    for node in gm.graph.nodes:
+        if node.op == "placeholder":
+            origin[node] = ("placeholder", node)
+        elif node.op == "get_attr":
+            origin[node] = None
+        elif (split_info := _is_split_or_chunk_getitem(node)) is not None:
+            src, idx, dim = split_info
+            if dim == 0:
+                if src not in split_slots_cache:
+                    split_slots_cache[src] = _split0_slot_origins(src, origin)
+                slots = split_slots_cache[src]
+                if slots is not None and 0 <= idx < len(slots):
+                    origin[node] = slots[idx]
+                else:
+                    origin[node] = ("split0", src, idx)
+            else:
+                origin[node] = origin.get(src)
+        elif (unbind_info := _is_unbind_getitem(node)) is not None:
+            origin[node] = ("unbind", unbind_info[0], unbind_info[1])
+        elif (slice_info := _sibling_slice_info(node)) is not None:
+            origin[node] = ("slice", slice_info[0], slice_info[1], slice_info[2])
+        else:
+            inp_origins = [
+                origin.get(inp)
+                for inp in node.all_input_nodes
+                if inp.op != "get_attr" and origin.get(inp) is not None
+            ]
+            if not inp_origins:
+                origin[node] = None
+            elif len(set(inp_origins)) == 1:
+                origin[node] = inp_origins[0]
+            else:
+                origin[node] = ("merged_stream",)
+    return origin
+
+
+def _has_repeated_compute_stage(
+    gm: fx.GraphModule,
+    modules: dict[str, nn.Module],
+    origins: dict[fx.Node, Any],
+) -> bool:
+    """True when >=2 distinct stream origins share a batch-equivariant compute stage."""
+    seen: dict[tuple[str, str], set[Any]] = defaultdict(set)
+    for node in gm.graph.nodes:
+        orig = origins.get(node)
+        if orig is None:
+            continue
+        if node.op == "call_module":
+            mod = modules.get(str(node.target))
+            if isinstance(mod, _BATCH_EQUIVARIANT_MODULES):
+                key = ("call_module", str(node.target))
+                seen[key].add(orig)
+                if len(seen[key]) >= 2:
+                    return True
+        elif (
+            node.op == "call_function"
+            and (
+                node.target in _BATCH_EQUIVARIANT_FUNCTIONS
+                or node.target in _ATEN_BATCH_EQUIVARIANT_FUNCTIONS
+            )
+            and not _is_zipper_layout_node(node)
+        ):
+            key = ("call_function", str(node.target))
+            seen[key].add(orig)
+            if len(seen[key]) >= 2:
+                return True
+        elif (
+            node.op == "call_method"
+            and node.target in _ZIPPER_BATCH_EQUIVARIANT_METHODS
+            and not _is_zipper_layout_node(node)
+        ):
+            key = ("call_method", str(node.target))
+            seen[key].add(orig)
+            if len(seen[key]) >= 2:
+                return True
+    return False
+
+
+def _batch_equivariant_op_valid(
+    node: fx.Node, in_shape: tuple[int, ...], out_shape: tuple[int, ...]
+) -> bool:
+    """Check op-specific batch-axis preservation (dim 0 must stay batch)."""
+    op_name = (
+        str(node.target)
+        if node.op == "call_method"
+        else _target_op_name(node.target)
+    )
+    rank = len(in_shape)
+    if op_name == "flatten":
+        start_raw = (
+            node.args[1]
+            if len(node.args) >= 2
+            else node.kwargs.get("start_dim", 0)
+        )
+        start = _normalize_dim(start_raw, rank)
+        return start is not None and start != 0
+    if op_name == "transpose":
+        if len(node.args) < 3:
+            return False
+        d0 = _normalize_dim(node.args[1], rank)
+        d1 = _normalize_dim(node.args[2], rank)
+        return d0 is not None and d1 is not None and d0 != 0 and d1 != 0
+    if op_name == "permute":
+        if len(node.args) < 2:
+            return False
+        raw_dims = (
+            node.args[1]
+            if len(node.args) == 2 and isinstance(node.args[1], (list, tuple))
+            else node.args[1:]
+        )
+        if len(raw_dims) != rank:
+            return False
+        norm_dims = [_normalize_dim(d, rank) for d in raw_dims]
+        return all(d is not None for d in norm_dims) and norm_dims[0] == 0
+    if op_name == "mean":
+        dim_arg = node.args[1] if len(node.args) >= 2 else node.kwargs.get("dim")
+        if dim_arg is None:
+            return False
+        raw_dims = dim_arg if isinstance(dim_arg, (list, tuple)) else (dim_arg,)
+        norm_dims = [_normalize_dim(d, rank) for d in raw_dims]
+        return (
+            bool(norm_dims)
+            and all(d is not None and d != 0 for d in norm_dims)
+            and out_shape[0] == in_shape[0]
+        )
+    if op_name == "scaled_dot_product_attention":
+        dropout_p = (
+            node.args[4]
+            if len(node.args) >= 5
+            else node.kwargs.get("dropout_p", 0.0)
+        )
+        if isinstance(dropout_p, (int, float)) and dropout_p != 0.0:
+            return False
+    return True
+
+
+def _classify_group_args(
+    group: list[fx.Node], b_each: int
+) -> list[tuple[Any, ...]] | None:
+    """Classify each positional arg across ``group`` as shared or per-stream."""
+    rep = group[0]
+    if _is_reshape_or_view_node(rep):
+        col0 = [n.args[0] for n in group]
+        if not all(isinstance(v, fx.Node) for v in col0) or len(set(col0)) != len(group):
+            return None
+        s0_raw, dt0 = extract_node_shape_dtype(col0[0])
+        s0 = _concrete_shape(s0_raw)
+        if s0 is None or len(s0) < 2 or s0[0] != b_each:
+            return None
+        return [("stream", tuple(col0), s0, dt0), ("reshape_shape",)]
+
+    classified: list[tuple[Any, ...]] = []
+    has_stream = False
+    for idx in range(len(rep.args)):
+        col = [n.args[idx] for n in group]
+        first = col[0]
+        if isinstance(first, fx.Node):
+            if all(v is first for v in col):
+                classified.append(("shared", first))
+                continue
+            if len(set(col)) != len(group) or not all(isinstance(v, fx.Node) for v in col):
+                return None
+            s_raw, dt = extract_node_shape_dtype(first)
+            s = _concrete_shape(s_raw)
+            if s is None or len(s) < 2 or s[0] != b_each:
+                return None
+            for other in col[1:]:
+                os_raw, odt = extract_node_shape_dtype(other)
+                if _concrete_shape(os_raw) != s or odt != dt:
+                    return None
+            classified.append(("stream", tuple(col), s, dt))
+            has_stream = True
+        else:
+            first_key = _hashable_key_arg(first)
+            if all(_hashable_key_arg(v) == first_key for v in col[1:]):
+                classified.append(("shared", first))
+            else:
+                return None
+    return classified if has_stream else None
+
+
+def _pack_stream_column(
+    gm: fx.GraphModule,
+    col: tuple[fx.Node, ...],
+    shape_each: tuple[int, ...],
+    dtype_each: Any,
+    b_each: int,
+    num_streams: int,
+    cache: dict[tuple[fx.Node, ...], fx.Node],
+) -> fx.Node:
+    """Return a batched ``dim=0`` tensor for ``col``, reusing split sources."""
+    if col in cache:
+        return cache[col]
+    unwrapped = _try_unwrap_split_sequence(list(col))
+    if unwrapped is not None:
+        cache[col] = unwrapped
+        return unwrapped
+    batched = gm.graph.call_function(torch.cat, (col,), {"dim": 0})
+    batched.meta["markat_shape"] = (b_each * num_streams,) + tuple(shape_each[1:])
+    batched.meta["markat_dtype"] = dtype_each
+    cache[col] = batched
+    return batched
+
+
 def vectorize_isomorphic_streams(
     gm: fx.GraphModule, skip_rewrites: set[str] | None = None
 ) -> list[RewriteEvent]:
@@ -1688,8 +2073,13 @@ def vectorize_isomorphic_streams(
         _hoist_pure_slice_extractions(gm)
 
     # Iterate layer-by-layer so `cat(split(batched))` cancels across entire multi-layer sensor stems!
-    for _ in range(32 if not skip_batch else 0):
+    max_rounds = max(64, len(gm.graph.nodes) * 2) if not skip_batch else 0
+    for _ in range(max_rounds):
         anc = _build_ancestor_sets(gm)
+        origins = _compute_stream_origins(gm)
+        allow_layout = total_zippered_stages > 0 or _has_repeated_compute_stage(
+            gm, modules, origins
+        )
         candidates: dict[tuple[Any, ...], list[fx.Node]] = defaultdict(list)
 
         for node in gm.graph.nodes:
@@ -1699,95 +2089,91 @@ def vectorize_isomorphic_streams(
                     continue
                 if len(node.args) != 1 or not isinstance(node.args[0], fx.Node) or node.kwargs:
                     continue
-                in_shape, in_dtype = extract_node_shape_dtype(node.args[0])
-                out_shape, _ = extract_node_shape_dtype(node)
-                if in_shape is None or len(in_shape) < 2 or not isinstance(in_shape[0], int):
+                in_shape = _concrete_shape(extract_node_shape_dtype(node.args[0])[0])
+                in_dtype = extract_node_shape_dtype(node.args[0])[1]
+                out_shape = _concrete_shape(extract_node_shape_dtype(node)[0])
+                if in_shape is None or len(in_shape) < 2:
                     continue
                 if out_shape is None or len(out_shape) < 2 or out_shape[0] != in_shape[0]:
                     continue
                 key = ("call_module", str(node.target), in_shape, in_dtype)
                 candidates[key].append(node)
 
-            elif node.op == "call_function" and (
-                node.target in _BATCH_EQUIVARIANT_FUNCTIONS
-                or node.target in _ATEN_BATCH_EQUIVARIANT_FUNCTIONS
+            elif (
+                node.op == "call_function"
+                and (
+                    node.target in _BATCH_EQUIVARIANT_FUNCTIONS
+                    or node.target in _ATEN_BATCH_EQUIVARIANT_FUNCTIONS
+                )
+            ) or (
+                node.op == "call_method"
+                and node.target in _ZIPPER_BATCH_EQUIVARIANT_METHODS
             ):
+                if not allow_layout and _is_zipper_layout_node(node):
+                    continue
                 if not node.args or not isinstance(node.args[0], fx.Node):
-                    continue
-                extra_args = node.args[1:]
-                # Ensure flatten doesn't flatten batch dim 0!
-                if node.target is torch.flatten:
-                    start_dim = int(extra_args[0]) if len(extra_args) >= 1 else int(node.kwargs.get("start_dim", 0))
-                    if start_dim == 0:
+                    # Allow binary ops whose first arg is a shared get_attr (e.g. pos_embed + x).
+                    if not any(isinstance(a, fx.Node) for a in node.args):
                         continue
-                in_shape, in_dtype = extract_node_shape_dtype(node.args[0])
-                out_shape, _ = extract_node_shape_dtype(node)
-                if in_shape is None or len(in_shape) < 2 or not isinstance(in_shape[0], int):
+                out_shape, out_dtype = extract_node_shape_dtype(node)
+                out_shape_c = _concrete_shape(out_shape)
+                if out_shape_c is None or len(out_shape_c) < 2:
                     continue
-                if out_shape is None or len(out_shape) < 2 or out_shape[0] != in_shape[0]:
+                b_each = out_shape_c[0]
+
+                if _is_reshape_or_view_node(node):
+                    if not node.args or not isinstance(node.args[0], fx.Node):
+                        continue
+                    in_s_raw, in_dt = extract_node_shape_dtype(node.args[0])
+                    in_s = _concrete_shape(in_s_raw)
+                    if in_s is None or len(in_s) < 2 or in_s[0] != b_each:
+                        continue
+                    key_kwargs = tuple(
+                        sorted((k, _hashable_key_arg(v)) for k, v in node.kwargs.items())
+                    )
+                    key = (node.op, node.target, out_shape_c, in_s, in_dt, key_kwargs)
+                    candidates[key].append(node)
                     continue
-                if node.target in _ATEN_BATCH_EQUIVARIANT_FUNCTIONS and (
-                    _aten_stage_decline_reason(node, tuple(in_shape)) is not None
+
+                # Identify at least one per-stream tensor arg matching b_each.
+                first_stream_shape: tuple[int, ...] | None = None
+                arg_sig: list[Any] = []
+                for arg in node.args:
+                    if isinstance(arg, fx.Node) and arg.op != "get_attr":
+                        s_raw, dt = extract_node_shape_dtype(arg)
+                        s = _concrete_shape(s_raw)
+                        if s is not None and len(s) >= 2 and s[0] == b_each:
+                            if first_stream_shape is None:
+                                first_stream_shape = s
+                            arg_sig.append(("stream_or_shared", s, dt))
+                        else:
+                            arg_sig.append(("node", arg))
+                    else:
+                        arg_sig.append(("const", _hashable_key_arg(arg)))
+                if first_stream_shape is None:
+                    continue
+                if not _batch_equivariant_op_valid(node, first_stream_shape, out_shape_c):
+                    continue
+                if (
+                    node.op == "call_function"
+                    and node.target in _ATEN_BATCH_EQUIVARIANT_FUNCTIONS
+                    and _aten_stage_decline_reason(node, first_stream_shape) is not None
                 ):
                     continue
-                if node.target in _ATEN_BATCH_EQUIVARIANT_FUNCTIONS:
-                    # ATen stage arguments carry lists (strides, kernels);
-                    # normalize them into the group key recursively.
-                    key_extra = tuple(_hashable_key_arg(arg) for arg in extra_args)
-                    key_kwargs = tuple(
-                        sorted(
-                            (name, _hashable_key_arg(value))
-                            for name, value in node.kwargs.items()
-                        )
+                key_kwargs = tuple(
+                    sorted(
+                        (name, _hashable_key_arg(value))
+                        for name, value in node.kwargs.items()
                     )
-                else:
-                    key_extra = extra_args
-                    key_kwargs = tuple(sorted(node.kwargs.items()))
-                try:
-                    key = (
-                        "call_function",
-                        node.target,
-                        key_extra,
-                        key_kwargs,
-                        in_shape,
-                        in_dtype,
-                    )
-                    hash(key)
-                except TypeError:
-                    continue
-                candidates[key].append(node)
-
-            elif node.op == "call_method" and node.target == "flatten":
-                # Method spelling of the whitelisted ``torch.flatten``
-                # function (what the auto frontend emits for
-                # ``x.flatten(1)`` in a decomposed tower). Same grouping
-                # and batch-dim guard as the function spelling.
-                if not node.args or not isinstance(node.args[0], fx.Node):
-                    continue
-                extra_args = node.args[1:]
-                if len(extra_args) >= 1 and not isinstance(extra_args[0], int):
-                    continue
-                start_dim = (
-                    int(extra_args[0])
-                    if len(extra_args) >= 1
-                    else int(node.kwargs.get("start_dim", 0))
                 )
-                if start_dim == 0:
-                    continue
-                in_shape, in_dtype = extract_node_shape_dtype(node.args[0])
-                out_shape, _ = extract_node_shape_dtype(node)
-                if in_shape is None or len(in_shape) < 2 or not isinstance(in_shape[0], int):
-                    continue
-                if out_shape is None or len(out_shape) < 2 or out_shape[0] != in_shape[0]:
-                    continue
                 try:
                     key = (
-                        "call_method",
-                        "flatten",
-                        extra_args,
-                        tuple(sorted(node.kwargs.items())),
-                        in_shape,
-                        in_dtype,
+                        node.op,
+                        node.target,
+                        tuple(arg_sig),
+                        key_kwargs,
+                        out_shape_c,
+                        out_dtype,
                     )
                     hash(key)
                 except TypeError:
@@ -1798,12 +2184,31 @@ def vectorize_isomorphic_streams(
         for key, group in candidates.items():
             if len(group) < 2:
                 continue
-            # Ensure distinct inputs (identical input already handled by CSE) and mutual independence
-            in_nodes = [n.args[0] for n in group]
-            if len(set(in_nodes)) != len(in_nodes):
+            by_origin: dict[Any, list[fx.Node]] = defaultdict(list)
+            for node in group:
+                orig = origins.get(node)
+                if orig is not None:
+                    by_origin[orig].append(node)
+            if len(by_origin) < 2:
                 continue
+            group = [nodes[0] for nodes in by_origin.values()]
             if not _are_independent_nodes(group, anc):
+                group_set = set(group)
+                group = [n for n in group if not (anc[n] & group_set)]
+                if len(group) < 2:
+                    continue
+
+            num_streams = len(group)
+            out_shape_raw, out_dtype = extract_node_shape_dtype(group[0])
+            out_shape_each = _concrete_shape(out_shape_raw)
+            assert out_shape_each is not None
+            b_each = out_shape_each[0]
+
+            classified = _classify_group_args(group, b_each)
+            if classified is None:
                 continue
+            stream_cols = [item for item in classified if item[0] == "stream"]
+            all_in_nodes = [n for _kind, col, *_ in stream_cols for n in col]
 
             # Stage-level guards re-derived for the zipper (MKT-1332):
             # a whitelisted stage module with hooks or training-mode
@@ -1827,33 +2232,40 @@ def vectorize_isomorphic_streams(
                 if blocker is not None:
                     _record_submodule_decline(gm, f"{group_label}: {blocker}")
                     continue
-            slice_infos = [_sibling_slice_info(inp) for inp in in_nodes]
-            if all(info is not None for info in slice_infos):
-                valid_slice_infos = [info for info in slice_infos if info is not None]
-                if len({info[0] for info in valid_slice_infos}) == 1 and len(
-                    {info[1] for info in valid_slice_infos}
-                ) == 1:
-                    mutation = _find_stacked_source_mutation(
-                        gm, valid_slice_infos[0][0], in_nodes, group
-                    )
-                    if mutation is not None:
-                        _record_submodule_decline(
-                            gm,
-                            f"{group_label}: in-place mutation of the stacked "
-                            f"source (node {mutation.name}) between the source "
-                            "definition and the last stream call; the batched "
-                            "cat would snapshot pre-mutation values",
-                        )
-                        continue
 
-            num_streams = len(group)
-            b_each = int(extract_node_shape_dtype(in_nodes[0])[0][0])  # type: ignore[index]
-            out_shape_each, out_dtype = extract_node_shape_dtype(group[0])
-            assert out_shape_each is not None
+            mutation_blocked = False
+            for _kind, col, _s, _dt in stream_cols:
+                col_list = list(col)
+                slice_infos = [_sibling_slice_info(inp) for inp in col_list]
+                if all(info is not None for info in slice_infos):
+                    valid_slice_infos = [info for info in slice_infos if info is not None]
+                    if len({info[0] for info in valid_slice_infos}) == 1 and len(
+                        {info[1] for info in valid_slice_infos}
+                    ) == 1:
+                        mutation = _find_stacked_source_mutation(
+                            gm, valid_slice_infos[0][0], col_list, group
+                        )
+                        if mutation is not None:
+                            _record_submodule_decline(
+                                gm,
+                                f"{group_label}: in-place mutation of the stacked "
+                                f"source (node {mutation.name}) between the source "
+                                "definition and the last stream call; the batched "
+                                "cat would snapshot pre-mutation values",
+                            )
+                            mutation_blocked = True
+                            break
+            if mutation_blocked:
+                continue
 
             # Insert right after the latest input in topological order (which precedes the last node in group)
             idx_map = {n: i for i, n in enumerate(gm.graph.nodes)}
-            latest_input = max(in_nodes, key=lambda n: idx_map[n])
+            shared_in_nodes = [
+                item[1]
+                for item in classified
+                if item[0] == "shared" and isinstance(item[1], fx.Node)
+            ]
+            latest_input = max(all_in_nodes + shared_in_nodes, key=lambda n: idx_map[n])
             # The batched replacement lands after `latest_input`, so a consumer that
             # precedes it would read a node defined later in the graph and FX lint
             # would reject the rewrite. Mirror `_try_merge_grid_sample_group` and
@@ -1867,30 +2279,39 @@ def vectorize_isomorphic_streams(
                     "input); stages not batched",
                 )
                 continue
-            # Also ensure insertion precedes the earliest node in `group` if `latest_input` is before `group[0]`,
-            # otherwise move computation to right after `latest_input` (safe since none of `group` is an ancestor of `latest_input`!)
-            unwrapped_batched = _try_unwrap_split_sequence(in_nodes)
 
+            packed_cache: dict[tuple[fx.Node, ...], fx.Node] = {}
             with gm.graph.inserting_before(latest_input.next):
-                if unwrapped_batched is not None:
-                    batched_in = unwrapped_batched
-                else:
-                    batched_in = gm.graph.call_function(torch.cat, (tuple(in_nodes),), {"dim": 0})
-                    in_s_each, in_dt = extract_node_shape_dtype(in_nodes[0])
-                    if in_s_each is not None:
-                        batched_in.meta["markat_shape"] = (b_each * num_streams,) + tuple(in_s_each[1:])
-                        batched_in.meta["markat_dtype"] = in_dt
-
                 rep = group[0]
+                batched_args: list[Any] = []
+                for item in classified:
+                    if item[0] == "stream":
+                        _kind, col, s_each, dt_each = item
+                        batched_args.append(
+                            _pack_stream_column(
+                                gm, col, s_each, dt_each, b_each, num_streams, packed_cache
+                            )
+                        )
+                    elif item[0] == "reshape_shape":
+                        new_shape = (b_each * num_streams, *out_shape_each[1:])
+                        if rep.op == "call_method":
+                            batched_args.extend(new_shape)
+                        elif rep.target is torch.reshape:
+                            batched_args.append(new_shape)
+                        else:
+                            batched_args.append(list(new_shape))
+                    else:
+                        batched_args.append(item[1])
+
                 if rep.op == "call_module":
-                    batched_out = gm.graph.call_module(rep.target, (batched_in,))
+                    batched_out = gm.graph.call_module(rep.target, tuple(batched_args))
                 elif rep.op == "call_method":
                     batched_out = gm.graph.call_method(
-                        str(rep.target), (batched_in, *rep.args[1:]), dict(rep.kwargs)
+                        str(rep.target), tuple(batched_args), dict(rep.kwargs)
                     )
                 else:
                     batched_out = gm.graph.call_function(
-                        rep.target, (batched_in, *rep.args[1:]), dict(rep.kwargs)
+                        rep.target, tuple(batched_args), dict(rep.kwargs)
                     )
                 batched_out.meta["markat_shape"] = (b_each * num_streams,) + tuple(out_shape_each[1:])
                 batched_out.meta["markat_dtype"] = out_dtype
@@ -1906,6 +2327,10 @@ def vectorize_isomorphic_streams(
                     item_node.meta["markat_dtype"] = out_dtype
                     orig_node.replace_all_uses_with(item_node)
                     batch_targets.append(item_node.name)
+
+            for orig_node in group:
+                if not orig_node.users:
+                    gm.graph.erase_node(orig_node)
 
             batch_carried.extend(
                 lineage
