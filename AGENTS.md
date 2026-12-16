@@ -151,7 +151,7 @@ Any PR introducing the following patterns in its diff is **automatically rejecte
 - Adding `# pragma: no cover` (requires human review; blocks agent merge).
 - Lowering `fail_under` in `pyproject.toml` or disabling `--cov-branch`.
 - Adding `# noqa`, `# type: ignore`, `# pylint: disable`, or `warnings.filterwarnings("ignore")` without an explicit rule code.
-- A PR diff that does not edit `CHANGELOG.md` — every PR, governance changes included, no exceptions; `policy_check` rejects it.
+- A PR diff that neither adds a `release-notes/*.md` fragment nor edits `CHANGELOG.md` — every PR, governance changes included, no exceptions; `policy_check` rejects it.
 
 ### Code & Numerical Integrity
 - Adding `TODO`, `FIXME`, `HACK`, `XXX`, or `NotImplementedError` stubs in `src/markat/`.
