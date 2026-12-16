@@ -73,6 +73,10 @@ _ACCEPTED_KWARGS: dict[str, frozenset[str]] = {
     "batch_norm_functional": frozenset(
         {"weight", "bias", "running_mean", "running_var", "training", "momentum", "eps", "cudnn_enabled"}
     ),
+    "conv3d_functional": frozenset({"bias", "stride", "padding", "dilation", "groups"}),
+    "conv_transpose2d_functional": frozenset(
+        {"bias", "stride", "padding", "output_padding", "groups", "dilation"}
+    ),
     "add": frozenset({"alpha"}),
     "sub": frozenset({"alpha"}),
     "addmm": frozenset({"beta", "alpha"}),
@@ -521,7 +525,7 @@ def _conv_spelling(
     node: fx.Node,
     dims: int,
 ) -> tuple[fx.Node, fx.Node, fx.Node | None, tuple[int, ...]] | None:
-    """Accepted Conv1d/Conv2d spelling plus canonical attrs, or ``None`` (MKT-1702)."""
+    """Accepted Conv1d/Conv2d/Conv3d spelling plus canonical attrs, or ``None`` (MKT-1702/1704)."""
     if not 2 <= len(node.args) <= 7:
         return None
     x_node, w_node = node.args[0], node.args[1]
@@ -562,6 +566,13 @@ def _conv_spelling(
     ):
         return None
     return (x_node, w_node, bias, (*stride, *padding, *dilation, int(groups)))
+
+
+def _conv3d_spelling(
+    node: fx.Node,
+) -> tuple[fx.Node, fx.Node, fx.Node | None, tuple[int, ...]] | None:
+    """Accepted Conv3d spelling plus canonical attrs, or ``None`` (MKT-1704)."""
+    return _conv_spelling(node, 3)
 
 
 def _batch_norm_spelling(
@@ -639,6 +650,49 @@ def _batch_norm_spelling(
         int(running_var is not None),
     )
     return (x_node, weight, bias, running_mean, running_var, attrs)
+
+
+def _conv_transpose2d_spelling(
+    node: fx.Node,
+) -> tuple[fx.Node, fx.Node, fx.Node | None, tuple[int, ...]] | None:
+    """Accepted ConvTranspose2d spelling plus canonical attrs, or ``None`` (MKT-1704)."""
+    if not 2 <= len(node.args) <= 8:
+        return None
+    x_node, w_node = node.args[0], node.args[1]
+    if not (isinstance(x_node, fx.Node) and isinstance(w_node, fx.Node)):
+        return None
+    kw_names = ("bias", "stride", "padding", "output_padding", "groups", "dilation")
+    if set(node.kwargs) - set(kw_names):
+        return None
+    for offset, name in enumerate(kw_names):
+        if len(node.args) > 2 + offset and name in node.kwargs:
+            return None
+    bias = node.args[2] if len(node.args) > 2 else node.kwargs.get("bias")
+    if not (bias is None or isinstance(bias, fx.Node)):
+        return None
+    stride = _int_pairs(node.args[3] if len(node.args) > 3 else node.kwargs.get("stride", 1), 2)
+    padding = _int_pairs(node.args[4] if len(node.args) > 4 else node.kwargs.get("padding", 0), 2)
+    out_pad = _int_pairs(
+        node.args[5] if len(node.args) > 5 else node.kwargs.get("output_padding", 0), 2
+    )
+    groups = node.args[6] if len(node.args) > 6 else node.kwargs.get("groups", 1)
+    dilation = _int_pairs(node.args[7] if len(node.args) > 7 else node.kwargs.get("dilation", 1), 2)
+    if (
+        stride is None
+        or padding is None
+        or out_pad is None
+        or dilation is None
+        or any(v <= 0 for v in stride)
+        or any(v < 0 for v in padding)
+        or any(v < 0 for v in out_pad)
+        or any(v <= 0 for v in dilation)
+        or any(op >= s and op >= d for op, s, d in zip(out_pad, stride, dilation))
+        or isinstance(groups, bool)
+        or not isinstance(groups, int)
+        or groups <= 0
+    ):
+        return None
+    return (x_node, w_node, bias, (*stride, *padding, *out_pad, int(groups), *dilation))
 
 
 def _broadcast_batch_extents(
@@ -905,6 +959,8 @@ _WHOLE_BLOCK_DESCRIPTOR_NAMES = frozenset(
         "layer_norm_functional",
         "conv1d_functional",
         "batch_norm_functional",
+        "conv3d_functional",
+        "conv_transpose2d_functional",
     }
 )
 
@@ -934,6 +990,8 @@ _CLONE_CONTRACTION_USERS = frozenset(
         "linear",
         "conv1d_functional",
         "conv2d_functional",
+        "conv3d_functional",
+        "conv_transpose2d_functional",
         "einsum",
         "scaled_dot_product_attention",
         "layer_norm_functional",
@@ -1062,6 +1120,10 @@ def _is_algebraic_node(node: fx.Node, modules: dict[str, nn.Module]) -> bool:
             return _conv_spelling(node, 2) is not None
         if descriptor.name == "batch_norm_functional":
             return _batch_norm_spelling(node) is not None
+        if descriptor.name == "conv3d_functional":
+            return _conv3d_spelling(node) is not None
+        if descriptor.name == "conv_transpose2d_functional":
+            return _conv_transpose2d_spelling(node) is not None
         return True
     if descriptor is not None and descriptor.name == "addmm":
         # No keywords: positional scales (five-argument form) or the omitted
@@ -1090,6 +1152,10 @@ def _is_algebraic_node(node: fx.Node, modules: dict[str, nn.Module]) -> bool:
         return descriptor.liftable and _conv_spelling(node, 2) is not None
     if descriptor is not None and descriptor.name == "batch_norm_functional":
         return descriptor.liftable and _batch_norm_spelling(node) is not None
+    if descriptor is not None and descriptor.name == "conv3d_functional":
+        return descriptor.liftable and _conv3d_spelling(node) is not None
+    if descriptor is not None and descriptor.name == "conv_transpose2d_functional":
+        return descriptor.liftable and _conv_transpose2d_spelling(node) is not None
     # Cost-only descriptors exist so the cost model can classify their
     # targets; the gate keeps them opaque so its accepted set is unchanged.
     return descriptor is not None and descriptor.liftable
@@ -1943,6 +2009,23 @@ def _emitted_dtype(
                     dilation=(attrs[4], attrs[5]),
                     groups=attrs[6],
                 )
+            elif enode.op == "conv3d":
+                result = F.conv3d(
+                    *args,
+                    stride=tuple(attrs[0:3]),
+                    padding=tuple(attrs[3:6]),
+                    dilation=tuple(attrs[6:9]),
+                    groups=attrs[9],
+                )
+            elif enode.op == "conv_transpose2d":
+                result = F.conv_transpose2d(
+                    *args,
+                    stride=tuple(attrs[0:2]),
+                    padding=tuple(attrs[2:4]),
+                    output_padding=tuple(attrs[4:6]),
+                    groups=attrs[6],
+                    dilation=tuple(attrs[7:9]),
+                )
             elif enode.op == "transpose":
                 result = torch.transpose(args[0], attrs[0], attrs[1])
             elif enode.op == "permute":
@@ -2256,6 +2339,56 @@ def _make_enode_cost_fn(
                             _numel_from_shape(shape, bindings=resolved)
                             for shape in arg_shapes
                         )
+                        + _numel_from_shape(out_s, bindings=resolved)
+                    )
+                    * dt_bytes
+                )
+        elif enode.op == "conv3d":
+            in_s, weight_s = arg_shapes[0], arg_shapes[1]
+            sd, sh, sw, pd, ph, pw, dd, dh, dw, groups = (
+                int(v) for v in enode.attrs[:10]
+            )
+            if len(in_s) != 5 or len(weight_s) != 5:
+                flops = 0.0
+                mem_bytes = 0.0
+            else:
+                batch, channels = in_s[0], in_s[1]
+                out_c, _, kd, kh, kw = weight_s
+                od = max((in_s[2] + 2 * pd - dd * (kd - 1) - 1) // sd + 1, 0)
+                oh = max((in_s[3] + 2 * ph - dh * (kh - 1) - 1) // sh + 1, 0)
+                ow = max((in_s[4] + 2 * pw - dw * (kw - 1) - 1) // sw + 1, 0)
+                flops = float(
+                    2 * batch * out_c * od * oh * ow * (channels // max(groups, 1)) * kd * kh * kw
+                )
+                out_s = (batch, out_c, od, oh, ow)
+                mem_bytes = (
+                    float(
+                        sum(_numel_from_shape(s, bindings=resolved) for s in arg_shapes)
+                        + _numel_from_shape(out_s, bindings=resolved)
+                    )
+                    * dt_bytes
+                )
+        elif enode.op == "conv_transpose2d":
+            in_s, weight_s = arg_shapes[0], arg_shapes[1]
+            sh, sw, ph, pw, oph, opw, groups, dh, dw = (
+                int(v) for v in enode.attrs[:9]
+            )
+            if len(in_s) != 4 or len(weight_s) != 4:
+                flops = 0.0
+                mem_bytes = 0.0
+            else:
+                batch, channels = in_s[0], in_s[1]
+                out_c = weight_s[1] * max(groups, 1)
+                kh, kw = weight_s[2], weight_s[3]
+                oh = max((in_s[2] - 1) * sh - 2 * ph + dh * (kh - 1) + oph + 1, 0)
+                ow = max((in_s[3] - 1) * sw - 2 * pw + dw * (kw - 1) + opw + 1, 0)
+                flops = float(
+                    2 * batch * out_c * oh * ow * (channels // max(groups, 1)) * kh * kw
+                )
+                out_s = (batch, out_c, oh, ow)
+                mem_bytes = (
+                    float(
+                        sum(_numel_from_shape(s, bindings=resolved) for s in arg_shapes)
                         + _numel_from_shape(out_s, bindings=resolved)
                     )
                     * dt_bytes
@@ -3954,6 +4087,120 @@ def run_egraph_simplification(
                                 ENode("conv1d" if dims == 1 else "conv2d", conv_args, conv_attrs),
                                 ClassMeta(shape=out_shape, dtype=out_dtype, is_const=is_const),
                             )
+            elif op_name == "conv3d_functional":
+                spelling_c3 = _conv3d_spelling(node)
+                if spelling_c3 is not None:
+                    x_node, w_node, b_node, c3_attrs = spelling_c3
+                    c_x = _lift_arg(x_node)
+                    c_w = _lift_arg(w_node)
+                    c_b = _lift_arg(b_node) if b_node is not None else None
+                    if (
+                        c_x is not None
+                        and c_w is not None
+                        and (b_node is None or c_b is not None)
+                    ):
+                        x_shape = concrete_shape(eg.classes[eg.find(c_x)].meta.shape)
+                        w_shape = concrete_shape(eg.classes[eg.find(c_w)].meta.shape)
+                        b_shape = (
+                            concrete_shape(eg.classes[eg.find(c_b)].meta.shape)
+                            if c_b is not None
+                            else None
+                        )
+                        groups = c3_attrs[9]
+                        x_dtype = _lifted_node_dtype(x_node)
+                        w_dtype = _lifted_node_dtype(w_node)
+                        b_dtype = _lifted_node_dtype(b_node) if b_node is not None else x_dtype
+                        node_dt = _lifted_node_dtype(node)
+                        if (
+                            x_shape is not None
+                            and w_shape is not None
+                            and len(x_shape) == 5
+                            and len(w_shape) == 5
+                            and x_shape[1] % groups == 0
+                            and w_shape[0] % groups == 0
+                            and w_shape[1] == x_shape[1] // groups
+                            and (c_b is None or b_shape == (w_shape[0],))
+                            and x_dtype in _MEASURED_FLOAT_DTYPES
+                            and w_dtype == x_dtype
+                            and b_dtype == x_dtype
+                            and (node_dt is None or node_dt == x_dtype)
+                        ):
+                            spatial_out = tuple(
+                                (
+                                    x_shape[2 + d]
+                                    + 2 * c3_attrs[3 + d]
+                                    - c3_attrs[6 + d] * (w_shape[2 + d] - 1)
+                                    - 1
+                                )
+                                // c3_attrs[d]
+                                + 1
+                                for d in range(3)
+                            )
+                            if all(s > 0 for s in spatial_out):
+                                conv_args = (c_x, c_w) if c_b is None else (c_x, c_w, c_b)
+                                lifted_cid = eg.add(
+                                    ENode("conv3d", conv_args, c3_attrs),
+                                    ClassMeta(
+                                        shape=(x_shape[0], w_shape[0], *spatial_out),
+                                        dtype=x_dtype,
+                                        is_const=is_const,
+                                    ),
+                                )
+            elif op_name == "conv_transpose2d_functional":
+                spelling_tc = _conv_transpose2d_spelling(node)
+                if spelling_tc is not None:
+                    x_node, w_node, b_node, tc_attrs = spelling_tc
+                    c_x = _lift_arg(x_node)
+                    c_w = _lift_arg(w_node)
+                    c_b = _lift_arg(b_node) if b_node is not None else None
+                    if (
+                        c_x is not None
+                        and c_w is not None
+                        and (b_node is None or c_b is not None)
+                    ):
+                        x_shape = concrete_shape(eg.classes[eg.find(c_x)].meta.shape)
+                        w_shape = concrete_shape(eg.classes[eg.find(c_w)].meta.shape)
+                        b_shape = (
+                            concrete_shape(eg.classes[eg.find(c_b)].meta.shape)
+                            if c_b is not None
+                            else None
+                        )
+                        groups = tc_attrs[6]
+                        x_dtype = _lifted_node_dtype(x_node)
+                        w_dtype = _lifted_node_dtype(w_node)
+                        b_dtype = _lifted_node_dtype(b_node) if b_node is not None else x_dtype
+                        node_dt = _lifted_node_dtype(node)
+                        if (
+                            x_shape is not None
+                            and w_shape is not None
+                            and len(x_shape) == 4
+                            and len(w_shape) == 4
+                            and x_shape[1] == w_shape[0]
+                            and x_shape[1] % groups == 0
+                            and (c_b is None or b_shape == (w_shape[1] * groups,))
+                            and x_dtype in _MEASURED_FLOAT_DTYPES
+                            and w_dtype == x_dtype
+                            and b_dtype == x_dtype
+                            and (node_dt is None or node_dt == x_dtype)
+                        ):
+                            spatial_out = tuple(
+                                (x_shape[2 + d] - 1) * tc_attrs[d]
+                                - 2 * tc_attrs[2 + d]
+                                + tc_attrs[7 + d] * (w_shape[2 + d] - 1)
+                                + tc_attrs[4 + d]
+                                + 1
+                                for d in range(2)
+                            )
+                            if all(s > 0 for s in spatial_out):
+                                conv_args = (c_x, c_w) if c_b is None else (c_x, c_w, c_b)
+                                lifted_cid = eg.add(
+                                    ENode("conv_transpose2d", conv_args, tc_attrs),
+                                    ClassMeta(
+                                        shape=(x_shape[0], w_shape[1] * groups, *spatial_out),
+                                        dtype=x_dtype,
+                                        is_const=is_const,
+                                    ),
+                                )
             elif op_name == "scaled_dot_product_attention":
                 # MKT-1379: transparent whole-block lift. The gate validated
                 # the spelling; lifting additionally requires PROVABLE
@@ -4657,6 +4904,29 @@ def run_egraph_simplification(
                             "padding": padding,
                             "dilation": dilation,
                             "groups": enode.attrs[6],
+                        },
+                    )
+                elif enode.op == "conv3d":
+                    fx_n = gm.graph.call_function(
+                        torch.nn.functional.conv3d,
+                        tuple(child_vals),
+                        {
+                            "stride": tuple(enode.attrs[0:3]),
+                            "padding": tuple(enode.attrs[3:6]),
+                            "dilation": tuple(enode.attrs[6:9]),
+                            "groups": enode.attrs[9],
+                        },
+                    )
+                elif enode.op == "conv_transpose2d":
+                    fx_n = gm.graph.call_function(
+                        torch.nn.functional.conv_transpose2d,
+                        tuple(child_vals),
+                        {
+                            "stride": tuple(enode.attrs[0:2]),
+                            "padding": tuple(enode.attrs[2:4]),
+                            "output_padding": tuple(enode.attrs[4:6]),
+                            "groups": enode.attrs[6],
+                            "dilation": tuple(enode.attrs[7:9]),
                         },
                     )
                 elif enode.op == "transpose":

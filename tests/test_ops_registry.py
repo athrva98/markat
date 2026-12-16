@@ -526,7 +526,9 @@ def test_liftable_descriptors_cover_the_canonical_gate_targets() -> None:
         torch.einsum,
         F.conv1d,
         F.conv2d,
-        # MKT-1379 / MKT-1702: whole-block functional forms join the liftable set.
+        F.conv3d,
+        F.conv_transpose2d,
+        # MKT-1379 / MKT-1702 / MKT-1704: whole-block functional forms join the liftable set.
         F.scaled_dot_product_attention,
         F.layer_norm,
         F.batch_norm,
@@ -572,6 +574,8 @@ def test_liftable_descriptors_cover_the_canonical_gate_targets() -> None:
         ("conv1d", "default"),
         ("conv2d", "default"),
         ("batch_norm", "default"),
+        ("conv3d", "default"),
+        ("conv_transpose2d", "input"),
         # MKT-1342: ATen elementwise spellings join the liftable descriptors.
         ("add", "Tensor"),
         ("add", "Scalar"),
@@ -1026,7 +1030,9 @@ def test_registry_descriptor_invariants() -> None:
         "conv2d",
         "conv2d_functional",
         "conv3d",
+        "conv3d_functional",
         "conv_transpose2d",
+        "conv_transpose2d_functional",
         "layer_norm",
         "layer_norm_functional",
         "group_norm",
@@ -1125,7 +1131,9 @@ def test_registry_semantic_flags() -> None:
         "chunk",
         "conv1d_functional",
         "conv2d_functional",
-        # MKT-1379 / MKT-1702: whole-block functional forms are liftable citizens.
+        "conv3d_functional",
+        "conv_transpose2d_functional",
+        # MKT-1379 / MKT-1702 / MKT-1704: whole-block functional forms are liftable citizens.
         "scaled_dot_product_attention",
         "layer_norm_functional",
         "batch_norm_functional",
@@ -1153,7 +1161,9 @@ def test_registry_semantic_flags() -> None:
         "conv2d",
         "conv2d_functional",
         "conv3d",
+        "conv3d_functional",
         "conv_transpose2d",
+        "conv_transpose2d_functional",
         "fwht",  # the FWHT acts on the last axis only: per-sample meaning survives a prepended batch axis
         "layer_norm",
         "layer_norm_functional",
@@ -1244,7 +1254,9 @@ _REVIEWED_LIFTABLE_NAMES = frozenset(
         "chunk",
         "conv1d_functional",
         "conv2d_functional",
-        # MKT-1379 / MKT-1702: whole-block functional forms enter the reviewed set
+        "conv3d_functional",
+        "conv_transpose2d_functional",
+        # MKT-1379 / MKT-1702 / MKT-1704: whole-block functional forms enter the reviewed set
         # consciously -- ATen/functional stride-transparent ops
         # (values only, never raw pointers), and neither models a dense
         # copy or carries a call_module spelling.
