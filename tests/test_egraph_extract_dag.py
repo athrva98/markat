@@ -2069,3 +2069,30 @@ def test_python_reduce_core_shrinks_oversized_island_below_500() -> None:
     assert core_nodes == (0, 1)
     assert len(core.nodes) == 2
 
+
+def test_python_reduce_core_multiple_leaves_non_subset_and_duplicate_roots() -> None:
+    from markat.egraph.extract import reduce_core
+
+    # Class 0 has two leaves (covers groundable[owner] already True),
+    # Class 1 has one leaf, Class 2 has one leaf,
+    # Class 3 has two non-dominating candidates: (1,) vs (0, 2)
+    # covers both needle[i] < haystack[j] and needle[i] > haystack[j] in _is_sorted_subset.
+    l0a = _Node(0, 1.0, (), (), ENode("leaf", (), ("0a",)))
+    l0b = _Node(0, 2.0, (), (), ENode("leaf", (), ("0b",)))
+    l1 = _Node(1, 1.0, (), (), ENode("leaf", (), ("1",)))
+    l2 = _Node(2, 1.0, (), (), ENode("leaf", (), ("2",)))
+    c_mid = _Node(3, 1.0, (1,), (1,), ENode("mid", (1,), ()))
+    c_ends = _Node(3, 1.0, (0, 2), (0, 2), ENode("ends", (0, 2), ()))
+    isl = Island(
+        class_ids=(10, 11, 12, 13),
+        nodes=(l0a, l0b, l1, l2, c_mid, c_ends),
+        nodes_of=((0, 1), (2,), (3,), (4, 5)),
+        roots=(3, 3),  # duplicate root covers reachable[root] already True
+        shared=False,
+    )
+    core, core_classes, core_nodes = reduce_core(isl)
+    assert core_classes == (0, 1, 2, 3)
+    assert core_nodes == (0, 2, 3, 4, 5)
+    assert core.roots == (3, 3)
+
+
