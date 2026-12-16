@@ -1898,12 +1898,20 @@ def _entries() -> dict[str, CorpusEntry]:
     }
 
 
+def _all_entries() -> dict[str, CorpusEntry]:
+    from corpus.wave1_101 import wave1_entries
+
+    merged = _entries()
+    merged.update(wave1_entries())
+    return merged
+
+
 def _outlier_model() -> nn.Module:
     return _SmoothQuantOutlier().eval()
 
 
 #: ``name -> entry`` for the whole corpus. Sorted for deterministic parametrization.
-CORPUS: dict[str, CorpusEntry] = dict(sorted(_entries().items()))
+CORPUS: dict[str, CorpusEntry] = dict(sorted(_all_entries().items()))
 
 
 def entry(name: str) -> CorpusEntry:

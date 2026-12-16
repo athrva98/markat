@@ -490,6 +490,287 @@ def _fold_transposed_conv_bn(
     )
 
 
+def _fold_per_channel_scale(
+    gm: fx.GraphModule,
+    modules: dict[str, nn.Module],
+    producer: fx.Node,
+    mul_node: fx.Node,
+    scale_node: fx.Node,
+    skip_rewrites: set[str] | None = None,
+) -> RewriteEvent | None:
+    """Fold a trailing static per-channel ``mul`` (e.g. LayerScale) into Conv/Linear."""
+    if not _can_mutate_module(gm, str(producer.target)):
+        return None
+    mod = modules[str(producer.target)]
+    if _is_meta_module(mod):
+        return None
+    scale = _static_tensor(gm, scale_node)
+    if scale is None:
+        return None
+    out_shape = producer.meta.get("markat_shape")
+    out_rank = len(out_shape) if out_shape is not None else None
+    scale_flat = _normalize_per_channel(scale, mod, out_rank)
+    if scale_flat is None:
+        return None
+
+    weight = mod.weight.detach()
+    if scale_flat.dtype != weight.dtype or scale_flat.device != weight.device:
+        return None
+    key = next_rewrite_key(gm, "affine_folding", "per_channel_scale_fold")
+    if skip_rewrites and key in skip_rewrites:
+        return None
+    lineage_raw = mul_node.meta.get("markat_lineage")
+    carried = (lineage_raw,) if lineage_raw is not None else ()
+
+    new_weight = _apply_per_channel_scale(weight, scale_flat, mod)
+    folded = copy.deepcopy(mod)
+    with torch.no_grad():
+        folded.weight.copy_(new_weight)
+        if folded.bias is not None:
+            folded.bias.copy_(mod.bias.detach() * scale_flat)
+    _install_folded_module(gm, modules, str(producer.target), folded)
+
+    mul_node.replace_all_uses_with(producer)
+    gm.graph.erase_node(mul_node)
+    return RewriteEvent(
+        phase="affine_folding",
+        rule_name="per_channel_scale_fold",
+        description=(
+            f"Folded static per-channel scale into "
+            f"{producer.target} ({type(mod).__name__})"
+        ),
+        rewrite_id=key,
+        target_nodes=(producer.name,),
+        carried_lineage=carried,
+    )
+
+
+def _pad_conv2d_kernel(weight: torch.Tensor, target_h: int, target_w: int) -> torch.Tensor:
+    """Center-pad a 4D Conv2d kernel ``(C_out, C_in_g, kH, kW)`` to ``(target_h, target_w)``."""
+    _, _, kh, kw = weight.shape
+    if kh == target_h and kw == target_w:
+        return weight
+    pad_h = (target_h - kh) // 2
+    pad_w = (target_w - kw) // 2
+    return F.pad(weight, (pad_w, target_w - kw - pad_w, pad_h, target_h - kh - pad_h))
+
+
+def _identity_conv2d_params(
+    channels: int,
+    groups: int,
+    kh: int,
+    kw: int,
+    dtype: torch.dtype,
+    device: torch.device,
+    bn_mod: nn.BatchNorm2d | None = None,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Build an equivalent ``(kh, kw)`` Conv2d weight/bias for an identity or BatchNorm2d branch."""
+    c_per_group = channels // groups
+    weight = torch.zeros((channels, c_per_group, kh, kw), dtype=dtype, device=device)
+    cy, cx = kh // 2, kw // 2
+    if bn_mod is None:
+        for i in range(channels):
+            weight[i, i % c_per_group, cy, cx] = 1.0
+        return weight, None
+    assert bn_mod.running_mean is not None and bn_mod.running_var is not None
+    std = torch.sqrt(bn_mod.running_var.detach() + bn_mod.eps)
+    gamma = bn_mod.weight.detach() if bn_mod.weight is not None else torch.ones_like(std)
+    beta = bn_mod.bias.detach() if bn_mod.bias is not None else torch.zeros_like(std)
+    scale = (gamma / std).to(dtype=dtype, device=device)
+    bias = (beta - bn_mod.running_mean.detach() * (gamma / std)).to(dtype=dtype, device=device)
+    for i in range(channels):
+        weight[i, i % c_per_group, cy, cx] = scale[i]
+    return weight, bias
+
+
+def _collapse_parallel_conv2d(
+    gm: fx.GraphModule,
+    modules: dict[str, nn.Module],
+    skip_rewrites: set[str] | None = None,
+) -> list[RewriteEvent]:
+    """Collapse parallel Conv2d + Conv2d/BatchNorm2d/Identity branches (RepVGG-style)."""
+    events: list[RewriteEvent] = []
+    changed = True
+    while changed:
+        changed = False
+        for node in list(gm.graph.nodes):
+            if not _is_affine_op(node, _AFFINE_ADD_TARGETS, "add"):
+                continue
+            if len(node.args) != 2:
+                continue
+            lhs, rhs = node.args[0], node.args[1]
+            if not isinstance(lhs, fx.Node) or not isinstance(rhs, fx.Node) or lhs is rhs:
+                continue
+
+            def _as_conv(n: fx.Node) -> nn.Conv2d | None:
+                if n.op != "call_module" or len(n.users) != 1 or len(n.args) != 1:
+                    return None
+                m = modules.get(str(n.target))
+                if (
+                    isinstance(m, nn.Conv2d)
+                    and not _is_meta_module(m)
+                    and _can_mutate_module(gm, str(n.target))
+                    and m.padding_mode == "zeros"
+                ):
+                    return m
+                return None
+
+            c_lhs = _as_conv(lhs)
+            c_rhs = _as_conv(rhs)
+            if c_lhs is None and c_rhs is None:
+                continue
+
+            # Orient so primary is a Conv2d with >= kernel area (if both are Conv2d).
+            if c_lhs is not None and c_rhs is not None:
+                if (c_lhs.kernel_size[0] * c_lhs.kernel_size[1]) >= (
+                    c_rhs.kernel_size[0] * c_rhs.kernel_size[1]
+                ):
+                    prim_node, prim_mod, sec_node, sec_mod = lhs, c_lhs, rhs, c_rhs
+                else:
+                    prim_node, prim_mod, sec_node, sec_mod = rhs, c_rhs, lhs, c_lhs
+            elif c_lhs is not None:
+                prim_node, prim_mod, sec_node, sec_mod = lhs, c_lhs, rhs, None
+            else:
+                prim_node, prim_mod, sec_node, sec_mod = rhs, c_rhs, lhs, None
+
+            assert prim_mod is not None
+            shared_in = prim_node.args[0]
+            if not isinstance(shared_in, fx.Node):
+                continue
+
+            kh_p, kw_p = prim_mod.kernel_size
+            pad_h_p, pad_w_p = prim_mod.padding if isinstance(prim_mod.padding, tuple) else (0, 0)
+            w_p = prim_mod.weight.detach()
+            b_p = prim_mod.bias.detach() if prim_mod.bias is not None else None
+
+            if sec_mod is not None:
+                if len(sec_node.args) != 1 or sec_node.args[0] is not shared_in:
+                    continue
+                if (
+                    prim_mod.in_channels != sec_mod.in_channels
+                    or prim_mod.out_channels != sec_mod.out_channels
+                    or prim_mod.stride != sec_mod.stride
+                    or prim_mod.dilation != sec_mod.dilation
+                    or prim_mod.groups != sec_mod.groups
+                ):
+                    continue
+                kh_s, kw_s = sec_mod.kernel_size
+                pad_h_s, pad_w_s = sec_mod.padding if isinstance(sec_mod.padding, tuple) else (0, 0)
+                if (
+                    kh_s > kh_p
+                    or kw_s > kw_p
+                    or (kh_p - kh_s) % 2 != 0
+                    or (kw_p - kw_s) % 2 != 0
+                    or pad_h_p - pad_h_s != (kh_p - kh_s) // 2
+                    or pad_w_p - pad_w_s != (kw_p - kw_s) // 2
+                ):
+                    continue
+                w_s = sec_mod.weight.detach()
+                b_s = sec_mod.bias.detach() if sec_mod.bias is not None else None
+                if w_s.dtype != w_p.dtype or w_s.device != w_p.device:
+                    continue
+                w_s_padded = _pad_conv2d_kernel(w_s, kh_p, kw_p)
+                sec_desc = f"{sec_node.target} (Conv2d)"
+            else:
+                # Secondary branch is either BatchNorm2d(shared_in) or identity(shared_in).
+                if (
+                    prim_mod.in_channels != prim_mod.out_channels
+                    or prim_mod.stride != (1, 1)
+                    or prim_mod.dilation != (1, 1)
+                    or kh_p % 2 != 1
+                    or kw_p % 2 != 1
+                    or pad_h_p != kh_p // 2
+                    or pad_w_p != kw_p // 2
+                ):
+                    continue
+                if sec_node is shared_in:
+                    bn_mod = None
+                    sec_desc = "identity"
+                elif (
+                    sec_node.op == "call_module"
+                    and len(sec_node.users) == 1
+                    and len(sec_node.args) == 1
+                    and sec_node.args[0] is shared_in
+                    and isinstance(modules.get(str(sec_node.target)), nn.BatchNorm2d)
+                    and not _is_meta_module(modules[str(sec_node.target)])
+                ):
+                    bn_mod = modules[str(sec_node.target)]
+                    assert isinstance(bn_mod, nn.BatchNorm2d)
+                    if bn_mod.weight is not None and (
+                        bn_mod.weight.dtype != w_p.dtype or bn_mod.weight.device != w_p.device
+                    ):
+                        continue
+                    sec_desc = f"{sec_node.target} (BatchNorm2d)"
+                else:
+                    continue
+                w_s_padded, b_s = _identity_conv2d_params(
+                    prim_mod.out_channels,
+                    prim_mod.groups,
+                    kh_p,
+                    kw_p,
+                    w_p.dtype,
+                    w_p.device,
+                    bn_mod=bn_mod,
+                )
+
+            key = next_rewrite_key(gm, "affine_folding", "parallel_conv2d_collapse")
+            if skip_rewrites and key in skip_rewrites:
+                continue
+
+            new_weight = w_p + w_s_padded
+            if b_p is not None and b_s is not None:
+                new_bias: torch.Tensor | None = b_p + b_s
+            elif b_p is not None:
+                new_bias = b_p.clone()
+            elif b_s is not None:
+                new_bias = b_s.clone()
+            else:
+                new_bias = None
+
+            fused = nn.Conv2d(
+                prim_mod.in_channels,
+                prim_mod.out_channels,
+                kernel_size=prim_mod.kernel_size,
+                stride=prim_mod.stride,
+                padding=prim_mod.padding,
+                dilation=prim_mod.dilation,
+                groups=prim_mod.groups,
+                bias=new_bias is not None,
+                padding_mode=prim_mod.padding_mode,
+                dtype=w_p.dtype,
+                device=w_p.device,
+            ).eval()
+            with torch.no_grad():
+                fused.weight.copy_(new_weight)
+                if new_bias is not None and fused.bias is not None:
+                    fused.bias.copy_(new_bias)
+            for p in fused.parameters():
+                p.requires_grad_(False)
+            _set_submodule(gm, str(prim_node.target), fused)
+            modules[str(prim_node.target)] = fused
+
+            lineage_raw = node.meta.get("markat_lineage")
+            carried = (lineage_raw,) if lineage_raw is not None else ()
+            node.replace_all_uses_with(prim_node)
+            gm.graph.erase_node(node)
+            if sec_node is not shared_in and len(sec_node.users) == 0:
+                gm.graph.erase_node(sec_node)
+
+            events.append(
+                RewriteEvent(
+                    phase="affine_folding",
+                    rule_name="parallel_conv2d_collapse",
+                    description=f"Collapsed parallel {sec_desc} into {prim_node.target} (Conv2d)",
+                    rewrite_id=key,
+                    target_nodes=(prim_node.name,),
+                    carried_lineage=carried,
+                )
+            )
+            changed = True
+            break
+    return events
+
+
 def _fold_per_channel_affine(
     gm: fx.GraphModule,
     modules: dict[str, nn.Module],
@@ -1093,9 +1374,15 @@ def fold_affine_norms(
     # 3b. Functional/ATen Conv/Linear+BatchNorm and LayerNorm+Linear (torch.export)
     events.extend(_fold_functional_norms(gm, skip_rewrites))
 
-    # 4. Static per-channel Mul/Add chains into a preceding Conv1d/2d/3d,
-    #    ConvTranspose2d, or Linear. Remove nodes made dead by the norm fusions
-    #    first so a fused producer really has the chain as its only consumer.
+    # 3c. Structural re-parameterization: collapse parallel Conv2d + Conv2d/BN/Identity
+    if events:
+        gm.graph.eliminate_dead_code()
+    events.extend(_collapse_parallel_conv2d(gm, modules, skip_rewrites))
+
+    # 4. Static per-channel Mul/Add chains (and single-op LayerScale Mul) into a
+    #    preceding Conv1d/2d/3d, ConvTranspose2d, or Linear. Remove nodes made dead
+    #    by the norm fusions first so a fused producer really has the chain as its
+    #    only consumer.
     if events:
         gm.graph.eliminate_dead_code()
 
@@ -1110,31 +1397,41 @@ def fold_affine_norms(
             continue
         first = producer_users[0]
         first_users = list(first.users.keys())
-        if len(first_users) != 1:
-            continue
-        second = first_users[0]
+        if len(first_users) == 1:
+            second = first_users[0]
+            if _is_affine_op(first, _AFFINE_MUL_TARGETS, "mul") and _is_affine_op(
+                second, _AFFINE_ADD_TARGETS, "add"
+            ):
+                scale_node = _other_operand(first, producer)
+                shift_node = _other_operand(second, first)
+                if scale_node is not None and shift_node is not None:
+                    event = _fold_per_channel_affine(
+                        gm, modules, producer, first, second, "mul_add", scale_node, shift_node, skip_rewrites
+                    )
+                    if event is not None:
+                        events.append(event)
+                        continue
+            elif _is_affine_op(first, _AFFINE_ADD_TARGETS, "add") and _is_affine_op(
+                second, _AFFINE_MUL_TARGETS, "mul"
+            ):
+                shift_node = _other_operand(first, producer)
+                scale_node = _other_operand(second, first)
+                if scale_node is not None and shift_node is not None:
+                    event = _fold_per_channel_affine(
+                        gm, modules, producer, first, second, "add_mul", scale_node, shift_node, skip_rewrites
+                    )
+                    if event is not None:
+                        events.append(event)
+                        continue
 
-        if _is_affine_op(first, _AFFINE_MUL_TARGETS, "mul") and _is_affine_op(
-            second, _AFFINE_ADD_TARGETS, "add"
-        ):
-            order = "mul_add"
+        if _is_affine_op(first, _AFFINE_MUL_TARGETS, "mul"):
             scale_node = _other_operand(first, producer)
-            shift_node = _other_operand(second, first)
-        elif _is_affine_op(first, _AFFINE_ADD_TARGETS, "add") and _is_affine_op(
-            second, _AFFINE_MUL_TARGETS, "mul"
-        ):
-            order = "add_mul"
-            shift_node = _other_operand(first, producer)
-            scale_node = _other_operand(second, first)
-        else:
-            continue
-        if scale_node is None or shift_node is None:
-            continue
-        event = _fold_per_channel_affine(
-            gm, modules, producer, first, second, order, scale_node, shift_node, skip_rewrites
-        )
-        if event is not None:
-            events.append(event)
+            if scale_node is not None:
+                event = _fold_per_channel_scale(
+                    gm, modules, producer, first, scale_node, skip_rewrites
+                )
+                if event is not None:
+                    events.append(event)
 
     if events:
         gm.graph.eliminate_dead_code()

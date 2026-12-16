@@ -722,3 +722,99 @@ def test_fold_functional_norms_preserves_parameter_bytes_and_orig_module_name() 
     assert linear_nodes[0].meta.get("orig_module_name") == "action_head"
 
 
+def test_collapse_parallel_conv2d_repvgg_and_identity() -> None:
+    torch.manual_seed(201)
+
+    class _RepVGG(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.conv3 = nn.Conv2d(8, 8, 3, padding=1, bias=False)
+            self.bn3 = nn.BatchNorm2d(8)
+            self.conv1 = nn.Conv2d(8, 8, 1, padding=0, bias=False)
+            self.bn1 = nn.BatchNorm2d(8)
+            self.bn_id = nn.BatchNorm2d(8)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return torch.relu(self.bn3(self.conv3(x)) + self.bn1(self.conv1(x)) + self.bn_id(x))
+
+    model = _RepVGG().eval()
+    gm = fx.symbolic_trace(model)
+    x = torch.randn(2, 8, 8, 8)
+    with torch.no_grad():
+        ref = gm(x)
+    events = fold_affine_norms(gm)
+    collapse_events = [e for e in events if e.rule_name == "parallel_conv2d_collapse"]
+    assert len(collapse_events) == 2
+    convs = [m for m in gm.modules() if isinstance(m, nn.Conv2d)]
+    assert len(convs) == 1
+    assert not any(isinstance(m, nn.BatchNorm2d) for m in gm.modules())
+    with torch.no_grad():
+        assert torch.allclose(gm(x), ref, atol=1e-5)
+
+    # Raw identity skip branch (without BatchNorm2d) also collapses cleanly.
+    class _ConvPlusId(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.conv3 = nn.Conv2d(8, 8, 3, padding=1, bias=True)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.conv3(x) + x
+
+    m_id = _ConvPlusId().eval()
+    gm_id = fx.symbolic_trace(m_id)
+    with torch.no_grad():
+        ref_id = gm_id(x)
+    events_id = fold_affine_norms(gm_id)
+    assert [e.rule_name for e in events_id] == ["parallel_conv2d_collapse"]
+    assert not any(n.target is operator.add for n in gm_id.graph.nodes)
+    with torch.no_grad():
+        assert torch.allclose(gm_id(x), ref_id, atol=1e-5)
+
+
+def test_collapse_parallel_conv2d_rejects_mismatched_branches() -> None:
+    torch.manual_seed(202)
+
+    class _MismatchStride(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.conv_s2 = nn.Conv2d(8, 8, 3, stride=2, padding=1)
+            self.conv_s1 = nn.Conv2d(8, 8, 1, stride=1, padding=0)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.conv_s2(x[:, :, ::2, ::2]) + self.conv_s1(x[:, :, ::2, ::2])
+
+    gm = fx.symbolic_trace(_MismatchStride().eval())
+    assert fold_affine_norms(gm) == []
+
+
+def test_fold_per_channel_scale_layerscale() -> None:
+    torch.manual_seed(203)
+
+    class _LayerScaleBlock(nn.Module):
+        def __init__(self, bias: bool) -> None:
+            super().__init__()
+            self.fc = nn.Linear(8, 12, bias=bias)
+            self.ls = nn.Parameter(torch.randn(12))
+            self.conv = nn.Conv2d(4, 6, 3, padding=1, bias=bias)
+            self.conv_ls = nn.Parameter(torch.randn(6, 1, 1))
+
+        def forward(self, x: torch.Tensor, img: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            return self.fc(x) * self.ls, self.conv(img) * self.conv_ls
+
+    for bias in (True, False):
+        model = _LayerScaleBlock(bias=bias).eval()
+        gm = fx.symbolic_trace(model)
+        x = torch.randn(2, 8)
+        img = torch.randn(2, 4, 6, 6)
+        with torch.no_grad():
+            ref = gm(x, img)
+        events = fold_affine_norms(gm)
+        assert [e.rule_name for e in events] == ["per_channel_scale_fold", "per_channel_scale_fold"]
+        assert not any(n.target is operator.mul for n in gm.graph.nodes)
+        with torch.no_grad():
+            out_x, out_img = gm(x, img)
+            assert torch.allclose(out_x, ref[0], atol=1e-5)
+            assert torch.allclose(out_img, ref[1], atol=1e-5)
+
+
+
