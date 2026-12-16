@@ -89,6 +89,10 @@ pub const RULE_NAMES: [&str; 70] = [
     "sdpa_reshape_batch",
 ];
 
+/// Head-split/merge-aware SDPA restructuring rule names (MKT-1405 / GH#329 slice 3).
+pub const SDPA_HEAD_RULE_NAMES: [&str; 2] =
+    ["sdpa_head_split_transpose", "sdpa_head_split_permute"];
+
 /// Layout e-nodes the slot map composes.
 pub const LAYOUT_OPS: [&str; 7] = [
     "permute",
@@ -269,6 +273,8 @@ pub fn pattern_for(name: &str) -> Option<Pattern> {
         "layer_norm_reshape_outer" | "sdpa_reshape_batch" => {
             Pattern::op("reshape", vec![Pattern::var("x")])
         }
+        "sdpa_head_split_transpose" => Pattern::op("transpose", vec![Pattern::var("x")]),
+        "sdpa_head_split_permute" => Pattern::op("permute", vec![Pattern::var("x")]),
         _ => return None,
     };
     Some(pattern)
@@ -1359,6 +1365,131 @@ fn apply_layer_norm_outer(eg: &mut EGraph, cid: usize, x: usize, layout_op: &str
 /// Declines: causal SDPA (mask/causal interaction is not inherited),
 /// rank-mismatched operands, partial-rank batch masks, broadcast
 /// operands under batch reshape, seq/head-dim contact, dtype mismatch.
+fn is_head_seq_swap(node: &ENode, rank: usize) -> bool {
+    if rank != 4 {
+        return false;
+    }
+    match node.op.as_str() {
+        "transpose" if node.attrs.len() == 2 => {
+            let (Some(d0), Some(d1)) = (attr_int(node, 0), attr_int(node, 1)) else {
+                return false;
+            };
+            let p0 = d0.rem_euclid(4);
+            let p1 = d1.rem_euclid(4);
+            (p0 == 1 && p1 == 2) || (p0 == 2 && p1 == 1)
+        }
+        "permute" => {
+            let Some(perm) = attr_int_tuple(node, 0) else {
+                return false;
+            };
+            if perm.len() != 4 {
+                return false;
+            }
+            let norm: Vec<i64> = perm.iter().map(|d| d.rem_euclid(4)).collect();
+            norm == [0, 2, 1, 3]
+        }
+        _ => false,
+    }
+}
+
+/// Unwrap a `(B, H, S, D)` head<->seq layout (`transpose(1,2)` or `permute(0,2,1,3)`)
+/// back to `(B, S, H, D)` for `sdpa_head_split_*`.
+fn unwrap_bshd_operand(eg: &mut EGraph, cid: usize) -> Option<(usize, Vec<i64>)> {
+    let root = eg.find(cid);
+    for node in nodes_of(eg, root) {
+        if node.args.len() != 1 || !is_head_seq_swap(&node, 4) {
+            continue;
+        }
+        let inner = eg.find(node.args[0]);
+        if let Some(sh) = concrete(eg, inner) {
+            if sh.len() == 4 {
+                return Some((inner, sh));
+            }
+        }
+    }
+    None
+}
+
+/// MKT-1405 (GH#329 slice 3): fold head-split/merge `transpose(1,2)` /
+/// `permute(0,2,1,3)` around `sdpa` into `sdpa_bshd(q_bshd, k_bshd, v_bshd[, mask])`,
+/// preserving GQA broadcast, causal/2D/4D masks, and scale/dropout attrs.
+fn apply_sdpa_head_split(eg: &mut EGraph, cid: usize, x: usize, layout_op: &str) -> Option<usize> {
+    let x = eg.find(x);
+    let outer = crosswall_first_outer(eg, cid, x, layout_op)?;
+    if !is_head_seq_swap(&outer, 4) {
+        return None;
+    }
+    let sdpa = nodes_of(eg, x).into_iter().find(|node| node.op == "sdpa")?;
+    if !(sdpa.args.len() == 3 || sdpa.args.len() == 4) || sdpa.attrs.len() != 3 {
+        return None;
+    }
+    let (q_bshd, q_s) = unwrap_bshd_operand(eg, sdpa.args[0])?;
+    let (k_bshd, k_s) = unwrap_bshd_operand(eg, sdpa.args[1])?;
+    let (v_bshd, v_s) = unwrap_bshd_operand(eg, sdpa.args[2])?;
+
+    // (B, S, H, D): validate batch, head (MHA or GQA), seq_k==seq_v, and head_dim.
+    let (b, seq_q, h_q, d_qk) = (q_s[0], q_s[1], q_s[2], q_s[3]);
+    let (bk, seq_k, h_k, dk) = (k_s[0], k_s[1], k_s[2], k_s[3]);
+    let (bv, seq_v, h_v, d_v) = (v_s[0], v_s[1], v_s[2], v_s[3]);
+    if b != bk
+        || b != bv
+        || d_qk != dk
+        || seq_k != seq_v
+        || h_k != h_v
+        || h_k == 0
+        || h_q % h_k != 0
+    {
+        return None;
+    }
+
+    // Dtype fidelity across operands and output.
+    let result_tag = dtype_tag_of(&meta(eg, cid).dtype).to_string();
+    let q_tag = dtype_tag_of(&meta(eg, q_bshd).dtype).to_string();
+    let k_tag = dtype_tag_of(&meta(eg, k_bshd).dtype).to_string();
+    let v_tag = dtype_tag_of(&meta(eg, v_bshd).dtype).to_string();
+    let x_tag = dtype_tag_of(&meta(eg, x).dtype).to_string();
+    if result_tag.is_empty()
+        || result_tag != q_tag
+        || k_tag != q_tag
+        || v_tag != q_tag
+        || x_tag != q_tag
+    {
+        return None;
+    }
+
+    // Mask fidelity: 2D (1|seq_q, 1|seq_k) or 4D (1|B, 1|H_q, 1|seq_q, 1|seq_k).
+    let mut new_args = vec![q_bshd, k_bshd, v_bshd];
+    if sdpa.args.len() == 4 {
+        let mask_cid = eg.find(sdpa.args[3]);
+        let mask_s = concrete(eg, mask_cid)?;
+        let valid_mask = match mask_s.as_slice() {
+            [mq, mk] => (*mq == 1 || *mq == seq_q) && (*mk == 1 || *mk == seq_k),
+            [mb, mh, mq, mk] => {
+                (*mb == 1 || *mb == b)
+                    && (*mh == 1 || *mh == h_q)
+                    && (*mq == 1 || *mq == seq_q)
+                    && (*mk == 1 || *mk == seq_k)
+            }
+            _ => false,
+        };
+        if !valid_mask {
+            return None;
+        }
+        new_args.push(mask_cid);
+    }
+
+    let out_shape = dims_of(&[b, seq_q, h_q, d_v]);
+    let mut cid_meta = meta(eg, cid);
+    cid_meta.shape = Some(out_shape);
+    Some(add_node_attrs(
+        eg,
+        "sdpa_bshd",
+        new_args,
+        sdpa.attrs,
+        cid_meta,
+    ))
+}
+
 fn apply_sdpa_batch(eg: &mut EGraph, cid: usize, x: usize, layout_op: &str) -> Option<usize> {
     let x = eg.find(x);
     let outer = crosswall_first_outer(eg, cid, x, layout_op)?;
@@ -1956,6 +2087,8 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
         "sdpa_transpose_batch" => return apply_sdpa_batch(eg, cid, x, "transpose"),
         "sdpa_permute_batch" => return apply_sdpa_batch(eg, cid, x, "permute"),
         "sdpa_reshape_batch" => return apply_sdpa_batch(eg, cid, x, "reshape"),
+        "sdpa_head_split_transpose" => return apply_sdpa_head_split(eg, cid, x, "transpose"),
+        "sdpa_head_split_permute" => return apply_sdpa_head_split(eg, cid, x, "permute"),
         _ => {}
     }
 

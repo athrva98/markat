@@ -76,6 +76,17 @@ def standard_rule_names(backend: Any = None) -> list[str]:
     return [name for name in names if not name.startswith(_SLOT_ALGEBRA_RULE_PREFIXES)]
 
 
+def sdpa_head_rule_names(backend: Any = None) -> list[str]:
+    """Names of the head-split/merge-aware SDPA restructuring rules (MKT-1405)."""
+    module = _rs if backend is None else backend
+    if module is None:
+        raise RuntimeError(
+            "markat._egraph_rs is not installed; build it with "
+            "`maturin develop --release` to use the e-graph engine"
+        )
+    return list(module.RustEGraph.sdpa_head_rule_names())
+
+
 def require_rust_extension() -> bool:
     """Return whether the test/CI harness requires the extension.
 
@@ -742,5 +753,6 @@ __all__ = [
     "make_egraph",
     "require_rust_extension",
     "rust_extension_available",
+    "sdpa_head_rule_names",
     "standard_rule_names",
 ]
