@@ -4731,7 +4731,13 @@ def run_egraph_simplification(
         post_best = eg_i.extract_best(
             _make_enode_cost_fn(cost_model, typical_bindings, fusion_profile),
             roots=sink_classes_i,
+            max_peak_memory_bytes=config.egraph_max_peak_memory_bytes,
+            bindings=typical_bindings,
         )
+        if not post_best and sink_classes_i:
+            record["outcome"] = "declined"
+            record["pre_best"] = pre_best
+            continue
         post_costs: dict[BindingKey, float] = {
             key: _fixed_selection_cost(
                 post_best,
@@ -4948,7 +4954,11 @@ def run_egraph_simplification(
         post_best_j = eg_j.extract_best(
             _make_enode_cost_fn(cost_model, typical_bindings, fusion_profile),
             roots=sink_classes_j,
+            max_peak_memory_bytes=config.egraph_max_peak_memory_bytes,
+            bindings=typical_bindings,
         )
+        if not post_best_j and sink_classes_j:
+            return None
         post_costs_j: dict[BindingKey, float] = {
             key: _fixed_selection_cost(
                 post_best_j,
