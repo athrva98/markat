@@ -10,8 +10,8 @@
 use std::time::Instant;
 
 use markat_egraph_rs::extract_dag::{
-    peak_live_memory, solve_island, solve_island_with_memory_budget, Island, Mode, NodeSpec,
-    BOUNDED_SEARCH_MULTIPLIER, MAX_EXACT_EXPANSIONS, MAX_EXACT_NODES, TIE_EPS,
+    peak_live_memory, reduce_core, solve_island, solve_island_with_memory_budget, Island, Mode,
+    NodeSpec, BOUNDED_SEARCH_MULTIPLIER, MAX_EXACT_EXPANSIONS, MAX_EXACT_NODES, TIE_EPS,
 };
 
 /// Build an island from `(class, cost, children)` triples.
@@ -805,4 +805,77 @@ fn bounded_search_reports_gap_on_timeout_and_skips_above_multiplier() {
         solve_island_with_memory_budget(&mem_isl, MAX_EXACT_NODES, MAX_EXACT_EXPANSIONS, Some(1.0));
     assert!(!infeasible.feasible);
     assert_eq!(infeasible.optimality_gap(), 0.0);
+}
+
+#[test]
+fn reduce_core_prunes_dead_cyclic_and_dominated_cascades() {
+    // Class 0: leaf (cost 1.0)
+    // Class 1: dead unreachable leaf (cost 1.0)
+    // Class 2: cyclic-only pair with class 3 (non-groundable)
+    // Class 4: exclusive child of dominated node in root (cost 2.0)
+    // Class 5 (root):
+    //   - node 5: cost 10.0, children [0, 4] (dominated by node 6!)
+    //   - node 6: cost 3.0, children [0]
+    //   - node 7: cost 0.5, children [2] (non-groundable because class 2 is cyclic-only)
+    // Pruning node 5 makes class 4 unreachable, cascading to prune node 4.
+    let mut isl = island(
+        6,
+        &[
+            (0, 1.0, &[]),
+            (1, 1.0, &[]),
+            (2, 1.0, &[3]),
+            (3, 1.0, &[2]),
+            (4, 2.0, &[0]),
+            (5, 10.0, &[0, 4]),
+            (5, 3.0, &[0]),
+            (5, 0.5, &[2]),
+        ],
+        &[5],
+    );
+    isl.class_bytes = vec![10.0, 20.0, 30.0, 40.0, 50.0, 60.0];
+
+    let (core, core_classes, core_nodes) = reduce_core(&isl);
+    assert_eq!(core_classes, vec![0, 5]);
+    assert_eq!(core_nodes, vec![0, 6]);
+    assert_eq!(core.num_classes, 2);
+    assert_eq!(core.nodes.len(), 2);
+    assert_eq!(core.roots, vec![1]);
+    assert_eq!(core.class_bytes, vec![10.0, 60.0]);
+
+    // Empty / rootless islands reduce to empty core.
+    let empty = island(1, &[(0, 1.0, &[])], &[]);
+    let (empty_core, ec, en) = reduce_core(&empty);
+    assert_eq!(empty_core.num_classes, 0);
+    assert!(ec.is_empty());
+    assert!(en.is_empty());
+}
+
+#[test]
+fn reduce_core_solves_oversized_island_exactly_beyond_500_nodes() {
+    // Build a diamond DAG with 5 shared-projection consumers (~22 nodes) plus
+    // 550 dominated/unreachable candidate e-nodes (total > MAX_EXACT_NODES = 500).
+    // Before core reduction this would hit the 500-node greedy cliff; after
+    // reduce_core it shrinks below 500 and solves Mode::Exact with optimal cost.
+    let mut isl = fanout_island(5, 600.0);
+    let base_nodes = isl.nodes.len();
+    assert!(base_nodes < 50);
+
+    // Add 550 dominated alternatives on class 2 (cost 200.0 > 100.0, same children [0, 1])
+    // and an unreachable component.
+    for _ in 0..550 {
+        isl.nodes.push(NodeSpec {
+            class: 2,
+            cost: 200.0,
+            children: vec![0, 1],
+            refs: vec![0, 1],
+        });
+    }
+    assert!(isl.nodes.len() > MAX_EXACT_NODES);
+
+    let sol = solve_island(&isl, MAX_EXACT_NODES, MAX_EXACT_EXPANSIONS);
+    assert_eq!(sol.mode, Mode::Exact);
+    assert!(sol.exact);
+    // Optimal single-payment cost: projection(100) + 5*reuse(1) + 4*add(1) = 109.0.
+    assert!((sol.total - 109.0).abs() < TIE_EPS);
+    assert_eq!(sol.selection.len(), isl.num_classes);
 }

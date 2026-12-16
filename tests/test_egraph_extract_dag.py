@@ -2000,3 +2000,72 @@ def test_bounded_search_beyond_500_nodes_solves_exactly_and_reports_gap() -> Non
     )
     assert infeasible.optimality_gap == 0.0
 
+
+def test_python_reduce_core_prunes_dead_cyclic_and_dominated_cascades() -> None:
+    from markat.egraph.extract import reduce_core
+
+    n0 = _Node(0, 1.0, (), (), ENode("leaf", (), ("x",)))
+    n1 = _Node(1, 1.0, (), (), ENode("leaf", (), ("dead",)))
+    n2 = _Node(2, 1.0, (3,), (3,), ENode("loop_a", (3,), ()))
+    n3 = _Node(3, 1.0, (2,), (2,), ENode("loop_b", (2,), ()))
+    n4 = _Node(4, 2.0, (0,), (0,), ENode("extra", (0,), ()))
+    n5 = _Node(5, 10.0, (0, 4), (0, 4), ENode("dom", (0, 4), ()))
+    n6 = _Node(5, 3.0, (0,), (0,), ENode("best", (0,), ()))
+    n7 = _Node(5, 0.5, (2,), (2,), ENode("bad_cycle", (2,), ()))
+    # Also test tie-breaking / non-subset skip inside Pass C.
+    n8 = _Node(5, 3.0, (0, 4), (0, 4), ENode("tie_dom", (0, 4), ()))
+    n9 = _Node(5, 12.0, (0,), (0,), ENode("worse_same", (0,), ()))
+
+    nodes = (n0, n1, n2, n3, n4, n5, n6, n7, n8, n9)
+    isl = Island(
+        class_ids=(10, 11, 12, 13, 14, 15),
+        nodes=nodes,
+        nodes_of=((0,), (1,), (2,), (3,), (4,), (5, 6, 7, 8, 9)),
+        roots=(5,),
+        shared=True,
+    )
+    core, core_classes, core_nodes = reduce_core(isl)
+    assert core_classes == (0, 5)
+    assert core_nodes == (0, 6)
+    assert core.class_ids == (10, 15)
+    assert core.roots == (1,)
+    assert len(core.nodes) == 2
+    assert core.shared is False
+
+    # Empty / rootless island fast-path.
+    empty = Island(
+        class_ids=(10,),
+        nodes=(n0,),
+        nodes_of=((0,),),
+        roots=(),
+        shared=False,
+    )
+    empty_core, ec, en = reduce_core(empty)
+    assert empty_core.num_classes == 0
+    assert ec == ()
+    assert en == ()
+
+
+def test_python_reduce_core_shrinks_oversized_island_below_500() -> None:
+    from markat.egraph.extract import reduce_core
+
+    leaf = _Node(0, 1.0, (), (), ENode("leaf", (), ("x",)))
+    best = _Node(1, 2.0, (0,), (0,), ENode("best", (0,), ()))
+    dominated = [
+        _Node(1, 50.0 + i, (0,), (0,), ENode("dup", (0,), (i,)))
+        for i in range(550)
+    ]
+    nodes = (leaf, best, *dominated)
+    isl = Island(
+        class_ids=(100, 101),
+        nodes=nodes,
+        nodes_of=((0,), tuple(range(1, len(nodes)))),
+        roots=(1,),
+        shared=False,
+    )
+    assert len(isl.nodes) > MAX_EXACT_NODES
+    core, core_classes, core_nodes = reduce_core(isl)
+    assert core_classes == (0, 1)
+    assert core_nodes == (0, 1)
+    assert len(core.nodes) == 2
+
