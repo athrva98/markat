@@ -698,20 +698,17 @@ def test_adapter_extract_best_reports_real_expansions(monkeypatch: pytest.Monkey
         return {"cheap": 1.0, "expensive": 10.0}.get(enode.op, 0.0)
 
     captured: list[Any] = []
-    real_extract = extract_mod.extract_best
+    real_extract = EGraphEngine.extract_best
 
-    def capturing(graph, node_cost_fn, roots=None, **kwargs):
-        selection, solution = extract_mod.extract_best_with_stats(
-            graph, node_cost_fn, roots, **kwargs
+    def capturing(self_engine, node_cost_fn, roots=None, **kwargs):
+        selection, solution = self_engine.extract_best_with_stats(
+            node_cost_fn, roots, **kwargs
         )
         captured.append(solution)
         return selection
 
-    extract_mod.extract_best = capturing
-    try:
-        best = engine.extract_best(cost)
-    finally:
-        extract_mod.extract_best = real_extract
+    monkeypatch.setattr(EGraphEngine, "extract_best", capturing)
+    best = engine.extract_best(cost)
     assert best[engine.find(root)][1].op == "cheap"
     assert [solution.expansions for solution in captured] == [1]
 
@@ -1181,9 +1178,11 @@ def test_extract_best_skips_snapshot_on_native_path(monkeypatch: pytest.MonkeyPa
 
     monkeypatch.setattr(engine, "_sync_from_rust", counting_sync)
     fn = _standard_fn({})
-    native_sel = engine.extract_best(fn, roots=[n2])
+    native_sel, native_sol = engine.extract_best_with_stats(fn, roots=[n2])
     assert sync_calls == 0
     assert engine._stale is True
+    assert native_sol.mode == "exact"
+    assert native_sol.exact is True
 
     # Parity check against the unmarked (Python-priced) path.
     oracle_sel = engine.extract_best(_unmarked(fn), roots=[n2])

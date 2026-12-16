@@ -111,6 +111,7 @@ mod python_api {
     /// Python-facing snapshot entry: class id, metadata, bounds, conflict
     /// poison (MKT-1381), and e-nodes.
     type PyNativeSelection = Vec<(usize, f64, String, Vec<usize>, Vec<PyObject>)>;
+    type PyNativeExtraction = (PyNativeSelection, String, bool, f64, f64, f64, usize);
     type PyClassSnapshot = (
         usize,
         Option<PyObject>,
@@ -559,7 +560,7 @@ mod python_api {
             reformat_edge_copies: Option<f64>,
             max_exact_nodes: usize,
             max_expansions: usize,
-        ) -> PyResult<Option<PyNativeSelection>> {
+        ) -> PyResult<Option<PyNativeExtraction>> {
             if let Some(ref req_roots) = roots {
                 for &cid in req_roots {
                     self.validate_id(cid)?;
@@ -567,7 +568,15 @@ mod python_api {
             }
             let live = self.inner.root_ids();
             if live.is_empty() {
-                return Ok(Some(Vec::new()));
+                return Ok(Some((
+                    Vec::new(),
+                    "tree".to_string(),
+                    true,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0,
+                )));
             }
             let index_of: HashMap<usize, usize> =
                 live.iter().enumerate().map(|(i, &cid)| (cid, i)).collect();
@@ -658,22 +667,23 @@ mod python_api {
                 if resolvable[owner] {
                     continue;
                 }
-                let resolving = nodes_by_owner[owner]
+                if let Some(resolving) = nodes_by_owner[owner]
                     .iter()
                     .copied()
                     .find(|&nid| unresolved[nid] == 0)
-                    .unwrap();
-                resolvable[owner] = true;
-                rank[owner] = 1 + raw[resolving]
-                    .children
-                    .iter()
-                    .map(|&ch| rank[ch])
-                    .max()
-                    .unwrap_or(0);
-                for &(nid, parent_owner) in &parents_of[owner] {
-                    unresolved[nid] -= 1;
-                    if unresolved[nid] == 0 && !resolvable[parent_owner] {
-                        queue.push_back(parent_owner);
+                {
+                    resolvable[owner] = true;
+                    rank[owner] = 1 + raw[resolving]
+                        .children
+                        .iter()
+                        .map(|&ch| rank[ch])
+                        .max()
+                        .unwrap_or(0);
+                    for &(nid, parent_owner) in &parents_of[owner] {
+                        unresolved[nid] -= 1;
+                        if unresolved[nid] == 0 && !resolvable[parent_owner] {
+                            queue.push_back(parent_owner);
+                        }
                     }
                 }
             }
@@ -724,43 +734,58 @@ mod python_api {
             let mut cost_nodes: Vec<CostNode> = Vec::new();
             let mut raw_indices: Vec<usize> = Vec::new();
             for &orig_owner in &resolvable_index {
-                let new_owner = remap[orig_owner].unwrap();
-                for &raw_id in &nodes_by_owner[orig_owner] {
-                    let entry = &raw[raw_id];
-                    if !entry.children.iter().all(|&ch| resolvable[ch]) {
-                        continue;
+                if let Some(new_owner) = remap[orig_owner] {
+                    for &raw_id in &nodes_by_owner[orig_owner] {
+                        let entry = &raw[raw_id];
+                        if !entry.children.iter().all(|&ch| resolvable[ch]) {
+                            continue;
+                        }
+                        if let Some(refs) = entry
+                            .children
+                            .iter()
+                            .map(|&ch| remap[ch])
+                            .collect::<Option<Vec<usize>>>()
+                        {
+                            let mut children = refs.clone();
+                            children.sort_unstable();
+                            children.dedup();
+                            island_nodes.push(NodeSpec {
+                                class: new_owner,
+                                cost: 0.0,
+                                children,
+                                refs,
+                            });
+                            cost_nodes.push(CostNode {
+                                op: entry.op.clone(),
+                                args: entry.children.clone(),
+                                attrs: entry.attrs.clone(),
+                            });
+                            raw_indices.push(raw_id);
+                        }
                     }
-                    let refs: Vec<usize> = entry
-                        .children
-                        .iter()
-                        .map(|&ch| remap[ch].unwrap())
-                        .collect();
-                    let mut children = refs.clone();
-                    children.sort_unstable();
-                    children.dedup();
-                    island_nodes.push(NodeSpec {
-                        class: new_owner,
-                        cost: 0.0,
-                        children,
-                        refs,
-                    });
-                    cost_nodes.push(CostNode {
-                        op: entry.op.clone(),
-                        args: entry.children.clone(),
-                        attrs: entry.attrs.clone(),
-                    });
-                    raw_indices.push(raw_id);
                 }
             }
 
             if island_nodes.is_empty() {
-                return Ok(Some(Vec::new()));
+                return Ok(Some((
+                    Vec::new(),
+                    "tree".to_string(),
+                    true,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0,
+                )));
             }
 
             let known_set: std::collections::HashSet<String> = known_dtypes.into_iter().collect();
             let mut cost_classes: Vec<CostClass> = Vec::with_capacity(live.len());
             for (idx, &cid) in live.iter().enumerate() {
-                let meta = &self.inner.class(cid).unwrap().meta;
+                let meta = &self
+                    .inner
+                    .class(cid)
+                    .ok_or_else(|| PyValueError::new_err(format!("unknown e-class id: {cid}")))?
+                    .meta;
                 let shape = match &meta.shape {
                     None => None,
                     Some(dims) => {
@@ -788,8 +813,7 @@ mod python_api {
                 });
             }
 
-            let island_roots: Vec<usize> =
-                root_set.iter().map(|&idx| remap[idx].unwrap()).collect();
+            let island_roots: Vec<usize> = root_set.iter().filter_map(|&idx| remap[idx]).collect();
             let context = CostContext::new(bindings, work_scale, op_tiebreak, const_op_cost)
                 .with_fusion(
                     epilogue_producers.unwrap_or_default(),
@@ -833,7 +857,15 @@ mod python_api {
                     py_attrs,
                 ));
             }
-            Ok(Some(result))
+            Ok(Some((
+                result,
+                solution.mode.name().to_string(),
+                solution.exact,
+                solution.total,
+                solution.bound,
+                solution.greedy_total,
+                solution.expansions,
+            )))
         }
     }
 
@@ -1881,7 +1913,7 @@ mod python_api {
                         8192,
                     )
                     .unwrap();
-                assert!(empty.unwrap().is_empty());
+                assert!(empty.unwrap().0.is_empty());
 
                 // Build x -> neg(x) -> neg(neg(x)), saturate double_neg, then extract natively.
                 let shape_x = PyTuple::new(py, [4i64, 8i64]).unwrap();
@@ -1955,7 +1987,7 @@ mod python_api {
                     )
                     .is_err());
 
-                let native = eg
+                let (native, mode, exact, _total, _bound, _greedy, _expansions) = eg
                     .extract_best_native(
                         py,
                         Some(vec![n2]),
@@ -1978,6 +2010,8 @@ mod python_api {
                 assert_eq!(native.len(), 1);
                 assert_eq!(native[0].0, eg.find(x).unwrap());
                 assert_eq!(native[0].2, "leaf");
+                assert_eq!(mode, "tree");
+                assert!(exact);
 
                 // Symbolic Dim::Other declines to Python (returns None).
                 let sym_shape = PyTuple::new(py, ["B", "8"]).unwrap();
