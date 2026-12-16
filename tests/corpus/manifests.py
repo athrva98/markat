@@ -2506,11 +2506,11 @@ MANIFESTS: dict[str, Manifest] = {
     "arch94_einsum_contraction_chain": _manifest(
         "arch94_einsum_contraction_chain",
         "optimization_targets",
-        rule_multiset={"algebraic_egraph:matmul_assoc_right": 1},
-        egraph_rule_multiset={"matmul_assoc_right": 1},
-        node_delta=-3,
+        rule_multiset={"constant_folding:precontract_static_einsum": 1},
+        egraph_rule_multiset={},
+        node_delta=-2,
         flops_delta=-1024.0,
-        param_byte_delta=-256.0,
+        param_byte_delta=-512.0,
     ),
     "arch95_decomposed_baddbmm_mha": _manifest(
         "arch95_decomposed_baddbmm_mha",
