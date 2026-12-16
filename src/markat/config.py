@@ -207,6 +207,10 @@ class QuantizationConfig:
     # K-probe trace estimator stored in ``task_jacobian_trace``.
     sensitivity_estimator: str = "legacy"
     verify_end_to_end: bool = True
+    #: MKT-1394: skip guardrail ladder rungs whose maximum per-graph dB boost
+    #: is strictly smaller than the measured bundle SQNR gap (monotonic,
+    #: bounded to never skip FP32/terminal rungs).
+    adaptive_guardrail_ladder: bool = True
 
 
 @dataclass

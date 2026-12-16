@@ -1981,6 +1981,34 @@ def _rung_label(delta_db: float | None) -> str:
     return f"+{delta_db:.1f}dB"
 
 
+def _next_adaptive_rung_index(
+    ladder: tuple[tuple[float | None, float | None], ...],
+    current_idx: int,
+    gap_db: float,
+    *,
+    adaptive: bool,
+) -> int:
+    """Return the next monotonic, bounded guardrail rung index (MKT-1394).
+
+    Skips intermediate finite rungs whose combined per-graph dB boost
+    ``scene_delta + step_delta`` is strictly below ``gap_db``, while never
+    skipping a ``None`` (FP32/no-quant) rung or advancing past the terminal rung.
+    """
+    next_idx = current_idx + 1
+    if not adaptive or gap_db <= 0.0:
+        return next_idx
+    last_idx = len(ladder) - 1
+    while next_idx < last_idx:
+        scene_delta, step_delta = ladder[next_idx]
+        if scene_delta is None or step_delta is None:
+            break
+        if (scene_delta + step_delta) < gap_db:
+            next_idx += 1
+        else:
+            break
+    return next_idx
+
+
 def hoist_loop_invariant_conditioning(
     step_model: nn.Module,
     example_step_inputs: Sequence[torch.Tensor],
@@ -2150,10 +2178,13 @@ def hoist_loop_invariant_conditioning(
     # ladder key: rungs that only raise the step target reuse it, and the
     # boundary surgery runs on a fresh clone of it every rung.
     _scene_plan_cache: dict[str, Any] = {}
+    _calibration_cache: dict[tuple[Any, ...], Any] = {}
 
     def _planned_scene(scene_key: float | None, scene_cfg: SimplificationConfig):
         if "key" not in _scene_plan_cache or _scene_plan_cache["key"] != scene_key:
-            scene_simplifier = MarkatSimplifier(config=scene_cfg)
+            scene_simplifier = MarkatSimplifier(
+                config=scene_cfg, calibration_cache=_calibration_cache
+            )
             opt_scene_pre, scene_rep_pre = scene_simplifier.simplify(
                 cow_clone(raw_scene_gm),
                 example_inputs=inv_example,
@@ -2184,7 +2215,9 @@ def hoist_loop_invariant_conditioning(
         step_simplifier = (
             planned["simplifier"]
             if step_cfg is scene_cfg
-            else MarkatSimplifier(config=step_cfg)
+            else MarkatSimplifier(
+                config=step_cfg, calibration_cache=_calibration_cache
+            )
         )
         opt_step_gm, step_rep = step_simplifier.simplify(
             cow_clone(raw_step_gm),
@@ -2389,7 +2422,9 @@ def hoist_loop_invariant_conditioning(
     boundary_dedupe_event = boundary_promotion_event = None
     promoted_names: tuple[str, ...] = ()
 
-    for rung_idx, (scene_delta, step_delta) in enumerate(ladder):
+    rung_idx = 0
+    while rung_idx < len(ladder):
+        scene_delta, step_delta = ladder[rung_idx]
         scene_cfg = _bundle_rung_config(cfg, scene_delta)
         step_cfg = _bundle_rung_config(cfg, step_delta)
         (
@@ -2444,6 +2479,14 @@ def hoist_loop_invariant_conditioning(
                 )
                 if passed:
                     break
+                rung_idx = _next_adaptive_rung_index(
+                    ladder,
+                    rung_idx,
+                    guardrail_floor_db - rollout_fid.sqnr_db,
+                    adaptive=cfg.quantization.adaptive_guardrail_ladder,
+                )
+                continue
+        rung_idx += 1
 
     assert rollout_mod is not None and scene_rep is not None and step_rep is not None
 
