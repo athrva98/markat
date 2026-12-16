@@ -511,6 +511,25 @@ def fuse_horizontal_linears(
     for rec in _records("module"):
         src_node = rec["src"]
         fuseable = rec["fuseable"]
+        # Deduplicate repeated calls to the exact same nn.Linear on the same input
+        # (e.g., AlphaFold2 TriMul calling g_proj(z) twice) so weights are never duplicated.
+        seen_targets: dict[str, fx.Node] = {}
+        unique_fuseable: list[fx.Node] = []
+        dup_pairs: list[tuple[fx.Node, fx.Node]] = []
+        for s in fuseable:
+            tgt = str(s.target)
+            if tgt in seen_targets:
+                dup_pairs.append((s, seen_targets[tgt]))
+            else:
+                seen_targets[tgt] = s
+                unique_fuseable.append(s)
+        if len(unique_fuseable) < 2:
+            for dup_node, canonical_node in dup_pairs:
+                dup_node.replace_all_uses_with(canonical_node)
+                replacements[dup_node] = canonical_node
+                fused_any = True
+            continue
+        fuseable = unique_fuseable
         lin_mods = [modules[str(s.target)] for s in fuseable]
         assert all(isinstance(m, nn.Linear) for m in lin_mods)
 
@@ -536,6 +555,10 @@ def fuse_horizontal_linears(
             labels=[str(s.target) for s in fuseable],
             phrase="parallel Linear projections",
         )
+        for dup_node, canonical_node in dup_pairs:
+            target_chunk = replacements.get(canonical_node, canonical_node)
+            dup_node.replace_all_uses_with(target_chunk)
+            replacements[dup_node] = target_chunk
 
     # Effective functional-only groups (MKT-1319): validated as a whole
     # before a key is allocated; declines are recorded, never silent.
