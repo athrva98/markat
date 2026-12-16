@@ -42,7 +42,8 @@ from markat.egraph.slots import (
     Layout,
     SymDim,
     concrete_shape,
-    static_slice_bounds,
+    symbolic_shape,
+    symbolic_slice_bounds,
 )
 from markat.frontend.metadata import propagate_metadata, resolve_attr
 from markat.ir.ops_registry import lookup_op
@@ -708,20 +709,20 @@ def _sdpa_expected_shape(
 def _normalize_select_dim_index(
     shape: tuple[Any, ...] | None, dim: Any, index: Any
 ) -> tuple[int, int] | None:
-    """Absolute ``(dim, index)`` for a select over a concrete *shape*.
+    """Absolute ``(dim, index)`` for a select when the selected axis is concrete.
 
-    Both spellings normalize against the concrete propagated input shape
-    (negative ``dim`` against the rank, negative ``index`` against the
-    selected extent) -- the same absolute-attr canonicalization the static
-    ``slice`` e-node applies to its ``(axis, start, end)`` bounds, so
-    ``select(x, -1, -1)`` and ``select(x, rank - 1, extent - 1)`` hashcons
-    onto one e-node. ``None`` declines: a missing/non-concrete shape (any
-    symbolic or bool extent), a rank-0 input, a non-int/bool coordinate,
-    an out-of-range ``dim``, or an ``index`` outside the selected extent
-    (an extent-0 axis has no valid index).
+    Both spellings normalize against the propagated input shape (negative
+    ``dim`` against the rank, negative ``index`` against the selected extent)
+    -- the same absolute-attr canonicalization the static ``slice`` e-node
+    applies to its ``(axis, start, end)`` bounds, so ``select(x, -1, -1)``
+    and ``select(x, rank - 1, extent - 1)`` hashcons onto one e-node.
+    Non-selected axes may carry symbolic monomial extents; ``None`` declines
+    on a missing/non-monomial shape, a symbolic selected axis (bounds
+    unprovable), a rank-0 input, a non-int/bool coordinate, an out-of-range
+    ``dim``, or an ``index`` outside the selected extent.
     """
-    concrete = concrete_shape(shape)
-    if concrete is None or not concrete:
+    sym = symbolic_shape(shape)
+    if sym is None or not sym:
         return None
     if (
         isinstance(dim, bool)
@@ -730,11 +731,13 @@ def _normalize_select_dim_index(
         or not isinstance(index, int)
     ):
         return None
-    rank = len(concrete)
+    rank = len(sym)
     dim_norm = int(dim) + rank if int(dim) < 0 else int(dim)
     if not 0 <= dim_norm < rank:
         return None
-    extent = concrete[dim_norm]
+    extent = sym[dim_norm]
+    if isinstance(extent, bool) or not isinstance(extent, int):
+        return None
     index_norm = int(index) + extent if int(index) < 0 else int(index)
     if not 0 <= index_norm < extent:
         return None
@@ -1820,22 +1823,96 @@ def _layout_steps(layout: Layout) -> list[tuple[Any, ...]]:
 
 
 def _layout_has_symbolic_steps(layout: Layout) -> bool:
-    """Whether any materialisation step of ``layout`` carries a symbolic extent.
-
-    MKT-1383 slice 1: symbolic layout *nodes* compose and merge during
-    saturation (canonical identity collapses and pushdowns fire), but a
-    layout node whose reshape steps contain symbolic extents is priced
-    ``inf`` at extraction -- the symbolic FX materialiser that spells such
-    steps at runtime is EPIC 14 slice 2, and until it lands the extracted
-    form must keep the raw layout ops, which are correct at every declared
-    size. Concrete layouts are unaffected.
-    """
+    """Whether any materialisation step of ``layout`` carries a symbolic extent."""
     return any(
         isinstance(dim, SymDim)
         for step in _layout_steps(layout)
         if step[0] == "reshape"
         for dim in step[1]
     )
+
+
+def _symbolic_dim_sources(layout: Layout) -> dict[str, tuple[int, int]]:
+    """Map each isolable symbol in ``layout.base_shape`` to ``(axis, coeff)``.
+
+    A base axis whose canonical extent is ``coeff * symbol`` (exponent 1)
+    determines ``symbol == root.size(axis) // coeff`` at runtime. Entangled
+    multi-symbol base axes (e.g. ``B*S``) cannot isolate individual symbols.
+    """
+    sources: dict[str, tuple[int, int]] = {}
+    for axis, dim in enumerate(layout.base_shape):
+        if isinstance(dim, SymDim) and len(dim.factors) == 1 and dim.factors[0][1] == 1:
+            name = dim.factors[0][0]
+            if name not in sources:
+                sources[name] = (axis, dim.coeff)
+    return sources
+
+
+def _can_materialize_layout(layout: Layout) -> bool:
+    """Whether every symbolic reshape extent in ``layout`` resolves from ``base_shape``."""
+    if not _layout_has_symbolic_steps(layout):
+        return True
+    sources = _symbolic_dim_sources(layout)
+    for step in _layout_steps(layout):
+        if step[0] != "reshape":
+            continue
+        for dim in step[1]:
+            if isinstance(dim, SymDim) and any(
+                name not in sources for name, _exp in dim.factors
+            ):
+                return False
+    return True
+
+
+def _emit_symbolic_reshape_dims(
+    gm: fx.GraphModule,
+    root_val: fx.Node,
+    layout: Layout,
+    target_shape: tuple[Any, ...],
+    size_cache: dict[int, fx.Node],
+    cursor: fx.Node,
+) -> tuple[tuple[Any, ...], fx.Node]:
+    """Resolve ``target_shape`` extents to FX ints/nodes relative to ``root_val``."""
+    if not any(isinstance(dim, SymDim) for dim in target_shape):
+        return target_shape, cursor
+    sources = _symbolic_dim_sources(layout)
+    resolved: list[Any] = []
+    for dim in target_shape:
+        if not isinstance(dim, SymDim):
+            resolved.append(dim)
+            continue
+        term_node: fx.Node | None = None
+        for name, exp in dim.factors:
+            axis, base_coeff = sources[name]
+            base_size = size_cache.get(axis)
+            if base_size is None:
+                with gm.graph.inserting_after(cursor):
+                    base_size = gm.graph.call_method("size", (root_val, axis))
+                cursor = base_size
+                size_cache[axis] = base_size
+            if base_coeff != 1:
+                with gm.graph.inserting_after(cursor):
+                    sym_val = gm.graph.call_function(
+                        operator.floordiv, (base_size, base_coeff)
+                    )
+                cursor = sym_val
+            else:
+                sym_val = base_size
+            for _ in range(exp):
+                if term_node is None:
+                    term_node = sym_val
+                else:
+                    with gm.graph.inserting_after(cursor):
+                        term_node = gm.graph.call_function(
+                            operator.mul, (term_node, sym_val)
+                        )
+                    cursor = term_node
+        if dim.coeff != 1:
+            with gm.graph.inserting_after(cursor):
+                term_node = gm.graph.call_function(operator.mul, (dim.coeff, term_node))
+            cursor = term_node
+        resolved.append(term_node)
+    return tuple(resolved), cursor
 
 
 #: Emitted-dtype markers for literal scalar classes (MKT-1368): an int
@@ -2361,11 +2438,10 @@ def _make_enode_cost_fn(
             layout = Layout.from_attrs(enode.attrs)
             if layout is None:  # pragma: no cover - canonical nodes are well formed
                 return op_tiebreak
-            if _layout_has_symbolic_steps(layout):
-                # MKT-1383 slice 1: symbolic layout nodes compose during
-                # saturation but are never the extracted form (see
-                # _layout_has_symbolic_steps); the raw ops in the same class
-                # remain the selectable, correctly-shaped spelling.
+            if not _can_materialize_layout(layout):
+                # Symbolic layout nodes whose symbols cannot be isolated from
+                # base_shape stay unmaterializable (priced inf); raw ops in the
+                # same class remain the selectable, correctly-shaped spelling.
                 return math.inf
             # A layout e-node is *realised* as its reshape/permute steps, so
             # price exactly those steps at the same rate as the raw op e-nodes
@@ -3869,7 +3945,7 @@ def run_egraph_simplification(
                     target = split_source if split_source is not None else base_node
                     target_cid = fx_to_cid.get(target)
                     if target_cid is not None:
-                        target_shape = concrete_shape(
+                        target_shape = symbolic_shape(
                             eg.classes[eg.find(target_cid)].meta.shape
                         )
                         bounds: tuple[int, int, int] | None = None
@@ -3879,7 +3955,7 @@ def run_egraph_simplification(
                                     target_shape, base_node, index
                                 )
                             else:
-                                bounds = static_slice_bounds(target_shape, index)
+                                bounds = symbolic_slice_bounds(target_shape, index)
                         if bounds is not None:
                             guard = (
                                 PRUNABLE_SLICE
@@ -4277,7 +4353,7 @@ def run_egraph_simplification(
                 dim_index = _select_dim_index(node)
                 c0 = _lift_arg(node.args[0])
                 if c0 is not None and dim_index is not None:
-                    in_shape = concrete_shape(
+                    in_shape = symbolic_shape(
                         eg.classes[eg.find(c0)].meta.shape
                     )
                     normalized = (
@@ -4290,7 +4366,7 @@ def run_egraph_simplification(
                         expected_shape = (
                             in_shape[:dim_norm] + in_shape[dim_norm + 1 :]
                         )
-                        node_shape = concrete_shape(shape)
+                        node_shape = symbolic_shape(shape)
                         if node_shape is None or node_shape == expected_shape:
                             lifted_cid = eg.add(
                                 ENode("select", (c0,), normalized),
@@ -4798,15 +4874,21 @@ def run_egraph_simplification(
                         layout is None
                     ):  # pragma: no cover - canonical nodes are well formed
                         raise RuntimeError("malformed layout e-node during extraction")
-                    current = child_vals[0]
+                    root_val = child_vals[0]
+                    current = root_val
                     fx_n = current
+                    size_cache: dict[int, fx.Node] = {}
                     for step in _layout_steps(layout):
-                        with gm.graph.inserting_after(current):
-                            if step[0] == "reshape":
+                        if step[0] == "reshape":
+                            target_dims, cursor = _emit_symbolic_reshape_dims(
+                                gm, root_val, layout, step[1], size_cache, current
+                            )
+                            with gm.graph.inserting_after(cursor):
                                 current = gm.graph.call_function(
-                                    torch.reshape, (current, step[1])
+                                    torch.reshape, (current, target_dims)
                                 )
-                            else:
+                        else:
+                            with gm.graph.inserting_after(current):
                                 current = gm.graph.call_function(
                                     torch.permute, (current, step[1])
                                 )
@@ -5580,7 +5662,11 @@ def _einsum_terms(
 
 
 def _permuted(
-    eg: Any, cid: int, labels: list[str], target: list[str], shape: tuple[int, ...]
+    eg: Any,
+    cid: int,
+    labels: list[str],
+    target: list[str],
+    shape: tuple[int | SymDim, ...],
 ) -> int:
     """Return ``cid`` as a permute e-node whose axes follow ``target``."""
     permutation = tuple(labels.index(label) for label in target)
@@ -5593,6 +5679,15 @@ def _permuted(
     )
 
 
+def _dim_add(lhs: int | SymDim, rhs: int | SymDim) -> int | SymDim | None:
+    """Exact monomial sum ``lhs + rhs``, or ``None`` when not a monomial."""
+    if isinstance(lhs, int) and isinstance(rhs, int):
+        return lhs + rhs
+    if isinstance(lhs, SymDim) and isinstance(rhs, SymDim) and lhs.factors == rhs.factors:
+        return SymDim(lhs.coeff + rhs.coeff, lhs.factors)
+    return None
+
+
 def _lower_einsum(
     eg: Any,
     equation: Any,
@@ -5601,9 +5696,10 @@ def _lower_einsum(
     out_shape: tuple[Any, ...] | None,
 ) -> int | None:
     """Lower a supported two-operand einsum to ``permute``/``matmul`` e-nodes."""
-    shape_a = concrete_shape(eg.classes[eg.find(a_cid)].meta.shape)
-    shape_b = concrete_shape(eg.classes[eg.find(b_cid)].meta.shape)
-    if shape_a is None or shape_b is None or out_shape is None:
+    shape_a = symbolic_shape(eg.classes[eg.find(a_cid)].meta.shape)
+    shape_b = symbolic_shape(eg.classes[eg.find(b_cid)].meta.shape)
+    norm_out = symbolic_shape(out_shape)
+    if shape_a is None or shape_b is None or norm_out is None:
         return None
     terms = _einsum_terms(equation, len(shape_a), len(shape_b))
     if terms is None:
@@ -5611,7 +5707,7 @@ def _lower_einsum(
     term_a, term_b, out = terms
     if len(term_a) != len(shape_a) or len(term_b) != len(shape_b):
         return None
-    extents: dict[str, int] = {}
+    extents: dict[str, int | SymDim] = {}
     for label, extent in zip(term_a, shape_a):
         extents[label] = extent
     for label, extent in zip(term_b, shape_b):
@@ -5629,7 +5725,7 @@ def _lower_einsum(
     b_shape = tuple(extents[label] for label in b_order)
     result = batch + free_a + free_b
     result_shape = tuple(extents[label] for label in result)
-    if result_shape != tuple(out_shape):
+    if result_shape != norm_out:
         return None
     left = _permuted(eg, a_cid, term_a, a_order, a_shape)
     right = _permuted(eg, b_cid, term_b, b_order, b_shape)
@@ -5656,7 +5752,7 @@ def _lower_cat(
         return None
     if len(operands) == 1:
         return operands[0]
-    first_shape = concrete_shape(eg.classes[eg.find(operands[0])].meta.shape)
+    first_shape = symbolic_shape(eg.classes[eg.find(operands[0])].meta.shape)
     if first_shape is None or not isinstance(dim, int) or isinstance(dim, bool):
         return None
     rank = len(first_shape)
@@ -5666,7 +5762,7 @@ def _lower_cat(
     current = operands[0]
     current_shape = first_shape
     for operand in operands[1:]:
-        next_shape = concrete_shape(eg.classes[eg.find(operand)].meta.shape)
+        next_shape = symbolic_shape(eg.classes[eg.find(operand)].meta.shape)
         if next_shape is None or len(next_shape) != rank:
             return None
         if any(
@@ -5675,8 +5771,11 @@ def _lower_cat(
             if other != axis
         ):
             return None
+        summed = _dim_add(current_shape[axis], next_shape[axis])
+        if summed is None:
+            return None
         combined = list(current_shape)
-        combined[axis] = current_shape[axis] + next_shape[axis]
+        combined[axis] = summed
         current_meta = eg.classes[eg.find(current)].meta
         next_meta = eg.classes[eg.find(operand)].meta
         current = eg.add(
@@ -5688,20 +5787,22 @@ def _lower_cat(
             ),
         )
         current_shape = tuple(combined)
-    if out_shape is not None and tuple(out_shape) != current_shape:
-        return None
+    if out_shape is not None:
+        norm_out = symbolic_shape(out_shape)
+        if norm_out is None or norm_out != current_shape:
+            return None
     return current
 
 
 def _split_component_bounds(
-    base_shape: tuple[int, ...], split_node: fx.Node, index: Any
+    base_shape: tuple[int | SymDim, ...], split_node: fx.Node, index: Any
 ) -> tuple[int, int, int] | None:
     """Static ``(axis, start, end)`` of one ``split``/``chunk`` component.
 
     ``index`` must be a non-negative integer selecting the component; the
     size argument must be a static int (``split``) or a static int list, and
-    the dimension static. Anything else returns ``None`` so the projection
-    stays opaque.
+    the split dimension static (non-split axes may carry symbolic monomial
+    extents). Anything else returns ``None`` so the projection stays opaque.
     """
     if not base_shape or isinstance(index, bool) or not isinstance(index, int) or index < 0:
         return None
@@ -5717,6 +5818,8 @@ def _split_component_bounds(
     if axis < 0 or axis >= rank:
         return None
     extent = base_shape[axis]
+    if isinstance(extent, bool) or not isinstance(extent, int):
+        return None
     if descriptor.name == "split":
         if isinstance(sizes, int) and not isinstance(sizes, bool):
             if sizes <= 0:
