@@ -1,0 +1,69 @@
+name: Governance Guard
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited, ready_for_review]
+  pull_request_review:
+    types: [submitted, dismissed]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: governance-guard-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  # Mechanical HALT 0.1 / 0.2 / 0.7 gate.
+  # Normal code PRs pass automatically (0 human approvals required).
+  # PRs touching governance/policy/workflow/config files, >10 files, or
+  # numerical tolerance constants require an explicit APPROVED review from
+  # @athrva98 bound to the exact current pull_request.head.sha.
+  # Trust boundary: always executes scripts/governance_guard.py from the BASE
+  # ref checkout (.base-check) once present on main, so a PR cannot weaken
+  # its own guard.
+  governance-guard:
+    name: governance-guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check out base ref for trusted guard script
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.ref }}
+          path: .base-check
+
+      - name: Check out PR head for bootstrap fallback only
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: .pr-head
+
+      - name: Fetch PR changed files, diff, and reviews via GitHub API
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          gh api --paginate "repos/${{ github.repository }}/pulls/${PR_NUMBER}/files" --jq '.[].filename' > changed-files.txt
+          gh api "repos/${{ github.repository }}/pulls/${PR_NUMBER}" -H "Accept: application/vnd.github.v3.diff" > pr.diff
+          gh api --paginate "repos/${{ github.repository }}/pulls/${PR_NUMBER}/reviews" > reviews.json
+
+          if [ -f .base-check/scripts/governance_guard.py ]; then
+            GUARD=".base-check/scripts/governance_guard.py"
+          else
+            echo "Bootstrap: scripts/governance_guard.py not yet on base ref; using PR head copy."
+            GUARD=".pr-head/scripts/governance_guard.py"
+          fi
+
+          python "$GUARD" \
+            --files changed-files.txt \
+            --diff-file pr.diff \
+            --reviews-json reviews.json \
+            --expected-sha "$EXPECTED_SHA"
