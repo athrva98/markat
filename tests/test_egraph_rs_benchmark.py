@@ -106,7 +106,9 @@ def _build(engine) -> None:
         )
 
 
-def _measure(engine_factory, trials: int) -> tuple[float, list[str], int]:
+def _measure(
+    engine_factory, trials: int, max_iterations: int = 8, node_limit: int = 1_000_000
+) -> tuple[float, list[str], int]:
     best = float("inf")
     triggered: list[str] = []
     nodes = 0
@@ -116,7 +118,7 @@ def _measure(engine_factory, trials: int) -> tuple[float, list[str], int]:
         assert engine.num_nodes == TOTAL_NODES
         start = _CPU_SECONDS()
         triggered = engine.saturate(
-            ["double_neg"], max_iterations=8, node_limit=1_000_000
+            ["double_neg"], max_iterations=max_iterations, node_limit=node_limit
         )
         elapsed = _CPU_SECONDS() - start
         best = min(best, elapsed)
@@ -146,3 +148,21 @@ def test_rust_engine_saturates_the_benchmark_workload() -> None:
         print("egraph benchmark (cpu): clock resolution swallowed the measurement; not reportable")
     assert rust_triggered == ["double_neg"]
     assert rust_nodes == TOTAL_NODES
+
+    # MKT-1385 benchmark gate for the raised default limits: the same
+    # deterministic workload must saturate identically at the production
+    # ``AlgebraicConfig`` defaults (25_000 nodes / 16 iterations), which
+    # the 10,000-e-node fixture exceeds the old 2,500 cap by design. The
+    # elapsed number stays reported-only; the gate is the exact triggered
+    # rule and node count.
+    from markat.config import AlgebraicConfig
+
+    defaults = AlgebraicConfig()
+    _, gated_triggered, gated_nodes = _measure(
+        _rs_bridge.EGraphEngine,
+        trials=1,
+        max_iterations=defaults.egraph_max_iterations,
+        node_limit=defaults.egraph_node_limit,
+    )
+    assert gated_triggered == ["double_neg"]
+    assert gated_nodes == TOTAL_NODES

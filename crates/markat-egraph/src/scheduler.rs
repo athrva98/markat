@@ -1,0 +1,265 @@
+//! Deterministic CERES-style saturation scheduler (MKT-1385, slice 1).
+//!
+//! This module is the Rust mirror of `src/markat/egraph/scheduler.py`; the
+//! saturation driver (`saturation.rs`) consults it only under node-budget
+//! pressure ([`is_pressured`]), so non-pressured runs keep the legacy
+//! caller order byte-identical. Every decision here is a pure function of
+//! integer counts and class ids -- never wall-clock time.
+//!
+//! * **Classification.** Shrinking/Canonicalising rules (identity collapses,
+//!   const folds, branch merges, layout canonicalisation) run first with an
+//!   unlimited budget; Bridge rules (duality, pushdowns, form conversions)
+//!   run second; Expansive rules (associativity, splits) run last under a
+//!   per-iteration match quota. Unknown names are inert in the native loop
+//!   and classify as Bridge.
+//! * **Scheduled order** is a stable partition by class rank preserving
+//!   caller order and duplicates inside a class.
+//! * **Backoff** bans deferred `(rule, class)` pairs for `2**e` scheduled
+//!   iterations and halves the rule quota per exceed (floor 1). State is
+//!   run-lifetime per engine and lives on [`EGraph`](crate::egraph::EGraph).
+
+use crate::fastmap::FastMap;
+
+/// Scheduling class of a rewrite rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuleClass {
+    /// Collapses the graph (identities, const folds, canonical layouts).
+    Shrinking,
+    /// Equivalence-preserving form change (duality, pushdowns, conversions).
+    Bridge,
+    /// Associativity/split rules that multiply parenthesizations.
+    Expansive,
+}
+
+impl RuleClass {
+    /// Scheduling priority rank: lower runs earlier.
+    pub fn rank(self) -> usize {
+        match self {
+            RuleClass::Shrinking => 0,
+            RuleClass::Bridge => 1,
+            RuleClass::Expansive => 2,
+        }
+    }
+}
+
+/// Per-iteration match quota for an expansive rule at backoff exponent 0.
+pub const BASE_EXPANSIVE_QUOTA: usize = 8;
+
+/// Cap on the per-(rule, class) backoff exponent (ban window `2**6`).
+pub const MAX_BACKOFF_EXPONENT: u32 = 6;
+
+const LAYOUT_CANONICAL_OPS: [&str; 7] = [
+    "permute",
+    "transpose",
+    "reshape",
+    "flatten",
+    "unflatten",
+    "unsqueeze",
+    "squeeze",
+];
+
+/// Scheduling class of one rule name.
+///
+/// Layout families resolve by prefix exactly as in the Python mirror:
+/// `layout_canonical_<op>` for a known layout op is Shrinking and every
+/// `layout_pushdown_*` name is Bridge. Any other unknown name (including
+/// the empty string) falls back to Bridge.
+pub fn classify_rule(name: &str) -> RuleClass {
+    match name {
+        "add_zero_right"
+        | "add_zero_left"
+        | "sub_zero"
+        | "sub_self"
+        | "mul_one_right"
+        | "mul_one_left"
+        | "div_one"
+        | "double_neg"
+        | "redundant_contiguous"
+        | "redundant_clone"
+        | "expand_identity"
+        | "mul_const_assoc"
+        | "absorb_scale_into_matmul"
+        | "matmul_branch_merge"
+        | "affine_branch_lora_merge"
+        | "double_affine_branch_merge"
+        | "add_const_assoc"
+        | "add_const_cancel"
+        | "sub_const_cancel"
+        | "transpose_involution"
+        | "permute_composition"
+        | "reshape_collapse"
+        | "reshape_identity"
+        | "concat_matmul_split"
+        | "matmul_concat_fuse"
+        | "ortho_mul_cancel"
+        | "ortho_mul_sdpa" => RuleClass::Shrinking,
+        "matmul_assoc_right"
+        | "matmul_assoc_left"
+        | "affine_matmul_collapse"
+        | "matmul_transpose_assoc_right"
+        | "matmul_transpose_assoc_left"
+        | "matmul_permute_assoc_right"
+        | "matmul_permute_assoc_left"
+        | "concat_matmul_fuse" => RuleClass::Expansive,
+        "div_const_to_mul_recip"
+        | "transpose_matmul_duality"
+        | "permute_matmul_duality"
+        | "slice_matmul"
+        | "conv2d_1x1_to_matmul"
+        | "conv2d_1x1_bias_to_matmul"
+        | "layer_norm_transpose_outer"
+        | "sdpa_transpose_batch"
+        | "layer_norm_permute_outer"
+        | "sdpa_permute_batch"
+        | "layer_norm_reshape_outer"
+        | "sdpa_reshape_batch"
+        | "ortho_mul_add"
+        | "ortho_mul_rms_norm"
+        | "ortho_mul_conv2d"
+        | "ortho_mul_matmul"
+        | "sdpa_head_split_transpose"
+        | "sdpa_head_split_permute" => RuleClass::Bridge,
+        _ => match name.strip_prefix("layout_canonical_") {
+            Some(op) if LAYOUT_CANONICAL_OPS.contains(&op) => RuleClass::Shrinking,
+            _ => RuleClass::Bridge,
+        },
+    }
+}
+
+/// Stable scheduled order: Shrinking, then Bridge, then Expansive.
+///
+/// Caller order and duplicates inside each class are preserved (stable
+/// partition by [`RuleClass::rank`]).
+pub fn scheduled_rule_names(names: &[String]) -> Vec<String> {
+    let mut indexed: Vec<(usize, String)> = names.iter().cloned().enumerate().collect();
+    indexed.sort_by_key(|(_, name)| classify_rule(name).rank());
+    indexed.into_iter().map(|(_, name)| name).collect()
+}
+
+/// Whether the node budget is pressured enough to engage scheduling.
+///
+/// Pressured iff the graph is non-empty and the remaining budget fits at
+/// most the current graph again (`2 * num_nodes >= node_limit`). A zero
+/// limit never pressures: the driver stops before iterating on an
+/// exhausted budget regardless of order.
+pub fn is_pressured(num_nodes: usize, node_limit: usize) -> bool {
+    node_limit > 0 && num_nodes > 0 && 2 * num_nodes >= node_limit
+}
+
+/// Per-iteration expansive match quota at a backoff exponent: halves per
+/// exponent from [`BASE_EXPANSIVE_QUOTA`], floored at 1.
+pub fn expansive_quota(exponent: u32) -> usize {
+    if exponent >= usize::BITS {
+        1
+    } else {
+        (BASE_EXPANSIVE_QUOTA >> exponent).max(1)
+    }
+}
+
+/// Structural utility of one expansive match, as a pure integer score.
+///
+/// Const-constant unlocks dominate (4 per const substitution value); a
+/// const root class scores 2 and sharing a substitution class with a
+/// sibling match scores 1. Higher wins; ties break by match sequence in
+/// the driver.
+pub fn match_utility(cid_is_const: bool, const_subst_count: usize, shared_subst: bool) -> usize {
+    4 * const_subst_count + usize::from(cid_is_const) * 2 + usize::from(shared_subst)
+}
+
+/// Run-lifetime exponential-backoff state for one engine.
+///
+/// `iteration` counts scheduled (pressured) iterations only: the driver
+/// calls [`SchedulerState::begin_iteration`] once per pressured saturation
+/// iteration, so ban windows measure scheduled iterations, never time. Ban
+/// windows expire in `begin_iteration`; per-pair exponents and per-rule
+/// quota exponents are run-lifetime memory (expiry ends a ban, not the
+/// backoff level).
+#[derive(Default)]
+pub struct SchedulerState {
+    iteration: u64,
+    /// (rule, class id) -> last banned iteration (inclusive).
+    bans: FastMap<(String, usize), u64>,
+    /// (rule, class id) -> run-lifetime exceed count, capped.
+    ban_exponents: FastMap<(String, usize), u32>,
+    /// rule -> run-lifetime exceed count driving its quota.
+    rule_exponents: FastMap<String, u32>,
+}
+
+impl SchedulerState {
+    /// A fresh state at scheduled iteration 0 with no bans.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Scheduled iterations begun so far.
+    pub fn iteration(&self) -> u64 {
+        self.iteration
+    }
+
+    /// Advance to the next scheduled iteration, pruning expired bans.
+    pub fn begin_iteration(&mut self) -> u64 {
+        self.iteration += 1;
+        let iteration = self.iteration;
+        self.bans.retain(|_, until| *until >= iteration);
+        iteration
+    }
+
+    /// Whether `(rule, cid)` is banned in the current iteration.
+    pub fn is_banned(&self, rule: &str, cid: usize) -> bool {
+        match self.bans.get(&(rule.to_string(), cid)) {
+            Some(until) => self.iteration <= *until,
+            None => false,
+        }
+    }
+
+    /// Run-lifetime exceed count for `(rule, cid)` (0 if never).
+    pub fn ban_exponent(&self, rule: &str, cid: usize) -> u32 {
+        self.ban_exponents
+            .get(&(rule.to_string(), cid))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Last banned iteration for `(rule, cid)`, or `None` if unbanned.
+    pub fn banned_until(&self, rule: &str, cid: usize) -> Option<u64> {
+        self.bans.get(&(rule.to_string(), cid)).copied()
+    }
+
+    /// Run-lifetime exceed count driving `rule`'s quota.
+    pub fn rule_exponent(&self, rule: &str) -> u32 {
+        self.rule_exponents.get(rule).copied().unwrap_or(0)
+    }
+
+    /// Current per-iteration match quota for `rule`.
+    pub fn quota(&self, rule: &str) -> usize {
+        expansive_quota(self.rule_exponent(rule))
+    }
+
+    /// Record one quota exceed for `rule` and its deferred classes.
+    ///
+    /// The rule's quota exponent rises by one (capped) and each deferred
+    /// class is banned through `iteration + 2**e` inclusive, where `e` is
+    /// that pair's new exceed count: the ban covers exactly `2**e`
+    /// scheduled iterations following the current one. An empty deferred
+    /// set is a no-op (no exceed happened).
+    pub fn record_exceed(&mut self, rule: &str, deferred_cids: &[usize]) {
+        if deferred_cids.is_empty() {
+            return;
+        }
+        // Several deferred matches can share one root class in an
+        // iteration; that is one exceed for the pair, so duplicates
+        // collapse before any exponent rises.
+        let mut deferred: Vec<usize> = deferred_cids.to_vec();
+        deferred.sort_unstable();
+        deferred.dedup();
+        let rule_exponent = self.rule_exponents.entry(rule.to_string()).or_insert(0);
+        *rule_exponent = (*rule_exponent + 1).min(MAX_BACKOFF_EXPONENT);
+        for &cid in &deferred {
+            let key = (rule.to_string(), cid);
+            let exponent = self.ban_exponents.entry(key.clone()).or_insert(0);
+            *exponent = (*exponent + 1).min(MAX_BACKOFF_EXPONENT);
+            let until = self.iteration + (1u64 << *exponent);
+            self.bans.insert(key, until);
+        }
+    }
+}
