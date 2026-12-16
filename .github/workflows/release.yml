@@ -238,12 +238,19 @@ jobs:
           pattern: "{wheel-*,sdist}"
           merge-multiple: true
 
+      - name: Extract release notes
+        run: |
+          python3 scripts/extract_release_notes.py \
+            --tag "${{ github.ref_name }}" \
+            --changelog CHANGELOG.md \
+            --output release_notes.md
+
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "${{ github.ref_name }}" \
             --title "Markat ${{ github.ref_name }}" \
-            --notes-file CHANGELOG.md \
+            --notes-file release_notes.md \
             --latest \
             dist/*
