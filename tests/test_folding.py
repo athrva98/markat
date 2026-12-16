@@ -856,4 +856,81 @@ def test_fold_per_channel_scale_layerscale() -> None:
             assert torch.allclose(out_img, ref[1], atol=1e-5)
 
 
+def test_folding_wave1_guard_and_bias_edge_cases() -> None:
+    torch.manual_seed(204)
+
+    # 1. skip_rewrites disables both parallel_conv2d_collapse and per_channel_scale_fold.
+    class _SkipCase(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.c1 = nn.Conv2d(4, 4, 3, padding=1, bias=False)
+            self.c2 = nn.Conv2d(4, 4, 3, padding=1, bias=False)
+            self.fc = nn.Linear(4, 4, bias=False)
+            self.ls = nn.Parameter(torch.ones(4))
+
+        def forward(self, x: torch.Tensor, v: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            return self.c1(x) + self.c2(x), self.fc(v) * self.ls
+
+    gm_skip = fx.symbolic_trace(_SkipCase().eval())
+    assert (
+        fold_affine_norms(
+            gm_skip,
+            skip_rewrites={
+                "affine_folding:parallel_conv2d_collapse:0",
+                "affine_folding:per_channel_scale_fold:0",
+            },
+        )
+        == []
+    )
+
+    # 2. Same-size bias-free Conv2d + Conv2d collapse (b_p=None, b_s=None) and
+    #    bias-free Conv2d + biased Conv2d collapse (b_p=None, b_s!=None).
+    class _BiasCombos(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.a1 = nn.Conv2d(4, 4, 3, padding=1, bias=False)
+            self.a2 = nn.Conv2d(4, 4, 3, padding=1, bias=False)
+            self.b1 = nn.Conv2d(4, 4, 3, padding=1, bias=False)
+            self.b2 = nn.Conv2d(4, 4, 1, padding=0, bias=True)
+
+        def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            return self.a1(x) + self.a2(x), self.b1(x) + self.b2(x)
+
+    x_img = torch.randn(1, 4, 6, 6)
+    gm_bias = fx.symbolic_trace(_BiasCombos().eval())
+    with torch.no_grad():
+        ref_b = gm_bias(x_img)
+    events_b = fold_affine_norms(gm_bias)
+    assert [e.rule_name for e in events_b] == [
+        "parallel_conv2d_collapse",
+        "parallel_conv2d_collapse",
+    ]
+    with torch.no_grad():
+        out_b = gm_bias(x_img)
+        assert torch.allclose(out_b[0], ref_b[0], atol=1e-5)
+        assert torch.allclose(out_b[1], ref_b[1], atol=1e-5)
+
+    # 3. Shared Linear module, mismatched scale shape, and mismatched scale dtype are refused.
+    class _ScaleGuards(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.shared = nn.Linear(4, 4)
+            self.fc_bad_shape = nn.Linear(4, 4)
+            self.fc_bad_dtype = nn.Linear(4, 4)
+            self.register_buffer("ls_ok", torch.ones(4))
+            self.register_buffer("ls_bad_shape", torch.ones(2, 2))
+            self.register_buffer("ls_bad_dtype", torch.ones(4, dtype=torch.float64))
+
+        def forward(self, v: torch.Tensor) -> torch.Tensor:
+            return (
+                self.shared(v) * self.ls_ok
+                + self.shared(v)
+                + self.fc_bad_shape(v) * self.ls_bad_shape
+                + (self.fc_bad_dtype(v) * self.ls_bad_dtype).float()
+            )
+
+    gm_sg = fx.symbolic_trace(_ScaleGuards().eval())
+    assert fold_affine_norms(gm_sg) == []
+
+
 

@@ -1419,12 +1419,13 @@ def fold_affine_norms(
             scale_node = _other_operand(first, producer)
             shift_node = _other_operand(second, first)
             if scale_node is not None and shift_node is not None:
-                event = _fold_per_channel_affine(
-                    gm, modules, producer, first, second, "mul_add", scale_node, shift_node, skip_rewrites
-                )
-                if event is not None:
-                    events.append(event)
-            continue
+                if _static_tensor(gm, shift_node) is not None:
+                    event = _fold_per_channel_affine(
+                        gm, modules, producer, first, second, "mul_add", scale_node, shift_node, skip_rewrites
+                    )
+                    if event is not None:
+                        events.append(event)
+                    continue
         if _is_affine_op(first, _AFFINE_ADD_TARGETS, "add") and _is_affine_op(
             second, _AFFINE_MUL_TARGETS, "mul"
         ):
