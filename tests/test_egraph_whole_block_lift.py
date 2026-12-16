@@ -723,6 +723,7 @@ def test_rms_norm_and_group_norm_spelling_gates_and_declines(monkeypatch) -> Non
 
     # Exercise remaining decline branches for _rms_norm_spelling & _group_norm_spelling.
     assert _rms_norm_spelling(g.call_function(F.rms_norm, (x,))) is None
+    assert _rms_norm_spelling(g.call_function(F.rms_norm, (x, ()))) is None
     assert _rms_norm_spelling(g.call_function(F.rms_norm, (1, (8,)))) is None
     assert _rms_norm_spelling(g.call_function(F.rms_norm, (x, (8,), w), {"weight": w})) is None
     assert _rms_norm_spelling(g.call_function(F.rms_norm, (x, (8,), "bad_w"))) is None
@@ -736,11 +737,14 @@ def test_rms_norm_and_group_norm_spelling_gates_and_declines(monkeypatch) -> Non
     assert _group_norm_spelling(g.call_function(F.group_norm, (x, 2, w, "bad_b"))) is None
     assert _group_norm_spelling(g.call_function(F.group_norm, (x, 2, w, b, -0.5))) is None
 
-    # Exercise _is_algebraic_node keyword branches and _lift_graph group_norm arities.
+    # Exercise _is_algebraic_node keyword and positional branches and _lift_graph group_norm arities.
     from markat.egraph.pass_runner import _is_algebraic_node
 
+    gn_pos = g.call_function(F.group_norm, (x, 2))
     assert _is_algebraic_node(rn_ok, {}) is True
     assert _is_algebraic_node(gn_ok, {}) is True
+    assert _is_algebraic_node(rn_no_eps, {}) is True
+    assert _is_algebraic_node(gn_pos, {}) is True
 
     class _GroupNormArities(nn.Module):
         def __init__(self) -> None:
@@ -795,5 +799,19 @@ def test_block_templates_signature_covers_rms_and_group_norm() -> None:
     with torch.no_grad():
         out = gm(x)
     assert torch.allclose(out, ref, atol=1e-5, rtol=1e-5)
+
+    # _build_recipe returns None when rms_norm or group_norm has invalid spelling.
+    from markat.passes.block_templates import _build_recipe
+
+    for bad_target, bad_args in (
+        (F.rms_norm, (())),
+        (F.group_norm, 0),
+    ):
+        bg = fx.Graph()
+        bx = bg.placeholder("x")
+        bout = bg.call_function(bad_target, (bx, bad_args))
+        bg.output(bout)
+        sub_gm = fx.GraphModule(torch.nn.Module(), bg)
+        assert _build_recipe(sub_gm, set(), {}, set(), ()) is None
 
 
