@@ -210,35 +210,47 @@ jobs:
             python-version: "3.12"
 
     steps:
+      - name: Skip test suite for docs-only PRs
+        if: needs.policy.outputs.run_test != 'true'
+        run: echo "No test-affecting files changed; passing test job."
+
       - uses: actions/checkout@v4
+        if: needs.policy.outputs.run_test == 'true'
         with:
           fetch-depth: 0
 
       - uses: actions/setup-python@v5
+        if: needs.policy.outputs.run_test == 'true'
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
           cache-dependency-path: pyproject.toml
 
       - name: Install CPU-only PyTorch
+        if: needs.policy.outputs.run_test == 'true'
         run: |
           python -m pip install --upgrade pip
           python -m pip install torch==2.13.0 torchvision==0.28.0 --index-url https://download.pytorch.org/whl/cpu
 
       - name: Install package
+        if: needs.policy.outputs.run_test == 'true'
         run: python -m pip install -e ".[dev]"
 
       # Build the compiled e-graph engine (the only engine; the pass
       # declines without it) so the suite below measures the production path.
       - uses: dtolnay/rust-toolchain@1.90.0
+        if: needs.policy.outputs.run_test == 'true'
 
       - name: Install build tooling
+        if: needs.policy.outputs.run_test == 'true'
         run: python -m pip install maturin
 
       - name: Build the Rust extension
+        if: needs.policy.outputs.run_test == 'true'
         run: maturin build --release --out dist
 
       - name: Install the built extension into the editable checkout
+        if: needs.policy.outputs.run_test == 'true'
         shell: bash
         run: |
           python -m pip install --force-reinstall --no-deps dist/markat_compiler-*.whl
@@ -257,6 +269,7 @@ jobs:
           PY
 
       - name: Run tests on the Rust engine (production path)
+        if: needs.policy.outputs.run_test == 'true'
         env:
           MARKAT_REQUIRE_RS: "1"
           MARKAT_DEBUG_DUMP: _debug_dump
@@ -268,7 +281,7 @@ jobs:
           --cov-report=xml
 
       - name: Upload INT8 parity debug dumps
-        if: failure()
+        if: needs.policy.outputs.run_test == 'true' && failure()
         uses: actions/upload-artifact@v4
         with:
           name: int8-debug-${{ matrix.os }}-py${{ matrix.python-version }}
@@ -277,13 +290,13 @@ jobs:
           retention-days: 14
 
       - name: Enforce patch coverage
-        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
+        if: needs.policy.outputs.run_test == 'true' && matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
         env:
           BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || 'HEAD^' }}
         run: diff-cover coverage.xml --compare-branch "$BASE_REF" --fail-under=95
 
       - name: Publish coverage summary
-        if: always()
+        if: needs.policy.outputs.run_test == 'true' && always()
         shell: bash
         run: |
           {
@@ -294,7 +307,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload coverage report
-        if: always()
+        if: needs.policy.outputs.run_test == 'true' && always()
         uses: actions/upload-artifact@v4
         with:
           name: coverage-${{ matrix.os }}-py${{ matrix.python-version }}
@@ -308,16 +321,24 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
+      - name: Skip cargo checks for non-Rust PRs
+        if: needs.policy.outputs.run_cargo != 'true'
+        run: echo "No Rust/cargo-affecting files changed; passing cargo job."
+
       - uses: actions/checkout@v4
+        if: needs.policy.outputs.run_cargo == 'true'
 
       - uses: dtolnay/rust-toolchain@1.90.0
+        if: needs.policy.outputs.run_cargo == 'true'
         with:
           components: rustfmt, clippy
 
       - name: Format
+        if: needs.policy.outputs.run_cargo == 'true'
         run: cargo fmt --manifest-path crates/markat-egraph/Cargo.toml --all -- --check
 
       - name: Clippy
+        if: needs.policy.outputs.run_cargo == 'true'
         run: >-
           cargo clippy
           --manifest-path crates/markat-egraph/Cargo.toml
@@ -326,6 +347,7 @@ jobs:
           -- -D warnings
 
       - name: Test
+        if: needs.policy.outputs.run_cargo == 'true'
         run: cargo test --manifest-path crates/markat-egraph/Cargo.toml
 
   wheels:
@@ -346,34 +368,47 @@ jobs:
           - os: macos-15
             platform: macos-arm64
     steps:
+      - name: Skip wheel build for non-wheel PRs
+        if: needs.policy.outputs.run_wheels != 'true'
+        run: echo "No wheel/Rust-affecting files changed; passing wheels job."
+
       - uses: actions/checkout@v4
+        if: needs.policy.outputs.run_wheels == 'true'
 
       - uses: actions/setup-python@v5
+        if: needs.policy.outputs.run_wheels == 'true'
         with:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: pyproject.toml
 
       - uses: dtolnay/rust-toolchain@1.90.0
+        if: needs.policy.outputs.run_wheels == 'true'
 
       - name: Install CPU-only PyTorch
+        if: needs.policy.outputs.run_wheels == 'true'
         run: |
           python -m pip install --upgrade pip
           python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
 
       - name: Install package and test dependencies
+        if: needs.policy.outputs.run_wheels == 'true'
         run: python -m pip install -e ".[dev]"
 
       - name: Install build tooling
+        if: needs.policy.outputs.run_wheels == 'true'
         run: python -m pip install maturin
 
       - name: Rust tests
+        if: needs.policy.outputs.run_wheels == 'true'
         run: cargo test --manifest-path crates/markat-egraph/Cargo.toml
 
       - name: Build wheel
+        if: needs.policy.outputs.run_wheels == 'true'
         run: maturin build --release --out dist
 
       - name: Verify the wheel contains the package and the extension
+        if: needs.policy.outputs.run_wheels == 'true'
         shell: bash
         run: |
           python - <<'PY'
@@ -394,10 +429,12 @@ jobs:
           PY
 
       - name: Install built wheel
+        if: needs.policy.outputs.run_wheels == 'true'
         shell: bash
         run: python -m pip install --force-reinstall --no-deps dist/markat_compiler-*.whl
 
       - name: Assert the installed wheel provides the Rust extension
+        if: needs.policy.outputs.run_wheels == 'true'
         env:
           MARKAT_REQUIRE_RS: "1"
         run: >-
@@ -408,6 +445,7 @@ jobs:
           print(markat.__version__, ext.__file__)"
 
       - name: Run e-graph tests against the built wheel
+        if: needs.policy.outputs.run_wheels == 'true'
         env:
           MARKAT_REQUIRE_RS: "1"
         run: >-
@@ -422,6 +460,7 @@ jobs:
           tests/test_optimization_corpus.py
 
       - name: Upload wheel
+        if: needs.policy.outputs.run_wheels == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: wheel-${{ matrix.platform }}
@@ -433,6 +472,10 @@ jobs:
     name: policy
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    outputs:
+      run_test: ${{ steps.scope.outputs.run_test }}
+      run_cargo: ${{ steps.scope.outputs.run_cargo }}
+      run_wheels: ${{ steps.scope.outputs.run_wheels }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -441,6 +484,22 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
+      - name: Compute CI job scope
+        id: scope
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || 'HEAD^' }}
+        run: |
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "run_test=true" >> "$GITHUB_OUTPUT"
+            echo "run_cargo=true" >> "$GITHUB_OUTPUT"
+            echo "run_wheels=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git diff --name-only "$BASE_REF"...HEAD > ci-changed-files.txt
+          cat ci-changed-files.txt
+          python scripts/ci_scope.py --files ci-changed-files.txt >> "$GITHUB_OUTPUT"
 
       - name: Check repository policy
         env:
