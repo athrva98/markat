@@ -482,6 +482,7 @@ jobs:
       # that compile them, of which there are currently none under
       # default features.
       - name: Install cargo-llvm-cov
+        if: needs.policy.outputs.run_cargo == 'true'
         uses: taiki-e/install-action@v2
         with:
           # Pinned to exactly the 0.8.7 used for the baseline
@@ -489,6 +490,7 @@ jobs:
           tool: cargo-llvm-cov@0.8.7
 
       - name: Rust line coverage gate
+        if: needs.policy.outputs.run_cargo == 'true'
         run: >-
           cargo llvm-cov
           --manifest-path crates/markat-egraph/Cargo.toml
