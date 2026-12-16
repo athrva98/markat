@@ -746,3 +746,30 @@ fn layout_squeezed_unit_axis_skips_final_reshape() {
         1.0 * 8.0 * 4.0 * 0.15 * 1e-9 + 1.0 * 1e-5
     );
 }
+
+#[test]
+fn matmul_flops_overflow_declines() {
+    let dim_2_42 = 1i64 << 42;
+    let classes = vec![
+        // 0: batch product (i64::MAX)^2 fits in i128, but 2 * batch * m * n * k overflows.
+        class(
+            ints(&[i64::MAX, i64::MAX, 8, 16]),
+            Some("torch.float32"),
+            false,
+        ),
+        // 1: compatible rhs (16, 8)
+        class(ints(&[16, 8]), Some("torch.float32"), false),
+        // 2: [2^42, 2^42] where m * n * k = 2^126 fits, but 2 * m * n * k = 2^127 overflows.
+        class(ints(&[dim_2_42, dim_2_42]), Some("torch.float32"), false),
+    ];
+    expect_decline(
+        &node("matmul", &[0, 1], vec![]),
+        &classes,
+        "matmul flops overflow",
+    );
+    expect_decline(
+        &node("matmul", &[2, 2], vec![]),
+        &classes,
+        "matmul flops overflow",
+    );
+}

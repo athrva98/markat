@@ -334,7 +334,13 @@ fn matmul_flops(a: &[i64], b: &[i64]) -> Result<f64, String> {
                 .ok_or_else(|| "matmul batch overflow".to_string())?;
         }
     }
-    Ok((2 * batch * m * n * k) as f64)
+    let flops = 2i128
+        .checked_mul(batch)
+        .and_then(|value| value.checked_mul(m))
+        .and_then(|value| value.checked_mul(n))
+        .and_then(|value| value.checked_mul(k))
+        .ok_or_else(|| "matmul flops overflow".to_string())?;
+    Ok(flops as f64)
 }
 
 /// Right-aligned broadcast of batch shapes (`_broadcast_batch_extents`).
