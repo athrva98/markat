@@ -36,6 +36,16 @@ All notable changes to Markat are documented here. This project follows
   with SQNR/checker/ScatterND parity identical to main.
 
 
+
+- MKT-1387 (GH#337): equational QuaRot / SpinQuant conjugation in the Rust
+  e-graph (`ortho_mul_cancel`, `ortho_mul_add`, `ortho_mul_rms_norm`,
+  `ortho_mul_conv2d`, `ortho_mul_matmul`, `ortho_mul_sdpa` in
+  `crates/markat-egraph/src/rules.rs`), calibration-distortion-aware pricing in
+  `crates/markat-egraph/src/cost.rs` (`CostContext::with_ortho_distortion`),
+  and `src/markat/quantization/equational_quarot.py`
+  (`apply_equational_quarot_rotations`) closing the `Conv2d` patch-embed
+  unconjugated gap while keeping distortion-negative `INT4_GROUPWISE` branches
+  unrotated with recorded cost evidence.
 - MKT-1405 (GH#329 slice 3): head-split/merge-aware SDPA restructuring
   (`sdpa_head_split_transpose`, `sdpa_head_split_permute` -> `sdpa_bshd` in
   `crates/markat-egraph/src/rules.rs` and `cost.rs`, exposed via

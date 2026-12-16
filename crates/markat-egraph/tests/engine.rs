@@ -7963,6 +7963,88 @@ fn sdpa_head_split_transpose_and_permute_restructure_mha_gqa_and_masks() {
     assert!(!node_ops(&mut eg, bad_merge).contains(&"sdpa_bshd".to_string()));
 }
 
+#[test]
+fn quarot_equational_conjugation_commutes_and_telescopes() {
+    use markat_egraph_rs::rules::QUAROT_RULE_NAMES;
+
+    let mut eg = EGraph::new();
+    let x = leaf(&mut eg, "x", &[1, 3, 8, 8], false);
+    let w_conv = leaf(&mut eg, "w_conv", &[32, 3, 4, 4], true);
+    let q = leaf(&mut eg, "q", &[32, 32], true);
+    let w_lin = leaf(&mut eg, "w_lin", &[32, 32], true);
+
+    let conv = eg.add(
+        ENode::new(
+            "conv2d",
+            vec![x, w_conv],
+            vec![
+                Attr::Int(4),
+                Attr::Int(4),
+                Attr::Int(0),
+                Attr::Int(0),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+            ],
+        ),
+        Some(meta(&[1, 32, 2, 2], false)),
+    );
+    let rotated_conv = eg.add(
+        ENode::new("ortho_mul", vec![conv, q], Vec::new()),
+        Some(meta(&[1, 32, 2, 2], false)),
+    );
+    let norm_in = eg.add(
+        ENode::new("ortho_mul", vec![conv, q], Vec::new()),
+        Some(meta(&[1, 32, 2, 2], false)),
+    );
+    let normed = eg.add(
+        ENode::new("rms_norm", vec![norm_in], Vec::new()),
+        Some(meta(&[1, 32, 2, 2], false)),
+    );
+    let mm = eg.add(
+        ENode::new("matmul", vec![norm_in, w_lin], Vec::new()),
+        Some(meta(&[1, 32, 2, 2], false)),
+    );
+    let double_rot = eg.add(
+        ENode::new("ortho_mul", vec![norm_in, q], Vec::new()),
+        Some(meta(&[1, 32, 2, 2], false)),
+    );
+
+    let q_in = leaf(&mut eg, "q_in", &[1, 4, 8, 32], false);
+    let k_in = leaf(&mut eg, "k_in", &[1, 4, 8, 32], false);
+    let v_in = leaf(&mut eg, "v_in", &[1, 4, 8, 32], false);
+    let rq = eg.add(
+        ENode::new("ortho_mul", vec![q_in, q], Vec::new()),
+        Some(meta(&[1, 4, 8, 32], false)),
+    );
+    let rk = eg.add(
+        ENode::new("ortho_mul", vec![k_in, q], Vec::new()),
+        Some(meta(&[1, 4, 8, 32], false)),
+    );
+    let sdpa_rot = eg.add(
+        ENode::new("sdpa", vec![rq, rk, v_in], Vec::new()),
+        Some(meta(&[1, 4, 8, 32], false)),
+    );
+    let sdpa_orig = eg.add(
+        ENode::new("sdpa", vec![q_in, k_in, v_in], Vec::new()),
+        Some(meta(&[1, 4, 8, 32], false)),
+    );
+
+    let rules: Vec<String> = QUAROT_RULE_NAMES.iter().map(|s| (*s).to_string()).collect();
+    let triggered = saturate(&mut eg, &rules, 4, 1000);
+    assert!(triggered.contains(&"ortho_mul_conv2d".to_string()));
+    assert!(triggered.contains(&"ortho_mul_rms_norm".to_string()));
+    assert!(triggered.contains(&"ortho_mul_matmul".to_string()));
+    assert!(triggered.contains(&"ortho_mul_cancel".to_string()));
+    assert!(triggered.contains(&"ortho_mul_sdpa".to_string()));
+
+    assert!(node_ops(&mut eg, rotated_conv).contains(&"conv2d".to_string()));
+    assert!(node_ops(&mut eg, normed).contains(&"ortho_mul".to_string()));
+    assert_eq!(eg.find(double_rot), eg.find(conv));
+    assert_eq!(eg.find(sdpa_rot), eg.find(sdpa_orig));
+    let _ = mm;
+}
+
 // --- MKT-1385 CERES scheduler -------------------------------------------------
 
 #[test]

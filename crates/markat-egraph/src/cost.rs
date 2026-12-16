@@ -140,6 +140,8 @@ pub struct CostContext {
     pub reformat_consumers: Vec<String>,
     /// Tensor copies charged per eligible reformat edge.
     pub reformat_edge_copies: f64,
+    /// Per-class calibration-distortion penalty for folding `ortho_mul` into a weight (MKT-1387).
+    pub ortho_distortion: HashMap<usize, f64>,
 }
 
 impl CostContext {
@@ -163,6 +165,7 @@ impl CostContext {
             reformat_producers: Vec::new(),
             reformat_consumers: Vec::new(),
             reformat_edge_copies: 0.0,
+            ortho_distortion: HashMap::new(),
         }
     }
 
@@ -184,6 +187,12 @@ impl CostContext {
         self.reformat_producers = reformat_producers;
         self.reformat_consumers = reformat_consumers;
         self.reformat_edge_copies = reformat_edge_copies;
+        self
+    }
+
+    /// Attach per-class calibration-distortion penalties for equational QuaRot extraction.
+    pub fn with_ortho_distortion(mut self, penalties: HashMap<usize, f64>) -> Self {
+        self.ortho_distortion = penalties;
         self
     }
 }
@@ -562,6 +571,15 @@ fn price_one(node: &CostNode, classes: &[CostClass], ctx: &CostContext) -> Resul
             .ok_or_else(|| format!("argument class {index} out of range"))?;
         arg_classes.push(class);
     }
+    if node.op == "ortho_mul_in" || node.op == "ortho_mul_out" {
+        let penalty = node
+            .args
+            .first()
+            .and_then(|cid| ctx.ortho_distortion.get(cid))
+            .copied()
+            .unwrap_or(0.0);
+        return Ok((ctx.const_op_cost + penalty).max(0.0));
+    }
     if !arg_classes.is_empty() && arg_classes.iter().all(|class| class.is_const) {
         return Ok(ctx.const_op_cost);
     }
@@ -797,13 +815,29 @@ fn price_one(node: &CostNode, classes: &[CostClass], ctx: &CostContext) -> Resul
                 mem_bytes = 0.0;
             }
         }
-        "layer_norm" => {
+        "layer_norm" | "rms_norm" => {
             let out_n = numel(shape_at(0)?)?;
             flops = 5.0 * out_n as f64;
             let total = sum_numel(&arg_shapes)?
                 .checked_add(out_n)
                 .ok_or_else(|| "layer_norm traffic overflow".to_string())?;
             mem_bytes = total as f64 * dt;
+        }
+        "ortho_mul" => {
+            let out_s = shape_at(0)?;
+            let out_n = numel(out_s)?;
+            let dim = out_s.last().copied().unwrap_or(1).max(1) as f64;
+            flops = 2.0 * out_n as f64 * dim;
+            mem_bytes = 2.0 * out_n as f64 * dt;
+        }
+        "ortho_mul_in" | "ortho_mul_out" => {
+            let penalty = node
+                .args
+                .first()
+                .and_then(|cid| ctx.ortho_distortion.get(cid))
+                .copied()
+                .unwrap_or(0.0);
+            return Ok((ctx.const_op_cost + penalty).max(0.0));
         }
         "relu" | "gelu" | "silu" | "sigmoid" => {
             let out_n = numel(shape_at(0)?)?;
@@ -1464,5 +1498,22 @@ mod tests {
             price_nodes(std::slice::from_ref(&matmul), &bare, &context).unwrap(),
             legacy
         );
+    }
+
+    #[test]
+    fn ortho_mul_and_distortion_cost_decide_rotation() {
+        let classes = vec![
+            class(ints(&[4, 32]), Some("torch.float32"), false),
+            class(ints(&[32, 32]), Some("torch.float32"), true),
+            class(ints(&[32, 32]), Some("torch.float32"), true),
+        ];
+        let mut penalties = HashMap::new();
+        penalties.insert(1usize, 5.0);
+        let context = ctx().with_ortho_distortion(penalties);
+        let runtime_ortho = node("ortho_mul", &[0, 2], vec![]);
+        let folded_weight = node("ortho_mul_in", &[1, 2], vec![]);
+        let prices = price_nodes(&[runtime_ortho, folded_weight], &classes, &context).unwrap();
+        assert!(prices[0] > 0.0);
+        assert!(prices[1] >= 5.0);
     }
 }
