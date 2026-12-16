@@ -383,3 +383,124 @@ fn decline_diagnostic_and_attrs_round_trip() {
         ]
     );
 }
+
+#[test]
+fn symdim_constructors_conversions_and_arithmetic() {
+    use markat_egraph_rs::egraph::Dim;
+    use markat_egraph_rs::slots::dim_product;
+
+    // from_mono validation: non-positive coeff and invalid symbol names decline.
+    assert_eq!(SymDim::from_mono(0, vec![("B".into(), 1)]), None);
+    assert_eq!(SymDim::from_mono(-2, vec![("B".into(), 1)]), None);
+    assert_eq!(SymDim::from_mono(1, vec![("1bad".into(), 1)]), None);
+    assert_eq!(SymDim::from_mono(1, vec![("".into(), 1)]), None);
+
+    // from_mono merges duplicate symbols and drops zero-exponent factors.
+    assert_eq!(
+        SymDim::from_mono(2, vec![("B".into(), 1), ("B".into(), 2)]),
+        Some(sym("2*B**3"))
+    );
+    assert_eq!(
+        SymDim::from_mono(3, vec![("B".into(), 0)]),
+        Some(SymDim::Int(3))
+    );
+
+    // Trailing/leading '*' produces an empty token and declines.
+    assert_eq!(SymDim::parse("B*"), None);
+    assert_eq!(SymDim::parse("*B"), None);
+
+    // to_dim, concrete, and From<i64> round-trip exact values.
+    assert_eq!(SymDim::from(5_i64), SymDim::Int(5));
+    assert_eq!(SymDim::Int(5).concrete(), Some(5));
+    assert_eq!(sym("B").concrete(), None);
+    assert_eq!(SymDim::Int(5).to_dim(), Dim::Int(5));
+    assert_eq!(sym("2*B").to_dim(), Dim::Other("2*B".into()));
+
+    // mul handles negatives, zeros, and shared symbolic factors.
+    assert_eq!(SymDim::Int(-2).mul(&SymDim::Int(3)), None);
+    assert_eq!(SymDim::Int(2).mul(&SymDim::Int(-3)), None);
+    assert_eq!(SymDim::Int(0).mul(&sym("B")), Some(SymDim::Int(0)));
+    assert_eq!(sym("B").mul(&SymDim::Int(0)), Some(SymDim::Int(0)));
+    assert_eq!(sym("2*B*S").mul(&sym("3*B")), Some(sym("6*B**2*S")));
+
+    // dim_product handles zero-coeff Mono and negative factors.
+    let zero_mono = SymDim::Mono {
+        coeff: 0,
+        factors: vec![("B".into(), 1)],
+    };
+    assert_eq!(
+        dim_product(&[zero_mono, SymDim::Int(4)]),
+        Some(SymDim::Int(0))
+    );
+    assert_eq!(dim_product(&[SymDim::Int(-1), SymDim::Int(4)]), None);
+}
+
+#[test]
+fn decline_diagnostic_and_reshape_and_attrs_edge_cases() {
+    use markat_egraph_rs::egraph::Attr;
+
+    // Zero shape extent, non-positive block extent, product overflow, and out-of-range base.
+    let zero_shape = Layout::decline_diagnostic(ints(&[0]), ints(&[1]), vec![], vec![0])
+        .expect("zero shape diagnostic");
+    assert!(zero_shape.contains("zero shape"), "{zero_shape}");
+
+    let non_pos_block =
+        Layout::decline_diagnostic(ints(&[6]), ints(&[6]), vec![block(0, 0)], vec![1])
+            .expect("non-positive block diagnostic");
+    assert!(
+        non_pos_block.contains("non-positive block"),
+        "{non_pos_block}"
+    );
+
+    let overflow_block = Layout::decline_diagnostic(
+        ints(&[1]),
+        ints(&[1]),
+        vec![block(0, i64::MAX), block(0, 2)],
+        vec![2],
+    )
+    .expect("overflow diagnostic");
+    assert!(overflow_block.contains("overflow"), "{overflow_block}");
+
+    let bad_base = Layout::decline_diagnostic(
+        ints(&[12]),
+        ints(&[6]),
+        vec![block(0, 6), block(1, 2)],
+        vec![2],
+    )
+    .expect("out of range base diagnostic");
+    assert!(bad_base.contains("out of range"), "{bad_base}");
+
+    // Negative target dim other than -1 is rejected by reshape.
+    assert!(identity(&[6]).reshape(&ints(&[-2, -3])).is_none());
+    assert!(identity(&[6]).reshape(&ints(&[-2])).is_none());
+
+    // Malformed non-tuple outer attrs and non-int/non-str inner attrs decline.
+    assert!(Layout::from_attrs(&[
+        Attr::Int(0),
+        Attr::Tuple(vec![]),
+        Attr::Tuple(vec![]),
+        Attr::Tuple(vec![]),
+    ])
+    .is_none());
+    assert!(Layout::from_attrs(&[
+        Attr::Tuple(vec![]),
+        Attr::Int(0),
+        Attr::Tuple(vec![]),
+        Attr::Tuple(vec![]),
+    ])
+    .is_none());
+    assert!(Layout::from_attrs(&[
+        Attr::Tuple(vec![]),
+        Attr::Tuple(vec![]),
+        Attr::Int(0),
+        Attr::Tuple(vec![]),
+    ])
+    .is_none());
+    assert!(Layout::from_attrs(&[
+        Attr::Tuple(vec![Attr::float(1.0)]),
+        Attr::Tuple(vec![Attr::Int(1)]),
+        Attr::Tuple(vec![]),
+        Attr::Tuple(vec![Attr::Int(0)]),
+    ])
+    .is_none());
+}
