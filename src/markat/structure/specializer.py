@@ -3946,7 +3946,7 @@ def _match_manual_or_baddbmm_sdpa(
             return None
     if mask_node is not None:
         mask_dtype = _node_dtype(mask_node)
-        if mask_dtype is not None and not (mask_dtype.is_floating_point or mask_dtype == torch.bool):
+        if mask_dtype is not None and not mask_dtype.is_floating_point:
             return None
         mask_shape = mask_node.meta.get("markat_shape")
         if isinstance(mask_shape, (tuple, list)) and len(mask_shape) > len(q_shape):

@@ -273,19 +273,20 @@ def test_reversed_scale_and_bias_and_additional_guards() -> None:
         for e in _trace_and_specialize(_BaddbmmBadBeta(), inputs)[1]
     )
 
-    # Int mask refused, and truediv(1.0, matmul) refused.
-    class _IntMask(nn.Module):
-        def __init__(self) -> None:
-            super().__init__()
-            self.register_buffer("m", torch.zeros(1, 6, 6, dtype=torch.int64))
+    # Int or bool additive mask refused.
+    for bad_dtype in (torch.int64, torch.bool):
+        class _BadAdditiveMask(nn.Module):
+            def __init__(self, dt: torch.dtype = bad_dtype) -> None:
+                super().__init__()
+                self.register_buffer("m", torch.zeros(1, 6, 6, dtype=dt))
 
-        def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
-            return F.softmax((q @ k.transpose(-2, -1)) * 0.25 + self.m, dim=-1) @ v
+            def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+                return F.softmax((q @ k.transpose(-2, -1)) * 0.25 + self.m, dim=-1) @ v
 
-    assert not any(
-        e.rule_name == "eager_attention_to_sdpa"
-        for e in _trace_and_specialize(_IntMask(), inputs)[1]
-    )
+        assert not any(
+            e.rule_name == "eager_attention_to_sdpa"
+            for e in _trace_and_specialize(_BadAdditiveMask(), inputs)[1]
+        )
 
     class _AddNoScale(nn.Module):
         def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
