@@ -16,7 +16,7 @@ use crate::fastmap::FastSet;
 use crate::slots::{concrete_shape, symbolic_shape, Layout, SymDim};
 
 /// The standard rule names in their canonical application order.
-pub const RULE_NAMES: [&str; 70] = [
+pub const RULE_NAMES: [&str; 76] = [
     "add_zero_right",
     "add_zero_left",
     "sub_zero",
@@ -87,6 +87,22 @@ pub const RULE_NAMES: [&str; 70] = [
     "sdpa_permute_batch",
     "layer_norm_reshape_outer",
     "sdpa_reshape_batch",
+    "ortho_mul_cancel",
+    "ortho_mul_add",
+    "ortho_mul_rms_norm",
+    "ortho_mul_conv2d",
+    "ortho_mul_matmul",
+    "ortho_mul_sdpa",
+];
+
+/// Equational QuaRot conjugation rule names (MKT-1387).
+pub const QUAROT_RULE_NAMES: [&str; 6] = [
+    "ortho_mul_cancel",
+    "ortho_mul_add",
+    "ortho_mul_rms_norm",
+    "ortho_mul_conv2d",
+    "ortho_mul_matmul",
+    "ortho_mul_sdpa",
 ];
 
 /// Head-split/merge-aware SDPA restructuring rule names (MKT-1405 / GH#329 slice 3).
@@ -275,6 +291,22 @@ pub fn pattern_for(name: &str) -> Option<Pattern> {
         }
         "sdpa_head_split_transpose" => Pattern::op("transpose", vec![Pattern::var("x")]),
         "sdpa_head_split_permute" => Pattern::op("permute", vec![Pattern::var("x")]),
+        "ortho_mul_cancel" => Pattern::op(
+            "ortho_mul",
+            vec![Pattern::op("ortho_mul", vec![x, y.clone()]), y],
+        ),
+        "ortho_mul_add" => Pattern::op("ortho_mul", vec![Pattern::op("add", vec![x, y]), z]),
+        "ortho_mul_rms_norm" => Pattern::op("rms_norm", vec![Pattern::op("ortho_mul", vec![x, y])]),
+        "ortho_mul_conv2d" => Pattern::op("ortho_mul", vec![Pattern::var("x"), Pattern::var("z")]),
+        "ortho_mul_matmul" => Pattern::op("matmul", vec![Pattern::op("ortho_mul", vec![x, y]), z]),
+        "ortho_mul_sdpa" => Pattern::op(
+            "sdpa",
+            vec![
+                Pattern::op("ortho_mul", vec![x, y.clone()]),
+                Pattern::op("ortho_mul", vec![z, y]),
+                w,
+            ],
+        ),
         _ => return None,
     };
     Some(pattern)
@@ -3297,6 +3329,99 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
         }
         "conv2d_1x1_to_matmul" => conv1x1_to_matmul(eg, cid, subst, false),
         "conv2d_1x1_bias_to_matmul" => conv1x1_to_matmul(eg, cid, subst, true),
+        "ortho_mul_cancel" => {
+            let y = y?;
+            let cid_meta = meta(eg, cid);
+            let mx = meta(eg, x);
+            if mx.shape == cid_meta.shape
+                && dtype_tag_of(&mx.dtype) == dtype_tag_of(&cid_meta.dtype)
+                && !dtype_tag_of(&mx.dtype).is_empty()
+            {
+                let _ = y;
+                Some(x)
+            } else {
+                None
+            }
+        }
+        "ortho_mul_add" => {
+            let (y, z) = (y?, z?);
+            let cid_meta = meta(eg, cid);
+            let mx = meta(eg, x);
+            let my = meta(eg, y);
+            if mx.shape != cid_meta.shape || my.shape != cid_meta.shape {
+                return None;
+            }
+            let ox = add_node(eg, "ortho_mul", vec![x, z], mx);
+            let oy = add_node(eg, "ortho_mul", vec![y, z], my);
+            Some(add_node(eg, "add", vec![ox, oy], cid_meta))
+        }
+        "ortho_mul_rms_norm" => {
+            let y = y?;
+            let cid_meta = meta(eg, cid);
+            let mx = meta(eg, x);
+            let inner = add_node(
+                eg,
+                "rms_norm",
+                vec![x],
+                ClassMeta {
+                    conflict: None,
+                    shape: mx.shape,
+                    dtype: cid_meta.dtype.clone(),
+                    is_const: mx.is_const,
+                    scalar_val: None,
+                    const_bounds: None,
+                },
+            );
+            Some(add_node(eg, "ortho_mul", vec![inner, y], cid_meta))
+        }
+        "ortho_mul_conv2d" => {
+            let z = z?;
+            let cid_meta = meta(eg, cid);
+            for conv_node in nodes_of(eg, x) {
+                if conv_node.op != "conv2d"
+                    || (conv_node.args.len() != 2 && conv_node.args.len() != 3)
+                {
+                    continue;
+                }
+                let Some(attrs) = int_attrs(&conv_node) else {
+                    continue;
+                };
+                if attrs.len() < 7 || attrs[6] != 1 {
+                    continue;
+                }
+                let cx = eg.find(conv_node.args[0]);
+                let cw = eg.find(conv_node.args[1]);
+                let mw = meta(eg, cw);
+                let w_rot = add_node(eg, "ortho_mul_out", vec![cw, z], mw);
+                let mut new_args = vec![cx, w_rot];
+                if conv_node.args.len() == 3 {
+                    let cb = eg.find(conv_node.args[2]);
+                    let mb = meta(eg, cb);
+                    let b_rot = add_node(eg, "ortho_mul", vec![cb, z], mb);
+                    new_args.push(b_rot);
+                }
+                return Some(add_node_attrs(
+                    eg,
+                    "conv2d",
+                    new_args,
+                    conv_node.attrs,
+                    cid_meta,
+                ));
+            }
+            None
+        }
+        "ortho_mul_matmul" => {
+            let (y, z) = (y?, z?);
+            let cid_meta = meta(eg, cid);
+            let mz = meta(eg, z);
+            let w_rot = add_node(eg, "ortho_mul_in", vec![z, y], mz);
+            Some(add_node(eg, "matmul", vec![x, w_rot], cid_meta))
+        }
+        "ortho_mul_sdpa" => {
+            let (z, w) = (z?, w?);
+            let cid_meta = meta(eg, cid);
+            Some(add_node(eg, "sdpa", vec![x, z, w], cid_meta))
+        }
         _ => None,
     }
 }
