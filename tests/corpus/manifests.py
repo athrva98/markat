@@ -788,9 +788,11 @@ MANIFESTS: dict[str, Manifest] = {
             # MKT-256 re-pin (measured): multistream batching of the 3-camera
             # vision tower cuts hoisted scene-graph call ops nearly in half
             # (203 -> 109); step_call_ops 157 and all fidelity floors unchanged.
+            # MKT-1702 re-pin (measured): lifting Conv+BN blocks increases
+            # hoisted rollout FLOP reduction ratio (0.383071 -> 0.446585).
             "hoisted_call_ops": 109,
             "num_steps": 4,
-            "rollout_flop_reduction_ratio": 0.383071,
+            "rollout_flop_reduction_ratio": 0.446585,
             "step_call_ops": 157,
         },
         hoist_sqnr_floor_db=90.0,
