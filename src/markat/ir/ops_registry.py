@@ -870,14 +870,26 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
         liftable=False,
     ),
     OpDescriptor(
+        name="conv1d_functional",
+        function_targets=_resolved_targets(
+            F.conv1d,
+            aten=(("conv1d", "default"),),
+        ),
+        arity=(2, 7),
+        batch_equivariant=True,
+    ),
+    OpDescriptor(
         # The functional spelling of a 2-D convolution. It is the only form
         # with an e-graph lowering (a ``conv2d`` e-node that the 1x1 rule
         # rewrites to a matmul); the nn.Conv2d module stays cost-only because
         # a lifted module would have to reconstruct its parameters inside the
         # e-graph.
         name="conv2d_functional",
-        function_targets=(F.conv2d,),
-        arity=(2, 4),
+        function_targets=_resolved_targets(
+            F.conv2d,
+            aten=(("conv2d", "default"),),
+        ),
+        arity=(2, 7),
         batch_equivariant=True,
     ),
     OpDescriptor(
@@ -924,6 +936,15 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
         module_targets=(nn.BatchNorm1d, nn.BatchNorm2d),
         batch_equivariant=True,
         liftable=False,
+    ),
+    OpDescriptor(
+        name="batch_norm_functional",
+        function_targets=_resolved_targets(
+            F.batch_norm,
+            aten=(("batch_norm", "default"),),
+        ),
+        arity=(3, 9),
+        batch_equivariant=True,
     ),
     OpDescriptor(
         name="multihead_attention",

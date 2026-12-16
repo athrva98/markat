@@ -685,6 +685,45 @@ fn price_one(node: &CostNode, classes: &[CostClass], ctx: &CostContext) -> Resul
             let out_n = numel(&out_shape)?;
             mem_bytes = out_n as f64 * dt * 0.15;
         }
+        "conv1d" => {
+            let values = first_ints(&node.attrs, 4)?;
+            let in_s = shape_at(0)?.clone();
+            let weight_s = shape_at(1)?.clone();
+            if in_s.len() != 3 || weight_s.len() != 3 {
+                flops = 0.0;
+                mem_bytes = 0.0;
+            } else {
+                let (stride, pad, dil, groups) = (
+                    i128::from(values[0]),
+                    i128::from(values[1]),
+                    i128::from(values[2]),
+                    i128::from(values[3]),
+                );
+                if stride == 0 {
+                    return Err("conv1d stride is zero".to_string());
+                }
+                let (batch, channels) = (i128::from(in_s[0]), i128::from(in_s[1]));
+                let (out_channels, kernel_l) = (i128::from(weight_s[0]), i128::from(weight_s[2]));
+                let out_l_raw = floor_div(
+                    i128::from(in_s[2]) + 2 * pad - dil * (kernel_l - 1) - 1,
+                    stride,
+                ) + 1;
+                let out_l = out_l_raw.max(0);
+                let grouped_channels = channels / groups.max(1);
+                flops =
+                    checked_product(&[2, batch, out_channels, out_l, grouped_channels, kernel_l])?
+                        as f64;
+                let out_s: Vec<i64> = vec![
+                    in_s[0],
+                    weight_s[0],
+                    i64::try_from(out_l).map_err(|_| "conv1d output overflow".to_string())?,
+                ];
+                let total = sum_numel(&arg_shapes)?
+                    .checked_add(numel(&out_s)?)
+                    .ok_or_else(|| "conv1d traffic overflow".to_string())?;
+                mem_bytes = total as f64 * dt;
+            }
+        }
         "conv2d" => {
             let values = first_ints(&node.attrs, 7)?;
             let in_s = shape_at(0)?.clone();
@@ -821,7 +860,7 @@ fn price_one(node: &CostNode, classes: &[CostClass], ctx: &CostContext) -> Resul
                 mem_bytes = 0.0;
             }
         }
-        "layer_norm" | "rms_norm" => {
+        "layer_norm" | "rms_norm" | "batch_norm" => {
             let out_n = numel(shape_at(0)?)?;
             flops = 5.0 * out_n as f64;
             let total = sum_numel(&arg_shapes)?
@@ -1275,6 +1314,32 @@ mod tests {
             price_nodes(std::slice::from_ref(&ln), &classes, &context).unwrap(),
             vec![(ln_flops + ln_mem) * 1e-9 + tie]
         );
+        // batch_norm shares the norm rate.
+        let bn = node("batch_norm", &[3, 6, 6], vec![]);
+        assert_eq!(
+            price_nodes(std::slice::from_ref(&bn), &classes, &context).unwrap(),
+            vec![(ln_flops + ln_mem) * 1e-9 + tie]
+        );
+        // conv1d: in (2, 3, 8), w (16, 3, 3), stride=2, pad=1, dil=1, groups=1 => out_l=4
+        let c1_classes = vec![
+            class(ints(&[2, 3, 8]), Some("torch.float32"), false),
+            class(ints(&[16, 3, 3]), Some("torch.float32"), true),
+            class(ints(&[16]), Some("torch.float32"), true),
+            class(ints(&[8]), Some("torch.float32"), false),
+        ];
+        let c1_attrs = vec![Attr::Int(2), Attr::Int(1), Attr::Int(1), Attr::Int(1)];
+        let c1 = node("conv1d", &[0, 1, 2], c1_attrs);
+        let c1_flops = 2.0 * 2.0 * 16.0 * 4.0 * 3.0 * 3.0;
+        let c1_mem = (48.0 + 144.0 + 16.0 + 128.0) * 4.0;
+        assert_eq!(
+            price_nodes(std::slice::from_ref(&c1), &c1_classes, &context).unwrap(),
+            vec![(c1_flops + c1_mem) * 1e-9 + tie]
+        );
+        let c1_bad = node("conv1d", &[3, 3], vec![Attr::Int(1); 4]);
+        assert_eq!(
+            price_nodes(std::slice::from_ref(&c1_bad), &c1_classes, &context).unwrap(),
+            vec![tie]
+        );
     }
 
     #[test]
@@ -1376,6 +1441,7 @@ mod tests {
             class(ints(&[16]), Some("torch.float32"), false),
             class(ints(&[2, 3, 8, 8]), Some("torch.float32"), false),
             class(ints(&[16, 3, 3, 3]), Some("torch.float32"), false),
+            class(ints(&[2, 3, 8]), Some("torch.float32"), false),
         ];
         let stride_zero = vec![
             Attr::Int(0),
@@ -1396,6 +1462,11 @@ mod tests {
                 vec![Attr::Int(7), Attr::Int(0), Attr::Int(1)],
             ),
             node("slice", &[0], vec![Attr::Int(0)]),
+            node(
+                "conv1d",
+                &[4, 4],
+                vec![Attr::Int(0), Attr::Int(0), Attr::Int(1), Attr::Int(1)],
+            ),
             node("conv2d", &[2, 3], stride_zero),
             node("sdpa", &[0, 0], vec![]),
         ];
