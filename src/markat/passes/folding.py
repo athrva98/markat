@@ -1407,33 +1407,36 @@ def fold_affine_norms(
         if len(producer_users) != 1:
             continue
         first = producer_users[0]
+        if first.kwargs:
+            continue
         first_users = list(first.users.keys())
-        if len(first_users) == 1:
-            second = first_users[0]
-            if _is_affine_op(first, _AFFINE_MUL_TARGETS, "mul") and _is_affine_op(
-                second, _AFFINE_ADD_TARGETS, "add"
-            ):
-                scale_node = _other_operand(first, producer)
-                shift_node = _other_operand(second, first)
-                if scale_node is not None and shift_node is not None:
-                    event = _fold_per_channel_affine(
-                        gm, modules, producer, first, second, "mul_add", scale_node, shift_node, skip_rewrites
-                    )
-                    if event is not None:
-                        events.append(event)
-                        continue
-            elif _is_affine_op(first, _AFFINE_ADD_TARGETS, "add") and _is_affine_op(
-                second, _AFFINE_MUL_TARGETS, "mul"
-            ):
-                shift_node = _other_operand(first, producer)
-                scale_node = _other_operand(second, first)
-                if scale_node is not None and shift_node is not None:
-                    event = _fold_per_channel_affine(
-                        gm, modules, producer, first, second, "add_mul", scale_node, shift_node, skip_rewrites
-                    )
-                    if event is not None:
-                        events.append(event)
-                        continue
+        if len(first_users) != 1:
+            continue
+        second = first_users[0]
+        if _is_affine_op(first, _AFFINE_MUL_TARGETS, "mul") and _is_affine_op(
+            second, _AFFINE_ADD_TARGETS, "add"
+        ):
+            scale_node = _other_operand(first, producer)
+            shift_node = _other_operand(second, first)
+            if scale_node is not None and shift_node is not None:
+                event = _fold_per_channel_affine(
+                    gm, modules, producer, first, second, "mul_add", scale_node, shift_node, skip_rewrites
+                )
+                if event is not None:
+                    events.append(event)
+            continue
+        if _is_affine_op(first, _AFFINE_ADD_TARGETS, "add") and _is_affine_op(
+            second, _AFFINE_MUL_TARGETS, "mul"
+        ):
+            shift_node = _other_operand(first, producer)
+            scale_node = _other_operand(second, first)
+            if scale_node is not None and shift_node is not None:
+                event = _fold_per_channel_affine(
+                    gm, modules, producer, first, second, "add_mul", scale_node, shift_node, skip_rewrites
+                )
+                if event is not None:
+                    events.append(event)
+            continue
 
         if _is_affine_op(first, _AFFINE_MUL_TARGETS, "mul"):
             scale_node = _other_operand(first, producer)
