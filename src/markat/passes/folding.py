@@ -1439,7 +1439,9 @@ def fold_affine_norms(
                     events.append(event)
             continue
 
-        if _is_affine_op(first, _AFFINE_MUL_TARGETS, "mul"):
+        if _is_affine_op(first, _AFFINE_MUL_TARGETS, "mul") and not (
+            second.op == "call_function" and second.target in _AFFINE_ADD_TARGETS and bool(second.kwargs)
+        ):
             scale_node = _other_operand(first, producer)
             if scale_node is not None:
                 event = _fold_per_channel_scale(
