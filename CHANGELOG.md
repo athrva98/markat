@@ -7,6 +7,12 @@ All notable changes to Markat are documented here. This project follows
 ## [Unreleased]
 
 ### Added
+- MKT-605 (Refs #61): Read the Docs Sphinx documentation portal
+  (`.readthedocs.yaml`, `docs/conf.py`, `docs/requirements.txt`, and structured
+  Getting Started, User Guide, API Reference, Examples, and Development pages),
+  plus modernized `README.md` and updated `CONTRIBUTING.md` (`torch>=2.4.0`,
+  `markat` CLI, `TargetBackendProfile`, `QuantScheme`, Rust `markat._egraph_rs`
+  extension, and removal of stale point-in-time test/coverage figures).
 - MKT-1384 (GH#334): semi-naive delta e-matching (`ematch_delta` with per-class
   epoch tracking and upward parent propagation in `crates/markat-egraph`),
   opt-in `aegraph`-style eager intern-time simplification (`EGraph::add_eager` /
