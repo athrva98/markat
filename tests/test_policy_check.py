@@ -126,7 +126,29 @@ def test_benchmark_test_paths_are_exempt() -> None:
 def test_changelog_rule_unit() -> None:
     assert policy.changelog_error([]) == policy.CHANGELOG_RULE_MESSAGE
     assert policy.changelog_error(["scripts/preflight.py"]) == policy.CHANGELOG_RULE_MESSAGE
+    assert policy.changelog_error(["release-notes/README.md"]) == policy.CHANGELOG_RULE_MESSAGE
     assert policy.changelog_error(["CHANGELOG.md", "scripts/preflight.py"]) is None
+    assert policy.changelog_error(["release-notes/MKT-123.md", "scripts/preflight.py"]) is None
+
+
+def test_main_allows_deleted_release_note_when_changelog_updated(monkeypatch, capsys) -> None:
+    def _fake_git(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+        if args[0] in ("merge-base", "rev-parse"):
+            stdout = "abc123\n"
+        elif args[:2] == ("diff", "--name-only"):
+            stdout = "CHANGELOG.md\nrelease-notes/MKT-123.md\n"
+        elif args[:2] == ("diff", "--unified=0") and "CHANGELOG.md" in args:
+            stdout = "+- Assembled entry (MKT-123).\n"
+        elif args[:2] == ("diff", "--unified=0"):
+            stdout = "--- a/release-notes/MKT-123.md\n+++ /dev/null\n-- Assembled entry.\n"
+        else:
+            stdout = ""
+        return subprocess.CompletedProcess(["git", *args], 0, stdout=stdout, stderr="")
+
+    monkeypatch.setattr(policy, "_git", _fake_git)
+    rc = policy.main(["--base-ref", "origin/main"])
+    captured = capsys.readouterr()
+    assert rc == 0, captured.out
 
 
 def _completed(returncode: int, stdout: str = "") -> subprocess.CompletedProcess[str]:
