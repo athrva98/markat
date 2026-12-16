@@ -206,7 +206,7 @@ pub fn pattern_for(name: &str) -> Option<Pattern> {
             ],
         ),
         "add_const_assoc" => Pattern::op("add", vec![Pattern::op("add", vec![x, y]), z]),
-        "add_const_cancel" => Pattern::op("sub", vec![Pattern::op("add", vec![x, y]), z]),
+        "add_const_cancel" => Pattern::op("sub", vec![x, z]),
         "sub_const_cancel" => Pattern::op("add", vec![Pattern::op("sub", vec![x, y]), z]),
         "transpose_involution" => Pattern::op("transpose", vec![Pattern::op("transpose", vec![x])]),
         "permute_composition" => Pattern::op("permute", vec![Pattern::op("permute", vec![x])]),
@@ -244,13 +244,7 @@ pub fn pattern_for(name: &str) -> Option<Pattern> {
                 Pattern::op("permute", vec![Pattern::op("matmul", vec![y, z])]),
             ],
         ),
-        "concat_matmul_fuse" => Pattern::op(
-            "matmul",
-            vec![
-                Pattern::op("cat", vec![Pattern::var("x"), Pattern::var("y")]),
-                Pattern::op("cat", vec![Pattern::var("wx"), Pattern::var("wy")]),
-            ],
-        ),
+        "concat_matmul_fuse" => Pattern::op("matmul", vec![Pattern::var("x"), Pattern::var("cw")]),
         "concat_matmul_split" => Pattern::op(
             "add",
             vec![
@@ -751,6 +745,217 @@ fn const_cancel(
     None
 }
 
+/// Flatten an associative `add`/`sub` chain into positive and negative term classes.
+fn flatten_add_sub(
+    eg: &mut EGraph,
+    cid: usize,
+    sign: i8,
+    expected_tag: &str,
+    visiting: &mut FastSet<usize>,
+    pos: &mut Vec<usize>,
+    neg: &mut Vec<usize>,
+) {
+    let root = eg.find(cid);
+    if visiting.len() >= 64 || !visiting.insert(root) {
+        if sign > 0 {
+            pos.push(root);
+        } else {
+            neg.push(root);
+        }
+        return;
+    }
+    let root_tag = dtype_tag_of(&meta(eg, root).dtype).to_string();
+    let child_pair = if root_tag == expected_tag {
+        nodes_of(eg, root).into_iter().find_map(|n| {
+            if (n.op == "add" || n.op == "sub") && n.args.len() == 2 {
+                Some((n.op, n.args[0], n.args[1]))
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+    if let Some((op, lhs, rhs)) = child_pair {
+        flatten_add_sub(eg, lhs, sign, expected_tag, visiting, pos, neg);
+        let rhs_sign = if op == "sub" { -sign } else { sign };
+        flatten_add_sub(eg, rhs, rhs_sign, expected_tag, visiting, pos, neg);
+    } else if sign > 0 {
+        pos.push(root);
+    } else {
+        neg.push(root);
+    }
+    visiting.remove(&root);
+}
+
+/// Flat AC constant-cancellation across an arbitrary-depth integral `add`/`sub` chain.
+fn flat_const_cancel(eg: &mut EGraph, cid: usize) -> Option<usize> {
+    let cid_meta = meta(eg, cid);
+    let outer_tag = dtype_tag_of(&cid_meta.dtype).to_string();
+    if !matches!(
+        outer_tag.as_str(),
+        "int8" | "int16" | "int32" | "int64" | "uint8" | "uint16" | "uint32" | "uint64"
+    ) {
+        return None;
+    }
+    let mut visiting = FastSet::default();
+    let mut pos = Vec::new();
+    let mut neg = Vec::new();
+    flatten_add_sub(eg, cid, 1, &outer_tag, &mut visiting, &mut pos, &mut neg);
+    if pos.len() + neg.len() < 4 {
+        return None;
+    }
+
+    let mut pos_non_const = Vec::new();
+    let mut pos_const = Vec::new();
+    for p in pos {
+        if meta(eg, p).is_const {
+            pos_const.push(p);
+        } else {
+            pos_non_const.push(p);
+        }
+    }
+    let mut neg_non_const = Vec::new();
+    let mut neg_const = Vec::new();
+    for n in neg {
+        if meta(eg, n).is_const {
+            neg_const.push(n);
+        } else {
+            neg_non_const.push(n);
+        }
+    }
+
+    // Cancel identical constant classes or equal integer scalar literals.
+    let mut cancelled = 0usize;
+    let mut used_neg = vec![false; neg_const.len()];
+    let mut rem_pos_const = Vec::new();
+    for pc in pos_const {
+        let pc_root = eg.find(pc);
+        let pc_val = meta(eg, pc_root).scalar_val;
+        let match_idx = neg_const.iter().enumerate().position(|(idx, &nc)| {
+            if used_neg[idx] {
+                return false;
+            }
+            let nc_root = eg.find(nc);
+            if pc_root == nc_root {
+                return true;
+            }
+            if let (Some(vy), Some(vz)) = (pc_val, meta(eg, nc_root).scalar_val) {
+                vy == vz && vy.fract() == 0.0 && vy.abs() <= 9_007_199_254_740_992.0
+            } else {
+                false
+            }
+        });
+        if let Some(idx) = match_idx {
+            used_neg[idx] = true;
+            cancelled += 1;
+        } else {
+            rem_pos_const.push(pc_root);
+        }
+    }
+    let rem_neg_const: Vec<usize> = neg_const
+        .into_iter()
+        .enumerate()
+        .filter(|(idx, _)| !used_neg[*idx])
+        .map(|(_, nc)| eg.find(nc))
+        .collect();
+
+    if cancelled == 0 {
+        return None;
+    }
+
+    if rem_pos_const.is_empty()
+        && rem_neg_const.is_empty()
+        && pos_non_const.len() == 1
+        && neg_non_const.is_empty()
+    {
+        let x = pos_non_const[0];
+        let mx = meta(eg, x);
+        if mx.shape == cid_meta.shape && dtype_tag_of(&mx.dtype) == outer_tag {
+            return Some(x);
+        }
+    }
+
+    // Rebuild reduced expression with remaining terms.
+    let mut acc: Option<usize> = None;
+    for p in pos_non_const.into_iter().chain(rem_pos_const) {
+        acc = Some(match acc {
+            None => p,
+            Some(prev) => add_node(eg, "add", vec![prev, p], cid_meta.clone()),
+        });
+    }
+    let mut acc = acc?;
+    for n in neg_non_const.into_iter().chain(rem_neg_const) {
+        acc = add_node(eg, "sub", vec![acc, n], cid_meta.clone());
+    }
+    Some(acc)
+}
+
+/// Flatten an associative binary op (`add` or `mul`) into its leaf operand classes.
+fn flatten_assoc_op(
+    eg: &mut EGraph,
+    cid: usize,
+    op: &str,
+    visiting: &mut FastSet<usize>,
+    out: &mut Vec<usize>,
+) {
+    let root = eg.find(cid);
+    if visiting.len() >= 64 || !visiting.insert(root) {
+        out.push(root);
+        return;
+    }
+    let child_pair = nodes_of(eg, root).into_iter().find_map(|n| {
+        if n.op == op && n.args.len() == 2 {
+            Some((n.args[0], n.args[1]))
+        } else {
+            None
+        }
+    });
+    if let Some((lhs, rhs)) = child_pair {
+        flatten_assoc_op(eg, lhs, op, visiting, out);
+        flatten_assoc_op(eg, rhs, op, visiting, out);
+    } else {
+        out.push(root);
+    }
+    visiting.remove(&root);
+}
+
+/// Flatten nested or N-way `cat` nodes along `target_axis`.
+fn flatten_cat_axis(
+    eg: &mut EGraph,
+    cid: usize,
+    target_axis: i64,
+    visiting: &mut FastSet<usize>,
+    out: &mut Vec<usize>,
+) {
+    let root = eg.find(cid);
+    if visiting.len() >= 64 || !visiting.insert(root) {
+        out.push(root);
+        return;
+    }
+    let rank = shape(eg, root).map(|s| s.len() as i64).unwrap_or(0);
+    let cat_args = nodes_of(eg, root).into_iter().find_map(|n| {
+        if n.op != "cat" || n.args.len() < 2 || n.attrs.len() != 1 {
+            return None;
+        }
+        let ax = n.attrs[0].as_int()?;
+        let norm = if ax < 0 && rank > 0 { rank + ax } else { ax };
+        if norm == target_axis {
+            Some(n.args)
+        } else {
+            None
+        }
+    });
+    if let Some(args) = cat_args {
+        for arg in args {
+            flatten_cat_axis(eg, arg, target_axis, visiting, out);
+        }
+    } else {
+        out.push(root);
+    }
+    visiting.remove(&root);
+}
+
 /// Broadcast two shapes using the same right-aligned rules as the reference
 /// engine, preserving the longer operand's leading axes.
 fn infer_broadcast_shape(a: &Option<Vec<Dim>>, b: &Option<Vec<Dim>>) -> Option<Vec<Dim>> {
@@ -907,19 +1112,6 @@ fn shapes_of(eg: &mut EGraph, ids: &[usize]) -> Option<Vec<Vec<i64>>> {
 }
 
 /// Dim attribute of the first `cat(first, second)` e-node in `cid`.
-fn cat_dim_for(eg: &mut EGraph, cid: usize, first: usize, second: usize) -> Option<i64> {
-    for node in nodes_of(eg, cid) {
-        if node.op != "cat" || node.args.len() != 2 || node.attrs.len() != 1 {
-            continue;
-        }
-        if eg.find(node.args[0]) != first || eg.find(node.args[1]) != second {
-            continue;
-        }
-        return node.attrs[0].as_int();
-    }
-    None
-}
-
 /// First `matmul(x, w)` e-node in `cid`, or `None`.
 fn first_matmul(eg: &mut EGraph, cid: usize, x: usize, w: usize) -> Option<ENode> {
     for node in nodes_of(eg, cid) {
@@ -2785,46 +2977,125 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
             let my = meta(eg, y);
             let mz = meta(eg, z);
             let cid_meta = meta(eg, cid);
-            if !(my.is_const && mz.is_const) {
+            if my.is_const && mz.is_const {
+                let comb_shape = infer_broadcast_shape(&my.shape, &mz.shape)?;
+                if let (Some(first), Some(second)) = (my.scalar_val, mz.scalar_val) {
+                    let tag = const_float_tag(&cid_meta.dtype, &my.dtype);
+                    if add_const_refused(first, second, &tag) {
+                        return None;
+                    }
+                } else {
+                    // Tensor-constant path (MKT-1331): refuse on unknown bounds
+                    // or a possible overflow broadcast sum.
+                    let bounds = tensor_bounds_or_none(&my, &mz)?;
+                    let tag = const_float_tag(&cid_meta.dtype, &my.dtype);
+                    if add_tensor_const_refused(bounds, &tag) {
+                        return None;
+                    }
+                }
+                let inner = add_node(
+                    eg,
+                    "add",
+                    vec![y, z],
+                    ClassMeta {
+                        conflict: None,
+                        shape: Some(comb_shape),
+                        dtype: my.dtype.clone(),
+                        is_const: true,
+                        scalar_val: None,
+                        const_bounds: None,
+                    },
+                );
+                return Some(add_node(eg, "add", vec![x, inner], cid_meta));
+            }
+            // Flat AC constant-gathering for N-way add chains (>= 3 terms, >= 2 constants).
+            let mut visiting = FastSet::default();
+            let mut terms = Vec::new();
+            flatten_assoc_op(eg, cid, "add", &mut visiting, &mut terms);
+            if terms.len() < 3 {
                 return None;
             }
-            let comb_shape = infer_broadcast_shape(&my.shape, &mz.shape)?;
-            if let (Some(first), Some(second)) = (my.scalar_val, mz.scalar_val) {
-                let tag = const_float_tag(&cid_meta.dtype, &my.dtype);
-                if add_const_refused(first, second, &tag) {
-                    return None;
-                }
-            } else {
-                // Tensor-constant path (MKT-1331): refuse on unknown bounds
-                // or a possible overflow broadcast sum.
-                let bounds = tensor_bounds_or_none(&my, &mz)?;
-                let tag = const_float_tag(&cid_meta.dtype, &my.dtype);
-                if add_tensor_const_refused(bounds, &tag) {
-                    return None;
+            let mut non_consts = Vec::new();
+            let mut consts = Vec::new();
+            for t in terms {
+                if meta(eg, t).is_const {
+                    consts.push(t);
+                } else {
+                    non_consts.push(t);
                 }
             }
-            let inner = add_node(
+            if consts.len() < 3 || non_consts.is_empty() {
+                return None;
+            }
+            let mut acc_const = consts[0];
+            for &c in &consts[1..] {
+                let ma = meta(eg, acc_const);
+                let mb = meta(eg, c);
+                let comb_shape = infer_broadcast_shape(&ma.shape, &mb.shape)?;
+                let tag = const_float_tag(&cid_meta.dtype, &ma.dtype);
+                if let (Some(first), Some(second)) = (ma.scalar_val, mb.scalar_val) {
+                    if add_const_refused(first, second, &tag) {
+                        return None;
+                    }
+                } else {
+                    let bounds = tensor_bounds_or_none(&ma, &mb)?;
+                    if add_tensor_const_refused(bounds, &tag) {
+                        return None;
+                    }
+                }
+                acc_const = add_node(
+                    eg,
+                    "add",
+                    vec![acc_const, c],
+                    ClassMeta {
+                        conflict: None,
+                        shape: Some(comb_shape),
+                        dtype: ma.dtype.clone(),
+                        is_const: true,
+                        scalar_val: match (ma.scalar_val, mb.scalar_val) {
+                            (Some(a), Some(b)) if (a + b).is_finite() => Some(a + b),
+                            _ => None,
+                        },
+                        const_bounds: None,
+                    },
+                );
+            }
+            let mut acc_non_const = non_consts[0];
+            for &nc in &non_consts[1..] {
+                acc_non_const = add_node(eg, "add", vec![acc_non_const, nc], cid_meta.clone());
+            }
+            Some(add_node(
                 eg,
                 "add",
-                vec![y, z],
-                ClassMeta {
-                    conflict: None,
-                    shape: Some(comb_shape),
-                    dtype: my.dtype.clone(),
-                    is_const: true,
-                    scalar_val: None,
-                    const_bounds: None,
-                },
-            );
-            Some(add_node(eg, "add", vec![x, inner], cid_meta))
+                vec![acc_non_const, acc_const],
+                cid_meta,
+            ))
         }
         "add_const_cancel" => {
-            let (y, z) = (y?, z?);
-            const_cancel(eg, cid, x, y, z, "add", "sub")
+            let z = z?;
+            for outer_node in nodes_of(eg, cid) {
+                if outer_node.op != "sub"
+                    || outer_node.args.len() != 2
+                    || eg.find(outer_node.args[1]) != eg.find(z)
+                {
+                    continue;
+                }
+                let lhs = eg.find(outer_node.args[0]);
+                for inner_node in nodes_of(eg, lhs) {
+                    if inner_node.op == "add" && inner_node.args.len() == 2 {
+                        let ix = eg.find(inner_node.args[0]);
+                        let iy = eg.find(inner_node.args[1]);
+                        if let Some(res) = const_cancel(eg, cid, ix, iy, z, "add", "sub") {
+                            return Some(res);
+                        }
+                    }
+                }
+            }
+            flat_const_cancel(eg, cid)
         }
         "sub_const_cancel" => {
             let (y, z) = (y?, z?);
-            const_cancel(eg, cid, x, y, z, "sub", "add")
+            const_cancel(eg, cid, x, y, z, "sub", "add").or_else(|| flat_const_cancel(eg, cid))
         }
         "transpose_involution" => {
             let outer_nodes: Vec<ENode> = eg
@@ -3092,75 +3363,163 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
             matmul_layout_assoc(eg, cid, x, y, z, "permute", false)
         }
         "concat_matmul_fuse" => {
-            let (y, wx, wy) = (
-                subst_get(subst, "y")?,
-                subst_get(subst, "wx")?,
-                subst_get(subst, "wy")?,
-            );
-            let shapes = shapes_of(eg, &[x, y, wx, wy])?;
-            let (sx, sy, swx, swy) = (&shapes[0], &shapes[1], &shapes[2], &shapes[3]);
-            if sx.len() < 2 || sx.len() != sy.len() || swx.len() != 2 || swy.len() != 2 {
-                return None;
-            }
-            if sx[..sx.len() - 1] != sy[..sy.len() - 1] || swx[1] != swy[1] {
-                return None;
-            }
-            if sx[sx.len() - 1] != swx[0] || sy[sy.len() - 1] != swy[0] {
-                return None;
-            }
-            let mut matched = false;
+            let cw = subst_get(subst, "cw")?;
+            let cid_meta = meta(eg, cid);
             for node in nodes_of(eg, cid) {
                 if node.op != "matmul" || node.args.len() != 2 {
                     continue;
                 }
                 let left = eg.find(node.args[0]);
                 let right = eg.find(node.args[1]);
-                if cat_dim_for(eg, left, x, y) != Some((sx.len() - 1) as i64) {
+                if left != eg.find(x) || right != eg.find(cw) {
                     continue;
                 }
-                if cat_dim_for(eg, right, wx, wy) != Some(0) {
+                // Fast path: 2-way cat(x, y) @ cat(wx, wy) preserving exact insertion order.
+                let left_cats: Vec<(usize, usize, i64)> = nodes_of(eg, left)
+                    .into_iter()
+                    .filter_map(|n| {
+                        if n.op == "cat" && n.args.len() == 2 && n.attrs.len() == 1 {
+                            Some((eg.find(n.args[0]), eg.find(n.args[1]), n.attrs[0].as_int()?))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                let right_cats: Vec<(usize, usize, i64)> = nodes_of(eg, right)
+                    .into_iter()
+                    .filter_map(|n| {
+                        if n.op == "cat" && n.args.len() == 2 && n.attrs.len() == 1 {
+                            Some((eg.find(n.args[0]), eg.find(n.args[1]), n.attrs[0].as_int()?))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                for &(lx, ly, lax) in &left_cats {
+                    for &(rwx, rwy, rax) in &right_cats {
+                        let Some(shapes) = shapes_of(eg, &[lx, ly, rwx, rwy]) else {
+                            continue;
+                        };
+                        let (sx, sy, swx, swy) = (&shapes[0], &shapes[1], &shapes[2], &shapes[3]);
+                        if sx.len() < 2 || sx.len() != sy.len() || swx.len() != 2 || swy.len() != 2
+                        {
+                            continue;
+                        }
+                        if lax != (sx.len() - 1) as i64 || rax != 0 {
+                            continue;
+                        }
+                        if sx[..sx.len() - 1] != sy[..sy.len() - 1] || swx[1] != swy[1] {
+                            continue;
+                        }
+                        if sx[sx.len() - 1] != swx[0] || sy[sy.len() - 1] != swy[0] {
+                            continue;
+                        }
+                        let mx = meta(eg, lx);
+                        let my = meta(eg, ly);
+                        let mwx = meta(eg, rwx);
+                        let mwy = meta(eg, rwy);
+                        let mut out_shape = dims_of(&sx[..sx.len() - 1]);
+                        out_shape.push(Dim::Int(swx[1]));
+                        let mm_x = add_node(
+                            eg,
+                            "matmul",
+                            vec![lx, rwx],
+                            ClassMeta {
+                                conflict: None,
+                                shape: Some(out_shape.clone()),
+                                dtype: mx.dtype.clone(),
+                                is_const: mx.is_const && mwx.is_const,
+                                scalar_val: None,
+                                const_bounds: None,
+                            },
+                        );
+                        let mm_y = add_node(
+                            eg,
+                            "matmul",
+                            vec![ly, rwy],
+                            ClassMeta {
+                                conflict: None,
+                                shape: Some(out_shape),
+                                dtype: my.dtype.clone(),
+                                is_const: my.is_const && mwy.is_const,
+                                scalar_val: None,
+                                const_bounds: None,
+                            },
+                        );
+                        return Some(add_node(eg, "add", vec![mm_x, mm_y], cid_meta));
+                    }
+                }
+
+                // N-way flat cat view (k >= 3): fuse in 1 iteration.
+                let Some(left_shape) = shape(eg, left) else {
+                    continue;
+                };
+                if left_shape.len() < 2 {
                     continue;
                 }
-                matched = true;
-                break;
+                let target_lax = (left_shape.len() - 1) as i64;
+                let mut vis_l = FastSet::default();
+                let mut xs = Vec::new();
+                flatten_cat_axis(eg, left, target_lax, &mut vis_l, &mut xs);
+                let mut vis_r = FastSet::default();
+                let mut ws = Vec::new();
+                flatten_cat_axis(eg, right, 0, &mut vis_r, &mut ws);
+                if xs.len() < 3 || xs.len() != ws.len() {
+                    continue;
+                }
+                let Some(x_shapes) = shapes_of(eg, &xs) else {
+                    continue;
+                };
+                let Some(w_shapes) = shapes_of(eg, &ws) else {
+                    continue;
+                };
+                let rank = x_shapes[0].len();
+                if rank < 2 {
+                    continue;
+                }
+                let out_cols = match w_shapes.first() {
+                    Some(s) if s.len() == 2 => s[1],
+                    _ => continue,
+                };
+                let valid = x_shapes.iter().zip(w_shapes.iter()).all(|(sx, sw)| {
+                    sx.len() == rank
+                        && sw.len() == 2
+                        && sx[..rank - 1] == x_shapes[0][..rank - 1]
+                        && sw[1] == out_cols
+                        && sx[rank - 1] == sw[0]
+                });
+                if !valid {
+                    continue;
+                }
+                let mut out_shape = dims_of(&x_shapes[0][..rank - 1]);
+                out_shape.push(Dim::Int(out_cols));
+                let mut acc: Option<usize> = None;
+                for (&xi, &wi) in xs.iter().zip(ws.iter()) {
+                    let mxi = meta(eg, xi);
+                    let mwi = meta(eg, wi);
+                    let mm = add_node(
+                        eg,
+                        "matmul",
+                        vec![xi, wi],
+                        ClassMeta {
+                            conflict: None,
+                            shape: Some(out_shape.clone()),
+                            dtype: mxi.dtype.clone(),
+                            is_const: mxi.is_const && mwi.is_const,
+                            scalar_val: None,
+                            const_bounds: None,
+                        },
+                    );
+                    acc = Some(match acc {
+                        None => mm,
+                        Some(prev) => add_node(eg, "add", vec![prev, mm], cid_meta.clone()),
+                    });
+                }
+                if let Some(res) = acc {
+                    return Some(res);
+                }
             }
-            if !matched {
-                return None;
-            }
-            let mx = meta(eg, x);
-            let my = meta(eg, y);
-            let mwx = meta(eg, wx);
-            let mwy = meta(eg, wy);
-            let cid_meta = meta(eg, cid);
-            let mut out_shape = dims_of(&sx[..sx.len() - 1]);
-            out_shape.push(Dim::Int(swx[1]));
-            let mm_x = add_node(
-                eg,
-                "matmul",
-                vec![x, wx],
-                ClassMeta {
-                    conflict: None,
-                    shape: Some(out_shape.clone()),
-                    dtype: mx.dtype.clone(),
-                    is_const: mx.is_const && mwx.is_const,
-                    scalar_val: None,
-                    const_bounds: None,
-                },
-            );
-            let mm_y = add_node(
-                eg,
-                "matmul",
-                vec![y, wy],
-                ClassMeta {
-                    conflict: None,
-                    shape: Some(out_shape),
-                    dtype: my.dtype.clone(),
-                    is_const: my.is_const && mwy.is_const,
-                    scalar_val: None,
-                    const_bounds: None,
-                },
-            );
-            Some(add_node(eg, "add", vec![mm_x, mm_y], cid_meta))
+            None
         }
         "concat_matmul_split" => {
             let (y, wx, wy) = (
