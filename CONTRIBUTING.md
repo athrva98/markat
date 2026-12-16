@@ -23,7 +23,14 @@ source .venv/bin/activate
 pip install -e ".[dev]"
 ```
 
-Python 3.10+ and PyTorch 2.2+ are required. ONNX Runtime is used by the export parity tests.
+Python 3.10+ and PyTorch 2.4+ are required. ONNX Runtime is used by the export parity tests.
+
+To build the Rust e-graph extension (`markat._egraph_rs`) locally:
+
+```shell
+pip install maturin
+maturin develop --release
+```
 
 ## Making a change
 
