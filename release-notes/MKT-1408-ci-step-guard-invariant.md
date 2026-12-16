@@ -1,0 +1,1 @@
+- **CI workflow guard invariant (`MKT-1408`):** Added `check_ci_step_guards` in `scripts/policy_check.py` (with unit tests in `tests/test_policy_check.py`) to mechanically verify that every post-skip step in `.github/workflows/ci.yml`'s `rust-ci` and `wheels` jobs carries its `needs.policy.outputs.run_cargo == 'true'` / `run_wheels == 'true'` guard (`Refs #501`).
