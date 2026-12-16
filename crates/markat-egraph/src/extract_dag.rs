@@ -1794,18 +1794,19 @@ pub fn reduce_core(island: &Island) -> (Island, Vec<usize>, Vec<usize>) {
     let core_nodes: Vec<usize> = (0..island.nodes.len()).filter(|&i| alive[i]).collect();
     let specs = core_nodes
         .iter()
-        .map(|&orig_idx| {
+        .filter_map(|&orig_idx| {
             let node = &island.nodes[orig_idx];
-            NodeSpec {
-                class: class_remap[node.class].unwrap(),
+            let class = class_remap[node.class]?;
+            Some(NodeSpec {
+                class,
                 cost: node.cost,
                 children: node
                     .children
                     .iter()
-                    .map(|&c| class_remap[c].unwrap())
+                    .filter_map(|&c| class_remap[c])
                     .collect(),
-                refs: node.refs.iter().map(|&c| class_remap[c].unwrap()).collect(),
-            }
+                refs: node.refs.iter().filter_map(|&c| class_remap[c]).collect(),
+            })
         })
         .collect();
     let core_roots = island
