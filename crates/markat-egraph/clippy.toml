@@ -1,0 +1,6 @@
+# Production Rust code under crates/markat-egraph/src/ must be panic-free
+# (enforced via -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic),
+# while unit/integration tests may use unwrap/expect/panic ergonomically.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
