@@ -1,0 +1,1 @@
+- **Sinusoidal Positional Encoding Vectorization (`MKT-1715`):** Added `vectorize_sinusoidal_pe` in `markat.passes.fusion` to fuse `cat((sin(k_i * x), cos(k_i * x), ...), dim=-1)` into a single batched phase-shifted `torch.sin`, eliminating redundant trig kernel launches in NeRF / IPE models (`arch49_mipnerf_ipe`, `arch83_nerf_density_color`). (Fixes #551)
