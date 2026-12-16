@@ -81,6 +81,7 @@ def test_corpus_manifest(name: str, tmp_path) -> None:
     entry = CORPUS[name]
     with _expected_ingest_fallback(name):
         measured = measure_full(entry, tmp_path)
+    assert measured.name == name
     check_manifest(name, measured)
 
 
@@ -103,6 +104,7 @@ def test_corpus_engine_parity(name: str) -> None:
     rule_multiset = {
         f"{phase}:{rule}": count for (phase, rule), count in sorted(counts.items())
     }
+    assert set(manifest.rule_multiset) <= set(rule_multiset)
     for key, expected_count in manifest.rule_multiset.items():
         actual_count = rule_multiset.get(key, 0)
         if actual_count != expected_count:
@@ -432,9 +434,9 @@ def test_mutation_unprotecting_heads_fails_the_precision_lock_pin() -> None:
     mutated = measure_rules(CORPUS[name], config)
     manifest = _partial_manifest(
         name,
-        # The unprotection does not touch which passes fire, so the neutralised
-        # rule multisets are the baseline's measured ones.
-        rule_multiset=baseline.rule_multiset,
+        # Neutralise the rule multiset so check_manifest reaches the
+        # precision_props assertion even if unprotection unlocks folding.
+        rule_multiset=mutated.rule_multiset,
         egraph_rule_multiset=baseline.egraph_rule_multiset,
         saturation_rule_multiset=baseline.saturation_rule_multiset,
         precision_props=MANIFESTS[name].precision_props,
