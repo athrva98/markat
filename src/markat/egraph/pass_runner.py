@@ -1275,6 +1275,82 @@ def _algebraic_islands(
     return islands
 
 
+def _adjacent_island_clusters(
+    islands: list[tuple[list[fx.Node], list[fx.Node]]],
+    algebraic_nodes: set[fx.Node],
+) -> list[list[int]]:
+    """Group island indices into separator-adjacent clusters (MKT-1388).
+
+    Two islands are adjacent when a sink of one reaches a member of the
+    other through a path whose intermediate nodes are all non-algebraic
+    separators (the FX producer/consumer chain across a non-lifted op,
+    e.g. a LayerNorm module between two algebraic fragments). The
+    clusters are the transitive closure of that adjacency, so a chain of
+    alternating islands and separators forms one cluster regardless of
+    how many islands the chain contains.
+
+    The walk is forward-only from each sink through ``users`` with a
+    per-sink seen set, so a shared separator (two sinks feeding one
+    consumer that feeds a third island) unions all three without
+    revisiting nodes, and any accidental cycle in a hand-built graph
+    terminates instead of looping. Algebraic nodes block the walk:
+    reaching a member of the same island is a no-op and reaching a
+    member of another island by a direct algebraic edge cannot happen
+    (``_algebraic_islands`` would have unioned them), so the blocker
+    only stops paths through sink-free algebraic fragments.
+
+    Returns clusters as ascending island-index lists ordered by their
+    first index, so the grouping is deterministic in graph order.
+    Islands are never mutated and their member lists stay disjoint
+    (the partition ``_algebraic_islands`` produced), so clustering
+    cannot alias or double-count a member.
+    """
+    member_owner: dict[fx.Node, int] = {}
+    for index, (members, _sinks) in enumerate(islands):
+        for node in members:
+            member_owner[node] = index
+    parent = list(range(len(islands)))
+
+    def find(index: int) -> int:
+        root = index
+        while parent[root] != root:
+            root = parent[root]
+        current = index
+        while parent[current] != root:
+            parent[current], current = root, parent[current]
+        return root
+
+    def union(left: int, right: int) -> None:
+        left_root, right_root = find(left), find(right)
+        if left_root == right_root:
+            return
+        if right_root < left_root:
+            left_root, right_root = right_root, left_root
+        parent[right_root] = left_root
+
+    for index, (_members, sinks) in enumerate(islands):
+        for sink in sinks:
+            seen: set[fx.Node] = set()
+            stack = list(sink.users)
+            while stack:
+                user = stack.pop()
+                if user in seen:
+                    continue
+                seen.add(user)
+                owner = member_owner.get(user)
+                if owner is not None:
+                    if owner != index:
+                        union(index, owner)
+                    continue
+                if user in algebraic_nodes:
+                    continue
+                stack.extend(user.users)
+    groups: dict[int, list[int]] = {}
+    for index in range(len(islands)):
+        groups.setdefault(find(index), []).append(index)
+    return [groups[root] for root in sorted(groups, key=lambda root: groups[root][0])]
+
+
 def _copy_island_egraph(eg: Any, root_classes: list[int]) -> tuple[Any, dict[int, int]]:
     """Copy the sink closure of *root_classes* into a fresh e-graph.
 
@@ -3209,8 +3285,10 @@ def run_egraph_simplification(
     closure is copied into its own e-graph, saturated under
     ``egraph_node_limit``, priced, and spliced independently, in graph
     order. An island at or over the limit declines with a diagnostic while
-    sibling islands still land; the counters above sum over the saturated
-    islands. Acceptance is per island too: besides the legacy strict
+    sibling islands still land; the counters above sum over the landed
+    saturations (a landed joint merge replaces its members' counters, and
+    a declined joint attempt contributes nothing). Acceptance is per
+    island too: besides the legacy strict
     work-cost improvement, an island whose work cost ties at the typical
     binding (with no sampled endpoint regression) accepts when its
     deterministic size (materialised e-node count, FX call count, then
@@ -3218,6 +3296,19 @@ def run_egraph_simplification(
     recorded on the island's event. The size-tie path is off when
     ``resynthesize`` is false (representative clones; see the acceptance
     site).
+
+    MKT-1388: islands are evaluated standalone first, then landed per
+    separator-adjacent cluster (``_adjacent_island_clusters``). A cluster
+    with any declined island (all-accepted clusters keep their standalone
+    events) gets one joint saturation/extraction attempt over the merged
+    sink closure, spliced only when the joint form is cost-monotone
+    against the joint pre-lift form, emits strictly fewer FX nodes than
+    the standalone baseline (accepted post counts plus declined pre
+    counts), and no sink dtype-declines under the joint selection; every
+    other outcome -- the joint copy at/over the node limit included --
+    lands the standalone islands unchanged. Merging is off when
+    ``resynthesize`` is false, so representative-clone recipes keep
+    standalone semantics.
     """
     if not config.enable_egraph:
         return []
@@ -4452,6 +4543,31 @@ def run_egraph_simplification(
     stat_enodes = 0
     stat_triggered = 0
 
+    # Saturation driver (MKT-1376 + MKT-1388): first evaluate every island
+    # standalone without touching the graph, then land the outcome per
+    # separator-adjacent cluster. A cluster with any declined island
+    # (zero triggered rules, cost-monotone refusal, or node-limit
+    # decline; all-accepted clusters keep their standalone events) gets
+    # one joint attempt: the merged sink closure is copied, saturated and
+    # extracted as a single island, and spliced only when the joint
+    # extraction is cost-monotone against the joint pre-lift form, its
+    # emitted FX node count strictly beats the standalone baseline (the
+    # accepted islands' post counts plus the declined islands' pre
+    # counts), and no sink dtype-declines under the joint selection.
+    # That FX condition is the measured piggyback currency
+    # (corpus census: the masked-attention narrow splice and the
+    # multicam-stems node): a joint form that merely ties the baseline FX count
+    # churns spellings for no emitted-graph gain and declines, landing
+    # the standalone outcome byte for byte. A joint copy at/over
+    # ``egraph_node_limit`` declines the same way, so a cluster spanning
+    # the whole graph on a large model falls back to the per-island
+    # outcomes instead of losing the graph to the limit (the failure
+    # MKT-1376 fixed). The representative-clone probe
+    # (``resynthesize=False``) never merges: its recipe semantics stay
+    # exactly the standalone ones, size-tie gate included.
+    topo_index = {node: idx for idx, node in enumerate(gm.graph.nodes)}
+    island_records: list[dict[str, Any]] = []
+
     for island_members, island_sinks in islands:
         if not island_sinks:
             continue
@@ -4461,24 +4577,18 @@ def run_egraph_simplification(
             sink: cid_map[eg.find(fx_to_cid[sink])] for sink in island_sinks
         }
         sink_classes_i = [eg_i.find(cid_map[root]) for root in whole_roots]
+        record: dict[str, Any] = {
+            "members": island_members,
+            "sinks": island_sinks,
+            "eg_i": eg_i,
+            "sink_cid_map": sink_cid_map,
+            "pre_fx_count": _island_pre_fx_count(gm, island_members),
+            "stats": (0, len(eg_i.classes), int(eg_i.num_nodes), 0),
+        }
+        island_records.append(record)
 
         if int(eg_i.num_nodes) >= config.egraph_node_limit:
-            stat_eclasses += len(eg_i.classes)
-            stat_enodes += int(eg_i.num_nodes)
-            events_all.append(
-                RewriteEvent(
-                    phase="algebraic_egraph",
-                    rule_name="egraph_island_declined_node_limit",
-                    description=(
-                        f"Declined e-graph saturation for island headed by "
-                        f"{island_sinks[0].name!r}: {int(eg_i.num_nodes)} e-nodes "
-                        f"at or over egraph_node_limit="
-                        f"{config.egraph_node_limit}; island left unchanged"
-                    ),
-                    rewrite_id=egraph_key,
-                    target_nodes=tuple(sink.name for sink in island_sinks),
-                )
-            )
+            record["outcome"] = "node_limit"
             continue
 
         # Extract the pre artifact once at the typical binding, then price
@@ -4500,54 +4610,34 @@ def run_egraph_simplification(
             for key, sample in samples
         }
         pre_size = _selection_size(pre_best, sink_classes_i, eg_i, typical_bindings)
-        pre_fx_count = _island_pre_fx_count(gm, island_members)
 
         triggered_rules = eg_i.saturate(
             rules,
             max_iterations=config.egraph_max_iterations,
             node_limit=config.egraph_node_limit,
         )
-        stat_iterations += int(getattr(eg_i, "saturation_iterations", 0))
-        stat_eclasses += len(eg_i.classes)
-        stat_enodes += int(eg_i.num_nodes)
-        stat_triggered += len(triggered_rules)
+        record["stats"] = (
+            int(getattr(eg_i, "saturation_iterations", 0)),
+            len(eg_i.classes),
+            int(eg_i.num_nodes),
+            len(triggered_rules),
+        )
         if not triggered_rules:
             # MKT-1390: a zero-trigger island never reaches ``_splice_island``,
             # so a dtype-poisoned sink here (a lattice-conflicted class from
             # the lift's own hashcons merges) would keep its pre-lift form
-            # silently. Emit the class-conflict decline for it --
-            # identical fields to the splice path, one event per deduped
-            # reason per island (the first sink in graph order names it),
-            # and splice nothing. The walk runs over ``pre_best``: with zero
-            # triggered rules saturation merged and rebuilt nothing (both
-            # engines stop on the empty pending list), so the pre-saturation
-            # selection still describes this island's extracted form. No
-            # emission or dtype probe happens on this path, so the
-            # probe-exception-to-``None`` contract of ``_emitted_dtype`` is
-            # untouched, and ``target_names`` telemetry (accepted sinks
-            # only) is unaffected. Triggering islands keep the splice-path
-            # decline exactly as before.
-            seen_conflict_reasons: set[str] = set()
-            for sink in island_sinks:
-                conflict_reason = _sink_conflict_reason(
-                    eg_i, pre_best, eg_i.find(sink_cid_map[sink])
-                )
-                if conflict_reason is None or conflict_reason in seen_conflict_reasons:
-                    continue
-                seen_conflict_reasons.add(conflict_reason)
-                events_all.append(
-                    RewriteEvent(
-                        phase="algebraic_egraph",
-                        rule_name="egraph_extraction_declined_class_conflict",
-                        description=(
-                            f"Declined e-graph extraction for sink {sink.name!r}: "
-                            f"e-class metadata conflict ({conflict_reason}); "
-                            f"kept pre-lift form"
-                        ),
-                        rewrite_id=egraph_key,
-                        target_nodes=(sink.name,),
-                    )
-                )
+            # silently. The class-conflict decline is emitted at landing
+            # time from ``pre_best`` (identical fields to the splice path):
+            # with zero triggered rules saturation merged and rebuilt
+            # nothing (both engines stop on the empty pending list), so the
+            # pre-saturation selection still describes this island's
+            # extracted form. No emission or dtype probe happens on this
+            # path, so the probe-exception-to-``None`` contract of
+            # ``_emitted_dtype`` is untouched, and ``target_names``
+            # telemetry (accepted sinks only) is unaffected. Triggering
+            # islands keep the splice-path decline exactly as before.
+            record["outcome"] = "zero_trigger"
+            record["pre_best"] = pre_best
             continue
 
         # The post artifact is the single typical-optimal extraction that
@@ -4573,7 +4663,7 @@ def run_egraph_simplification(
         # boundary producers vs emitted nodes) breaks e-node ties -- the
         # size()-producer elimination case.
         post_fx_count = _emitted_node_count(post_best, sink_classes_i, eg_i)
-        pre_tuple = (pre_size[0], pre_fx_count, pre_size[1])
+        pre_tuple = (pre_size[0], record["pre_fx_count"], pre_size[1])
         post_tuple = (post_size[0], post_fx_count, post_size[1])
 
         # Splice only when the rewrite strictly improves at the typical
@@ -4587,50 +4677,368 @@ def run_egraph_simplification(
         # measured strictly worse end-to-end (robotics_vla_flow_step
         # node_delta -9 with clone ties accepted, -45 without, baseline
         # strict-everywhere -36). The real-graph run keeps the size-tie.
-        if not _rewrite_is_cost_monotone(
+        accepted = _rewrite_is_cost_monotone(
             pre_costs,
             post_costs,
             bounds,
             pre_size=pre_tuple if resynthesize else None,
             post_size=post_tuple if resynthesize else None,
-        ):
-            continue
+        )
+        record["outcome"] = "accepted" if accepted else "declined"
+        record["post_best"] = post_best
+        record["pre_costs"] = pre_costs
+        record["post_costs"] = post_costs
+        record["pre_tuple"] = pre_tuple
+        record["post_tuple"] = post_tuple
+        record["post_fx_count"] = post_fx_count
+        record["triggered_rules"] = triggered_rules
 
+    def _accumulate_stats(stats: tuple[int, int, int, int]) -> None:
+        nonlocal stat_iterations, stat_eclasses, stat_enodes, stat_triggered
+        stat_iterations += stats[0]
+        stat_eclasses += stats[1]
+        stat_enodes += stats[2]
+        stat_triggered += stats[3]
+
+    def _accepted_event(
+        triggered_rules: list[str],
+        pre_costs: dict[BindingKey, float],
+        post_costs: dict[BindingKey, float],
+        pre_tuple: tuple[int, int, int],
+        post_tuple: tuple[int, int, int],
+        nodes_before_i: int,
+        target_names_i: tuple[str, ...],
+        members: list[fx.Node],
+    ) -> RewriteEvent:
+        carried_lineage = tuple(
+            lineage
+            for lineage in (node.meta.get("markat_lineage") for node in members)
+            if lineage is not None
+        )
+        return RewriteEvent(
+            phase="algebraic_egraph",
+            rule_name="+".join(triggered_rules[:5]),
+            description=(
+                f"Equality saturation applied {len(triggered_rules)} rule(s) "
+                f"({', '.join(triggered_rules)}), reducing subgraph cost "
+                f"{pre_costs[typical_key] * 1e3:.3f} us -> "
+                f"{post_costs[typical_key] * 1e3:.3f} us; "
+                f"size {pre_tuple[1]} -> {post_tuple[1]} fx nodes, "
+                f"{pre_tuple[0]} -> {post_tuple[0]} e-nodes, "
+                f"{pre_tuple[2]} -> {post_tuple[2]} bytes"
+            ),
+            nodes_before=nodes_before_i,
+            nodes_after=_reachable_call_count(gm),
+            rewrite_id=egraph_key,
+            target_nodes=target_names_i,
+            carried_lineage=carried_lineage,
+        )
+
+    def _land_standalone(record: dict[str, Any]) -> None:
+        nonlocal any_spliced
+        _accumulate_stats(record["stats"])
+        outcome = record["outcome"]
+        island_sinks = record["sinks"]
+        eg_i = record["eg_i"]
+        if outcome == "node_limit":
+            events_all.append(
+                RewriteEvent(
+                    phase="algebraic_egraph",
+                    rule_name="egraph_island_declined_node_limit",
+                    description=(
+                        f"Declined e-graph saturation for island headed by "
+                        f"{island_sinks[0].name!r}: {int(eg_i.num_nodes)} e-nodes "
+                        f"at or over egraph_node_limit="
+                        f"{config.egraph_node_limit}; island left unchanged"
+                    ),
+                    rewrite_id=egraph_key,
+                    target_nodes=tuple(sink.name for sink in island_sinks),
+                )
+            )
+            return
+        if outcome == "zero_trigger":
+            seen_conflict_reasons: set[str] = set()
+            for sink in island_sinks:
+                conflict_reason = _sink_conflict_reason(
+                    eg_i,
+                    record["pre_best"],
+                    eg_i.find(record["sink_cid_map"][sink]),
+                )
+                if conflict_reason is None or conflict_reason in seen_conflict_reasons:
+                    continue
+                seen_conflict_reasons.add(conflict_reason)
+                events_all.append(
+                    RewriteEvent(
+                        phase="algebraic_egraph",
+                        rule_name="egraph_extraction_declined_class_conflict",
+                        description=(
+                            f"Declined e-graph extraction for sink {sink.name!r}: "
+                            f"e-class metadata conflict ({conflict_reason}); "
+                            f"kept pre-lift form"
+                        ),
+                        rewrite_id=egraph_key,
+                        target_nodes=(sink.name,),
+                    )
+                )
+            return
+        if outcome == "declined":
+            return
+        # outcome == "accepted"
         any_spliced = True
         nodes_before_i = _reachable_call_count(gm)
         accepted_sink, decline_events_i, target_names_i = _splice_island(
-            eg_i, post_best, island_sinks, sink_cid_map
+            eg_i, record["post_best"], island_sinks, record["sink_cid_map"]
         )
         if accepted_sink:
-            pre_sink_cost = pre_costs[typical_key]
-            post_sink_cost = post_costs[typical_key]
-            carried_lineage = tuple(
-                lineage
-                for lineage in (
-                    node.meta.get("markat_lineage") for node in island_members
-                )
-                if lineage is not None
-            )
-            accepted_event = RewriteEvent(
-                phase="algebraic_egraph",
-                rule_name="+".join(triggered_rules[:5]),
-                description=(
-                    f"Equality saturation applied {len(triggered_rules)} rule(s) "
-                    f"({', '.join(triggered_rules)}), reducing subgraph cost "
-                    f"{pre_sink_cost * 1e3:.3f} us -> {post_sink_cost * 1e3:.3f} us; "
-                    f"size {pre_tuple[1]} -> {post_tuple[1]} fx nodes, "
-                    f"{pre_tuple[0]} -> {post_tuple[0]} e-nodes, "
-                    f"{pre_tuple[2]} -> {post_tuple[2]} bytes"
-                ),
-                nodes_before=nodes_before_i,
-                nodes_after=_reachable_call_count(gm),
-                rewrite_id=egraph_key,
-                target_nodes=target_names_i,
-                carried_lineage=carried_lineage,
+            accepted_event = _accepted_event(
+                record["triggered_rules"],
+                record["pre_costs"],
+                record["post_costs"],
+                record["pre_tuple"],
+                record["post_tuple"],
+                nodes_before_i,
+                target_names_i,
+                record["members"],
             )
             accepted_events.append(accepted_event)
             events_all.append(accepted_event)
         events_all.extend(decline_events_i)
+
+    def _try_joint_merge(
+        records: list[dict[str, Any]],
+    ) -> dict[str, Any] | None:
+        """Saturate and price one merged cluster, or ``None`` to decline.
+
+        Decline is silent and total: the caller lands the standalone
+        outcomes, so every decline path (joint copy at/over the node
+        limit, zero joint triggers, joint cost-monotone refusal, joint
+        FX count not strictly below the standalone baseline) leaves the
+        graph and the event stream exactly as the per-island driver
+        would. The joint saturation runs under the same
+        ``egraph_node_limit`` / ``egraph_max_iterations`` expansion
+        budget as a standalone island.
+        """
+        members = sorted(
+            {node for record in records for node in record["members"]},
+            key=lambda node: topo_index[node],
+        )
+        sinks = sorted(
+            {sink for record in records for sink in record["sinks"]},
+            key=lambda node: topo_index[node],
+        )
+        whole_roots = [eg.find(fx_to_cid[sink]) for sink in sinks]
+        eg_j, cid_map_j = _copy_island_egraph(eg, whole_roots)
+        if int(eg_j.num_nodes) >= config.egraph_node_limit:
+            return None
+        sink_cid_map_j = {
+            sink: cid_map_j[eg.find(fx_to_cid[sink])] for sink in sinks
+        }
+        sink_classes_j = [eg_j.find(cid_map_j[root]) for root in whole_roots]
+        # MKT-1382: joint pricing threads the same fusion profile as the
+        # standalone evaluations above, so joint and standalone costs are
+        # comparable on the epilogue/reformat edge terms.
+        pre_best_j = eg_j.extract_best(
+            _make_enode_cost_fn(cost_model, typical_bindings, fusion_profile),
+            roots=sink_classes_j,
+        )
+        pre_costs_j: dict[BindingKey, float] = {
+            key: _fixed_selection_cost(
+                pre_best_j,
+                sink_classes_j,
+                _make_enode_cost_fn(cost_model, sample, fusion_profile),
+                eg_j,
+            )
+            for key, sample in samples
+        }
+        pre_size_j = _selection_size(pre_best_j, sink_classes_j, eg_j, typical_bindings)
+        pre_fx_j = _island_pre_fx_count(gm, members)
+        triggered_j = eg_j.saturate(
+            rules,
+            max_iterations=config.egraph_max_iterations,
+            node_limit=config.egraph_node_limit,
+        )
+        if not triggered_j:
+            return None
+        post_best_j = eg_j.extract_best(
+            _make_enode_cost_fn(cost_model, typical_bindings, fusion_profile),
+            roots=sink_classes_j,
+        )
+        post_costs_j: dict[BindingKey, float] = {
+            key: _fixed_selection_cost(
+                post_best_j,
+                sink_classes_j,
+                _make_enode_cost_fn(cost_model, sample, fusion_profile),
+                eg_j,
+            )
+            for key, sample in samples
+        }
+        post_size_j = _selection_size(
+            post_best_j, sink_classes_j, eg_j, typical_bindings
+        )
+        post_fx_j = _emitted_node_count(post_best_j, sink_classes_j, eg_j)
+        pre_tuple_j = (pre_size_j[0], pre_fx_j, pre_size_j[1])
+        post_tuple_j = (post_size_j[0], post_fx_j, post_size_j[1])
+        if not _rewrite_is_cost_monotone(
+            pre_costs_j,
+            post_costs_j,
+            bounds,
+            pre_size=pre_tuple_j if resynthesize else None,
+            post_size=post_tuple_j if resynthesize else None,
+        ):
+            return None
+        baseline_fx = sum(
+            record["post_fx_count"]
+            if record["outcome"] == "accepted"
+            else record["pre_fx_count"]
+            for record in records
+        )
+        if not post_fx_j < baseline_fx:
+            return None
+        # The joint FX gate above was computed on the full hypothetical
+        # emission, so a joint splice that dtype-declines any sink would
+        # land partially and could silently lose a standalone-accepted
+        # island's splice. Probe every sink's emitted dtype over the
+        # joint selection exactly as ``_splice_island`` would (same
+        # ``_emitted_dtype`` calls, same poison rules); any declined
+        # sink declines the whole merge and the standalone outcomes land.
+        name_to_leaf_j = {n.name: n for n in gm.graph.nodes}
+        emitted_j: dict[int, Any] = {}
+        poisoned_j: set[int] = set()
+
+        def _joint_emitted_dtype(cid: int) -> Any:
+            rcid = eg_j.find(cid)
+            if rcid in emitted_j:
+                return emitted_j[rcid]
+            _, enode_j = post_best_j[rcid]
+            if enode_j.op == "leaf":
+                inferred_j = _lifted_node_dtype(name_to_leaf_j[enode_j.attrs[0]])
+            elif enode_j.op == "scalar":
+                inferred_j = _emitted_dtype(enode_j, [], [])
+            else:
+                inferred_j = _emitted_dtype(
+                    enode_j,
+                    [_joint_emitted_dtype(arg) for arg in enode_j.args],
+                    [
+                        eg_j.classes[eg_j.find(arg)].meta.shape
+                        for arg in enode_j.args
+                    ],
+                )
+            emitted_j[rcid] = inferred_j
+            meta_j = eg_j.classes[rcid].meta
+            if meta_j.dtype_conflict:
+                poisoned_j.add(rcid)
+            meta_dtype_j = _normalize_emitted_dtype(meta_j.dtype)
+            norm_j = _normalize_emitted_dtype(inferred_j)
+            if (
+                meta_dtype_j is not None
+                and norm_j is not None
+                and meta_dtype_j != norm_j
+            ):
+                poisoned_j.add(rcid)
+            return inferred_j
+
+        for sink_j in sinks:
+            root_j = eg_j.find(sink_cid_map_j[sink_j])
+            _joint_emitted_dtype(root_j)
+            stack_j = [root_j]
+            seen_j: set[int] = set()
+            declined_j = False
+            while stack_j and not declined_j:
+                cur_j = stack_j.pop()
+                if cur_j in seen_j:
+                    continue
+                seen_j.add(cur_j)
+                if cur_j in poisoned_j:
+                    declined_j = True
+                    break
+                entry_j = post_best_j.get(cur_j)
+                if entry_j is None:
+                    continue
+                stack_j.extend(eg_j.find(arg) for arg in entry_j[1].args)
+            if declined_j:
+                return None
+            sink_dtype_j = _normalize_emitted_dtype(_lifted_node_dtype(sink_j))
+            root_dtype_j = _normalize_emitted_dtype(emitted_j.get(root_j))
+            if (
+                sink_dtype_j is not None
+                and root_dtype_j is not None
+                and sink_dtype_j != root_dtype_j
+            ):
+                return None
+        return {
+            "members": members,
+            "sinks": sinks,
+            "eg_j": eg_j,
+            "sink_cid_map": sink_cid_map_j,
+            "post_best": post_best_j,
+            "pre_costs": pre_costs_j,
+            "post_costs": post_costs_j,
+            "pre_tuple": pre_tuple_j,
+            "post_tuple": post_tuple_j,
+            "triggered_rules": triggered_j,
+            "stats": (
+                int(getattr(eg_j, "saturation_iterations", 0)),
+                len(eg_j.classes),
+                int(eg_j.num_nodes),
+                len(triggered_j),
+            ),
+        }
+
+    def _land_joint_merge(joint: dict[str, Any]) -> bool:
+        """Splice a merged cluster; ``False`` falls back to standalone.
+
+        ``_try_joint_merge`` already probed every sink dtype-clean under
+        the joint selection, so a splice here accepts every sink; the
+        ``accepted_sink`` check is the defensive backstop (a joint
+        splice whose every sink declined would rewire nothing, and the
+        standalone outcomes then land instead, discarding the joint
+        attempt's stats and decline events with it).
+        """
+        nonlocal any_spliced
+        nodes_before_i = _reachable_call_count(gm)
+        accepted_sink, decline_events_j, target_names_j = _splice_island(
+            joint["eg_j"], joint["post_best"], joint["sinks"], joint["sink_cid_map"]
+        )
+        if not accepted_sink:
+            return False
+        any_spliced = True
+        _accumulate_stats(joint["stats"])
+        accepted_event = _accepted_event(
+            joint["triggered_rules"],
+            joint["pre_costs"],
+            joint["post_costs"],
+            joint["pre_tuple"],
+            joint["post_tuple"],
+            nodes_before_i,
+            target_names_j,
+            joint["members"],
+        )
+        accepted_events.append(accepted_event)
+        events_all.append(accepted_event)
+        events_all.extend(decline_events_j)
+        return True
+
+    if resynthesize and len(island_records) > 1:
+        clusters = _adjacent_island_clusters(
+            [(record["members"], record["sinks"]) for record in island_records],
+            algebraic_nodes,
+        )
+    else:
+        clusters = [[index] for index in range(len(island_records))]
+
+    for cluster in clusters:
+        records = [island_records[index] for index in cluster]
+        joint = None
+        if (
+            resynthesize
+            and len(records) > 1
+            and any(record["outcome"] != "accepted" for record in records)
+        ):
+            joint = _try_joint_merge(records)
+        if joint is not None and _land_joint_merge(joint):
+            continue
+        for record in records:
+            _land_standalone(record)
 
     if cost_stats is not None:
         cost_stats["egraph_iterations"] = (

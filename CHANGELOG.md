@@ -107,6 +107,31 @@ All notable changes to Markat are documented here. This project follows
 
 ### Changed
 
+- Island merging for piggyback canonicalisations (MKT-1388, #473):
+  per-island e-graph evaluation now lands per separator-adjacent
+  cluster; a mixed cluster (some islands accepted, some declined) gets
+  one joint saturation/extraction attempt over the merged sink closure,
+  spliced only when the joint form is cost-monotone and emits strictly
+  fewer FX nodes than the standalone baseline, with every decline path
+  (joint node limit included) landing the standalone outcome unchanged.
+  A joint extraction with any dtype-declined sink declines the whole
+  merge (pre-probed over the joint selection), never a partial landing.
+  Measured on the corpus census: masked-attention narrows are restored
+  (node_delta -2 -> -3, mem_byte_delta -614.4 -> -1228.8, back to the
+  pre-MKT-1376 values) and multicam stems drop one more node
+  (-13 -> -14); six further entries consolidate island events into one
+  joint event at identical deltas. Representative-clone saturation
+  (`resynthesize=False`) never merges, so recipe semantics are unchanged.
+  The SmolVLA golden is recaptured under the joint driver (step census
+  Slice 16 -> 94, Split 93 -> 54, Unsqueeze 32 -> 48: +55 ONNX nodes at
+  -422 FX nodes, per-segment narrows replacing amortised splits; scene
+  census unchanged at 1629 nodes). Recapture ran in a WSL2 Ubuntu env
+  matching the CI pins (torch 2.13.0+cpu, onnx 1.23.2, lerobot 0.7.1,
+  transformers 5.22.2, python 3.12.3) after the checked-in golden
+  reproduced exactly there on the base commit; the captured step
+  signature sha256 matches the PR branch CI run. ORT rollout parity on
+  CPU is bit-identical to base (SQNR 59.02 dB, checker clean); GPU
+  proof remains an owner item at landing.
 - Planning migrated to GitHub issues (MKT-1410): tickets are issues
   titled `MKT-<nnnn>: <name>` carrying the `mkt` label, and
   `scripts/plan_queue.py` now queries GitHub via the `gh` CLI
