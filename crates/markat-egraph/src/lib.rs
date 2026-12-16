@@ -93,6 +93,19 @@ mod python_api {
     /// Python-facing DAG-extraction result: selection, mode, exactness, cost,
     /// root bound, the greedy fallback's cost, and the expansion count.
     type PyDagSolution = (Vec<Option<usize>>, String, bool, f64, f64, f64, usize);
+    /// Extended Python-facing DAG-extraction result with peak live activation
+    /// memory (bytes) and feasibility flag (MKT-332).
+    type PyBoundedDagSolution = (
+        Vec<Option<usize>>,
+        String,
+        bool,
+        f64,
+        f64,
+        f64,
+        usize,
+        f64,
+        bool,
+    );
     /// Python-facing snapshot entry: class id, metadata, bounds, conflict
     /// poison (MKT-1381), and e-nodes.
     type PyClassSnapshot = (
@@ -519,10 +532,8 @@ mod python_api {
     /// reference order, and the root e-class indices. Returning the selection
     /// (one e-node index per materialised class, `None` otherwise) together
     /// with the search provenance makes the two engines directly comparable.
-    #[pyfunction]
-    #[pyo3(signature = (num_classes, node_classes, node_costs, node_children, node_refs, roots, max_exact_nodes, max_expansions))]
     #[allow(clippy::too_many_arguments)]
-    fn extract_dag(
+    fn solve_dag_py(
         py: Python<'_>,
         num_classes: usize,
         node_classes: Vec<usize>,
@@ -532,12 +543,35 @@ mod python_api {
         roots: Vec<usize>,
         max_exact_nodes: usize,
         max_expansions: usize,
-    ) -> PyResult<PyDagSolution> {
+        class_bytes: Option<Vec<f64>>,
+        max_peak_memory_bytes: Option<f64>,
+    ) -> PyResult<crate::extract_dag::Solution> {
         let count = node_classes.len();
         if node_costs.len() != count || node_children.len() != count || node_refs.len() != count {
             return Err(PyValueError::new_err(
                 "extract_dag island arrays must have equal length",
             ));
+        }
+        if let Some(ref cb) = class_bytes {
+            if cb.len() != num_classes {
+                return Err(PyValueError::new_err(format!(
+                    "extract_dag class_bytes length {} does not match num_classes {}",
+                    cb.len(),
+                    num_classes
+                )));
+            }
+            if cb.iter().any(|&b| !b.is_finite() || b < 0.0) {
+                return Err(PyValueError::new_err(
+                    "extract_dag class_bytes entries must be finite and non-negative",
+                ));
+            }
+        }
+        if let Some(budget) = max_peak_memory_bytes {
+            if !budget.is_finite() || budget < 0.0 {
+                return Err(PyValueError::new_err(
+                    "extract_dag max_peak_memory_bytes must be finite and non-negative",
+                ));
+            }
         }
         let mut nodes = Vec::with_capacity(count);
         for index in 0..count {
@@ -568,12 +602,51 @@ mod python_api {
                 )));
             }
         }
-        let island = Island::new(num_classes, nodes, roots);
+        let mut island = Island::new(num_classes, nodes, roots);
+        if let Some(cb) = class_bytes {
+            island = island.with_class_bytes(cb);
+        }
         // The search never calls back into Python, so release the GIL for its
         // whole duration.
-        let solution = py.allow_threads(move || {
-            crate::extract_dag::solve_island(&island, max_exact_nodes, max_expansions)
-        });
+        Ok(py.allow_threads(move || {
+            crate::extract_dag::solve_island_with_memory_budget(
+                &island,
+                max_exact_nodes,
+                max_expansions,
+                max_peak_memory_bytes,
+            )
+        }))
+    }
+
+    #[pyfunction]
+    #[pyo3(signature = (num_classes, node_classes, node_costs, node_children, node_refs, roots, max_exact_nodes, max_expansions, class_bytes=None, max_peak_memory_bytes=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn extract_dag(
+        py: Python<'_>,
+        num_classes: usize,
+        node_classes: Vec<usize>,
+        node_costs: Vec<f64>,
+        node_children: Vec<Vec<usize>>,
+        node_refs: Vec<Vec<usize>>,
+        roots: Vec<usize>,
+        max_exact_nodes: usize,
+        max_expansions: usize,
+        class_bytes: Option<Vec<f64>>,
+        max_peak_memory_bytes: Option<f64>,
+    ) -> PyResult<PyDagSolution> {
+        let solution = solve_dag_py(
+            py,
+            num_classes,
+            node_classes,
+            node_costs,
+            node_children,
+            node_refs,
+            roots,
+            max_exact_nodes,
+            max_expansions,
+            class_bytes,
+            max_peak_memory_bytes,
+        )?;
         Ok((
             solution.selection,
             solution.mode.name().to_string(),
@@ -582,6 +655,50 @@ mod python_api {
             solution.bound,
             solution.greedy_total,
             solution.expansions,
+        ))
+    }
+
+    /// Solve a single-payment DAG extraction problem with optional peak live
+    /// activation memory bounding, also returning `(peak_memory_bytes, feasible)`.
+    #[pyfunction]
+    #[pyo3(signature = (num_classes, node_classes, node_costs, node_children, node_refs, roots, max_exact_nodes, max_expansions, class_bytes=None, max_peak_memory_bytes=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn extract_dag_bounded(
+        py: Python<'_>,
+        num_classes: usize,
+        node_classes: Vec<usize>,
+        node_costs: Vec<f64>,
+        node_children: Vec<Vec<usize>>,
+        node_refs: Vec<Vec<usize>>,
+        roots: Vec<usize>,
+        max_exact_nodes: usize,
+        max_expansions: usize,
+        class_bytes: Option<Vec<f64>>,
+        max_peak_memory_bytes: Option<f64>,
+    ) -> PyResult<PyBoundedDagSolution> {
+        let solution = solve_dag_py(
+            py,
+            num_classes,
+            node_classes,
+            node_costs,
+            node_children,
+            node_refs,
+            roots,
+            max_exact_nodes,
+            max_expansions,
+            class_bytes,
+            max_peak_memory_bytes,
+        )?;
+        Ok((
+            solution.selection,
+            solution.mode.name().to_string(),
+            solution.exact,
+            solution.total,
+            solution.bound,
+            solution.greedy_total,
+            solution.expansions,
+            solution.peak_memory_bytes,
+            solution.feasible,
         ))
     }
 
@@ -739,6 +856,7 @@ mod python_api {
     fn _egraph_rs(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.add_class::<RustEGraph>()?;
         module.add_function(wrap_pyfunction!(extract_dag, module)?)?;
+        module.add_function(wrap_pyfunction!(extract_dag_bounded, module)?)?;
         module.add_function(wrap_pyfunction!(price_enodes, module)?)?;
         module.add("__version__", env!("CARGO_PKG_VERSION"))?;
         Ok(())
@@ -1076,6 +1194,8 @@ mod python_api {
                     vec![1],
                     64,
                     1000,
+                    None,
+                    None,
                 )
                 .unwrap();
                 assert_eq!(sel, vec![Some(0), Some(1)]);
@@ -1094,6 +1214,8 @@ mod python_api {
                     vec![0],
                     10,
                     10,
+                    None,
+                    None,
                 )
                 .is_err());
 
@@ -1108,6 +1230,8 @@ mod python_api {
                     vec![0],
                     10,
                     10,
+                    None,
+                    None,
                 )
                 .is_err());
 
@@ -1122,6 +1246,8 @@ mod python_api {
                     vec![0],
                     10,
                     10,
+                    None,
+                    None,
                 )
                 .is_err());
 
@@ -1136,6 +1262,8 @@ mod python_api {
                     vec![3],
                     10,
                     10,
+                    None,
+                    None,
                 )
                 .is_err());
             });

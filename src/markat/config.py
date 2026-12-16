@@ -105,6 +105,10 @@ class AlgebraicConfig:
     #: the recipe across the stack (MKT-204). Disabling it keeps the historical
     #: whole-graph saturation, which is correct but costs O(L) per block.
     enable_block_templates: bool = True
+    #: Optional peak live activation memory budget (bytes) for e-graph DAG
+    #: extraction (MKT-332). ``None`` (the default) leaves extraction
+    #: unconstrained.
+    egraph_max_peak_memory_bytes: float | None = None
 
 
 @dataclass
@@ -232,6 +236,11 @@ class SimplificationConfig:
             )
             # An explicit target fully defines the legal scheme set.
             self.quantization.candidate_schemes = list(tb.allowed_schemes)
+            if (
+                self.algebraic.egraph_max_peak_memory_bytes is None
+                and tb.max_peak_memory_bytes is not None
+            ):
+                self.algebraic.egraph_max_peak_memory_bytes = tb.max_peak_memory_bytes
             return
         # With no explicit target the pipeline resolves to generic ONNX Runtime
         # CPU. Intersect rather than replace so the default pipeline can never

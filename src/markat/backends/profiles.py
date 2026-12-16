@@ -211,6 +211,9 @@ class TargetBackendProfile:
     #: = 2 on TensorRT, whose ``Reformat`` kernels are real copies;
     #: ``0.0`` keeps the legacy view-rate pricing on CPU EPs).
     reformat_edge_copies: float = 0.0
+    #: Optional peak live activation memory budget (bytes) for e-graph DAG
+    #: extraction (MKT-332). ``None`` leaves extraction unconstrained.
+    max_peak_memory_bytes: float | None = None
 
     @classmethod
     def tensorrt_orin(cls, enable_nvdla_stems: bool = False) -> TargetBackendProfile:

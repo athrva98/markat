@@ -657,6 +657,10 @@ class EGraphEngine:
         node_cost_fn: Any,
         roots: Any = None,
         max_expansions: int | None = None,
+        *,
+        max_peak_memory_bytes: float | None = None,
+        class_bytes: Any = None,
+        bindings: Any = None,
     ) -> dict[int, tuple[float, ENode]]:
         """Extract the minimum-cost acyclic DAG (MKT-203).
 
@@ -671,13 +675,47 @@ class EGraphEngine:
         the native pricer does not reproduce exactly. ``max_expansions=None``
         keeps the product default; the fallback switch counts expansions,
         never time, so host load cannot starve the exact search into the
-        greedy fallback.
+        greedy fallback. ``max_peak_memory_bytes`` optionally bounds peak live
+        activation memory (MKT-332).
         """
-        from markat.egraph.extract import MAX_EXACT_EXPANSIONS, Solution, extract_best
+        from markat.egraph.extract import (
+            MAX_EXACT_EXPANSIONS,
+            Solution,
+            class_activation_bytes,
+            extract_best,
+        )
 
         self._ensure_synced()
 
         def solver(island: Any, max_exact_nodes: int, expansions_cap: int) -> Solution:
+            if max_peak_memory_bytes is None:
+                (
+                    selection,
+                    mode,
+                    exact,
+                    total,
+                    bound,
+                    greedy_total,
+                    expansions,
+                ) = self._rs.extract_dag(
+                    island.num_classes,
+                    [node.owner for node in island.nodes],
+                    [node.cost for node in island.nodes],
+                    [list(node.children) for node in island.nodes],
+                    [list(node.refs) for node in island.nodes],
+                    list(island.roots),
+                    max_exact_nodes,
+                    expansions_cap,
+                )
+                return Solution(
+                    tuple(selection), mode, bool(exact), total, bound, greedy_total,
+                    int(expansions),
+                )
+            resolved_bytes = (
+                list(class_bytes)
+                if class_bytes is not None
+                else class_activation_bytes(self, island.class_ids, bindings=bindings)
+            )
             (
                 selection,
                 mode,
@@ -686,7 +724,9 @@ class EGraphEngine:
                 bound,
                 greedy_total,
                 expansions,
-            ) = self._rs.extract_dag(
+                peak_memory_bytes,
+                feasible,
+            ) = self._rs.extract_dag_bounded(
                 island.num_classes,
                 [node.owner for node in island.nodes],
                 [node.cost for node in island.nodes],
@@ -695,10 +735,19 @@ class EGraphEngine:
                 list(island.roots),
                 max_exact_nodes,
                 expansions_cap,
+                resolved_bytes,
+                float(max_peak_memory_bytes),
             )
             return Solution(
-                tuple(selection), mode, bool(exact), total, bound, greedy_total,
+                tuple(selection),
+                mode,
+                bool(exact),
+                total,
+                bound,
+                greedy_total,
                 int(expansions),
+                float(peak_memory_bytes),
+                bool(feasible),
             )
 
         params = getattr(node_cost_fn, "_markat_cost_params", None)
