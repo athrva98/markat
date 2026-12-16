@@ -23,7 +23,7 @@ Mechanically enforced invariants:
    ``--deselect``, ``--ignore``, ``--runxfail``).
 8. Executable changes under ``src/markat/`` or ``crates/**/src/`` require a
    corresponding test-file change.
-9. Every PR edits ``CHANGELOG.md`` with a substantive entry.
+9. Every PR adds a ``release-notes/*.md`` fragment or edits ``CHANGELOG.md`` with a substantive entry.
 10. No local planning files (``plan/``, ``.preflight_base_stamp``) in commits.
 11. No banned attribution wording (``owner-directed``, ``per owner``, etc.) or
     AI tool / co-author trailers in diffs, commit messages, PR title, or body.
@@ -141,10 +141,11 @@ FORBIDDEN_COMMIT_PATHS = (
 
 # CHANGELOG discipline.
 CHANGELOG_PATH = "CHANGELOG.md"
+RELEASE_NOTES_PREFIX = "release-notes/"
 CHANGELOG_RULE_MESSAGE = (
-    "CHANGELOG.md is not among the changed paths: every PR must edit "
-    "CHANGELOG.md - add an entry under [Unreleased] describing the change; "
-    "no exceptions (governance changes included)"
+    "Neither release-notes/*.md nor CHANGELOG.md is among the changed paths: "
+    "every PR must add a release-notes/<ticket-or-slug>.md fragment (or edit "
+    "CHANGELOG.md under [Unreleased]); no exceptions (governance changes included)"
 )
 
 # Mandatory Section-4 PR body headers (AGENTS.md Section 4).
@@ -182,11 +183,22 @@ ASSERT_HELPER_NAMES = frozenset(
 )
 
 
+def release_note_paths(changed_paths: list[str]) -> list[str]:
+    """Return changed ``release-notes/*.md`` fragment paths (excluding README.md)."""
+    return [
+        p
+        for p in changed_paths
+        if p.startswith(RELEASE_NOTES_PREFIX)
+        and p.endswith(".md")
+        and Path(p).name.lower() != "readme.md"
+    ]
+
+
 def changelog_error(changed_paths: list[str]) -> str | None:
     """The CHANGELOG-discipline error for a PR diff, or None when it complies."""
-    if CHANGELOG_PATH not in changed_paths:
-        return CHANGELOG_RULE_MESSAGE
-    return None
+    if CHANGELOG_PATH in changed_paths or release_note_paths(changed_paths):
+        return None
+    return CHANGELOG_RULE_MESSAGE
 
 
 def _git(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -656,13 +668,24 @@ def main(argv: list[str] | None = None) -> int:
         if changelog is not None:
             errors.append(changelog)
         else:
-            cl_diff = _diff(base, head, [CHANGELOG_PATH])
-            if cl_diff.strip() and not any(
-                line.lstrip().startswith(("-", "*")) for line in added_lines(cl_diff)
-            ):
-                errors.append(
-                    "CHANGELOG.md diff contains no added bullet entry under [Unreleased]"
-                )
+            note_paths = release_note_paths(changed)
+            if CHANGELOG_PATH in changed:
+                cl_diff = _diff(base, head, [CHANGELOG_PATH])
+                if cl_diff.strip() and not any(
+                    line.lstrip().startswith(("-", "*")) for line in added_lines(cl_diff)
+                ):
+                    errors.append(
+                        "CHANGELOG.md diff contains no added bullet entry under [Unreleased]"
+                    )
+            if note_paths:
+                rn_diff = _diff(base, head, note_paths)
+                rn_added = list(added_lines(rn_diff))
+                if (rn_added or CHANGELOG_PATH not in changed) and not any(
+                    line.lstrip().startswith(("-", "*")) for line in rn_added
+                ):
+                    errors.append(
+                        "release-notes/*.md diff contains no added bullet entry"
+                    )
 
         # Non-test diff guideline note.
         non_test_paths = [

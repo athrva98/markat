@@ -7,6 +7,12 @@ All notable changes to Markat are documented here. This project follows
 ## [Unreleased]
 
 ### Added
+- Release-note fragment workflow (`release-notes/*.md`, `scripts/assemble_changelog.py`,
+  and `.github/workflows/release-notes.yml`), CI path-based skip logic in
+  `.github/workflows/ci.yml` (`policy` scope outputs so unaffected PRs pass
+  `cargo`, `wheels`, and `test` without redundant builds), and updated
+  `scripts/policy_check.py` / `AGENTS.md` to accept `release-notes/<slug>.md`
+  fragments with post-merge assembly into `CHANGELOG.md`.
 - CERES deterministic saturation scheduler, slice 1 (MKT-1385, #470): rules
   are classified Shrinking/Bridge/Expansive in mirrored Rust
   (`crates/markat-egraph/src/scheduler.rs`) and Python
@@ -36,7 +42,6 @@ All notable changes to Markat are documented here. This project follows
   later merges are classified by rewrite as they land (`ortho_mul_cancel` /
   `ortho_mul_sdpa` Shrinking; the other ortho pushdowns and the
   `sdpa_head_split_*` folds Bridge -- 76 rules: 34/34/8).
-
 - MKT-605 (Refs #61): Read the Docs Sphinx documentation portal
   (`.readthedocs.yaml`, `docs/conf.py`, `docs/requirements.txt`, and structured
   Getting Started, User Guide, API Reference, Examples, and Development pages),
