@@ -329,3 +329,40 @@ def test_pr_body_validation_and_live_issue_verification() -> None:
     bugfix_na = _valid_pr_body().replace("**Type:** feature", "**Type:** bugfix")
     errs = policy.validate_pr_body(bugfix_na)
     assert any("bugfix PR cannot mark" in e for e in errs)
+
+
+def test_ci_step_guards_live_and_regressions() -> None:
+    ci_text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert policy.check_ci_step_guards(ci_text) == []
+
+    # Synthetic valid workflow with inline and nested `if:` forms.
+    good_yml = (
+        "jobs:\n"
+        "  cargo:\n"
+        "    steps:\n"
+        "      - name: Skip\n"
+        "        if: needs.policy.outputs.run_cargo != 'true'\n"
+        "      - if: needs.policy.outputs.run_cargo == 'true'\n"
+        "        uses: actions/checkout@v4\n"
+        "      - name: Upload\n"
+        "        if: needs.policy.outputs.run_cargo == 'true' && always()\n"
+        "        uses: actions/upload-artifact@v4\n"
+        "  wheels:\n"
+        "    steps:\n"
+        "      - name: Skip\n"
+        "        if: needs.policy.outputs.run_wheels != 'true'\n"
+        "      - name: Build\n"
+        "        if: needs.policy.outputs.run_wheels == 'true'\n"
+        "        run: echo build\n"
+    )
+    assert policy.check_ci_step_guards(good_yml) == []
+
+    # Unguarded post-skip step (the #498 regression) must fail.
+    unguarded_yml = good_yml.replace("        if: needs.policy.outputs.run_wheels == 'true'\n", "")
+    errs = policy.check_ci_step_guards(unguarded_yml)
+    assert any("wheels" in e and "Build" in e for e in errs)
+
+    # Missing job and too-few-steps edge cases must fail.
+    assert any("missing required job 'wheels'" in e for e in policy.check_ci_step_guards("jobs:\n  cargo:\n    steps:\n      - name: Only\n        run: echo hi\n"))
+    assert any("has no guarded steps" in e for e in policy.check_ci_step_guards("jobs:\n  cargo:\n    steps:\n      - name: Only\n        run: echo hi\n"))
+
