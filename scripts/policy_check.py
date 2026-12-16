@@ -76,6 +76,91 @@ WORKFLOW_BYPASS_PATTERNS = (
     r"--ignore\b",
 )
 
+CI_JOB_STEP_GUARDS: tuple[tuple[str, str], ...] = (
+    ("cargo", "needs.policy.outputs.run_cargo == 'true'"),
+    ("wheels", "needs.policy.outputs.run_wheels == 'true'"),
+)
+
+
+def _extract_ci_job_steps(ci_text: str, job_name: str) -> list[tuple[str, str | None]] | None:
+    """Return ``[(step_label, if_expr), ...]`` for *job_name* in ``ci.yml``, or ``None``."""
+    lines = ci_text.splitlines()
+    in_jobs = False
+    in_job = False
+    in_steps = False
+    steps: list[tuple[str, str | None]] = []
+    cur_label: str | None = None
+    cur_if: str | None = None
+
+    def _flush() -> None:
+        nonlocal cur_label, cur_if
+        if cur_label is not None or cur_if is not None:
+            steps.append((cur_label or f"step #{len(steps) + 1}", cur_if))
+        cur_label = None
+        cur_if = None
+
+    for raw in lines:
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        if not in_jobs:
+            if indent == 0 and stripped == "jobs:":
+                in_jobs = True
+            continue
+        if not in_job:
+            if indent == 2 and stripped == f"{job_name}:":
+                in_job = True
+            continue
+        if indent == 2 and re.match(r"^[A-Za-z0-9_-]+\s*:", stripped):
+            break
+        if indent == 4 and re.match(r"^[A-Za-z0-9_-]+\s*:", stripped):
+            if in_steps:
+                break
+            in_steps = stripped == "steps:"
+            continue
+        if not in_steps:
+            continue
+        if indent == 6 and stripped.startswith("- "):
+            _flush()
+            rest = stripped[2:].strip()
+            if rest.startswith("if:"):
+                cur_if = rest[3:].strip()
+            elif rest.startswith(("name:", "uses:")):
+                cur_label = rest.split(":", 1)[1].strip()
+        elif indent == 8:
+            if stripped.startswith("if:"):
+                cur_if = stripped[3:].strip()
+            elif cur_label is None and stripped.startswith(("name:", "uses:")):
+                cur_label = stripped.split(":", 1)[1].strip()
+
+    if not in_job:
+        return None
+    _flush()
+    return steps
+
+
+def check_ci_step_guards(ci_text: str) -> list[str]:
+    """Ensure every post-skip step in ``rust-ci`` and ``wheels`` carries its policy guard."""
+    errors: list[str] = []
+    for job_name, expected_guard in CI_JOB_STEP_GUARDS:
+        steps = _extract_ci_job_steps(ci_text, job_name)
+        if steps is None:
+            errors.append(f"ci.yml missing required job '{job_name}'")
+            continue
+        if len(steps) < 2:
+            errors.append(f"ci.yml job '{job_name}' has no guarded steps after skip step")
+            continue
+        for label, if_expr in steps[1:]:
+            if if_expr is None or not (
+                if_expr == expected_guard
+                or if_expr.startswith(f"{expected_guard} &&")
+            ):
+                errors.append(
+                    f"ci.yml job '{job_name}' step '{label}' missing required guard 'if: {expected_guard}'"
+                )
+    return errors
+
 # Banned coverage and linter suppressions in Python (AGENTS.md Section 3).
 PYTHON_SUPPRESSION_PATTERNS = (
     (r"#\s*pragma\s*:\s*no\s+cover\b", "pragma: no cover added"),
@@ -641,7 +726,7 @@ def main(argv: list[str] | None = None) -> int:
                 is_prod_rs = "/src/" in path.replace("\\", "/")
                 errors.extend(check_rust_diff(path_diff, path=path, is_prod=is_prod_rs))
 
-        # Workflow bypass patterns.
+        # Workflow bypass patterns and guarded rust-ci/wheels step invariant.
         workflow_diff = _diff(base, head, [".github/workflows"])
         for line in added_lines(workflow_diff):
             if is_ignorable(line):
@@ -650,6 +735,11 @@ def main(argv: list[str] | None = None) -> int:
                 if re.search(pattern, line, re.IGNORECASE):
                     errors.append(f"workflow bypass added: {line.strip()}")
                     break
+        ci_workflow = ROOT / ".github" / "workflows" / "ci.yml"
+        if ci_workflow.is_file():
+            errors.extend(
+                check_ci_step_guards(ci_workflow.read_text(encoding="utf-8"))
+            )
 
         # Banned wording / AI attribution scan on added diff lines (excluding policy_check.py itself).
         wording_paths = [p for p in changed if p != "scripts/policy_check.py"]
