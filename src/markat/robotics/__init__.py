@@ -3,6 +3,7 @@
 
 """Robotics, Autonomous Vehicle, and Diffusion/Flow-Matching graph optimization passes."""
 
+from markat.robotics.cpp_runner import RUNNER_HEADER_TEMPLATE, emit_cpp20_runner_header
 from markat.robotics.loop_hoister import (
     HoistedDiffusionRollout,
     LoopHoistReport,
@@ -16,9 +17,11 @@ from markat.robotics.multistream import vectorize_isomorphic_streams
 __all__ = [
     "HoistedDiffusionRollout",
     "LoopHoistReport",
+    "RUNNER_HEADER_TEMPLATE",
     "RolloutConvention",
     "SceneCacheQuantization",
     "calibrate_scene_cache_quantization",
+    "emit_cpp20_runner_header",
     "hoist_loop_invariant_conditioning",
     "vectorize_isomorphic_streams",
 ]
