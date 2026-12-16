@@ -12,19 +12,70 @@
 //!    no pair actually merged.
 //!
 //! Collecting before merging is what makes a single iteration's rewrites
-//! independent of the order in which the rules run.
+//! independent of the order in which the rules run. Non-pressured iterations
+//! match semi-naively (`ematch_delta` over per-rule epochs, MKT-1384): a rule
+//! is re-matched only against classes changed since its last completed scan,
+//! which yields the same matches in the same order as full matching.
+//!
+//! ## CERES scheduling under budget pressure (MKT-1385)
+//!
+//! When the remaining node budget is pressured ([`crate::scheduler::is_pressured`]),
+//! the iteration instead runs the deterministic scheduled order (Shrinking,
+//! Bridge, Expansive) over the same delta matches and caps each expansive
+//! rule at its backoff quota of utility-top matches per iteration, banning
+//! deferred `(rule, class)` pairs for `2**e` scheduled iterations (see
+//! `scheduler.rs`). A rule's delta epoch advances only when the rule was
+//! fully processed -- no budget interruption, no quota deferral, no banned
+//! match filtered -- so deferred and banned matches stay visible to later
+//! delta scans. With a generous budget the semi-naive caller order above
+//! runs unchanged, so non-pressured triggered order, node insertion order,
+//! and selections are byte-identical to the pre-scheduler engine;
+//! `saturate` and `saturate_step` share [`pending_merges`], so stepped and
+//! one-shot runs agree under pressure too.
 
 use crate::egraph::EGraph;
-use crate::ematching::ematch_delta;
+use crate::ematching::{ematch_delta, Subst};
+use crate::fastmap::FastMap;
 use crate::rules::{apply_rule, pattern_for};
+use crate::scheduler::{self, RuleClass};
 
-/// Collect the merges one saturation iteration would perform using semi-naive
-/// delta matching.
-pub fn pending_merges(
-    eg: &mut EGraph,
-    names: &[String],
-    node_limit: usize,
-) -> Vec<(usize, usize, String)> {
+type PendingMerges = Vec<(usize, usize, String)>;
+
+/// Collect the merges one saturation iteration would perform.
+pub fn pending_merges(eg: &mut EGraph, names: &[String], node_limit: usize) -> PendingMerges {
+    if !scheduler::is_pressured(eg.num_nodes(), node_limit) {
+        return pending_merges_delta(eg, names, node_limit);
+    }
+    eg.scheduler.begin_iteration();
+    let match_epoch = eg.advance_epoch();
+    let ordered = scheduler::scheduled_rule_names(names);
+    let mut pending: PendingMerges = Vec::new();
+    for name in &ordered {
+        let Some(pattern) = pattern_for(name) else {
+            continue;
+        };
+        let since_epoch = eg.rule_last_epoch(name);
+        let (matches, _inspected) = ematch_delta(eg, &pattern, since_epoch);
+        let fully_processed = if scheduler::classify_rule(name) == RuleClass::Expansive {
+            collect_scheduled_expansive(eg, name, matches, node_limit, &mut pending)
+        } else {
+            collect_matches(eg, name, matches, node_limit, &mut pending)
+        };
+        if fully_processed {
+            eg.set_rule_last_epoch(name, match_epoch);
+        }
+        if eg.num_nodes() + pending.len() >= node_limit {
+            break;
+        }
+    }
+    pending
+}
+
+/// Semi-naive delta collection in caller order (MKT-1384): each rule scans
+/// only matches involving classes changed since its last completed scan; a
+/// rule interrupted by the node budget keeps its epoch so the unscanned
+/// remainder is revisited next iteration.
+fn pending_merges_delta(eg: &mut EGraph, names: &[String], node_limit: usize) -> PendingMerges {
     let match_epoch = eg.advance_epoch();
     let mut pending: Vec<(usize, usize, usize)> = Vec::new();
     for (rule_idx, name) in names.iter().enumerate() {
@@ -57,6 +108,111 @@ pub fn pending_merges(
         .into_iter()
         .map(|(c1, c2, idx)| (c1, c2, names[idx].clone()))
         .collect()
+}
+
+/// Apply one rule's matches, appending distinct-class merges. Returns
+/// `false` when the node budget interrupted the scan (the caller then keeps
+/// the rule's delta epoch unconsumed).
+fn collect_matches(
+    eg: &mut EGraph,
+    name: &str,
+    matches: Vec<(usize, Subst)>,
+    node_limit: usize,
+    pending: &mut PendingMerges,
+) -> bool {
+    for (cid, subst) in matches {
+        let Some(new_cid) = apply_rule(eg, name, cid, &subst) else {
+            continue;
+        };
+        if eg.find(new_cid) != eg.find(cid) {
+            pending.push((cid, new_cid, name.to_string()));
+            if eg.num_nodes() + pending.len() >= node_limit {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Scheduled expansive collection: score matches before applying any of
+/// them, apply only the utility-top `quota` prefix, and ban the deferred
+/// `(rule, class)` pairs. Scoring reads only class metadata and
+/// substitutions, so no e-node is added for a match the quota defers.
+/// Returns `false` when anything was left unprocessed for this rule -- a
+/// quota deferral, a banned match, or a budget interruption -- so the
+/// caller keeps the rule's delta epoch unconsumed and the leftovers stay
+/// visible to later delta scans.
+fn collect_scheduled_expansive(
+    eg: &mut EGraph,
+    name: &str,
+    matches: Vec<(usize, Subst)>,
+    node_limit: usize,
+    pending: &mut PendingMerges,
+) -> bool {
+    // Banned pairs are filtered on the representative the matcher reported.
+    let mut banned_seen = false;
+    let candidates: Vec<(usize, Subst)> = matches
+        .into_iter()
+        .filter(|(cid, _)| {
+            if eg.scheduler.is_banned(name, *cid) {
+                banned_seen = true;
+                false
+            } else {
+                true
+            }
+        })
+        .collect();
+    if candidates.is_empty() {
+        return !banned_seen;
+    }
+    // Distinct substitution roots per candidate, for the utility features:
+    // how many distinct const classes the match binds, and whether any
+    // bound class is shared with a sibling candidate.
+    let mut subst_roots: Vec<Vec<usize>> = Vec::with_capacity(candidates.len());
+    let mut root_candidate_count: FastMap<usize, usize> = FastMap::default();
+    for (_, subst) in &candidates {
+        let mut roots: Vec<usize> = subst.iter().map(|(_, cid)| eg.find(*cid)).collect();
+        roots.sort_unstable();
+        roots.dedup();
+        for &root in &roots {
+            *root_candidate_count.entry(root).or_insert(0) += 1;
+        }
+        subst_roots.push(roots);
+    }
+    let class_is_const = |eg: &mut EGraph, cid: usize| {
+        let root = eg.find(cid);
+        eg.class(root).is_some_and(|class| class.meta.is_const)
+    };
+    let mut scored: Vec<(usize, usize, usize, Subst)> = Vec::with_capacity(candidates.len());
+    for (sequence, ((cid, subst), roots)) in candidates.into_iter().zip(subst_roots).enumerate() {
+        let shared = roots.iter().any(|root| root_candidate_count[root] > 1);
+        let const_subst_count = roots
+            .iter()
+            .filter(|&&root| class_is_const(eg, root))
+            .count();
+        let utility = scheduler::match_utility(class_is_const(eg, cid), const_subst_count, shared);
+        scored.push((utility, sequence, cid, subst));
+    }
+    // Highest utility first; the match sequence breaks ties, so the prefix
+    // is a pure function of the match list.
+    scored.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
+    let quota = eg.scheduler.quota(name);
+    let split = quota.min(scored.len());
+    let deferred: Vec<usize> = scored[split..].iter().map(|(_, _, cid, _)| *cid).collect();
+    let any_deferred = !deferred.is_empty();
+    eg.scheduler.record_exceed(name, &deferred);
+    for (_, _, cid, subst) in &scored[..split] {
+        let Some(new_cid) = apply_rule(eg, name, *cid, subst) else {
+            continue;
+        };
+        if eg.find(new_cid) != eg.find(*cid) {
+            pending.push((*cid, new_cid, name.to_string()));
+            if eg.num_nodes() + pending.len() >= node_limit {
+                return false;
+            }
+        }
+    }
+    !banned_seen && !any_deferred
 }
 
 /// Merge a pending list and rebuild, returning the rules that actually merged.

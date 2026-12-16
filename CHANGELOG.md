@@ -7,6 +7,36 @@ All notable changes to Markat are documented here. This project follows
 ## [Unreleased]
 
 ### Added
+- CERES deterministic saturation scheduler, slice 1 (MKT-1385, #470): rules
+  are classified Shrinking/Bridge/Expansive in mirrored Rust
+  (`crates/markat-egraph/src/scheduler.rs`) and Python
+  (`src/markat/egraph/scheduler.py`) cores. Under node-budget pressure the
+  Rust saturation driver runs the stable scheduled order, caps each
+  expansive rule at a utility-top match quota per iteration
+  (const-constant unlocks score first), and bans deferred `(rule, class)`
+  pairs for `2**e` scheduled iterations with quota halving per exceed --
+  all integer-deterministic, no wall-clock. With a generous budget the
+  legacy caller order runs unchanged (golden/equivalence signatures
+  byte-identical). Measured on an 8-matrix chain plus a double negation at
+  a tight 40-node cap: legacy order triggers only `matmul_assoc_right`,
+  pins at 40 e-nodes, and never merges the double negation; scheduled
+  order triggers `double_neg` first and fixpoints at 38 e-nodes. Default
+  e-graph limits are raised benchmark-gated from 8 iterations / 2,500 nodes
+  to 16 / 25,000, gated on the deterministic 10,000-e-node Rust benchmark
+  fixture saturating identically at the production defaults. Remainder of
+  #470: corpus-scale memory/quality trend recording for the raised cap.
+  Classification is by rewrite, not name: `concat_matmul_fuse` (one matmul
+  over cats becomes `add(matmul, matmul)`) is Expansive, while
+  `concat_matmul_split` and `matmul_concat_fuse` (two matmuls collapse to
+  one) are Shrinking; duplicate deferred classes count once per exceed.
+  The SmolVLA step golden is recaptured for the raised cap: the one
+  2,310-node island that previously truncated at 2,500 mid-saturation now
+  fixpoints (step nodes 1919 -> 1903, Unsqueeze 48 -> 32; scene unchanged),
+  with SQNR/checker/ScatterND parity identical to main. Rules added by
+  later merges are classified by rewrite as they land (`ortho_mul_cancel` /
+  `ortho_mul_sdpa` Shrinking; the other ortho pushdowns and the
+  `sdpa_head_split_*` folds Bridge -- 76 rules: 34/34/8).
+
 - MKT-605 (Refs #61): Read the Docs Sphinx documentation portal
   (`.readthedocs.yaml`, `docs/conf.py`, `docs/requirements.txt`, and structured
   Getting Started, User Guide, API Reference, Examples, and Development pages),
@@ -20,8 +50,7 @@ All notable changes to Markat are documented here. This project follows
   arithmetic, and flat AC/canonical views for N-way equal-axis `cat` matmul
   fusion (`concat_matmul_fuse`) and multi-term `add`/`sub` constant
   gathering/cancellation (`add_const_assoc`, `add_const_cancel`,
-  `sub_const_cancel`).
-- MKT-1387 (GH#337): equational QuaRot / SpinQuant conjugation in the Rust
+  `sub_const_cancel`).- MKT-1387 (GH#337): equational QuaRot / SpinQuant conjugation in the Rust
   e-graph (`ortho_mul_cancel`, `ortho_mul_add`, `ortho_mul_rms_norm`,
   `ortho_mul_conv2d`, `ortho_mul_matmul`, `ortho_mul_sdpa` in
   `crates/markat-egraph/src/rules.rs`), calibration-distortion-aware pricing in
