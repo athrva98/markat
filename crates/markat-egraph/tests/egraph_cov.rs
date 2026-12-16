@@ -10,6 +10,7 @@ fn tensor_meta(shape: Vec<Dim>, dtype: &str, is_const: bool) -> ClassMeta {
         is_const,
         scalar_val: None,
         const_bounds: None,
+        interval: None,
     }
 }
 
@@ -21,6 +22,7 @@ fn scalar_meta(value: f64, dtype: &str) -> ClassMeta {
         is_const: true,
         scalar_val: Some(value),
         const_bounds: None,
+        interval: None,
     }
 }
 
@@ -91,6 +93,7 @@ fn class_meta_merge_shape_conflicts_and_const_bounds() {
     let mut m1 = ClassMeta::default();
     let m2 = ClassMeta {
         const_bounds: Some((3.0, 0.5, true)),
+        interval: None,
         ..Default::default()
     };
     m1.merge_from(&m2);
@@ -98,6 +101,7 @@ fn class_meta_merge_shape_conflicts_and_const_bounds() {
 
     let m3 = ClassMeta {
         const_bounds: Some((5.0, 1.0, false)),
+        interval: None,
         ..Default::default()
     };
     m1.merge_from(&m3);
@@ -192,6 +196,7 @@ fn eager_fold_guards_and_declines() {
             is_const: true,
             scalar_val: Some(2.0),
             const_bounds: None,
+            interval: None,
         }),
     );
     let neg_1d = eg.add(ENode::new("neg", vec![non_scalar_const], Vec::new()), None);
@@ -371,4 +376,626 @@ fn rebuild_const_propagation_updates_grandparent_epoch() {
     assert!(eg.meta(p).is_const);
     assert_eq!(eg.class(gp).expect("gp").max_epoch, 3);
     assert_eq!(eg.delta_classes_for_op("mul", 2), vec![gp]);
+}
+
+#[test]
+fn interval_lattice_join_neg_derived_and_reassoc_guards() {
+    use markat_egraph_rs::egraph::{derived_interval, interval_join, interval_neg};
+    use markat_egraph_rs::rules::interval_reassoc_check;
+    use markat_egraph_rs::saturation::saturate;
+
+    // Semilattice join: None is bottom, finite/inf widen, NaN/inverted poison.
+    assert_eq!(interval_join(None, Some((1.0, 2.0))), Some((1.0, 2.0)));
+    assert_eq!(interval_join(Some((1.0, 2.0)), None), Some((1.0, 2.0)));
+    assert_eq!(
+        interval_join(Some((-1.0, 2.0)), Some((0.5, 4.0))),
+        Some((-1.0, 4.0))
+    );
+    assert_eq!(
+        interval_join(Some((f64::NEG_INFINITY, 1.0)), Some((0.0, 5.0))),
+        Some((f64::NEG_INFINITY, 5.0))
+    );
+    let nan_lr = interval_join(Some((f64::NAN, 1.0)), Some((0.0, 2.0))).unwrap();
+    assert!(nan_lr.0.is_nan() && nan_lr.1.is_nan());
+    let nan_rl = interval_join(Some((0.0, 2.0)), Some((1.0, f64::NAN))).unwrap();
+    assert!(nan_rl.0.is_nan() && nan_rl.1.is_nan());
+    let inv = interval_join(Some((5.0, 1.0)), Some((0.0, 2.0))).unwrap();
+    assert!(inv.0.is_nan() && inv.1.is_nan());
+
+    // interval_neg & derived_interval.
+    assert_eq!(interval_neg(None), None);
+    assert_eq!(interval_neg(Some((-2.0, 5.0))), Some((-5.0, 2.0)));
+    assert!(interval_neg(Some((f64::NAN, 1.0))).unwrap().0.is_nan());
+    assert_eq!(
+        derived_interval(&ClassMeta {
+            interval: Some((-1.0, 3.0)),
+            ..ClassMeta::default()
+        }),
+        Some((-1.0, 3.0))
+    );
+    assert!(derived_interval(&ClassMeta {
+        scalar_val: Some(f64::NAN),
+        ..ClassMeta::default()
+    })
+    .unwrap()
+    .0
+    .is_nan());
+    assert!(derived_interval(&ClassMeta {
+        const_bounds: Some((f64::NAN, 1.0, false)),
+        ..ClassMeta::default()
+    })
+    .unwrap()
+    .0
+    .is_nan());
+
+    // interval_reassoc_check: bounded-safe vs unbounded/NaN/overflow/subnormal/cancellation.
+    let iv_meta = |iv: Option<(f64, f64)>| ClassMeta {
+        interval: iv,
+        ..ClassMeta::default()
+    };
+    assert!(interval_reassoc_check(
+        "add",
+        [
+            &iv_meta(Some((-1.0, 1.0))),
+            &iv_meta(Some((0.5, 2.0))),
+            &iv_meta(Some((-0.5, 1.5)))
+        ],
+        "float32",
+        1,
+        1
+    )
+    .is_ok());
+    assert!(interval_reassoc_check(
+        "mul",
+        [
+            &iv_meta(Some((1.0, 4.0))),
+            &iv_meta(Some((0.5, 2.0))),
+            &iv_meta(Some((2.0, 3.0)))
+        ],
+        "float16",
+        1,
+        1
+    )
+    .is_ok());
+    assert!(interval_reassoc_check(
+        "matmul",
+        [
+            &iv_meta(Some((0.0, 2.0))),
+            &iv_meta(Some((0.5, 1.5))),
+            &iv_meta(Some((1.0, 2.0)))
+        ],
+        "bfloat16",
+        4,
+        4
+    )
+    .is_ok());
+    assert!(interval_reassoc_check(
+        "add",
+        [
+            &iv_meta(None),
+            &iv_meta(Some((1.0, 2.0))),
+            &iv_meta(Some((1.0, 2.0)))
+        ],
+        "float32",
+        1,
+        1
+    )
+    .is_err());
+    assert!(interval_reassoc_check(
+        "add",
+        [
+            &iv_meta(Some((f64::NAN, 1.0))),
+            &iv_meta(Some((1.0, 2.0))),
+            &iv_meta(Some((1.0, 2.0)))
+        ],
+        "float32",
+        1,
+        1
+    )
+    .is_err());
+    assert!(interval_reassoc_check(
+        "mul",
+        [
+            &iv_meta(Some((f64::NEG_INFINITY, 1.0))),
+            &iv_meta(Some((1.0, 2.0))),
+            &iv_meta(Some((1.0, 2.0)))
+        ],
+        "float32",
+        1,
+        1
+    )
+    .is_err());
+    assert!(interval_reassoc_check(
+        "add",
+        [
+            &iv_meta(Some((70000.0, 70000.0))),
+            &iv_meta(Some((1.0, 1.0))),
+            &iv_meta(Some((1.0, 1.0)))
+        ],
+        "float16",
+        1,
+        1
+    )
+    .is_err());
+    assert!(interval_reassoc_check(
+        "add",
+        [
+            &iv_meta(Some((40000.0, 50000.0))),
+            &iv_meta(Some((20000.0, 30000.0))),
+            &iv_meta(Some((1.0, 1.0)))
+        ],
+        "float16",
+        1,
+        1
+    )
+    .is_err());
+    assert!(interval_reassoc_check(
+        "mul",
+        [
+            &iv_meta(Some((200.0, 300.0))),
+            &iv_meta(Some((200.0, 300.0))),
+            &iv_meta(Some((1.0, 1.0)))
+        ],
+        "float16",
+        1,
+        1
+    )
+    .is_err());
+    assert!(interval_reassoc_check(
+        "mul",
+        [
+            &iv_meta(Some((1e-3, 1e-3))),
+            &iv_meta(Some((1e-2, 1e-2))),
+            &iv_meta(Some((1.0, 1.0)))
+        ],
+        "float16",
+        1,
+        1
+    )
+    .is_err());
+    assert!(interval_reassoc_check(
+        "add",
+        [
+            &iv_meta(Some((1e8, 1e8))),
+            &iv_meta(Some((-1e8, -1e8))),
+            &iv_meta(Some((1.0, 1.0)))
+        ],
+        "float32",
+        1,
+        1
+    )
+    .is_err());
+    assert!(interval_reassoc_check(
+        "matmul",
+        [
+            &iv_meta(Some((100.0, 100.0))),
+            &iv_meta(Some((100.0, 100.0))),
+            &iv_meta(Some((1.0, 1.0)))
+        ],
+        "float16",
+        16,
+        16
+    )
+    .is_err());
+    assert!(interval_reassoc_check(
+        "matmul",
+        [
+            &iv_meta(Some((-2.0, 2.0))),
+            &iv_meta(Some((-2.0, 2.0))),
+            &iv_meta(Some((-2.0, 2.0)))
+        ],
+        "float16",
+        64,
+        64
+    )
+    .is_err());
+    assert!(interval_reassoc_check(
+        "div",
+        [
+            &iv_meta(Some((1.0, 2.0))),
+            &iv_meta(Some((1.0, 2.0))),
+            &iv_meta(Some((1.0, 2.0)))
+        ],
+        "float32",
+        1,
+        1
+    )
+    .is_err());
+
+    // End-to-end saturate: element-preserving neg propagates interval and bounded-safe add_const_assoc fires.
+    let mut eg = EGraph::new();
+    let x = eg.add(
+        ENode::new("leaf", Vec::new(), vec![Attr::Str("x".to_string())]),
+        Some(ClassMeta {
+            shape: Some(vec![Dim::Int(4)]),
+            dtype: Some("torch.float32".to_string()),
+            interval: Some((-1.0, 1.0)),
+            ..ClassMeta::default()
+        }),
+    );
+    let neg_x = eg.add(
+        ENode::new("neg", vec![x], Vec::new()),
+        Some(tensor_meta(vec![Dim::Int(4)], "torch.float32", false)),
+    );
+    assert_eq!(eg.meta(neg_x).interval, Some((-1.0, 1.0)));
+    let c1 = eg.add(
+        ENode::new("scalar", Vec::new(), vec![Attr::float(2.0)]),
+        Some(ClassMeta {
+            interval: Some((2.0, 2.0)),
+            ..scalar_meta(2.0, "torch.float32")
+        }),
+    );
+    let c2 = eg.add(
+        ENode::new("scalar", Vec::new(), vec![Attr::float(-1.0)]),
+        Some(scalar_meta(-1.0, "torch.float32")),
+    );
+    let inner = eg.add(
+        ENode::new("add", vec![neg_x, c1], Vec::new()),
+        Some(tensor_meta(vec![Dim::Int(4)], "torch.float32", false)),
+    );
+    eg.add(
+        ENode::new("add", vec![inner, c2], Vec::new()),
+        Some(tensor_meta(vec![Dim::Int(4)], "torch.float32", false)),
+    );
+    let fired = saturate(&mut eg, &["add_const_assoc".to_string()], 2, 100);
+    assert!(fired.contains(&"add_const_assoc".to_string()));
+
+    // Bounded-safe mul_const_assoc fires and propagates comb_interval.
+    let mut eg_mul = EGraph::new();
+    let xm = eg_mul.add(
+        ENode::new("leaf", Vec::new(), vec![Attr::Str("xm".to_string())]),
+        Some(ClassMeta {
+            shape: Some(vec![Dim::Int(4)]),
+            dtype: Some("torch.float32".to_string()),
+            interval: Some((1.0, 2.0)),
+            ..ClassMeta::default()
+        }),
+    );
+    let cm1 = eg_mul.add(
+        ENode::new("scalar", Vec::new(), vec![Attr::float(2.0)]),
+        Some(ClassMeta {
+            interval: Some((2.0, 2.0)),
+            ..scalar_meta(2.0, "torch.float32")
+        }),
+    );
+    let cm2 = eg_mul.add(
+        ENode::new("scalar", Vec::new(), vec![Attr::float(3.0)]),
+        Some(scalar_meta(3.0, "torch.float32")),
+    );
+    let mul_in_ok = eg_mul.add(
+        ENode::new("mul", vec![xm, cm1], Vec::new()),
+        Some(tensor_meta(vec![Dim::Int(4)], "torch.float32", false)),
+    );
+    eg_mul.add(
+        ENode::new("mul", vec![mul_in_ok, cm2], Vec::new()),
+        Some(tensor_meta(vec![Dim::Int(4)], "torch.float32", false)),
+    );
+    assert!(
+        saturate(&mut eg_mul, &["mul_const_assoc".to_string()], 2, 100)
+            .contains(&"mul_const_assoc".to_string())
+    );
+
+    // Additional dtype roundoff arms, negative/zero-cancellation, and rule-level declines.
+    for tag in ["float64", "float8_e4m3fn", "float8_e5m2", ""] {
+        assert!(interval_reassoc_check(
+            "add",
+            [
+                &iv_meta(Some((-2.0, -1.0))),
+                &iv_meta(Some((-3.0, -0.5))),
+                &iv_meta(Some((-1.0, -0.5))),
+            ],
+            tag,
+            1,
+            1
+        )
+        .is_ok());
+    }
+    assert!(interval_reassoc_check(
+        "add",
+        [
+            &iv_meta(Some((1e4, 1e4))),
+            &iv_meta(Some((-1e4, -1e4))),
+            &iv_meta(Some((0.0, 0.0))),
+        ],
+        "float16",
+        1,
+        1
+    )
+    .is_err());
+    assert!(interval_reassoc_check(
+        "mul",
+        [
+            &iv_meta(Some((0.0, 0.0))),
+            &iv_meta(Some((1.0, f64::INFINITY))),
+            &iv_meta(Some((1.0, 1.0))),
+        ],
+        "float32",
+        1,
+        1
+    )
+    .is_err());
+    assert!(interval_reassoc_check(
+        "matmul",
+        [
+            &iv_meta(Some((1.0, 2.0))),
+            &iv_meta(Some((1.0, 2.0))),
+            &iv_meta(Some((1.0, 2.0))),
+        ],
+        "float32",
+        0,
+        0
+    )
+    .is_ok());
+
+    // Rule-level declines for mul_const_assoc, add_const_assoc, matmul_assoc_*, matmul_transpose_assoc_*.
+    let mut eg_dec = EGraph::new();
+    let xu = eg_dec.add(
+        ENode::new("leaf", Vec::new(), vec![Attr::Str("xu".to_string())]),
+        Some(ClassMeta {
+            shape: Some(vec![Dim::Int(2), Dim::Int(4)]),
+            dtype: Some("torch.float32".to_string()),
+            interval: Some((f64::NEG_INFINITY, f64::INFINITY)),
+            ..ClassMeta::default()
+        }),
+    );
+    let c_a = eg_dec.add(
+        ENode::new("scalar", Vec::new(), vec![Attr::float(2.0)]),
+        Some(scalar_meta(2.0, "torch.float32")),
+    );
+    let c_b = eg_dec.add(
+        ENode::new("scalar", Vec::new(), vec![Attr::float(3.0)]),
+        Some(scalar_meta(3.0, "torch.float32")),
+    );
+    let add_in = eg_dec.add(
+        ENode::new("add", vec![xu, c_a], Vec::new()),
+        Some(tensor_meta(
+            vec![Dim::Int(2), Dim::Int(4)],
+            "torch.float32",
+            false,
+        )),
+    );
+    eg_dec.add(
+        ENode::new("add", vec![add_in, c_b], Vec::new()),
+        Some(tensor_meta(
+            vec![Dim::Int(2), Dim::Int(4)],
+            "torch.float32",
+            false,
+        )),
+    );
+    let mul_in = eg_dec.add(
+        ENode::new("mul", vec![xu, c_a], Vec::new()),
+        Some(tensor_meta(
+            vec![Dim::Int(2), Dim::Int(4)],
+            "torch.float32",
+            false,
+        )),
+    );
+    eg_dec.add(
+        ENode::new("mul", vec![mul_in, c_b], Vec::new()),
+        Some(tensor_meta(
+            vec![Dim::Int(2), Dim::Int(4)],
+            "torch.float32",
+            false,
+        )),
+    );
+    let w1 = eg_dec.add(
+        ENode::new("leaf", Vec::new(), vec![Attr::Str("w1".to_string())]),
+        Some(tensor_meta(
+            vec![Dim::Int(4), Dim::Int(4)],
+            "torch.float32",
+            true,
+        )),
+    );
+    let w2 = eg_dec.add(
+        ENode::new("leaf", Vec::new(), vec![Attr::Str("w2".to_string())]),
+        Some(tensor_meta(
+            vec![Dim::Int(4), Dim::Int(2)],
+            "torch.float32",
+            true,
+        )),
+    );
+    let mm_l = eg_dec.add(
+        ENode::new("matmul", vec![xu, w1], Vec::new()),
+        Some(tensor_meta(
+            vec![Dim::Int(2), Dim::Int(4)],
+            "torch.float32",
+            false,
+        )),
+    );
+    eg_dec.add(
+        ENode::new("matmul", vec![mm_l, w2], Vec::new()),
+        Some(tensor_meta(
+            vec![Dim::Int(2), Dim::Int(2)],
+            "torch.float32",
+            false,
+        )),
+    );
+    let mm_r = eg_dec.add(
+        ENode::new("matmul", vec![w1, w2], Vec::new()),
+        Some(tensor_meta(
+            vec![Dim::Int(4), Dim::Int(2)],
+            "torch.float32",
+            true,
+        )),
+    );
+    eg_dec.add(
+        ENode::new("matmul", vec![xu, mm_r], Vec::new()),
+        Some(tensor_meta(
+            vec![Dim::Int(2), Dim::Int(2)],
+            "torch.float32",
+            false,
+        )),
+    );
+    // Batched matmul_assoc_right / left declines.
+    let bx = eg_dec.add(
+        ENode::new("leaf", Vec::new(), vec![Attr::Str("bx".to_string())]),
+        Some(ClassMeta {
+            shape: Some(vec![Dim::Int(2), Dim::Int(2), Dim::Int(4)]),
+            dtype: Some("torch.float32".to_string()),
+            interval: Some((f64::NEG_INFINITY, f64::INFINITY)),
+            ..ClassMeta::default()
+        }),
+    );
+    let bw1 = eg_dec.add(
+        ENode::new("leaf", Vec::new(), vec![Attr::Str("bw1".to_string())]),
+        Some(tensor_meta(
+            vec![Dim::Int(2), Dim::Int(4), Dim::Int(4)],
+            "torch.float32",
+            true,
+        )),
+    );
+    let bw2 = eg_dec.add(
+        ENode::new("leaf", Vec::new(), vec![Attr::Str("bw2".to_string())]),
+        Some(tensor_meta(
+            vec![Dim::Int(2), Dim::Int(4), Dim::Int(2)],
+            "torch.float32",
+            true,
+        )),
+    );
+    let bmm_l = eg_dec.add(
+        ENode::new("matmul", vec![bx, bw1], Vec::new()),
+        Some(tensor_meta(
+            vec![Dim::Int(2), Dim::Int(2), Dim::Int(4)],
+            "torch.float32",
+            false,
+        )),
+    );
+    eg_dec.add(
+        ENode::new("matmul", vec![bmm_l, bw2], Vec::new()),
+        Some(tensor_meta(
+            vec![Dim::Int(2), Dim::Int(2), Dim::Int(2)],
+            "torch.float32",
+            false,
+        )),
+    );
+    let bmm_r = eg_dec.add(
+        ENode::new("matmul", vec![bw1, bw2], Vec::new()),
+        Some(tensor_meta(
+            vec![Dim::Int(2), Dim::Int(4), Dim::Int(2)],
+            "torch.float32",
+            true,
+        )),
+    );
+    eg_dec.add(
+        ENode::new("matmul", vec![bx, bmm_r], Vec::new()),
+        Some(tensor_meta(
+            vec![Dim::Int(2), Dim::Int(2), Dim::Int(2)],
+            "torch.float32",
+            false,
+        )),
+    );
+    // Transpose-matmul assoc declines.
+    let xt = eg_dec.add(
+        ENode::new("leaf", Vec::new(), vec![Attr::Str("xt".to_string())]),
+        Some(ClassMeta {
+            shape: Some(vec![Dim::Int(4), Dim::Int(2)]),
+            dtype: Some("torch.float32".to_string()),
+            interval: Some((f64::NEG_INFINITY, f64::INFINITY)),
+            ..ClassMeta::default()
+        }),
+    );
+    let yt = eg_dec.add(
+        ENode::new("leaf", Vec::new(), vec![Attr::Str("yt".to_string())]),
+        Some(tensor_meta(
+            vec![Dim::Int(4), Dim::Int(3)],
+            "torch.float32",
+            false,
+        )),
+    );
+    let zt = eg_dec.add(
+        ENode::new("leaf", Vec::new(), vec![Attr::Str("zt".to_string())]),
+        Some(tensor_meta(
+            vec![Dim::Int(4), Dim::Int(5)],
+            "torch.float32",
+            true,
+        )),
+    );
+    let mm_xy = eg_dec.add(
+        ENode::new("matmul", vec![xt, yt], Vec::new()),
+        Some(tensor_meta(
+            vec![Dim::Int(2), Dim::Int(3)],
+            "torch.float32",
+            false,
+        )),
+    );
+    let tr_xy = eg_dec.add(
+        ENode::new("transpose", vec![mm_xy], vec![Attr::Int(0), Attr::Int(1)]),
+        Some(tensor_meta(
+            vec![Dim::Int(3), Dim::Int(2)],
+            "torch.float32",
+            false,
+        )),
+    );
+    eg_dec.add(
+        ENode::new("matmul", vec![tr_xy, zt], Vec::new()),
+        Some(tensor_meta(
+            vec![Dim::Int(3), Dim::Int(5)],
+            "torch.float32",
+            false,
+        )),
+    );
+    // Transpose-matmul assoc left decline: x @ (y @ z)^T
+    let xl = eg_dec.add(
+        ENode::new("leaf", Vec::new(), vec![Attr::Str("xl".to_string())]),
+        Some(ClassMeta {
+            shape: Some(vec![Dim::Int(2), Dim::Int(5)]),
+            dtype: Some("torch.float32".to_string()),
+            interval: Some((f64::NEG_INFINITY, f64::INFINITY)),
+            ..ClassMeta::default()
+        }),
+    );
+    let yl = eg_dec.add(
+        ENode::new("leaf", Vec::new(), vec![Attr::Str("yl".to_string())]),
+        Some(tensor_meta(
+            vec![Dim::Int(3), Dim::Int(4)],
+            "torch.float32",
+            false,
+        )),
+    );
+    let zl = eg_dec.add(
+        ENode::new("leaf", Vec::new(), vec![Attr::Str("zl".to_string())]),
+        Some(tensor_meta(
+            vec![Dim::Int(4), Dim::Int(5)],
+            "torch.float32",
+            false,
+        )),
+    );
+    let mm_yz = eg_dec.add(
+        ENode::new("matmul", vec![yl, zl], Vec::new()),
+        Some(tensor_meta(
+            vec![Dim::Int(3), Dim::Int(5)],
+            "torch.float32",
+            false,
+        )),
+    );
+    let tr_yz = eg_dec.add(
+        ENode::new("transpose", vec![mm_yz], vec![Attr::Int(0), Attr::Int(1)]),
+        Some(tensor_meta(
+            vec![Dim::Int(5), Dim::Int(3)],
+            "torch.float32",
+            false,
+        )),
+    );
+    eg_dec.add(
+        ENode::new("matmul", vec![xl, tr_yz], Vec::new()),
+        Some(tensor_meta(
+            vec![Dim::Int(2), Dim::Int(3)],
+            "torch.float32",
+            false,
+        )),
+    );
+    let fired_dec = saturate(
+        &mut eg_dec,
+        &[
+            "add_const_assoc".to_string(),
+            "mul_const_assoc".to_string(),
+            "matmul_assoc_right".to_string(),
+            "matmul_assoc_left".to_string(),
+            "matmul_transpose_assoc_right".to_string(),
+            "matmul_transpose_assoc_left".to_string(),
+        ],
+        2,
+        100,
+    );
+    assert!(fired_dec.is_empty());
 }

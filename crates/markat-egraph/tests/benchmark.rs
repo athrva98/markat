@@ -21,6 +21,7 @@ fn meta(shape: &[i64]) -> ClassMeta {
         is_const: false,
         scalar_val: None,
         const_bounds: None,
+        interval: None,
     }
 }
 
