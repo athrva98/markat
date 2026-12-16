@@ -81,6 +81,12 @@ _ACCEPTED_KWARGS: dict[str, frozenset[str]] = {
         {"attn_mask", "dropout_p", "is_causal", "scale", "enable_gqa"}
     ),
     "layer_norm_functional": frozenset({"weight", "bias", "eps", "cudnn_enable"}),
+    "quantize_per_tensor": frozenset(
+        {"scale", "zero_point", "quant_min", "quant_max", "dtype"}
+    ),
+    "dequantize_per_tensor": frozenset(
+        {"scale", "zero_point", "quant_min", "quant_max", "dtype", "out_dtype"}
+    ),
 }
 
 
@@ -639,6 +645,71 @@ def _batch_norm_spelling(
         int(running_var is not None),
     )
     return (x_node, weight, bias, running_mean, running_var, attrs)
+_QDQ_INT_DTYPES = frozenset({torch.int8, torch.uint8, torch.int16, torch.int32})
+_QDQ_DTYPE_BY_NAME: dict[str, torch.dtype] = {
+    str(dt): dt for dt in (*_QDQ_INT_DTYPES, *_MEASURED_FLOAT_DTYPES)
+}
+
+
+def _parse_qdq_dtype_attr(raw: str) -> torch.dtype | None:
+    """Resolve a canonical ``str(torch.dtype)`` QDQ attribute back to ``torch.dtype``."""
+    return _QDQ_DTYPE_BY_NAME.get(raw)
+
+
+def _qdq_per_tensor_spelling(
+    node: fx.Node, *, allow_out_dtype: bool
+) -> tuple[fx.Node, tuple[Any, ...]] | None:
+    """Validate and canonicalize ``quantized_decomposed`` per-tensor QDQ spellings."""
+    positional_names = ("scale", "zero_point", "quant_min", "quant_max", "dtype") + (
+        ("out_dtype",) if allow_out_dtype else ()
+    )
+    if not node.args or not isinstance(node.args[0], fx.Node):
+        return None
+    if len(node.args) > 1 + len(positional_names):
+        return None
+    if set(node.kwargs) - set(positional_names):
+        return None
+    for offset, name in enumerate(positional_names):
+        if len(node.args) > 1 + offset and name in node.kwargs:
+            return None
+
+    def _arg(name: str, position: int, default: Any = None) -> Any:
+        return node.args[position] if len(node.args) > position else node.kwargs.get(name, default)
+
+    scale = _numeric_literal(_arg("scale", 1))
+    if scale is None or scale <= 0.0:
+        return None
+    zp = _arg("zero_point", 2)
+    qmin = _arg("quant_min", 3)
+    qmax = _arg("quant_max", 4)
+    if any(isinstance(v, bool) or not isinstance(v, int) for v in (zp, qmin, qmax)):
+        return None
+    dtype = _arg("dtype", 5)
+    if not isinstance(dtype, torch.dtype) or dtype not in _QDQ_INT_DTYPES:
+        return None
+    iinfo = torch.iinfo(dtype)
+    if not (iinfo.min <= qmin <= zp <= qmax <= iinfo.max):
+        return None
+
+    attrs: tuple[Any, ...] = (scale, int(zp), int(qmin), int(qmax), str(dtype))
+    if allow_out_dtype:
+        out_dtype = _arg("out_dtype", 6)
+        if out_dtype is not None and (
+            not isinstance(out_dtype, torch.dtype) or out_dtype not in _MEASURED_FLOAT_DTYPES
+        ):
+            return None
+        attrs = (*attrs, str(out_dtype) if out_dtype is not None else "")
+    return (node.args[0], attrs)
+
+
+def _quantize_per_tensor_spelling(node: fx.Node) -> tuple[fx.Node, tuple[Any, ...]] | None:
+    """Validate ``quantized_decomposed.quantize_per_tensor.default`` spelling."""
+    return _qdq_per_tensor_spelling(node, allow_out_dtype=False)
+
+
+def _dequantize_per_tensor_spelling(node: fx.Node) -> tuple[fx.Node, tuple[Any, ...]] | None:
+    """Validate ``quantized_decomposed.dequantize_per_tensor.default`` spelling."""
+    return _qdq_per_tensor_spelling(node, allow_out_dtype=True)
 
 
 def _broadcast_batch_extents(
@@ -905,6 +976,8 @@ _WHOLE_BLOCK_DESCRIPTOR_NAMES = frozenset(
         "layer_norm_functional",
         "conv1d_functional",
         "batch_norm_functional",
+        "quantize_per_tensor",
+        "dequantize_per_tensor",
     }
 )
 
@@ -938,6 +1011,8 @@ _CLONE_CONTRACTION_USERS = frozenset(
         "scaled_dot_product_attention",
         "layer_norm_functional",
         "batch_norm_functional",
+        "quantize_per_tensor",
+        "dequantize_per_tensor",
     }
 )
 
@@ -1062,6 +1137,10 @@ def _is_algebraic_node(node: fx.Node, modules: dict[str, nn.Module]) -> bool:
             return _conv_spelling(node, 2) is not None
         if descriptor.name == "batch_norm_functional":
             return _batch_norm_spelling(node) is not None
+        if descriptor.name == "quantize_per_tensor":
+            return _quantize_per_tensor_spelling(node) is not None
+        if descriptor.name == "dequantize_per_tensor":
+            return _dequantize_per_tensor_spelling(node) is not None
         return True
     if descriptor is not None and descriptor.name == "addmm":
         # No keywords: positional scales (five-argument form) or the omitted
@@ -1090,6 +1169,10 @@ def _is_algebraic_node(node: fx.Node, modules: dict[str, nn.Module]) -> bool:
         return descriptor.liftable and _conv_spelling(node, 2) is not None
     if descriptor is not None and descriptor.name == "batch_norm_functional":
         return descriptor.liftable and _batch_norm_spelling(node) is not None
+    if descriptor is not None and descriptor.name == "quantize_per_tensor":
+        return descriptor.liftable and _quantize_per_tensor_spelling(node) is not None
+    if descriptor is not None and descriptor.name == "dequantize_per_tensor":
+        return descriptor.liftable and _dequantize_per_tensor_spelling(node) is not None
     # Cost-only descriptors exist so the cost model can classify their
     # targets; the gate keeps them opaque so its accepted set is unchanged.
     return descriptor is not None and descriptor.liftable
@@ -2021,6 +2104,32 @@ def _emitted_dtype(
                     float(attrs[1]),
                     bool(attrs[2]),
                 )
+            elif enode.op == "quantize_per_tensor":
+                q_dt = _parse_qdq_dtype_attr(attrs[4])
+                if q_dt is None:
+                    return None
+                result = torch.ops.quantized_decomposed.quantize_per_tensor.default(
+                    args[0],
+                    float(attrs[0]),
+                    int(attrs[1]),
+                    int(attrs[2]),
+                    int(attrs[3]),
+                    q_dt,
+                )
+            elif enode.op == "dequantize_per_tensor":
+                dq_dt = _parse_qdq_dtype_attr(attrs[4])
+                out_dt = _parse_qdq_dtype_attr(attrs[5]) if attrs[5] else None
+                if dq_dt is None:
+                    return None
+                result = torch.ops.quantized_decomposed.dequantize_per_tensor.default(
+                    args[0],
+                    float(attrs[0]),
+                    int(attrs[1]),
+                    int(attrs[2]),
+                    int(attrs[3]),
+                    dq_dt,
+                    out_dtype=out_dt,
+                )
             else:
                 return None
     except Exception:
@@ -2353,7 +2462,14 @@ def _make_enode_cost_fn(
                 )
                 * dt_bytes
             )
-        elif enode.op in ("relu", "gelu", "silu", "sigmoid"):
+        elif enode.op in (
+            "relu",
+            "gelu",
+            "silu",
+            "sigmoid",
+            "quantize_per_tensor",
+            "dequantize_per_tensor",
+        ):
             out_n = _numel_from_shape(arg_shapes[0], bindings=resolved)
             flops = float(out_n)
             mem_bytes = 2.0 * float(out_n) * dt_bytes
@@ -3613,6 +3729,7 @@ def run_egraph_simplification(
     fx_to_cid: dict[fx.Node, int] = {}
     cid_to_leaf_fx: dict[int, fx.Node] = {}
     algebraic_nodes: set[fx.Node] = set()
+    qdq_decline_events: list[RewriteEvent] = []
 
     def _lift_arg(arg: Any) -> int | None:
         if isinstance(arg, fx.Node):
@@ -3637,6 +3754,27 @@ def run_egraph_simplification(
                 ClassMeta(shape=(), dtype=torch.float32, is_const=True, scalar_val=fval),
             )
         return None
+
+    def _record_qdq_decline(target_node: fx.Node) -> None:
+        if (
+            target_node.op == "call_function"
+            and (restrict_nodes is None or target_node in restrict_nodes)
+            and (qdq_desc := lookup_op(target_node)) is not None
+            and qdq_desc.name in ("quantize_per_tensor", "dequantize_per_tensor")
+        ):
+            qdq_decline_events.append(
+                RewriteEvent(
+                    phase="algebraic_egraph",
+                    rule_name="egraph_qdq_lift_declined",
+                    description=(
+                        f"Declined QDQ e-graph lift for {target_node.name!r} "
+                        f"({qdq_desc.name}): invalid scale/zero_point/quant_bounds/dtype "
+                        "or unprovable metadata; kept opaque leaf"
+                    ),
+                    rewrite_id="",
+                    target_nodes=(target_node.name,),
+                )
+            )
 
     # 1. Lift FX graph into E-Graph
     linear_weight_buf_idx = 0
@@ -3673,6 +3811,7 @@ def run_egraph_simplification(
             # real graph -- when the operands changed, which is exactly
             # where extraction would duplicate/erase wrongly.
         ):
+            _record_qdq_decline(node)
             scalar_val: float | None = None
             const_bounds: tuple[float, float, bool] | None = None
             if node.op == "get_attr":
@@ -4152,6 +4291,58 @@ def run_egraph_simplification(
                                 ENode("batch_norm", bn_args, bn_attrs),
                                 ClassMeta(shape=x_shape, dtype=x_dtype, is_const=is_const),
                             )
+            elif op_name == "quantize_per_tensor":
+                spelling_q = _quantize_per_tensor_spelling(node)
+                assert spelling_q is not None
+                x_node, q_attrs = spelling_q
+                c_x = _lift_arg(x_node)
+                q_dtype = _parse_qdq_dtype_attr(q_attrs[4])
+                assert q_dtype is not None
+                if c_x is not None:
+                    x_shape = concrete_shape(eg.classes[eg.find(c_x)].meta.shape)
+                    x_dtype = _lifted_node_dtype(x_node)
+                    node_dtype_q = _lifted_node_dtype(node)
+                    if (
+                        x_shape is not None
+                        and x_dtype in _MEASURED_FLOAT_DTYPES
+                        and (node_dtype_q is None or node_dtype_q == q_dtype)
+                    ):
+                        lifted_cid = eg.add(
+                            ENode("quantize_per_tensor", (c_x,), q_attrs),
+                            ClassMeta(
+                                shape=x_shape,
+                                dtype=q_dtype,
+                                is_const=is_const,
+                            ),
+                        )
+            elif op_name == "dequantize_per_tensor":
+                spelling_dq = _dequantize_per_tensor_spelling(node)
+                assert spelling_dq is not None
+                x_node, dq_attrs = spelling_dq
+                c_x = _lift_arg(x_node)
+                dq_dtype = _parse_qdq_dtype_attr(dq_attrs[4])
+                assert dq_dtype is not None
+                out_dtype = (
+                    _parse_qdq_dtype_attr(dq_attrs[5]) if dq_attrs[5] else torch.float32
+                )
+                assert out_dtype is not None
+                if c_x is not None:
+                    x_shape = concrete_shape(eg.classes[eg.find(c_x)].meta.shape)
+                    x_dtype = _lifted_node_dtype(x_node)
+                    node_dtype_dq = _lifted_node_dtype(node)
+                    if (
+                        x_shape is not None
+                        and x_dtype == dq_dtype
+                        and (node_dtype_dq is None or node_dtype_dq == out_dtype)
+                    ):
+                        lifted_cid = eg.add(
+                            ENode("dequantize_per_tensor", (c_x,), dq_attrs),
+                            ClassMeta(
+                                shape=x_shape,
+                                dtype=out_dtype,
+                                is_const=is_const,
+                            ),
+                        )
             elif op_name == "linear" and len(node.args) in (2, 3):
                 c_x = _lift_arg(node.args[0])
                 c_w = _lift_arg(node.args[1])
@@ -4371,6 +4562,7 @@ def run_egraph_simplification(
             # Fallback to opaque leaf if arguments couldn't be lifted. A
             # static tensor constant still carries its element bounds so
             # the tensor-constant fold guards can judge it (MKT-1331).
+            _record_qdq_decline(node)
             fallback_scalar: float | None = None
             fallback_bounds: tuple[float, float, bool] | None = None
             if node.op == "get_attr" and is_const:
@@ -4406,7 +4598,7 @@ def run_egraph_simplification(
     if not algebraic_nodes:
         gm.graph.eliminate_dead_code()
         gm.recompile()
-        return []
+        return list(qdq_decline_events)
 
     # 2. Identify sink algebraic nodes (used by non-algebraic nodes or output)
     sink_nodes: list[fx.Node] = []
@@ -4419,7 +4611,7 @@ def run_egraph_simplification(
         gm.graph.eliminate_dead_code()
         _cleanup_unused_submodules_and_buffers(gm)
         gm.recompile()
-        return []
+        return list(qdq_decline_events)
 
     # 3. Saturation driver (MKT-1376): decompose the lifted graph into
     # connected islands at the non-lifted separators, copy each island's
@@ -4792,6 +4984,40 @@ def run_egraph_simplification(
                             bool(enode.attrs[2]),
                         ),
                     )
+                elif enode.op == "quantize_per_tensor":
+                    q_dt = _parse_qdq_dtype_attr(enode.attrs[4])
+                    assert q_dt is not None
+                    fx_n = gm.graph.call_function(
+                        torch.ops.quantized_decomposed.quantize_per_tensor.default,
+                        (
+                            child_vals[0],
+                            float(enode.attrs[0]),
+                            int(enode.attrs[1]),
+                            int(enode.attrs[2]),
+                            int(enode.attrs[3]),
+                            q_dt,
+                        ),
+                    )
+                elif enode.op == "dequantize_per_tensor":
+                    dq_dt = _parse_qdq_dtype_attr(enode.attrs[4])
+                    assert dq_dt is not None
+                    dq_kwargs: dict[str, Any] = {}
+                    if enode.attrs[5]:
+                        out_dt = _parse_qdq_dtype_attr(enode.attrs[5])
+                        assert out_dt is not None
+                        dq_kwargs["out_dtype"] = out_dt
+                    fx_n = gm.graph.call_function(
+                        torch.ops.quantized_decomposed.dequantize_per_tensor.default,
+                        (
+                            child_vals[0],
+                            float(enode.attrs[0]),
+                            int(enode.attrs[1]),
+                            int(enode.attrs[2]),
+                            int(enode.attrs[3]),
+                            dq_dt,
+                        ),
+                        dq_kwargs,
+                    )
                 elif enode.op == "layout":
                     layout = Layout.from_attrs(enode.attrs)
                     if (
@@ -4923,7 +5149,7 @@ def run_egraph_simplification(
         )
         return accepted_sink, decline_events, target_names
 
-    events_all: list[RewriteEvent] = []
+    events_all: list[RewriteEvent] = list(qdq_decline_events)
     accepted_events: list[RewriteEvent] = []
     any_spliced = False
     stat_iterations = 0

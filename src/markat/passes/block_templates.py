@@ -74,8 +74,10 @@ from markat.egraph.pass_runner import (
     _batch_norm_spelling,
     _cleanup_unused_submodules_and_buffers,
     _conv_spelling,
+    _dequantize_per_tensor_spelling,
     _is_whole_block_node,
     _layer_norm_spelling,
+    _quantize_per_tensor_spelling,
     _sdpa_spelling,
     resynthesize_linear_modules,
     run_egraph_simplification,
@@ -1059,17 +1061,27 @@ def _build_recipe(
                 _ref_key(build(rv_node)) if rv_node is not None else None,
                 bn_attrs,
             )
-        spelling = _layer_norm_spelling(value)
-        if spelling is None:
-            return None
-        x_node, w_node, b_node, ln_attrs = spelling
-        return (
-            "layer_norm",
-            _ref_key(build(x_node)),
-            _ref_key(build(w_node)) if w_node is not None else None,
-            _ref_key(build(b_node)) if b_node is not None else None,
-            ln_attrs,
+        if descriptor.name == "layer_norm_functional":
+            spelling = _layer_norm_spelling(value)
+            if spelling is None:
+                return None
+            x_node, w_node, b_node, ln_attrs = spelling
+            return (
+                "layer_norm",
+                _ref_key(build(x_node)),
+                _ref_key(build(w_node)) if w_node is not None else None,
+                _ref_key(build(b_node)) if b_node is not None else None,
+                ln_attrs,
+            )
+        qdq_spelling = (
+            _quantize_per_tensor_spelling(value)
+            if descriptor.name == "quantize_per_tensor"
+            else _dequantize_per_tensor_spelling(value)
         )
+        if qdq_spelling is None:
+            return None
+        x_node, qdq_attrs = qdq_spelling
+        return (descriptor.name, _ref_key(build(x_node)), qdq_attrs)
 
     def build(value: Any) -> Any:
         nonlocal unsupported

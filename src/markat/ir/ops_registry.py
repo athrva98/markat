@@ -127,6 +127,7 @@ shapes, so no new rule exists and both engines share the one lift.
 
 from __future__ import annotations
 
+import importlib
 import math
 import operator
 from collections.abc import Callable, Mapping, Sequence
@@ -291,13 +292,27 @@ def _aten_default_overload(name: str) -> Any | None:
     return _aten_overload(name, "default")
 
 
+def _quantized_decomposed_overload(name: str, overload: str) -> Any | None:
+    """Resolve ``torch.ops.quantized_decomposed.<name>.<overload>`` defensively."""
+    importlib.import_module("torch.ao.quantization.fx._decomposed")
+    ns = getattr(torch.ops, "quantized_decomposed", None)
+    packet = getattr(ns, name, None)
+    return getattr(packet, overload, None)
+
+
 def _resolved_targets(
-    *targets: Any, aten: tuple[tuple[str, str], ...] = ()
+    *targets: Any,
+    aten: tuple[tuple[str, str], ...] = (),
+    quantized_decomposed: tuple[tuple[str, str], ...] = (),
 ) -> tuple[Callable[..., Any], ...]:
     """Return the non-``None`` function/method targets plus defensive ATen overloads."""
     resolved: list[Callable[..., Any]] = [target for target in targets if target is not None]
     for name, overload in aten:
         candidate = _aten_overload(name, overload)
+        if candidate is not None:
+            resolved.append(candidate)
+    for name, overload in quantized_decomposed:
+        candidate = _quantized_decomposed_overload(name, overload)
         if candidate is not None:
             resolved.append(candidate)
     return tuple(resolved)
@@ -788,6 +803,25 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
             aten=(("layer_norm", "default"),),
         ),
         arity=(2, 6),
+        batch_equivariant=True,
+    ),
+    OpDescriptor(
+        # MKT-1703: transparent whole-block QDQ descriptors (quantized_decomposed
+        # per-tensor ops). Liftable only under exact scale/zero_point/quant_min/
+        # quant_max/dtype/out_dtype validation in pass_runner.
+        name="quantize_per_tensor",
+        function_targets=_resolved_targets(
+            quantized_decomposed=(("quantize_per_tensor", "default"),),
+        ),
+        arity=(6, 6),
+        batch_equivariant=True,
+    ),
+    OpDescriptor(
+        name="dequantize_per_tensor",
+        function_targets=_resolved_targets(
+            quantized_decomposed=(("dequantize_per_tensor", "default"),),
+        ),
+        arity=(6, 7),
         batch_equivariant=True,
     ),
     # ------------------------------------------------------------------
