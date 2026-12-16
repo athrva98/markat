@@ -1,0 +1,1 @@
+- **Stress-test review items F2–F4 (`MKT-1307`):** Verified and pinned behavioral invariants for 1x1 conv / layout-pushdown cost gating (F2), pre-e-graph constant-buffer folding before `concat_matmul_fuse` (F3), and target-name grouping in `vectorize_isomorphic_streams` (F4) (`Fixes #385`).
