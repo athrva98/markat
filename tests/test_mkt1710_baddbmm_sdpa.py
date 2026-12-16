@@ -340,3 +340,38 @@ def test_reversed_scale_and_bias_and_additional_guards() -> None:
         e.rule_name == "eager_attention_to_sdpa"
         for e in _trace_and_specialize(_MatmulWithKwarg(), inputs)[1]
     )
+
+    class _NoTransposeAndTensorMul(nn.Module):
+        def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+            a = F.softmax((q @ k) * 0.25, dim=-1) @ v
+            b = F.softmax((q @ k.transpose(-2, -1)) * q.sum(), dim=-1) @ v
+            return a + b
+
+    assert not any(
+        e.rule_name == "eager_attention_to_sdpa"
+        for e in _trace_and_specialize(_NoTransposeAndTensorMul(), inputs)[1]
+    )
+
+    # Mismatched V dtype (float16) vs Q dtype (float32) refused at peer_dtype check.
+    g_mix = fx.Graph()
+    qg = g_mix.placeholder("q")
+    kg = g_mix.placeholder("k")
+    vg = g_mix.placeholder("v")
+    qg.meta["markat_shape"] = (2, 6, 16)
+    kg.meta["markat_shape"] = (2, 6, 16)
+    vg.meta["markat_shape"] = (2, 6, 16)
+    qg.meta["tensor_meta"] = type("TM", (), {"dtype": torch.float32})()
+    kg.meta["tensor_meta"] = type("TM", (), {"dtype": torch.float32})()
+    vg.meta["tensor_meta"] = type("TM", (), {"dtype": torch.float16})()
+    ktg = g_mix.call_method("transpose", args=(kg, -2, -1))
+    qkg = g_mix.call_function(torch.matmul, args=(qg, ktg))
+    mulg = g_mix.call_function(operator.mul, args=(qkg, 0.25))
+    smg = g_mix.call_function(F.softmax, args=(mulg, -1))
+    avg = g_mix.call_function(torch.matmul, args=(smg, vg))
+    # Also test non-Node operand in matmul and softmax.
+    g_mix.call_function(torch.matmul, args=(smg, 1.0))
+    sm_bad = g_mix.call_function(F.softmax, args=(1.0, -1))
+    g_mix.call_function(torch.matmul, args=(sm_bad, vg))
+    g_mix.output(avg)
+    gm_mix = fx.GraphModule(nn.Module(), g_mix)
+    assert _try_rewrite_manual_and_baddbmm_sdpa(gm_mix) == []
