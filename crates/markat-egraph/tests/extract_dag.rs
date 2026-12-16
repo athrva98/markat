@@ -10,7 +10,8 @@
 use std::time::Instant;
 
 use markat_egraph_rs::extract_dag::{
-    solve_island, Island, Mode, NodeSpec, MAX_EXACT_EXPANSIONS, MAX_EXACT_NODES, TIE_EPS,
+    peak_live_memory, solve_island, solve_island_with_memory_budget, Island, Mode, NodeSpec,
+    MAX_EXACT_EXPANSIONS, MAX_EXACT_NODES, TIE_EPS,
 };
 
 /// Build an island from `(class, cost, children)` triples.
@@ -565,4 +566,145 @@ fn empty_island_is_empty() {
     assert_eq!(solution.mode, Mode::Tree);
     assert!(solution.selection.is_empty());
     assert_eq!(solution.total, 0.0);
+}
+
+#[test]
+fn peak_memory_budget_flips_to_lower_memory_schedule() {
+    // Class 0: leaf (100 B, cost 1.0)
+    // Class 1: wide_a(0) (1000 B, cost 2.0)
+    // Class 2: wide_b(0) (1000 B, cost 2.0)
+    // Class 3 (root, 100 B):
+    //   - option 3: wide_pair(1, 2) cost 1.0 -> total 6.0, peak 1000+1000+100 = 2100 B
+    //   - option 4: narrow_use(4) cost 5.0 -> total 8.0, peak max(100+200, 200+100) = 300 B
+    // Class 4: narrow(0) (200 B, cost 2.0)
+    let mut isl = island(
+        5,
+        &[
+            (0, 1.0, &[]),
+            (1, 2.0, &[0]),
+            (2, 2.0, &[0]),
+            (3, 1.0, &[1, 2]),
+            (3, 5.0, &[4]),
+            (4, 2.0, &[0]),
+        ],
+        &[3],
+    );
+    isl.class_bytes = vec![100.0, 1000.0, 1000.0, 100.0, 200.0];
+
+    let unconstrained =
+        solve_island_with_memory_budget(&isl, MAX_EXACT_NODES, MAX_EXACT_EXPANSIONS, None);
+    assert_eq!(unconstrained.mode, Mode::Exact);
+    assert!(unconstrained.exact);
+    assert!(unconstrained.feasible);
+    assert_eq!(unconstrained.total, 6.0);
+    assert_eq!(unconstrained.selection[3], Some(3));
+    assert_eq!(unconstrained.peak_memory_bytes, 2100.0);
+
+    let bounded =
+        solve_island_with_memory_budget(&isl, MAX_EXACT_NODES, MAX_EXACT_EXPANSIONS, Some(500.0));
+    assert_eq!(bounded.mode, Mode::Exact);
+    assert!(bounded.exact);
+    assert!(bounded.feasible);
+    assert_eq!(bounded.total, 8.0);
+    assert_eq!(bounded.selection[3], Some(4));
+    assert_eq!(bounded.selection[4], Some(5));
+    assert!(bounded.peak_memory_bytes <= 500.0);
+    assert_eq!(
+        peak_live_memory(&isl, &bounded.selection),
+        bounded.peak_memory_bytes
+    );
+}
+
+#[test]
+fn peak_memory_budget_tree_island_flips_when_cheapest_exceeds_budget() {
+    // Pure tree (no shared classes: each leaf has indegree 1):
+    // Class 0: leaf_a (50 B, cost 1.0)
+    // Class 1: big_mid(0) (800 B, cost 1.0)
+    // Class 2: small_mid(4) (100 B, cost 10.0)
+    // Class 3 (root, 50 B):
+    //   - option 3: use_big(1) cost 1.0 -> total 3.0, peak 850 B
+    //   - option 4: use_small(2) cost 1.0 -> total 12.0, peak 150 B
+    // Class 4: leaf_b (50 B, cost 1.0)
+    let mut isl = island(
+        5,
+        &[
+            (0, 1.0, &[]),
+            (1, 1.0, &[0]),
+            (2, 10.0, &[4]),
+            (3, 1.0, &[1]),
+            (3, 1.0, &[2]),
+            (4, 1.0, &[]),
+        ],
+        &[3],
+    );
+    isl.class_bytes = vec![50.0, 800.0, 100.0, 50.0, 50.0];
+
+    let unconstrained =
+        solve_island_with_memory_budget(&isl, MAX_EXACT_NODES, MAX_EXACT_EXPANSIONS, None);
+    assert_eq!(unconstrained.mode, Mode::Tree);
+    assert_eq!(unconstrained.total, 3.0);
+    assert_eq!(unconstrained.selection[3], Some(3));
+
+    let bounded =
+        solve_island_with_memory_budget(&isl, MAX_EXACT_NODES, MAX_EXACT_EXPANSIONS, Some(200.0));
+    assert!(bounded.feasible);
+    assert_eq!(bounded.total, 12.0);
+    assert_eq!(bounded.selection[3], Some(4));
+    assert!(bounded.peak_memory_bytes <= 200.0);
+}
+
+#[test]
+fn peak_memory_budget_declines_deterministically_when_infeasible() {
+    let mut isl = island(2, &[(0, 1.0, &[]), (1, 1.0, &[0])], &[1]);
+    isl.class_bytes = vec![100.0, 100.0];
+
+    let infeasible =
+        solve_island_with_memory_budget(&isl, MAX_EXACT_NODES, MAX_EXACT_EXPANSIONS, Some(50.0));
+    assert!(!infeasible.feasible);
+    assert!(!infeasible.exact);
+    assert_eq!(infeasible.selection, vec![None, None]);
+    assert_eq!(infeasible.peak_memory_bytes, 0.0);
+}
+
+#[test]
+fn peak_memory_budget_does_not_double_count_duplicate_children() {
+    // Class 0: leaf (60 B, cost 1.0)
+    // Class 1 (root, 40 B): mul(0, 0) with duplicate child [0, 0] (cost 1.0)
+    // Distinct live tensors at class 1 = 60 + 40 = 100 B (not 60 + 60 + 40 = 160 B).
+    let mut isl = island(2, &[(0, 1.0, &[]), (1, 1.0, &[0, 0])], &[1]);
+    isl.class_bytes = vec![60.0, 40.0];
+
+    let sol =
+        solve_island_with_memory_budget(&isl, MAX_EXACT_NODES, MAX_EXACT_EXPANSIONS, Some(100.0));
+    assert!(sol.feasible);
+    assert_eq!(sol.selection, vec![Some(0), Some(1)]);
+    assert_eq!(sol.peak_memory_bytes, 100.0);
+}
+
+#[test]
+fn peak_memory_budget_enforces_combined_multi_component_root_liveness() {
+    // Two disconnected components, each with a 60 B root:
+    // Component A: class 0 (60 B) -> root 0
+    // Component B: class 1 (60 B) -> root 1
+    // Individually each is 60 B <= 100 B, but both roots stay live
+    // simultaneously so combined peak is 120 B > 100 B.
+    let mut isl = island(2, &[(0, 1.0, &[]), (1, 1.0, &[])], &[0, 1]);
+    isl.class_bytes = vec![60.0, 60.0];
+
+    let unconstrained =
+        solve_island_with_memory_budget(&isl, MAX_EXACT_NODES, MAX_EXACT_EXPANSIONS, None);
+    assert!(unconstrained.feasible);
+    assert_eq!(unconstrained.peak_memory_bytes, 120.0);
+
+    let infeasible =
+        solve_island_with_memory_budget(&isl, MAX_EXACT_NODES, MAX_EXACT_EXPANSIONS, Some(100.0));
+    assert!(!infeasible.feasible);
+    assert!(!infeasible.exact);
+    assert_eq!(infeasible.selection, vec![None, None]);
+    assert_eq!(infeasible.peak_memory_bytes, 0.0);
+
+    let tight_ok =
+        solve_island_with_memory_budget(&isl, MAX_EXACT_NODES, MAX_EXACT_EXPANSIONS, Some(120.0));
+    assert!(tight_ok.feasible);
+    assert_eq!(tight_ok.peak_memory_bytes, 120.0);
 }

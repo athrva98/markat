@@ -130,6 +130,10 @@ pub struct Island {
     pub nodes: Vec<NodeSpec>,
     /// Dense indices of the e-classes that must be materialised, ascending.
     pub roots: Vec<usize>,
+    /// Optional per-class activation tensor size in bytes (`0.0` when empty or
+    /// unspecified). Used by [`solve_island_with_memory_budget`] and
+    /// [`peak_live_memory`].
+    pub class_bytes: Vec<f64>,
 }
 
 /// Which algorithm produced a [`Solution`].
@@ -177,6 +181,13 @@ pub struct Solution {
     /// Number of branch-and-bound expansions the search used; ``0`` on the
     /// tree and oversize-greedy paths, which never enter the search.
     pub expansions: usize,
+    /// Peak live activation memory (bytes) of the selected DAG under the
+    /// deterministic min-live-delta topological schedule (`0.0` when
+    /// `class_bytes` is empty or no root is materialised).
+    pub peak_memory_bytes: f64,
+    /// Whether the selection satisfies any requested `max_peak_memory_bytes`
+    /// constraint (always `true` when unconstrained).
+    pub feasible: bool,
 }
 
 impl Island {
@@ -189,7 +200,19 @@ impl Island {
             num_classes,
             nodes,
             roots,
+            class_bytes: Vec::new(),
         }
+    }
+
+    /// Attach per-class activation tensor sizes (bytes) to this island.
+    pub fn with_class_bytes(mut self, class_bytes: Vec<f64>) -> Self {
+        self.class_bytes = class_bytes;
+        self
+    }
+
+    #[inline]
+    fn class_size(&self, class: usize) -> f64 {
+        self.class_bytes.get(class).copied().unwrap_or(0.0)
     }
 
     fn nodes_of(&self) -> Vec<Vec<usize>> {
@@ -256,6 +279,121 @@ fn closure_cost(island: &Island, selection: &[Option<usize>]) -> f64 {
         }
         if let Some(node_index) = selection[owner] {
             total += island.nodes[node_index].cost;
+        }
+    }
+    total
+}
+
+/// Peak live activation memory (bytes) of `selection` under a deterministic
+/// min-live-delta topological schedule (MKT-332).
+///
+/// Each materialised class allocates `island.class_size(c)` when executed, and
+/// each child `d` is freed after its last consumer executes (unless `d` is a
+/// requested root, which remains live). Among ready classes, the scheduler
+/// picks the one minimizing `(alloc - freed, class_id)` so intermediates are
+/// retired as early as possible. Returns `0.0` when `class_bytes` is empty or
+/// no root is materialised, and `f64::INFINITY` if `selection` is cyclic.
+pub fn peak_live_memory(island: &Island, selection: &[Option<usize>]) -> f64 {
+    if island.class_bytes.is_empty() {
+        return 0.0;
+    }
+    let visited = closure(island, selection);
+    let materialised_count = visited.iter().filter(|&&v| v).count();
+    if materialised_count == 0 {
+        return 0.0;
+    }
+    let mut is_root = vec![false; island.num_classes];
+    for &root in &island.roots {
+        if root < island.num_classes {
+            is_root[root] = true;
+        }
+    }
+    let mut rem_uses = vec![0usize; island.num_classes];
+    let mut unready_children = vec![0usize; island.num_classes];
+    let mut parents_of: Vec<Vec<usize>> = vec![Vec::new(); island.num_classes];
+    for (owner, &seen) in visited.iter().enumerate() {
+        if !seen {
+            continue;
+        }
+        let Some(node_index) = selection[owner] else {
+            continue;
+        };
+        let children = &island.nodes[node_index].children;
+        unready_children[owner] = children.len();
+        for &child in children {
+            rem_uses[child] += 1;
+            parents_of[child].push(owner);
+        }
+    }
+
+    let mut ready: Vec<usize> = (0..island.num_classes)
+        .filter(|&c| visited[c] && unready_children[c] == 0)
+        .collect();
+    let mut live = 0.0_f64;
+    let mut peak = 0.0_f64;
+    let mut executed = 0usize;
+
+    while !ready.is_empty() {
+        let mut best_pos = 0usize;
+        let mut best_key = (f64::INFINITY, usize::MAX);
+        for (pos, &c) in ready.iter().enumerate() {
+            let alloc = island.class_size(c);
+            let mut freed = 0.0_f64;
+            if let Some(node_index) = selection[c] {
+                for &child in &island.nodes[node_index].children {
+                    if !is_root[child] && rem_uses[child] == 1 {
+                        freed += island.class_size(child);
+                    }
+                }
+            }
+            let key = (alloc - freed, c);
+            if key
+                .0
+                .total_cmp(&best_key.0)
+                .then(key.1.cmp(&best_key.1))
+                .is_lt()
+            {
+                best_key = key;
+                best_pos = pos;
+            }
+        }
+        let c = ready.swap_remove(best_pos);
+        executed += 1;
+        live += island.class_size(c);
+        if live > peak {
+            peak = live;
+        }
+        if let Some(node_index) = selection[c] {
+            for &child in &island.nodes[node_index].children {
+                rem_uses[child] -= 1;
+                if rem_uses[child] == 0 && !is_root[child] {
+                    live = (live - island.class_size(child)).max(0.0);
+                }
+            }
+        }
+        for &parent in &parents_of[c] {
+            unready_children[parent] -= 1;
+            if unready_children[parent] == 0 {
+                ready.push(parent);
+            }
+        }
+    }
+
+    if executed != materialised_count {
+        return f64::INFINITY;
+    }
+    peak
+}
+
+/// Instantaneous live activation bytes required when `node_index` executes:
+/// its own output plus all distinct child tensors.
+#[inline]
+fn instant_live_bytes(island: &Island, owner: usize, node_index: usize) -> f64 {
+    let mut total = island.class_size(owner);
+    let children = &island.nodes[node_index].children;
+    for (idx, &child) in children.iter().enumerate() {
+        if child != owner && !children[..idx].contains(&child) {
+            total += island.class_size(child);
         }
     }
     total
@@ -358,7 +496,8 @@ fn greedy(
     island: &Island,
     nodes_of: &[Vec<usize>],
     tree_selection: &[Option<usize>],
-) -> (Vec<Option<usize>>, f64) {
+    max_peak_memory_bytes: Option<f64>,
+) -> (Vec<Option<usize>>, f64, bool) {
     let min_cost = island.min_node_cost(nodes_of);
     let mut indegree = vec![0usize; island.num_classes];
     for node in &island.nodes {
@@ -366,8 +505,23 @@ fn greedy(
             indegree[child] += 1;
         }
     }
-    let mut best_selection: Vec<Option<usize>> = tree_selection.to_vec();
-    let mut best_total = closure_cost(island, &best_selection);
+    let fits_budget = |sel: &[Option<usize>]| -> bool {
+        match max_peak_memory_bytes {
+            None => true,
+            Some(budget) => peak_live_memory(island, sel) <= budget,
+        }
+    };
+    let mut best_feasible = fits_budget(tree_selection);
+    let mut best_selection: Vec<Option<usize>> = if best_feasible {
+        tree_selection.to_vec()
+    } else {
+        vec![None; island.num_classes]
+    };
+    let mut best_total = if best_feasible {
+        closure_cost(island, &best_selection)
+    } else {
+        f64::INFINITY
+    };
 
     let choose = |free: &[bool]| -> Vec<Option<usize>> {
         let mut selection: Vec<Option<usize>> = vec![None; island.num_classes];
@@ -414,11 +568,12 @@ fn greedy(
     }
     for round in 0..2 {
         let candidate = choose(&free);
-        if is_acyclic(island, &candidate) {
+        if is_acyclic(island, &candidate) && fits_budget(&candidate) {
             let total = closure_cost(island, &candidate);
-            if total < best_total - TIE_EPS {
+            if !best_feasible || total < best_total - TIE_EPS {
                 best_selection = candidate;
                 best_total = total;
+                best_feasible = true;
             }
         }
         match round {
@@ -431,7 +586,45 @@ fn greedy(
             _ => break,
         }
     }
-    (best_selection, best_total)
+
+    // When a peak-memory budget is active and cost-greedy rounds did not fit,
+    // try a deterministic minimum-instant-live selection so oversize islands or
+    // tight expansion caps can still find a feasible schedule.
+    if max_peak_memory_bytes.is_some() && !best_feasible {
+        let mut selection: Vec<Option<usize>> = vec![None; island.num_classes];
+        for owner in 0..island.num_classes {
+            let mut best_key: Option<(f64, f64, usize)> = None;
+            let mut best_node: Option<usize> = None;
+            for &node_index in &nodes_of[owner] {
+                let key = (
+                    instant_live_bytes(island, owner, node_index),
+                    island.nodes[node_index].cost,
+                    node_index,
+                );
+                let replace = match best_key {
+                    None => true,
+                    Some(current) => key
+                        .0
+                        .total_cmp(&current.0)
+                        .then(key.1.total_cmp(&current.1))
+                        .then(key.2.cmp(&current.2))
+                        .is_lt(),
+                };
+                if replace {
+                    best_key = Some(key);
+                    best_node = Some(node_index);
+                }
+            }
+            selection[owner] = best_node;
+        }
+        if is_acyclic(island, &selection) && fits_budget(&selection) {
+            best_total = closure_cost(island, &selection);
+            best_selection = selection;
+            best_feasible = true;
+        }
+    }
+
+    (best_selection, best_total, best_feasible)
 }
 
 /// Drop classes no root's selection reaches.
@@ -607,6 +800,8 @@ struct Search<'a> {
     root_bound: f64,
     visit_stamp: Vec<u32>,
     stamp: u32,
+    max_peak_memory_bytes: Option<f64>,
+    min_instant_live: Vec<f64>,
 }
 
 impl<'a> Search<'a> {
@@ -616,6 +811,7 @@ impl<'a> Search<'a> {
         incumbent: &[Option<usize>],
         incumbent_total: f64,
         max_expansions: usize,
+        max_peak_memory_bytes: Option<f64>,
     ) -> Self {
         let node_cost: Vec<f64> = island.nodes.iter().map(|node| node.cost).collect();
         let mut min_cost = island.min_node_cost(nodes_of);
@@ -703,6 +899,20 @@ impl<'a> Search<'a> {
             }
         }
 
+        let mut min_instant_live = vec![0.0_f64; island.num_classes];
+        if max_peak_memory_bytes.is_some() {
+            for owner in 0..island.num_classes {
+                let mut best_inst = f64::INFINITY;
+                for &n in &options[owner] {
+                    let inst = instant_live_bytes(island, owner, n);
+                    if inst < best_inst {
+                        best_inst = inst;
+                    }
+                }
+                min_instant_live[owner] = best_inst;
+            }
+        }
+
         Self {
             island,
             options,
@@ -727,6 +937,8 @@ impl<'a> Search<'a> {
             root_bound: 0.0,
             visit_stamp: vec![0; island.num_classes],
             stamp: 0,
+            max_peak_memory_bytes,
+            min_instant_live,
         }
     }
 
@@ -1117,6 +1329,11 @@ impl<'a> Search<'a> {
             return;
         }
         if self.undecided == 0 {
+            if let Some(budget) = self.max_peak_memory_bytes {
+                if peak_live_memory(self.island, &self.selection) > budget {
+                    return;
+                }
+            }
             self.best_total = self.cost;
             self.best_selection = self.selection.clone();
             return;
@@ -1139,6 +1356,11 @@ impl<'a> Search<'a> {
             return;
         };
         for node_index in self.ordered(owner, &eff_cost) {
+            if let Some(budget) = self.max_peak_memory_bytes {
+                if instant_live_bytes(self.island, owner, node_index) > budget {
+                    continue;
+                }
+            }
             let children = self.island.nodes[node_index].children.clone();
             if children.iter().any(|&child| self.reaches(child, owner)) {
                 continue;
@@ -1153,7 +1375,15 @@ impl<'a> Search<'a> {
                     self.require_with_must(child, &mut newly_required);
                 }
             }
-            self.search();
+            let mem_pruned = match self.max_peak_memory_bytes {
+                Some(budget) => newly_required
+                    .iter()
+                    .any(|&m| self.min_instant_live[m] > budget),
+                None => false,
+            };
+            if !mem_pruned {
+                self.search();
+            }
             for &child in &newly_required {
                 self.required[child] = false;
                 self.frontier_lower -= self.min_cost[child];
@@ -1177,7 +1407,26 @@ impl<'a> Search<'a> {
 /// relaxation. Exposed explicitly so tests can exercise the fallback
 /// deterministically on a host of any speed.
 pub fn solve_island(island: &Island, max_exact_nodes: usize, max_expansions: usize) -> Solution {
-    solve_island_components(island, max_exact_nodes, max_expansions)
+    solve_island_with_memory_budget(island, max_exact_nodes, max_expansions, None)
+}
+
+/// Solve one island with an optional peak live activation memory constraint
+/// (MKT-332). When `max_peak_memory_bytes` is `None`, behavior is identical to
+/// [`solve_island`]. When `Some(budget)` is given, selections exceeding
+/// `budget` are rejected; if no feasible schedule fits, returns an empty
+/// selection with `feasible = false` and `exact = false`.
+pub fn solve_island_with_memory_budget(
+    island: &Island,
+    max_exact_nodes: usize,
+    max_expansions: usize,
+    max_peak_memory_bytes: Option<f64>,
+) -> Solution {
+    solve_island_components(
+        island,
+        max_exact_nodes,
+        max_expansions,
+        max_peak_memory_bytes,
+    )
 }
 
 /// Independent decision components, ordered by their smallest class index.
@@ -1263,13 +1512,22 @@ fn sub_island(island: &Island, classes: &[usize]) -> (Island, Vec<usize>) {
         .filter(|&&root| local[root] != usize::MAX)
         .map(|&root| local[root])
         .collect();
-    (Island::new(classes.len(), nodes, roots), origin)
+    let class_bytes = if island.class_bytes.is_empty() {
+        Vec::new()
+    } else {
+        classes.iter().map(|&c| island.class_size(c)).collect()
+    };
+    (
+        Island::new(classes.len(), nodes, roots).with_class_bytes(class_bytes),
+        origin,
+    )
 }
 
 fn solve_island_components(
     island: &Island,
     max_exact_nodes: usize,
     max_expansions: usize,
+    max_peak_memory_bytes: Option<f64>,
 ) -> Solution {
     if island.nodes.is_empty() {
         return Solution {
@@ -1280,11 +1538,18 @@ fn solve_island_components(
             bound: 0.0,
             greedy_total: 0.0,
             expansions: 0,
+            peak_memory_bytes: 0.0,
+            feasible: true,
         };
     }
     let groups = components(island);
     if groups.len() <= 1 {
-        return solve_single(island, max_exact_nodes, max_expansions);
+        return solve_single(
+            island,
+            max_exact_nodes,
+            max_expansions,
+            max_peak_memory_bytes,
+        );
     }
     let mut combined: Vec<Option<usize>> = vec![None; island.num_classes];
     let mut mode = Mode::Tree;
@@ -1293,6 +1558,7 @@ fn solve_island_components(
     let mut bound = 0.0;
     let mut greedy_total = 0.0;
     let mut expansions = 0usize;
+    let mut feasible = true;
     for classes in &groups {
         let (sub, origin) = sub_island(island, classes);
         if sub.roots.is_empty() {
@@ -1301,7 +1567,13 @@ fn solve_island_components(
             // the reported mode; the Python reference does the same.
             continue;
         }
-        let solution = solve_single(&sub, max_exact_nodes, max_expansions);
+        let solution = solve_single(&sub, max_exact_nodes, max_expansions, max_peak_memory_bytes);
+        if !solution.feasible {
+            feasible = false;
+            exact = false;
+            expansions += solution.expansions;
+            continue;
+        }
         for (local_owner, node_index) in solution.selection.iter().enumerate() {
             combined[classes[local_owner]] = node_index.map(|index| origin[index]);
         }
@@ -1316,6 +1588,30 @@ fn solve_island_components(
             _ => {}
         }
     }
+    let peak_memory_bytes =
+        if feasible && (max_peak_memory_bytes.is_some() || !island.class_bytes.is_empty()) {
+            peak_live_memory(island, &combined)
+        } else {
+            0.0
+        };
+    if let Some(budget) = max_peak_memory_bytes {
+        if peak_memory_bytes > budget {
+            feasible = false;
+        }
+    }
+    if !feasible {
+        return Solution {
+            selection: vec![None; island.num_classes],
+            mode: Mode::Greedy,
+            exact: false,
+            total: 0.0,
+            bound: 0.0,
+            greedy_total: 0.0,
+            expansions,
+            peak_memory_bytes: 0.0,
+            feasible: false,
+        };
+    }
     Solution {
         selection: combined,
         mode,
@@ -1324,10 +1620,17 @@ fn solve_island_components(
         bound,
         greedy_total,
         expansions,
+        peak_memory_bytes,
+        feasible,
     }
 }
 
-fn solve_single(island: &Island, max_exact_nodes: usize, max_expansions: usize) -> Solution {
+fn solve_single(
+    island: &Island,
+    max_exact_nodes: usize,
+    max_expansions: usize,
+    max_peak_memory_bytes: Option<f64>,
+) -> Solution {
     if island.nodes.is_empty() {
         return Solution {
             selection: vec![None; island.num_classes],
@@ -1337,11 +1640,14 @@ fn solve_single(island: &Island, max_exact_nodes: usize, max_expansions: usize) 
             bound: 0.0,
             greedy_total: 0.0,
             expansions: 0,
+            peak_memory_bytes: 0.0,
+            feasible: true,
         };
     }
     let nodes_of = island.nodes_of();
     let (tree_selection, _) = tree_extract(island);
-    let (greedy_selection, greedy_total) = greedy(island, &nodes_of, &tree_selection);
+    let (greedy_selection, greedy_total, greedy_feasible) =
+        greedy(island, &nodes_of, &tree_selection, max_peak_memory_bytes);
     let tree_total = closure_cost(island, &tree_selection);
     let min_cost = island.min_node_cost(&nodes_of);
 
@@ -1360,7 +1666,16 @@ fn solve_single(island: &Island, max_exact_nodes: usize, max_expansions: usize) 
         .iter()
         .any(|&root| indegree.get(root).copied().unwrap_or(0) > 0);
     let shared = indegree.iter().any(|&count| count > 1) || root_consumed;
-    if !shared {
+    let tree_peak = if max_peak_memory_bytes.is_some() || !island.class_bytes.is_empty() {
+        peak_live_memory(island, &tree_selection)
+    } else {
+        0.0
+    };
+    let tree_fits = match max_peak_memory_bytes {
+        None => true,
+        Some(budget) => tree_peak <= budget,
+    };
+    if !shared && tree_fits {
         return Solution {
             selection: project(island, &tree_selection),
             mode: Mode::Tree,
@@ -1369,6 +1684,8 @@ fn solve_single(island: &Island, max_exact_nodes: usize, max_expansions: usize) 
             bound: tree_total,
             greedy_total: tree_total,
             expansions: 0,
+            peak_memory_bytes: tree_peak,
+            feasible: true,
         };
     }
     if island.nodes.len() > max_exact_nodes {
@@ -1382,20 +1699,52 @@ fn solve_single(island: &Island, max_exact_nodes: usize, max_expansions: usize) 
             .iter()
             .map(|&root| min_cost.get(root).copied().unwrap_or(f64::INFINITY))
             .sum();
+        if !greedy_feasible {
+            return Solution {
+                selection: vec![None; island.num_classes],
+                mode: Mode::Greedy,
+                exact: false,
+                total: 0.0,
+                bound: root_bound,
+                greedy_total: 0.0,
+                expansions: 0,
+                peak_memory_bytes: 0.0,
+                feasible: false,
+            };
+        }
+        let sel = project(island, &greedy_selection);
+        let peak = peak_live_memory(island, &sel);
         return Solution {
-            selection: project(island, &greedy_selection),
+            selection: sel,
             mode: Mode::Greedy,
             exact: false,
             total: greedy_total,
             bound: root_bound,
             greedy_total,
             expansions: 0,
+            peak_memory_bytes: peak,
+            feasible: true,
         };
     }
-    let (incumbent, incumbent_total) = if greedy_total < tree_total - TIE_EPS {
-        (greedy_selection, greedy_total)
+    let (incumbent, incumbent_total) = if max_peak_memory_bytes.is_none() {
+        if greedy_total < tree_total - TIE_EPS {
+            (greedy_selection, greedy_total)
+        } else {
+            (tree_selection, tree_total)
+        }
     } else {
-        (tree_selection, tree_total)
+        match (greedy_feasible, tree_fits) {
+            (true, true) => {
+                if greedy_total < tree_total - TIE_EPS {
+                    (greedy_selection, greedy_total)
+                } else {
+                    (tree_selection, tree_total)
+                }
+            }
+            (true, false) => (greedy_selection, greedy_total),
+            (false, true) => (tree_selection, tree_total),
+            (false, false) => (vec![None; island.num_classes], f64::INFINITY),
+        }
     };
     let mut search = Search::new(
         island,
@@ -1403,24 +1752,67 @@ fn solve_single(island: &Island, max_exact_nodes: usize, max_expansions: usize) 
         &incumbent,
         incumbent_total,
         max_expansions,
+        max_peak_memory_bytes,
     );
     let mut initial_required: Vec<usize> = Vec::new();
+    let mut init_mem_pruned = false;
     for &root in &island.roots {
         search.require_with_must(root, &mut initial_required);
     }
-    search.search();
+    if let Some(budget) = max_peak_memory_bytes {
+        if initial_required
+            .iter()
+            .any(|&m| search.min_instant_live[m] > budget)
+        {
+            init_mem_pruned = true;
+        }
+    }
+    if !init_mem_pruned {
+        search.search();
+    }
     if search.timed_out {
+        if !incumbent_total.is_finite() {
+            return Solution {
+                selection: vec![None; island.num_classes],
+                mode: Mode::Greedy,
+                exact: false,
+                total: 0.0,
+                bound: search.root_bound,
+                greedy_total: 0.0,
+                expansions: search.expansions,
+                peak_memory_bytes: 0.0,
+                feasible: false,
+            };
+        }
+        let sel = project(island, &incumbent);
+        let peak = peak_live_memory(island, &sel);
         return Solution {
-            selection: project(island, &incumbent),
+            selection: sel,
             mode: Mode::Greedy,
             exact: false,
             total: incumbent_total,
             bound: search.root_bound,
             greedy_total,
             expansions: search.expansions,
+            peak_memory_bytes: peak,
+            feasible: true,
+        };
+    }
+    if !search.best_total.is_finite() {
+        return Solution {
+            selection: vec![None; island.num_classes],
+            mode: Mode::Greedy,
+            exact: false,
+            total: 0.0,
+            bound: search.root_bound,
+            greedy_total: 0.0,
+            expansions: search.expansions,
+            peak_memory_bytes: 0.0,
+            feasible: false,
         };
     }
     let selection = project(island, &search.best_selection);
+    let peak = peak_live_memory(island, &selection);
     Solution {
         selection,
         mode: Mode::Exact,
@@ -1429,6 +1821,8 @@ fn solve_single(island: &Island, max_exact_nodes: usize, max_expansions: usize) 
         bound: search.root_bound,
         greedy_total,
         expansions: search.expansions,
+        peak_memory_bytes: peak,
+        feasible: true,
     }
 }
 
@@ -1473,7 +1867,7 @@ mod tests {
             vec![0, 1],
         );
         let nodes_of = island.nodes_of();
-        let mut search = Search::new(&island, &nodes_of, &[None; 2], 0.0, 1000);
+        let mut search = Search::new(&island, &nodes_of, &[None; 2], 0.0, 1000, None);
         assert!(search.require(0));
         assert!(search.require(1));
         let eff_cost = search.min_cost.clone();

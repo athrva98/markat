@@ -37,7 +37,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
-from typing import Any, Callable, Protocol, Sequence
+from typing import Any, Callable, Mapping, Protocol, Sequence
 
 from markat.egraph.core import ENode
 
@@ -128,6 +128,10 @@ class Solution:
     # Lagrangian bound alone closed the island (the relaxation was integral);
     # larger counts mean the search branched before proving optimality.
     expansions: int = 0
+    # Peak live activation memory (bytes) of the selected DAG (MKT-332).
+    peak_memory_bytes: float = 0.0
+    # Whether the selection satisfies any requested ``max_peak_memory_bytes``.
+    feasible: bool = True
 
 
 CostFn = Callable[[ENode, Any], float]
@@ -442,7 +446,43 @@ def annotation(
     return entries
 
 
-def _rust_solver(island: Island, max_exact_nodes: int, max_expansions: int) -> Solution:
+def class_activation_bytes(
+    graph: _GraphLike,
+    class_ids: Sequence[int],
+    bindings: Mapping[str, int] | None = None,
+) -> list[float]:
+    """Compute per-class dynamic activation bytes for ``class_ids`` (MKT-332).
+
+    Constant classes (``meta.is_const``) and classes without a concrete/bound
+    shape contribute ``0.0`` bytes; all other classes contribute
+    ``numel(shape, bindings) * dtype_bytes(dtype)``.
+    """
+    from markat.cost_model import _dtype_bytes, _numel_from_shape
+
+    resolved = {str(name): int(value) for name, value in (bindings or {}).items()}
+    sizes: list[float] = []
+    for cid in class_ids:
+        entry = graph.classes.get(cid)
+        if entry is None:
+            sizes.append(0.0)
+            continue
+        meta = entry.meta
+        if getattr(meta, "is_const", False) or meta.shape is None:
+            sizes.append(0.0)
+            continue
+        numel = _numel_from_shape(meta.shape, bindings=resolved)
+        sizes.append(float(numel * _dtype_bytes(meta.dtype)))
+    return sizes
+
+
+def _rust_solver(
+    island: Island,
+    max_exact_nodes: int,
+    max_expansions: int,
+    *,
+    class_bytes: Sequence[float] | None = None,
+    max_peak_memory_bytes: float | None = None,
+) -> Solution:
     """Solve ``island`` with the native single-payment solver.
 
     This is the only solver behind :func:`extract_best` when no explicit
@@ -461,6 +501,34 @@ def _rust_solver(island: Island, max_exact_nodes: int, max_expansions: int) -> S
             "markat._egraph_rs is not installed; build it with "
             "`maturin develop --release` to use the e-graph engine"
         )
+    if max_peak_memory_bytes is None:
+        (
+            selection,
+            mode,
+            exact,
+            total,
+            bound,
+            greedy_total,
+            expansions,
+        ) = module.extract_dag(
+            island.num_classes,
+            [node.owner for node in island.nodes],
+            [node.cost for node in island.nodes],
+            [list(node.children) for node in island.nodes],
+            [list(node.refs) for node in island.nodes],
+            list(island.roots),
+            max_exact_nodes,
+            max_expansions,
+        )
+        return Solution(
+            tuple(selection),
+            mode,
+            bool(exact),
+            float(total),
+            float(bound),
+            float(greedy_total),
+            int(expansions),
+        )
     (
         selection,
         mode,
@@ -469,7 +537,9 @@ def _rust_solver(island: Island, max_exact_nodes: int, max_expansions: int) -> S
         bound,
         greedy_total,
         expansions,
-    ) = module.extract_dag(
+        peak_memory_bytes,
+        feasible,
+    ) = module.extract_dag_bounded(
         island.num_classes,
         [node.owner for node in island.nodes],
         [node.cost for node in island.nodes],
@@ -478,6 +548,8 @@ def _rust_solver(island: Island, max_exact_nodes: int, max_expansions: int) -> S
         list(island.roots),
         max_exact_nodes,
         max_expansions,
+        list(class_bytes) if class_bytes is not None else None,
+        float(max_peak_memory_bytes),
     )
     return Solution(
         tuple(selection),
@@ -487,6 +559,36 @@ def _rust_solver(island: Island, max_exact_nodes: int, max_expansions: int) -> S
         float(bound),
         float(greedy_total),
         int(expansions),
+        float(peak_memory_bytes),
+        bool(feasible),
+    )
+
+
+def _solve_island(
+    graph: _GraphLike,
+    island: Island,
+    solver: Solver | None,
+    max_exact_nodes: int,
+    max_expansions: int,
+    max_peak_memory_bytes: float | None,
+    class_bytes: Sequence[float] | None,
+    bindings: Mapping[str, int] | None,
+) -> Solution:
+    if solver is not None:
+        return solver(island, max_exact_nodes, max_expansions)
+    if max_peak_memory_bytes is None:
+        return _rust_solver(island, max_exact_nodes, max_expansions)
+    resolved_bytes = (
+        list(class_bytes)
+        if class_bytes is not None
+        else class_activation_bytes(graph, island.class_ids, bindings=bindings)
+    )
+    return _rust_solver(
+        island,
+        max_exact_nodes,
+        max_expansions,
+        class_bytes=resolved_bytes,
+        max_peak_memory_bytes=max_peak_memory_bytes,
     )
 
 
@@ -499,6 +601,9 @@ def extract_best(
     max_exact_nodes: int = MAX_EXACT_NODES,
     max_expansions: int = MAX_EXACT_EXPANSIONS,
     pricing: Callable[[list[ENode]], Sequence[float] | None] | None = None,
+    max_peak_memory_bytes: float | None = None,
+    class_bytes: Sequence[float] | None = None,
+    bindings: Mapping[str, int] | None = None,
 ) -> dict[int, tuple[float, ENode]]:
     """Extract the minimum-cost acyclic DAG for ``roots`` (see module docstring).
 
@@ -506,13 +611,23 @@ def extract_best(
     native Rust solver; an empty island (no candidate e-nodes) returns
     ``{}`` without invoking any solver. ``pricing`` optionally supplies
     batch node costs (see :func:`build_island`); ``None`` prices per node
-    through ``node_cost_fn``.
+    through ``node_cost_fn``. When ``max_peak_memory_bytes`` is provided,
+    extractions exceeding the peak live activation memory budget are
+    rejected (returning ``{}`` if no schedule fits).
     """
     island = build_island(graph, node_cost_fn, roots, pricing=pricing)
     if not island.nodes:
         return {}
-    engine = _rust_solver if solver is None else solver
-    solution = engine(island, max_exact_nodes, max_expansions)
+    solution = _solve_island(
+        graph,
+        island,
+        solver,
+        max_exact_nodes,
+        max_expansions,
+        max_peak_memory_bytes,
+        class_bytes,
+        bindings,
+    )
     return annotation(island, solution.selection)
 
 
@@ -525,6 +640,9 @@ def extract_best_with_stats(
     max_exact_nodes: int = MAX_EXACT_NODES,
     max_expansions: int = MAX_EXACT_EXPANSIONS,
     pricing: Callable[[list[ENode]], Sequence[float] | None] | None = None,
+    max_peak_memory_bytes: float | None = None,
+    class_bytes: Sequence[float] | None = None,
+    bindings: Mapping[str, int] | None = None,
 ) -> tuple[dict[int, tuple[float, ENode]], Solution]:
     """Like :func:`extract_best`, also returning the solver's provenance.
 
@@ -535,8 +653,16 @@ def extract_best_with_stats(
     island = build_island(graph, node_cost_fn, roots, pricing=pricing)
     if not island.nodes:
         return {}, Solution((), "tree", True, 0.0, 0.0, 0.0)
-    engine = _rust_solver if solver is None else solver
-    solution = engine(island, max_exact_nodes, max_expansions)
+    solution = _solve_island(
+        graph,
+        island,
+        solver,
+        max_exact_nodes,
+        max_expansions,
+        max_peak_memory_bytes,
+        class_bytes,
+        bindings,
+    )
     return annotation(island, solution.selection), solution
 
 
