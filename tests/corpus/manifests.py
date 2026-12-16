@@ -1325,6 +1325,7 @@ MANIFESTS: dict[str, Manifest] = {
         "arch07_dit_adaln_zero",
         "robotics",
         rule_multiset={
+            "affine_folding:linear_bias_offset_fold": 2,
             "algebraic_egraph:layout_canonical_permute": 1,
             "algebraic_egraph:layout_canonical_transpose": 1,
             "algebraic_egraph:layout_canonical_unsqueeze": 1,
@@ -1339,8 +1340,8 @@ MANIFESTS: dict[str, Manifest] = {
             "layout_canonical_transpose": 1,
             "layout_canonical_unsqueeze": 1,
         },
-        node_delta=-6,
-        flops_delta=0.0,
+        node_delta=-8,
+        flops_delta=-64.0,
         param_byte_delta=0.0,
     ),
     "arch08_qwen25_gqa_bias": _manifest(
@@ -1911,12 +1912,13 @@ MANIFESTS: dict[str, Manifest] = {
         "arch51_diffusion_policy_cnn",
         "robotics",
         rule_multiset={
+            "affine_folding:linear_bias_offset_fold": 1,
             "algebraic_egraph:layout_canonical_unsqueeze": 1,
             "canonicalize:chunk_to_split": 1,
         },
         egraph_rule_multiset={"layout_canonical_unsqueeze": 1},
-        node_delta=-1,
-        flops_delta=0.0,
+        node_delta=-2,
+        flops_delta=-16.0,
         param_byte_delta=0.0,
     ),
     "arch52_diffusion_policy_xfmr": _manifest(
