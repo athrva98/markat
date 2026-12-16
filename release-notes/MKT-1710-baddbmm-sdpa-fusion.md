@@ -1,0 +1,1 @@
+- **Structural Attention (MKT-1710, #546):** Recognize and lower decomposed `baddbmm -> softmax -> bmm/matmul` and manual `((q @ k_t) * scale [+ bias]) -> softmax -> @ v` attention patterns (3D and 4D) into `F.scaled_dot_product_attention` with `head_dim ** -0.5` scale, dtype, rank, and mask safety guards.
