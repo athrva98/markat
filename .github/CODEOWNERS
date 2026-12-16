@@ -1,0 +1,14 @@
+# Governance, CI, build/coverage config, and policy enforcement files require
+# explicit approval from the repository maintainer. Normal code PRs outside
+# these paths do not require human approval once all mechanical CI gates pass.
+
+/AGENTS.md                      @athrva98
+/.github/                       @athrva98
+/scripts/policy_check.py        @athrva98
+/scripts/governance_guard.py    @athrva98
+/scripts/preflight.py           @athrva98
+/scripts/gpu_scope.py           @athrva98
+/scripts/parse_gpu_proof.py     @athrva98
+/pyproject.toml                 @athrva98
+/crates/*/Cargo.toml            @athrva98
+/coverage_baseline.json         @athrva98

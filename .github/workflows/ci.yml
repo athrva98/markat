@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, edited, ready_for_review]
   workflow_dispatch:
 
 env:
@@ -481,6 +482,13 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Check out base ref for trusted policy checker
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.base_ref }}
+          path: .base-check
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -501,7 +509,17 @@ jobs:
           cat ci-changed-files.txt
           python scripts/ci_scope.py --files ci-changed-files.txt >> "$GITHUB_OUTPUT"
 
-      - name: Check repository policy
+      - name: Check repository policy (trusted base-ref script on PRs)
+        shell: bash
         env:
+          EVENT_NAME: ${{ github.event_name }}
           BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || 'HEAD^' }}
-        run: python scripts/policy_check.py --base-ref "$BASE_REF"
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            cp .base-check/scripts/policy_check.py scripts/.policy_check_trusted.py
+            trap 'rm -f scripts/.policy_check_trusted.py' EXIT
+            python scripts/.policy_check_trusted.py --base-ref "$BASE_REF"
+          else
+            python scripts/policy_check.py --base-ref "$BASE_REF"
+          fi
