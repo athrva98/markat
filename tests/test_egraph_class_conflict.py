@@ -735,6 +735,7 @@ def test_tensor_scalar_val_preserves_int_and_declines_bool() -> None:
     t_flt = torch.tensor(4.0, dtype=torch.float32)
     t_bool = torch.tensor(True, dtype=torch.bool)
     t_vec = torch.tensor([1, 2], dtype=torch.int64)
+    t_complex = torch.tensor(1 + 2j, dtype=torch.complex64)
 
     v_int = pass_runner._tensor_scalar_val(t_int)
     v_flt = pass_runner._tensor_scalar_val(t_flt)
@@ -742,6 +743,7 @@ def test_tensor_scalar_val_preserves_int_and_declines_bool() -> None:
     assert v_flt == 4.0 and type(v_flt) is float
     assert pass_runner._tensor_scalar_val(t_bool) is None
     assert pass_runner._tensor_scalar_val(t_vec) is None
+    assert pass_runner._tensor_scalar_val(t_complex) is None
 
 
 def test_fallback_get_attr_const_uses_tensor_scalar_val() -> None:
@@ -796,3 +798,19 @@ def test_bridge_preserves_int64_scalar_provenance_and_poisons_float_merge(
     )
     eg.merge(i5, f5)
     assert _meta_of(eg, i5).dtype_conflict
+
+    # Untyped scalar e-node (dtype=None) still recovers int provenance from
+    # raw_nodes, while an untyped non-scalar leaf keeps float.
+    untyped_int = eg.add(
+        ENode("scalar", (), (3,)),
+        ClassMeta(shape=(), dtype=None, is_const=True, scalar_val=3),
+    )
+    untyped_flt = eg.add(
+        ENode("leaf", (), ("u_flt",)),
+        ClassMeta(shape=(), dtype=None, is_const=True, scalar_val=3.0),
+    )
+    eg._sync_from_rust()
+    assert _meta_of(eg, untyped_int).scalar_val == 3
+    assert type(_meta_of(eg, untyped_int).scalar_val) is int
+    assert _meta_of(eg, untyped_flt).scalar_val == 3.0
+    assert type(_meta_of(eg, untyped_flt).scalar_val) is float
