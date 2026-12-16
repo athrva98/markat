@@ -189,9 +189,9 @@ class _Arch19MambaSSM(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         h = self.norm(x)
         x_b, z = self.in_proj(h).chunk(2, dim=-1)
-        x_c = F.silu(self.conv1d(x_b.transpose(1, 2))[:, :, : x.shape[1]].transpose(1, 2))
+        x_c = F.silu(self.conv1d(x_b.transpose(1, 2))[:, :, :4].transpose(1, 2))
         dt = F.softplus(self.dt_proj(x_c))
-        state = torch.zeros_like(x_c[:, 0])
+        state = torch.zeros((1, 16), dtype=x_c.dtype, device=x_c.device)
         outs = []
         for t in range(4):
             state = torch.exp(-dt[:, t]) * state + x_c[:, t]
