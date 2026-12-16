@@ -288,6 +288,11 @@ class _ClassView:
         self.nodes = nodes
 
 
+_INTEGRAL_DTYPES = frozenset(
+    {"int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64"}
+)
+
+
 class EGraphEngine:
     """Adapter exposing the reference ``EGraph`` surface over ``RustEGraph``.
 
@@ -368,6 +373,27 @@ class EGraphEngine:
                 ) = entry[5:]
                 interval_lo = None
                 interval_hi = None
+            dtype_short = None if dtype_tag is None else str(dtype_tag).removeprefix("torch.")
+            if (
+                scalar_val is not None
+                and isinstance(scalar_val, float)
+                and scalar_val.is_integer()
+                and (
+                    dtype_short in _INTEGRAL_DTYPES
+                    or (
+                        dtype_short is None
+                        and any(
+                            op == "scalar"
+                            and not args
+                            and attrs
+                            and isinstance(attrs[0], int)
+                            and not isinstance(attrs[0], bool)
+                            for op, args, attrs in raw_nodes
+                        )
+                    )
+                )
+            ):
+                scalar_val = int(scalar_val)
             meta = ClassMeta(
                 shape=self._shape_from_tags(shape),
                 dtype=None if dtype_tag is None else self._dtypes.get(dtype_tag, dtype_tag),

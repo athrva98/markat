@@ -999,3 +999,138 @@ fn interval_lattice_join_neg_derived_and_reassoc_guards() {
     );
     assert!(fired_dec.is_empty());
 }
+
+#[test]
+fn scalar_const_lattice_preserves_int_provenance_and_guards_conflicts() {
+    // 1. ClassMeta::dtype_conflict and scalar_val conflict drop.
+    let mut m_two = scalar_meta(2.0, "torch.float32");
+    assert!(!m_two.dtype_conflict());
+    let m_three = scalar_meta(3.0, "torch.float32");
+    m_two.merge_from(&m_three);
+    assert_eq!(m_two.scalar_val, None);
+
+    let mut m_pos_zero = scalar_meta(0.0, "torch.float32");
+    let m_neg_zero = scalar_meta(-0.0, "torch.float32");
+    m_pos_zero.merge_from(&m_neg_zero);
+    assert_eq!(m_pos_zero.scalar_val, None);
+
+    // 2. Eager folding on signed int64 scalars emits Attr::Int (no float-stamping).
+    let mut eg = EGraph::new();
+    let i_four = eg.add_eager(
+        ENode::new("scalar", Vec::new(), vec![Attr::Int(4)]),
+        Some(scalar_meta(4.0, "torch.int64")),
+    );
+    let i_three = eg.add_eager(
+        ENode::new("scalar", Vec::new(), vec![Attr::Int(3)]),
+        Some(scalar_meta(3.0, "torch.int64")),
+    );
+    let neg_four = eg.add_eager(
+        ENode::new("neg", vec![i_four], Vec::new()),
+        Some(tensor_meta(Vec::new(), "torch.int64", true)),
+    );
+    assert_eq!(
+        eg.class(neg_four)
+            .expect("neg_four")
+            .nodes
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>(),
+        vec![ENode::new("scalar", Vec::new(), vec![Attr::Int(-4)])]
+    );
+    assert_eq!(eg.meta(neg_four).dtype.as_deref(), Some("torch.int64"));
+
+    let sum_i = eg.add_eager(
+        ENode::new("add", vec![i_four, i_three], Vec::new()),
+        Some(tensor_meta(Vec::new(), "torch.int64", true)),
+    );
+    assert_eq!(
+        eg.class(sum_i)
+            .expect("sum_i")
+            .nodes
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>(),
+        vec![ENode::new("scalar", Vec::new(), vec![Attr::Int(7)])]
+    );
+    assert_eq!(eg.meta(sum_i).dtype.as_deref(), Some("torch.int64"));
+
+    // 3. Weak Attr::Int scalars (dtype: None) also fold to Attr::Int.
+    let w_two = eg.add_eager(
+        ENode::new("scalar", Vec::new(), vec![Attr::Int(2)]),
+        Some(ClassMeta {
+            shape: Some(Vec::new()),
+            dtype: None,
+            is_const: true,
+            scalar_val: Some(2.0),
+            const_bounds: None,
+            conflict: None,
+        }),
+    );
+    let w_five = eg.add_eager(
+        ENode::new("scalar", Vec::new(), vec![Attr::Int(5)]),
+        Some(ClassMeta {
+            shape: Some(Vec::new()),
+            dtype: None,
+            is_const: true,
+            scalar_val: Some(5.0),
+            const_bounds: None,
+            conflict: None,
+        }),
+    );
+    let w_mul = eg.add_eager(ENode::new("mul", vec![w_two, w_five], Vec::new()), None);
+    assert_eq!(
+        eg.class(w_mul)
+            .expect("w_mul")
+            .nodes
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>(),
+        vec![ENode::new("scalar", Vec::new(), vec![Attr::Int(10)])]
+    );
+
+    // 4. int64 / int64 division promotes to float and does NOT stamp int64.
+    let div_i = eg.add_eager(ENode::new("div", vec![i_four, i_three], Vec::new()), None);
+    assert_ne!(eg.meta(div_i).dtype.as_deref(), Some("torch.int64"));
+
+    // 5. Unsigned int neg is declined rather than float-stamped or wrapped.
+    let u_two = eg.add_eager(
+        ENode::new("scalar", Vec::new(), vec![Attr::Int(2)]),
+        Some(scalar_meta(2.0, "torch.uint8")),
+    );
+    let neg_u = eg.add_eager(
+        ENode::new("neg", vec![u_two], Vec::new()),
+        Some(tensor_meta(Vec::new(), "torch.uint8", true)),
+    );
+    assert_eq!(
+        eg.class(neg_u)
+            .expect("neg_u")
+            .nodes
+            .iter()
+            .next()
+            .expect("node")
+            .op,
+        "neg"
+    );
+
+    // 6. Conflicted class (dtype_conflict) declines eager folding.
+    let f_four = eg.add_eager(
+        ENode::new("scalar", Vec::new(), vec![Attr::float(4.0)]),
+        Some(scalar_meta(4.0, "torch.float32")),
+    );
+    eg.merge(i_four, f_four);
+    assert!(eg.meta(i_four).dtype_conflict());
+    let neg_conflict = eg.add_eager(
+        ENode::new("neg", vec![i_four], Vec::new()),
+        Some(tensor_meta(Vec::new(), "torch.int64", true)),
+    );
+    assert_eq!(
+        eg.class(neg_conflict)
+            .expect("neg_conflict")
+            .nodes
+            .iter()
+            .next()
+            .expect("node")
+            .op,
+        "neg"
+    );
+}

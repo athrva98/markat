@@ -1,0 +1,3 @@
+- **MKT-1501 / #331 (Slice 1 — Dtype/Shape + Scalar-Const Semilattice):**
+  - Added `ClassMeta.dtype_conflict()` in Rust (`crates/markat-egraph/src/egraph.rs`) and `ClassMeta.scalar_conflict` / `_scalar_join_key` in Python (`src/markat/egraph/core.py`) so conflicting scalar constants (including `int` vs `float` and `+0.0` vs `-0.0`) drop to unknown/conflicted rather than silently keeping first-wins.
+  - Preserved exact integer scalar provenance across `pass_runner._tensor_scalar_val`, `_rs_bridge.py` (`_sync_from_rust`), and `EGraph::try_eager_fold` in Rust so integral scalars emit `Attr::Int` without float-stamping and decline eager folding on `dtype_conflict` or unsigned `neg`.

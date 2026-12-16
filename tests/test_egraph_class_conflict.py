@@ -691,3 +691,108 @@ def test_enode_equality_contract_and_derived_const_bounds() -> None:
         True,
     )
     assert derived_const_bounds(ClassMeta()) is None
+
+
+def test_scalar_const_lattice_provenance_and_conflict_laws() -> None:
+    """Slice 1 (#331 / MKT-1501): scalar const semilattice distinguishes int vs float,
+    signed zeros, and is monotone/commutative/idempotent on conflict."""
+    # int(2) vs float(2.0) have equal Python == value but distinct provenance.
+    m_int = ClassMeta(shape=(), is_const=True, scalar_val=2)
+    m_flt = ClassMeta(shape=(), is_const=True, scalar_val=2.0)
+    m_int.merge_from(m_flt)
+    assert m_int.scalar_conflict is True
+    assert m_int.scalar_val is None
+
+    # Monotonicity: once scalar_conflict is set, merging another scalar stays conflicted.
+    m_int.merge_from(ClassMeta(shape=(), is_const=True, scalar_val=2))
+    assert m_int.scalar_conflict is True
+    assert m_int.scalar_val is None
+
+    # Signed-zero conflict: +0.0 vs -0.0.
+    m_pz = ClassMeta(shape=(), is_const=True, scalar_val=0.0)
+    m_pz.merge_from(ClassMeta(shape=(), is_const=True, scalar_val=-0.0))
+    assert m_pz.scalar_conflict is True
+    assert m_pz.scalar_val is None
+
+    # Idempotence: agreeing int scalars preserve exact int type.
+    a = ClassMeta(shape=(), dtype=torch.int64, is_const=True, scalar_val=4)
+    b = ClassMeta(shape=(), dtype=torch.int64, is_const=True, scalar_val=4)
+    a.merge_from(b)
+    assert not a.scalar_conflict
+    assert a.scalar_val == 4 and type(a.scalar_val) is int
+
+    # Bool provenance in _scalar_join_key is distinct from int(1).
+    m_bool = ClassMeta(shape=(), is_const=True, scalar_val=True)
+    m_one = ClassMeta(shape=(), is_const=True, scalar_val=1)
+    m_bool.merge_from(m_one)
+    assert m_bool.scalar_conflict is True
+    assert m_bool.scalar_val is None
+
+
+def test_tensor_scalar_val_preserves_int_and_declines_bool() -> None:
+    """1-element tensor scalar extraction preserves int provenance (no float-stamping)."""
+    t_int = torch.tensor(4, dtype=torch.int64)
+    t_flt = torch.tensor(4.0, dtype=torch.float32)
+    t_bool = torch.tensor(True, dtype=torch.bool)
+    t_vec = torch.tensor([1, 2], dtype=torch.int64)
+
+    v_int = pass_runner._tensor_scalar_val(t_int)
+    v_flt = pass_runner._tensor_scalar_val(t_flt)
+    assert v_int == 4 and type(v_int) is int
+    assert v_flt == 4.0 and type(v_flt) is float
+    assert pass_runner._tensor_scalar_val(t_bool) is None
+    assert pass_runner._tensor_scalar_val(t_vec) is None
+
+
+def test_fallback_get_attr_const_uses_tensor_scalar_val() -> None:
+    """Fallback-to-opaque-leaf path for get_attr constants uses _tensor_scalar_val
+    for scalars and _tensor_const_bounds for non-scalar tensors."""
+    class _Mod(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.register_buffer("c", torch.tensor(7, dtype=torch.int64))
+            self.register_buffer("v", torch.tensor([1, 2], dtype=torch.int64))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x + self.c + self.v
+
+    mod = _Mod().eval()
+    gm = fx.symbolic_trace(mod)
+    report = run_egraph_simplification(
+        gm,
+        config=AlgebraicConfig(enable_egraph=True),
+        hardware=HardwareProfile(),
+        restrict_nodes=set(),
+    )
+    assert report is not None
+    res = gm(torch.tensor([10, 20], dtype=torch.int64))
+    assert res.dtype == torch.int64
+    assert torch.equal(res, torch.tensor([18, 29], dtype=torch.int64))
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_bridge_preserves_int64_scalar_provenance_and_poisons_float_merge(
+    engine, monkeypatch
+) -> None:
+    """End-to-end Rust bridge: _sync_from_rust preserves int provenance on int64
+    scalars (no float-stamping) and poisons dtype_conflict on float32 merge."""
+    eg = _set_engine(monkeypatch, engine)
+    i5 = eg.add(
+        ENode("scalar", (), (-5,)),
+        ClassMeta(shape=(), dtype=torch.int64, is_const=True, scalar_val=-5),
+    )
+    eg._sync_from_rust()
+    nodes = list(eg.classes[eg.find(i5)].nodes)
+    assert nodes == [ENode("scalar", (), (-5,))]
+    assert type(nodes[0].attrs[0]) is int
+    meta = _meta_of(eg, i5)
+    assert meta.scalar_val == -5 and type(meta.scalar_val) is int
+    assert not meta.dtype_conflict
+
+    # Merging with a float32 scalar (#316-class conflict) poisons dtype_conflict.
+    f5 = eg.add(
+        ENode("scalar", (), (-5.0,)),
+        ClassMeta(shape=(), dtype=torch.float32, is_const=True, scalar_val=-5.0),
+    )
+    eg.merge(i5, f5)
+    assert _meta_of(eg, i5).dtype_conflict
