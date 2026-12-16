@@ -72,7 +72,7 @@ mod python_api {
     use crate::egraph::{Attr, ClassMeta, Dim, EGraph, ENode};
     use crate::ematching::{ematch, Pattern, Subst};
     use crate::extract_dag::{Island, NodeSpec};
-    use crate::rules::{pattern_for, RULE_NAMES};
+    use crate::rules::{pattern_for, RULE_NAMES, SDPA_HEAD_RULE_NAMES};
     use crate::saturation::{saturate, saturate_step};
 
     /// Python-facing class metadata tuple: `(shape, dtype, is_const,
@@ -463,6 +463,15 @@ mod python_api {
         #[staticmethod]
         fn standard_rule_names() -> Vec<String> {
             RULE_NAMES.iter().map(|name| (*name).to_string()).collect()
+        }
+
+        /// Names of the head-split/merge-aware SDPA restructuring rules (MKT-1405).
+        #[staticmethod]
+        fn sdpa_head_rule_names() -> Vec<String> {
+            SDPA_HEAD_RULE_NAMES
+                .iter()
+                .map(|name| (*name).to_string())
+                .collect()
         }
 
         /// Canonical slot map of a class as `(root class, attrs)`.

@@ -7885,6 +7885,84 @@ fn sdpa_permute_without_mask_fires() {
     assert_eq!(pushed.args.len(), 3);
 }
 
+#[test]
+fn sdpa_head_split_transpose_and_permute_restructure_mha_gqa_and_masks() {
+    use markat_egraph_rs::rules::SDPA_HEAD_RULE_NAMES;
+
+    let mut eg = EGraph::new();
+    let q_bshd = leaf(&mut eg, "q_bshd", &[2, 16, 8, 64], false);
+    let k_bshd = leaf(&mut eg, "k_bshd", &[2, 16, 2, 64], false); // GQA: 8 % 2 == 0
+    let v_bshd = leaf(&mut eg, "v_bshd", &[2, 16, 2, 64], false);
+    let mask_2d = leaf(&mut eg, "mask_2d", &[16, 16], false);
+
+    let q_bh = eg.add(
+        ENode::new("transpose", vec![q_bshd], vec![Attr::Int(1), Attr::Int(2)]),
+        Some(meta(&[2, 8, 16, 64], false)),
+    );
+    let k_bh = eg.add(
+        ENode::new(
+            "permute",
+            vec![k_bshd],
+            vec![Attr::Tuple(vec![
+                Attr::Int(0),
+                Attr::Int(2),
+                Attr::Int(1),
+                Attr::Int(3),
+            ])],
+        ),
+        Some(meta(&[2, 2, 16, 64], false)),
+    );
+    let v_bh = eg.add(
+        ENode::new("transpose", vec![v_bshd], vec![Attr::Int(1), Attr::Int(2)]),
+        Some(meta(&[2, 2, 16, 64], false)),
+    );
+    let sdpa = eg.add(
+        ENode::new(
+            "sdpa",
+            vec![q_bh, k_bh, v_bh, mask_2d],
+            vec![Attr::Int(0), Attr::Int(1), Attr::float(0.125)],
+        ),
+        Some(meta(&[2, 8, 16, 64], false)),
+    );
+    let head_merge = eg.add(
+        ENode::new("transpose", vec![sdpa], vec![Attr::Int(1), Attr::Int(2)]),
+        Some(meta(&[2, 16, 8, 64], false)),
+    );
+
+    // Declining guard: 3D partial mask must not rewrite.
+    let bad_mask = leaf(&mut eg, "bad_mask", &[2, 16, 16], false);
+    let bad_sdpa = eg.add(
+        ENode::new(
+            "sdpa",
+            vec![q_bh, k_bh, v_bh, bad_mask],
+            vec![Attr::Int(0), Attr::Int(0), Attr::float(0.0)],
+        ),
+        Some(meta(&[2, 8, 16, 64], false)),
+    );
+    let bad_merge = eg.add(
+        ENode::new(
+            "permute",
+            vec![bad_sdpa],
+            vec![Attr::Tuple(vec![
+                Attr::Int(0),
+                Attr::Int(2),
+                Attr::Int(1),
+                Attr::Int(3),
+            ])],
+        ),
+        Some(meta(&[2, 16, 8, 64], false)),
+    );
+
+    let rules: Vec<String> = SDPA_HEAD_RULE_NAMES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    let triggered = saturate(&mut eg, &rules, 3, 500);
+    assert_eq!(triggered, vec!["sdpa_head_split_transpose".to_string()]);
+    assert!(node_ops(&mut eg, head_merge).contains(&"sdpa_bshd".to_string()));
+    assert!(!node_ops(&mut eg, bad_merge).contains(&"sdpa_bshd".to_string()));
+}
+
 // --- MKT-1385 CERES scheduler -------------------------------------------------
 
 #[test]

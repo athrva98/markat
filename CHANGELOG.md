@@ -35,6 +35,13 @@ All notable changes to Markat are documented here. This project follows
   fixpoints (step nodes 1919 -> 1903, Unsqueeze 48 -> 32; scene unchanged),
   with SQNR/checker/ScatterND parity identical to main.
 
+
+- MKT-1405 (GH#329 slice 3): head-split/merge-aware SDPA restructuring
+  (`sdpa_head_split_transpose`, `sdpa_head_split_permute` -> `sdpa_bshd` in
+  `crates/markat-egraph/src/rules.rs` and `cost.rs`, exposed via
+  `sdpa_head_rule_names()` and materialized in
+  `src/markat/egraph/pass_runner.py` under `MARKAT_SDPA_HEAD_RESTRUCTURE=1`),
+  preserving GQA broadcast, causal/2D/4D masks, and scale fidelity.
 - MKT-1382 (epilogue-fusion-aware extraction costing): extraction pricing
   now credits producer-consumer epilogue fusions the target execution
   provider actually performs and charges layout-reformat edges, instead
@@ -70,7 +77,6 @@ All notable changes to Markat are documented here. This project follows
   with the MKT-1605 solver slice (it is a selection constraint, not a
   pricing term) and the QDQ-sandwich rebate waits for quantize ops in
   the lift vocabulary; neither is exercised by this slice.
-
 - Strict mechanical enforcement in `scripts/policy_check.py` (MKT-1412, #492):
   live GitHub API verification of linked issues, full Section-4 PR body schema
   validation, banned attribution/AI-trailer scanning across diffs/commits/PRs,
