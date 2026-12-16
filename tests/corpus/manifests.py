@@ -677,17 +677,18 @@ MANIFESTS: dict[str, Manifest] = {
         "robotics",
         rule_multiset={
             "affine_folding:conv_bn_fusion": 1,
+            "affine_folding:linear_bias_offset_fold": 1,
             "canonicalize:chunk_to_split": 1,
             "canonicalize:flatten_to_function": 1,
         },
-        node_delta=-1,
-        flops_delta=-40960.0,
+        node_delta=-2,
+        flops_delta=-40992.0,
         param_byte_delta=-128.0,
         hoist_props={
             "num_steps": 4,
             "hoisted_call_ops": 5,
-            "step_call_ops": 15,
-            "rollout_flop_reduction_ratio": 0.764826,
+            "step_call_ops": 14,
+            "rollout_flop_reduction_ratio": 0.764891,
         },
         hoist_sqnr_floor_db=60.0,
     ),
@@ -1037,6 +1038,7 @@ MANIFESTS: dict[str, Manifest] = {
         "robotics",
         rule_multiset={
             "affine_folding:conv_bn_fusion": 1,
+            "affine_folding:linear_bias_offset_fold": 1,
             "algebraic_egraph:affine_matmul_collapse+layout_canonical_reshape"
             "+layout_canonical_flatten+layout_canonical_unsqueeze+matmul_assoc_left": 1,
             "canonicalize:chunk_to_split": 1,
@@ -1050,17 +1052,17 @@ MANIFESTS: dict[str, Manifest] = {
             "layout_canonical_unsqueeze": 1,
             "matmul_assoc_left": 1,
         },
-        node_delta=-3,
+        node_delta=-4,
         # MKT-236: one spliced narrow no longer charges output-element FLOPs.
-        flops_delta=-24576.0,
+        flops_delta=-24640.0,
         param_byte_delta=-4480.0,
         hoist_props={
             "num_steps": 8,
             "hoisted_call_ops": 5,
-            "step_call_ops": 14,
+            "step_call_ops": 13,
             # MKT-236: spliced narrows no longer charge FLOPs, so the
             # unhoisted per-step total drops and the reduction ratio rises.
-            "rollout_flop_reduction_ratio": 0.838104,
+            "rollout_flop_reduction_ratio": 0.838342,
         },
         precision_props={
             # MKT-1345 re-pin (measured): under MKT-1338 QDQ-overhead
