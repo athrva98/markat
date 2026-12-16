@@ -1899,18 +1899,10 @@ def _entries() -> dict[str, CorpusEntry]:
 
 
 def _all_entries() -> dict[str, CorpusEntry]:
-    from corpus.wave1_101 import wave1_entries
-    from corpus.wave2_101 import wave2_entries
-    from corpus.wave3_101 import wave3_entries
-    from corpus.wave4_101 import wave4_entries
-    from corpus.wave5_101 import wave5_entries
+    from corpus.corpus_101 import entries_101
 
     merged = _entries()
-    merged.update(wave1_entries())
-    merged.update(wave2_entries())
-    merged.update(wave3_entries())
-    merged.update(wave4_entries())
-    merged.update(wave5_entries())
+    merged.update(entries_101())
     return merged
 
 

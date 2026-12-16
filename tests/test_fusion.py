@@ -1930,7 +1930,7 @@ def test_fuse_horizontal_linears_deduplicates_repeated_module_calls() -> None:
     fused = dict(gm.named_modules())["fused_horizontal_linear_0"]
     assert fused.out_features == 24
     with torch.no_grad():
-        assert torch.allclose(gm(x), ref, atol=1e-5)
+        torch.testing.assert_close(gm(x), ref)
 
     # When only one unique Linear is called twice on the same input, deduplicate without fusing.
     class _SingleRepeated(nn.Module):
@@ -1947,4 +1947,4 @@ def test_fuse_horizontal_linears_deduplicates_repeated_module_calls() -> None:
     assert fuse_horizontal_linears(gm_single) == []
     assert sum(1 for n in gm_single.graph.nodes if n.op == "call_module") == 1
     with torch.no_grad():
-        assert torch.allclose(gm_single(x), ref_single, atol=1e-5)
+        torch.testing.assert_close(gm_single(x), ref_single)

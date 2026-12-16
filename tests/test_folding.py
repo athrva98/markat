@@ -749,7 +749,7 @@ def test_collapse_parallel_conv2d_repvgg_and_identity() -> None:
     assert len(convs) == 1
     assert not any(isinstance(m, nn.BatchNorm2d) for m in gm.modules())
     with torch.no_grad():
-        assert torch.allclose(gm(x), ref, atol=1e-5)
+        torch.testing.assert_close(gm(x), ref)
 
     # Raw identity skip branch (without BatchNorm2d) also collapses cleanly.
     class _ConvPlusId(nn.Module):
@@ -768,7 +768,7 @@ def test_collapse_parallel_conv2d_repvgg_and_identity() -> None:
     assert [e.rule_name for e in events_id] == ["parallel_conv2d_collapse"]
     assert not any(n.target is operator.add for n in gm_id.graph.nodes)
     with torch.no_grad():
-        assert torch.allclose(gm_id(x), ref_id, atol=1e-5)
+        torch.testing.assert_close(gm_id(x), ref_id)
 
 
 def test_collapse_parallel_conv2d_rejects_mismatched_branches() -> None:
@@ -823,7 +823,7 @@ def test_collapse_parallel_conv2d_rejects_mismatched_branches() -> None:
     events_dil = fold_affine_norms(gm_dil)
     assert [e.rule_name for e in events_dil] == ["parallel_conv2d_collapse"]
     with torch.no_grad():
-        assert torch.allclose(gm_dil(x_dil), ref_dil, atol=1e-5)
+        torch.testing.assert_close(gm_dil(x_dil), ref_dil)
 
 
 def test_fold_per_channel_scale_layerscale() -> None:
@@ -852,8 +852,8 @@ def test_fold_per_channel_scale_layerscale() -> None:
         assert not any(n.target is operator.mul for n in gm.graph.nodes)
         with torch.no_grad():
             out_x, out_img = gm(x, img)
-            assert torch.allclose(out_x, ref[0], atol=1e-5)
-            assert torch.allclose(out_img, ref[1], atol=1e-5)
+            torch.testing.assert_close(out_x, ref[0])
+            torch.testing.assert_close(out_img, ref[1])
 
 
 def test_folding_wave1_guard_and_bias_edge_cases() -> None:
@@ -907,8 +907,8 @@ def test_folding_wave1_guard_and_bias_edge_cases() -> None:
     ]
     with torch.no_grad():
         out_b = gm_bias(x_img)
-        assert torch.allclose(out_b[0], ref_b[0], atol=1e-5)
-        assert torch.allclose(out_b[1], ref_b[1], atol=1e-5)
+        torch.testing.assert_close(out_b[0], ref_b[0])
+        torch.testing.assert_close(out_b[1], ref_b[1])
 
     # 3. Shared Linear module, mismatched scale shape, and mismatched scale dtype are refused.
     class _ScaleGuards(nn.Module):
