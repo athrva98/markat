@@ -797,4 +797,12 @@ fn bounded_search_reports_gap_on_timeout_and_skips_above_multiplier() {
     assert_eq!(skipped.mode, Mode::Greedy);
     assert!(!skipped.exact);
     assert_eq!(skipped.expansions, 0);
+
+    // Infeasible solution reports 0.0 optimality gap.
+    let mut mem_isl = island(2, &[(0, 1.0, &[]), (1, 1.0, &[0])], &[1]);
+    mem_isl.class_bytes = vec![100.0, 100.0];
+    let infeasible =
+        solve_island_with_memory_budget(&mem_isl, MAX_EXACT_NODES, MAX_EXACT_EXPANSIONS, Some(1.0));
+    assert!(!infeasible.feasible);
+    assert_eq!(infeasible.optimality_gap(), 0.0);
 }
