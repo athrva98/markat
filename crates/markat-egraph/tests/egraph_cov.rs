@@ -1054,6 +1054,44 @@ fn scalar_const_lattice_preserves_int_provenance_and_guards_conflicts() {
     );
     assert_eq!(eg.meta(sum_i).dtype.as_deref(), Some("torch.int64"));
 
+    let sub_i = eg.add_eager(
+        ENode::new("sub", vec![i_four, i_three], Vec::new()),
+        Some(tensor_meta(Vec::new(), "torch.int64", true)),
+    );
+    assert_eq!(
+        eg.class(sub_i)
+            .expect("sub_i")
+            .nodes
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>(),
+        vec![ENode::new("scalar", Vec::new(), vec![Attr::Int(1)])]
+    );
+
+    // Checked i64 overflow declines folding rather than wrapping or float-stamping.
+    let i_max = eg.add_eager(
+        ENode::new("scalar", Vec::new(), vec![Attr::Int(i64::MAX)]),
+        Some(scalar_meta(i64::MAX as f64, "torch.int64")),
+    );
+    let i_one = eg.add_eager(
+        ENode::new("scalar", Vec::new(), vec![Attr::Int(1)]),
+        Some(scalar_meta(1.0, "torch.int64")),
+    );
+    let overflow_add = eg.add_eager(
+        ENode::new("add", vec![i_max, i_one], Vec::new()),
+        Some(tensor_meta(Vec::new(), "torch.int64", true)),
+    );
+    assert_eq!(
+        eg.class(overflow_add)
+            .expect("overflow_add")
+            .nodes
+            .iter()
+            .next()
+            .expect("node")
+            .op,
+        "add"
+    );
+
     // 3. Weak Attr::Int scalars (dtype: None) also fold to Attr::Int.
     let w_two = eg.add_eager(
         ENode::new("scalar", Vec::new(), vec![Attr::Int(2)]),
@@ -1132,5 +1170,35 @@ fn scalar_const_lattice_preserves_int_provenance_and_guards_conflicts() {
             .expect("node")
             .op,
         "neg"
+    );
+    let add_conflict = eg.add_eager(
+        ENode::new("add", vec![i_four, i_three], Vec::new()),
+        Some(tensor_meta(Vec::new(), "torch.int64", true)),
+    );
+    assert_eq!(
+        eg.class(add_conflict)
+            .expect("add_conflict")
+            .nodes
+            .iter()
+            .next()
+            .expect("node")
+            .op,
+        "add"
+    );
+    let mut out_conflict = tensor_meta(Vec::new(), "torch.int64", true);
+    out_conflict.conflict = Some("dtype conflict: torch.int64 vs torch.float32".to_string());
+    let meta_conflict = eg.add_eager(
+        ENode::new("add", vec![i_three, i_three], Vec::new()),
+        Some(out_conflict),
+    );
+    assert_eq!(
+        eg.class(meta_conflict)
+            .expect("meta_conflict")
+            .nodes
+            .iter()
+            .next()
+            .expect("node")
+            .op,
+        "add"
     );
 }
