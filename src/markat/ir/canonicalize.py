@@ -52,6 +52,8 @@ unregistered or unsafe form is likewise left untouched.
 from __future__ import annotations
 
 from collections.abc import Sequence
+import math
+import operator
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -61,6 +63,7 @@ import torch
 import torch.fx as fx
 
 from markat.diagnostics.provenance import next_rewrite_key
+from markat.frontend.metadata import resolve_attr
 from markat.report import RewriteEvent
 
 __all__ = ["canonicalize_graph"]
@@ -92,6 +95,34 @@ _ATEN_CHUNK = _aten_overload("chunk", "default")
 _ATEN_CONTIGUOUS = _aten_overload("contiguous", "default")
 _ATEN_CLONE = _aten_overload("clone", "default")
 _ATEN_DETACH = _aten_overload("detach", "default")
+_ATEN_CDIST = _aten_overload("cdist", "default")
+_ATEN_CDIST_FORWARD = _aten_overload("_cdist_forward", "default")
+_ATEN_RFFT2 = _aten_overload("fft_rfft2", "default")
+_ATEN_IRFFT2 = _aten_overload("fft_irfft2", "default")
+
+_CDIST_TARGETS = tuple(
+    t
+    for t in (torch.cdist, torch.functional.cdist, _ATEN_CDIST, _ATEN_CDIST_FORWARD)
+    if t is not None
+)
+_RFFT2_TARGETS = tuple(
+    t
+    for t in (
+        torch.fft.rfft2,
+        getattr(getattr(torch._C, "_fft", None), "fft_rfft2", None),
+        _ATEN_RFFT2,
+    )
+    if t is not None
+)
+_IRFFT2_TARGETS = tuple(
+    t
+    for t in (
+        torch.fft.irfft2,
+        getattr(getattr(torch._C, "_fft", None), "fft_irfft2", None),
+        _ATEN_IRFFT2,
+    )
+    if t is not None
+)
 
 #: ``call_method`` targets ``_canonicalize_method`` can rewrite or elide.
 _CANONICALIZE_METHOD_TARGETS = frozenset(
@@ -138,6 +169,9 @@ def canonicalize_has_candidates(index: OpTypeIndex) -> bool:
         _ATEN_CONTIGUOUS,
         _ATEN_CLONE,
         _ATEN_DETACH,
+        *_CDIST_TARGETS,
+        *_RFFT2_TARGETS,
+        *_IRFFT2_TARGETS,
     )
     return any(
         target is not None and index.target_count("call_function", target) > 0
@@ -1002,7 +1036,421 @@ def _canonicalize_function(
                 gm, graph, node, "aten_detach_elision", "detach", skip_rewrites
             )
         )
+    elif target in _CDIST_TARGETS:
+        _append(_canonicalize_cdist(gm, graph, node, skip_rewrites))
 
+    return events
+
+
+def _canonicalize_cdist(
+    gm: fx.GraphModule,
+    graph: fx.Graph,
+    node: fx.Node,
+    skip_rewrites: set[str] | None,
+) -> RewriteEvent | None:
+    """Lower ``torch.cdist(..., p=2)`` into ONNX-exportable ``linalg.vector_norm``."""
+    if len(node.args) < 2 or not isinstance(node.args[0], fx.Node) or not isinstance(node.args[1], fx.Node):
+        return None
+    if not set(node.kwargs).issubset({"p", "compute_mode"}):
+        return None
+    p_val = node.args[2] if len(node.args) >= 3 else node.kwargs.get("p", 2.0)
+    if isinstance(p_val, bool) or not isinstance(p_val, (int, float)) or float(p_val) != 2.0:
+        return None
+    x1, x2 = node.args[0], node.args[1]
+    s1, s2 = _concrete_shape(x1), _concrete_shape(x2)
+    if s1 is not None and (len(s1) < 2 or (s2 is not None and (len(s2) < 2 or s1[-1] != s2[-1]))):
+        return None
+    dt1 = _node_dtype(x1)
+    if dt1 is not None and not dt1.is_floating_point:
+        return None
+
+    key = next_rewrite_key(gm, "canonicalize", "cdist_to_l2_norm")
+    if skip_rewrites and key in skip_rewrites:
+        return None
+
+    with graph.inserting_before(node):
+        a_u = graph.call_function(torch.unsqueeze, (x1, -2))
+        b_u = graph.call_function(torch.unsqueeze, (x2, -3))
+        diff = graph.call_function(torch.sub, (a_u, b_u))
+        out = graph.call_function(torch.linalg.vector_norm, (diff,), {"dim": -1})
+    out.meta.update(node.meta)
+    node.replace_all_uses_with(out)
+    graph.erase_node(node)
+    return RewriteEvent(
+        phase="canonicalize",
+        rule_name="cdist_to_l2_norm",
+        description=f"Lowered {node.name} (cdist p=2) to pairwise linalg.vector_norm",
+        rewrite_id=key,
+        target_nodes=(out.name,),
+    )
+
+
+def _node_dtype(node: fx.Node) -> torch.dtype | None:
+    """Resolve floating/complex dtype from node metadata."""
+    dt = node.meta.get("markat_dtype")
+    if isinstance(dt, torch.dtype):
+        return dt
+    tmeta = node.meta.get("tensor_meta")
+    dt = getattr(tmeta, "dtype", None) if tmeta is not None else None
+    if isinstance(dt, torch.dtype):
+        return dt
+    val = node.meta.get("val")
+    return val.dtype if isinstance(val, torch.Tensor) else None
+
+
+def _resolve_static_int(val: Any) -> int | None:
+    """Resolve a concrete int or ``tensor.shape[dim]`` proxy in FX graphs."""
+    if isinstance(val, int) and not isinstance(val, bool):
+        return val
+    if (
+        isinstance(val, fx.Node)
+        and val.op == "call_function"
+        and val.target is operator.getitem
+        and len(val.args) == 2
+        and isinstance(val.args[1], int)
+        and not isinstance(val.args[1], bool)
+    ):
+        shape_node = val.args[0]
+        if (
+            isinstance(shape_node, fx.Node)
+            and shape_node.op == "call_function"
+            and shape_node.target is getattr
+            and len(shape_node.args) == 2
+            and shape_node.args[1] == "shape"
+            and isinstance(shape_node.args[0], fx.Node)
+        ):
+            shape = _concrete_shape(shape_node.args[0])
+            if shape is not None:
+                idx = val.args[1]
+                norm_idx = idx + len(shape) if idx < 0 else idx
+                if 0 <= norm_idx < len(shape):
+                    return shape[norm_idx]
+    return None
+
+
+def _resolve_complex_pair(
+    gm: fx.GraphModule,
+    graph: fx.Graph,
+    node: fx.Node,
+    complex_pairs: dict[fx.Node, tuple[fx.Node, fx.Node]],
+    buf_idx: int,
+) -> tuple[tuple[fx.Node, fx.Node] | None, int]:
+    """Return ``(real_node, imag_node)`` for a complex FX node, or ``None``."""
+    if node in complex_pairs:
+        return complex_pairs[node], buf_idx
+    if node.op == "call_function" and node.target is torch.complex and len(node.args) == 2:
+        re, im = node.args
+        if isinstance(re, fx.Node) and isinstance(im, fx.Node):
+            return (re, im), buf_idx
+    if node.op == "call_function" and node.target is torch.view_as_complex and len(node.args) == 1:
+        pair = node.args[0]
+        if isinstance(pair, fx.Node):
+            with graph.inserting_before(node):
+                re = graph.call_function(torch.select, (pair, -1, 0))
+                im = graph.call_function(torch.select, (pair, -1, 1))
+            return (re, im), buf_idx
+    if node.op == "get_attr":
+        try:
+            t = resolve_attr(gm, str(node.target))
+        except Exception:
+            return None, buf_idx
+        if isinstance(t, torch.Tensor) and t.is_complex() and not t.is_meta:
+            while hasattr(gm, f"_dft_w_{buf_idx}_re") or hasattr(gm, f"_dft_w_{buf_idx}_im"):
+                buf_idx += 1
+            rn, in_ = f"_dft_w_{buf_idx}_re", f"_dft_w_{buf_idx}_im"
+            buf_idx += 1
+            gm.register_buffer(rn, t.real.detach().clone().contiguous())
+            gm.register_buffer(in_, t.imag.detach().clone().contiguous())
+            with graph.inserting_before(node):
+                return (graph.get_attr(rn), graph.get_attr(in_)), buf_idx
+    return None, buf_idx
+
+
+def _dft_matrices(
+    h: int, w: int, dtype: torch.dtype, norm: str | None, *, inverse: bool
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Build real 2D DFT/IDFT factor matrices ``(c_h, s_h, c_w, s_w)``."""
+    w_r = w // 2 + 1
+    m = torch.arange(h, dtype=torch.float64).unsqueeze(1)
+    u = torch.arange(h, dtype=torch.float64).unsqueeze(0)
+    ang_h = 2.0 * math.pi * m * u / float(h)
+    c_h, s_h = torch.cos(ang_h), torch.sin(ang_h)
+
+    n = torch.arange(w, dtype=torch.float64).unsqueeze(1)
+    k = torch.arange(w_r, dtype=torch.float64).unsqueeze(0)
+    ang_w = 2.0 * math.pi * n * k / float(w)
+    c_w, s_w = torch.cos(ang_w), torch.sin(ang_w)
+
+    if not inverse:
+        scale = 1.0 if norm in (None, "backward") else (
+            1.0 / math.sqrt(h * w) if norm == "ortho" else 1.0 / float(h * w)
+        )
+        c_h = c_h * scale
+        s_h = s_h * scale
+        return c_h.to(dtype), s_h.to(dtype), c_w.to(dtype), s_w.to(dtype)
+
+    scale = 1.0 / float(h * w) if norm in (None, "backward") else (
+        1.0 / math.sqrt(h * w) if norm == "ortho" else 1.0
+    )
+    mult = torch.full((w_r, 1), 2.0, dtype=torch.float64)
+    mult[0, 0] = 1.0
+    if w % 2 == 0:
+        mult[-1, 0] = 1.0
+    ic_w = (c_w.t() * mult) * scale
+    is_w = (s_w.t() * mult) * scale
+    return c_h.to(dtype), s_h.to(dtype), ic_w.to(dtype), is_w.to(dtype)
+
+
+def _register_dft_buffers(
+    gm: fx.GraphModule,
+    prefix: str,
+    buf_idx: int,
+    mats: tuple[torch.Tensor, ...],
+) -> tuple[list[str], int]:
+    """Register named DFT buffers without collisions."""
+    while any(hasattr(gm, f"{prefix}_{buf_idx}_{i}") for i in range(len(mats))):
+        buf_idx += 1
+    names = [f"{prefix}_{buf_idx}_{i}" for i in range(len(mats))]
+    for name, tensor in zip(names, mats):
+        gm.register_buffer(name, tensor.contiguous())
+    return names, buf_idx + 1
+
+
+def _canonicalize_fft2(
+    gm: fx.GraphModule, graph: fx.Graph, skip_rewrites: set[str] | None
+) -> list[RewriteEvent]:
+    """Lower static-shape 2D ``rfft2``/``irfft2`` chains into real DFT matmuls (MKT-1716)."""
+    events: list[RewriteEvent] = []
+    complex_pairs: dict[fx.Node, tuple[fx.Node, fx.Node]] = {}
+    inferred_hw: dict[fx.Node, tuple[int, int]] = {}
+    buf_idx = 0
+
+    for node in list(graph.nodes):
+        if node.op != "call_function":
+            continue
+        if node.target in _RFFT2_TARGETS:
+            if not node.args or not isinstance(node.args[0], fx.Node):
+                continue
+            x = node.args[0]
+            shape = _concrete_shape(x)
+            if shape is None or len(shape) < 2 or shape[-2] <= 0 or shape[-1] <= 0:
+                continue
+            h, w = shape[-2], shape[-1]
+            norm = node.kwargs.get("norm", None)
+            if norm not in (None, "backward", "ortho", "forward"):
+                continue
+            dim = node.kwargs.get("dim", (-2, -1))
+            if dim not in ((-2, -1), (len(shape) - 2, len(shape) - 1)):
+                continue
+            s_arg = node.kwargs.get("s", None)
+            if s_arg is not None and (not isinstance(s_arg, (tuple, list)) or tuple(s_arg) != (h, w)):
+                continue
+            dtype = _node_dtype(x) or torch.float32
+            if not dtype.is_floating_point:
+                continue
+            key = next_rewrite_key(gm, "canonicalize", "rfft2_to_real_dft")
+            if skip_rewrites and key in skip_rewrites:
+                continue
+
+            mats = _dft_matrices(h, w, dtype, norm, inverse=False)
+            names, buf_idx = _register_dft_buffers(gm, "_dft_r", buf_idx, mats)
+            with graph.inserting_before(node):
+                ch_n, sh_n, cw_n, sw_n = (graph.get_attr(n) for n in names)
+                r1 = graph.call_function(torch.matmul, (x, cw_n))
+                i1 = graph.call_function(torch.neg, (graph.call_function(torch.matmul, (x, sw_n)),))
+                r1_t = graph.call_function(torch.transpose, (r1, -1, -2))
+                i1_t = graph.call_function(torch.transpose, (i1, -1, -2))
+                re = graph.call_function(
+                    torch.transpose,
+                    (
+                        graph.call_function(
+                            torch.add,
+                            (
+                                graph.call_function(torch.matmul, (r1_t, ch_n)),
+                                graph.call_function(torch.matmul, (i1_t, sh_n)),
+                            ),
+                        ),
+                        -1,
+                        -2,
+                    ),
+                )
+                im = graph.call_function(
+                    torch.transpose,
+                    (
+                        graph.call_function(
+                            torch.sub,
+                            (
+                                graph.call_function(torch.matmul, (i1_t, ch_n)),
+                                graph.call_function(torch.matmul, (r1_t, sh_n)),
+                            ),
+                        ),
+                        -1,
+                        -2,
+                    ),
+                )
+            complex_pairs[node] = (re, im)
+            inferred_hw[node] = (h, w)
+            for user in list(node.users.keys()):
+                if user.op == "call_function" and (
+                    (user.target is getattr and len(user.args) == 2 and user.args[1] == "real")
+                    or user.target is torch.real
+                ):
+                    user.replace_all_uses_with(re)
+                elif user.op == "call_function" and (
+                    (user.target is getattr and len(user.args) == 2 and user.args[1] == "imag")
+                    or user.target is torch.imag
+                ):
+                    user.replace_all_uses_with(im)
+                elif user.op == "call_function" and user.target is torch.view_as_real:
+                    with graph.inserting_before(user):
+                        stk = graph.call_function(torch.stack, ((re, im),), {"dim": -1})
+                    user.replace_all_uses_with(stk)
+            events.append(
+                RewriteEvent(
+                    phase="canonicalize",
+                    rule_name="rfft2_to_real_dft",
+                    description=f"Lowered {node.name} ({h}x{w} rfft2) to real DFT matmuls",
+                    rewrite_id=key,
+                    target_nodes=(re.name, im.name),
+                )
+            )
+
+        elif node.target in (torch.einsum, torch.functional.einsum) and node.args and isinstance(node.args[0], str):
+            eq = node.args[0]
+            ops = list(node.args[1]) if len(node.args) == 2 and isinstance(node.args[1], (list, tuple)) else list(node.args[1:])
+            if len(ops) == 2 and any(op in complex_pairs for op in ops):
+                p0, buf_idx = _resolve_complex_pair(gm, graph, ops[0], complex_pairs, buf_idx)
+                p1, buf_idx = _resolve_complex_pair(gm, graph, ops[1], complex_pairs, buf_idx)
+                if p0 is not None and p1 is not None:
+                    with graph.inserting_before(node):
+                        e_rr = graph.call_function(torch.einsum, (eq, p0[0], p1[0]))
+                        e_ii = graph.call_function(torch.einsum, (eq, p0[1], p1[1]))
+                        e_ri = graph.call_function(torch.einsum, (eq, p0[0], p1[1]))
+                        e_ir = graph.call_function(torch.einsum, (eq, p0[1], p1[0]))
+                        out_re = graph.call_function(torch.sub, (e_rr, e_ii))
+                        out_im = graph.call_function(torch.add, (e_ri, e_ir))
+                    complex_pairs[node] = (out_re, out_im)
+                    for op in ops:
+                        if op in inferred_hw:
+                            inferred_hw[node] = inferred_hw[op]
+                            break
+
+        elif node.target in (operator.mul, torch.mul) and len(node.args) == 2 and any(
+            isinstance(a, fx.Node) and a in complex_pairs for a in node.args
+        ):
+            a0, a1 = node.args
+            if isinstance(a0, fx.Node) and isinstance(a1, fx.Node):
+                p0, buf_idx = _resolve_complex_pair(gm, graph, a0, complex_pairs, buf_idx)
+                p1, buf_idx = _resolve_complex_pair(gm, graph, a1, complex_pairs, buf_idx)
+                if p0 is not None and p1 is not None:
+                    with graph.inserting_before(node):
+                        out_re = graph.call_function(
+                            torch.sub,
+                            (
+                                graph.call_function(torch.mul, (p0[0], p1[0])),
+                                graph.call_function(torch.mul, (p0[1], p1[1])),
+                            ),
+                        )
+                        out_im = graph.call_function(
+                            torch.add,
+                            (
+                                graph.call_function(torch.mul, (p0[0], p1[1])),
+                                graph.call_function(torch.mul, (p0[1], p1[0])),
+                            ),
+                        )
+                    complex_pairs[node] = (out_re, out_im)
+                    for op in (a0, a1):
+                        if op in inferred_hw:
+                            inferred_hw[node] = inferred_hw[op]
+                            break
+
+        elif node.target in _IRFFT2_TARGETS:
+            if not node.args or not isinstance(node.args[0], fx.Node):
+                continue
+            z = node.args[0]
+            pair, buf_idx = _resolve_complex_pair(gm, graph, z, complex_pairs, buf_idx)
+            if pair is None:
+                continue
+            norm = node.kwargs.get("norm", None)
+            if norm not in (None, "backward", "ortho", "forward"):
+                continue
+            s_arg = node.args[1] if len(node.args) >= 2 else node.kwargs.get("s", None)
+            hw: tuple[int, int] | None = None
+            if isinstance(s_arg, (tuple, list)) and len(s_arg) == 2:
+                h_s, w_s = _resolve_static_int(s_arg[0]), _resolve_static_int(s_arg[1])
+                if h_s is not None and w_s is not None and h_s > 0 and w_s > 0:
+                    hw = (h_s, w_s)
+            elif s_arg is None:
+                hw = inferred_hw.get(z)
+                if hw is None:
+                    z_shape = _concrete_shape(z)
+                    if z_shape is not None and len(z_shape) >= 2 and z_shape[-1] >= 1:
+                        hw = (z_shape[-2], 2 * (z_shape[-1] - 1))
+            if hw is None or hw[0] <= 0 or hw[1] <= 0:
+                continue
+
+            key = next_rewrite_key(gm, "canonicalize", "irfft2_to_real_idft")
+            if skip_rewrites and key in skip_rewrites:
+                continue
+
+            h, w = hw
+            dtype = _node_dtype(pair[0]) or torch.float32
+            mats = _dft_matrices(h, w, dtype, norm, inverse=True)
+            names, buf_idx = _register_dft_buffers(gm, "_dft_ir", buf_idx, mats)
+            re_n, im_n = pair
+            with graph.inserting_before(node):
+                ch_n, sh_n, icw_n, isw_n = (graph.get_attr(n) for n in names)
+                re_t = graph.call_function(torch.transpose, (re_n, -1, -2))
+                im_t = graph.call_function(torch.transpose, (im_n, -1, -2))
+                r1 = graph.call_function(
+                    torch.transpose,
+                    (
+                        graph.call_function(
+                            torch.sub,
+                            (
+                                graph.call_function(torch.matmul, (re_t, ch_n)),
+                                graph.call_function(torch.matmul, (im_t, sh_n)),
+                            ),
+                        ),
+                        -1,
+                        -2,
+                    ),
+                )
+                i1 = graph.call_function(
+                    torch.transpose,
+                    (
+                        graph.call_function(
+                            torch.add,
+                            (
+                                graph.call_function(torch.matmul, (im_t, ch_n)),
+                                graph.call_function(torch.matmul, (re_t, sh_n)),
+                            ),
+                        ),
+                        -1,
+                        -2,
+                    ),
+                )
+                out = graph.call_function(
+                    torch.sub,
+                    (
+                        graph.call_function(torch.matmul, (r1, icw_n)),
+                        graph.call_function(torch.matmul, (i1, isw_n)),
+                    ),
+                )
+            out.meta.update(node.meta)
+            node.replace_all_uses_with(out)
+            events.append(
+                RewriteEvent(
+                    phase="canonicalize",
+                    rule_name="irfft2_to_real_idft",
+                    description=f"Lowered {node.name} ({h}x{w} irfft2) to real IDFT matmuls",
+                    rewrite_id=key,
+                    target_nodes=(out.name,),
+                )
+            )
+
+    if events:
+        graph.eliminate_dead_code()
     return events
 
 
@@ -1024,6 +1472,8 @@ def canonicalize_graph(
             events.extend(_canonicalize_method(gm, graph, node, skip_rewrites))
         elif node.op == "call_function":
             events.extend(_canonicalize_function(gm, graph, node, skip_rewrites))
+
+    events.extend(_canonicalize_fft2(gm, graph, skip_rewrites))
 
     if events:
         gm.recompile()
