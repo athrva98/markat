@@ -18,4 +18,5 @@ jobs:
           python -m pip install --force-reinstall --no-deps dist/markat_compiler-*.whl
       - env:
           MARKAT_REQUIRE_RS: "1"
-        run: python -m pytest -q -o pythonpath= tests/test_fp32_accumulate_execution.py tests/test_optimization_corpus.py -W ignore -rA 2>&1 | tail -15
+        run: python -m pytest -q -o pythonpath= tests/test_fp32_accumulate_execution.py tests/test_optimization_corpus.py -W ignore -rfE -p no:cacheprovider > out.txt 2>&1; rc=$?; tail -5 out.txt; grep -E "arch24|arch99|FAILED" out.txt || true; exit $rc
+
