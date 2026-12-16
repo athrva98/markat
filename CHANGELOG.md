@@ -30,6 +30,10 @@ All notable changes to Markat are documented here. This project follows
   over cats becomes `add(matmul, matmul)`) is Expansive, while
   `concat_matmul_split` and `matmul_concat_fuse` (two matmuls collapse to
   one) are Shrinking; duplicate deferred classes count once per exceed.
+  The SmolVLA step golden is recaptured for the raised cap: the one
+  2,310-node island that previously truncated at 2,500 mid-saturation now
+  fixpoints (step nodes 1919 -> 1903, Unsqueeze 48 -> 32; scene unchanged),
+  with SQNR/checker/ScatterND parity identical to main.
 
 - MKT-1382 (epilogue-fusion-aware extraction costing): extraction pricing
   now credits producer-consumer epilogue fusions the target execution
