@@ -74,8 +74,10 @@ from markat.egraph.pass_runner import (
     _batch_norm_spelling,
     _cleanup_unused_submodules_and_buffers,
     _conv_spelling,
+    _group_norm_spelling,
     _is_whole_block_node,
     _layer_norm_spelling,
+    _rms_norm_spelling,
     _sdpa_spelling,
     resynthesize_linear_modules,
     run_egraph_simplification,
@@ -1033,6 +1035,7 @@ def _build_recipe(
                 _ref_key(build(mask_node)) if mask_node is not None else None,
                 sdpa_attrs,
             )
+<<<<<<< HEAD
         if descriptor.name == "conv1d_functional":
             spelling_c1 = _conv_spelling(value, 1)
             if spelling_c1 is None:
@@ -1058,6 +1061,29 @@ def _build_recipe(
                 _ref_key(build(rm_node)) if rm_node is not None else None,
                 _ref_key(build(rv_node)) if rv_node is not None else None,
                 bn_attrs,
+            )
+        if descriptor.name == "rms_norm_functional":
+            spelling_rn = _rms_norm_spelling(value)
+            if spelling_rn is None:
+                return None
+            x_node, w_node, rn_attrs = spelling_rn
+            return (
+                "rms_norm",
+                _ref_key(build(x_node)),
+                _ref_key(build(w_node)) if w_node is not None else None,
+                rn_attrs,
+            )
+        if descriptor.name == "group_norm_functional":
+            spelling_gn = _group_norm_spelling(value)
+            if spelling_gn is None:
+                return None
+            x_node, w_node, b_node, gn_attrs = spelling_gn
+            return (
+                "group_norm",
+                _ref_key(build(x_node)),
+                _ref_key(build(w_node)) if w_node is not None else None,
+                _ref_key(build(b_node)) if b_node is not None else None,
+                gn_attrs,
             )
         spelling = _layer_norm_spelling(value)
         if spelling is None:

@@ -790,6 +790,24 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
         arity=(2, 6),
         batch_equivariant=True,
     ),
+    OpDescriptor(
+        name="rms_norm_functional",
+        function_targets=_resolved_targets(
+            F.rms_norm,
+            aten=(("rms_norm", "default"),),
+        ),
+        arity=(2, 4),
+        batch_equivariant=True,
+    ),
+    OpDescriptor(
+        name="group_norm_functional",
+        function_targets=_resolved_targets(
+            F.group_norm,
+            aten=(("group_norm", "default"),),
+        ),
+        arity=(2, 6),
+        batch_equivariant=True,
+    ),
     # ------------------------------------------------------------------
     # Cost-only descriptors (liftable=False): the Roofline cost model
     # classifies these targets, but they stay opaque to the e-graph

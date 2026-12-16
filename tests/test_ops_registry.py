@@ -530,6 +530,8 @@ def test_liftable_descriptors_cover_the_canonical_gate_targets() -> None:
         F.scaled_dot_product_attention,
         F.layer_norm,
         F.batch_norm,
+        F.rms_norm,
+        F.group_norm,
     }
     # ``torch.export`` graphs carry ATen overloads as their call_function
     # targets; the layout overloads resolve to the same liftable descriptors.
@@ -572,6 +574,8 @@ def test_liftable_descriptors_cover_the_canonical_gate_targets() -> None:
         ("conv1d", "default"),
         ("conv2d", "default"),
         ("batch_norm", "default"),
+        ("rms_norm", "default"),
+        ("group_norm", "default"),
         # MKT-1342: ATen elementwise spellings join the liftable descriptors.
         ("add", "Tensor"),
         ("add", "Scalar"),
@@ -1030,8 +1034,10 @@ def test_registry_descriptor_invariants() -> None:
         "layer_norm",
         "layer_norm_functional",
         "group_norm",
+        "group_norm_functional",
         "instance_norm",
         "rms_norm",
+        "rms_norm_functional",
         "batch_norm",
         "batch_norm_functional",
         "multihead_attention",
@@ -1129,6 +1135,8 @@ def test_registry_semantic_flags() -> None:
         "scaled_dot_product_attention",
         "layer_norm_functional",
         "batch_norm_functional",
+        "rms_norm_functional",
+        "group_norm_functional",
     }
     batch_equivariant = {name for name, d in OP_REGISTRY.items() if d.batch_equivariant}
     assert batch_equivariant == {
@@ -1158,8 +1166,10 @@ def test_registry_semantic_flags() -> None:
         "layer_norm",
         "layer_norm_functional",
         "group_norm",
+        "group_norm_functional",
         "instance_norm",
         "rms_norm",
+        "rms_norm_functional",
         "batch_norm",
         "batch_norm_functional",
     }
@@ -1251,6 +1261,8 @@ _REVIEWED_LIFTABLE_NAMES = frozenset(
         "scaled_dot_product_attention",
         "layer_norm_functional",
         "batch_norm_functional",
+        "rms_norm_functional",
+        "group_norm_functional",
     }
 )
 

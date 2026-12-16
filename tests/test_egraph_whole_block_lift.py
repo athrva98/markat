@@ -648,3 +648,152 @@ def test_sdpa_and_ln_values_exact_both_spellings(monkeypatch, engine) -> None:
     assert torch.equal(output, reference)
     assert len(_sdpa_nodes(gm)) == 1
     assert len(_ln_nodes(gm)) == 1
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_duplicate_rms_norm_and_group_norm_share_and_match_eager(
+    monkeypatch, engine
+) -> None:
+    """Lifted F.rms_norm and F.group_norm CSE/share and preserve exact values."""
+
+    class _NormBlocks(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.rn_w = nn.Parameter(torch.ones(8))
+            self.gn_w = nn.Parameter(torch.ones(4))
+            self.gn_b = nn.Parameter(torch.zeros(4))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            # x: (2, 4, 8) -> group_norm(num_groups=2) + rms_norm((8,))
+            g1 = F.group_norm(x, 2, self.gn_w, self.gn_b, 1e-5)
+            g2 = F.group_norm(x, 2, self.gn_w, self.gn_b, 1e-5)
+            r1 = F.rms_norm(g1 + g2, (8,), self.rn_w, 1e-6)
+            r2 = F.rms_norm(g1 + g2, (8,), self.rn_w, 1e-6)
+            return (r1 + r2) * 1.0
+
+    torch.manual_seed(11)
+    x = torch.randn(2, 4, 8)
+    gm = fx.symbolic_trace(_NormBlocks().eval())
+    events, reference, output = _run_gm(monkeypatch, engine, gm, x)
+    assert events
+    assert torch.allclose(output, reference, atol=1e-6, rtol=1e-6)
+    gn_nodes = [
+        n
+        for n in gm.graph.nodes
+        if n.op == "call_function" and n.target is torch.ops.aten.group_norm.default
+    ]
+    rn_nodes = [
+        n
+        for n in gm.graph.nodes
+        if n.op == "call_function" and n.target is torch.ops.aten.rms_norm.default
+    ]
+    assert len(gn_nodes) == 1
+    assert len(rn_nodes) == 1
+
+
+def test_rms_norm_and_group_norm_spelling_gates_and_declines(monkeypatch) -> None:
+    """Spelling validators accept valid forms and fail closed on invalid/lone-bias."""
+    from markat.egraph.pass_runner import _group_norm_spelling, _rms_norm_spelling
+
+    g = fx.Graph()
+    x = g.placeholder("x")
+    w = g.placeholder("w")
+    b = g.placeholder("b")
+
+    rn_ok = g.call_function(F.rms_norm, (x, (8,)), {"weight": w, "eps": 1e-6})
+    assert _rms_norm_spelling(rn_ok) == (x, w, ((8,), 1, 1e-6))
+
+    rn_no_eps = g.call_function(F.rms_norm, (x, (8,)))
+    assert _rms_norm_spelling(rn_no_eps) == (x, None, ((8,), 0, 0.0))
+
+    rn_bad_shape = g.call_function(F.rms_norm, (x, (0,)))
+    assert _rms_norm_spelling(rn_bad_shape) is None
+
+    rn_bad_kw = g.call_function(F.rms_norm, (x, (8,)), {"unknown": 1})
+    assert _rms_norm_spelling(rn_bad_kw) is None
+
+    gn_ok = g.call_function(F.group_norm, (x, 2), {"weight": w, "bias": b, "eps": 1e-5})
+    assert _group_norm_spelling(gn_ok) == (x, w, b, (2, 1e-5, 1))
+
+    gn_bad_groups = g.call_function(F.group_norm, (x, 0))
+    assert _group_norm_spelling(gn_bad_groups) is None
+
+    gn_bad_cudnn = g.call_function(F.group_norm, (x, 2, w, b, 1e-5, "yes"))
+    assert _group_norm_spelling(gn_bad_cudnn) is None
+
+    # Exercise remaining decline branches for _rms_norm_spelling & _group_norm_spelling.
+    assert _rms_norm_spelling(g.call_function(F.rms_norm, (x,))) is None
+    assert _rms_norm_spelling(g.call_function(F.rms_norm, (1, (8,)))) is None
+    assert _rms_norm_spelling(g.call_function(F.rms_norm, (x, (8,), w), {"weight": w})) is None
+    assert _rms_norm_spelling(g.call_function(F.rms_norm, (x, (8,), "bad_w"))) is None
+    assert _rms_norm_spelling(g.call_function(F.rms_norm, (x, (8,), w, -1.0))) is None
+
+    assert _group_norm_spelling(g.call_function(F.group_norm, (x,))) is None
+    assert _group_norm_spelling(g.call_function(F.group_norm, (1, 2))) is None
+    assert _group_norm_spelling(g.call_function(F.group_norm, (x, 2), {"bad": 1})) is None
+    assert _group_norm_spelling(g.call_function(F.group_norm, (x, 2, w), {"weight": w})) is None
+    assert _group_norm_spelling(g.call_function(F.group_norm, (x, 2, "bad_w"))) is None
+    assert _group_norm_spelling(g.call_function(F.group_norm, (x, 2, w, "bad_b"))) is None
+    assert _group_norm_spelling(g.call_function(F.group_norm, (x, 2, w, b, -0.5))) is None
+
+    # Exercise _is_algebraic_node keyword branches and _lift_graph group_norm arities.
+    from markat.egraph.pass_runner import _is_algebraic_node
+
+    assert _is_algebraic_node(rn_ok, {}) is True
+    assert _is_algebraic_node(gn_ok, {}) is True
+
+    class _GroupNormArities(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = nn.Parameter(torch.ones(4))
+            self.b = nn.Parameter(torch.zeros(4))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            a = F.group_norm(x, 2)
+            b_only = F.group_norm(a, 2, None, self.b)
+            w_only = F.group_norm(b_only, 2, self.w, None)
+            r_no_w = F.rms_norm(w_only, (8,))
+            return r_no_w * 1.0
+
+    x = torch.randn(2, 4, 8)
+    gm_arities = fx.symbolic_trace(_GroupNormArities().eval())
+    events, ref, out = _run_gm(monkeypatch, "rust", gm_arities, x)
+    assert events
+    assert torch.allclose(out, ref, atol=1e-6, rtol=1e-6)
+
+
+def test_block_templates_signature_covers_rms_and_group_norm() -> None:
+    """Exercise block_templates._whole_block_signature for rms_norm & group_norm."""
+    import markat
+
+    class _Block(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = nn.Parameter(torch.ones(4))
+            self.b = nn.Parameter(torch.zeros(4))
+            self.rw = nn.Parameter(torch.ones(8))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            g = F.group_norm(x, 2, self.w, self.b, 1e-5)
+            r = F.rms_norm(g, (8,), self.rw, 1e-6)
+            return r * 1.0
+
+    class _RepeatedNorms(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.b0 = _Block()
+            self.b1 = _Block()
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.b1(self.b0(x))
+
+    x = torch.randn(2, 4, 8)
+    model = _RepeatedNorms().eval()
+    with torch.no_grad():
+        ref = model(x)
+    gm, _ = markat.simplify(model, example_inputs=x)
+    with torch.no_grad():
+        out = gm(x)
+    assert torch.allclose(out, ref, atol=1e-5, rtol=1e-5)
+
+

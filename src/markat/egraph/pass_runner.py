@@ -81,6 +81,8 @@ _ACCEPTED_KWARGS: dict[str, frozenset[str]] = {
         {"attn_mask", "dropout_p", "is_causal", "scale", "enable_gqa"}
     ),
     "layer_norm_functional": frozenset({"weight", "bias", "eps", "cudnn_enable"}),
+    "rms_norm_functional": frozenset({"weight", "eps"}),
+    "group_norm_functional": frozenset({"weight", "bias", "eps", "cudnn_enabled"}),
 }
 
 
@@ -641,6 +643,90 @@ def _batch_norm_spelling(
     return (x_node, weight, bias, running_mean, running_var, attrs)
 
 
+def _rms_norm_spelling(
+    node: fx.Node,
+) -> tuple[fx.Node, fx.Node | None, tuple[tuple[int, ...], int, float]] | None:
+    """Accepted RMSNorm spelling plus canonical attrs, or ``None`` (MKT-1701).
+
+    Returns ``(input, weight_or_None, (normalized_shape, has_eps, eps))`` for
+    ``F.rms_norm(input, normalized_shape[, weight[, eps]])`` and
+    ``aten.rms_norm.default``.
+    """
+    if not 2 <= len(node.args) <= 4:
+        return None
+    if not isinstance(node.args[0], fx.Node):
+        return None
+    if set(node.kwargs) - {"weight", "eps"}:
+        return None
+    for offset, name in enumerate(("weight", "eps")):
+        if len(node.args) > 2 + offset and name in node.kwargs:
+            return None
+    raw_shape = node.args[1]
+    if not isinstance(raw_shape, (tuple, list)) or not raw_shape:
+        return None
+    if any(
+        isinstance(dim, bool) or not isinstance(dim, int) or dim <= 0
+        for dim in raw_shape
+    ):
+        return None
+    normalized_shape = tuple(int(dim) for dim in raw_shape)
+    weight = node.args[2] if len(node.args) > 2 else node.kwargs.get("weight")
+    if not (weight is None or isinstance(weight, fx.Node)):
+        return None
+    eps_raw = node.args[3] if len(node.args) > 3 else node.kwargs.get("eps")
+    if eps_raw is None:
+        return (node.args[0], weight, (normalized_shape, 0, 0.0))
+    eps = _numeric_literal(eps_raw)
+    if eps is None or eps < 0.0:
+        return None
+    return (node.args[0], weight, (normalized_shape, 1, eps))
+
+
+def _group_norm_spelling(
+    node: fx.Node,
+) -> tuple[fx.Node, fx.Node | None, fx.Node | None, tuple[int, float, int]] | None:
+    """Accepted GroupNorm spelling plus canonical attrs, or ``None`` (MKT-1701).
+
+    Returns ``(input, weight_or_None, bias_or_None, (num_groups, eps,
+    cudnn_enabled))`` for ``F.group_norm`` and ``aten.group_norm.default``.
+    """
+    if not 2 <= len(node.args) <= 6:
+        return None
+    if not isinstance(node.args[0], fx.Node):
+        return None
+    if set(node.kwargs) - {"weight", "bias", "eps", "cudnn_enabled"}:
+        return None
+    for offset, name in enumerate(("weight", "bias", "eps", "cudnn_enabled")):
+        if len(node.args) > 2 + offset and name in node.kwargs:
+            return None
+    num_groups = node.args[1]
+    if isinstance(num_groups, bool) or not isinstance(num_groups, int) or num_groups <= 0:
+        return None
+
+    def _resolved_node(name: str, position: int) -> fx.Node | None | object:
+        value = node.args[position] if len(node.args) > position else node.kwargs.get(name)
+        if value is None or isinstance(value, fx.Node):
+            return value
+        return object()
+
+    weight = _resolved_node("weight", 2)
+    bias = _resolved_node("bias", 3)
+    if not (weight is None or isinstance(weight, fx.Node)):
+        return None
+    if not (bias is None or isinstance(bias, fx.Node)):
+        return None
+    eps_value = node.args[4] if len(node.args) > 4 else node.kwargs.get("eps", 1e-5)
+    eps = _numeric_literal(eps_value)
+    if eps is None or eps < 0.0:
+        return None
+    cudnn_value = (
+        node.args[5] if len(node.args) > 5 else node.kwargs.get("cudnn_enabled", True)
+    )
+    if not isinstance(cudnn_value, bool):
+        return None
+    return (node.args[0], weight, bias, (int(num_groups), eps, int(cudnn_value)))
+
+
 def _broadcast_batch_extents(
     shapes: list[tuple[int, ...]],
 ) -> tuple[int, ...] | None:
@@ -905,6 +991,8 @@ _WHOLE_BLOCK_DESCRIPTOR_NAMES = frozenset(
         "layer_norm_functional",
         "conv1d_functional",
         "batch_norm_functional",
+        "rms_norm_functional",
+        "group_norm_functional",
     }
 )
 
@@ -938,6 +1026,8 @@ _CLONE_CONTRACTION_USERS = frozenset(
         "scaled_dot_product_attention",
         "layer_norm_functional",
         "batch_norm_functional",
+        "rms_norm_functional",
+        "group_norm_functional",
     }
 )
 
@@ -1062,6 +1152,10 @@ def _is_algebraic_node(node: fx.Node, modules: dict[str, nn.Module]) -> bool:
             return _conv_spelling(node, 2) is not None
         if descriptor.name == "batch_norm_functional":
             return _batch_norm_spelling(node) is not None
+        if descriptor.name == "rms_norm_functional":
+            return _rms_norm_spelling(node) is not None
+        if descriptor.name == "group_norm_functional":
+            return _group_norm_spelling(node) is not None
         return True
     if descriptor is not None and descriptor.name == "addmm":
         # No keywords: positional scales (five-argument form) or the omitted
@@ -1090,6 +1184,10 @@ def _is_algebraic_node(node: fx.Node, modules: dict[str, nn.Module]) -> bool:
         return descriptor.liftable and _conv_spelling(node, 2) is not None
     if descriptor is not None and descriptor.name == "batch_norm_functional":
         return descriptor.liftable and _batch_norm_spelling(node) is not None
+    if descriptor is not None and descriptor.name == "rms_norm_functional":
+        return descriptor.liftable and _rms_norm_spelling(node) is not None
+    if descriptor is not None and descriptor.name == "group_norm_functional":
+        return descriptor.liftable and _group_norm_spelling(node) is not None
     # Cost-only descriptors exist so the cost model can classify their
     # targets; the gate keeps them opaque so its accepted set is unchanged.
     return descriptor is not None and descriptor.liftable
@@ -2021,6 +2119,22 @@ def _emitted_dtype(
                     float(attrs[1]),
                     bool(attrs[2]),
                 )
+            elif enode.op == "rms_norm":
+                result = torch.ops.aten.rms_norm.default(
+                    args[0],
+                    list(attrs[0]),
+                    args[1] if len(args) > 1 else None,
+                    float(attrs[2]) if attrs[1] else None,
+                )
+            elif enode.op == "group_norm":
+                result = torch.ops.aten.group_norm.default(
+                    args[0],
+                    int(attrs[0]),
+                    args[1] if len(args) > 1 else None,
+                    args[2] if len(args) > 2 else None,
+                    float(attrs[1]),
+                    bool(attrs[2]),
+                )
             else:
                 return None
     except Exception:
@@ -2337,7 +2451,7 @@ def _make_enode_cost_fn(
             else:
                 flops = 0.0
                 mem_bytes = 0.0
-        elif enode.op in ("layer_norm", "batch_norm"):
+        elif enode.op in ("layer_norm", "batch_norm", "rms_norm", "group_norm"):
             # MKT-1379: ~5 FLOPs per element (mean, variance, normalise,
             # affine) -- the norm rate the cost model charges module norms;
             # traffic is every operand (weight/bias included) plus output.
@@ -4152,6 +4266,107 @@ def run_egraph_simplification(
                                 ENode("batch_norm", bn_args, bn_attrs),
                                 ClassMeta(shape=x_shape, dtype=x_dtype, is_const=is_const),
                             )
+            elif op_name == "rms_norm_functional":
+                spelling_rn = _rms_norm_spelling(node)
+                if spelling_rn is not None:
+                    x_node, w_node, rn_attrs = spelling_rn
+                    normalized_shape = rn_attrs[0]
+                    c_x = _lift_arg(x_node)
+                    c_w = _lift_arg(w_node) if w_node is not None else None
+                    if c_x is not None and (w_node is None or c_w is not None):
+                        x_shape = concrete_shape(
+                            eg.classes[eg.find(c_x)].meta.shape
+                        )
+                        w_shape = (
+                            concrete_shape(eg.classes[eg.find(c_w)].meta.shape)
+                            if c_w is not None
+                            else None
+                        )
+                        x_dtype = _lifted_node_dtype(x_node)
+                        node_dtype_rn = _lifted_node_dtype(node)
+                        suffix = (
+                            x_shape[-len(normalized_shape) :]
+                            if x_shape is not None and len(normalized_shape) <= len(x_shape)
+                            else None
+                        )
+                        if (
+                            x_shape is not None
+                            and suffix == normalized_shape
+                            and (w_node is None or w_shape == normalized_shape)
+                            and x_dtype in _MEASURED_FLOAT_DTYPES
+                            and (w_node is None or _lifted_node_dtype(w_node) == x_dtype)
+                            and (node_dtype_rn is None or node_dtype_rn == x_dtype)
+                        ):
+                            rn_args = (c_x, c_w) if c_w is not None else (c_x,)
+                            lifted_cid = eg.add(
+                                ENode("rms_norm", rn_args, rn_attrs),
+                                ClassMeta(
+                                    shape=x_shape,
+                                    dtype=x_dtype,
+                                    is_const=is_const,
+                                ),
+                            )
+            elif op_name == "group_norm_functional":
+                spelling_gn = _group_norm_spelling(node)
+                if spelling_gn is not None:
+                    x_node, w_node, b_node, gn_attrs = spelling_gn
+                    num_groups = gn_attrs[0]
+                    c_x = _lift_arg(x_node)
+                    c_w = _lift_arg(w_node) if w_node is not None else None
+                    c_b = _lift_arg(b_node) if b_node is not None else None
+                    if (
+                        c_x is not None
+                        and (w_node is None or c_w is not None)
+                        and (b_node is None or c_b is not None)
+                    ):
+                        x_shape = concrete_shape(
+                            eg.classes[eg.find(c_x)].meta.shape
+                        )
+                        w_shape = (
+                            concrete_shape(eg.classes[eg.find(c_w)].meta.shape)
+                            if c_w is not None
+                            else None
+                        )
+                        b_shape = (
+                            concrete_shape(eg.classes[eg.find(c_b)].meta.shape)
+                            if c_b is not None
+                            else None
+                        )
+                        x_dtype = _lifted_node_dtype(x_node)
+                        node_dtype_gn = _lifted_node_dtype(node)
+                        channels = (
+                            x_shape[1]
+                            if x_shape is not None and len(x_shape) >= 2
+                            else None
+                        )
+                        if (
+                            x_shape is not None
+                            and channels is not None
+                            and channels % num_groups == 0
+                            and (w_node is None or w_shape == (channels,))
+                            and (b_node is None or b_shape == (channels,))
+                            and x_dtype in _MEASURED_FLOAT_DTYPES
+                            and (w_node is None or _lifted_node_dtype(w_node) == x_dtype)
+                            and (b_node is None or _lifted_node_dtype(b_node) == x_dtype)
+                            and (node_dtype_gn is None or node_dtype_gn == x_dtype)
+                        ):
+                            if c_w is None and c_b is not None:
+                                gn_args: tuple[int, ...] = ()
+                            elif c_w is not None and c_b is not None:
+                                gn_args = (c_x, c_w, c_b)
+                            elif c_w is not None:
+                                gn_args = (c_x, c_w)
+                            else:
+                                gn_args = (c_x,)
+                            if gn_args:
+                                lifted_cid = eg.add(
+                                    ENode("group_norm", gn_args, gn_attrs),
+                                    ClassMeta(
+                                        shape=x_shape,
+                                        dtype=x_dtype,
+                                        is_const=is_const,
+                                    ),
+                                )
             elif op_name == "linear" and len(node.args) in (2, 3):
                 c_x = _lift_arg(node.args[0])
                 c_w = _lift_arg(node.args[1])
@@ -4788,6 +5003,28 @@ def run_egraph_simplification(
                             bn_opts[3],
                             False,
                             float(enode.attrs[0]),
+                            float(enode.attrs[1]),
+                            bool(enode.attrs[2]),
+                        ),
+                    )
+                elif enode.op == "rms_norm":
+                    fx_n = gm.graph.call_function(
+                        torch.ops.aten.rms_norm.default,
+                        (
+                            child_vals[0],
+                            list(enode.attrs[0]),
+                            child_vals[1] if len(child_vals) > 1 else None,
+                            float(enode.attrs[2]) if enode.attrs[1] else None,
+                        ),
+                    )
+                elif enode.op == "group_norm":
+                    fx_n = gm.graph.call_function(
+                        torch.ops.aten.group_norm.default,
+                        (
+                            child_vals[0],
+                            int(enode.attrs[0]),
+                            child_vals[1] if len(child_vals) > 1 else None,
+                            child_vals[2] if len(child_vals) > 2 else None,
                             float(enode.attrs[1]),
                             bool(enode.attrs[2]),
                         ),
