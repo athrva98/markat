@@ -15,8 +15,10 @@ import torch.fx as fx
 import torch.nn as nn
 import torch.nn.functional as F
 
+from markat.cost_model import extract_node_shape_dtype
 from markat.diagnostics.provenance import next_rewrite_key
 from markat.egraph.pass_runner import _cleanup_unused_submodules_and_buffers
+from markat.egraph.slots import concrete_shape
 from markat.frontend.metadata import resolve_attr
 from markat.quantization.protection import is_protected_module
 from markat.report import RewriteEvent
@@ -1154,5 +1156,248 @@ def vectorize_sinusoidal_pe(
 
     if changed:
         gm.graph.eliminate_dead_code()
+        gm.recompile()
+    return events
+
+
+_TRANSPOSE_TARGETS = (torch.transpose, torch.ops.aten.transpose.int)
+_FLATTEN_TARGETS = (torch.flatten, torch.ops.aten.flatten.using_ints)
+_RESHAPE_TARGETS = (
+    torch.reshape,
+    torch.ops.aten.reshape.default,
+    torch.ops.aten.view.default,
+)
+
+
+def _is_transpose_1_2(node: fx.Node) -> bool:
+    """True when *node* swaps dims 1 and 2 on a 3D tensor."""
+    if not (
+        (node.op == "call_function" and node.target in _TRANSPOSE_TARGETS)
+        or (node.op == "call_method" and node.target == "transpose")
+    ):
+        return False
+    if len(node.args) != 3 or node.kwargs or not isinstance(node.args[0], fx.Node):
+        return False
+    d0, d1 = node.args[1], node.args[2]
+    if any(isinstance(d, bool) or not isinstance(d, int) for d in (d0, d1)):
+        return False
+    norm = {d + 3 if d < 0 else d for d in (d0, d1)}
+    return norm == {1, 2}
+
+
+def _is_flatten_2_3(node: fx.Node) -> bool:
+    """True when *node* flattens dims 2..3 on a 4D tensor."""
+    if not (
+        (node.op == "call_function" and node.target in _FLATTEN_TARGETS)
+        or (node.op == "call_method" and node.target == "flatten")
+    ):
+        return False
+    if not node.args or not isinstance(node.args[0], fx.Node) or len(node.args) > 3:
+        return False
+    if set(node.kwargs) - {"start_dim", "end_dim"}:
+        return False
+    start_dim = node.args[1] if len(node.args) > 1 else node.kwargs.get("start_dim", 0)
+    end_dim = node.args[2] if len(node.args) > 2 else node.kwargs.get("end_dim", -1)
+    if isinstance(start_dim, bool) or not isinstance(start_dim, int):
+        return False
+    if isinstance(end_dim, bool) or not isinstance(end_dim, int):
+        return False
+    return start_dim == 2 and end_dim in (3, -1)
+
+
+def _is_reshape_or_view(node: fx.Node) -> bool:
+    """True when *node* is a reshape/view call with a tensor first argument."""
+    return bool(
+        node.args
+        and isinstance(node.args[0], fx.Node)
+        and (
+            (node.op == "call_function" and node.target in _RESHAPE_TARGETS)
+            or (node.op == "call_method" and node.target in ("reshape", "view"))
+        )
+    )
+
+
+def _extract_linear_weights(
+    node: fx.Node,
+    modules: dict[str, nn.Module],
+    gm: fx.GraphModule,
+) -> tuple[fx.Node, torch.Tensor, torch.Tensor | None] | None:
+    """Extract ``(input_node, weight, bias)`` from an ``nn.Linear`` or ``F.linear`` node."""
+    if node.op == "call_module":
+        mod = modules.get(str(node.target))
+        if (
+            type(mod) is not nn.Linear
+            or len(node.args) != 1
+            or not isinstance(node.args[0], fx.Node)
+            or node.kwargs
+        ):
+            return None
+        if mod._forward_hooks or mod._forward_pre_hooks or mod._backward_hooks:
+            return None
+        return (node.args[0], mod.weight, mod.bias)
+
+    if node.op == "call_function" and node.target in _LINEAR_FUNCTION_TARGETS:
+        if len(node.args) < 2 or len(node.args) > 3 or not isinstance(node.args[0], fx.Node):
+            return None
+        if set(node.kwargs) - {"bias"} or (len(node.args) == 3 and "bias" in node.kwargs):
+            return None
+        w_arg = node.args[1]
+        b_arg = node.args[2] if len(node.args) == 3 else node.kwargs.get("bias")
+        if not isinstance(w_arg, fx.Node) or w_arg.op != "get_attr":
+            return None
+        w = resolve_attr(gm, str(w_arg.target))
+        if not isinstance(w, torch.Tensor) or w.ndim != 2:
+            return None
+        b: torch.Tensor | None = None
+        if b_arg is not None:
+            if not isinstance(b_arg, fx.Node) or b_arg.op != "get_attr":
+                return None
+            b_val = resolve_attr(gm, str(b_arg.target))
+            if not isinstance(b_val, torch.Tensor) or b_val.ndim != 1 or b_val.shape[0] != w.shape[0]:
+                return None
+            b = b_val
+        return (node.args[0], w, b)
+    return None
+
+
+def lower_4d_linear_to_conv1x1(
+    gm: fx.GraphModule,
+    *,
+    skip_rewrites: set[str] | None = None,
+    protected_module_patterns: Sequence[str] = (),
+) -> list[RewriteEvent]:
+    """Lower 4D ``flatten(2)->transpose(1,2)->Linear->transpose(1,2)->reshape`` chains to ``Conv2d(k=1)``.
+
+    Preserves exact contraction FLOPs and parameter count while eliminating four
+    layout/transpose nodes per matched block. Every structural, shape, dtype,
+    device, and module-protection guard must hold; mismatches leave the chain
+    unchanged.
+    """
+    events: list[RewriteEvent] = []
+    modules = dict(gm.named_modules())
+    existing_names = set(modules)
+    conv_idx = 0
+    lowered_any = False
+
+    for reshape_node in list(gm.graph.nodes):
+        if not _is_reshape_or_view(reshape_node):
+            continue
+        t_out_node = reshape_node.args[0]
+        if not isinstance(t_out_node, fx.Node) or len(t_out_node.users) != 1:
+            continue
+        if not _is_transpose_1_2(t_out_node):
+            continue
+
+        linear_node = t_out_node.args[0]
+        if not isinstance(linear_node, fx.Node) or len(linear_node.users) != 1:
+            continue
+        if _sibling_is_protected(linear_node, protected_module_patterns):
+            continue
+        extracted = _extract_linear_weights(linear_node, modules, gm)
+        if extracted is None:
+            continue
+        t_in_node, weight, bias = extracted
+        if len(t_in_node.users) != 1 or not _is_transpose_1_2(t_in_node):
+            continue
+
+        flatten_node = t_in_node.args[0]
+        if not isinstance(flatten_node, fx.Node) or len(flatten_node.users) != 1:
+            continue
+        if not _is_flatten_2_3(flatten_node):
+            continue
+
+        x_node = flatten_node.args[0]
+        if not isinstance(x_node, fx.Node):
+            continue
+
+        x_shape_raw, x_dtype = extract_node_shape_dtype(x_node)
+        x_shape = concrete_shape(x_shape_raw)
+        out_shape = concrete_shape(extract_node_shape_dtype(reshape_node)[0])
+        flat_shape = concrete_shape(extract_node_shape_dtype(flatten_node)[0])
+        t_in_shape = concrete_shape(extract_node_shape_dtype(t_in_node)[0])
+        lin_shape = concrete_shape(extract_node_shape_dtype(linear_node)[0])
+        t_out_shape = concrete_shape(extract_node_shape_dtype(t_out_node)[0])
+
+        c_out, c_in = int(weight.shape[0]), int(weight.shape[1])
+        if (
+            x_shape is None
+            or len(x_shape) != 4
+            or any(d <= 0 for d in x_shape)
+            or x_shape[1] != c_in
+        ):
+            continue
+        bsz, _, height, width = x_shape
+        hw = height * width
+        if (
+            flat_shape != (bsz, c_in, hw)
+            or t_in_shape != (bsz, hw, c_in)
+            or lin_shape != (bsz, hw, c_out)
+            or t_out_shape != (bsz, c_out, hw)
+            or out_shape != (bsz, c_out, height, width)
+        ):
+            continue
+        if not isinstance(x_dtype, torch.dtype) or x_dtype != weight.dtype:
+            continue
+        if bias is not None and (bias.dtype != weight.dtype or bias.device != weight.device):
+            continue
+
+        rewrite_id = next_rewrite_key(gm, "algebraic", "linear_4d_to_conv1x1")
+        if skip_rewrites and rewrite_id in skip_rewrites:
+            continue
+
+        while f"conv1x1_{conv_idx}" in existing_names:
+            conv_idx += 1
+        conv_name = f"conv1x1_{conv_idx}"
+        conv_idx += 1
+        existing_names.add(conv_name)
+
+        conv = nn.Conv2d(c_in, c_out, kernel_size=1, bias=(bias is not None)).to(
+            device=weight.device, dtype=weight.dtype
+        )
+        with torch.no_grad():
+            conv.weight.copy_(weight.detach().reshape(c_out, c_in, 1, 1))
+            if bias is not None and conv.bias is not None:
+                conv.bias.copy_(bias.detach())
+        gm.add_submodule(conv_name, conv)
+
+        with gm.graph.inserting_before(reshape_node):
+            conv_node = gm.graph.call_module(conv_name, (x_node,))
+            conv_node.meta["markat_shape"] = out_shape
+            conv_node.meta["markat_dtype"] = x_dtype
+            lineage = linear_node.meta.get("markat_lineage")
+            if lineage is not None:
+                conv_node.meta["markat_lineage"] = lineage
+
+        reshape_node.replace_all_uses_with(conv_node)
+        for dead in (reshape_node, t_out_node, linear_node, t_in_node, flatten_node):
+            if not dead.users:
+                gm.graph.erase_node(dead)
+
+        lowered_any = True
+        events.append(
+            RewriteEvent(
+                phase="algebraic",
+                rule_name="linear_4d_to_conv1x1",
+                description=(
+                    f"Lowered 4D flatten-transpose-Linear-transpose-reshape chain "
+                    f"({c_in}->{c_out}, {height}x{width}) to 1x1 Conv2d {conv_name!r}"
+                ),
+                rewrite_id=rewrite_id,
+                target_nodes=(
+                    flatten_node.name,
+                    t_in_node.name,
+                    linear_node.name,
+                    t_out_node.name,
+                    reshape_node.name,
+                    conv_node.name,
+                ),
+                carried_lineage=(lineage,) if lineage is not None else (),
+            )
+        )
+
+    if lowered_any:
+        gm.graph.eliminate_dead_code()
+        _cleanup_unused_submodules_and_buffers(gm)
+        gm.graph.lint()
         gm.recompile()
     return events

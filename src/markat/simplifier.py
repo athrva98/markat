@@ -52,6 +52,7 @@ from markat.passes.fusion import (
     eliminate_identities_and_cse,
     fuse_horizontal_convs,
     fuse_horizontal_linears,
+    lower_4d_linear_to_conv1x1,
     vectorize_sinusoidal_pe,
 )
 from markat.passes.identities import eliminate_aten_scalar_identities
@@ -638,6 +639,16 @@ class MarkatSimplifier:
                 fusion_batches.append(
                     vectorize_sinusoidal_pe(gm, skip_rewrites=skip_rewrites)
                 )
+            _scan("algebraic", gm)
+            fusion_batches.append(
+                lower_4d_linear_to_conv1x1(
+                    gm,
+                    skip_rewrites=skip_rewrites,
+                    protected_module_patterns=tuple(
+                        self.config.quantization.protected_module_patterns
+                    ),
+                )
+            )
             _scan("algebraic", gm)
             fusion_batches.append(
                 eliminate_identities_and_cse(
