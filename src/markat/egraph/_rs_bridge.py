@@ -695,28 +695,83 @@ class EGraphEngine:
         class_bytes: Any = None,
         bindings: Any = None,
     ) -> dict[int, tuple[float, ENode]]:
-        """Extract the minimum-cost acyclic DAG (MKT-203).
+        """Extract the minimum-cost acyclic DAG (MKT-203)."""
+        selection, _solution = self.extract_best_with_stats(
+            node_cost_fn,
+            roots,
+            max_expansions=max_expansions,
+            max_peak_memory_bytes=max_peak_memory_bytes,
+            class_bytes=class_bytes,
+            bindings=bindings,
+        )
+        return selection
 
-        The island is built in Python from the mirror (candidate e-nodes, their
-        costs through ``node_cost_fn``, children, and roots) and the selection
-        is computed by the native single-payment solver, which is authoritative
-        when the extension is active. When ``node_cost_fn`` is the standard
-        cost model (it carries the ``_markat_cost_params`` marker), the
-        island's node costs are priced in one native batch instead of one
-        Python closure call per e-node (MKT-1380); the batch declines to
-        per-node Python pricing for custom cost functions and for inputs
-        the native pricer does not reproduce exactly. ``max_expansions=None``
-        keeps the product default; the fallback switch counts expansions,
-        never time, so host load cannot starve the exact search into the
-        greedy fallback. ``max_peak_memory_bytes`` optionally bounds peak live
-        activation memory (MKT-332).
-        """
+    def extract_best_with_stats(
+        self,
+        node_cost_fn: Any,
+        roots: Any = None,
+        max_expansions: int | None = None,
+        *,
+        max_peak_memory_bytes: float | None = None,
+        class_bytes: Any = None,
+        bindings: Any = None,
+    ) -> tuple[dict[int, tuple[float, ENode]], Any]:
+        """Extract the minimum-cost acyclic DAG and return solver provenance (MKT-203)."""
         from markat.egraph.extract import (
             MAX_EXACT_EXPANSIONS,
+            MAX_EXACT_NODES,
             Solution,
             class_activation_bytes,
-            extract_best,
+            extract_best_with_stats,
         )
+
+        params = getattr(node_cost_fn, "_markat_cost_params", None)
+        if (
+            params is not None
+            and max_peak_memory_bytes is None
+            and class_bytes is None
+            and hasattr(self._graph, "extract_best_native")
+        ):
+            bindings_map: dict[str, int] = params["bindings"]
+            if all(_I64_MIN <= value <= _I64_MAX for value in bindings_map.values()):
+                fusion = params.get("fusion") or {}
+                known_dtypes = [
+                    tag
+                    for tag, dtype_obj in self._dtypes.items()
+                    if not isinstance(dtype_obj, str)
+                ]
+                native_out = self._graph.extract_best_native(
+                    None if roots is None else list(roots),
+                    list(bindings_map.items()),
+                    params["work_scale"],
+                    params["op_tiebreak"],
+                    params["const_op_cost"],
+                    known_dtypes,
+                    fusion.get("epilogue_producers"),
+                    fusion.get("epilogue_consumers"),
+                    fusion.get("epilogue_rebate_copies"),
+                    fusion.get("reformat_producers"),
+                    fusion.get("reformat_consumers"),
+                    fusion.get("reformat_edge_copies"),
+                    MAX_EXACT_NODES,
+                    MAX_EXACT_EXPANSIONS if max_expansions is None else max_expansions,
+                )
+                if native_out is not None:
+                    native_result, mode, exact, total, bound, greedy_total, expansions = native_out
+                    selection = {
+                        cid: (float(cost), ENode(op, tuple(args), tuple(attrs)))
+                        for cid, cost, op, args, attrs in native_result
+                    }
+                    solution = Solution(
+                        (),
+                        mode,
+                        bool(exact),
+                        float(total),
+                        float(bound),
+                        float(greedy_total),
+                        int(expansions),
+                    )
+                    return selection, solution
 
         self._ensure_synced()
 
@@ -789,7 +844,7 @@ class EGraphEngine:
             if params is None
             else lambda enodes: self._price_standard_batch(enodes, params)
         )
-        return extract_best(
+        return extract_best_with_stats(
             self,
             node_cost_fn,
             roots,

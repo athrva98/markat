@@ -403,19 +403,21 @@ def _run_extract_stats(entry: CorpusEntry, config: Any) -> dict[str, Any]:
     (possibly perturbed) pipeline config, so a mutated run reports the same
     empty-provenance shape a user would get.
     """
-    import markat.egraph.extract as extract_mod
+    from markat.egraph._rs_bridge import EGraphEngine
 
     solutions: list[Any] = []
-    real_extract = extract_mod.extract_best
+    real_extract = EGraphEngine.extract_best
 
-    def capturing_extract(graph: Any, node_cost_fn: Any, roots: Any = None, **kwargs: Any) -> Any:
-        selection, solution = extract_mod.extract_best_with_stats(
-            graph, node_cost_fn, roots, **kwargs
+    def capturing_extract(
+        self_engine: Any, node_cost_fn: Any, roots: Any = None, **kwargs: Any
+    ) -> Any:
+        selection, solution = self_engine.extract_best_with_stats(
+            node_cost_fn, roots, **kwargs
         )
         solutions.append(solution)
         return selection
 
-    extract_mod.extract_best = capturing_extract
+    setattr(EGraphEngine, "extract_best", capturing_extract)
     try:
         torch.manual_seed(entry.seed)
         model = entry.build()
@@ -427,7 +429,7 @@ def _run_extract_stats(entry: CorpusEntry, config: Any) -> dict[str, Any]:
             dynamic_shapes=entry.dynamic_shapes,
         )
     finally:
-        extract_mod.extract_best = real_extract
+        setattr(EGraphEngine, "extract_best", real_extract)
 
     return {
         "modes": [solution.mode for solution in solutions],
