@@ -138,6 +138,8 @@ class ClassMeta:
     #: Live parent-use count (fanout) updated across ``add``, ``merge``, and
     #: ``rebuild`` (MKT-1503 / #331).
     fanout: int = 0
+    #: Approximation error bound for symbolic weight expressions (MKT-1801).
+    error_bound: float | None = None
 
     @property
     def dtype_conflict(self) -> bool:
@@ -223,6 +225,13 @@ class ClassMeta:
         ):
             self.contiguity = "mixed"
         self.fanout = max(self.fanout, other.fanout)
+        if other.error_bound is not None:
+            if self.error_bound is None:
+                self.error_bound = other.error_bound
+            elif math.isnan(self.error_bound) or math.isnan(other.error_bound):
+                self.error_bound = float("nan")
+            else:
+                self.error_bound = max(self.error_bound, other.error_bound)
 
 
 #: Operators that preserve the element multiset of a single operand (layout

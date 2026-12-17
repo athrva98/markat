@@ -41,6 +41,7 @@ from markat.egraph.core import (
     derived_const_bounds,
     interval_neg,
 )
+from markat.egraph.lazy_weights import is_symbolic_weight_op, propagate_weight_meta
 from markat.egraph.scheduler import partition_rules_by_tier
 from markat.egraph.slots import Layout, SymDim, canonical_dim, slot_algebra_enabled
 
@@ -493,31 +494,39 @@ class EGraphEngine:
             *extra,
         )
         canonical = ENode(node.op, canonical_args, node.attrs)
+        local_meta = meta
+        if is_symbolic_weight_op(canonical.op):
+            child_metas = [
+                self._classes[self.find(arg)].meta if self.find(arg) in self._classes else None
+                for arg in canonical.args
+            ]
+            local_meta = propagate_weight_meta(canonical, child_metas, meta)
         existing = self._classes.get(cid)
         if existing is not None:
-            if meta is not None:
-                if (bounds is not None and meta.const_bounds is None) or (
-                    interval is not None and meta.interval is None
+            if local_meta is not None:
+                if (bounds is not None and local_meta.const_bounds is None) or (
+                    interval is not None and local_meta.interval is None
                 ):
-                    merged = copy.copy(meta)
+                    merged = copy.copy(local_meta)
                     merged.const_bounds = bounds
                     merged.interval = interval
                     existing.meta.merge_from(merged)
                 else:
-                    existing.meta.merge_from(meta)
+                    existing.meta.merge_from(local_meta)
             existing.nodes[canonical] = None
             return cid
 
         class_meta = ClassMeta(
-            shape=meta.shape if meta is not None else None,
-            dtype=meta.dtype if meta is not None else None,
-            is_const=meta.is_const if meta is not None else False,
-            scalar_val=meta.scalar_val if meta is not None else None,
+            shape=local_meta.shape if local_meta is not None else None,
+            dtype=local_meta.dtype if local_meta is not None else None,
+            is_const=local_meta.is_const if local_meta is not None else False,
+            scalar_val=local_meta.scalar_val if local_meta is not None else None,
             const_bounds=bounds,
             interval=interval,
-            conflict=meta.conflict if meta is not None else None,
-            contiguity=meta.contiguity if meta is not None else None,
-            fanout=int(meta.fanout) if meta is not None else 0,
+            conflict=local_meta.conflict if local_meta is not None else None,
+            contiguity=local_meta.contiguity if local_meta is not None else None,
+            fanout=int(local_meta.fanout) if local_meta is not None else 0,
+            error_bound=local_meta.error_bound if local_meta is not None else None,
         )
         if canonical.args and canonical.op != "var":
             if all(self._classes[self.find(arg)].meta.is_const for arg in canonical.args):
@@ -542,6 +551,13 @@ class EGraphEngine:
             survivor_view.nodes[node] = None
         survivor_view.meta.merge_from(merged.meta)
         return survivor
+
+    def class_error_bound(self, cid: int) -> float | None:
+        """Return the approximation error bound for e-class ``cid``."""
+        if hasattr(self._graph, "class_error_bound"):
+            return self._graph.class_error_bound(cid)
+        self._ensure_synced()
+        return self._classes[self.find(cid)].meta.error_bound
 
     def rebuild(self) -> None:
         self._graph.rebuild()

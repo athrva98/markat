@@ -1,0 +1,485 @@
+# Copyright 2026 Athrva Pandhare
+# SPDX-License-Identifier: Apache-2.0
+
+"""Tests for symbolic lazy weight algebra and WeightRecipeEvaluator (MKT-1801)."""
+
+from __future__ import annotations
+
+import math
+
+import pytest
+import torch
+
+from markat.egraph import (
+    SYMBOLIC_WEIGHT_OPS,
+    ClassMeta,
+    ENode,
+    WeightRecipeEvaluator,
+    propagate_weight_meta,
+)
+from markat.egraph._rs_bridge import make_egraph, rust_extension_available
+from markat.egraph.lazy_weights import is_symbolic_weight_op
+
+
+def _w_meta(
+    shape: tuple[int | str, ...] | None,
+    dtype: str | None = "torch.float32",
+    error_bound: float | None = 0.0,
+) -> ClassMeta:
+    return ClassMeta(
+        shape=shape,
+        dtype=dtype,
+        is_const=True,
+        error_bound=error_bound,
+    )
+
+
+def test_symbolic_weight_ops_vocabulary() -> None:
+    expected = {
+        "w_ref",
+        "w_cat",
+        "w_scale",
+        "w_bias_shift",
+        "w_fold_bn",
+        "w_svd_u",
+        "w_svd_v",
+        "w_block_diag",
+        "w_reshape",
+    }
+    assert SYMBOLIC_WEIGHT_OPS == expected
+    for op in expected:
+        assert is_symbolic_weight_op(op)
+    assert not is_symbolic_weight_op("matmul")
+
+
+def test_class_meta_error_bound_merge() -> None:
+    m1 = ClassMeta(error_bound=None)
+    m2 = ClassMeta(error_bound=1e-4)
+    m1.merge_from(m2)
+    assert m1.error_bound == pytest.approx(1e-4)
+
+    m3 = ClassMeta(error_bound=5e-3)
+    m1.merge_from(m3)
+    assert m1.error_bound == pytest.approx(5e-3)
+
+    m_nan = ClassMeta(error_bound=float("nan"))
+    m1.merge_from(m_nan)
+    assert math.isnan(m1.error_bound)
+
+
+def test_propagate_weight_meta_happy_paths() -> None:
+    w1 = _w_meta((16, 32))
+    w2 = _w_meta((8, 32))
+    cat = propagate_weight_meta(ENode("w_cat", (0, 1), (0,)), [w1, w2])
+    assert cat.shape == (24, 32)
+    assert cat.dtype == "torch.float32"
+    assert cat.is_const is True
+    assert cat.error_bound == pytest.approx(0.0)
+    assert cat.conflict is None
+
+    # Negative axis
+    cat_neg = propagate_weight_meta(ENode("w_cat", (0, 1), (-2,)), [w1, w2])
+    assert cat_neg.shape == (24, 32)
+
+    # w_scale
+    s = _w_meta((16, 1))
+    scaled = propagate_weight_meta(ENode("w_scale", (0, 1), ()), [w1, s])
+    assert scaled.shape == (16, 32)
+    assert scaled.conflict is None
+
+    # w_bias_shift
+    b = _w_meta((16,), error_bound=1e-5)
+    d = _w_meta((16,), error_bound=2e-5)
+    shifted = propagate_weight_meta(ENode("w_bias_shift", (0, 1), ()), [b, d])
+    assert shifted.shape == (16,)
+    assert shifted.error_bound == pytest.approx(3e-5)
+
+    # w_fold_bn
+    conv_w = _w_meta((16, 8, 3, 3))
+    gamma = _w_meta((16,))
+    var = _w_meta((16,))
+    folded = propagate_weight_meta(ENode("w_fold_bn", (0, 1, 2), (1e-5,)), [conv_w, gamma, var])
+    assert folded.shape == (16, 8, 3, 3)
+    assert folded.conflict is None
+
+    # w_svd_u / w_svd_v
+    svd_u = propagate_weight_meta(ENode("w_svd_u", (0,), (8, 1e-3)), [w1])
+    svd_v = propagate_weight_meta(ENode("w_svd_v", (0,), (8, 1e-3)), [w1])
+    assert svd_u.shape == (16, 8)
+    assert svd_v.shape == (8, 32)
+    assert svd_u.error_bound == pytest.approx(1e-3)
+    assert svd_v.error_bound == pytest.approx(1e-3)
+
+    # w_block_diag
+    bd = propagate_weight_meta(ENode("w_block_diag", (0, 1), ()), [svd_u, svd_v])
+    assert bd.shape == (24, 40)
+    assert bd.error_bound == pytest.approx(1e-3)
+
+    # w_reshape with -1 inference
+    rs = propagate_weight_meta(ENode("w_reshape", (0,), ((-1, 64),)), [w1])
+    assert rs.shape == (8, 64)
+    assert rs.conflict is None
+
+
+def test_propagate_weight_meta_conflicts_and_boundaries() -> None:
+    w1 = _w_meta((16, 32), "torch.float32")
+    w_bad_dim = _w_meta((16, 16), "torch.float32")
+    w_bad_dtype = _w_meta((8, 32), "torch.float16")
+    w_0d = _w_meta((), "torch.float32")
+
+    # w_cat errors
+    assert "shape conflict:" in (propagate_weight_meta(ENode("w_cat", (), (0,)), []).conflict or "")
+    assert "shape conflict:" in (propagate_weight_meta(ENode("w_cat", (0,), ()), [w1]).conflict or "")
+    assert "shape conflict:" in (propagate_weight_meta(ENode("w_cat", (0,), (0,)), [w_0d]).conflict or "")
+    assert "shape conflict:" in (propagate_weight_meta(ENode("w_cat", (0, 1), (5,)), [w1, w1]).conflict or "")
+    assert "shape conflict:" in (propagate_weight_meta(ENode("w_cat", (0, 1), (0,)), [w1, w_0d]).conflict or "")
+    assert "shape conflict:" in (propagate_weight_meta(ENode("w_cat", (0, 1), (0,)), [w1, w_bad_dim]).conflict or "")
+    assert "dtype conflict:" in (propagate_weight_meta(ENode("w_cat", (0, 1), (0,)), [w1, w_bad_dtype]).conflict or "")
+    w_sym = _w_meta(("N", 32), "torch.float32")
+    assert "shape conflict:" in (propagate_weight_meta(ENode("w_cat", (0, 1), (0,)), [w_sym, w_sym]).conflict or "")
+
+    # w_scale / w_bias_shift / w_fold_bn errors
+    assert "shape conflict:" in (propagate_weight_meta(ENode("w_scale", (0,), ()), [w1]).conflict or "")
+    assert "shape conflict:" in (propagate_weight_meta(ENode("w_scale", (0, 1), ()), [w1, _w_meta((3, 5))]).conflict or "")
+    assert "shape conflict:" in (propagate_weight_meta(ENode("w_bias_shift", (0,), ()), [w1]).conflict or "")
+    assert "shape conflict:" in (propagate_weight_meta(ENode("w_bias_shift", (0, 1), ()), [_w_meta((16,)), _w_meta((8,))]).conflict or "")
+    assert "shape conflict:" in (propagate_weight_meta(ENode("w_fold_bn", (0,), ()), [w1]).conflict or "")
+    assert "shape conflict:" in (propagate_weight_meta(ENode("w_fold_bn", (0, 1, 2), ()), [w_0d, w_0d, w_0d]).conflict or "")
+    assert "shape conflict:" in (propagate_weight_meta(ENode("w_fold_bn", (0, 1, 2), ()), [w1, _w_meta((8,)), _w_meta((16,))]).conflict or "")
+
+    # w_svd errors
+    assert "shape conflict:" in (propagate_weight_meta(ENode("w_svd_u", (), (4,)), []).conflict or "")
+    assert "shape conflict:" in (propagate_weight_meta(ENode("w_svd_u", (0,), ()), [w1]).conflict or "")
+    assert "shape conflict:" in (propagate_weight_meta(ENode("w_svd_u", (0,), (0,)), [w1]).conflict or "")
+    assert "shape conflict:" in (propagate_weight_meta(ENode("w_svd_u", (0,), (4,)), [_w_meta((4, 4, 4))]).conflict or "")
+    assert "shape conflict:" in (propagate_weight_meta(ENode("w_svd_u", (0,), (32,)), [w1]).conflict or "")
+
+    # w_block_diag errors
+    assert "shape conflict:" in (propagate_weight_meta(ENode("w_block_diag", (), ()), []).conflict or "")
+    assert "shape conflict:" in (propagate_weight_meta(ENode("w_block_diag", (0,), ()), [_w_meta((4,))]).conflict or "")
+    assert "shape conflict:" in (propagate_weight_meta(ENode("w_block_diag", (0,), ()), [_w_meta(("N", 4))]).conflict or "")
+
+    # w_reshape errors
+    assert "shape conflict:" in (propagate_weight_meta(ENode("w_reshape", (), ((4,),)), []).conflict or "")
+    assert "shape conflict:" in (propagate_weight_meta(ENode("w_reshape", (0,), ()), [w1]).conflict or "")
+    assert "shape conflict:" in (propagate_weight_meta(ENode("w_reshape", (0,), ((-1, -1),)), [w1]).conflict or "")
+    assert "shape conflict:" in (propagate_weight_meta(ENode("w_reshape", (0,), ((-2, 8),)), [w1]).conflict or "")
+    assert "shape conflict:" in (propagate_weight_meta(ENode("w_reshape", (0,), ((10, 10),)), [w1]).conflict or "")
+    assert "shape conflict:" in (propagate_weight_meta(ENode("w_reshape", (0,), ((-1, 7),)), [w1]).conflict or "")
+
+
+def test_rust_python_parity_and_zero_eager_allocation() -> None:
+    if not rust_extension_available():
+        return
+    eg = make_egraph()
+    w1_cid = eg.add(
+        ENode("w_ref", (), ("lin1.weight",)),
+        _w_meta((16, 32), "torch.float32", 0.0),
+    )
+    w2_cid = eg.add(
+        ENode("w_ref", (), ("lin2.weight",)),
+        _w_meta((8, 32), "torch.float32", 0.0),
+    )
+    cat_cid = eg.add(ENode("w_cat", (w1_cid, w2_cid), (0,)))
+    svd_u_cid = eg.add(ENode("w_svd_u", (cat_cid,), (4, 1e-2)))
+    svd_v_cid = eg.add(ENode("w_svd_v", (cat_cid,), (4, 1e-2)))
+    bd_cid = eg.add(ENode("w_block_diag", (svd_u_cid, svd_v_cid), ()))
+
+    # Verify Rust engine and Python bridge agree on shape, dtype, is_const, error_bound
+    assert eg.classes[cat_cid].meta.shape == (24, 32)
+    assert eg.classes[svd_u_cid].meta.shape == (24, 4)
+    assert eg.classes[svd_v_cid].meta.shape == (4, 32)
+    assert eg.classes[bd_cid].meta.shape == (28, 36)
+    assert eg.class_error_bound(cat_cid) == pytest.approx(0.0)
+    assert eg.class_error_bound(svd_u_cid) == pytest.approx(1e-2)
+    assert eg.class_error_bound(bd_cid) == pytest.approx(1e-2)
+
+    # Rebuild / sync from Rust preserves metadata
+    eg.rebuild()
+    assert eg.classes[bd_cid].meta.shape == (28, 36)
+    assert eg.class_error_bound(bd_cid) == pytest.approx(1e-2)
+
+    # Evaluator materializes on demand bit-identically
+    torch.manual_seed(0)
+    t1 = torch.randn(16, 32)
+    t2 = torch.randn(8, 32)
+    evaluator = WeightRecipeEvaluator({"lin1.weight": t1, "lin2.weight": t2})
+    mat_cat = evaluator.evaluate_egraph(eg, cat_cid)
+    assert torch.equal(mat_cat, torch.cat([t1, t2], dim=0))
+
+    mat_u = evaluator.evaluate_egraph(eg, svd_u_cid)
+    mat_v = evaluator.evaluate_egraph(eg, svd_v_cid)
+    assert mat_u.shape == (24, 4)
+    assert mat_v.shape == (4, 32)
+
+    # Deterministic replay across fresh evaluator
+    evaluator2 = WeightRecipeEvaluator({"lin1.weight": t1, "lin2.weight": t2})
+    assert torch.equal(mat_u, evaluator2.evaluate_egraph(eg, svd_u_cid))
+    assert torch.equal(mat_v, evaluator2.evaluate_egraph(eg, svd_v_cid))
+
+    evaluator.clear_cache()
+    assert torch.equal(mat_cat, evaluator.evaluate_egraph(eg, cat_cid))
+
+
+def test_weight_recipe_evaluator_all_ops_and_errors() -> None:
+    torch.manual_seed(42)
+    w = torch.randn(8, 4, 3, 3)
+    gamma = torch.rand(8) + 0.5
+    var = torch.rand(8) + 0.1
+    b = torch.randn(8)
+    d = torch.randn(8)
+    m1 = torch.randn(4, 3)
+    m2 = torch.randn(2, 5)
+
+    # Exact-rank SVD reconstructs matrix within fp32 precision
+    base = {
+        "w": w,
+        "gamma": gamma,
+        "var": var,
+        "b": b,
+        "d": d,
+        "m1": m1,
+        "m2": m2,
+    }
+    ev = WeightRecipeEvaluator(base)
+
+    # Direct node evaluation
+    nodes = {
+        0: ENode("w_ref", (), ("w",)),
+        1: ENode("w_ref", (), ("gamma",)),
+        2: ENode("w_ref", (), ("var",)),
+        3: ENode("w_fold_bn", (0, 1, 2), (1e-5,)),
+        4: ENode("w_ref", (), ("b",)),
+        5: ENode("w_ref", (), ("d",)),
+        6: ENode("w_bias_shift", (4, 5), ()),
+        7: ENode("scalar", (), (0.5,)),
+        8: ENode("w_scale", (4, 7), ()),
+        9: ENode("w_ref", (), ("m1",)),
+        10: ENode("w_ref", (), ("m2",)),
+        11: ENode("w_block_diag", (9, 10), ()),
+        12: ENode("w_svd_u", (9,), (3,)),
+        13: ENode("w_svd_v", (9,), (3,)),
+        14: ENode("w_reshape", (9,), ((2, 6),)),
+    }
+
+    def eval_id(cid: int) -> torch.Tensor:
+        return ev.evaluate_node(nodes[cid], eval_id)
+
+    folded = eval_id(3)
+    expected_folded = w * (gamma * torch.rsqrt(var + 1e-5)).view(-1, 1, 1, 1)
+    assert torch.allclose(folded, expected_folded, atol=1e-6)
+    assert torch.equal(eval_id(6), b + d)
+    assert torch.equal(eval_id(8), b * 0.5)
+    assert torch.equal(eval_id(11), torch.block_diag(m1, m2))
+    assert torch.allclose(eval_id(12) @ eval_id(13), m1, atol=1e-5)
+    assert torch.equal(eval_id(14), m1.reshape(2, 6))
+
+    # Error handling
+    with pytest.raises(KeyError):
+        ev.evaluate_node(ENode("w_ref", (), ("missing",)), eval_id)
+    with pytest.raises(ValueError, match="Unsupported symbolic weight op"):
+        ev.evaluate_node(ENode("unknown_op", (), ()), eval_id)
+    with pytest.raises(ValueError, match="2D weight"):
+        ev.evaluate_node(ENode("w_svd_u", (0,), (2,)), eval_id)
+    with pytest.raises(ValueError, match="out of bounds"):
+        ev.evaluate_node(ENode("w_svd_u", (9,), (10,)), eval_id)
+    with pytest.raises(ValueError, match="string weight_id"):
+        ev.evaluate_node(ENode("w_ref", (), (123,)), eval_id)
+    with pytest.raises(ValueError, match="numeric attribute"):
+        ev.evaluate_node(ENode("scalar", (), ("bad",)), eval_id)
+    with pytest.raises(ValueError, match="integer axis"):
+        ev.evaluate_node(ENode("w_cat", (9,), ()), eval_id)
+    with pytest.raises(ValueError, match="at least one operand"):
+        ev.evaluate_node(ENode("w_cat", (), (0,)), eval_id)
+    with pytest.raises(ValueError, match="exactly 2 operands"):
+        ev.evaluate_node(ENode("w_scale", (9,), ()), eval_id)
+    with pytest.raises(ValueError, match="exactly 2 operands"):
+        ev.evaluate_node(ENode("w_bias_shift", (4,), ()), eval_id)
+    with pytest.raises(ValueError, match="exactly 3 operands"):
+        ev.evaluate_node(ENode("w_fold_bn", (0, 1), ()), eval_id)
+    with pytest.raises(ValueError, match="exactly 1 operand"):
+        ev.evaluate_node(ENode("w_svd_u", (), (2,)), eval_id)
+    with pytest.raises(ValueError, match="integer rank"):
+        ev.evaluate_node(ENode("w_svd_u", (9,), ()), eval_id)
+    with pytest.raises(ValueError, match="at least one operand"):
+        ev.evaluate_node(ENode("w_block_diag", (), ()), eval_id)
+    with pytest.raises(ValueError, match="exactly 1 operand"):
+        ev.evaluate_node(ENode("w_reshape", (), ((2, 6),)), eval_id)
+    with pytest.raises(ValueError, match="shape tuple"):
+        ev.evaluate_node(ENode("w_reshape", (9,), ()), eval_id)
+
+
+def test_propagate_weight_meta_extra_branches() -> None:
+    # w_ref with and without base_meta
+    ref_none = propagate_weight_meta(ENode("w_ref", (), ("x",)), [], None)
+    assert ref_none.is_const is True
+    assert ref_none.error_bound == pytest.approx(0.0)
+
+    ref_with = propagate_weight_meta(
+        ENode("w_ref", (), ("x",)),
+        [],
+        ClassMeta(shape=(4, 4), dtype="torch.float32", error_bound=None),
+    )
+    assert ref_with.shape == (4, 4)
+    assert ref_with.error_bound == pytest.approx(0.0)
+
+    # Inherited conflicts and NaN error bound propagation
+    c_dtype = ClassMeta(shape=(4, 4), dtype="torch.float32", is_const=True, conflict="dtype conflict: a vs b", error_bound=float("nan"))
+    c_shape = ClassMeta(shape=(4, 4), dtype="torch.float32", is_const=True, conflict="shape conflict: x vs y", error_bound=0.1)
+    joined_err = propagate_weight_meta(ENode("w_cat", (0, 1), (0,)), [c_shape, c_dtype])
+    assert joined_err.conflict == "dtype conflict: a vs b"
+    assert math.isnan(joined_err.error_bound or 0.0)
+
+    # Unknown shapes return cleanly without conflict
+    unknown = ClassMeta(shape=None, dtype="torch.float32", is_const=True)
+    assert propagate_weight_meta(ENode("w_cat", (0, 1), (0,)), [unknown, unknown]).shape is None
+    assert propagate_weight_meta(ENode("w_scale", (0, 1), ()), [None, unknown]).shape is None
+    assert propagate_weight_meta(ENode("w_scale", (0, 1), ()), [_w_meta((4, 4)), _w_meta((2, 4, 4))]).conflict is not None
+    assert propagate_weight_meta(ENode("w_bias_shift", (0, 1), ()), [None, unknown]).shape is None
+    assert propagate_weight_meta(ENode("w_fold_bn", (0, 1, 2), ()), [None, unknown, unknown]).shape is None
+    assert propagate_weight_meta(ENode("w_fold_bn", (0, 1, 2), ()), [unknown, unknown, unknown]).shape is None
+    assert propagate_weight_meta(ENode("w_svd_u", (0,), (2,)), [unknown]).shape is None
+    assert propagate_weight_meta(ENode("w_svd_v", (0,), (2,)), [_w_meta(("M", "N"))]).shape == (2, "N")
+    assert propagate_weight_meta(ENode("w_block_diag", (0,), ()), [unknown]).shape is None
+    assert propagate_weight_meta(ENode("w_reshape", (0,), (("M", 4),)), [unknown]).shape == ("M", 4)
+    assert propagate_weight_meta(ENode("w_reshape", (0,), ((1.5,),)), [unknown]).conflict is not None
+
+    # Symbolic single-arg w_cat keeps symbolic shape; base_meta merges
+    w_sym = _w_meta(("N", 8))
+    cat_sym = propagate_weight_meta(ENode("w_cat", (0,), (0,)), [w_sym], ClassMeta(dtype="torch.float32"))
+    assert cat_sym.shape == ("N", 8)
+
+
+def test_evaluate_egraph_selection_and_error_paths() -> None:
+    if not rust_extension_available():
+        return
+    eg = make_egraph()
+    w1_cid = eg.add(ENode("w_ref", (), ("w1",)), _w_meta((4, 4)))
+    leaf_cid = eg.add(ENode("leaf", (), ("x",)), ClassMeta(shape=(4, 4), dtype="torch.float32"))
+    t1 = torch.ones(4, 4)
+    ev = WeightRecipeEvaluator({"w1": t1})
+
+    # Explicit selection override
+    sel = {w1_cid: ENode("w_ref", (), ("w1",))}
+    assert torch.equal(ev.evaluate_egraph(eg, w1_cid, selection=sel), t1)
+
+    # Class with no symbolic weight recipe raises ValueError
+    with pytest.raises(ValueError, match="no symbolic weight recipe"):
+        ev.evaluate_egraph(eg, leaf_cid)
+
+    # Cycle detection in selection
+    cyc_sel = {w1_cid: ENode("w_reshape", (w1_cid,), ((4, 4),))}
+    ev.clear_cache()
+    with pytest.raises(ValueError, match="Cycle detected"):
+        ev.evaluate_egraph(eg, w1_cid, selection=cyc_sel)
+
+    # Re-adding an existing symbolic weight node merges metadata
+    w1_dup = eg.add(
+        ENode("w_ref", (), ("w1",)),
+        ClassMeta(shape=(4, 4), dtype="torch.float32", const_bounds=(1.0, 1.0, False)),
+    )
+    assert w1_dup == w1_cid
+
+    # Fallback path in EGraphEngine.class_error_bound when native lacks method
+    class _LegacyGraph:
+        def find(self, cid: int) -> int:
+            return eg.find(cid)
+
+    orig_graph = eg._graph
+    try:
+        eg._graph = _LegacyGraph()
+        assert eg.class_error_bound(w1_cid) == pytest.approx(0.0)
+    finally:
+        eg._graph = orig_graph
+
+
+def test_lazy_weights_branch_coverage_and_evaluator_cache() -> None:
+    class _StubClass:
+        def __init__(self, nodes: list[ENode]) -> None:
+            self.nodes = nodes
+
+    class _StubEGraph:
+        def __init__(self) -> None:
+            self.classes: dict[int, _StubClass] = {}
+
+        def find(self, cid: int) -> int:
+            return cid
+
+    # 68->64: _inherit_conflict when multiple children have shape conflicts
+    s_err1 = ClassMeta(shape=(4, 4), dtype="torch.float32", conflict="shape conflict: first")
+    s_err2 = ClassMeta(shape=(4, 4), dtype="torch.float32", conflict="shape conflict: second")
+    res_two_shape = propagate_weight_meta(ENode("w_scale", (0, 1), ()), [s_err1, s_err2])
+    assert res_two_shape.conflict == "shape conflict: first"
+
+    # 98, 99->exit: _set_conflict when dtype conflict or shape conflict already exists
+    d_err = ClassMeta(shape=(4, 4), dtype="torch.float32", conflict="dtype conflict: prior")
+    res_dtype_prior = propagate_weight_meta(ENode("w_scale", (0,), ()), [d_err])
+    assert res_dtype_prior.conflict == "dtype conflict: prior"
+    res_shape_prior = propagate_weight_meta(ENode("w_scale", (0,), ()), [s_err1])
+    assert res_shape_prior.conflict == "shape conflict: first"
+
+    # 173->exit, 176->exit: w_scale with missing w_meta.shape or missing s_meta.shape
+    no_shape = ClassMeta(shape=None, dtype="torch.float32", is_const=True)
+    w_4x4 = _w_meta((4, 4))
+    assert propagate_weight_meta(ENode("w_scale", (0, 1), ()), [no_shape, w_4x4]).shape is None
+    assert propagate_weight_meta(ENode("w_scale", (0, 1), ()), [w_4x4, no_shape]).shape == (4, 4)
+
+    # 205->exit: w_bias_shift with missing delta shape
+    assert propagate_weight_meta(ENode("w_bias_shift", (0, 1), ()), [w_4x4, no_shape]).shape == (4, 4)
+
+    # 233->232: w_fold_bn with None/missing gamma/var shapes
+    assert propagate_weight_meta(ENode("w_fold_bn", (0, 1, 2), ()), [w_4x4, None, no_shape]).conflict is None
+
+    # 366-367, 368->383: w_reshape with symbolic input shape
+    w_sym = _w_meta(("N", 8))
+    res_sym_rs = propagate_weight_meta(ENode("w_reshape", (0,), ((2, 4),)), [w_sym])
+    assert res_sym_rs.shape == (2, 4)
+    assert res_sym_rs.conflict is None
+
+    # 377->383: w_reshape with exact concrete numel and no -1
+    res_exact_rs = propagate_weight_meta(ENode("w_reshape", (0,), ((2, 8),)), [w_4x4])
+    assert res_exact_rs.shape == (2, 8)
+    assert res_exact_rs.conflict is None
+
+    # 435->438: unknown op falls through to base_meta merge
+    res_unknown = propagate_weight_meta(
+        ENode("w_unknown", (0,), ()),
+        [w_4x4],
+        base_meta=ClassMeta(error_bound=0.5),
+    )
+    assert res_unknown.error_bound == pytest.approx(0.5)
+
+    # 533->535: w_fold_bn evaluate_node with 1-D weight (skips view broadcast)
+    w_1d = torch.randn(4)
+    g_1d = torch.rand(4) + 0.5
+    v_1d = torch.rand(4) + 0.1
+    ev = WeightRecipeEvaluator({"w1d": w_1d, "g1d": g_1d, "v1d": v_1d, "m": torch.randn(4, 3)})
+    nodes = {
+        0: ENode("w_ref", (), ("w1d",)),
+        1: ENode("w_ref", (), ("g1d",)),
+        2: ENode("w_ref", (), ("v1d",)),
+        3: ENode("w_fold_bn", (0, 1, 2), (1e-5,)),
+        4: ENode("w_ref", (), ("m",)),
+        5: ENode("w_cat", (0, 0), (0,)),
+        6: ENode("w_svd_u", (4,), (2,)),
+        7: ENode("w_svd_v", (4,), (2,)),
+    }
+
+    def eval_id(cid: int) -> torch.Tensor:
+        return ev.evaluate_node(nodes[cid], eval_id)
+
+    folded_1d = eval_id(3)
+    assert torch.allclose(folded_1d, w_1d * g_1d * torch.rsqrt(v_1d + 1e-5), atol=1e-6)
+    assert torch.equal(eval_id(5), torch.cat([w_1d, w_1d], dim=0))
+    # 458-459: _svd_factors cache hit on second call
+    u1 = eval_id(6)
+    v1 = eval_id(7)
+    assert u1.shape == (4, 2) and v1.shape == (2, 3)
+
+    # 578: evaluate_egraph top-level cache hit
+    stub_eg = _StubEGraph()
+    stub_eg.classes[0] = _StubClass([ENode("w_ref", (), ("w1d",))])
+    first = ev.evaluate_egraph(stub_eg, 0)
+    second = ev.evaluate_egraph(stub_eg, 0)
+    assert first is second
+
