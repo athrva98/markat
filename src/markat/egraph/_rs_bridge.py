@@ -99,6 +99,11 @@ def sdpa_head_rule_names(backend: Any = None) -> list[str]:
     return list(_require_rs_module(backend).RustEGraph.sdpa_head_rule_names())
 
 
+def horizontal_fusion_rule_names(backend: Any = None) -> list[str]:
+    """Names of the Tier-2 horizontal sibling fusion rules (MKT-1803)."""
+    return list(_require_rs_module(backend).RustEGraph.horizontal_fusion_rule_names())
+
+
 def classify_rule_tier(name: str, backend: Any = None) -> str:
     """Return ``'tier1'`` or ``'tier2'`` for a rule name via Rust (MKT-1802)."""
     if not isinstance(name, str):
@@ -558,6 +563,13 @@ class EGraphEngine:
             return self._graph.class_error_bound(cid)
         self._ensure_synced()
         return self._classes[self.find(cid)].meta.error_bound
+
+    def set_protected_patterns(self, patterns: Any) -> None:
+        """Configure precision-lock protection patterns (MKT-230, MKT-1803)."""
+        pattern_list = list(patterns)
+        if not all(isinstance(pat, str) for pat in pattern_list):
+            raise TypeError("protected patterns must be strings")
+        self._graph.set_protected_patterns(pattern_list)
 
     def rebuild(self) -> None:
         self._graph.rebuild()

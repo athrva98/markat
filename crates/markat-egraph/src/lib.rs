@@ -74,8 +74,8 @@ mod python_api {
     use crate::ematching::{ematch, Pattern, Subst};
     use crate::extract_dag::{Island, NodeSpec};
     use crate::rules::{
-        pattern_for, rule_tier, tier1_rule_names, tier2_rule_names, RULE_NAMES,
-        SDPA_HEAD_RULE_NAMES,
+        pattern_for, rule_tier, tier1_rule_names, tier2_rule_names, HORIZONTAL_FUSION_RULE_NAMES,
+        RULE_NAMES, SDPA_HEAD_RULE_NAMES,
     };
     use crate::saturation::{saturate, saturate_step, saturate_stratified};
 
@@ -585,6 +585,20 @@ mod python_api {
                 .iter()
                 .map(|name| (*name).to_string())
                 .collect()
+        }
+
+        /// Names of the Tier-2 horizontal sibling fusion rules (MKT-1803).
+        #[staticmethod]
+        fn horizontal_fusion_rule_names() -> Vec<String> {
+            HORIZONTAL_FUSION_RULE_NAMES
+                .iter()
+                .map(|name| (*name).to_string())
+                .collect()
+        }
+
+        /// Configure precision-lock protection patterns (MKT-230, MKT-1803).
+        fn set_protected_patterns(&mut self, patterns: Vec<String>) {
+            self.inner.set_protected_patterns(patterns);
         }
 
         /// Canonical slot map of a class as `(root class, attrs)`.

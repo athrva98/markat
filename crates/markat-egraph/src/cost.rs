@@ -763,6 +763,25 @@ fn price_one_inner(
                 .ok_or_else(|| "matmul traffic overflow".to_string())?;
             mem_bytes = total as f64 * dt;
         }
+        "linear" => {
+            let s0 = shape_at(0)?.clone();
+            let s1 = shape_at(1)?.clone();
+            if s0.is_empty() || s1.len() != 2 {
+                flops = 0.0;
+                mem_bytes = 0.0;
+            } else {
+                let batch_n = numel(&s0[..s0.len() - 1])?;
+                let in_f = i128::from(s1[1]);
+                let out_f = i128::from(s1[0]);
+                flops = checked_product(&[2, batch_n, in_f, out_f])? as f64;
+                let mut out_s = s0[..s0.len() - 1].to_vec();
+                out_s.push(s1[0]);
+                let total = sum_numel(&arg_shapes)?
+                    .checked_add(numel(&out_s)?)
+                    .ok_or_else(|| "linear traffic overflow".to_string())?;
+                mem_bytes = total as f64 * dt;
+            }
+        }
         "cat" => {
             let axis = int_attr(&node.attrs, 0)?;
             let first = shape_at(0)?.clone();

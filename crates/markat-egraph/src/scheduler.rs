@@ -156,7 +156,13 @@ pub fn classify_rule(name: &str) -> RuleClass {
         | "ortho_mul_conv2d"
         | "ortho_mul_matmul"
         | "sdpa_head_split_transpose"
-        | "sdpa_head_split_permute" => RuleClass::Bridge,
+        | "sdpa_head_split_permute"
+        | "horizontal_linear_fuse"
+        | "horizontal_linear_bias_fuse"
+        | "horizontal_conv1d_fuse"
+        | "horizontal_conv1d_bias_fuse"
+        | "horizontal_conv2d_fuse"
+        | "horizontal_conv2d_bias_fuse" => RuleClass::Bridge,
         _ => match name.strip_prefix("layout_canonical_") {
             Some(op) if LAYOUT_CANONICAL_OPS.contains(&op) => RuleClass::Shrinking,
             _ => RuleClass::Bridge,
@@ -342,7 +348,7 @@ mod tests {
             }
         }
         assert_eq!(tier1_count, 34);
-        assert_eq!(tier2_count, 42);
+        assert_eq!(tier2_count, 48);
 
         for name in SDPA_HEAD_RULE_NAMES {
             assert_eq!(classify_rule_tier(name), RuleTier::Tier2);

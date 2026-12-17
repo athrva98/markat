@@ -2066,6 +2066,8 @@ def _emitted_dtype(
                 result = _UNARY_EMITTED_OPS[enode.op](args[0])
             elif enode.op == "matmul":
                 result = torch.matmul(args[0], args[1])
+            elif enode.op == "linear":
+                result = F.linear(*args)
             elif enode.op == "cat":
                 result = torch.cat(args, attrs[0])
             elif enode.op == "slice":
@@ -2348,6 +2350,22 @@ def _make_enode_cost_inner(
                 )
                 * dt_bytes
             )
+        elif enode.op == "linear":
+            s0, s1 = arg_shapes[0], arg_shapes[1]
+            if not s0 or len(s1) != 2:
+                flops = 0.0
+                mem_bytes = 0.0
+            else:
+                batch_n = _numel_from_shape(tuple(s0[:-1]), bindings=resolved)
+                flops = float(2 * batch_n * s1[1] * s1[0])
+                out_s = tuple(s0[:-1]) + (s1[0],)
+                mem_bytes = (
+                    float(
+                        sum(_numel_from_shape(shape, bindings=resolved) for shape in arg_shapes)
+                        + _numel_from_shape(out_s, bindings=resolved)
+                    )
+                    * dt_bytes
+                )
         elif enode.op == "cat":
             axis = int(enode.attrs[0])
             base = list(arg_shapes[0])

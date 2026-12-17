@@ -16,7 +16,7 @@ use crate::fastmap::FastSet;
 use crate::slots::{concrete_shape, symbolic_shape, Layout, SymDim};
 
 /// The standard rule names in their canonical application order.
-pub const RULE_NAMES: [&str; 76] = [
+pub const RULE_NAMES: [&str; 82] = [
     "add_zero_right",
     "add_zero_left",
     "sub_zero",
@@ -93,6 +93,22 @@ pub const RULE_NAMES: [&str; 76] = [
     "ortho_mul_conv2d",
     "ortho_mul_matmul",
     "ortho_mul_sdpa",
+    "horizontal_linear_fuse",
+    "horizontal_linear_bias_fuse",
+    "horizontal_conv1d_fuse",
+    "horizontal_conv1d_bias_fuse",
+    "horizontal_conv2d_fuse",
+    "horizontal_conv2d_bias_fuse",
+];
+
+/// Horizontal sibling fusion rule names (MKT-1803).
+pub const HORIZONTAL_FUSION_RULE_NAMES: [&str; 6] = [
+    "horizontal_linear_fuse",
+    "horizontal_linear_bias_fuse",
+    "horizontal_conv1d_fuse",
+    "horizontal_conv1d_bias_fuse",
+    "horizontal_conv2d_fuse",
+    "horizontal_conv2d_bias_fuse",
 ];
 
 /// Equational QuaRot conjugation rule names (MKT-1387).
@@ -323,6 +339,27 @@ pub fn pattern_for(name: &str) -> Option<Pattern> {
                 Pattern::op("ortho_mul", vec![z, y]),
                 w,
             ],
+        ),
+        "horizontal_linear_fuse" => {
+            Pattern::op("linear", vec![Pattern::var("x"), Pattern::var("w")])
+        }
+        "horizontal_linear_bias_fuse" => Pattern::op(
+            "linear",
+            vec![Pattern::var("x"), Pattern::var("w"), Pattern::var("b")],
+        ),
+        "horizontal_conv1d_fuse" => {
+            Pattern::op("conv1d", vec![Pattern::var("x"), Pattern::var("w")])
+        }
+        "horizontal_conv1d_bias_fuse" => Pattern::op(
+            "conv1d",
+            vec![Pattern::var("x"), Pattern::var("w"), Pattern::var("b")],
+        ),
+        "horizontal_conv2d_fuse" => {
+            Pattern::op("conv2d", vec![Pattern::var("x"), Pattern::var("w")])
+        }
+        "horizontal_conv2d_bias_fuse" => Pattern::op(
+            "conv2d",
+            vec![Pattern::var("x"), Pattern::var("w"), Pattern::var("b")],
         ),
         _ => return None,
     };
@@ -4209,6 +4246,12 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
             let cid_meta = meta(eg, cid);
             Some(add_node(eg, "sdpa", vec![x, z, w], cid_meta))
         }
+        "horizontal_linear_fuse" => horizontal_linear_fuse(eg, cid, subst, false),
+        "horizontal_linear_bias_fuse" => horizontal_linear_fuse(eg, cid, subst, true),
+        "horizontal_conv1d_fuse" => horizontal_conv_fuse(eg, cid, subst, 1, false),
+        "horizontal_conv1d_bias_fuse" => horizontal_conv_fuse(eg, cid, subst, 1, true),
+        "horizontal_conv2d_fuse" => horizontal_conv_fuse(eg, cid, subst, 2, false),
+        "horizontal_conv2d_bias_fuse" => horizontal_conv_fuse(eg, cid, subst, 2, true),
         _ => None,
     }
 }
@@ -4423,10 +4466,406 @@ fn conv1x1_to_matmul(eg: &mut EGraph, cid: usize, subst: &Subst, biased: bool) -
     ))
 }
 
+struct HorizontalSibling {
+    cid: usize,
+    w_cid: usize,
+    b_cid: Option<usize>,
+    out_channels: i64,
+}
+
+fn has_w_cat(eg: &mut EGraph, cid: usize) -> bool {
+    let root = eg.find(cid);
+    eg.class(root)
+        .map(|cls| cls.nodes.iter().any(|n| n.op == "w_cat"))
+        .unwrap_or(false)
+}
+
+fn is_sibling_protected(eg: &mut EGraph, node: &ENode) -> bool {
+    for attr in &node.attrs {
+        if let Attr::Str(text) = attr {
+            if text == "protected" || text.starts_with("protected:") {
+                return true;
+            }
+        }
+    }
+    let patterns: Vec<String> = eg
+        .protected_patterns()
+        .iter()
+        .map(|p| p.to_lowercase())
+        .collect();
+    if patterns.is_empty() {
+        return false;
+    }
+    for attr in &node.attrs {
+        if let Attr::Str(text) = attr {
+            let lower = text.to_lowercase();
+            if patterns.iter().any(|pat| lower.contains(pat)) {
+                return true;
+            }
+        }
+    }
+    for &arg in node.args.iter().skip(1) {
+        let arg_root = eg.find(arg);
+        if let Some(cls) = eg.class(arg_root) {
+            for child_node in cls.nodes.iter() {
+                if child_node.op == "w_ref" || child_node.op == "leaf" {
+                    if let Some(Attr::Str(name)) = child_node.attrs.first() {
+                        let lower = name.to_lowercase();
+                        if patterns.iter().any(|pat| lower.contains(pat)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn dedup_sort_siblings(mut raw: Vec<HorizontalSibling>) -> Vec<HorizontalSibling> {
+    raw.sort_by_key(|s| s.cid);
+    let mut seen_cids: FastSet<usize> = FastSet::default();
+    let mut seen_weights: FastSet<usize> = FastSet::default();
+    let mut out = Vec::with_capacity(raw.len());
+    for sib in raw {
+        if seen_cids.insert(sib.cid) && seen_weights.insert(sib.w_cid) {
+            out.push(sib);
+        }
+    }
+    out
+}
+
+struct HorizontalFusedSpec {
+    op_name: &'static str,
+    attrs: Vec<Attr>,
+    out_shape: Vec<i64>,
+    slice_axis: i64,
+    dtype: Option<String>,
+}
+
+fn finalize_horizontal_fusion(
+    eg: &mut EGraph,
+    x: usize,
+    cid_root: usize,
+    siblings: &[HorizontalSibling],
+    spec: HorizontalFusedSpec,
+) -> Option<usize> {
+    if siblings.len() < 2 {
+        return None;
+    }
+    let target_pos = siblings.iter().position(|s| s.cid == cid_root)?;
+    let w_args: Vec<usize> = siblings.iter().map(|s| s.w_cid).collect();
+    let w_cat_cid = add_node_attrs(
+        eg,
+        "w_cat",
+        w_args,
+        vec![Attr::Int(0)],
+        ClassMeta::default(),
+    );
+
+    let mut fused_args = vec![x, w_cat_cid];
+    if siblings.iter().all(|s| s.b_cid.is_some()) {
+        let b_args: Vec<usize> = siblings.iter().filter_map(|s| s.b_cid).collect();
+        let b_cat_cid = add_node_attrs(
+            eg,
+            "w_cat",
+            b_args,
+            vec![Attr::Int(0)],
+            ClassMeta::default(),
+        );
+        fused_args.push(b_cat_cid);
+    }
+
+    let fused_cid = add_node_attrs(
+        eg,
+        spec.op_name,
+        fused_args,
+        spec.attrs,
+        ClassMeta {
+            conflict: None,
+            shape: Some(dims_of(&spec.out_shape)),
+            dtype: spec.dtype,
+            is_const: false,
+            scalar_val: None,
+            const_bounds: None,
+            interval: None,
+            contiguity: None,
+            fanout: 0,
+            error_bound: None,
+        },
+    );
+
+    let offset: i64 = siblings[..target_pos].iter().map(|s| s.out_channels).sum();
+    let out_ch = siblings[target_pos].out_channels;
+    let cid_meta = meta(eg, cid_root);
+    Some(add_node_attrs(
+        eg,
+        "slice",
+        vec![fused_cid],
+        vec![
+            Attr::Int(spec.slice_axis),
+            Attr::Int(offset),
+            Attr::Int(offset + out_ch),
+            Attr::Int(1),
+        ],
+        cid_meta,
+    ))
+}
+
+/// Non-destructive horizontal sibling Linear fusion (`linear(x, w)` / `linear(x, w, b)`).
+fn horizontal_linear_fuse(
+    eg: &mut EGraph,
+    cid: usize,
+    subst: &Subst,
+    has_bias: bool,
+) -> Option<usize> {
+    let cid_root = eg.find(cid);
+    let x = eg.find(subst_get(subst, "x")?);
+    let sx = concrete(eg, x)?;
+    if sx.is_empty() || sx.iter().any(|&d| d <= 0) {
+        return None;
+    }
+    let in_features = *sx.last()?;
+    let mx = meta(eg, x);
+    let expected_arity = if has_bias { 3 } else { 2 };
+
+    let candidates = eg.classes_with_op("linear");
+    let mut raw: Vec<HorizontalSibling> = Vec::new();
+    for raw_c in candidates {
+        let c_root = eg.find(raw_c);
+        for node in nodes_of(eg, c_root) {
+            if node.op != "linear" || node.args.len() != expected_arity {
+                continue;
+            }
+            if eg.find(node.args[0]) != x || is_sibling_protected(eg, &node) {
+                continue;
+            }
+            let w_cid = eg.find(node.args[1]);
+            if has_w_cat(eg, w_cid) {
+                continue;
+            }
+            let Some(sw) = concrete(eg, w_cid) else {
+                continue;
+            };
+            if sw.len() != 2 || sw[0] <= 0 || sw[1] != in_features {
+                continue;
+            }
+            if meta(eg, w_cid).dtype != mx.dtype {
+                continue;
+            }
+            let b_cid = if has_bias {
+                let bc = eg.find(node.args[2]);
+                let Some(sb) = concrete(eg, bc) else {
+                    continue;
+                };
+                if sb.len() != 1 || sb[0] != sw[0] || meta(eg, bc).dtype != mx.dtype {
+                    continue;
+                }
+                Some(bc)
+            } else {
+                None
+            };
+            raw.push(HorizontalSibling {
+                cid: c_root,
+                w_cid,
+                b_cid,
+                out_channels: sw[0],
+            });
+            break;
+        }
+    }
+
+    let siblings = dedup_sort_siblings(raw);
+    let total_out: i64 = siblings.iter().map(|s| s.out_channels).sum();
+    let mut out_shape = sx[..sx.len() - 1].to_vec();
+    out_shape.push(total_out);
+    finalize_horizontal_fusion(
+        eg,
+        x,
+        cid_root,
+        &siblings,
+        HorizontalFusedSpec {
+            op_name: "linear",
+            attrs: Vec::new(),
+            out_shape,
+            slice_axis: (sx.len() - 1) as i64,
+            dtype: mx.dtype,
+        },
+    )
+}
+
+/// Non-destructive horizontal sibling Conv1d/Conv2d fusion (`groups == 1`, matching geometry).
+fn horizontal_conv_fuse(
+    eg: &mut EGraph,
+    cid: usize,
+    subst: &Subst,
+    dims: usize,
+    has_bias: bool,
+) -> Option<usize> {
+    let op_name = if dims == 1 { "conv1d" } else { "conv2d" };
+    let expected_attrs = if dims == 1 { 4 } else { 7 };
+    let expected_arity = if has_bias { 3 } else { 2 };
+
+    let cid_root = eg.find(cid);
+    let x = eg.find(subst_get(subst, "x")?);
+    let sx = concrete(eg, x)?;
+    if sx.len() != 2 + dims || sx.iter().any(|&d| d <= 0) {
+        return None;
+    }
+    let mx = meta(eg, x);
+
+    // Extract target geometry from `cid_root` so only matching siblings fuse.
+    let mut target_sig: Option<(Vec<i64>, Vec<i64>, Vec<i64>)> = None;
+    for node in nodes_of(eg, cid_root) {
+        if node.op != op_name || node.args.len() != expected_arity || eg.find(node.args[0]) != x {
+            continue;
+        }
+        if is_sibling_protected(eg, &node) {
+            return None;
+        }
+        let w_cid = eg.find(node.args[1]);
+        if has_w_cat(eg, w_cid) {
+            return None;
+        }
+        let Some(attrs) = int_attrs(&node) else {
+            continue;
+        };
+        if attrs.len() != expected_attrs || attrs[expected_attrs - 1] != 1 {
+            continue;
+        }
+        let Some(sw) = concrete(eg, w_cid) else {
+            continue;
+        };
+        if sw.len() != 2 + dims || sw.iter().any(|&d| d <= 0) || sw[1] != sx[1] {
+            continue;
+        }
+        if meta(eg, w_cid).dtype != mx.dtype {
+            continue;
+        }
+        if has_bias {
+            let b_cid = eg.find(node.args[2]);
+            let Some(sb) = concrete(eg, b_cid) else {
+                continue;
+            };
+            if sb.len() != 1 || sb[0] != sw[0] || meta(eg, b_cid).dtype != mx.dtype {
+                continue;
+            }
+        }
+        let mut spatial_out = Vec::with_capacity(dims);
+        let mut valid = true;
+        for d in 0..dims {
+            let stride = attrs[d];
+            let pad = attrs[dims + d];
+            let dil = attrs[2 * dims + d];
+            if stride <= 0 || pad < 0 || dil <= 0 {
+                valid = false;
+                break;
+            }
+            let out_d = (sx[2 + d] + 2 * pad - dil * (sw[2 + d] - 1) - 1) / stride + 1;
+            if out_d <= 0 {
+                valid = false;
+                break;
+            }
+            spatial_out.push(out_d);
+        }
+        if !valid {
+            continue;
+        }
+        target_sig = Some((attrs, sw[2..].to_vec(), spatial_out));
+        break;
+    }
+    let (conv_attrs, kernel_spatial, spatial_out) = target_sig?;
+
+    let candidates = eg.classes_with_op(op_name);
+    let mut raw: Vec<HorizontalSibling> = Vec::new();
+    for raw_c in candidates {
+        let c_root = eg.find(raw_c);
+        for node in nodes_of(eg, c_root) {
+            if node.op != op_name
+                || node.args.len() != expected_arity
+                || eg.find(node.args[0]) != x
+                || is_sibling_protected(eg, &node)
+            {
+                continue;
+            }
+            let w_cid = eg.find(node.args[1]);
+            if has_w_cat(eg, w_cid) {
+                continue;
+            }
+            let Some(attrs) = int_attrs(&node) else {
+                continue;
+            };
+            if attrs != conv_attrs {
+                continue;
+            }
+            let Some(sw) = concrete(eg, w_cid) else {
+                continue;
+            };
+            if sw.len() != 2 + dims || sw[0] <= 0 || sw[1] != sx[1] || sw[2..] != kernel_spatial[..]
+            {
+                continue;
+            }
+            if meta(eg, w_cid).dtype != mx.dtype {
+                continue;
+            }
+            let b_cid = if has_bias {
+                let bc = eg.find(node.args[2]);
+                let Some(sb) = concrete(eg, bc) else {
+                    continue;
+                };
+                if sb.len() != 1 || sb[0] != sw[0] || meta(eg, bc).dtype != mx.dtype {
+                    continue;
+                }
+                Some(bc)
+            } else {
+                None
+            };
+            raw.push(HorizontalSibling {
+                cid: c_root,
+                w_cid,
+                b_cid,
+                out_channels: sw[0],
+            });
+            break;
+        }
+    }
+
+    let siblings = dedup_sort_siblings(raw);
+    let total_out: i64 = siblings.iter().map(|s| s.out_channels).sum();
+    let mut out_shape = Vec::with_capacity(2 + dims);
+    out_shape.push(sx[0]);
+    out_shape.push(total_out);
+    out_shape.extend_from_slice(&spatial_out);
+    let fused_attrs: Vec<Attr> = conv_attrs.into_iter().map(Attr::Int).collect();
+    finalize_horizontal_fusion(
+        eg,
+        x,
+        cid_root,
+        &siblings,
+        HorizontalFusedSpec {
+            op_name,
+            attrs: fused_attrs,
+            out_shape,
+            slice_axis: 1,
+            dtype: mx.dtype,
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::saturation::saturate;
     use crate::scheduler::RuleTier;
+
+    fn tensor_meta(shape: &[i64], dtype: &str, is_const: bool) -> ClassMeta {
+        ClassMeta {
+            shape: Some(dims_of(shape)),
+            dtype: Some(dtype.to_string()),
+            is_const,
+            ..Default::default()
+        }
+    }
 
     #[test]
     fn tier1_and_tier2_partition_standard_rules() {
@@ -4444,5 +4883,189 @@ mod tests {
         for name in SDPA_HEAD_RULE_NAMES {
             assert_eq!(rule_tier(name), RuleTier::Tier2);
         }
+        for name in HORIZONTAL_FUSION_RULE_NAMES {
+            assert_eq!(rule_tier(name), RuleTier::Tier2);
+            assert!(t2.contains(&name));
+        }
+    }
+
+    #[test]
+    fn horizontal_linear_fusion_adds_non_destructive_slice_and_w_cat() {
+        let mut eg = EGraph::new();
+        let x = eg.add(
+            ENode::new("var", vec![], vec![Attr::Str("x".to_string())]),
+            Some(tensor_meta(&[2, 8], "torch.float32", false)),
+        );
+        let w1 = eg.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("q.weight".to_string())]),
+            Some(tensor_meta(&[4, 8], "torch.float32", true)),
+        );
+        let b1 = eg.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("q.bias".to_string())]),
+            Some(tensor_meta(&[4], "torch.float32", true)),
+        );
+        let w2 = eg.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("k.weight".to_string())]),
+            Some(tensor_meta(&[6, 8], "torch.float32", true)),
+        );
+        let b2 = eg.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("k.bias".to_string())]),
+            Some(tensor_meta(&[6], "torch.float32", true)),
+        );
+        let c1 = eg.add(
+            ENode::new("linear", vec![x, w1, b1], vec![]),
+            Some(tensor_meta(&[2, 4], "torch.float32", false)),
+        );
+        let c2 = eg.add(
+            ENode::new("linear", vec![x, w2, b2], vec![]),
+            Some(tensor_meta(&[2, 6], "torch.float32", false)),
+        );
+
+        let rules: Vec<String> = HORIZONTAL_FUSION_RULE_NAMES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let triggered = saturate(&mut eg, &rules, 8, 1000);
+        assert!(triggered.contains(&"horizontal_linear_bias_fuse".to_string()));
+
+        // Both original and slice(linear(x, w_cat, w_cat)) coexist in c1 and c2.
+        let r1 = eg.find(c1);
+        let r2 = eg.find(c2);
+        let nodes1 = &eg.class(r1).unwrap().nodes;
+        let nodes2 = &eg.class(r2).unwrap().nodes;
+        assert!(nodes1.iter().any(|n| n.op == "linear"));
+        assert!(nodes1.iter().any(|n| n.op == "slice"));
+        assert!(nodes2.iter().any(|n| n.op == "linear"));
+        assert!(nodes2.iter().any(|n| n.op == "slice"));
+    }
+
+    #[test]
+    fn horizontal_fusion_enforces_mixed_bias_and_protected_guards() {
+        let mut eg = EGraph::new();
+        eg.set_protected_patterns(vec!["action_head".to_string()]);
+        let x = eg.add(
+            ENode::new("var", vec![], vec![Attr::Str("x".to_string())]),
+            Some(tensor_meta(&[2, 8], "torch.float32", false)),
+        );
+        let w1 = eg.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("proj1.weight".to_string())]),
+            Some(tensor_meta(&[4, 8], "torch.float32", true)),
+        );
+        let b1 = eg.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("proj1.bias".to_string())]),
+            Some(tensor_meta(&[4], "torch.float32", true)),
+        );
+        let w2 = eg.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("proj2.weight".to_string())]),
+            Some(tensor_meta(&[6, 8], "torch.float32", true)),
+        );
+        let w_prot = eg.add(
+            ENode::new(
+                "w_ref",
+                vec![],
+                vec![Attr::Str("action_head.weight".to_string())],
+            ),
+            Some(tensor_meta(&[4, 8], "torch.float32", true)),
+        );
+
+        // 1 biased + 1 unbiased + 1 protected unbiased -> no fusion should occur.
+        let c1 = eg.add(
+            ENode::new("linear", vec![x, w1, b1], vec![]),
+            Some(tensor_meta(&[2, 4], "torch.float32", false)),
+        );
+        let c2 = eg.add(
+            ENode::new("linear", vec![x, w2], vec![]),
+            Some(tensor_meta(&[2, 6], "torch.float32", false)),
+        );
+        let c_prot = eg.add(
+            ENode::new("linear", vec![x, w_prot], vec![]),
+            Some(tensor_meta(&[2, 4], "torch.float32", false)),
+        );
+
+        let rules: Vec<String> = HORIZONTAL_FUSION_RULE_NAMES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let triggered = saturate(&mut eg, &rules, 8, 1000);
+        assert!(triggered.is_empty());
+        let (r1, r2, r_prot) = (eg.find(c1), eg.find(c2), eg.find(c_prot));
+        assert!(!eg.class(r1).unwrap().nodes.iter().any(|n| n.op == "slice"));
+        assert!(!eg.class(r2).unwrap().nodes.iter().any(|n| n.op == "slice"));
+        assert!(!eg
+            .class(r_prot)
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|n| n.op == "slice"));
+    }
+
+    #[test]
+    fn horizontal_conv1d_and_conv2d_fusion_respect_geometry_and_groups() {
+        let mut eg = EGraph::new();
+        let x2d = eg.add(
+            ENode::new("var", vec![], vec![Attr::Str("x2d".to_string())]),
+            Some(tensor_meta(&[1, 3, 8, 8], "torch.float32", false)),
+        );
+        let wc1 = eg.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("c1.weight".to_string())]),
+            Some(tensor_meta(&[4, 3, 3, 3], "torch.float32", true)),
+        );
+        let wc2 = eg.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("c2.weight".to_string())]),
+            Some(tensor_meta(&[8, 3, 3, 3], "torch.float32", true)),
+        );
+        let wc_diff_k = eg.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("c3.weight".to_string())]),
+            Some(tensor_meta(&[4, 3, 1, 1], "torch.float32", true)),
+        );
+        let conv_attrs = vec![
+            Attr::Int(1),
+            Attr::Int(1),
+            Attr::Int(1),
+            Attr::Int(1),
+            Attr::Int(1),
+            Attr::Int(1),
+            Attr::Int(1),
+        ];
+        let c1 = eg.add(
+            ENode::new("conv2d", vec![x2d, wc1], conv_attrs.clone()),
+            Some(tensor_meta(&[1, 4, 8, 8], "torch.float32", false)),
+        );
+        let c2 = eg.add(
+            ENode::new("conv2d", vec![x2d, wc2], conv_attrs.clone()),
+            Some(tensor_meta(&[1, 8, 8, 8], "torch.float32", false)),
+        );
+        let c_diff = eg.add(
+            ENode::new(
+                "conv2d",
+                vec![x2d, wc_diff_k],
+                vec![
+                    Attr::Int(1),
+                    Attr::Int(1),
+                    Attr::Int(0),
+                    Attr::Int(0),
+                    Attr::Int(1),
+                    Attr::Int(1),
+                    Attr::Int(1),
+                ],
+            ),
+            Some(tensor_meta(&[1, 4, 8, 8], "torch.float32", false)),
+        );
+
+        let rules: Vec<String> = HORIZONTAL_FUSION_RULE_NAMES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let triggered = saturate(&mut eg, &rules, 8, 1000);
+        assert_eq!(triggered, vec!["horizontal_conv2d_fuse".to_string()]);
+        let (r1, r2, r_diff) = (eg.find(c1), eg.find(c2), eg.find(c_diff));
+        assert!(eg.class(r1).unwrap().nodes.iter().any(|n| n.op == "slice"));
+        assert!(eg.class(r2).unwrap().nodes.iter().any(|n| n.op == "slice"));
+        assert!(!eg
+            .class(r_diff)
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|n| n.op == "slice"));
     }
 }
