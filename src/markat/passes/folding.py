@@ -1719,6 +1719,314 @@ def _migrate_bn_scale_across_relu(
     return events
 
 
+def _is_protected_target(target: str, patterns: tuple[str, ...]) -> bool:
+    """True when *target* matches any precision-lock pattern (lazy import avoids cycle)."""
+    if not patterns:
+        return False
+    from markat.quantization.protection import is_protected_module
+
+    return is_protected_module(target, patterns)
+
+
+def _has_hooks(mod: nn.Module) -> bool:
+    """True when *mod* has forward, pre-forward, or backward hooks attached."""
+    return bool(mod._forward_hooks or mod._forward_pre_hooks or mod._backward_hooks)
+
+
+def _is_1x1_conv2d(mod: Any) -> bool:
+    """True when *mod* is a plain 1x1 Conv2d (padding=0, groups=1, dilation=1)."""
+    return (
+        isinstance(mod, nn.Conv2d)
+        and mod.kernel_size == (1, 1)
+        and mod.padding == (0, 0)
+        and mod.groups == 1
+        and mod.dilation == (1, 1)
+    )
+
+
+def _fold_group_or_instance_norms(
+    gm: fx.GraphModule,
+    modules: dict[str, nn.Module],
+    skip_rewrites: set[str] | None,
+    protected_module_patterns: tuple[str, ...] = (),
+) -> list[RewriteEvent]:
+    """Absorb GroupNorm / InstanceNorm affine weight/bias into exclusively-1x1-Conv2d consumers."""
+    events: list[RewriteEvent] = []
+    for node in list(gm.graph.nodes):
+        if node.op != "call_module" or not node.users:
+            continue
+        norm_mod = modules.get(str(node.target))
+        if isinstance(norm_mod, nn.GroupNorm):
+            if not norm_mod.affine:
+                continue
+            num_channels = norm_mod.num_channels
+            rule_name = "groupnorm_affine_absorption"
+            norm_label = "GroupNorm"
+        elif isinstance(norm_mod, (nn.InstanceNorm1d, nn.InstanceNorm2d, nn.InstanceNorm3d)):
+            if not norm_mod.affine:
+                continue
+            num_channels = norm_mod.num_features
+            rule_name = "instancenorm_affine_absorption"
+            norm_label = type(norm_mod).__name__
+        else:
+            continue
+
+        if _is_meta_module(norm_mod) or _has_hooks(norm_mod):
+            continue
+        if not _can_mutate_module(gm, str(node.target)):
+            continue
+        if _is_protected_target(str(node.target), protected_module_patterns):
+            continue
+
+        users = list(node.users.keys())
+        if not all(
+            u.op == "call_module"
+            and _is_1x1_conv2d(modules.get(str(u.target)))
+            and modules[str(u.target)].in_channels == num_channels
+            and not _is_meta_module(modules[str(u.target)])
+            and not _has_hooks(modules[str(u.target)])
+            and _can_mutate_module(gm, str(u.target))
+            and not _is_protected_target(str(u.target), protected_module_patterns)
+            for u in users
+        ):
+            continue
+
+        gamma = (
+            norm_mod.weight.detach()
+            if norm_mod.weight is not None
+            else torch.ones(num_channels)
+        )
+        beta = (
+            norm_mod.bias.detach()
+            if norm_mod.bias is not None
+            else torch.zeros(num_channels)
+        )
+        if not (torch.isfinite(gamma).all() and torch.isfinite(beta).all()):
+            continue
+
+        # Ensure every consumer Conv2d matches gamma/beta dtype & device and has finite weights.
+        compatible = True
+        for u in users:
+            c_mod = modules[str(u.target)]
+            assert isinstance(c_mod, nn.Conv2d)
+            w = c_mod.weight.detach()
+            if (
+                w.dtype != gamma.dtype
+                or w.device != gamma.device
+                or not torch.isfinite(w).all()
+                or (c_mod.bias is not None and not torch.isfinite(c_mod.bias.detach()).all())
+            ):
+                compatible = False
+                break
+        if not compatible:
+            continue
+
+        key = next_rewrite_key(gm, "affine_folding", rule_name)
+        if skip_rewrites and key in skip_rewrites:
+            continue
+
+        with torch.no_grad():
+            for u in users:
+                conv_mod = copy.deepcopy(modules[str(u.target)])
+                assert isinstance(conv_mod, nn.Conv2d)
+                w_orig = conv_mod.weight.detach()
+                w_2d = w_orig.reshape(conv_mod.out_channels, conv_mod.in_channels)
+                b_shift = torch.matmul(w_2d, beta)
+                w_new = w_orig * gamma.view(1, conv_mod.in_channels, 1, 1)
+
+                new_conv = nn.Conv2d(
+                    conv_mod.in_channels,
+                    conv_mod.out_channels,
+                    kernel_size=1,
+                    stride=conv_mod.stride,
+                    padding=0,
+                    dilation=1,
+                    groups=1,
+                    bias=True,
+                    padding_mode=conv_mod.padding_mode,
+                    dtype=w_orig.dtype,
+                    device=w_orig.device,
+                )
+                new_conv.weight.copy_(w_new)
+                assert new_conv.bias is not None
+                if conv_mod.bias is not None:
+                    new_conv.bias.copy_(conv_mod.bias.detach() + b_shift)
+                else:
+                    new_conv.bias.copy_(b_shift)
+                _install_folded_module(gm, modules, str(u.target), new_conv)
+
+        if isinstance(norm_mod, nn.GroupNorm):
+            raw_norm: nn.Module = nn.GroupNorm(
+                norm_mod.num_groups,
+                norm_mod.num_channels,
+                eps=norm_mod.eps,
+                affine=False,
+            ).eval()
+        else:
+            raw_norm = type(norm_mod)(
+                norm_mod.num_features,
+                eps=norm_mod.eps,
+                momentum=norm_mod.momentum,
+                affine=False,
+                track_running_stats=norm_mod.track_running_stats,
+                device=gamma.device,
+                dtype=gamma.dtype,
+            ).eval()
+            if norm_mod.track_running_stats:
+                with torch.no_grad():
+                    if norm_mod.running_mean is not None and raw_norm.running_mean is not None:
+                        raw_norm.running_mean.copy_(norm_mod.running_mean.detach())
+                    if norm_mod.running_var is not None and raw_norm.running_var is not None:
+                        raw_norm.running_var.copy_(norm_mod.running_var.detach())
+                    if (
+                        norm_mod.num_batches_tracked is not None
+                        and raw_norm.num_batches_tracked is not None
+                    ):
+                        raw_norm.num_batches_tracked.copy_(norm_mod.num_batches_tracked.detach())
+        _set_submodule(gm, str(node.target), raw_norm)
+        modules[str(node.target)] = raw_norm
+        events.append(
+            RewriteEvent(
+                phase="affine_folding",
+                rule_name=rule_name,
+                description=(
+                    f"Absorbed affine scale/bias of {node.target} ({norm_label}) "
+                    f"into {len(users)} downstream 1x1 Conv2d layer(s)"
+                ),
+                rewrite_id=key,
+                target_nodes=(node.name, *(u.name for u in users)),
+            )
+        )
+    return events
+
+
+def _extract_per_channel_static_shift(
+    gm: fx.GraphModule,
+    add_node: fx.Node,
+    channels: int,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> tuple[fx.Node, fx.Node, torch.Tensor] | None:
+    """Match ``add(dynamic, static_bias)`` or ``add(static_bias, dynamic)``."""
+    if not _is_affine_op(add_node, _AFFINE_ADD_TARGETS, "add") or add_node.kwargs:
+        return None
+    if len(add_node.args) != 2:
+        return None
+    a0, a1 = add_node.args
+    for dyn_cand, bias_cand in ((a0, a1), (a1, a0)):
+        if not isinstance(dyn_cand, fx.Node):
+            continue
+        t = _static_tensor(gm, bias_cand)
+        if t is None:
+            continue
+        if (
+            t.numel() == channels
+            and t.ndim >= 1
+            and t.shape[-1] == channels
+            and all(d == 1 for d in t.shape[:-1])
+            and t.dtype == dtype
+            and t.device == device
+            and torch.isfinite(t).all()
+        ):
+            return (dyn_cand, bias_cand, t.reshape(channels))
+    return None
+
+
+def _fold_linear_residual_shifts(
+    gm: fx.GraphModule,
+    modules: dict[str, nn.Module],
+    skip_rewrites: set[str] | None,
+    protected_module_patterns: tuple[str, ...] = (),
+) -> list[RewriteEvent]:
+    """Absorb static per-channel bias terms in residual adds feeding a single-use nn.Linear."""
+    events: list[RewriteEvent] = []
+    for lin_node in list(gm.graph.nodes):
+        if lin_node.op != "call_module" or len(lin_node.args) != 1 or lin_node.kwargs:
+            continue
+        lin_mod = modules.get(str(lin_node.target))
+        if not isinstance(lin_mod, nn.Linear):
+            continue
+        if _is_meta_module(lin_mod) or _has_hooks(lin_mod):
+            continue
+        if not _can_mutate_module(gm, str(lin_node.target)):
+            continue
+        if _is_protected_target(str(lin_node.target), protected_module_patterns):
+            continue
+        src = lin_node.args[0]
+        if not isinstance(src, fx.Node) or len(src.users) != 1:
+            continue
+
+        w_orig = lin_mod.weight.detach()
+        c_in = lin_mod.in_features
+        if not torch.isfinite(w_orig).all():
+            continue
+        if lin_mod.bias is not None and not torch.isfinite(lin_mod.bias.detach()).all():
+            continue
+
+        # Case 1: direct add(dyn, static_bias) -> Linear
+        direct = _extract_per_channel_static_shift(
+            gm, src, c_in, w_orig.dtype, w_orig.device
+        )
+        replace_target: fx.Node | None = None
+        replace_with: fx.Node | None = None
+        bias_node: fx.Node | None = None
+        beta: torch.Tensor | None = None
+        if direct is not None:
+            replace_target = src
+            replace_with, bias_node, beta = direct
+        elif _is_affine_op(src, _AFFINE_ADD_TARGETS, "add") and not src.kwargs and len(src.args) == 2:
+            # Case 2: nested add(add(dyn, static_bias), other) -> Linear
+            for branch in src.args:
+                if isinstance(branch, fx.Node) and len(branch.users) == 1:
+                    nested = _extract_per_channel_static_shift(
+                        gm, branch, c_in, w_orig.dtype, w_orig.device
+                    )
+                    if nested is not None:
+                        replace_target = branch
+                        replace_with, bias_node, beta = nested
+                        break
+
+        if replace_target is None or replace_with is None or bias_node is None or beta is None:
+            continue
+
+        key = next_rewrite_key(gm, "affine_folding", "linear_residual_shift_absorption")
+        if skip_rewrites and key in skip_rewrites:
+            continue
+
+        with torch.no_grad():
+            b_shift = torch.matmul(w_orig, beta)
+            new_lin = nn.Linear(
+                lin_mod.in_features,
+                lin_mod.out_features,
+                bias=True,
+                dtype=w_orig.dtype,
+                device=w_orig.device,
+            )
+            new_lin.weight.copy_(w_orig)
+            assert new_lin.bias is not None
+            if lin_mod.bias is not None:
+                new_lin.bias.copy_(lin_mod.bias.detach() + b_shift)
+            else:
+                new_lin.bias.copy_(b_shift)
+            _install_folded_module(gm, modules, str(lin_node.target), new_lin)
+
+        replace_target.replace_all_uses_with(replace_with)
+        gm.graph.erase_node(replace_target)
+        events.append(
+            RewriteEvent(
+                phase="affine_folding",
+                rule_name="linear_residual_shift_absorption",
+                description=(
+                    f"Absorbed static per-channel shift {bias_node.name!r} "
+                    f"into downstream Linear {lin_node.target!r}"
+                ),
+                rewrite_id=key,
+                target_nodes=(lin_node.name, bias_node.name),
+            )
+        )
+    return events
+
+
 def fold_affine_norms(
     gm: fx.GraphModule,
     skip_rewrites: set[str] | None = None,
@@ -1964,6 +2272,16 @@ def fold_affine_norms(
 
     # 3b. Functional/ATen Conv/Linear+BatchNorm and LayerNorm+Linear (torch.export)
     events.extend(_fold_functional_norms(gm, skip_rewrites))
+
+    # 3b-bis. GroupNorm/InstanceNorm affine absorption into exclusively-1x1-Conv2d consumers
+    events.extend(
+        _fold_group_or_instance_norms(gm, modules, skip_rewrites, protected_module_patterns)
+    )
+
+    # 3b-ter. Static per-channel residual shift absorption into single-use nn.Linear
+    events.extend(
+        _fold_linear_residual_shifts(gm, modules, skip_rewrites, protected_module_patterns)
+    )
 
     # 3c. Structural re-parameterization: collapse parallel Conv2d + Conv2d/BN/Identity
     if events:

@@ -1406,14 +1406,18 @@ MANIFESTS: dict[str, Manifest] = {
     "arch12_convnextv2_grn": _manifest(
         "arch12_convnextv2_grn",
         "vision_cnn",
+        # MKT-1707 re-pin (measured): _fold_linear_residual_shifts absorbs
+        # grn.beta into pw2.bias, eliminating add_1 and grn.beta
+        # (node_delta 0 -> -2, flops_delta 0.0 -> -2048.0).
         rule_multiset={
             "affine_folding:layernorm_affine_absorption": 1,
+            "affine_folding:linear_residual_shift_absorption": 1,
             "algebraic_egraph:layout_canonical_permute": 1,
             "canonicalize:permute_to_function": 2,
         },
         egraph_rule_multiset={"layout_canonical_permute": 1},
-        node_delta=0,
-        flops_delta=0.0,
+        node_delta=-2,
+        flops_delta=-2048.0,
         param_byte_delta=-128.0,
     ),
     "arch13_convmixer": _manifest(
@@ -1693,11 +1697,14 @@ MANIFESTS: dict[str, Manifest] = {
     "arch34_poolformer_meta": _manifest(
         "arch34_poolformer_meta",
         "vision_cnn",
-        rule_multiset={},
+        # MKT-1707 re-pin (measured): _fold_group_or_instance_norms absorbs
+        # norm2 (GroupNorm(1, C)) affine weight/bias into mlp.0 (1x1 Conv2d),
+        # saving 128 parameter bytes.
+        rule_multiset={"affine_folding:groupnorm_affine_absorption": 1},
         egraph_rule_multiset={},
         node_delta=0,
         flops_delta=0.0,
-        param_byte_delta=0.0,
+        param_byte_delta=-128.0,
     ),
     "arch35_crossvit_dual": _manifest(
         "arch35_crossvit_dual",
