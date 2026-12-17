@@ -162,7 +162,23 @@ pub fn classify_rule(name: &str) -> RuleClass {
         | "horizontal_conv1d_fuse"
         | "horizontal_conv1d_bias_fuse"
         | "horizontal_conv2d_fuse"
-        | "horizontal_conv2d_bias_fuse" => RuleClass::Bridge,
+        | "horizontal_conv2d_bias_fuse"
+        | "decomposed_attn_to_sdpa"
+        | "sdpa_to_decomposed_attn"
+        | "decomposed_attn_masked_to_sdpa"
+        | "sdpa_masked_to_decomposed_attn"
+        | "decomposed_rms_to_rms_norm"
+        | "rms_norm_to_decomposed_rms"
+        | "decomposed_rope_to_rope"
+        | "rope_to_decomposed_rope"
+        | "sinusoidal_pe_loop_to_batched_sin"
+        | "batched_sin_to_sinusoidal_pe_loop"
+        | "sdpa_to_block_sparse_attn"
+        | "block_sparse_attn_to_sdpa"
+        | "linear_to_svd"
+        | "svd_to_linear"
+        | "linear_block_diag_to_block_linear"
+        | "block_linear_to_linear_block_diag" => RuleClass::Bridge,
         _ => match name.strip_prefix("layout_canonical_") {
             Some(op) if LAYOUT_CANONICAL_OPS.contains(&op) => RuleClass::Shrinking,
             _ => RuleClass::Bridge,

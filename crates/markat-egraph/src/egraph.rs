@@ -841,6 +841,36 @@ impl EGraph {
                 meta.as_ref(),
             ));
         }
+        // Propagate approximation error_bound from children to parent ops (MKT-1805).
+        let child_max_err = canonical
+            .args
+            .iter()
+            .filter_map(|arg| {
+                let root = self.uf.find(*arg);
+                self.classes
+                    .get(root)
+                    .and_then(|c| c.as_ref())
+                    .and_then(|c| c.meta.error_bound)
+            })
+            .fold(None::<f64>, |acc, err| {
+                Some(match acc {
+                    Some(cur) if cur.is_nan() || err.is_nan() => f64::NAN,
+                    Some(cur) => cur.max(err),
+                    None => err,
+                })
+            });
+        if let Some(err) = child_max_err {
+            match meta.as_mut() {
+                Some(m) if m.error_bound.is_none() => m.error_bound = Some(err),
+                Some(_) => {}
+                None => {
+                    meta = Some(ClassMeta {
+                        error_bound: Some(err),
+                        ..ClassMeta::default()
+                    });
+                }
+            }
+        }
         if let Some(meta_ref) = meta.as_mut() {
             if canonical.args.len() == 1
                 && matches!(
