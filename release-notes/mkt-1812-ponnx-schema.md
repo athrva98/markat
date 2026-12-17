@@ -1,0 +1,1 @@
+- **`.ponnx` wire specification & validator (`MKT-1812`):** Added `markat.ponnx` (`PONNX_DOMAIN = "ai.markat.choice"`, opset v1 `ChoiceSite` schema, canonical `WeightRecipeTable` for `w_ref`/`w_cat`/`w_scale`/`w_bias_shift`/`w_fold_bn`/`w_svd_u`/`w_svd_v`/`w_block_diag`/`w_reshape`, `.ponnx.data` external weight support, and `validate_ponnx`) (`Fixes #599`).
