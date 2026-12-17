@@ -3,6 +3,7 @@
 
 """The ``.ponnx`` polymorphic choice-graph format, schema, validator, and materializer."""
 
+from markat.ponnx.exporter import ExportPonnXReport, export_ponnx
 from markat.ponnx.materializer import (
     MaterializationReport,
     PonnXLockfile,
@@ -31,6 +32,7 @@ from markat.ponnx.schema import (
 
 __all__ = [
     "CHOICE_SITE_OP",
+    "ExportPonnXReport",
     "MaterializationReport",
     "PONNX_DOMAIN",
     "PONNX_OPSET_VERSION",
@@ -45,6 +47,7 @@ __all__ = [
     "WeightRecipe",
     "WeightRecipeTable",
     "attach_weight_recipes",
+    "export_ponnx",
     "make_choice_site_node",
     "materialize_onnx",
     "read_lockfile",
