@@ -695,4 +695,502 @@ mod tests {
         let shifted = eg.add(ENode::new("w_bias_shift", vec![b, d], vec![]), None);
         assert_eq!(eg.meta(shifted).shape, Some(vec![Dim::Int(32)]));
     }
+
+    #[test]
+    fn helpers_and_conflict_inheritance_and_error_bounds() {
+        assert!(is_symbolic_weight_op("w_ref"));
+        assert!(!is_symbolic_weight_op("add"));
+
+        // dtype_join_key strips torch. prefix; None dtypes are ignored.
+        let m_none = ClassMeta::default();
+        let m_f32_prefixed = weight_meta(vec![2, 2], "torch.float32");
+        let m_f32_plain = weight_meta(vec![2, 2], "float32");
+        let (dt, dt_c) = join_dtypes(&[Some(&m_none), Some(&m_f32_prefixed), Some(&m_f32_plain)]);
+        assert_eq!(dt.as_deref(), Some("torch.float32"));
+        assert_eq!(dt_c, None);
+
+        // inherit_conflict prioritizes dtype conflict over shape conflict.
+        let mut m_shape_err = weight_meta(vec![2, 2], "torch.float32");
+        m_shape_err.conflict = Some("shape conflict: bad".into());
+        let mut m_dtype_err = weight_meta(vec![2, 2], "torch.float32");
+        m_dtype_err.conflict = Some("dtype conflict: mismatch".into());
+        assert_eq!(
+            inherit_conflict(&[Some(&m_shape_err), Some(&m_dtype_err)]).as_deref(),
+            Some("dtype conflict: mismatch")
+        );
+        assert_eq!(
+            inherit_conflict(&[Some(&m_shape_err)]).as_deref(),
+            Some("shape conflict: bad")
+        );
+
+        // max_error_bound propagates max finite and NaN.
+        let mut m_err = weight_meta(vec![2], "torch.float32");
+        m_err.error_bound = Some(0.25);
+        assert_eq!(
+            max_error_bound(&[Some(&m_f32_prefixed), Some(&m_err)]),
+            0.25
+        );
+        let mut m_nan = weight_meta(vec![2], "torch.float32");
+        m_nan.error_bound = Some(f64::NAN);
+        assert!(max_error_bound(&[Some(&m_err), Some(&m_nan)]).is_nan());
+
+        // is_broadcastable covers rank > target, unit dims, and mismatch.
+        assert!(!is_broadcastable(
+            &[Dim::Int(1), Dim::Int(2), Dim::Int(3)],
+            &[Dim::Int(2), Dim::Int(3)]
+        ));
+        assert!(is_broadcastable(
+            &[Dim::Int(1), Dim::Int(3)],
+            &[Dim::Int(4), Dim::Int(3)]
+        ));
+        assert!(!is_broadcastable(
+            &[Dim::Int(2), Dim::Int(3)],
+            &[Dim::Int(4), Dim::Int(3)]
+        ));
+
+        // set_conflict precedence: dtype > shape, first shape wins.
+        let mut cm = ClassMeta::default();
+        set_conflict(&mut cm, "shape conflict: first".into());
+        set_conflict(&mut cm, "shape conflict: second".into());
+        assert_eq!(cm.conflict.as_deref(), Some("shape conflict: first"));
+        set_conflict(&mut cm, "dtype conflict: override".into());
+        set_conflict(&mut cm, "shape conflict: ignored".into());
+        assert_eq!(cm.conflict.as_deref(), Some("dtype conflict: override"));
+    }
+
+    #[test]
+    fn w_cat_edge_and_error_cases() {
+        let m2d = weight_meta(vec![4, 8], "torch.float32");
+        let m0d = weight_meta(vec![], "torch.float32");
+        let m3d = weight_meta(vec![2, 4, 8], "torch.float32");
+        let m_no_shape = ClassMeta {
+            dtype: Some("torch.float32".into()),
+            is_const: true,
+            ..ClassMeta::default()
+        };
+
+        // Empty operands.
+        let res =
+            propagate_weight_meta(&ENode::new("w_cat", vec![], vec![Attr::Int(0)]), &[], None);
+        assert!(res
+            .conflict
+            .as_deref()
+            .is_some_and(|c| c.contains("at least 1")));
+
+        // Missing integer axis.
+        let res = propagate_weight_meta(&ENode::new("w_cat", vec![0], vec![]), &[Some(&m2d)], None);
+        assert!(res
+            .conflict
+            .as_deref()
+            .is_some_and(|c| c.contains("missing integer axis")));
+
+        // Missing operand shape returns without setting shape.
+        let res = propagate_weight_meta(
+            &ENode::new("w_cat", vec![0], vec![Attr::Int(0)]),
+            &[Some(&m_no_shape)],
+            None,
+        );
+        assert_eq!(res.shape, None);
+
+        // 0-D tensor.
+        let res = propagate_weight_meta(
+            &ENode::new("w_cat", vec![0], vec![Attr::Int(0)]),
+            &[Some(&m0d)],
+            None,
+        );
+        assert!(res.conflict.as_deref().is_some_and(|c| c.contains("0-D")));
+
+        // Negative axis valid (-1) and out-of-range axis (-3, 2).
+        let res = propagate_weight_meta(
+            &ENode::new("w_cat", vec![0, 1], vec![Attr::Int(-1)]),
+            &[Some(&m2d), Some(&m2d)],
+            None,
+        );
+        assert_eq!(res.shape, Some(vec![Dim::Int(4), Dim::Int(16)]));
+        assert_eq!(res.conflict, None);
+
+        for bad_ax in [-3, 2] {
+            let res = propagate_weight_meta(
+                &ENode::new("w_cat", vec![0], vec![Attr::Int(bad_ax)]),
+                &[Some(&m2d)],
+                None,
+            );
+            assert!(res
+                .conflict
+                .as_deref()
+                .is_some_and(|c| c.contains("out of range")));
+        }
+
+        // Rank mismatch.
+        let res = propagate_weight_meta(
+            &ENode::new("w_cat", vec![0, 1], vec![Attr::Int(0)]),
+            &[Some(&m2d), Some(&m3d)],
+            None,
+        );
+        assert!(res
+            .conflict
+            .as_deref()
+            .is_some_and(|c| c.contains("rank mismatch")));
+
+        // Dim overflow.
+        let m_max = weight_meta(vec![i64::MAX, 8], "torch.float32");
+        let m_one = weight_meta(vec![1, 8], "torch.float32");
+        let res = propagate_weight_meta(
+            &ENode::new("w_cat", vec![0, 1], vec![Attr::Int(0)]),
+            &[Some(&m_max), Some(&m_one)],
+            None,
+        );
+        assert!(res
+            .conflict
+            .as_deref()
+            .is_some_and(|c| c.contains("overflow")));
+
+        // Symbolic concat dim: 1 operand succeeds, >1 operands conflicts.
+        let m_sym = ClassMeta {
+            shape: Some(vec![Dim::Other("N".into()), Dim::Int(8)]),
+            dtype: Some("torch.float32".into()),
+            is_const: true,
+            ..ClassMeta::default()
+        };
+        let res = propagate_weight_meta(
+            &ENode::new("w_cat", vec![0], vec![Attr::Int(0)]),
+            &[Some(&m_sym)],
+            None,
+        );
+        assert_eq!(res.shape, Some(vec![Dim::Other("N".into()), Dim::Int(8)]));
+        assert_eq!(res.conflict, None);
+
+        let res = propagate_weight_meta(
+            &ENode::new("w_cat", vec![0, 1], vec![Attr::Int(0)]),
+            &[Some(&m_sym), Some(&m2d)],
+            None,
+        );
+        assert!(res
+            .conflict
+            .as_deref()
+            .is_some_and(|c| c.contains("symbolic concat")));
+    }
+
+    #[test]
+    fn w_scale_w_bias_shift_w_fold_bn_edge_cases() {
+        let w = weight_meta(vec![32, 16], "torch.float32");
+        let bad_scale = weight_meta(vec![7], "torch.float32");
+        let m_no_shape = ClassMeta::default();
+
+        // w_scale arity, None child, non-broadcastable.
+        let res = propagate_weight_meta(&ENode::new("w_scale", vec![0], vec![]), &[Some(&w)], None);
+        assert!(res
+            .conflict
+            .as_deref()
+            .is_some_and(|c| c.contains("requires 2")));
+        let res = propagate_weight_meta(
+            &ENode::new("w_scale", vec![0, 1], vec![]),
+            &[None, Some(&w)],
+            None,
+        );
+        assert_eq!(res.shape, None);
+        let res = propagate_weight_meta(
+            &ENode::new("w_scale", vec![0, 1], vec![]),
+            &[Some(&w), Some(&bad_scale)],
+            None,
+        );
+        assert!(res
+            .conflict
+            .as_deref()
+            .is_some_and(|c| c.contains("not broadcastable")));
+
+        // w_bias_shift arity and non-broadcastable delta.
+        let b = weight_meta(vec![32], "torch.float32");
+        let res = propagate_weight_meta(
+            &ENode::new("w_bias_shift", vec![0], vec![]),
+            &[Some(&b)],
+            None,
+        );
+        assert!(res
+            .conflict
+            .as_deref()
+            .is_some_and(|c| c.contains("requires 2")));
+        let res = propagate_weight_meta(
+            &ENode::new("w_bias_shift", vec![0, 1], vec![]),
+            &[Some(&b), Some(&bad_scale)],
+            None,
+        );
+        assert!(res
+            .conflict
+            .as_deref()
+            .is_some_and(|c| c.contains("not broadcastable")));
+
+        // w_fold_bn arity, None weight, missing shape, 0-D weight, scalar/unit/bad gamma.
+        let res =
+            propagate_weight_meta(&ENode::new("w_fold_bn", vec![0], vec![]), &[Some(&w)], None);
+        assert!(res
+            .conflict
+            .as_deref()
+            .is_some_and(|c| c.contains("requires 3")));
+        let res = propagate_weight_meta(
+            &ENode::new("w_fold_bn", vec![0, 1, 2], vec![]),
+            &[None, Some(&b), Some(&b)],
+            None,
+        );
+        assert_eq!(res.shape, None);
+        let res = propagate_weight_meta(
+            &ENode::new("w_fold_bn", vec![0, 1, 2], vec![]),
+            &[Some(&m_no_shape), Some(&b), Some(&b)],
+            None,
+        );
+        assert_eq!(res.shape, None);
+        let m0d = weight_meta(vec![], "torch.float32");
+        let res = propagate_weight_meta(
+            &ENode::new("w_fold_bn", vec![0, 1, 2], vec![]),
+            &[Some(&m0d), Some(&b), Some(&b)],
+            None,
+        );
+        assert!(res
+            .conflict
+            .as_deref()
+            .is_some_and(|c| c.contains("at least 1D")));
+        let unit = weight_meta(vec![1], "torch.float32");
+        let res = propagate_weight_meta(
+            &ENode::new("w_fold_bn", vec![0, 1, 2], vec![]),
+            &[Some(&w), Some(&m0d), Some(&unit)],
+            None,
+        );
+        assert_eq!(res.conflict, None);
+        let res = propagate_weight_meta(
+            &ENode::new("w_fold_bn", vec![0, 1, 2], vec![]),
+            &[Some(&w), Some(&bad_scale), Some(&b)],
+            None,
+        );
+        assert!(res
+            .conflict
+            .as_deref()
+            .is_some_and(|c| c.contains("gamma shape incompatible")));
+    }
+
+    #[test]
+    fn w_svd_w_block_diag_w_reshape_and_base_meta_edge_cases() {
+        let w2d = weight_meta(vec![16, 32], "torch.float32");
+        let w1d = weight_meta(vec![16], "torch.float32");
+        let m_no_shape = ClassMeta::default();
+
+        // w_svd arity, missing rank, non-positive rank, missing shape, non-2D, rank > min.
+        let res = propagate_weight_meta(&ENode::new("w_svd_u", vec![], vec![]), &[], None);
+        assert!(res
+            .conflict
+            .as_deref()
+            .is_some_and(|c| c.contains("requires 1")));
+        let res =
+            propagate_weight_meta(&ENode::new("w_svd_u", vec![0], vec![]), &[Some(&w2d)], None);
+        assert!(res
+            .conflict
+            .as_deref()
+            .is_some_and(|c| c.contains("missing integer rank")));
+        let res = propagate_weight_meta(
+            &ENode::new("w_svd_u", vec![0], vec![Attr::Int(0)]),
+            &[Some(&w2d)],
+            None,
+        );
+        assert!(res
+            .conflict
+            .as_deref()
+            .is_some_and(|c| c.contains("must be positive")));
+        let res = propagate_weight_meta(
+            &ENode::new("w_svd_u", vec![0], vec![Attr::Int(4)]),
+            &[Some(&m_no_shape)],
+            None,
+        );
+        assert_eq!(res.shape, None);
+        let res = propagate_weight_meta(
+            &ENode::new("w_svd_u", vec![0], vec![Attr::Int(4)]),
+            &[Some(&w1d)],
+            None,
+        );
+        assert!(res
+            .conflict
+            .as_deref()
+            .is_some_and(|c| c.contains("requires 2D")));
+        let res = propagate_weight_meta(
+            &ENode::new("w_svd_v", vec![0], vec![Attr::Int(32)]),
+            &[Some(&w2d)],
+            None,
+        );
+        assert!(res
+            .conflict
+            .as_deref()
+            .is_some_and(|c| c.contains("exceeds min")));
+
+        // w_block_diag empty, missing shape, non-2D, row overflow, col overflow, symbolic.
+        let res = propagate_weight_meta(&ENode::new("w_block_diag", vec![], vec![]), &[], None);
+        assert!(res
+            .conflict
+            .as_deref()
+            .is_some_and(|c| c.contains("at least 1")));
+        let res = propagate_weight_meta(
+            &ENode::new("w_block_diag", vec![0], vec![]),
+            &[Some(&m_no_shape)],
+            None,
+        );
+        assert_eq!(res.shape, None);
+        let res = propagate_weight_meta(
+            &ENode::new("w_block_diag", vec![0], vec![]),
+            &[Some(&w1d)],
+            None,
+        );
+        assert!(res
+            .conflict
+            .as_deref()
+            .is_some_and(|c| c.contains("must be 2D")));
+        let m_row_max = weight_meta(vec![i64::MAX, 1], "torch.float32");
+        let m_col_max = weight_meta(vec![1, i64::MAX], "torch.float32");
+        let m_1x1 = weight_meta(vec![1, 1], "torch.float32");
+        let res = propagate_weight_meta(
+            &ENode::new("w_block_diag", vec![0, 1], vec![]),
+            &[Some(&m_row_max), Some(&m_1x1)],
+            None,
+        );
+        assert!(res
+            .conflict
+            .as_deref()
+            .is_some_and(|c| c.contains("row overflow")));
+        let res = propagate_weight_meta(
+            &ENode::new("w_block_diag", vec![0, 1], vec![]),
+            &[Some(&m_col_max), Some(&m_1x1)],
+            None,
+        );
+        assert!(res
+            .conflict
+            .as_deref()
+            .is_some_and(|c| c.contains("col overflow")));
+        let m_sym2d = ClassMeta {
+            shape: Some(vec![Dim::Other("M".into()), Dim::Int(4)]),
+            ..ClassMeta::default()
+        };
+        let res = propagate_weight_meta(
+            &ENode::new("w_block_diag", vec![0], vec![]),
+            &[Some(&m_sym2d)],
+            None,
+        );
+        assert!(res
+            .conflict
+            .as_deref()
+            .is_some_and(|c| c.contains("concrete 2D")));
+
+        // w_reshape arity, missing tuple, double -1, negative < -1, symbolic, bad elem, infer fail, numel mismatch.
+        let res = propagate_weight_meta(&ENode::new("w_reshape", vec![], vec![]), &[], None);
+        assert!(res
+            .conflict
+            .as_deref()
+            .is_some_and(|c| c.contains("requires 1")));
+        let res = propagate_weight_meta(
+            &ENode::new("w_reshape", vec![0], vec![]),
+            &[Some(&w2d)],
+            None,
+        );
+        assert!(res
+            .conflict
+            .as_deref()
+            .is_some_and(|c| c.contains("missing target")));
+        let res = propagate_weight_meta(
+            &ENode::new(
+                "w_reshape",
+                vec![0],
+                vec![Attr::Tuple(vec![Attr::Int(-1), Attr::Int(-1)])],
+            ),
+            &[Some(&w2d)],
+            None,
+        );
+        assert!(res
+            .conflict
+            .as_deref()
+            .is_some_and(|c| c.contains("at most one -1")));
+        let res = propagate_weight_meta(
+            &ENode::new("w_reshape", vec![0], vec![Attr::Tuple(vec![Attr::Int(-2)])]),
+            &[Some(&w2d)],
+            None,
+        );
+        assert!(res
+            .conflict
+            .as_deref()
+            .is_some_and(|c| c.contains("invalid negative")));
+        let res = propagate_weight_meta(
+            &ENode::new(
+                "w_reshape",
+                vec![0],
+                vec![Attr::Tuple(vec![Attr::Str("N".into()), Attr::Int(4)])],
+            ),
+            &[Some(&w2d)],
+            None,
+        );
+        assert_eq!(res.shape, Some(vec![Dim::Other("N".into()), Dim::Int(4)]));
+        let res = propagate_weight_meta(
+            &ENode::new(
+                "w_reshape",
+                vec![0],
+                vec![Attr::Tuple(vec![Attr::float(1.5)])],
+            ),
+            &[Some(&w2d)],
+            None,
+        );
+        assert!(res
+            .conflict
+            .as_deref()
+            .is_some_and(|c| c.contains("invalid shape element")));
+        let res = propagate_weight_meta(
+            &ENode::new(
+                "w_reshape",
+                vec![0],
+                vec![Attr::Tuple(vec![Attr::Int(-1), Attr::Int(3)])],
+            ),
+            &[Some(&w2d)],
+            None,
+        );
+        assert!(res
+            .conflict
+            .as_deref()
+            .is_some_and(|c| c.contains("cannot infer -1")));
+        let res = propagate_weight_meta(
+            &ENode::new(
+                "w_reshape",
+                vec![0],
+                vec![Attr::Tuple(vec![Attr::Int(3), Attr::Int(3)])],
+            ),
+            &[Some(&w2d)],
+            None,
+        );
+        assert!(res
+            .conflict
+            .as_deref()
+            .is_some_and(|c| c.contains("numel mismatch")));
+        let res = propagate_weight_meta(
+            &ENode::new(
+                "w_reshape",
+                vec![0],
+                vec![Attr::Tuple(vec![Attr::Int(4), Attr::Int(4)])],
+            ),
+            &[Some(&m_sym2d)],
+            None,
+        );
+        assert_eq!(res.shape, Some(vec![Dim::Int(4), Dim::Int(4)]));
+
+        // w_ref with base_meta having error_bound None; unknown op; base_meta merge_from with error_bound.
+        let res =
+            propagate_weight_meta(&ENode::new("w_ref", vec![], vec![]), &[], Some(&m_no_shape));
+        assert_eq!(res.error_bound, Some(0.0));
+        let mut bm = weight_meta(vec![4, 4], "torch.float32");
+        bm.error_bound = Some(0.5);
+        let res = propagate_weight_meta(
+            &ENode::new("w_unknown", vec![0], vec![]),
+            &[Some(&w2d)],
+            Some(&bm),
+        );
+        assert_eq!(res.error_bound, Some(0.5));
+        let mut bm_nan = weight_meta(vec![4, 4], "torch.float32");
+        bm_nan.error_bound = Some(f64::NAN);
+        let res = propagate_weight_meta(
+            &ENode::new("w_unknown", vec![0], vec![]),
+            &[Some(&w2d)],
+            Some(&bm_nan),
+        );
+        assert!(res.error_bound.unwrap().is_nan());
+    }
 }
