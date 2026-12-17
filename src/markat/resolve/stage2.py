@@ -1,0 +1,411 @@
+# Copyright 2026 Athrva Pandhare
+# SPDX-License-Identifier: Apache-2.0
+
+"""Stage-2 whole-graph boundary-aware coordinate descent, pair-swap search & monotonicity floor."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+import copy
+from dataclasses import dataclass
+from typing import Any
+
+from onnx import GraphProto, ModelProto
+
+from markat.benchmark.oracle import LatencyStats, RuntimeOracle, compare_latencies
+from markat.benchmark.profiler_attribution import rank_groups_with_optional_profile
+from markat.ponnx.materializer import PonnXLockfile, materialize_onnx
+from markat.ponnx.schema import CHOICE_SITE_OP, PONNX_DOMAIN
+from markat.resolve.screener import (
+    Stage1ScreeningResult,
+    _parse_choice_site_node,
+    _to_tensor_proto,
+)
+
+
+@dataclass(frozen=True)
+class Stage2ResolutionResult:
+    """Result of Stage-2 whole-graph boundary-aware resolution."""
+
+    winning_choices: dict[str, int]
+    winning_model: ModelProto
+    baseline_stats: LatencyStats
+    winning_stats: LatencyStats
+    evaluations_used: int
+    fell_back_to_baseline: bool
+    lockfile: PonnXLockfile
+
+
+def _prepare_working_ponnx(
+    ponnx_model: ModelProto,
+    base_weights: Mapping[str, Any] | None,
+) -> ModelProto:
+    """Attach external *base_weights* onto a copy of *ponnx_model* when provided."""
+    if not base_weights:
+        return ponnx_model
+
+    working = copy.deepcopy(ponnx_model)
+    existing = {init.name for init in working.graph.initializer if init.name}
+    for name, value in base_weights.items():
+        if name not in existing:
+            working.graph.initializer.append(_to_tensor_proto(name, value))
+            existing.add(name)
+    return working
+
+
+def _inspect_ponnx_groups(
+    graph: GraphProto,
+) -> tuple[
+    list[str],
+    dict[str, int],
+    dict[str, str],
+    list[tuple[str, str]],
+]:
+    """Discover choice groups, candidate counts, node-to-group map, and adjacent pairs."""
+    group_ids: list[str] = []
+    num_candidates: dict[str, int] = {}
+    node_to_site_map: dict[str, str] = {}
+    upstream_groups_by_tensor: dict[str, set[str]] = {}
+    inferred_pairs: list[tuple[str, str]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+
+    for node in graph.node:
+        if node.op_type == CHOICE_SITE_OP and node.domain == PONNX_DOMAIN:
+            group_id, cands = _parse_choice_site_node(node)
+            if group_id not in num_candidates:
+                group_ids.append(group_id)
+                num_candidates[group_id] = len(cands)
+            elif len(cands) != num_candidates[group_id]:
+                raise ValueError(
+                    f"Choice group {group_id!r} has mismatched candidate counts: "
+                    f"{num_candidates[group_id]} vs {len(cands)} at site {node.name!r}"
+                )
+
+            site_id = next(
+                (attr.s.decode("utf-8") for attr in node.attribute if attr.name == "site_id"),
+                "",
+            )
+            if site_id:
+                node_to_site_map[site_id] = group_id
+            for cand_graph in cands:
+                for idx, inner_node in enumerate(cand_graph.node):
+                    if inner_node.name:
+                        node_to_site_map[inner_node.name] = group_id
+                    if site_id:
+                        prefixed = f"{site_id}__{inner_node.name or f'node_{idx}'}"
+                        node_to_site_map[prefixed] = group_id
+
+            incoming_groups: set[str] = set()
+            for inp in (x for x in node.input if x):
+                incoming_groups.update(upstream_groups_by_tensor.get(inp, ()))
+            for src_group in sorted(incoming_groups):
+                if src_group != group_id:
+                    pair = _canonical_pair(src_group, group_id)
+                    if pair not in seen_pairs:
+                        seen_pairs.add(pair)
+                        inferred_pairs.append(pair)
+
+            for out in (x for x in node.output if x):
+                upstream_groups_by_tensor[out] = {group_id}
+        else:
+            propagated: set[str] = set()
+            for inp in (x for x in node.input if x):
+                propagated.update(upstream_groups_by_tensor.get(inp, ()))
+            if propagated:
+                for out in (x for x in node.output if x):
+                    upstream_groups_by_tensor[out] = set(propagated)
+
+    return group_ids, num_candidates, node_to_site_map, inferred_pairs
+
+
+def _canonical_pair(group_a: str, group_b: str) -> tuple[str, str]:
+    return (group_a, group_b) if group_a <= group_b else (group_b, group_a)
+
+
+def _normalize_adjacent_pairs(
+    adjacent_pairs: Sequence[tuple[str, str]] | None,
+    inferred_pairs: Sequence[tuple[str, str]],
+    valid_groups: set[str],
+) -> list[tuple[str, str]]:
+    """Validate explicit adjacent pairs or fall back to graph-inferred pairs."""
+    if adjacent_pairs is None:
+        return list(inferred_pairs)
+
+    normalized: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for pair in adjacent_pairs:
+        if len(pair) != 2:
+            raise ValueError(f"adjacent_pairs entries must be 2-tuples, got {pair!r}")
+        group_a, group_b = pair
+        if group_a not in valid_groups or group_b not in valid_groups:
+            raise ValueError(
+                f"adjacent_pairs entry {pair!r} references unknown choice group"
+            )
+        if group_a == group_b:
+            continue
+        canon = _canonical_pair(group_a, group_b)
+        if canon not in seen:
+            seen.add(canon)
+            normalized.append(canon)
+    return normalized
+
+
+def _candidate_order(
+    group_id: str,
+    num_cands: int,
+    rankings: Mapping[str, Sequence[int]],
+) -> list[int]:
+    """Return candidate indices ordered by Stage-1 ranking, covering ``0..K-1``."""
+    ordered: list[int] = []
+    seen: set[int] = set()
+    for idx in rankings.get(group_id, ()):
+        if 0 <= idx < num_cands and idx not in seen:
+            seen.add(idx)
+            ordered.append(idx)
+    for idx in range(num_cands):
+        if idx not in seen:
+            seen.add(idx)
+            ordered.append(idx)
+    return ordered
+
+
+def _is_strictly_faster(
+    candidate: LatencyStats,
+    incumbent: LatencyStats,
+    alpha: float,
+) -> bool:
+    """Return ``True`` when *candidate* improves on *incumbent*."""
+    if candidate.p50_ms >= incumbent.p50_ms:
+        return False
+    return bool(compare_latencies(incumbent, candidate, alpha=alpha).is_faster)
+
+
+def _violates_monotonicity_floor(
+    candidate: LatencyStats,
+    baseline: LatencyStats,
+    alpha: float,
+) -> bool:
+    """Return ``True`` when *candidate* regresses relative to *baseline*."""
+    if candidate.p50_ms > baseline.p50_ms:
+        return True
+    cmp = compare_latencies(baseline, candidate, alpha=alpha)
+    return bool(cmp.is_significant and cmp.diff_ms > 0.0)
+
+
+def resolve_whole_graph(
+    ponnx_model: ModelProto,
+    stage1_result: Stage1ScreeningResult,
+    oracle: RuntimeOracle,
+    input_feed: Any,
+    *,
+    base_weights: Mapping[str, Any] | None = None,
+    max_evaluations: int = 20,
+    adjacent_pairs: Sequence[tuple[str, str]] | None = None,
+    alpha: float = 0.05,
+) -> Stage2ResolutionResult:
+    """Run Stage-2 whole-graph coordinate descent, pair swaps, and monotonicity floor.
+
+    Args:
+        ponnx_model: Input ``.ponnx`` ``ModelProto`` with ``ChoiceSite`` nodes.
+        stage1_result: Stage-1 screening result providing initial choices and rankings.
+        oracle: Black-box :class:`RuntimeOracle` for end-to-end latency measurement.
+        input_feed: Input tensor mapping or feed passed to ``oracle.benchmark``.
+        base_weights: Optional external base weight tensors referenced by recipes.
+        max_evaluations: Maximum number of whole-graph oracle evaluations (>= 1).
+        adjacent_pairs: Optional explicit ``(group_a, group_b)`` pairs for joint
+            boundary pair-swap search. When ``None``, adjacent pairs are inferred
+            from dataflow edges between ``ChoiceSite`` nodes.
+        alpha: Significance level in ``(0, 1)`` for :func:`compare_latencies`.
+
+    Returns:
+        :class:`Stage2ResolutionResult` containing the winning choices, materialized
+        standard ONNX model, baseline and winning latency stats, evaluation count,
+        fallback flag, and :class:`PonnXLockfile`.
+    """
+    if isinstance(max_evaluations, bool) or not isinstance(max_evaluations, int) or max_evaluations < 1:
+        raise ValueError(f"max_evaluations must be an integer >= 1, got {max_evaluations!r}")
+    if not (0.0 < alpha < 1.0):
+        raise ValueError(f"alpha must be in (0, 1), got {alpha!r}")
+
+    working_ponnx = _prepare_working_ponnx(ponnx_model, base_weights)
+    group_ids, num_candidates, node_to_site_map, inferred_pairs = _inspect_ponnx_groups(
+        working_ponnx.graph
+    )
+
+    if not group_ids:
+        base_model, _ = materialize_onnx(working_ponnx, {})
+        baseline_stats = oracle.benchmark(base_model, input_feed, enable_profiling=True)
+        lockfile = PonnXLockfile(choices={}, measured_latency_ms=baseline_stats.p50_ms)
+        return Stage2ResolutionResult(
+            winning_choices={},
+            winning_model=base_model,
+            baseline_stats=baseline_stats,
+            winning_stats=baseline_stats,
+            evaluations_used=1,
+            fell_back_to_baseline=False,
+            lockfile=lockfile,
+        )
+
+    c_base: dict[str, int] = {gid: 0 for gid in group_ids}
+    c_init: dict[str, int] = {}
+    for gid in group_ids:
+        choice = int(stage1_result.winner_choices.get(gid, 0))
+        if choice < 0 or choice >= num_candidates[gid]:
+            raise ValueError(
+                f"Stage-1 winner choice {choice} out of range [0, {num_candidates[gid]}) "
+                f"for group {gid!r}"
+            )
+        c_init[gid] = choice
+
+    eval_cache: dict[tuple[tuple[str, int], ...], tuple[ModelProto, LatencyStats]] = {}
+    evaluations_used = 0
+
+    def _evaluate(choices: Mapping[str, int]) -> tuple[ModelProto, LatencyStats] | None:
+        nonlocal evaluations_used
+        key = tuple((gid, choices[gid]) for gid in group_ids)
+        if key in eval_cache:
+            return eval_cache[key]
+        if evaluations_used >= max_evaluations:
+            return None
+        model, _ = materialize_onnx(working_ponnx, choices)
+        stats = oracle.benchmark(model, input_feed, enable_profiling=True)
+        evaluations_used += 1
+        eval_cache[key] = (model, stats)
+        return model, stats
+
+    base_eval = _evaluate(c_base)
+    assert base_eval is not None  # max_evaluations >= 1 guarantees baseline runs
+    base_model, baseline_stats = base_eval
+
+    if c_init == c_base:
+        best_choices = dict(c_base)
+        best_model = base_model
+        best_stats = baseline_stats
+    else:
+        init_eval = _evaluate(c_init)
+        if init_eval is None:
+            lockfile = PonnXLockfile(
+                choices=dict(c_base),
+                measured_latency_ms=baseline_stats.p50_ms,
+            )
+            return Stage2ResolutionResult(
+                winning_choices=dict(c_base),
+                winning_model=base_model,
+                baseline_stats=baseline_stats,
+                winning_stats=baseline_stats,
+                evaluations_used=evaluations_used,
+                fell_back_to_baseline=True,
+                lockfile=lockfile,
+            )
+        init_model, init_stats = init_eval
+        best_choices = dict(c_init)
+        best_model = init_model
+        best_stats = init_stats
+
+    group_stats: dict[str, float] = {
+        gid: float(stage1_result.relative_latency_shares.get(gid, 0.0))
+        for gid in group_ids
+    }
+    profile_trace = (
+        best_stats.profile_trace_opt
+        if best_stats.profile_trace_opt is not None
+        else baseline_stats.profile_trace_opt
+    )
+    ordered_groups = rank_groups_with_optional_profile(
+        group_stats,
+        profile_trace_opt=profile_trace,
+        node_to_site_map=node_to_site_map,
+    )
+    resolved_pairs = _normalize_adjacent_pairs(
+        adjacent_pairs, inferred_pairs, set(group_ids)
+    )
+    candidate_orders = {
+        gid: _candidate_order(gid, num_candidates[gid], stage1_result.rankings)
+        for gid in group_ids
+    }
+
+    budget_exhausted = False
+    while not budget_exhausted and evaluations_used < max_evaluations:
+        improved = False
+
+        # 1. Budgeted coordinate descent over choice groups
+        for gid in ordered_groups:
+            current_idx = best_choices[gid]
+            for cand_idx in candidate_orders[gid]:
+                if cand_idx == current_idx:
+                    continue
+                trial = dict(best_choices)
+                trial[gid] = cand_idx
+                result = _evaluate(trial)
+                if result is None:
+                    budget_exhausted = True
+                    break
+                trial_model, trial_stats = result
+                if _is_strictly_faster(trial_stats, best_stats, alpha):
+                    best_choices = trial
+                    best_model = trial_model
+                    best_stats = trial_stats
+                    current_idx = cand_idx
+                    improved = True
+            if budget_exhausted:
+                break
+
+        if budget_exhausted or evaluations_used >= max_evaluations:
+            break
+
+        # 2. Adjacent-site pair-swap search to resolve boundary clashes
+        for group_a, group_b in resolved_pairs:
+            cur_a = best_choices[group_a]
+            cur_b = best_choices[group_b]
+            for idx_a in candidate_orders[group_a]:
+                if idx_a == cur_a:
+                    continue
+                for idx_b in candidate_orders[group_b]:
+                    if idx_b == cur_b:
+                        continue
+                    trial = dict(best_choices)
+                    trial[group_a] = idx_a
+                    trial[group_b] = idx_b
+                    result = _evaluate(trial)
+                    if result is None:
+                        budget_exhausted = True
+                        break
+                    trial_model, trial_stats = result
+                    if _is_strictly_faster(trial_stats, best_stats, alpha):
+                        best_choices = trial
+                        best_model = trial_model
+                        best_stats = trial_stats
+                        cur_a = idx_a
+                        cur_b = idx_b
+                        improved = True
+                if budget_exhausted:
+                    break
+            if budget_exhausted:
+                break
+
+        if not improved:
+            break
+
+    # 3. Hard monotonicity floor: emit c_star only if L(c_star) <= L(c_base)
+    fell_back_to_baseline = False
+    if best_choices != c_base and _violates_monotonicity_floor(
+        best_stats, baseline_stats, alpha
+    ):
+        best_choices = dict(c_base)
+        best_model = base_model
+        best_stats = baseline_stats
+        fell_back_to_baseline = True
+
+    lockfile = PonnXLockfile(
+        choices=dict(best_choices),
+        measured_latency_ms=best_stats.p50_ms,
+    )
+    return Stage2ResolutionResult(
+        winning_choices=dict(best_choices),
+        winning_model=best_model,
+        baseline_stats=baseline_stats,
+        winning_stats=best_stats,
+        evaluations_used=evaluations_used,
+        fell_back_to_baseline=fell_back_to_baseline,
+        lockfile=lockfile,
+    )

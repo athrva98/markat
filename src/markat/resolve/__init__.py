@@ -8,9 +8,15 @@ from markat.resolve.screener import (
     extract_choice_group_candidates,
     screen_choice_groups,
 )
+from markat.resolve.stage2 import (
+    Stage2ResolutionResult,
+    resolve_whole_graph,
+)
 
 __all__ = [
     "Stage1ScreeningResult",
+    "Stage2ResolutionResult",
     "extract_choice_group_candidates",
+    "resolve_whole_graph",
     "screen_choice_groups",
 ]
