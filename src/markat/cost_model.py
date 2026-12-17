@@ -175,6 +175,121 @@ def extract_node_shape_dtype(node: fx.Node) -> tuple[tuple[Any, ...] | None, tor
     return None, None
 
 
+def _expand_einsum_term(term: str, ndim: int) -> list[str] | None:
+    """Expand one einsum subscript term (with optional ``...``) into labels."""
+    if "..." in term:
+        if term.count("...") > 1:
+            return None
+        prefix, suffix = term.split("...")
+        if not (prefix.isalpha() and prefix.isascii() or prefix == "") or not (
+            suffix.isalpha() and suffix.isascii() or suffix == ""
+        ):
+            return None
+        ell_ndim = ndim - (len(prefix) + len(suffix))
+        if ell_ndim < 0:
+            return None
+        ell_labels = [f"__ell_{ell_ndim - 1 - i}" for i in range(ell_ndim)]
+        return [*prefix, *ell_labels, *suffix]
+    if (term and not (term.isalpha() and term.isascii())) or len(term) != ndim:
+        return None
+    return list(term)
+
+
+def _einsum_flops(node: fx.Node, in_shapes: list[tuple[int, ...]]) -> float:
+    """Compute exact contraction FLOPs for a ``torch.einsum`` FX node."""
+    if not node.args or not isinstance(node.args[0], str):
+        return 0.0
+    eq = node.args[0].replace(" ", "")
+    if eq.count("->") > 1:
+        return 0.0
+    if "->" in eq:
+        lhs, rhs = eq.split("->")
+    else:
+        lhs, rhs = eq, None
+    raw_terms = lhs.split(",")
+    if not raw_terms or len(raw_terms) != len(in_shapes):
+        return 0.0
+
+    expanded_terms: list[list[str]] = []
+    dim_sizes: dict[str, int] = {}
+    max_ell = 0
+    for term, shape in zip(raw_terms, in_shapes):
+        labels = _expand_einsum_term(term, len(shape))
+        if labels is None:
+            return 0.0
+        expanded_terms.append(labels)
+        for lbl, dim in zip(labels, shape):
+            if lbl.startswith("__ell_"):
+                max_ell = max(max_ell, int(lbl[6:]) + 1)
+            prev = dim_sizes.get(lbl)
+            if prev is None:
+                dim_sizes[lbl] = dim
+            elif prev != dim:
+                if prev == 1:
+                    dim_sizes[lbl] = dim
+                elif dim != 1:
+                    return 0.0
+
+    if rhs is not None:
+        if "..." in rhs:
+            if rhs.count("...") > 1:
+                return 0.0
+            r_pre, r_suf = rhs.split("...")
+            if (r_pre and not (r_pre.isalpha() and r_pre.isascii())) or (
+                r_suf and not (r_suf.isalpha() and r_suf.isascii())
+            ):
+                return 0.0
+            out_labels = [
+                *r_pre,
+                *(f"__ell_{max_ell - 1 - i}" for i in range(max_ell)),
+                *r_suf,
+            ]
+        else:
+            if rhs and not (rhs.isalpha() and rhs.isascii()):
+                return 0.0
+            out_labels = list(rhs)
+        if len(set(out_labels)) != len(out_labels) or any(
+            lbl not in dim_sizes for lbl in out_labels
+        ):
+            return 0.0
+    else:
+        counts: dict[str, int] = {}
+        for labels in expanded_terms:
+            for lbl in labels:
+                if not lbl.startswith("__ell_"):
+                    counts[lbl] = counts.get(lbl, 0) + 1
+        ell_out = [f"__ell_{max_ell - 1 - i}" for i in range(max_ell)]
+        out_labels = ell_out + sorted(lbl for lbl, cnt in counts.items() if cnt == 1)
+
+    if len(expanded_terms) == 1:
+        unique_in = set(expanded_terms[0])
+        if set(out_labels) == unique_in and len(expanded_terms[0]) == len(unique_in):
+            return 0.0
+        return float(math.prod(dim_sizes[lbl] for lbl in unique_in))
+
+    def _pair_flops(
+        left_labels: list[str], right_labels: list[str], needed: set[str]
+    ) -> tuple[list[str], float]:
+        pair_all = set(left_labels) | set(right_labels)
+        pair_out = [lbl for lbl in pair_all if lbl in needed]
+        contracted = pair_all - set(pair_out)
+        out_prod = math.prod(dim_sizes[lbl] for lbl in pair_out)
+        if not contracted:
+            return pair_out, float(out_prod)
+        contract_prod = math.prod(dim_sizes[lbl] for lbl in contracted)
+        return pair_out, 2.0 * float(out_prod) * float(contract_prod)
+
+    cur = expanded_terms[0]
+    total_flops = 0.0
+    for step in range(1, len(expanded_terms)):
+        needed = set(out_labels)
+        for later in expanded_terms[step + 1 :]:
+            needed.update(later)
+        cur, step_flops = _pair_flops(cur, expanded_terms[step], needed)
+        total_flops += step_flops
+    return total_flops
+
+
 def _conv_module_flops(
     mod: nn.Module,
     in_shapes: list[tuple[int, ...]],
@@ -432,6 +547,8 @@ class RooflineCostModel:
                     batch_tokens = math.prod(in_shapes[0][:-1])
                     out_f, in_f = in_shapes[1][0], in_shapes[1][1]
                     flops = 2.0 * batch_tokens * in_f * out_f
+            elif op_name == "einsum" or node.target is torch.einsum:
+                flops = _einsum_flops(node, in_shapes)
             elif op_name == "scaled_dot_product_attention":
                 if len(in_shapes) >= 3 and len(in_shapes[0]) == 4:
                     bsz, heads, seq_q, head_dim = in_shapes[0]
