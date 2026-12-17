@@ -999,3 +999,328 @@ fn interval_lattice_join_neg_derived_and_reassoc_guards() {
     );
     assert!(fired_dec.is_empty());
 }
+
+#[test]
+fn add_sub_cancellation_and_common_scalar_factor_guards() {
+    use markat_egraph_rs::saturation::saturate;
+
+    // 1. Happy paths: add(x, sub(y, x)) -> y, add(sub(y, x), x) -> y,
+    // sub(add(x, y), y) -> x, sub(add(y, x), y) -> x.
+    for rule in [
+        "add_sub_cancel_right",
+        "add_sub_cancel_left",
+        "sub_add_cancel_right",
+        "sub_add_cancel_left",
+    ] {
+        let mut eg = EGraph::new();
+        let sh = vec![Dim::Int(2), Dim::Int(4)];
+        let m = tensor_meta(sh.clone(), "torch.float32", false);
+        let x = eg.add(
+            ENode::new("leaf", Vec::new(), vec![Attr::Str("x".to_string())]),
+            Some(m.clone()),
+        );
+        let y = eg.add(
+            ENode::new("leaf", Vec::new(), vec![Attr::Str("y".to_string())]),
+            Some(m.clone()),
+        );
+        let (outer, expected) = match rule {
+            "add_sub_cancel_right" => {
+                let s = eg.add(ENode::new("sub", vec![y, x], Vec::new()), Some(m.clone()));
+                (
+                    eg.add(ENode::new("add", vec![x, s], Vec::new()), Some(m)),
+                    y,
+                )
+            }
+            "add_sub_cancel_left" => {
+                let s = eg.add(ENode::new("sub", vec![y, x], Vec::new()), Some(m.clone()));
+                (
+                    eg.add(ENode::new("add", vec![s, x], Vec::new()), Some(m)),
+                    y,
+                )
+            }
+            "sub_add_cancel_right" => {
+                let a = eg.add(ENode::new("add", vec![x, y], Vec::new()), Some(m.clone()));
+                (
+                    eg.add(ENode::new("sub", vec![a, y], Vec::new()), Some(m)),
+                    x,
+                )
+            }
+            _ => {
+                let a = eg.add(ENode::new("add", vec![y, x], Vec::new()), Some(m.clone()));
+                (
+                    eg.add(ENode::new("sub", vec![a, y], Vec::new()), Some(m)),
+                    x,
+                )
+            }
+        };
+        let fired = saturate(&mut eg, &[rule.to_string()], 2, 100);
+        assert!(fired.contains(&rule.to_string()));
+        assert_eq!(eg.find(outer), eg.find(expected));
+    }
+
+    // 2. Cancellation declines: dtype conflict, dtype mismatch, shape mismatch, nonfinite cancelled.
+    let mut eg_dec = EGraph::new();
+    let m_f32 = tensor_meta(vec![Dim::Int(2), Dim::Int(4)], "torch.float32", false);
+    let m_f16 = tensor_meta(vec![Dim::Int(2), Dim::Int(4)], "torch.float16", false);
+    let m_bc = tensor_meta(vec![Dim::Int(1), Dim::Int(4)], "torch.float32", false);
+    let x_f16 = eg_dec.add(
+        ENode::new("leaf", Vec::new(), vec![Attr::Str("xf16".to_string())]),
+        Some(m_f16),
+    );
+    let y_f32 = eg_dec.add(
+        ENode::new("leaf", Vec::new(), vec![Attr::Str("yf32".to_string())]),
+        Some(m_f32.clone()),
+    );
+    let s1 = eg_dec.add(
+        ENode::new("sub", vec![y_f32, x_f16], Vec::new()),
+        Some(m_f32.clone()),
+    );
+    eg_dec.add(
+        ENode::new("add", vec![x_f16, s1], Vec::new()),
+        Some(m_f32.clone()),
+    );
+    let y_bc = eg_dec.add(
+        ENode::new("leaf", Vec::new(), vec![Attr::Str("ybc".to_string())]),
+        Some(m_bc),
+    );
+    let x_f32 = eg_dec.add(
+        ENode::new("leaf", Vec::new(), vec![Attr::Str("xf32".to_string())]),
+        Some(m_f32.clone()),
+    );
+    let s2 = eg_dec.add(
+        ENode::new("sub", vec![y_bc, x_f32], Vec::new()),
+        Some(m_f32.clone()),
+    );
+    eg_dec.add(
+        ENode::new("add", vec![x_f32, s2], Vec::new()),
+        Some(m_f32.clone()),
+    );
+    let s_inner_f16 = eg_dec.add(
+        ENode::new("sub", vec![y_f32, x_f32], Vec::new()),
+        Some(tensor_meta(
+            vec![Dim::Int(2), Dim::Int(4)],
+            "torch.float16",
+            false,
+        )),
+    );
+    eg_dec.add(
+        ENode::new("add", vec![x_f32, s_inner_f16], Vec::new()),
+        Some(m_f32.clone()),
+    );
+    let x_inf = eg_dec.add(
+        ENode::new("scalar", Vec::new(), vec![Attr::float(f64::INFINITY)]),
+        Some(scalar_meta(f64::INFINITY, "torch.float32")),
+    );
+    let y_sc = eg_dec.add(
+        ENode::new("leaf", Vec::new(), vec![Attr::Str("ysc".to_string())]),
+        Some(tensor_meta(vec![], "torch.float32", false)),
+    );
+    let s3 = eg_dec.add(
+        ENode::new("sub", vec![y_sc, x_inf], Vec::new()),
+        Some(tensor_meta(vec![], "torch.float32", false)),
+    );
+    eg_dec.add(
+        ENode::new("add", vec![x_inf, s3], Vec::new()),
+        Some(tensor_meta(vec![], "torch.float32", false)),
+    );
+    let m_conf = ClassMeta {
+        conflict: Some("dtype conflict: torch.float32 vs torch.int64".to_string()),
+        ..m_f32.clone()
+    };
+    let s_conf = eg_dec.add(
+        ENode::new("sub", vec![y_f32, x_f32], Vec::new()),
+        Some(m_f32.clone()),
+    );
+    eg_dec.add(
+        ENode::new("add", vec![x_f32, s_conf], Vec::new()),
+        Some(m_conf),
+    );
+    let c_float = eg_dec.add(
+        ENode::new("scalar", Vec::new(), vec![Attr::float(3.0)]),
+        Some(scalar_meta(3.0, "torch.float32")),
+    );
+    let s_cfloat = eg_dec.add(
+        ENode::new("sub", vec![y_sc, c_float], Vec::new()),
+        Some(tensor_meta(vec![], "torch.float32", false)),
+    );
+    eg_dec.add(
+        ENode::new("add", vec![c_float, s_cfloat], Vec::new()),
+        Some(tensor_meta(vec![], "torch.float32", false)),
+    );
+    assert!(saturate(&mut eg_dec, &["add_sub_cancel_right".to_string()], 2, 100).is_empty());
+
+    // 3. Common scalar factoring: happy path + decline paths.
+    let mut eg_fac = EGraph::new();
+    let c1 = eg_fac.add(
+        ENode::new("scalar", Vec::new(), vec![Attr::float(0.5)]),
+        Some(scalar_meta(0.5, "torch.float32")),
+    );
+    let c2 = eg_fac.add(
+        ENode::new("scalar", Vec::new(), vec![Attr::float(0.5)]),
+        Some(scalar_meta(0.5, "torch.float32")),
+    );
+    let x = eg_fac.add(
+        ENode::new("leaf", Vec::new(), vec![Attr::Str("x".to_string())]),
+        Some(m_f32.clone()),
+    );
+    let y = eg_fac.add(
+        ENode::new("leaf", Vec::new(), vec![Attr::Str("y".to_string())]),
+        Some(m_f32.clone()),
+    );
+    let m1 = eg_fac.add(
+        ENode::new("mul", vec![c1, x], Vec::new()),
+        Some(m_f32.clone()),
+    );
+    let m2 = eg_fac.add(
+        ENode::new("mul", vec![y, c2], Vec::new()),
+        Some(m_f32.clone()),
+    );
+    eg_fac.add(
+        ENode::new("add", vec![m1, m2], Vec::new()),
+        Some(m_f32.clone()),
+    );
+    assert!(
+        saturate(&mut eg_fac, &["common_scalar_factor".to_string()], 2, 100)
+            .contains(&"common_scalar_factor".to_string())
+    );
+
+    let mut eg_fac_dec = EGraph::new();
+    let cx = eg_fac_dec.add(
+        ENode::new("leaf", Vec::new(), vec![Attr::Str("cx".to_string())]),
+        Some(tensor_meta(vec![Dim::Int(2)], "torch.complex64", false)),
+    );
+    let cc = eg_fac_dec.add(
+        ENode::new("scalar", Vec::new(), vec![Attr::float(0.5)]),
+        Some(scalar_meta(0.5, "torch.complex64")),
+    );
+    let cm = eg_fac_dec.add(
+        ENode::new("mul", vec![cc, cx], Vec::new()),
+        Some(tensor_meta(vec![Dim::Int(2)], "torch.complex64", false)),
+    );
+    eg_fac_dec.add(
+        ENode::new("add", vec![cm, cm], Vec::new()),
+        Some(tensor_meta(vec![Dim::Int(2)], "torch.complex64", false)),
+    );
+    let c_nan = eg_fac_dec.add(
+        ENode::new("scalar", Vec::new(), vec![Attr::float(f64::NAN)]),
+        Some(scalar_meta(f64::NAN, "torch.float32")),
+    );
+    let c_sub = eg_fac_dec.add(
+        ENode::new("scalar", Vec::new(), vec![Attr::float(1e-6)]),
+        Some(scalar_meta(1e-6, "torch.float16")),
+    );
+    let xf16 = eg_fac_dec.add(
+        ENode::new("leaf", Vec::new(), vec![Attr::Str("xf16".to_string())]),
+        Some(tensor_meta(
+            vec![Dim::Int(2), Dim::Int(4)],
+            "torch.float16",
+            false,
+        )),
+    );
+    let mn = eg_fac_dec.add(
+        ENode::new("mul", vec![c_nan, xf16], Vec::new()),
+        Some(m_f32.clone()),
+    );
+    eg_fac_dec.add(
+        ENode::new("add", vec![mn, mn], Vec::new()),
+        Some(m_f32.clone()),
+    );
+    let ms = eg_fac_dec.add(
+        ENode::new("mul", vec![c_sub, xf16], Vec::new()),
+        Some(tensor_meta(
+            vec![Dim::Int(2), Dim::Int(4)],
+            "torch.float16",
+            false,
+        )),
+    );
+    eg_fac_dec.add(
+        ENode::new("add", vec![ms, ms], Vec::new()),
+        Some(tensor_meta(
+            vec![Dim::Int(2), Dim::Int(4)],
+            "torch.float16",
+            false,
+        )),
+    );
+    assert!(saturate(
+        &mut eg_fac_dec,
+        &["common_scalar_factor".to_string()],
+        2,
+        100
+    )
+    .is_empty());
+
+    // Non-constant mul operands and mismatched operand/result dtypes/shapes.
+    let mut eg_fac_dec2 = EGraph::new();
+    let z_f32 = eg_fac_dec2.add(
+        ENode::new("leaf", Vec::new(), vec![Attr::Str("zf32".to_string())]),
+        Some(m_f32.clone()),
+    );
+    let m_nc = eg_fac_dec2.add(
+        ENode::new("mul", vec![z_f32, z_f32], Vec::new()),
+        Some(m_f32.clone()),
+    );
+    eg_fac_dec2.add(
+        ENode::new("add", vec![m_nc, m_nc], Vec::new()),
+        Some(m_f32.clone()),
+    );
+    let c_ok = eg_fac_dec2.add(
+        ENode::new("scalar", Vec::new(), vec![Attr::float(0.5)]),
+        Some(scalar_meta(0.5, "torch.float32")),
+    );
+    let xf16_2 = eg_fac_dec2.add(
+        ENode::new("leaf", Vec::new(), vec![Attr::Str("xf16_2".to_string())]),
+        Some(tensor_meta(
+            vec![Dim::Int(2), Dim::Int(4)],
+            "torch.float16",
+            false,
+        )),
+    );
+    let m_xf16 = eg_fac_dec2.add(
+        ENode::new("mul", vec![c_ok, xf16_2], Vec::new()),
+        Some(m_f32.clone()),
+    );
+    eg_fac_dec2.add(
+        ENode::new("add", vec![m_xf16, m_xf16], Vec::new()),
+        Some(m_f32.clone()),
+    );
+    let x_bc = eg_fac_dec2.add(
+        ENode::new("leaf", Vec::new(), vec![Attr::Str("xbc".to_string())]),
+        Some(tensor_meta(
+            vec![Dim::Int(1), Dim::Int(4)],
+            "torch.float32",
+            false,
+        )),
+    );
+    let m_bc = eg_fac_dec2.add(
+        ENode::new("mul", vec![c_ok, x_bc], Vec::new()),
+        Some(m_f32.clone()),
+    );
+    eg_fac_dec2.add(
+        ENode::new("add", vec![m_bc, m_bc], Vec::new()),
+        Some(m_f32.clone()),
+    );
+    let m_no_dt = eg_fac_dec2.add(ENode::new("mul", vec![c_ok, z_f32], Vec::new()), None);
+    eg_fac_dec2.add(ENode::new("add", vec![m_no_dt, m_no_dt], Vec::new()), None);
+    let x_no_sh = eg_fac_dec2.add(
+        ENode::new("leaf", Vec::new(), vec![Attr::Str("xnosh".to_string())]),
+        Some(ClassMeta {
+            dtype: Some("torch.float32".to_string()),
+            ..ClassMeta::default()
+        }),
+    );
+    let m_no_sh = eg_fac_dec2.add(
+        ENode::new("mul", vec![c_ok, x_no_sh], Vec::new()),
+        Some(m_f32.clone()),
+    );
+    eg_fac_dec2.add(
+        ENode::new("add", vec![m_no_sh, m_no_sh], Vec::new()),
+        Some(m_f32),
+    );
+    assert!(saturate(
+        &mut eg_fac_dec2,
+        &["common_scalar_factor".to_string()],
+        2,
+        100
+    )
+    .is_empty());
+}

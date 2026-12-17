@@ -16,7 +16,7 @@ use crate::fastmap::FastSet;
 use crate::slots::{concrete_shape, symbolic_shape, Layout, SymDim};
 
 /// The standard rule names in their canonical application order.
-pub const RULE_NAMES: [&str; 76] = [
+pub const RULE_NAMES: [&str; 81] = [
     "add_zero_right",
     "add_zero_left",
     "sub_zero",
@@ -40,6 +40,11 @@ pub const RULE_NAMES: [&str; 76] = [
     "add_const_assoc",
     "add_const_cancel",
     "sub_const_cancel",
+    "add_sub_cancel_right",
+    "add_sub_cancel_left",
+    "sub_add_cancel_right",
+    "sub_add_cancel_left",
+    "common_scalar_factor",
     "transpose_involution",
     "permute_composition",
     "reshape_collapse",
@@ -208,6 +213,25 @@ pub fn pattern_for(name: &str) -> Option<Pattern> {
         "add_const_assoc" => Pattern::op("add", vec![Pattern::op("add", vec![x, y]), z]),
         "add_const_cancel" => Pattern::op("sub", vec![x, z]),
         "sub_const_cancel" => Pattern::op("add", vec![Pattern::op("sub", vec![x, y]), z]),
+        "add_sub_cancel_right" => {
+            Pattern::op("add", vec![x.clone(), Pattern::op("sub", vec![y, x])])
+        }
+        "add_sub_cancel_left" => {
+            Pattern::op("add", vec![Pattern::op("sub", vec![y, x.clone()]), x])
+        }
+        "sub_add_cancel_right" => {
+            Pattern::op("sub", vec![Pattern::op("add", vec![x, y.clone()]), y])
+        }
+        "sub_add_cancel_left" => {
+            Pattern::op("sub", vec![Pattern::op("add", vec![y.clone(), x]), y])
+        }
+        "common_scalar_factor" => Pattern::op(
+            "add",
+            vec![
+                Pattern::op("mul", vec![Pattern::var("a1"), Pattern::var("a2")]),
+                Pattern::op("mul", vec![Pattern::var("b1"), Pattern::var("b2")]),
+            ],
+        ),
         "transpose_involution" => Pattern::op("transpose", vec![Pattern::op("transpose", vec![x])]),
         "permute_composition" => Pattern::op("permute", vec![Pattern::op("permute", vec![x])]),
         "reshape_collapse" => Pattern::op("reshape", vec![Pattern::op("reshape", vec![x])]),
@@ -920,6 +944,160 @@ fn const_cancel(
         if vy == vz && vy.fract() == 0.0 && vy.abs() <= 9_007_199_254_740_992.0 {
             return Some(x);
         }
+    }
+    None
+}
+
+fn has_dtype_conflict(meta: &ClassMeta) -> bool {
+    meta.conflict
+        .as_deref()
+        .is_some_and(|c| c.starts_with("dtype conflict:"))
+}
+
+/// Shape-, dtype-, and nonfinite-guarded algebraic cancellation
+/// (`add(x, sub(y, x)) -> y`, `add(sub(y, x), x) -> y`,
+/// `sub(add(x, y), y) -> x`, `sub(add(y, x), y) -> x`, MKT-1703).
+fn algebraic_cancel_target(
+    eg: &mut EGraph,
+    cid: usize,
+    target: usize,
+    cancelled: usize,
+    outer_op: &str,
+    inner_op: &str,
+    inner_is_left: bool,
+) -> Option<usize> {
+    if !identity_preserves_dtype(eg, cid, target) {
+        return None;
+    }
+    let cid_meta = meta(eg, cid);
+    let mt = meta(eg, target);
+    let mc = meta(eg, cancelled);
+    if is_complex_meta(&cid_meta)
+        || has_dtype_conflict(&cid_meta)
+        || has_dtype_conflict(&mt)
+        || has_dtype_conflict(&mc)
+    {
+        return None;
+    }
+    let outer_tag = dtype_tag_of(&cid_meta.dtype);
+    if outer_tag.is_empty() || dtype_tag_of(&mc.dtype) != outer_tag {
+        return None;
+    }
+    if mc.is_const
+        && !matches!(
+            outer_tag,
+            "int8" | "int16" | "int32" | "int64" | "uint8" | "uint16" | "uint32" | "uint64"
+        )
+    {
+        return None;
+    }
+    if mt.shape.is_none() || cid_meta.shape != mt.shape {
+        return None;
+    }
+    if mc.scalar_val.is_some_and(|v| !v.is_finite())
+        || mc.const_bounds.is_some_and(|b| !b.0.is_finite())
+    {
+        return None;
+    }
+    let target_root = eg.find(target);
+    let cancelled_root = eg.find(cancelled);
+    let inner_has_matching_dtype = nodes_of(eg, cid).into_iter().any(|outer| {
+        if outer.op != outer_op || outer.args.len() != 2 {
+            return false;
+        }
+        let (inner_arg, sibling_arg) = if inner_is_left {
+            (eg.find(outer.args[0]), eg.find(outer.args[1]))
+        } else {
+            (eg.find(outer.args[1]), eg.find(outer.args[0]))
+        };
+        if sibling_arg != cancelled_root {
+            return false;
+        }
+        if dtype_tag_of(&meta(eg, inner_arg).dtype) != outer_tag {
+            return false;
+        }
+        nodes_of(eg, inner_arg).into_iter().any(|inner| {
+            inner.op == inner_op
+                && inner.args.len() == 2
+                && ((eg.find(inner.args[0]) == target_root
+                    && eg.find(inner.args[1]) == cancelled_root)
+                    || (inner_op == "add"
+                        && eg.find(inner.args[0]) == cancelled_root
+                        && eg.find(inner.args[1]) == target_root))
+        })
+    });
+    if inner_has_matching_dtype {
+        Some(target)
+    } else {
+        None
+    }
+}
+
+/// Common finite scalar factoring (`c * x + c * y -> c * (x + y)`, MKT-1703).
+fn common_scalar_factor(eg: &mut EGraph, cid: usize, subst: &Subst) -> Option<usize> {
+    let a1 = subst_get(subst, "a1")?;
+    let a2 = subst_get(subst, "a2")?;
+    let b1 = subst_get(subst, "b1")?;
+    let b2 = subst_get(subst, "b2")?;
+    let cid_meta = meta(eg, cid);
+    if has_dtype_conflict(&cid_meta) || is_complex_meta(&cid_meta) {
+        return None;
+    }
+    let tag = dtype_tag_of(&cid_meta.dtype).to_string();
+    if tag.is_empty() {
+        return None;
+    }
+    let pairings = [
+        (a1, a2, b1, b2),
+        (a1, a2, b2, b1),
+        (a2, a1, b1, b2),
+        (a2, a1, b2, b1),
+    ];
+    for (c1, x, c2, y) in pairings {
+        let mc1 = meta(eg, c1);
+        let mc2 = meta(eg, c2);
+        if !(mc1.is_const && mc2.is_const) {
+            continue;
+        }
+        let (Some(v1), Some(v2)) = (mc1.scalar_val, mc2.scalar_val) else {
+            continue;
+        };
+        if !v1.is_finite() || !v2.is_finite() || v1.to_bits() != v2.to_bits() {
+            continue;
+        }
+        if scalar_operand_refused(&mc1, &tag) {
+            continue;
+        }
+        let mx = meta(eg, x);
+        let my = meta(eg, y);
+        if has_dtype_conflict(&mx) || has_dtype_conflict(&my) {
+            continue;
+        }
+        if dtype_tag_of(&mx.dtype) != tag || dtype_tag_of(&my.dtype) != tag {
+            continue;
+        }
+        if mx.shape.is_none() || my.shape.is_none() {
+            continue;
+        }
+        let sum_shape = infer_broadcast_shape(&mx.shape, &my.shape)?;
+        if cid_meta.shape.as_ref() != Some(&sum_shape) {
+            continue;
+        }
+        let sum = add_node(
+            eg,
+            "add",
+            vec![x, y],
+            ClassMeta {
+                conflict: None,
+                shape: Some(sum_shape),
+                dtype: cid_meta.dtype.clone(),
+                is_const: mx.is_const && my.is_const,
+                scalar_val: None,
+                const_bounds: None,
+                interval: None,
+            },
+        );
+        return Some(add_node(eg, "mul", vec![c1, sum], cid_meta));
     }
     None
 }
@@ -2492,6 +2670,9 @@ fn matmul_layout_assoc(
 
 /// Apply a rule to a match, returning the equivalent class when the rule fires.
 pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Option<usize> {
+    if name == "common_scalar_factor" {
+        return common_scalar_factor(eg, cid, subst);
+    }
     let x = subst_get(subst, "x")?;
     let y = subst_get(subst, "y");
     let z = subst_get(subst, "z");
@@ -3364,6 +3545,22 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
         "sub_const_cancel" => {
             let (y, z) = (y?, z?);
             const_cancel(eg, cid, x, y, z, "sub", "add").or_else(|| flat_const_cancel(eg, cid))
+        }
+        "add_sub_cancel_right" => {
+            let y = y?;
+            algebraic_cancel_target(eg, cid, y, x, "add", "sub", false)
+        }
+        "add_sub_cancel_left" => {
+            let y = y?;
+            algebraic_cancel_target(eg, cid, y, x, "add", "sub", true)
+        }
+        "sub_add_cancel_right" => {
+            let y = y?;
+            algebraic_cancel_target(eg, cid, x, y, "sub", "add", true)
+        }
+        "sub_add_cancel_left" => {
+            let y = y?;
+            algebraic_cancel_target(eg, cid, x, y, "sub", "add", true)
         }
         "transpose_involution" => {
             let outer_nodes: Vec<ENode> = eg
