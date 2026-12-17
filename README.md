@@ -119,6 +119,24 @@ Hardware targets are passed explicitly via `TargetBackendProfile` (default `None
 
 Supported `QuantScheme` values: `FP32`, `FP16`, `BF16`, `FP8_E4M3_QDQ`, `INT8_STATIC_QDQ`, `INT8_DYNAMIC`, `INT8_WEIGHT_ONLY`, and `INT4_GROUPWISE`.
 
+## Two-Stage `.ponnx` Polymorphic Compilation
+
+For hardware-in-the-loop schedule selection without re-tracing PyTorch, Markat provides a two-stage `.ponnx` workflow:
+
+1. **Export `.ponnx` (`export_ponnx`):** Captures the e-graph Pareto frontier per fusion-clean choice site as `ai.markat.choice::ChoiceSite` nodes with shared base weights (`candidates[0]` is always the unmodified baseline).
+   ```python
+   ponnx_model, report = markat.export_ponnx(model, example_inputs, max_k=4, output_path="model.ponnx")
+   ```
+2. **Validate `.ponnx` (`markat verify-ponnx` / `validate_ponnx`):** Checks `.ponnx` version properties, choice-site candidate IO signatures, and weight-recipe integrity before target deployment.
+   ```python
+   validation = markat.ponnx.validate_ponnx(ponnx_model)
+   assert validation.valid
+   ```
+3. **Resolve on Target (`markat resolve` / `resolve_ponnx` / `resolve_regimes`):** Screens choice groups via Stage-1 successive halving and runs Stage-2 whole-graph coordinate descent against a live runtime oracle (`OrtEpOracle`, `TrtexecOracle`, etc.), enforcing a monotonicity floor (`resolved_p50 <= baseline_p50`) and emitting a locked `.onnx` + `.ponnx.lock.json`.
+   ```shell
+   markat resolve model.ponnx --backend cpu --budget 20 --output model.resolved.onnx
+   ```
+
 ## Examples
 
 Interactive Colab notebooks and standalone scripts live under [`examples/`](examples/):

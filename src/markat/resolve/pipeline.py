@@ -160,10 +160,16 @@ def resolve_ponnx(
     if skip_stage1_with_priors and all_groups_matched:
         stage1_result = priors.to_stage1_result()
     else:
+        outer_input_names = {vi.name for vi in model.graph.input}
+        stage1_feed = (
+            None
+            if isinstance(feed, Mapping) and any(k in outer_input_names for k in feed)
+            else feed
+        )
         stage1_result = screen_choice_groups(
             model,
             cached_oracle,
-            feed,
+            stage1_feed,
             base_weights=base_weights,
             initial_iters=initial_iters,
             max_iters=max_iters,
