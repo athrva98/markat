@@ -524,10 +524,12 @@ def test_liftable_descriptors_cover_the_canonical_gate_targets() -> None:
         torch.split,
         torch.chunk,
         torch.einsum,
+        F.conv1d,
         F.conv2d,
-        # MKT-1379: whole-block functional forms join the liftable set.
+        # MKT-1379 / MKT-1702: whole-block functional forms join the liftable set.
         F.scaled_dot_product_attention,
         F.layer_norm,
+        F.batch_norm,
     }
     # ``torch.export`` graphs carry ATen overloads as their call_function
     # targets; the layout overloads resolve to the same liftable descriptors.
@@ -564,9 +566,12 @@ def test_liftable_descriptors_cover_the_canonical_gate_targets() -> None:
         ("expand", "default"),
         # MKT-1353: aten.select.int joins the liftable descriptors.
         ("select", "int"),
-        # MKT-1379: aten SDPA / layer_norm overloads join the liftable set.
+        # MKT-1379 / MKT-1702: aten SDPA / layer_norm / conv / batch_norm overloads.
         ("scaled_dot_product_attention", "default"),
         ("layer_norm", "default"),
+        ("conv1d", "default"),
+        ("conv2d", "default"),
+        ("batch_norm", "default"),
         # MKT-1342: ATen elementwise spellings join the liftable descriptors.
         ("add", "Tensor"),
         ("add", "Scalar"),
@@ -1017,6 +1022,7 @@ def test_registry_descriptor_invariants() -> None:
         "narrow",
         "clone",
         "conv1d",
+        "conv1d_functional",
         "conv2d",
         "conv2d_functional",
         "conv3d",
@@ -1027,6 +1033,7 @@ def test_registry_descriptor_invariants() -> None:
         "instance_norm",
         "rms_norm",
         "batch_norm",
+        "batch_norm_functional",
         "multihead_attention",
         "fwht",
         "flatten",
@@ -1116,10 +1123,12 @@ def test_registry_semantic_flags() -> None:
         "getitem",
         "split",
         "chunk",
+        "conv1d_functional",
         "conv2d_functional",
-        # MKT-1379: whole-block functional forms are liftable citizens.
+        # MKT-1379 / MKT-1702: whole-block functional forms are liftable citizens.
         "scaled_dot_product_attention",
         "layer_norm_functional",
+        "batch_norm_functional",
     }
     batch_equivariant = {name for name, d in OP_REGISTRY.items() if d.batch_equivariant}
     assert batch_equivariant == {
@@ -1140,6 +1149,7 @@ def test_registry_semantic_flags() -> None:
         # prepended batch axis (eval-mode norms use running statistics);
         # multihead_attention interprets a prepended axis as sequence.
         "conv1d",
+        "conv1d_functional",
         "conv2d",
         "conv2d_functional",
         "conv3d",
@@ -1151,6 +1161,7 @@ def test_registry_semantic_flags() -> None:
         "instance_norm",
         "rms_norm",
         "batch_norm",
+        "batch_norm_functional",
     }
     # Exact-rank contractions and dim-indexed layout ops are not equivariant
     # under a prepended batch dimension.
@@ -1231,13 +1242,15 @@ _REVIEWED_LIFTABLE_NAMES = frozenset(
         "getitem",
         "split",
         "chunk",
+        "conv1d_functional",
         "conv2d_functional",
-        # MKT-1379: whole-block functional forms enter the reviewed set
-        # consciously -- both are ATen/functional stride-transparent ops
+        # MKT-1379 / MKT-1702: whole-block functional forms enter the reviewed set
+        # consciously -- ATen/functional stride-transparent ops
         # (values only, never raw pointers), and neither models a dense
         # copy or carries a call_module spelling.
         "scaled_dot_product_attention",
         "layer_norm_functional",
+        "batch_norm_functional",
     }
 )
 
