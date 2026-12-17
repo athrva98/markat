@@ -860,7 +860,7 @@ fn price_one(node: &CostNode, classes: &[CostClass], ctx: &CostContext) -> Resul
                 mem_bytes = 0.0;
             }
         }
-        "layer_norm" | "rms_norm" | "batch_norm" => {
+        "layer_norm" | "rms_norm" | "batch_norm" | "group_norm" => {
             let out_n = numel(shape_at(0)?)?;
             flops = 5.0 * out_n as f64;
             let total = sum_numel(&arg_shapes)?
