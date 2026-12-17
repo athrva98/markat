@@ -698,20 +698,17 @@ def test_adapter_extract_best_reports_real_expansions(monkeypatch: pytest.Monkey
         return {"cheap": 1.0, "expensive": 10.0}.get(enode.op, 0.0)
 
     captured: list[Any] = []
-    real_extract = extract_mod.extract_best
+    real_extract = EGraphEngine.extract_best
 
-    def capturing(graph, node_cost_fn, roots=None, **kwargs):
-        selection, solution = extract_mod.extract_best_with_stats(
-            graph, node_cost_fn, roots, **kwargs
+    def capturing(self_engine, node_cost_fn, roots=None, **kwargs):
+        selection, solution = self_engine.extract_best_with_stats(
+            node_cost_fn, roots, **kwargs
         )
         captured.append(solution)
         return selection
 
-    extract_mod.extract_best = capturing
-    try:
-        best = engine.extract_best(cost)
-    finally:
-        extract_mod.extract_best = real_extract
+    monkeypatch.setattr(EGraphEngine, "extract_best", capturing)
+    best = engine.extract_best(cost)
     assert best[engine.find(root)][1].op == "cheap"
     assert [solution.expansions for solution in captured] == [1]
 
@@ -1160,3 +1157,42 @@ def test_adapter_extract_native_encoding_declines_fall_back() -> None:
     assert engine.extract_best(fn, roots=[root]) == engine.extract_best(
         _unmarked(fn), roots=[root]
     )
+
+
+def test_extract_best_skips_snapshot_on_native_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    """EGraphEngine.extract_best must not call snapshot() when native extraction succeeds."""
+    engine = EGraphEngine()
+    x = _leaf(engine, "x", (4, 8))
+    n1 = engine.add(ENode("neg", (x,)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+    n2 = engine.add(ENode("neg", (n1,)), ClassMeta(shape=(4, 8), dtype=torch.float32))
+    engine.saturate(["double_neg"], 4, 1000)
+    assert engine._stale is True
+
+    sync_calls = 0
+    real_sync = engine._sync_from_rust
+
+    def counting_sync(*args: Any, **kwargs: Any) -> Any:
+        nonlocal sync_calls
+        sync_calls += 1
+        return real_sync(*args, **kwargs)
+
+    monkeypatch.setattr(engine, "_sync_from_rust", counting_sync)
+    fn = _standard_fn({})
+    native_sel, native_sol = engine.extract_best_with_stats(fn, roots=[n2])
+    assert sync_calls == 0
+    assert engine._stale is True
+    assert native_sol.mode == "exact"
+    assert native_sol.exact is True
+
+    # Parity check against the unmarked (Python-priced) path.
+    oracle_sel = engine.extract_best(_unmarked(fn), roots=[n2])
+    assert native_sel == oracle_sel
+    assert sync_calls == 1
+
+    # Fake module without extract_best_native falls back to the mirror path cleanly.
+    fake_engine = _engine()
+    fx = _leaf(fake_engine, "x", (4, 8))
+    fn_fake = _standard_fn({})
+    fake_sel = fake_engine.extract_best(fn_fake, roots=[fx])
+    assert fake_sel[fx][1] == ENode("leaf", (), ("x",))
+
