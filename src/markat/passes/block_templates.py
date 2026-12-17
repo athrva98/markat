@@ -71,7 +71,9 @@ from markat.config import AlgebraicConfig, HardwareProfile
 from markat.cost_model import extract_node_shape_dtype
 from markat.diagnostics.provenance import ALLOCATOR_META, next_rewrite_key
 from markat.egraph.pass_runner import (
+    _batch_norm_spelling,
     _cleanup_unused_submodules_and_buffers,
+    _conv_spelling,
     _is_whole_block_node,
     _layer_norm_spelling,
     _sdpa_spelling,
@@ -1030,6 +1032,32 @@ def _build_recipe(
                 _ref_key(build(value.args[2])),
                 _ref_key(build(mask_node)) if mask_node is not None else None,
                 sdpa_attrs,
+            )
+        if descriptor.name == "conv1d_functional":
+            spelling_c1 = _conv_spelling(value, 1)
+            if spelling_c1 is None:
+                return None
+            x_node, w_node, b_node, c1_attrs = spelling_c1
+            return (
+                "conv1d",
+                _ref_key(build(x_node)),
+                _ref_key(build(w_node)),
+                _ref_key(build(b_node)) if b_node is not None else None,
+                c1_attrs,
+            )
+        if descriptor.name == "batch_norm_functional":
+            spelling_bn = _batch_norm_spelling(value)
+            if spelling_bn is None:
+                return None
+            x_node, w_node, b_node, rm_node, rv_node, bn_attrs = spelling_bn
+            return (
+                "batch_norm",
+                _ref_key(build(x_node)),
+                _ref_key(build(w_node)) if w_node is not None else None,
+                _ref_key(build(b_node)) if b_node is not None else None,
+                _ref_key(build(rm_node)) if rm_node is not None else None,
+                _ref_key(build(rv_node)) if rv_node is not None else None,
+                bn_attrs,
             )
         spelling = _layer_norm_spelling(value)
         if spelling is None:
