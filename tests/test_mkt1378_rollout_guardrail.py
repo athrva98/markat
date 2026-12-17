@@ -62,14 +62,14 @@ class _SerialRollout(nn.Module):
 
     def __init__(self) -> None:
         super().__init__()
-        self.scene_lin = _spiked_linear(512, 512, 0.0303, seed=11)
-        self.step_lin = _spiked_linear(1024, 512, 0.0435, seed=22)
+        self.scene_lin = _spiked_linear(512, 512, 0.055, seed=11)
+        self.step_lin = _spiked_linear(1024, 512, 0.055, seed=22)
 
     def forward(
         self, action: torch.Tensor, t: torch.Tensor, obs: torch.Tensor
     ) -> torch.Tensor:
         cache = self.scene_lin(obs)
-        h = torch.cat([action, cache], dim=1)
+        h = torch.cat([action * 3.0, cache], dim=1)
         return self.step_lin(h) * (1.0 + 0.01 * t.reshape(-1, 1).float())
 
 

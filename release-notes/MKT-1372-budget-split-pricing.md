@@ -1,0 +1,1 @@
+- **Quantization (MKT-1372, #457):** Apply energy-additive cross-graph budget-split pricing (`min_sqnr_db + 10 * log10(G)` and `max_relative_l2_error / sqrt(G)`) per error-contributing hoisted subgraph in `hoist_loop_invariant_conditioning`, preserving `scene -> step` planning order with boundary guards for `G <= 1` and non-positive or non-finite floors.
