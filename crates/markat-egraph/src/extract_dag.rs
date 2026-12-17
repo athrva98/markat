@@ -2237,11 +2237,7 @@ pub fn extract_pareto_k(
     max_k: usize,
     max_expansions: usize,
 ) -> Vec<ParetoCandidate> {
-    assert_eq!(
-        node_costs.len(),
-        island.nodes.len(),
-        "node_costs length must match island.nodes length"
-    );
+    assert_eq!(node_costs.len(), island.nodes.len());
     if max_k == 0 {
         return Vec::new();
     }
@@ -2256,14 +2252,6 @@ pub fn extract_pareto_k(
 
     let (pruned_island, kept_orig_indices, pruned_costs) =
         prune_dominated_enodes(island, node_costs);
-    if pruned_island.nodes.is_empty() {
-        return vec![ParetoCandidate {
-            selection: vec![None; island.num_classes],
-            cost_vec: crate::cost::CostVec::zero(),
-            exact: true,
-            expansions: 0,
-        }];
-    }
 
     let pruned_nodes_of = pruned_island.nodes_of();
     let is_choice_class: Vec<bool> = pruned_nodes_of.iter().map(|ns| ns.len() >= 2).collect();
@@ -2415,9 +2403,7 @@ pub fn extract_pareto_k(
         );
     }
 
-    if frontier.len() > max_k {
-        frontier.truncate(max_k);
-    }
+    debug_assert!(frontier.len() <= max_k);
     frontier
 }
 
@@ -2669,5 +2655,34 @@ mod tests {
         let run2 = extract_pareto_k(&island, &costs, 3, MAX_EXACT_EXPANSIONS);
         assert_eq!(run1, run2);
         assert_eq!(run1.len(), 3);
+    }
+
+    #[test]
+    fn pareto_k_diversification_and_non_finite_costs() {
+        use crate::cost::CostVec;
+        // Class 2 has two choices with DIFFERENT children ([0] vs [1]), so neither
+        // is pruned at the e-node level, even though node 2 strictly dominates node 3.
+        // Unpenalized passes only pick node 2; the diversification loop penalizes
+        // baseline choice node 2, discovers node 3, and prunes it via
+        // try_insert_pareto_candidate. Node 1 also exercises non-finite axis handling.
+        let island = Island::new(
+            3,
+            vec![
+                node(0, 0.0, vec![]),
+                node(1, 0.0, vec![]),
+                node(2, 0.0, vec![0]),
+                node(2, 0.0, vec![1]),
+            ],
+            vec![2],
+        );
+        let costs = vec![
+            CostVec::new(1.0, 1.0, 1.0, 0.0, 0.0),
+            CostVec::new(f64::INFINITY, 50.0, 2.0, 1.0, 0.0),
+            CostVec::new(5.0, 5.0, 1.0, 0.0, 0.0),
+            CostVec::new(100.0, 100.0, 2.0, 1.0, 0.0),
+        ];
+        let frontier = extract_pareto_k(&island, &costs, 4, MAX_EXACT_EXPANSIONS);
+        assert_eq!(frontier.len(), 1);
+        assert_eq!(frontier[0].selection[2], Some(2));
     }
 }
