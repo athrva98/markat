@@ -44,6 +44,39 @@ def _cse_key_component(value: Any) -> Any:
 _LINEAR_FUNCTION_TARGETS = (F.linear, torch.ops.aten.linear.default)
 
 
+def _select_bias_subgroups(
+    fuseable: list[fx.Node],
+    split_sizes: list[int],
+    weights: Sequence[torch.Tensor],
+    biases: Sequence[torch.Tensor | None],
+    labels: list[str],
+) -> list[tuple[list[fx.Node], list[int], list[torch.Tensor], list[torch.Tensor | None], list[str]]]:
+    """Avoid zero-bias parameter bloat when siblings have mixed bias presence (MKT-1713).
+
+    When a mixed-bias group has 2+ siblings in either same-bias partition
+    (biased vs. bias-free), fuse each 2+ same-bias partition separately so
+    neither zero-padding parameter bloat nor extra ``torch.add`` FLOPs are
+    introduced. A 1-biased + 1-unbiased pair falls back to unified fusion.
+    """
+    biased_idx = [i for i, b in enumerate(biases) if b is not None]
+    unbiased_idx = [i for i, b in enumerate(biases) if b is None]
+    if not biased_idx or not unbiased_idx:
+        return [(fuseable, split_sizes, list(weights), list(biases), labels)]
+    subgroups = [idxs for idxs in (biased_idx, unbiased_idx) if len(idxs) >= 2]
+    if not subgroups:
+        return [(fuseable, split_sizes, list(weights), list(biases), labels)]
+    return [
+        (
+            [fuseable[i] for i in idxs],
+            [split_sizes[i] for i in idxs],
+            [weights[i] for i in idxs],
+            [biases[i] for i in idxs],
+            [labels[i] for i in idxs],
+        )
+        for idxs in subgroups
+    ]
+
+
 def _make_fused_linear(
     *,
     in_features: int,
@@ -539,22 +572,29 @@ def fuse_horizontal_linears(
         device = lin_mods[0].weight.device
         if not all(m.in_features == in_f and m.weight.dtype == dtype and m.weight.device == device for m in lin_mods):
             continue
-        key = next_rewrite_key(gm, "horizontal_fusion", "sibling_linear_fusion")
-        if skip_rewrites and key in skip_rewrites:
-            continue
-        _emit_fusion(
-            src_node,
+        for sub_fuseable, sub_splits, sub_weights, sub_biases, sub_labels in _select_bias_subgroups(
             fuseable,
-            key=key,
-            in_f=in_f,
-            split_sizes=[m.out_features for m in lin_mods],
-            weights=[m.weight for m in lin_mods],
-            biases=[m.bias for m in lin_mods],
-            dtype=dtype,
-            device=device,
-            labels=[str(s.target) for s in fuseable],
-            phrase="parallel Linear projections",
-        )
+            [m.out_features for m in lin_mods],
+            [m.weight for m in lin_mods],
+            [m.bias for m in lin_mods],
+            [str(s.target) for s in fuseable],
+        ):
+            key = next_rewrite_key(gm, "horizontal_fusion", "sibling_linear_fusion")
+            if skip_rewrites and key in skip_rewrites:
+                continue
+            _emit_fusion(
+                src_node,
+                sub_fuseable,
+                key=key,
+                in_f=in_f,
+                split_sizes=sub_splits,
+                weights=sub_weights,
+                biases=sub_biases,
+                dtype=dtype,
+                device=device,
+                labels=sub_labels,
+                phrase="parallel Linear projections",
+            )
         for dup_node, canonical_node in dup_pairs:
             target_chunk = replacements.get(canonical_node, canonical_node)
             dup_node.replace_all_uses_with(target_chunk)
@@ -583,22 +623,29 @@ def fuse_horizontal_linears(
             _record_decline(fuseable, decline_reason, functional=True)
             continue
 
-        key = next_rewrite_key(gm, "horizontal_fusion", "sibling_linear_fusion")
-        if skip_rewrites and key in skip_rewrites:
-            continue
-        _emit_fusion(
-            src_node,
+        for sub_fuseable, sub_splits, sub_weights, sub_biases, sub_labels in _select_bias_subgroups(
             fuseable,
-            key=key,
-            in_f=int(parsed[0]["weight"].shape[1]),
-            split_sizes=[int(info["weight"].shape[0]) for info in parsed],
-            weights=[info["weight"] for info in parsed],
-            biases=[info["bias"] for info in parsed],
-            dtype=parsed[0]["weight"].dtype,
-            device=parsed[0]["weight"].device,
-            labels=[s.name for s in fuseable],
-            phrase="parallel F.linear projections",
-        )
+            [int(info["weight"].shape[0]) for info in parsed],
+            [info["weight"] for info in parsed],
+            [info["bias"] for info in parsed],
+            [s.name for s in fuseable],
+        ):
+            key = next_rewrite_key(gm, "horizontal_fusion", "sibling_linear_fusion")
+            if skip_rewrites and key in skip_rewrites:
+                continue
+            _emit_fusion(
+                src_node,
+                sub_fuseable,
+                key=key,
+                in_f=int(parsed[0]["weight"].shape[1]),
+                split_sizes=sub_splits,
+                weights=sub_weights,
+                biases=sub_biases,
+                dtype=parsed[0]["weight"].dtype,
+                device=parsed[0]["weight"].device,
+                labels=sub_labels,
+                phrase="parallel F.linear projections",
+            )
 
     # Cross-spelling groups (MKT-1323): same validation as the functional
     # path, with call_module siblings described by their module weights.
@@ -626,24 +673,29 @@ def fuse_horizontal_linears(
             _record_decline(fuseable, decline_reason, functional=False)
             continue
 
-        key = next_rewrite_key(gm, "horizontal_fusion", "sibling_linear_fusion")
-        if skip_rewrites and key in skip_rewrites:
-            continue
-        _emit_fusion(
-            src_node,
+        for sub_fuseable, sub_splits, sub_weights, sub_biases, sub_labels in _select_bias_subgroups(
             fuseable,
-            key=key,
-            in_f=int(parsed[0]["weight"].shape[1]),
-            split_sizes=[int(info["weight"].shape[0]) for info in parsed],
-            weights=[info["weight"] for info in parsed],
-            biases=[info["bias"] for info in parsed],
-            dtype=parsed[0]["weight"].dtype,
-            device=parsed[0]["weight"].device,
-            labels=[
-                str(s.target) if s.op == "call_module" else s.name for s in fuseable
-            ],
-            phrase="parallel Linear projections",
-        )
+            [int(info["weight"].shape[0]) for info in parsed],
+            [info["weight"] for info in parsed],
+            [info["bias"] for info in parsed],
+            [str(s.target) if s.op == "call_module" else s.name for s in fuseable],
+        ):
+            key = next_rewrite_key(gm, "horizontal_fusion", "sibling_linear_fusion")
+            if skip_rewrites and key in skip_rewrites:
+                continue
+            _emit_fusion(
+                src_node,
+                sub_fuseable,
+                key=key,
+                in_f=int(parsed[0]["weight"].shape[1]),
+                split_sizes=sub_splits,
+                weights=sub_weights,
+                biases=sub_biases,
+                dtype=parsed[0]["weight"].dtype,
+                device=parsed[0]["weight"].device,
+                labels=sub_labels,
+                phrase="parallel Linear projections",
+            )
 
     if fused_any:
         gm.graph.eliminate_dead_code()
