@@ -297,7 +297,11 @@ def _run_subgraph_ort(
         if name not in existing_inits and name not in input_names:
             eval_graph.initializer.append(tp)
 
-    eval_model = helper.make_model(eval_graph, opset_imports=[helper.make_opsetid("", opset_version)])
+    eval_model = helper.make_model(
+        eval_graph,
+        opset_imports=[helper.make_opsetid("", opset_version)],
+        ir_version=10,
+    )
     sess = ort.InferenceSession(eval_model.SerializeToString(), providers=["CPUExecutionProvider"])
     required_inputs = [inp.name for inp in sess.get_inputs()]
     outputs: list[list[np.ndarray]] = []
@@ -459,6 +463,8 @@ def _collect_activations_ort(
 ) -> list[dict[str, np.ndarray]]:
     probe_model = ModelProto()
     probe_model.CopyFrom(model)
+    if probe_model.ir_version > 10 or probe_model.ir_version == 0:
+        probe_model.ir_version = 10
     existing_out = {o.name for o in probe_model.graph.output}
     for name in needed_tensors:
         if name and name not in existing_out:

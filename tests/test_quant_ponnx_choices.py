@@ -72,7 +72,7 @@ def _make_two_layer_mlp_model(seed: int = 7) -> tuple[ModelProto, dict[str, np.n
         numpy_helper.from_array(b2, name="head_b"),
     ]
     graph = helper.make_graph(nodes, "mlp", [x_vi], [y_vi], initializer=inits)
-    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=10)
     calib = {"obs": rng.normal(0.0, 1.0, size=(2, 16)).astype(np.float32)}
     return model, calib
 
@@ -88,6 +88,8 @@ def _resolve_choice_model(ponnx_model: ModelProto, target_scheme: str) -> ModelP
     """Resolve every ChoiceSite in *ponnx_model* to *target_scheme* for ORT execution."""
     resolved = ModelProto()
     resolved.CopyFrom(ponnx_model)
+    if resolved.ir_version > 10 or resolved.ir_version == 0:
+        resolved.ir_version = 10
     del resolved.opset_import[:]
     resolved.opset_import.extend(imp for imp in ponnx_model.opset_import if imp.domain != PONNX_DOMAIN)
 
