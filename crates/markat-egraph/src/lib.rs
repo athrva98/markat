@@ -53,6 +53,7 @@ pub mod egraph;
 pub mod ematching;
 pub mod extract_dag;
 pub mod fastmap;
+pub mod lazy_weights;
 pub mod rules;
 pub mod saturation;
 pub mod scheduler;
@@ -285,6 +286,7 @@ mod python_api {
                     interval,
                     contiguity,
                     fanout,
+                    error_bound: None,
                 })
             } else if dtype.is_some()
                 || is_const
@@ -305,6 +307,7 @@ mod python_api {
                     interval,
                     contiguity,
                     fanout,
+                    error_bound: None,
                 })
             } else {
                 None
@@ -386,6 +389,18 @@ mod python_api {
                 interval_lo,
                 interval_hi,
             ))
+        }
+
+        /// Approximation error bound of a class (MKT-1801).
+        fn class_error_bound(&mut self, cid: usize) -> PyResult<Option<f64>> {
+            self.validate_id(cid)?;
+            let root = self.inner.find(cid);
+            let meta = self
+                .inner
+                .class(root)
+                .map(|class| class.meta.error_bound)
+                .ok_or_else(|| PyValueError::new_err("unknown e-class id"))?;
+            Ok(meta)
         }
 
         /// Snapshot every live class in one call.

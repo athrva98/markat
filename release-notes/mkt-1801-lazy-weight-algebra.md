@@ -1,0 +1,1 @@
+- **Symbolic lazy weight algebra (`MKT-1801`):** Added symbolic weight e-node ops (`w_ref`, `w_cat`, `w_scale`, `w_bias_shift`, `w_fold_bn`, `w_svd_u`, `w_svd_v`, `w_block_diag`, `w_reshape`) with exact shape, dtype, and approximation error-bound metadata propagation in Rust and Python, plus the on-demand `WeightRecipeEvaluator` (`Fixes #586`).

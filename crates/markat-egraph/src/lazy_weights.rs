@@ -1,0 +1,698 @@
+//! Symbolic lazy weight algebra for unified e-graph passes (MKT-1801).
+//!
+//! Passes that synthesize new weights (horizontal linear/conv concatenation,
+//! affine norm folding, SVD/block-diagonal factorization, reshaping) emit
+//! symbolic weight e-nodes (`w_ref`, `w_cat`, `w_scale`, `w_bias_shift`,
+//! `w_fold_bn`, `w_svd_u`, `w_svd_v`, `w_block_diag`, `w_reshape`) instead of
+//! eagerly allocating tensors during equality saturation.
+//!
+//! This module validates and propagates exact `shape`, `dtype`, `is_const`,
+//! `conflict`, and `error_bound` metadata for every symbolic weight op,
+//! mirroring `src/markat/egraph/lazy_weights.py`.
+
+use crate::egraph::{ClassMeta, Dim, ENode};
+
+/// All symbolic weight expression operator names.
+pub const SYMBOLIC_WEIGHT_OPS: &[&str] = &[
+    "w_ref",
+    "w_cat",
+    "w_scale",
+    "w_bias_shift",
+    "w_fold_bn",
+    "w_svd_u",
+    "w_svd_v",
+    "w_block_diag",
+    "w_reshape",
+];
+
+/// Return `true` when `op` is a symbolic lazy weight operator.
+pub fn is_symbolic_weight_op(op: &str) -> bool {
+    SYMBOLIC_WEIGHT_OPS.contains(&op)
+}
+
+fn dtype_join_key(tag: &str) -> &str {
+    tag.strip_prefix("torch.").unwrap_or(tag)
+}
+
+fn join_dtypes(metas: &[Option<&ClassMeta>]) -> (Option<String>, Option<String>) {
+    let mut first_dtype: Option<String> = None;
+    for meta in metas.iter().flatten() {
+        if let Some(ref dt) = meta.dtype {
+            if let Some(ref first) = first_dtype {
+                if dtype_join_key(first) != dtype_join_key(dt) {
+                    let conflict = format!("dtype conflict: {first} vs {dt}");
+                    return (first_dtype, Some(conflict));
+                }
+            } else {
+                first_dtype = Some(dt.clone());
+            }
+        }
+    }
+    (first_dtype, None)
+}
+
+fn inherit_conflict(metas: &[Option<&ClassMeta>]) -> Option<String> {
+    let mut shape_conflict: Option<String> = None;
+    for meta in metas.iter().flatten() {
+        if let Some(ref reason) = meta.conflict {
+            if reason.starts_with("dtype conflict:") {
+                return Some(reason.clone());
+            }
+            if shape_conflict.is_none() {
+                shape_conflict = Some(reason.clone());
+            }
+        }
+    }
+    shape_conflict
+}
+
+fn max_error_bound(metas: &[Option<&ClassMeta>]) -> f64 {
+    let mut acc: f64 = 0.0;
+    for meta in metas.iter().flatten() {
+        if let Some(err) = meta.error_bound {
+            if err.is_nan() || acc.is_nan() {
+                return f64::NAN;
+            }
+            acc = acc.max(err);
+        }
+    }
+    acc
+}
+
+fn all_const(metas: &[Option<&ClassMeta>]) -> bool {
+    !metas.is_empty() && metas.iter().all(|m| m.is_some_and(|meta| meta.is_const))
+}
+
+fn is_broadcastable(small: &[Dim], target: &[Dim]) -> bool {
+    if small.len() > target.len() {
+        return false;
+    }
+    let offset = target.len() - small.len();
+    for (s_dim, t_dim) in small.iter().zip(&target[offset..]) {
+        if matches!(s_dim, Dim::Int(1)) {
+            continue;
+        }
+        if s_dim != t_dim {
+            return false;
+        }
+    }
+    true
+}
+
+fn set_conflict(meta: &mut ClassMeta, reason: String) {
+    let is_dtype = reason.starts_with("dtype conflict:");
+    match &meta.conflict {
+        Some(existing) if existing.starts_with("dtype conflict:") => {}
+        Some(_) if is_dtype => meta.conflict = Some(reason),
+        Some(_) => {}
+        None => meta.conflict = Some(reason),
+    }
+}
+
+fn propagate_w_cat(node: &ENode, child_metas: &[Option<&ClassMeta>], out: &mut ClassMeta) {
+    if child_metas.is_empty() {
+        set_conflict(
+            out,
+            "shape conflict: w_cat requires at least 1 operand".to_string(),
+        );
+        return;
+    }
+    let Some(raw_axis) = node.attrs.first().and_then(|a| a.as_int()) else {
+        set_conflict(
+            out,
+            "shape conflict: w_cat missing integer axis".to_string(),
+        );
+        return;
+    };
+    let mut shapes: Vec<&Vec<Dim>> = Vec::with_capacity(child_metas.len());
+    for cm in child_metas {
+        let Some(sh) = cm.and_then(|m| m.shape.as_ref()) else {
+            return;
+        };
+        shapes.push(sh);
+    }
+    let ndim = shapes[0].len();
+    if ndim == 0 {
+        set_conflict(
+            out,
+            "shape conflict: w_cat cannot concatenate 0-D tensors".to_string(),
+        );
+        return;
+    }
+    let norm_axis = if raw_axis < 0 {
+        raw_axis + ndim as i64
+    } else {
+        raw_axis
+    };
+    if norm_axis < 0 || norm_axis >= ndim as i64 {
+        set_conflict(
+            out,
+            format!("shape conflict: w_cat axis {raw_axis} out of range for {ndim}D tensor"),
+        );
+        return;
+    }
+    let axis = norm_axis as usize;
+    let mut concat_dim: i64 = 0;
+    let mut symbolic_concat = false;
+    for (idx, sh) in shapes.iter().enumerate() {
+        if sh.len() != ndim {
+            set_conflict(
+                out,
+                format!(
+                    "shape conflict: w_cat rank mismatch ({} vs {})",
+                    ndim,
+                    sh.len()
+                ),
+            );
+            return;
+        }
+        for (d, (a, b)) in shapes[0].iter().zip(sh.iter()).enumerate() {
+            if d == axis {
+                continue;
+            }
+            if a != b {
+                set_conflict(
+                    out,
+                    format!("shape conflict: w_cat dim {d} mismatch at arg {idx}"),
+                );
+                return;
+            }
+        }
+        match &sh[axis] {
+            Dim::Int(v) => {
+                if let Some(sum) = concat_dim.checked_add(*v) {
+                    concat_dim = sum;
+                } else {
+                    set_conflict(out, "shape conflict: w_cat dim overflow".to_string());
+                    return;
+                }
+            }
+            Dim::Other(_) => {
+                symbolic_concat = true;
+            }
+        }
+    }
+    if symbolic_concat && shapes.len() > 1 {
+        set_conflict(
+            out,
+            "shape conflict: w_cat cannot sum symbolic concat dimensions".to_string(),
+        );
+        return;
+    }
+    let mut result_shape = shapes[0].clone();
+    if !symbolic_concat {
+        result_shape[axis] = Dim::Int(concat_dim);
+    }
+    out.shape = Some(result_shape);
+}
+
+fn propagate_w_scale(child_metas: &[Option<&ClassMeta>], out: &mut ClassMeta) {
+    if child_metas.len() != 2 {
+        set_conflict(
+            out,
+            "shape conflict: w_scale requires 2 operands".to_string(),
+        );
+        return;
+    }
+    let Some(w_meta) = child_metas[0] else {
+        return;
+    };
+    out.dtype = w_meta.dtype.clone();
+    if let Some(ref w_shape) = w_meta.shape {
+        out.shape = Some(w_shape.clone());
+        if let Some(s_shape) = child_metas[1].and_then(|m| m.shape.as_ref()) {
+            if !is_broadcastable(s_shape, w_shape) {
+                set_conflict(
+                    out,
+                    "shape conflict: w_scale scale is not broadcastable to weight".to_string(),
+                );
+            }
+        }
+    }
+}
+
+fn propagate_w_bias_shift(child_metas: &[Option<&ClassMeta>], out: &mut ClassMeta) {
+    if child_metas.len() != 2 {
+        set_conflict(
+            out,
+            "shape conflict: w_bias_shift requires 2 operands".to_string(),
+        );
+        return;
+    }
+    let b_err = child_metas[0].and_then(|m| m.error_bound).unwrap_or(0.0);
+    let d_err = child_metas[1].and_then(|m| m.error_bound).unwrap_or(0.0);
+    out.error_bound = Some(b_err + d_err);
+    if let Some(b_shape) = child_metas[0].and_then(|m| m.shape.as_ref()) {
+        out.shape = Some(b_shape.clone());
+        if let Some(d_shape) = child_metas[1].and_then(|m| m.shape.as_ref()) {
+            if !is_broadcastable(d_shape, b_shape) {
+                set_conflict(
+                    out,
+                    "shape conflict: w_bias_shift delta is not broadcastable to bias".to_string(),
+                );
+            }
+        }
+    }
+}
+
+fn propagate_w_fold_bn(child_metas: &[Option<&ClassMeta>], out: &mut ClassMeta) {
+    if child_metas.len() != 3 {
+        set_conflict(
+            out,
+            "shape conflict: w_fold_bn requires 3 operands (w, gamma, var)".to_string(),
+        );
+        return;
+    }
+    let Some(w_meta) = child_metas[0] else {
+        return;
+    };
+    out.dtype = w_meta.dtype.clone();
+    let Some(ref w_shape) = w_meta.shape else {
+        return;
+    };
+    if w_shape.is_empty() {
+        set_conflict(
+            out,
+            "shape conflict: w_fold_bn weight must be at least 1D".to_string(),
+        );
+        return;
+    }
+    out.shape = Some(w_shape.clone());
+    let out_c = &w_shape[0];
+    for (name, param_meta) in [("gamma", child_metas[1]), ("var", child_metas[2])] {
+        if let Some(p_shape) = param_meta.and_then(|m| m.shape.as_ref()) {
+            let ok = p_shape.is_empty()
+                || (p_shape.len() == 1 && (p_shape[0] == Dim::Int(1) || &p_shape[0] == out_c));
+            if !ok {
+                set_conflict(
+                    out,
+                    format!(
+                        "shape conflict: w_fold_bn {name} shape incompatible with out_channels"
+                    ),
+                );
+                return;
+            }
+        }
+    }
+}
+
+fn propagate_w_svd(node: &ENode, child_metas: &[Option<&ClassMeta>], out: &mut ClassMeta) {
+    if child_metas.len() != 1 {
+        set_conflict(
+            out,
+            format!("shape conflict: {} requires 1 operand", node.op),
+        );
+        return;
+    }
+    let Some(rank) = node.attrs.first().and_then(|a| a.as_int()) else {
+        set_conflict(
+            out,
+            format!("shape conflict: {} missing integer rank", node.op),
+        );
+        return;
+    };
+    if rank <= 0 {
+        set_conflict(
+            out,
+            format!(
+                "shape conflict: {} rank must be positive, got {rank}",
+                node.op
+            ),
+        );
+        return;
+    }
+    let base_err = child_metas[0].and_then(|m| m.error_bound).unwrap_or(0.0);
+    let svd_err = node.attrs.get(1).and_then(|a| a.as_float()).unwrap_or(0.0);
+    out.error_bound = Some(base_err + svd_err);
+
+    let Some(w_shape) = child_metas[0].and_then(|m| m.shape.as_ref()) else {
+        return;
+    };
+    if w_shape.len() != 2 {
+        set_conflict(
+            out,
+            format!(
+                "shape conflict: {} requires 2D weight, got {}D",
+                node.op,
+                w_shape.len()
+            ),
+        );
+        return;
+    }
+    if let (Dim::Int(m), Dim::Int(n)) = (&w_shape[0], &w_shape[1]) {
+        if rank > (*m).min(*n) {
+            set_conflict(
+                out,
+                format!(
+                    "shape conflict: {} rank {rank} exceeds min({m}, {n})",
+                    node.op
+                ),
+            );
+            return;
+        }
+    }
+    out.shape = Some(if node.op == "w_svd_u" {
+        vec![w_shape[0].clone(), Dim::Int(rank)]
+    } else {
+        vec![Dim::Int(rank), w_shape[1].clone()]
+    });
+}
+
+fn propagate_w_block_diag(child_metas: &[Option<&ClassMeta>], out: &mut ClassMeta) {
+    if child_metas.is_empty() {
+        set_conflict(
+            out,
+            "shape conflict: w_block_diag requires at least 1 operand".to_string(),
+        );
+        return;
+    }
+    let mut total_m: i64 = 0;
+    let mut total_n: i64 = 0;
+    for (idx, cm) in child_metas.iter().enumerate() {
+        let Some(sh) = cm.and_then(|m| m.shape.as_ref()) else {
+            return;
+        };
+        if sh.len() != 2 {
+            set_conflict(
+                out,
+                format!(
+                    "shape conflict: w_block_diag arg {idx} must be 2D, got {}D",
+                    sh.len()
+                ),
+            );
+            return;
+        }
+        match (&sh[0], &sh[1]) {
+            (Dim::Int(m), Dim::Int(n)) => {
+                total_m = match total_m.checked_add(*m) {
+                    Some(v) => v,
+                    None => {
+                        set_conflict(out, "shape conflict: w_block_diag row overflow".to_string());
+                        return;
+                    }
+                };
+                total_n = match total_n.checked_add(*n) {
+                    Some(v) => v,
+                    None => {
+                        set_conflict(out, "shape conflict: w_block_diag col overflow".to_string());
+                        return;
+                    }
+                };
+            }
+            _ => {
+                set_conflict(
+                    out,
+                    "shape conflict: w_block_diag requires concrete 2D shapes".to_string(),
+                );
+                return;
+            }
+        }
+    }
+    out.shape = Some(vec![Dim::Int(total_m), Dim::Int(total_n)]);
+}
+
+fn propagate_w_reshape(node: &ENode, child_metas: &[Option<&ClassMeta>], out: &mut ClassMeta) {
+    if child_metas.len() != 1 {
+        set_conflict(
+            out,
+            "shape conflict: w_reshape requires 1 operand".to_string(),
+        );
+        return;
+    }
+    let Some(crate::egraph::Attr::Tuple(items)) = node.attrs.first() else {
+        set_conflict(
+            out,
+            "shape conflict: w_reshape missing target shape tuple".to_string(),
+        );
+        return;
+    };
+    let mut target: Vec<Dim> = Vec::with_capacity(items.len());
+    let mut neg_one_idx: Option<usize> = None;
+    let mut concrete_target_numel: i64 = 1;
+    let mut all_concrete = true;
+    for (idx, item) in items.iter().enumerate() {
+        match item {
+            crate::egraph::Attr::Int(v) => {
+                if *v == -1 {
+                    if neg_one_idx.is_some() {
+                        set_conflict(
+                            out,
+                            "shape conflict: w_reshape allows at most one -1 dim".to_string(),
+                        );
+                        return;
+                    }
+                    neg_one_idx = Some(idx);
+                    target.push(Dim::Int(-1));
+                } else if *v < 0 {
+                    set_conflict(
+                        out,
+                        format!("shape conflict: w_reshape invalid negative dim {v}"),
+                    );
+                    return;
+                } else {
+                    concrete_target_numel = concrete_target_numel.saturating_mul(*v);
+                    target.push(Dim::Int(*v));
+                }
+            }
+            crate::egraph::Attr::Str(s) => {
+                all_concrete = false;
+                target.push(Dim::Other(s.clone()));
+            }
+            _ => {
+                set_conflict(
+                    out,
+                    "shape conflict: w_reshape invalid shape element".to_string(),
+                );
+                return;
+            }
+        }
+    }
+    if let Some(in_shape) = child_metas[0].and_then(|m| m.shape.as_ref()) {
+        let mut in_numel: i64 = 1;
+        let mut in_concrete = true;
+        for dim in in_shape {
+            match dim {
+                Dim::Int(v) => in_numel = in_numel.saturating_mul(*v),
+                Dim::Other(_) => {
+                    in_concrete = false;
+                    break;
+                }
+            }
+        }
+        if in_concrete && all_concrete {
+            if let Some(idx) = neg_one_idx {
+                if concrete_target_numel == 0 || in_numel % concrete_target_numel != 0 {
+                    set_conflict(
+                        out,
+                        format!("shape conflict: w_reshape cannot infer -1 for numel {in_numel}"),
+                    );
+                    return;
+                }
+                target[idx] = Dim::Int(in_numel / concrete_target_numel);
+            } else if in_numel != concrete_target_numel {
+                set_conflict(
+                    out,
+                    format!(
+                        "shape conflict: w_reshape numel mismatch ({in_numel} vs {concrete_target_numel})"
+                    ),
+                );
+                return;
+            }
+        }
+    }
+    out.shape = Some(target);
+}
+
+/// Propagate `shape`, `dtype`, `is_const`, `conflict`, and `error_bound`
+/// metadata for a symbolic weight e-node from its child classes.
+pub fn propagate_weight_meta(
+    node: &ENode,
+    child_metas: &[Option<&ClassMeta>],
+    base_meta: Option<&ClassMeta>,
+) -> ClassMeta {
+    if node.op == "w_ref" {
+        let mut out = base_meta.cloned().unwrap_or_default();
+        out.is_const = true;
+        if out.error_bound.is_none() {
+            out.error_bound = Some(0.0);
+        }
+        return out;
+    }
+
+    let (dtype, dtype_conflict) = join_dtypes(child_metas);
+    let inherited_conflict = inherit_conflict(child_metas);
+    let mut out = ClassMeta {
+        shape: None,
+        dtype,
+        is_const: all_const(child_metas),
+        scalar_val: None,
+        const_bounds: None,
+        conflict: dtype_conflict.or(inherited_conflict),
+        interval: None,
+        contiguity: None,
+        fanout: 0,
+        error_bound: Some(max_error_bound(child_metas)),
+    };
+
+    match node.op.as_str() {
+        "w_cat" => propagate_w_cat(node, child_metas, &mut out),
+        "w_scale" => propagate_w_scale(child_metas, &mut out),
+        "w_bias_shift" => propagate_w_bias_shift(child_metas, &mut out),
+        "w_fold_bn" => propagate_w_fold_bn(child_metas, &mut out),
+        "w_svd_u" | "w_svd_v" => propagate_w_svd(node, child_metas, &mut out),
+        "w_block_diag" => propagate_w_block_diag(child_metas, &mut out),
+        "w_reshape" => propagate_w_reshape(node, child_metas, &mut out),
+        _ => {}
+    }
+
+    if let Some(bm) = base_meta {
+        out.merge_from(bm);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::egraph::{Attr, EGraph};
+
+    fn weight_meta(shape: Vec<i64>, dtype: &str) -> ClassMeta {
+        ClassMeta {
+            shape: Some(shape.into_iter().map(Dim::Int).collect()),
+            dtype: Some(dtype.to_string()),
+            is_const: true,
+            error_bound: Some(0.0),
+            ..ClassMeta::default()
+        }
+    }
+
+    #[test]
+    fn w_ref_and_w_cat_propagate_shape_dtype_and_error() {
+        let mut eg = EGraph::default();
+        let w1 = eg.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("lin1.weight".into())]),
+            Some(weight_meta(vec![64, 128], "torch.float32")),
+        );
+        let w2 = eg.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("lin2.weight".into())]),
+            Some(weight_meta(vec![32, 128], "torch.float32")),
+        );
+        let cat = eg.add(ENode::new("w_cat", vec![w1, w2], vec![Attr::Int(0)]), None);
+        let meta = eg.meta(cat);
+        assert_eq!(meta.shape, Some(vec![Dim::Int(96), Dim::Int(128)]));
+        assert_eq!(meta.dtype.as_deref(), Some("torch.float32"));
+        assert!(meta.is_const);
+        assert_eq!(meta.error_bound, Some(0.0));
+        assert_eq!(meta.conflict, None);
+    }
+
+    #[test]
+    fn w_cat_detects_shape_and_dtype_conflicts() {
+        let mut eg = EGraph::default();
+        let w1 = eg.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("a".into())]),
+            Some(weight_meta(vec![64, 128], "torch.float32")),
+        );
+        let w2 = eg.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("b".into())]),
+            Some(weight_meta(vec![32, 64], "torch.float32")),
+        );
+        let bad_shape = eg.add(ENode::new("w_cat", vec![w1, w2], vec![Attr::Int(0)]), None);
+        assert!(eg
+            .meta(bad_shape)
+            .conflict
+            .as_deref()
+            .is_some_and(|c| c.starts_with("shape conflict:")));
+
+        let w3 = eg.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("c".into())]),
+            Some(weight_meta(vec![32, 128], "torch.float16")),
+        );
+        let bad_dtype = eg.add(ENode::new("w_cat", vec![w1, w3], vec![Attr::Int(0)]), None);
+        assert!(eg
+            .meta(bad_dtype)
+            .conflict
+            .as_deref()
+            .is_some_and(|c| c.starts_with("dtype conflict:")));
+    }
+
+    #[test]
+    fn w_svd_and_w_block_diag_and_w_reshape_propagate() {
+        let mut eg = EGraph::default();
+        let w = eg.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("proj".into())]),
+            Some(weight_meta(vec![64, 128], "torch.float32")),
+        );
+        let u = eg.add(
+            ENode::new("w_svd_u", vec![w], vec![Attr::Int(16), Attr::float(1e-3)]),
+            None,
+        );
+        let v = eg.add(
+            ENode::new("w_svd_v", vec![w], vec![Attr::Int(16), Attr::float(1e-3)]),
+            None,
+        );
+        assert_eq!(eg.meta(u).shape, Some(vec![Dim::Int(64), Dim::Int(16)]));
+        assert_eq!(eg.meta(v).shape, Some(vec![Dim::Int(16), Dim::Int(128)]));
+        assert_eq!(eg.meta(u).error_bound, Some(1e-3));
+
+        let bd = eg.add(ENode::new("w_block_diag", vec![u, v], vec![]), None);
+        assert_eq!(eg.meta(bd).shape, Some(vec![Dim::Int(80), Dim::Int(144)]));
+        assert_eq!(eg.meta(bd).error_bound, Some(1e-3));
+
+        let rs = eg.add(
+            ENode::new(
+                "w_reshape",
+                vec![w],
+                vec![Attr::Tuple(vec![Attr::Int(-1), Attr::Int(256)])],
+            ),
+            None,
+        );
+        assert_eq!(eg.meta(rs).shape, Some(vec![Dim::Int(32), Dim::Int(256)]));
+    }
+
+    #[test]
+    fn w_scale_w_bias_shift_and_w_fold_bn_propagate() {
+        let mut eg = EGraph::default();
+        let w = eg.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("conv.w".into())]),
+            Some(weight_meta(vec![32, 16, 3, 3], "torch.float32")),
+        );
+        let s = eg.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("s".into())]),
+            Some(weight_meta(vec![], "torch.float32")),
+        );
+        let scaled = eg.add(ENode::new("w_scale", vec![w, s], vec![]), None);
+        assert_eq!(
+            eg.meta(scaled).shape,
+            Some(vec![Dim::Int(32), Dim::Int(16), Dim::Int(3), Dim::Int(3)])
+        );
+
+        let gamma = eg.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("bn.g".into())]),
+            Some(weight_meta(vec![32], "torch.float32")),
+        );
+        let var = eg.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("bn.v".into())]),
+            Some(weight_meta(vec![32], "torch.float32")),
+        );
+        let folded = eg.add(
+            ENode::new("w_fold_bn", vec![w, gamma, var], vec![Attr::float(1e-5)]),
+            None,
+        );
+        assert_eq!(
+            eg.meta(folded).shape,
+            Some(vec![Dim::Int(32), Dim::Int(16), Dim::Int(3), Dim::Int(3)])
+        );
+
+        let b = eg.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("b".into())]),
+            Some(weight_meta(vec![32], "torch.float32")),
+        );
+        let d = eg.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("d".into())]),
+            Some(weight_meta(vec![32], "torch.float32")),
+        );
+        let shifted = eg.add(ENode::new("w_bias_shift", vec![b, d], vec![]), None);
+        assert_eq!(eg.meta(shifted).shape, Some(vec![Dim::Int(32)]));
+    }
+}

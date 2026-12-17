@@ -185,6 +185,8 @@ pub struct ClassMeta {
     /// Live parent-use count (fanout) updated across `add`, `merge`, and
     /// `rebuild` (MKT-1503 / #331).
     pub fanout: usize,
+    /// Approximation error bound for symbolic weight expressions (MKT-1801).
+    pub error_bound: Option<f64>,
 }
 
 /// Format a shape the way Python's `str(tuple)` renders it, so conflict
@@ -365,6 +367,13 @@ impl ClassMeta {
             _ => {}
         }
         self.fanout = self.fanout.max(other.fanout);
+        if let Some(other_err) = other.error_bound {
+            self.error_bound = Some(match self.error_bound {
+                Some(cur) if cur.is_nan() || other_err.is_nan() => f64::NAN,
+                Some(cur) => cur.max(other_err),
+                None => other_err,
+            });
+        }
     }
 }
 
@@ -573,6 +582,7 @@ impl EGraph {
             interval: None,
             contiguity: None,
             fanout: 0,
+            error_bound: None,
         };
         let root = self.find(id);
         self.classes[root]
@@ -650,6 +660,7 @@ impl EGraph {
                                 interval: None,
                                 contiguity: None,
                                 fanout: 0,
+                                error_bound: None,
                             }),
                         ));
                     }
@@ -727,6 +738,7 @@ impl EGraph {
                                         interval: None,
                                         contiguity: None,
                                         fanout: 0,
+                                        error_bound: None,
                                     }),
                                 ));
                             }
@@ -798,6 +810,24 @@ impl EGraph {
         // Element-preserving ops inherit the operand's magnitude bounds
         // (MKT-1331). Mirrors `EGraph.add` in the reference engine.
         let mut meta = meta;
+        if crate::lazy_weights::is_symbolic_weight_op(&canonical.op) {
+            let child_metas: Vec<Option<&ClassMeta>> = canonical
+                .args
+                .iter()
+                .map(|arg| {
+                    let root = self.uf.find(*arg);
+                    self.classes
+                        .get(root)
+                        .and_then(|c| c.as_ref())
+                        .map(|c| &c.meta)
+                })
+                .collect();
+            meta = Some(crate::lazy_weights::propagate_weight_meta(
+                &canonical,
+                &child_metas,
+                meta.as_ref(),
+            ));
+        }
         if let Some(meta_ref) = meta.as_mut() {
             if canonical.args.len() == 1
                 && matches!(

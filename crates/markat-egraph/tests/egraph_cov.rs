@@ -13,6 +13,7 @@ fn tensor_meta(shape: Vec<Dim>, dtype: &str, is_const: bool) -> ClassMeta {
         interval: None,
         contiguity: None,
         fanout: 0,
+        error_bound: None,
     }
 }
 
@@ -27,6 +28,7 @@ fn scalar_meta(value: f64, dtype: &str) -> ClassMeta {
         interval: None,
         contiguity: None,
         fanout: 0,
+        error_bound: None,
     }
 }
 
@@ -203,6 +205,7 @@ fn eager_fold_guards_and_declines() {
             interval: None,
             contiguity: None,
             fanout: 0,
+            error_bound: None,
         }),
     );
     let neg_1d = eg.add(ENode::new("neg", vec![non_scalar_const], Vec::new()), None);
