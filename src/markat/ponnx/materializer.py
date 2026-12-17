@@ -1,0 +1,606 @@
+# Copyright 2026 Athrva Pandhare
+# SPDX-License-Identifier: Apache-2.0
+
+"""Deterministic ``.ponnx`` -> standard ``.onnx`` materializer and lockfile replay."""
+
+from __future__ import annotations
+
+import copy
+import json
+import math
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import onnx
+import torch
+from onnx import AttributeProto, GraphProto, ModelProto, NodeProto, TensorProto, helper, numpy_helper
+from onnx.external_data_helper import load_external_data_for_model
+
+from markat.egraph.core import ENode
+from markat.egraph.lazy_weights import WeightRecipeEvaluator
+from markat.ponnx.schema import (
+    CHOICE_SITE_OP,
+    PONNX_DOMAIN,
+    PONNX_VERSION,
+    PONNX_VERSION_PROP,
+    WEIGHT_RECIPES_PROP,
+    WeightRecipe,
+    WeightRecipeTable,
+    read_weight_recipes,
+    validate_ponnx,
+)
+
+
+def _is_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _validate_choice_map(mapping: Mapping[str, int], field_name: str) -> dict[str, int]:
+    validated: dict[str, int] = {}
+    for key, val in mapping.items():
+        if not isinstance(key, str) or not key:
+            raise ValueError(f"{field_name} keys must be non-empty strings, got {key!r}")
+        if not _is_strict_int(val) or val < 0:
+            raise ValueError(f"{field_name}[{key!r}] must be a non-negative integer, got {val!r}")
+        validated[key] = int(val)
+    return validated
+
+
+@dataclass(frozen=True)
+class PonnXLockfile:
+    """Deterministic choice lockfile (``.ponnx.lock.json``) for replay."""
+
+    choices: dict[str, int] = field(default_factory=dict)
+    ponnx_version: str = PONNX_VERSION
+    site_overrides: dict[str, int] = field(default_factory=dict)
+    hardware_fingerprint: str = ""
+    measured_latency_ms: float | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.ponnx_version != PONNX_VERSION:
+            raise ValueError(
+                f"unsupported lockfile ponnx_version {self.ponnx_version!r}; expected {PONNX_VERSION!r}"
+            )
+        if not isinstance(self.choices, Mapping):
+            raise ValueError("lockfile 'choices' must be a mapping")
+        if not isinstance(self.site_overrides, Mapping):
+            raise ValueError("lockfile 'site_overrides' must be a mapping")
+        if not isinstance(self.hardware_fingerprint, str):
+            raise ValueError("lockfile 'hardware_fingerprint' must be a string")
+        if not isinstance(self.metadata, Mapping):
+            raise ValueError("lockfile 'metadata' must be a mapping")
+
+        validated_choices = _validate_choice_map(self.choices, "choices")
+        validated_overrides = _validate_choice_map(self.site_overrides, "site_overrides")
+        object.__setattr__(self, "choices", validated_choices)
+        object.__setattr__(self, "site_overrides", validated_overrides)
+        object.__setattr__(self, "metadata", dict(self.metadata))
+
+        if self.measured_latency_ms is not None:
+            if isinstance(self.measured_latency_ms, bool) or not isinstance(
+                self.measured_latency_ms, (int, float)
+            ):
+                raise ValueError("lockfile 'measured_latency_ms' must be a number or null")
+            latency = float(self.measured_latency_ms)
+            if not math.isfinite(latency) or latency < 0.0:
+                raise ValueError("lockfile 'measured_latency_ms' must be finite and >= 0")
+            object.__setattr__(self, "measured_latency_ms", latency)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this lockfile to a canonical JSON-compatible dictionary."""
+        out: dict[str, Any] = {
+            "ponnx_version": self.ponnx_version,
+            "choices": {k: self.choices[k] for k in sorted(self.choices)},
+            "hardware_fingerprint": self.hardware_fingerprint,
+            "measured_latency_ms": self.measured_latency_ms,
+        }
+        if self.site_overrides:
+            out["site_overrides"] = {k: self.site_overrides[k] for k in sorted(self.site_overrides)}
+        if self.metadata:
+            out["metadata"] = dict(self.metadata)
+        return out
+
+    def to_json(self) -> str:
+        """Serialize this lockfile to a deterministic canonical JSON string."""
+        return json.dumps(self.to_dict(), sort_keys=True, indent=2) + "\n"
+
+    @classmethod
+    def from_dict(cls, data: Any) -> PonnXLockfile:
+        """Deserialize and validate a :class:`PonnXLockfile` from a mapping."""
+        if not isinstance(data, Mapping):
+            raise ValueError("lockfile must be a JSON object")
+        allowed_keys = {
+            "ponnx_version",
+            "choices",
+            "site_overrides",
+            "hardware_fingerprint",
+            "measured_latency_ms",
+            "metadata",
+        }
+        unknown = set(data.keys()) - allowed_keys
+        if unknown:
+            raise ValueError(f"lockfile has unknown keys: {sorted(unknown)}")
+
+        ponnx_version = data.get("ponnx_version", PONNX_VERSION)
+        if not isinstance(ponnx_version, str):
+            raise ValueError("lockfile 'ponnx_version' must be a string")
+        choices = data.get("choices")
+        if not isinstance(choices, Mapping):
+            raise ValueError("lockfile 'choices' must be a JSON object")
+        site_overrides = data.get("site_overrides", {})
+        if not isinstance(site_overrides, Mapping):
+            raise ValueError("lockfile 'site_overrides' must be a JSON object")
+        hw = data.get("hardware_fingerprint", "")
+        latency = data.get("measured_latency_ms")
+        metadata = data.get("metadata", {})
+        if not isinstance(metadata, Mapping):
+            raise ValueError("lockfile 'metadata' must be a JSON object")
+
+        return cls(
+            ponnx_version=ponnx_version,
+            choices=dict(choices),
+            site_overrides=dict(site_overrides),
+            hardware_fingerprint=hw,
+            measured_latency_ms=latency,
+            metadata=dict(metadata),
+        )
+
+    @classmethod
+    def from_json(cls, raw: str) -> PonnXLockfile:
+        """Parse and validate a :class:`PonnXLockfile` from a JSON string."""
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"invalid lockfile JSON: {exc}") from exc
+        return cls.from_dict(parsed)
+
+
+def read_lockfile(path: str | Path) -> PonnXLockfile:
+    """Read and validate a ``.ponnx.lock.json`` file from *path*."""
+    file_path = Path(path)
+    return PonnXLockfile.from_json(file_path.read_text(encoding="utf-8"))
+
+
+def write_lockfile(lockfile: PonnXLockfile, path: str | Path) -> Path:
+    """Write *lockfile* deterministically to *path* as canonical JSON."""
+    file_path = Path(path)
+    file_path.parent.mkdir(parents=True, exist_ok=True)
+    file_path.write_text(lockfile.to_json(), encoding="utf-8")
+    return file_path
+
+
+@dataclass(frozen=True)
+class MaterializationReport:
+    """Structured summary of a ``.ponnx`` -> ``.onnx`` materialization."""
+
+    ponnx_version: str
+    resolved_sites: dict[str, int]
+    resolved_groups: dict[str, int]
+    evaluated_recipes: tuple[str, ...]
+    skipped_recipes: tuple[str, ...]
+    pruned_initializers: tuple[str, ...]
+
+
+def _coerce_lockfile(
+    choices_or_lockfile: PonnXLockfile | Mapping[str, int] | str | Path,
+) -> PonnXLockfile:
+    if isinstance(choices_or_lockfile, PonnXLockfile):
+        return choices_or_lockfile
+    if isinstance(choices_or_lockfile, (str, Path)):
+        return read_lockfile(choices_or_lockfile)
+    if isinstance(choices_or_lockfile, Mapping):
+        return PonnXLockfile(choices=dict(choices_or_lockfile))
+    raise TypeError(
+        "choices_or_lockfile must be a PonnXLockfile, Mapping[str, int], str, or Path; "
+        f"got {type(choices_or_lockfile).__name__}"
+    )
+
+
+def _get_attr_map(node: NodeProto) -> dict[str, AttributeProto]:
+    return {attr.name: attr for attr in node.attribute}
+
+
+def _allocate_unique_name(preferred: str, used: set[str]) -> str:
+    if preferred not in used:
+        used.add(preferred)
+        return preferred
+    idx = 1
+    while f"{preferred}_{idx}" in used:
+        idx += 1
+    unique = f"{preferred}_{idx}"
+    used.add(unique)
+    return unique
+
+
+def _collect_graph_names(graph: GraphProto) -> tuple[set[str], set[str]]:
+    tensor_names: set[str] = set()
+    node_names: set[str] = set()
+    for vi in (*graph.input, *graph.output, *graph.value_info):
+        if vi.name:
+            tensor_names.add(vi.name)
+    for init in graph.initializer:
+        if init.name:
+            tensor_names.add(init.name)
+    for node in graph.node:
+        if node.name:
+            node_names.add(node.name)
+        for name in (*node.input, *node.output):
+            if name:
+                tensor_names.add(name)
+    return tensor_names, node_names
+
+
+def _apply_tensor_rename_to_subgraph(graph: GraphProto, outer_rename: Mapping[str, str]) -> None:
+    if not outer_rename:
+        return
+    bound: set[str] = {vi.name for vi in graph.input if vi.name}
+    bound.update(init.name for init in graph.initializer if init.name)
+    for node in graph.node:
+        bound.update(out for out in node.output if out)
+
+    for node in graph.node:
+        for i, inp in enumerate(node.input):
+            if inp and inp not in bound and inp in outer_rename:
+                node.input[i] = outer_rename[inp]
+        for attr in node.attribute:
+            if attr.type == AttributeProto.GRAPH:
+                _apply_tensor_rename_to_subgraph(attr.g, outer_rename)
+            elif attr.type == AttributeProto.GRAPHS:
+                for sub_g in attr.graphs:
+                    _apply_tensor_rename_to_subgraph(sub_g, outer_rename)
+
+
+def _resolve_graph_choices(
+    graph: GraphProto,
+    lock: PonnXLockfile,
+    resolved_sites: dict[str, int],
+    resolved_groups: dict[str, int],
+) -> None:
+    used_tensors, used_nodes = _collect_graph_names(graph)
+    new_nodes: list[NodeProto] = []
+
+    for node in graph.node:
+        if node.domain == PONNX_DOMAIN and node.op_type == CHOICE_SITE_OP:
+            attrs = _get_attr_map(node)
+            site_id = attrs["site_id"].s.decode("utf-8")
+            group_id = attrs["choice_group_id"].s.decode("utf-8")
+            candidates = list(attrs["candidates"].graphs)
+
+            if site_id in lock.site_overrides:
+                choice_idx = lock.site_overrides[site_id]
+            elif group_id in lock.choices:
+                choice_idx = lock.choices[group_id]
+            else:
+                raise KeyError(
+                    f"Missing choice for ChoiceSite {site_id!r} (choice_group_id={group_id!r})"
+                )
+
+            if choice_idx < 0 or choice_idx >= len(candidates):
+                raise ValueError(
+                    f"Choice index {choice_idx} out of range [0, {len(candidates)}) "
+                    f"for ChoiceSite {site_id!r} (choice_group_id={group_id!r})"
+                )
+
+            resolved_sites[site_id] = choice_idx
+            resolved_groups[group_id] = choice_idx
+
+            cand = GraphProto()
+            cand.CopyFrom(candidates[choice_idx])
+            _resolve_graph_choices(cand, lock, resolved_sites, resolved_groups)
+
+            rename_map: dict[str, str] = {}
+            for g_in, ext_in in zip(cand.input, node.input):
+                if g_in.name:
+                    rename_map[g_in.name] = ext_in
+            for g_out, ext_out in zip(cand.output, node.output):
+                if g_out.name:
+                    rename_map[g_out.name] = ext_out
+
+            for init in cand.initializer:
+                new_init = TensorProto()
+                new_init.CopyFrom(init)
+                target_init_name = _allocate_unique_name(f"{site_id}__{init.name}", used_tensors)
+                rename_map[init.name] = target_init_name
+                new_init.name = target_init_name
+                graph.initializer.append(new_init)
+
+            cand_output_names = {vi.name for vi in cand.output if vi.name}
+            for inner_node in cand.node:
+                for out in inner_node.output:
+                    if out and out not in cand_output_names and out not in rename_map:
+                        rename_map[out] = _allocate_unique_name(f"{site_id}__{out}", used_tensors)
+
+            produced_outputs: set[str] = set()
+            for idx, inner_node in enumerate(cand.node):
+                cloned = NodeProto()
+                cloned.CopyFrom(inner_node)
+                cloned.name = _allocate_unique_name(
+                    f"{site_id}__{inner_node.name or f'node_{idx}'}", used_nodes
+                )
+                for i, inp in enumerate(cloned.input):
+                    if inp and inp in rename_map:
+                        cloned.input[i] = rename_map[inp]
+                for i, out in enumerate(cloned.output):
+                    if out and out in rename_map:
+                        cloned.output[i] = rename_map[out]
+                for out in cloned.output:
+                    if out:
+                        produced_outputs.add(out)
+                for attr in cloned.attribute:
+                    if attr.type == AttributeProto.GRAPH:
+                        _apply_tensor_rename_to_subgraph(attr.g, rename_map)
+                    elif attr.type == AttributeProto.GRAPHS:
+                        for sub_g in attr.graphs:
+                            _apply_tensor_rename_to_subgraph(sub_g, rename_map)
+                new_nodes.append(cloned)
+
+            for g_in, ext_in in zip(cand.input, node.input):
+                for g_out, ext_out in zip(cand.output, node.output):
+                    if g_out.name == g_in.name and ext_out not in produced_outputs:
+                        id_name = _allocate_unique_name(f"{site_id}__identity", used_nodes)
+                        new_nodes.append(helper.make_node("Identity", [ext_in], [ext_out], name=id_name))
+                        produced_outputs.add(ext_out)
+        else:
+            cloned = NodeProto()
+            cloned.CopyFrom(node)
+            for attr in cloned.attribute:
+                if attr.type == AttributeProto.GRAPH:
+                    _resolve_graph_choices(attr.g, lock, resolved_sites, resolved_groups)
+                elif attr.type == AttributeProto.GRAPHS:
+                    for sub_g in attr.graphs:
+                        _resolve_graph_choices(sub_g, lock, resolved_sites, resolved_groups)
+            new_nodes.append(cloned)
+
+    del graph.node[:]
+    graph.node.extend(new_nodes)
+
+
+def _collect_referenced_tensors(graph: GraphProto, out: set[str]) -> None:
+    for vi in graph.output:
+        if vi.name:
+            out.add(vi.name)
+    for node in graph.node:
+        for inp in node.input:
+            if inp:
+                out.add(inp)
+        for attr in node.attribute:
+            if attr.type == AttributeProto.GRAPH:
+                _collect_referenced_tensors(attr.g, out)
+            elif attr.type == AttributeProto.GRAPHS:
+                for sub_g in attr.graphs:
+                    _collect_referenced_tensors(sub_g, out)
+
+
+def _extract_base_weights(graph: GraphProto) -> dict[str, torch.Tensor]:
+    weights: dict[str, torch.Tensor] = {}
+    for init in graph.initializer:
+        if init.name:
+            weights[init.name] = torch.from_numpy(np.array(numpy_helper.to_array(init), copy=True))
+    for node in graph.node:
+        if node.op_type == "Constant" and node.domain in ("", "ai.onnx") and node.output:
+            for attr in node.attribute:
+                if attr.name == "value" and attr.type == AttributeProto.TENSOR:
+                    weights[node.output[0]] = torch.from_numpy(
+                        np.array(numpy_helper.to_array(attr.t), copy=True)
+                    )
+                    break
+    return weights
+
+
+def _evaluate_recipe_entry(
+    target_name: str,
+    table: WeightRecipeTable,
+    evaluator: WeightRecipeEvaluator,
+    memo: dict[str, torch.Tensor],
+    name_to_id: dict[str, int],
+) -> torch.Tensor:
+    if target_name in memo:
+        return memo[target_name]
+
+    recipe: WeightRecipe = table.recipes[target_name]
+
+    def _resolve_input(inp_name: str) -> torch.Tensor:
+        if inp_name in memo:
+            return memo[inp_name]
+        if inp_name in table.recipes:
+            return _evaluate_recipe_entry(inp_name, table, evaluator, memo, name_to_id)
+        return evaluator.evaluate_node(
+            ENode(op="w_ref", args=(), attrs=(inp_name,)),
+            lambda _: torch.empty(0),
+        )
+
+    def _get_id(name: str) -> int:
+        if name not in name_to_id:
+            name_to_id[name] = len(name_to_id) + 1
+        return name_to_id[name]
+
+    op = recipe.op
+    params = recipe.params
+
+    if op == "w_ref":
+        result = _resolve_input(recipe.inputs[0])
+    else:
+        child_tensors = [_resolve_input(inp) for inp in recipe.inputs]
+        if op == "w_scale" and "axis" in params and len(child_tensors) == 2:
+            w, s = child_tensors
+            if s.ndim == 1 and w.ndim > 1:
+                axis = int(params["axis"])
+                axis = axis + w.ndim if axis < 0 else axis
+                view_shape = [1] * w.ndim
+                view_shape[axis] = s.shape[0]
+                child_tensors[1] = s.reshape(view_shape)
+
+        child_ids = tuple(_get_id(inp) for inp in recipe.inputs)
+        if op == "w_cat":
+            attrs: tuple[Any, ...] = (int(params.get("axis", 0)),)
+        elif op == "w_fold_bn":
+            attrs = (float(params.get("eps", 1e-5)),)
+        elif op in ("w_svd_u", "w_svd_v"):
+            attrs = (int(params["rank"]),)
+        elif op == "w_reshape":
+            attrs = (tuple(int(d) for d in params["shape"]),)
+        else:
+            attrs = ()
+
+        id_to_tensor = dict(zip(child_ids, child_tensors))
+        enode = ENode(op=op, args=child_ids, attrs=attrs)
+        result = evaluator.evaluate_node(enode, lambda cid: id_to_tensor[cid])
+
+    memo[target_name] = result
+    return result
+
+
+def _materialize_winning_recipes(
+    model: ModelProto,
+    referenced_tensors: set[str],
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    table = read_weight_recipes(model)
+    if table is None or not table.recipes:
+        return (), ()
+
+    needed: set[str] = set()
+    stack = [name for name in referenced_tensors if name in table.recipes]
+    while stack:
+        cur = stack.pop()
+        if cur in needed:
+            continue
+        needed.add(cur)
+        for dep in table.recipes[cur].inputs:
+            if dep in table.recipes and dep not in needed:
+                stack.append(dep)
+
+    evaluated = sorted(needed)
+    skipped = sorted(set(table.recipes.keys()) - needed)
+
+    if evaluated:
+        base_weights = _extract_base_weights(model.graph)
+        evaluator = WeightRecipeEvaluator(base_weights)
+        memo: dict[str, torch.Tensor] = {}
+        name_to_id: dict[str, int] = {}
+        for name in evaluated:
+            tensor = _evaluate_recipe_entry(name, table, evaluator, memo, name_to_id)
+            np_arr = np.ascontiguousarray(tensor.detach().cpu().numpy())
+            model.graph.initializer.append(numpy_helper.from_array(np_arr, name=name))
+
+    return tuple(evaluated), tuple(skipped)
+
+
+def _strip_ponnx_metadata_and_opsets(model: ModelProto) -> None:
+    kept_opsets = [imp for imp in model.opset_import if imp.domain != PONNX_DOMAIN]
+    del model.opset_import[:]
+    model.opset_import.extend(kept_opsets)
+
+    kept_props = [
+        prop
+        for prop in model.metadata_props
+        if prop.key not in (WEIGHT_RECIPES_PROP, PONNX_VERSION_PROP)
+    ]
+    del model.metadata_props[:]
+    model.metadata_props.extend(kept_props)
+
+
+def _prune_dead_initializers(graph: GraphProto, referenced: set[str]) -> tuple[str, ...]:
+    kept: list[TensorProto] = []
+    pruned: list[str] = []
+    for init in graph.initializer:
+        if init.name in referenced:
+            kept.append(init)
+        else:
+            pruned.append(init.name)
+    del graph.initializer[:]
+    graph.initializer.extend(kept)
+    return tuple(sorted(pruned))
+
+
+def _has_external_tensors(graph: GraphProto) -> bool:
+    if any(init.data_location == TensorProto.EXTERNAL for init in graph.initializer):
+        return True
+    for node in graph.node:
+        for attr in node.attribute:
+            if attr.type == AttributeProto.TENSOR and attr.t.data_location == TensorProto.EXTERNAL:
+                return True
+            if attr.type == AttributeProto.TENSORS and any(
+                t.data_location == TensorProto.EXTERNAL for t in attr.tensors
+            ):
+                return True
+            if attr.type == AttributeProto.GRAPH and _has_external_tensors(attr.g):
+                return True
+            if attr.type == AttributeProto.GRAPHS and any(
+                _has_external_tensors(sub_g) for sub_g in attr.graphs
+            ):
+                return True
+    return False
+
+
+def materialize_onnx(
+    ponnx: ModelProto | str | Path,
+    choices_or_lockfile: PonnXLockfile | Mapping[str, int] | str | Path,
+    *,
+    base_dir: str | Path | None = None,
+    check_model: bool = True,
+) -> tuple[ModelProto, MaterializationReport]:
+    """Deterministically materialize a ``.ponnx`` model into a standard ``.onnx`` model.
+
+    Args:
+        ponnx: An in-memory ``ModelProto`` or path to a ``.ponnx`` file.
+        choices_or_lockfile: A :class:`PonnXLockfile`, a mapping of
+            ``choice_group_id -> candidate_index``, or a path to a
+            ``.ponnx.lock.json`` file.
+        base_dir: Optional directory for resolving relative ``.ponnx.data``
+            external tensor paths when *ponnx* is an in-memory ``ModelProto``.
+        check_model: When ``True`` (default), validate the materialized model
+            with ``onnx.checker.check_model``.
+
+    Returns:
+        ``(materialized_model, report)`` where *materialized_model* is a
+        standard ONNX ``ModelProto`` stripped of ``ai.markat.choice`` ops,
+        ``markat.weight_recipes`` metadata, and dead initializers.
+    """
+    report_val = validate_ponnx(ponnx, raise_on_error=True, base_dir=base_dir)
+    lock = _coerce_lockfile(choices_or_lockfile)
+
+    if isinstance(ponnx, (str, Path)):
+        ponnx_path = Path(ponnx)
+        model = onnx.load(str(ponnx_path), load_external_data=False)
+        resolved_dir: Path | None = Path(base_dir) if base_dir is not None else ponnx_path.parent
+    else:
+        model = copy.deepcopy(ponnx)
+        resolved_dir = Path(base_dir) if base_dir is not None else None
+
+    if _has_external_tensors(model.graph):
+        if resolved_dir is None:
+            raise ValueError(
+                "Model contains external tensor data; pass 'base_dir' or a file path to materialize_onnx"
+            )
+        load_external_data_for_model(model, str(resolved_dir))
+
+    resolved_sites: dict[str, int] = {}
+    resolved_groups: dict[str, int] = {}
+    _resolve_graph_choices(model.graph, lock, resolved_sites, resolved_groups)
+
+    referenced: set[str] = set()
+    _collect_referenced_tensors(model.graph, referenced)
+
+    evaluated_recipes, skipped_recipes = _materialize_winning_recipes(model, referenced)
+    _strip_ponnx_metadata_and_opsets(model)
+
+    final_referenced: set[str] = set()
+    _collect_referenced_tensors(model.graph, final_referenced)
+    pruned_initializers = _prune_dead_initializers(model.graph, final_referenced)
+
+    if check_model:
+        onnx.checker.check_model(model)
+
+    mat_report = MaterializationReport(
+        ponnx_version=report_val.ponnx_version,
+        resolved_sites=resolved_sites,
+        resolved_groups=resolved_groups,
+        evaluated_recipes=evaluated_recipes,
+        skipped_recipes=skipped_recipes,
+        pruned_initializers=pruned_initializers,
+    )
+    return model, mat_report
