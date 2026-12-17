@@ -1035,7 +1035,6 @@ def _build_recipe(
                 _ref_key(build(mask_node)) if mask_node is not None else None,
                 sdpa_attrs,
             )
-<<<<<<< HEAD
         if descriptor.name == "conv1d_functional":
             spelling_c1 = _conv_spelling(value, 1)
             if spelling_c1 is None:
