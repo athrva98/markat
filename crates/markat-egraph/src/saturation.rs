@@ -476,4 +476,74 @@ mod tests {
         );
         assert!(report.tier2_iterations >= 1);
     }
+
+    #[test]
+    fn stratified_saturation_skips_empty_tier1_or_tier2_and_returns_triggered() {
+        let build_graph = || {
+            let mut eg = EGraph::new();
+            let a = eg.add(
+                ENode::new("leaf", vec![], vec![Attr::Str("a".into())]),
+                Some(matmul_meta(2, 3)),
+            );
+            let b = eg.add(
+                ENode::new("leaf", vec![], vec![Attr::Str("b".into())]),
+                Some(matmul_meta(3, 4)),
+            );
+            let c = eg.add(
+                ENode::new("leaf", vec![], vec![Attr::Str("c".into())]),
+                Some(matmul_meta(4, 5)),
+            );
+            let neg_a = eg.add(ENode::new("neg", vec![a], vec![]), Some(matmul_meta(2, 3)));
+            let dneg_a = eg.add(
+                ENode::new("neg", vec![neg_a], vec![]),
+                Some(matmul_meta(2, 3)),
+            );
+            let ab = eg.add(
+                ENode::new("matmul", vec![dneg_a, b], vec![]),
+                Some(matmul_meta(2, 4)),
+            );
+            let _abc = eg.add(
+                ENode::new("matmul", vec![ab, c], vec![]),
+                Some(matmul_meta(2, 5)),
+            );
+            (eg, a, dneg_a)
+        };
+
+        // Tier-1 empty: only Tier-2 rules supplied.
+        let (mut eg_t2, a2, dneg_a2) = build_graph();
+        let t2_only = vec!["matmul_assoc_right".to_string()];
+        let report_t2 = saturate_stratified_report(&mut eg_t2, &t2_only, 8, 100, 8, 100);
+        assert!(report_t2.tier1_triggered.is_empty());
+        assert_eq!(report_t2.tier1_iterations, 0);
+        assert_eq!(
+            report_t2.tier2_triggered,
+            vec!["matmul_assoc_right".to_string()]
+        );
+        assert!(report_t2.tier2_iterations >= 1);
+        assert_ne!(eg_t2.find(dneg_a2), eg_t2.find(a2));
+
+        // Tier-2 empty: only Tier-1 rules supplied.
+        let (mut eg_t1, a1, dneg_a1) = build_graph();
+        let t1_only = vec!["double_neg".to_string()];
+        let report_t1 = saturate_stratified_report(&mut eg_t1, &t1_only, 8, 100, 8, 100);
+        assert_eq!(report_t1.tier1_triggered, vec!["double_neg".to_string()]);
+        assert!(report_t1.tier1_iterations >= 1);
+        assert!(report_t1.tier2_triggered.is_empty());
+        assert_eq!(report_t1.tier2_iterations, 0);
+        assert_eq!(report_t1.tier1_nodes, report_t1.tier2_nodes);
+        assert_eq!(eg_t1.find(dneg_a1), eg_t1.find(a1));
+
+        // Direct saturate_stratified wrapper with mixed rules and empty rules.
+        let (mut eg_both, a3, dneg_a3) = build_graph();
+        let mixed = vec!["matmul_assoc_right".to_string(), "double_neg".to_string()];
+        let triggered = saturate_stratified(&mut eg_both, &mixed, 8, 100, 8, 100);
+        assert_eq!(
+            triggered,
+            vec!["double_neg".to_string(), "matmul_assoc_right".to_string()]
+        );
+        assert_eq!(eg_both.find(dneg_a3), eg_both.find(a3));
+
+        let empty_triggered = saturate_stratified(&mut eg_both, &[], 8, 100, 8, 100);
+        assert!(empty_triggered.is_empty());
+    }
 }
