@@ -96,6 +96,11 @@ pub const TIE_EPS: f64 = 1e-12;
 /// Islands above this many candidate e-nodes always use the greedy fallback.
 pub const MAX_EXACT_NODES: usize = 500;
 
+/// Multiplier extending bounded branch-and-bound beyond [`MAX_EXACT_NODES`]
+/// for sparse/moderately oversized islands (up to `max_exact_nodes * 4`
+/// candidate e-nodes) under the deterministic [`MAX_EXACT_EXPANSIONS`] cap.
+pub const BOUNDED_SEARCH_MULTIPLIER: usize = 4;
+
 /// Deterministic work budget for one exact search, counted in
 /// branch-and-bound expansions (MKT-1393). This is the only
 /// exactness/fallback switch besides the [`MAX_EXACT_NODES`] size gate: the
@@ -188,6 +193,17 @@ pub struct Solution {
     /// Whether the selection satisfies any requested `max_peak_memory_bytes`
     /// constraint (always `true` when unconstrained).
     pub feasible: bool,
+}
+
+impl Solution {
+    /// Non-negative optimality gap `max(0.0, total - bound)` for feasible
+    /// solutions (`0.0` when infeasible).
+    pub fn optimality_gap(&self) -> f64 {
+        if !self.feasible || !self.total.is_finite() || !self.bound.is_finite() {
+            return 0.0;
+        }
+        (self.total - self.bound).max(0.0)
+    }
 }
 
 impl Island {
@@ -1690,7 +1706,9 @@ fn solve_single(
             feasible: true,
         };
     }
-    if island.nodes.len() > max_exact_nodes {
+    if max_exact_nodes == 0
+        || island.nodes.len() > max_exact_nodes.saturating_mul(BOUNDED_SEARCH_MULTIPLIER)
+    {
         // Admissible bound for the fallback: every root must materialise one
         // e-node, so the sum of their cheapest e-node costs cannot exceed any
         // closed selection's total. The tree total is *not* a lower bound (the
@@ -1773,7 +1791,7 @@ fn solve_single(
         search.search();
     }
     if search.timed_out {
-        if !incumbent_total.is_finite() {
+        if !search.best_total.is_finite() {
             return Solution {
                 selection: vec![None; island.num_classes],
                 mode: Mode::Greedy,
@@ -1786,13 +1804,13 @@ fn solve_single(
                 feasible: false,
             };
         }
-        let sel = project(island, &incumbent);
+        let sel = project(island, &search.best_selection);
         let peak = peak_live_memory(island, &sel);
         return Solution {
             selection: sel,
             mode: Mode::Greedy,
             exact: false,
-            total: incumbent_total,
+            total: search.best_total,
             bound: search.root_bound,
             greedy_total,
             expansions: search.expansions,
