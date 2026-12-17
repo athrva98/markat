@@ -152,3 +152,46 @@ def test_symbolic_einsum_cat_select_split_lowering_and_declines() -> None:
     assert sym_shape is not None
     assert _split_component_bounds(sym_shape, split_last, 1) == (2, 64, 128)
     assert _split_component_bounds(sym_shape, split_batch, 0) is None
+    assert _lower_cat(eg, [x0, x1], -1, ("B", "S", 999)) is None
+
+    import operator
+
+    from markat.egraph.slots import static_slice_bounds
+    from markat.frontend.metadata import _reshape_target_dims, _resolve_dim_expr
+
+    assert static_slice_bounds(None, slice(0, 2)) is None
+    assert static_slice_bounds(sym_shape, (slice(None), slice(None), slice(0, 64))) is None
+    assert static_slice_bounds((4, 8), (slice(None), slice(0, 4))) == (1, 0, 4)
+
+    g_meta = fx.Graph()
+    xm = g_meta.placeholder("xm")
+    bad_mul = g_meta.call_function(operator.mul, (xm, 2))
+    assert _resolve_dim_expr(bad_mul) is None
+    v_ints = g_meta.call_method("view", (xm, 2, 16))
+    v_empty = g_meta.call_method("view", (xm,))
+    v_bad_arg = g_meta.call_method("view", (xm, bad_mul))
+    assert _reshape_target_dims(v_ints) == (2, 16)
+    assert _reshape_target_dims(v_empty) is None
+    assert _reshape_target_dims(v_bad_arg) is None
+
+    # Symbolic slice & select lifting through run_egraph_simplification
+    class _SymSliceSelect(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            s = x[:, :4, :]
+            return torch.select(s, 1, 0)
+
+    gm_ss = fx.symbolic_trace(_SymSliceSelect().eval())
+    for n in gm_ss.graph.nodes:
+        if n.op == "placeholder":
+            n.meta["markat_shape"] = ("B", 8, 16)
+        elif n.op == "call_function" and "getitem" in str(n.target):
+            n.meta["markat_shape"] = ("B", 4, 16)
+        elif n.op == "call_function" and n.target is torch.select:
+            n.meta["markat_shape"] = ("B", 16)
+    events_ss = run_egraph_simplification(
+        gm_ss,
+        config=AlgebraicConfig(enabled=True),
+        hardware=HardwareProfile(),
+        example_inputs=None,
+    )
+    assert isinstance(events_ss, list)
