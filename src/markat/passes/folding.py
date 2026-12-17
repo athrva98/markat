@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import copy
+import fnmatch
 import math
 import operator
 from collections.abc import Collection, Mapping, Sequence
@@ -53,6 +54,10 @@ _ATEN_BATCH_NORM = getattr(getattr(torch.ops.aten, "batch_norm", None), "default
 _ATEN_LAYER_NORM = getattr(getattr(torch.ops.aten, "layer_norm", None), "default", None)
 
 _FUNC_LINEAR_TARGETS = frozenset(t for t in (F.linear, _ATEN_LINEAR) if t is not None)
+_EINSUM_TARGETS = frozenset(
+    t for t in (torch.einsum, getattr(torch.functional, "einsum", None)) if t is not None
+)
+_MAX_PRECONTRACT_ELEMS = 16_777_216
 _FUNC_CONV_TARGETS = frozenset(
     t
     for t in (F.conv1d, F.conv2d, F.conv3d, _ATEN_CONV1D, _ATEN_CONV2D, _ATEN_CONV3D)
@@ -137,15 +142,410 @@ def fold_constants_has_candidates(
             continue
         if _fold_target_is_impure(target):
             continue
+        if target in _EINSUM_TARGETS:
+            static_count = sum(1 for inp in inputs if inp in seeds)
+            if static_count >= 2 or (
+                static_count >= 1
+                and any(
+                    inp.op == "call_function" and inp.target in _EINSUM_TARGETS
+                    for inp in inputs
+                )
+            ):
+                return True
         if all(inp in seeds for inp in inputs):
             return True
     return False
+
+
+def _parse_einsum_call(node: fx.Node) -> tuple[str, list[fx.Node]] | None:
+    """Extract ``(equation, operand_nodes)`` from an explicit ``torch.einsum`` call."""
+    if node.op != "call_function" or node.target not in _EINSUM_TARGETS or node.kwargs:
+        return None
+    if len(node.args) < 2:
+        return None
+    eq = node.args[0]
+    if not isinstance(eq, str) or "->" not in eq or "..." in eq:
+        return None
+    if len(node.args) == 2 and isinstance(node.args[1], (list, tuple)):
+        operands = list(node.args[1])
+    else:
+        operands = list(node.args[1:])
+    if len(operands) < 2 or not all(isinstance(op, fx.Node) for op in operands):
+        return None
+    lhs, rhs = eq.split("->", 1)
+    in_terms = lhs.split(",")
+    if len(in_terms) != len(operands):
+        return None
+    if not all(term.isascii() and term.isalpha() for term in in_terms):
+        return None
+    if rhs and not (rhs.isascii() and rhs.isalpha()):
+        return None
+    if not set(rhs).issubset("".join(in_terms)):
+        return None
+    return eq, operands
+
+
+def _concrete_node_shape(node: fx.Node, env: dict[fx.Node, Any]) -> tuple[int, ...] | None:
+    """Concrete non-negative integer shape of ``node``, or ``None`` if unknown."""
+    if node in env and isinstance(env[node], torch.Tensor):
+        return tuple(int(d) for d in env[node].shape)
+    shape = node.meta.get("markat_shape")
+    if shape is None:
+        tmeta = node.meta.get("tensor_meta")
+        shape = getattr(tmeta, "shape", None) if tmeta is not None else None
+    if not isinstance(shape, (tuple, list)):
+        return None
+    out: list[int] = []
+    for dim in shape:
+        if isinstance(dim, bool) or not isinstance(dim, int) or dim < 0:
+            return None
+        out.append(dim)
+    return tuple(out)
+
+
+def _einsum_dim_sizes(
+    in_terms: Sequence[str],
+    shapes: Sequence[tuple[int, ...]],
+) -> dict[str, int] | None:
+    """Validate term ranks and return consistent ``label -> extent`` mapping."""
+    dims: dict[str, int] = {}
+    for term, shape in zip(in_terms, shapes):
+        if len(term) != len(shape):
+            return None
+        for ch, extent in zip(term, shape):
+            prev = dims.get(ch)
+            if prev is not None and prev != extent:
+                return None
+            dims[ch] = extent
+    return dims
+
+
+def _estimate_einsum_macs(
+    in_terms: Sequence[str],
+    out_term: str,
+    dim_sizes: dict[str, int],
+) -> int:
+    """Minimum pairwise contraction MAC estimate for an explicit einsum."""
+    out_set = set(out_term)
+
+    def _min_rec(terms: tuple[frozenset[str], ...]) -> int:
+        if len(terms) <= 1:
+            return 0
+        if len(terms) == 2:
+            return math.prod(dim_sizes[ch] for ch in (terms[0] | terms[1]))
+        best: int | None = None
+        for i in range(len(terms)):
+            for j in range(i + 1, len(terms)):
+                union_ij = terms[i] | terms[j]
+                step_cost = math.prod(dim_sizes[ch] for ch in union_ij)
+                needed = set(out_set)
+                for k, other in enumerate(terms):
+                    if k != i and k != j:
+                        needed |= other
+                res = frozenset(union_ij & needed)
+                rest = tuple(r for k, r in enumerate(terms) if k not in (i, j)) + (res,)
+                total = step_cost + _min_rec(rest)
+                if best is None or total < best:
+                    best = total
+        return 0 if best is None else best
+
+    if len(in_terms) <= 6:
+        return _min_rec(tuple(frozenset(t) for t in in_terms))
+
+    remaining = [set(term) for term in in_terms]
+    total_macs = 0
+    while len(remaining) > 1:
+        best_cost: int | None = None
+        best_pair = (0, 1)
+        best_result: set[str] = set()
+        for i in range(len(remaining)):
+            for j in range(i + 1, len(remaining)):
+                union_ij = remaining[i] | remaining[j]
+                cost = math.prod(dim_sizes[ch] for ch in union_ij)
+                if best_cost is None or cost < best_cost:
+                    best_cost = cost
+                    best_pair = (i, j)
+                    needed = set(out_set)
+                    for k, other in enumerate(remaining):
+                        if k != i and k != j:
+                            needed |= other
+                    best_result = union_ij & needed
+        assert best_cost is not None
+        total_macs += best_cost
+        i, j = best_pair
+        remaining = [r for k, r in enumerate(remaining) if k not in (i, j)]
+        remaining.append(best_result)
+    return total_macs
+
+
+def _einsum_scope_is_protected(
+    node: fx.Node,
+    operands: Sequence[fx.Node],
+    patterns: Sequence[str],
+) -> bool:
+    """Whether ``node`` or any static ``get_attr`` operand matches ``patterns``."""
+    if not patterns:
+        return False
+    candidates: list[str] = []
+    for op in operands:
+        if op.op == "get_attr":
+            candidates.append(str(op.target))
+    stack = node.meta.get("nn_module_stack")
+    if isinstance(stack, dict):
+        for entry in stack.values():
+            if isinstance(entry, (tuple, list)) and entry:
+                candidates.append(str(entry[0]))
+    for cand in candidates:
+        for pat in patterns:
+            if fnmatch.fnmatch(cand, pat) or pat in cand:
+                return True
+    return False
+
+
+def _alloc_einsum_labels(used: set[str], count: int) -> list[str] | None:
+    """Allocate ``count`` fresh single-character einsum labels not in ``used``."""
+    pool = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    fresh = [ch for ch in pool if ch not in used]
+    if len(fresh) < count:
+        return None
+    return fresh[:count]
+
+
+def _compose_einsum_chain(
+    inner_in: list[str],
+    inner_out: str,
+    outer_in: list[str],
+    outer_out: str,
+    inner_pos: int,
+) -> tuple[list[str], str] | None:
+    """Inline ``inner`` into ``outer`` at ``inner_pos`` with alpha-renaming."""
+    if len(inner_out) != len(outer_in[inner_pos]):
+        return None
+    used = set(outer_out)
+    for t in outer_in:
+        used |= set(t)
+    rename: dict[str, str] = {}
+    for ch_in, ch_out in zip(inner_out, outer_in[inner_pos]):
+        prev = rename.get(ch_in)
+        if prev is not None and prev != ch_out:
+            return None
+        rename[ch_in] = ch_out
+    internal = [ch for t in inner_in for ch in t if ch not in rename]
+    unique_internal = list(dict.fromkeys(internal))
+    fresh = _alloc_einsum_labels(used | set(rename.values()), len(unique_internal))
+    if fresh is None:
+        return None
+    for ch, new_ch in zip(unique_internal, fresh):
+        rename[ch] = new_ch
+    inlined_terms = ["".join(rename[ch] for ch in t) for t in inner_in]
+    composed_in = outer_in[:inner_pos] + inlined_terms + outer_in[inner_pos + 1 :]
+    return composed_in, outer_out
+
+
+def _try_precontract_operands(
+    gm: fx.GraphModule,
+    node: fx.Node,
+    in_terms: list[str],
+    out_term: str,
+    operands: list[fx.Node],
+    env: dict[fx.Node, Any],
+    before_macs: int,
+    buf_idx: int,
+    protected_module_patterns: Sequence[str],
+) -> tuple[bool, int, str | None]:
+    """Pre-contract 2+ static ``get_attr`` operands if strictly fewer runtime FLOPs."""
+    if _einsum_scope_is_protected(node, operands, protected_module_patterns):
+        return False, buf_idx, None
+    static_indices = [
+        i
+        for i, op in enumerate(operands)
+        if op.op == "get_attr"
+        and op in env
+        and isinstance(env[op], torch.Tensor)
+        and not env[op].is_meta
+    ]
+    dyn_indices = [i for i in range(len(operands)) if i not in static_indices]
+    if len(static_indices) < 2 or not dyn_indices:
+        return False, buf_idx, None
+
+    static_tensors = [env[operands[i]] for i in static_indices]
+    ref = static_tensors[0]
+    if any(t.dtype != ref.dtype or t.device != ref.device for t in static_tensors[1:]):
+        return False, buf_idx, None
+    if ref.dtype.is_floating_point or ref.dtype.is_complex:
+        if any(not bool(torch.isfinite(t).all()) for t in static_tensors):
+            return False, buf_idx, None
+
+    shapes = [_concrete_node_shape(op, env) for op in operands]
+    if any(s is None for s in shapes):
+        return False, buf_idx, None
+    dim_sizes = _einsum_dim_sizes(in_terms, [s for s in shapes if s is not None])
+    if dim_sizes is None:
+        return False, buf_idx, None
+
+    needed_by_dyn_or_out = set(out_term)
+    for j in dyn_indices:
+        needed_by_dyn_or_out |= set(in_terms[j])
+    kept_labels: list[str] = []
+    for i in static_indices:
+        for ch in in_terms[i]:
+            if ch in needed_by_dyn_or_out and ch not in kept_labels:
+                kept_labels.append(ch)
+
+    if math.prod(dim_sizes[ch] for ch in kept_labels) > _MAX_PRECONTRACT_ELEMS:
+        return False, buf_idx, None
+
+    kept_term = "".join(kept_labels)
+    sub_eq = f"{','.join(in_terms[i] for i in static_indices)}->{kept_term}"
+    new_in_terms = [in_terms[j] for j in dyn_indices] + [kept_term]
+    new_eq = f"{','.join(new_in_terms)}->{out_term}"
+    after_macs = _estimate_einsum_macs(new_in_terms, out_term, dim_sizes)
+    if after_macs >= before_macs:
+        return False, buf_idx, None
+
+    try:
+        with torch.no_grad():
+            pre_val = torch.einsum(sub_eq, *static_tensors)
+    except Exception:
+        return False, buf_idx, None
+    if not isinstance(pre_val, torch.Tensor):
+        return False, buf_idx, None
+    if (pre_val.dtype.is_floating_point or pre_val.dtype.is_complex) and not bool(
+        torch.isfinite(pre_val).all()
+    ):
+        return False, buf_idx, None
+
+    while hasattr(gm, f"_einsum_pre_{buf_idx}"):
+        buf_idx += 1
+    bname = f"_einsum_pre_{buf_idx}"
+    buf_idx += 1
+    gm.register_buffer(bname, pre_val.detach().clone().contiguous())
+    with gm.graph.inserting_before(node):
+        attr_node = gm.graph.get_attr(bname)
+        attr_node.meta["markat_shape"] = tuple(pre_val.shape)
+        attr_node.meta["markat_dtype"] = pre_val.dtype
+        attr_node.meta["is_static_const"] = True
+    node.args = (new_eq, *[operands[j] for j in dyn_indices], attr_node)
+    return True, buf_idx, attr_node.name
+
+
+def _precontract_static_einsum(
+    gm: fx.GraphModule,
+    env: dict[fx.Node, Any],
+    skip_rewrites: set[str] | None = None,
+    protected_module_patterns: Sequence[str] = (),
+) -> list[RewriteEvent]:
+    """Pre-contract static ``get_attr`` operands in linear ``einsum`` chains (MKT-1709)."""
+    key = next_rewrite_key(gm, "constant_folding", "precontract_static_einsum")
+    if skip_rewrites and key in skip_rewrites:
+        return []
+
+    buf_idx = 0
+    replaced_targets: list[str] = []
+    for node in list(gm.graph.nodes):
+        parsed = _parse_einsum_call(node)
+        if parsed is None:
+            continue
+        eq, operands = parsed
+        lhs, out_term = eq.split("->", 1)
+        in_terms = lhs.split(",")
+        # First try inlining a single-user producer einsum into this einsum.
+        inlined = False
+        for pos, op in enumerate(operands):
+            if len(op.users) != 1:
+                continue
+            inner_parsed = _parse_einsum_call(op)
+            if inner_parsed is None:
+                continue
+            if _einsum_scope_is_protected(op, inner_parsed[1], protected_module_patterns):
+                continue
+            inner_eq, inner_ops = inner_parsed
+            inner_lhs, inner_out = inner_eq.split("->", 1)
+            inner_terms = inner_lhs.split(",")
+            inner_shapes = [_concrete_node_shape(iop, env) for iop in inner_ops]
+            if any(s is None for s in inner_shapes):
+                continue
+            inner_dims = _einsum_dim_sizes(inner_terms, [s for s in inner_shapes if s is not None])
+            if inner_dims is None:
+                continue
+            inner_macs = _estimate_einsum_macs(inner_terms, inner_out, inner_dims)
+            inferred_inner_shape = tuple(inner_dims[ch] for ch in inner_out)
+            outer_shapes: list[tuple[int, ...] | None] = [
+                inferred_inner_shape if idx == pos else _concrete_node_shape(oop, env)
+                for idx, oop in enumerate(operands)
+            ]
+            if any(s is None for s in outer_shapes):
+                continue
+            outer_dims = _einsum_dim_sizes(in_terms, [s for s in outer_shapes if s is not None])
+            if outer_dims is None:
+                continue
+            outer_macs = _estimate_einsum_macs(in_terms, out_term, outer_dims)
+            composed = _compose_einsum_chain(inner_terms, inner_out, in_terms, out_term, pos)
+            if composed is None:
+                continue
+            comp_in, comp_out = composed
+            comp_ops = operands[:pos] + inner_ops + operands[pos + 1 :]
+            ok, buf_idx, bname = _try_precontract_operands(
+                gm,
+                node,
+                comp_in,
+                comp_out,
+                comp_ops,
+                env,
+                outer_macs + inner_macs,
+                buf_idx,
+                protected_module_patterns,
+            )
+            if ok and bname is not None:
+                replaced_targets.append(bname)
+                inlined = True
+                break
+        if inlined:
+            continue
+
+        shapes = [_concrete_node_shape(op, env) for op in operands]
+        if any(s is None for s in shapes):
+            continue
+        dim_sizes = _einsum_dim_sizes(in_terms, [s for s in shapes if s is not None])
+        if dim_sizes is None:
+            continue
+        outer_macs = _estimate_einsum_macs(in_terms, out_term, dim_sizes)
+
+        ok, buf_idx, bname = _try_precontract_operands(
+            gm,
+            node,
+            in_terms,
+            out_term,
+            operands,
+            env,
+            outer_macs,
+            buf_idx,
+            protected_module_patterns,
+        )
+        if ok and bname is not None:
+            replaced_targets.append(bname)
+
+    if not replaced_targets:
+        return []
+    gm.graph.eliminate_dead_code()
+    _cleanup_unused_submodules_and_buffers(gm)
+    gm.recompile()
+    return [
+        RewriteEvent(
+            phase="constant_folding",
+            rule_name="precontract_static_einsum",
+            description=f"Pre-contracted {len(replaced_targets)} static einsum factor(s)",
+            rewrite_id=key,
+            target_nodes=tuple(replaced_targets),
+        )
+    ]
 
 
 def fold_constants(
     gm: fx.GraphModule,
     skip_rewrites: set[str] | None = None,
     seed_env: Mapping[fx.Node, Any] | None = None,
+    protected_module_patterns: Sequence[str] = (),
 ) -> list[RewriteEvent]:
     """Evaluate all pure static subgraphs (depending only on parameters/buffers/literals) at compile time."""
     events: list[RewriteEvent] = []
@@ -193,11 +593,15 @@ def fold_constants(
             continue
 
     if not folded_nodes:
-        return events
+        return _precontract_static_einsum(
+            gm, env, skip_rewrites=skip_rewrites, protected_module_patterns=protected_module_patterns
+        )
 
     key = next_rewrite_key(gm, "constant_folding", "compile_time_const_eval")
     if skip_rewrites and key in skip_rewrites:
-        return events
+        return _precontract_static_einsum(
+            gm, env, skip_rewrites=skip_rewrites, protected_module_patterns=protected_module_patterns
+        )
 
     # Replace maximal folded nodes (those consumed by non-folded nodes) with registered buffers
     folded_set = set(folded_nodes)
@@ -248,6 +652,17 @@ def fold_constants(
                 carried_lineage=tuple(carried),
             )
         )
+        for node in list(gm.graph.nodes):
+            if node.op == "get_attr" and node not in env:
+                try:
+                    env[node] = resolve_attr(gm, str(node.target))
+                except Exception:
+                    pass
+    events.extend(
+        _precontract_static_einsum(
+            gm, env, skip_rewrites=skip_rewrites, protected_module_patterns=protected_module_patterns
+        )
+    )
     return events
 
 
