@@ -41,6 +41,7 @@ from markat.egraph.core import (
     derived_const_bounds,
     interval_neg,
 )
+from markat.egraph.scheduler import partition_rules_by_tier
 from markat.egraph.slots import Layout, SymDim, canonical_dim, slot_algebra_enabled
 
 try:  # optional compiled acceleration
@@ -82,15 +83,43 @@ def standard_rule_names(backend: Any = None) -> list[str]:
     return [name for name in names if not name.startswith(_SLOT_ALGEBRA_RULE_PREFIXES)]
 
 
-def sdpa_head_rule_names(backend: Any = None) -> list[str]:
-    """Names of the head-split/merge-aware SDPA restructuring rules (MKT-1405)."""
+def _require_rs_module(backend: Any) -> Any:
     module = _rs if backend is None else backend
     if module is None:
         raise RuntimeError(
             "markat._egraph_rs is not installed; build it with "
             "`maturin develop --release` to use the e-graph engine"
         )
-    return list(module.RustEGraph.sdpa_head_rule_names())
+    return module
+
+
+def sdpa_head_rule_names(backend: Any = None) -> list[str]:
+    """Names of the head-split/merge-aware SDPA restructuring rules (MKT-1405)."""
+    return list(_require_rs_module(backend).RustEGraph.sdpa_head_rule_names())
+
+
+def classify_rule_tier(name: str, backend: Any = None) -> str:
+    """Return ``'tier1'`` or ``'tier2'`` for a rule name via Rust (MKT-1802)."""
+    if not isinstance(name, str):
+        raise TypeError(f"rule name must be a string, got {type(name).__name__}")
+    return str(_require_rs_module(backend).RustEGraph.classify_rule_tier(name))
+
+
+def _filtered_tier_names(raw_names: Any) -> list[str]:
+    names = list(raw_names)
+    if slot_algebra_enabled():
+        return names
+    return [name for name in names if not name.startswith(_SLOT_ALGEBRA_RULE_PREFIXES)]
+
+
+def tier1_rule_names(backend: Any = None) -> list[str]:
+    """Tier-1 standard rule names, filtered by ``MARKAT_SLOT_ALGEBRA`` (MKT-1802)."""
+    return _filtered_tier_names(_require_rs_module(backend).RustEGraph.tier1_rule_names())
+
+
+def tier2_rule_names(backend: Any = None) -> list[str]:
+    """Tier-2 standard rule names, filtered by ``MARKAT_SLOT_ALGEBRA`` (MKT-1802)."""
+    return _filtered_tier_names(_require_rs_module(backend).RustEGraph.tier2_rule_names())
 
 
 def require_rust_extension() -> bool:
@@ -558,6 +587,38 @@ class EGraphEngine:
         self._stale = True
         return triggered
 
+    def saturate_stratified(
+        self,
+        rules: list[Any],
+        tier1_max_iterations: int = 16,
+        tier1_node_limit: int = 25_000,
+        tier2_max_iterations: int = 16,
+        tier2_node_limit: int = 25_000,
+    ) -> list[str]:
+        """Run two-phase stratified saturation with isolated tier budgets (MKT-1802)."""
+        names = _rule_names(rules)
+        tier1_names, tier2_names = partition_rules_by_tier(names)
+        triggered: list[str] = []
+        for phase_names, max_iters, limit in (
+            (tier1_names, tier1_max_iterations, tier1_node_limit),
+            (tier2_names, tier2_max_iterations, tier2_node_limit),
+        ):
+            if not phase_names:
+                continue
+            for _ in range(max_iters):
+                if self.num_nodes >= limit:
+                    break
+                self.saturation_iterations += 1
+                step_rules = self._graph.saturate_step(phase_names, limit)
+                if step_rules is None:
+                    break
+                for rule_name in step_rules:
+                    if rule_name not in triggered:
+                        triggered.append(rule_name)
+        self._identity = False
+        self._stale = True
+        return triggered
+
     def _standard_cost_descriptors(
         self, enodes: list[ENode], bindings: dict[str, int]
     ) -> tuple[list[tuple], list[tuple]]:
@@ -887,9 +948,12 @@ def make_egraph() -> EGraphEngine:
 
 __all__ = [
     "EGraphEngine",
+    "classify_rule_tier",
     "make_egraph",
     "require_rust_extension",
     "rust_extension_available",
     "sdpa_head_rule_names",
     "standard_rule_names",
+    "tier1_rule_names",
+    "tier2_rule_names",
 ]
