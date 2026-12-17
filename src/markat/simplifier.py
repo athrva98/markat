@@ -42,7 +42,11 @@ from markat.passes.folding import (
     fold_constants,
     fold_constants_has_candidates,
 )
-from markat.passes.fusion import eliminate_identities_and_cse, fuse_horizontal_linears
+from markat.passes.fusion import (
+    eliminate_identities_and_cse,
+    fuse_horizontal_linears,
+    vectorize_sinusoidal_pe,
+)
 from markat.passes.identities import eliminate_aten_scalar_identities
 from markat.quantization.planner import PlannerCostStats, run_mixed_precision_quantization
 from markat.quantization.ops import chunked_quantized_forwards
@@ -531,6 +535,9 @@ class MarkatSimplifier:
                             self.config.quantization.protected_module_patterns
                         ),
                     )
+                )
+                fusion_batches.append(
+                    vectorize_sinusoidal_pe(gm, skip_rewrites=skip_rewrites)
                 )
             _scan("algebraic", gm)
             fusion_batches.append(

@@ -758,3 +758,165 @@ def eliminate_identities_and_cse(
             )
         )
     return events
+
+
+_CAT_TARGETS = (torch.cat, torch.ops.aten.cat.default)
+_SIN_TARGETS = (torch.sin, torch.ops.aten.sin.default)
+_COS_TARGETS = (torch.cos, torch.ops.aten.cos.default)
+_PE_MUL_TARGETS = (operator.mul, torch.mul, torch.ops.aten.mul.Tensor)
+
+
+def _parse_trig_term(node: fx.Node) -> tuple[fx.Node, float, float] | None:
+    """Extract ``(base_node, freq_scale, phase_offset)`` from a single-user sin/cos term."""
+    if len(node.users) != 1 or node.kwargs or len(node.args) != 1:
+        return None
+    if node.op == "call_function" and node.target in _SIN_TARGETS:
+        phase = 0.0
+    elif node.op == "call_function" and node.target in _COS_TARGETS:
+        phase = math.pi / 2.0
+    elif node.op == "call_method" and node.target in ("sin", "cos"):
+        phase = 0.0 if node.target == "sin" else math.pi / 2.0
+    else:
+        return None
+
+    arg = node.args[0]
+    if not isinstance(arg, fx.Node):
+        return None
+    if (
+        (arg.op == "call_function" and arg.target in _PE_MUL_TARGETS)
+        or (arg.op == "call_method" and arg.target == "mul")
+    ) and not arg.kwargs and len(arg.args) == 2:
+        lhs, rhs = arg.args
+        if isinstance(lhs, fx.Node) and isinstance(rhs, (int, float)) and not isinstance(rhs, bool):
+            k = float(rhs)
+            return (lhs, k, phase) if math.isfinite(k) else None
+        if isinstance(rhs, fx.Node) and isinstance(lhs, (int, float)) and not isinstance(lhs, bool):
+            k = float(lhs)
+            return (rhs, k, phase) if math.isfinite(k) else None
+        return None
+    return arg, 1.0, phase
+
+
+def _pe_shape_and_dtype(node: fx.Node) -> tuple[tuple[int, ...] | None, torch.dtype | None]:
+    """Resolve concrete shape and floating-point dtype for ``node``."""
+    shape = node.meta.get("markat_shape")
+    if shape is None:
+        tmeta = node.meta.get("tensor_meta")
+        shape = getattr(tmeta, "shape", None) if tmeta is not None else None
+        if shape is None:
+            val = node.meta.get("val")
+            shape = val.shape if isinstance(val, torch.Tensor) else None
+    concrete: tuple[int, ...] | None = None
+    if isinstance(shape, (tuple, list)) and len(shape) >= 1:
+        if all(isinstance(d, int) and not isinstance(d, bool) and d >= 0 for d in shape):
+            concrete = tuple(int(d) for d in shape)
+
+    dtype = node.meta.get("markat_dtype")
+    if not isinstance(dtype, torch.dtype):
+        tmeta = node.meta.get("tensor_meta")
+        dtype = getattr(tmeta, "dtype", None) if tmeta is not None else None
+        if not isinstance(dtype, torch.dtype):
+            val = node.meta.get("val")
+            dtype = val.dtype if isinstance(val, torch.Tensor) else None
+    if not isinstance(dtype, torch.dtype) or not dtype.is_floating_point:
+        dtype = None
+    return concrete, dtype
+
+
+def vectorize_sinusoidal_pe(
+    gm: fx.GraphModule,
+    skip_rewrites: set[str] | None = None,
+) -> list[RewriteEvent]:
+    """Fuse ``cat((sin(k_i * x), cos(k_i * x), ...), dim=-1)`` into one phase-shifted ``sin`` (MKT-1715)."""
+    events: list[RewriteEvent] = []
+    buf_idx = 0
+    changed = False
+
+    for node in list(gm.graph.nodes):
+        if node.op != "call_function" or node.target not in _CAT_TARGETS:
+            continue
+        if not node.args or not isinstance(node.args[0], (tuple, list)):
+            continue
+        terms = list(node.args[0])
+        if len(terms) < 2 or not all(isinstance(t, fx.Node) for t in terms):
+            continue
+        if len(node.args) == 2 and not node.kwargs:
+            dim = node.args[1]
+        elif len(node.args) == 1 and set(node.kwargs) <= {"dim"}:
+            dim = node.kwargs.get("dim", 0)
+        else:
+            continue
+        if isinstance(dim, bool) or not isinstance(dim, int):
+            continue
+
+        parsed = [_parse_trig_term(t) for t in terms]
+        if any(p is None for p in parsed):
+            continue
+        triples = [p for p in parsed if p is not None]
+        base = triples[0][0]
+        if any(b is not base for b, _, _ in triples[1:]):
+            continue
+
+        x_shape, dtype = _pe_shape_and_dtype(base)
+        if x_shape is None or dtype is None:
+            continue
+        if dim != -1 and dim != len(x_shape) - 1:
+            continue
+
+        key = next_rewrite_key(gm, "horizontal_fusion", "vectorize_sinusoidal_pe")
+        if skip_rewrites and key in skip_rewrites:
+            continue
+
+        freqs = [f for _, f, _ in triples]
+        phases = [p for _, _, p in triples]
+        n_terms = len(triples)
+        has_freq = any(f != 1.0 for f in freqs)
+        has_phase = any(p != 0.0 for p in phases)
+
+        with gm.graph.inserting_before(node):
+            cur = gm.graph.call_function(torch.unsqueeze, (base, -2))
+            if has_freq:
+                while hasattr(gm, f"_pe_freqs_{buf_idx}"):
+                    buf_idx += 1
+                f_name = f"_pe_freqs_{buf_idx}"
+                buf_idx += 1
+                gm.register_buffer(
+                    f_name, torch.tensor(freqs, dtype=dtype).view(n_terms, 1)
+                )
+                cur = gm.graph.call_function(
+                    torch.mul, (cur, gm.graph.get_attr(f_name))
+                )
+            if has_phase:
+                while hasattr(gm, f"_pe_phases_{buf_idx}"):
+                    buf_idx += 1
+                p_name = f"_pe_phases_{buf_idx}"
+                buf_idx += 1
+                gm.register_buffer(
+                    p_name, torch.tensor(phases, dtype=dtype).view(n_terms, 1)
+                )
+                cur = gm.graph.call_function(
+                    torch.add, (cur, gm.graph.get_attr(p_name))
+                )
+            cur = gm.graph.call_function(torch.sin, (cur,))
+            out = gm.graph.call_function(torch.flatten, (cur, -2))
+            out.meta.update(node.meta)
+            node.replace_all_uses_with(out)
+
+        changed = True
+        events.append(
+            RewriteEvent(
+                phase="horizontal_fusion",
+                rule_name="vectorize_sinusoidal_pe",
+                description=(
+                    f"Vectorized {n_terms} sinusoidal PE trig terms on {base.name} "
+                    f"into batched phase-shifted sin"
+                ),
+                rewrite_id=key,
+                target_nodes=(out.name,),
+            )
+        )
+
+    if changed:
+        gm.graph.eliminate_dead_code()
+        gm.recompile()
+    return events

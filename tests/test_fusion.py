@@ -1948,3 +1948,131 @@ def test_fuse_horizontal_linears_deduplicates_repeated_module_calls() -> None:
     assert sum(1 for n in gm_single.graph.nodes if n.op == "call_module") == 1
     with torch.no_grad():
         torch.testing.assert_close(gm_single(x), ref_single)
+
+
+def test_vectorize_sinusoidal_pe_and_guards() -> None:
+    """MKT-1715 (#551): vectorize sinusoidal PE into batched phase-shifted sin."""
+    from types import SimpleNamespace
+    from markat.passes.fusion import vectorize_sinusoidal_pe
+
+    torch.manual_seed(1715)
+
+    class _IPE(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return torch.cat(
+                (torch.sin(x), torch.cos(x), torch.sin(2.0 * x), torch.cos(2.0 * x)),
+                dim=-1,
+            )
+
+    gm = fx.symbolic_trace(_IPE())
+    x = torch.randn(4, 3)
+    for n in gm.graph.nodes:
+        if n.op == "placeholder":
+            n.meta["markat_shape"] = (4, 3)
+            n.meta["markat_dtype"] = torch.float32
+    ref = gm(x)
+    events = vectorize_sinusoidal_pe(gm)
+    assert [e.rule_name for e in events] == ["vectorize_sinusoidal_pe"]
+    assert sum(1 for n in gm.graph.nodes if n.target is torch.sin) == 1
+    assert not any(n.target in (torch.cos, torch.cat) for n in gm.graph.nodes)
+    out = gm(x)
+    assert torch.max(torch.abs(out - ref)).item() <= 1e-6
+    sqnr = 10.0 * torch.log10(ref.pow(2).sum() / (ref - out).pow(2).sum().clamp_min(1e-20))
+    assert sqnr.item() > 110.0
+
+    # Method spelling + explicit positive last dim + tensor_meta + buffer collision.
+    class _MethodPE(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return torch.cat((x.sin(), (x * 2.0).cos(), (3.0 * x).sin()), dim=1)
+
+    gm_m = fx.symbolic_trace(_MethodPE())
+    gm_m.register_buffer("_pe_freqs_0", torch.zeros(1))
+    gm_m.register_buffer("_pe_phases_0", torch.zeros(1))
+    for n in gm_m.graph.nodes:
+        if n.op == "placeholder":
+            n.meta["tensor_meta"] = SimpleNamespace(shape=(4, 3), dtype=torch.float32)
+    ref_m = gm_m(x)
+    assert [e.rule_name for e in vectorize_sinusoidal_pe(gm_m)] == ["vectorize_sinusoidal_pe"]
+    assert hasattr(gm_m, "_pe_freqs_1") and hasattr(gm_m, "_pe_phases_2")
+    assert torch.max(torch.abs(gm_m(x) - ref_m)).item() <= 1e-6
+
+    # skip_rewrites & decline guards.
+    gm_skip = fx.symbolic_trace(_IPE())
+    for n in gm_skip.graph.nodes:
+        if n.op == "placeholder":
+            n.meta["val"] = torch.zeros(4, 3)
+    assert (
+        vectorize_sinusoidal_pe(
+            gm_skip, skip_rewrites={"horizontal_fusion:vectorize_sinusoidal_pe:0"}
+        )
+        == []
+    )
+
+    # Non-last dim, missing metadata, int dtype, non-finite scale, mismatched base, multi-user.
+    class _NonLastDim(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return torch.cat((torch.sin(x), torch.cos(x)), dim=0)
+
+    gm_d0 = fx.symbolic_trace(_NonLastDim())
+    assert vectorize_sinusoidal_pe(gm_d0) == []
+    for n in gm_d0.graph.nodes:
+        if n.op == "placeholder":
+            n.meta["markat_shape"] = (4, 3)
+            n.meta["markat_dtype"] = torch.float32
+    assert vectorize_sinusoidal_pe(gm_d0) == []
+
+    gm_int = fx.symbolic_trace(_IPE())
+    for n in gm_int.graph.nodes:
+        if n.op == "placeholder":
+            n.meta["markat_shape"] = (4, 3)
+            n.meta["markat_dtype"] = torch.int64
+    assert vectorize_sinusoidal_pe(gm_int) == []
+
+    class _InfScale(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return torch.cat((torch.sin(x), torch.cos(float("inf") * x)), dim=-1)
+
+    gm_inf = fx.symbolic_trace(_InfScale())
+    for n in gm_inf.graph.nodes:
+        if n.op == "placeholder":
+            n.meta["markat_shape"] = (4, 3)
+            n.meta["markat_dtype"] = torch.float32
+    assert vectorize_sinusoidal_pe(gm_inf) == []
+
+    class _TwoInputs(nn.Module):
+        def forward(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            return torch.cat((torch.sin(x), torch.cos(y)), dim=-1)
+
+    gm_two = fx.symbolic_trace(_TwoInputs())
+    for n in gm_two.graph.nodes:
+        if n.op == "placeholder":
+            n.meta["markat_shape"] = (4, 3)
+            n.meta["markat_dtype"] = torch.float32
+    assert vectorize_sinusoidal_pe(gm_two) == []
+
+    class _MultiUser(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            s = torch.sin(x)
+            return torch.cat((s, torch.cos(x)), dim=-1) + s.sum()
+
+    gm_mu = fx.symbolic_trace(_MultiUser())
+    for n in gm_mu.graph.nodes:
+        if n.op == "placeholder":
+            n.meta["markat_shape"] = (4, 3)
+            n.meta["markat_dtype"] = torch.float32
+    assert vectorize_sinusoidal_pe(gm_mu) == []
+
+    # 1-term cat, non-trig cat, and positional dim arg.
+    class _OtherCat(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            a = torch.cat((torch.sin(x),), dim=-1)
+            b = torch.cat((torch.sin(x), torch.relu(x)), dim=-1)
+            c = torch.cat((torch.sin(x), torch.cos(x)), 0)
+            return a.sum() + b.sum() + c.sum()
+
+    gm_oc = fx.symbolic_trace(_OtherCat())
+    for n in gm_oc.graph.nodes:
+        if n.op == "placeholder":
+            n.meta["markat_shape"] = (4, 3)
+            n.meta["markat_dtype"] = torch.float32
+    assert vectorize_sinusoidal_pe(gm_oc) == []
