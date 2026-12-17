@@ -19,9 +19,26 @@ def test_docs_and_release_notes_skip_all_heavy_jobs() -> None:
     assert scope == {"run_test": False, "run_cargo": False, "run_wheels": False}
 
 
-def test_python_only_runs_test_but_skips_cargo_and_wheels() -> None:
-    scope = ci_scope.compute_ci_scope(["src/markat/config.py", "tests/test_config.py"])
+def test_non_wheel_python_test_runs_test_but_skips_cargo_and_wheels() -> None:
+    scope = ci_scope.compute_ci_scope(["tests/test_config.py"])
     assert scope == {"run_test": True, "run_cargo": False, "run_wheels": False}
+
+
+def test_src_markat_and_corpus_trigger_wheels_without_cargo() -> None:
+    for path in (
+        "src/markat/config.py",
+        "tests/corpus/manifests.py",
+        "tests/test_optimization_corpus.py",
+        "tests/test_egraph_algebra.py",
+        "tests/test_rules_guards.py",
+        "tests/test_egraph_version.py",
+        "tests/test_egraph_rs_bridge.py",
+    ):
+        assert ci_scope.compute_ci_scope([path]) == {
+            "run_test": True,
+            "run_cargo": False,
+            "run_wheels": True,
+        }
 
 
 def test_rust_changes_run_all_jobs() -> None:

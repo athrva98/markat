@@ -37,6 +37,9 @@ WHEELS_TRIGGER_FILES = frozenset(
         ".github/workflows/ci.yml",
         "scripts/ci_scope.py",
         "tests/test_egraph_version.py",
+        "tests/test_egraph_algebra.py",
+        "tests/test_rules_guards.py",
+        "tests/test_optimization_corpus.py",
     }
 )
 
@@ -57,6 +60,8 @@ def compute_ci_scope(changed_files: list[str]) -> dict[str, bool]:
     )
     run_wheels = any(
         p.startswith("crates/")
+        or p.startswith("src/markat/")
+        or p.startswith("tests/corpus/")
         or p.startswith("tests/test_egraph_rs_")
         or p in WHEELS_TRIGGER_FILES
         for p in norm
