@@ -273,6 +273,11 @@ pub fn derived_interval(meta: &ClassMeta) -> Option<(f64, f64)> {
 }
 
 impl ClassMeta {
+    /// Whether this class carries a dtype lattice conflict (MKT-1381).
+    pub fn dtype_conflict(&self) -> bool {
+        matches!(&self.conflict, Some(reason) if reason.starts_with("dtype conflict:"))
+    }
+
     /// Merge another class's metadata into this one.
     ///
     /// Semilattice join (MKT-1381) over the flat dtype/shape domains
@@ -330,8 +335,14 @@ impl ClassMeta {
         if other.is_const {
             self.is_const = true;
         }
-        if self.scalar_val.is_none() && other.scalar_val.is_some() {
-            self.scalar_val = other.scalar_val;
+        match (self.scalar_val, other.scalar_val) {
+            (None, Some(v)) => self.scalar_val = Some(v),
+            (Some(a), Some(b)) if a.to_bits() != b.to_bits() => {
+                // Conflicting scalar constants drop to unknown rather than
+                // keeping a stale first-wins literal (MKT-1501 / #331).
+                self.scalar_val = None;
+            }
+            _ => {}
         }
         // Bounds describe the union of both classes' constant elements:
         // two known summaries combine conservatively, a lone one is kept.
@@ -580,6 +591,33 @@ impl EGraph {
             .unwrap_or("")
     }
 
+    fn is_signed_int_tag(tag: &str) -> bool {
+        matches!(tag, "int8" | "int16" | "int32" | "int64")
+    }
+
+    fn is_unsigned_int_tag(tag: &str) -> bool {
+        matches!(tag, "uint8" | "uint16" | "uint32" | "uint64")
+    }
+
+    fn scalar_int_in_class(&self, root: usize) -> Option<(i64, bool)> {
+        let cls = self.classes.get(root).and_then(Option::as_ref)?;
+        for node in &cls.nodes.order {
+            if node.op == "scalar" && node.args.is_empty() {
+                if let Some(Attr::Int(v)) = node.attrs.first() {
+                    return Some((*v, true));
+                }
+            }
+        }
+        let v = cls.meta.scalar_val?;
+        if v.is_finite()
+            && v.fract() == 0.0
+            && (-9_223_372_036_854_775_808.0_f64..9_223_372_036_854_775_808.0_f64).contains(&v)
+        {
+            return Some((v as i64, false));
+        }
+        None
+    }
+
     fn eager_identity_ok(&mut self, out_meta: Option<&ClassMeta>, x: usize) -> bool {
         let Some(out) = out_meta else {
             return false;
@@ -597,10 +635,13 @@ impl EGraph {
     }
 
     fn try_eager_fold(&mut self, canonical: &ENode, meta: Option<&ClassMeta>) -> Option<usize> {
+        if meta.is_some_and(ClassMeta::dtype_conflict) {
+            return None;
+        }
         match (canonical.op.as_str(), canonical.args.as_slice()) {
             ("neg", &[inner]) => {
                 let inner_root = self.uf.find(inner);
-                let (scalar_val, inner_dtype, inner_shape, neg_child) = {
+                let (scalar_val, inner_dtype, inner_shape, inner_conflict, neg_child) = {
                     let cls = self.classes.get(inner_root).and_then(Option::as_ref)?;
                     let neg_child = cls
                         .nodes
@@ -611,9 +652,13 @@ impl EGraph {
                         cls.meta.scalar_val,
                         cls.meta.dtype.clone(),
                         cls.meta.shape.clone(),
+                        cls.meta.dtype_conflict(),
                         neg_child,
                     )
                 };
+                if inner_conflict {
+                    return None;
+                }
                 if let Some(x) = neg_child {
                     if meta.is_none() || self.eager_identity_ok(meta, x) {
                         return Some(x);
@@ -622,6 +667,28 @@ impl EGraph {
                 if let (Some(v), Some(sh)) = (scalar_val, inner_shape) {
                     if sh.is_empty() && (-v).is_finite() {
                         let out_dtype = meta.and_then(|m| m.dtype.clone()).or(inner_dtype);
+                        let out_tag = Self::eager_dtype_tag(&out_dtype);
+                        if Self::is_unsigned_int_tag(out_tag) {
+                            return None;
+                        }
+                        let int_info = self.scalar_int_in_class(inner_root);
+                        if Self::is_signed_int_tag(out_tag)
+                            || (out_tag.is_empty() && matches!(int_info, Some((_, true))))
+                        {
+                            let neg_iv = int_info.and_then(|(iv, _)| iv.checked_neg())?;
+                            return Some(self.add_raw(
+                                ENode::new("scalar", Vec::new(), vec![Attr::Int(neg_iv)]),
+                                Some(ClassMeta {
+                                    conflict: None,
+                                    shape: Some(Vec::new()),
+                                    dtype: out_dtype,
+                                    is_const: true,
+                                    scalar_val: Some(neg_iv as f64),
+                                    const_bounds: None,
+                                    interval: None,
+                                }),
+                            ));
+                        }
                         return Some(self.add_raw(
                             ENode::new("scalar", Vec::new(), vec![Attr::float(-v)]),
                             Some(ClassMeta {
@@ -664,22 +731,27 @@ impl EGraph {
             (op @ ("add" | "sub" | "mul" | "div"), &[lhs, rhs]) => {
                 let l_root = self.uf.find(lhs);
                 let r_root = self.uf.find(rhs);
-                let (l_val, l_shape, l_dtype) = {
+                let (l_val, l_shape, l_dtype, l_conflict) = {
                     let c = self.classes.get(l_root).and_then(Option::as_ref)?;
                     (
                         c.meta.scalar_val,
                         c.meta.shape.clone(),
                         c.meta.dtype.clone(),
+                        c.meta.dtype_conflict(),
                     )
                 };
-                let (r_val, r_shape, r_dtype) = {
+                let (r_val, r_shape, r_dtype, r_conflict) = {
                     let c = self.classes.get(r_root).and_then(Option::as_ref)?;
                     (
                         c.meta.scalar_val,
                         c.meta.shape.clone(),
                         c.meta.dtype.clone(),
+                        c.meta.dtype_conflict(),
                     )
                 };
+                if l_conflict || r_conflict {
+                    return None;
+                }
                 // Scalar literal arithmetic when both operands are scalar literals.
                 if let (Some(a), Some(b)) = (l_val, r_val) {
                     if l_shape.as_deref() == Some(&[] as &[Dim])
@@ -687,7 +759,42 @@ impl EGraph {
                     {
                         let l_tag = Self::eager_dtype_tag(&l_dtype);
                         let r_tag = Self::eager_dtype_tag(&r_dtype);
-                        if !l_tag.is_empty() && l_tag == r_tag {
+                        let l_int = self.scalar_int_in_class(l_root);
+                        let r_int = self.scalar_int_in_class(r_root);
+                        if op != "div"
+                            && ((Self::is_signed_int_tag(l_tag) && l_tag == r_tag)
+                                || (l_tag.is_empty()
+                                    && r_tag.is_empty()
+                                    && matches!(
+                                        (l_int, r_int),
+                                        (Some((_, true)), Some((_, true)))
+                                    )))
+                        {
+                            if let (Some((ia, _)), Some((ib, _))) = (l_int, r_int) {
+                                let res = match op {
+                                    "add" => ia.checked_add(ib),
+                                    "sub" => ia.checked_sub(ib),
+                                    "mul" => ia.checked_mul(ib),
+                                    _ => None,
+                                };
+                                if let Some(val) = res {
+                                    let out_dtype =
+                                        meta.and_then(|m| m.dtype.clone()).or(l_dtype.clone());
+                                    return Some(self.add_raw(
+                                        ENode::new("scalar", Vec::new(), vec![Attr::Int(val)]),
+                                        Some(ClassMeta {
+                                            conflict: None,
+                                            shape: Some(Vec::new()),
+                                            dtype: out_dtype,
+                                            is_const: true,
+                                            scalar_val: Some(val as f64),
+                                            const_bounds: None,
+                                            interval: None,
+                                        }),
+                                    ));
+                                }
+                            }
+                        } else if !l_tag.is_empty() && l_tag == r_tag {
                             let res = match op {
                                 "add" => Some(a + b),
                                 "sub" => Some(a - b),
@@ -696,7 +803,14 @@ impl EGraph {
                                 _ => None,
                             };
                             if let Some(val) = res.filter(|v| v.is_finite()) {
-                                let out_dtype = meta.and_then(|m| m.dtype.clone()).or(l_dtype);
+                                let is_int_div = op == "div"
+                                    && (Self::is_signed_int_tag(l_tag)
+                                        || Self::is_unsigned_int_tag(l_tag));
+                                let out_dtype = if is_int_div {
+                                    meta.and_then(|m| m.dtype.clone())
+                                } else {
+                                    meta.and_then(|m| m.dtype.clone()).or(l_dtype)
+                                };
                                 return Some(self.add_raw(
                                     ENode::new("scalar", Vec::new(), vec![Attr::float(val)]),
                                     Some(ClassMeta {

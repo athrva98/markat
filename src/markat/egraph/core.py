@@ -82,6 +82,22 @@ class ENode:
         return ENode(self.op, new_args, self.attrs)
 
 
+def _scalar_join_key(value: float | int) -> tuple[Any, ...]:
+    """Exact provenance key for scalar constants (MKT-1501 / #331).
+
+    Distinguishes ``bool``, ``int``, and ``float`` (including ``+0.0`` vs
+    ``-0.0``) so ``int(2)`` and ``float(2.0)`` never compare equal in the
+    scalar-constant semilattice.
+    """
+    if isinstance(value, bool):
+        return ("_bool_", value)
+    if isinstance(value, int):
+        return ("_int_", value)
+    if value == 0.0:
+        return ("_float_zero_", math.copysign(1.0, value))
+    return ("_float_", value)
+
+
 def _dtype_join_key(dtype: Any) -> str:
     """Join key for the dtype lattice (MKT-1381): the ``torch.``-stripped
     textual dtype. ``torch.float32``, ``"torch.float32"`` and ``"float32"``
@@ -120,6 +136,10 @@ class ClassMeta:
     #: breaks the graph's dtype contract the way a dtype conflict
     #: does.
     conflict: str | None = None
+    #: Scalar constant lattice poison (MKT-1501 / #331): ``True`` when two
+    #: distinct scalar constant values (or kinds, e.g. ``int`` vs ``float``)
+    #: were merged; monotone so ``scalar_val`` stays ``None`` (Top).
+    scalar_conflict: bool = False
     #: Per-element magnitude bounds of a tensor constant (MKT-1331):
     #: ``(max_abs, min_nonzero_abs, has_zero)`` over every element, with
     #: ``min_nonzero_abs == inf`` when no element is nonzero and
@@ -190,8 +210,18 @@ class ClassMeta:
         # If ANY representation in the equivalence class is constant, the value is constant!
         if other.is_const:
             self.is_const = True
-        if self.scalar_val is None and other.scalar_val is not None:
+        if self.scalar_conflict or other.scalar_conflict:
+            self.scalar_conflict = True
+            self.scalar_val = None
+        elif self.scalar_val is None and other.scalar_val is not None:
             self.scalar_val = other.scalar_val
+        elif (
+            self.scalar_val is not None
+            and other.scalar_val is not None
+            and _scalar_join_key(self.scalar_val) != _scalar_join_key(other.scalar_val)
+        ):
+            self.scalar_conflict = True
+            self.scalar_val = None
         # Bounds describe the union of both classes' constant elements, so
         # two known summaries combine conservatively (widest max, smallest
         # nonzero, zero-presence OR); a lone known summary is kept, exactly

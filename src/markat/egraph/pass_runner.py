@@ -1876,6 +1876,22 @@ def _probe_dummy(dtype: Any, shape: Any) -> torch.Tensor:
     return torch.empty(concrete or (), dtype=dtype)
 
 
+def _tensor_scalar_val(val: Any) -> float | int | None:
+    """Return exact Python int/float for a 1-element tensor (MKT-1501 / #331).
+
+    Integral tensors yield ``int`` rather than float-stamping them; bool
+    scalars return ``None`` so boolean masks/flags are never treated as
+    numeric scalar constants.
+    """
+    if isinstance(val, torch.Tensor) and val.numel() == 1:
+        item = val.item()
+        if isinstance(item, bool):
+            return None
+        if isinstance(item, (int, float)):
+            return item
+    return None
+
+
 def _emitted_dtype(
     enode: ENode, child_dtypes: list[Any], child_shapes: list[Any]
 ) -> Any | None:
@@ -3673,13 +3689,12 @@ def run_egraph_simplification(
             # real graph -- when the operands changed, which is exactly
             # where extraction would duplicate/erase wrongly.
         ):
-            scalar_val: float | None = None
+            scalar_val: float | int | None = None
             const_bounds: tuple[float, float, bool] | None = None
             if node.op == "get_attr":
                 val = resolve_attr(gm, str(node.target))
-                if isinstance(val, torch.Tensor) and val.numel() == 1:
-                    scalar_val = float(val.item())
-                elif is_const:
+                scalar_val = _tensor_scalar_val(val)
+                if scalar_val is None and is_const:
                     const_bounds = _tensor_const_bounds(val)
             cid = eg.add(
                 ENode("leaf", (), (node.name,)),
