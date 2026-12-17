@@ -377,7 +377,7 @@ MANIFESTS: dict[str, Manifest] = {
             "layout_canonical_transpose": 1,
         },
         node_delta=-4,
-        flops_delta=1920.0,
+        flops_delta=0.0,
         param_byte_delta=0.0,
     ),
     # MKT-236 witness: chunk -> split canonicalisation plus the e-graph
@@ -2006,7 +2006,7 @@ MANIFESTS: dict[str, Manifest] = {
             "layout_canonical_permute": 1,
         },
         node_delta=0,
-        flops_delta=3008.0,
+        flops_delta=-5120.0,
         param_byte_delta=-64.0,
     ),
     "arch57_sd_unet_crossattn": _manifest(
@@ -2487,7 +2487,7 @@ MANIFESTS: dict[str, Manifest] = {
         rule_multiset={"algebraic_egraph:matmul_assoc_right": 1},
         egraph_rule_multiset={"matmul_assoc_right": 1},
         node_delta=-3,
-        flops_delta=896.0,
+        flops_delta=-1024.0,
         param_byte_delta=-256.0,
     ),
     "arch95_decomposed_baddbmm_mha": _manifest(

@@ -1215,3 +1215,77 @@ def test_guard_and_report_price_functional_conv2d_with_real_macs() -> None:
     assert model.estimate_node_cost(node, {}) == (0.0, float((8 * 64 + 32 * 64 + 8 * 32) * 4))
     assert _guard_conv((8, 64), (32, 64), (8, 32), 1) == 1e-5
 
+
+def test_einsum_flops_accounting() -> None:
+    """MKT-1701 (#537): torch.einsum prices exact contraction FLOPs."""
+    model = RooflineCostModel()
+
+    # 2-operand batched matmul contraction: 2 * B * I * J * K
+    g = fx.Graph()
+    a = g.placeholder("a")
+    b = g.placeholder("b")
+    c = g.placeholder("c")
+    a.meta["tensor_meta"] = type("_M", (), {"shape": (2, 4, 8), "dtype": torch.float32})()
+    b.meta["tensor_meta"] = type("_M", (), {"shape": (2, 8, 6), "dtype": torch.float32})()
+    c.meta["tensor_meta"] = type("_M", (), {"shape": (2, 6, 5), "dtype": torch.float32})()
+
+    n2 = g.call_function(torch.einsum, ("bik,bkj->bij", a, b))
+    n2.meta["tensor_meta"] = type("_M", (), {"shape": (2, 4, 6), "dtype": torch.float32})()
+    assert model.estimate_node_cost(n2, {})[0] == 2.0 * 2 * 4 * 6 * 8
+
+    # Ellipsis + explicit/implicit output: '...ik,...kj->...ij' and '...ik,...kj'
+    n_ell = g.call_function(torch.einsum, ("...ik,...kj", a, b))
+    n_ell.meta["tensor_meta"] = type("_M", (), {"shape": (2, 4, 6), "dtype": torch.float32})()
+    assert model.estimate_node_cost(n_ell, {})[0] == 2.0 * 2 * 4 * 6 * 8
+    n_ell_exp = g.call_function(torch.einsum, ("...ik,...kj->...ij", a, b))
+    assert model.estimate_node_cost(n_ell_exp, {})[0] == 2.0 * 2 * 4 * 6 * 8
+
+    # Multi-operand sequential pair contraction: (2,4,8),(2,8,6),(2,6,5) -> (2,4,5)
+    # Pair 1: (2,4,8) x (2,8,6) -> (2,4,6): 2 * 2 * 4 * 6 * 8 = 768
+    # Pair 2: (2,4,6) x (2,6,5) -> (2,4,5): 2 * 2 * 4 * 5 * 6 = 480
+    n3 = g.call_function(torch.einsum, ("bik,bkj,bjl->bil", a, b, c))
+    n3.meta["tensor_meta"] = type("_M", (), {"shape": (2, 4, 5), "dtype": torch.float32})()
+    assert model.estimate_node_cost(n3, {})[0] == 768.0 + 480.0
+
+    # 1-operand reduction vs pure transpose
+    n_sum = g.call_function(torch.einsum, ("bik->bi", a))
+    assert model.estimate_node_cost(n_sum, {})[0] == float(2 * 4 * 8)
+    n_tr = g.call_function(torch.einsum, ("bik->bki", a))
+    assert model.estimate_node_cost(n_tr, {})[0] == 0.0
+
+    # Outer product (no contracted dims): 1.0 * prod(out_dims)
+    v1 = g.placeholder("v1")
+    v2 = g.placeholder("v2")
+    v1.meta["tensor_meta"] = type("_M", (), {"shape": (4,), "dtype": torch.float32})()
+    v2.meta["tensor_meta"] = type("_M", (), {"shape": (5,), "dtype": torch.float32})()
+    n_outer = g.call_function(torch.einsum, ("i,j->ij", v1, v2))
+    assert model.estimate_node_cost(n_outer, {})[0] == 20.0
+
+    # Invalid/unparseable equations fall back to 0.0 FLOPs cleanly.
+    for bad_eq in (
+        123,
+        "bad->->eq",
+        "i,j->k",
+        "i,j,k->i",
+        "i1,j->i",
+        "......,...",
+        "...1,...",
+        "abcd...e,...",
+        "...i,...j->......",
+        "...i,...j->...1",
+        "i,j->i1",
+    ):
+        n_bad = g.call_function(torch.einsum, (bad_eq, v1, v2))
+        assert model.estimate_node_cost(n_bad, {})[0] == 0.0
+    # Broadcast size-1 dims in either order, and mismatched non-1 dims.
+    b1 = g.placeholder("b1")
+    b2 = g.placeholder("b2")
+    b3 = g.placeholder("b3")
+    b1.meta["tensor_meta"] = type("_M", (), {"shape": (1, 4), "dtype": torch.float32})()
+    b2.meta["tensor_meta"] = type("_M", (), {"shape": (3, 4), "dtype": torch.float32})()
+    b3.meta["tensor_meta"] = type("_M", (), {"shape": (2, 4), "dtype": torch.float32})()
+    assert model.estimate_node_cost(g.call_function(torch.einsum, ("bi,bi->b", b1, b2)), {})[0] == 24.0
+    assert model.estimate_node_cost(g.call_function(torch.einsum, ("bi,bi->b", b2, b1)), {})[0] == 24.0
+    assert model.estimate_node_cost(g.call_function(torch.einsum, ("bi,bi->b", b2, b3)), {})[0] == 0.0
+
+
