@@ -1643,7 +1643,239 @@ fn solve_island_components(
     }
 }
 
+fn is_sorted_subset(needle: &[usize], haystack: &[usize]) -> bool {
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < needle.len() && j < haystack.len() {
+        match needle[i].cmp(&haystack[j]) {
+            std::cmp::Ordering::Less => return false,
+            std::cmp::Ordering::Equal => {
+                i += 1;
+                j += 1;
+            }
+            std::cmp::Ordering::Greater => j += 1,
+        }
+    }
+    i == needle.len()
+}
+
+/// Monotone boolean-circuit core reduction preprocessor (MKT-1602).
+///
+/// Iteratively prunes provably-irrelevant e-nodes before extraction:
+/// 1. Non-groundable e-nodes (any child class with no acyclic derivation).
+/// 2. Unreachable classes/e-nodes not reachable from `island.roots`.
+/// 3. Dominated e-nodes within each class (`other.cost <= node.cost + TIE_EPS`,
+///    `other.children` subset of `node.children`, strictly cheaper or earlier).
+///
+/// Returns `(core_island, core_classes, core_nodes)` mapping reduced class and
+/// node indices back to `island`.
+pub fn reduce_core(island: &Island) -> (Island, Vec<usize>, Vec<usize>) {
+    if island.nodes.is_empty() || island.roots.is_empty() {
+        return (
+            Island::new(0, Vec::new(), Vec::new()),
+            Vec::new(),
+            Vec::new(),
+        );
+    }
+
+    let nodes_of = island.nodes_of();
+    let mut alive = vec![true; island.nodes.len()];
+    let mut reachable = vec![false; island.num_classes];
+
+    loop {
+        let mut changed = false;
+
+        // Pass A: bottom-up acyclic groundability over surviving e-nodes.
+        let mut groundable = vec![false; island.num_classes];
+        let mut rem = vec![0usize; island.nodes.len()];
+        let mut consumers: Vec<Vec<usize>> = vec![Vec::new(); island.num_classes];
+        let mut q = std::collections::VecDeque::new();
+        for (idx, node) in island.nodes.iter().enumerate() {
+            if !alive[idx] {
+                continue;
+            }
+            rem[idx] = node.children.len();
+            if rem[idx] == 0 {
+                if !groundable[node.class] {
+                    groundable[node.class] = true;
+                    q.push_back(node.class);
+                }
+            } else {
+                for &child in &node.children {
+                    consumers[child].push(idx);
+                }
+            }
+        }
+        while let Some(class) = q.pop_front() {
+            for &parent_node in &consumers[class] {
+                rem[parent_node] -= 1;
+                if rem[parent_node] == 0 {
+                    let owner = island.nodes[parent_node].class;
+                    if !groundable[owner] {
+                        groundable[owner] = true;
+                        q.push_back(owner);
+                    }
+                }
+            }
+        }
+        for (idx, node) in island.nodes.iter().enumerate() {
+            if alive[idx]
+                && (!groundable[node.class] || node.children.iter().any(|&ch| !groundable[ch]))
+            {
+                alive[idx] = false;
+                changed = true;
+            }
+        }
+
+        // Pass B: top-down reachability from requested roots.
+        reachable.fill(false);
+        for &root in &island.roots {
+            if root < island.num_classes && !reachable[root] {
+                reachable[root] = true;
+                q.push_back(root);
+            }
+        }
+        while let Some(class) = q.pop_front() {
+            for &idx in &nodes_of[class] {
+                if !alive[idx] {
+                    continue;
+                }
+                for &child in &island.nodes[idx].children {
+                    if !reachable[child] {
+                        reachable[child] = true;
+                        q.push_back(child);
+                    }
+                }
+            }
+        }
+        for (idx, node) in island.nodes.iter().enumerate() {
+            if alive[idx] && !reachable[node.class] {
+                alive[idx] = false;
+                changed = true;
+            }
+        }
+
+        // Pass C: dominance pruning within each reachable class.
+        for class in 0..island.num_classes {
+            if !reachable[class] {
+                continue;
+            }
+            for &idx in &nodes_of[class] {
+                if !alive[idx] {
+                    continue;
+                }
+                let node = &island.nodes[idx];
+                let dominated = nodes_of[class].iter().any(|&other| {
+                    if other == idx || !alive[other] {
+                        return false;
+                    }
+                    let cand = &island.nodes[other];
+                    cand.cost <= node.cost + TIE_EPS
+                        && is_sorted_subset(&cand.children, &node.children)
+                        && (cand.cost < node.cost - TIE_EPS || other < idx)
+                });
+                if dominated {
+                    alive[idx] = false;
+                    changed = true;
+                }
+            }
+        }
+
+        if !changed {
+            break;
+        }
+    }
+
+    let core_classes: Vec<usize> = (0..island.num_classes).filter(|&c| reachable[c]).collect();
+    let mut class_remap = vec![None; island.num_classes];
+    for (new_c, &orig_c) in core_classes.iter().enumerate() {
+        class_remap[orig_c] = Some(new_c);
+    }
+    let core_nodes: Vec<usize> = (0..island.nodes.len()).filter(|&i| alive[i]).collect();
+    let specs = core_nodes
+        .iter()
+        .filter_map(|&orig_idx| {
+            let node = &island.nodes[orig_idx];
+            let class = class_remap[node.class]?;
+            Some(NodeSpec {
+                class,
+                cost: node.cost,
+                children: node
+                    .children
+                    .iter()
+                    .filter_map(|&c| class_remap[c])
+                    .collect(),
+                refs: node.refs.iter().filter_map(|&c| class_remap[c]).collect(),
+            })
+        })
+        .collect();
+    let core_roots = island
+        .roots
+        .iter()
+        .filter_map(|&r| class_remap.get(r).and_then(|&x| x))
+        .collect();
+    let mut core = Island::new(core_classes.len(), specs, core_roots);
+    if !island.class_bytes.is_empty() {
+        let core_bytes = core_classes
+            .iter()
+            .map(|&c| island.class_bytes.get(c).copied().unwrap_or(0.0))
+            .collect();
+        core = core.with_class_bytes(core_bytes);
+    }
+    (core, core_classes, core_nodes)
+}
+
 fn solve_single(
+    island: &Island,
+    max_exact_nodes: usize,
+    max_expansions: usize,
+    max_peak_memory_bytes: Option<f64>,
+) -> Solution {
+    if island.nodes.is_empty() {
+        return Solution {
+            selection: vec![None; island.num_classes],
+            mode: Mode::Tree,
+            exact: true,
+            total: 0.0,
+            bound: 0.0,
+            greedy_total: 0.0,
+            expansions: 0,
+            peak_memory_bytes: 0.0,
+            feasible: true,
+        };
+    }
+    if max_exact_nodes == 0 || island.nodes.len() <= max_exact_nodes {
+        return solve_single_core(
+            island,
+            max_exact_nodes,
+            max_expansions,
+            max_peak_memory_bytes,
+        );
+    }
+    let (core, core_classes, core_nodes) = reduce_core(island);
+    if core_nodes.len() == island.nodes.len() && core_classes.len() == island.num_classes {
+        return solve_single_core(
+            island,
+            max_exact_nodes,
+            max_expansions,
+            max_peak_memory_bytes,
+        );
+    }
+    let mut solution = solve_single_core(
+        &core,
+        max_exact_nodes,
+        max_expansions,
+        max_peak_memory_bytes,
+    );
+    let mut remapped = vec![None; island.num_classes];
+    for (core_c, &orig_c) in core_classes.iter().enumerate() {
+        remapped[orig_c] = solution.selection[core_c].map(|core_n| core_nodes[core_n]);
+    }
+    solution.selection = remapped;
+    solution
+}
+
+fn solve_single_core(
     island: &Island,
     max_exact_nodes: usize,
     max_expansions: usize,
