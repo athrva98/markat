@@ -1701,13 +1701,16 @@ MANIFESTS: dict[str, Manifest] = {
     "arch34_poolformer_meta": _manifest(
         "arch34_poolformer_meta",
         "vision_cnn",
-        # MKT-1707 re-pin (measured): _fold_group_or_instance_norms absorbs
-        # norm2 (GroupNorm(1, C)) affine weight/bias into mlp.0 (1x1 Conv2d),
-        # saving 128 parameter bytes.
-        rule_multiset={"affine_folding:groupnorm_affine_absorption": 1},
-        egraph_rule_multiset={},
-        node_delta=0,
-        flops_delta=0.0,
+        # MKT-1707 + MKT-1703: _fold_group_or_instance_norms absorbs norm2
+        # affine weight/bias (-128 param bytes) and add_sub_cancel_right
+        # eliminates 2 nodes (-2048 FLOPs).
+        rule_multiset={
+            "affine_folding:groupnorm_affine_absorption": 1,
+            "algebraic_egraph:add_sub_cancel_right": 1,
+        },
+        egraph_rule_multiset={"add_sub_cancel_right": 1},
+        node_delta=-2,
+        flops_delta=-2048.0,
         param_byte_delta=-128.0,
     ),
     "arch35_crossvit_dual": _manifest(
@@ -2145,10 +2148,13 @@ MANIFESTS: dict[str, Manifest] = {
     "arch64_rwkv6_wkv": _manifest(
         "arch64_rwkv6_wkv",
         "sequence_1d",
-        rule_multiset={"horizontal_fusion:sibling_linear_fusion": 1},
-        egraph_rule_multiset={},
-        node_delta=2,
-        flops_delta=0.0,
+        rule_multiset={
+            "algebraic_egraph:common_scalar_factor": 1,
+            "horizontal_fusion:sibling_linear_fusion": 1,
+        },
+        egraph_rule_multiset={"common_scalar_factor": 1},
+        node_delta=1,
+        flops_delta=-96.0,
         param_byte_delta=0.0,
     ),
     "arch65_retnet_decay": _manifest(

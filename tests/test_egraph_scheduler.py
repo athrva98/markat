@@ -71,7 +71,7 @@ def test_classification_covers_every_standard_rule_exactly_once() -> None:
     assert classify_rule("sdpa_head_split_permute") is RuleClass.BRIDGE
     if HAVE_RS:
         names = _rs_bridge.standard_rule_names()
-        assert len(names) == 76
+        assert len(names) == 81
         classes = {name: classify_rule(name) for name in names}
         assert set(classes.values()) == set(RuleClass)
         expansive = {n for n, c in classes.items() if c is RuleClass.EXPANSIVE}
@@ -90,7 +90,7 @@ def test_classification_covers_every_standard_rule_exactly_once() -> None:
             for rule_class in RuleClass
         }
         assert counts == {
-            RuleClass.SHRINKING: 34,
+            RuleClass.SHRINKING: 39,
             RuleClass.BRIDGE: 34,
             RuleClass.EXPANSIVE: 8,
         }
