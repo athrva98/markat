@@ -14,6 +14,7 @@ from markat.egraph.slots import (
     dim_product,
     exact_divide,
     symbolic_shape,
+    symbolic_slice_bounds,
 )
 
 
@@ -501,3 +502,47 @@ def test_unflatten_and_reshape_edge_guards() -> None:
     # permutation() refuses a group stream longer than the block stream.
     over = Layout((2, 2, 2), (2, 2), (Block(0, 2), Block(1, 2)), (1, 1, 1))
     assert over.permutation() is None
+
+
+def test_symbolic_slice_bounds_accepts_concrete_sliced_axis_and_declines_symbolic() -> None:
+    assert symbolic_slice_bounds(("B", "S", 64), (slice(None), slice(None), slice(0, 32))) == (
+        2,
+        0,
+        32,
+    )
+    assert symbolic_slice_bounds(("B", 8), (Ellipsis, slice(2, 6))) == (1, 2, 6)
+    # Sliced axis is symbolic: bounds cannot be proved.
+    assert symbolic_slice_bounds(("B", 64), (slice(0, 2), slice(None))) is None
+    assert symbolic_slice_bounds(None, slice(0, 2)) is None
+    assert symbolic_slice_bounds((), slice(0, 2)) is None
+    assert symbolic_slice_bounds(("B+1", 64), (slice(None), slice(0, 32))) is None
+
+
+def test_gqa_and_swin_window_straddling_layouts() -> None:
+    # GQA: (B, S, 8*4*64) -> (B, S, 8, 4, 64) -> transpose(1, 2) -> (B, 8, S, 4, 64)
+    gqa = Layout.identity(("B", "S", 2048))
+    assert gqa is not None
+    gqa_split = gqa.unflatten(2, (8, 4, 64))
+    assert gqa_split is not None
+    gqa_moved = gqa_split.transpose(1, 2)
+    assert gqa_moved is not None
+    assert symbolic_shape(gqa_moved.shape) == symbolic_shape(("B", 8, "S", 4, 64))
+    assert Layout.decline_diagnostic(
+        gqa_moved.shape, gqa_moved.base_shape, gqa_moved.blocks, gqa_moved.groups
+    ) is None
+
+    # Swin window partition: (B, 16, 16, 96) -> (B, 2, 8, 2, 8, 96) -> (B, 2, 2, 8, 8, 96) -> (B, 4, 8, 8, 96)
+    swin = Layout.identity(("B", 16, 16, 96))
+    assert swin is not None
+    swin = swin.unflatten(1, (2, 8))
+    assert swin is not None
+    swin = swin.unflatten(3, (2, 8))
+    assert swin is not None
+    swin = swin.permute((0, 1, 3, 2, 4, 5))
+    assert swin is not None
+    swin = swin.reshape(("B", 4, 8, 8, 96))
+    assert swin is not None
+    assert symbolic_shape(swin.shape) == symbolic_shape(("B", 4, 8, 8, 96))
+    assert Layout.decline_diagnostic(
+        swin.shape, swin.base_shape, swin.blocks, swin.groups
+    ) is None

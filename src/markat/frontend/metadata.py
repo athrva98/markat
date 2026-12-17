@@ -241,20 +241,71 @@ def _grid_sample_output_shape(
     return tuple(in_shape)
 
 
-def _reshape_target_dims(node: fx.Node) -> tuple[Any, ...] | None:
-    """Integer target dims of a ``view``/``reshape`` call, or ``None``.
+def _resolve_dim_expr(expr: Any) -> Any:
+    """Resolve an inline int, sympy dim, or ``size()``/``mul``/``floordiv`` node."""
+    if isinstance(expr, bool):
+        return None
+    if isinstance(expr, int):
+        return int(expr)
+    if isinstance(expr, sympy.Basic):
+        return expr
+    if not isinstance(expr, fx.Node):
+        return None
+    if (
+        expr.op == "call_method"
+        and expr.target == "size"
+        and not expr.kwargs
+        and len(expr.args) == 2
+        and isinstance(expr.args[0], fx.Node)
+        and isinstance(expr.args[1], int)
+        and not isinstance(expr.args[1], bool)
+    ):
+        src_shape = expr.args[0].meta.get("markat_shape")
+        if not isinstance(src_shape, tuple) or not src_shape:
+            return None
+        axis = int(expr.args[1])
+        if axis < 0:
+            axis += len(src_shape)
+        if not 0 <= axis < len(src_shape):
+            return None
+        return src_shape[axis]
+    if expr.op == "call_function" and not expr.kwargs and len(expr.args) == 2:
+        lhs = _resolve_dim_expr(expr.args[0])
+        rhs = _resolve_dim_expr(expr.args[1])
+        if lhs is None or rhs is None:
+            return None
+        if expr.target is operator.mul:
+            return lhs * rhs
+        if expr.target is operator.floordiv and rhs != 0:
+            if isinstance(lhs, int) and isinstance(rhs, int):
+                return lhs // rhs
+            return sympy.sympify(lhs) / rhs
+    return None
 
-    Handles ``x.view(2, 16)``, ``x.view((2, 16))``, ``torch.reshape(x, [2, -1])``
-    and the ATen spellings (the exported shape arrives as an inline list of
-    ints). A shape carried in a traced container node cannot be read here and
-    leaves the caller on the input-shape fallback.
+
+def _reshape_target_dims(node: fx.Node) -> tuple[Any, ...] | None:
+    """Target dims of a ``view``/``reshape`` call, or ``None``.
+
+    Handles ``x.view(2, 16)``, ``x.view((2, 16))``, ``torch.reshape(x, [2, -1])``,
+    ATen spellings, and symbolic ``size()``/``mul``/``floordiv`` dim nodes
+    emitted by symbolic layout materialisation.
     """
     raw = node.args[1] if len(node.args) >= 2 else None
     if isinstance(raw, (tuple, list)):
-        return tuple(raw)
-    if isinstance(raw, int) and not isinstance(raw, bool):
-        return (raw,) + tuple(node.args[2:])
-    return None
+        items = tuple(raw)
+    elif isinstance(raw, int) and not isinstance(raw, bool):
+        items = (raw,) + tuple(node.args[2:])
+    elif isinstance(raw, fx.Node):
+        items = (raw,) + tuple(node.args[2:])
+    else:
+        return None
+    resolved: list[Any] = []
+    for item in items:
+        dim = _resolve_dim_expr(item)
+        if dim is None:
+            return None
+        resolved.append(dim)
+    return tuple(resolved)
 
 
 def _reshape_output_shape(
@@ -268,7 +319,10 @@ def _reshape_output_shape(
     inference would be an invalid reshape, so it returns ``None`` rather than
     fabricating a rank.
     """
-    if any(not isinstance(dim, int) or isinstance(dim, bool) for dim in target_dims):
+    if any(
+        isinstance(dim, bool) or not isinstance(dim, (int, sympy.Basic))
+        for dim in target_dims
+    ):
         return None
     total: Any = 1
     for dim in in_shape:
@@ -1026,7 +1080,15 @@ def _propagate_shapes_from_seeds(
                 _stamp_dtype(node, dt0)
             elif op_name == "permute" and s0 is not None:
                 dims = node.args[1] if isinstance(node.args[1], (tuple, list)) else node.args[1:]
-                node.meta["markat_shape"] = tuple(s0[int(d)] for d in dims)
+                if all(
+                    isinstance(d, int)
+                    and not isinstance(d, bool)
+                    and -len(s0) <= int(d) < len(s0)
+                    for d in dims
+                ):
+                    node.meta["markat_shape"] = tuple(s0[int(d)] for d in dims)
+                else:
+                    node.meta["markat_shape"] = s0
                 _stamp_dtype(node, dt0)
             elif op_name == "flatten" and s0 is not None:
                 start_dim = node.kwargs.get("start_dim")

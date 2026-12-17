@@ -2605,7 +2605,7 @@ MANIFESTS: dict[str, Manifest] = {
             "cleanup:identity_and_cse": 1,
         },
         egraph_rule_multiset={"layout_canonical_transpose": 1},
-        node_delta=-2,
+        node_delta=-3,
         flops_delta=-1024.0,
         param_byte_delta=-128.0,
     ),

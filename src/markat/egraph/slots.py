@@ -390,24 +390,15 @@ def _int_attrs(node: ENode) -> tuple[int, ...] | None:
     return tuple(out)
 
 
-def static_slice_bounds(
-    shape: tuple[Any, ...] | None, index: Any
+def _slice_bounds(
+    shape: tuple[int | SymDim, ...], index: Any
 ) -> tuple[int, int, int] | None:
-    """Normalise a static single-axis slice to ``(axis, start, end)``.
+    """Shared single-axis slice normalisation over a validated shape tuple.
 
-    Accepted form: a tuple index (or one bare ``slice``) with at most one
-    non-full entry, which must be a ``slice`` with ``step`` of ``None``/``1``
-    and non-negative integer bounds that keep the result non-empty inside the
-    concrete input shape. ``Ellipsis`` expands to full slices. Everything else
-    -- integer indexing (which drops an axis), advanced/boolean/tensor
-    indexing, ``None`` new axes, negative bounds, any other step, symbolic
-    bounds, unknown shapes, or a full slice (which is not a selection at all)
-    -- returns ``None``.
+    The sliced axis must have a concrete positive-integer extent so
+    ``start < size`` and ``stop <= size`` are provable; non-sliced axes
+    may carry symbolic extents.
     """
-    if not isinstance(shape, tuple) or not shape:
-        return None
-    if any(isinstance(dim, bool) or not isinstance(dim, int) for dim in shape):
-        return None
     if isinstance(index, slice):
         index = (index,)
     if not isinstance(index, tuple) or not index:
@@ -441,6 +432,8 @@ def static_slice_bounds(
             ):
                 return None
         size = shape[position]
+        if isinstance(size, bool) or not isinstance(size, int):
+            return None
         start = 0 if item.start is None else item.start
         stop = size if item.stop is None else item.stop
         if start >= size or stop > size or start >= stop:
@@ -449,6 +442,46 @@ def static_slice_bounds(
     if axis is None or bounds is None:
         return None
     return (axis, bounds[0], bounds[1])
+
+
+def static_slice_bounds(
+    shape: tuple[Any, ...] | None, index: Any
+) -> tuple[int, int, int] | None:
+    """Normalise a static single-axis slice to ``(axis, start, end)``.
+
+    Accepted form: a tuple index (or one bare ``slice``) with at most one
+    non-full entry, which must be a ``slice`` with ``step`` of ``None``/``1``
+    and non-negative integer bounds that keep the result non-empty inside the
+    concrete input shape. ``Ellipsis`` expands to full slices. Everything else
+    -- integer indexing (which drops an axis), advanced/boolean/tensor
+    indexing, ``None`` new axes, negative bounds, any other step, symbolic
+    bounds, unknown shapes, or a full slice (which is not a selection at all)
+    -- returns ``None``.
+    """
+    if not isinstance(shape, tuple) or not shape:
+        return None
+    concrete = concrete_shape(shape)
+    if concrete is None:
+        return None
+    return _slice_bounds(concrete, index)
+
+
+def symbolic_slice_bounds(
+    shape: tuple[Any, ...] | None, index: Any
+) -> tuple[int, int, int] | None:
+    """Normalise a static single-axis slice on a possibly symbolic ``shape``.
+
+    Non-sliced axes may carry monomial :class:`SymDim` extents; the sliced
+    axis itself must have a concrete integer extent so ``0 <= start < stop <= size``
+    is provable. Returns ``None`` when the sliced axis is symbolic or any
+    bound/index rule fails.
+    """
+    if not isinstance(shape, tuple) or not shape:
+        return None
+    sym = symbolic_shape(shape)
+    if sym is None:
+        return None
+    return _slice_bounds(sym, index)
 
 
 def _dim_to_attr(dim: Any) -> int | str:
@@ -984,4 +1017,5 @@ __all__ = [
     "slot_algebra_enabled",
     "static_slice_bounds",
     "symbolic_shape",
+    "symbolic_slice_bounds",
 ]
