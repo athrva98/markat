@@ -34,7 +34,13 @@ import os
 import warnings
 from typing import Any
 
-from markat.egraph.core import ELEMENT_PRESERVING_OPS, ClassMeta, ENode, derived_const_bounds
+from markat.egraph.core import (
+    ELEMENT_PRESERVING_OPS,
+    ClassMeta,
+    ENode,
+    derived_const_bounds,
+    interval_neg,
+)
 from markat.egraph.slots import Layout, SymDim, canonical_dim, slot_algebra_enabled
 
 try:  # optional compiled acceleration
@@ -342,13 +348,26 @@ class EGraphEngine:
         classes: dict[int, _ClassView] = {}
         for entry in self._graph.snapshot():
             cid, shape, dtype_tag, is_const, scalar_val = entry[:5]
-            (
-                bounds_max,
-                bounds_min_nonzero,
-                bounds_has_zero,
-                conflict,
-                raw_nodes,
-            ) = entry[5:]
+            if len(entry) >= 12:
+                (
+                    bounds_max,
+                    bounds_min_nonzero,
+                    bounds_has_zero,
+                    conflict,
+                    interval_lo,
+                    interval_hi,
+                    raw_nodes,
+                ) = entry[5:]
+            else:
+                (
+                    bounds_max,
+                    bounds_min_nonzero,
+                    bounds_has_zero,
+                    conflict,
+                    raw_nodes,
+                ) = entry[5:]
+                interval_lo = None
+                interval_hi = None
             meta = ClassMeta(
                 shape=self._shape_from_tags(shape),
                 dtype=None if dtype_tag is None else self._dtypes.get(dtype_tag, dtype_tag),
@@ -357,6 +376,9 @@ class EGraphEngine:
                 const_bounds=None
                 if bounds_max is None
                 else (bounds_max, bounds_min_nonzero, bounds_has_zero),
+                interval=None
+                if interval_lo is None or interval_hi is None
+                else (interval_lo, interval_hi),
                 conflict=conflict,
             )
             nodes: dict[ENode, None] = {}
@@ -412,17 +434,25 @@ class EGraphEngine:
             else None
         )
         bounds = meta.const_bounds if meta is not None else None
+        interval = meta.interval if meta is not None else None
         if (
-            bounds is None
-            and meta is not None
+            meta is not None
             and node.op in ELEMENT_PRESERVING_OPS
             and len(node.args) == 1
         ):
-            # Mirror the Rust engine's `add` (MKT-1331): an
-            # element-preserving op inherits its operand's magnitude bounds.
+            # Mirror the Rust engine's `add` (MKT-1331, MKT-1504): an
+            # element-preserving op inherits its operand's magnitude bounds
+            # and value interval (negated for `neg`).
             child = self._classes.get(self.find(node.args[0]))
             if child is not None:
-                bounds = derived_const_bounds(child.meta)
+                if bounds is None:
+                    bounds = derived_const_bounds(child.meta)
+                if interval is None and child.meta.interval is not None:
+                    interval = (
+                        interval_neg(child.meta.interval)
+                        if node.op == "neg"
+                        else child.meta.interval
+                    )
         cid = self._graph.add(
             node.op,
             list(node.args),
@@ -435,14 +465,19 @@ class EGraphEngine:
             bounds[1] if bounds is not None else None,
             bounds[2] if bounds is not None else None,
             meta.conflict if meta is not None else None,
+            interval[0] if interval is not None else None,
+            interval[1] if interval is not None else None,
         )
         canonical = ENode(node.op, canonical_args, node.attrs)
         existing = self._classes.get(cid)
         if existing is not None:
             if meta is not None:
-                if bounds is not None and meta.const_bounds is None:
+                if (bounds is not None and meta.const_bounds is None) or (
+                    interval is not None and meta.interval is None
+                ):
                     merged = copy.copy(meta)
                     merged.const_bounds = bounds
+                    merged.interval = interval
                     existing.meta.merge_from(merged)
                 else:
                     existing.meta.merge_from(meta)
@@ -455,6 +490,7 @@ class EGraphEngine:
             is_const=meta.is_const if meta is not None else False,
             scalar_val=meta.scalar_val if meta is not None else None,
             const_bounds=bounds,
+            interval=interval,
             conflict=meta.conflict if meta is not None else None,
         )
         if canonical.args and canonical.op != "var":

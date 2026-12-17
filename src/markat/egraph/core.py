@@ -12,8 +12,9 @@ vocabulary the bridge and the pass runner share with it.
 from __future__ import annotations
 
 import math
+import sys
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 
 def _attr_key(value: Any) -> Any:
@@ -127,6 +128,10 @@ class ClassMeta:
     #: synthetic constant whose tensor the lifter did not summarise, or a
     #: constant combination whose bounds cannot be derived soundly).
     const_bounds: tuple[float, float, bool] | None = None
+    #: Value-range interval ``(lo, hi)`` over all elements of this class
+    #: (MKT-1504). ``None`` means no interval has been measured; ``(nan, nan)``
+    #: or ``(-inf, +inf)`` represents an unbounded/non-finite top element.
+    interval: tuple[float, float] | None = None
 
     @property
     def dtype_conflict(self) -> bool:
@@ -200,6 +205,8 @@ class ClassMeta:
                     min(self.const_bounds[1], other.const_bounds[1]),
                     self.const_bounds[2] or other.const_bounds[2],
                 )
+        if other.interval is not None:
+            self.interval = interval_join(self.interval, other.interval)
 
 
 #: Operators that preserve the element multiset of a single operand (layout
@@ -228,4 +235,259 @@ def derived_const_bounds(meta: ClassMeta) -> tuple[float, float, bool] | None:
         magnitude = abs(float(meta.scalar_val))
         return (magnitude, magnitude if magnitude > 0.0 else float("inf"), magnitude == 0.0)
     return meta.const_bounds
+
+
+def _interval_has_nan(iv: tuple[float, float]) -> bool:
+    return math.isnan(iv[0]) or math.isnan(iv[1])
+
+
+def _interval_is_finite_valid(iv: tuple[float, float]) -> bool:
+    lo, hi = iv
+    return math.isfinite(lo) and math.isfinite(hi) and lo <= hi
+
+
+def interval_join(
+    first: tuple[float, float] | None,
+    second: tuple[float, float] | None,
+) -> tuple[float, float] | None:
+    """NaN/Inf-safe semilattice join of two intervals (MKT-1504).
+
+    ``None`` is bottom (unknown) and adopts the other side; any ``NaN`` or
+    inverted endpoint ``lo > hi`` propagates ``(nan, nan)`` regardless of
+    argument order; finite or infinite valid intervals widen to
+    ``(min(lo), max(hi))``.
+    """
+    if first is None:
+        return second
+    if second is None:
+        return first
+    if (
+        _interval_has_nan(first)
+        or _interval_has_nan(second)
+        or first[0] > first[1]
+        or second[0] > second[1]
+    ):
+        return (math.nan, math.nan)
+    return (min(first[0], second[0]), max(first[1], second[1]))
+
+
+def interval_neg(iv: tuple[float, float] | None) -> tuple[float, float] | None:
+    """Negate an interval ``[lo, hi] -> [-hi, -lo]`` (NaN-safe)."""
+    if iv is None:
+        return None
+    if _interval_has_nan(iv) or iv[0] > iv[1]:
+        return (math.nan, math.nan)
+    return (-iv[1], -iv[0])
+
+
+def derived_interval(meta: ClassMeta) -> tuple[float, float] | None:
+    """Interval of a class: explicit ``interval``, else scalar- or const_bounds-derived."""
+    if meta.interval is not None:
+        return meta.interval
+    if meta.scalar_val is not None:
+        val = float(meta.scalar_val)
+        if math.isnan(val):
+            return (math.nan, math.nan)
+        return (val, val)
+    if meta.const_bounds is not None:
+        max_abs = meta.const_bounds[0]
+        if math.isnan(max_abs):
+            return (math.nan, math.nan)
+        return (-max_abs, max_abs)
+    return None
+
+
+def interval_add(
+    first: tuple[float, float],
+    second: tuple[float, float],
+) -> tuple[float, float]:
+    """NaN/Inf-safe interval addition."""
+    if _interval_has_nan(first) or _interval_has_nan(second) or first[0] > first[1] or second[0] > second[1]:
+        return (math.nan, math.nan)
+    lo = first[0] + second[0]
+    hi = first[1] + second[1]
+    if math.isnan(lo) or math.isnan(hi):
+        return (math.nan, math.nan)
+    return (lo, hi)
+
+
+def interval_mul(
+    first: tuple[float, float],
+    second: tuple[float, float],
+) -> tuple[float, float]:
+    """NaN/Inf-safe interval multiplication (``0 * inf`` yields ``NaN``)."""
+    if _interval_has_nan(first) or _interval_has_nan(second) or first[0] > first[1] or second[0] > second[1]:
+        return (math.nan, math.nan)
+    products = (
+        first[0] * second[0],
+        first[0] * second[1],
+        first[1] * second[0],
+        first[1] * second[1],
+    )
+    if any(math.isnan(p) for p in products):
+        return (math.nan, math.nan)
+    return (min(products), max(products))
+
+
+def interval_matmul(
+    first: tuple[float, float],
+    second: tuple[float, float],
+    contraction_k: int,
+) -> tuple[float, float]:
+    """Sound interval bound for a matmul with contraction extent ``contraction_k``."""
+    if contraction_k <= 0:
+        return (0.0, 0.0) if contraction_k == 0 else (math.nan, math.nan)
+    prod = interval_mul(first, second)
+    if _interval_has_nan(prod):
+        return (math.nan, math.nan)
+    scale = float(contraction_k)
+    lo = scale * prod[0]
+    hi = scale * prod[1]
+    if math.isnan(lo) or math.isnan(hi):
+        return (math.nan, math.nan)
+    return (lo, hi)
+
+
+_FLOAT_EXTREMES: dict[str, tuple[float, float, float]] = {
+    "float16": (65504.0, 5.960464477539063e-08, 6.103515625e-05),
+    "bfloat16": (3.3895313892515355e38, 9.183549615799121e-41, 1.1754943508222875e-38),
+    "float32": (3.4028234663852886e38, 1.401298464324817e-45, 1.1754943508222875e-38),
+    "float64": (sys.float_info.max, 5e-324, 2.2250738585072014e-308),
+    "float8_e4m3fn": (448.0, 0.001953125, 0.015625),
+    "float8_e5m2": (57344.0, 1.52587890625e-05, 6.103515625e-05),
+}
+
+_FLOAT_UNIT_ROUNDOFF: dict[str, float] = {
+    "float16": 2.0**-11,
+    "bfloat16": 2.0**-8,
+    "float32": 2.0**-24,
+    "float64": 2.0**-53,
+    "float8_e4m3fn": 2.0**-4,
+    "float8_e5m2": 2.0**-3,
+}
+
+
+def _iv_max_abs(iv: tuple[float, float]) -> float:
+    return max(abs(iv[0]), abs(iv[1]))
+
+
+def _iv_min_nonzero_abs(iv: tuple[float, float]) -> float | None:
+    lo, hi = iv
+    if lo > 0.0:
+        return lo
+    if hi < 0.0:
+        return -hi
+    return None
+
+
+@dataclass(frozen=True)
+class IntervalGuardResult:
+    """Outcome of an interval-based FP reassociation safety check (MKT-1504)."""
+
+    safe: bool
+    reason: str | None = None
+
+
+def check_fp_reassoc(
+    op: str,
+    intervals: Sequence[tuple[float, float] | None],
+    dtype: Any = None,
+    contraction_k: int = 1,
+    contraction_k2: int | None = None,
+) -> IntervalGuardResult:
+    """Verify overflow and cancellation safety for ``(a op b) op c <-> a op (b op c)``.
+
+    Mirrors ``interval_reassoc_check`` in ``crates/markat-egraph/src/rules.rs``.
+    """
+    if len(intervals) != 3:
+        return IntervalGuardResult(False, f"invalid arity: expected 3 intervals, got {len(intervals)}")
+    resolved: list[tuple[float, float]] = []
+    for idx, iv in enumerate(intervals):
+        if iv is None:
+            return IntervalGuardResult(False, f"unbounded: operand {idx} has no measured interval")
+        if _interval_has_nan(iv):
+            return IntervalGuardResult(False, f"nonfinite: operand {idx} interval contains NaN")
+        if not _interval_is_finite_valid(iv):
+            return IntervalGuardResult(False, f"unbounded: operand {idx} interval {iv} is infinite or inverted")
+        resolved.append(iv)
+
+    ia, ib, ic = resolved
+    tag = _dtype_join_key(dtype) if dtype is not None else ""
+    extremes = _FLOAT_EXTREMES.get(tag)
+    max_finite = extremes[0] if extremes is not None else sys.float_info.max
+    min_normal = extremes[2] if extremes is not None else None
+    unit_roundoff = _FLOAT_UNIT_ROUNDOFF.get(tag, 2.0**-53)
+
+    for idx, iv in enumerate(resolved):
+        if _iv_max_abs(iv) > max_finite:
+            return IntervalGuardResult(False, f"overflow: operand {idx} interval exceeds {tag or 'float64'} max")
+
+    if op == "add":
+        ab = interval_add(ia, ib)
+        bc = interval_add(ib, ic)
+        abc_l = interval_add(ab, ic)
+        abc_r = interval_add(ia, bc)
+        for stage in (ab, bc, abc_l, abc_r):
+            if not _interval_is_finite_valid(stage) or _iv_max_abs(stage) > max_finite:
+                return IntervalGuardResult(False, "overflow: addition intermediate or result exceeds dtype max")
+        all_nonneg = all(iv[0] >= 0.0 for iv in resolved)
+        all_nonpos = all(iv[1] <= 0.0 for iv in resolved)
+        if not (all_nonneg or all_nonpos):
+            sum_mag = _iv_max_abs(ia) + _iv_max_abs(ib) + _iv_max_abs(ic)
+            err_bound = 2.0 * unit_roundoff * sum_mag
+            res_mag = max(_iv_max_abs(abc_l), _iv_max_abs(abc_r))
+            if (res_mag > 0.0 and err_bound / res_mag > 0.05) or (res_mag == 0.0 and err_bound > 0.05):
+                return IntervalGuardResult(False, "cancellation: opposing-sign addition exceeds precision margin")
+        return IntervalGuardResult(True, None)
+
+    if op == "mul":
+        ab = interval_mul(ia, ib)
+        bc = interval_mul(ib, ic)
+        abc_l = interval_mul(ab, ic)
+        abc_r = interval_mul(ia, bc)
+        for stage in (ab, bc, abc_l, abc_r):
+            if not _interval_is_finite_valid(stage) or _iv_max_abs(stage) > max_finite:
+                return IntervalGuardResult(False, "overflow: multiplication intermediate or result exceeds dtype max")
+            if min_normal is not None:
+                min_nz = _iv_min_nonzero_abs(stage)
+                if min_nz is not None and min_nz < min_normal:
+                    return IntervalGuardResult(
+                        False, "underflow: multiplication intermediate or result enters subnormal range"
+                    )
+        return IntervalGuardResult(True, None)
+
+    if op == "matmul":
+        k1 = contraction_k
+        k2 = contraction_k if contraction_k2 is None else contraction_k2
+        ab = interval_matmul(ia, ib, k1)
+        bc = interval_matmul(ib, ic, k2)
+        abc_l = interval_matmul(ab, ic, k2)
+        abc_r = interval_matmul(ia, bc, k1)
+        for stage in (ab, bc, abc_l, abc_r):
+            if not _interval_is_finite_valid(stage) or _iv_max_abs(stage) > max_finite:
+                return IntervalGuardResult(False, "overflow: matmul intermediate or result exceeds dtype max")
+        all_nonneg = all(iv[0] >= 0.0 for iv in resolved)
+        all_nonpos = all(iv[1] <= 0.0 for iv in resolved)
+        if not (all_nonneg or all_nonpos):
+            sum_mag = float(max(k1, 1) * max(k2, 1)) * _iv_max_abs(ia) * _iv_max_abs(ib) * _iv_max_abs(ic)
+            err_bound = float(max(k1, 1) + max(k2, 1)) * unit_roundoff * sum_mag
+            res_mag = max(_iv_max_abs(abc_l), _iv_max_abs(abc_r))
+            if (res_mag > 0.0 and err_bound / res_mag > 0.05) or (res_mag == 0.0 and err_bound > 0.05):
+                return IntervalGuardResult(False, "cancellation: opposing-sign matmul exceeds precision margin")
+        return IntervalGuardResult(True, None)
+
+    return IntervalGuardResult(False, f"unsupported op for FP reassociation guard: {op!r}")
+
+
+def fp_reassoc_safe(
+    op: str,
+    intervals: Sequence[tuple[float, float] | None],
+    dtype: Any = None,
+    contraction_k: int = 1,
+    contraction_k2: int | None = None,
+) -> bool:
+    """Boolean convenience wrapper around :func:`check_fp_reassoc`."""
+    return check_fp_reassoc(
+        op, intervals, dtype=dtype, contraction_k=contraction_k, contraction_k2=contraction_k2
+    ).safe
 

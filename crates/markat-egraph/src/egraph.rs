@@ -174,6 +174,11 @@ pub struct ClassMeta {
     /// `ClassMeta.conflict` in `core.py` for the measured rationale).
     /// Mirrors `ClassMeta.conflict` in `core.py`.
     pub conflict: Option<String>,
+    /// Value-range interval `(lo, hi)` over all elements of this class
+    /// (MKT-1504). `None` means no interval has been measured; `(NaN, NaN)`
+    /// or `(-inf, +inf)` represents an unbounded/non-finite top element.
+    /// Mirrors `ClassMeta.interval` in `core.py`.
+    pub interval: Option<(f64, f64)>,
 }
 
 /// Format a shape the way Python's `str(tuple)` renders it, so conflict
@@ -207,6 +212,64 @@ fn format_shape(shape: &[Dim]) -> String {
 /// same concrete dtype join clean in both engines.
 fn dtype_join_key(tag: &str) -> &str {
     tag.strip_prefix("torch.").unwrap_or(tag)
+}
+
+/// NaN/Inf-safe semilattice join of two intervals (MKT-1504).
+///
+/// `None` is bottom (unknown) and adopts the other side; any `NaN` or
+/// inverted endpoint `lo > hi` propagates `(NaN, NaN)` regardless of
+/// argument order; finite or infinite valid intervals widen to
+/// `(min(lo), max(hi))`. Mirrors `interval_join` in `core.py`.
+pub fn interval_join(first: Option<(f64, f64)>, second: Option<(f64, f64)>) -> Option<(f64, f64)> {
+    match (first, second) {
+        (None, other) | (other, None) => other,
+        (Some((a_lo, a_hi)), Some((b_lo, b_hi))) => {
+            if a_lo.is_nan()
+                || a_hi.is_nan()
+                || b_lo.is_nan()
+                || b_hi.is_nan()
+                || a_lo > a_hi
+                || b_lo > b_hi
+            {
+                Some((f64::NAN, f64::NAN))
+            } else {
+                Some((a_lo.min(b_lo), a_hi.max(b_hi)))
+            }
+        }
+    }
+}
+
+/// Negate an interval `[lo, hi] -> [-hi, -lo]` (NaN-safe).
+/// Mirrors `interval_neg` in `core.py`.
+pub fn interval_neg(iv: Option<(f64, f64)>) -> Option<(f64, f64)> {
+    iv.map(|(lo, hi)| {
+        if lo.is_nan() || hi.is_nan() || lo > hi {
+            (f64::NAN, f64::NAN)
+        } else {
+            (-hi, -lo)
+        }
+    })
+}
+
+/// Interval of a class: explicit `interval`, else scalar- or const_bounds-derived.
+/// Mirrors `derived_interval` in `core.py`.
+pub fn derived_interval(meta: &ClassMeta) -> Option<(f64, f64)> {
+    if let Some(iv) = meta.interval {
+        return Some(iv);
+    }
+    if let Some(val) = meta.scalar_val {
+        if val.is_nan() {
+            return Some((f64::NAN, f64::NAN));
+        }
+        return Some((val, val));
+    }
+    if let Some((max_abs, _, _)) = meta.const_bounds {
+        if max_abs.is_nan() {
+            return Some((f64::NAN, f64::NAN));
+        }
+        return Some((-max_abs, max_abs));
+    }
+    None
 }
 
 impl ClassMeta {
@@ -284,6 +347,9 @@ impl ClassMeta {
                     ));
                 }
             }
+        }
+        if other.interval.is_some() {
+            self.interval = interval_join(self.interval, other.interval);
         }
     }
 }
@@ -490,6 +556,7 @@ impl EGraph {
             scalar_val: None,
             const_bounds: None,
             conflict: None,
+            interval: None,
         };
         let root = self.find(id);
         self.classes[root]
@@ -564,6 +631,7 @@ impl EGraph {
                                 is_const: true,
                                 scalar_val: Some(-v),
                                 const_bounds: None,
+                                interval: None,
                             }),
                         ));
                     }
@@ -638,6 +706,7 @@ impl EGraph {
                                         is_const: true,
                                         scalar_val: Some(val),
                                         const_bounds: None,
+                                        interval: None,
                                     }),
                                 ));
                             }
@@ -710,8 +779,7 @@ impl EGraph {
         // (MKT-1331). Mirrors `EGraph.add` in the reference engine.
         let mut meta = meta;
         if let Some(meta_ref) = meta.as_mut() {
-            if meta_ref.const_bounds.is_none()
-                && canonical.args.len() == 1
+            if canonical.args.len() == 1
                 && matches!(
                     canonical.op.as_str(),
                     "reshape"
@@ -728,21 +796,30 @@ impl EGraph {
             {
                 let child_root = self.uf.find(canonical.args[0]);
                 if let Some(child) = self.classes[child_root].as_ref() {
-                    meta_ref.const_bounds = match child.meta.scalar_val {
-                        Some(value) => {
-                            let magnitude = value.abs();
-                            Some((
-                                magnitude,
-                                if magnitude > 0.0 {
-                                    magnitude
-                                } else {
-                                    f64::INFINITY
-                                },
-                                magnitude == 0.0,
-                            ))
-                        }
-                        None => child.meta.const_bounds,
-                    };
+                    if meta_ref.const_bounds.is_none() {
+                        meta_ref.const_bounds = match child.meta.scalar_val {
+                            Some(value) => {
+                                let magnitude = value.abs();
+                                Some((
+                                    magnitude,
+                                    if magnitude > 0.0 {
+                                        magnitude
+                                    } else {
+                                        f64::INFINITY
+                                    },
+                                    magnitude == 0.0,
+                                ))
+                            }
+                            None => child.meta.const_bounds,
+                        };
+                    }
+                    if meta_ref.interval.is_none() && child.meta.interval.is_some() {
+                        meta_ref.interval = if canonical.op == "neg" {
+                            interval_neg(child.meta.interval)
+                        } else {
+                            child.meta.interval
+                        };
+                    }
                 }
             }
         }

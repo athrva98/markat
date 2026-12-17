@@ -77,7 +77,7 @@ mod python_api {
 
     /// Python-facing class metadata tuple: `(shape, dtype, is_const,
     /// scalar_val, bounds_max, bounds_min_nonzero, bounds_has_zero,
-    /// conflict)`.
+    /// conflict, interval_lo, interval_hi)`.
     type PyClassMeta = (
         Option<PyObject>,
         Option<String>,
@@ -87,6 +87,8 @@ mod python_api {
         Option<f64>,
         Option<bool>,
         Option<String>,
+        Option<f64>,
+        Option<f64>,
     );
     /// Python-facing e-node tuple: `(op, canonical child ids, attrs)`.
     type PyNode = (String, Vec<usize>, Vec<PyObject>);
@@ -118,6 +120,8 @@ mod python_api {
         Option<f64>,
         Option<bool>,
         Option<String>,
+        Option<f64>,
+        Option<f64>,
         Vec<PyNode>,
     );
 
@@ -232,7 +236,7 @@ mod python_api {
 
         /// Insert an e-node and return its canonical e-class id.
         #[allow(clippy::too_many_arguments)]
-        #[pyo3(signature = (op, args, attrs, shape=None, dtype=None, is_const=false, scalar_val=None, bounds_max=None, bounds_min_nonzero=None, bounds_has_zero=None, conflict=None))]
+        #[pyo3(signature = (op, args, attrs, shape=None, dtype=None, is_const=false, scalar_val=None, bounds_max=None, bounds_min_nonzero=None, bounds_has_zero=None, conflict=None, interval_lo=None, interval_hi=None))]
         fn add(
             &mut self,
             op: &str,
@@ -246,6 +250,8 @@ mod python_api {
             bounds_min_nonzero: Option<f64>,
             bounds_has_zero: Option<bool>,
             conflict: Option<String>,
+            interval_lo: Option<f64>,
+            interval_hi: Option<f64>,
         ) -> PyResult<usize> {
             let mut converted_attrs = Vec::new();
             for item in attrs.try_iter()? {
@@ -257,6 +263,10 @@ mod python_api {
                 }
                 _ => None,
             };
+            let interval = match (interval_lo, interval_hi) {
+                (Some(lo), Some(hi)) => Some((lo, hi)),
+                _ => None,
+            };
             let meta = if let Some(value) = shape {
                 Some(ClassMeta {
                     shape: Some(dims_from_python(value)?),
@@ -265,12 +275,14 @@ mod python_api {
                     scalar_val,
                     const_bounds,
                     conflict,
+                    interval,
                 })
             } else if dtype.is_some()
                 || is_const
                 || scalar_val.is_some()
                 || const_bounds.is_some()
                 || conflict.is_some()
+                || interval.is_some()
             {
                 Some(ClassMeta {
                     shape: None,
@@ -279,6 +291,7 @@ mod python_api {
                     scalar_val,
                     const_bounds,
                     conflict,
+                    interval,
                 })
             } else {
                 None
@@ -344,6 +357,10 @@ mod python_api {
                 }
                 None => (None, None, None),
             };
+            let (interval_lo, interval_hi) = match meta.interval {
+                Some((lo, hi)) => (Some(lo), Some(hi)),
+                None => (None, None),
+            };
             Ok((
                 shape,
                 meta.dtype,
@@ -353,6 +370,8 @@ mod python_api {
                 bounds_min_nonzero,
                 bounds_has_zero,
                 meta.conflict,
+                interval_lo,
+                interval_hi,
             ))
         }
 
@@ -386,6 +405,10 @@ mod python_api {
                     }
                     None => (None, None, None),
                 };
+                let (interval_lo, interval_hi) = match meta.interval {
+                    Some((lo, hi)) => (Some(lo), Some(hi)),
+                    None => (None, None),
+                };
                 result.push((
                     cid,
                     shape,
@@ -396,6 +419,8 @@ mod python_api {
                     bounds_min_nonzero,
                     bounds_has_zero,
                     meta.conflict,
+                    interval_lo,
+                    interval_hi,
                     nodes,
                 ));
             }
@@ -975,6 +1000,8 @@ mod python_api {
                         None,
                         None,
                         None,
+                        None,
+                        None,
                     )
                     .unwrap();
 
@@ -992,6 +1019,8 @@ mod python_api {
                         Some(1.0),
                         Some(false),
                         Some("conflict_a".to_string()),
+                        Some(-1.0),
+                        Some(1.0),
                     )
                     .unwrap();
 
@@ -1003,6 +1032,8 @@ mod python_api {
                         None,
                         None,
                         false,
+                        None,
+                        None,
                         None,
                         None,
                         None,
@@ -1026,7 +1057,7 @@ mod python_api {
                 assert_eq!(eg.num_classes(), 2);
                 assert_eq!(eg.class_ids().len(), 2);
 
-                let (m_shape, m_dtype, m_const, m_val, b_max, b_min, b_zero, m_conf) =
+                let (m_shape, m_dtype, m_const, m_val, b_max, b_min, b_zero, m_conf, iv_lo, iv_hi) =
                     eg.class_meta(py, c).unwrap();
                 assert!(m_shape.is_none());
                 assert_eq!(m_dtype.as_deref(), Some("float32"));
@@ -1036,8 +1067,9 @@ mod python_api {
                 assert_eq!(b_min, Some(1.0));
                 assert_eq!(b_zero, Some(false));
                 assert_eq!(m_conf.as_deref(), Some("conflict_a"));
+                assert_eq!((iv_lo, iv_hi), (Some(-1.0), Some(1.0)));
 
-                let (_, _, _, _, b_max2, b_min2, b_zero2, _) = eg.class_meta(py, x).unwrap();
+                let (_, _, _, _, b_max2, b_min2, b_zero2, _, _, _) = eg.class_meta(py, x).unwrap();
                 assert_eq!((b_max2, b_min2, b_zero2), (None, None, None));
                 assert!(eg.class_meta(py, 999).is_err());
 
@@ -1058,6 +1090,8 @@ mod python_api {
                         None,
                         None,
                         false,
+                        None,
+                        None,
                         None,
                         None,
                         None,
@@ -1093,6 +1127,8 @@ mod python_api {
                         None,
                         None,
                         None,
+                        None,
+                        None,
                     )
                     .unwrap();
                 let neg = eg
@@ -1103,6 +1139,8 @@ mod python_api {
                         None,
                         None,
                         false,
+                        None,
+                        None,
                         None,
                         None,
                         None,
@@ -1123,6 +1161,8 @@ mod python_api {
                         None,
                         None,
                         None,
+                        None,
+                        None,
                     )
                     .unwrap();
                 let contig = eg
@@ -1133,6 +1173,8 @@ mod python_api {
                         None,
                         None,
                         false,
+                        None,
+                        None,
                         None,
                         None,
                         None,
