@@ -544,7 +544,15 @@ class MarkatSimplifier:
                     _note_scan_skipped("algebraic")
             if self.config.algebraic.enable_affine_folding:
                 _scan("algebraic", gm)
-                algebraic_batches.append(fold_affine_norms(gm, skip_rewrites=skip_rewrites))
+                algebraic_batches.append(
+                    fold_affine_norms(
+                        gm,
+                        skip_rewrites=skip_rewrites,
+                        protected_module_patterns=tuple(
+                            self.config.quantization.protected_module_patterns
+                        ),
+                    )
+                )
             if self.config.algebraic.enable_egraph:
                 _scan("algebraic", gm)
                 algebraic_batches.append(

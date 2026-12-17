@@ -8,7 +8,7 @@ from __future__ import annotations
 import copy
 import math
 import operator
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from typing import Any
 
 import torch
@@ -27,6 +27,14 @@ from markat.egraph.pass_runner import _cleanup_unused_submodules_and_buffers
 from markat.frontend.metadata import resolve_attr
 from markat.ir.op_index import OpTypeIndex
 from markat.report import RewriteEvent
+
+
+def _is_protected_target(name: str, patterns: Sequence[str]) -> bool:
+    if not patterns:
+        return False
+    from markat.quantization.planner import is_protected_module
+
+    return is_protected_module(name, patterns)
 
 _AFFINE_MUL_TARGETS = frozenset({operator.mul, torch.mul})
 _AFFINE_ADD_TARGETS = frozenset({operator.add, torch.add})
@@ -1452,8 +1460,269 @@ def _fold_linear_bias_offsets(
     return events
 
 
+def _parse_spatial_gap(
+    node: fx.Node,
+    modules: dict[str, nn.Module],
+) -> tuple[bool, bool] | None:
+    """Return ``(is_gap, keepdim)`` if *node* is a 2D spatial global average pool."""
+    if node.op == "call_method" and node.target == "mean":
+        dim = node.kwargs.get("dim", node.args[1] if len(node.args) > 1 else None)
+        keepdim = bool(node.kwargs.get("keepdim", node.args[2] if len(node.args) > 2 else False))
+        if dim in ((2, 3), [2, 3], (-2, -1), [-2, -1]):
+            return True, keepdim
+        return None
+    if node.op == "call_function" and node.target is torch.mean:
+        dim = node.kwargs.get("dim", node.args[1] if len(node.args) > 1 else None)
+        keepdim = bool(node.kwargs.get("keepdim", node.args[2] if len(node.args) > 2 else False))
+        if dim in ((2, 3), [2, 3], (-2, -1), [-2, -1]):
+            return True, keepdim
+        return None
+    if node.op == "call_function" and node.target is F.adaptive_avg_pool2d:
+        out_sz = node.kwargs.get("output_size", node.args[1] if len(node.args) > 1 else None)
+        if out_sz in (1, (1, 1), [1, 1]):
+            return True, True
+        return None
+    if node.op == "call_module":
+        mod = modules.get(str(node.target))
+        if isinstance(mod, nn.AdaptiveAvgPool2d) and mod.output_size in (1, (1, 1)):
+            return True, True
+    return None
+
+
+def _commute_bn2d_across_gap(
+    gm: fx.GraphModule,
+    modules: dict[str, nn.Module],
+    skip_rewrites: set[str] | None,
+    protected_module_patterns: Sequence[str],
+) -> list[RewriteEvent]:
+    """Commute eval-mode ``BatchNorm2d`` across spatial GlobalAvgPool (MKT-1708)."""
+    events: list[RewriteEvent] = []
+    existing_names = set(modules)
+    bn_idx = 0
+    for node in list(gm.graph.nodes):
+        if node.op != "call_module" or len(node.args) != 1 or not isinstance(node.args[0], fx.Node):
+            continue
+        bn_mod = modules.get(str(node.target))
+        if (
+            not isinstance(bn_mod, nn.BatchNorm2d)
+            or bn_mod.training
+            or not bn_mod.track_running_stats
+            or bn_mod.running_mean is None
+            or bn_mod.running_var is None
+            or _is_meta_module(bn_mod)
+            or not _can_mutate_module(gm, str(node.target))
+            or len(node.users) != 1
+        ):
+            continue
+        if _is_protected_target(str(node.target), protected_module_patterns):
+            continue
+        gap_node = next(iter(node.users))
+        parsed_gap = _parse_spatial_gap(gap_node, modules)
+        if parsed_gap is None:
+            continue
+        _, keepdim = parsed_gap
+        in_node = node.args[0]
+        in_tm = in_node.meta.get("tensor_meta")
+        in_shape = in_node.meta.get("markat_shape") or (
+            tuple(in_tm.shape) if in_tm is not None else None
+        )
+        if not isinstance(in_shape, tuple) or len(in_shape) != 4 or in_shape[1] != bn_mod.num_features:
+            continue
+        key = next_rewrite_key(gm, "affine_folding", "bn_gap_commute")
+        if skip_rewrites and key in skip_rewrites:
+            continue
+
+        if keepdim:
+            new_bn_target = str(node.target)
+        else:
+            dtype = bn_mod.weight.dtype if bn_mod.weight is not None else (
+                bn_mod.running_mean.dtype if bn_mod.running_mean is not None else torch.float32
+            )
+            device = bn_mod.weight.device if bn_mod.weight is not None else (
+                bn_mod.running_mean.device if bn_mod.running_mean is not None else torch.device("cpu")
+            )
+            bn1d = nn.BatchNorm1d(
+                bn_mod.num_features,
+                eps=bn_mod.eps,
+                momentum=bn_mod.momentum,
+                affine=bn_mod.affine,
+                track_running_stats=bn_mod.track_running_stats,
+                device=device,
+                dtype=dtype,
+            )
+            with torch.no_grad():
+                if bn_mod.affine and bn1d.weight is not None and bn_mod.weight is not None:
+                    bn1d.weight.copy_(bn_mod.weight.detach())
+                if bn_mod.affine and bn1d.bias is not None and bn_mod.bias is not None:
+                    bn1d.bias.copy_(bn_mod.bias.detach())
+                if bn1d.running_mean is not None and bn_mod.running_mean is not None:
+                    bn1d.running_mean.copy_(bn_mod.running_mean.detach())
+                if bn1d.running_var is not None and bn_mod.running_var is not None:
+                    bn1d.running_var.copy_(bn_mod.running_var.detach())
+                if bn1d.num_batches_tracked is not None and bn_mod.num_batches_tracked is not None:
+                    bn1d.num_batches_tracked.copy_(bn_mod.num_batches_tracked.detach())
+            bn1d.eval()
+            while f"commuted_bn1d_{bn_idx}" in existing_names or hasattr(gm, f"commuted_bn1d_{bn_idx}"):
+                bn_idx += 1
+            new_bn_target = f"commuted_bn1d_{bn_idx}"
+            existing_names.add(new_bn_target)
+            gm.add_submodule(new_bn_target, bn1d)
+            modules[new_bn_target] = bn1d
+
+        with gm.graph.inserting_before(node):
+            if gap_node.op == "call_method":
+                new_gap = gm.graph.call_method(
+                    str(gap_node.target), (in_node, *gap_node.args[1:]), dict(gap_node.kwargs)
+                )
+            elif gap_node.op == "call_function":
+                new_gap = gm.graph.call_function(
+                    gap_node.target, (in_node, *gap_node.args[1:]), dict(gap_node.kwargs)
+                )
+            else:
+                new_gap = gm.graph.call_module(str(gap_node.target), (in_node,))
+            new_bn = gm.graph.call_module(new_bn_target, (new_gap,))
+        new_bn.meta.update(gap_node.meta)
+        carried = tuple(
+            lineage
+            for lineage in (node.meta.get("markat_lineage"), gap_node.meta.get("markat_lineage"))
+            if lineage is not None
+        )
+        gap_node.replace_all_uses_with(new_bn)
+        gm.graph.erase_node(gap_node)
+        gm.graph.erase_node(node)
+        events.append(
+            RewriteEvent(
+                phase="affine_folding",
+                rule_name="bn_gap_commute",
+                description=f"Commuted {node.target} across {gap_node.name}",
+                rewrite_id=key,
+                target_nodes=(new_bn.name,),
+                carried_lineage=carried,
+            )
+        )
+    return events
+
+
+def _is_relu_node(node: fx.Node, modules: dict[str, nn.Module]) -> bool:
+    if node.op == "call_module":
+        return isinstance(modules.get(str(node.target)), nn.ReLU)
+    if node.op == "call_function":
+        return node.target in (F.relu, torch.relu)
+    return False
+
+
+def _migrate_bn_scale_across_relu(
+    gm: fx.GraphModule,
+    modules: dict[str, nn.Module],
+    skip_rewrites: set[str] | None,
+    protected_module_patterns: Sequence[str],
+) -> list[RewriteEvent]:
+    """Migrate positive eval-mode ``BatchNorm2d`` scale across ``ReLU`` into ``Conv2d`` (MKT-1708)."""
+    events: list[RewriteEvent] = []
+    existing_names = {name for name, _ in gm.named_buffers()}
+    shift_idx = 0
+    for node in list(gm.graph.nodes):
+        if node.op != "call_module" or len(node.args) != 1 or not isinstance(node.args[0], fx.Node):
+            continue
+        bn_mod = modules.get(str(node.target))
+        if (
+            not isinstance(bn_mod, nn.BatchNorm2d)
+            or bn_mod.training
+            or bn_mod.running_mean is None
+            or bn_mod.running_var is None
+            or _is_meta_module(bn_mod)
+            or not _can_mutate_module(gm, str(node.target))
+            or len(node.users) != 1
+        ):
+            continue
+        if _is_protected_target(str(node.target), protected_module_patterns):
+            continue
+        relu_node = next(iter(node.users))
+        if not _is_relu_node(relu_node, modules) or len(relu_node.users) != 1:
+            continue
+        conv_node = next(iter(relu_node.users))
+        if conv_node.op != "call_module" or len(conv_node.args) != 1:
+            continue
+        conv_mod = modules.get(str(conv_node.target))
+        if (
+            not isinstance(conv_mod, nn.Conv2d)
+            or conv_mod.groups != 1
+            or conv_mod.in_channels != bn_mod.num_features
+            or _is_meta_module(conv_mod)
+            or not _can_mutate_module(gm, str(conv_node.target))
+        ):
+            continue
+        if _is_protected_target(str(conv_node.target), protected_module_patterns):
+            continue
+
+        with torch.no_grad():
+            inv_std = torch.rsqrt(bn_mod.running_var.detach() + bn_mod.eps)
+            scale = (
+                bn_mod.weight.detach() * inv_std
+                if bn_mod.affine and bn_mod.weight is not None
+                else inv_std
+            )
+            beta = (
+                bn_mod.bias.detach()
+                if bn_mod.affine and bn_mod.bias is not None
+                else torch.zeros_like(inv_std)
+            )
+            shift = beta - scale * bn_mod.running_mean.detach()
+        if (
+            not torch.isfinite(scale).all()
+            or not torch.isfinite(shift).all()
+            or not bool((scale > 0).all())
+            or scale.dtype != conv_mod.weight.dtype
+            or scale.device != conv_mod.weight.device
+        ):
+            continue
+
+        key = next_rewrite_key(gm, "affine_folding", "bn_relu_scale_migrate")
+        if skip_rewrites and key in skip_rewrites:
+            continue
+
+        relu_shift = (shift / scale).view(1, -1, 1, 1)
+        new_conv = copy.deepcopy(conv_mod)
+        with torch.no_grad():
+            new_conv.weight.mul_(scale.view(1, -1, 1, 1))
+        _set_submodule(gm, str(conv_node.target), new_conv)
+        modules[str(conv_node.target)] = new_conv
+
+        if bool(torch.any(relu_shift != 0)):
+            while f"bn_relu_shift_{shift_idx}" in existing_names or hasattr(
+                gm, f"bn_relu_shift_{shift_idx}"
+            ):
+                shift_idx += 1
+            buf_name = f"bn_relu_shift_{shift_idx}"
+            existing_names.add(buf_name)
+            gm.register_buffer(buf_name, relu_shift.detach().clone())
+            with gm.graph.inserting_before(relu_node):
+                buf_get = gm.graph.get_attr(buf_name)
+                new_in = gm.graph.call_function(operator.add, (node.args[0], buf_get))
+        else:
+            new_in = node.args[0]
+
+        lineage_raw = node.meta.get("markat_lineage")
+        carried = (lineage_raw,) if lineage_raw is not None else ()
+        node.replace_all_uses_with(new_in)
+        gm.graph.erase_node(node)
+        events.append(
+            RewriteEvent(
+                phase="affine_folding",
+                rule_name="bn_relu_scale_migrate",
+                description=f"Migrated {node.target} scale across ReLU into {conv_node.target}",
+                rewrite_id=key,
+                target_nodes=(conv_node.name,),
+                carried_lineage=carried,
+            )
+        )
+    return events
+
+
 def fold_affine_norms(
-    gm: fx.GraphModule, skip_rewrites: set[str] | None = None
+    gm: fx.GraphModule,
+    skip_rewrites: set[str] | None = None,
+    protected_module_patterns: Sequence[str] = (),
 ) -> list[RewriteEvent]:
     """Fold Conv/ConvTranspose+BatchNorm, norm affine absorption, and per-channel affine chains."""
     events: list[RewriteEvent] = []
@@ -1764,6 +2033,8 @@ def fold_affine_norms(
                     events.append(event)
 
     events.extend(_fold_linear_bias_offsets(gm, modules, skip_rewrites))
+    events.extend(_commute_bn2d_across_gap(gm, modules, skip_rewrites, protected_module_patterns))
+    events.extend(_migrate_bn_scale_across_relu(gm, modules, skip_rewrites, protected_module_patterns))
 
     if events:
         gm.graph.eliminate_dead_code()
