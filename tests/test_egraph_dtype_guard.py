@@ -476,3 +476,25 @@ def test_unknown_dtype_graph_passes_through(engine, monkeypatch) -> None:
     assert not any(
         e.rule_name == "egraph_extraction_declined_dtype_mismatch" for e in events
     )
+
+
+def test_scalar_const_semilattice_and_bool_guards() -> None:
+    """Direct coverage of bool/scalar_conflict semilattice guards (MKT-1501)."""
+    from markat.egraph.core import ClassMeta, _scalar_join_key
+    from markat.egraph.pass_runner import _tensor_scalar_val
+
+    assert _scalar_join_key(True) == ("_bool_", True)
+    assert _scalar_join_key(2) != _scalar_join_key(2.0)
+    assert _tensor_scalar_val(torch.tensor(True)) is None
+    assert _tensor_scalar_val(torch.tensor(3)) == 3
+
+    m_a = ClassMeta(scalar_val=2)
+    m_b = ClassMeta(scalar_val=3)
+    m_a.merge_from(m_b)
+    assert m_a.scalar_conflict is True
+    assert m_a.scalar_val is None
+
+    m_c = ClassMeta(scalar_val=5)
+    m_c.merge_from(m_a)
+    assert m_c.scalar_conflict is True
+    assert m_c.scalar_val is None

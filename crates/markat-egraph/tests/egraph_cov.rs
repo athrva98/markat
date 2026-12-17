@@ -1102,6 +1102,7 @@ fn scalar_const_lattice_preserves_int_provenance_and_guards_conflicts() {
             scalar_val: Some(2.0),
             const_bounds: None,
             conflict: None,
+            interval: None,
         }),
     );
     let w_five = eg.add_eager(
@@ -1113,6 +1114,7 @@ fn scalar_const_lattice_preserves_int_provenance_and_guards_conflicts() {
             scalar_val: Some(5.0),
             const_bounds: None,
             conflict: None,
+            interval: None,
         }),
     );
     let w_mul = eg.add_eager(ENode::new("mul", vec![w_two, w_five], Vec::new()), None);

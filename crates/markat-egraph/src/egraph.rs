@@ -685,6 +685,7 @@ impl EGraph {
                                     is_const: true,
                                     scalar_val: Some(neg_iv as f64),
                                     const_bounds: None,
+                                    interval: None,
                                 }),
                             ));
                         }
@@ -788,6 +789,7 @@ impl EGraph {
                                             is_const: true,
                                             scalar_val: Some(val as f64),
                                             const_bounds: None,
+                                            interval: None,
                                         }),
                                     ));
                                 }
