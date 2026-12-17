@@ -1419,10 +1419,10 @@ MANIFESTS: dict[str, Manifest] = {
     "arch13_convmixer": _manifest(
         "arch13_convmixer",
         "vision_cnn",
-        rule_multiset={},
+        rule_multiset={"affine_folding:bn_gap_commute": 1},
         egraph_rule_multiset={},
         node_delta=0,
-        flops_delta=0.0,
+        flops_delta=-5040.0,
         param_byte_delta=0.0,
     ),
     "arch14_maxvit_block_grid": _manifest(
@@ -1616,11 +1616,11 @@ MANIFESTS: dict[str, Manifest] = {
     "arch28_densenet_concat": _manifest(
         "arch28_densenet_concat",
         "vision_cnn",
-        rule_multiset={},
+        rule_multiset={"affine_folding:bn_relu_scale_migrate": 3},
         egraph_rule_multiset={},
-        node_delta=0,
-        flops_delta=0.0,
-        param_byte_delta=0.0,
+        node_delta=-3,
+        flops_delta=-15360.0,
+        param_byte_delta=-384.0,
     ),
     "arch29_hrnet_multiscale": _manifest(
         "arch29_hrnet_multiscale",
@@ -2444,7 +2444,7 @@ MANIFESTS: dict[str, Manifest] = {
         rule_multiset={"cleanup:identity_and_cse": 1},
         egraph_rule_multiset={},
         node_delta=-6,
-        flops_delta=0.0,
+        flops_delta=-12288.0,
         param_byte_delta=0.0,
     ),
     "arch90_kalmannet_gain": _manifest(

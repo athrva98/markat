@@ -1,0 +1,1 @@
+- Added eval-mode `BatchNorm2d` commutation across spatial GlobalAvgPool (`mean`, `F.adaptive_avg_pool2d`, `nn.AdaptiveAvgPool2d`) and positive `BatchNorm2d` scale migration across `ReLU` into downstream `Conv2d(groups=1)` in `fold_affine_norms` (MKT-1708). Fixes #544
