@@ -1395,10 +1395,97 @@ mod python_api {
 
     /// Python-facing Pareto candidate: `(selection, cost_vec, exact, expansions)`.
     type PyParetoCandidate = (Vec<Option<usize>>, PyCostVec, bool, usize);
+    type NodeOpAttrs = (String, Vec<Attr>);
 
-    /// Extract up to `max_k` Pareto-undominated acyclic DAGs under 5-axis CostVec (MKT-1808).
+    fn decode_node_ops(
+        node_ops: Option<&Bound<'_, PyAny>>,
+        expected_len: usize,
+    ) -> PyResult<Option<Vec<NodeOpAttrs>>> {
+        let Some(raw_ops) = node_ops else {
+            return Ok(None);
+        };
+        let mut decoded = Vec::with_capacity(expected_len);
+        for item in raw_ops.try_iter()? {
+            let item = item?;
+            let (op, raw_attrs): (String, Bound<'_, PyAny>) = item.extract()?;
+            let mut attrs = Vec::new();
+            for a in raw_attrs.try_iter()? {
+                attrs.push(attr_from_python(&a?)?);
+            }
+            decoded.push((op, attrs));
+        }
+        if decoded.len() != expected_len {
+            return Err(PyValueError::new_err(
+                "node_ops length must match node_classes length",
+            ));
+        }
+        Ok(Some(decoded))
+    }
+
+    fn validate_baseline_selection(
+        baseline_selection: Option<&[Option<usize>]>,
+        num_classes: usize,
+        node_classes: &[usize],
+    ) -> PyResult<()> {
+        let Some(base) = baseline_selection else {
+            return Ok(());
+        };
+        if base.len() != num_classes {
+            return Err(PyValueError::new_err(
+                "baseline_selection length must match num_classes",
+            ));
+        }
+        for (c, opt) in base.iter().enumerate() {
+            if let Some(idx) = *opt {
+                if idx >= node_classes.len() || node_classes[idx] != c {
+                    return Err(PyValueError::new_err(
+                        "baseline_selection contains invalid node index",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Compute canonical structural hash of a selected DAG (MKT-1809).
     #[pyfunction]
-    #[pyo3(signature = (num_classes, node_classes, node_costs, node_children, node_refs, roots, max_k, max_expansions, class_bytes=None))]
+    #[pyo3(signature = (num_classes, node_classes, node_children, node_refs, roots, selection, node_ops=None))]
+    fn canonical_dag_hash(
+        num_classes: usize,
+        node_classes: Vec<usize>,
+        node_children: Vec<Vec<usize>>,
+        node_refs: Vec<Vec<usize>>,
+        roots: Vec<usize>,
+        selection: Vec<Option<usize>>,
+        node_ops: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<u64> {
+        let count = node_classes.len();
+        if selection.len() != num_classes {
+            return Err(PyValueError::new_err(
+                "selection length must match num_classes",
+            ));
+        }
+        let zero_costs = vec![0.0_f64; count];
+        let island = build_island_from_py(
+            num_classes,
+            &node_classes,
+            &zero_costs,
+            &node_children,
+            &node_refs,
+            &roots,
+            None,
+        )?;
+        let decoded_ops = decode_node_ops(node_ops, count)?;
+        Ok(crate::extract_dag::canonical_dag_hash(
+            &island,
+            &selection,
+            decoded_ops.as_deref(),
+        ))
+    }
+
+    /// Extract up to `max_k` Pareto-undominated acyclic DAGs under 5-axis CostVec (MKT-1808, MKT-1809).
+    #[pyfunction]
+    #[pyo3(signature = (num_classes, node_classes, node_costs, node_children, node_refs, roots, max_k, max_expansions, class_bytes=None, baseline_selection=None, node_ops=None))]
     #[allow(clippy::too_many_arguments)]
     fn extract_pareto_k(
         py: Python<'_>,
@@ -1411,6 +1498,8 @@ mod python_api {
         max_k: usize,
         max_expansions: usize,
         class_bytes: Option<Vec<f64>>,
+        baseline_selection: Option<Vec<Option<usize>>>,
+        node_ops: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Vec<PyParetoCandidate>> {
         let count = node_classes.len();
         if node_costs.len() != count {
@@ -1418,6 +1507,8 @@ mod python_api {
                 "extract_pareto_k island arrays must have equal length",
             ));
         }
+        validate_baseline_selection(baseline_selection.as_deref(), num_classes, &node_classes)?;
+        let decoded_ops = decode_node_ops(node_ops, count)?;
         let zero_costs = vec![0.0_f64; count];
         let island = build_island_from_py(
             num_classes,
@@ -1443,7 +1534,14 @@ mod python_api {
             )
             .collect();
         let frontier = py.allow_threads(move || {
-            crate::extract_dag::extract_pareto_k(&island, &cost_vecs, max_k, max_expansions)
+            crate::extract_dag::extract_pareto_k(
+                &island,
+                &cost_vecs,
+                max_k,
+                max_expansions,
+                baseline_selection.as_deref(),
+                decoded_ops.as_deref(),
+            )
         });
         Ok(frontier
             .into_iter()
@@ -1471,6 +1569,7 @@ mod python_api {
         module.add_function(wrap_pyfunction!(extract_dag, module)?)?;
         module.add_function(wrap_pyfunction!(extract_dag_bounded, module)?)?;
         module.add_function(wrap_pyfunction!(extract_pareto_k, module)?)?;
+        module.add_function(wrap_pyfunction!(canonical_dag_hash, module)?)?;
         module.add_function(wrap_pyfunction!(price_enodes, module)?)?;
         module.add_function(wrap_pyfunction!(price_enodes_vec, module)?)?;
         module.add("__version__", env!("CARGO_PKG_VERSION"))?;
