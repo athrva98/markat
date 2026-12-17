@@ -1931,6 +1931,8 @@ mod python_api {
                         None,
                         None,
                         None,
+                        None,
+                        None,
                     )
                     .unwrap();
                 let empty_attrs = PyTuple::empty(py);
@@ -1947,6 +1949,8 @@ mod python_api {
                         None,
                         None,
                         None,
+                        None,
+                        None,
                     )
                     .unwrap();
                 let n2 = eg
@@ -1957,6 +1961,8 @@ mod python_api {
                         Some(shape_x.as_any()),
                         Some("torch.float32".to_string()),
                         false,
+                        None,
+                        None,
                         None,
                         None,
                         None,
@@ -2024,6 +2030,8 @@ mod python_api {
                         Some(sym_shape.as_any()),
                         Some("torch.float32".to_string()),
                         false,
+                        None,
+                        None,
                         None,
                         None,
                         None,
