@@ -1893,10 +1893,13 @@ MANIFESTS: dict[str, Manifest] = {
     "arch49_mipnerf_ipe": _manifest(
         "arch49_mipnerf_ipe",
         "optimization_targets",
-        rule_multiset={"cleanup:identity_and_cse": 1},
+        rule_multiset={
+            "cleanup:identity_and_cse": 1,
+            "horizontal_fusion:vectorize_sinusoidal_pe": 1,
+        },
         egraph_rule_multiset={},
-        node_delta=-1,
-        flops_delta=-24.0,
+        node_delta=0,
+        flops_delta=48.0,
         param_byte_delta=0.0,
     ),
     "arch50_dust3r_siamese": _manifest(
@@ -2352,9 +2355,12 @@ MANIFESTS: dict[str, Manifest] = {
     "arch83_nerf_density_color": _manifest(
         "arch83_nerf_density_color",
         "optimization_targets",
-        rule_multiset={"horizontal_fusion:sibling_linear_fusion": 1},
+        rule_multiset={
+            "horizontal_fusion:sibling_linear_fusion": 1,
+            "horizontal_fusion:vectorize_sinusoidal_pe": 1,
+        },
         egraph_rule_multiset={},
-        node_delta=2,
+        node_delta=4,
         flops_delta=0.0,
         param_byte_delta=0.0,
     ),
