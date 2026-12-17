@@ -33,7 +33,12 @@ from markat.frontend.metadata import propagate_metadata, propagate_region_metada
 from markat.ir import canonicalize_graph
 from markat.ir.canonicalize import canonicalize_has_candidates
 from markat.ir.op_index import OpTypeIndex
-from markat.ir.regions import transform_regions, unroll_scan_regions
+from markat.ir.regions import (
+    collect_lifted_region_constants,
+    prune_unused_region_operands,
+    transform_regions,
+    unroll_scan_regions,
+)
 from markat.passes.block_templates import (
     HierarchicalStats,
     run_hierarchical_egraph_simplification,
@@ -217,6 +222,7 @@ class MarkatSimplifier:
         sub_gm: fx.GraphModule,
         skip_rewrites: set[str] | None = None,
         allocator: RewriteKeyAllocator | None = None,
+        seed_env: dict[fx.Node, Any] | None = None,
     ) -> list[RewriteEvent]:
         """Run the safe algebraic subset on a nested ``cond``/``scan``/``loop`` program.
 
@@ -249,8 +255,11 @@ class MarkatSimplifier:
             # counts one scan for the whole region transform), so the gate
             # snapshot is built locally here; the predicate's proof (see
             # passes.folding) makes skipping the folder a no-op.
-            if fold_constants_has_candidates(OpTypeIndex.from_graph(sub_gm)):
-                events.extend(fold_constants(sub_gm, skip_rewrites=skip_rewrites))
+            seed_nodes = set(seed_env) if seed_env else None
+            if fold_constants_has_candidates(OpTypeIndex.from_graph(sub_gm), seed_nodes=seed_nodes):
+                events.extend(
+                    fold_constants(sub_gm, skip_rewrites=skip_rewrites, seed_env=seed_env)
+                )
         if self.config.algebraic.enable_affine_folding:
             events.extend(fold_affine_norms(sub_gm, skip_rewrites=skip_rewrites))
         record_rewrites_from_events(sub_gm, events)
@@ -484,10 +493,15 @@ class MarkatSimplifier:
             # Nested higher-order programs are simplified before the top-level
             # algebraic passes. The region transform never rewrites the outer
             # op's operands, so captured tensors remain explicit arguments.
+            lifted_envs = collect_lifted_region_constants(gm)
+
             def _region_transform(sub_gm: fx.GraphModule) -> list[RewriteEvent]:
                 _scan("algebraic", sub_gm)
                 return self._simplify_region(
-                    sub_gm, skip_rewrites=skip_rewrites, allocator=allocator
+                    sub_gm,
+                    skip_rewrites=skip_rewrites,
+                    allocator=allocator,
+                    seed_env=lifted_envs.get(id(sub_gm)),
                 )
 
             template_stats = HierarchicalStats()
@@ -497,6 +511,9 @@ class MarkatSimplifier:
             algebraic_batches: list[list[RewriteEvent]] = []
             _scan("algebraic", gm)
             algebraic_batches.append(transform_regions(gm, _region_transform, recursive=True))
+            algebraic_batches.append(
+                prune_unused_region_operands(gm, skip_rewrites=skip_rewrites)
+            )
             _scan("algebraic", gm)
             algebraic_batches.append(
                 eliminate_identities_and_cse(
