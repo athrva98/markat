@@ -74,6 +74,8 @@ from markat.egraph.pass_runner import (
     _batch_norm_spelling,
     _cleanup_unused_submodules_and_buffers,
     _conv_spelling,
+    _conv3d_spelling,
+    _conv_transpose2d_spelling,
     _is_whole_block_node,
     _layer_norm_spelling,
     _sdpa_spelling,
@@ -1058,6 +1060,30 @@ def _build_recipe(
                 _ref_key(build(rm_node)) if rm_node is not None else None,
                 _ref_key(build(rv_node)) if rv_node is not None else None,
                 bn_attrs,
+            )
+        if descriptor.name == "conv3d_functional":
+            spelling_c3 = _conv3d_spelling(value)
+            if spelling_c3 is None:
+                return None
+            x_node, w_node, b_node, c3_attrs = spelling_c3
+            return (
+                "conv3d",
+                _ref_key(build(x_node)),
+                _ref_key(build(w_node)),
+                _ref_key(build(b_node)) if b_node is not None else None,
+                c3_attrs,
+            )
+        if descriptor.name == "conv_transpose2d_functional":
+            spelling_tc = _conv_transpose2d_spelling(value)
+            if spelling_tc is None:
+                return None
+            x_node, w_node, b_node, tc_attrs = spelling_tc
+            return (
+                "conv_transpose2d",
+                _ref_key(build(x_node)),
+                _ref_key(build(w_node)),
+                _ref_key(build(b_node)) if b_node is not None else None,
+                tc_attrs,
             )
         spelling = _layer_norm_spelling(value)
         if spelling is None:

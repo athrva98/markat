@@ -899,10 +899,28 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
         liftable=False,
     ),
     OpDescriptor(
+        name="conv3d_functional",
+        function_targets=_resolved_targets(
+            F.conv3d,
+            aten=(("conv3d", "default"),),
+        ),
+        arity=(2, 7),
+        batch_equivariant=True,
+    ),
+    OpDescriptor(
         name="conv_transpose2d",
         module_targets=(nn.ConvTranspose2d,),
         batch_equivariant=True,
         liftable=False,
+    ),
+    OpDescriptor(
+        name="conv_transpose2d_functional",
+        function_targets=_resolved_targets(
+            F.conv_transpose2d,
+            aten=(("conv_transpose2d", "input"),),
+        ),
+        arity=(2, 8),
+        batch_equivariant=True,
     ),
     OpDescriptor(
         name="layer_norm",

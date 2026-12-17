@@ -752,6 +752,123 @@ fn price_one(node: &CostNode, classes: &[CostClass], ctx: &CostContext) -> Resul
                 mem_bytes = total as f64 * dt;
             }
         }
+        "conv3d" => {
+            let values = first_ints(&node.attrs, 10)?;
+            let in_s = shape_at(0)?.clone();
+            let weight_s = shape_at(1)?.clone();
+            if in_s.len() != 5 || weight_s.len() != 5 {
+                flops = 0.0;
+                mem_bytes = 0.0;
+            } else {
+                let (sd, sh, sw, pd, ph, pw, dd, dh, dw, groups) = (
+                    i128::from(values[0]),
+                    i128::from(values[1]),
+                    i128::from(values[2]),
+                    i128::from(values[3]),
+                    i128::from(values[4]),
+                    i128::from(values[5]),
+                    i128::from(values[6]),
+                    i128::from(values[7]),
+                    i128::from(values[8]),
+                    i128::from(values[9]),
+                );
+                if sd == 0 || sh == 0 || sw == 0 {
+                    return Err("conv3d stride is zero".to_string());
+                }
+                let (batch, channels) = (i128::from(in_s[0]), i128::from(in_s[1]));
+                let (out_channels, kd, kh, kw) = (
+                    i128::from(weight_s[0]),
+                    i128::from(weight_s[2]),
+                    i128::from(weight_s[3]),
+                    i128::from(weight_s[4]),
+                );
+                let out_d =
+                    (floor_div(i128::from(in_s[2]) + 2 * pd - dd * (kd - 1) - 1, sd) + 1).max(0);
+                let out_h =
+                    (floor_div(i128::from(in_s[3]) + 2 * ph - dh * (kh - 1) - 1, sh) + 1).max(0);
+                let out_w =
+                    (floor_div(i128::from(in_s[4]) + 2 * pw - dw * (kw - 1) - 1, sw) + 1).max(0);
+                let grouped_channels = channels / groups.max(1);
+                flops = checked_product(&[
+                    2,
+                    batch,
+                    out_channels,
+                    out_d,
+                    out_h,
+                    out_w,
+                    grouped_channels,
+                    kd,
+                    kh,
+                    kw,
+                ])? as f64;
+                let out_s: Vec<i64> = vec![
+                    in_s[0],
+                    weight_s[0],
+                    i64::try_from(out_d).map_err(|_| "conv3d output overflow".to_string())?,
+                    i64::try_from(out_h).map_err(|_| "conv3d output overflow".to_string())?,
+                    i64::try_from(out_w).map_err(|_| "conv3d output overflow".to_string())?,
+                ];
+                let total = sum_numel(&arg_shapes)?
+                    .checked_add(numel(&out_s)?)
+                    .ok_or_else(|| "conv3d traffic overflow".to_string())?;
+                mem_bytes = total as f64 * dt;
+            }
+        }
+        "conv_transpose2d" => {
+            let values = first_ints(&node.attrs, 9)?;
+            let in_s = shape_at(0)?.clone();
+            let weight_s = shape_at(1)?.clone();
+            if in_s.len() != 4 || weight_s.len() != 4 {
+                flops = 0.0;
+                mem_bytes = 0.0;
+            } else {
+                let (sh, sw, ph, pw, oph, opw, groups, dh, dw) = (
+                    i128::from(values[0]),
+                    i128::from(values[1]),
+                    i128::from(values[2]),
+                    i128::from(values[3]),
+                    i128::from(values[4]),
+                    i128::from(values[5]),
+                    i128::from(values[6]),
+                    i128::from(values[7]),
+                    i128::from(values[8]),
+                );
+                if sh <= 0 || sw <= 0 {
+                    return Err("conv_transpose2d stride is non-positive".to_string());
+                }
+                let (batch, channels) = (i128::from(in_s[0]), i128::from(in_s[1]));
+                let out_channels = i128::from(weight_s[1]) * groups.max(1);
+                let (kh, kw) = (i128::from(weight_s[2]), i128::from(weight_s[3]));
+                let out_h =
+                    ((i128::from(in_s[2]) - 1) * sh - 2 * ph + dh * (kh - 1) + oph + 1).max(0);
+                let out_w =
+                    ((i128::from(in_s[3]) - 1) * sw - 2 * pw + dw * (kw - 1) + opw + 1).max(0);
+                let grouped_channels = channels / groups.max(1);
+                flops = checked_product(&[
+                    2,
+                    batch,
+                    out_channels,
+                    out_h,
+                    out_w,
+                    grouped_channels,
+                    kh,
+                    kw,
+                ])? as f64;
+                let out_s: Vec<i64> = vec![
+                    in_s[0],
+                    i64::try_from(out_channels)
+                        .map_err(|_| "conv_transpose2d output overflow".to_string())?,
+                    i64::try_from(out_h)
+                        .map_err(|_| "conv_transpose2d output overflow".to_string())?,
+                    i64::try_from(out_w)
+                        .map_err(|_| "conv_transpose2d output overflow".to_string())?,
+                ];
+                let total = sum_numel(&arg_shapes)?
+                    .checked_add(numel(&out_s)?)
+                    .ok_or_else(|| "conv_transpose2d traffic overflow".to_string())?;
+                mem_bytes = total as f64 * dt;
+            }
+        }
         "conv2d" => {
             let values = first_ints(&node.attrs, 7)?;
             let in_s = shape_at(0)?.clone();
@@ -1365,6 +1482,70 @@ mod tests {
             price_nodes(std::slice::from_ref(&c1_bad), &c1_classes, &context).unwrap(),
             vec![tie]
         );
+        // conv_transpose2d: in (2, 3, 8, 8), w (3, 16, 3, 3), stride=(1,1), pad=(0,0), out_pad=(0,0), groups=1, dil=(1,1) => out=(2,16,10,10)
+        let tc_classes = vec![
+            class(ints(&[2, 3, 8, 8]), Some("torch.float32"), false),
+            class(ints(&[3, 16, 3, 3]), Some("torch.float32"), true),
+        ];
+        let tconv = node(
+            "conv_transpose2d",
+            &[0, 1],
+            vec![
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(0),
+                Attr::Int(0),
+                Attr::Int(0),
+                Attr::Int(0),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+            ],
+        );
+        let tconv_flops = 2.0 * 2.0 * 16.0 * 10.0 * 10.0 * 3.0 * 3.0 * 3.0;
+        let tconv_mem = (384.0 + 432.0 + 3200.0) * 4.0;
+        assert_eq!(
+            price_nodes(std::slice::from_ref(&tconv), &tc_classes, &context).unwrap(),
+            vec![(tconv_flops + tconv_mem) * 1e-9 + tie]
+        );
+        let tconv_bad = node("conv_transpose2d", &[7, 7], vec![Attr::Int(1); 9]);
+        assert_eq!(
+            price_nodes(std::slice::from_ref(&tconv_bad), &classes, &context).unwrap(),
+            vec![tie]
+        );
+        // conv3d: in (1, 2, 4, 4, 4), w (4, 2, 3, 3, 3), stride=1, pad=1, dil=1, groups=1 => out=(1,4,4,4,4)
+        let c3_classes = vec![
+            class(ints(&[1, 2, 4, 4, 4]), Some("torch.float32"), false),
+            class(ints(&[4, 2, 3, 3, 3]), Some("torch.float32"), true),
+            class(ints(&[4]), Some("torch.float32"), false),
+        ];
+        let c3 = node(
+            "conv3d",
+            &[0, 1],
+            vec![
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+            ],
+        );
+        let c3_flops = 2.0 * 1.0 * 4.0 * 4.0 * 4.0 * 4.0 * 2.0 * 3.0 * 3.0 * 3.0;
+        let c3_mem = (128.0 + 216.0 + 256.0) * 4.0;
+        assert_eq!(
+            price_nodes(std::slice::from_ref(&c3), &c3_classes, &context).unwrap(),
+            vec![(c3_flops + c3_mem) * 1e-9 + tie]
+        );
+        let c3_bad = node("conv3d", &[2, 2], vec![Attr::Int(1); 10]);
+        assert_eq!(
+            price_nodes(std::slice::from_ref(&c3_bad), &c3_classes, &context).unwrap(),
+            vec![tie]
+        );
     }
 
     #[test]
@@ -1497,6 +1678,7 @@ mod tests {
             class(ints(&[2, 3, 8, 8]), Some("torch.float32"), false),
             class(ints(&[16, 3, 3, 3]), Some("torch.float32"), false),
             class(ints(&[2, 3, 8]), Some("torch.float32"), false),
+            class(ints(&[1, 2, 4, 4, 4]), Some("torch.float32"), false),
         ];
         let stride_zero = vec![
             Attr::Int(0),
@@ -1523,6 +1705,8 @@ mod tests {
                 vec![Attr::Int(0), Attr::Int(0), Attr::Int(1), Attr::Int(1)],
             ),
             node("conv2d", &[2, 3], stride_zero),
+            node("conv3d", &[5, 5], vec![Attr::Int(0); 10]),
+            node("conv_transpose2d", &[2, 3], vec![Attr::Int(0); 9]),
             node("sdpa", &[0, 0], vec![]),
         ];
         for case in &declined {
