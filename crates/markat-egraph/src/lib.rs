@@ -1166,11 +1166,8 @@ mod python_api {
     /// `bindings` holds `(name, value)` symbol pairs. Any input the native
     /// pricing declines raises `ValueError` with the
     /// [`PRICING_FALLBACK_PREFIX`] so the bridge re-prices in Python.
-    #[pyfunction]
-    #[pyo3(signature = (classes, nodes, bindings, work_scale, op_tiebreak, const_op_cost, epilogue_producers=None, epilogue_consumers=None, epilogue_rebate_copies=None, reformat_producers=None, reformat_consumers=None, reformat_edge_copies=None))]
     #[allow(clippy::too_many_arguments)]
-    fn price_enodes(
-        py: Python<'_>,
+    fn decode_cost_inputs(
         classes: &Bound<'_, PyAny>,
         nodes: &Bound<'_, PyAny>,
         bindings: &Bound<'_, PyAny>,
@@ -1183,7 +1180,7 @@ mod python_api {
         reformat_producers: Option<Vec<String>>,
         reformat_consumers: Option<Vec<String>>,
         reformat_edge_copies: Option<f64>,
-    ) -> PyResult<Vec<f64>> {
+    ) -> PyResult<(Vec<CostClass>, Vec<CostNode>, CostContext)> {
         let mut decoded_classes = Vec::new();
         for item in classes.try_iter()? {
             decoded_classes.push(cost_class_from_python(&item?)?);
@@ -1212,11 +1209,102 @@ mod python_api {
                 reformat_consumers.unwrap_or_default(),
                 reformat_edge_copies.unwrap_or(0.0),
             );
+        Ok((decoded_classes, decoded_nodes, context))
+    }
+
+    #[pyfunction]
+    #[pyo3(signature = (classes, nodes, bindings, work_scale, op_tiebreak, const_op_cost, epilogue_producers=None, epilogue_consumers=None, epilogue_rebate_copies=None, reformat_producers=None, reformat_consumers=None, reformat_edge_copies=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn price_enodes(
+        py: Python<'_>,
+        classes: &Bound<'_, PyAny>,
+        nodes: &Bound<'_, PyAny>,
+        bindings: &Bound<'_, PyAny>,
+        work_scale: f64,
+        op_tiebreak: f64,
+        const_op_cost: f64,
+        epilogue_producers: Option<Vec<String>>,
+        epilogue_consumers: Option<Vec<String>>,
+        epilogue_rebate_copies: Option<f64>,
+        reformat_producers: Option<Vec<String>>,
+        reformat_consumers: Option<Vec<String>>,
+        reformat_edge_copies: Option<f64>,
+    ) -> PyResult<Vec<f64>> {
+        let (decoded_classes, decoded_nodes, context) = decode_cost_inputs(
+            classes,
+            nodes,
+            bindings,
+            work_scale,
+            op_tiebreak,
+            const_op_cost,
+            epilogue_producers,
+            epilogue_consumers,
+            epilogue_rebate_copies,
+            reformat_producers,
+            reformat_consumers,
+            reformat_edge_copies,
+        )?;
         // Pricing never calls back into Python, so release the GIL.
         let priced = py.allow_threads(move || {
             crate::cost::price_nodes(&decoded_nodes, &decoded_classes, &context)
         });
         priced.map_err(|reason| PyValueError::new_err(format!("{PRICING_FALLBACK_PREFIX}{reason}")))
+    }
+
+    /// 5-axis Python cost vector tuple (MKT-1807).
+    type PyCostVec = (f64, f64, f64, f64, f64);
+
+    /// Price candidate e-nodes onto 5-axis CostVec tuples (MKT-1807).
+    #[pyfunction]
+    #[pyo3(signature = (classes, nodes, bindings, work_scale, op_tiebreak, const_op_cost, epilogue_producers=None, epilogue_consumers=None, epilogue_rebate_copies=None, reformat_producers=None, reformat_consumers=None, reformat_edge_copies=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn price_enodes_vec(
+        py: Python<'_>,
+        classes: &Bound<'_, PyAny>,
+        nodes: &Bound<'_, PyAny>,
+        bindings: &Bound<'_, PyAny>,
+        work_scale: f64,
+        op_tiebreak: f64,
+        const_op_cost: f64,
+        epilogue_producers: Option<Vec<String>>,
+        epilogue_consumers: Option<Vec<String>>,
+        epilogue_rebate_copies: Option<f64>,
+        reformat_producers: Option<Vec<String>>,
+        reformat_consumers: Option<Vec<String>>,
+        reformat_edge_copies: Option<f64>,
+    ) -> PyResult<Vec<PyCostVec>> {
+        let (decoded_classes, decoded_nodes, context) = decode_cost_inputs(
+            classes,
+            nodes,
+            bindings,
+            work_scale,
+            op_tiebreak,
+            const_op_cost,
+            epilogue_producers,
+            epilogue_consumers,
+            epilogue_rebate_copies,
+            reformat_producers,
+            reformat_consumers,
+            reformat_edge_copies,
+        )?;
+        let priced = py.allow_threads(move || {
+            crate::cost::price_nodes_vec(&decoded_nodes, &decoded_classes, &context)
+        });
+        priced
+            .map(|vecs| {
+                vecs.into_iter()
+                    .map(|v| {
+                        (
+                            v.flops,
+                            v.mem_bytes,
+                            v.op_launches,
+                            v.layout_copies,
+                            v.peak_live_bytes,
+                        )
+                    })
+                    .collect()
+            })
+            .map_err(|reason| PyValueError::new_err(format!("{PRICING_FALLBACK_PREFIX}{reason}")))
     }
 
     /// Python extension module entry point.
@@ -1226,6 +1314,7 @@ mod python_api {
         module.add_function(wrap_pyfunction!(extract_dag, module)?)?;
         module.add_function(wrap_pyfunction!(extract_dag_bounded, module)?)?;
         module.add_function(wrap_pyfunction!(price_enodes, module)?)?;
+        module.add_function(wrap_pyfunction!(price_enodes_vec, module)?)?;
         module.add("__version__", env!("CARGO_PKG_VERSION"))?;
         Ok(())
     }
@@ -1957,6 +2046,8 @@ mod python_api {
                         None,
                         None,
                         None,
+                        None,
+                        0,
                     )
                     .unwrap();
                 let empty_attrs = PyTuple::empty(py);
@@ -1975,6 +2066,8 @@ mod python_api {
                         None,
                         None,
                         None,
+                        None,
+                        0,
                     )
                     .unwrap();
                 let n2 = eg
@@ -1992,6 +2085,8 @@ mod python_api {
                         None,
                         None,
                         None,
+                        None,
+                        0,
                     )
                     .unwrap();
                 eg.saturate(py, vec!["double_neg".to_string()], 4, 1000);
@@ -2061,6 +2156,8 @@ mod python_api {
                         None,
                         None,
                         None,
+                        None,
+                        0,
                     )
                     .unwrap();
                 let declined = eg
