@@ -10,7 +10,7 @@
 //! instead of raised, and symbolic dims/attrs are identified by their textual
 //! form, so distinct symbols that print identically collapse.
 
-use crate::egraph::{dim_to_attr, Attr, ClassMeta, Dim, EGraph, ENode};
+use crate::egraph::{derived_interval, dim_to_attr, Attr, ClassMeta, Dim, EGraph, ENode};
 use crate::ematching::{subst_get, Pattern, Subst};
 use crate::fastmap::FastSet;
 use crate::slots::{concrete_shape, symbolic_shape, Layout, SymDim};
@@ -383,6 +383,185 @@ fn sub_self_preserves_dtype(eg: &mut EGraph, cid: usize, x: usize) -> bool {
         result_tag.as_str(),
         "float16" | "bfloat16" | "float32" | "float64"
     ) && result_tag == x_tag
+}
+
+/// Unit roundoff (half-ULP at 1.0) for a floating dtype tag (MKT-1504).
+fn float_unit_roundoff(tag: &str) -> f64 {
+    match tag {
+        "float16" => 2.0_f64.powi(-11),
+        "bfloat16" => 2.0_f64.powi(-8),
+        "float32" => 2.0_f64.powi(-24),
+        "float64" => 2.0_f64.powi(-53),
+        "float8_e4m3fn" => 2.0_f64.powi(-4),
+        "float8_e5m2" => 2.0_f64.powi(-3),
+        _ => 2.0_f64.powi(-53),
+    }
+}
+
+fn interval_has_nan(iv: (f64, f64)) -> bool {
+    iv.0.is_nan() || iv.1.is_nan()
+}
+
+fn interval_is_finite_valid(iv: (f64, f64)) -> bool {
+    iv.0.is_finite() && iv.1.is_finite() && iv.0 <= iv.1
+}
+
+fn interval_max_abs(iv: (f64, f64)) -> f64 {
+    iv.0.abs().max(iv.1.abs())
+}
+
+fn interval_min_nonzero_abs(iv: (f64, f64)) -> Option<f64> {
+    if iv.0 > 0.0 {
+        Some(iv.0)
+    } else if iv.1 < 0.0 {
+        Some(-iv.1)
+    } else {
+        None
+    }
+}
+
+fn dim_to_contraction_k(dim: &Dim) -> usize {
+    match dim {
+        Dim::Int(v) if *v >= 0 => *v as usize,
+        _ => 1,
+    }
+}
+
+fn interval_add(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    (a.0 + b.0, a.1 + b.1)
+}
+
+fn interval_mul(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    let products = [a.0 * b.0, a.0 * b.1, a.1 * b.0, a.1 * b.1];
+    let lo = products.iter().copied().fold(f64::INFINITY, f64::min);
+    let hi = products.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    (lo, hi)
+}
+
+fn interval_matmul(a: (f64, f64), b: (f64, f64), k: usize) -> (f64, f64) {
+    let prod = interval_mul(a, b);
+    let scale = k as f64;
+    (scale * prod.0, scale * prod.1)
+}
+
+/// Interval-lattice FP reassociation safety guard (MKT-1504).
+///
+/// When no operand carries an explicit `interval`, returns `Ok(())` so
+/// legacy `const_bounds` / `scalar_val` guards govern. When any operand
+/// carries a measured `interval`, all three operands must resolve to finite
+/// valid intervals and every intermediate/final stage must be free of
+/// overflow, subnormal underflow (for `mul`), and catastrophic cancellation
+/// (for `add` and `matmul`). Mirrors `check_fp_reassoc` in `core.py`.
+pub fn interval_reassoc_check(
+    op: &str,
+    metas: [&ClassMeta; 3],
+    tag: &str,
+    k1: usize,
+    k2: usize,
+) -> Result<(), &'static str> {
+    if metas.iter().all(|m| m.interval.is_none()) {
+        return Ok(());
+    }
+    let mut resolved = [(0.0_f64, 0.0_f64); 3];
+    for (idx, m) in metas.iter().enumerate() {
+        let Some(iv) = derived_interval(m) else {
+            return Err("unbounded: missing interval bound");
+        };
+        if interval_has_nan(iv) {
+            return Err("nonfinite: operand interval contains NaN");
+        }
+        if !interval_is_finite_valid(iv) {
+            return Err("unbounded: operand interval is infinite or inverted");
+        }
+        resolved[idx] = iv;
+    }
+    let [ia, ib, ic] = resolved;
+    let extremes = float_extremes(tag);
+    let max_finite = extremes.map_or(f64::MAX, |e| e.0);
+    let min_normal = extremes.map(|e| e.2);
+    let unit_roundoff = float_unit_roundoff(tag);
+
+    if resolved.iter().any(|&iv| interval_max_abs(iv) > max_finite) {
+        return Err("overflow: operand interval exceeds dtype max");
+    }
+
+    match op {
+        "add" => {
+            let ab = interval_add(ia, ib);
+            let bc = interval_add(ib, ic);
+            let abc_l = interval_add(ab, ic);
+            let abc_r = interval_add(ia, bc);
+            for stage in [ab, bc, abc_l, abc_r] {
+                if !interval_is_finite_valid(stage) || interval_max_abs(stage) > max_finite {
+                    return Err("overflow: addition intermediate or result exceeds dtype max");
+                }
+            }
+            let all_nonneg = resolved.iter().all(|iv| iv.0 >= 0.0);
+            let all_nonpos = resolved.iter().all(|iv| iv.1 <= 0.0);
+            if !(all_nonneg || all_nonpos) {
+                let sum_mag = interval_max_abs(ia) + interval_max_abs(ib) + interval_max_abs(ic);
+                let err_bound = 2.0 * unit_roundoff * sum_mag;
+                let res_mag = interval_max_abs(abc_l).max(interval_max_abs(abc_r));
+                if (res_mag > 0.0 && err_bound / res_mag > 0.05)
+                    || (res_mag == 0.0 && err_bound > 0.05)
+                {
+                    return Err("cancellation: opposing-sign addition exceeds precision margin");
+                }
+            }
+            Ok(())
+        }
+        "mul" => {
+            let ab = interval_mul(ia, ib);
+            let bc = interval_mul(ib, ic);
+            let abc_l = interval_mul(ab, ic);
+            let abc_r = interval_mul(ia, bc);
+            for stage in [ab, bc, abc_l, abc_r] {
+                if !interval_is_finite_valid(stage) || interval_max_abs(stage) > max_finite {
+                    return Err(
+                        "overflow: multiplication intermediate or result exceeds dtype max",
+                    );
+                }
+                if let Some(min_n) = min_normal {
+                    if let Some(min_nz) = interval_min_nonzero_abs(stage) {
+                        if min_nz < min_n {
+                            return Err(
+                                "underflow: multiplication intermediate or result enters subnormal range",
+                            );
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+        "matmul" => {
+            let ab = interval_matmul(ia, ib, k1);
+            let bc = interval_matmul(ib, ic, k2);
+            let abc_l = interval_matmul(ab, ic, k2);
+            let abc_r = interval_matmul(ia, bc, k1);
+            for stage in [ab, bc, abc_l, abc_r] {
+                if !interval_is_finite_valid(stage) || interval_max_abs(stage) > max_finite {
+                    return Err("overflow: matmul intermediate or result exceeds dtype max");
+                }
+            }
+            let all_nonneg = resolved.iter().all(|iv| iv.0 >= 0.0);
+            let all_nonpos = resolved.iter().all(|iv| iv.1 <= 0.0);
+            if !(all_nonneg || all_nonpos) {
+                let sum_mag = (k1.max(1) * k2.max(1)) as f64
+                    * interval_max_abs(ia)
+                    * interval_max_abs(ib)
+                    * interval_max_abs(ic);
+                let err_bound = (k1.max(1) + k2.max(1)) as f64 * unit_roundoff * sum_mag;
+                let res_mag = interval_max_abs(abc_l).max(interval_max_abs(abc_r));
+                if (res_mag > 0.0 && err_bound / res_mag > 0.05)
+                    || (res_mag == 0.0 && err_bound > 0.05)
+                {
+                    return Err("cancellation: opposing-sign matmul exceeds precision margin");
+                }
+            }
+            Ok(())
+        }
+        _ => Err("unsupported op for FP reassociation guard"),
+    }
 }
 
 /// Finite range of the floating dtypes a precomputed constant combination is
@@ -1196,6 +1375,7 @@ pub fn canonical_slot_class(eg: &mut EGraph, base: usize, layout: &Layout) -> Op
         // A layout preserves the element multiset (MKT-1331). Mirrors
         // `canonical_slot_class` in `rules.py`.
         const_bounds: base_meta.const_bounds,
+        interval: None,
     };
     if let Some(permutation) = layout.permutation() {
         return Some(eg.add(
@@ -1315,6 +1495,7 @@ fn apply_layout_pushdown(
                 is_const: main_meta.is_const,
                 scalar_val: None,
                 const_bounds: None,
+                interval: None,
             };
             return Some(eg.add(ENode::new(ew_op, vec![moved_cid], Vec::new()), Some(meta)));
         }
@@ -1342,6 +1523,7 @@ fn apply_layout_pushdown(
             is_const: main_meta.is_const && other_meta.is_const,
             scalar_val: None,
             const_bounds: None,
+            interval: None,
         };
         return Some(eg.add(ENode::new(ew_op, args, Vec::new()), Some(meta)));
     }
@@ -1380,6 +1562,7 @@ fn compose_layout_over(
             is_const: operand_meta.is_const,
             scalar_val: None,
             const_bounds: None,
+            interval: None,
             conflict: None,
         },
     )
@@ -2045,6 +2228,7 @@ fn layout_matmul_node(
         is_const: operand_meta.is_const,
         scalar_val: None,
         const_bounds: None,
+        interval: None,
     };
     if layout_op == "transpose" {
         add_node_attrs(
@@ -2208,8 +2392,20 @@ fn matmul_layout_assoc(
     let (mx, my, mz) = (meta(eg, x), meta(eg, y), meta(eg, z));
     let cid_meta = meta(eg, cid);
     if right {
+        let tag = const_float_tag(&cid_meta.dtype, &mx.dtype);
+        if interval_reassoc_check(
+            "matmul",
+            [&my, &mx, &mz],
+            &tag,
+            sx[rank - 1].max(0) as usize,
+            sx[rank - 2].max(0) as usize,
+        )
+        .is_err()
+        {
+            return None;
+        }
         let bounds = matmul_const_bounds(&mx, &mz, &Dim::Int(sx[rank - 2]));
-        if matmul_intermediate_refused(bounds, &const_float_tag(&cid_meta.dtype, &mx.dtype)) {
+        if matmul_intermediate_refused(bounds, &tag) {
             return None;
         }
         let lx = layout_matmul_node(
@@ -2231,6 +2427,7 @@ fn matmul_layout_assoc(
                 is_const: mx.is_const && mz.is_const,
                 scalar_val: None,
                 const_bounds: bounds,
+                interval: None,
             },
         );
         let ly = layout_matmul_node(
@@ -2243,8 +2440,20 @@ fn matmul_layout_assoc(
         );
         Some(add_node(eg, "matmul", vec![ly, inner], cid_meta))
     } else {
+        let tag = const_float_tag(&cid_meta.dtype, &mx.dtype);
+        if interval_reassoc_check(
+            "matmul",
+            [&mx, &mz, &my],
+            &tag,
+            sx[rank - 1].max(0) as usize,
+            sy[rank - 1].max(0) as usize,
+        )
+        .is_err()
+        {
+            return None;
+        }
         let bounds = matmul_const_bounds(&mx, &mz, &Dim::Int(sx[rank - 1]));
-        if matmul_intermediate_refused(bounds, &const_float_tag(&cid_meta.dtype, &mx.dtype)) {
+        if matmul_intermediate_refused(bounds, &tag) {
             return None;
         }
         let lz = layout_matmul_node(
@@ -2266,6 +2475,7 @@ fn matmul_layout_assoc(
                 is_const: mx.is_const && mz.is_const,
                 scalar_val: None,
                 const_bounds: bounds,
+                interval: None,
             },
         );
         let ly = layout_matmul_node(
@@ -2363,6 +2573,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     is_const: true,
                     scalar_val: Some(0.0),
                     const_bounds: None,
+                    interval: None,
                 };
                 Some(eg.add(
                     ENode::new("scalar", Vec::new(), vec![Attr::float(0.0)]),
@@ -2398,6 +2609,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
         "expand_identity" => expand_identity(eg, cid, x),
         "mul_const_assoc" => {
             let (y, z) = (y?, z?);
+            let mx = meta(eg, x);
             let my = meta(eg, y);
             let mz = meta(eg, z);
             let cid_meta = meta(eg, cid);
@@ -2408,9 +2620,12 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
             if comb_shape.is_none() && (my.shape.is_some() || mz.shape.is_some()) {
                 return None;
             }
+            let tag = const_float_tag(&cid_meta.dtype, &my.dtype);
+            if interval_reassoc_check("mul", [&mx, &my, &mz], &tag, 1, 1).is_err() {
+                return None;
+            }
             let mut comb_bounds = None;
             if let (Some(first), Some(second)) = (my.scalar_val, mz.scalar_val) {
-                let tag = const_float_tag(&cid_meta.dtype, &my.dtype);
                 if mul_const_refused(first, second, &tag) {
                     return None;
                 }
@@ -2418,12 +2633,19 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                 // Tensor-constant path (MKT-1331): refuse on unknown bounds
                 // or a possible overflow/subnormal broadcast product.
                 let bounds = tensor_bounds_or_none(&my, &mz)?;
-                let tag = const_float_tag(&cid_meta.dtype, &my.dtype);
                 if mul_tensor_const_refused(&my, &mz, bounds, &tag) {
                     return None;
                 }
                 comb_bounds = Some(product_const_bounds(bounds.0, bounds.1));
             }
+            let comb_interval = if my.interval.is_some() || mz.interval.is_some() {
+                match (derived_interval(&my), derived_interval(&mz)) {
+                    (Some(iy), Some(iz)) => Some(interval_mul(iy, iz)),
+                    _ => None,
+                }
+            } else {
+                None
+            };
             let comb_val = match (my.scalar_val, mz.scalar_val) {
                 (Some(a), Some(b)) => Some(a * b),
                 _ => None,
@@ -2439,6 +2661,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     is_const: true,
                     scalar_val: comb_val,
                     const_bounds: comb_bounds,
+                    interval: comb_interval,
                 },
             );
             Some(add_node(eg, "mul", vec![x, yz], cid_meta))
@@ -2477,6 +2700,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     is_const: true,
                     scalar_val: Some(1.0),
                     const_bounds: None,
+                    interval: None,
                 }),
             );
             let inv_val = my.scalar_val.map(|value| 1.0 / value);
@@ -2491,6 +2715,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     is_const: true,
                     scalar_val: inv_val,
                     const_bounds: recip_bounds,
+                    interval: None,
                 },
             );
             Some(add_node(eg, "mul", vec![x, recip], cid_meta))
@@ -2531,6 +2756,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                         is_const: true,
                         scalar_val: None,
                         const_bounds: scaled_bounds,
+                        interval: None,
                     },
                 );
                 return Some(add_node(eg, "matmul", vec![x, sw], cid_meta));
@@ -2549,6 +2775,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                             is_const: true,
                             scalar_val: None,
                             const_bounds: scale_bounds,
+                            interval: None,
                         },
                     );
                     let sw = add_node(
@@ -2562,6 +2789,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                             is_const: true,
                             scalar_val: None,
                             const_bounds: scaled_bounds,
+                            interval: None,
                         },
                     );
                     return Some(add_node(eg, "matmul", vec![x, sw], cid_meta));
@@ -2578,11 +2806,14 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
             let sx = mx.shape.as_ref()?;
             let (sy, sz) = (my.shape.as_ref()?, mz.shape.as_ref()?);
             if sy.len() == 2 && sz.len() == 2 && sy[1] == sz[0] {
+                let tag = const_float_tag(&cid_meta.dtype, &my.dtype);
+                let k1 = sx.last().map_or(1, dim_to_contraction_k);
+                let k2 = dim_to_contraction_k(&sy[1]);
+                if interval_reassoc_check("matmul", [&mx, &my, &mz], &tag, k1, k2).is_err() {
+                    return None;
+                }
                 let yz_bounds = matmul_const_bounds(&my, &mz, &sy[1]);
-                if matmul_intermediate_refused(
-                    yz_bounds,
-                    &const_float_tag(&cid_meta.dtype, &my.dtype),
-                ) {
+                if matmul_intermediate_refused(yz_bounds, &tag) {
                     return None;
                 }
                 let yz = add_node(
@@ -2596,6 +2827,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                         is_const: my.is_const && mz.is_const,
                         scalar_val: None,
                         const_bounds: yz_bounds,
+                        interval: None,
                     },
                 );
                 Some(add_node(eg, "matmul", vec![x, yz], cid_meta))
@@ -2624,11 +2856,14 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                 if cid_meta.shape != Some(expected) {
                     return None;
                 }
+                let tag = const_float_tag(&cid_meta.dtype, &my.dtype);
+                let k1 = dim_to_contraction_k(&sx[sx.len() - 1]);
+                let k2 = dim_to_contraction_k(&sy[sy.len() - 1]);
+                if interval_reassoc_check("matmul", [&mx, &my, &mz], &tag, k1, k2).is_err() {
+                    return None;
+                }
                 let yz_bounds = matmul_const_bounds(&my, &mz, &sy[sy.len() - 1]);
-                if matmul_intermediate_refused(
-                    yz_bounds,
-                    &const_float_tag(&cid_meta.dtype, &my.dtype),
-                ) {
+                if matmul_intermediate_refused(yz_bounds, &tag) {
                     return None;
                 }
                 let mut yz_shape = sy[..sy.len() - 2].to_vec();
@@ -2645,6 +2880,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                         is_const: my.is_const && mz.is_const,
                         scalar_val: None,
                         const_bounds: yz_bounds,
+                        interval: None,
                     },
                 );
                 Some(add_node(eg, "matmul", vec![x, yz], cid_meta))
@@ -2658,11 +2894,14 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
             let cid_meta = meta(eg, cid);
             let (sx, sy, sz) = (mx.shape.as_ref()?, my.shape.as_ref()?, mz.shape.as_ref()?);
             if sx.len() >= 2 && sy.len() == 2 && sz.len() == 2 && sx[sx.len() - 1] == sy[0] {
+                let tag = const_float_tag(&cid_meta.dtype, &mx.dtype);
+                let k1 = dim_to_contraction_k(&sx[sx.len() - 1]);
+                let k2 = dim_to_contraction_k(&sy[1]);
+                if interval_reassoc_check("matmul", [&mx, &my, &mz], &tag, k1, k2).is_err() {
+                    return None;
+                }
                 let xy_bounds = matmul_const_bounds(&mx, &my, &sx[sx.len() - 1]);
-                if matmul_intermediate_refused(
-                    xy_bounds,
-                    &const_float_tag(&cid_meta.dtype, &mx.dtype),
-                ) {
+                if matmul_intermediate_refused(xy_bounds, &tag) {
                     return None;
                 }
                 let mut xy_shape = sx[..sx.len() - 1].to_vec();
@@ -2678,6 +2917,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                         is_const: mx.is_const && my.is_const,
                         scalar_val: None,
                         const_bounds: xy_bounds,
+                        interval: None,
                     },
                 );
                 Some(add_node(eg, "matmul", vec![xy, z], cid_meta))
@@ -2704,11 +2944,14 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                 if cid_meta.shape != Some(expected) {
                     return None;
                 }
+                let tag = const_float_tag(&cid_meta.dtype, &mx.dtype);
+                let k1 = dim_to_contraction_k(&sx[sx.len() - 1]);
+                let k2 = dim_to_contraction_k(&sy[sy.len() - 1]);
+                if interval_reassoc_check("matmul", [&mx, &my, &mz], &tag, k1, k2).is_err() {
+                    return None;
+                }
                 let xy_bounds = matmul_const_bounds(&mx, &my, &sx[sx.len() - 1]);
-                if matmul_intermediate_refused(
-                    xy_bounds,
-                    &const_float_tag(&cid_meta.dtype, &mx.dtype),
-                ) {
+                if matmul_intermediate_refused(xy_bounds, &tag) {
                     return None;
                 }
                 let mut xy_shape = sx[..sx.len() - 2].to_vec();
@@ -2725,6 +2968,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                         is_const: mx.is_const && my.is_const,
                         scalar_val: None,
                         const_bounds: xy_bounds,
+                        interval: None,
                     },
                 );
                 Some(add_node(eg, "matmul", vec![xy, z], cid_meta))
@@ -2768,6 +3012,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     is_const: ma.is_const && mb.is_const,
                     scalar_val: None,
                     const_bounds: ab_bounds,
+                    interval: None,
                 },
             );
             let x_ab = add_node(
@@ -2781,6 +3026,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     is_const: false,
                     scalar_val: None,
                     const_bounds: None,
+                    interval: None,
                 },
             );
             let b1_2d = add_node_attrs(
@@ -2795,6 +3041,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     is_const: mb1.is_const,
                     scalar_val: None,
                     const_bounds: meta_const_bounds(&mb1),
+                    interval: None,
                 },
             );
             let b_prod_2d = add_node(
@@ -2808,6 +3055,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     is_const: mb1.is_const && mb.is_const,
                     scalar_val: None,
                     const_bounds: b_prod_bounds,
+                    interval: None,
                 },
             );
             let b_prod = add_node_attrs(
@@ -2822,6 +3070,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     is_const: mb1.is_const && mb.is_const,
                     scalar_val: None,
                     const_bounds: None,
+                    interval: None,
                 },
             );
             Some(add_node(eg, "add", vec![x_ab, b_prod], cid_meta))
@@ -2851,6 +3100,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                             is_const: ma.is_const && mb.is_const,
                             scalar_val: None,
                             const_bounds: None,
+                            interval: None,
                         },
                     );
                     Some(add_node(eg, "matmul", vec![x, apb], cid_meta))
@@ -2884,6 +3134,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                             is_const: ma.is_const && mb.is_const,
                             scalar_val: None,
                             const_bounds: None,
+                            interval: None,
                         },
                     );
                     let x_apb = add_node(
@@ -2897,6 +3148,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                             is_const: false,
                             scalar_val: None,
                             const_bounds: None,
+                            interval: None,
                         },
                     );
                     Some(add_node(eg, "add", vec![x_apb, w], cid_meta))
@@ -2942,6 +3194,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     is_const: ma.is_const && mb.is_const,
                     scalar_val: None,
                     const_bounds: None,
+                    interval: None,
                 },
             );
             let b_sum = add_node(
@@ -2955,6 +3208,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     is_const: mb1.is_const && mb2.is_const,
                     scalar_val: None,
                     const_bounds: None,
+                    interval: None,
                 },
             );
             let x_apb = add_node(
@@ -2968,19 +3222,24 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     is_const: false,
                     scalar_val: None,
                     const_bounds: None,
+                    interval: None,
                 },
             );
             Some(add_node(eg, "add", vec![x_apb, b_sum], cid_meta))
         }
         "add_const_assoc" => {
             let (y, z) = (y?, z?);
+            let mx = meta(eg, x);
             let my = meta(eg, y);
             let mz = meta(eg, z);
             let cid_meta = meta(eg, cid);
             if my.is_const && mz.is_const {
                 let comb_shape = infer_broadcast_shape(&my.shape, &mz.shape)?;
+                let tag = const_float_tag(&cid_meta.dtype, &my.dtype);
+                if interval_reassoc_check("add", [&mx, &my, &mz], &tag, 1, 1).is_err() {
+                    return None;
+                }
                 if let (Some(first), Some(second)) = (my.scalar_val, mz.scalar_val) {
-                    let tag = const_float_tag(&cid_meta.dtype, &my.dtype);
                     if add_const_refused(first, second, &tag) {
                         return None;
                     }
@@ -2988,11 +3247,18 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     // Tensor-constant path (MKT-1331): refuse on unknown bounds
                     // or a possible overflow broadcast sum.
                     let bounds = tensor_bounds_or_none(&my, &mz)?;
-                    let tag = const_float_tag(&cid_meta.dtype, &my.dtype);
                     if add_tensor_const_refused(bounds, &tag) {
                         return None;
                     }
                 }
+                let comb_interval = if my.interval.is_some() || mz.interval.is_some() {
+                    match (derived_interval(&my), derived_interval(&mz)) {
+                        (Some(iy), Some(iz)) => Some(interval_add(iy, iz)),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
                 let inner = add_node(
                     eg,
                     "add",
@@ -3004,6 +3270,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                         is_const: true,
                         scalar_val: None,
                         const_bounds: None,
+                        interval: comb_interval,
                     },
                 );
                 return Some(add_node(eg, "add", vec![x, inner], cid_meta));
@@ -3057,6 +3324,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                             _ => None,
                         },
                         const_bounds: None,
+                        interval: None,
                     },
                 );
             }
@@ -3322,6 +3590,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                         is_const: my.is_const,
                         scalar_val: None,
                         const_bounds: None,
+                        interval: None,
                     },
                 );
                 let tx = add_node_attrs(
@@ -3336,6 +3605,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                         is_const: mx.is_const,
                         scalar_val: None,
                         const_bounds: None,
+                        interval: None,
                     },
                 );
                 return Some(add_node(eg, "matmul", vec![ty, tx], cid_meta));
@@ -3431,6 +3701,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                                 is_const: mx.is_const && mwx.is_const,
                                 scalar_val: None,
                                 const_bounds: None,
+                                interval: None,
                             },
                         );
                         let mm_y = add_node(
@@ -3444,6 +3715,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                                 is_const: my.is_const && mwy.is_const,
                                 scalar_val: None,
                                 const_bounds: None,
+                                interval: None,
                             },
                         );
                         return Some(add_node(eg, "add", vec![mm_x, mm_y], cid_meta));
@@ -3508,6 +3780,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                             is_const: mxi.is_const && mwi.is_const,
                             scalar_val: None,
                             const_bounds: None,
+                            interval: None,
                         },
                     );
                     acc = Some(match acc {
@@ -3557,6 +3830,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     is_const: mx.is_const && my.is_const,
                     scalar_val: None,
                     const_bounds: None,
+                    interval: None,
                 },
             );
             let cat_w = add_node_attrs(
@@ -3571,6 +3845,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     is_const: mwx.is_const && mwy.is_const,
                     scalar_val: None,
                     const_bounds: None,
+                    interval: None,
                 },
             );
             Some(add_node(eg, "matmul", vec![cat_x, cat_w], cid_meta))
@@ -3622,6 +3897,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     is_const: mw1.is_const && mw2.is_const,
                     scalar_val: None,
                     const_bounds: None,
+                    interval: None,
                 },
             );
             Some(add_node(eg, "matmul", vec![x, cat_w], cid_meta))
@@ -3670,6 +3946,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     is_const: mw.is_const,
                     scalar_val: None,
                     const_bounds: None,
+                    interval: None,
                 },
             );
             Some(add_node(
@@ -3683,6 +3960,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     is_const: false,
                     scalar_val: None,
                     const_bounds: None,
+                    interval: None,
                 },
             ))
         }
@@ -3729,6 +4007,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     is_const: mx.is_const,
                     scalar_val: None,
                     const_bounds: None,
+                    interval: None,
                 },
             );
             Some(add_node(eg, "ortho_mul", vec![inner, y], cid_meta))
@@ -3854,6 +4133,7 @@ fn conv1x1_to_matmul(eg: &mut EGraph, cid: usize, subst: &Subst, biased: bool) -
             is_const: mx.is_const,
             scalar_val: None,
             const_bounds: None,
+            interval: None,
         },
     );
     let x_t = add_node_attrs(
@@ -3868,6 +4148,7 @@ fn conv1x1_to_matmul(eg: &mut EGraph, cid: usize, subst: &Subst, biased: bool) -
             is_const: mx.is_const,
             scalar_val: None,
             const_bounds: None,
+            interval: None,
         },
     );
     let w_rows = add_node_attrs(
@@ -3882,6 +4163,7 @@ fn conv1x1_to_matmul(eg: &mut EGraph, cid: usize, subst: &Subst, biased: bool) -
             is_const: mw.is_const,
             scalar_val: None,
             const_bounds: None,
+            interval: None,
         },
     );
     let w_t = add_node_attrs(
@@ -3896,6 +4178,7 @@ fn conv1x1_to_matmul(eg: &mut EGraph, cid: usize, subst: &Subst, biased: bool) -
             is_const: mw.is_const,
             scalar_val: None,
             const_bounds: None,
+            interval: None,
         },
     );
     let mm = add_node(
@@ -3909,6 +4192,7 @@ fn conv1x1_to_matmul(eg: &mut EGraph, cid: usize, subst: &Subst, biased: bool) -
             is_const: combined_const,
             scalar_val: None,
             const_bounds: None,
+            interval: None,
         },
     );
     let mut current = mm;
@@ -3925,6 +4209,7 @@ fn conv1x1_to_matmul(eg: &mut EGraph, cid: usize, subst: &Subst, biased: bool) -
                 is_const: combined_const,
                 scalar_val: None,
                 const_bounds: None,
+                interval: None,
             },
         );
     }
@@ -3945,6 +4230,7 @@ fn conv1x1_to_matmul(eg: &mut EGraph, cid: usize, subst: &Subst, biased: bool) -
             is_const: combined_const,
             scalar_val: None,
             const_bounds: None,
+            interval: None,
         },
     );
     Some(add_node_attrs(
@@ -3959,6 +4245,7 @@ fn conv1x1_to_matmul(eg: &mut EGraph, cid: usize, subst: &Subst, biased: bool) -
             is_const: cid_meta.is_const,
             scalar_val: cid_meta.scalar_val,
             const_bounds: None,
+            interval: None,
         },
     ))
 }

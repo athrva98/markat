@@ -117,16 +117,22 @@ class _FakeRustEGraph:
         bounds_min_nonzero: float | None = None,
         bounds_has_zero: bool | None = None,
         conflict: str | None = None,
+        interval_lo: float | None = None,
+        interval_hi: float | None = None,
     ) -> int:
         const_bounds = None
         if bounds_max is not None and bounds_min_nonzero is not None and bounds_has_zero is not None:
             const_bounds = (bounds_max, bounds_min_nonzero, bounds_has_zero)
+        interval = None
+        if interval_lo is not None and interval_hi is not None:
+            interval = (interval_lo, interval_hi)
         if (
             shape is None
             and dtype is None
             and not is_const
             and scalar_val is None
             and const_bounds is None
+            and interval is None
             and conflict is None
         ):
             meta = None
@@ -137,6 +143,7 @@ class _FakeRustEGraph:
                 is_const=is_const,
                 scalar_val=scalar_val,
                 const_bounds=const_bounds,
+                interval=interval,
                 conflict=conflict,
             )
         node = ENode(op, tuple(args), tuple(attrs))
