@@ -1,0 +1,3 @@
+- **MKT-1503 / #331 (Slice 2 — Stride/Contiguity + Live Fanout Semilattices):**
+  - Added `contiguity` (`None | "contiguous" | "non_contiguous" | "mixed"`) and live `fanout` fields and semilattice `merge_from` joins to `ClassMeta` in both `src/markat/egraph/core.py` and `crates/markat-egraph/src/egraph.rs`.
+  - Wired `make` hook for `contiguous` / `clone(contiguous_format)` in `EGraph::add_raw`, live `fanout` updates across `add_raw` and `rebuild`, and PyO3 bridge sync in `crates/markat-egraph/src/lib.rs` and `src/markat/egraph/_rs_bridge.py`.

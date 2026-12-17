@@ -120,9 +120,9 @@ mod python_api {
         Option<f64>,
         Option<bool>,
         Option<String>,
-        Option<f64>,
-        Option<f64>,
+        (Option<f64>, Option<f64>),
         Vec<PyNode>,
+        (Option<String>, usize),
     );
 
     fn subst_to_dict(subst: Subst) -> HashMap<String, usize> {
@@ -236,7 +236,7 @@ mod python_api {
 
         /// Insert an e-node and return its canonical e-class id.
         #[allow(clippy::too_many_arguments)]
-        #[pyo3(signature = (op, args, attrs, shape=None, dtype=None, is_const=false, scalar_val=None, bounds_max=None, bounds_min_nonzero=None, bounds_has_zero=None, conflict=None, interval_lo=None, interval_hi=None))]
+        #[pyo3(signature = (op, args, attrs, shape=None, dtype=None, is_const=false, scalar_val=None, bounds_max=None, bounds_min_nonzero=None, bounds_has_zero=None, conflict=None, interval_lo=None, interval_hi=None, contiguity=None, fanout=0))]
         fn add(
             &mut self,
             op: &str,
@@ -252,6 +252,8 @@ mod python_api {
             conflict: Option<String>,
             interval_lo: Option<f64>,
             interval_hi: Option<f64>,
+            contiguity: Option<String>,
+            fanout: usize,
         ) -> PyResult<usize> {
             let mut converted_attrs = Vec::new();
             for item in attrs.try_iter()? {
@@ -276,6 +278,8 @@ mod python_api {
                     const_bounds,
                     conflict,
                     interval,
+                    contiguity,
+                    fanout,
                 })
             } else if dtype.is_some()
                 || is_const
@@ -283,6 +287,8 @@ mod python_api {
                 || const_bounds.is_some()
                 || conflict.is_some()
                 || interval.is_some()
+                || contiguity.is_some()
+                || fanout != 0
             {
                 Some(ClassMeta {
                     shape: None,
@@ -292,6 +298,8 @@ mod python_api {
                     const_bounds,
                     conflict,
                     interval,
+                    contiguity,
+                    fanout,
                 })
             } else {
                 None
@@ -419,9 +427,9 @@ mod python_api {
                     bounds_min_nonzero,
                     bounds_has_zero,
                     meta.conflict,
-                    interval_lo,
-                    interval_hi,
+                    (interval_lo, interval_hi),
                     nodes,
+                    (meta.contiguity, meta.fanout),
                 ));
             }
             Ok(result)
@@ -1002,6 +1010,8 @@ mod python_api {
                         None,
                         None,
                         None,
+                        None,
+                        0,
                     )
                     .unwrap();
 
@@ -1021,6 +1031,8 @@ mod python_api {
                         Some("conflict_a".to_string()),
                         Some(-1.0),
                         Some(1.0),
+                        None,
+                        0,
                     )
                     .unwrap();
 
@@ -1039,6 +1051,8 @@ mod python_api {
                         None,
                         None,
                         None,
+                        None,
+                        0,
                     )
                     .unwrap();
 
@@ -1097,6 +1111,8 @@ mod python_api {
                         None,
                         None,
                         None,
+                        None,
+                        0,
                     )
                     .unwrap();
                 assert!(eg.slot_map(py, no_shape).unwrap().is_none());
@@ -1129,6 +1145,8 @@ mod python_api {
                         None,
                         None,
                         None,
+                        None,
+                        0,
                     )
                     .unwrap();
                 let neg = eg
@@ -1146,6 +1164,8 @@ mod python_api {
                         None,
                         None,
                         None,
+                        None,
+                        0,
                     )
                     .unwrap();
                 let dneg = eg
@@ -1163,6 +1183,8 @@ mod python_api {
                         None,
                         None,
                         None,
+                        None,
+                        0,
                     )
                     .unwrap();
                 let contig = eg
@@ -1180,6 +1202,8 @@ mod python_api {
                         None,
                         None,
                         None,
+                        None,
+                        0,
                     )
                     .unwrap();
 

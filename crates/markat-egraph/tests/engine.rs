@@ -22,6 +22,8 @@ fn meta(values: &[i64], is_const: bool) -> ClassMeta {
         scalar_val: None,
         const_bounds: None,
         interval: None,
+        contiguity: None,
+        fanout: 0,
     }
 }
 
@@ -43,6 +45,8 @@ fn scalar(eg: &mut EGraph, value: f64) -> usize {
             scalar_val: Some(value),
             const_bounds: None,
             interval: None,
+            contiguity: None,
+            fanout: 0,
         }),
     )
 }
@@ -127,6 +131,8 @@ fn typed_meta(shape_values: &[i64], dtype: &str) -> ClassMeta {
         const_bounds: None,
         interval: None,
         conflict: None,
+        contiguity: None,
+        fanout: 0,
     }
 }
 
@@ -422,6 +428,8 @@ fn per_channel_scale_absorption_reshares_scale() {
             scalar_val: None,
             const_bounds: Some((2.0, 2.0, false)),
             interval: None,
+            contiguity: None,
+            fanout: 0,
         }),
     );
     let weight = eg.add(
@@ -434,6 +442,8 @@ fn per_channel_scale_absorption_reshares_scale() {
             scalar_val: None,
             const_bounds: Some((0.5, 0.25, false)),
             interval: None,
+            contiguity: None,
+            fanout: 0,
         }),
     );
     let scaled = eg.add(
@@ -597,6 +607,8 @@ fn batched_matmul_associativity() {
             scalar_val: None,
             const_bounds: None,
             interval: None,
+            contiguity: None,
+            fanout: 0,
         }),
     );
     let b4 = leaf(&mut symbolic, "b", &[2, 3, 16, 32], true);
@@ -670,6 +682,8 @@ fn bounded_const(eg: &mut EGraph, name: &str, values: &[i64], bounds: (f64, f64,
             scalar_val: None,
             const_bounds: Some(bounds),
             interval: None,
+            contiguity: None,
+            fanout: 0,
         }),
     )
 }
@@ -1085,6 +1099,8 @@ fn rule_metadata_is_snapshotted_at_rule_entry() {
             scalar_val: None,
             const_bounds: Some((1.0, 1.0, false)),
             interval: None,
+            contiguity: None,
+            fanout: 0,
         }),
     );
     eg.add(
@@ -1334,6 +1350,8 @@ fn meta_full(
         scalar_val,
         const_bounds,
         interval: None,
+        contiguity: None,
+        fanout: 0,
     }
 }
 
@@ -8141,6 +8159,8 @@ fn eager_intern_simplifies_orientable_identities_and_scalars() {
         scalar_val: None,
         const_bounds: None,
         interval: None,
+        contiguity: None,
+        fanout: 0,
     };
     let five = eg.add(
         ENode::new("add", vec![two, three], Vec::new()),
@@ -8186,6 +8206,8 @@ fn eager_intern_simplifies_orientable_identities_and_scalars() {
             scalar_val: None,
             const_bounds: None,
             interval: None,
+            contiguity: None,
+            fanout: 0,
         }),
     );
     assert_ne!(
@@ -8255,6 +8277,8 @@ fn flat_ac_const_cancel_collapses_twelve_term_chain() {
         scalar_val: None,
         const_bounds: None,
         interval: None,
+        contiguity: None,
+        fanout: 0,
     };
     let int_const = |eg: &mut EGraph, v: f64| {
         eg.add(
@@ -8267,6 +8291,8 @@ fn flat_ac_const_cancel_collapses_twelve_term_chain() {
                 scalar_val: Some(v),
                 const_bounds: None,
                 interval: None,
+                contiguity: None,
+                fanout: 0,
             }),
         )
     };

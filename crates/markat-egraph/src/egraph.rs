@@ -179,6 +179,12 @@ pub struct ClassMeta {
     /// or `(-inf, +inf)` represents an unbounded/non-finite top element.
     /// Mirrors `ClassMeta.interval` in `core.py`.
     pub interval: Option<(f64, f64)>,
+    /// Stride/contiguity semilattice (MKT-1503 / #331): `None` (unknown),
+    /// `"contiguous"`, `"non_contiguous"`, or `"mixed"` (Top).
+    pub contiguity: Option<String>,
+    /// Live parent-use count (fanout) updated across `add`, `merge`, and
+    /// `rebuild` (MKT-1503 / #331).
+    pub fanout: usize,
 }
 
 /// Format a shape the way Python's `str(tuple)` renders it, so conflict
@@ -351,6 +357,14 @@ impl ClassMeta {
         if other.interval.is_some() {
             self.interval = interval_join(self.interval, other.interval);
         }
+        match (&self.contiguity, &other.contiguity) {
+            (None, Some(c)) => self.contiguity = Some(c.clone()),
+            (Some(a), Some(b)) if a != b && a != "mixed" => {
+                self.contiguity = Some("mixed".to_string());
+            }
+            _ => {}
+        }
+        self.fanout = self.fanout.max(other.fanout);
     }
 }
 
@@ -557,6 +571,8 @@ impl EGraph {
             const_bounds: None,
             conflict: None,
             interval: None,
+            contiguity: None,
+            fanout: 0,
         };
         let root = self.find(id);
         self.classes[root]
@@ -632,6 +648,8 @@ impl EGraph {
                                 scalar_val: Some(-v),
                                 const_bounds: None,
                                 interval: None,
+                                contiguity: None,
+                                fanout: 0,
                             }),
                         ));
                     }
@@ -707,6 +725,8 @@ impl EGraph {
                                         scalar_val: Some(val),
                                         const_bounds: None,
                                         interval: None,
+                                        contiguity: None,
+                                        fanout: 0,
                                     }),
                                 ));
                             }
@@ -876,11 +896,20 @@ impl EGraph {
                 class.meta.is_const = true;
             }
         }
+        // Make hook for contiguity semilattice (MKT-1503 / #331):
+        // explicit contiguous materializers produce contiguous storage.
+        if class.meta.contiguity.is_none()
+            && (canonical.op == "contiguous"
+                || (canonical.op == "clone" && canonical.attrs.first() == Some(&Attr::Int(1))))
+        {
+            class.meta.contiguity = Some("contiguous".to_string());
+        }
 
         for child in &canonical.args {
             let root = self.uf.find(*child);
             if let Some(parent) = self.classes[root].as_mut() {
                 parent.parents.push((canonical.clone(), cid));
+                parent.meta.fanout = parent.parents.len();
             }
         }
 
@@ -1041,6 +1070,7 @@ impl EGraph {
                 }
                 if let Some(class) = self.classes[cid].as_mut() {
                     class.parents = unique;
+                    class.meta.fanout = class.parents.len();
                 }
             }
         }

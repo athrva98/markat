@@ -1376,6 +1376,8 @@ pub fn canonical_slot_class(eg: &mut EGraph, base: usize, layout: &Layout) -> Op
         // `canonical_slot_class` in `rules.py`.
         const_bounds: base_meta.const_bounds,
         interval: None,
+        contiguity: None,
+        fanout: 0,
     };
     if let Some(permutation) = layout.permutation() {
         return Some(eg.add(
@@ -1496,6 +1498,8 @@ fn apply_layout_pushdown(
                 scalar_val: None,
                 const_bounds: None,
                 interval: None,
+                contiguity: None,
+                fanout: 0,
             };
             return Some(eg.add(ENode::new(ew_op, vec![moved_cid], Vec::new()), Some(meta)));
         }
@@ -1524,6 +1528,8 @@ fn apply_layout_pushdown(
             scalar_val: None,
             const_bounds: None,
             interval: None,
+            contiguity: None,
+            fanout: 0,
         };
         return Some(eg.add(ENode::new(ew_op, args, Vec::new()), Some(meta)));
     }
@@ -1564,6 +1570,8 @@ fn compose_layout_over(
             const_bounds: None,
             interval: None,
             conflict: None,
+            contiguity: None,
+            fanout: 0,
         },
     )
 }
@@ -2229,6 +2237,8 @@ fn layout_matmul_node(
         scalar_val: None,
         const_bounds: None,
         interval: None,
+        contiguity: None,
+        fanout: 0,
     };
     if layout_op == "transpose" {
         add_node_attrs(
@@ -2428,6 +2438,8 @@ fn matmul_layout_assoc(
                 scalar_val: None,
                 const_bounds: bounds,
                 interval: None,
+                contiguity: None,
+                fanout: 0,
             },
         );
         let ly = layout_matmul_node(
@@ -2476,6 +2488,8 @@ fn matmul_layout_assoc(
                 scalar_val: None,
                 const_bounds: bounds,
                 interval: None,
+                contiguity: None,
+                fanout: 0,
             },
         );
         let ly = layout_matmul_node(
@@ -2574,6 +2588,8 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     scalar_val: Some(0.0),
                     const_bounds: None,
                     interval: None,
+                    contiguity: None,
+                    fanout: 0,
                 };
                 Some(eg.add(
                     ENode::new("scalar", Vec::new(), vec![Attr::float(0.0)]),
@@ -2662,6 +2678,8 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     scalar_val: comb_val,
                     const_bounds: comb_bounds,
                     interval: comb_interval,
+                    contiguity: None,
+                    fanout: 0,
                 },
             );
             Some(add_node(eg, "mul", vec![x, yz], cid_meta))
@@ -2701,6 +2719,8 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     scalar_val: Some(1.0),
                     const_bounds: None,
                     interval: None,
+                    contiguity: None,
+                    fanout: 0,
                 }),
             );
             let inv_val = my.scalar_val.map(|value| 1.0 / value);
@@ -2716,6 +2736,8 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     scalar_val: inv_val,
                     const_bounds: recip_bounds,
                     interval: None,
+                    contiguity: None,
+                    fanout: 0,
                 },
             );
             Some(add_node(eg, "mul", vec![x, recip], cid_meta))
@@ -2757,6 +2779,8 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                         scalar_val: None,
                         const_bounds: scaled_bounds,
                         interval: None,
+                        contiguity: None,
+                        fanout: 0,
                     },
                 );
                 return Some(add_node(eg, "matmul", vec![x, sw], cid_meta));
@@ -2776,6 +2800,8 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                             scalar_val: None,
                             const_bounds: scale_bounds,
                             interval: None,
+                            contiguity: None,
+                            fanout: 0,
                         },
                     );
                     let sw = add_node(
@@ -2790,6 +2816,8 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                             scalar_val: None,
                             const_bounds: scaled_bounds,
                             interval: None,
+                            contiguity: None,
+                            fanout: 0,
                         },
                     );
                     return Some(add_node(eg, "matmul", vec![x, sw], cid_meta));
@@ -2828,6 +2856,8 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                         scalar_val: None,
                         const_bounds: yz_bounds,
                         interval: None,
+                        contiguity: None,
+                        fanout: 0,
                     },
                 );
                 Some(add_node(eg, "matmul", vec![x, yz], cid_meta))
@@ -2881,6 +2911,8 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                         scalar_val: None,
                         const_bounds: yz_bounds,
                         interval: None,
+                        contiguity: None,
+                        fanout: 0,
                     },
                 );
                 Some(add_node(eg, "matmul", vec![x, yz], cid_meta))
@@ -2918,6 +2950,8 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                         scalar_val: None,
                         const_bounds: xy_bounds,
                         interval: None,
+                        contiguity: None,
+                        fanout: 0,
                     },
                 );
                 Some(add_node(eg, "matmul", vec![xy, z], cid_meta))
@@ -2969,6 +3003,8 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                         scalar_val: None,
                         const_bounds: xy_bounds,
                         interval: None,
+                        contiguity: None,
+                        fanout: 0,
                     },
                 );
                 Some(add_node(eg, "matmul", vec![xy, z], cid_meta))
@@ -3013,6 +3049,8 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     scalar_val: None,
                     const_bounds: ab_bounds,
                     interval: None,
+                    contiguity: None,
+                    fanout: 0,
                 },
             );
             let x_ab = add_node(
@@ -3027,6 +3065,8 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     scalar_val: None,
                     const_bounds: None,
                     interval: None,
+                    contiguity: None,
+                    fanout: 0,
                 },
             );
             let b1_2d = add_node_attrs(
@@ -3042,6 +3082,8 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     scalar_val: None,
                     const_bounds: meta_const_bounds(&mb1),
                     interval: None,
+                    contiguity: None,
+                    fanout: 0,
                 },
             );
             let b_prod_2d = add_node(
@@ -3056,6 +3098,8 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     scalar_val: None,
                     const_bounds: b_prod_bounds,
                     interval: None,
+                    contiguity: None,
+                    fanout: 0,
                 },
             );
             let b_prod = add_node_attrs(
@@ -3071,6 +3115,8 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     scalar_val: None,
                     const_bounds: None,
                     interval: None,
+                    contiguity: None,
+                    fanout: 0,
                 },
             );
             Some(add_node(eg, "add", vec![x_ab, b_prod], cid_meta))
@@ -3101,6 +3147,8 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                             scalar_val: None,
                             const_bounds: None,
                             interval: None,
+                            contiguity: None,
+                            fanout: 0,
                         },
                     );
                     Some(add_node(eg, "matmul", vec![x, apb], cid_meta))
@@ -3135,6 +3183,8 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                             scalar_val: None,
                             const_bounds: None,
                             interval: None,
+                            contiguity: None,
+                            fanout: 0,
                         },
                     );
                     let x_apb = add_node(
@@ -3149,6 +3199,8 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                             scalar_val: None,
                             const_bounds: None,
                             interval: None,
+                            contiguity: None,
+                            fanout: 0,
                         },
                     );
                     Some(add_node(eg, "add", vec![x_apb, w], cid_meta))
@@ -3195,6 +3247,8 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     scalar_val: None,
                     const_bounds: None,
                     interval: None,
+                    contiguity: None,
+                    fanout: 0,
                 },
             );
             let b_sum = add_node(
@@ -3209,6 +3263,8 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     scalar_val: None,
                     const_bounds: None,
                     interval: None,
+                    contiguity: None,
+                    fanout: 0,
                 },
             );
             let x_apb = add_node(
@@ -3223,6 +3279,8 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     scalar_val: None,
                     const_bounds: None,
                     interval: None,
+                    contiguity: None,
+                    fanout: 0,
                 },
             );
             Some(add_node(eg, "add", vec![x_apb, b_sum], cid_meta))
@@ -3271,6 +3329,8 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                         scalar_val: None,
                         const_bounds: None,
                         interval: comb_interval,
+                        contiguity: None,
+                        fanout: 0,
                     },
                 );
                 return Some(add_node(eg, "add", vec![x, inner], cid_meta));
@@ -3325,6 +3385,8 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                         },
                         const_bounds: None,
                         interval: None,
+                        contiguity: None,
+                        fanout: 0,
                     },
                 );
             }
@@ -3591,6 +3653,8 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                         scalar_val: None,
                         const_bounds: None,
                         interval: None,
+                        contiguity: None,
+                        fanout: 0,
                     },
                 );
                 let tx = add_node_attrs(
@@ -3606,6 +3670,8 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                         scalar_val: None,
                         const_bounds: None,
                         interval: None,
+                        contiguity: None,
+                        fanout: 0,
                     },
                 );
                 return Some(add_node(eg, "matmul", vec![ty, tx], cid_meta));
@@ -3702,6 +3768,8 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                                 scalar_val: None,
                                 const_bounds: None,
                                 interval: None,
+                                contiguity: None,
+                                fanout: 0,
                             },
                         );
                         let mm_y = add_node(
@@ -3716,6 +3784,8 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                                 scalar_val: None,
                                 const_bounds: None,
                                 interval: None,
+                                contiguity: None,
+                                fanout: 0,
                             },
                         );
                         return Some(add_node(eg, "add", vec![mm_x, mm_y], cid_meta));
@@ -3781,6 +3851,8 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                             scalar_val: None,
                             const_bounds: None,
                             interval: None,
+                            contiguity: None,
+                            fanout: 0,
                         },
                     );
                     acc = Some(match acc {
@@ -3831,6 +3903,8 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     scalar_val: None,
                     const_bounds: None,
                     interval: None,
+                    contiguity: None,
+                    fanout: 0,
                 },
             );
             let cat_w = add_node_attrs(
@@ -3846,6 +3920,8 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     scalar_val: None,
                     const_bounds: None,
                     interval: None,
+                    contiguity: None,
+                    fanout: 0,
                 },
             );
             Some(add_node(eg, "matmul", vec![cat_x, cat_w], cid_meta))
@@ -3898,6 +3974,8 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     scalar_val: None,
                     const_bounds: None,
                     interval: None,
+                    contiguity: None,
+                    fanout: 0,
                 },
             );
             Some(add_node(eg, "matmul", vec![x, cat_w], cid_meta))
@@ -3947,6 +4025,8 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     scalar_val: None,
                     const_bounds: None,
                     interval: None,
+                    contiguity: None,
+                    fanout: 0,
                 },
             );
             Some(add_node(
@@ -3961,6 +4041,8 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     scalar_val: None,
                     const_bounds: None,
                     interval: None,
+                    contiguity: None,
+                    fanout: 0,
                 },
             ))
         }
@@ -4008,6 +4090,8 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     scalar_val: None,
                     const_bounds: None,
                     interval: None,
+                    contiguity: None,
+                    fanout: 0,
                 },
             );
             Some(add_node(eg, "ortho_mul", vec![inner, y], cid_meta))
@@ -4134,6 +4218,8 @@ fn conv1x1_to_matmul(eg: &mut EGraph, cid: usize, subst: &Subst, biased: bool) -
             scalar_val: None,
             const_bounds: None,
             interval: None,
+            contiguity: None,
+            fanout: 0,
         },
     );
     let x_t = add_node_attrs(
@@ -4149,6 +4235,8 @@ fn conv1x1_to_matmul(eg: &mut EGraph, cid: usize, subst: &Subst, biased: bool) -
             scalar_val: None,
             const_bounds: None,
             interval: None,
+            contiguity: None,
+            fanout: 0,
         },
     );
     let w_rows = add_node_attrs(
@@ -4164,6 +4252,8 @@ fn conv1x1_to_matmul(eg: &mut EGraph, cid: usize, subst: &Subst, biased: bool) -
             scalar_val: None,
             const_bounds: None,
             interval: None,
+            contiguity: None,
+            fanout: 0,
         },
     );
     let w_t = add_node_attrs(
@@ -4179,6 +4269,8 @@ fn conv1x1_to_matmul(eg: &mut EGraph, cid: usize, subst: &Subst, biased: bool) -
             scalar_val: None,
             const_bounds: None,
             interval: None,
+            contiguity: None,
+            fanout: 0,
         },
     );
     let mm = add_node(
@@ -4193,6 +4285,8 @@ fn conv1x1_to_matmul(eg: &mut EGraph, cid: usize, subst: &Subst, biased: bool) -
             scalar_val: None,
             const_bounds: None,
             interval: None,
+            contiguity: None,
+            fanout: 0,
         },
     );
     let mut current = mm;
@@ -4210,6 +4304,8 @@ fn conv1x1_to_matmul(eg: &mut EGraph, cid: usize, subst: &Subst, biased: bool) -
                 scalar_val: None,
                 const_bounds: None,
                 interval: None,
+                contiguity: None,
+                fanout: 0,
             },
         );
     }
@@ -4231,6 +4327,8 @@ fn conv1x1_to_matmul(eg: &mut EGraph, cid: usize, subst: &Subst, biased: bool) -
             scalar_val: None,
             const_bounds: None,
             interval: None,
+            contiguity: None,
+            fanout: 0,
         },
     );
     Some(add_node_attrs(
@@ -4246,6 +4344,8 @@ fn conv1x1_to_matmul(eg: &mut EGraph, cid: usize, subst: &Subst, biased: bool) -
             scalar_val: cid_meta.scalar_val,
             const_bounds: None,
             interval: None,
+            contiguity: None,
+            fanout: 0,
         },
     ))
 }

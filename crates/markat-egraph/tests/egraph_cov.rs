@@ -11,6 +11,8 @@ fn tensor_meta(shape: Vec<Dim>, dtype: &str, is_const: bool) -> ClassMeta {
         scalar_val: None,
         const_bounds: None,
         interval: None,
+        contiguity: None,
+        fanout: 0,
     }
 }
 
@@ -23,6 +25,8 @@ fn scalar_meta(value: f64, dtype: &str) -> ClassMeta {
         scalar_val: Some(value),
         const_bounds: None,
         interval: None,
+        contiguity: None,
+        fanout: 0,
     }
 }
 
@@ -197,6 +201,8 @@ fn eager_fold_guards_and_declines() {
             scalar_val: Some(2.0),
             const_bounds: None,
             interval: None,
+            contiguity: None,
+            fanout: 0,
         }),
     );
     let neg_1d = eg.add(ENode::new("neg", vec![non_scalar_const], Vec::new()), None);
@@ -998,4 +1004,55 @@ fn interval_lattice_join_neg_derived_and_reassoc_guards() {
         100,
     );
     assert!(fired_dec.is_empty());
+}
+
+#[test]
+fn contiguity_and_fanout_semilattice_laws() {
+    let mut m_none = tensor_meta(vec![Dim::Int(4)], "torch.float32", false);
+    let mut m_contig = m_none.clone();
+    m_contig.contiguity = Some("contiguous".to_string());
+    m_contig.fanout = 2;
+    let mut m_non = m_none.clone();
+    m_non.contiguity = Some("non_contiguous".to_string());
+    m_non.fanout = 5;
+
+    m_none.merge_from(&m_contig);
+    assert_eq!(m_none.contiguity.as_deref(), Some("contiguous"));
+    assert_eq!(m_none.fanout, 2);
+
+    m_none.merge_from(&m_non);
+    assert_eq!(m_none.contiguity.as_deref(), Some("mixed"));
+    assert_eq!(m_none.fanout, 5);
+
+    m_none.merge_from(&m_contig);
+    assert_eq!(m_none.contiguity.as_deref(), Some("mixed"));
+
+    // Live fanout + contiguous make hook through add -> merge -> rebuild.
+    let mut eg = EGraph::new();
+    let a = eg.add(
+        ENode::new("leaf", Vec::new(), vec![Attr::Str("a".to_string())]),
+        None,
+    );
+    let b = eg.add(
+        ENode::new("leaf", Vec::new(), vec![Attr::Str("b".to_string())]),
+        None,
+    );
+    assert_eq!(eg.meta(a).fanout, 0);
+
+    let c_a = eg.add(ENode::new("contiguous", vec![a], Vec::new()), None);
+    assert_eq!(eg.meta(c_a).contiguity.as_deref(), Some("contiguous"));
+    assert_eq!(eg.meta(a).fanout, 1);
+
+    let c_b = eg.add(ENode::new("contiguous", vec![b], Vec::new()), None);
+    assert_eq!(eg.meta(b).fanout, 1);
+
+    let clone_a = eg.add(ENode::new("clone", vec![a], vec![Attr::Int(1)]), None);
+    assert_eq!(eg.meta(clone_a).contiguity.as_deref(), Some("contiguous"));
+    assert_eq!(eg.meta(a).fanout, 2);
+
+    // Merging a and b + rebuild deduplicates congruent `contiguous(a)` and `contiguous(b)`.
+    eg.merge(a, b);
+    eg.rebuild();
+    assert_eq!(eg.meta(a).fanout, 2); // contiguous(a) and clone(a, 1)
+    let _ = c_b;
 }
