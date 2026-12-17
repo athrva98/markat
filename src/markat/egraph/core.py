@@ -132,6 +132,12 @@ class ClassMeta:
     #: (MKT-1504). ``None`` means no interval has been measured; ``(nan, nan)``
     #: or ``(-inf, +inf)`` represents an unbounded/non-finite top element.
     interval: tuple[float, float] | None = None
+    #: Stride/contiguity semilattice (MKT-1503 / #331): ``None`` (unknown),
+    #: ``"contiguous"``, ``"non_contiguous"``, or ``"mixed"`` (Top).
+    contiguity: str | None = None
+    #: Live parent-use count (fanout) updated across ``add``, ``merge``, and
+    #: ``rebuild`` (MKT-1503 / #331).
+    fanout: int = 0
 
     @property
     def dtype_conflict(self) -> bool:
@@ -207,6 +213,16 @@ class ClassMeta:
                 )
         if other.interval is not None:
             self.interval = interval_join(self.interval, other.interval)
+        if self.contiguity is None and other.contiguity is not None:
+            self.contiguity = other.contiguity
+        elif (
+            self.contiguity is not None
+            and other.contiguity is not None
+            and self.contiguity != other.contiguity
+            and self.contiguity != "mixed"
+        ):
+            self.contiguity = "mixed"
+        self.fanout = max(self.fanout, other.fanout)
 
 
 #: Operators that preserve the element multiset of a single operand (layout

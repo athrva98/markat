@@ -348,26 +348,13 @@ class EGraphEngine:
         classes: dict[int, _ClassView] = {}
         for entry in self._graph.snapshot():
             cid, shape, dtype_tag, is_const, scalar_val = entry[:5]
-            if len(entry) >= 12:
-                (
-                    bounds_max,
-                    bounds_min_nonzero,
-                    bounds_has_zero,
-                    conflict,
-                    interval_lo,
-                    interval_hi,
-                    raw_nodes,
-                ) = entry[5:]
+            bounds_max, bounds_min_nonzero, bounds_has_zero, conflict = entry[5:9]
+            if len(entry) >= 12 and isinstance(entry[9], tuple):
+                (interval_lo, interval_hi), raw_nodes, (contiguity, fanout) = entry[9:12]
             else:
-                (
-                    bounds_max,
-                    bounds_min_nonzero,
-                    bounds_has_zero,
-                    conflict,
-                    raw_nodes,
-                ) = entry[5:]
-                interval_lo = None
-                interval_hi = None
+                interval_lo, interval_hi = (None, None)
+                raw_nodes = entry[-1]
+                contiguity, fanout = (None, 0)
             meta = ClassMeta(
                 shape=self._shape_from_tags(shape),
                 dtype=None if dtype_tag is None else self._dtypes.get(dtype_tag, dtype_tag),
@@ -380,6 +367,8 @@ class EGraphEngine:
                 if interval_lo is None or interval_hi is None
                 else (interval_lo, interval_hi),
                 conflict=conflict,
+                contiguity=contiguity,
+                fanout=fanout,
             )
             nodes: dict[ENode, None] = {}
             for op, args, attrs in raw_nodes:
@@ -453,6 +442,11 @@ class EGraphEngine:
                         if node.op == "neg"
                         else child.meta.interval
                     )
+        extra = (
+            (meta.contiguity, int(meta.fanout))
+            if meta is not None and (meta.contiguity is not None or meta.fanout != 0)
+            else ()
+        )
         cid = self._graph.add(
             node.op,
             list(node.args),
@@ -467,6 +461,7 @@ class EGraphEngine:
             meta.conflict if meta is not None else None,
             interval[0] if interval is not None else None,
             interval[1] if interval is not None else None,
+            *extra,
         )
         canonical = ENode(node.op, canonical_args, node.attrs)
         existing = self._classes.get(cid)
@@ -492,6 +487,8 @@ class EGraphEngine:
             const_bounds=bounds,
             interval=interval,
             conflict=meta.conflict if meta is not None else None,
+            contiguity=meta.contiguity if meta is not None else None,
+            fanout=int(meta.fanout) if meta is not None else 0,
         )
         if canonical.args and canonical.op != "var":
             if all(self._classes[self.find(arg)].meta.is_const for arg in canonical.args):

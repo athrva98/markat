@@ -691,3 +691,51 @@ def test_enode_equality_contract_and_derived_const_bounds() -> None:
         True,
     )
     assert derived_const_bounds(ClassMeta()) is None
+
+
+def test_contiguity_and_fanout_semilattice_laws() -> None:
+    """Slice 2 (#331 / MKT-1503): contiguity and fanout semilattice join laws."""
+    m_unknown = ClassMeta()
+    m_contig = ClassMeta(contiguity="contiguous", fanout=2)
+    m_non = ClassMeta(contiguity="non_contiguous", fanout=4)
+
+    m_unknown.merge_from(m_contig)
+    assert m_unknown.contiguity == "contiguous"
+    assert m_unknown.fanout == 2
+
+    m_unknown.merge_from(m_contig)
+    assert m_unknown.contiguity == "contiguous"
+
+    m_unknown.merge_from(m_non)
+    assert m_unknown.contiguity == "mixed"
+    assert m_unknown.fanout == 4
+
+    m_unknown.merge_from(m_contig)
+    assert m_unknown.contiguity == "mixed"
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_bridge_contiguity_make_and_live_fanout_rebuild(
+    engine, monkeypatch
+) -> None:
+    """End-to-end Rust bridge: contiguity make hook and live fanout through rebuild."""
+    eg = _set_engine(monkeypatch, engine)
+    a = eg.add(
+        ENode("leaf", (), ("a",)),
+        ClassMeta(shape=(4,), dtype=torch.float32, contiguity="non_contiguous"),
+    )
+    b = eg.add(
+        ENode("leaf", (), ("b",)),
+        ClassMeta(shape=(4,), dtype=torch.float32, contiguity="non_contiguous"),
+    )
+    c_a = eg.add(ENode("contiguous", (a,)), ClassMeta(shape=(4,), dtype=torch.float32))
+    c_b = eg.add(ENode("contiguous", (b,)), ClassMeta(shape=(4,), dtype=torch.float32))
+    eg.merge(a, b)
+    eg.rebuild()
+    eg._sync_from_rust()
+
+    assert _meta_of(eg, c_a).contiguity == "contiguous"
+    assert _meta_of(eg, c_b).contiguity == "contiguous"
+    assert _meta_of(eg, a).contiguity == "non_contiguous"
+    # Congruent contiguous(a) and contiguous(b) deduplicate to 1 live parent.
+    assert _meta_of(eg, a).fanout == 1
