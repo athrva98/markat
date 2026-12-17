@@ -1488,10 +1488,11 @@ MANIFESTS: dict[str, Manifest] = {
         "robotics",
         rule_multiset={
             "affine_folding:conv_bn_fusion": 1,
+            "horizontal_fusion:sibling_conv_fusion": 3,
             "robotics_multistream:isomorphic_stream_batch_vectorization": 1,
         },
         egraph_rule_multiset={},
-        node_delta=0,
+        node_delta=6,
         flops_delta=-4736.0,
         param_byte_delta=-32.0,
     ),

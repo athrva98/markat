@@ -50,6 +50,7 @@ from markat.passes.folding import (
 )
 from markat.passes.fusion import (
     eliminate_identities_and_cse,
+    fuse_horizontal_convs,
     fuse_horizontal_linears,
     vectorize_sinusoidal_pe,
 )
@@ -606,6 +607,15 @@ class MarkatSimplifier:
                         # The precision lock is name-based; the fusion must
                         # never move a protected module into a generated name
                         # the planner would no longer protect (MKT-230).
+                        protected_module_patterns=tuple(
+                            self.config.quantization.protected_module_patterns
+                        ),
+                    )
+                )
+                fusion_batches.append(
+                    fuse_horizontal_convs(
+                        gm,
+                        skip_rewrites=skip_rewrites,
                         protected_module_patterns=tuple(
                             self.config.quantization.protected_module_patterns
                         ),

@@ -704,6 +704,174 @@ def fuse_horizontal_linears(
     return events
 
 
+def fuse_horizontal_convs(
+    gm: fx.GraphModule,
+    skip_rewrites: set[str] | None = None,
+    protected_module_patterns: Sequence[str] = (),
+) -> list[RewriteEvent]:
+    """Fuse 2+ sibling ``nn.Conv1d``/``nn.Conv2d`` ops sharing input and geometry (MKT-1706)."""
+    events: list[RewriteEvent] = []
+    fused_any = False
+    modules = dict(gm.named_modules())
+    existing_names = set(modules)
+    fuse_idx = 0
+    replacements: dict[fx.Node, fx.Node] = {}
+    fused_cache: dict[tuple[Any, ...], str] = {}
+
+    def _resolve(node: fx.Node) -> fx.Node:
+        seen: set[fx.Node] = set()
+        while node in replacements and node not in seen:
+            seen.add(node)
+            node = replacements[node]
+        return node
+
+    groups: dict[tuple[Any, ...], list[tuple[fx.Node, nn.Conv1d | nn.Conv2d]]] = defaultdict(list)
+    for node in list(gm.graph.nodes):
+        if (
+            node.op != "call_module"
+            or len(node.args) != 1
+            or not isinstance(node.args[0], fx.Node)
+            or node.kwargs
+        ):
+            continue
+        mod = modules.get(str(node.target))
+        if type(mod) not in (nn.Conv1d, nn.Conv2d):
+            continue
+        assert isinstance(mod, (nn.Conv1d, nn.Conv2d))
+        if mod.groups != 1 or mod.weight.is_meta or mod.weight.is_sparse:
+            continue
+        if any(d <= 0 for d in mod.weight.shape) or not torch.isfinite(mod.weight).all():
+            continue
+        if mod.bias is not None and (
+            mod.bias.dtype != mod.weight.dtype
+            or mod.bias.device != mod.weight.device
+            or _bias_problem(mod.bias, mod.weight) is not None
+        ):
+            continue
+        if _sibling_is_protected(node, protected_module_patterns):
+            continue
+        sig = (
+            node.args[0],
+            type(mod),
+            mod.in_channels,
+            mod.kernel_size,
+            mod.stride,
+            mod.padding,
+            mod.dilation,
+            mod.padding_mode,
+            mod.groups,
+            mod.weight.dtype,
+            mod.weight.device,
+        )
+        groups[sig].append((node, mod))
+
+    for sig, candidates in groups.items():
+        # Deduplicate siblings sharing the same underlying weight tensor.
+        seen_weights: set[int] = set()
+        fuseable: list[tuple[fx.Node, nn.Conv1d | nn.Conv2d]] = []
+        for node, mod in candidates:
+            wid = id(mod.weight)
+            if wid in seen_weights:
+                continue
+            seen_weights.add(wid)
+            fuseable.append((node, mod))
+        if len(fuseable) < 2:
+            continue
+
+        key = next_rewrite_key(gm, "horizontal_fusion", "sibling_conv_fusion")
+        if skip_rewrites and key in skip_rewrites:
+            continue
+
+        src_node, conv_cls, in_ch, k_sz, stride, padding, dilation, pad_mode, _, dtype, device = sig
+        mods = [m for _, m in fuseable]
+        sib_nodes = [n for n, _ in fuseable]
+        split_sizes = [int(m.out_channels) for m in mods]
+        total_out = sum(split_sizes)
+        has_bias = any(m.bias is not None for m in mods)
+        cache_key = (
+            conv_cls,
+            tuple(id(m.weight) for m in mods),
+            tuple(id(m.bias) if m.bias is not None else None for m in mods),
+        )
+        if cache_key in fused_cache:
+            fused_name = fused_cache[cache_key]
+        else:
+            fused_conv = conv_cls(
+                in_channels=in_ch,
+                out_channels=total_out,
+                kernel_size=k_sz,
+                stride=stride,
+                padding=padding,
+                dilation=dilation,
+                groups=1,
+                bias=has_bias,
+                padding_mode=pad_mode,
+                device=device,
+                dtype=dtype,
+            )
+            with torch.no_grad():
+                fused_conv.weight.copy_(torch.cat([m.weight.detach() for m in mods], dim=0))
+                if has_bias and fused_conv.bias is not None:
+                    bias_parts = [
+                        m.bias.detach()
+                        if m.bias is not None
+                        else torch.zeros(int(m.out_channels), dtype=dtype, device=device)
+                        for m in mods
+                    ]
+                    fused_conv.bias.copy_(torch.cat(bias_parts, dim=0))
+            req_grad = any(m.weight.requires_grad for m in mods)
+            fused_conv.weight.requires_grad_(req_grad)
+            if fused_conv.bias is not None:
+                fused_conv.bias.requires_grad_(
+                    any(m.bias is not None and m.bias.requires_grad for m in mods)
+                )
+            fused_conv.eval()
+
+            while f"fused_horizontal_conv_{fuse_idx}" in existing_names or hasattr(
+                gm, f"fused_horizontal_conv_{fuse_idx}"
+            ):
+                fuse_idx += 1
+            fused_name = f"fused_horizontal_conv_{fuse_idx}"
+            existing_names.add(fused_name)
+            gm.add_submodule(fused_name, fused_conv)
+            fused_cache[cache_key] = fused_name
+
+        carried = tuple(
+            lineage
+            for lineage in (s.meta.get("markat_lineage") for s in sib_nodes)
+            if lineage is not None
+        )
+        with gm.graph.inserting_before(sib_nodes[0]):
+            fused_call = gm.graph.call_module(fused_name, (_resolve(src_node),))
+            split_call = gm.graph.call_function(torch.split, (fused_call, split_sizes), {"dim": 1})
+            for idx, sib in enumerate(sib_nodes):
+                chunk_node = gm.graph.call_function(operator.getitem, (split_call, idx))
+                chunk_node.meta.update(sib.meta)
+                sib.replace_all_uses_with(chunk_node)
+                replacements[sib] = chunk_node
+
+        events.append(
+            RewriteEvent(
+                phase="horizontal_fusion",
+                rule_name="sibling_conv_fusion",
+                description=(
+                    f"Fused {len(sib_nodes)} {conv_cls.__name__} siblings -> "
+                    f"{fused_name} ({in_ch} -> {total_out})"
+                ),
+                rewrite_id=key,
+                target_nodes=(fused_call.name,),
+                carried_lineage=carried,
+            )
+        )
+        fused_any = True
+
+    if fused_any:
+        gm.graph.eliminate_dead_code()
+        _cleanup_unused_submodules_and_buffers(gm)
+        gm.recompile()
+    return events
+
+
 def eliminate_identities_and_cse(
     gm: fx.GraphModule,
     enable_cse: bool = True,
