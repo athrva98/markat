@@ -531,6 +531,13 @@ def test_liftable_descriptors_cover_the_canonical_gate_targets() -> None:
         F.layer_norm,
         F.batch_norm,
     }
+    # MKT-1703: quantized_decomposed per-tensor QDQ ops join the liftable set.
+    from markat.ir.ops_registry import _quantized_decomposed_overload
+
+    for qd_name in ("quantize_per_tensor", "dequantize_per_tensor"):
+        qd_target = _quantized_decomposed_overload(qd_name, "default")
+        if qd_target is not None:
+            expected_functions.add(qd_target)
     # ``torch.export`` graphs carry ATen overloads as their call_function
     # targets; the layout overloads resolve to the same liftable descriptors.
     for name, overload in (
@@ -1016,6 +1023,8 @@ def test_registry_descriptor_invariants() -> None:
         "expand",
         "select",
         "scaled_dot_product_attention",
+        "quantize_per_tensor",
+        "dequantize_per_tensor",
         "getitem",
         "split",
         "chunk",
@@ -1129,6 +1138,9 @@ def test_registry_semantic_flags() -> None:
         "scaled_dot_product_attention",
         "layer_norm_functional",
         "batch_norm_functional",
+        # MKT-1703: whole-block QDQ per-tensor ops.
+        "quantize_per_tensor",
+        "dequantize_per_tensor",
     }
     batch_equivariant = {name for name, d in OP_REGISTRY.items() if d.batch_equivariant}
     assert batch_equivariant == {
@@ -1162,6 +1174,8 @@ def test_registry_semantic_flags() -> None:
         "rms_norm",
         "batch_norm",
         "batch_norm_functional",
+        "quantize_per_tensor",
+        "dequantize_per_tensor",
     }
     # Exact-rank contractions and dim-indexed layout ops are not equivariant
     # under a prepended batch dimension.
@@ -1251,6 +1265,9 @@ _REVIEWED_LIFTABLE_NAMES = frozenset(
         "scaled_dot_product_attention",
         "layer_norm_functional",
         "batch_norm_functional",
+        # MKT-1703: quantized_decomposed per-tensor QDQ ops.
+        "quantize_per_tensor",
+        "dequantize_per_tensor",
     }
 )
 
@@ -1270,7 +1287,7 @@ def _liftable_callable_is_stride_transparent(target: Any) -> bool:
     sibling packages like ``torchvision.*`` or ``torchaudio.*``).
     """
     if isinstance(target, torch._ops.OpOverload):
-        return target.namespace == "aten"
+        return target.namespace in ("aten", "quantized_decomposed")
     module = getattr(target, "__module__", "") or ""
     return module in _TRANSPARENT_CALLABLE_MODULES or module.startswith("torch.")
 

@@ -884,7 +884,7 @@ fn price_one(node: &CostNode, classes: &[CostClass], ctx: &CostContext) -> Resul
                 .unwrap_or(0.0);
             return Ok((ctx.const_op_cost + penalty).max(0.0));
         }
-        "relu" | "gelu" | "silu" | "sigmoid" => {
+        "relu" | "gelu" | "silu" | "sigmoid" | "quantize_per_tensor" | "dequantize_per_tensor" => {
             let out_n = numel(shape_at(0)?)?;
             flops = out_n as f64;
             mem_bytes = 2.0 * out_n as f64 * dt;
@@ -1339,6 +1339,16 @@ mod tests {
         assert_eq!(
             price_nodes(std::slice::from_ref(&c1_bad), &c1_classes, &context).unwrap(),
             vec![tie]
+        );
+
+        // quantize_per_tensor / dequantize_per_tensor over (2,4,8,16): 1024 flops, 2*1024*4 mem.
+        let q = node("quantize_per_tensor", &[3], vec![]);
+        let dq = node("dequantize_per_tensor", &[3], vec![]);
+        let qdq_flops = 1024.0;
+        let qdq_mem = 2.0 * 1024.0 * 4.0;
+        assert_eq!(
+            price_nodes(&[q, dq], &classes, &context).unwrap(),
+            vec![(qdq_flops + qdq_mem) * 1e-9 + tie; 2]
         );
     }
 
