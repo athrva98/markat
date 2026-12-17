@@ -1,0 +1,1 @@
+- **Horizontal Linear Fusion (`MKT-1713`):** Partitioned mixed-bias sibling groups in `fuse_horizontal_linears` into same-bias 2+ subgroups (biased vs. bias-free) when available, eliminating zero-padded bias parameter bloat on `arch62_mixtral_moe` and `arch64_rwkv6_wkv` without adding extra FLOPs. (Fixes #549)

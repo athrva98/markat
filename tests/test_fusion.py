@@ -54,8 +54,8 @@ def test_horizontal_linear_fusion_mixed_bias_and_collision() -> None:
     assert [event.rule_name for event in events] == ["sibling_linear_fusion"]
     assert hasattr(gm, "fused_horizontal_linear_1")
     fused = gm.fused_horizontal_linear_1
-    assert fused.out_features == 24 and fused.bias is not None
-    assert not hasattr(gm, "a") and not hasattr(gm, "b") and not hasattr(gm, "c")
+    assert fused.out_features == 16 and fused.bias is not None
+    assert not hasattr(gm, "a") and hasattr(gm, "b") and not hasattr(gm, "c")
     with torch.no_grad():
         assert torch.allclose(ref, gm(x), atol=1e-6)
 
@@ -2076,3 +2076,89 @@ def test_vectorize_sinusoidal_pe_and_guards() -> None:
             n.meta["markat_shape"] = (4, 3)
             n.meta["markat_dtype"] = torch.float32
     assert vectorize_sinusoidal_pe(gm_oc) == []
+
+
+def test_horizontal_linear_fusion_mixed_bias_avoids_parameter_bloat() -> None:
+    """MKT-1713 (#549): mixed-bias sibling groups partition same-bias 2+ subgroups."""
+    torch.manual_seed(1713)
+
+    # 1. 3 bias-free + 1 biased (RWKV6-like): fuses 3 bias-free siblings without bias bloat.
+    class _ThreeNoBiasOneBias(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.r = nn.Linear(16, 16, bias=False)
+            self.k = nn.Linear(16, 16, bias=False)
+            self.v = nn.Linear(16, 16, bias=False)
+            self.w = nn.Linear(16, 16, bias=True)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.r(x) + self.k(x) + self.v(x) + self.w(x)
+
+    gm1 = fx.symbolic_trace(_ThreeNoBiasOneBias().eval())
+    x = torch.randn(2, 16)
+    params_before_1 = sum(p.numel() for p in gm1.parameters())
+    with torch.no_grad():
+        ref1 = gm1(x)
+    events1 = fuse_horizontal_linears(gm1)
+    assert [e.rule_name for e in events1] == ["sibling_linear_fusion"]
+    assert sum(p.numel() for p in gm1.parameters()) == params_before_1
+    assert gm1.fused_horizontal_linear_0.bias is None
+    assert gm1.fused_horizontal_linear_0.out_features == 48
+    assert hasattr(gm1, "w")
+    with torch.no_grad():
+        torch.testing.assert_close(gm1(x), ref1)
+
+    # 2. Functional F.linear with 2 biased + 2 bias-free -> 2 clean subgroups, 0 param bloat.
+    class _FuncTwoAndTwo(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w0 = nn.Parameter(torch.randn(8, 16))
+            self.b0 = nn.Parameter(torch.randn(8))
+            self.w1 = nn.Parameter(torch.randn(8, 16))
+            self.b1 = nn.Parameter(torch.randn(8))
+            self.w2 = nn.Parameter(torch.randn(8, 16))
+            self.w3 = nn.Parameter(torch.randn(8, 16))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return (
+                F.linear(x, self.w0, self.b0)
+                + F.linear(x, self.w1, self.b1)
+                + F.linear(x, self.w2, None)
+                + F.linear(x, self.w3, None)
+            )
+
+    gm2 = fx.symbolic_trace(_FuncTwoAndTwo().eval())
+    params_before_2 = sum(p.numel() for p in gm2.parameters())
+    with torch.no_grad():
+        ref2 = gm2(x)
+    events2 = fuse_horizontal_linears(gm2)
+    assert [e.rule_name for e in events2] == ["sibling_linear_fusion", "sibling_linear_fusion"]
+    assert sum(p.numel() for p in gm2.parameters()) == params_before_2
+    assert gm2.fused_horizontal_linear_0.bias is not None
+    assert gm2.fused_horizontal_linear_1.bias is None
+    with torch.no_grad():
+        torch.testing.assert_close(gm2(x), ref2)
+
+    # 3. Mixed spelling (call_module + F.linear) with 2 biased + 1 bias-free.
+    class _MixedTwoBiasedOneUnbiased(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.m0 = nn.Linear(16, 8, bias=True)
+            self.w1 = nn.Parameter(torch.randn(8, 16))
+            self.b1 = nn.Parameter(torch.randn(8))
+            self.m2 = nn.Linear(16, 8, bias=False)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.m0(x) + F.linear(x, self.w1, self.b1) + self.m2(x)
+
+    gm3 = fx.symbolic_trace(_MixedTwoBiasedOneUnbiased().eval())
+    params_before_3 = sum(p.numel() for p in gm3.parameters())
+    with torch.no_grad():
+        ref3 = gm3(x)
+    events3 = fuse_horizontal_linears(gm3)
+    assert [e.rule_name for e in events3] == ["sibling_linear_fusion"]
+    assert sum(p.numel() for p in gm3.parameters()) == params_before_3
+    assert gm3.fused_horizontal_linear_0.out_features == 16
+    assert hasattr(gm3, "m2")
+    with torch.no_grad():
+        torch.testing.assert_close(gm3(x), ref3)
