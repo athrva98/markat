@@ -40,6 +40,44 @@ impl RuleClass {
             RuleClass::Expansive => 2,
         }
     }
+
+    /// Stratification tier of this rule class (MKT-1802).
+    pub fn tier(self) -> RuleTier {
+        match self {
+            RuleClass::Shrinking => RuleTier::Tier1,
+            RuleClass::Bridge | RuleClass::Expansive => RuleTier::Tier2,
+        }
+    }
+}
+
+/// Stratification tier of a rewrite rule (MKT-1802).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuleTier {
+    /// Tier 1: unconditional hardware-agnostic directed collapse / shrinking
+    /// rules (identities, dead views/transposes/reshapes, pure constant
+    /// folding, branch merges, layout canonicalisation).
+    Tier1,
+    /// Tier 2: hardware-ambiguous choice-preserving tactic rules (bridges
+    /// and expansive rewrites).
+    Tier2,
+}
+
+impl RuleTier {
+    /// Priority rank: Tier 1 runs before Tier 2.
+    pub fn rank(self) -> usize {
+        match self {
+            RuleTier::Tier1 => 0,
+            RuleTier::Tier2 => 1,
+        }
+    }
+
+    /// Canonical string label (`"tier1"` / `"tier2"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RuleTier::Tier1 => "tier1",
+            RuleTier::Tier2 => "tier2",
+        }
+    }
 }
 
 /// Per-iteration match quota for an expansive rule at backoff exponent 0.
@@ -124,6 +162,25 @@ pub fn classify_rule(name: &str) -> RuleClass {
             _ => RuleClass::Bridge,
         },
     }
+}
+
+/// Stratification tier of one rule name (MKT-1802).
+pub fn classify_rule_tier(name: &str) -> RuleTier {
+    classify_rule(name).tier()
+}
+
+/// Partition rule names into `(tier1, tier2)` preserving caller order and
+/// duplicates within each tier (MKT-1802).
+pub fn partition_rules_by_tier(names: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut tier1 = Vec::new();
+    let mut tier2 = Vec::new();
+    for name in names {
+        match classify_rule_tier(name) {
+            RuleTier::Tier1 => tier1.push(name.clone()),
+            RuleTier::Tier2 => tier2.push(name.clone()),
+        }
+    }
+    (tier1, tier2)
 }
 
 /// Stable scheduled order: Shrinking, then Bridge, then Expansive.
@@ -261,5 +318,50 @@ impl SchedulerState {
             let until = self.iteration + (1u64 << *exponent);
             self.bans.insert(key, until);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rules::{RULE_NAMES, SDPA_HEAD_RULE_NAMES};
+
+    #[test]
+    fn rule_tier_classifies_all_standard_and_sdpa_rules() {
+        assert_eq!(RuleTier::Tier1.rank(), 0);
+        assert_eq!(RuleTier::Tier2.rank(), 1);
+        assert_eq!(RuleTier::Tier1.as_str(), "tier1");
+        assert_eq!(RuleTier::Tier2.as_str(), "tier2");
+
+        let mut tier1_count = 0usize;
+        let mut tier2_count = 0usize;
+        for name in RULE_NAMES {
+            match classify_rule_tier(name) {
+                RuleTier::Tier1 => tier1_count += 1,
+                RuleTier::Tier2 => tier2_count += 1,
+            }
+        }
+        assert_eq!(tier1_count, 34);
+        assert_eq!(tier2_count, 42);
+
+        for name in SDPA_HEAD_RULE_NAMES {
+            assert_eq!(classify_rule_tier(name), RuleTier::Tier2);
+        }
+        assert_eq!(classify_rule_tier("unknown_rule"), RuleTier::Tier2);
+        assert_eq!(classify_rule_tier(""), RuleTier::Tier2);
+    }
+
+    #[test]
+    fn partition_rules_preserves_order_and_duplicates() {
+        let input = vec![
+            "matmul_assoc_right".to_string(),
+            "double_neg".to_string(),
+            "transpose_matmul_duality".to_string(),
+            "sub_zero".to_string(),
+            "double_neg".to_string(),
+        ];
+        let (t1, t2) = partition_rules_by_tier(&input);
+        assert_eq!(t1, vec!["double_neg", "sub_zero", "double_neg"]);
+        assert_eq!(t2, vec!["matmul_assoc_right", "transpose_matmul_duality"]);
     }
 }

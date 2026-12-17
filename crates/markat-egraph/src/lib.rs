@@ -72,8 +72,11 @@ mod python_api {
     use crate::egraph::{Attr, ClassMeta, Dim, EGraph, ENode};
     use crate::ematching::{ematch, Pattern, Subst};
     use crate::extract_dag::{Island, NodeSpec};
-    use crate::rules::{pattern_for, RULE_NAMES, SDPA_HEAD_RULE_NAMES};
-    use crate::saturation::{saturate, saturate_step};
+    use crate::rules::{
+        pattern_for, rule_tier, tier1_rule_names, tier2_rule_names, RULE_NAMES,
+        SDPA_HEAD_RULE_NAMES,
+    };
+    use crate::saturation::{saturate, saturate_step, saturate_stratified};
 
     /// Python-facing class metadata tuple: `(shape, dtype, is_const,
     /// scalar_val, bounds_max, bounds_min_nonzero, bounds_has_zero,
@@ -507,10 +510,57 @@ mod python_api {
             py.allow_threads(|| saturate_step(&mut self.inner, &names, node_limit))
         }
 
+        /// Run two-phase stratified saturation with isolated tier budgets (MKT-1802).
+        #[pyo3(signature = (names, tier1_max_iterations=16, tier1_node_limit=25_000, tier2_max_iterations=16, tier2_node_limit=25_000))]
+        fn saturate_stratified(
+            &mut self,
+            py: Python<'_>,
+            names: Vec<String>,
+            tier1_max_iterations: usize,
+            tier1_node_limit: usize,
+            tier2_max_iterations: usize,
+            tier2_node_limit: usize,
+        ) -> Vec<String> {
+            py.allow_threads(|| {
+                saturate_stratified(
+                    &mut self.inner,
+                    &names,
+                    tier1_max_iterations,
+                    tier1_node_limit,
+                    tier2_max_iterations,
+                    tier2_node_limit,
+                )
+            })
+        }
+
         /// Names of the natively implemented standard rules.
         #[staticmethod]
         fn standard_rule_names() -> Vec<String> {
             RULE_NAMES.iter().map(|name| (*name).to_string()).collect()
+        }
+
+        /// Stratification tier (`"tier1"` or `"tier2"`) for a rule name (MKT-1802).
+        #[staticmethod]
+        fn classify_rule_tier(name: &str) -> String {
+            rule_tier(name).as_str().to_string()
+        }
+
+        /// Standard rule names in Tier 1 (directed collapse / shrinking) (MKT-1802).
+        #[staticmethod]
+        fn tier1_rule_names() -> Vec<String> {
+            tier1_rule_names()
+                .into_iter()
+                .map(|name| name.to_string())
+                .collect()
+        }
+
+        /// Standard rule names in Tier 2 (choice-preserving tactics) (MKT-1802).
+        #[staticmethod]
+        fn tier2_rule_names() -> Vec<String> {
+            tier2_rule_names()
+                .into_iter()
+                .map(|name| name.to_string())
+                .collect()
         }
 
         /// Names of the head-split/merge-aware SDPA restructuring rules (MKT-1405).
@@ -1578,6 +1628,41 @@ mod python_api {
                 let fired = eg.saturate(py, vec!["redundant_contiguous".to_string()], 4, 1000);
                 assert_eq!(fired, vec!["redundant_contiguous".to_string()]);
                 assert_eq!(eg.find(contig).unwrap(), eg.find(x).unwrap());
+
+                assert_eq!(RustEGraph::classify_rule_tier("double_neg"), "tier1");
+                assert_eq!(
+                    RustEGraph::classify_rule_tier("matmul_assoc_right"),
+                    "tier2"
+                );
+                let t1 = RustEGraph::tier1_rule_names();
+                let t2 = RustEGraph::tier2_rule_names();
+                assert_eq!(t1.len() + t2.len(), rule_names.len());
+                assert!(t1.contains(&"double_neg".to_string()));
+                assert!(t2.contains(&"matmul_assoc_right".to_string()));
+
+                let mut strat_eg = RustEGraph::new();
+                let sx = strat_eg
+                    .add("leaf".to_string(), vec![], vec![attr_str(py, "sx")], None)
+                    .unwrap();
+                let sneg = strat_eg
+                    .add("neg".to_string(), vec![sx], vec![], None)
+                    .unwrap();
+                let sdneg = strat_eg
+                    .add("neg".to_string(), vec![sneg], vec![], None)
+                    .unwrap();
+                let strat_fired = strat_eg.saturate_stratified(
+                    py,
+                    vec![
+                        "transpose_matmul_duality".to_string(),
+                        "double_neg".to_string(),
+                    ],
+                    4,
+                    1000,
+                    4,
+                    1000,
+                );
+                assert_eq!(strat_fired, vec!["double_neg".to_string()]);
+                assert_eq!(strat_eg.find(sdneg).unwrap(), strat_eg.find(sx).unwrap());
             });
         }
 

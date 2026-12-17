@@ -232,18 +232,21 @@ fn apply_pending(eg: &mut EGraph, pending: Vec<(usize, usize, String)>) -> (bool
     (any_merged, triggered)
 }
 
-/// Run equality saturation to a fixpoint or a budget.
-pub fn saturate(
+/// Run one saturation phase to a fixpoint or budget, returning
+/// `(triggered_rules, entered_iterations)`.
+fn saturate_phase(
     eg: &mut EGraph,
     names: &[String],
     max_iterations: usize,
     node_limit: usize,
-) -> Vec<String> {
+) -> (Vec<String>, usize) {
     let mut triggered: Vec<String> = Vec::new();
+    let mut iterations = 0usize;
     for _ in 0..max_iterations {
         if eg.num_nodes() >= node_limit {
             break;
         }
+        iterations += 1;
         let pending = pending_merges(eg, names, node_limit);
         if pending.is_empty() {
             break;
@@ -258,7 +261,99 @@ pub fn saturate(
             break;
         }
     }
-    triggered
+    (triggered, iterations)
+}
+
+/// Deterministic summary of a two-phase stratified saturation run (MKT-1802).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StratifiedReport {
+    /// Rules that merged at least one pair in Tier 1, in first-trigger order.
+    pub tier1_triggered: Vec<String>,
+    /// Rules that merged at least one pair in Tier 2, in first-trigger order.
+    pub tier2_triggered: Vec<String>,
+    /// Combined triggered rules (Tier 1 then Tier 2, deduplicated).
+    pub triggered: Vec<String>,
+    /// Saturation iterations entered in Tier 1.
+    pub tier1_iterations: usize,
+    /// Saturation iterations entered in Tier 2.
+    pub tier2_iterations: usize,
+    /// Node count after Tier 1 finished.
+    pub tier1_nodes: usize,
+    /// Node count after Tier 2 finished.
+    pub tier2_nodes: usize,
+}
+
+/// Run equality saturation to a fixpoint or a budget.
+pub fn saturate(
+    eg: &mut EGraph,
+    names: &[String],
+    max_iterations: usize,
+    node_limit: usize,
+) -> Vec<String> {
+    saturate_phase(eg, names, max_iterations, node_limit).0
+}
+
+/// Run two-phase stratified equality saturation with isolated tier budgets (MKT-1802).
+///
+/// Phase 1 runs Tier-1 (directed collapse / shrinking) rules to fixed point
+/// under `(tier1_max_iterations, tier1_node_limit)`. Phase 2 then runs Tier-2
+/// (choice-preserving tactic) rules under `(tier2_max_iterations, tier2_node_limit)`.
+pub fn saturate_stratified_report(
+    eg: &mut EGraph,
+    names: &[String],
+    tier1_max_iterations: usize,
+    tier1_node_limit: usize,
+    tier2_max_iterations: usize,
+    tier2_node_limit: usize,
+) -> StratifiedReport {
+    let (tier1_names, tier2_names) = scheduler::partition_rules_by_tier(names);
+    let (tier1_triggered, tier1_iterations) = if tier1_names.is_empty() {
+        (Vec::new(), 0)
+    } else {
+        saturate_phase(eg, &tier1_names, tier1_max_iterations, tier1_node_limit)
+    };
+    let tier1_nodes = eg.num_nodes();
+    let (tier2_triggered, tier2_iterations) = if tier2_names.is_empty() {
+        (Vec::new(), 0)
+    } else {
+        saturate_phase(eg, &tier2_names, tier2_max_iterations, tier2_node_limit)
+    };
+    let tier2_nodes = eg.num_nodes();
+    let mut triggered = tier1_triggered.clone();
+    for rule in &tier2_triggered {
+        if !triggered.contains(rule) {
+            triggered.push(rule.clone());
+        }
+    }
+    StratifiedReport {
+        tier1_triggered,
+        tier2_triggered,
+        triggered,
+        tier1_iterations,
+        tier2_iterations,
+        tier1_nodes,
+        tier2_nodes,
+    }
+}
+
+/// Run two-phase stratified equality saturation, returning triggered rule names (MKT-1802).
+pub fn saturate_stratified(
+    eg: &mut EGraph,
+    names: &[String],
+    tier1_max_iterations: usize,
+    tier1_node_limit: usize,
+    tier2_max_iterations: usize,
+    tier2_node_limit: usize,
+) -> Vec<String> {
+    saturate_stratified_report(
+        eg,
+        names,
+        tier1_max_iterations,
+        tier1_node_limit,
+        tier2_max_iterations,
+        tier2_node_limit,
+    )
+    .triggered
 }
 
 /// Execute exactly one saturation iteration.
@@ -279,5 +374,106 @@ pub fn saturate_step(eg: &mut EGraph, names: &[String], node_limit: usize) -> Op
         Some(triggered)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::egraph::{Attr, ClassMeta, Dim, ENode};
+
+    fn matmul_meta(m: i64, n: i64) -> ClassMeta {
+        ClassMeta {
+            shape: Some(vec![Dim::Int(m), Dim::Int(n)]),
+            dtype: Some("torch.float32".to_string()),
+            ..ClassMeta::default()
+        }
+    }
+
+    #[test]
+    fn stratified_saturation_runs_tier1_before_tier2_with_isolated_budgets() {
+        let mut eg = EGraph::new();
+        let a = eg.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("a".into())]),
+            Some(matmul_meta(2, 3)),
+        );
+        let b = eg.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("b".into())]),
+            Some(matmul_meta(3, 4)),
+        );
+        let c = eg.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("c".into())]),
+            Some(matmul_meta(4, 5)),
+        );
+        let neg_a = eg.add(ENode::new("neg", vec![a], vec![]), Some(matmul_meta(2, 3)));
+        let dneg_a = eg.add(
+            ENode::new("neg", vec![neg_a], vec![]),
+            Some(matmul_meta(2, 3)),
+        );
+        let ab = eg.add(
+            ENode::new("matmul", vec![dneg_a, b], vec![]),
+            Some(matmul_meta(2, 4)),
+        );
+        let _abc = eg.add(
+            ENode::new("matmul", vec![ab, c], vec![]),
+            Some(matmul_meta(2, 5)),
+        );
+
+        // Caller lists Tier-2 expansive rule *before* Tier-1 collapse rule.
+        let rules = vec!["matmul_assoc_right".to_string(), "double_neg".to_string()];
+        let report = saturate_stratified_report(&mut eg, &rules, 8, 100, 8, 100);
+        assert_eq!(report.tier1_triggered, vec!["double_neg".to_string()]);
+        assert_eq!(
+            report.tier2_triggered,
+            vec!["matmul_assoc_right".to_string()]
+        );
+        assert_eq!(
+            report.triggered,
+            vec!["double_neg".to_string(), "matmul_assoc_right".to_string()]
+        );
+        assert_eq!(eg.find(dneg_a), eg.find(a));
+    }
+
+    #[test]
+    fn stratified_saturation_isolates_tier1_and_tier2_node_budgets() {
+        let mut eg = EGraph::new();
+        let a = eg.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("a".into())]),
+            Some(matmul_meta(2, 3)),
+        );
+        let b = eg.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("b".into())]),
+            Some(matmul_meta(3, 4)),
+        );
+        let c = eg.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("c".into())]),
+            Some(matmul_meta(4, 5)),
+        );
+        let neg_a = eg.add(ENode::new("neg", vec![a], vec![]), Some(matmul_meta(2, 3)));
+        let dneg_a = eg.add(
+            ENode::new("neg", vec![neg_a], vec![]),
+            Some(matmul_meta(2, 3)),
+        );
+        let ab = eg.add(
+            ENode::new("matmul", vec![dneg_a, b], vec![]),
+            Some(matmul_meta(2, 4)),
+        );
+        let _abc = eg.add(
+            ENode::new("matmul", vec![ab, c], vec![]),
+            Some(matmul_meta(2, 5)),
+        );
+        let initial_nodes = eg.num_nodes();
+
+        let rules = vec!["matmul_assoc_right".to_string(), "double_neg".to_string()];
+        // Exhaust Tier-1 node limit immediately (tier1_node_limit == initial_nodes),
+        // while giving Tier-2 an isolated generous budget: Tier-2 still runs.
+        let report = saturate_stratified_report(&mut eg, &rules, 8, initial_nodes, 8, 100);
+        assert!(report.tier1_triggered.is_empty());
+        assert_eq!(report.tier1_iterations, 0);
+        assert_eq!(
+            report.tier2_triggered,
+            vec!["matmul_assoc_right".to_string()]
+        );
+        assert!(report.tier2_iterations >= 1);
     }
 }

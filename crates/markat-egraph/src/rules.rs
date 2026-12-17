@@ -129,6 +129,29 @@ pub fn is_native_rule(name: &str) -> bool {
     RULE_NAMES.contains(&name)
 }
 
+/// Stratification tier of a rewrite rule (MKT-1802).
+pub fn rule_tier(name: &str) -> crate::scheduler::RuleTier {
+    crate::scheduler::classify_rule_tier(name)
+}
+
+/// Standard rule names belonging to Tier 1 (directed collapse / shrinking).
+pub fn tier1_rule_names() -> Vec<&'static str> {
+    RULE_NAMES
+        .iter()
+        .copied()
+        .filter(|name| rule_tier(name) == crate::scheduler::RuleTier::Tier1)
+        .collect()
+}
+
+/// Standard rule names belonging to Tier 2 (choice-preserving tactics).
+pub fn tier2_rule_names() -> Vec<&'static str> {
+    RULE_NAMES
+        .iter()
+        .copied()
+        .filter(|name| rule_tier(name) == crate::scheduler::RuleTier::Tier2)
+        .collect()
+}
+
 /// Build the left-hand-side pattern for a standard rule.
 pub fn pattern_for(name: &str) -> Option<Pattern> {
     let x = Pattern::var("x");
@@ -4348,4 +4371,28 @@ fn conv1x1_to_matmul(eg: &mut EGraph, cid: usize, subst: &Subst, biased: bool) -
             fanout: 0,
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scheduler::RuleTier;
+
+    #[test]
+    fn tier1_and_tier2_partition_standard_rules() {
+        let t1 = tier1_rule_names();
+        let t2 = tier2_rule_names();
+        assert_eq!(t1.len() + t2.len(), RULE_NAMES.len());
+        for name in &t1 {
+            assert_eq!(rule_tier(name), RuleTier::Tier1);
+            assert!(!t2.contains(name));
+        }
+        for name in &t2 {
+            assert_eq!(rule_tier(name), RuleTier::Tier2);
+            assert!(!t1.contains(name));
+        }
+        for name in SDPA_HEAD_RULE_NAMES {
+            assert_eq!(rule_tier(name), RuleTier::Tier2);
+        }
+    }
 }
