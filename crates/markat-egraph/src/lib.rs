@@ -1251,6 +1251,9 @@ mod python_api {
         priced.map_err(|reason| PyValueError::new_err(format!("{PRICING_FALLBACK_PREFIX}{reason}")))
     }
 
+    /// 5-axis Python cost vector tuple (MKT-1807).
+    type PyCostVec = (f64, f64, f64, f64, f64);
+
     /// Price candidate e-nodes onto 5-axis CostVec tuples (MKT-1807).
     #[pyfunction]
     #[pyo3(signature = (classes, nodes, bindings, work_scale, op_tiebreak, const_op_cost, epilogue_producers=None, epilogue_consumers=None, epilogue_rebate_copies=None, reformat_producers=None, reformat_consumers=None, reformat_edge_copies=None))]
@@ -1269,7 +1272,7 @@ mod python_api {
         reformat_producers: Option<Vec<String>>,
         reformat_consumers: Option<Vec<String>>,
         reformat_edge_copies: Option<f64>,
-    ) -> PyResult<Vec<(f64, f64, f64, f64, f64)>> {
+    ) -> PyResult<Vec<PyCostVec>> {
         let (decoded_classes, decoded_nodes, context) = decode_cost_inputs(
             classes,
             nodes,
