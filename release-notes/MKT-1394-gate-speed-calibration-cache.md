@@ -1,0 +1,3 @@
+### Performance
+- Added hoist-scoped calibration profile caching in `MarkatSimplifier` (`calibration_cache`) and `hoist_loop_invariant_conditioning`, keyed deterministically by graph IR, parameter/buffer signatures, calibration batch tensor identity/versions, and profiler settings (MKT-1394).
+- Added monotonic, bounded gap-adaptive guardrail ladder rung skipping (`_next_adaptive_rung_index` controlled by `QuantizationConfig.adaptive_guardrail_ladder = True`), skipping finite rungs whose combined dB boost is strictly smaller than the measured bundle SQNR gap while never skipping `None` (FP32/no-quant) or terminal rungs.
