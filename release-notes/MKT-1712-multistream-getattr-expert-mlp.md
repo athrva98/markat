@@ -1,0 +1,1 @@
+- Unblocked `vectorize_isomorphic_streams` across shared `get_attr` grid buffers in `grid_sample` (`arch16_bevformer_multicam`) and added `stack -> bmm -> unbind` batching for isomorphic `Linear` and `split`-tail expert MLP stages (`arch62_mixtral_moe`) (MKT-1712). Fixes #548
