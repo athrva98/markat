@@ -3753,6 +3753,271 @@ def _try_rewrite_eager_attention_to_sdpa(
     return events, declines
 
 
+_SCALAR_BINOPS: dict[Any, Any] = {
+    operator.floordiv: operator.floordiv,
+    operator.truediv: operator.truediv,
+    operator.mul: operator.mul,
+    operator.add: operator.add,
+    operator.sub: operator.sub,
+    operator.pow: operator.pow,
+    pow: operator.pow,
+}
+
+
+def _shape_dim_at(node: fx.Node, idx: Any) -> Any:
+    if not isinstance(idx, int) or isinstance(idx, bool):
+        return None
+    shape = node.meta.get("markat_shape")
+    if isinstance(shape, (tuple, list)) and -len(shape) <= idx < len(shape):
+        return shape[idx]
+    return None
+
+
+def _eval_const_scalar(gm: fx.GraphModule, val: Any, depth: int = 0) -> float | None:
+    """Evaluate a pure constant scalar expression (including concrete shape arithmetic)."""
+    if depth > 8:
+        return None
+    if isinstance(val, fx.Node):
+        if val.op == "get_attr":
+            try:
+                resolved = resolve_attr(gm, str(val.target))
+            except Exception:
+                return None
+            if isinstance(resolved, torch.Tensor):
+                if resolved.numel() != 1:
+                    return None
+                resolved = resolved.detach().item()
+            val = resolved
+        elif val.op == "call_method" and str(val.target) == "size" and len(val.args) == 2 and isinstance(val.args[0], fx.Node):
+            val = _shape_dim_at(val.args[0], val.args[1])
+        elif val.op == "call_function" and not val.kwargs:
+            if val.target is operator.getitem and len(val.args) == 2:
+                seq, idx = val.args
+                if (
+                    isinstance(seq, fx.Node)
+                    and seq.op == "call_function"
+                    and seq.target is getattr
+                    and len(seq.args) == 2
+                    and seq.args[1] == "shape"
+                    and isinstance(seq.args[0], fx.Node)
+                ):
+                    val = _shape_dim_at(seq.args[0], idx)
+                else:
+                    return None
+            elif len(val.args) == 2 and val.target in _SCALAR_BINOPS:
+                lhs = _eval_const_scalar(gm, val.args[0], depth + 1)
+                rhs = _eval_const_scalar(gm, val.args[1], depth + 1)
+                if lhs is None or rhs is None:
+                    return None
+                if val.target in (operator.floordiv, operator.truediv) and rhs == 0.0:
+                    return None
+                try:
+                    val = _SCALAR_BINOPS[val.target](lhs, rhs)
+                except (ArithmeticError, ValueError):
+                    return None
+            else:
+                return None
+        else:
+            return None
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    fval = float(val)
+    return fval if math.isfinite(fval) else None
+
+
+def _finite_pos_scalar(gm: fx.GraphModule, val: Any) -> float | None:
+    fval = _eval_const_scalar(gm, val)
+    if fval is None or fval <= 0.0:
+        return None
+    return fval
+
+
+def _extract_scores_scale(
+    gm: fx.GraphModule,
+    node: fx.Node,
+) -> tuple[fx.Node, float] | None:
+    """Match ``scores * scale`` or ``scores / inv_scale`` with a positive finite scalar."""
+    name = _idiom_op_name(node)
+    if name not in ("mul", "div", "truediv") or len(node.args) != 2 or node.kwargs:
+        return None
+    lhs, rhs = node.args
+    if name in ("div", "truediv"):
+        if not isinstance(lhs, fx.Node):
+            return None
+        inv = _finite_pos_scalar(gm, rhs)
+        return (lhs, 1.0 / inv) if inv is not None else None
+    if isinstance(lhs, fx.Node) and (s := _finite_pos_scalar(gm, rhs)) is not None:
+        return lhs, s
+    if isinstance(rhs, fx.Node) and (s := _finite_pos_scalar(gm, lhs)) is not None:
+        return rhs, s
+    return None
+
+
+def _match_manual_or_baddbmm_sdpa(
+    gm: fx.GraphModule,
+    av_node: fx.Node,
+) -> tuple[fx.Node, fx.Node, fx.Node, fx.Node | None, float, str] | None:
+    """Match dense/causal ``baddbmm`` or manual ``((q @ k_t) * scale [+ bias])`` SDPA."""
+    if av_node.op != "call_function" or _idiom_op_name(av_node) not in _IDIOM_MATMUL_OPS:
+        return None
+    if len(av_node.args) != 2 or av_node.kwargs:
+        return None
+    sm_node, v_node = av_node.args
+    if not isinstance(sm_node, fx.Node) or not isinstance(v_node, fx.Node):
+        return None
+    if len(sm_node.users) != 1 or _idiom_op_name(sm_node) != "softmax" or not _softmax_dim_is_last(sm_node):
+        return None
+    if not sm_node.args or not isinstance(sm_node.args[0], fx.Node):
+        return None
+
+    scores_node = sm_node.args[0]
+    if len(scores_node.users) != 1:
+        return None
+
+    mask_node: fx.Node | None = None
+    if _idiom_op_name(scores_node) == "baddbmm" and len(scores_node.args) >= 3:
+        beta_raw = scores_node.kwargs.get("beta", 1.0)
+        alpha_raw = scores_node.kwargs.get("alpha", 1.0)
+        if isinstance(beta_raw, bool) or not isinstance(beta_raw, (int, float)):
+            return None
+        beta = float(beta_raw)
+        if beta not in (0.0, 1.0):
+            return None
+        scale_val = _finite_pos_scalar(gm, alpha_raw)
+        if scale_val is None:
+            return None
+        if beta == 1.0:
+            if not isinstance(scores_node.args[0], fx.Node):
+                return None
+            mask_node = scores_node.args[0]
+        q_node = scores_node.args[1]
+        k_node = _last_two_transpose_input(scores_node.args[2])
+        kind = "baddbmm"
+    else:
+        cur = scores_node
+        if _idiom_op_name(cur) == "add" and len(cur.args) == 2 and not cur.kwargs:
+            lhs, rhs = cur.args
+            if isinstance(lhs, fx.Node) and _extract_scores_scale(gm, lhs) is not None and isinstance(rhs, fx.Node):
+                cur, mask_node = lhs, rhs
+            elif isinstance(rhs, fx.Node) and _extract_scores_scale(gm, rhs) is not None and isinstance(lhs, fx.Node):
+                cur, mask_node = rhs, lhs
+            else:
+                return None
+            if len(cur.users) != 1:
+                return None
+        scaled = _extract_scores_scale(gm, cur)
+        if scaled is None:
+            return None
+        qk_node, scale_val = scaled
+        if len(qk_node.users) != 1 or _idiom_op_name(qk_node) not in _IDIOM_MATMUL_OPS:
+            return None
+        if len(qk_node.args) != 2 or qk_node.kwargs:
+            return None
+        q_node = qk_node.args[0]
+        k_node = _last_two_transpose_input(qk_node.args[1])
+        kind = "manual"
+
+    if not isinstance(q_node, fx.Node) or k_node is None:
+        return None
+
+    q_shape = q_node.meta.get("markat_shape")
+    k_shape = k_node.meta.get("markat_shape")
+    v_shape = v_node.meta.get("markat_shape")
+    if not (
+        isinstance(q_shape, (tuple, list))
+        and isinstance(k_shape, (tuple, list))
+        and isinstance(v_shape, (tuple, list))
+        and len(q_shape) in (3, 4)
+        and len(q_shape) == len(k_shape) == len(v_shape)
+    ):
+        return None
+    head_dim = q_shape[-1]
+    if isinstance(head_dim, bool) or not isinstance(head_dim, int) or head_dim <= 0:
+        return None
+    if not math.isclose(scale_val, head_dim ** -0.5, rel_tol=1e-4, abs_tol=1e-6):
+        return None
+
+    q_dtype = _node_dtype(q_node)
+    if q_dtype not in (torch.float32, torch.float16, torch.bfloat16):
+        return None
+    for peer in (k_node, v_node, sm_node, av_node):
+        peer_dtype = _node_dtype(peer)
+        if peer_dtype is not None and peer_dtype != q_dtype:
+            return None
+    if mask_node is not None:
+        mask_dtype = _node_dtype(mask_node)
+        if mask_dtype is not None and not mask_dtype.is_floating_point:
+            return None
+        mask_shape = mask_node.meta.get("markat_shape")
+        if isinstance(mask_shape, (tuple, list)) and len(mask_shape) > len(q_shape):
+            return None
+
+    return q_node, k_node, v_node, mask_node, scale_val, kind
+
+
+def _try_rewrite_manual_and_baddbmm_sdpa(
+    gm: fx.GraphModule,
+    discoveries: dict[str, str] | None = None,
+) -> list[RewriteEvent]:
+    """Lower decomposed ``baddbmm`` and manual scaled-dot-product attention to SDPA."""
+    disc = discoveries if discoveries is not None else {}
+    events: list[RewriteEvent] = []
+    rewrote = False
+
+    for av_node in list(gm.graph.nodes):
+        matched = _match_manual_or_baddbmm_sdpa(gm, av_node)
+        if matched is None:
+            continue
+        q_node, k_node, v_node, mask_node, scale_val, kind = matched
+        q_shape = q_node.meta.get("markat_shape")
+        is_3d = isinstance(q_shape, (tuple, list)) and len(q_shape) == 3
+        with gm.graph.inserting_before(av_node):
+            q_in: fx.Node = q_node
+            k_in: fx.Node = k_node
+            v_in: fx.Node = v_node
+            mask_in: fx.Node | None = mask_node
+            if is_3d:
+                q_in = gm.graph.call_function(torch.unsqueeze, (q_node, 1))
+                k_in = gm.graph.call_function(torch.unsqueeze, (k_node, 1))
+                v_in = gm.graph.call_function(torch.unsqueeze, (v_node, 1))
+                if mask_in is not None:
+                    mask_shape = mask_in.meta.get("markat_shape")
+                    if isinstance(mask_shape, (tuple, list)) and len(mask_shape) == 3:
+                        mask_in = gm.graph.call_function(torch.unsqueeze, (mask_in, 1))
+            sdpa_kwargs: dict[str, Any] = {}
+            if mask_in is not None:
+                sdpa_kwargs["attn_mask"] = mask_in
+            sdpa_node = gm.graph.call_function(
+                F.scaled_dot_product_attention,
+                (q_in, k_in, v_in),
+                sdpa_kwargs,
+            )
+            terminal: fx.Node = sdpa_node
+            if is_3d:
+                terminal = gm.graph.call_function(torch.squeeze, (sdpa_node, 1))
+        sdpa_node.meta.update(av_node.meta)
+        terminal.meta.update(av_node.meta)
+        av_node.replace_all_uses_with(terminal)
+        disc[av_node.name] = f"Decomposed {kind} attention -> SDPA (scale={scale_val:g})"
+        events.append(
+            RewriteEvent(
+                phase="structural_attention",
+                rule_name=_EAGER_SDPA_REWRITE_RULE,
+                description=(
+                    f"Rewrote decomposed {kind} attention at {av_node.name} -> "
+                    f"F.scaled_dot_product_attention"
+                ),
+                target_nodes=(terminal.name,),
+            )
+        )
+        rewrote = True
+
+    if rewrote:
+        gm.graph.eliminate_dead_code()
+        gm.recompile()
+    return events
+
+
 #: MKT-1325 slice 2a: decomposed RMSNorm -> fused ``F.rms_norm`` recognizer.
 _RMSNORM_REWRITE_RULE = "decomposed_rmsnorm_to_fused_rms_norm"
 _RMSNORM_DECLINE_RULE = "rmsnorm_recognizer_declined"
@@ -4290,6 +4555,7 @@ def _recognize_idioms_with_shared_finders(
     eager_events, eager_declines, rewrote_eager = _try_rewrite_eager_attention_to_sdpa_impl(
         gm, disc, chains=eager_chains
     )
+    eager_events.extend(_try_rewrite_manual_and_baddbmm_sdpa(gm, disc))
     rms_events, rms_declines, rewrote_rms = _try_rewrite_decomposed_rmsnorm_impl(
         gm, disc, chains=rms_chains
     )

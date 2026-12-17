@@ -433,6 +433,7 @@ def test_census_structural_attention_scans_are_fused(
     assert record.rewrites_by_rule == {
         "compile_time_const_eval": 1,
         "decomposed_rmsnorm_to_fused_rms_norm": 32,
+        "eager_attention_to_sdpa": 16,
     }
     assert census_report.after.num_nodes == 387
 
