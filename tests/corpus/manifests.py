@@ -1353,6 +1353,9 @@ MANIFESTS: dict[str, Manifest] = {
     "arch08_qwen25_gqa_bias": _manifest(
         "arch08_qwen25_gqa_bias",
         "attention",
+        # MKT-1711 re-pin (measured): elide_gqa_repeat_interleave elides both
+        # K/V repeat_interleave(2, dim=1) nodes into enable_gqa=True
+        # (node_delta 2 -> 0, flops_delta 0.0 -> -512.0).
         rule_multiset={
             "affine_folding:rmsnorm_affine_absorption": 1,
             "algebraic_egraph:layout_canonical_transpose": 1,
@@ -1360,10 +1363,11 @@ MANIFESTS: dict[str, Manifest] = {
             "canonicalize:transpose_to_function": 4,
             "canonicalize:view_to_reshape": 3,
             "horizontal_fusion:sibling_linear_fusion": 1,
+            "structural_attention:gqa_repeat_interleave_elision": 1,
         },
         egraph_rule_multiset={"layout_canonical_transpose": 1},
-        node_delta=2,
-        flops_delta=0.0,
+        node_delta=0,
+        flops_delta=-512.0,
         param_byte_delta=-128.0,
     ),
     "arch09_gemma2_rmsnorm_softcap": _manifest(
@@ -2075,6 +2079,9 @@ MANIFESTS: dict[str, Manifest] = {
     "arch61_llama3_rope_gqa": _manifest(
         "arch61_llama3_rope_gqa",
         "attention",
+        # MKT-1711 re-pin (measured): elide_gqa_repeat_interleave elides both
+        # K/V repeat_interleave(2, dim=1) nodes into enable_gqa=True
+        # (node_delta 2 -> 0, flops_delta 0.0 -> -384.0).
         rule_multiset={
             "affine_folding:rmsnorm_affine_absorption": 2,
             "algebraic_egraph:layout_canonical_transpose": 1,
@@ -2083,10 +2090,11 @@ MANIFESTS: dict[str, Manifest] = {
             "canonicalize:transpose_to_function": 4,
             "canonicalize:view_to_reshape": 3,
             "horizontal_fusion:sibling_linear_fusion": 2,
+            "structural_attention:gqa_repeat_interleave_elision": 1,
         },
         egraph_rule_multiset={"layout_canonical_transpose": 1},
-        node_delta=2,
-        flops_delta=0.0,
+        node_delta=0,
+        flops_delta=-384.0,
         param_byte_delta=-256.0,
     ),
     "arch62_mixtral_moe": _manifest(

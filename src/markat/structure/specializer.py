@@ -18,7 +18,10 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from markat.config import StructuralConfig
+from markat.cost_model import extract_node_shape_dtype
+from markat.diagnostics.provenance import next_rewrite_key
 from markat.egraph.pass_runner import _cleanup_unused_submodules_and_buffers
+from markat.egraph.slots import concrete_shape
 from markat.frontend.metadata import resolve_attr
 from markat.passes.folding import _set_submodule
 from markat.report import RewriteEvent
@@ -4479,14 +4482,256 @@ def idiom_recognition_has_candidates(index: OpTypeIndex) -> bool:
     )
 
 
+_REPEAT_INTERLEAVE_ATEN = getattr(
+    getattr(torch.ops.aten, "repeat_interleave", None), "self_int", None
+)
+_REPEAT_INTERLEAVE_TARGETS = tuple(
+    t for t in (torch.repeat_interleave, _REPEAT_INTERLEAVE_ATEN) if t is not None
+)
+_EXPAND_TARGETS = tuple(
+    t
+    for t in (
+        torch.Tensor.expand,
+        getattr(getattr(torch.ops.aten, "expand", None), "default", None),
+    )
+    if t is not None
+)
+_UNSQUEEZE_TARGETS = tuple(
+    t
+    for t in (
+        torch.unsqueeze,
+        getattr(getattr(torch.ops.aten, "unsqueeze", None), "default", None),
+    )
+    if t is not None
+)
+_RESHAPE_GQA_TARGETS = tuple(
+    t
+    for t in (
+        torch.reshape,
+        getattr(getattr(torch.ops.aten, "reshape", None), "default", None),
+        getattr(getattr(torch.ops.aten, "view", None), "default", None),
+    )
+    if t is not None
+)
+_SDPA_GQA_TARGETS = tuple(
+    t
+    for t in (
+        F.scaled_dot_product_attention,
+        getattr(getattr(torch.ops.aten, "scaled_dot_product_attention", None), "default", None),
+    )
+    if t is not None
+)
+
+
+def _unwrap_gqa_head_replication(
+    node: fx.Node,
+    expected_b: int,
+    expected_h_q: int,
+    expected_s_kv: int,
+    expected_d: int,
+) -> tuple[fx.Node, int, tuple[fx.Node, ...]] | None:
+    """Unwrap a single-user GQA head-replication chain on K/V back to ``(B, H_kv, S_kv, D)``.
+
+    Supports:
+    - ``repeat_interleave(n_rep, dim=1)`` (or ``dim=-3`` on 4D)
+    - ``unsqueeze(2) -> expand(B, H_kv, n_rep, S_kv, D) -> reshape(B, H_q, S_kv, D)``
+    """
+    if len(node.users) != 1:
+        return None
+
+    # Pattern 1: repeat_interleave(src, n_rep, dim=1)
+    if (
+        (node.op == "call_method" and node.target == "repeat_interleave")
+        or (node.op == "call_function" and node.target in _REPEAT_INTERLEAVE_TARGETS)
+    ):
+        if len(node.args) < 2 or len(node.args) > 3 or not isinstance(node.args[0], fx.Node):
+            return None
+        if set(node.kwargs) - {"dim", "output_size"} or (
+            len(node.args) == 3 and "dim" in node.kwargs
+        ):
+            return None
+        if node.kwargs.get("output_size") is not None:
+            return None
+        repeats = node.args[1]
+        dim = node.args[2] if len(node.args) == 3 else node.kwargs.get("dim")
+        if isinstance(repeats, bool) or not isinstance(repeats, int) or repeats < 2:
+            return None
+        if isinstance(dim, bool) or not isinstance(dim, int) or dim not in (1, -3):
+            return None
+        src = node.args[0]
+        src_shape = concrete_shape(extract_node_shape_dtype(src)[0])
+        if (
+            src_shape is None
+            or len(src_shape) != 4
+            or src_shape[0] != expected_b
+            or src_shape[2] != expected_s_kv
+            or src_shape[3] != expected_d
+            or src_shape[1] < 1
+            or src_shape[1] * repeats != expected_h_q
+        ):
+            return None
+        return (src, src_shape[1], (node,))
+
+    # Pattern 2: unsqueeze(2) -> expand(B, H_kv, n_rep, S_kv, D) -> reshape(B, H_q, S_kv, D)
+    is_reshape = (node.op == "call_method" and node.target in ("reshape", "view")) or (
+        node.op == "call_function" and node.target in _RESHAPE_GQA_TARGETS
+    )
+    if is_reshape and node.args and isinstance(node.args[0], fx.Node):
+        exp_node = node.args[0]
+        is_expand = (exp_node.op == "call_method" and exp_node.target == "expand") or (
+            exp_node.op == "call_function" and exp_node.target in _EXPAND_TARGETS
+        )
+        if not is_expand or len(exp_node.users) != 1 or not exp_node.args:
+            return None
+        exp_shape = concrete_shape(extract_node_shape_dtype(exp_node)[0])
+        unsq_node = exp_node.args[0]
+        if not isinstance(unsq_node, fx.Node) or len(unsq_node.users) != 1:
+            return None
+        is_unsq = (unsq_node.op == "call_method" and unsq_node.target == "unsqueeze") or (
+            unsq_node.op == "call_function" and unsq_node.target in _UNSQUEEZE_TARGETS
+        )
+        if not is_unsq or len(unsq_node.args) != 2 or not isinstance(unsq_node.args[0], fx.Node):
+            return None
+        unsq_dim = unsq_node.args[1]
+        if isinstance(unsq_dim, bool) or not isinstance(unsq_dim, int) or unsq_dim not in (2, -3):
+            return None
+        src = unsq_node.args[0]
+        src_shape = concrete_shape(extract_node_shape_dtype(src)[0])
+        if (
+            src_shape is None
+            or len(src_shape) != 4
+            or exp_shape is None
+            or len(exp_shape) != 5
+            or src_shape[0] != expected_b
+            or src_shape[2] != expected_s_kv
+            or src_shape[3] != expected_d
+            or src_shape[1] < 1
+        ):
+            return None
+        h_kv = src_shape[1]
+        if (
+            exp_shape[0] != expected_b
+            or exp_shape[1] != h_kv
+            or exp_shape[3] != expected_s_kv
+            or exp_shape[4] != expected_d
+            or exp_shape[2] < 2
+            or h_kv * exp_shape[2] != expected_h_q
+        ):
+            return None
+        return (src, h_kv, (node, exp_node, unsq_node))
+
+    return None
+
+
+def elide_gqa_repeat_interleave(
+    gm: fx.GraphModule,
+    *,
+    skip_rewrites: set[str] | None = None,
+    candidate_nodes: list[fx.Node] | None = None,
+) -> list[RewriteEvent]:
+    """Elide redundant K/V GQA replication into ``F.scaled_dot_product_attention(..., enable_gqa=True)``."""
+    events: list[RewriteEvent] = []
+    nodes = list(candidate_nodes) if candidate_nodes is not None else list(gm.graph.nodes)
+    elided_any = False
+
+    for sdpa_node in nodes:
+        if sdpa_node.op != "call_function" or sdpa_node.target not in _SDPA_GQA_TARGETS:
+            continue
+        if len(sdpa_node.args) < 3:
+            continue
+        q_node, k_node, v_node = sdpa_node.args[0], sdpa_node.args[1], sdpa_node.args[2]
+        if not all(isinstance(n, fx.Node) for n in (q_node, k_node, v_node)):
+            continue
+        if sdpa_node.kwargs.get("enable_gqa", False) or (
+            len(sdpa_node.args) > 7 and bool(sdpa_node.args[7])
+        ):
+            continue
+
+        q_shape_raw, q_dtype = extract_node_shape_dtype(q_node)
+        k_shape_raw, _ = extract_node_shape_dtype(k_node)
+        v_shape_raw, _ = extract_node_shape_dtype(v_node)
+        q_shape = concrete_shape(q_shape_raw)
+        k_shape = concrete_shape(k_shape_raw)
+        v_shape = concrete_shape(v_shape_raw)
+        if (
+            q_shape is None
+            or k_shape is None
+            or v_shape is None
+            or len(q_shape) != 4
+            or len(k_shape) != 4
+            or len(v_shape) != 4
+        ):
+            continue
+        bsz, h_q, _s_q, head_dim = q_shape
+        s_kv = k_shape[2]
+        if (
+            k_shape != (bsz, h_q, s_kv, head_dim)
+            or v_shape != (bsz, h_q, s_kv, head_dim)
+            or any(d <= 0 for d in (bsz, h_q, s_kv, head_dim))
+        ):
+            continue
+
+        k_info = _unwrap_gqa_head_replication(k_node, bsz, h_q, s_kv, head_dim)
+        v_info = _unwrap_gqa_head_replication(v_node, bsz, h_q, s_kv, head_dim)
+        if k_info is None or v_info is None:
+            continue
+        k_src, h_kv_k, k_dead = k_info
+        v_src, h_kv_v, v_dead = v_info
+        if h_kv_k != h_kv_v or h_q % h_kv_k != 0 or h_kv_k >= h_q:
+            continue
+
+        _, k_dtype = extract_node_shape_dtype(k_src)
+        _, v_dtype = extract_node_shape_dtype(v_src)
+        if not isinstance(q_dtype, torch.dtype) or k_dtype != q_dtype or v_dtype != q_dtype:
+            continue
+
+        key = next_rewrite_key(gm, "structural_attention", "gqa_repeat_interleave_elision")
+        if skip_rewrites and key in skip_rewrites:
+            continue
+
+        new_args = list(sdpa_node.args)
+        new_args[1] = k_src
+        new_args[2] = v_src
+        sdpa_node.args = tuple(new_args)
+        new_kwargs = dict(sdpa_node.kwargs)
+        new_kwargs["enable_gqa"] = True
+        sdpa_node.kwargs = new_kwargs
+        sdpa_node.target = F.scaled_dot_product_attention
+
+        for dead in (*k_dead, *v_dead):
+            if not dead.users:
+                gm.graph.erase_node(dead)
+
+        elided_any = True
+        events.append(
+            RewriteEvent(
+                phase="structural_attention",
+                rule_name="gqa_repeat_interleave_elision",
+                description=(
+                    f"Elided GQA K/V head replication ({h_kv_k}->{h_q} heads) into "
+                    f"native enable_gqa=True on {sdpa_node.name!r}"
+                ),
+                rewrite_id=key,
+                target_nodes=(sdpa_node.name, k_node.name, v_node.name),
+            )
+        )
+
+    if elided_any:
+        gm.graph.eliminate_dead_code()
+        gm.graph.lint()
+        gm.recompile()
+    return events
+
+
 def _specialize_attention_candidates(
     gm: fx.GraphModule,
     config: StructuralConfig,
     observed_masks: dict[str, torch.Tensor] | None,
     discoveries: dict[str, str],
+    *,
+    skip_rewrites: set[str] | None = None,
 ) -> list[RewriteEvent]:
-    """Run MHA, functional-SDPA, and decomposed-baddbmm specialization from
-    one shared candidate snapshot (MKT-1346), in the original order."""
+    """Run MHA, functional-SDPA, GQA repeat_interleave elision, and decomposed-baddbmm specialization."""
     mha_nodes, sdpa_nodes, baddbmm_nodes = _find_attention_candidate_nodes(
         list(gm.graph.nodes)
     )
@@ -4497,6 +4742,11 @@ def _specialize_attention_candidates(
     events.extend(
         _try_specialize_functional_sdpa(
             gm, config, observed_masks, discoveries, candidate_nodes=sdpa_nodes
+        )
+    )
+    events.extend(
+        elide_gqa_repeat_interleave(
+            gm, skip_rewrites=skip_rewrites, candidate_nodes=sdpa_nodes
         )
     )
     events.extend(

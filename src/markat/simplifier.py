@@ -444,6 +444,7 @@ class MarkatSimplifier:
                         self.config.structural,
                         observed_masks,
                         report.structural_discoveries,
+                        skip_rewrites=skip_rewrites,
                     )
                 )
                 _invalidate_op_index()
