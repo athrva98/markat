@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import copy
+import math
 import operator
 from collections.abc import Collection, Mapping
 from typing import Any
@@ -1147,6 +1148,282 @@ def _fold_functional_norms(
     return events
 
 
+def _resolve_linear_slice(
+    cur: fx.Node,
+    modules: dict[str, nn.Module],
+) -> tuple[fx.Node, nn.Linear, int, int] | None:
+    """Resolve a single-consumer ``narrow`` or ``getitem(split/chunk)`` of ``nn.Linear``."""
+    if len(cur.users) != 1:
+        return None
+    if cur.op == "call_function" and cur.target is torch.narrow and len(cur.args) == 4:
+        src, dim, start, length = cur.args
+        if not (
+            isinstance(src, fx.Node)
+            and isinstance(dim, int)
+            and not isinstance(dim, bool)
+            and isinstance(start, int)
+            and not isinstance(start, bool)
+            and isinstance(length, int)
+            and not isinstance(length, bool)
+        ):
+            return None
+    elif cur.op == "call_function" and cur.target is operator.getitem and len(cur.args) == 2:
+        split_node, idx = cur.args
+        if not (
+            isinstance(split_node, fx.Node)
+            and isinstance(idx, int)
+            and not isinstance(idx, bool)
+            and idx >= 0
+            and split_node.op == "call_function"
+            and split_node.target in (torch.split, torch.chunk)
+            and len(split_node.args) >= 2
+            and isinstance(split_node.args[0], fx.Node)
+        ):
+            return None
+        # Ensure every user of split_node is a getitem and no sibling reads the same idx.
+        for u in split_node.users:
+            if u.op != "call_function" or u.target is not operator.getitem or len(u.args) != 2:
+                return None
+            if u is not cur and u.args[1] == idx:
+                return None
+        src = split_node.args[0]
+        src_tm = src.meta.get("tensor_meta")
+        src_shape = src.meta.get("markat_shape") or (
+            tuple(src_tm.shape) if src_tm is not None else None
+        )
+        if not isinstance(src_shape, tuple) or not src_shape:
+            return None
+        dim = split_node.kwargs.get("dim", split_node.args[2] if len(split_node.args) > 2 else 0)
+        if not isinstance(dim, int) or isinstance(dim, bool):
+            return None
+        norm_dim = dim if dim >= 0 else len(src_shape) + dim
+        if norm_dim != len(src_shape) - 1 or not isinstance(src_shape[-1], int):
+            return None
+        total = src_shape[-1]
+        spec = split_node.args[1]
+        if split_node.target is torch.chunk:
+            if not isinstance(spec, int) or isinstance(spec, bool) or spec <= 0:
+                return None
+            chunk_sz = (total + spec - 1) // spec
+            start = idx * chunk_sz
+            length = min(chunk_sz, max(total - start, 0))
+        else:
+            if isinstance(spec, int) and not isinstance(spec, bool) and spec > 0:
+                start = idx * spec
+                length = min(spec, max(total - start, 0))
+            elif isinstance(spec, (tuple, list)) and all(
+                isinstance(s, int) and not isinstance(s, bool) and s > 0 for s in spec
+            ):
+                if idx >= len(spec):
+                    return None
+                start = sum(spec[:idx])
+                length = spec[idx]
+            else:
+                return None
+        dim = norm_dim
+    else:
+        return None
+
+    if src.op != "call_module":
+        return None
+    mod = modules.get(str(src.target))
+    if not isinstance(mod, nn.Linear):
+        return None
+    src_tm = src.meta.get("tensor_meta")
+    src_shape = src.meta.get("markat_shape") or (
+        tuple(src_tm.shape) if src_tm is not None else None
+    )
+    if not isinstance(src_shape, tuple) or not src_shape or src_shape[-1] != mod.out_features:
+        return None
+    norm_dim = dim if dim >= 0 else len(src_shape) + dim
+    if norm_dim != len(src_shape) - 1:
+        return None
+    if start < 0 or length <= 0 or start + length > mod.out_features:
+        return None
+    return src, mod, start, length
+
+
+def _extract_offset_vector(
+    gm: fx.GraphModule,
+    offset_arg: Any,
+    length: int,
+    chain_ndim: int,
+    channel_axis: int,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> torch.Tensor | None:
+    """Convert a static scalar or aligned per-channel offset tensor into shape ``(length,)``."""
+    if isinstance(offset_arg, (int, float)) and not isinstance(offset_arg, bool):
+        if not math.isfinite(float(offset_arg)):
+            return None
+        return torch.full((length,), float(offset_arg), dtype=dtype, device=device)
+    if isinstance(offset_arg, fx.Node):
+        t = _static_tensor(gm, offset_arg)
+        if t is None or t.is_complex() or not torch.isfinite(t).all():
+            return None
+        if t.numel() == 1:
+            return torch.full((length,), float(t.item()), dtype=dtype, device=device)
+        if t.ndim <= chain_ndim:
+            padded = (1,) * (chain_ndim - t.ndim) + tuple(t.shape)
+            if padded[channel_axis] == length and all(
+                d == 1 for idx, d in enumerate(padded) if idx != channel_axis
+            ):
+                return t.reshape(length).to(dtype=dtype, device=device)
+    return None
+
+
+def _has_overlapping_slice_consumer(
+    src: fx.Node,
+    cur: fx.Node,
+    start: int,
+    length: int,
+    src_ndim: int,
+    modules: dict[str, nn.Module],
+) -> bool:
+    """True when another consumer of *src* may read channels in ``[start, start + length)``."""
+    end = start + length
+    cur_parent = cur.args[0] if cur.op == "call_function" and cur.target is operator.getitem else None
+    for user in src.users:
+        if user is cur:
+            continue
+        if user is cur_parent:
+            # Sibling getitems of the same split/chunk are disjoint (validated in _resolve_linear_slice).
+            continue
+        if user.op == "call_function" and user.target is torch.narrow and len(user.args) == 4:
+            _, u_dim, u_start, u_len = user.args
+            if (
+                isinstance(u_dim, int)
+                and not isinstance(u_dim, bool)
+                and isinstance(u_start, int)
+                and not isinstance(u_start, bool)
+                and isinstance(u_len, int)
+                and not isinstance(u_len, bool)
+            ):
+                norm_u_dim = u_dim if u_dim >= 0 else src_ndim + u_dim
+                if norm_u_dim != src_ndim - 1:
+                    return True
+                if u_start < end and start < u_start + u_len:
+                    return True
+                continue
+        if user.op == "call_function" and user.target in (torch.split, torch.chunk):
+            for gi in user.users:
+                resolved = _resolve_linear_slice(gi, modules)
+                if resolved is None:
+                    return True
+                _, _, gi_start, gi_len = resolved
+                if gi_start < end and start < gi_start + gi_len:
+                    return True
+            continue
+        return True
+    return False
+
+
+def _fold_linear_bias_offsets(
+    gm: fx.GraphModule,
+    modules: dict[str, nn.Module],
+    skip_rewrites: set[str] | None,
+) -> list[RewriteEvent]:
+    """Fold ``1.0 + unsqueeze(slice(Linear(c)))`` offsets into Linear bias (MKT-1704)."""
+    events: list[RewriteEvent] = []
+    for node in list(gm.graph.nodes):
+        if not _is_affine_op(node, _AFFINE_ADD_TARGETS, "add"):
+            continue
+        if len(node.args) != 2 or node.kwargs:
+            continue
+        a, b = node.args
+        matched: tuple[fx.Node, Any, fx.Node, nn.Linear, int, int, list[int]] | None = None
+        for chain_arg, off_arg in ((a, b), (b, a)):
+            if not isinstance(chain_arg, fx.Node):
+                continue
+            cur = chain_arg
+            ok_chain = True
+            unsqueeze_dims: list[int] = []
+            while (
+                (cur.op == "call_function" and cur.target is torch.unsqueeze)
+                or (cur.op == "call_method" and cur.target == "unsqueeze")
+            ) and cur.args:
+                u_dim = cur.kwargs.get("dim", cur.args[1] if len(cur.args) > 1 else None)
+                if (
+                    len(cur.users) != 1
+                    or not isinstance(cur.args[0], fx.Node)
+                    or not isinstance(u_dim, int)
+                    or isinstance(u_dim, bool)
+                ):
+                    ok_chain = False
+                    break
+                unsqueeze_dims.append(u_dim)
+                cur = cur.args[0]
+            if not ok_chain:
+                continue
+            resolved = _resolve_linear_slice(cur, modules)
+            if resolved is not None:
+                src, mod, start, length = resolved
+                matched = (chain_arg, off_arg, src, mod, start, length, unsqueeze_dims)
+                break
+        if matched is None:
+            continue
+        chain_arg, off_arg, src, mod, start, length, unsqueeze_dims = matched
+        if _is_meta_module(mod) or not _can_mutate_module(gm, str(src.target)):
+            continue
+        src_tm = src.meta.get("tensor_meta")
+        src_shape = src.meta.get("markat_shape") or (
+            tuple(src_tm.shape) if src_tm is not None else ()
+        )
+        src_ndim = len(src_shape)
+        chain_ndim = src_ndim
+        channel_axis = src_ndim - 1
+        for u_dim in reversed(unsqueeze_dims):
+            norm_u = u_dim if u_dim >= 0 else chain_ndim + 1 + u_dim
+            if norm_u <= channel_axis:
+                channel_axis += 1
+            chain_ndim += 1
+        slice_node = chain_arg
+        while (
+            (slice_node.op == "call_function" and slice_node.target is torch.unsqueeze)
+            or (slice_node.op == "call_method" and slice_node.target == "unsqueeze")
+        ):
+            slice_node = slice_node.args[0]
+        if _has_overlapping_slice_consumer(src, slice_node, start, length, src_ndim, modules):
+            continue
+        offset_vec = _extract_offset_vector(
+            gm, off_arg, length, chain_ndim, channel_axis, mod.weight.dtype, mod.weight.device
+        )
+        if offset_vec is None:
+            continue
+        key = next_rewrite_key(gm, "affine_folding", "linear_bias_offset_fold")
+        if skip_rewrites and key in skip_rewrites:
+            continue
+        new_lin = copy.deepcopy(mod)
+        if new_lin.bias is None:
+            new_lin.bias = nn.Parameter(
+                torch.zeros(
+                    new_lin.out_features,
+                    dtype=new_lin.weight.dtype,
+                    device=new_lin.weight.device,
+                ),
+                requires_grad=new_lin.weight.requires_grad,
+            )
+        with torch.no_grad():
+            new_lin.bias[start : start + length] += offset_vec
+        _set_submodule(gm, str(src.target), new_lin)
+        modules[str(src.target)] = new_lin
+        lineage_raw = node.meta.get("markat_lineage")
+        carried = (lineage_raw,) if lineage_raw is not None else ()
+        node.replace_all_uses_with(chain_arg)
+        gm.graph.erase_node(node)
+        events.append(
+            RewriteEvent(
+                phase="affine_folding",
+                rule_name="linear_bias_offset_fold",
+                description=f"Folded constant offset into {src.target}.bias[{start}:{start + length}]",
+                rewrite_id=key,
+                target_nodes=(src.name,),
+                carried_lineage=carried,
+            )
+        )
+    return events
+
+
 def fold_affine_norms(
     gm: fx.GraphModule, skip_rewrites: set[str] | None = None
 ) -> list[RewriteEvent]:
@@ -1455,6 +1732,8 @@ def fold_affine_norms(
                 )
                 if event is not None:
                     events.append(event)
+
+    events.extend(_fold_linear_bias_offsets(gm, modules, skip_rewrites))
 
     if events:
         gm.graph.eliminate_dead_code()
