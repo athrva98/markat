@@ -68,7 +68,7 @@ mod python_api {
     use pyo3::prelude::*;
     use pyo3::types::{PyAny, PyList, PyTuple};
 
-    use crate::cost::{CostClass, CostContext, CostDim, CostNode};
+    use crate::cost::{CostClass, CostContext, CostDim, CostNode, CostVec};
     use crate::egraph::{Attr, ClassMeta, Dim, EGraph, ENode};
     use crate::ematching::{ematch, Pattern, Subst};
     use crate::extract_dag::{Island, NodeSpec};
@@ -950,20 +950,15 @@ mod python_api {
     /// reference order, and the root e-class indices. Returning the selection
     /// (one e-node index per materialised class, `None` otherwise) together
     /// with the search provenance makes the two engines directly comparable.
-    #[allow(clippy::too_many_arguments)]
-    fn solve_dag_py(
-        py: Python<'_>,
+    fn build_island_from_py(
         num_classes: usize,
-        node_classes: Vec<usize>,
-        node_costs: Vec<f64>,
-        node_children: Vec<Vec<usize>>,
-        node_refs: Vec<Vec<usize>>,
-        roots: Vec<usize>,
-        max_exact_nodes: usize,
-        max_expansions: usize,
+        node_classes: &[usize],
+        node_costs: &[f64],
+        node_children: &[Vec<usize>],
+        node_refs: &[Vec<usize>],
+        roots: &[usize],
         class_bytes: Option<Vec<f64>>,
-        max_peak_memory_bytes: Option<f64>,
-    ) -> PyResult<crate::extract_dag::Solution> {
+    ) -> PyResult<Island> {
         let count = node_classes.len();
         if node_costs.len() != count || node_children.len() != count || node_refs.len() != count {
             return Err(PyValueError::new_err(
@@ -981,13 +976,6 @@ mod python_api {
             if cb.iter().any(|&b| !b.is_finite() || b < 0.0) {
                 return Err(PyValueError::new_err(
                     "extract_dag class_bytes entries must be finite and non-negative",
-                ));
-            }
-        }
-        if let Some(budget) = max_peak_memory_bytes {
-            if !budget.is_finite() || budget < 0.0 {
-                return Err(PyValueError::new_err(
-                    "extract_dag max_peak_memory_bytes must be finite and non-negative",
                 ));
             }
         }
@@ -1013,17 +1001,50 @@ mod python_api {
                 refs: node_refs[index].clone(),
             });
         }
-        for &root in &roots {
+        for &root in roots {
             if root >= num_classes {
                 return Err(PyValueError::new_err(format!(
                     "root references unknown e-class {root}"
                 )));
             }
         }
-        let mut island = Island::new(num_classes, nodes, roots);
+        let mut island = Island::new(num_classes, nodes, roots.to_vec());
         if let Some(cb) = class_bytes {
             island = island.with_class_bytes(cb);
         }
+        Ok(island)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn solve_dag_py(
+        py: Python<'_>,
+        num_classes: usize,
+        node_classes: Vec<usize>,
+        node_costs: Vec<f64>,
+        node_children: Vec<Vec<usize>>,
+        node_refs: Vec<Vec<usize>>,
+        roots: Vec<usize>,
+        max_exact_nodes: usize,
+        max_expansions: usize,
+        class_bytes: Option<Vec<f64>>,
+        max_peak_memory_bytes: Option<f64>,
+    ) -> PyResult<crate::extract_dag::Solution> {
+        if let Some(budget) = max_peak_memory_bytes {
+            if !budget.is_finite() || budget < 0.0 {
+                return Err(PyValueError::new_err(
+                    "extract_dag max_peak_memory_bytes must be finite and non-negative",
+                ));
+            }
+        }
+        let island = build_island_from_py(
+            num_classes,
+            &node_classes,
+            &node_costs,
+            &node_children,
+            &node_refs,
+            &roots,
+            class_bytes,
+        )?;
         // The search never calls back into Python, so release the GIL for its
         // whole duration.
         Ok(py.allow_threads(move || {
@@ -1357,12 +1378,84 @@ mod python_api {
             .map_err(|reason| PyValueError::new_err(format!("{PRICING_FALLBACK_PREFIX}{reason}")))
     }
 
+    /// Python-facing Pareto candidate: `(selection, cost_vec, exact, expansions)`.
+    type PyParetoCandidate = (Vec<Option<usize>>, PyCostVec, bool, usize);
+
+    /// Extract up to `max_k` Pareto-undominated acyclic DAGs under 5-axis CostVec (MKT-1808).
+    #[pyfunction]
+    #[pyo3(signature = (num_classes, node_classes, node_costs, node_children, node_refs, roots, max_k, max_expansions, class_bytes=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn extract_pareto_k(
+        py: Python<'_>,
+        num_classes: usize,
+        node_classes: Vec<usize>,
+        node_costs: Vec<PyCostVec>,
+        node_children: Vec<Vec<usize>>,
+        node_refs: Vec<Vec<usize>>,
+        roots: Vec<usize>,
+        max_k: usize,
+        max_expansions: usize,
+        class_bytes: Option<Vec<f64>>,
+    ) -> PyResult<Vec<PyParetoCandidate>> {
+        let count = node_classes.len();
+        if node_costs.len() != count {
+            return Err(PyValueError::new_err(
+                "extract_pareto_k island arrays must have equal length",
+            ));
+        }
+        let zero_costs = vec![0.0_f64; count];
+        let island = build_island_from_py(
+            num_classes,
+            &node_classes,
+            &zero_costs,
+            &node_children,
+            &node_refs,
+            &roots,
+            class_bytes,
+        )?;
+        let cost_vecs: Vec<CostVec> = node_costs
+            .into_iter()
+            .map(
+                |(flops, mem_bytes, op_launches, layout_copies, peak_live_bytes)| {
+                    CostVec::new(
+                        flops,
+                        mem_bytes,
+                        op_launches,
+                        layout_copies,
+                        peak_live_bytes,
+                    )
+                },
+            )
+            .collect();
+        let frontier = py.allow_threads(move || {
+            crate::extract_dag::extract_pareto_k(&island, &cost_vecs, max_k, max_expansions)
+        });
+        Ok(frontier
+            .into_iter()
+            .map(|cand| {
+                (
+                    cand.selection,
+                    (
+                        cand.cost_vec.flops,
+                        cand.cost_vec.mem_bytes,
+                        cand.cost_vec.op_launches,
+                        cand.cost_vec.layout_copies,
+                        cand.cost_vec.peak_live_bytes,
+                    ),
+                    cand.exact,
+                    cand.expansions,
+                )
+            })
+            .collect())
+    }
+
     /// Python extension module entry point.
     #[pymodule]
     fn _egraph_rs(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.add_class::<RustEGraph>()?;
         module.add_function(wrap_pyfunction!(extract_dag, module)?)?;
         module.add_function(wrap_pyfunction!(extract_dag_bounded, module)?)?;
+        module.add_function(wrap_pyfunction!(extract_pareto_k, module)?)?;
         module.add_function(wrap_pyfunction!(price_enodes, module)?)?;
         module.add_function(wrap_pyfunction!(price_enodes_vec, module)?)?;
         module.add("__version__", env!("CARGO_PKG_VERSION"))?;
