@@ -2043,6 +2043,8 @@ mod python_api {
                         None,
                         None,
                         None,
+                        None,
+                        0,
                     )
                     .unwrap();
                 let empty_attrs = PyTuple::empty(py);
@@ -2061,6 +2063,8 @@ mod python_api {
                         None,
                         None,
                         None,
+                        None,
+                        0,
                     )
                     .unwrap();
                 let n2 = eg
@@ -2078,6 +2082,8 @@ mod python_api {
                         None,
                         None,
                         None,
+                        None,
+                        0,
                     )
                     .unwrap();
                 eg.saturate(py, vec!["double_neg".to_string()], 4, 1000);
@@ -2147,6 +2153,8 @@ mod python_api {
                         None,
                         None,
                         None,
+                        None,
+                        0,
                     )
                     .unwrap();
                 let declined = eg
