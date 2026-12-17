@@ -1,0 +1,1 @@
+- **Passes (MKT-1702, #538):** Absorb trailing finite Python `float`/`int` scalar multiplications into single-use `Conv`/`Linear` weights and biases in `fold_affine_chains`, and deduplicate repeated pure `get_attr` loads in `eliminate_identities_and_cse`.

@@ -339,6 +339,25 @@ def _other_operand(node: fx.Node, expected: fx.Node) -> fx.Node | None:
     return None
 
 
+def _scalar_operand(node: fx.Node, expected: fx.Node) -> float | None:
+    """Return a finite Python float/int scalar operand paired with ``expected``, else ``None``."""
+    if node.op not in ("call_function", "call_method") or len(node.args) != 2 or node.kwargs:
+        return None
+    lhs, rhs = node.args
+    if lhs is expected:
+        other = rhs
+    elif rhs is expected:
+        other = lhs
+    else:
+        return None
+    if isinstance(other, bool) or not isinstance(other, (int, float)):
+        return None
+    val = float(other)
+    if not math.isfinite(val):
+        return None
+    return val
+
+
 def _is_affine_op(node: fx.Node, targets: frozenset[Any], method: str) -> bool:
     if node.op == "call_function":
         return node.target in targets
@@ -502,34 +521,43 @@ def _fold_per_channel_scale(
     modules: dict[str, nn.Module],
     producer: fx.Node,
     mul_node: fx.Node,
-    scale_node: fx.Node,
+    scale_operand: fx.Node | float,
     skip_rewrites: set[str] | None = None,
 ) -> RewriteEvent | None:
-    """Fold a trailing static per-channel ``mul`` (e.g. LayerScale) into Conv/Linear."""
+    """Fold a trailing static per-channel or scalar ``mul`` into Conv/Linear."""
     if not _can_mutate_module(gm, str(producer.target)):
         return None
     mod = modules[str(producer.target)]
     if _is_meta_module(mod):
         return None
-    scale = _static_tensor(gm, scale_node)
-    if scale is None:
-        return None
-    out_shape = producer.meta.get("markat_shape")
-    out_rank = len(out_shape) if out_shape is not None else None
-    scale_flat = _normalize_per_channel(scale, mod, out_rank)
-    if scale_flat is None:
-        return None
-
     weight = mod.weight.detach()
-    if scale_flat.dtype != weight.dtype or scale_flat.device != weight.device:
-        return None
+    if isinstance(scale_operand, float):
+        if not weight.is_floating_point():
+            return None
+        scale_flat: torch.Tensor | float = scale_operand
+    else:
+        scale = _static_tensor(gm, scale_operand)
+        if scale is None:
+            return None
+        out_shape = producer.meta.get("markat_shape")
+        out_rank = len(out_shape) if out_shape is not None else None
+        scale_flat_t = _normalize_per_channel(scale, mod, out_rank)
+        if scale_flat_t is None:
+            return None
+        if scale_flat_t.dtype != weight.dtype or scale_flat_t.device != weight.device:
+            return None
+        scale_flat = scale_flat_t
+
     key = next_rewrite_key(gm, "affine_folding", "per_channel_scale_fold")
     if skip_rewrites and key in skip_rewrites:
         return None
     lineage_raw = mul_node.meta.get("markat_lineage")
     carried = (lineage_raw,) if lineage_raw is not None else ()
 
-    new_weight = _apply_per_channel_scale(weight, scale_flat, mod)
+    if isinstance(scale_flat, float):
+        new_weight = weight * scale_flat
+    else:
+        new_weight = _apply_per_channel_scale(weight, scale_flat, mod)
     folded = copy.deepcopy(mod)
     with torch.no_grad():
         folded.weight.copy_(new_weight)
@@ -1725,10 +1753,12 @@ def fold_affine_norms(
         if _is_affine_op(first, _AFFINE_MUL_TARGETS, "mul") and not (
             second.op == "call_function" and second.target in _AFFINE_ADD_TARGETS and bool(second.kwargs)
         ):
-            scale_node = _other_operand(first, producer)
-            if scale_node is not None:
+            scale_operand: fx.Node | float | None = _other_operand(first, producer)
+            if scale_operand is None:
+                scale_operand = _scalar_operand(first, producer)
+            if scale_operand is not None:
                 event = _fold_per_channel_scale(
-                    gm, modules, producer, first, scale_node, skip_rewrites
+                    gm, modules, producer, first, scale_operand, skip_rewrites
                 )
                 if event is not None:
                     events.append(event)

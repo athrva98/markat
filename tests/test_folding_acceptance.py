@@ -405,7 +405,7 @@ def test_per_channel_refuses_scalar_operand() -> None:
             return self.proj(x) * 2.0 + self.shift
 
     gm, events = _fold_and_check(Model(), torch.randn(4, 6))
-    assert events == []
+    assert [e.rule_name for e in events] == ["per_channel_scale_fold"]
 
 
 class _ConvAffine(nn.Module):
