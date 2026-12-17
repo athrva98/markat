@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import copy
 import time
 from typing import Any, Sequence
 
@@ -154,7 +155,12 @@ def _record_resynthesis_skipped(gm: fx.GraphModule, report: SimplificationReport
 class MarkatSimplifier:
     """Multi-phase PyTorch graph simplifier combining e-graphs, structure exploitation, and quantization."""
 
-    def __init__(self, config: SimplificationConfig | None = None) -> None:
+    def __init__(
+        self,
+        config: SimplificationConfig | None = None,
+        *,
+        calibration_cache: dict[tuple[Any, ...], Any] | None = None,
+    ) -> None:
         self.config = config or SimplificationConfig()
         self.cost_model = RooflineCostModel(self.config.hardware)
         # MKT-302: Hessians are accumulated only when GPTQ will consume them.
@@ -162,6 +168,49 @@ class MarkatSimplifier:
             collect_hessian=self.config.quantization.enable_gptq,
             sensitivity_estimator=self.config.quantization.sensitivity_estimator,
         )
+        self._calibration_cache = calibration_cache
+
+    def _calibration_cache_key(
+        self,
+        gm: fx.GraphModule,
+        cal_batches: list[tuple[Any, ...]],
+    ) -> tuple[Any, ...]:
+        """Build a deterministic cache key for ``(gm, cal_batches, profiler)``."""
+        param_sig: list[tuple[Any, ...]] = []
+        for name, param in gm.named_parameters():
+            det = param.detach()
+            if det.numel() == 0:
+                sample: Any = 0.0
+            elif det.numel() <= 4096:
+                sample = float(det.sum().item())
+            else:
+                flat = det.reshape(-1)
+                sample = (float(flat[0].item()), float(flat[-1].item()))
+            param_sig.append((name, tuple(det.shape), str(det.dtype), str(det.device), sample))
+        buf_sig = tuple(
+            (name, tuple(buf.shape), str(buf.dtype), str(buf.device))
+            for name, buf in gm.named_buffers()
+        )
+        batch_sig_list: list[tuple[Any, ...]] = []
+        for batch in cal_batches:
+            for t in batch:
+                if isinstance(t, torch.Tensor):
+                    det_t = t.detach()
+                    t_sum = float(det_t.float().sum().item()) if det_t.numel() > 0 else 0.0
+                    batch_sig_list.append(
+                        (tuple(det_t.shape), str(det_t.dtype), str(det_t.device), t_sum)
+                    )
+        batch_sig = tuple(batch_sig_list)
+        oc_weights = self.config.quantization.output_channel_weights
+        profiler_sig = (
+            self.profiler.collect_hessian,
+            self.profiler.sensitivity_estimator,
+            tuple(oc_weights) if oc_weights is not None else None,
+            self.profiler.num_bins,
+            self.profiler.max_tokens_per_layer,
+            self.profiler.max_conv_samples,
+        )
+        return (str(gm.graph), tuple(param_sig), buf_sig, batch_sig, profiler_sig)
 
     def _simplify_region(
         self,
@@ -611,11 +660,23 @@ class MarkatSimplifier:
                 report, "quantization", self.config.record_phase_wall_time
             )
             _scan("quantization", gm)
-            profile = self.profiler.collect_layer_activations_and_sensitivity(
-                gm,
-                cal_batches,
-                output_channel_weights=self.config.quantization.output_channel_weights,
-            )
+            if self._calibration_cache is not None and cal_batches:
+                cache_key = self._calibration_cache_key(gm, cal_batches)
+                cached_profile = self._calibration_cache.get(cache_key)
+                if cached_profile is None:
+                    cached_profile = self.profiler.collect_layer_activations_and_sensitivity(
+                        gm,
+                        cal_batches,
+                        output_channel_weights=self.config.quantization.output_channel_weights,
+                    )
+                    self._calibration_cache[cache_key] = copy.copy(cached_profile)
+                profile = copy.copy(cached_profile)
+            else:
+                profile = self.profiler.collect_layer_activations_and_sensitivity(
+                    gm,
+                    cal_batches,
+                    output_channel_weights=self.config.quantization.output_channel_weights,
+                )
             if baseline_outputs:
                 profile.reference_outputs = baseline_outputs
             applied_quant: set[str] = set()

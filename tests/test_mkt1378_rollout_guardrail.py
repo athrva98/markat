@@ -252,7 +252,7 @@ def test_guardrail_uses_live_configured_floor() -> None:
 
 
 def test_unreachable_floor_exhausts_ladder_to_fp32_both_graphs() -> None:
-    cfg = _hoist_config(min_sqnr_db=200.0)
+    cfg = _hoist_config(min_sqnr_db=200.0, adaptive_guardrail_ladder=False)
     snapshot = _quant_snapshot(cfg)
     _, report = _hoist(cfg, convention="noise_at_zero")
 
