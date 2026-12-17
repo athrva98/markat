@@ -2420,11 +2420,16 @@ MANIFESTS: dict[str, Manifest] = {
         "arch87_encodec_rvq",
         "sequence_1d",
         rule_multiset={
-            "algebraic_egraph:layout_canonical_transpose": 2,
+            "algebraic_egraph:layout_canonical_transpose": 1,
+            "algebraic_egraph:layout_canonical_transpose+layout_canonical_unsqueeze": 1,
+            "canonicalize:cdist_to_l2_norm": 1,
             "canonicalize:transpose_to_function": 2,
             "constant_folding:compile_time_const_eval": 1,
         },
-        egraph_rule_multiset={"layout_canonical_transpose": 2},
+        egraph_rule_multiset={
+            "layout_canonical_transpose": 2,
+            "layout_canonical_unsqueeze": 1,
+        },
         node_delta=0,
         flops_delta=0.0,
         param_byte_delta=0.0,
@@ -2444,7 +2449,7 @@ MANIFESTS: dict[str, Manifest] = {
         rule_multiset={"cleanup:identity_and_cse": 1},
         egraph_rule_multiset={},
         node_delta=-6,
-        flops_delta=0.0,
+        flops_delta=-12288.0,
         param_byte_delta=0.0,
     ),
     "arch90_kalmannet_gain": _manifest(
