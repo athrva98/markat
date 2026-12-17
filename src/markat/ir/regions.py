@@ -35,13 +35,16 @@ import torch
 import torch.fx as fx
 import torch.nn as nn
 
+from markat.diagnostics.provenance import next_rewrite_key
 from markat.frontend.metadata import resolve_attr
 from markat.report import RewriteEvent
 
 __all__ = [
     "Region",
+    "collect_lifted_region_constants",
     "describe_regions",
     "discover_regions",
+    "prune_unused_region_operands",
     "transform_regions",
     "unroll_scan_regions",
 ]
@@ -195,6 +198,8 @@ def transform_regions(
     transform: Callable[[fx.GraphModule], Iterable[RewriteEvent] | None],
     *,
     recursive: bool = True,
+    max_depth: int = 16,
+    _depth: int = 0,
     _seen: set[int] | None = None,
 ) -> list[RewriteEvent]:
     """Apply ``transform`` to every nested region program on ``gm``.
@@ -207,11 +212,12 @@ def transform_regions(
     A nested graph is recompiled after every transform call, so a transform
     that retargets a node or changes its args/kwargs without changing the node
     set cannot leave stale generated code. With ``recursive=True`` the same
-    transform is then applied to regions nested inside that program. Shared
-    modules are visited once, which also makes a cyclic attribute layout safe.
+    transform is then applied to regions nested inside that program up to
+    ``max_depth``. Shared modules are visited once, which also makes a cyclic
+    attribute layout safe.
     """
     seen = set() if _seen is None else _seen
-    if id(gm) in seen:
+    if _depth >= max_depth or id(gm) in seen:
         return []
     seen.add(id(gm))
 
@@ -227,7 +233,14 @@ def transform_regions(
             subgraph.recompile()
             if recursive:
                 events.extend(
-                    transform_regions(subgraph, transform, recursive=True, _seen=seen)
+                    transform_regions(
+                        subgraph,
+                        transform,
+                        recursive=True,
+                        max_depth=max_depth,
+                        _depth=_depth + 1,
+                        _seen=seen,
+                    )
                 )
     return events
 
@@ -472,4 +485,135 @@ def unroll_scan_regions(
         if plan is None:
             continue
         events.append(_unroll_one_scan(gm, node, plan))
+    return events
+
+
+def _region_operand_spec(
+    gm: fx.GraphModule, region: Region
+) -> tuple[
+    fx.GraphModule,
+    fx.GraphModule,
+    list[fx.Node],
+    list[fx.Node],
+    tuple[fx.Node, ...],
+    int,
+] | None:
+    """Resolve unshared ``cond`` / ``while_loop`` branch graphs and prunable operands."""
+    node = region.node
+    if region.kind not in ("cond", "while_loop") or len(node.args) != 4 or node.kwargs:
+        return None
+    if region.kind == "cond":
+        branch_nodes = (node.args[1], node.args[2])
+        offset = 0
+    else:
+        branch_nodes = (node.args[0], node.args[1])
+        carried = node.args[2]
+        if not isinstance(carried, (tuple, list)):
+            return None
+        offset = len(carried)
+    operands = node.args[3]
+    if not isinstance(operands, (tuple, list)) or not all(
+        isinstance(op, fx.Node) for op in operands
+    ):
+        return None
+    if not all(
+        isinstance(b, fx.Node) and b.op == "get_attr" and len(b.users) == 1
+        for b in branch_nodes
+    ):
+        return None
+    resolved: list[fx.GraphModule] = []
+    for b in branch_nodes:
+        item = _resolve_subgraph(gm, b, 0)
+        if item is None:
+            return None
+        resolved.append(item[1])
+    sg0, sg1 = resolved
+    if id(sg0) == id(sg1):
+        return None
+    phs0 = [n for n in sg0.graph.nodes if n.op == "placeholder"]
+    phs1 = [n for n in sg1.graph.nodes if n.op == "placeholder"]
+    if len(phs0) != offset + len(operands) or len(phs1) != offset + len(operands):
+        return None
+    return sg0, sg1, phs0, phs1, tuple(operands), offset
+
+
+def collect_lifted_region_constants(gm: fx.GraphModule) -> dict[int, dict[fx.Node, Any]]:
+    """Map unshared ``cond``/``while_loop`` branch placeholders to lifted constant values."""
+    result: dict[int, dict[fx.Node, Any]] = {}
+    for region in discover_regions(gm):
+        spec = _region_operand_spec(gm, region)
+        if spec is None:
+            continue
+        sg0, sg1, phs0, phs1, operands, offset = spec
+        env0: dict[fx.Node, Any] = {}
+        env1: dict[fx.Node, Any] = {}
+        for idx, op in enumerate(operands):
+            if op.op != "get_attr":
+                continue
+            try:
+                val = resolve_attr(gm, str(op.target))
+            except (AttributeError, KeyError, TypeError):
+                continue
+            if isinstance(val, torch.Tensor) and val.is_meta:
+                continue
+            if isinstance(val, (torch.Tensor, int, float, bool)):
+                env0[phs0[offset + idx]] = val
+                env1[phs1[offset + idx]] = val
+        if env0:
+            result[id(sg0)] = env0
+            result[id(sg1)] = env1
+    return result
+
+
+def prune_unused_region_operands(
+    gm: fx.GraphModule, skip_rewrites: set[str] | None = None
+) -> list[RewriteEvent]:
+    """Prune unused lifted operands from ``cond`` and ``while_loop`` regions."""
+    events: list[RewriteEvent] = []
+    pruned_any = False
+    for region in discover_regions(gm):
+        spec = _region_operand_spec(gm, region)
+        if spec is None:
+            continue
+        sg0, sg1, phs0, phs1, operands, offset = spec
+        unused_indices = [
+            idx
+            for idx in range(len(operands))
+            if len(phs0[offset + idx].users) == 0 and len(phs1[offset + idx].users) == 0
+        ]
+        if not unused_indices:
+            continue
+        key = next_rewrite_key(gm, "region_control_flow", "prune_unused_region_operands")
+        if skip_rewrites and key in skip_rewrites:
+            continue
+        unused_set = set(unused_indices)
+        for idx in unused_indices:
+            sg0.graph.erase_node(phs0[offset + idx])
+            sg1.graph.erase_node(phs1[offset + idx])
+        sg0.graph.eliminate_dead_code()
+        sg1.graph.eliminate_dead_code()
+        sg0.recompile()
+        sg1.recompile()
+        kept_operands = tuple(
+            op for idx, op in enumerate(operands) if idx not in unused_set
+        )
+        args = list(region.node.args)
+        args[3] = kept_operands
+        region.node.args = tuple(args)
+        pruned_any = True
+        events.append(
+            RewriteEvent(
+                phase="region_control_flow",
+                rule_name="prune_unused_region_operands",
+                description=(
+                    f"Pruned {len(unused_indices)} unused lifted operand(s) from "
+                    f"{region.kind} node {region.node.name}"
+                ),
+                rewrite_id=key,
+                target_nodes=(region.node.name,),
+            )
+        )
+    if pruned_any:
+        gm.graph.eliminate_dead_code()
+        gm.recompile()
     return events

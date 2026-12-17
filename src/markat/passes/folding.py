@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import copy
 import operator
+from collections.abc import Collection, Mapping
 from typing import Any
 
 import torch
@@ -79,7 +80,10 @@ def _fold_target_is_impure(target: Any) -> bool:
     )
 
 
-def fold_constants_has_candidates(index: OpTypeIndex) -> bool:
+def fold_constants_has_candidates(
+    index: OpTypeIndex,
+    seed_nodes: Collection[Any] | None = None,
+) -> bool:
     """True when ``fold_constants`` could fold any node (MKT-1358).
 
     Exact candidate definition (the folder's single in-order pass): a
@@ -115,7 +119,7 @@ def fold_constants_has_candidates(index: OpTypeIndex) -> bool:
     """
     if index.untrusted:
         return True
-    seeds: set[Any] = set()
+    seeds: set[Any] = set(seed_nodes) if seed_nodes else set()
     for node, op, target, inputs in index.node_structure:
         if op == "get_attr":
             seeds.add(node)
@@ -130,12 +134,14 @@ def fold_constants_has_candidates(index: OpTypeIndex) -> bool:
 
 
 def fold_constants(
-    gm: fx.GraphModule, skip_rewrites: set[str] | None = None
+    gm: fx.GraphModule,
+    skip_rewrites: set[str] | None = None,
+    seed_env: Mapping[fx.Node, Any] | None = None,
 ) -> list[RewriteEvent]:
     """Evaluate all pure static subgraphs (depending only on parameters/buffers/literals) at compile time."""
     events: list[RewriteEvent] = []
     modules = dict(gm.named_modules())
-    env: dict[fx.Node, Any] = {}
+    env: dict[fx.Node, Any] = dict(seed_env) if seed_env else {}
     folded_nodes: list[fx.Node] = []
 
     for node in list(gm.graph.nodes):

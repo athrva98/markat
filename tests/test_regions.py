@@ -1590,3 +1590,170 @@ def test_unroll_scan_skips_non_scan_graphs() -> None:
     assert unroll_scan_regions(gm) == []
     # ``export_onnx`` also accepts plain modules before tracing.
     assert unroll_scan_regions(nn.Linear(3, 3).eval()) == []
+
+
+def test_cond_and_while_loop_region_optimization_and_operand_pruning() -> None:
+    """MKT-1714 (#550): fold lifted constants, CSE/identity-elide, and prune unused operands."""
+    from markat.config import QuantizationConfig, SimplificationConfig
+    from markat.ir.regions import collect_lifted_region_constants, prune_unused_region_operands
+    from markat.simplifier import MarkatSimplifier
+
+    class _CondOpt(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.register_buffer("c1", torch.full((2, 4), 2.0))
+            self.register_buffer("c2", torch.full((2, 4), 3.0))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            def true_fn(t: torch.Tensor) -> torch.Tensor:
+                c = self.c1 + self.c2
+                a = t + 1.0
+                b = t + 1.0
+                return a + b + c
+
+            def false_fn(t: torch.Tensor) -> torch.Tensor:
+                return (t * 1.0) + (0.0 * self.c1)
+
+            return torch.cond(x.mean() > 0.0, true_fn, false_fn, (x,))
+
+    model_cond = _CondOpt().eval()
+    cfg = SimplificationConfig(quantization=QuantizationConfig(enabled=False))
+    simplifier = MarkatSimplifier(cfg)
+    x_pos = torch.ones(2, 4)
+    x_neg = -torch.ones(2, 4)
+    gm_cond, report_cond = simplifier.simplify(model_cond, (x_pos,))
+
+    assert any(e.rule_name == "prune_unused_region_operands" for e in report_cond.rewrites)
+    assert any("compile_time_const_eval" in e.rule_name for e in report_cond.rewrites)
+    cond_node = next(
+        n for n in gm_cond.graph.nodes if n.op == "call_function" and "cond" in str(n.target)
+    )
+    # Only dynamic x remains as a cond operand; lifted c1/c2 were folded & pruned.
+    assert len(cond_node.args[3]) == 1
+    assert torch.allclose(gm_cond(x_pos), model_cond(x_pos), atol=1e-5, rtol=1e-5)
+    assert torch.allclose(gm_cond(x_neg), model_cond(x_neg), atol=1e-5, rtol=1e-5)
+
+    class _WhileOpt(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.register_buffer("c1", torch.full((2, 4), 1.5))
+            self.register_buffer("c2", torch.full((2, 4), 2.5))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            i0 = torch.tensor(0)
+
+            def cond_fn(i: torch.Tensor, h: torch.Tensor) -> torch.Tensor:
+                return i < 2
+
+            def body_fn(i: torch.Tensor, h: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+                step = self.c1 + self.c2
+                return i + 1, (h * 1.0) + step * 0.1
+
+            _, h_out = torch.while_loop(cond_fn, body_fn, (i0, x))
+            return h_out
+
+    model_while = _WhileOpt().eval()
+    gm_while, report_while = simplifier.simplify(model_while, (x_pos,))
+    assert any(e.rule_name == "prune_unused_region_operands" for e in report_while.rewrites)
+    while_node = next(
+        n for n in gm_while.graph.nodes if n.op == "call_function" and "while_loop" in str(n.target)
+    )
+    assert len(while_node.args[3]) == 0
+    assert torch.allclose(gm_while(x_pos), model_while(x_pos), atol=1e-5, rtol=1e-5)
+
+    # Safety guards: shared branch graphs, max_depth, skip_rewrites, and malformed regions.
+    sg_shared = fx.symbolic_trace(nn.Linear(4, 4).eval())
+    g_shared = fx.Graph()
+    pred = g_shared.placeholder("pred")
+    inp = g_shared.placeholder("inp")
+    b_attr = g_shared.get_attr("shared_b")
+    call = g_shared.call_function(
+        torch.ops.higher_order.cond, (pred, b_attr, b_attr, (inp,))
+    )
+    g_shared.output(call)
+    root_shared = nn.Module()
+    root_shared.shared_b = sg_shared
+    gm_shared = fx.GraphModule(root_shared, g_shared)
+    assert collect_lifted_region_constants(gm_shared) == {}
+    assert prune_unused_region_operands(gm_shared) == []
+
+    # max_depth=0 stops transform_regions before descending.
+    assert transform_regions(gm_shared, lambda _sg: [], max_depth=0) == []
+
+    # Scan region and malformed while_loop / placeholder-mismatch / meta-tensor guards.
+    gm_scan, _ = _scan_gm()
+    assert prune_unused_region_operands(gm_scan) == []
+
+    g_bad_wl = fx.Graph()
+    c_attr_b = g_bad_wl.get_attr("cond_b")
+    b_attr_b = g_bad_wl.get_attr("body_b")
+    g_bad_wl.call_function(torch.ops.higher_order.while_loop, (c_attr_b, b_attr_b, 3, ()))
+    g_bad_wl.output(None)
+    root_bad_wl = nn.Module()
+    root_bad_wl.cond_b = fx.symbolic_trace(nn.Identity())
+    root_bad_wl.body_b = fx.symbolic_trace(nn.Identity())
+    gm_bad_wl = fx.GraphModule(root_bad_wl, g_bad_wl)
+    assert prune_unused_region_operands(gm_bad_wl) == []
+
+    g_mm = fx.Graph()
+    p_mm = g_mm.placeholder("p")
+    x_mm = g_mm.placeholder("x")
+    t_mm = g_mm.get_attr("t_b")
+    f_mm = g_mm.get_attr("f_b")
+    g_mm.call_function(torch.ops.higher_order.cond, (p_mm, t_mm, f_mm, (x_mm,)))
+    g_mm.output(x_mm)
+    root_mm = nn.Module()
+    root_mm.t_b = fx.symbolic_trace(nn.Identity())
+    root_mm.f_b = fx.GraphModule(nn.Module(), fx.Graph())
+    root_mm.f_b.graph.output(None)
+    gm_mm = fx.GraphModule(root_mm, g_mm)
+    assert prune_unused_region_operands(gm_mm) == []
+
+    sg_t_meta = fx.GraphModule(nn.Module(), fx.Graph())
+    mt_x = sg_t_meta.graph.placeholder("x")
+    sg_t_meta.graph.output((mt_x,))
+    sg_f_meta = fx.GraphModule(nn.Module(), fx.Graph())
+    mf_x = sg_f_meta.graph.placeholder("x")
+    sg_f_meta.graph.output((mf_x,))
+    root_meta = nn.Module()
+    root_meta.true_g = sg_t_meta
+    root_meta.false_g = sg_f_meta
+    root_meta.register_buffer("meta_buf", torch.empty(4, device="meta"))
+    g_meta = fx.Graph()
+    pm = g_meta.placeholder("pred")
+    um = g_meta.get_attr("meta_buf")
+    tm = g_meta.get_attr("true_g")
+    fm = g_meta.get_attr("false_g")
+    g_meta.output(g_meta.call_function(torch.ops.higher_order.cond, (pm, tm, fm, (um,))))
+    gm_meta = fx.GraphModule(root_meta, g_meta)
+    assert collect_lifted_region_constants(gm_meta) == {}
+
+    # skip_rewrites blocks pruning.
+    sg_t = fx.GraphModule(nn.Module(), fx.Graph())
+    t_x = sg_t.graph.placeholder("x")
+    sg_t.graph.placeholder("unused")
+    sg_t.graph.output((t_x,))
+    sg_f = fx.GraphModule(nn.Module(), fx.Graph())
+    f_x = sg_f.graph.placeholder("x")
+    sg_f.graph.placeholder("unused")
+    sg_f.graph.output((f_x,))
+    gm_skip = fx.GraphModule(nn.Module(), fx.Graph())
+    gm_skip.add_submodule("true_g", sg_t)
+    gm_skip.add_submodule("false_g", sg_f)
+    gm_skip.register_buffer("unused_buf", torch.ones(4))
+    p = gm_skip.graph.placeholder("pred")
+    x_in = gm_skip.graph.placeholder("x")
+    u_attr = gm_skip.graph.get_attr("unused_buf")
+    t_attr = gm_skip.graph.get_attr("true_g")
+    f_attr = gm_skip.graph.get_attr("false_g")
+    c_node = gm_skip.graph.call_function(
+        torch.ops.higher_order.cond, (p, t_attr, f_attr, (x_in, u_attr))
+    )
+    gm_skip.graph.output(c_node)
+    assert (
+        prune_unused_region_operands(
+            gm_skip, skip_rewrites={"region_control_flow:prune_unused_region_operands:0"}
+        )
+        == []
+    )
+    assert len(c_node.args[3]) == 2
