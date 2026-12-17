@@ -713,6 +713,22 @@ def eliminate_identities_and_cse(
         seen_exprs: dict[tuple[Any, ...], fx.Node] = {}
         impure_names = {"rand", "randn", "randint", "bernoulli", "dropout", "empty", "normal_"}
         for node in list(gm.graph.nodes):
+            if node.op == "get_attr" and isinstance(node.target, str) and not node.args and not node.kwargs:
+                if any(
+                    getattr(u.target, "__name__", str(u.target)).endswith("_")
+                    or u.target is operator.setitem
+                    for u in node.users
+                ):
+                    continue
+                expr_key: tuple[Any, ...] = ("get_attr", node.target)
+                existing = seen_exprs.get(expr_key)
+                if existing is not None and existing is not node:
+                    _replaced(node, existing)
+                    node.replace_all_uses_with(existing)
+                    cse_count += 1
+                else:
+                    seen_exprs[expr_key] = node
+                continue
             if node.op not in ("call_function", "call_method"):
                 continue
             tname = getattr(node.target, "__name__", str(node.target))
