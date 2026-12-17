@@ -133,6 +133,13 @@ class Solution:
     # Whether the selection satisfies any requested ``max_peak_memory_bytes``.
     feasible: bool = True
 
+    @property
+    def optimality_gap(self) -> float:
+        """Non-negative optimality gap ``max(0.0, total - bound)``."""
+        if not self.feasible:
+            return 0.0
+        return max(0.0, self.total - self.bound)
+
 
 CostFn = Callable[[ENode, Any], float]
 Solver = Callable[[Island, int, int], Solution]

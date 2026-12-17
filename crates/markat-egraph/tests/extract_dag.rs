@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use markat_egraph_rs::extract_dag::{
     peak_live_memory, solve_island, solve_island_with_memory_budget, Island, Mode, NodeSpec,
-    MAX_EXACT_EXPANSIONS, MAX_EXACT_NODES, TIE_EPS,
+    BOUNDED_SEARCH_MULTIPLIER, MAX_EXACT_EXPANSIONS, MAX_EXACT_NODES, TIE_EPS,
 };
 
 /// Build an island from `(class, cost, children)` triples.
@@ -541,8 +541,9 @@ fn thirty_two_layer_island_latency() {
         solution = solve_island(&island, MAX_EXACT_NODES, MAX_EXACT_EXPANSIONS);
         best = best.min(start.elapsed().as_secs_f64());
     }
-    assert_eq!(solution.mode, Mode::Greedy);
-    assert_eq!(solution.expansions, 0);
+    assert_eq!(solution.mode, Mode::Exact);
+    assert!(solution.exact);
+    assert!(solution.expansions >= 1);
     assert_eq!(solution.total, 32.0 * (1000.0 + 5.0 * 10.0 + 4.0 * 1.0));
     // MKT-217 / MKT-1414: pin deterministic solver mode, expansion count, and
     // total cost; report measured latency without a flaky wall-clock gate.
@@ -707,4 +708,101 @@ fn peak_memory_budget_enforces_combined_multi_component_root_liveness() {
         solve_island_with_memory_budget(&isl, MAX_EXACT_NODES, MAX_EXACT_EXPANSIONS, Some(120.0));
     assert!(tight_ok.feasible);
     assert_eq!(tight_ok.peak_memory_bytes, 120.0);
+}
+
+#[test]
+fn bounded_search_solves_sparse_beyond_500_nodes_exactly() {
+    // 140 consumers on fanout_island -> 140*4 + 2 = 562 irreducible candidate
+    // e-nodes (> MAX_EXACT_NODES = 500), connected as one component.
+    let isl = fanout_island(140, 600.0);
+    assert!(isl.nodes.len() > MAX_EXACT_NODES);
+    assert!(isl.nodes.len() <= MAX_EXACT_NODES * BOUNDED_SEARCH_MULTIPLIER);
+
+    let sol = solve_island(&isl, MAX_EXACT_NODES, MAX_EXACT_EXPANSIONS);
+    assert_eq!(sol.mode, Mode::Exact);
+    assert!(sol.exact);
+    // 100.0 (shared proj) + 140 * 1.0 (reuse) + 139 * 1.0 (chain adds) = 379.0.
+    assert!((sol.total - 379.0).abs() < TIE_EPS);
+    assert!(sol.optimality_gap() >= 0.0);
+    assert!(sol.expansions >= 1);
+}
+
+#[test]
+fn bounded_search_reports_gap_on_timeout_and_skips_above_multiplier() {
+    // Combine greedy_gap_fixture with a 130-consumer fanout_island (>500 nodes)
+    // under one root so the component is irreducible and > MAX_EXACT_NODES.
+    let mut isl = fanout_island(130, 600.0);
+    let base = isl.num_classes;
+    // Embed greedy_gap_fixture at classes base..base+4: exact=11, greedy=12.
+    isl.nodes.push(NodeSpec {
+        class: base,
+        cost: 2.0,
+        children: vec![],
+        refs: vec![],
+    });
+    isl.nodes.push(NodeSpec {
+        class: base + 1,
+        cost: 9.0,
+        children: vec![base],
+        refs: vec![base],
+    });
+    isl.nodes.push(NodeSpec {
+        class: base + 2,
+        cost: 5.0,
+        children: vec![base],
+        refs: vec![base],
+    });
+    isl.nodes.push(NodeSpec {
+        class: base + 3,
+        cost: 5.0,
+        children: vec![base + 2],
+        refs: vec![base + 2],
+    });
+    isl.nodes.push(NodeSpec {
+        class: base + 3,
+        cost: 0.0,
+        children: vec![base, base + 1],
+        refs: vec![base, base + 1],
+    });
+    let fanout_root = isl.roots[0];
+    let combined_root = base + 4;
+    isl.nodes.push(NodeSpec {
+        class: combined_root,
+        cost: 1.0,
+        children: vec![fanout_root, base + 3],
+        refs: vec![fanout_root, base + 3],
+    });
+    isl = Island::new(base + 5, isl.nodes, vec![combined_root]);
+    assert!(isl.nodes.len() > MAX_EXACT_NODES);
+
+    // Full budget closes exact: 359.0 (fanout) + 11.0 (gap fixture) + 1.0 = 371.0.
+    let exact = solve_island(&isl, MAX_EXACT_NODES, MAX_EXACT_EXPANSIONS);
+    assert_eq!(exact.mode, Mode::Exact);
+    assert!(exact.exact);
+    assert!((exact.total - 371.0).abs() < TIE_EPS);
+
+    // 0-expansion timeout returns Mode::Greedy with tight Lagrangian root bound.
+    let timed_out = solve_island(&isl, MAX_EXACT_NODES, 0);
+    assert_eq!(timed_out.mode, Mode::Greedy);
+    assert!(!timed_out.exact);
+    assert!(timed_out.total <= timed_out.greedy_total + TIE_EPS);
+    assert!(
+        (timed_out.optimality_gap() - (timed_out.total - timed_out.bound).max(0.0)).abs() < TIE_EPS
+    );
+
+    // Above MAX_EXACT_NODES * BOUNDED_SEARCH_MULTIPLIER -> immediate greedy (0 expansions).
+    let huge = fanout_island(520, 600.0);
+    assert!(huge.nodes.len() > MAX_EXACT_NODES * BOUNDED_SEARCH_MULTIPLIER);
+    let skipped = solve_island(&huge, MAX_EXACT_NODES, MAX_EXACT_EXPANSIONS);
+    assert_eq!(skipped.mode, Mode::Greedy);
+    assert!(!skipped.exact);
+    assert_eq!(skipped.expansions, 0);
+
+    // Infeasible solution reports 0.0 optimality gap.
+    let mut mem_isl = island(2, &[(0, 1.0, &[]), (1, 1.0, &[0])], &[1]);
+    mem_isl.class_bytes = vec![100.0, 100.0];
+    let infeasible =
+        solve_island_with_memory_budget(&mem_isl, MAX_EXACT_NODES, MAX_EXACT_EXPANSIONS, Some(1.0));
+    assert!(!infeasible.feasible);
+    assert_eq!(infeasible.optimality_gap(), 0.0);
 }
