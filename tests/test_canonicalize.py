@@ -1214,3 +1214,173 @@ def test_atten_clone_contiguous_needs_a_resolved_contiguous_overload(
     assert canonicalize_graph(gm) == []
 
 
+def test_cdist_and_rfft2_irfft2_simplify_and_onnx_ort_parity() -> None:
+    """MKT-1716 (#552): lower cdist(p=2) and static 2D rfft2/irfft2 to ONNX-exportable real ops."""
+    import markat
+
+    torch.manual_seed(1716)
+
+    # 1. torch.cdist(p=2) + aten._cdist_forward + ONNX/ORT parity.
+    class _CdistNet(nn.Module):
+        def forward(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            return torch.cdist(a, b, p=2.0)
+
+    a = torch.randn(2, 5, 3)
+    b = torch.randn(2, 7, 3)
+    c_mod = _CdistNet().eval()
+    gm_c, rep_c = markat.simplify(c_mod, (a, b))
+    assert any(e.rule_name == "cdist_to_l2_norm" for e in rep_c.rewrites)
+    markat.export_onnx(gm_c, (a, b), verify_ort=True)
+    torch.testing.assert_close(gm_c(a, b), c_mod(a, b), atol=1e-5, rtol=1e-5)
+
+    # Non-p=2 cdist, mismatched feature dims, int dtype, and skip_rewrites are declined.
+    class _CdistP1(nn.Module):
+        def forward(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            return torch.cdist(x, y, p=1.0)
+
+    gm_p1 = fx.symbolic_trace(_CdistP1())
+    propagate_metadata(gm_p1, (a, b))
+    assert canonicalize_graph(gm_p1) == []
+
+    gm_cskip = fx.symbolic_trace(_CdistNet())
+    propagate_metadata(gm_cskip, (a, b))
+    assert canonicalize_graph(gm_cskip, skip_rewrites={"canonicalize:cdist_to_l2_norm:0"}) == []
+
+    # 2. Static-shape 2D FNO (rfft2 -> view_as_complex einsum -> irfft2) + ONNX/ORT parity.
+    class _FNO2D(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = nn.Parameter(torch.randn(2, 2, 8, 5, 2) * 0.1)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            ft = torch.fft.rfft2(x, norm="ortho")
+            out_ft = torch.einsum("bixy,ioxy->boxy", ft, torch.view_as_complex(self.w))
+            return torch.fft.irfft2(out_ft, s=(x.shape[-2], x.shape[-1]), norm="ortho")
+
+    x = torch.randn(1, 2, 8, 8)
+    fno_mod = _FNO2D().eval()
+    gm_f, rep_f = markat.simplify(fno_mod, (x,))
+    rules_f = {e.rule_name for e in rep_f.rewrites}
+    assert {"rfft2_to_real_dft", "irfft2_to_real_idft"} <= rules_f
+    markat.export_onnx(gm_f, (x,), verify_ort=True)
+    torch.testing.assert_close(gm_f(x), fno_mod(x), atol=1e-5, rtol=1e-5)
+
+    # 3. Direct rfft2 -> .real/.imag + complex mul + view_as_real + irfft2(s=None, norm='forward').
+    class _FFTVariants(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.register_buffer("scale_c", torch.complex(torch.ones(1, 2, 6, 4), torch.zeros(1, 2, 6, 4)))
+
+        def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            ft = torch.fft.rfft2(x, norm="forward")
+            scaled = ft * self.scale_c
+            rec = torch.fft.irfft2(scaled, norm="forward")
+            return rec, torch.view_as_real(ft)
+
+    x_odd = torch.randn(1, 2, 6, 6)
+    v_mod = _FFTVariants().eval()
+    gm_v = fx.symbolic_trace(v_mod)
+    propagate_metadata(gm_v, (x_odd,))
+    ev_v = canonicalize_graph(gm_v)
+    assert {e.rule_name for e in ev_v} >= {"rfft2_to_real_dft", "irfft2_to_real_idft"}
+    rec_out, var_out = gm_v(x_odd)
+    rec_ref, var_ref = v_mod(x_odd)
+    torch.testing.assert_close(rec_out, rec_ref, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(var_out, var_ref, atol=1e-5, rtol=1e-5)
+
+    # 4. skip_rewrites & missing-shape guard on rfft2.
+    gm_fskip = fx.symbolic_trace(fno_mod)
+    assert canonicalize_graph(gm_fskip) == []
+    propagate_metadata(gm_fskip, (x,))
+    assert (
+        canonicalize_graph(
+            gm_fskip,
+            skip_rewrites={
+                "canonicalize:rfft2_to_real_dft:0",
+                "canonicalize:irfft2_to_real_idft:0",
+            },
+        )
+        == []
+    )
+
+    # 5. .real / .imag + torch.complex -> irfft2, plus negative/boundary guards.
+    class _RealImagComplex(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            ft = torch.fft.rfft2(x)
+            re = ft.real * 2.0
+            im = ft.imag * 2.0
+            return torch.fft.irfft2(torch.complex(re, im), s=(8, 8))
+
+    ric = _RealImagComplex().eval()
+    gm_ric = fx.symbolic_trace(ric)
+    propagate_metadata(gm_ric, (x,))
+    assert {e.rule_name for e in canonicalize_graph(gm_ric)} >= {
+        "rfft2_to_real_dft",
+        "irfft2_to_real_idft",
+    }
+    torch.testing.assert_close(gm_ric(x), ric(x), atol=1e-5, rtol=1e-5)
+
+    # cdist & fft2 negative guards (shape mismatch, int dtype, bad norm/dim/s, unresolved irfft2).
+    gm_cd_mm = fx.symbolic_trace(_CdistNet())
+    propagate_metadata(gm_cd_mm, (torch.randn(2, 5, 3), torch.randn(2, 7, 4)))
+    for n in gm_cd_mm.graph.nodes:
+        if n.op == "placeholder":
+            n.meta["markat_shape"] = (2, 5, 3) if n.name == "a" else (2, 7, 4)
+    assert canonicalize_graph(gm_cd_mm) == []
+
+    gm_cd_int = fx.symbolic_trace(_CdistNet())
+    for n in gm_cd_int.graph.nodes:
+        if n.op == "placeholder":
+            n.meta["markat_shape"] = (2, 5, 3)
+            n.meta["markat_dtype"] = torch.int64
+    assert canonicalize_graph(gm_cd_int) == []
+
+    class _BadFFT(nn.Module):
+        def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            a = torch.fft.rfft2(x, dim=(0, 1))
+            b = torch.fft.rfft2(x, s=(4, 4))
+            c = torch.fft.irfft2(a, s=(4, 4))
+            return a, b, c
+
+    gm_bf = fx.symbolic_trace(_BadFFT())
+    for n in gm_bf.graph.nodes:
+        if n.op == "placeholder":
+            n.meta["val"] = torch.zeros(1, 2, 8, 8)
+    assert canonicalize_graph(gm_bf) == []
+
+    # irfft2 with standalone view_as_complex input, inferred shape from val, and buffer collision.
+    class _StandaloneIRFFT(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.register_buffer("_dft_w_0_re", torch.zeros(1))
+
+        def forward(self, z_ri: torch.Tensor) -> torch.Tensor:
+            return torch.fft.irfft2(torch.view_as_complex(z_ri))
+
+    gm_sir = fx.symbolic_trace(_StandaloneIRFFT())
+    for n in gm_sir.graph.nodes:
+        if n.op == "call_function" and n.target is torch.view_as_complex:
+            n.meta["markat_shape"] = (1, 2, 8, 5)
+            n.meta["val"] = torch.zeros(1, 2, 8, 5, dtype=torch.complex64)
+    assert any(e.rule_name == "irfft2_to_real_idft" for e in canonicalize_graph(gm_sir))
+
+    # rfft2 with integer dtype & invalid norm, and irfft2 with invalid norm / non-complex input.
+    g_bad = fx.Graph()
+    gx = g_bad.placeholder("x")
+    gx.meta["markat_shape"] = (1, 2, 8, 8)
+    gx.meta["markat_dtype"] = torch.int32
+    g_bad.call_function(torch.fft.rfft2, (gx,))
+    gx_f = g_bad.placeholder("xf")
+    gx_f.meta["markat_shape"] = (1, 2, 8, 8)
+    gx_f.meta["markat_dtype"] = torch.float32
+    g_bad.call_function(torch.fft.rfft2, (gx_f,), {"norm": "bad"})
+    g_bad.call_function(torch.fft.rfft2, (gx_f,), {"dim": (0, 1)})
+    g_bad.call_function(torch.fft.rfft2, (gx_f,), {"s": (4, 4)})
+    g_bad.call_function(torch.fft.irfft2, (gx_f,))
+    zc = g_bad.call_function(torch.complex, (gx_f, gx_f))
+    g_bad.call_function(torch.fft.irfft2, (zc,), {"norm": "bad"})
+    g_bad.call_function(torch.fft.irfft2, (zc,))
+    g_bad.output(gx_f)
+    assert canonicalize_graph(fx.GraphModule(nn.Module(), g_bad)) == []
+
+
