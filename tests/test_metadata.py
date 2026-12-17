@@ -1625,3 +1625,40 @@ def test_sigmoid_dtype_stamp_follows_torch_promotion() -> None:
     )
     assert sig.meta["markat_dtype"] is torch.get_default_dtype()
     assert sig.meta["markat_shape"] == (4, 8)
+
+
+def test_symbolic_reshape_dim_expr_and_permute_bounds() -> None:
+    import operator
+    import sympy
+    from markat.frontend.metadata import _reshape_target_dims, _resolve_dim_expr
+
+    b = sympy.Symbol("B", positive=True, integer=True)
+    s = sympy.Symbol("S", positive=True, integer=True)
+    g = fx.Graph()
+    x = g.placeholder("x")
+    x.meta["markat_shape"] = (2 * b, s, 64)
+    sz0 = g.call_method("size", (x, -3))
+    sz_bad = g.call_method("size", (x, 9))
+    div_node = g.call_function(operator.floordiv, (sz0, 2))
+    mul_node = g.call_function(operator.mul, (div_node, g.call_method("size", (x, 1))))
+    int_div = g.call_function(operator.floordiv, (12, 3))
+    bad_op = g.call_function(operator.add, (sz0, 1))
+    missing_src = g.placeholder("missing")
+    sz_missing = g.call_method("size", (missing_src, 0))
+    view_node = g.call_method("view", (x, mul_node, 64))
+    permute_oob = g.call_function(torch.permute, (x, (0, 5, 1)))
+    g.output((view_node, permute_oob))
+    gm = fx.GraphModule(nn.Module(), g)
+
+    assert _resolve_dim_expr(True) is None
+    assert _resolve_dim_expr(b) == b
+    assert _resolve_dim_expr(sz_bad) is None
+    assert _resolve_dim_expr(sz_missing) is None
+    assert _resolve_dim_expr(int_div) == 4
+    assert _resolve_dim_expr(bad_op) is None
+    assert _resolve_dim_expr(object()) is None
+    assert _reshape_target_dims(view_node) == (b * s, 64)
+
+    _propagate_shapes_from_seeds(gm, {x: (2 * b, s, 64)}, placeholder_dtype_default=False)
+    assert view_node.meta["markat_shape"] == (b * s, 64)
+    assert permute_oob.meta["markat_shape"] == (2 * b, s, 64)

@@ -452,6 +452,34 @@ enum Step {
 
 /// Exact port of `pass_runner._layout_steps`: the concrete
 /// reshape/permute steps that materialise `layout`.
+/// Whether every symbolic reshape extent in `steps` can be isolated from
+/// `layout.base_shape` at runtime (`_can_materialize_layout` twin).
+fn can_materialize_layout(layout: &Layout, steps: &[Step]) -> bool {
+    let mut isolable: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for dim in &layout.base_shape {
+        if let SymDim::Mono { factors, .. } = dim {
+            if factors.len() == 1 && factors[0].1 == 1 {
+                isolable.insert(factors[0].0.as_str());
+            }
+        }
+    }
+    for step in steps {
+        if let Step::Reshape(dims) = step {
+            for dim in dims {
+                if let SymDim::Mono { factors, .. } = dim {
+                    if factors
+                        .iter()
+                        .any(|(name, _)| !isolable.contains(name.as_str()))
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
 fn layout_steps(layout: &Layout) -> Result<Vec<Step>, String> {
     let blocks = &layout.blocks;
     let mut base_entries: Vec<Option<usize>> = Vec::new();
@@ -894,10 +922,7 @@ fn price_one(node: &CostNode, classes: &[CostClass], ctx: &CostContext) -> Resul
                 return Ok(ctx.op_tiebreak);
             };
             let steps = layout_steps(&layout)?;
-            let symbolic = steps.iter().any(|step| {
-                matches!(step, Step::Reshape(dims) if dims.iter().any(|dim| matches!(dim, SymDim::Mono{..})))
-            });
-            if symbolic {
+            if !can_materialize_layout(&layout, &steps) {
                 return Ok(f64::INFINITY);
             }
             let out_n = numel(shape_at(0)?)?;
@@ -1418,7 +1443,7 @@ mod tests {
         .unwrap();
         assert_eq!(priced, vec![1e-5]);
 
-        // Symbolic reshape step: priced infinite, never selected.
+        // Symbolic isolable reshape step: prices finitely; entangled B*S declines to inf.
         let sym = Layout::identity(&[
             SymDim::Mono {
                 coeff: 1,
@@ -1430,7 +1455,37 @@ mod tests {
         let flat = sym.flatten(0, 1).unwrap();
         let priced =
             price_nodes(&[node("layout", &[0], flat.to_attrs())], &classes, &context).unwrap();
-        assert_eq!(priced, vec![f64::INFINITY]);
+        assert!(priced[0].is_finite());
+
+        let entangled = Layout::identity(&[
+            SymDim::Mono {
+                coeff: 1,
+                factors: vec![("B".to_string(), 1), ("S".to_string(), 1)],
+            },
+            SymDim::Int(768),
+        ])
+        .unwrap()
+        .unflatten(
+            0,
+            &[
+                SymDim::Mono {
+                    coeff: 1,
+                    factors: vec![("B".to_string(), 1)],
+                },
+                SymDim::Mono {
+                    coeff: 1,
+                    factors: vec![("S".to_string(), 1)],
+                },
+            ],
+        )
+        .unwrap();
+        let ent_priced = price_nodes(
+            &[node("layout", &[0], entangled.to_attrs())],
+            &classes,
+            &context,
+        )
+        .unwrap();
+        assert_eq!(ent_priced, vec![f64::INFINITY]);
     }
 
     #[test]
