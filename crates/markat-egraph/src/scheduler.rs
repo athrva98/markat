@@ -330,7 +330,7 @@ impl SchedulerState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rules::{RULE_NAMES, SDPA_HEAD_RULE_NAMES};
+    use crate::rules::{AFFINE_FOLD_RULE_NAMES, RULE_NAMES, SDPA_HEAD_RULE_NAMES};
 
     #[test]
     fn rule_tier_classifies_all_standard_and_sdpa_rules() {
@@ -351,6 +351,9 @@ mod tests {
         assert_eq!(tier2_count, 48);
 
         for name in SDPA_HEAD_RULE_NAMES {
+            assert_eq!(classify_rule_tier(name), RuleTier::Tier2);
+        }
+        for name in AFFINE_FOLD_RULE_NAMES {
             assert_eq!(classify_rule_tier(name), RuleTier::Tier2);
         }
         assert_eq!(classify_rule_tier("unknown_rule"), RuleTier::Tier2);
