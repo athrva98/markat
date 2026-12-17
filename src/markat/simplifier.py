@@ -425,7 +425,15 @@ class MarkatSimplifier:
             # attention/idiom gates below; a fold that runs invalidates it.
             if fold_constants_has_candidates(_index_for("structural_attention")):
                 _scan("structural_attention", gm)
-                phase_events.extend(fold_constants(gm, skip_rewrites=skip_rewrites))
+                phase_events.extend(
+                    fold_constants(
+                        gm,
+                        skip_rewrites=skip_rewrites,
+                        protected_module_patterns=tuple(
+                            self.config.quantization.protected_module_patterns
+                        ),
+                    )
+                )
                 _invalidate_op_index()
             else:
                 _note_scan_skipped("structural_attention")
@@ -538,7 +546,13 @@ class MarkatSimplifier:
                 if fold_constants_has_candidates(_index_for("algebraic")):
                     _scan("algebraic", gm)
                     algebraic_batches.append(
-                        fold_constants(gm, skip_rewrites=skip_rewrites)
+                        fold_constants(
+                            gm,
+                            skip_rewrites=skip_rewrites,
+                            protected_module_patterns=tuple(
+                                self.config.quantization.protected_module_patterns
+                            ),
+                        )
                     )
                     _invalidate_op_index()
                 else:
