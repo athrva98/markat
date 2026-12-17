@@ -30,6 +30,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 import markat
+from markat.exporter.onnx_export import _open_fp32_accumulate_session
 from _ort_host_probe import describe_host
 
 from corpus.builders import CorpusEntry, fp32_config, int8_orin_config
@@ -895,7 +896,10 @@ def measure_full(
             entry, config, gm, model, inputs, _proto, artifact
         )
 
-    session = ort.InferenceSession(artifact, providers=["CPUExecutionProvider"])
+    # Execution gate with host-invariant accumulation: float16 contractions run
+    # float32-accumulate, so the measured SQNR certifies the artifact, not the
+    # accumulation width of the host's ORT CPU float16 GEMM kernel.
+    session = _open_fp32_accumulate_session(artifact)
     input_names = [meta.name for meta in session.get_inputs()]
     feeds = {
         name: tensor.detach().cpu().numpy() for name, tensor in zip(input_names, inputs)

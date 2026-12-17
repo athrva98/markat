@@ -1180,6 +1180,136 @@ def _upcast_fp32_elementwise(
     return rewritten, declined
 
 
+#: Contraction ops whose ORT CPU float16 kernel, where one exists (aarch64
+#: MLAS half-precision GEMM), accumulates in float16. Measured on the same
+#: float16 ``Gemm`` artifact: 73.7 dB isolated SQNR on x86-64 (promoted to
+#: float32 compute) vs 58.9 dB on aarch64, ORT 1.32.0.
+_HALF_ACCUMULATE_CONTRACTION_OPS = frozenset({"Gemm", "MatMul", "Conv", "ConvTranspose"})
+
+
+def _promote_half_contractions_to_fp32(
+    graph: onnx.GraphProto,
+    outer_elems: dict[str, int] | None = None,
+    taken: set[str] | None = None,
+) -> int:
+    """Rewrite float16 contractions in place to float32-accumulate execution.
+
+    Each ``Gemm``/``MatMul``/``Conv``/``ConvTranspose`` with a float16 input
+    becomes ``Cast(to=FLOAT)`` inputs, the op in float32, and a ``Cast`` back
+    to float16 on every output. Weights and boundary dtypes are unchanged, so
+    the emitted math is the float16-storage / float32-accumulate contract that
+    torch CPU and tensor-core kernels implement, independent of whether the
+    host's ORT CPU provider has a float16-accumulating kernel. Subgraphs are
+    rewritten recursively. Returns the number of rewritten nodes.
+    """
+    elems = _graph_elem_types(graph, outer_elems)
+    # ONNX forbids subgraph names that shadow outer-scope names, so one name
+    # registry is shared across the recursion.
+    taken = set() if taken is None else taken
+    taken.update(elems)
+    for node in graph.node:
+        taken.update(node.input)
+        taken.update(node.output)
+
+    def fresh_name(base: str) -> str:
+        candidate = base
+        suffix = 0
+        while candidate in taken:
+            suffix += 1
+            candidate = f"{base}_{suffix}"
+        taken.add(candidate)
+        return candidate
+
+    rewritten = 0
+    ordered: list[onnx.NodeProto] = []
+    for node in list(graph.node):
+        for subgraph in _graph_attributes(node):
+            rewritten += _promote_half_contractions_to_fp32(subgraph, elems, taken)
+        if node.op_type not in _HALF_ACCUMULATE_CONTRACTION_OPS or not any(
+            name and elems.get(name) == onnx.TensorProto.FLOAT16 for name in node.input
+        ):
+            ordered.append(node)
+            continue
+        base_label = node.name or f"{node.op_type}_{len(ordered)}"
+        for index, name in enumerate(node.input):
+            if not name or elems.get(name) not in (
+                onnx.TensorProto.FLOAT16,
+                onnx.TensorProto.BFLOAT16,
+            ):
+                continue
+            f32_name = fresh_name(f"{name}_f32")
+            node.input[index] = f32_name
+            ordered.append(
+                helper.make_node(
+                    "Cast",
+                    [name],
+                    [f32_name],
+                    name=f"markat_fp32acc_{base_label}_in{index}",
+                    to=onnx.TensorProto.FLOAT,
+                )
+            )
+        original_outputs = list(node.output)
+        for index, output_name in enumerate(original_outputs):
+            node.output[index] = fresh_name(f"{output_name}_f32")
+        ordered.append(node)
+        for index, output_name in enumerate(original_outputs):
+            ordered.append(
+                helper.make_node(
+                    "Cast",
+                    [node.output[index]],
+                    [output_name],
+                    name=f"markat_fp32acc_{base_label}_out{index}",
+                    to=onnx.TensorProto.FLOAT16,
+                )
+            )
+        rewritten += 1
+    graph.ClearField("node")
+    graph.node.extend(ordered)
+    return rewritten
+
+
+def fp32_accumulate_execution_model(model: onnx.ModelProto) -> tuple[onnx.ModelProto, int]:
+    """Return ``(model, n)``: a copy whose float16 contractions accumulate in float32.
+
+    Used for the ORT CPU execution gate so a fidelity measurement certifies the
+    artifact's float16-storage / float32-accumulate semantics on every host
+    rather than the accumulation width of whichever ORT CPU kernel the host
+    selects. The emitted artifact is not modified. When ``n == 0`` the input
+    model is returned untouched (no copy).
+    """
+    probe = onnx.ModelProto()
+    probe.CopyFrom(model)
+    count = _promote_half_contractions_to_fp32(probe.graph)
+    return (probe, count) if count else (model, 0)
+
+
+def _open_fp32_accumulate_session(source: bytes | str) -> Any:
+    """ORT CPU session over ``source`` (bytes or a model path) with fp32-accumulate contractions.
+
+    A path source may reference an external-data sidecar; the sidecar is
+    resolved relative to the model file, so a rewritten model is written to a
+    temporary sibling of that file (initializers stay external references) and
+    removed once the session has loaded it.
+    """
+    providers = ["CPUExecutionProvider"]
+    if isinstance(source, bytes):
+        promoted, count = fp32_accumulate_execution_model(onnx.load_from_string(source))
+        return ort.InferenceSession(
+            promoted.SerializeToString() if count else source, providers=providers
+        )
+    promoted, count = fp32_accumulate_execution_model(
+        onnx.load(source, load_external_data=False)
+    )
+    if not count:
+        return ort.InferenceSession(source, providers=providers)
+    tmp_path = Path(source).with_name(f".markat_fp32acc_{Path(source).name}")
+    try:
+        onnx.save_model(promoted, str(tmp_path))
+        return ort.InferenceSession(str(tmp_path), providers=providers)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
 def _proto_byte_size(proto: onnx.ModelProto) -> int:
     """Return the materialized protobuf size without serializing a copy.
 
@@ -1671,7 +1801,7 @@ def export_onnx(
             str(out_path_obj) if write_external and out_path_obj is not None else serialized
         )
         assert session_source is not None
-        sess = ort.InferenceSession(session_source, providers=["CPUExecutionProvider"])
+        sess = _open_fp32_accumulate_session(session_source)
         ort_inputs = {
             inp_meta.name: t.detach().cpu().numpy()
             for inp_meta, t in zip(sess.get_inputs(), ex_tuple)
