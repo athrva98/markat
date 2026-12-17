@@ -1641,14 +1641,63 @@ mod python_api {
                 assert!(t2.contains(&"matmul_assoc_right".to_string()));
 
                 let mut strat_eg = RustEGraph::new();
+                let sx_attrs = PyTuple::new(py, ["sx"]).unwrap();
                 let sx = strat_eg
-                    .add("leaf".to_string(), vec![], vec![attr_str(py, "sx")], None)
+                    .add(
+                        "leaf",
+                        vec![],
+                        sx_attrs.as_any(),
+                        None,
+                        None,
+                        false,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        0,
+                    )
                     .unwrap();
                 let sneg = strat_eg
-                    .add("neg".to_string(), vec![sx], vec![], None)
+                    .add(
+                        "neg",
+                        vec![sx],
+                        empty_attrs.as_any(),
+                        None,
+                        None,
+                        false,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        0,
+                    )
                     .unwrap();
                 let sdneg = strat_eg
-                    .add("neg".to_string(), vec![sneg], vec![], None)
+                    .add(
+                        "neg",
+                        vec![sneg],
+                        empty_attrs.as_any(),
+                        None,
+                        None,
+                        false,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        0,
+                    )
                     .unwrap();
                 let strat_fired = strat_eg.saturate_stratified(
                     py,
@@ -2042,6 +2091,8 @@ mod python_api {
                         None,
                         None,
                         None,
+                        None,
+                        0,
                     )
                     .unwrap();
                 let empty_attrs = PyTuple::empty(py);
@@ -2060,6 +2111,8 @@ mod python_api {
                         None,
                         None,
                         None,
+                        None,
+                        0,
                     )
                     .unwrap();
                 let n2 = eg
@@ -2077,6 +2130,8 @@ mod python_api {
                         None,
                         None,
                         None,
+                        None,
+                        0,
                     )
                     .unwrap();
                 eg.saturate(py, vec!["double_neg".to_string()], 4, 1000);
@@ -2146,6 +2201,8 @@ mod python_api {
                         None,
                         None,
                         None,
+                        None,
+                        0,
                     )
                     .unwrap();
                 let declined = eg
