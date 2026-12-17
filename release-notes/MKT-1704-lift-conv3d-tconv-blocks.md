@@ -1,0 +1,1 @@
+- **E-graph whole-block lifting (`conv3d`, `conv_transpose2d`):** Added `conv3d_functional` (`F.conv3d` / `aten.conv3d.default`) and `conv_transpose2d_functional` (`F.conv_transpose2d` / `aten.conv_transpose2d.input`) as whole-block e-graph ops with concrete shape/dtype validation, block-template signatures, and matching Rust/Python cost pricing (`MKT-1704`, Refs #329).
