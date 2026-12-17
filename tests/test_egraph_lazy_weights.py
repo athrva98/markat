@@ -391,3 +391,95 @@ def test_evaluate_egraph_selection_and_error_paths() -> None:
         assert eg.class_error_bound(w1_cid) == pytest.approx(0.0)
     finally:
         eg._graph = orig_graph
+
+
+def test_lazy_weights_branch_coverage_and_evaluator_cache() -> None:
+    class _StubClass:
+        def __init__(self, nodes: list[ENode]) -> None:
+            self.nodes = nodes
+
+    class _StubEGraph:
+        def __init__(self) -> None:
+            self.classes: dict[int, _StubClass] = {}
+
+        def find(self, cid: int) -> int:
+            return cid
+
+    # 68->64: _inherit_conflict when multiple children have shape conflicts
+    s_err1 = ClassMeta(shape=(4, 4), dtype="torch.float32", conflict="shape conflict: first")
+    s_err2 = ClassMeta(shape=(4, 4), dtype="torch.float32", conflict="shape conflict: second")
+    res_two_shape = propagate_weight_meta(ENode("w_scale", (0, 1), ()), [s_err1, s_err2])
+    assert res_two_shape.conflict == "shape conflict: first"
+
+    # 98, 99->exit: _set_conflict when dtype conflict or shape conflict already exists
+    d_err = ClassMeta(shape=(4, 4), dtype="torch.float32", conflict="dtype conflict: prior")
+    res_dtype_prior = propagate_weight_meta(ENode("w_scale", (0,), ()), [d_err])
+    assert res_dtype_prior.conflict == "dtype conflict: prior"
+    res_shape_prior = propagate_weight_meta(ENode("w_scale", (0,), ()), [s_err1])
+    assert res_shape_prior.conflict == "shape conflict: first"
+
+    # 173->exit, 176->exit: w_scale with missing w_meta.shape or missing s_meta.shape
+    no_shape = ClassMeta(shape=None, dtype="torch.float32", is_const=True)
+    w_4x4 = _w_meta((4, 4))
+    assert propagate_weight_meta(ENode("w_scale", (0, 1), ()), [no_shape, w_4x4]).shape is None
+    assert propagate_weight_meta(ENode("w_scale", (0, 1), ()), [w_4x4, no_shape]).shape == (4, 4)
+
+    # 205->exit: w_bias_shift with missing delta shape
+    assert propagate_weight_meta(ENode("w_bias_shift", (0, 1), ()), [w_4x4, no_shape]).shape == (4, 4)
+
+    # 233->232: w_fold_bn with None/missing gamma/var shapes
+    assert propagate_weight_meta(ENode("w_fold_bn", (0, 1, 2), ()), [w_4x4, None, no_shape]).conflict is None
+
+    # 366-367, 368->383: w_reshape with symbolic input shape
+    w_sym = _w_meta(("N", 8))
+    res_sym_rs = propagate_weight_meta(ENode("w_reshape", (0,), ((2, 4),)), [w_sym])
+    assert res_sym_rs.shape == (2, 4)
+    assert res_sym_rs.conflict is None
+
+    # 377->383: w_reshape with exact concrete numel and no -1
+    res_exact_rs = propagate_weight_meta(ENode("w_reshape", (0,), ((2, 8),)), [w_4x4])
+    assert res_exact_rs.shape == (2, 8)
+    assert res_exact_rs.conflict is None
+
+    # 435->438: unknown op falls through to base_meta merge
+    res_unknown = propagate_weight_meta(
+        ENode("w_unknown", (0,), ()),
+        [w_4x4],
+        base_meta=ClassMeta(error_bound=0.5),
+    )
+    assert res_unknown.error_bound == pytest.approx(0.5)
+
+    # 533->535: w_fold_bn evaluate_node with 1-D weight (skips view broadcast)
+    w_1d = torch.randn(4)
+    g_1d = torch.rand(4) + 0.5
+    v_1d = torch.rand(4) + 0.1
+    ev = WeightRecipeEvaluator({"w1d": w_1d, "g1d": g_1d, "v1d": v_1d, "m": torch.randn(4, 3)})
+    nodes = {
+        0: ENode("w_ref", (), ("w1d",)),
+        1: ENode("w_ref", (), ("g1d",)),
+        2: ENode("w_ref", (), ("v1d",)),
+        3: ENode("w_fold_bn", (0, 1, 2), (1e-5,)),
+        4: ENode("w_ref", (), ("m",)),
+        5: ENode("w_cat", (0, 0), (0,)),
+        6: ENode("w_svd_u", (4,), (2,)),
+        7: ENode("w_svd_v", (4,), (2,)),
+    }
+
+    def eval_id(cid: int) -> torch.Tensor:
+        return ev.evaluate_node(nodes[cid], eval_id)
+
+    folded_1d = eval_id(3)
+    assert torch.allclose(folded_1d, w_1d * g_1d * torch.rsqrt(v_1d + 1e-5), atol=1e-6)
+    assert torch.equal(eval_id(5), torch.cat([w_1d, w_1d], dim=0))
+    # 458-459: _svd_factors cache hit on second call
+    u1 = eval_id(6)
+    v1 = eval_id(7)
+    assert u1.shape == (4, 2) and v1.shape == (2, 3)
+
+    # 578: evaluate_egraph top-level cache hit
+    stub_eg = _StubEGraph()
+    stub_eg.classes[0] = _StubClass([ENode("w_ref", (), ("w1d",))])
+    first = ev.evaluate_egraph(stub_eg, 0)
+    second = ev.evaluate_egraph(stub_eg, 0)
+    assert first is second
+
