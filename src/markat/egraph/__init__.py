@@ -3,11 +3,14 @@
 
 """Local equality saturation (e-graph) engine and FX algebraic pass runner."""
 
+from markat.egraph.choice_partitioner import ChoiceSiteSpec, partition_choice_sites
 from markat.egraph.core import ClassMeta, ENode
 from markat.egraph.pass_runner import run_egraph_simplification
 
 __all__ = [
+    "ChoiceSiteSpec",
     "ClassMeta",
     "ENode",
+    "partition_choice_sites",
     "run_egraph_simplification",
 ]

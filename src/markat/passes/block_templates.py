@@ -90,6 +90,7 @@ __all__ = [
     "BlockTemplateGroup",
     "HierarchicalStats",
     "RewriteRecipe",
+    "choice_group_id_for_signature",
     "discover_block_instances",
     "discover_block_templates",
     "run_hierarchical_egraph_simplification",
@@ -125,6 +126,12 @@ class BlockInstance:
     boundary_outputs: tuple[fx.Node, ...]
 
 
+def choice_group_id_for_signature(signature: str) -> str:
+    """Return the deterministic choice-group identifier for a template signature."""
+    digest = hashlib.sha256(f"mkt_choice_group:{signature}".encode("utf-8")).hexdigest()
+    return f"cg_{digest[:16]}"
+
+
 @dataclass
 class BlockTemplateGroup:
     """All instances that share one structural template."""
@@ -135,6 +142,11 @@ class BlockTemplateGroup:
     @property
     def representative(self) -> BlockInstance:
         return self.instances[0]
+
+    @property
+    def choice_group_id(self) -> str:
+        """Deterministic choice-group identifier shared by all instances."""
+        return choice_group_id_for_signature(self.signature)
 
 
 @dataclass
