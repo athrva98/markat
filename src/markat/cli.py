@@ -28,7 +28,7 @@ from markat.diagnostics.bisect import bisect_regression
 from markat.exporter.onnx_export import export_hoisted_bundle
 from markat.ponnx.verifier import verify_ponnx
 from markat.report import FidelityMetrics
-from markat.resolve import replay_lock, resolve_ponnx
+from markat.resolve import RegimeSpec, replay_lock, resolve_ponnx, resolve_regimes
 from markat.robotics.loop_hoister import hoist_loop_invariant_conditioning
 from markat.simplifier import simplify
 
@@ -449,6 +449,47 @@ def run_benchmark(onnx_path: str, warmup: int, iters: int) -> None:
     console.print(table)
 
 
+def _parse_regimes_spec(spec_or_path: str) -> tuple[list[RegimeSpec], str | None]:
+    """Parse ``--regimes`` from a JSON file path or inline JSON string."""
+    stripped = spec_or_path.lstrip()
+    if stripped.startswith(("[", "{")):
+        raw_text = spec_or_path
+    else:
+        candidate_path = Path(spec_or_path)
+        try:
+            is_file = candidate_path.is_file()
+        except OSError:
+            is_file = False
+        raw_text = (
+            candidate_path.read_text(encoding="utf-8")
+            if is_file
+            else spec_or_path
+        )
+    try:
+        payload = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            f"Invalid --regimes JSON or file not found: {spec_or_path}"
+        ) from exc
+
+    default_regime: str | None = None
+    if isinstance(payload, list):
+        raw_regimes = payload
+    elif isinstance(payload, dict):
+        raw_regimes = payload.get("regimes")
+        default_regime = payload.get("default_regime")
+        if default_regime is not None and not isinstance(default_regime, str):
+            raise ValueError("--regimes 'default_regime' must be a string")
+    else:
+        raise ValueError(
+            "--regimes JSON must be a list of regime objects or an object with 'regimes'"
+        )
+
+    if not isinstance(raw_regimes, list) or not raw_regimes:
+        raise ValueError("--regimes must contain at least one regime entry")
+    return [RegimeSpec.from_dict(item) for item in raw_regimes], default_regime
+
+
 def run_resolve(
     ponnx_path: str,
     *,
@@ -458,12 +499,58 @@ def run_resolve(
     lock_path: str | None = None,
     cache_dir: str | None = None,
     replay_lock_path: str | None = None,
+    regimes: str | None = None,
 ) -> None:
     """Resolve a ``.ponnx`` model to ``.onnx`` + ``.ponnx.lock.json`` or replay a lockfile."""
     console = Console()
     src_path = Path(ponnx_path)
     if not src_path.is_file():
         raise ValueError(f"PONNX artifact not found: {ponnx_path}")
+
+    if regimes is not None:
+        if replay_lock_path is not None:
+            raise ValueError("--regimes cannot be combined with --replay-lock")
+        if budget < 1:
+            raise ValueError(f"--budget must be >= 1, got {budget}")
+        regime_specs, default_regime = _parse_regimes_spec(regimes)
+        if output_path is not None:
+            out_p = Path(output_path)
+            if out_p.suffix == ".onnx":
+                out_dir = out_p.parent
+                model_name = out_p.stem
+            else:
+                out_dir = out_p
+                model_name = src_path.stem
+        else:
+            out_dir = src_path.parent
+            model_name = src_path.stem
+
+        manifest_file = out_dir / "regimes.manifest.json"
+        manifest = resolve_regimes(
+            src_path,
+            regime_specs,
+            output_dir=out_dir,
+            model_name=model_name,
+            default_regime=default_regime,
+            backend=backend,
+            budget=budget,
+            manifest_path=manifest_file,
+        )
+        table = Table(title="Markat PONNX Multi-Regime Resolution")
+        table.add_column("Regime", style="cyan")
+        table.add_column("ONNX Output", style="green")
+        table.add_column("Lockfile", style="green")
+        table.add_column("Latency (p50)", justify="right")
+        for art in manifest.regimes:
+            lat_str = (
+                f"{art.measured_latency_ms:.3f} ms"
+                if art.measured_latency_ms is not None
+                else "n/a"
+            )
+            table.add_row(art.spec.name, art.onnx_path, art.lock_path, lat_str)
+        console.print(table)
+        console.print(f"[dim]Manifest written to {manifest_file}[/dim]")
+        return
 
     if output_path is not None:
         resolved_out = Path(output_path)
@@ -642,7 +729,7 @@ def main() -> None:
         "--output",
         dest="output_path",
         default=None,
-        help="Output .onnx path for resolve",
+        help="Output .onnx path (or directory/--regimes prefix) for resolve",
     )
     parser.add_argument(
         "--lock",
@@ -659,6 +746,11 @@ def main() -> None:
         "--replay-lock",
         default=None,
         help="Replay a .ponnx.lock.json file deterministically without hardware benchmarking",
+    )
+    parser.add_argument(
+        "--regimes",
+        default=None,
+        help="JSON file path or inline JSON specifying multi-regime shape buckets for resolve",
     )
     args = parser.parse_args()
 
@@ -698,6 +790,7 @@ def main() -> None:
                 lock_path=args.lock_path,
                 cache_dir=args.cache_dir,
                 replay_lock_path=args.replay_lock,
+                regimes=args.regimes,
             )
         except (ValueError, FileNotFoundError, KeyError) as exc:
             parser.error(str(exc))
