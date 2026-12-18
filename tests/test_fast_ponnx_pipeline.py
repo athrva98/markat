@@ -117,6 +117,7 @@ def _make_two_group_ponnx_model() -> ModelProto:
     graph = helper.make_graph([site_a, site_b], "two_group_ponnx", [x], [y])
     return helper.make_model(
         graph,
+        ir_version=10,
         producer_name="markat",
         producer_version=PONNX_VERSION,
         opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid(PONNX_DOMAIN, 1)],
@@ -295,6 +296,56 @@ def test_warm_start_wiring_in_simplifier_and_export_ponnx() -> None:
     empty_gm = torch.fx.GraphModule(nn.Module(), torch.fx.Graph())
     assert exporter_mod._is_metadata_annotated_fx(empty_gm) is False
 
+    # Also verify surrogate ranking when a site has >1 alternative candidate.
+    class _ThreeMatmulNet(nn.Module):
+        def __init__(self, dim: int = 8) -> None:
+            super().__init__()
+            self.w1 = nn.Parameter(torch.randn(dim, dim))
+            self.w2 = nn.Parameter(torch.randn(dim, dim))
+            self.w3 = nn.Parameter(torch.randn(dim, dim))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return torch.cat(
+                [torch.matmul(x, self.w1), torch.matmul(x, self.w2), torch.matmul(x, self.w3)],
+                dim=-1,
+            )
+
+    three_proto, three_rep = export_ponnx(
+        _ThreeMatmulNet(dim=8).eval(),
+        torch.randn(1, 8),
+        max_k=4,
+        timing_cache=cache,
+        cost_surrogate=surrogate,
+        fingerprint=fp,
+    )
+    assert three_rep.total_candidates >= 2
+    assert three_proto.graph.node
+
+    # Also verify surrogate ranking when a site has >1 alternative candidate.
+    class _ThreeMatmulNet(nn.Module):
+        def __init__(self, dim: int = 8) -> None:
+            super().__init__()
+            self.w1 = nn.Parameter(torch.randn(dim, dim))
+            self.w2 = nn.Parameter(torch.randn(dim, dim))
+            self.w3 = nn.Parameter(torch.randn(dim, dim))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return torch.cat(
+                [torch.matmul(x, self.w1), torch.matmul(x, self.w2), torch.matmul(x, self.w3)],
+                dim=-1,
+            )
+
+    three_proto, three_rep = export_ponnx(
+        _ThreeMatmulNet(dim=8).eval(),
+        torch.randn(1, 8),
+        max_k=4,
+        timing_cache=cache,
+        cost_surrogate=surrogate,
+        fingerprint=fp,
+    )
+    assert three_rep.total_candidates >= 2
+    assert three_proto.graph.node
+
     proto, report = export_ponnx(
         model,
         x,
@@ -410,7 +461,8 @@ def test_pipeline_dedups_candidate_extraction_and_screener_orders_by_priors(
     assert canonical_model_hash(id_cand) in cache._by_subgraph_hash
     assert extract_op_signature(id_cand) in cache._by_op_signature
 
-    # Also verify O(1) by_op_signature lookup when subgraph_hash differs (different tensor name/attr).
+    # Also verify O(1) by_op_signature lookup when subgraph_hash differs (different tensor name/attr),
+    # and verify hw_filter rejects entries from a different hardware fingerprint.
     relu_renamed = helper.make_model(
         helper.make_graph(
             [helper.make_node("Relu", ["z"], ["w"], name="relu_renamed")],
@@ -418,7 +470,19 @@ def test_pipeline_dedups_candidate_extraction_and_screener_orders_by_priors(
             [helper.make_tensor_value_info("z", TensorProto.FLOAT, [1, 4])],
             [helper.make_tensor_value_info("w", TensorProto.FLOAT, [1, 4])],
         ),
+        ir_version=10,
         opset_imports=[helper.make_opsetid("", 17)],
+    )
+    cache.put(
+        TimingCacheKey(
+            subgraph_hash=canonical_model_hash(id_cand),
+            input_shapes=(("in0", (1, 4), "float32"),),
+            ep_name="CUDAExecutionProvider",
+            ep_version="99.0",
+            device_fingerprint="other_device_fp",
+        ),
+        compute_latency_stats([9.9, 9.91, 9.92]),
+        op_signature=extract_op_signature(id_cand),
     )
     cache.put(
         TimingCacheKey(
@@ -429,6 +493,17 @@ def test_pipeline_dedups_candidate_extraction_and_screener_orders_by_priors(
             device_fingerprint=fp.fingerprint_id(),
         ),
         compute_latency_stats([1.5, 1.51, 1.52]),
+        op_signature=extract_op_signature(relu_renamed),
+    )
+    cache.put(
+        TimingCacheKey(
+            subgraph_hash="different_hash_other_hw",
+            input_shapes=(("z", (1, 4), "float32"),),
+            ep_name="CUDAExecutionProvider",
+            ep_version="99.0",
+            device_fingerprint="other_device_fp",
+        ),
+        compute_latency_stats([8.8, 8.81, 8.82]),
         op_signature=extract_op_signature(relu_renamed),
     )
 
@@ -483,6 +558,7 @@ def test_cached_runtime_oracle_avoids_double_serialize_for_ort_ep_oracle(
     y = helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])
     model = helper.make_model(
         helper.make_graph([helper.make_node("Relu", ["x"], ["y"])], "g", [x], [y]),
+        ir_version=10,
         opset_imports=[helper.make_opsetid("", 17)],
     )
     ort_oracle = OrtEpOracle(providers=["CPUExecutionProvider"], alpha=0.05)
