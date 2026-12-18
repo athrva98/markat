@@ -494,3 +494,94 @@ def test_stage2_invalid_inputs_raise_value_error() -> None:
     )
     with pytest.raises(ValueError, match="mismatched candidate counts"):
         resolve_whole_graph(bad_model, stage1, oracle, {"x": np.ones((1, 4), dtype=np.float32)})
+
+
+def test_stage2_helper_edge_branches() -> None:
+    from markat.resolve.stage2 import (
+        _candidate_order,
+        _inspect_ponnx_groups,
+        _normalize_adjacent_pairs,
+        _prepare_working_ponnx,
+    )
+
+    # 50->49: _attach_base_weights skips names already in initializers
+    x_vi = helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])
+    y_vi = helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])
+    existing_init = numpy_helper.from_array(np.ones((4,), dtype=np.float32), name="w_exist")
+    base_g = helper.make_graph(
+        [helper.make_node("Add", ["x", "w_exist"], ["y"])],
+        "g_bw",
+        [x_vi],
+        [y_vi],
+        initializer=[existing_init],
+    )
+    base_m = helper.make_model(base_g, ir_version=10, opset_imports=[helper.make_opsetid("", 17)])
+    attached = _prepare_working_ponnx(
+        base_m,
+        {"w_exist": torch.zeros(4), "w_new": torch.ones(4)},
+    )
+    init_names = [i.name for i in attached.graph.initializer]
+    assert init_names.count("w_exist") == 1
+    assert "w_new" in init_names
+
+    # 78->84, 88->90, 92->94, 94->91, 102->101, 104->101: _inspect_ponnx_groups edge cases
+    cx = helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])
+    cy = helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])
+    unnamed_cand = helper.make_graph([helper.make_node("Relu", ["x"], ["y"])], "c_unnamed", [cx], [cy])
+    named_cand = helper.make_graph(
+        [helper.make_node("Tanh", ["x"], ["y"], name="n_tanh")], "c_named", [cx], [cy]
+    )
+
+    # Site without site_id attribute (88->90, 92->94, 94->91)
+    s_no_id = helper.make_node(
+        CHOICE_SITE_OP,
+        ["x"],
+        ["a1"],
+        name="site_no_id",
+        domain=PONNX_DOMAIN,
+        choice_group_id="grp_a",
+        candidates=[unnamed_cand, named_cand],
+    )
+    # Tied site in grp_a consuming a1 (78->84, 102->101)
+    s_a2 = make_choice_site_node(
+        site_id="site_a2",
+        choice_group_id="grp_a",
+        candidates=[unnamed_cand, named_cand],
+        candidate_meta=[{}, {}],
+        inputs=["a1"],
+        outputs=["a2"],
+    )
+    # Two sites in grp_b both consuming grp_a -> duplicate pair (grp_a, grp_b) (104->101)
+    s_b1 = make_choice_site_node(
+        site_id="site_b1",
+        choice_group_id="grp_b",
+        candidates=[unnamed_cand, named_cand],
+        candidate_meta=[{}, {}],
+        inputs=["a2"],
+        outputs=["b1"],
+    )
+    s_b2 = make_choice_site_node(
+        site_id="site_b2",
+        choice_group_id="grp_b",
+        candidates=[unnamed_cand, named_cand],
+        candidate_meta=[{}, {}],
+        inputs=["a2"],
+        outputs=["y"],
+    )
+    inspect_g = helper.make_graph([s_no_id, s_a2, s_b1, s_b2], "inspect_g", [x_vi], [y_vi])
+    group_ids, num_cands, node_map, pairs = _inspect_ponnx_groups(inspect_g)
+    assert group_ids == ["grp_a", "grp_b"]
+    assert num_cands == {"grp_a": 2, "grp_b": 2}
+    assert node_map["n_tanh"] == "grp_b"
+    assert pairs == [("grp_a", "grp_b")]
+
+    # 147->136: _normalize_adjacent_pairs deduplicates reversed pairs
+    norm_pairs = _normalize_adjacent_pairs(
+        [("grp_a", "grp_b"), ("grp_b", "grp_a"), ("grp_a", "grp_a")],
+        [],
+        {"grp_a", "grp_b"},
+    )
+    assert norm_pairs == [("grp_a", "grp_b")]
+
+    # 162->161: _candidate_order ignores out-of-range and duplicate indices
+    assert _candidate_order("grp_a", 3, {"grp_a": [99, 1, 1, -1]}) == [1, 0, 2]

@@ -1,0 +1,1 @@
+- Add unit tests covering remaining missed lines and branches in `markat.egraph.choice_partitioner`, `markat.resolve.screener`, `markat.resolve.regimes`, `markat.resolve.stage2`, `markat.benchmark.oracle`, and `markat.benchmark.profiler_attribution`.

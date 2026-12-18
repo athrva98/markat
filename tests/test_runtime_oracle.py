@@ -425,3 +425,55 @@ def test_remote_hil_oracle_transport_modes(tmp_path: Path) -> None:
         RemoteHilOracle(transport=lambda req: {"mean_ms": 1.0}).benchmark(
             onnx_path, None
         )
+
+
+def test_oracle_stat_helpers_and_fallback_branches(tmp_path: Path) -> None:
+    from markat.benchmark.oracle import (
+        _betacf,
+        _betainc,
+        _t_critical,
+        _welch_two_sided_p,
+    )
+
+    assert _betainc(2.0, 3.0, 0.0) == 0.0
+    assert _betainc(2.0, 3.0, 1.0) == 1.0
+    assert _welch_two_sided_p(float("inf"), 5.0) == 0.0
+    assert _t_critical(1e-12, 1.0) > 1.0e6
+    # Large a, b forces _betacf to exhaust max_iter=200 without early break (170->183)
+    cf_val = _betacf(5000.0, 5000.0, 0.5)
+    assert cf_val > 0.0
+
+    # OrtEpOracle with GC already disabled before benchmark (443->446)
+    proto = _make_identity_onnx_proto()
+    ort_oracle = OrtEpOracle(providers=["CPUExecutionProvider"])
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        stats = ort_oracle.benchmark(
+            proto, {"x": np.ones((1, 4), dtype=np.float32)}, warmup_iters=1, timed_iters=2
+        )
+        assert stats.num_samples == 2
+        assert not gc.isenabled()
+    finally:
+        if was_enabled:
+            gc.enable()
+
+    # TrtexecOracle falls back to stdout when exportTimes JSON has empty/unmatched entries (635->642)
+    onnx_path = tmp_path / "trt_fallback.onnx"
+    onnx.save(proto, onnx_path)
+
+    def _fake_trtexec_empty_times(
+        cmd: list[str], **_kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
+        times_arg = next(a for a in cmd if a.startswith("--exportTimes="))
+        Path(times_arg.split("=", 1)[1]).write_text(json.dumps([{"other": 1.0}]), encoding="utf-8")
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout="[I] GPU Compute Time: min = 1.0 ms, max = 2.0 ms, mean = 1.5 ms, median = 1.4 ms, percentile(95%) = 1.9 ms, percentile(99%) = 2.0 ms\n",
+            stderr="",
+        )
+
+    trt_stats = TrtexecOracle(runner=_fake_trtexec_empty_times).benchmark(onnx_path, None)
+    assert trt_stats.mean_ms == pytest.approx(1.5)
+    assert trt_stats.p50_ms == pytest.approx(1.4)

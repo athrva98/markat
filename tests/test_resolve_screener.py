@@ -546,3 +546,123 @@ def test_validation_and_error_paths() -> None:
     )
     with pytest.raises(KeyError, match="missing required inputs"):
         screen_choice_groups(multi_model, oracle, {"only_one": np.zeros((1, 4), dtype=np.float32)})
+
+
+def test_screener_helper_edge_branches() -> None:
+    from markat.resolve.screener import _synthesize_from_value_info, _to_tensor_proto
+
+    # Line 79: _to_tensor_proto rejects unsupported types directly
+    with pytest.raises(TypeError, match="Unsupported weight tensor type"):
+        _to_tensor_proto("bad_w", "not_a_tensor")
+
+    # _synthesize_from_value_info: no tensor_type (441->450), elem_type=0 (443->445), no shape (445->450)
+    rng = np.random.default_rng(42)
+    vi_empty = onnx.ValueInfoProto()
+    vi_empty.name = "v_empty"
+    arr_empty = _synthesize_from_value_info(vi_empty, rng)
+    assert arr_empty.shape == (1,) and arr_empty.dtype == np.float32
+
+    vi_no_elem_no_shape = onnx.ValueInfoProto()
+    vi_no_elem_no_shape.name = "v_partial"
+    vi_no_elem_no_shape.type.tensor_type.elem_type = TensorProto.UNDEFINED
+    arr_partial = _synthesize_from_value_info(vi_no_elem_no_shape, rng)
+    assert arr_partial.shape == (1,) and arr_partial.dtype == np.float32
+
+    # Build a model exercising:
+    # - external-location initializer skipped in _build_base_weight_store (90->89)
+    # - duplicate value_info name (202->197)
+    # - outer value_info without tensor_type (218->220)
+    # - custom opset domain in opset_import (249->243)
+    # - empty output name "" in cand_graph node (261->260)
+    # - w_ref chaining to another recipe (161)
+    # - w_scale with axis == w.ndim - 1 (121->125)
+    # - tied sites where site 0 has initializer w_shared and site 1 references w_shared (412)
+    x_vi = helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])
+    mid_vi = onnx.ValueInfoProto()
+    mid_vi.name = "mid"
+    y_vi = helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])
+
+    cx = helper.make_tensor_value_info("cx", TensorProto.UNDEFINED, None)
+    cy = helper.make_tensor_value_info("cy", TensorProto.FLOAT, [1, 4])
+
+    w_shared_init = numpy_helper.from_array(np.eye(4, dtype=np.float32), name="w_shared")
+    c0_s0 = helper.make_graph(
+        [helper.make_node("MatMul", ["cx", "w_shared"], ["cy"], name="s0_mm")],
+        "c0_s0",
+        [cx],
+        [cy],
+        initializer=[w_shared_init],
+    )
+    c1_s0 = helper.make_graph(
+        [helper.make_node("Relu", ["cx"], ["cy"], name="s0_relu")],
+        "c1_s0",
+        [cx],
+        [cy],
+    )
+    # Site 1 uses Dropout with optional "" second output and references w_shared & w_scaled_last
+    c0_s1 = helper.make_graph(
+        [
+            helper.make_node("MatMul", ["cx", "w_shared"], ["m1"], name="s1_mm1"),
+            helper.make_node("MatMul", ["m1", "w_scaled_last"], ["m2"], name="s1_mm2"),
+            helper.make_node("Dropout", ["m2"], ["cy", ""], name="s1_drop"),
+        ],
+        "c0_s1",
+        [cx],
+        [cy],
+    )
+    c1_s1 = helper.make_graph(
+        [helper.make_node("Relu", ["cx"], ["cy"], name="s1_relu")],
+        "c1_s1",
+        [cx],
+        [cy],
+    )
+
+    site0 = make_choice_site_node("s0", "grp_edge", [c0_s0, c1_s0], [{}, {}], ["x"], ["mid"])
+    site1 = make_choice_site_node("s1", "grp_edge", [c0_s1, c1_s1], [{}, {}], ["mid"], ["y"])
+
+    ext_init = TensorProto()
+    ext_init.name = "ext_ignored"
+    ext_init.data_type = TensorProto.FLOAT
+    ext_init.dims.extend([1])
+    ext_init.data_location = TensorProto.EXTERNAL
+
+    dup_x_vi = helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])
+    graph = helper.make_graph(
+        [site0, site1],
+        "edge_graph",
+        [x_vi],
+        [y_vi],
+        initializer=[ext_init],
+        value_info=[dup_x_vi, mid_vi],
+    )
+    model = helper.make_model(
+        graph,
+        ir_version=10,
+        opset_imports=[
+            helper.make_opsetid("", 17),
+            helper.make_opsetid("custom.domain", 1),
+            helper.make_opsetid(PONNX_DOMAIN, PONNX_OPSET_VERSION),
+        ],
+    )
+    table = WeightRecipeTable(
+        recipes={
+            "w_step1": WeightRecipe(op="w_ref", inputs=("w_base",)),
+            "w_step2": WeightRecipe(op="w_ref", inputs=("w_step1",)),
+            "w_scaled_last": WeightRecipe(
+                op="w_scale", inputs=("w_step2", "scale_last"), params={"axis": 1}
+            ),
+        }
+    )
+    attach_weight_recipes(model, table)
+    base_weights = {
+        "w_base": torch.eye(4, dtype=torch.float32),
+        "w_shared": torch.eye(4, dtype=torch.float32),
+        "scale_last": torch.ones((4,), dtype=torch.float32),
+    }
+
+    extracted = extract_choice_group_candidates(model, base_weights=base_weights)
+    assert len(extracted["grp_edge"]) == 2
+    init_names = {init.name for init in extracted["grp_edge"][0].graph.initializer}
+    assert "w_shared" in init_names
+    assert "w_scaled_last" in init_names
+    assert "ext_ignored" not in init_names
