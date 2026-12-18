@@ -5068,4 +5068,221 @@ mod tests {
             .iter()
             .any(|n| n.op == "slice"));
     }
+
+    #[test]
+    fn horizontal_conv1d_bias_and_edge_guard_coverage() {
+        // Happy path for biased conv1d fusion
+        let mut eg = EGraph::new();
+        let x = eg.add(
+            ENode::new("var", vec![], vec![Attr::Str("x".to_string())]),
+            Some(tensor_meta(&[2, 3, 8], "torch.float32", false)),
+        );
+        let w1 = eg.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("c1.w".to_string())]),
+            Some(tensor_meta(&[4, 3, 3], "torch.float32", true)),
+        );
+        let b1 = eg.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("c1.b".to_string())]),
+            Some(tensor_meta(&[4], "torch.float32", true)),
+        );
+        let w2 = eg.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("c2.w".to_string())]),
+            Some(tensor_meta(&[6, 3, 3], "torch.float32", true)),
+        );
+        let b2 = eg.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("c2.b".to_string())]),
+            Some(tensor_meta(&[6], "torch.float32", true)),
+        );
+        let c1_attrs = vec![Attr::Int(1), Attr::Int(1), Attr::Int(1), Attr::Int(1)];
+        let c1 = eg.add(
+            ENode::new("conv1d", vec![x, w1, b1], c1_attrs.clone()),
+            Some(tensor_meta(&[2, 4, 8], "torch.float32", false)),
+        );
+        let c2 = eg.add(
+            ENode::new("conv1d", vec![x, w2, b2], c1_attrs.clone()),
+            Some(tensor_meta(&[2, 6, 8], "torch.float32", false)),
+        );
+        let rules: Vec<String> = HORIZONTAL_FUSION_RULE_NAMES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let triggered = saturate(&mut eg, &rules, 8, 1000);
+        assert_eq!(triggered, vec!["horizontal_conv1d_bias_fuse".to_string()]);
+        let (r1, r2) = (eg.find(c1), eg.find(c2));
+        assert!(eg.class(r1).unwrap().nodes.iter().any(|n| n.op == "slice"));
+        assert!(eg.class(r2).unwrap().nodes.iter().any(|n| n.op == "slice"));
+
+        // Exercise protected attrs/leaf, unknown shapes, invalid dims, dtype/bias mismatches
+        let mut eg_g = EGraph::new();
+        eg_g.set_protected_patterns(vec!["locked".to_string()]);
+
+        let x_bad = eg_g.add(
+            ENode::new("var", vec![], vec![Attr::Str("x_bad".to_string())]),
+            Some(tensor_meta(&[0, 8], "torch.float32", false)),
+        );
+        let x_ok = eg_g.add(
+            ENode::new("var", vec![], vec![Attr::Str("x_ok".to_string())]),
+            Some(tensor_meta(&[2, 8], "torch.float32", false)),
+        );
+        let w_ok = eg_g.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("ok.w".to_string())]),
+            Some(tensor_meta(&[4, 8], "torch.float32", true)),
+        );
+        let b_ok = eg_g.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("ok.b".to_string())]),
+            Some(tensor_meta(&[4], "torch.float32", true)),
+        );
+        let w_unk = eg_g.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("unk.w".to_string())]),
+            None,
+        );
+        let w_bad_in = eg_g.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("bad_in.w".to_string())]),
+            Some(tensor_meta(&[4, 16], "torch.float32", true)),
+        );
+        let w_f16 = eg_g.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("f16.w".to_string())]),
+            Some(tensor_meta(&[4, 8], "torch.float16", true)),
+        );
+        let b_unk = eg_g.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("unk.b".to_string())]),
+            None,
+        );
+        let b_bad = eg_g.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("bad.b".to_string())]),
+            Some(tensor_meta(&[99], "torch.float32", true)),
+        );
+        let w_leaf_locked = eg_g.add(
+            ENode::new(
+                "leaf",
+                vec![],
+                vec![Attr::Str("my_LOCKED_layer".to_string())],
+            ),
+            Some(tensor_meta(&[4, 8], "torch.float32", true)),
+        );
+
+        let _ = eg_g.add(ENode::new("linear", vec![x_bad, w_ok], vec![]), None);
+        let _ = eg_g.add(ENode::new("linear", vec![x_ok, w_ok, b_ok], vec![]), None);
+        let _ = eg_g.add(ENode::new("linear", vec![x_ok, w_unk], vec![]), None);
+        let _ = eg_g.add(ENode::new("linear", vec![x_ok, w_bad_in], vec![]), None);
+        let _ = eg_g.add(ENode::new("linear", vec![x_ok, w_f16], vec![]), None);
+        let _ = eg_g.add(ENode::new("linear", vec![x_ok, w_ok, b_unk], vec![]), None);
+        let _ = eg_g.add(ENode::new("linear", vec![x_ok, w_ok, b_bad], vec![]), None);
+        let _ = eg_g.add(
+            ENode::new("linear", vec![x_ok, w_leaf_locked], vec![]),
+            None,
+        );
+        let _ = eg_g.add(
+            ENode::new(
+                "linear",
+                vec![x_ok, w_ok],
+                vec![Attr::Str("protected:tag".to_string())],
+            ),
+            None,
+        );
+        let _ = eg_g.add(
+            ENode::new(
+                "linear",
+                vec![x_ok, w_ok],
+                vec![Attr::Str("locked_attr".to_string())],
+            ),
+            None,
+        );
+
+        // Conv1d invalid geometry/attrs/dtype/bias cases
+        let xc_bad = eg_g.add(
+            ENode::new("var", vec![], vec![Attr::Str("xc_bad".to_string())]),
+            Some(tensor_meta(&[2, 3], "torch.float32", false)),
+        );
+        let xc_ok = eg_g.add(
+            ENode::new("var", vec![], vec![Attr::Str("xc_ok".to_string())]),
+            Some(tensor_meta(&[1, 3, 4], "torch.float32", false)),
+        );
+        let wc_ok = eg_g.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("wc_ok".to_string())]),
+            Some(tensor_meta(&[4, 3, 3], "torch.float32", true)),
+        );
+        let wc_big_k = eg_g.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("wc_big_k".to_string())]),
+            Some(tensor_meta(&[4, 3, 9], "torch.float32", true)),
+        );
+        let wc_bad_c = eg_g.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("wc_bad_c".to_string())]),
+            Some(tensor_meta(&[4, 5, 3], "torch.float32", true)),
+        );
+        let wc_f16 = eg_g.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("wc_f16".to_string())]),
+            Some(tensor_meta(&[4, 3, 3], "torch.float16", true)),
+        );
+        let _ = eg_g.add(
+            ENode::new("conv1d", vec![xc_bad, wc_ok], c1_attrs.clone()),
+            None,
+        );
+        let _ = eg_g.add(
+            ENode::new(
+                "conv1d",
+                vec![xc_ok, wc_ok],
+                vec![Attr::Str("bad".to_string())],
+            ),
+            None,
+        );
+        let _ = eg_g.add(
+            ENode::new(
+                "conv1d",
+                vec![xc_ok, wc_ok],
+                vec![Attr::Int(1), Attr::Int(1)],
+            ),
+            None,
+        );
+        let _ = eg_g.add(
+            ENode::new(
+                "conv1d",
+                vec![xc_ok, wc_ok],
+                vec![Attr::Int(0), Attr::Int(0), Attr::Int(1), Attr::Int(1)],
+            ),
+            None,
+        );
+        let _ = eg_g.add(
+            ENode::new("conv1d", vec![xc_ok, wc_big_k], c1_attrs.clone()),
+            None,
+        );
+        let _ = eg_g.add(
+            ENode::new("conv1d", vec![xc_ok, wc_ok], c1_attrs.clone()),
+            None,
+        );
+        let _ = eg_g.add(
+            ENode::new("conv1d", vec![xc_ok, w_unk], c1_attrs.clone()),
+            None,
+        );
+        let _ = eg_g.add(
+            ENode::new("conv1d", vec![xc_ok, wc_bad_c], c1_attrs.clone()),
+            None,
+        );
+        let _ = eg_g.add(
+            ENode::new("conv1d", vec![xc_ok, wc_f16], c1_attrs.clone()),
+            None,
+        );
+        let _ = eg_g.add(
+            ENode::new(
+                "conv1d",
+                vec![xc_ok, wc_ok],
+                vec![Attr::Str("protected".to_string())],
+            ),
+            None,
+        );
+        let _ = eg_g.add(
+            ENode::new("conv1d", vec![xc_ok, wc_ok, b_unk], c1_attrs.clone()),
+            None,
+        );
+        let _ = eg_g.add(
+            ENode::new("conv1d", vec![xc_ok, wc_ok, b_bad], c1_attrs.clone()),
+            None,
+        );
+        let _ = eg_g.add(
+            ENode::new("conv1d", vec![xc_ok, wc_ok, b_ok], c1_attrs),
+            None,
+        );
+
+        assert!(saturate(&mut eg_g, &rules, 4, 1000).is_empty());
+    }
 }

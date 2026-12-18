@@ -2104,4 +2104,35 @@ mod tests {
         assert_eq!(dcv.op_launches, 1.0);
         assert!(dcv.peak_live_bytes >= 512.0);
     }
+
+    #[test]
+    fn linear_prices_and_invalid_shape_fallback() {
+        let classes = vec![
+            class(
+                Some(vec![CostDim::Int(2), CostDim::Int(8)]),
+                Some("torch.float32"),
+                false,
+            ),
+            class(
+                Some(vec![CostDim::Int(4), CostDim::Int(8)]),
+                Some("torch.float32"),
+                true,
+            ),
+            class(Some(vec![CostDim::Int(4)]), Some("torch.float32"), true),
+            class(Some(vec![]), Some("torch.float32"), false),
+        ];
+        let context = ctx();
+        let lin = node("linear", &[0, 1, 2], vec![]);
+        let got = price_nodes(std::slice::from_ref(&lin), &classes, &context).unwrap();
+        // flops = 2 * 2 * 8 * 4 = 128; mem = (16 + 32 + 4 + 8) * 4 = 240
+        assert!(
+            (got[0] - ((128.0 + 240.0) * context.work_scale + context.op_tiebreak)).abs() < 1e-12
+        );
+
+        let bad_w = node("linear", &[0, 2], vec![]);
+        let bad_x = node("linear", &[3, 1], vec![]);
+        let bad_got = price_nodes(&[bad_w, bad_x], &classes, &context).unwrap();
+        assert!((bad_got[0] - context.op_tiebreak).abs() < 1e-12);
+        assert!((bad_got[1] - context.op_tiebreak).abs() < 1e-12);
+    }
 }
