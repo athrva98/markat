@@ -25,6 +25,7 @@ from onnx.external_data_helper import load_external_data_for_model
 
 from markat.benchmark.oracle import RuntimeOracle, create_oracle
 from markat.ponnx.schema import validate_ponnx
+from markat.resolve.cache import CachedRuntimeOracle, HardwareFingerprint, TimingCache, canonical_ep_name
 from markat.resolve.screener import screen_choice_groups
 from markat.resolve.stage2 import resolve_whole_graph
 
@@ -483,10 +484,17 @@ def resolve_regimes(
     base_model = _load_validated_ponnx(ponnx_model, base_dir=base_dir)
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    active_oracle: RuntimeOracle = (
+    raw_oracle: RuntimeOracle = (
         oracle
         if oracle is not None
         else create_oracle(backend, warmup_cv_threshold=0.1, alpha=alpha)
+    )
+    shared_cache = TimingCache()
+    hw_fp = HardwareFingerprint.detect(ep_name=canonical_ep_name(backend))
+    active_oracle: RuntimeOracle = (
+        raw_oracle
+        if isinstance(raw_oracle, CachedRuntimeOracle)
+        else CachedRuntimeOracle(raw_oracle, shared_cache, fingerprint=hw_fp)
     )
 
     artifacts: list[RegimeArtifact] = []

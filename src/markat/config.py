@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
     from markat.backends.profiles import TargetBackendProfile
@@ -235,6 +235,10 @@ class SimplificationConfig:
     record_phase_wall_time: bool = False
     #: Mirror of ``AlgebraicConfig.unified_egraph_mode`` (MKT-1806).
     unified_egraph_mode: bool = False
+    #: Optional warm-start cache/surrogate/fingerprint for compile-time cost scoring (MKT-1827).
+    timing_cache: Any | None = None
+    cost_surrogate: Any | None = None
+    fingerprint: Any | None = None
 
     def __post_init__(self) -> None:
         if self.unified_egraph_mode:

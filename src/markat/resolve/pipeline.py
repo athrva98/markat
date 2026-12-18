@@ -29,7 +29,11 @@ from markat.resolve.cache import (
     WarmStartPriors,
     canonical_ep_name,
 )
-from markat.resolve.screener import Stage1ScreeningResult, screen_choice_groups
+from markat.resolve.screener import (
+    Stage1ScreeningResult,
+    extract_choice_group_candidates,
+    screen_choice_groups,
+)
 from markat.resolve.stage2 import Stage2ResolutionResult, resolve_whole_graph
 
 _ONNX_ELEM_TO_NP: dict[int, np.dtype[Any]] = {
@@ -149,8 +153,12 @@ def resolve_ponnx(
     )
 
     feed = synthesize_ponnx_input_feed(model) if input_feed is None else input_feed
+    candidates_by_group = extract_choice_group_candidates(model, base_weights)
     priors = timing_cache.warm_start_priors(
-        model, hw_fp, base_weights=base_weights
+        model,
+        hw_fp,
+        base_weights=base_weights,
+        candidates_by_group=candidates_by_group,
     )
 
     all_groups_matched = bool(
@@ -177,6 +185,8 @@ def resolve_ponnx(
             warmup_iters=warmup_iters,
             alpha=alpha,
             seed=seed,
+            candidates_by_group=candidates_by_group,
+            warm_start_priors=priors,
         )
 
     stage2_result = resolve_whole_graph(

@@ -2896,11 +2896,17 @@ def _make_enode_cost_fn(
     cost_model: RooflineCostModel,
     bindings: DimBindings | None = None,
     target_profile: TargetBackendProfile | None = None,
+    cost_surrogate: Any | None = None,
 ):
     """Build a deterministic per-e-node work cost (legacy scalar wrapper)."""
     cost_inner, cost_params = _make_enode_cost_inner(
         cost_model, bindings=bindings, target_profile=target_profile
     )
+    use_surrogate = (
+        cost_surrogate is not None and getattr(cost_surrogate, "sample_count", 0) > 0
+    )
+    if use_surrogate:
+        from markat.benchmark.profiler_attribution import CostVec as SurrogateCostVec
 
     def cost_fn(enode: ENode, eg: EGraphEngine) -> float:
         vec, override = cost_inner(enode, eg)
@@ -2908,9 +2914,20 @@ def _make_enode_cost_fn(
             return override
         work_scale = cost_params["work_scale"] if cost_params is not None else 1e-9
         op_tiebreak = cost_params["op_tiebreak"] if cost_params is not None else 1e-5
-        return vec.to_scalar(work_scale, op_tiebreak)
+        base = vec.to_scalar(work_scale, op_tiebreak)
+        if use_surrogate:
+            s_vec = SurrogateCostVec(
+                float(vec.flops),
+                float(vec.mem_bytes),
+                float(vec.op_launches),
+                float(vec.layout_copies),
+                float(vec.peak_live_bytes),
+            )
+            delta = float(cost_surrogate.predict_delta(s_vec))
+            return max(0.0, base + delta)
+        return base
 
-    if cost_params is not None:
+    if cost_params is not None and not use_surrogate:
         cost_fn._markat_cost_params = cost_params
     return cost_fn
 
@@ -3955,6 +3972,8 @@ def run_egraph_simplification(
     resynthesize: bool = True,
     cost_stats: dict[str, int] | None = None,
     target_backend: TargetBackendProfile | None = None,
+    skip_entry_metadata: bool = False,
+    cost_surrogate: Any | None = None,
 ) -> list[RewriteEvent]:
     """Run local equality saturation over algebraic tensor subgraphs in `gm`.
 
@@ -4062,7 +4081,8 @@ def run_egraph_simplification(
             cost_stats.get("egraph_nodes_scanned", 0) + len(gm.graph.nodes)
         )
 
-    propagate_metadata(gm, example_inputs, dynamic_shapes=dynamic_shapes)
+    if not skip_entry_metadata:
+        propagate_metadata(gm, example_inputs, dynamic_shapes=dynamic_shapes)
     modules = dict(gm.named_modules())
     fx_to_cid: dict[fx.Node, int] = {}
     cid_to_leaf_fx: dict[int, fx.Node] = {}
@@ -5776,14 +5796,18 @@ def run_egraph_simplification(
         # their closure is materialised, and shared e-classes inside it are
         # paid once (MKT-203).
         pre_best = eg_i.extract_best(
-            _make_enode_cost_fn(cost_model, typical_bindings, fusion_profile),
+            _make_enode_cost_fn(
+                cost_model, typical_bindings, fusion_profile, cost_surrogate=cost_surrogate
+            ),
             roots=sink_classes_i,
         )
         pre_costs: dict[BindingKey, float] = {
             key: _fixed_selection_cost(
                 pre_best,
                 sink_classes_i,
-                _make_enode_cost_fn(cost_model, sample, fusion_profile),
+                _make_enode_cost_fn(
+                    cost_model, sample, fusion_profile, cost_surrogate=cost_surrogate
+                ),
                 eg_i,
             )
             for key, sample in samples
@@ -5818,7 +5842,9 @@ def run_egraph_simplification(
         # The post artifact is the single typical-optimal extraction that
         # will be spliced; price exactly that selection at every sample.
         post_best = eg_i.extract_best(
-            _make_enode_cost_fn(cost_model, typical_bindings, fusion_profile),
+            _make_enode_cost_fn(
+                cost_model, typical_bindings, fusion_profile, cost_surrogate=cost_surrogate
+            ),
             roots=sink_classes_i,
             max_peak_memory_bytes=config.egraph_max_peak_memory_bytes,
             bindings=typical_bindings,
@@ -5831,7 +5857,9 @@ def run_egraph_simplification(
             key: _fixed_selection_cost(
                 post_best,
                 sink_classes_i,
-                _make_enode_cost_fn(cost_model, sample, fusion_profile),
+                _make_enode_cost_fn(
+                    cost_model, sample, fusion_profile, cost_surrogate=cost_surrogate
+                ),
                 eg_i,
             )
             for key, sample in samples
@@ -6019,14 +6047,18 @@ def run_egraph_simplification(
         # standalone evaluations above, so joint and standalone costs are
         # comparable on the epilogue/reformat edge terms.
         pre_best_j = eg_j.extract_best(
-            _make_enode_cost_fn(cost_model, typical_bindings, fusion_profile),
+            _make_enode_cost_fn(
+                cost_model, typical_bindings, fusion_profile, cost_surrogate=cost_surrogate
+            ),
             roots=sink_classes_j,
         )
         pre_costs_j: dict[BindingKey, float] = {
             key: _fixed_selection_cost(
                 pre_best_j,
                 sink_classes_j,
-                _make_enode_cost_fn(cost_model, sample, fusion_profile),
+                _make_enode_cost_fn(
+                    cost_model, sample, fusion_profile, cost_surrogate=cost_surrogate
+                ),
                 eg_j,
             )
             for key, sample in samples
@@ -6037,7 +6069,9 @@ def run_egraph_simplification(
         if not triggered_j:
             return None
         post_best_j = eg_j.extract_best(
-            _make_enode_cost_fn(cost_model, typical_bindings, fusion_profile),
+            _make_enode_cost_fn(
+                cost_model, typical_bindings, fusion_profile, cost_surrogate=cost_surrogate
+            ),
             roots=sink_classes_j,
             max_peak_memory_bytes=config.egraph_max_peak_memory_bytes,
             bindings=typical_bindings,
@@ -6048,7 +6082,9 @@ def run_egraph_simplification(
             key: _fixed_selection_cost(
                 post_best_j,
                 sink_classes_j,
-                _make_enode_cost_fn(cost_model, sample, fusion_profile),
+                _make_enode_cost_fn(
+                    cost_model, sample, fusion_profile, cost_surrogate=cost_surrogate
+                ),
                 eg_j,
             )
             for key, sample in samples
