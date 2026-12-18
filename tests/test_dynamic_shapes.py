@@ -206,6 +206,82 @@ def test_vit_dynamic_batch_single_export_runs_at_1_4_8(tmp_path) -> None:
         np.testing.assert_allclose(actual, expected, rtol=1e-4, atol=1e-4)
 
 
+def test_vit_dynamic_batch_single_export_unified_egraph_mode(tmp_path) -> None:
+    """MKT-1828: unified_egraph_mode=True preserves dynamic ``batch`` axis on ViT."""
+    torch.manual_seed(530)
+    model = torchvision.models.vit_b_32(weights=None, image_size=128).eval()
+    with torch.no_grad():
+        torch.nn.init.normal_(model.heads.head.weight, std=0.02)
+        torch.nn.init.zeros_(model.heads.head.bias)
+
+    example = torch.randn(1, 3, 128, 128)
+    batch = Dim("batch", min=1, max=8)
+    config = _real_model_config()
+    config = SimplificationConfig(
+        unified_egraph_mode=True,
+        quantization=config.quantization,
+        structural=config.structural,
+    )
+
+    gm, report = markat.simplify(
+        model,
+        example_inputs=example,
+        config=config,
+        dynamic_shapes={"x": {0: batch}},
+    )
+    assert report.after.num_call_ops <= report.before.num_call_ops
+    assert report.rewrites
+    assert gm.meta["markat_dim_bounds"]["batch"] == (1, 1, 8)
+
+    onnx_path = tmp_path / "vit_dynamic_batch_unified.onnx"
+    proto, export_report = export_onnx(
+        gm,
+        example,
+        output_path=onnx_path,
+        dynamic_shapes={"x": {0: batch}},
+    )
+    loaded = onnx.load(str(onnx_path))
+    input_dims = loaded.graph.input[0].type.tensor_type.shape.dim
+    assert input_dims[0].dim_param == "batch"
+    assert not input_dims[0].dim_value
+    assert _dim0(proto).dim_param == "batch"
+    assert export_report.onnx_checker_passed
+
+    session = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+    assert session.get_inputs()[0].shape[0] == "batch"
+    input_name = session.get_inputs()[0].name
+    for batch_size in (1, 4, 8):
+        x = torch.randn(batch_size, 3, 128, 128)
+        with torch.no_grad():
+            expected = model(x).numpy()
+        actual = session.run(None, {input_name: x.numpy()})[0]
+        np.testing.assert_allclose(actual, expected, rtol=1e-4, atol=1e-4)
+
+
+def test_expand_unit_dynamic_axes_for_export_variants() -> None:
+    """MKT-1828: unit-sized dynamic axes expand to 2 when allowed; invalid/static stay unchanged."""
+    from markat.exporter.onnx_export import _expand_unit_dynamic_axes_for_export
+
+    m = _MLP().eval()
+    x1 = torch.randn(1, 16)
+    batch = Dim("batch", min=1, max=8)
+    large_min = Dim("large_min", min=4, max=8)
+
+    assert _expand_unit_dynamic_axes_for_export(m, (x1,), None) == (x1,)
+    assert _expand_unit_dynamic_axes_for_export(m, (x1,), "invalid") == (x1,)
+    assert _expand_unit_dynamic_axes_for_export(m, (x1,), {"a": {}, "b": {}}) == (x1,)
+    assert _expand_unit_dynamic_axes_for_export(m, (x1,), ({0: batch}, {})) == (x1,)
+
+    # Non-GraphModule dict spec + Dim.DYNAMIC / Dim(min=1, max=8)
+    out_dyn = _expand_unit_dynamic_axes_for_export(m, (x1,), {"x": {0: Dim.DYNAMIC}})
+    assert out_dyn[0].shape == (2, 16)
+
+    # Tuple spec with Dim(min=4, max=8) and Dim.STATIC stays (1, 16)
+    assert _expand_unit_dynamic_axes_for_export(m, (x1,), ({0: large_min},))[0].shape == (1, 16)
+    assert _expand_unit_dynamic_axes_for_export(m, (x1,), ({0: Dim.STATIC},))[0].shape == (1, 16)
+    assert _expand_unit_dynamic_axes_for_export(m, (x1,), ({0: batch},))[0].shape == (2, 16)
+
+
 def test_multiple_named_dynamic_axes_preserved_across_two_inputs(tmp_path) -> None:
     torch.manual_seed(531)
     model = _TwoInputSeqModel().eval()

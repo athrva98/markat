@@ -52,10 +52,17 @@ class _CondScanModel(nn.Module):
         return selected, stacked
 
 
-def _simplify(model: nn.Module, inputs: tuple[object, ...], backend):
+def _simplify(
+    model: nn.Module,
+    inputs: tuple[object, ...],
+    backend,
+    *,
+    unified_egraph_mode: bool = False,
+):
     config = SimplificationConfig(
         quantization=QuantizationConfig(enabled=False),
         target_backend=backend,
+        unified_egraph_mode=unified_egraph_mode,
     )
     # MKT-1307 F1: cond/scan forwards cannot symbolic-trace, so ingest takes
     # the torch.export fallback; pin that expected warning here.
@@ -112,7 +119,7 @@ def test_qnn_cond_export_strict_partition_refuses_if() -> None:
     assert "Identity" not in message
 
 
-def test_cond_and_bounded_scan_simplify_and_export_single_partition() -> None:
+def _run_cond_and_bounded_scan_acceptance(*, unified_egraph_mode: bool) -> None:
     torch.manual_seed(104)
     model = _CondScanModel().eval()
     xs = torch.randn(10, 2, 4)
@@ -120,7 +127,12 @@ def test_cond_and_bounded_scan_simplify_and_export_single_partition() -> None:
     pred = torch.tensor(True)
     inputs = (pred, xs, init)
 
-    gm, report = _simplify(model, inputs, TargetBackendProfile.tensorrt_orin())
+    gm, report = _simplify(
+        model,
+        inputs,
+        TargetBackendProfile.tensorrt_orin(),
+        unified_egraph_mode=unified_egraph_mode,
+    )
 
     # 1. Cond branches post-D5 (MKT-1306): the false branch's ``t * 1``
     #    identity is elided to the alias-breaking clone, but the true
@@ -201,6 +213,20 @@ def test_cond_and_bounded_scan_simplify_and_export_single_partition() -> None:
         assert torch.allclose(
             torch.from_numpy(ort_output), torch_output, atol=1e-5
         )
+    return gm, report
+
+
+def test_cond_and_bounded_scan_simplify_and_export_single_partition() -> None:
+    gm, report = _run_cond_and_bounded_scan_acceptance(unified_egraph_mode=False)
+    assert _COND in _targets(gm)
+    assert report.rewrites
+
+
+def test_cond_and_bounded_scan_simplify_and_export_unified_egraph_mode() -> None:
+    """MKT-1828: unified_egraph_mode=True simplifies cond/scan subgraphs."""
+    gm, report = _run_cond_and_bounded_scan_acceptance(unified_egraph_mode=True)
+    assert _COND in _targets(gm)
+    assert report.rewrites
 
 
 def test_export_unrolls_scan_when_simplified_without_backend() -> None:
