@@ -358,7 +358,11 @@ class MarkatSimplifier:
         )
         allocator = RewriteKeyAllocator()
 
-        unified_mode = bool(self.config.algebraic.unified_egraph_mode)
+        unified_mode = bool(
+            self.config.algebraic.unified_egraph_mode
+            and self.config.algebraic.enabled
+            and self.config.algebraic.enable_egraph
+        )
 
         # 1. Frontend ingestion & baseline telemetry
         frontend_timer = _phase_timer_start(
@@ -531,9 +535,32 @@ class MarkatSimplifier:
         algebraic_timer = _phase_timer_start(
             report, "algebraic", self.config.record_phase_wall_time
         )
+        def _simplify_nested_regions() -> list[list[RewriteEvent]]:
+            # Nested higher-order programs are simplified before the top-level
+            # algebraic passes. The region transform never rewrites the outer
+            # op's operands, so captured tensors remain explicit arguments.
+            lifted_envs = collect_lifted_region_constants(gm)
+
+            def _region_transform(sub_gm: fx.GraphModule) -> list[RewriteEvent]:
+                _scan("algebraic", sub_gm)
+                return self._simplify_region(
+                    sub_gm,
+                    skip_rewrites=skip_rewrites,
+                    allocator=allocator,
+                    seed_env=lifted_envs.get(id(sub_gm)),
+                )
+
+            _scan("algebraic", gm)
+            return [
+                transform_regions(gm, _region_transform, recursive=True),
+                prune_unused_region_operands(gm, skip_rewrites=skip_rewrites),
+            ]
+
         if unified_mode and self.config.algebraic.enabled:
             template_stats = HierarchicalStats()
             unified_events: list[RewriteEvent] = []
+            for region_events in _simplify_nested_regions():
+                _record("algebraic", region_events)
             if self.config.algebraic.enable_egraph:
                 _scan("algebraic", gm)
                 unified_events = run_hierarchical_egraph_simplification(
@@ -587,30 +614,11 @@ class MarkatSimplifier:
             if self.config.algebraic.enable_egraph:
                 report.add_phase_counters("algebraic", template_stats.egraph_counters())
         elif self.config.algebraic.enabled:
-            # Nested higher-order programs are simplified before the top-level
-            # algebraic passes. The region transform never rewrites the outer
-            # op's operands, so captured tensors remain explicit arguments.
-            lifted_envs = collect_lifted_region_constants(gm)
-
-            def _region_transform(sub_gm: fx.GraphModule) -> list[RewriteEvent]:
-                _scan("algebraic", sub_gm)
-                return self._simplify_region(
-                    sub_gm,
-                    skip_rewrites=skip_rewrites,
-                    allocator=allocator,
-                    seed_env=lifted_envs.get(id(sub_gm)),
-                )
-
             template_stats = HierarchicalStats()
             # Sequential form of the former eager tuple: identical pass order
             # and identical record-after-all-passes timing (batches are
             # collected first, then extended/recorded in order below).
-            algebraic_batches: list[list[RewriteEvent]] = []
-            _scan("algebraic", gm)
-            algebraic_batches.append(transform_regions(gm, _region_transform, recursive=True))
-            algebraic_batches.append(
-                prune_unused_region_operands(gm, skip_rewrites=skip_rewrites)
-            )
+            algebraic_batches: list[list[RewriteEvent]] = _simplify_nested_regions()
             _scan("algebraic", gm)
             algebraic_batches.append(
                 eliminate_identities_and_cse(
