@@ -750,3 +750,75 @@ def test_cache_symbolic_dims_jaccard_tie_and_edge_branches(
     assert priors.predicted_latency_ms["grp_tie"][0] == pytest.approx(4.0)
     assert priors.predicted_latency_ms["grp_tie"][1] == float("inf")
 
+
+def test_resolve_matrix_presets_uniformly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    from markat.benchmark import JaxXlaOracle, MockRuntimeOracle
+    from markat.cli import main as cli_main
+    from markat.resolve import RegimeSpec, resolve_regimes
+
+    ponnx_model = _make_ponnx_model()
+    ponnx_path = tmp_path / "preset_model.ponnx"
+    onnx.save(ponnx_model, ponnx_path)
+
+    # 1. Real CPU MLAS preset through resolve_ponnx and resolve_regimes
+    res_mlas = resolve_ponnx(
+        ponnx_path,
+        backend="cpu_mlas",
+        budget=4,
+        cache_dir=tmp_path / "cache_mlas",
+        initial_iters=1,
+        max_iters=2,
+        warmup_iters=1,
+    )
+    assert res_mlas.fingerprint.ep_name == "CPUExecutionProvider"
+
+    regimes = [RegimeSpec(name="bs1", input_shapes={"model_in": [1, 4]})]
+    manifest = resolve_regimes(
+        ponnx_path,
+        regimes,
+        output_dir=tmp_path / "regimes_mlas",
+        backend="cpu_mlas",
+        budget=4,
+        initial_iters=1,
+        max_iters=2,
+        warmup_iters=1,
+    )
+    assert len(manifest.regimes) == 1
+
+    # 2. tpu_xla preset routed through create_oracle in resolve_ponnx & CLI
+    created_backends: list[str] = []
+
+    def _fake_create_oracle(backend: str, **_kwargs: Any) -> Any:
+        created_backends.append(backend)
+        return MockRuntimeOracle(base_latency_ms=1.0, jitter_ms=0.0, seed=0)
+
+    monkeypatch.setattr("markat.resolve.pipeline.create_oracle", _fake_create_oracle)
+    out_onnx = tmp_path / "tpu_out.onnx"
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "markat",
+            "resolve",
+            str(ponnx_path),
+            "--backend",
+            "tpu_xla",
+            "--budget",
+            "4",
+            "--output",
+            str(out_onnx),
+            "--cache-dir",
+            str(tmp_path / "cache_tpu"),
+        ],
+    )
+    cli_main()
+    assert created_backends == ["tpu_xla"]
+    assert out_onnx.exists()
+    lock_data = json.loads(out_onnx.with_suffix(".ponnx.lock.json").read_text(encoding="utf-8"))
+    assert lock_data["metadata"]["ep_name"] == "JaxXlaExecutionProvider"
+    assert isinstance(JaxXlaOracle(), object)
+
+

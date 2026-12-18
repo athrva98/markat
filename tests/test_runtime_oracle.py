@@ -18,6 +18,8 @@ import pytest
 import torch
 
 from markat.benchmark import (
+    ORACLE_PRESETS,
+    JaxXlaOracle,
     LatencyComparison,
     LatencyStats,
     MockRuntimeOracle,
@@ -27,6 +29,7 @@ from markat.benchmark import (
     TrtexecOracle,
     compare_latencies,
     compute_latency_stats,
+    create_oracle,
 )
 
 
@@ -477,3 +480,297 @@ def test_oracle_stat_helpers_and_fallback_branches(tmp_path: Path) -> None:
     trt_stats = TrtexecOracle(runner=_fake_trtexec_empty_times).benchmark(onnx_path, None)
     assert trt_stats.mean_ms == pytest.approx(1.5)
     assert trt_stats.p50_ms == pytest.approx(1.4)
+
+
+class _FakeJaxArray:
+    def __init__(self, data: np.ndarray, tracker: list[str]) -> None:
+        self.data = data
+        self._tracker = tracker
+
+    def block_until_ready(self) -> _FakeJaxArray:
+        self._tracker.append("block")
+        return self
+
+
+class _FakeTreeUtil:
+    def tree_map(self, fn: Any, tree: Any) -> Any:
+        if isinstance(tree, tuple):
+            return tuple(self.tree_map(fn, x) for x in tree)
+        if isinstance(tree, list):
+            return [self.tree_map(fn, x) for x in tree]
+        if isinstance(tree, dict):
+            return {k: self.tree_map(fn, v) for k, v in tree.items()}
+        return fn(tree)
+
+
+class _FakeJaxProfiler:
+    def __init__(self) -> None:
+        self.started: list[str] = []
+        self.stopped: int = 0
+
+    def start_trace(self, trace_dir: str) -> None:
+        self.started.append(trace_dir)
+
+    def stop_trace(self) -> None:
+        self.stopped += 1
+
+
+class _FakeJaxModule:
+    def __init__(
+        self,
+        *,
+        available_devices: dict[str, list[str]] | None = None,
+        with_tree_util: bool = True,
+        with_device_put: bool = True,
+        with_profiler: bool = True,
+        raise_on_devices: bool = False,
+    ) -> None:
+        self._available_devices = (
+            {"tpu": ["TPU:0"], "cpu": ["CPU:0"]}
+            if available_devices is None
+            else available_devices
+        )
+        self._raise_on_devices = raise_on_devices
+        self.block_calls: list[str] = []
+        self.jit_calls: int = 0
+        self.exec_calls: int = 0
+        self.put_devices: list[Any] = []
+        if with_tree_util:
+            self.tree_util = _FakeTreeUtil()
+        if with_device_put:
+            self.device_put = self._device_put
+        if with_profiler:
+            self.profiler = _FakeJaxProfiler()
+
+    def devices(self, backend: str) -> list[str]:
+        if self._raise_on_devices:
+            raise RuntimeError("no TPU runtime")
+        return list(self._available_devices.get(backend, []))
+
+    def _device_put(self, arr: np.ndarray, device: Any = None) -> _FakeJaxArray:
+        self.put_devices.append(device)
+        return _FakeJaxArray(np.asarray(arr), self.block_calls)
+
+    def asarray(self, arr: np.ndarray) -> _FakeJaxArray:
+        return _FakeJaxArray(np.asarray(arr), self.block_calls)
+
+    def jit(self, fn: Any) -> Any:
+        self.jit_calls += 1
+
+        def _wrapped(*args: Any) -> Any:
+            self.exec_calls += 1
+            return fn(*args)
+
+        return _wrapped
+
+
+def test_jax_xla_oracle_onnx2jax_and_jaxonnxruntime_happy_paths(tmp_path: Path) -> None:
+    proto = _make_identity_onnx_proto()
+    onnx_path = tmp_path / "id.onnx"
+    onnx.save(proto, onnx_path)
+    feed = {"x": torch.ones((1, 4), dtype=torch.float32)}
+
+    # 1. onnx2jax callable return + tree_util + profiler with profile_dir
+    jax_mod = _FakeJaxModule()
+
+    class _FakeOnnx2JaxCallable:
+        def convert(self, model: onnx.ModelProto) -> Any:
+            assert isinstance(model, onnx.ModelProto)
+            return lambda x: _FakeJaxArray(x.data, jax_mod.block_calls)
+
+    oracle = JaxXlaOracle(
+        backend="tpu",
+        jax_module=jax_mod,
+        converter_module=_FakeOnnx2JaxCallable(),
+        profile_dir=tmp_path / "jax_prof",
+    )
+    assert isinstance(oracle, RuntimeOracle)
+    stats = oracle.benchmark(
+        onnx_path, feed, warmup_iters=2, timed_iters=4, enable_profiling=True
+    )
+    assert stats.num_samples == 4
+    assert jax_mod.jit_calls == 1
+    assert jax_mod.exec_calls == 6
+    assert len(jax_mod.block_calls) == 6
+    assert jax_mod.put_devices == ["TPU:0"]
+    assert jax_mod.profiler.stopped == 1
+    assert stats.profile_trace_opt["oracle"] == "jax_xla"
+    assert stats.profile_trace_opt["converter"] == "onnx2jax"
+    assert Path(stats.profile_trace_opt["trace_dir"]) == tmp_path / "jax_prof"
+
+    # 2. onnx2jax (fn, params) tuple return + temp trace dir + array input
+    jax_mod2 = _FakeJaxModule()
+
+    class _FakeOnnx2JaxTuple:
+        def convert(self, model: onnx.ModelProto) -> Any:
+            return (lambda params, x: _FakeJaxArray(x.data + params["bias"], jax_mod2.block_calls), {"bias": 1.0})
+
+    oracle2 = JaxXlaOracle(
+        backend="tpu",
+        converter="onnx2jax",
+        jax_module=jax_mod2,
+        converter_module=_FakeOnnx2JaxTuple(),
+    )
+    stats2 = oracle2.benchmark(
+        proto, np.ones((1, 4), dtype=np.float32), warmup_iters=1, timed_iters=3, enable_profiling=True
+    )
+    assert stats2.num_samples == 3
+    assert jax_mod2.exec_calls == 4
+    assert len(jax_mod2.block_calls) == 4
+
+    # 3. jaxonnxruntime call_onnx_model + no tree_util / no device_put / no profiler
+    for out_kind in ("single", "tuple", "dict"):
+        jax_mod3 = _FakeJaxModule(
+            with_tree_util=False, with_device_put=False, with_profiler=False
+        )
+
+        class _FakeJort:
+            def call_onnx_model(self, model: onnx.ModelProto, args: list[Any]) -> Any:
+                def _run(params: dict[str, Any], inputs: list[Any]) -> Any:
+                    arr = _FakeJaxArray(inputs[0].data, jax_mod3.block_calls)
+                    if out_kind == "tuple":
+                        return (arr,)
+                    if out_kind == "dict":
+                        return {"y": arr}
+                    return arr
+
+                return _run, {}
+
+        oracle3 = JaxXlaOracle(
+            backend=None,
+            jax_module=jax_mod3,
+            converter_module=_FakeJort(),
+        )
+        stats3 = oracle3.benchmark(
+            proto, [np.ones((1, 4), dtype=np.float32)], warmup_iters=1, timed_iters=2, enable_profiling=True
+        )
+        assert stats3.num_samples == 2
+        assert len(jax_mod3.block_calls) == 3
+        assert stats3.profile_trace_opt["converter"] == "jaxonnxruntime"
+
+
+def test_jax_xla_oracle_missing_deps_and_boundary_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proto = _make_identity_onnx_proto()
+    feed = {"x": np.ones((1, 4), dtype=np.float32)}
+
+    with pytest.raises(ValueError, match="converter"):
+        JaxXlaOracle(converter="invalid")
+    with pytest.raises(ValueError, match="alpha"):
+        JaxXlaOracle(alpha=0.0)
+
+    # Missing jax
+    monkeypatch.setitem(__import__("sys").modules, "jax", None)
+    with pytest.raises(ImportError, match="pip install jax"):
+        JaxXlaOracle().benchmark(proto, feed)
+
+    # Missing converters for auto, onnx2jax, jaxonnxruntime
+    fake_jax = _FakeJaxModule()
+    monkeypatch.setitem(__import__("sys").modules, "onnx2jax", None)
+    monkeypatch.setitem(__import__("sys").modules, "jaxonnxruntime", None)
+    with pytest.raises(ImportError, match="onnx2jax"):
+        JaxXlaOracle(converter="onnx2jax", jax_module=fake_jax).benchmark(proto, feed)
+    with pytest.raises(ImportError, match="jaxonnxruntime"):
+        JaxXlaOracle(converter="jaxonnxruntime", jax_module=fake_jax).benchmark(proto, feed)
+    with pytest.raises(ImportError, match="onnx2jax.*jaxonnxruntime"):
+        JaxXlaOracle(converter="auto", jax_module=fake_jax).benchmark(proto, feed)
+
+    # Bad injected converter module & bad convert return
+    with pytest.raises(TypeError, match="Injected converter_module"):
+        JaxXlaOracle(jax_module=fake_jax, converter_module=object()).benchmark(proto, feed)
+
+    class _BadConvert:
+        def convert(self, model: onnx.ModelProto) -> int:
+            return 42
+
+    with pytest.raises(TypeError, match="unsupported object"):
+        JaxXlaOracle(jax_module=fake_jax, converter_module=_BadConvert()).benchmark(proto, feed)
+
+    # Missing file
+    class _OkConvert:
+        def convert(self, model: onnx.ModelProto) -> Any:
+            return lambda x: x
+
+    with pytest.raises(FileNotFoundError, match="ONNX artifact not found"):
+        JaxXlaOracle(jax_module=fake_jax, converter_module=_OkConvert()).benchmark(
+            tmp_path / "missing.onnx", feed
+        )
+
+    # Unavailable backend (empty devices and raising devices)
+    with pytest.raises(RuntimeError, match="No JAX devices found"):
+        JaxXlaOracle(
+            backend="tpu",
+            jax_module=_FakeJaxModule(available_devices={"tpu": []}),
+            converter_module=_OkConvert(),
+        ).benchmark(proto, feed)
+
+    with pytest.raises(RuntimeError, match="unavailable"):
+        JaxXlaOracle(
+            backend="tpu",
+            jax_module=_FakeJaxModule(raise_on_devices=True),
+            converter_module=_OkConvert(),
+        ).benchmark(proto, feed)
+
+    # Mismatched positional input count
+    with pytest.raises(ValueError, match="received 2 input"):
+        JaxXlaOracle(
+            backend="tpu",
+            jax_module=fake_jax,
+            converter_module=_OkConvert(),
+        ).benchmark(proto, [np.ones((1, 4)), np.ones((1, 4))])
+
+
+def test_oracle_matrix_presets_and_provider_diagnostics(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    expected_presets = {"cpu_mlas", "cpu_openvino", "gpu_cuda", "gpu_trt", "tpu_xla"}
+    assert set(ORACLE_PRESETS) == expected_presets
+
+    cpu_oracle = create_oracle("cpu_mlas")
+    assert isinstance(cpu_oracle, OrtEpOracle)
+    assert cpu_oracle.providers == ["CPUExecutionProvider"]
+
+    ov_oracle = create_oracle("cpu_openvino")
+    assert isinstance(ov_oracle, OrtEpOracle)
+    assert ov_oracle.providers == ["OpenVINOExecutionProvider"]
+    assert ov_oracle.require_provider is True
+
+    cuda_oracle = create_oracle("gpu_cuda", fallback_to_cpu=True)
+    assert isinstance(cuda_oracle, OrtEpOracle)
+    assert cuda_oracle.providers == ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    assert cuda_oracle.require_provider is False
+
+    trt_oracle = create_oracle("gpu_trt")
+    assert isinstance(trt_oracle, OrtEpOracle)
+    assert trt_oracle.providers == ["TensorrtExecutionProvider"]
+
+    tpu_oracle = create_oracle("tpu_xla")
+    assert isinstance(tpu_oracle, JaxXlaOracle)
+    assert tpu_oracle.backend == "tpu"
+
+    assert isinstance(create_oracle("tpu"), JaxXlaOracle)
+    assert isinstance(create_oracle("cpu", fallback_to_cpu=True), OrtEpOracle)
+    with pytest.raises(ValueError, match="non-empty"):
+        create_oracle("   ")
+
+    # Unavailable ORT provider gives actionable install hint
+    monkeypatch.setattr(
+        "markat.benchmark.oracle.ort.get_available_providers",
+        lambda: ["CPUExecutionProvider"],
+    )
+    with pytest.raises(RuntimeError, match="onnxruntime-openvino"):
+        ov_oracle.benchmark(_make_identity_onnx_proto(), {"x": np.ones((1, 4), dtype=np.float32)})
+    with pytest.raises(RuntimeError, match="tensorrt"):
+        trt_oracle.benchmark(_make_identity_onnx_proto(), {"x": np.ones((1, 4), dtype=np.float32)})
+
+    # EP inference & canonicalization for JaxXlaOracle and presets
+    from markat.resolve.cache import _infer_ep_from_oracle, canonical_ep_name
+
+    assert canonical_ep_name("cpu_mlas") == "CPUExecutionProvider"
+    assert canonical_ep_name("cpu_openvino") == "OpenVINOExecutionProvider"
+    assert canonical_ep_name("gpu_cuda") == "CUDAExecutionProvider"
+    assert canonical_ep_name("gpu_trt") == "TensorrtExecutionProvider"
+    assert canonical_ep_name("tpu_xla") == "JaxXlaExecutionProvider"
+    assert _infer_ep_from_oracle(JaxXlaOracle()) == "JaxXlaExecutionProvider"
+

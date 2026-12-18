@@ -27,11 +27,20 @@ from markat.resolve.screener import (
 
 _EP_CANONICAL_NAMES: dict[str, str] = {
     "cpu": "CPUExecutionProvider",
+    "cpu_mlas": "CPUExecutionProvider",
     "cuda": "CUDAExecutionProvider",
+    "gpu_cuda": "CUDAExecutionProvider",
     "trt": "TensorrtExecutionProvider",
     "tensorrt": "TensorrtExecutionProvider",
+    "gpu_trt": "TensorrtExecutionProvider",
     "qnn": "QNNExecutionProvider",
     "openvino": "OpenVINOExecutionProvider",
+    "cpu_openvino": "OpenVINOExecutionProvider",
+    "tpu": "JaxXlaExecutionProvider",
+    "tpu_xla": "JaxXlaExecutionProvider",
+    "jax": "JaxXlaExecutionProvider",
+    "xla": "JaxXlaExecutionProvider",
+    "jax_xla": "JaxXlaExecutionProvider",
 }
 
 _ELEM_TYPE_NAMES: dict[int, str] = {
@@ -605,6 +614,9 @@ def _predict_candidate_latency(
 
 
 def _infer_ep_from_oracle(oracle: RuntimeOracle) -> str:
+    ep_name = getattr(oracle, "ep_name", None)
+    if isinstance(ep_name, str) and ep_name.strip():
+        return canonical_ep_name(ep_name)
     providers = getattr(oracle, "providers", None)
     if isinstance(providers, Sequence) and not isinstance(providers, (str, bytes)) and providers:
         first = providers[0]
