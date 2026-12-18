@@ -483,6 +483,8 @@ pub struct EGraph {
     rule_epochs: FastMap<String, u64>,
     /// Whether `add` performs aegraph-style eager intern-time simplification.
     eager_simplify: bool,
+    /// Precision-lock protection patterns (case-insensitive substring match, MKT-230).
+    protected_patterns: Vec<String>,
 }
 
 impl Default for EGraph {
@@ -504,7 +506,18 @@ impl EGraph {
             epoch: 1,
             rule_epochs: FastMap::default(),
             eager_simplify: false,
+            protected_patterns: Vec::new(),
         }
+    }
+
+    /// Configure protected-module name patterns (MKT-230).
+    pub fn set_protected_patterns(&mut self, patterns: Vec<String>) {
+        self.protected_patterns = patterns;
+    }
+
+    /// Active protected-module name patterns.
+    pub fn protected_patterns(&self) -> &[String] {
+        &self.protected_patterns
     }
 
     /// Configure eager intern-time simplification (`aegraph`-style).

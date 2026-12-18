@@ -763,6 +763,25 @@ fn price_one_inner(
                 .ok_or_else(|| "matmul traffic overflow".to_string())?;
             mem_bytes = total as f64 * dt;
         }
+        "linear" => {
+            let s0 = shape_at(0)?.clone();
+            let s1 = shape_at(1)?.clone();
+            if s0.is_empty() || s1.len() != 2 {
+                flops = 0.0;
+                mem_bytes = 0.0;
+            } else {
+                let batch_n = numel(&s0[..s0.len() - 1])?;
+                let in_f = i128::from(s1[1]);
+                let out_f = i128::from(s1[0]);
+                flops = checked_product(&[2, batch_n, in_f, out_f])? as f64;
+                let mut out_s = s0[..s0.len() - 1].to_vec();
+                out_s.push(s1[0]);
+                let total = sum_numel(&arg_shapes)?
+                    .checked_add(numel(&out_s)?)
+                    .ok_or_else(|| "linear traffic overflow".to_string())?;
+                mem_bytes = total as f64 * dt;
+            }
+        }
         "cat" => {
             let axis = int_attr(&node.attrs, 0)?;
             let first = shape_at(0)?.clone();
@@ -2084,5 +2103,36 @@ mod tests {
         let dcv = dag_cost_vec(&island, &[Some(0), Some(1)], &[vecs[0], vecs[1]]);
         assert_eq!(dcv.op_launches, 1.0);
         assert!(dcv.peak_live_bytes >= 512.0);
+    }
+
+    #[test]
+    fn linear_prices_and_invalid_shape_fallback() {
+        let classes = vec![
+            class(
+                Some(vec![CostDim::Int(2), CostDim::Int(8)]),
+                Some("torch.float32"),
+                false,
+            ),
+            class(
+                Some(vec![CostDim::Int(4), CostDim::Int(8)]),
+                Some("torch.float32"),
+                true,
+            ),
+            class(Some(vec![CostDim::Int(4)]), Some("torch.float32"), true),
+            class(Some(vec![]), Some("torch.float32"), false),
+        ];
+        let context = ctx();
+        let lin = node("linear", &[0, 1, 2], vec![]);
+        let got = price_nodes(std::slice::from_ref(&lin), &classes, &context).unwrap();
+        // flops = 2 * 2 * 8 * 4 = 128; mem = (16 + 32 + 4 + 8) * 4 = 240
+        assert!(
+            (got[0] - ((128.0 + 240.0) * context.work_scale + context.op_tiebreak)).abs() < 1e-12
+        );
+
+        let bad_w = node("linear", &[0, 2], vec![]);
+        let bad_x = node("linear", &[3, 1], vec![]);
+        let bad_got = price_nodes(&[bad_w, bad_x], &classes, &context).unwrap();
+        assert!((bad_got[0] - context.op_tiebreak).abs() < 1e-12);
+        assert!((bad_got[1] - context.op_tiebreak).abs() < 1e-12);
     }
 }

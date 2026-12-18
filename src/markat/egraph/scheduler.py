@@ -156,6 +156,12 @@ _BRIDGE_RULES = frozenset(
         "ortho_mul_matmul",
         "sdpa_head_split_transpose",
         "sdpa_head_split_permute",
+        "horizontal_linear_fuse",
+        "horizontal_linear_bias_fuse",
+        "horizontal_conv1d_fuse",
+        "horizontal_conv1d_bias_fuse",
+        "horizontal_conv2d_fuse",
+        "horizontal_conv2d_bias_fuse",
     }
 )
 
