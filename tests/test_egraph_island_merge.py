@@ -61,11 +61,11 @@ def _set_engine(monkeypatch: pytest.MonkeyPatch, engine: str) -> None:
 
 class _Piggyback(nn.Module):
     """Strict-saving upstream island, zero-trigger chunk/getitem island
-    downstream of a LayerNorm separator."""
+    downstream of a non-algebraic Tanh separator."""
 
     def __init__(self) -> None:
         super().__init__()
-        self.norm = nn.LayerNorm(8)
+        self.norm = nn.Tanh()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         a = -(-x) * 1.0
@@ -80,7 +80,7 @@ class _LayoutDecline(nn.Module):
 
     def __init__(self) -> None:
         super().__init__()
-        self.norm = nn.LayerNorm(24)
+        self.norm = nn.Tanh()
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         a = -(-x) * 1.0

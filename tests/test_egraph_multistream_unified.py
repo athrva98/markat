@@ -324,3 +324,154 @@ def test_simplifier_calibration_cache_empty_param_and_region_toggles() -> None:
         calibration_data=[(x,)],
     )
     assert empty_rep.after is not None
+
+
+def test_resolve_static_fx_handles_pure_tensor_ops_and_rejects_dynamic() -> None:
+    import operator
+    from markat.egraph.pass_runner import _resolve_static_fx
+
+    class _Dummy(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = nn.Parameter(torch.arange(12, dtype=torch.float32).reshape(3, 4))
+            self.s = nn.Parameter(torch.full((2, 2), 2.0))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x
+
+    mod = _Dummy().eval()
+    g = fx.Graph()
+    px = g.placeholder("x")
+    gw = g.get_attr("w")
+    gs = g.get_attr("s")
+    narrowed = g.call_function(torch.narrow, (gw, 1, 0, 2))
+    transposed = g.call_function(torch.transpose, (narrowed, 0, 1))
+    reshaped = g.call_function(torch.reshape, (transposed, (2, 3)))
+    sliced = g.call_function(torch.narrow, (reshaped, 1, 0, 2))
+    scaled = g.call_function(operator.mul, (sliced, gs))
+    cat_node = g.call_function(torch.cat, ((scaled, gs),), {"dim": 0})
+    dyn_narrow = g.call_function(torch.narrow, (px, 1, 0, 2))
+    g.output(cat_node)
+    gm = fx.GraphModule(mod, g)
+
+    resolved = _resolve_static_fx(gm, cat_node)
+    assert resolved is not None
+    expected = torch.cat(
+        (mod.w.narrow(1, 0, 2).transpose(0, 1).reshape(2, 3).narrow(1, 0, 2) * mod.s, mod.s),
+        dim=0,
+    )
+    torch.testing.assert_close(resolved, expected)
+    assert _resolve_static_fx(gm, dyn_narrow) is None
+    assert _resolve_static_fx(gm, None) is None
+
+
+def test_resynthesize_conv2d_modules_happy_and_boundary() -> None:
+    from markat.egraph.pass_runner import resynthesize_conv2d_modules
+
+    class _WeightHolder(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.conv_weight = nn.Parameter(torch.randn(4, 3, 3, 3))
+            self.conv_bias = nn.Parameter(torch.randn(4))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x
+
+    holder = _WeightHolder().eval()
+    g = fx.Graph()
+    px = g.placeholder("x")
+    gw = g.get_attr("conv_weight")
+    gb = g.get_attr("conv_bias")
+    c_static = g.call_function(
+        torch.nn.functional.conv2d,
+        (px, gw, gb),
+        {"stride": (1, 1), "padding": (1, 1), "dilation": (1, 1), "groups": 1},
+    )
+    c_static2 = g.call_function(
+        torch.nn.functional.conv2d,
+        (c_static, torch.randn(4, 4, 1, 1)),
+    )
+    g.output(c_static2)
+    gm = fx.GraphModule(holder, g)
+
+    x = torch.randn(1, 3, 8, 8)
+    with torch.no_grad():
+        ref_static = torch.nn.functional.conv2d(x, holder.conv_weight, holder.conv_bias, stride=1, padding=1)
+        ref = torch.nn.functional.conv2d(ref_static, c_static2.args[1])
+
+    converted = resynthesize_conv2d_modules(gm)
+    assert converted == 2
+    convs = [m for m in gm.modules() if type(m) is nn.Conv2d]
+    assert len(convs) == 2
+    with torch.no_grad():
+        assert torch.allclose(gm(x), ref, atol=1e-5, rtol=1e-5)
+
+    # Boundary/invalid inputs: dynamic weight, invalid padding/stride/groups/bias/args must decline cleanly.
+    g_bad = fx.Graph()
+    bx = g_bad.placeholder("x")
+    bw = g_bad.placeholder("dyn_w")
+    bgw = g_bad.get_attr("conv_weight")
+    b_missing = g_bad.get_attr("conv_weight")
+    b1 = g_bad.call_function(torch.nn.functional.conv2d, (bx, bw))
+    b2 = g_bad.call_function(torch.nn.functional.conv2d, (b1, bgw), {"padding": "invalid_pad"})
+    b3 = g_bad.call_function(torch.nn.functional.conv2d, (b2, bgw), {"unknown": 1})
+    b4 = g_bad.call_function(torch.nn.functional.conv2d, (b3,))
+    b5 = g_bad.call_function(torch.nn.functional.conv2d, ("not_a_node", bgw))
+    b6 = g_bad.call_function(torch.nn.functional.conv2d, (b3, b_missing))
+    b7 = g_bad.call_function(torch.nn.functional.conv2d, (b3, bgw, torch.randn(2)))
+    b8 = g_bad.call_function(torch.nn.functional.conv2d, (b3, bgw), {"stride": "bad"})
+    b9 = g_bad.call_function(torch.nn.functional.conv2d, (b3, bgw), {"padding": (1, 2, 3)})
+    b10 = g_bad.call_function(torch.nn.functional.conv2d, (b3, bgw), {"groups": 3})
+    g_bad.output((b4, b5, b6, b7, b8, b9, b10))
+    gm_bad = fx.GraphModule(_WeightHolder().eval(), g_bad)
+    b_missing.target = "missing_weight"
+    assert resynthesize_conv2d_modules(gm_bad) == 0
+
+    # Valid stride=None, padding="same", and direct weight with .bias get_attr naming.
+    g_same = fx.Graph()
+    sx = g_same.placeholder("x")
+    sb = g_same.get_attr("conv_bias")
+    s1 = g_same.call_function(
+        torch.nn.functional.conv2d,
+        (sx, torch.randn(4, 3, 3, 3), sb),
+        {"stride": None, "padding": "same"},
+    )
+    g_same.output(s1)
+    gm_same = fx.GraphModule(_WeightHolder().eval(), g_same)
+    assert resynthesize_conv2d_modules(gm_same) == 1
+
+
+def test_unified_conv_bn_fold_resynthesizes_for_quantization_planning() -> None:
+    class _ConvBN(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.conv = nn.Conv2d(32, 64, kernel_size=3, padding=1, bias=False)
+            self.bn = nn.BatchNorm2d(64)
+            self.relu = nn.ReLU()
+            self.pool = nn.AdaptiveAvgPool2d(1)
+            self.fc = nn.Linear(64, 32)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            h = self.relu(self.bn(self.conv(x)))
+            return self.fc(self.pool(h).flatten(1))
+
+    torch.manual_seed(11)
+    model = _ConvBN().eval()
+    model.bn.running_mean.uniform_(-0.2, 0.2)
+    model.bn.running_var.uniform_(0.5, 1.5)
+    x = torch.randn(2, 32, 16, 16)
+    cfg = SimplificationConfig(unified_egraph_mode=True)
+    cfg.structural.enabled = False
+    cfg.quantization.enabled = True
+    cfg.quantization.quantize_conv2d = True
+    gm, report = simplify(
+        model,
+        example_inputs=(x,),
+        calibration_data=[(x,), (torch.randn(2, 32, 16, 16),)],
+        config=cfg,
+    )
+    assert not any(isinstance(m, nn.BatchNorm2d) for m in gm.modules())
+    assert len(report.quantization_map) == 2
+    assert any(d.module_type == "Conv2d" for d in report.quantization_map.values())
+    quant_events = [e for e in report.rewrites if e.phase == "quantization"]
+    assert quant_events and "2 Linear/Conv2d op(s)" in quant_events[0].description
