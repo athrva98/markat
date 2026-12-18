@@ -584,6 +584,38 @@ def _rust_solver(
     )
 
 
+def canonical_dag_hash(
+    island: Island,
+    selection: Sequence[int | None],
+    *,
+    backend: Any = None,
+) -> int:
+    """Compute a deterministic canonical structural hash of a selected DAG."""
+    if len(selection) != island.num_classes:
+        raise ValueError(
+            f"selection length {len(selection)} does not match island classes {island.num_classes}"
+        )
+    from markat.egraph import _rs_bridge
+
+    module = _rs_bridge._rs if backend is None else backend
+    if module is None:
+        raise RuntimeError(
+            "markat._egraph_rs is not installed; build it with "
+            "`maturin develop --release` to use the e-graph engine"
+        )
+    return int(
+        module.canonical_dag_hash(
+            island.num_classes,
+            [node.owner for node in island.nodes],
+            [list(node.children) for node in island.nodes],
+            [list(node.refs) for node in island.nodes],
+            list(island.roots),
+            list(selection),
+            [(node.enode.op, node.enode.attrs) for node in island.nodes],
+        )
+    )
+
+
 def extract_pareto_k(
     island: Island,
     node_costs: Sequence[CostVec5],
@@ -591,18 +623,24 @@ def extract_pareto_k(
     max_expansions: int = MAX_EXACT_EXPANSIONS,
     *,
     class_bytes: Sequence[float] | None = None,
+    baseline_selection: Sequence[int | None] | None = None,
     backend: Any = None,
 ) -> list[ParetoCandidate]:
     """Extract up to ``max_k`` Pareto-undominated acyclic DAGs for ``island``.
 
     Delegates to ``markat._egraph_rs.extract_pareto_k`` (or ``backend`` when
-    supplied for testing). Each candidate carries the selected node index per
-    materialised e-class, its 5-axis ``CostVec``, exactness flag, and
-    branch-and-bound expansion count.
+    supplied for testing). When ``baseline_selection`` is provided, it is
+    unconditionally pinned as ``candidates[0]`` even when strictly dominated
+    by later candidates, and all ``1..K-1`` slots are deduplicated by
+    canonical structural DAG hash.
     """
     if len(node_costs) != len(island.nodes):
         raise ValueError(
             f"node_costs length {len(node_costs)} does not match island nodes {len(island.nodes)}"
+        )
+    if baseline_selection is not None and len(baseline_selection) != island.num_classes:
+        raise ValueError(
+            f"baseline_selection length {len(baseline_selection)} does not match island classes {island.num_classes}"
         )
     if max_k < 0 or max_expansions < 0:
         raise ValueError("max_k and max_expansions must be non-negative")
@@ -624,6 +662,8 @@ def extract_pareto_k(
         int(max_k),
         int(max_expansions),
         list(class_bytes) if class_bytes is not None else None,
+        list(baseline_selection) if baseline_selection is not None else None,
+        [(node.enode.op, node.enode.attrs) for node in island.nodes],
     )
     return [
         ParetoCandidate(
