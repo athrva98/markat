@@ -3840,6 +3840,179 @@ def resynthesize_linear_modules(
     return count
 
 
+def _normalize_conv2d_pair(val: Any, default: int) -> tuple[int, int] | None:
+    if val is None:
+        return (default, default)
+    if type(val) is int:
+        return (val, val)
+    if (
+        isinstance(val, (tuple, list))
+        and len(val) == 2
+        and all(type(v) is int for v in val)
+    ):
+        return (val[0], val[1])
+    return None
+
+
+def resynthesize_conv2d_modules(gm: fx.GraphModule) -> int:
+    """Convert static-weight ``F.conv2d`` / ``aten.conv2d`` calls into ``nn.Conv2d`` modules."""
+    conv_targets = (
+        F.conv2d,
+        torch.conv2d,
+        torch.ops.aten.conv2d.default,
+    )
+    existing_names = {name for name, _ in gm.named_modules()}
+    count = 0
+
+    def _fresh_name(base: str) -> str:
+        idx = 0
+        while f"{base}_{idx}" in existing_names or hasattr(gm, f"{base}_{idx}"):
+            idx += 1
+        name = f"{base}_{idx}"
+        existing_names.add(name)
+        return name
+
+    def _references_prefix(prefix: str, targets: set[str]) -> bool:
+        return any(
+            target == prefix or target.startswith(f"{prefix}.") for target in targets
+        )
+
+    def _resolve_tensor_operand(arg: Any) -> tuple[torch.Tensor | None, fx.Node | None]:
+        if isinstance(arg, torch.Tensor):
+            return arg, None
+        if isinstance(arg, fx.Node) and arg.op == "get_attr":
+            try:
+                t = resolve_attr(gm, str(arg.target))
+            except AttributeError:
+                return None, None
+            return (t, arg) if isinstance(t, torch.Tensor) else (None, None)
+        return None, None
+
+    for node in list(gm.graph.nodes):
+        if node.op != "call_function" or node.target not in conv_targets:
+            continue
+        if set(node.kwargs) - {"bias", "stride", "padding", "dilation", "groups"}:
+            continue
+        if len(node.args) < 2 or len(node.args) > 7:
+            continue
+        x_node = node.args[0]
+        if not isinstance(x_node, fx.Node):
+            continue
+        w_tensor, w_node = _resolve_tensor_operand(node.args[1])
+        if w_tensor is None or w_tensor.ndim != 4:
+            continue
+
+        bias_arg = node.args[2] if len(node.args) > 2 else node.kwargs.get("bias", None)
+        b_tensor: torch.Tensor | None = None
+        b_node: fx.Node | None = None
+        if bias_arg is not None:
+            b_tensor, b_node = _resolve_tensor_operand(bias_arg)
+            if b_tensor is None or b_tensor.ndim != 1 or b_tensor.shape[0] != w_tensor.shape[0]:
+                continue
+
+        stride_raw = node.args[3] if len(node.args) > 3 else node.kwargs.get("stride", 1)
+        padding_raw = node.args[4] if len(node.args) > 4 else node.kwargs.get("padding", 0)
+        dilation_raw = node.args[5] if len(node.args) > 5 else node.kwargs.get("dilation", 1)
+        groups_raw = node.args[6] if len(node.args) > 6 else node.kwargs.get("groups", 1)
+
+        stride_pair = _normalize_conv2d_pair(stride_raw, 1)
+        dilation_pair = _normalize_conv2d_pair(dilation_raw, 1)
+        if stride_pair is None or dilation_pair is None or type(groups_raw) is not int or groups_raw < 1:
+            continue
+        if isinstance(padding_raw, str):
+            if padding_raw not in ("valid", "same"):
+                continue
+            padding_val: tuple[int, int] | str = padding_raw
+        else:
+            pad_pair = _normalize_conv2d_pair(padding_raw, 0)
+            if pad_pair is None:
+                continue
+            padding_val = pad_pair
+
+        out_channels = int(w_tensor.shape[0])
+        if out_channels % groups_raw != 0:
+            continue
+        in_channels = int(w_tensor.shape[1]) * groups_raw
+        kernel_size = (int(w_tensor.shape[2]), int(w_tensor.shape[3]))
+
+        conv = nn.Conv2d(
+            in_channels,
+            out_channels,
+            kernel_size=kernel_size,
+            stride=stride_pair,
+            padding=padding_val,
+            dilation=dilation_pair,
+            groups=groups_raw,
+            bias=(b_tensor is not None),
+            dtype=w_tensor.dtype,
+            device=w_tensor.device,
+        ).eval()
+        with torch.no_grad():
+            conv.weight.copy_(w_tensor)
+            if b_tensor is not None and conv.bias is not None:
+                conv.bias.copy_(b_tensor)
+        for p in conv.parameters():
+            p.requires_grad_(False)
+
+        orig = node.meta.get("orig_module_name")
+        if orig:
+            mod_prefix = str(orig).replace(".", "_")
+        elif w_node is not None and str(w_node.target).endswith(".weight"):
+            mod_prefix = str(w_node.target)[: -len(".weight")].replace(".", "_")
+        elif b_node is not None and str(b_node.target).endswith(".bias"):
+            mod_prefix = str(b_node.target)[: -len(".bias")].replace(".", "_")
+        else:
+            mod_prefix = "simplified_conv2d"
+
+        solely_consumed_attrs = {
+            attr
+            for attr in (w_node, b_node)
+            if attr is not None and set(attr.users.keys()) <= {node}
+        }
+        used_modules = {str(n.target) for n in gm.graph.nodes if n.op == "call_module"}
+        used_attrs = {
+            str(n.target)
+            for n in gm.graph.nodes
+            if n.op == "get_attr" and n not in solely_consumed_attrs
+        }
+        if mod_prefix not in existing_names and not hasattr(gm, mod_prefix):
+            mod_name = mod_prefix
+            existing_names.add(mod_name)
+        elif (
+            not _references_prefix(mod_prefix, used_modules)
+            and not _references_prefix(mod_prefix, used_attrs)
+            and hasattr(gm, mod_prefix)
+        ):
+            mod_name = mod_prefix
+        else:
+            mod_name = _fresh_name(mod_prefix)
+
+        gm.add_submodule(mod_name, conv)
+        with gm.graph.inserting_before(node):
+            call_conv = gm.graph.call_module(mod_name, (x_node,))
+            call_conv.meta.update(node.meta)
+        node.replace_all_uses_with(call_conv)
+        count += 1
+
+    if count > 0:
+        gm.graph.eliminate_dead_code()
+        gm.recompile()
+    return count
+
+
+def resynthesize_modules(
+    gm: fx.GraphModule,
+    declines: list[RewriteEvent] | None = None,
+    *,
+    include_conv2d: bool = True,
+) -> int:
+    """Convert static-weight functional Linear (and optionally Conv2d) calls into leaf modules."""
+    count = resynthesize_linear_modules(gm, declines=declines)
+    if include_conv2d:
+        count += resynthesize_conv2d_modules(gm)
+    return count
+
+
 def _lifted_node_dtype(node: fx.Node) -> Any:
     """Dtype trustworthy enough to stamp on a lifted e-class (MKT-1302).
 
@@ -3936,8 +4109,52 @@ def _saturate_egraph_island(eg_obj: Any, rules: list[Any], config: AlgebraicConf
 _STATIC_BINARY_OPS: dict[Any, Any] = {
     operator.sub: operator.sub,
     operator.add: operator.add,
+    operator.mul: operator.mul,
+    operator.truediv: operator.truediv,
     torch.matmul: torch.matmul,
 }
+
+_STATIC_PURE_TENSOR_OPS: frozenset[Any] = frozenset(
+    {
+        torch.narrow,
+        torch.cat,
+        torch.transpose,
+        torch.permute,
+        torch.reshape,
+        torch.flatten,
+        torch.unsqueeze,
+        torch.squeeze,
+        torch.t,
+        torch.clone,
+        torch.ops.aten.t.default,
+        torch.ops.aten.permute.default,
+        torch.ops.aten.narrow.default,
+        torch.ops.aten.reshape.default,
+        torch.ops.aten.view.default,
+        torch.ops.aten.unsqueeze.default,
+        torch.ops.aten.squeeze.default,
+        torch.ops.aten.transpose.int,
+        torch.ops.aten.slice.Tensor,
+        torch.ops.aten.select.int,
+        torch.ops.aten.cat.default,
+        torch.ops.aten.clone.default,
+    }
+)
+
+_UNRESOLVED = object()
+
+
+def _resolve_static_arg(gm: fx.GraphModule, arg: Any) -> Any:
+    if isinstance(arg, fx.Node):
+        res = _resolve_static_fx(gm, arg)
+        return _UNRESOLVED if res is None else res
+    if isinstance(arg, tuple):
+        items = [_resolve_static_arg(gm, item) for item in arg]
+        return _UNRESOLVED if any(item is _UNRESOLVED for item in items) else tuple(items)
+    if isinstance(arg, list):
+        items = [_resolve_static_arg(gm, item) for item in arg]
+        return _UNRESOLVED if any(item is _UNRESOLVED for item in items) else items
+    return arg
 
 
 def _resolve_static_fx(gm: fx.GraphModule, val: Any) -> torch.Tensor | None:
@@ -3948,16 +4165,26 @@ def _resolve_static_fx(gm: fx.GraphModule, val: Any) -> torch.Tensor | None:
     if val.op == "get_attr":
         t = resolve_attr(gm, str(val.target))
         return t if isinstance(t, torch.Tensor) else None
-    if val.op == "call_function" and not val.kwargs:
-        resolved_args = [_resolve_static_fx(gm, a) for a in val.args]
-        if any(a is None for a in resolved_args):
+    if val.op == "call_function":
+        resolved_args = [_resolve_static_arg(gm, a) for a in val.args]
+        if any(a is _UNRESOLVED for a in resolved_args):
+            return None
+        resolved_kwargs = {
+            k: _resolve_static_arg(gm, v) for k, v in val.kwargs.items()
+        }
+        if any(v is _UNRESOLVED for v in resolved_kwargs.values()):
             return None
         with torch.no_grad():
-            if val.target is operator.neg:
-                return -resolved_args[0]
+            if val.target is operator.neg and not resolved_kwargs:
+                out = -resolved_args[0]
+                return out if isinstance(out, torch.Tensor) else torch.tensor(out)
             fn = _STATIC_BINARY_OPS.get(val.target)
-            if fn is not None:
-                return fn(resolved_args[0], resolved_args[1])
+            if fn is not None and not resolved_kwargs:
+                out = fn(resolved_args[0], resolved_args[1])
+                return out if isinstance(out, torch.Tensor) else torch.tensor(out)
+            if val.target in _STATIC_PURE_TENSOR_OPS:
+                out = val.target(*resolved_args, **resolved_kwargs)
+                return out if isinstance(out, torch.Tensor) else None
     return None
 
 
@@ -6283,7 +6510,7 @@ def run_egraph_simplification(
 
     fold_constants(gm)
     if resynthesize:
-        resynthesize_linear_modules(gm)
+        resynthesize_modules(gm, include_conv2d=unified_mode)
     _cleanup_unused_submodules_and_buffers(gm)
     # MKT-1379: spliced-away aten SDPA originals are impure to FX and would
     # otherwise survive as dead roots for their producer chains.

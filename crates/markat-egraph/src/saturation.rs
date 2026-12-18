@@ -307,7 +307,7 @@ pub fn saturate_stratified_report(
     tier2_node_limit: usize,
 ) -> StratifiedReport {
     let (tier1_names, tier2_names) = scheduler::partition_rules_by_tier(names);
-    let (tier1_triggered, tier1_iterations) = if tier1_names.is_empty() {
+    let (mut tier1_triggered, mut tier1_iterations) = if tier1_names.is_empty() {
         (Vec::new(), 0)
     } else {
         saturate_phase(eg, &tier1_names, tier1_max_iterations, tier1_node_limit)
@@ -318,6 +318,16 @@ pub fn saturate_stratified_report(
     } else {
         saturate_phase(eg, &tier2_names, tier2_max_iterations, tier2_node_limit)
     };
+    if !tier2_triggered.is_empty() && !tier1_names.is_empty() {
+        let (post_t1_triggered, post_t1_iterations) =
+            saturate_phase(eg, &tier1_names, tier1_max_iterations, tier1_node_limit);
+        tier1_iterations += post_t1_iterations;
+        for rule in post_t1_triggered {
+            if !tier1_triggered.contains(&rule) {
+                tier1_triggered.push(rule);
+            }
+        }
+    }
     let tier2_nodes = eg.num_nodes();
     let mut triggered = tier1_triggered.clone();
     for rule in &tier2_triggered {
@@ -545,5 +555,71 @@ mod tests {
 
         let empty_triggered = saturate_stratified(&mut eg_both, &[], 8, 100, 8, 100);
         assert!(empty_triggered.is_empty());
+    }
+
+    #[test]
+    fn stratified_saturation_merges_lora_after_tier2_assoc() {
+        let mut eg = EGraph::new();
+        let meta_3d = |d: i64| ClassMeta {
+            shape: Some(vec![Dim::Int(2), Dim::Int(32), Dim::Int(d)]),
+            dtype: Some("float32".to_string()),
+            is_const: false,
+            ..Default::default()
+        };
+        let meta_2d = |r: i64, c: i64| ClassMeta {
+            shape: Some(vec![Dim::Int(r), Dim::Int(c)]),
+            dtype: Some("float32".to_string()),
+            is_const: true,
+            ..Default::default()
+        };
+        let x = eg.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("x".into())]),
+            Some(meta_3d(128)),
+        );
+        let w0 = eg.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("w0".into())]),
+            Some(meta_2d(128, 128)),
+        );
+        let b0 = eg.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("b0".into())]),
+            Some(ClassMeta {
+                shape: Some(vec![Dim::Int(128)]),
+                dtype: Some("float32".to_string()),
+                is_const: true,
+                ..Default::default()
+            }),
+        );
+        let wa = eg.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("wa".into())]),
+            Some(meta_2d(128, 16)),
+        );
+        let wb = eg.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("wb".into())]),
+            Some(meta_2d(16, 128)),
+        );
+        let mm0 = eg.add(
+            ENode::new("matmul", vec![x, w0], vec![]),
+            Some(meta_3d(128)),
+        );
+        let add0 = eg.add(ENode::new("add", vec![mm0, b0], vec![]), Some(meta_3d(128)));
+        let mma = eg.add(ENode::new("matmul", vec![x, wa], vec![]), Some(meta_3d(16)));
+        let mmb = eg.add(
+            ENode::new("matmul", vec![mma, wb], vec![]),
+            Some(meta_3d(128)),
+        );
+        let _root = eg.add(
+            ENode::new("add", vec![add0, mmb], vec![]),
+            Some(meta_3d(128)),
+        );
+
+        let rules = vec![
+            "matmul_assoc_right".to_string(),
+            "affine_branch_lora_merge".to_string(),
+        ];
+        let triggered = saturate_stratified(&mut eg, &rules, 8, 5000, 8, 5000);
+        assert!(
+            triggered.contains(&"affine_branch_lora_merge".to_string()),
+            "triggered={triggered:?}"
+        );
     }
 }

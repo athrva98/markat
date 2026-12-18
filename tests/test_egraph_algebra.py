@@ -96,6 +96,34 @@ def test_egraph_merges_lora_adapter_branch_into_single_linear() -> None:
     assert report.after.estimated_flops < report.before.estimated_flops
 
 
+def test_egraph_merges_lora_adapter_branch_into_single_linear_unified() -> None:
+    torch.manual_seed(3)
+
+    class LoRALinearBlock(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.base = nn.Linear(128, 128, bias=True)
+            self.lora_a = nn.Linear(128, 16, bias=False)
+            self.lora_b = nn.Linear(16, 128, bias=False)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.base(x) + self.lora_b(self.lora_a(x))
+
+    m = LoRALinearBlock().eval()
+    x = torch.randn(2, 32, 128)
+    cfg = _algebra_only_config(horizontal_fusion=False)
+    cfg.unified_egraph_mode = True
+    cfg.algebraic.unified_egraph_mode = True
+    gm, report = markat.simplify(m, example_inputs=x, config=cfg)
+
+    with torch.no_grad():
+        assert torch.allclose(m(x), gm(x), atol=1e-4)
+
+    lin_layers = [mod for mod in gm.modules() if type(mod) is nn.Linear]
+    assert len(lin_layers) == 1
+    assert report.after.estimated_flops < report.before.estimated_flops
+
+
 def test_layout_involution_and_scale_absorption() -> None:
     torch.manual_seed(4)
 

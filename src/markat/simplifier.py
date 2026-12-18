@@ -26,7 +26,7 @@ from markat.diagnostics.provenance import (
 )
 from markat.egraph.pass_runner import (
     _cleanup_unused_submodules_and_buffers,
-    resynthesize_linear_modules,
+    resynthesize_modules,
 )
 from markat.frontend.ingest import ingest_model
 from markat.frontend.metadata import propagate_metadata, propagate_region_metadata
@@ -559,8 +559,8 @@ class MarkatSimplifier:
             if self.config.structural.enabled or self.config.quantization.enabled:
                 resynth_declines: list[RewriteEvent] = []
                 _scan("linear_resynthesis", gm)
-                resynthesized_unified = resynthesize_linear_modules(
-                    gm, declines=resynth_declines
+                resynthesized_unified = resynthesize_modules(
+                    gm, declines=resynth_declines, include_conv2d=True
                 )
                 if resynthesized_unified > 0:
                     _cleanup_unused_submodules_and_buffers(gm)
@@ -698,7 +698,7 @@ class MarkatSimplifier:
             ):
                 resynth_declines: list[RewriteEvent] = []
                 _scan("linear_resynthesis", gm)
-                if resynthesize_linear_modules(gm, declines=resynth_declines) > 0:
+                if resynthesize_modules(gm, declines=resynth_declines, include_conv2d=False) > 0:
                     _cleanup_unused_submodules_and_buffers(gm)
                     metadata_dirty = True
                 if resynth_declines:
@@ -774,7 +774,7 @@ class MarkatSimplifier:
         elif self.config.structural.enabled or self.config.quantization.enabled:
             resynth_declines: list[RewriteEvent] = []
             _scan("linear_resynthesis", gm)
-            resynthesized = resynthesize_linear_modules(gm, declines=resynth_declines)
+            resynthesized = resynthesize_modules(gm, declines=resynth_declines, include_conv2d=unified_mode)
             if resynth_declines:
                 _record("linear_resynthesis", resynth_declines)
             if resynthesized > 0:

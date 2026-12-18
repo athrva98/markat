@@ -665,12 +665,11 @@ class EGraphEngine:
         names = _rule_names(rules)
         tier1_names, tier2_names = partition_rules_by_tier(names)
         triggered: list[str] = []
-        for phase_names, max_iters, limit in (
-            (tier1_names, tier1_max_iterations, tier1_node_limit),
-            (tier2_names, tier2_max_iterations, tier2_node_limit),
-        ):
+
+        def _run_phase(phase_names: list[str], max_iters: int, limit: int) -> bool:
             if not phase_names:
-                continue
+                return False
+            phase_triggered = False
             for _ in range(max_iters):
                 if self.num_nodes >= limit:
                     break
@@ -678,9 +677,15 @@ class EGraphEngine:
                 step_rules = self._graph.saturate_step(phase_names, limit)
                 if step_rules is None:
                     break
+                phase_triggered = True
                 for rule_name in step_rules:
                     if rule_name not in triggered:
                         triggered.append(rule_name)
+            return phase_triggered
+
+        _run_phase(tier1_names, tier1_max_iterations, tier1_node_limit)
+        if _run_phase(tier2_names, tier2_max_iterations, tier2_node_limit) and tier1_names:
+            _run_phase(tier1_names, tier1_max_iterations, tier1_node_limit)
         self._identity = False
         self._stale = True
         return triggered
