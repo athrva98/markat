@@ -376,6 +376,7 @@ def test_cli_resolve_with_regimes_inline_and_file(
             },
         ]
     )
+    assert len(inline_spec) > 255
     monkeypatch.setattr(
         sys,
         "argv",
@@ -441,6 +442,7 @@ def test_cli_resolve_with_regimes_inline_and_file(
         ["markat", "resolve", str(ponnx_path), "--regimes", "123"],
         ["markat", "resolve", str(ponnx_path), "--regimes", "[]"],
         ["markat", "resolve", str(ponnx_path), "--regimes", '{"regimes": [], "default_regime": 5}'],
+        ["markat", "resolve", str(ponnx_path), "--regimes", "x" * 300],
     ):
         monkeypatch.setattr(sys, "argv", bad_args)
         with pytest.raises(SystemExit):
