@@ -29,8 +29,14 @@ from markat.ponnx.schema import (
     read_weight_recipes,
     validate_ponnx,
 )
+from markat.ponnx.verifier import (
+    BranchVerificationResult,
+    PonnXVerificationReport,
+    verify_ponnx,
+)
 
 __all__ = [
+    "BranchVerificationResult",
     "CHOICE_SITE_OP",
     "ExportPonnXReport",
     "MaterializationReport",
@@ -40,6 +46,7 @@ __all__ = [
     "PONNX_VERSION_PROP",
     "PonnXLockfile",
     "PonnXValidationError",
+    "PonnXVerificationReport",
     "ValidationIssue",
     "ValidationReport",
     "WEIGHT_RECIPES_PROP",
@@ -53,5 +60,6 @@ __all__ = [
     "read_lockfile",
     "read_weight_recipes",
     "validate_ponnx",
+    "verify_ponnx",
     "write_lockfile",
 ]
