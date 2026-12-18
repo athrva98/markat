@@ -226,7 +226,7 @@ def test_w_fold_bn_channel_axis_and_boundary_guards() -> None:
     assert bad_meta.conflict is not None and "channel_axis" in bad_meta.conflict
 
 
-def test_unified_module_lifting_and_audit_token_boundaries() -> None:
+def test_unified_module_lifting_and_audit_token_boundaries(monkeypatch: pytest.MonkeyPatch) -> None:
     """Cover _is_unified_liftable_module guards, Conv1d/Conv3d/LayerNorm lifting, and _unified_tokens."""
     from markat.egraph.pass_runner import _is_unified_liftable_module
     from markat.ponnx.corpus_audit import _unified_tokens
@@ -303,5 +303,227 @@ def test_unified_module_lifting_and_audit_token_boundaries() -> None:
     assert _resolve_static_fx(gm_s, dyn_s) is None
     torch.testing.assert_close(_resolve_static_fx(gm_s, add_s), torch.tensor([4.0]))
     torch.testing.assert_close(_resolve_static_fx(gm_s, neg_s), torch.tensor([-2.0]))
+
+    # Cover Conv3d, affine-free LayerNorm, and affine-free RMSNorm module lifting
+    class _Conv3dAndRawNorms(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.c3 = nn.Conv3d(2, 2, 1)
+            self.ln_raw = nn.LayerNorm(4, elementwise_affine=False)
+            if hasattr(nn, "RMSNorm"):
+                self.rms_raw = nn.RMSNorm(4, elementwise_affine=False)
+
+        def forward(self, x3: torch.Tensor, xn: torch.Tensor) -> torch.Tensor:
+            y = self.c3(x3)
+            z = self.ln_raw(xn)
+            if hasattr(self, "rms_raw"):
+                z = self.rms_raw(z)
+            return y.sum() + z.sum()
+
+    m3 = _Conv3dAndRawNorms().eval()
+    x3 = torch.randn(1, 2, 2, 2, 2)
+    xn = torch.randn(1, 4)
+    gm3, _ = MarkatSimplifier(_unified_cfg()).simplify(m3, (x3, xn))
+    with torch.no_grad():
+        torch.testing.assert_close(gm3(x3, xn), m3(x3, xn), atol=1e-4, rtol=1e-4)
+
+    # Cover corpus_audit helper & markdown formatting branches
+    from onnx import TensorProto, helper
+    from markat.ponnx.corpus_audit import (
+        CorpusGapReport,
+        _build_onnx_input_feed,
+        _extract_unsupported_ops,
+        format_gap_report_markdown,
+        run_corpus_audit,
+    )
+
+    ops = _extract_unsupported_ops(
+        "Unsupported op: custom_op; Unsupported FX op in baseline subgraph: foo_op"
+    )
+    assert ops == ("foo_op", "custom_op")
+
+    id_g = helper.make_graph(
+        [helper.make_node("Identity", ["x"], ["y"])],
+        "id_g",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+    )
+    id_proto = helper.make_model(id_g, opset_imports=[helper.make_opsetid("", 17)])
+    feed = _build_onnx_input_feed(id_proto, (torch.randn(1, 4), torch.randn(1, 4)))
+    assert "x" in feed
+
+    rich_md = format_gap_report_markdown(
+        CorpusGapReport(
+            total_models=2,
+            passed_models=0,
+            failed_models=2,
+            passing_models=(),
+            results=(),
+            unsupported_ops={"custom_op": ("m1",)},
+            missed_rewrites={"affine_folding:conv_bn_fusion": ("m1",)},
+            export_failures={"m1": "RuntimeError: boom"},
+            ort_parity_failures={"m2": "AssertionError: mismatch"},
+        )
+    )
+    assert "custom_op" in rich_md and "affine_folding:conv_bn_fusion" in rich_md
+    assert "RuntimeError: boom" in rich_md and "AssertionError: mismatch" in rich_md
+
+    # Cover run_corpus_audit failure aggregation for export_failures & unsupported_ops
+    class _UnsupportedOpMod(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return torch.fft.rfft(x)
+
+    bad_spec = AuditModelSpec(
+        name="bad_fft",
+        family="test",
+        config_kind="fp32",
+        seed=0,
+        build=_UnsupportedOpMod,
+        inputs=(torch.randn(1, 4),),
+        config=_legacy_cfg(),
+    )
+    bad_rep = run_corpus_audit([bad_spec], oracle=None)
+    assert bad_rep.failed_models == 1
+    assert "bad_fft" in bad_rep.ort_parity_failures
+
+    def _boom_export(*_a: object, **_kw: object) -> object:
+        raise RuntimeError("Unsupported op: my_custom_op")
+
+    monkeypatch.setattr("markat.ponnx.corpus_audit.export_ponnx", _boom_export)
+    exp_rep = run_corpus_audit(
+        [
+            AuditModelSpec(
+                name="bad_export",
+                family="test",
+                config_kind="fp32",
+                seed=0,
+                build=lambda: nn.Linear(4, 4),
+                inputs=(torch.randn(1, 4),),
+                config=_legacy_cfg(),
+            )
+        ],
+        oracle=None,
+    )
+    assert exp_rep.failed_models == 1
+    assert "bad_export" in exp_rep.export_failures
+    assert "my_custom_op" in exp_rep.unsupported_ops
+
+    # Cover option0_regression and ort_parity exception in audit_model
+    from types import SimpleNamespace
+    monkeypatch.undo()
+    monkeypatch.setattr(
+        "markat.ponnx.corpus_audit.resolve_ponnx",
+        lambda *_a, **_kw: SimpleNamespace(
+            winning_model=id_proto,
+            stage2_result=SimpleNamespace(
+                baseline_stats=SimpleNamespace(p50_ms=1.0),
+                winning_stats=SimpleNamespace(p50_ms=2.0),
+            ),
+        ),
+    )
+    reg_res = audit_model(
+        AuditModelSpec(
+            name="opt0_reg",
+            family="test",
+            config_kind="fp32",
+            seed=0,
+            build=lambda: nn.Linear(4, 4),
+            inputs=(torch.randn(1, 4),),
+            config=_legacy_cfg(),
+        ),
+        oracle=None,
+    )
+    assert reg_res.passed is False and reg_res.failure_category == "option0_regression"
+
+    monkeypatch.setattr(
+        "markat.ponnx.corpus_audit.resolve_ponnx",
+        lambda *_a, **_kw: SimpleNamespace(
+            winning_model=id_proto,
+            stage2_result=SimpleNamespace(
+                baseline_stats=SimpleNamespace(p50_ms=2.0),
+                winning_stats=SimpleNamespace(p50_ms=1.0),
+            ),
+        ),
+    )
+    monkeypatch.setattr(
+        "markat.ponnx.corpus_audit._evaluate_ort_parity",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("ort boom")),
+    )
+    ort_exc_res = audit_model(
+        AuditModelSpec(
+            name="ort_exc",
+            family="test",
+            config_kind="fp32",
+            seed=0,
+            build=lambda: nn.Linear(4, 4),
+            inputs=(torch.randn(1, 4),),
+            config=_legacy_cfg(),
+        ),
+        oracle=None,
+    )
+    assert ort_exc_res.passed is False and ort_exc_res.stage_reached == "ort_parity"
+
+    # Cover unified_simplify exception in audit_model
+    from typing import Any
+    orig_simplify: Any = MarkatSimplifier.simplify
+    def _fail_unified(self: MarkatSimplifier, *a: Any, **kw: Any) -> Any:
+        if self.config.algebraic.unified_egraph_mode:
+            raise RuntimeError("unified boom")
+        return orig_simplify(self, *a, **kw)
+
+    monkeypatch.setattr(MarkatSimplifier, "simplify", _fail_unified)
+    uni_exc_res = audit_model(
+        AuditModelSpec(
+            name="uni_exc",
+            family="test",
+            config_kind="fp32",
+            seed=0,
+            build=lambda: nn.Linear(4, 4),
+            inputs=(torch.randn(1, 4),),
+            config=_legacy_cfg(),
+        ),
+        oracle=None,
+    )
+    assert uni_exc_res.passed is False and uni_exc_res.stage_reached == "unified_simplify"
+    monkeypatch.undo()
+
+    # Cover get_attr fallback in run_egraph_simplification (restrict_nodes)
+    from markat.egraph.pass_runner import run_egraph_simplification
+    import torch.fx as fx
+    class _WithAttrs(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.register_buffer("s", torch.tensor(2.0))
+            self.register_buffer("v", torch.ones(4))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x * self.s + self.v
+
+    gm_wa = fx.symbolic_trace(_WithAttrs().eval())
+    for n in gm_wa.graph.nodes:
+        if n.op == "get_attr":
+            n.meta["is_static_const"] = True
+    run_egraph_simplification(
+        gm_wa,
+        AlgebraicConfig(unified_egraph_mode=True),
+        HardwareProfile(),
+        example_inputs=(torch.randn(1, 4),),
+        restrict_nodes=set(),
+    )
+
+    # Cover _evaluate_ort_parity SQNR and cosine failure branches
+    from markat.ponnx.corpus_audit import _evaluate_ort_parity
+    lin4 = nn.Linear(4, 4).eval()
+    x4 = torch.randn(1, 4)
+    ok_sqnr, *_, err_sqnr = _evaluate_ort_parity(
+        lin4, id_proto, (x4,), atol=1e9, rtol=1e9, min_sqnr_db=1e9, min_cosine=-1.0
+    )
+    assert ok_sqnr is False and "SQNR" in (err_sqnr or "")
+    ok_cos, *_, err_cos = _evaluate_ort_parity(
+        lin4, id_proto, (x4,), atol=1e9, rtol=1e9, min_sqnr_db=-1e9, min_cosine=2.0
+    )
+    assert ok_cos is False and "Cosine" in (err_cos or "")
+
+
 
 
