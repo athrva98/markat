@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import gc
+import importlib
 import json
 import math
 from pathlib import Path
@@ -929,6 +930,29 @@ def _block_until_ready(output: Any, jax_mod: Any) -> None:
                 item.block_until_ready()
 
 
+def _resolve_jaxonnxruntime_call(conv_mod: Any) -> Callable[..., Any]:
+    """Locate ``call_onnx_model`` across jaxonnxruntime package layouts."""
+    fn = getattr(conv_mod, "call_onnx_model", None)
+    if callable(fn):
+        return fn
+    sub = getattr(conv_mod, "call_onnx", None)
+    fn = getattr(sub, "call_onnx_model", None)
+    if callable(fn):
+        return fn
+    for mod_name in ("jaxonnxruntime.call_onnx", "jaxonnxruntime.core.call_onnx"):
+        try:
+            mod = importlib.import_module(mod_name)
+        except ImportError:
+            continue
+        fn = getattr(mod, "call_onnx_model", None)
+        if callable(fn):
+            return fn
+    raise AttributeError(
+        "jaxonnxruntime module does not expose 'call_onnx_model' "
+        "(checked top-level, .call_onnx, and .core.call_onnx)"
+    )
+
+
 class JaxXlaOracle:
     """ONNX -> JAX/XLA runtime oracle for TPU, GPU, and CPU XLA execution."""
 
@@ -973,7 +997,9 @@ class JaxXlaOracle:
             if self.converter == "auto":
                 if hasattr(self._converter_module, "convert"):
                     return ("onnx2jax", self._converter_module)
-                if hasattr(self._converter_module, "call_onnx_model"):
+                if hasattr(self._converter_module, "call_onnx_model") or hasattr(
+                    getattr(self._converter_module, "call_onnx", None), "call_onnx_model"
+                ):
                     return ("jaxonnxruntime", self._converter_module)
                 raise TypeError(
                     "Injected converter_module must define 'convert' (onnx2jax) "
@@ -1080,7 +1106,8 @@ class JaxXlaOracle:
             raise TypeError(
                 f"onnx2jax.convert returned unsupported object of type {type(converted).__name__}"
             )
-        jax_fn, model_params = conv_mod.call_onnx_model(model_proto, jax_args)
+        call_onnx_model = _resolve_jaxonnxruntime_call(conv_mod)
+        jax_fn, model_params = call_onnx_model(model_proto, jax_args)
         return lambda *args: jax_fn(model_params, list(args))
 
     def benchmark(

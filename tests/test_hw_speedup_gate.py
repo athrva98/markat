@@ -286,7 +286,8 @@ def test_colab_command_construction_and_target_validation(tmp_path: Path) -> Non
     assert session_plan["preflight"] == ["colab", "usage"]
     assert session_plan["new"] == ["colab", "new", "--gpu", "A100"]
     assert session_plan["stop"] == ["colab", "stop"]
-    assert "--strict" in session_plan["exec"][2]
+    assert session_plan["exec"][:3] == ["colab", "exec", "-f"]
+    assert "--strict" in session_plan["gate_cmd"]
 
     run_plan = gate.build_colab_commands(
         gpu=None,
@@ -295,7 +296,7 @@ def test_colab_command_construction_and_target_validation(tmp_path: Path) -> Non
         models=["av_trajectory"],
         colab_mode="run",
     )
-    assert run_plan["run"][:5] == ["colab", "run", "--tpu", "v5e1", "--"]
+    assert run_plan["run"][:4] == ["colab", "run", "--tpu", "v5e1"]
 
 
 def test_colab_dispatch_runs_sequence_and_always_stops_on_failure(tmp_path: Path) -> None:

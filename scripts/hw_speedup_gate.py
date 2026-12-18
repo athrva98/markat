@@ -36,6 +36,8 @@ import math
 from pathlib import Path
 import subprocess
 import sys
+import tarfile
+import tempfile
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -277,24 +279,37 @@ def measure_model_on_backend(
         seed=effective_seed,
     )
 
+    baseline_bytes = baseline_onnx.SerializeToString()
+    legacy_bytes = legacy_aot_onnx.SerializeToString()
+    winning_bytes = resolve_result.winning_model.SerializeToString()
+
     baseline_stats = active_oracle.benchmark(
         baseline_onnx,
         feed,
         warmup_iters=warmup_iters,
         timed_iters=timed_iters,
     )
-    legacy_stats = active_oracle.benchmark(
-        legacy_aot_onnx,
-        feed,
-        warmup_iters=warmup_iters,
-        timed_iters=timed_iters,
+    legacy_stats = (
+        baseline_stats
+        if legacy_bytes == baseline_bytes
+        else active_oracle.benchmark(
+            legacy_aot_onnx,
+            feed,
+            warmup_iters=warmup_iters,
+            timed_iters=timed_iters,
+        )
     )
-    resolved_stats = active_oracle.benchmark(
-        resolve_result.winning_model,
-        feed,
-        warmup_iters=warmup_iters,
-        timed_iters=timed_iters,
-    )
+    if winning_bytes == baseline_bytes:
+        resolved_stats = baseline_stats
+    elif winning_bytes == legacy_bytes:
+        resolved_stats = legacy_stats
+    else:
+        resolved_stats = active_oracle.benchmark(
+            resolve_result.winning_model,
+            feed,
+            warmup_iters=warmup_iters,
+            timed_iters=timed_iters,
+        )
 
     vs_baseline = compare_latencies(
         baseline_stats,
@@ -635,8 +650,8 @@ def build_colab_commands(
     tpu: str | None,
     backends: Sequence[str],
     models: Sequence[str],
-    remote_json: str = "hw_speedup_proof.json",
-    remote_md: str = "hw_speedup_proof.md",
+    remote_json: str = "/content/hw_speedup_proof.json",
+    remote_md: str = "/content/hw_speedup_proof.md",
     local_json: Path = Path("hw_speedup_proof.json"),
     local_md: Path = Path("hw_speedup_proof.md"),
     colab_mode: str = "session",
@@ -645,6 +660,9 @@ def build_colab_commands(
     max_k: int = 4,
     warmup_iters: int = 2,
     timed_iters: int = 10,
+    archive_path: Path = Path("markat_src.tar.gz"),
+    runner_script: Path = Path("_colab_gate_runner.py"),
+    timeout_seconds: int = 600,
 ) -> dict[str, Any]:
     """Construct the exact ``google-colab-cli`` command sequence."""
     target_kind, target_value = validate_colab_target(gpu, tpu)
@@ -683,20 +701,115 @@ def build_colab_commands(
             "preflight": ["colab", "usage"],
             "mode": "run",
             "accelerator": target_value,
-            "run": ["colab", "run", flag, target_value, "--", *gate_cmd],
+            "gate_cmd": gate_cmd,
+            "run": ["colab", "run", flag, target_value, "--timeout", str(timeout_seconds), str(runner_script)],
         }
 
     return {
         "preflight": ["colab", "usage"],
         "mode": "session",
         "accelerator": target_value,
+        "gate_cmd": gate_cmd,
+        "upload": ["colab", "upload", str(archive_path), "/content/markat_src.tar.gz"],
         "new": ["colab", "new", flag, target_value],
-        "upload": ["colab", "upload", ".", "."],
-        "exec": ["colab", "exec", " ".join(gate_cmd)],
+        "exec": ["colab", "exec", "-f", str(runner_script), "--timeout", str(timeout_seconds)],
         "download_json": ["colab", "download", remote_json, str(local_json)],
         "download_md": ["colab", "download", remote_md, str(local_md)],
         "stop": ["colab", "stop"],
     }
+
+
+def _render_colab_runner_script(
+    *,
+    target_kind: str,
+    gate_cmd: Sequence[str],
+) -> str:
+    """Render a self-contained Python runner script for ``colab exec -f``."""
+    extra_pkgs = (
+        ["onnx", "onnxscript", "onnxruntime-gpu", "maturin"]
+        if target_kind == "gpu"
+        else ["onnx", "onnxscript", "onnxruntime", "jaxonnxruntime", "maturin"]
+    )
+    gate_args = [arg if arg != "python" else "__SYS_EXECUTABLE__" for arg in gate_cmd]
+    return f'''import glob
+import os
+import shutil
+import site
+import subprocess
+import sys
+from pathlib import Path
+
+repo_dir = Path("/content/markat_repo")
+if repo_dir.exists():
+    shutil.rmtree(repo_dir)
+repo_dir.mkdir(parents=True)
+
+subprocess.run(["tar", "-xzf", "/content/markat_src.tar.gz", "-C", str(repo_dir)], check=True)
+
+env = os.environ.copy()
+cargo_bin = Path.home() / ".cargo" / "bin"
+if cargo_bin.exists():
+    env["PATH"] = f"{{cargo_bin}}:{{env['PATH']}}"
+
+if shutil.which("cargo", path=env["PATH"]) is None:
+    subprocess.run(
+        "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal",
+        shell=True,
+        check=True,
+        env=env,
+    )
+    env["PATH"] = f"{{cargo_bin}}:{{env['PATH']}}"
+
+pip_bin = shutil.which("uv", path=env["PATH"])
+install_cmd = (
+    [pip_bin, "pip", "install", "--system", *{extra_pkgs!r}]
+    if pip_bin
+    else [sys.executable, "-m", "pip", "install", "-q", *{extra_pkgs!r}]
+)
+subprocess.run(install_cmd, check=True, env=env)
+
+subprocess.run(
+    ["maturin", "build", "--release", "--out", str(repo_dir / "dist")],
+    cwd=str(repo_dir),
+    check=True,
+    env=env,
+)
+wheels = sorted((repo_dir / "dist").glob("*.whl"))
+wheel_cmd = (
+    [pip_bin, "pip", "install", "--system", "--no-deps", "--force-reinstall", str(wheels[0])]
+    if pip_bin
+    else [sys.executable, "-m", "pip", "install", "--no-deps", "--force-reinstall", str(wheels[0])]
+)
+subprocess.run(wheel_cmd, check=True, env=env)
+
+for sp in site.getsitepackages():
+    for so_file in glob.glob(f"{{sp}}/markat/_egraph_rs*.so"):
+        shutil.copy2(so_file, repo_dir / "src" / "markat" / Path(so_file).name)
+
+cmd = [sys.executable if a == "__SYS_EXECUTABLE__" else a for a in {gate_args!r}]
+res = subprocess.run(cmd, cwd=str(repo_dir), env=env)
+if res.returncode != 0:
+    raise SystemExit(res.returncode)
+'''
+
+
+def _create_source_archive(archive_path: Path, root: Path = ROOT) -> None:
+    """Package the repository source into ``archive_path`` without build/git artifacts."""
+    proc = subprocess.run(
+        ["git", "archive", "--format=tar.gz", "-o", str(archive_path), "HEAD"],
+        cwd=str(root),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode == 0 and archive_path.is_file():
+        return
+    excluded = {".git", "target", ".pytest_cache", "__pycache__", ".mypy_cache", "artifacts"}
+    with tarfile.open(archive_path, "w:gz") as tf:
+        for item in root.iterdir():
+            if item.name in excluded:
+                continue
+            tf.add(item, arcname=item.name)
 
 
 def _default_subprocess_runner(
@@ -728,49 +841,66 @@ def dispatch_colab(
 ) -> dict[str, Any]:
     """Execute the gate remotely on Google Colab via ``google-colab-cli``."""
     exec_cmd = runner if runner is not None else _default_subprocess_runner
-    plan = build_colab_commands(
-        gpu=gpu,
-        tpu=tpu,
-        backends=backends,
-        models=models,
-        local_json=local_json,
-        local_md=local_md,
-        colab_mode=colab_mode,
-        strict=strict,
-        budget=budget,
-        max_k=max_k,
-        warmup_iters=warmup_iters,
-        timed_iters=timed_iters,
-    )
+    target_kind, _ = validate_colab_target(gpu, tpu)
 
-    def _run_checked(cmd: Sequence[str], stage: str) -> subprocess.CompletedProcess[str]:
-        proc = exec_cmd(cmd)
-        if proc.returncode != 0:
-            raise RuntimeError(
-                f"Colab {stage} command failed (exit={proc.returncode}): "
-                f"{' '.join(cmd)}\n{proc.stderr or proc.stdout}"
-            )
-        return proc
+    with tempfile.TemporaryDirectory(prefix="markat_colab_") as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        archive_path = tmp_path / "markat_src.tar.gz"
+        runner_script = tmp_path / "colab_gate_runner.py"
+        plan = build_colab_commands(
+            gpu=gpu,
+            tpu=tpu,
+            backends=backends,
+            models=models,
+            local_json=local_json,
+            local_md=local_md,
+            colab_mode=colab_mode,
+            strict=strict,
+            budget=budget,
+            max_k=max_k,
+            warmup_iters=warmup_iters,
+            timed_iters=timed_iters,
+            archive_path=archive_path,
+            runner_script=runner_script,
+        )
+        runner_script.write_text(
+            _render_colab_runner_script(
+                target_kind=target_kind,
+                gate_cmd=plan["gate_cmd"],
+            ),
+            encoding="utf-8",
+        )
+        if runner is None:
+            _create_source_archive(archive_path)
 
-    _run_checked(plan["preflight"], "usage preflight")
-    if plan["mode"] == "run":
-        _run_checked(plan["run"], "run")
+        def _run_checked(cmd: Sequence[str], stage: str) -> subprocess.CompletedProcess[str]:
+            proc = exec_cmd(cmd)
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    f"Colab {stage} command failed (exit={proc.returncode}): "
+                    f"{' '.join(cmd)}\n{proc.stderr or proc.stdout}"
+                )
+            return proc
+
+        _run_checked(plan["preflight"], "usage preflight")
+        if plan["mode"] == "run":
+            _run_checked(plan["run"], "run")
+            return plan
+
+        _run_checked(plan["new"], "new")
+        try:
+            _run_checked(plan["upload"], "upload")
+            _run_checked(plan["exec"], "exec")
+            _run_checked(plan["download_json"], "download_json")
+            _run_checked(plan["download_md"], "download_md")
+        finally:
+            stop_proc = exec_cmd(plan["stop"])
+            if stop_proc.returncode != 0:
+                raise RuntimeError(
+                    f"Colab stop failed (exit={stop_proc.returncode}): "
+                    f"{stop_proc.stderr or stop_proc.stdout}"
+                )
         return plan
-
-    _run_checked(plan["new"], "new")
-    try:
-        _run_checked(plan["upload"], "upload")
-        _run_checked(plan["exec"], "exec")
-        _run_checked(plan["download_json"], "download_json")
-        _run_checked(plan["download_md"], "download_md")
-    finally:
-        stop_proc = exec_cmd(plan["stop"])
-        if stop_proc.returncode != 0:
-            raise RuntimeError(
-                f"Colab stop failed (exit={stop_proc.returncode}): "
-                f"{stop_proc.stderr or stop_proc.stdout}"
-            )
-    return plan
 
 
 def run_local_sweep(
