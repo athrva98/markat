@@ -109,6 +109,10 @@ class AlgebraicConfig:
     #: extraction (MKT-332). ``None`` (the default) leaves extraction
     #: unconstrained.
     egraph_max_peak_memory_bytes: float | None = None
+    #: Run unified single-e-graph orchestration (ingest -> stratified
+    #: Tier 1 -> Tier 2 saturation -> extraction -> splice) without
+    #: destructive external passes between ingest and extraction (MKT-1806).
+    unified_egraph_mode: bool = False
 
 
 @dataclass
@@ -229,8 +233,14 @@ class SimplificationConfig:
     #: report's cost attribution. Default False keeps reports fully
     #: deterministic; recorded wall time is visibility only, never gated on.
     record_phase_wall_time: bool = False
+    #: Mirror of ``AlgebraicConfig.unified_egraph_mode`` (MKT-1806).
+    unified_egraph_mode: bool = False
 
     def __post_init__(self) -> None:
+        if self.unified_egraph_mode:
+            self.algebraic.unified_egraph_mode = True
+        elif self.algebraic.unified_egraph_mode:
+            self.unified_egraph_mode = True
         if self.target_backend is not None:
             tb = self.target_backend
             self.hardware = tb.hardware

@@ -3809,6 +3809,23 @@ def _silu_recombination_operand(
     return None
 
 
+def _saturate_egraph_island(eg_obj: Any, rules: list[Any], config: AlgebraicConfig) -> list[str]:
+    """Run stratified (Tier 1 -> Tier 2) or standard saturation on one island."""
+    if getattr(config, "unified_egraph_mode", False) and hasattr(eg_obj, "saturate_stratified"):
+        return eg_obj.saturate_stratified(
+            rules,
+            tier1_max_iterations=config.egraph_max_iterations,
+            tier1_node_limit=config.egraph_node_limit,
+            tier2_max_iterations=config.egraph_max_iterations,
+            tier2_node_limit=config.egraph_node_limit,
+        )
+    return eg_obj.saturate(
+        rules,
+        max_iterations=config.egraph_max_iterations,
+        node_limit=config.egraph_node_limit,
+    )
+
+
 def run_egraph_simplification(
     gm: fx.GraphModule,
     config: AlgebraicConfig,
@@ -5461,11 +5478,7 @@ def run_egraph_simplification(
         }
         pre_size = _selection_size(pre_best, sink_classes_i, eg_i, typical_bindings)
 
-        triggered_rules = eg_i.saturate(
-            rules,
-            max_iterations=config.egraph_max_iterations,
-            node_limit=config.egraph_node_limit,
-        )
+        triggered_rules = _saturate_egraph_island(eg_i, rules, config)
         record["stats"] = (
             int(getattr(eg_i, "saturation_iterations", 0)),
             len(eg_i.classes),
@@ -5708,11 +5721,7 @@ def run_egraph_simplification(
         }
         pre_size_j = _selection_size(pre_best_j, sink_classes_j, eg_j, typical_bindings)
         pre_fx_j = _island_pre_fx_count(gm, members)
-        triggered_j = eg_j.saturate(
-            rules,
-            max_iterations=config.egraph_max_iterations,
-            node_limit=config.egraph_node_limit,
-        )
+        triggered_j = _saturate_egraph_island(eg_j, rules, config)
         if not triggered_j:
             return None
         post_best_j = eg_j.extract_best(

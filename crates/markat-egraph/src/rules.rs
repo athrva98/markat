@@ -159,6 +159,20 @@ pub const AFFINE_FOLD_RULE_NAMES: [&str; 10] = [
     "trailing_scale_linear_fold",
 ];
 
+/// Opt-in Tier-2 multi-stream zipper batching rule names (MKT-1806).
+pub const MULTISTREAM_ZIPPER_RULE_NAMES: [&str; 10] = [
+    "multistream_zipper_linear_batch",
+    "multistream_zipper_linear_bias_batch",
+    "multistream_zipper_conv1d_batch",
+    "multistream_zipper_conv1d_bias_batch",
+    "multistream_zipper_conv2d_batch",
+    "multistream_zipper_conv2d_bias_batch",
+    "multistream_zipper_layer_norm_batch",
+    "multistream_zipper_rms_norm_batch",
+    "multistream_zipper_whole_block_batch",
+    "multistream_zipper_unbatch",
+];
+
 /// Layout e-nodes the slot map composes.
 pub const LAYOUT_OPS: [&str; 7] = [
     "permute",
@@ -491,6 +505,24 @@ pub fn pattern_for(name: &str) -> Option<Pattern> {
         ),
         "linear_block_diag_to_block_linear" => Pattern::op("linear", vec![x, w]),
         "block_linear_to_linear_block_diag" => Pattern::op("block_diag_linear", vec![x, w]),
+        "multistream_zipper_linear_batch" => Pattern::op("linear", vec![x, w]),
+        "multistream_zipper_linear_bias_batch" => {
+            Pattern::op("linear", vec![x, w, Pattern::var("b")])
+        }
+        "multistream_zipper_conv1d_batch" => Pattern::op("conv1d", vec![x, w]),
+        "multistream_zipper_conv1d_bias_batch" => {
+            Pattern::op("conv1d", vec![x, w, Pattern::var("b")])
+        }
+        "multistream_zipper_conv2d_batch" => Pattern::op("conv2d", vec![x, w]),
+        "multistream_zipper_conv2d_bias_batch" => {
+            Pattern::op("conv2d", vec![x, w, Pattern::var("b")])
+        }
+        "multistream_zipper_layer_norm_batch" => {
+            Pattern::op("layer_norm", vec![x, w, Pattern::var("b")])
+        }
+        "multistream_zipper_rms_norm_batch" => Pattern::op("rms_norm", vec![x, w]),
+        "multistream_zipper_whole_block_batch" => Pattern::op("whole_block", vec![x]),
+        "multistream_zipper_unbatch" => Pattern::op("unbind", vec![Pattern::var("batched")]),
         _ => return None,
     };
     Some(pattern)
@@ -2743,6 +2775,36 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
         }
         "block_linear_to_linear_block_diag" => {
             return apply_block_linear_to_linear_block_diag(eg, cid, subst);
+        }
+        "multistream_zipper_linear_batch" => {
+            return apply_multistream_zipper_batch(eg, cid, "linear", 2);
+        }
+        "multistream_zipper_linear_bias_batch" => {
+            return apply_multistream_zipper_batch(eg, cid, "linear", 3);
+        }
+        "multistream_zipper_conv1d_batch" => {
+            return apply_multistream_zipper_batch(eg, cid, "conv1d", 2);
+        }
+        "multistream_zipper_conv1d_bias_batch" => {
+            return apply_multistream_zipper_batch(eg, cid, "conv1d", 3);
+        }
+        "multistream_zipper_conv2d_batch" => {
+            return apply_multistream_zipper_batch(eg, cid, "conv2d", 2);
+        }
+        "multistream_zipper_conv2d_bias_batch" => {
+            return apply_multistream_zipper_batch(eg, cid, "conv2d", 3);
+        }
+        "multistream_zipper_layer_norm_batch" => {
+            return apply_multistream_zipper_batch(eg, cid, "layer_norm", 3);
+        }
+        "multistream_zipper_rms_norm_batch" => {
+            return apply_multistream_zipper_batch(eg, cid, "rms_norm", 2);
+        }
+        "multistream_zipper_whole_block_batch" => {
+            return apply_multistream_zipper_batch(eg, cid, "whole_block", 1);
+        }
+        "multistream_zipper_unbatch" => {
+            return apply_multistream_zipper_unbatch(eg, cid);
         }
         _ => {}
     }
@@ -6322,6 +6384,236 @@ fn apply_film_affine(eg: &mut EGraph, cid: usize, x: usize, y: usize) -> Option<
     None
 }
 
+fn has_multistream_guard_violation(eg: &mut EGraph, node: &ENode, stream_cid: usize) -> bool {
+    if is_sibling_protected(eg, node) {
+        return true;
+    }
+    for attr in &node.attrs {
+        if let Attr::Str(text) = attr {
+            if matches!(
+                text.as_str(),
+                "hook"
+                    | "forward_hook"
+                    | "forward_pre_hook"
+                    | "mutated"
+                    | "in_place_mutation"
+                    | "distinct_weight"
+            ) || text.starts_with("hook:")
+                || text.starts_with("mutated:")
+                || text.starts_with("distinct_weight:")
+            {
+                return true;
+            }
+        }
+    }
+    let s_root = eg.find(stream_cid);
+    for s_node in nodes_of(eg, s_root) {
+        if matches!(s_node.op.as_str(), "stack" | "unbind" | "in_place_mutation") {
+            return true;
+        }
+        for attr in &s_node.attrs {
+            if let Attr::Str(text) = attr {
+                if text == "mutated" || text == "in_place_mutation" || text.starts_with("mutated:")
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    for &arg in node.args.iter().skip(1) {
+        let arg_root = eg.find(arg);
+        for arg_node in nodes_of(eg, arg_root) {
+            if arg_node.op == "distinct_weight" {
+                return true;
+            }
+            for attr in &arg_node.attrs {
+                if let Attr::Str(text) = attr {
+                    if text == "distinct_weight" || text.starts_with("distinct_weight:") {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Non-destructive multi-stream zipper batching (`[op(s_i)] -> unbind(op(stack(s_i)))`, MKT-1806).
+fn apply_multistream_zipper_batch(
+    eg: &mut EGraph,
+    cid: usize,
+    op_name: &str,
+    expected_arity: usize,
+) -> Option<usize> {
+    let cid_root = eg.find(cid);
+    if nodes_of(eg, cid_root).iter().any(|n| n.op == "unbind") {
+        return None;
+    }
+
+    let mut target_info: Option<(usize, Vec<usize>, Vec<Attr>)> = None;
+    for node in nodes_of(eg, cid_root) {
+        if node.op != op_name || node.args.len() != expected_arity {
+            continue;
+        }
+        let s_cid = eg.find(node.args[0]);
+        if has_multistream_guard_violation(eg, &node, s_cid) {
+            return None;
+        }
+        let tail: Vec<usize> = node.args[1..].iter().map(|&a| eg.find(a)).collect();
+        target_info = Some((s_cid, tail, node.attrs.clone()));
+        break;
+    }
+    let (target_stream, target_tail, target_attrs) = target_info?;
+    let stream_shape = concrete(eg, target_stream)?;
+    if stream_shape.is_empty() || stream_shape.iter().any(|&d| d <= 0) {
+        return None;
+    }
+    let stream_dtype = meta(eg, target_stream).dtype;
+    let out_shape = concrete(eg, cid_root)?;
+    if out_shape.is_empty() || out_shape.iter().any(|&d| d <= 0) {
+        return None;
+    }
+    let out_dtype = meta(eg, cid_root).dtype;
+
+    let candidates = eg.classes_with_op(op_name);
+    let mut raw: Vec<(usize, usize)> = Vec::new();
+    for raw_c in candidates {
+        let c_root = eg.find(raw_c);
+        for node in nodes_of(eg, c_root) {
+            if node.op != op_name || node.args.len() != expected_arity {
+                continue;
+            }
+            if node.attrs != target_attrs {
+                continue;
+            }
+            let tail: Vec<usize> = node.args[1..].iter().map(|&a| eg.find(a)).collect();
+            if tail != target_tail {
+                continue;
+            }
+            let s_cid = eg.find(node.args[0]);
+            if has_multistream_guard_violation(eg, &node, s_cid) {
+                continue;
+            }
+            if concrete(eg, s_cid).as_ref() != Some(&stream_shape)
+                || meta(eg, s_cid).dtype != stream_dtype
+            {
+                continue;
+            }
+            if concrete(eg, c_root).as_ref() != Some(&out_shape)
+                || meta(eg, c_root).dtype != out_dtype
+            {
+                continue;
+            }
+            raw.push((c_root, s_cid));
+            break;
+        }
+    }
+
+    raw.sort_by_key(|&(c, _)| c);
+    let mut seen_cids: FastSet<usize> = FastSet::default();
+    let mut seen_streams: FastSet<usize> = FastSet::default();
+    let mut siblings: Vec<(usize, usize)> = Vec::with_capacity(raw.len());
+    for (c_root, s_cid) in raw {
+        if seen_cids.insert(c_root) && seen_streams.insert(s_cid) {
+            siblings.push((c_root, s_cid));
+        }
+    }
+    if siblings.len() < 2 {
+        return None;
+    }
+    let target_pos = siblings.iter().position(|&(c, _)| c == cid_root)?;
+
+    let stream_cids: Vec<usize> = siblings.iter().map(|&(_, s)| s).collect();
+    let mut stack_shape = Vec::with_capacity(1 + stream_shape.len());
+    stack_shape.push(siblings.len() as i64);
+    stack_shape.extend_from_slice(&stream_shape);
+    let stack_cid = add_node_attrs(
+        eg,
+        "stack",
+        stream_cids,
+        vec![Attr::Int(0)],
+        ClassMeta {
+            shape: Some(dims_of(&stack_shape)),
+            dtype: stream_dtype,
+            ..ClassMeta::default()
+        },
+    );
+
+    let mut batched_args = Vec::with_capacity(1 + target_tail.len());
+    batched_args.push(stack_cid);
+    batched_args.extend_from_slice(&target_tail);
+    let mut batched_out_shape = Vec::with_capacity(1 + out_shape.len());
+    batched_out_shape.push(siblings.len() as i64);
+    batched_out_shape.extend_from_slice(&out_shape);
+    let batched_cid = add_node_attrs(
+        eg,
+        op_name,
+        batched_args,
+        target_attrs,
+        ClassMeta {
+            shape: Some(dims_of(&batched_out_shape)),
+            dtype: out_dtype,
+            ..ClassMeta::default()
+        },
+    );
+
+    let cid_meta = meta(eg, cid_root);
+    Some(add_node_attrs(
+        eg,
+        "unbind",
+        vec![batched_cid],
+        vec![Attr::Int(target_pos as i64)],
+        cid_meta,
+    ))
+}
+
+/// Reverse multi-stream zipper rule (`unbind(op(stack(s_i))) -> op(s_i)`, MKT-1806).
+fn apply_multistream_zipper_unbatch(eg: &mut EGraph, cid: usize) -> Option<usize> {
+    let cid_root = eg.find(cid);
+    for unbind_node in nodes_of(eg, cid_root) {
+        if unbind_node.op != "unbind" || unbind_node.args.len() != 1 {
+            continue;
+        }
+        let Some(Attr::Int(idx)) = unbind_node.attrs.first() else {
+            continue;
+        };
+        if *idx < 0 {
+            continue;
+        }
+        let batched_cid = eg.find(unbind_node.args[0]);
+        for op_node in nodes_of(eg, batched_cid) {
+            if op_node.args.is_empty() || op_node.op == "stack" || op_node.op == "unbind" {
+                continue;
+            }
+            let stack_cid = eg.find(op_node.args[0]);
+            for stack_node in nodes_of(eg, stack_cid) {
+                if stack_node.op != "stack" {
+                    continue;
+                }
+                let Some(&s_i_raw) = stack_node.args.get(*idx as usize) else {
+                    continue;
+                };
+                let s_i = eg.find(s_i_raw);
+                if has_multistream_guard_violation(eg, &op_node, s_i) {
+                    continue;
+                }
+                let mut unbatched_args = Vec::with_capacity(op_node.args.len());
+                unbatched_args.push(s_i);
+                unbatched_args.extend(op_node.args[1..].iter().map(|&a| eg.find(a)));
+                let cid_meta = meta(eg, cid_root);
+                return Some(add_node_attrs(
+                    eg,
+                    &op_node.op,
+                    unbatched_args,
+                    op_node.attrs.clone(),
+                    cid_meta,
+                ));
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8431,5 +8723,379 @@ mod tests {
         assert!(bd_ops.contains(&"linear".to_string()));
         assert!(bd_ops.contains(&"block_diag_linear".to_string()));
         assert_eq!(eg_bd.meta(lin_bd).error_bound, Some(0.0));
+    }
+
+    #[test]
+    fn multistream_zipper_rules_are_tier2_and_bidirectional() {
+        for name in MULTISTREAM_ZIPPER_RULE_NAMES {
+            assert!(pattern_for(name).is_some());
+            assert_eq!(rule_tier(name), RuleTier::Tier2);
+        }
+
+        // Shared-weight multi-stream batching across linear, conv, norm, and whole_block.
+        let mut eg = EGraph::new();
+        let s0 = tensor_var(&mut eg, "s0", &[2, 8], "torch.float32");
+        let s1 = tensor_var(&mut eg, "s1", &[2, 8], "torch.float32");
+        let w = eg.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("stem.weight".to_string())]),
+            Some(tensor_meta(&[4, 8], "torch.float32", true)),
+        );
+        let b = eg.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("stem.bias".to_string())]),
+            Some(tensor_meta(&[4], "torch.float32", true)),
+        );
+        let l0 = eg.add(
+            ENode::new("linear", vec![s0, w], vec![]),
+            Some(tensor_meta(&[2, 4], "torch.float32", false)),
+        );
+        let l1 = eg.add(
+            ENode::new("linear", vec![s1, w], vec![]),
+            Some(tensor_meta(&[2, 4], "torch.float32", false)),
+        );
+        let lb0 = eg.add(
+            ENode::new("linear", vec![s0, w, b], vec![]),
+            Some(tensor_meta(&[2, 4], "torch.float32", false)),
+        );
+        let lb1 = eg.add(
+            ENode::new("linear", vec![s1, w, b], vec![]),
+            Some(tensor_meta(&[2, 4], "torch.float32", false)),
+        );
+        let ln_w = eg.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("ln.weight".to_string())]),
+            Some(tensor_meta(&[8], "torch.float32", true)),
+        );
+        let ln0 = eg.add(
+            ENode::new("layer_norm", vec![s0, ln_w, b], vec![]),
+            Some(tensor_meta(&[2, 8], "torch.float32", false)),
+        );
+        let ln1 = eg.add(
+            ENode::new("layer_norm", vec![s1, ln_w, b], vec![]),
+            Some(tensor_meta(&[2, 8], "torch.float32", false)),
+        );
+        let rms0 = eg.add(
+            ENode::new("rms_norm", vec![s0, ln_w], vec![]),
+            Some(tensor_meta(&[2, 8], "torch.float32", false)),
+        );
+        let rms1 = eg.add(
+            ENode::new("rms_norm", vec![s1, ln_w], vec![]),
+            Some(tensor_meta(&[2, 8], "torch.float32", false)),
+        );
+        let wb0 = eg.add(
+            ENode::new(
+                "whole_block",
+                vec![s0],
+                vec![Attr::Str("encoder".to_string())],
+            ),
+            Some(tensor_meta(&[2, 8], "torch.float32", false)),
+        );
+        let wb1 = eg.add(
+            ENode::new(
+                "whole_block",
+                vec![s1],
+                vec![Attr::Str("encoder".to_string())],
+            ),
+            Some(tensor_meta(&[2, 8], "torch.float32", false)),
+        );
+
+        let rules: Vec<String> = MULTISTREAM_ZIPPER_RULE_NAMES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let triggered = saturate(&mut eg, &rules, 4, 1000);
+        assert!(triggered.contains(&"multistream_zipper_linear_batch".to_string()));
+        assert!(triggered.contains(&"multistream_zipper_linear_bias_batch".to_string()));
+        assert!(triggered.contains(&"multistream_zipper_layer_norm_batch".to_string()));
+        assert!(triggered.contains(&"multistream_zipper_rms_norm_batch".to_string()));
+        assert!(triggered.contains(&"multistream_zipper_whole_block_batch".to_string()));
+
+        for cid in [l0, l1, lb0, lb1, ln0, ln1, rms0, rms1, wb0, wb1] {
+            let ops = class_ops(&mut eg, cid);
+            assert!(ops.contains(&"unbind".to_string()));
+        }
+        assert!(class_ops(&mut eg, l0).contains(&"linear".to_string()));
+        assert!(class_ops(&mut eg, wb0).contains(&"whole_block".to_string()));
+
+        // Conv1d and Conv2d shared-weight streams.
+        let mut eg_conv = EGraph::new();
+        let c_s0 = tensor_var(&mut eg_conv, "cs0", &[1, 3, 8], "torch.float32");
+        let c_s1 = tensor_var(&mut eg_conv, "cs1", &[1, 3, 8], "torch.float32");
+        let cw1 = eg_conv.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("c1.weight".to_string())]),
+            Some(tensor_meta(&[4, 3, 3], "torch.float32", true)),
+        );
+        let cb1 = eg_conv.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("c1.bias".to_string())]),
+            Some(tensor_meta(&[4], "torch.float32", true)),
+        );
+        let conv1_a = eg_conv.add(
+            ENode::new("conv1d", vec![c_s0, cw1], vec![]),
+            Some(tensor_meta(&[1, 4, 6], "torch.float32", false)),
+        );
+        let conv1_b = eg_conv.add(
+            ENode::new("conv1d", vec![c_s1, cw1], vec![]),
+            Some(tensor_meta(&[1, 4, 6], "torch.float32", false)),
+        );
+        let conv1b_a = eg_conv.add(
+            ENode::new("conv1d", vec![c_s0, cw1, cb1], vec![]),
+            Some(tensor_meta(&[1, 4, 6], "torch.float32", false)),
+        );
+        let conv1b_b = eg_conv.add(
+            ENode::new("conv1d", vec![c_s1, cw1, cb1], vec![]),
+            Some(tensor_meta(&[1, 4, 6], "torch.float32", false)),
+        );
+
+        let d2_s0 = tensor_var(&mut eg_conv, "d2s0", &[1, 3, 8, 8], "torch.float32");
+        let d2_s1 = tensor_var(&mut eg_conv, "d2s1", &[1, 3, 8, 8], "torch.float32");
+        let cw2 = eg_conv.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("c2.weight".to_string())]),
+            Some(tensor_meta(&[4, 3, 3, 3], "torch.float32", true)),
+        );
+        let conv2_a = eg_conv.add(
+            ENode::new("conv2d", vec![d2_s0, cw2], vec![]),
+            Some(tensor_meta(&[1, 4, 6, 6], "torch.float32", false)),
+        );
+        let conv2_b = eg_conv.add(
+            ENode::new("conv2d", vec![d2_s1, cw2], vec![]),
+            Some(tensor_meta(&[1, 4, 6, 6], "torch.float32", false)),
+        );
+        let conv2b_a = eg_conv.add(
+            ENode::new("conv2d", vec![d2_s0, cw2, cb1], vec![]),
+            Some(tensor_meta(&[1, 4, 6, 6], "torch.float32", false)),
+        );
+        let conv2b_b = eg_conv.add(
+            ENode::new("conv2d", vec![d2_s1, cw2, cb1], vec![]),
+            Some(tensor_meta(&[1, 4, 6, 6], "torch.float32", false)),
+        );
+        let conv_trig = saturate(&mut eg_conv, &rules, 4, 1000);
+        assert!(conv_trig.contains(&"multistream_zipper_conv1d_batch".to_string()));
+        assert!(conv_trig.contains(&"multistream_zipper_conv1d_bias_batch".to_string()));
+        assert!(conv_trig.contains(&"multistream_zipper_conv2d_batch".to_string()));
+        assert!(conv_trig.contains(&"multistream_zipper_conv2d_bias_batch".to_string()));
+        for cid in [
+            conv1_a, conv1_b, conv1b_a, conv1b_b, conv2_a, conv2_b, conv2b_a, conv2b_b,
+        ] {
+            assert!(class_ops(&mut eg_conv, cid).contains(&"unbind".to_string()));
+        }
+
+        // Reverse direction: unbind(whole_block(stack(s0, s1))) -> whole_block(s_i).
+        let mut eg_rev = EGraph::new();
+        let rs0 = tensor_var(&mut eg_rev, "rs0", &[2, 8], "torch.float32");
+        let rs1 = tensor_var(&mut eg_rev, "rs1", &[2, 8], "torch.float32");
+        let stk = eg_rev.add(
+            ENode::new("stack", vec![rs0, rs1], vec![Attr::Int(0)]),
+            Some(tensor_meta(&[2, 2, 8], "torch.float32", false)),
+        );
+        let batched = eg_rev.add(
+            ENode::new(
+                "whole_block",
+                vec![stk],
+                vec![Attr::Str("encoder".to_string())],
+            ),
+            Some(tensor_meta(&[2, 2, 8], "torch.float32", false)),
+        );
+        let unb0 = eg_rev.add(
+            ENode::new("unbind", vec![batched], vec![Attr::Int(0)]),
+            Some(tensor_meta(&[2, 8], "torch.float32", false)),
+        );
+        let unb_neg = eg_rev.add(
+            ENode::new("unbind", vec![batched], vec![Attr::Int(-1)]),
+            Some(tensor_meta(&[2, 8], "torch.float32", false)),
+        );
+        let unb_oob = eg_rev.add(
+            ENode::new("unbind", vec![batched], vec![Attr::Int(5)]),
+            Some(tensor_meta(&[2, 8], "torch.float32", false)),
+        );
+        let rev_trig = saturate(
+            &mut eg_rev,
+            &["multistream_zipper_unbatch".to_string()],
+            4,
+            1000,
+        );
+        assert_eq!(rev_trig, vec!["multistream_zipper_unbatch".to_string()]);
+        assert!(class_ops(&mut eg_rev, unb0).contains(&"whole_block".to_string()));
+        assert!(!class_ops(&mut eg_rev, unb_neg).contains(&"whole_block".to_string()));
+        assert!(!class_ops(&mut eg_rev, unb_oob).contains(&"whole_block".to_string()));
+    }
+
+    #[test]
+    fn multistream_zipper_enforces_distinct_weight_mutation_and_hook_guards() {
+        let rules: Vec<String> = MULTISTREAM_ZIPPER_RULE_NAMES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+
+        // 1. Distinct weights (MKT-1307 F4) must decline.
+        let mut eg_dw = EGraph::new();
+        let s0 = tensor_var(&mut eg_dw, "s0", &[2, 8], "torch.float32");
+        let s1 = tensor_var(&mut eg_dw, "s1", &[2, 8], "torch.float32");
+        let w0 = eg_dw.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("cam0.weight".to_string())]),
+            Some(tensor_meta(&[4, 8], "torch.float32", true)),
+        );
+        let w1 = eg_dw.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("cam1.weight".to_string())]),
+            Some(tensor_meta(&[4, 8], "torch.float32", true)),
+        );
+        let d0 = eg_dw.add(
+            ENode::new("linear", vec![s0, w0], vec![]),
+            Some(tensor_meta(&[2, 4], "torch.float32", false)),
+        );
+        let d1 = eg_dw.add(
+            ENode::new("linear", vec![s1, w1], vec![]),
+            Some(tensor_meta(&[2, 4], "torch.float32", false)),
+        );
+        assert!(saturate(&mut eg_dw, &rules, 4, 1000).is_empty());
+        assert!(!class_ops(&mut eg_dw, d0).contains(&"unbind".to_string()));
+        assert!(!class_ops(&mut eg_dw, d1).contains(&"unbind".to_string()));
+
+        // 2. Hook, mutation, protected pattern, and mismatched shape/dtype guards must decline.
+        let mut eg_guards = EGraph::new();
+        eg_guards.set_protected_patterns(vec!["action_head".to_string()]);
+        let gs0 = tensor_var(&mut eg_guards, "gs0", &[2, 8], "torch.float32");
+        let gs1 = tensor_var(&mut eg_guards, "gs1", &[2, 8], "torch.float32");
+        let gs_mut = eg_guards.add(
+            ENode::new(
+                "var",
+                vec![],
+                vec![
+                    Attr::Str("gs_mut".to_string()),
+                    Attr::Str("mutated".to_string()),
+                ],
+            ),
+            Some(tensor_meta(&[2, 8], "torch.float32", false)),
+        );
+        let gs_f16 = tensor_var(&mut eg_guards, "gs_f16", &[2, 8], "torch.float16");
+        let gw = eg_guards.add(
+            ENode::new(
+                "w_ref",
+                vec![],
+                vec![Attr::Str("shared.weight".to_string())],
+            ),
+            Some(tensor_meta(&[4, 8], "torch.float32", true)),
+        );
+        let hook_a = eg_guards.add(
+            ENode::new(
+                "linear",
+                vec![gs0, gw],
+                vec![Attr::Str("forward_hook".to_string())],
+            ),
+            Some(tensor_meta(&[2, 4], "torch.float32", false)),
+        );
+        let hook_b = eg_guards.add(
+            ENode::new(
+                "linear",
+                vec![gs1, gw],
+                vec![Attr::Str("forward_hook".to_string())],
+            ),
+            Some(tensor_meta(&[2, 4], "torch.float32", false)),
+        );
+        let mut_a = eg_guards.add(
+            ENode::new("linear", vec![gs_mut, gw], vec![]),
+            Some(tensor_meta(&[2, 4], "torch.float32", false)),
+        );
+        let mut_b = eg_guards.add(
+            ENode::new("linear", vec![gs1, gw], vec![]),
+            Some(tensor_meta(&[2, 4], "torch.float32", false)),
+        );
+        let prot_a = eg_guards.add(
+            ENode::new(
+                "whole_block",
+                vec![gs0],
+                vec![Attr::Str("action_head".to_string())],
+            ),
+            Some(tensor_meta(&[2, 8], "torch.float32", false)),
+        );
+        let prot_b = eg_guards.add(
+            ENode::new(
+                "whole_block",
+                vec![gs1],
+                vec![Attr::Str("action_head".to_string())],
+            ),
+            Some(tensor_meta(&[2, 8], "torch.float32", false)),
+        );
+        let dtype_a = eg_guards.add(
+            ENode::new("linear", vec![gs_f16, gw], vec![]),
+            Some(tensor_meta(&[2, 4], "torch.float32", false)),
+        );
+        assert!(saturate(&mut eg_guards, &rules, 4, 1000).is_empty());
+        for cid in [hook_a, hook_b, mut_a, mut_b, prot_a, prot_b, dtype_a] {
+            assert!(!class_ops(&mut eg_guards, cid).contains(&"unbind".to_string()));
+        }
+
+        // 3. Explicit distinct_weight op/attr, in_place_mutation op, mismatched attrs/out_shape,
+        //    non-positive shape, and unbatch guard refusals.
+        let mut eg_edge = EGraph::new();
+        let es0 = tensor_var(&mut eg_edge, "es0", &[2, 8], "torch.float32");
+        let es1 = tensor_var(&mut eg_edge, "es1", &[2, 8], "torch.float32");
+        let es_bad_shape = tensor_var(&mut eg_edge, "es_bad", &[0, 8], "torch.float32");
+        let es_mut_op = eg_edge.add(
+            ENode::new("in_place_mutation", vec![es0], vec![]),
+            Some(tensor_meta(&[2, 8], "torch.float32", false)),
+        );
+        let ew_dw_op = eg_edge.add(
+            ENode::new("distinct_weight", vec![], vec![]),
+            Some(tensor_meta(&[4, 8], "torch.float32", true)),
+        );
+        let ew_dw_attr = eg_edge.add(
+            ENode::new(
+                "w_ref",
+                vec![],
+                vec![Attr::Str("distinct_weight:cam".to_string())],
+            ),
+            Some(tensor_meta(&[4, 8], "torch.float32", true)),
+        );
+        let ew_ok = eg_edge.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("ok.w".to_string())]),
+            Some(tensor_meta(&[4, 8], "torch.float32", true)),
+        );
+        let _c_dw_op = eg_edge.add(
+            ENode::new("linear", vec![es0, ew_dw_op], vec![]),
+            Some(tensor_meta(&[2, 4], "torch.float32", false)),
+        );
+        let _c_dw_attr = eg_edge.add(
+            ENode::new("linear", vec![es0, ew_dw_attr], vec![]),
+            Some(tensor_meta(&[2, 4], "torch.float32", false)),
+        );
+        let _c_mut_op = eg_edge.add(
+            ENode::new("linear", vec![es_mut_op, ew_ok], vec![]),
+            Some(tensor_meta(&[2, 4], "torch.float32", false)),
+        );
+        let _c_bad_in = eg_edge.add(
+            ENode::new("linear", vec![es_bad_shape, ew_ok], vec![]),
+            Some(tensor_meta(&[2, 4], "torch.float32", false)),
+        );
+        let _c_bad_out = eg_edge.add(
+            ENode::new("linear", vec![es0, ew_ok], vec![]),
+            Some(tensor_meta(&[2, 0], "torch.float32", false)),
+        );
+        let _c_attr_a = eg_edge.add(
+            ENode::new("linear", vec![es0, ew_ok], vec![Attr::Int(1)]),
+            Some(tensor_meta(&[2, 4], "torch.float32", false)),
+        );
+        let _c_attr_b = eg_edge.add(
+            ENode::new("linear", vec![es1, ew_ok], vec![Attr::Int(2)]),
+            Some(tensor_meta(&[2, 4], "torch.float32", false)),
+        );
+        let _c_diff_out = eg_edge.add(
+            ENode::new("linear", vec![es1, ew_ok], vec![]),
+            Some(tensor_meta(&[2, 5], "torch.float32", false)),
+        );
+        let _u_no_int = eg_edge.add(
+            ENode::new("unbind", vec![es0], vec![Attr::Str("bad".to_string())]),
+            Some(tensor_meta(&[2, 8], "torch.float32", false)),
+        );
+        let stk_mut = eg_edge.add(
+            ENode::new("stack", vec![es_mut_op, es1], vec![Attr::Int(0)]),
+            Some(tensor_meta(&[2, 2, 8], "torch.float32", false)),
+        );
+        let wb_mut = eg_edge.add(
+            ENode::new("whole_block", vec![stk_mut], vec![]),
+            Some(tensor_meta(&[2, 2, 8], "torch.float32", false)),
+        );
+        let _u_mut = eg_edge.add(
+            ENode::new("unbind", vec![wb_mut], vec![Attr::Int(0)]),
+            Some(tensor_meta(&[2, 8], "torch.float32", false)),
+        );
+        assert!(saturate(&mut eg_edge, &rules, 4, 1000).is_empty());
     }
 }
