@@ -167,6 +167,9 @@ class MarkatSimplifier:
         config: SimplificationConfig | None = None,
         *,
         calibration_cache: dict[tuple[Any, ...], Any] | None = None,
+        timing_cache: Any | None = None,
+        cost_surrogate: Any | None = None,
+        fingerprint: Any | None = None,
     ) -> None:
         self.config = config or SimplificationConfig()
         self.cost_model = RooflineCostModel(self.config.hardware)
@@ -176,6 +179,15 @@ class MarkatSimplifier:
             sensitivity_estimator=self.config.quantization.sensitivity_estimator,
         )
         self._calibration_cache = calibration_cache
+        self.timing_cache = (
+            timing_cache if timing_cache is not None else self.config.timing_cache
+        )
+        self.cost_surrogate = (
+            cost_surrogate if cost_surrogate is not None else self.config.cost_surrogate
+        )
+        self.fingerprint = (
+            fingerprint if fingerprint is not None else self.config.fingerprint
+        )
 
     def _calibration_cache_key(
         self,
@@ -360,6 +372,7 @@ class MarkatSimplifier:
         )
         seed_lineage(gm, allocator=allocator)
         propagate_metadata(gm, norm_example, dynamic_shapes=dynamic_shapes)
+        metadata_dirty = False
         # Only the canonicalize sub-scan is gated (MKT-1354): ingest,
         # metadata propagation, cost evaluation and the baseline reference
         # forwards below always run. In unified e-graph mode, skip destructive
@@ -509,7 +522,9 @@ class MarkatSimplifier:
             gm.graph.eliminate_dead_code()
             _cleanup_unused_submodules_and_buffers(gm)
             gm.recompile()
-            propagate_metadata(gm, norm_example, dynamic_shapes=dynamic_shapes)
+            if phase_events:
+                propagate_metadata(gm, norm_example, dynamic_shapes=dynamic_shapes)
+                metadata_dirty = False
             _phase_timer_stop(report, "structural_attention", structural_timer)
 
         # 4. Phase 2: Algebraic & Symbolic Simplification (Folding + E-Graph + Sibling Fusion + CSE)
@@ -518,6 +533,7 @@ class MarkatSimplifier:
         )
         if unified_mode and self.config.algebraic.enabled:
             template_stats = HierarchicalStats()
+            unified_events: list[RewriteEvent] = []
             if self.config.algebraic.enable_egraph:
                 _scan("algebraic", gm)
                 unified_events = run_hierarchical_egraph_simplification(
@@ -533,18 +549,29 @@ class MarkatSimplifier:
                     ),
                     stats=template_stats,
                     target_backend=self.config.target_backend,
+                    skip_entry_metadata=not metadata_dirty,
+                    cost_surrogate=self.cost_surrogate,
                 )
                 _record("algebraic", unified_events)
+                if unified_events and template_stats.instantiated_instances > 0:
+                    metadata_dirty = True
+            resynthesized_unified = 0
             if self.config.structural.enabled or self.config.quantization.enabled:
                 resynth_declines: list[RewriteEvent] = []
                 _scan("linear_resynthesis", gm)
-                if resynthesize_linear_modules(gm, declines=resynth_declines) > 0:
+                resynthesized_unified = resynthesize_linear_modules(
+                    gm, declines=resynth_declines
+                )
+                if resynthesized_unified > 0:
                     _cleanup_unused_submodules_and_buffers(gm)
+                    metadata_dirty = True
                 if resynth_declines:
                     _record("linear_resynthesis", resynth_declines)
             else:
                 _record_resynthesis_skipped(gm, report)
-            propagate_metadata(gm, norm_example, dynamic_shapes=dynamic_shapes)
+            if metadata_dirty:
+                propagate_metadata(gm, norm_example, dynamic_shapes=dynamic_shapes)
+                metadata_dirty = False
             report.template_stats = (
                 {
                     "templates": template_stats.templates,
@@ -628,30 +655,36 @@ class MarkatSimplifier:
                         ),
                     )
                 )
+            if any(bool(batch) for batch in algebraic_batches):
+                metadata_dirty = True
+            egraph_events_nonunified: list[RewriteEvent] = []
             if self.config.algebraic.enable_egraph:
                 _scan("algebraic", gm)
-                algebraic_batches.append(
-                    run_hierarchical_egraph_simplification(
-                        gm,
-                        config=self.config.algebraic,
-                        hardware=self.config.hardware,
-                        example_inputs=norm_example,
-                        dynamic_shapes=dynamic_shapes,
-                        skip_rewrites=skip_rewrites,
-                        # ``verify_numerics`` governs only the explicit
-                        # calibration batches. With ``None`` here the template
-                        # pass still verifies its candidate on the example
-                        # inputs (one whole-model comparison before adoption):
-                        # that guard is the pass's own structural correctness
-                        # boundary, not the caller's numerical-fidelity policy.
-                        verification_batches=cal_batches if self.config.verify_numerics else None,
-                        protected_module_patterns=tuple(
-                            self.config.quantization.protected_module_patterns
-                        ),
-                        stats=template_stats,
-                        target_backend=self.config.target_backend,
-                    )
+                egraph_events_nonunified = run_hierarchical_egraph_simplification(
+                    gm,
+                    config=self.config.algebraic,
+                    hardware=self.config.hardware,
+                    example_inputs=norm_example,
+                    dynamic_shapes=dynamic_shapes,
+                    skip_rewrites=skip_rewrites,
+                    # ``verify_numerics`` governs only the explicit
+                    # calibration batches. With ``None`` here the template
+                    # pass still verifies its candidate on the example
+                    # inputs (one whole-model comparison before adoption):
+                    # that guard is the pass's own structural correctness
+                    # boundary, not the caller's numerical-fidelity policy.
+                    verification_batches=cal_batches if self.config.verify_numerics else None,
+                    protected_module_patterns=tuple(
+                        self.config.quantization.protected_module_patterns
+                    ),
+                    stats=template_stats,
+                    target_backend=self.config.target_backend,
+                    skip_entry_metadata=not metadata_dirty,
+                    cost_surrogate=self.cost_surrogate,
                 )
+                algebraic_batches.append(egraph_events_nonunified)
+                if egraph_events_nonunified and template_stats.instantiated_instances > 0:
+                    metadata_dirty = True
             for phase_events in algebraic_batches:
                 _record("algebraic", phase_events)
             # Re-materialize functional/ATen static-weight linears (e.g. from
@@ -667,6 +700,7 @@ class MarkatSimplifier:
                 _scan("linear_resynthesis", gm)
                 if resynthesize_linear_modules(gm, declines=resynth_declines) > 0:
                     _cleanup_unused_submodules_and_buffers(gm)
+                    metadata_dirty = True
                 if resynth_declines:
                     _record("linear_resynthesis", resynth_declines)
             else:
@@ -718,7 +752,11 @@ class MarkatSimplifier:
             )
             for phase_events in fusion_batches:
                 _record("algebraic", phase_events)
-            propagate_metadata(gm, norm_example, dynamic_shapes=dynamic_shapes)
+            if any(bool(batch) for batch in fusion_batches):
+                metadata_dirty = True
+            if metadata_dirty:
+                propagate_metadata(gm, norm_example, dynamic_shapes=dynamic_shapes)
+                metadata_dirty = False
             report.template_stats = (
                 {
                     "templates": template_stats.templates,
@@ -772,7 +810,9 @@ class MarkatSimplifier:
             gm.graph.eliminate_dead_code()
             _cleanup_unused_submodules_and_buffers(gm)
             gm.recompile()
-            propagate_metadata(gm, norm_example, dynamic_shapes=dynamic_shapes)
+            if structure_events:
+                propagate_metadata(gm, norm_example, dynamic_shapes=dynamic_shapes)
+                metadata_dirty = False
 
         # 6. Phase 3: Sensitivity-Aware Mixed-Precision Quantization (+ SmoothQuant/Hadamard & Kinematic Head Safety)
         if self.config.quantization.enabled:
@@ -815,6 +855,8 @@ class MarkatSimplifier:
                 cost_stats=planner_stats,
             )
             _record("quantization", quant_events)
+            if quant_events or applied_quant:
+                metadata_dirty = True
             report.add_phase_counters("quantization", planner_stats.to_counters())
             report.add_phase_counters(
                 "quantization", {"calibration_batches": len(cal_batches)}
@@ -839,7 +881,9 @@ class MarkatSimplifier:
         # metadata propagation and final verification use the memory-bounded
         # evaluation path instead of materializing a full dequantized weight.
         with chunked_quantized_forwards(gm):
-            propagate_metadata(gm, norm_example, dynamic_shapes=dynamic_shapes)
+            if metadata_dirty:
+                propagate_metadata(gm, norm_example, dynamic_shapes=dynamic_shapes)
+                metadata_dirty = False
             report.after = self.cost_model.evaluate_graph(gm)
 
             if self.config.verify_numerics and cal_batches and baseline_outputs:
@@ -869,9 +913,18 @@ def simplify(
     config: SimplificationConfig | None = None,
     dynamic_shapes: Any | None = None,
     bisect_selection: Any | None = None,
+    *,
+    timing_cache: Any | None = None,
+    cost_surrogate: Any | None = None,
+    fingerprint: Any | None = None,
 ) -> tuple[fx.GraphModule, SimplificationReport]:
     """Simplify a PyTorch model algebraically, structurally, and with mixed-precision quantization."""
-    return MarkatSimplifier(config=config).simplify(
+    return MarkatSimplifier(
+        config=config,
+        timing_cache=timing_cache,
+        cost_surrogate=cost_surrogate,
+        fingerprint=fingerprint,
+    ).simplify(
         model,
         example_inputs=example_inputs,
         calibration_data=calibration_data,

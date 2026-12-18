@@ -377,47 +377,51 @@ def verify_ponnx(
 
     for gid, count in group_candidates.items():
         for cand_idx in range(count):
-            choices = {g: (cand_idx if g == gid else 0) for g in group_candidates}
-            try:
-                cand_onnx, _ = materialize_onnx(
-                    model,
-                    choices,
-                    base_dir=base_dir,
-                    check_model=True,
-                )
-            except Exception as exc:
-                all_branches_passed = False
-                branch_results.append(
-                    BranchVerificationResult(
-                        choice_group_id=gid,
-                        candidate_idx=cand_idx,
-                        valid_onnx=False,
-                        sqnr_db=float("-inf"),
-                        max_abs_err=float("inf"),
-                        cosine_sim=0.0,
-                        passed=False,
-                        reason=f"materialization failed: {exc}",
+            if cand_idx == 0:
+                cand_outputs = ref_outputs
+            else:
+                choices = {g: (cand_idx if g == gid else 0) for g in group_candidates}
+                try:
+                    cand_onnx, _ = materialize_onnx(
+                        model,
+                        choices,
+                        base_dir=base_dir,
+                        check_model=True,
+                        validate_input=False,
                     )
-                )
-                continue
+                except Exception as exc:
+                    all_branches_passed = False
+                    branch_results.append(
+                        BranchVerificationResult(
+                            choice_group_id=gid,
+                            candidate_idx=cand_idx,
+                            valid_onnx=False,
+                            sqnr_db=float("-inf"),
+                            max_abs_err=float("inf"),
+                            cosine_sim=0.0,
+                            passed=False,
+                            reason=f"materialization failed: {exc}",
+                        )
+                    )
+                    continue
 
-            try:
-                cand_outputs = _run_ort_cpu(cand_onnx, feed)
-            except Exception as exc:
-                all_branches_passed = False
-                branch_results.append(
-                    BranchVerificationResult(
-                        choice_group_id=gid,
-                        candidate_idx=cand_idx,
-                        valid_onnx=True,
-                        sqnr_db=float("-inf"),
-                        max_abs_err=float("inf"),
-                        cosine_sim=0.0,
-                        passed=False,
-                        reason=f"ORT execution failed: {exc}",
+                try:
+                    cand_outputs = _run_ort_cpu(cand_onnx, feed)
+                except Exception as exc:
+                    all_branches_passed = False
+                    branch_results.append(
+                        BranchVerificationResult(
+                            choice_group_id=gid,
+                            candidate_idx=cand_idx,
+                            valid_onnx=True,
+                            sqnr_db=float("-inf"),
+                            max_abs_err=float("inf"),
+                            cosine_sim=0.0,
+                            passed=False,
+                            reason=f"ORT execution failed: {exc}",
+                        )
                     )
-                )
-                continue
+                    continue
 
             metrics, shape_err = _compute_output_fidelity(ref_outputs, cand_outputs)
             if shape_err:
