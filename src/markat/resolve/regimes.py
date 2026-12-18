@@ -498,7 +498,7 @@ def resolve_regimes(
         stage1_result = screen_choice_groups(
             specialized_model,
             active_oracle,
-            feed,
+            None,
             base_weights=base_weights,
             initial_iters=initial_iters,
             max_iters=max_iters,

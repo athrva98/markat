@@ -21,6 +21,7 @@ from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 import hashlib
+import heapq
 from typing import Any
 
 import torch.fx as fx
@@ -664,9 +665,38 @@ def partition_choice_sites(
     _enforce_epilogue_boundaries(buckets, node_to_bucket, gm, op_map, profile)
     _enforce_convexity(buckets, node_to_bucket, gm)
 
-    # Stage 4: Materialize ChoiceSiteSpecs in deterministic graph order.
+    # Stage 4: Materialize ChoiceSiteSpecs in deterministic topological order.
     active_buckets = [b for b in buckets if b.nodes]
     active_buckets.sort(key=lambda b: min(node_order[n] for n in b.nodes))
+
+    bucket_index_by_node: dict[fx.Node, int] = {}
+    for b_idx, bucket in enumerate(active_buckets):
+        for n in bucket.nodes:
+            bucket_index_by_node[n] = b_idx
+
+    num_active = len(active_buckets)
+    preds: list[set[int]] = [set() for _ in range(num_active)]
+    succs: list[set[int]] = [set() for _ in range(num_active)]
+    for b_idx, bucket in enumerate(active_buckets):
+        for n in bucket.nodes:
+            for inp in n.all_input_nodes:
+                src_idx = bucket_index_by_node.get(inp)
+                if src_idx is not None and src_idx != b_idx:
+                    preds[b_idx].add(src_idx)
+                    succs[src_idx].add(b_idx)
+
+    ready = [idx for idx in range(num_active) if not preds[idx]]
+    heapq.heapify(ready)
+    topo_buckets: list[_SiteBucket] = []
+    while ready:
+        cur = heapq.heappop(ready)
+        topo_buckets.append(active_buckets[cur])
+        for nxt in sorted(succs[cur]):
+            preds[nxt].discard(cur)
+            if not preds[nxt]:
+                heapq.heappush(ready, nxt)
+    if len(topo_buckets) == num_active:
+        active_buckets = topo_buckets
 
     specs: list[ChoiceSiteSpec] = []
     for idx, bucket in enumerate(active_buckets):
