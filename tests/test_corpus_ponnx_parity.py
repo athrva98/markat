@@ -135,26 +135,28 @@ def test_corpus_and_real_models_gap_audit_deterministic_report() -> None:
     report = run_corpus_audit(specs, oracle=_ort_cpu_oracle(), max_k=3, budget=3)
     assert isinstance(report, CorpusGapReport)
     assert report.total_models == len(specs)
-    assert "mixer_concat_matmul_horizontal" in report.passing_models
-    assert report.passed_models >= 1
-    assert report.failed_models == report.total_models - report.passed_models
-
-    # Unsupported baseline subgraph ops (MKT-1825 targets) are captured deterministically.
-    for expected_op in (
-        "RMSNorm",
-        "Hardswish",
-        "MultiheadAttention",
-        "AdaptiveAvgPool2d",
-        "StaticINT8QDQConv2d",
-        "MaxPool2d",
+    assert report.passed_models == report.total_models, (
+        f"Expected all {report.total_models} models to pass, got "
+        f"unsupported={report.unsupported_ops}, export={report.export_failures}, "
+        f"ort={report.ort_parity_failures}"
+    )
+    assert report.failed_models == 0
+    assert report.unsupported_ops == {}
+    assert report.export_failures == {}
+    assert report.ort_parity_failures == {}
+    for expected_passing in (
+        "mixer_concat_matmul_horizontal",
+        "arch01_repvgg_block",
+        "arch08_qwen25_gqa_bias",
+        "arch11_mobilenetv3_se",
+        "attention_vit_mha_stack",
+        "vision_convnext_like",
+        "vision_resnet_like",
+        "real_resnet18",
+        "real_convnext_tiny",
+        "real_vit_b_32",
     ):
-        assert expected_op in report.unsupported_ops, f"Missing {expected_op} in {report.unsupported_ops}"
-
-    # Export failures and ORT parity failures are separated cleanly.
-    assert "real_convnext_tiny" in report.export_failures
-    assert "real_vit_b_32" in report.export_failures
-    assert "arch01_repvgg_block" in report.ort_parity_failures
-    assert report.missed_rewrites  # Legacy vs unified rewrite deltas recorded.
+        assert expected_passing in report.passing_models
 
     # Serialization and Markdown rendering are deterministic and valid JSON.
     payload = json.loads(json.dumps(report.to_dict()))
