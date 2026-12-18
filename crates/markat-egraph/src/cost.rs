@@ -198,6 +198,31 @@ impl CostVec {
     pub fn to_scalar(&self, work_scale: f64, op_tiebreak: f64) -> f64 {
         (self.flops + self.mem_bytes) * work_scale + op_tiebreak
     }
+
+    /// Estimate hardware latency in milliseconds using a calibrated roofline
+    /// model with explicit ridge point, kernel-launch overhead, and layout-copy
+    /// penalty.
+    pub fn to_roofline_ms(
+        &self,
+        peak_flops_per_ms: f64,
+        mem_bytes_per_ms: f64,
+        launch_overhead_ms: f64,
+        layout_copy_penalty_ms: f64,
+    ) -> f64 {
+        let compute_ms = if peak_flops_per_ms > 0.0 {
+            self.flops / peak_flops_per_ms
+        } else {
+            0.0
+        };
+        let mem_ms = if mem_bytes_per_ms > 0.0 {
+            self.mem_bytes / mem_bytes_per_ms
+        } else {
+            0.0
+        };
+        compute_ms.max(mem_ms)
+            + self.op_launches * launch_overhead_ms.max(0.0)
+            + self.layout_copies * layout_copy_penalty_ms.max(0.0)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -2128,6 +2153,10 @@ mod tests {
         let dcv = dag_cost_vec(&island, &[Some(0), Some(1)], &[vecs[0], vecs[1]]);
         assert_eq!(dcv.op_launches, 1.0);
         assert!(dcv.peak_live_bytes >= 512.0);
+        let roof_vec = CostVec::new(10.0, 100.0, 2.0, 1.0, 512.0);
+        let roof = roof_vec.to_roofline_ms(1000.0, 100.0, 0.02, 0.03);
+        assert!((roof - 1.07).abs() < 1e-12);
+        assert_eq!(roof_vec.to_roofline_ms(0.0, 0.0, 0.02, 0.03), 0.07);
     }
 
     #[test]

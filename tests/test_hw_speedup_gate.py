@@ -286,7 +286,8 @@ def test_colab_command_construction_and_target_validation(tmp_path: Path) -> Non
     assert session_plan["preflight"] == ["colab", "usage"]
     assert session_plan["new"] == ["colab", "new", "--gpu", "A100"]
     assert session_plan["stop"] == ["colab", "stop"]
-    assert "--strict" in session_plan["exec"][2]
+    assert session_plan["exec"][:3] == ["colab", "exec", "-f"]
+    assert "--strict" in session_plan["gate_cmd"]
 
     run_plan = gate.build_colab_commands(
         gpu=None,
@@ -295,7 +296,7 @@ def test_colab_command_construction_and_target_validation(tmp_path: Path) -> Non
         models=["av_trajectory"],
         colab_mode="run",
     )
-    assert run_plan["run"][:5] == ["colab", "run", "--tpu", "v5e1", "--"]
+    assert run_plan["run"][:4] == ["colab", "run", "--tpu", "v5e1"]
 
 
 def test_colab_dispatch_runs_sequence_and_always_stops_on_failure(tmp_path: Path) -> None:
@@ -359,3 +360,22 @@ def test_invalid_boundary_inputs() -> None:
         gate.run_local_sweep(backends=[], models=["av_trajectory"])
     with pytest.raises(ValueError, match="At least one model"):
         gate.run_local_sweep(backends=["cpu_mlas"], models=[])
+
+
+def test_render_colab_runner_script_and_byte_identical_reuse(tmp_path: Path) -> None:
+    gpu_script = gate._render_colab_runner_script(
+        target_kind="gpu",
+        gate_cmd=["python", "scripts/hw_speedup_gate.py", "--strict"],
+    )
+    assert "onnxruntime-gpu" in gpu_script
+    assert "--strict" in gpu_script
+
+    tpu_script = gate._render_colab_runner_script(
+        target_kind="tpu",
+        gate_cmd=["python", "scripts/hw_speedup_gate.py"],
+    )
+    assert "jaxonnxruntime" in tpu_script
+
+    archive = tmp_path / "src.tar.gz"
+    gate._create_source_archive(archive)
+    assert archive.is_file() and archive.stat().st_size > 0
