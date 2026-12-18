@@ -92,6 +92,7 @@ class ExportPonnXReport:
     external_data_path: Path | None = None
     ponnx_path: Path | None = None
     validation_report: ValidationReport | None = None
+    warm_start_priors: Any | None = None
 
 
 @dataclass
@@ -345,15 +346,50 @@ def _add_enode(
     return root
 
 
+def _site_act_inputs(site: ChoiceSiteSpec) -> tuple[fx.Node, ...]:
+    """Extract ordered boundary activation input nodes for *site* without lifting."""
+    node_set = set(site.nodes)
+    boundary_in_nodes: list[fx.Node] = []
+    seen_in: set[fx.Node] = set()
+    for node in site.nodes:
+        for src in node.all_input_nodes:
+            if src not in node_set and src not in seen_in:
+                seen_in.add(src)
+                boundary_in_nodes.append(src)
+    return tuple(n for n in boundary_in_nodes if n.op != "get_attr")
+
+
+def _is_metadata_annotated_fx(model: Any) -> bool:
+    """Return True when *model* is an ``fx.GraphModule`` with complete markat metadata."""
+    if not isinstance(model, fx.GraphModule):
+        return False
+    has_placeholder = False
+    has_annotated_call = False
+    for node in model.graph.nodes:
+        if node.op == "placeholder":
+            has_placeholder = True
+            if "markat_shape" not in node.meta or "markat_dtype" not in node.meta:
+                return False
+        elif node.op in ("call_function", "call_method", "call_module"):
+            if "markat_shape" in node.meta and "markat_dtype" in node.meta:
+                has_annotated_call = True
+            elif node.op == "call_module" or isinstance(node.meta.get("val"), torch.Tensor) or "val" not in node.meta:
+                return False
+    return has_placeholder and has_annotated_call
+
+
 def _lift_site_to_egraph(
     gm: fx.GraphModule,
     site: ChoiceSiteSpec,
     base_weights: Mapping[str, torch.Tensor],
+    *,
+    modules: Mapping[str, nn.Module] | None = None,
 ) -> _LiftedSite:
     eg = make_egraph()
     baseline_enodes: dict[int, ENode] = {}
     node_set = set(site.nodes)
-    modules = dict(gm.named_modules())
+    if modules is None:
+        modules = dict(gm.named_modules())
 
     # Identify boundary inputs (excluding get_attr weight nodes, which become w_ref).
     boundary_in_nodes: list[fx.Node] = []
@@ -792,6 +828,8 @@ def _extract_baseline_fx_subgraph(
     site: ChoiceSiteSpec,
     act_inputs: Sequence[fx.Node],
     base_weights: Mapping[str, torch.Tensor],
+    *,
+    modules: Mapping[str, nn.Module] | None = None,
 ) -> tuple[fx.GraphModule, list[str], list[torch.Tensor], list[torch.Tensor]]:
     """Build a stateless FX GraphModule for the baseline ``site.nodes``."""
     sub_graph = fx.Graph()
@@ -801,7 +839,8 @@ def _extract_baseline_fx_subgraph(
     weight_names: list[str] = []
     weight_placeholders: dict[str, fx.Node] = {}
     weight_examples: list[torch.Tensor] = []
-    modules = dict(gm.named_modules())
+    if modules is None:
+        modules = dict(gm.named_modules())
 
     for idx, act_node in enumerate(act_inputs):
         tuple_specs = _tuple_element_specs(act_node)
@@ -1476,6 +1515,8 @@ def _site_structural_key(
     act_inputs: Sequence[fx.Node],
     base_w_names: Sequence[str],
     base_weights: Mapping[str, torch.Tensor],
+    *,
+    modules: Mapping[str, nn.Module] | None = None,
 ) -> tuple[Any, ...]:
     """Structural fingerprint for ``group_cache`` preventing cross-site aliasing."""
     node_ids: dict[fx.Node, int] = {}
@@ -1498,7 +1539,8 @@ def _site_structural_key(
         else ("missing",)
         for w in base_w_names
     )
-    modules = dict(gm.named_modules())
+    if modules is None:
+        modules = dict(gm.named_modules())
     node_sigs: list[Any] = []
     for n in site.nodes:
         if n.op == "call_module":
@@ -1547,6 +1589,9 @@ def export_ponnx(
     output_path: str | Path | None = None,
     egraph_max_iterations: int = 8,
     egraph_node_limit: int = 2048,
+    timing_cache: Any | None = None,
+    cost_surrogate: Any | None = None,
+    fingerprint: Any | None = None,
 ) -> tuple[ModelProto, ExportPonnXReport]:
     """Export a PyTorch model's e-graph Pareto frontier to a validated ``.ponnx`` ``ModelProto``.
 
@@ -1565,8 +1610,11 @@ def export_ponnx(
 
     ex_tuple = (example_inputs,) if isinstance(example_inputs, torch.Tensor) else tuple(example_inputs)
     profile = resolve_profile(target_profile)
-    gm = ingest_model(model, ex_tuple)
-    propagate_metadata(gm, ex_tuple)
+    if _is_metadata_annotated_fx(model):
+        gm = model  # type: ignore[assignment]
+    else:
+        gm = ingest_model(model, ex_tuple)
+        propagate_metadata(gm, ex_tuple)
     _fold_static_shape_queries(gm)
 
     base_weights = _collect_base_weights(gm)
@@ -1576,6 +1624,10 @@ def export_ponnx(
     cost_model = RooflineCostModel()
     rules = standard_rule_names()
     recipe_table: dict[str, WeightRecipe] = {}
+    modules = dict(gm.named_modules())
+    use_surrogate = (
+        cost_surrogate is not None and getattr(cost_surrogate, "sample_count", 0) > 0
+    )
 
     group_cache: dict[
         tuple[str, tuple[Any, ...]],
@@ -1584,15 +1636,17 @@ def export_ponnx(
     site_results: dict[str, _SiteExportResult] = {}
 
     for site in site_specs:
-        lifted = _lift_site_to_egraph(gm, site, base_weights)
-        act_input_names = _expand_node_edge_names(lifted.act_inputs)
+        act_inputs = _site_act_inputs(site)
+        act_input_names = _expand_node_edge_names(act_inputs)
         outer_output_names = _expand_output_edge_names(site)
         base_gm, base_w_names, act_ex, base_w_ex = _extract_baseline_fx_subgraph(
-            gm, site, lifted.act_inputs, base_weights
+            gm, site, act_inputs, base_weights, modules=modules
         )
         cache_key = (
             site.choice_group_id,
-            _site_structural_key(gm, site, lifted.act_inputs, base_w_names, base_weights),
+            _site_structural_key(
+                gm, site, act_inputs, base_w_names, base_weights, modules=modules
+            ),
         )
 
         if cache_key in group_cache:
@@ -1621,6 +1675,8 @@ def export_ponnx(
                     weight_names_used=list(base_w_names),
                 )
                 continue
+
+        lifted = _lift_site_to_egraph(gm, site, base_weights, modules=modules)
 
         base_graph = _export_subgraph_to_onnx(
             base_gm,
@@ -1657,7 +1713,25 @@ def export_ponnx(
                 )
                 if pareto:
                     candidate_meta[0]["cost_vec"] = [float(x) for x in pareto[0].cost_vec]
-                for c_idx, cand in enumerate(pareto[1:], start=1):
+                alt_candidates = list(pareto[1:])
+                if use_surrogate and len(alt_candidates) > 1:
+                    from markat.benchmark.profiler_attribution import CostVec as SurrogateCostVec
+
+                    alt_candidates = [
+                        cand
+                        for _, cand in sorted(
+                            enumerate(alt_candidates),
+                            key=lambda item: (
+                                float(
+                                    cost_surrogate.predict_delta(
+                                        SurrogateCostVec(*item[1].cost_vec)
+                                    )
+                                ),
+                                item[0],
+                            ),
+                        )
+                    ]
+                for c_idx, cand in enumerate(alt_candidates, start=1):
                     try:
                         cand_recipes: dict[str, WeightRecipe] = {}
                         cand_gm, cand_w_names, cand_act_ex, cand_w_ex = _materialize_candidate_fx(
@@ -1683,14 +1757,21 @@ def export_ponnx(
                         site_recipes.update(cand_recipes)
                         recipe_table.update(cand_recipes)
                         candidates_graphs.append(cand_graph)
-                        candidate_meta.append(
-                            {
-                                "is_baseline": False,
-                                "cost_vec": [float(x) for x in cand.cost_vec],
-                                "exact": bool(cand.exact),
-                                "expansions": int(cand.expansions),
-                            }
-                        )
+                        meta_entry: dict[str, Any] = {
+                            "is_baseline": False,
+                            "cost_vec": [float(x) for x in cand.cost_vec],
+                            "exact": bool(cand.exact),
+                            "expansions": int(cand.expansions),
+                        }
+                        if use_surrogate:
+                            from markat.benchmark.profiler_attribution import CostVec as SurrogateCostVec
+
+                            meta_entry["surrogate_delta"] = float(
+                                cost_surrogate.predict_delta(
+                                    SurrogateCostVec(*cand.cost_vec)
+                                )
+                            )
+                        candidate_meta.append(meta_entry)
                     except (ValueError, RuntimeError):
                         continue
 
@@ -1712,14 +1793,12 @@ def export_ponnx(
 
     # Assemble outer GraphProto with base initializers stored ONCE.
     outer_inputs: list[ValueInfoProto] = []
+    outer_outputs: list[ValueInfoProto] = []
     for node in gm.graph.nodes:
         if node.op == "placeholder":
             sh, dt = _node_shape_dtype(node)
             outer_inputs.append(_make_value_info(node.name, sh, dt))
-
-    outer_outputs: list[ValueInfoProto] = []
-    for node in gm.graph.nodes:
-        if node.op == "output":
+        elif node.op == "output":
             out_arg = node.args[0]
             out_list = list(out_arg) if isinstance(out_arg, (tuple, list)) else [out_arg]
             for item in out_list:
@@ -1799,6 +1878,19 @@ def export_ponnx(
     val_base_dir = ext_path_obj.parent if ext_path_obj is not None else (out_path_obj.parent if out_path_obj is not None else None)
     validation = validate_ponnx(model_proto, raise_on_error=True, base_dir=val_base_dir)
 
+    warm_start_priors: Any | None = None
+    if timing_cache is not None:
+        from markat.resolve.cache import HardwareFingerprint
+
+        hw_fp = (
+            fingerprint
+            if fingerprint is not None
+            else HardwareFingerprint.detect(ep_name=profile.name)
+        )
+        warm_start_priors = timing_cache.warm_start_priors(
+            model_proto, hw_fp, base_weights=base_weights
+        )
+
     report = ExportPonnXReport(
         ponnx_version=PONNX_VERSION,
         choice_site_count=choice_site_count,
@@ -1811,5 +1903,6 @@ def export_ponnx(
         external_data_path=ext_path_obj,
         ponnx_path=out_path_obj,
         validation_report=validation,
+        warm_start_priors=warm_start_priors,
     )
     return model_proto, report

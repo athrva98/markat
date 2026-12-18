@@ -114,6 +114,8 @@ def _has_external_data(proto: onnx.ModelProto) -> bool:
 
 def _session_source(artifact: Any) -> bytes | str:
     """Return the source handed to ``onnxruntime.InferenceSession``."""
+    if isinstance(artifact, (bytes, bytearray)):
+        return bytes(artifact)
     if isinstance(artifact, onnx.ModelProto):
         if _has_external_data(artifact):
             raise ValueError(
