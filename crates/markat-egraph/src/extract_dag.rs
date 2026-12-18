@@ -2482,17 +2482,6 @@ pub fn extract_pareto_k(
 
     let (pruned_island, kept_orig_indices, pruned_costs) =
         prune_dominated_enodes(island, node_costs);
-    if pruned_island.nodes.is_empty() {
-        if frontier.is_empty() {
-            frontier.push(ParetoCandidate {
-                selection: vec![None; island.num_classes],
-                cost_vec: crate::cost::CostVec::zero(),
-                exact: true,
-                expansions: 0,
-            });
-        }
-        return frontier;
-    }
 
     let pruned_nodes_of = pruned_island.nodes_of();
     let is_choice_class: Vec<bool> = pruned_nodes_of.iter().map(|ns| ns.len() >= 2).collect();
@@ -3035,6 +3024,93 @@ mod tests {
         let _ = canonical_dag_hash(&cyc_island, &[None], None);
         let _ = canonical_dag_hash(&cyc_island, &[Some(99)], None);
         let _ = canonical_dag_hash(&cyc_island, &[], None);
+
+        // Diamond DAG hits memoized state[c] == 2, and mixed add(mul(...), ...)
+        // hits the non-matching associative op branch.
+        let diamond = Island::new(
+            3,
+            vec![
+                node(0, 0.0, vec![]),
+                node(1, 0.0, vec![0, 0]),
+                node(2, 0.0, vec![1, 0]),
+            ],
+            vec![2],
+        );
+        let diamond_ops = vec![
+            ("const".to_string(), vec![Attr::Int(7)]),
+            ("mul".to_string(), vec![]),
+            ("add".to_string(), vec![]),
+        ];
+        let h_diamond =
+            canonical_dag_hash(&diamond, &[Some(0), Some(1), Some(2)], Some(&diamond_ops));
+        assert_ne!(h_diamond, 0);
+    }
+
+    #[test]
+    fn try_insert_pareto_candidate_and_diversification_dedup() {
+        use crate::cost::CostVec;
+
+        // Direct test of try_insert_pareto_candidate with pin_baseline=true:
+        // frontier[0] (baseline) is preserved even when cand dominates both frontier[0] and frontier[1],
+        // while dominated frontier[1] is removed.
+        let mut frontier = vec![
+            ParetoCandidate {
+                selection: vec![Some(0)],
+                cost_vec: CostVec::new(100.0, 100.0, 5.0, 1.0, 0.0),
+                exact: true,
+                expansions: 0,
+            },
+            ParetoCandidate {
+                selection: vec![Some(1)],
+                cost_vec: CostVec::new(50.0, 50.0, 3.0, 1.0, 0.0),
+                exact: true,
+                expansions: 1,
+            },
+        ];
+        let better = ParetoCandidate {
+            selection: vec![Some(2)],
+            cost_vec: CostVec::new(10.0, 10.0, 1.0, 0.0, 0.0),
+            exact: true,
+            expansions: 1,
+        };
+        assert!(try_insert_pareto_candidate(&mut frontier, better, true));
+        assert_eq!(frontier.len(), 2);
+        assert_eq!(frontier[0].selection, vec![Some(0)]);
+        assert_eq!(frontier[1].selection, vec![Some(2)]);
+
+        // Equal-cost alternatives force the diversification loop to run:
+        // n0="op_a" (baseline), n1="op_a" (isomorphic dup deduplicated in div loop),
+        // n2="op_b" (distinct alternative inserted in div loop).
+        let island = Island::new(
+            1,
+            vec![
+                node(0, 0.0, vec![]),
+                node(0, 0.0, vec![]),
+                node(0, 0.0, vec![]),
+            ],
+            vec![0],
+        );
+        let ops = vec![
+            ("op_a".to_string(), vec![]),
+            ("op_a".to_string(), vec![]),
+            ("op_b".to_string(), vec![]),
+        ];
+        let costs = vec![
+            CostVec::new(10.0, 10.0, 1.0, 0.0, 0.0),
+            CostVec::new(10.0, 10.0, 1.0, 0.0, 0.0),
+            CostVec::new(10.0, 10.0, 1.0, 0.0, 0.0),
+        ];
+        let div_frontier = extract_pareto_k_with_baseline(
+            &island,
+            &costs,
+            3,
+            MAX_EXACT_EXPANSIONS,
+            Some(&[Some(0)]),
+            Some(&ops),
+        );
+        assert_eq!(div_frontier.len(), 2);
+        assert_eq!(div_frontier[0].selection, vec![Some(0)]);
+        assert_eq!(div_frontier[1].selection, vec![Some(2)]);
     }
 
     #[test]
