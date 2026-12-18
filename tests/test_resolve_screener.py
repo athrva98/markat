@@ -157,6 +157,7 @@ class _GraphAwareFakeOracle:
 
 def test_extract_multi_io_and_selective_recipe_materialization() -> None:
     model, base_weights = _make_multi_io_ponnx_with_recipes()
+    model.ir_version = 14
     extracted = extract_choice_group_candidates(model, base_weights)
 
     assert list(extracted.keys()) == ["grp_block"]
@@ -165,6 +166,7 @@ def test_extract_multi_io_and_selective_recipe_materialization() -> None:
 
     for cand_model in cands:
         onnx.checker.check_model(cand_model)
+        assert 0 < cand_model.ir_version <= 10
         assert all(imp.domain != PONNX_DOMAIN for imp in cand_model.opset_import)
         assert [vi.name for vi in cand_model.graph.input] == ["a", "b"]
         assert [vi.name for vi in cand_model.graph.output] == ["y0", "y1"]

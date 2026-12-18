@@ -422,10 +422,10 @@ def extract_choice_group_candidates(
                 cand_graph.initializer.append(w_proto)
                 existing_init_names.add(w_name)
 
-            kwargs: dict[str, Any] = {"opset_imports": opsets}
-            if ponnx_model.ir_version > 0:
-                kwargs["ir_version"] = ponnx_model.ir_version
-            group_models.append(helper.make_model(cand_graph, **kwargs))
+            ir_ver = ponnx_model.ir_version if 0 < ponnx_model.ir_version <= 10 else 10
+            group_models.append(
+                helper.make_model(cand_graph, opset_imports=opsets, ir_version=ir_ver)
+            )
 
         extracted[group_id] = group_models
 
