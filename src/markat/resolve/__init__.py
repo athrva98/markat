@@ -1,8 +1,25 @@
 # Copyright 2026 Athrva Pandhare
 # SPDX-License-Identifier: Apache-2.0
 
-"""Stage-1 and Stage-2 polymorphic ONNX choice-group resolution."""
+"""Stage-1, Stage-2, timing cache, and CLI resolution pipeline for ``.ponnx``."""
 
+from markat.resolve.cache import (
+    CachedRuntimeOracle,
+    HardwareFingerprint,
+    TimingCache,
+    TimingCacheKey,
+    WarmStartPriors,
+    canonical_ep_name,
+    canonical_model_hash,
+    extract_input_shapes,
+    extract_op_signature,
+)
+from markat.resolve.pipeline import (
+    ResolvePipelineResult,
+    replay_lock,
+    resolve_ponnx,
+    synthesize_ponnx_input_feed,
+)
 from markat.resolve.screener import (
     Stage1ScreeningResult,
     extract_choice_group_candidates,
@@ -14,9 +31,22 @@ from markat.resolve.stage2 import (
 )
 
 __all__ = [
+    "CachedRuntimeOracle",
+    "HardwareFingerprint",
+    "ResolvePipelineResult",
     "Stage1ScreeningResult",
     "Stage2ResolutionResult",
+    "TimingCache",
+    "TimingCacheKey",
+    "WarmStartPriors",
+    "canonical_ep_name",
+    "canonical_model_hash",
     "extract_choice_group_candidates",
+    "extract_input_shapes",
+    "extract_op_signature",
+    "replay_lock",
+    "resolve_ponnx",
     "resolve_whole_graph",
     "screen_choice_groups",
+    "synthesize_ponnx_input_feed",
 ]

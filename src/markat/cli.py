@@ -25,6 +25,7 @@ from markat.config import QuantizationConfig, SimplificationConfig
 from markat.diagnostics.bisect import bisect_regression
 from markat.exporter.onnx_export import export_hoisted_bundle
 from markat.report import FidelityMetrics
+from markat.resolve import replay_lock, resolve_ponnx
 from markat.robotics.loop_hoister import hoist_loop_invariant_conditioning
 from markat.simplifier import simplify
 
@@ -445,18 +446,94 @@ def run_benchmark(onnx_path: str, warmup: int, iters: int) -> None:
     console.print(table)
 
 
+def run_resolve(
+    ponnx_path: str,
+    *,
+    backend: str = "cpu",
+    budget: int = 20,
+    output_path: str | None = None,
+    lock_path: str | None = None,
+    cache_dir: str | None = None,
+    replay_lock_path: str | None = None,
+) -> None:
+    """Resolve a ``.ponnx`` model to ``.onnx`` + ``.ponnx.lock.json`` or replay a lockfile."""
+    console = Console()
+    src_path = Path(ponnx_path)
+    if not src_path.is_file():
+        raise ValueError(f"PONNX artifact not found: {ponnx_path}")
+
+    if output_path is not None:
+        resolved_out = Path(output_path)
+    elif src_path.suffix != ".onnx":
+        resolved_out = src_path.with_suffix(".onnx")
+    else:
+        resolved_out = src_path.with_name(f"{src_path.stem}.resolved.onnx")
+
+    if replay_lock_path is not None:
+        lock_file = Path(replay_lock_path)
+        if not lock_file.is_file():
+            raise ValueError(f"Lockfile not found: {replay_lock_path}")
+        _, report = replay_lock(
+            src_path,
+            lock_file,
+            output_path=resolved_out,
+        )
+        table = Table(title="Markat PONNX Lockfile Replay")
+        table.add_column("Field", style="cyan")
+        table.add_column("Value", style="green")
+        table.add_row("Input", str(src_path))
+        table.add_row("Lockfile", str(lock_file))
+        table.add_row("Output", str(resolved_out))
+        table.add_row("Resolved Groups", str(len(report.resolved_groups)))
+        table.add_row("Evaluated Recipes", str(len(report.evaluated_recipes)))
+        table.add_row("Pruned Initializers", str(len(report.pruned_initializers)))
+        console.print(table)
+        return
+
+    if budget < 1:
+        raise ValueError(f"--budget must be >= 1, got {budget}")
+
+    resolved_lock = (
+        Path(lock_path)
+        if lock_path is not None
+        else resolved_out.with_suffix(".ponnx.lock.json")
+    )
+    result = resolve_ponnx(
+        src_path,
+        backend=backend,
+        budget=budget,
+        cache_dir=cache_dir,
+        output_path=resolved_out,
+        lock_path=resolved_lock,
+    )
+    table = Table(title="Markat PONNX Resolution")
+    table.add_column("Field", style="cyan")
+    table.add_column("Value", style="green")
+    table.add_row("Backend", result.fingerprint.ep_name)
+    table.add_row("Output", str(resolved_out))
+    table.add_row("Lockfile", str(resolved_lock))
+    table.add_row(
+        "Winning Latency (p50)",
+        f"{result.stage2_result.winning_stats.p50_ms:.3f} ms",
+    )
+    table.add_row("Evaluations Used", str(result.stage2_result.evaluations_used))
+    table.add_row("Cache Hits / Misses", f"{result.cache_hits} / {result.cache_misses}")
+    table.add_row("Fingerprint", result.fingerprint.fingerprint_id()[:16])
+    console.print(table)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Markat v0.2: Robotics/AV PyTorch-to-ONNX/QDQ Simplifier")
     parser.add_argument(
         "command",
         nargs="?",
-        choices=("bisect", "benchmark"),
+        choices=("bisect", "benchmark", "resolve"),
         help="Optional subcommand",
     )
     parser.add_argument(
         "model_path",
         nargs="?",
-        help="Torch-saved nn.Module checkpoint for bisect, or .onnx artifact for benchmark",
+        help="Model path (.pt for bisect, .onnx for benchmark, .ponnx for resolve)",
     )
     parser.add_argument("--demo", action="store_true", help="Run Transformer simplification benchmark")
     parser.add_argument("--demo-robotics", action="store_true", help="Run 4-camera DiT Robotics policy + ONNX bundle benchmark")
@@ -488,6 +565,40 @@ def main() -> None:
         default=50,
         help="Timed iterations in a benchmark",
     )
+    parser.add_argument(
+        "--backend",
+        default="cpu",
+        help="Target execution provider for resolve (e.g. cpu, cuda, trt, qnn, openvino)",
+    )
+    parser.add_argument(
+        "--budget",
+        type=int,
+        default=20,
+        help="Maximum Stage-2 whole-graph evaluations for resolve",
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        dest="output_path",
+        default=None,
+        help="Output .onnx path for resolve",
+    )
+    parser.add_argument(
+        "--lock",
+        dest="lock_path",
+        default=None,
+        help="Output .ponnx.lock.json path for resolve",
+    )
+    parser.add_argument(
+        "--cache-dir",
+        default=None,
+        help="Persistent hardware timing cache directory for resolve",
+    )
+    parser.add_argument(
+        "--replay-lock",
+        default=None,
+        help="Replay a .ponnx.lock.json file deterministically without hardware benchmarking",
+    )
     args = parser.parse_args()
 
     if args.command == "bisect":
@@ -513,6 +624,21 @@ def main() -> None:
         try:
             run_benchmark(args.model_path, args.warmup, args.iters)
         except (ValueError, FileNotFoundError) as exc:
+            parser.error(str(exc))
+    elif args.command == "resolve":
+        if not args.model_path:
+            parser.error("resolve requires a .ponnx model path")
+        try:
+            run_resolve(
+                args.model_path,
+                backend=args.backend,
+                budget=args.budget,
+                output_path=args.output_path,
+                lock_path=args.lock_path,
+                cache_dir=args.cache_dir,
+                replay_lock_path=args.replay_lock,
+            )
+        except (ValueError, FileNotFoundError, KeyError) as exc:
             parser.error(str(exc))
     elif args.demo_robotics:
         run_robotics_demo(num_steps=args.steps)
