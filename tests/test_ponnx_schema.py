@@ -29,7 +29,9 @@ from markat.ponnx import (
     make_choice_site_node,
     read_weight_recipes,
     validate_ponnx,
+    verify_ponnx,
 )
+from markat.ponnx.verifier import _collect_choice_sites, _compute_structural_hash
 
 
 def _make_candidate_graph(
@@ -542,3 +544,190 @@ def test_nested_subgraph_attributes_and_direct_table_validation() -> None:
     )
     rep = validate_ponnx(model)
     assert rep.valid is True
+
+
+def test_verifier_subgraph_collection_hash_props_and_tied_sites() -> None:
+    cand_a = _make_candidate_graph("a", "Relu")
+    cand_b = _make_candidate_graph("b", "Sigmoid")
+    sub_site_1 = make_choice_site_node(
+        site_id="sub_s1",
+        choice_group_id="sub_grp",
+        candidates=[cand_a, cand_b],
+        candidate_meta=[{}, {}],
+        inputs=["sx"],
+        outputs=["sy"],
+    )
+    sub_site_2 = make_choice_site_node(
+        site_id="sub_s2",
+        choice_group_id="sub_grp",
+        candidates=[cand_a, cand_b],
+        candidate_meta=[{}, {}],
+        inputs=["sx"],
+        outputs=["sy"],
+    )
+    sub_g1 = helper.make_graph(
+        [sub_site_1],
+        "sub_g1",
+        [helper.make_tensor_value_info("sx", TensorProto.FLOAT, [1, 4])],
+        [helper.make_tensor_value_info("sy", TensorProto.FLOAT, [1, 4])],
+    )
+    sub_g2 = helper.make_graph(
+        [sub_site_2],
+        "sub_g2",
+        [helper.make_tensor_value_info("sx", TensorProto.FLOAT, [1, 4])],
+        [helper.make_tensor_value_info("sy", TensorProto.FLOAT, [1, 4])],
+    )
+    holder = helper.make_node(
+        "CustomHolder",
+        ["x"],
+        ["y"],
+        name="holder",
+        then_branch=sub_g1,
+        subgraphs=[sub_g2],
+    )
+    sub_model = helper.make_model(
+        helper.make_graph(
+            [holder],
+            "sub_holder",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+        ),
+        opset_imports=[
+            helper.make_opsetid("", 17),
+            helper.make_opsetid(PONNX_DOMAIN, PONNX_OPSET_VERSION),
+        ],
+        ir_version=10,
+    )
+    prop = sub_model.metadata_props.add()
+    prop.key = "custom_meta"
+    prop.value = "v1"
+
+    sites: list[dict[str, object]] = []
+    _collect_choice_sites(sub_model.graph, sites)
+    assert {s["site_id"] for s in sites} == {"sub_s1", "sub_s2"}
+    digest = _compute_structural_hash(sub_model)
+    assert len(digest) == 64
+
+    # End-to-end verify_ponnx on a model with two tied ChoiceSites sharing choice_group_id.
+    site_0 = make_choice_site_node(
+        site_id="tied_0",
+        choice_group_id="tied_grp",
+        candidates=[cand_a, cand_a],
+        candidate_meta=[{}, {}],
+        inputs=["x"],
+        outputs=["mid"],
+    )
+    site_1 = make_choice_site_node(
+        site_id="tied_1",
+        choice_group_id="tied_grp",
+        candidates=[cand_a, cand_a],
+        candidate_meta=[{}, {}],
+        inputs=["mid"],
+        outputs=["y"],
+    )
+    tied_model = helper.make_model(
+        helper.make_graph(
+            [site_0, site_1],
+            "tied_verify",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+        ),
+        opset_imports=[
+            helper.make_opsetid("", 17),
+            helper.make_opsetid(PONNX_DOMAIN, PONNX_OPSET_VERSION),
+        ],
+        ir_version=10,
+    )
+    tied_report = verify_ponnx(tied_model)
+    assert tied_report.passed is True
+    assert len(tied_report.branch_results) == 2
+
+
+def test_verifier_uint8_initializer_input_and_invalid_determinism_str() -> None:
+    x_c = helper.make_tensor_value_info("x", TensorProto.UINT8, [1, 4])
+    y_c = helper.make_tensor_value_info("y", TensorProto.UINT8, [1, 4])
+    cand0 = helper.make_graph(
+        [helper.make_node("Add", ["x", "used_init_in"], ["y"], name="add0")],
+        "add0",
+        [x_c],
+        [y_c],
+    )
+    cand1 = helper.make_graph(
+        [helper.make_node("Add", ["x", "used_init_in"], ["y"], name="add1")],
+        "add1",
+        [x_c],
+        [y_c],
+    )
+    site = make_choice_site_node(
+        site_id="u8_site",
+        choice_group_id="u8_grp",
+        candidates=[cand0, cand1],
+        candidate_meta=[{}, {}],
+        inputs=["x"],
+        outputs=["y"],
+    )
+    x_vi = helper.make_tensor_value_info("x", TensorProto.UINT8, [1, 4])
+    init_vi = helper.make_tensor_value_info("used_init_in", TensorProto.UINT8, [4])
+    init_t = numpy_helper.from_array(np.ones((4,), dtype=np.uint8), name="used_init_in")
+    y_vi = helper.make_tensor_value_info("y", TensorProto.UINT8, [1, 4])
+    model = helper.make_model(
+        helper.make_graph([site], "u8_verify", [x_vi, init_vi], [y_vi], initializer=[init_t]),
+        opset_imports=[
+            helper.make_opsetid("", 17),
+            helper.make_opsetid(PONNX_DOMAIN, PONNX_OPSET_VERSION),
+        ],
+        ir_version=10,
+    )
+
+    ok_report = verify_ponnx(model)
+    assert ok_report.passed is True
+
+    bad_det_report = verify_ponnx(model, check_determinism_against="not-a-64-char-hex-hash")
+    assert bad_det_report.schema_valid is True
+    assert bad_det_report.passed is False
+    assert all(b.passed for b in bad_det_report.branch_results)
+
+
+def test_verifier_branch_ort_execution_failure() -> None:
+    cand_ok = _make_candidate_graph("ok", "Relu")
+
+    idx_init = numpy_helper.from_array(np.array([99, 0, 0, 0], dtype=np.int64), name="bad_idx")
+    gather_node = helper.make_node("Gather", inputs=["x", "bad_idx"], outputs=["y"], axis=1, name="bad_gather")
+    cand_ort_fail = helper.make_graph(
+        [gather_node],
+        "ort_fail",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+        initializer=[idx_init],
+    )
+
+    site = make_choice_site_node(
+        site_id="s_fail",
+        choice_group_id="g_fail",
+        candidates=[cand_ok, cand_ort_fail],
+        candidate_meta=[{}, {}],
+        inputs=["x"],
+        outputs=["y"],
+    )
+    model = helper.make_model(
+        helper.make_graph(
+            [site],
+            "ort_fail_m",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+        ),
+        opset_imports=[
+            helper.make_opsetid("", 17),
+            helper.make_opsetid(PONNX_DOMAIN, PONNX_OPSET_VERSION),
+        ],
+        ir_version=10,
+    )
+
+    report = verify_ponnx(model)
+    assert report.schema_valid is True
+    assert report.passed is False
+    assert len(report.branch_results) == 2
+    assert report.branch_results[0].passed is True
+    assert report.branch_results[1].valid_onnx is True
+    assert report.branch_results[1].passed is False
+    assert "ORT execution failed:" in report.branch_results[1].reason
