@@ -65,7 +65,7 @@ The repository merge policy in [AGENTS.md](AGENTS.md) describes the exact condit
 
 ## GPU proof (manual gate evidence)
 
-No GPU gate runs automatically in CI. If your PR touches a GPU-affecting path (e-graph, quantization, loop hoister, exporter, structure, calibration, simplifier, the gate or parser scripts, or `ci.yml`), run the real-model gate on your own GPU machine and paste the proof into the PR body:
+No GPU gate runs automatically in CI. If your PR touches a GPU-affecting path (e-graph, quantization, loop hoister, exporter, structure, calibration, simplifier, the gate or parser scripts, or `ci.yml`), run the real-model gate on your own GPU machine (or on a remote Colab GPU via `google-colab-cli` / `colab` when no local GPU is attached) and paste the proof into the PR body:
 
 ```shell
 python scripts/real_model_gate.py --model lerobot/smolvla_base --strict --proof-out proof.txt
