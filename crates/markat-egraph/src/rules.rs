@@ -111,6 +111,26 @@ pub const HORIZONTAL_FUSION_RULE_NAMES: [&str; 6] = [
     "horizontal_conv2d_bias_fuse",
 ];
 
+/// Opt-in Tier-2 idiom recognition, attention specialization, and structured weight rules (MKT-1805).
+pub const IDIOM_STRUCTURED_RULE_NAMES: [&str; 16] = [
+    "decomposed_attn_to_sdpa",
+    "sdpa_to_decomposed_attn",
+    "decomposed_attn_masked_to_sdpa",
+    "sdpa_masked_to_decomposed_attn",
+    "decomposed_rms_to_rms_norm",
+    "rms_norm_to_decomposed_rms",
+    "decomposed_rope_to_rope",
+    "rope_to_decomposed_rope",
+    "sinusoidal_pe_loop_to_batched_sin",
+    "batched_sin_to_sinusoidal_pe_loop",
+    "sdpa_to_block_sparse_attn",
+    "block_sparse_attn_to_sdpa",
+    "linear_to_svd",
+    "svd_to_linear",
+    "linear_block_diag_to_block_linear",
+    "block_linear_to_linear_block_diag",
+];
+
 /// Equational QuaRot conjugation rule names (MKT-1387).
 pub const QUAROT_RULE_NAMES: [&str; 6] = [
     "ortho_mul_cancel",
@@ -400,6 +420,77 @@ pub fn pattern_for(name: &str) -> Option<Pattern> {
         ),
         "film_linear_bias_offset_fold" | "film_affine_fold" => Pattern::op("add", vec![x, y]),
         "trailing_scale_conv_fold" | "trailing_scale_linear_fold" => Pattern::op("mul", vec![x, y]),
+        "decomposed_attn_to_sdpa" => Pattern::op(
+            "decomposed_attn",
+            vec![Pattern::var("q"), Pattern::var("k"), Pattern::var("v")],
+        ),
+        "sdpa_to_decomposed_attn" => Pattern::op(
+            "sdpa",
+            vec![Pattern::var("q"), Pattern::var("k"), Pattern::var("v")],
+        ),
+        "decomposed_attn_masked_to_sdpa" => Pattern::op(
+            "decomposed_attn",
+            vec![
+                Pattern::var("q"),
+                Pattern::var("k"),
+                Pattern::var("v"),
+                Pattern::var("m"),
+            ],
+        ),
+        "sdpa_masked_to_decomposed_attn" => Pattern::op(
+            "sdpa",
+            vec![
+                Pattern::var("q"),
+                Pattern::var("k"),
+                Pattern::var("v"),
+                Pattern::var("m"),
+            ],
+        ),
+        "decomposed_rms_to_rms_norm" => Pattern::op("decomposed_rms", vec![x, w]),
+        "rms_norm_to_decomposed_rms" => Pattern::op("rms_norm", vec![x, w]),
+        "decomposed_rope_to_rope" => Pattern::op(
+            "decomposed_rope",
+            vec![x, Pattern::var("cos"), Pattern::var("sin")],
+        ),
+        "rope_to_decomposed_rope" => {
+            Pattern::op("rope", vec![x, Pattern::var("cos"), Pattern::var("sin")])
+        }
+        "sinusoidal_pe_loop_to_batched_sin" => Pattern::op(
+            "sinusoidal_pe_loop",
+            vec![Pattern::var("pos"), Pattern::var("inv")],
+        ),
+        "batched_sin_to_sinusoidal_pe_loop" => Pattern::op(
+            "batched_sin",
+            vec![Pattern::var("pos"), Pattern::var("inv")],
+        ),
+        "sdpa_to_block_sparse_attn" => Pattern::op(
+            "sdpa",
+            vec![
+                Pattern::var("q"),
+                Pattern::var("k"),
+                Pattern::var("v"),
+                Pattern::var("m"),
+            ],
+        ),
+        "block_sparse_attn_to_sdpa" => Pattern::op(
+            "block_sparse_attn",
+            vec![
+                Pattern::var("q"),
+                Pattern::var("k"),
+                Pattern::var("v"),
+                Pattern::var("m"),
+            ],
+        ),
+        "linear_to_svd" => Pattern::op("linear", vec![x, w]),
+        "svd_to_linear" => Pattern::op(
+            "linear",
+            vec![
+                Pattern::op("linear", vec![x, Pattern::op("w_svd_v", vec![w])]),
+                Pattern::op("w_svd_u", vec![Pattern::var("w2")]),
+            ],
+        ),
+        "linear_block_diag_to_block_linear" => Pattern::op("linear", vec![x, w]),
+        "block_linear_to_linear_block_diag" => Pattern::op("block_diag_linear", vec![x, w]),
         _ => return None,
     };
     Some(pattern)
@@ -2612,6 +2703,50 @@ fn matmul_layout_assoc(
 
 /// Apply a rule to a match, returning the equivalent class when the rule fires.
 pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Option<usize> {
+    match name {
+        "decomposed_attn_to_sdpa" => {
+            return apply_idiom_attn_swap(eg, cid, subst, "decomposed_attn", "sdpa", false);
+        }
+        "sdpa_to_decomposed_attn" => {
+            return apply_idiom_attn_swap(eg, cid, subst, "sdpa", "decomposed_attn", false);
+        }
+        "decomposed_attn_masked_to_sdpa" => {
+            return apply_idiom_attn_swap(eg, cid, subst, "decomposed_attn", "sdpa", true);
+        }
+        "sdpa_masked_to_decomposed_attn" => {
+            return apply_idiom_attn_swap(eg, cid, subst, "sdpa", "decomposed_attn", true);
+        }
+        "decomposed_rms_to_rms_norm" => {
+            return apply_idiom_rms_swap(eg, cid, subst, "decomposed_rms", "rms_norm");
+        }
+        "rms_norm_to_decomposed_rms" => {
+            return apply_idiom_rms_swap(eg, cid, subst, "rms_norm", "decomposed_rms");
+        }
+        "decomposed_rope_to_rope" => {
+            return apply_idiom_rope_swap(eg, cid, subst, "decomposed_rope", "rope");
+        }
+        "rope_to_decomposed_rope" => {
+            return apply_idiom_rope_swap(eg, cid, subst, "rope", "decomposed_rope");
+        }
+        "sinusoidal_pe_loop_to_batched_sin" => {
+            return apply_idiom_sin_swap(eg, cid, subst, "sinusoidal_pe_loop", "batched_sin");
+        }
+        "batched_sin_to_sinusoidal_pe_loop" => {
+            return apply_idiom_sin_swap(eg, cid, subst, "batched_sin", "sinusoidal_pe_loop");
+        }
+        "sdpa_to_block_sparse_attn" => return apply_sdpa_to_block_sparse_attn(eg, cid, subst),
+        "block_sparse_attn_to_sdpa" => return apply_block_sparse_attn_to_sdpa(eg, cid, subst),
+        "linear_to_svd" => return apply_linear_to_svd(eg, cid, subst),
+        "svd_to_linear" => return apply_svd_to_linear(eg, cid, subst),
+        "linear_block_diag_to_block_linear" => {
+            return apply_linear_block_diag_to_block_linear(eg, cid, subst);
+        }
+        "block_linear_to_linear_block_diag" => {
+            return apply_block_linear_to_linear_block_diag(eg, cid, subst);
+        }
+        _ => {}
+    }
+
     let x = subst_get(subst, "x")?;
     let y = subst_get(subst, "y");
     let z = subst_get(subst, "z");
@@ -4307,6 +4442,422 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
     }
 }
 
+fn non_complex_classes(eg: &mut EGraph, cids: &[usize]) -> bool {
+    cids.iter().all(|&c| !is_complex_meta(&meta(eg, c)))
+}
+
+fn find_matching_node(eg: &mut EGraph, cid: usize, op: &str, args: &[usize]) -> Option<ENode> {
+    nodes_of(eg, cid).into_iter().find(|node| {
+        node.op == op
+            && node.args.len() == args.len()
+            && node
+                .args
+                .iter()
+                .zip(args.iter())
+                .all(|(a, b)| eg.find(*a) == *b)
+    })
+}
+
+fn attn_shapes_ok(eg: &mut EGraph, q: usize, k: usize, v: usize) -> bool {
+    let (sq, sk, sv) = (concrete(eg, q), concrete(eg, k), concrete(eg, v));
+    if let (Some(sq), Some(sk), Some(sv)) = (sq, sk, sv) {
+        if sq.len() < 3 || sk.len() != sq.len() || sv.len() != sq.len() {
+            return false;
+        }
+        let d_idx = sq.len() - 1;
+        let s_idx = sq.len() - 2;
+        if sq[d_idx] != sk[d_idx] || sk[s_idx] != sv[s_idx] {
+            return false;
+        }
+    }
+    true
+}
+
+fn apply_idiom_attn_swap(
+    eg: &mut EGraph,
+    cid: usize,
+    subst: &Subst,
+    src_op: &str,
+    dst_op: &str,
+    masked: bool,
+) -> Option<usize> {
+    let q = eg.find(subst_get(subst, "q")?);
+    let k = eg.find(subst_get(subst, "k")?);
+    let v = eg.find(subst_get(subst, "v")?);
+    let mut args = vec![q, k, v];
+    if masked {
+        args.push(eg.find(subst_get(subst, "m")?));
+    }
+    let cid_meta = meta(eg, cid);
+    if is_complex_meta(&cid_meta) || !non_complex_classes(eg, &args) {
+        return None;
+    }
+    if !attn_shapes_ok(eg, q, k, v) {
+        return None;
+    }
+    let node = find_matching_node(eg, cid, src_op, &args)?;
+    Some(add_node_attrs(eg, dst_op, args, node.attrs, cid_meta))
+}
+
+fn apply_idiom_rms_swap(
+    eg: &mut EGraph,
+    cid: usize,
+    subst: &Subst,
+    src_op: &str,
+    dst_op: &str,
+) -> Option<usize> {
+    let x = eg.find(subst_get(subst, "x")?);
+    let w = eg.find(subst_get(subst, "w")?);
+    let args = vec![x, w];
+    let cid_meta = meta(eg, cid);
+    if is_complex_meta(&cid_meta) || !non_complex_classes(eg, &args) {
+        return None;
+    }
+    if let (Some(sx), Some(sw)) = (concrete(eg, x), concrete(eg, w)) {
+        if sx.is_empty() || sw.len() != 1 || (sw[0] != sx[sx.len() - 1] && sw[0] != 1) {
+            return None;
+        }
+    }
+    let node = find_matching_node(eg, cid, src_op, &args)?;
+    Some(add_node_attrs(eg, dst_op, args, node.attrs, cid_meta))
+}
+
+fn apply_idiom_rope_swap(
+    eg: &mut EGraph,
+    cid: usize,
+    subst: &Subst,
+    src_op: &str,
+    dst_op: &str,
+) -> Option<usize> {
+    let x = eg.find(subst_get(subst, "x")?);
+    let cos = eg.find(subst_get(subst, "cos")?);
+    let sin = eg.find(subst_get(subst, "sin")?);
+    let args = vec![x, cos, sin];
+    let cid_meta = meta(eg, cid);
+    if is_complex_meta(&cid_meta) || !non_complex_classes(eg, &args) {
+        return None;
+    }
+    if let (Some(sx), Some(scos), Some(ssin)) =
+        (concrete(eg, x), concrete(eg, cos), concrete(eg, sin))
+    {
+        if sx.len() < 2 || scos != ssin || scos.len() > sx.len() {
+            return None;
+        }
+    }
+    let node = find_matching_node(eg, cid, src_op, &args)?;
+    Some(add_node_attrs(eg, dst_op, args, node.attrs, cid_meta))
+}
+
+fn apply_idiom_sin_swap(
+    eg: &mut EGraph,
+    cid: usize,
+    subst: &Subst,
+    src_op: &str,
+    dst_op: &str,
+) -> Option<usize> {
+    let pos = eg.find(subst_get(subst, "pos")?);
+    let inv = eg.find(subst_get(subst, "inv")?);
+    let args = vec![pos, inv];
+    let cid_meta = meta(eg, cid);
+    if is_complex_meta(&cid_meta) || !non_complex_classes(eg, &args) {
+        return None;
+    }
+    if let (Some(spos), Some(sinv)) = (concrete(eg, pos), concrete(eg, inv)) {
+        if spos.is_empty() || sinv.is_empty() {
+            return None;
+        }
+    }
+    let node = find_matching_node(eg, cid, src_op, &args)?;
+    Some(add_node_attrs(eg, dst_op, args, node.attrs, cid_meta))
+}
+
+fn attr_is_zero_or_false(attr: &Attr) -> bool {
+    match attr {
+        Attr::Int(v) => *v == 0,
+        Attr::Float(bits) => f64::from_bits(*bits) == 0.0,
+        _ => false,
+    }
+}
+
+fn extract_block_sparse_meta(
+    eg: &mut EGraph,
+    sdpa: &ENode,
+    mask_cid: usize,
+) -> Option<(i64, i64, f64, Option<f64>)> {
+    if let Some(bm) = nodes_of(eg, mask_cid)
+        .into_iter()
+        .find(|n| n.op == "block_mask" && n.attrs.len() >= 3)
+    {
+        let bq = bm.attrs[0].as_int()?;
+        let bkv = bm.attrs[1].as_int()?;
+        let sparsity = bm.attrs[2].as_float()?;
+        let err = bm.attrs.get(3).and_then(|a| a.as_float());
+        return Some((bq, bkv, sparsity, err));
+    }
+    if sdpa.attrs.len() >= 6 {
+        let bq = sdpa.attrs[3].as_int()?;
+        let bkv = sdpa.attrs[4].as_int()?;
+        let sparsity = sdpa.attrs[5].as_float()?;
+        let err = sdpa.attrs.get(6).and_then(|a| a.as_float());
+        return Some((bq, bkv, sparsity, err));
+    }
+    None
+}
+
+fn join_error_bound(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    match (a, b) {
+        (Some(x), Some(y)) if x.is_nan() || y.is_nan() => Some(f64::NAN),
+        (Some(x), Some(y)) => Some(x.max(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
+fn apply_sdpa_to_block_sparse_attn(eg: &mut EGraph, cid: usize, subst: &Subst) -> Option<usize> {
+    let q = eg.find(subst_get(subst, "q")?);
+    let k = eg.find(subst_get(subst, "k")?);
+    let v = eg.find(subst_get(subst, "v")?);
+    let mask = eg.find(subst_get(subst, "m")?);
+    let args = vec![q, k, v, mask];
+    let mut cid_meta = meta(eg, cid);
+    if is_complex_meta(&cid_meta) || !non_complex_classes(eg, &[q, k, v]) {
+        return None;
+    }
+    if !attn_shapes_ok(eg, q, k, v) {
+        return None;
+    }
+    let sdpa = find_matching_node(eg, cid, "sdpa", &args)?;
+    if let Some(dropout) = sdpa.attrs.first() {
+        if !attr_is_zero_or_false(dropout) {
+            return None;
+        }
+    }
+    if let Some(is_causal) = sdpa.attrs.get(1) {
+        if !attr_is_zero_or_false(is_causal) {
+            return None;
+        }
+    }
+    let (bq, bkv, sparsity, explicit_err) = extract_block_sparse_meta(eg, &sdpa, mask)?;
+    if bq <= 0 || bkv <= 0 || !sparsity.is_finite() || sparsity <= 0.0 || sparsity > 1.0 {
+        return None;
+    }
+    if let Some(err) = explicit_err {
+        if !err.is_finite() || err < 0.0 {
+            return None;
+        }
+    }
+    if let (Some(sq), Some(sk)) = (concrete(eg, q), concrete(eg, k)) {
+        if sq[sq.len() - 2] < bq || sk[sk.len() - 2] < bkv {
+            return None;
+        }
+    }
+    let mask_err = meta(eg, mask).error_bound;
+    let combined_err = match (explicit_err, mask_err, cid_meta.error_bound) {
+        (Some(e), _, cur) => join_error_bound(cur, Some(e)),
+        (None, Some(me), cur) => join_error_bound(cur, Some(me)),
+        (None, None, Some(ce)) => Some(ce),
+        (None, None, None) => Some(0.0),
+    };
+    cid_meta.error_bound = combined_err;
+    let out_err = combined_err.unwrap_or(0.0);
+    let mut out_attrs = vec![
+        Attr::Int(bq),
+        Attr::Int(bkv),
+        Attr::float(sparsity),
+        Attr::float(out_err),
+    ];
+    if let Some(scale) = sdpa.attrs.get(2) {
+        out_attrs.push(scale.clone());
+    }
+    Some(add_node_attrs(
+        eg,
+        "block_sparse_attn",
+        args,
+        out_attrs,
+        cid_meta,
+    ))
+}
+
+fn apply_block_sparse_attn_to_sdpa(eg: &mut EGraph, cid: usize, subst: &Subst) -> Option<usize> {
+    let q = eg.find(subst_get(subst, "q")?);
+    let k = eg.find(subst_get(subst, "k")?);
+    let v = eg.find(subst_get(subst, "v")?);
+    let mask = eg.find(subst_get(subst, "m")?);
+    let args = vec![q, k, v, mask];
+    let cid_meta = meta(eg, cid);
+    if is_complex_meta(&cid_meta) || !non_complex_classes(eg, &[q, k, v]) {
+        return None;
+    }
+    let bs = find_matching_node(eg, cid, "block_sparse_attn", &args)?;
+    let sdpa_attrs = match bs.attrs.get(4) {
+        Some(scale) => vec![Attr::float(0.0), Attr::Int(0), scale.clone()],
+        None => Vec::new(),
+    };
+    Some(add_node_attrs(eg, "sdpa", args, sdpa_attrs, cid_meta))
+}
+
+fn extract_svd_spec(eg: &EGraph, linear: &ENode, w: usize) -> Option<(i64, f64)> {
+    if linear.attrs.len() >= 2 {
+        let rank = linear.attrs[0].as_int()?;
+        let err = linear.attrs[1]
+            .as_float()
+            .or_else(|| linear.attrs[1].as_int().map(|v| v as f64))?;
+        return Some((rank, err));
+    }
+    for node in nodes_of(eg, w) {
+        if node.op == "w_ref" && node.attrs.len() >= 2 {
+            if let (Some(rank), Some(err)) = (
+                node.attrs[0].as_int(),
+                node.attrs[1]
+                    .as_float()
+                    .or_else(|| node.attrs[1].as_int().map(|v| v as f64)),
+            ) {
+                return Some((rank, err));
+            }
+        }
+    }
+    None
+}
+
+fn apply_linear_to_svd(eg: &mut EGraph, cid: usize, subst: &Subst) -> Option<usize> {
+    let x = eg.find(subst_get(subst, "x")?);
+    let w = eg.find(subst_get(subst, "w")?);
+    let mut cid_meta = meta(eg, cid);
+    if is_complex_meta(&cid_meta) || !non_complex_classes(eg, &[x, w]) {
+        return None;
+    }
+    let linear = find_matching_node(eg, cid, "linear", &[x, w])?;
+    let (rank, err) = extract_svd_spec(eg, &linear, w)?;
+    if rank <= 0 || !err.is_finite() || err < 0.0 {
+        return None;
+    }
+    let sw = concrete(eg, w)?;
+    if sw.len() != 2 || rank > sw[0].min(sw[1]) {
+        return None;
+    }
+    let in_f = sw[1];
+    if let Some(sx) = concrete(eg, x) {
+        if sx.is_empty() || sx[sx.len() - 1] != in_f {
+            return None;
+        }
+    }
+    let mx = meta(eg, x);
+    let mw = meta(eg, w);
+    let total_err = mw.error_bound.unwrap_or(0.0) + err;
+    let svd_attrs = vec![Attr::Int(rank), Attr::float(err)];
+    let v_cid = add_node_attrs(
+        eg,
+        "w_svd_v",
+        vec![w],
+        svd_attrs.clone(),
+        ClassMeta::default(),
+    );
+    let u_cid = add_node_attrs(eg, "w_svd_u", vec![w], svd_attrs, ClassMeta::default());
+
+    let mid_shape = mx.shape.as_ref().map(|sh| {
+        let mut out = sh.clone();
+        if let Some(last) = out.last_mut() {
+            *last = Dim::Int(rank);
+        }
+        out
+    });
+    let mv_const = meta(eg, v_cid).is_const;
+    let mid_cid = add_node(
+        eg,
+        "linear",
+        vec![x, v_cid],
+        ClassMeta {
+            shape: mid_shape,
+            dtype: cid_meta.dtype.clone(),
+            is_const: mx.is_const && mv_const,
+            error_bound: Some(total_err),
+            ..ClassMeta::default()
+        },
+    );
+    cid_meta.error_bound = join_error_bound(cid_meta.error_bound, Some(total_err));
+    Some(add_node(eg, "linear", vec![mid_cid, u_cid], cid_meta))
+}
+
+fn apply_svd_to_linear(eg: &mut EGraph, cid: usize, subst: &Subst) -> Option<usize> {
+    let x = eg.find(subst_get(subst, "x")?);
+    let w = eg.find(subst_get(subst, "w")?);
+    let w2 = eg.find(subst_get(subst, "w2")?);
+    if w != w2 {
+        return None;
+    }
+    let cid_meta = meta(eg, cid);
+    if is_complex_meta(&cid_meta) || !non_complex_classes(eg, &[x, w]) {
+        return None;
+    }
+    let outer = nodes_of(eg, cid)
+        .into_iter()
+        .find(|n| n.op == "linear" && n.args.len() == 2)?;
+    let mid_cid = eg.find(outer.args[0]);
+    let u_cid = eg.find(outer.args[1]);
+    let inner = nodes_of(eg, mid_cid)
+        .into_iter()
+        .find(|n| n.op == "linear" && n.args.len() == 2 && eg.find(n.args[0]) == x)?;
+    let v_cid = eg.find(inner.args[1]);
+    let v_node = find_matching_node(eg, v_cid, "w_svd_v", &[w])?;
+    let u_node = find_matching_node(eg, u_cid, "w_svd_u", &[w])?;
+    if v_node.attrs.len() < 2 || u_node.attrs.len() < 2 || v_node.attrs[0] != u_node.attrs[0] {
+        return None;
+    }
+    Some(add_node(eg, "linear", vec![x, w], cid_meta))
+}
+
+fn apply_linear_block_diag_to_block_linear(
+    eg: &mut EGraph,
+    cid: usize,
+    subst: &Subst,
+) -> Option<usize> {
+    let x = eg.find(subst_get(subst, "x")?);
+    let w = eg.find(subst_get(subst, "w")?);
+    let cid_meta = meta(eg, cid);
+    if is_complex_meta(&cid_meta) || !non_complex_classes(eg, &[x, w]) {
+        return None;
+    }
+    let _linear = find_matching_node(eg, cid, "linear", &[x, w])?;
+    let bd = nodes_of(eg, w)
+        .into_iter()
+        .find(|n| n.op == "w_block_diag" && n.args.len() >= 2)?;
+    if let Some(sw) = concrete(eg, w) {
+        if sw.len() != 2 {
+            return None;
+        }
+        if let Some(sx) = concrete(eg, x) {
+            if sx.is_empty() || sx[sx.len() - 1] != sw[1] {
+                return None;
+            }
+        }
+    }
+    Some(add_node_attrs(
+        eg,
+        "block_diag_linear",
+        vec![x, w],
+        vec![Attr::Int(bd.args.len() as i64)],
+        cid_meta,
+    ))
+}
+
+fn apply_block_linear_to_linear_block_diag(
+    eg: &mut EGraph,
+    cid: usize,
+    subst: &Subst,
+) -> Option<usize> {
+    let x = eg.find(subst_get(subst, "x")?);
+    let w = eg.find(subst_get(subst, "w")?);
+    let cid_meta = meta(eg, cid);
+    if is_complex_meta(&cid_meta) || !non_complex_classes(eg, &[x, w]) {
+        return None;
+    }
+    let _bd_lin = find_matching_node(eg, cid, "block_diag_linear", &[x, w])?;
+    nodes_of(eg, w)
+        .into_iter()
+        .find(|n| n.op == "w_block_diag" && n.args.len() >= 2)?;
+    Some(add_node(eg, "linear", vec![x, w], cid_meta))
+}
+
 /// `1x1 conv2d` on `[B, C, H, W]` as a channel matmul plus layout.
 ///
 /// Only the pointwise case is this rewrite: kernel `1x1`, unit stride, zero
@@ -5809,6 +6360,13 @@ mod tests {
         for name in AFFINE_FOLD_RULE_NAMES {
             assert!(!t1.contains(&name));
             assert!(!t2.contains(&name));
+            assert_eq!(rule_tier(name), RuleTier::Tier2);
+        }
+        for name in IDIOM_STRUCTURED_RULE_NAMES {
+            assert!(!t1.contains(&name));
+            assert!(!t2.contains(&name));
+            assert!(!is_native_rule(name));
+            assert!(pattern_for(name).is_some());
             assert_eq!(rule_tier(name), RuleTier::Tier2);
         }
     }
@@ -7386,5 +7944,492 @@ mod tests {
             1000,
         )
         .is_empty());
+    }
+
+    fn tensor_var(eg: &mut EGraph, name: &str, dims: &[i64], dtype: &str) -> usize {
+        eg.add(
+            ENode::new("var", vec![], vec![Attr::Str(name.to_string())]),
+            Some(ClassMeta {
+                shape: Some(dims_of(dims)),
+                dtype: Some(dtype.to_string()),
+                ..ClassMeta::default()
+            }),
+        )
+    }
+
+    fn class_ops(eg: &mut EGraph, cid: usize) -> Vec<String> {
+        let root = eg.find(cid);
+        eg.class(root)
+            .map(|c| c.nodes.iter().map(|n| n.op.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn idiom_rules_are_bidirectional_and_keep_baselines_alive() {
+        let mut eg = EGraph::default();
+        let q = tensor_var(&mut eg, "q", &[2, 4, 16, 32], "torch.float32");
+        let k = tensor_var(&mut eg, "k", &[2, 4, 16, 32], "torch.float32");
+        let v = tensor_var(&mut eg, "v", &[2, 4, 16, 32], "torch.float32");
+        let m = tensor_var(&mut eg, "m", &[1, 1, 16, 16], "torch.float32");
+        let attn_meta = ClassMeta {
+            shape: Some(dims_of(&[2, 4, 16, 32])),
+            dtype: Some("torch.float32".to_string()),
+            ..ClassMeta::default()
+        };
+        let attn = eg.add(
+            ENode::new("decomposed_attn", vec![q, k, v], vec![Attr::float(0.0)]),
+            Some(attn_meta.clone()),
+        );
+        let masked_attn = eg.add(
+            ENode::new("decomposed_attn", vec![q, k, v, m], vec![Attr::float(0.0)]),
+            Some(attn_meta),
+        );
+
+        let x_rms = tensor_var(&mut eg, "x_rms", &[2, 16, 64], "torch.float32");
+        let w_rms = tensor_var(&mut eg, "w_rms", &[64], "torch.float32");
+        let rms = eg.add(
+            ENode::new(
+                "decomposed_rms",
+                vec![x_rms, w_rms],
+                vec![Attr::float(1e-5)],
+            ),
+            Some(ClassMeta {
+                shape: Some(dims_of(&[2, 16, 64])),
+                dtype: Some("torch.float32".to_string()),
+                ..ClassMeta::default()
+            }),
+        );
+
+        let cos = tensor_var(&mut eg, "cos", &[1, 16, 32], "torch.float32");
+        let sin = tensor_var(&mut eg, "sin", &[1, 16, 32], "torch.float32");
+        let rope = eg.add(
+            ENode::new("decomposed_rope", vec![q, cos, sin], vec![]),
+            Some(ClassMeta {
+                shape: Some(dims_of(&[2, 4, 16, 32])),
+                dtype: Some("torch.float32".to_string()),
+                ..ClassMeta::default()
+            }),
+        );
+
+        let pos = tensor_var(&mut eg, "pos", &[16, 1], "torch.float32");
+        let inv = tensor_var(&mut eg, "inv", &[1, 32], "torch.float32");
+        let pe = eg.add(
+            ENode::new("sinusoidal_pe_loop", vec![pos, inv], vec![]),
+            Some(ClassMeta {
+                shape: Some(dims_of(&[16, 32])),
+                dtype: Some("torch.float32".to_string()),
+                ..ClassMeta::default()
+            }),
+        );
+
+        let rules: Vec<String> = [
+            "decomposed_attn_to_sdpa",
+            "sdpa_to_decomposed_attn",
+            "decomposed_attn_masked_to_sdpa",
+            "sdpa_masked_to_decomposed_attn",
+            "decomposed_rms_to_rms_norm",
+            "rms_norm_to_decomposed_rms",
+            "decomposed_rope_to_rope",
+            "rope_to_decomposed_rope",
+            "sinusoidal_pe_loop_to_batched_sin",
+            "batched_sin_to_sinusoidal_pe_loop",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        crate::saturation::saturate(&mut eg, &rules, 8, 5000);
+
+        let attn_ops = class_ops(&mut eg, attn);
+        assert!(attn_ops.contains(&"decomposed_attn".to_string()));
+        assert!(attn_ops.contains(&"sdpa".to_string()));
+
+        let masked_ops = class_ops(&mut eg, masked_attn);
+        assert!(masked_ops.contains(&"decomposed_attn".to_string()));
+        assert!(masked_ops.contains(&"sdpa".to_string()));
+
+        let rms_ops = class_ops(&mut eg, rms);
+        assert!(rms_ops.contains(&"decomposed_rms".to_string()));
+        assert!(rms_ops.contains(&"rms_norm".to_string()));
+
+        let rope_ops = class_ops(&mut eg, rope);
+        assert!(rope_ops.contains(&"decomposed_rope".to_string()));
+        assert!(rope_ops.contains(&"rope".to_string()));
+
+        let pe_ops = class_ops(&mut eg, pe);
+        assert!(pe_ops.contains(&"sinusoidal_pe_loop".to_string()));
+        assert!(pe_ops.contains(&"batched_sin".to_string()));
+
+        // Reverse direction starting from canonical ops also preserves baselines.
+        let mut eg_rev = EGraph::default();
+        let q2 = tensor_var(&mut eg_rev, "q", &[2, 4, 16, 32], "torch.float32");
+        let k2 = tensor_var(&mut eg_rev, "k", &[2, 4, 16, 32], "torch.float32");
+        let v2 = tensor_var(&mut eg_rev, "v", &[2, 4, 16, 32], "torch.float32");
+        let sdpa = eg_rev.add(ENode::new("sdpa", vec![q2, k2, v2], vec![]), None);
+        let x2 = tensor_var(&mut eg_rev, "x", &[2, 16, 64], "torch.float32");
+        let w2 = tensor_var(&mut eg_rev, "w", &[64], "torch.float32");
+        let rms2 = eg_rev.add(ENode::new("rms_norm", vec![x2, w2], vec![]), None);
+        let c2 = tensor_var(&mut eg_rev, "cos", &[1, 16, 32], "torch.float32");
+        let s2 = tensor_var(&mut eg_rev, "sin", &[1, 16, 32], "torch.float32");
+        let rope2 = eg_rev.add(ENode::new("rope", vec![q2, c2, s2], vec![]), None);
+        let pos2 = tensor_var(&mut eg_rev, "pos", &[16, 1], "torch.float32");
+        let inv2 = tensor_var(&mut eg_rev, "inv", &[1, 32], "torch.float32");
+        let bsin2 = eg_rev.add(ENode::new("batched_sin", vec![pos2, inv2], vec![]), None);
+        crate::saturation::saturate(&mut eg_rev, &rules, 8, 5000);
+        assert!(class_ops(&mut eg_rev, sdpa).contains(&"decomposed_attn".to_string()));
+        assert!(class_ops(&mut eg_rev, rms2).contains(&"decomposed_rms".to_string()));
+        assert!(class_ops(&mut eg_rev, rope2).contains(&"decomposed_rope".to_string()));
+        assert!(class_ops(&mut eg_rev, bsin2).contains(&"sinusoidal_pe_loop".to_string()));
+    }
+
+    #[test]
+    fn idiom_rules_decline_on_invalid_shapes_and_complex_dtypes() {
+        let mut eg = EGraph::default();
+        let q = tensor_var(&mut eg, "q", &[2, 4, 16, 32], "torch.float32");
+        let k_bad_dim = tensor_var(&mut eg, "k_bad", &[2, 4, 16, 64], "torch.float32");
+        let k_bad_seq = tensor_var(&mut eg, "k_bad_seq", &[2, 4, 8, 32], "torch.float32");
+        let v = tensor_var(&mut eg, "v", &[2, 4, 16, 32], "torch.float32");
+        let q_2d = tensor_var(&mut eg, "q_2d", &[16, 32], "torch.float32");
+        let bad_attn = eg.add(
+            ENode::new("decomposed_attn", vec![q, k_bad_dim, v], vec![]),
+            None,
+        );
+        let bad_attn_seq = eg.add(
+            ENode::new("decomposed_attn", vec![q, k_bad_seq, v], vec![]),
+            None,
+        );
+        let bad_attn_2d = eg.add(
+            ENode::new("decomposed_attn", vec![q_2d, q_2d, q_2d], vec![]),
+            None,
+        );
+
+        let q_cplx = tensor_var(&mut eg, "qc", &[2, 4, 16, 32], "torch.complex64");
+        let cplx_attn = eg.add(
+            ENode::new("decomposed_attn", vec![q_cplx, q_cplx, q_cplx], vec![]),
+            None,
+        );
+
+        let x_rms = tensor_var(&mut eg, "x", &[2, 16, 64], "torch.float32");
+        let w_bad = tensor_var(&mut eg, "w_bad", &[32], "torch.float32");
+        let x_cplx = tensor_var(&mut eg, "xc", &[2, 16, 64], "torch.complex64");
+        let w_rms = tensor_var(&mut eg, "w_ok", &[64], "torch.float32");
+        let bad_rms = eg.add(
+            ENode::new("decomposed_rms", vec![x_rms, w_bad], vec![]),
+            None,
+        );
+        let cplx_rms = eg.add(
+            ENode::new("decomposed_rms", vec![x_cplx, w_rms], vec![]),
+            None,
+        );
+
+        let cos = tensor_var(&mut eg, "cos", &[1, 16, 32], "torch.float32");
+        let sin_bad = tensor_var(&mut eg, "sin_bad", &[1, 8, 32], "torch.float32");
+        let bad_rope = eg.add(
+            ENode::new("decomposed_rope", vec![q, cos, sin_bad], vec![]),
+            None,
+        );
+        let cplx_rope = eg.add(
+            ENode::new("decomposed_rope", vec![q_cplx, cos, cos], vec![]),
+            None,
+        );
+
+        let pos_cplx = tensor_var(&mut eg, "pc", &[16, 1], "torch.complex64");
+        let inv = tensor_var(&mut eg, "inv", &[1, 32], "torch.float32");
+        let cplx_sin = eg.add(
+            ENode::new("sinusoidal_pe_loop", vec![pos_cplx, inv], vec![]),
+            None,
+        );
+
+        let rules: Vec<String> = [
+            "decomposed_attn_to_sdpa",
+            "decomposed_rms_to_rms_norm",
+            "decomposed_rope_to_rope",
+            "sinusoidal_pe_loop_to_batched_sin",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        let triggered = crate::saturation::saturate(&mut eg, &rules, 4, 1000);
+        assert!(triggered.is_empty());
+        assert!(!class_ops(&mut eg, bad_attn).contains(&"sdpa".to_string()));
+        assert!(!class_ops(&mut eg, bad_attn_seq).contains(&"sdpa".to_string()));
+        assert!(!class_ops(&mut eg, bad_attn_2d).contains(&"sdpa".to_string()));
+        assert!(!class_ops(&mut eg, cplx_attn).contains(&"sdpa".to_string()));
+        assert!(!class_ops(&mut eg, bad_rms).contains(&"rms_norm".to_string()));
+        assert!(!class_ops(&mut eg, cplx_rms).contains(&"rms_norm".to_string()));
+        assert!(!class_ops(&mut eg, bad_rope).contains(&"rope".to_string()));
+        assert!(!class_ops(&mut eg, cplx_rope).contains(&"rope".to_string()));
+        assert!(!class_ops(&mut eg, cplx_sin).contains(&"batched_sin".to_string()));
+    }
+
+    #[test]
+    fn sdpa_to_block_sparse_attn_and_reverse_with_error_bound() {
+        let mut eg = EGraph::default();
+        let q = tensor_var(&mut eg, "q", &[1, 4, 64, 32], "torch.float32");
+        let k = tensor_var(&mut eg, "k", &[1, 4, 64, 32], "torch.float32");
+        let v = tensor_var(&mut eg, "v", &[1, 4, 64, 32], "torch.float32");
+        let mask = eg.add(
+            ENode::new(
+                "block_mask",
+                vec![],
+                vec![
+                    Attr::Int(16),
+                    Attr::Int(16),
+                    Attr::float(0.75),
+                    Attr::float(0.015),
+                ],
+            ),
+            Some(ClassMeta {
+                shape: Some(dims_of(&[1, 1, 64, 64])),
+                dtype: Some("torch.bool".to_string()),
+                ..ClassMeta::default()
+            }),
+        );
+        let sdpa = eg.add(
+            ENode::new(
+                "sdpa",
+                vec![q, k, v, mask],
+                vec![Attr::float(0.0), Attr::Int(0), Attr::float(0.125)],
+            ),
+            Some(ClassMeta {
+                shape: Some(dims_of(&[1, 4, 64, 32])),
+                dtype: Some("torch.float32".to_string()),
+                ..ClassMeta::default()
+            }),
+        );
+
+        // sdpa extra attrs (without block_mask node) also specializes and preserves mask error_bound.
+        let mask_with_err = eg.add(
+            ENode::new("var", vec![], vec![Attr::Str("m_err".to_string())]),
+            Some(ClassMeta {
+                shape: Some(dims_of(&[1, 1, 64, 64])),
+                dtype: Some("torch.bool".to_string()),
+                error_bound: Some(0.03),
+                ..ClassMeta::default()
+            }),
+        );
+        let sdpa_inline = eg.add(
+            ENode::new(
+                "sdpa",
+                vec![q, k, v, mask_with_err],
+                vec![
+                    Attr::float(0.0),
+                    Attr::Int(0),
+                    Attr::float(0.125),
+                    Attr::Int(16),
+                    Attr::Int(16),
+                    Attr::float(0.5),
+                ],
+            ),
+            None,
+        );
+
+        // Causal, non-zero dropout, negative explicit_err, and seq < block_q must decline.
+        let causal_sdpa = eg.add(
+            ENode::new(
+                "sdpa",
+                vec![q, k, v, mask],
+                vec![Attr::float(0.0), Attr::Int(1), Attr::float(0.125)],
+            ),
+            None,
+        );
+        let dropout_sdpa = eg.add(
+            ENode::new(
+                "sdpa",
+                vec![q, k, v, mask],
+                vec![Attr::float(0.1), Attr::Int(0), Attr::float(0.125)],
+            ),
+            None,
+        );
+        let neg_err_mask = eg.add(
+            ENode::new(
+                "block_mask",
+                vec![],
+                vec![
+                    Attr::Int(16),
+                    Attr::Int(16),
+                    Attr::float(0.5),
+                    Attr::float(-0.1),
+                ],
+            ),
+            None,
+        );
+        let neg_err_sdpa = eg.add(
+            ENode::new("sdpa", vec![q, k, v, neg_err_mask], vec![]),
+            None,
+        );
+        let big_block_mask = eg.add(
+            ENode::new(
+                "block_mask",
+                vec![],
+                vec![Attr::Int(128), Attr::Int(16), Attr::float(0.5)],
+            ),
+            None,
+        );
+        let big_block_sdpa = eg.add(
+            ENode::new("sdpa", vec![q, k, v, big_block_mask], vec![]),
+            None,
+        );
+        // Zero sparsity must decline.
+        let dense_mask = eg.add(
+            ENode::new(
+                "block_mask",
+                vec![],
+                vec![Attr::Int(16), Attr::Int(16), Attr::float(0.0)],
+            ),
+            None,
+        );
+        let dense_sdpa = eg.add(ENode::new("sdpa", vec![q, k, v, dense_mask], vec![]), None);
+
+        let rules = vec![
+            "sdpa_to_block_sparse_attn".to_string(),
+            "block_sparse_attn_to_sdpa".to_string(),
+        ];
+        crate::saturation::saturate(&mut eg, &rules, 4, 2000);
+
+        let ops = class_ops(&mut eg, sdpa);
+        assert!(ops.contains(&"sdpa".to_string()));
+        assert!(ops.contains(&"block_sparse_attn".to_string()));
+        assert_eq!(eg.meta(sdpa).error_bound, Some(0.015));
+
+        assert!(class_ops(&mut eg, sdpa_inline).contains(&"block_sparse_attn".to_string()));
+        assert_eq!(eg.meta(sdpa_inline).error_bound, Some(0.03));
+
+        assert!(!class_ops(&mut eg, causal_sdpa).contains(&"block_sparse_attn".to_string()));
+        assert!(!class_ops(&mut eg, dropout_sdpa).contains(&"block_sparse_attn".to_string()));
+        assert!(!class_ops(&mut eg, neg_err_sdpa).contains(&"block_sparse_attn".to_string()));
+        assert!(!class_ops(&mut eg, big_block_sdpa).contains(&"block_sparse_attn".to_string()));
+        assert!(!class_ops(&mut eg, dense_sdpa).contains(&"block_sparse_attn".to_string()));
+
+        // Reverse direction starting from block_sparse_attn.
+        let mut eg_rev = EGraph::default();
+        let q2 = tensor_var(&mut eg_rev, "q", &[1, 4, 64, 32], "torch.float32");
+        let k2 = tensor_var(&mut eg_rev, "k", &[1, 4, 64, 32], "torch.float32");
+        let v2 = tensor_var(&mut eg_rev, "v", &[1, 4, 64, 32], "torch.float32");
+        let m2 = tensor_var(&mut eg_rev, "m", &[1, 1, 64, 64], "torch.bool");
+        let bs = eg_rev.add(
+            ENode::new(
+                "block_sparse_attn",
+                vec![q2, k2, v2, m2],
+                vec![
+                    Attr::Int(16),
+                    Attr::Int(16),
+                    Attr::float(0.5),
+                    Attr::float(0.0),
+                    Attr::float(0.125),
+                ],
+            ),
+            None,
+        );
+        crate::saturation::saturate(&mut eg_rev, &rules, 4, 1000);
+        assert!(class_ops(&mut eg_rev, bs).contains(&"sdpa".to_string()));
+    }
+
+    #[test]
+    fn linear_svd_and_block_diag_rules_propagate_error_bound() {
+        let mut eg = EGraph::default();
+        let x = tensor_var(&mut eg, "x", &[2, 16, 64], "torch.float32");
+        let w = eg.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("lin.weight".to_string())]),
+            Some(ClassMeta {
+                shape: Some(dims_of(&[32, 64])),
+                dtype: Some("torch.float32".to_string()),
+                is_const: true,
+                error_bound: Some(0.0),
+                ..ClassMeta::default()
+            }),
+        );
+        let lin = eg.add(
+            ENode::new("linear", vec![x, w], vec![Attr::Int(8), Attr::float(0.02)]),
+            Some(ClassMeta {
+                shape: Some(dims_of(&[2, 16, 32])),
+                dtype: Some("torch.float32".to_string()),
+                ..ClassMeta::default()
+            }),
+        );
+        let rules = vec!["linear_to_svd".to_string(), "svd_to_linear".to_string()];
+        crate::saturation::saturate(&mut eg, &rules, 4, 2000);
+
+        let lin_root = eg.find(lin);
+        let lin_nodes = eg.class(lin_root).unwrap().nodes.clone();
+        assert_eq!(eg.meta(lin_root).error_bound, Some(0.02));
+        // Both baseline linear(x, w) and factored linear(linear(x, w_svd_v), w_svd_u) are present.
+        let mut has_baseline = false;
+        let mut has_factored = false;
+        for n in &lin_nodes {
+            if n.op == "linear"
+                && eg.find(n.args[0]) == eg.find(x)
+                && eg.find(n.args[1]) == eg.find(w)
+            {
+                has_baseline = true;
+            }
+            if n.op == "linear" && eg.find(n.args[0]) != eg.find(x) {
+                has_factored = true;
+                // Intermediate linear(x, w_svd_v) also carries error_bound = 0.02.
+                assert_eq!(eg.meta(n.args[0]).error_bound, Some(0.02));
+                // Downstream consumer inherits error_bound via add_raw.
+                let act = eg.add(ENode::new("relu", vec![lin], vec![]), None);
+                assert_eq!(eg.meta(act).error_bound, Some(0.02));
+            }
+        }
+        assert!(has_baseline);
+        assert!(has_factored);
+
+        // w_ref spec fallback + mismatched x dim decline + NaN join_error_bound.
+        let w_spec = eg.add(
+            ENode::new("w_ref", vec![], vec![Attr::Int(4), Attr::float(0.01)]),
+            Some(ClassMeta {
+                shape: Some(dims_of(&[32, 64])),
+                dtype: Some("torch.float32".to_string()),
+                is_const: true,
+                ..ClassMeta::default()
+            }),
+        );
+        let lin_from_wref = eg.add(ENode::new("linear", vec![x, w_spec], vec![]), None);
+        let x_bad = tensor_var(&mut eg, "x_bad", &[2, 16, 128], "torch.float32");
+        let lin_bad_x = eg.add(
+            ENode::new(
+                "linear",
+                vec![x_bad, w],
+                vec![Attr::Int(8), Attr::float(0.01)],
+            ),
+            None,
+        );
+        assert!(join_error_bound(Some(f64::NAN), Some(0.1))
+            .unwrap()
+            .is_nan());
+        assert_eq!(join_error_bound(None, None), None);
+
+        // Invalid rank (> min(32, 64)) declines.
+        let bad_lin = eg.add(
+            ENode::new(
+                "linear",
+                vec![x, w],
+                vec![Attr::Int(128), Attr::float(0.01)],
+            ),
+            None,
+        );
+        crate::saturation::saturate(&mut eg, &["linear_to_svd".to_string()], 2, 500);
+        let bad_root = eg.find(bad_lin);
+        assert_eq!(eg.class(bad_root).unwrap().nodes.len(), 1);
+        let bad_x_root = eg.find(lin_bad_x);
+        assert_eq!(eg.class(bad_x_root).unwrap().nodes.len(), 1);
+        assert_eq!(eg.meta(lin_from_wref).error_bound, Some(0.01));
+
+        // Block-diagonal linear factorization (bidirectional, zero error_bound).
+        let mut eg_bd = EGraph::default();
+        let xb = tensor_var(&mut eg_bd, "xb", &[2, 16, 16], "torch.float32");
+        let b0 = tensor_var(&mut eg_bd, "b0", &[8, 8], "torch.float32");
+        let b1 = tensor_var(&mut eg_bd, "b1", &[8, 8], "torch.float32");
+        let w_bd = eg_bd.add(ENode::new("w_block_diag", vec![b0, b1], vec![]), None);
+        let lin_bd = eg_bd.add(ENode::new("linear", vec![xb, w_bd], vec![]), None);
+        let bd_rules = vec![
+            "linear_block_diag_to_block_linear".to_string(),
+            "block_linear_to_linear_block_diag".to_string(),
+        ];
+        crate::saturation::saturate(&mut eg_bd, &bd_rules, 4, 1000);
+        let bd_ops = class_ops(&mut eg_bd, lin_bd);
+        assert!(bd_ops.contains(&"linear".to_string()));
+        assert!(bd_ops.contains(&"block_diag_linear".to_string()));
+        assert_eq!(eg_bd.meta(lin_bd).error_bound, Some(0.0));
     }
 }

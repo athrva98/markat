@@ -30,6 +30,7 @@ the same adapter against the real ``markat._egraph_rs``.
 from __future__ import annotations
 
 import copy
+import math
 import os
 import warnings
 from typing import Any
@@ -107,6 +108,11 @@ def horizontal_fusion_rule_names(backend: Any = None) -> list[str]:
 def affine_fold_rule_names(backend: Any = None) -> list[str]:
     """Names of the opt-in Tier-2 affine/FiLM/trailing-scale folding rules (MKT-1804)."""
     return list(_require_rs_module(backend).RustEGraph.affine_fold_rule_names())
+
+
+def idiom_structured_rule_names(backend: Any = None) -> list[str]:
+    """Names of the opt-in Tier-2 idiom, attention specialization, and structured weight rules (MKT-1805)."""
+    return list(_require_rs_module(backend).RustEGraph.idiom_structured_rule_names())
 
 
 def classify_rule_tier(name: str, backend: Any = None) -> str:
@@ -483,8 +489,13 @@ class EGraphEngine:
                         else child.meta.interval
                     )
         extra = (
-            (meta.contiguity, int(meta.fanout))
-            if meta is not None and (meta.contiguity is not None or meta.fanout != 0)
+            (meta.contiguity, int(meta.fanout), meta.error_bound)
+            if meta is not None
+            and (
+                meta.contiguity is not None
+                or meta.fanout != 0
+                or meta.error_bound is not None
+            )
             else ()
         )
         cid = self._graph.add(
@@ -541,6 +552,18 @@ class EGraphEngine:
         if canonical.args and canonical.op != "var":
             if all(self._classes[self.find(arg)].meta.is_const for arg in canonical.args):
                 class_meta.is_const = True
+        if class_meta.error_bound is None and canonical.args:
+            child_errs = [
+                self._classes[self.find(arg)].meta.error_bound
+                for arg in canonical.args
+                if self.find(arg) in self._classes
+                and self._classes[self.find(arg)].meta.error_bound is not None
+            ]
+            if child_errs:
+                if any(math.isnan(e) for e in child_errs if e is not None):
+                    class_meta.error_bound = float("nan")
+                else:
+                    class_meta.error_bound = max(e for e in child_errs if e is not None)
         self._classes[cid] = _ClassView(class_meta, {canonical: None})
         return cid
 
@@ -986,6 +1009,7 @@ __all__ = [
     "require_rust_extension",
     "rust_extension_available",
     "affine_fold_rule_names",
+    "idiom_structured_rule_names",
     "sdpa_head_rule_names",
     "standard_rule_names",
     "tier1_rule_names",

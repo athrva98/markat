@@ -75,7 +75,8 @@ mod python_api {
     use crate::extract_dag::{Island, NodeSpec};
     use crate::rules::{
         pattern_for, rule_tier, tier1_rule_names, tier2_rule_names, AFFINE_FOLD_RULE_NAMES,
-        HORIZONTAL_FUSION_RULE_NAMES, RULE_NAMES, SDPA_HEAD_RULE_NAMES,
+        HORIZONTAL_FUSION_RULE_NAMES, IDIOM_STRUCTURED_RULE_NAMES, RULE_NAMES,
+        SDPA_HEAD_RULE_NAMES,
     };
     use crate::saturation::{saturate, saturate_step, saturate_stratified};
 
@@ -242,7 +243,7 @@ mod python_api {
 
         /// Insert an e-node and return its canonical e-class id.
         #[allow(clippy::too_many_arguments)]
-        #[pyo3(signature = (op, args, attrs, shape=None, dtype=None, is_const=false, scalar_val=None, bounds_max=None, bounds_min_nonzero=None, bounds_has_zero=None, conflict=None, interval_lo=None, interval_hi=None, contiguity=None, fanout=0))]
+        #[pyo3(signature = (op, args, attrs, shape=None, dtype=None, is_const=false, scalar_val=None, bounds_max=None, bounds_min_nonzero=None, bounds_has_zero=None, conflict=None, interval_lo=None, interval_hi=None, contiguity=None, fanout=0, error_bound=None))]
         fn add(
             &mut self,
             op: &str,
@@ -260,6 +261,7 @@ mod python_api {
             interval_hi: Option<f64>,
             contiguity: Option<String>,
             fanout: usize,
+            error_bound: Option<f64>,
         ) -> PyResult<usize> {
             let mut converted_attrs = Vec::new();
             for item in attrs.try_iter()? {
@@ -286,7 +288,7 @@ mod python_api {
                     interval,
                     contiguity,
                     fanout,
-                    error_bound: None,
+                    error_bound,
                 })
             } else if dtype.is_some()
                 || is_const
@@ -296,6 +298,7 @@ mod python_api {
                 || interval.is_some()
                 || contiguity.is_some()
                 || fanout != 0
+                || error_bound.is_some()
             {
                 Some(ClassMeta {
                     shape: None,
@@ -307,7 +310,7 @@ mod python_api {
                     interval,
                     contiguity,
                     fanout,
-                    error_bound: None,
+                    error_bound,
                 })
             } else {
                 None
@@ -600,6 +603,15 @@ mod python_api {
         #[staticmethod]
         fn affine_fold_rule_names() -> Vec<String> {
             AFFINE_FOLD_RULE_NAMES
+                .iter()
+                .map(|name| (*name).to_string())
+                .collect()
+        }
+
+        /// Names of the opt-in Tier-2 idiom, attention specialization, and structured weight rules (MKT-1805).
+        #[staticmethod]
+        fn idiom_structured_rule_names() -> Vec<String> {
+            IDIOM_STRUCTURED_RULE_NAMES
                 .iter()
                 .map(|name| (*name).to_string())
                 .collect()
@@ -1715,6 +1727,7 @@ mod python_api {
                         None,
                         None,
                         0,
+                        None,
                     )
                     .unwrap();
 
@@ -1736,6 +1749,7 @@ mod python_api {
                         Some(1.0),
                         None,
                         0,
+                        None,
                     )
                     .unwrap();
 
@@ -1756,6 +1770,7 @@ mod python_api {
                         None,
                         None,
                         0,
+                        None,
                     )
                     .unwrap();
 
@@ -1816,6 +1831,7 @@ mod python_api {
                         None,
                         None,
                         0,
+                        None,
                     )
                     .unwrap();
                 assert!(eg.slot_map(py, no_shape).unwrap().is_none());
@@ -1850,6 +1866,7 @@ mod python_api {
                         None,
                         None,
                         0,
+                        None,
                     )
                     .unwrap();
                 let neg = eg
@@ -1869,6 +1886,7 @@ mod python_api {
                         None,
                         None,
                         0,
+                        None,
                     )
                     .unwrap();
                 let dneg = eg
@@ -1888,6 +1906,7 @@ mod python_api {
                         None,
                         None,
                         0,
+                        None,
                     )
                     .unwrap();
                 let contig = eg
@@ -1907,6 +1926,7 @@ mod python_api {
                         None,
                         None,
                         0,
+                        None,
                     )
                     .unwrap();
 
@@ -1977,6 +1997,7 @@ mod python_api {
                         None,
                         None,
                         0,
+                        None,
                     )
                     .unwrap();
                 let sneg = strat_eg
@@ -1996,6 +2017,7 @@ mod python_api {
                         None,
                         None,
                         0,
+                        None,
                     )
                     .unwrap();
                 let sdneg = strat_eg
@@ -2015,6 +2037,7 @@ mod python_api {
                         None,
                         None,
                         0,
+                        None,
                     )
                     .unwrap();
                 let strat_fired = strat_eg.saturate_stratified(
@@ -2411,6 +2434,7 @@ mod python_api {
                         None,
                         None,
                         0,
+                        None,
                     )
                     .unwrap();
                 let empty_attrs = PyTuple::empty(py);
@@ -2431,6 +2455,7 @@ mod python_api {
                         None,
                         None,
                         0,
+                        None,
                     )
                     .unwrap();
                 let n2 = eg
@@ -2450,6 +2475,7 @@ mod python_api {
                         None,
                         None,
                         0,
+                        None,
                     )
                     .unwrap();
                 eg.saturate(py, vec!["double_neg".to_string()], 4, 1000);
@@ -2521,6 +2547,7 @@ mod python_api {
                         None,
                         None,
                         0,
+                        None,
                     )
                     .unwrap();
                 let declined = eg
