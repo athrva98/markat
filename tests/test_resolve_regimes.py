@@ -436,7 +436,7 @@ def test_cli_resolve_with_regimes_inline_and_file(
     for bad_args in (
         ["markat", "resolve"],
         ["markat", "resolve", str(tmp_path / "missing.ponnx"), "--regimes", inline_spec],
-        ["markat", "resolve", str(ponnx_path)],
+        ["markat", "resolve", str(ponnx_path), "--regimes", inline_spec, "--replay-lock", "x.lock"],
         ["markat", "resolve", str(ponnx_path), "--regimes", inline_spec, "--budget", "0"],
         ["markat", "resolve", str(ponnx_path), "--regimes", "{not-json"],
         ["markat", "resolve", str(ponnx_path), "--regimes", "123"],
