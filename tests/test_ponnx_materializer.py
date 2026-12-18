@@ -13,7 +13,7 @@ import numpy as np
 import onnx
 import onnxruntime as ort
 import pytest
-from onnx import TensorProto, helper, numpy_helper
+from onnx import AttributeProto, TensorProto, helper, numpy_helper
 
 from markat.egraph.lazy_weights import WeightRecipeEvaluator
 from markat.ponnx import (
@@ -31,6 +31,13 @@ from markat.ponnx import (
     materialize_onnx,
     read_lockfile,
     write_lockfile,
+)
+from markat.ponnx.materializer import (
+    _apply_tensor_rename_to_subgraph,
+    _collect_graph_names,
+    _collect_referenced_tensors,
+    _extract_base_weights,
+    _has_external_tensors,
 )
 
 
@@ -490,4 +497,216 @@ def test_materialize_external_constant_attr_and_double_collision(tmp_path: Path)
         materialize_onnx(raw, {"grp": 0})
     mat, _ = materialize_onnx(raw, {"grp": 0}, base_dir=tmp_path)
     assert any(n.op_type == "Sigmoid" for n in mat.graph.node)
+
+
+def test_materialize_empty_names_and_constant_non_tensor_attr() -> None:
+    empty_vi = onnx.ValueInfoProto()
+    named_vi = helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])
+    empty_out = onnx.ValueInfoProto()
+    named_out = helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])
+    empty_init = onnx.TensorProto()
+    named_init = numpy_helper.from_array(np.ones((4,), dtype=np.float32), name="w")
+
+    sub_leaf = helper.make_graph(
+        [helper.make_node("Relu", ["", "ext_ref"], ["", "sub_out"], name="sub_relu")],
+        "sub_leaf",
+        [helper.make_tensor_value_info("local_in", TensorProto.FLOAT, [1, 4])],
+        [helper.make_tensor_value_info("sub_out", TensorProto.FLOAT, [1, 4])],
+    )
+    sub_mid = helper.make_graph(
+        [
+            helper.make_node(
+                "CustomSub",
+                ["ext_ref", "local_bound", "unmapped_ext"],
+                ["mid_out"],
+                name="sub_mid_node",
+                then_branch=sub_leaf,
+                subgraphs=[sub_leaf],
+            )
+        ],
+        "sub_mid",
+        [helper.make_tensor_value_info("local_bound", TensorProto.FLOAT, [1, 4])],
+        [helper.make_tensor_value_info("mid_out", TensorProto.FLOAT, [1, 4])],
+    )
+
+    const_float = helper.make_node("Constant", [], ["c_f"], value_float=1.0, name="cf")
+    main_node = helper.make_node(
+        "CustomMain",
+        ["", "x"],
+        ["", "y"],
+        name="main_n",
+        subgraphs=[sub_mid],
+    )
+    graph = helper.make_graph(
+        [const_float, main_node],
+        "empty_names_g",
+        [empty_vi, named_vi],
+        [empty_out, named_out],
+        initializer=[empty_init, named_init],
+    )
+
+    tensor_names, node_names = _collect_graph_names(graph)
+    assert {"x", "y", "w", "c_f"} <= tensor_names
+    assert "" not in tensor_names
+    assert {"cf", "main_n"} <= node_names
+
+    refs: set[str] = set()
+    _collect_referenced_tensors(graph, refs)
+    assert {"x", "y", "ext_ref", "local_bound", "unmapped_ext"} <= refs
+    assert "" not in refs
+
+    weights = _extract_base_weights(graph)
+    assert list(weights.keys()) == ["w"]
+
+    # Empty outer_rename is a no-op.
+    _apply_tensor_rename_to_subgraph(sub_mid, {})
+    assert sub_mid.node[0].input[0] == "ext_ref"
+
+    # Non-empty outer_rename renames unbound external refs recursively through GRAPH and GRAPHS.
+    _apply_tensor_rename_to_subgraph(sub_mid, {"ext_ref": "ext_renamed"})
+    assert sub_mid.node[0].input[0] == "ext_renamed"
+    assert sub_mid.node[0].input[1] == "local_bound"
+    assert sub_mid.node[0].input[2] == "unmapped_ext"
+    sub_attrs = {a.name: a for a in sub_mid.node[0].attribute}
+    assert sub_attrs["then_branch"].g.node[0].input[1] == "ext_renamed"
+    assert sub_attrs["subgraphs"].graphs[0].node[0].input[1] == "ext_renamed"
+
+
+def test_materialize_subgraph_attributes_and_optional_io() -> None:
+    empty_vi = onnx.ValueInfoProto()
+    a_vi = helper.make_tensor_value_info("a", TensorProto.FLOAT, [1, 4])
+    b_vi = helper.make_tensor_value_info("b", TensorProto.FLOAT, [1, 4])
+
+    nested_cand0 = helper.make_graph(
+        [helper.make_node("Relu", ["na"], ["nb"], name="n_relu")],
+        "nc0",
+        [helper.make_tensor_value_info("na", TensorProto.FLOAT, [1, 4])],
+        [helper.make_tensor_value_info("nb", TensorProto.FLOAT, [1, 4])],
+    )
+    nested_cand1 = helper.make_graph(
+        [helper.make_node("Sigmoid", ["na"], ["nb"], name="n_sig")],
+        "nc1",
+        [helper.make_tensor_value_info("na", TensorProto.FLOAT, [1, 4])],
+        [helper.make_tensor_value_info("nb", TensorProto.FLOAT, [1, 4])],
+    )
+    nested_site = make_choice_site_node(
+        "nested_s",
+        "nested_grp",
+        [nested_cand0, nested_cand1],
+        [{"op": "Relu"}, {"op": "Sigmoid"}],
+        ["sub_x"],
+        ["sub_y"],
+    )
+    outer_sub_g = helper.make_graph(
+        [nested_site],
+        "outer_sub_g",
+        [helper.make_tensor_value_info("sub_x", TensorProto.FLOAT, [1, 4])],
+        [helper.make_tensor_value_info("sub_y", TensorProto.FLOAT, [1, 4])],
+    )
+    outer_graphs_holder = helper.make_node(
+        "CustomGraphsOp",
+        ["x"],
+        ["mid"],
+        name="outer_graphs_holder",
+        subgraphs=[outer_sub_g],
+    )
+
+    inner_sub = helper.make_graph(
+        [helper.make_node("Identity", ["a"], ["sub_out"], name="inner_id")],
+        "inner_sub",
+        [],
+        [helper.make_tensor_value_info("sub_out", TensorProto.FLOAT, [1, 4])],
+    )
+    cand0 = helper.make_graph(
+        [
+            helper.make_node(
+                "CustomCandOp",
+                ["a"],
+                ["", "b"],
+                name="cand_op",
+                subgraphs=[inner_sub],
+            )
+        ],
+        "cand0",
+        [empty_vi, a_vi],
+        [empty_vi, b_vi],
+    )
+    cand1 = helper.make_graph(
+        [helper.make_node("Relu", ["a"], ["b"], name="r1")],
+        "cand1",
+        [empty_vi, a_vi],
+        [empty_vi, b_vi],
+    )
+    main_site = make_choice_site_node(
+        "main_s",
+        "main_grp",
+        [cand0, cand1],
+        [{"c": 0}, {"c": 1}],
+        ["", "mid"],
+        ["", "y"],
+    )
+
+    model = helper.make_model(
+        helper.make_graph(
+            [outer_graphs_holder, main_site],
+            "subgraph_attrs",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+        ),
+        opset_imports=[
+            helper.make_opsetid("", 17),
+            helper.make_opsetid(PONNX_DOMAIN, PONNX_OPSET_VERSION),
+        ],
+        ir_version=10,
+    )
+
+    mat, report = materialize_onnx(model, {"nested_grp": 1, "main_grp": 0}, check_model=False)
+    assert report.resolved_sites == {"nested_s": 1, "main_s": 0}
+    holder_sub = mat.graph.node[0].attribute[0].graphs[0]
+    assert [n.op_type for n in holder_sub.node] == ["Sigmoid"]
+    cand_node = mat.graph.node[1]
+    assert cand_node.input == ["mid"]
+    assert list(cand_node.output) == ["", "y"]
+    assert cand_node.attribute[0].graphs[0].node[0].input == ["mid"]
+
+
+def test_materialize_external_tensors_in_graph_and_graphs_attrs() -> None:
+    ext_t = numpy_helper.from_array(np.ones((2,), dtype=np.float32), name="ext_t")
+    ext_t.ClearField("raw_data")
+    ext_t.ClearField("float_data")
+    ext_t.data_location = TensorProto.EXTERNAL
+    entry = ext_t.external_data.add()
+    entry.key = "location"
+    entry.value = "weights.data"
+
+    sub_with_ext = helper.make_graph(
+        [],
+        "sub_ext",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 2])],
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 2])],
+        initializer=[ext_t],
+    )
+
+    g_tensors = helper.make_graph(
+        [helper.make_node("CustomTensors", ["x"], ["y"], tensors=[ext_t])],
+        "g_tensors",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 2])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 2])],
+    )
+    g_graph = helper.make_graph(
+        [helper.make_node("CustomGraph", ["x"], ["y"], body=sub_with_ext)],
+        "g_graph",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 2])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 2])],
+    )
+    g_graphs = helper.make_graph(
+        [helper.make_node("CustomGraphs", ["x"], ["y"], bodies=[sub_with_ext])],
+        "g_graphs",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 2])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 2])],
+    )
+
+    assert _has_external_tensors(g_tensors) is True
+    assert _has_external_tensors(g_graph) is True
+    assert _has_external_tensors(g_graphs) is True
 
