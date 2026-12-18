@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import sympy
 
+from markat.egraph.core import ENode
 from markat.egraph.slots import (
     Block,
     Layout,
     SymDim,
+    _int_attrs,
     canonical_dim,
     concrete_shape,
     dim_decline_reason,
@@ -546,3 +548,32 @@ def test_gqa_and_swin_window_straddling_layouts() -> None:
     assert Layout.decline_diagnostic(
         swin.shape, swin.base_shape, swin.blocks, swin.groups
     ) is None
+
+
+def test_slots_symdim_int_attrs_and_layout_edge_declines() -> None:
+    # SymDim zero-exponent factor is dropped; monomial parsing edge declines.
+    sd = SymDim(1, (("B", 0), ("S", 1)))
+    assert sd.factors == (("S", 1),)
+    assert canonical_dim("B**2*") is None
+    assert canonical_dim("B**0*S") == SymDim(1, (("S", 1),))
+    assert canonical_dim("0*B") is None
+
+    # _int_attrs accepts ints and rejects booleans / non-ints.
+    assert _int_attrs(ENode("transpose", (0,), (0, 1))) == (0, 1)
+    assert _int_attrs(ENode("transpose", (0,), (True, 1))) is None
+    assert _int_attrs(ENode("transpose", (0,), ("x",))) is None
+
+    # Zero shape extent declines with explicit diagnostic.
+    zero_reason = Layout.decline_diagnostic((0,), (1,), (), (0,))
+    assert zero_reason is not None and "zero shape extent" in zero_reason
+
+    # permutation() declines on unit base axis, mismatched groups, and out-of-range block.base.
+    assert _identity((1, 4)).permutation() is None
+    assert Layout((2, 2), (2, 2), (Block(0, 2), Block(1, 2)), (1,)).permutation() is None
+    assert Layout((2, 2), (2, 2), (Block(5, 2), Block(1, 2)), (1, 1)).permutation() is None
+
+    # flatten() and reshape() decline when dim_product returns None.
+    unusable_layout = Layout(("B+1", 2), (2,), (Block(0, 2),), (1, 1))
+    assert unusable_layout.flatten(0, 1) is None
+    assert unusable_layout.reshape((2,)) is None
+    assert _identity((2, 3)).reshape((SymDim(-1, (("B", 1),)),)) is None
