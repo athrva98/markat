@@ -592,6 +592,9 @@ def materialize_onnx(
     _collect_referenced_tensors(model.graph, final_referenced)
     pruned_initializers = _prune_dead_initializers(model.graph, final_referenced)
 
+    if model.ir_version == 0 or model.ir_version > 10:
+        model.ir_version = 10
+
     if check_model:
         onnx.checker.check_model(model)
 

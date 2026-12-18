@@ -181,6 +181,7 @@ def test_materialize_tied_group_lazy_eval_pruning_and_ort(tmp_path: Path) -> Non
     mat_b, _ = materialize_onnx(model, lock)
 
     assert mat_a.SerializeToString() == mat_b.SerializeToString()
+    assert mat_a.ir_version <= 10
     assert report.ponnx_version == PONNX_VERSION
     assert report.resolved_groups == {"block_act": 0}
     assert report.resolved_sites == {"site_0": 0, "site_1": 0}
