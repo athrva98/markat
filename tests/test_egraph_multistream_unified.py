@@ -5,14 +5,22 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import torch
+import torch.fx as fx
 import torch.nn as nn
 
 from markat.config import AlgebraicConfig, SimplificationConfig
 from markat.egraph import _rs_bridge
 from markat.egraph.core import ClassMeta, ENode
 from markat.egraph.scheduler import RuleClass, classify_rule
-from markat.simplifier import MarkatSimplifier, simplify
+from markat.simplifier import (
+    MarkatSimplifier,
+    _normalize_calibration_batches,
+    _normalize_input_tuple,
+    simplify,
+)
 
 
 MULTISTREAM_ZIPPER_RULES = (
@@ -226,3 +234,93 @@ def test_unified_mode_handles_distinct_weights_disabled_egraph_and_skipped_resyn
     assert rep_quant.after is not None
     with torch.no_grad():
         assert torch.allclose(gm_quant(cam0, cam1), ref, atol=1e-1, rtol=1e-1)
+
+
+def test_simplifier_input_normalization_and_calibration_only_entry() -> None:
+    t = torch.randn(2, 4)
+    assert _normalize_input_tuple([t]) == (t,)
+    assert _normalize_input_tuple(42) == (42,)
+    assert _normalize_calibration_batches([None, [t]], None) == [(t,)]
+
+    model = nn.Sequential(nn.Linear(4, 4), nn.ReLU()).eval()
+    cfg = SimplificationConfig(frontend="fx")
+    cfg.quantization.enabled = False
+    with torch.no_grad():
+        ref = model(t)
+    gm, report = simplify(
+        model,
+        example_inputs=None,
+        calibration_data=[(t,)],
+        config=cfg,
+    )
+    assert report.after is not None
+    with torch.no_grad():
+        assert torch.allclose(gm(t), ref, atol=1e-5, rtol=1e-5)
+
+
+def test_simplifier_calibration_cache_empty_param_and_region_toggles() -> None:
+    class _EmptyParamNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.empty = nn.Parameter(torch.empty(0))
+            self.proj = nn.Linear(4, 4)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.proj(x) + self.empty.sum()
+
+    torch.manual_seed(3)
+    model = _EmptyParamNet().eval()
+    x = torch.randn(2, 4)
+    with torch.no_grad():
+        ref = model(x)
+
+    cfg = SimplificationConfig(frontend="fx")
+    cfg.structural.enabled = True
+    cfg.structural.enable_block_diagonal_linear = False
+    cfg.structural.enable_low_rank_svd = False
+    cfg.quantization.enabled = True
+    cfg.algebraic.enable_constant_folding = False
+    cfg.algebraic.enable_affine_folding = False
+
+    cache: dict[Any, Any] = {}
+    simplifier = MarkatSimplifier(cfg, calibration_cache=cache)
+
+    gm1, rep1 = simplifier.simplify(model, example_inputs=(x,), calibration_data=[(x,)])
+    assert len(cache) == 1
+    assert rep1.after is not None
+    with torch.no_grad():
+        assert torch.allclose(gm1(x), ref, atol=1e-1, rtol=1e-1)
+
+    gm2, rep2 = simplifier.simplify(model, example_inputs=(x,), calibration_data=[(x,)])
+    assert len(cache) == 1
+    assert rep2.after is not None
+    with torch.no_grad():
+        assert torch.allclose(gm2(x), ref, atol=1e-1, rtol=1e-1)
+
+    # Non-tensor batch element and empty parameter in cache key builder.
+    key_with_non_tensor = simplifier._calibration_cache_key(
+        fx.symbolic_trace(model), [(x, "meta")]
+    )
+    assert isinstance(key_with_non_tensor, tuple)
+
+    # _simplify_region with constant folding and affine folding disabled.
+    class _IdentityAdd(nn.Module):
+        def forward(self, v: torch.Tensor) -> torch.Tensor:
+            return v + 0
+
+    sub_gm = fx.symbolic_trace(_IdentityAdd())
+    region_events = simplifier._simplify_region(sub_gm)
+    assert isinstance(region_events, list)
+
+    # Graph with no tensor output skips baseline_outputs capture and profile.reference_outputs.
+    g = fx.Graph()
+    px = g.placeholder("x")
+    _ = px
+    g.output(())
+    empty_out_gm = fx.GraphModule(nn.Module(), g)
+    _, empty_rep = MarkatSimplifier(cfg).simplify(
+        empty_out_gm,
+        example_inputs=(x,),
+        calibration_data=[(x,)],
+    )
+    assert empty_rep.after is not None
