@@ -30,6 +30,7 @@ the same adapter against the real ``markat._egraph_rs``.
 from __future__ import annotations
 
 import copy
+import math
 import os
 import warnings
 from typing import Any
@@ -41,6 +42,8 @@ from markat.egraph.core import (
     derived_const_bounds,
     interval_neg,
 )
+from markat.egraph.lazy_weights import is_symbolic_weight_op, propagate_weight_meta
+from markat.egraph.scheduler import partition_rules_by_tier
 from markat.egraph.slots import Layout, SymDim, canonical_dim, slot_algebra_enabled
 
 try:  # optional compiled acceleration
@@ -82,15 +85,63 @@ def standard_rule_names(backend: Any = None) -> list[str]:
     return [name for name in names if not name.startswith(_SLOT_ALGEBRA_RULE_PREFIXES)]
 
 
-def sdpa_head_rule_names(backend: Any = None) -> list[str]:
-    """Names of the head-split/merge-aware SDPA restructuring rules (MKT-1405)."""
+def _require_rs_module(backend: Any) -> Any:
     module = _rs if backend is None else backend
     if module is None:
         raise RuntimeError(
             "markat._egraph_rs is not installed; build it with "
             "`maturin develop --release` to use the e-graph engine"
         )
-    return list(module.RustEGraph.sdpa_head_rule_names())
+    return module
+
+
+def sdpa_head_rule_names(backend: Any = None) -> list[str]:
+    """Names of the head-split/merge-aware SDPA restructuring rules (MKT-1405)."""
+    return list(_require_rs_module(backend).RustEGraph.sdpa_head_rule_names())
+
+
+def horizontal_fusion_rule_names(backend: Any = None) -> list[str]:
+    """Names of the Tier-2 horizontal sibling fusion rules (MKT-1803)."""
+    return list(_require_rs_module(backend).RustEGraph.horizontal_fusion_rule_names())
+
+
+def affine_fold_rule_names(backend: Any = None) -> list[str]:
+    """Names of the opt-in Tier-2 affine/FiLM/trailing-scale folding rules (MKT-1804)."""
+    return list(_require_rs_module(backend).RustEGraph.affine_fold_rule_names())
+
+
+def idiom_structured_rule_names(backend: Any = None) -> list[str]:
+    """Names of the opt-in Tier-2 idiom, attention specialization, and structured weight rules (MKT-1805)."""
+    return list(_require_rs_module(backend).RustEGraph.idiom_structured_rule_names())
+
+
+def multistream_zipper_rule_names(backend: Any = None) -> list[str]:
+    """Names of the opt-in Tier-2 multi-stream zipper batching rules (MKT-1806)."""
+    return list(_require_rs_module(backend).RustEGraph.multistream_zipper_rule_names())
+
+
+def classify_rule_tier(name: str, backend: Any = None) -> str:
+    """Return ``'tier1'`` or ``'tier2'`` for a rule name via Rust (MKT-1802)."""
+    if not isinstance(name, str):
+        raise TypeError(f"rule name must be a string, got {type(name).__name__}")
+    return str(_require_rs_module(backend).RustEGraph.classify_rule_tier(name))
+
+
+def _filtered_tier_names(raw_names: Any) -> list[str]:
+    names = list(raw_names)
+    if slot_algebra_enabled():
+        return names
+    return [name for name in names if not name.startswith(_SLOT_ALGEBRA_RULE_PREFIXES)]
+
+
+def tier1_rule_names(backend: Any = None) -> list[str]:
+    """Tier-1 standard rule names, filtered by ``MARKAT_SLOT_ALGEBRA`` (MKT-1802)."""
+    return _filtered_tier_names(_require_rs_module(backend).RustEGraph.tier1_rule_names())
+
+
+def tier2_rule_names(backend: Any = None) -> list[str]:
+    """Tier-2 standard rule names, filtered by ``MARKAT_SLOT_ALGEBRA`` (MKT-1802)."""
+    return _filtered_tier_names(_require_rs_module(backend).RustEGraph.tier2_rule_names())
 
 
 def require_rust_extension() -> bool:
@@ -443,8 +494,13 @@ class EGraphEngine:
                         else child.meta.interval
                     )
         extra = (
-            (meta.contiguity, int(meta.fanout))
-            if meta is not None and (meta.contiguity is not None or meta.fanout != 0)
+            (meta.contiguity, int(meta.fanout), meta.error_bound)
+            if meta is not None
+            and (
+                meta.contiguity is not None
+                or meta.fanout != 0
+                or meta.error_bound is not None
+            )
             else ()
         )
         cid = self._graph.add(
@@ -464,35 +520,55 @@ class EGraphEngine:
             *extra,
         )
         canonical = ENode(node.op, canonical_args, node.attrs)
+        local_meta = meta
+        if is_symbolic_weight_op(canonical.op):
+            child_metas = [
+                self._classes[self.find(arg)].meta if self.find(arg) in self._classes else None
+                for arg in canonical.args
+            ]
+            local_meta = propagate_weight_meta(canonical, child_metas, meta)
         existing = self._classes.get(cid)
         if existing is not None:
-            if meta is not None:
-                if (bounds is not None and meta.const_bounds is None) or (
-                    interval is not None and meta.interval is None
+            if local_meta is not None:
+                if (bounds is not None and local_meta.const_bounds is None) or (
+                    interval is not None and local_meta.interval is None
                 ):
-                    merged = copy.copy(meta)
+                    merged = copy.copy(local_meta)
                     merged.const_bounds = bounds
                     merged.interval = interval
                     existing.meta.merge_from(merged)
                 else:
-                    existing.meta.merge_from(meta)
+                    existing.meta.merge_from(local_meta)
             existing.nodes[canonical] = None
             return cid
 
         class_meta = ClassMeta(
-            shape=meta.shape if meta is not None else None,
-            dtype=meta.dtype if meta is not None else None,
-            is_const=meta.is_const if meta is not None else False,
-            scalar_val=meta.scalar_val if meta is not None else None,
+            shape=local_meta.shape if local_meta is not None else None,
+            dtype=local_meta.dtype if local_meta is not None else None,
+            is_const=local_meta.is_const if local_meta is not None else False,
+            scalar_val=local_meta.scalar_val if local_meta is not None else None,
             const_bounds=bounds,
             interval=interval,
-            conflict=meta.conflict if meta is not None else None,
-            contiguity=meta.contiguity if meta is not None else None,
-            fanout=int(meta.fanout) if meta is not None else 0,
+            conflict=local_meta.conflict if local_meta is not None else None,
+            contiguity=local_meta.contiguity if local_meta is not None else None,
+            fanout=int(local_meta.fanout) if local_meta is not None else 0,
+            error_bound=local_meta.error_bound if local_meta is not None else None,
         )
         if canonical.args and canonical.op != "var":
             if all(self._classes[self.find(arg)].meta.is_const for arg in canonical.args):
                 class_meta.is_const = True
+        if class_meta.error_bound is None and canonical.args:
+            child_errs = [
+                self._classes[self.find(arg)].meta.error_bound
+                for arg in canonical.args
+                if self.find(arg) in self._classes
+                and self._classes[self.find(arg)].meta.error_bound is not None
+            ]
+            if child_errs:
+                if any(math.isnan(e) for e in child_errs if e is not None):
+                    class_meta.error_bound = float("nan")
+                else:
+                    class_meta.error_bound = max(e for e in child_errs if e is not None)
         self._classes[cid] = _ClassView(class_meta, {canonical: None})
         return cid
 
@@ -513,6 +589,20 @@ class EGraphEngine:
             survivor_view.nodes[node] = None
         survivor_view.meta.merge_from(merged.meta)
         return survivor
+
+    def class_error_bound(self, cid: int) -> float | None:
+        """Return the approximation error bound for e-class ``cid``."""
+        if hasattr(self._graph, "class_error_bound"):
+            return self._graph.class_error_bound(cid)
+        self._ensure_synced()
+        return self._classes[self.find(cid)].meta.error_bound
+
+    def set_protected_patterns(self, patterns: Any) -> None:
+        """Configure precision-lock protection patterns (MKT-230, MKT-1803)."""
+        pattern_list = list(patterns)
+        if not all(isinstance(pat, str) for pat in pattern_list):
+            raise TypeError("protected patterns must be strings")
+        self._graph.set_protected_patterns(pattern_list)
 
     def rebuild(self) -> None:
         self._graph.rebuild()
@@ -554,6 +644,38 @@ class EGraphEngine:
     ) -> list[str] | None:
         names = _rule_names(rules)
         triggered = self._graph.saturate_step(names, node_limit)
+        self._identity = False
+        self._stale = True
+        return triggered
+
+    def saturate_stratified(
+        self,
+        rules: list[Any],
+        tier1_max_iterations: int = 16,
+        tier1_node_limit: int = 25_000,
+        tier2_max_iterations: int = 16,
+        tier2_node_limit: int = 25_000,
+    ) -> list[str]:
+        """Run two-phase stratified saturation with isolated tier budgets (MKT-1802)."""
+        names = _rule_names(rules)
+        tier1_names, tier2_names = partition_rules_by_tier(names)
+        triggered: list[str] = []
+        for phase_names, max_iters, limit in (
+            (tier1_names, tier1_max_iterations, tier1_node_limit),
+            (tier2_names, tier2_max_iterations, tier2_node_limit),
+        ):
+            if not phase_names:
+                continue
+            for _ in range(max_iters):
+                if self.num_nodes >= limit:
+                    break
+                self.saturation_iterations += 1
+                step_rules = self._graph.saturate_step(phase_names, limit)
+                if step_rules is None:
+                    break
+                for rule_name in step_rules:
+                    if rule_name not in triggered:
+                        triggered.append(rule_name)
         self._identity = False
         self._stale = True
         return triggered
@@ -887,9 +1009,15 @@ def make_egraph() -> EGraphEngine:
 
 __all__ = [
     "EGraphEngine",
+    "classify_rule_tier",
     "make_egraph",
     "require_rust_extension",
     "rust_extension_available",
+    "affine_fold_rule_names",
+    "idiom_structured_rule_names",
+    "multistream_zipper_rule_names",
     "sdpa_head_rule_names",
     "standard_rule_names",
+    "tier1_rule_names",
+    "tier2_rule_names",
 ]

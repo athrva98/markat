@@ -346,6 +346,8 @@ class MarkatSimplifier:
         )
         allocator = RewriteKeyAllocator()
 
+        unified_mode = bool(self.config.algebraic.unified_egraph_mode)
+
         # 1. Frontend ingestion & baseline telemetry
         frontend_timer = _phase_timer_start(
             report, "frontend", self.config.record_phase_wall_time
@@ -360,8 +362,9 @@ class MarkatSimplifier:
         propagate_metadata(gm, norm_example, dynamic_shapes=dynamic_shapes)
         # Only the canonicalize sub-scan is gated (MKT-1354): ingest,
         # metadata propagation, cost evaluation and the baseline reference
-        # forwards below always run.
-        if canonicalize_has_candidates(_index_for("frontend")):
+        # forwards below always run. In unified e-graph mode, skip destructive
+        # external canonicalization before saturation.
+        if not unified_mode and canonicalize_has_candidates(_index_for("frontend")):
             _scan("frontend", gm)
             canonical_events = canonicalize_graph(gm, skip_rewrites=skip_rewrites)
             _invalidate_op_index()
@@ -388,7 +391,11 @@ class MarkatSimplifier:
         _phase_timer_stop(report, "frontend", frontend_timer)
 
         # 2. Phase 0: Multi-Camera / Multi-Stream Batch Vectorization (zippers N sensor stems into 1 batched stream!)
-        if self.config.robotics.enabled and self.config.robotics.enable_multistream_batching:
+        if (
+            not unified_mode
+            and self.config.robotics.enabled
+            and self.config.robotics.enable_multistream_batching
+        ):
             ms_timer = _phase_timer_start(
                 report, "multistream", self.config.record_phase_wall_time
             )
@@ -406,11 +413,20 @@ class MarkatSimplifier:
 
         # 3. Pre-pass runtime mask observation (catches dynamically constructed block-sparse masks)
         observed_masks: dict[str, torch.Tensor] = {}
-        if self.config.structural.enabled and self.config.structural.specialize_attention and cal_batches:
+        if (
+            not unified_mode
+            and self.config.structural.enabled
+            and self.config.structural.specialize_attention
+            and cal_batches
+        ):
             observed_masks = self.profiler.collect_masks(gm, cal_batches)
 
         # 3. Phase 1A: Attention structural specialization (MHA & SDPA -> BlockSparse / Causal / FastSDPA)
-        if self.config.structural.enabled and self.config.structural.specialize_attention:
+        if (
+            not unified_mode
+            and self.config.structural.enabled
+            and self.config.structural.specialize_attention
+        ):
             structural_timer = _phase_timer_start(
                 report, "structural_attention", self.config.record_phase_wall_time
             )
@@ -500,7 +516,50 @@ class MarkatSimplifier:
         algebraic_timer = _phase_timer_start(
             report, "algebraic", self.config.record_phase_wall_time
         )
-        if self.config.algebraic.enabled:
+        if unified_mode and self.config.algebraic.enabled:
+            template_stats = HierarchicalStats()
+            if self.config.algebraic.enable_egraph:
+                _scan("algebraic", gm)
+                unified_events = run_hierarchical_egraph_simplification(
+                    gm,
+                    config=self.config.algebraic,
+                    hardware=self.config.hardware,
+                    example_inputs=norm_example,
+                    dynamic_shapes=dynamic_shapes,
+                    skip_rewrites=skip_rewrites,
+                    verification_batches=cal_batches if self.config.verify_numerics else None,
+                    protected_module_patterns=tuple(
+                        self.config.quantization.protected_module_patterns
+                    ),
+                    stats=template_stats,
+                    target_backend=self.config.target_backend,
+                )
+                _record("algebraic", unified_events)
+            if self.config.structural.enabled or self.config.quantization.enabled:
+                resynth_declines: list[RewriteEvent] = []
+                _scan("linear_resynthesis", gm)
+                if resynthesize_linear_modules(gm, declines=resynth_declines) > 0:
+                    _cleanup_unused_submodules_and_buffers(gm)
+                if resynth_declines:
+                    _record("linear_resynthesis", resynth_declines)
+            else:
+                _record_resynthesis_skipped(gm, report)
+            propagate_metadata(gm, norm_example, dynamic_shapes=dynamic_shapes)
+            report.template_stats = (
+                {
+                    "templates": template_stats.templates,
+                    "instances": template_stats.instances,
+                    "saturated_templates": template_stats.saturated_templates,
+                    "instantiated_instances": template_stats.instantiated_instances,
+                    "fallback_templates": template_stats.fallback_templates,
+                    "fallback_instances": template_stats.fallback_instances,
+                }
+                if self.config.algebraic.enable_egraph
+                else None
+            )
+            if self.config.algebraic.enable_egraph:
+                report.add_phase_counters("algebraic", template_stats.egraph_counters())
+        elif self.config.algebraic.enabled:
             # Nested higher-order programs are simplified before the top-level
             # algebraic passes. The region transform never rewrites the outer
             # op's operands, so captured tensors remain explicit arguments.

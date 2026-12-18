@@ -42,6 +42,21 @@ from enum import Enum
 from typing import Iterable, Sequence
 
 
+class RuleTier(Enum):
+    """Stratification tier of a rewrite rule (MKT-1802)."""
+
+    TIER1 = "tier1"
+    TIER2 = "tier2"
+
+    @property
+    def rank(self) -> int:
+        """Priority rank: Tier 1 runs before Tier 2."""
+        return {
+            RuleTier.TIER1: 0,
+            RuleTier.TIER2: 1,
+        }[self]
+
+
 class RuleClass(Enum):
     """Scheduling class of a rewrite rule (see the module docstring)."""
 
@@ -57,6 +72,13 @@ class RuleClass(Enum):
             RuleClass.BRIDGE: 1,
             RuleClass.EXPANSIVE: 2,
         }[self]
+
+    @property
+    def tier(self) -> RuleTier:
+        """Stratification tier of this rule class (MKT-1802)."""
+        if self is RuleClass.SHRINKING:
+            return RuleTier.TIER1
+        return RuleTier.TIER2
 
 
 #: Per-iteration match quota for an expansive rule at backoff exponent 0.
@@ -134,6 +156,38 @@ _BRIDGE_RULES = frozenset(
         "ortho_mul_matmul",
         "sdpa_head_split_transpose",
         "sdpa_head_split_permute",
+        "horizontal_linear_fuse",
+        "horizontal_linear_bias_fuse",
+        "horizontal_conv1d_fuse",
+        "horizontal_conv1d_bias_fuse",
+        "horizontal_conv2d_fuse",
+        "horizontal_conv2d_bias_fuse",
+        "decomposed_attn_to_sdpa",
+        "sdpa_to_decomposed_attn",
+        "decomposed_attn_masked_to_sdpa",
+        "sdpa_masked_to_decomposed_attn",
+        "decomposed_rms_to_rms_norm",
+        "rms_norm_to_decomposed_rms",
+        "decomposed_rope_to_rope",
+        "rope_to_decomposed_rope",
+        "sinusoidal_pe_loop_to_batched_sin",
+        "batched_sin_to_sinusoidal_pe_loop",
+        "sdpa_to_block_sparse_attn",
+        "block_sparse_attn_to_sdpa",
+        "linear_to_svd",
+        "svd_to_linear",
+        "linear_block_diag_to_block_linear",
+        "block_linear_to_linear_block_diag",
+        "multistream_zipper_linear_batch",
+        "multistream_zipper_linear_bias_batch",
+        "multistream_zipper_conv1d_batch",
+        "multistream_zipper_conv1d_bias_batch",
+        "multistream_zipper_conv2d_batch",
+        "multistream_zipper_conv2d_bias_batch",
+        "multistream_zipper_layer_norm_batch",
+        "multistream_zipper_rms_norm_batch",
+        "multistream_zipper_whole_block_batch",
+        "multistream_zipper_unbatch",
     }
 )
 
@@ -172,6 +226,23 @@ def classify_rule(name: str) -> RuleClass:
             return RuleClass.SHRINKING
         return RuleClass.BRIDGE
     return RuleClass.BRIDGE
+
+
+def classify_rule_tier(name: str) -> RuleTier:
+    """Stratification tier of one rule name (MKT-1802)."""
+    return classify_rule(name).tier
+
+
+def partition_rules_by_tier(names: Sequence[str]) -> tuple[list[str], list[str]]:
+    """Partition rule names into ``(tier1, tier2)`` preserving order (MKT-1802)."""
+    tier1: list[str] = []
+    tier2: list[str] = []
+    for name in names:
+        if classify_rule_tier(name) is RuleTier.TIER1:
+            tier1.append(name)
+        else:
+            tier2.append(name)
+    return tier1, tier2
 
 
 def scheduled_rule_names(names: Sequence[str]) -> list[str]:
@@ -338,10 +409,13 @@ __all__ = [
     "BASE_EXPANSIVE_QUOTA",
     "MAX_BACKOFF_EXPONENT",
     "RuleClass",
+    "RuleTier",
     "SchedulerState",
     "classify_rule",
+    "classify_rule_tier",
     "expansive_quota",
     "is_pressured",
     "match_utility",
+    "partition_rules_by_tier",
     "scheduled_rule_names",
 ]

@@ -69,9 +69,18 @@ def test_classification_covers_every_standard_rule_exactly_once() -> None:
     assert classify_rule("ortho_mul_matmul") is RuleClass.BRIDGE
     assert classify_rule("sdpa_head_split_transpose") is RuleClass.BRIDGE
     assert classify_rule("sdpa_head_split_permute") is RuleClass.BRIDGE
+    for h_rule in (
+        "horizontal_linear_fuse",
+        "horizontal_linear_bias_fuse",
+        "horizontal_conv1d_fuse",
+        "horizontal_conv1d_bias_fuse",
+        "horizontal_conv2d_fuse",
+        "horizontal_conv2d_bias_fuse",
+    ):
+        assert classify_rule(h_rule) is RuleClass.BRIDGE
     if HAVE_RS:
         names = _rs_bridge.standard_rule_names()
-        assert len(names) == 76
+        assert len(names) == 82
         classes = {name: classify_rule(name) for name in names}
         assert set(classes.values()) == set(RuleClass)
         expansive = {n for n, c in classes.items() if c is RuleClass.EXPANSIVE}
@@ -91,7 +100,7 @@ def test_classification_covers_every_standard_rule_exactly_once() -> None:
         }
         assert counts == {
             RuleClass.SHRINKING: 34,
-            RuleClass.BRIDGE: 34,
+            RuleClass.BRIDGE: 40,
             RuleClass.EXPANSIVE: 8,
         }
 

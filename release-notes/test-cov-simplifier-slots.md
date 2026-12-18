@@ -1,0 +1,1 @@
+- Add unit tests in `tests/test_egraph_multistream_unified.py` and `tests/test_egraph_slots.py` covering edge-case branches in `markat.simplifier` and `markat.egraph.slots` (MKT-1806).

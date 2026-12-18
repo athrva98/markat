@@ -1,0 +1,1 @@
+- Added deterministic `.ponnx` -> standard `.onnx` materializer (`materialize_onnx`, `MaterializationReport`) and `.ponnx.lock.json` choice lockfile replay (`PonnXLockfile`, `read_lockfile`, `write_lockfile`) in `markat.ponnx` (MKT-1814).

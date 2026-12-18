@@ -1,0 +1,1 @@
+- Added unit tests in `tests/test_quant_ponnx_choices.py` and `tests/test_resolve_cache_cli.py` covering edge-case branches in `markat.quantization.ponnx_choices` and `markat.resolve.cache`.

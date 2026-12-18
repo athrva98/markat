@@ -1,0 +1,587 @@
+# Copyright 2026 Athrva Pandhare
+# SPDX-License-Identifier: Apache-2.0
+
+"""Unit tests for Stage-2 whole-graph coordinate descent, pair swaps & monotonicity floor."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import numpy as np
+import onnx
+from onnx import TensorProto, helper, numpy_helper
+import pytest
+import torch
+
+from markat.benchmark import LatencyStats, OrtEpOracle, compute_latency_stats
+from markat.ponnx import (
+    CHOICE_SITE_OP,
+    PONNX_DOMAIN,
+    PONNX_OPSET_VERSION,
+    PonnXLockfile,
+    WeightRecipe,
+    WeightRecipeTable,
+    attach_weight_recipes,
+    make_choice_site_node,
+)
+from markat.resolve import (
+    Stage1ScreeningResult,
+    Stage2ResolutionResult,
+    resolve_whole_graph,
+)
+
+
+def _cand_graph(op_type: str, tag: str, *, weight_name: str | None = None) -> onnx.GraphProto:
+    x_vi = helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])
+    y_vi = helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])
+    if weight_name is not None:
+        node = helper.make_node(op_type, ["x", weight_name], ["y"], name=f"{tag}_{op_type}")
+    else:
+        node = helper.make_node(op_type, ["x"], ["y"], name=f"{tag}_{op_type}")
+    return helper.make_graph([node], f"cand_{tag}", [x_vi], [y_vi])
+
+
+def _make_two_site_ponnx(
+    *,
+    num_cands_a: int = 3,
+    num_cands_b: int = 3,
+    with_middle_relu: bool = True,
+    with_recipe_weight: bool = False,
+) -> tuple[onnx.ModelProto, dict[str, torch.Tensor]]:
+    ops_a = ["Relu", "Sigmoid", "Tanh", "Identity"][:num_cands_a]
+    ops_b = ["Relu", "Tanh", "Sigmoid", "Identity"][:num_cands_b]
+
+    cands_a = []
+    for idx, op in enumerate(ops_a):
+        if with_recipe_weight and idx == 1:
+            cands_a.append(_cand_graph("Add", f"a{idx}", weight_name="bias_scaled"))
+        else:
+            cands_a.append(_cand_graph(op, f"a{idx}"))
+
+    cands_b = [_cand_graph(op, f"b{idx}") for idx, op in enumerate(ops_b)]
+
+    node_a = make_choice_site_node(
+        site_id="site_a",
+        choice_group_id="grp_a",
+        candidates=cands_a,
+        candidate_meta=[{"idx": i} for i in range(len(cands_a))],
+        inputs=["model_in"],
+        outputs=["mid_a"],
+    )
+    nodes = [node_a]
+    b_in = "mid_a"
+    if with_middle_relu:
+        nodes.append(helper.make_node("Identity", ["mid_a"], ["mid_b"], name="bridge_id"))
+        b_in = "mid_b"
+
+    node_b = make_choice_site_node(
+        site_id="site_b",
+        choice_group_id="grp_b",
+        candidates=cands_b,
+        candidate_meta=[{"idx": i} for i in range(len(cands_b))],
+        inputs=[b_in],
+        outputs=["model_out"],
+    )
+    nodes.append(node_b)
+
+    in_vi = helper.make_tensor_value_info("model_in", TensorProto.FLOAT, [1, 4])
+    out_vi = helper.make_tensor_value_info("model_out", TensorProto.FLOAT, [1, 4])
+    graph = helper.make_graph(nodes, "two_site_ponnx", [in_vi], [out_vi])
+    model = helper.make_model(
+        graph,
+        opset_imports=[
+            helper.make_opsetid("", 17),
+            helper.make_opsetid(PONNX_DOMAIN, PONNX_OPSET_VERSION),
+        ],
+    )
+    base_weights: dict[str, torch.Tensor] = {}
+    if with_recipe_weight:
+        table = WeightRecipeTable(
+            recipes={
+                "bias_scaled": WeightRecipe(
+                    op="w_scale",
+                    inputs=("bias_raw", "scale_vec"),
+                    params={"axis": 0},
+                )
+            }
+        )
+        attach_weight_recipes(model, table)
+        base_weights = {
+            "bias_raw": torch.ones((4,), dtype=torch.float32),
+            "scale_vec": torch.full((4,), 0.5, dtype=torch.float32),
+        }
+    return model, base_weights
+
+
+def _signature_from_model(model: onnx.ModelProto) -> tuple[str, str]:
+    ops_a = [n.op_type for n in model.graph.node if n.name.startswith("site_a__")]
+    ops_b = [n.op_type for n in model.graph.node if n.name.startswith("site_b__")]
+    return (ops_a[0] if ops_a else "", ops_b[0] if ops_b else "")
+
+
+class _LookupOracle:
+    """Deterministic table-driven RuntimeOracle keyed by materialized node ops."""
+
+    def __init__(
+        self,
+        latency_table: dict[tuple[str, str], float],
+        *,
+        default_ms: float = 20.0,
+        jitter_ms: float = 0.0,
+        profile_trace: Any | None = None,
+        timed_iters: int = 10,
+    ) -> None:
+        self.latency_table = latency_table
+        self.default_ms = default_ms
+        self.jitter_ms = jitter_ms
+        self.profile_trace = profile_trace
+        self.timed_iters = timed_iters
+        self.calls: list[tuple[str, str]] = []
+
+    def benchmark(
+        self,
+        model_path_or_proto: Any,
+        input_feed: Any,
+        warmup_iters: int = 10,
+        timed_iters: int = 50,
+        enable_profiling: bool = False,
+    ) -> LatencyStats:
+        _ = (input_feed, warmup_iters, timed_iters)
+        sig = _signature_from_model(model_path_or_proto)
+        self.calls.append(sig)
+        lat = self.latency_table.get(sig, self.default_ms)
+        if self.jitter_ms == 0.0:
+            samples = [lat] * self.timed_iters
+        else:
+            offsets = np.linspace(-self.jitter_ms, self.jitter_ms, self.timed_iters)
+            samples = [max(1.0e-6, lat + float(off)) for off in offsets]
+        trace = self.profile_trace if enable_profiling else None
+        return compute_latency_stats(samples, profile_trace_opt=trace, seed=0)
+
+
+def test_stage2_adversarial_boundary_clash_pair_swap_recovers_optimum() -> None:
+    """Stage-1 local winners clash at A->B; pair-swap recovers global optimum (2, 2)."""
+    ponnx_model, _ = _make_two_site_ponnx(num_cands_a=3, num_cands_b=3)
+    # Candidate op mapping:
+    #   grp_a: 0=Relu, 1=Sigmoid (Stage-1 winner), 2=Tanh
+    #   grp_b: 0=Relu, 1=Tanh    (Stage-1 winner), 2=Sigmoid
+    # Baseline (0, 0) = (Relu, Relu) -> 10.0 ms
+    # Stage-1 init (1, 1) = (Sigmoid, Tanh) -> 14.0 ms (boundary clash!)
+    # Single-site coordinate moves from (1, 1):
+    #   (2, 1) = (Tanh, Tanh) -> 15.0 ms (rejected)
+    #   (0, 1) = (Relu, Tanh) -> 12.0 ms (accepted over 14.0 ms)
+    # Single-site coordinate moves from (0, 1):
+    #   (0, 2) = (Relu, Sigmoid) -> 15.0 ms (rejected)
+    #   (0, 0) = (Relu, Relu) -> 10.0 ms (accepted over 12.0 ms, cached!)
+    # Pair-swap on (grp_a, grp_b) from (0, 0) tests (2, 2) = (Tanh, Sigmoid) -> 6.0 ms!
+    table = {
+        ("Relu", "Relu"): 10.0,
+        ("Sigmoid", "Tanh"): 14.0,
+        ("Tanh", "Tanh"): 15.0,
+        ("Relu", "Tanh"): 12.0,
+        ("Relu", "Sigmoid"): 15.0,
+        ("Tanh", "Sigmoid"): 6.0,
+    }
+    oracle = _LookupOracle(table, default_ms=16.0)
+    stage1 = Stage1ScreeningResult(
+        winner_choices={"grp_a": 1, "grp_b": 1},
+        rankings={"grp_a": [1, 2, 0], "grp_b": [1, 2, 0]},
+        relative_latency_shares={"grp_a": 0.6, "grp_b": 0.4},
+    )
+    feed = {"model_in": np.ones((1, 4), dtype=np.float32)}
+
+    result = resolve_whole_graph(ponnx_model, stage1, oracle, feed, max_evaluations=20)
+
+    assert isinstance(result, Stage2ResolutionResult)
+    assert result.winning_choices == {"grp_a": 2, "grp_b": 2}
+    assert result.winning_stats.p50_ms == pytest.approx(6.0)
+    assert result.baseline_stats.p50_ms == pytest.approx(10.0)
+    assert result.fell_back_to_baseline is False
+    assert result.evaluations_used <= 20
+    assert result.lockfile == PonnXLockfile(
+        choices={"grp_a": 2, "grp_b": 2},
+        measured_latency_ms=6.0,
+    )
+    onnx.checker.check_model(result.winning_model)
+    assert not any(
+        n.op_type == CHOICE_SITE_OP and n.domain == PONNX_DOMAIN
+        for n in result.winning_model.graph.node
+    )
+
+
+def test_stage2_monotonicity_floor_forces_fallback_to_baseline() -> None:
+    """When all non-baseline configurations are slower than c_base, fall back to c_base."""
+    ponnx_model, _ = _make_two_site_ponnx(num_cands_a=2, num_cands_b=2)
+    table = {
+        ("Relu", "Relu"): 5.0,  # c_base = (0, 0)
+        ("Sigmoid", "Tanh"): 9.0,  # c_init = (1, 1)
+        ("Relu", "Tanh"): 7.0,
+        ("Sigmoid", "Relu"): 8.0,
+    }
+    oracle = _LookupOracle(table, jitter_ms=0.1)
+    # Give rankings that omit 0 so coordinate descent only tries 1, leaving best worse than 0
+    # Wait: _candidate_order includes 0..K-1, so if (0, 0) is faster it could be found by search;
+    # to test the floor specifically, make c_init=(1, 1) at 9.0, (0, 1)=7.0, (1, 0)=8.0, and
+    # set max_evaluations=2 so only c_base and c_init are measured!
+    stage1 = Stage1ScreeningResult(
+        winner_choices={"grp_a": 1, "grp_b": 1},
+        rankings={"grp_a": [1, 0], "grp_b": [1, 0]},
+        relative_latency_shares={"grp_a": 0.5, "grp_b": 0.5},
+    )
+    feed = {"model_in": np.ones((1, 4), dtype=np.float32)}
+
+    result = resolve_whole_graph(ponnx_model, stage1, oracle, feed, max_evaluations=2)
+
+    assert result.evaluations_used == 2
+    assert result.fell_back_to_baseline is True
+    assert result.winning_choices == {"grp_a": 0, "grp_b": 0}
+    assert result.winning_stats.p50_ms == pytest.approx(5.0)
+    assert _signature_from_model(result.winning_model) == ("Relu", "Relu")
+
+
+def test_stage2_monotonicity_floor_statistical_regression() -> None:
+    """Floor triggers fallback when candidate has equal p50 but significantly worse mean."""
+    ponnx_model, _ = _make_two_site_ponnx(num_cands_a=2, num_cands_b=2)
+
+    class _SkewedOracle:
+        def benchmark(
+            self,
+            model_path_or_proto: Any,
+            input_feed: Any,
+            warmup_iters: int = 10,
+            timed_iters: int = 50,
+            enable_profiling: bool = False,
+        ) -> LatencyStats:
+            _ = (input_feed, warmup_iters, timed_iters, enable_profiling)
+            sig = _signature_from_model(model_path_or_proto)
+            if sig == ("Relu", "Relu"):
+                return compute_latency_stats([5.0] * 10, seed=0)
+            # Same p50=5.0, but heavy tail makes mean significantly higher
+            return compute_latency_stats([5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 15.0, 15.0, 15.0, 15.0], seed=0)
+
+    stage1 = Stage1ScreeningResult(
+        winner_choices={"grp_a": 1, "grp_b": 0},
+        rankings={"grp_a": [1, 0], "grp_b": [0, 1]},
+        relative_latency_shares={"grp_a": 0.9, "grp_b": 0.1},
+    )
+    result = resolve_whole_graph(
+        ponnx_model,
+        stage1,
+        _SkewedOracle(),
+        {"model_in": np.ones((1, 4), dtype=np.float32)},
+        max_evaluations=5,
+    )
+    assert result.fell_back_to_baseline is True
+    assert result.winning_choices == {"grp_a": 0, "grp_b": 0}
+
+
+def test_stage2_evaluation_budget_enforcement_and_caching() -> None:
+    """Evaluation count never exceeds max_evaluations and repeated configs use cache."""
+    ponnx_model, _ = _make_two_site_ponnx(num_cands_a=3, num_cands_b=3)
+    table = {
+        ("Relu", "Relu"): 10.0,
+        ("Sigmoid", "Tanh"): 8.0,
+    }
+    oracle = _LookupOracle(table, default_ms=9.0)
+    stage1 = Stage1ScreeningResult(
+        winner_choices={"grp_a": 1, "grp_b": 1},
+        rankings={"grp_a": [1], "grp_b": [1, 0]},
+        relative_latency_shares={"grp_a": 0.7, "grp_b": 0.3},
+    )
+    feed = {"model_in": np.ones((1, 4), dtype=np.float32)}
+
+    res_one = resolve_whole_graph(ponnx_model, stage1, oracle, feed, max_evaluations=1)
+    assert res_one.evaluations_used == 1
+    assert res_one.fell_back_to_baseline is True
+    assert res_one.winning_choices == {"grp_a": 0, "grp_b": 0}
+
+    oracle_three = _LookupOracle(table, default_ms=9.0)
+    res_three = resolve_whole_graph(ponnx_model, stage1, oracle_three, feed, max_evaluations=3)
+    assert res_three.evaluations_used == 3
+    assert len(oracle_three.calls) == 3
+    assert res_three.fell_back_to_baseline is False
+    assert res_three.winning_choices == {"grp_a": 1, "grp_b": 1}
+
+    # Budget exhaustion inside pair-swap loop on 3x3 graph
+    oracle_seven = _LookupOracle(
+        {("Relu", "Relu"): 10.0, ("Sigmoid", "Tanh"): 9.0},
+        default_ms=12.0,
+    )
+    res_seven = resolve_whole_graph(ponnx_model, stage1, oracle_seven, feed, max_evaluations=7)
+    assert res_seven.evaluations_used == 7
+    assert len(oracle_seven.calls) == 7
+    assert res_seven.fell_back_to_baseline is False
+
+
+def test_stage2_profile_trace_prioritization_and_base_weights() -> None:
+    """ORT profile trace prioritizes bottleneck group and base_weights materialize cleanly."""
+    ponnx_model, base_weights = _make_two_site_ponnx(
+        num_cands_a=2,
+        num_cands_b=2,
+        with_middle_relu=False,
+        with_recipe_weight=True,
+    )
+    # Profile trace attributes high duration to site_b__b1_Tanh -> grp_b ranked first
+    ort_trace = {
+        "traceEvents": [
+            {
+                "cat": "Node",
+                "name": "site_a__a1_Add_kernel_time",
+                "dur": 500,
+                "args": {"op_name": "Add", "provider": "CPUExecutionProvider"},
+            },
+            {
+                "cat": "Node",
+                "name": "site_b__b1_Tanh_kernel_time",
+                "dur": 9000,
+                "args": {"op_name": "Tanh", "provider": "CPUExecutionProvider"},
+            },
+        ]
+    }
+    table = {
+        ("Relu", "Relu"): 10.0,  # (0, 0)
+        ("Add", "Tanh"): 9.0,  # (1, 1)
+        ("Add", "Relu"): 4.0,  # (1, 0) -> grp_b swap to 0 wins immediately!
+        ("Relu", "Tanh"): 11.0,
+    }
+    oracle = _LookupOracle(table, profile_trace=ort_trace)
+    stage1 = Stage1ScreeningResult(
+        winner_choices={"grp_a": 1, "grp_b": 1},
+        rankings={"grp_a": [1, 0], "grp_b": [1, 0]},
+        relative_latency_shares={"grp_a": 0.8, "grp_b": 0.2},
+    )
+    feed = {"model_in": np.ones((1, 4), dtype=np.float32)}
+
+    # With max_evaluations=3: (0,0), (1,1), and 1st coordinate move must be grp_b -> (1, 0) = 4.0 ms!
+    result = resolve_whole_graph(
+        ponnx_model,
+        stage1,
+        oracle,
+        feed,
+        base_weights=base_weights,
+        max_evaluations=3,
+        adjacent_pairs=[("grp_a", "grp_b"), ("grp_a", "grp_a")],
+    )
+    assert result.winning_choices == {"grp_a": 1, "grp_b": 0}
+    assert result.winning_stats.p50_ms == pytest.approx(4.0)
+    assert result.fell_back_to_baseline is False
+
+    # Verify materialized model runs cleanly on OrtEpOracle
+    ort_oracle = OrtEpOracle("cpu")
+    ort_stats = ort_oracle.benchmark(result.winning_model, feed, warmup_iters=1, timed_iters=2)
+    assert ort_stats.p50_ms > 0.0
+
+
+def test_stage2_no_choice_groups_and_identical_init() -> None:
+    """Empty ChoiceSite graphs and c_init == c_base execute cleanly without extra evals."""
+    in_vi = helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])
+    out_vi = helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])
+    plain_graph = helper.make_graph(
+        [helper.make_node("Relu", ["x"], ["y"], name="plain_relu")],
+        "plain",
+        [in_vi],
+        [out_vi],
+    )
+    plain_model = helper.make_model(plain_graph, opset_imports=[helper.make_opsetid("", 17)])
+    stage1_empty = Stage1ScreeningResult(
+        winner_choices={},
+        rankings={},
+        relative_latency_shares={},
+    )
+    oracle = _LookupOracle({}, default_ms=3.0)
+    res_plain = resolve_whole_graph(
+        plain_model,
+        stage1_empty,
+        oracle,
+        {"x": np.ones((1, 4), dtype=np.float32)},
+    )
+    assert res_plain.winning_choices == {}
+    assert res_plain.evaluations_used == 1
+    assert res_plain.fell_back_to_baseline is False
+
+    # c_init == c_base case
+    ponnx_model, _ = _make_two_site_ponnx(num_cands_a=2, num_cands_b=2)
+    stage1_base = Stage1ScreeningResult(
+        winner_choices={"grp_a": 0, "grp_b": 0},
+        rankings={"grp_a": [0, 1], "grp_b": [0, 1]},
+        relative_latency_shares={"grp_a": 0.5, "grp_b": 0.5},
+    )
+    oracle2 = _LookupOracle({("Relu", "Relu"): 2.0}, default_ms=5.0)
+    res_base = resolve_whole_graph(
+        ponnx_model,
+        stage1_base,
+        oracle2,
+        {"model_in": np.ones((1, 4), dtype=np.float32)},
+        max_evaluations=10,
+    )
+    assert res_base.winning_choices == {"grp_a": 0, "grp_b": 0}
+    assert res_base.fell_back_to_baseline is False
+    assert res_base.evaluations_used == 4
+
+
+def test_stage2_invalid_inputs_raise_value_error() -> None:
+    """Invalid parameters, out-of-range choices, and mismatched groups fail fast."""
+    ponnx_model, _ = _make_two_site_ponnx(num_cands_a=2, num_cands_b=2)
+    stage1 = Stage1ScreeningResult(
+        winner_choices={"grp_a": 0, "grp_b": 0},
+        rankings={"grp_a": [0, 1], "grp_b": [0, 1]},
+        relative_latency_shares={"grp_a": 0.5, "grp_b": 0.5},
+    )
+    oracle = _LookupOracle({("Relu", "Relu"): 2.0})
+    feed = {"model_in": np.ones((1, 4), dtype=np.float32)}
+
+    with pytest.raises(ValueError, match="max_evaluations"):
+        resolve_whole_graph(ponnx_model, stage1, oracle, feed, max_evaluations=0)
+    with pytest.raises(ValueError, match="max_evaluations"):
+        resolve_whole_graph(ponnx_model, stage1, oracle, feed, max_evaluations=True)
+    with pytest.raises(ValueError, match="alpha"):
+        resolve_whole_graph(ponnx_model, stage1, oracle, feed, alpha=1.5)
+    with pytest.raises(ValueError, match="adjacent_pairs"):
+        resolve_whole_graph(
+            ponnx_model,
+            stage1,
+            oracle,
+            feed,
+            adjacent_pairs=[("grp_a", "unknown_group")],
+        )
+    bad_pairs: Any = [("grp_a",)]
+    with pytest.raises(ValueError, match="2-tuples"):
+        resolve_whole_graph(
+            ponnx_model,
+            stage1,
+            oracle,
+            feed,
+            adjacent_pairs=bad_pairs,
+        )
+
+    bad_stage1 = Stage1ScreeningResult(
+        winner_choices={"grp_a": 99, "grp_b": 0},
+        rankings={},
+        relative_latency_shares={},
+    )
+    with pytest.raises(ValueError, match="out of range"):
+        resolve_whole_graph(ponnx_model, bad_stage1, oracle, feed)
+
+    # Mismatched candidate counts across two sites sharing grp_dup
+    s1 = make_choice_site_node(
+        site_id="s1",
+        choice_group_id="grp_dup",
+        candidates=[_cand_graph("Relu", "1a"), _cand_graph("Tanh", "1b")],
+        candidate_meta=[{"idx": 0}, {"idx": 1}],
+        inputs=["x"],
+        outputs=["m"],
+    )
+    s2 = make_choice_site_node(
+        site_id="s2",
+        choice_group_id="grp_dup",
+        candidates=[_cand_graph("Relu", "2a")],
+        candidate_meta=[{"idx": 0}],
+        inputs=["m"],
+        outputs=["y"],
+    )
+    bad_graph = helper.make_graph(
+        [s1, s2],
+        "bad_dup",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+    )
+    bad_model = helper.make_model(
+        bad_graph,
+        opset_imports=[
+            helper.make_opsetid("", 17),
+            helper.make_opsetid(PONNX_DOMAIN, PONNX_OPSET_VERSION),
+        ],
+    )
+    with pytest.raises(ValueError, match="mismatched candidate counts"):
+        resolve_whole_graph(bad_model, stage1, oracle, {"x": np.ones((1, 4), dtype=np.float32)})
+
+
+def test_stage2_helper_edge_branches() -> None:
+    from markat.resolve.stage2 import (
+        _candidate_order,
+        _inspect_ponnx_groups,
+        _normalize_adjacent_pairs,
+        _prepare_working_ponnx,
+    )
+
+    # 50->49: _attach_base_weights skips names already in initializers
+    x_vi = helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])
+    y_vi = helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])
+    existing_init = numpy_helper.from_array(np.ones((4,), dtype=np.float32), name="w_exist")
+    base_g = helper.make_graph(
+        [helper.make_node("Add", ["x", "w_exist"], ["y"])],
+        "g_bw",
+        [x_vi],
+        [y_vi],
+        initializer=[existing_init],
+    )
+    base_m = helper.make_model(base_g, ir_version=10, opset_imports=[helper.make_opsetid("", 17)])
+    attached = _prepare_working_ponnx(
+        base_m,
+        {"w_exist": torch.zeros(4), "w_new": torch.ones(4)},
+    )
+    init_names = [i.name for i in attached.graph.initializer]
+    assert init_names.count("w_exist") == 1
+    assert "w_new" in init_names
+
+    # 78->84, 88->90, 92->94, 94->91, 102->101, 104->101: _inspect_ponnx_groups edge cases
+    cx = helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])
+    cy = helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])
+    unnamed_cand = helper.make_graph([helper.make_node("Relu", ["x"], ["y"])], "c_unnamed", [cx], [cy])
+    named_cand = helper.make_graph(
+        [helper.make_node("Tanh", ["x"], ["y"], name="n_tanh")], "c_named", [cx], [cy]
+    )
+
+    # Site without site_id attribute (88->90, 92->94, 94->91)
+    s_no_id = helper.make_node(
+        CHOICE_SITE_OP,
+        ["x"],
+        ["a1"],
+        name="site_no_id",
+        domain=PONNX_DOMAIN,
+        choice_group_id="grp_a",
+        candidates=[unnamed_cand, named_cand],
+    )
+    # Tied site in grp_a consuming a1 (78->84, 102->101)
+    s_a2 = make_choice_site_node(
+        site_id="site_a2",
+        choice_group_id="grp_a",
+        candidates=[unnamed_cand, named_cand],
+        candidate_meta=[{}, {}],
+        inputs=["a1"],
+        outputs=["a2"],
+    )
+    # Two sites in grp_b both consuming grp_a -> duplicate pair (grp_a, grp_b) (104->101)
+    s_b1 = make_choice_site_node(
+        site_id="site_b1",
+        choice_group_id="grp_b",
+        candidates=[unnamed_cand, named_cand],
+        candidate_meta=[{}, {}],
+        inputs=["a2"],
+        outputs=["b1"],
+    )
+    s_b2 = make_choice_site_node(
+        site_id="site_b2",
+        choice_group_id="grp_b",
+        candidates=[unnamed_cand, named_cand],
+        candidate_meta=[{}, {}],
+        inputs=["a2"],
+        outputs=["y"],
+    )
+    inspect_g = helper.make_graph([s_no_id, s_a2, s_b1, s_b2], "inspect_g", [x_vi], [y_vi])
+    group_ids, num_cands, node_map, pairs = _inspect_ponnx_groups(inspect_g)
+    assert group_ids == ["grp_a", "grp_b"]
+    assert num_cands == {"grp_a": 2, "grp_b": 2}
+    assert node_map["n_tanh"] == "grp_b"
+    assert pairs == [("grp_a", "grp_b")]
+
+    # 147->136: _normalize_adjacent_pairs deduplicates reversed pairs
+    norm_pairs = _normalize_adjacent_pairs(
+        [("grp_a", "grp_b"), ("grp_b", "grp_a"), ("grp_a", "grp_a")],
+        [],
+        {"grp_a", "grp_b"},
+    )
+    assert norm_pairs == [("grp_a", "grp_b")]
+
+    # 162->161: _candidate_order ignores out-of-range and duplicate indices
+    assert _candidate_order("grp_a", 3, {"grp_a": [99, 1, 1, -1]}) == [1, 0, 2]

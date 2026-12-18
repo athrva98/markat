@@ -24,6 +24,7 @@ fn meta(shape: &[i64]) -> ClassMeta {
         interval: None,
         contiguity: None,
         fanout: 0,
+        error_bound: None,
     }
 }
 

@@ -2078,6 +2078,593 @@ fn solve_single_core(
     }
 }
 
+/// One Pareto-undominated DAG candidate returned by [`extract_pareto_k`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParetoCandidate {
+    /// `Some(node_index)` (into the input `island.nodes`) for each materialised
+    /// e-class, `None` otherwise.
+    pub selection: Vec<Option<usize>>,
+    /// Exact 5-axis DAG cost vector evaluated on `island` via `dag_cost_vec`.
+    pub cost_vec: crate::cost::CostVec,
+    /// Whether the underlying scalarized solve proved optimality.
+    pub exact: bool,
+    /// Branch-and-bound expansions spent by the solve that produced this candidate.
+    pub expansions: usize,
+}
+
+#[derive(Clone, Copy)]
+enum ScalarMode {
+    WeightedSum,
+    Chebyshev,
+}
+
+#[inline]
+fn cost_vec_axes(v: &crate::cost::CostVec) -> [f64; 5] {
+    [
+        v.flops,
+        v.mem_bytes,
+        v.op_launches,
+        v.layout_copies,
+        v.peak_live_bytes,
+    ]
+}
+
+fn normalize_cost_vecs(costs: &[crate::cost::CostVec]) -> Vec<[f64; 5]> {
+    let mut min_ax = [f64::INFINITY; 5];
+    let mut max_ax = [f64::NEG_INFINITY; 5];
+    for c in costs {
+        for (a, &val) in cost_vec_axes(c).iter().enumerate() {
+            if val.is_finite() {
+                if val < min_ax[a] {
+                    min_ax[a] = val;
+                }
+                if val > max_ax[a] {
+                    max_ax[a] = val;
+                }
+            }
+        }
+    }
+    let mut normed = Vec::with_capacity(costs.len());
+    for c in costs {
+        let mut row = [0.0_f64; 5];
+        for (a, &val) in cost_vec_axes(c).iter().enumerate() {
+            if !val.is_finite() {
+                row[a] = 1e6;
+            } else {
+                let range = max_ax[a] - min_ax[a];
+                row[a] = if range > 0.0 {
+                    (val - min_ax[a]) / range
+                } else {
+                    0.0
+                };
+            }
+        }
+        normed.push(row);
+    }
+    normed
+}
+
+fn prune_dominated_enodes(
+    island: &Island,
+    node_costs: &[crate::cost::CostVec],
+) -> (Island, Vec<usize>, Vec<crate::cost::CostVec>) {
+    let nodes_of = island.nodes_of();
+    let mut alive = vec![true; island.nodes.len()];
+    for class_nodes in &nodes_of {
+        for &j in class_nodes {
+            for &i in class_nodes {
+                if i != j
+                    && island.nodes[i].children == island.nodes[j].children
+                    && node_costs[i].dominates(&node_costs[j])
+                {
+                    alive[j] = false;
+                    break;
+                }
+            }
+        }
+    }
+    let kept_orig_indices: Vec<usize> = (0..island.nodes.len()).filter(|&i| alive[i]).collect();
+    let mut pruned_nodes = Vec::with_capacity(kept_orig_indices.len());
+    let mut pruned_costs = Vec::with_capacity(kept_orig_indices.len());
+    for &orig_idx in &kept_orig_indices {
+        pruned_nodes.push(island.nodes[orig_idx].clone());
+        pruned_costs.push(node_costs[orig_idx]);
+    }
+    let mut pruned_island = Island::new(island.num_classes, pruned_nodes, island.roots.clone());
+    if !island.class_bytes.is_empty() {
+        pruned_island = pruned_island.with_class_bytes(island.class_bytes.clone());
+    }
+    (pruned_island, kept_orig_indices, pruned_costs)
+}
+
+fn pareto_scalar_schedule() -> Vec<(ScalarMode, [f64; 5], bool)> {
+    const AUG: f64 = 1e-4;
+    let mut schedule = Vec::new();
+    // 1. Balanced baseline.
+    schedule.push((ScalarMode::WeightedSum, [0.2; 5], false));
+    // 2. Five augmented corner weights.
+    for axis in 0..5 {
+        let mut w = [AUG; 5];
+        w[axis] = 1.0;
+        schedule.push((ScalarMode::WeightedSum, w, false));
+    }
+    // 3. Balanced Chebyshev.
+    schedule.push((ScalarMode::Chebyshev, [0.2; 5], false));
+    // 4. Pairwise Chebyshev weights across all 10 axis pairs.
+    for a in 0..5 {
+        for b in (a + 1)..5 {
+            let mut w = [AUG; 5];
+            w[a] = 0.5;
+            w[b] = 0.5;
+            schedule.push((ScalarMode::Chebyshev, w, false));
+        }
+    }
+    // 5. Skewed Chebyshev weights per axis.
+    for axis in 0..5 {
+        let mut w = [0.075; 5];
+        w[axis] = 0.7;
+        schedule.push((ScalarMode::Chebyshev, w, false));
+    }
+    schedule
+}
+
+#[inline]
+fn hash_mix_u64(state: u64, value: u64) -> u64 {
+    let mut z = state ^ value;
+    z = z.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    z ^= z >> 30;
+    z = z.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z ^= z >> 27;
+    z = z.wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+#[inline]
+fn hash_bytes(mut state: u64, bytes: &[u8]) -> u64 {
+    state = hash_mix_u64(state, bytes.len() as u64);
+    for &b in bytes {
+        state = hash_mix_u64(state, b as u64);
+    }
+    state
+}
+
+fn hash_attr(state: u64, attr: &crate::egraph::Attr) -> u64 {
+    match attr {
+        crate::egraph::Attr::Str(s) => hash_bytes(hash_mix_u64(state, 1), s.as_bytes()),
+        crate::egraph::Attr::Int(v) => hash_mix_u64(hash_mix_u64(state, 2), *v as u64),
+        crate::egraph::Attr::Float(bits) => hash_mix_u64(hash_mix_u64(state, 3), *bits),
+        crate::egraph::Attr::Tuple(items) => {
+            let mut s = hash_mix_u64(hash_mix_u64(state, 4), items.len() as u64);
+            for item in items {
+                s = hash_attr(s, item);
+            }
+            s
+        }
+        crate::egraph::Attr::Other(o) => hash_bytes(hash_mix_u64(state, 5), o.as_bytes()),
+    }
+}
+
+#[derive(Clone)]
+struct CachedDagHash {
+    hash: u64,
+    assoc_op: Option<&'static str>,
+    flat_children: Vec<u64>,
+}
+
+fn associative_op_tag(op: &str, attrs: &[crate::egraph::Attr]) -> Option<&'static str> {
+    if !attrs.is_empty() {
+        return None;
+    }
+    match op {
+        "add" => Some("add"),
+        "mul" => Some("mul"),
+        _ => None,
+    }
+}
+
+/// Compute a deterministic canonical structural hash of the selected DAG
+/// rooted at `island.roots` (MKT-1809).
+///
+/// The hash covers the reachable DAG topology, ordered operand references
+/// (`NodeSpec::refs`), and optional `(op, attrs)` metadata from `node_ops`.
+/// It is invariant to e-node index ordering and flattens trivial
+/// re-parenthesizations of associative elementwise ops (`add`, `mul` with
+/// empty attributes).
+pub fn canonical_dag_hash(
+    island: &Island,
+    selection: &[Option<usize>],
+    node_ops: Option<&[(String, Vec<crate::egraph::Attr>)]>,
+) -> u64 {
+    const NONE_SENTINEL: u64 = 0x243f_6a88_85a3_08d3;
+    const CYCLE_SENTINEL: u64 = 0x1319_8a2e_0370_7344;
+
+    fn visit(
+        c: usize,
+        island: &Island,
+        selection: &[Option<usize>],
+        node_ops: Option<&[(String, Vec<crate::egraph::Attr>)]>,
+        state: &mut [u8],
+        memo: &mut [Option<CachedDagHash>],
+    ) -> CachedDagHash {
+        if c >= island.num_classes || c >= selection.len() {
+            return CachedDagHash {
+                hash: NONE_SENTINEL,
+                assoc_op: None,
+                flat_children: Vec::new(),
+            };
+        }
+        if state[c] == 2 {
+            if let Some(cached) = &memo[c] {
+                return cached.clone();
+            }
+        }
+        if state[c] == 1 {
+            return CachedDagHash {
+                hash: CYCLE_SENTINEL,
+                assoc_op: None,
+                flat_children: Vec::new(),
+            };
+        }
+        let Some(node_idx) = selection[c] else {
+            return CachedDagHash {
+                hash: NONE_SENTINEL,
+                assoc_op: None,
+                flat_children: Vec::new(),
+            };
+        };
+        if node_idx >= island.nodes.len() {
+            return CachedDagHash {
+                hash: NONE_SENTINEL,
+                assoc_op: None,
+                flat_children: Vec::new(),
+            };
+        }
+        state[c] = 1;
+
+        let (op_name, attrs, fallback_id): (&str, &[crate::egraph::Attr], Option<usize>) =
+            match node_ops {
+                Some(ops) if node_idx < ops.len() => (&ops[node_idx].0, &ops[node_idx].1, None),
+                _ => ("", &[], Some(node_idx)),
+            };
+        let assoc_op = if fallback_id.is_none() {
+            associative_op_tag(op_name, attrs)
+        } else {
+            None
+        };
+
+        let mut flat_children = Vec::new();
+        for &child_class in &island.nodes[node_idx].refs {
+            let child = visit(child_class, island, selection, node_ops, state, memo);
+            if let (Some(p_op), Some(c_op)) = (assoc_op, child.assoc_op) {
+                if p_op == c_op {
+                    flat_children.extend_from_slice(&child.flat_children);
+                    continue;
+                }
+            }
+            flat_children.push(child.hash);
+        }
+
+        let mut h = 0xcbf2_9ce4_8422_2325_u64;
+        if let Some(fid) = fallback_id {
+            h = hash_mix_u64(h, fid as u64);
+        } else {
+            h = hash_bytes(h, op_name.as_bytes());
+        }
+        h = hash_mix_u64(h, attrs.len() as u64);
+        for attr in attrs {
+            h = hash_attr(h, attr);
+        }
+        h = hash_mix_u64(h, flat_children.len() as u64);
+        for &ch in &flat_children {
+            h = hash_mix_u64(h, ch);
+        }
+
+        let entry = CachedDagHash {
+            hash: h,
+            assoc_op,
+            flat_children,
+        };
+        state[c] = 2;
+        memo[c] = Some(entry.clone());
+        entry
+    }
+
+    let mut state = vec![0u8; island.num_classes];
+    let mut memo: Vec<Option<CachedDagHash>> = vec![None; island.num_classes];
+    let mut root_hashes = Vec::with_capacity(island.roots.len());
+    for &r in &island.roots {
+        root_hashes.push(visit(r, island, selection, node_ops, &mut state, &mut memo).hash);
+    }
+    let mut acc = hash_mix_u64(0x517c_c1b7_2722_0a95, root_hashes.len() as u64);
+    for rh in root_hashes {
+        acc = hash_mix_u64(acc, rh);
+    }
+    acc
+}
+
+fn try_insert_pareto_candidate(
+    frontier: &mut Vec<ParetoCandidate>,
+    cand: ParetoCandidate,
+    pin_baseline: bool,
+) -> bool {
+    if frontier
+        .iter()
+        .any(|c| c.cost_vec.dominates(&cand.cost_vec))
+    {
+        return false;
+    }
+    if pin_baseline && !frontier.is_empty() {
+        let mut idx = 1;
+        while idx < frontier.len() {
+            if cand.cost_vec.dominates(&frontier[idx].cost_vec) {
+                frontier.remove(idx);
+            } else {
+                idx += 1;
+            }
+        }
+    } else {
+        frontier.retain(|c| !cand.cost_vec.dominates(&c.cost_vec));
+    }
+    frontier.push(cand);
+    true
+}
+
+/// Extract up to `max_k` structurally distinct, Pareto-undominated acyclic
+/// DAGs under 5-axis [`crate::cost::CostVec`] within `max_expansions`
+/// (MKT-1808, MKT-1809).
+///
+/// 1. When `baseline_selection` is provided, unconditionally pins it as
+///    `candidates[0]` even if later candidates strictly dominate it on all 5
+///    proxy axes.
+/// 2. Prunes strictly dominated candidate e-nodes within each e-class (same
+///    child signature and `CostVec::dominates`).
+/// 3. Runs deterministic corner-weight and Chebyshev scalarizations over
+///    normalized 5-axis `CostVec`, followed by exclusion-penalized passes on
+///    already-selected non-baseline choice nodes.
+/// 4. Deduplicates candidates by [`canonical_dag_hash`] before enforcing
+///    `max_k`, so `1..K-1` hold genuinely distinct alternatives.
+pub fn extract_pareto_k(
+    island: &Island,
+    node_costs: &[crate::cost::CostVec],
+    max_k: usize,
+    max_expansions: usize,
+    baseline_selection: Option<&[Option<usize>]>,
+    node_ops: Option<&[(String, Vec<crate::egraph::Attr>)]>,
+) -> Vec<ParetoCandidate> {
+    assert_eq!(
+        node_costs.len(),
+        island.nodes.len(),
+        "node_costs length must match island.nodes length"
+    );
+    if let Some(base) = baseline_selection {
+        assert_eq!(
+            base.len(),
+            island.num_classes,
+            "baseline_selection length must match island.num_classes"
+        );
+    }
+    if max_k == 0 {
+        return Vec::new();
+    }
+    if island.num_classes == 0 || island.nodes.is_empty() || island.roots.is_empty() {
+        let sel = baseline_selection
+            .map(|b| b.to_vec())
+            .unwrap_or_else(|| vec![None; island.num_classes]);
+        return vec![ParetoCandidate {
+            selection: sel,
+            cost_vec: crate::cost::CostVec::zero(),
+            exact: true,
+            expansions: 0,
+        }];
+    }
+
+    let pin_baseline = baseline_selection.is_some();
+    let mut frontier: Vec<ParetoCandidate> = Vec::new();
+    let mut seen_selections: Vec<Vec<Option<usize>>> = Vec::new();
+    let mut seen_hashes: std::collections::HashSet<u64> = std::collections::HashSet::new();
+
+    if let Some(base) = baseline_selection {
+        let base_vec = base.to_vec();
+        let base_hash = canonical_dag_hash(island, &base_vec, node_ops);
+        let base_cost = crate::cost::dag_cost_vec(island, &base_vec, node_costs);
+        seen_selections.push(base_vec.clone());
+        seen_hashes.insert(base_hash);
+        frontier.push(ParetoCandidate {
+            selection: base_vec,
+            cost_vec: base_cost,
+            exact: true,
+            expansions: 0,
+        });
+        if frontier.len() >= max_k {
+            return frontier;
+        }
+    }
+
+    let (pruned_island, kept_orig_indices, pruned_costs) =
+        prune_dominated_enodes(island, node_costs);
+
+    let pruned_nodes_of = pruned_island.nodes_of();
+    let is_choice_class: Vec<bool> = pruned_nodes_of.iter().map(|ns| ns.len() >= 2).collect();
+    let normed = normalize_cost_vecs(&pruned_costs);
+
+    let mut non_baseline_penalties = vec![0usize; pruned_island.nodes.len()];
+    let mut baseline_pruned_selection: Option<Vec<Option<usize>>> = None;
+    let mut remaining_expansions = max_expansions;
+    let mut ran_baseline = false;
+
+    let run_pass = |mode: ScalarMode,
+                    weights: [f64; 5],
+                    penalties: Option<&[usize]>,
+                    remaining: &mut usize|
+     -> (Vec<Option<usize>>, Vec<Option<usize>>, bool, usize) {
+        let mut weighted_island = pruned_island.clone();
+        for (p, node) in weighted_island.nodes.iter_mut().enumerate() {
+            let row = &normed[p];
+            let sum_norm: f64 = row.iter().sum();
+            let base = match mode {
+                ScalarMode::WeightedSum => row
+                    .iter()
+                    .zip(weights.iter())
+                    .map(|(&r, &w)| r * w)
+                    .sum::<f64>(),
+                ScalarMode::Chebyshev => {
+                    let max_term = row
+                        .iter()
+                        .zip(weights.iter())
+                        .map(|(&r, &w)| r * w)
+                        .fold(0.0_f64, f64::max);
+                    max_term + 1e-4 * sum_norm
+                }
+            };
+            let penalty = match penalties {
+                Some(counts) if is_choice_class[node.class] && counts[p] > 0 => {
+                    0.5 * (counts[p] as f64)
+                }
+                _ => 0.0,
+            };
+            node.cost = (base + penalty).max(0.0);
+        }
+        let sol = solve_island(&weighted_island, MAX_EXACT_NODES, *remaining);
+        *remaining = remaining.saturating_sub(sol.expansions);
+        let orig_selection: Vec<Option<usize>> = sol
+            .selection
+            .iter()
+            .map(|opt| opt.map(|p| kept_orig_indices[p]))
+            .collect();
+        (sol.selection, orig_selection, sol.exact, sol.expansions)
+    };
+
+    for (mode, weights, _) in pareto_scalar_schedule() {
+        if frontier.len() >= max_k {
+            break;
+        }
+        if ran_baseline && remaining_expansions == 0 {
+            break;
+        }
+        let (pruned_sel, orig_sel, exact, expansions) =
+            run_pass(mode, weights, None, &mut remaining_expansions);
+        ran_baseline = true;
+        if baseline_pruned_selection.is_none() {
+            baseline_pruned_selection = Some(pruned_sel.clone());
+        } else {
+            for (c, opt) in pruned_sel.iter().enumerate() {
+                if let Some(p) = *opt {
+                    if is_choice_class[c] {
+                        let is_base =
+                            baseline_pruned_selection.as_ref().and_then(|b| b[c]) == Some(p);
+                        if !is_base {
+                            non_baseline_penalties[p] += 1;
+                        }
+                    }
+                }
+            }
+        }
+        if seen_selections.iter().any(|s| s == &orig_sel) {
+            continue;
+        }
+        seen_selections.push(orig_sel.clone());
+        let dag_hash = canonical_dag_hash(island, &orig_sel, node_ops);
+        if !seen_hashes.insert(dag_hash) {
+            continue;
+        }
+        let cost_vec = crate::cost::dag_cost_vec(island, &orig_sel, node_costs);
+        try_insert_pareto_candidate(
+            &mut frontier,
+            ParetoCandidate {
+                selection: orig_sel,
+                cost_vec,
+                exact,
+                expansions,
+            },
+            pin_baseline,
+        );
+    }
+
+    // Exclusion-penalized diversification passes on choice-class nodes.
+    let div_weights: [(ScalarMode, [f64; 5]); 6] = [
+        (ScalarMode::Chebyshev, [0.2; 5]),
+        (ScalarMode::Chebyshev, [1.0, 1e-4, 1e-4, 1e-4, 1e-4]),
+        (ScalarMode::Chebyshev, [1e-4, 1.0, 1e-4, 1e-4, 1e-4]),
+        (ScalarMode::Chebyshev, [1e-4, 1e-4, 1.0, 1e-4, 1e-4]),
+        (ScalarMode::Chebyshev, [1e-4, 1e-4, 1e-4, 1.0, 1e-4]),
+        (ScalarMode::Chebyshev, [1e-4, 1e-4, 1e-4, 1e-4, 1.0]),
+    ];
+    let max_div_rounds = max_k.saturating_mul(2).min(12);
+    for round in 0..max_div_rounds {
+        if frontier.len() >= max_k || remaining_expansions == 0 {
+            break;
+        }
+        let mut active_penalties = non_baseline_penalties.clone();
+        if active_penalties.iter().all(|&c| c == 0) {
+            if let Some(ref base_sel) = baseline_pruned_selection {
+                for (c, opt) in base_sel.iter().enumerate() {
+                    if let Some(p) = *opt {
+                        if is_choice_class[c] {
+                            active_penalties[p] = 1;
+                        }
+                    }
+                }
+            }
+        }
+        let (mode, weights) = div_weights[round % div_weights.len()];
+        let (pruned_sel, orig_sel, exact, expansions) = run_pass(
+            mode,
+            weights,
+            Some(&active_penalties),
+            &mut remaining_expansions,
+        );
+        for (c, opt) in pruned_sel.iter().enumerate() {
+            if let Some(p) = *opt {
+                if is_choice_class[c] {
+                    non_baseline_penalties[p] += 1;
+                }
+            }
+        }
+        if seen_selections.iter().any(|s| s == &orig_sel) {
+            continue;
+        }
+        seen_selections.push(orig_sel.clone());
+        let dag_hash = canonical_dag_hash(island, &orig_sel, node_ops);
+        if !seen_hashes.insert(dag_hash) {
+            continue;
+        }
+        let cost_vec = crate::cost::dag_cost_vec(island, &orig_sel, node_costs);
+        try_insert_pareto_candidate(
+            &mut frontier,
+            ParetoCandidate {
+                selection: orig_sel,
+                cost_vec,
+                exact,
+                expansions,
+            },
+            pin_baseline,
+        );
+    }
+
+    debug_assert!(frontier.len() <= max_k);
+    frontier
+}
+
+/// Convenience alias for [`extract_pareto_k`] with an explicit baseline
+/// selection pinned unconditionally at `candidates[0]` (MKT-1809).
+pub fn extract_pareto_k_with_baseline(
+    island: &Island,
+    node_costs: &[crate::cost::CostVec],
+    max_k: usize,
+    max_expansions: usize,
+    baseline_selection: Option<&[Option<usize>]>,
+    node_ops: Option<&[(String, Vec<crate::egraph::Attr>)]>,
+) -> Vec<ParetoCandidate> {
+    extract_pareto_k(
+        island,
+        node_costs,
+        max_k,
+        max_expansions,
+        baseline_selection,
+        node_ops,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2181,5 +2768,418 @@ mod tests {
         assert!(solution.exact);
         assert_eq!(solution.total, 0.0);
         assert_eq!(solution.selection, vec![None, None]);
+    }
+
+    #[test]
+    fn pareto_k_prunes_dominated_enodes_and_extracts_tradeoffs() {
+        use crate::cost::CostVec;
+        // Class 0 has 3 leaves: n0 (low mem), n1 (low flops), n2 (strictly dominated by n0).
+        let island = Island::new(
+            1,
+            vec![
+                node(0, 0.0, vec![]),
+                node(0, 0.0, vec![]),
+                node(0, 0.0, vec![]),
+            ],
+            vec![0],
+        );
+        let costs = vec![
+            CostVec::new(100.0, 10.0, 1.0, 0.0, 0.0),
+            CostVec::new(10.0, 100.0, 1.0, 0.0, 0.0),
+            CostVec::new(120.0, 20.0, 2.0, 0.0, 0.0),
+        ];
+        let frontier = extract_pareto_k(&island, &costs, 4, MAX_EXACT_EXPANSIONS, None, None);
+        assert_eq!(frontier.len(), 2);
+        let selected_nodes: Vec<usize> = frontier
+            .iter()
+            .map(|c| c.selection[0].expect("root must be materialised"))
+            .collect();
+        assert!(selected_nodes.contains(&0));
+        assert!(selected_nodes.contains(&1));
+        assert!(!selected_nodes.contains(&2));
+        for (i, a) in frontier.iter().enumerate() {
+            for (j, b) in frontier.iter().enumerate() {
+                if i != j {
+                    assert!(!a.cost_vec.dominates(&b.cost_vec));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pareto_k_chebyshev_discovers_non_convex_frontier() {
+        use crate::cost::CostVec;
+        // (60, 60) is in the non-convex interior of {(0, 100), (100, 0)} and
+        // cannot be optimal for any linear weighted sum, but Chebyshev finds it.
+        let island = Island::new(
+            1,
+            vec![
+                node(0, 0.0, vec![]),
+                node(0, 0.0, vec![]),
+                node(0, 0.0, vec![]),
+            ],
+            vec![0],
+        );
+        let costs = vec![
+            CostVec::new(0.0, 100.0, 1.0, 0.0, 0.0),
+            CostVec::new(60.0, 60.0, 1.0, 0.0, 0.0),
+            CostVec::new(100.0, 0.0, 1.0, 0.0, 0.0),
+        ];
+        let frontier = extract_pareto_k(&island, &costs, 3, MAX_EXACT_EXPANSIONS, None, None);
+        assert_eq!(frontier.len(), 3);
+        let selected: Vec<usize> = frontier.iter().map(|c| c.selection[0].unwrap()).collect();
+        assert!(selected.contains(&0));
+        assert!(selected.contains(&1));
+        assert!(selected.contains(&2));
+    }
+
+    #[test]
+    fn pareto_k_shared_dag_and_peak_memory_tradeoff() {
+        use crate::cost::{dag_cost_vec, CostVec};
+        // Diamond-like island:
+        // class 0 (leaf), class 1 (leaf), class 2 (root) has two choices:
+        //   node 2: children [0] -> low flops, high peak_live_bytes (class 0 is huge)
+        //   node 3: children [1] -> high flops, low peak_live_bytes (class 1 is small)
+        let island = Island::new(
+            3,
+            vec![
+                node(0, 0.0, vec![]),
+                node(1, 0.0, vec![]),
+                node(2, 0.0, vec![0]),
+                node(2, 0.0, vec![1]),
+            ],
+            vec![2],
+        )
+        .with_class_bytes(vec![1024.0, 64.0, 128.0]);
+        let costs = vec![
+            CostVec::new(10.0, 10.0, 1.0, 0.0, 1024.0),
+            CostVec::new(200.0, 200.0, 2.0, 1.0, 64.0),
+            CostVec::new(10.0, 10.0, 1.0, 0.0, 1152.0),
+            CostVec::new(50.0, 50.0, 1.0, 0.0, 192.0),
+        ];
+        let frontier = extract_pareto_k(&island, &costs, 4, MAX_EXACT_EXPANSIONS, None, None);
+        assert_eq!(frontier.len(), 2);
+        for cand in &frontier {
+            assert!(is_acyclic(&island, &cand.selection));
+            assert_eq!(
+                cand.cost_vec,
+                dag_cost_vec(&island, &cand.selection, &costs)
+            );
+        }
+        let peak_values: Vec<f64> = frontier
+            .iter()
+            .map(|c| c.cost_vec.peak_live_bytes)
+            .collect();
+        assert!(peak_values.contains(&1152.0));
+        assert!(peak_values.contains(&192.0));
+    }
+
+    #[test]
+    fn pareto_k_determinism_budget_and_boundary_cases() {
+        use crate::cost::CostVec;
+        let empty = Island::new(0, vec![], vec![]);
+        assert!(extract_pareto_k(&empty, &[], 0, MAX_EXACT_EXPANSIONS, None, None).is_empty());
+        let empty_one = extract_pareto_k(&empty, &[], 3, MAX_EXACT_EXPANSIONS, None, None);
+        assert_eq!(empty_one.len(), 1);
+        assert_eq!(empty_one[0].cost_vec, CostVec::zero());
+
+        let island = Island::new(
+            2,
+            vec![
+                node(0, 0.0, vec![]),
+                node(1, 0.0, vec![0]),
+                node(1, 0.0, vec![0]),
+                node(1, 0.0, vec![0]),
+            ],
+            vec![1],
+        );
+        let costs = vec![
+            CostVec::new(1.0, 1.0, 1.0, 0.0, 0.0),
+            CostVec::new(10.0, 100.0, 1.0, 0.0, 0.0),
+            CostVec::new(50.0, 50.0, 1.0, 0.0, 0.0),
+            CostVec::new(100.0, 10.0, 1.0, 0.0, 0.0),
+        ];
+        // Zero expansion budget still returns 1 valid acyclic candidate.
+        let zero_budget = extract_pareto_k(&island, &costs, 3, 0, None, None);
+        assert_eq!(zero_budget.len(), 1);
+        assert!(is_acyclic(&island, &zero_budget[0].selection));
+
+        // max_k = 1 bounds frontier to 1.
+        let one = extract_pareto_k(&island, &costs, 1, MAX_EXACT_EXPANSIONS, None, None);
+        assert_eq!(one.len(), 1);
+
+        // Deterministic across repeated calls.
+        let run1 = extract_pareto_k(&island, &costs, 3, MAX_EXACT_EXPANSIONS, None, None);
+        let run2 = extract_pareto_k(&island, &costs, 3, MAX_EXACT_EXPANSIONS, None, None);
+        assert_eq!(run1, run2);
+        assert_eq!(run1.len(), 3);
+    }
+
+    #[test]
+    fn pareto_k_diversification_and_non_finite_costs() {
+        use crate::cost::CostVec;
+        // Class 2 has two choices with DIFFERENT children ([0] vs [1]), so neither
+        // is pruned at the e-node level, even though node 2 strictly dominates node 3.
+        // Unpenalized passes only pick node 2; the diversification loop penalizes
+        // baseline choice node 2, discovers node 3, and prunes it via
+        // try_insert_pareto_candidate. Node 1 also exercises non-finite axis handling.
+        let island = Island::new(
+            3,
+            vec![
+                node(0, 0.0, vec![]),
+                node(1, 0.0, vec![]),
+                node(2, 0.0, vec![0]),
+                node(2, 0.0, vec![1]),
+            ],
+            vec![2],
+        );
+        let costs = vec![
+            CostVec::new(1.0, 1.0, 1.0, 0.0, 0.0),
+            CostVec::new(f64::INFINITY, 50.0, 2.0, 1.0, 0.0),
+            CostVec::new(5.0, 5.0, 1.0, 0.0, 0.0),
+            CostVec::new(100.0, 100.0, 2.0, 1.0, 0.0),
+        ];
+        let frontier = extract_pareto_k(&island, &costs, 4, MAX_EXACT_EXPANSIONS, None, None);
+        assert_eq!(frontier.len(), 1);
+        assert_eq!(frontier[0].selection[2], Some(2));
+    }
+
+    #[test]
+    fn canonical_dag_hash_invariance_associativity_and_boundaries() {
+        use crate::egraph::Attr;
+
+        // Build an island with:
+        // c0: const(1), c1: const(2), c2: const(3)
+        // c3: add(c0, c1), c4: add(c1, c2)
+        // c5 (root):
+        //   n5: add(c3, c2)         -> (1 + 2) + 3
+        //   n6: add(c0, c4)         -> 1 + (2 + 3)
+        //   n7: sub(c3, c2)         -> (1 + 2) - 3
+        //   n8: sub(c2, c3)         -> 3 - (1 + 2)
+        let island = Island::new(
+            6,
+            vec![
+                node(0, 0.0, vec![]),
+                node(1, 0.0, vec![]),
+                node(2, 0.0, vec![]),
+                node(3, 0.0, vec![0, 1]),
+                node(4, 0.0, vec![1, 2]),
+                node(5, 0.0, vec![3, 2]),
+                node(5, 0.0, vec![0, 4]),
+                node(5, 0.0, vec![3, 2]),
+                node(5, 0.0, vec![2, 3]),
+            ],
+            vec![5],
+        );
+        let ops = vec![
+            ("const".to_string(), vec![Attr::Int(1)]),
+            (
+                "const".to_string(),
+                vec![Attr::float(0.0), Attr::Str("x".to_string())],
+            ),
+            (
+                "const".to_string(),
+                vec![
+                    Attr::Tuple(vec![Attr::Int(3)]),
+                    Attr::Other("sym".to_string()),
+                ],
+            ),
+            ("add".to_string(), vec![]),
+            ("add".to_string(), vec![]),
+            ("add".to_string(), vec![]),
+            ("add".to_string(), vec![]),
+            ("sub".to_string(), vec![]),
+            ("sub".to_string(), vec![]),
+        ];
+
+        let left_assoc = vec![Some(0), Some(1), Some(2), Some(3), None, Some(5)];
+        let right_assoc = vec![Some(0), Some(1), Some(2), None, Some(4), Some(6)];
+        assert_eq!(
+            canonical_dag_hash(&island, &left_assoc, Some(&ops)),
+            canonical_dag_hash(&island, &right_assoc, Some(&ops))
+        );
+
+        // Non-associative op order matters.
+        let sub_lr = vec![Some(0), Some(1), Some(2), Some(3), None, Some(7)];
+        let sub_rl = vec![Some(0), Some(1), Some(2), Some(3), None, Some(8)];
+        assert_ne!(
+            canonical_dag_hash(&island, &sub_lr, Some(&ops)),
+            canonical_dag_hash(&island, &sub_rl, Some(&ops))
+        );
+
+        // +0.0 vs -0.0 in Attr::float must produce distinct hashes.
+        let zero_island = Island::new(1, vec![node(0, 0.0, vec![]), node(0, 0.0, vec![])], vec![0]);
+        let zero_ops = vec![
+            ("const".to_string(), vec![Attr::float(0.0)]),
+            ("const".to_string(), vec![Attr::float(-0.0)]),
+        ];
+        assert_ne!(
+            canonical_dag_hash(&zero_island, &[Some(0)], Some(&zero_ops)),
+            canonical_dag_hash(&zero_island, &[Some(1)], Some(&zero_ops))
+        );
+
+        // Cycle, None, and out-of-bounds selection entries are handled safely.
+        let cyc_island = Island::new(1, vec![node(0, 0.0, vec![0])], vec![0]);
+        let _ = canonical_dag_hash(&cyc_island, &[Some(0)], None);
+        let _ = canonical_dag_hash(&cyc_island, &[None], None);
+        let _ = canonical_dag_hash(&cyc_island, &[Some(99)], None);
+        let _ = canonical_dag_hash(&cyc_island, &[], None);
+
+        // Diamond DAG hits memoized state[c] == 2, and mixed add(mul(...), ...)
+        // hits the non-matching associative op branch.
+        let diamond = Island::new(
+            3,
+            vec![
+                node(0, 0.0, vec![]),
+                node(1, 0.0, vec![0, 0]),
+                node(2, 0.0, vec![1, 0]),
+            ],
+            vec![2],
+        );
+        let diamond_ops = vec![
+            ("const".to_string(), vec![Attr::Int(7)]),
+            ("mul".to_string(), vec![]),
+            ("add".to_string(), vec![]),
+        ];
+        let h_diamond =
+            canonical_dag_hash(&diamond, &[Some(0), Some(1), Some(2)], Some(&diamond_ops));
+        assert_ne!(h_diamond, 0);
+    }
+
+    #[test]
+    fn try_insert_pareto_candidate_and_diversification_dedup() {
+        use crate::cost::CostVec;
+
+        // Direct test of try_insert_pareto_candidate with pin_baseline=true:
+        // frontier[0] (baseline) is preserved even when cand dominates both frontier[0] and frontier[1],
+        // while dominated frontier[1] is removed.
+        let mut frontier = vec![
+            ParetoCandidate {
+                selection: vec![Some(0)],
+                cost_vec: CostVec::new(100.0, 100.0, 5.0, 1.0, 0.0),
+                exact: true,
+                expansions: 0,
+            },
+            ParetoCandidate {
+                selection: vec![Some(1)],
+                cost_vec: CostVec::new(50.0, 50.0, 3.0, 1.0, 0.0),
+                exact: true,
+                expansions: 1,
+            },
+        ];
+        let better = ParetoCandidate {
+            selection: vec![Some(2)],
+            cost_vec: CostVec::new(10.0, 10.0, 1.0, 0.0, 0.0),
+            exact: true,
+            expansions: 1,
+        };
+        assert!(try_insert_pareto_candidate(&mut frontier, better, true));
+        assert_eq!(frontier.len(), 2);
+        assert_eq!(frontier[0].selection, vec![Some(0)]);
+        assert_eq!(frontier[1].selection, vec![Some(2)]);
+
+        // Equal-cost alternatives force the diversification loop to run:
+        // n0="op_a" (baseline), n1="op_a" (isomorphic dup deduplicated in div loop),
+        // n2="op_b" (distinct alternative inserted in div loop).
+        let island = Island::new(
+            1,
+            vec![
+                node(0, 0.0, vec![]),
+                node(0, 0.0, vec![]),
+                node(0, 0.0, vec![]),
+            ],
+            vec![0],
+        );
+        let ops = vec![
+            ("op_a".to_string(), vec![]),
+            ("op_a".to_string(), vec![]),
+            ("op_b".to_string(), vec![]),
+        ];
+        let costs = vec![
+            CostVec::new(10.0, 10.0, 1.0, 0.0, 0.0),
+            CostVec::new(10.0, 10.0, 1.0, 0.0, 0.0),
+            CostVec::new(10.0, 10.0, 1.0, 0.0, 0.0),
+        ];
+        let div_frontier = extract_pareto_k_with_baseline(
+            &island,
+            &costs,
+            3,
+            MAX_EXACT_EXPANSIONS,
+            Some(&[Some(0)]),
+            Some(&ops),
+        );
+        assert_eq!(div_frontier.len(), 2);
+        assert_eq!(div_frontier[0].selection, vec![Some(0)]);
+        assert_eq!(div_frontier[1].selection, vec![Some(2)]);
+    }
+
+    #[test]
+    fn pareto_k_pins_strictly_dominated_baseline_and_deduplicates_isomorphic() {
+        use crate::cost::CostVec;
+        use crate::egraph::Attr;
+
+        // Class 0 (root) has 4 nodes:
+        // n0: baseline op "base" -> strictly dominated on all 5 axes!
+        // n1: duplicate "base" at a different index -> must be deduplicated!
+        // n2: "alt_a" (low flops, high mem)
+        // n3: "alt_b" (high flops, low mem)
+        let island = Island::new(
+            1,
+            vec![
+                node(0, 0.0, vec![]),
+                node(0, 0.0, vec![]),
+                node(0, 0.0, vec![]),
+                node(0, 0.0, vec![]),
+            ],
+            vec![0],
+        );
+        let ops = vec![
+            ("base".to_string(), vec![Attr::Str("v1".to_string())]),
+            ("base".to_string(), vec![Attr::Str("v1".to_string())]),
+            ("alt_a".to_string(), vec![]),
+            ("alt_b".to_string(), vec![]),
+        ];
+        let costs = vec![
+            CostVec::new(1000.0, 1000.0, 10.0, 5.0, 0.0),
+            CostVec::new(50.0, 50.0, 2.0, 1.0, 0.0),
+            CostVec::new(10.0, 100.0, 1.0, 0.0, 0.0),
+            CostVec::new(100.0, 10.0, 1.0, 0.0, 0.0),
+        ];
+        let baseline = vec![Some(0)];
+        let frontier = extract_pareto_k_with_baseline(
+            &island,
+            &costs,
+            4,
+            MAX_EXACT_EXPANSIONS,
+            Some(&baseline),
+            Some(&ops),
+        );
+        // candidates[0] MUST be the baseline even though n2 and n3 strictly dominate it!
+        assert_eq!(frontier[0].selection, baseline);
+        assert_eq!(frontier[0].cost_vec, costs[0]);
+        assert!(frontier[0].exact);
+        assert_eq!(frontier[0].expansions, 0);
+        // n1 has the same canonical hash as n0 ("base", "v1"), so it must be excluded.
+        // Only n2 and n3 are genuinely distinct alternatives.
+        assert_eq!(frontier.len(), 3);
+        let alt_selected: Vec<usize> = frontier[1..]
+            .iter()
+            .map(|c| c.selection[0].unwrap())
+            .collect();
+        assert!(!alt_selected.contains(&1));
+        assert!(alt_selected.contains(&2));
+        assert!(alt_selected.contains(&3));
+
+        // max_k = 1 returns only the pinned baseline.
+        let k1 = extract_pareto_k_with_baseline(
+            &island,
+            &costs,
+            1,
+            MAX_EXACT_EXPANSIONS,
+            Some(&baseline),
+            Some(&ops),
+        );
+        assert_eq!(k1.len(), 1);
+        assert_eq!(k1[0].selection, baseline);
     }
 }
