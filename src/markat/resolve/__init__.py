@@ -1,7 +1,7 @@
 # Copyright 2026 Athrva Pandhare
 # SPDX-License-Identifier: Apache-2.0
 
-"""Stage-1, Stage-2, timing cache, and CLI resolution pipeline for ``.ponnx``."""
+"""Stage-1, Stage-2, timing cache, multi-regime, and CLI resolution pipeline for ``.ponnx``."""
 
 from markat.resolve.cache import (
     CachedRuntimeOracle,
@@ -20,6 +20,13 @@ from markat.resolve.pipeline import (
     resolve_ponnx,
     synthesize_ponnx_input_feed,
 )
+from markat.resolve.regimes import (
+    RegimeArtifact,
+    RegimeManifest,
+    RegimeSpec,
+    resolve_regimes,
+    select_regime_for_shape,
+)
 from markat.resolve.screener import (
     Stage1ScreeningResult,
     extract_choice_group_candidates,
@@ -33,6 +40,9 @@ from markat.resolve.stage2 import (
 __all__ = [
     "CachedRuntimeOracle",
     "HardwareFingerprint",
+    "RegimeArtifact",
+    "RegimeManifest",
+    "RegimeSpec",
     "ResolvePipelineResult",
     "Stage1ScreeningResult",
     "Stage2ResolutionResult",
@@ -46,7 +56,9 @@ __all__ = [
     "extract_op_signature",
     "replay_lock",
     "resolve_ponnx",
+    "resolve_regimes",
     "resolve_whole_graph",
     "screen_choice_groups",
+    "select_regime_for_shape",
     "synthesize_ponnx_input_feed",
 ]
