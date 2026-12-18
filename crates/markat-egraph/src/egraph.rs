@@ -185,6 +185,8 @@ pub struct ClassMeta {
     /// Live parent-use count (fanout) updated across `add`, `merge`, and
     /// `rebuild` (MKT-1503 / #331).
     pub fanout: usize,
+    /// Approximation error bound for symbolic weight expressions (MKT-1801).
+    pub error_bound: Option<f64>,
 }
 
 /// Format a shape the way Python's `str(tuple)` renders it, so conflict
@@ -365,6 +367,13 @@ impl ClassMeta {
             _ => {}
         }
         self.fanout = self.fanout.max(other.fanout);
+        if let Some(other_err) = other.error_bound {
+            self.error_bound = Some(match self.error_bound {
+                Some(cur) if cur.is_nan() || other_err.is_nan() => f64::NAN,
+                Some(cur) => cur.max(other_err),
+                None => other_err,
+            });
+        }
     }
 }
 
@@ -474,6 +483,8 @@ pub struct EGraph {
     rule_epochs: FastMap<String, u64>,
     /// Whether `add` performs aegraph-style eager intern-time simplification.
     eager_simplify: bool,
+    /// Precision-lock protection patterns (case-insensitive substring match, MKT-230).
+    protected_patterns: Vec<String>,
 }
 
 impl Default for EGraph {
@@ -495,7 +506,18 @@ impl EGraph {
             epoch: 1,
             rule_epochs: FastMap::default(),
             eager_simplify: false,
+            protected_patterns: Vec::new(),
         }
+    }
+
+    /// Configure protected-module name patterns (MKT-230).
+    pub fn set_protected_patterns(&mut self, patterns: Vec<String>) {
+        self.protected_patterns = patterns;
+    }
+
+    /// Active protected-module name patterns.
+    pub fn protected_patterns(&self) -> &[String] {
+        &self.protected_patterns
     }
 
     /// Configure eager intern-time simplification (`aegraph`-style).
@@ -573,6 +595,7 @@ impl EGraph {
             interval: None,
             contiguity: None,
             fanout: 0,
+            error_bound: None,
         };
         let root = self.find(id);
         self.classes[root]
@@ -650,6 +673,7 @@ impl EGraph {
                                 interval: None,
                                 contiguity: None,
                                 fanout: 0,
+                                error_bound: None,
                             }),
                         ));
                     }
@@ -727,6 +751,7 @@ impl EGraph {
                                         interval: None,
                                         contiguity: None,
                                         fanout: 0,
+                                        error_bound: None,
                                     }),
                                 ));
                             }
@@ -798,6 +823,54 @@ impl EGraph {
         // Element-preserving ops inherit the operand's magnitude bounds
         // (MKT-1331). Mirrors `EGraph.add` in the reference engine.
         let mut meta = meta;
+        if crate::lazy_weights::is_symbolic_weight_op(&canonical.op) {
+            let child_metas: Vec<Option<&ClassMeta>> = canonical
+                .args
+                .iter()
+                .map(|arg| {
+                    let root = self.uf.find(*arg);
+                    self.classes
+                        .get(root)
+                        .and_then(|c| c.as_ref())
+                        .map(|c| &c.meta)
+                })
+                .collect();
+            meta = Some(crate::lazy_weights::propagate_weight_meta(
+                &canonical,
+                &child_metas,
+                meta.as_ref(),
+            ));
+        }
+        // Propagate approximation error_bound from children to parent ops (MKT-1805).
+        let child_max_err = canonical
+            .args
+            .iter()
+            .filter_map(|arg| {
+                let root = self.uf.find(*arg);
+                self.classes
+                    .get(root)
+                    .and_then(|c| c.as_ref())
+                    .and_then(|c| c.meta.error_bound)
+            })
+            .fold(None::<f64>, |acc, err| {
+                Some(match acc {
+                    Some(cur) if cur.is_nan() || err.is_nan() => f64::NAN,
+                    Some(cur) => cur.max(err),
+                    None => err,
+                })
+            });
+        if let Some(err) = child_max_err {
+            match meta.as_mut() {
+                Some(m) if m.error_bound.is_none() => m.error_bound = Some(err),
+                Some(_) => {}
+                None => {
+                    meta = Some(ClassMeta {
+                        error_bound: Some(err),
+                        ..ClassMeta::default()
+                    });
+                }
+            }
+        }
         if let Some(meta_ref) = meta.as_mut() {
             if canonical.args.len() == 1
                 && matches!(

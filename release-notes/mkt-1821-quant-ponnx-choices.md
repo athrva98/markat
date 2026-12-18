@@ -1,0 +1,2 @@
+### Added
+- **Quantization Scheme Choices in `.ponnx` (MKT-1821, #610):** Added `markat.quantization.ponnx_choices` (`PrecisionCandidateSpec`, `PonnXQuantChoicePlan`, `build_quant_choice_site`, `plan_quant_ponnx_choices`, and `annotate_model_quant_choices`) to emit fidelity-gated `FP32`/`FP16`/`INT8-QDQ` candidate branches as `ai.markat.choice::ChoiceSite` nodes without duplicating shared float weights, while locking safety-critical modules per `protected_module_patterns`.

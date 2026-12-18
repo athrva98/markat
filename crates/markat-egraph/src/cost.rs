@@ -107,6 +107,99 @@ pub struct CostClass {
 }
 
 /// One candidate e-node to price: op, argument class indices, attributes.
+/// 5-axis deterministic structural cost vector (MKT-1807).
+///
+/// Captures compute (`flops`), memory traffic (`mem_bytes`), kernel launch count
+/// (`op_launches`), materializing layout copies (`layout_copies`), and peak live
+/// activation memory (`peak_live_bytes`) without assuming a fixed hardware ridge
+/// point.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CostVec {
+    /// Floating-point operations.
+    pub flops: f64,
+    /// Memory traffic in bytes.
+    pub mem_bytes: f64,
+    /// Number of runtime kernel launches (0 for metadata-only views/constants).
+    pub op_launches: f64,
+    /// Number of materializing layout copy/reformat operations.
+    pub layout_copies: f64,
+    /// Peak live activation buffer size in bytes.
+    pub peak_live_bytes: f64,
+}
+
+impl CostVec {
+    /// Construct a 5-axis cost vector.
+    pub const fn new(
+        flops: f64,
+        mem_bytes: f64,
+        op_launches: f64,
+        layout_copies: f64,
+        peak_live_bytes: f64,
+    ) -> Self {
+        Self {
+            flops,
+            mem_bytes,
+            op_launches,
+            layout_copies,
+            peak_live_bytes,
+        }
+    }
+
+    /// Zero cost across all five axes.
+    pub const fn zero() -> Self {
+        Self::new(0.0, 0.0, 0.0, 0.0, 0.0)
+    }
+
+    /// Return `true` iff `self` Pareto-dominates `other`: every axis is `<=`
+    /// and at least one axis is strictly `<` (returns `false` on any `NaN`).
+    pub fn dominates(&self, other: &Self) -> bool {
+        let a = [
+            self.flops,
+            self.mem_bytes,
+            self.op_launches,
+            self.layout_copies,
+            self.peak_live_bytes,
+        ];
+        let b = [
+            other.flops,
+            other.mem_bytes,
+            other.op_launches,
+            other.layout_copies,
+            other.peak_live_bytes,
+        ];
+        if a.iter().any(|v| v.is_nan()) || b.iter().any(|v| v.is_nan()) {
+            return false;
+        }
+        let mut strictly_better = false;
+        for (x, y) in a.iter().zip(b.iter()) {
+            if x > y {
+                return false;
+            }
+            if x < y {
+                strictly_better = true;
+            }
+        }
+        strictly_better
+    }
+
+    /// Accumulate a node's cost into a DAG-level cost vector (`peak_live_bytes`
+    /// takes the element-wise maximum; all other axes sum).
+    pub fn combine_dag(&self, node: &Self) -> Self {
+        Self {
+            flops: self.flops + node.flops,
+            mem_bytes: self.mem_bytes + node.mem_bytes,
+            op_launches: self.op_launches + node.op_launches,
+            layout_copies: self.layout_copies + node.layout_copies,
+            peak_live_bytes: self.peak_live_bytes.max(node.peak_live_bytes),
+        }
+    }
+
+    /// Project to the legacy scalar work-unit cost.
+    pub fn to_scalar(&self, work_scale: f64, op_tiebreak: f64) -> f64 {
+        (self.flops + self.mem_bytes) * work_scale + op_tiebreak
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct CostNode {
     /// Operator name.
@@ -594,9 +687,13 @@ fn layout_steps(layout: &Layout) -> Result<Vec<Step>, String> {
     Ok(steps)
 }
 
-fn price_one(node: &CostNode, classes: &[CostClass], ctx: &CostContext) -> Result<f64, String> {
+fn price_one_inner(
+    node: &CostNode,
+    classes: &[CostClass],
+    ctx: &CostContext,
+) -> Result<(CostVec, Option<f64>), String> {
     if node.op == "leaf" || node.op == "scalar" {
-        return Ok(0.0);
+        return Ok((CostVec::zero(), Some(0.0)));
     }
     let mut arg_classes: Vec<&CostClass> = Vec::with_capacity(node.args.len());
     for &index in &node.args {
@@ -612,10 +709,13 @@ fn price_one(node: &CostNode, classes: &[CostClass], ctx: &CostContext) -> Resul
             .and_then(|cid| ctx.ortho_distortion.get(cid))
             .copied()
             .unwrap_or(0.0);
-        return Ok((ctx.const_op_cost + penalty).max(0.0));
+        return Ok((
+            CostVec::zero(),
+            Some((ctx.const_op_cost + penalty).max(0.0)),
+        ));
     }
     if !arg_classes.is_empty() && arg_classes.iter().all(|class| class.is_const) {
-        return Ok(ctx.const_op_cost);
+        return Ok((CostVec::zero(), Some(ctx.const_op_cost)));
     }
     let mut arg_shapes: Vec<Vec<i64>> = Vec::with_capacity(arg_classes.len());
     for class in &arg_classes {
@@ -662,6 +762,25 @@ fn price_one(node: &CostNode, classes: &[CostClass], ctx: &CostContext) -> Resul
                 .checked_add(numel(&out_s)?)
                 .ok_or_else(|| "matmul traffic overflow".to_string())?;
             mem_bytes = total as f64 * dt;
+        }
+        "linear" => {
+            let s0 = shape_at(0)?.clone();
+            let s1 = shape_at(1)?.clone();
+            if s0.is_empty() || s1.len() != 2 {
+                flops = 0.0;
+                mem_bytes = 0.0;
+            } else {
+                let batch_n = numel(&s0[..s0.len() - 1])?;
+                let in_f = i128::from(s1[1]);
+                let out_f = i128::from(s1[0]);
+                flops = checked_product(&[2, batch_n, in_f, out_f])? as f64;
+                let mut out_s = s0[..s0.len() - 1].to_vec();
+                out_s.push(s1[0]);
+                let total = sum_numel(&arg_shapes)?
+                    .checked_add(numel(&out_s)?)
+                    .ok_or_else(|| "linear traffic overflow".to_string())?;
+                mem_bytes = total as f64 * dt;
+            }
         }
         "cat" => {
             let axis = int_attr(&node.attrs, 0)?;
@@ -1027,7 +1146,10 @@ fn price_one(node: &CostNode, classes: &[CostClass], ctx: &CostContext) -> Resul
                 .and_then(|cid| ctx.ortho_distortion.get(cid))
                 .copied()
                 .unwrap_or(0.0);
-            return Ok((ctx.const_op_cost + penalty).max(0.0));
+            return Ok((
+                CostVec::zero(),
+                Some((ctx.const_op_cost + penalty).max(0.0)),
+            ));
         }
         "relu" | "gelu" | "silu" | "sigmoid" => {
             let out_n = numel(shape_at(0)?)?;
@@ -1036,16 +1158,34 @@ fn price_one(node: &CostNode, classes: &[CostClass], ctx: &CostContext) -> Resul
         }
         "layout" => {
             let Some(layout) = Layout::from_attrs(&node.attrs) else {
-                return Ok(ctx.op_tiebreak);
+                return Ok((CostVec::zero(), Some(ctx.op_tiebreak)));
             };
             let steps = layout_steps(&layout)?;
             if !can_materialize_layout(&layout, &steps) {
-                return Ok(f64::INFINITY);
+                let inf_vec = CostVec::new(
+                    f64::INFINITY,
+                    f64::INFINITY,
+                    f64::INFINITY,
+                    f64::INFINITY,
+                    f64::INFINITY,
+                );
+                return Ok((inf_vec, Some(f64::INFINITY)));
             }
             let out_n = numel(shape_at(0)?)?;
             let step_count = steps.len() as f64;
             let mem = step_count * out_n as f64 * dt * 0.15;
-            return Ok(mem * ctx.work_scale + step_count * ctx.op_tiebreak);
+            let has_copy = steps.iter().any(|s| matches!(s, Step::Permute));
+            let vec = CostVec::new(
+                0.0,
+                mem,
+                if steps.is_empty() { 0.0 } else { 1.0 },
+                if has_copy { 1.0 } else { 0.0 },
+                if has_copy { out_n as f64 * dt } else { 0.0 },
+            );
+            return Ok((
+                vec,
+                Some(mem * ctx.work_scale + step_count * ctx.op_tiebreak),
+            ));
         }
         "expand" => {
             let in_shape = shape_at(0)?.clone();
@@ -1141,7 +1281,79 @@ fn price_one(node: &CostNode, classes: &[CostClass], ctx: &CostContext) -> Resul
         }
     }
 
-    Ok((flops + mem_bytes) * ctx.work_scale + ctx.op_tiebreak)
+    let (op_launches, layout_copies, peak_live_bytes) = match node.op.as_str() {
+        "flatten" | "unsqueeze" | "squeeze" | "unflatten" | "transpose" | "permute" | "reshape" => {
+            (0.0, 0.0, 0.0)
+        }
+        "contiguous" | "clone" => {
+            let out_bytes = numel(shape_at(0)?)? as f64 * dt;
+            (1.0, 1.0, out_bytes)
+        }
+        _ => {
+            let out_bytes = arg_shapes
+                .first()
+                .and_then(|s| numel(s).ok())
+                .map_or(0.0, |n| n as f64 * dt);
+            (1.0, 0.0, out_bytes)
+        }
+    };
+
+    let vec = CostVec::new(
+        flops,
+        mem_bytes,
+        op_launches,
+        layout_copies,
+        peak_live_bytes,
+    );
+    Ok((vec, None))
+}
+
+fn price_one(node: &CostNode, classes: &[CostClass], ctx: &CostContext) -> Result<f64, String> {
+    let (vec, override_scalar) = price_one_inner(node, classes, ctx)?;
+    Ok(override_scalar.unwrap_or_else(|| vec.to_scalar(ctx.work_scale, ctx.op_tiebreak)))
+}
+
+/// Price a single e-node onto the 5-axis [`CostVec`].
+pub fn price_one_vec(
+    node: &CostNode,
+    classes: &[CostClass],
+    ctx: &CostContext,
+) -> Result<CostVec, String> {
+    let (vec, _) = price_one_inner(node, classes, ctx)?;
+    Ok(vec)
+}
+
+/// Price every node onto a 5-axis [`CostVec`], or decline the batch with the first reason.
+pub fn price_nodes_vec(
+    nodes: &[CostNode],
+    classes: &[CostClass],
+    ctx: &CostContext,
+) -> Result<Vec<CostVec>, String> {
+    let mut prices = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        prices.push(price_one_vec(node, classes, ctx)?);
+    }
+    Ok(prices)
+}
+
+/// Compute the 5-axis [`CostVec`] for an extracted DAG selection, reusing
+/// [`crate::extract_dag::peak_live_memory`] for `peak_live_bytes`.
+pub fn dag_cost_vec(
+    island: &crate::extract_dag::Island,
+    selection: &[Option<usize>],
+    node_costs: &[CostVec],
+) -> CostVec {
+    let mut acc = CostVec::zero();
+    for chosen in selection.iter().flatten() {
+        if let Some(nc) = node_costs.get(*chosen) {
+            acc.flops += nc.flops;
+            acc.mem_bytes += nc.mem_bytes;
+            acc.op_launches += nc.op_launches;
+            acc.layout_copies += nc.layout_copies;
+        }
+    }
+    acc.peak_live_bytes = crate::extract_dag::peak_live_memory(island, selection);
+    acc
 }
 
 /// Price every node, or decline the whole batch with the first reason.
@@ -1831,5 +2043,96 @@ mod tests {
         let prices = price_nodes(&[runtime_ortho, folded_weight], &classes, &context).unwrap();
         assert!(prices[0] > 0.0);
         assert!(prices[1] >= 5.0);
+    }
+
+    #[test]
+    fn cost_vec_dominance_combine_and_dag_peak_memory() {
+        let a = CostVec::new(100.0, 200.0, 1.0, 0.0, 64.0);
+        let b = CostVec::new(100.0, 250.0, 1.0, 0.0, 64.0);
+        let c = CostVec::new(80.0, 300.0, 2.0, 1.0, 128.0);
+        assert!(a.dominates(&b));
+        assert!(!b.dominates(&a));
+        assert!(!a.dominates(&a));
+        assert!(!a.dominates(&c));
+        assert!(!c.dominates(&a));
+        assert!(!CostVec::new(f64::NAN, 0.0, 0.0, 0.0, 0.0).dominates(&a));
+
+        assert_eq!(
+            a.combine_dag(&c),
+            CostVec::new(180.0, 500.0, 3.0, 1.0, 128.0)
+        );
+        assert_eq!(a.to_scalar(1e-9, 1e-5), 300.0 * 1e-9 + 1e-5);
+
+        let classes = vec![
+            class(ints(&[4, 16]), Some("torch.float32"), false),
+            class(ints(&[16, 32]), Some("torch.float32"), true),
+        ];
+        let nodes = vec![
+            node("leaf", &[], vec![]),
+            node("matmul", &[0, 1], vec![]),
+            node("contiguous", &[0], vec![]),
+            node("reshape", &[0], vec![]),
+        ];
+        let vecs = price_nodes_vec(&nodes, &classes, &ctx()).unwrap();
+        assert_eq!(vecs[0], CostVec::zero());
+        assert_eq!(vecs[1].op_launches, 1.0);
+        assert_eq!(vecs[1].layout_copies, 0.0);
+        assert_eq!(vecs[2].op_launches, 1.0);
+        assert_eq!(vecs[2].layout_copies, 1.0);
+        assert_eq!(vecs[3].op_launches, 0.0);
+
+        let island = crate::extract_dag::Island {
+            num_classes: 2,
+            nodes: vec![
+                crate::extract_dag::NodeSpec {
+                    class: 0,
+                    cost: 0.0,
+                    children: vec![],
+                    refs: vec![],
+                },
+                crate::extract_dag::NodeSpec {
+                    class: 1,
+                    cost: 1.0,
+                    children: vec![0],
+                    refs: vec![0],
+                },
+            ],
+            roots: vec![1],
+            class_bytes: vec![256.0, 512.0],
+        };
+        let dcv = dag_cost_vec(&island, &[Some(0), Some(1)], &[vecs[0], vecs[1]]);
+        assert_eq!(dcv.op_launches, 1.0);
+        assert!(dcv.peak_live_bytes >= 512.0);
+    }
+
+    #[test]
+    fn linear_prices_and_invalid_shape_fallback() {
+        let classes = vec![
+            class(
+                Some(vec![CostDim::Int(2), CostDim::Int(8)]),
+                Some("torch.float32"),
+                false,
+            ),
+            class(
+                Some(vec![CostDim::Int(4), CostDim::Int(8)]),
+                Some("torch.float32"),
+                true,
+            ),
+            class(Some(vec![CostDim::Int(4)]), Some("torch.float32"), true),
+            class(Some(vec![]), Some("torch.float32"), false),
+        ];
+        let context = ctx();
+        let lin = node("linear", &[0, 1, 2], vec![]);
+        let got = price_nodes(std::slice::from_ref(&lin), &classes, &context).unwrap();
+        // flops = 2 * 2 * 8 * 4 = 128; mem = (16 + 32 + 4 + 8) * 4 = 240
+        assert!(
+            (got[0] - ((128.0 + 240.0) * context.work_scale + context.op_tiebreak)).abs() < 1e-12
+        );
+
+        let bad_w = node("linear", &[0, 2], vec![]);
+        let bad_x = node("linear", &[3, 1], vec![]);
+        let bad_got = price_nodes(&[bad_w, bad_x], &classes, &context).unwrap();
+        assert!((bad_got[0] - context.op_tiebreak).abs() < 1e-12);
+        assert!((bad_got[1] - context.op_tiebreak).abs() < 1e-12);
     }
 }

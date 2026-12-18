@@ -1,0 +1,613 @@
+# Copyright 2026 Athrva Pandhare
+# SPDX-License-Identifier: Apache-2.0
+
+"""Symbolic lazy weight algebra and on-demand recipe evaluator (MKT-1801).
+
+During e-graph saturation, passes that synthesize new weights (horizontal
+concatenation, affine norm folding, SVD/block-diagonal factorization, reshaping)
+emit symbolic weight e-nodes instead of eagerly allocating tensors. This
+module provides:
+
+1. ``SYMBOLIC_WEIGHT_OPS`` and :func:`propagate_weight_meta` — exact Python
+   mirror of ``crates/markat-egraph/src/lazy_weights.rs`` for ``shape``,
+   ``dtype``, ``is_const``, ``conflict``, and ``error_bound`` propagation.
+2. :class:`WeightRecipeEvaluator` — deterministic, memoized materializer that
+   computes concrete ``torch.Tensor`` values strictly on demand at splice or
+   export time.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any
+
+import torch
+
+from markat.egraph.core import ClassMeta, ENode, _dtype_join_key
+
+#: All symbolic weight expression operator names.
+SYMBOLIC_WEIGHT_OPS: frozenset[str] = frozenset(
+    {
+        "w_ref",
+        "w_cat",
+        "w_scale",
+        "w_bias_shift",
+        "w_fold_bn",
+        "w_svd_u",
+        "w_svd_v",
+        "w_block_diag",
+        "w_reshape",
+    }
+)
+
+
+def is_symbolic_weight_op(op: str) -> bool:
+    """Return ``True`` when ``op`` is a symbolic lazy weight operator."""
+    return op in SYMBOLIC_WEIGHT_OPS
+
+
+def _join_dtypes(metas: Sequence[ClassMeta | None]) -> tuple[Any, str | None]:
+    first_dtype: Any = None
+    for meta in metas:
+        if meta is not None and meta.dtype is not None:
+            if first_dtype is not None:
+                if _dtype_join_key(first_dtype) != _dtype_join_key(meta.dtype):
+                    return first_dtype, f"dtype conflict: {first_dtype} vs {meta.dtype}"
+            else:
+                first_dtype = meta.dtype
+    return first_dtype, None
+
+
+def _inherit_conflict(metas: Sequence[ClassMeta | None]) -> str | None:
+    shape_conflict: str | None = None
+    for meta in metas:
+        if meta is not None and meta.conflict is not None:
+            if meta.conflict.startswith("dtype conflict:"):
+                return meta.conflict
+            if shape_conflict is None:
+                shape_conflict = meta.conflict
+    return shape_conflict
+
+
+def _max_error_bound(metas: Sequence[ClassMeta | None]) -> float:
+    acc = 0.0
+    for meta in metas:
+        if meta is not None and meta.error_bound is not None:
+            if math.isnan(meta.error_bound) or math.isnan(acc):
+                return float("nan")
+            acc = max(acc, meta.error_bound)
+    return acc
+
+
+def _is_broadcastable(small: Sequence[Any], target: Sequence[Any]) -> bool:
+    if len(small) > len(target):
+        return False
+    offset = len(target) - len(small)
+    for s_dim, t_dim in zip(small, target[offset:]):
+        if s_dim == 1 and isinstance(s_dim, int) and not isinstance(s_dim, bool):
+            continue
+        if s_dim != t_dim:
+            return False
+    return True
+
+
+def _set_conflict(meta: ClassMeta, reason: str) -> None:
+    is_dtype = reason.startswith("dtype conflict:")
+    if meta.conflict is not None and meta.conflict.startswith("dtype conflict:"):
+        return
+    if meta.conflict is None or is_dtype:
+        meta.conflict = reason
+
+
+def _is_concrete_int(dim: Any) -> bool:
+    return isinstance(dim, int) and not isinstance(dim, bool)
+
+
+def _propagate_w_cat(
+    node: ENode, child_metas: Sequence[ClassMeta | None], out: ClassMeta
+) -> None:
+    if not child_metas:
+        _set_conflict(out, "shape conflict: w_cat requires at least 1 operand")
+        return
+    if not node.attrs or not _is_concrete_int(node.attrs[0]):
+        _set_conflict(out, "shape conflict: w_cat missing integer axis")
+        return
+    raw_axis = int(node.attrs[0])
+    shapes: list[tuple[Any, ...]] = []
+    for cm in child_metas:
+        if cm is None or cm.shape is None:
+            return
+        shapes.append(tuple(cm.shape))
+    ndim = len(shapes[0])
+    if ndim == 0:
+        _set_conflict(out, "shape conflict: w_cat cannot concatenate 0-D tensors")
+        return
+    axis = raw_axis + ndim if raw_axis < 0 else raw_axis
+    if axis < 0 or axis >= ndim:
+        _set_conflict(
+            out, f"shape conflict: w_cat axis {raw_axis} out of range for {ndim}D tensor"
+        )
+        return
+    concat_dim = 0
+    symbolic_concat = False
+    for idx, sh in enumerate(shapes):
+        if len(sh) != ndim:
+            _set_conflict(
+                out, f"shape conflict: w_cat rank mismatch ({ndim} vs {len(sh)})"
+            )
+            return
+        for d, (a, b) in enumerate(zip(shapes[0], sh)):
+            if d == axis:
+                continue
+            if a != b:
+                _set_conflict(
+                    out, f"shape conflict: w_cat dim {d} mismatch at arg {idx}"
+                )
+                return
+        if _is_concrete_int(sh[axis]):
+            concat_dim += int(sh[axis])
+        else:
+            symbolic_concat = True
+    if symbolic_concat and len(shapes) > 1:
+        _set_conflict(
+            out, "shape conflict: w_cat cannot sum symbolic concat dimensions"
+        )
+        return
+    result = list(shapes[0])
+    if not symbolic_concat:
+        result[axis] = concat_dim
+    out.shape = tuple(result)
+
+
+def _propagate_w_scale(
+    child_metas: Sequence[ClassMeta | None], out: ClassMeta
+) -> None:
+    if len(child_metas) != 2:
+        _set_conflict(out, "shape conflict: w_scale requires 2 operands")
+        return
+    w_meta = child_metas[0]
+    if w_meta is None:
+        return
+    out.dtype = w_meta.dtype
+    if w_meta.shape is not None:
+        out.shape = tuple(w_meta.shape)
+        s_meta = child_metas[1]
+        if s_meta is not None and s_meta.shape is not None:
+            if not _is_broadcastable(s_meta.shape, w_meta.shape):
+                _set_conflict(
+                    out,
+                    "shape conflict: w_scale scale is not broadcastable to weight",
+                )
+
+
+def _propagate_w_bias_shift(
+    child_metas: Sequence[ClassMeta | None], out: ClassMeta
+) -> None:
+    if len(child_metas) != 2:
+        _set_conflict(out, "shape conflict: w_bias_shift requires 2 operands")
+        return
+    b_err = (
+        child_metas[0].error_bound
+        if child_metas[0] is not None and child_metas[0].error_bound is not None
+        else 0.0
+    )
+    d_err = (
+        child_metas[1].error_bound
+        if child_metas[1] is not None and child_metas[1].error_bound is not None
+        else 0.0
+    )
+    out.error_bound = b_err + d_err
+    b_meta = child_metas[0]
+    if b_meta is not None and b_meta.shape is not None:
+        out.shape = tuple(b_meta.shape)
+        d_meta = child_metas[1]
+        if d_meta is not None and d_meta.shape is not None:
+            if not _is_broadcastable(d_meta.shape, b_meta.shape):
+                _set_conflict(
+                    out,
+                    "shape conflict: w_bias_shift delta is not broadcastable to bias",
+                )
+
+
+def _propagate_w_fold_bn(
+    child_metas: Sequence[ClassMeta | None], out: ClassMeta
+) -> None:
+    if len(child_metas) != 3:
+        _set_conflict(
+            out, "shape conflict: w_fold_bn requires 3 operands (w, gamma, var)"
+        )
+        return
+    w_meta = child_metas[0]
+    if w_meta is None:
+        return
+    out.dtype = w_meta.dtype
+    if w_meta.shape is None:
+        return
+    if len(w_meta.shape) == 0:
+        _set_conflict(out, "shape conflict: w_fold_bn weight must be at least 1D")
+        return
+    out.shape = tuple(w_meta.shape)
+    out_c = w_meta.shape[0]
+    for name, param_meta in (("gamma", child_metas[1]), ("var", child_metas[2])):
+        if param_meta is not None and param_meta.shape is not None:
+            p_shape = param_meta.shape
+            ok = len(p_shape) == 0 or (
+                len(p_shape) == 1 and (p_shape[0] == 1 or p_shape[0] == out_c)
+            )
+            if not ok:
+                _set_conflict(
+                    out,
+                    f"shape conflict: w_fold_bn {name} shape incompatible with out_channels",
+                )
+                return
+
+
+def _propagate_w_svd(
+    node: ENode, child_metas: Sequence[ClassMeta | None], out: ClassMeta
+) -> None:
+    if len(child_metas) != 1:
+        _set_conflict(out, f"shape conflict: {node.op} requires 1 operand")
+        return
+    if not node.attrs or not _is_concrete_int(node.attrs[0]):
+        _set_conflict(out, f"shape conflict: {node.op} missing integer rank")
+        return
+    rank = int(node.attrs[0])
+    if rank <= 0:
+        _set_conflict(
+            out, f"shape conflict: {node.op} rank must be positive, got {rank}"
+        )
+        return
+    base_err = (
+        child_metas[0].error_bound
+        if child_metas[0] is not None and child_metas[0].error_bound is not None
+        else 0.0
+    )
+    svd_err = (
+        float(node.attrs[1])
+        if len(node.attrs) > 1 and isinstance(node.attrs[1], (int, float))
+        else 0.0
+    )
+    out.error_bound = base_err + svd_err
+    w_meta = child_metas[0]
+    if w_meta is None or w_meta.shape is None:
+        return
+    w_shape = w_meta.shape
+    if len(w_shape) != 2:
+        _set_conflict(
+            out, f"shape conflict: {node.op} requires 2D weight, got {len(w_shape)}D"
+        )
+        return
+    m, n = w_shape
+    if _is_concrete_int(m) and _is_concrete_int(n) and rank > min(int(m), int(n)):
+        _set_conflict(
+            out, f"shape conflict: {node.op} rank {rank} exceeds min({m}, {n})"
+        )
+        return
+    out.shape = (m, rank) if node.op == "w_svd_u" else (rank, n)
+
+
+def _propagate_w_block_diag(
+    child_metas: Sequence[ClassMeta | None], out: ClassMeta
+) -> None:
+    if not child_metas:
+        _set_conflict(
+            out, "shape conflict: w_block_diag requires at least 1 operand"
+        )
+        return
+    total_m = 0
+    total_n = 0
+    for idx, cm in enumerate(child_metas):
+        if cm is None or cm.shape is None:
+            return
+        sh = cm.shape
+        if len(sh) != 2:
+            _set_conflict(
+                out,
+                f"shape conflict: w_block_diag arg {idx} must be 2D, got {len(sh)}D",
+            )
+            return
+        if not (_is_concrete_int(sh[0]) and _is_concrete_int(sh[1])):
+            _set_conflict(
+                out, "shape conflict: w_block_diag requires concrete 2D shapes"
+            )
+            return
+        total_m += int(sh[0])
+        total_n += int(sh[1])
+    out.shape = (total_m, total_n)
+
+
+def _propagate_w_reshape(
+    node: ENode, child_metas: Sequence[ClassMeta | None], out: ClassMeta
+) -> None:
+    if len(child_metas) != 1:
+        _set_conflict(out, "shape conflict: w_reshape requires 1 operand")
+        return
+    if not node.attrs or not isinstance(node.attrs[0], tuple):
+        _set_conflict(out, "shape conflict: w_reshape missing target shape tuple")
+        return
+    target: list[Any] = []
+    neg_one_idx: int | None = None
+    concrete_target_numel = 1
+    all_concrete = True
+    for idx, item in enumerate(node.attrs[0]):
+        if _is_concrete_int(item):
+            val = int(item)
+            if val == -1:
+                if neg_one_idx is not None:
+                    _set_conflict(
+                        out, "shape conflict: w_reshape allows at most one -1 dim"
+                    )
+                    return
+                neg_one_idx = idx
+                target.append(-1)
+            elif val < 0:
+                _set_conflict(
+                    out, f"shape conflict: w_reshape invalid negative dim {val}"
+                )
+                return
+            else:
+                concrete_target_numel *= val
+                target.append(val)
+        elif isinstance(item, str):
+            all_concrete = False
+            target.append(item)
+        else:
+            _set_conflict(out, "shape conflict: w_reshape invalid shape element")
+            return
+    w_meta = child_metas[0]
+    if w_meta is not None and w_meta.shape is not None:
+        in_numel = 1
+        in_concrete = True
+        for dim in w_meta.shape:
+            if _is_concrete_int(dim):
+                in_numel *= int(dim)
+            else:
+                in_concrete = False
+                break
+        if in_concrete and all_concrete:
+            if neg_one_idx is not None:
+                if concrete_target_numel == 0 or in_numel % concrete_target_numel != 0:
+                    _set_conflict(
+                        out,
+                        f"shape conflict: w_reshape cannot infer -1 for numel {in_numel}",
+                    )
+                    return
+                target[neg_one_idx] = in_numel // concrete_target_numel
+            elif in_numel != concrete_target_numel:
+                _set_conflict(
+                    out,
+                    f"shape conflict: w_reshape numel mismatch ({in_numel} vs {concrete_target_numel})",
+                )
+                return
+    out.shape = tuple(target)
+
+
+def propagate_weight_meta(
+    node: ENode,
+    child_metas: Sequence[ClassMeta | None],
+    base_meta: ClassMeta | None = None,
+) -> ClassMeta:
+    """Propagate ``shape``, ``dtype``, ``is_const``, ``conflict``, and
+    ``error_bound`` for a symbolic weight e-node from its child classes.
+    """
+    if node.op == "w_ref":
+        out = (
+            ClassMeta(
+                shape=base_meta.shape,
+                dtype=base_meta.dtype,
+                is_const=True,
+                scalar_val=base_meta.scalar_val,
+                conflict=base_meta.conflict,
+                const_bounds=base_meta.const_bounds,
+                interval=base_meta.interval,
+                contiguity=base_meta.contiguity,
+                fanout=base_meta.fanout,
+                error_bound=0.0 if base_meta.error_bound is None else base_meta.error_bound,
+            )
+            if base_meta is not None
+            else ClassMeta(is_const=True, error_bound=0.0)
+        )
+        return out
+
+    dtype, dtype_conflict = _join_dtypes(child_metas)
+    inherited_conflict = _inherit_conflict(child_metas)
+    out = ClassMeta(
+        dtype=dtype,
+        is_const=bool(child_metas)
+        and all(cm is not None and cm.is_const for cm in child_metas),
+        conflict=dtype_conflict or inherited_conflict,
+        error_bound=_max_error_bound(child_metas),
+    )
+
+    if node.op == "w_cat":
+        _propagate_w_cat(node, child_metas, out)
+    elif node.op == "w_scale":
+        _propagate_w_scale(child_metas, out)
+    elif node.op == "w_bias_shift":
+        _propagate_w_bias_shift(child_metas, out)
+    elif node.op == "w_fold_bn":
+        _propagate_w_fold_bn(child_metas, out)
+    elif node.op in ("w_svd_u", "w_svd_v"):
+        _propagate_w_svd(node, child_metas, out)
+    elif node.op == "w_block_diag":
+        _propagate_w_block_diag(child_metas, out)
+    elif node.op == "w_reshape":
+        _propagate_w_reshape(node, child_metas, out)
+
+    if base_meta is not None:
+        out.merge_from(base_meta)
+    return out
+
+
+class WeightRecipeEvaluator:
+    """Deterministic on-demand evaluator for symbolic weight recipes.
+
+    Base weights are referenced by ID (``w_ref``) and never copied or
+    materialized until :meth:`evaluate_node` or :meth:`evaluate_egraph` is
+    explicitly called at splice or export time.
+    """
+
+    def __init__(self, base_weights: Mapping[str, torch.Tensor]) -> None:
+        self._base_weights = dict(base_weights)
+        self._cache: dict[tuple[Any, ...], torch.Tensor] = {}
+        self._svd_cache: dict[tuple[int, int, tuple[int, ...], int], tuple[torch.Tensor, torch.Tensor]] = {}
+
+    def clear_cache(self) -> None:
+        """Clear memoized materialized tensors."""
+        self._cache.clear()
+        self._svd_cache.clear()
+
+    def _svd_factors(
+        self, weight: torch.Tensor, rank: int, key_id: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if weight.ndim != 2:
+            raise ValueError(f"w_svd requires a 2D weight tensor, got {weight.ndim}D")
+        if rank <= 0 or rank > min(weight.shape):
+            raise ValueError(
+                f"w_svd rank {rank} out of bounds for shape {tuple(weight.shape)}"
+            )
+        cache_key = (key_id, id(weight), tuple(weight.shape), rank)
+        cached = self._svd_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        orig_dtype = weight.dtype
+        u, s, vh = torch.linalg.svd(weight.float(), full_matrices=False)
+        sqrt_s = torch.sqrt(s[:rank])
+        u_factor = (u[:, :rank] * sqrt_s.unsqueeze(0)).to(dtype=orig_dtype)
+        v_factor = (sqrt_s.unsqueeze(1) * vh[:rank, :]).to(dtype=orig_dtype)
+        self._svd_cache[cache_key] = (u_factor, v_factor)
+        return u_factor, v_factor
+
+    def evaluate_node(
+        self,
+        node: ENode,
+        eval_child: Callable[[int], torch.Tensor],
+    ) -> torch.Tensor:
+        """Materialize a single symbolic weight :class:`ENode`."""
+        op = node.op
+        if op == "w_ref":
+            if not node.attrs or not isinstance(node.attrs[0], str):
+                raise ValueError("w_ref requires a string weight_id attribute")
+            weight_id = node.attrs[0]
+            if weight_id not in self._base_weights:
+                raise KeyError(f"Unknown base weight id: {weight_id!r}")
+            return self._base_weights[weight_id]
+
+        if op == "scalar":
+            if not node.attrs or not isinstance(node.attrs[0], (int, float)):
+                raise ValueError("scalar node requires a numeric attribute")
+            return torch.tensor(node.attrs[0])
+
+        if op == "w_cat":
+            if not node.attrs or not _is_concrete_int(node.attrs[0]):
+                raise ValueError("w_cat requires an integer axis attribute")
+            axis = int(node.attrs[0])
+            tensors = [eval_child(cid) for cid in node.args]
+            if not tensors:
+                raise ValueError("w_cat requires at least one operand")
+            return torch.cat(tensors, dim=axis)
+
+        if op == "w_scale":
+            if len(node.args) != 2:
+                raise ValueError("w_scale requires exactly 2 operands")
+            w = eval_child(node.args[0])
+            s = eval_child(node.args[1]).to(dtype=w.dtype, device=w.device)
+            return w * s
+
+        if op == "w_bias_shift":
+            if len(node.args) != 2:
+                raise ValueError("w_bias_shift requires exactly 2 operands")
+            b = eval_child(node.args[0])
+            d = eval_child(node.args[1]).to(dtype=b.dtype, device=b.device)
+            return b + d
+
+        if op == "w_fold_bn":
+            if len(node.args) != 3:
+                raise ValueError("w_fold_bn requires exactly 3 operands (w, gamma, var)")
+            w = eval_child(node.args[0])
+            gamma = eval_child(node.args[1]).to(dtype=torch.float32, device=w.device)
+            var = eval_child(node.args[2]).to(dtype=torch.float32, device=w.device)
+            eps = float(node.attrs[0]) if node.attrs else 1e-5
+            scale = gamma * torch.rsqrt(var + eps)
+            if scale.ndim == 1 and w.ndim > 1:
+                scale = scale.view(-1, *([1] * (w.ndim - 1)))
+            return (w.float() * scale).to(dtype=w.dtype)
+
+        if op in ("w_svd_u", "w_svd_v"):
+            if len(node.args) != 1:
+                raise ValueError(f"{op} requires exactly 1 operand")
+            if not node.attrs or not _is_concrete_int(node.attrs[0]):
+                raise ValueError(f"{op} requires an integer rank attribute")
+            rank = int(node.attrs[0])
+            w = eval_child(node.args[0])
+            u_factor, v_factor = self._svd_factors(w, rank, node.args[0])
+            return u_factor if op == "w_svd_u" else v_factor
+
+        if op == "w_block_diag":
+            if not node.args:
+                raise ValueError("w_block_diag requires at least one operand")
+            tensors = [eval_child(cid) for cid in node.args]
+            return torch.block_diag(*tensors)
+
+        if op == "w_reshape":
+            if len(node.args) != 1:
+                raise ValueError("w_reshape requires exactly 1 operand")
+            if not node.attrs or not isinstance(node.attrs[0], tuple):
+                raise ValueError("w_reshape requires a shape tuple attribute")
+            shape = tuple(int(d) for d in node.attrs[0])
+            return eval_child(node.args[0]).reshape(shape)
+
+        raise ValueError(f"Unsupported symbolic weight op: {op!r}")
+
+    def evaluate_egraph(
+        self,
+        egraph: Any,
+        cid: int,
+        selection: Mapping[int, ENode] | None = None,
+    ) -> torch.Tensor:
+        """Materialize an e-class ``cid`` from ``egraph`` on demand.
+
+        When ``selection`` is provided, it maps canonical e-class IDs to the
+        chosen :class:`ENode` (e.g. from DAG extraction); otherwise the first
+        symbolic weight (or ``scalar``) node in each class is used.
+        """
+        root = egraph.find(cid)
+        cache_key = ("eg", id(egraph), root)
+        if cache_key in self._cache:
+            return self._cache[cache_key]
+
+        visiting: set[int] = set()
+
+        def _eval(class_id: int) -> torch.Tensor:
+            c_root = egraph.find(class_id)
+            c_key = ("eg", id(egraph), c_root)
+            if c_key in self._cache:
+                return self._cache[c_key]
+            if c_root in visiting:
+                raise ValueError(f"Cycle detected while evaluating weight class {c_root}")
+            visiting.add(c_root)
+            try:
+                if selection is not None and c_root in selection:
+                    chosen = selection[c_root]
+                else:
+                    cls = egraph.classes[c_root]
+                    chosen = next(
+                        (
+                            n
+                            for n in cls.nodes
+                            if is_symbolic_weight_op(n.op) or n.op == "scalar"
+                        ),
+                        None,
+                    )
+                    if chosen is None:
+                        raise ValueError(
+                            f"E-class {c_root} contains no symbolic weight recipe node"
+                        )
+                tensor = self.evaluate_node(chosen, _eval)
+                self._cache[c_key] = tensor
+                return tensor
+            finally:
+                visiting.remove(c_root)
+
+        return _eval(root)

@@ -6,7 +6,9 @@
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
+import sys
 import tempfile
 import time
 
@@ -24,7 +26,9 @@ from markat.calibration.profiler import _extract_primary_tensor
 from markat.config import QuantizationConfig, SimplificationConfig
 from markat.diagnostics.bisect import bisect_regression
 from markat.exporter.onnx_export import export_hoisted_bundle
+from markat.ponnx.verifier import verify_ponnx
 from markat.report import FidelityMetrics
+from markat.resolve import RegimeSpec, replay_lock, resolve_ponnx, resolve_regimes
 from markat.robotics.loop_hoister import hoist_loop_invariant_conditioning
 from markat.simplifier import simplify
 
@@ -445,24 +449,245 @@ def run_benchmark(onnx_path: str, warmup: int, iters: int) -> None:
     console.print(table)
 
 
+def _parse_regimes_spec(spec_or_path: str) -> tuple[list[RegimeSpec], str | None]:
+    """Parse ``--regimes`` from a JSON file path or inline JSON string."""
+    stripped = spec_or_path.lstrip()
+    if stripped.startswith(("[", "{")):
+        raw_text = spec_or_path
+    else:
+        candidate_path = Path(spec_or_path)
+        try:
+            is_file = candidate_path.is_file()
+        except OSError:
+            is_file = False
+        raw_text = (
+            candidate_path.read_text(encoding="utf-8")
+            if is_file
+            else spec_or_path
+        )
+    try:
+        payload = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            f"Invalid --regimes JSON or file not found: {spec_or_path}"
+        ) from exc
+
+    default_regime: str | None = None
+    if isinstance(payload, list):
+        raw_regimes = payload
+    elif isinstance(payload, dict):
+        raw_regimes = payload.get("regimes")
+        default_regime = payload.get("default_regime")
+        if default_regime is not None and not isinstance(default_regime, str):
+            raise ValueError("--regimes 'default_regime' must be a string")
+    else:
+        raise ValueError(
+            "--regimes JSON must be a list of regime objects or an object with 'regimes'"
+        )
+
+    if not isinstance(raw_regimes, list) or not raw_regimes:
+        raise ValueError("--regimes must contain at least one regime entry")
+    return [RegimeSpec.from_dict(item) for item in raw_regimes], default_regime
+
+
+def run_resolve(
+    ponnx_path: str,
+    *,
+    backend: str = "cpu",
+    budget: int = 20,
+    output_path: str | None = None,
+    lock_path: str | None = None,
+    cache_dir: str | None = None,
+    replay_lock_path: str | None = None,
+    regimes: str | None = None,
+) -> None:
+    """Resolve a ``.ponnx`` model to ``.onnx`` + ``.ponnx.lock.json`` or replay a lockfile."""
+    console = Console()
+    src_path = Path(ponnx_path)
+    if not src_path.is_file():
+        raise ValueError(f"PONNX artifact not found: {ponnx_path}")
+
+    if regimes is not None:
+        if replay_lock_path is not None:
+            raise ValueError("--regimes cannot be combined with --replay-lock")
+        if budget < 1:
+            raise ValueError(f"--budget must be >= 1, got {budget}")
+        regime_specs, default_regime = _parse_regimes_spec(regimes)
+        if output_path is not None:
+            out_p = Path(output_path)
+            if out_p.suffix == ".onnx":
+                out_dir = out_p.parent
+                model_name = out_p.stem
+            else:
+                out_dir = out_p
+                model_name = src_path.stem
+        else:
+            out_dir = src_path.parent
+            model_name = src_path.stem
+
+        manifest_file = out_dir / "regimes.manifest.json"
+        manifest = resolve_regimes(
+            src_path,
+            regime_specs,
+            output_dir=out_dir,
+            model_name=model_name,
+            default_regime=default_regime,
+            backend=backend,
+            budget=budget,
+            manifest_path=manifest_file,
+        )
+        table = Table(title="Markat PONNX Multi-Regime Resolution")
+        table.add_column("Regime", style="cyan")
+        table.add_column("ONNX Output", style="green")
+        table.add_column("Lockfile", style="green")
+        table.add_column("Latency (p50)", justify="right")
+        for art in manifest.regimes:
+            lat_str = (
+                f"{art.measured_latency_ms:.3f} ms"
+                if art.measured_latency_ms is not None
+                else "n/a"
+            )
+            table.add_row(art.spec.name, art.onnx_path, art.lock_path, lat_str)
+        console.print(table)
+        console.print(f"[dim]Manifest written to {manifest_file}[/dim]")
+        return
+
+    if output_path is not None:
+        resolved_out = Path(output_path)
+    elif src_path.suffix != ".onnx":
+        resolved_out = src_path.with_suffix(".onnx")
+    else:
+        resolved_out = src_path.with_name(f"{src_path.stem}.resolved.onnx")
+
+    if replay_lock_path is not None:
+        lock_file = Path(replay_lock_path)
+        if not lock_file.is_file():
+            raise ValueError(f"Lockfile not found: {replay_lock_path}")
+        _, report = replay_lock(
+            src_path,
+            lock_file,
+            output_path=resolved_out,
+        )
+        table = Table(title="Markat PONNX Lockfile Replay")
+        table.add_column("Field", style="cyan")
+        table.add_column("Value", style="green")
+        table.add_row("Input", str(src_path))
+        table.add_row("Lockfile", str(lock_file))
+        table.add_row("Output", str(resolved_out))
+        table.add_row("Resolved Groups", str(len(report.resolved_groups)))
+        table.add_row("Evaluated Recipes", str(len(report.evaluated_recipes)))
+        table.add_row("Pruned Initializers", str(len(report.pruned_initializers)))
+        console.print(table)
+        return
+
+    if budget < 1:
+        raise ValueError(f"--budget must be >= 1, got {budget}")
+
+    resolved_lock = (
+        Path(lock_path)
+        if lock_path is not None
+        else resolved_out.with_suffix(".ponnx.lock.json")
+    )
+    result = resolve_ponnx(
+        src_path,
+        backend=backend,
+        budget=budget,
+        cache_dir=cache_dir,
+        output_path=resolved_out,
+        lock_path=resolved_lock,
+    )
+    table = Table(title="Markat PONNX Resolution")
+    table.add_column("Field", style="cyan")
+    table.add_column("Value", style="green")
+    table.add_row("Backend", result.fingerprint.ep_name)
+    table.add_row("Output", str(resolved_out))
+    table.add_row("Lockfile", str(resolved_lock))
+    table.add_row(
+        "Winning Latency (p50)",
+        f"{result.stage2_result.winning_stats.p50_ms:.3f} ms",
+    )
+    table.add_row("Evaluations Used", str(result.stage2_result.evaluations_used))
+    table.add_row("Cache Hits / Misses", f"{result.cache_hits} / {result.cache_misses}")
+    table.add_row("Fingerprint", result.fingerprint.fingerprint_id()[:16])
+    console.print(table)
+
+
+def run_verify_ponnx(
+    ponnx_path: str,
+    *,
+    min_sqnr_db: float = 45.0,
+    max_abs_err: float = 1e-3,
+    min_cosine: float = 0.999,
+    json_output: bool = False,
+) -> bool:
+    """Verify a ``.ponnx`` artifact on CPU and print a structured report."""
+    report = verify_ponnx(
+        ponnx_path,
+        min_sqnr_db=min_sqnr_db,
+        max_abs_err=max_abs_err,
+        min_cosine=min_cosine,
+    )
+    if json_output:
+        sys.stdout.write(json.dumps(report.to_dict(), indent=2) + "\n")
+        return report.passed
+
+    console = Console()
+    summary = Table(title="Markat PonnX Verification")
+    summary.add_column("Field", style="cyan")
+    summary.add_column("Value", style="green")
+    summary.add_row("Schema Valid", str(report.schema_valid))
+    summary.add_row("Deterministic Hash", report.deterministic_hash or "N/A")
+    summary.add_row("Branches Checked", str(len(report.branch_results)))
+    summary.add_row("Overall", "PASS" if report.passed else "FAIL")
+    console.print(summary)
+
+    if report.branch_results:
+        branches = Table(title="Branch Equivalence Results")
+        branches.add_column("Group", style="cyan")
+        branches.add_column("Candidate")
+        branches.add_column("Valid ONNX")
+        branches.add_column("SQNR (dB)")
+        branches.add_column("Max Abs Err")
+        branches.add_column("Cosine")
+        branches.add_column("Status")
+        branches.add_column("Reason")
+        for res in report.branch_results:
+            branches.add_row(
+                res.choice_group_id,
+                str(res.candidate_idx),
+                str(res.valid_onnx),
+                f"{res.sqnr_db:.2f}",
+                f"{res.max_abs_err:.3e}",
+                f"{res.cosine_sim:.6f}",
+                "PASS" if res.passed else "FAIL",
+                res.reason,
+            )
+        console.print(branches)
+
+    return report.passed
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Markat v0.2: Robotics/AV PyTorch-to-ONNX/QDQ Simplifier")
     parser.add_argument(
         "command",
         nargs="?",
-        choices=("bisect", "benchmark"),
+        choices=("bisect", "benchmark", "resolve", "verify-ponnx"),
         help="Optional subcommand",
     )
     parser.add_argument(
         "model_path",
         nargs="?",
-        help="Torch-saved nn.Module checkpoint for bisect, or .onnx artifact for benchmark",
+        help="Model path (.pt for bisect, .onnx for benchmark, .ponnx for resolve or verify-ponnx)",
     )
     parser.add_argument("--demo", action="store_true", help="Run Transformer simplification benchmark")
     parser.add_argument("--demo-robotics", action="store_true", help="Run 4-camera DiT Robotics policy + ONNX bundle benchmark")
     parser.add_argument("--seq-len", type=int, default=512, help="Sequence length for Transformer benchmark")
     parser.add_argument("--steps", type=int, default=10, help="Number of denoising steps for Robotics demo")
-    parser.add_argument("--min-sqnr", type=float, default=28.0, help="Minimum target SQNR in dB")
+    parser.add_argument("--min-sqnr", type=float, default=None, help="Minimum target SQNR in dB")
+    parser.add_argument("--max-abs", type=float, default=1e-3, help="Maximum allowed absolute error for verify-ponnx")
+    parser.add_argument("--min-cosine", type=float, default=0.999, help="Minimum allowed cosine similarity for verify-ponnx")
+    parser.add_argument("--json", action="store_true", help="Emit JSON output for verify-ponnx")
     parser.add_argument("--threshold", type=float, default=26.0, help="Fault-bisect SQNR threshold in dB")
     parser.add_argument(
         "--example-inputs",
@@ -487,6 +712,45 @@ def main() -> None:
         type=int,
         default=50,
         help="Timed iterations in a benchmark",
+    )
+    parser.add_argument(
+        "--backend",
+        default="cpu",
+        help="Target execution provider for resolve (e.g. cpu, cuda, trt, qnn, openvino)",
+    )
+    parser.add_argument(
+        "--budget",
+        type=int,
+        default=20,
+        help="Maximum Stage-2 whole-graph evaluations for resolve",
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        dest="output_path",
+        default=None,
+        help="Output .onnx path (or directory/--regimes prefix) for resolve",
+    )
+    parser.add_argument(
+        "--lock",
+        dest="lock_path",
+        default=None,
+        help="Output .ponnx.lock.json path for resolve",
+    )
+    parser.add_argument(
+        "--cache-dir",
+        default=None,
+        help="Persistent hardware timing cache directory for resolve",
+    )
+    parser.add_argument(
+        "--replay-lock",
+        default=None,
+        help="Replay a .ponnx.lock.json file deterministically without hardware benchmarking",
+    )
+    parser.add_argument(
+        "--regimes",
+        default=None,
+        help="JSON file path or inline JSON specifying multi-regime shape buckets for resolve",
     )
     args = parser.parse_args()
 
@@ -514,10 +778,40 @@ def main() -> None:
             run_benchmark(args.model_path, args.warmup, args.iters)
         except (ValueError, FileNotFoundError) as exc:
             parser.error(str(exc))
+    elif args.command == "resolve":
+        if not args.model_path:
+            parser.error("resolve requires a .ponnx model path")
+        try:
+            run_resolve(
+                args.model_path,
+                backend=args.backend,
+                budget=args.budget,
+                output_path=args.output_path,
+                lock_path=args.lock_path,
+                cache_dir=args.cache_dir,
+                replay_lock_path=args.replay_lock,
+                regimes=args.regimes,
+            )
+        except (ValueError, FileNotFoundError, KeyError) as exc:
+            parser.error(str(exc))
+    elif args.command == "verify-ponnx":
+        if not args.model_path:
+            parser.error("verify-ponnx requires a .ponnx artifact path")
+        passed = run_verify_ponnx(
+            args.model_path,
+            min_sqnr_db=45.0 if args.min_sqnr is None else args.min_sqnr,
+            max_abs_err=args.max_abs,
+            min_cosine=args.min_cosine,
+            json_output=args.json,
+        )
+        raise SystemExit(0 if passed else 1)
     elif args.demo_robotics:
         run_robotics_demo(num_steps=args.steps)
     else:
-        run_demo(seq_len=args.seq_len, min_sqnr_db=args.min_sqnr)
+        run_demo(
+            seq_len=args.seq_len,
+            min_sqnr_db=28.0 if args.min_sqnr is None else args.min_sqnr,
+        )
 
 
 if __name__ == "__main__":

@@ -10,7 +10,7 @@ import itertools
 import math
 import operator
 from collections.abc import Callable, Iterable
-from typing import Any
+from typing import Any, NamedTuple
 
 import os
 import torch
@@ -2066,6 +2066,8 @@ def _emitted_dtype(
                 result = _UNARY_EMITTED_OPS[enode.op](args[0])
             elif enode.op == "matmul":
                 result = torch.matmul(args[0], args[1])
+            elif enode.op == "linear":
+                result = F.linear(*args)
             elif enode.op == "cat":
                 result = torch.cat(args, attrs[0])
             elif enode.op == "slice":
@@ -2216,12 +2218,47 @@ def _normalize_emitted_dtype(dtype: Any) -> torch.dtype | None:
     return None
 
 
-def _make_enode_cost_fn(
+class CostVec(NamedTuple):
+    """5-axis deterministic structural cost vector (MKT-1807)."""
+
+    flops: float
+    mem_bytes: float
+    op_launches: float
+    layout_copies: float
+    peak_live_bytes: float
+
+    def dominates(self, other: CostVec) -> bool:
+        """Return True iff every axis is <= and at least one is < (False on NaN)."""
+        if any(math.isnan(v) for v in self) or any(math.isnan(v) for v in other):
+            return False
+        return all(a <= b for a, b in zip(self, other)) and any(
+            a < b for a, b in zip(self, other)
+        )
+
+    def combine_dag(self, node: CostVec) -> CostVec:
+        """Accumulate a node's cost into a DAG-level cost vector."""
+        return CostVec(
+            flops=self.flops + node.flops,
+            mem_bytes=self.mem_bytes + node.mem_bytes,
+            op_launches=self.op_launches + node.op_launches,
+            layout_copies=self.layout_copies + node.layout_copies,
+            peak_live_bytes=max(self.peak_live_bytes, node.peak_live_bytes),
+        )
+
+    def to_scalar(self, work_scale: float, op_tiebreak: float) -> float:
+        """Project to the legacy scalar work-unit cost."""
+        return (self.flops + self.mem_bytes) * work_scale + op_tiebreak
+
+
+def _make_enode_cost_inner(
     cost_model: RooflineCostModel,
     bindings: DimBindings | None = None,
     target_profile: TargetBackendProfile | None = None,
-):
-    """Build a deterministic per-e-node work cost.
+) -> tuple[
+    Callable[[ENode, EGraphEngine], tuple[CostVec, float | None]],
+    dict[str, Any] | None,
+]:
+    """Shared deterministic e-node pricing kernel for scalar and 5-axis CostVec.
 
     The returned value is in *work units*: ``flops * 1e-9 + bytes * 1e-9``
     plus a small fixed per-op term. It contains no peak-FLOPs, bandwidth, or
@@ -2280,14 +2317,14 @@ def _make_enode_cost_fn(
             )
         return _summary_state["cand"], _summary_state["owners"]
 
-    def cost_fn(enode: ENode, eg: EGraphEngine) -> float:
+    def cost_inner(enode: ENode, eg: EGraphEngine) -> tuple[CostVec, float | None]:
         if enode.op in ("leaf", "scalar"):
-            return 0.0
+            return CostVec(0.0, 0.0, 0.0, 0.0, 0.0), 0.0
 
         # If all arguments belong to compile-time constant e-classes, this op will be
         # constant-folded away before inference, so its runtime inference cost is ~0!
         if enode.args and all(eg.classes[eg.find(a)].meta.is_const for a in enode.args):
-            return const_op_cost
+            return CostVec(0.0, 0.0, 0.0, 0.0, 0.0), const_op_cost
 
         arg_metas = [eg.classes[eg.find(a)].meta for a in enode.args]
         arg_shapes = [
@@ -2313,6 +2350,22 @@ def _make_enode_cost_fn(
                 )
                 * dt_bytes
             )
+        elif enode.op == "linear":
+            s0, s1 = arg_shapes[0], arg_shapes[1]
+            if not s0 or len(s1) != 2:
+                flops = 0.0
+                mem_bytes = 0.0
+            else:
+                batch_n = _numel_from_shape(tuple(s0[:-1]), bindings=resolved)
+                flops = float(2 * batch_n * s1[1] * s1[0])
+                out_s = tuple(s0[:-1]) + (s1[0],)
+                mem_bytes = (
+                    float(
+                        sum(_numel_from_shape(shape, bindings=resolved) for shape in arg_shapes)
+                        + _numel_from_shape(out_s, bindings=resolved)
+                    )
+                    * dt_bytes
+                )
         elif enode.op == "cat":
             axis = int(enode.attrs[0])
             base = list(arg_shapes[0])
@@ -2570,12 +2623,12 @@ def _make_enode_cost_fn(
         elif enode.op == "layout":
             layout = Layout.from_attrs(enode.attrs)
             if layout is None:  # pragma: no cover - canonical nodes are well formed
-                return op_tiebreak
+                return CostVec(0.0, 0.0, 0.0, 0.0, 0.0), op_tiebreak
             if not _can_materialize_layout(layout):
                 # Symbolic layout nodes whose symbols cannot be isolated from
                 # base_shape stay unmaterializable (priced inf); raw ops in the
                 # same class remain the selectable, correctly-shaped spelling.
-                return math.inf
+                return CostVec(math.inf, math.inf, math.inf, math.inf, math.inf), math.inf
             # A layout e-node is *realised* as its reshape/permute steps, so
             # price exactly those steps at the same rate as the raw op e-nodes
             # they replace. Pricing only the step count let the monotonicity
@@ -2583,7 +2636,15 @@ def _make_enode_cost_fn(
             steps = _layout_steps(layout)
             out_n = _numel_from_shape(arg_shapes[0], bindings=resolved)
             mem_bytes = len(steps) * float(out_n) * dt_bytes * 0.15
-            return mem_bytes * work_scale + float(len(steps)) * op_tiebreak
+            has_copy = any(kind == "permute" for kind, _ in steps)
+            vec = CostVec(
+                flops=0.0,
+                mem_bytes=mem_bytes,
+                op_launches=1.0 if steps else 0.0,
+                layout_copies=1.0 if has_copy else 0.0,
+                peak_live_bytes=float(out_n) * dt_bytes if has_copy else 0.0,
+            )
+            return vec, mem_bytes * work_scale + float(len(steps)) * op_tiebreak
         elif enode.op == "expand":
             # A broadcast view moves no data, priced at the view rate on
             # the *output* (broadcast) extent, not the input's (MKT-1349):
@@ -2692,24 +2753,37 @@ def _make_enode_cost_fn(
                             target_profile.reformat_edge_copies * child_numel * dt_bytes
                         )
 
-        # Work-proportional cost plus a tiny per-op tiebreak so equality
-        # saturation never inflates asymptotic FLOPs/parameters on low-rank
-        # bottlenecks.
-        return (flops + mem_bytes) * work_scale + op_tiebreak
+        if enode.op in (
+            "flatten",
+            "unsqueeze",
+            "squeeze",
+            "unflatten",
+            "transpose",
+            "permute",
+            "reshape",
+        ):
+            op_launches = 0.0
+            layout_copies = 0.0
+            peak_live_bytes = 0.0
+        elif enode.op in ("contiguous", "clone"):
+            op_launches = 1.0
+            layout_copies = 1.0
+            peak_live_bytes = float(_numel_from_shape(arg_shapes[0], bindings=resolved)) * dt_bytes
+        else:
+            op_launches = 1.0
+            layout_copies = 0.0
+            peak_live_bytes = (
+                float(_numel_from_shape(arg_shapes[0], bindings=resolved)) * dt_bytes
+                if arg_shapes
+                else 0.0
+            )
+        return CostVec(flops, mem_bytes, op_launches, layout_copies, peak_live_bytes), None
 
-    # MKT-1380: mark the closure as the standard cost model so the bridge
-    # extract path can price it natively in Rust (``cost.rs``) instead of
-    # calling this closure per candidate e-node. The marker is attached
-    # only for the exact ``RooflineCostModel`` class: a subclass overriding
-    # ``matmul_flops`` (the closure's only model-dependent term) keeps
-    # Python pricing, because the native twin ports the base formula. An
-    # instance-attribute override shadows the class method the same way,
-    # so it also keeps Python pricing (``__dict__`` read defensively for
-    # slots-based models).
+    cost_params: dict[str, Any] | None = None
     if type(cost_model).matmul_flops is RooflineCostModel.matmul_flops and (
         "matmul_flops" not in getattr(cost_model, "__dict__", {})
     ):
-        cost_fn._markat_cost_params = {
+        cost_params = {
             "bindings": resolved,
             "work_scale": work_scale,
             "op_tiebreak": op_tiebreak,
@@ -2717,11 +2791,7 @@ def _make_enode_cost_fn(
         }
         if fusion_active:
             assert target_profile is not None
-            # MKT-1382: the epilogue/reformat declarations ride the marker
-            # so the bridge can hand them to the native pricer (cost.rs);
-            # a profile with both copy counts at zero keeps the legacy
-            # six-argument native call.
-            cost_fn._markat_cost_params["fusion"] = {
+            cost_params["fusion"] = {
                 "epilogue_producers": sorted(target_profile.epilogue_producers),
                 "epilogue_consumers": sorted(target_profile.epilogue_consumers),
                 "epilogue_rebate_copies": float(target_profile.epilogue_rebate_copies),
@@ -2729,7 +2799,47 @@ def _make_enode_cost_fn(
                 "reformat_consumers": sorted(target_profile.reformat_consumers),
                 "reformat_edge_copies": float(target_profile.reformat_edge_copies),
             }
+    return cost_inner, cost_params
+
+
+def _make_enode_cost_fn(
+    cost_model: RooflineCostModel,
+    bindings: DimBindings | None = None,
+    target_profile: TargetBackendProfile | None = None,
+):
+    """Build a deterministic per-e-node work cost (legacy scalar wrapper)."""
+    cost_inner, cost_params = _make_enode_cost_inner(
+        cost_model, bindings=bindings, target_profile=target_profile
+    )
+
+    def cost_fn(enode: ENode, eg: EGraphEngine) -> float:
+        vec, override = cost_inner(enode, eg)
+        if override is not None:
+            return override
+        work_scale = cost_params["work_scale"] if cost_params is not None else 1e-9
+        op_tiebreak = cost_params["op_tiebreak"] if cost_params is not None else 1e-5
+        return vec.to_scalar(work_scale, op_tiebreak)
+
+    if cost_params is not None:
+        cost_fn._markat_cost_params = cost_params
     return cost_fn
+
+
+def _make_enode_cost_vec_fn(
+    cost_model: RooflineCostModel,
+    bindings: DimBindings | None = None,
+    target_profile: TargetBackendProfile | None = None,
+) -> Callable[[ENode, EGraphEngine], CostVec]:
+    """Build a deterministic 5-axis CostVec pricing function (MKT-1807)."""
+    cost_inner, _ = _make_enode_cost_inner(
+        cost_model, bindings=bindings, target_profile=target_profile
+    )
+
+    def cost_vec_fn(enode: ENode, eg: EGraphEngine) -> CostVec:
+        vec, _ = cost_inner(enode, eg)
+        return vec
+
+    return cost_vec_fn
 
 
 def resynthesize_linear_modules(
@@ -3697,6 +3807,23 @@ def _silu_recombination_operand(
             continue
         return x_node
     return None
+
+
+def _saturate_egraph_island(eg_obj: Any, rules: list[Any], config: AlgebraicConfig) -> list[str]:
+    """Run stratified (Tier 1 -> Tier 2) or standard saturation on one island."""
+    if getattr(config, "unified_egraph_mode", False) and hasattr(eg_obj, "saturate_stratified"):
+        return eg_obj.saturate_stratified(
+            rules,
+            tier1_max_iterations=config.egraph_max_iterations,
+            tier1_node_limit=config.egraph_node_limit,
+            tier2_max_iterations=config.egraph_max_iterations,
+            tier2_node_limit=config.egraph_node_limit,
+        )
+    return eg_obj.saturate(
+        rules,
+        max_iterations=config.egraph_max_iterations,
+        node_limit=config.egraph_node_limit,
+    )
 
 
 def run_egraph_simplification(
@@ -5351,11 +5478,7 @@ def run_egraph_simplification(
         }
         pre_size = _selection_size(pre_best, sink_classes_i, eg_i, typical_bindings)
 
-        triggered_rules = eg_i.saturate(
-            rules,
-            max_iterations=config.egraph_max_iterations,
-            node_limit=config.egraph_node_limit,
-        )
+        triggered_rules = _saturate_egraph_island(eg_i, rules, config)
         record["stats"] = (
             int(getattr(eg_i, "saturation_iterations", 0)),
             len(eg_i.classes),
@@ -5598,11 +5721,7 @@ def run_egraph_simplification(
         }
         pre_size_j = _selection_size(pre_best_j, sink_classes_j, eg_j, typical_bindings)
         pre_fx_j = _island_pre_fx_count(gm, members)
-        triggered_j = eg_j.saturate(
-            rules,
-            max_iterations=config.egraph_max_iterations,
-            node_limit=config.egraph_node_limit,
-        )
+        triggered_j = _saturate_egraph_island(eg_j, rules, config)
         if not triggered_j:
             return None
         post_best_j = eg_j.extract_best(

@@ -1,0 +1,4 @@
+# MKT-1824: Corpus & Real-Model .ponnx Parity Harness + Gap Audit
+
+- Added `markat.ponnx.corpus_audit` (`AuditModelSpec`, `ModelAuditResult`, `CorpusGapReport`, `audit_model`, `run_corpus_audit`, `format_gap_report_markdown`) to audit models end-to-end through `MarkatSimplifier(unified_egraph_mode=True)` + Tier-2 rules, `export_ponnx`, `validate_ponnx`, `resolve_ponnx` with `OrtEpOracle` (with `ir_version <= 10` clamping and Option 0 zero-regression verification), and ORT CPU numerical parity against legacy `unified_egraph_mode=False`.
+- Added deterministic corpus and real-model (`resnet18`, `convnext_tiny`, `vit_b_32`) parity & gap-audit suite in `tests/test_corpus_ponnx_parity.py`, classifying `unsupported_ops`, `missed_rewrites`, `export_failures`, and `ort_parity_failures` for downstream `MKT-1825` and `MKT-1826` work.

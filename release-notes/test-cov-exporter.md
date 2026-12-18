@@ -1,0 +1,1 @@
+- **PONNX exporter test coverage:** Added behavioral unit tests in `tests/test_export_ponnx.py` covering edge, fallback, and error paths in `src/markat/ponnx/exporter.py` (MKT-1813, Refs #600).

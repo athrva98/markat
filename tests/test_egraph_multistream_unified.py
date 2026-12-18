@@ -1,0 +1,326 @@
+# Copyright 2026 Athrva Pandhare
+# SPDX-License-Identifier: Apache-2.0
+
+"""Tests for MKT-1806: Tier-2 multi-stream zipper e-graph rules and unified simplifier mode."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import torch
+import torch.fx as fx
+import torch.nn as nn
+
+from markat.config import AlgebraicConfig, SimplificationConfig
+from markat.egraph import _rs_bridge
+from markat.egraph.core import ClassMeta, ENode
+from markat.egraph.scheduler import RuleClass, classify_rule
+from markat.simplifier import (
+    MarkatSimplifier,
+    _normalize_calibration_batches,
+    _normalize_input_tuple,
+    simplify,
+)
+
+
+MULTISTREAM_ZIPPER_RULES = (
+    "multistream_zipper_linear_batch",
+    "multistream_zipper_linear_bias_batch",
+    "multistream_zipper_conv1d_batch",
+    "multistream_zipper_conv1d_bias_batch",
+    "multistream_zipper_conv2d_batch",
+    "multistream_zipper_conv2d_bias_batch",
+    "multistream_zipper_layer_norm_batch",
+    "multistream_zipper_rms_norm_batch",
+    "multistream_zipper_whole_block_batch",
+    "multistream_zipper_unbatch",
+)
+
+
+class _SharedStemMultiCameraNet(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.stem = nn.Linear(8, 8)
+        self.head = nn.Linear(16, 4)
+
+    def forward(self, cam0: torch.Tensor, cam1: torch.Tensor) -> torch.Tensor:
+        f0 = torch.relu(self.stem(cam0))
+        f1 = torch.relu(self.stem(cam1))
+        return self.head(torch.cat([f0, f1], dim=-1))
+
+
+class _DistinctStemMultiCameraNet(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.stem0 = nn.Linear(8, 8)
+        self.stem1 = nn.Linear(8, 8)
+        self.head = nn.Linear(16, 4)
+
+    def forward(self, cam0: torch.Tensor, cam1: torch.Tensor) -> torch.Tensor:
+        f0 = torch.relu(self.stem0(cam0))
+        f1 = torch.relu(self.stem1(cam1))
+        return self.head(torch.cat([f0, f1], dim=-1))
+
+
+def test_unified_egraph_mode_config_flags_sync_and_default_false() -> None:
+    default_alg = AlgebraicConfig()
+    default_cfg = SimplificationConfig()
+    assert default_alg.unified_egraph_mode is False
+    assert default_cfg.unified_egraph_mode is False
+    assert default_cfg.algebraic.unified_egraph_mode is False
+
+    from_top = SimplificationConfig(unified_egraph_mode=True)
+    assert from_top.unified_egraph_mode is True
+    assert from_top.algebraic.unified_egraph_mode is True
+
+    from_alg = SimplificationConfig(algebraic=AlgebraicConfig(unified_egraph_mode=True))
+    assert from_alg.unified_egraph_mode is True
+    assert from_alg.algebraic.unified_egraph_mode is True
+
+
+def test_multistream_zipper_rules_registered_as_tier2_and_guard_distinct_weights() -> None:
+    zipper_names = _rs_bridge.multistream_zipper_rule_names()
+    assert set(zipper_names) == set(MULTISTREAM_ZIPPER_RULES)
+    for rule in MULTISTREAM_ZIPPER_RULES:
+        assert classify_rule(rule) is RuleClass.BRIDGE
+        assert _rs_bridge.classify_rule_tier(rule) == "tier2"
+
+    all_names = [*_rs_bridge.standard_rule_names(), *zipper_names]
+
+    eg = _rs_bridge.make_egraph()
+    s0 = eg.add(
+        ENode("var", (), ("s0",)),
+        ClassMeta(shape=(2, 8), dtype="torch.float32"),
+    )
+    s1 = eg.add(
+        ENode("var", (), ("s1",)),
+        ClassMeta(shape=(2, 8), dtype="torch.float32"),
+    )
+    w_shared = eg.add(
+        ENode("w_ref", (), ("stem.weight",)),
+        ClassMeta(shape=(4, 8), dtype="torch.float32", is_const=True),
+    )
+    w_other = eg.add(
+        ENode("w_ref", (), ("other.weight",)),
+        ClassMeta(shape=(4, 8), dtype="torch.float32", is_const=True),
+    )
+    y0 = eg.add(
+        ENode("linear", (s0, w_shared), ()),
+        ClassMeta(shape=(2, 4), dtype="torch.float32"),
+    )
+    y1 = eg.add(
+        ENode("linear", (s1, w_shared), ()),
+        ClassMeta(shape=(2, 4), dtype="torch.float32"),
+    )
+    y_distinct = eg.add(
+        ENode("linear", (s0, w_other), ()),
+        ClassMeta(shape=(2, 4), dtype="torch.float32"),
+    )
+
+    triggered = eg.saturate_stratified(
+        list(all_names),
+        tier1_max_iterations=4,
+        tier1_node_limit=5000,
+        tier2_max_iterations=4,
+        tier2_node_limit=5000,
+    )
+    assert "multistream_zipper_linear_batch" in triggered
+
+    y0_ops = {n.op for n in eg.classes[eg.find(y0)].nodes}
+    y1_ops = {n.op for n in eg.classes[eg.find(y1)].nodes}
+    yd_ops = {n.op for n in eg.classes[eg.find(y_distinct)].nodes}
+    assert {"linear", "unbind"} <= y0_ops
+    assert {"linear", "unbind"} <= y1_ops
+    assert "unbind" not in yd_ops
+
+
+def test_simplifier_legacy_and_unified_modes_preserve_numerics_and_skip_external_passes() -> None:
+    torch.manual_seed(7)
+    model = _SharedStemMultiCameraNet().eval()
+    cam0 = torch.randn(2, 8)
+    cam1 = torch.randn(2, 8)
+    with torch.no_grad():
+        ref = model(cam0, cam1)
+
+    legacy_cfg = SimplificationConfig()
+    legacy_cfg.quantization.enabled = False
+    legacy_gm, legacy_report = simplify(
+        model,
+        example_inputs=(cam0, cam1),
+        calibration_data=[(cam0, cam1)],
+        config=legacy_cfg,
+    )
+    assert "multistream" in legacy_report.cost_attribution
+
+    unified_cfg = SimplificationConfig(unified_egraph_mode=True)
+    unified_cfg.quantization.enabled = False
+    unified_cfg.algebraic.enable_block_templates = False
+    unified_gm, unified_report = simplify(
+        model,
+        example_inputs=(cam0, cam1),
+        calibration_data=[(cam0, cam1)],
+        config=unified_cfg,
+    )
+    assert "multistream" not in unified_report.cost_attribution
+    assert "structural_attention" not in unified_report.cost_attribution
+    assert unified_report.cost_attribution["algebraic"].counters.get("egraph_calls", 0) >= 1
+
+    with torch.no_grad():
+        legacy_out = legacy_gm(cam0, cam1)
+        unified_out = unified_gm(cam0, cam1)
+    assert torch.allclose(legacy_out, ref, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(unified_out, ref, atol=1e-5, rtol=1e-5)
+
+
+def test_unified_mode_handles_distinct_weights_disabled_egraph_and_skipped_resynth() -> None:
+    torch.manual_seed(11)
+    distinct_model = _DistinctStemMultiCameraNet().eval()
+    cam0 = torch.randn(2, 8)
+    cam1 = torch.randn(2, 8)
+    with torch.no_grad():
+        ref = distinct_model(cam0, cam1)
+
+    # 1. Unified mode with structural & quantization disabled (skips resynthesis).
+    class _AddmmModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = nn.Parameter(torch.randn(8, 4))
+            self.b = nn.Parameter(torch.randn(4))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return torch.addmm(self.b, x, self.w)
+
+    addmm_model = _AddmmModel().eval()
+    x_in = torch.randn(2, 8)
+    with torch.no_grad():
+        addmm_ref = addmm_model(x_in)
+
+    cfg_no_resynth = SimplificationConfig(frontend="fx", unified_egraph_mode=True)
+    cfg_no_resynth.structural.enabled = False
+    cfg_no_resynth.quantization.enabled = False
+    gm_no_resynth, rep_no_resynth = MarkatSimplifier(cfg_no_resynth).simplify(
+        addmm_model,
+        example_inputs=(x_in,),
+        calibration_data=[(x_in,)],
+    )
+    assert any(
+        ev.rule_name == "linear_resynthesis_skipped" for ev in rep_no_resynth.rewrites
+    )
+    with torch.no_grad():
+        assert torch.allclose(gm_no_resynth(x_in), addmm_ref, atol=1e-5, rtol=1e-5)
+
+    # 2. Unified mode with enable_egraph=False and quantization enabled.
+    cfg_no_eg = SimplificationConfig(unified_egraph_mode=True)
+    cfg_no_eg.algebraic.enable_egraph = False
+    cfg_no_eg.structural.enabled = False
+    cfg_no_eg.quantization.enabled = False
+    gm_no_eg, rep_no_eg = MarkatSimplifier(cfg_no_eg).simplify(
+        distinct_model,
+        example_inputs=(cam0, cam1),
+    )
+    assert rep_no_eg.template_stats is None
+    with torch.no_grad():
+        assert torch.allclose(gm_no_eg(cam0, cam1), ref, atol=1e-5, rtol=1e-5)
+
+    # 3. Unified mode with export frontend and quantization enabled (exercises post-splice resynthesis).
+    cfg_quant = SimplificationConfig(frontend="export", unified_egraph_mode=True)
+    cfg_quant.structural.enabled = False
+    cfg_quant.quantization.enabled = True
+    gm_quant, rep_quant = MarkatSimplifier(cfg_quant).simplify(
+        distinct_model,
+        example_inputs=(cam0, cam1),
+        calibration_data=[(cam0, cam1)],
+    )
+    assert rep_quant.after is not None
+    with torch.no_grad():
+        assert torch.allclose(gm_quant(cam0, cam1), ref, atol=1e-1, rtol=1e-1)
+
+
+def test_simplifier_input_normalization_and_calibration_only_entry() -> None:
+    t = torch.randn(2, 4)
+    assert _normalize_input_tuple([t]) == (t,)
+    assert _normalize_input_tuple(42) == (42,)
+    assert _normalize_calibration_batches([None, [t]], None) == [(t,)]
+
+    model = nn.Sequential(nn.Linear(4, 4), nn.ReLU()).eval()
+    cfg = SimplificationConfig(frontend="fx")
+    cfg.quantization.enabled = False
+    with torch.no_grad():
+        ref = model(t)
+    gm, report = simplify(
+        model,
+        example_inputs=None,
+        calibration_data=[(t,)],
+        config=cfg,
+    )
+    assert report.after is not None
+    with torch.no_grad():
+        assert torch.allclose(gm(t), ref, atol=1e-5, rtol=1e-5)
+
+
+def test_simplifier_calibration_cache_empty_param_and_region_toggles() -> None:
+    class _EmptyParamNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.empty = nn.Parameter(torch.empty(0))
+            self.proj = nn.Linear(4, 4)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.proj(x) + self.empty.sum()
+
+    torch.manual_seed(3)
+    model = _EmptyParamNet().eval()
+    x = torch.randn(2, 4)
+    with torch.no_grad():
+        ref = model(x)
+
+    cfg = SimplificationConfig(frontend="fx")
+    cfg.structural.enabled = True
+    cfg.structural.enable_block_diagonal_linear = False
+    cfg.structural.enable_low_rank_svd = False
+    cfg.quantization.enabled = True
+    cfg.algebraic.enable_constant_folding = False
+    cfg.algebraic.enable_affine_folding = False
+
+    cache: dict[Any, Any] = {}
+    simplifier = MarkatSimplifier(cfg, calibration_cache=cache)
+
+    gm1, rep1 = simplifier.simplify(model, example_inputs=(x,), calibration_data=[(x,)])
+    assert len(cache) == 1
+    assert rep1.after is not None
+    with torch.no_grad():
+        assert torch.allclose(gm1(x), ref, atol=1e-1, rtol=1e-1)
+
+    gm2, rep2 = simplifier.simplify(model, example_inputs=(x,), calibration_data=[(x,)])
+    assert len(cache) == 1
+    assert rep2.after is not None
+    with torch.no_grad():
+        assert torch.allclose(gm2(x), ref, atol=1e-1, rtol=1e-1)
+
+    # Non-tensor batch element and empty parameter in cache key builder.
+    key_with_non_tensor = simplifier._calibration_cache_key(
+        fx.symbolic_trace(model), [(x, "meta")]
+    )
+    assert isinstance(key_with_non_tensor, tuple)
+
+    # _simplify_region with constant folding and affine folding disabled.
+    class _IdentityAdd(nn.Module):
+        def forward(self, v: torch.Tensor) -> torch.Tensor:
+            return v + 0
+
+    sub_gm = fx.symbolic_trace(_IdentityAdd())
+    region_events = simplifier._simplify_region(sub_gm)
+    assert isinstance(region_events, list)
+
+    # Graph with no tensor output skips baseline_outputs capture and profile.reference_outputs.
+    g = fx.Graph()
+    px = g.placeholder("x")
+    _ = px
+    g.output(())
+    empty_out_gm = fx.GraphModule(nn.Module(), g)
+    _, empty_rep = MarkatSimplifier(cfg).simplify(
+        empty_out_gm,
+        example_inputs=(x,),
+        calibration_data=[(x,)],
+    )
+    assert empty_rep.after is not None

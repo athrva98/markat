@@ -31,6 +31,7 @@ from markat.frontend.safetensors_store import (
     ingest_from_safetensors,
     materialize_from_safetensors,
 )
+from markat.ponnx.exporter import ExportPonnXReport, export_ponnx
 from markat.quantization.ops import (
     FP8E4M3QDQLinear,
     HalfPrecisionConv2d,
@@ -80,6 +81,7 @@ __all__ = [
     "BlockDiagonalLinear",
     "BlockSparseAttention",
     "DecomposedFastAttention",
+    "ExportPonnXReport",
     "FP8E4M3QDQLinear",
     "FidelityMetrics",
     "GraphStats",
@@ -121,6 +123,7 @@ __all__ = [
     "build_block_hadamard",
     "export_hoisted_bundle",
     "export_onnx",
+    "export_ponnx",
     "hoist_loop_invariant_conditioning",
     "ingest_from_safetensors",
     "materialize_from_safetensors",

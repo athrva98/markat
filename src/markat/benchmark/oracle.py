@@ -1,0 +1,815 @@
+# Copyright 2026 Athrva Pandhare
+# SPDX-License-Identifier: Apache-2.0
+
+"""Pluggable black-box runtime oracle interface and statistical comparator.
+
+Defines :class:`RuntimeOracle` and concrete drivers for ONNX Runtime execution
+providers (:class:`OrtEpOracle`), TensorRT ``trtexec`` (:class:`TrtexecOracle`),
+remote hardware-in-the-loop targets (:class:`RemoteHilOracle`), and
+deterministic CI testing (:class:`MockRuntimeOracle`), together with Welch's
+t-test / bootstrap latency comparison (:func:`compare_latencies`).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import gc
+import json
+import math
+from pathlib import Path
+import subprocess
+import tempfile
+import time
+from typing import Any, Callable, Protocol, Sequence, runtime_checkable
+
+import numpy as np
+import onnx
+import onnxruntime as ort
+import torch
+
+from markat.benchmark.runner import _build_feeds, _session_source
+
+_EP_ALIASES: dict[str, str] = {
+    "cpu": "CPUExecutionProvider",
+    "cuda": "CUDAExecutionProvider",
+    "trt": "TensorrtExecutionProvider",
+    "tensorrt": "TensorrtExecutionProvider",
+    "qnn": "QNNExecutionProvider",
+    "openvino": "OpenVINOExecutionProvider",
+}
+
+
+@dataclass(frozen=True)
+class LatencyStats:
+    """Summary statistics from a timed runtime oracle benchmark run."""
+
+    p50_ms: float
+    p95_ms: float
+    p99_ms: float
+    mean_ms: float
+    std_ms: float
+    ci_low_ms: float
+    ci_high_ms: float
+    num_samples: int
+    profile_trace_opt: Any | None = None
+    samples_ms: tuple[float, ...] = ()
+
+
+@dataclass(frozen=True)
+class LatencyComparison:
+    """Result of comparing candidate latency against a baseline."""
+
+    baseline_mean_ms: float
+    candidate_mean_ms: float
+    diff_ms: float
+    speedup: float
+    t_statistic: float
+    degrees_of_freedom: float
+    p_value: float
+    ci_low_ms: float
+    ci_high_ms: float
+    alpha: float
+    is_significant: bool
+    is_faster: bool
+    method: str
+
+
+@runtime_checkable
+class RuntimeOracle(Protocol):
+    """Black-box runtime latency oracle."""
+
+    def benchmark(
+        self,
+        model_path_or_proto: Path | str | onnx.ModelProto,
+        input_feed: Any,
+        warmup_iters: int = 10,
+        timed_iters: int = 50,
+        enable_profiling: bool = False,
+    ) -> LatencyStats:
+        """Benchmark *model_path_or_proto* and return :class:`LatencyStats`."""
+        ...
+
+
+def _validate_iters(warmup_iters: int, timed_iters: int) -> None:
+    if warmup_iters < 0:
+        raise ValueError(f"warmup_iters must be non-negative, got {warmup_iters}")
+    if timed_iters < 1:
+        raise ValueError(f"timed_iters must be at least 1, got {timed_iters}")
+
+
+def _validate_alpha(alpha: float) -> None:
+    if not (0.0 < alpha < 1.0):
+        raise ValueError(f"alpha must be in (0, 1), got {alpha}")
+
+
+def compute_latency_stats(
+    samples_ms: Sequence[float],
+    *,
+    profile_trace_opt: Any | None = None,
+    alpha: float = 0.05,
+    bootstrap_resamples: int = 1000,
+    seed: int = 0,
+) -> LatencyStats:
+    """Compute :class:`LatencyStats` with bootstrap CI of the mean."""
+    _validate_alpha(alpha)
+    if bootstrap_resamples < 1:
+        raise ValueError(
+            f"bootstrap_resamples must be at least 1, got {bootstrap_resamples}"
+        )
+    arr = np.asarray(samples_ms, dtype=np.float64)
+    if arr.ndim != 1 or arr.size == 0:
+        raise ValueError("samples_ms must be a non-empty 1D sequence")
+
+    n = int(arr.size)
+    p50, p95, p99 = (float(v) for v in np.percentile(arr, (50, 95, 99)))
+    mean_ms = float(arr.mean())
+    std_ms = float(arr.std(ddof=1)) if n > 1 else 0.0
+
+    if n == 1 or std_ms == 0.0:
+        ci_low_ms = mean_ms
+        ci_high_ms = mean_ms
+    else:
+        rng = np.random.default_rng(seed)
+        indices = rng.integers(0, n, size=(bootstrap_resamples, n))
+        boot_means = arr[indices].mean(axis=1)
+        ci_low_ms, ci_high_ms = (
+            float(v)
+            for v in np.percentile(
+                boot_means, (100.0 * alpha / 2.0, 100.0 * (1.0 - alpha / 2.0))
+            )
+        )
+
+    return LatencyStats(
+        p50_ms=p50,
+        p95_ms=p95,
+        p99_ms=p99,
+        mean_ms=mean_ms,
+        std_ms=std_ms,
+        ci_low_ms=ci_low_ms,
+        ci_high_ms=ci_high_ms,
+        num_samples=n,
+        profile_trace_opt=profile_trace_opt,
+        samples_ms=tuple(float(v) for v in arr),
+    )
+
+
+def _nonzero(val: float, fpmin: float = 1.0e-300) -> float:
+    return fpmin if abs(val) < fpmin else val
+
+
+def _betacf(a: float, b: float, x: float) -> float:
+    """Continued fraction for regularized incomplete beta function."""
+    max_iter = 200
+    eps = 3.0e-14
+    qab = a + b
+    qap = a + 1.0
+    qam = a - 1.0
+    c = 1.0
+    d = 1.0 / _nonzero(1.0 - qab * x / qap)
+    h = d
+    for m in range(1, max_iter + 1):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 / _nonzero(1.0 + aa * d)
+        c = _nonzero(1.0 + aa / c)
+        h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 / _nonzero(1.0 + aa * d)
+        c = _nonzero(1.0 + aa / c)
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < eps:
+            break
+    return h
+
+
+def _betainc(a: float, b: float, x: float) -> float:
+    """Regularized incomplete beta function I_x(a, b) for x in [0, 1]."""
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    bt = math.exp(
+        math.lgamma(a + b)
+        - math.lgamma(a)
+        - math.lgamma(b)
+        + a * math.log(x)
+        + b * math.log(1.0 - x)
+    )
+    if x < (a + 1.0) / (a + b + 2.0):
+        return bt * _betacf(a, b, x) / a
+    return 1.0 - bt * _betacf(b, a, 1.0 - x) / b
+
+
+def _welch_two_sided_p(t_stat: float, df: float) -> float:
+    """Exact two-sided p-value from Student's t distribution."""
+    if math.isinf(t_stat):
+        return 0.0
+    if t_stat == 0.0:
+        return 1.0
+    x = df / (df + t_stat * t_stat)
+    return min(1.0, max(0.0, _betainc(0.5 * df, 0.5, x)))
+
+
+def _t_critical(alpha: float, df: float) -> float:
+    """Two-sided critical value t_{1 - alpha/2, df} via bisection."""
+    lo = 0.0
+    hi = 1.0
+    while _welch_two_sided_p(hi, df) > alpha:
+        hi *= 2.0
+        if hi > 1.0e6:
+            return hi
+    for _ in range(60):
+        mid = 0.5 * (lo + hi)
+        if _welch_two_sided_p(mid, df) > alpha:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
+def compare_latencies(
+    baseline: LatencyStats,
+    candidate: LatencyStats,
+    alpha: float = 0.05,
+    *,
+    bootstrap_resamples: int = 1000,
+    seed: int = 0,
+) -> LatencyComparison:
+    """Compare *candidate* against *baseline* using Welch's t-test and CIs.
+
+    Returns a :class:`LatencyComparison` where ``diff_ms = candidate - baseline``
+    (negative values indicate *candidate* is faster) and ``is_faster`` is
+    ``True`` only when the difference is statistically significant at *alpha*
+    and ``candidate.mean_ms < baseline.mean_ms``.
+    """
+    _validate_alpha(alpha)
+    if baseline.num_samples < 1 or candidate.num_samples < 1:
+        raise ValueError("both baseline and candidate must have num_samples >= 1")
+    if bootstrap_resamples < 1:
+        raise ValueError(
+            f"bootstrap_resamples must be at least 1, got {bootstrap_resamples}"
+        )
+
+    diff_ms = candidate.mean_ms - baseline.mean_ms
+    if candidate.mean_ms > 0.0:
+        speedup = baseline.mean_ms / candidate.mean_ms
+    elif baseline.mean_ms > 0.0:
+        speedup = float("inf")
+    else:
+        speedup = 1.0
+
+    se1_sq = (
+        (baseline.std_ms ** 2) / baseline.num_samples
+        if baseline.num_samples > 1
+        else 0.0
+    )
+    se2_sq = (
+        (candidate.std_ms ** 2) / candidate.num_samples
+        if candidate.num_samples > 1
+        else 0.0
+    )
+    se_sq = se1_sq + se2_sq
+
+    if se_sq == 0.0:
+        df = float(max(1, baseline.num_samples + candidate.num_samples - 2))
+        if diff_ms == 0.0:
+            t_stat = 0.0
+            p_value = 1.0
+        else:
+            t_stat = float("-inf") if diff_ms < 0.0 else float("inf")
+            p_value = 0.0
+        return LatencyComparison(
+            baseline_mean_ms=baseline.mean_ms,
+            candidate_mean_ms=candidate.mean_ms,
+            diff_ms=diff_ms,
+            speedup=speedup,
+            t_statistic=t_stat,
+            degrees_of_freedom=df,
+            p_value=p_value,
+            ci_low_ms=diff_ms,
+            ci_high_ms=diff_ms,
+            alpha=alpha,
+            is_significant=p_value < alpha,
+            is_faster=p_value < alpha and candidate.mean_ms < baseline.mean_ms,
+            method="welch_t",
+        )
+
+    se = math.sqrt(se_sq)
+    t_stat = diff_ms / se
+    denom = 0.0
+    if se1_sq > 0.0 and baseline.num_samples > 1:
+        denom += (se1_sq ** 2) / (baseline.num_samples - 1)
+    if se2_sq > 0.0 and candidate.num_samples > 1:
+        denom += (se2_sq ** 2) / (candidate.num_samples - 1)
+    df = (se_sq ** 2) / denom if denom > 0.0 else 1.0
+    p_value = _welch_two_sided_p(t_stat, df)
+
+    if len(baseline.samples_ms) >= 2 and len(candidate.samples_ms) >= 2:
+        rng = np.random.default_rng(seed)
+        base_arr = np.asarray(baseline.samples_ms, dtype=np.float64)
+        cand_arr = np.asarray(candidate.samples_ms, dtype=np.float64)
+        base_idx = rng.integers(
+            0, base_arr.size, size=(bootstrap_resamples, base_arr.size)
+        )
+        cand_idx = rng.integers(
+            0, cand_arr.size, size=(bootstrap_resamples, cand_arr.size)
+        )
+        boot_diffs = cand_arr[cand_idx].mean(axis=1) - base_arr[base_idx].mean(axis=1)
+        ci_low_ms, ci_high_ms = (
+            float(v)
+            for v in np.percentile(
+                boot_diffs, (100.0 * alpha / 2.0, 100.0 * (1.0 - alpha / 2.0))
+            )
+        )
+        method = "welch_t+bootstrap"
+    else:
+        t_crit = _t_critical(alpha, df)
+        margin = t_crit * se
+        ci_low_ms = diff_ms - margin
+        ci_high_ms = diff_ms + margin
+        method = "welch_t"
+
+    is_significant = p_value < alpha
+    return LatencyComparison(
+        baseline_mean_ms=baseline.mean_ms,
+        candidate_mean_ms=candidate.mean_ms,
+        diff_ms=diff_ms,
+        speedup=speedup,
+        t_statistic=t_stat,
+        degrees_of_freedom=df,
+        p_value=p_value,
+        ci_low_ms=ci_low_ms,
+        ci_high_ms=ci_high_ms,
+        alpha=alpha,
+        is_significant=is_significant,
+        is_faster=is_significant and candidate.mean_ms < baseline.mean_ms,
+        method=method,
+    )
+
+
+def _normalize_providers(
+    providers: Sequence[str | tuple[str, dict[str, Any]]],
+) -> list[str | tuple[str, dict[str, Any]]]:
+    if not providers:
+        raise ValueError("at least one execution provider is required")
+    normalized: list[str | tuple[str, dict[str, Any]]] = []
+    for entry in providers:
+        if isinstance(entry, tuple):
+            name, opts = entry
+            canonical = _EP_ALIASES.get(name.lower(), name)
+            normalized.append((canonical, dict(opts)))
+        else:
+            normalized.append(_EP_ALIASES.get(entry.lower(), entry))
+    return normalized
+
+
+class OrtEpOracle:
+    """ONNX Runtime execution-provider oracle (CPU/CUDA/TRT/QNN/OpenVINO)."""
+
+    def __init__(
+        self,
+        providers: Sequence[str | tuple[str, dict[str, Any]]] = (
+            "CPUExecutionProvider",
+        ),
+        *,
+        session_options: ort.SessionOptions | None = None,
+        adaptive_warmup: bool = True,
+        max_warmup_iters: int | None = None,
+        warmup_cv_threshold: float = 0.05,
+        profile_dir: Path | str | None = None,
+        alpha: float = 0.05,
+    ) -> None:
+        _validate_alpha(alpha)
+        if warmup_cv_threshold <= 0.0:
+            raise ValueError(
+                f"warmup_cv_threshold must be positive, got {warmup_cv_threshold}"
+            )
+        self.providers = _normalize_providers(providers)
+        self.session_options = session_options
+        self.adaptive_warmup = adaptive_warmup
+        self.max_warmup_iters = max_warmup_iters
+        self.warmup_cv_threshold = warmup_cv_threshold
+        self.profile_dir = Path(profile_dir) if profile_dir is not None else None
+        self.alpha = alpha
+
+    def benchmark(
+        self,
+        model_path_or_proto: Path | str | onnx.ModelProto,
+        input_feed: Any,
+        warmup_iters: int = 10,
+        timed_iters: int = 50,
+        enable_profiling: bool = False,
+    ) -> LatencyStats:
+        _validate_iters(warmup_iters, timed_iters)
+        session_source = _session_source(model_path_or_proto)
+
+        sess_opts = self.session_options
+        temp_profile_dir: tempfile.TemporaryDirectory[str] | None = None
+        if enable_profiling:
+            if sess_opts is None:
+                sess_opts = ort.SessionOptions()
+            sess_opts.enable_profiling = True
+            if self.profile_dir is not None:
+                self.profile_dir.mkdir(parents=True, exist_ok=True)
+                sess_opts.profile_file_prefix = str(self.profile_dir / "ort_profile")
+            else:
+                temp_profile_dir = tempfile.TemporaryDirectory(
+                    prefix="markat_ort_profile_"
+                )
+                sess_opts.profile_file_prefix = str(
+                    Path(temp_profile_dir.name) / "ort_profile"
+                )
+
+        try:
+            session = ort.InferenceSession(
+                session_source,
+                sess_options=sess_opts,
+                providers=self.providers,
+            )
+            feeds = _build_feeds(session, input_feed)
+
+            self._run_warmup(session, feeds, warmup_iters)
+
+            gc_was_enabled = gc.isenabled()
+            gc.disable()
+            latencies_ms: list[float] = []
+            try:
+                for _ in range(timed_iters):
+                    start = time.perf_counter()
+                    session.run(None, feeds)
+                    latencies_ms.append((time.perf_counter() - start) * 1000.0)
+            finally:
+                if gc_was_enabled:
+                    gc.enable()
+
+            profile_trace_opt: str | None = None
+            if enable_profiling:
+                profile_trace_opt = session.end_profiling()
+
+            return compute_latency_stats(
+                latencies_ms,
+                profile_trace_opt=profile_trace_opt,
+                alpha=self.alpha,
+            )
+        finally:
+            if temp_profile_dir is not None:
+                temp_profile_dir.cleanup()
+
+    def _run_warmup(
+        self,
+        session: ort.InferenceSession,
+        feeds: dict[str, Any],
+        warmup_iters: int,
+    ) -> int:
+        if warmup_iters == 0:
+            return 0
+        max_iters = (
+            self.max_warmup_iters
+            if self.max_warmup_iters is not None
+            else (warmup_iters * 2 if self.adaptive_warmup else warmup_iters)
+        )
+        max_iters = max(warmup_iters, max_iters)
+
+        window: list[float] = []
+        executed = 0
+        for idx in range(max_iters):
+            start = time.perf_counter()
+            session.run(None, feeds)
+            elapsed_ms = (time.perf_counter() - start) * 1000.0
+            executed += 1
+            if not self.adaptive_warmup:
+                continue
+            window.append(elapsed_ms)
+            if len(window) > 5:
+                window.pop(0)
+            if idx + 1 >= warmup_iters and len(window) >= 3:
+                arr = np.asarray(window, dtype=np.float64)
+                mean = float(arr.mean())
+                if mean > 0.0 and float(arr.std(ddof=1)) / mean <= self.warmup_cv_threshold:
+                    break
+        return executed
+
+
+def _serialize_trtexec_inputs(
+    input_feed: Any, work_dir: Path
+) -> str | None:
+    if input_feed is None:
+        return None
+    if isinstance(input_feed, (str, Path)):
+        return str(input_feed)
+    if isinstance(input_feed, dict):
+        parts: list[str] = []
+        for idx, (name, val) in enumerate(input_feed.items()):
+            arr = (
+                val.detach().cpu().numpy()
+                if isinstance(val, torch.Tensor)
+                else np.asarray(val)
+            )
+            bin_path = work_dir / f"input_{idx}.bin"
+            arr.tofile(bin_path)
+            parts.append(f"{name}:{bin_path}")
+        return ",".join(parts)
+    raise TypeError(
+        "TrtexecOracle input_feed must be None, a loadInputs spec string/Path, "
+        "or a dict mapping tensor names to arrays"
+    )
+
+
+def _parse_trtexec_stdout(stdout: str) -> LatencyStats:
+    import re
+
+    patterns = {
+        "mean": re.compile(r"\bmean\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)\s*ms"),
+        "median": re.compile(r"\bmedian\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)\s*ms"),
+        "p95": re.compile(
+            r"\bpercentile\(95(?:\.0+)?%\)\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)\s*ms"
+        ),
+        "p99": re.compile(
+            r"\bpercentile\(99(?:\.0+)?%\)\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)\s*ms"
+        ),
+    }
+    found: dict[str, float] = {}
+    for key, pat in patterns.items():
+        matches = pat.findall(stdout)
+        if matches:
+            found[key] = float(matches[-1])
+    if "mean" not in found:
+        raise ValueError("failed to parse trtexec latency output")
+    mean_ms = found["mean"]
+    p50_ms = found.get("median", mean_ms)
+    p95_ms = found.get("p95", p50_ms)
+    p99_ms = found.get("p99", p95_ms)
+    return LatencyStats(
+        p50_ms=p50_ms,
+        p95_ms=p95_ms,
+        p99_ms=p99_ms,
+        mean_ms=mean_ms,
+        std_ms=0.0,
+        ci_low_ms=mean_ms,
+        ci_high_ms=mean_ms,
+        num_samples=1,
+    )
+
+
+class TrtexecOracle:
+    """TensorRT ``trtexec`` subprocess oracle driver."""
+
+    def __init__(
+        self,
+        trtexec_bin: str | Path = "trtexec",
+        *,
+        timing_cache_file: Path | str | None = None,
+        extra_args: Sequence[str] = (),
+        runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+        alpha: float = 0.05,
+    ) -> None:
+        _validate_alpha(alpha)
+        self.trtexec_bin = str(trtexec_bin)
+        self.timing_cache_file = (
+            Path(timing_cache_file) if timing_cache_file is not None else None
+        )
+        self.extra_args = tuple(extra_args)
+        self._runner = runner
+        self.alpha = alpha
+
+    def benchmark(
+        self,
+        model_path_or_proto: Path | str | onnx.ModelProto,
+        input_feed: Any,
+        warmup_iters: int = 10,
+        timed_iters: int = 50,
+        enable_profiling: bool = False,
+    ) -> LatencyStats:
+        _validate_iters(warmup_iters, timed_iters)
+        with tempfile.TemporaryDirectory(prefix="markat_trtexec_") as tmp:
+            work_dir = Path(tmp)
+            if isinstance(model_path_or_proto, onnx.ModelProto):
+                onnx_path = work_dir / "model.onnx"
+                onnx_path.write_bytes(model_path_or_proto.SerializeToString())
+            else:
+                onnx_path = Path(model_path_or_proto)
+                if not onnx_path.exists():
+                    raise FileNotFoundError(f"ONNX artifact not found: {onnx_path}")
+
+            times_path = work_dir / "times.json"
+            profile_path = work_dir / "profile.json"
+            cmd = [
+                self.trtexec_bin,
+                f"--onnx={onnx_path}",
+                f"--warmUp={warmup_iters}",
+                f"--iterations={timed_iters}",
+                f"--exportTimes={times_path}",
+            ]
+            load_inputs = _serialize_trtexec_inputs(input_feed, work_dir)
+            if load_inputs:
+                cmd.append(f"--loadInputs={load_inputs}")
+            if self.timing_cache_file is not None:
+                cmd.append(f"--timingCacheFile={self.timing_cache_file}")
+            if enable_profiling:
+                cmd.extend(["--dumpProfile", f"--exportProfile={profile_path}"])
+            cmd.extend(self.extra_args)
+
+            proc = self._runner(
+                cmd,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    f"trtexec failed with exit code {proc.returncode}: {proc.stderr or proc.stdout}"
+                )
+
+            profile_trace_opt: Any | None = None
+            if enable_profiling and profile_path.exists():
+                profile_trace_opt = json.loads(profile_path.read_text(encoding="utf-8"))
+
+            if times_path.exists():
+                raw_times = json.loads(times_path.read_text(encoding="utf-8"))
+                samples = [
+                    float(entry.get("computeMs", entry.get("latencyMs")))
+                    for entry in raw_times
+                    if "computeMs" in entry or "latencyMs" in entry
+                ]
+                if samples:
+                    return compute_latency_stats(
+                        samples,
+                        profile_trace_opt=profile_trace_opt,
+                        alpha=self.alpha,
+                    )
+
+            stats = _parse_trtexec_stdout(proc.stdout)
+            return LatencyStats(
+                p50_ms=stats.p50_ms,
+                p95_ms=stats.p95_ms,
+                p99_ms=stats.p99_ms,
+                mean_ms=stats.mean_ms,
+                std_ms=stats.std_ms,
+                ci_low_ms=stats.ci_low_ms,
+                ci_high_ms=stats.ci_high_ms,
+                num_samples=stats.num_samples,
+                profile_trace_opt=profile_trace_opt,
+            )
+
+
+class RemoteHilOracle:
+    """Remote hardware-in-the-loop oracle over a pluggable RPC/SSH callable."""
+
+    def __init__(
+        self,
+        transport: Callable[[dict[str, Any]], LatencyStats | dict[str, Any]],
+        *,
+        target: str = "remote-hil",
+        alpha: float = 0.05,
+    ) -> None:
+        _validate_alpha(alpha)
+        self.transport = transport
+        self.target = target
+        self.alpha = alpha
+
+    def benchmark(
+        self,
+        model_path_or_proto: Path | str | onnx.ModelProto,
+        input_feed: Any,
+        warmup_iters: int = 10,
+        timed_iters: int = 50,
+        enable_profiling: bool = False,
+    ) -> LatencyStats:
+        _validate_iters(warmup_iters, timed_iters)
+        if isinstance(model_path_or_proto, onnx.ModelProto):
+            model_payload: dict[str, Any] = {
+                "model_bytes": model_path_or_proto.SerializeToString()
+            }
+        else:
+            path = Path(model_path_or_proto)
+            if not path.exists():
+                raise FileNotFoundError(f"ONNX artifact not found: {path}")
+            model_payload = {"model_path": str(path)}
+
+        request: dict[str, Any] = {
+            **model_payload,
+            "input_feed": input_feed,
+            "warmup_iters": warmup_iters,
+            "timed_iters": timed_iters,
+            "enable_profiling": enable_profiling,
+            "target": self.target,
+        }
+        response = self.transport(request)
+        if isinstance(response, LatencyStats):
+            return response
+        if not isinstance(response, dict):
+            raise TypeError(
+                f"RemoteHilOracle transport must return LatencyStats or dict, got {type(response).__name__}"
+            )
+        if "samples_ms" in response:
+            return compute_latency_stats(
+                response["samples_ms"],
+                profile_trace_opt=response.get("profile_trace_opt"),
+                alpha=self.alpha,
+            )
+        required = (
+            "p50_ms",
+            "p95_ms",
+            "p99_ms",
+            "mean_ms",
+            "std_ms",
+            "ci_low_ms",
+            "ci_high_ms",
+            "num_samples",
+        )
+        missing = [k for k in required if k not in response]
+        if missing:
+            raise ValueError(
+                f"RemoteHilOracle response missing required keys: {missing}"
+            )
+        return LatencyStats(
+            p50_ms=float(response["p50_ms"]),
+            p95_ms=float(response["p95_ms"]),
+            p99_ms=float(response["p99_ms"]),
+            mean_ms=float(response["mean_ms"]),
+            std_ms=float(response["std_ms"]),
+            ci_low_ms=float(response["ci_low_ms"]),
+            ci_high_ms=float(response["ci_high_ms"]),
+            num_samples=int(response["num_samples"]),
+            profile_trace_opt=response.get("profile_trace_opt"),
+        )
+
+
+class MockRuntimeOracle:
+    """Deterministic sample-generating oracle for CI unit testing."""
+
+    def __init__(
+        self,
+        base_latency_ms: float = 10.0,
+        jitter_ms: float = 0.5,
+        *,
+        seed: int = 42,
+        profile_trace: Any | None = None,
+        alpha: float = 0.05,
+    ) -> None:
+        _validate_alpha(alpha)
+        if base_latency_ms <= 0.0:
+            raise ValueError(
+                f"base_latency_ms must be positive, got {base_latency_ms}"
+            )
+        if jitter_ms < 0.0:
+            raise ValueError(f"jitter_ms must be non-negative, got {jitter_ms}")
+        self.base_latency_ms = float(base_latency_ms)
+        self.jitter_ms = float(jitter_ms)
+        self.seed = seed
+        self.profile_trace = profile_trace
+        self.alpha = alpha
+
+    def benchmark(
+        self,
+        model_path_or_proto: Path | str | onnx.ModelProto,
+        input_feed: Any,
+        warmup_iters: int = 10,
+        timed_iters: int = 50,
+        enable_profiling: bool = False,
+    ) -> LatencyStats:
+        _validate_iters(warmup_iters, timed_iters)
+        _ = (model_path_or_proto, input_feed)
+        rng = np.random.default_rng(self.seed)
+        if self.jitter_ms == 0.0:
+            samples = np.full(timed_iters, self.base_latency_ms, dtype=np.float64)
+        else:
+            samples = np.maximum(
+                1.0e-6,
+                rng.normal(
+                    loc=self.base_latency_ms,
+                    scale=self.jitter_ms,
+                    size=timed_iters,
+                ),
+            )
+        trace: Any | None = None
+        if enable_profiling:
+            trace = (
+                self.profile_trace
+                if self.profile_trace is not None
+                else {
+                    "oracle": "mock",
+                    "warmup_iters": warmup_iters,
+                    "timed_iters": timed_iters,
+                }
+            )
+        return compute_latency_stats(
+            samples,
+            profile_trace_opt=trace,
+            alpha=self.alpha,
+            seed=self.seed,
+        )
+
+
+__all__ = [
+    "LatencyComparison",
+    "LatencyStats",
+    "MockRuntimeOracle",
+    "OrtEpOracle",
+    "RemoteHilOracle",
+    "RuntimeOracle",
+    "TrtexecOracle",
+    "compare_latencies",
+    "compute_latency_stats",
+]

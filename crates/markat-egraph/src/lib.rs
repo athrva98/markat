@@ -53,6 +53,7 @@ pub mod egraph;
 pub mod ematching;
 pub mod extract_dag;
 pub mod fastmap;
+pub mod lazy_weights;
 pub mod rules;
 pub mod saturation;
 pub mod scheduler;
@@ -68,12 +69,16 @@ mod python_api {
     use pyo3::prelude::*;
     use pyo3::types::{PyAny, PyList, PyTuple};
 
-    use crate::cost::{CostClass, CostContext, CostDim, CostNode};
+    use crate::cost::{CostClass, CostContext, CostDim, CostNode, CostVec};
     use crate::egraph::{Attr, ClassMeta, Dim, EGraph, ENode};
     use crate::ematching::{ematch, Pattern, Subst};
     use crate::extract_dag::{Island, NodeSpec};
-    use crate::rules::{pattern_for, RULE_NAMES, SDPA_HEAD_RULE_NAMES};
-    use crate::saturation::{saturate, saturate_step};
+    use crate::rules::{
+        pattern_for, rule_tier, tier1_rule_names, tier2_rule_names, AFFINE_FOLD_RULE_NAMES,
+        HORIZONTAL_FUSION_RULE_NAMES, IDIOM_STRUCTURED_RULE_NAMES, MULTISTREAM_ZIPPER_RULE_NAMES,
+        RULE_NAMES, SDPA_HEAD_RULE_NAMES,
+    };
+    use crate::saturation::{saturate, saturate_step, saturate_stratified};
 
     /// Python-facing class metadata tuple: `(shape, dtype, is_const,
     /// scalar_val, bounds_max, bounds_min_nonzero, bounds_has_zero,
@@ -238,7 +243,7 @@ mod python_api {
 
         /// Insert an e-node and return its canonical e-class id.
         #[allow(clippy::too_many_arguments)]
-        #[pyo3(signature = (op, args, attrs, shape=None, dtype=None, is_const=false, scalar_val=None, bounds_max=None, bounds_min_nonzero=None, bounds_has_zero=None, conflict=None, interval_lo=None, interval_hi=None, contiguity=None, fanout=0))]
+        #[pyo3(signature = (op, args, attrs, shape=None, dtype=None, is_const=false, scalar_val=None, bounds_max=None, bounds_min_nonzero=None, bounds_has_zero=None, conflict=None, interval_lo=None, interval_hi=None, contiguity=None, fanout=0, error_bound=None))]
         fn add(
             &mut self,
             op: &str,
@@ -256,6 +261,7 @@ mod python_api {
             interval_hi: Option<f64>,
             contiguity: Option<String>,
             fanout: usize,
+            error_bound: Option<f64>,
         ) -> PyResult<usize> {
             let mut converted_attrs = Vec::new();
             for item in attrs.try_iter()? {
@@ -282,6 +288,7 @@ mod python_api {
                     interval,
                     contiguity,
                     fanout,
+                    error_bound,
                 })
             } else if dtype.is_some()
                 || is_const
@@ -291,6 +298,7 @@ mod python_api {
                 || interval.is_some()
                 || contiguity.is_some()
                 || fanout != 0
+                || error_bound.is_some()
             {
                 Some(ClassMeta {
                     shape: None,
@@ -302,6 +310,7 @@ mod python_api {
                     interval,
                     contiguity,
                     fanout,
+                    error_bound,
                 })
             } else {
                 None
@@ -383,6 +392,18 @@ mod python_api {
                 interval_lo,
                 interval_hi,
             ))
+        }
+
+        /// Approximation error bound of a class (MKT-1801).
+        fn class_error_bound(&mut self, cid: usize) -> PyResult<Option<f64>> {
+            self.validate_id(cid)?;
+            let root = self.inner.find(cid);
+            let meta = self
+                .inner
+                .class(root)
+                .map(|class| class.meta.error_bound)
+                .ok_or_else(|| PyValueError::new_err("unknown e-class id"))?;
+            Ok(meta)
         }
 
         /// Snapshot every live class in one call.
@@ -507,10 +528,57 @@ mod python_api {
             py.allow_threads(|| saturate_step(&mut self.inner, &names, node_limit))
         }
 
+        /// Run two-phase stratified saturation with isolated tier budgets (MKT-1802).
+        #[pyo3(signature = (names, tier1_max_iterations=16, tier1_node_limit=25_000, tier2_max_iterations=16, tier2_node_limit=25_000))]
+        fn saturate_stratified(
+            &mut self,
+            py: Python<'_>,
+            names: Vec<String>,
+            tier1_max_iterations: usize,
+            tier1_node_limit: usize,
+            tier2_max_iterations: usize,
+            tier2_node_limit: usize,
+        ) -> Vec<String> {
+            py.allow_threads(|| {
+                saturate_stratified(
+                    &mut self.inner,
+                    &names,
+                    tier1_max_iterations,
+                    tier1_node_limit,
+                    tier2_max_iterations,
+                    tier2_node_limit,
+                )
+            })
+        }
+
         /// Names of the natively implemented standard rules.
         #[staticmethod]
         fn standard_rule_names() -> Vec<String> {
             RULE_NAMES.iter().map(|name| (*name).to_string()).collect()
+        }
+
+        /// Stratification tier (`"tier1"` or `"tier2"`) for a rule name (MKT-1802).
+        #[staticmethod]
+        fn classify_rule_tier(name: &str) -> String {
+            rule_tier(name).as_str().to_string()
+        }
+
+        /// Standard rule names in Tier 1 (directed collapse / shrinking) (MKT-1802).
+        #[staticmethod]
+        fn tier1_rule_names() -> Vec<String> {
+            tier1_rule_names()
+                .into_iter()
+                .map(|name| name.to_string())
+                .collect()
+        }
+
+        /// Standard rule names in Tier 2 (choice-preserving tactics) (MKT-1802).
+        #[staticmethod]
+        fn tier2_rule_names() -> Vec<String> {
+            tier2_rule_names()
+                .into_iter()
+                .map(|name| name.to_string())
+                .collect()
         }
 
         /// Names of the head-split/merge-aware SDPA restructuring rules (MKT-1405).
@@ -522,6 +590,46 @@ mod python_api {
                 .collect()
         }
 
+        /// Names of the Tier-2 horizontal sibling fusion rules (MKT-1803).
+        #[staticmethod]
+        fn horizontal_fusion_rule_names() -> Vec<String> {
+            HORIZONTAL_FUSION_RULE_NAMES
+                .iter()
+                .map(|name| (*name).to_string())
+                .collect()
+        }
+
+        /// Names of the opt-in Tier-2 affine/FiLM/trailing-scale folding rules (MKT-1804).
+        #[staticmethod]
+        fn affine_fold_rule_names() -> Vec<String> {
+            AFFINE_FOLD_RULE_NAMES
+                .iter()
+                .map(|name| (*name).to_string())
+                .collect()
+        }
+
+        /// Names of the opt-in Tier-2 idiom, attention specialization, and structured weight rules (MKT-1805).
+        #[staticmethod]
+        fn idiom_structured_rule_names() -> Vec<String> {
+            IDIOM_STRUCTURED_RULE_NAMES
+                .iter()
+                .map(|name| (*name).to_string())
+                .collect()
+        }
+
+        /// Names of the opt-in Tier-2 multi-stream zipper batching rules (MKT-1806).
+        #[staticmethod]
+        fn multistream_zipper_rule_names() -> Vec<String> {
+            MULTISTREAM_ZIPPER_RULE_NAMES
+                .iter()
+                .map(|name| (*name).to_string())
+                .collect()
+        }
+
+        /// Configure precision-lock protection patterns (MKT-230, MKT-1803).
+        fn set_protected_patterns(&mut self, patterns: Vec<String>) {
+            self.inner.set_protected_patterns(patterns);
+        }
         /// Canonical slot map of a class as `(root class, attrs)`.
         ///
         /// The attributes are the ``layout`` e-node encoding
@@ -900,20 +1008,15 @@ mod python_api {
     /// reference order, and the root e-class indices. Returning the selection
     /// (one e-node index per materialised class, `None` otherwise) together
     /// with the search provenance makes the two engines directly comparable.
-    #[allow(clippy::too_many_arguments)]
-    fn solve_dag_py(
-        py: Python<'_>,
+    fn build_island_from_py(
         num_classes: usize,
-        node_classes: Vec<usize>,
-        node_costs: Vec<f64>,
-        node_children: Vec<Vec<usize>>,
-        node_refs: Vec<Vec<usize>>,
-        roots: Vec<usize>,
-        max_exact_nodes: usize,
-        max_expansions: usize,
+        node_classes: &[usize],
+        node_costs: &[f64],
+        node_children: &[Vec<usize>],
+        node_refs: &[Vec<usize>],
+        roots: &[usize],
         class_bytes: Option<Vec<f64>>,
-        max_peak_memory_bytes: Option<f64>,
-    ) -> PyResult<crate::extract_dag::Solution> {
+    ) -> PyResult<Island> {
         let count = node_classes.len();
         if node_costs.len() != count || node_children.len() != count || node_refs.len() != count {
             return Err(PyValueError::new_err(
@@ -931,13 +1034,6 @@ mod python_api {
             if cb.iter().any(|&b| !b.is_finite() || b < 0.0) {
                 return Err(PyValueError::new_err(
                     "extract_dag class_bytes entries must be finite and non-negative",
-                ));
-            }
-        }
-        if let Some(budget) = max_peak_memory_bytes {
-            if !budget.is_finite() || budget < 0.0 {
-                return Err(PyValueError::new_err(
-                    "extract_dag max_peak_memory_bytes must be finite and non-negative",
                 ));
             }
         }
@@ -963,17 +1059,50 @@ mod python_api {
                 refs: node_refs[index].clone(),
             });
         }
-        for &root in &roots {
+        for &root in roots {
             if root >= num_classes {
                 return Err(PyValueError::new_err(format!(
                     "root references unknown e-class {root}"
                 )));
             }
         }
-        let mut island = Island::new(num_classes, nodes, roots);
+        let mut island = Island::new(num_classes, nodes, roots.to_vec());
         if let Some(cb) = class_bytes {
             island = island.with_class_bytes(cb);
         }
+        Ok(island)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn solve_dag_py(
+        py: Python<'_>,
+        num_classes: usize,
+        node_classes: Vec<usize>,
+        node_costs: Vec<f64>,
+        node_children: Vec<Vec<usize>>,
+        node_refs: Vec<Vec<usize>>,
+        roots: Vec<usize>,
+        max_exact_nodes: usize,
+        max_expansions: usize,
+        class_bytes: Option<Vec<f64>>,
+        max_peak_memory_bytes: Option<f64>,
+    ) -> PyResult<crate::extract_dag::Solution> {
+        if let Some(budget) = max_peak_memory_bytes {
+            if !budget.is_finite() || budget < 0.0 {
+                return Err(PyValueError::new_err(
+                    "extract_dag max_peak_memory_bytes must be finite and non-negative",
+                ));
+            }
+        }
+        let island = build_island_from_py(
+            num_classes,
+            &node_classes,
+            &node_costs,
+            &node_children,
+            &node_refs,
+            &roots,
+            class_bytes,
+        )?;
         // The search never calls back into Python, so release the GIL for its
         // whole duration.
         Ok(py.allow_threads(move || {
@@ -1166,11 +1295,8 @@ mod python_api {
     /// `bindings` holds `(name, value)` symbol pairs. Any input the native
     /// pricing declines raises `ValueError` with the
     /// [`PRICING_FALLBACK_PREFIX`] so the bridge re-prices in Python.
-    #[pyfunction]
-    #[pyo3(signature = (classes, nodes, bindings, work_scale, op_tiebreak, const_op_cost, epilogue_producers=None, epilogue_consumers=None, epilogue_rebate_copies=None, reformat_producers=None, reformat_consumers=None, reformat_edge_copies=None))]
     #[allow(clippy::too_many_arguments)]
-    fn price_enodes(
-        py: Python<'_>,
+    fn decode_cost_inputs(
         classes: &Bound<'_, PyAny>,
         nodes: &Bound<'_, PyAny>,
         bindings: &Bound<'_, PyAny>,
@@ -1183,7 +1309,7 @@ mod python_api {
         reformat_producers: Option<Vec<String>>,
         reformat_consumers: Option<Vec<String>>,
         reformat_edge_copies: Option<f64>,
-    ) -> PyResult<Vec<f64>> {
+    ) -> PyResult<(Vec<CostClass>, Vec<CostNode>, CostContext)> {
         let mut decoded_classes = Vec::new();
         for item in classes.try_iter()? {
             decoded_classes.push(cost_class_from_python(&item?)?);
@@ -1212,11 +1338,271 @@ mod python_api {
                 reformat_consumers.unwrap_or_default(),
                 reformat_edge_copies.unwrap_or(0.0),
             );
+        Ok((decoded_classes, decoded_nodes, context))
+    }
+
+    #[pyfunction]
+    #[pyo3(signature = (classes, nodes, bindings, work_scale, op_tiebreak, const_op_cost, epilogue_producers=None, epilogue_consumers=None, epilogue_rebate_copies=None, reformat_producers=None, reformat_consumers=None, reformat_edge_copies=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn price_enodes(
+        py: Python<'_>,
+        classes: &Bound<'_, PyAny>,
+        nodes: &Bound<'_, PyAny>,
+        bindings: &Bound<'_, PyAny>,
+        work_scale: f64,
+        op_tiebreak: f64,
+        const_op_cost: f64,
+        epilogue_producers: Option<Vec<String>>,
+        epilogue_consumers: Option<Vec<String>>,
+        epilogue_rebate_copies: Option<f64>,
+        reformat_producers: Option<Vec<String>>,
+        reformat_consumers: Option<Vec<String>>,
+        reformat_edge_copies: Option<f64>,
+    ) -> PyResult<Vec<f64>> {
+        let (decoded_classes, decoded_nodes, context) = decode_cost_inputs(
+            classes,
+            nodes,
+            bindings,
+            work_scale,
+            op_tiebreak,
+            const_op_cost,
+            epilogue_producers,
+            epilogue_consumers,
+            epilogue_rebate_copies,
+            reformat_producers,
+            reformat_consumers,
+            reformat_edge_copies,
+        )?;
         // Pricing never calls back into Python, so release the GIL.
         let priced = py.allow_threads(move || {
             crate::cost::price_nodes(&decoded_nodes, &decoded_classes, &context)
         });
         priced.map_err(|reason| PyValueError::new_err(format!("{PRICING_FALLBACK_PREFIX}{reason}")))
+    }
+
+    /// 5-axis Python cost vector tuple (MKT-1807).
+    type PyCostVec = (f64, f64, f64, f64, f64);
+
+    /// Price candidate e-nodes onto 5-axis CostVec tuples (MKT-1807).
+    #[pyfunction]
+    #[pyo3(signature = (classes, nodes, bindings, work_scale, op_tiebreak, const_op_cost, epilogue_producers=None, epilogue_consumers=None, epilogue_rebate_copies=None, reformat_producers=None, reformat_consumers=None, reformat_edge_copies=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn price_enodes_vec(
+        py: Python<'_>,
+        classes: &Bound<'_, PyAny>,
+        nodes: &Bound<'_, PyAny>,
+        bindings: &Bound<'_, PyAny>,
+        work_scale: f64,
+        op_tiebreak: f64,
+        const_op_cost: f64,
+        epilogue_producers: Option<Vec<String>>,
+        epilogue_consumers: Option<Vec<String>>,
+        epilogue_rebate_copies: Option<f64>,
+        reformat_producers: Option<Vec<String>>,
+        reformat_consumers: Option<Vec<String>>,
+        reformat_edge_copies: Option<f64>,
+    ) -> PyResult<Vec<PyCostVec>> {
+        let (decoded_classes, decoded_nodes, context) = decode_cost_inputs(
+            classes,
+            nodes,
+            bindings,
+            work_scale,
+            op_tiebreak,
+            const_op_cost,
+            epilogue_producers,
+            epilogue_consumers,
+            epilogue_rebate_copies,
+            reformat_producers,
+            reformat_consumers,
+            reformat_edge_copies,
+        )?;
+        let priced = py.allow_threads(move || {
+            crate::cost::price_nodes_vec(&decoded_nodes, &decoded_classes, &context)
+        });
+        priced
+            .map(|vecs| {
+                vecs.into_iter()
+                    .map(|v| {
+                        (
+                            v.flops,
+                            v.mem_bytes,
+                            v.op_launches,
+                            v.layout_copies,
+                            v.peak_live_bytes,
+                        )
+                    })
+                    .collect()
+            })
+            .map_err(|reason| PyValueError::new_err(format!("{PRICING_FALLBACK_PREFIX}{reason}")))
+    }
+
+    /// Python-facing Pareto candidate: `(selection, cost_vec, exact, expansions)`.
+    type PyParetoCandidate = (Vec<Option<usize>>, PyCostVec, bool, usize);
+    type NodeOpAttrs = (String, Vec<Attr>);
+
+    fn decode_node_ops(
+        node_ops: Option<&Bound<'_, PyAny>>,
+        expected_len: usize,
+    ) -> PyResult<Option<Vec<NodeOpAttrs>>> {
+        let Some(raw_ops) = node_ops else {
+            return Ok(None);
+        };
+        let mut decoded = Vec::with_capacity(expected_len);
+        for item in raw_ops.try_iter()? {
+            let item = item?;
+            let (op, raw_attrs): (String, Bound<'_, PyAny>) = item.extract()?;
+            let mut attrs = Vec::new();
+            for a in raw_attrs.try_iter()? {
+                attrs.push(attr_from_python(&a?)?);
+            }
+            decoded.push((op, attrs));
+        }
+        if decoded.len() != expected_len {
+            return Err(PyValueError::new_err(
+                "node_ops length must match node_classes length",
+            ));
+        }
+        Ok(Some(decoded))
+    }
+
+    fn validate_baseline_selection(
+        baseline_selection: Option<&[Option<usize>]>,
+        num_classes: usize,
+        node_classes: &[usize],
+    ) -> PyResult<()> {
+        let Some(base) = baseline_selection else {
+            return Ok(());
+        };
+        if base.len() != num_classes {
+            return Err(PyValueError::new_err(
+                "baseline_selection length must match num_classes",
+            ));
+        }
+        for (c, opt) in base.iter().enumerate() {
+            if let Some(idx) = *opt {
+                if idx >= node_classes.len() || node_classes[idx] != c {
+                    return Err(PyValueError::new_err(
+                        "baseline_selection contains invalid node index",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Compute canonical structural hash of a selected DAG (MKT-1809).
+    #[pyfunction]
+    #[pyo3(signature = (num_classes, node_classes, node_children, node_refs, roots, selection, node_ops=None))]
+    fn canonical_dag_hash(
+        num_classes: usize,
+        node_classes: Vec<usize>,
+        node_children: Vec<Vec<usize>>,
+        node_refs: Vec<Vec<usize>>,
+        roots: Vec<usize>,
+        selection: Vec<Option<usize>>,
+        node_ops: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<u64> {
+        let count = node_classes.len();
+        if selection.len() != num_classes {
+            return Err(PyValueError::new_err(
+                "selection length must match num_classes",
+            ));
+        }
+        let zero_costs = vec![0.0_f64; count];
+        let island = build_island_from_py(
+            num_classes,
+            &node_classes,
+            &zero_costs,
+            &node_children,
+            &node_refs,
+            &roots,
+            None,
+        )?;
+        let decoded_ops = decode_node_ops(node_ops, count)?;
+        Ok(crate::extract_dag::canonical_dag_hash(
+            &island,
+            &selection,
+            decoded_ops.as_deref(),
+        ))
+    }
+
+    /// Extract up to `max_k` Pareto-undominated acyclic DAGs under 5-axis CostVec (MKT-1808, MKT-1809).
+    #[pyfunction]
+    #[pyo3(signature = (num_classes, node_classes, node_costs, node_children, node_refs, roots, max_k, max_expansions, class_bytes=None, baseline_selection=None, node_ops=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn extract_pareto_k(
+        py: Python<'_>,
+        num_classes: usize,
+        node_classes: Vec<usize>,
+        node_costs: Vec<PyCostVec>,
+        node_children: Vec<Vec<usize>>,
+        node_refs: Vec<Vec<usize>>,
+        roots: Vec<usize>,
+        max_k: usize,
+        max_expansions: usize,
+        class_bytes: Option<Vec<f64>>,
+        baseline_selection: Option<Vec<Option<usize>>>,
+        node_ops: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Vec<PyParetoCandidate>> {
+        let count = node_classes.len();
+        if node_costs.len() != count {
+            return Err(PyValueError::new_err(
+                "extract_pareto_k island arrays must have equal length",
+            ));
+        }
+        validate_baseline_selection(baseline_selection.as_deref(), num_classes, &node_classes)?;
+        let decoded_ops = decode_node_ops(node_ops, count)?;
+        let zero_costs = vec![0.0_f64; count];
+        let island = build_island_from_py(
+            num_classes,
+            &node_classes,
+            &zero_costs,
+            &node_children,
+            &node_refs,
+            &roots,
+            class_bytes,
+        )?;
+        let cost_vecs: Vec<CostVec> = node_costs
+            .into_iter()
+            .map(
+                |(flops, mem_bytes, op_launches, layout_copies, peak_live_bytes)| {
+                    CostVec::new(
+                        flops,
+                        mem_bytes,
+                        op_launches,
+                        layout_copies,
+                        peak_live_bytes,
+                    )
+                },
+            )
+            .collect();
+        let frontier = py.allow_threads(move || {
+            crate::extract_dag::extract_pareto_k(
+                &island,
+                &cost_vecs,
+                max_k,
+                max_expansions,
+                baseline_selection.as_deref(),
+                decoded_ops.as_deref(),
+            )
+        });
+        Ok(frontier
+            .into_iter()
+            .map(|cand| {
+                (
+                    cand.selection,
+                    (
+                        cand.cost_vec.flops,
+                        cand.cost_vec.mem_bytes,
+                        cand.cost_vec.op_launches,
+                        cand.cost_vec.layout_copies,
+                        cand.cost_vec.peak_live_bytes,
+                    ),
+                    cand.exact,
+                    cand.expansions,
+                )
+            })
+            .collect())
     }
 
     /// Python extension module entry point.
@@ -1225,7 +1611,10 @@ mod python_api {
         module.add_class::<RustEGraph>()?;
         module.add_function(wrap_pyfunction!(extract_dag, module)?)?;
         module.add_function(wrap_pyfunction!(extract_dag_bounded, module)?)?;
+        module.add_function(wrap_pyfunction!(extract_pareto_k, module)?)?;
+        module.add_function(wrap_pyfunction!(canonical_dag_hash, module)?)?;
         module.add_function(wrap_pyfunction!(price_enodes, module)?)?;
+        module.add_function(wrap_pyfunction!(price_enodes_vec, module)?)?;
         module.add("__version__", env!("CARGO_PKG_VERSION"))?;
         Ok(())
     }
@@ -1347,6 +1736,7 @@ mod python_api {
                         None,
                         None,
                         0,
+                        None,
                     )
                     .unwrap();
 
@@ -1368,6 +1758,7 @@ mod python_api {
                         Some(1.0),
                         None,
                         0,
+                        None,
                     )
                     .unwrap();
 
@@ -1388,6 +1779,7 @@ mod python_api {
                         None,
                         None,
                         0,
+                        None,
                     )
                     .unwrap();
 
@@ -1448,6 +1840,7 @@ mod python_api {
                         None,
                         None,
                         0,
+                        None,
                     )
                     .unwrap();
                 assert!(eg.slot_map(py, no_shape).unwrap().is_none());
@@ -1482,6 +1875,7 @@ mod python_api {
                         None,
                         None,
                         0,
+                        None,
                     )
                     .unwrap();
                 let neg = eg
@@ -1501,6 +1895,7 @@ mod python_api {
                         None,
                         None,
                         0,
+                        None,
                     )
                     .unwrap();
                 let dneg = eg
@@ -1520,6 +1915,7 @@ mod python_api {
                         None,
                         None,
                         0,
+                        None,
                     )
                     .unwrap();
                 let contig = eg
@@ -1539,6 +1935,7 @@ mod python_api {
                         None,
                         None,
                         0,
+                        None,
                     )
                     .unwrap();
 
@@ -1578,6 +1975,93 @@ mod python_api {
                 let fired = eg.saturate(py, vec!["redundant_contiguous".to_string()], 4, 1000);
                 assert_eq!(fired, vec!["redundant_contiguous".to_string()]);
                 assert_eq!(eg.find(contig).unwrap(), eg.find(x).unwrap());
+
+                assert_eq!(RustEGraph::classify_rule_tier("double_neg"), "tier1");
+                assert_eq!(
+                    RustEGraph::classify_rule_tier("matmul_assoc_right"),
+                    "tier2"
+                );
+                let t1 = RustEGraph::tier1_rule_names();
+                let t2 = RustEGraph::tier2_rule_names();
+                assert_eq!(t1.len() + t2.len(), rule_names.len());
+                assert!(t1.contains(&"double_neg".to_string()));
+                assert!(t2.contains(&"matmul_assoc_right".to_string()));
+
+                let mut strat_eg = RustEGraph::new();
+                let sx_attrs = PyTuple::new(py, ["sx"]).unwrap();
+                let sx = strat_eg
+                    .add(
+                        "leaf",
+                        vec![],
+                        sx_attrs.as_any(),
+                        None,
+                        None,
+                        false,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        0,
+                        None,
+                    )
+                    .unwrap();
+                let sneg = strat_eg
+                    .add(
+                        "neg",
+                        vec![sx],
+                        empty_attrs.as_any(),
+                        None,
+                        None,
+                        false,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        0,
+                        None,
+                    )
+                    .unwrap();
+                let sdneg = strat_eg
+                    .add(
+                        "neg",
+                        vec![sneg],
+                        empty_attrs.as_any(),
+                        None,
+                        None,
+                        false,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        0,
+                        None,
+                    )
+                    .unwrap();
+                let strat_fired = strat_eg.saturate_stratified(
+                    py,
+                    vec![
+                        "transpose_matmul_duality".to_string(),
+                        "double_neg".to_string(),
+                    ],
+                    4,
+                    1000,
+                    4,
+                    1000,
+                );
+                assert_eq!(strat_fired, vec!["double_neg".to_string()]);
+                assert_eq!(strat_eg.find(sdneg).unwrap(), strat_eg.find(sx).unwrap());
             });
         }
 
@@ -1957,6 +2441,9 @@ mod python_api {
                         None,
                         None,
                         None,
+                        None,
+                        0,
+                        None,
                     )
                     .unwrap();
                 let empty_attrs = PyTuple::empty(py);
@@ -1975,6 +2462,9 @@ mod python_api {
                         None,
                         None,
                         None,
+                        None,
+                        0,
+                        None,
                     )
                     .unwrap();
                 let n2 = eg
@@ -1991,6 +2481,9 @@ mod python_api {
                         None,
                         None,
                         None,
+                        None,
+                        None,
+                        0,
                         None,
                     )
                     .unwrap();
@@ -2060,6 +2553,9 @@ mod python_api {
                         None,
                         None,
                         None,
+                        None,
+                        None,
+                        0,
                         None,
                     )
                     .unwrap();

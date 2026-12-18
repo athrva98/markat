@@ -1,0 +1,4 @@
+# MKT-1805: Idiom Recognition, Attention Specialization & Structured Weight Rules
+
+- Added 16 Tier-2 e-graph rewrite rules in `crates/markat-egraph` (classified in `scheduler.rs` and `markat.egraph.scheduler`) for bidirectional idiom recognition (`decomposed_attn <-> sdpa`, `decomposed_rms <-> rms_norm`, `decomposed_rope <-> rope`, `sinusoidal_pe_loop <-> batched_sin`), block-sparse attention specialization (`sdpa <-> block_sparse_attn`), low-rank SVD linear factorization (`linear(x, w) <-> linear(linear(x, w_svd_v), w_svd_u)`), and block-diagonal linear specialization (`linear <-> block_diag_linear` over `w_block_diag`).
+- Propagated explicit approximation `error_bound` metadata on `ClassMeta` across `add_raw`, `_rs_bridge`, and the new rewrite rules while preserving baseline derivations alongside rewritten alternatives in the e-graph.
