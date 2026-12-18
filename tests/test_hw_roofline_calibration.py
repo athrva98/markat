@@ -37,7 +37,11 @@ def test_backend_roofline_presets_and_latency_estimation() -> None:
     propagate_metadata(gm, x)
     cost_model = RooflineCostModel()
     est_cpu = cost_model.estimate_latency_ms(gm, backend="cpu_mlas")
-    est_gpu = cost_model.estimate_latency_ms(gm, backend="gpu_cuda", layout_copies=1.0)
+    est_gpu = cost_model.estimate_latency_ms(
+        gm,
+        params=get_backend_roofline_params("gpu_cuda"),
+        layout_copies=1.0,
+    )
     assert est_cpu > 0.0
     assert est_gpu > 0.0
 
@@ -64,9 +68,9 @@ def test_roofline_params_validation_and_proof_calibration() -> None:
             },
             {
                 "backend": "gpu_cuda",
-                "baseline": {"p50_ms": 0.20},
+                "baseline": {"p50_ms": 0.0},
                 "resolved": {"p50_ms": 0.15},
-                "vs_baseline": {"speedup": 0.20 / 0.15},
+                "vs_baseline": {"speedup": 1.0},
             },
         ]
     }
@@ -77,7 +81,33 @@ def test_roofline_params_validation_and_proof_calibration() -> None:
     assert cal["calibrated_params"].launch_overhead_ms < get_backend_roofline_params("gpu_cuda").launch_overhead_ms
     assert len(cal["surrogate_weights"]) == 5
 
+    cal_auto = calibrate_cost_model_from_proof(
+        proof,
+        base_params=get_backend_roofline_params("gpu_cuda"),
+    )
+    assert cal_auto["backend"] == "gpu_cuda"
+
     with pytest.raises(ValueError, match="non-empty 'results'"):
         calibrate_cost_model_from_proof({"results": []})
     with pytest.raises(ValueError, match="No matching results"):
         calibrate_cost_model_from_proof(proof, backend="tpu_xla")
+
+
+def test_cost_model_matmul_batch_b_and_custom_estimate_flops() -> None:
+    import torch.fx as fx
+
+    cost_model = RooflineCostModel()
+    assert cost_model.matmul_flops((4, 8), (2, 3, 8, 16)) == float(2 * 6 * 4 * 16 * 8)
+
+    class _CustomMod(nn.Module):
+        def estimate_flops(self, in_shapes: list[tuple[int, ...]]) -> float:
+            return 1234.0
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x
+
+    gm = fx.symbolic_trace(_CustomMod())
+    for node in gm.graph.nodes:
+        if node.op == "call_module":
+            flops, _ = cost_model.estimate_node_cost(node, dict(gm.named_modules()))
+            assert flops == 1234.0

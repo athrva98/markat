@@ -777,11 +777,31 @@ def test_oracle_matrix_presets_and_provider_diagnostics(
 
 def test_jax_xla_oracle_resolves_jaxonnxruntime_submodules(monkeypatch: pytest.MonkeyPatch) -> None:
     import types
-    from markat.benchmark.oracle import _resolve_jaxonnxruntime_call
+    from markat.benchmark.oracle import _block_until_ready, _resolve_jaxonnxruntime_call, create_oracle
 
     submod = types.SimpleNamespace(call_onnx_model=lambda m, x: (lambda p, a: a, {}))
     top_with_sub = types.SimpleNamespace(call_onnx=submod)
     assert _resolve_jaxonnxruntime_call(top_with_sub) is submod.call_onnx_model
+
+    # Injected converter_module with .call_onnx.call_onnx_model under converter='auto'
+    jax_mod = _FakeJaxModule()
+    proto = _make_identity_onnx_proto()
+    feed = {"x": np.ones((1, 4), dtype=np.float32)}
+    oracle_sub = JaxXlaOracle(jax_module=jax_mod, converter_module=top_with_sub)
+    stats_sub = oracle_sub.benchmark(proto, feed, warmup_iters=1, timed_iters=2)
+    assert stats_sub.num_samples == 2
+
+    # Import-path coverage for jax, onnx2jax, jaxonnxruntime, and create_oracle fallback
+    monkeypatch.setitem(__import__("sys").modules, "jax", jax_mod)
+    fake_o2j = types.SimpleNamespace(convert=lambda m: lambda x: x)
+    monkeypatch.setitem(__import__("sys").modules, "onnx2jax", fake_o2j)
+    stats_o2j = JaxXlaOracle(converter="onnx2jax").benchmark(proto, feed, warmup_iters=0, timed_iters=1)
+    assert stats_o2j.num_samples == 1
+
+    monkeypatch.setitem(__import__("sys").modules, "onnx2jax", None)
+    monkeypatch.setitem(__import__("sys").modules, "jaxonnxruntime", top_with_sub)
+    stats_jox = JaxXlaOracle(converter="auto").benchmark(proto, feed, warmup_iters=0, timed_iters=1)
+    assert stats_jox.num_samples == 1
 
     core_mod = types.SimpleNamespace(call_onnx_model=lambda m, x: (lambda p, a: a, {}))
     monkeypatch.setitem(__import__("sys").modules, "jaxonnxruntime.call_onnx", types.SimpleNamespace())
@@ -792,5 +812,15 @@ def test_jax_xla_oracle_resolves_jaxonnxruntime_submodules(monkeypatch: pytest.M
     monkeypatch.delitem(__import__("sys").modules, "jaxonnxruntime.core.call_onnx", raising=False)
     with pytest.raises(AttributeError, match="does not expose 'call_onnx_model'"):
         _resolve_jaxonnxruntime_call(types.SimpleNamespace())
+
+    # _block_until_ready list/dict/scalar branches without tree_util
+    _block_until_ready([123, _FakeJaxArray(np.ones(1), [])], object())
+    _block_until_ready({"a": 123, "b": _FakeJaxArray(np.ones(1), [])}, object())
+    _block_until_ready(42, object())
+
+    # create_oracle fallback_to_cpu=True for non-preset alias
+    cuda_fb = create_oracle("cuda", fallback_to_cpu=True)
+    assert isinstance(cuda_fb, OrtEpOracle)
+    assert cuda_fb.providers == ["CUDAExecutionProvider", "CPUExecutionProvider"]
 
 
