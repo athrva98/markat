@@ -6,8 +6,10 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import copy
 from dataclasses import dataclass, field
 import json
+import math
 import operator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -38,6 +40,14 @@ from markat.ponnx.schema import (
     make_choice_site_node,
     validate_ponnx,
 )
+from markat.quantization.ops import (
+    HalfPrecisionConv2d,
+    HalfPrecisionLinear,
+    INT8WeightOnlyLinear,
+    StaticINT8QDQConv2d,
+    StaticINT8QDQLinear,
+)
+from markat.structure.ops import BlockDiagonalLinear, LowRankLinear
 
 if TYPE_CHECKING:
     from markat.egraph.choice_partitioner import ChoiceSiteSpec
@@ -194,38 +204,132 @@ def _node_shape_dtype(node: fx.Node) -> tuple[tuple[Any, ...] | None, torch.dtyp
     return shape, dtype
 
 
-def _fold_static_shape_queries(gm: fx.GraphModule) -> None:
-    """Fold concrete ``x.shape`` / ``x.size(i)`` / ``getitem`` queries to int/tuple literals."""
-    shape_map: dict[fx.Node, tuple[int, ...]] = {}
-    int_map: dict[fx.Node, int] = {}
-    for node in list(gm.graph.nodes):
-        if node.op == "call_function" and node.target is getattr and len(node.args) == 2 and node.args[1] == "shape":
-            src = node.args[0]
-            if isinstance(src, fx.Node):
-                sh, _ = _node_shape_dtype(src)
-                if sh is not None and all(isinstance(d, int) and not isinstance(d, bool) for d in sh):
-                    shape_map[node] = tuple(int(d) for d in sh)
-        elif node.op == "call_method" and node.target == "size" and len(node.args) == 2 and not node.kwargs:
-            src, idx = node.args
-            if isinstance(src, fx.Node) and isinstance(idx, int) and not isinstance(idx, bool):
-                sh, _ = _node_shape_dtype(src)
-                if sh is not None and all(isinstance(d, int) and not isinstance(d, bool) for d in sh):
-                    if -len(sh) <= idx < len(sh):
-                        int_map[node] = int(sh[idx])
-        elif node.op == "call_function" and node.target is operator.getitem and len(node.args) == 2:
-            src, idx = node.args
-            if isinstance(src, fx.Node) and src in shape_map and isinstance(idx, int) and not isinstance(idx, bool):
-                sh = shape_map[src]
-                if -len(sh) <= idx < len(sh):
-                    int_map[node] = sh[idx]
+_PURE_SCALAR_OPS: dict[Any, Any] = {
+    operator.add: operator.add,
+    operator.sub: operator.sub,
+    operator.mul: operator.mul,
+    operator.floordiv: operator.floordiv,
+    operator.truediv: operator.truediv,
+    operator.mod: operator.mod,
+    operator.pow: operator.pow,
+    operator.neg: operator.neg,
+    operator.pos: operator.pos,
+    operator.eq: operator.eq,
+    operator.ne: operator.ne,
+    operator.lt: operator.lt,
+    operator.le: operator.le,
+    operator.gt: operator.gt,
+    operator.ge: operator.ge,
+    int: int,
+    float: float,
+    len: len,
+    min: min,
+    max: max,
+    math.sqrt: math.sqrt,
+    math.prod: math.prod,
+}
 
-    for node, val in int_map.items():
-        node.replace_all_uses_with(val)
-    for node, sh_val in shape_map.items():
-        if not node.users:
-            continue
-        node.replace_all_uses_with(sh_val)
-    gm.graph.eliminate_dead_code()
+
+def _is_static_scalar_arg(val: Any) -> bool:
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return True
+    if isinstance(val, tuple):
+        return all(_is_static_scalar_arg(v) for v in val)
+    return False
+
+
+def _fold_static_shape_queries(gm: fx.GraphModule) -> None:
+    """Fold concrete ``x.shape`` / ``x.size(i)`` / ``getitem`` and pure scalar arithmetic."""
+    changed = True
+    while changed:
+        changed = False
+        shape_map: dict[fx.Node, tuple[int, ...]] = {}
+        scalar_map: dict[fx.Node, Any] = {}
+        erase_nodes: list[fx.Node] = []
+        for node in list(gm.graph.nodes):
+            if node.op == "call_function" and node.target is getattr and len(node.args) == 2 and node.args[1] == "shape":
+                src = node.args[0]
+                if isinstance(src, fx.Node):
+                    sh, _ = _node_shape_dtype(src)
+                    if sh is not None and all(isinstance(d, int) and not isinstance(d, bool) for d in sh):
+                        shape_map[node] = tuple(int(d) for d in sh)
+            elif node.op == "call_function" and node.target is getattr and len(node.args) == 2 and node.args[1] == "dtype":
+                src = node.args[0]
+                if isinstance(src, fx.Node):
+                    _, dt = _node_shape_dtype(src)
+                    if dt is not None:
+                        scalar_map[node] = dt
+            elif node.op == "call_function" and node.target is getattr and len(node.args) == 2 and node.args[1] == "device":
+                src = node.args[0]
+                if isinstance(src, fx.Node):
+                    val = src.meta.get("val")
+                    if isinstance(val, torch.Tensor):
+                        scalar_map[node] = val.device
+                    elif _node_shape_dtype(src)[1] is not None:
+                        scalar_map[node] = torch.device("cpu")
+            elif node.op == "call_method" and node.target == "size" and not node.kwargs:
+                src = node.args[0] if node.args else None
+                if isinstance(src, fx.Node):
+                    sh, _ = _node_shape_dtype(src)
+                    if sh is not None and all(isinstance(d, int) and not isinstance(d, bool) for d in sh):
+                        if len(node.args) == 1:
+                            shape_map[node] = tuple(int(d) for d in sh)
+                        elif len(node.args) == 2 and isinstance(node.args[1], int) and not isinstance(node.args[1], bool):
+                            idx = node.args[1]
+                            if -len(sh) <= idx < len(sh):
+                                scalar_map[node] = int(sh[idx])
+            elif node.op == "call_method" and node.target == "dim" and len(node.args) == 1 and not node.kwargs:
+                src = node.args[0]
+                if isinstance(src, fx.Node):
+                    sh, _ = _node_shape_dtype(src)
+                    if sh is not None:
+                        scalar_map[node] = len(sh)
+            elif node.op == "call_function" and node.target is operator.getitem and len(node.args) == 2:
+                src, idx = node.args
+                if isinstance(src, fx.Node) and src in shape_map:
+                    src = shape_map[src]
+                if isinstance(src, (tuple, list)):
+                    if isinstance(idx, int) and not isinstance(idx, bool):
+                        if -len(src) <= idx < len(src):
+                            scalar_map[node] = src[idx]
+                    elif isinstance(idx, slice):
+                        sliced = tuple(src[idx])
+                        if all(isinstance(d, int) and not isinstance(d, bool) for d in sliced):
+                            shape_map[node] = sliced
+            elif (
+                node.op == "call_function"
+                and node.target in _PURE_SCALAR_OPS
+                and not node.kwargs
+                and node.args
+                and all(_is_static_scalar_arg(a) for a in node.args)
+            ):
+                try:
+                    res = _PURE_SCALAR_OPS[node.target](*node.args)
+                except (TypeError, ValueError, ZeroDivisionError):
+                    res = None
+                if isinstance(res, (int, float, bool)):
+                    scalar_map[node] = res
+            elif (
+                node.op == "call_function"
+                and node.target is torch._assert
+                and node.args
+                and node.args[0] is True
+            ):
+                erase_nodes.append(node)
+
+        for node, val in scalar_map.items():
+            node.replace_all_uses_with(val)
+            changed = True
+        for node, sh_val in shape_map.items():
+            if not node.users:
+                continue
+            node.replace_all_uses_with(sh_val)
+            changed = True
+        for node in erase_nodes:
+            gm.graph.erase_node(node)
+            changed = True
+        if changed:
+            gm.graph.eliminate_dead_code()
     gm.recompile()
 
 
@@ -498,6 +602,191 @@ def _build_baseline_selection(
     return [chosen.get(i) for i in range(island.num_classes)]
 
 
+def _tuple_element_specs(node: fx.Node) -> list[tuple[tuple[int, ...], torch.dtype] | None] | None:
+    """Return per-element (shape, dtype) if ``node`` produces a tuple/list containing tensors."""
+    val = node.meta.get("val")
+    if isinstance(val, (tuple, list)) and val and any(isinstance(v, torch.Tensor) for v in val):
+        return [
+            (tuple(int(d) if isinstance(d, int) else 1 for d in v.shape), v.dtype)
+            if isinstance(v, torch.Tensor)
+            else None
+            for v in val
+        ]
+    tm = node.meta.get("tensor_meta")
+    if isinstance(tm, (tuple, list)) and tm and any(hasattr(v, "shape") and hasattr(v, "dtype") for v in tm):
+        return [
+            (tuple(int(d) if isinstance(d, int) else 1 for d in v.shape), v.dtype)
+            if hasattr(v, "shape") and hasattr(v, "dtype")
+            else None
+            for v in tm
+        ]
+    return None
+
+
+def _call_half_precision_linear(
+    x: torch.Tensor,
+    qweight: torch.Tensor,
+    bias: torch.Tensor | None,
+) -> torch.Tensor:
+    orig_dtype = x.dtype
+    x_q = x.to(dtype=qweight.dtype).float()
+    w_f = qweight.float()
+    b_f = bias.float() if bias is not None else None
+    out = F.linear(x_q, w_f, b_f)
+    return out.to(dtype=qweight.dtype).to(dtype=orig_dtype)
+
+
+def _call_half_precision_conv2d(
+    x: torch.Tensor,
+    qweight: torch.Tensor,
+    bias: torch.Tensor | None,
+    stride: Any,
+    padding: Any,
+    dilation: Any,
+    groups: int,
+) -> torch.Tensor:
+    orig_dtype = x.dtype
+    x_q = x.to(dtype=qweight.dtype).float()
+    w_f = qweight.float()
+    b_f = bias.float() if bias is not None else None
+    out = F.conv2d(x_q, w_f, b_f, stride=stride, padding=padding, dilation=dilation, groups=groups)
+    return out.to(dtype=qweight.dtype).to(dtype=orig_dtype)
+
+
+def _call_int8_weight_only_linear(
+    x: torch.Tensor,
+    qweight: torch.Tensor,
+    scales: torch.Tensor,
+    bias: torch.Tensor | None,
+) -> torch.Tensor:
+    w_deq = qweight.to(dtype=x.dtype) * scales.to(dtype=x.dtype)
+    b_f = bias.to(dtype=x.dtype) if bias is not None else None
+    return F.linear(x, w_deq, b_f)
+
+
+def _call_static_int8_qdq_linear(
+    x: torch.Tensor,
+    qweight: torch.Tensor,
+    w_scales: torch.Tensor,
+    w_zero_points: torch.Tensor,
+    bias: torch.Tensor | None,
+    out_scale: torch.Tensor,
+    out_zp: torch.Tensor,
+    act_scale: float,
+    act_zp: int,
+    act_qmin: int,
+    act_qmax: int,
+) -> torch.Tensor:
+    orig_dtype = x.dtype
+    xq = torch.fake_quantize_per_tensor_affine(
+        x.float(), float(act_scale), int(act_zp), act_qmin, act_qmax
+    )
+    w_float = qweight.float() * w_scales.unsqueeze(1)
+    wq = torch.fake_quantize_per_channel_affine(
+        w_float, w_scales, w_zero_points, 0, -128, 127
+    )
+    b_f = bias.float() if bias is not None else None
+    out = F.linear(xq, wq, b_f)
+    out = torch.fake_quantize_per_tensor_affine(
+        out, out_scale, out_zp, act_qmin, act_qmax
+    )
+    return out.to(dtype=orig_dtype)
+
+
+def _call_static_int8_qdq_conv2d(
+    x: torch.Tensor,
+    qweight: torch.Tensor,
+    w_scales: torch.Tensor,
+    w_zero_points: torch.Tensor,
+    bias: torch.Tensor | None,
+    out_scale: torch.Tensor,
+    out_zp: torch.Tensor,
+    act_scale: float,
+    act_zp: int,
+    act_qmin: int,
+    act_qmax: int,
+    stride: Any,
+    padding: Any,
+    dilation: Any,
+    groups: int,
+) -> torch.Tensor:
+    orig_dtype = x.dtype
+    xq = torch.fake_quantize_per_tensor_affine(
+        x.float(), float(act_scale), int(act_zp), act_qmin, act_qmax
+    )
+    w_float = qweight.float() * w_scales.view(-1, 1, 1, 1)
+    wq = torch.fake_quantize_per_channel_affine(
+        w_float, w_scales, w_zero_points, 0, -128, 127
+    )
+    b_f = bias.float() if bias is not None else None
+    out = F.conv2d(xq, wq, b_f, stride=stride, padding=padding, dilation=dilation, groups=groups)
+    out = torch.fake_quantize_per_tensor_affine(
+        out, out_scale, out_zp, act_qmin, act_qmax
+    )
+    return out.to(dtype=orig_dtype)
+
+
+def _call_multihead_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    in_proj_weight: torch.Tensor | None,
+    in_proj_bias: torch.Tensor | None,
+    q_proj_weight: torch.Tensor | None,
+    k_proj_weight: torch.Tensor | None,
+    v_proj_weight: torch.Tensor | None,
+    bias_k: torch.Tensor | None,
+    bias_v: torch.Tensor | None,
+    out_proj_weight: torch.Tensor,
+    out_proj_bias: torch.Tensor | None,
+    *,
+    embed_dim: int,
+    num_heads: int,
+    dropout_p: float,
+    add_zero_attn: bool,
+    batch_first: bool,
+    use_separate_proj_weight: bool,
+    need_weights: bool = True,
+    average_attn_weights: bool = True,
+    attn_mask: torch.Tensor | None = None,
+    key_padding_mask: torch.Tensor | None = None,
+    is_causal: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    is_batched = query.dim() == 3
+    if batch_first and is_batched:
+        query = query.transpose(1, 0)
+        key = key.transpose(1, 0)
+        value = value.transpose(1, 0)
+    attn_output, attn_weights = F.multi_head_attention_forward(
+        query,
+        key,
+        value,
+        embed_dim,
+        num_heads,
+        in_proj_weight,
+        in_proj_bias,
+        bias_k,
+        bias_v,
+        add_zero_attn,
+        dropout_p,
+        out_proj_weight,
+        out_proj_bias,
+        training=False,
+        key_padding_mask=key_padding_mask,
+        need_weights=need_weights,
+        attn_mask=attn_mask,
+        use_separate_proj_weight=use_separate_proj_weight,
+        q_proj_weight=q_proj_weight,
+        k_proj_weight=k_proj_weight,
+        v_proj_weight=v_proj_weight,
+        average_attn_weights=average_attn_weights,
+        is_causal=is_causal,
+    )
+    if batch_first and is_batched:
+        attn_output = attn_output.transpose(1, 0)
+    return attn_output, attn_weights
+
+
 def _extract_baseline_fx_subgraph(
     gm: fx.GraphModule,
     site: ChoiceSiteSpec,
@@ -506,7 +795,8 @@ def _extract_baseline_fx_subgraph(
 ) -> tuple[fx.GraphModule, list[str], list[torch.Tensor], list[torch.Tensor]]:
     """Build a stateless FX GraphModule for the baseline ``site.nodes``."""
     sub_graph = fx.Graph()
-    env: dict[fx.Node, fx.Node] = {}
+    sub_root = nn.Module()
+    env: dict[fx.Node, Any] = {}
     act_examples: list[torch.Tensor] = []
     weight_names: list[str] = []
     weight_placeholders: dict[str, fx.Node] = {}
@@ -514,11 +804,24 @@ def _extract_baseline_fx_subgraph(
     modules = dict(gm.named_modules())
 
     for idx, act_node in enumerate(act_inputs):
-        shape, dtype = _node_shape_dtype(act_node)
-        ph = sub_graph.placeholder(f"act_{idx}")
-        env[act_node] = ph
-        resolved_shape = tuple(int(d) if isinstance(d, int) else 1 for d in (shape or (1,)))
-        act_examples.append(torch.empty(resolved_shape, dtype=dtype or torch.float32))
+        tuple_specs = _tuple_element_specs(act_node)
+        if tuple_specs is not None:
+            phs: list[fx.Node | None] = []
+            for elem_idx, elem_spec in enumerate(tuple_specs):
+                if elem_spec is None:
+                    phs.append(None)
+                else:
+                    elem_shape, elem_dtype = elem_spec
+                    ph = sub_graph.placeholder(f"act_{idx}_{elem_idx}")
+                    phs.append(ph)
+                    act_examples.append(torch.empty(elem_shape, dtype=elem_dtype))
+            env[act_node] = tuple(phs)
+        else:
+            shape, dtype = _node_shape_dtype(act_node)
+            ph = sub_graph.placeholder(f"act_{idx}")
+            env[act_node] = ph
+            resolved_shape = tuple(int(d) if isinstance(d, int) else 1 for d in (shape or (1,)))
+            act_examples.append(torch.empty(resolved_shape, dtype=dtype or torch.float32))
 
     def _get_weight_ph(w_name: str) -> fx.Node:
         if w_name in weight_placeholders:
@@ -531,53 +834,132 @@ def _extract_baseline_fx_subgraph(
         weight_examples.append(torch.empty(tuple(t.shape), dtype=t.dtype))
         return ph
 
+    def _opt_weight_ph(w_name: str, attr_val: Any) -> fx.Node | None:
+        if attr_val is None or w_name not in base_weights:
+            return None
+        return _get_weight_ph(w_name)
+
     for node in site.nodes:
         if node.op == "get_attr":
             target_str = str(node.target)
             if target_str in base_weights:
                 env[node] = _get_weight_ph(target_str)
                 continue
+            attr_val = resolve_attr(gm, target_str)
+            if isinstance(attr_val, fx.GraphModule):
+                sub_root.add_module(target_str.replace(".", "_"), copy.deepcopy(attr_val))
+                env[node] = sub_graph.get_attr(target_str.replace(".", "_"))
+                continue
         for src in node.all_input_nodes:
             if src not in env and src.op == "get_attr":
                 target = str(src.target)
                 if target in base_weights:
                     env[src] = _get_weight_ph(target)
+                else:
+                    attr_val = resolve_attr(gm, target)
+                    if isinstance(attr_val, fx.GraphModule):
+                        safe_target = target.replace(".", "_")
+                        sub_root.add_module(safe_target, copy.deepcopy(attr_val))
+                        env[src] = sub_graph.get_attr(safe_target)
 
         if node.op == "call_module":
             mod = modules[str(node.target)]
             if isinstance(mod, nn.Linear):
                 x_fx = env[node.args[0]]  # type: ignore[index]
                 w_fx = _get_weight_ph(f"{node.target}.weight")
-                b_fx = _get_weight_ph(f"{node.target}.bias") if mod.bias is not None else None
+                b_fx = _opt_weight_ph(f"{node.target}.bias", mod.bias)
                 env[node] = sub_graph.call_function(F.linear, (x_fx, w_fx, b_fx))
             elif isinstance(mod, nn.ReLU):
                 env[node] = sub_graph.call_function(F.relu, (env[node.args[0]],))  # type: ignore[index]
             elif isinstance(mod, nn.GELU):
-                env[node] = sub_graph.call_function(F.gelu, (env[node.args[0]],))  # type: ignore[index]
+                env[node] = sub_graph.call_function(F.gelu, (env[node.args[0]],), {"approximate": mod.approximate})  # type: ignore[index]
             elif isinstance(mod, nn.SiLU):
                 env[node] = sub_graph.call_function(F.silu, (env[node.args[0]],))  # type: ignore[index]
             elif isinstance(mod, nn.Sigmoid):
                 env[node] = sub_graph.call_function(torch.sigmoid, (env[node.args[0]],))  # type: ignore[index]
             elif isinstance(mod, nn.Tanh):
                 env[node] = sub_graph.call_function(torch.tanh, (env[node.args[0]],))  # type: ignore[index]
+            elif isinstance(mod, nn.Hardswish):
+                env[node] = sub_graph.call_function(F.hardswish, (env[node.args[0]],))  # type: ignore[index]
+            elif isinstance(mod, nn.LeakyReLU):
+                env[node] = sub_graph.call_function(F.leaky_relu, (env[node.args[0]], mod.negative_slope))  # type: ignore[index]
+            elif isinstance(mod, (nn.Dropout, nn.Identity)):
+                env[node] = env[node.args[0]]  # type: ignore[index]
+            elif isinstance(mod, nn.Flatten):
+                env[node] = sub_graph.call_function(torch.flatten, (env[node.args[0]], mod.start_dim, mod.end_dim))  # type: ignore[index]
+            elif isinstance(mod, nn.AdaptiveAvgPool2d):
+                env[node] = sub_graph.call_function(F.adaptive_avg_pool2d, (env[node.args[0]], mod.output_size))  # type: ignore[index]
+            elif isinstance(mod, nn.AvgPool2d):
+                env[node] = sub_graph.call_function(
+                    F.avg_pool2d,
+                    (env[node.args[0]], mod.kernel_size, mod.stride, mod.padding, mod.ceil_mode, mod.count_include_pad, mod.divisor_override),  # type: ignore[index]
+                )
+            elif isinstance(mod, nn.MaxPool2d):
+                env[node] = sub_graph.call_function(
+                    F.max_pool2d,
+                    (env[node.args[0]], mod.kernel_size, mod.stride, mod.padding, mod.dilation, mod.ceil_mode, mod.return_indices),  # type: ignore[index]
+                )
+            elif isinstance(mod, nn.Conv1d):
+                x_fx = env[node.args[0]]  # type: ignore[index]
+                w_fx = _get_weight_ph(f"{node.target}.weight")
+                b_fx = _opt_weight_ph(f"{node.target}.bias", mod.bias)
+                env[node] = sub_graph.call_function(
+                    F.conv1d,
+                    (x_fx, w_fx, b_fx),
+                    {"stride": mod.stride, "padding": mod.padding, "dilation": mod.dilation, "groups": mod.groups},
+                )
             elif isinstance(mod, nn.Conv2d):
                 x_fx = env[node.args[0]]  # type: ignore[index]
                 w_fx = _get_weight_ph(f"{node.target}.weight")
-                b_fx = _get_weight_ph(f"{node.target}.bias") if mod.bias is not None else None
+                b_fx = _opt_weight_ph(f"{node.target}.bias", mod.bias)
                 env[node] = sub_graph.call_function(
                     F.conv2d,
+                    (x_fx, w_fx, b_fx),
+                    {"stride": mod.stride, "padding": mod.padding, "dilation": mod.dilation, "groups": mod.groups},
+                )
+            elif isinstance(mod, nn.Conv3d):
+                x_fx = env[node.args[0]]  # type: ignore[index]
+                w_fx = _get_weight_ph(f"{node.target}.weight")
+                b_fx = _opt_weight_ph(f"{node.target}.bias", mod.bias)
+                env[node] = sub_graph.call_function(
+                    F.conv3d,
+                    (x_fx, w_fx, b_fx),
+                    {"stride": mod.stride, "padding": mod.padding, "dilation": mod.dilation, "groups": mod.groups},
+                )
+            elif isinstance(mod, nn.ConvTranspose1d):
+                x_fx = env[node.args[0]]  # type: ignore[index]
+                w_fx = _get_weight_ph(f"{node.target}.weight")
+                b_fx = _opt_weight_ph(f"{node.target}.bias", mod.bias)
+                env[node] = sub_graph.call_function(
+                    F.conv_transpose1d,
                     (x_fx, w_fx, b_fx),
                     {
                         "stride": mod.stride,
                         "padding": mod.padding,
-                        "dilation": mod.dilation,
+                        "output_padding": mod.output_padding,
                         "groups": mod.groups,
+                        "dilation": mod.dilation,
                     },
                 )
-            elif isinstance(mod, nn.BatchNorm2d):
+            elif isinstance(mod, nn.ConvTranspose2d):
                 x_fx = env[node.args[0]]  # type: ignore[index]
-                w_fx = _get_weight_ph(f"{node.target}.weight") if mod.weight is not None else None
-                b_fx = _get_weight_ph(f"{node.target}.bias") if mod.bias is not None else None
+                w_fx = _get_weight_ph(f"{node.target}.weight")
+                b_fx = _opt_weight_ph(f"{node.target}.bias", mod.bias)
+                env[node] = sub_graph.call_function(
+                    F.conv_transpose2d,
+                    (x_fx, w_fx, b_fx),
+                    {
+                        "stride": mod.stride,
+                        "padding": mod.padding,
+                        "output_padding": mod.output_padding,
+                        "groups": mod.groups,
+                        "dilation": mod.dilation,
+                    },
+                )
+            elif isinstance(mod, (nn.BatchNorm1d, nn.BatchNorm2d, nn.BatchNorm3d)):
+                x_fx = env[node.args[0]]  # type: ignore[index]
+                w_fx = _opt_weight_ph(f"{node.target}.weight", mod.weight)
+                b_fx = _opt_weight_ph(f"{node.target}.bias", mod.bias)
                 rm_fx = _get_weight_ph(f"{node.target}.running_mean")
                 rv_fx = _get_weight_ph(f"{node.target}.running_var")
                 env[node] = sub_graph.call_function(
@@ -585,22 +967,177 @@ def _extract_baseline_fx_subgraph(
                     (x_fx, rm_fx, rv_fx, w_fx, b_fx),
                     {"training": False, "momentum": mod.momentum, "eps": mod.eps},
                 )
-            elif isinstance(mod, nn.LayerNorm):
+            elif isinstance(mod, nn.GroupNorm):
                 x_fx = env[node.args[0]]  # type: ignore[index]
-                w_fx = _get_weight_ph(f"{node.target}.weight") if mod.weight is not None else None
-                b_fx = _get_weight_ph(f"{node.target}.bias") if mod.bias is not None else None
+                w_fx = _opt_weight_ph(f"{node.target}.weight", mod.weight)
+                b_fx = _opt_weight_ph(f"{node.target}.bias", mod.bias)
+                env[node] = sub_graph.call_function(
+                    F.group_norm,
+                    (x_fx, mod.num_groups, w_fx, b_fx, mod.eps),
+                )
+            elif type(mod) is nn.LayerNorm:
+                x_fx = env[node.args[0]]  # type: ignore[index]
+                w_fx = _opt_weight_ph(f"{node.target}.weight", mod.weight)
+                b_fx = _opt_weight_ph(f"{node.target}.bias", mod.bias)
                 env[node] = sub_graph.call_function(
                     F.layer_norm,
                     (x_fx, mod.normalized_shape, w_fx, b_fx, mod.eps),
                 )
+            elif isinstance(mod, nn.LayerNorm) and type(mod).__name__ == "LayerNorm2d":
+                x_fx = env[node.args[0]]  # type: ignore[index]
+                w_fx = _opt_weight_ph(f"{node.target}.weight", mod.weight)
+                b_fx = _opt_weight_ph(f"{node.target}.bias", mod.bias)
+                nhwc = sub_graph.call_function(torch.permute, (x_fx, (0, 2, 3, 1)))
+                ln = sub_graph.call_function(
+                    F.layer_norm,
+                    (nhwc, mod.normalized_shape, w_fx, b_fx, mod.eps),
+                )
+                env[node] = sub_graph.call_function(torch.permute, (ln, (0, 3, 1, 2)))
+            elif hasattr(nn, "RMSNorm") and isinstance(mod, nn.RMSNorm):
+                x_fx = env[node.args[0]]  # type: ignore[index]
+                w_fx = _opt_weight_ph(f"{node.target}.weight", mod.weight)
+                env[node] = sub_graph.call_function(
+                    F.rms_norm,
+                    (x_fx, mod.normalized_shape, w_fx, mod.eps),
+                )
+            elif isinstance(mod, nn.MultiheadAttention):
+                q_fx = env[node.args[0]]  # type: ignore[index]
+                k_fx = env[node.args[1]] if len(node.args) > 1 else env[node.kwargs["key"]]  # type: ignore[index]
+                v_fx = env[node.args[2]] if len(node.args) > 2 else env[node.kwargs["value"]]  # type: ignore[index]
+                in_w = _opt_weight_ph(f"{node.target}.in_proj_weight", mod.in_proj_weight)
+                in_b = _opt_weight_ph(f"{node.target}.in_proj_bias", mod.in_proj_bias)
+                qw = _opt_weight_ph(f"{node.target}.q_proj_weight", mod.q_proj_weight)
+                kw = _opt_weight_ph(f"{node.target}.k_proj_weight", mod.k_proj_weight)
+                vw = _opt_weight_ph(f"{node.target}.v_proj_weight", mod.v_proj_weight)
+                bk = _opt_weight_ph(f"{node.target}.bias_k", mod.bias_k)
+                bv = _opt_weight_ph(f"{node.target}.bias_v", mod.bias_v)
+                ow = _get_weight_ph(f"{node.target}.out_proj.weight")
+                ob = _opt_weight_ph(f"{node.target}.out_proj.bias", mod.out_proj.bias)
+                mha_kw: dict[str, Any] = {
+                    "embed_dim": mod.embed_dim,
+                    "num_heads": mod.num_heads,
+                    "dropout_p": 0.0,
+                    "add_zero_attn": mod.add_zero_attn,
+                    "batch_first": mod.batch_first,
+                    "use_separate_proj_weight": not mod._qkv_same_embed_dim,
+                }
+                for opt_k in ("need_weights", "average_attn_weights", "is_causal"):
+                    if opt_k in node.kwargs:
+                        mha_kw[opt_k] = node.kwargs[opt_k]
+                if "attn_mask" in node.kwargs and node.kwargs["attn_mask"] is not None:
+                    am = node.kwargs["attn_mask"]
+                    mha_kw["attn_mask"] = env[am] if isinstance(am, fx.Node) else am
+                if "key_padding_mask" in node.kwargs and node.kwargs["key_padding_mask"] is not None:
+                    kpm = node.kwargs["key_padding_mask"]
+                    mha_kw["key_padding_mask"] = env[kpm] if isinstance(kpm, fx.Node) else kpm
+                env[node] = sub_graph.call_function(
+                    _call_multihead_attention,
+                    (q_fx, k_fx, v_fx, in_w, in_b, qw, kw, vw, bk, bv, ow, ob),
+                    mha_kw,
+                )
+            elif isinstance(mod, HalfPrecisionLinear):
+                x_fx = env[node.args[0]]  # type: ignore[index]
+                qw_fx = _get_weight_ph(f"{node.target}.qweight")
+                b_fx = _opt_weight_ph(f"{node.target}.bias", mod.bias)
+                env[node] = sub_graph.call_function(_call_half_precision_linear, (x_fx, qw_fx, b_fx))
+            elif isinstance(mod, HalfPrecisionConv2d):
+                x_fx = env[node.args[0]]  # type: ignore[index]
+                qw_fx = _get_weight_ph(f"{node.target}.qweight")
+                b_fx = _opt_weight_ph(f"{node.target}.bias", mod.bias)
+                env[node] = sub_graph.call_function(
+                    _call_half_precision_conv2d,
+                    (x_fx, qw_fx, b_fx, mod.stride, mod.padding, mod.dilation, int(mod.groups)),
+                )
+            elif isinstance(mod, INT8WeightOnlyLinear):
+                x_fx = env[node.args[0]]  # type: ignore[index]
+                qw_fx = _get_weight_ph(f"{node.target}.qweight")
+                sc_fx = _get_weight_ph(f"{node.target}.scales")
+                b_fx = _opt_weight_ph(f"{node.target}.bias", mod.bias)
+                env[node] = sub_graph.call_function(_call_int8_weight_only_linear, (x_fx, qw_fx, sc_fx, b_fx))
+            elif isinstance(mod, LowRankLinear):
+                x_fx = env[node.args[0]]  # type: ignore[index]
+                wd_fx = _get_weight_ph(f"{node.target}.proj_down.weight")
+                wu_fx = _get_weight_ph(f"{node.target}.proj_up.weight")
+                bu_fx = _opt_weight_ph(f"{node.target}.proj_up.bias", mod.proj_up.bias)
+                h_fx = sub_graph.call_function(F.linear, (x_fx, wd_fx, None))
+                env[node] = sub_graph.call_function(F.linear, (h_fx, wu_fx, bu_fx))
+            elif isinstance(mod, StaticINT8QDQLinear):
+                x_fx = env[node.args[0]]  # type: ignore[index]
+                qw_fx = _get_weight_ph(f"{node.target}.qweight")
+                ws_fx = _get_weight_ph(f"{node.target}.w_scales")
+                wzp_fx = _get_weight_ph(f"{node.target}.w_zero_points")
+                b_fx = _opt_weight_ph(f"{node.target}.bias", mod.bias)
+                os_fx = _get_weight_ph(f"{node.target}.out_scale")
+                oz_fx = _get_weight_ph(f"{node.target}.out_zp")
+                env[node] = sub_graph.call_function(
+                    _call_static_int8_qdq_linear,
+                    (
+                        x_fx,
+                        qw_fx,
+                        ws_fx,
+                        wzp_fx,
+                        b_fx,
+                        os_fx,
+                        oz_fx,
+                        float(mod.act_scale),
+                        int(mod.act_zp),
+                        int(mod.act_qmin),
+                        int(mod.act_qmax),
+                    ),
+                )
+            elif isinstance(mod, StaticINT8QDQConv2d):
+                x_fx = env[node.args[0]]  # type: ignore[index]
+                qw_fx = _get_weight_ph(f"{node.target}.qweight")
+                ws_fx = _get_weight_ph(f"{node.target}.w_scales")
+                wzp_fx = _get_weight_ph(f"{node.target}.w_zero_points")
+                b_fx = _opt_weight_ph(f"{node.target}.bias", mod.bias)
+                os_fx = _get_weight_ph(f"{node.target}.out_scale")
+                oz_fx = _get_weight_ph(f"{node.target}.out_zp")
+                env[node] = sub_graph.call_function(
+                    _call_static_int8_qdq_conv2d,
+                    (
+                        x_fx,
+                        qw_fx,
+                        ws_fx,
+                        wzp_fx,
+                        b_fx,
+                        os_fx,
+                        oz_fx,
+                        float(mod.act_scale),
+                        int(mod.act_zp),
+                        int(mod.act_qmin),
+                        int(mod.act_qmax),
+                        mod.stride,
+                        mod.padding,
+                        mod.dilation,
+                        int(mod.groups),
+                    ),
+                )
+            elif not list(mod.parameters()) and not list(mod.buffers()):
+                safe_name = str(node.target).replace(".", "_")
+                sub_root.add_module(safe_name, copy.deepcopy(mod))
+                args_fx = fx.graph.map_arg(node.args, lambda n: env[n])
+                kwargs_fx = fx.graph.map_arg(node.kwargs, lambda n: env[n])
+                env[node] = sub_graph.call_module(safe_name, args_fx, kwargs_fx)
             else:
                 raise ValueError(f"Unsupported module type in baseline subgraph: {type(mod).__name__}")
+        elif node.op == "call_function" and node.target is operator.getitem and isinstance(node.args[0], fx.Node) and isinstance(env.get(node.args[0]), tuple):
+            env[node] = env[node.args[0]][int(node.args[1])]  # type: ignore[arg-type]
         else:
             env[node] = sub_graph.node_copy(node, lambda n: env[n])
 
-    out_nodes = tuple(env[n] for out_name in site.output_names for n in site.nodes if n.name == out_name)
-    sub_graph.output(out_nodes[0] if len(out_nodes) == 1 else out_nodes)
-    sub_gm = fx.GraphModule(nn.Module(), sub_graph)
+    out_vals: list[fx.Node] = []
+    for out_name in site.output_names:
+        for n in site.nodes:
+            if n.name == out_name:
+                val = env[n]
+                if isinstance(val, tuple):
+                    out_vals.extend(val)
+                else:
+                    out_vals.append(val)
+                break
+    sub_graph.output(out_vals[0] if len(out_vals) == 1 else tuple(out_vals))
+    sub_gm = fx.GraphModule(sub_root, sub_graph)
     sub_gm.eval()
     return sub_gm, weight_names, act_examples, weight_examples
 
@@ -800,10 +1337,15 @@ def _export_subgraph_to_onnx(
     for idx, vi in enumerate(old_inputs[num_acts:]):
         rename[vi.name] = weight_names[idx]
 
+    old_outputs = list(g.output)
+    out_rename: dict[str, str] = {}
+    for idx, vo in enumerate(old_outputs):
+        out_rename[vo.name] = f"{prefix}_out_{idx}"
+
     # Convert any small non-weight initializers into inline Constant nodes so cand.initializer is empty.
     const_nodes: list[NodeProto] = []
     for c_idx, init in enumerate(g.initializer):
-        c_name = f"{prefix}_const_{c_idx}"
+        c_name = out_rename.get(init.name, f"{prefix}_const_{c_idx}")
         rename[init.name] = c_name
         const_node = helper.make_node(
             "Constant",
@@ -813,11 +1355,6 @@ def _export_subgraph_to_onnx(
             value=init,
         )
         const_nodes.append(const_node)
-
-    old_outputs = list(g.output)
-    out_rename: dict[str, str] = {}
-    for idx, vo in enumerate(old_outputs):
-        out_rename[vo.name] = f"{prefix}_out_{idx}"
 
     new_nodes: list[NodeProto] = list(const_nodes)
     for n_idx, node in enumerate(g.node):
@@ -834,7 +1371,7 @@ def _export_subgraph_to_onnx(
                 new_out = out_rename[out]
             else:
                 new_out = f"{prefix}_v_{out}"
-                rename[out] = new_out
+            rename[out] = new_out
             nc.output[i] = new_out
         new_nodes.append(nc)
 
@@ -921,6 +1458,84 @@ def _inline_graph_into_outer(
         outer_nodes.append(nc)
 
 
+def _freeze_arg(arg: Any, node_ids: Mapping[fx.Node, int]) -> Any:
+    if isinstance(arg, fx.Node):
+        return ("node", node_ids.get(arg, str(arg.name)))
+    if isinstance(arg, (tuple, list)):
+        return ("seq", tuple(_freeze_arg(a, node_ids) for a in arg))
+    if isinstance(arg, slice):
+        return ("slice", arg.start, arg.stop, arg.step)
+    if isinstance(arg, (int, float, bool, str, type(None), torch.dtype, torch.device)):
+        return arg
+    return repr(arg)
+
+
+def _site_structural_key(
+    gm: fx.GraphModule,
+    site: ChoiceSiteSpec,
+    act_inputs: Sequence[fx.Node],
+    base_w_names: Sequence[str],
+    base_weights: Mapping[str, torch.Tensor],
+) -> tuple[Any, ...]:
+    """Structural fingerprint for ``group_cache`` preventing cross-site aliasing."""
+    node_ids: dict[fx.Node, int] = {}
+    for idx, n in enumerate(act_inputs):
+        node_ids[n] = -(idx + 1)
+    for idx, n in enumerate(site.nodes):
+        node_ids[n] = idx
+
+    in_sig = tuple(
+        (
+            _node_shape_dtype(n)[0],
+            str(_node_shape_dtype(n)[1]),
+            tuple(_tuple_element_specs(n) or ()),
+        )
+        for n in act_inputs
+    )
+    w_sig = tuple(
+        (tuple(int(d) for d in base_weights[w].shape), str(base_weights[w].dtype))
+        if w in base_weights
+        else ("missing",)
+        for w in base_w_names
+    )
+    modules = dict(gm.named_modules())
+    node_sigs: list[Any] = []
+    for n in site.nodes:
+        if n.op == "call_module":
+            mod = modules[str(n.target)]
+            mod_attrs = tuple(
+                sorted(
+                    (k, _freeze_arg(v, node_ids))
+                    for k, v in mod.__dict__.items()
+                    if not k.startswith("_") and isinstance(v, (int, float, bool, str, tuple, type(None)))
+                )
+            )
+            target_sig: Any = (type(mod).__qualname__, mod_attrs)
+        else:
+            target_sig = str(n.target)
+        args_sig = _freeze_arg(n.args, node_ids)
+        kwargs_sig = tuple(sorted((k, _freeze_arg(v, node_ids)) for k, v in n.kwargs.items()))
+        node_sigs.append((n.op, target_sig, args_sig, kwargs_sig))
+    return (in_sig, w_sig, tuple(node_sigs), len(site.output_names))
+
+
+def _expand_node_edge_names(nodes: Sequence[fx.Node]) -> tuple[str, ...]:
+    names: list[str] = []
+    for n in nodes:
+        specs = _tuple_element_specs(n)
+        if specs is not None:
+            names.extend(f"{n.name}__elem_{i}" for i, sp in enumerate(specs) if sp is not None)
+        else:
+            names.append(n.name)
+    return tuple(names)
+
+
+def _expand_output_edge_names(site: ChoiceSiteSpec) -> tuple[str, ...]:
+    node_by_name = {n.name: n for n in site.nodes}
+    out_nodes = [node_by_name[name] for name in site.output_names if name in node_by_name]
+    return _expand_node_edge_names(out_nodes)
+
+
 def export_ponnx(
     model: nn.Module | fx.GraphModule | torch.export.ExportedProgram | torch.jit.ScriptModule,
     example_inputs: tuple[Any, ...] | torch.Tensor,
@@ -963,19 +1578,27 @@ def export_ponnx(
     recipe_table: dict[str, WeightRecipe] = {}
 
     group_cache: dict[
-        str,
+        tuple[str, tuple[Any, ...]],
         tuple[list[GraphProto], list[dict[str, Any]], list[str], list[tuple[str, WeightRecipe]]],
     ] = {}
     site_results: dict[str, _SiteExportResult] = {}
 
     for site in site_specs:
         lifted = _lift_site_to_egraph(gm, site, base_weights)
-        act_input_names = tuple(n.name for n in lifted.act_inputs)
+        act_input_names = _expand_node_edge_names(lifted.act_inputs)
+        outer_output_names = _expand_output_edge_names(site)
+        base_gm, base_w_names, act_ex, base_w_ex = _extract_baseline_fx_subgraph(
+            gm, site, lifted.act_inputs, base_weights
+        )
+        cache_key = (
+            site.choice_group_id,
+            _site_structural_key(gm, site, lifted.act_inputs, base_w_names, base_weights),
+        )
 
-        if site.choice_group_id in group_cache:
-            tmpl_graphs, tmpl_meta, tmpl_weights, tmpl_recipes = group_cache[site.choice_group_id]
-            if len(tmpl_weights) == len(lifted.weight_names):
-                weight_remap = dict(zip(tmpl_weights, lifted.weight_names))
+        if cache_key in group_cache:
+            tmpl_graphs, tmpl_meta, tmpl_weights, tmpl_recipes = group_cache[cache_key]
+            if len(tmpl_weights) == len(base_w_names):
+                weight_remap = dict(zip(tmpl_weights, base_w_names))
                 for r_idx, (tmpl_r_name, tmpl_r) in enumerate(tmpl_recipes):
                     remapped_inputs = tuple(weight_remap.get(inp, inp) for inp in tmpl_r.inputs)
                     site_r_name = f"__ponnx_w_{site.site_id}_{r_idx}"
@@ -992,16 +1615,13 @@ def export_ponnx(
                 site_results[site.site_id] = _SiteExportResult(
                     site=site,
                     act_input_names=act_input_names,
-                    output_names=site.output_names,
+                    output_names=outer_output_names,
                     candidates=remapped_graphs,
                     candidate_meta=[dict(m) for m in tmpl_meta],
-                    weight_names_used=list(lifted.weight_names),
+                    weight_names_used=list(base_w_names),
                 )
                 continue
 
-        base_gm, base_w_names, act_ex, base_w_ex = _extract_baseline_fx_subgraph(
-            gm, site, lifted.act_inputs, base_weights
-        )
         base_graph = _export_subgraph_to_onnx(
             base_gm,
             act_input_names,
@@ -1074,19 +1694,20 @@ def export_ponnx(
                     except (ValueError, RuntimeError):
                         continue
 
-        group_cache[site.choice_group_id] = (
-            candidates_graphs,
-            candidate_meta,
-            list(lifted.weight_names),
-            list(site_recipes.items()),
-        )
+        if len(candidates_graphs) == 1 or base_w_names == lifted.weight_names:
+            group_cache[cache_key] = (
+                candidates_graphs,
+                candidate_meta,
+                list(base_w_names),
+                list(site_recipes.items()),
+            )
         site_results[site.site_id] = _SiteExportResult(
             site=site,
             act_input_names=act_input_names,
-            output_names=site.output_names,
+            output_names=outer_output_names,
             candidates=candidates_graphs,
             candidate_meta=candidate_meta,
-            weight_names_used=list(lifted.weight_names),
+            weight_names_used=list(base_w_names),
         )
 
     # Assemble outer GraphProto with base initializers stored ONCE.

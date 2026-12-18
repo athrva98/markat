@@ -415,12 +415,14 @@ class OrtEpOracle:
                 sess_opts.profile_file_prefix = str(self.profile_dir / "ort_profile")
             else:
                 temp_profile_dir = tempfile.TemporaryDirectory(
-                    prefix="markat_ort_profile_"
+                    prefix="markat_ort_profile_",
+                    ignore_cleanup_errors=True,
                 )
                 sess_opts.profile_file_prefix = str(
                     Path(temp_profile_dir.name) / "ort_profile"
                 )
 
+        session: ort.InferenceSession | None = None
         try:
             session = ort.InferenceSession(
                 session_source,
@@ -453,7 +455,9 @@ class OrtEpOracle:
                 alpha=self.alpha,
             )
         finally:
+            session = None
             if temp_profile_dir is not None:
+                gc.collect()
                 temp_profile_dir.cleanup()
 
     def _run_warmup(
