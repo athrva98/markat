@@ -301,3 +301,107 @@ def test_plan_and_annotate_model_quant_choices_and_ort_execution() -> None:
     rep_all_locked = validate_ponnx(annotated)
     assert rep_all_locked.valid is True
     assert rep_all_locked.choice_site_count == 0
+
+
+def test_build_quant_choice_site_shared_ndarray_and_non_float_branches() -> None:
+    from markat.ponnx.schema import PONNX_OPSET_VERSION, PONNX_VERSION, PONNX_VERSION_PROP
+    from markat.quantization.ponnx_choices import (
+        _build_fp16_candidate,
+        _build_int8_qdq_candidate,
+        _is_float_value_info,
+    )
+
+    rng = np.random.default_rng(42)
+    w_arr = rng.normal(0.0, 0.2, size=(4, 4)).astype(np.float32)
+    x_vi = helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 4])
+    idx_vi = helper.make_tensor_value_info("idx", TensorProto.INT64, [2])
+    y_vi = helper.make_tensor_value_info("y", TensorProto.FLOAT, [2, 4])
+
+    # Multi-node subgraph: Gather(x, idx) -> h (intermediate), MatMul(h, W) -> y
+    nodes = [
+        helper.make_node("Gather", ["x", "idx"], ["h"], name="gather_0", axis=0),
+        helper.make_node("MatMul", ["h", "W"], ["y"], name="matmul_0"),
+    ]
+    sub = helper.make_graph(nodes, "gather_matmul", [x_vi, idx_vi], [y_vi])
+    calib = {
+        "x": rng.normal(0.0, 1.0, size=(2, 4)).astype(np.float32),
+        "idx": np.array([0, 1], dtype=np.int64),
+    }
+
+    choice = build_quant_choice_site(
+        site_id="gather_matmul",
+        choice_group_id="quant:gather_matmul",
+        fp32_subgraph=sub,
+        calibration_inputs=calib,
+        shared_initializers={
+            "W": w_arr,
+            "non_float_meta": np.array([1, 2], dtype=np.int64),
+        },
+        min_sqnr_db=30.0,
+        min_cosine=0.99,
+    )
+    metas = [json.loads(s.decode("utf-8")) for s in _get_attr(choice, "candidate_meta_json").strings]
+    assert [m["scheme"] for m in metas] == ["fp32", "fp16", "int8_qdq"]
+
+    # _is_float_value_info returns False for non-tensor ValueInfoProto
+    empty_vi = onnx.ValueInfoProto()
+    empty_vi.name = "opaque"
+    assert _is_float_value_info(empty_vi) is False
+
+    # _build_fp16_candidate skips Cast on non-float outputs
+    int_out_vi = helper.make_tensor_value_info("y_int", TensorProto.INT64, [2, 4])
+    sub_int_out = helper.make_graph(
+        [helper.make_node("Identity", ["idx"], ["y_int"], name="id_int")],
+        "int_only",
+        [idx_vi],
+        [int_out_vi],
+    )
+    fp16_int = _build_fp16_candidate(sub_int_out, {})
+    assert all(n.op_type != "Cast" for n in fp16_int.node)
+
+    # _build_int8_qdq_candidate skips input QDQ when calibration batch lacks the input
+    qdq_no_batch = _build_int8_qdq_candidate(sub, {"W": numpy_helper.from_array(w_arr, name="W")}, [{}], "s0")
+    quant_inputs = [n.input[0] for n in qdq_no_batch.node if n.op_type == "QuantizeLinear"]
+    assert quant_inputs == ["W"]
+
+    # Check pre-existing PONNX opset + metadata_props + ir_version=0 + duplicate needed tensor + non-init MatMul
+    model, mlp_calib = _make_two_layer_mlp_model(seed=13)
+    model.ir_version = 0
+    model.graph.value_info.append(onnx.ValueInfoProto())
+    del model.opset_import[:]
+    model.opset_import.extend([
+        helper.make_opsetid(PONNX_DOMAIN, PONNX_OPSET_VERSION),
+        helper.make_opsetid("", 17),
+    ])
+    prop = model.metadata_props.add()
+    prop.key = PONNX_VERSION_PROP
+    prop.value = PONNX_VERSION
+
+    # Add a second Gemm using "obs" (duplicate needed activation) and an activation-only MatMul (no float init)
+    model.graph.input.append(helper.make_tensor_value_info("extra", TensorProto.FLOAT, [4, 4]))
+    model.graph.output[0].name = "final_out"
+    model.graph.node.append(helper.make_node("Gemm", ["obs", "enc_w", "enc_b"], ["h_dup"], name="dup_gemm", transB=1))
+    model.graph.node.append(helper.make_node("MatMul", ["traj_out", "extra"], ["final_out"], name="act_matmul"))
+    mlp_calib["extra"] = rng.normal(0.0, 1.0, size=(4, 4)).astype(np.float32)
+
+    plan = plan_quant_ponnx_choices(model, mlp_calib, min_sqnr_db=30.0)
+    assert "dup_gemm" in plan.site_candidates
+    assert "act_matmul" not in plan.site_candidates
+    assert sum(1 for imp in plan.model.opset_import if imp.domain == PONNX_DOMAIN) == 1
+    assert sum(1 for p in plan.model.metadata_props if p.key == PONNX_VERSION_PROP) == 1
+
+    # Model with no standard ONNX opset and no eligible nodes hits default opset_version=17 fallback
+    custom_only_graph = helper.make_graph(
+        [helper.make_node("CustomOp", ["obs"], ["out"], name="c0", domain="custom.domain")],
+        "custom_only",
+        [helper.make_tensor_value_info("obs", TensorProto.FLOAT, [2, 4])],
+        [helper.make_tensor_value_info("out", TensorProto.FLOAT, [2, 4])],
+    )
+    custom_only_model = helper.make_model(
+        custom_only_graph,
+        opset_imports=[helper.make_opsetid("custom.domain", 1)],
+        ir_version=10,
+    )
+    empty_plan = plan_quant_ponnx_choices(custom_only_model, {"obs": np.ones((2, 4), dtype=np.float32)})
+    assert empty_plan.site_candidates == {}
+    assert empty_plan.locked_sites == ()
