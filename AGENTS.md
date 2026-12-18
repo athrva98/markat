@@ -11,7 +11,7 @@ This file defines the mandatory operating contract for all human contributors an
 An automated agent MUST **STOP ALL WORK**, leave the PR in **Draft** status, and report to the user if **any** of the following occur:
 
 1. **Two-strike failure limit:** Two consecutive attempts to reproduce a failure or fix a failing test do not succeed. Do not guess a third time.
-2. **External runtime dependency:** Reproducing or verifying the change requires hardware, OS, or runtime versions unavailable in the current environment (for example, GPU-only proof/golden recapture).
+2. **External runtime dependency:** Reproducing or verifying the change requires hardware, OS, or runtime versions unavailable in the current environment (for example, Hexagon QNN HTP or Jetson Orin NVDLA). Before halting for missing GPU or TPU hardware, check whether `google-colab-cli` (`colab`) is available and authenticated locally; only halt if `colab` is unavailable, unauthenticated, out of quota, or cannot provision the required target runtime.
 
 When halted, post a structured **HALT Report** in the PR description containing: exact commands run, raw error output, files inspected, and the blocking reason.
 
@@ -90,6 +90,14 @@ cargo test
 ```
 
 - **Exit gate:** All 3 commands exit with status `0`. Total branch coverage is greater than or equal to both `origin/main` and `95.0%`. Patch coverage is greater than or equal to `95.0%`. The full test suite is green in **both** e-graph engine modes (`MARKAT_EGRAPH=python` and the default Rust engine).
+
+### Remote Accelerator Testing via Google Colab CLI (`colab`)
+When a change requires CUDA GPU or TPU verification (e.g., `scripts/real_model_gate.py --strict --proof-out proof.txt` for `gpu-proof-check`, CUDA/TensorRT EP testing, TPU JAX/XLA checks, or `EPIC 19` multi-backend speedup measurements) and no local accelerator is attached, use `google-colab-cli` (`colab`):
+
+1. **Preflight & Auth:** Run `colab usage` to verify authentication and compute-unit balance before provisioning a VM. Never commit OAuth tokens or `~/.config/colab-cli` state to the repository.
+2. **Provision & Execute:** Use `colab run <script.py>` for one-shot ephemeral runs (auto-releases the VM on exit) or `colab new --gpu <T4|L4|A100>` / `colab new --tpu v5e1` with `colab upload`, `colab exec`, and `colab download` for multi-step sessions.
+3. **Mandatory Cleanup:** Every persistent session started with `colab new` MUST be terminated with `colab stop` (or `colab stop --all`) immediately after downloading artifacts so compute units are never leaked.
+4. **Determinism & Test Hygiene (`MKT-217`):** Remote Colab timing measurements belong in PR proof blocks (`## GPU Proof`) or tracked benchmark/speedup proof artifacts (`markat-hw-speedup-proof/v1`), never as wall-clock pass/fail assertions inside unit tests.
 
 ### Phase 5: Review Before Push (Mandatory for every PR, regardless of author)
 - **Reviewer execution discipline:** reviewers NEVER run long tasks themselves
