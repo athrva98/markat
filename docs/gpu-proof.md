@@ -63,6 +63,21 @@ index installed last -- the same set the former CI job used):
 python scripts/real_model_gate.py --model lerobot/smolvla_base --strict --proof-out proof.txt
 ```
 
+### Remote GPU via Google Colab CLI (`colab`)
+
+When no local CUDA GPU is attached, contributors and automated agents can run the gate on a remote Colab GPU (use `--gpu L4` or `--gpu A100` for BF16-capable Ada/Ampere cells; `T4` cannot run BF16) via `google-colab-cli`:
+
+```shell
+colab usage
+colab new --gpu L4
+colab exec "pip install -q -e . onnxruntime-gpu==1.23.2 lerobot[smolvla]==0.7.1 'transformers>=5.22,<5.23'"
+colab exec "python scripts/real_model_gate.py --model lerobot/smolvla_base --strict --proof-out proof.txt"
+colab download proof.txt
+colab stop
+```
+
+Always run `colab stop` immediately after downloading `proof.txt` so compute units are not leaked, and verify the SHA matches your PR head commit.
+
 `--proof-out` writes a deterministic proof text after the matrix run:
 a `markat-gpu-proof/v1` header (git SHA, model and checkpoint revision,
 `tensorrt_thor_sm100` profile -- the emitted
