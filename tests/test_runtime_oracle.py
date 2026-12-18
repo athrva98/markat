@@ -774,3 +774,23 @@ def test_oracle_matrix_presets_and_provider_diagnostics(
     assert canonical_ep_name("tpu_xla") == "JaxXlaExecutionProvider"
     assert _infer_ep_from_oracle(JaxXlaOracle()) == "JaxXlaExecutionProvider"
 
+
+def test_jax_xla_oracle_resolves_jaxonnxruntime_submodules(monkeypatch: pytest.MonkeyPatch) -> None:
+    import types
+    from markat.benchmark.oracle import _resolve_jaxonnxruntime_call
+
+    submod = types.SimpleNamespace(call_onnx_model=lambda m, x: (lambda p, a: a, {}))
+    top_with_sub = types.SimpleNamespace(call_onnx=submod)
+    assert _resolve_jaxonnxruntime_call(top_with_sub) is submod.call_onnx_model
+
+    core_mod = types.SimpleNamespace(call_onnx_model=lambda m, x: (lambda p, a: a, {}))
+    monkeypatch.setitem(__import__("sys").modules, "jaxonnxruntime.call_onnx", types.SimpleNamespace())
+    monkeypatch.setitem(__import__("sys").modules, "jaxonnxruntime.core.call_onnx", core_mod)
+    assert _resolve_jaxonnxruntime_call(types.SimpleNamespace()) is core_mod.call_onnx_model
+
+    monkeypatch.delitem(__import__("sys").modules, "jaxonnxruntime.call_onnx", raising=False)
+    monkeypatch.delitem(__import__("sys").modules, "jaxonnxruntime.core.call_onnx", raising=False)
+    with pytest.raises(AttributeError, match="does not expose 'call_onnx_model'"):
+        _resolve_jaxonnxruntime_call(types.SimpleNamespace())
+
+

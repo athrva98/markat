@@ -10,8 +10,9 @@ property of the target and must be measured on it.
 
 from __future__ import annotations
 
-import math
 from collections.abc import Mapping
+from dataclasses import dataclass
+import math
 from typing import Any
 
 import sympy
@@ -667,3 +668,196 @@ class RooflineCostModel:
             estimated_mem_bytes=total_mem,
             parameter_bytes=param_bytes,
         )
+
+    def estimate_latency_ms(
+        self,
+        gm: fx.GraphModule,
+        *,
+        backend: str = "cpu_mlas",
+        params: HardwareRooflineParams | None = None,
+        bindings: DimBindings | None = None,
+        layout_copies: float = 0.0,
+    ) -> float:
+        """Estimate hardware latency (ms) using a calibrated backend roofline."""
+        active = params if params is not None else get_backend_roofline_params(backend)
+        stats = self.evaluate_graph(gm, bindings=bindings)
+        return active.estimate_latency_ms(
+            stats.estimated_flops,
+            stats.estimated_mem_bytes,
+            op_launches=float(stats.num_call_ops),
+            layout_copies=layout_copies,
+        )
+
+
+@dataclass(frozen=True)
+class HardwareRooflineParams:
+    """Calibrated hardware roofline and launch-overhead parameters for a backend."""
+
+    backend: str
+    peak_gflops: float
+    mem_bandwidth_gbps: float
+    launch_overhead_ms: float
+    layout_copy_penalty_ms: float
+
+    def __post_init__(self) -> None:
+        if self.peak_gflops <= 0.0:
+            raise ValueError(f"peak_gflops must be > 0, got {self.peak_gflops}")
+        if self.mem_bandwidth_gbps <= 0.0:
+            raise ValueError(
+                f"mem_bandwidth_gbps must be > 0, got {self.mem_bandwidth_gbps}"
+            )
+        if self.launch_overhead_ms < 0.0:
+            raise ValueError(
+                f"launch_overhead_ms must be >= 0, got {self.launch_overhead_ms}"
+            )
+        if self.layout_copy_penalty_ms < 0.0:
+            raise ValueError(
+                f"layout_copy_penalty_ms must be >= 0, got {self.layout_copy_penalty_ms}"
+            )
+
+    @property
+    def ridge_flops_per_byte(self) -> float:
+        """Arithmetic intensity ridge point (FLOPs/byte)."""
+        return self.peak_gflops / self.mem_bandwidth_gbps
+
+    def estimate_latency_ms(
+        self,
+        flops: float,
+        mem_bytes: float,
+        *,
+        op_launches: float = 1.0,
+        layout_copies: float = 0.0,
+    ) -> float:
+        """Estimate latency in milliseconds from work units and launch counts."""
+        compute_ms = max(0.0, float(flops)) / (self.peak_gflops * 1e6)
+        mem_ms = max(0.0, float(mem_bytes)) / (self.mem_bandwidth_gbps * 1e6)
+        launches = max(0.0, float(op_launches))
+        copies = max(0.0, float(layout_copies))
+        return (
+            max(compute_ms, mem_ms)
+            + launches * self.launch_overhead_ms
+            + copies * self.layout_copy_penalty_ms
+        )
+
+
+#: Hardware roofline presets calibrated from MKT-1834 CPU MLAS, T4 CUDA, and TPU v5e1 sweeps.
+BACKEND_ROOFLINE_PRESETS: dict[str, HardwareRooflineParams] = {
+    "cpu_mlas": HardwareRooflineParams(
+        backend="cpu_mlas",
+        peak_gflops=120.0,
+        mem_bandwidth_gbps=45.0,
+        launch_overhead_ms=0.004,
+        layout_copy_penalty_ms=0.015,
+    ),
+    "cpu_openvino": HardwareRooflineParams(
+        backend="cpu_openvino",
+        peak_gflops=140.0,
+        mem_bandwidth_gbps=45.0,
+        launch_overhead_ms=0.003,
+        layout_copy_penalty_ms=0.012,
+    ),
+    "gpu_cuda": HardwareRooflineParams(
+        backend="gpu_cuda",
+        peak_gflops=4000.0,
+        mem_bandwidth_gbps=240.0,
+        launch_overhead_ms=0.018,
+        layout_copy_penalty_ms=0.030,
+    ),
+    "gpu_trt": HardwareRooflineParams(
+        backend="gpu_trt",
+        peak_gflops=6000.0,
+        mem_bandwidth_gbps=280.0,
+        launch_overhead_ms=0.008,
+        layout_copy_penalty_ms=0.020,
+    ),
+    "tpu_xla": HardwareRooflineParams(
+        backend="tpu_xla",
+        peak_gflops=45000.0,
+        mem_bandwidth_gbps=600.0,
+        launch_overhead_ms=0.025,
+        layout_copy_penalty_ms=0.040,
+    ),
+}
+
+
+def get_backend_roofline_params(backend: str) -> HardwareRooflineParams:
+    """Return calibrated :class:`HardwareRooflineParams` for ``backend``."""
+    if backend not in BACKEND_ROOFLINE_PRESETS:
+        raise ValueError(
+            f"Unknown backend {backend!r}; expected one of "
+            f"{tuple(BACKEND_ROOFLINE_PRESETS.keys())}"
+        )
+    return BACKEND_ROOFLINE_PRESETS[backend]
+
+
+def calibrate_cost_model_from_proof(
+    proof_payload: Mapping[str, Any],
+    *,
+    backend: str | None = None,
+    base_params: HardwareRooflineParams | None = None,
+    l2_reg: float = 1e-2,
+) -> dict[str, Any]:
+    """Calibrate roofline launch overhead and an :class:`OnlineCostSurrogate` from a proof payload."""
+    from markat.benchmark.profiler_attribution import CostVec as AttrCostVec
+    from markat.benchmark.profiler_attribution import OnlineCostSurrogate
+
+    results = proof_payload.get("results")
+    if not isinstance(results, list) or not results:
+        raise ValueError("proof_payload must contain a non-empty 'results' list")
+
+    filtered = (
+        [r for r in results if isinstance(r, Mapping) and r.get("backend") == backend]
+        if backend is not None
+        else [r for r in results if isinstance(r, Mapping)]
+    )
+    if not filtered:
+        raise ValueError(f"No matching results found for backend={backend!r}")
+
+    target_backend = backend or str(filtered[0].get("backend", "cpu_mlas"))
+    params = (
+        base_params
+        if base_params is not None
+        else get_backend_roofline_params(target_backend)
+    )
+
+    surrogate = OnlineCostSurrogate(l2_reg=l2_reg)
+    features: list[AttrCostVec] = []
+    residuals: list[float] = []
+    speedups: list[float] = []
+    ratios: list[float] = []
+
+    for row in filtered:
+        base_p50 = float(row["baseline"]["p50_ms"])
+        res_p50 = float(row["resolved"]["p50_ms"])
+        speedup = float(row["vs_baseline"]["speedup"])
+        speedups.append(speedup)
+        if base_p50 > 0.0:
+            ratios.append(res_p50 / base_p50)
+        features.append(
+            AttrCostVec(
+                compute=base_p50,
+                memory_bytes=0.0,
+                latency_ms=res_p50,
+                launch_overhead=1.0,
+                fusion_penalty=0.0,
+            )
+        )
+        residuals.append(res_p50 - base_p50)
+
+    weights = surrogate.update(features, residuals)
+    mean_ratio = sum(ratios) / len(ratios) if ratios else 1.0
+    calibrated_launch_ms = max(0.0, params.launch_overhead_ms * mean_ratio)
+    calibrated = HardwareRooflineParams(
+        backend=params.backend,
+        peak_gflops=params.peak_gflops,
+        mem_bandwidth_gbps=params.mem_bandwidth_gbps,
+        launch_overhead_ms=calibrated_launch_ms,
+        layout_copy_penalty_ms=params.layout_copy_penalty_ms,
+    )
+    return {
+        "backend": target_backend,
+        "sample_count": len(filtered),
+        "mean_speedup_vs_baseline": sum(speedups) / len(speedups),
+        "calibrated_params": calibrated,
+        "surrogate_weights": [float(w) for w in weights],
+    }

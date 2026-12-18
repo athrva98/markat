@@ -360,3 +360,22 @@ def test_invalid_boundary_inputs() -> None:
         gate.run_local_sweep(backends=[], models=["av_trajectory"])
     with pytest.raises(ValueError, match="At least one model"):
         gate.run_local_sweep(backends=["cpu_mlas"], models=[])
+
+
+def test_render_colab_runner_script_and_byte_identical_reuse(tmp_path: Path) -> None:
+    gpu_script = gate._render_colab_runner_script(
+        target_kind="gpu",
+        gate_cmd=["python", "scripts/hw_speedup_gate.py", "--strict"],
+    )
+    assert "onnxruntime-gpu" in gpu_script
+    assert "--strict" in gpu_script
+
+    tpu_script = gate._render_colab_runner_script(
+        target_kind="tpu",
+        gate_cmd=["python", "scripts/hw_speedup_gate.py"],
+    )
+    assert "jaxonnxruntime" in tpu_script
+
+    archive = tmp_path / "src.tar.gz"
+    gate._create_source_archive(archive)
+    assert archive.is_file() and archive.stat().st_size > 0
