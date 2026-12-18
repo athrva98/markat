@@ -115,6 +115,11 @@ def idiom_structured_rule_names(backend: Any = None) -> list[str]:
     return list(_require_rs_module(backend).RustEGraph.idiom_structured_rule_names())
 
 
+def multistream_zipper_rule_names(backend: Any = None) -> list[str]:
+    """Names of the opt-in Tier-2 multi-stream zipper batching rules (MKT-1806)."""
+    return list(_require_rs_module(backend).RustEGraph.multistream_zipper_rule_names())
+
+
 def classify_rule_tier(name: str, backend: Any = None) -> str:
     """Return ``'tier1'`` or ``'tier2'`` for a rule name via Rust (MKT-1802)."""
     if not isinstance(name, str):
@@ -1010,6 +1015,7 @@ __all__ = [
     "rust_extension_available",
     "affine_fold_rule_names",
     "idiom_structured_rule_names",
+    "multistream_zipper_rule_names",
     "sdpa_head_rule_names",
     "standard_rule_names",
     "tier1_rule_names",

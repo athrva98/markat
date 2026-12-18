@@ -75,8 +75,8 @@ mod python_api {
     use crate::extract_dag::{Island, NodeSpec};
     use crate::rules::{
         pattern_for, rule_tier, tier1_rule_names, tier2_rule_names, AFFINE_FOLD_RULE_NAMES,
-        HORIZONTAL_FUSION_RULE_NAMES, IDIOM_STRUCTURED_RULE_NAMES, RULE_NAMES,
-        SDPA_HEAD_RULE_NAMES,
+        HORIZONTAL_FUSION_RULE_NAMES, IDIOM_STRUCTURED_RULE_NAMES, MULTISTREAM_ZIPPER_RULE_NAMES,
+        RULE_NAMES, SDPA_HEAD_RULE_NAMES,
     };
     use crate::saturation::{saturate, saturate_step, saturate_stratified};
 
@@ -612,6 +612,15 @@ mod python_api {
         #[staticmethod]
         fn idiom_structured_rule_names() -> Vec<String> {
             IDIOM_STRUCTURED_RULE_NAMES
+                .iter()
+                .map(|name| (*name).to_string())
+                .collect()
+        }
+
+        /// Names of the opt-in Tier-2 multi-stream zipper batching rules (MKT-1806).
+        #[staticmethod]
+        fn multistream_zipper_rule_names() -> Vec<String> {
+            MULTISTREAM_ZIPPER_RULE_NAMES
                 .iter()
                 .map(|name| (*name).to_string())
                 .collect()

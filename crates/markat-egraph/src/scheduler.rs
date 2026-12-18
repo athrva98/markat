@@ -178,7 +178,17 @@ pub fn classify_rule(name: &str) -> RuleClass {
         | "linear_to_svd"
         | "svd_to_linear"
         | "linear_block_diag_to_block_linear"
-        | "block_linear_to_linear_block_diag" => RuleClass::Bridge,
+        | "block_linear_to_linear_block_diag"
+        | "multistream_zipper_linear_batch"
+        | "multistream_zipper_linear_bias_batch"
+        | "multistream_zipper_conv1d_batch"
+        | "multistream_zipper_conv1d_bias_batch"
+        | "multistream_zipper_conv2d_batch"
+        | "multistream_zipper_conv2d_bias_batch"
+        | "multistream_zipper_layer_norm_batch"
+        | "multistream_zipper_rms_norm_batch"
+        | "multistream_zipper_whole_block_batch"
+        | "multistream_zipper_unbatch" => RuleClass::Bridge,
         _ => match name.strip_prefix("layout_canonical_") {
             Some(op) if LAYOUT_CANONICAL_OPS.contains(&op) => RuleClass::Shrinking,
             _ => RuleClass::Bridge,
@@ -346,7 +356,9 @@ impl SchedulerState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rules::{AFFINE_FOLD_RULE_NAMES, RULE_NAMES, SDPA_HEAD_RULE_NAMES};
+    use crate::rules::{
+        AFFINE_FOLD_RULE_NAMES, MULTISTREAM_ZIPPER_RULE_NAMES, RULE_NAMES, SDPA_HEAD_RULE_NAMES,
+    };
 
     #[test]
     fn rule_tier_classifies_all_standard_and_sdpa_rules() {
@@ -370,6 +382,9 @@ mod tests {
             assert_eq!(classify_rule_tier(name), RuleTier::Tier2);
         }
         for name in AFFINE_FOLD_RULE_NAMES {
+            assert_eq!(classify_rule_tier(name), RuleTier::Tier2);
+        }
+        for name in MULTISTREAM_ZIPPER_RULE_NAMES {
             assert_eq!(classify_rule_tier(name), RuleTier::Tier2);
         }
         assert_eq!(classify_rule_tier("unknown_rule"), RuleTier::Tier2);

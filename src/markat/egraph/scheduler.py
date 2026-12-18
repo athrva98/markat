@@ -178,6 +178,16 @@ _BRIDGE_RULES = frozenset(
         "svd_to_linear",
         "linear_block_diag_to_block_linear",
         "block_linear_to_linear_block_diag",
+        "multistream_zipper_linear_batch",
+        "multistream_zipper_linear_bias_batch",
+        "multistream_zipper_conv1d_batch",
+        "multistream_zipper_conv1d_bias_batch",
+        "multistream_zipper_conv2d_batch",
+        "multistream_zipper_conv2d_bias_batch",
+        "multistream_zipper_layer_norm_batch",
+        "multistream_zipper_rms_norm_batch",
+        "multistream_zipper_whole_block_batch",
+        "multistream_zipper_unbatch",
     }
 )
 
