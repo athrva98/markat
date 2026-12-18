@@ -178,6 +178,22 @@ def test_simplifier_skips_redundant_propagate_metadata(monkeypatch: pytest.Monke
         assert calls["simplifier"] == 1
         assert calls["pass_runner"] == 0
 
+    # When skip_entry_metadata=True and a rewrite IS accepted, exit propagate_metadata still runs.
+    calls["pass_runner"] = 0
+    block = _TwoLinearBlock(dim=8).eval()
+    bx = torch.randn(1, 8)
+    bgm = ingest_model(block, (bx,))
+    propagate_metadata(bgm, (bx,))
+    events = pass_runner_mod.run_egraph_simplification(
+        bgm,
+        config=AlgebraicConfig(enable_egraph=True),
+        hardware=SimplificationConfig().hardware,
+        example_inputs=(bx,),
+        skip_entry_metadata=True,
+    )
+    assert events
+    assert calls["pass_runner"] == 1
+
 
 def test_export_ponnx_skips_ingest_and_lift_on_group_cache_hit(
     monkeypatch: pytest.MonkeyPatch,

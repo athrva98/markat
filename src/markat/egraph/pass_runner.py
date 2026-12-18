@@ -6290,8 +6290,7 @@ def run_egraph_simplification(
     _erase_dead_impure_whole_block_nodes(gm)
     gm.graph.lint()
     gm.recompile()
-    if not skip_entry_metadata:
-        propagate_metadata(gm, example_inputs, dynamic_shapes=dynamic_shapes)
+    propagate_metadata(gm, example_inputs, dynamic_shapes=dynamic_shapes)
     if accepted_events:
         # Per-island ``nodes_after`` counts above are measured right after
         # that island's splice, before the shared fold/resynthesis steps.
