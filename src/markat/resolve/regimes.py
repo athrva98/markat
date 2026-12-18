@@ -23,7 +23,7 @@ import onnx
 from onnx import ModelProto, TensorProto
 from onnx.external_data_helper import load_external_data_for_model
 
-from markat.benchmark.oracle import OrtEpOracle, RuntimeOracle
+from markat.benchmark.oracle import RuntimeOracle, create_oracle
 from markat.ponnx.schema import validate_ponnx
 from markat.resolve.screener import screen_choice_groups
 from markat.resolve.stage2 import resolve_whole_graph
@@ -486,7 +486,7 @@ def resolve_regimes(
     active_oracle: RuntimeOracle = (
         oracle
         if oracle is not None
-        else OrtEpOracle(providers=[backend], warmup_cv_threshold=0.1)
+        else create_oracle(backend, warmup_cv_threshold=0.1, alpha=alpha)
     )
 
     artifacts: list[RegimeArtifact] = []

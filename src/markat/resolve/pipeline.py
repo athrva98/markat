@@ -15,7 +15,7 @@ import onnx
 from onnx import ModelProto, TensorProto
 from onnx.external_data_helper import load_external_data_for_model
 
-from markat.benchmark.oracle import OrtEpOracle, RuntimeOracle
+from markat.benchmark.oracle import OrtEpOracle, RuntimeOracle, create_oracle
 from markat.ponnx.materializer import (
     MaterializationReport,
     PonnXLockfile,
@@ -140,7 +140,7 @@ def resolve_ponnx(
     raw_oracle: RuntimeOracle = (
         oracle
         if oracle is not None
-        else OrtEpOracle(providers=[canonical_ep], warmup_cv_threshold=0.1)
+        else create_oracle(backend, warmup_cv_threshold=0.1, alpha=alpha)
     )
     cached_oracle = (
         raw_oracle
