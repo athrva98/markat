@@ -681,3 +681,72 @@ def test_cli_resolve_default_output_and_replay_in_memory(
     with pytest.raises(ValueError, match="unsupported ONNX elem_type"):
         synthesize_ponnx_input_feed(bad_m)
 
+
+def test_cache_symbolic_dims_jaccard_tie_and_edge_branches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import torch
+
+    # Symbolic dimension normalization & invalid entry sequence
+    sym_key = TimingCacheKey(
+        subgraph_hash="sym1",
+        input_shapes={"x": ("batch", 4)},
+        ep_name="CPUExecutionProvider",
+        ep_version="1.20.0",
+        device_fingerprint="fp_sym",
+    )
+    assert sym_key.to_dict()["input_shapes"] == [["x", ["batch", 4]]]
+    bad_shapes: Any = ["not_a_pair"]
+    with pytest.raises(ValueError, match="Invalid input_shapes entry"):
+        TimingCacheKey("h", bad_shapes, "CPU", "1.0", "fp")
+
+    # canonical_model_hash from Path on disk
+    m = helper.make_model(
+        _cand_graph(["Relu"], "disk"),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 17)],
+    )
+    m_path = tmp_path / "disk_model.onnx"
+    onnx.save(m, str(m_path))
+    assert canonical_model_hash(m_path) == canonical_model_hash(m)
+
+    # extract_input_shapes fallback for Python list/sequence values
+    assert extract_input_shapes(None, {"x": [[1.0, 2.0]]}) == (("x", (1, 2), "float64"),)
+
+    # HardwareFingerprint.detect with CUDA available and explicit device_name
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda idx: "MockGPU-0")
+    fp_cuda = HardwareFingerprint.detect(ep_name="cuda")
+    assert fp_cuda.device_name == "MockGPU-0"
+
+    fp_custom = HardwareFingerprint.detect(ep_name="cpu", device_name="custom_cpu")
+    assert fp_custom.device_name == "custom_cpu"
+
+    # In-memory TimingCache.clear()
+    mem_cache = TimingCache()
+    mem_cache.put(sym_key, compute_latency_stats([1.0, 1.0]))
+    assert mem_cache.size() == 1
+    mem_cache.clear()
+    assert mem_cache.size() == 0
+
+    # Empty candidate op_signature + Jaccard tie averaging
+    cache = TimingCache(tmp_path / "tie_cache")
+    cache.put(
+        TimingCacheKey("h1", {"x": (1, 4)}, fp_custom.ep_name, fp_custom.ep_version, fp_custom.fingerprint_id()),
+        compute_latency_stats([2.0, 2.0]),
+        op_signature=("Relu", "Sigmoid"),
+    )
+    cache.put(
+        TimingCacheKey("h2", {"x": (1, 4)}, fp_custom.ep_name, fp_custom.ep_version, fp_custom.fingerprint_id()),
+        compute_latency_stats([6.0, 6.0]),
+        op_signature=("Relu", "Softmax"),
+    )
+    tie_model = _make_ponnx_model(
+        group_id="grp_tie",
+        site_id="site_tie",
+        candidate_ops=[["Relu", "Identity"], []],
+    )
+    priors = cache.warm_start_priors(tie_model, fp_custom)
+    assert priors.predicted_latency_ms["grp_tie"][0] == pytest.approx(4.0)
+    assert priors.predicted_latency_ms["grp_tie"][1] == float("inf")
+
