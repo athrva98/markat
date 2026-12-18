@@ -659,6 +659,10 @@ _PURE_EXPRESSION_NODE_NAMES = frozenset(
         "atan",
         "atan2",
         "bfloat16",
+        "bitwise_and",
+        "bitwise_not",
+        "bitwise_or",
+        "bitwise_xor",
         "bmm",
         "bool",
         "broadcast_to",
@@ -677,6 +681,8 @@ _PURE_EXPRESSION_NODE_NAMES = frozenset(
         "contiguous",
         "cos",
         "cosh",
+        "cumprod",
+        "cumsum",
         "detach",
         "diagonal",
         "div",
@@ -714,6 +720,7 @@ _PURE_EXPRESSION_NODE_NAMES = frozenset(
         "isnan",
         "le",
         "leaky_relu",
+        "lift_fresh_copy",
         "linspace",
         "linear",
         "log",
@@ -744,6 +751,9 @@ _PURE_EXPRESSION_NODE_NAMES = frozenset(
         "narrow",
         "ne",
         "neg",
+        "new_full",
+        "new_ones",
+        "new_zeros",
         "ones",
         "ones_like",
         "permute",
@@ -788,8 +798,11 @@ _PURE_EXPRESSION_NODE_NAMES = frozenset(
         "tile",
         "to",
         "transpose",
+        "tril",
+        "triu",
         "truediv",
         "type",
+        "type_as",
         "unbind",
         "unflatten",
         "unfold",
@@ -1097,7 +1110,10 @@ def _expression_target_key(target: Any) -> tuple[str, str, str, str]:
 
 
 def _expression_structural_key(
-    scene_gm: fx.GraphModule, root: fx.Node
+    scene_gm: fx.GraphModule,
+    root: fx.Node,
+    *,
+    key_buffers_by_value: bool = False,
 ) -> tuple[Any, ...] | None:
     """Recursive structural key of a producer tree, or ``None`` if ineligible.
 
@@ -1106,13 +1122,14 @@ def _expression_structural_key(
     value -- floats with sign bit so ``-0.0``/``+0.0`` stay apart), and every
     leaf matches by identity: placeholders by node object (the same scene
     placeholder node, never merely the same shape), ``get_attr`` reads by
-    target *name* (distinct equal-valued buffers under different names are
-    not structurally identical -- MKT-1322 byte dedupe owns those). Any
-    ``call_module`` node, any op outside ``_PURE_EXPRESSION_NODE_NAMES``, any
-    mutating/``out=`` node, a module-valued ``get_attr``, an unmaterializable
-    tensor argument, or an over-large tree disqualifies the whole tree.
-    Keys are computed in graph (topological) order over the collected tree,
-    so shared subtrees are keyed once and no recursion depth is consumed.
+    target *name* (or by ``_constant_tensor_key`` when
+    ``key_buffers_by_value=True`` for unmutated static buffers across
+    per-layer submodules). Any ``call_module`` node, any op outside
+    ``_PURE_EXPRESSION_NODE_NAMES``, any mutating/``out=`` node, a
+    module-valued ``get_attr``, an unmaterializable tensor argument, or an
+    over-large tree disqualifies the whole tree. Keys are computed in graph
+    (topological) order over the collected tree, so shared subtrees are keyed
+    once and no recursion depth is consumed.
     """
     tree = _producer_tree_nodes(root)
     if len(tree) > 256:
@@ -1180,6 +1197,11 @@ def _expression_structural_key(
                     return None
                 if isinstance(resolved, nn.Module) or callable(resolved):
                     return None
+                if key_buffers_by_value and isinstance(resolved, torch.Tensor):
+                    tensor_key = _constant_tensor_key(resolved)
+                    if tensor_key is not None:
+                        keys[node] = ("get_attr_value", tensor_key)
+                        continue
                 keys[node] = ("get_attr", str(node.target))
             elif node.op in ("call_function", "call_method"):
                 name = _node_target_name(node.target)
@@ -1539,9 +1561,11 @@ def _dedupe_identical_expression_cuts(
     (``_scene_tainted_nodes``). As defense in depth the materialized example
     tensors must also agree byte for byte (``_constant_tensor_key``), so a
     whitelist mistake that already diverges on the example cannot merge.
-    Distinct equal-valued buffers under different names never merge here
-    (``get_attr`` keys by name); input-independent duplicates remain
-    MKT-1322's byte criterion, applied first. Returns the kept cache
+    Distinct equal-valued static buffers under different names (e.g.
+    per-layer RoPE ``inv_freq`` or folded mask constants) merge here via
+    ``key_buffers_by_value=True`` when untainted in the scene graph;
+    input-independent duplicates remain MKT-1322's byte criterion, applied
+    first. Returns the kept cache
     indices (relative to ``cache_tensors``) and the recorded rewrite, or
     all indices and ``None`` for a no-op.
     """
@@ -1580,7 +1604,9 @@ def _dedupe_identical_expression_cuts(
             and not tensor.is_quantized
             and not tensor.is_meta
         ):
-            structural_key = _expression_structural_key(scene_gm, producer)
+            structural_key = _expression_structural_key(
+                scene_gm, producer, key_buffers_by_value=True
+            )
             tensor_key = _constant_tensor_key(tensor)
             if (
                 structural_key is not None
