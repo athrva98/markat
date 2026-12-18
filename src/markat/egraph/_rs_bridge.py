@@ -120,6 +120,11 @@ def multistream_zipper_rule_names(backend: Any = None) -> list[str]:
     return list(_require_rs_module(backend).RustEGraph.multistream_zipper_rule_names())
 
 
+def unified_ported_rule_names(backend: Any = None) -> list[str]:
+    """Names of the ported external pass rules for unified e-graph mode (MKT-1826)."""
+    return list(_require_rs_module(backend).RustEGraph.unified_ported_rule_names())
+
+
 def classify_rule_tier(name: str, backend: Any = None) -> str:
     """Return ``'tier1'`` or ``'tier2'`` for a rule name via Rust (MKT-1802)."""
     if not isinstance(name, str):
@@ -1016,6 +1021,7 @@ __all__ = [
     "affine_fold_rule_names",
     "idiom_structured_rule_names",
     "multistream_zipper_rule_names",
+    "unified_ported_rule_names",
     "sdpa_head_rule_names",
     "standard_rule_names",
     "tier1_rule_names",

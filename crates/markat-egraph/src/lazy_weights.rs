@@ -255,7 +255,7 @@ fn propagate_w_bias_shift(child_metas: &[Option<&ClassMeta>], out: &mut ClassMet
     }
 }
 
-fn propagate_w_fold_bn(child_metas: &[Option<&ClassMeta>], out: &mut ClassMeta) {
+fn propagate_w_fold_bn(node: &ENode, child_metas: &[Option<&ClassMeta>], out: &mut ClassMeta) {
     if child_metas.len() != 3 {
         set_conflict(
             out,
@@ -277,8 +277,16 @@ fn propagate_w_fold_bn(child_metas: &[Option<&ClassMeta>], out: &mut ClassMeta) 
         );
         return;
     }
+    let channel_axis = node.attrs.get(1).and_then(|a| a.as_int()).unwrap_or(0) as usize;
+    if channel_axis >= w_shape.len() {
+        set_conflict(
+            out,
+            "shape conflict: w_fold_bn channel_axis out of range".to_string(),
+        );
+        return;
+    }
     out.shape = Some(w_shape.clone());
-    let out_c = &w_shape[0];
+    let out_c = &w_shape[channel_axis];
     for (name, param_meta) in [("gamma", child_metas[1]), ("var", child_metas[2])] {
         if let Some(p_shape) = param_meta.and_then(|m| m.shape.as_ref()) {
             let ok = p_shape.is_empty()
@@ -538,7 +546,7 @@ pub fn propagate_weight_meta(
         "w_cat" => propagate_w_cat(node, child_metas, &mut out),
         "w_scale" => propagate_w_scale(child_metas, &mut out),
         "w_bias_shift" => propagate_w_bias_shift(child_metas, &mut out),
-        "w_fold_bn" => propagate_w_fold_bn(child_metas, &mut out),
+        "w_fold_bn" => propagate_w_fold_bn(node, child_metas, &mut out),
         "w_svd_u" | "w_svd_v" => propagate_w_svd(node, child_metas, &mut out),
         "w_block_diag" => propagate_w_block_diag(child_metas, &mut out),
         "w_reshape" => propagate_w_reshape(node, child_metas, &mut out),
@@ -965,6 +973,19 @@ mod tests {
             .conflict
             .as_deref()
             .is_some_and(|c| c.contains("gamma shape incompatible")));
+        let res = propagate_weight_meta(
+            &ENode::new(
+                "w_fold_bn",
+                vec![0, 1, 2],
+                vec![Attr::float(1e-5), Attr::Int(9)],
+            ),
+            &[Some(&w), Some(&unit), Some(&unit)],
+            None,
+        );
+        assert!(res
+            .conflict
+            .as_deref()
+            .is_some_and(|c| c.contains("channel_axis out of range")));
     }
 
     #[test]
