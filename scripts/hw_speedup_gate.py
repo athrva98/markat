@@ -876,9 +876,10 @@ def dispatch_colab(
         def _run_checked(cmd: Sequence[str], stage: str) -> subprocess.CompletedProcess[str]:
             proc = exec_cmd(cmd)
             if proc.returncode != 0:
+                detail = "\n".join(part for part in (proc.stdout, proc.stderr) if part)
                 raise RuntimeError(
                     f"Colab {stage} command failed (exit={proc.returncode}): "
-                    f"{' '.join(cmd)}\n{proc.stderr or proc.stdout}"
+                    f"{' '.join(cmd)}\n{detail}"
                 )
             return proc
 
