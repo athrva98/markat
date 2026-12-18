@@ -577,3 +577,116 @@ def test_cross_site_epilogue_merge_and_convexity_scc_collapse() -> None:
     assert len(csites) == 1
     assert len(csites[0].nodes) == 3
     _assert_convex_sites(cgm, csites)
+
+
+def test_choice_partitioner_edge_branches_and_canonical_op() -> None:
+    from markat.egraph.choice_partitioner import (
+        _UnionFind,
+        _group_attention,
+        _group_conv_norm_act,
+    )
+
+    # _UnionFind.union ignores nodes outside the universe (line 130)
+    g_uf = fx.Graph()
+    u1 = g_uf.placeholder("u1")
+    u2 = g_uf.placeholder("u2")
+    u_out = g_uf.placeholder("u_out")
+    uf = _UnionFind([u1, u2], {u1: 0, u2: 1})
+    uf.union(u1, u_out)
+    uf.union(u_out, u2)
+    assert uf.groups() == [[u1], [u2]]
+
+    # _canonical_op with missing call_module target (158->162) and call_method (164->178)
+    g_canon = fx.Graph()
+    cx = g_canon.placeholder("x")
+    cm = g_canon.call_module("missing_submod", args=(cx,))
+    cmeth = g_canon.call_method("contiguous", args=(cm,))
+    g_canon.output(cmeth)
+    assert _canonical_op(cm, {}) is None
+    assert _canonical_op(cx, {}) is None
+
+    # _group_conv_norm_act: claimed user (225), non-act after norm (230->229), non-act after conv (232->223)
+    g_cna = fx.Graph()
+    x_cna = g_cna.placeholder("x")
+    w_cna = g_cna.placeholder("w")
+    conv_claimed = g_cna.call_function(F.conv2d, args=(x_cna, w_cna))
+    claimed_relu = g_cna.call_function(torch.relu, args=(conv_claimed,))
+    conv_norm = g_cna.call_function(F.conv2d, args=(claimed_relu, w_cna))
+    bn = g_cna.call_function(F.batch_norm, args=(conv_norm, None, None, None, None))
+    neg_after_bn = g_cna.call_function(torch.neg, args=(bn,))
+    conv_neg = g_cna.call_function(F.conv2d, args=(neg_after_bn, w_cna))
+    neg_after_conv = g_cna.call_function(torch.neg, args=(conv_neg,))
+    g_cna.output(neg_after_conv)
+    unclaimed_cna = {conv_claimed, conv_norm, bn, neg_after_bn, conv_neg, neg_after_conv}
+    op_map_cna = {
+        conv_claimed: "conv2d",
+        claimed_relu: "relu",
+        conv_norm: "conv2d",
+        bn: "batch_norm",
+        neg_after_bn: "neg",
+        conv_neg: "conv2d",
+        neg_after_conv: "neg",
+    }
+    cna_nodes = [conv_claimed, conv_norm, bn, neg_after_bn, conv_neg, neg_after_conv]
+    uf_cna = _UnionFind(cna_nodes, {n: i for i, n in enumerate(cna_nodes)})
+    _group_conv_norm_act(uf_cna, unclaimed_cna, op_map_cna)
+    groups_cna = uf_cna.groups()
+    assert [conv_norm, bn] in groups_cna
+    assert [conv_neg] in groups_cna
+
+    # _group_attention: backward diamond (261) + non-bridge input (263->258)
+    # and forward diamond (280) + output boundary (286->285) + softmax->matmul->output (292->291)
+    g_attn = fx.Graph()
+    ax = g_attn.placeholder("x")
+    aw = g_attn.placeholder("w")
+    non_bridge = g_attn.call_function(torch.sin, args=(ax,))
+    shared_view = g_attn.call_method("reshape", args=(non_bridge, (1, 4)))
+    q_t = g_attn.call_method("transpose", args=(shared_view, 0, 1))
+    k_t = g_attn.call_method("transpose", args=(shared_view, 0, 1))
+    qk = g_attn.call_function(torch.matmul, args=(q_t, k_t))
+    sm = g_attn.call_function(F.softmax, args=(qk,), kwargs={"dim": -1})
+    b1 = g_attn.call_method("reshape", args=(sm, (1, 4)))
+    b2 = g_attn.call_method("reshape", args=(sm, (1, 4)))
+    fwd_merge = g_attn.call_method("transpose", args=(b1, 0, 1))
+    # Create a second path into fwd_merge via reshape/transpose diamond and an output-bound matmul
+    mm_out = g_attn.call_function(torch.matmul, args=(sm, aw))
+    g_attn.output((fwd_merge, b2, mm_out))
+    # Also test diamond in forward walk: sm -> b1 -> d1, sm -> b2 -> d1
+    unclaimed_attn = {non_bridge, shared_view, q_t, k_t, qk, sm, b1, b2, fwd_merge, mm_out}
+    op_map_attn = {
+        non_bridge: "sin",
+        shared_view: "reshape",
+        q_t: "transpose",
+        k_t: "transpose",
+        qk: "matmul",
+        sm: "softmax",
+        b1: "reshape",
+        b2: "reshape",
+        fwd_merge: "transpose",
+        mm_out: "matmul",
+    }
+    attn_nodes = [non_bridge, shared_view, q_t, k_t, qk, sm, b1, b2, fwd_merge, mm_out]
+    uf_attn = _UnionFind(attn_nodes, {n: i for i, n in enumerate(attn_nodes)})
+    _group_attention(uf_attn, unclaimed_attn, op_map_attn)
+    attn_groups = uf_attn.groups()
+    assert any(sm in grp and mm_out in grp and qk in grp for grp in attn_groups)
+    assert [non_bridge] in attn_groups
+
+    # _structural_choice_group_id with get_attr node not in boundary_inputs (line 576)
+    class _WithAttr(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.register_buffer("bias", torch.ones(4))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x + self.bias
+
+    g_attr = fx.Graph()
+    gx = g_attr.placeholder("x")
+    gb = g_attr.get_attr("bias")
+    ga = g_attr.call_function(torch.add, args=(gx, gb))
+    g_attr.output(ga)
+    gm_attr = fx.GraphModule(_WithAttr(), g_attr)
+    sites_attr = partition_choice_sites(gm_attr)
+    assert len(sites_attr) == 1
+    assert sites_attr[0].choice_group_id.startswith("cg_")

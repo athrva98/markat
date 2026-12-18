@@ -447,3 +447,81 @@ def test_cli_resolve_with_regimes_inline_and_file(
         monkeypatch.setattr(sys, "argv", bad_args)
         with pytest.raises(SystemExit):
             main()
+
+
+def test_regimes_external_data_partial_inputs_and_if_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from onnx import numpy_helper
+    from markat.resolve.regimes import _load_validated_ponnx, _specialize_model_for_regime
+
+    # 58: _load_validated_ponnx loads external data from base_dir
+    base_model = _make_dynamic_ponnx_model()
+    ext_tensor = numpy_helper.from_array(np.ones((2, 2), dtype=np.float32), name="ext_w")
+    base_model.graph.initializer.append(ext_tensor)
+    ext_dir = tmp_path / "ext_ponnx"
+    ext_dir.mkdir()
+    ponnx_file = ext_dir / "model.ponnx"
+    onnx.save_model(
+        base_model,
+        str(ponnx_file),
+        save_as_external_data=True,
+        all_tensors_to_one_file=True,
+        location="weights.bin",
+        size_threshold=0,
+    )
+    loaded = _load_validated_ponnx(ponnx_file, base_dir=ext_dir)
+    loaded_init = next(i for i in loaded.graph.initializer if i.name == "ext_w")
+    assert loaded_init.data_location != TensorProto.EXTERNAL
+
+    # 433-437: _specialize_model_for_regime falls back to graph dims for unmentioned inputs
+    x_vi = helper.make_tensor_value_info("x", TensorProto.FLOAT, ["b", 4])
+    aux_vi = helper.make_tensor_value_info("aux", TensorProto.FLOAT, [2, "d"])
+    y_vi = helper.make_tensor_value_info("y", TensorProto.FLOAT, ["b", 4])
+    c0 = _cand_graph(["Relu"], "r0")
+    site = make_choice_site_node("s0", "g0", [c0, c0], [{}, {}], ["x"], ["y"])
+    two_in_model = helper.make_model(
+        helper.make_graph([site], "two_in", [x_vi, aux_vi], [y_vi]),
+        ir_version=10,
+        opset_imports=[
+            helper.make_opsetid("", 17),
+            helper.make_opsetid(PONNX_DOMAIN, PONNX_OPSET_VERSION),
+        ],
+    )
+    regime = RegimeSpec(name="r1", input_shapes={"x": (3, 4)})
+    _, feed = _specialize_model_for_regime(two_in_model, regime)
+    assert feed["x"].shape == (3, 4)
+    assert feed["aux"].shape == (2, 1)
+
+    # 471: invalid budget raises ValueError
+    with pytest.raises(ValueError, match="budget must be an integer >= 1"):
+        resolve_regimes(base_model, [regime], _ShapeAwareOracle(), output_dir=tmp_path / "b0", budget=0)
+    with pytest.raises(ValueError, match="budget must be an integer >= 1"):
+        resolve_regimes(base_model, [regime], _ShapeAwareOracle(), output_dir=tmp_path / "bt", budget=True)
+
+    # 522: RuntimeError if winning_model unexpectedly contains an If node
+    if_out = helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])
+    then_g = helper.make_graph([], "then_g", [], [if_out])
+    else_g = helper.make_graph([], "else_g", [], [if_out])
+    if_node = helper.make_node("If", ["cond"], ["y"], then_branch=then_g, else_branch=else_g)
+    if_model = helper.make_model(
+        helper.make_graph([if_node], "if_g", [helper.make_tensor_value_info("cond", TensorProto.BOOL, [1])], [if_out]),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 17)],
+    )
+
+    class _FakeStage2:
+        winning_model = if_model
+
+    monkeypatch.setattr(
+        "markat.resolve.regimes.resolve_whole_graph",
+        lambda *args, **kwargs: _FakeStage2(),
+    )
+    with pytest.raises(RuntimeError, match="unexpectedly contains ONNX If ops"):
+        resolve_regimes(
+            _make_dynamic_ponnx_model(),
+            [RegimeSpec(name="s", input_shapes={"model_in": (1, 4)})],
+            _ShapeAwareOracle(),
+            output_dir=tmp_path / "if_err",
+            budget=1,
+        )
