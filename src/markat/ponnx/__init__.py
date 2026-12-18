@@ -1,8 +1,15 @@
 # Copyright 2026 Athrva Pandhare
 # SPDX-License-Identifier: Apache-2.0
 
-"""The ``.ponnx`` polymorphic choice-graph format, schema, and validator."""
+"""The ``.ponnx`` polymorphic choice-graph format, schema, validator, and materializer."""
 
+from markat.ponnx.materializer import (
+    MaterializationReport,
+    PonnXLockfile,
+    materialize_onnx,
+    read_lockfile,
+    write_lockfile,
+)
 from markat.ponnx.schema import (
     CHOICE_SITE_OP,
     PONNX_DOMAIN,
@@ -24,10 +31,12 @@ from markat.ponnx.schema import (
 
 __all__ = [
     "CHOICE_SITE_OP",
+    "MaterializationReport",
     "PONNX_DOMAIN",
     "PONNX_OPSET_VERSION",
     "PONNX_VERSION",
     "PONNX_VERSION_PROP",
+    "PonnXLockfile",
     "PonnXValidationError",
     "ValidationIssue",
     "ValidationReport",
@@ -37,6 +46,9 @@ __all__ = [
     "WeightRecipeTable",
     "attach_weight_recipes",
     "make_choice_site_node",
+    "materialize_onnx",
+    "read_lockfile",
     "read_weight_recipes",
     "validate_ponnx",
+    "write_lockfile",
 ]
