@@ -1,0 +1,1 @@
+- **Coverage baseline restoration:** Restored `coverage_baseline.json` `python_branch_coverage` to `98.3` before merging `develop_polymorphic_onnx` into `main` (PR #641 measured `python=98.40%`, `rust_lines=96.39%`, `rust_regions=95.29%`, `MKT-1824`).
