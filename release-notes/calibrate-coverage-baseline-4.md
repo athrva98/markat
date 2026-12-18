@@ -1,0 +1,1 @@
+- **Coverage baseline calibration:** Updated `coverage_baseline.json` `python_branch_coverage` to `97.75` matching the measured `develop_polymorphic_onnx` CI baseline (`97.75%` from PR #634 `test (ubuntu-latest, Python 3.12)` CI run `50207975314`, `MKT-1804`).
