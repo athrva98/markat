@@ -714,6 +714,31 @@ fn price_one_inner(
             Some((ctx.const_op_cost + penalty).max(0.0)),
         ));
     }
+    if matches!(
+        node.op.as_str(),
+        "decomposed_rms"
+            | "decomposed_attn"
+            | "decomposed_rope"
+            | "sinusoidal_pe_loop"
+            | "block_sparse_attn"
+            | "block_diag_linear"
+            | "whole_block"
+            | "unbind"
+    ) {
+        return Ok((
+            CostVec::new(
+                f64::INFINITY,
+                f64::INFINITY,
+                f64::INFINITY,
+                f64::INFINITY,
+                f64::INFINITY,
+            ),
+            Some(f64::INFINITY),
+        ));
+    }
+    if crate::lazy_weights::is_symbolic_weight_op(&node.op) {
+        return Ok((CostVec::zero(), Some(0.0)));
+    }
     if !arg_classes.is_empty() && arg_classes.iter().all(|class| class.is_const) {
         return Ok((CostVec::zero(), Some(ctx.const_op_cost)));
     }
@@ -2134,5 +2159,11 @@ mod tests {
         let bad_got = price_nodes(&[bad_w, bad_x], &classes, &context).unwrap();
         assert!((bad_got[0] - context.op_tiebreak).abs() < 1e-12);
         assert!((bad_got[1] - context.op_tiebreak).abs() < 1e-12);
+
+        let w_scale = node("w_scale", &[1, 2], vec![]);
+        let dec = node("decomposed_rms", &[0, 2], vec![]);
+        let sp_got = price_nodes(&[w_scale, dec], &classes, &context).unwrap();
+        assert_eq!(sp_got[0], 0.0);
+        assert!(sp_got[1].is_infinite());
     }
 }

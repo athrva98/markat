@@ -76,7 +76,7 @@ mod python_api {
     use crate::rules::{
         pattern_for, rule_tier, tier1_rule_names, tier2_rule_names, AFFINE_FOLD_RULE_NAMES,
         HORIZONTAL_FUSION_RULE_NAMES, IDIOM_STRUCTURED_RULE_NAMES, MULTISTREAM_ZIPPER_RULE_NAMES,
-        RULE_NAMES, SDPA_HEAD_RULE_NAMES,
+        RULE_NAMES, SDPA_HEAD_RULE_NAMES, UNIFIED_PORTED_RULE_NAMES,
     };
     use crate::saturation::{saturate, saturate_step, saturate_stratified};
 
@@ -621,6 +621,15 @@ mod python_api {
         #[staticmethod]
         fn multistream_zipper_rule_names() -> Vec<String> {
             MULTISTREAM_ZIPPER_RULE_NAMES
+                .iter()
+                .map(|name| (*name).to_string())
+                .collect()
+        }
+
+        /// Names of the ported external pass rules for unified e-graph mode (MKT-1826).
+        #[staticmethod]
+        fn unified_ported_rule_names() -> Vec<String> {
+            UNIFIED_PORTED_RULE_NAMES
                 .iter()
                 .map(|name| (*name).to_string())
                 .collect()
