@@ -1019,8 +1019,8 @@ def _build_recipe(
         stays alive, so ``id`` is a sound identity key for signatures."""
         if isinstance(ref, _LeafRef):
             return ("leaf", ref.kind, id(ref.entity))
-        # Signature operands are spelling-validated tensor nodes, which
-        # encode only to leaves or steps -- never to a scalar reference.
+        if isinstance(ref, _ScalarRef):
+            return ("scalar", repr(ref.value))
         return ("op", ref.index)
 
     def _whole_block_signature(value: fx.Node) -> Any:

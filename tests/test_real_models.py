@@ -62,7 +62,6 @@ def _golden_config() -> SimplificationConfig:
     keep the goldens fast and deterministic.
     """
     return SimplificationConfig(
-        unified_egraph_mode=False,
         quantization=QuantizationConfig(enabled=False),
         structural=StructuralConfig(
             enabled=True,

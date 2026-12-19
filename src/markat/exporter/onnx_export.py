@@ -1698,6 +1698,25 @@ def export_onnx(
     )
     assert onnx_prog is not None
     proto = onnx_prog.model_proto
+    if not use_plugin and _proto_byte_size(proto) < EXTERNAL_DATA_THRESHOLD_BYTES:
+        try:
+            onnx.checker.check_model(proto)
+        except onnx.checker.ValidationError:
+            # onnxscript's optimizer can drop shared-weight initializers when
+            # fusing repeated Conv+BN pairs; retry without optimize=True.
+            onnx_prog = torch.onnx.export(
+                onnx_model,
+                onnx_export_inputs,
+                dynamo=True,
+                opset_version=opset,
+                external_data=False,
+                optimize=False,
+                custom_translation_table=custom_table,
+                dynamic_shapes=onnx_dynamic_shapes,
+                verbose=False,
+            )
+            assert onnx_prog is not None
+            proto = onnx_prog.model_proto
     if use_plugin and proto.functions:
         proto = onnx.inliner.inline_local_functions(proto)
 

@@ -46,7 +46,6 @@ def fp32_config() -> SimplificationConfig:
     from markat.config import QuantizationConfig, StructuralConfig
 
     return SimplificationConfig(
-        unified_egraph_mode=False,
         quantization=QuantizationConfig(enabled=False),
         structural=StructuralConfig(
             enabled=True,
@@ -62,7 +61,6 @@ def int8_orin_config(min_sqnr_db: float = 24.0) -> SimplificationConfig:
     from markat.config import QuantizationConfig
 
     return SimplificationConfig(
-        unified_egraph_mode=False,
         target_backend=TargetBackendProfile.tensorrt_orin(),
         quantization=QuantizationConfig(min_sqnr_db=min_sqnr_db),
     )
@@ -74,7 +72,6 @@ def smoothquant_orin_config(min_sqnr_db: float = 20.0) -> SimplificationConfig:
     from markat.config import QuantizationConfig
 
     return SimplificationConfig(
-        unified_egraph_mode=False,
         target_backend=TargetBackendProfile.tensorrt_orin(),
         quantization=QuantizationConfig(min_sqnr_db=min_sqnr_db, enable_smoothquant=True),
     )
@@ -91,7 +88,6 @@ def awq_orin_config(min_sqnr_db: float = 20.0) -> SimplificationConfig:
     from markat.config import QuantizationConfig
 
     return SimplificationConfig(
-        unified_egraph_mode=False,
         target_backend=TargetBackendProfile.tensorrt_orin(),
         quantization=QuantizationConfig(
             min_sqnr_db=min_sqnr_db, enable_smoothquant=False, enable_awq_scaling=True
@@ -109,7 +105,6 @@ def rotations_fp32_config() -> SimplificationConfig:
     from markat.config import AlgebraicConfig, QuantScheme, QuantizationConfig
 
     return SimplificationConfig(
-        unified_egraph_mode=False,
         algebraic=AlgebraicConfig(enable_egraph=False, enable_block_templates=False),
         quantization=QuantizationConfig(
             candidate_schemes=[QuantScheme.FP32], enable_residual_rotation=True
@@ -127,7 +122,6 @@ def rotations_fwht_fp32_config() -> SimplificationConfig:
     from markat.config import AlgebraicConfig, QuantScheme, QuantizationConfig
 
     return SimplificationConfig(
-        unified_egraph_mode=False,
         algebraic=AlgebraicConfig(enable_egraph=False, enable_block_templates=False),
         quantization=QuantizationConfig(
             candidate_schemes=[QuantScheme.FP32],
@@ -142,7 +136,6 @@ def gptq_config() -> SimplificationConfig:
     from markat.config import QuantScheme, QuantizationConfig
 
     return SimplificationConfig(
-        unified_egraph_mode=False,
         quantization=QuantizationConfig(
             candidate_schemes=[QuantScheme.FP32, QuantScheme.INT8_WEIGHT_ONLY],
             min_sqnr_db=15.0,
