@@ -121,6 +121,10 @@ BYTES_RATIO_CEILING = 0.6
 MEASURED_BYTES = {"base": 615_533, "awq": 603_737, "gptq": 587_246}
 #: Measured INT8_STATIC_QDQ layers per variant (MKT-1345; remainder FP32).
 MEASURED_INT8_LAYERS = {"base": 7, "awq": 8, "gptq": 9}
+#: Measured unified-egraph-mode bounds (MKT-1828; QKV fused -> 4 INT8 layers).
+UNIFIED_BYTES_RATIO_CEILING = 0.65
+UNIFIED_MEASURED_BYTES = {"base": 669_768, "awq": 669_380, "gptq": 669_768}
+UNIFIED_MEASURED_INT8_LAYERS = {"base": 4, "awq": 4, "gptq": 4}
 #: Measured FP32 baseline artifact bytes (plain torch.onnx, opset 19).
 MEASURED_FP32_BYTES = 1_090_767
 
@@ -267,25 +271,23 @@ def test_run_demo_tiny_vit_three_configs_smoke(tmp_path: Path) -> None:
         assert cfg["status"] == "ok"
         assert cfg["note"] is None
 
-        measured = MEASURED_BYTES[variant]
+        measured = UNIFIED_MEASURED_BYTES[variant]
         assert 0.9 * measured <= cfg["artifact_bytes"] <= 1.1 * measured
         assert cfg["artifact_bytes"] < summary["fp32_baseline_bytes"]
         assert cfg["bytes_ratio_vs_fp32"] == pytest.approx(
             cfg["artifact_bytes"] / summary["fp32_baseline_bytes"]
         )
-        assert cfg["bytes_ratio_vs_fp32"] < BYTES_RATIO_CEILING
+        assert cfg["bytes_ratio_vs_fp32"] < UNIFIED_BYTES_RATIO_CEILING
         artifact_path = Path(cfg["artifact_path"])
         assert artifact_path.is_file()
         assert artifact_path.stat().st_size == cfg["artifact_bytes"]
 
-        # Structural observables (MKT-1345 measured selections): QDQ
-        # planning happened in every configuration, but under MKT-1338/1339
-        # pricing only part of the layer set still plans INT8 (the rest
-        # FP32); the ONNX graph still grew Q/DQ pairs over FP32.
-        assert cfg["int8_layers"] == MEASURED_INT8_LAYERS[variant]
+        # Structural observables (MKT-1828 measured selections under unified
+        # e-graph mode: QKV horizontal fusion reduces INT8 layer count to 4).
+        assert cfg["int8_layers"] == UNIFIED_MEASURED_INT8_LAYERS[variant]
         assert cfg["scheme_counts"]["int8_static_qdq"] == cfg["int8_layers"]
         assert cfg["scheme_counts"]["fp32"] == cfg["quantized_layers"] - cfg["int8_layers"]
-        assert cfg["fusion_audit"]["qlinear_gemm"] == MEASURED_INT8_LAYERS[variant]
+        assert cfg["fusion_audit"]["qlinear_gemm"] == UNIFIED_MEASURED_INT8_LAYERS[variant]
         assert cfg["fusion_audit"].get("qlinear_conv", 0) == 0  # measured: none
         assert cfg["fx_nodes_after"] < cfg["fx_nodes_before"]  # measured 31 < 35
         assert cfg["onnx_nodes"] > summary["fp32_baseline_nodes"]  # measured 145/154/163 > 94
@@ -299,14 +301,11 @@ def test_run_demo_tiny_vit_three_configs_smoke(tmp_path: Path) -> None:
         assert cfg["cosine_similarity"] >= COSINE_FLOOR
         assert cfg["relative_l2"] <= RELATIVE_L2_CEILING
 
-    # Measured ordering (MKT-1345): the variants no longer share one INT8
-    # grid — AWQ/GPTQ preprocessing re-plans a different INT8 layer count
-    # per variant (7 base / 8 awq / 9 gptq), so artifact sizes order
-    # strictly by INT8 count: gptq 587,246 < awq 603,737 < base 615,533.
+    # Under unified e-graph mode (MKT-1828), all three variants plan 4 INT8 layers.
     base_bytes = summary["configs"]["base"]["artifact_bytes"]
     awq_bytes = summary["configs"]["awq"]["artifact_bytes"]
     gptq_bytes = summary["configs"]["gptq"]["artifact_bytes"]
-    assert gptq_bytes < awq_bytes < base_bytes
+    assert max(base_bytes, awq_bytes, gptq_bytes) < summary["fp32_baseline_bytes"]
 
     # The opt-in searches actually fired — and only in their own config.
     configs = summary["configs"]

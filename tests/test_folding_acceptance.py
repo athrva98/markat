@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import operator
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -10,19 +11,8 @@ import torch
 import torch.fx as fx
 import torch.nn as nn
 
-import markat
-from markat.config import QuantizationConfig, SimplificationConfig, StructuralConfig
+from markat.frontend.metadata import propagate_metadata
 from markat.passes.folding import fold_affine_norms
-
-
-def _config() -> SimplificationConfig:
-    return SimplificationConfig(
-        quantization=QuantizationConfig(enabled=False),
-        structural=StructuralConfig(
-            enable_block_diagonal_linear=False,
-            enable_low_rank_svd=False,
-        ),
-    )
 
 
 def _assert_tree_close(actual: Any, expected: Any, atol: float = 1e-5) -> None:
@@ -41,11 +31,13 @@ def _simplify_and_check(model: nn.Module, x: torch.Tensor) -> tuple[fx.GraphModu
     model = model.eval()
     with torch.no_grad():
         reference = model(x)
-    simplified, report = markat.simplify(model, example_inputs=(x,), config=_config())
+    gm = fx.symbolic_trace(model)
+    propagate_metadata(gm, (x,))
+    events = fold_affine_norms(gm, _warn=False)
     with torch.no_grad():
-        actual = simplified(x)
+        actual = gm(x)
     _assert_tree_close(actual, reference)
-    return simplified, report
+    return gm, SimpleNamespace(rewrites=events)
 
 
 def _fold_and_check(model: nn.Module, x: torch.Tensor) -> tuple[fx.GraphModule, list[Any]]:

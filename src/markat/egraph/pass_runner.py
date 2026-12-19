@@ -6,10 +6,11 @@
 from __future__ import annotations
 
 import copy
+import fnmatch
 import itertools
 import math
 import operator
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from typing import Any, NamedTuple
 
 import os
@@ -34,8 +35,18 @@ from markat.cost_model import (
     bindings_from_bounds,
     extract_node_shape_dtype,
 )
-from markat.egraph._rs_bridge import EGraphEngine, make_egraph, sdpa_head_rule_names, standard_rule_names
+from markat.egraph._rs_bridge import (
+    EGraphEngine,
+    affine_fold_rule_names,
+    idiom_structured_rule_names,
+    make_egraph,
+    multistream_zipper_rule_names,
+    sdpa_head_rule_names,
+    standard_rule_names,
+    unified_ported_rule_names,
+)
 from markat.egraph.core import ClassMeta, ENode
+from markat.egraph.lazy_weights import WeightRecipeEvaluator, is_symbolic_weight_op
 from markat.egraph.slots import (
     PLAIN_SLICE,
     PRUNABLE_SLICE,
@@ -1049,7 +1060,65 @@ def _is_load_bearing_clone(node: fx.Node, modules: dict[str, nn.Module]) -> bool
     return False
 
 
-def _is_algebraic_node(node: fx.Node, modules: dict[str, nn.Module]) -> bool:
+def _is_unified_liftable_module(mod: Any) -> bool:
+    """Return True when ``mod`` is an eval-mode float module liftable in unified mode."""
+    if getattr(mod, "training", False):
+        return False
+    conv_types: tuple[type[nn.Module], ...] = (
+        nn.Conv1d,
+        nn.Conv2d,
+        nn.Conv3d,
+        nn.ConvTranspose2d,
+    )
+    if type(mod) in conv_types:
+        w = getattr(mod, "weight", None)
+        if not isinstance(w, torch.Tensor) or w.device.type == "meta" or not w.is_floating_point():
+            return False
+        b = getattr(mod, "bias", None)
+        if b is not None and (not isinstance(b, torch.Tensor) or b.device.type == "meta" or b.dtype != w.dtype):
+            return False
+        return True
+    if type(mod) in (nn.BatchNorm1d, nn.BatchNorm2d):
+        rm = getattr(mod, "running_mean", None)
+        rv = getattr(mod, "running_var", None)
+        if not isinstance(rm, torch.Tensor) or not isinstance(rv, torch.Tensor):
+            return False
+        if rm.device.type == "meta" or rv.device.type == "meta" or not rm.is_floating_point():
+            return False
+        return True
+    if type(mod) is nn.LayerNorm:
+        w = getattr(mod, "weight", None)
+        if w is not None and (not isinstance(w, torch.Tensor) or w.device.type == "meta" or not w.is_floating_point()):
+            return False
+        return True
+    rms_cls = getattr(nn, "RMSNorm", None)
+    if rms_cls is not None and type(mod) is rms_cls:
+        w = getattr(mod, "weight", None)
+        if w is not None and (not isinstance(w, torch.Tensor) or w.device.type == "meta" or not w.is_floating_point()):
+            return False
+        return True
+    return False
+
+
+def _is_detach_node(node: fx.Node) -> bool:
+    if node.kwargs:
+        return False
+    if node.op == "call_method" and node.target == "detach" and len(node.args) == 1:
+        return True
+    if node.op == "call_function" and len(node.args) == 1:
+        aten_detach = getattr(getattr(torch.ops.aten, "detach", None), "default", None)
+        if node.target is torch.detach or (aten_detach is not None and node.target is aten_detach):
+            return True
+    return False
+
+
+def _is_algebraic_node(
+    node: fx.Node,
+    modules: dict[str, nn.Module],
+    *,
+    unified_mode: bool = False,
+    allow_module_lifting: bool = False,
+) -> bool:
     """Return True when `node` lifts into a canonical algebraic e-graph op.
 
     Function/method targets are resolved through the canonical operator
@@ -1066,9 +1135,16 @@ def _is_algebraic_node(node: fx.Node, modules: dict[str, nn.Module]) -> bool:
         # a module target (exact nn.Linear) and only it is liftable, so the
         # accepted module set is unchanged.
         descriptor = lookup_op(node, modules)
-        return descriptor is not None and descriptor.liftable
+        if descriptor is not None and descriptor.liftable:
+            return True
+        if unified_mode and allow_module_lifting:
+            mod = modules.get(str(node.target))
+            return _is_unified_liftable_module(mod)
+        return False
     if node.op not in ("call_function", "call_method"):
         return False
+    if unified_mode and _is_detach_node(node):
+        return True
     descriptor = lookup_op(node)
     if descriptor is not None and descriptor.name in ("relu", "silu"):
         # Kernel-level defaults are interchangeable with their omission for the
@@ -1258,6 +1334,8 @@ def _fixed_selection_cost(
     sink_classes: Iterable[int],
     cost_fn: Callable[[ENode, EGraphEngine], float],
     eg: EGraphEngine,
+    *,
+    scope_owners: bool = False,
 ) -> float:
     """Price a fixed `extract_best` selection under an arbitrary binding.
 
@@ -1273,7 +1351,7 @@ def _fixed_selection_cost(
     rewrite whose emitted artifact was actually cheaper.
     """
     visited: set[int] = set()
-    total = 0.0
+    reachable: list[tuple[int, ENode]] = []
     stack = [eg.find(cid) for cid in sink_classes]
     while stack:
         root = stack.pop()
@@ -1284,9 +1362,22 @@ def _fixed_selection_cost(
         if entry is None:
             continue
         _, enode = entry
-        total += float(cost_fn(enode, eg))
+        reachable.append((root, enode))
         stack.extend(eg.find(arg) for arg in enode.args)
-    return total
+
+    set_summaries = getattr(cost_fn, "_set_selection_summaries", None) if scope_owners else None
+    if set_summaries is not None:
+        sel_owner_sets: dict[int, set[int]] = {}
+        for root, enode in reachable:
+            for arg in enode.args:
+                sel_owner_sets.setdefault(eg.find(arg), set()).add(root)
+        sel_owners: dict[int, int] = {cid: len(s) for cid, s in sel_owner_sets.items()}
+        set_summaries(sel_owners)
+    try:
+        return sum(float(cost_fn(enode, eg)) for _, enode in reachable)
+    finally:
+        if set_summaries is not None:
+            set_summaries(None)
 
 
 def _rewrite_is_cost_monotone(
@@ -2034,9 +2125,9 @@ def _emitted_dtype(
     itself refuses, e.g. ``gelu`` over an integral tensor); ``None``
     never declines.
     """
-    if enode.op == "layout":
+    if enode.op in ("layout", "detach", "rms_norm") or is_symbolic_weight_op(enode.op):
         return child_dtypes[0] if child_dtypes else None
-    if enode.op == "scalar":
+    if enode.op in ("scalar", "const"):
         if not enode.attrs:
             return None
         value = enode.attrs[0]
@@ -2298,6 +2389,8 @@ def _make_enode_cost_inner(
     # changes ``num_nodes`` or the class count, invalidating the entry.
     _summary_state: dict[str, Any] = {}
 
+    _selection_owners: list[dict[int, int] | None] = [None]
+
     def _class_summaries(eg: EGraphEngine) -> tuple[dict[int, frozenset[str]], dict[int, int]]:
         fingerprint = (id(eg), len(eg.classes), getattr(eg, "num_nodes", None))
         if _summary_state.get("fp") != fingerprint:
@@ -2315,10 +2408,27 @@ def _make_enode_cost_inner(
                 cand={cid: frozenset(ops) for cid, ops in cand_ops.items()},
                 owners={cid: len(seen) for cid, seen in owners.items()},
             )
+        if _selection_owners[0] is not None:
+            return _summary_state["cand"], _selection_owners[0]
         return _summary_state["cand"], _summary_state["owners"]
 
+    _UNMATERIALIZABLE_OPS = frozenset(
+        {
+            "decomposed_rms",
+            "decomposed_attn",
+            "decomposed_rope",
+            "sinusoidal_pe_loop",
+            "block_sparse_attn",
+            "block_diag_linear",
+            "whole_block",
+            "unbind",
+        }
+    )
+
     def cost_inner(enode: ENode, eg: EGraphEngine) -> tuple[CostVec, float | None]:
-        if enode.op in ("leaf", "scalar"):
+        if enode.op in _UNMATERIALIZABLE_OPS:
+            return CostVec(math.inf, math.inf, math.inf, math.inf, math.inf), math.inf
+        if enode.op in ("leaf", "scalar", "const") or is_symbolic_weight_op(enode.op):
             return CostVec(0.0, 0.0, 0.0, 0.0, 0.0), 0.0
 
         # If all arguments belong to compile-time constant e-classes, this op will be
@@ -2387,7 +2497,8 @@ def _make_enode_cost_inner(
             # the guard approve splices whose printed traffic rose.
             axis, start, end = (int(value) for value in enode.attrs[:3])
             source = list(arg_shapes[0])
-            source[axis] = end - start
+            if -len(source) <= axis < len(source):
+                source[axis] = end - start
             out_n = _numel_from_shape(tuple(source), bindings=resolved)
             flops = 0.0
             mem_bytes = float(out_n) * dt_bytes * 0.15
@@ -2600,7 +2711,7 @@ def _make_enode_cost_inner(
             else:
                 flops = 0.0
                 mem_bytes = 0.0
-        elif enode.op in ("layer_norm", "batch_norm"):
+        elif enode.op in ("layer_norm", "batch_norm", "rms_norm"):
             # MKT-1379: ~5 FLOPs per element (mean, variance, normalise,
             # affine) -- the norm rate the cost model charges module norms;
             # traffic is every operand (weight/bias included) plus output.
@@ -2761,6 +2872,8 @@ def _make_enode_cost_inner(
             "transpose",
             "permute",
             "reshape",
+            "slice",
+            "select",
         ):
             op_launches = 0.0
             layout_copies = 0.0
@@ -2799,6 +2912,9 @@ def _make_enode_cost_inner(
                 "reformat_consumers": sorted(target_profile.reformat_consumers),
                 "reformat_edge_copies": float(target_profile.reformat_edge_copies),
             }
+    cost_inner._set_selection_summaries = lambda owners: _selection_owners.__setitem__(  # type: ignore[attr-defined]
+        0, owners
+    )
     return cost_inner, cost_params
 
 
@@ -2806,11 +2922,17 @@ def _make_enode_cost_fn(
     cost_model: RooflineCostModel,
     bindings: DimBindings | None = None,
     target_profile: TargetBackendProfile | None = None,
+    cost_surrogate: Any | None = None,
 ):
     """Build a deterministic per-e-node work cost (legacy scalar wrapper)."""
     cost_inner, cost_params = _make_enode_cost_inner(
         cost_model, bindings=bindings, target_profile=target_profile
     )
+    use_surrogate = (
+        cost_surrogate is not None and getattr(cost_surrogate, "sample_count", 0) > 0
+    )
+    if use_surrogate:
+        from markat.benchmark.profiler_attribution import CostVec as SurrogateCostVec
 
     def cost_fn(enode: ENode, eg: EGraphEngine) -> float:
         vec, override = cost_inner(enode, eg)
@@ -2818,10 +2940,23 @@ def _make_enode_cost_fn(
             return override
         work_scale = cost_params["work_scale"] if cost_params is not None else 1e-9
         op_tiebreak = cost_params["op_tiebreak"] if cost_params is not None else 1e-5
-        return vec.to_scalar(work_scale, op_tiebreak)
+        base = vec.to_scalar(work_scale, op_tiebreak)
+        if use_surrogate:
+            s_vec = SurrogateCostVec(
+                float(vec.flops),
+                float(vec.mem_bytes),
+                float(vec.op_launches),
+                float(vec.layout_copies),
+                float(vec.peak_live_bytes),
+            )
+            delta = float(cost_surrogate.predict_delta(s_vec))
+            return max(0.0, base + delta)
+        return base
 
-    if cost_params is not None:
+    if cost_params is not None and not use_surrogate:
         cost_fn._markat_cost_params = cost_params
+
+    cost_fn._set_selection_summaries = cost_inner._set_selection_summaries  # type: ignore[attr-defined]
     return cost_fn
 
 
@@ -3733,6 +3868,179 @@ def resynthesize_linear_modules(
     return count
 
 
+def _normalize_conv2d_pair(val: Any, default: int) -> tuple[int, int] | None:
+    if val is None:
+        return (default, default)
+    if type(val) is int:
+        return (val, val)
+    if (
+        isinstance(val, (tuple, list))
+        and len(val) == 2
+        and all(type(v) is int for v in val)
+    ):
+        return (val[0], val[1])
+    return None
+
+
+def resynthesize_conv2d_modules(gm: fx.GraphModule) -> int:
+    """Convert static-weight ``F.conv2d`` / ``aten.conv2d`` calls into ``nn.Conv2d`` modules."""
+    conv_targets = (
+        F.conv2d,
+        torch.conv2d,
+        torch.ops.aten.conv2d.default,
+    )
+    existing_names = {name for name, _ in gm.named_modules()}
+    count = 0
+
+    def _fresh_name(base: str) -> str:
+        idx = 0
+        while f"{base}_{idx}" in existing_names or hasattr(gm, f"{base}_{idx}"):
+            idx += 1
+        name = f"{base}_{idx}"
+        existing_names.add(name)
+        return name
+
+    def _references_prefix(prefix: str, targets: set[str]) -> bool:
+        return any(
+            target == prefix or target.startswith(f"{prefix}.") for target in targets
+        )
+
+    def _resolve_tensor_operand(arg: Any) -> tuple[torch.Tensor | None, fx.Node | None]:
+        if isinstance(arg, torch.Tensor):
+            return arg, None
+        if isinstance(arg, fx.Node) and arg.op == "get_attr":
+            try:
+                t = resolve_attr(gm, str(arg.target))
+            except AttributeError:
+                return None, None
+            return (t, arg) if isinstance(t, torch.Tensor) else (None, None)
+        return None, None
+
+    for node in list(gm.graph.nodes):
+        if node.op != "call_function" or node.target not in conv_targets:
+            continue
+        if set(node.kwargs) - {"bias", "stride", "padding", "dilation", "groups"}:
+            continue
+        if len(node.args) < 2 or len(node.args) > 7:
+            continue
+        x_node = node.args[0]
+        if not isinstance(x_node, fx.Node):
+            continue
+        w_tensor, w_node = _resolve_tensor_operand(node.args[1])
+        if w_tensor is None or w_tensor.ndim != 4:
+            continue
+
+        bias_arg = node.args[2] if len(node.args) > 2 else node.kwargs.get("bias", None)
+        b_tensor: torch.Tensor | None = None
+        b_node: fx.Node | None = None
+        if bias_arg is not None:
+            b_tensor, b_node = _resolve_tensor_operand(bias_arg)
+            if b_tensor is None or b_tensor.ndim != 1 or b_tensor.shape[0] != w_tensor.shape[0]:
+                continue
+
+        stride_raw = node.args[3] if len(node.args) > 3 else node.kwargs.get("stride", 1)
+        padding_raw = node.args[4] if len(node.args) > 4 else node.kwargs.get("padding", 0)
+        dilation_raw = node.args[5] if len(node.args) > 5 else node.kwargs.get("dilation", 1)
+        groups_raw = node.args[6] if len(node.args) > 6 else node.kwargs.get("groups", 1)
+
+        stride_pair = _normalize_conv2d_pair(stride_raw, 1)
+        dilation_pair = _normalize_conv2d_pair(dilation_raw, 1)
+        if stride_pair is None or dilation_pair is None or type(groups_raw) is not int or groups_raw < 1:
+            continue
+        if isinstance(padding_raw, str):
+            if padding_raw not in ("valid", "same"):
+                continue
+            padding_val: tuple[int, int] | str = padding_raw
+        else:
+            pad_pair = _normalize_conv2d_pair(padding_raw, 0)
+            if pad_pair is None:
+                continue
+            padding_val = pad_pair
+
+        out_channels = int(w_tensor.shape[0])
+        if out_channels % groups_raw != 0:
+            continue
+        in_channels = int(w_tensor.shape[1]) * groups_raw
+        kernel_size = (int(w_tensor.shape[2]), int(w_tensor.shape[3]))
+
+        conv = nn.Conv2d(
+            in_channels,
+            out_channels,
+            kernel_size=kernel_size,
+            stride=stride_pair,
+            padding=padding_val,
+            dilation=dilation_pair,
+            groups=groups_raw,
+            bias=(b_tensor is not None),
+            dtype=w_tensor.dtype,
+            device=w_tensor.device,
+        ).eval()
+        with torch.no_grad():
+            conv.weight.copy_(w_tensor)
+            if b_tensor is not None and conv.bias is not None:
+                conv.bias.copy_(b_tensor)
+        for p in conv.parameters():
+            p.requires_grad_(False)
+
+        orig = node.meta.get("orig_module_name")
+        if orig:
+            mod_prefix = str(orig).replace(".", "_")
+        elif w_node is not None and str(w_node.target).endswith(".weight"):
+            mod_prefix = str(w_node.target)[: -len(".weight")].replace(".", "_")
+        elif b_node is not None and str(b_node.target).endswith(".bias"):
+            mod_prefix = str(b_node.target)[: -len(".bias")].replace(".", "_")
+        else:
+            mod_prefix = "simplified_conv2d"
+
+        solely_consumed_attrs = {
+            attr
+            for attr in (w_node, b_node)
+            if attr is not None and set(attr.users.keys()) <= {node}
+        }
+        used_modules = {str(n.target) for n in gm.graph.nodes if n.op == "call_module"}
+        used_attrs = {
+            str(n.target)
+            for n in gm.graph.nodes
+            if n.op == "get_attr" and n not in solely_consumed_attrs
+        }
+        if mod_prefix not in existing_names and not hasattr(gm, mod_prefix):
+            mod_name = mod_prefix
+            existing_names.add(mod_name)
+        elif (
+            not _references_prefix(mod_prefix, used_modules)
+            and not _references_prefix(mod_prefix, used_attrs)
+            and hasattr(gm, mod_prefix)
+        ):
+            mod_name = mod_prefix
+        else:
+            mod_name = _fresh_name(mod_prefix)
+
+        gm.add_submodule(mod_name, conv)
+        with gm.graph.inserting_before(node):
+            call_conv = gm.graph.call_module(mod_name, (x_node,))
+            call_conv.meta.update(node.meta)
+        node.replace_all_uses_with(call_conv)
+        count += 1
+
+    if count > 0:
+        gm.graph.eliminate_dead_code()
+        gm.recompile()
+    return count
+
+
+def resynthesize_modules(
+    gm: fx.GraphModule,
+    declines: list[RewriteEvent] | None = None,
+    *,
+    include_conv2d: bool = True,
+) -> int:
+    """Convert static-weight functional Linear (and optionally Conv2d) calls into leaf modules."""
+    count = resynthesize_linear_modules(gm, declines=declines)
+    if include_conv2d:
+        count += resynthesize_conv2d_modules(gm)
+    return count
+
+
 def _lifted_node_dtype(node: fx.Node) -> Any:
     """Dtype trustworthy enough to stamp on a lifted e-class (MKT-1302).
 
@@ -3826,6 +4134,88 @@ def _saturate_egraph_island(eg_obj: Any, rules: list[Any], config: AlgebraicConf
     )
 
 
+_STATIC_BINARY_OPS: dict[Any, Any] = {
+    operator.sub: operator.sub,
+    operator.add: operator.add,
+    operator.mul: operator.mul,
+    operator.truediv: operator.truediv,
+    torch.matmul: torch.matmul,
+}
+
+_STATIC_PURE_TENSOR_OPS: frozenset[Any] = frozenset(
+    {
+        torch.narrow,
+        torch.cat,
+        torch.transpose,
+        torch.permute,
+        torch.reshape,
+        torch.flatten,
+        torch.unsqueeze,
+        torch.squeeze,
+        torch.t,
+        torch.clone,
+        torch.ops.aten.t.default,
+        torch.ops.aten.permute.default,
+        torch.ops.aten.narrow.default,
+        torch.ops.aten.reshape.default,
+        torch.ops.aten.view.default,
+        torch.ops.aten.unsqueeze.default,
+        torch.ops.aten.squeeze.default,
+        torch.ops.aten.transpose.int,
+        torch.ops.aten.slice.Tensor,
+        torch.ops.aten.select.int,
+        torch.ops.aten.cat.default,
+        torch.ops.aten.clone.default,
+    }
+)
+
+_UNRESOLVED = object()
+
+
+def _resolve_static_arg(gm: fx.GraphModule, arg: Any) -> Any:
+    if isinstance(arg, fx.Node):
+        res = _resolve_static_fx(gm, arg)
+        return _UNRESOLVED if res is None else res
+    if isinstance(arg, tuple):
+        items = [_resolve_static_arg(gm, item) for item in arg]
+        return _UNRESOLVED if any(item is _UNRESOLVED for item in items) else tuple(items)
+    if isinstance(arg, list):
+        items = [_resolve_static_arg(gm, item) for item in arg]
+        return _UNRESOLVED if any(item is _UNRESOLVED for item in items) else items
+    return arg
+
+
+def _resolve_static_fx(gm: fx.GraphModule, val: Any) -> torch.Tensor | None:
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return torch.tensor(val)
+    if not isinstance(val, fx.Node):
+        return None
+    if val.op == "get_attr":
+        t = resolve_attr(gm, str(val.target))
+        return t if isinstance(t, torch.Tensor) else None
+    if val.op == "call_function":
+        resolved_args = [_resolve_static_arg(gm, a) for a in val.args]
+        if any(a is _UNRESOLVED for a in resolved_args):
+            return None
+        resolved_kwargs = {
+            k: _resolve_static_arg(gm, v) for k, v in val.kwargs.items()
+        }
+        if any(v is _UNRESOLVED for v in resolved_kwargs.values()):
+            return None
+        with torch.no_grad():
+            if val.target is operator.neg and not resolved_kwargs:
+                out = -resolved_args[0]
+                return out if isinstance(out, torch.Tensor) else torch.tensor(out)
+            fn = _STATIC_BINARY_OPS.get(val.target)
+            if fn is not None and not resolved_kwargs:
+                out = fn(resolved_args[0], resolved_args[1])
+                return out if isinstance(out, torch.Tensor) else torch.tensor(out)
+            if val.target in _STATIC_PURE_TENSOR_OPS:
+                out = val.target(*resolved_args, **resolved_kwargs)
+                return out if isinstance(out, torch.Tensor) else None
+    return None
+
+
 def run_egraph_simplification(
     gm: fx.GraphModule,
     config: AlgebraicConfig,
@@ -3837,6 +4227,9 @@ def run_egraph_simplification(
     resynthesize: bool = True,
     cost_stats: dict[str, int] | None = None,
     target_backend: TargetBackendProfile | None = None,
+    skip_entry_metadata: bool = False,
+    cost_surrogate: Any | None = None,
+    protected_module_patterns: Sequence[str] = (),
 ) -> list[RewriteEvent]:
     """Run local equality saturation over algebraic tensor subgraphs in `gm`.
 
@@ -3944,7 +4337,8 @@ def run_egraph_simplification(
             cost_stats.get("egraph_nodes_scanned", 0) + len(gm.graph.nodes)
         )
 
-    propagate_metadata(gm, example_inputs, dynamic_shapes=dynamic_shapes)
+    if not skip_entry_metadata:
+        propagate_metadata(gm, example_inputs, dynamic_shapes=dynamic_shapes)
     modules = dict(gm.named_modules())
     fx_to_cid: dict[fx.Node, int] = {}
     cid_to_leaf_fx: dict[int, fx.Node] = {}
@@ -3975,7 +4369,37 @@ def run_egraph_simplification(
         return None
 
     # 1. Lift FX graph into E-Graph
+    unified_mode = bool(getattr(config, "unified_egraph_mode", False))
     linear_weight_buf_idx = 0
+
+    def _lift_static_tensor_leaf(
+        tensor: torch.Tensor, before_node: fx.Node, prefix: str
+    ) -> int:
+        nonlocal linear_weight_buf_idx
+        buf_name = f"{prefix}_{linear_weight_buf_idx}"
+        linear_weight_buf_idx += 1
+        t_val = tensor.detach().contiguous()
+        gm.register_buffer(buf_name, t_val)
+        with gm.graph.inserting_before(before_node):
+            fx_attr = gm.graph.get_attr(buf_name)
+            fx_attr.meta["markat_shape"] = tuple(t_val.shape)
+            fx_attr.meta["markat_dtype"] = t_val.dtype
+            fx_attr.meta["is_static_const"] = True
+        s_val = float(t_val.item()) if t_val.numel() == 1 else None
+        c_bounds = None if t_val.numel() == 1 else _tensor_const_bounds(t_val)
+        c_id = eg.add(
+            ENode("leaf", (), (fx_attr.name,)),
+            ClassMeta(
+                shape=tuple(t_val.shape),
+                dtype=t_val.dtype,
+                is_const=True,
+                scalar_val=s_val,
+                const_bounds=c_bounds,
+            ),
+        )
+        cid_to_leaf_fx[c_id] = fx_attr
+        return c_id
+
     for node in gm.graph.nodes:
         if node.op == "output":
             continue
@@ -3985,7 +4409,12 @@ def run_egraph_simplification(
         is_const = bool(node.meta.get("is_static_const", node.op == "get_attr"))
 
         if (
-            not _is_algebraic_node(node, modules)
+            not _is_algebraic_node(
+                node,
+                modules,
+                unified_mode=unified_mode,
+                allow_module_lifting=resynthesize,
+            )
             # A contiguous call feeding an opaque consumer is load-bearing:
             # lifting it would let ``contiguous(x) == x`` fold away the
             # materialization the consumer's layout contract depends on.
@@ -3994,6 +4423,14 @@ def run_egraph_simplification(
             or _is_load_bearing_contiguous(node, modules)
             or _is_load_bearing_clone(node, modules)
             or (restrict_nodes is not None and node not in restrict_nodes)
+            or (
+                protected_module_patterns
+                and node.op == "call_module"
+                and any(
+                    fnmatch.fnmatchcase(str(node.target), pat)
+                    for pat in protected_module_patterns
+                )
+            )
             # MKT-1391: the block-template recipe probe (``resynthesize``
             # is False) lifts whole-block ops like unrestricted runs. The
             # slice-1 blanket opacity existed because a lifted
@@ -4034,65 +4471,168 @@ def run_egraph_simplification(
         # Algebraic node: lower to canonical E-Graph ops
         lifted_cid: int | None = None
         if node.op == "call_module":
-            lin_mod = modules[str(node.target)]
-            assert isinstance(lin_mod, nn.Linear)
-            x_cid = _lift_arg(node.args[0])
-            if x_cid is not None:
-                # Register transposed weight [in, out] as a temporary buffer attribute so E-Graph can reason on it
-                wt_name = f"_eg_lin_wt_{linear_weight_buf_idx}"
-                linear_weight_buf_idx += 1
-                wt_tensor = lin_mod.weight.detach().t().contiguous()
-                gm.register_buffer(wt_name, wt_tensor)
-                with gm.graph.inserting_before(node):
-                    wt_fx = gm.graph.get_attr(wt_name)
-                    wt_fx.meta["markat_shape"] = tuple(wt_tensor.shape)
-                    wt_fx.meta["markat_dtype"] = wt_tensor.dtype
-                    wt_fx.meta["is_static_const"] = True
-                    # Record where this synthetic constant came from so the
-                    # block-template pass can rebuild it from every isomorphic
-                    # instance's own module weight instead of copying one
-                    # instance's values.
-                    wt_fx.meta["markat_template_weight"] = ("weight_t", node.name)
-                wt_cid = eg.add(
-                    ENode("leaf", (), (wt_fx.name,)),
-                    ClassMeta(
-                        shape=tuple(wt_tensor.shape),
-                        dtype=wt_tensor.dtype,
-                        is_const=True,
-                        const_bounds=_tensor_const_bounds(wt_tensor),
-                    ),
-                )
-                cid_to_leaf_fx[wt_cid] = wt_fx
-                mm_cid = eg.add(
-                    ENode("matmul", (x_cid, wt_cid)),
-                    ClassMeta(shape=shape, dtype=dtype, is_const=is_const),
-                )
-                if lin_mod.bias is not None:
-                    b_name = f"_eg_lin_b_{linear_weight_buf_idx}"
-                    b_tensor = lin_mod.bias.detach().clone()
-                    gm.register_buffer(b_name, b_tensor)
+            mod = modules[str(node.target)]
+            if isinstance(mod, nn.Linear):
+                lin_mod = mod
+                x_cid = _lift_arg(node.args[0])
+                if x_cid is not None:
+                    # Register transposed weight [in, out] as a temporary buffer attribute so E-Graph can reason on it
+                    wt_name = f"_eg_lin_wt_{linear_weight_buf_idx}"
+                    linear_weight_buf_idx += 1
+                    wt_tensor = lin_mod.weight.detach().t().contiguous()
+                    gm.register_buffer(wt_name, wt_tensor)
                     with gm.graph.inserting_before(node):
-                        b_fx = gm.graph.get_attr(b_name)
-                        b_fx.meta["markat_shape"] = tuple(b_tensor.shape)
-                        b_fx.meta["markat_dtype"] = b_tensor.dtype
-                        b_fx.meta["is_static_const"] = True
-                        b_fx.meta["markat_template_weight"] = ("bias", node.name)
-                    b_cid = eg.add(
-                        ENode("leaf", (), (b_fx.name,)),
+                        wt_fx = gm.graph.get_attr(wt_name)
+                        wt_fx.meta["markat_shape"] = tuple(wt_tensor.shape)
+                        wt_fx.meta["markat_dtype"] = wt_tensor.dtype
+                        wt_fx.meta["is_static_const"] = True
+                        # Record where this synthetic constant came from so the
+                        # block-template pass can rebuild it from every isomorphic
+                        # instance's own module weight instead of copying one
+                        # instance's values.
+                        wt_fx.meta["markat_template_weight"] = ("weight_t", node.name)
+                    wt_cid = eg.add(
+                        ENode("leaf", (), (wt_fx.name,)),
                         ClassMeta(
-                            shape=tuple(b_tensor.shape),
-                            dtype=b_tensor.dtype,
+                            shape=tuple(wt_tensor.shape),
+                            dtype=wt_tensor.dtype,
                             is_const=True,
-                            const_bounds=_tensor_const_bounds(b_tensor),
+                            const_bounds=_tensor_const_bounds(wt_tensor),
                         ),
                     )
-                    cid_to_leaf_fx[b_cid] = b_fx
-                    lifted_cid = eg.add(
-                        ENode("add", (mm_cid, b_cid)),
+                    cid_to_leaf_fx[wt_cid] = wt_fx
+                    mm_cid = eg.add(
+                        ENode("matmul", (x_cid, wt_cid)),
                         ClassMeta(shape=shape, dtype=dtype, is_const=is_const),
                     )
-                else:
-                    lifted_cid = mm_cid
+                    if lin_mod.bias is not None:
+                        b_name = f"_eg_lin_b_{linear_weight_buf_idx}"
+                        b_tensor = lin_mod.bias.detach().clone()
+                        gm.register_buffer(b_name, b_tensor)
+                        with gm.graph.inserting_before(node):
+                            b_fx = gm.graph.get_attr(b_name)
+                            b_fx.meta["markat_shape"] = tuple(b_tensor.shape)
+                            b_fx.meta["markat_dtype"] = b_tensor.dtype
+                            b_fx.meta["is_static_const"] = True
+                            b_fx.meta["markat_template_weight"] = ("bias", node.name)
+                        b_cid = eg.add(
+                            ENode("leaf", (), (b_fx.name,)),
+                            ClassMeta(
+                                shape=tuple(b_tensor.shape),
+                                dtype=b_tensor.dtype,
+                                is_const=True,
+                                const_bounds=_tensor_const_bounds(b_tensor),
+                            ),
+                        )
+                        cid_to_leaf_fx[b_cid] = b_fx
+                        lifted_cid = eg.add(
+                            ENode("add", (mm_cid, b_cid)),
+                            ClassMeta(shape=shape, dtype=dtype, is_const=is_const),
+                        )
+                    else:
+                        lifted_cid = mm_cid
+            elif isinstance(mod, (nn.Conv1d, nn.Conv2d, nn.Conv3d)):
+                x_cid = _lift_arg(node.args[0])
+                if x_cid is not None and all(isinstance(v, int) for v in (*mod.stride, *mod.padding, *mod.dilation)):
+                    w_cid = _lift_static_tensor_leaf(mod.weight, node, "_eg_conv_w")
+                    conv_args: list[int] = [x_cid, w_cid]
+                    if mod.bias is not None:
+                        conv_args.append(_lift_static_tensor_leaf(mod.bias, node, "_eg_conv_b"))
+                    conv_op = (
+                        "conv1d"
+                        if isinstance(mod, nn.Conv1d)
+                        else ("conv2d" if isinstance(mod, nn.Conv2d) else "conv3d")
+                    )
+                    conv_attrs = (
+                        *(int(v) for v in mod.stride),
+                        *(int(v) for v in mod.padding),
+                        *(int(v) for v in mod.dilation),
+                        int(mod.groups),
+                    )
+                    lifted_cid = eg.add(
+                        ENode(conv_op, tuple(conv_args), conv_attrs),
+                        ClassMeta(shape=shape, dtype=dtype, is_const=is_const),
+                    )
+            elif isinstance(mod, nn.ConvTranspose2d):
+                x_cid = _lift_arg(node.args[0])
+                if x_cid is not None:
+                    w_cid = _lift_static_tensor_leaf(mod.weight, node, "_eg_convt_w")
+                    ct_args: list[int] = [x_cid, w_cid]
+                    if mod.bias is not None:
+                        ct_args.append(_lift_static_tensor_leaf(mod.bias, node, "_eg_convt_b"))
+                    ct_attrs = (
+                        int(mod.stride[0]),
+                        int(mod.stride[1]),
+                        int(mod.padding[0]),
+                        int(mod.padding[1]),
+                        int(mod.output_padding[0]),
+                        int(mod.output_padding[1]),
+                        int(mod.groups),
+                        int(mod.dilation[0]),
+                        int(mod.dilation[1]),
+                    )
+                    lifted_cid = eg.add(
+                        ENode("conv_transpose2d", tuple(ct_args), ct_attrs),
+                        ClassMeta(shape=shape, dtype=dtype, is_const=is_const),
+                    )
+            elif isinstance(mod, (nn.BatchNorm1d, nn.BatchNorm2d)):
+                x_cid = _lift_arg(node.args[0])
+                if x_cid is not None and mod.running_mean is not None and mod.running_var is not None:
+                    bn_args = [x_cid]
+                    has_w = mod.weight is not None
+                    has_b = mod.bias is not None
+                    if has_w:
+                        bn_args.append(_lift_static_tensor_leaf(mod.weight, node, "_eg_bn_w"))
+                    if has_b:
+                        bn_args.append(_lift_static_tensor_leaf(mod.bias, node, "_eg_bn_b"))
+                    bn_args.append(_lift_static_tensor_leaf(mod.running_mean, node, "_eg_bn_rm"))
+                    bn_args.append(_lift_static_tensor_leaf(mod.running_var, node, "_eg_bn_rv"))
+                    bn_attrs = (
+                        float(mod.momentum if mod.momentum is not None else 0.1),
+                        float(mod.eps),
+                        True,
+                        has_w,
+                        has_b,
+                        True,
+                        True,
+                    )
+                    lifted_cid = eg.add(
+                        ENode("batch_norm", tuple(bn_args), bn_attrs),
+                        ClassMeta(shape=shape, dtype=dtype, is_const=is_const),
+                    )
+            elif isinstance(mod, nn.LayerNorm):
+                x_cid = _lift_arg(node.args[0])
+                if x_cid is not None:
+                    ln_args = [x_cid]
+                    if mod.weight is not None:
+                        ln_args.append(_lift_static_tensor_leaf(mod.weight, node, "_eg_ln_w"))
+                    if mod.bias is not None:
+                        ln_args.append(_lift_static_tensor_leaf(mod.bias, node, "_eg_ln_b"))
+                    ln_attrs = (tuple(int(d) for d in mod.normalized_shape), float(mod.eps), True)
+                    lifted_cid = eg.add(
+                        ENode("layer_norm", tuple(ln_args), ln_attrs),
+                        ClassMeta(shape=shape, dtype=dtype, is_const=is_const),
+                    )
+            elif getattr(nn, "RMSNorm", None) is not None and isinstance(mod, nn.RMSNorm):
+                x_cid = _lift_arg(node.args[0])
+                if x_cid is not None:
+                    rms_args = [x_cid]
+                    if mod.weight is not None:
+                        rms_args.append(_lift_static_tensor_leaf(mod.weight, node, "_eg_rms_w"))
+                    rms_eps = float(mod.eps) if mod.eps is not None else 1e-6
+                    rms_attrs = (tuple(int(d) for d in mod.normalized_shape), rms_eps)
+                    lifted_cid = eg.add(
+                        ENode("rms_norm", tuple(rms_args), rms_attrs),
+                        ClassMeta(shape=shape, dtype=dtype, is_const=is_const),
+                    )
+
+        elif unified_mode and _is_detach_node(node):
+            c0 = _lift_arg(node.args[0])
+            if c0 is not None:
+                lifted_cid = eg.add(
+                    ENode("detach", (c0,)),
+                    ClassMeta(shape=shape, dtype=dtype, is_const=is_const),
+                )
 
         else:
             # Registry-driven dispatch: the lifting gate already resolved this
@@ -4883,6 +5423,18 @@ def run_egraph_simplification(
     # filter. Equality with the old object list (order included) is pinned
     # by the bridge tests and the Rust golden signatures.
     rules = standard_rule_names()
+    if unified_mode:
+        rules.extend(unified_ported_rule_names())
+        if config.enable_affine_folding:
+            rules.extend(affine_fold_rule_names())
+        rules.extend(idiom_structured_rule_names())
+        rules.extend(multistream_zipper_rule_names())
+        if not config.enable_horizontal_fusion:
+            rules = [
+                r
+                for r in rules
+                if "horizontal" not in r and r != "matmul_concat_fuse"
+            ]
     if os.environ.get("MARKAT_SDPA_HEAD_RESTRUCTURE", "").strip().lower() in {"1", "true", "yes", "on"}:
         rules.extend(sdpa_head_rule_names())
     cost_model = RooflineCostModel(hardware)
@@ -5003,7 +5555,10 @@ def run_egraph_simplification(
                     operands.append(_emit_class(ra))
             return operands
 
+        weight_eval = WeightRecipeEvaluator({})
+
         def _emit_class(cid: int) -> Any:
+            nonlocal linear_weight_buf_idx
             rcid = eg_i.find(cid)
             if rcid in emitted:
                 return emitted[rcid]
@@ -5014,11 +5569,38 @@ def run_egraph_simplification(
                 emitted[rcid] = leaf_node
                 _note_emitted_dtype(rcid, _lifted_node_dtype(leaf_node))
                 return leaf_node
-            if enode.op == "scalar":
+            if enode.op in ("scalar", "const"):
                 val = enode.attrs[0]
                 emitted[rcid] = val
                 _note_emitted_dtype(rcid, _emitted_dtype(enode, [], []))
                 return val
+
+            if is_symbolic_weight_op(enode.op):
+                child_vals_w = [_emit_class(a) for a in enode.args]
+                child_tensors: dict[int, torch.Tensor] = {}
+                all_static = True
+                for arg_cid, cval in zip(enode.args, child_vals_w):
+                    t = _resolve_static_fx(gm, cval)
+                    if t is None:
+                        all_static = False
+                        break
+                    child_tensors[arg_cid] = t
+                if not all_static:
+                    raise RuntimeError(
+                        f"Cannot materialize symbolic weight op {enode.op!r} with dynamic operand"
+                    )
+                w_tensor = weight_eval.evaluate_node(enode, lambda c: child_tensors[c])
+                w_buf_name = f"_eg_w_{linear_weight_buf_idx}"
+                linear_weight_buf_idx += 1
+                gm.register_buffer(w_buf_name, w_tensor.detach().contiguous())
+                with gm.graph.inserting_before(first_non_placeholder):
+                    fx_w = gm.graph.get_attr(w_buf_name)
+                fx_w.meta["markat_shape"] = tuple(w_tensor.shape)
+                fx_w.meta["markat_dtype"] = w_tensor.dtype
+                fx_w.meta["is_static_const"] = True
+                emitted[rcid] = fx_w
+                _note_emitted_dtype(rcid, w_tensor.dtype)
+                return fx_w
 
             if enode.op == "cat":
                 child_vals = _collect_cat_operands(enode, enode.attrs[0])
@@ -5265,6 +5847,26 @@ def run_egraph_simplification(
                             bool(enode.attrs[2]),
                         ),
                     )
+                elif enode.op == "detach":
+                    fx_n = child_vals[0]
+                elif enode.op == "linear":
+                    fx_n = gm.graph.call_function(
+                        F.linear,
+                        tuple(child_vals),
+                    )
+                elif enode.op == "rms_norm":
+                    rms_fn = getattr(F, "rms_norm", None)
+                    if rms_fn is None:
+                        raise RuntimeError("F.rms_norm is unavailable in this PyTorch version")
+                    fx_n = gm.graph.call_function(
+                        rms_fn,
+                        (
+                            child_vals[0],
+                            list(enode.attrs[0]),
+                            child_vals[1] if len(child_vals) > 1 else None,
+                            float(enode.attrs[1]),
+                        ),
+                    )
                 elif enode.op == "layout":
                     layout = Layout.from_attrs(enode.attrs)
                     if (
@@ -5464,15 +6066,20 @@ def run_egraph_simplification(
         # their closure is materialised, and shared e-classes inside it are
         # paid once (MKT-203).
         pre_best = eg_i.extract_best(
-            _make_enode_cost_fn(cost_model, typical_bindings, fusion_profile),
+            _make_enode_cost_fn(
+                cost_model, typical_bindings, fusion_profile, cost_surrogate=cost_surrogate
+            ),
             roots=sink_classes_i,
         )
         pre_costs: dict[BindingKey, float] = {
             key: _fixed_selection_cost(
                 pre_best,
                 sink_classes_i,
-                _make_enode_cost_fn(cost_model, sample, fusion_profile),
+                _make_enode_cost_fn(
+                    cost_model, sample, fusion_profile, cost_surrogate=cost_surrogate
+                ),
                 eg_i,
+                scope_owners=unified_mode,
             )
             for key, sample in samples
         }
@@ -5506,7 +6113,9 @@ def run_egraph_simplification(
         # The post artifact is the single typical-optimal extraction that
         # will be spliced; price exactly that selection at every sample.
         post_best = eg_i.extract_best(
-            _make_enode_cost_fn(cost_model, typical_bindings, fusion_profile),
+            _make_enode_cost_fn(
+                cost_model, typical_bindings, fusion_profile, cost_surrogate=cost_surrogate
+            ),
             roots=sink_classes_i,
             max_peak_memory_bytes=config.egraph_max_peak_memory_bytes,
             bindings=typical_bindings,
@@ -5519,8 +6128,11 @@ def run_egraph_simplification(
             key: _fixed_selection_cost(
                 post_best,
                 sink_classes_i,
-                _make_enode_cost_fn(cost_model, sample, fusion_profile),
+                _make_enode_cost_fn(
+                    cost_model, sample, fusion_profile, cost_surrogate=cost_surrogate
+                ),
                 eg_i,
+                scope_owners=unified_mode,
             )
             for key, sample in samples
         }
@@ -5584,9 +6196,15 @@ def run_egraph_simplification(
             for lineage in (node.meta.get("markat_lineage") for node in members)
             if lineage is not None
         )
+        rule_name = "+".join(triggered_rules[:5])
+        if (
+            any("horizontal" in r and r.endswith("_fuse") for r in triggered_rules)
+            and "fusion" not in rule_name
+        ):
+            rule_name = f"{rule_name}+horizontal_fusion"
         return RewriteEvent(
             phase="algebraic_egraph",
-            rule_name="+".join(triggered_rules[:5]),
+            rule_name=rule_name,
             description=(
                 f"Equality saturation applied {len(triggered_rules)} rule(s) "
                 f"({', '.join(triggered_rules)}), reducing subgraph cost "
@@ -5707,15 +6325,20 @@ def run_egraph_simplification(
         # standalone evaluations above, so joint and standalone costs are
         # comparable on the epilogue/reformat edge terms.
         pre_best_j = eg_j.extract_best(
-            _make_enode_cost_fn(cost_model, typical_bindings, fusion_profile),
+            _make_enode_cost_fn(
+                cost_model, typical_bindings, fusion_profile, cost_surrogate=cost_surrogate
+            ),
             roots=sink_classes_j,
         )
         pre_costs_j: dict[BindingKey, float] = {
             key: _fixed_selection_cost(
                 pre_best_j,
                 sink_classes_j,
-                _make_enode_cost_fn(cost_model, sample, fusion_profile),
+                _make_enode_cost_fn(
+                    cost_model, sample, fusion_profile, cost_surrogate=cost_surrogate
+                ),
                 eg_j,
+                scope_owners=unified_mode,
             )
             for key, sample in samples
         }
@@ -5725,7 +6348,9 @@ def run_egraph_simplification(
         if not triggered_j:
             return None
         post_best_j = eg_j.extract_best(
-            _make_enode_cost_fn(cost_model, typical_bindings, fusion_profile),
+            _make_enode_cost_fn(
+                cost_model, typical_bindings, fusion_profile, cost_surrogate=cost_surrogate
+            ),
             roots=sink_classes_j,
             max_peak_memory_bytes=config.egraph_max_peak_memory_bytes,
             bindings=typical_bindings,
@@ -5736,8 +6361,11 @@ def run_egraph_simplification(
             key: _fixed_selection_cost(
                 post_best_j,
                 sink_classes_j,
-                _make_enode_cost_fn(cost_model, sample, fusion_profile),
+                _make_enode_cost_fn(
+                    cost_model, sample, fusion_profile, cost_surrogate=cost_surrogate
+                ),
                 eg_j,
+                scope_owners=unified_mode,
             )
             for key, sample in samples
         }
@@ -5935,7 +6563,9 @@ def run_egraph_simplification(
 
     fold_constants(gm)
     if resynthesize:
-        resynthesize_linear_modules(gm)
+        resynthesize_modules(gm, include_conv2d=unified_mode)
+    if unified_mode:
+        _coalesce_contiguous_narrows_to_split(gm)
     _cleanup_unused_submodules_and_buffers(gm)
     # MKT-1379: spliced-away aten SDPA originals are impure to FX and would
     # otherwise survive as dead roots for their producer chains.
@@ -5951,6 +6581,74 @@ def run_egraph_simplification(
         # event keeps its legacy post-fold value).
         accepted_events[-1].nodes_after = _reachable_call_count(gm)
     return events_all
+
+
+def _coalesce_contiguous_narrows_to_split(gm: fx.GraphModule) -> int:
+    """Coalesce partitioning ``torch.narrow`` siblings into one ``torch.split`` + ``getitem``."""
+    groups: dict[tuple[fx.Node, int], list[tuple[fx.Node, int, int]]] = {}
+    for node in gm.graph.nodes:
+        if node.op != "call_function" or node.target is not torch.narrow:
+            continue
+        if len(node.args) != 4 or node.kwargs:
+            continue
+        src, dim, start, length = node.args
+        if (
+            not isinstance(src, fx.Node)
+            or not isinstance(dim, int)
+            or isinstance(dim, bool)
+            or not isinstance(start, int)
+            or isinstance(start, bool)
+            or not isinstance(length, int)
+            or isinstance(length, bool)
+            or start < 0
+            or length <= 0
+        ):
+            continue
+        groups.setdefault((src, dim), []).append((node, start, start + length))
+
+    coalesced = 0
+    for (src, dim), items in groups.items():
+        if len(items) < 2:
+            continue
+        src_shape = src.meta.get("markat_shape")
+        if src_shape is None:
+            tensor_meta = src.meta.get("tensor_meta")
+            src_shape = getattr(tensor_meta, "shape", None)
+        if not src_shape:
+            continue
+        dim_idx = dim if dim >= 0 else len(src_shape) + dim
+        if dim_idx < 0 or dim_idx >= len(src_shape):
+            continue
+        extent = src_shape[dim_idx]
+        if not isinstance(extent, int) or isinstance(extent, bool) or extent <= 0:
+            continue
+
+        ordered = sorted(items, key=lambda entry: (entry[1], entry[2]))
+        cursor = 0
+        partition_valid = True
+        for _, start, end in ordered:
+            if start != cursor:
+                partition_valid = False
+                break
+            cursor = end
+        if not partition_valid or cursor != extent:
+            continue
+
+        split_sizes = [end - start for _, start, end in ordered]
+        with gm.graph.inserting_after(src):
+            split_node = gm.graph.call_function(
+                torch.split, (src, split_sizes), {"dim": dim}
+            )
+        insert_after = split_node
+        for idx, (narrow_node, _, _) in enumerate(ordered):
+            with gm.graph.inserting_after(insert_after):
+                getitem_node = gm.graph.call_function(operator.getitem, (split_node, idx))
+            getitem_node.meta.update(narrow_node.meta)
+            narrow_node.replace_all_uses_with(getitem_node)
+            gm.graph.erase_node(narrow_node)
+            insert_after = getitem_node
+        coalesced += 1
+    return coalesced
 
 
 def _int_pairs(value: Any, rank: int) -> tuple[int, ...] | None:

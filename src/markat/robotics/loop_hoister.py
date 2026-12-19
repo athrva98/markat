@@ -1803,8 +1803,11 @@ def _promote_constant_cuts_to_step_initializers(
     # metadata) are still intact: placeholder -> cloned buffer via get_attr.
     for idx in candidates:
         placeholder = cache_placeholders[idx]
-        users = list(placeholder.users.keys())
-        anchor = users[0] if users else step_output_nodes[0]
+        user_set = set(placeholder.users)
+        anchor = next(
+            (n for n in step_gm.graph.nodes if n in user_set),
+            step_output_nodes[0],
+        )
         with step_gm.graph.inserting_before(anchor):
             attr_node = step_gm.graph.get_attr(promoted_names[idx])
         producer = scene_outputs[idx]

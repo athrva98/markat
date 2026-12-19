@@ -1,10 +1,10 @@
 {
   "after": {
     "estimated_flops": 2920531200.0,
-    "estimated_memory_bytes": 200248563.2,
+    "estimated_memory_bytes": 200301555.2,
     "num_call_ops": 192,
     "num_nodes": 212,
-    "parameter_bytes": 114303520.0
+    "parameter_bytes": 114356512.0
   },
   "before": {
     "estimated_flops": 2920531200.0,
@@ -253,7 +253,7 @@
     },
     {
       "config": {
-        "elementwise_affine": false,
+        "elementwise_affine": true,
         "eps": 1e-06,
         "normalized_shape": [
           192
@@ -264,7 +264,7 @@
     },
     {
       "config": {
-        "elementwise_affine": false,
+        "elementwise_affine": true,
         "eps": 1e-06,
         "normalized_shape": [
           384
@@ -275,7 +275,7 @@
     },
     {
       "config": {
-        "elementwise_affine": false,
+        "elementwise_affine": true,
         "eps": 1e-06,
         "normalized_shape": [
           768
@@ -286,7 +286,7 @@
     },
     {
       "config": {
-        "elementwise_affine": false,
+        "elementwise_affine": true,
         "eps": 1e-06,
         "normalized_shape": [
           96
@@ -536,7 +536,7 @@
     },
     {
       "config": {
-        "elementwise_affine": false,
+        "elementwise_affine": true,
         "eps": 1e-06,
         "normalized_shape": [
           96
@@ -715,7 +715,7 @@
     },
     {
       "config": {
-        "elementwise_affine": false,
+        "elementwise_affine": true,
         "eps": 1e-06,
         "normalized_shape": [
           96
@@ -894,7 +894,7 @@
     },
     {
       "config": {
-        "elementwise_affine": false,
+        "elementwise_affine": true,
         "eps": 1e-06,
         "normalized_shape": [
           96
@@ -1126,7 +1126,7 @@
     },
     {
       "config": {
-        "elementwise_affine": false,
+        "elementwise_affine": true,
         "eps": 1e-06,
         "normalized_shape": [
           192
@@ -1305,7 +1305,7 @@
     },
     {
       "config": {
-        "elementwise_affine": false,
+        "elementwise_affine": true,
         "eps": 1e-06,
         "normalized_shape": [
           192
@@ -1484,7 +1484,7 @@
     },
     {
       "config": {
-        "elementwise_affine": false,
+        "elementwise_affine": true,
         "eps": 1e-06,
         "normalized_shape": [
           192
@@ -1716,7 +1716,7 @@
     },
     {
       "config": {
-        "elementwise_affine": false,
+        "elementwise_affine": true,
         "eps": 1e-06,
         "normalized_shape": [
           384
@@ -1895,7 +1895,7 @@
     },
     {
       "config": {
-        "elementwise_affine": false,
+        "elementwise_affine": true,
         "eps": 1e-06,
         "normalized_shape": [
           384
@@ -2074,7 +2074,7 @@
     },
     {
       "config": {
-        "elementwise_affine": false,
+        "elementwise_affine": true,
         "eps": 1e-06,
         "normalized_shape": [
           384
@@ -2253,7 +2253,7 @@
     },
     {
       "config": {
-        "elementwise_affine": false,
+        "elementwise_affine": true,
         "eps": 1e-06,
         "normalized_shape": [
           384
@@ -2432,7 +2432,7 @@
     },
     {
       "config": {
-        "elementwise_affine": false,
+        "elementwise_affine": true,
         "eps": 1e-06,
         "normalized_shape": [
           384
@@ -2611,7 +2611,7 @@
     },
     {
       "config": {
-        "elementwise_affine": false,
+        "elementwise_affine": true,
         "eps": 1e-06,
         "normalized_shape": [
           384
@@ -2790,7 +2790,7 @@
     },
     {
       "config": {
-        "elementwise_affine": false,
+        "elementwise_affine": true,
         "eps": 1e-06,
         "normalized_shape": [
           384
@@ -2969,7 +2969,7 @@
     },
     {
       "config": {
-        "elementwise_affine": false,
+        "elementwise_affine": true,
         "eps": 1e-06,
         "normalized_shape": [
           384
@@ -3148,7 +3148,7 @@
     },
     {
       "config": {
-        "elementwise_affine": false,
+        "elementwise_affine": true,
         "eps": 1e-06,
         "normalized_shape": [
           384
@@ -3380,7 +3380,7 @@
     },
     {
       "config": {
-        "elementwise_affine": false,
+        "elementwise_affine": true,
         "eps": 1e-06,
         "normalized_shape": [
           768
@@ -3559,7 +3559,7 @@
     },
     {
       "config": {
-        "elementwise_affine": false,
+        "elementwise_affine": true,
         "eps": 1e-06,
         "normalized_shape": [
           768
@@ -3738,7 +3738,7 @@
     },
     {
       "config": {
-        "elementwise_affine": false,
+        "elementwise_affine": true,
         "eps": 1e-06,
         "normalized_shape": [
           768
@@ -3922,9 +3922,9 @@
   ],
   "rewrites": [
     {
-      "count": 18,
-      "phase": "affine_folding",
-      "rule": "layernorm_affine_absorption"
+      "count": 1,
+      "phase": "algebraic_egraph",
+      "rule": "film_linear_bias_offset_fold"
     }
   ]
 }

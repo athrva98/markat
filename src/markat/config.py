@@ -7,10 +7,26 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
+import warnings
 
 if TYPE_CHECKING:
     from markat.backends.profiles import TargetBackendProfile
+
+_LEGACY_MODE_DEPRECATION_MSG = (
+    "unified_egraph_mode=False is deprecated and has been removed; "
+    "using unified_egraph_mode=True (.ponnx) pipeline."
+)
+
+
+def warn_legacy_pass_deprecated(pass_name: str, *, stacklevel: int = 3) -> None:
+    """Emit a DeprecationWarning for direct external calls to legacy pass functions."""
+    warnings.warn(
+        f"{pass_name}() is deprecated and will be removed in a future release; "
+        "use the default unified_egraph_mode=True (.ponnx) pipeline via MarkatSimplifier.",
+        DeprecationWarning,
+        stacklevel=stacklevel,
+    )
 
 
 class QuantScheme(str, Enum):
@@ -112,7 +128,15 @@ class AlgebraicConfig:
     #: Run unified single-e-graph orchestration (ingest -> stratified
     #: Tier 1 -> Tier 2 saturation -> extraction -> splice) without
     #: destructive external passes between ingest and extraction (MKT-1806).
-    unified_egraph_mode: bool = False
+    unified_egraph_mode: bool = True
+
+    def __post_init__(self) -> None:
+        if not self.unified_egraph_mode:
+            warnings.warn(
+                _LEGACY_MODE_DEPRECATION_MSG,
+                DeprecationWarning,
+                stacklevel=2,
+            )
 
 
 @dataclass
@@ -234,13 +258,22 @@ class SimplificationConfig:
     #: deterministic; recorded wall time is visibility only, never gated on.
     record_phase_wall_time: bool = False
     #: Mirror of ``AlgebraicConfig.unified_egraph_mode`` (MKT-1806).
-    unified_egraph_mode: bool = False
+    unified_egraph_mode: bool = True
+    #: Optional warm-start cache/surrogate/fingerprint for compile-time cost scoring (MKT-1827).
+    timing_cache: Any | None = None
+    cost_surrogate: Any | None = None
+    fingerprint: Any | None = None
 
     def __post_init__(self) -> None:
-        if self.unified_egraph_mode:
-            self.algebraic.unified_egraph_mode = True
-        elif self.algebraic.unified_egraph_mode:
-            self.unified_egraph_mode = True
+        if not self.unified_egraph_mode:
+            self.algebraic.unified_egraph_mode = False
+            warnings.warn(
+                _LEGACY_MODE_DEPRECATION_MSG,
+                DeprecationWarning,
+                stacklevel=2,
+            )
+        elif not self.algebraic.unified_egraph_mode:
+            self.unified_egraph_mode = False
         if self.target_backend is not None:
             tb = self.target_backend
             self.hardware = tb.hardware

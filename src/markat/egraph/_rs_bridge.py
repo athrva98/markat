@@ -120,6 +120,11 @@ def multistream_zipper_rule_names(backend: Any = None) -> list[str]:
     return list(_require_rs_module(backend).RustEGraph.multistream_zipper_rule_names())
 
 
+def unified_ported_rule_names(backend: Any = None) -> list[str]:
+    """Names of the ported external pass rules for unified e-graph mode (MKT-1826)."""
+    return list(_require_rs_module(backend).RustEGraph.unified_ported_rule_names())
+
+
 def classify_rule_tier(name: str, backend: Any = None) -> str:
     """Return ``'tier1'`` or ``'tier2'`` for a rule name via Rust (MKT-1802)."""
     if not isinstance(name, str):
@@ -660,12 +665,11 @@ class EGraphEngine:
         names = _rule_names(rules)
         tier1_names, tier2_names = partition_rules_by_tier(names)
         triggered: list[str] = []
-        for phase_names, max_iters, limit in (
-            (tier1_names, tier1_max_iterations, tier1_node_limit),
-            (tier2_names, tier2_max_iterations, tier2_node_limit),
-        ):
+
+        def _run_phase(phase_names: list[str], max_iters: int, limit: int) -> bool:
             if not phase_names:
-                continue
+                return False
+            phase_triggered = False
             for _ in range(max_iters):
                 if self.num_nodes >= limit:
                     break
@@ -673,9 +677,15 @@ class EGraphEngine:
                 step_rules = self._graph.saturate_step(phase_names, limit)
                 if step_rules is None:
                     break
+                phase_triggered = True
                 for rule_name in step_rules:
                     if rule_name not in triggered:
                         triggered.append(rule_name)
+            return phase_triggered
+
+        _run_phase(tier1_names, tier1_max_iterations, tier1_node_limit)
+        if _run_phase(tier2_names, tier2_max_iterations, tier2_node_limit) and tier1_names:
+            _run_phase(tier1_names, tier1_max_iterations, tier1_node_limit)
         self._identity = False
         self._stale = True
         return triggered
@@ -1016,6 +1026,7 @@ __all__ = [
     "affine_fold_rule_names",
     "idiom_structured_rule_names",
     "multistream_zipper_rule_names",
+    "unified_ported_rule_names",
     "sdpa_head_rule_names",
     "standard_rule_names",
     "tier1_rule_names",

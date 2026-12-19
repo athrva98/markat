@@ -10,12 +10,17 @@ import copy
 from dataclasses import dataclass
 from typing import Any
 
+import onnx
 from onnx import GraphProto, ModelProto
 
 from markat.benchmark.oracle import LatencyStats, RuntimeOracle, compare_latencies
 from markat.benchmark.profiler_attribution import rank_groups_with_optional_profile
-from markat.ponnx.materializer import PonnXLockfile, materialize_onnx
-from markat.ponnx.schema import CHOICE_SITE_OP, PONNX_DOMAIN
+from markat.ponnx.materializer import (
+    PonnXLockfile,
+    _extract_base_weights,
+    materialize_onnx,
+)
+from markat.ponnx.schema import CHOICE_SITE_OP, PONNX_DOMAIN, read_weight_recipes
 from markat.resolve.screener import (
     Stage1ScreeningResult,
     _parse_choice_site_node,
@@ -228,12 +233,25 @@ def resolve_whole_graph(
         raise ValueError(f"alpha must be in (0, 1), got {alpha!r}")
 
     working_ponnx = _prepare_working_ponnx(ponnx_model, base_weights)
+    cached_recipe_table = read_weight_recipes(working_ponnx)
+    cached_base_weights = (
+        _extract_base_weights(working_ponnx.graph)
+        if cached_recipe_table is not None and cached_recipe_table.recipes
+        else None
+    )
     group_ids, num_candidates, node_to_site_map, inferred_pairs = _inspect_ponnx_groups(
         working_ponnx.graph
     )
 
     if not group_ids:
-        base_model, _ = materialize_onnx(working_ponnx, {})
+        base_model, _ = materialize_onnx(
+            working_ponnx,
+            {},
+            validate_input=False,
+            check_model=True,
+            recipe_table=cached_recipe_table,
+            base_weights=cached_base_weights,
+        )
         baseline_stats = oracle.benchmark(base_model, input_feed, enable_profiling=True)
         lockfile = PonnXLockfile(choices={}, measured_latency_ms=baseline_stats.p50_ms)
         return Stage2ResolutionResult(
@@ -260,20 +278,29 @@ def resolve_whole_graph(
     eval_cache: dict[tuple[tuple[str, int], ...], tuple[ModelProto, LatencyStats]] = {}
     evaluations_used = 0
 
-    def _evaluate(choices: Mapping[str, int]) -> tuple[ModelProto, LatencyStats] | None:
+    def _evaluate(
+        choices: Mapping[str, int], *, enable_profiling: bool = False
+    ) -> tuple[ModelProto, LatencyStats] | None:
         nonlocal evaluations_used
         key = tuple((gid, choices[gid]) for gid in group_ids)
         if key in eval_cache:
             return eval_cache[key]
         if evaluations_used >= max_evaluations:
             return None
-        model, _ = materialize_onnx(working_ponnx, choices)
-        stats = oracle.benchmark(model, input_feed, enable_profiling=True)
+        model, _ = materialize_onnx(
+            working_ponnx,
+            choices,
+            validate_input=False,
+            check_model=False,
+            recipe_table=cached_recipe_table,
+            base_weights=cached_base_weights,
+        )
+        stats = oracle.benchmark(model, input_feed, enable_profiling=enable_profiling)
         evaluations_used += 1
         eval_cache[key] = (model, stats)
         return model, stats
 
-    base_eval = _evaluate(c_base)
+    base_eval = _evaluate(c_base, enable_profiling=True)
     assert base_eval is not None  # max_evaluations >= 1 guarantees baseline runs
     base_model, baseline_stats = base_eval
 
@@ -282,8 +309,9 @@ def resolve_whole_graph(
         best_model = base_model
         best_stats = baseline_stats
     else:
-        init_eval = _evaluate(c_init)
+        init_eval = _evaluate(c_init, enable_profiling=True)
         if init_eval is None:
+            onnx.checker.check_model(base_model)
             lockfile = PonnXLockfile(
                 choices=dict(c_base),
                 measured_latency_ms=baseline_stats.p50_ms,
@@ -395,6 +423,8 @@ def resolve_whole_graph(
         best_model = base_model
         best_stats = baseline_stats
         fell_back_to_baseline = True
+
+    onnx.checker.check_model(best_model)
 
     lockfile = PonnXLockfile(
         choices=dict(best_choices),

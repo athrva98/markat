@@ -509,16 +509,31 @@ def test_export_ponnx_lift_site_and_baseline_subgraph_edges() -> None:
     assert w_names2 == ["lin.weight"]
     assert len(list(sub_gm2.graph.nodes)) > 0
 
-    # Unsupported module in _extract_baseline_fx_subgraph raises ValueError
-    site_drop = ChoiceSiteSpec(
+    # Unsupported parameterized module in _extract_baseline_fx_subgraph raises ValueError
+    class _UnsupportedMod(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.p = nn.Parameter(torch.zeros(1))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x + self.p
+
+    g_unsup = fx.Graph()
+    x_u = g_unsup.placeholder("x")
+    n_u = g_unsup.call_module("unsup", (x_u,))
+    g_unsup.output(n_u)
+    root_u = nn.Module()
+    root_u.unsup = _UnsupportedMod()
+    gm_u = fx.GraphModule(root_u, g_unsup)
+    site_unsup = ChoiceSiteSpec(
         site_id="s2",
         choice_group_id="g2",
-        nodes=(drop_node,),
-        input_names=(ph.name,),
-        output_names=(drop_node.name,),
+        nodes=(n_u,),
+        input_names=(x_u.name,),
+        output_names=(n_u.name,),
     )
     with pytest.raises(ValueError, match="Unsupported module type"):
-        _extract_baseline_fx_subgraph(gm, site_drop, [ph], {})
+        _extract_baseline_fx_subgraph(gm_u, site_unsup, [x_u], {})
 
 
 def test_export_ponnx_island_cost_baseline_and_materializer_edges() -> None:
@@ -646,3 +661,153 @@ def test_export_ponnx_tuple_output_with_none_and_zero_expansions() -> None:
     assert len(proto.graph.output) == 1
     assert report.validation_report is not None
     assert report.validation_report.valid is True
+
+
+def test_export_ponnx_expanded_baseline_modules_and_folding() -> None:
+    """Cover newly supported baseline nn.Modules, quantized leaves, MHA, and static folding."""
+    import operator
+    import torch.fx as fx
+    from markat.ponnx.exporter import (
+        _call_half_precision_conv2d,
+        _call_int8_weight_only_linear,
+        _fold_static_shape_queries,
+        _tuple_element_specs,
+    )
+    from markat.quantization.ops import (
+        HalfPrecisionConv2d,
+        HalfPrecisionLinear,
+        INT8WeightOnlyLinear,
+        QuantScheme,
+        StaticINT8QDQLinear,
+    )
+    from markat.structure.ops import LowRankLinear
+
+    # 1. 1D CNN + ConvTranspose1d + BatchNorm1d + GroupNorm + LeakyReLU + Flatten + Dropout + Identity
+    class _Model1D(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.c1 = nn.Conv1d(4, 4, 3, padding=1)
+            self.bn1 = nn.BatchNorm1d(4)
+            self.ct1 = nn.ConvTranspose1d(4, 4, 2, stride=2)
+            self.gn = nn.GroupNorm(2, 4)
+            self.act = nn.LeakyReLU(0.1)
+            self.drop = nn.Dropout(0.1)
+            self.ident = nn.Identity()
+            self.flat = nn.Flatten()
+            self.fc = nn.Linear(4 * 16, 4)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            h = self.act(self.gn(self.ct1(self.bn1(self.c1(x)))))
+            return self.fc(self.flat(self.ident(self.drop(h))))
+
+    m1 = _Model1D().eval()
+    x1 = torch.randn(1, 4, 8)
+    p1, r1 = export_ponnx(m1, x1, max_k=2)
+    assert r1.validation_report is not None and r1.validation_report.valid
+
+    # 2. 3D CNN + BatchNorm3d
+    class _Model3D(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.c3 = nn.Conv3d(2, 2, 3, padding=1)
+            self.bn3 = nn.BatchNorm3d(2)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.bn3(self.c3(x))
+
+    m3 = _Model3D().eval()
+    p3, r3 = export_ponnx(m3, torch.randn(1, 2, 4, 4, 4), max_k=2)
+    assert r3.validation_report is not None and r3.validation_report.valid
+
+    # 3. 2D ConvTranspose2d + AvgPool2d + HalfPrecisionConv2d + HalfPrecisionLinear + INT8WeightOnlyLinear + LowRankLinear
+    class _ModelQuantAndPool(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.ct2 = nn.ConvTranspose2d(4, 4, 2, stride=2)
+            self.pool = nn.AvgPool2d(2)
+            self.hp_conv = HalfPrecisionConv2d(nn.Conv2d(4, 4, 1), QuantScheme.BF16)
+            self.hp_lin = HalfPrecisionLinear(nn.Linear(4, 4), QuantScheme.BF16)
+            self.w8_lin = INT8WeightOnlyLinear(nn.Linear(4, 4))
+            self.qdq_lin = StaticINT8QDQLinear(nn.Linear(4, 4))
+            self.lr_lin = LowRankLinear(4, 2, 4, torch.randn(2, 4), torch.randn(4, 2), torch.zeros(4))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            h = self.hp_conv(self.pool(self.ct2(x))).mean(dim=(-2, -1))
+            return self.lr_lin(self.qdq_lin(self.w8_lin(self.hp_lin(h))))
+
+    mq = _ModelQuantAndPool().eval()
+    pq, rq = export_ponnx(mq, torch.randn(1, 4, 4, 4), max_k=2)
+    assert rq.validation_report is not None and rq.validation_report.valid
+    assert _call_half_precision_conv2d(torch.randn(1, 4, 2, 2), mq.hp_conv.qweight, None, 1, 0, 1, 1).shape == (1, 4, 2, 2)
+    assert _call_int8_weight_only_linear(torch.randn(1, 4), mq.w8_lin.qweight, mq.w8_lin.scales, None).shape == (1, 4)
+
+    # 4. MultiheadAttention with separate q/k/v projections and attn_mask / key_padding_mask
+    class _ModelMHA(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.mha = nn.MultiheadAttention(8, 2, kdim=4, vdim=4, batch_first=True)
+
+        def forward(self, q: torch.Tensor, k: torch.Tensor, mask: torch.Tensor, kpm: torch.Tensor) -> torch.Tensor:
+            out, _ = self.mha(q, k, k, attn_mask=mask, key_padding_mask=kpm, need_weights=False)
+            return out
+
+    mmha = _ModelMHA().eval()
+    pmha, rmha = export_ponnx(
+        mmha,
+        (torch.randn(1, 3, 8), torch.randn(1, 3, 4), torch.zeros(3, 3), torch.zeros(1, 3, dtype=torch.bool)),
+        max_k=2,
+    )
+    assert rmha.validation_report is not None and rmha.validation_report.valid
+
+    # 5. _fold_static_shape_queries: size(), dim(), dtype, device, slice, _assert(True)
+    g = fx.Graph()
+    gx = g.placeholder("x")
+    gx.meta["val"] = torch.empty(2, 4, 8)
+    s_all = g.call_method("size", (gx,))
+    s_dim = g.call_method("dim", (gx,))
+    s_slice = g.call_function(operator.getitem, (s_all, slice(-2, None, None)))
+    s_dt = g.call_function(getattr, (gx, "dtype"))
+    s_dev = g.call_function(getattr, (gx, "device"))
+    s_eq = g.call_function(operator.eq, (s_dim, 3))
+    g.call_function(torch._assert, (s_eq, "bad dim"))
+    s_zeros = g.call_function(torch.zeros, (s_slice,), {"dtype": s_dt, "device": s_dev})
+    g.output(s_zeros)
+    fgm = fx.GraphModule(nn.Module(), g)
+    _fold_static_shape_queries(fgm)
+    assert not any(n.target is torch._assert for n in fgm.graph.nodes)
+
+    # 6. _tuple_element_specs tensor_meta fallback
+    g_tm = fx.Graph()
+    n_tm = g_tm.placeholder("p")
+    class _FakeTM:
+        shape = (2, 3)
+        dtype = torch.float32
+    n_tm.meta["tensor_meta"] = (_FakeTM(), None)
+    assert _tuple_element_specs(n_tm) == [((2, 3), torch.float32), None]
+
+    # 7. fx.GraphModule get_attr inside _extract_baseline_fx_subgraph
+    from markat.egraph.choice_partitioner import ChoiceSiteSpec
+    from markat.ponnx.exporter import _extract_baseline_fx_subgraph
+
+    inner_g = fx.Graph()
+    ix = inner_g.placeholder("x")
+    inner_g.output(ix)
+    inner_gm = fx.GraphModule(nn.Module(), inner_g)
+
+    outer_g = fx.Graph()
+    ox = outer_g.placeholder("x")
+    ogm = outer_g.get_attr("sub_gm")
+    ocall = outer_g.call_function(lambda fn, v: fn(v), (ogm, ox))
+    outer_g.output(ocall)
+    outer_root = nn.Module()
+    outer_root.sub_gm = inner_gm
+    outer_mod = fx.GraphModule(outer_root, outer_g)
+    site_gm_attr = ChoiceSiteSpec(
+        site_id="s_gm",
+        choice_group_id="g_gm",
+        nodes=(ogm, ocall),
+        input_names=(ox.name,),
+        output_names=(ocall.name,),
+    )
+    sub_gm_attr, _, _, _ = _extract_baseline_fx_subgraph(outer_mod, site_gm_attr, [ox], {})
+    assert hasattr(sub_gm_attr, "sub_gm")

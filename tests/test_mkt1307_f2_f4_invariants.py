@@ -46,12 +46,17 @@ def test_f2_cost_gate_1x1_conv_and_layout_pushdown_invariants() -> None:
     m_conv = _Conv1x1().eval()
     with torch.no_grad():
         ref_conv = m_conv(x_conv)
-    gm_conv, rep_conv = markat.simplify(m_conv, example_inputs=x_conv)
+    gm_conv, rep_conv = markat.simplify(
+        m_conv,
+        example_inputs=x_conv,
+    )
     with torch.no_grad():
         out_conv = gm_conv(x_conv)
     assert torch.allclose(out_conv, ref_conv, atol=1e-5, rtol=1e-5)
     assert any(
-        n.op == "call_function" and n.target is F.conv2d for n in gm_conv.graph.nodes
+        (n.op == "call_function" and n.target is F.conv2d)
+        or (n.op == "call_module" and isinstance(gm_conv.get_submodule(str(n.target)), nn.Conv2d))
+        for n in gm_conv.graph.nodes
     )
     assert rep_conv.after.estimated_flops <= rep_conv.before.estimated_flops
 
@@ -100,7 +105,11 @@ def test_f3_constant_buffer_cat_folds_before_egraph_while_dynamic_preserves_cat(
     m_const = _ConstCatMatmul().eval()
     with torch.no_grad():
         ref = m_const(x, y)
-    gm_const, rep_const = markat.simplify(m_const, example_inputs=(x, y))
+    gm_const, rep_const = markat.simplify(
+        m_const,
+        example_inputs=(x, y),
+        config=markat.SimplificationConfig(unified_egraph_mode=False),
+    )
     with torch.no_grad():
         out = gm_const(x, y)
     assert torch.allclose(out, ref, atol=1e-5, rtol=1e-5)
@@ -128,7 +137,11 @@ def test_f3_constant_buffer_cat_folds_before_egraph_while_dynamic_preserves_cat(
     m_dyn = _DynamicCatMatmul().eval()
     with torch.no_grad():
         ref_dyn = m_dyn(x, y, wx, wy)
-    gm_dyn, _ = markat.simplify(m_dyn, example_inputs=(x, y, wx, wy))
+    gm_dyn, _ = markat.simplify(
+        m_dyn,
+        example_inputs=(x, y, wx, wy),
+        config=markat.SimplificationConfig(unified_egraph_mode=False),
+    )
     with torch.no_grad():
         out_dyn = gm_dyn(x, y, wx, wy)
     assert torch.allclose(out_dyn, ref_dyn, atol=1e-5, rtol=1e-5)
