@@ -186,6 +186,12 @@ class _SaturationSpy:
         self._fires.update(triggered)
         return triggered
 
+    def saturate_stratified(self, rules, **kwargs):
+        triggered = self._inner.saturate_stratified(rules, **kwargs)
+        self._peaks.append(self._inner.num_nodes)
+        self._fires.update(triggered)
+        return triggered
+
 
 def _simplify_with_spy(model, inputs, *, seed: int):
     """Run :func:`markat.simplify` with the peak-e-graph instrumentation on."""

@@ -2496,7 +2496,8 @@ def _make_enode_cost_inner(
             # the guard approve splices whose printed traffic rose.
             axis, start, end = (int(value) for value in enode.attrs[:3])
             source = list(arg_shapes[0])
-            source[axis] = end - start
+            if -len(source) <= axis < len(source):
+                source[axis] = end - start
             out_n = _numel_from_shape(tuple(source), bindings=resolved)
             flops = 0.0
             mem_bytes = float(out_n) * dt_bytes * 0.15
@@ -5418,6 +5419,12 @@ def run_egraph_simplification(
             rules.extend(affine_fold_rule_names())
         rules.extend(idiom_structured_rule_names())
         rules.extend(multistream_zipper_rule_names())
+        if not config.enable_horizontal_fusion:
+            rules = [
+                r
+                for r in rules
+                if "horizontal" not in r and r != "matmul_concat_fuse"
+            ]
     if os.environ.get("MARKAT_SDPA_HEAD_RESTRUCTURE", "").strip().lower() in {"1", "true", "yes", "on"}:
         rules.extend(sdpa_head_rule_names())
     cost_model = RooflineCostModel(hardware)
