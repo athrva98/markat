@@ -676,6 +676,7 @@ def test_simplify_records_resynthesis_skipped_when_consumers_disabled() -> None:
         ref = model(x)
     decomposed = torch.export.export(model, (x,)).run_decompositions().module()
     config = SimplificationConfig(
+        unified_egraph_mode=False,
         algebraic=AlgebraicConfig(enabled=True, enable_horizontal_fusion=False),
         structural=StructuralConfig(enabled=False),
         quantization=QuantizationConfig(enabled=False),
