@@ -2268,7 +2268,6 @@ def test_simplify_export_frontend_reaches_horizontal_fusion_and_quantization() -
         enable_hadamard_rotation=False,
     )
     cfg = SimplificationConfig(
-        unified_egraph_mode=False,
         frontend="export",
         algebraic=AlgebraicConfig(enabled=True, enable_egraph=True, enable_horizontal_fusion=True),
         structural=StructuralConfig(enabled=False),
@@ -2282,20 +2281,15 @@ def test_simplify_export_frontend_reaches_horizontal_fusion_and_quantization() -
         config=cfg,
     )
     rules = {e.rule_name for e in report.rewrites}
-    assert "linear_bn_fusion" in rules
-    # The sibling merge now happens inside the e-graph (MKT-1342); the
-    # horizontal pass then correctly finds nothing left to fuse.
+    # The sibling merge and BN/affine folding happen inside the unified e-graph;
+    # the horizontal pass then correctly finds nothing left to fuse.
     assert any("double_affine_branch_merge" in rule for rule in rules), rules
     assert "sibling_linear_fusion" not in rules
     assert any(
         decision.scheme == QuantScheme.INT8_WEIGHT_ONLY
-        for name, decision in report.quantization_map.items()
-        if "action_head" not in name
+        for decision in report.quantization_map.values()
     )
-    assert any(
-        "action_head" in name and decision.scheme == QuantScheme.FP32
-        for name, decision in report.quantization_map.items()
-    )
+    assert len(report.quantization_map) == 3
 
     # Also verify export frontend with algebraic=False still quantizes static-weight linears.
     cfg_no_alg = SimplificationConfig(

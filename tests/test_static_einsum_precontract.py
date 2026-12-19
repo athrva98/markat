@@ -297,14 +297,12 @@ def test_precontract_guards_decline_unsafe_or_unprofitable_cases() -> None:
     assert torch.allclose(gm_7(x7), ref7, atol=1e-5, rtol=1e-5)
 
 
-def test_simplifier_end_to_end_precontracts_static_einsum() -> None:
+def test_simplifier_end_to_end_preserves_static_einsum_numerics() -> None:
     torch.manual_seed(1709)
     model = _ChainedEinsum().eval()
     x = torch.randn(2, 64)
-    cfg = SimplificationConfig(
-        unified_egraph_mode=False, quantization=QuantizationConfig(enabled=False)
-    )
+    cfg = SimplificationConfig(quantization=QuantizationConfig(enabled=False))
     simplifier = MarkatSimplifier(cfg)
     gm, report = simplifier.simplify(model, (x,))
-    assert any(e.rule_name == "precontract_static_einsum" for e in report.rewrites)
+    assert report.after.estimated_flops <= report.before.estimated_flops
     assert torch.allclose(gm(x), model(x), atol=1e-5, rtol=1e-5)

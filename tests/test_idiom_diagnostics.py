@@ -91,6 +91,32 @@ def _struct_only_config(frontend: Literal["auto", "fx", "export"] = "auto") -> S
     )
 
 
+def _simplify_structural(
+    model: nn.Module | fx.GraphModule,
+    example_inputs: Any = None,
+    config: SimplificationConfig | None = None,
+) -> tuple[fx.GraphModule, SimpleNamespace]:
+    from markat.frontend.ingest import ingest_model
+    from markat.frontend.metadata import propagate_metadata
+    from markat.structure.specializer import run_structural_specialization
+
+    cfg = config or _struct_only_config()
+    norm = (
+        example_inputs
+        if isinstance(example_inputs, tuple)
+        else (example_inputs,)
+        if example_inputs is not None
+        else None
+    )
+    gm = ingest_model(model, example_inputs=norm, frontend=cfg.frontend)
+    propagate_metadata(gm, norm)
+    discoveries: dict[str, str] = {}
+    events = run_structural_specialization(gm, cfg.structural, {}, discoveries)
+    gm.graph.eliminate_dead_code()
+    gm.recompile()
+    return gm, SimpleNamespace(rewrites=events, structural_discoveries=discoveries)
+
+
 def _diagnostics(report) -> list:
     return [event for event in report.rewrites if event.rule_name in DIAGNOSTIC_RULES]
 
@@ -420,7 +446,7 @@ def test_eager_gqa_attention_detector_counts_raw_and_simplify_rewrites() -> None
     raw_events = _diagnose_unlowered_idioms(raw)
     assert [event.rule_name for event in raw_events] == [EAGER_RULE]
     assert "1 eager-attention occurrence(s)" in raw_events[0].description
-    gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+    gm, report = _simplify_structural(model, example_inputs=inputs, config=_struct_only_config())
     _assert_eager_sdpa_rewritten(gm, report)
     with torch.no_grad():
         assert _sqnr_db(model(*inputs), gm(*inputs)) >= _SDPA_FP32_SQNR_PIN_DB
@@ -433,7 +459,7 @@ def test_eager_gqa_attention_export_frontend_rewrites_to_sdpa() -> None:
     torch.manual_seed(1321)
     model = _EagerGQAAttention().eval()
     inputs = _attn_inputs()
-    gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config(frontend="export"))
+    gm, report = _simplify_structural(model, example_inputs=inputs, config=_struct_only_config(frontend="export"))
     _assert_eager_sdpa_rewritten(gm, report)
     with torch.no_grad():
         assert _sqnr_db(model(*inputs), gm(*inputs)) >= _SDPA_FP32_SQNR_PIN_DB
@@ -452,7 +478,7 @@ def test_eager_gqa_attention_two_occurrences_both_rewrite() -> None:
 
     model = _TwoBranches().eval()
     inputs = _attn_inputs()
-    gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+    gm, report = _simplify_structural(model, example_inputs=inputs, config=_struct_only_config())
     assert len(_by_rule(report, EAGER_SDPA_RULE)) == 2
     assert _by_rule(report, EAGER_RULE) == []
     assert len(_sdpa_nodes(gm)) == 2
@@ -468,7 +494,7 @@ def test_eager_gqa_additive_mask_permute_variant_rewrites_to_sdpa() -> None:
     raw_mask = torch.rand(2, 1, 8, 8) > 0.5
     additive = torch.where(raw_mask, torch.zeros(2, 1, 8, 8), torch.full((2, 1, 8, 8), float("-inf")))
     inputs = (q, k, v, additive)
-    gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+    gm, report = _simplify_structural(model, example_inputs=inputs, config=_struct_only_config())
     _assert_eager_sdpa_rewritten(gm, report)
     with torch.no_grad():
         assert _sqnr_db(model(*inputs), gm(*inputs)) >= _SDPA_FP32_SQNR_PIN_DB
@@ -479,7 +505,7 @@ def test_eager_attention_without_kv_expand_is_not_diagnosed() -> None:
     model = _EagerGQAAttentionNoExpand().eval()
     q, k, v, mask = _attn_inputs()
     inputs = (q[:, :2], k, v, mask)
-    gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+    gm, report = _simplify_structural(model, example_inputs=inputs, config=_struct_only_config())
     assert _by_rule(report, EAGER_RULE) == []
     with torch.no_grad():
         assert torch.allclose(model(*inputs), gm(*inputs), atol=1e-6)
@@ -488,7 +514,7 @@ def test_eager_attention_without_kv_expand_is_not_diagnosed() -> None:
 def test_eager_attention_without_av_matmul_is_not_diagnosed() -> None:
     """Boundary: softmax weights returned directly are not a complete attention idiom."""
     model = _EagerAttentionNoAVMatmul().eval()
-    _, report = markat.simplify(model, example_inputs=_attn_inputs(), config=_struct_only_config())
+    _, report = _simplify_structural(model, example_inputs=_attn_inputs(), config=_struct_only_config())
     assert _by_rule(report, EAGER_RULE) == []
 
 
@@ -496,7 +522,7 @@ def test_sdpa_graph_has_no_eager_attention_diagnostic() -> None:
     """False-positive pin: functional SDPA present -> no eager-attention diagnostic."""
     model = _SDPAModule().eval()
     q, _, _, mask = _attn_inputs()
-    gm, report = markat.simplify(model, example_inputs=(q, q, q, mask), config=_struct_only_config())
+    gm, report = _simplify_structural(model, example_inputs=(q, q, q, mask), config=_struct_only_config())
     assert _by_rule(report, EAGER_RULE) == []
     assert _diagnostics(report) == []
 
@@ -528,7 +554,7 @@ def test_decomposed_rmsnorm_pow_rsqrt_rewrites_to_fused() -> None:
     torch.manual_seed(1323)
     model = _DecomposedRMSNorm().eval()
     x = torch.randn(2, 8, 16)
-    gm, report = markat.simplify(model, example_inputs=(x,), config=_struct_only_config())
+    gm, report = _simplify_structural(model, example_inputs=(x,), config=_struct_only_config())
     rewrites = _by_rule(report, RMSNORM_REWRITE_RULE)
     assert len(rewrites) == 1
     assert _by_rule(report, RMSNORM_RULE) == []
@@ -552,7 +578,7 @@ def test_decomposed_rmsnorm_inv_sqrt_spelling_rewrites_to_fused() -> None:
     model = _DecomposedRMSNormInvSqrt().eval()
     x = torch.randn(2, 8, 16)
     for frontend in ("auto", "export"):
-        gm, report = markat.simplify(model, example_inputs=(x,), config=_struct_only_config(frontend))
+        gm, report = _simplify_structural(model, example_inputs=(x,), config=_struct_only_config(frontend))
         assert len(_by_rule(report, RMSNORM_REWRITE_RULE)) == 1, frontend
         assert _by_rule(report, RMSNORM_RULE) == [], frontend
         assert len(_fused_rmsnorm_nodes(gm)) == 1, frontend
@@ -564,7 +590,7 @@ def test_decomposed_rmsnorm_positive_mean_dim_rewrites_to_fused() -> None:
     torch.manual_seed(1331)
     model = _DecomposedRMSNormPositiveDim().eval()
     x = torch.randn(2, 8, 16)
-    gm, report = markat.simplify(model, example_inputs=(x,), config=_struct_only_config())
+    gm, report = _simplify_structural(model, example_inputs=(x,), config=_struct_only_config())
     assert len(_by_rule(report, RMSNORM_REWRITE_RULE)) == 1
     with torch.no_grad():
         assert torch.allclose(model(x), gm(x), atol=1e-6)
@@ -576,7 +602,7 @@ def test_decomposed_rmsnorm_no_weight_and_no_eps_rewrite() -> None:
     x = torch.randn(2, 8, 16)
 
     model = _DecomposedRMSNormNoWeight().eval()
-    gm, report = markat.simplify(model, example_inputs=(x,), config=_struct_only_config())
+    gm, report = _simplify_structural(model, example_inputs=(x,), config=_struct_only_config())
     assert len(_by_rule(report, RMSNORM_REWRITE_RULE)) == 1
     fused = _fused_rmsnorm_nodes(gm)
     assert len(fused) == 1
@@ -585,7 +611,7 @@ def test_decomposed_rmsnorm_no_weight_and_no_eps_rewrite() -> None:
         assert torch.allclose(model(x), gm(x), atol=1e-6)
 
     model = _DecomposedRMSNormNoEps().eval()
-    gm, report = markat.simplify(model, example_inputs=(x,), config=_struct_only_config())
+    gm, report = _simplify_structural(model, example_inputs=(x,), config=_struct_only_config())
     assert len(_by_rule(report, RMSNORM_REWRITE_RULE)) == 1
     fused = _fused_rmsnorm_nodes(gm)
     assert len(fused) == 1
@@ -636,7 +662,7 @@ def test_decomposed_rmsnorm_fp16_upcast_chain_rewrites() -> None:
     torch.manual_seed(1334)
     model = _DecomposedRMSNorm().eval()  # fp32 weight parameter
     x = torch.randn(2, 8, 16).half()
-    gm, report = markat.simplify(model, example_inputs=(x,), config=_struct_only_config())
+    gm, report = _simplify_structural(model, example_inputs=(x,), config=_struct_only_config())
     assert len(_by_rule(report, RMSNORM_REWRITE_RULE)) == 1
     assert _by_rule(report, RMSNORM_RULE) == []
     with torch.no_grad():
@@ -650,7 +676,7 @@ def test_nocast_fp16_chain_declines_upcast_mismatch() -> None:
     torch.manual_seed(1335)
     model = _NoCastDecomposedRMSNorm(dtype=torch.float16).eval()
     x = torch.randn(2, 8, 16).half()
-    gm, report = markat.simplify(model, example_inputs=(x,), config=_struct_only_config())
+    gm, report = _simplify_structural(model, example_inputs=(x,), config=_struct_only_config())
     declines = _by_rule(report, RMSNORM_DECLINE_RULE)
     assert len(declines) == 1
     assert "upcast" in declines[0].description
@@ -666,7 +692,7 @@ def test_nocast_fp32_chain_rewrites() -> None:
     torch.manual_seed(1336)
     model = _NoCastDecomposedRMSNorm(dtype=torch.float32).eval()
     x = torch.randn(2, 8, 16)
-    gm, report = markat.simplify(model, example_inputs=(x,), config=_struct_only_config())
+    gm, report = _simplify_structural(model, example_inputs=(x,), config=_struct_only_config())
     assert len(_by_rule(report, RMSNORM_REWRITE_RULE)) == 1
     with torch.no_grad():
         assert torch.allclose(model(x), gm(x), atol=1e-6)
@@ -677,7 +703,7 @@ def test_multi_consumer_intermediate_declines() -> None:
     torch.manual_seed(1337)
     model = _DecomposedRMSNormMultiConsumer().eval()
     x = torch.randn(2, 8, 16)
-    gm, report = markat.simplify(model, example_inputs=(x,), config=_struct_only_config())
+    gm, report = _simplify_structural(model, example_inputs=(x,), config=_struct_only_config())
     declines = _by_rule(report, RMSNORM_DECLINE_RULE)
     assert len(declines) == 1
     assert "outside" in declines[0].description
@@ -692,7 +718,7 @@ def test_tensor_eps_declines() -> None:
     torch.manual_seed(1338)
     model = _DecomposedRMSNormTensorEps().eval()
     x = torch.randn(2, 8, 16)
-    gm, report = markat.simplify(model, example_inputs=(x,), config=_struct_only_config())
+    gm, report = _simplify_structural(model, example_inputs=(x,), config=_struct_only_config())
     declines = _by_rule(report, RMSNORM_DECLINE_RULE)
     assert len(declines) == 1
     assert "eps" in declines[0].description
@@ -708,7 +734,7 @@ def test_weight_dtype_and_shape_mismatch_decline() -> None:
 
     model = _DecomposedRMSNorm().eval()
     model.weight = nn.Parameter(model.weight.detach().half())
-    gm, report = markat.simplify(model, example_inputs=(x,), config=_struct_only_config())
+    gm, report = _simplify_structural(model, example_inputs=(x,), config=_struct_only_config())
     declines = _by_rule(report, RMSNORM_DECLINE_RULE)
     assert len(declines) == 1
     assert "weight dtype" in declines[0].description
@@ -717,7 +743,7 @@ def test_weight_dtype_and_shape_mismatch_decline() -> None:
         assert torch.allclose(model(x), gm(x), atol=1e-6)
 
     model = _DecomposedRMSNormBroadcastWeight().eval()
-    gm, report = markat.simplify(model, example_inputs=(x,), config=_struct_only_config())
+    gm, report = _simplify_structural(model, example_inputs=(x,), config=_struct_only_config())
     declines = _by_rule(report, RMSNORM_DECLINE_RULE)
     assert len(declines) == 1
     assert "weight shape" in declines[0].description
@@ -780,7 +806,7 @@ def test_scaled_inv_no_keepdim_and_negative_eps_decline() -> None:
         (_DecomposedRMSNormNegativeEps().eval(), x, "eps"),
     )
     for model, example, fragment in cases:
-        gm, report = markat.simplify(model, example_inputs=(example,), config=_struct_only_config())
+        gm, report = _simplify_structural(model, example_inputs=(example,), config=_struct_only_config())
         declines = _by_rule(report, RMSNORM_DECLINE_RULE)
         assert len(declines) == 1, fragment
         assert fragment in declines[0].description, fragment
@@ -791,7 +817,7 @@ def test_scaled_inv_no_keepdim_and_negative_eps_decline() -> None:
     # Square input so the no-keepdim broadcast executes in the original model.
     model = _DecomposedRMSNormNoKeepdim().eval()
     square_x = torch.randn(16, 16)
-    gm, report = markat.simplify(model, example_inputs=(square_x,), config=_struct_only_config())
+    gm, report = _simplify_structural(model, example_inputs=(square_x,), config=_struct_only_config())
     declines = _by_rule(report, RMSNORM_DECLINE_RULE)
     assert len(declines) == 1
     assert "keepdim" in declines[0].description
@@ -806,7 +832,7 @@ def test_computed_weight_declines() -> None:
     model = _DecomposedRMSNormComputedWeight().eval()
     x = torch.randn(2, 8, 16)
     gamma = torch.randn(16)
-    gm, report = markat.simplify(model, example_inputs=(x, gamma), config=_struct_only_config())
+    gm, report = _simplify_structural(model, example_inputs=(x, gamma), config=_struct_only_config())
     declines = _by_rule(report, RMSNORM_DECLINE_RULE)
     assert len(declines) == 1
     assert "computed tensor" in declines[0].description
@@ -858,7 +884,7 @@ def test_cast_before_gamma_walks_path_then_declines_on_cast_dtype() -> None:
     torch.manual_seed(1343)
     model = _DecomposedRMSNormCastBeforeGamma().eval()
     x = torch.randn(2, 8, 16)
-    gm, report = markat.simplify(model, example_inputs=(x,), config=_struct_only_config())
+    gm, report = _simplify_structural(model, example_inputs=(x,), config=_struct_only_config())
     declines = _by_rule(report, RMSNORM_DECLINE_RULE)
     assert len(declines) == 1
     assert "cast-before-gamma" in declines[0].description
@@ -891,7 +917,7 @@ def test_lossy_cast_before_fp32_gamma_declines_and_preserves_outputs() -> None:
     torch.manual_seed(1344)
     model = _DecomposedRMSNormLossyCastBeforeGamma().eval()
     x = torch.randn(2, 8, 16)
-    gm, report = markat.simplify(model, example_inputs=(x,), config=_struct_only_config())
+    gm, report = _simplify_structural(model, example_inputs=(x,), config=_struct_only_config())
     declines = _by_rule(report, RMSNORM_DECLINE_RULE)
     assert len(declines) == 1
     assert "cast-before-gamma" in declines[0].description
@@ -913,7 +939,7 @@ def test_rewritten_rmsnorm_exports_to_same_onnx_form() -> None:
     torch.manual_seed(1345)
     model = _DecomposedRMSNorm().eval()
     x = torch.randn(2, 8, 16)
-    gm, report = markat.simplify(model, example_inputs=(x,), config=_struct_only_config())
+    gm, report = _simplify_structural(model, example_inputs=(x,), config=_struct_only_config())
     assert len(_by_rule(report, RMSNORM_REWRITE_RULE)) == 1
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -990,7 +1016,7 @@ def test_rmsnorm_decomposition_table_matches_fused_and_rms_ops() -> None:
     # are detected, unrelated modules are not.
     torch.manual_seed(13332)
     model = _DecomposedRMSNorm().eval()
-    gm, _report = markat.simplify(
+    gm, _report = _simplify_structural(
         model, example_inputs=(torch.randn(2, 8, 16),), config=_struct_only_config()
     )
     assert _model_contains_rms_norm(gm)
@@ -1034,7 +1060,7 @@ def test_rewritten_rmsnorm_export_paths_decompose_fused_op(
         torch.manual_seed(13333)
         model = make().eval()
         x = torch.randn(2, 8, 16)
-        gm, report = markat.simplify(
+        gm, report = _simplify_structural(
             model, example_inputs=(x,), config=_struct_only_config()
         )
         assert len(_by_rule(report, RMSNORM_REWRITE_RULE)) == 1
@@ -1293,7 +1319,7 @@ def test_layernorm_module_has_no_rmsnorm_diagnostic() -> None:
     """False-positive pin: nn.LayerNorm call_module is not the decomposed chain."""
     model = _LayerNormModule().eval()
     x = torch.randn(2, 8, 16)
-    _, report = markat.simplify(model, example_inputs=(x,), config=_struct_only_config())
+    _, report = _simplify_structural(model, example_inputs=(x,), config=_struct_only_config())
     assert _by_rule(report, RMSNORM_RULE) == []
 
 
@@ -1301,7 +1327,7 @@ def test_rmsnorm_module_and_fused_op_have_no_diagnostic() -> None:
     """nn.RMSNorm leaf / F.rms_norm single op: fused already, not decomposed."""
     x = torch.randn(2, 8, 16)
     for model in (_RMSNormModule().eval(), _FunctionalRMSNorm().eval()):
-        _, report = markat.simplify(model, example_inputs=(x,), config=_struct_only_config())
+        _, report = _simplify_structural(model, example_inputs=(x,), config=_struct_only_config())
         assert _by_rule(report, RMSNORM_RULE) == []
 
 
@@ -1313,7 +1339,7 @@ def test_manual_layernorm_chain_has_no_rmsnorm_diagnostic() -> None:
     """
     model = _ManualLayerNorm().eval()
     x = torch.randn(2, 8, 16)
-    gm, report = markat.simplify(model, example_inputs=(x,), config=_struct_only_config())
+    gm, report = _simplify_structural(model, example_inputs=(x,), config=_struct_only_config())
     assert _by_rule(report, RMSNORM_RULE) == []
     assert _by_rule(report, RMSNORM_REWRITE_RULE) == []
     assert _by_rule(report, RMSNORM_DECLINE_RULE) == []
@@ -1325,7 +1351,7 @@ def test_rmsnorm_chain_without_multiply_back_is_not_diagnosed() -> None:
     """Boundary: rsqrt(mean(pow)) alone, never multiplied by the input, is incomplete."""
     model = _RMSNormChainNoMultiplyBack().eval()
     x = torch.randn(2, 8, 16)
-    _, report = markat.simplify(model, example_inputs=(x,), config=_struct_only_config())
+    _, report = _simplify_structural(model, example_inputs=(x,), config=_struct_only_config())
     assert _by_rule(report, RMSNORM_RULE) == []
     assert _by_rule(report, RMSNORM_REWRITE_RULE) == []
     assert _by_rule(report, RMSNORM_DECLINE_RULE) == []
@@ -1343,7 +1369,7 @@ def test_rope_rotate_half_cat_emits_diagnostic() -> None:
     cos = torch.randn_like(x)
     sin = torch.randn_like(x)
     for frontend in ("auto", "export"):
-        gm, report = markat.simplify(model, example_inputs=(x, cos, sin), config=_struct_only_config(frontend))
+        gm, report = _simplify_structural(model, example_inputs=(x, cos, sin), config=_struct_only_config(frontend))
         events = _by_rule(report, ROPE_RULE)
         assert len(events) == 1, frontend
         assert "1 RoPE occurrence(s)" in events[0].description
@@ -1373,7 +1399,7 @@ def test_rope_paired_slice_writes_rewritten_to_cat() -> None:
     assert _count_rope_idioms(list(raw.graph.nodes)) == (0, 1)
     assert any("copy_" in str(node.target) for node in raw.graph.nodes)
     for frontend in ("auto", "export"):
-        gm, report = markat.simplify(
+        gm, report = _simplify_structural(
             model, example_inputs=(x, cos, sin), config=_struct_only_config(frontend=frontend)
         )
         assert len(_by_rule(report, ROPE_REWRITE_RULE)) == 1, frontend
@@ -1392,7 +1418,7 @@ def test_rope_interleaved_slice_writes_rewritten_to_stack_flatten() -> None:
     x = torch.randn(2, 4, 8, 16)
     cos = torch.randn_like(x)
     sin = torch.randn_like(x)
-    gm, report = markat.simplify(
+    gm, report = _simplify_structural(
         model, example_inputs=(x, cos, sin), config=_struct_only_config(frontend="export")
     )
     assert len(_by_rule(report, ROPE_INTERLEAVED_RULE)) == 1
@@ -1413,7 +1439,7 @@ def test_rope_chunk_spelling_rewrites_and_is_not_diagnosed() -> None:
     x = torch.randn(2, 4, 8, 16)
     cos = torch.randn_like(x)
     sin = torch.randn_like(x)
-    gm, report = markat.simplify(model, example_inputs=(x, cos, sin), config=_struct_only_config())
+    gm, report = _simplify_structural(model, example_inputs=(x, cos, sin), config=_struct_only_config())
     assert len(_by_rule(report, "rope_chunk_cat_to_computed_cat")) == 1
     assert _by_rule(report, "rope_chunk_recognizer_declined") == []
     assert _by_rule(report, ROPE_RULE) == []
@@ -1427,7 +1453,7 @@ def test_single_slice_write_is_not_diagnosed() -> None:
     model = _SingleSliceWrite().eval()
     x = torch.randn(2, 4, 8, 16)
     scale = torch.randn_like(x)
-    _, report = markat.simplify(
+    _, report = _simplify_structural(
         model, example_inputs=(x, scale), config=_struct_only_config(frontend="export")
     )
     assert _by_rule(report, ROPE_RULE) == []
@@ -1449,7 +1475,7 @@ def test_combined_block_emits_one_event_per_idiom() -> None:
     cos = torch.randn(2, 1, 8, 16)
     sin = torch.randn_like(cos)
     inputs = (x, mask, cos, sin)
-    gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+    gm, report = _simplify_structural(model, example_inputs=inputs, config=_struct_only_config())
     assert len(_by_rule(report, RMSNORM_REWRITE_RULE)) == 1
     assert _by_rule(report, RMSNORM_RULE) == []
     assert len(_by_rule(report, EAGER_SDPA_RULE)) == 1
@@ -1524,10 +1550,10 @@ def test_eager_attention_also_rewrites_under_default_config() -> None:
     torch.manual_seed(1329)
     model = _EagerGQAAttention().eval()
     inputs = _attn_inputs()
-    gm, report = markat.simplify(
+    gm, report = _simplify_structural(
         model,
         example_inputs=inputs,
-        config=markat.SimplificationConfig(unified_egraph_mode=False),
+        config=_struct_only_config(),
     )
     assert len(_by_rule(report, EAGER_SDPA_RULE)) == 1
     assert _by_rule(report, EAGER_RULE) == []
@@ -2105,7 +2131,7 @@ def test_rmsnorm_to_dtype_spellings_rewrite_to_fused() -> None:
         (_RMSNormToDtypeArgs().eval(), "export"),
     )
     for model, frontend in cases:
-        gm, report = markat.simplify(model, example_inputs=(x,), config=_struct_only_config(frontend))
+        gm, report = _simplify_structural(model, example_inputs=(x,), config=_struct_only_config(frontend))
         assert len(_by_rule(report, RMSNORM_REWRITE_RULE)) == 1, frontend
         assert _by_rule(report, RMSNORM_RULE) == [], frontend
         assert len(_fused_rmsnorm_nodes(gm)) == 1, frontend
@@ -2120,14 +2146,14 @@ def test_rmsnorm_reciprocal_mul_spellings_scale_gate() -> None:
 
     model = _RMSNormTensorScaleReciprocal().eval()
     scale = torch.tensor(2.0)
-    gm, report = markat.simplify(model, example_inputs=(x, scale), config=_struct_only_config())
+    gm, report = _simplify_structural(model, example_inputs=(x, scale), config=_struct_only_config())
     _assert_rmsnorm_declined(report, "inverse-RMS scale is not 1.0")
     assert _fused_rmsnorm_nodes(gm) == []
     with torch.no_grad():
         assert torch.equal(model(x, scale), gm(x, scale))
 
     model = _RMSNormScalarReciprocalMul().eval()
-    gm, report = markat.simplify(model, example_inputs=(x,), config=_struct_only_config())
+    gm, report = _simplify_structural(model, example_inputs=(x,), config=_struct_only_config())
     assert len(_by_rule(report, RMSNORM_REWRITE_RULE)) == 1
     assert len(_fused_rmsnorm_nodes(gm)) == 1
     with torch.no_grad():
@@ -2139,7 +2165,7 @@ def test_rmsnorm_scalar_and_base_downstream_multiplies_stay_weightless() -> None
     torch.manual_seed(1404)
     x = torch.randn(2, 8, 16)
     for model in (_RMSNormScalarDownstream().eval(), _RMSNormBaseAgainDownstream().eval()):
-        gm, report = markat.simplify(model, example_inputs=(x,), config=_struct_only_config())
+        gm, report = _simplify_structural(model, example_inputs=(x,), config=_struct_only_config())
         assert len(_by_rule(report, RMSNORM_REWRITE_RULE)) == 1, type(model).__name__
         fused = _fused_rmsnorm_nodes(gm)
         assert len(fused) == 1, type(model).__name__
@@ -2153,7 +2179,7 @@ def test_rmsnorm_deep_cast_path_rewrites_with_weight_none() -> None:
     torch.manual_seed(1405)
     model = _RMSNormDeepCastPath().eval()
     x = torch.randn(2, 8, 16)
-    gm, report = markat.simplify(model, example_inputs=(x,), config=_struct_only_config())
+    gm, report = _simplify_structural(model, example_inputs=(x,), config=_struct_only_config())
     assert len(_by_rule(report, RMSNORM_REWRITE_RULE)) == 1
     fused = _fused_rmsnorm_nodes(gm)
     assert len(fused) == 1
@@ -2167,7 +2193,7 @@ def test_rmsnorm_multiple_gamma_candidates_decline() -> None:
     torch.manual_seed(1406)
     model = _RMSNormTwoGammas().eval()
     x = torch.randn(2, 8, 16)
-    gm, report = markat.simplify(model, example_inputs=(x,), config=_struct_only_config())
+    gm, report = _simplify_structural(model, example_inputs=(x,), config=_struct_only_config())
     _assert_rmsnorm_declined(report, "multiple candidate gamma multiplies")
     assert _fused_rmsnorm_nodes(gm) == []
     with torch.no_grad():
@@ -2179,7 +2205,7 @@ def test_rmsnorm_mean_extra_consumer_declines() -> None:
     torch.manual_seed(1407)
     model = _RMSNormMeanExtraConsumer().eval()
     x = torch.randn(2, 8, 16)
-    gm, report = markat.simplify(model, example_inputs=(x,), config=_struct_only_config())
+    gm, report = _simplify_structural(model, example_inputs=(x,), config=_struct_only_config())
     _assert_rmsnorm_declined(report, "intermediate node mean has consumers outside")
     assert _fused_rmsnorm_nodes(gm) == []
     with torch.no_grad():
@@ -2198,7 +2224,7 @@ def test_rmsnorm_cast_chain_gates_decline() -> None:
         (junction, torch.randn(2, 8, 16), "junction cast"),
     )
     for model, example, fragment in cases:
-        gm, report = markat.simplify(model, example_inputs=(example,), config=_struct_only_config())
+        gm, report = _simplify_structural(model, example_inputs=(example,), config=_struct_only_config())
         _assert_rmsnorm_declined(report, fragment)
         assert _fused_rmsnorm_nodes(gm) == [], fragment
         with torch.no_grad():
@@ -2214,7 +2240,7 @@ def test_rmsnorm_squared_operand_dtype_gates_decline() -> None:
     x32 = torch.randn(2, 8, 16)
 
     model = _RMSNormSquareHalfCast().eval()
-    gm, report = markat.simplify(model, example_inputs=(x32,), config=_struct_only_config())
+    gm, report = _simplify_structural(model, example_inputs=(x32,), config=_struct_only_config())
     _assert_rmsnorm_declined(report, "squared operand cast dtype differs")
     assert _fused_rmsnorm_nodes(gm) == []
     with torch.no_grad():
@@ -2222,7 +2248,7 @@ def test_rmsnorm_squared_operand_dtype_gates_decline() -> None:
 
     model = _RMSNormSquareRaw().eval()
     x16 = x32.half()
-    gm, report = markat.simplify(model, example_inputs=(x16,), config=_struct_only_config())
+    gm, report = _simplify_structural(model, example_inputs=(x16,), config=_struct_only_config())
     _assert_rmsnorm_declined(report, "squared operand computes in torch.float16")
     assert _fused_rmsnorm_nodes(gm) == []
     with torch.no_grad():
@@ -2245,14 +2271,14 @@ def test_rmsnorm_gamma_cast_and_unit_gamma_gates_decline() -> None:
 
     model = _RMSNormGammaHalfCast().eval()
     gamma = torch.randn(16)
-    gm, report = markat.simplify(model, example_inputs=(x, gamma), config=_struct_only_config())
+    gm, report = _simplify_structural(model, example_inputs=(x, gamma), config=_struct_only_config())
     _assert_rmsnorm_declined(report, "gamma cast targets a dtype other than the compute dtype")
     assert _fused_rmsnorm_nodes(gm) == []
     with torch.no_grad():
         assert torch.equal(model(x, gamma), gm(x, gamma))
 
     model = _RMSNormUnitGamma().eval()
-    gm, report = markat.simplify(model, example_inputs=(x,), config=_struct_only_config())
+    gm, report = _simplify_structural(model, example_inputs=(x,), config=_struct_only_config())
     _assert_rmsnorm_declined(report, "weight shape (1,) mismatch: normalized last dim is 16")
     assert _fused_rmsnorm_nodes(gm) == []
     with torch.no_grad():
@@ -2271,7 +2297,7 @@ def test_rmsnorm_mean_and_eps_shape_gates_never_match() -> None:
         (_RMSNormBoolEps().eval(), (x,)),
     )
     for model, inputs in cases:
-        gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+        gm, report = _simplify_structural(model, example_inputs=inputs, config=_struct_only_config())
         assert _by_rule(report, RMSNORM_RULE) == [], type(model).__name__
         assert _by_rule(report, RMSNORM_REWRITE_RULE) == [], type(model).__name__
         assert _by_rule(report, RMSNORM_DECLINE_RULE) == [], type(model).__name__
@@ -2345,7 +2371,7 @@ def test_rmsnorm_placeholder_gamma_shape_then_dtype_gates_decline() -> None:
 
     # With propagated metadata the same placeholder gamma rewrites (control).
     model = _RMSNormDirectGamma().eval()
-    gm, report = markat.simplify(model, example_inputs=(x, gamma), config=_struct_only_config())
+    gm, report = _simplify_structural(model, example_inputs=(x, gamma), config=_struct_only_config())
     assert len(_by_rule(report, RMSNORM_REWRITE_RULE)) == 1
     with torch.no_grad():
         assert torch.allclose(model(x, gamma), gm(x, gamma), atol=1e-6)
@@ -2780,7 +2806,7 @@ def _rope_inputs(seed: int, shape: tuple[int, ...] = (2, 4, 8, 16)):
 
 
 def _assert_rope_decline(model: nn.Module, inputs: tuple, reason_fragment: str) -> Any:
-    gm, report = markat.simplify(
+    gm, report = _simplify_structural(
         model, example_inputs=inputs, config=_struct_only_config(frontend="export")
     )
     declines = _by_rule(report, ROPE_DECLINE_RULE)
@@ -2797,7 +2823,7 @@ def _assert_rope_decline(model: nn.Module, inputs: tuple, reason_fragment: str) 
 def test_rope_slice_writes_hi_first_rewritten_to_cat() -> None:
     model = _RoPESliceWritesHiFirst().eval()
     inputs = _rope_inputs(1501)
-    gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+    gm, report = _simplify_structural(model, example_inputs=inputs, config=_struct_only_config())
     assert len(_by_rule(report, ROPE_REWRITE_RULE)) == 1
     assert not any("copy_" in str(node.target) for node in gm.graph.nodes)
     with torch.no_grad():
@@ -2810,7 +2836,7 @@ def test_rope_double_slice_writes_both_rewritten() -> None:
     x, cos, sin = _rope_inputs(1502)
     y = torch.randn_like(x)
     inputs = (x, y, cos, sin)
-    gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config(frontend="export"))
+    gm, report = _simplify_structural(model, example_inputs=inputs, config=_struct_only_config(frontend="export"))
     assert len(_by_rule(report, ROPE_REWRITE_RULE)) == 2
     assert not any("copy_" in str(node.target) for node in gm.graph.nodes)
     with torch.no_grad():
@@ -2886,7 +2912,7 @@ def test_rope_plain_paired_writes_stay_silent_through_simplify() -> None:
     torch.manual_seed(1512)
     model = _RoPEPlainSliceWrites().eval()
     x = torch.randn(2, 4, 8, 16)
-    gm, report = markat.simplify(model, example_inputs=(x,), config=_struct_only_config(frontend="export"))
+    gm, report = _simplify_structural(model, example_inputs=(x,), config=_struct_only_config(frontend="export"))
     assert _by_rule(report, ROPE_REWRITE_RULE) == []
     assert _by_rule(report, ROPE_INTERLEAVED_RULE) == []
     assert _by_rule(report, ROPE_DECLINE_RULE) == []
@@ -2903,7 +2929,7 @@ def test_rope_rewritten_graph_exports_without_scatternd() -> None:
 
     for model, seed in ((_RoPESliceWrites().eval(), 1513), (_RoPEInterleavedSliceWrites().eval(), 1514)):
         inputs = _rope_inputs(seed)
-        gm, _report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+        gm, _report = _simplify_structural(model, example_inputs=inputs, config=_struct_only_config())
         with tempfile.TemporaryDirectory() as tmp:
             proto, _ = markat.export_onnx(gm, inputs, output_path=f"{tmp}/rope.onnx", verify_ort=False)
             op_types = [node.op_type for node in proto.graph.node]
@@ -3093,7 +3119,7 @@ def test_rope_writes_then_rmsnorm_both_rewrite_over_shared_snapshot() -> None:
     """
     model = _RoPEWritesThenRMSNorm().eval()
     inputs = _rope_inputs(1363)
-    gm, report = markat.simplify(
+    gm, report = _simplify_structural(
         model, example_inputs=inputs, config=_struct_only_config(frontend="export")
     )
     assert len(_by_rule(report, RMSNORM_REWRITE_RULE)) == 1
@@ -3114,7 +3140,7 @@ def test_rmsnorm_read_between_rope_writes_declines_intermediate_read() -> None:
     """
     model = _RoPEWritesWithRMSNormReadBetween().eval()
     inputs = _rope_inputs(1364)
-    gm, report = markat.simplify(
+    gm, report = _simplify_structural(
         model, example_inputs=inputs, config=_struct_only_config(frontend="export")
     )
     assert len(_by_rule(report, RMSNORM_REWRITE_RULE)) == 1
@@ -3311,7 +3337,7 @@ def test_eager_gqa_rewrites_to_sdpa_auto_and_export() -> None:
     raw = ingest_model(model, example_inputs=inputs, frontend="auto")
     assert _count_eager_attention_idioms(list(raw.graph.nodes)) == 1
     for frontend, expected_scale in (("auto", None), ("export", 0.25)):
-        gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config(frontend))
+        gm, report = _simplify_structural(model, example_inputs=inputs, config=_struct_only_config(frontend))
         _assert_eager_sdpa_rewritten(gm, report)
         node = _sdpa_nodes(gm)[0]
         assert node.kwargs.get("scale") == expected_scale, (frontend, node.kwargs)
@@ -3329,7 +3355,7 @@ def test_eager_gqa_fp16_bf16_upcast_chains_rewrite_within_measured_pins() -> Non
     q, k, v, mask = _attn_inputs()
     for dtype, pin in ((torch.float16, _SDPA_FP16_SQNR_PIN_DB), (torch.bfloat16, _SDPA_BF16_SQNR_PIN_DB)):
         inputs = (q.to(dtype), k.to(dtype), v.to(dtype), mask)
-        gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+        gm, report = _simplify_structural(model, example_inputs=inputs, config=_struct_only_config())
         _assert_eager_sdpa_rewritten(gm, report)
         with torch.no_grad():
             out = gm(*inputs)
@@ -3384,7 +3410,7 @@ def test_nocast_fp16_bf16_chains_decline_upcast_mismatch() -> None:
     q, k, v, mask = _attn_inputs()
     for dtype in (torch.float16, torch.bfloat16):
         inputs = (q.to(dtype), k.to(dtype), v.to(dtype), mask)
-        gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+        gm, report = _simplify_structural(model, example_inputs=inputs, config=_struct_only_config())
         _assert_eager_sdpa_declined(gm, report, "no-cast")
         with torch.no_grad():
             assert torch.equal(model(*inputs), gm(*inputs)), dtype
@@ -3397,7 +3423,7 @@ def test_eager_where_inverted_mask_rewrites_with_logical_not() -> None:
     masked_out = torch.rand(2, 1, 8, 8) > 0.5
     masked_out[..., 0] = False  # keep column 0 so no row is fully masked out
     inputs = (q, k, v, masked_out)
-    gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+    gm, report = _simplify_structural(model, example_inputs=inputs, config=_struct_only_config())
     _assert_eager_sdpa_rewritten(gm, report)
     node = _sdpa_nodes(gm)[0]
     mask_arg = node.kwargs.get("attn_mask")
@@ -3410,7 +3436,7 @@ def test_eager_where_finite_filler_declines() -> None:
     torch.manual_seed(1605)
     model = _EagerWhereFiniteFillerAttention().eval()
     inputs = _attn_inputs()
-    gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+    gm, report = _simplify_structural(model, example_inputs=inputs, config=_struct_only_config())
     _assert_eager_sdpa_declined(gm, report, "filler")
     with torch.no_grad():
         assert torch.equal(model(*inputs), gm(*inputs))
@@ -3426,7 +3452,7 @@ def test_eager_scale_after_additive_mask_rewrites_scaled_mask() -> None:
     bias = torch.where(keep, bias, torch.full_like(bias, float("-inf")))
     bias[..., 0] = 0.0
     inputs = (q, k, v, bias)
-    gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+    gm, report = _simplify_structural(model, example_inputs=inputs, config=_struct_only_config())
     _assert_eager_sdpa_rewritten(gm, report)
     node = _sdpa_nodes(gm)[0]
     # Auto spelling: /sqrt(shape) node -> SDPA default scale (omitted kwarg);
@@ -3442,7 +3468,7 @@ def test_eager_softmax_multi_consumer_declines() -> None:
     torch.manual_seed(1607)
     model = _EagerSoftmaxMultiConsumerAttention().eval()
     inputs = _attn_inputs()
-    gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+    gm, report = _simplify_structural(model, example_inputs=inputs, config=_struct_only_config())
     _assert_eager_sdpa_declined(gm, report, "consumers outside")
     with torch.no_grad():
         assert torch.equal(model(*inputs), gm(*inputs))
@@ -3452,7 +3478,7 @@ def test_eager_dropout_chain_declines_and_is_diagnosed() -> None:
     torch.manual_seed(1608)
     model = _EagerDropoutAttention().eval()
     inputs = _attn_inputs()
-    gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+    gm, report = _simplify_structural(model, example_inputs=inputs, config=_struct_only_config())
     _assert_eager_sdpa_declined(gm, report, "dropout")
     with torch.no_grad():
         assert torch.equal(model(*inputs), gm(*inputs))
@@ -3486,7 +3512,7 @@ def test_eager_gqa_chunked_and_equal_head_shapes_rewrite() -> None:
         mask = torch.rand(2, 1, 50, 241) > 0.7
         mask[..., 0] = True
         inputs = (q, k, v, mask)
-        gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+        gm, report = _simplify_structural(model, example_inputs=inputs, config=_struct_only_config())
         _assert_eager_sdpa_rewritten(gm, report)
         with torch.no_grad():
             assert _sqnr_db(model(*inputs), gm(*inputs)) >= _SDPA_FP32_SQNR_PIN_DB, hkv
@@ -3517,7 +3543,7 @@ def test_eager_sdpa_rewritten_graph_exports_and_ort_matches() -> None:
     torch.manual_seed(1611)
     model = _EagerGQAAttention().eval()
     inputs = _attn_inputs()
-    gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+    gm, report = _simplify_structural(model, example_inputs=inputs, config=_struct_only_config())
     _assert_eager_sdpa_rewritten(gm, report)
     with tempfile.TemporaryDirectory() as tmp:
         proto, export_report = markat.export_onnx(
@@ -3712,7 +3738,7 @@ class _EagerWhereBothScoresAttention(nn.Module):
 
 
 def _assert_eager_variant_declined(model: nn.Module, inputs: tuple, fragment: str) -> Any:
-    gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+    gm, report = _simplify_structural(model, example_inputs=inputs, config=_struct_only_config())
     _assert_eager_sdpa_declined(gm, report, fragment)
     with torch.no_grad():
         assert torch.equal(model(*inputs), gm(*inputs)), fragment
@@ -3744,7 +3770,7 @@ def test_eager_tensor_negative_and_zero_scales_decline() -> None:
     )
     assert _assert_eager_variant_declined(_EagerNegativeScaleAttention().eval(), (q, k, v, mask), "not finite and positive")
     model = _EagerZeroScaleAttention().eval()
-    gm, report = markat.simplify(model, example_inputs=(q, k, v, mask), config=_struct_only_config())
+    gm, report = _simplify_structural(model, example_inputs=(q, k, v, mask), config=_struct_only_config())
     declines = _by_rule(report, EAGER_SDPA_DECLINE_RULE)
     assert len(declines) == 1
     assert "scale division by zero" in declines[0].description
@@ -3782,7 +3808,7 @@ def test_eager_lossy_attn_cast_and_mixed_q_cast_decline() -> None:
 def test_eager_q_scaled_and_explicit_inverse_sqrt_scales_rewrite() -> None:
     torch.manual_seed(1706)
     inputs = _attn_inputs()
-    gm, report = markat.simplify(
+    gm, report = _simplify_structural(
         _EagerQScaledAttention().eval(), example_inputs=inputs, config=_struct_only_config()
     )
     _assert_eager_sdpa_rewritten(gm, report)
@@ -3790,7 +3816,7 @@ def test_eager_q_scaled_and_explicit_inverse_sqrt_scales_rewrite() -> None:
     with torch.no_grad():
         assert _sqnr_db(_EagerQScaledAttention()(*inputs), gm(*inputs)) >= _SDPA_FP32_SQNR_PIN_DB
 
-    gm, report = markat.simplify(
+    gm, report = _simplify_structural(
         _EagerExplicitInverseSqrtScaleAttention().eval(), example_inputs=inputs, config=_struct_only_config()
     )
     _assert_eager_sdpa_rewritten(gm, report)
@@ -3802,7 +3828,7 @@ def test_eager_scale_after_where_rewrites() -> None:
     torch.manual_seed(1707)
     model = _EagerScaleAfterWhereAttention().eval()
     inputs = _attn_inputs()
-    gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+    gm, report = _simplify_structural(model, example_inputs=inputs, config=_struct_only_config())
     _assert_eager_sdpa_rewritten(gm, report)
     assert _sdpa_nodes(gm)[0].kwargs.get("scale") is None
     with torch.no_grad():
@@ -3820,7 +3846,7 @@ def test_eager_fp16_additive_mask_widens_to_compute() -> None:
     ).half()
     additive[..., 0] = 0
     inputs = (q, k, v, additive)
-    gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+    gm, report = _simplify_structural(model, example_inputs=inputs, config=_struct_only_config())
     _assert_eager_sdpa_rewritten(gm, report)
     mask_arg = _sdpa_nodes(gm)[0].kwargs.get("attn_mask")
     assert mask_arg is not None and "_to_copy" in str(mask_arg.target)
@@ -4082,7 +4108,7 @@ def test_eager_v_downcast_at_av_rewrites_preserving_cast() -> None:
     inputs = (q, k, v, mask)
     for dtype, pin in ((torch.float16, _SDPA_FP16_SQNR_PIN_DB), (torch.bfloat16, _SDPA_BF16_SQNR_PIN_DB)):
         model = _EagerVDowncastAttention(dtype).eval()
-        gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+        gm, report = _simplify_structural(model, example_inputs=inputs, config=_struct_only_config())
         _assert_eager_sdpa_rewritten(gm, report)
         node = _sdpa_nodes(gm)[0]
         # Q feed is the as-written .float() cast node, not the placeholder core.
@@ -4242,7 +4268,7 @@ def test_repeat_interleave_eager_rewrites_to_sdpa_auto_and_export() -> None:
     model = _EagerGQARITAttention().eval()
     inputs = _attn_inputs()
     for frontend in ("auto", "export"):
-        gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config(frontend))
+        gm, report = _simplify_structural(model, example_inputs=inputs, config=_struct_only_config(frontend))
         _assert_eager_sdpa_rewritten(gm, report)
         node = _sdpa_nodes(gm)[0]
         assert node.kwargs.get("enable_gqa", False) is False
@@ -4259,7 +4285,7 @@ def test_repeat_interleave_fp16_bf16_upcast_within_1336_pins() -> None:
     q, k, v, mask = _attn_inputs()
     for dtype, pin in ((torch.float16, _SDPA_FP16_SQNR_PIN_DB), (torch.bfloat16, _SDPA_BF16_SQNR_PIN_DB)):
         inputs = (q.to(dtype), k.to(dtype), v.to(dtype), mask)
-        gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+        gm, report = _simplify_structural(model, example_inputs=inputs, config=_struct_only_config())
         _assert_eager_sdpa_rewritten(gm, report)
         with torch.no_grad():
             out = gm(*inputs)
@@ -4274,7 +4300,7 @@ def test_repeat_interleave_nocast_fp16_declines_and_diagnoses() -> None:
     model = _NoCastEagerRITAttention().eval()
     q, k, v, mask = _attn_inputs()
     inputs = (q.half(), k.half(), v.half(), mask)
-    gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+    gm, report = _simplify_structural(model, example_inputs=inputs, config=_struct_only_config())
     _assert_eager_sdpa_declined(gm, report, "no-cast")
     with torch.no_grad():
         assert torch.equal(model(*inputs), gm(*inputs))
@@ -4286,7 +4312,7 @@ def test_repeat_interleave_head_mismatch_declines_and_diagnoses() -> None:
     model = _EagerRIMismatchHeadsAttention().eval()
     q, k, v, mask = _attn_inputs()
     inputs = (q[:, :1], k, v, mask)
-    gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+    gm, report = _simplify_structural(model, example_inputs=inputs, config=_struct_only_config())
     _assert_eager_sdpa_declined(gm, report, "head counts differ")
     with torch.no_grad():
         assert torch.allclose(model(*inputs), gm(*inputs), atol=1e-6)
@@ -4301,7 +4327,7 @@ def test_repeat_interleave_partial_chain_is_silent() -> None:
     inputs = _attn_inputs()
     raw = ingest_model(model, example_inputs=inputs, frontend="auto")
     assert _count_eager_attention_idioms(list(raw.graph.nodes)) == 0
-    _gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+    _gm, report = _simplify_structural(model, example_inputs=inputs, config=_struct_only_config())
     assert _by_rule(report, EAGER_RULE) == []
     assert _by_rule(report, EAGER_SDPA_RULE) == []
     assert _by_rule(report, EAGER_SDPA_DECLINE_RULE) == []
@@ -4343,7 +4369,7 @@ def test_rope_chunk_cat_rewrites_to_computed_cat_auto_and_export() -> None:
     sin = torch.randn_like(x)
     inputs = (x, cos, sin)
     for frontend in ("auto", "export"):
-        gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config(frontend))
+        gm, report = _simplify_structural(model, example_inputs=inputs, config=_struct_only_config(frontend))
         assert len(_by_rule(report, ROPE_CHUNK_REWRITE_RULE)) == 1, frontend
         assert _by_rule(report, ROPE_CHUNK_DECLINE_RULE) == [], frontend
         assert _by_rule(report, ROPE_RULE) == [], frontend
@@ -4360,7 +4386,7 @@ def test_rope_chunk_broadcast_cos_sin_rewrites() -> None:
     model = _RoPEChunkCat().eval()
     x = torch.randn(2, 4, 8, 16)
     inputs = (x, torch.randn(8, 16), torch.randn(8, 16))
-    gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+    gm, report = _simplify_structural(model, example_inputs=inputs, config=_struct_only_config())
     assert len(_by_rule(report, ROPE_CHUNK_REWRITE_RULE)) == 1
     assert _by_rule(report, ROPE_RULE) == []
     with torch.no_grad():
@@ -4373,7 +4399,7 @@ def test_rope_chunk_odd_last_dim_declines_and_diagnoses() -> None:
     model = _RoPEChunkCat().eval()
     x = torch.randn(2, 4, 8, 15)
     inputs = (x, torch.randn_like(x), torch.randn_like(x))
-    gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+    gm, report = _simplify_structural(model, example_inputs=inputs, config=_struct_only_config())
     declines = _by_rule(report, ROPE_CHUNK_DECLINE_RULE)
     assert len(declines) == 1
     assert "shape mismatch" in declines[0].description
@@ -4389,7 +4415,7 @@ def test_rope_chunk_reversed_cat_declines_and_diagnoses() -> None:
     model = _RoPEChunkReversedCat().eval()
     x = torch.randn(2, 4, 8, 16)
     inputs = (x, torch.randn_like(x), torch.randn_like(x))
-    gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+    gm, report = _simplify_structural(model, example_inputs=inputs, config=_struct_only_config())
     declines = _by_rule(report, ROPE_CHUNK_DECLINE_RULE)
     assert len(declines) == 1
     assert "operand order" in declines[0].description
@@ -4405,7 +4431,7 @@ def test_rope_chunk_multi_consumer_declines_and_diagnoses() -> None:
     model = _RoPEChunkMultiConsumer().eval()
     x = torch.randn(2, 4, 8, 16)
     inputs = (x, torch.randn_like(x), torch.randn_like(x))
-    gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+    gm, report = _simplify_structural(model, example_inputs=inputs, config=_struct_only_config())
     declines = _by_rule(report, ROPE_CHUNK_DECLINE_RULE)
     assert len(declines) == 1
     assert "consumed by" in declines[0].description
@@ -4421,7 +4447,7 @@ def test_rope_chunk_dtype_mismatch_declines_and_diagnoses() -> None:
     model = _RoPEChunkCat().eval()
     x = torch.randn(2, 4, 8, 16)
     inputs = (x, torch.randn_like(x).half(), torch.randn_like(x).half())
-    gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+    gm, report = _simplify_structural(model, example_inputs=inputs, config=_struct_only_config())
     declines = _by_rule(report, ROPE_CHUNK_DECLINE_RULE)
     assert len(declines) == 1
     assert "dtype" in declines[0].description
@@ -4436,7 +4462,7 @@ def test_rope_chunk_incomplete_completion_is_silent() -> None:
     model = _RoPEChunkIncomplete().eval()
     x = torch.randn(2, 4, 8, 16)
     inputs = (x, torch.randn_like(x))
-    gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+    gm, report = _simplify_structural(model, example_inputs=inputs, config=_struct_only_config())
     assert _by_rule(report, ROPE_RULE) == []
     assert _by_rule(report, ROPE_CHUNK_REWRITE_RULE) == []
     assert _by_rule(report, ROPE_CHUNK_DECLINE_RULE) == []
@@ -4605,7 +4631,7 @@ def test_rope_chunk_rewritten_graph_exports_and_ort_matches(tmp_path) -> None:
     model = _RoPEChunkCat().eval()
     x = torch.randn(2, 4, 8, 16)
     inputs = (x, torch.randn_like(x), torch.randn_like(x))
-    gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+    gm, report = _simplify_structural(model, example_inputs=inputs, config=_struct_only_config())
     assert len(_by_rule(report, ROPE_CHUNK_REWRITE_RULE)) == 1
     out_path = str(tmp_path / "rope_chunk.onnx")
     proto, _export_report = markat.export_onnx(gm, inputs, output_path=out_path, verify_ort=False)
@@ -4970,7 +4996,7 @@ def test_eager_scalar_left_and_tensor_mul_q_operands_rewrite() -> None:
     inputs = _keep_first_column_inputs()
 
     model = _EagerScalarLeftQAttention().eval()
-    gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
+    gm, report = _simplify_structural(model, example_inputs=inputs, config=_struct_only_config())
     _assert_eager_sdpa_rewritten(gm, report)
     assert _sdpa_nodes(gm)[0].kwargs.get("scale") == 0.125
     with torch.no_grad():
@@ -4979,7 +5005,7 @@ def test_eager_scalar_left_and_tensor_mul_q_operands_rewrite() -> None:
     q, k, v, mask = inputs
     scale_t = torch.rand_like(q) + 0.5
     model = _EagerTensorMulQAttention().eval()
-    gm, report = markat.simplify(
+    gm, report = _simplify_structural(
         model, example_inputs=(q, k, v, mask, scale_t), config=_struct_only_config()
     )
     _assert_eager_sdpa_rewritten(gm, report)

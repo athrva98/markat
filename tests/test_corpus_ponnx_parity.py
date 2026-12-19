@@ -234,7 +234,7 @@ def test_audit_error_paths_and_ort_parity_boundaries() -> None:
 
     cfg = SimplificationConfig(quantization=QuantizationConfig(enabled=False))
 
-    # 1. Legacy simplify failure
+    # 1. Unified simplify failure
     broken_spec = AuditModelSpec(
         name="broken_forward",
         family="test",
@@ -246,7 +246,7 @@ def test_audit_error_paths_and_ort_parity_boundaries() -> None:
     )
     broken_res = audit_model(broken_spec)
     assert broken_res.passed is False
-    assert broken_res.stage_reached == "legacy_simplify"
+    assert broken_res.stage_reached == "unified_simplify"
     assert broken_res.failure_category == "simplify_failures"
 
     # 2. Resolve failure when oracle raises
