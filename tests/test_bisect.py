@@ -1010,7 +1010,9 @@ def test_run_bisect_candidate_none_path(tmp_path: Path, monkeypatch: pytest.Monk
         return None
 
     monkeypatch.setattr(cli, "_extract_primary_tensor", _extract)
-    run_bisect(str(path), 10.0, (torch.randn(2, 4),))
+    result = run_bisect(str(path), 10.0, (torch.randn(2, 4),))
+    assert calls["n"] >= 2
+    assert result is None or hasattr(result, "culprit")
 
 
 def test_cli_requires_model_path(monkeypatch: pytest.MonkeyPatch) -> None:
