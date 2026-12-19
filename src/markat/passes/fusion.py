@@ -15,6 +15,7 @@ import torch.fx as fx
 import torch.nn as nn
 import torch.nn.functional as F
 
+from markat.config import warn_legacy_pass_deprecated
 from markat.cost_model import extract_node_shape_dtype
 from markat.diagnostics.provenance import next_rewrite_key
 from markat.egraph.pass_runner import _cleanup_unused_submodules_and_buffers
@@ -341,6 +342,8 @@ def fuse_horizontal_linears(
     gm: fx.GraphModule,
     skip_rewrites: set[str] | None = None,
     protected_module_patterns: Sequence[str] = (),
+    *,
+    _warn: bool = True,
 ) -> list[RewriteEvent]:
     """Fuse 2+ sibling `nn.Linear` ops sharing the same input tensor into one GEMM + `torch.split`.
 
@@ -377,6 +380,8 @@ def fuse_horizontal_linears(
     target, ``get_attr`` paths, ``orig_module_name``, and the
     ``nn_module_stack`` meta for both spellings.
     """
+    if _warn:
+        warn_legacy_pass_deprecated("fuse_horizontal_linears")
     events: list[RewriteEvent] = []
     fused_any = False
     modules = dict(gm.named_modules())
@@ -710,8 +715,12 @@ def fuse_horizontal_convs(
     gm: fx.GraphModule,
     skip_rewrites: set[str] | None = None,
     protected_module_patterns: Sequence[str] = (),
+    *,
+    _warn: bool = True,
 ) -> list[RewriteEvent]:
     """Fuse 2+ sibling ``nn.Conv1d``/``nn.Conv2d`` ops sharing input and geometry (MKT-1706)."""
+    if _warn:
+        warn_legacy_pass_deprecated("fuse_horizontal_convs")
     events: list[RewriteEvent] = []
     fused_any = False
     modules = dict(gm.named_modules())
@@ -878,8 +887,12 @@ def eliminate_identities_and_cse(
     gm: fx.GraphModule,
     enable_cse: bool = True,
     skip_rewrites: set[str] | None = None,
+    *,
+    _warn: bool = True,
 ) -> list[RewriteEvent]:
     """Remove identity slices/casts/dropouts and deduplicate common pure subexpressions."""
+    if _warn:
+        warn_legacy_pass_deprecated("eliminate_identities_and_cse")
     events: list[RewriteEvent] = []
     modules = dict(gm.named_modules())
     removed_identities = 0
@@ -1064,8 +1077,12 @@ def _pe_shape_and_dtype(node: fx.Node) -> tuple[tuple[int, ...] | None, torch.dt
 def vectorize_sinusoidal_pe(
     gm: fx.GraphModule,
     skip_rewrites: set[str] | None = None,
+    *,
+    _warn: bool = True,
 ) -> list[RewriteEvent]:
     """Fuse ``cat((sin(k_i * x), cos(k_i * x), ...), dim=-1)`` into one phase-shifted ``sin`` (MKT-1715)."""
+    if _warn:
+        warn_legacy_pass_deprecated("vectorize_sinusoidal_pe")
     events: list[RewriteEvent] = []
     buf_idx = 0
     changed = False
@@ -1265,6 +1282,7 @@ def lower_4d_linear_to_conv1x1(
     *,
     skip_rewrites: set[str] | None = None,
     protected_module_patterns: Sequence[str] = (),
+    _warn: bool = True,
 ) -> list[RewriteEvent]:
     """Lower 4D ``flatten(2)->transpose(1,2)->Linear->transpose(1,2)->reshape`` chains to ``Conv2d(k=1)``.
 
@@ -1273,6 +1291,8 @@ def lower_4d_linear_to_conv1x1(
     device, and module-protection guard must hold; mismatches leave the chain
     unchanged.
     """
+    if _warn:
+        warn_legacy_pass_deprecated("lower_4d_linear_to_conv1x1")
     events: list[RewriteEvent] = []
     modules = dict(gm.named_modules())
     existing_names = set(modules)
