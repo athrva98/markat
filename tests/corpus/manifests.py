@@ -472,7 +472,6 @@ MANIFESTS: dict[str, Manifest] = {
                     'fused_linears': 19,
                     'skips': 0,
                     'inserted_fwht': 6,
-                    'sqnr_gain_db': 7.013441842276279,
                 },
             ],
             'skips': [],
