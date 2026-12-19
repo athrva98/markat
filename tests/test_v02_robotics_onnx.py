@@ -55,6 +55,7 @@ def test_multicam_stream_zipper_and_conv_bn_qdq() -> None:
     cal = [tuple(torch.randn(1, 3, 32, 32) for _ in range(4)) for _ in range(3)]
     orin_profile = markat.TargetBackendProfile.tensorrt_orin()
     cfg = markat.SimplificationConfig(
+        unified_egraph_mode=False,
         target_backend=orin_profile,
         quantization=markat.QuantizationConfig(min_sqnr_db=24.0),
     )
@@ -184,6 +185,7 @@ def test_target_backend_fmha_guard_and_surgical_plugin_export() -> None:
     z = torch.randn(1, 256)
     orin = markat.TargetBackendProfile.tensorrt_orin()
     cfg = markat.SimplificationConfig(
+        unified_egraph_mode=False,
         target_backend=orin,
         quantization=markat.QuantizationConfig(enabled=False),
     )

@@ -17,6 +17,7 @@ from markat.passes.folding import fold_affine_norms
 
 def _config() -> SimplificationConfig:
     return SimplificationConfig(
+        unified_egraph_mode=False,
         quantization=QuantizationConfig(enabled=False),
         structural=StructuralConfig(
             enable_block_diagonal_linear=False,

@@ -62,20 +62,29 @@ class _DistinctStemMultiCameraNet(nn.Module):
         return self.head(torch.cat([f0, f1], dim=-1))
 
 
-def test_unified_egraph_mode_config_flags_sync_and_default_false() -> None:
+def test_unified_egraph_mode_config_flags_sync_and_default_true() -> None:
     default_alg = AlgebraicConfig()
     default_cfg = SimplificationConfig()
-    assert default_alg.unified_egraph_mode is False
-    assert default_cfg.unified_egraph_mode is False
-    assert default_cfg.algebraic.unified_egraph_mode is False
+    assert default_alg.unified_egraph_mode is True
+    assert default_cfg.unified_egraph_mode is True
+    assert default_cfg.algebraic.unified_egraph_mode is True
 
-    from_top = SimplificationConfig(unified_egraph_mode=True)
-    assert from_top.unified_egraph_mode is True
-    assert from_top.algebraic.unified_egraph_mode is True
+    from_top = SimplificationConfig(unified_egraph_mode=False)
+    assert from_top.unified_egraph_mode is False
+    assert from_top.algebraic.unified_egraph_mode is False
 
-    from_alg = SimplificationConfig(algebraic=AlgebraicConfig(unified_egraph_mode=True))
-    assert from_alg.unified_egraph_mode is True
-    assert from_alg.algebraic.unified_egraph_mode is True
+    from_alg = SimplificationConfig(algebraic=AlgebraicConfig(unified_egraph_mode=False))
+    assert from_alg.unified_egraph_mode is False
+    assert from_alg.algebraic.unified_egraph_mode is False
+
+    # Post-init mutation of top-level flag also disables unified mode in simplify().
+    post_mut = SimplificationConfig()
+    post_mut.unified_egraph_mode = False
+    post_mut.quantization.enabled = False
+    m = _SharedStemMultiCameraNet().eval()
+    c0, c1 = torch.randn(2, 8), torch.randn(2, 8)
+    _, post_rep = simplify(m, example_inputs=(c0, c1), calibration_data=[(c0, c1)], config=post_mut)
+    assert "multistream" in post_rep.cost_attribution
 
 
 def test_multistream_zipper_rules_registered_as_tier2_and_guard_distinct_weights() -> None:
@@ -142,7 +151,7 @@ def test_simplifier_legacy_and_unified_modes_preserve_numerics_and_skip_external
     with torch.no_grad():
         ref = model(cam0, cam1)
 
-    legacy_cfg = SimplificationConfig()
+    legacy_cfg = SimplificationConfig(unified_egraph_mode=False)
     legacy_cfg.quantization.enabled = False
     legacy_gm, legacy_report = simplify(
         model,

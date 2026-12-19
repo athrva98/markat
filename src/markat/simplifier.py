@@ -359,7 +359,8 @@ class MarkatSimplifier:
         allocator = RewriteKeyAllocator()
 
         unified_mode = bool(
-            self.config.algebraic.unified_egraph_mode
+            self.config.unified_egraph_mode
+            and self.config.algebraic.unified_egraph_mode
             and self.config.algebraic.enabled
             and self.config.algebraic.enable_egraph
         )

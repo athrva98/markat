@@ -106,6 +106,7 @@ def test_horizontal_fusion_preserves_precision_locked_heads() -> None:
     # TensorRT Orin plans FP32/FP16/INT8_STATIC_QDQ; the default protection
     # patterns name both heads, so their only legal schemes are FP32/FP16.
     config = SimplificationConfig(
+        unified_egraph_mode=False,
         target_backend=TargetBackendProfile.tensorrt_orin(),
         quantization=QuantizationConfig(min_sqnr_db=24.0, min_weight_elements=0),
     )
@@ -434,6 +435,7 @@ def test_functional_simplify_pipeline_fuses_one_gemm() -> None:
     with torch.no_grad():
         ref = model(x)
     config = SimplificationConfig(
+        unified_egraph_mode=False,
         frontend="export",
         quantization=QuantizationConfig(enabled=False),
     )
@@ -477,7 +479,9 @@ def test_export_decomposed_addmm_simplify_fuses_swiglu() -> None:
         for node in decomposed.graph.nodes
     )
 
-    config = SimplificationConfig(quantization=QuantizationConfig(enabled=False))
+    config = SimplificationConfig(
+        unified_egraph_mode=False, quantization=QuantizationConfig(enabled=False)
+    )
     gm, report = markat.simplify(decomposed, example_inputs=(x,), config=config)
 
     fusions = [e for e in report.rewrites if e.rule_name == "sibling_linear_fusion"]
@@ -523,7 +527,9 @@ def test_simplify_records_addmm_resynthesis_decline() -> None:
     with torch.no_grad():
         ref = gm_in(sample)
 
-    config = SimplificationConfig(quantization=QuantizationConfig(enabled=False))
+    config = SimplificationConfig(
+        unified_egraph_mode=False, quantization=QuantizationConfig(enabled=False)
+    )
     gm, report = markat.simplify(gm_in, example_inputs=(sample,), config=config)
 
     declines = [e for e in report.rewrites if e.rule_name == "linear_resynthesis_declined"]
