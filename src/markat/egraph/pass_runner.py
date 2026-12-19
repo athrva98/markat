@@ -1333,6 +1333,8 @@ def _fixed_selection_cost(
     sink_classes: Iterable[int],
     cost_fn: Callable[[ENode, EGraphEngine], float],
     eg: EGraphEngine,
+    *,
+    scope_owners: bool = False,
 ) -> float:
     """Price a fixed `extract_best` selection under an arbitrary binding.
 
@@ -1348,7 +1350,7 @@ def _fixed_selection_cost(
     rewrite whose emitted artifact was actually cheaper.
     """
     visited: set[int] = set()
-    total = 0.0
+    reachable: list[tuple[int, ENode]] = []
     stack = [eg.find(cid) for cid in sink_classes]
     while stack:
         root = stack.pop()
@@ -1359,9 +1361,22 @@ def _fixed_selection_cost(
         if entry is None:
             continue
         _, enode = entry
-        total += float(cost_fn(enode, eg))
+        reachable.append((root, enode))
         stack.extend(eg.find(arg) for arg in enode.args)
-    return total
+
+    set_summaries = getattr(cost_fn, "_set_selection_summaries", None) if scope_owners else None
+    if set_summaries is not None:
+        sel_owner_sets: dict[int, set[int]] = {}
+        for root, enode in reachable:
+            for arg in enode.args:
+                sel_owner_sets.setdefault(eg.find(arg), set()).add(root)
+        sel_owners: dict[int, int] = {cid: len(s) for cid, s in sel_owner_sets.items()}
+        set_summaries(sel_owners)
+    try:
+        return sum(float(cost_fn(enode, eg)) for _, enode in reachable)
+    finally:
+        if set_summaries is not None:
+            set_summaries(None)
 
 
 def _rewrite_is_cost_monotone(
@@ -2373,6 +2388,8 @@ def _make_enode_cost_inner(
     # changes ``num_nodes`` or the class count, invalidating the entry.
     _summary_state: dict[str, Any] = {}
 
+    _selection_owners: list[dict[int, int] | None] = [None]
+
     def _class_summaries(eg: EGraphEngine) -> tuple[dict[int, frozenset[str]], dict[int, int]]:
         fingerprint = (id(eg), len(eg.classes), getattr(eg, "num_nodes", None))
         if _summary_state.get("fp") != fingerprint:
@@ -2390,6 +2407,8 @@ def _make_enode_cost_inner(
                 cand={cid: frozenset(ops) for cid, ops in cand_ops.items()},
                 owners={cid: len(seen) for cid, seen in owners.items()},
             )
+        if _selection_owners[0] is not None:
+            return _summary_state["cand"], _selection_owners[0]
         return _summary_state["cand"], _summary_state["owners"]
 
     _UNMATERIALIZABLE_OPS = frozenset(
@@ -2851,6 +2870,8 @@ def _make_enode_cost_inner(
             "transpose",
             "permute",
             "reshape",
+            "slice",
+            "select",
         ):
             op_launches = 0.0
             layout_copies = 0.0
@@ -2889,6 +2910,9 @@ def _make_enode_cost_inner(
                 "reformat_consumers": sorted(target_profile.reformat_consumers),
                 "reformat_edge_copies": float(target_profile.reformat_edge_copies),
             }
+    cost_inner._set_selection_summaries = lambda owners: _selection_owners.__setitem__(  # type: ignore[attr-defined]
+        0, owners
+    )
     return cost_inner, cost_params
 
 
@@ -2929,6 +2953,8 @@ def _make_enode_cost_fn(
 
     if cost_params is not None and not use_surrogate:
         cost_fn._markat_cost_params = cost_params
+
+    cost_fn._set_selection_summaries = cost_inner._set_selection_summaries  # type: ignore[attr-defined]
     return cost_fn
 
 
@@ -6036,6 +6062,7 @@ def run_egraph_simplification(
                     cost_model, sample, fusion_profile, cost_surrogate=cost_surrogate
                 ),
                 eg_i,
+                scope_owners=unified_mode,
             )
             for key, sample in samples
         }
@@ -6088,6 +6115,7 @@ def run_egraph_simplification(
                     cost_model, sample, fusion_profile, cost_surrogate=cost_surrogate
                 ),
                 eg_i,
+                scope_owners=unified_mode,
             )
             for key, sample in samples
         }
@@ -6151,9 +6179,15 @@ def run_egraph_simplification(
             for lineage in (node.meta.get("markat_lineage") for node in members)
             if lineage is not None
         )
+        rule_name = "+".join(triggered_rules[:5])
+        if (
+            any("horizontal" in r and r.endswith("_fuse") for r in triggered_rules)
+            and "fusion" not in rule_name
+        ):
+            rule_name = f"{rule_name}+horizontal_fusion"
         return RewriteEvent(
             phase="algebraic_egraph",
-            rule_name="+".join(triggered_rules[:5]),
+            rule_name=rule_name,
             description=(
                 f"Equality saturation applied {len(triggered_rules)} rule(s) "
                 f"({', '.join(triggered_rules)}), reducing subgraph cost "
@@ -6287,6 +6321,7 @@ def run_egraph_simplification(
                     cost_model, sample, fusion_profile, cost_surrogate=cost_surrogate
                 ),
                 eg_j,
+                scope_owners=unified_mode,
             )
             for key, sample in samples
         }
@@ -6313,6 +6348,7 @@ def run_egraph_simplification(
                     cost_model, sample, fusion_profile, cost_surrogate=cost_surrogate
                 ),
                 eg_j,
+                scope_owners=unified_mode,
             )
             for key, sample in samples
         }
@@ -6511,6 +6547,8 @@ def run_egraph_simplification(
     fold_constants(gm)
     if resynthesize:
         resynthesize_modules(gm, include_conv2d=unified_mode)
+    if unified_mode:
+        _coalesce_contiguous_narrows_to_split(gm)
     _cleanup_unused_submodules_and_buffers(gm)
     # MKT-1379: spliced-away aten SDPA originals are impure to FX and would
     # otherwise survive as dead roots for their producer chains.
@@ -6526,6 +6564,74 @@ def run_egraph_simplification(
         # event keeps its legacy post-fold value).
         accepted_events[-1].nodes_after = _reachable_call_count(gm)
     return events_all
+
+
+def _coalesce_contiguous_narrows_to_split(gm: fx.GraphModule) -> int:
+    """Coalesce partitioning ``torch.narrow`` siblings into one ``torch.split`` + ``getitem``."""
+    groups: dict[tuple[fx.Node, int], list[tuple[fx.Node, int, int]]] = {}
+    for node in gm.graph.nodes:
+        if node.op != "call_function" or node.target is not torch.narrow:
+            continue
+        if len(node.args) != 4 or node.kwargs:
+            continue
+        src, dim, start, length = node.args
+        if (
+            not isinstance(src, fx.Node)
+            or not isinstance(dim, int)
+            or isinstance(dim, bool)
+            or not isinstance(start, int)
+            or isinstance(start, bool)
+            or not isinstance(length, int)
+            or isinstance(length, bool)
+            or start < 0
+            or length <= 0
+        ):
+            continue
+        groups.setdefault((src, dim), []).append((node, start, start + length))
+
+    coalesced = 0
+    for (src, dim), items in groups.items():
+        if len(items) < 2:
+            continue
+        src_shape = src.meta.get("markat_shape")
+        if src_shape is None:
+            tensor_meta = src.meta.get("tensor_meta")
+            src_shape = getattr(tensor_meta, "shape", None)
+        if not src_shape:
+            continue
+        dim_idx = dim if dim >= 0 else len(src_shape) + dim
+        if dim_idx < 0 or dim_idx >= len(src_shape):
+            continue
+        extent = src_shape[dim_idx]
+        if not isinstance(extent, int) or isinstance(extent, bool) or extent <= 0:
+            continue
+
+        ordered = sorted(items, key=lambda entry: (entry[1], entry[2]))
+        cursor = 0
+        partition_valid = True
+        for _, start, end in ordered:
+            if start != cursor:
+                partition_valid = False
+                break
+            cursor = end
+        if not partition_valid or cursor != extent:
+            continue
+
+        split_sizes = [end - start for _, start, end in ordered]
+        with gm.graph.inserting_after(src):
+            split_node = gm.graph.call_function(
+                torch.split, (src, split_sizes), {"dim": dim}
+            )
+        insert_after = split_node
+        for idx, (narrow_node, _, _) in enumerate(ordered):
+            with gm.graph.inserting_after(insert_after):
+                getitem_node = gm.graph.call_function(operator.getitem, (split_node, idx))
+            getitem_node.meta.update(narrow_node.meta)
+            narrow_node.replace_all_uses_with(getitem_node)
+            gm.graph.erase_node(narrow_node)
+            insert_after = getitem_node
+        coalesced += 1
+    return coalesced
 
 
 def _int_pairs(value: Any, rank: int) -> tuple[int, ...] | None:

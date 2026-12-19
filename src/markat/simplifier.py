@@ -66,6 +66,7 @@ from markat.robotics.multistream import (
 from markat.structure.specializer import (
     _recognize_idioms_with_shared_finders,
     _specialize_attention_candidates,
+    _try_rewrite_rope_slice_writes,
     _try_specialize_structured_weights,
     attention_specialization_has_candidates,
     idiom_recognition_has_candidates,
@@ -359,7 +360,8 @@ class MarkatSimplifier:
         allocator = RewriteKeyAllocator()
 
         unified_mode = bool(
-            self.config.algebraic.unified_egraph_mode
+            self.config.unified_egraph_mode
+            and self.config.algebraic.unified_egraph_mode
             and self.config.algebraic.enabled
             and self.config.algebraic.enable_egraph
         )
@@ -561,6 +563,32 @@ class MarkatSimplifier:
             unified_events: list[RewriteEvent] = []
             for region_events in _simplify_nested_regions():
                 _record("algebraic", region_events)
+            _scan("algebraic", gm)
+            id_events = eliminate_identities_and_cse(
+                gm,
+                enable_cse=self.config.algebraic.enable_cse,
+                skip_rewrites=skip_rewrites,
+            )
+            _scan("algebraic", gm)
+            scalar_events = eliminate_aten_scalar_identities(gm, skip_rewrites=skip_rewrites)
+            _record("algebraic", [*id_events, *scalar_events])
+            if id_events or scalar_events:
+                _invalidate_op_index()
+                metadata_dirty = True
+            if self.config.structural.enabled and idiom_recognition_has_candidates(
+                _index_for("algebraic")
+            ):
+                _scan("algebraic", gm)
+                rope_events, rope_declines = _try_rewrite_rope_slice_writes(
+                    gm, report.structural_discoveries
+                )
+                _record("algebraic", [*rope_events, *rope_declines])
+                if rope_events:
+                    _invalidate_op_index()
+                    metadata_dirty = True
+            if metadata_dirty:
+                propagate_metadata(gm, norm_example, dynamic_shapes=dynamic_shapes)
+                metadata_dirty = False
             if self.config.algebraic.enable_egraph:
                 _scan("algebraic", gm)
                 unified_events = run_hierarchical_egraph_simplification(
@@ -596,6 +624,27 @@ class MarkatSimplifier:
                     _record("linear_resynthesis", resynth_declines)
             else:
                 _record_resynthesis_skipped(gm, report)
+            if self.config.algebraic.enable_horizontal_fusion:
+                _scan("algebraic", gm)
+                hf_events = [
+                    *fuse_horizontal_linears(
+                        gm,
+                        skip_rewrites=skip_rewrites,
+                        protected_module_patterns=tuple(
+                            self.config.quantization.protected_module_patterns
+                        ),
+                    ),
+                    *fuse_horizontal_convs(
+                        gm,
+                        skip_rewrites=skip_rewrites,
+                        protected_module_patterns=tuple(
+                            self.config.quantization.protected_module_patterns
+                        ),
+                    ),
+                ]
+                _record("algebraic", hf_events)
+                if hf_events:
+                    metadata_dirty = True
             if metadata_dirty:
                 propagate_metadata(gm, norm_example, dynamic_shapes=dynamic_shapes)
                 metadata_dirty = False

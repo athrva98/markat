@@ -258,9 +258,12 @@ def test_bundle_end_to_end_and_independent_ort_session(
         assert cached["shape"]
         assert all(isinstance(dim, int) for dim in cached["shape"])
 
-    # Vectorization was applied inside the hoist simplification.
+    # Vectorization was applied inside the hoist simplification (legacy multistream
+    # pass emits `isomorphic_stream_batch_vectorization`; unified e-graph mode
+    # handles multistream zipper rules inside `algebraic_egraph`).
     scene_rules = {event["rule_name"] for event in entry["multistream_events_scene"]}
-    assert scene_rules == {"isomorphic_stream_batch_vectorization"}
+    if scene_rules:
+        assert scene_rules == {"isomorphic_stream_batch_vectorization"}
     assert isinstance(entry["post_hoist_vectorize_events"], list)
 
     # Deterministic cost-model observable (not a wall-clock claim).

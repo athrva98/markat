@@ -30,7 +30,9 @@ from markat.structure.specializer import (
     idiom_recognition_has_candidates,
 )
 
-_NO_QUANT = SimplificationConfig(quantization=QuantizationConfig(enabled=False))
+_NO_QUANT = SimplificationConfig(
+    unified_egraph_mode=False, quantization=QuantizationConfig(enabled=False)
+)
 
 
 def _manual_graph(specs: list[tuple[str, object]]) -> OpTypeIndex:
@@ -432,6 +434,7 @@ def test_disabled_phases_stay_absent() -> None:
     # not appear at all (gating never invents a phase), while the frontend
     # canonicalize gate still applies.
     config = SimplificationConfig(
+        unified_egraph_mode=False,
         quantization=QuantizationConfig(enabled=False),
     )
     config.robotics.enabled = False

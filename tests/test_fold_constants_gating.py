@@ -41,7 +41,9 @@ from markat.simplifier import MarkatSimplifier
 from markat.ir.op_index import OpTypeIndex
 from markat.passes.folding import fold_constants, fold_constants_has_candidates
 
-_NO_QUANT = SimplificationConfig(quantization=QuantizationConfig(enabled=False))
+_NO_QUANT = SimplificationConfig(
+    unified_egraph_mode=False, quantization=QuantizationConfig(enabled=False)
+)
 
 
 def _index(graph: fx.Graph) -> OpTypeIndex:
@@ -410,7 +412,9 @@ def test_algebraic_fold_gate_runs_when_structural_fold_never_ran() -> None:
     # With structural specialization disabled the algebraic fold is the
     # first (and only) fold: the gate must keep its scan, count its fresh
     # build under "algebraic", and fold exactly as the ungated folder did.
-    config = SimplificationConfig(quantization=QuantizationConfig(enabled=False))
+    config = SimplificationConfig(
+        unified_egraph_mode=False, quantization=QuantizationConfig(enabled=False)
+    )
     config.structural.enabled = False
     torch.manual_seed(14)
     x = torch.randn(2, 2)

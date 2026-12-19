@@ -66,7 +66,9 @@ def test_masked_attention_simplify_never_raises_estimated_cost(
     torch.manual_seed(0)
     model = _MaskedAttention().eval()
     example = torch.randn(2, 16, 32)
-    config = SimplificationConfig(quantization=QuantizationConfig(enabled=False))
+    config = SimplificationConfig(
+        unified_egraph_mode=False, quantization=QuantizationConfig(enabled=False)
+    )
     simplified, report = markat.simplify(
         model,
         example_inputs=(example,),

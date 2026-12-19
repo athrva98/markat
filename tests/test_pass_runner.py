@@ -2128,7 +2128,7 @@ def test_egraph_emission_rejects_unknown_enode_op(
     with pytest.raises(RuntimeError, match="Unknown ENode op"):
         run_egraph_simplification(
             gm,
-            config=AlgebraicConfig(enabled=True),
+            config=AlgebraicConfig(enabled=True, unified_egraph_mode=False),
             hardware=HardwareProfile(),
             example_inputs=(torch.randn(64, 64),),
         )
@@ -2268,6 +2268,7 @@ def test_simplify_export_frontend_reaches_horizontal_fusion_and_quantization() -
         enable_hadamard_rotation=False,
     )
     cfg = SimplificationConfig(
+        unified_egraph_mode=False,
         frontend="export",
         algebraic=AlgebraicConfig(enabled=True, enable_egraph=True, enable_horizontal_fusion=True),
         structural=StructuralConfig(enabled=False),
