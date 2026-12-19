@@ -50,6 +50,7 @@ from typing import Any
 import torch
 import torch.fx as fx
 
+from markat.config import warn_legacy_pass_deprecated
 from markat.diagnostics.provenance import next_rewrite_key
 from markat.frontend.metadata import resolve_attr
 from markat.report import RewriteEvent
@@ -329,7 +330,10 @@ def _identity_plan(
 
 
 def eliminate_aten_scalar_identities(
-    gm: fx.GraphModule, skip_rewrites: set[str] | None = None
+    gm: fx.GraphModule,
+    skip_rewrites: set[str] | None = None,
+    *,
+    _warn: bool = True,
 ) -> list[RewriteEvent]:
     """Remove provable ``+0``/``-0``/``*1``/``/1`` arithmetic from ``gm``.
 
@@ -341,6 +345,8 @@ def eliminate_aten_scalar_identities(
     is a branch placeholder, a ``torch.clone`` is inserted so the branch still
     returns a fresh tensor and can be re-exported.
     """
+    if _warn:
+        warn_legacy_pass_deprecated("eliminate_aten_scalar_identities")
     events: list[RewriteEvent] = []
     graph = gm.graph
     output_node = next((node for node in graph.nodes if node.op == "output"), None)
