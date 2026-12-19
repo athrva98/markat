@@ -582,7 +582,7 @@ def _compute_island_node_costs(
     for node in island.nodes:
         meta = eg.classes[island.class_ids[node.owner]].meta
         shape = meta.shape if meta.shape is not None else ()
-        numel = _numel_from_shape(shape, {}) or 1
+        numel = _numel_from_shape(shape, bindings={}) or 1
         dbytes = _dtype_bytes(meta.dtype)
         act_bytes = float(numel * dbytes)
         op = node.enode.op

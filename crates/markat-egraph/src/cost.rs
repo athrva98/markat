@@ -761,7 +761,9 @@ fn price_one_inner(
             Some(f64::INFINITY),
         ));
     }
-    if crate::lazy_weights::is_symbolic_weight_op(&node.op) {
+    if matches!(node.op.as_str(), "leaf" | "scalar" | "const")
+        || crate::lazy_weights::is_symbolic_weight_op(&node.op)
+    {
         return Ok((CostVec::zero(), Some(0.0)));
     }
     if !arg_classes.is_empty() && arg_classes.iter().all(|class| class.is_const) {
