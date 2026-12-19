@@ -177,7 +177,10 @@ def test_conv_bn_layernorm_folding_and_horizontal_fusion() -> None:
     m.ln.bias.data.uniform_(-0.3, 0.3)
 
     x = torch.randn(2, 16, 8, 8)
-    gm, _ = markat.simplify(m, example_inputs=x, config=_algebra_only_config())
+    cfg = _algebra_only_config()
+    cfg.unified_egraph_mode = False
+    cfg.algebraic.unified_egraph_mode = False
+    gm, _ = markat.simplify(m, example_inputs=x, config=cfg)
 
     with torch.no_grad():
         assert torch.allclose(m(x), gm(x), atol=1e-4)

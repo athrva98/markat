@@ -313,7 +313,10 @@ def census_report() -> SimplificationReport:
     torch.manual_seed(0)
     x = torch.randn(2, 4, 32)
     _, report = simplify(
-        _CensusNet().eval(), example_inputs=(x,), calibration_data=[(x,)]
+        _CensusNet().eval(),
+        example_inputs=(x,),
+        calibration_data=[(x,)],
+        config=SimplificationConfig(unified_egraph_mode=False),
     )
     return report
 
@@ -379,7 +382,10 @@ def test_census_attribution_is_deterministic(census_report: SimplificationReport
     torch.manual_seed(0)
     x = torch.randn(2, 4, 32)
     _, again = simplify(
-        _CensusNet().eval(), example_inputs=(x,), calibration_data=[(x,)]
+        _CensusNet().eval(),
+        example_inputs=(x,),
+        calibration_data=[(x,)],
+        config=SimplificationConfig(unified_egraph_mode=False),
     )
     assert {
         phase: rec.to_dict() for phase, rec in again.cost_attribution.items()

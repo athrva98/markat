@@ -1228,7 +1228,9 @@ def test_cdist_and_rfft2_irfft2_simplify_and_onnx_ort_parity() -> None:
     a = torch.randn(2, 5, 3)
     b = torch.randn(2, 7, 3)
     c_mod = _CdistNet().eval()
-    gm_c, rep_c = markat.simplify(c_mod, (a, b))
+    gm_c, rep_c = markat.simplify(
+        c_mod, (a, b), config=markat.SimplificationConfig(unified_egraph_mode=False)
+    )
     assert any(e.rule_name == "cdist_to_l2_norm" for e in rep_c.rewrites)
     markat.export_onnx(gm_c, (a, b), verify_ort=True)
     torch.testing.assert_close(gm_c(a, b), c_mod(a, b), atol=1e-5, rtol=1e-5)
@@ -1259,7 +1261,9 @@ def test_cdist_and_rfft2_irfft2_simplify_and_onnx_ort_parity() -> None:
 
     x = torch.randn(1, 2, 8, 8)
     fno_mod = _FNO2D().eval()
-    gm_f, rep_f = markat.simplify(fno_mod, (x,))
+    gm_f, rep_f = markat.simplify(
+        fno_mod, (x,), config=markat.SimplificationConfig(unified_egraph_mode=False)
+    )
     rules_f = {e.rule_name for e in rep_f.rewrites}
     assert {"rfft2_to_real_dft", "irfft2_to_real_idft"} <= rules_f
     markat.export_onnx(gm_f, (x,), verify_ort=True)

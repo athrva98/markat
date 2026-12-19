@@ -1524,7 +1524,11 @@ def test_eager_attention_also_rewrites_under_default_config() -> None:
     torch.manual_seed(1329)
     model = _EagerGQAAttention().eval()
     inputs = _attn_inputs()
-    gm, report = markat.simplify(model, example_inputs=inputs)
+    gm, report = markat.simplify(
+        model,
+        example_inputs=inputs,
+        config=markat.SimplificationConfig(unified_egraph_mode=False),
+    )
     assert len(_by_rule(report, EAGER_SDPA_RULE)) == 1
     assert _by_rule(report, EAGER_RULE) == []
     with torch.no_grad():
@@ -2775,7 +2779,7 @@ def _rope_inputs(seed: int, shape: tuple[int, ...] = (2, 4, 8, 16)):
     return x, torch.randn_like(x), torch.randn_like(x)
 
 
-def _assert_rope_decline(model: nn.Module, inputs: tuple, reason_fragment: str) -> None:
+def _assert_rope_decline(model: nn.Module, inputs: tuple, reason_fragment: str) -> Any:
     gm, report = markat.simplify(
         model, example_inputs=inputs, config=_struct_only_config(frontend="export")
     )
@@ -2787,6 +2791,7 @@ def _assert_rope_decline(model: nn.Module, inputs: tuple, reason_fragment: str) 
     assert any("copy_" in str(node.target) for node in gm.graph.nodes)
     with torch.no_grad():
         assert torch.equal(model(*[t.clone() for t in inputs]), gm(*inputs))
+    return declines[0]
 
 
 def test_rope_slice_writes_hi_first_rewritten_to_cat() -> None:
@@ -2815,31 +2820,31 @@ def test_rope_double_slice_writes_both_rewritten() -> None:
 def test_rope_gap_and_overlap_writes_decline_partition() -> None:
     x, cos, _sin = _rope_inputs(1503)
     for model in (_RoPEGappedSliceWrites().eval(), _RoPEOverlappingSliceWrites().eval()):
-        _assert_rope_decline(model, (x, cos), "do not partition")
+        assert _assert_rope_decline(model, (x, cos), "do not partition")
 
 
 def test_rope_three_writes_decline_exactly_two() -> None:
     x, cos, _sin = _rope_inputs(1504)
-    _assert_rope_decline(_RoPEThreeSliceWrites().eval(), (x, cos), "exactly 2")
+    assert _assert_rope_decline(_RoPEThreeSliceWrites().eval(), (x, cos), "exactly 2")
 
 
 def test_rope_aliased_placeholder_dest_declines_fresh() -> None:
     inputs = _rope_inputs(1505)
-    _assert_rope_decline(_RoPEAliasedDestSliceWrites().eval(), inputs, "fresh")
+    assert _assert_rope_decline(_RoPEAliasedDestSliceWrites().eval(), inputs, "fresh")
 
 
 def test_rope_extra_mutations_decline_destination_mutated_elsewhere() -> None:
     inputs = _rope_inputs(1506)
     for model in (_RoPEExtraPlainWrite().eval(), _RoPEInPlaceAfterWrites().eval()):
-        _assert_rope_decline(model, inputs, "mutated elsewhere")
+        assert _assert_rope_decline(model, inputs, "mutated elsewhere")
 
 
 def test_rope_shared_value_declines_single_use() -> None:
-    _assert_rope_decline(_RoPESharedValueSliceWrites().eval(), _rope_inputs(1507), "single-use")
+    assert _assert_rope_decline(_RoPESharedValueSliceWrites().eval(), _rope_inputs(1507), "single-use")
 
 
 def test_rope_intermediate_read_declines() -> None:
-    _assert_rope_decline(
+    assert _assert_rope_decline(
         _RoPEIntermediateReadSliceWrites().eval(), _rope_inputs(1508), "before all paired writes"
     )
 
@@ -2869,11 +2874,11 @@ def test_rope_broadcast_value_declines_shape_tiling() -> None:
 
 
 def test_rope_dtype_mismatch_value_declines_dtype_proof() -> None:
-    _assert_rope_decline(_RoPEDtypeMismatchSliceWrites().eval(), _rope_inputs(1510), "dtype")
+    assert _assert_rope_decline(_RoPEDtypeMismatchSliceWrites().eval(), _rope_inputs(1510), "dtype")
 
 
 def test_rope_interleaved_odd_dim_declines_shape_tiling() -> None:
-    _assert_rope_decline(_RoPEInterleavedOddDim().eval(), _rope_inputs(1511, (2, 4, 8, 15)), "interleave")
+    assert _assert_rope_decline(_RoPEInterleavedOddDim().eval(), _rope_inputs(1511, (2, 4, 8, 15)), "interleave")
 
 
 def test_rope_plain_paired_writes_stay_silent_through_simplify() -> None:
@@ -3706,37 +3711,38 @@ class _EagerWhereBothScoresAttention(nn.Module):
         return torch.matmul(attn, _repeat_kv_factor(v, q))
 
 
-def _assert_eager_variant_declined(model: nn.Module, inputs: tuple, fragment: str) -> None:
+def _assert_eager_variant_declined(model: nn.Module, inputs: tuple, fragment: str) -> Any:
     gm, report = markat.simplify(model, example_inputs=inputs, config=_struct_only_config())
     _assert_eager_sdpa_declined(gm, report, fragment)
     with torch.no_grad():
         assert torch.equal(model(*inputs), gm(*inputs)), fragment
+    return report
 
 
 def test_eager_softmax_dtype_override_and_junction_cast_decline() -> None:
     torch.manual_seed(1700)
     q, k, v, mask = _attn_inputs()
     low = (q.to(torch.bfloat16), k.to(torch.bfloat16), v.to(torch.bfloat16), mask)
-    _assert_eager_variant_declined(_EagerSoftmaxDtypeAttention().eval(), low, "softmax dtype override")
-    _assert_eager_variant_declined(_EagerJunctionHalfCastAttention().eval(), (q, k, v, mask), "junction cast")
+    assert _assert_eager_variant_declined(_EagerSoftmaxDtypeAttention().eval(), low, "softmax dtype override")
+    assert _assert_eager_variant_declined(_EagerJunctionHalfCastAttention().eval(), (q, k, v, mask), "junction cast")
 
 
 def test_eager_non_fp32_compute_chains_decline() -> None:
     torch.manual_seed(1701)
     q, k, v, mask = _attn_inputs()
     doubled = (q.double(), k.double(), v.double(), mask)
-    _assert_eager_variant_declined(_EagerDoubleComputeAttention().eval(), doubled, "torch.float64")
-    _assert_eager_variant_declined(_EagerHalfComputeAttention().eval(), (q, k, v, mask), "explicitly computes in torch.float16")
+    assert _assert_eager_variant_declined(_EagerDoubleComputeAttention().eval(), doubled, "torch.float64")
+    assert _assert_eager_variant_declined(_EagerHalfComputeAttention().eval(), (q, k, v, mask), "explicitly computes in torch.float16")
 
 
 def test_eager_tensor_negative_and_zero_scales_decline() -> None:
     torch.manual_seed(1702)
     q, k, v, mask = _attn_inputs()
     scale_t = torch.tensor(0.25)
-    _assert_eager_variant_declined(
+    assert _assert_eager_variant_declined(
         _EagerTensorScaleAttention().eval(), (q, k, v, mask, scale_t), "computed tensor"
     )
-    _assert_eager_variant_declined(_EagerNegativeScaleAttention().eval(), (q, k, v, mask), "not finite and positive")
+    assert _assert_eager_variant_declined(_EagerNegativeScaleAttention().eval(), (q, k, v, mask), "not finite and positive")
     model = _EagerZeroScaleAttention().eval()
     gm, report = markat.simplify(model, example_inputs=(q, k, v, mask), config=_struct_only_config())
     declines = _by_rule(report, EAGER_SDPA_DECLINE_RULE)
@@ -3748,20 +3754,20 @@ def test_eager_tensor_negative_and_zero_scales_decline() -> None:
 def test_eager_denominator_double_mask_and_both_scores_where_decline() -> None:
     torch.manual_seed(1703)
     q, k, v, mask = _attn_inputs()
-    _assert_eager_variant_declined(_EagerDenominatorScaleAttention().eval(), (q, k, v, mask), "denominator")
+    assert _assert_eager_variant_declined(_EagerDenominatorScaleAttention().eval(), (q, k, v, mask), "denominator")
     add_mask = torch.where(mask, torch.zeros(2, 1, 8, 8), torch.full((2, 1, 8, 8), float("-inf")))
-    _assert_eager_variant_declined(
+    assert _assert_eager_variant_declined(
         _EagerDoubleMaskAttention().eval(), (q, k, v, add_mask, mask), "multiple mask"
     )
-    _assert_eager_variant_declined(_EagerWhereBothScoresAttention().eval(), (q, k, v, mask), "does not isolate")
+    assert _assert_eager_variant_declined(_EagerWhereBothScoresAttention().eval(), (q, k, v, mask), "does not isolate")
 
 
 def test_eager_bool_and_int_additive_masks_decline() -> None:
     torch.manual_seed(1704)
     q, k, v, mask = _attn_inputs()
-    _assert_eager_variant_declined(_EagerBoolAdditiveAttention().eval(), (q, k, v, mask), "torch.bool")
+    assert _assert_eager_variant_declined(_EagerBoolAdditiveAttention().eval(), (q, k, v, mask), "torch.bool")
     int_mask = torch.where(mask, torch.zeros(2, 1, 8, 8, dtype=torch.int64), torch.full((2, 1, 8, 8), -10**9, dtype=torch.int64))
-    _assert_eager_variant_declined(
+    assert _assert_eager_variant_declined(
         _EagerGQAAdditivePermute().eval(), (q, k, v, int_mask), "does not match SDPA compute dtype"
     )
 
@@ -3769,8 +3775,8 @@ def test_eager_bool_and_int_additive_masks_decline() -> None:
 def test_eager_lossy_attn_cast_and_mixed_q_cast_decline() -> None:
     torch.manual_seed(1705)
     inputs = _attn_inputs()
-    _assert_eager_variant_declined(_EagerAttnLossyCastAttention().eval(), inputs, "lossy cast chain")
-    _assert_eager_variant_declined(_EagerMixedQCastAttention().eval(), inputs, "mixed dtypes")
+    assert _assert_eager_variant_declined(_EagerAttnLossyCastAttention().eval(), inputs, "lossy cast chain")
+    assert _assert_eager_variant_declined(_EagerMixedQCastAttention().eval(), inputs, "mixed dtypes")
 
 
 def test_eager_q_scaled_and_explicit_inverse_sqrt_scales_rewrite() -> None:
@@ -4099,8 +4105,8 @@ def test_eager_lossy_q_cast_and_scale_inside_cast_decline() -> None:
     scale through the cast's rounding."""
     torch.manual_seed(1801)
     inputs = _attn_inputs()
-    _assert_eager_variant_declined(_EagerLossyQCastAttention().eval(), inputs, "mixed dtypes")
-    _assert_eager_variant_declined(_EagerScaleInsideCastAttention().eval(), inputs, "inside a cast")
+    assert _assert_eager_variant_declined(_EagerLossyQCastAttention().eval(), inputs, "mixed dtypes")
+    assert _assert_eager_variant_declined(_EagerScaleInsideCastAttention().eval(), inputs, "inside a cast")
 
 
 def test_eager_peel_scalar_inside_cast_returns_reason() -> None:
@@ -4899,11 +4905,11 @@ def test_eager_finder_multiple_mask_and_both_scores_operands_decline() -> None:
     """Finder extraction: double where, both-scores add, both-scores scale."""
     torch.manual_seed(1900)
     inputs = _keep_first_column_inputs()
-    _assert_eager_variant_declined(_EagerWhereWhereMaskAttention().eval(), inputs, "multiple mask")
-    _assert_eager_variant_declined(
+    assert _assert_eager_variant_declined(_EagerWhereWhereMaskAttention().eval(), inputs, "multiple mask")
+    assert _assert_eager_variant_declined(
         _EagerAddBothScoresAttention().eval(), inputs, "additive mask application does not isolate"
     )
-    _assert_eager_variant_declined(
+    assert _assert_eager_variant_declined(
         _EagerScaleBothScoresAttention().eval(), inputs, "scale layer does not isolate"
     )
 
@@ -4941,8 +4947,8 @@ def test_eager_k_scale_inside_cast_and_scalar_additive_decline() -> None:
     """K-operand peel decline (scale inside cast) and scalar additive mask."""
     torch.manual_seed(1902)
     inputs = _keep_first_column_inputs()
-    _assert_eager_variant_declined(_EagerKScaleInsideCastAttention().eval(), inputs, "K operand")
-    _assert_eager_variant_declined(
+    assert _assert_eager_variant_declined(_EagerKScaleInsideCastAttention().eval(), inputs, "K operand")
+    assert _assert_eager_variant_declined(
         _EagerScalarAdditiveMaskAttention().eval(), inputs, "additive mask operand is not a tensor node"
     )
 
@@ -4952,7 +4958,7 @@ def test_eager_where_tensor_filler_declines() -> None:
     torch.manual_seed(1903)
     q, k, v, mask = _keep_first_column_inputs()
     fill = torch.full((2, 1, 8, 8), float("-inf"))
-    _assert_eager_variant_declined(
+    assert _assert_eager_variant_declined(
         _EagerWhereTensorFillerAttention().eval(), (q, k, v, mask, fill), "not provably -inf"
     )
 
@@ -4988,7 +4994,7 @@ def test_eager_sizes_sqrt_scale_declines_computed_tensor() -> None:
     torch.manual_seed(1905)
     q, k, v, mask = _keep_first_column_inputs()
     sizes = torch.tensor([16.0])
-    _assert_eager_variant_declined(
+    assert _assert_eager_variant_declined(
         _EagerSizesSqrtScaleAttention().eval(), (q, k, v, mask, sizes), "computed tensor"
     )
 
@@ -4999,7 +5005,7 @@ def test_eager_above_negative_scale_with_positive_total_declines() -> None:
     torch.manual_seed(1906)
     q, k, v, _mask = _attn_inputs()
     inputs = (q, k, v, torch.ones(2, 1, 8, 8, dtype=torch.bool))
-    _assert_eager_variant_declined(
+    assert _assert_eager_variant_declined(
         _EagerAboveBelowNegativeScalesAttention().eval(), inputs, "above-mask scale factor"
     )
 

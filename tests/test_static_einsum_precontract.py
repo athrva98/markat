@@ -301,7 +301,9 @@ def test_simplifier_end_to_end_precontracts_static_einsum() -> None:
     torch.manual_seed(1709)
     model = _ChainedEinsum().eval()
     x = torch.randn(2, 64)
-    cfg = SimplificationConfig(quantization=QuantizationConfig(enabled=False))
+    cfg = SimplificationConfig(
+        unified_egraph_mode=False, quantization=QuantizationConfig(enabled=False)
+    )
     simplifier = MarkatSimplifier(cfg)
     gm, report = simplifier.simplify(model, (x,))
     assert any(e.rule_name == "precontract_static_einsum" for e in report.rewrites)

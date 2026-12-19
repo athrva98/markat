@@ -112,7 +112,7 @@ class AlgebraicConfig:
     #: Run unified single-e-graph orchestration (ingest -> stratified
     #: Tier 1 -> Tier 2 saturation -> extraction -> splice) without
     #: destructive external passes between ingest and extraction (MKT-1806).
-    unified_egraph_mode: bool = False
+    unified_egraph_mode: bool = True
 
 
 @dataclass
@@ -234,17 +234,17 @@ class SimplificationConfig:
     #: deterministic; recorded wall time is visibility only, never gated on.
     record_phase_wall_time: bool = False
     #: Mirror of ``AlgebraicConfig.unified_egraph_mode`` (MKT-1806).
-    unified_egraph_mode: bool = False
+    unified_egraph_mode: bool = True
     #: Optional warm-start cache/surrogate/fingerprint for compile-time cost scoring (MKT-1827).
     timing_cache: Any | None = None
     cost_surrogate: Any | None = None
     fingerprint: Any | None = None
 
     def __post_init__(self) -> None:
-        if self.unified_egraph_mode:
-            self.algebraic.unified_egraph_mode = True
-        elif self.algebraic.unified_egraph_mode:
-            self.unified_egraph_mode = True
+        if not self.unified_egraph_mode:
+            self.algebraic.unified_egraph_mode = False
+        elif not self.algebraic.unified_egraph_mode:
+            self.unified_egraph_mode = False
         if self.target_backend is not None:
             tb = self.target_backend
             self.hardware = tb.hardware

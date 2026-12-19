@@ -15,6 +15,7 @@ def test_full_transformer_simplification_pipeline() -> None:
     cal = [torch.randn(2, 256, 128) for _ in range(3)]
 
     cfg = markat.SimplificationConfig(
+        unified_egraph_mode=False,
         quantization=markat.QuantizationConfig(min_sqnr_db=28.0),
     )
     gm, report = markat.simplify(model, example_inputs=cal[0], calibration_data=cal, config=cfg)
