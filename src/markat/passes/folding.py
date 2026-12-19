@@ -23,6 +23,7 @@ from torch.nn.utils.fusion import (
     fuse_linear_bn_weights,
 )
 
+from markat.config import warn_legacy_pass_deprecated
 from markat.diagnostics.provenance import next_rewrite_key
 from markat.egraph.pass_runner import _cleanup_unused_submodules_and_buffers
 from markat.frontend.metadata import resolve_attr
@@ -2446,8 +2447,12 @@ def fold_affine_norms(
     gm: fx.GraphModule,
     skip_rewrites: set[str] | None = None,
     protected_module_patterns: Sequence[str] = (),
+    *,
+    _warn: bool = True,
 ) -> list[RewriteEvent]:
     """Fold Conv/ConvTranspose+BatchNorm, norm affine absorption, and per-channel affine chains."""
+    if _warn:
+        warn_legacy_pass_deprecated("fold_affine_norms")
     events: list[RewriteEvent] = []
     modules = dict(gm.named_modules())
 

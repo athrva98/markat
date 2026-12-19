@@ -296,3 +296,23 @@ def test_fwht_nonlinear_assigns_int4_and_meets_floors(
         assert report.fidelity.sqnr_db >= MIN_SQNR_DB
         assert report.fidelity.relative_l2_error <= MAX_RELATIVE_L2_ERROR
     assert maps[0] == maps[1]
+
+
+def test_int4_vit_unified_egraph_mode_with_egraph_disabled_fuses_and_plans_int4() -> None:
+    """MKT-1828: unified_egraph_mode=True with enable_egraph=False still fuses Q/K/V and plans INT4."""
+    cfg = _int4_only_config()
+    cfg = SimplificationConfig(
+        unified_egraph_mode=True,
+        algebraic=AlgebraicConfig(
+            enable_egraph=False,
+            enable_block_templates=False,
+            unified_egraph_mode=True,
+        ),
+        quantization=cfg.quantization,
+    )
+    _gm, report, _inputs, _reference = _simplify_int4_vit(cfg)
+    assert _assignment_map(report) == _INT4_VIT_EXPECTED
+    assert report.fidelity is not None
+    assert report.fidelity.sqnr_db >= MIN_SQNR_DB
+    assert report.fidelity.relative_l2_error <= MAX_RELATIVE_L2_ERROR
+

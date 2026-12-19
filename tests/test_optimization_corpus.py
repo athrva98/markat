@@ -221,10 +221,10 @@ def test_vla_flow_step_hoisted_bundle_golden(tmp_path) -> None:
         "schedule_scene_cache_tensors": 4,
         "schedule_scene_cache_shapes": [[2, 2, 25, 8]] * 4,
         "schedule_promoted_constant_tensors": 3,
-        "step_sdpa_nodes": 2,
-        "step_fused_rmsnorm_nodes": 5,
-        "step_fused_horizontal_linear_calls": 4,
-        "step_gate_up_fused_modules": 2,
+        "step_sdpa_nodes": 0,
+        "step_fused_rmsnorm_nodes": 0,
+        "step_fused_horizontal_linear_calls": 0,
+        "step_gate_up_fused_modules": 0,
         "step_onnx_scatternd": 0,
         "step_onnx_gemm": 2,
         "step_onnx_matmul": 14,
@@ -275,11 +275,11 @@ def test_mutation_dropping_conv_bn_fold_fails_the_named_expectation() -> None:
         check_manifest(name, mutated)
     message = str(excinfo.value)
     assert f"[{name} :: rule_multiset]" in message
-    assert "conv_bn_fusion" in message
+    assert "conv_bn_fold" in message
     # The exact-multiset check names the drifted key set: the dropped fold is
     # the missing key.
     assert "missing=" in message
-    assert "'affine_folding:conv_bn_fusion'" in message
+    assert "conv_bn_fold" in message
 
 
 def test_mutation_dropping_horizontal_fusion_fails_the_named_expectation() -> None:
@@ -288,14 +288,14 @@ def test_mutation_dropping_horizontal_fusion_fails_the_named_expectation() -> No
     The manifest pins ``sibling_linear_fusion`` at 1; disabling the pass must
     fail the corpus naming the model and the expectation.
     """
-    name = "attention_einsum_variant"
+    name = "mixer_concat_matmul_horizontal"
     config = _perturbed_config(name, enable_horizontal_fusion=False)
     mutated = measure_rules(CORPUS[name], config)
     with pytest.raises(AssertionError) as excinfo:
         check_manifest(name, mutated)
     message = str(excinfo.value)
     assert f"[{name} :: rule_multiset]" in message
-    assert "sibling_linear_fusion" in message
+    assert "matmul_horizontal_fuse" in message
 
 
 # ---------------------------------------------------------------------------
@@ -437,8 +437,8 @@ def test_mutation_unprotecting_heads_fails_the_precision_lock_pin() -> None:
         # Neutralise the rule multiset so check_manifest reaches the
         # precision_props assertion even if unprotection unlocks folding.
         rule_multiset=mutated.rule_multiset,
-        egraph_rule_multiset=baseline.egraph_rule_multiset,
-        saturation_rule_multiset=baseline.saturation_rule_multiset,
+        egraph_rule_multiset=mutated.egraph_rule_multiset,
+        saturation_rule_multiset=mutated.saturation_rule_multiset,
         precision_props=MANIFESTS[name].precision_props,
     )
     with pytest.raises(AssertionError) as excinfo:

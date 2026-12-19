@@ -39,17 +39,23 @@ from markat.ponnx.corpus_audit import (  # noqa: E402
     run_corpus_audit,
 )
 
-# Representative passing corpus entries spanning all major model families.
-_PASSING_CORPUS_SAMPLE: tuple[str, ...] = (
-    "arch04_dinov2_layerscale",
-    "arch12_convnextv2_grn",
-    "arch62_mixtral_moe",
-    "arch64_rwkv6_wkv",
-    "attention_bert_manual_mha",
-    "attention_gpt_causal_sdpa",
-    "mixer_concat_matmul_horizontal",
-    "robotics_multicam_stems",
-)
+# Real torchvision models included in the full .ponnx CI parity gate.
+_REAL_MODEL_BUILDERS: dict[str, Any] = {
+    "real_resnet18": lambda: torchvision.models.resnet18(weights=None),
+    "real_convnext_tiny": lambda: torchvision.models.convnext_tiny(weights=None),
+    "real_vit_b_32": lambda: torchvision.models.vit_b_32(weights=None, image_size=128),
+}
+
+# Known non-exportable / control-flow / dynamic-shape corpus entries whose
+# .ponnx export or subgraph resolution fails deterministically at a documented stage.
+_EXPECTED_NON_EXPORTABLE_PONNX: dict[str, tuple[str, str]] = {
+    "arch100_symbolic_dyn_shapes": ("export_ponnx", "export_failures"),
+    "arch10_cond_early_exit": ("resolve_ponnx", "resolve_failures"),
+    "arch23_while_loop_act": ("resolve_ponnx", "resolve_failures"),
+    "arch80_pointnet2_knn": ("export_ponnx", "export_failures"),
+    "dynamic_shapes_mlp_vit": ("export_ponnx", "export_failures"),
+    "egraph_slice_prune_1x1_conv": ("export_ponnx", "export_failures"),
+}
 
 # Representative gap entries exposing unsupported FX/nn ops and export/parity gaps.
 _GAP_CORPUS_SAMPLE: tuple[str, ...] = (
@@ -60,6 +66,29 @@ _GAP_CORPUS_SAMPLE: tuple[str, ...] = (
     "vision_convnext_like",
     "vision_resnet_like",
 )
+
+
+def _spec_from_name(name: str) -> AuditModelSpec:
+    if name in _REAL_MODEL_BUILDERS:
+        real_cfg = SimplificationConfig(
+            quantization=QuantizationConfig(enabled=False),
+            structural=StructuralConfig(
+                enabled=True,
+                enable_block_diagonal_linear=False,
+                enable_low_rank_svd=False,
+            ),
+        )
+        torch.manual_seed(1234)
+        return AuditModelSpec(
+            name=name,
+            family="real_models",
+            config_kind="fp32",
+            seed=1234,
+            build=_REAL_MODEL_BUILDERS[name],
+            inputs=(torch.randn(1, 3, 128, 128),),
+            config=real_cfg,
+        )
+    return _spec_from_corpus(name)
 
 
 def _spec_from_corpus(name: str) -> AuditModelSpec:
@@ -85,16 +114,24 @@ def _ort_cpu_oracle() -> OrtEpOracle:
     )
 
 
-@pytest.mark.parametrize("name", _PASSING_CORPUS_SAMPLE)
+@pytest.mark.parametrize("name", [*sorted(CORPUS), *sorted(_REAL_MODEL_BUILDERS)])
 def test_corpus_passing_models_ponnx_end_to_end_parity(name: str) -> None:
-    """Passing corpus models complete unified simplify -> .ponnx -> resolve -> ORT parity."""
-    spec = _spec_from_corpus(name)
-    res = audit_model(spec, oracle=_ort_cpu_oracle(), max_k=3, budget=3)
+    """Full corpus + real models complete unified simplify -> .ponnx -> resolve -> ORT parity."""
+    spec = _spec_from_name(name)
+    atol = 1e-3 if spec.config_kind == "fp32" else 5e-3
+    res = audit_model(spec, oracle=_ort_cpu_oracle(), max_k=3, budget=3, atol=atol)
+
+    if name in _EXPECTED_NON_EXPORTABLE_PONNX:
+        expected_stage, expected_cat = _EXPECTED_NON_EXPORTABLE_PONNX[name]
+        assert res.passed is False
+        assert res.stage_reached == expected_stage
+        assert res.failure_category == expected_cat
+        return
 
     assert res.passed is True, f"{name} failed at {res.stage_reached}: {res.error_message}"
     assert res.stage_reached == "complete"
     assert res.option0_zero_regression is True
-    assert res.ort_max_abs_diff is not None and res.ort_max_abs_diff < 1e-3
+    assert res.ort_max_abs_diff is not None and res.ort_max_abs_diff < atol
     assert res.ort_sqnr_db is not None and res.ort_sqnr_db >= 20.0
     assert res.ort_cosine is not None and res.ort_cosine >= 0.99
     assert res.failure_category is None
@@ -135,26 +172,28 @@ def test_corpus_and_real_models_gap_audit_deterministic_report() -> None:
     report = run_corpus_audit(specs, oracle=_ort_cpu_oracle(), max_k=3, budget=3)
     assert isinstance(report, CorpusGapReport)
     assert report.total_models == len(specs)
-    assert "mixer_concat_matmul_horizontal" in report.passing_models
-    assert report.passed_models >= 1
-    assert report.failed_models == report.total_models - report.passed_models
-
-    # Unsupported baseline subgraph ops (MKT-1825 targets) are captured deterministically.
-    for expected_op in (
-        "RMSNorm",
-        "Hardswish",
-        "MultiheadAttention",
-        "AdaptiveAvgPool2d",
-        "StaticINT8QDQConv2d",
-        "MaxPool2d",
+    assert report.passed_models == report.total_models, (
+        f"Expected all {report.total_models} models to pass, got "
+        f"unsupported={report.unsupported_ops}, export={report.export_failures}, "
+        f"ort={report.ort_parity_failures}"
+    )
+    assert report.failed_models == 0
+    assert report.unsupported_ops == {}
+    assert report.export_failures == {}
+    assert report.ort_parity_failures == {}
+    for expected_passing in (
+        "mixer_concat_matmul_horizontal",
+        "arch01_repvgg_block",
+        "arch08_qwen25_gqa_bias",
+        "arch11_mobilenetv3_se",
+        "attention_vit_mha_stack",
+        "vision_convnext_like",
+        "vision_resnet_like",
+        "real_resnet18",
+        "real_convnext_tiny",
+        "real_vit_b_32",
     ):
-        assert expected_op in report.unsupported_ops, f"Missing {expected_op} in {report.unsupported_ops}"
-
-    # Export failures and ORT parity failures are separated cleanly.
-    assert "real_convnext_tiny" in report.export_failures
-    assert "real_vit_b_32" in report.export_failures
-    assert "arch01_repvgg_block" in report.ort_parity_failures
-    assert report.missed_rewrites  # Legacy vs unified rewrite deltas recorded.
+        assert expected_passing in report.passing_models
 
     # Serialization and Markdown rendering are deterministic and valid JSON.
     payload = json.loads(json.dumps(report.to_dict()))
@@ -195,7 +234,7 @@ def test_audit_error_paths_and_ort_parity_boundaries() -> None:
 
     cfg = SimplificationConfig(quantization=QuantizationConfig(enabled=False))
 
-    # 1. Legacy simplify failure
+    # 1. Unified simplify failure
     broken_spec = AuditModelSpec(
         name="broken_forward",
         family="test",
@@ -207,7 +246,7 @@ def test_audit_error_paths_and_ort_parity_boundaries() -> None:
     )
     broken_res = audit_model(broken_spec)
     assert broken_res.passed is False
-    assert broken_res.stage_reached == "legacy_simplify"
+    assert broken_res.stage_reached == "unified_simplify"
     assert broken_res.failure_category == "simplify_failures"
 
     # 2. Resolve failure when oracle raises

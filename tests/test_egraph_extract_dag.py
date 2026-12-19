@@ -1804,7 +1804,7 @@ def test_native_standard_pricing_fallbacks_are_explicit() -> None:
         ENode("matmul", (ids["a"], ids["empty"])),
         ENode("relu", ()),
         ENode("cat", (ids["a"], ids["c"]), (1,)),
-        ENode("slice", (ids["a"],), (7, 0, 1)),
+        ENode("slice", (ids["a"],), (1,)),
         ENode("conv2d", (ids["img"], ids["weight"]), (0, 1, 1, 1, 1, 1, 1)),
         ENode("conv2d", (ids["img"], ids["weight"]), (1, 1)),
         ENode("sdpa", (ids["q"], ids["k"])),

@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import copy
 import json
 import math
 from collections.abc import Mapping, Sequence
@@ -259,11 +258,14 @@ def _resolve_graph_choices(
     lock: PonnXLockfile,
     resolved_sites: dict[str, int],
     resolved_groups: dict[str, int],
+    *,
+    src_graph: GraphProto | None = None,
 ) -> None:
-    used_tensors, used_nodes = _collect_graph_names(graph)
+    source_graph = src_graph if src_graph is not None else graph
+    used_tensors, used_nodes = _collect_graph_names(source_graph)
     new_nodes: list[NodeProto] = []
 
-    for node in graph.node:
+    for node in source_graph.node:
         if node.domain == PONNX_DOMAIN and node.op_type == CHOICE_SITE_OP:
             attrs = _get_attr_map(node)
             site_id = attrs["site_id"].s.decode("utf-8")
@@ -457,8 +459,12 @@ def _evaluate_recipe_entry(
 def _materialize_winning_recipes(
     model: ModelProto,
     referenced_tensors: set[str],
+    *,
+    table: WeightRecipeTable | None = None,
+    base_weights: Mapping[str, torch.Tensor] | None = None,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    table = read_weight_recipes(model)
+    if table is None:
+        table = read_weight_recipes(model)
     if table is None or not table.recipes:
         return (), ()
 
@@ -477,8 +483,12 @@ def _materialize_winning_recipes(
     skipped = sorted(set(table.recipes.keys()) - needed)
 
     if evaluated:
-        base_weights = _extract_base_weights(model.graph)
-        evaluator = WeightRecipeEvaluator(base_weights)
+        resolved_base_weights = (
+            dict(base_weights)
+            if base_weights is not None
+            else _extract_base_weights(model.graph)
+        )
+        evaluator = WeightRecipeEvaluator(resolved_base_weights)
         memo: dict[str, torch.Tensor] = {}
         name_to_id: dict[str, int] = {}
         for name in evaluated:
@@ -536,12 +546,52 @@ def _has_external_tensors(graph: GraphProto) -> bool:
     return False
 
 
+def _shallow_copy_ponnx_without_nodes(ponnx: ModelProto) -> ModelProto:
+    """Copy model metadata, IO, and initializers without copying ChoiceSite candidate graphs."""
+    model = ModelProto()
+    for field_name in (
+        "ir_version",
+        "producer_name",
+        "producer_version",
+        "domain",
+        "model_version",
+        "doc_string",
+    ):
+        if ponnx.HasField(field_name):
+            setattr(model, field_name, getattr(ponnx, field_name))
+    model.opset_import.extend(ponnx.opset_import)
+    model.metadata_props.extend(ponnx.metadata_props)
+    model.functions.extend(ponnx.functions)
+    src_g = ponnx.graph
+    dst_g = model.graph
+    for field_name in ("name", "doc_string"):
+        if src_g.HasField(field_name):
+            setattr(dst_g, field_name, getattr(src_g, field_name))
+    dst_g.input.extend(src_g.input)
+    dst_g.output.extend(src_g.output)
+    dst_g.value_info.extend(src_g.value_info)
+    dst_g.initializer.extend(src_g.initializer)
+    dst_g.sparse_initializer.extend(src_g.sparse_initializer)
+    dst_g.quantization_annotation.extend(src_g.quantization_annotation)
+    return model
+
+
+def _read_ponnx_version(model: ModelProto) -> str:
+    for prop in model.metadata_props:
+        if prop.key == PONNX_VERSION_PROP and prop.value:
+            return prop.value
+    return PONNX_VERSION
+
+
 def materialize_onnx(
     ponnx: ModelProto | str | Path,
     choices_or_lockfile: PonnXLockfile | Mapping[str, int] | str | Path,
     *,
     base_dir: str | Path | None = None,
     check_model: bool = True,
+    validate_input: bool = True,
+    recipe_table: WeightRecipeTable | None = None,
+    base_weights: Mapping[str, torch.Tensor] | None = None,
 ) -> tuple[ModelProto, MaterializationReport]:
     """Deterministically materialize a ``.ponnx`` model into a standard ``.onnx`` model.
 
@@ -554,38 +604,68 @@ def materialize_onnx(
             external tensor paths when *ponnx* is an in-memory ``ModelProto``.
         check_model: When ``True`` (default), validate the materialized model
             with ``onnx.checker.check_model``.
+        validate_input: When ``True`` (default), validate *ponnx* with
+            :func:`validate_ponnx` before materialization. Callers that already
+            validated the same ``ModelProto`` (e.g. Stage-2 search loops) can
+            pass ``False`` to avoid redundant validation.
+        recipe_table: Optional pre-parsed :class:`WeightRecipeTable` to avoid
+            re-parsing JSON metadata on repeated materializations.
+        base_weights: Optional pre-extracted base weight tensor map to avoid
+            re-converting ``graph.initializer`` tensors on repeated calls.
 
     Returns:
         ``(materialized_model, report)`` where *materialized_model* is a
         standard ONNX ``ModelProto`` stripped of ``ai.markat.choice`` ops,
         ``markat.weight_recipes`` metadata, and dead initializers.
     """
-    report_val = validate_ponnx(ponnx, raise_on_error=True, base_dir=base_dir)
+    if validate_input:
+        report_val = validate_ponnx(ponnx, raise_on_error=True, base_dir=base_dir)
+        ponnx_version = report_val.ponnx_version
+    else:
+        ponnx_version = PONNX_VERSION
     lock = _coerce_lockfile(choices_or_lockfile)
 
+    src_graph: GraphProto | None = None
     if isinstance(ponnx, (str, Path)):
         ponnx_path = Path(ponnx)
         model = onnx.load(str(ponnx_path), load_external_data=False)
         resolved_dir: Path | None = Path(base_dir) if base_dir is not None else ponnx_path.parent
+        ext_check_graph = model.graph
     else:
-        model = copy.deepcopy(ponnx)
+        model = _shallow_copy_ponnx_without_nodes(ponnx)
+        src_graph = ponnx.graph
         resolved_dir = Path(base_dir) if base_dir is not None else None
+        ext_check_graph = ponnx.graph
 
-    if _has_external_tensors(model.graph):
+    if not validate_input:
+        ponnx_version = _read_ponnx_version(model)
+
+    if _has_external_tensors(ext_check_graph):
         if resolved_dir is None:
             raise ValueError(
                 "Model contains external tensor data; pass 'base_dir' or a file path to materialize_onnx"
             )
+        if src_graph is not None:
+            # External tensors may live inside selected candidate subgraphs;
+            # resolve choices first when loading from an in-memory ModelProto
+            # only if outer initializers aren't the sole external tensors.
+            del model.graph.node[:]
+            model.graph.node.extend(src_graph.node)
+            src_graph = None
         load_external_data_for_model(model, str(resolved_dir))
 
     resolved_sites: dict[str, int] = {}
     resolved_groups: dict[str, int] = {}
-    _resolve_graph_choices(model.graph, lock, resolved_sites, resolved_groups)
+    _resolve_graph_choices(
+        model.graph, lock, resolved_sites, resolved_groups, src_graph=src_graph
+    )
 
     referenced: set[str] = set()
     _collect_referenced_tensors(model.graph, referenced)
 
-    evaluated_recipes, skipped_recipes = _materialize_winning_recipes(model, referenced)
+    evaluated_recipes, skipped_recipes = _materialize_winning_recipes(
+        model, referenced, table=recipe_table, base_weights=base_weights
+    )
     _strip_ponnx_metadata_and_opsets(model)
 
     final_referenced: set[str] = set()
@@ -599,7 +679,7 @@ def materialize_onnx(
         onnx.checker.check_model(model)
 
     mat_report = MaterializationReport(
-        ponnx_version=report_val.ponnx_version,
+        ponnx_version=ponnx_version,
         resolved_sites=resolved_sites,
         resolved_groups=resolved_groups,
         evaluated_recipes=evaluated_recipes,

@@ -9,15 +9,19 @@ benchmark: the artifact is loaded by ONNX Runtime, warmed up, and timed with
 """
 
 from markat.benchmark.oracle import (
+    ORACLE_PRESETS,
+    JaxXlaOracle,
     LatencyComparison,
     LatencyStats,
     MockRuntimeOracle,
+    OraclePreset,
     OrtEpOracle,
     RemoteHilOracle,
     RuntimeOracle,
     TrtexecOracle,
     compare_latencies,
     compute_latency_stats,
+    create_oracle,
 )
 from markat.benchmark.profiler_attribution import (
     CostVec,
@@ -38,11 +42,14 @@ from markat.benchmark.runner import (
 __all__ = [
     "BenchmarkResult",
     "CostVec",
+    "JaxXlaOracle",
     "KernelTiming",
     "LatencyComparison",
     "LatencyStats",
     "MockRuntimeOracle",
+    "ORACLE_PRESETS",
     "OnlineCostSurrogate",
+    "OraclePreset",
     "OrtEpOracle",
     "RemoteHilOracle",
     "RuntimeOracle",
@@ -52,6 +59,7 @@ __all__ = [
     "benchmark_simplified",
     "compare_latencies",
     "compute_latency_stats",
+    "create_oracle",
     "fallback_stage1_latency_ordering",
     "parse_ort_profile_trace",
     "parse_trtexec_profile_trace",

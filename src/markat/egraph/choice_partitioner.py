@@ -614,8 +614,10 @@ def partition_choice_sites(
     for group in discover_block_templates(gm):
         group_id = group.choice_group_id
         for instance in group.instances:
-            b_idx = len(buckets)
             node_set = set(instance.nodes)
+            if any(node in node_to_bucket for node in node_set):
+                continue
+            b_idx = len(buckets)
             buckets.append(
                 _SiteBucket(
                     nodes=node_set,

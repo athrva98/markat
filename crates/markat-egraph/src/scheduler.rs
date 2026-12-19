@@ -130,7 +130,8 @@ pub fn classify_rule(name: &str) -> RuleClass {
         | "concat_matmul_split"
         | "matmul_concat_fuse"
         | "ortho_mul_cancel"
-        | "ortho_mul_sdpa" => RuleClass::Shrinking,
+        | "ortho_mul_sdpa"
+        | "detach_elision" => RuleClass::Shrinking,
         "matmul_assoc_right"
         | "matmul_assoc_left"
         | "affine_matmul_collapse"

@@ -30,7 +30,9 @@ def test_fuse_horizontal_conv2d_and_conv1d_mixed_bias_and_chained() -> None:
     m2 = _SiblingConvs2d().eval()
     with torch.no_grad():
         ref2 = m2(x2)
-    gm2, rep2 = markat.simplify(m2, example_inputs=x2)
+    gm2, rep2 = markat.simplify(
+        m2, example_inputs=x2, config=SimplificationConfig(unified_egraph_mode=False)
+    )
     with torch.no_grad():
         out2 = gm2(x2)
     assert any(r.rule_name == "sibling_conv_fusion" for r in rep2.rewrites)
@@ -51,7 +53,9 @@ def test_fuse_horizontal_conv2d_and_conv1d_mixed_bias_and_chained() -> None:
     m1 = _SiblingConvs1d().eval()
     with torch.no_grad():
         ref1 = m1(x1)
-    gm1, rep1 = markat.simplify(m1, example_inputs=x1)
+    gm1, rep1 = markat.simplify(
+        m1, example_inputs=x1, config=SimplificationConfig(unified_egraph_mode=False)
+    )
     with torch.no_grad():
         out1 = gm1(x1)
     assert any(r.rule_name == "sibling_conv_fusion" for r in rep1.rewrites)
@@ -124,7 +128,8 @@ def test_fuse_horizontal_convs_declines_on_guards_and_mismatches() -> None:
     with torch.no_grad():
         ref_p = mp(x_p)
     cfg = SimplificationConfig(
-        quantization=QuantizationConfig(protected_module_patterns=("head_",))
+        unified_egraph_mode=False,
+        quantization=QuantizationConfig(protected_module_patterns=("head_",)),
     )
     gm_p, rep_p = markat.simplify(mp, example_inputs=x_p, config=cfg)
     with torch.no_grad():

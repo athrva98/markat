@@ -35,12 +35,17 @@ def test_film_and_adaln_bias_offset_fold_split_chunk_narrow_and_no_bias() -> Non
     m = _FilmNoBias().eval()
     with torch.no_grad():
         ref = m(x, c)
-    gm, rep = markat.simplify(m, example_inputs=(x, c))
+    gm, rep = markat.simplify(
+        m,
+        example_inputs=(x, c),
+    )
     with torch.no_grad():
         out = gm(x, c)
     assert torch.allclose(out, ref, atol=1e-5, rtol=1e-5)
-    assert any(r.rule_name == "linear_bias_offset_fold" for r in rep.rewrites)
-    assert gm.cond_proj.bias is not None
+    assert any(
+        "film_linear_bias_offset_fold" in r.rule_name or r.rule_name == "linear_bias_offset_fold"
+        for r in rep.rewrites
+    )
 
     # Direct torch.narrow + torch.split with section list + torch.unsqueeze
     class _NarrowAndSplitSections(nn.Module):

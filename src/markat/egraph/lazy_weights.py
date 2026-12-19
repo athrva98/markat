@@ -211,7 +211,7 @@ def _propagate_w_bias_shift(
 
 
 def _propagate_w_fold_bn(
-    child_metas: Sequence[ClassMeta | None], out: ClassMeta
+    node: ENode, child_metas: Sequence[ClassMeta | None], out: ClassMeta
 ) -> None:
     if len(child_metas) != 3:
         _set_conflict(
@@ -227,8 +227,16 @@ def _propagate_w_fold_bn(
     if len(w_meta.shape) == 0:
         _set_conflict(out, "shape conflict: w_fold_bn weight must be at least 1D")
         return
+    channel_axis = (
+        int(node.attrs[1])
+        if len(node.attrs) > 1 and _is_concrete_int(node.attrs[1])
+        else 0
+    )
+    if channel_axis < 0 or channel_axis >= len(w_meta.shape):
+        _set_conflict(out, "shape conflict: w_fold_bn channel_axis out of range")
+        return
     out.shape = tuple(w_meta.shape)
-    out_c = w_meta.shape[0]
+    out_c = w_meta.shape[channel_axis]
     for name, param_meta in (("gamma", child_metas[1]), ("var", child_metas[2])):
         if param_meta is not None and param_meta.shape is not None:
             p_shape = param_meta.shape
@@ -427,7 +435,7 @@ def propagate_weight_meta(
     elif node.op == "w_bias_shift":
         _propagate_w_bias_shift(child_metas, out)
     elif node.op == "w_fold_bn":
-        _propagate_w_fold_bn(child_metas, out)
+        _propagate_w_fold_bn(node, child_metas, out)
     elif node.op in ("w_svd_u", "w_svd_v"):
         _propagate_w_svd(node, child_metas, out)
     elif node.op == "w_block_diag":
@@ -529,9 +537,16 @@ class WeightRecipeEvaluator:
             gamma = eval_child(node.args[1]).to(dtype=torch.float32, device=w.device)
             var = eval_child(node.args[2]).to(dtype=torch.float32, device=w.device)
             eps = float(node.attrs[0]) if node.attrs else 1e-5
+            channel_axis = (
+                int(node.attrs[1])
+                if len(node.attrs) > 1 and _is_concrete_int(node.attrs[1])
+                else 0
+            )
             scale = gamma * torch.rsqrt(var + eps)
             if scale.ndim == 1 and w.ndim > 1:
-                scale = scale.view(-1, *([1] * (w.ndim - 1)))
+                shape = [1] * w.ndim
+                shape[channel_axis] = -1
+                scale = scale.view(*shape)
             return (w.float() * scale).to(dtype=w.dtype)
 
         if op in ("w_svd_u", "w_svd_v"):
@@ -553,7 +568,7 @@ class WeightRecipeEvaluator:
         if op == "w_reshape":
             if len(node.args) != 1:
                 raise ValueError("w_reshape requires exactly 1 operand")
-            if not node.attrs or not isinstance(node.attrs[0], tuple):
+            if not node.attrs or not isinstance(node.attrs[0], (tuple, list)):
                 raise ValueError("w_reshape requires a shape tuple attribute")
             shape = tuple(int(d) for d in node.attrs[0])
             return eval_child(node.args[0]).reshape(shape)

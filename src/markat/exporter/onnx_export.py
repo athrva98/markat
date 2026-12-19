@@ -276,6 +276,67 @@ def _pre_decompose_rms_norm(
 _ensure_fused_rms_norm_decomposition_registered()
 
 
+def _dim_allows_two(dim_spec: Any) -> bool:
+    """Whether a ``torch.export.Dim`` specification permits extent 2."""
+    if dim_spec is torch.export.Dim.DYNAMIC or dim_spec is torch.export.Dim.AUTO:
+        return True
+    d_min = getattr(dim_spec, "min", None)
+    d_max = getattr(dim_spec, "max", None)
+    if isinstance(d_min, int) and isinstance(d_max, int):
+        return d_min <= 2 <= d_max
+    return False
+
+
+def _expand_unit_dynamic_axes_for_export(
+    model: Any,
+    example_inputs: tuple[Any, ...],
+    dynamic_shapes: Any | None,
+) -> tuple[Any, ...]:
+    """Expand unit-sized dynamic axes to 2 for ``torch.onnx.export`` tracing.
+
+    PyTorch modules such as ``nn.MultiheadAttention`` specialize ``bsz == 1``
+    when traced with a batch-1 example, which causes ``torch.export`` to lock
+    the declared dynamic axis to constant ``1``. Tracing with extent ``2`` on
+    unit dynamic axes that allow ``2`` avoids 0/1 specialization without
+    altering the caller's ``example_inputs`` used for ORT verification.
+    """
+    if dynamic_shapes is None:
+        return example_inputs
+    if isinstance(dynamic_shapes, dict):
+        if isinstance(model, torch.fx.GraphModule):
+            names = [n.name for n in model.graph.nodes if n.op == "placeholder"]
+        else:
+            import inspect
+
+            names = list(inspect.signature(model.forward).parameters)
+        if len(names) != len(example_inputs):
+            return example_inputs
+        specs = [dynamic_shapes.get(name) for name in names]
+    elif isinstance(dynamic_shapes, (tuple, list)):
+        if len(dynamic_shapes) != len(example_inputs):
+            return example_inputs
+        specs = list(dynamic_shapes)
+    else:
+        return example_inputs
+
+    expanded: list[Any] = []
+    for arg, spec in zip(example_inputs, specs):
+        if isinstance(arg, torch.Tensor) and isinstance(spec, dict):
+            repeats = [1] * arg.ndim
+            for axis, dim_spec in spec.items():
+                if (
+                    isinstance(axis, int)
+                    and 0 <= axis < arg.ndim
+                    and arg.shape[axis] == 1
+                    and _dim_allows_two(dim_spec)
+                ):
+                    repeats[axis] = 2
+            if any(r > 1 for r in repeats):
+                arg = arg.repeat(*repeats)
+        expanded.append(arg)
+    return tuple(expanded)
+
+
 @dataclass
 class ONNXExportReport:
     """Validation, QDQ count, EP single-partition legality, and ORT parity telemetry."""
@@ -1621,9 +1682,12 @@ def export_onnx(
             onnx_model = decomposed_model
             onnx_dynamic_shapes = None
 
+    onnx_export_inputs = _expand_unit_dynamic_axes_for_export(
+        onnx_model, ex_tuple, onnx_dynamic_shapes
+    )
     onnx_prog = torch.onnx.export(
         onnx_model,
-        ex_tuple,
+        onnx_export_inputs,
         dynamo=True,
         opset_version=opset,
         external_data=False,
@@ -1634,6 +1698,25 @@ def export_onnx(
     )
     assert onnx_prog is not None
     proto = onnx_prog.model_proto
+    if not use_plugin and _proto_byte_size(proto) < EXTERNAL_DATA_THRESHOLD_BYTES:
+        try:
+            onnx.checker.check_model(proto)
+        except onnx.checker.ValidationError:
+            # onnxscript's optimizer can drop shared-weight initializers when
+            # fusing repeated Conv+BN pairs; retry without optimize=True.
+            onnx_prog = torch.onnx.export(
+                onnx_model,
+                onnx_export_inputs,
+                dynamo=True,
+                opset_version=opset,
+                external_data=False,
+                optimize=False,
+                custom_translation_table=custom_table,
+                dynamic_shapes=onnx_dynamic_shapes,
+                verbose=False,
+            )
+            assert onnx_prog is not None
+            proto = onnx_prog.model_proto
     if use_plugin and proto.functions:
         proto = onnx.inliner.inline_local_functions(proto)
 

@@ -1,10 +1,10 @@
 {
   "after": {
-    "estimated_flops": 1186456064.0,
-    "estimated_memory_bytes": 63164019.2,
-    "num_call_ops": 49,
-    "num_nodes": 51,
-    "parameter_bytes": 46738848.0
+    "estimated_flops": 1187766784.0,
+    "estimated_memory_bytes": 65262195.2,
+    "num_call_ops": 53,
+    "num_nodes": 55,
+    "parameter_bytes": 46739872.0
   },
   "before": {
     "estimated_flops": 1190511104.0,
@@ -30,6 +30,43 @@
       },
       "count": 1,
       "type": "AdaptiveAvgPool2d"
+    },
+    {
+      "config": {
+        "affine": true,
+        "eps": 1e-05,
+        "momentum": 0.1,
+        "num_features": 64,
+        "track_running_stats": true
+      },
+      "count": 4,
+      "type": "BatchNorm2d"
+    },
+    {
+      "config": {
+        "bias": false,
+        "dilation": [
+          1,
+          1
+        ],
+        "groups": 1,
+        "in_channels": 64,
+        "kernel_size": [
+          3,
+          3
+        ],
+        "out_channels": 64,
+        "padding": [
+          1,
+          1
+        ],
+        "stride": [
+          1,
+          1
+        ]
+      },
+      "count": 4,
+      "type": "Conv2d"
     },
     {
       "config": {
@@ -289,32 +326,6 @@
         ]
       },
       "count": 1,
-      "type": "Conv2d"
-    },
-    {
-      "config": {
-        "bias": true,
-        "dilation": [
-          1,
-          1
-        ],
-        "groups": 1,
-        "in_channels": 64,
-        "kernel_size": [
-          3,
-          3
-        ],
-        "out_channels": 64,
-        "padding": [
-          1,
-          1
-        ],
-        "stride": [
-          1,
-          1
-        ]
-      },
-      "count": 4,
       "type": "Conv2d"
     },
     {
@@ -416,7 +427,7 @@
     },
     {
       "config": {
-        "bias": true,
+        "bias": false,
         "dilation": [
           1,
           1
@@ -447,6 +458,25 @@
       ],
       "static_const": false,
       "target": "Conv2d"
+    },
+    {
+      "config": {
+        "affine": true,
+        "eps": 1e-05,
+        "momentum": 0.1,
+        "num_features": 64,
+        "track_running_stats": true
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        64,
+        32,
+        32
+      ],
+      "static_const": false,
+      "target": "BatchNorm2d"
     },
     {
       "config": {
@@ -465,7 +495,7 @@
     },
     {
       "config": {
-        "bias": true,
+        "bias": false,
         "dilation": [
           1,
           1
@@ -496,6 +526,25 @@
       ],
       "static_const": false,
       "target": "Conv2d"
+    },
+    {
+      "config": {
+        "affine": true,
+        "eps": 1e-05,
+        "momentum": 0.1,
+        "num_features": 64,
+        "track_running_stats": true
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        64,
+        32,
+        32
+      ],
+      "static_const": false,
+      "target": "BatchNorm2d"
     },
     {
       "config": null,
@@ -527,7 +576,7 @@
     },
     {
       "config": {
-        "bias": true,
+        "bias": false,
         "dilation": [
           1,
           1
@@ -558,6 +607,25 @@
       ],
       "static_const": false,
       "target": "Conv2d"
+    },
+    {
+      "config": {
+        "affine": true,
+        "eps": 1e-05,
+        "momentum": 0.1,
+        "num_features": 64,
+        "track_running_stats": true
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        64,
+        32,
+        32
+      ],
+      "static_const": false,
+      "target": "BatchNorm2d"
     },
     {
       "config": {
@@ -576,7 +644,7 @@
     },
     {
       "config": {
-        "bias": true,
+        "bias": false,
         "dilation": [
           1,
           1
@@ -607,6 +675,25 @@
       ],
       "static_const": false,
       "target": "Conv2d"
+    },
+    {
+      "config": {
+        "affine": true,
+        "eps": 1e-05,
+        "momentum": 0.1,
+        "num_features": 64,
+        "track_running_stats": true
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        64,
+        32,
+        32
+      ],
+      "static_const": false,
+      "target": "BatchNorm2d"
     },
     {
       "config": null,
@@ -635,89 +722,6 @@
       ],
       "static_const": false,
       "target": "ReLU"
-    },
-    {
-      "config": {
-        "bias": true,
-        "dilation": [
-          1,
-          1
-        ],
-        "groups": 1,
-        "in_channels": 64,
-        "kernel_size": [
-          3,
-          3
-        ],
-        "out_channels": 128,
-        "padding": [
-          1,
-          1
-        ],
-        "stride": [
-          2,
-          2
-        ]
-      },
-      "dtype": "torch.float32",
-      "op": "call_module",
-      "shape": [
-        1,
-        128,
-        16,
-        16
-      ],
-      "static_const": false,
-      "target": "Conv2d"
-    },
-    {
-      "config": {
-        "inplace": true
-      },
-      "dtype": "torch.float32",
-      "op": "call_module",
-      "shape": [
-        1,
-        128,
-        16,
-        16
-      ],
-      "static_const": false,
-      "target": "ReLU"
-    },
-    {
-      "config": {
-        "bias": true,
-        "dilation": [
-          1,
-          1
-        ],
-        "groups": 1,
-        "in_channels": 128,
-        "kernel_size": [
-          3,
-          3
-        ],
-        "out_channels": 128,
-        "padding": [
-          1,
-          1
-        ],
-        "stride": [
-          1,
-          1
-        ]
-      },
-      "dtype": "torch.float32",
-      "op": "call_module",
-      "shape": [
-        1,
-        128,
-        16,
-        16
-      ],
-      "static_const": false,
-      "target": "Conv2d"
     },
     {
       "config": {
@@ -754,34 +758,6 @@
       "target": "Conv2d"
     },
     {
-      "config": null,
-      "dtype": "torch.float32",
-      "op": "call_function",
-      "shape": [
-        1,
-        128,
-        16,
-        16
-      ],
-      "static_const": false,
-      "target": "add"
-    },
-    {
-      "config": {
-        "inplace": true
-      },
-      "dtype": "torch.float32",
-      "op": "call_module",
-      "shape": [
-        1,
-        128,
-        16,
-        16
-      ],
-      "static_const": false,
-      "target": "ReLU"
-    },
-    {
       "config": {
         "bias": true,
         "dilation": [
@@ -789,123 +765,12 @@
           1
         ],
         "groups": 1,
-        "in_channels": 128,
+        "in_channels": 64,
         "kernel_size": [
           3,
           3
         ],
         "out_channels": 128,
-        "padding": [
-          1,
-          1
-        ],
-        "stride": [
-          1,
-          1
-        ]
-      },
-      "dtype": "torch.float32",
-      "op": "call_module",
-      "shape": [
-        1,
-        128,
-        16,
-        16
-      ],
-      "static_const": false,
-      "target": "Conv2d"
-    },
-    {
-      "config": {
-        "inplace": true
-      },
-      "dtype": "torch.float32",
-      "op": "call_module",
-      "shape": [
-        1,
-        128,
-        16,
-        16
-      ],
-      "static_const": false,
-      "target": "ReLU"
-    },
-    {
-      "config": {
-        "bias": true,
-        "dilation": [
-          1,
-          1
-        ],
-        "groups": 1,
-        "in_channels": 128,
-        "kernel_size": [
-          3,
-          3
-        ],
-        "out_channels": 128,
-        "padding": [
-          1,
-          1
-        ],
-        "stride": [
-          1,
-          1
-        ]
-      },
-      "dtype": "torch.float32",
-      "op": "call_module",
-      "shape": [
-        1,
-        128,
-        16,
-        16
-      ],
-      "static_const": false,
-      "target": "Conv2d"
-    },
-    {
-      "config": null,
-      "dtype": "torch.float32",
-      "op": "call_function",
-      "shape": [
-        1,
-        128,
-        16,
-        16
-      ],
-      "static_const": false,
-      "target": "add"
-    },
-    {
-      "config": {
-        "inplace": true
-      },
-      "dtype": "torch.float32",
-      "op": "call_module",
-      "shape": [
-        1,
-        128,
-        16,
-        16
-      ],
-      "static_const": false,
-      "target": "ReLU"
-    },
-    {
-      "config": {
-        "bias": true,
-        "dilation": [
-          1,
-          1
-        ],
-        "groups": 1,
-        "in_channels": 128,
-        "kernel_size": [
-          3,
-          3
-        ],
-        "out_channels": 256,
         "padding": [
           1,
           1
@@ -919,9 +784,9 @@
       "op": "call_module",
       "shape": [
         1,
-        256,
-        8,
-        8
+        128,
+        16,
+        16
       ],
       "static_const": false,
       "target": "Conv2d"
@@ -934,9 +799,9 @@
       "op": "call_module",
       "shape": [
         1,
-        256,
-        8,
-        8
+        128,
+        16,
+        16
       ],
       "static_const": false,
       "target": "ReLU"
@@ -949,12 +814,12 @@
           1
         ],
         "groups": 1,
-        "in_channels": 256,
+        "in_channels": 128,
         "kernel_size": [
           3,
           3
         ],
-        "out_channels": 256,
+        "out_channels": 128,
         "padding": [
           1,
           1
@@ -968,12 +833,151 @@
       "op": "call_module",
       "shape": [
         1,
-        256,
-        8,
-        8
+        128,
+        16,
+        16
       ],
       "static_const": false,
       "target": "Conv2d"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        128,
+        16,
+        16
+      ],
+      "static_const": false,
+      "target": "add"
+    },
+    {
+      "config": {
+        "inplace": true
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        128,
+        16,
+        16
+      ],
+      "static_const": false,
+      "target": "ReLU"
+    },
+    {
+      "config": {
+        "bias": true,
+        "dilation": [
+          1,
+          1
+        ],
+        "groups": 1,
+        "in_channels": 128,
+        "kernel_size": [
+          3,
+          3
+        ],
+        "out_channels": 128,
+        "padding": [
+          1,
+          1
+        ],
+        "stride": [
+          1,
+          1
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        128,
+        16,
+        16
+      ],
+      "static_const": false,
+      "target": "Conv2d"
+    },
+    {
+      "config": {
+        "inplace": true
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        128,
+        16,
+        16
+      ],
+      "static_const": false,
+      "target": "ReLU"
+    },
+    {
+      "config": {
+        "bias": true,
+        "dilation": [
+          1,
+          1
+        ],
+        "groups": 1,
+        "in_channels": 128,
+        "kernel_size": [
+          3,
+          3
+        ],
+        "out_channels": 128,
+        "padding": [
+          1,
+          1
+        ],
+        "stride": [
+          1,
+          1
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        128,
+        16,
+        16
+      ],
+      "static_const": false,
+      "target": "Conv2d"
+    },
+    {
+      "config": null,
+      "dtype": "torch.float32",
+      "op": "call_function",
+      "shape": [
+        1,
+        128,
+        16,
+        16
+      ],
+      "static_const": false,
+      "target": "add"
+    },
+    {
+      "config": {
+        "inplace": true
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        128,
+        16,
+        16
+      ],
+      "static_const": false,
+      "target": "ReLU"
     },
     {
       "config": {
@@ -1010,6 +1014,89 @@
       "target": "Conv2d"
     },
     {
+      "config": {
+        "bias": true,
+        "dilation": [
+          1,
+          1
+        ],
+        "groups": 1,
+        "in_channels": 128,
+        "kernel_size": [
+          3,
+          3
+        ],
+        "out_channels": 256,
+        "padding": [
+          1,
+          1
+        ],
+        "stride": [
+          2,
+          2
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        256,
+        8,
+        8
+      ],
+      "static_const": false,
+      "target": "Conv2d"
+    },
+    {
+      "config": {
+        "inplace": true
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        256,
+        8,
+        8
+      ],
+      "static_const": false,
+      "target": "ReLU"
+    },
+    {
+      "config": {
+        "bias": true,
+        "dilation": [
+          1,
+          1
+        ],
+        "groups": 1,
+        "in_channels": 256,
+        "kernel_size": [
+          3,
+          3
+        ],
+        "out_channels": 256,
+        "padding": [
+          1,
+          1
+        ],
+        "stride": [
+          1,
+          1
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        256,
+        8,
+        8
+      ],
+      "static_const": false,
+      "target": "Conv2d"
+    },
+    {
       "config": null,
       "dtype": "torch.float32",
       "op": "call_function",
@@ -1147,6 +1234,40 @@
       ],
       "static_const": false,
       "target": "ReLU"
+    },
+    {
+      "config": {
+        "bias": true,
+        "dilation": [
+          1,
+          1
+        ],
+        "groups": 1,
+        "in_channels": 256,
+        "kernel_size": [
+          1,
+          1
+        ],
+        "out_channels": 512,
+        "padding": [
+          0,
+          0
+        ],
+        "stride": [
+          2,
+          2
+        ]
+      },
+      "dtype": "torch.float32",
+      "op": "call_module",
+      "shape": [
+        1,
+        512,
+        4,
+        4
+      ],
+      "static_const": false,
+      "target": "Conv2d"
     },
     {
       "config": {
@@ -1218,40 +1339,6 @@
         "stride": [
           1,
           1
-        ]
-      },
-      "dtype": "torch.float32",
-      "op": "call_module",
-      "shape": [
-        1,
-        512,
-        4,
-        4
-      ],
-      "static_const": false,
-      "target": "Conv2d"
-    },
-    {
-      "config": {
-        "bias": true,
-        "dilation": [
-          1,
-          1
-        ],
-        "groups": 1,
-        "in_channels": 256,
-        "kernel_size": [
-          1,
-          1
-        ],
-        "out_channels": 512,
-        "padding": [
-          0,
-          0
-        ],
-        "stride": [
-          2,
-          2
         ]
       },
       "dtype": "torch.float32",
@@ -1451,14 +1538,14 @@
   ],
   "rewrites": [
     {
-      "count": 20,
-      "phase": "affine_folding",
-      "rule": "conv_bn_fusion"
+      "count": 13,
+      "phase": "algebraic_egraph",
+      "rule": "conv_bn_fold"
     },
     {
       "count": 1,
       "phase": "algebraic_egraph",
-      "rule": "layout_canonical_flatten"
+      "rule": "layout_canonical_flatten+film_linear_bias_offset_fold"
     }
   ]
 }
