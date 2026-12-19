@@ -161,7 +161,7 @@ def test_simplifier_skips_redundant_propagate_metadata(monkeypatch: pytest.Monke
     monkeypatch.setattr(simplifier_mod, "propagate_metadata", _spy_simp)
     monkeypatch.setattr(pass_runner_mod, "propagate_metadata", _spy_pr)
 
-    model = _PlainLinearNet(dim=8).eval()
+    model = nn.Sequential(nn.Linear(8, 8, bias=False)).eval()
     x = torch.randn(1, 8)
     for unified in (False, True):
         calls["simplifier"] = 0

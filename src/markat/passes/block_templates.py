@@ -1673,6 +1673,7 @@ def _fallback_instances(
         cost_stats=fallback_stats,
         target_backend=target_backend,
         cost_surrogate=cost_surrogate,
+        protected_module_patterns=protected_module_patterns,
     )
     _accumulate_egraph_stats(stats, fallback_stats)
     stats.fallback_instances += len(resolved)
@@ -1740,6 +1741,7 @@ def run_hierarchical_egraph_simplification(
             target_backend=target_backend,
             skip_entry_metadata=skip_entry_metadata,
             cost_surrogate=cost_surrogate,
+            protected_module_patterns=protected_module_patterns,
         )
         _accumulate_egraph_stats(telemetry, eg_stats)
         telemetry.phase_seconds = time.perf_counter() - pass_started
@@ -1759,6 +1761,7 @@ def run_hierarchical_egraph_simplification(
             target_backend=target_backend,
             skip_entry_metadata=skip_entry_metadata,
             cost_surrogate=cost_surrogate,
+            protected_module_patterns=protected_module_patterns,
         )
         _accumulate_egraph_stats(telemetry, skip_stats)
         telemetry.phase_seconds = time.perf_counter() - pass_started
@@ -1785,6 +1788,7 @@ def run_hierarchical_egraph_simplification(
             target_backend=target_backend,
             skip_entry_metadata=skip_entry_metadata,
             cost_surrogate=cost_surrogate,
+            protected_module_patterns=protected_module_patterns,
         )
         _accumulate_egraph_stats(telemetry, residual_stats)
         telemetry.phase_seconds = time.perf_counter() - pass_started
@@ -1817,6 +1821,7 @@ def run_hierarchical_egraph_simplification(
             target_backend=target_backend,
             skip_entry_metadata=skip_entry_metadata,
             cost_surrogate=cost_surrogate,
+            protected_module_patterns=protected_module_patterns,
         )
         _accumulate_egraph_stats(telemetry, residual_call_stats)
         telemetry.residual_seconds = time.perf_counter() - started

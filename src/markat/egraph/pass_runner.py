@@ -6,10 +6,11 @@
 from __future__ import annotations
 
 import copy
+import fnmatch
 import itertools
 import math
 import operator
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from typing import Any, NamedTuple
 
 import os
@@ -4228,6 +4229,7 @@ def run_egraph_simplification(
     target_backend: TargetBackendProfile | None = None,
     skip_entry_metadata: bool = False,
     cost_surrogate: Any | None = None,
+    protected_module_patterns: Sequence[str] = (),
 ) -> list[RewriteEvent]:
     """Run local equality saturation over algebraic tensor subgraphs in `gm`.
 
@@ -4421,6 +4423,14 @@ def run_egraph_simplification(
             or _is_load_bearing_contiguous(node, modules)
             or _is_load_bearing_clone(node, modules)
             or (restrict_nodes is not None and node not in restrict_nodes)
+            or (
+                protected_module_patterns
+                and node.op == "call_module"
+                and any(
+                    fnmatch.fnmatchcase(str(node.target), pat)
+                    for pat in protected_module_patterns
+                )
+            )
             # MKT-1391: the block-template recipe probe (``resynthesize``
             # is False) lifts whole-block ops like unrestricted runs. The
             # slice-1 blanket opacity existed because a lifted

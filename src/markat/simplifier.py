@@ -58,8 +58,11 @@ from markat.quantization.planner import PlannerCostStats, run_mixed_precision_qu
 from markat.quantization.ops import chunked_quantized_forwards
 from markat.report import FidelityMetrics, RewriteEvent, SimplificationReport
 from markat.structure.specializer import (
+    _recognize_idioms_with_shared_finders,
+    _specialize_attention_candidates,
     _try_rewrite_rope_slice_writes,
     _try_specialize_structured_weights,
+    attention_specialization_has_candidates,
     idiom_recognition_has_candidates,
 )
 
@@ -388,6 +391,79 @@ class MarkatSimplifier:
                     if t is not None:
                         baseline_outputs.append(t.detach().clone())
         _phase_timer_stop(report, "frontend", frontend_timer)
+
+        # 1B. Structural Attention Specialization (when e-graph is disabled)
+        if (
+            not (self.config.algebraic.enabled and self.config.algebraic.enable_egraph)
+            and self.config.structural.enabled
+            and self.config.structural.specialize_attention
+        ):
+            observed_masks: dict[str, torch.Tensor] = {}
+            if cal_batches:
+                observed_masks = self.profiler.collect_masks(gm, cal_batches)
+            structural_timer = _phase_timer_start(
+                report, "structural_attention", self.config.record_phase_wall_time
+            )
+            phase_events: list[RewriteEvent] = []
+            if fold_constants_has_candidates(_index_for("structural_attention")):
+                _scan("structural_attention", gm)
+                phase_events.extend(
+                    fold_constants(
+                        gm,
+                        skip_rewrites=skip_rewrites,
+                        protected_module_patterns=tuple(
+                            self.config.quantization.protected_module_patterns
+                        ),
+                    )
+                )
+                _invalidate_op_index()
+            else:
+                _note_scan_skipped("structural_attention")
+            if attention_specialization_has_candidates(
+                _index_for("structural_attention")
+            ):
+                _scan("structural_attention", gm)
+                phase_events.extend(
+                    _specialize_attention_candidates(
+                        gm,
+                        self.config.structural,
+                        observed_masks,
+                        report.structural_discoveries,
+                        skip_rewrites=skip_rewrites,
+                    )
+                )
+                _invalidate_op_index()
+            else:
+                _note_scan_skipped("structural_attention")
+            if idiom_recognition_has_candidates(_index_for("structural_attention")):
+                _scan("structural_attention", gm)
+                outcome = _recognize_idioms_with_shared_finders(
+                    gm, report.structural_discoveries
+                )
+                phase_events.extend(
+                    [
+                        *outcome.eager_events,
+                        *outcome.eager_declines,
+                        *outcome.rms_events,
+                        *outcome.rms_declines,
+                        *outcome.rope_events,
+                        *outcome.rope_declines,
+                        *outcome.chunk_events,
+                        *outcome.chunk_declines,
+                        *outcome.diagnostic_events,
+                    ]
+                )
+                _invalidate_op_index()
+            else:
+                _note_scan_skipped("structural_attention")
+            _record("structural_attention", phase_events)
+            gm.graph.eliminate_dead_code()
+            _cleanup_unused_submodules_and_buffers(gm)
+            gm.recompile()
+            if phase_events:
+                propagate_metadata(gm, norm_example, dynamic_shapes=dynamic_shapes)
+                metadata_dirty = False
+            _phase_timer_stop(report, "structural_attention", structural_timer)
 
         # 2. Phase 2: Algebraic & Symbolic Simplification (Unified E-Graph + Horizontal Fusion + CSE)
         algebraic_timer = _phase_timer_start(

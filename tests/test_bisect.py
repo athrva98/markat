@@ -331,9 +331,13 @@ def test_lineage_records_survive_pipeline() -> None:
             self.fc = nn.Linear(16, 16)
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
-            return self.fc(x.transpose(1, 2).transpose(1, 2))
+            return self.fc(x.transpose(1, 2))
 
-    gm, report = simplify(Block().eval(), config=_mixed_config())
+    gm, report = simplify(
+        Block().eval(),
+        example_inputs=torch.randn(1, 16, 4),
+        config=_mixed_config(enable_egraph=True),
+    )
     assert _quant_keys(report)
 
     lineages = [
@@ -343,7 +347,7 @@ def test_lineage_records_survive_pipeline() -> None:
     ]
     assert lineages
     records = [record for lineage in lineages for record in lineage.rewrites]
-    assert any(record.phase == "canonicalize" for record in records)
+    assert any(record.phase == "algebraic_egraph" for record in records)
     assert any(isinstance(record, LineageQuantDecision) for record in records)
     assert all(lineage.source is None for lineage in lineages)
 

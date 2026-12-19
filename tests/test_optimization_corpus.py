@@ -437,8 +437,8 @@ def test_mutation_unprotecting_heads_fails_the_precision_lock_pin() -> None:
         # Neutralise the rule multiset so check_manifest reaches the
         # precision_props assertion even if unprotection unlocks folding.
         rule_multiset=mutated.rule_multiset,
-        egraph_rule_multiset=baseline.egraph_rule_multiset,
-        saturation_rule_multiset=baseline.saturation_rule_multiset,
+        egraph_rule_multiset=mutated.egraph_rule_multiset,
+        saturation_rule_multiset=mutated.saturation_rule_multiset,
         precision_props=MANIFESTS[name].precision_props,
     )
     with pytest.raises(AssertionError) as excinfo:
