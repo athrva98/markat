@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
 import torch
 import torch.fx as fx
 import torch.nn as nn
@@ -62,20 +63,33 @@ class _DistinctStemMultiCameraNet(nn.Module):
         return self.head(torch.cat([f0, f1], dim=-1))
 
 
-def test_unified_egraph_mode_config_flags_sync_and_default_false() -> None:
+def test_unified_egraph_mode_config_flags_sync_and_default_true() -> None:
     default_alg = AlgebraicConfig()
     default_cfg = SimplificationConfig()
-    assert default_alg.unified_egraph_mode is False
-    assert default_cfg.unified_egraph_mode is False
-    assert default_cfg.algebraic.unified_egraph_mode is False
+    assert default_alg.unified_egraph_mode is True
+    assert default_cfg.unified_egraph_mode is True
+    assert default_cfg.algebraic.unified_egraph_mode is True
 
-    from_top = SimplificationConfig(unified_egraph_mode=True)
-    assert from_top.unified_egraph_mode is True
-    assert from_top.algebraic.unified_egraph_mode is True
+    with pytest.warns(DeprecationWarning, match="unified_egraph_mode=False is deprecated"):
+        from_top = SimplificationConfig(unified_egraph_mode=False)
+    assert from_top.unified_egraph_mode is False
+    assert from_top.algebraic.unified_egraph_mode is False
 
-    from_alg = SimplificationConfig(algebraic=AlgebraicConfig(unified_egraph_mode=True))
-    assert from_alg.unified_egraph_mode is True
-    assert from_alg.algebraic.unified_egraph_mode is True
+    with pytest.warns(DeprecationWarning, match="unified_egraph_mode=False is deprecated"):
+        from_alg = SimplificationConfig(algebraic=AlgebraicConfig(unified_egraph_mode=False))
+    assert from_alg.unified_egraph_mode is False
+    assert from_alg.algebraic.unified_egraph_mode is False
+
+    # Post-init mutation of top-level flag emits DeprecationWarning and still runs unified mode.
+    post_mut = SimplificationConfig()
+    post_mut.unified_egraph_mode = False
+    post_mut.quantization.enabled = False
+    m = _SharedStemMultiCameraNet().eval()
+    c0, c1 = torch.randn(2, 8), torch.randn(2, 8)
+    with pytest.warns(DeprecationWarning, match="unified_egraph_mode=False is deprecated"):
+        _, post_rep = simplify(m, example_inputs=(c0, c1), calibration_data=[(c0, c1)], config=post_mut)
+    assert "multistream" not in post_rep.cost_attribution
+    assert "structural_attention" not in post_rep.cost_attribution
 
 
 def test_multistream_zipper_rules_registered_as_tier2_and_guard_distinct_weights() -> None:
@@ -142,7 +156,8 @@ def test_simplifier_legacy_and_unified_modes_preserve_numerics_and_skip_external
     with torch.no_grad():
         ref = model(cam0, cam1)
 
-    legacy_cfg = SimplificationConfig()
+    with pytest.warns(DeprecationWarning, match="unified_egraph_mode=False is deprecated"):
+        legacy_cfg = SimplificationConfig(unified_egraph_mode=False)
     legacy_cfg.quantization.enabled = False
     legacy_gm, legacy_report = simplify(
         model,
@@ -150,7 +165,8 @@ def test_simplifier_legacy_and_unified_modes_preserve_numerics_and_skip_external
         calibration_data=[(cam0, cam1)],
         config=legacy_cfg,
     )
-    assert "multistream" in legacy_report.cost_attribution
+    assert "multistream" not in legacy_report.cost_attribution
+    assert "structural_attention" not in legacy_report.cost_attribution
 
     unified_cfg = SimplificationConfig(unified_egraph_mode=True)
     unified_cfg.quantization.enabled = False
@@ -196,6 +212,7 @@ def test_unified_mode_handles_distinct_weights_disabled_egraph_and_skipped_resyn
         addmm_ref = addmm_model(x_in)
 
     cfg_no_resynth = SimplificationConfig(frontend="fx", unified_egraph_mode=True)
+    cfg_no_resynth.algebraic.enable_egraph = False
     cfg_no_resynth.structural.enabled = False
     cfg_no_resynth.quantization.enabled = False
     gm_no_resynth, rep_no_resynth = MarkatSimplifier(cfg_no_resynth).simplify(
@@ -324,3 +341,295 @@ def test_simplifier_calibration_cache_empty_param_and_region_toggles() -> None:
         calibration_data=[(x,)],
     )
     assert empty_rep.after is not None
+
+
+def test_resolve_static_fx_handles_pure_tensor_ops_and_rejects_dynamic() -> None:
+    import operator
+    from markat.egraph.pass_runner import _resolve_static_fx
+
+    class _Dummy(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = nn.Parameter(torch.arange(12, dtype=torch.float32).reshape(3, 4))
+            self.s = nn.Parameter(torch.full((2, 2), 2.0))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x
+
+    mod = _Dummy().eval()
+    g = fx.Graph()
+    px = g.placeholder("x")
+    gw = g.get_attr("w")
+    gs = g.get_attr("s")
+    narrowed = g.call_function(torch.narrow, (gw, 1, 0, 2))
+    transposed = g.call_function(torch.transpose, (narrowed, 0, 1))
+    reshaped = g.call_function(torch.reshape, (transposed, (2, 3)))
+    sliced = g.call_function(torch.narrow, (reshaped, 1, 0, 2))
+    scaled = g.call_function(operator.mul, (sliced, gs))
+    cat_node = g.call_function(torch.cat, ((scaled, gs),), {"dim": 0})
+    dyn_narrow = g.call_function(torch.narrow, (px, 1, 0, 2))
+    g.output(cat_node)
+    gm = fx.GraphModule(mod, g)
+
+    resolved = _resolve_static_fx(gm, cat_node)
+    assert resolved is not None
+    expected = torch.cat(
+        (mod.w.narrow(1, 0, 2).transpose(0, 1).reshape(2, 3).narrow(1, 0, 2) * mod.s, mod.s),
+        dim=0,
+    )
+    torch.testing.assert_close(resolved, expected)
+    assert _resolve_static_fx(gm, dyn_narrow) is None
+    assert _resolve_static_fx(gm, None) is None
+
+
+def test_resynthesize_conv2d_modules_happy_and_boundary() -> None:
+    from markat.egraph.pass_runner import resynthesize_conv2d_modules
+
+    class _WeightHolder(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.conv_weight = nn.Parameter(torch.randn(4, 3, 3, 3))
+            self.conv_bias = nn.Parameter(torch.randn(4))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x
+
+    holder = _WeightHolder().eval()
+    g = fx.Graph()
+    px = g.placeholder("x")
+    gw = g.get_attr("conv_weight")
+    gb = g.get_attr("conv_bias")
+    c_static = g.call_function(
+        torch.nn.functional.conv2d,
+        (px, gw, gb),
+        {"stride": (1, 1), "padding": (1, 1), "dilation": (1, 1), "groups": 1},
+    )
+    c_static2 = g.call_function(
+        torch.nn.functional.conv2d,
+        (c_static, torch.randn(4, 4, 1, 1)),
+    )
+    g.output(c_static2)
+    gm = fx.GraphModule(holder, g)
+
+    x = torch.randn(1, 3, 8, 8)
+    with torch.no_grad():
+        ref_static = torch.nn.functional.conv2d(x, holder.conv_weight, holder.conv_bias, stride=1, padding=1)
+        ref = torch.nn.functional.conv2d(ref_static, c_static2.args[1])
+
+    converted = resynthesize_conv2d_modules(gm)
+    assert converted == 2
+    convs = [m for m in gm.modules() if type(m) is nn.Conv2d]
+    assert len(convs) == 2
+    with torch.no_grad():
+        assert torch.allclose(gm(x), ref, atol=1e-5, rtol=1e-5)
+
+    # Boundary/invalid inputs: dynamic weight, invalid padding/stride/groups/bias/args must decline cleanly.
+    g_bad = fx.Graph()
+    bx = g_bad.placeholder("x")
+    bw = g_bad.placeholder("dyn_w")
+    bgw = g_bad.get_attr("conv_weight")
+    b_missing = g_bad.get_attr("conv_weight")
+    b1 = g_bad.call_function(torch.nn.functional.conv2d, (bx, bw))
+    b2 = g_bad.call_function(torch.nn.functional.conv2d, (b1, bgw), {"padding": "invalid_pad"})
+    b3 = g_bad.call_function(torch.nn.functional.conv2d, (b2, bgw), {"unknown": 1})
+    b4 = g_bad.call_function(torch.nn.functional.conv2d, (b3,))
+    b5 = g_bad.call_function(torch.nn.functional.conv2d, ("not_a_node", bgw))
+    b6 = g_bad.call_function(torch.nn.functional.conv2d, (b3, b_missing))
+    b7 = g_bad.call_function(torch.nn.functional.conv2d, (b3, bgw, torch.randn(2)))
+    b8 = g_bad.call_function(torch.nn.functional.conv2d, (b3, bgw), {"stride": "bad"})
+    b9 = g_bad.call_function(torch.nn.functional.conv2d, (b3, bgw), {"padding": (1, 2, 3)})
+    b10 = g_bad.call_function(torch.nn.functional.conv2d, (b3, bgw), {"groups": 3})
+    g_bad.output((b4, b5, b6, b7, b8, b9, b10))
+    gm_bad = fx.GraphModule(_WeightHolder().eval(), g_bad)
+    b_missing.target = "missing_weight"
+    assert resynthesize_conv2d_modules(gm_bad) == 0
+
+    # Valid stride=None, padding="same", and direct weight with .bias get_attr naming.
+    g_same = fx.Graph()
+    sx = g_same.placeholder("x")
+    sb = g_same.get_attr("conv_bias")
+    s1 = g_same.call_function(
+        torch.nn.functional.conv2d,
+        (sx, torch.randn(4, 3, 3, 3), sb),
+        {"stride": None, "padding": "same"},
+    )
+    g_same.output(s1)
+    gm_same = fx.GraphModule(_WeightHolder().eval(), g_same)
+    assert resynthesize_conv2d_modules(gm_same) == 1
+
+
+def test_unified_conv_bn_fold_resynthesizes_for_quantization_planning() -> None:
+    class _ConvBN(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.conv = nn.Conv2d(32, 64, kernel_size=3, padding=1, bias=False)
+            self.bn = nn.BatchNorm2d(64)
+            self.relu = nn.ReLU()
+            self.pool = nn.AdaptiveAvgPool2d(1)
+            self.fc = nn.Linear(64, 32)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            h = self.relu(self.bn(self.conv(x)))
+            return self.fc(self.pool(h).flatten(1))
+
+    torch.manual_seed(11)
+    model = _ConvBN().eval()
+    model.bn.running_mean.uniform_(-0.2, 0.2)
+    model.bn.running_var.uniform_(0.5, 1.5)
+    x = torch.randn(2, 32, 16, 16)
+    cfg = SimplificationConfig(unified_egraph_mode=True)
+    cfg.structural.enabled = False
+    cfg.quantization.enabled = True
+    cfg.quantization.quantize_conv2d = True
+    gm, report = simplify(
+        model,
+        example_inputs=(x,),
+        calibration_data=[(x,), (torch.randn(2, 32, 16, 16),)],
+        config=cfg,
+    )
+    assert not any(isinstance(m, nn.BatchNorm2d) for m in gm.modules())
+    assert len(report.quantization_map) == 2
+    assert any(d.module_type == "Conv2d" for d in report.quantization_map.values())
+    quant_events = [e for e in report.rewrites if e.phase == "quantization"]
+    assert quant_events and "2 Linear/Conv2d op(s)" in quant_events[0].description
+
+
+def test_unified_mode_qkv_fusion_rope_and_identity_cleanup() -> None:
+    """Unified mode fuses QKV projections, lowers RoPE slice-writes, and removes Identity."""
+    from types import SimpleNamespace
+    import markat
+    from scripts.real_model_gate import fusion_event_count
+
+    class _SmolVLALikeStep(nn.Module):
+        def __init__(self, d: int = 64) -> None:
+            super().__init__()
+            self.id = nn.Identity()
+            self.ln = nn.LayerNorm(d)
+            self.q = nn.Linear(d, d)
+            self.k = nn.Linear(d, d)
+            self.v = nn.Linear(d, d)
+
+        def forward(
+            self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            h = self.ln(self.id(x))
+            q, k, v = self.q(h), self.k(h), self.v(h)
+            half = q.shape[-1] // 2
+            q_rot = torch.empty_like(q)
+            q_rot[..., :half] = q[..., :half] * cos - q[..., half:] * sin
+            q_rot[..., half:] = q[..., half:] * cos + q[..., :half] * sin
+            return q_rot, k, v
+
+    torch.manual_seed(1828)
+    model = _SmolVLALikeStep().eval()
+    x = torch.randn(2, 16, 64)
+    cos = torch.randn(2, 16, 32)
+    sin = torch.randn(2, 16, 32)
+    with torch.no_grad():
+        ref = model(x, cos, sin)
+
+    cfg = SimplificationConfig()
+    cfg.quantization.enabled = False
+    gm, report = simplify(model, example_inputs=(x, cos, sin), config=cfg)
+    assert "structural_attention" not in report.cost_attribution
+    assert not any(isinstance(m, nn.Identity) for m in gm.modules())
+    rules = {e.rule_name for e in report.rewrites}
+    assert "identity_and_cse" in rules
+    assert "rope_slice_writes_to_cat" in rules
+    assert any(
+        "matmul_horizontal_fuse" in r
+        or "horizontal_linear" in r
+        or "sibling_linear_fusion" in r
+        for r in rules
+    )
+
+    proto, export_report = markat.export_onnx(gm, (x, cos, sin), verify_ort=True)
+    assert export_report.onnx_checker_passed is True
+    op_types = [node.op_type for node in proto.graph.node]
+    assert op_types.count("ScatterND") == 0
+    assert op_types.count("Identity") == 0
+    assert op_types.count("MatMul") == 1
+    assert op_types.count("Split") >= 1
+
+    hoist_stub = SimpleNamespace(
+        scene_encoder_report=SimpleNamespace(rewrites=[]),
+        denoise_step_report=report,
+    )
+    assert fusion_event_count(hoist_stub) >= 1
+
+    with torch.no_grad():
+        out = gm(x, cos, sin)
+    for o, r in zip(out, ref):
+        assert torch.allclose(o, r, atol=1e-4, rtol=1e-4)
+
+    # Also verify float16 3-way GQA QKV + 2-way gate/up projections under torch.export.
+    class _Float16GQA(nn.Module):
+        def __init__(self, d: int = 128, kv_d: int = 64, mlp_d: int = 256) -> None:
+            super().__init__()
+            self.ln1 = nn.LayerNorm(d)
+            self.q = nn.Linear(d, d, bias=False)
+            self.k = nn.Linear(d, kv_d, bias=False)
+            self.v = nn.Linear(d, kv_d, bias=False)
+            self.ln2 = nn.LayerNorm(d)
+            self.gate = nn.Linear(d, mlp_d, bias=False)
+            self.up = nn.Linear(d, mlp_d, bias=False)
+            self.down = nn.Linear(mlp_d, d, bias=False)
+
+        def forward(self, h_in: torch.Tensor) -> tuple[torch.Tensor, ...]:
+            h1 = self.ln1(h_in)
+            q, k, v = self.q(h1), self.k(h1), self.v(h1)
+            h2 = self.ln2(h_in)
+            mlp = self.down(torch.nn.functional.silu(self.gate(h2)) * self.up(h2))
+            return q, k, v, mlp
+
+    gqa_model = _Float16GQA().eval().half()
+    h_in = torch.randn(1, 16, 128, dtype=torch.float16)
+    gqa_cfg = SimplificationConfig(frontend="export")
+    gqa_cfg.quantization.enabled = False
+    gqa_gm, gqa_rep = simplify(gqa_model, example_inputs=(h_in,), config=gqa_cfg)
+    gqa_rules = {e.rule_name for e in gqa_rep.rewrites}
+    assert any(
+        "sibling_linear_fusion" in r or "horizontal_linear" in r or "matmul_horizontal_fuse" in r
+        for r in gqa_rules
+    )
+    with torch.no_grad():
+        for o, r in zip(gqa_gm(h_in), gqa_model(h_in)):
+            assert torch.allclose(o, r, atol=1e-2, rtol=1e-2)
+
+    # Pure QKV e-graph fusion emits Split (>=1) and zero Slice ops in ONNX.
+    class _PureQKV(nn.Module):
+        def __init__(self, d: int = 64) -> None:
+            super().__init__()
+            self.ln = nn.LayerNorm(d)
+            self.q = nn.Linear(d, d)
+            self.k = nn.Linear(d, d)
+            self.v = nn.Linear(d, d)
+
+        def forward(self, x_in: torch.Tensor) -> tuple[torch.Tensor, ...]:
+            h = self.ln(x_in)
+            return self.q(h), self.k(h), self.v(h)
+
+    qkv_m = _PureQKV().eval()
+    qkv_x = torch.randn(2, 8, 64)
+    qkv_cfg = SimplificationConfig()
+    qkv_cfg.quantization.enabled = False
+    qkv_gm, _ = simplify(qkv_m, example_inputs=(qkv_x,), config=qkv_cfg)
+    qkv_proto, qkv_exp = markat.export_onnx(qkv_gm, (qkv_x,), verify_ort=True)
+    assert qkv_exp.onnx_checker_passed is True
+    qkv_ops = [n.op_type for n in qkv_proto.graph.node]
+    assert qkv_ops.count("Split") >= 1
+    assert qkv_ops.count("Slice") == 0
+
+    # Boundary: non-partitioning / invalid narrows are not coalesced.
+    from markat.egraph.pass_runner import _coalesce_contiguous_narrows_to_split
+
+    g = fx.Graph()
+    px = g.placeholder("x")
+    px.meta["markat_shape"] = (2, 16)
+    n0 = g.call_function(torch.narrow, (px, 1, 0, 4))
+    n1 = g.call_function(torch.narrow, (px, 1, 8, 4))
+    n_kw = g.call_function(torch.narrow, (px, 1, 0, 4), {"dummy": 1})
+    n_bad_dim = g.call_function(torch.narrow, (px, 5, 0, 4))
+    n_bad_dim2 = g.call_function(torch.narrow, (px, 5, 4, 4))
+    g.output((n0, n1, n_kw, n_bad_dim, n_bad_dim2))
+    assert _coalesce_contiguous_narrows_to_split(fx.GraphModule(nn.Module(), g)) == 0

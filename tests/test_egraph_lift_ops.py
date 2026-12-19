@@ -234,6 +234,7 @@ def test_einsum_lowering_matches_the_reference(
     gm, events, reference, output = _run(monkeypatch, engine, module_type(), sample)
     assert events, engine
     _assert_matches(output, reference)
+    assert len(output) == len(reference)
     # The contraction is a matmul in the lifted graph, never an einsum call.
     assert not any(
         node.op == "call_function" and node.target is torch.einsum
@@ -264,6 +265,7 @@ def test_unsupported_einsum_forms_stay_opaque(
         for node in gm.graph.nodes
     )
     _assert_matches(output, reference)
+    assert len(output) == len(reference)
 
 
 def test_lower_einsum_rejects_unknown_and_mismatched_extents() -> None:
@@ -343,6 +345,7 @@ def test_three_way_cat_lifts_and_preserves_values(
     sample = torch.randn(3, 8)
     gm, events, reference, output = _run(monkeypatch, engine, _CatThreeWays(), sample)
     _assert_matches(output, reference)
+    assert len(output) == len(reference)
     assert any(
         node.op == "call_function" and node.target is torch.cat
         for node in gm.graph.nodes
@@ -428,6 +431,7 @@ def test_split_and_chunk_projection_preserves_values(
     sample = torch.randn(3, 16)
     _gm, _events, reference, output = _run(monkeypatch, engine, module_type(), sample)
     _assert_matches(output, reference)
+    assert len(output) == len(reference)
 
 
 class _DynamicSlice(nn.Module):
@@ -449,6 +453,7 @@ def test_unsupported_getitem_stays_opaque(
     sample = torch.randn(4, 8)
     gm, events, reference, output = _run(monkeypatch, engine, _DynamicSlice(), sample)
     _assert_matches(output, reference)
+    assert len(output) == len(reference)
     assert events == []
 
 
@@ -491,8 +496,12 @@ def test_conv2d_1x1_lift_keeps_values_and_cost_order(
     sample = torch.randn(2, 4, 3, 5)
     gm, _events, reference, output = _run(monkeypatch, engine, _Conv1x1(bias), sample)
     _assert_matches(output, reference)
+    assert len(output) == len(reference)
     targets = {node.target for node in gm.graph.nodes if node.op == "call_function"}
-    assert F.conv2d in targets
+    has_conv2d = F.conv2d in targets or any(
+        isinstance(mod, nn.Conv2d) for mod in gm.modules()
+    )
+    assert has_conv2d
 
 
 @pytest.mark.parametrize("engine", ENGINES)
@@ -502,8 +511,12 @@ def test_conv2d_3x3_stays_as_a_convolution(
     sample = torch.randn(2, 4, 3, 5)
     gm, events, reference, output = _run(monkeypatch, engine, _Conv3x3(), sample)
     _assert_matches(output, reference)
+    assert len(output) == len(reference)
     targets = {node.target for node in gm.graph.nodes if node.op == "call_function"}
-    assert F.conv2d in targets
+    has_conv2d = F.conv2d in targets or any(
+        isinstance(mod, nn.Conv2d) for mod in gm.modules()
+    )
+    assert has_conv2d
     assert events == []
 
 
@@ -626,8 +639,12 @@ def test_conv2d_e_node_is_emitted_by_a_splice(
     )
     assert events
     _assert_matches(output, reference)
+    assert len(output) == len(reference)
     targets = {node.target for node in gm.graph.nodes if node.op == "call_function"}
-    assert F.conv2d in targets
+    has_conv2d = F.conv2d in targets or any(
+        isinstance(mod, nn.Conv2d) for mod in gm.modules()
+    )
+    assert has_conv2d
 
 
 def test_lower_einsum_rejects_term_rank_mismatch() -> None:
@@ -679,6 +696,7 @@ def test_chunk_projection_lift_keeps_values_and_the_full_matmul(
     with torch.no_grad():
         output = gm(sample)
     _assert_matches(output, reference)
+    assert len(output) == len(reference)
     # The slice form spliced over the retained full matmul: no chunk node,
     # and the resynthesized Linear still carries all 256 output features
     # (the narrow, not a pruned matmul, selects the first chunk).
@@ -887,6 +905,7 @@ def test_aten_scale_absorption_fires_end_to_end(
     assert events, engine
     assert "absorb_scale_into_matmul" in events[0].rule_name, engine
     _assert_matches(output, reference)
+    assert len(output) == len(reference)
     # Extraction ships the absorbed form: no mul of the data operand remains.
     assert not any(
         node.op == "call_function"
@@ -909,6 +928,7 @@ def test_aten_div_const_reciprocal_absorption_fires_end_to_end(
     assert "div_const_to_mul_recip" in events[0].rule_name, engine
     assert "absorb_scale_into_matmul" in events[0].rule_name, engine
     _assert_matches(output, reference)
+    assert len(output) == len(reference)
     assert not any(
         node.op == "call_function" and node.target is torch.ops.aten.div.Tensor
         for node in gm.graph.nodes
@@ -940,6 +960,7 @@ def test_aten_swiglu_residual_chain_lifts_and_folds_identities(
     assert "mul_one_right" in events[0].rule_name, engine
     assert "div_one" in events[0].rule_name, engine
     _assert_matches(output, reference)
+    assert len(output) == len(reference)
     targets = {
         str(node.target) for node in gm.graph.nodes if node.op == "call_function"
     }
@@ -973,6 +994,7 @@ def test_aten_add_alpha_gate_end_to_end(
     sample_y = torch.randn(4, 8)
     events, reference, output = _run_gm(monkeypatch, engine, gm, sample_x, sample_y)
     _assert_matches(output, reference)
+    assert len(output) == len(reference)
     if expected_events:
         assert events, engine
         assert "mul_one_right" in events[0].rule_name, engine
@@ -1252,6 +1274,7 @@ def test_addmm_scale_absorption_fires_end_to_end(
     assert events, engine
     assert "absorb_scale_into_matmul" in events[0].rule_name, engine
     _assert_matches(output, reference)
+    assert len(output) == len(reference)
     assert events[0].nodes_after < events[0].nodes_before, engine
     targets = {str(node.target) for node in gm.graph.nodes if node.op == "call_function"}
     assert "aten.addmm.default" not in targets and "aten.mul.Tensor" not in targets, engine
@@ -1273,6 +1296,7 @@ def test_addmm_weight_transforms_absorb_end_to_end(
     assert events, engine
     assert "absorb_scale_into_matmul" in events[0].rule_name, (engine, wform)
     _assert_matches(output, reference)
+    assert len(output) == len(reference)
     assert events[0].nodes_after < events[0].nodes_before, (engine, wform)
 
 
@@ -1304,6 +1328,7 @@ def test_addmm_non_unit_scales_stay_opaque_end_to_end(
     sample = torch.randn(4, 8)
     events, reference, output = _run_gm(monkeypatch, engine, gm, sample)
     _assert_matches(output, reference)
+    assert len(output) == len(reference)
     assert any(
         node.op == "call_function"
         and node.target is torch.ops.aten.addmm.default
@@ -1459,6 +1484,7 @@ def test_addmm_decomposed_census_lifts_all_18_and_absorbs(
     assert "absorb_scale_into_matmul" in events[0].rule_name, engine
     assert events[0].nodes_after < events[0].nodes_before, engine
     _assert_matches(output, reference)
+    assert len(output) == len(reference)
     # Every scale mul feeding an o-projection addmm was absorbed.
     assert not any(
         node.op == "call_function"
@@ -1708,6 +1734,7 @@ def test_silu_recombination_fires_end_to_end(
     assert events, engine
     assert "mul_one_right" in events[0].rule_name, engine
     _assert_matches(output, reference)
+    assert len(output) == len(reference)
     silu_nodes = [
         node
         for node in gm.graph.nodes
@@ -1746,6 +1773,7 @@ def test_sigmoid_lifts_and_splices_without_recombination(
     assert events, engine
     assert "mul_one_right" in events[0].rule_name, engine
     _assert_matches(output, reference)
+    assert len(output) == len(reference)
     emitted = [node for node in gm.graph.nodes if node.op == "call_function"]
     assert any(node.target is torch.sigmoid for node in emitted), engine
     assert not any(node.target is torch.ops.aten.sigmoid.default for node in emitted), engine
@@ -1799,6 +1827,7 @@ def test_silu_recombination_declines_stay_decomposed(
     )
     assert events, engine
     _assert_matches(output, reference)
+    assert len(output) == len(reference)
     assert not any(
         node.op == "call_function" and node.target is F.silu
         for node in gm.graph.nodes
@@ -1919,6 +1948,7 @@ def test_sigmoid_decomposed_census_lifts_and_recombines(
     events, reference, output = _run_gm(monkeypatch, engine, gm, sample)
     assert events, engine
     _assert_matches(output, reference)
+    assert len(output) == len(reference)
     # Every decomposed gate recombined: no aten sigmoid survives, and one
     # fused silu exists per block.
     assert not any(
@@ -3350,6 +3380,7 @@ def test_clone_expand_decomposed_census_transparent(
     assert "redundant_clone" in events[0].description, engine
     assert "expand_identity" in events[0].description, engine
     _assert_matches(output, reference)
+    assert len(output) == len(reference)
     assert _clone_nodes(gm) == [], engine
     # Identity expands fold by rule; the per-layer true-broadcast weight
     # expands are consumed by the post-splice Linear resynthesis (their
@@ -3773,6 +3804,7 @@ def test_select_decomposed_census_lifts_and_unblocks_contiguous(
     assert events, engine
     assert "redundant_contiguous" in events[0].description, (engine, events)
     _assert_matches(output, reference)
+    assert len(output) == len(reference)
     post_selects = _select_nodes(gm)
     assert len(post_selects) == 9, engine
     assert all(

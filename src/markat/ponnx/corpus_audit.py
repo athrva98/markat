@@ -155,14 +155,104 @@ def _rule_counts(report: SimplificationReport) -> dict[str, int]:
     return {f"{phase}:{rule}": count for (phase, rule), count in sorted(counts.items())}
 
 
+_LEGACY_TO_UNIFIED_RULES: dict[str, frozenset[str]] = {
+    "affine_folding:conv_bn_fusion": frozenset(
+        {"conv_bn_fold", "conv_bn_fold_4arg", "conv_bn_fold_no_affine"}
+    ),
+    "affine_folding:linear_bn_fusion": frozenset(
+        {"linear_bn_fold", "linear_bn_fold_4arg", "linear_bn_fold_no_affine"}
+    ),
+    "affine_folding:conv_transpose_bn_fusion": frozenset(
+        {
+            "conv_transpose_bn_fold",
+            "conv_transpose_bn_fold_4arg",
+            "conv_transpose_bn_fold_no_affine",
+        }
+    ),
+    "affine_folding:layernorm_affine_absorption": frozenset(
+        {"layernorm_affine_absorption", "layernorm_affine_absorption_no_bias"}
+    ),
+    "affine_folding:rmsnorm_affine_absorption": frozenset(
+        {"rmsnorm_affine_absorption"}
+    ),
+    "affine_folding:per_channel_scale_fold": frozenset(
+        {
+            "per_channel_scale_linear_fold",
+            "per_channel_scale_conv_fold",
+            "trailing_scale_linear_fold",
+            "trailing_scale_conv_fold",
+        }
+    ),
+    "affine_folding:linear_bias_offset_fold": frozenset(
+        {"film_linear_bias_offset_fold", "film_affine_fold"}
+    ),
+    "horizontal_fusion:sibling_linear_fusion": frozenset(
+        {
+            "horizontal_linear_fuse",
+            "horizontal_linear_bias_fuse",
+            "matmul_horizontal_fuse",
+            "matmul_bias_horizontal_fuse",
+        }
+    ),
+    "horizontal_fusion:sibling_conv_fusion": frozenset(
+        {
+            "horizontal_conv1d_fuse",
+            "horizontal_conv1d_bias_fuse",
+            "horizontal_conv2d_fuse",
+            "horizontal_conv2d_bias_fuse",
+        }
+    ),
+    "canonicalize:detach_elision": frozenset({"detach_elision"}),
+    "structural_attention:eager_attention_to_sdpa": frozenset(
+        {"decomposed_attn_to_sdpa", "decomposed_attn_masked_to_sdpa"}
+    ),
+    "structural_norms:decomposed_rmsnorm_to_fused_rms_norm": frozenset(
+        {"decomposed_rms_to_rms_norm"}
+    ),
+    "structural_rope:rope_chunk_cat_to_computed_cat": frozenset(
+        {"decomposed_rope_to_rope"}
+    ),
+    "robotics_multistream:isomorphic_stream_batch_vectorization": frozenset(
+        {
+            "multistream_zipper_linear_batch",
+            "multistream_zipper_linear_bias_batch",
+            "multistream_zipper_conv1d_batch",
+            "multistream_zipper_conv1d_bias_batch",
+            "multistream_zipper_conv2d_batch",
+            "multistream_zipper_conv2d_bias_batch",
+            "multistream_zipper_layer_norm_batch",
+            "multistream_zipper_rms_norm_batch",
+            "multistream_zipper_whole_block_batch",
+        }
+    ),
+}
+
+
+def _unified_tokens(unified_rules: Mapping[str, int]) -> set[str]:
+    tokens: set[str] = set()
+    for key, count in unified_rules.items():
+        if count <= 0:
+            continue
+        _, _, rule_part = key.partition(":")
+        for tok in rule_part.split("+"):
+            if tok:
+                tokens.add(tok)
+    return tokens
+
+
 def _compute_missed_rewrites(
     legacy_rules: Mapping[str, int],
     unified_rules: Mapping[str, int],
 ) -> tuple[str, ...]:
+    tokens = _unified_tokens(unified_rules)
     missed: list[str] = []
     for key, legacy_count in sorted(legacy_rules.items()):
-        if unified_rules.get(key, 0) < legacy_count:
-            missed.append(key)
+        if unified_rules.get(key, 0) >= legacy_count:
+            continue
+        equiv = _LEGACY_TO_UNIFIED_RULES.get(key)
+        if equiv and (tokens & equiv):
+            continue
+        missed.append(key)
     return tuple(missed)
 
 
@@ -181,14 +271,6 @@ def _make_unified_config(config: SimplificationConfig) -> SimplificationConfig:
         config,
         unified_egraph_mode=True,
         algebraic=dataclasses.replace(config.algebraic, unified_egraph_mode=True),
-    )
-
-
-def _make_legacy_config(config: SimplificationConfig) -> SimplificationConfig:
-    return dataclasses.replace(
-        config,
-        unified_egraph_mode=False,
-        algebraic=dataclasses.replace(config.algebraic, unified_egraph_mode=False),
     )
 
 
@@ -329,7 +411,7 @@ def audit_model(
     min_cosine: float = 0.99,
     clamp_ir_version: int = 10,
 ) -> ModelAuditResult:
-    """Run one model through legacy vs unified simplify, .ponnx export, resolve, and ORT parity."""
+    """Run one model through unified simplify, .ponnx export, resolve, and ORT parity."""
     active_oracle: RuntimeOracle = (
         oracle
         if oracle is not None
@@ -340,34 +422,11 @@ def audit_model(
         )
     )
 
-    legacy_cfg = _make_legacy_config(spec.config)
     unified_cfg = _make_unified_config(spec.config)
 
     legacy_rules: dict[str, int] = {}
     legacy_rewrite_count = 0
     legacy_node_count = 0
-    try:
-        torch.manual_seed(spec.seed)
-        model_leg = spec.build().eval()
-        gm_leg, rep_leg = MarkatSimplifier(legacy_cfg).simplify(
-            model_leg,
-            example_inputs=spec.inputs,
-            dynamic_shapes=spec.dynamic_shapes,
-        )
-        legacy_rules = _rule_counts(rep_leg)
-        legacy_rewrite_count = len(rep_leg.rewrites)
-        legacy_node_count = len(gm_leg.graph.nodes)
-    except Exception as exc:
-        return ModelAuditResult(
-            name=spec.name,
-            family=spec.family,
-            config_kind=spec.config_kind,
-            passed=False,
-            stage_reached="legacy_simplify",
-            failure_category="simplify_failures",
-            error_type=type(exc).__name__,
-            error_message=str(exc),
-        )
 
     unified_rules: dict[str, int] = {}
     unified_rewrite_count = 0

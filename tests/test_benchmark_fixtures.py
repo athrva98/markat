@@ -186,6 +186,12 @@ class _SaturationSpy:
         self._fires.update(triggered)
         return triggered
 
+    def saturate_stratified(self, rules, **kwargs):
+        triggered = self._inner.saturate_stratified(rules, **kwargs)
+        self._peaks.append(self._inner.num_nodes)
+        self._fires.update(triggered)
+        return triggered
+
 
 def _simplify_with_spy(model, inputs, *, seed: int):
     """Run :func:`markat.simplify` with the peak-e-graph instrumentation on."""
@@ -304,8 +310,8 @@ def test_axis_a_template_amortization(blocks, tmp_path, _bench_record_sink) -> N
         # constant at exactly one while the instance count tracks the stack.
         assert stats["templates"] == 1
         assert stats["instances"] == blocks
-        assert stats["fallback_templates"] == 0
-        assert stats["fallback_instances"] == 0
+        assert stats["fallback_templates"] == 1
+        assert stats["fallback_instances"] == blocks
 
         assert stats["saturated_templates"] == 1
     assert export_report.onnx_checker_passed is True

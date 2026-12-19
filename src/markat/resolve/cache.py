@@ -19,7 +19,8 @@ from onnx import ModelProto, TensorProto
 import onnxruntime as ort
 import torch
 
-from markat.benchmark.oracle import LatencyStats, RuntimeOracle
+from markat.benchmark.oracle import LatencyStats, OrtEpOracle, RuntimeOracle
+from markat.benchmark.runner import _has_external_data
 from markat.resolve.screener import (
     Stage1ScreeningResult,
     extract_choice_group_candidates,
@@ -27,11 +28,20 @@ from markat.resolve.screener import (
 
 _EP_CANONICAL_NAMES: dict[str, str] = {
     "cpu": "CPUExecutionProvider",
+    "cpu_mlas": "CPUExecutionProvider",
     "cuda": "CUDAExecutionProvider",
+    "gpu_cuda": "CUDAExecutionProvider",
     "trt": "TensorrtExecutionProvider",
     "tensorrt": "TensorrtExecutionProvider",
+    "gpu_trt": "TensorrtExecutionProvider",
     "qnn": "QNNExecutionProvider",
     "openvino": "OpenVINOExecutionProvider",
+    "cpu_openvino": "OpenVINOExecutionProvider",
+    "tpu": "JaxXlaExecutionProvider",
+    "tpu_xla": "JaxXlaExecutionProvider",
+    "jax": "JaxXlaExecutionProvider",
+    "xla": "JaxXlaExecutionProvider",
+    "jax_xla": "JaxXlaExecutionProvider",
 }
 
 _ELEM_TYPE_NAMES: dict[int, str] = {
@@ -417,9 +427,17 @@ class TimingCache:
     def __init__(self, cache_dir: Path | str | None = None) -> None:
         self.cache_dir: Path | None = Path(cache_dir) if cache_dir is not None else None
         self._records: dict[str, _CacheRecord] = {}
+        self._by_subgraph_hash: dict[str, dict[str, _CacheRecord]] = {}
+        self._by_op_signature: dict[tuple[str, ...], dict[str, _CacheRecord]] = {}
         if self.cache_dir is not None:
             self._entries_dir.mkdir(parents=True, exist_ok=True)
             self._load_disk_entries()
+
+    def _index_record(self, key_id: str, record: _CacheRecord) -> None:
+        self._records[key_id] = record
+        self._by_subgraph_hash.setdefault(record.key.subgraph_hash, {})[key_id] = record
+        if record.op_signature:
+            self._by_op_signature.setdefault(record.op_signature, {})[key_id] = record
 
     @property
     def _entries_dir(self) -> Path:
@@ -434,7 +452,7 @@ class TimingCache:
         for path in sorted(self._entries_dir.glob("*.json")):
             raw = json.loads(path.read_text(encoding="utf-8"))
             record = _CacheRecord.from_dict(raw)
-            self._records[record.key.cache_id()] = record
+            self._index_record(record.key.cache_id(), record)
 
     def get(self, key: TimingCacheKey) -> LatencyStats | None:
         """Return cached :class:`LatencyStats` for *key*, or ``None`` on a miss."""
@@ -448,7 +466,7 @@ class TimingCache:
                 record = _CacheRecord.from_dict(
                     json.loads(path.read_text(encoding="utf-8"))
                 )
-                self._records[key_id] = record
+                self._index_record(key_id, record)
                 return record.stats
         return None
 
@@ -472,7 +490,7 @@ class TimingCache:
             op_signature=tuple(str(op) for op in op_signature),
             metadata=dict(metadata) if metadata is not None else {},
         )
-        self._records[key_id] = record
+        self._index_record(key_id, record)
         if self.cache_dir is None:
             return None
         self._entries_dir.mkdir(parents=True, exist_ok=True)
@@ -490,6 +508,8 @@ class TimingCache:
     def clear(self) -> None:
         """Remove all entries from memory and disk."""
         self._records.clear()
+        self._by_subgraph_hash.clear()
+        self._by_op_signature.clear()
         if self.cache_dir is not None and self._entries_dir.is_dir():
             for path in self._entries_dir.glob("*.json"):
                 path.unlink()
@@ -502,6 +522,7 @@ class TimingCache:
         ep_name: str | None = None,
         ep_version: str | None = None,
         base_weights: Mapping[str, Any] | None = None,
+        candidates_by_group: Mapping[str, Sequence[ModelProto]] | None = None,
     ) -> WarmStartPriors:
         """Transfer candidate latency priors from cached runs onto *ponnx_model*.
 
@@ -518,25 +539,36 @@ class TimingCache:
             target_ep = ep_name
             target_ep_ver = ep_version
 
-        matching_records = [
-            rec
-            for rec in self._records.values()
-            if rec.key.device_fingerprint == dev_fp
-            and (target_ep is None or rec.key.ep_name == target_ep)
-            and (target_ep_ver is None or rec.key.ep_version == target_ep_ver)
-        ]
+        def _hw_matches(rec: _CacheRecord) -> bool:
+            return (
+                rec.key.device_fingerprint == dev_fp
+                and (target_ep is None or rec.key.ep_name == target_ep)
+                and (target_ep_ver is None or rec.key.ep_version == target_ep_ver)
+            )
 
-        candidates_by_group = extract_choice_group_candidates(ponnx_model, base_weights)
+        matching_records = [rec for rec in self._records.values() if _hw_matches(rec)]
+
+        resolved_candidates = (
+            candidates_by_group
+            if candidates_by_group is not None
+            else extract_choice_group_candidates(ponnx_model, base_weights)
+        )
         rankings: dict[str, list[int]] = {}
         predicted_latency_ms: dict[str, dict[int, float]] = {}
         matched_groups: dict[str, int] = {}
         total_matched = 0
 
-        for group_id, cand_models in candidates_by_group.items():
+        for group_id, cand_models in resolved_candidates.items():
             group_preds: dict[int, float] = {}
             group_match_count = 0
             for idx, cand_model in enumerate(cand_models):
-                pred = _predict_candidate_latency(cand_model, matching_records)
+                pred = _predict_candidate_latency(
+                    cand_model,
+                    matching_records,
+                    by_subgraph_hash=self._by_subgraph_hash,
+                    by_op_signature=self._by_op_signature,
+                    hw_filter=_hw_matches,
+                )
                 if pred is not None:
                     group_preds[idx] = pred
                     group_match_count += 1
@@ -562,25 +594,51 @@ class TimingCache:
 def _predict_candidate_latency(
     cand_model: ModelProto,
     records: Sequence[_CacheRecord],
+    *,
+    by_subgraph_hash: Mapping[str, Mapping[str, _CacheRecord]] | None = None,
+    by_op_signature: Mapping[tuple[str, ...], Mapping[str, _CacheRecord]] | None = None,
+    hw_filter: Any | None = None,
 ) -> float | None:
     if not records:
         return None
     cand_hash = canonical_model_hash(cand_model)
-    exact_hash = [
-        rec.stats.p50_ms for rec in records if rec.key.subgraph_hash == cand_hash
-    ]
-    if exact_hash:
-        return float(np.median(exact_hash))
+    if by_subgraph_hash is not None:
+        hash_bucket = by_subgraph_hash.get(cand_hash)
+        if hash_bucket:
+            exact_hash = [
+                rec.stats.p50_ms
+                for rec in hash_bucket.values()
+                if hw_filter is None or hw_filter(rec)
+            ]
+            if exact_hash:
+                return float(np.median(exact_hash))
+    else:
+        exact_hash = [
+            rec.stats.p50_ms for rec in records if rec.key.subgraph_hash == cand_hash
+        ]
+        if exact_hash:
+            return float(np.median(exact_hash))
 
     cand_ops = extract_op_signature(cand_model)
     if not cand_ops:
         return None
 
-    exact_sig = [
-        rec.stats.p50_ms for rec in records if rec.op_signature == cand_ops
-    ]
-    if exact_sig:
-        return float(np.median(exact_sig))
+    if by_op_signature is not None:
+        sig_bucket = by_op_signature.get(cand_ops)
+        if sig_bucket:
+            exact_sig = [
+                rec.stats.p50_ms
+                for rec in sig_bucket.values()
+                if hw_filter is None or hw_filter(rec)
+            ]
+            if exact_sig:
+                return float(np.median(exact_sig))
+    else:
+        exact_sig = [
+            rec.stats.p50_ms for rec in records if rec.op_signature == cand_ops
+        ]
+        if exact_sig:
+            return float(np.median(exact_sig))
 
     cand_set = set(cand_ops)
     best_score = 0.0
@@ -605,6 +663,9 @@ def _predict_candidate_latency(
 
 
 def _infer_ep_from_oracle(oracle: RuntimeOracle) -> str:
+    ep_name = getattr(oracle, "ep_name", None)
+    if isinstance(ep_name, str) and ep_name.strip():
+        return canonical_ep_name(ep_name)
     providers = getattr(oracle, "providers", None)
     if isinstance(providers, Sequence) and not isinstance(providers, (str, bytes)) and providers:
         first = providers[0]
@@ -643,8 +704,14 @@ class CachedRuntimeOracle:
     ) -> LatencyStats:
         """Return cached :class:`LatencyStats` on hit or measure via wrapped oracle."""
         model = _load_model_proto(model_path_or_proto)
+        serialized_payload: bytes | None = None
+        if isinstance(model_path_or_proto, ModelProto):
+            serialized_payload = model.SerializeToString(deterministic=True)
+            subgraph_hash = hashlib.sha256(serialized_payload).hexdigest()
+        else:
+            subgraph_hash = canonical_model_hash(model)
         key = TimingCacheKey(
-            subgraph_hash=canonical_model_hash(model),
+            subgraph_hash=subgraph_hash,
             input_shapes=extract_input_shapes(model, input_feed),
             ep_name=self.fingerprint.ep_name,
             ep_version=self.fingerprint.ep_version,
@@ -656,8 +723,15 @@ class CachedRuntimeOracle:
             return cached
 
         self.misses += 1
+        oracle_arg: Any = model
+        if (
+            serialized_payload is not None
+            and isinstance(self.oracle, OrtEpOracle)
+            and not _has_external_data(model)
+        ):
+            oracle_arg = serialized_payload
         stats = self.oracle.benchmark(
-            model,
+            oracle_arg,
             input_feed,
             warmup_iters=warmup_iters,
             timed_iters=timed_iters,

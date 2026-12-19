@@ -8,13 +8,14 @@ from __future__ import annotations
 import copy
 import time
 from typing import Any, Sequence
+import warnings
 
 import torch
 import torch.fx as fx
 import torch.nn as nn
 
 from markat.calibration.profiler import CalibrationProfiler, _output_reference_tensor
-from markat.config import SimplificationConfig
+from markat.config import _LEGACY_MODE_DEPRECATION_MSG, SimplificationConfig
 from markat.cost_model import RooflineCostModel
 from markat.diagnostics.provenance import (
     ALLOCATOR_META,
@@ -26,12 +27,11 @@ from markat.diagnostics.provenance import (
 )
 from markat.egraph.pass_runner import (
     _cleanup_unused_submodules_and_buffers,
-    resynthesize_linear_modules,
+    resynthesize_modules,
 )
 from markat.frontend.ingest import ingest_model
 from markat.frontend.metadata import propagate_metadata, propagate_region_metadata
 from markat.ir import canonicalize_graph
-from markat.ir.canonicalize import canonicalize_has_candidates
 from markat.ir.op_index import OpTypeIndex
 from markat.ir.regions import (
     collect_lifted_region_constants,
@@ -52,20 +52,15 @@ from markat.passes.fusion import (
     eliminate_identities_and_cse,
     fuse_horizontal_convs,
     fuse_horizontal_linears,
-    lower_4d_linear_to_conv1x1,
-    vectorize_sinusoidal_pe,
 )
 from markat.passes.identities import eliminate_aten_scalar_identities
 from markat.quantization.planner import PlannerCostStats, run_mixed_precision_quantization
 from markat.quantization.ops import chunked_quantized_forwards
 from markat.report import FidelityMetrics, RewriteEvent, SimplificationReport
-from markat.robotics.multistream import (
-    multistream_has_candidates,
-    vectorize_isomorphic_streams,
-)
 from markat.structure.specializer import (
     _recognize_idioms_with_shared_finders,
     _specialize_attention_candidates,
+    _try_rewrite_rope_slice_writes,
     _try_specialize_structured_weights,
     attention_specialization_has_candidates,
     idiom_recognition_has_candidates,
@@ -167,6 +162,9 @@ class MarkatSimplifier:
         config: SimplificationConfig | None = None,
         *,
         calibration_cache: dict[tuple[Any, ...], Any] | None = None,
+        timing_cache: Any | None = None,
+        cost_surrogate: Any | None = None,
+        fingerprint: Any | None = None,
     ) -> None:
         self.config = config or SimplificationConfig()
         self.cost_model = RooflineCostModel(self.config.hardware)
@@ -176,6 +174,15 @@ class MarkatSimplifier:
             sensitivity_estimator=self.config.quantization.sensitivity_estimator,
         )
         self._calibration_cache = calibration_cache
+        self.timing_cache = (
+            timing_cache if timing_cache is not None else self.config.timing_cache
+        )
+        self.cost_surrogate = (
+            cost_surrogate if cost_surrogate is not None else self.config.cost_surrogate
+        )
+        self.fingerprint = (
+            fingerprint if fingerprint is not None else self.config.fingerprint
+        )
 
     def _calibration_cache_key(
         self,
@@ -247,10 +254,11 @@ class MarkatSimplifier:
                 sub_gm,
                 enable_cse=self.config.algebraic.enable_cse,
                 skip_rewrites=skip_rewrites,
+                _warn=False,
             )
         )
         events.extend(
-            eliminate_aten_scalar_identities(sub_gm, skip_rewrites=skip_rewrites)
+            eliminate_aten_scalar_identities(sub_gm, skip_rewrites=skip_rewrites, _warn=False)
         )
         if self.config.algebraic.enable_constant_folding:
             # MKT-1358: regions have no shared index lifecycle (the caller
@@ -263,7 +271,7 @@ class MarkatSimplifier:
                     fold_constants(sub_gm, skip_rewrites=skip_rewrites, seed_env=seed_env)
                 )
         if self.config.algebraic.enable_affine_folding:
-            events.extend(fold_affine_norms(sub_gm, skip_rewrites=skip_rewrites))
+            events.extend(fold_affine_norms(sub_gm, skip_rewrites=skip_rewrites, _warn=False))
         record_rewrites_from_events(sub_gm, events)
         if events:
             sub_gm.recompile()
@@ -346,7 +354,12 @@ class MarkatSimplifier:
         )
         allocator = RewriteKeyAllocator()
 
-        unified_mode = bool(self.config.algebraic.unified_egraph_mode)
+        if not self.config.unified_egraph_mode or not self.config.algebraic.unified_egraph_mode:
+            warnings.warn(
+                _LEGACY_MODE_DEPRECATION_MSG,
+                DeprecationWarning,
+                stacklevel=2,
+            )
 
         # 1. Frontend ingestion & baseline telemetry
         frontend_timer = _phase_timer_start(
@@ -360,20 +373,9 @@ class MarkatSimplifier:
         )
         seed_lineage(gm, allocator=allocator)
         propagate_metadata(gm, norm_example, dynamic_shapes=dynamic_shapes)
-        # Only the canonicalize sub-scan is gated (MKT-1354): ingest,
-        # metadata propagation, cost evaluation and the baseline reference
-        # forwards below always run. In unified e-graph mode, skip destructive
-        # external canonicalization before saturation.
-        if not unified_mode and canonicalize_has_candidates(_index_for("frontend")):
-            _scan("frontend", gm)
-            canonical_events = canonicalize_graph(gm, skip_rewrites=skip_rewrites)
-            _invalidate_op_index()
-        else:
-            canonical_events = []
-            _note_scan_skipped("frontend")
-        _record("frontend", canonical_events)
-        if canonical_events:
-            propagate_metadata(gm, norm_example, dynamic_shapes=dynamic_shapes)
+        metadata_dirty = False
+        _note_scan_skipped("frontend")
+        _record("frontend", [])
         report.before = self.cost_model.evaluate_graph(gm)
 
         # Capture ground-truth FP32 reference outputs before any transformation
@@ -390,56 +392,19 @@ class MarkatSimplifier:
                         baseline_outputs.append(t.detach().clone())
         _phase_timer_stop(report, "frontend", frontend_timer)
 
-        # 2. Phase 0: Multi-Camera / Multi-Stream Batch Vectorization (zippers N sensor stems into 1 batched stream!)
+        # 1B. Structural Attention Specialization (when e-graph is disabled)
         if (
-            not unified_mode
-            and self.config.robotics.enabled
-            and self.config.robotics.enable_multistream_batching
-        ):
-            ms_timer = _phase_timer_start(
-                report, "multistream", self.config.record_phase_wall_time
-            )
-            if multistream_has_candidates(_index_for("multistream")):
-                _scan("multistream", gm)
-                ms_events = vectorize_isomorphic_streams(gm, skip_rewrites=skip_rewrites)
-                _invalidate_op_index()
-            else:
-                ms_events = []
-                _note_scan_skipped("multistream")
-            _record("multistream", ms_events)
-            if ms_events:
-                propagate_metadata(gm, norm_example, dynamic_shapes=dynamic_shapes)
-            _phase_timer_stop(report, "multistream", ms_timer)
-
-        # 3. Pre-pass runtime mask observation (catches dynamically constructed block-sparse masks)
-        observed_masks: dict[str, torch.Tensor] = {}
-        if (
-            not unified_mode
-            and self.config.structural.enabled
-            and self.config.structural.specialize_attention
-            and cal_batches
-        ):
-            observed_masks = self.profiler.collect_masks(gm, cal_batches)
-
-        # 3. Phase 1A: Attention structural specialization (MHA & SDPA -> BlockSparse / Causal / FastSDPA)
-        if (
-            not unified_mode
+            not (self.config.algebraic.enabled and self.config.algebraic.enable_egraph)
             and self.config.structural.enabled
             and self.config.structural.specialize_attention
         ):
+            observed_masks: dict[str, torch.Tensor] = {}
+            if cal_batches:
+                observed_masks = self.profiler.collect_masks(gm, cal_batches)
             structural_timer = _phase_timer_start(
                 report, "structural_attention", self.config.record_phase_wall_time
             )
             phase_events: list[RewriteEvent] = []
-            # MKT-1358: fold_constants is gated on candidate presence in
-            # the dependency closure, not op-type presence (which cannot
-            # prove absence -- pure placeholder-fed ops are ubiquitous).
-            # The predicate (passes.folding) proves: no non-impure call
-            # whose input nodes are all earlier get_attr seeds or empty
-            # means no node can enter the folder's environment, so the
-            # folder would evaluate nothing and return [].  A skipped fold
-            # mutates nothing and leaves the snapshot valid for the
-            # attention/idiom gates below; a fold that runs invalidates it.
             if fold_constants_has_candidates(_index_for("structural_attention")):
                 _scan("structural_attention", gm)
                 phase_events.extend(
@@ -454,12 +419,6 @@ class MarkatSimplifier:
                 _invalidate_op_index()
             else:
                 _note_scan_skipped("structural_attention")
-            # MKT-1346 profiling slice 2a: the three attention specializers
-            # (MHA, functional SDPA, decomposed baddbmm) now share one
-            # candidate snapshot instead of three sequential whole-graph
-            # scans; they still apply in the original order, re-reading live
-            # graph state per candidate.  MKT-1354: that shared scan is
-            # skipped when the index proves all three candidate buckets empty.
             if attention_specialization_has_candidates(
                 _index_for("structural_attention")
             ):
@@ -476,14 +435,6 @@ class MarkatSimplifier:
                 _invalidate_op_index()
             else:
                 _note_scan_skipped("structural_attention")
-            # MKT-1346: the idiom recognizers (MKT-1336 eager SDPA, MKT-1325
-            # RMSNorm, MKT-1329 RoPE slice-writes, MKT-1340 RoPE chunk-cat)
-            # and the MKT-1320 diagnostics now share one finder sweep
-            # instead of eight sequential scans (five recognizer/diagnostic
-            # snapshots plus the chunk recognizer's uncounted one). Order is
-            # unchanged: recognizers before diagnostics, declines recorded
-            # before diagnostics, rewritten idioms silent.  MKT-1354: the
-            # sweep is skipped when no finder trigger op is present.
             if idiom_recognition_has_candidates(_index_for("structural_attention")):
                 _scan("structural_attention", gm)
                 outcome = _recognize_idioms_with_shared_finders(
@@ -509,15 +460,70 @@ class MarkatSimplifier:
             gm.graph.eliminate_dead_code()
             _cleanup_unused_submodules_and_buffers(gm)
             gm.recompile()
-            propagate_metadata(gm, norm_example, dynamic_shapes=dynamic_shapes)
+            if phase_events:
+                propagate_metadata(gm, norm_example, dynamic_shapes=dynamic_shapes)
+                metadata_dirty = False
             _phase_timer_stop(report, "structural_attention", structural_timer)
 
-        # 4. Phase 2: Algebraic & Symbolic Simplification (Folding + E-Graph + Sibling Fusion + CSE)
+        # 2. Phase 2: Algebraic & Symbolic Simplification (Unified E-Graph + Horizontal Fusion + CSE)
         algebraic_timer = _phase_timer_start(
             report, "algebraic", self.config.record_phase_wall_time
         )
-        if unified_mode and self.config.algebraic.enabled:
+        def _simplify_nested_regions() -> list[list[RewriteEvent]]:
+            # Nested higher-order programs are simplified before the top-level
+            # algebraic passes. The region transform never rewrites the outer
+            # op's operands, so captured tensors remain explicit arguments.
+            lifted_envs = collect_lifted_region_constants(gm)
+
+            def _region_transform(sub_gm: fx.GraphModule) -> list[RewriteEvent]:
+                _scan("algebraic", sub_gm)
+                return self._simplify_region(
+                    sub_gm,
+                    skip_rewrites=skip_rewrites,
+                    allocator=allocator,
+                    seed_env=lifted_envs.get(id(sub_gm)),
+                )
+
+            _scan("algebraic", gm)
+            return [
+                transform_regions(gm, _region_transform, recursive=True),
+                prune_unused_region_operands(gm, skip_rewrites=skip_rewrites),
+            ]
+
+        if self.config.algebraic.enabled:
             template_stats = HierarchicalStats()
+            unified_events: list[RewriteEvent] = []
+            for region_events in _simplify_nested_regions():
+                _record("algebraic", region_events)
+            _scan("algebraic", gm)
+            id_events = eliminate_identities_and_cse(
+                gm,
+                enable_cse=self.config.algebraic.enable_cse,
+                skip_rewrites=skip_rewrites,
+                _warn=False,
+            )
+            _scan("algebraic", gm)
+            scalar_events = eliminate_aten_scalar_identities(
+                gm, skip_rewrites=skip_rewrites, _warn=False
+            )
+            _record("algebraic", [*id_events, *scalar_events])
+            if id_events or scalar_events:
+                _invalidate_op_index()
+                metadata_dirty = True
+            if self.config.structural.enabled and idiom_recognition_has_candidates(
+                _index_for("algebraic")
+            ):
+                _scan("algebraic", gm)
+                rope_events, rope_declines = _try_rewrite_rope_slice_writes(
+                    gm, report.structural_discoveries
+                )
+                _record("algebraic", [*rope_events, *rope_declines])
+                if rope_events:
+                    _invalidate_op_index()
+                    metadata_dirty = True
+            if metadata_dirty:
+                propagate_metadata(gm, norm_example, dynamic_shapes=dynamic_shapes)
+                metadata_dirty = False
             if self.config.algebraic.enable_egraph:
                 _scan("algebraic", gm)
                 unified_events = run_hierarchical_egraph_simplification(
@@ -533,192 +539,52 @@ class MarkatSimplifier:
                     ),
                     stats=template_stats,
                     target_backend=self.config.target_backend,
+                    skip_entry_metadata=not metadata_dirty,
+                    cost_surrogate=self.cost_surrogate,
                 )
                 _record("algebraic", unified_events)
+                if unified_events and template_stats.instantiated_instances > 0:
+                    metadata_dirty = True
+            resynthesized_unified = 0
             if self.config.structural.enabled or self.config.quantization.enabled:
                 resynth_declines: list[RewriteEvent] = []
                 _scan("linear_resynthesis", gm)
-                if resynthesize_linear_modules(gm, declines=resynth_declines) > 0:
+                resynthesized_unified = resynthesize_modules(
+                    gm, declines=resynth_declines, include_conv2d=True
+                )
+                if resynthesized_unified > 0:
                     _cleanup_unused_submodules_and_buffers(gm)
+                    metadata_dirty = True
                 if resynth_declines:
                     _record("linear_resynthesis", resynth_declines)
             else:
                 _record_resynthesis_skipped(gm, report)
-            propagate_metadata(gm, norm_example, dynamic_shapes=dynamic_shapes)
-            report.template_stats = (
-                {
-                    "templates": template_stats.templates,
-                    "instances": template_stats.instances,
-                    "saturated_templates": template_stats.saturated_templates,
-                    "instantiated_instances": template_stats.instantiated_instances,
-                    "fallback_templates": template_stats.fallback_templates,
-                    "fallback_instances": template_stats.fallback_instances,
-                }
-                if self.config.algebraic.enable_egraph
-                else None
-            )
-            if self.config.algebraic.enable_egraph:
-                report.add_phase_counters("algebraic", template_stats.egraph_counters())
-        elif self.config.algebraic.enabled:
-            # Nested higher-order programs are simplified before the top-level
-            # algebraic passes. The region transform never rewrites the outer
-            # op's operands, so captured tensors remain explicit arguments.
-            lifted_envs = collect_lifted_region_constants(gm)
-
-            def _region_transform(sub_gm: fx.GraphModule) -> list[RewriteEvent]:
-                _scan("algebraic", sub_gm)
-                return self._simplify_region(
-                    sub_gm,
-                    skip_rewrites=skip_rewrites,
-                    allocator=allocator,
-                    seed_env=lifted_envs.get(id(sub_gm)),
-                )
-
-            template_stats = HierarchicalStats()
-            # Sequential form of the former eager tuple: identical pass order
-            # and identical record-after-all-passes timing (batches are
-            # collected first, then extended/recorded in order below).
-            algebraic_batches: list[list[RewriteEvent]] = []
-            _scan("algebraic", gm)
-            algebraic_batches.append(transform_regions(gm, _region_transform, recursive=True))
-            algebraic_batches.append(
-                prune_unused_region_operands(gm, skip_rewrites=skip_rewrites)
-            )
-            _scan("algebraic", gm)
-            algebraic_batches.append(
-                eliminate_identities_and_cse(
-                    gm,
-                    enable_cse=self.config.algebraic.enable_cse,
-                    skip_rewrites=skip_rewrites,
-                )
-            )
-            _scan("algebraic", gm)
-            algebraic_batches.append(
-                eliminate_aten_scalar_identities(gm, skip_rewrites=skip_rewrites)
-            )
-            if self.config.algebraic.enable_constant_folding:
-                # MKT-1358: the region transform, CSE, and scalar-identity
-                # passes above ran since any structural snapshot was built,
-                # so force a fresh build at this gate rather than ever
-                # trusting a stale one; the build is counted under
-                # "algebraic" like every other gate build.
-                _invalidate_op_index()
-                if fold_constants_has_candidates(_index_for("algebraic")):
-                    _scan("algebraic", gm)
-                    algebraic_batches.append(
-                        fold_constants(
-                            gm,
-                            skip_rewrites=skip_rewrites,
-                            protected_module_patterns=tuple(
-                                self.config.quantization.protected_module_patterns
-                            ),
-                        )
-                    )
-                    _invalidate_op_index()
-                else:
-                    _note_scan_skipped("algebraic")
-            if self.config.algebraic.enable_affine_folding:
-                _scan("algebraic", gm)
-                algebraic_batches.append(
-                    fold_affine_norms(
-                        gm,
-                        skip_rewrites=skip_rewrites,
-                        protected_module_patterns=tuple(
-                            self.config.quantization.protected_module_patterns
-                        ),
-                    )
-                )
-            if self.config.algebraic.enable_egraph:
-                _scan("algebraic", gm)
-                algebraic_batches.append(
-                    run_hierarchical_egraph_simplification(
-                        gm,
-                        config=self.config.algebraic,
-                        hardware=self.config.hardware,
-                        example_inputs=norm_example,
-                        dynamic_shapes=dynamic_shapes,
-                        skip_rewrites=skip_rewrites,
-                        # ``verify_numerics`` governs only the explicit
-                        # calibration batches. With ``None`` here the template
-                        # pass still verifies its candidate on the example
-                        # inputs (one whole-model comparison before adoption):
-                        # that guard is the pass's own structural correctness
-                        # boundary, not the caller's numerical-fidelity policy.
-                        verification_batches=cal_batches if self.config.verify_numerics else None,
-                        protected_module_patterns=tuple(
-                            self.config.quantization.protected_module_patterns
-                        ),
-                        stats=template_stats,
-                        target_backend=self.config.target_backend,
-                    )
-                )
-            for phase_events in algebraic_batches:
-                _record("algebraic", phase_events)
-            # Re-materialize functional/ATen static-weight linears (e.g. from
-            # ``frontend="export"`` when no e-graph rewrite fires) into clean
-            # ``nn.Linear`` leaf modules so horizontal fusion, structured-weight
-            # specialization, and mixed-precision quantization can operate on them.
-            if (
-                self.config.algebraic.enable_horizontal_fusion
-                or self.config.structural.enabled
-                or self.config.quantization.enabled
-            ):
-                resynth_declines: list[RewriteEvent] = []
-                _scan("linear_resynthesis", gm)
-                if resynthesize_linear_modules(gm, declines=resynth_declines) > 0:
-                    _cleanup_unused_submodules_and_buffers(gm)
-                if resynth_declines:
-                    _record("linear_resynthesis", resynth_declines)
-            else:
-                _record_resynthesis_skipped(gm, report)
-            fusion_batches: list[list[RewriteEvent]] = []
             if self.config.algebraic.enable_horizontal_fusion:
                 _scan("algebraic", gm)
-                fusion_batches.append(
-                    fuse_horizontal_linears(
-                        gm,
-                        skip_rewrites=skip_rewrites,
-                        # The precision lock is name-based; the fusion must
-                        # never move a protected module into a generated name
-                        # the planner would no longer protect (MKT-230).
-                        protected_module_patterns=tuple(
-                            self.config.quantization.protected_module_patterns
-                        ),
-                    )
-                )
-                fusion_batches.append(
-                    fuse_horizontal_convs(
+                hf_events = [
+                    *fuse_horizontal_linears(
                         gm,
                         skip_rewrites=skip_rewrites,
                         protected_module_patterns=tuple(
                             self.config.quantization.protected_module_patterns
                         ),
-                    )
-                )
-                fusion_batches.append(
-                    vectorize_sinusoidal_pe(gm, skip_rewrites=skip_rewrites)
-                )
-            _scan("algebraic", gm)
-            fusion_batches.append(
-                lower_4d_linear_to_conv1x1(
-                    gm,
-                    skip_rewrites=skip_rewrites,
-                    protected_module_patterns=tuple(
-                        self.config.quantization.protected_module_patterns
+                        _warn=False,
                     ),
-                )
-            )
-            _scan("algebraic", gm)
-            fusion_batches.append(
-                eliminate_identities_and_cse(
-                    gm,
-                    enable_cse=self.config.algebraic.enable_cse,
-                    skip_rewrites=skip_rewrites,
-                )
-            )
-            for phase_events in fusion_batches:
-                _record("algebraic", phase_events)
-            propagate_metadata(gm, norm_example, dynamic_shapes=dynamic_shapes)
+                    *fuse_horizontal_convs(
+                        gm,
+                        skip_rewrites=skip_rewrites,
+                        protected_module_patterns=tuple(
+                            self.config.quantization.protected_module_patterns
+                        ),
+                        _warn=False,
+                    ),
+                ]
+                _record("algebraic", hf_events)
+                if hf_events:
+                    metadata_dirty = True
+            if metadata_dirty:
+                propagate_metadata(gm, norm_example, dynamic_shapes=dynamic_shapes)
+                metadata_dirty = False
             report.template_stats = (
                 {
                     "templates": template_stats.templates,
@@ -734,9 +600,9 @@ class MarkatSimplifier:
             if self.config.algebraic.enable_egraph:
                 report.add_phase_counters("algebraic", template_stats.egraph_counters())
         elif self.config.structural.enabled or self.config.quantization.enabled:
-            resynth_declines: list[RewriteEvent] = []
+            resynth_declines = []
             _scan("linear_resynthesis", gm)
-            resynthesized = resynthesize_linear_modules(gm, declines=resynth_declines)
+            resynthesized = resynthesize_modules(gm, declines=resynth_declines, include_conv2d=True)
             if resynth_declines:
                 _record("linear_resynthesis", resynth_declines)
             if resynthesized > 0:
@@ -772,7 +638,9 @@ class MarkatSimplifier:
             gm.graph.eliminate_dead_code()
             _cleanup_unused_submodules_and_buffers(gm)
             gm.recompile()
-            propagate_metadata(gm, norm_example, dynamic_shapes=dynamic_shapes)
+            if structure_events:
+                propagate_metadata(gm, norm_example, dynamic_shapes=dynamic_shapes)
+                metadata_dirty = False
 
         # 6. Phase 3: Sensitivity-Aware Mixed-Precision Quantization (+ SmoothQuant/Hadamard & Kinematic Head Safety)
         if self.config.quantization.enabled:
@@ -815,6 +683,8 @@ class MarkatSimplifier:
                 cost_stats=planner_stats,
             )
             _record("quantization", quant_events)
+            if quant_events or applied_quant:
+                metadata_dirty = True
             report.add_phase_counters("quantization", planner_stats.to_counters())
             report.add_phase_counters(
                 "quantization", {"calibration_batches": len(cal_batches)}
@@ -839,7 +709,9 @@ class MarkatSimplifier:
         # metadata propagation and final verification use the memory-bounded
         # evaluation path instead of materializing a full dequantized weight.
         with chunked_quantized_forwards(gm):
-            propagate_metadata(gm, norm_example, dynamic_shapes=dynamic_shapes)
+            if metadata_dirty:
+                propagate_metadata(gm, norm_example, dynamic_shapes=dynamic_shapes)
+                metadata_dirty = False
             report.after = self.cost_model.evaluate_graph(gm)
 
             if self.config.verify_numerics and cal_batches and baseline_outputs:
@@ -869,9 +741,18 @@ def simplify(
     config: SimplificationConfig | None = None,
     dynamic_shapes: Any | None = None,
     bisect_selection: Any | None = None,
+    *,
+    timing_cache: Any | None = None,
+    cost_surrogate: Any | None = None,
+    fingerprint: Any | None = None,
 ) -> tuple[fx.GraphModule, SimplificationReport]:
     """Simplify a PyTorch model algebraically, structurally, and with mixed-precision quantization."""
-    return MarkatSimplifier(config=config).simplify(
+    return MarkatSimplifier(
+        config=config,
+        timing_cache=timing_cache,
+        cost_surrogate=cost_surrogate,
+        fingerprint=fingerprint,
+    ).simplify(
         model,
         example_inputs=example_inputs,
         calibration_data=calibration_data,

@@ -154,6 +154,11 @@ class _SaturationSpy:
         self._captured.update(triggered)
         return triggered
 
+    def saturate_stratified(self, rules: Any, **kwargs: Any) -> list[str]:
+        triggered = self._inner.saturate_stratified(rules, **kwargs)
+        self._captured.update(triggered)
+        return triggered
+
 
 def _simplify_capturing_saturation(
     entry: CorpusEntry,

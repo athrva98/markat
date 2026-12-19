@@ -173,6 +173,21 @@ pub const MULTISTREAM_ZIPPER_RULE_NAMES: [&str; 10] = [
     "multistream_zipper_unbatch",
 ];
 
+/// Ported external pass rules for unified e-graph mode (MKT-1826).
+pub const UNIFIED_PORTED_RULE_NAMES: [&str; 11] = [
+    "detach_elision",
+    "layernorm_affine_absorption",
+    "layernorm_affine_absorption_no_bias",
+    "rmsnorm_affine_absorption",
+    "per_channel_scale_linear_fold",
+    "per_channel_scale_conv_fold",
+    "conv_transpose_bn_fold",
+    "conv_transpose_bn_fold_4arg",
+    "conv_transpose_bn_fold_no_affine",
+    "matmul_horizontal_fuse",
+    "matmul_bias_horizontal_fuse",
+];
+
 /// Layout e-nodes the slot map composes.
 pub const LAYOUT_OPS: [&str; 7] = [
     "permute",
@@ -523,6 +538,65 @@ pub fn pattern_for(name: &str) -> Option<Pattern> {
         "multistream_zipper_rms_norm_batch" => Pattern::op("rms_norm", vec![x, w]),
         "multistream_zipper_whole_block_batch" => Pattern::op("whole_block", vec![x]),
         "multistream_zipper_unbatch" => Pattern::op("unbind", vec![Pattern::var("batched")]),
+        "detach_elision" => Pattern::op("detach", vec![x]),
+        "layernorm_affine_absorption" => Pattern::op(
+            "matmul",
+            vec![
+                Pattern::op(
+                    "layer_norm",
+                    vec![x, Pattern::var("gamma"), Pattern::var("beta")],
+                ),
+                Pattern::var("wt"),
+            ],
+        ),
+        "layernorm_affine_absorption_no_bias" => Pattern::op(
+            "matmul",
+            vec![
+                Pattern::op("layer_norm", vec![x, Pattern::var("gamma")]),
+                Pattern::var("wt"),
+            ],
+        ),
+        "rmsnorm_affine_absorption" => Pattern::op(
+            "matmul",
+            vec![
+                Pattern::op("rms_norm", vec![x, Pattern::var("gamma")]),
+                Pattern::var("wt"),
+            ],
+        ),
+        "per_channel_scale_linear_fold" | "per_channel_scale_conv_fold" => {
+            Pattern::op("mul", vec![x, y])
+        }
+        "conv_transpose_bn_fold" => Pattern::op(
+            "batch_norm",
+            vec![
+                x,
+                Pattern::var("gamma"),
+                Pattern::var("beta"),
+                Pattern::var("rm"),
+                Pattern::var("rv"),
+            ],
+        ),
+        "conv_transpose_bn_fold_4arg" => Pattern::op(
+            "batch_norm",
+            vec![
+                x,
+                Pattern::var("p1"),
+                Pattern::var("rm"),
+                Pattern::var("rv"),
+            ],
+        ),
+        "conv_transpose_bn_fold_no_affine" => Pattern::op(
+            "batch_norm",
+            vec![x, Pattern::var("rm"), Pattern::var("rv")],
+        ),
+        "matmul_horizontal_fuse" => Pattern::op("matmul", vec![x, Pattern::var("w")]),
+        "matmul_bias_horizontal_fuse" => Pattern::op(
+            "add",
+            vec![
+                Pattern::op("matmul", vec![x, Pattern::var("w")]),
+                Pattern::var("b"),
+            ],
+        ),
         _ => return None,
     };
     Some(pattern)
@@ -2852,6 +2926,23 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
         "film_affine_fold" => return apply_film_affine(eg, cid, x, y?),
         "trailing_scale_conv_fold" => return apply_trailing_scale_conv(eg, cid, x, y?),
         "trailing_scale_linear_fold" => return apply_trailing_scale_linear(eg, cid, x, y?),
+        "detach_elision" => return Some(x),
+        "layernorm_affine_absorption" => {
+            return apply_layernorm_affine_absorption(eg, cid, x, subst, true);
+        }
+        "layernorm_affine_absorption_no_bias" => {
+            return apply_layernorm_affine_absorption(eg, cid, x, subst, false);
+        }
+        "rmsnorm_affine_absorption" => {
+            return apply_rmsnorm_affine_absorption(eg, cid, x, subst);
+        }
+        "per_channel_scale_linear_fold" => return apply_per_channel_scale_linear(eg, cid, x, y?),
+        "per_channel_scale_conv_fold" => return apply_per_channel_scale_conv(eg, cid, x, y?),
+        "conv_transpose_bn_fold" => return apply_conv_transpose_bn_fold(eg, cid, 5),
+        "conv_transpose_bn_fold_4arg" => return apply_conv_transpose_bn_fold(eg, cid, 4),
+        "conv_transpose_bn_fold_no_affine" => return apply_conv_transpose_bn_fold(eg, cid, 3),
+        "matmul_horizontal_fuse" => return apply_matmul_horizontal_fuse(eg, cid, subst, false),
+        "matmul_bias_horizontal_fuse" => return apply_matmul_horizontal_fuse(eg, cid, subst, true),
         _ => {}
     }
 
@@ -6614,6 +6705,619 @@ fn apply_multistream_zipper_unbatch(eg: &mut EGraph, cid: usize) -> Option<usize
     None
 }
 
+fn int_tuple(dims: &[i64]) -> Attr {
+    Attr::Tuple(dims.iter().map(|&d| Attr::Int(d)).collect())
+}
+
+fn per_channel_broadcast_dim(s_shape: &[Dim], out_c: &Dim) -> bool {
+    if s_shape.is_empty() {
+        return false;
+    }
+    let mut seen_channel = false;
+    for d in s_shape {
+        if d == out_c {
+            if seen_channel {
+                return false;
+            }
+            seen_channel = true;
+        } else if *d != Dim::Int(1) {
+            return false;
+        }
+    }
+    seen_channel
+}
+
+fn apply_layernorm_affine_absorption(
+    eg: &mut EGraph,
+    cid: usize,
+    x: usize,
+    subst: &Subst,
+    has_beta: bool,
+) -> Option<usize> {
+    let cid_meta = meta(eg, cid);
+    if !is_float_dtype_tag(dtype_tag_of(&cid_meta.dtype)) {
+        return None;
+    }
+    let gamma = eg.find(subst_get(subst, "gamma")?);
+    let wt = eg.find(subst_get(subst, "wt")?);
+    let beta = if has_beta {
+        Some(eg.find(subst_get(subst, "beta")?))
+    } else {
+        None
+    };
+
+    let gamma_m = meta(eg, gamma);
+    let wt_m = meta(eg, wt);
+    if !gamma_m.is_const
+        || !wt_m.is_const
+        || !same_float_dtype(&cid_meta.dtype, &gamma_m.dtype)
+        || !same_float_dtype(&cid_meta.dtype, &wt_m.dtype)
+    {
+        return None;
+    }
+    let g_shape = gamma_m.shape.as_ref()?;
+    let wt_shape = wt_m.shape.as_ref()?;
+    if g_shape.len() != 1 || wt_shape.len() != 2 || g_shape[0] != wt_shape[0] {
+        return None;
+    }
+    let d_norm = g_shape[0].clone();
+    if let Some(bt) = beta {
+        let bt_m = meta(eg, bt);
+        if !bt_m.is_const
+            || !same_float_dtype(&cid_meta.dtype, &bt_m.dtype)
+            || bt_m.shape.as_deref() != Some(std::slice::from_ref(&d_norm))
+        {
+            return None;
+        }
+    }
+    let tag = const_float_tag(&cid_meta.dtype, &cid_meta.dtype);
+    scale_const_safe(&gamma_m, &wt_m, &tag)?;
+
+    let mm_nodes = class_nodes(eg, cid)?;
+    let mut ln_attrs: Option<Vec<Attr>> = None;
+    let mut ln_meta: Option<ClassMeta> = None;
+    let expected_ln_arity = if has_beta { 3 } else { 2 };
+    for mm in mm_nodes {
+        if mm.op != "matmul" || mm.args.len() != 2 || eg.find(mm.args[1]) != wt {
+            continue;
+        }
+        let ln_cid = eg.find(mm.args[0]);
+        if let Some(ln_nodes) = class_nodes(eg, ln_cid) {
+            for ln in ln_nodes {
+                if ln.op == "layer_norm"
+                    && ln.args.len() == expected_ln_arity
+                    && eg.find(ln.args[0]) == x
+                    && eg.find(ln.args[1]) == gamma
+                {
+                    ln_attrs = Some(ln.attrs);
+                    ln_meta = Some(meta(eg, ln_cid));
+                    break;
+                }
+            }
+        }
+        if ln_attrs.is_some() {
+            break;
+        }
+    }
+    let ln_attrs = ln_attrs?;
+    let ln_meta = ln_meta?;
+    let d_norm_int = match d_norm {
+        Dim::Int(v) if v > 0 => v,
+        _ => return None,
+    };
+
+    let ln_raw = add_node_attrs(eg, "layer_norm", vec![x], ln_attrs, ln_meta);
+    let gamma_col = add_node_attrs(
+        eg,
+        "w_reshape",
+        vec![gamma],
+        vec![int_tuple(&[d_norm_int, 1])],
+        const_meta_like(wt_m.dtype.clone(), Some(vec![d_norm, Dim::Int(1)])),
+    );
+    let wt_new = add_node(
+        eg,
+        "w_scale",
+        vec![wt, gamma_col],
+        const_meta_like(wt_m.dtype.clone(), Some(wt_shape.clone())),
+    );
+    let mm_new = add_node(eg, "matmul", vec![ln_raw, wt_new], cid_meta.clone());
+    if let Some(bt) = beta {
+        let out_c = wt_shape[1].clone();
+        let b_shift = add_node(
+            eg,
+            "matmul",
+            vec![bt, wt],
+            const_meta_like(cid_meta.dtype.clone(), Some(vec![out_c])),
+        );
+        Some(add_node(eg, "add", vec![mm_new, b_shift], cid_meta))
+    } else {
+        Some(mm_new)
+    }
+}
+
+fn apply_rmsnorm_affine_absorption(
+    eg: &mut EGraph,
+    cid: usize,
+    x: usize,
+    subst: &Subst,
+) -> Option<usize> {
+    let cid_meta = meta(eg, cid);
+    if !is_float_dtype_tag(dtype_tag_of(&cid_meta.dtype)) {
+        return None;
+    }
+    let gamma = eg.find(subst_get(subst, "gamma")?);
+    let wt = eg.find(subst_get(subst, "wt")?);
+    let gamma_m = meta(eg, gamma);
+    let wt_m = meta(eg, wt);
+    if !gamma_m.is_const
+        || !wt_m.is_const
+        || !same_float_dtype(&cid_meta.dtype, &gamma_m.dtype)
+        || !same_float_dtype(&cid_meta.dtype, &wt_m.dtype)
+    {
+        return None;
+    }
+    let g_shape = gamma_m.shape.as_ref()?;
+    let wt_shape = wt_m.shape.as_ref()?;
+    if g_shape.len() != 1 || wt_shape.len() != 2 || g_shape[0] != wt_shape[0] {
+        return None;
+    }
+    let d_norm = g_shape[0].clone();
+    let d_norm_int = match d_norm {
+        Dim::Int(v) if v > 0 => v,
+        _ => return None,
+    };
+    let tag = const_float_tag(&cid_meta.dtype, &cid_meta.dtype);
+    scale_const_safe(&gamma_m, &wt_m, &tag)?;
+
+    let mm_nodes = class_nodes(eg, cid)?;
+    let mut rms_attrs: Option<Vec<Attr>> = None;
+    let mut rms_meta: Option<ClassMeta> = None;
+    for mm in mm_nodes {
+        if mm.op != "matmul" || mm.args.len() != 2 || eg.find(mm.args[1]) != wt {
+            continue;
+        }
+        let rms_cid = eg.find(mm.args[0]);
+        if let Some(rms_nodes) = class_nodes(eg, rms_cid) {
+            for rms in rms_nodes {
+                if rms.op == "rms_norm"
+                    && rms.args.len() == 2
+                    && eg.find(rms.args[0]) == x
+                    && eg.find(rms.args[1]) == gamma
+                {
+                    rms_attrs = Some(rms.attrs);
+                    rms_meta = Some(meta(eg, rms_cid));
+                    break;
+                }
+            }
+        }
+        if rms_attrs.is_some() {
+            break;
+        }
+    }
+    let rms_attrs = rms_attrs?;
+    let rms_meta = rms_meta?;
+    let rms_raw = add_node_attrs(eg, "rms_norm", vec![x], rms_attrs, rms_meta);
+    let gamma_col = add_node_attrs(
+        eg,
+        "w_reshape",
+        vec![gamma],
+        vec![int_tuple(&[d_norm_int, 1])],
+        const_meta_like(wt_m.dtype.clone(), Some(vec![d_norm, Dim::Int(1)])),
+    );
+    let wt_new = add_node(
+        eg,
+        "w_scale",
+        vec![wt, gamma_col],
+        const_meta_like(wt_m.dtype.clone(), Some(wt_shape.clone())),
+    );
+    Some(add_node(eg, "matmul", vec![rms_raw, wt_new], cid_meta))
+}
+
+fn apply_per_channel_scale_linear(
+    eg: &mut EGraph,
+    cid: usize,
+    x: usize,
+    y: usize,
+) -> Option<usize> {
+    let cid_meta = meta(eg, cid);
+    if !is_float_dtype_tag(dtype_tag_of(&cid_meta.dtype)) {
+        return None;
+    }
+    let tag = const_float_tag(&cid_meta.dtype, &cid_meta.dtype);
+    for (lin_cid, s_cid) in [(x, y), (y, x)] {
+        let s_m = meta(eg, s_cid);
+        if !s_m.is_const || !same_float_dtype(&cid_meta.dtype, &s_m.dtype) {
+            continue;
+        }
+        let Some(s_shape) = s_m.shape.as_ref() else {
+            continue;
+        };
+        let Some(lin) = find_linear_node(eg, lin_cid, &cid_meta.dtype) else {
+            continue;
+        };
+        if !per_channel_broadcast_dim(s_shape, &lin.out_c) {
+            continue;
+        }
+        let Dim::Int(out_c_int) = lin.out_c else {
+            continue;
+        };
+        if out_c_int <= 0 {
+            continue;
+        }
+        let s_1d = if s_shape.len() == 1 {
+            s_cid
+        } else {
+            add_node_attrs(
+                eg,
+                "w_reshape",
+                vec![s_cid],
+                vec![int_tuple(&[out_c_int])],
+                const_meta_like(s_m.dtype.clone(), Some(vec![lin.out_c.clone()])),
+            )
+        };
+        let s_row = add_node_attrs(
+            eg,
+            "w_reshape",
+            vec![s_cid],
+            vec![int_tuple(&[1, out_c_int])],
+            const_meta_like(
+                s_m.dtype.clone(),
+                Some(vec![Dim::Int(1), lin.out_c.clone()]),
+            ),
+        );
+        let wt_m = meta(eg, lin.wt_cid);
+        if scale_const_safe(&s_m, &wt_m, &tag).is_none() {
+            continue;
+        }
+        let wt_new = add_node(
+            eg,
+            "w_scale",
+            vec![lin.wt_cid, s_row],
+            const_meta_like(wt_m.dtype.clone(), wt_m.shape.clone()),
+        );
+        let b_new = if let Some(b_cid) = lin.b_cid {
+            let b_m = meta(eg, b_cid);
+            if scale_const_safe(&s_m, &b_m, &tag).is_none() {
+                continue;
+            }
+            Some(add_node(
+                eg,
+                "w_scale",
+                vec![b_cid, s_1d],
+                const_meta_like(b_m.dtype, b_m.shape),
+            ))
+        } else {
+            None
+        };
+        let mm_new = add_node(eg, "matmul", vec![lin.in_x, wt_new], cid_meta.clone());
+        return Some(match b_new {
+            Some(bn) => add_node(eg, "add", vec![mm_new, bn], cid_meta),
+            None => mm_new,
+        });
+    }
+    None
+}
+
+fn apply_per_channel_scale_conv(eg: &mut EGraph, cid: usize, x: usize, y: usize) -> Option<usize> {
+    let cid_meta = meta(eg, cid);
+    if !is_float_dtype_tag(dtype_tag_of(&cid_meta.dtype)) {
+        return None;
+    }
+    let tag = const_float_tag(&cid_meta.dtype, &cid_meta.dtype);
+    for (conv_cid, s_cid) in [(x, y), (y, x)] {
+        let s_m = meta(eg, s_cid);
+        if !s_m.is_const || !same_float_dtype(&cid_meta.dtype, &s_m.dtype) {
+            continue;
+        }
+        let Some(s_shape) = s_m.shape.as_ref() else {
+            continue;
+        };
+        let Some(conv) = find_conv_node(eg, conv_cid, &cid_meta.dtype) else {
+            continue;
+        };
+        if !per_channel_broadcast_dim(s_shape, &conv.out_c) {
+            continue;
+        }
+        let Dim::Int(out_c_int) = conv.out_c else {
+            continue;
+        };
+        if out_c_int <= 0 {
+            continue;
+        }
+        let w_m = meta(eg, conv.w);
+        let w_rank = w_m.shape.as_ref().map(|s| s.len()).unwrap_or(0);
+        if w_rank < 3 || scale_const_safe(&s_m, &w_m, &tag).is_none() {
+            continue;
+        }
+        let mut w_scale_shape = vec![1i64; w_rank];
+        w_scale_shape[0] = out_c_int;
+        let mut w_scale_dims = vec![Dim::Int(1); w_rank];
+        w_scale_dims[0] = conv.out_c.clone();
+        let s_w = add_node_attrs(
+            eg,
+            "w_reshape",
+            vec![s_cid],
+            vec![int_tuple(&w_scale_shape)],
+            const_meta_like(s_m.dtype.clone(), Some(w_scale_dims)),
+        );
+        let w_new = add_node(
+            eg,
+            "w_scale",
+            vec![conv.w, s_w],
+            const_meta_like(w_m.dtype, w_m.shape),
+        );
+        let b_new = if let Some(b_cid) = conv.b {
+            let b_m = meta(eg, b_cid);
+            if scale_const_safe(&s_m, &b_m, &tag).is_none() {
+                continue;
+            }
+            let s_1d = if s_shape.len() == 1 {
+                s_cid
+            } else {
+                add_node_attrs(
+                    eg,
+                    "w_reshape",
+                    vec![s_cid],
+                    vec![int_tuple(&[out_c_int])],
+                    const_meta_like(s_m.dtype.clone(), Some(vec![conv.out_c.clone()])),
+                )
+            };
+            Some(add_node(
+                eg,
+                "w_scale",
+                vec![b_cid, s_1d],
+                const_meta_like(b_m.dtype, b_m.shape),
+            ))
+        } else {
+            None
+        };
+        let mut args = vec![conv.in_x, w_new];
+        if let Some(bn) = b_new {
+            args.push(bn);
+        }
+        return Some(add_node_attrs(eg, &conv.op, args, conv.attrs, cid_meta));
+    }
+    None
+}
+
+fn apply_conv_transpose_bn_fold(eg: &mut EGraph, cid: usize, arity: usize) -> Option<usize> {
+    let cid_meta = meta(eg, cid);
+    if !is_float_dtype_tag(dtype_tag_of(&cid_meta.dtype)) {
+        return None;
+    }
+    let bn = find_bn_node(eg, cid, arity, &cid_meta.dtype)?;
+    let nodes = class_nodes(eg, bn.x)?;
+    struct ConvTransposeMatch {
+        in_x: usize,
+        w: usize,
+        b: Option<usize>,
+        attrs: Vec<Attr>,
+        out_c: Dim,
+    }
+    let mut matched: Option<ConvTransposeMatch> = None;
+    for node in nodes {
+        if node.op != "conv_transpose2d" || (node.args.len() != 2 && node.args.len() != 3) {
+            continue;
+        }
+        let groups = node.attrs.get(6).and_then(|a| a.as_int()).unwrap_or(1);
+        if groups != 1 {
+            continue;
+        }
+        let in_x = node.args[0];
+        let w = node.args[1];
+        let b = node.args.get(2).copied();
+        let w_m = meta(eg, w);
+        let in_m = meta(eg, in_x);
+        if !w_m.is_const
+            || !same_float_dtype(&cid_meta.dtype, &w_m.dtype)
+            || !same_float_dtype(&cid_meta.dtype, &in_m.dtype)
+        {
+            continue;
+        }
+        let Some(w_shape) = w_m.shape.as_ref() else {
+            continue;
+        };
+        if w_shape.len() != 4 {
+            continue;
+        }
+        let out_c = w_shape[1].clone();
+        if let Some(b_cid) = b {
+            let b_m = meta(eg, b_cid);
+            if !b_m.is_const
+                || !same_float_dtype(&cid_meta.dtype, &b_m.dtype)
+                || b_m.shape.as_deref() != Some(std::slice::from_ref(&out_c))
+            {
+                continue;
+            }
+        }
+        matched = Some(ConvTransposeMatch {
+            in_x,
+            w,
+            b,
+            attrs: node.attrs,
+            out_c,
+        });
+        break;
+    }
+    let ConvTransposeMatch {
+        in_x,
+        w,
+        b,
+        attrs: conv_attrs,
+        out_c,
+    } = matched?;
+    for p in [Some(bn.rm), Some(bn.rv), bn.gamma, bn.beta]
+        .into_iter()
+        .flatten()
+    {
+        if !is_channel_or_scalar_shape(&meta(eg, p).shape, &out_c) {
+            return None;
+        }
+    }
+    let gamma = match bn.gamma {
+        Some(g) => g,
+        None => add_scalar_const(eg, 1.0, cid_meta.dtype.clone()),
+    };
+    let w_m = meta(eg, w);
+    let w_new = add_node_attrs(
+        eg,
+        "w_fold_bn",
+        vec![w, gamma, bn.rv],
+        vec![Attr::float(bn.eps), Attr::Int(1)],
+        const_meta_like(w_m.dtype, w_m.shape),
+    );
+    let bias_meta = const_meta_like(cid_meta.dtype.clone(), Some(vec![out_c]));
+    let b_new = build_bn_bias(eg, b, gamma, &bn, &bias_meta);
+    Some(add_node_attrs(
+        eg,
+        "conv_transpose2d",
+        vec![in_x, w_new, b_new],
+        conv_attrs,
+        cid_meta,
+    ))
+}
+
+fn apply_matmul_horizontal_fuse(
+    eg: &mut EGraph,
+    cid: usize,
+    subst: &Subst,
+    has_bias: bool,
+) -> Option<usize> {
+    let cid_root = eg.find(cid);
+    let x = eg.find(subst_get(subst, "x")?);
+    let sx = concrete(eg, x)?;
+    if sx.is_empty() || sx.iter().any(|&d| d <= 0) {
+        return None;
+    }
+    let in_features = *sx.last()?;
+    let mx = meta(eg, x);
+    if !is_float_dtype_tag(dtype_tag_of(&mx.dtype)) {
+        return None;
+    }
+
+    let mut raw: Vec<HorizontalSibling> = Vec::new();
+    if has_bias {
+        let candidates = eg.classes_with_op("add");
+        for raw_c in candidates {
+            let c_root = eg.find(raw_c);
+            let Some(lin) = find_linear_node(eg, c_root, &mx.dtype) else {
+                continue;
+            };
+            if eg.find(lin.in_x) != x || lin.b_cid.is_none() || has_w_cat(eg, lin.wt_cid) {
+                continue;
+            }
+            let Some(swt) = concrete(eg, lin.wt_cid) else {
+                continue;
+            };
+            if swt.len() != 2 || swt[0] != in_features || swt[1] <= 0 {
+                continue;
+            }
+            raw.push(HorizontalSibling {
+                cid: c_root,
+                w_cid: lin.wt_cid,
+                b_cid: lin.b_cid,
+                out_channels: swt[1],
+            });
+        }
+    } else {
+        let candidates = eg.classes_with_op("matmul");
+        for raw_c in candidates {
+            let c_root = eg.find(raw_c);
+            for node in nodes_of(eg, c_root) {
+                if node.op != "matmul" || node.args.len() != 2 || eg.find(node.args[0]) != x {
+                    continue;
+                }
+                if is_sibling_protected(eg, &node) {
+                    continue;
+                }
+                let wt_cid = eg.find(node.args[1]);
+                if has_w_cat(eg, wt_cid) || !meta(eg, wt_cid).is_const {
+                    continue;
+                }
+                let Some(swt) = concrete(eg, wt_cid) else {
+                    continue;
+                };
+                if swt.len() != 2 || swt[0] != in_features || swt[1] <= 0 {
+                    continue;
+                }
+                if meta(eg, wt_cid).dtype != mx.dtype {
+                    continue;
+                }
+                raw.push(HorizontalSibling {
+                    cid: c_root,
+                    w_cid: wt_cid,
+                    b_cid: None,
+                    out_channels: swt[1],
+                });
+                break;
+            }
+        }
+    }
+
+    let siblings = dedup_sort_siblings(raw);
+    if siblings.len() < 2 {
+        return None;
+    }
+    let target_pos = siblings.iter().position(|s| s.cid == cid_root)?;
+    let total_out: i64 = siblings.iter().map(|s| s.out_channels).sum();
+    let mut out_shape = sx[..sx.len() - 1].to_vec();
+    out_shape.push(total_out);
+
+    let wt_args: Vec<usize> = siblings.iter().map(|s| s.w_cid).collect();
+    let wt_cat = add_node_attrs(
+        eg,
+        "w_cat",
+        wt_args,
+        vec![Attr::Int(1)],
+        const_meta_like(
+            mx.dtype.clone(),
+            Some(vec![Dim::Int(in_features), Dim::Int(total_out)]),
+        ),
+    );
+    let out_meta = ClassMeta {
+        conflict: None,
+        shape: Some(dims_of(&out_shape)),
+        dtype: mx.dtype.clone(),
+        is_const: false,
+        scalar_val: None,
+        const_bounds: None,
+        interval: None,
+        contiguity: None,
+        fanout: 0,
+        error_bound: None,
+    };
+    let mm_fused = add_node(eg, "matmul", vec![x, wt_cat], out_meta.clone());
+    let fused_cid = if has_bias {
+        let b_args: Vec<usize> = siblings.iter().filter_map(|s| s.b_cid).collect();
+        let b_cat = add_node_attrs(
+            eg,
+            "w_cat",
+            b_args,
+            vec![Attr::Int(0)],
+            const_meta_like(mx.dtype, Some(vec![Dim::Int(total_out)])),
+        );
+        add_node(eg, "add", vec![mm_fused, b_cat], out_meta)
+    } else {
+        mm_fused
+    };
+
+    let offset: i64 = siblings[..target_pos].iter().map(|s| s.out_channels).sum();
+    let out_ch = siblings[target_pos].out_channels;
+    let cid_meta = meta(eg, cid_root);
+    Some(add_node_attrs(
+        eg,
+        "slice",
+        vec![fused_cid],
+        vec![
+            Attr::Int((sx.len() - 1) as i64),
+            Attr::Int(offset),
+            Attr::Int(offset + out_ch),
+            Attr::Int(1),
+        ],
+        cid_meta,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9097,5 +9801,484 @@ mod tests {
             Some(tensor_meta(&[2, 8], "torch.float32", false)),
         );
         assert!(saturate(&mut eg_edge, &rules, 4, 1000).is_empty());
+    }
+
+    #[test]
+    fn unified_ported_detach_and_norm_affine_absorption() {
+        fn bounded_const(shape: &[i64], dtype: &str) -> ClassMeta {
+            ClassMeta {
+                const_bounds: Some((1.0, 0.1, false)),
+                ..tensor_meta(shape, dtype, true)
+            }
+        }
+        assert_eq!(rule_tier("detach_elision"), RuleTier::Tier1);
+        for &name in &UNIFIED_PORTED_RULE_NAMES[1..] {
+            assert_eq!(rule_tier(name), RuleTier::Tier2);
+        }
+
+        // 1. detach_elision
+        let mut eg = EGraph::new();
+        let x = eg.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("x".into())]),
+            Some(tensor_meta(&[2, 8], "torch.float32", false)),
+        );
+        let det = eg.add(
+            ENode::new("detach", vec![x], vec![]),
+            Some(tensor_meta(&[2, 8], "torch.float32", false)),
+        );
+        let fired = saturate(&mut eg, &["detach_elision".to_string()], 2, 100);
+        assert!(fired.contains(&"detach_elision".to_string()));
+        assert_eq!(eg.find(det), eg.find(x));
+
+        // 2. layernorm_affine_absorption (3-arg and 2-arg) & rmsnorm_affine_absorption
+        let mut eg2 = EGraph::new();
+        let x2 = eg2.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("x2".into())]),
+            Some(tensor_meta(&[2, 8], "torch.float32", false)),
+        );
+        let gamma = eg2.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("gamma".into())]),
+            Some(bounded_const(&[8], "torch.float32")),
+        );
+        let beta = eg2.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("beta".into())]),
+            Some(bounded_const(&[8], "torch.float32")),
+        );
+        let wt = eg2.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("wt".into())]),
+            Some(bounded_const(&[8, 4], "torch.float32")),
+        );
+        let ln3 = eg2.add(
+            ENode::new(
+                "layer_norm",
+                vec![x2, gamma, beta],
+                vec![int_tuple(&[8]), Attr::float(1e-5), Attr::Int(1)],
+            ),
+            Some(tensor_meta(&[2, 8], "torch.float32", false)),
+        );
+        let mm3 = eg2.add(
+            ENode::new("matmul", vec![ln3, wt], vec![]),
+            Some(tensor_meta(&[2, 4], "torch.float32", false)),
+        );
+        let ln2 = eg2.add(
+            ENode::new(
+                "layer_norm",
+                vec![x2, gamma],
+                vec![int_tuple(&[8]), Attr::float(1e-5), Attr::Int(1)],
+            ),
+            Some(tensor_meta(&[2, 8], "torch.float32", false)),
+        );
+        let mm2 = eg2.add(
+            ENode::new("matmul", vec![ln2, wt], vec![]),
+            Some(tensor_meta(&[2, 4], "torch.float32", false)),
+        );
+        let rms = eg2.add(
+            ENode::new(
+                "rms_norm",
+                vec![x2, gamma],
+                vec![int_tuple(&[8]), Attr::float(1e-6)],
+            ),
+            Some(tensor_meta(&[2, 8], "torch.float32", false)),
+        );
+        let mm_rms = eg2.add(
+            ENode::new("matmul", vec![rms, wt], vec![]),
+            Some(tensor_meta(&[2, 4], "torch.float32", false)),
+        );
+        let rules2 = vec![
+            "layernorm_affine_absorption".to_string(),
+            "layernorm_affine_absorption_no_bias".to_string(),
+            "rmsnorm_affine_absorption".to_string(),
+        ];
+        let fired2 = saturate(&mut eg2, &rules2, 2, 1000);
+        assert!(fired2.contains(&"layernorm_affine_absorption".to_string()));
+        assert!(fired2.contains(&"layernorm_affine_absorption_no_bias".to_string()));
+        assert!(fired2.contains(&"rmsnorm_affine_absorption".to_string()));
+        assert!(class_ops(&mut eg2, mm3).contains(&"add".to_string()));
+        assert!(class_ops(&mut eg2, mm2).contains(&"matmul".to_string()));
+        assert!(class_ops(&mut eg2, mm_rms).contains(&"matmul".to_string()));
+
+        // Guard refusals: non-const gamma, mismatched wt shape, int dtype
+        let mut eg_bad = EGraph::new();
+        let xb = eg_bad.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("xb".into())]),
+            Some(tensor_meta(&[2, 8], "torch.int64", false)),
+        );
+        let gb = eg_bad.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("gb".into())]),
+            Some(tensor_meta(&[8], "torch.int64", true)),
+        );
+        let wb = eg_bad.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("wb".into())]),
+            Some(tensor_meta(&[8, 4], "torch.int64", true)),
+        );
+        let lnb = eg_bad.add(
+            ENode::new(
+                "layer_norm",
+                vec![xb, gb],
+                vec![int_tuple(&[8]), Attr::float(1e-5)],
+            ),
+            Some(tensor_meta(&[2, 8], "torch.int64", false)),
+        );
+        let _mmb = eg_bad.add(
+            ENode::new("matmul", vec![lnb, wb], vec![]),
+            Some(tensor_meta(&[2, 4], "torch.int64", false)),
+        );
+        let rmsb = eg_bad.add(
+            ENode::new(
+                "rms_norm",
+                vec![xb, gb],
+                vec![int_tuple(&[8]), Attr::float(1e-6)],
+            ),
+            Some(tensor_meta(&[2, 8], "torch.int64", false)),
+        );
+        let _mmrb = eg_bad.add(
+            ENode::new("matmul", vec![rmsb, wb], vec![]),
+            Some(tensor_meta(&[2, 4], "torch.int64", false)),
+        );
+        assert!(saturate(&mut eg_bad, &rules2, 2, 100).is_empty());
+    }
+
+    #[test]
+    fn unified_ported_per_channel_conv_transpose_and_matmul_horizontal() {
+        fn bounded_const(shape: &[i64], dtype: &str) -> ClassMeta {
+            ClassMeta {
+                const_bounds: Some((1.0, 0.1, false)),
+                ..tensor_meta(shape, dtype, true)
+            }
+        }
+        // 1. per_channel_scale_linear_fold & per_channel_scale_conv_fold
+        let mut eg = EGraph::new();
+        let x = eg.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("x".into())]),
+            Some(tensor_meta(&[2, 8], "torch.float32", false)),
+        );
+        let wt = eg.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("wt".into())]),
+            Some(bounded_const(&[8, 4], "torch.float32")),
+        );
+        let b = eg.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("b".into())]),
+            Some(bounded_const(&[4], "torch.float32")),
+        );
+        let s_lin = eg.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("s_lin".into())]),
+            Some(bounded_const(&[1, 4], "torch.float32")),
+        );
+        let mm = eg.add(
+            ENode::new("matmul", vec![x, wt], vec![]),
+            Some(tensor_meta(&[2, 4], "torch.float32", false)),
+        );
+        let lin_add = eg.add(
+            ENode::new("add", vec![mm, b], vec![]),
+            Some(tensor_meta(&[2, 4], "torch.float32", false)),
+        );
+        let scaled_lin = eg.add(
+            ENode::new("mul", vec![lin_add, s_lin], vec![]),
+            Some(tensor_meta(&[2, 4], "torch.float32", false)),
+        );
+
+        let img = eg.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("img".into())]),
+            Some(tensor_meta(&[1, 3, 4, 4], "torch.float32", false)),
+        );
+        let cw = eg.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("cw".into())]),
+            Some(bounded_const(&[6, 3, 1, 1], "torch.float32")),
+        );
+        let cb = eg.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("cb".into())]),
+            Some(bounded_const(&[6], "torch.float32")),
+        );
+        let s_conv = eg.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("s_conv".into())]),
+            Some(bounded_const(&[1, 6, 1, 1], "torch.float32")),
+        );
+        let conv = eg.add(
+            ENode::new(
+                "conv2d",
+                vec![img, cw, cb],
+                vec![
+                    Attr::Int(1),
+                    Attr::Int(1),
+                    Attr::Int(0),
+                    Attr::Int(0),
+                    Attr::Int(1),
+                    Attr::Int(1),
+                    Attr::Int(1),
+                ],
+            ),
+            Some(tensor_meta(&[1, 6, 4, 4], "torch.float32", false)),
+        );
+        let scaled_conv = eg.add(
+            ENode::new("mul", vec![conv, s_conv], vec![]),
+            Some(tensor_meta(&[1, 6, 4, 4], "torch.float32", false)),
+        );
+
+        let scale_rules = vec![
+            "per_channel_scale_linear_fold".to_string(),
+            "per_channel_scale_conv_fold".to_string(),
+        ];
+        let fired_scale = saturate(&mut eg, &scale_rules, 2, 1000);
+        assert!(fired_scale.contains(&"per_channel_scale_linear_fold".to_string()));
+        assert!(fired_scale.contains(&"per_channel_scale_conv_fold".to_string()));
+        assert!(class_ops(&mut eg, scaled_lin).contains(&"add".to_string()));
+        assert!(class_ops(&mut eg, scaled_conv).contains(&"conv2d".to_string()));
+
+        // 2. conv_transpose_bn_fold (5-arg, 4-arg, 3-arg)
+        let mut eg_ct = EGraph::new();
+        let ct_in = eg_ct.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("ct_in".into())]),
+            Some(tensor_meta(&[1, 3, 4, 4], "torch.float32", false)),
+        );
+        let ct_w = eg_ct.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("ct_w".into())]),
+            Some(tensor_meta(&[3, 6, 2, 2], "torch.float32", true)),
+        );
+        let ct_b = eg_ct.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("ct_b".into())]),
+            Some(tensor_meta(&[6], "torch.float32", true)),
+        );
+        let gamma = eg_ct.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("g".into())]),
+            Some(tensor_meta(&[6], "torch.float32", true)),
+        );
+        let beta = eg_ct.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("bt".into())]),
+            Some(tensor_meta(&[6], "torch.float32", true)),
+        );
+        let rm = eg_ct.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("rm".into())]),
+            Some(tensor_meta(&[6], "torch.float32", true)),
+        );
+        let rv = eg_ct.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("rv".into())]),
+            Some(ClassMeta {
+                shape: Some(dims_of(&[6])),
+                dtype: Some("torch.float32".to_string()),
+                is_const: true,
+                interval: Some((0.1, 2.0)),
+                ..ClassMeta::default()
+            }),
+        );
+        let ct_attrs = vec![
+            Attr::Int(1),
+            Attr::Int(1),
+            Attr::Int(0),
+            Attr::Int(0),
+            Attr::Int(0),
+            Attr::Int(0),
+            Attr::Int(1),
+            Attr::Int(1),
+            Attr::Int(1),
+        ];
+        let ct = eg_ct.add(
+            ENode::new("conv_transpose2d", vec![ct_in, ct_w, ct_b], ct_attrs),
+            Some(tensor_meta(&[1, 6, 5, 5], "torch.float32", false)),
+        );
+        let bn_attrs = |has_w: bool, has_b: bool| {
+            vec![
+                Attr::float(0.1),
+                Attr::float(1e-5),
+                Attr::Int(1),
+                Attr::Int(i64::from(has_w)),
+                Attr::Int(i64::from(has_b)),
+                Attr::Int(1),
+                Attr::Int(1),
+            ]
+        };
+        let bn5 = eg_ct.add(
+            ENode::new(
+                "batch_norm",
+                vec![ct, gamma, beta, rm, rv],
+                bn_attrs(true, true),
+            ),
+            Some(tensor_meta(&[1, 6, 5, 5], "torch.float32", false)),
+        );
+        let bn4 = eg_ct.add(
+            ENode::new("batch_norm", vec![ct, gamma, rm, rv], bn_attrs(true, false)),
+            Some(tensor_meta(&[1, 6, 5, 5], "torch.float32", false)),
+        );
+        let bn3 = eg_ct.add(
+            ENode::new("batch_norm", vec![ct, rm, rv], bn_attrs(false, false)),
+            Some(tensor_meta(&[1, 6, 5, 5], "torch.float32", false)),
+        );
+        let ct_rules = vec![
+            "conv_transpose_bn_fold".to_string(),
+            "conv_transpose_bn_fold_4arg".to_string(),
+            "conv_transpose_bn_fold_no_affine".to_string(),
+        ];
+        let fired_ct = saturate(&mut eg_ct, &ct_rules, 2, 1000);
+        assert!(fired_ct.contains(&"conv_transpose_bn_fold".to_string()));
+        assert!(fired_ct.contains(&"conv_transpose_bn_fold_4arg".to_string()));
+        assert!(fired_ct.contains(&"conv_transpose_bn_fold_no_affine".to_string()));
+        for bn_cid in [bn5, bn4, bn3] {
+            assert!(class_ops(&mut eg_ct, bn_cid).contains(&"conv_transpose2d".to_string()));
+        }
+
+        // 3. matmul_horizontal_fuse & matmul_bias_horizontal_fuse
+        let mut eg_hf = EGraph::new();
+        let hx = eg_hf.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("hx".into())]),
+            Some(tensor_meta(&[2, 8], "torch.float32", false)),
+        );
+        let hw1 = eg_hf.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("hw1".into())]),
+            Some(tensor_meta(&[8, 4], "torch.float32", true)),
+        );
+        let hw2 = eg_hf.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("hw2".into())]),
+            Some(tensor_meta(&[8, 6], "torch.float32", true)),
+        );
+        let hb1 = eg_hf.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("hb1".into())]),
+            Some(tensor_meta(&[4], "torch.float32", true)),
+        );
+        let hb2 = eg_hf.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("hb2".into())]),
+            Some(tensor_meta(&[6], "torch.float32", true)),
+        );
+        let hmm1 = eg_hf.add(
+            ENode::new("matmul", vec![hx, hw1], vec![]),
+            Some(tensor_meta(&[2, 4], "torch.float32", false)),
+        );
+        let hmm2 = eg_hf.add(
+            ENode::new("matmul", vec![hx, hw2], vec![]),
+            Some(tensor_meta(&[2, 6], "torch.float32", false)),
+        );
+        let hadd1 = eg_hf.add(
+            ENode::new("add", vec![hmm1, hb1], vec![]),
+            Some(tensor_meta(&[2, 4], "torch.float32", false)),
+        );
+        let hadd2 = eg_hf.add(
+            ENode::new("add", vec![hmm2, hb2], vec![]),
+            Some(tensor_meta(&[2, 6], "torch.float32", false)),
+        );
+        let hf_rules = vec![
+            "matmul_horizontal_fuse".to_string(),
+            "matmul_bias_horizontal_fuse".to_string(),
+        ];
+        let fired_hf = saturate(&mut eg_hf, &hf_rules, 2, 1000);
+        assert!(fired_hf.contains(&"matmul_horizontal_fuse".to_string()));
+        assert!(fired_hf.contains(&"matmul_bias_horizontal_fuse".to_string()));
+        for cid in [hmm1, hmm2, hadd1, hadd2] {
+            assert!(class_ops(&mut eg_hf, cid).contains(&"slice".to_string()));
+        }
+
+        // 4. Guard refusals for per_channel_scale, conv_transpose_bn_fold, matmul_horizontal_fuse, and norm absorption
+        assert!(!per_channel_broadcast_dim(&[], &Dim::Int(4)));
+        assert!(!per_channel_broadcast_dim(
+            &[Dim::Int(4), Dim::Int(4)],
+            &Dim::Int(4)
+        ));
+        assert!(!per_channel_broadcast_dim(
+            &[Dim::Int(2), Dim::Int(4)],
+            &Dim::Int(4)
+        ));
+        let mut eg_ref = EGraph::new();
+        let rx = eg_ref.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("rx".into())]),
+            Some(tensor_meta(&[2, 8], "torch.float32", false)),
+        );
+        let rw = eg_ref.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("rw".into())]),
+            Some(bounded_const(&[8, 4], "torch.float32")),
+        );
+        let rbad_s = eg_ref.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("rbad_s".into())]),
+            Some(bounded_const(&[2, 4], "torch.float32")),
+        );
+        let rmm = eg_ref.add(
+            ENode::new("matmul", vec![rx, rw], vec![]),
+            Some(tensor_meta(&[2, 4], "torch.float32", false)),
+        );
+        let _rmul = eg_ref.add(
+            ENode::new("mul", vec![rmm, rbad_s], vec![]),
+            Some(tensor_meta(&[2, 4], "torch.float32", false)),
+        );
+        // Single matmul sibling does not fuse; non-grouped conv_transpose2d does not fold
+        let rct_in = eg_ref.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("rct_in".into())]),
+            Some(tensor_meta(&[1, 4, 4, 4], "torch.float32", false)),
+        );
+        let rct_w = eg_ref.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("rct_w".into())]),
+            Some(tensor_meta(&[4, 2, 2, 2], "torch.float32", true)),
+        );
+        let rct_grp = eg_ref.add(
+            ENode::new(
+                "conv_transpose2d",
+                vec![rct_in, rct_w],
+                vec![
+                    Attr::Int(1),
+                    Attr::Int(1),
+                    Attr::Int(0),
+                    Attr::Int(0),
+                    Attr::Int(0),
+                    Attr::Int(0),
+                    Attr::Int(2),
+                    Attr::Int(1),
+                    Attr::Int(1),
+                ],
+            ),
+            Some(tensor_meta(&[1, 4, 5, 5], "torch.float32", false)),
+        );
+        let r_rm = eg_ref.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("r_rm".into())]),
+            Some(tensor_meta(&[4], "torch.float32", true)),
+        );
+        let r_rv = eg_ref.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("r_rv".into())]),
+            Some(tensor_meta(&[4], "torch.float32", true)),
+        );
+        let _rbn = eg_ref.add(
+            ENode::new(
+                "batch_norm",
+                vec![rct_grp, r_rm, r_rv],
+                vec![
+                    Attr::float(0.1),
+                    Attr::float(1e-5),
+                    Attr::Int(1),
+                    Attr::Int(0),
+                    Attr::Int(0),
+                    Attr::Int(1),
+                    Attr::Int(1),
+                ],
+            ),
+            Some(tensor_meta(&[1, 4, 5, 5], "torch.float32", false)),
+        );
+        // Non-const gamma in layernorm/rmsnorm
+        let r_nc_g = eg_ref.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("r_nc_g".into())]),
+            Some(tensor_meta(&[8], "torch.float32", false)),
+        );
+        let r_ln = eg_ref.add(
+            ENode::new(
+                "layer_norm",
+                vec![rx, r_nc_g],
+                vec![int_tuple(&[8]), Attr::float(1e-5), Attr::Int(1)],
+            ),
+            Some(tensor_meta(&[2, 8], "torch.float32", false)),
+        );
+        let _r_ln_mm = eg_ref.add(
+            ENode::new("matmul", vec![r_ln, rw], vec![]),
+            Some(tensor_meta(&[2, 4], "torch.float32", false)),
+        );
+        let r_rms = eg_ref.add(
+            ENode::new(
+                "rms_norm",
+                vec![rx, r_nc_g],
+                vec![int_tuple(&[8]), Attr::float(1e-6)],
+            ),
+            Some(tensor_meta(&[2, 8], "torch.float32", false)),
+        );
+        let _r_rms_mm = eg_ref.add(
+            ENode::new("matmul", vec![r_rms, rw], vec![]),
+            Some(tensor_meta(&[2, 4], "torch.float32", false)),
+        );
+        let all_ported: Vec<String> = UNIFIED_PORTED_RULE_NAMES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        assert!(saturate(&mut eg_ref, &all_ported, 2, 100).is_empty());
     }
 }

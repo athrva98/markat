@@ -47,11 +47,11 @@ def _set_engine(monkeypatch: pytest.MonkeyPatch, engine: str) -> None:
 
 
 class _Sep(nn.Module):
-    """Two double-neg/mul-one islands separated by a non-algebraic LayerNorm."""
+    """Two double-neg/mul-one islands separated by a non-algebraic Tanh module."""
 
     def __init__(self) -> None:
         super().__init__()
-        self.norm = nn.LayerNorm(8)
+        self.norm = nn.Tanh()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         a = -(-x) * 1.0
@@ -125,6 +125,31 @@ def test_per_island_saturation_over_whole_graph_limit(
     assert events[1].nodes_before == events[0].nodes_after
     assert _call_count(gm) == 2
     assert events[1].nodes_after == 2
+    with torch.no_grad():
+        assert torch.allclose(gm(sample), reference, atol=1e-6)
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_per_island_saturation_over_whole_graph_limit_unified(
+    monkeypatch: pytest.MonkeyPatch, engine: str
+) -> None:
+    _set_engine(monkeypatch, engine)
+    torch.manual_seed(3)
+    sample = torch.randn(2, 8)
+    gm = fx.symbolic_trace(_Sep().eval())
+    with torch.no_grad():
+        reference = gm(sample)
+
+    events = run_egraph_simplification(
+        gm,
+        config=AlgebraicConfig(enabled=True, egraph_node_limit=7, unified_egraph_mode=True),
+        hardware=HardwareProfile(),
+        example_inputs=(sample,),
+    )
+
+    assert len(events) == 2, [e.rule_name for e in events]
+    assert all("double_neg" in e.rule_name for e in events)
+    assert not any(e.rule_name == "egraph_island_declined_node_limit" for e in events)
     with torch.no_grad():
         assert torch.allclose(gm(sample), reference, atol=1e-6)
 

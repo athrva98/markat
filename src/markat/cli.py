@@ -716,7 +716,10 @@ def main() -> None:
     parser.add_argument(
         "--backend",
         default="cpu",
-        help="Target execution provider for resolve (e.g. cpu, cuda, trt, qnn, openvino)",
+        help=(
+            "Target execution provider or matrix preset for resolve "
+            "(e.g. cpu, cpu_mlas, cpu_openvino, gpu_cuda, gpu_trt, tpu_xla, cuda, trt, qnn, openvino)"
+        ),
     )
     parser.add_argument(
         "--budget",

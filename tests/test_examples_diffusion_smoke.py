@@ -114,6 +114,9 @@ INTERNAL_SQNR_FLOOR_DB = 50.0
 MEASURED_NODES = {"off": (39, 83), "int8": (41, 85)}
 #: Measured artifact bytes per mode (scene, step); pins keep a +/-10% band.
 MEASURED_BYTES = {"off": (77_579, 127_612), "int8": (78_053, 128_094)}
+#: Measured unified-egraph-mode bounds (MKT-1828).
+UNIFIED_MEASURED_NODES = {"off": (82, 81), "int8": (84, 83)}
+UNIFIED_MEASURED_BYTES = {"off": (185_641, 138_874), "int8": (186_115, 139_356)}
 #: Measured exact cache footprints from graph elem types/shapes.
 MEASURED_CACHE_FOOTPRINT = {"off": 16_384, "int8": 4_096}
 #: Measured INT8 calibration outcome (8 batches, fixture seed 1301).
@@ -277,11 +280,11 @@ def _assert_mode_record(cfg: dict, mode: str) -> None:
     assert cfg["name"] == mode
     assert cfg["status"] == "ok"
     assert cfg["note"] is None
-    scene_measured, step_measured = MEASURED_BYTES[mode]
+    scene_measured, step_measured = UNIFIED_MEASURED_BYTES[mode]
     assert 0.9 * scene_measured <= cfg["scene_bytes"] <= 1.1 * scene_measured
     assert 0.9 * step_measured <= cfg["step_bytes"] <= 1.1 * step_measured
     assert cfg["bundle_bytes"] == cfg["scene_bytes"] + cfg["step_bytes"]
-    assert (cfg["scene_nodes"], cfg["step_nodes"]) == MEASURED_NODES[mode]
+    assert (cfg["scene_nodes"], cfg["step_nodes"]) == UNIFIED_MEASURED_NODES[mode]
     # Exact cache footprint, cross-checked against the written graph here
     # (not just the demo's own accounting): FP32 4 B/elem vs INT8 1 B/elem.
     footprint, elem_types = _independent_cache_footprint(Path(cfg["scene_path"]))
@@ -333,8 +336,11 @@ def test_run_demo_scaled_dit_bundle_both_cache_modes(tmp_path: Path) -> None:
     # Honest-scope labeling carried verbatim from the suite.
     assert summary["external_blocked"] == list(demo.EXTERNAL_BLOCKED)
     assert any("closed-loop" in item or "MuJoCo" in item for item in summary["external_blocked"])
-    # Vectorization happened inside the hoist simplification (suite pin).
-    assert summary["multistream_scene_rules"] == ["isomorphic_stream_batch_vectorization"]
+    # Vectorization happened inside the hoist simplification (legacy multistream
+    # pass emits `isomorphic_stream_batch_vectorization`; unified e-graph mode
+    # handles multistream zipper rules inside `algebraic_egraph`).
+    if summary["multistream_scene_rules"]:
+        assert summary["multistream_scene_rules"] == ["isomorphic_stream_batch_vectorization"]
     # Deterministic cost-model observable (not a wall-clock claim):
     # measured 0.8298; the suite gates the same >0.70 property.
     assert 0.70 < summary["rollout_flop_reduction_ratio"] < 1.0

@@ -530,6 +530,8 @@ def screen_choice_groups(
     warmup_iters: int = 2,
     alpha: float = 0.05,
     seed: int = 0,
+    candidates_by_group: Mapping[str, Sequence[ModelProto]] | None = None,
+    warm_start_priors: Any | None = None,
 ) -> Stage1ScreeningResult:
     """Screen each choice group in *ponnx_model* via Successive Halving.
 
@@ -550,8 +552,12 @@ def screen_choice_groups(
     if warmup_iters < 0:
         raise ValueError(f"warmup_iters must be >= 0, got {warmup_iters}")
 
-    candidates_by_group = extract_choice_group_candidates(ponnx_model, base_weights)
-    if not candidates_by_group:
+    resolved_candidates = (
+        candidates_by_group
+        if candidates_by_group is not None
+        else extract_choice_group_candidates(ponnx_model, base_weights)
+    )
+    if not resolved_candidates:
         return Stage1ScreeningResult(
             winner_choices={},
             rankings={},
@@ -564,9 +570,15 @@ def screen_choice_groups(
     early_stopped: dict[str, dict[int, int]] = {}
     rounds_run: dict[str, int] = {}
 
-    for group_id, cand_models in candidates_by_group.items():
+    for group_id, cand_models in resolved_candidates.items():
         num_cands = len(cand_models)
         active = list(range(num_cands))
+        if warm_start_priors is not None:
+            prior_order = getattr(warm_start_priors, "rankings", {}).get(group_id)
+            if prior_order:
+                valid_prior = [idx for idx in prior_order if 0 <= idx < num_cands]
+                seen_prior = set(valid_prior)
+                active = valid_prior + [idx for idx in active if idx not in seen_prior]
         stats_map: dict[int, LatencyStats] = {}
         round_reached: dict[int, int] = {i: 0 for i in range(num_cands)}
         stopped_at: dict[int, int] = {}
@@ -639,7 +651,7 @@ def screen_choice_groups(
 
     winner_means = {
         group_id: candidate_stats[group_id][winner_choices[group_id]].mean_ms
-        for group_id in candidates_by_group
+        for group_id in resolved_candidates
     }
     total_mean = sum(winner_means.values())
     if total_mean > 0.0:
@@ -648,9 +660,9 @@ def screen_choice_groups(
             for group_id, mean_ms in winner_means.items()
         }
     else:
-        equal_share = 1.0 / len(candidates_by_group)
+        equal_share = 1.0 / len(resolved_candidates)
         relative_latency_shares = {
-            group_id: equal_share for group_id in candidates_by_group
+            group_id: equal_share for group_id in resolved_candidates
         }
 
     return Stage1ScreeningResult(

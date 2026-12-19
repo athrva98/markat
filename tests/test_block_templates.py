@@ -264,7 +264,7 @@ def _run_pass(
     stats = HierarchicalStats()
     events = run_hierarchical_egraph_simplification(
         gm,
-        config=config or AlgebraicConfig(),
+        config=config or AlgebraicConfig(unified_egraph_mode=False),
         hardware=HardwareProfile(),
         example_inputs=batches[0] if batches else None,
         verification_batches=list(batches) or None,
@@ -1108,7 +1108,7 @@ def test_boundary_output_identity_is_structural() -> None:
     stats = HierarchicalStats()
     run_hierarchical_egraph_simplification(
         graph,
-        config=AlgebraicConfig(),
+        config=AlgebraicConfig(unified_egraph_mode=False),
         hardware=HardwareProfile(),
         example_inputs=(sample,),
         verification_batches=None,
@@ -1133,7 +1133,7 @@ def test_default_verification_uses_the_example_inputs(
     monkeypatch.setattr(block_templates, "_verify_outputs", _record)
     run_hierarchical_egraph_simplification(
         graph,
-        config=AlgebraicConfig(),
+        config=AlgebraicConfig(unified_egraph_mode=False),
         hardware=HardwareProfile(),
         example_inputs=(sample,),
         verification_batches=None,
@@ -1151,7 +1151,7 @@ def test_default_verification_uses_the_example_inputs(
         recorded.clear()
         run_hierarchical_egraph_simplification(
             bare,
-            config=AlgebraicConfig(),
+            config=AlgebraicConfig(unified_egraph_mode=False),
             hardware=HardwareProfile(),
             example_inputs=provided,
             verification_batches=None,
@@ -1511,7 +1511,9 @@ def test_configuration_flag_and_skip_rewrites_fall_back_to_whole_graph() -> None
     sample = torch.randn(2, 8)
     graph = _graph(_Stack(3))
     events, stats = _run_pass(
-        graph, (sample,), config=AlgebraicConfig(enable_block_templates=False)
+        graph,
+        (sample,),
+        config=AlgebraicConfig(enable_block_templates=False, unified_egraph_mode=False),
     )
     assert stats.templates == 0
     assert not any(
@@ -1580,7 +1582,7 @@ def test_restrict_nodes_saturates_only_the_selected_block() -> None:
     instances = discover_block_instances(graph)
     run_egraph_simplification(
         graph,
-        config=AlgebraicConfig(),
+        config=AlgebraicConfig(unified_egraph_mode=False),
         hardware=HardwareProfile(),
         example_inputs=(sample,),
         restrict_nodes=set(instances[0].nodes),
@@ -1597,7 +1599,7 @@ def test_resynthesize_flag_controls_linear_rebuilding() -> None:
     graph = _graph(_Stack(1))
     run_egraph_simplification(
         graph,
-        config=AlgebraicConfig(),
+        config=AlgebraicConfig(unified_egraph_mode=False),
         hardware=HardwareProfile(),
         example_inputs=(sample,),
         resynthesize=False,
@@ -1768,7 +1770,7 @@ def test_acceptance_template_saturation_stays_constant_as_blocks_scale() -> None
         stats = HierarchicalStats()
         events = run_hierarchical_egraph_simplification(
             graph,
-            config=AlgebraicConfig(),
+            config=AlgebraicConfig(unified_egraph_mode=False),
             hardware=HardwareProfile(),
             example_inputs=(sample,),
             verification_batches=[(sample,)],
@@ -1967,7 +1969,7 @@ def test_recipe_builder_rejects_unmapped_origins() -> None:
     ).args[0]
     run_egraph_simplification(
         sub_gm,
-        config=AlgebraicConfig(),
+        config=AlgebraicConfig(unified_egraph_mode=False),
         hardware=HardwareProfile(),
         resynthesize=False,
     )
@@ -2106,7 +2108,7 @@ def test_instantiate_rejects_unaligned_boundary_outputs() -> None:
         graph,
         instances[0],
         representative_view,
-        AlgebraicConfig(),
+        AlgebraicConfig(unified_egraph_mode=False),
         HardwareProfile(),
     )
     assert recipe is not None

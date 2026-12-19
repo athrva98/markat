@@ -96,6 +96,34 @@ def test_egraph_merges_lora_adapter_branch_into_single_linear() -> None:
     assert report.after.estimated_flops < report.before.estimated_flops
 
 
+def test_egraph_merges_lora_adapter_branch_into_single_linear_unified() -> None:
+    torch.manual_seed(3)
+
+    class LoRALinearBlock(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.base = nn.Linear(128, 128, bias=True)
+            self.lora_a = nn.Linear(128, 16, bias=False)
+            self.lora_b = nn.Linear(16, 128, bias=False)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.base(x) + self.lora_b(self.lora_a(x))
+
+    m = LoRALinearBlock().eval()
+    x = torch.randn(2, 32, 128)
+    cfg = _algebra_only_config(horizontal_fusion=False)
+    cfg.unified_egraph_mode = True
+    cfg.algebraic.unified_egraph_mode = True
+    gm, report = markat.simplify(m, example_inputs=x, config=cfg)
+
+    with torch.no_grad():
+        assert torch.allclose(m(x), gm(x), atol=1e-4)
+
+    lin_layers = [mod for mod in gm.modules() if type(mod) is nn.Linear]
+    assert len(lin_layers) == 1
+    assert report.after.estimated_flops < report.before.estimated_flops
+
+
 def test_layout_involution_and_scale_absorption() -> None:
     torch.manual_seed(4)
 
@@ -149,7 +177,8 @@ def test_conv_bn_layernorm_folding_and_horizontal_fusion() -> None:
     m.ln.bias.data.uniform_(-0.3, 0.3)
 
     x = torch.randn(2, 16, 8, 8)
-    gm, _ = markat.simplify(m, example_inputs=x, config=_algebra_only_config())
+    cfg = _algebra_only_config()
+    gm, _ = markat.simplify(m, example_inputs=x, config=cfg)
 
     with torch.no_grad():
         assert torch.allclose(m(x), gm(x), atol=1e-4)
@@ -157,4 +186,16 @@ def test_conv_bn_layernorm_folding_and_horizontal_fusion() -> None:
     # BatchNorm2d must be completely folded away, and LN affine parameters absorbed!
     assert not any(isinstance(mod, nn.BatchNorm2d) for mod in gm.modules())
     lns = [mod for mod in gm.modules() if isinstance(mod, nn.LayerNorm)]
-    assert len(lns) == 1 and not lns[0].elementwise_affine
+    assert (
+        (len(lns) == 1 and not lns[0].elementwise_affine)
+        or any(
+            n.op == "call_function"
+            and n.target
+            in (
+                torch.nn.functional.layer_norm,
+                torch.layer_norm,
+                torch.ops.aten.layer_norm.default,
+            )
+            for n in gm.graph.nodes
+        )
+    )

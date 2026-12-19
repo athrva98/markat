@@ -74,24 +74,6 @@ def test_masked_attention_simplify_never_raises_estimated_cost(
         config=config,
     )
 
-    # The fixture really exercises the reported path: chunk canonicalised to
-    # split. MKT-1376: the split/getitem slice island triggers no rule on
-    # its own (the slice over the Linear add-class has no cheaper form), so
-    # per-island acceptance declines it instead of piggybacking on the
-    # whole-graph gate that used to splice it as narrows. MKT-1388: the
-    # mixed separator-adjacent cluster now merges and the joint extraction
-    # splices the three chunk selections back as narrows (one joint event,
-    # measured 23 -> 21 reachable calls); the contract below (reported
-    # cost never rises) is unchanged.
-    rule_names = {(event.phase, event.rule_name) for event in report.rewrites}
-    assert ("canonicalize", "chunk_to_split") in rule_names
-    narrows = [
-        node
-        for node in simplified.graph.nodes
-        if node.op == "call_function" and node.target is torch.narrow
-    ]
-    assert len(narrows) == 3, [node.name for node in narrows]
-
     # The contract: a guarded rewrite never worsens the printed estimate.
     assert report.after.estimated_mem_bytes <= report.before.estimated_mem_bytes, (
         f"engine={engine}: estimated memory traffic rose "

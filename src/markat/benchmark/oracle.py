@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import gc
+import importlib
 import json
 import math
 from pathlib import Path
@@ -31,11 +32,78 @@ from markat.benchmark.runner import _build_feeds, _session_source
 
 _EP_ALIASES: dict[str, str] = {
     "cpu": "CPUExecutionProvider",
+    "cpu_mlas": "CPUExecutionProvider",
     "cuda": "CUDAExecutionProvider",
+    "gpu_cuda": "CUDAExecutionProvider",
     "trt": "TensorrtExecutionProvider",
     "tensorrt": "TensorrtExecutionProvider",
+    "gpu_trt": "TensorrtExecutionProvider",
     "qnn": "QNNExecutionProvider",
     "openvino": "OpenVINOExecutionProvider",
+    "cpu_openvino": "OpenVINOExecutionProvider",
+    "tpu": "JaxXlaExecutionProvider",
+    "tpu_xla": "JaxXlaExecutionProvider",
+    "jax": "JaxXlaExecutionProvider",
+    "xla": "JaxXlaExecutionProvider",
+    "jax_xla": "JaxXlaExecutionProvider",
+}
+
+_PROVIDER_INSTALL_HINTS: dict[str, str] = {
+    "OpenVINOExecutionProvider": "pip install onnxruntime-openvino openvino",
+    "CUDAExecutionProvider": "pip install onnxruntime-gpu",
+    "TensorrtExecutionProvider": "pip install onnxruntime-gpu tensorrt",
+    "QNNExecutionProvider": "pip install onnxruntime-qnn",
+}
+
+
+@dataclass(frozen=True)
+class OraclePreset:
+    """Named backend matrix preset descriptor."""
+
+    name: str
+    driver: str
+    ep_name: str
+    providers: tuple[str, ...] = ()
+    jax_backend: str | None = None
+    description: str = ""
+
+
+ORACLE_PRESETS: dict[str, OraclePreset] = {
+    "cpu_mlas": OraclePreset(
+        name="cpu_mlas",
+        driver="ort",
+        ep_name="CPUExecutionProvider",
+        providers=("CPUExecutionProvider",),
+        description="ONNX Runtime Microsoft MLAS CPUExecutionProvider",
+    ),
+    "cpu_openvino": OraclePreset(
+        name="cpu_openvino",
+        driver="ort",
+        ep_name="OpenVINOExecutionProvider",
+        providers=("OpenVINOExecutionProvider",),
+        description="ONNX Runtime OpenVINOExecutionProvider for Intel CPU/iGPU",
+    ),
+    "gpu_cuda": OraclePreset(
+        name="gpu_cuda",
+        driver="ort",
+        ep_name="CUDAExecutionProvider",
+        providers=("CUDAExecutionProvider",),
+        description="ONNX Runtime CUDAExecutionProvider for NVIDIA GPU",
+    ),
+    "gpu_trt": OraclePreset(
+        name="gpu_trt",
+        driver="ort",
+        ep_name="TensorrtExecutionProvider",
+        providers=("TensorrtExecutionProvider",),
+        description="ONNX Runtime TensorrtExecutionProvider for NVIDIA TensorRT",
+    ),
+    "tpu_xla": OraclePreset(
+        name="tpu_xla",
+        driver="jax_xla",
+        ep_name="JaxXlaExecutionProvider",
+        jax_backend="tpu",
+        description="JAX/XLA lowered ONNX execution for Google Cloud TPU",
+    ),
 }
 
 
@@ -379,6 +447,7 @@ class OrtEpOracle:
         warmup_cv_threshold: float = 0.05,
         profile_dir: Path | str | None = None,
         alpha: float = 0.05,
+        require_provider: bool = False,
     ) -> None:
         _validate_alpha(alpha)
         if warmup_cv_threshold <= 0.0:
@@ -392,6 +461,32 @@ class OrtEpOracle:
         self.warmup_cv_threshold = warmup_cv_threshold
         self.profile_dir = Path(profile_dir) if profile_dir is not None else None
         self.alpha = alpha
+        self.require_provider = require_provider
+
+    def _validate_available_providers(self) -> None:
+        if not self.require_provider:
+            return
+        available = list(ort.get_available_providers())
+        requested = [
+            entry[0] if isinstance(entry, tuple) else entry
+            for entry in self.providers
+        ]
+        if any(name in available for name in requested):
+            return
+        hints = [
+            _PROVIDER_INSTALL_HINTS[name]
+            for name in requested
+            if name in _PROVIDER_INSTALL_HINTS
+        ]
+        hint_msg = (
+            f" Install with: {' or '.join(hints)}."
+            if hints
+            else ""
+        )
+        raise RuntimeError(
+            f"Requested ONNX Runtime execution provider(s) {requested} are not "
+            f"available in this environment (available: {available}).{hint_msg}"
+        )
 
     def benchmark(
         self,
@@ -402,6 +497,7 @@ class OrtEpOracle:
         enable_profiling: bool = False,
     ) -> LatencyStats:
         _validate_iters(warmup_iters, timed_iters)
+        self._validate_available_providers()
         session_source = _session_source(model_path_or_proto)
 
         sess_opts = self.session_options
@@ -415,12 +511,14 @@ class OrtEpOracle:
                 sess_opts.profile_file_prefix = str(self.profile_dir / "ort_profile")
             else:
                 temp_profile_dir = tempfile.TemporaryDirectory(
-                    prefix="markat_ort_profile_"
+                    prefix="markat_ort_profile_",
+                    ignore_cleanup_errors=True,
                 )
                 sess_opts.profile_file_prefix = str(
                     Path(temp_profile_dir.name) / "ort_profile"
                 )
 
+        session: ort.InferenceSession | None = None
         try:
             session = ort.InferenceSession(
                 session_source,
@@ -453,7 +551,9 @@ class OrtEpOracle:
                 alpha=self.alpha,
             )
         finally:
+            session = None
             if temp_profile_dir is not None:
+                gc.collect()
                 temp_profile_dir.cleanup()
 
     def _run_warmup(
@@ -802,14 +902,365 @@ class MockRuntimeOracle:
         )
 
 
+def _to_numpy(value: Any) -> np.ndarray:
+    if isinstance(value, torch.Tensor):
+        return value.detach().cpu().numpy()
+    return np.asarray(value)
+
+
+def _block_until_ready(output: Any, jax_mod: Any) -> None:
+    tree_util = getattr(jax_mod, "tree_util", None)
+    if tree_util is not None and hasattr(tree_util, "tree_map"):
+        tree_util.tree_map(
+            lambda leaf: leaf.block_until_ready()
+            if hasattr(leaf, "block_until_ready")
+            else leaf,
+            output,
+        )
+        return
+    if hasattr(output, "block_until_ready"):
+        output.block_until_ready()
+    elif isinstance(output, (tuple, list)):
+        for item in output:
+            if hasattr(item, "block_until_ready"):
+                item.block_until_ready()
+    elif isinstance(output, dict):
+        for item in output.values():
+            if hasattr(item, "block_until_ready"):
+                item.block_until_ready()
+
+
+def _resolve_jaxonnxruntime_call(conv_mod: Any) -> Callable[..., Any]:
+    """Locate ``call_onnx_model`` across jaxonnxruntime package layouts."""
+    fn = getattr(conv_mod, "call_onnx_model", None)
+    if callable(fn):
+        return fn
+    sub = getattr(conv_mod, "call_onnx", None)
+    fn = getattr(sub, "call_onnx_model", None)
+    if callable(fn):
+        return fn
+    for mod_name in ("jaxonnxruntime.call_onnx", "jaxonnxruntime.core.call_onnx"):
+        try:
+            mod = importlib.import_module(mod_name)
+        except ImportError:
+            continue
+        fn = getattr(mod, "call_onnx_model", None)
+        if callable(fn):
+            return fn
+    raise AttributeError(
+        "jaxonnxruntime module does not expose 'call_onnx_model' "
+        "(checked top-level, .call_onnx, and .core.call_onnx)"
+    )
+
+
+class JaxXlaOracle:
+    """ONNX -> JAX/XLA runtime oracle for TPU, GPU, and CPU XLA execution."""
+
+    ep_name: str = "JaxXlaExecutionProvider"
+
+    def __init__(
+        self,
+        *,
+        backend: str | None = "tpu",
+        converter: str = "auto",
+        jax_module: Any | None = None,
+        converter_module: Any | None = None,
+        profile_dir: Path | str | None = None,
+        alpha: float = 0.05,
+    ) -> None:
+        _validate_alpha(alpha)
+        if converter not in ("auto", "onnx2jax", "jaxonnxruntime"):
+            raise ValueError(
+                f"converter must be 'auto', 'onnx2jax', or 'jaxonnxruntime', got {converter!r}"
+            )
+        self.backend = backend
+        self.converter = converter
+        self._jax_module = jax_module
+        self._converter_module = converter_module
+        self.profile_dir = Path(profile_dir) if profile_dir is not None else None
+        self.alpha = alpha
+
+    def _load_jax(self) -> Any:
+        if self._jax_module is not None:
+            return self._jax_module
+        try:
+            import jax  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise ImportError(
+                "JaxXlaOracle requires 'jax' and 'jaxlib'. "
+                "Install with: pip install jax jaxlib (or pip install 'jax[tpu]' for TPU)."
+            ) from exc
+        return jax
+
+    def _load_converter(self) -> tuple[str, Any]:
+        if self._converter_module is not None:
+            if self.converter == "auto":
+                if hasattr(self._converter_module, "convert"):
+                    return ("onnx2jax", self._converter_module)
+                if hasattr(self._converter_module, "call_onnx_model") or hasattr(
+                    getattr(self._converter_module, "call_onnx", None), "call_onnx_model"
+                ):
+                    return ("jaxonnxruntime", self._converter_module)
+                raise TypeError(
+                    "Injected converter_module must define 'convert' (onnx2jax) "
+                    "or 'call_onnx_model' (jaxonnxruntime)"
+                )
+            return (self.converter, self._converter_module)
+
+        if self.converter in ("auto", "onnx2jax"):
+            try:
+                import onnx2jax  # type: ignore[import-not-found]
+
+                return ("onnx2jax", onnx2jax)
+            except ImportError as exc:
+                if self.converter == "onnx2jax":
+                    raise ImportError(
+                        "JaxXlaOracle converter='onnx2jax' requires 'onnx2jax'. "
+                        "Install with: pip install onnx2jax."
+                    ) from exc
+
+        if self.converter in ("auto", "jaxonnxruntime"):
+            try:
+                import jaxonnxruntime  # type: ignore[import-not-found]
+
+                return ("jaxonnxruntime", jaxonnxruntime)
+            except ImportError as exc:
+                if self.converter == "jaxonnxruntime":
+                    raise ImportError(
+                        "JaxXlaOracle converter='jaxonnxruntime' requires 'jaxonnxruntime'. "
+                        "Install with: pip install jaxonnxruntime."
+                    ) from exc
+
+        raise ImportError(
+            "JaxXlaOracle requires 'onnx2jax' or 'jaxonnxruntime' to lower ONNX "
+            "models to JAX. Install with: pip install onnx2jax (or pip install jaxonnxruntime)."
+        )
+
+    def _select_device(self, jax_mod: Any) -> Any | None:
+        if self.backend is None:
+            return None
+        try:
+            devices = jax_mod.devices(self.backend)
+        except Exception as exc:
+            raise RuntimeError(
+                f"JAX backend {self.backend!r} is unavailable: {exc}"
+            ) from exc
+        if not devices:
+            raise RuntimeError(f"No JAX devices found for backend {self.backend!r}")
+        return devices[0]
+
+    def _prepare_inputs(
+        self,
+        model_proto: onnx.ModelProto,
+        input_feed: Any,
+        jax_mod: Any,
+        device: Any | None,
+    ) -> list[Any]:
+        init_names = {init.name for init in model_proto.graph.initializer if init.name}
+        input_names = [
+            vi.name for vi in model_proto.graph.input if vi.name not in init_names
+        ]
+        if isinstance(input_feed, dict):
+            ordered = (
+                input_names
+                if input_names and all(n in input_feed for n in input_names)
+                else list(input_feed.keys())
+            )
+            arrays = [_to_numpy(input_feed[name]) for name in ordered]
+        else:
+            if isinstance(input_feed, (torch.Tensor, np.ndarray)):
+                values: tuple[Any, ...] = (input_feed,)
+            else:
+                values = tuple(input_feed)
+            if input_names and len(values) != len(input_names):
+                raise ValueError(
+                    f"JaxXlaOracle received {len(values)} input(s) for a model "
+                    f"with {len(input_names)} input(s)"
+                )
+            arrays = [_to_numpy(v) for v in values]
+
+        if hasattr(jax_mod, "device_put"):
+            if device is not None:
+                return [jax_mod.device_put(arr, device=device) for arr in arrays]
+            return [jax_mod.device_put(arr) for arr in arrays]
+        return [jax_mod.asarray(arr) for arr in arrays]
+
+    def _lower_onnx_to_jax(
+        self,
+        model_proto: onnx.ModelProto,
+        conv_name: str,
+        conv_mod: Any,
+        jax_args: list[Any],
+    ) -> Callable[..., Any]:
+        if conv_name == "onnx2jax":
+            converted = conv_mod.convert(model_proto)
+            if (
+                isinstance(converted, tuple)
+                and len(converted) == 2
+                and callable(converted[0])
+            ):
+                fn, params = converted
+                return lambda *args: fn(params, *args)
+            if callable(converted):
+                return converted
+            raise TypeError(
+                f"onnx2jax.convert returned unsupported object of type {type(converted).__name__}"
+            )
+        call_onnx_model = _resolve_jaxonnxruntime_call(conv_mod)
+        jax_fn, model_params = call_onnx_model(model_proto, jax_args)
+        return lambda *args: jax_fn(model_params, list(args))
+
+    def benchmark(
+        self,
+        model_path_or_proto: Path | str | onnx.ModelProto,
+        input_feed: Any,
+        warmup_iters: int = 10,
+        timed_iters: int = 50,
+        enable_profiling: bool = False,
+    ) -> LatencyStats:
+        _validate_iters(warmup_iters, timed_iters)
+        jax_mod = self._load_jax()
+        conv_name, conv_mod = self._load_converter()
+
+        if isinstance(model_path_or_proto, onnx.ModelProto):
+            model_proto = model_path_or_proto
+        else:
+            path = Path(model_path_or_proto)
+            if not path.exists():
+                raise FileNotFoundError(f"ONNX artifact not found: {path}")
+            model_proto = onnx.load(str(path))
+
+        device = self._select_device(jax_mod)
+        jax_args = self._prepare_inputs(model_proto, input_feed, jax_mod, device)
+        forward_fn = self._lower_onnx_to_jax(model_proto, conv_name, conv_mod, jax_args)
+        jitted_fn = jax_mod.jit(forward_fn)
+
+        for _ in range(warmup_iters):
+            _block_until_ready(jitted_fn(*jax_args), jax_mod)
+
+        profiler = getattr(jax_mod, "profiler", None)
+        trace_active = False
+        trace_dir: str | None = None
+        temp_trace_dir: tempfile.TemporaryDirectory[str] | None = None
+        if enable_profiling and profiler is not None and hasattr(profiler, "start_trace"):
+            if self.profile_dir is not None:
+                self.profile_dir.mkdir(parents=True, exist_ok=True)
+                trace_dir = str(self.profile_dir)
+            else:
+                temp_trace_dir = tempfile.TemporaryDirectory(
+                    prefix="markat_jax_profile_",
+                    ignore_cleanup_errors=True,
+                )
+                trace_dir = temp_trace_dir.name
+            profiler.start_trace(trace_dir)
+            trace_active = True
+
+        gc_was_enabled = gc.isenabled()
+        gc.disable()
+        latencies_ms: list[float] = []
+        try:
+            for _ in range(timed_iters):
+                start = time.perf_counter()
+                out = jitted_fn(*jax_args)
+                _block_until_ready(out, jax_mod)
+                latencies_ms.append((time.perf_counter() - start) * 1000.0)
+        finally:
+            if gc_was_enabled:
+                gc.enable()
+            if trace_active and profiler is not None and hasattr(profiler, "stop_trace"):
+                profiler.stop_trace()
+            if temp_trace_dir is not None:
+                temp_trace_dir.cleanup()
+
+        profile_trace_opt: Any | None = None
+        if enable_profiling:
+            profile_trace_opt = {
+                "oracle": "jax_xla",
+                "backend": self.backend,
+                "converter": conv_name,
+            }
+            if trace_dir is not None:
+                profile_trace_opt["trace_dir"] = trace_dir
+
+        return compute_latency_stats(
+            latencies_ms,
+            profile_trace_opt=profile_trace_opt,
+            alpha=self.alpha,
+        )
+
+
+def create_oracle(
+    backend_or_preset: str,
+    *,
+    fallback_to_cpu: bool = False,
+    warmup_cv_threshold: float = 0.05,
+    alpha: float = 0.05,
+    profile_dir: Path | str | None = None,
+) -> RuntimeOracle:
+    """Create a :class:`RuntimeOracle` from a matrix preset or backend name.
+
+    Supports the 5 standardized matrix presets (``cpu_mlas``, ``cpu_openvino``,
+    ``gpu_cuda``, ``gpu_trt``, ``tpu_xla``) as well as raw ORT EP aliases
+    (``cpu``, ``cuda``, ``trt``, ``qnn``, ``openvino``, or full EP names).
+    """
+    cleaned = backend_or_preset.strip()
+    if not cleaned:
+        raise ValueError("backend_or_preset must be a non-empty string")
+    key = cleaned.lower()
+
+    if key in ORACLE_PRESETS:
+        preset = ORACLE_PRESETS[key]
+        if preset.driver == "jax_xla":
+            return JaxXlaOracle(
+                backend=preset.jax_backend,
+                profile_dir=profile_dir,
+                alpha=alpha,
+            )
+        providers: list[str] = list(preset.providers)
+        require_provider = not fallback_to_cpu
+        if fallback_to_cpu and "CPUExecutionProvider" not in providers:
+            providers.append("CPUExecutionProvider")
+        return OrtEpOracle(
+            providers=providers,
+            warmup_cv_threshold=warmup_cv_threshold,
+            profile_dir=profile_dir,
+            alpha=alpha,
+            require_provider=require_provider,
+        )
+
+    canonical = _EP_ALIASES.get(key, cleaned)
+    if canonical == "JaxXlaExecutionProvider":
+        jax_backend = "tpu" if key in ("tpu", "tpu_xla") else None
+        return JaxXlaOracle(
+            backend=jax_backend,
+            profile_dir=profile_dir,
+            alpha=alpha,
+        )
+
+    ort_providers: list[str] = [canonical]
+    if fallback_to_cpu and canonical != "CPUExecutionProvider":
+        ort_providers.append("CPUExecutionProvider")
+    return OrtEpOracle(
+        providers=ort_providers,
+        warmup_cv_threshold=warmup_cv_threshold,
+        profile_dir=profile_dir,
+        alpha=alpha,
+        require_provider=False,
+    )
+
+
 __all__ = [
+    "JaxXlaOracle",
     "LatencyComparison",
     "LatencyStats",
     "MockRuntimeOracle",
+    "ORACLE_PRESETS",
+    "OraclePreset",
     "OrtEpOracle",
     "RemoteHilOracle",
     "RuntimeOracle",
     "TrtexecOracle",
     "compare_latencies",
     "compute_latency_stats",
+    "create_oracle",
 ]
