@@ -8,13 +8,14 @@ from __future__ import annotations
 import copy
 import time
 from typing import Any, Sequence
+import warnings
 
 import torch
 import torch.fx as fx
 import torch.nn as nn
 
 from markat.calibration.profiler import CalibrationProfiler, _output_reference_tensor
-from markat.config import SimplificationConfig
+from markat.config import _LEGACY_MODE_DEPRECATION_MSG, SimplificationConfig
 from markat.cost_model import RooflineCostModel
 from markat.diagnostics.provenance import (
     ALLOCATOR_META,
@@ -260,10 +261,11 @@ class MarkatSimplifier:
                 sub_gm,
                 enable_cse=self.config.algebraic.enable_cse,
                 skip_rewrites=skip_rewrites,
+                _warn=False,
             )
         )
         events.extend(
-            eliminate_aten_scalar_identities(sub_gm, skip_rewrites=skip_rewrites)
+            eliminate_aten_scalar_identities(sub_gm, skip_rewrites=skip_rewrites, _warn=False)
         )
         if self.config.algebraic.enable_constant_folding:
             # MKT-1358: regions have no shared index lifecycle (the caller
@@ -276,7 +278,7 @@ class MarkatSimplifier:
                     fold_constants(sub_gm, skip_rewrites=skip_rewrites, seed_env=seed_env)
                 )
         if self.config.algebraic.enable_affine_folding:
-            events.extend(fold_affine_norms(sub_gm, skip_rewrites=skip_rewrites))
+            events.extend(fold_affine_norms(sub_gm, skip_rewrites=skip_rewrites, _warn=False))
         record_rewrites_from_events(sub_gm, events)
         if events:
             sub_gm.recompile()
@@ -365,6 +367,15 @@ class MarkatSimplifier:
             and self.config.algebraic.enabled
             and self.config.algebraic.enable_egraph
         )
+        if not unified_mode and (
+            (self.config.algebraic.enabled and self.config.algebraic.enable_egraph)
+            or not self.config.algebraic.unified_egraph_mode
+        ):
+            warnings.warn(
+                _LEGACY_MODE_DEPRECATION_MSG,
+                DeprecationWarning,
+                stacklevel=2,
+            )
 
         # 1. Frontend ingestion & baseline telemetry
         frontend_timer = _phase_timer_start(
@@ -568,9 +579,12 @@ class MarkatSimplifier:
                 gm,
                 enable_cse=self.config.algebraic.enable_cse,
                 skip_rewrites=skip_rewrites,
+                _warn=False,
             )
             _scan("algebraic", gm)
-            scalar_events = eliminate_aten_scalar_identities(gm, skip_rewrites=skip_rewrites)
+            scalar_events = eliminate_aten_scalar_identities(
+                gm, skip_rewrites=skip_rewrites, _warn=False
+            )
             _record("algebraic", [*id_events, *scalar_events])
             if id_events or scalar_events:
                 _invalidate_op_index()
@@ -633,6 +647,7 @@ class MarkatSimplifier:
                         protected_module_patterns=tuple(
                             self.config.quantization.protected_module_patterns
                         ),
+                        _warn=False,
                     ),
                     *fuse_horizontal_convs(
                         gm,
@@ -640,6 +655,7 @@ class MarkatSimplifier:
                         protected_module_patterns=tuple(
                             self.config.quantization.protected_module_patterns
                         ),
+                        _warn=False,
                     ),
                 ]
                 _record("algebraic", hf_events)
@@ -674,11 +690,12 @@ class MarkatSimplifier:
                     gm,
                     enable_cse=self.config.algebraic.enable_cse,
                     skip_rewrites=skip_rewrites,
+                    _warn=False,
                 )
             )
             _scan("algebraic", gm)
             algebraic_batches.append(
-                eliminate_aten_scalar_identities(gm, skip_rewrites=skip_rewrites)
+                eliminate_aten_scalar_identities(gm, skip_rewrites=skip_rewrites, _warn=False)
             )
             if self.config.algebraic.enable_constant_folding:
                 # MKT-1358: the region transform, CSE, and scalar-identity
@@ -710,6 +727,7 @@ class MarkatSimplifier:
                         protected_module_patterns=tuple(
                             self.config.quantization.protected_module_patterns
                         ),
+                        _warn=False,
                     )
                 )
             if any(bool(batch) for batch in algebraic_batches):
@@ -775,6 +793,7 @@ class MarkatSimplifier:
                         protected_module_patterns=tuple(
                             self.config.quantization.protected_module_patterns
                         ),
+                        _warn=False,
                     )
                 )
                 fusion_batches.append(
@@ -784,10 +803,11 @@ class MarkatSimplifier:
                         protected_module_patterns=tuple(
                             self.config.quantization.protected_module_patterns
                         ),
+                        _warn=False,
                     )
                 )
                 fusion_batches.append(
-                    vectorize_sinusoidal_pe(gm, skip_rewrites=skip_rewrites)
+                    vectorize_sinusoidal_pe(gm, skip_rewrites=skip_rewrites, _warn=False)
                 )
             _scan("algebraic", gm)
             fusion_batches.append(
@@ -797,6 +817,7 @@ class MarkatSimplifier:
                     protected_module_patterns=tuple(
                         self.config.quantization.protected_module_patterns
                     ),
+                    _warn=False,
                 )
             )
             _scan("algebraic", gm)
@@ -805,6 +826,7 @@ class MarkatSimplifier:
                     gm,
                     enable_cse=self.config.algebraic.enable_cse,
                     skip_rewrites=skip_rewrites,
+                    _warn=False,
                 )
             )
             for phase_events in fusion_batches:
