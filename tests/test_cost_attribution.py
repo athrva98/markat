@@ -316,7 +316,6 @@ def census_report() -> SimplificationReport:
         _CensusNet().eval(),
         example_inputs=(x,),
         calibration_data=[(x,)],
-        config=SimplificationConfig(unified_egraph_mode=False),
     )
     return report
 
@@ -326,7 +325,14 @@ def test_census_fixture_attribution_identities(census_report: SimplificationRepo
     # Census scale: a decomposed graph in the 500-2000 node band.
     assert 500 <= report.before.num_nodes <= 2000
 
-    for phase in ("frontend", "structural_attention", "algebraic", "quantization", "final_verification"):
+    assert "multistream" not in report.cost_attribution
+    assert "structural_attention" not in report.cost_attribution
+    frontend = report.cost_attribution["frontend"]
+    assert frontend.counters["scans_skipped_no_candidates"] == 1
+    assert frontend.counters["baseline_forwards"] == 1
+    assert frontend.wall_seconds is None
+
+    for phase in ("algebraic", "quantization", "final_verification"):
         record = report.cost_attribution[phase]
         assert record.nodes_scanned > 0, phase
         assert record.counters["pass_invocations"] >= 1, phase
@@ -385,7 +391,6 @@ def test_census_attribution_is_deterministic(census_report: SimplificationReport
         _CensusNet().eval(),
         example_inputs=(x,),
         calibration_data=[(x,)],
-        config=SimplificationConfig(unified_egraph_mode=False),
     )
     assert {
         phase: rec.to_dict() for phase, rec in again.cost_attribution.items()
@@ -393,82 +398,6 @@ def test_census_attribution_is_deterministic(census_report: SimplificationReport
     assert [ev.rule_name for ev in again.rewrites] == [
         ev.rule_name for ev in census_report.rewrites
     ]
-
-
-# MKT-1346 (profiling slice 2a) baseline, measured pre-fusion on this exact
-# _CensusNet fixture (822 nodes before simplification): structural_attention
-# scanned 5465 nodes over 8 pass invocations -- per-scan graph sizes
-# 822 (fold), 709 (MHA), 709 (SDPA), 709 (baddbmm), 709 (eager), 709 (RMSNorm),
-# 549 (RoPE slice-writes), 549 (diagnostics); the RoPE chunk-cat recognizer
-# additionally ran an uncounted finder sweep over the 549-node graph.
-_CENSUS_STRUCTURAL_BASELINE_NODES_SCANNED = 5465
-_CENSUS_STRUCTURAL_BASELINE_INVOCATIONS = 8
-
-
-def test_census_structural_attention_scans_are_fused(
-    census_report: SimplificationReport,
-) -> None:
-    record = census_report.cost_attribution["structural_attention"]
-    # Fused (MKT-1346): fold scan (822) + shared-candidate attention scan
-    # (709, MHA+SDPA+baddbmm from one snapshot) + shared-finder idiom scan
-    # (709, eager/RMSNorm/RoPE recognizers + diagnostics from one sweep).
-    # MKT-1354 op-index gating then skips the attention scan on this census
-    # graph (zero call_module nodes, no functional SDPA, no bmm-named call)
-    # while the idiom scan stays because softmax/rsqrt triggers are present:
-    # 2240 - 709 = 1531 over 2 invocations, one skip recorded.
-    # MKT-1358 gates the fold scan on constant-closure candidate presence:
-    # this graph is fold-rich (get_attr-seeded transposes), so the fold scan
-    # and its counters are unchanged -- 1531 over 2 invocations, one skip.
-    assert record.counters["pass_invocations"] == 2
-    assert record.nodes_scanned == 1531
-    assert record.counters["scans_skipped_no_candidates"] == 1
-    # Two structural index builds: the fold gate's fresh snapshot over the
-    # 822-node graph (canonicalize and multistream both ran and invalidated
-    # the frontend snapshot), then -- after the fold ran and invalidated
-    # again -- the post-fold 709-node snapshot shared by the attention and
-    # idiom gates (the idiom gate reuses it because the skipped attention
-    # scan mutated nothing).
-    assert record.counters["op_index_builds"] == 2
-    assert record.counters["op_index_nodes_scanned"] == 1531
-    # At least 40% below the pre-fusion baseline (5465 -> 1531 is -72%).
-    assert record.nodes_scanned <= int(0.6 * _CENSUS_STRUCTURAL_BASELINE_NODES_SCANNED)
-    assert _CENSUS_STRUCTURAL_BASELINE_INVOCATIONS == 8
-    # Identity: the same structural events as the pre-fusion baseline --
-    # one fold event and 32 RMSNorm rewrites, no declines, and no
-    # diagnostics (rewritten chains go silent, exactly as before).
-    assert record.rewrites_by_rule == {
-        "compile_time_const_eval": 1,
-        "decomposed_rmsnorm_to_fused_rms_norm": 32,
-        "eager_attention_to_sdpa": 16,
-    }
-    assert census_report.after.num_nodes == 387
-
-
-def test_census_entry_scans_index_gating_counters(
-    census_report: SimplificationReport,
-) -> None:
-    # MKT-1354 on the candidate-rich census graph: every entry scan whose
-    # trigger ops exist still runs and counts exactly as before (frontend
-    # canonicalize rewrites the 16 traced transpose methods; multistream
-    # sees repeated silu buckets), with each index build counted honestly
-    # in its own counter instead of ``nodes_scanned``.  Canonicalize ran,
-    # so its rewrites invalidated the frontend snapshot and the multistream
-    # gate rebuilt the index (second build) before running its scan.
-    frontend = census_report.cost_attribution["frontend"]
-    assert frontend.nodes_scanned == 822
-    assert frontend.counters["pass_invocations"] == 1
-    assert frontend.counters["op_index_builds"] == 1
-    assert frontend.counters["op_index_nodes_scanned"] == 822
-    assert frontend.counters.get("scans_skipped_no_candidates", 0) == 0
-    assert frontend.rewrites_by_rule == {"transpose_to_function": 16}
-
-    multistream = census_report.cost_attribution["multistream"]
-    assert multistream.nodes_scanned == 822
-    assert multistream.counters["pass_invocations"] == 1
-    assert multistream.counters["op_index_builds"] == 1
-    assert multistream.counters["op_index_nodes_scanned"] == 822
-    assert multistream.counters.get("scans_skipped_no_candidates", 0) == 0
-    assert multistream.rewrite_events == 0
 
 
 class _TinyPolicy(nn.Module):

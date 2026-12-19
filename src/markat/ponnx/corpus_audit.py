@@ -274,14 +274,6 @@ def _make_unified_config(config: SimplificationConfig) -> SimplificationConfig:
     )
 
 
-def _make_legacy_config(config: SimplificationConfig) -> SimplificationConfig:
-    return dataclasses.replace(
-        config,
-        unified_egraph_mode=False,
-        algebraic=dataclasses.replace(config.algebraic, unified_egraph_mode=False),
-    )
-
-
 def _build_onnx_input_feed(
     ponnx_model: ModelProto,
     inputs: tuple[torch.Tensor, ...],
@@ -419,7 +411,7 @@ def audit_model(
     min_cosine: float = 0.99,
     clamp_ir_version: int = 10,
 ) -> ModelAuditResult:
-    """Run one model through legacy vs unified simplify, .ponnx export, resolve, and ORT parity."""
+    """Run one model through unified simplify, .ponnx export, resolve, and ORT parity."""
     active_oracle: RuntimeOracle = (
         oracle
         if oracle is not None
@@ -430,34 +422,11 @@ def audit_model(
         )
     )
 
-    legacy_cfg = _make_legacy_config(spec.config)
     unified_cfg = _make_unified_config(spec.config)
 
     legacy_rules: dict[str, int] = {}
     legacy_rewrite_count = 0
     legacy_node_count = 0
-    try:
-        torch.manual_seed(spec.seed)
-        model_leg = spec.build().eval()
-        gm_leg, rep_leg = MarkatSimplifier(legacy_cfg).simplify(
-            model_leg,
-            example_inputs=spec.inputs,
-            dynamic_shapes=spec.dynamic_shapes,
-        )
-        legacy_rules = _rule_counts(rep_leg)
-        legacy_rewrite_count = len(rep_leg.rewrites)
-        legacy_node_count = len(gm_leg.graph.nodes)
-    except Exception as exc:
-        return ModelAuditResult(
-            name=spec.name,
-            family=spec.family,
-            config_kind=spec.config_kind,
-            passed=False,
-            stage_reached="legacy_simplify",
-            failure_category="simplify_failures",
-            error_type=type(exc).__name__,
-            error_message=str(exc),
-        )
 
     unified_rules: dict[str, int] = {}
     unified_rewrite_count = 0

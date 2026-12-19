@@ -14,8 +14,8 @@ if TYPE_CHECKING:
     from markat.backends.profiles import TargetBackendProfile
 
 _LEGACY_MODE_DEPRECATION_MSG = (
-    "unified_egraph_mode=False is deprecated and will be removed in a future release; "
-    "use the default unified_egraph_mode=True (.ponnx) pipeline."
+    "unified_egraph_mode=False is deprecated and has been removed; "
+    "using unified_egraph_mode=True (.ponnx) pipeline."
 )
 
 

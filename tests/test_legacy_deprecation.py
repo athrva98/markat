@@ -19,8 +19,6 @@ from markat.passes.fusion import (
     eliminate_identities_and_cse,
     fuse_horizontal_convs,
     fuse_horizontal_linears,
-    lower_4d_linear_to_conv1x1,
-    vectorize_sinusoidal_pe,
 )
 from markat.passes.identities import eliminate_aten_scalar_identities
 from markat.simplifier import MarkatSimplifier
@@ -48,6 +46,7 @@ def test_config_deprecation_warnings() -> None:
         alg = AlgebraicConfig(unified_egraph_mode=False)
     cfg = SimplificationConfig(algebraic=alg)
     assert cfg.unified_egraph_mode is False
+    assert alg.unified_egraph_mode is False
 
 
 def test_config_default_no_deprecation_warning() -> None:
@@ -71,12 +70,15 @@ def test_simplifier_legacy_mode_emits_deprecation_warning() -> None:
 
     model = _TinyLinear().eval()
     x = torch.randn(2, 4)
+    cfg.unified_egraph_mode = False
     simplifier = MarkatSimplifier(cfg)
     with pytest.warns(DeprecationWarning, match="unified_egraph_mode=False is deprecated"):
         gm, report = simplifier.simplify(model, (x,))
 
     assert gm is not None
     assert report is not None
+    assert "multistream" not in report.cost_attribution
+    assert "structural_attention" not in report.cost_attribution
 
 
 def test_simplifier_default_and_disabled_egraph_no_deprecation_warning() -> None:
@@ -106,8 +108,6 @@ def test_simplifier_default_and_disabled_egraph_no_deprecation_warning() -> None
         (fold_affine_norms, "fold_affine_norms"),
         (fuse_horizontal_linears, "fuse_horizontal_linears"),
         (fuse_horizontal_convs, "fuse_horizontal_convs"),
-        (lower_4d_linear_to_conv1x1, "lower_4d_linear_to_conv1x1"),
-        (vectorize_sinusoidal_pe, "vectorize_sinusoidal_pe"),
         (eliminate_identities_and_cse, "eliminate_identities_and_cse"),
         (eliminate_aten_scalar_identities, "eliminate_aten_scalar_identities"),
     ],

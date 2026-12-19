@@ -150,11 +150,6 @@ def test_unified_egraph_fires_detach_rmsnorm_and_horizontal_matmul() -> None:
     assert any("detach_elision" in r for r in rules)
     assert any("matmul_bias_horizontal_fuse" in r for r in rules)
 
-    # Legacy mode does not lift detach or run unified_ported_rule_names.
-    _, rep_leg = MarkatSimplifier(_legacy_cfg()).simplify(m, (x,))
-    leg_rules = [ev.rule_name for ev in rep_leg.rewrites if ev.phase == "algebraic_egraph"]
-    assert not any("detach_elision" in r for r in leg_rules)
-
     if hasattr(nn, "RMSNorm"):
         class _RmsLinear(nn.Module):
             def __init__(self) -> None:

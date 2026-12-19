@@ -2108,7 +2108,7 @@ def test_instantiate_rejects_unaligned_boundary_outputs() -> None:
         graph,
         instances[0],
         representative_view,
-        AlgebraicConfig(),
+        AlgebraicConfig(unified_egraph_mode=False),
         HardwareProfile(),
     )
     assert recipe is not None

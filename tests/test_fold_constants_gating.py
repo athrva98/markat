@@ -35,15 +35,12 @@ import torch.fx as fx
 import torch.nn as nn
 import torch.nn.functional as F
 
-from markat import simplify
 from markat.config import QuantizationConfig, SimplificationConfig
 from markat.simplifier import MarkatSimplifier
 from markat.ir.op_index import OpTypeIndex
 from markat.passes.folding import fold_constants, fold_constants_has_candidates
 
-_NO_QUANT = SimplificationConfig(
-    unified_egraph_mode=False, quantization=QuantizationConfig(enabled=False)
-)
+_NO_QUANT = SimplificationConfig(quantization=QuantizationConfig(enabled=False))
 
 
 def _index(graph: fx.Graph) -> OpTypeIndex:
@@ -261,54 +258,6 @@ def test_op_index_structure_snapshot_records_call_inputs() -> None:
     assert structure[3] == (relu, "call_function", torch.relu, (x,))
 
 
-class _NoFoldNet(nn.Module):
-    def __init__(self) -> None:
-        super().__init__()
-        self.net = nn.Sequential(nn.Linear(8, 8), nn.ReLU(), nn.Linear(8, 8))
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.net(x)
-
-
-def test_no_fold_fixture_skips_fold_scans_with_identical_output() -> None:
-    torch.manual_seed(7)
-    model = _NoFoldNet().eval()
-    x = torch.randn(2, 8)
-    with torch.no_grad():
-        expected = model(x)
-    gm, report = simplify(
-        model, example_inputs=(x,), calibration_data=[(x,)], config=_NO_QUANT
-    )
-    # Identity: no events at all, and the module chain is untouched.
-    assert report.rewrites == []
-    assert [str(node.target) for node in gm.graph.nodes if node.op == "call_module"] == [
-        "net.0",
-        "net.1",
-        "net.2",
-    ]
-    with torch.no_grad():
-        torch.testing.assert_close(gm(x), expected)
-
-    num_nodes = report.before.num_nodes
-    assert num_nodes == 5
-    structural = report.cost_attribution["structural_attention"]
-    # Only the attention scan runs (call_module candidates exist).  The fold
-    # scan is gated on the reused frontend snapshot (every input is
-    # placeholder-derived) and the idiom sweep on its post-attention rebuild.
-    assert structural.nodes_scanned == num_nodes
-    assert structural.counters["pass_invocations"] == 1
-    assert structural.counters["scans_skipped_no_candidates"] == 2
-    assert structural.counters["op_index_builds"] == 1
-    assert structural.counters["op_index_nodes_scanned"] == num_nodes
-
-    # The algebraic fold is gated on a fresh snapshot built at that point
-    # (the intervening algebraic passes invalidate any earlier one).
-    algebraic = report.cost_attribution["algebraic"]
-    assert algebraic.counters["scans_skipped_no_candidates"] == 1
-    assert algebraic.counters["op_index_builds"] == 1
-    assert algebraic.counters["op_index_nodes_scanned"] == num_nodes
-
-
 def _hand_literal_gm() -> fx.GraphModule:
     root = nn.Module()
     graph = fx.Graph()
@@ -318,29 +267,6 @@ def _hand_literal_gm() -> fx.GraphModule:
     return fx.GraphModule(root, graph)
 
 
-def test_literal_only_fold_still_folds_through_simplify() -> None:
-    torch.manual_seed(11)
-    x = torch.randn(2, 2)
-    gm, report = simplify(
-        _hand_literal_gm(), example_inputs=(x,), calibration_data=[(x,)], config=_NO_QUANT
-    )
-    # Identity on the fold-rich path: the one fold event the ungated folder
-    # emitted, the literal folded into the add, and the structural scan
-    # counted exactly as before (4 nodes, one invocation).
-    assert [ev.rule_name for ev in report.rewrites] == ["compile_time_const_eval"]
-    add_nodes = [n for n in gm.graph.nodes if n.op == "call_function"]
-    assert len(add_nodes) == 1
-    assert add_nodes[0].args[1] == 6
-    with torch.no_grad():
-        torch.testing.assert_close(gm(x), x + 6)
-    structural = report.cost_attribution["structural_attention"]
-    assert structural.nodes_scanned == 4
-    assert structural.counters["pass_invocations"] == 1
-    assert structural.counters["scans_skipped_no_candidates"] == 2
-    assert structural.counters["op_index_builds"] == 1
-    assert structural.counters["op_index_nodes_scanned"] == 3
-
-
 def _hand_factory_gm() -> fx.GraphModule:
     root = nn.Module()
     graph = fx.Graph()
@@ -348,87 +274,6 @@ def _hand_factory_gm() -> fx.GraphModule:
     full = graph.call_function(torch.full, ((2, 2), 1.0))
     graph.output(graph.call_function(operator.add, (x, full)))
     return fx.GraphModule(root, graph)
-
-
-def test_zero_input_factory_fold_still_folds_through_simplify() -> None:
-    torch.manual_seed(12)
-    x = torch.randn(2, 2)
-    gm, report = simplify(
-        _hand_factory_gm(), example_inputs=(x,), calibration_data=[(x,)], config=_NO_QUANT
-    )
-    assert [ev.rule_name for ev in report.rewrites] == ["compile_time_const_eval"]
-    assert any(
-        node.op == "get_attr" and str(node.target) == "_folded_const_0"
-        for node in gm.graph.nodes
-    )
-    with torch.no_grad():
-        torch.testing.assert_close(gm(x), x + 1.0)
-    structural = report.cost_attribution["structural_attention"]
-    assert structural.nodes_scanned == 4
-    assert structural.counters["pass_invocations"] == 1
-    assert structural.counters["scans_skipped_no_candidates"] == 2
-    assert structural.counters["op_index_builds"] == 1
-    assert structural.counters["op_index_nodes_scanned"] == 4
-
-
-class _MixedConstNet(nn.Module):
-    def __init__(self) -> None:
-        super().__init__()
-        self.w = nn.Parameter(torch.randn(8, 8))
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return F.linear(x, self.w.t()) + x * 2.0
-
-
-def test_mixed_graph_folds_only_the_constant_part() -> None:
-    torch.manual_seed(13)
-    model = _MixedConstNet().eval()
-    x = torch.randn(2, 8)
-    with torch.no_grad():
-        expected = model(x)
-    gm, report = simplify(
-        model, example_inputs=(x,), calibration_data=[(x,)], config=_NO_QUANT
-    )
-    assert "compile_time_const_eval" in [ev.rule_name for ev in report.rewrites]
-    # The constant transpose is gone; the placeholder-fed remainder stays.
-    assert not any(str(node.target) == "t" for node in gm.graph.nodes)
-    assert not any("transpose" in str(node.target) for node in gm.graph.nodes)
-    with torch.no_grad():
-        torch.testing.assert_close(gm(x), expected, rtol=1e-5, atol=1e-6)
-    structural = report.cost_attribution["structural_attention"]
-    # Fold-rich: the fold scan itself is counted exactly as before.  The
-    # gate reuses the still-valid frontend snapshot (canonicalize and
-    # multistream were both gated on this graph, so nothing invalidated
-    # it); the one structural build is the post-fold snapshot the
-    # attention/idiom gates share, over the 6-node folded graph.
-    assert structural.nodes_scanned == report.before.num_nodes
-    assert structural.counters["pass_invocations"] == 1
-    assert structural.counters["scans_skipped_no_candidates"] == 2
-    assert structural.counters["op_index_builds"] == 1
-    assert structural.counters["op_index_nodes_scanned"] == 6
-
-
-def test_algebraic_fold_gate_runs_when_structural_fold_never_ran() -> None:
-    # With structural specialization disabled the algebraic fold is the
-    # first (and only) fold: the gate must keep its scan, count its fresh
-    # build under "algebraic", and fold exactly as the ungated folder did.
-    config = SimplificationConfig(
-        unified_egraph_mode=False, quantization=QuantizationConfig(enabled=False)
-    )
-    config.structural.enabled = False
-    torch.manual_seed(14)
-    x = torch.randn(2, 2)
-    gm, report = simplify(
-        _hand_literal_gm(), example_inputs=(x,), calibration_data=[(x,)], config=config
-    )
-    assert [ev.rule_name for ev in report.rewrites] == ["compile_time_const_eval"]
-    with torch.no_grad():
-        torch.testing.assert_close(gm(x), x + 6)
-    assert "structural_attention" not in report.cost_attribution
-    algebraic = report.cost_attribution["algebraic"]
-    assert algebraic.counters.get("scans_skipped_no_candidates", 0) == 0
-    assert algebraic.counters["op_index_builds"] == 1
-    assert algebraic.counters["op_index_nodes_scanned"] == 4
 
 
 def test_region_fold_gate_keeps_literal_and_skips_placeholder_chains() -> None:
