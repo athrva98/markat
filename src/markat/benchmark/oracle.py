@@ -930,6 +930,108 @@ def _block_until_ready(output: Any, jax_mod: Any) -> None:
                 item.block_until_ready()
 
 
+def _lower_unsupported_ops_for_jaxort(model_proto: onnx.ModelProto) -> onnx.ModelProto:
+    """Lower ``LayerNormalization`` and ``Clip`` into XLA-native ONNX ops for ``jaxonnxruntime``.
+
+    ``jaxonnxruntime`` lacks ``LayerNormalization`` and calls JAX's removed
+    ``jnp.clip(..., a_max=...)`` keyword argument on ``Clip``. XLA fuses the
+    resulting ``ReduceMean``/``Sub``/``Mul``/``Add``/``Sqrt``/``Div`` and
+    ``Max``/``Min`` sequences back into single TPU kernels.
+    """
+    has_target = any(n.op_type in ("LayerNormalization", "Clip") for n in model_proto.graph.node)
+    if not has_target:
+        return model_proto
+
+    patched = onnx.ModelProto()
+    patched.CopyFrom(model_proto)
+    new_nodes: list[onnx.NodeProto] = []
+    eps_counter = 0
+
+    for node in patched.graph.node:
+        if node.op_type == "LayerNormalization" and len(node.input) >= 2 and node.output:
+            x_in = node.input[0]
+            scale_in = node.input[1]
+            bias_in = node.input[2] if len(node.input) >= 3 and node.input[2] else ""
+            out_name = node.output[0]
+            axis = -1
+            eps = 1e-5
+            for attr in node.attribute:
+                if attr.name == "axis":
+                    axis = int(attr.i)
+                elif attr.name == "epsilon":
+                    eps = float(attr.f)
+            prefix = f"{node.name or f'ln_{eps_counter}'}_decomp"
+            eps_name = f"{prefix}_eps"
+            eps_counter += 1
+            patched.graph.initializer.append(
+                onnx.numpy_helper.from_array(np.array(eps, dtype=np.float32), name=eps_name)
+            )
+            mean_out = f"{prefix}_mean"
+            diff_out = f"{prefix}_diff"
+            sq_out = f"{prefix}_sq"
+            var_out = f"{prefix}_var"
+            var_eps_out = f"{prefix}_var_eps"
+            std_out = f"{prefix}_std"
+            norm_out = f"{prefix}_norm"
+            scaled_out = f"{prefix}_scaled" if bias_in else out_name
+            axes_name = f"{prefix}_axes"
+            patched.graph.initializer.append(
+                onnx.numpy_helper.from_array(np.array([axis], dtype=np.int64), name=axes_name)
+            )
+            new_nodes.append(
+                onnx.helper.make_node("ReduceMean", [x_in, axes_name], [mean_out], name=f"{prefix}_mean_n", keepdims=1)
+            )
+            new_nodes.append(
+                onnx.helper.make_node("Sub", [x_in, mean_out], [diff_out], name=f"{prefix}_sub_n")
+            )
+            new_nodes.append(
+                onnx.helper.make_node("Mul", [diff_out, diff_out], [sq_out], name=f"{prefix}_sq_n")
+            )
+            new_nodes.append(
+                onnx.helper.make_node("ReduceMean", [sq_out, axes_name], [var_out], name=f"{prefix}_var_n", keepdims=1)
+            )
+            new_nodes.append(
+                onnx.helper.make_node("Add", [var_out, eps_name], [var_eps_out], name=f"{prefix}_add_eps_n")
+            )
+            new_nodes.append(
+                onnx.helper.make_node("Sqrt", [var_eps_out], [std_out], name=f"{prefix}_sqrt_n")
+            )
+            new_nodes.append(
+                onnx.helper.make_node("Div", [diff_out, std_out], [norm_out], name=f"{prefix}_div_n")
+            )
+            new_nodes.append(
+                onnx.helper.make_node("Mul", [norm_out, scale_in], [scaled_out], name=f"{prefix}_mul_g_n")
+            )
+            if bias_in:
+                new_nodes.append(
+                    onnx.helper.make_node("Add", [scaled_out, bias_in], [out_name], name=f"{prefix}_add_b_n")
+                )
+        elif node.op_type == "Clip" and node.input and node.output:
+            x_in = node.input[0]
+            min_in = node.input[1] if len(node.input) >= 2 and node.input[1] else ""
+            max_in = node.input[2] if len(node.input) >= 3 and node.input[2] else ""
+            out_name = node.output[0]
+            prefix = f"{node.name or f'clip_{eps_counter}'}_decomp"
+            eps_counter += 1
+            cur = x_in
+            if min_in and max_in:
+                mid = f"{prefix}_lo"
+                new_nodes.append(onnx.helper.make_node("Max", [cur, min_in], [mid], name=f"{prefix}_max_n"))
+                new_nodes.append(onnx.helper.make_node("Min", [mid, max_in], [out_name], name=f"{prefix}_min_n"))
+            elif min_in:
+                new_nodes.append(onnx.helper.make_node("Max", [cur, min_in], [out_name], name=f"{prefix}_max_n"))
+            elif max_in:
+                new_nodes.append(onnx.helper.make_node("Min", [cur, max_in], [out_name], name=f"{prefix}_min_n"))
+            else:
+                new_nodes.append(onnx.helper.make_node("Identity", [cur], [out_name], name=f"{prefix}_id_n"))
+        else:
+            new_nodes.append(node)
+
+    del patched.graph.node[:]
+    patched.graph.node.extend(new_nodes)
+    return patched
+
+
 def _resolve_jaxonnxruntime_call(conv_mod: Any) -> Callable[..., Any]:
     """Locate ``call_onnx_model`` across jaxonnxruntime package layouts."""
     fn = getattr(conv_mod, "call_onnx_model", None)
@@ -1110,7 +1212,8 @@ class JaxXlaOracle:
         cfg_obj = getattr(conv_mod, "config", None)
         if cfg_obj is not None and hasattr(cfg_obj, "update"):
             cfg_obj.update("jaxort_only_allow_initializers_as_static_args", False)
-        jax_fn, model_params = call_onnx_model(model_proto, jax_args)
+        lowered_proto = _lower_unsupported_ops_for_jaxort(model_proto)
+        jax_fn, model_params = call_onnx_model(lowered_proto, jax_args)
         return lambda *args: jax_fn(model_params, list(args))
 
     def benchmark(
