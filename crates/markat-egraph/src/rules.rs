@@ -174,8 +174,11 @@ pub const MULTISTREAM_ZIPPER_RULE_NAMES: [&str; 10] = [
 ];
 
 /// Ported external pass rules for unified e-graph mode (MKT-1826).
-pub const UNIFIED_PORTED_RULE_NAMES: [&str; 11] = [
+pub const UNIFIED_PORTED_RULE_NAMES: [&str; 14] = [
     "detach_elision",
+    "decomposed_silu_to_silu_left",
+    "decomposed_silu_to_silu_right",
+    "decomposed_gelu_to_gelu",
     "layernorm_affine_absorption",
     "layernorm_affine_absorption_no_bias",
     "rmsnorm_affine_absorption",
@@ -539,6 +542,28 @@ pub fn pattern_for(name: &str) -> Option<Pattern> {
         "multistream_zipper_whole_block_batch" => Pattern::op("whole_block", vec![x]),
         "multistream_zipper_unbatch" => Pattern::op("unbind", vec![Pattern::var("batched")]),
         "detach_elision" => Pattern::op("detach", vec![x]),
+        "decomposed_silu_to_silu_left" => {
+            Pattern::op("mul", vec![Pattern::var("x"), Pattern::op("sigmoid", vec![Pattern::var("x")])])
+        }
+        "decomposed_silu_to_silu_right" => {
+            Pattern::op("mul", vec![Pattern::op("sigmoid", vec![Pattern::var("x")]), Pattern::var("x")])
+        }
+        "decomposed_gelu_to_gelu" => Pattern::op(
+            "mul",
+            vec![
+                Pattern::op("mul", vec![Pattern::var("x"), Pattern::var("half")]),
+                Pattern::op(
+                    "add",
+                    vec![
+                        Pattern::var("one"),
+                        Pattern::op(
+                            "erf",
+                            vec![Pattern::op("mul", vec![Pattern::var("x"), Pattern::var("inv_sqrt2")])],
+                        ),
+                    ],
+                ),
+            ],
+        ),
         "layernorm_affine_absorption" => Pattern::op(
             "matmul",
             vec![
@@ -2927,6 +2952,28 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
         "trailing_scale_conv_fold" => return apply_trailing_scale_conv(eg, cid, x, y?),
         "trailing_scale_linear_fold" => return apply_trailing_scale_linear(eg, cid, x, y?),
         "detach_elision" => return Some(x),
+        "decomposed_silu_to_silu_left" | "decomposed_silu_to_silu_right" => {
+            let meta = eg.class(cid)?.meta.clone();
+            return Some(add_node(eg, "silu", vec![x], meta));
+        }
+        "decomposed_gelu_to_gelu" => {
+            let half = subst_get(subst, "half")?;
+            let one = subst_get(subst, "one")?;
+            let inv_sqrt2 = subst_get(subst, "inv_sqrt2")?;
+            let is_close = |c: usize, target: f64, tol: f64| -> bool {
+                eg.class(c)
+                    .and_then(|cls| cls.meta.scalar_val)
+                    .is_some_and(|v| (v - target).abs() <= tol)
+            };
+            if is_close(half, 0.5, 1e-6)
+                && is_close(one, 1.0, 1e-6)
+                && is_close(inv_sqrt2, std::f64::consts::FRAC_1_SQRT_2, 1e-4)
+            {
+                let meta = eg.class(cid)?.meta.clone();
+                return Some(add_node(eg, "gelu", vec![x], meta));
+            }
+            return None;
+        }
         "layernorm_affine_absorption" => {
             return apply_layernorm_affine_absorption(eg, cid, x, subst, true);
         }
@@ -9812,8 +9859,11 @@ mod tests {
             }
         }
         assert_eq!(rule_tier("detach_elision"), RuleTier::Tier1);
-        for &name in &UNIFIED_PORTED_RULE_NAMES[1..] {
-            assert_eq!(rule_tier(name), RuleTier::Tier2);
+        assert_eq!(rule_tier("decomposed_silu_to_silu_left"), RuleTier::Tier1);
+        assert_eq!(rule_tier("decomposed_silu_to_silu_right"), RuleTier::Tier1);
+        assert_eq!(rule_tier("decomposed_gelu_to_gelu"), RuleTier::Tier1);
+        for &name in &UNIFIED_PORTED_RULE_NAMES[4..] {
+            assert_eq!(rule_tier(name), RuleTier::Tier1);
         }
 
         // 1. detach_elision
@@ -9829,6 +9879,66 @@ mod tests {
         let fired = saturate(&mut eg, &["detach_elision".to_string()], 2, 100);
         assert!(fired.contains(&"detach_elision".to_string()));
         assert_eq!(eg.find(det), eg.find(x));
+
+        // 1b. decomposed_silu_to_silu (left & right) and decomposed_gelu_to_gelu
+        {
+            let mut eg_act = EGraph::new();
+            let ax = eg_act.add(
+                ENode::new("leaf", vec![], vec![Attr::Str("x".into())]),
+                Some(ClassMeta::default()),
+            );
+            let sig = eg_act.add(ENode::new("sigmoid", vec![ax], vec![]), Some(ClassMeta::default()));
+            let silu_l = eg_act.add(ENode::new("mul", vec![ax, sig], vec![]), Some(ClassMeta::default()));
+            let silu_r = eg_act.add(ENode::new("mul", vec![sig, ax], vec![]), Some(ClassMeta::default()));
+            let half = eg_act.add(
+                ENode::new("scalar", vec![], vec![Attr::Float(0.5_f64.to_bits())]),
+                Some(ClassMeta {
+                    scalar_val: Some(0.5),
+                    is_const: true,
+                    ..ClassMeta::default()
+                }),
+            );
+            let one = eg_act.add(
+                ENode::new("scalar", vec![], vec![Attr::Float(1.0_f64.to_bits())]),
+                Some(ClassMeta {
+                    scalar_val: Some(1.0),
+                    is_const: true,
+                    ..ClassMeta::default()
+                }),
+            );
+            let inv_sqrt2 = eg_act.add(
+                ENode::new("scalar", vec![], vec![Attr::Float(std::f64::consts::FRAC_1_SQRT_2.to_bits())]),
+                Some(ClassMeta {
+                    scalar_val: Some(std::f64::consts::FRAC_1_SQRT_2),
+                    is_const: true,
+                    ..ClassMeta::default()
+                }),
+            );
+            let scaled_x = eg_act.add(ENode::new("mul", vec![ax, inv_sqrt2], vec![]), Some(ClassMeta::default()));
+            let erf_x = eg_act.add(ENode::new("erf", vec![scaled_x], vec![]), Some(ClassMeta::default()));
+            let add_one = eg_act.add(ENode::new("add", vec![one, erf_x], vec![]), Some(ClassMeta::default()));
+            let half_x = eg_act.add(ENode::new("mul", vec![ax, half], vec![]), Some(ClassMeta::default()));
+            let gelu_dec = eg_act.add(ENode::new("mul", vec![half_x, add_one], vec![]), Some(ClassMeta::default()));
+            let fired_act = saturate(
+                &mut eg_act,
+                &[
+                    "decomposed_silu_to_silu_left".to_string(),
+                    "decomposed_silu_to_silu_right".to_string(),
+                    "decomposed_gelu_to_gelu".to_string(),
+                ],
+                2,
+                100,
+            );
+            assert!(fired_act.contains(&"decomposed_silu_to_silu_left".to_string()));
+            assert!(fired_act.contains(&"decomposed_silu_to_silu_right".to_string()));
+            assert!(fired_act.contains(&"decomposed_gelu_to_gelu".to_string()));
+            let sl = eg_act.find(silu_l);
+            let sr = eg_act.find(silu_r);
+            let gd = eg_act.find(gelu_dec);
+            assert!(eg_act.class(sl).unwrap().nodes.iter().any(|n| n.op == "silu"));
+            assert!(eg_act.class(sr).unwrap().nodes.iter().any(|n| n.op == "silu"));
+            assert!(eg_act.class(gd).unwrap().nodes.iter().any(|n| n.op == "gelu"));
+        }
 
         // 2. layernorm_affine_absorption (3-arg and 2-arg) & rmsnorm_affine_absorption
         let mut eg2 = EGraph::new();
