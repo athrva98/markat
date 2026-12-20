@@ -859,3 +859,88 @@ def test_export_ponnx_accepts_layernorm_subclass() -> None:
     assert len(ponnx_model.graph.node) >= 1
 
 
+def test_export_ponnx_lifts_conv_bn_and_folds_weight_recipe() -> None:
+    import numpy as np
+    import onnxruntime as ort
+    from markat.ponnx import materialize_onnx
+    from markat.ponnx.schema import CHOICE_SITE_OP
+
+    class _ConvBNRelu(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.conv = nn.Conv2d(3, 8, 3, padding=1)
+            self.bn = nn.BatchNorm2d(8)
+            self.act = nn.ReLU()
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.act(self.bn(self.conv(x)))
+
+    torch.manual_seed(0)
+    mod = _ConvBNRelu().eval()
+    x = torch.randn(1, 3, 16, 16)
+    pm, rep = export_ponnx(mod, x, max_k=4)
+    assert rep.validation_report is not None and rep.validation_report.valid
+    assert rep.choice_site_count == 1
+    assert rep.total_candidates >= 2
+    assert rep.weight_recipe_count >= 1
+
+    gids = [
+        next(a.s.decode() for a in n.attribute if a.name == "choice_group_id")
+        for n in pm.graph.node
+        if n.op_type == CHOICE_SITE_OP
+    ]
+    m0, _ = materialize_onnx(pm, {g: 0 for g in gids})
+    m1, _ = materialize_onnx(pm, {g: 1 for g in gids})
+    assert [n.op_type for n in m0.graph.node] == ["Conv", "BatchNormalization", "Relu"]
+    assert [n.op_type for n in m1.graph.node] == ["Conv", "Relu"]
+
+    in_name = m0.graph.input[0].name
+    s0 = ort.InferenceSession(m0.SerializeToString(), providers=["CPUExecutionProvider"])
+    s1 = ort.InferenceSession(m1.SerializeToString(), providers=["CPUExecutionProvider"])
+    y0 = s0.run(None, {in_name: x.numpy()})[0]
+    y1 = s1.run(None, {in_name: x.numpy()})[0]
+    assert float(np.max(np.abs(y0 - y1))) < 1e-5
+
+
+def test_materialize_weight_recipe_binary_arithmetic() -> None:
+    from markat.ponnx.materializer import _materialize_winning_recipes
+    from markat.ponnx.schema import WeightRecipe, WeightRecipeTable, attach_weight_recipes
+    from onnx import TensorProto, helper, numpy_helper
+    import numpy as np
+
+    a = np.array([6.0, 4.0], dtype=np.float32)
+    b = np.array([2.0, 2.0], dtype=np.float32)
+    graph = helper.make_graph(
+        [],
+        "arith_test",
+        [],
+        [helper.make_tensor_value_info("out", TensorProto.FLOAT, [2])],
+        initializer=[
+            numpy_helper.from_array(a, "a"),
+            numpy_helper.from_array(b, "b"),
+        ],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 19)])
+    table = WeightRecipeTable(
+        recipes={
+            "r_add": WeightRecipe(op="w_add", inputs=("a", "b")),
+            "r_sub": WeightRecipe(op="w_sub", inputs=("a", "b")),
+            "r_mul": WeightRecipe(op="w_mul", inputs=("a", "b")),
+            "r_div": WeightRecipe(op="w_div", inputs=("a", "b")),
+        }
+    )
+    attach_weight_recipes(model, table)
+    _materialize_winning_recipes(
+        model,
+        {"r_add", "r_sub", "r_mul", "r_div"},
+        table=table,
+        base_weights={"a": torch.from_numpy(a), "b": torch.from_numpy(b)},
+    )
+    inits = {i.name: numpy_helper.to_array(i) for i in model.graph.initializer}
+    assert np.allclose(inits["r_add"], np.array([8.0, 6.0], dtype=np.float32))
+    assert np.allclose(inits["r_sub"], np.array([4.0, 2.0], dtype=np.float32))
+    assert np.allclose(inits["r_mul"], np.array([12.0, 8.0], dtype=np.float32))
+    assert np.allclose(inits["r_div"], np.array([3.0, 2.0], dtype=np.float32))
+
+
+

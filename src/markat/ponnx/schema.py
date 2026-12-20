@@ -39,6 +39,10 @@ WEIGHT_RECIPE_OPS: frozenset[str] = frozenset(
         "w_svd_v",
         "w_block_diag",
         "w_reshape",
+        "w_add",
+        "w_sub",
+        "w_mul",
+        "w_div",
     }
 )
 
@@ -52,6 +56,10 @@ _MIN_RECIPE_INPUTS: dict[str, int] = {
     "w_svd_v": 1,
     "w_block_diag": 1,
     "w_reshape": 1,
+    "w_add": 2,
+    "w_sub": 2,
+    "w_mul": 2,
+    "w_div": 2,
 }
 
 _EXACT_RECIPE_INPUTS: dict[str, int] = {

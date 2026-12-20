@@ -425,6 +425,17 @@ def _evaluate_recipe_entry(
 
     if op == "w_ref":
         result = _resolve_input(recipe.inputs[0])
+    elif op in ("w_add", "w_sub", "w_mul", "w_div"):
+        a = _resolve_input(recipe.inputs[0])
+        b = _resolve_input(recipe.inputs[1])
+        if op == "w_add":
+            result = a + b
+        elif op == "w_sub":
+            result = a - b
+        elif op == "w_mul":
+            result = a * b
+        else:
+            result = a / b
     else:
         child_tensors = [_resolve_input(inp) for inp in recipe.inputs]
         if op == "w_scale" and "axis" in params and len(child_tensors) == 2:
