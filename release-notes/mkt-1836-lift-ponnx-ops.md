@@ -1,0 +1,3 @@
+### Added
+- Lifted `nn.Linear` (as canonical `linear`), `nn.Conv1d`/`nn.Conv2d`, `nn.ConvTranspose2d`, `nn.BatchNorm1d`/`nn.BatchNorm2d`, `nn.LayerNorm`, `nn.RMSNorm`, `F.scaled_dot_product_attention`, `neg`, and layout ops (`contiguous`, `clone`, `detach`, `transpose`, `permute`, `reshape`/`view`) in `_lift_site_to_egraph()` with matching FX materialization in `_materialize_candidate_fx()` (MKT-1836, #677).
+- Added pure-weight arithmetic recipe ops (`w_add`, `w_sub`, `w_mul`, `w_div`) to `markat.ponnx.schema` and `markat.ponnx.materializer` so `conv_bn_fold` and `linear_bn_fold` bias folding expressions materialize cleanly in `.ponnx` (MKT-1836, #677).

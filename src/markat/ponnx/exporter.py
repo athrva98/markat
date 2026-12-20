@@ -483,6 +483,8 @@ def _lift_site_to_egraph(
         F.silu: "silu",
         torch.sigmoid: "sigmoid",
         torch.tanh: "tanh",
+        operator.neg: "neg",
+        torch.neg: "neg",
     }
 
     for node in site.nodes:
@@ -503,22 +505,151 @@ def _lift_site_to_egraph(
                 w_name = f"{node.target}.weight"
                 if x_cid is not None and w_name in base_weights:
                     w_cid = _record_weight(w_name, base_weights[w_name])
-                    w_shape = tuple(int(d) for d in base_weights[w_name].shape)
-                    wt_meta = ClassMeta(shape=(w_shape[1], w_shape[0]), dtype=base_weights[w_name].dtype, is_const=True)
-                    wt_cid = _add_enode(eg, ENode("transpose", (w_cid,), (1, 0)), wt_meta, baseline_enodes)
-                    mm_meta = ClassMeta(shape=shape, dtype=dtype, is_const=False)
-                    mm_cid = _add_enode(eg, ENode("matmul", (x_cid, wt_cid)), mm_meta, baseline_enodes)
                     b_name = f"{node.target}.bias"
                     if mod.bias is not None and b_name in base_weights:
                         b_cid = _record_weight(b_name, base_weights[b_name])
-                        cid = _add_enode(eg, ENode("add", (mm_cid, b_cid)), out_meta, baseline_enodes)
+                        cid = _add_enode(eg, ENode("linear", (x_cid, w_cid, b_cid)), out_meta, baseline_enodes)
                     else:
-                        cid = mm_cid
+                        cid = _add_enode(eg, ENode("linear", (x_cid, w_cid)), out_meta, baseline_enodes)
+            elif isinstance(mod, (nn.Conv1d, nn.Conv2d)):
+                x_cid = _lift_arg(node.args[0])
+                w_name = f"{node.target}.weight"
+                if x_cid is not None and w_name in base_weights:
+                    w_cid = _record_weight(w_name, base_weights[w_name])
+                    c_args: list[int] = [x_cid, w_cid]
+                    b_name = f"{node.target}.bias"
+                    if mod.bias is not None and b_name in base_weights:
+                        c_args.append(_record_weight(b_name, base_weights[b_name]))
+                    if isinstance(mod, nn.Conv1d):
+                        c_op = "conv1d"
+                        c_attrs: tuple[Any, ...] = (
+                            int(mod.stride[0]),
+                            int(mod.padding[0]) if isinstance(mod.padding, tuple) else 0,
+                            int(mod.dilation[0]),
+                            int(mod.groups),
+                        )
+                    else:
+                        c_op = "conv2d"
+                        c_attrs = (
+                            int(mod.stride[0]),
+                            int(mod.stride[1]),
+                            int(mod.padding[0]) if isinstance(mod.padding, tuple) else 0,
+                            int(mod.padding[1]) if isinstance(mod.padding, tuple) else 0,
+                            int(mod.dilation[0]),
+                            int(mod.dilation[1]),
+                            int(mod.groups),
+                        )
+                    cid = _add_enode(eg, ENode(c_op, tuple(c_args), c_attrs), out_meta, baseline_enodes)
+            elif isinstance(mod, nn.ConvTranspose2d):
+                x_cid = _lift_arg(node.args[0])
+                w_name = f"{node.target}.weight"
+                if x_cid is not None and w_name in base_weights:
+                    w_cid = _record_weight(w_name, base_weights[w_name])
+                    ct_args: list[int] = [x_cid, w_cid]
+                    b_name = f"{node.target}.bias"
+                    if mod.bias is not None and b_name in base_weights:
+                        ct_args.append(_record_weight(b_name, base_weights[b_name]))
+                    ct_attrs = (
+                        int(mod.stride[0]),
+                        int(mod.stride[1]),
+                        int(mod.padding[0]),
+                        int(mod.padding[1]),
+                        int(mod.output_padding[0]),
+                        int(mod.output_padding[1]),
+                        int(mod.groups),
+                        int(mod.dilation[0]),
+                        int(mod.dilation[1]),
+                    )
+                    cid = _add_enode(eg, ENode("conv_transpose2d", tuple(ct_args), ct_attrs), out_meta, baseline_enodes)
+            elif isinstance(mod, (nn.BatchNorm1d, nn.BatchNorm2d)):
+                x_cid = _lift_arg(node.args[0])
+                rm_name = f"{node.target}.running_mean"
+                rv_name = f"{node.target}.running_var"
+                if x_cid is not None and rm_name in base_weights and rv_name in base_weights:
+                    bn_args = [x_cid]
+                    w_name = f"{node.target}.weight"
+                    b_name = f"{node.target}.bias"
+                    has_w = mod.weight is not None and w_name in base_weights
+                    has_b = mod.bias is not None and b_name in base_weights
+                    if has_w:
+                        bn_args.append(_record_weight(w_name, base_weights[w_name]))
+                    if has_b:
+                        bn_args.append(_record_weight(b_name, base_weights[b_name]))
+                    bn_args.append(_record_weight(rm_name, base_weights[rm_name]))
+                    bn_args.append(_record_weight(rv_name, base_weights[rv_name]))
+                    bn_attrs = (
+                        float(mod.momentum if mod.momentum is not None else 0.1),
+                        float(mod.eps),
+                        True,
+                        has_w,
+                        has_b,
+                        True,
+                        True,
+                    )
+                    cid = _add_enode(eg, ENode("batch_norm", tuple(bn_args), bn_attrs), out_meta, baseline_enodes)
+            elif isinstance(mod, nn.LayerNorm) and type(mod).__name__ != "LayerNorm2d":
+                x_cid = _lift_arg(node.args[0])
+                if x_cid is not None:
+                    ln_args = [x_cid]
+                    w_name = f"{node.target}.weight"
+                    b_name = f"{node.target}.bias"
+                    if mod.weight is not None and w_name in base_weights:
+                        ln_args.append(_record_weight(w_name, base_weights[w_name]))
+                    if mod.bias is not None and b_name in base_weights:
+                        ln_args.append(_record_weight(b_name, base_weights[b_name]))
+                    ln_attrs = (tuple(int(d) for d in mod.normalized_shape), float(mod.eps), True)
+                    cid = _add_enode(eg, ENode("layer_norm", tuple(ln_args), ln_attrs), out_meta, baseline_enodes)
+            elif getattr(nn, "RMSNorm", None) is not None and isinstance(mod, nn.RMSNorm):
+                x_cid = _lift_arg(node.args[0])
+                if x_cid is not None:
+                    rms_args = [x_cid]
+                    w_name = f"{node.target}.weight"
+                    if mod.weight is not None and w_name in base_weights:
+                        rms_args.append(_record_weight(w_name, base_weights[w_name]))
+                    rms_eps = float(mod.eps) if mod.eps is not None else 1e-6
+                    rms_attrs = (tuple(int(d) for d in mod.normalized_shape), rms_eps)
+                    cid = _add_enode(eg, ENode("rms_norm", tuple(rms_args), rms_attrs), out_meta, baseline_enodes)
             elif mod is not None:
                 for cls_type, op_name in unary_module_ops:
                     if isinstance(mod, cls_type):
                         cid = _lift_unary(op_name, node.args[0], out_meta)
                         break
+
+        elif node.op == "call_method":
+            method = str(node.target)
+            x_cid = _lift_arg(node.args[0]) if node.args else None
+            if x_cid is not None:
+                if method == "contiguous" and len(node.args) == 1 and not node.kwargs:
+                    cid = _add_enode(eg, ENode("contiguous", (x_cid,)), out_meta, baseline_enodes)
+                elif method == "clone" and len(node.args) == 1 and not node.kwargs:
+                    cid = _add_enode(eg, ENode("clone", (x_cid,)), out_meta, baseline_enodes)
+                elif method == "detach" and len(node.args) == 1 and not node.kwargs:
+                    cid = _add_enode(eg, ENode("detach", (x_cid,)), out_meta, baseline_enodes)
+                elif method == "transpose" and len(node.args) == 3 and isinstance(node.args[1], int) and isinstance(node.args[2], int):
+                    cid = _add_enode(
+                        eg,
+                        ENode("transpose", (x_cid,), (int(node.args[1]), int(node.args[2]))),
+                        out_meta,
+                        baseline_enodes,
+                    )
+                elif method == "permute" and len(node.args) >= 2:
+                    dims_arg = node.args[1] if len(node.args) == 2 and isinstance(node.args[1], (tuple, list)) else node.args[1:]
+                    if all(isinstance(d, int) for d in dims_arg):
+                        cid = _add_enode(
+                            eg,
+                            ENode("permute", (x_cid,), (tuple(int(d) for d in dims_arg),)),
+                            out_meta,
+                            baseline_enodes,
+                        )
+                elif method in ("reshape", "view") and len(node.args) >= 2:
+                    sh_arg = node.args[1] if len(node.args) == 2 and isinstance(node.args[1], (tuple, list)) else node.args[1:]
+                    if all(isinstance(d, int) and not isinstance(d, bool) for d in sh_arg):
+                        cid = _add_enode(
+                            eg,
+                            ENode("reshape", (x_cid,), (tuple(int(d) for d in sh_arg),)),
+                            out_meta,
+                            baseline_enodes,
+                        )
 
         elif node.op == "call_function":
             target = node.target
@@ -530,18 +661,51 @@ def _lift_site_to_egraph(
                 x_cid = _lift_arg(node.args[0])
                 w_cid = _lift_arg(node.args[1])
                 if x_cid is not None and w_cid is not None:
-                    w_meta = eg.classes[w_cid].meta
-                    wt_shape = (w_meta.shape[1], w_meta.shape[0]) if w_meta.shape and len(w_meta.shape) == 2 else None
-                    wt_cid = _add_enode(
-                        eg,
-                        ENode("transpose", (w_cid,), (1, 0)),
-                        ClassMeta(shape=wt_shape, dtype=w_meta.dtype, is_const=w_meta.is_const),
-                        baseline_enodes,
-                    )
-                    mm_cid = _add_enode(eg, ENode("matmul", (x_cid, wt_cid)), out_meta, baseline_enodes)
                     bias_arg = node.args[2] if len(node.args) > 2 else node.kwargs.get("bias")
                     b_cid = _lift_arg(bias_arg) if bias_arg is not None else None
-                    cid = _add_enode(eg, ENode("add", (mm_cid, b_cid)), out_meta, baseline_enodes) if b_cid is not None else mm_cid
+                    lin_args = (x_cid, w_cid, b_cid) if b_cid is not None else (x_cid, w_cid)
+                    cid = _add_enode(eg, ENode("linear", lin_args), out_meta, baseline_enodes)
+            elif target is torch.transpose and len(node.args) == 3 and isinstance(node.args[1], int) and isinstance(node.args[2], int):
+                x_cid = _lift_arg(node.args[0])
+                if x_cid is not None:
+                    cid = _add_enode(
+                        eg,
+                        ENode("transpose", (x_cid,), (int(node.args[1]), int(node.args[2]))),
+                        out_meta,
+                        baseline_enodes,
+                    )
+            elif target is torch.permute and len(node.args) == 2 and isinstance(node.args[1], (tuple, list)) and all(isinstance(d, int) for d in node.args[1]):
+                x_cid = _lift_arg(node.args[0])
+                if x_cid is not None:
+                    cid = _add_enode(
+                        eg,
+                        ENode("permute", (x_cid,), (tuple(int(d) for d in node.args[1]),)),
+                        out_meta,
+                        baseline_enodes,
+                    )
+            elif target is torch.reshape and len(node.args) == 2 and isinstance(node.args[1], (tuple, list)) and all(isinstance(d, int) and not isinstance(d, bool) for d in node.args[1]):
+                x_cid = _lift_arg(node.args[0])
+                if x_cid is not None:
+                    cid = _add_enode(
+                        eg,
+                        ENode("reshape", (x_cid,), (tuple(int(d) for d in node.args[1]),)),
+                        out_meta,
+                        baseline_enodes,
+                    )
+            elif target is F.scaled_dot_product_attention and len(node.args) >= 3:
+                q_cid = _lift_arg(node.args[0])
+                k_cid = _lift_arg(node.args[1])
+                v_cid = _lift_arg(node.args[2])
+                if q_cid is not None and k_cid is not None and v_cid is not None:
+                    is_causal = bool(node.kwargs.get("is_causal", False))
+                    scale_val = node.kwargs.get("scale", None)
+                    sdpa_args: tuple[int, ...] = (q_cid, k_cid, v_cid)
+                    if "attn_mask" in node.kwargs and node.kwargs["attn_mask"] is not None:
+                        m_cid = _lift_arg(node.kwargs["attn_mask"])
+                        if m_cid is not None:
+                            sdpa_args = (q_cid, k_cid, v_cid, m_cid)
+                    sdpa_attrs = (is_causal, float(scale_val) if isinstance(scale_val, (int, float)) else None)
+                    cid = _add_enode(eg, ENode("sdpa", sdpa_args, sdpa_attrs), out_meta, baseline_enodes)
             elif target is torch.cat:
                 tensors_arg = node.args[0] if node.args else node.kwargs.get("tensors", ())
                 dim_arg = node.args[1] if len(node.args) > 1 else node.kwargs.get("dim", 0)
@@ -1204,6 +1368,8 @@ def _is_pure_weight_expr(
         return all(_is_pure_weight_expr(ch, selection, island) for ch in island.nodes[n_idx].refs)
     if enode.op == "cat" and island.nodes[n_idx].refs:
         return all(_is_pure_weight_expr(ch, selection, island) for ch in island.nodes[n_idx].refs)
+    if enode.op in ("add", "sub", "mul", "div") and len(island.nodes[n_idx].refs) == 2:
+        return all(_is_pure_weight_expr(ch, selection, island) for ch in island.nodes[n_idx].refs)
     return False
 
 
@@ -1257,7 +1423,13 @@ def _materialize_candidate_fx(
         if enode.op == "w_ref":
             return str(enode.attrs[0])
         child_names = tuple(_emit_weight_recipe(ch) for ch in island.nodes[n_idx].refs)
-        op_name = "w_cat" if enode.op == "cat" else enode.op
+        op_name = (
+            "w_cat"
+            if enode.op == "cat"
+            else f"w_{enode.op}"
+            if enode.op in ("add", "sub", "mul", "div")
+            else enode.op
+        )
         params: dict[str, Any] = {}
         if op_name == "w_cat" and enode.attrs:
             params["axis"] = int(enode.attrs[0])
@@ -1320,9 +1492,82 @@ def _materialize_candidate_fx(
             res = sub_graph.call_function(torch.sigmoid, (_emit(refs[0]),))
         elif op == "tanh":
             res = sub_graph.call_function(torch.tanh, (_emit(refs[0]),))
+        elif op == "neg":
+            res = sub_graph.call_function(operator.neg, (_emit(refs[0]),))
+        elif op in ("contiguous", "clone", "detach"):
+            res = _emit(refs[0])
+        elif op == "linear":
+            x_v = _emit(refs[0])
+            w_v = _emit(refs[1])
+            b_v = _emit(refs[2]) if len(refs) >= 3 else None
+            res = sub_graph.call_function(F.linear, (x_v, w_v, b_v))
+        elif op == "conv1d":
+            x_v = _emit(refs[0])
+            w_v = _emit(refs[1])
+            b_v = _emit(refs[2]) if len(refs) >= 3 else None
+            st, pad, dil, grp = (int(enode.attrs[i]) for i in range(4))
+            res = sub_graph.call_function(F.conv1d, (x_v, w_v, b_v, st, pad, dil, grp))
+        elif op == "conv2d":
+            x_v = _emit(refs[0])
+            w_v = _emit(refs[1])
+            b_v = _emit(refs[2]) if len(refs) >= 3 else None
+            sh, sw, ph, pw, dh, dw, grp = (int(enode.attrs[i]) for i in range(7))
+            res = sub_graph.call_function(
+                F.conv2d,
+                (x_v, w_v, b_v, (sh, sw), (ph, pw), (dh, dw), grp),
+            )
+        elif op == "conv_transpose2d":
+            x_v = _emit(refs[0])
+            w_v = _emit(refs[1])
+            b_v = _emit(refs[2]) if len(refs) >= 3 else None
+            sh, sw, ph, pw, oph, opw, grp, dh, dw = (int(enode.attrs[i]) for i in range(9))
+            res = sub_graph.call_function(
+                F.conv_transpose2d,
+                (x_v, w_v, b_v, (sh, sw), (ph, pw), (oph, opw), grp, (dh, dw)),
+            )
+        elif op == "batch_norm":
+            mom, eps, _, has_w, has_b, _, _ = enode.attrs
+            x_v = _emit(refs[0])
+            pos = 1
+            w_v = _emit(refs[pos]) if has_w else None
+            if has_w:
+                pos += 1
+            b_v = _emit(refs[pos]) if has_b else None
+            if has_b:
+                pos += 1
+            rm_v = _emit(refs[pos])
+            rv_v = _emit(refs[pos + 1])
+            res = sub_graph.call_function(
+                F.batch_norm,
+                (x_v, rm_v, rv_v, w_v, b_v),
+                {"training": False, "momentum": float(mom), "eps": float(eps)},
+            )
+        elif op == "layer_norm":
+            x_v = _emit(refs[0])
+            w_v = _emit(refs[1]) if len(refs) >= 2 else None
+            b_v = _emit(refs[2]) if len(refs) >= 3 else None
+            norm_shape, eps = tuple(int(d) for d in enode.attrs[0]), float(enode.attrs[1])
+            res = sub_graph.call_function(F.layer_norm, (x_v, norm_shape, w_v, b_v, eps))
+        elif op == "rms_norm":
+            x_v = _emit(refs[0])
+            w_v = _emit(refs[1]) if len(refs) >= 2 else None
+            norm_shape, eps = tuple(int(d) for d in enode.attrs[0]), float(enode.attrs[1])
+            res = sub_graph.call_function(F.rms_norm, (x_v, norm_shape, w_v, eps))
+        elif op == "sdpa":
+            q_v, k_v, v_v = _emit(refs[0]), _emit(refs[1]), _emit(refs[2])
+            m_v = _emit(refs[3]) if len(refs) >= 4 else None
+            is_causal = bool(enode.attrs[0]) if enode.attrs else False
+            scale_val = enode.attrs[1] if len(enode.attrs) >= 2 else None
+            kw: dict[str, Any] = {"is_causal": is_causal}
+            if scale_val is not None:
+                kw["scale"] = float(scale_val)
+            res = sub_graph.call_function(F.scaled_dot_product_attention, (q_v, k_v, v_v, m_v), kw)
         elif op == "transpose":
             d0, d1 = int(enode.attrs[0]), int(enode.attrs[1])
             res = sub_graph.call_function(torch.transpose, (_emit(refs[0]), d0, d1))
+        elif op == "permute":
+            dims_tuple = tuple(int(d) for d in enode.attrs[0])
+            res = sub_graph.call_function(torch.permute, (_emit(refs[0]), dims_tuple))
         elif op == "reshape":
             shape_tuple = tuple(int(d) for d in enode.attrs[0])
             res = sub_graph.call_function(torch.reshape, (_emit(refs[0]), shape_tuple))
