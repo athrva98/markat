@@ -330,6 +330,18 @@ def resolve_whole_graph(
         best_model = init_model
         best_stats = init_stats
 
+    # 1b. Evaluate uniform all-top-candidate seed so multi-group models can
+    # eliminate internal boundary Cast round-trips in a single step.
+    c_uniform_top: dict[str, int] = {gid: num_candidates[gid] - 1 for gid in group_ids}
+    if c_uniform_top != c_base and c_uniform_top != c_init and len(group_ids) >= 2:
+        top_eval = _evaluate(c_uniform_top)
+        if top_eval is not None:
+            top_model, top_stats = top_eval
+            if _is_strictly_faster(top_stats, best_stats, alpha):
+                best_choices = dict(c_uniform_top)
+                best_model = top_model
+                best_stats = top_stats
+
     group_stats: dict[str, float] = {
         gid: float(stage1_result.relative_latency_shares.get(gid, 0.0))
         for gid in group_ids
