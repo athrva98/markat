@@ -174,11 +174,15 @@ pub const MULTISTREAM_ZIPPER_RULE_NAMES: [&str; 10] = [
 ];
 
 /// Ported external pass rules for unified e-graph mode (MKT-1826).
-pub const UNIFIED_PORTED_RULE_NAMES: [&str; 25] = [
+pub const UNIFIED_PORTED_RULE_NAMES: [&str; 29] = [
     "detach_elision",
     "decomposed_silu_to_silu_left",
     "decomposed_silu_to_silu_right",
     "decomposed_gelu_to_gelu",
+    "decomposed_gelu_tanh_to_gelu",
+    "add_self_to_mul_two",
+    "exp_log_cancel",
+    "neg_mul_right",
     "linear_bias_add_fold",
     "conv1d_bias_add_fold",
     "conv2d_bias_add_fold",
@@ -598,7 +602,44 @@ pub fn pattern_for(name: &str) -> Option<Pattern> {
             Pattern::op("squeeze", vec![Pattern::op("unsqueeze", vec![x])])
         }
         "log_exp_cancel" => Pattern::op("log", vec![Pattern::op("exp", vec![x])]),
+        "exp_log_cancel" => Pattern::op("exp", vec![Pattern::op("log", vec![x])]),
+        "add_self_to_mul_two" => Pattern::op("add", vec![Pattern::var("x"), Pattern::var("x")]),
         "neg_mul_left" => Pattern::op("mul", vec![Pattern::op("neg", vec![x]), y]),
+        "neg_mul_right" => Pattern::op("mul", vec![x, Pattern::op("neg", vec![y])]),
+        "decomposed_gelu_tanh_to_gelu" => Pattern::op(
+            "mul",
+            vec![
+                Pattern::op("mul", vec![Pattern::var("x"), Pattern::var("half")]),
+                Pattern::op(
+                    "add",
+                    vec![
+                        Pattern::var("one"),
+                        Pattern::op(
+                            "tanh",
+                            vec![Pattern::op(
+                                "mul",
+                                vec![
+                                    Pattern::var("k"),
+                                    Pattern::op(
+                                        "add",
+                                        vec![
+                                            Pattern::var("x"),
+                                            Pattern::op(
+                                                "mul",
+                                                vec![
+                                                    Pattern::var("c"),
+                                                    Pattern::op("pow", vec![Pattern::var("x"), Pattern::var("three")]),
+                                                ],
+                                            ),
+                                        ],
+                                    ),
+                                ],
+                            )],
+                        ),
+                    ],
+                ),
+            ],
+        ),
         "layernorm_affine_absorption" => Pattern::op(
             "matmul",
             vec![
@@ -3136,11 +3177,44 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
             return None;
         }
         "log_exp_cancel" => return Some(x),
-        "neg_mul_left" => {
+        "exp_log_cancel" => return Some(x),
+        "add_self_to_mul_two" => {
+            let meta = eg.class(cid)?.meta.clone();
+            let two = add_node(
+                eg,
+                "scalar",
+                vec![],
+                ClassMeta {
+                    scalar_val: Some(2.0),
+                    is_const: true,
+                    ..ClassMeta::default()
+                },
+            );
+            return Some(add_node(eg, "mul", vec![x, two], meta));
+        }
+        "neg_mul_left" | "neg_mul_right" => {
             let y_cid = y?;
             let meta = eg.class(cid)?.meta.clone();
             let prod = add_node(eg, "mul", vec![x, y_cid], meta.clone());
             return Some(add_node(eg, "neg", vec![prod], meta));
+        }
+        "decomposed_gelu_tanh_to_gelu" => {
+            let is_close = |v_name: &str, target: f64, tol: f64| -> bool {
+                subst_get(subst, v_name)
+                    .and_then(|c| eg.class(c))
+                    .and_then(|cls| cls.meta.scalar_val)
+                    .is_some_and(|v| (v - target).abs() <= tol)
+            };
+            if is_close("half", 0.5, 1e-6)
+                && is_close("one", 1.0, 1e-6)
+                && is_close("k", (2.0 / std::f64::consts::PI).sqrt(), 1e-4)
+                && is_close("c", 0.044715, 1e-5)
+                && is_close("three", 3.0, 1e-6)
+            {
+                let meta = eg.class(cid)?.meta.clone();
+                return Some(add_node(eg, "gelu", vec![x], meta));
+            }
+            return None;
         }
         "layernorm_affine_absorption" => {
             return apply_layernorm_affine_absorption(eg, cid, x, subst, true);
