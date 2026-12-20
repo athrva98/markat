@@ -1,0 +1,1 @@
+- Added `_tensor_proto_to_torch()` in `src/markat/ponnx/materializer.py` so `BFLOAT16` initializers and `Constant` tensors are decoded via `torch.frombuffer(..., dtype=torch.bfloat16)` instead of crashing inside `torch.from_numpy()` on `ml_dtypes.bfloat16` (MKT-1863).
