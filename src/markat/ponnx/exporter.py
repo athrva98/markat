@@ -598,7 +598,7 @@ def _lift_site_to_egraph(
                         True,
                     )
                     cid = _add_enode(eg, ENode("batch_norm", tuple(bn_args), bn_attrs), out_meta, baseline_enodes)
-            elif isinstance(mod, nn.LayerNorm) and type(mod).__name__ != "LayerNorm2d":
+            elif isinstance(mod, nn.LayerNorm) and not _is_nchw_layernorm(mod, node.args[0] if node.args else None):
                 x_cid = _lift_arg(node.args[0])
                 if x_cid is not None:
                     ln_args = [x_cid]
@@ -1020,6 +1020,26 @@ def _call_multihead_attention(
     return attn_output, attn_weights
 
 
+def _is_nchw_layernorm(mod: nn.LayerNorm, x_arg: Any) -> bool:
+    cls_name = type(mod).__name__.lower()
+    if cls_name == "layernorm2d":
+        return True
+    if type(mod) is nn.LayerNorm:
+        return False
+    x_tm = x_arg.meta.get("tensor_meta") if isinstance(x_arg, fx.Node) else None
+    x_shape = (
+        tuple(int(d) for d in x_tm.shape)
+        if x_tm is not None and hasattr(x_tm, "shape")
+        else ()
+    )
+    return (
+        len(x_shape) == 4
+        and len(mod.normalized_shape) == 1
+        and int(mod.normalized_shape[0]) == x_shape[1]
+        and (x_shape[3] != x_shape[1] or "2d" in cls_name or "channel" in cls_name)
+    )
+
+
 def _extract_baseline_fx_subgraph(
     gm: fx.GraphModule,
     site: ChoiceSiteSpec,
@@ -1211,24 +1231,23 @@ def _extract_baseline_fx_subgraph(
                     F.group_norm,
                     (x_fx, mod.num_groups, w_fx, b_fx, mod.eps),
                 )
-            elif isinstance(mod, nn.LayerNorm) and type(mod).__name__ == "LayerNorm2d":
-                x_fx = env[node.args[0]]  # type: ignore[index]
-                w_fx = _opt_weight_ph(f"{node.target}.weight", mod.weight)
-                b_fx = _opt_weight_ph(f"{node.target}.bias", mod.bias)
-                nhwc = sub_graph.call_function(torch.permute, (x_fx, (0, 2, 3, 1)))
-                ln = sub_graph.call_function(
-                    F.layer_norm,
-                    (nhwc, mod.normalized_shape, w_fx, b_fx, mod.eps),
-                )
-                env[node] = sub_graph.call_function(torch.permute, (ln, (0, 3, 1, 2)))
             elif isinstance(mod, nn.LayerNorm):
-                x_fx = env[node.args[0]]  # type: ignore[index]
+                x_arg = node.args[0]
+                x_fx = env[x_arg]  # type: ignore[index]
                 w_fx = _opt_weight_ph(f"{node.target}.weight", mod.weight)
                 b_fx = _opt_weight_ph(f"{node.target}.bias", mod.bias)
-                env[node] = sub_graph.call_function(
-                    F.layer_norm,
-                    (x_fx, mod.normalized_shape, w_fx, b_fx, mod.eps),
-                )
+                if _is_nchw_layernorm(mod, x_arg):
+                    nhwc = sub_graph.call_function(torch.permute, (x_fx, (0, 2, 3, 1)))
+                    ln = sub_graph.call_function(
+                        F.layer_norm,
+                        (nhwc, mod.normalized_shape, w_fx, b_fx, mod.eps),
+                    )
+                    env[node] = sub_graph.call_function(torch.permute, (ln, (0, 3, 1, 2)))
+                else:
+                    env[node] = sub_graph.call_function(
+                        F.layer_norm,
+                        (x_fx, mod.normalized_shape, w_fx, b_fx, mod.eps),
+                    )
             elif hasattr(nn, "RMSNorm") and isinstance(mod, nn.RMSNorm):
                 x_fx = env[node.args[0]]  # type: ignore[index]
                 w_fx = _opt_weight_ph(f"{node.target}.weight", mod.weight)
@@ -2008,6 +2027,11 @@ def _build_whole_site_precision_candidate(
         )
         remap[inp_name] = cast_out
 
+    # Map input ValueInfo names to their elem_type for fallback Casts.
+    input_elem_types = {
+        vi.name: vi.type.tensor_type.elem_type for vi in src_graph.input
+    }
+
     # Create zero-duplication weight cast recipes for float weights consumed in this site.
     w_counter = 0
     for node in src_graph.node:
@@ -2019,6 +2043,18 @@ def _build_whole_site_precision_candidate(
                 if t is not None and t.dtype != torch.float32:
                     continue
                 if t is None and inp not in recipe_table:
+                    if input_elem_types.get(inp) == TensorProto.FLOAT:
+                        cast_out = f"{site_id}_c{cand_idx}_{inp}_wcast_{precision}"
+                        entry_casts.append(
+                            helper.make_node(
+                                "Cast",
+                                inputs=[inp],
+                                outputs=[cast_out],
+                                name=f"{site_id}_c{cand_idx}_{inp}_wcast_fp32_to_{precision}",
+                                to=target_onnx_dtype,
+                            )
+                        )
+                        remap[inp] = cast_out
                     continue
                 r_name = f"__ponnx_w_{site_id}_c{cand_idx}_{precision}_{w_counter}"
                 w_counter += 1
