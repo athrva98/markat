@@ -770,8 +770,11 @@ def _compute_island_node_costs(
         act_bytes = float(numel * dbytes)
         op = node.enode.op
 
-        if op in _ZERO_LAUNCH_OPS:
+        if op in _ZERO_LAUNCH_OPS or op in _SYMBOLIC_WEIGHT_RECIPE_OPS:
             costs.append((0.0, act_bytes * 0.1 if op == "w_ref" else 0.0, 0.0, 0.0, 0.0))
+        elif op == "slice":
+            # View / split on a fused output: no compute flops or separate heavy launch.
+            costs.append((0.0, act_bytes * 0.25, 0.0, 0.0, 0.0))
         elif op in _LAYOUT_COPY_OPS:
             costs.append((0.0, act_bytes * 2.0, 1.0, 1.0, act_bytes))
         elif op in ("matmul", "conv2d"):
@@ -1614,6 +1617,18 @@ def _materialize_candidate_fx(
         elif op == "cat":
             axis = int(enode.attrs[0]) if enode.attrs else 0
             res = sub_graph.call_function(torch.cat, (tuple(_emit(ch) for ch in refs), axis))
+        elif op == "slice":
+            x_v = _emit(refs[0])
+            dim_s = int(enode.attrs[0])
+            start_s = int(enode.attrs[1])
+            end_s = int(enode.attrs[2])
+            step_s = int(enode.attrs[3]) if len(enode.attrs) >= 4 else 1
+            if step_s == 1:
+                res = sub_graph.call_function(torch.narrow, (x_v, dim_s, start_s, end_s - start_s))
+            else:
+                slices = [slice(None)] * max(dim_s + 1, 1)
+                slices[dim_s] = slice(start_s, end_s, step_s)
+                res = sub_graph.call_function(operator.getitem, (x_v, tuple(slices)))
         else:
             raise ValueError(f"Unsupported e-node op {op!r} in candidate materialization")
 
