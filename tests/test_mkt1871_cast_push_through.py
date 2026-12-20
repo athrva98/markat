@@ -91,3 +91,30 @@ def test_cast_push_through_eliminates_interior_casts_and_preserves_ort_fusion() 
     sess = ort.InferenceSession(m_fp16.SerializeToString(), providers=["CPUExecutionProvider"])
     got = sess.run(None, {sess.get_inputs()[0].name: x.numpy()})[0]
     assert float(np.max(np.abs(got - ref))) < 5e-2
+
+
+def test_pad_with_constant_value_and_clip_with_bounds_not_mismatched() -> None:
+    from onnx import TensorProto, helper, numpy_helper
+    from markat.ponnx.materializer import _eliminate_redundant_cast_pairs
+
+    g = helper.make_graph(
+        [
+            helper.make_node("Cast", ["x"], ["x_fp32"], name="a_exit_cast_fp16_to_fp32", to=TensorProto.FLOAT),
+            helper.make_node("Pad", ["x_fp32", "pads", "cval"], ["p"], mode="constant"),
+            helper.make_node("Clip", ["p", "lo", "hi"], ["c"]),
+            helper.make_node("Cast", ["c"], ["y"], name="b_entry_cast_fp32_to_fp16", to=TensorProto.FLOAT16),
+        ],
+        "g",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT16, [1, 1, 2, 2])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT16, [1, 1, 4, 4])],
+        [
+            numpy_helper.from_array(np.array([0, 0, 1, 1, 0, 0, 1, 1], dtype=np.int64), "pads"),
+            numpy_helper.from_array(np.array(0.0, dtype=np.float32), "cval"),
+            numpy_helper.from_array(np.array(0.0, dtype=np.float32), "lo"),
+            numpy_helper.from_array(np.array(6.0, dtype=np.float32), "hi"),
+        ],
+    )
+    removed = _eliminate_redundant_cast_pairs(g)
+    assert removed == 0
+    m = onnx.helper.make_model(g, opset_imports=[helper.make_opsetid("", 18)])
+    ort.InferenceSession(m.SerializeToString(), providers=["CPUExecutionProvider"])
