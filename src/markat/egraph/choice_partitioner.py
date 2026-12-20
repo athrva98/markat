@@ -204,6 +204,10 @@ def _group_unclaimed_by_module_scope(
         scope = _module_scope_root(node)
         if scope is not None:
             by_scope[scope].append(node)
+    # Do not collapse the entire model into one ChoiceSite when all nodes share
+    # a single top-level wrapper scope (e.g. ``self.inner``, ``self.model``).
+    if len(by_scope) <= 1:
+        return
     for members in by_scope.values():
         if len(members) >= 2:
             anchor = members[0]

@@ -144,7 +144,9 @@ def _tensor_to_proto(name: str, tensor: torch.Tensor) -> TensorProto:
 def _make_value_info(name: str, shape: tuple[Any, ...] | None, dtype: torch.dtype | None) -> ValueInfoProto:
     elem_type = _torch_dtype_to_onnx(dtype)
     if shape is None:
-        return helper.make_tensor_value_info(name, elem_type, None)
+        vi = helper.make_tensor_value_info(name, elem_type, None)
+        vi.type.tensor_type.shape.SetInParent()
+        return vi
     dims: list[int | str | None] = []
     for dim in shape:
         if isinstance(dim, int) and not isinstance(dim, bool):
