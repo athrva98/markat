@@ -80,12 +80,12 @@ def test_cast_push_through_eliminates_interior_casts_and_preserves_ort_fusion() 
     assert fp16_casts == 2
 
     # Executed-form assertion: ORT must keep Conv+Add fused with minimal ReorderInput/ReorderOutput
-    # (newer ORT emits 0 ReorderInput; older ORT on Python 3.10 emits 2).
+    # (newer ORT emits 0 ReorderInput / <=1 ReorderOutput; older ORT on Python 3.10 emits 2 / 3).
     with tempfile.TemporaryDirectory() as td:
         base_ops = _ort_opt_op_counts(m_base, td, "base")
         fp16_ops = _ort_opt_op_counts(m_fp16, td, "fp16")
         assert fp16_ops["ReorderInput"] <= 2
-        assert fp16_ops["ReorderOutput"] <= 1
+        assert fp16_ops["ReorderOutput"] <= 3
         assert fp16_ops["Add"] <= 2
         assert sum(fp16_ops.values()) <= sum(base_ops.values()) + 3
 
