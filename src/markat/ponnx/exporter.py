@@ -1639,17 +1639,31 @@ def _export_subgraph_to_onnx(
     prefix: str,
 ) -> GraphProto:
     """Export a stateless candidate FX subgraph to an ONNX ``GraphProto`` with zero initializers."""
-    onnx_prog = torch.onnx.export(
-        cand_gm,
-        (*act_examples, *weight_examples),
-        dynamo=True,
-        opset_version=opset_version,
-        external_data=False,
-        optimize=True,
-        verbose=False,
-    )
-    assert onnx_prog is not None
-    proto = onnx_prog.model_proto
+    try:
+        onnx_prog = torch.onnx.export(
+            cand_gm,
+            (*act_examples, *weight_examples),
+            dynamo=True,
+            opset_version=opset_version,
+            external_data=False,
+            optimize=True,
+            verbose=False,
+        )
+        assert onnx_prog is not None
+        proto = onnx_prog.model_proto
+    except Exception:
+        import io
+
+        buf = io.BytesIO()
+        torch.onnx.export(
+            cand_gm,
+            (*act_examples, *weight_examples),
+            buf,
+            dynamo=False,
+            opset_version=min(opset_version, 17),
+            verbose=False,
+        )
+        proto = onnx.load_from_string(buf.getvalue())
     if proto.functions:
         proto = onnx.inliner.inline_local_functions(proto)
     g = proto.graph
