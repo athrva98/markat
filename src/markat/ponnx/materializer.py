@@ -628,39 +628,50 @@ def _eliminate_redundant_cast_pairs(graph: onnx.GraphProto) -> int:
         return None
 
     low_dtypes = {onnx.TensorProto.FLOAT16, onnx.TensorProto.BFLOAT16}
-    consumer_counts: dict[str, int] = {}
+    consumers_by_tensor: dict[str, list[onnx.NodeProto]] = {}
     for node in graph.node:
         for inp in node.input:
             if inp:
-                consumer_counts[inp] = consumer_counts.get(inp, 0) + 1
+                consumers_by_tensor.setdefault(inp, []).append(node)
     graph_outputs = {vi.name for vi in graph.output}
 
-    # Build remap: output of second Cast -> input of first Cast when types round-trip.
+    # Build remap: output of entry Cast -> input of exit Cast whenever *all*
+    # consumers of the intermediate FP32 tensor are matching entry Casts.
+    # Handles residual fanout (consumer_count >= 2) across Conv/ViT blocks.
     remap: dict[str, str] = {}
     drop_ids: set[int] = set()
-    for idx, node in enumerate(graph.node):
-        to2 = _cast_to(node)
-        if to2 not in low_dtypes or len(node.input) != 1 or len(node.output) != 1:
+    for prod in graph.node:
+        if _cast_to(prod) != onnx.TensorProto.FLOAT or len(prod.input) != 1 or len(prod.output) != 1:
             continue
-        mid = node.input[0]
-        if mid in graph_outputs or consumer_counts.get(mid, 0) != 1:
+        mid = prod.output[0]
+        if mid in graph_outputs:
             continue
-        prod = producer_by_out.get(mid)
-        if prod is None or _cast_to(prod) != onnx.TensorProto.FLOAT or len(prod.input) != 1:
+        consumers = consumers_by_tensor.get(mid, [])
+        if not consumers:
             continue
-        prec_tag = "fp16" if to2 == onnx.TensorProto.FLOAT16 else "bf16"
-        if not (
-            prod.name.endswith(f"_exit_cast_{prec_tag}_to_fp32")
-            and node.name.endswith(f"_entry_cast_fp32_to_{prec_tag}")
+        prec_tag: str | None = None
+        if prod.name.endswith("_exit_cast_fp16_to_fp32"):
+            prec_tag = "fp16"
+            expected_to = onnx.TensorProto.FLOAT16
+        elif prod.name.endswith("_exit_cast_bf16_to_fp32"):
+            prec_tag = "bf16"
+            expected_to = onnx.TensorProto.BFLOAT16
+        if prec_tag is None:
+            continue
+        if not all(
+            _cast_to(c) == expected_to
+            and len(c.input) == 1
+            and len(c.output) == 1
+            and c.output[0] not in graph_outputs
+            and c.name.endswith(f"_entry_cast_fp32_to_{prec_tag}")
+            for c in consumers
         ):
             continue
         src = prod.input[0]
-        # Avoid re-creating a cycle or dropping a graph output.
-        if node.output[0] in graph_outputs:
-            continue
-        remap[node.output[0]] = src
-        drop_ids.add(id(node))
         drop_ids.add(id(prod))
+        for c in consumers:
+            remap[c.output[0]] = src
+            drop_ids.add(id(c))
 
     if not remap:
         return 0

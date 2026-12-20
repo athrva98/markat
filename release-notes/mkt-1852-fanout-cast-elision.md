@@ -1,0 +1,2 @@
+### Fixed
+- Extended `_eliminate_redundant_cast_pairs()` in `src/markat/ponnx/materializer.py` to handle residual fanout (`len(consumers) >= 2`) whenever all consumers of an FP16/BF16 site's exit `Cast(low->fp32)` are matching entry `Cast(fp32->low)` nodes, eliminating dozens of redundant `Cast` kernels across ResNet, MobileNet, ConvNeXt, MobileViT, ViT, DINOv2, and Depth-Anything residual skip connections (MKT-1852).
