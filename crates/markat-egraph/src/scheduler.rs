@@ -131,7 +131,27 @@ pub fn classify_rule(name: &str) -> RuleClass {
         | "matmul_concat_fuse"
         | "ortho_mul_cancel"
         | "ortho_mul_sdpa"
-        | "detach_elision" => RuleClass::Shrinking,
+        | "detach_elision"
+        | "conv_bn_fold"
+        | "conv_bn_fold_4arg"
+        | "conv_bn_fold_no_affine"
+        | "linear_bn_fold"
+        | "linear_bn_fold_4arg"
+        | "linear_bn_fold_no_affine"
+        | "conv_transpose_bn_fold"
+        | "conv_transpose_bn_fold_4arg"
+        | "conv_transpose_bn_fold_no_affine"
+        | "layernorm_affine_absorption"
+        | "layernorm_affine_absorption_no_bias"
+        | "rmsnorm_affine_absorption"
+        | "film_linear_bias_offset_fold"
+        | "film_affine_fold"
+        | "trailing_scale_conv_fold"
+        | "trailing_scale_linear_fold"
+        | "per_channel_scale_linear_fold"
+        | "per_channel_scale_conv_fold"
+        | "matmul_horizontal_fuse"
+        | "matmul_bias_horizontal_fuse" => RuleClass::Shrinking,
         "matmul_assoc_right"
         | "matmul_assoc_left"
         | "affine_matmul_collapse"
@@ -383,7 +403,7 @@ mod tests {
             assert_eq!(classify_rule_tier(name), RuleTier::Tier2);
         }
         for name in AFFINE_FOLD_RULE_NAMES {
-            assert_eq!(classify_rule_tier(name), RuleTier::Tier2);
+            assert_eq!(classify_rule_tier(name), RuleTier::Tier1);
         }
         for name in MULTISTREAM_ZIPPER_RULE_NAMES {
             assert_eq!(classify_rule_tier(name), RuleTier::Tier2);

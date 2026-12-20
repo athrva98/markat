@@ -1,0 +1,2 @@
+### Changed
+- Classified strictly-shrinking fold and affine absorption rules (`conv_bn_fold*`, `linear_bn_fold*`, `conv_transpose_bn_fold*`, `layernorm_affine_absorption*`, `rmsnorm_affine_absorption`, `film_linear_bias_offset_fold`, `film_affine_fold`, `trailing_scale_*`, `per_channel_scale_*`, `matmul_horizontal_fuse`, `matmul_bias_horizontal_fuse`) as `RuleClass::Shrinking` (Tier 1) in `crates/markat-egraph/src/scheduler.rs` (MKT-1840, #683).
