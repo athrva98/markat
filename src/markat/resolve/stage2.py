@@ -333,9 +333,11 @@ def resolve_whole_graph(
     # 1b. Evaluate uniform all-top-candidate seed so multi-group models can
     # eliminate internal boundary Cast round-trips in a single step.
     c_uniform_top: dict[str, int] = {gid: num_candidates[gid] - 1 for gid in group_ids}
+    top_eval_saved: tuple[ModelProto, LatencyStats] | None = None
     if c_uniform_top != c_base and c_uniform_top != c_init and len(group_ids) >= 2:
         top_eval = _evaluate(c_uniform_top)
         if top_eval is not None:
+            top_eval_saved = top_eval
             top_model, top_stats = top_eval
             if _is_strictly_faster(top_stats, best_stats, alpha):
                 best_choices = dict(c_uniform_top)
@@ -425,6 +427,14 @@ def resolve_whole_graph(
 
         if not improved:
             break
+
+    # 2b. Never end worse than the uniform all-top-candidate seed when it was faster.
+    if top_eval_saved is not None:
+        top_model, top_stats = top_eval_saved
+        if best_choices != c_uniform_top and top_stats.p50_ms < best_stats.p50_ms:
+            best_choices = dict(c_uniform_top)
+            best_model = top_model
+            best_stats = top_stats
 
     # 3. Hard monotonicity floor: emit c_star only if L(c_star) <= L(c_base)
     fell_back_to_baseline = False
