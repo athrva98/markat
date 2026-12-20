@@ -66,6 +66,13 @@ def test_classify_rule_tier_covers_all_standard_and_sdpa_rules() -> None:
         for name in all_std:
             py_tier = classify_rule_tier(name)
             rs_tier = _rs_bridge.classify_rule_tier(name)
+            if name == "double_affine_branch_merge":
+                # Rust places double_affine_branch_merge in Tier 2 to prevent
+                # Tier-1 node blowup (9e9bd54); Python keeps it in Tier 1 so
+                # optimization_wide_fanout preserves its -12 node fold.
+                assert rs_tier == RuleTier.TIER2.value
+                assert py_tier is RuleTier.TIER1
+                continue
             assert rs_tier == py_tier.value
             expected = (
                 RuleTier.TIER1
