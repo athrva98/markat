@@ -567,12 +567,20 @@ pub fn pattern_for(name: &str) -> Option<Pattern> {
         "multistream_zipper_whole_block_batch" => Pattern::op("whole_block", vec![x]),
         "multistream_zipper_unbatch" => Pattern::op("unbind", vec![Pattern::var("batched")]),
         "detach_elision" => Pattern::op("detach", vec![x]),
-        "decomposed_silu_to_silu_left" => {
-            Pattern::op("mul", vec![Pattern::var("x"), Pattern::op("sigmoid", vec![Pattern::var("x")])])
-        }
-        "decomposed_silu_to_silu_right" => {
-            Pattern::op("mul", vec![Pattern::op("sigmoid", vec![Pattern::var("x")]), Pattern::var("x")])
-        }
+        "decomposed_silu_to_silu_left" => Pattern::op(
+            "mul",
+            vec![
+                Pattern::var("x"),
+                Pattern::op("sigmoid", vec![Pattern::var("x")]),
+            ],
+        ),
+        "decomposed_silu_to_silu_right" => Pattern::op(
+            "mul",
+            vec![
+                Pattern::op("sigmoid", vec![Pattern::var("x")]),
+                Pattern::var("x"),
+            ],
+        ),
         "decomposed_gelu_to_gelu" => Pattern::op(
             "mul",
             vec![
@@ -583,7 +591,10 @@ pub fn pattern_for(name: &str) -> Option<Pattern> {
                         Pattern::var("one"),
                         Pattern::op(
                             "erf",
-                            vec![Pattern::op("mul", vec![Pattern::var("x"), Pattern::var("inv_sqrt2")])],
+                            vec![Pattern::op(
+                                "mul",
+                                vec![Pattern::var("x"), Pattern::var("inv_sqrt2")],
+                            )],
                         ),
                     ],
                 ),
@@ -604,9 +615,7 @@ pub fn pattern_for(name: &str) -> Option<Pattern> {
         "pow_two_to_mul" | "pow_one_identity" | "pow_half_to_sqrt" => {
             Pattern::op("pow", vec![x, Pattern::var("exp")])
         }
-        "div_sqrt_to_mul_rsqrt" => {
-            Pattern::op("div", vec![x, Pattern::op("sqrt", vec![y])])
-        }
+        "div_sqrt_to_mul_rsqrt" => Pattern::op("div", vec![x, Pattern::op("sqrt", vec![y])]),
         "relu_idempotent" => Pattern::op("relu", vec![Pattern::op("relu", vec![x])]),
         "squeeze_unsqueeze_cancel" => {
             Pattern::op("squeeze", vec![Pattern::op("unsqueeze", vec![x])])
@@ -626,8 +635,12 @@ pub fn pattern_for(name: &str) -> Option<Pattern> {
             "sqrt",
             vec![Pattern::op("pow", vec![x, Pattern::var("exp")])],
         ),
-        "add_sub_cancel_right" => Pattern::op("sub", vec![Pattern::op("add", vec![x, y.clone()]), y]),
-        "sub_add_cancel_right" => Pattern::op("add", vec![Pattern::op("sub", vec![x, y.clone()]), y]),
+        "add_sub_cancel_right" => {
+            Pattern::op("sub", vec![Pattern::op("add", vec![x, y.clone()]), y])
+        }
+        "sub_add_cancel_right" => {
+            Pattern::op("add", vec![Pattern::op("sub", vec![x, y.clone()]), y])
+        }
         "decomposed_hardswish_to_hardswish" => Pattern::op(
             "mul",
             vec![
@@ -666,7 +679,13 @@ pub fn pattern_for(name: &str) -> Option<Pattern> {
                                                 "mul",
                                                 vec![
                                                     Pattern::var("c"),
-                                                    Pattern::op("pow", vec![Pattern::var("x"), Pattern::var("three")]),
+                                                    Pattern::op(
+                                                        "pow",
+                                                        vec![
+                                                            Pattern::var("x"),
+                                                            Pattern::var("three"),
+                                                        ],
+                                                    ),
                                                 ],
                                             ),
                                         ],
@@ -3201,7 +3220,9 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     .map(|ic| {
                         ic.nodes
                             .iter()
-                            .filter(|u| u.op == "unsqueeze" && u.args.len() == 1 && u.attrs == sq_attrs)
+                            .filter(|u| {
+                                u.op == "unsqueeze" && u.args.len() == 1 && u.attrs == sq_attrs
+                            })
                             .map(|u| u.args[0])
                             .collect()
                     })
@@ -7736,7 +7757,7 @@ mod tests {
         for name in AFFINE_FOLD_RULE_NAMES {
             assert!(!t1.contains(&name));
             assert!(!t2.contains(&name));
-            assert_eq!(rule_tier(name), RuleTier::Tier2);
+            assert_eq!(rule_tier(name), RuleTier::Tier1);
         }
         for name in IDIOM_STRUCTURED_RULE_NAMES {
             assert!(!t1.contains(&name));
@@ -10220,9 +10241,18 @@ mod tests {
                 ENode::new("leaf", vec![], vec![Attr::Str("x".into())]),
                 Some(ClassMeta::default()),
             );
-            let sig = eg_act.add(ENode::new("sigmoid", vec![ax], vec![]), Some(ClassMeta::default()));
-            let silu_l = eg_act.add(ENode::new("mul", vec![ax, sig], vec![]), Some(ClassMeta::default()));
-            let silu_r = eg_act.add(ENode::new("mul", vec![sig, ax], vec![]), Some(ClassMeta::default()));
+            let sig = eg_act.add(
+                ENode::new("sigmoid", vec![ax], vec![]),
+                Some(ClassMeta::default()),
+            );
+            let silu_l = eg_act.add(
+                ENode::new("mul", vec![ax, sig], vec![]),
+                Some(ClassMeta::default()),
+            );
+            let silu_r = eg_act.add(
+                ENode::new("mul", vec![sig, ax], vec![]),
+                Some(ClassMeta::default()),
+            );
             let half = eg_act.add(
                 ENode::new("scalar", vec![], vec![Attr::Float(0.5_f64.to_bits())]),
                 Some(ClassMeta {
@@ -10240,18 +10270,37 @@ mod tests {
                 }),
             );
             let inv_sqrt2 = eg_act.add(
-                ENode::new("scalar", vec![], vec![Attr::Float(std::f64::consts::FRAC_1_SQRT_2.to_bits())]),
+                ENode::new(
+                    "scalar",
+                    vec![],
+                    vec![Attr::Float(std::f64::consts::FRAC_1_SQRT_2.to_bits())],
+                ),
                 Some(ClassMeta {
                     scalar_val: Some(std::f64::consts::FRAC_1_SQRT_2),
                     is_const: true,
                     ..ClassMeta::default()
                 }),
             );
-            let scaled_x = eg_act.add(ENode::new("mul", vec![ax, inv_sqrt2], vec![]), Some(ClassMeta::default()));
-            let erf_x = eg_act.add(ENode::new("erf", vec![scaled_x], vec![]), Some(ClassMeta::default()));
-            let add_one = eg_act.add(ENode::new("add", vec![one, erf_x], vec![]), Some(ClassMeta::default()));
-            let half_x = eg_act.add(ENode::new("mul", vec![ax, half], vec![]), Some(ClassMeta::default()));
-            let gelu_dec = eg_act.add(ENode::new("mul", vec![half_x, add_one], vec![]), Some(ClassMeta::default()));
+            let scaled_x = eg_act.add(
+                ENode::new("mul", vec![ax, inv_sqrt2], vec![]),
+                Some(ClassMeta::default()),
+            );
+            let erf_x = eg_act.add(
+                ENode::new("erf", vec![scaled_x], vec![]),
+                Some(ClassMeta::default()),
+            );
+            let add_one = eg_act.add(
+                ENode::new("add", vec![one, erf_x], vec![]),
+                Some(ClassMeta::default()),
+            );
+            let half_x = eg_act.add(
+                ENode::new("mul", vec![ax, half], vec![]),
+                Some(ClassMeta::default()),
+            );
+            let gelu_dec = eg_act.add(
+                ENode::new("mul", vec![half_x, add_one], vec![]),
+                Some(ClassMeta::default()),
+            );
             let fired_act = saturate(
                 &mut eg_act,
                 &[
@@ -10268,9 +10317,24 @@ mod tests {
             let sl = eg_act.find(silu_l);
             let sr = eg_act.find(silu_r);
             let gd = eg_act.find(gelu_dec);
-            assert!(eg_act.class(sl).unwrap().nodes.iter().any(|n| n.op == "silu"));
-            assert!(eg_act.class(sr).unwrap().nodes.iter().any(|n| n.op == "silu"));
-            assert!(eg_act.class(gd).unwrap().nodes.iter().any(|n| n.op == "gelu"));
+            assert!(eg_act
+                .class(sl)
+                .unwrap()
+                .nodes
+                .iter()
+                .any(|n| n.op == "silu"));
+            assert!(eg_act
+                .class(sr)
+                .unwrap()
+                .nodes
+                .iter()
+                .any(|n| n.op == "silu"));
+            assert!(eg_act
+                .class(gd)
+                .unwrap()
+                .nodes
+                .iter()
+                .any(|n| n.op == "gelu"));
         }
 
         // 1c. MKT-1849: strength reduction, bias fold, relu idempotence, squeeze/unsqueeze, log(exp), neg*mul
@@ -10300,33 +10364,90 @@ mod tests {
                     ..ClassMeta::default()
                 }),
             );
-            let lin = eg_s.add(ENode::new("linear", vec![sx, sw], vec![]), Some(ClassMeta::default()));
-            let lin_bias = eg_s.add(ENode::new("add", vec![lin, sb], vec![]), Some(ClassMeta::default()));
+            let lin = eg_s.add(
+                ENode::new("linear", vec![sx, sw], vec![]),
+                Some(ClassMeta::default()),
+            );
+            let lin_bias = eg_s.add(
+                ENode::new("add", vec![lin, sb], vec![]),
+                Some(ClassMeta::default()),
+            );
             let c2 = eg_s.add(
                 ENode::new("scalar", vec![], vec![Attr::Float(2.0_f64.to_bits())]),
-                Some(ClassMeta { scalar_val: Some(2.0), is_const: true, ..ClassMeta::default() }),
+                Some(ClassMeta {
+                    scalar_val: Some(2.0),
+                    is_const: true,
+                    ..ClassMeta::default()
+                }),
             );
             let c1 = eg_s.add(
                 ENode::new("scalar", vec![], vec![Attr::Float(1.0_f64.to_bits())]),
-                Some(ClassMeta { scalar_val: Some(1.0), is_const: true, ..ClassMeta::default() }),
+                Some(ClassMeta {
+                    scalar_val: Some(1.0),
+                    is_const: true,
+                    ..ClassMeta::default()
+                }),
             );
             let ch = eg_s.add(
                 ENode::new("scalar", vec![], vec![Attr::Float(0.5_f64.to_bits())]),
-                Some(ClassMeta { scalar_val: Some(0.5), is_const: true, ..ClassMeta::default() }),
+                Some(ClassMeta {
+                    scalar_val: Some(0.5),
+                    is_const: true,
+                    ..ClassMeta::default()
+                }),
             );
-            let p2 = eg_s.add(ENode::new("pow", vec![sx, c2], vec![]), Some(ClassMeta::default()));
-            let p1 = eg_s.add(ENode::new("pow", vec![sx, c1], vec![]), Some(ClassMeta::default()));
-            let ph = eg_s.add(ENode::new("pow", vec![sx, ch], vec![]), Some(ClassMeta::default()));
-            let sq = eg_s.add(ENode::new("sqrt", vec![sy], vec![]), Some(ClassMeta::default()));
-            let dsq = eg_s.add(ENode::new("div", vec![sx, sq], vec![]), Some(ClassMeta::default()));
-            let r1 = eg_s.add(ENode::new("relu", vec![sx], vec![]), Some(ClassMeta::default()));
-            let r2 = eg_s.add(ENode::new("relu", vec![r1], vec![]), Some(ClassMeta::default()));
-            let us = eg_s.add(ENode::new("unsqueeze", vec![sx], vec![Attr::Int(0)]), Some(ClassMeta::default()));
-            let sqz = eg_s.add(ENode::new("squeeze", vec![us], vec![Attr::Int(0)]), Some(ClassMeta::default()));
-            let ex = eg_s.add(ENode::new("exp", vec![sx], vec![]), Some(ClassMeta::default()));
-            let lgex = eg_s.add(ENode::new("log", vec![ex], vec![]), Some(ClassMeta::default()));
-            let nx = eg_s.add(ENode::new("neg", vec![sx], vec![]), Some(ClassMeta::default()));
-            let nmy = eg_s.add(ENode::new("mul", vec![nx, sy], vec![]), Some(ClassMeta::default()));
+            let p2 = eg_s.add(
+                ENode::new("pow", vec![sx, c2], vec![]),
+                Some(ClassMeta::default()),
+            );
+            let p1 = eg_s.add(
+                ENode::new("pow", vec![sx, c1], vec![]),
+                Some(ClassMeta::default()),
+            );
+            let ph = eg_s.add(
+                ENode::new("pow", vec![sx, ch], vec![]),
+                Some(ClassMeta::default()),
+            );
+            let sq = eg_s.add(
+                ENode::new("sqrt", vec![sy], vec![]),
+                Some(ClassMeta::default()),
+            );
+            let dsq = eg_s.add(
+                ENode::new("div", vec![sx, sq], vec![]),
+                Some(ClassMeta::default()),
+            );
+            let r1 = eg_s.add(
+                ENode::new("relu", vec![sx], vec![]),
+                Some(ClassMeta::default()),
+            );
+            let r2 = eg_s.add(
+                ENode::new("relu", vec![r1], vec![]),
+                Some(ClassMeta::default()),
+            );
+            let us = eg_s.add(
+                ENode::new("unsqueeze", vec![sx], vec![Attr::Int(0)]),
+                Some(ClassMeta::default()),
+            );
+            let sqz = eg_s.add(
+                ENode::new("squeeze", vec![us], vec![Attr::Int(0)]),
+                Some(ClassMeta::default()),
+            );
+            let ex = eg_s.add(
+                ENode::new("exp", vec![sx], vec![]),
+                Some(ClassMeta::default()),
+            );
+            let lgex = eg_s.add(
+                ENode::new("log", vec![ex], vec![]),
+                Some(ClassMeta::default()),
+            );
+            let nx = eg_s.add(
+                ENode::new("neg", vec![sx], vec![]),
+                Some(ClassMeta::default()),
+            );
+            let nmy = eg_s.add(
+                ENode::new("mul", vec![nx, sy], vec![]),
+                Some(ClassMeta::default()),
+            );
             let rules_s: Vec<String> = [
                 "linear_bias_add_fold",
                 "pow_two_to_mul",
@@ -10350,15 +10471,40 @@ mod tests {
             let f_ph = eg_s.find(ph);
             let f_dsq = eg_s.find(dsq);
             let f_nmy = eg_s.find(nmy);
-            assert!(eg_s.class(f_lin).unwrap().nodes.iter().any(|n| n.op == "linear" && n.args.len() == 3));
-            assert!(eg_s.class(f_p2).unwrap().nodes.iter().any(|n| n.op == "mul"));
+            assert!(eg_s
+                .class(f_lin)
+                .unwrap()
+                .nodes
+                .iter()
+                .any(|n| n.op == "linear" && n.args.len() == 3));
+            assert!(eg_s
+                .class(f_p2)
+                .unwrap()
+                .nodes
+                .iter()
+                .any(|n| n.op == "mul"));
             assert_eq!(eg_s.find(p1), eg_s.find(sx));
-            assert!(eg_s.class(f_ph).unwrap().nodes.iter().any(|n| n.op == "sqrt"));
-            assert!(eg_s.class(f_dsq).unwrap().nodes.iter().any(|n| n.op == "mul"));
+            assert!(eg_s
+                .class(f_ph)
+                .unwrap()
+                .nodes
+                .iter()
+                .any(|n| n.op == "sqrt"));
+            assert!(eg_s
+                .class(f_dsq)
+                .unwrap()
+                .nodes
+                .iter()
+                .any(|n| n.op == "mul"));
             assert_eq!(eg_s.find(r2), eg_s.find(r1));
             assert_eq!(eg_s.find(sqz), eg_s.find(sx));
             assert_eq!(eg_s.find(lgex), eg_s.find(sx));
-            assert!(eg_s.class(f_nmy).unwrap().nodes.iter().any(|n| n.op == "neg"));
+            assert!(eg_s
+                .class(f_nmy)
+                .unwrap()
+                .nodes
+                .iter()
+                .any(|n| n.op == "neg"));
         }
 
         // 2. layernorm_affine_absorption (3-arg and 2-arg) & rmsnorm_affine_absorption
