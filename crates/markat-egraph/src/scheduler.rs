@@ -158,9 +158,9 @@ pub fn classify_rule(name: &str) -> RuleClass {
         | "relu_idempotent"
         | "squeeze_unsqueeze_cancel"
         | "log_exp_cancel"
+        | "double_affine_branch_merge"
         | "neg_mul_left" => RuleClass::Shrinking,
         "matmul_assoc_right"
-        | "double_affine_branch_merge"
         | "matmul_assoc_left"
         | "affine_matmul_collapse"
         | "matmul_transpose_assoc_right"
@@ -404,8 +404,8 @@ mod tests {
                 RuleTier::Tier2 => tier2_count += 1,
             }
         }
-        assert_eq!(tier1_count, 33);
-        assert_eq!(tier2_count, 49);
+        assert_eq!(tier1_count, 34);
+        assert_eq!(tier2_count, 48);
 
         for name in SDPA_HEAD_RULE_NAMES {
             assert_eq!(classify_rule_tier(name), RuleTier::Tier2);

@@ -8383,7 +8383,6 @@ fn scheduler_classification_partitions_standard_rules() {
         vec![
             "affine_matmul_collapse",
             "concat_matmul_fuse",
-            "double_affine_branch_merge",
             "matmul_assoc_left",
             "matmul_assoc_right",
             "matmul_permute_assoc_left",

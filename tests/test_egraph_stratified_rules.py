@@ -3,7 +3,7 @@
 Verifies that:
 - Every standard and layout rewrite rule is partitioned deterministically into
   Tier 1 (directed collapse / shrinking) and Tier 2 (choice-preserving tactics)
-  in both Rust (``crates/markat-egraph``) and Python (``markat.egraph.scheduler``).
+  in Rust (``crates/markat-egraph``), the single source of truth.
 - ``saturate_stratified`` runs Tier 1 to fixed point under its own budget before
   running Tier 2 under isolated node and iteration budgets.
 - All scheduling and budget checks depend strictly on deterministic counts and
@@ -16,13 +16,6 @@ import pytest
 
 from markat.egraph import _rs_bridge
 from markat.egraph.core import ClassMeta, ENode
-from markat.egraph.scheduler import (
-    RuleClass,
-    RuleTier,
-    classify_rule,
-    classify_rule_tier,
-    partition_rules_by_tier,
-)
 
 HAVE_RS = _rs_bridge.rust_extension_available()
 
@@ -34,64 +27,38 @@ def _make_mat_meta(rows: int, cols: int) -> ClassMeta:
 # -- RuleTier & classification ------------------------------------------------
 
 
-def test_rule_tier_ranks_and_class_mapping() -> None:
-    """Happy path: Tier 1 ranks before Tier 2; Shrinking maps to Tier 1,
-    Bridge and Expansive map to Tier 2."""
-    assert RuleTier.TIER1.value == "tier1"
-    assert RuleTier.TIER2.value == "tier2"
-    assert RuleTier.TIER1.rank < RuleTier.TIER2.rank
-    assert RuleClass.SHRINKING.tier is RuleTier.TIER1
-    assert RuleClass.BRIDGE.tier is RuleTier.TIER2
-    assert RuleClass.EXPANSIVE.tier is RuleTier.TIER2
-
-
 def test_classify_rule_tier_covers_all_standard_and_sdpa_rules() -> None:
-    """Happy path: Rust and Python agree on every standard and SDPA head rule."""
-    assert classify_rule_tier("double_neg") is RuleTier.TIER1
-    assert classify_rule_tier("add_zero_right") is RuleTier.TIER1
-    assert classify_rule_tier("layout_canonical_reshape") is RuleTier.TIER1
-    assert classify_rule_tier("transpose_matmul_duality") is RuleTier.TIER2
-    assert classify_rule_tier("layout_pushdown_transpose_relu") is RuleTier.TIER2
-    assert classify_rule_tier("matmul_assoc_right") is RuleTier.TIER2
-    assert classify_rule_tier("sdpa_head_split_transpose") is RuleTier.TIER2
-    assert classify_rule_tier("sdpa_head_split_permute") is RuleTier.TIER2
+    """Happy path: Rust classifies every standard and SDPA head rule."""
+    assert _rs_bridge.classify_rule_tier("double_neg") == "tier1"
+    assert _rs_bridge.classify_rule_tier("add_zero_right") == "tier1"
+    assert _rs_bridge.classify_rule_tier("layout_canonical_reshape") == "tier1"
+    assert _rs_bridge.classify_rule_tier("double_affine_branch_merge") == "tier1"
+    assert _rs_bridge.classify_rule_tier("transpose_matmul_duality") == "tier2"
+    assert _rs_bridge.classify_rule_tier("layout_pushdown_transpose_relu") == "tier2"
+    assert _rs_bridge.classify_rule_tier("matmul_assoc_right") == "tier2"
+    assert _rs_bridge.classify_rule_tier("sdpa_head_split_transpose") == "tier2"
+    assert _rs_bridge.classify_rule_tier("sdpa_head_split_permute") == "tier2"
 
-    if HAVE_RS:
-        all_std = _rs_bridge.standard_rule_names()
-        t1 = _rs_bridge.tier1_rule_names()
-        t2 = _rs_bridge.tier2_rule_names()
-        assert len(t1) + len(t2) == len(all_std)
-        assert set(t1).isdisjoint(set(t2))
-        assert set(t1) | set(t2) == set(all_std)
-        for name in all_std:
-            py_tier = classify_rule_tier(name)
-            rs_tier = _rs_bridge.classify_rule_tier(name)
-            if name == "double_affine_branch_merge":
-                # Rust places double_affine_branch_merge in Tier 2 to prevent
-                # Tier-1 node blowup (9e9bd54); Python keeps it in Tier 1 so
-                # optimization_wide_fanout preserves its -12 node fold.
-                assert rs_tier == RuleTier.TIER2.value
-                assert py_tier is RuleTier.TIER1
-                continue
-            assert rs_tier == py_tier.value
-            expected = (
-                RuleTier.TIER1
-                if classify_rule(name) is RuleClass.SHRINKING
-                else RuleTier.TIER2
-            )
-            assert py_tier is expected
+    all_std = _rs_bridge.standard_rule_names()
+    t1 = _rs_bridge.tier1_rule_names()
+    t2 = _rs_bridge.tier2_rule_names()
+    assert len(t1) + len(t2) == len(all_std)
+    assert set(t1).isdisjoint(set(t2))
+    assert set(t1) | set(t2) == set(all_std)
+    for name in t1:
+        assert _rs_bridge.classify_rule_tier(name) == "tier1"
+    for name in t2:
+        assert _rs_bridge.classify_rule_tier(name) == "tier2"
 
 
 def test_classify_rule_tier_fallback_and_invalid_inputs() -> None:
     """Fallback & invalid inputs: unknown/empty names fall back to Tier 2;
     non-string rule names raise TypeError."""
-    assert classify_rule_tier("unknown_rule_name") is RuleTier.TIER2
-    assert classify_rule_tier("") is RuleTier.TIER2
-    assert classify_rule_tier("layout_canonical_unknown") is RuleTier.TIER2
+    assert _rs_bridge.classify_rule_tier("unknown_rule_name") == "tier2"
+    assert _rs_bridge.classify_rule_tier("") == "tier2"
+    assert _rs_bridge.classify_rule_tier("layout_canonical_unknown") == "tier2"
 
     for bad in (None, 123, b"double_neg"):
-        with pytest.raises(TypeError):
-            classify_rule_tier(bad)  # type: ignore[arg-type]
         with pytest.raises(TypeError):
             _rs_bridge.classify_rule_tier(bad)  # type: ignore[arg-type]
 
@@ -99,7 +66,7 @@ def test_classify_rule_tier_fallback_and_invalid_inputs() -> None:
 def test_partition_rules_by_tier_preserves_order_and_duplicates() -> None:
     """Happy path + boundary: partitioning preserves caller order and
     duplicates within each tier, and handles empty sequences."""
-    assert partition_rules_by_tier([]) == ([], [])
+    assert _rs_bridge.partition_rules_by_tier([]) == ([], [])
     names = [
         "matmul_assoc_right",
         "double_neg",
@@ -108,7 +75,7 @@ def test_partition_rules_by_tier_preserves_order_and_duplicates() -> None:
         "double_neg",
         "unknown_rule",
     ]
-    tier1, tier2 = partition_rules_by_tier(names)
+    tier1, tier2 = _rs_bridge.partition_rules_by_tier(names)
     assert tier1 == ["double_neg", "sub_zero", "double_neg"]
     assert tier2 == [
         "matmul_assoc_right",
@@ -116,7 +83,7 @@ def test_partition_rules_by_tier_preserves_order_and_duplicates() -> None:
         "unknown_rule",
     ]
     with pytest.raises(TypeError):
-        partition_rules_by_tier(["double_neg", 42])  # type: ignore[list-item]
+        _rs_bridge.partition_rules_by_tier(["double_neg", 42])  # type: ignore[list-item]
 
 
 def test_rs_bridge_tier_helpers_slot_algebra_and_missing_backend(
@@ -135,7 +102,7 @@ def test_rs_bridge_tier_helpers_slot_algebra_and_missing_backend(
     class _StubRustEGraph:
         @staticmethod
         def classify_rule_tier(name: str) -> str:
-            return classify_rule_tier(name).value
+            return "tier1" if name in ("double_neg", "layout_canonical_permute") else "tier2"
 
         @staticmethod
         def tier1_rule_names() -> list[str]:

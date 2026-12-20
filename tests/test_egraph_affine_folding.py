@@ -18,7 +18,7 @@ from markat.egraph._rs_bridge import (
 )
 from markat.egraph.core import ClassMeta, ENode
 from markat.egraph.lazy_weights import WeightRecipeEvaluator
-from markat.egraph.scheduler import RuleTier, classify_rule_tier
+from markat.egraph._rs_bridge import classify_rule_tier
 
 HAVE_RS = rust_extension_available()
 
@@ -99,7 +99,7 @@ def _eval_weight_cid(
 
 def test_affine_folding_rules_registered_as_tier2() -> None:
     for name in AFFINE_FOLD_RULES:
-        assert classify_rule_tier(name) is RuleTier.TIER2
+        assert classify_rule_tier(name) == "tier2"
     if not HAVE_RS:
         return
     std = set(standard_rule_names())

@@ -43,7 +43,6 @@ from markat.egraph.core import (
     interval_neg,
 )
 from markat.egraph.lazy_weights import is_symbolic_weight_op, propagate_weight_meta
-from markat.egraph.scheduler import partition_rules_by_tier
 from markat.egraph.slots import Layout, SymDim, canonical_dim, slot_algebra_enabled
 
 try:  # optional compiled acceleration
@@ -130,6 +129,20 @@ def classify_rule_tier(name: str, backend: Any = None) -> str:
     if not isinstance(name, str):
         raise TypeError(f"rule name must be a string, got {type(name).__name__}")
     return str(_require_rs_module(backend).RustEGraph.classify_rule_tier(name))
+
+
+def partition_rules_by_tier(
+    rules: Any, backend: Any = None
+) -> tuple[list[str], list[str]]:
+    """Split rule names into ``(tier1, tier2)`` using Rust as single source of truth."""
+    tier1: list[str] = []
+    tier2: list[str] = []
+    for name in rules:
+        if classify_rule_tier(name, backend=backend) == "tier1":
+            tier1.append(name)
+        else:
+            tier2.append(name)
+    return tier1, tier2
 
 
 def _filtered_tier_names(raw_names: Any) -> list[str]:
@@ -1020,6 +1033,7 @@ def make_egraph() -> EGraphEngine:
 __all__ = [
     "EGraphEngine",
     "classify_rule_tier",
+    "partition_rules_by_tier",
     "make_egraph",
     "require_rust_extension",
     "rust_extension_available",
