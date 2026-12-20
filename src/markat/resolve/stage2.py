@@ -300,7 +300,7 @@ def resolve_whole_graph(
         eval_cache[key] = (model, stats)
         return model, stats
 
-    base_eval = _evaluate(c_base, enable_profiling=True)
+    base_eval = _evaluate(c_base, enable_profiling=False)
     assert base_eval is not None  # max_evaluations >= 1 guarantees baseline runs
     base_model, baseline_stats = base_eval
 
@@ -309,7 +309,7 @@ def resolve_whole_graph(
         best_model = base_model
         best_stats = baseline_stats
     else:
-        init_eval = _evaluate(c_init, enable_profiling=True)
+        init_eval = _evaluate(c_init, enable_profiling=False)
         if init_eval is None:
             onnx.checker.check_model(base_model)
             lockfile = PonnXLockfile(
