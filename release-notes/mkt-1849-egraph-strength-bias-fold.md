@@ -1,0 +1,2 @@
+### Added
+- Added 11 native Tier-1 Shrinking Rust e-graph rules to `UNIFIED_PORTED_RULE_NAMES` in `crates/markat-egraph/src/rules.rs` and `scheduler.rs`: `linear_bias_add_fold`, `conv1d_bias_add_fold`, `conv2d_bias_add_fold`, `pow_two_to_mul`, `pow_one_identity`, `pow_half_to_sqrt`, `div_sqrt_to_mul_rsqrt`, `relu_idempotent`, `squeeze_unsqueeze_cancel`, `log_exp_cancel`, and `neg_mul_left` (MKT-1849, #697).

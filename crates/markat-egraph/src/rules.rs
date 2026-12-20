@@ -174,11 +174,22 @@ pub const MULTISTREAM_ZIPPER_RULE_NAMES: [&str; 10] = [
 ];
 
 /// Ported external pass rules for unified e-graph mode (MKT-1826).
-pub const UNIFIED_PORTED_RULE_NAMES: [&str; 14] = [
+pub const UNIFIED_PORTED_RULE_NAMES: [&str; 25] = [
     "detach_elision",
     "decomposed_silu_to_silu_left",
     "decomposed_silu_to_silu_right",
     "decomposed_gelu_to_gelu",
+    "linear_bias_add_fold",
+    "conv1d_bias_add_fold",
+    "conv2d_bias_add_fold",
+    "pow_two_to_mul",
+    "pow_one_identity",
+    "pow_half_to_sqrt",
+    "div_sqrt_to_mul_rsqrt",
+    "relu_idempotent",
+    "squeeze_unsqueeze_cancel",
+    "log_exp_cancel",
+    "neg_mul_left",
     "layernorm_affine_absorption",
     "layernorm_affine_absorption_no_bias",
     "rmsnorm_affine_absorption",
@@ -564,6 +575,30 @@ pub fn pattern_for(name: &str) -> Option<Pattern> {
                 ),
             ],
         ),
+        "linear_bias_add_fold" => Pattern::op(
+            "add",
+            vec![Pattern::op("linear", vec![x, w]), Pattern::var("b")],
+        ),
+        "conv1d_bias_add_fold" => Pattern::op(
+            "add",
+            vec![Pattern::op("conv1d", vec![x, w]), Pattern::var("b")],
+        ),
+        "conv2d_bias_add_fold" => Pattern::op(
+            "add",
+            vec![Pattern::op("conv2d", vec![x, w]), Pattern::var("b")],
+        ),
+        "pow_two_to_mul" | "pow_one_identity" | "pow_half_to_sqrt" => {
+            Pattern::op("pow", vec![x, Pattern::var("exp")])
+        }
+        "div_sqrt_to_mul_rsqrt" => {
+            Pattern::op("div", vec![x, Pattern::op("sqrt", vec![y])])
+        }
+        "relu_idempotent" => Pattern::op("relu", vec![Pattern::op("relu", vec![x])]),
+        "squeeze_unsqueeze_cancel" => {
+            Pattern::op("squeeze", vec![Pattern::op("unsqueeze", vec![x])])
+        }
+        "log_exp_cancel" => Pattern::op("log", vec![Pattern::op("exp", vec![x])]),
+        "neg_mul_left" => Pattern::op("mul", vec![Pattern::op("neg", vec![x]), y]),
         "layernorm_affine_absorption" => Pattern::op(
             "matmul",
             vec![
@@ -2973,6 +3008,139 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                 return Some(add_node(eg, "gelu", vec![x], meta));
             }
             return None;
+        }
+        "linear_bias_add_fold" | "conv1d_bias_add_fold" | "conv2d_bias_add_fold" => {
+            let w_cid = subst_get(subst, "w")?;
+            let b_cid = subst_get(subst, "b")?;
+            let target_op = match name {
+                "linear_bias_add_fold" => "linear",
+                "conv1d_bias_add_fold" => "conv1d",
+                _ => "conv2d",
+            };
+            let w_cls = eg.class(w_cid)?;
+            let b_cls = eg.class(b_cid)?;
+            let out_c = match w_cls.meta.shape.as_deref() {
+                Some([Dim::Int(c), ..]) if *c > 0 => *c,
+                _ => return None,
+            };
+            if !b_cls.meta.is_const {
+                return None;
+            }
+            if b_cls.meta.shape.as_deref() != Some(&[Dim::Int(out_c)]) {
+                return None;
+            }
+            let b_root = eg.find(b_cid);
+            let add_pairs: Vec<(usize, usize)> = eg
+                .class(cid)?
+                .nodes
+                .iter()
+                .filter(|n| n.op == "add" && n.args.len() == 2)
+                .map(|n| (n.args[0], n.args[1]))
+                .collect();
+            let inner_cid = add_pairs.into_iter().find_map(|(a0, a1)| {
+                if eg.find(a1) == b_root {
+                    Some(eg.find(a0))
+                } else {
+                    None
+                }
+            })?;
+            let attrs = eg.class(inner_cid)?.nodes.iter().find_map(|n| {
+                if n.op == target_op && n.args.len() == 2 {
+                    Some(n.attrs.clone())
+                } else {
+                    None
+                }
+            })?;
+            let meta = eg.class(cid)?.meta.clone();
+            return Some(add_node_attrs(
+                eg,
+                target_op,
+                vec![x, w_cid, b_cid],
+                attrs,
+                meta,
+            ));
+        }
+        "pow_two_to_mul" => {
+            let exp = subst_get(subst, "exp")?;
+            if eg
+                .class(exp)
+                .and_then(|c| c.meta.scalar_val)
+                .is_some_and(|v| (v - 2.0).abs() <= 1e-6)
+            {
+                let meta = eg.class(cid)?.meta.clone();
+                return Some(add_node(eg, "mul", vec![x, x], meta));
+            }
+            return None;
+        }
+        "pow_one_identity" => {
+            let exp = subst_get(subst, "exp")?;
+            if eg
+                .class(exp)
+                .and_then(|c| c.meta.scalar_val)
+                .is_some_and(|v| (v - 1.0).abs() <= 1e-6)
+            {
+                return Some(x);
+            }
+            return None;
+        }
+        "pow_half_to_sqrt" => {
+            let exp = subst_get(subst, "exp")?;
+            if eg
+                .class(exp)
+                .and_then(|c| c.meta.scalar_val)
+                .is_some_and(|v| (v - 0.5).abs() <= 1e-6)
+            {
+                let meta = eg.class(cid)?.meta.clone();
+                return Some(add_node(eg, "sqrt", vec![x], meta));
+            }
+            return None;
+        }
+        "div_sqrt_to_mul_rsqrt" => {
+            let y_cid = y?;
+            let meta = eg.class(cid)?.meta.clone();
+            let y_meta = eg.class(y_cid)?.meta.clone();
+            let rsqrt_cid = add_node(eg, "rsqrt", vec![y_cid], y_meta);
+            return Some(add_node(eg, "mul", vec![x, rsqrt_cid], meta));
+        }
+        "relu_idempotent" => {
+            let meta = eg.class(cid)?.meta.clone();
+            return Some(add_node(eg, "relu", vec![x], meta));
+        }
+        "squeeze_unsqueeze_cancel" => {
+            let x_root = eg.find(x);
+            let sq_candidates: Vec<(usize, Vec<Attr>)> = eg
+                .class(cid)?
+                .nodes
+                .iter()
+                .filter(|n| n.op == "squeeze" && n.args.len() == 1 && n.attrs.len() == 1)
+                .map(|n| (n.args[0], n.attrs.clone()))
+                .collect();
+            for (sq_arg, sq_attrs) in sq_candidates {
+                let inner_cid = eg.find(sq_arg);
+                let us_args: Vec<usize> = eg
+                    .class(inner_cid)
+                    .map(|ic| {
+                        ic.nodes
+                            .iter()
+                            .filter(|u| u.op == "unsqueeze" && u.args.len() == 1 && u.attrs == sq_attrs)
+                            .map(|u| u.args[0])
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for ua in us_args {
+                    if eg.find(ua) == x_root {
+                        return Some(x);
+                    }
+                }
+            }
+            return None;
+        }
+        "log_exp_cancel" => return Some(x),
+        "neg_mul_left" => {
+            let y_cid = y?;
+            let meta = eg.class(cid)?.meta.clone();
+            let prod = add_node(eg, "mul", vec![x, y_cid], meta.clone());
+            return Some(add_node(eg, "neg", vec![prod], meta));
         }
         "layernorm_affine_absorption" => {
             return apply_layernorm_affine_absorption(eg, cid, x, subst, true);
@@ -9938,6 +10106,94 @@ mod tests {
             assert!(eg_act.class(sl).unwrap().nodes.iter().any(|n| n.op == "silu"));
             assert!(eg_act.class(sr).unwrap().nodes.iter().any(|n| n.op == "silu"));
             assert!(eg_act.class(gd).unwrap().nodes.iter().any(|n| n.op == "gelu"));
+        }
+
+        // 1c. MKT-1849: strength reduction, bias fold, relu idempotence, squeeze/unsqueeze, log(exp), neg*mul
+        {
+            let mut eg_s = EGraph::new();
+            let sx = eg_s.add(
+                ENode::new("leaf", vec![], vec![Attr::Str("x".into())]),
+                Some(ClassMeta::default()),
+            );
+            let sy = eg_s.add(
+                ENode::new("leaf", vec![], vec![Attr::Str("y".into())]),
+                Some(ClassMeta::default()),
+            );
+            let sw = eg_s.add(
+                ENode::new("w_ref", vec![], vec![Attr::Str("w".into())]),
+                Some(ClassMeta {
+                    shape: Some(vec![Dim::Int(8), Dim::Int(4)]),
+                    is_const: true,
+                    ..ClassMeta::default()
+                }),
+            );
+            let sb = eg_s.add(
+                ENode::new("w_ref", vec![], vec![Attr::Str("b".into())]),
+                Some(ClassMeta {
+                    shape: Some(vec![Dim::Int(8)]),
+                    is_const: true,
+                    ..ClassMeta::default()
+                }),
+            );
+            let lin = eg_s.add(ENode::new("linear", vec![sx, sw], vec![]), Some(ClassMeta::default()));
+            let lin_bias = eg_s.add(ENode::new("add", vec![lin, sb], vec![]), Some(ClassMeta::default()));
+            let c2 = eg_s.add(
+                ENode::new("scalar", vec![], vec![Attr::Float(2.0_f64.to_bits())]),
+                Some(ClassMeta { scalar_val: Some(2.0), is_const: true, ..ClassMeta::default() }),
+            );
+            let c1 = eg_s.add(
+                ENode::new("scalar", vec![], vec![Attr::Float(1.0_f64.to_bits())]),
+                Some(ClassMeta { scalar_val: Some(1.0), is_const: true, ..ClassMeta::default() }),
+            );
+            let ch = eg_s.add(
+                ENode::new("scalar", vec![], vec![Attr::Float(0.5_f64.to_bits())]),
+                Some(ClassMeta { scalar_val: Some(0.5), is_const: true, ..ClassMeta::default() }),
+            );
+            let p2 = eg_s.add(ENode::new("pow", vec![sx, c2], vec![]), Some(ClassMeta::default()));
+            let p1 = eg_s.add(ENode::new("pow", vec![sx, c1], vec![]), Some(ClassMeta::default()));
+            let ph = eg_s.add(ENode::new("pow", vec![sx, ch], vec![]), Some(ClassMeta::default()));
+            let sq = eg_s.add(ENode::new("sqrt", vec![sy], vec![]), Some(ClassMeta::default()));
+            let dsq = eg_s.add(ENode::new("div", vec![sx, sq], vec![]), Some(ClassMeta::default()));
+            let r1 = eg_s.add(ENode::new("relu", vec![sx], vec![]), Some(ClassMeta::default()));
+            let r2 = eg_s.add(ENode::new("relu", vec![r1], vec![]), Some(ClassMeta::default()));
+            let us = eg_s.add(ENode::new("unsqueeze", vec![sx], vec![Attr::Int(0)]), Some(ClassMeta::default()));
+            let sqz = eg_s.add(ENode::new("squeeze", vec![us], vec![Attr::Int(0)]), Some(ClassMeta::default()));
+            let ex = eg_s.add(ENode::new("exp", vec![sx], vec![]), Some(ClassMeta::default()));
+            let lgex = eg_s.add(ENode::new("log", vec![ex], vec![]), Some(ClassMeta::default()));
+            let nx = eg_s.add(ENode::new("neg", vec![sx], vec![]), Some(ClassMeta::default()));
+            let nmy = eg_s.add(ENode::new("mul", vec![nx, sy], vec![]), Some(ClassMeta::default()));
+            let rules_s: Vec<String> = [
+                "linear_bias_add_fold",
+                "pow_two_to_mul",
+                "pow_one_identity",
+                "pow_half_to_sqrt",
+                "div_sqrt_to_mul_rsqrt",
+                "relu_idempotent",
+                "squeeze_unsqueeze_cancel",
+                "log_exp_cancel",
+                "neg_mul_left",
+            ]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+            let fired_s = saturate(&mut eg_s, &rules_s, 2, 200);
+            for r in &rules_s {
+                assert!(fired_s.contains(r), "expected rule {r} to fire");
+            }
+            let f_lin = eg_s.find(lin_bias);
+            let f_p2 = eg_s.find(p2);
+            let f_ph = eg_s.find(ph);
+            let f_dsq = eg_s.find(dsq);
+            let f_nmy = eg_s.find(nmy);
+            assert!(eg_s.class(f_lin).unwrap().nodes.iter().any(|n| n.op == "linear" && n.args.len() == 3));
+            assert!(eg_s.class(f_p2).unwrap().nodes.iter().any(|n| n.op == "mul"));
+            assert_eq!(eg_s.find(p1), eg_s.find(sx));
+            assert!(eg_s.class(f_ph).unwrap().nodes.iter().any(|n| n.op == "sqrt"));
+            assert!(eg_s.class(f_dsq).unwrap().nodes.iter().any(|n| n.op == "mul"));
+            assert_eq!(eg_s.find(r2), eg_s.find(r1));
+            assert_eq!(eg_s.find(sqz), eg_s.find(sx));
+            assert_eq!(eg_s.find(lgex), eg_s.find(sx));
+            assert!(eg_s.class(f_nmy).unwrap().nodes.iter().any(|n| n.op == "neg"));
         }
 
         // 2. layernorm_affine_absorption (3-arg and 2-arg) & rmsnorm_affine_absorption
