@@ -304,6 +304,7 @@ def resolve_whole_graph(
     assert base_eval is not None  # max_evaluations >= 1 guarantees baseline runs
     base_model, baseline_stats = base_eval
 
+    fell_back_from_init = False
     if c_init == c_base:
         best_choices = dict(c_base)
         best_model = base_model
@@ -334,6 +335,7 @@ def resolve_whole_graph(
             best_choices = dict(c_base)
             best_model = base_model
             best_stats = baseline_stats
+            fell_back_from_init = True
 
     # 1b. Evaluate uniform all-top-candidate seed so multi-group models can
     # eliminate internal boundary Cast round-trips in a single step.
@@ -442,7 +444,7 @@ def resolve_whole_graph(
             best_stats = top_stats
 
     # 3. Hard monotonicity floor: emit c_star only if L(c_star) <= L(c_base)
-    fell_back_to_baseline = False
+    fell_back_to_baseline = fell_back_from_init and best_choices == c_base
     if best_choices != c_base and (
         best_stats.p50_ms > baseline_stats.p50_ms
         or _violates_monotonicity_floor(best_stats, baseline_stats, alpha)

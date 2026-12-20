@@ -155,7 +155,7 @@ class _LookupOracle:
         else:
             offsets = np.linspace(-self.jitter_ms, self.jitter_ms, self.timed_iters)
             samples = [max(1.0e-6, lat + float(off)) for off in offsets]
-        trace = self.profile_trace if enable_profiling else None
+        trace = self.profile_trace
         return compute_latency_stats(samples, profile_trace_opt=trace, seed=0)
 
 
