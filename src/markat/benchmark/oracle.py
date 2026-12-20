@@ -1102,11 +1102,23 @@ def _lower_unsupported_ops_for_jaxort(model_proto: onnx.ModelProto) -> onnx.Mode
         elif node.op_type == "Conv" and len(node.input) >= 2 and node.output:
             patched_conv = onnx.NodeProto()
             patched_conv.CopyFrom(node)
-            # Strip all-zero pads attr so jaxonnxruntime never mis-validates 4-elem pads vs 4D axis.
+            # Convert all-zero pads attr to auto_pad=VALID so jaxonnxruntime never
+            # mis-validates 4-elem pads vs 4D axis or rejects auto_pad=NOTSET.
+            stripped_zero_pads = False
             for attr_idx in range(len(patched_conv.attribute) - 1, -1, -1):
                 attr = patched_conv.attribute[attr_idx]
                 if attr.name == "pads" and attr.ints and all(int(p) == 0 for p in attr.ints):
                     del patched_conv.attribute[attr_idx]
+                    stripped_zero_pads = True
+            if stripped_zero_pads:
+                found_auto_pad = False
+                for attr in patched_conv.attribute:
+                    if attr.name == "auto_pad":
+                        attr.s = b"VALID"
+                        found_auto_pad = True
+                        break
+                if not found_auto_pad:
+                    patched_conv.attribute.append(onnx.helper.make_attribute("auto_pad", "VALID"))
             # Align floating input/weight/bias dtypes for lax.conv_general_dilated.
             x_in, w_in = patched_conv.input[0], patched_conv.input[1]
             x_dt = tensor_dtypes.get(x_in)

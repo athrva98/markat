@@ -1,0 +1,1 @@
+- Set `auto_pad="VALID"` when stripping all-zero `pads` attributes from `Conv` in `_lower_unsupported_ops_for_jaxort()` so `jaxonnxruntime` accepts zero-padded convolutions instead of raising `Invalid auto_pad attribute: NOTSET` (MKT-1867).

@@ -30,6 +30,7 @@ def test_lower_zero_pad_to_identity_and_strip_conv_zero_pads() -> None:
     assert ops == ["Identity", "Conv"]
     conv = patched.graph.node[1]
     assert all(a.name != "pads" for a in conv.attribute)
+    assert any(a.name == "auto_pad" and a.s == b"VALID" for a in conv.attribute)
 
     ref = ort.InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, {"x": x})[0]
     got = ort.InferenceSession(patched.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, {"x": x})[0]
