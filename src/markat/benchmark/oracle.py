@@ -939,7 +939,7 @@ def _lower_unsupported_ops_for_jaxort(model_proto: onnx.ModelProto) -> onnx.Mode
     ``Max``/``Min`` sequences back into single TPU kernels.
     """
     has_target = any(
-        n.op_type in ("LayerNormalization", "Clip", "IsNaN", "GreaterOrEqual", "LessOrEqual", "Tile")
+        n.op_type in ("LayerNormalization", "Clip", "IsNaN", "GreaterOrEqual", "LessOrEqual", "Tile", "Pad", "Conv")
         for n in model_proto.graph.node
     )
     if not has_target:
@@ -952,6 +952,18 @@ def _lower_unsupported_ops_for_jaxort(model_proto: onnx.ModelProto) -> onnx.Mode
         for init in patched.graph.initializer
         if init.name and init.data_type != onnx.TensorProto.BFLOAT16
     }
+    tensor_dtypes: dict[str, int] = {}
+    for vi in (*patched.graph.input, *patched.graph.value_info, *patched.graph.output):
+        if vi.name and vi.type.tensor_type.elem_type:
+            tensor_dtypes[vi.name] = int(vi.type.tensor_type.elem_type)
+    for init in patched.graph.initializer:
+        if init.name and init.data_type:
+            tensor_dtypes[init.name] = int(init.data_type)
+    _FLOAT_DTYPES = (
+        onnx.TensorProto.FLOAT,
+        onnx.TensorProto.FLOAT16,
+        onnx.TensorProto.BFLOAT16,
+    )
     new_nodes: list[onnx.NodeProto] = []
     eps_counter = 0
 
@@ -1077,7 +1089,59 @@ def _lower_unsupported_ops_for_jaxort(model_proto: onnx.ModelProto) -> onnx.Mode
                         cur = dst
             else:
                 new_nodes.append(node)
+        elif node.op_type == "Pad" and len(node.input) >= 2 and node.output:
+            x_in, pads_in = node.input[0], node.input[1]
+            out_name = node.output[0]
+            pads_arr = init_arrays.get(pads_in)
+            if pads_arr is not None and np.all(np.asarray(pads_arr) == 0):
+                prefix = f"{node.name or f'pad_{eps_counter}'}_decomp"
+                eps_counter += 1
+                new_nodes.append(onnx.helper.make_node("Identity", [x_in], [out_name], name=f"{prefix}_id_n"))
+            else:
+                new_nodes.append(node)
+        elif node.op_type == "Conv" and len(node.input) >= 2 and node.output:
+            patched_conv = onnx.NodeProto()
+            patched_conv.CopyFrom(node)
+            # Strip all-zero pads attr so jaxonnxruntime never mis-validates 4-elem pads vs 4D axis.
+            for attr_idx in range(len(patched_conv.attribute) - 1, -1, -1):
+                attr = patched_conv.attribute[attr_idx]
+                if attr.name == "pads" and attr.ints and all(int(p) == 0 for p in attr.ints):
+                    del patched_conv.attribute[attr_idx]
+            # Align floating input/weight/bias dtypes for lax.conv_general_dilated.
+            x_in, w_in = patched_conv.input[0], patched_conv.input[1]
+            x_dt = tensor_dtypes.get(x_in)
+            w_dt = tensor_dtypes.get(w_in)
+            if x_dt in _FLOAT_DTYPES and w_dt in _FLOAT_DTYPES and x_dt != w_dt:
+                prefix = f"{node.name or f'conv_{eps_counter}'}_cast"
+                eps_counter += 1
+                cast_x = f"{prefix}_x"
+                new_nodes.append(onnx.helper.make_node("Cast", [x_in], [cast_x], name=f"{prefix}_x_n", to=w_dt))
+                patched_conv.input[0] = cast_x
+                tensor_dtypes[cast_x] = w_dt
+                if len(patched_conv.input) >= 3 and patched_conv.input[2]:
+                    b_in = patched_conv.input[2]
+                    b_dt = tensor_dtypes.get(b_in)
+                    if b_dt in _FLOAT_DTYPES and b_dt != w_dt:
+                        cast_b = f"{prefix}_b"
+                        new_nodes.append(onnx.helper.make_node("Cast", [b_in], [cast_b], name=f"{prefix}_b_n", to=w_dt))
+                        patched_conv.input[2] = cast_b
+                        tensor_dtypes[cast_b] = w_dt
+                if patched_conv.output:
+                    tensor_dtypes[patched_conv.output[0]] = w_dt
+            new_nodes.append(patched_conv)
         else:
+            if node.op_type == "Cast" and node.output:
+                for attr in node.attribute:
+                    if attr.name == "to" and attr.i:
+                        tensor_dtypes[node.output[0]] = int(attr.i)
+            elif node.op_type == "Constant" and node.output:
+                for attr in node.attribute:
+                    if attr.name == "value" and attr.t.data_type:
+                        tensor_dtypes[node.output[0]] = int(attr.t.data_type)
+            elif node.input and node.output:
+                in_dt = tensor_dtypes.get(node.input[0])
+                if in_dt is not None and node.output[0] not in tensor_dtypes:
+                    tensor_dtypes[node.output[0]] = in_dt
             new_nodes.append(node)
 
     del patched.graph.node[:]
