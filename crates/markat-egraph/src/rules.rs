@@ -3313,7 +3313,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
         "log_exp_cancel" => return Some(x),
         "exp_log_cancel" => return Some(x),
         "add_self_to_mul_two" => {
-            if eg.find(x) == eg.find(cid) {
+            if eg.find(x) == eg.find(cid) || eg.class(x).is_some_and(|c| c.meta.is_const) {
                 return None;
             }
             let meta = eg.class(cid)?.meta.clone();
