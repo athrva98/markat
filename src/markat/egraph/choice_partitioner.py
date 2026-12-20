@@ -194,11 +194,20 @@ def _module_scope_root(node: fx.Node) -> str | None:
     return None
 
 
+_MAX_UNCLAIMED_SCOPE_SIZE = 24
+
+
 def _group_unclaimed_by_module_scope(
     uf: _UnionFind,
     unclaimed: list[fx.Node],
 ) -> None:
-    """Union unclaimed nodes that belong to the same non-root module scope."""
+    """Union unclaimed nodes that belong to the same non-root module scope.
+
+    Scopes larger than ``_MAX_UNCLAIMED_SCOPE_SIZE`` (e.g. multi-block CNN
+    stages like ``stages_0`` or ``features.denseblock3``) are left for the
+    structural block passes so they partition per-block instead of collapsing
+    into a single monolithic ChoiceSite.
+    """
     by_scope: dict[str, list[fx.Node]] = defaultdict(list)
     for node in unclaimed:
         scope = _module_scope_root(node)
@@ -209,7 +218,7 @@ def _group_unclaimed_by_module_scope(
     if len(by_scope) <= 1:
         return
     for members in by_scope.values():
-        if len(members) >= 2:
+        if 2 <= len(members) <= _MAX_UNCLAIMED_SCOPE_SIZE:
             anchor = members[0]
             for member in members[1:]:
                 uf.union(anchor, member)
