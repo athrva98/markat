@@ -477,6 +477,8 @@ def _lift_site_to_egraph(
         torch.mul: "mul",
         operator.truediv: "div",
         torch.div: "div",
+        operator.pow: "pow",
+        torch.pow: "pow",
     }
     unary_func_ops: dict[Any, str] = {
         F.relu: "relu",
@@ -488,6 +490,10 @@ def _lift_site_to_egraph(
         torch.tanh: "tanh",
         torch.erf: "erf",
         torch.special.erf: "erf",
+        torch.sqrt: "sqrt",
+        torch.rsqrt: "rsqrt",
+        torch.exp: "exp",
+        torch.log: "log",
         operator.neg: "neg",
         torch.neg: "neg",
     }
@@ -1504,6 +1510,16 @@ def _materialize_candidate_fx(
             res = sub_graph.call_function(operator.mul, (_emit(refs[0]), _emit(refs[1])))
         elif op == "div":
             res = sub_graph.call_function(operator.truediv, (_emit(refs[0]), _emit(refs[1])))
+        elif op == "pow":
+            res = sub_graph.call_function(torch.pow, (_emit(refs[0]), _emit(refs[1])))
+        elif op == "sqrt":
+            res = sub_graph.call_function(torch.sqrt, (_emit(refs[0]),))
+        elif op == "rsqrt":
+            res = sub_graph.call_function(torch.rsqrt, (_emit(refs[0]),))
+        elif op == "exp":
+            res = sub_graph.call_function(torch.exp, (_emit(refs[0]),))
+        elif op == "log":
+            res = sub_graph.call_function(torch.log, (_emit(refs[0]),))
         elif op == "relu":
             res = sub_graph.call_function(F.relu, (_emit(refs[0]),))
         elif op == "gelu":
