@@ -1,0 +1,2 @@
+### Added
+- Added 10 native Tier-1 Shrinking Rust e-graph rules to `UNIFIED_PORTED_RULE_NAMES` in `crates/markat-egraph/src/rules.rs` and `scheduler.rs`: `sub_neg_to_add`, `add_neg_to_sub`, `mul_neg_one_right`, `mul_neg_one_left`, `div_neg_one`, `neg_sub_swap`, `sqrt_square_to_abs`, `add_sub_cancel_right`, `sub_add_cancel_right`, and `decomposed_hardswish_to_hardswish` (159 total native e-graph rules) (MKT-1858, #708).

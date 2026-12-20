@@ -174,7 +174,7 @@ pub const MULTISTREAM_ZIPPER_RULE_NAMES: [&str; 10] = [
 ];
 
 /// Ported external pass rules for unified e-graph mode (MKT-1826).
-pub const UNIFIED_PORTED_RULE_NAMES: [&str; 29] = [
+pub const UNIFIED_PORTED_RULE_NAMES: [&str; 39] = [
     "detach_elision",
     "decomposed_silu_to_silu_left",
     "decomposed_silu_to_silu_right",
@@ -183,6 +183,16 @@ pub const UNIFIED_PORTED_RULE_NAMES: [&str; 29] = [
     "add_self_to_mul_two",
     "exp_log_cancel",
     "neg_mul_right",
+    "sub_neg_to_add",
+    "add_neg_to_sub",
+    "mul_neg_one_right",
+    "mul_neg_one_left",
+    "div_neg_one",
+    "neg_sub_swap",
+    "sqrt_square_to_abs",
+    "add_sub_cancel_right",
+    "sub_add_cancel_right",
+    "decomposed_hardswish_to_hardswish",
     "linear_bias_add_fold",
     "conv1d_bias_add_fold",
     "conv2d_bias_add_fold",
@@ -606,6 +616,34 @@ pub fn pattern_for(name: &str) -> Option<Pattern> {
         "add_self_to_mul_two" => Pattern::op("add", vec![Pattern::var("x"), Pattern::var("x")]),
         "neg_mul_left" => Pattern::op("mul", vec![Pattern::op("neg", vec![x]), y]),
         "neg_mul_right" => Pattern::op("mul", vec![x, Pattern::op("neg", vec![y])]),
+        "sub_neg_to_add" => Pattern::op("sub", vec![x, Pattern::op("neg", vec![y])]),
+        "add_neg_to_sub" => Pattern::op("add", vec![x, Pattern::op("neg", vec![y])]),
+        "mul_neg_one_right" => Pattern::op("mul", vec![x, Pattern::var("c")]),
+        "mul_neg_one_left" => Pattern::op("mul", vec![Pattern::var("c"), x]),
+        "div_neg_one" => Pattern::op("div", vec![x, Pattern::var("c")]),
+        "neg_sub_swap" => Pattern::op("neg", vec![Pattern::op("sub", vec![x, y])]),
+        "sqrt_square_to_abs" => Pattern::op(
+            "sqrt",
+            vec![Pattern::op("pow", vec![x, Pattern::var("exp")])],
+        ),
+        "add_sub_cancel_right" => Pattern::op("sub", vec![Pattern::op("add", vec![x, y.clone()]), y]),
+        "sub_add_cancel_right" => Pattern::op("add", vec![Pattern::op("sub", vec![x, y.clone()]), y]),
+        "decomposed_hardswish_to_hardswish" => Pattern::op(
+            "mul",
+            vec![
+                x.clone(),
+                Pattern::op(
+                    "div",
+                    vec![
+                        Pattern::op(
+                            "clip",
+                            vec![Pattern::op("add", vec![x, Pattern::var("three")])],
+                        ),
+                        Pattern::var("six"),
+                    ],
+                ),
+            ],
+        ),
         "decomposed_gelu_tanh_to_gelu" => Pattern::op(
             "mul",
             vec![
@@ -3197,6 +3235,59 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
             let meta = eg.class(cid)?.meta.clone();
             let prod = add_node(eg, "mul", vec![x, y_cid], meta.clone());
             return Some(add_node(eg, "neg", vec![prod], meta));
+        }
+        "sub_neg_to_add" => {
+            let y_cid = y?;
+            let meta = eg.class(cid)?.meta.clone();
+            return Some(add_node(eg, "add", vec![x, y_cid], meta));
+        }
+        "add_neg_to_sub" => {
+            let y_cid = y?;
+            let meta = eg.class(cid)?.meta.clone();
+            return Some(add_node(eg, "sub", vec![x, y_cid], meta));
+        }
+        "mul_neg_one_right" | "mul_neg_one_left" | "div_neg_one" => {
+            let c_cid = subst_get(subst, "c")?;
+            if eg
+                .class(c_cid)
+                .and_then(|c| c.meta.scalar_val)
+                .is_some_and(|v| (v + 1.0).abs() <= 1e-6)
+            {
+                let meta = eg.class(cid)?.meta.clone();
+                return Some(add_node(eg, "neg", vec![x], meta));
+            }
+            return None;
+        }
+        "neg_sub_swap" => {
+            let y_cid = y?;
+            let meta = eg.class(cid)?.meta.clone();
+            return Some(add_node(eg, "sub", vec![y_cid, x], meta));
+        }
+        "sqrt_square_to_abs" => {
+            let exp_cid = subst_get(subst, "exp")?;
+            if eg
+                .class(exp_cid)
+                .and_then(|c| c.meta.scalar_val)
+                .is_some_and(|v| (v - 2.0).abs() <= 1e-6)
+            {
+                let meta = eg.class(cid)?.meta.clone();
+                return Some(add_node(eg, "abs", vec![x], meta));
+            }
+            return None;
+        }
+        "add_sub_cancel_right" | "sub_add_cancel_right" => return Some(x),
+        "decomposed_hardswish_to_hardswish" => {
+            let is_close = |v_name: &str, target: f64| -> bool {
+                subst_get(subst, v_name)
+                    .and_then(|c| eg.class(c))
+                    .and_then(|cls| cls.meta.scalar_val)
+                    .is_some_and(|v| (v - target).abs() <= 1e-5)
+            };
+            if is_close("three", 3.0) && is_close("six", 6.0) {
+                let meta = eg.class(cid)?.meta.clone();
+                return Some(add_node(eg, "hardswish", vec![x], meta));
+            }
+            return None;
         }
         "decomposed_gelu_tanh_to_gelu" => {
             let is_close = |v_name: &str, target: f64, tol: f64| -> bool {
