@@ -952,6 +952,24 @@ def _lower_unsupported_ops_for_jaxort(model_proto: onnx.ModelProto) -> onnx.Mode
         for init in patched.graph.initializer
         if init.name and init.data_type != onnx.TensorProto.BFLOAT16
     }
+    for _cn in patched.graph.node:
+        if _cn.op_type == "Constant" and _cn.output:
+            for _a in _cn.attribute:
+                if _a.name == "value" and _a.t.data_type != onnx.TensorProto.BFLOAT16:
+                    init_arrays[_cn.output[0]] = onnx.numpy_helper.to_array(_a.t)
+        elif _cn.op_type == "Concat" and _cn.input and _cn.output:
+            if all(inp in init_arrays for inp in _cn.input):
+                _axis = 0
+                for _a in _cn.attribute:
+                    if _a.name == "axis":
+                        _axis = int(_a.i)
+                try:
+                    init_arrays[_cn.output[0]] = np.concatenate(
+                        [np.asarray(init_arrays[inp]) for inp in _cn.input],
+                        axis=_axis,
+                    )
+                except ValueError:
+                    pass
     tensor_dtypes: dict[str, int] = {}
     for vi in (*patched.graph.input, *patched.graph.value_info, *patched.graph.output):
         if vi.name and vi.type.tensor_type.elem_type:

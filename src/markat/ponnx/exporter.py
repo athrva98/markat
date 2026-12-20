@@ -1996,10 +1996,24 @@ def _build_whole_site_precision_candidate(
     recipe_op = "w_cast_fp16" if precision == "fp16" else "w_cast_bf16"
     act_set = set(act_input_names)
 
+    # Collect tensor names consumed directly as inputs of floating Conv/Gemm/MatMul.
+    float_compute_inputs: set[str] = set()
+    for node in src_graph.node:
+        if node.op_type in ("Conv", "ConvTranspose", "Gemm", "MatMul"):
+            for inp in node.input:
+                if inp:
+                    float_compute_inputs.add(inp)
+
     # Identify float activation inputs (exclude int/bool indices).
     float_act_inputs: list[str] = []
     for vi in src_graph.input:
-        if vi.name not in weight_names_set and vi.type.tensor_type.elem_type == TensorProto.FLOAT:
+        if vi.name not in weight_names_set and (
+            vi.type.tensor_type.elem_type == TensorProto.FLOAT
+            or (
+                vi.type.tensor_type.elem_type == TensorProto.UNDEFINED
+                and vi.name in float_compute_inputs
+            )
+        ):
             float_act_inputs.append(vi.name)
     if not float_act_inputs:
         return None
@@ -2043,7 +2057,10 @@ def _build_whole_site_precision_candidate(
                 if t is not None and t.dtype != torch.float32:
                     continue
                 if t is None and inp not in recipe_table:
-                    if input_elem_types.get(inp) == TensorProto.FLOAT:
+                    in_et = input_elem_types.get(inp)
+                    if in_et == TensorProto.FLOAT or (
+                        in_et == TensorProto.UNDEFINED and inp in float_compute_inputs
+                    ):
                         cast_out = f"{site_id}_c{cand_idx}_{inp}_wcast_{precision}"
                         entry_casts.append(
                             helper.make_node(
