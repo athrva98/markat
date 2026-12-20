@@ -558,9 +558,9 @@ def test_export_ponnx_island_cost_baseline_and_materializer_edges() -> None:
     island = build_island(eg, lambda _e, _m: 1.0, roots=[eg.find(diamond_cid)])
     costs = _compute_island_node_costs(island, eg, RooflineCostModel())
     assert len(costs) == len(island.nodes)
-    # conv2d cost uses numel * 16
+    # conv2d cost uses exact FLOPs: 2 * out_numel * w_cin * kh * kw
     conv_idx = next(i for i, n in enumerate(island.nodes) if n.enode.op == "conv2d")
-    assert costs[conv_idx][0] == float(64 * 16)
+    assert costs[conv_idx][0] == float(2 * 64 * 4 * 3 * 3)
 
     # _build_baseline_selection with mismatched baseline_enodes triggers fallback to nodes_of[c_idx][0]
     sel = _build_baseline_selection(island, {island.class_ids[0]: ENode("nonexistent", ())})

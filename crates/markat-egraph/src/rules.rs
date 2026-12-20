@@ -10958,4 +10958,436 @@ mod tests {
             .collect();
         assert!(saturate(&mut eg_ref, &all_ported, 2, 100).is_empty());
     }
+
+    #[test]
+    fn tier1_algebraic_and_activation_rules_fire_and_decline() {
+        let mut eg = EGraph::new();
+        let sc = |g: &mut EGraph, v: f64| {
+            g.add(
+                ENode::new("scalar", vec![], vec![Attr::float(v)]),
+                Some(ClassMeta {
+                    scalar_val: Some(v),
+                    is_const: true,
+                    ..ClassMeta::default()
+                }),
+            )
+        };
+        let x = eg.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("x".into())]),
+            Some(ClassMeta::default()),
+        );
+        let y = eg.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("y".into())]),
+            Some(ClassMeta::default()),
+        );
+        let c_half = sc(&mut eg, 0.5);
+        let c_one = sc(&mut eg, 1.0);
+        let c_neg1 = sc(&mut eg, -1.0);
+        let c_two = sc(&mut eg, 2.0);
+        let c_three = sc(&mut eg, 3.0);
+        let c_six = sc(&mut eg, 6.0);
+        let c_inv_sqrt2 = sc(&mut eg, std::f64::consts::FRAC_1_SQRT_2);
+        let c_k = sc(&mut eg, (2.0 / std::f64::consts::PI).sqrt());
+        let c_c = sc(&mut eg, 0.044715);
+
+        // SiLU left/right
+        let sig_x = eg.add(
+            ENode::new("sigmoid", vec![x], vec![]),
+            Some(ClassMeta::default()),
+        );
+        let silu_l = eg.add(
+            ENode::new("mul", vec![x, sig_x], vec![]),
+            Some(ClassMeta::default()),
+        );
+        let silu_r = eg.add(
+            ENode::new("mul", vec![sig_x, x], vec![]),
+            Some(ClassMeta::default()),
+        );
+
+        // GELU erf (valid + invalid)
+        let x_is2 = eg.add(
+            ENode::new("mul", vec![x, c_inv_sqrt2], vec![]),
+            Some(ClassMeta::default()),
+        );
+        let erf_x = eg.add(
+            ENode::new("erf", vec![x_is2], vec![]),
+            Some(ClassMeta::default()),
+        );
+        let one_p_erf = eg.add(
+            ENode::new("add", vec![c_one, erf_x], vec![]),
+            Some(ClassMeta::default()),
+        );
+        let half_x = eg.add(
+            ENode::new("mul", vec![x, c_half], vec![]),
+            Some(ClassMeta::default()),
+        );
+        let gelu_ok = eg.add(
+            ENode::new("mul", vec![half_x, one_p_erf], vec![]),
+            Some(ClassMeta::default()),
+        );
+        let bad_hx = eg.add(
+            ENode::new("mul", vec![x, c_two], vec![]),
+            Some(ClassMeta::default()),
+        );
+        let gelu_bad = eg.add(
+            ENode::new("mul", vec![bad_hx, one_p_erf], vec![]),
+            Some(ClassMeta::default()),
+        );
+
+        // GELU tanh (valid + invalid)
+        let x3 = eg.add(
+            ENode::new("pow", vec![x, c_three], vec![]),
+            Some(ClassMeta::default()),
+        );
+        let cx3 = eg.add(
+            ENode::new("mul", vec![c_c, x3], vec![]),
+            Some(ClassMeta::default()),
+        );
+        let x_p_cx3 = eg.add(
+            ENode::new("add", vec![x, cx3], vec![]),
+            Some(ClassMeta::default()),
+        );
+        let k_term = eg.add(
+            ENode::new("mul", vec![c_k, x_p_cx3], vec![]),
+            Some(ClassMeta::default()),
+        );
+        let th = eg.add(
+            ENode::new("tanh", vec![k_term], vec![]),
+            Some(ClassMeta::default()),
+        );
+        let one_p_th = eg.add(
+            ENode::new("add", vec![c_one, th], vec![]),
+            Some(ClassMeta::default()),
+        );
+        let gelu_tanh_ok = eg.add(
+            ENode::new("mul", vec![half_x, one_p_th], vec![]),
+            Some(ClassMeta::default()),
+        );
+        let gelu_tanh_bad = eg.add(
+            ENode::new("mul", vec![bad_hx, one_p_th], vec![]),
+            Some(ClassMeta::default()),
+        );
+
+        // HardSwish (valid + invalid): mul(x, div(clip(add(x, 3)), 6))
+        let x_p_3 = eg.add(
+            ENode::new("add", vec![x, c_three], vec![]),
+            Some(ClassMeta::default()),
+        );
+        let r6 = eg.add(
+            ENode::new("clip", vec![x_p_3], vec![]),
+            Some(ClassMeta::default()),
+        );
+        let r6_d6 = eg.add(
+            ENode::new("div", vec![r6, c_six], vec![]),
+            Some(ClassMeta::default()),
+        );
+        let r6_d2 = eg.add(
+            ENode::new("div", vec![r6, c_two], vec![]),
+            Some(ClassMeta::default()),
+        );
+        let hsw_ok = eg.add(
+            ENode::new("mul", vec![x, r6_d6], vec![]),
+            Some(ClassMeta::default()),
+        );
+        let hsw_bad = eg.add(
+            ENode::new("mul", vec![x, r6_d2], vec![]),
+            Some(ClassMeta::default()),
+        );
+
+        // Conv1d/Conv2d bias add fold (valid + decline on non-const & bad shape)
+        let w1d = eg.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("w1".into())]),
+            Some(ClassMeta {
+                shape: Some(vec![Dim::Int(4), Dim::Int(2), Dim::Int(3)]),
+                is_const: true,
+                ..ClassMeta::default()
+            }),
+        );
+        let b4 = eg.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("b4".into())]),
+            Some(ClassMeta {
+                shape: Some(vec![Dim::Int(4)]),
+                is_const: true,
+                ..ClassMeta::default()
+            }),
+        );
+        let b_bad_nc = eg.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("bnc".into())]),
+            Some(ClassMeta {
+                shape: Some(vec![Dim::Int(4)]),
+                is_const: false,
+                ..ClassMeta::default()
+            }),
+        );
+        let b_bad_sh = eg.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("bsh".into())]),
+            Some(ClassMeta {
+                shape: Some(vec![Dim::Int(3)]),
+                is_const: true,
+                ..ClassMeta::default()
+            }),
+        );
+        let w2d = eg.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("w2".into())]),
+            Some(ClassMeta {
+                shape: Some(vec![Dim::Int(4), Dim::Int(2), Dim::Int(3), Dim::Int(3)]),
+                is_const: true,
+                ..ClassMeta::default()
+            }),
+        );
+        let c1d = eg.add(
+            ENode::new("conv1d", vec![x, w1d], vec![Attr::Int(1)]),
+            Some(ClassMeta::default()),
+        );
+        let c1d_b = eg.add(
+            ENode::new("add", vec![c1d, b4], vec![]),
+            Some(ClassMeta::default()),
+        );
+        let _c1d_nc = eg.add(
+            ENode::new("add", vec![c1d, b_bad_nc], vec![]),
+            Some(ClassMeta::default()),
+        );
+        let _c1d_sh = eg.add(
+            ENode::new("add", vec![c1d, b_bad_sh], vec![]),
+            Some(ClassMeta::default()),
+        );
+        let c2d = eg.add(
+            ENode::new("conv2d", vec![x, w2d], vec![Attr::Int(1)]),
+            Some(ClassMeta::default()),
+        );
+        let c2d_b = eg.add(
+            ENode::new("add", vec![c2d, b4], vec![]),
+            Some(ClassMeta::default()),
+        );
+
+        // Algebraic cancellations & sign rules (+ declines)
+        let add_self = eg.add(
+            ENode::new("add", vec![x, x], vec![]),
+            Some(ClassMeta::default()),
+        );
+        let lx = eg.add(
+            ENode::new("log", vec![x], vec![]),
+            Some(ClassMeta::default()),
+        );
+        let exp_lx = eg.add(
+            ENode::new("exp", vec![lx], vec![]),
+            Some(ClassMeta::default()),
+        );
+        let ny = eg.add(
+            ENode::new("neg", vec![y], vec![]),
+            Some(ClassMeta::default()),
+        );
+        let x_m_ny = eg.add(
+            ENode::new("mul", vec![x, ny], vec![]),
+            Some(ClassMeta::default()),
+        );
+        let sub_neg = eg.add(
+            ENode::new("sub", vec![x, ny], vec![]),
+            Some(ClassMeta::default()),
+        );
+        let add_neg = eg.add(
+            ENode::new("add", vec![x, ny], vec![]),
+            Some(ClassMeta::default()),
+        );
+        let mul_n1_r = eg.add(
+            ENode::new("mul", vec![x, c_neg1], vec![]),
+            Some(ClassMeta::default()),
+        );
+        let mul_n1_l = eg.add(
+            ENode::new("mul", vec![c_neg1, x], vec![]),
+            Some(ClassMeta::default()),
+        );
+        let div_n1 = eg.add(
+            ENode::new("div", vec![x, c_neg1], vec![]),
+            Some(ClassMeta::default()),
+        );
+        let _mul_2_r = eg.add(
+            ENode::new("mul", vec![x, c_two], vec![]),
+            Some(ClassMeta::default()),
+        );
+        let x_sub_y = eg.add(
+            ENode::new("sub", vec![x, y], vec![]),
+            Some(ClassMeta::default()),
+        );
+        let neg_sub = eg.add(
+            ENode::new("neg", vec![x_sub_y], vec![]),
+            Some(ClassMeta::default()),
+        );
+        let x_sq = eg.add(
+            ENode::new("pow", vec![x, c_two], vec![]),
+            Some(ClassMeta::default()),
+        );
+        let sqrt_sq = eg.add(
+            ENode::new("sqrt", vec![x_sq], vec![]),
+            Some(ClassMeta::default()),
+        );
+        let _sqrt_cube = eg.add(
+            ENode::new("sqrt", vec![x3], vec![]),
+            Some(ClassMeta::default()),
+        );
+        let x_add_y = eg.add(
+            ENode::new("add", vec![x, y], vec![]),
+            Some(ClassMeta::default()),
+        );
+        let add_sub = eg.add(
+            ENode::new("sub", vec![x_add_y, y], vec![]),
+            Some(ClassMeta::default()),
+        );
+        let sub_add = eg.add(
+            ENode::new("add", vec![x_sub_y, y], vec![]),
+            Some(ClassMeta::default()),
+        );
+        let _pow3 = eg.add(
+            ENode::new("pow", vec![x, c_three], vec![]),
+            Some(ClassMeta::default()),
+        );
+
+        let rules: Vec<String> = [
+            "decomposed_silu_to_silu_left",
+            "decomposed_silu_to_silu_right",
+            "decomposed_gelu_to_gelu",
+            "decomposed_gelu_tanh_to_gelu",
+            "decomposed_hardswish_to_hardswish",
+            "conv1d_bias_add_fold",
+            "conv2d_bias_add_fold",
+            "pow_two_to_mul",
+            "pow_one_identity",
+            "pow_half_to_sqrt",
+            "add_self_to_mul_two",
+            "exp_log_cancel",
+            "neg_mul_right",
+            "sub_neg_to_add",
+            "add_neg_to_sub",
+            "mul_neg_one_right",
+            "mul_neg_one_left",
+            "div_neg_one",
+            "neg_sub_swap",
+            "sqrt_square_to_abs",
+            "add_sub_cancel_right",
+            "sub_add_cancel_right",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+
+        let _ = saturate(&mut eg, &rules, 2, 500);
+        let has_op = |g: &mut EGraph, cid: usize, op: &str| {
+            let root = g.find(cid);
+            g.class(root)
+                .is_some_and(|c| c.nodes.iter().any(|n| n.op == op))
+        };
+        assert!(has_op(&mut eg, silu_l, "silu"));
+        assert!(has_op(&mut eg, silu_r, "silu"));
+        assert!(has_op(&mut eg, gelu_ok, "gelu"));
+        assert!(!has_op(&mut eg, gelu_bad, "gelu"));
+        assert!(has_op(&mut eg, gelu_tanh_ok, "gelu"));
+        assert!(!has_op(&mut eg, gelu_tanh_bad, "gelu"));
+        assert!(has_op(&mut eg, hsw_ok, "hardswish"));
+        assert!(!has_op(&mut eg, hsw_bad, "hardswish"));
+        assert!(has_op(&mut eg, c1d_b, "conv1d"));
+        assert!(has_op(&mut eg, c2d_b, "conv2d"));
+        assert!(has_op(&mut eg, add_self, "mul"));
+        assert_eq!(eg.find(exp_lx), eg.find(x));
+        assert!(has_op(&mut eg, x_m_ny, "neg"));
+        assert!(has_op(&mut eg, sub_neg, "add"));
+        assert!(has_op(&mut eg, add_neg, "sub"));
+        assert!(has_op(&mut eg, mul_n1_r, "neg"));
+        assert!(has_op(&mut eg, mul_n1_l, "neg"));
+        assert!(has_op(&mut eg, div_n1, "neg"));
+        assert!(has_op(&mut eg, neg_sub, "sub"));
+        assert!(has_op(&mut eg, sqrt_sq, "abs"));
+        assert_eq!(eg.find(add_sub), eg.find(x));
+        assert_eq!(eg.find(sub_add), eg.find(x));
+    }
+
+    #[test]
+    fn ortho_mul_rules_fire_and_decline() {
+        let mut eg = EGraph::new();
+        let tm = |s: &[i64]| Some(tensor_meta(s, "torch.float32", false));
+        let x = eg.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("x".into())]),
+            tm(&[2, 4]),
+        );
+        let y = eg.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("y".into())]),
+            tm(&[2, 4]),
+        );
+        let z = eg.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("z".into())]),
+            tm(&[4, 4]),
+        );
+        let o_x = eg.add(ENode::new("ortho_mul", vec![x, z], vec![]), tm(&[2, 4]));
+        let o_cancel = eg.add(ENode::new("ortho_mul", vec![o_x, z], vec![]), tm(&[2, 4]));
+        let x_add_y = eg.add(ENode::new("add", vec![x, y], vec![]), tm(&[2, 4]));
+        let o_add = eg.add(
+            ENode::new("ortho_mul", vec![x_add_y, z], vec![]),
+            tm(&[2, 4]),
+        );
+        let o_rms = eg.add(ENode::new("rms_norm", vec![o_x], vec![]), tm(&[2, 4]));
+        let w = eg.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("w".into())]),
+            Some(tensor_meta(&[4, 4], "torch.float32", true)),
+        );
+        let o_mm = eg.add(ENode::new("matmul", vec![o_x, w], vec![]), tm(&[2, 4]));
+        let xc = eg.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("xc".into())]),
+            tm(&[1, 2, 4, 4]),
+        );
+        let wc = eg.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("wc".into())]),
+            Some(tensor_meta(&[2, 2, 1, 1], "torch.float32", true)),
+        );
+        let bc = eg.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("bc".into())]),
+            Some(tensor_meta(&[2], "torch.float32", true)),
+        );
+        let cv = eg.add(
+            ENode::new(
+                "conv2d",
+                vec![xc, wc, bc],
+                vec![
+                    Attr::Int(1),
+                    Attr::Int(1),
+                    Attr::Int(0),
+                    Attr::Int(0),
+                    Attr::Int(1),
+                    Attr::Int(1),
+                    Attr::Int(1),
+                ],
+            ),
+            tm(&[1, 2, 4, 4]),
+        );
+        let o_cv = eg.add(
+            ENode::new("ortho_mul", vec![cv, z], vec![]),
+            tm(&[1, 2, 4, 4]),
+        );
+        let rules: Vec<String> = [
+            "ortho_mul_cancel",
+            "ortho_mul_add",
+            "ortho_mul_rms_norm",
+            "ortho_mul_conv2d",
+            "ortho_mul_matmul",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        let _ = saturate(&mut eg, &rules, 2, 200);
+        assert_eq!(eg.find(o_cancel), eg.find(x));
+        let root_add = eg.find(o_add);
+        assert!(eg
+            .class(root_add)
+            .is_some_and(|c| c.nodes.iter().any(|n| n.op == "add")));
+        let root_rms = eg.find(o_rms);
+        assert!(eg
+            .class(root_rms)
+            .is_some_and(|c| c.nodes.iter().any(|n| n.op == "ortho_mul")));
+        let root_mm = eg.find(o_mm);
+        assert!(eg
+            .class(root_mm)
+            .is_some_and(|c| c.nodes.iter().any(|n| n.op == "matmul")));
+        let root_cv = eg.find(o_cv);
+        assert!(eg
+            .class(root_cv)
+            .is_some_and(|c| c.nodes.iter().any(|n| n.op == "conv2d")));
+    }
 }
