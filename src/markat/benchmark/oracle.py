@@ -939,13 +939,19 @@ def _lower_unsupported_ops_for_jaxort(model_proto: onnx.ModelProto) -> onnx.Mode
     ``Max``/``Min`` sequences back into single TPU kernels.
     """
     has_target = any(
-        n.op_type in ("LayerNormalization", "Clip", "IsNaN") for n in model_proto.graph.node
+        n.op_type in ("LayerNormalization", "Clip", "IsNaN", "GreaterOrEqual", "LessOrEqual", "Tile")
+        for n in model_proto.graph.node
     )
     if not has_target:
         return model_proto
 
     patched = onnx.ModelProto()
     patched.CopyFrom(model_proto)
+    init_arrays: dict[str, np.ndarray] = {
+        init.name: onnx.numpy_helper.to_array(init)
+        for init in patched.graph.initializer
+        if init.name and init.data_type != onnx.TensorProto.BFLOAT16
+    }
     new_nodes: list[onnx.NodeProto] = []
     eps_counter = 0
 
@@ -1034,6 +1040,43 @@ def _lower_unsupported_ops_for_jaxort(model_proto: onnx.ModelProto) -> onnx.Mode
             eq_out = f"{prefix}_eq"
             new_nodes.append(onnx.helper.make_node("Equal", [x_in, x_in], [eq_out], name=f"{prefix}_eq_n"))
             new_nodes.append(onnx.helper.make_node("Not", [eq_out], [out_name], name=f"{prefix}_not_n"))
+        elif node.op_type == "GreaterOrEqual" and len(node.input) >= 2 and node.output:
+            a_in, b_in = node.input[0], node.input[1]
+            out_name = node.output[0]
+            prefix = f"{node.name or f'ge_{eps_counter}'}_decomp"
+            eps_counter += 1
+            lt_out = f"{prefix}_lt"
+            new_nodes.append(onnx.helper.make_node("Less", [a_in, b_in], [lt_out], name=f"{prefix}_lt_n"))
+            new_nodes.append(onnx.helper.make_node("Not", [lt_out], [out_name], name=f"{prefix}_not_n"))
+        elif node.op_type == "LessOrEqual" and len(node.input) >= 2 and node.output:
+            a_in, b_in = node.input[0], node.input[1]
+            out_name = node.output[0]
+            prefix = f"{node.name or f'le_{eps_counter}'}_decomp"
+            eps_counter += 1
+            gt_out = f"{prefix}_gt"
+            new_nodes.append(onnx.helper.make_node("Greater", [a_in, b_in], [gt_out], name=f"{prefix}_gt_n"))
+            new_nodes.append(onnx.helper.make_node("Not", [gt_out], [out_name], name=f"{prefix}_not_n"))
+        elif node.op_type == "Tile" and len(node.input) >= 2 and node.output:
+            x_in, rep_in = node.input[0], node.input[1]
+            out_name = node.output[0]
+            reps = init_arrays.get(rep_in)
+            if reps is not None:
+                rep_list = [int(r) for r in np.asarray(reps).reshape(-1).tolist()]
+                active_axes = [(ax, r) for ax, r in enumerate(rep_list) if r > 1]
+                prefix = f"{node.name or f'tile_{eps_counter}'}_decomp"
+                eps_counter += 1
+                if not active_axes:
+                    new_nodes.append(onnx.helper.make_node("Identity", [x_in], [out_name], name=f"{prefix}_id_n"))
+                else:
+                    cur = x_in
+                    for step_i, (ax, r) in enumerate(active_axes):
+                        dst = out_name if step_i == len(active_axes) - 1 else f"{prefix}_ax{ax}"
+                        new_nodes.append(
+                            onnx.helper.make_node("Concat", [cur] * r, [dst], name=f"{prefix}_cat{ax}_n", axis=ax)
+                        )
+                        cur = dst
+            else:
+                new_nodes.append(node)
         else:
             new_nodes.append(node)
 
