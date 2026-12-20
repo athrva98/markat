@@ -1107,13 +1107,9 @@ class JaxXlaOracle:
                 f"onnx2jax.convert returned unsupported object of type {type(converted).__name__}"
             )
         call_onnx_model = _resolve_jaxonnxruntime_call(conv_mod)
-        try:
-            cfg_mod = importlib.import_module("jaxonnxruntime.core.config_class")
-            cfg_obj = getattr(cfg_mod, "config", None)
-            if cfg_obj is not None and hasattr(cfg_obj, "update"):
-                cfg_obj.update("jaxort_only_allow_initializers_as_static_args", False)
-        except Exception:
-            pass
+        cfg_obj = getattr(conv_mod, "config", None)
+        if cfg_obj is not None and hasattr(cfg_obj, "update"):
+            cfg_obj.update("jaxort_only_allow_initializers_as_static_args", False)
         jax_fn, model_params = call_onnx_model(model_proto, jax_args)
         return lambda *args: jax_fn(model_params, list(args))
 
