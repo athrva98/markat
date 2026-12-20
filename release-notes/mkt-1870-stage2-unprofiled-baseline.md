@@ -1,0 +1,1 @@
+- Disabled `enable_profiling=True` during timed `c_base` and `c_init` benchmarks in `src/markat/resolve/stage2.py` so Stage-2 compares baseline and candidates apples-to-apples without ORT profiling overhead skew (MKT-1870).

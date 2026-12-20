@@ -13,8 +13,10 @@ from markat.resolve.stage2 import resolve_whole_graph
 class _FakeOracle:
     def __init__(self, latencies_by_node_count: dict[int, float]) -> None:
         self._lat = latencies_by_node_count
+        self.profile_flags: list[bool] = []
 
     def benchmark(self, model: onnx.ModelProto, input_feed, *, enable_profiling: bool = False) -> LatencyStats:
+        self.profile_flags.append(enable_profiling)
         n = len(model.graph.node)
         ms = self._lat.get(n, 2.0)
         return LatencyStats(
@@ -86,3 +88,5 @@ def test_stage2_reverts_to_baseline_when_c_init_is_slower() -> None:
     )
     assert res.winning_choices == {"g0": 0}
     assert res.winning_stats.p50_ms == 1.0
+    assert oracle.profile_flags
+    assert not any(oracle.profile_flags)
