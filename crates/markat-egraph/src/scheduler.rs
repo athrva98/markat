@@ -119,7 +119,6 @@ pub fn classify_rule(name: &str) -> RuleClass {
         | "absorb_scale_into_matmul"
         | "matmul_branch_merge"
         | "affine_branch_lora_merge"
-        | "double_affine_branch_merge"
         | "add_const_assoc"
         | "add_const_cancel"
         | "sub_const_cancel"
@@ -159,28 +158,9 @@ pub fn classify_rule(name: &str) -> RuleClass {
         | "relu_idempotent"
         | "squeeze_unsqueeze_cancel"
         | "log_exp_cancel"
-        | "neg_mul_left"
-        | "conv_bn_fold"
-        | "conv_bn_fold_4arg"
-        | "conv_bn_fold_no_affine"
-        | "linear_bn_fold"
-        | "linear_bn_fold_4arg"
-        | "linear_bn_fold_no_affine"
-        | "conv_transpose_bn_fold"
-        | "conv_transpose_bn_fold_4arg"
-        | "conv_transpose_bn_fold_no_affine"
-        | "layernorm_affine_absorption"
-        | "layernorm_affine_absorption_no_bias"
-        | "rmsnorm_affine_absorption"
-        | "film_linear_bias_offset_fold"
-        | "film_affine_fold"
-        | "trailing_scale_conv_fold"
-        | "trailing_scale_linear_fold"
-        | "per_channel_scale_linear_fold"
-        | "per_channel_scale_conv_fold"
-        | "matmul_horizontal_fuse"
-        | "matmul_bias_horizontal_fuse" => RuleClass::Shrinking,
+        | "neg_mul_left" => RuleClass::Shrinking,
         "matmul_assoc_right"
+        | "double_affine_branch_merge"
         | "matmul_assoc_left"
         | "affine_matmul_collapse"
         | "matmul_transpose_assoc_right"
@@ -424,14 +404,14 @@ mod tests {
                 RuleTier::Tier2 => tier2_count += 1,
             }
         }
-        assert_eq!(tier1_count, 34);
-        assert_eq!(tier2_count, 48);
+        assert_eq!(tier1_count, 33);
+        assert_eq!(tier2_count, 49);
 
         for name in SDPA_HEAD_RULE_NAMES {
             assert_eq!(classify_rule_tier(name), RuleTier::Tier2);
         }
         for name in AFFINE_FOLD_RULE_NAMES {
-            assert_eq!(classify_rule_tier(name), RuleTier::Tier1);
+            assert_eq!(classify_rule_tier(name), RuleTier::Tier2);
         }
         for name in MULTISTREAM_ZIPPER_RULE_NAMES {
             assert_eq!(classify_rule_tier(name), RuleTier::Tier2);

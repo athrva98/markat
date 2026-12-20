@@ -3238,6 +3238,9 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
         "log_exp_cancel" => return Some(x),
         "exp_log_cancel" => return Some(x),
         "add_self_to_mul_two" => {
+            if eg.find(x) == eg.find(cid) {
+                return None;
+            }
             let meta = eg.class(cid)?.meta.clone();
             let two = add_node(
                 eg,
@@ -3296,7 +3299,13 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
             }
             return None;
         }
-        "add_sub_cancel_right" | "sub_add_cancel_right" => return Some(x),
+        "add_sub_cancel_right" | "sub_add_cancel_right" => {
+            let m = meta(eg, cid);
+            if is_float_dtype_tag(dtype_tag_of(&m.dtype)) || is_complex_meta(&m) {
+                return None;
+            }
+            return Some(x);
+        }
         "decomposed_hardswish_to_hardswish" => {
             let is_close = |v_name: &str, target: f64| -> bool {
                 subst_get(subst, v_name)
@@ -7757,7 +7766,7 @@ mod tests {
         for name in AFFINE_FOLD_RULE_NAMES {
             assert!(!t1.contains(&name));
             assert!(!t2.contains(&name));
-            assert_eq!(rule_tier(name), RuleTier::Tier1);
+            assert_eq!(rule_tier(name), RuleTier::Tier2);
         }
         for name in IDIOM_STRUCTURED_RULE_NAMES {
             assert!(!t1.contains(&name));
@@ -10216,8 +10225,11 @@ mod tests {
         assert_eq!(rule_tier("decomposed_silu_to_silu_left"), RuleTier::Tier1);
         assert_eq!(rule_tier("decomposed_silu_to_silu_right"), RuleTier::Tier1);
         assert_eq!(rule_tier("decomposed_gelu_to_gelu"), RuleTier::Tier1);
-        for &name in &UNIFIED_PORTED_RULE_NAMES[4..] {
+        for &name in &UNIFIED_PORTED_RULE_NAMES[..29] {
             assert_eq!(rule_tier(name), RuleTier::Tier1);
+        }
+        for &name in &UNIFIED_PORTED_RULE_NAMES[29..] {
+            assert_eq!(rule_tier(name), RuleTier::Tier2);
         }
 
         // 1. detach_elision
