@@ -1849,6 +1849,159 @@ def _ponnx_rule_names() -> list[str]:
     return rules
 
 
+_PRECISION_COMPUTE_OPS: frozenset[str] = frozenset(
+    {
+        "Conv",
+        "ConvTranspose",
+        "MatMul",
+        "Gemm",
+        "Attention",
+        "BatchNormalization",
+        "LayerNormalization",
+        "SimplifiedLayerNormalization",
+    }
+)
+_PRECISION_UNSAFE_OPS: frozenset[str] = frozenset(
+    {"If", "Loop", "Scan", "Cast", "QuantizeLinear", "DequantizeLinear"}
+)
+
+
+def _build_whole_site_precision_candidate(
+    src_graph: GraphProto,
+    *,
+    precision: str,
+    base_weights: Mapping[str, torch.Tensor],
+    recipe_table: dict[str, WeightRecipe],
+    site_recipes: dict[str, WeightRecipe],
+    site_id: str,
+    cand_idx: int,
+    act_input_names: Sequence[str],
+    weight_names_set: set[str],
+) -> GraphProto | None:
+    """Build a whole-site FP16 or BF16 candidate graph with zero weight duplication.
+
+    Float weights are lowered through ``w_cast_fp16`` / ``w_cast_bf16`` recipes
+    evaluated once at materialization time. Float activation inputs are cast once
+    at site entry and float outputs once at site exit using canonical names so
+    :func:`markat.ponnx.materializer._eliminate_redundant_cast_pairs` collapses
+    boundary round-trips when adjacent sites pick the same reduced precision.
+    """
+    if precision not in ("fp16", "bf16"):
+        return None
+    if not any(n.op_type in _PRECISION_COMPUTE_OPS for n in src_graph.node):
+        return None
+    if any(n.op_type in _PRECISION_UNSAFE_OPS for n in src_graph.node):
+        return None
+
+    target_onnx_dtype = TensorProto.FLOAT16 if precision == "fp16" else TensorProto.BFLOAT16
+    recipe_op = "w_cast_fp16" if precision == "fp16" else "w_cast_bf16"
+    act_set = set(act_input_names)
+
+    # Identify float activation inputs (exclude int/bool indices).
+    float_act_inputs: list[str] = []
+    for vi in src_graph.input:
+        if vi.name not in weight_names_set and vi.type.tensor_type.elem_type == TensorProto.FLOAT:
+            float_act_inputs.append(vi.name)
+    if not float_act_inputs:
+        return None
+
+    float_outputs = [
+        vi.name
+        for vi in src_graph.output
+        if vi.type.tensor_type.elem_type == TensorProto.FLOAT
+    ]
+    if not float_outputs:
+        return None
+
+    remap: dict[str, str] = {}
+    entry_casts: list[NodeProto] = []
+    for inp_name in float_act_inputs:
+        cast_out = f"{site_id}_c{cand_idx}_{inp_name}_{precision}"
+        entry_casts.append(
+            helper.make_node(
+                "Cast",
+                inputs=[inp_name],
+                outputs=[cast_out],
+                name=f"{site_id}_c{cand_idx}_{inp_name}_entry_cast_fp32_to_{precision}",
+                to=target_onnx_dtype,
+            )
+        )
+        remap[inp_name] = cast_out
+
+    # Create zero-duplication weight cast recipes for float weights consumed in this site.
+    w_counter = 0
+    for node in src_graph.node:
+        for inp in node.input:
+            if not inp or inp in remap:
+                continue
+            if inp in weight_names_set or inp in base_weights or inp in recipe_table:
+                t = base_weights.get(inp)
+                if t is not None and t.dtype != torch.float32:
+                    continue
+                if t is None and inp not in recipe_table:
+                    continue
+                r_name = f"__ponnx_w_{site_id}_c{cand_idx}_{precision}_{w_counter}"
+                w_counter += 1
+                recipe = WeightRecipe(op=recipe_op, inputs=(inp,), params={})
+                recipe_table[r_name] = recipe
+                site_recipes[r_name] = recipe
+                remap[inp] = r_name
+
+    # Also rewrite Constant nodes with FLOAT tensor payloads.
+    out_set = set(float_outputs)
+    body_nodes: list[NodeProto] = []
+    for n_idx, orig in enumerate(src_graph.node):
+        cloned = NodeProto()
+        cloned.CopyFrom(orig)
+        cloned.name = f"{site_id}_c{cand_idx}_{orig.name or f'op_{n_idx}'}_{precision}"
+        if cloned.op_type == "Constant":
+            for attr in cloned.attribute:
+                if attr.name == "value" and attr.t.data_type == TensorProto.FLOAT:
+                    arr = numpy_helper.to_array(attr.t)
+                    cast_t = torch.from_numpy(np.array(arr, copy=True)).to(
+                        torch.float16 if precision == "fp16" else torch.bfloat16
+                    )
+                    if precision == "bf16":
+                        raw = cast_t.view(torch.uint16).numpy().tobytes()
+                        new_t = helper.make_tensor(
+                            name=attr.t.name,
+                            data_type=TensorProto.BFLOAT16,
+                            dims=list(cast_t.shape),
+                            vals=raw,
+                            raw=True,
+                        )
+                    else:
+                        new_t = numpy_helper.from_array(cast_t.numpy(), name=attr.t.name)
+                    attr.t.CopyFrom(new_t)
+        for i, inp in enumerate(cloned.input):
+            if inp in remap:
+                cloned.input[i] = remap[inp]
+        for i, out in enumerate(cloned.output):
+            if out in out_set:
+                cloned.output[i] = f"{site_id}_c{cand_idx}_{out}_{precision}_out"
+        body_nodes.append(cloned)
+
+    exit_casts: list[NodeProto] = []
+    for out_name in float_outputs:
+        exit_casts.append(
+            helper.make_node(
+                "Cast",
+                inputs=[f"{site_id}_c{cand_idx}_{out_name}_{precision}_out"],
+                outputs=[out_name],
+                name=f"{site_id}_c{cand_idx}_{out_name}_exit_cast_{precision}_to_fp32",
+                to=TensorProto.FLOAT,
+            )
+        )
+
+    return helper.make_graph(
+        nodes=[*entry_casts, *body_nodes, *exit_casts],
+        name=f"{site_id}_c{cand_idx}_{precision}",
+        inputs=list(src_graph.input),
+        outputs=list(src_graph.output),
+        initializer=[],
+    )
+
+
 def export_ponnx(
     model: nn.Module | fx.GraphModule | torch.export.ExportedProgram | torch.jit.ScriptModule,
     example_inputs: tuple[Any, ...] | torch.Tensor,
@@ -1863,6 +2016,8 @@ def export_ponnx(
     timing_cache: Any | None = None,
     cost_surrogate: Any | None = None,
     fingerprint: Any | None = None,
+    enable_precision_choices: bool = False,
+    precision_choices: Sequence[str] | None = None,
 ) -> tuple[ModelProto, ExportPonnXReport]:
     """Export a PyTorch model's e-graph Pareto frontier to a validated ``.ponnx`` ``ModelProto``.
 
@@ -2045,6 +2200,45 @@ def export_ponnx(
                         candidate_meta.append(meta_entry)
                     except (ValueError, RuntimeError):
                         continue
+
+        if max_k > 1 and enable_precision_choices:
+            if precision_choices is not None:
+                prec_list = tuple(precision_choices)
+            elif "tpu" in profile.name.lower() or "xla" in profile.ep_name.lower():
+                prec_list = ("bf16",)
+            else:
+                prec_list = ("fp16",)
+            best_struct = candidates_graphs[-1]
+            struct_weights = set(base_w_names) | set(site_recipes.keys())
+            for prec in prec_list:
+                if len(candidates_graphs) >= max_k:
+                    break
+                c_idx = len(candidates_graphs)
+                prec_graph = _build_whole_site_precision_candidate(
+                    best_struct,
+                    precision=prec,
+                    base_weights=base_weights,
+                    recipe_table=recipe_table,
+                    site_recipes=site_recipes,
+                    site_id=site.site_id,
+                    cand_idx=c_idx,
+                    act_input_names=act_input_names,
+                    weight_names_set=struct_weights,
+                )
+                if prec_graph is not None:
+                    base_cv = list(candidate_meta[-1]["cost_vec"])
+                    # Approximate 0.5x memory traffic and 0.5x compute pressure for Tensor Core/MXU.
+                    prec_cv = [base_cv[0] * 0.5, base_cv[1] * 0.5, base_cv[2], base_cv[3], base_cv[4] * 0.5]
+                    candidates_graphs.append(prec_graph)
+                    candidate_meta.append(
+                        {
+                            "is_baseline": False,
+                            "precision": prec,
+                            "cost_vec": prec_cv,
+                            "exact": True,
+                            "expansions": 0,
+                        }
+                    )
 
         if len(candidates_graphs) == 1 or base_w_names == lifted.weight_names:
             group_cache[cache_key] = (

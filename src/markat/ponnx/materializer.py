@@ -425,6 +425,10 @@ def _evaluate_recipe_entry(
 
     if op == "w_ref":
         result = _resolve_input(recipe.inputs[0])
+    elif op == "w_cast_fp16":
+        result = _resolve_input(recipe.inputs[0]).to(torch.float16)
+    elif op == "w_cast_bf16":
+        result = _resolve_input(recipe.inputs[0]).to(torch.bfloat16)
     elif op in ("w_add", "w_sub", "w_mul", "w_div"):
         a = _resolve_input(recipe.inputs[0])
         b = _resolve_input(recipe.inputs[1])
@@ -594,6 +598,82 @@ def _read_ponnx_version(model: ModelProto) -> str:
     return PONNX_VERSION
 
 
+def _eliminate_redundant_cast_pairs(graph: onnx.GraphProto) -> int:
+    """Bypass adjacent ``Cast(low->fp32) -> Cast(fp32->low)`` pairs across fused sites."""
+    if not graph.node:
+        return 0
+    producer_by_out: dict[str, onnx.NodeProto] = {}
+    for node in graph.node:
+        for out in node.output:
+            if out:
+                producer_by_out[out] = node
+
+    def _cast_to(node: onnx.NodeProto) -> int | None:
+        if node.op_type != "Cast":
+            return None
+        for attr in node.attribute:
+            if attr.name == "to":
+                return int(attr.i)
+        return None
+
+    low_dtypes = {onnx.TensorProto.FLOAT16, onnx.TensorProto.BFLOAT16}
+    consumer_counts: dict[str, int] = {}
+    for node in graph.node:
+        for inp in node.input:
+            if inp:
+                consumer_counts[inp] = consumer_counts.get(inp, 0) + 1
+    graph_outputs = {vi.name for vi in graph.output}
+
+    # Build remap: output of second Cast -> input of first Cast when types round-trip.
+    remap: dict[str, str] = {}
+    drop_ids: set[int] = set()
+    for idx, node in enumerate(graph.node):
+        to2 = _cast_to(node)
+        if to2 not in low_dtypes or len(node.input) != 1 or len(node.output) != 1:
+            continue
+        mid = node.input[0]
+        if mid in graph_outputs or consumer_counts.get(mid, 0) != 1:
+            continue
+        prod = producer_by_out.get(mid)
+        if prod is None or _cast_to(prod) != onnx.TensorProto.FLOAT or len(prod.input) != 1:
+            continue
+        prec_tag = "fp16" if to2 == onnx.TensorProto.FLOAT16 else "bf16"
+        if not (
+            prod.name.endswith(f"_exit_cast_{prec_tag}_to_fp32")
+            and node.name.endswith(f"_entry_cast_fp32_to_{prec_tag}")
+        ):
+            continue
+        src = prod.input[0]
+        # Avoid re-creating a cycle or dropping a graph output.
+        if node.output[0] in graph_outputs:
+            continue
+        remap[node.output[0]] = src
+        drop_ids.add(id(node))
+        drop_ids.add(id(prod))
+
+    if not remap:
+        return 0
+
+    def _resolve(name: str) -> str:
+        seen: set[str] = set()
+        while name in remap and name not in seen:
+            seen.add(name)
+            name = remap[name]
+        return name
+
+    new_nodes: list[onnx.NodeProto] = []
+    for node in graph.node:
+        if id(node) in drop_ids:
+            continue
+        for i, inp in enumerate(node.input):
+            if inp in remap:
+                node.input[i] = _resolve(inp)
+        new_nodes.append(node)
+    del graph.node[:]
+    graph.node.extend(new_nodes)
+    return len(drop_ids) // 2
+
+
 def materialize_onnx(
     ponnx: ModelProto | str | Path,
     choices_or_lockfile: PonnXLockfile | Mapping[str, int] | str | Path,
@@ -678,6 +758,7 @@ def materialize_onnx(
         model, referenced, table=recipe_table, base_weights=base_weights
     )
     _strip_ponnx_metadata_and_opsets(model)
+    _eliminate_redundant_cast_pairs(model.graph)
 
     final_referenced: set[str] = set()
     _collect_referenced_tensors(model.graph, final_referenced)

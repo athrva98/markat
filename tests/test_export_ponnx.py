@@ -943,4 +943,60 @@ def test_materialize_weight_recipe_binary_arithmetic() -> None:
     assert np.allclose(inits["r_div"], np.array([3.0, 2.0], dtype=np.float32))
 
 
+def test_export_ponnx_whole_site_fp16_stacks_with_bn_fold_and_elides_casts() -> None:
+    import numpy as np
+    import onnxruntime as ort
+    from markat.ponnx import materialize_onnx
+    from markat.ponnx.schema import CHOICE_SITE_OP
+
+    class _TwoBlock(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.c1 = nn.Conv2d(3, 16, 3, padding=1)
+            self.b1 = nn.BatchNorm2d(16)
+            self.c2 = nn.Conv2d(16, 16, 3, padding=1)
+            self.b2 = nn.BatchNorm2d(16)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return torch.relu(self.b2(self.c2(torch.relu(self.b1(self.c1(x))))))
+
+    torch.manual_seed(0)
+    mod = _TwoBlock().eval()
+    x = torch.randn(1, 3, 16, 16)
+    pm, rep = export_ponnx(
+        mod, x, max_k=4, enable_precision_choices=True, precision_choices=("fp16",)
+    )
+    assert rep.validation_report is not None and rep.validation_report.valid
+    assert rep.choice_site_count == 2
+    assert rep.total_candidates == 6
+
+    last_choices: dict[str, int] = {}
+    base_choices: dict[str, int] = {}
+    for n in pm.graph.node:
+        if n.op_type == CHOICE_SITE_OP:
+            g = next(a.s.decode() for a in n.attribute if a.name == "choice_group_id")
+            cands = next(a.graphs for a in n.attribute if a.name == "candidates")
+            base_choices[g] = 0
+            last_choices[g] = len(cands) - 1
+
+    m0, _ = materialize_onnx(pm, base_choices)
+    m_opt, _ = materialize_onnx(pm, last_choices)
+    assert [n.op_type for n in m0.graph.node] == [
+        "Conv", "BatchNormalization", "Relu", "Conv", "BatchNormalization", "Relu"
+    ]
+    assert [n.op_type for n in m_opt.graph.node] == [
+        "Cast", "Conv", "Relu", "Conv", "Relu", "Cast"
+    ]
+
+    in_name = m0.graph.input[0].name
+    y0 = ort.InferenceSession(m0.SerializeToString(), providers=["CPUExecutionProvider"]).run(
+        None, {in_name: x.numpy()}
+    )[0]
+    y1 = ort.InferenceSession(m_opt.SerializeToString(), providers=["CPUExecutionProvider"]).run(
+        None, {in_name: x.numpy()}
+    )[0]
+    assert float(np.max(np.abs(y0 - y1))) < 5e-3
+
+
+
 
