@@ -1,0 +1,1 @@
+- Guarded Stage-2 whole-graph resolution in `src/markat/resolve/stage2.py` so `c_init` only replaces `c_base` when strictly faster on `p50_ms`, and the final monotonicity floor reverts to `{gid: 0}` whenever `best_stats.p50_ms > baseline_stats.p50_ms` (eliminating noisy small-batch regressions, MKT-1868).
