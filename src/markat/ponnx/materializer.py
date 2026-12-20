@@ -377,18 +377,29 @@ def _collect_referenced_tensors(graph: GraphProto, out: set[str]) -> None:
                     _collect_referenced_tensors(sub_g, out)
 
 
+def _tensor_proto_to_torch(tp: TensorProto) -> torch.Tensor:
+    if tp.data_type == TensorProto.BFLOAT16:
+        raw = bytes(tp.raw_data)
+        if raw:
+            t = torch.frombuffer(bytearray(raw), dtype=torch.bfloat16).clone()
+        else:
+            t = torch.from_numpy(
+                np.array(numpy_helper.to_array(tp), dtype=np.float32, copy=True)
+            ).to(torch.bfloat16)
+        return t.reshape(tuple(int(d) for d in tp.dims))
+    return torch.from_numpy(np.array(numpy_helper.to_array(tp), copy=True))
+
+
 def _extract_base_weights(graph: GraphProto) -> dict[str, torch.Tensor]:
     weights: dict[str, torch.Tensor] = {}
     for init in graph.initializer:
         if init.name:
-            weights[init.name] = torch.from_numpy(np.array(numpy_helper.to_array(init), copy=True))
+            weights[init.name] = _tensor_proto_to_torch(init)
     for node in graph.node:
         if node.op_type == "Constant" and node.domain in ("", "ai.onnx") and node.output:
             for attr in node.attribute:
                 if attr.name == "value" and attr.type == AttributeProto.TENSOR:
-                    weights[node.output[0]] = torch.from_numpy(
-                        np.array(numpy_helper.to_array(attr.t), copy=True)
-                    )
+                    weights[node.output[0]] = _tensor_proto_to_torch(attr.t)
                     break
     return weights
 
