@@ -24,7 +24,15 @@ import torch.nn.functional as F
 
 from markat.backends.profiles import TargetBackendProfile, resolve_profile
 from markat.cost_model import RooflineCostModel, _dtype_bytes, _numel_from_shape, extract_node_shape_dtype
-from markat.egraph._rs_bridge import make_egraph, standard_rule_names
+from markat.egraph._rs_bridge import (
+    affine_fold_rule_names,
+    idiom_structured_rule_names,
+    make_egraph,
+    multistream_zipper_rule_names,
+    sdpa_head_rule_names,
+    standard_rule_names,
+    unified_ported_rule_names,
+)
 from markat.egraph.core import ClassMeta, ENode
 from markat.egraph.extract import CostVec5, Island, ParetoCandidate, build_island, extract_pareto_k
 from markat.frontend.ingest import ingest_model
@@ -1578,6 +1586,24 @@ def _expand_output_edge_names(site: ChoiceSiteSpec) -> tuple[str, ...]:
     return _expand_node_edge_names(out_nodes)
 
 
+def _ponnx_rule_names() -> list[str]:
+    """Return deduplicated native e-graph rule suites for ``.ponnx`` export."""
+    seen: set[str] = set()
+    rules: list[str] = []
+    for name in (
+        *standard_rule_names(),
+        *unified_ported_rule_names(),
+        *affine_fold_rule_names(),
+        *idiom_structured_rule_names(),
+        *multistream_zipper_rule_names(),
+        *sdpa_head_rule_names(),
+    ):
+        if name not in seen:
+            seen.add(name)
+            rules.append(name)
+    return rules
+
+
 def export_ponnx(
     model: nn.Module | fx.GraphModule | torch.export.ExportedProgram | torch.jit.ScriptModule,
     example_inputs: tuple[Any, ...] | torch.Tensor,
@@ -1621,8 +1647,8 @@ def export_ponnx(
     from markat.egraph.choice_partitioner import partition_choice_sites
 
     site_specs = partition_choice_sites(gm, target_profile=profile)
-    cost_model = RooflineCostModel()
-    rules = standard_rule_names()
+    cost_model = RooflineCostModel(profile.hardware)
+    rules = _ponnx_rule_names()
     recipe_table: dict[str, WeightRecipe] = {}
     modules = dict(gm.named_modules())
     use_surrogate = (

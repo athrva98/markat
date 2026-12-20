@@ -811,3 +811,31 @@ def test_export_ponnx_expanded_baseline_modules_and_folding() -> None:
     )
     sub_gm_attr, _, _, _ = _extract_baseline_fx_subgraph(outer_mod, site_gm_attr, [ox], {})
     assert hasattr(sub_gm_attr, "sub_gm")
+
+
+def test_ponnx_rule_names_includes_all_native_suites() -> None:
+    from markat.egraph._rs_bridge import (
+        affine_fold_rule_names,
+        idiom_structured_rule_names,
+        multistream_zipper_rule_names,
+        sdpa_head_rule_names,
+        standard_rule_names,
+        unified_ported_rule_names,
+    )
+    from markat.ponnx.exporter import _ponnx_rule_names
+
+    rules = _ponnx_rule_names()
+    assert len(rules) == len(set(rules))
+    for suite_fn in (
+        standard_rule_names,
+        unified_ported_rule_names,
+        affine_fold_rule_names,
+        idiom_structured_rule_names,
+        multistream_zipper_rule_names,
+        sdpa_head_rule_names,
+    ):
+        suite = suite_fn()
+        assert suite
+        for name in suite:
+            assert name in rules
+
