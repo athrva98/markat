@@ -1347,6 +1347,11 @@ def _extract_baseline_fx_subgraph(
             if isinstance(ic_arg, fx.Node):
                 ic_val = ic_arg.meta.get("val", ic_arg.meta.get("markat_scalar", False))
                 new_kw["is_causal"] = bool(ic_val) if isinstance(ic_val, (bool, int)) else False
+            am_arg = new_kw.get("attn_mask")
+            if isinstance(am_arg, fx.Node) and "val" in am_arg.meta and am_arg.meta["val"] is None:
+                new_kw["attn_mask"] = None
+            elif isinstance(am_arg, fx.Node) and am_arg.op == "placeholder" and am_arg.meta.get("markat_shape") is None:
+                new_kw["attn_mask"] = None
             kwargs_fx = fx.graph.map_arg(new_kw, lambda n: env[n])
             env[node] = sub_graph.call_function(node.target, args_fx, kwargs_fx)
         else:
@@ -1964,6 +1969,14 @@ def _build_whole_site_precision_candidate(
                 site_recipes[r_name] = recipe
                 remap[inp] = r_name
 
+    # Collect tensor names that must remain FLOAT32 (e.g., Resize roi/scales inputs).
+    keep_fp32_names: set[str] = set()
+    for orig in src_graph.node:
+        if orig.op_type == "Resize":
+            for idx_in in (1, 2):
+                if idx_in < len(orig.input) and orig.input[idx_in]:
+                    keep_fp32_names.add(orig.input[idx_in])
+
     # Also rewrite Constant nodes with FLOAT tensor payloads.
     out_set = set(float_outputs)
     body_nodes: list[NodeProto] = []
@@ -1975,7 +1988,7 @@ def _build_whole_site_precision_candidate(
             for attr in cloned.attribute:
                 if attr.name == "to" and attr.i == TensorProto.FLOAT:
                     attr.i = target_onnx_dtype
-        if cloned.op_type == "Constant":
+        if cloned.op_type == "Constant" and not any(o in keep_fp32_names for o in orig.output):
             for attr in cloned.attribute:
                 if attr.name == "value" and attr.t.data_type == TensorProto.FLOAT:
                     arr = numpy_helper.to_array(attr.t)
