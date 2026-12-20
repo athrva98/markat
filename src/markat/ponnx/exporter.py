@@ -775,8 +775,13 @@ def _compute_island_node_costs(
         elif op == "slice":
             # View / split on a fused output: no compute flops or separate heavy launch.
             costs.append((0.0, act_bytes * 0.25, 0.0, 0.0, 0.0))
-        elif op in _LAYOUT_COPY_OPS:
-            costs.append((0.0, act_bytes * 2.0, 1.0, 1.0, act_bytes))
+        elif op in _LAYOUT_COPY_OPS or op == "layout":
+            if node.refs and all(
+                bool(eg.classes[island.class_ids[c]].meta.is_const) for c in node.refs
+            ):
+                costs.append((0.0, 0.0, 0.0, 0.0, 0.0))
+            else:
+                costs.append((0.0, act_bytes * 2.0, 1.0, 1.0, act_bytes))
         elif op in ("matmul", "conv2d"):
             child_shapes = [
                 eg.classes[island.class_ids[c]].meta.shape or ()
@@ -784,6 +789,12 @@ def _compute_island_node_costs(
             ]
             if op == "matmul" and len(child_shapes) >= 2:
                 flops = float(cost_model.matmul_flops(child_shapes[0], child_shapes[1]))
+            elif op == "conv2d" and len(child_shapes) >= 2 and len(child_shapes[1]) == 4:
+                _, w_cin, kh, kw = child_shapes[1]
+                if all(isinstance(d, int) and d > 0 for d in (w_cin, kh, kw)):
+                    flops = float(2 * numel * int(w_cin) * int(kh) * int(kw))
+                else:
+                    flops = float(numel * 16)
             else:
                 flops = float(numel * 16)
             costs.append((flops, act_bytes * 2.0, 1.0, 0.0, act_bytes))
