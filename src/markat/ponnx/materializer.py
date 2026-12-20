@@ -738,6 +738,13 @@ def _eliminate_redundant_cast_pairs(graph: onnx.GraphProto) -> int:
         for node in graph.node:
             if id(node) in drop_ids or node.op_type not in _CAST_PUSH_THROUGH_OPS:
                 continue
+            if node.op_type == "Pad" and len(node.input) >= 3 and node.input[2]:
+                continue
+            if node.op_type == "Clip" and (
+                (len(node.input) >= 2 and node.input[1])
+                or (len(node.input) >= 3 and node.input[2])
+            ):
+                continue
             if len(node.output) != 1 or not node.output[0] or node.output[0] in graph_outputs:
                 continue
             if not node.input or not node.input[0]:
