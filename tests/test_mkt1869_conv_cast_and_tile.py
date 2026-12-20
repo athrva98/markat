@@ -52,7 +52,7 @@ def test_lower_tile_with_constant_concat_repeats() -> None:
         [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 2])],
         [helper.make_tensor_value_info("y", TensorProto.FLOAT, [2, 6])],
     )
-    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)])
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)], ir_version=10)
     patched = _lower_unsupported_ops_for_jaxort(model)
     assert all(n.op_type != "Tile" for n in patched.graph.node)
 

@@ -49,12 +49,11 @@ _REAL_MODEL_BUILDERS: dict[str, Any] = {
 # Known non-exportable / control-flow / dynamic-shape corpus entries whose
 # .ponnx export or subgraph resolution fails deterministically at a documented stage.
 _EXPECTED_NON_EXPORTABLE_PONNX: dict[str, tuple[str, str]] = {
-    "arch100_symbolic_dyn_shapes": ("export_ponnx", "export_failures"),
+    "arch100_symbolic_dyn_shapes": ("resolve_ponnx", "resolve_failures"),
     "arch10_cond_early_exit": ("resolve_ponnx", "resolve_failures"),
     "arch23_while_loop_act": ("resolve_ponnx", "resolve_failures"),
     "arch80_pointnet2_knn": ("export_ponnx", "export_failures"),
-    "dynamic_shapes_mlp_vit": ("export_ponnx", "export_failures"),
-    "egraph_slice_prune_1x1_conv": ("export_ponnx", "export_failures"),
+    "dynamic_shapes_mlp_vit": ("resolve_ponnx", "resolve_failures"),
 }
 
 # Representative gap entries exposing unsupported FX/nn ops and export/parity gaps.

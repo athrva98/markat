@@ -108,7 +108,6 @@ _SHRINKING_RULES = frozenset(
         "absorb_scale_into_matmul",
         "matmul_branch_merge",
         "affine_branch_lora_merge",
-        "double_affine_branch_merge",
         "add_const_assoc",
         "add_const_cancel",
         "sub_const_cancel",
@@ -126,6 +125,7 @@ _SHRINKING_RULES = frozenset(
 _EXPANSIVE_RULES = frozenset(
     {
         "matmul_assoc_right",
+        "double_affine_branch_merge",
         "matmul_assoc_left",
         "affine_matmul_collapse",
         "matmul_transpose_assoc_right",

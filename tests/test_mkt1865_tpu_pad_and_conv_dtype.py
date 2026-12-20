@@ -23,7 +23,7 @@ def test_lower_zero_pad_to_identity_and_strip_conv_zero_pads() -> None:
         [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 1, 4, 4])],
         [numpy_helper.from_array(pads, "pads"), numpy_helper.from_array(w, "w")],
     )
-    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)])
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)], ir_version=10)
     patched = _lower_unsupported_ops_for_jaxort(model)
 
     ops = [n.op_type for n in patched.graph.node]
@@ -53,7 +53,7 @@ def test_lower_conv_mixed_float32_bfloat16_inserts_cast() -> None:
         [helper.make_tensor_value_info("y", TensorProto.BFLOAT16, [1, 2, 4, 4])],
         [w_tp],
     )
-    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)])
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)], ir_version=10)
     patched = _lower_unsupported_ops_for_jaxort(model)
 
     assert [n.op_type for n in patched.graph.node] == ["Cast", "Conv"]

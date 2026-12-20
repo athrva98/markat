@@ -3086,6 +3086,81 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
         "trailing_scale_linear_fold" => return apply_trailing_scale_linear(eg, cid, x, y?),
         "detach_elision" => return Some(x),
         "decomposed_silu_to_silu_left" | "decomposed_silu_to_silu_right" => {
+            if eg.class(x).is_some_and(|cls| {
+                cls.meta.dtype.as_deref().is_some_and(|raw_dt| {
+                    let dt = raw_dt.strip_prefix("torch.").unwrap_or(raw_dt);
+                    dt.starts_with("int") || dt.starts_with("uint") || dt == "bool"
+                })
+            }) {
+                return None;
+            }
+            let x_root = eg.find(x);
+            let mul_pairs: Vec<(usize, usize)> = eg
+                .class(cid)?
+                .nodes
+                .iter()
+                .filter(|n| n.op == "mul" && n.args.len() == 2)
+                .map(|n| (n.args[0], n.args[1]))
+                .collect();
+            let mut sig_root = None;
+            for (raw_a, raw_b) in mul_pairs {
+                let a = eg.find(raw_a);
+                let b = eg.find(raw_b);
+                let cand = if name == "decomposed_silu_to_silu_left" && a == x_root {
+                    b
+                } else if name == "decomposed_silu_to_silu_right" && b == x_root {
+                    a
+                } else {
+                    continue;
+                };
+                let sig_args: Vec<usize> = eg
+                    .class(cand)
+                    .map(|sc| {
+                        sc.nodes
+                            .iter()
+                            .filter(|sn| sn.op == "sigmoid" && sn.args.len() == 1)
+                            .map(|sn| sn.args[0])
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if sig_args.into_iter().any(|sa| eg.find(sa) == x_root) {
+                    sig_root = Some(cand);
+                    break;
+                }
+            }
+            if let Some(s_root) = sig_root {
+                let parent_muls: Vec<Option<(usize, usize)>> = eg
+                    .class(s_root)?
+                    .parents
+                    .iter()
+                    .map(|(pn, _)| {
+                        if pn.op == "mul" && pn.args.len() == 2 {
+                            Some((pn.args[0], pn.args[1]))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                let mut has_other_user = false;
+                for pm in parent_muls {
+                    match pm {
+                        Some((pa, pb)) => {
+                            let (a, b) = (eg.find(pa), eg.find(pb));
+                            if !((a == x_root && b == s_root) || (a == s_root && b == x_root)) {
+                                has_other_user = true;
+                                break;
+                            }
+                        }
+                        None => {
+                            has_other_user = true;
+                            break;
+                        }
+                    }
+                }
+                if has_other_user {
+                    return None;
+                }
+            }
             let meta = eg.class(cid)?.meta.clone();
             return Some(add_node(eg, "silu", vec![x], meta));
         }
@@ -3242,15 +3317,13 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                 return None;
             }
             let meta = eg.class(cid)?.meta.clone();
-            let two = add_node(
-                eg,
-                "scalar",
-                vec![],
-                ClassMeta {
+            let two = eg.add(
+                ENode::new("scalar", vec![], vec![Attr::float(2.0)]),
+                Some(ClassMeta {
                     scalar_val: Some(2.0),
                     is_const: true,
                     ..ClassMeta::default()
-                },
+                }),
             );
             return Some(add_node(eg, "mul", vec![x, two], meta));
         }
@@ -4222,7 +4295,12 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                             (Some(a), Some(b)) if (a + b).is_finite() => Some(a + b),
                             _ => None,
                         },
-                        const_bounds: None,
+                        const_bounds: match (meta_const_bounds(&ma), meta_const_bounds(&mb)) {
+                            (Some((am, _, _)), Some((bm, _, _))) if (am + bm).is_finite() => {
+                                Some((am + bm, 0.0, true))
+                            }
+                            _ => None,
+                        },
                         interval: None,
                         contiguity: None,
                         fanout: 0,
@@ -11401,5 +11479,627 @@ mod tests {
         assert!(eg
             .class(root_cv)
             .is_some_and(|c| c.nodes.iter().any(|n| n.op == "conv2d")));
+    }
+
+    #[test]
+    fn const_cancel_and_idiom_decline_coverage() {
+        let mut eg = EGraph::new();
+        let tm = |s: &[i64], dt: &str| Some(tensor_meta(s, dt, false));
+        let sc = |g: &mut EGraph, v: f64| {
+            g.add(
+                ENode::new("scalar", vec![], vec![Attr::float(v)]),
+                Some(ClassMeta {
+                    scalar_val: Some(v),
+                    is_const: true,
+                    ..ClassMeta::default()
+                }),
+            )
+        };
+        let xi = eg.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("xi".into())]),
+            tm(&[4], "torch.int64"),
+        );
+        let c3 = sc(&mut eg, 3.0);
+        let c5 = sc(&mut eg, 5.0);
+        let xi_p3 = eg.add(
+            ENode::new("add", vec![xi, c3], vec![]),
+            tm(&[4], "torch.int64"),
+        );
+        let _xi_cancel = eg.add(
+            ENode::new("sub", vec![xi_p3, c3], vec![]),
+            tm(&[4], "torch.int64"),
+        );
+        let xi_m3 = eg.add(
+            ENode::new("sub", vec![xi, c3], vec![]),
+            tm(&[4], "torch.int64"),
+        );
+        let _xi_sc = eg.add(
+            ENode::new("add", vec![xi_m3, c5], vec![]),
+            tm(&[4], "torch.int64"),
+        );
+        let xt = eg.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("xt".into())]),
+            tm(&[2, 3, 4], "torch.float32"),
+        );
+        let t1 = eg.add(
+            ENode::new("transpose", vec![xt], vec![Attr::Int(1), Attr::Int(2)]),
+            tm(&[2, 4, 3], "torch.float32"),
+        );
+        let t2 = eg.add(
+            ENode::new("transpose", vec![t1], vec![Attr::Int(-1), Attr::Int(-2)]),
+            tm(&[2, 3, 4], "torch.float32"),
+        );
+        let _t_nomatch = eg.add(
+            ENode::new("transpose", vec![t1], vec![Attr::Int(0), Attr::Int(1)]),
+            tm(&[4, 2, 3], "torch.float32"),
+        );
+        let p1 = eg.add(
+            ENode::new("permute", vec![xt], vec![int_tuple(&[0, 2, 1])]),
+            tm(&[2, 4, 3], "torch.float32"),
+        );
+        let p2 = eg.add(
+            ENode::new("permute", vec![p1], vec![int_tuple(&[0, 2, 1])]),
+            tm(&[2, 3, 4], "torch.float32"),
+        );
+        let _p_bad_len = eg.add(
+            ENode::new("permute", vec![p1], vec![int_tuple(&[0, 1])]),
+            tm(&[2, 4], "torch.float32"),
+        );
+        let _p_bad_idx = eg.add(
+            ENode::new("permute", vec![p1], vec![int_tuple(&[0, 1, 9])]),
+            tm(&[2, 4, 3], "torch.float32"),
+        );
+        let xf = eg.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("xf".into())]),
+            tm(&[4], "torch.float32"),
+        );
+        let yf = eg.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("yf".into())]),
+            tm(&[4], "torch.float32"),
+        );
+        let xfyf = eg.add(
+            ENode::new("add", vec![xf, yf], vec![]),
+            tm(&[4], "torch.float32"),
+        );
+        let _xf_no_cancel = eg.add(
+            ENode::new("sub", vec![xfyf, yf], vec![]),
+            tm(&[4], "torch.float32"),
+        );
+        let rules: Vec<String> = [
+            "add_const_cancel",
+            "sub_const_cancel",
+            "transpose_involution",
+            "permute_composition",
+            "add_sub_cancel_right",
+            "sub_add_cancel_right",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        let _ = saturate(&mut eg, &rules, 2, 300);
+        assert_eq!(eg.find(t2), eg.find(xt));
+        assert_eq!(eg.find(p2), eg.find(xt));
+    }
+
+    #[test]
+    fn flat_const_cancel_partial_and_multi_term_coverage() {
+        let mut eg = EGraph::new();
+        let tm = |s: &[i64]| Some(tensor_meta(s, "torch.int64", false));
+        let sc = |g: &mut EGraph, v: f64| {
+            g.add(
+                ENode::new("scalar", vec![], vec![Attr::float(v)]),
+                Some(ClassMeta {
+                    scalar_val: Some(v),
+                    is_const: true,
+                    dtype: Some("torch.int64".into()),
+                    shape: Some(vec![]),
+                    ..ClassMeta::default()
+                }),
+            )
+        };
+        let x = eg.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("x".into())]),
+            tm(&[4]),
+        );
+        let y = eg.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("y".into())]),
+            tm(&[4]),
+        );
+        let c3 = sc(&mut eg, 3.0);
+        let c3b = sc(&mut eg, 3.0);
+        let c5 = sc(&mut eg, 5.0);
+        let c7 = sc(&mut eg, 7.0);
+        // ((x + c3) + c5) - c3b -> partial cancellation leaves c5
+        let x3 = eg.add(ENode::new("add", vec![x, c3], vec![]), tm(&[4]));
+        let x35 = eg.add(ENode::new("add", vec![x3, c5], vec![]), tm(&[4]));
+        let partial = eg.add(ENode::new("sub", vec![x35, c3b], vec![]), tm(&[4]));
+        // ((x + y) + c3) - c7 - c3 -> cancels c3 while keeping y and c7
+        let xy = eg.add(ENode::new("add", vec![x, y], vec![]), tm(&[4]));
+        let xy3 = eg.add(ENode::new("add", vec![xy, c3], vec![]), tm(&[4]));
+        let xy37 = eg.add(ENode::new("sub", vec![xy3, c7], vec![]), tm(&[4]));
+        let multi = eg.add(ENode::new("sub", vec![xy37, c3b], vec![]), tm(&[4]));
+        let rules = vec![
+            "add_const_cancel".to_string(),
+            "sub_const_cancel".to_string(),
+        ];
+        let _ = saturate(&mut eg, &rules, 3, 400);
+        let p_root = eg.find(partial);
+        assert!(eg.class(p_root).is_some_and(|c| !c.nodes.is_empty()));
+        let m_root = eg.find(multi);
+        assert!(eg.class(m_root).is_some_and(|c| !c.nodes.is_empty()));
+    }
+
+    #[test]
+    fn add_const_assoc_three_consts_two_non_consts() {
+        let mut eg = EGraph::new();
+        let tm = |s: &[i64]| Some(tensor_meta(s, "torch.float32", false));
+        let sc = |g: &mut EGraph, v: f64| {
+            g.add(
+                ENode::new("scalar", vec![], vec![Attr::float(v)]),
+                Some(ClassMeta {
+                    scalar_val: Some(v),
+                    is_const: true,
+                    dtype: Some("torch.float32".into()),
+                    shape: Some(vec![]),
+                    ..ClassMeta::default()
+                }),
+            )
+        };
+        let x = eg.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("x".into())]),
+            tm(&[4]),
+        );
+        let y = eg.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("y".into())]),
+            tm(&[4]),
+        );
+        let c1 = sc(&mut eg, 1.0);
+        let c2 = sc(&mut eg, 2.0);
+        let c3 = sc(&mut eg, 3.0);
+        let xy = eg.add(ENode::new("add", vec![x, y], vec![]), tm(&[4]));
+        let xyc1 = eg.add(ENode::new("add", vec![xy, c1], vec![]), tm(&[4]));
+        let xyc12 = eg.add(ENode::new("add", vec![xyc1, c2], vec![]), tm(&[4]));
+        let xyc123 = eg.add(ENode::new("add", vec![xyc12, c3], vec![]), tm(&[4]));
+        let _ = saturate(&mut eg, &["add_const_assoc".to_string()], 2, 200);
+        let root = eg.find(xyc123);
+        assert!(eg.class(root).is_some_and(|c| !c.nodes.is_empty()));
+    }
+
+    #[test]
+    fn add_const_assoc_flat_ac_and_silu_guards_coverage() {
+        let tm = |shape: &[i64], dt: &str, is_const: bool| {
+            Some(ClassMeta {
+                shape: Some(shape.iter().copied().map(Dim::Int).collect()),
+                dtype: Some(dt.into()),
+                is_const,
+                ..ClassMeta::default()
+            })
+        };
+        let sc = |eg: &mut EGraph, v: f64| {
+            eg.add(
+                ENode::new("scalar", vec![], vec![Attr::float(v)]),
+                Some(ClassMeta {
+                    scalar_val: Some(v),
+                    is_const: true,
+                    dtype: Some("torch.float32".into()),
+                    shape: Some(vec![]),
+                    ..ClassMeta::default()
+                }),
+            )
+        };
+        // 1. Flat AC branch in add_const_assoc: add(add(c1, x), add(c2, add(c3, y)))
+        //    so direct (y, z) are NOT both consts -> falls through to L4251-L4313.
+        let mut eg = EGraph::new();
+        let x = eg.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("x".into())]),
+            tm(&[4], "torch.float32", false),
+        );
+        let y = eg.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("y".into())]),
+            tm(&[4], "torch.float32", false),
+        );
+        let c1 = sc(&mut eg, 1.0);
+        let c2 = sc(&mut eg, 2.0);
+        let c3 = sc(&mut eg, 3.0);
+        let c1x = eg.add(
+            ENode::new("add", vec![c1, x], vec![]),
+            tm(&[4], "torch.float32", false),
+        );
+        let c3y = eg.add(
+            ENode::new("add", vec![c3, y], vec![]),
+            tm(&[4], "torch.float32", false),
+        );
+        let c2c3y = eg.add(
+            ENode::new("add", vec![c2, c3y], vec![]),
+            tm(&[4], "torch.float32", false),
+        );
+        let root = eg.add(
+            ENode::new("add", vec![c1x, c2c3y], vec![]),
+            tm(&[4], "torch.float32", false),
+        );
+        let fired = saturate(&mut eg, &["add_const_assoc".to_string()], 2, 200);
+        assert!(fired.contains(&"add_const_assoc".to_string()));
+        let r_root = eg.find(root);
+        assert!(eg.class(r_root).is_some_and(|c| c.nodes.len() >= 2));
+
+        // 2. Flat AC with tensor constants (const_bounds path)
+        let mut eg_tc = EGraph::new();
+        let tx = eg_tc.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("tx".into())]),
+            tm(&[4], "torch.float32", false),
+        );
+        let ty = eg_tc.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("ty".into())]),
+            tm(&[4], "torch.float32", false),
+        );
+        let mk_tc = |eg: &mut EGraph, name: &str| {
+            eg.add(
+                ENode::new("const", vec![], vec![Attr::Str(name.into())]),
+                Some(ClassMeta {
+                    shape: Some(vec![Dim::Int(4)]),
+                    dtype: Some("torch.float32".into()),
+                    is_const: true,
+                    const_bounds: Some((1.0, 2.0, false)),
+                    ..ClassMeta::default()
+                }),
+            )
+        };
+        let tc1 = mk_tc(&mut eg_tc, "tc1");
+        let tc2 = mk_tc(&mut eg_tc, "tc2");
+        let tc3 = mk_tc(&mut eg_tc, "tc3");
+        let t1x = eg_tc.add(
+            ENode::new("add", vec![tc1, tx], vec![]),
+            tm(&[4], "torch.float32", false),
+        );
+        let t3y = eg_tc.add(
+            ENode::new("add", vec![tc3, ty], vec![]),
+            tm(&[4], "torch.float32", false),
+        );
+        let t23y = eg_tc.add(
+            ENode::new("add", vec![tc2, t3y], vec![]),
+            tm(&[4], "torch.float32", false),
+        );
+        let _troot = eg_tc.add(
+            ENode::new("add", vec![t1x, t23y], vec![]),
+            tm(&[4], "torch.float32", false),
+        );
+        let fired_tc = saturate(&mut eg_tc, &["add_const_assoc".to_string()], 2, 200);
+        assert!(fired_tc.contains(&"add_const_assoc".to_string()));
+
+        // 3. SiLU recombination guards: torch.int32 declines, multi-use sigmoid declines.
+        let mut eg_int = EGraph::new();
+        let ix = eg_int.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("ix".into())]),
+            tm(&[4], "torch.int32", false),
+        );
+        let isig = eg_int.add(
+            ENode::new("sigmoid", vec![ix], vec![]),
+            tm(&[4], "torch.float32", false),
+        );
+        let imul = eg_int.add(
+            ENode::new("mul", vec![ix, isig], vec![]),
+            tm(&[4], "torch.float32", false),
+        );
+        let _ = saturate(
+            &mut eg_int,
+            &[
+                "decomposed_silu_to_silu_left".to_string(),
+                "decomposed_silu_to_silu_right".to_string(),
+            ],
+            2,
+            50,
+        );
+        let r_imul = eg_int.find(imul);
+        assert!(!eg_int
+            .class(r_imul)
+            .is_some_and(|c| c.nodes.iter().any(|n| n.op == "silu")));
+
+        let mut eg_mu = EGraph::new();
+        let mx = eg_mu.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("mx".into())]),
+            tm(&[4], "torch.float32", false),
+        );
+        let msig = eg_mu.add(
+            ENode::new("sigmoid", vec![mx], vec![]),
+            tm(&[4], "torch.float32", false),
+        );
+        let mmul = eg_mu.add(
+            ENode::new("mul", vec![mx, msig], vec![]),
+            tm(&[4], "torch.float32", false),
+        );
+        let _other = eg_mu.add(
+            ENode::new("neg", vec![msig], vec![]),
+            tm(&[4], "torch.float32", false),
+        );
+        let _ = saturate(
+            &mut eg_mu,
+            &[
+                "decomposed_silu_to_silu_left".to_string(),
+                "decomposed_silu_to_silu_right".to_string(),
+            ],
+            2,
+            50,
+        );
+        let r_mmul = eg_mu.find(mmul);
+        assert!(!eg_mu
+            .class(r_mmul)
+            .is_some_and(|c| c.nodes.iter().any(|n| n.op == "silu")));
+    }
+
+    #[test]
+    fn rules_dispatch_and_sdpa_mask_and_block_sparse_coverage() {
+        let tm = |shape: &[i64], dt: &str| {
+            Some(ClassMeta {
+                shape: Some(shape.iter().copied().map(Dim::Int).collect()),
+                dtype: Some(dt.into()),
+                ..ClassMeta::default()
+            })
+        };
+        let sc = |eg: &mut EGraph, v: f64| {
+            eg.add(
+                ENode::new("scalar", vec![], vec![Attr::float(v)]),
+                Some(ClassMeta {
+                    scalar_val: Some(v),
+                    is_const: true,
+                    dtype: Some("torch.float32".into()),
+                    shape: Some(vec![]),
+                    ..ClassMeta::default()
+                }),
+            )
+        };
+        // 1. neg_mul_left/right, sub_neg_to_add, add_neg_to_sub, mul_neg_one_left/right, div_neg_one
+        let mut eg = EGraph::new();
+        let x = eg.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("x".into())]),
+            tm(&[4], "torch.float32"),
+        );
+        let y = eg.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("y".into())]),
+            tm(&[4], "torch.float32"),
+        );
+        let nx = eg.add(
+            ENode::new("neg", vec![x], vec![]),
+            tm(&[4], "torch.float32"),
+        );
+        let ny = eg.add(
+            ENode::new("neg", vec![y], vec![]),
+            tm(&[4], "torch.float32"),
+        );
+        let neg_one = sc(&mut eg, -1.0);
+        let _nm_l = eg.add(
+            ENode::new("mul", vec![nx, y], vec![]),
+            tm(&[4], "torch.float32"),
+        );
+        let _nm_r = eg.add(
+            ENode::new("mul", vec![x, ny], vec![]),
+            tm(&[4], "torch.float32"),
+        );
+        let _sn = eg.add(
+            ENode::new("sub", vec![x, ny], vec![]),
+            tm(&[4], "torch.float32"),
+        );
+        let _an = eg.add(
+            ENode::new("add", vec![x, ny], vec![]),
+            tm(&[4], "torch.float32"),
+        );
+        let _mn_r = eg.add(
+            ENode::new("mul", vec![x, neg_one], vec![]),
+            tm(&[4], "torch.float32"),
+        );
+        let _mn_l = eg.add(
+            ENode::new("mul", vec![neg_one, x], vec![]),
+            tm(&[4], "torch.float32"),
+        );
+        let _dn = eg.add(
+            ENode::new("div", vec![x, neg_one], vec![]),
+            tm(&[4], "torch.float32"),
+        );
+        let _ = saturate(
+            &mut eg,
+            &[
+                "neg_mul_left".into(),
+                "neg_mul_right".into(),
+                "sub_neg_to_add".into(),
+                "add_neg_to_sub".into(),
+                "mul_neg_one_right".into(),
+                "mul_neg_one_left".into(),
+                "div_neg_one".into(),
+            ],
+            1,
+            200,
+        );
+        // 2. permute_matmul_duality + matmul_{transpose,permute}_assoc_{left,right}
+        let mut eg_m = EGraph::new();
+        let a = eg_m.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("a".into())]),
+            tm(&[2, 4, 4], "torch.float32"),
+        );
+        let b = eg_m.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("b".into())]),
+            tm(&[2, 4, 4], "torch.float32"),
+        );
+        let c = eg_m.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("c".into())]),
+            tm(&[2, 4, 4], "torch.float32"),
+        );
+        let ta = eg_m.add(
+            ENode::new("transpose", vec![a], vec![Attr::Int(1), Attr::Int(2)]),
+            tm(&[2, 4, 4], "torch.float32"),
+        );
+        let tb = eg_m.add(
+            ENode::new("transpose", vec![b], vec![Attr::Int(1), Attr::Int(2)]),
+            tm(&[2, 4, 4], "torch.float32"),
+        );
+        let pa = eg_m.add(
+            ENode::new(
+                "permute",
+                vec![a],
+                vec![Attr::Tuple(vec![Attr::Int(0), Attr::Int(2), Attr::Int(1)])],
+            ),
+            tm(&[2, 4, 4], "torch.float32"),
+        );
+        let pb = eg_m.add(
+            ENode::new(
+                "permute",
+                vec![b],
+                vec![Attr::Tuple(vec![Attr::Int(0), Attr::Int(2), Attr::Int(1)])],
+            ),
+            tm(&[2, 4, 4], "torch.float32"),
+        );
+        let mm_t = eg_m.add(
+            ENode::new("matmul", vec![ta, tb], vec![]),
+            tm(&[2, 4, 4], "torch.float32"),
+        );
+        let mm_p = eg_m.add(
+            ENode::new("matmul", vec![pa, pb], vec![]),
+            tm(&[2, 4, 4], "torch.float32"),
+        );
+        let _mm_tl = eg_m.add(
+            ENode::new("matmul", vec![mm_t, c], vec![]),
+            tm(&[2, 4, 4], "torch.float32"),
+        );
+        let _mm_tr = eg_m.add(
+            ENode::new("matmul", vec![c, mm_t], vec![]),
+            tm(&[2, 4, 4], "torch.float32"),
+        );
+        let _mm_pl = eg_m.add(
+            ENode::new("matmul", vec![mm_p, c], vec![]),
+            tm(&[2, 4, 4], "torch.float32"),
+        );
+        let _mm_pr = eg_m.add(
+            ENode::new("matmul", vec![c, mm_p], vec![]),
+            tm(&[2, 4, 4], "torch.float32"),
+        );
+        let _ = saturate(
+            &mut eg_m,
+            &[
+                "permute_matmul_duality".into(),
+                "matmul_transpose_assoc_right".into(),
+                "matmul_transpose_assoc_left".into(),
+                "matmul_permute_assoc_right".into(),
+                "matmul_permute_assoc_left".into(),
+            ],
+            1,
+            200,
+        );
+        // 3. sdpa_head_split_transpose with 2D, 4D, and invalid masks
+        let mut eg_s = EGraph::new();
+        let q = eg_s.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("q".into())]),
+            tm(&[1, 4, 2, 8], "torch.float32"),
+        );
+        let k = eg_s.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("k".into())]),
+            tm(&[1, 4, 2, 8], "torch.float32"),
+        );
+        let v = eg_s.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("v".into())]),
+            tm(&[1, 4, 2, 8], "torch.float32"),
+        );
+        let tq = eg_s.add(
+            ENode::new("transpose", vec![q], vec![Attr::Int(1), Attr::Int(2)]),
+            tm(&[1, 2, 4, 8], "torch.float32"),
+        );
+        let tk = eg_s.add(
+            ENode::new("transpose", vec![k], vec![Attr::Int(1), Attr::Int(2)]),
+            tm(&[1, 2, 4, 8], "torch.float32"),
+        );
+        let tv = eg_s.add(
+            ENode::new("transpose", vec![v], vec![Attr::Int(1), Attr::Int(2)]),
+            tm(&[1, 2, 4, 8], "torch.float32"),
+        );
+        let m2 = eg_s.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("m2".into())]),
+            tm(&[1, 4], "torch.float32"),
+        );
+        let m4 = eg_s.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("m4".into())]),
+            tm(&[1, 2, 4, 4], "torch.float32"),
+        );
+        let mb = eg_s.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("mb".into())]),
+            tm(&[3, 3], "torch.float32"),
+        );
+        let _s2 = eg_s.add(
+            ENode::new("sdpa", vec![tq, tk, tv, m2], vec![]),
+            tm(&[1, 2, 4, 8], "torch.float32"),
+        );
+        let _s4 = eg_s.add(
+            ENode::new("sdpa", vec![tq, tk, tv, m4], vec![]),
+            tm(&[1, 2, 4, 8], "torch.float32"),
+        );
+        let _sb = eg_s.add(
+            ENode::new("sdpa", vec![tq, tk, tv, mb], vec![]),
+            tm(&[1, 2, 4, 8], "torch.float32"),
+        );
+        let _ = saturate(&mut eg_s, &["sdpa_head_split_transpose".into()], 1, 200);
+
+        // 4. sdpa_to_block_sparse_attn with block_mask, inline attrs, non-zero dropout, bad shape
+        let mut eg_bs = EGraph::new();
+        let bq = eg_bs.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("bq".into())]),
+            tm(&[1, 2, 8, 4], "torch.float32"),
+        );
+        let bk = eg_bs.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("bk".into())]),
+            tm(&[1, 2, 8, 4], "torch.float32"),
+        );
+        let bv = eg_bs.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("bv".into())]),
+            tm(&[1, 2, 8, 4], "torch.float32"),
+        );
+        let bm = eg_bs.add(
+            ENode::new(
+                "block_mask",
+                vec![],
+                vec![
+                    Attr::Int(4),
+                    Attr::Int(4),
+                    Attr::float(0.5),
+                    Attr::float(1e-3),
+                ],
+            ),
+            tm(&[8, 8], "torch.bool"),
+        );
+        let ml = eg_bs.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("ml".into())]),
+            tm(&[8, 8], "torch.bool"),
+        );
+        let _bs1 = eg_bs.add(
+            ENode::new("sdpa", vec![bq, bk, bv, bm], vec![Attr::float(0.0)]),
+            tm(&[1, 2, 8, 4], "torch.float32"),
+        );
+        let _bs2 = eg_bs.add(
+            ENode::new(
+                "sdpa",
+                vec![bq, bk, bv, ml],
+                vec![
+                    Attr::float(0.0),
+                    Attr::Int(0),
+                    Attr::float(0.5),
+                    Attr::Int(4),
+                    Attr::Int(4),
+                    Attr::float(0.5),
+                    Attr::float(1e-3),
+                ],
+            ),
+            tm(&[1, 2, 8, 4], "torch.float32"),
+        );
+        let _bs_drop = eg_bs.add(
+            ENode::new("sdpa", vec![bq, bk, bv, bm], vec![Attr::float(0.1)]),
+            tm(&[1, 2, 8, 4], "torch.float32"),
+        );
+        let _bs_none = eg_bs.add(
+            ENode::new("sdpa", vec![bq, bk, bv, ml], vec![]),
+            tm(&[1, 2, 8, 4], "torch.float32"),
+        );
+        let _ = saturate(&mut eg_bs, &["sdpa_to_block_sparse_attn".into()], 1, 200);
+        // 5. Sanity assertion that dispatch succeeded without panics
+        assert!(
+            eg.num_nodes() > 0
+                && eg_m.num_nodes() > 0
+                && eg_s.num_nodes() > 0
+                && eg_bs.num_nodes() > 0
+        );
     }
 }

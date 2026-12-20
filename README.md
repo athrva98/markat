@@ -160,6 +160,28 @@ markat benchmark model.onnx --warmup 10 --iters 50
 
 (`python -m markat.cli ...` is equivalent.)
 
+## Verified `.ponnx` ChoiceGraph Benchmarks
+
+Measured end-to-end on real HuggingFace weights (unprofiled `p50` latency, `.ponnx` baseline candidate `0` vs `resolve_ponnx()` winning graph):
+
+| Model | Hardware | Baseline → Resolved `p50` | Speedup |
+|---|---|---|---|
+| `google/vit-base-patch16-224` | Tesla T4 | 15.49 → 5.31 ms | **2.92x** |
+| `facebook/dinov2-base` | Tesla T4 | 142.06 → 56.78 ms | **2.50x** |
+| `facebook/dinov2-small` | NVIDIA L4 | 28.01 → 11.87 ms | **2.36x** |
+| `facebook/dinov2-small` | Tesla T4 | 53.80 → 26.73 ms | **2.01x** |
+| `timm/convnext_tiny.in12k_ft_in1k` | Tesla T4 | 6.04 → 3.01 ms | **2.01x** |
+| `facebook/dinov2-base` | NVIDIA L4 | 63.49 → 33.34 ms | **1.90x** |
+| `timm/regnety_032.ra_in1k` | Tesla T4 | 6.46 → 3.76 ms | **1.72x** |
+| `microsoft/resnet-50` | Tesla T4 | 4.72 → 2.82 ms | **1.67x** |
+| `timm/edgenext_small.usi_in1k` | Tesla T4 | 4.61 → 3.31 ms | **1.39x** |
+| `timm/poolformerv2_s12.sail_in1k` | Tesla T4 | 3.11 → 2.58 ms | **1.20x** |
+| `google/mobilenet_v2_1.0_224` | NVIDIA L4 | 1.91 → 1.60 ms | **1.20x** |
+| `facebook/dinov2-base` | Google TPU `v5e1` | 3.48 → 3.28 ms | **1.06x** |
+| `microsoft/resnet-50` | Google TPU `v5e1` | 0.465 → 0.449 ms | **1.04x** |
+| `facebook/deit-tiny-patch16-224` | Google TPU `v5e1` | 0.406 → 0.393 ms (`cand_last` 1.12x) | **1.03x** |
+| `google/mobilenet_v2_1.0_224` | Google TPU `v5e1` | 0.321 → 0.312 ms | **1.03x** |
+
 ## Documentation
 
 Full documentation — including the compilation pipeline, target capability matrix, multi-rate robotics export, API reference, benchmarks, and limitations — is configured for Read the Docs in [`.readthedocs.yaml`](.readthedocs.yaml) and [`docs/`](docs/).
