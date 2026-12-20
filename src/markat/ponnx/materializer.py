@@ -508,8 +508,19 @@ def _materialize_winning_recipes(
         name_to_id: dict[str, int] = {}
         for name in evaluated:
             tensor = _evaluate_recipe_entry(name, table, evaluator, memo, name_to_id)
-            np_arr = np.ascontiguousarray(tensor.detach().cpu().numpy())
-            model.graph.initializer.append(numpy_helper.from_array(np_arr, name=name))
+            if tensor.dtype == torch.bfloat16:
+                raw = tensor.detach().cpu().contiguous().view(torch.uint16).numpy().tobytes()
+                tp = onnx.helper.make_tensor(
+                    name,
+                    onnx.TensorProto.BFLOAT16,
+                    list(tensor.shape),
+                    raw,
+                    raw=True,
+                )
+                model.graph.initializer.append(tp)
+            else:
+                np_arr = np.ascontiguousarray(tensor.detach().cpu().numpy())
+                model.graph.initializer.append(numpy_helper.from_array(np_arr, name=name))
 
     return tuple(evaluated), tuple(skipped)
 
