@@ -839,3 +839,23 @@ def test_ponnx_rule_names_includes_all_native_suites() -> None:
         for name in suite:
             assert name in rules
 
+
+def test_export_ponnx_accepts_layernorm_subclass() -> None:
+    class LayerNorm(nn.LayerNorm):
+        pass
+
+    class _Model(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.norm = LayerNorm(8)
+            self.proj = nn.Linear(8, 4)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.proj(self.norm(x))
+
+    mod = _Model().eval()
+    ponnx_model, report = export_ponnx(mod, torch.randn(2, 8), max_k=2)
+    assert report.validation_report is not None and report.validation_report.valid
+    assert len(ponnx_model.graph.node) >= 1
+
+
