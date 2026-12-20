@@ -482,7 +482,10 @@ def _lift_site_to_egraph(
         F.gelu: "gelu",
         F.silu: "silu",
         torch.sigmoid: "sigmoid",
+        F.sigmoid: "sigmoid",
         torch.tanh: "tanh",
+        torch.erf: "erf",
+        torch.special.erf: "erf",
         operator.neg: "neg",
         torch.neg: "neg",
     }
@@ -1492,6 +1495,8 @@ def _materialize_candidate_fx(
             res = sub_graph.call_function(torch.sigmoid, (_emit(refs[0]),))
         elif op == "tanh":
             res = sub_graph.call_function(torch.tanh, (_emit(refs[0]),))
+        elif op == "erf":
+            res = sub_graph.call_function(torch.erf, (_emit(refs[0]),))
         elif op == "neg":
             res = sub_graph.call_function(operator.neg, (_emit(refs[0]),))
         elif op in ("contiguous", "clone", "detach"):
