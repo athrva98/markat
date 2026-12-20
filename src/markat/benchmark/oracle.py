@@ -938,7 +938,9 @@ def _lower_unsupported_ops_for_jaxort(model_proto: onnx.ModelProto) -> onnx.Mode
     resulting ``ReduceMean``/``Sub``/``Mul``/``Add``/``Sqrt``/``Div`` and
     ``Max``/``Min`` sequences back into single TPU kernels.
     """
-    has_target = any(n.op_type in ("LayerNormalization", "Clip") for n in model_proto.graph.node)
+    has_target = any(
+        n.op_type in ("LayerNormalization", "Clip", "IsNaN") for n in model_proto.graph.node
+    )
     if not has_target:
         return model_proto
 
@@ -1024,6 +1026,14 @@ def _lower_unsupported_ops_for_jaxort(model_proto: onnx.ModelProto) -> onnx.Mode
                 new_nodes.append(onnx.helper.make_node("Min", [cur, max_in], [out_name], name=f"{prefix}_min_n"))
             else:
                 new_nodes.append(onnx.helper.make_node("Identity", [cur], [out_name], name=f"{prefix}_id_n"))
+        elif node.op_type == "IsNaN" and node.input and node.output:
+            x_in = node.input[0]
+            out_name = node.output[0]
+            prefix = f"{node.name or f'isnan_{eps_counter}'}_decomp"
+            eps_counter += 1
+            eq_out = f"{prefix}_eq"
+            new_nodes.append(onnx.helper.make_node("Equal", [x_in, x_in], [eq_out], name=f"{prefix}_eq_n"))
+            new_nodes.append(onnx.helper.make_node("Not", [eq_out], [out_name], name=f"{prefix}_not_n"))
         else:
             new_nodes.append(node)
 
