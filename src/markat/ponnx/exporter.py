@@ -1022,14 +1022,6 @@ def _extract_baseline_fx_subgraph(
                     F.group_norm,
                     (x_fx, mod.num_groups, w_fx, b_fx, mod.eps),
                 )
-            elif type(mod) is nn.LayerNorm:
-                x_fx = env[node.args[0]]  # type: ignore[index]
-                w_fx = _opt_weight_ph(f"{node.target}.weight", mod.weight)
-                b_fx = _opt_weight_ph(f"{node.target}.bias", mod.bias)
-                env[node] = sub_graph.call_function(
-                    F.layer_norm,
-                    (x_fx, mod.normalized_shape, w_fx, b_fx, mod.eps),
-                )
             elif isinstance(mod, nn.LayerNorm) and type(mod).__name__ == "LayerNorm2d":
                 x_fx = env[node.args[0]]  # type: ignore[index]
                 w_fx = _opt_weight_ph(f"{node.target}.weight", mod.weight)
@@ -1040,6 +1032,14 @@ def _extract_baseline_fx_subgraph(
                     (nhwc, mod.normalized_shape, w_fx, b_fx, mod.eps),
                 )
                 env[node] = sub_graph.call_function(torch.permute, (ln, (0, 3, 1, 2)))
+            elif isinstance(mod, nn.LayerNorm):
+                x_fx = env[node.args[0]]  # type: ignore[index]
+                w_fx = _opt_weight_ph(f"{node.target}.weight", mod.weight)
+                b_fx = _opt_weight_ph(f"{node.target}.bias", mod.bias)
+                env[node] = sub_graph.call_function(
+                    F.layer_norm,
+                    (x_fx, mod.normalized_shape, w_fx, b_fx, mod.eps),
+                )
             elif hasattr(nn, "RMSNorm") and isinstance(mod, nn.RMSNorm):
                 x_fx = env[node.args[0]]  # type: ignore[index]
                 w_fx = _opt_weight_ph(f"{node.target}.weight", mod.weight)
