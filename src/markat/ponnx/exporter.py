@@ -1337,6 +1337,18 @@ def _extract_baseline_fx_subgraph(
                 raise ValueError(f"Unsupported module type in baseline subgraph: {type(mod).__name__}")
         elif node.op == "call_function" and node.target is operator.getitem and isinstance(node.args[0], fx.Node) and isinstance(env.get(node.args[0]), tuple):
             env[node] = env[node.args[0]][int(node.args[1])]  # type: ignore[arg-type]
+        elif (
+            node.op == "call_function"
+            and node.target is F.scaled_dot_product_attention
+        ):
+            args_fx = fx.graph.map_arg(node.args, lambda n: env[n])
+            new_kw = dict(node.kwargs)
+            ic_arg = new_kw.get("is_causal")
+            if isinstance(ic_arg, fx.Node):
+                ic_val = ic_arg.meta.get("val", ic_arg.meta.get("markat_scalar", False))
+                new_kw["is_causal"] = bool(ic_val) if isinstance(ic_val, (bool, int)) else False
+            kwargs_fx = fx.graph.map_arg(new_kw, lambda n: env[n])
+            env[node] = sub_graph.call_function(node.target, args_fx, kwargs_fx)
         else:
             env[node] = sub_graph.node_copy(node, lambda n: env[n])
 
@@ -1867,7 +1879,7 @@ _PRECISION_COMPUTE_OPS: frozenset[str] = frozenset(
     }
 )
 _PRECISION_UNSAFE_OPS: frozenset[str] = frozenset(
-    {"If", "Loop", "Scan", "Cast", "QuantizeLinear", "DequantizeLinear"}
+    {"If", "Loop", "Scan", "QuantizeLinear", "DequantizeLinear"}
 )
 
 
@@ -1959,6 +1971,10 @@ def _build_whole_site_precision_candidate(
         cloned = NodeProto()
         cloned.CopyFrom(orig)
         cloned.name = f"{site_id}_c{cand_idx}_{orig.name or f'op_{n_idx}'}_{precision}"
+        if cloned.op_type == "Cast":
+            for attr in cloned.attribute:
+                if attr.name == "to" and attr.i == TensorProto.FLOAT:
+                    attr.i = target_onnx_dtype
         if cloned.op_type == "Constant":
             for attr in cloned.attribute:
                 if attr.name == "value" and attr.t.data_type == TensorProto.FLOAT:
