@@ -22,14 +22,14 @@
   <a href="#contributing">Contributing</a>
 </p>
 
-Markat compiles PyTorch models for specific edge inference targets. It rewrites computation graphs across algebraic, structural, and numeric levels, exports calibrated ONNX/QDQ artifacts with execution-provider audits, and emits multi-rate scene/step bundles for diffusion and flow-matching policies.
+Markat compiles PyTorch models for specific edge inference targets using the **`.ponnx` ChoiceGraph compiler** as its primary and only forward path. It lifts models into the Rust e-graph (`markat._egraph_rs`), emits Pareto-optimal `ai.markat.choice::ChoiceSite` candidates with zero-duplication weight recipes, resolves target-optimal graphs with hard monotonicity fallback (`L(c*) <= L(c_base)`), and exports verified ONNX artifacts for GPU, CPU, and TPU/XLA targets. Legacy pre-`.ponnx` passes are deprecated and scheduled for removal.
 
 | | |
 |---|---|
 | **Frontends** | `nn.Module`, `torch.fx.GraphModule`, TorchScript `ScriptModule`, `torch.export.ExportedProgram`, `meta`-device `safetensors` shards |
-| **Outputs** | ONNX + QDQ, optional `markat::BlockSparseAttention` custom nodes, external `.onnx.data` weights, JSON schedule, C++20 runner header |
-| **Targets** | TensorRT Orin (`SM87`), TensorRT Thor (`SM100`), Qualcomm QNN HTP, OpenVINO / ORT CPU |
-| **Verification** | SQNR & relative-L2 fidelity reports, ONNX Runtime parity, EP & fusion audits, binary-search fault bisection |
+| **Outputs** | `.ponnx` ChoiceGraph, resolved ONNX + QDQ, lockfiles, optional `markat::BlockSparseAttention` custom nodes, external `.onnx.data` weights |
+| **Targets** | NVIDIA GPUs (`T4`, `L4`, `A100`, `H100`, `G4`, Jetson Orin `SM87` / Thor `SM100`), Google TPUs (`v5e1`, `v6e1` via JAX/XLA), Qualcomm QNN HTP, OpenVINO / ORT CPU |
+| **Verification** | SQNR & relative-L2 fidelity reports, ORT executed-form diagnostics, Stage-2 unprofiled monotonicity guard, EP & fusion audits, binary-search fault bisection |
 
 **Status:** v0.5.0 (beta). APIs may change before `1.0.0`.
 
