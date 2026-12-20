@@ -340,6 +340,33 @@ def _group_mlp(
                                     uf.union(act_user, gate_in)
 
 
+def _group_horizontal_siblings(
+    uf: _UnionFind,
+    unclaimed: list[fx.Node],
+    op_map: Mapping[fx.Node, str | None],
+) -> None:
+    """Union sibling linear/matmul/conv projections sharing the same input tensor.
+
+    Groups Q/K/V attention projections, SwiGLU/GeGLU gate/up pairs, and parallel
+    conv branches so horizontal fusion e-graph rules can merge them into a single
+    GEMM/Conv launch followed by slices.
+    """
+    _SIBLING_OPS = frozenset({"matmul", "conv1d", "conv2d"})
+    by_input_and_op: dict[tuple[fx.Node, str], list[fx.Node]] = defaultdict(list)
+    for node in unclaimed:
+        op = op_map.get(node)
+        if op not in _SIBLING_OPS:
+            continue
+        if not node.args or not isinstance(node.args[0], fx.Node):
+            continue
+        by_input_and_op[(node.args[0], op)].append(node)
+    for siblings in by_input_and_op.values():
+        if len(siblings) >= 2:
+            anchor = siblings[0]
+            for sib in siblings[1:]:
+                uf.union(anchor, sib)
+
+
 def _group_multistream(
     uf: _UnionFind,
     unclaimed: list[fx.Node],
@@ -659,6 +686,7 @@ def partition_choice_sites(
         _group_conv_norm_act(uf, unclaimed_set, op_map)
         _group_attention(uf, unclaimed_set, op_map)
         _group_mlp(uf, unclaimed_set, op_map)
+        _group_horizontal_siblings(uf, unclaimed, op_map)
         _group_multistream(uf, unclaimed, unclaimed_set, op_map)
 
         for group_nodes in uf.groups():
