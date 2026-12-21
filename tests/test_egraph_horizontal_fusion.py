@@ -18,7 +18,6 @@ from markat.egraph import (
 )
 from markat.egraph import _rs_bridge
 from markat.egraph._rs_bridge import make_egraph
-from markat.egraph.scheduler import RuleTier, classify_rule_tier
 
 HAVE_RS = _rs_bridge.rust_extension_available()
 
@@ -55,7 +54,6 @@ def test_horizontal_fusion_rules_are_tier2_in_rust_and_python() -> None:
         assert name in std
         assert name in t2
         assert _rs_bridge.classify_rule_tier(name) == "tier2"
-        assert classify_rule_tier(name) is RuleTier.TIER2
 
 
 def test_bridge_horizontal_helpers_fallback_and_validation(

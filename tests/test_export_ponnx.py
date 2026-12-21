@@ -558,9 +558,9 @@ def test_export_ponnx_island_cost_baseline_and_materializer_edges() -> None:
     island = build_island(eg, lambda _e, _m: 1.0, roots=[eg.find(diamond_cid)])
     costs = _compute_island_node_costs(island, eg, RooflineCostModel())
     assert len(costs) == len(island.nodes)
-    # conv2d cost uses numel * 16
+    # conv2d cost uses exact FLOPs: 2 * out_numel * w_cin * kh * kw
     conv_idx = next(i for i, n in enumerate(island.nodes) if n.enode.op == "conv2d")
-    assert costs[conv_idx][0] == float(64 * 16)
+    assert costs[conv_idx][0] == float(2 * 64 * 4 * 3 * 3)
 
     # _build_baseline_selection with mismatched baseline_enodes triggers fallback to nodes_of[c_idx][0]
     sel = _build_baseline_selection(island, {island.class_ids[0]: ENode("nonexistent", ())})
@@ -811,3 +811,192 @@ def test_export_ponnx_expanded_baseline_modules_and_folding() -> None:
     )
     sub_gm_attr, _, _, _ = _extract_baseline_fx_subgraph(outer_mod, site_gm_attr, [ox], {})
     assert hasattr(sub_gm_attr, "sub_gm")
+
+
+def test_ponnx_rule_names_includes_all_native_suites() -> None:
+    from markat.egraph._rs_bridge import (
+        affine_fold_rule_names,
+        idiom_structured_rule_names,
+        multistream_zipper_rule_names,
+        sdpa_head_rule_names,
+        standard_rule_names,
+        unified_ported_rule_names,
+    )
+    from markat.ponnx.exporter import _ponnx_rule_names
+
+    rules = _ponnx_rule_names()
+    assert len(rules) == len(set(rules))
+    for suite_fn in (
+        standard_rule_names,
+        unified_ported_rule_names,
+        affine_fold_rule_names,
+        idiom_structured_rule_names,
+        multistream_zipper_rule_names,
+        sdpa_head_rule_names,
+    ):
+        suite = suite_fn()
+        assert suite
+        for name in suite:
+            assert name in rules
+
+
+def test_export_ponnx_accepts_layernorm_subclass() -> None:
+    class LayerNorm(nn.LayerNorm):
+        pass
+
+    class _Model(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.norm = LayerNorm(8)
+            self.proj = nn.Linear(8, 4)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.proj(self.norm(x))
+
+    mod = _Model().eval()
+    ponnx_model, report = export_ponnx(mod, torch.randn(2, 8), max_k=2)
+    assert report.validation_report is not None and report.validation_report.valid
+    assert len(ponnx_model.graph.node) >= 1
+
+
+def test_export_ponnx_lifts_conv_bn_and_folds_weight_recipe() -> None:
+    import numpy as np
+    import onnxruntime as ort
+    from markat.ponnx import materialize_onnx
+    from markat.ponnx.schema import CHOICE_SITE_OP
+
+    class _ConvBNRelu(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.conv = nn.Conv2d(3, 8, 3, padding=1)
+            self.bn = nn.BatchNorm2d(8)
+            self.act = nn.ReLU()
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.act(self.bn(self.conv(x)))
+
+    torch.manual_seed(0)
+    mod = _ConvBNRelu().eval()
+    x = torch.randn(1, 3, 16, 16)
+    pm, rep = export_ponnx(mod, x, max_k=4)
+    assert rep.validation_report is not None and rep.validation_report.valid
+    assert rep.choice_site_count == 1
+    assert rep.total_candidates >= 2
+    assert rep.weight_recipe_count >= 1
+
+    gids = [
+        next(a.s.decode() for a in n.attribute if a.name == "choice_group_id")
+        for n in pm.graph.node
+        if n.op_type == CHOICE_SITE_OP
+    ]
+    m0, _ = materialize_onnx(pm, {g: 0 for g in gids})
+    m1, _ = materialize_onnx(pm, {g: 1 for g in gids})
+    assert [n.op_type for n in m0.graph.node] == ["Conv", "BatchNormalization", "Relu"]
+    assert [n.op_type for n in m1.graph.node] == ["Conv", "Relu"]
+
+    in_name = m0.graph.input[0].name
+    s0 = ort.InferenceSession(m0.SerializeToString(), providers=["CPUExecutionProvider"])
+    s1 = ort.InferenceSession(m1.SerializeToString(), providers=["CPUExecutionProvider"])
+    y0 = s0.run(None, {in_name: x.numpy()})[0]
+    y1 = s1.run(None, {in_name: x.numpy()})[0]
+    assert float(np.max(np.abs(y0 - y1))) < 1e-5
+
+
+def test_materialize_weight_recipe_binary_arithmetic() -> None:
+    from markat.ponnx.materializer import _materialize_winning_recipes
+    from markat.ponnx.schema import WeightRecipe, WeightRecipeTable, attach_weight_recipes
+    from onnx import TensorProto, helper, numpy_helper
+    import numpy as np
+
+    a = np.array([6.0, 4.0], dtype=np.float32)
+    b = np.array([2.0, 2.0], dtype=np.float32)
+    graph = helper.make_graph(
+        [],
+        "arith_test",
+        [],
+        [helper.make_tensor_value_info("out", TensorProto.FLOAT, [2])],
+        initializer=[
+            numpy_helper.from_array(a, "a"),
+            numpy_helper.from_array(b, "b"),
+        ],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 19)])
+    table = WeightRecipeTable(
+        recipes={
+            "r_add": WeightRecipe(op="w_add", inputs=("a", "b")),
+            "r_sub": WeightRecipe(op="w_sub", inputs=("a", "b")),
+            "r_mul": WeightRecipe(op="w_mul", inputs=("a", "b")),
+            "r_div": WeightRecipe(op="w_div", inputs=("a", "b")),
+        }
+    )
+    attach_weight_recipes(model, table)
+    _materialize_winning_recipes(
+        model,
+        {"r_add", "r_sub", "r_mul", "r_div"},
+        table=table,
+        base_weights={"a": torch.from_numpy(a), "b": torch.from_numpy(b)},
+    )
+    inits = {i.name: numpy_helper.to_array(i) for i in model.graph.initializer}
+    assert np.allclose(inits["r_add"], np.array([8.0, 6.0], dtype=np.float32))
+    assert np.allclose(inits["r_sub"], np.array([4.0, 2.0], dtype=np.float32))
+    assert np.allclose(inits["r_mul"], np.array([12.0, 8.0], dtype=np.float32))
+    assert np.allclose(inits["r_div"], np.array([3.0, 2.0], dtype=np.float32))
+
+
+def test_export_ponnx_whole_site_fp16_stacks_with_bn_fold_and_elides_casts() -> None:
+    import numpy as np
+    import onnxruntime as ort
+    from markat.ponnx import materialize_onnx
+    from markat.ponnx.schema import CHOICE_SITE_OP
+
+    class _TwoBlock(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.c1 = nn.Conv2d(3, 16, 3, padding=1)
+            self.b1 = nn.BatchNorm2d(16)
+            self.c2 = nn.Conv2d(16, 16, 3, padding=1)
+            self.b2 = nn.BatchNorm2d(16)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return torch.relu(self.b2(self.c2(torch.relu(self.b1(self.c1(x))))))
+
+    torch.manual_seed(0)
+    mod = _TwoBlock().eval()
+    x = torch.randn(1, 3, 16, 16)
+    pm, rep = export_ponnx(
+        mod, x, max_k=4, enable_precision_choices=True, precision_choices=("fp16",)
+    )
+    assert rep.validation_report is not None and rep.validation_report.valid
+    assert rep.choice_site_count == 2
+    assert rep.total_candidates == 6
+
+    last_choices: dict[str, int] = {}
+    base_choices: dict[str, int] = {}
+    for n in pm.graph.node:
+        if n.op_type == CHOICE_SITE_OP:
+            g = next(a.s.decode() for a in n.attribute if a.name == "choice_group_id")
+            cands = next(a.graphs for a in n.attribute if a.name == "candidates")
+            base_choices[g] = 0
+            last_choices[g] = len(cands) - 1
+
+    m0, _ = materialize_onnx(pm, base_choices)
+    m_opt, _ = materialize_onnx(pm, last_choices)
+    assert [n.op_type for n in m0.graph.node] == [
+        "Conv", "BatchNormalization", "Relu", "Conv", "BatchNormalization", "Relu"
+    ]
+    assert [n.op_type for n in m_opt.graph.node] == [
+        "Cast", "Conv", "Relu", "Conv", "Relu", "Cast"
+    ]
+
+    in_name = m0.graph.input[0].name
+    y0 = ort.InferenceSession(m0.SerializeToString(), providers=["CPUExecutionProvider"]).run(
+        None, {in_name: x.numpy()}
+    )[0]
+    y1 = ort.InferenceSession(m_opt.SerializeToString(), providers=["CPUExecutionProvider"]).run(
+        None, {in_name: x.numpy()}
+    )[0]
+    assert float(np.max(np.abs(y0 - y1))) < 5e-3
+
+
+
+

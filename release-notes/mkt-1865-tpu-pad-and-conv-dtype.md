@@ -1,0 +1,1 @@
+- Extended `_lower_unsupported_ops_for_jaxort()` in `src/markat/benchmark/oracle.py` to lower all-zero `Pad` nodes to `Identity`, strip redundant all-zero `pads` attributes from `Conv`, and insert `Cast` nodes when floating `Conv` inputs/weights/biases differ in dtype (unblocking `mobilenet_v2` and `segformer-b0` on TPU `v5e1`, MKT-1865).

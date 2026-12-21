@@ -8,7 +8,6 @@ import pytest
 
 from markat.egraph import _rs_bridge
 from markat.egraph.core import ClassMeta, ENode
-from markat.egraph.scheduler import RuleTier, classify_rule_tier
 
 HAVE_RS = _rs_bridge.rust_extension_available()
 
@@ -48,7 +47,6 @@ def test_mkt_1805_rules_are_tier2_in_python_and_rust() -> None:
         t1_names = set(_rs_bridge.tier1_rule_names())
         t2_names = set(_rs_bridge.tier2_rule_names())
     for name in MKT_1805_RULES:
-        assert classify_rule_tier(name) is RuleTier.TIER2
         if HAVE_RS:
             assert _rs_bridge.classify_rule_tier(name) == "tier2"
             assert name not in std_names

@@ -194,18 +194,31 @@ def _module_scope_root(node: fx.Node) -> str | None:
     return None
 
 
+_MAX_UNCLAIMED_SCOPE_SIZE = 24
+
+
 def _group_unclaimed_by_module_scope(
     uf: _UnionFind,
     unclaimed: list[fx.Node],
 ) -> None:
-    """Union unclaimed nodes that belong to the same non-root module scope."""
+    """Union unclaimed nodes that belong to the same non-root module scope.
+
+    Scopes larger than ``_MAX_UNCLAIMED_SCOPE_SIZE`` (e.g. multi-block CNN
+    stages like ``stages_0`` or ``features.denseblock3``) are left for the
+    structural block passes so they partition per-block instead of collapsing
+    into a single monolithic ChoiceSite.
+    """
     by_scope: dict[str, list[fx.Node]] = defaultdict(list)
     for node in unclaimed:
         scope = _module_scope_root(node)
         if scope is not None:
             by_scope[scope].append(node)
+    # Do not collapse the entire model into one ChoiceSite when all nodes share
+    # a single top-level wrapper scope (e.g. ``self.inner``, ``self.model``).
+    if len(by_scope) <= 1:
+        return
     for members in by_scope.values():
-        if len(members) >= 2:
+        if 2 <= len(members) <= _MAX_UNCLAIMED_SCOPE_SIZE:
             anchor = members[0]
             for member in members[1:]:
                 uf.union(anchor, member)
@@ -334,6 +347,33 @@ def _group_mlp(
                             for gate_in in act_user.all_input_nodes:
                                 if gate_in in unclaimed_set and op_map.get(gate_in) == "matmul":
                                     uf.union(act_user, gate_in)
+
+
+def _group_horizontal_siblings(
+    uf: _UnionFind,
+    unclaimed: list[fx.Node],
+    op_map: Mapping[fx.Node, str | None],
+) -> None:
+    """Union sibling linear/matmul/conv projections sharing the same input tensor.
+
+    Groups Q/K/V attention projections, SwiGLU/GeGLU gate/up pairs, and parallel
+    conv branches so horizontal fusion e-graph rules can merge them into a single
+    GEMM/Conv launch followed by slices.
+    """
+    _SIBLING_OPS = frozenset({"matmul", "conv1d", "conv2d"})
+    by_input_and_op: dict[tuple[fx.Node, str], list[fx.Node]] = defaultdict(list)
+    for node in unclaimed:
+        op = op_map.get(node)
+        if op not in _SIBLING_OPS:
+            continue
+        if not node.args or not isinstance(node.args[0], fx.Node):
+            continue
+        by_input_and_op[(node.args[0], op)].append(node)
+    for siblings in by_input_and_op.values():
+        if len(siblings) >= 2:
+            anchor = siblings[0]
+            for sib in siblings[1:]:
+                uf.union(anchor, sib)
 
 
 def _group_multistream(
@@ -655,6 +695,7 @@ def partition_choice_sites(
         _group_conv_norm_act(uf, unclaimed_set, op_map)
         _group_attention(uf, unclaimed_set, op_map)
         _group_mlp(uf, unclaimed_set, op_map)
+        _group_horizontal_siblings(uf, unclaimed, op_map)
         _group_multistream(uf, unclaimed, unclaimed_set, op_map)
 
         for group_nodes in uf.groups():

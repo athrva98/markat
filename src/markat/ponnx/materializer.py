@@ -377,18 +377,29 @@ def _collect_referenced_tensors(graph: GraphProto, out: set[str]) -> None:
                     _collect_referenced_tensors(sub_g, out)
 
 
+def _tensor_proto_to_torch(tp: TensorProto) -> torch.Tensor:
+    if tp.data_type == TensorProto.BFLOAT16:
+        raw = bytes(tp.raw_data)
+        if raw:
+            t = torch.frombuffer(bytearray(raw), dtype=torch.bfloat16).clone()
+        else:
+            t = torch.from_numpy(
+                np.array(numpy_helper.to_array(tp), dtype=np.float32, copy=True)
+            ).to(torch.bfloat16)
+        return t.reshape(tuple(int(d) for d in tp.dims))
+    return torch.from_numpy(np.array(numpy_helper.to_array(tp), copy=True))
+
+
 def _extract_base_weights(graph: GraphProto) -> dict[str, torch.Tensor]:
     weights: dict[str, torch.Tensor] = {}
     for init in graph.initializer:
         if init.name:
-            weights[init.name] = torch.from_numpy(np.array(numpy_helper.to_array(init), copy=True))
+            weights[init.name] = _tensor_proto_to_torch(init)
     for node in graph.node:
         if node.op_type == "Constant" and node.domain in ("", "ai.onnx") and node.output:
             for attr in node.attribute:
                 if attr.name == "value" and attr.type == AttributeProto.TENSOR:
-                    weights[node.output[0]] = torch.from_numpy(
-                        np.array(numpy_helper.to_array(attr.t), copy=True)
-                    )
+                    weights[node.output[0]] = _tensor_proto_to_torch(attr.t)
                     break
     return weights
 
@@ -425,6 +436,21 @@ def _evaluate_recipe_entry(
 
     if op == "w_ref":
         result = _resolve_input(recipe.inputs[0])
+    elif op == "w_cast_fp16":
+        result = _resolve_input(recipe.inputs[0]).to(torch.float16)
+    elif op == "w_cast_bf16":
+        result = _resolve_input(recipe.inputs[0]).to(torch.bfloat16)
+    elif op in ("w_add", "w_sub", "w_mul", "w_div"):
+        a = _resolve_input(recipe.inputs[0])
+        b = _resolve_input(recipe.inputs[1])
+        if op == "w_add":
+            result = a + b
+        elif op == "w_sub":
+            result = a - b
+        elif op == "w_mul":
+            result = a * b
+        else:
+            result = a / b
     else:
         child_tensors = [_resolve_input(inp) for inp in recipe.inputs]
         if op == "w_scale" and "axis" in params and len(child_tensors) == 2:
@@ -493,8 +519,19 @@ def _materialize_winning_recipes(
         name_to_id: dict[str, int] = {}
         for name in evaluated:
             tensor = _evaluate_recipe_entry(name, table, evaluator, memo, name_to_id)
-            np_arr = np.ascontiguousarray(tensor.detach().cpu().numpy())
-            model.graph.initializer.append(numpy_helper.from_array(np_arr, name=name))
+            if tensor.dtype == torch.bfloat16:
+                raw = tensor.detach().cpu().contiguous().view(torch.uint16).numpy().tobytes()
+                tp = onnx.helper.make_tensor(
+                    name,
+                    onnx.TensorProto.BFLOAT16,
+                    list(tensor.shape),
+                    raw,
+                    raw=True,
+                )
+                model.graph.initializer.append(tp)
+            else:
+                np_arr = np.ascontiguousarray(tensor.detach().cpu().numpy())
+                model.graph.initializer.append(numpy_helper.from_array(np_arr, name=name))
 
     return tuple(evaluated), tuple(skipped)
 
@@ -583,6 +620,213 @@ def _read_ponnx_version(model: ModelProto) -> str:
     return PONNX_VERSION
 
 
+_CAST_PUSH_THROUGH_OPS: frozenset[str] = frozenset(
+    {
+        "Add",
+        "Sub",
+        "Mul",
+        "Relu",
+        "LeakyRelu",
+        "Elu",
+        "Silu",
+        "Gelu",
+        "Sigmoid",
+        "Tanh",
+        "HardSigmoid",
+        "HardSwish",
+        "Clip",
+        "AveragePool",
+        "MaxPool",
+        "GlobalAveragePool",
+        "Concat",
+        "Reshape",
+        "Transpose",
+        "Flatten",
+        "Squeeze",
+        "Unsqueeze",
+        "Slice",
+        "Pad",
+        "Identity",
+    }
+)
+_ALL_FLOAT_INPUT_OPS: frozenset[str] = frozenset({"Add", "Sub", "Mul", "Concat"})
+
+
+def _eliminate_redundant_cast_pairs(graph: onnx.GraphProto) -> int:
+    """Bypass adjacent ``Cast(low->fp32) -> Cast(fp32->low)`` pairs and push reduced precision across neutral ops."""
+    if not graph.node:
+        return 0
+
+    def _cast_to(node: onnx.NodeProto) -> int | None:
+        if node.op_type != "Cast":
+            return None
+        for attr in node.attribute:
+            if attr.name == "to":
+                return int(attr.i)
+        return None
+
+    def _prec_of_exit_cast(node: onnx.NodeProto) -> tuple[str, int] | None:
+        if _cast_to(node) != onnx.TensorProto.FLOAT or len(node.input) != 1 or len(node.output) != 1:
+            return None
+        if node.name.endswith("_exit_cast_fp16_to_fp32"):
+            return ("fp16", onnx.TensorProto.FLOAT16)
+        if node.name.endswith("_exit_cast_bf16_to_fp32"):
+            return ("bf16", onnx.TensorProto.BFLOAT16)
+        return None
+
+    def _is_matching_entry_cast(
+        node: onnx.NodeProto,
+        prec_tag: str,
+        expected_to: int,
+        graph_outputs: set[str],
+    ) -> bool:
+        return (
+            _cast_to(node) == expected_to
+            and len(node.input) == 1
+            and len(node.output) == 1
+            and node.output[0] not in graph_outputs
+            and node.name.endswith(f"_entry_cast_fp32_to_{prec_tag}")
+        )
+
+    def _resolve(name: str, remap: dict[str, str]) -> str:
+        seen: set[str] = set()
+        while name in remap and name not in seen:
+            seen.add(name)
+            name = remap[name]
+        return name
+
+    graph_outputs = {vi.name for vi in graph.output}
+    total_removed = 0
+
+    for _round in range(16):
+        producer_by_out: dict[str, onnx.NodeProto] = {}
+        consumers_by_tensor: dict[str, list[onnx.NodeProto]] = {}
+        for node in graph.node:
+            for out in node.output:
+                if out:
+                    producer_by_out[out] = node
+            for inp in node.input:
+                if inp:
+                    consumers_by_tensor.setdefault(inp, []).append(node)
+
+        remap: dict[str, str] = {}
+        drop_ids: set[int] = set()
+
+        # Pass A: Direct exit->entry Cast cancellation (including fanout).
+        for prod in graph.node:
+            exit_info = _prec_of_exit_cast(prod)
+            if exit_info is None:
+                continue
+            prec_tag, expected_to = exit_info
+            mid = prod.output[0]
+            if mid in graph_outputs:
+                continue
+            consumers = consumers_by_tensor.get(mid, [])
+            if not consumers:
+                continue
+            if not all(_is_matching_entry_cast(c, prec_tag, expected_to, graph_outputs) for c in consumers):
+                continue
+            src = prod.input[0]
+            drop_ids.add(id(prod))
+            for c in consumers:
+                remap[c.output[0]] = src
+                drop_ids.add(id(c))
+
+        # Pass B: Pull reduced precision across precision-neutral structural ops
+        # sandwiched between matching exit and entry Cast nodes.
+        rewired_any = False
+        for node in graph.node:
+            if id(node) in drop_ids or node.op_type not in _CAST_PUSH_THROUGH_OPS:
+                continue
+            if node.op_type == "Pad" and len(node.input) >= 3 and node.input[2]:
+                continue
+            if node.op_type == "Clip" and (
+                (len(node.input) >= 2 and node.input[1])
+                or (len(node.input) >= 3 and node.input[2])
+            ):
+                continue
+            if len(node.output) != 1 or not node.output[0] or node.output[0] in graph_outputs:
+                continue
+            if not node.input or not node.input[0]:
+                continue
+            data_indices = (
+                [i for i, inp in enumerate(node.input) if inp]
+                if node.op_type in _ALL_FLOAT_INPUT_OPS
+                else [0]
+            )
+            prec_pair: tuple[str, int] | None = None
+            upstream_casts: list[tuple[int, onnx.NodeProto]] = []
+            ok = True
+            for di in data_indices:
+                p = producer_by_out.get(node.input[di])
+                if p is None or id(p) in drop_ids:
+                    ok = False
+                    break
+                p_info = _prec_of_exit_cast(p)
+                if p_info is None:
+                    ok = False
+                    break
+                if prec_pair is None:
+                    prec_pair = p_info
+                elif prec_pair != p_info:
+                    ok = False
+                    break
+                upstream_casts.append((di, p))
+            if not ok or prec_pair is None:
+                continue
+            prec_tag, expected_to = prec_pair
+            out_name = node.output[0]
+            consumers = consumers_by_tensor.get(out_name, [])
+            if not consumers:
+                continue
+            if not all(
+                id(c) not in drop_ids
+                and _is_matching_entry_cast(c, prec_tag, expected_to, graph_outputs)
+                for c in consumers
+            ):
+                continue
+            # Rewire node's floating inputs directly to the upstream low-precision tensors.
+            for di, up_cast in upstream_casts:
+                node.input[di] = up_cast.input[0]
+            # Bypass all downstream entry Casts straight to node.output[0].
+            for c in consumers:
+                remap[c.output[0]] = out_name
+                drop_ids.add(id(c))
+            rewired_any = True
+
+        # Drop any exit Cast whose output now has zero live consumers.
+        live_consumed: set[str] = set()
+        for node in graph.node:
+            if id(node) in drop_ids:
+                continue
+            for inp in node.input:
+                if inp:
+                    live_consumed.add(_resolve(inp, remap))
+        for node in graph.node:
+            if id(node) in drop_ids:
+                continue
+            if _prec_of_exit_cast(node) is not None and node.output[0] not in graph_outputs:
+                if node.output[0] not in live_consumed:
+                    drop_ids.add(id(node))
+
+        if not drop_ids and not rewired_any:
+            break
+
+        new_nodes: list[onnx.NodeProto] = []
+        for node in graph.node:
+            if id(node) in drop_ids:
+                continue
+            for i, inp in enumerate(node.input):
+                if inp in remap:
+                    node.input[i] = _resolve(inp, remap)
+            new_nodes.append(node)
+        del graph.node[:]
+        graph.node.extend(new_nodes)
+        total_removed += len(drop_ids)
+
+    return total_removed // 2
+
+
 def materialize_onnx(
     ponnx: ModelProto | str | Path,
     choices_or_lockfile: PonnXLockfile | Mapping[str, int] | str | Path,
@@ -667,6 +911,7 @@ def materialize_onnx(
         model, referenced, table=recipe_table, base_weights=base_weights
     )
     _strip_ponnx_metadata_and_opsets(model)
+    _eliminate_redundant_cast_pairs(model.graph)
 
     final_referenced: set[str] = set()
     _collect_referenced_tensors(model.graph, final_referenced)

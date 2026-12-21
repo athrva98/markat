@@ -2197,4 +2197,314 @@ mod tests {
         assert_eq!(sp_got[0], 0.0);
         assert!(sp_got[1].is_infinite());
     }
+
+    #[test]
+    fn sdpa_bshd_and_ortho_and_activation_prices() {
+        let classes = vec![
+            class(
+                Some(vec![
+                    CostDim::Int(2),
+                    CostDim::Int(4),
+                    CostDim::Int(3),
+                    CostDim::Int(8),
+                ]),
+                Some("torch.float32"),
+                false,
+            ),
+            class(
+                Some(vec![CostDim::Int(2), CostDim::Int(4), CostDim::Int(8)]),
+                Some("torch.float32"),
+                false,
+            ),
+            class(
+                Some(vec![CostDim::Int(8), CostDim::Int(8)]),
+                Some("torch.float32"),
+                true,
+            ),
+        ];
+        let context = ctx();
+        let sdpa_ok = node("sdpa_bshd", &[0, 0, 0], vec![]);
+        let sdpa_bad = node("sdpa_bshd", &[1, 1, 1], vec![]);
+        let om = node("ortho_mul", &[1, 2], vec![]);
+        let om_in = node("ortho_mul_in", &[1, 2], vec![]);
+        let om_out = node("ortho_mul_out", &[2, 2], vec![]);
+        let act_r = node("relu", &[1], vec![]);
+        let act_g = node("gelu", &[1], vec![]);
+        let act_s = node("silu", &[1], vec![]);
+        let act_sig = node("sigmoid", &[1], vec![]);
+        let got = price_nodes(
+            &[
+                sdpa_ok, sdpa_bad, om, om_in, om_out, act_r, act_g, act_s, act_sig,
+            ],
+            &classes,
+            &context,
+        )
+        .unwrap();
+        assert!(got[0] > context.op_tiebreak);
+        assert!((got[1] - context.op_tiebreak).abs() < 1e-12);
+        assert!(got[2] > context.op_tiebreak);
+        assert!(got[3] >= 0.0);
+        assert!(got[4] >= 0.0);
+        assert_eq!(got[5], got[6]);
+        assert_eq!(got[6], got[7]);
+        assert_eq!(got[7], got[8]);
+    }
+
+    #[test]
+    fn conv1d_conv3d_conv_transpose2d_and_decline_prices() {
+        let classes = vec![
+            class(
+                Some(vec![CostDim::Int(2), CostDim::Int(4), CostDim::Int(8)]),
+                Some("torch.float32"),
+                false,
+            ), // 0: 1d in
+            class(
+                Some(vec![CostDim::Int(6), CostDim::Int(4), CostDim::Int(3)]),
+                Some("torch.float32"),
+                true,
+            ), // 1: 1d w
+            class(
+                Some(vec![
+                    CostDim::Int(1),
+                    CostDim::Int(2),
+                    CostDim::Int(4),
+                    CostDim::Int(4),
+                    CostDim::Int(4),
+                ]),
+                Some("torch.float32"),
+                false,
+            ), // 2: 3d in
+            class(
+                Some(vec![
+                    CostDim::Int(3),
+                    CostDim::Int(2),
+                    CostDim::Int(3),
+                    CostDim::Int(3),
+                    CostDim::Int(3),
+                ]),
+                Some("torch.float32"),
+                true,
+            ), // 3: 3d w
+            class(
+                Some(vec![
+                    CostDim::Int(1),
+                    CostDim::Int(4),
+                    CostDim::Int(4),
+                    CostDim::Int(4),
+                ]),
+                Some("torch.float32"),
+                false,
+            ), // 4: 2d in
+            class(
+                Some(vec![
+                    CostDim::Int(4),
+                    CostDim::Int(2),
+                    CostDim::Int(3),
+                    CostDim::Int(3),
+                ]),
+                Some("torch.float32"),
+                true,
+            ), // 5: 2d w
+            class(Some(vec![CostDim::Int(4)]), Some("torch.float32"), false), // 6: bad rank
+        ];
+        let context = ctx();
+        let c1_ok = node(
+            "conv1d",
+            &[0, 1],
+            vec![Attr::Int(1), Attr::Int(1), Attr::Int(1), Attr::Int(1)],
+        );
+        let c1_bad = node(
+            "conv1d",
+            &[6, 1],
+            vec![Attr::Int(1), Attr::Int(0), Attr::Int(1), Attr::Int(1)],
+        );
+        let c3_ok = node(
+            "conv3d",
+            &[2, 3],
+            vec![
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+            ],
+        );
+        let c3_bad = node(
+            "conv3d",
+            &[6, 3],
+            vec![
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(0),
+                Attr::Int(0),
+                Attr::Int(0),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+            ],
+        );
+        let ct_ok = node(
+            "conv_transpose2d",
+            &[4, 5],
+            vec![
+                Attr::Int(2),
+                Attr::Int(2),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+            ],
+        );
+        let ct_bad = node(
+            "conv_transpose2d",
+            &[6, 5],
+            vec![
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(0),
+                Attr::Int(0),
+                Attr::Int(0),
+                Attr::Int(0),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+            ],
+        );
+        let got = price_nodes(
+            &[c1_ok, c1_bad, c3_ok, c3_bad, ct_ok, ct_bad],
+            &classes,
+            &context,
+        )
+        .unwrap();
+        assert!(got[0] > context.op_tiebreak);
+        assert!((got[1] - context.op_tiebreak).abs() < 1e-12);
+        assert!(got[2] > context.op_tiebreak);
+        assert!((got[3] - context.op_tiebreak).abs() < 1e-12);
+        assert!(got[4] > context.op_tiebreak);
+        assert!((got[5] - context.op_tiebreak).abs() < 1e-12);
+
+        // Zero-stride errors
+        let c1_z = node(
+            "conv1d",
+            &[0, 1],
+            vec![Attr::Int(0), Attr::Int(0), Attr::Int(1), Attr::Int(1)],
+        );
+        assert!(price_nodes(&[c1_z], &classes, &context).is_err());
+        let c3_z = node(
+            "conv3d",
+            &[2, 3],
+            vec![
+                Attr::Int(0),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(0),
+                Attr::Int(0),
+                Attr::Int(0),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+            ],
+        );
+        assert!(price_nodes(&[c3_z], &classes, &context).is_err());
+        let ct_z = node(
+            "conv_transpose2d",
+            &[4, 5],
+            vec![
+                Attr::Int(0),
+                Attr::Int(1),
+                Attr::Int(0),
+                Attr::Int(0),
+                Attr::Int(0),
+                Attr::Int(0),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+            ],
+        );
+        assert!(price_nodes(&[ct_z], &classes, &context).is_err());
+    }
+
+    #[test]
+    fn conv3d_ct2d_sdpa_bshd_and_ortho_happy_paths() {
+        let cls = |dims: &[i64], dt: &str, is_c: bool| {
+            class(
+                Some(dims.iter().copied().map(CostDim::Int).collect()),
+                Some(dt),
+                is_c,
+            )
+        };
+        let classes = vec![
+            cls(&[1, 3, 4, 8, 8], "torch.float32", false), // 0: conv3d in
+            cls(&[4, 3, 3, 3, 3], "torch.float32", true),  // 1: conv3d w
+            cls(&[1, 4, 6, 6], "torch.float32", false),    // 2: ct2d in
+            cls(&[4, 2, 3, 3], "torch.float32", true),     // 3: ct2d w
+            cls(&[2, 8, 4, 16], "torch.float32", false),   // 4: sdpa_bshd q/k/v
+            cls(&[2, 8], "torch.float32", false),          // 5: wrong rank for sdpa_bshd
+        ];
+        let mut context = ctx();
+        context.ortho_distortion.insert(4, 0.25);
+
+        let c3 = node(
+            "conv3d",
+            &[0, 1],
+            vec![
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+            ],
+        );
+        let ct = node(
+            "conv_transpose2d",
+            &[2, 3],
+            vec![
+                Attr::Int(2),
+                Attr::Int(2),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(0),
+                Attr::Int(0),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+            ],
+        );
+        let sb_ok = node("sdpa_bshd", &[4, 4, 4], vec![]);
+        let sb_bad = node("sdpa_bshd", &[5, 5, 5], vec![]);
+        let o_in = node("ortho_mul_in", &[4], vec![]);
+        let o_out = node("ortho_mul_out", &[5], vec![]);
+        let act_relu = node("relu", &[4], vec![]);
+        let act_silu = node("silu", &[4], vec![]);
+        let res = price_nodes(
+            &[c3, ct, sb_ok, sb_bad, o_in, o_out, act_relu, act_silu],
+            &classes,
+            &context,
+        )
+        .expect("all happy/fallback prices succeed");
+        assert!(res[0] > 0.0);
+        assert!(res[1] > 0.0);
+        assert!(res[2] > 0.0);
+        assert!(res[3] >= 0.0);
+        assert!(res[4] >= 0.25);
+        assert!(res[5] >= 0.0);
+        assert!(res[6] > 0.0);
+        assert!(res[7] > 0.0);
+    }
 }

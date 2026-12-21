@@ -1,0 +1,1 @@
+- Capped `_group_unclaimed_by_module_scope()` at `_MAX_UNCLAIMED_SCOPE_SIZE = 24` in `src/markat/egraph/choice_partitioner.py` so large multi-block CNN stages (`convnext`, `densenet`, `regnet`, `ghostnet`, `edgenext`, `coatnet`) partition into per-block ChoiceSites instead of collapsing into 2–6 monolithic sites (MKT-1866).
