@@ -1,11 +1,12 @@
 # Compilation Pipeline
 
-Markat compiles PyTorch models through a staged pipeline configured by `SimplificationConfig`:
+Markat `0.5.0` compiles PyTorch models through the **`.ponnx` ChoiceGraph compiler** backed by the **stratified Rust e-graph engine** (`crates/markat-egraph` / `markat._egraph_rs`):
 
 ```text
-Ingest -> Metadata -> Canonicalize -> Stream Batching -> Attention Specialization
-  -> Higher-Order Regions -> Algebraic E-Graph -> Cleanup -> Structured Weights
-  -> Mixed Precision -> ONNX / QDQ Export
+Ingest -> Metadata -> Canonicalize -> Regions -> Stratified Rust E-Graph
+  -> .ponnx ChoiceGraph Export (Pareto ChoiceSites + Weight Recipes)
+  -> Two-Stage Target Resolver (Stage-1 Screening + Stage-2 Whole-Graph Tuning)
+  -> Locked ONNX Artifact (Monotonicity Floor: L(c*) <= L(c_base))
 ```
 
 ## Pipeline Stages
@@ -14,12 +15,14 @@ Ingest -> Metadata -> Canonicalize -> Stream Batching -> Attention Specializatio
 |---|---|---|
 | **Ingest** | `ingest_model`, `ingest_from_safetensors` | Normalizes `nn.Module`, `torch.fx.GraphModule`, TorchScript `ScriptModule`, and `torch.export.ExportedProgram` into an eval-mode `GraphModule`; optionally streams `safetensors` shards into `meta`-device modules. |
 | **Metadata** | `propagate_metadata` | Runs concrete `ShapeProp` when example inputs are provided, or symbolic shape and constant-provenance propagation otherwise. |
-| **Canonicalize** | `canonicalize_graph` | Normalizes layout, selection, and copy `call_method` / ATen overloads (`view`, `reshape`, `transpose`, `permute`, `flatten`, `split`, `chunk`, `contiguous`, `clone`) onto canonical `call_function` forms and elides inference `detach` and no-op `contiguous` nodes. |
-| **Stream batching** | `vectorize_isomorphic_streams` | Packs identical sensor/camera stems (including `ConvTranspose2d`, `GroupNorm`, `InstanceNorm2d`, `RMSNorm`, `interpolate`, and `grid_sample`) into batched execution. |
-| **Attention** | `BlockSparseAttention`, `DecomposedFastAttention` | Recognizes `nn.MultiheadAttention`, functional SDPA, and decomposed `baddbmm -> softmax -> bmm` patterns and lowers them to block-sparse, causal, or unmasked fast paths. |
-| **Regions** | `discover_regions`, `transform_regions`, `unroll_scan_regions` | Recursively simplifies nested `GraphModule` bodies behind `torch.cond`, `scan`, and `while_loop`, and unrolls bounded static top-level scans (`1 <= K <= 20`) on profiles that forbid ONNX `Scan`/`Loop`. |
-| **Algebra** | `run_hierarchical_egraph_simplification` | Detects isomorphic repeated module stacks with Weisfeiler-Lehman structural hashes, saturates one representative per template in the Rust e-graph engine, and extracts the minimum-cost DAG with single payment for shared e-classes. |
-| **Cleanup** | `fold_constants`, `fold_affine_norms`, `fuse_horizontal_linears`, `eliminate_identities_and_cse` | Folds compile-time constants, Conv/ConvTranspose + BatchNorm, LayerNorm/RMSNorm affines, horizontal sibling Linears, and dead/duplicate nodes. |
-| **Structured weights** | `BlockDiagonalLinear`, `LowRankLinear` | Specializes exact block-diagonal Linears into batched block GEMMs and low-rank Linears via SVD when energy and FLOP thresholds are met. |
-| **Precision** | `run_mixed_precision_quantization` | Applies SmoothQuant channel migration, optional Hadamard/QuaRot rotations, optional AWQ scaling and GPTQ, and knapsack-based per-layer scheme selection with an end-to-end SQNR guardrail. |
-| **Export** | `export_onnx`, `export_hoisted_bundle` | Emits ONNX/QDQ with capability gating, execution-provider and fusion audits, ONNX Runtime parity, and multi-rate robotics bundles. |
+| **Canonicalize** | `canonicalize_graph` | Normalizes layout, selection, and copy `call_method` / ATen overloads onto canonical `call_function` forms and elides inference `detach` and no-op `contiguous` nodes. |
+| **Regions** | `discover_regions`, `transform_regions`, `unroll_scan_regions` | Simplifies nested `GraphModule` bodies behind `torch.cond`, `scan`, and `while_loop` through the Rust e-graph engine (`run_egraph_simplification`), and unrolls bounded static top-level scans (`1 <= K <= 20`) on profiles that forbid ONNX `Scan`/`Loop`. |
+| **Stratified Rust E-Graph** | `run_hierarchical_egraph_simplification`, `run_egraph_simplification`, `markat._egraph_rs` | Lifts repeated isomorphic stacks into the native Rust e-graph engine (single source of truth for rule tiering, algebraic rewrites, layout rules, and cost pricing) and extracts Pareto-optimal candidates with zero-duplication weight recipes. |
+| **ChoiceGraph Export (`.ponnx`)** | `export_ponnx`, `partition_choice_sites`, `validate_ponnx` | Emits an inline ONNX ChoiceGraph containing `ai.markat.choice::ChoiceSite` nodes with baseline candidate `0` plus reduced-precision (FP16/BF16) and structural candidates, attaching lazy weight recipes (`w_ref`, `w_cat`, `w_scale`, `w_bias_shift`, `w_fold_bn`, `w_cast_fp16`, `w_cast_bf16`, etc.). |
+| **Materialization** | `materialize_onnx` | Resolves lazy weight recipes once, runs fixpoint cast push-through across precision-neutral ops (`_eliminate_redundant_cast_pairs`) so boundary casts collapse cleanly, and emits a standard runnable ONNX graph. |
+| **Two-Stage Target Resolver** | `resolve_ponnx`, `resolve_regimes` | Screens candidate choices via Stage-1 successive halving and runs Stage-2 unprofiled (`enable_profiling=False`) whole-graph coordinate descent against a live runtime oracle (`OrtEpOracle`, `TrtexecOracle`, JAX/XLA TPU oracle), enforcing a hard monotonicity floor (`resolved_p50 <= baseline_p50`). |
+| **Mixed Precision & Export** | `run_mixed_precision_quantization`, `export_onnx`, `export_hoisted_bundle` | Optional SmoothQuant, Hadamard/QuaRot rotations, AWQ/GPTQ, knapsack scheme selection with SQNR guardrails, capability gating, EP/fusion audits, and multi-rate robotics bundles. |
+
+## Verified Results
+
+See [Acceleration Report](../acceleration.md) for verified `0.5.0` real-weight `.ponnx` ChoiceGraph speedups across Tesla T4, NVIDIA L4, and Google TPU `v5e1`.
