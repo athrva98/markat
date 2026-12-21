@@ -300,16 +300,17 @@ def resolve_whole_graph(
         eval_cache[key] = (model, stats)
         return model, stats
 
-    base_eval = _evaluate(c_base, enable_profiling=True)
+    base_eval = _evaluate(c_base, enable_profiling=False)
     assert base_eval is not None  # max_evaluations >= 1 guarantees baseline runs
     base_model, baseline_stats = base_eval
 
+    fell_back_from_init = False
     if c_init == c_base:
         best_choices = dict(c_base)
         best_model = base_model
         best_stats = baseline_stats
     else:
-        init_eval = _evaluate(c_init, enable_profiling=True)
+        init_eval = _evaluate(c_init, enable_profiling=False)
         if init_eval is None:
             onnx.checker.check_model(base_model)
             lockfile = PonnXLockfile(
@@ -326,9 +327,29 @@ def resolve_whole_graph(
                 lockfile=lockfile,
             )
         init_model, init_stats = init_eval
-        best_choices = dict(c_init)
-        best_model = init_model
-        best_stats = init_stats
+        if init_stats.p50_ms < baseline_stats.p50_ms:
+            best_choices = dict(c_init)
+            best_model = init_model
+            best_stats = init_stats
+        else:
+            best_choices = dict(c_base)
+            best_model = base_model
+            best_stats = baseline_stats
+            fell_back_from_init = True
+
+    # 1b. Evaluate uniform all-top-candidate seed so multi-group models can
+    # eliminate internal boundary Cast round-trips in a single step.
+    c_uniform_top: dict[str, int] = {gid: num_candidates[gid] - 1 for gid in group_ids}
+    top_eval_saved: tuple[ModelProto, LatencyStats] | None = None
+    if c_uniform_top != c_base and c_uniform_top != c_init and len(group_ids) >= 2:
+        top_eval = _evaluate(c_uniform_top)
+        if top_eval is not None:
+            top_eval_saved = top_eval
+            top_model, top_stats = top_eval
+            if _is_strictly_faster(top_stats, best_stats, alpha):
+                best_choices = dict(c_uniform_top)
+                best_model = top_model
+                best_stats = top_stats
 
     group_stats: dict[str, float] = {
         gid: float(stage1_result.relative_latency_shares.get(gid, 0.0))
@@ -414,10 +435,19 @@ def resolve_whole_graph(
         if not improved:
             break
 
+    # 2b. Never end worse than the uniform all-top-candidate seed when it was faster.
+    if top_eval_saved is not None:
+        top_model, top_stats = top_eval_saved
+        if best_choices != c_uniform_top and top_stats.p50_ms < best_stats.p50_ms:
+            best_choices = dict(c_uniform_top)
+            best_model = top_model
+            best_stats = top_stats
+
     # 3. Hard monotonicity floor: emit c_star only if L(c_star) <= L(c_base)
-    fell_back_to_baseline = False
-    if best_choices != c_base and _violates_monotonicity_floor(
-        best_stats, baseline_stats, alpha
+    fell_back_to_baseline = fell_back_from_init and best_choices == c_base
+    if best_choices != c_base and (
+        best_stats.p50_ms > baseline_stats.p50_ms
+        or _violates_monotonicity_floor(best_stats, baseline_stats, alpha)
     ):
         best_choices = dict(c_base)
         best_model = base_model

@@ -22,14 +22,14 @@
   <a href="#contributing">Contributing</a>
 </p>
 
-Markat compiles PyTorch models for specific edge inference targets. It rewrites computation graphs across algebraic, structural, and numeric levels, exports calibrated ONNX/QDQ artifacts with execution-provider audits, and emits multi-rate scene/step bundles for diffusion and flow-matching policies.
+Markat compiles PyTorch models for specific edge inference targets using the **`.ponnx` ChoiceGraph compiler** as its primary and only forward path. It lifts models into the Rust e-graph (`markat._egraph_rs`), emits Pareto-optimal `ai.markat.choice::ChoiceSite` candidates with zero-duplication weight recipes, resolves target-optimal graphs with hard monotonicity fallback (`L(c*) <= L(c_base)`), and exports verified ONNX artifacts for GPU, CPU, and TPU/XLA targets. Legacy pre-`.ponnx` passes are deprecated and scheduled for removal.
 
 | | |
 |---|---|
 | **Frontends** | `nn.Module`, `torch.fx.GraphModule`, TorchScript `ScriptModule`, `torch.export.ExportedProgram`, `meta`-device `safetensors` shards |
-| **Outputs** | ONNX + QDQ, optional `markat::BlockSparseAttention` custom nodes, external `.onnx.data` weights, JSON schedule, C++20 runner header |
-| **Targets** | TensorRT Orin (`SM87`), TensorRT Thor (`SM100`), Qualcomm QNN HTP, OpenVINO / ORT CPU |
-| **Verification** | SQNR & relative-L2 fidelity reports, ONNX Runtime parity, EP & fusion audits, binary-search fault bisection |
+| **Outputs** | `.ponnx` ChoiceGraph, resolved ONNX + QDQ, lockfiles, optional `markat::BlockSparseAttention` custom nodes, external `.onnx.data` weights |
+| **Targets** | NVIDIA GPUs (`T4`, `L4`, `A100`, `H100`, `G4`, Jetson Orin `SM87` / Thor `SM100`), Google TPUs (`v5e1`, `v6e1` via JAX/XLA), Qualcomm QNN HTP, OpenVINO / ORT CPU |
+| **Verification** | SQNR & relative-L2 fidelity reports, ORT executed-form diagnostics, Stage-2 unprofiled monotonicity guard, EP & fusion audits, binary-search fault bisection |
 
 **Status:** v0.5.0 (beta). APIs may change before `1.0.0`.
 
@@ -159,6 +159,28 @@ markat benchmark model.onnx --warmup 10 --iters 50
 ```
 
 (`python -m markat.cli ...` is equivalent.)
+
+## Verified `.ponnx` ChoiceGraph Benchmarks
+
+Measured end-to-end on real HuggingFace weights (unprofiled `p50` latency, `.ponnx` baseline candidate `0` vs `resolve_ponnx()` winning graph):
+
+| Model | Hardware | Baseline → Resolved `p50` | Speedup |
+|---|---|---|---|
+| `google/vit-base-patch16-224` | Tesla T4 | 15.49 → 5.31 ms | **2.92x** |
+| `facebook/dinov2-base` | Tesla T4 | 142.06 → 56.78 ms | **2.50x** |
+| `facebook/dinov2-small` | NVIDIA L4 | 28.01 → 11.87 ms | **2.36x** |
+| `facebook/dinov2-small` | Tesla T4 | 53.80 → 26.73 ms | **2.01x** |
+| `timm/convnext_tiny.in12k_ft_in1k` | Tesla T4 | 6.04 → 3.01 ms | **2.01x** |
+| `facebook/dinov2-base` | NVIDIA L4 | 63.49 → 33.34 ms | **1.90x** |
+| `timm/regnety_032.ra_in1k` | Tesla T4 | 6.46 → 3.76 ms | **1.72x** |
+| `microsoft/resnet-50` | Tesla T4 | 4.72 → 2.82 ms | **1.67x** |
+| `timm/edgenext_small.usi_in1k` | Tesla T4 | 4.61 → 3.31 ms | **1.39x** |
+| `timm/poolformerv2_s12.sail_in1k` | Tesla T4 | 3.11 → 2.58 ms | **1.20x** |
+| `google/mobilenet_v2_1.0_224` | NVIDIA L4 | 1.91 → 1.60 ms | **1.20x** |
+| `facebook/dinov2-base` | Google TPU `v5e1` | 3.48 → 3.28 ms | **1.06x** |
+| `microsoft/resnet-50` | Google TPU `v5e1` | 0.465 → 0.449 ms | **1.04x** |
+| `facebook/deit-tiny-patch16-224` | Google TPU `v5e1` | 0.406 → 0.393 ms (`cand_last` 1.12x) | **1.03x** |
+| `google/mobilenet_v2_1.0_224` | Google TPU `v5e1` | 0.321 → 0.312 ms | **1.03x** |
 
 ## Documentation
 

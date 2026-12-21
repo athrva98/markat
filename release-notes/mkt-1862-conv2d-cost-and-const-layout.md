@@ -1,0 +1,1 @@
+- Computed exact `conv2d` FLOPs (`2 * out_numel * w_cin * kH * kW`) instead of the hardcoded `numel * 16` placeholder and priced compile-time constant weight layout transforms (`is_const=True`) at zero runtime cost in `exporter._compute_island_node_costs()` (MKT-1862).

@@ -72,6 +72,11 @@ def _to_tensor_proto(name: str, value: Any) -> TensorProto:
         copied.name = name
         return copied
     if isinstance(value, torch.Tensor):
+        if value.dtype == torch.bfloat16:
+            raw = value.detach().cpu().contiguous().view(torch.uint16).numpy().tobytes()
+            return onnx.helper.make_tensor(
+                name, TensorProto.BFLOAT16, list(value.shape), raw, raw=True
+            )
         arr = value.detach().cpu().numpy()
         return numpy_helper.from_array(arr, name=name)
     if isinstance(value, np.ndarray):

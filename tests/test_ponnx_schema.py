@@ -108,6 +108,12 @@ def test_valid_inline_ponnx_and_all_recipe_ops() -> None:
             "r_v": WeightRecipe(op="w_svd_v", inputs=("w_base",), params={"rank": 2}),
             "r_bd": WeightRecipe(op="w_block_diag", inputs=("w_base", "r_ref")),
             "r_rs": WeightRecipe(op="w_reshape", inputs=("w_base",), params={"shape": [2, -1]}),
+            "r_add": WeightRecipe(op="w_add", inputs=("w_base", "r_ref")),
+            "r_sub": WeightRecipe(op="w_sub", inputs=("w_base", "r_ref")),
+            "r_mul": WeightRecipe(op="w_mul", inputs=("w_base", "r_ref")),
+            "r_div": WeightRecipe(op="w_div", inputs=("w_base", "r_ref")),
+            "r_fp16": WeightRecipe(op="w_cast_fp16", inputs=("w_base",)),
+            "r_bf16": WeightRecipe(op="w_cast_bf16", inputs=("w_base",)),
         }
     )
     assert set(WEIGHT_RECIPE_OPS) == {r.op for r in all_ops_table.recipes.values()}
@@ -123,7 +129,7 @@ def test_valid_inline_ponnx_and_all_recipe_ops() -> None:
     assert report.valid is True
     assert report.ponnx_version == PONNX_VERSION
     assert report.choice_site_count == 1
-    assert report.weight_recipe_count == 9
+    assert report.weight_recipe_count == 15
     assert report.external_tensor_count == 0
     assert report.issues == ()
 

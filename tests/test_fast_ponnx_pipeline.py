@@ -412,11 +412,9 @@ def test_stage2_profiles_only_base_and_init_and_checks_winner_once(
     feed = {"x": np.ones((1, 4), dtype=np.float32)}
     res = resolve_whole_graph(ponnx, stage1, oracle, feed, max_evaluations=8)
     assert res.winning_choices == {"grp_a": 1, "grp_b": 1}
-    # First two evaluations (c_base, c_init) have enable_profiling=True; all others False.
+    # All evaluations run unprofiled (enable_profiling=False) to avoid ORT profiling overhead skew (MKT-1870).
     assert len(oracle.calls) >= 3
-    assert oracle.calls[0][1] is True
-    assert oracle.calls[1][1] is True
-    assert all(prof is False for _, prof in oracle.calls[2:])
+    assert all(prof is False for _, prof in oracle.calls)
     assert counts["check_model"] == 1
 
 

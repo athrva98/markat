@@ -1,0 +1,1 @@
+- Guarded `_eliminate_redundant_cast_pairs()` in `src/markat/ponnx/materializer.py` so `Pad` with a `constant_value` (`input[2]`) and `Clip` with `min`/`max` (`input[1]`/`input[2]`) are not rewired to a different dtype `T` (fixing `google/mobilenet_v2_1.0_224` on Wave 11 T4, MKT-1872).

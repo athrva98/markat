@@ -45,6 +45,12 @@ def test_symbolic_weight_ops_vocabulary() -> None:
         "w_svd_v",
         "w_block_diag",
         "w_reshape",
+        "w_add",
+        "w_sub",
+        "w_mul",
+        "w_div",
+        "w_cast_fp16",
+        "w_cast_bf16",
     }
     assert SYMBOLIC_WEIGHT_OPS == expected
     for op in expected:

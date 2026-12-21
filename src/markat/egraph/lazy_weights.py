@@ -38,6 +38,12 @@ SYMBOLIC_WEIGHT_OPS: frozenset[str] = frozenset(
         "w_svd_v",
         "w_block_diag",
         "w_reshape",
+        "w_add",
+        "w_sub",
+        "w_mul",
+        "w_div",
+        "w_cast_fp16",
+        "w_cast_bf16",
     }
 )
 
@@ -572,6 +578,29 @@ class WeightRecipeEvaluator:
                 raise ValueError("w_reshape requires a shape tuple attribute")
             shape = tuple(int(d) for d in node.attrs[0])
             return eval_child(node.args[0]).reshape(shape)
+
+        if op == "w_cast_fp16":
+            if len(node.args) != 1:
+                raise ValueError("w_cast_fp16 requires exactly 1 operand")
+            return eval_child(node.args[0]).to(torch.float16)
+
+        if op == "w_cast_bf16":
+            if len(node.args) != 1:
+                raise ValueError("w_cast_bf16 requires exactly 1 operand")
+            return eval_child(node.args[0]).to(torch.bfloat16)
+
+        if op in ("w_add", "w_sub", "w_mul", "w_div"):
+            if len(node.args) != 2:
+                raise ValueError(f"{op} requires exactly 2 operands")
+            lhs = eval_child(node.args[0])
+            rhs = eval_child(node.args[1])
+            if op == "w_add":
+                return lhs + rhs
+            if op == "w_sub":
+                return lhs - rhs
+            if op == "w_mul":
+                return lhs * rhs
+            return lhs / rhs
 
         raise ValueError(f"Unsupported symbolic weight op: {op!r}")
 

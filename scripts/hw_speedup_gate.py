@@ -75,8 +75,8 @@ from markat.resolve import resolve_ponnx  # noqa: E402
 
 PROOF_SCHEMA = "markat-hw-speedup-proof/v1"
 VALID_PRESETS: tuple[str, ...] = tuple(ORACLE_PRESETS.keys())
-VALID_COLAB_GPUS: tuple[str, ...] = ("T4", "L4", "A100")
-VALID_COLAB_TPUS: tuple[str, ...] = ("v5e1",)
+VALID_COLAB_GPUS: tuple[str, ...] = ("T4", "L4", "G4", "A100", "H100")
+VALID_COLAB_TPUS: tuple[str, ...] = ("v5e1", "v6e1")
 DEFAULT_MODELS: tuple[str, ...] = (
     "av_trajectory",
     "vision_resnet_like",

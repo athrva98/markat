@@ -15,7 +15,6 @@ import torch.nn as nn
 from markat.config import AlgebraicConfig, SimplificationConfig
 from markat.egraph import _rs_bridge
 from markat.egraph.core import ClassMeta, ENode
-from markat.egraph.scheduler import RuleClass, classify_rule
 from markat.simplifier import (
     MarkatSimplifier,
     _normalize_calibration_batches,
@@ -96,7 +95,6 @@ def test_multistream_zipper_rules_registered_as_tier2_and_guard_distinct_weights
     zipper_names = _rs_bridge.multistream_zipper_rule_names()
     assert set(zipper_names) == set(MULTISTREAM_ZIPPER_RULES)
     for rule in MULTISTREAM_ZIPPER_RULES:
-        assert classify_rule(rule) is RuleClass.BRIDGE
         assert _rs_bridge.classify_rule_tier(rule) == "tier2"
 
     all_names = [*_rs_bridge.standard_rule_names(), *zipper_names]

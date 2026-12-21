@@ -562,13 +562,14 @@ def test_cross_site_epilogue_merge_and_convexity_scc_collapse() -> None:
     _assert_epilogue_edges_not_split(gm, sites, TargetBackendProfile.tensorrt_orin())
     _assert_convex_sites(gm, sites)
 
-    # Non-convex module scope: site("blk") -> external sin -> site("blk")
+    # Non-convex module scope: site("blk") -> external sin (in "other" scope) -> site("blk")
     # must be collapsed into a single convex site.
     cg = fx.Graph()
     cx = cg.placeholder("x")
     n1 = cg.call_function(torch.neg, args=(cx,))
     n1.meta["nn_module_stack"] = {"": ("", nn.Module), "blk": ("blk", nn.Module)}
     ext = cg.call_function(torch.sin, args=(n1,))
+    ext.meta["nn_module_stack"] = {"": ("", nn.Module), "other": ("other", nn.Module)}
     n2 = cg.call_function(torch.neg, args=(ext,))
     n2.meta["nn_module_stack"] = {"": ("", nn.Module), "blk": ("blk", nn.Module)}
     cg.output(n2)
