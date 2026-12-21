@@ -15,7 +15,7 @@ import torch.fx as fx
 import torch.nn as nn
 
 from markat.calibration.profiler import CalibrationProfiler, _output_reference_tensor
-from markat.config import _LEGACY_MODE_DEPRECATION_MSG, SimplificationConfig
+from markat.config import SimplificationConfig
 from markat.cost_model import RooflineCostModel
 from markat.diagnostics.provenance import (
     ALLOCATOR_META,
@@ -360,13 +360,6 @@ class MarkatSimplifier:
             getattr(bisect_selection, "force_fp32_layers", None) or ()
         )
         allocator = RewriteKeyAllocator()
-
-        if not self.config.unified_egraph_mode or not self.config.algebraic.unified_egraph_mode:
-            warnings.warn(
-                _LEGACY_MODE_DEPRECATION_MSG,
-                DeprecationWarning,
-                stacklevel=2,
-            )
 
         # 1. Frontend ingestion & baseline telemetry
         frontend_timer = _phase_timer_start(
