@@ -20,7 +20,6 @@ from markat.passes.fusion import (
     fuse_horizontal_convs,
     fuse_horizontal_linears,
 )
-from markat.passes.identities import eliminate_aten_scalar_identities
 from markat.simplifier import MarkatSimplifier
 
 
@@ -109,7 +108,6 @@ def test_simplifier_default_and_disabled_egraph_no_deprecation_warning() -> None
         (fuse_horizontal_linears, "fuse_horizontal_linears"),
         (fuse_horizontal_convs, "fuse_horizontal_convs"),
         (eliminate_identities_and_cse, "eliminate_identities_and_cse"),
-        (eliminate_aten_scalar_identities, "eliminate_aten_scalar_identities"),
     ],
 )
 def test_direct_legacy_pass_calls_emit_deprecation_warning(

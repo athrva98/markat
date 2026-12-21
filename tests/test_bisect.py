@@ -49,7 +49,6 @@ from markat.frontend.metadata import propagate_metadata
 from markat.ir.canonicalize import canonicalize_graph
 from markat.passes.folding import fold_affine_norms, fold_constants
 from markat.passes.fusion import eliminate_identities_and_cse, fuse_horizontal_linears
-from markat.passes.identities import eliminate_aten_scalar_identities
 from markat.quantization.planner import run_mixed_precision_quantization
 from markat.report import RewriteEvent
 from markat.robotics.multistream import vectorize_isomorphic_streams
@@ -166,39 +165,6 @@ def test_bisect_isolates_single_fault_in_64_items() -> None:
     assert result.evaluations_used <= 8
     assert len(result.history) == result.evaluations_used
     assert result.history[0][2] is True
-
-
-def test_identity_rewrites_are_unique_items_and_bisectable() -> None:
-    model = _IdentityMLP().eval()
-    cfg = _mixed_config()
-    cfg.algebraic.enable_egraph = False
-    cfg.algebraic.enable_constant_folding = False
-    cfg.algebraic.enable_affine_folding = False
-    cfg.algebraic.enable_horizontal_fusion = False
-    gm, report = simplify(model, config=cfg)
-
-    identity_keys = [
-        event.rewrite_id
-        for event in report.rewrites
-        if event.rule_name == "add_identity_elision"
-    ]
-    assert len(identity_keys) == 32
-    assert len(set(identity_keys)) == 32
-    assert all(key.startswith("identity_folding:add_identity_elision:") for key in identity_keys)
-    assert len(_quant_keys(report)) == 32
-
-    target = identity_keys[16]
-    result = bisect_regression(
-        model,
-        lambda compiled: (
-            0.0 if target in set(compiled.meta.get("markat_applied_items", ())) else 40.0
-        ),
-        20.0,
-        config=cfg,
-    )
-    assert result.items_total == 64
-    assert result.culprit is not None and target in result.culprit
-    assert result.evaluations_used <= 8
 
 
 def test_bisect_single_item_returns_without_confirmation() -> None:
@@ -491,23 +457,6 @@ def test_skip_rewrites_disables_canonicalize() -> None:
     events = canonicalize_graph(gm, skip_rewrites={"canonicalize:transpose_to_function:0"})
     assert events == []
     assert any(n.op == "call_method" and n.target == "transpose" for n in gm.graph.nodes)
-
-
-def test_skip_rewrites_disables_identity_elision() -> None:
-    class M(nn.Module):
-        def forward(self, x: torch.Tensor) -> torch.Tensor:
-            return x + 0.0
-
-    gm = fx.symbolic_trace(M().eval())
-    propagate_metadata(gm, (torch.randn(2, 4),))
-    events = eliminate_aten_scalar_identities(
-        gm, skip_rewrites={"identity_folding:add_identity_elision:0"}
-    )
-    assert events == []
-    assert any(
-        n.op == "call_function" and n.target in (torch.add, operator.add)
-        for n in gm.graph.nodes
-    )
 
 
 def test_skip_rewrites_disables_identity_and_cse_identities_only() -> None:

@@ -28,6 +28,7 @@ from markat.diagnostics.provenance import (
 from markat.egraph.pass_runner import (
     _cleanup_unused_submodules_and_buffers,
     resynthesize_modules,
+    run_egraph_simplification,
 )
 from markat.frontend.ingest import ingest_model
 from markat.frontend.metadata import propagate_metadata, propagate_region_metadata
@@ -53,7 +54,6 @@ from markat.passes.fusion import (
     fuse_horizontal_convs,
     fuse_horizontal_linears,
 )
-from markat.passes.identities import eliminate_aten_scalar_identities
 from markat.quantization.planner import PlannerCostStats, run_mixed_precision_quantization
 from markat.quantization.ops import chunked_quantized_forwards
 from markat.report import FidelityMetrics, RewriteEvent, SimplificationReport
@@ -257,9 +257,16 @@ class MarkatSimplifier:
                 _warn=False,
             )
         )
-        events.extend(
-            eliminate_aten_scalar_identities(sub_gm, skip_rewrites=skip_rewrites, _warn=False)
-        )
+        if self.config.algebraic.enabled and self.config.algebraic.enable_egraph:
+            events.extend(
+                run_egraph_simplification(
+                    sub_gm,
+                    config=self.config.algebraic,
+                    hardware=self.config.hardware,
+                    skip_rewrites=skip_rewrites,
+                    example_inputs=None,
+                )
+            )
         if self.config.algebraic.enable_constant_folding:
             # MKT-1358: regions have no shared index lifecycle (the caller
             # counts one scan for the whole region transform), so the gate
@@ -502,12 +509,8 @@ class MarkatSimplifier:
                 skip_rewrites=skip_rewrites,
                 _warn=False,
             )
-            _scan("algebraic", gm)
-            scalar_events = eliminate_aten_scalar_identities(
-                gm, skip_rewrites=skip_rewrites, _warn=False
-            )
-            _record("algebraic", [*id_events, *scalar_events])
-            if id_events or scalar_events:
+            _record("algebraic", id_events)
+            if id_events:
                 _invalidate_op_index()
                 metadata_dirty = True
             if self.config.structural.enabled and idiom_recognition_has_candidates(
