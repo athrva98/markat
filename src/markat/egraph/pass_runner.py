@@ -1118,11 +1118,6 @@ def _is_unified_liftable_module(mod: Any) -> bool:
         if w is not None and (not isinstance(w, torch.Tensor) or w.device.type == "meta" or not w.is_floating_point()):
             return False
         return True
-    if type(mod) is nn.GroupNorm:
-        w = getattr(mod, "weight", None)
-        if w is not None and (not isinstance(w, torch.Tensor) or w.device.type == "meta" or not w.is_floating_point()):
-            return False
-        return True
     return False
 
 
@@ -2151,7 +2146,7 @@ def _emitted_dtype(
     itself refuses, e.g. ``gelu`` over an integral tensor); ``None``
     never declines.
     """
-    if enode.op in ("layout", "detach", "rms_norm", "group_norm") or is_symbolic_weight_op(enode.op):
+    if enode.op in ("layout", "detach", "rms_norm") or is_symbolic_weight_op(enode.op):
         return child_dtypes[0] if child_dtypes else None
     if enode.op in ("scalar", "const"):
         if not enode.attrs:
@@ -2737,7 +2732,7 @@ def _make_enode_cost_inner(
             else:
                 flops = 0.0
                 mem_bytes = 0.0
-        elif enode.op in ("layer_norm", "batch_norm", "rms_norm", "group_norm"):
+        elif enode.op in ("layer_norm", "batch_norm", "rms_norm"):
             # MKT-1379: ~5 FLOPs per element (mean, variance, normalise,
             # affine) -- the norm rate the cost model charges module norms;
             # traffic is every operand (weight/bias included) plus output.
@@ -4654,21 +4649,6 @@ def run_egraph_simplification(
                         ENode("rms_norm", tuple(rms_args), rms_attrs),
                         ClassMeta(shape=shape, dtype=dtype, is_const=is_const),
                     )
-            elif type(mod) is nn.GroupNorm:
-                x_cid = _lift_arg(node.args[0])
-                if x_cid is not None:
-                    gn_args = [x_cid]
-                    has_w = mod.weight is not None
-                    has_b = mod.bias is not None
-                    if has_w:
-                        gn_args.append(_lift_static_tensor_leaf(mod.weight, node, "_eg_gn_w"))
-                    if has_b:
-                        gn_args.append(_lift_static_tensor_leaf(mod.bias, node, "_eg_gn_b"))
-                    gn_attrs = (int(mod.num_groups), float(mod.eps), has_w, has_b)
-                    lifted_cid = eg.add(
-                        ENode("group_norm", tuple(gn_args), gn_attrs),
-                        ClassMeta(shape=shape, dtype=dtype, is_const=is_const),
-                    )
 
         elif unified_mode and _is_detach_node(node):
             c0 = _lift_arg(node.args[0])
@@ -5897,23 +5877,6 @@ def run_egraph_simplification(
                     fx_n = gm.graph.call_function(
                         F.linear,
                         tuple(child_vals),
-                    )
-                elif enode.op == "group_norm":
-                    has_w = bool(enode.attrs[2])
-                    has_b = bool(enode.attrs[3])
-                    idx = 1
-                    w_node = child_vals[idx] if has_w else None
-                    idx += 1 if has_w else 0
-                    b_node = child_vals[idx] if has_b else None
-                    fx_n = gm.graph.call_function(
-                        F.group_norm,
-                        (
-                            child_vals[0],
-                            int(enode.attrs[0]),
-                            w_node,
-                            b_node,
-                            float(enode.attrs[1]),
-                        ),
                     )
                 elif enode.op == "rms_norm":
                     rms_fn = getattr(F, "rms_norm", None)
