@@ -807,3 +807,54 @@ fn bn_fold_variants_and_extra_tier1_margin() {
     );
     assert!(eg.num_nodes() > 0 && eg2.num_nodes() > 0);
 }
+
+#[test]
+fn mul_and_div_by_all_ones_const_tensor_interval_elides() {
+    let mut eg = EGraph::new();
+    let x = eg.add(
+        ENode::new("leaf", vec![], vec![Attr::Str("x".into())]),
+        tmeta(&[2, 4], "torch.float32", false),
+    );
+    let mut ones_meta = tmeta(&[4], "torch.float32", true).unwrap();
+    ones_meta.interval = Some((1.0, 1.0));
+    let ones = eg.add(
+        ENode::new("leaf", vec![], vec![Attr::Str("ones".into())]),
+        Some(ones_meta),
+    );
+    let mut mixed_meta = tmeta(&[4], "torch.float32", true).unwrap();
+    mixed_meta.interval = Some((-1.0, 1.0));
+    let mixed = eg.add(
+        ENode::new("leaf", vec![], vec![Attr::Str("mixed".into())]),
+        Some(mixed_meta),
+    );
+    let mul_r = eg.add(
+        ENode::new("mul", vec![x, ones], vec![]),
+        tmeta(&[2, 4], "torch.float32", false),
+    );
+    let mul_l = eg.add(
+        ENode::new("mul", vec![ones, x], vec![]),
+        tmeta(&[2, 4], "torch.float32", false),
+    );
+    let div_r = eg.add(
+        ENode::new("div", vec![x, ones], vec![]),
+        tmeta(&[2, 4], "torch.float32", false),
+    );
+    let mul_mixed = eg.add(
+        ENode::new("mul", vec![x, mixed], vec![]),
+        tmeta(&[2, 4], "torch.float32", false),
+    );
+    let _ = saturate(
+        &mut eg,
+        &[
+            "mul_one_right".into(),
+            "mul_one_left".into(),
+            "div_one".into(),
+        ],
+        1,
+        200,
+    );
+    assert_eq!(eg.find(mul_r), eg.find(x));
+    assert_eq!(eg.find(mul_l), eg.find(x));
+    assert_eq!(eg.find(div_r), eg.find(x));
+    assert_ne!(eg.find(mul_mixed), eg.find(x));
+}

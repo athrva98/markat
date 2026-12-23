@@ -848,6 +848,25 @@ def _tensor_const_bounds(value: Any) -> tuple[float, float, bool] | None:
         return None
 
 
+def _tensor_const_interval(value: Any) -> tuple[float, float] | None:
+    """Exact ``(lo, hi)`` value interval for a lifted constant tensor.
+
+    Returns ``(nan, nan)`` if any floating element is NaN and ``None`` for
+    empty, meta, complex, or non-tensor values.
+    """
+    if not isinstance(value, torch.Tensor) or value.is_meta or value.is_complex():
+        return None
+    try:
+        flat = value.detach().reshape(-1)
+        if flat.numel() == 0:
+            return None
+        if flat.dtype.is_floating_point and bool(torch.isnan(flat).any()):
+            return (math.nan, math.nan)
+        return (float(flat.min()), float(flat.max()))
+    except Exception:
+        return None
+
+
 #: View-module types whose output shares storage with their tensor input
 #: (MKT-1365 round 1). The snapshot guard follows these ``call_module``
 #: terminals backward locally; every other module terminal stops the
@@ -4448,12 +4467,14 @@ def run_egraph_simplification(
         ):
             scalar_val: float | None = None
             const_bounds: tuple[float, float, bool] | None = None
+            interval: tuple[float, float] | None = None
             if node.op == "get_attr":
                 val = resolve_attr(gm, str(node.target))
                 if isinstance(val, torch.Tensor) and val.numel() == 1:
                     scalar_val = float(val.item())
                 elif is_const:
                     const_bounds = _tensor_const_bounds(val)
+                    interval = _tensor_const_interval(val)
             cid = eg.add(
                 ENode("leaf", (), (node.name,)),
                 ClassMeta(
@@ -4462,6 +4483,7 @@ def run_egraph_simplification(
                     is_const=is_const,
                     scalar_val=scalar_val,
                     const_bounds=const_bounds,
+                    interval=interval,
                 ),
             )
             fx_to_cid[node] = cid
