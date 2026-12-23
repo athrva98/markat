@@ -786,13 +786,11 @@ fn group_norm_matches_layer_norm_price() {
         op: "layer_norm".to_string(),
         args: vec![0, 1, 2],
         attrs: vec![],
-        out_cid: 0,
     };
     let gn = CostNode {
         op: "group_norm".to_string(),
         args: vec![0, 1, 2],
         attrs: vec![],
-        out_cid: 0,
     };
     assert_eq!(
         price_nodes(&[gn], &classes, &context).unwrap(),
