@@ -22,6 +22,13 @@ def test_tensor_const_interval_cases() -> None:
     assert _tensor_const_interval(torch.ones(2, dtype=torch.complex64)) is None
     assert _tensor_const_interval("not-a-tensor") is None
 
+    class BrokenTensor(torch.Tensor):
+        def detach(self) -> torch.Tensor:
+            raise RuntimeError("detach failed")
+
+    broken = BrokenTensor()
+    assert _tensor_const_interval(broken) is None
+
 
 def test_all_ones_buffer_mul_is_elided_by_egraph() -> None:
     class AllOnesScale(nn.Module):
