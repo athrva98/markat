@@ -16,7 +16,7 @@ from markat.ponnx.schema import (
     make_choice_site_node,
 )
 from markat.resolve.screener import Stage1ScreeningResult
-from markat.resolve.stage2 import _outputs_pass_parity_gate, resolve_whole_graph
+from markat.resolve.stage2 import _outputs_pass_parity_gate, _run_ort_outputs, resolve_whole_graph
 
 
 class _FakeFasterNonBaselineOracle:
@@ -107,3 +107,62 @@ def test_resolve_whole_graph_rejects_faster_nan_candidate() -> None:
     assert res.winning_choices == {"g0": 0}
     assert res.fell_back_to_baseline is True
     assert res.rejected_for_parity >= 1
+
+
+def test_parity_gate_edge_cases_and_ort_helper() -> None:
+    # _run_ort_outputs invalid / empty / missing input / broken model paths
+    model = helper.make_model(
+        helper.make_graph(
+            [helper.make_node("Identity", ["x"], ["y"])],
+            "id_g",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [2])],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [2])],
+        ),
+        opset_imports=[helper.make_opsetid("", 17)],
+    )
+    model.ir_version = 10
+    assert _run_ort_outputs(model, {}) is None
+    assert _run_ort_outputs(model, "not_a_mapping") is None
+    assert _run_ort_outputs(model, {"wrong_name": np.ones(2, dtype=np.float32)}) is None
+    broken = onnx.ModelProto()
+    assert _run_ort_outputs(broken, {"x": np.ones(2, dtype=np.float32)}) is None
+
+    # _outputs_pass_parity_gate size mismatch and zero-norm cosine mismatch
+    ref = [np.array([1.0, 2.0], dtype=np.float32)]
+    assert not _outputs_pass_parity_gate(
+        ref, [np.array([1.0, 2.0, 3.0], dtype=np.float32)], min_sqnr_db=10.0
+    )
+    zeros = [np.zeros(2, dtype=np.float32)]
+    assert not _outputs_pass_parity_gate(zeros, ref, min_cosine=0.5)
+    assert _outputs_pass_parity_gate(zeros, zeros, min_cosine=0.5)
+
+    # Wrapper oracle with _oracle.providers and non-matching feed (cand_outputs is None)
+    class _WrappedOracle:
+        def __init__(self) -> None:
+            self._oracle = _FakeFasterNonBaselineOracle()
+            self._oracle.providers = ("CPUExecutionProvider",)  # type: ignore[attr-defined]
+
+        def benchmark(self, m: onnx.ModelProto, f: object, *, enable_profiling: bool = False) -> LatencyStats:
+            return self._oracle.benchmark(m, f, enable_profiling=enable_profiling)
+
+    ponnx = _make_nan_candidate_ponnx()
+    stage1 = Stage1ScreeningResult(
+        rankings={"g0": [1, 0]},
+        winner_choices={"g0": 1},
+        relative_latency_shares={"g0": 1.0},
+    )
+    res_no_feed = resolve_whole_graph(
+        ponnx, stage1, _WrappedOracle(), {"other": np.ones(4, dtype=np.float32)}, max_evaluations=5
+    )
+    assert res_no_feed.rejected_for_parity == 0
+
+    # Parity disabled path
+    res_disabled = resolve_whole_graph(
+        ponnx,
+        stage1,
+        _FakeFasterNonBaselineOracle(),
+        {"x": np.ones(4, dtype=np.float32)},
+        max_evaluations=5,
+        check_output_finite=False,
+    )
+    assert res_disabled.rejected_for_parity == 0
