@@ -849,10 +849,10 @@ def _tensor_const_bounds(value: Any) -> tuple[float, float, bool] | None:
 
 
 def _tensor_const_interval(value: Any) -> tuple[float, float] | None:
-    """Exact ``(lo, hi)`` value interval for a lifted constant tensor.
+    """Return ``(1.0, 1.0)`` when a lifted constant tensor is provably all ones.
 
-    Returns ``(nan, nan)`` if any floating element is NaN and ``None`` for
-    empty, meta, complex, or non-tensor values.
+    Only exact all-ones tensors are tagged so general weights do not alter
+    unrelated interval-driven rules.
     """
     if not isinstance(value, torch.Tensor) or value.is_meta or value.is_complex():
         return None
@@ -862,7 +862,9 @@ def _tensor_const_interval(value: Any) -> tuple[float, float] | None:
             return None
         if flat.dtype.is_floating_point and bool(torch.isnan(flat).any()):
             return (math.nan, math.nan)
-        return (float(flat.min()), float(flat.max()))
+        if bool((flat == 1.0).all()):
+            return (1.0, 1.0)
+        return None
     except Exception:
         return None
 

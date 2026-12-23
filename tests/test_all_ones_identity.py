@@ -15,7 +15,7 @@ from markat.simplifier import MarkatSimplifier
 
 def test_tensor_const_interval_cases() -> None:
     assert _tensor_const_interval(torch.ones(4)) == (1.0, 1.0)
-    assert _tensor_const_interval(torch.tensor([-1.0, 1.0])) == (-1.0, 1.0)
+    assert _tensor_const_interval(torch.tensor([-1.0, 1.0])) is None
     nan_iv = _tensor_const_interval(torch.tensor([1.0, float("nan")]))
     assert nan_iv is not None and torch.isnan(torch.tensor(nan_iv[0])).item()
     assert _tensor_const_interval(torch.empty(0)) is None
