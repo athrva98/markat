@@ -267,6 +267,7 @@ class MarkatSimplifier:
                     example_inputs=None,
                 )
             )
+            propagate_region_metadata(sub_gm)
         if self.config.algebraic.enable_constant_folding:
             # MKT-1358: regions have no shared index lifecycle (the caller
             # counts one scan for the whole region transform), so the gate
@@ -279,8 +280,22 @@ class MarkatSimplifier:
                 )
         if self.config.algebraic.enable_affine_folding:
             events.extend(fold_affine_norms(sub_gm, skip_rewrites=skip_rewrites, _warn=False))
+        # torch.cond forbids a branch whose output directly aliases an input
+        # placeholder. After identity elision collapses ``t + 0`` / ``t * 1``
+        # directly to ``t``, materialize an explicit ``torch.clone(t)`` so the
+        # branch remains re-exportable.
+        output_node = next((n for n in sub_gm.graph.nodes if n.op == "output"), None)
+        cloned_alias = False
+        if output_node is not None:
+            for ret_node in list(output_node.all_input_nodes):
+                if ret_node.op == "placeholder":
+                    with sub_gm.graph.inserting_before(output_node):
+                        clone_node = sub_gm.graph.call_function(torch.clone, (ret_node,))
+                    clone_node.meta.update(ret_node.meta)
+                    output_node.replace_input_with(ret_node, clone_node)
+                    cloned_alias = True
         record_rewrites_from_events(sub_gm, events)
-        if events:
+        if events or cloned_alias:
             sub_gm.recompile()
         return events
 
