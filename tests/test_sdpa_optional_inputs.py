@@ -39,3 +39,31 @@ def test_export_subgraph_handles_sdpa_without_extra_inputs() -> None:
     assert input_names == ["sdpa_test_in_0", "sdpa_test_in_1", "sdpa_test_in_2"]
     assert "attn_mask" not in input_names
     assert "is_causal" not in input_names
+
+
+def test_bind_optional_sdpa_placeholders_removes_extra_graph_inputs() -> None:
+    from markat.ponnx.exporter import _bind_optional_sdpa_placeholders
+
+    g = fx.Graph()
+    x = g.placeholder("x")
+    attn_mask = g.placeholder("attn_mask")
+    is_causal = g.placeholder("is_causal")
+    out = g.call_function(
+        F.scaled_dot_product_attention,
+        (x, x, x),
+        {"attn_mask": attn_mask, "is_causal": is_causal},
+    )
+    g.output(out)
+    gm = fx.GraphModule(torch.nn.Module(), g)
+    q = torch.randn(1, 2, 4, 8)
+    x.meta["markat_shape"] = tuple(q.shape)
+
+    _bind_optional_sdpa_placeholders(gm, (q,))
+    ph_names = [n.name for n in gm.graph.nodes if n.op == "placeholder"]
+    assert ph_names == ["x"]
+    sdpa_nodes = [
+        n for n in gm.graph.nodes if n.op == "call_function" and n.target is F.scaled_dot_product_attention
+    ]
+    assert len(sdpa_nodes) == 1
+    assert sdpa_nodes[0].kwargs["attn_mask"] is None
+    assert sdpa_nodes[0].kwargs["is_causal"] is False

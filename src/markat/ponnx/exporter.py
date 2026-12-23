@@ -2199,6 +2199,31 @@ def _build_whole_site_precision_candidate(
     )
 
 
+def _bind_optional_sdpa_placeholders(gm: fx.GraphModule, example_inputs: Sequence[Any]) -> None:
+    """Inline trailing optional ``attn_mask``/``is_causal`` placeholders with no tensor metadata."""
+    placeholders = [n for n in gm.graph.nodes if n.op == "placeholder"]
+    if len(placeholders) <= len(example_inputs):
+        return
+    defaults: dict[str, Any] = {"attn_mask": None, "is_causal": False}
+    changed = False
+    for ph in list(placeholders[len(example_inputs):]):
+        if ph.name not in defaults:
+            continue
+        sh, _ = _node_shape_dtype(ph)
+        if sh is not None:
+            continue
+        val = defaults[ph.name]
+        for user in list(ph.users):
+            user.args = fx.graph.map_arg(user.args, lambda n, _ph=ph, _v=val: _v if n is _ph else n)
+            user.kwargs = fx.graph.map_arg(user.kwargs, lambda n, _ph=ph, _v=val: _v if n is _ph else n)
+        if not ph.users:
+            gm.graph.erase_node(ph)
+            changed = True
+    if changed:
+        gm.graph.lint()
+        gm.recompile()
+
+
 def export_ponnx(
     model: nn.Module | fx.GraphModule | torch.export.ExportedProgram | torch.jit.ScriptModule,
     example_inputs: tuple[Any, ...] | torch.Tensor,
@@ -2239,6 +2264,7 @@ def export_ponnx(
         gm = ingest_model(model, ex_tuple)
         propagate_metadata(gm, ex_tuple)
     _fold_static_shape_queries(gm)
+    _bind_optional_sdpa_placeholders(gm, ex_tuple)
 
     base_weights = _collect_base_weights(gm)
     from markat.egraph.choice_partitioner import partition_choice_sites
