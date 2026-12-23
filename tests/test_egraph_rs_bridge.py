@@ -763,42 +763,14 @@ def test_make_egraph_require_rs_no_longer_selects(
         _rs_bridge.make_egraph()
 
 
-def test_make_egraph_python_env_warns_once_and_runs_rust(
+def test_make_egraph_rejects_python_and_unknown_engine(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """`MARKAT_EGRAPH=python` warns once per process and is ignored."""
     monkeypatch.setattr(_rs_bridge, "_rs", _fake_module())
-    monkeypatch.setattr(_rs_bridge, "_python_engine_warned", False)
-    monkeypatch.setenv("MARKAT_EGRAPH", "python")
-    monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        first = _rs_bridge.make_egraph()
-        second = _rs_bridge.make_egraph()
-    assert isinstance(first, EGraphEngine)
-    assert isinstance(second, EGraphEngine)
-    assert len(caught) == 1
-    assert issubclass(caught[0].category, RuntimeWarning)
-    assert "MARKAT_EGRAPH=python is deprecated and ignored" in str(caught[0].message)
-
-
-def test_make_egraph_python_env_with_require_rs_runs_rust(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The old python/REQUIRE_RS contradiction is gone: warn + Rust."""
-    monkeypatch.setattr(_rs_bridge, "_rs", _fake_module())
-    monkeypatch.setattr(_rs_bridge, "_python_engine_warned", False)
-    monkeypatch.setenv("MARKAT_EGRAPH", "python")
-    monkeypatch.setenv("MARKAT_REQUIRE_RS", "1")
-    with pytest.warns(RuntimeWarning, match="MARKAT_EGRAPH=python is deprecated"):
-        assert isinstance(_rs_bridge.make_egraph(), EGraphEngine)
-
-
-def test_make_egraph_rejects_unknown_engine(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(_rs_bridge, "_rs", _fake_module())
-    monkeypatch.setenv("MARKAT_EGRAPH", "nope")
-    with pytest.raises(ValueError, match="not a supported engine"):
-        _rs_bridge.make_egraph()
+    for bad in ("python", "nope"):
+        monkeypatch.setenv("MARKAT_EGRAPH", bad)
+        with pytest.raises(ValueError, match="not a supported engine"):
+            _rs_bridge.make_egraph()
 
 
 def test_make_egraph_missing_backend_raises_regardless_of_env(
@@ -807,7 +779,6 @@ def test_make_egraph_missing_backend_raises_regardless_of_env(
     """No extension: every env spelling raises the same missing-install error
     (the pass runner converts this into its decline diagnostic)."""
     monkeypatch.setattr(_rs_bridge, "_rs", None)
-    monkeypatch.setattr(_rs_bridge, "_python_engine_warned", True)
     for egraph_env, require_env in ((None, None), ("rust", None), (None, "1")):
         if egraph_env is None:
             monkeypatch.delenv("MARKAT_EGRAPH", raising=False)

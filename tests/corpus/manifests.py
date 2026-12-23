@@ -1547,9 +1547,9 @@ MANIFESTS: dict[str, Manifest] = {
     "arch15_segformer_mixffn": _manifest(
         "arch15_segformer_mixffn",
         "vision_cnn",
-        # MKT-1705 re-pin (measured): lower_4d_linear_to_conv1x1 lowers both
+        # MKT-1705 re-pin (measured): the e-graph canonicalizes both
         # flatten(2)->transpose(1,2)->Linear->transpose(1,2)->reshape chains
-        # to 1x1 Conv2d, eliminating 14 nodes (8 layout/linear + 6 shape ops).
+        # via conv2d_1x1_bias_to_matmul + film_linear_bias_offset_fold.
         rule_multiset={
             'algebraic_egraph:layout_canonical_transpose+layout_canonical_flatten+conv2d_1x1_bias_to_matmul+film_linear_bias_offset_fold+layout_canonical_permute': 1,
         },
@@ -2884,14 +2884,16 @@ MANIFESTS: dict[str, Manifest] = {
         "arch97_aten_identity_negzero",
         "optimization_targets",
         rule_multiset={
-            'algebraic_egraph:detach_elision': 1,
+            'algebraic_egraph:add_zero_right+mul_one_right+detach_elision+mul_const_assoc+add_const_assoc': 1,
             'algebraic_egraph:film_linear_bias_offset_fold': 1,
-            'identity_folding:add_identity_elision': 1,
-            'identity_folding:mul_identity_elision': 1,
         },
         egraph_rule_multiset={
+            'add_const_assoc': 1,
+            'add_zero_right': 1,
             'detach_elision': 1,
             'film_linear_bias_offset_fold': 1,
+            'mul_const_assoc': 1,
+            'mul_one_right': 1,
         },
         node_delta=-3,
         flops_delta=-96.0,
