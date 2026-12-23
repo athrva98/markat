@@ -44,6 +44,8 @@ SYMBOLIC_WEIGHT_OPS: frozenset[str] = frozenset(
         "w_div",
         "w_cast_fp16",
         "w_cast_bf16",
+        "w_quant_int8",
+        "w_quant_int8_scale",
     }
 )
 
@@ -588,6 +590,30 @@ class WeightRecipeEvaluator:
             if len(node.args) != 1:
                 raise ValueError("w_cast_bf16 requires exactly 1 operand")
             return eval_child(node.args[0]).to(torch.bfloat16)
+
+        if op in ("w_quant_int8", "w_quant_int8_scale"):
+            if len(node.args) != 1:
+                raise ValueError(f"{op} requires exactly 1 operand")
+            from markat.quantization.ops import (
+                _per_out_channel_absmax,
+                _per_out_channel_qdq_weight_amax,
+                _quantize_per_out_channel,
+            )
+
+            w = eval_child(node.args[0])
+            axis = int(node.attrs[0]) if len(node.attrs) > 0 and _is_concrete_int(node.attrs[0]) else 0
+            qdq_safe = bool(node.attrs[1]) if len(node.attrs) > 1 else True
+            w_moved = w.movedim(axis, 0).contiguous() if axis != 0 else w
+            amax = (
+                _per_out_channel_qdq_weight_amax(w_moved)
+                if qdq_safe
+                else _per_out_channel_absmax(w_moved)
+            )
+            scale = (amax / 127.0).clamp(min=1e-12).to(torch.float32)
+            if op == "w_quant_int8_scale":
+                return scale
+            q_moved = _quantize_per_out_channel(w_moved, scale, -127, 127)
+            return q_moved.movedim(0, axis).contiguous() if axis != 0 else q_moved
 
         if op in ("w_add", "w_sub", "w_mul", "w_div"):
             if len(node.args) != 2:

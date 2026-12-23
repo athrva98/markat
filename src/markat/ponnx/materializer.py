@@ -471,6 +471,11 @@ def _evaluate_recipe_entry(
             attrs = (int(params["rank"]),)
         elif op == "w_reshape":
             attrs = (tuple(int(d) for d in params["shape"]),)
+        elif op in ("w_quant_int8", "w_quant_int8_scale"):
+            attrs = (
+                int(params.get("axis", 0)),
+                bool(params.get("qdq_safe", True)),
+            )
         else:
             attrs = ()
 
