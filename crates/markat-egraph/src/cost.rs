@@ -1176,7 +1176,7 @@ fn price_one_inner(
                 mem_bytes = 0.0;
             }
         }
-        "layer_norm" | "rms_norm" | "batch_norm" => {
+        "layer_norm" | "rms_norm" | "batch_norm" | "group_norm" => {
             let out_n = numel(shape_at(0)?)?;
             flops = 5.0 * out_n as f64;
             let total = sum_numel(&arg_shapes)?
@@ -1718,6 +1718,12 @@ mod tests {
         let ln_mem = (1024.0 + 8.0 + 8.0 + 1024.0) * 4.0;
         assert_eq!(
             price_nodes(std::slice::from_ref(&ln), &classes, &context).unwrap(),
+            vec![(ln_flops + ln_mem) * 1e-9 + tie]
+        );
+        // group_norm over (2,4,8,16) with weight and bias: 5*1024 flops.
+        let gn = node("group_norm", &[3, 6, 6], vec![]);
+        assert_eq!(
+            price_nodes(std::slice::from_ref(&gn), &classes, &context).unwrap(),
             vec![(ln_flops + ln_mem) * 1e-9 + tie]
         );
         // batch_norm shares the norm rate.
