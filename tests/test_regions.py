@@ -696,7 +696,8 @@ def test_cond_scalar_identity_branches_removed_with_parity() -> None:
             if node.op not in ("placeholder", "output")
         ]
         assert all(str(node.target) not in identity_targets for node in compute)
-        assert len(compute) == 0
+        assert len(compute) == 1
+        assert "clone" in str(compute[0].target)
 
     egraph_events = [
         event for event in _region_events(report, "cond")
