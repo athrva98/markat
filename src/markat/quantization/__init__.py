@@ -19,13 +19,6 @@ from markat.quantization.gptq import (
     gptq_quantize, hessian_for_module,
 )
 from markat.quantization.planner import PlannerCostStats, run_mixed_precision_quantization
-from markat.quantization.ponnx_choices import (
-    PonnXQuantChoicePlan,
-    PrecisionCandidateSpec,
-    annotate_model_quant_choices,
-    build_quant_choice_site,
-    plan_quant_ponnx_choices,
-)
 from markat.quantization.rotations import apply_residual_stream_rotations
 from markat.quantization.scaling import (
     ScalingSearchResult, apply_awq_scaling, migration_scales, quantized_output_mse, search_activation_scaling)
@@ -60,10 +53,5 @@ __all__ = [
     "gptq_quantize",
     "hessian_for_module",
     "PlannerCostStats",
-    "PonnXQuantChoicePlan",
-    "PrecisionCandidateSpec",
-    "annotate_model_quant_choices",
-    "build_quant_choice_site",
-    "plan_quant_ponnx_choices",
     "run_mixed_precision_quantization",
 ]

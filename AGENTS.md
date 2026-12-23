@@ -89,7 +89,7 @@ cargo clippy --all-targets --features extension-module -- -D warnings
 cargo test
 ```
 
-- **Exit gate:** All 3 commands exit with status `0`. Total branch coverage is greater than or equal to both `origin/main` and `95.0%`. Patch coverage is greater than or equal to `95.0%`. The full test suite is green in **both** e-graph engine modes (`MARKAT_EGRAPH=python` and the default Rust engine).
+- **Exit gate:** All 3 commands exit with status `0`. Total branch coverage is greater than or equal to both `origin/main` and `95.0%`. Patch coverage is greater than or equal to `95.0%`. The full test suite is green on the Rust e-graph engine (`crates/markat-egraph`).
 
 ### Remote Accelerator Testing via Google Colab CLI (`colab`)
 When a change requires CUDA GPU or TPU verification (e.g., `scripts/real_model_gate.py --strict --proof-out proof.txt` for `gpu-proof-check`, CUDA/TensorRT EP testing, TPU JAX/XLA checks, or `EPIC 19` multi-backend speedup measurements) and no local accelerator is attached, use `google-colab-cli` (`colab`):
