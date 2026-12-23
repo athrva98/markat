@@ -669,8 +669,10 @@ def _lift_site_to_egraph(
             elif target in unary_func_ops:
                 cid = _lift_unary(unary_func_ops[target], node.args[0], out_meta)
             elif target is F.linear:
-                x_cid = _lift_arg(node.args[0])
-                w_cid = _lift_arg(node.args[1])
+                x_arg = node.args[0] if len(node.args) > 0 else node.kwargs.get("input")
+                w_arg = node.args[1] if len(node.args) > 1 else node.kwargs.get("weight")
+                x_cid = _lift_arg(x_arg) if x_arg is not None else None
+                w_cid = _lift_arg(w_arg) if w_arg is not None else None
                 if x_cid is not None and w_cid is not None:
                     bias_arg = node.args[2] if len(node.args) > 2 else node.kwargs.get("bias")
                     b_cid = _lift_arg(bias_arg) if bias_arg is not None else None
