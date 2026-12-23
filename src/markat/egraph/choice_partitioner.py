@@ -58,8 +58,15 @@ _CANONICAL_OP_ALIASES: dict[str, str] = {
 
 _MODULE_CLASS_OPS: tuple[tuple[type[nn.Module], str], ...] = (
     (nn.ReLU, "relu"),
+    (nn.ReLU6, "relu6"),
     (nn.GELU, "gelu"),
     (nn.SiLU, "silu"),
+    (nn.Hardswish, "hardswish"),
+    (nn.Hardsigmoid, "hardsigmoid"),
+    (nn.ELU, "elu"),
+    (nn.SELU, "selu"),
+    (nn.PReLU, "prelu"),
+    (nn.Mish, "mish"),
     (nn.Sigmoid, "sigmoid"),
     (nn.Tanh, "tanh"),
     (nn.LeakyReLU, "leaky_relu"),
@@ -77,8 +84,24 @@ _NORM_OPS: frozenset[str] = frozenset(
     {"batch_norm", "layer_norm", "group_norm", "instance_norm"}
 )
 _ACT_OPS: frozenset[str] = frozenset(
-    {"relu", "gelu", "silu", "sigmoid", "tanh", "leaky_relu", "clip"}
+    {
+        "relu",
+        "relu6",
+        "gelu",
+        "silu",
+        "hardswish",
+        "hardsigmoid",
+        "elu",
+        "selu",
+        "prelu",
+        "mish",
+        "sigmoid",
+        "tanh",
+        "leaky_relu",
+        "clip",
+    }
 )
+_ABSORBABLE_SINGLETON_OPS: frozenset[str] = _ACT_OPS | frozenset({"add", "sub", "mul"})
 _JOIN_OPS: frozenset[str] = frozenset({"add", "sub", "mul", "cat"})
 _ATTN_BRIDGE_OPS: frozenset[str] = frozenset(
     {"div", "mul", "add", "reshape", "view", "transpose", "t", "permute", "contiguous"}
@@ -498,6 +521,65 @@ def _enforce_epilogue_boundaries(
                     changed = True
 
 
+def _absorb_orphan_elementwise_sites(
+    buckets: list[_SiteBucket],
+    node_to_bucket: dict[fx.Node, int],
+    gm: fx.GraphModule,
+    op_map: Mapping[fx.Node, str | None],
+    profile: TargetBackendProfile,
+) -> None:
+    """Fold standalone 1-node activation/residual-join sites into an adjacent bucket.
+
+    When block templates or module-scope caps leave a residual ``add`` or
+    activation (e.g. ``relu6``, ``hardswish``) isolated as a 1-node site, that
+    site cannot be lowered to reduced precision on its own and creates an
+    FP32<->FP16 cast wall between neighboring compute sites. Absorbing it into
+    an adjacent bucket (while respecting ``_MAX_UNCLAIMED_SCOPE_SIZE``) removes
+    the cast wall without collapsing whole stages.
+    """
+    changed = True
+    while changed:
+        changed = False
+        for node in gm.graph.nodes:
+            if not _is_compute_node(node):
+                continue
+            b_idx = node_to_bucket.get(node)
+            if b_idx is None:
+                continue
+            bucket = buckets[b_idx]
+            if len(bucket.nodes) != 1 or bucket.template_signature is not None:
+                continue
+            op = op_map.get(node)
+            if op not in _ABSORBABLE_SINGLETON_OPS:
+                continue
+            if op in _ACT_OPS and not profile.epilogue_consumers:
+                continue
+            # Prefer a producer bucket whose output feeds this singleton directly.
+            target_b: int | None = None
+            for src in node.all_input_nodes:
+                if not _is_compute_node(src):
+                    continue
+                sb = node_to_bucket.get(src)
+                if sb is None or sb == b_idx or not buckets[sb].nodes:
+                    continue
+                if (
+                    op in _ACT_OPS
+                    and op_map.get(src) not in profile.epilogue_producers
+                ):
+                    continue
+                if len(buckets[sb].nodes) + 1 <= _MAX_UNCLAIMED_SCOPE_SIZE:
+                    target_b = sb
+                    break
+            if target_b is None:
+                continue
+            buckets[target_b].nodes.add(node)
+            node_to_bucket[node] = target_b
+            buckets[target_b].template_signature = None
+            buckets[target_b].template_group_id = None
+            bucket.nodes.clear()
+            changed = True
+
+
 def _enforce_convexity(
     buckets: list[_SiteBucket],
     node_to_bucket: dict[fx.Node, int],
@@ -704,8 +786,10 @@ def partition_choice_sites(
             for node in group_nodes:
                 node_to_bucket[node] = b_idx
 
-    # Stage 3: Enforce epilogue-fusion boundary invariant and site convexity.
+    # Stage 3: Enforce epilogue-fusion boundary invariant, fold orphan elementwise
+    # singletons to prevent cast walls, and enforce site convexity.
     _enforce_epilogue_boundaries(buckets, node_to_bucket, gm, op_map, profile)
+    _absorb_orphan_elementwise_sites(buckets, node_to_bucket, gm, op_map, profile)
     _enforce_convexity(buckets, node_to_bucket, gm)
 
     # Stage 4: Materialize ChoiceSiteSpecs in deterministic topological order.
