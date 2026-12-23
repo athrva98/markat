@@ -67,3 +67,62 @@ def test_bind_optional_sdpa_placeholders_removes_extra_graph_inputs() -> None:
     assert len(sdpa_nodes) == 1
     assert sdpa_nodes[0].kwargs["attn_mask"] is None
     assert sdpa_nodes[0].kwargs["is_causal"] is False
+
+
+def test_baseline_subgraph_and_bind_edge_cases() -> None:
+    from markat.egraph.choice_partitioner import ChoiceSiteSpec
+    from markat.ponnx.exporter import _bind_optional_sdpa_placeholders, _extract_baseline_fx_subgraph
+
+    # _bind_optional_sdpa_placeholders skips unknown names and shaped placeholders
+    g = fx.Graph()
+    x = g.placeholder("x")
+    other = g.placeholder("other")
+    am_shaped = g.placeholder("attn_mask")
+    am_shaped.meta["markat_shape"] = (1, 2, 4, 4)
+    out = g.call_function(F.scaled_dot_product_attention, (x, x, x), {"attn_mask": am_shaped})
+    g.output(out)
+    gm = fx.GraphModule(torch.nn.Module(), g)
+    q = torch.randn(1, 2, 4, 8)
+    _bind_optional_sdpa_placeholders(gm, (q,))
+    assert [n.name for n in gm.graph.nodes if n.op == "placeholder"] == ["x", "other", "attn_mask"]
+
+    # _extract_baseline_fx_subgraph strips positional is_causal/attn_mask and None kwargs
+    g2 = fx.Graph()
+    q_n = g2.placeholder("q")
+    k_n = g2.placeholder("k")
+    v_n = g2.placeholder("v")
+    ic_n = g2.placeholder("ic")
+    ic_n.meta["markat_scalar"] = True
+    s1 = g2.call_function(F.scaled_dot_product_attention, (q_n, k_n, v_n, None, 0.0, ic_n))
+    s2 = g2.call_function(
+        F.scaled_dot_product_attention,
+        (q_n, k_n, v_n),
+        {"attn_mask": None, "is_causal": None},
+    )
+    s3 = g2.call_function(
+        F.scaled_dot_product_attention,
+        (q_n, k_n, v_n),
+        {"attn_mask": None, "is_causal": False},
+    )
+    s4 = g2.call_function(F.scaled_dot_product_attention, (q_n, k_n, v_n, None, 0.0, False))
+    s_out = g2.call_function(lambda a, b, c, d: a + b + c + d, (s1, s2, s3, s4))
+    g2.output(s_out)
+    gm2 = fx.GraphModule(torch.nn.Module(), g2)
+    for pn in (q_n, k_n, v_n):
+        pn.meta["markat_shape"] = (1, 2, 4, 8)
+        pn.meta["markat_dtype"] = torch.float32
+    site = ChoiceSiteSpec(
+        site_id="s0",
+        choice_group_id="g0",
+        nodes=(s1, s2, s3, s4, s_out),
+        input_names=("q", "k", "v"),
+        output_names=(s_out.name,),
+    )
+    sub_gm, _w_names, _a_ex, _w_ex = _extract_baseline_fx_subgraph(
+        gm2, site, (q_n, k_n, v_n), {}
+    )
+    sdpa_calls = [
+        n for n in sub_gm.graph.nodes if n.op == "call_function" and n.target is F.scaled_dot_product_attention
+    ]
+    assert len(sdpa_calls) == 4
+    assert all("attn_mask" not in n.kwargs for n in sdpa_calls)
