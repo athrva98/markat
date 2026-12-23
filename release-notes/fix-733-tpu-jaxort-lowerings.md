@@ -1,0 +1,1 @@
+- Extend `_lower_unsupported_ops_for_jaxort()` constant-array propagation (`Constant` inline attrs, `Unsqueeze`, `Squeeze`, `Reshape`, `Cast`, `Add`, `Mul`, and `Slice`) so non-initializer constant `Tile` repeats and all-zero `Pad` chains lower cleanly for `jaxonnxruntime`, and align `Conv` bias dtypes to weight dtypes independently of input dtype (#733).

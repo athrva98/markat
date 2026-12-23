@@ -1,0 +1,284 @@
+# Copyright 2026 Athrva Pandhare
+# SPDX-License-Identifier: Apache-2.0
+
+"""Unit tests for _lower_unsupported_ops_for_jaxort (issue #733)."""
+
+from __future__ import annotations
+
+import numpy as np
+import onnxruntime as ort
+from onnx import TensorProto, helper, numpy_helper
+
+from markat.benchmark.oracle import _lower_unsupported_ops_for_jaxort
+
+
+def _make_model(nodes, inputs, outputs, inits=None, opset=18):
+    graph = helper.make_graph(nodes, "jaxort_733", inputs, outputs, initializer=inits or [])
+    return helper.make_model(graph, opset_imports=[helper.make_opsetid("", opset)], ir_version=10)
+
+
+def test_no_target_ops_returns_original_model() -> None:
+    model = _make_model(
+        [helper.make_node("Relu", ["x"], ["y"])],
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+    )
+    assert _lower_unsupported_ops_for_jaxort(model) is model
+
+
+def test_tile_constant_chain_unsqueeze_concat_cast_add_mul() -> None:
+    """Fold a siglip-style dynamic-looking constant chain for Tile repeats."""
+    x = np.arange(6, dtype=np.float32).reshape(1, 2, 3)
+    nodes = [
+        helper.make_node("Constant", [], ["one_s"], value_int=1),
+        helper.make_node("Constant", [], ["axes0"], value_ints=[0]),
+        helper.make_node("Unsqueeze", ["one_s", "axes0"], ["one_1d"]),
+        helper.make_node("Constant", [], ["two_f"], value_float=2.0),
+        helper.make_node("Constant", [], ["one_f_arr"], value_floats=[1.0]),
+        helper.make_node("Cast", ["one_f_arr"], ["one_i"], to=TensorProto.INT64),
+        helper.make_node("Add", ["one_i", "one_1d"], ["two_1d"]),
+        helper.make_node("Mul", ["one_1d", "one_1d"], ["mul_one_1d"]),
+        helper.make_node("Concat", ["mul_one_1d", "two_1d", "one_1d"], ["reps"], axis=0),
+        helper.make_node("Tile", ["x", "reps"], ["y"]),
+    ]
+    model = _make_model(
+        nodes,
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 2, 3])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4, 3])],
+    )
+    patched = _lower_unsupported_ops_for_jaxort(model)
+    assert all(n.op_type != "Tile" for n in patched.graph.node)
+    # The final node should be the lowered Concat for axis 1 (repeat=2).
+    assert patched.graph.node[-1].op_type == "Concat"
+
+    ref = ort.InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, {"x": x})[0]
+    got = ort.InferenceSession(patched.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, {"x": x})[0]
+    np.testing.assert_allclose(got, ref, atol=1e-6)
+
+
+def test_tile_constant_chain_reshape_squeeze_slice_to_concat() -> None:
+    x = np.array([[1.0, 2.0]], dtype=np.float32)
+    base = np.array([[1, 2, 3]], dtype=np.int64)
+    nodes = [
+        helper.make_node("Constant", [], ["shape_1_3"], value_ints=[0, 3]),
+        helper.make_node("Reshape", ["base", "shape_1_3"], ["rsh"], allowzero=0),
+        helper.make_node("Constant", [], ["sq_ax"], value_ints=[0]),
+        helper.make_node("Squeeze", ["rsh", "sq_ax"], ["sqz"]),
+        helper.make_node("Constant", [], ["sl_start"], value_ints=[0]),
+        helper.make_node("Constant", [], ["sl_end"], value_ints=[2]),
+        helper.make_node("Constant", [], ["sl_ax"], value_ints=[0]),
+        helper.make_node("Constant", [], ["sl_step"], value_ints=[1]),
+        helper.make_node("Slice", ["sqz", "sl_start", "sl_end", "sl_ax", "sl_step"], ["reps"]),
+        helper.make_node("Tile", ["x", "reps"], ["y"]),
+    ]
+    model = _make_model(
+        nodes,
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 2])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+        inits=[numpy_helper.from_array(base, "base")],
+    )
+    patched = _lower_unsupported_ops_for_jaxort(model)
+    assert all(n.op_type != "Tile" for n in patched.graph.node)
+
+    ref = ort.InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, {"x": x})[0]
+    got = ort.InferenceSession(patched.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, {"x": x})[0]
+    np.testing.assert_allclose(got, ref, atol=1e-6)
+
+
+def test_tile_constant_chain_opset11_attr_axes_and_identity() -> None:
+    x = np.array([[1.0, 2.0]], dtype=np.float32)
+    nodes = [
+        helper.make_node("Constant", [], ["c_one"], value=numpy_helper.from_array(np.array(1, dtype=np.int64))),
+        helper.make_node("Unsqueeze", ["c_one"], ["u1"], axes=[0]),
+        helper.make_node("Unsqueeze", ["u1"], ["u2"], axes=[0]),
+        helper.make_node("Squeeze", ["u2"], ["s1"], axes=[0]),
+        helper.make_node("Constant", [], ["s0"], value=numpy_helper.from_array(np.array([0], dtype=np.int64))),
+        helper.make_node("Constant", [], ["e1"], value=numpy_helper.from_array(np.array([1], dtype=np.int64))),
+        helper.make_node("Slice", ["s1", "s0", "e1"], ["sl"]),
+        helper.make_node("Concat", ["sl", "sl"], ["reps"], axis=0),
+        helper.make_node("Tile", ["x", "reps"], ["y"]),
+    ]
+    model = _make_model(
+        nodes,
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 2])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 2])],
+        opset=11,
+    )
+    patched = _lower_unsupported_ops_for_jaxort(model)
+    assert all(n.op_type != "Tile" for n in patched.graph.node)
+    assert patched.graph.node[-1].op_type == "Identity"
+
+
+def test_tile_dynamic_or_unfoldable_repeats_left_untouched() -> None:
+    """Dynamic repeats and invalid constant folds must keep Tile untouched."""
+    nodes = [
+        helper.make_node("Tile", ["x", "dyn_reps"], ["y_dyn"]),
+        # Invalid Reshape shape
+        helper.make_node("Constant", [], ["arr2"], value_ints=[1, 2]),
+        helper.make_node("Constant", [], ["bad_sh"], value_ints=[5]),
+        helper.make_node("Reshape", ["arr2", "bad_sh"], ["r_bad"]),
+        helper.make_node("Tile", ["x", "r_bad"], ["y_rbad"]),
+        # Slice with dynamic axes
+        helper.make_node("Constant", [], ["s0"], value_ints=[0]),
+        helper.make_node("Constant", [], ["e1"], value_ints=[1]),
+        helper.make_node("Slice", ["arr2", "s0", "e1", "dyn_ax"], ["sl_dyn_ax"]),
+        helper.make_node("Tile", ["x", "sl_dyn_ax"], ["y_sl_ax"]),
+        # Slice with dynamic steps
+        helper.make_node("Slice", ["arr2", "s0", "e1", "s0", "dyn_st"], ["sl_dyn_st"]),
+        helper.make_node("Tile", ["x", "sl_dyn_st"], ["y_sl_st"]),
+        # Squeeze with dynamic axes
+        helper.make_node("Squeeze", ["arr2", "dyn_ax"], ["sq_dyn"]),
+        helper.make_node("Tile", ["x", "sq_dyn"], ["y_sq_dyn"]),
+    ]
+    model = _make_model(
+        nodes,
+        [
+            helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 2]),
+            helper.make_tensor_value_info("dyn_reps", TensorProto.INT64, [2]),
+            helper.make_tensor_value_info("dyn_ax", TensorProto.INT64, [1]),
+            helper.make_tensor_value_info("dyn_st", TensorProto.INT64, [1]),
+        ],
+        [
+            helper.make_tensor_value_info("y_dyn", TensorProto.FLOAT, [1, 2]),
+            helper.make_tensor_value_info("y_rbad", TensorProto.FLOAT, [1, 2]),
+            helper.make_tensor_value_info("y_sl_ax", TensorProto.FLOAT, [1, 2]),
+            helper.make_tensor_value_info("y_sl_st", TensorProto.FLOAT, [1, 2]),
+            helper.make_tensor_value_info("y_sq_dyn", TensorProto.FLOAT, [1, 2]),
+        ],
+    )
+    patched = _lower_unsupported_ops_for_jaxort(model)
+    tile_outs = {n.output[0] for n in patched.graph.node if n.op_type == "Tile"}
+    assert tile_outs == {"y_dyn", "y_rbad", "y_sl_ax", "y_sl_st", "y_sq_dyn"}
+
+
+def test_pad_all_zero_from_constant_chain_lowers_to_identity() -> None:
+    x = np.arange(16, dtype=np.float32).reshape(1, 1, 4, 4)
+    nodes = [
+        helper.make_node("Constant", [], ["z4"], value_ints=[0, 0, 0, 0]),
+        helper.make_node("Add", ["z4", "z4"], ["z4_a"]),
+        helper.make_node("Concat", ["z4_a", "z4_a"], ["pads_8"], axis=0),
+        helper.make_node("Pad", ["x", "pads_8"], ["xp"], mode="constant"),
+        helper.make_node("Conv", ["xp", "w"], ["y"], pads=[0, 0, 0, 0], auto_pad="NOTSET"),
+    ]
+    w = np.ones((1, 1, 1, 1), dtype=np.float32)
+    model = _make_model(
+        nodes,
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 1, 4, 4])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 1, 4, 4])],
+        inits=[numpy_helper.from_array(w, "w")],
+    )
+    patched = _lower_unsupported_ops_for_jaxort(model)
+    assert all(n.op_type != "Pad" for n in patched.graph.node)
+    assert any(n.op_type == "Identity" and n.output[0] == "xp" for n in patched.graph.node)
+    conv = next(n for n in patched.graph.node if n.op_type == "Conv")
+    assert all(a.name != "pads" for a in conv.attribute)
+    assert any(a.name == "auto_pad" and a.s == b"VALID" for a in conv.attribute)
+
+    ref = ort.InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, {"x": x})[0]
+    got = ort.InferenceSession(patched.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, {"x": x})[0]
+    np.testing.assert_allclose(got, ref, atol=1e-6)
+
+
+def test_pad_nonzero_and_conv_nonzero_pads_left_untouched() -> None:
+    nodes = [
+        helper.make_node("Pad", ["x", "pads_nz"], ["xp"], mode="constant"),
+        helper.make_node("Conv", ["xp", "w"], ["y"], pads=[1, 1, 1, 1]),
+    ]
+    model = _make_model(
+        nodes,
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 1, 4, 4])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 1, 6, 6])],
+        inits=[
+            numpy_helper.from_array(np.array([0, 0, 1, 1, 0, 0, 1, 1], dtype=np.int64), "pads_nz"),
+            numpy_helper.from_array(np.ones((1, 1, 3, 3), dtype=np.float32), "w"),
+        ],
+    )
+    patched = _lower_unsupported_ops_for_jaxort(model)
+    assert [n.op_type for n in patched.graph.node] == ["Pad", "Conv"]
+    conv = patched.graph.node[1]
+    assert any(a.name == "pads" and list(a.ints) == [1, 1, 1, 1] for a in conv.attribute)
+
+
+def test_conv_bias_only_dtype_mismatch_casts_bias_and_propagates_output_dtype() -> None:
+    """When x_dt == w_dt (fp16) and b_dt == fp32, cast ONLY bias and propagate fp16 output."""
+    nodes = [
+        helper.make_node("Conv", ["x", "w1", "b1_fp32"], ["mid"], pads=[0, 0, 0, 0]),
+        # Downstream conv receives `mid` (should be known fp16) with fp16 w2 and fp32 b2.
+        helper.make_node("Conv", ["mid", "w2", "b2_fp32"], ["y"]),
+    ]
+    model = _make_model(
+        nodes,
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT16, [1, 2, 4, 4])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT16, [1, 2, 4, 4])],
+        inits=[
+            numpy_helper.from_array(np.ones((2, 2, 1, 1), dtype=np.float16), "w1"),
+            numpy_helper.from_array(np.zeros((2,), dtype=np.float32), "b1_fp32"),
+            numpy_helper.from_array(np.ones((2, 2, 1, 1), dtype=np.float16), "w2"),
+            numpy_helper.from_array(np.zeros((2,), dtype=np.float32), "b2_fp32"),
+        ],
+    )
+    patched = _lower_unsupported_ops_for_jaxort(model)
+    assert [n.op_type for n in patched.graph.node] == ["Cast", "Conv", "Cast", "Conv"]
+    c1, conv1, c2, conv2 = patched.graph.node
+    assert c1.input[0] == "b1_fp32" and c1.attribute[0].i == TensorProto.FLOAT16
+    assert conv1.input[0] == "x" and conv1.input[2] == c1.output[0]
+    assert all(a.name != "pads" for a in conv1.attribute)
+    assert any(a.name == "auto_pad" and a.s == b"VALID" for a in conv1.attribute)
+    assert c2.input[0] == "b2_fp32" and c2.attribute[0].i == TensorProto.FLOAT16
+    assert conv2.input[0] == "mid" and conv2.input[2] == c2.output[0]
+
+
+def test_conv_input_and_bias_dtype_mismatch_casts_both() -> None:
+    nodes = [
+        helper.make_node("Conv", ["x", "w", "b"], ["y"]),
+    ]
+    model = _make_model(
+        nodes,
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 2, 4, 4])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT16, [1, 2, 4, 4])],
+        inits=[
+            numpy_helper.from_array(np.ones((2, 2, 1, 1), dtype=np.float16), "w"),
+            numpy_helper.from_array(np.zeros((2,), dtype=np.float32), "b"),
+        ],
+    )
+    patched = _lower_unsupported_ops_for_jaxort(model)
+    assert [n.op_type for n in patched.graph.node] == ["Cast", "Cast", "Conv"]
+    cx, cb, conv = patched.graph.node
+    assert cx.input[0] == "x" and cx.attribute[0].i == TensorProto.FLOAT16
+    assert cb.input[0] == "b" and cb.attribute[0].i == TensorProto.FLOAT16
+    assert list(conv.input) == [cx.output[0], "w", cb.output[0]]
+
+
+def test_conv_unknown_input_dtype_still_casts_mismatched_bias() -> None:
+    nodes = [
+        helper.make_node("Conv", ["x_unknown", "w", "b"], ["y"]),
+    ]
+    model = _make_model(
+        nodes,
+        [helper.make_tensor_value_info("x_unknown", TensorProto.UNDEFINED, [1, 2, 4, 4])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT16, [1, 2, 4, 4])],
+        inits=[
+            numpy_helper.from_array(np.ones((2, 2, 1, 1), dtype=np.float16), "w"),
+            numpy_helper.from_array(np.zeros((2,), dtype=np.float32), "b"),
+        ],
+    )
+    patched = _lower_unsupported_ops_for_jaxort(model)
+    assert [n.op_type for n in patched.graph.node] == ["Cast", "Conv"]
+    cb, conv = patched.graph.node
+    assert cb.input[0] == "b" and cb.attribute[0].i == TensorProto.FLOAT16
+    assert conv.input[0] == "x_unknown" and conv.input[2] == cb.output[0]
+
+
+def test_conv_matching_dtypes_inserts_no_cast() -> None:
+    nodes = [helper.make_node("Conv", ["x", "w", "b"], ["y"])]
+    model = _make_model(
+        nodes,
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT16, [1, 2, 4, 4])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT16, [1, 2, 4, 4])],
+        inits=[
+            numpy_helper.from_array(np.ones((2, 2, 1, 1), dtype=np.float16), "w"),
+            numpy_helper.from_array(np.zeros((2,), dtype=np.float16), "b"),
+        ],
+    )
+    patched = _lower_unsupported_ops_for_jaxort(model)
+    assert [n.op_type for n in patched.graph.node] == ["Conv"]
