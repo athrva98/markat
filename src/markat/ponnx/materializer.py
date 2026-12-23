@@ -778,7 +778,18 @@ def _eliminate_redundant_cast_pairs(graph: onnx.GraphProto) -> int:
             elif to == onnx.TensorProto.BFLOAT16 and node.output:
                 low_prec_tensors[node.output[0]] = ("bf16", onnx.TensorProto.BFLOAT16)
             elif node.op_type in _PRECISION_PRESERVING_OPS and node.input and node.output:
-                p_info = low_prec_tensors.get(node.input[0])
+                if node.op_type in (_ALL_FLOAT_INPUT_OPS | {"MatMul", "Gemm"}):
+                    non_empty = [inp for inp in node.input if inp]
+                    p_infos = [low_prec_tensors.get(inp) for inp in non_empty]
+                    p_info = (
+                        p_infos[0]
+                        if p_infos
+                        and p_infos[0] is not None
+                        and all(pi == p_infos[0] for pi in p_infos)
+                        else None
+                    )
+                else:
+                    p_info = low_prec_tensors.get(node.input[0])
                 if p_info is not None:
                     for out in node.output:
                         if out:
