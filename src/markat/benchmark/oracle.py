@@ -953,23 +953,166 @@ def _lower_unsupported_ops_for_jaxort(model_proto: onnx.ModelProto) -> onnx.Mode
         if init.name and init.data_type != onnx.TensorProto.BFLOAT16
     }
     for _cn in patched.graph.node:
-        if _cn.op_type == "Constant" and _cn.output:
+        if not _cn.output:
+            continue
+        _out = _cn.output[0]
+        if _cn.op_type == "Constant":
             for _a in _cn.attribute:
                 if _a.name == "value" and _a.t.data_type != onnx.TensorProto.BFLOAT16:
-                    init_arrays[_cn.output[0]] = onnx.numpy_helper.to_array(_a.t)
-        elif _cn.op_type == "Concat" and _cn.input and _cn.output:
+                    init_arrays[_out] = onnx.numpy_helper.to_array(_a.t)
+                elif _a.name == "value_int":
+                    init_arrays[_out] = np.array(_a.i, dtype=np.int64)
+                elif _a.name == "value_ints":
+                    init_arrays[_out] = np.array(list(_a.ints), dtype=np.int64)
+                elif _a.name == "value_float":
+                    init_arrays[_out] = np.array(_a.f, dtype=np.float32)
+                elif _a.name == "value_floats":
+                    init_arrays[_out] = np.array(list(_a.floats), dtype=np.float32)
+        elif _cn.op_type == "Concat" and _cn.input:
             if all(inp in init_arrays for inp in _cn.input):
                 _axis = 0
                 for _a in _cn.attribute:
                     if _a.name == "axis":
                         _axis = int(_a.i)
                 try:
-                    init_arrays[_cn.output[0]] = np.concatenate(
+                    init_arrays[_out] = np.concatenate(
                         [np.asarray(init_arrays[inp]) for inp in _cn.input],
                         axis=_axis,
                     )
                 except ValueError:
                     pass
+        elif _cn.op_type == "Unsqueeze" and _cn.input and _cn.input[0] in init_arrays:
+            _axes_vals: list[int] | None = None
+            if len(_cn.input) >= 2 and _cn.input[1]:
+                if _cn.input[1] in init_arrays:
+                    _axes_vals = [int(x) for x in np.asarray(init_arrays[_cn.input[1]]).reshape(-1).tolist()]
+            else:
+                for _a in _cn.attribute:
+                    if _a.name == "axes":
+                        _axes_vals = [int(x) for x in _a.ints]
+                        break
+            if _axes_vals is not None:
+                try:
+                    init_arrays[_out] = np.expand_dims(
+                        np.asarray(init_arrays[_cn.input[0]]),
+                        axis=tuple(_axes_vals),
+                    )
+                except ValueError:
+                    pass
+        elif _cn.op_type == "Squeeze" and _cn.input and _cn.input[0] in init_arrays:
+            _axes_vals = None
+            _axes_ok = True
+            if len(_cn.input) >= 2 and _cn.input[1]:
+                if _cn.input[1] in init_arrays:
+                    _axes_vals = [int(x) for x in np.asarray(init_arrays[_cn.input[1]]).reshape(-1).tolist()]
+                else:
+                    _axes_ok = False
+            else:
+                for _a in _cn.attribute:
+                    if _a.name == "axes":
+                        _axes_vals = [int(x) for x in _a.ints]
+                        break
+            if _axes_ok:
+                try:
+                    _arr = np.asarray(init_arrays[_cn.input[0]])
+                    init_arrays[_out] = (
+                        np.squeeze(_arr, axis=tuple(_axes_vals)) if _axes_vals is not None else np.squeeze(_arr)
+                    )
+                except ValueError:
+                    pass
+        elif (
+            _cn.op_type == "Reshape"
+            and len(_cn.input) >= 2
+            and _cn.input[0] in init_arrays
+            and _cn.input[1] in init_arrays
+        ):
+            _allowzero = 0
+            for _a in _cn.attribute:
+                if _a.name == "allowzero":
+                    _allowzero = int(_a.i)
+                    break
+            try:
+                _arr = np.asarray(init_arrays[_cn.input[0]])
+                _shape = [int(x) for x in np.asarray(init_arrays[_cn.input[1]]).reshape(-1).tolist()]
+                if not _allowzero:
+                    _shape = [
+                        int(_arr.shape[i]) if d == 0 and i < _arr.ndim else d
+                        for i, d in enumerate(_shape)
+                    ]
+                init_arrays[_out] = _arr.reshape(_shape)
+            except ValueError:
+                pass
+        elif _cn.op_type == "Cast" and _cn.input and _cn.input[0] in init_arrays:
+            _to_dt = 0
+            for _a in _cn.attribute:
+                if _a.name == "to":
+                    _to_dt = int(_a.i)
+                    break
+            if _to_dt and _to_dt != onnx.TensorProto.BFLOAT16:
+                try:
+                    _np_dt = onnx.helper.tensor_dtype_to_np_dtype(_to_dt)
+                    init_arrays[_out] = np.asarray(init_arrays[_cn.input[0]]).astype(_np_dt)
+                except (KeyError, ValueError, TypeError):
+                    pass
+        elif (
+            _cn.op_type == "Add"
+            and len(_cn.input) >= 2
+            and _cn.input[0] in init_arrays
+            and _cn.input[1] in init_arrays
+        ):
+            try:
+                init_arrays[_out] = np.add(
+                    np.asarray(init_arrays[_cn.input[0]]),
+                    np.asarray(init_arrays[_cn.input[1]]),
+                )
+            except (ValueError, TypeError):
+                pass
+        elif (
+            _cn.op_type == "Mul"
+            and len(_cn.input) >= 2
+            and _cn.input[0] in init_arrays
+            and _cn.input[1] in init_arrays
+        ):
+            try:
+                init_arrays[_out] = np.multiply(
+                    np.asarray(init_arrays[_cn.input[0]]),
+                    np.asarray(init_arrays[_cn.input[1]]),
+                )
+            except (ValueError, TypeError):
+                pass
+        elif (
+            _cn.op_type == "Slice"
+            and len(_cn.input) >= 3
+            and _cn.input[0] in init_arrays
+            and _cn.input[1] in init_arrays
+            and _cn.input[2] in init_arrays
+        ):
+            try:
+                _arr = np.asarray(init_arrays[_cn.input[0]])
+                _starts = [int(x) for x in np.asarray(init_arrays[_cn.input[1]]).reshape(-1).tolist()]
+                _ends = [int(x) for x in np.asarray(init_arrays[_cn.input[2]]).reshape(-1).tolist()]
+                _slice_ok = True
+                if len(_cn.input) >= 4 and _cn.input[3]:
+                    if _cn.input[3] in init_arrays:
+                        _axes = [int(x) for x in np.asarray(init_arrays[_cn.input[3]]).reshape(-1).tolist()]
+                    else:
+                        _slice_ok = False
+                else:
+                    _axes = list(range(len(_starts)))
+                if len(_cn.input) >= 5 and _cn.input[4]:
+                    if _cn.input[4] in init_arrays:
+                        _steps = [int(x) for x in np.asarray(init_arrays[_cn.input[4]]).reshape(-1).tolist()]
+                    else:
+                        _slice_ok = False
+                else:
+                    _steps = [1] * len(_starts)
+                if _slice_ok and len(_starts) == len(_ends) == len(_axes) == len(_steps):
+                    _slices = [slice(None)] * _arr.ndim
+                    for _ax, _st, _en, _sp in zip(_axes, _starts, _ends, _steps):
+                        _slices[_ax] = slice(_st, _en, _sp)
+                    init_arrays[_out] = _arr[tuple(_slices)]
+            except (ValueError, IndexError):
+                pass
     tensor_dtypes: dict[str, int] = {}
     for vi in (*patched.graph.input, *patched.graph.value_info, *patched.graph.output):
         if vi.name and vi.type.tensor_type.elem_type:
@@ -1141,13 +1284,15 @@ def _lower_unsupported_ops_for_jaxort(model_proto: onnx.ModelProto) -> onnx.Mode
             x_in, w_in = patched_conv.input[0], patched_conv.input[1]
             x_dt = tensor_dtypes.get(x_in)
             w_dt = tensor_dtypes.get(w_in)
-            if x_dt in _FLOAT_DTYPES and w_dt in _FLOAT_DTYPES and x_dt != w_dt:
+            if w_dt in _FLOAT_DTYPES:
                 prefix = f"{node.name or f'conv_{eps_counter}'}_cast"
-                eps_counter += 1
-                cast_x = f"{prefix}_x"
-                new_nodes.append(onnx.helper.make_node("Cast", [x_in], [cast_x], name=f"{prefix}_x_n", to=w_dt))
-                patched_conv.input[0] = cast_x
-                tensor_dtypes[cast_x] = w_dt
+                used_prefix = False
+                if x_dt in _FLOAT_DTYPES and x_dt != w_dt:
+                    cast_x = f"{prefix}_x"
+                    new_nodes.append(onnx.helper.make_node("Cast", [x_in], [cast_x], name=f"{prefix}_x_n", to=w_dt))
+                    patched_conv.input[0] = cast_x
+                    tensor_dtypes[cast_x] = w_dt
+                    used_prefix = True
                 if len(patched_conv.input) >= 3 and patched_conv.input[2]:
                     b_in = patched_conv.input[2]
                     b_dt = tensor_dtypes.get(b_in)
@@ -1156,6 +1301,9 @@ def _lower_unsupported_ops_for_jaxort(model_proto: onnx.ModelProto) -> onnx.Mode
                         new_nodes.append(onnx.helper.make_node("Cast", [b_in], [cast_b], name=f"{prefix}_b_n", to=w_dt))
                         patched_conv.input[2] = cast_b
                         tensor_dtypes[cast_b] = w_dt
+                        used_prefix = True
+                if used_prefix:
+                    eps_counter += 1
                 if patched_conv.output:
                     tensor_dtypes[patched_conv.output[0]] = w_dt
             new_nodes.append(patched_conv)
