@@ -4496,7 +4496,7 @@ def run_egraph_simplification(
         lifted_cid: int | None = None
         if node.op == "call_module":
             mod = modules[str(node.target)]
-            if isinstance(mod, nn.Linear):
+            if type(mod) is nn.Linear:
                 lin_mod = mod
                 x_cid = _lift_arg(node.args[0])
                 if x_cid is not None:
@@ -4555,7 +4555,7 @@ def run_egraph_simplification(
                         )
                     else:
                         lifted_cid = mm_cid
-            elif isinstance(mod, (nn.Conv1d, nn.Conv2d, nn.Conv3d)):
+            elif type(mod) in (nn.Conv1d, nn.Conv2d, nn.Conv3d):
                 x_cid = _lift_arg(node.args[0])
                 if x_cid is not None and all(isinstance(v, int) for v in (*mod.stride, *mod.padding, *mod.dilation)):
                     w_cid = _lift_static_tensor_leaf(mod.weight, node, "_eg_conv_w")
@@ -4577,7 +4577,7 @@ def run_egraph_simplification(
                         ENode(conv_op, tuple(conv_args), conv_attrs),
                         ClassMeta(shape=shape, dtype=dtype, is_const=is_const),
                     )
-            elif isinstance(mod, nn.ConvTranspose2d):
+            elif type(mod) is nn.ConvTranspose2d:
                 x_cid = _lift_arg(node.args[0])
                 if x_cid is not None:
                     w_cid = _lift_static_tensor_leaf(mod.weight, node, "_eg_convt_w")
@@ -4624,7 +4624,7 @@ def run_egraph_simplification(
                         ENode("batch_norm", tuple(bn_args), bn_attrs),
                         ClassMeta(shape=shape, dtype=dtype, is_const=is_const),
                     )
-            elif isinstance(mod, nn.LayerNorm):
+            elif type(mod) is nn.LayerNorm:
                 x_cid = _lift_arg(node.args[0])
                 if x_cid is not None:
                     ln_args = [x_cid]
@@ -4637,7 +4637,7 @@ def run_egraph_simplification(
                         ENode("layer_norm", tuple(ln_args), ln_attrs),
                         ClassMeta(shape=shape, dtype=dtype, is_const=is_const),
                     )
-            elif getattr(nn, "RMSNorm", None) is not None and isinstance(mod, nn.RMSNorm):
+            elif getattr(nn, "RMSNorm", None) is not None and type(mod) is nn.RMSNorm:
                 x_cid = _lift_arg(node.args[0])
                 if x_cid is not None:
                     rms_args = [x_cid]

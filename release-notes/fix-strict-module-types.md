@@ -1,0 +1,2 @@
+### Fixed
+- Restricted e-graph `call_module` lifting in `src/markat/ponnx/exporter.py` and `src/markat/egraph/pass_runner.py` to exact `type(mod)` checks for `nn.Linear`, `nn.Conv{1,2,3}d`, `nn.ConvTranspose2d`, `nn.LayerNorm`, and `nn.RMSNorm`, preventing subclasses that override `forward()` (e.g. `timm`'s `Conv2dSame`, `ScaledStdConv2d`, `LayerNorm2d`) from silently dropping custom behavior (#732).
