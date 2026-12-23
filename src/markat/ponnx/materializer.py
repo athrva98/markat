@@ -639,7 +639,10 @@ _CAST_PUSH_THROUGH_OPS: frozenset[str] = frozenset(
         "MaxPool",
         "GlobalAveragePool",
         "Concat",
+        "Div",
         "Reshape",
+        "Resize",
+        "Softmax",
         "Transpose",
         "Flatten",
         "Squeeze",
@@ -649,7 +652,54 @@ _CAST_PUSH_THROUGH_OPS: frozenset[str] = frozenset(
         "Identity",
     }
 )
-_ALL_FLOAT_INPUT_OPS: frozenset[str] = frozenset({"Add", "Sub", "Mul", "Concat"})
+_ALL_FLOAT_INPUT_OPS: frozenset[str] = frozenset({"Add", "Sub", "Mul", "Div", "Concat"})
+
+
+def _make_cast_initializer(
+    src_init: onnx.TensorProto,
+    new_name: str,
+    prec_tag: str,
+    target_dtype: int,
+) -> onnx.TensorProto:
+    """Create a cast clone of a FLOAT initializer without mutating the source."""
+    arr = np.array(numpy_helper.to_array(src_init), copy=True)
+    torch_dtype = torch.float16 if prec_tag == "fp16" else torch.bfloat16
+    cast_t = torch.from_numpy(arr).to(torch_dtype)
+    if target_dtype == onnx.TensorProto.BFLOAT16:
+        raw = cast_t.view(torch.uint16).numpy().tobytes()
+        return onnx.helper.make_tensor(
+            new_name,
+            onnx.TensorProto.BFLOAT16,
+            dims=list(cast_t.shape),
+            vals=raw,
+            raw=True,
+        )
+    return numpy_helper.from_array(cast_t.numpy(), name=new_name)
+
+
+_PRECISION_PRESERVING_OPS: frozenset[str] = _CAST_PUSH_THROUGH_OPS | frozenset(
+    {
+        "Conv",
+        "ConvTranspose",
+        "Gemm",
+        "MatMul",
+        "BatchNormalization",
+        "LayerNormalization",
+        "GroupNormalization",
+        "InstanceNormalization",
+        "ReduceMean",
+        "Sqrt",
+        "Pow",
+        "Neg",
+        "Abs",
+        "Erf",
+        "Reciprocal",
+        "Expand",
+        "Gather",
+        "Tile",
+        "Split",
+    }
+)
 
 
 def _eliminate_redundant_cast_pairs(graph: onnx.GraphProto) -> int:
@@ -665,6 +715,8 @@ def _eliminate_redundant_cast_pairs(graph: onnx.GraphProto) -> int:
                 return int(attr.i)
         return None
 
+    low_prec_tensors: dict[str, tuple[str, int]] = {}
+
     def _prec_of_exit_cast(node: onnx.NodeProto) -> tuple[str, int] | None:
         if _cast_to(node) != onnx.TensorProto.FLOAT or len(node.input) != 1 or len(node.output) != 1:
             return None
@@ -672,7 +724,7 @@ def _eliminate_redundant_cast_pairs(graph: onnx.GraphProto) -> int:
             return ("fp16", onnx.TensorProto.FLOAT16)
         if node.name.endswith("_exit_cast_bf16_to_fp32"):
             return ("bf16", onnx.TensorProto.BFLOAT16)
-        return None
+        return low_prec_tensors.get(node.input[0])
 
     def _is_matching_entry_cast(
         node: onnx.NodeProto,
@@ -698,6 +750,8 @@ def _eliminate_redundant_cast_pairs(graph: onnx.GraphProto) -> int:
     graph_outputs = {vi.name for vi in graph.output}
     total_removed = 0
 
+    init_by_name = {init.name: init for init in graph.initializer}
+    cast_init_cache: dict[tuple[str, str], str] = {}
     for _round in range(16):
         producer_by_out: dict[str, onnx.NodeProto] = {}
         consumers_by_tensor: dict[str, list[onnx.NodeProto]] = {}
@@ -708,6 +762,27 @@ def _eliminate_redundant_cast_pairs(graph: onnx.GraphProto) -> int:
             for inp in node.input:
                 if inp:
                     consumers_by_tensor.setdefault(inp, []).append(node)
+
+        # Infer low-precision tensor dtypes so unnamed internal Cast(low->fp32)
+        # nodes (e.g. from per-node precision candidates) are recognized too.
+        low_prec_tensors.clear()
+        for init in graph.initializer:
+            if init.data_type == onnx.TensorProto.FLOAT16:
+                low_prec_tensors[init.name] = ("fp16", onnx.TensorProto.FLOAT16)
+            elif init.data_type == onnx.TensorProto.BFLOAT16:
+                low_prec_tensors[init.name] = ("bf16", onnx.TensorProto.BFLOAT16)
+        for node in graph.node:
+            to = _cast_to(node)
+            if to == onnx.TensorProto.FLOAT16 and node.output:
+                low_prec_tensors[node.output[0]] = ("fp16", onnx.TensorProto.FLOAT16)
+            elif to == onnx.TensorProto.BFLOAT16 and node.output:
+                low_prec_tensors[node.output[0]] = ("bf16", onnx.TensorProto.BFLOAT16)
+            elif node.op_type in _PRECISION_PRESERVING_OPS and node.input and node.output:
+                p_info = low_prec_tensors.get(node.input[0])
+                if p_info is not None:
+                    for out in node.output:
+                        if out:
+                            low_prec_tensors[out] = p_info
 
         remap: dict[str, str] = {}
         drop_ids: set[int] = set()
@@ -724,7 +799,16 @@ def _eliminate_redundant_cast_pairs(graph: onnx.GraphProto) -> int:
             consumers = consumers_by_tensor.get(mid, [])
             if not consumers:
                 continue
-            if not all(_is_matching_entry_cast(c, prec_tag, expected_to, graph_outputs) for c in consumers):
+            if not all(
+                _is_matching_entry_cast(c, prec_tag, expected_to, graph_outputs)
+                or (
+                    _cast_to(c) == expected_to
+                    and len(c.input) == 1
+                    and len(c.output) == 1
+                    and c.output[0] not in graph_outputs
+                )
+                for c in consumers
+            ):
                 continue
             src = prod.input[0]
             drop_ids.add(id(prod))
@@ -732,66 +816,135 @@ def _eliminate_redundant_cast_pairs(graph: onnx.GraphProto) -> int:
                 remap[c.output[0]] = src
                 drop_ids.add(id(c))
 
-        # Pass B: Pull reduced precision across precision-neutral structural ops
-        # sandwiched between matching exit and entry Cast nodes.
-        rewired_any = False
-        for node in graph.node:
+        # Pass B: Pull reduced precision across arbitrary multi-hop DAGs of
+        # precision-neutral ops sandwiched between matching exit and entry Cast nodes.
+        def _is_entry_like(c: onnx.NodeProto, prec_tag: str, expected_to: int) -> bool:
+            return id(c) not in drop_ids and (
+                _is_matching_entry_cast(c, prec_tag, expected_to, graph_outputs)
+                or (
+                    _cast_to(c) == expected_to
+                    and len(c.input) == 1
+                    and len(c.output) == 1
+                    and c.output[0] not in graph_outputs
+                )
+            )
+
+        def _is_push_candidate(node: onnx.NodeProto) -> bool:
             if id(node) in drop_ids or node.op_type not in _CAST_PUSH_THROUGH_OPS:
-                continue
+                return False
             if node.op_type == "Pad" and len(node.input) >= 3 and node.input[2]:
-                continue
+                return False
             if node.op_type == "Clip" and (
                 (len(node.input) >= 2 and node.input[1])
                 or (len(node.input) >= 3 and node.input[2])
             ):
-                continue
+                return False
             if len(node.output) != 1 or not node.output[0] or node.output[0] in graph_outputs:
-                continue
-            if not node.input or not node.input[0]:
-                continue
-            data_indices = (
+                return False
+            return bool(node.input and node.input[0])
+
+        def _data_indices(node: onnx.NodeProto) -> list[int]:
+            return (
                 [i for i, inp in enumerate(node.input) if inp]
                 if node.op_type in _ALL_FLOAT_INPUT_OPS
                 else [0]
             )
-            prec_pair: tuple[str, int] | None = None
-            upstream_casts: list[tuple[int, onnx.NodeProto]] = []
-            ok = True
-            for di in data_indices:
-                p = producer_by_out.get(node.input[di])
-                if p is None or id(p) in drop_ids:
-                    ok = False
-                    break
-                p_info = _prec_of_exit_cast(p)
-                if p_info is None:
-                    ok = False
-                    break
-                if prec_pair is None:
-                    prec_pair = p_info
-                elif prec_pair != p_info:
-                    ok = False
-                    break
-                upstream_casts.append((di, p))
-            if not ok or prec_pair is None:
+
+        # Forward pass: find candidate nodes whose float inputs are all sourced
+        # from matching exit Casts (or promoted candidates / FP32 initializers).
+        avail_prec: dict[int, tuple[str, int]] = {}
+        avail_has_act: set[int] = set()
+        for _ in range(len(graph.node) + 1):
+            changed = False
+            for node in graph.node:
+                nid = id(node)
+                if nid in avail_prec or not _is_push_candidate(node):
+                    continue
+                prec_pair: tuple[str, int] | None = None
+                has_act = False
+                ok = True
+                for di in _data_indices(node):
+                    inp_name = node.input[di]
+                    p = producer_by_out.get(inp_name)
+                    if p is None:
+                        src_init = init_by_name.get(inp_name)
+                        if (
+                            node.op_type in _ALL_FLOAT_INPUT_OPS
+                            and src_init is not None
+                            and src_init.data_type == onnx.TensorProto.FLOAT
+                        ):
+                            continue
+                        ok = False
+                        break
+                    if id(p) in drop_ids:
+                        ok = False
+                        break
+                    p_info = _prec_of_exit_cast(p) or avail_prec.get(id(p))
+                    if p_info is None:
+                        ok = False
+                        break
+                    if prec_pair is None:
+                        prec_pair = p_info
+                    elif prec_pair != p_info:
+                        ok = False
+                        break
+                    has_act = True
+                if ok and prec_pair is not None and has_act:
+                    avail_prec[nid] = prec_pair
+                    avail_has_act.add(nid)
+                    changed = True
+            if not changed:
+                break
+
+        # Backward pass: prune any candidate whose consumers are not all
+        # matching entry Casts or surviving promoted candidates.
+        live_nodes: set[int] = set(avail_has_act)
+        while live_nodes:
+            to_drop: set[int] = set()
+            for node in graph.node:
+                nid = id(node)
+                if nid not in live_nodes:
+                    continue
+                prec_tag, expected_to = avail_prec[nid]
+                consumers = consumers_by_tensor.get(node.output[0], [])
+                if not consumers or not all(
+                    _is_entry_like(c, prec_tag, expected_to)
+                    or (id(c) in live_nodes and avail_prec.get(id(c)) == (prec_tag, expected_to))
+                    for c in consumers
+                ):
+                    to_drop.add(nid)
+            if not to_drop:
+                break
+            live_nodes -= to_drop
+
+        rewired_any = False
+        for node in graph.node:
+            nid = id(node)
+            if nid not in live_nodes:
                 continue
-            prec_tag, expected_to = prec_pair
+            prec_tag, expected_to = avail_prec[nid]
+            for di in _data_indices(node):
+                inp_name = node.input[di]
+                p = producer_by_out.get(inp_name)
+                if p is not None and _prec_of_exit_cast(p) is not None:
+                    node.input[di] = p.input[0]
+                elif p is None and inp_name in init_by_name:
+                    cache_key = (inp_name, prec_tag)
+                    cast_name = cast_init_cache.get(cache_key)
+                    if cast_name is None:
+                        cast_name = f"{inp_name}_cast_{prec_tag}"
+                        new_init = _make_cast_initializer(
+                            init_by_name[inp_name], cast_name, prec_tag, expected_to
+                        )
+                        graph.initializer.append(new_init)
+                        init_by_name[cast_name] = new_init
+                        cast_init_cache[cache_key] = cast_name
+                    node.input[di] = cast_name
             out_name = node.output[0]
-            consumers = consumers_by_tensor.get(out_name, [])
-            if not consumers:
-                continue
-            if not all(
-                id(c) not in drop_ids
-                and _is_matching_entry_cast(c, prec_tag, expected_to, graph_outputs)
-                for c in consumers
-            ):
-                continue
-            # Rewire node's floating inputs directly to the upstream low-precision tensors.
-            for di, up_cast in upstream_casts:
-                node.input[di] = up_cast.input[0]
-            # Bypass all downstream entry Casts straight to node.output[0].
-            for c in consumers:
-                remap[c.output[0]] = out_name
-                drop_ids.add(id(c))
+            for c in consumers_by_tensor.get(out_name, []):
+                if _is_entry_like(c, prec_tag, expected_to):
+                    remap[c.output[0]] = out_name
+                    drop_ids.add(id(c))
             rewired_any = True
 
         # Drop any exit Cast whose output now has zero live consumers.

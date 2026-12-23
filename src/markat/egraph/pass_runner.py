@@ -4575,7 +4575,7 @@ def run_egraph_simplification(
                         ENode("conv_transpose2d", tuple(ct_args), ct_attrs),
                         ClassMeta(shape=shape, dtype=dtype, is_const=is_const),
                     )
-            elif isinstance(mod, (nn.BatchNorm1d, nn.BatchNorm2d)):
+            elif type(mod) in (nn.BatchNorm1d, nn.BatchNorm2d):
                 x_cid = _lift_arg(node.args[0])
                 if x_cid is not None and mod.running_mean is not None and mod.running_var is not None:
                     bn_args = [x_cid]
