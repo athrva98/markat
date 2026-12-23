@@ -1118,6 +1118,11 @@ def _is_unified_liftable_module(mod: Any) -> bool:
         if w is not None and (not isinstance(w, torch.Tensor) or w.device.type == "meta" or not w.is_floating_point()):
             return False
         return True
+    if type(mod) is nn.GroupNorm:
+        w = getattr(mod, "weight", None)
+        if w is not None and (not isinstance(w, torch.Tensor) or w.device.type == "meta" or not w.is_floating_point()):
+            return False
+        return True
     return False
 
 
