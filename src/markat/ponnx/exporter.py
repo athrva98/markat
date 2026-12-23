@@ -1984,6 +1984,119 @@ _PRECISION_UNSAFE_OPS: frozenset[str] = frozenset(
 )
 
 
+_INT8_QDQ_ELIGIBLE_OPS: frozenset[str] = frozenset(
+    {"Conv", "ConvTranspose", "Gemm", "MatMul"}
+)
+
+
+def _int8_qdq_weight_axis(node: NodeProto, weight: torch.Tensor) -> int | None:
+    if node.op_type in ("Conv", "ConvTranspose"):
+        return 0 if weight.ndim == 4 else None
+    if node.op_type == "Gemm":
+        if weight.ndim != 2:
+            return None
+        trans_b = 0
+        for attr in node.attribute:
+            if attr.name == "transB":
+                trans_b = int(attr.i)
+                break
+        return 0 if trans_b == 1 else 1
+    if node.op_type == "MatMul":
+        return 1 if weight.ndim == 2 else None
+    return None
+
+
+def _build_whole_site_int8_qdq_candidate(
+    src_graph: GraphProto,
+    *,
+    base_weights: Mapping[str, torch.Tensor],
+    recipe_table: dict[str, WeightRecipe],
+    site_recipes: dict[str, WeightRecipe],
+    site_id: str,
+    cand_idx: int,
+) -> GraphProto | None:
+    """Build a whole-site weight-only per-channel INT8 QDQ candidate graph.
+
+    Keeps activations in FP32 so no boundary ``Cast`` round-trips are emitted,
+    and feeds ``DequantizeLinear(w_q, w_scale, w_zp, axis=axis)`` into each
+    eligible ``Conv`` / ``ConvTranspose`` / ``Gemm`` / ``MatMul`` node.
+    """
+    if not any(n.op_type in _INT8_QDQ_ELIGIBLE_OPS for n in src_graph.node):
+        return None
+    if any(n.op_type in _PRECISION_UNSAFE_OPS for n in src_graph.node):
+        return None
+
+    dq_cache: dict[tuple[str, int], str] = {}
+    dq_nodes: list[NodeProto] = []
+    body_nodes: list[NodeProto] = []
+    w_counter = 0
+
+    for n_idx, orig in enumerate(src_graph.node):
+        cloned = NodeProto()
+        cloned.CopyFrom(orig)
+        cloned.name = f"{site_id}_c{cand_idx}_{orig.name or f'op_{n_idx}'}_int8_qdq"
+        if orig.op_type in _INT8_QDQ_ELIGIBLE_OPS and len(orig.input) >= 2 and orig.input[1]:
+            w_name = orig.input[1]
+            t = base_weights.get(w_name)
+            if t is not None and t.dtype == torch.float32:
+                axis = _int8_qdq_weight_axis(orig, t)
+                if axis is not None:
+                    key = (w_name, axis)
+                    dq_out_name = dq_cache.get(key)
+                    if dq_out_name is None:
+                        idx = w_counter
+                        w_counter += 1
+                        w_q_name = f"__ponnx_w_{site_id}_c{cand_idx}_int8_q_{idx}"
+                        w_scale_name = f"__ponnx_w_{site_id}_c{cand_idx}_int8_s_{idx}"
+                        zp_name = f"{site_id}_c{cand_idx}_w{idx}_int8_zp"
+                        dq_out_name = f"{site_id}_c{cand_idx}_w{idx}_int8_dq_out"
+                        params = {"axis": axis, "qdq_safe": True}
+                        q_recipe = WeightRecipe(op="w_quant_int8", inputs=(w_name,), params=params)
+                        s_recipe = WeightRecipe(op="w_quant_int8_scale", inputs=(w_name,), params=params)
+                        recipe_table[w_q_name] = q_recipe
+                        site_recipes[w_q_name] = q_recipe
+                        recipe_table[w_scale_name] = s_recipe
+                        site_recipes[w_scale_name] = s_recipe
+
+                        num_channels = int(t.shape[axis])
+                        zp_tensor = numpy_helper.from_array(
+                            np.zeros((num_channels,), dtype=np.int8),
+                            name=zp_name,
+                        )
+                        dq_nodes.append(
+                            helper.make_node(
+                                "Constant",
+                                inputs=[],
+                                outputs=[zp_name],
+                                name=f"{site_id}_c{cand_idx}_w{idx}_int8_zp_const",
+                                value=zp_tensor,
+                            )
+                        )
+                        dq_nodes.append(
+                            helper.make_node(
+                                "DequantizeLinear",
+                                inputs=[w_q_name, w_scale_name, zp_name],
+                                outputs=[dq_out_name],
+                                name=f"{site_id}_c{cand_idx}_w{idx}_int8_dq",
+                                axis=axis,
+                            )
+                        )
+                        dq_cache[key] = dq_out_name
+                    cloned.input[1] = dq_out_name
+        body_nodes.append(cloned)
+
+    if not dq_nodes:
+        return None
+
+    return helper.make_graph(
+        nodes=[*dq_nodes, *body_nodes],
+        name=f"{site_id}_c{cand_idx}_int8_qdq",
+        inputs=list(src_graph.input),
+        outputs=list(src_graph.output),
+        initializer=[],
+    )
+
+
 def _build_whole_site_precision_candidate(
     src_graph: GraphProto,
     *,
@@ -1996,14 +2109,24 @@ def _build_whole_site_precision_candidate(
     act_input_names: Sequence[str],
     weight_names_set: set[str],
 ) -> GraphProto | None:
-    """Build a whole-site FP16 or BF16 candidate graph with zero weight duplication.
+    """Build a whole-site FP16, BF16, or weight-only INT8 QDQ candidate graph.
 
-    Float weights are lowered through ``w_cast_fp16`` / ``w_cast_bf16`` recipes
-    evaluated once at materialization time. Float activation inputs are cast once
+    Float weights are lowered through ``w_cast_fp16`` / ``w_cast_bf16`` or
+    ``w_quant_int8`` / ``w_quant_int8_scale`` recipes evaluated once at
+    materialization time. For FP16/BF16, float activation inputs are cast once
     at site entry and float outputs once at site exit using canonical names so
     :func:`markat.ponnx.materializer._eliminate_redundant_cast_pairs` collapses
     boundary round-trips when adjacent sites pick the same reduced precision.
     """
+    if precision == "int8_qdq":
+        return _build_whole_site_int8_qdq_candidate(
+            src_graph,
+            base_weights=base_weights,
+            recipe_table=recipe_table,
+            site_recipes=site_recipes,
+            site_id=site_id,
+            cand_idx=cand_idx,
+        )
     if precision not in ("fp16", "bf16"):
         return None
     if not any(n.op_type in _PRECISION_COMPUTE_OPS for n in src_graph.node):
@@ -2373,6 +2496,7 @@ def export_ponnx(
             else:
                 prec_list = ("fp16",)
             best_struct = candidates_graphs[-1]
+            base_cv = list(candidate_meta[-1]["cost_vec"])
             struct_weights = set(base_w_names) | set(site_recipes.keys())
             for prec in prec_list:
                 if len(candidates_graphs) >= max_k:
@@ -2390,9 +2514,12 @@ def export_ponnx(
                     weight_names_set=struct_weights,
                 )
                 if prec_graph is not None:
-                    base_cv = list(candidate_meta[-1]["cost_vec"])
-                    # Approximate 0.5x memory traffic and 0.5x compute pressure for Tensor Core/MXU.
-                    prec_cv = [base_cv[0] * 0.5, base_cv[1] * 0.5, base_cv[2], base_cv[3], base_cv[4] * 0.5]
+                    if prec == "int8_qdq":
+                        # Weight-only INT8 storage is ~0.25x FP32 memory traffic.
+                        prec_cv = [base_cv[0], base_cv[1] * 0.25, base_cv[2], base_cv[3], base_cv[4] * 0.25]
+                    else:
+                        # Approximate 0.5x memory traffic and 0.5x compute pressure for Tensor Core/MXU.
+                        prec_cv = [base_cv[0] * 0.5, base_cv[1] * 0.5, base_cv[2], base_cv[3], base_cv[4] * 0.5]
                     candidates_graphs.append(prec_graph)
                     candidate_meta.append(
                         {

@@ -45,6 +45,8 @@ WEIGHT_RECIPE_OPS: frozenset[str] = frozenset(
         "w_div",
         "w_cast_fp16",
         "w_cast_bf16",
+        "w_quant_int8",
+        "w_quant_int8_scale",
     }
 )
 
@@ -64,6 +66,8 @@ _MIN_RECIPE_INPUTS: dict[str, int] = {
     "w_div": 2,
     "w_cast_fp16": 1,
     "w_cast_bf16": 1,
+    "w_quant_int8": 1,
+    "w_quant_int8_scale": 1,
 }
 
 _EXACT_RECIPE_INPUTS: dict[str, int] = {
@@ -71,6 +75,8 @@ _EXACT_RECIPE_INPUTS: dict[str, int] = {
     "w_reshape": 1,
     "w_cast_fp16": 1,
     "w_cast_bf16": 1,
+    "w_quant_int8": 1,
+    "w_quant_int8_scale": 1,
 }
 
 
@@ -181,6 +187,11 @@ def _validate_recipe_fields(op: str, inputs: tuple[str, ...], params: dict[str, 
         rank = params["rank"]
         if not _is_strict_int(rank) or rank <= 0:
             raise ValueError(f"{op} params['rank'] must be a positive integer")
+    elif op in ("w_quant_int8", "w_quant_int8_scale"):
+        if "axis" in params and not _is_strict_int(params["axis"]):
+            raise ValueError(f"{op} params['axis'] must be an integer")
+        if "qdq_safe" in params and not isinstance(params["qdq_safe"], bool):
+            raise ValueError(f"{op} params['qdq_safe'] must be a bool")
 
 
 @dataclass(frozen=True)
