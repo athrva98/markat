@@ -105,7 +105,12 @@ def test_baseline_subgraph_and_bind_edge_cases() -> None:
         {"attn_mask": None, "is_causal": False},
     )
     s4 = g2.call_function(F.scaled_dot_product_attention, (q_n, k_n, v_n, None, 0.0, False))
-    s_out = g2.call_function(lambda a, b, c, d: a + b + c + d, (s1, s2, s3, s4))
+    am_none_val = g2.placeholder("am_none_val")
+    am_none_val.meta["val"] = None
+    am_no_shape = g2.placeholder("am_no_shape")
+    s5 = g2.call_function(F.scaled_dot_product_attention, (q_n, k_n, v_n), {"attn_mask": am_none_val})
+    s6 = g2.call_function(F.scaled_dot_product_attention, (q_n, k_n, v_n), {"attn_mask": am_no_shape})
+    s_out = g2.call_function(lambda a, b, c, d, e, f: a + b + c + d + e + f, (s1, s2, s3, s4, s5, s6))
     g2.output(s_out)
     gm2 = fx.GraphModule(torch.nn.Module(), g2)
     for pn in (q_n, k_n, v_n):
@@ -114,7 +119,7 @@ def test_baseline_subgraph_and_bind_edge_cases() -> None:
     site = ChoiceSiteSpec(
         site_id="s0",
         choice_group_id="g0",
-        nodes=(s1, s2, s3, s4, s_out),
+        nodes=(s1, s2, s3, s4, s5, s6, s_out),
         input_names=("q", "k", "v"),
         output_names=(s_out.name,),
     )
@@ -124,5 +129,5 @@ def test_baseline_subgraph_and_bind_edge_cases() -> None:
     sdpa_calls = [
         n for n in sub_gm.graph.nodes if n.op == "call_function" and n.target is F.scaled_dot_product_attention
     ]
-    assert len(sdpa_calls) == 4
+    assert len(sdpa_calls) == 6
     assert all("attn_mask" not in n.kwargs for n in sdpa_calls)
