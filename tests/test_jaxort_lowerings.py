@@ -282,3 +282,35 @@ def test_conv_matching_dtypes_inserts_no_cast() -> None:
     )
     patched = _lower_unsupported_ops_for_jaxort(model)
     assert [n.op_type for n in patched.graph.node] == ["Conv"]
+
+
+def test_constant_propagation_ignores_invalid_shapes_and_missing_outputs() -> None:
+    x_vi = helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 2])
+    y_vi = helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 2])
+    inits = [
+        numpy_helper.from_array(np.array([1, 2], dtype=np.int64), name="c2"),
+        numpy_helper.from_array(np.array([1, 2, 3], dtype=np.int64), name="c3"),
+        numpy_helper.from_array(np.array([5], dtype=np.int64), name="bad_ax"),
+    ]
+    nodes = [
+        helper.make_node("Constant", [], [], name="no_out", value_int=1),
+        helper.make_node("Unsqueeze", ["c2", "bad_ax"], ["u_bad"], name="unsq_bad"),
+        helper.make_node("Squeeze", ["c2", "bad_ax"], ["sq_bad"], name="sq_bad"),
+        helper.make_node("Cast", ["c2"], ["cast_bad"], name="cast_bad", to=9999),
+        helper.make_node("Add", ["c2", "c3"], ["add_bad"], name="add_bad"),
+        helper.make_node("Mul", ["c2", "c3"], ["mul_bad"], name="mul_bad"),
+        helper.make_node(
+            "Slice",
+            ["c2", "c2", "c3", "bad_ax"],
+            ["slice_bad"],
+            name="slice_bad",
+        ),
+        helper.make_node("Tile", ["x", "c2"], ["y"], name="tile_ok"),
+    ]
+    model = helper.make_model(
+        helper.make_graph(nodes, "bad_fold", [x_vi], [y_vi], inits),
+        opset_imports=[helper.make_opsetid("", 17)],
+    )
+    model.ir_version = 10
+    lowered = _lower_unsupported_ops_for_jaxort(model)
+    assert any(n.op_type == "Concat" for n in lowered.graph.node)
