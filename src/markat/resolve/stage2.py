@@ -10,6 +10,7 @@ import copy
 from dataclasses import dataclass
 from typing import Any
 
+import numpy as np
 import onnx
 from onnx import GraphProto, ModelProto
 
@@ -39,6 +40,80 @@ class Stage2ResolutionResult:
     evaluations_used: int
     fell_back_to_baseline: bool
     lockfile: PonnXLockfile
+    rejected_for_parity: int = 0
+
+
+def _run_ort_outputs(
+    model: ModelProto,
+    input_feed: Any,
+    providers: Sequence[str] | None = None,
+) -> list[np.ndarray] | None:
+    """Execute *model* once in ONNX Runtime and return outputs, or ``None`` if unusable."""
+    if not isinstance(input_feed, Mapping) or not input_feed:
+        return None
+    try:
+        import onnxruntime as ort
+
+        so = ort.SessionOptions()
+        so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        eps = (
+            list(providers)
+            if providers and not isinstance(providers, str)
+            else ["CPUExecutionProvider"]
+        )
+        sess = ort.InferenceSession(model.SerializeToString(), sess_options=so, providers=eps)
+        feed = {
+            vi.name: np.asarray(input_feed[vi.name])
+            for vi in sess.get_inputs()
+            if vi.name in input_feed
+        }
+        if len(feed) != len(sess.get_inputs()):
+            return None
+        return [np.asarray(out) for out in sess.run(None, feed)]
+    except Exception:
+        return None
+
+
+def _outputs_pass_parity_gate(
+    ref_outputs: Sequence[np.ndarray],
+    cand_outputs: Sequence[np.ndarray],
+    *,
+    check_finite: bool = True,
+    min_sqnr_db: float | None = None,
+    min_cosine: float | None = None,
+) -> bool:
+    """Return ``True`` iff *cand_outputs* satisfy finiteness and optional parity floors."""
+    if len(ref_outputs) != len(cand_outputs):
+        return False
+    for ref_arr, cand_arr in zip(ref_outputs, cand_outputs):
+        if check_finite and np.issubdtype(cand_arr.dtype, np.floating):
+            if not bool(np.isfinite(cand_arr).all()):
+                return False
+        if min_sqnr_db is None and min_cosine is None:
+            continue
+        if not np.issubdtype(ref_arr.dtype, np.floating) or not np.issubdtype(
+            cand_arr.dtype, np.floating
+        ):
+            continue
+        r = ref_arr.astype(np.float64, copy=False).reshape(-1)
+        g = cand_arr.astype(np.float64, copy=False).reshape(-1)
+        if r.size != g.size:
+            return False
+        ref_norm = float(np.linalg.norm(r))
+        diff_norm = float(np.linalg.norm(r - g))
+        if min_sqnr_db is not None and diff_norm > 0.0:
+            sqnr = 0.0 if ref_norm == 0.0 else float(20.0 * np.log10(ref_norm / diff_norm))
+            if sqnr < min_sqnr_db:
+                return False
+        if min_cosine is not None:
+            cand_norm = float(np.linalg.norm(g))
+            if ref_norm > 0.0 and cand_norm > 0.0:
+                cosine = float(np.dot(r, g) / (ref_norm * cand_norm))
+                if cosine < min_cosine:
+                    return False
+            elif diff_norm > 0.0:
+                return False
+    return True
 
 
 def _prepare_working_ponnx(
@@ -207,6 +282,9 @@ def resolve_whole_graph(
     max_evaluations: int = 20,
     adjacent_pairs: Sequence[tuple[str, str]] | None = None,
     alpha: float = 0.05,
+    check_output_finite: bool = True,
+    min_sqnr_db: float | None = None,
+    min_cosine: float | None = None,
 ) -> Stage2ResolutionResult:
     """Run Stage-2 whole-graph coordinate descent, pair swaps, and monotonicity floor.
 
@@ -277,6 +355,30 @@ def resolve_whole_graph(
 
     eval_cache: dict[tuple[tuple[str, int], ...], tuple[ModelProto, LatencyStats]] = {}
     evaluations_used = 0
+    rejected_for_parity = 0
+    parity_enabled = check_output_finite or min_sqnr_db is not None or min_cosine is not None
+    oracle_providers = getattr(oracle, "providers", None)
+    if oracle_providers is None and hasattr(oracle, "_oracle"):
+        oracle_providers = getattr(oracle._oracle, "providers", None)
+    base_ref_outputs: list[np.ndarray] | None = None
+
+    def _passes_parity(model: ModelProto, choices: Mapping[str, int]) -> bool:
+        nonlocal rejected_for_parity
+        if not parity_enabled or base_ref_outputs is None or choices == c_base:
+            return True
+        cand_outputs = _run_ort_outputs(model, input_feed, providers=oracle_providers)
+        if cand_outputs is None:
+            return True
+        ok = _outputs_pass_parity_gate(
+            base_ref_outputs,
+            cand_outputs,
+            check_finite=check_output_finite,
+            min_sqnr_db=min_sqnr_db,
+            min_cosine=min_cosine,
+        )
+        if not ok:
+            rejected_for_parity += 1
+        return ok
 
     def _evaluate(
         choices: Mapping[str, int], *, enable_profiling: bool = False
@@ -303,6 +405,8 @@ def resolve_whole_graph(
     base_eval = _evaluate(c_base, enable_profiling=False)
     assert base_eval is not None  # max_evaluations >= 1 guarantees baseline runs
     base_model, baseline_stats = base_eval
+    if parity_enabled:
+        base_ref_outputs = _run_ort_outputs(base_model, input_feed, providers=oracle_providers)
 
     fell_back_from_init = False
     if c_init == c_base:
@@ -325,9 +429,10 @@ def resolve_whole_graph(
                 evaluations_used=evaluations_used,
                 fell_back_to_baseline=True,
                 lockfile=lockfile,
+                rejected_for_parity=rejected_for_parity,
             )
         init_model, init_stats = init_eval
-        if init_stats.p50_ms < baseline_stats.p50_ms:
+        if init_stats.p50_ms < baseline_stats.p50_ms and _passes_parity(init_model, c_init):
             best_choices = dict(c_init)
             best_model = init_model
             best_stats = init_stats
@@ -344,12 +449,13 @@ def resolve_whole_graph(
     if c_uniform_top != c_base and c_uniform_top != c_init and len(group_ids) >= 2:
         top_eval = _evaluate(c_uniform_top)
         if top_eval is not None:
-            top_eval_saved = top_eval
             top_model, top_stats = top_eval
-            if _is_strictly_faster(top_stats, best_stats, alpha):
-                best_choices = dict(c_uniform_top)
-                best_model = top_model
-                best_stats = top_stats
+            if _passes_parity(top_model, c_uniform_top):
+                top_eval_saved = top_eval
+                if _is_strictly_faster(top_stats, best_stats, alpha):
+                    best_choices = dict(c_uniform_top)
+                    best_model = top_model
+                    best_stats = top_stats
 
     group_stats: dict[str, float] = {
         gid: float(stage1_result.relative_latency_shares.get(gid, 0.0))
@@ -390,7 +496,9 @@ def resolve_whole_graph(
                     budget_exhausted = True
                     break
                 trial_model, trial_stats = result
-                if _is_strictly_faster(trial_stats, best_stats, alpha):
+                if _is_strictly_faster(trial_stats, best_stats, alpha) and _passes_parity(
+                    trial_model, trial
+                ):
                     best_choices = trial
                     best_model = trial_model
                     best_stats = trial_stats
@@ -420,7 +528,9 @@ def resolve_whole_graph(
                         budget_exhausted = True
                         break
                     trial_model, trial_stats = result
-                    if _is_strictly_faster(trial_stats, best_stats, alpha):
+                    if _is_strictly_faster(trial_stats, best_stats, alpha) and _passes_parity(
+                        trial_model, trial
+                    ):
                         best_choices = trial
                         best_model = trial_model
                         best_stats = trial_stats
@@ -468,4 +578,5 @@ def resolve_whole_graph(
         evaluations_used=evaluations_used,
         fell_back_to_baseline=fell_back_to_baseline,
         lockfile=lockfile,
+        rejected_for_parity=rejected_for_parity,
     )

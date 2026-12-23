@@ -126,6 +126,9 @@ def resolve_ponnx(
     alpha: float = 0.05,
     seed: int = 0,
     skip_stage1_with_priors: bool = False,
+    check_output_finite: bool = True,
+    min_sqnr_db: float | None = None,
+    min_cosine: float | None = None,
 ) -> ResolvePipelineResult:
     """Resolve a ``.ponnx`` model end-to-end and emit ``.onnx`` + ``.ponnx.lock.json``."""
     if isinstance(budget, bool) or not isinstance(budget, int) or budget < 1:
@@ -198,6 +201,9 @@ def resolve_ponnx(
         max_evaluations=budget,
         adjacent_pairs=adjacent_pairs,
         alpha=alpha,
+        check_output_finite=check_output_finite,
+        min_sqnr_db=min_sqnr_db,
+        min_cosine=min_cosine,
     )
 
     lockfile = PonnXLockfile(
@@ -212,6 +218,7 @@ def resolve_ponnx(
             "warm_start_matched": priors.total_matched,
             "evaluations_used": stage2_result.evaluations_used,
             "fell_back_to_baseline": stage2_result.fell_back_to_baseline,
+            "rejected_for_parity": stage2_result.rejected_for_parity,
         },
     )
 
