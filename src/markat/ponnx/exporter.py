@@ -1401,17 +1401,46 @@ def _extract_baseline_fx_subgraph(
             node.op == "call_function"
             and node.target is F.scaled_dot_product_attention
         ):
-            args_fx = fx.graph.map_arg(node.args, lambda n: env[n])
+            raw_args = list(node.args)
             new_kw = dict(node.kwargs)
+            # Strip trailing optional positional attn_mask=None (and literal is_causal)
+            # so PyTorch 2.14 dynamo export does not materialize them as graph inputs.
+            if len(raw_args) >= 6:
+                ic_pos = raw_args[5]
+                if isinstance(ic_pos, fx.Node):
+                    ic_val = ic_pos.meta.get("val", ic_pos.meta.get("markat_scalar", False))
+                    new_kw["is_causal"] = bool(ic_val) if isinstance(ic_val, (bool, int)) else False
+                else:
+                    new_kw["is_causal"] = bool(ic_pos)
+                raw_args = raw_args[:5]
+            if len(raw_args) >= 4:
+                am_pos = raw_args[3]
+                am_is_none = am_pos is None or (
+                    isinstance(am_pos, fx.Node)
+                    and (
+                        ("val" in am_pos.meta and am_pos.meta["val"] is None)
+                        or (
+                            am_pos.op == "placeholder"
+                            and am_pos.meta.get("markat_shape") is None
+                        )
+                    )
+                )
+                if am_is_none:
+                    raw_args = raw_args[:3]
+            args_fx = fx.graph.map_arg(tuple(raw_args), lambda n: env[n])
             ic_arg = new_kw.get("is_causal")
             if isinstance(ic_arg, fx.Node):
                 ic_val = ic_arg.meta.get("val", ic_arg.meta.get("markat_scalar", False))
                 new_kw["is_causal"] = bool(ic_val) if isinstance(ic_val, (bool, int)) else False
+            elif ic_arg is None:
+                new_kw["is_causal"] = False
             am_arg = new_kw.get("attn_mask")
             if isinstance(am_arg, fx.Node) and "val" in am_arg.meta and am_arg.meta["val"] is None:
-                new_kw["attn_mask"] = None
+                new_kw.pop("attn_mask", None)
             elif isinstance(am_arg, fx.Node) and am_arg.op == "placeholder" and am_arg.meta.get("markat_shape") is None:
-                new_kw["attn_mask"] = None
+                new_kw.pop("attn_mask", None)
+            elif am_arg is None and "attn_mask" in new_kw:
+                new_kw.pop("attn_mask", None)
             kwargs_fx = fx.graph.map_arg(new_kw, lambda n: env[n])
             env[node] = sub_graph.call_function(node.target, args_fx, kwargs_fx)
         else:
@@ -1653,7 +1682,10 @@ def _materialize_candidate_fx(
             kw: dict[str, Any] = {"is_causal": is_causal}
             if scale_val is not None:
                 kw["scale"] = float(scale_val)
-            res = sub_graph.call_function(F.scaled_dot_product_attention, (q_v, k_v, v_v, m_v), kw)
+            if m_v is None:
+                res = sub_graph.call_function(F.scaled_dot_product_attention, (q_v, k_v, v_v), kw)
+            else:
+                res = sub_graph.call_function(F.scaled_dot_product_attention, (q_v, k_v, v_v, m_v), kw)
         elif op == "transpose":
             d0, d1 = int(enode.attrs[0]), int(enode.attrs[1])
             res = sub_graph.call_function(torch.transpose, (_emit(refs[0]), d0, d1))
@@ -1745,7 +1777,8 @@ def _export_subgraph_to_onnx(
         new_inputs.append(vi_copy)
 
     for idx, vi in enumerate(old_inputs[num_acts:]):
-        rename[vi.name] = weight_names[idx]
+        if idx < len(weight_names):
+            rename[vi.name] = weight_names[idx]
 
     old_outputs = list(g.output)
     out_rename: dict[str, str] = {}
