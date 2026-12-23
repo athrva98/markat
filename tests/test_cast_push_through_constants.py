@@ -126,3 +126,44 @@ def test_export_ponnx_handles_f_linear_with_weight_kwarg() -> None:
     ponnx, rep = export_ponnx(m, (x,), enable_precision_choices=True, precision_choices=("fp32", "fp16"))
     assert ponnx.graph.node
     assert rep.choice_site_count >= 0
+
+
+def test_export_ponnx_preserves_batchnorm_subclass_activation() -> None:
+    import torch
+    import torch.nn as nn
+
+    from markat.ponnx.exporter import export_ponnx
+    from markat.ponnx.materializer import materialize_onnx
+
+    class BatchNormWithRelu(nn.BatchNorm2d):
+        def __init__(self, num_features: int) -> None:
+            super().__init__(num_features)
+            self.act = nn.ReLU()
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.act(super().forward(x))
+
+    class Net(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.conv = nn.Conv2d(3, 8, 3, padding=1, bias=False)
+            self.bn = BatchNormWithRelu(8)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.bn(self.conv(x))
+
+    torch.manual_seed(0)
+    m = Net().eval()
+    x = torch.randn(1, 3, 8, 8)
+    with torch.no_grad():
+        ref = m(x).numpy()
+    ponnx, _ = export_ponnx(m, (x,), enable_precision_choices=True, precision_choices=("fp32", "fp16"))
+    base = {
+        next(a.s.decode() for a in n.attribute if a.name == "choice_group_id"): 0
+        for n in ponnx.graph.node
+        if n.op_type == "ChoiceSite"
+    }
+    proto, _ = materialize_onnx(ponnx, base, validate_input=False, check_model=False)
+    sess = ort.InferenceSession(proto.SerializeToString(), providers=["CPUExecutionProvider"])
+    got = sess.run(None, {sess.get_inputs()[0].name: x.numpy()})[0]
+    assert np.allclose(got, ref, rtol=1e-5, atol=1e-5)

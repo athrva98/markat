@@ -572,7 +572,7 @@ def _lift_site_to_egraph(
                         int(mod.dilation[1]),
                     )
                     cid = _add_enode(eg, ENode("conv_transpose2d", tuple(ct_args), ct_attrs), out_meta, baseline_enodes)
-            elif isinstance(mod, (nn.BatchNorm1d, nn.BatchNorm2d)):
+            elif type(mod) in (nn.BatchNorm1d, nn.BatchNorm2d):
                 x_cid = _lift_arg(node.args[0])
                 rm_name = f"{node.target}.running_mean"
                 rv_name = f"{node.target}.running_var"
@@ -1220,11 +1220,28 @@ def _extract_baseline_fx_subgraph(
                 b_fx = _opt_weight_ph(f"{node.target}.bias", mod.bias)
                 rm_fx = _get_weight_ph(f"{node.target}.running_mean")
                 rv_fx = _get_weight_ph(f"{node.target}.running_var")
-                env[node] = sub_graph.call_function(
+                bn_fx = sub_graph.call_function(
                     F.batch_norm,
                     (x_fx, rm_fx, rv_fx, w_fx, b_fx),
                     {"training": False, "momentum": mod.momentum, "eps": mod.eps},
                 )
+                act = getattr(mod, "act", None)
+                if type(mod) in (nn.BatchNorm1d, nn.BatchNorm2d, nn.BatchNorm3d) or isinstance(
+                    act, nn.Identity
+                ):
+                    env[node] = bn_fx
+                elif (
+                    isinstance(act, nn.Module)
+                    and not list(act.parameters())
+                    and not list(act.buffers())
+                ):
+                    safe_act = f"{str(node.target).replace('.', '_')}_act"
+                    sub_root.add_module(safe_act, copy.deepcopy(act))
+                    env[node] = sub_graph.call_module(safe_act, (bn_fx,))
+                else:
+                    raise ValueError(
+                        f"Unsupported BatchNorm subclass in baseline subgraph: {type(mod).__name__}"
+                    )
             elif isinstance(mod, nn.GroupNorm):
                 x_fx = env[node.args[0]]  # type: ignore[index]
                 w_fx = _opt_weight_ph(f"{node.target}.weight", mod.weight)
