@@ -263,3 +263,42 @@ def test_build_int8_qdq_candidate_edge_cases() -> None:
     dq_axes = [_attr_map(n)["axis"].i for n in cand.node if n.op_type == "DequantizeLinear"]
     assert dq_axes == [1, 0]
     assert len(recipes) == 4
+
+
+def test_int8_qdq_helper_edge_cases() -> None:
+    import pytest
+    from markat.egraph.core import ENode
+    from markat.egraph.lazy_weights import WeightRecipeEvaluator
+    from markat.ponnx.exporter import _build_whole_site_int8_qdq_candidate, _int8_qdq_weight_axis
+
+    # Wrong arity raises ValueError in WeightRecipeEvaluator
+    evaluator = WeightRecipeEvaluator({"w": torch.randn(2, 2)})
+    with pytest.raises(ValueError, match="requires exactly 1 operand"):
+        evaluator.evaluate_node(ENode("w_quant_int8", ()), lambda _cid: torch.randn(2, 2))
+
+    # _int8_qdq_weight_axis edge cases
+    assert _int8_qdq_weight_axis(onnx.helper.make_node("Gemm", ["a", "b"], ["y"]), torch.randn(4)) is None
+    assert _int8_qdq_weight_axis(onnx.helper.make_node("MatMul", ["a", "b"], ["y"]), torch.randn(4, 3)) == 1
+    assert _int8_qdq_weight_axis(onnx.helper.make_node("Relu", ["a"], ["y"]), torch.randn(4, 3)) is None
+
+    # Eligible op with no quantizable weight in base_weights returns None
+    g = onnx.helper.make_graph(
+        [onnx.helper.make_node("MatMul", ["x", "y"], ["z"])],
+        "no_weights",
+        [
+            onnx.helper.make_tensor_value_info("x", onnx.TensorProto.FLOAT, [1, 4]),
+            onnx.helper.make_tensor_value_info("y", onnx.TensorProto.FLOAT, [4, 2]),
+        ],
+        [onnx.helper.make_tensor_value_info("z", onnx.TensorProto.FLOAT, [1, 2])],
+    )
+    assert (
+        _build_whole_site_int8_qdq_candidate(
+            g,
+            base_weights={},
+            recipe_table={},
+            site_recipes={},
+            site_id="s0",
+            cand_idx=1,
+        )
+        is None
+    )
