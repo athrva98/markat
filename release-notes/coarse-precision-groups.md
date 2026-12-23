@@ -1,1 +1,1 @@
-Added `ReLU6`/`Hardswish`/`Hardsigmoid`/`ELU`/`SELU`/`PReLU`/`Mish` module-op recognition and orphan elementwise singleton absorption in `partition_choice_sites` to eliminate FP32<->FP16 cast walls on Conv/Hybrid networks (e.g. `mobilenet_v2` 74 -> 25 sites).
+- Added `ReLU6`/`Hardswish`/`Hardsigmoid`/`ELU`/`SELU`/`PReLU`/`Mish` module-op recognition and orphan elementwise singleton absorption in `partition_choice_sites` to eliminate FP32<->FP16 cast walls on Conv/Hybrid networks (e.g. `mobilenet_v2` 74 -> 25 sites).
