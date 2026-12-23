@@ -773,3 +773,29 @@ fn matmul_flops_overflow_declines() {
         "matmul flops overflow",
     );
 }
+
+#[test]
+fn group_norm_matches_layer_norm_price() {
+    let classes = vec![
+        class(ints(&[2, 4, 8, 16]), Some("f32"), false),
+        class(ints(&[4]), Some("f32"), true),
+        class(ints(&[4]), Some("f32"), true),
+    ];
+    let context = ctx();
+    let ln = CostNode {
+        op: "layer_norm".to_string(),
+        args: vec![0, 1, 2],
+        attrs: vec![],
+        out_cid: 0,
+    };
+    let gn = CostNode {
+        op: "group_norm".to_string(),
+        args: vec![0, 1, 2],
+        attrs: vec![],
+        out_cid: 0,
+    };
+    assert_eq!(
+        price_nodes(&[gn], &classes, &context).unwrap(),
+        price_nodes(&[ln], &classes, &context).unwrap()
+    );
+}
