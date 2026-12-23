@@ -511,7 +511,7 @@ def _lift_site_to_egraph(
 
         if node.op == "call_module":
             mod = modules.get(str(node.target))
-            if isinstance(mod, nn.Linear):
+            if type(mod) is nn.Linear:
                 x_cid = _lift_arg(node.args[0])
                 w_name = f"{node.target}.weight"
                 if x_cid is not None and w_name in base_weights:
@@ -522,7 +522,7 @@ def _lift_site_to_egraph(
                         cid = _add_enode(eg, ENode("linear", (x_cid, w_cid, b_cid)), out_meta, baseline_enodes)
                     else:
                         cid = _add_enode(eg, ENode("linear", (x_cid, w_cid)), out_meta, baseline_enodes)
-            elif isinstance(mod, (nn.Conv1d, nn.Conv2d)):
+            elif type(mod) in (nn.Conv1d, nn.Conv2d):
                 x_cid = _lift_arg(node.args[0])
                 w_name = f"{node.target}.weight"
                 if x_cid is not None and w_name in base_weights:
@@ -551,7 +551,7 @@ def _lift_site_to_egraph(
                             int(mod.groups),
                         )
                     cid = _add_enode(eg, ENode(c_op, tuple(c_args), c_attrs), out_meta, baseline_enodes)
-            elif isinstance(mod, nn.ConvTranspose2d):
+            elif type(mod) is nn.ConvTranspose2d:
                 x_cid = _lift_arg(node.args[0])
                 w_name = f"{node.target}.weight"
                 if x_cid is not None and w_name in base_weights:
@@ -598,7 +598,7 @@ def _lift_site_to_egraph(
                         True,
                     )
                     cid = _add_enode(eg, ENode("batch_norm", tuple(bn_args), bn_attrs), out_meta, baseline_enodes)
-            elif isinstance(mod, nn.LayerNorm) and not _is_nchw_layernorm(mod, node.args[0] if node.args else None):
+            elif type(mod) is nn.LayerNorm and not _is_nchw_layernorm(mod, node.args[0] if node.args else None):
                 x_cid = _lift_arg(node.args[0])
                 if x_cid is not None:
                     ln_args = [x_cid]
@@ -610,7 +610,7 @@ def _lift_site_to_egraph(
                         ln_args.append(_record_weight(b_name, base_weights[b_name]))
                     ln_attrs = (tuple(int(d) for d in mod.normalized_shape), float(mod.eps), True)
                     cid = _add_enode(eg, ENode("layer_norm", tuple(ln_args), ln_attrs), out_meta, baseline_enodes)
-            elif getattr(nn, "RMSNorm", None) is not None and isinstance(mod, nn.RMSNorm):
+            elif getattr(nn, "RMSNorm", None) is not None and type(mod) is nn.RMSNorm:
                 x_cid = _lift_arg(node.args[0])
                 if x_cid is not None:
                     rms_args = [x_cid]
@@ -1122,7 +1122,7 @@ def _extract_baseline_fx_subgraph(
 
         if node.op == "call_module":
             mod = modules[str(node.target)]
-            if isinstance(mod, nn.Linear):
+            if type(mod) is nn.Linear:
                 x_fx = env[node.args[0]]  # type: ignore[index]
                 w_fx = _get_weight_ph(f"{node.target}.weight")
                 b_fx = _opt_weight_ph(f"{node.target}.bias", mod.bias)
@@ -1199,7 +1199,7 @@ def _extract_baseline_fx_subgraph(
                         "dilation": mod.dilation,
                     },
                 )
-            elif isinstance(mod, nn.ConvTranspose2d):
+            elif type(mod) is nn.ConvTranspose2d:
                 x_fx = env[node.args[0]]  # type: ignore[index]
                 w_fx = _get_weight_ph(f"{node.target}.weight")
                 b_fx = _opt_weight_ph(f"{node.target}.bias", mod.bias)
